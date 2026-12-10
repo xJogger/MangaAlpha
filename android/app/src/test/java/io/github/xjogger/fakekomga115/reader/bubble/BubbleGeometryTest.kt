@@ -1,0 +1,358 @@
+/*
+ * Copyright (C) fake-komga-115 contributors
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+package io.github.xjogger.fakekomga115.reader.bubble
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.RectF
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.math.abs
+import kotlin.math.hypot
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class BubbleGeometryTest {
+
+    @Test
+    fun effectiveCropToDecoderRegionMatchesMatrixRotationPixelsFor0_90_270Degrees() {
+        val rawW = 24
+        val rawH = 16
+        val source = Bitmap.createBitmap(rawW, rawH, Bitmap.Config.ARGB_8888)
+        for (y in 0 until rawH) {
+            for (x in 0 until rawW) {
+                // Encode unique (x, y) into RGB so any rotational / flip bug mismatches immediately.
+                source.setPixel(x, y, Color.rgb(x * 10, y * 15, (x + y) * 5))
+            }
+        }
+
+        try {
+            for (rotation in intArrayOf(0, 90, 270)) {
+                val matrix = Matrix().apply { setRotate(rotation.toFloat()) }
+                val effectiveBitmap = Bitmap.createBitmap(source, 0, 0, rawW, rawH, matrix, false)
+                try {
+                    val effW = effectiveBitmap.width
+                    val effH = effectiveBitmap.height
+                    val effectiveCrop = Rect(3, 2, effW - 4, effH - 5)
+
+                    val decoderRegion = BubbleGeometry.effectiveCropToDecoderRegion(
+                        crop = effectiveCrop,
+                        sourceRegion = null,
+                        effectiveW = effW,
+                        effectiveH = effH,
+                        rotation = rotation,
+                    )
+
+                    // Forward round-trip must be exact (0px error when scales match).
+                    val roundTrip = BubbleGeometry.decoderRegionToEffectiveRect(
+                        decoderRegion = decoderRegion,
+                        sourceRegion = null,
+                        effectiveW = effW,
+                        effectiveH = effH,
+                        rotation = rotation,
+                    )
+                    assertEquals("rotation=$rotation round-trip mismatch", effectiveCrop, roundTrip)
+
+                    // Extract decoderRegion from unrotated source, rotate it by `rotation`, and compare
+                    // every pixel against cropping directly from `effectiveBitmap`.
+                    val rawSub = Bitmap.createBitmap(
+                        source,
+                        decoderRegion.left,
+                        decoderRegion.top,
+                        decoderRegion.width(),
+                        decoderRegion.height(),
+                    )
+                    val rotatedSub = Bitmap.createBitmap(
+                        rawSub,
+                        0,
+                        0,
+                        rawSub.width,
+                        rawSub.height,
+                        matrix,
+                        false,
+                    )
+                    try {
+                        assertEquals("rotation=$rotation crop width", effectiveCrop.width(), rotatedSub.width)
+                        assertEquals("rotation=$rotation crop height", effectiveCrop.height(), rotatedSub.height)
+                        for (cy in 0 until effectiveCrop.height()) {
+                            for (cx in 0 until effectiveCrop.width()) {
+                                val expected = effectiveBitmap.getPixel(effectiveCrop.left + cx, effectiveCrop.top + cy)
+                                val actual = rotatedSub.getPixel(cx, cy)
+                                assertEquals(
+                                    "rotation=$rotation pixel mismatch at ($cx,$cy)",
+                                    expected,
+                                    actual,
+                                )
+                            }
+                        }
+                    } finally {
+                        if (rotatedSub !== rawSub) rotatedSub.recycle()
+                        rawSub.recycle()
+                    }
+                } finally {
+                    if (effectiveBitmap !== source) effectiveBitmap.recycle()
+                }
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun effectiveCropToDecoderRegionWithSourceRegionRoundTripsWithinOnePixel() {
+        // Right half of a 2400x1600 spread with 20px border crop -> 1160x1540 unrotated region.
+        val sourceRegion = Rect(1220, 30, 2380, 1570)
+        for (rotation in intArrayOf(0, 90, 270)) {
+            val effW = if (rotation == 0) sourceRegion.width() else sourceRegion.height()
+            val effH = if (rotation == 0) sourceRegion.height() else sourceRegion.width()
+            val crop = Rect(120, 210, 560, 790)
+
+            val decoderRect = BubbleGeometry.effectiveCropToDecoderRegion(
+                crop = crop,
+                sourceRegion = sourceRegion,
+                effectiveW = effW,
+                effectiveH = effH,
+                rotation = rotation,
+            )
+            assertTrue(
+                "decoderRect $decoderRect must stay inside $sourceRegion for rotation=$rotation",
+                sourceRegion.contains(decoderRect),
+            )
+            val roundTrip = BubbleGeometry.decoderRegionToEffectiveRect(
+                decoderRegion = decoderRect,
+                sourceRegion = sourceRegion,
+                effectiveW = effW,
+                effectiveH = effH,
+                rotation = rotation,
+            )
+            assertEquals("unscaled split round-trip rotation=$rotation", crop, roundTrip)
+
+            // Also verify scaled logical effective space (half resolution) round-trips within <= 1px.
+            val scaledEffW = effW / 2
+            val scaledEffH = effH / 2
+            val scaledCrop = Rect(60, 105, 280, 395)
+            val scaledDecoder = BubbleGeometry.effectiveCropToDecoderRegion(
+                crop = scaledCrop,
+                sourceRegion = sourceRegion,
+                effectiveW = scaledEffW,
+                effectiveH = scaledEffH,
+                rotation = rotation,
+            )
+            val scaledRoundTrip = BubbleGeometry.decoderRegionToEffectiveRect(
+                decoderRegion = scaledDecoder,
+                sourceRegion = sourceRegion,
+                effectiveW = scaledEffW,
+                effectiveH = scaledEffH,
+                rotation = rotation,
+            )
+            assertTrue(abs(scaledRoundTrip.left - scaledCrop.left) <= 1)
+            assertTrue(abs(scaledRoundTrip.top - scaledCrop.top) <= 1)
+            assertTrue(abs(scaledRoundTrip.right - scaledCrop.right) <= 1)
+            assertTrue(abs(scaledRoundTrip.bottom - scaledCrop.bottom) <= 1)
+        }
+    }
+
+    @Test
+    fun borderDistanceToAndFindBubbleAtUseShortestBorderEuclideanDistance() {
+        val large = BubbleCandidate(
+            x = 100f,
+            y = 100f,
+            width = 240f,
+            height = 320f,
+            score = 0.9f,
+            kind = BubbleKind.NORMAL_LIGHT,
+        )
+        // Signed interior distance is negative; border is 0; exterior is positive Euclidean.
+        assertEquals(-120f, large.borderDistanceTo(220f, 260f), 1e-4f)
+        assertEquals(-10f, large.borderDistanceTo(110f, 260f), 1e-4f)
+        assertEquals(0f, large.borderDistanceTo(100f, 260f), 1e-4f)
+        assertEquals(12f, large.borderDistanceTo(352f, 260f), 1e-4f)
+        assertEquals(hypot(12f, 12f), large.borderDistanceTo(352f, 432f), 1e-4f)
+
+        val bubbles = listOf(large)
+        // 12px outside each edge of a 240x320 bubble MUST hit with tolerancePx = 24
+        // (center distance would be >= 132px and falsely miss).
+        assertSame(large, BubbleGeometry.findBubbleAt(bubbles, 352f, 260f, 24f))
+        assertSame(large, BubbleGeometry.findBubbleAt(bubbles, 88f, 260f, 24f))
+        assertSame(large, BubbleGeometry.findBubbleAt(bubbles, 220f, 88f, 24f))
+        assertSame(large, BubbleGeometry.findBubbleAt(bubbles, 220f, 432f, 24f))
+        // 12px diagonally outside bottom-right corner: hypot(12, 12) ~= 16.97 <= 24.
+        assertSame(large, BubbleGeometry.findBubbleAt(bubbles, 352f, 432f, 24f))
+        // 25px outside right edge exceeds tolerance=24.
+        assertNull(BubbleGeometry.findBubbleAt(bubbles, 365f, 260f, 24f))
+        // 20px diagonally outside corner: hypot(20, 20) ~= 28.28 > 24.
+        assertNull(BubbleGeometry.findBubbleAt(bubbles, 360f, 440f, 24f))
+    }
+
+    @Test
+    fun findBubbleAtPrefersSmallerEnclosingInnerBubbleRegardlessOfOrder() {
+        val outer = BubbleCandidate(50f, 50f, 300f, 300f, 0.95f, BubbleKind.BOX_NARRATION)
+        val inner = BubbleCandidate(120f, 120f, 80f, 70f, 0.80f, BubbleKind.NORMAL_LIGHT)
+
+        // Inner bubble must win when point lies inside both, whether outer is first or second.
+        assertSame(inner, BubbleGeometry.findBubbleAt(listOf(outer, inner), 150f, 150f, 16f))
+        assertSame(inner, BubbleGeometry.findBubbleAt(listOf(inner, outer), 150f, 150f, 16f))
+        // Point inside outer but outside inner selects outer.
+        assertSame(outer, BubbleGeometry.findBubbleAt(listOf(outer, inner), 70f, 70f, 16f))
+    }
+
+    @Test
+    fun computeBubblePopupScaleAligns195AutoZoomTiny176DpNoStretchAndCanvasMemoryCap() {
+        // 1:1 parity with web auto-zoom regression: 0.65 * (300 / 100) = 1.95x.
+        val auto195 = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 100f,
+            cropHeight = 100f,
+            contentScale = 1f,
+            viewportWidthDp = 300f,
+            viewportHeightDp = 300f,
+            marginDp = 0f,
+            paddingDp = 12f,
+            footerHeightDp = 44f,
+            zoom = ReaderBubbleConfig.AUTO_ZOOM,
+        )
+        assertEquals(1.95f, auto195.scale, 1e-4f)
+        assertEquals(195f, auto195.contentWidthDp, 1e-3f)
+        assertEquals(195f, auto195.contentHeightDp, 1e-3f)
+
+        // Tiny bubble: card widens to minCardWidthDp = 176dp without stretching content canvas!
+        val tiny = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 8f,
+            cropHeight = 8f,
+            contentScale = 1f,
+            viewportWidthDp = 390f,
+            viewportHeightDp = 844f,
+            paddingDp = 12f,
+            minCardWidthDp = 176f,
+            footerHeightDp = 44f,
+            zoom = 3f,
+            density = 3f,
+        )
+        assertEquals(176f, tiny.cardWidthDp, 1e-3f)
+        assertEquals(24f, tiny.contentWidthDp, 1e-3f)
+        assertEquals(24f, tiny.contentHeightDp, 1e-3f)
+        assertEquals(24f + 24f + 44f, tiny.cardHeightDp, 1e-3f)
+
+        // Hard canvas memory ceiling on high-DPR flagship screen (<= 1024px long side & <= 786,432 px).
+        val huge = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 900f,
+            cropHeight = 900f,
+            contentScale = 1f,
+            viewportWidthDp = 1200f,
+            viewportHeightDp = 1200f,
+            paddingDp = 12f,
+            footerHeightDp = 44f,
+            zoom = 3f,
+            density = 3f,
+        )
+        assertTrue("canvasWidthPx=${huge.canvasWidthPx}", huge.canvasWidthPx <= 1024)
+        assertTrue("canvasHeightPx=${huge.canvasHeightPx}", huge.canvasHeightPx <= 1024)
+        assertTrue(
+            "canvas pixels=${huge.canvasWidthPx.toLong() * huge.canvasHeightPx}",
+            huge.canvasWidthPx.toLong() * huge.canvasHeightPx <= 786_432L,
+        )
+    }
+
+    @Test
+    fun chooseBubblePopupPlacementRespectsNotchInsetsAvoidsSourceAndCentersWhenTight() {
+        val notchInsets = BubblePopupInsets(top = 48f, right = 16f, bottom = 34f, left = 16f)
+        val margin = 8f
+        val viewportW = 390f
+        val viewportH = 844f
+
+        // Bubble in lower half -> card placed ABOVE source and strictly inside safe notch bounds.
+        val above = BubbleGeometry.chooseBubblePopupPlacement(
+            sourceDp = RectF(140f, 520f, 240f, 600f),
+            cardWidthDp = 240f,
+            cardHeightDp = 200f,
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = notchInsets,
+            gapDp = 14f,
+            marginDp = margin,
+        )
+        assertEquals(BubblePopupPlacement.ABOVE, above.placement)
+        assertTrue(above.xDp >= notchInsets.left + margin - 1e-3f)
+        assertTrue(above.xDp + 240f <= viewportW - notchInsets.right - margin + 1e-3f)
+        assertTrue(above.yDp >= notchInsets.top + margin - 1e-3f)
+        assertTrue(above.yDp + 200f <= 520f - 14f + 1e-3f)
+
+        // Bubble near top under notch -> card placed BELOW source.
+        val below = BubbleGeometry.chooseBubblePopupPlacement(
+            sourceDp = RectF(140f, 60f, 240f, 130f),
+            cardWidthDp = 240f,
+            cardHeightDp = 200f,
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = notchInsets,
+            gapDp = 14f,
+            marginDp = margin,
+        )
+        assertEquals(BubblePopupPlacement.BELOW, below.placement)
+        assertTrue(below.yDp >= 130f + 14f - 1e-3f)
+        assertTrue(below.yDp + 200f <= viewportH - notchInsets.bottom - margin + 1e-3f)
+
+        // Giant bubble occupying center where none of the 4 sides can fit -> degrades to CENTERED clamped inside safe rect.
+        val centered = BubbleGeometry.chooseBubblePopupPlacement(
+            sourceDp = RectF(40f, 180f, 350f, 660f),
+            cardWidthDp = 320f,
+            cardHeightDp = 420f,
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = notchInsets,
+            gapDp = 14f,
+            marginDp = margin,
+        )
+        assertEquals(BubblePopupPlacement.CENTERED, centered.placement)
+        assertTrue(centered.xDp >= notchInsets.left + margin - 1e-3f)
+        assertTrue(centered.xDp + 320f <= viewportW - notchInsets.right - margin + 1e-3f)
+        assertTrue(centered.yDp >= notchInsets.top + margin - 1e-3f)
+        assertTrue(centered.yDp + 420f <= viewportH - notchInsets.bottom - margin + 1e-3f)
+    }
+
+    @Test
+    fun slotKeySourceTokenMatchesInvariant69AndInvalidatesOnAnyTransformChange() {
+        val base = BubblePageSlotKey(
+            bookId = "book-42",
+            pageNumber = 7,
+            half = PageHalf.FULL,
+            cropBorders = false,
+            rotation = 0,
+            effectiveW = 1200,
+            effectiveH = 1800,
+        )
+        val token = base.toSourceToken("classic-cv", "classic-cv-1")
+        assertTrue(token.startsWith("classic-cv@classic-cv-1|"))
+        assertTrue(token.contains("|1200x1800|"))
+        assertTrue(token.endsWith("|book-42/7"))
+
+        assertNotEquals(token, base.toSourceToken("ml-onnx", "2.0"))
+        assertNotEquals(token, base.copy(half = PageHalf.RIGHT).toSourceToken("classic-cv", "classic-cv-1"))
+        assertNotEquals(token, base.copy(cropBorders = true).toSourceToken("classic-cv", "classic-cv-1"))
+        assertNotEquals(token, base.copy(rotation = 90).toSourceToken("classic-cv", "classic-cv-1"))
+        assertNotEquals(token, base.copy(effectiveW = 1100).toSourceToken("classic-cv", "classic-cv-1"))
+
+        val crop = BubbleGeometry.computeBubbleCropRect(
+            BubbleCandidate(100f, 100f, 80f, 60f, 0.9f, BubbleKind.NORMAL_LIGHT),
+            effectiveW = 1200,
+            effectiveH = 1800,
+        )
+        assertNotNull(crop)
+    }
+}

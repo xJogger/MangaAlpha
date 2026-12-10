@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.view.GestureDetector
@@ -28,6 +29,8 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.pageImageRegion
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
+import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tachiyomi.decoder.ImageDecoder
 import java.io.IOException
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -44,7 +48,14 @@ import kotlin.math.roundToInt
 
 private data class StripPage(val page: ReaderPage, val half: PageHalf = PageHalf.FULL)
 
-internal data class StripTile(val bitmap: Bitmap, val extraTop: Float = 0f, val extraBottom: Float = 0f)
+internal data class StripTile(
+    val bitmap: Bitmap,
+    val extraTop: Float = 0f,
+    val extraBottom: Float = 0f,
+    val retained: RetainedBitmap = RetainedBitmap(bitmap),
+) {
+    fun releaseOwner() = retained.releaseOwner()
+}
 
 internal data class StripRegion(val bounds: Rect, val rotation: Int) {
     val size = if (rotation == 0) PageSize(bounds.width(), bounds.height())
@@ -52,16 +63,43 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
 
     fun decode(
         plan: StripImageView.Plan, index: Int, filter: DownsampleFilter, decodeRegion: (Rect, Int) -> Bitmap?,
+    ): StripTile = decode(
+        plan = plan,
+        index = index,
+        spatialSpec = SpatialFilterSpec.from(migrateLegacyDownsampleFilter(filter)),
+        colorLut = null,
+        cancelBuf = null,
+        jobEpoch = 0,
+        maxTargetPixels = PageResampler.MAX_TARGET_PIXELS_MODERN,
+        einkMode = false,
+        decodeRegion = decodeRegion,
+    )
+
+    fun decode(
+        plan: StripImageView.Plan,
+        index: Int,
+        spatialSpec: SpatialFilterSpec,
+        colorLut: PrecomputedColorLut? = null,
+        cancelBuf: ByteBuffer? = null,
+        jobEpoch: Int = 0,
+        maxTargetPixels: Long = PageResampler.MAX_TARGET_PIXELS_MODERN,
+        einkMode: Boolean = false,
+        decodeRegion: (Rect, Int) -> Bitmap?,
     ): StripTile {
         val start = index * plan.stride
         val end = plan.endOf(index)
         val step = size.height.toDouble() / plan.height
         val top = start * step
         val bottom = if (end == plan.height) size.height.toDouble() else end * step
-        val systemScaling = filter == DownsampleFilter.OFF
+        val systemScaling = !spatialSpec.enabled
         var sample = plan.sample
-        val firstRow: Int
-        val endRow: Int
+        var firstRow: Int
+        var endRow: Int
+        fun rectForRows(rowStart: Int, rowEnd: Int): Rect = when (rotation) {
+            90 -> Rect(bounds.left + rowStart, bounds.top, bounds.left + rowEnd, bounds.bottom)
+            270 -> Rect(bounds.right - rowEnd, bounds.top, bounds.right - rowStart, bounds.bottom)
+            else -> Rect(bounds.left, bounds.top + rowStart, bounds.right, bounds.top + rowEnd)
+        }
         if (systemScaling) {
             // The decoded bitmap itself becomes the display texture.
             while (size.width.toLong() > 4096L * sample) sample *= 2
@@ -76,20 +114,24 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
             firstRow = rowStart
             endRow = rowEnd
         } else {
-            // Filtered tiles share their sampling grid and carry Lanczos3's full support on each side.
-            val halo = 3 * maxOf(step, sample.toDouble()) + sample
-            firstRow = (floor((top - halo) / sample).toInt() * sample).coerceAtLeast(0)
-            endRow = (ceil((bottom + halo) / sample).toInt() * sample).coerceAtMost(size.height)
+            // Filtered tiles share their sampling grid and expand both source-space descreen
+            // halo, resampling kernel support, and target-space USM halo to eliminate strip seams.
+            val fullHalo = PageResampler.computeSourceHaloRows(spatialSpec, step, sample)
+            firstRow = (floor((top - fullHalo) / sample).toInt() * sample).coerceAtLeast(0)
+            endRow = (ceil((bottom + fullHalo) / sample).toInt() * sample).coerceAtMost(size.height)
+            val probe = rectForRows(firstRow, endRow)
+            if (PageResampler.decodeSample(probe.width(), probe.height()) > sample) {
+                val minimalHalo = 3.0 * maxOf(step, sample.toDouble()) + sample
+                firstRow = (floor((top - minimalHalo) / sample).toInt() * sample).coerceAtLeast(0)
+                endRow = (ceil((bottom + minimalHalo) / sample).toInt() * sample).coerceAtMost(size.height)
+            }
         }
-        val region = when (rotation) {
-            90 -> Rect(bounds.left + firstRow, bounds.top, bounds.left + endRow, bounds.bottom)
-            270 -> Rect(bounds.right - endRow, bounds.top, bounds.right - firstRow, bounds.bottom)
-            else -> Rect(bounds.left, bounds.top + firstRow, bounds.right, bounds.top + endRow)
-        }
+        val region = rectForRows(firstRow, endRow)
         if (PageResampler.decodeSample(region.width(), region.height()) > sample) {
             throw IOException("Strip exceeds decode budget")
         }
         val decoded = decodeRegion(region, sample) ?: throw IOException("Unable to decode strip")
+        val activeLut = colorLut?.takeUnless { it.isIdentity }
         if (systemScaling) {
             var bitmap = decoded
             if (rotation != 0) {
@@ -102,14 +144,52 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
                     if (rotated !== decoded) decoded.recycle()
                 }
             }
+            if (activeLut != null) {
+                if (PageResampler.isCancelled(cancelBuf, jobEpoch)) {
+                    bitmap.recycle()
+                    throw CancellationException("Webtoon strip color filter cancelled")
+                }
+                bitmap = ColorFilteredRegionDecoder.applyLutToDecodedBitmap(bitmap, activeLut)
+            }
             return StripTile(bitmap, ((top - firstRow) / step).toFloat(), ((endRow - bottom) / step).toFloat())
         }
         val decodedHeight = if (rotation == 0) decoded.height else decoded.width
         val decodedScale = decodedHeight.toDouble() / (endRow - firstRow)
-        return StripTile(PageResampler.resizeStrip(
-            decoded, plan.width, end - start, filter, rotation,
-            (top - firstRow) * decodedScale, ((bottom - firstRow) * decodedScale).coerceAtMost(decodedHeight.toDouble()),
-        ))
+        val layoutWidth = plan.width.coerceAtMost(PageResampler.MAX_TARGET_EDGE)
+        val layoutHeight = ((end - start).toDouble() * layoutWidth / plan.width).roundToInt().coerceAtLeast(1)
+        val filtered = PageResampler.renderSpatialDecoded(
+            decoded = decoded,
+            targetW = layoutWidth,
+            targetH = layoutHeight,
+            spatialSpec = spatialSpec,
+            rotation = rotation,
+            top = (top - firstRow) * decodedScale,
+            bottom = ((bottom - firstRow) * decodedScale).coerceAtMost(decodedHeight.toDouble()),
+            cancelBuf = cancelBuf,
+            jobEpoch = jobEpoch,
+            maxTargetPixels = maxTargetPixels,
+            einkMode = einkMode,
+        )
+        if (activeLut != null) {
+            val colored = try {
+                if (filtered.isMutable && filtered.config == Bitmap.Config.ARGB_8888) {
+                    if (!activeLut.applyInPlace(filtered, cancelBuf, jobEpoch)) {
+                        filtered.recycle()
+                        throw CancellationException("Webtoon strip color LUT cancelled")
+                    }
+                    filtered
+                } else {
+                    val copy = activeLut.createColoredCopy(filtered, cancelBuf, jobEpoch)
+                    filtered.recycle()
+                    copy ?: throw CancellationException("Webtoon strip color LUT cancelled")
+                }
+            } catch (t: Throwable) {
+                if (!filtered.isRecycled) filtered.recycle()
+                throw t
+            }
+            return StripTile(colored)
+        }
+        return StripTile(filtered)
     }
 }
 
@@ -130,8 +210,15 @@ internal class WebtoonViewer(
     start: Int,
     startHalf: PageHalf = PageHalf.FULL,
 ) : ReaderViewer {
-    private var downsampleFilter = spec.downsampleFilter
+    private val maxTargetPixels = PageResampler.recommendedMaxTargetPixels(
+        einkMode = spec.einkMode,
+        lowRam = PageResampler.isLowRamDevice(context),
+    )
+    private var spatialSpec: SpatialFilterSpec = spec.effectiveSpatialFilter()
+    private var colorLut: PrecomputedColorLut? = spec.colorLut?.takeUnless { it.isIdentity }
     private var filterRevision = 0
+    private val cancelBuf: ByteBuffer = PageResampler.createCancelBuffer(0)
+    private var filterEpoch = 0
     private var progressHolder: StripHolder? = null
     private val layout = WebtoonLayoutManager(context)
     private var strips = buildStrips()
@@ -267,13 +354,76 @@ internal class WebtoonViewer(
     }
 
     override fun updateDownsampleFilter(filter: DownsampleFilter) {
-        downsampleFilter = filter
+        updateFilterPipeline(SpatialFilterSpec.from(migrateLegacyDownsampleFilter(filter)), colorLut)
+    }
+
+    override fun updateFilterPipeline(spatial: SpatialFilterSpec, colorLut: PrecomputedColorLut?) {
+        val nextSpatial = if (spatial.enabled) {
+            SpatialFilterSpec.from(spatial.toAntiMoireFilter())
+        } else {
+            SpatialFilterSpec.DISABLED
+        }
+        val nextColorLut = colorLut?.takeUnless { it.isIdentity }
+        if (spatialSpec == nextSpatial && this.colorLut?.signature == nextColorLut?.signature) return
+        spatialSpec = nextSpatial
+        this.colorLut = nextColorLut
         filterRevision++
+        filterEpoch++
+        PageResampler.cancelEpoch(cancelBuf, filterEpoch)
         for (index in 0 until recycler.list.childCount) {
             val child = recycler.list.getChildAt(index)
             (recycler.list.getChildViewHolder(child) as? StripHolder)?.image?.setFilterRevision(filterRevision)
         }
         updateViewport()
+    }
+
+    override fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? {
+        if (closed) return null
+        val list = recycler.list
+        for (i in 0 until list.childCount) {
+            val holder = list.getChildViewHolder(list.getChildAt(i)) as? StripHolder ?: continue
+            holder.hitTestBubblePage(viewportX, viewportY)?.let { return it }
+        }
+        return null
+    }
+
+    override fun visibleBubblePages(): List<ViewerBubbleVisiblePage> {
+        if (closed) return emptyList()
+        val list = recycler.list
+        val visible = Rect()
+        val results = mutableListOf<ViewerBubbleVisiblePage>()
+        for (i in 0 until list.childCount) {
+            val child = list.getChildAt(i)
+            val holder = list.getChildViewHolder(child) as? StripHolder ?: continue
+            if (child.getLocalVisibleRect(visible)) {
+                holder.toVisibleBubblePage()?.let(results::add)
+            }
+        }
+        return results
+    }
+
+    override fun alignViewportToBubble(pageNumber: Int, half: PageHalf, viewportRect: RectF) {
+        if (closed) return
+        val viewportHeight = recycler.height
+        if (viewportHeight <= 0 || viewportRect.isEmpty) return
+        val bandTop = viewportHeight * 0.15f
+        val bandBottom = viewportHeight * 0.85f
+        if (viewportRect.top >= bandTop && viewportRect.bottom <= bandBottom) return
+        val dy = if (viewportRect.height() >= bandBottom - bandTop) {
+            (viewportRect.centerY() - viewportHeight * 0.5f).roundToInt()
+        } else if (viewportRect.top < bandTop) {
+            (viewportRect.top - bandTop).roundToInt()
+        } else {
+            (viewportRect.bottom - bandBottom).roundToInt()
+        }
+        if (dy == 0) return
+        val list = recycler.list
+        if (!list.canScrollVertically(if (dy > 0) 1 else -1)) return
+        if (spec.einkMode || !spec.pageTransitions) {
+            list.scrollBy(0, dy)
+        } else {
+            list.smoothScrollBy(0, dy)
+        }
     }
 
     override fun updateTransitionAppearance() = recycler.list.updateTransitionAppearance()
@@ -444,6 +594,10 @@ internal class WebtoonViewer(
             private set
         var edgeColor: Int? = null
             private set
+        var sourceRegion: Rect? = null
+            private set
+        var rotation: Int = 0
+            private set
         val ready: Boolean get() = failure == null && image.visibleTilesReady()
         var failure: Throwable? = null
             private set
@@ -507,7 +661,14 @@ internal class WebtoonViewer(
                         spec.dualPageRotateToFitInvert -> 270
                         else -> 90
                     }
-                    val region = StripRegion(pageImageRegion(source, current.half, spec.cropBorders), rotation)
+                    val regionBounds = pageImageRegion(source, current.half, spec.cropBorders)
+                    val region = StripRegion(regionBounds, rotation)
+                    this@StripHolder.rotation = rotation
+                    this@StripHolder.sourceRegion = if (current.half != PageHalf.FULL || spec.cropBorders) {
+                        Rect(regionBounds)
+                    } else {
+                        null
+                    }
                     val size = region.size
                     if (size.width <= 0 || size.height <= 0) throw IOException("Invalid image dimensions")
                     sizes[current] = size
@@ -521,10 +682,22 @@ internal class WebtoonViewer(
                         for (index in plan.indices) {
                             if (image.has(index, plan)) continue
                             var tile: StripTile? = null
+                            val activeSpatial = spatialSpec
+                            val activeLut = colorLut
+                            val activeEpoch = filterEpoch
                             try {
-                                val filter = downsampleFilter
                                 withContext(decodes) {
-                                    tile = region.decode(plan, index, filter, source::decode)
+                                    tile = region.decode(
+                                        plan = plan,
+                                        index = index,
+                                        spatialSpec = activeSpatial,
+                                        colorLut = activeLut,
+                                        cancelBuf = cancelBuf,
+                                        jobEpoch = activeEpoch,
+                                        maxTargetPixels = maxTargetPixels,
+                                        einkMode = spec.einkMode,
+                                        decodeRegion = source::decode,
+                                    )
                                 }
                                 if (!image.accepts(index, plan)) break
                                 image.put(index, plan, checkNotNull(tile))
@@ -547,8 +720,14 @@ internal class WebtoonViewer(
                                         updateViewport()
                                     }
                                 }
+                            } catch (cancel: CancellationException) {
+                                if (filterEpoch != activeEpoch && !closed) {
+                                    // Filter updated mid-decode; break inner loop and re-check latest plan.
+                                    break
+                                }
+                                throw cancel
                             } finally {
-                                tile?.bitmap?.recycle()
+                                tile?.releaseOwner()
                             }
                         }
                     }
@@ -585,6 +764,67 @@ internal class WebtoonViewer(
         fun hitsAction(parent: View, x: Float, y: Float) =
             error.containsTouch(parent, x, y) || loading.hitsAction(parent, x, y)
 
+        private fun effectiveSize(): PageSize? {
+            val current = strip ?: return null
+            return sizes[current] ?: image.currentImageSize()
+        }
+
+        private fun mapOrientedToViewport(rect: ViewerBubbleRect, size: PageSize): RectF? {
+            if (image.width <= 0 || image.height <= 0 || size.width <= 0 || size.height <= 0) return null
+            val sx = image.width.toFloat() / size.width.toFloat()
+            val sy = image.height.toFloat() / size.height.toFloat()
+            val tl = childToAncestorPoint(image, recycler, rect.x * sx, rect.y * sy) ?: return null
+            val br = childToAncestorPoint(image, recycler, (rect.x + rect.width) * sx, (rect.y + rect.height) * sy) ?: return null
+            return RectF(
+                minOf(tl.x, br.x),
+                minOf(tl.y, br.y),
+                maxOf(tl.x, br.x),
+                maxOf(tl.y, br.y),
+            )
+        }
+
+        fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? {
+            val current = strip ?: return null
+            val size = effectiveSize() ?: return null
+            if (image.width <= 0 || image.height <= 0 || size.width <= 0 || size.height <= 0) return null
+            val imgPoint = ancestorToChildPoint(image, recycler, viewportX, viewportY) ?: return null
+            if (imgPoint.x < 0f || imgPoint.x > image.width || imgPoint.y < 0f || imgPoint.y > image.height) {
+                return null
+            }
+            val oriented = PointF(
+                imgPoint.x * size.width.toFloat() / image.width.toFloat(),
+                imgPoint.y * size.height.toFloat() / image.height.toFloat(),
+            )
+            val contentScale = image.width.toFloat() / size.width.toFloat()
+            return ViewerBubblePageHit(
+                page = current.page,
+                half = current.half,
+                rotation = rotation,
+                sourceRegion = sourceRegion?.let(::Rect),
+                effectiveSize = size,
+                orientedPoint = oriented,
+                contentScale = contentScale,
+                isManuallyZoomed = recycler.currentScale > 1.03f,
+                spatialBase = null,
+                orientedToViewport = { rect -> mapOrientedToViewport(rect, size) },
+            )
+        }
+
+        fun toVisibleBubblePage(): ViewerBubbleVisiblePage? {
+            val current = strip ?: return null
+            val size = effectiveSize() ?: return null
+            if (image.width <= 0 || image.height <= 0 || size.width <= 0 || size.height <= 0) return null
+            return ViewerBubbleVisiblePage(
+                page = current.page,
+                half = current.half,
+                rotation = rotation,
+                sourceRegion = sourceRegion?.let(::Rect),
+                effectiveSize = size,
+                spatialBase = null,
+                orientedToViewport = { rect -> mapOrientedToViewport(rect, size) },
+            )
+        }
+
         private fun fail(problem: Throwable) {
             failure = problem
             updateViewport()
@@ -598,6 +838,8 @@ internal class WebtoonViewer(
             requests = null
             image.onRegionChanged = null
             image.clear()
+            sourceRegion = null
+            rotation = 0
             edgeColor = null
             failure = null
             loading.visibility = View.VISIBLE
@@ -652,6 +894,7 @@ private class WebtoonRecyclerView(
         })
     }
     private var scale = 1f
+    val currentScale: Float get() = scale
     private var offset = 0f
     private var downX = 0f
     private var downY = 0f
@@ -836,6 +1079,8 @@ internal class StripImageView(context: Context) : View(context) {
     private val destination = RectF()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
+    fun currentImageSize(): PageSize? = imageSize
+
     fun setSize(size: PageSize?) {
         if (imageSize != size) {
             imageSize = size
@@ -893,7 +1138,7 @@ internal class StripImageView(context: Context) : View(context) {
         while (iterator.hasNext()) {
             val entry = iterator.next()
             if (entry.key !in plan.indices) {
-                entry.value.strip.bitmap.recycle()
+                entry.value.strip.releaseOwner()
                 iterator.remove()
             }
         }
@@ -912,10 +1157,10 @@ internal class StripImageView(context: Context) : View(context) {
 
     fun put(index: Int, plan: Plan, strip: StripTile) {
         if (accepts(index, plan)) {
-            bitmaps.put(index, Tile(strip, plan.filterRevision))?.strip?.bitmap?.recycle()
+            bitmaps.put(index, Tile(strip, plan.filterRevision))?.strip?.releaseOwner()
             invalidate()
         } else {
-            strip.bitmap.recycle()
+            strip.releaseOwner()
         }
     }
 
@@ -926,10 +1171,12 @@ internal class StripImageView(context: Context) : View(context) {
             val end = plan.endOf(index)
             val strip = tile.strip
             destination.set(0f, start - strip.extraTop, plan.width.toFloat(), end + strip.extraBottom)
-            val state = canvas.save()
-            canvas.clipRect(0, start, plan.width, end)
-            canvas.drawBitmap(strip.bitmap, null, destination, paint)
-            canvas.restoreToCount(state)
+            strip.retained.withBitmap { bmp ->
+                val state = canvas.save()
+                canvas.clipRect(0, start, plan.width, end)
+                canvas.drawBitmap(bmp, null, destination, paint)
+                canvas.restoreToCount(state)
+            }
         }
     }
 
@@ -940,7 +1187,7 @@ internal class StripImageView(context: Context) : View(context) {
     }
 
     private fun clearTiles() {
-        bitmaps.values.forEach { it.strip.bitmap.recycle() }
+        bitmaps.values.forEach { it.strip.releaseOwner() }
         bitmaps.clear()
         lastPlan = null
         invalidate()

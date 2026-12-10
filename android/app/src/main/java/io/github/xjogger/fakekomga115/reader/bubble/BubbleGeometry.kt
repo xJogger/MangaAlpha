@@ -1,0 +1,710 @@
+/*
+ * Copyright (C) fake-komga-115 contributors
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+package io.github.xjogger.fakekomga115.reader.bubble
+
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Uniquely identifies a logical rendered page slot across all geometry-altering transforms
+ * (book, page, half-split, border crop, rotation, and effective dimensions).
+ *
+ * [toSourceToken] strictly matches the §6.9 cache key format:
+ * `<detector.id>@<detector.version>|<slotSpec>|<effectiveW>x<effectiveH>|<bookId>/<pageNumber>`
+ */
+internal data class BubblePageSlotKey(
+    val bookId: String,
+    val pageNumber: Int,
+    val half: PageHalf = PageHalf.FULL,
+    val cropBorders: Boolean = false,
+    val rotation: Int = 0,
+    val effectiveW: Int,
+    val effectiveH: Int,
+) {
+    fun toSourceToken(detectorId: String, version: String): String {
+        val rot = BubbleGeometry.normalizeRotation(rotation)
+        val slotSpec = "$bookId:$pageNumber:${half.name}:${if (cropBorders) 1 else 0}:$rot"
+        return "$detectorId@$version|$slotSpec|${effectiveW}x${effectiveH}|$bookId/$pageNumber"
+    }
+}
+
+/**
+ * Safe-area / display-cutout insets in dp.
+ */
+internal data class BubblePopupInsets(
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f,
+    val left: Float = 0f,
+) {
+    fun normalized(): BubblePopupInsets = BubblePopupInsets(
+        top = top.takeIf { it.isFinite() && it > 0f } ?: 0f,
+        right = right.takeIf { it.isFinite() && it > 0f } ?: 0f,
+        bottom = bottom.takeIf { it.isFinite() && it > 0f } ?: 0f,
+        left = left.takeIf { it.isFinite() && it > 0f } ?: 0f,
+    )
+
+    companion object {
+        val ZERO = BubblePopupInsets()
+
+        fun fromPx(rect: Rect, density: Float): BubblePopupInsets {
+            val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+            return BubblePopupInsets(
+                top = max(0f, rect.top / d),
+                right = max(0f, rect.right / d),
+                bottom = max(0f, rect.bottom / d),
+                left = max(0f, rect.left / d),
+            )
+        }
+    }
+}
+
+internal data class BubblePopupScaleInput(
+    val cropWidth: Float,
+    val cropHeight: Float,
+    /** Rendered dp per effective page pixel (i.e. renderedPageWidthDp / effectiveW). */
+    val contentScale: Float,
+    val viewportWidthDp: Float,
+    val viewportHeightDp: Float,
+    val insetsDp: BubblePopupInsets = BubblePopupInsets.ZERO,
+    val marginDp: Float = BubbleGeometry.DEFAULT_MARGIN_DP,
+    /** `<= 0f` selects automatic magnification aligned with web `0.65x` (`1.95x` at 3:1). */
+    val zoom: Float = ReaderBubbleConfig.AUTO_ZOOM,
+    val paddingDp: Float = BubbleGeometry.DEFAULT_PADDING_DP,
+    val minCardWidthDp: Float = BubbleGeometry.DEFAULT_MIN_CARD_WIDTH_DP,
+    val footerHeightDp: Float = BubbleGeometry.DEFAULT_FOOTER_HEIGHT_DP,
+    val density: Float = 1f,
+    val maxCanvasLongSidePx: Int = BubbleGeometry.MAX_CANVAS_LONG_SIDE_PX,
+    val maxCanvasPixels: Int = BubbleGeometry.MAX_CANVAS_PIXELS,
+)
+
+internal data class BubblePopupScaleResult(
+    val contentWidthDp: Float,
+    val contentHeightDp: Float,
+    val cardWidthDp: Float,
+    val cardHeightDp: Float,
+    val canvasWidthPx: Int,
+    val canvasHeightPx: Int,
+    val scale: Float,
+    val density: Float,
+)
+
+internal enum class BubblePopupPlacement {
+    ABOVE,
+    BELOW,
+    LEFT,
+    RIGHT,
+    CENTERED,
+}
+
+internal data class BubblePopupPlacementResult(
+    val xDp: Float,
+    val yDp: Float,
+    val placement: BubblePopupPlacement,
+    /** 0..1 estimate of how well the card fit in the selected placement. */
+    val fit: Float,
+)
+
+/**
+ * Four-layer coordinate geometry for the Android comic speech-bubble magnifier:
+ * 1. Decoder raw pixel coordinates (unrotated archive image space, before split/rotation)
+ * 2. Effective logical page coordinates (`[0, effectiveW] x [0, effectiveH]`)
+ * 3. Viewport-rendered page content box (px / dp on screen)
+ * 4. Magnifier popup card scale & display-cutout-safe placement (dp + capped canvas px)
+ */
+internal object BubbleGeometry {
+    const val AUTO_ZOOM_MULTIPLIER: Double = 0.65
+    const val MIN_ZOOM: Double = 1.5
+    const val MAX_ZOOM: Double = 3.0
+    const val DEFAULT_PADDING_DP: Float = 12f
+    const val DEFAULT_MIN_CARD_WIDTH_DP: Float = 176f
+    const val DEFAULT_FOOTER_HEIGHT_DP: Float = 44f
+    const val DEFAULT_MARGIN_DP: Float = 8f
+    const val DEFAULT_GAP_DP: Float = 14f
+    const val MAX_CANVAS_LONG_SIDE_PX: Int = 1024
+    const val MAX_CANVAS_PIXELS: Int = 786_432
+    const val TAP_BORDER_TOLERANCE_DP: Float = 6f
+
+    fun normalizeRotation(rotation: Int): Int {
+        val mod = ((rotation % 360) + 360) % 360
+        return when (mod) {
+            90, 180, 270 -> mod
+            else -> 0
+        }
+    }
+
+    /**
+     * Maps a crop [Rect] in effective (post-split, post-rotation) logical coordinates
+     * `[0, effectiveW] x [0, effectiveH]` inversely back to unrotated decoder raw coordinates.
+     *
+     * Strictly matches Android `Matrix.setRotate(rotation)` (clockwise in y-down space) and
+     * `SubsamplingScaleImageView` `ImageRotation` (`0° / 90° / 270°`, plus `180°` completeness):
+     * - `0°`:   `u = ex`,                 `v = ey`
+     * - `90°`:  `u = ey`,                 `v = effectiveW - ex`
+     * - `180°`: `u = effectiveW - ex`,    `v = effectiveH - ey`
+     * - `270°`: `u = effectiveH - ey`,    `v = ex`
+     */
+    fun effectiveCropToDecoderRegion(
+        crop: Rect,
+        sourceRegion: Rect?,
+        effectiveW: Int,
+        effectiveH: Int,
+        rotation: Int,
+    ): Rect {
+        if (effectiveW <= 0 || effectiveH <= 0) return Rect(0, 0, 0, 0)
+
+        val cl = crop.left.coerceIn(0, effectiveW)
+        val ct = crop.top.coerceIn(0, effectiveH)
+        val cr = crop.right.coerceIn(cl, effectiveW)
+        val cb = crop.bottom.coerceIn(ct, effectiveH)
+        if (cr <= cl || cb <= ct) return Rect(0, 0, 0, 0)
+
+        val rot = normalizeRotation(rotation)
+        val swapped = rot == 90 || rot == 270
+        val hasSourceRegion = sourceRegion != null && !sourceRegion.isEmpty
+        val originX = if (hasSourceRegion) sourceRegion!!.left else 0
+        val originY = if (hasSourceRegion) sourceRegion!!.top else 0
+        val rawW = when {
+            hasSourceRegion -> sourceRegion!!.width()
+            swapped -> effectiveH
+            else -> effectiveW
+        }
+        val rawH = when {
+            hasSourceRegion -> sourceRegion!!.height()
+            swapped -> effectiveW
+            else -> effectiveH
+        }
+        if (rawW <= 0 || rawH <= 0) return Rect(0, 0, 0, 0)
+
+        val u0: Int
+        val u1: Int
+        val v0: Int
+        val v1: Int
+        when (rot) {
+            90 -> {
+                u0 = mapSpan(ct, effectiveH, rawW)
+                u1 = mapSpan(cb, effectiveH, rawW)
+                v0 = mapSpan(effectiveW - cr, effectiveW, rawH)
+                v1 = mapSpan(effectiveW - cl, effectiveW, rawH)
+            }
+            180 -> {
+                u0 = mapSpan(effectiveW - cr, effectiveW, rawW)
+                u1 = mapSpan(effectiveW - cl, effectiveW, rawW)
+                v0 = mapSpan(effectiveH - cb, effectiveH, rawH)
+                v1 = mapSpan(effectiveH - ct, effectiveH, rawH)
+            }
+            270 -> {
+                u0 = mapSpan(effectiveH - cb, effectiveH, rawW)
+                u1 = mapSpan(effectiveH - ct, effectiveH, rawW)
+                v0 = mapSpan(cl, effectiveW, rawH)
+                v1 = mapSpan(cr, effectiveW, rawH)
+            }
+            else -> {
+                u0 = mapSpan(cl, effectiveW, rawW)
+                u1 = mapSpan(cr, effectiveW, rawW)
+                v0 = mapSpan(ct, effectiveH, rawH)
+                v1 = mapSpan(cb, effectiveH, rawH)
+            }
+        }
+
+        val leftLocal = u0.coerceIn(0, rawW - 1)
+        val topLocal = v0.coerceIn(0, rawH - 1)
+        val rightLocal = max(leftLocal + 1, u1.coerceIn(0, rawW))
+        val bottomLocal = max(topLocal + 1, v1.coerceIn(0, rawH))
+        return Rect(
+            originX + leftLocal,
+            originY + topLocal,
+            originX + rightLocal,
+            originY + bottomLocal,
+        )
+    }
+
+    /**
+     * Forward counterpart to [effectiveCropToDecoderRegion]: maps a rectangle in unrotated
+     * decoder raw coordinates into effective logical page coordinates `[0, effectiveW] x [0, effectiveH]`.
+     */
+    fun decoderRegionToEffectiveRect(
+        decoderRegion: Rect,
+        sourceRegion: Rect?,
+        effectiveW: Int,
+        effectiveH: Int,
+        rotation: Int,
+    ): Rect {
+        if (effectiveW <= 0 || effectiveH <= 0) return Rect(0, 0, 0, 0)
+        val rot = normalizeRotation(rotation)
+        val swapped = rot == 90 || rot == 270
+        val hasSourceRegion = sourceRegion != null && !sourceRegion.isEmpty
+        val originX = if (hasSourceRegion) sourceRegion!!.left else 0
+        val originY = if (hasSourceRegion) sourceRegion!!.top else 0
+        val rawW = when {
+            hasSourceRegion -> sourceRegion!!.width()
+            swapped -> effectiveH
+            else -> effectiveW
+        }
+        val rawH = when {
+            hasSourceRegion -> sourceRegion!!.height()
+            swapped -> effectiveW
+            else -> effectiveH
+        }
+        if (rawW <= 0 || rawH <= 0) return Rect(0, 0, 0, 0)
+
+        val u0 = (decoderRegion.left - originX).coerceIn(0, rawW)
+        val v0 = (decoderRegion.top - originY).coerceIn(0, rawH)
+        val u1 = (decoderRegion.right - originX).coerceIn(u0, rawW)
+        val v1 = (decoderRegion.bottom - originY).coerceIn(v0, rawH)
+        if (u1 <= u0 || v1 <= v0) return Rect(0, 0, 0, 0)
+
+        val ex0: Int
+        val ex1: Int
+        val ey0: Int
+        val ey1: Int
+        when (rot) {
+            90 -> {
+                ex0 = mapSpan(rawH - v1, rawH, effectiveW)
+                ex1 = mapSpan(rawH - v0, rawH, effectiveW)
+                ey0 = mapSpan(u0, rawW, effectiveH)
+                ey1 = mapSpan(u1, rawW, effectiveH)
+            }
+            180 -> {
+                ex0 = mapSpan(rawW - u1, rawW, effectiveW)
+                ex1 = mapSpan(rawW - u0, rawW, effectiveW)
+                ey0 = mapSpan(rawH - v1, rawH, effectiveH)
+                ey1 = mapSpan(rawH - v0, rawH, effectiveH)
+            }
+            270 -> {
+                ex0 = mapSpan(v0, rawH, effectiveW)
+                ex1 = mapSpan(v1, rawH, effectiveW)
+                ey0 = mapSpan(rawW - u1, rawW, effectiveH)
+                ey1 = mapSpan(rawW - u0, rawW, effectiveH)
+            }
+            else -> {
+                ex0 = mapSpan(u0, rawW, effectiveW)
+                ex1 = mapSpan(u1, rawW, effectiveW)
+                ey0 = mapSpan(v0, rawH, effectiveH)
+                ey1 = mapSpan(v1, rawH, effectiveH)
+            }
+        }
+
+        val left = ex0.coerceIn(0, effectiveW - 1)
+        val top = ey0.coerceIn(0, effectiveH - 1)
+        val right = max(left + 1, ex1.coerceIn(0, effectiveW))
+        val bottom = max(top + 1, ey1.coerceIn(0, effectiveH))
+        return Rect(left, top, right, bottom)
+    }
+
+    /**
+     * Maps a viewport-space point (px) into effective logical page coordinates, or `null`
+     * if outside the rendered page content box.
+     */
+    fun viewportToEffective(
+        viewX: Float,
+        viewY: Float,
+        contentRectPx: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): PointF? {
+        if (effectiveW <= 0 || effectiveH <= 0 || contentRectPx.width() <= 0f || contentRectPx.height() <= 0f) {
+            return null
+        }
+        val ex = (viewX - contentRectPx.left) * effectiveW / contentRectPx.width()
+        val ey = (viewY - contentRectPx.top) * effectiveH / contentRectPx.height()
+        if (!ex.isFinite() || !ey.isFinite()) return null
+        if (ex < 0f || ey < 0f || ex > effectiveW || ey > effectiveH) return null
+        return PointF(ex, ey)
+    }
+
+    /**
+     * Maps a [BubbleCandidate] in effective logical coordinates into viewport-space dp.
+     */
+    fun effectiveBubbleToViewportDp(
+        bubble: BubbleCandidate,
+        contentRectPx: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+        density: Float,
+    ): RectF {
+        val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        if (effectiveW <= 0 || effectiveH <= 0 || contentRectPx.width() <= 0f || contentRectPx.height() <= 0f) {
+            return RectF()
+        }
+        val sx = contentRectPx.width() / effectiveW
+        val sy = contentRectPx.height() / effectiveH
+        return RectF(
+            (contentRectPx.left + bubble.x * sx) / d,
+            (contentRectPx.top + bubble.y * sy) / d,
+            (contentRectPx.left + (bubble.x + bubble.width) * sx) / d,
+            (contentRectPx.top + (bubble.y + bubble.height) * sy) / d,
+        )
+    }
+
+    /**
+     * Converts a physical finger border tolerance in dp (default `6dp`) to effective logical pixels.
+     */
+    fun toleranceDpToEffectivePx(
+        toleranceDp: Float,
+        contentRectPx: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+        density: Float,
+    ): Float {
+        if (effectiveW <= 0 || effectiveH <= 0 || contentRectPx.width() <= 0f || contentRectPx.height() <= 0f) {
+            return max(0f, toleranceDp)
+        }
+        val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
+        val renderedScale = min(contentRectPx.width() / effectiveW, contentRectPx.height() / effectiveH)
+            .coerceAtLeast(0.01f)
+        return (max(0f, toleranceDp) * d) / renderedScale
+    }
+
+    /**
+     * Computes a padded crop [Rect] in effective page pixels around [bubble], aligned with
+     * `web/reader/host/BubbleGeometry.ts#computeCropRect` (`18%` for dark bubbles, `14%` otherwise).
+     */
+    fun computeBubbleCropRect(
+        bubble: BubbleCandidate,
+        effectiveW: Int,
+        effectiveH: Int,
+        paddingRatio: Float = if (bubble.kind == BubbleKind.INVERTED_DARK) 0.18f else 0.14f,
+    ): Rect? {
+        if (effectiveW <= 0 || effectiveH <= 0) return null
+        val x0 = bubble.x.coerceIn(0f, effectiveW.toFloat())
+        val y0 = bubble.y.coerceIn(0f, effectiveH.toFloat())
+        val x1 = (bubble.x + bubble.width).coerceIn(x0, effectiveW.toFloat())
+        val y1 = (bubble.y + bubble.height).coerceIn(y0, effectiveH.toFloat())
+        val w = x1 - x0
+        val h = y1 - y0
+        if (w <= 0f || h <= 0f) return null
+
+        val maxPad = max(8, min(36, (min(effectiveW, effectiveH) * 0.08f).roundToInt()))
+        val padding = (max(w, h) * paddingRatio).roundToInt().coerceIn(8, maxPad)
+        val left = floor(x0 - padding).toInt().coerceIn(0, effectiveW - 1)
+        val top = floor(y0 - padding).toInt().coerceIn(0, effectiveH - 1)
+        val right = max(left + 1, ceil(x1 + padding).toInt().coerceIn(0, effectiveW))
+        val bottom = max(top + 1, ceil(y1 + padding).toInt().coerceIn(0, effectiveH))
+        return Rect(left, top, right, bottom)
+    }
+
+    /**
+     * Maps an effective-space crop rectangle into a (possibly downsampled) displayed bitmap's
+     * pixel bounds `[0, bitmapW] x [0, bitmapH]`.
+     */
+    fun effectiveRectToBitmapRect(
+        crop: Rect,
+        effectiveW: Int,
+        effectiveH: Int,
+        bitmapW: Int,
+        bitmapH: Int,
+    ): Rect {
+        if (effectiveW <= 0 || effectiveH <= 0 || bitmapW <= 0 || bitmapH <= 0) {
+            return Rect(0, 0, 0, 0)
+        }
+        val left = floor(crop.left.toDouble() * bitmapW / effectiveW).toInt().coerceIn(0, bitmapW - 1)
+        val top = floor(crop.top.toDouble() * bitmapH / effectiveH).toInt().coerceIn(0, bitmapH - 1)
+        val right = max(left + 1, ceil(crop.right.toDouble() * bitmapW / effectiveW).toInt().coerceIn(0, bitmapW))
+        val bottom = max(top + 1, ceil(crop.bottom.toDouble() * bitmapH / effectiveH).toInt().coerceIn(0, bitmapH))
+        return Rect(left, top, right, bottom)
+    }
+
+    /**
+     * Computes an edge-clamped local search ROI in bitmap pixel coordinates without truncating
+     * the window width near page edges (mirrors `computeLocalBubbleBounds` in C++ / web).
+     */
+    fun computeLocalSearchRoi(
+        tapEffectiveX: Float,
+        tapEffectiveY: Float,
+        effectiveW: Int,
+        effectiveH: Int,
+        bitmapW: Int,
+        bitmapH: Int,
+        minRadius: Int = 240,
+        maxRadius: Int = 384,
+        ratio: Float = 0.45f,
+    ): Rect? {
+        if (effectiveW <= 0 || effectiveH <= 0 || bitmapW <= 0 || bitmapH <= 0) return null
+        val bx = (tapEffectiveX * bitmapW / effectiveW).coerceIn(0f, bitmapW.toFloat())
+        val by = (tapEffectiveY * bitmapH / effectiveH).coerceIn(0f, bitmapH.toFloat())
+        val radius = (ratio * min(bitmapW, bitmapH)).roundToInt().coerceIn(minRadius, maxRadius)
+        val sw = min(bitmapW, radius * 2)
+        val sh = min(bitmapH, radius * 2)
+        val sx = floor(bx - sw / 2f).toInt().coerceIn(0, max(0, bitmapW - sw))
+        val sy = floor(by - sh / 2f).toInt().coerceIn(0, max(0, bitmapH - sh))
+        if (sw <= 0 || sh <= 0) return null
+        return Rect(sx, sy, sx + sw, sy + sh)
+    }
+
+    /**
+     * Hit-tests ([px], [py]) against [bubbles] strictly using shortest Euclidean distance to
+     * rectangle borders (NEVER center distance).
+     *
+     * Priority:
+     * 1. Any bubble containing ([px], [py]) (`borderDistanceTo <= 0f`), choosing the smallest-area
+     *    inner bubble first (ties broken by higher score).
+     * 2. Otherwise the nearest bubble with `borderDistanceTo <= tolerancePx` (ties broken by
+     *    smaller area, then higher score).
+     */
+    fun findBubbleAt(
+        bubbles: List<BubbleCandidate>,
+        px: Float,
+        py: Float,
+        tolerancePx: Float,
+    ): BubbleCandidate? {
+        if (bubbles.isEmpty() || !px.isFinite() || !py.isFinite()) return null
+        val tol = if (tolerancePx.isFinite()) max(0f, tolerancePx) else 0f
+
+        var bestInside: BubbleCandidate? = null
+        var bestInsideArea = Float.POSITIVE_INFINITY
+        var bestOutside: BubbleCandidate? = null
+        var bestOutsideDist = Float.POSITIVE_INFINITY
+
+        for (bubble in bubbles) {
+            val dist = bubble.borderDistanceTo(px, py)
+            if (dist <= 0f) {
+                val area = bubble.area
+                if (bestInside == null ||
+                    area < bestInsideArea - 1e-3f ||
+                    (kotlin.math.abs(area - bestInsideArea) <= 1e-3f && bubble.score > bestInside.score)
+                ) {
+                    bestInside = bubble
+                    bestInsideArea = area
+                }
+            } else if (bestInside == null && dist <= tol) {
+                if (bestOutside == null ||
+                    dist < bestOutsideDist - 1e-3f ||
+                    (kotlin.math.abs(dist - bestOutsideDist) <= 1e-3f && bubble.area < bestOutside.area)
+                ) {
+                    bestOutside = bubble
+                    bestOutsideDist = dist
+                }
+            }
+        }
+        return bestInside ?: bestOutside
+    }
+
+    /**
+     * Computes magnifier card size and capped canvas pixel dimensions.
+     *
+     * Aligned 1:1 with `web/reader/host/BubbleGeometry.ts#computePopupScale`:
+     * - Automatic zoom uses `0.65 * min(viewportW / contentW, viewportH / contentH)` clamped to
+     *   `[1.5, 3.0]` and rounded to 2 decimal places (`1.95x` at 3:1 viewport-to-bubble ratio).
+     * - Tiny bubbles widen only `cardWidthDp` up to `minCardWidthDp` (`176dp`) without stretching
+     *   `contentWidthDp` / `contentHeightDp`.
+     * - Canvas pixel memory is hard-capped to long side `<= 1024px` and pixels `<= 786,432`.
+     */
+    fun computeBubblePopupScale(input: BubblePopupScaleInput): BubblePopupScaleResult {
+        val padding = max(0f, input.paddingDp)
+        val minCardWidth = max(0f, input.minCardWidthDp)
+        val footerHeight = max(0f, input.footerHeightDp)
+        val insets = input.insetsDp.normalized()
+        val margin = max(0f, input.marginDp)
+
+        val availW = max(1f, input.viewportWidthDp - insets.left - insets.right - margin * 2f)
+        val availH = max(1f, input.viewportHeightDp - insets.top - insets.bottom - margin * 2f)
+        val innerAvailW = max(1f, availW - 2f * padding)
+        val innerAvailH = max(1f, availH - 2f * padding - footerHeight)
+
+        val safeContentScale = if (input.contentScale.isFinite()) max(0.01f, input.contentScale) else 1f
+        val contentW = max(1f, input.cropWidth * safeContentScale).toDouble()
+        val contentH = max(1f, input.cropHeight * safeContentScale).toDouble()
+        val fitScale = min(innerAvailW / contentW, innerAvailH / contentH)
+
+        val requested = if (!input.zoom.isFinite() || input.zoom <= 0f) {
+            val ratio = min(input.viewportWidthDp / contentW, input.viewportHeightDp / contentH)
+            val clamped = (AUTO_ZOOM_MULTIPLIER * ratio).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            (clamped * 100.0).roundToInt() / 100.0
+        } else {
+            input.zoom.toDouble().coerceIn(MIN_ZOOM, MAX_ZOOM)
+        }
+
+        val safeRequested = if (requested.isFinite() && requested > 0.0) requested else MIN_ZOOM
+        var scale = min(safeRequested, fitScale)
+        if (fitScale < 1.0) scale = fitScale
+        if (!scale.isFinite() || scale <= 0.0) scale = min(1.0, fitScale)
+
+        val scaledContentW = max(1.0, contentW * scale).toFloat()
+        val scaledContentH = max(1.0, contentH * scale).toFloat()
+        val cardWidth = max(scaledContentW + 2f * padding, min(availW, minCardWidth))
+        val cardHeight = scaledContentH + 2f * padding + footerHeight
+
+        val dpr = (if (input.density.isFinite()) input.density else 1f).coerceIn(1f, 3f)
+        val maxLongSide = max(1, input.maxCanvasLongSidePx)
+        val maxPixels = max(1, input.maxCanvasPixels).toLong()
+
+        var canvasW = max(1, (scaledContentW * dpr).roundToInt())
+        var canvasH = max(1, (scaledContentH * dpr).roundToInt())
+        val longSide = max(canvasW, canvasH)
+        val longSideLimit = if (longSide > maxLongSide) maxLongSide.toDouble() / longSide else 1.0
+        val pixelCount = canvasW.toLong() * canvasH.toLong()
+        val pixelLimit = if (pixelCount > maxPixels) {
+            sqrt(maxPixels.toDouble() / max(1L, pixelCount))
+        } else {
+            1.0
+        }
+        val canvasScale = min(1.0, min(longSideLimit, pixelLimit))
+        if (canvasScale < 1.0) {
+            canvasW = max(1, floor(canvasW * canvasScale).toInt())
+            canvasH = max(1, floor(canvasH * canvasScale).toInt())
+        }
+
+        return BubblePopupScaleResult(
+            contentWidthDp = scaledContentW,
+            contentHeightDp = scaledContentH,
+            cardWidthDp = cardWidth,
+            cardHeightDp = cardHeight,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            scale = scale.toFloat(),
+            density = dpr,
+        )
+    }
+
+    /**
+     * Convenience overload accepting direct named arguments.
+     */
+    fun computeBubblePopupScale(
+        cropWidth: Float,
+        cropHeight: Float,
+        contentScale: Float,
+        viewportWidthDp: Float,
+        viewportHeightDp: Float,
+        insetsDp: BubblePopupInsets = BubblePopupInsets.ZERO,
+        marginDp: Float = DEFAULT_MARGIN_DP,
+        zoom: Float = ReaderBubbleConfig.AUTO_ZOOM,
+        paddingDp: Float = DEFAULT_PADDING_DP,
+        minCardWidthDp: Float = DEFAULT_MIN_CARD_WIDTH_DP,
+        footerHeightDp: Float = DEFAULT_FOOTER_HEIGHT_DP,
+        density: Float = 1f,
+        maxCanvasLongSidePx: Int = MAX_CANVAS_LONG_SIDE_PX,
+        maxCanvasPixels: Int = MAX_CANVAS_PIXELS,
+    ): BubblePopupScaleResult = computeBubblePopupScale(
+        BubblePopupScaleInput(
+            cropWidth = cropWidth,
+            cropHeight = cropHeight,
+            contentScale = contentScale,
+            viewportWidthDp = viewportWidthDp,
+            viewportHeightDp = viewportHeightDp,
+            insetsDp = insetsDp,
+            marginDp = marginDp,
+            zoom = zoom,
+            paddingDp = paddingDp,
+            minCardWidthDp = minCardWidthDp,
+            footerHeightDp = footerHeightDp,
+            density = density,
+            maxCanvasLongSidePx = maxCanvasLongSidePx,
+            maxCanvasPixels = maxCanvasPixels,
+        ),
+    )
+
+    /**
+     * Places the magnifier card inside the display-cutout-safe viewport while preferring a side
+     * that completely avoids covering [sourceDp] (`ABOVE`, `BELOW`, `LEFT`, `RIGHT`).
+     *
+     * When none of the 4 sides has room to clear [sourceDp], degrades cleanly to `CENTERED`
+     * clamped inside `[leftBound, rightBound - cardWidthDp] x [topBound, bottomBound - cardHeightDp]`
+     * so the card never overflows the safe viewport.
+     */
+    fun chooseBubblePopupPlacement(
+        sourceDp: RectF,
+        cardWidthDp: Float,
+        cardHeightDp: Float,
+        viewportWidthDp: Float,
+        viewportHeightDp: Float,
+        insetsDp: BubblePopupInsets = BubblePopupInsets.ZERO,
+        gapDp: Float = DEFAULT_GAP_DP,
+        marginDp: Float = DEFAULT_MARGIN_DP,
+    ): BubblePopupPlacementResult {
+        val insets = insetsDp.normalized()
+        val gap = max(0f, gapDp)
+        val margin = max(0f, marginDp)
+
+        val leftBound = insets.left + margin
+        val rightBound = viewportWidthDp - insets.right - margin
+        val topBound = insets.top + margin
+        val bottomBound = viewportHeightDp - insets.bottom - margin
+
+        val maxX = max(leftBound, rightBound - cardWidthDp)
+        val maxY = max(topBound, bottomBound - cardHeightDp)
+
+        val centerX = sourceDp.centerX()
+        val centerY = sourceDp.centerY()
+
+        data class CandidateDir(
+            val placement: BubblePopupPlacement,
+            val space: Float,
+            val dimension: Float,
+            val x: Float,
+            val y: Float,
+        )
+
+        val directions = listOf(
+            CandidateDir(
+                placement = BubblePopupPlacement.ABOVE,
+                space = sourceDp.top - gap - topBound,
+                dimension = cardHeightDp,
+                x = centerX - cardWidthDp / 2f,
+                y = sourceDp.top - gap - cardHeightDp,
+            ),
+            CandidateDir(
+                placement = BubblePopupPlacement.BELOW,
+                space = bottomBound - (sourceDp.bottom + gap),
+                dimension = cardHeightDp,
+                x = centerX - cardWidthDp / 2f,
+                y = sourceDp.bottom + gap,
+            ),
+            CandidateDir(
+                placement = BubblePopupPlacement.LEFT,
+                space = sourceDp.left - gap - leftBound,
+                dimension = cardWidthDp,
+                x = sourceDp.left - gap - cardWidthDp,
+                y = centerY - cardHeightDp / 2f,
+            ),
+            CandidateDir(
+                placement = BubblePopupPlacement.RIGHT,
+                space = rightBound - (sourceDp.right + gap),
+                dimension = cardWidthDp,
+                x = sourceDp.right + gap,
+                y = centerY - cardHeightDp / 2f,
+            ),
+        )
+
+        val fitting = directions.firstOrNull { it.space >= max(1f, it.dimension) - 1e-3f }
+        if (fitting != null) {
+            return BubblePopupPlacementResult(
+                xDp = fitting.x.coerceIn(leftBound, maxX),
+                yDp = fitting.y.coerceIn(topBound, maxY),
+                placement = fitting.placement,
+                fit = 1f,
+            )
+        }
+
+        val bestPartialFit = directions.maxOf { (it.space / max(1f, it.dimension)).coerceIn(0f, 1f) }
+        val safeW = max(0f, rightBound - leftBound)
+        val safeH = max(0f, bottomBound - topBound)
+        val centeredX = (leftBound + (safeW - cardWidthDp) / 2f).coerceIn(leftBound, maxX)
+        val centeredY = (topBound + (safeH - cardHeightDp) / 2f).coerceIn(topBound, maxY)
+        return BubblePopupPlacementResult(
+            xDp = centeredX,
+            yDp = centeredY,
+            placement = BubblePopupPlacement.CENTERED,
+            fit = bestPartialFit,
+        )
+    }
+
+    private fun mapSpan(value: Int, fromSpan: Int, toSpan: Int): Int {
+        if (fromSpan == toSpan) return value
+        return (value.toDouble() * toSpan / fromSpan).roundToInt()
+    }
+}

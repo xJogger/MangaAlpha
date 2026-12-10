@@ -3,9 +3,18 @@ package io.github.xjogger.fakekomga115.reader.viewer
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import io.github.xjogger.fakekomga115.reader.model.ReaderAntiMoireFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderColorToneFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderLevelFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
+import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
+import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
+import kotlinx.coroutines.CancellationException
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -176,6 +185,181 @@ class PageResamplerTest {
             assertTrue(source.isRecycled)
         } finally {
             result.recycle()
+        }
+    }
+
+    @Test
+    fun clampTargetSizeDownscalesHighResTabletsPreservingAspectRatio() {
+        // High-res tablet 2560x3600 (9.216M px) exceeds legacy 4M cap -> clamped smoothly to <= 6M.
+        val (modW, modH) = PageResampler.clampTargetSize(2560, 3600, PageResampler.MAX_TARGET_PIXELS_MODERN)
+        assertTrue(modW.toLong() * modH <= PageResampler.MAX_TARGET_PIXELS_MODERN)
+        assertTrue(modW.toLong() * modH > 5_900_000L)
+        assertEquals(2560.0 / 3600.0, modW.toDouble() / modH.toDouble(), 0.002)
+
+        // Low-RAM cap (4M) and e-ink cap (2.5M).
+        val (lowW, lowH) = PageResampler.clampTargetSize(2560, 3600, PageResampler.MAX_TARGET_PIXELS_LOW_RAM)
+        assertTrue(lowW.toLong() * lowH <= PageResampler.MAX_TARGET_PIXELS_LOW_RAM)
+        assertEquals(2560.0 / 3600.0, lowW.toDouble() / lowH.toDouble(), 0.002)
+
+        val (einkW, einkH) = PageResampler.clampTargetSize(1800, 2400, PageResampler.MAX_TARGET_PIXELS_EINK)
+        assertTrue(einkW.toLong() * einkH <= PageResampler.MAX_TARGET_PIXELS_EINK)
+        assertEquals(1800.0 / 2400.0, einkW.toDouble() / einkH.toDouble(), 0.002)
+
+        // Within budget stays untouched.
+        assertEquals(1800 to 2400, PageResampler.clampTargetSize(1800, 2400, PageResampler.MAX_TARGET_PIXELS_MODERN))
+
+        // Edge cap > 8192 preserves aspect ratio.
+        val (edgeW, edgeH) = PageResampler.clampTargetSize(12000, 300, PageResampler.MAX_TARGET_PIXELS_MODERN)
+        assertEquals(PageResampler.MAX_TARGET_EDGE, edgeW)
+        assertTrue(edgeH in 200..210)
+    }
+
+    @Test
+    fun spatialFilterSpecAndBaseRequestExcludeColorParameters() {
+        val baseAntiMoire = ReaderAntiMoireFilter(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.SPLINE36,
+            descreen = 30,
+            dotKeep = false,
+            sharpenEnabled = true,
+            sharpenAmount = 50,
+            sharpenRadius = 1.2f,
+            sharpenThreshold = 4,
+        )
+        val plain = ReaderMangaFilter(antiMoire = baseAntiMoire)
+        val heavilyColored = plain.copy(
+            level = ReaderLevelFilter(enabled = true, black = 12, white = 88, center = 44),
+            colorTone = ReaderColorToneFilter(enabled = true, toneAmount = 70, desaturation = 85),
+        )
+        assertEquals(plain.spatialSpec(), heavilyColored.spatialSpec())
+        assertEquals(plain.spatialSpec().signature(), heavilyColored.spatialSpec().signature())
+        assertEquals(
+            PagerViewer.SpatialBaseRequest(1080, 1620, plain.spatialSpec()),
+            PagerViewer.SpatialBaseRequest(1080, 1620, heavilyColored.spatialSpec()),
+        )
+
+        val changedSpatial = plain.copy(antiMoire = baseAntiMoire.copy(descreen = 55))
+        assertNotEquals(plain.spatialSpec(), changedSpatial.spatialSpec())
+    }
+
+    @Test
+    fun renderSpatialDecodedSupportsDotKeepEpochCancelAndSeamlessWebtoonStrips() {
+        // 1. dotKeep prevents upscaling beyond source dimensions.
+        val tiny = bitmap(24, 16) { x, _ -> if (x < 12) Color.BLACK else Color.WHITE }
+        val dotSpec = SpatialFilterSpec(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.LANCZOS3,
+            descreen = 0,
+            dotKeep = true,
+            sharpenEnabled = false,
+        )
+        val dotOut = PageResampler.renderSpatialDecoded(tiny, 64, 48, dotSpec)
+        try {
+            assertEquals(24, dotOut.width)
+            assertEquals(16, dotOut.height)
+            assertEquals(Color.BLACK, dotOut.getPixel(11, 8))
+            assertEquals(Color.WHITE, dotOut.getPixel(12, 8))
+        } finally {
+            dotOut.recycle()
+        }
+
+        // 2. DirectByteBuffer epoch cancellation throws CancellationException and recycles input.
+        val cancelInput = bitmap(40, 40) { _, _ -> Color.GRAY }
+        val cancelBuf = PageResampler.createCancelBuffer(initialEpoch = 1)
+        PageResampler.cancelEpoch(cancelBuf, nextEpoch = 2)
+        val spec = SpatialFilterSpec(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.SPLINE36,
+            descreen = 40,
+            sharpenEnabled = true,
+            sharpenAmount = 60,
+        )
+        val cancelErr = runCatching {
+            PageResampler.renderSpatialDecoded(
+                decoded = cancelInput,
+                targetW = 20,
+                targetH = 20,
+                spatialSpec = spec,
+                cancelBuf = cancelBuf,
+                jobEpoch = 1,
+            )
+        }.exceptionOrNull()
+        assertTrue("Expected CancellationException, got $cancelErr", cancelErr is CancellationException)
+        assertTrue("Owned input must be recycled on cancellation", cancelInput.isRecycled)
+
+        // 3. Webtoon cropped strip with full descreen + resample + USM halo matches full render at seam.
+        val fullSrc = bitmap(48, 96) { x, y ->
+            val v = if (((x + y) % 2 == 0) && y < 48) 220 else (x * 4 + y * 2) % 256
+            Color.rgb(v, (v + 40) % 256, (255 - v))
+        }
+        val stripSpec = SpatialFilterSpec(
+            enabled = true,
+            interpolation = ResizeInterpolationMode.SPLINE36,
+            descreen = 35,
+            dotKeep = false,
+            sharpenEnabled = true,
+            sharpenAmount = 75,
+            sharpenRadius = 1.2f,
+            sharpenThreshold = 4,
+        )
+        val fullCopy = fullSrc.copy(Bitmap.Config.ARGB_8888, false)
+        val fullOut = PageResampler.renderSpatialDecoded(fullCopy, 24, 48, stripSpec)
+        val plan = StripImageView.Plan(width = 24, height = 48, sample = 1, stride = 24, filterRevision = 0, indices = 0..1)
+        val region = StripRegion(Rect(0, 0, 48, 96), rotation = 0)
+        val topStrip = region.decode(plan, 0, stripSpec) { rect, _ ->
+            Bitmap.createBitmap(fullSrc, rect.left, rect.top, rect.width(), rect.height())
+        }
+        val botStrip = region.decode(plan, 1, stripSpec) { rect, _ ->
+            Bitmap.createBitmap(fullSrc, rect.left, rect.top, rect.width(), rect.height())
+        }
+        try {
+            assertEquals(24, topStrip.bitmap.height)
+            assertEquals(24, botStrip.bitmap.height)
+            // Verify rows across seam [22, 23] (top strip bottom) and [24, 25] (bottom strip top).
+            for (x in 0 until 24) {
+                for (y in 22..23) {
+                    val expected = fullOut.getPixel(x, y)
+                    val actual = topStrip.bitmap.getPixel(x, y)
+                    assertTrue(
+                        "Top seam mismatch at ($x,$y)",
+                        abs(Color.red(expected) - Color.red(actual)) <= 2 &&
+                            abs(Color.green(expected) - Color.green(actual)) <= 2 &&
+                            abs(Color.blue(expected) - Color.blue(actual)) <= 2,
+                    )
+                }
+                for (y in 24..25) {
+                    val expected = fullOut.getPixel(x, y)
+                    val actual = botStrip.bitmap.getPixel(x, y - 24)
+                    assertTrue(
+                        "Bottom seam mismatch at ($x,$y)",
+                        abs(Color.red(expected) - Color.red(actual)) <= 2 &&
+                            abs(Color.green(expected) - Color.green(actual)) <= 2 &&
+                            abs(Color.blue(expected) - Color.blue(actual)) <= 2,
+                    )
+                }
+            }
+        } finally {
+            topStrip.releaseOwner()
+            botStrip.releaseOwner()
+            fullOut.recycle()
+            fullSrc.recycle()
+        }
+    }
+
+    @Test
+    fun resizeCropProducesIndependentBitmapWithoutRecyclingSource() {
+        val source = bitmap(40, 30) { x, _ -> if (x < 20) Color.RED else Color.BLUE }
+        val cropped = PageResampler.resizeCrop(source, 80, 60)
+        try {
+            assertFalse("resizeCrop must not recycle caller source", source.isRecycled)
+            assertNotSame(source, cropped)
+            assertEquals(80, cropped.width)
+            assertEquals(60, cropped.height)
+            assertEquals(Color.RED, cropped.getPixel(5, 30))
+            assertEquals(Color.BLUE, cropped.getPixel(75, 30))
+        } finally {
+            cropped.recycle()
+            source.recycle()
         }
     }
 

@@ -5,6 +5,9 @@ package io.github.xjogger.fakekomga115.reader.viewer
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -18,15 +21,20 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.view.children
 import androidx.recyclerview.widget.RecyclerView
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
+import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
 import io.github.xjogger.fakekomga115.reader.model.ZoomStart
+import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.ui.EinkWaterRipple
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import kotlinx.coroutines.CoroutineScope
+import kotlin.math.abs
 
 internal data class LongPressPageTarget(
     val primaryPage: Int,
@@ -39,6 +47,36 @@ internal data class ReaderPosition(val page: Int, val half: PageHalf = PageHalf.
 internal data class ChapterTransitionInfo(val currentTitle: String, val adjacentTitle: String?, val forward: Boolean)
 
 internal data class ChapterTransitionAppearance(val background: Int, val invertedColors: Boolean)
+
+internal data class ViewerBubbleRect(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+)
+
+internal data class ViewerBubblePageHit(
+    val page: ReaderPage,
+    val half: PageHalf,
+    val rotation: Int,
+    val sourceRegion: Rect?,
+    val effectiveSize: PageSize,
+    val orientedPoint: PointF,
+    val contentScale: Float,
+    val isManuallyZoomed: Boolean,
+    val spatialBase: RetainedBitmap?,
+    val orientedToViewport: (ViewerBubbleRect) -> RectF?,
+)
+
+internal data class ViewerBubbleVisiblePage(
+    val page: ReaderPage,
+    val half: PageHalf,
+    val rotation: Int,
+    val sourceRegion: Rect?,
+    val effectiveSize: PageSize,
+    val spatialBase: RetainedBitmap?,
+    val orientedToViewport: (ViewerBubbleRect) -> RectF?,
+)
 
 internal data class ViewerSpec(
     val effectiveMode: ReadingMode,
@@ -62,7 +100,12 @@ internal data class ViewerSpec(
     val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
     val einkMode: Boolean = false,
     val waterRippleMode: WaterRippleMode = WaterRippleMode.OFF,
+    val spatialFilter: SpatialFilterSpec? = null,
+    val colorLut: PrecomputedColorLut? = null,
 ) {
+    fun effectiveSpatialFilter(): SpatialFilterSpec =
+        spatialFilter ?: SpatialFilterSpec.from(migrateLegacyDownsampleFilter(downsampleFilter))
+
     fun usesWaterRipple(supported: Boolean): Boolean =
         supported && effectiveMode.isHorizontalPaged && waterRippleMode != WaterRippleMode.OFF
 
@@ -95,6 +138,19 @@ internal fun readerKeyDirection(
     else -> null
 }
 
+internal fun spatialSpecToLegacyDownsample(spatial: SpatialFilterSpec): DownsampleFilter {
+    if (!spatial.enabled) return DownsampleFilter.OFF
+    return when (spatial.interpolation) {
+        ResizeInterpolationMode.MITCHELL -> DownsampleFilter.MITCHELL
+        ResizeInterpolationMode.AREA -> DownsampleFilter.AREA
+        ResizeInterpolationMode.BICUBIC -> DownsampleFilter.CATMULL_ROM
+        ResizeInterpolationMode.LANCZOS3,
+        ResizeInterpolationMode.SPLINE36,
+        ResizeInterpolationMode.BILINEAR,
+        -> DownsampleFilter.LANCZOS3
+    }
+}
+
 internal interface ReaderViewer {
     val view: View
     val position: ReaderPosition? get() = null
@@ -104,6 +160,12 @@ internal interface ReaderViewer {
     fun seek(page: Int)
     fun refreshTransitions()
     fun updateDownsampleFilter(filter: DownsampleFilter)
+    fun updateFilterPipeline(spatial: SpatialFilterSpec, colorLut: PrecomputedColorLut?) {
+        updateDownsampleFilter(spatialSpecToLegacyDownsample(spatial))
+    }
+    fun hitTestBubblePage(viewportX: Float, viewportY: Float): ViewerBubblePageHit? = null
+    fun visibleBubblePages(): List<ViewerBubbleVisiblePage> = emptyList()
+    fun alignViewportToBubble(pageNumber: Int, half: PageHalf, viewportRect: RectF) {}
     fun updateTransitionAppearance()
     fun recycle()
 }
@@ -155,6 +217,49 @@ internal fun View.containsTouch(parent: View, x: Float, y: Float): Boolean {
     val localX = parentLocation[0] + x - location[0]
     val localY = parentLocation[1] + y - location[1]
     return localX >= 0 && localX < width && localY >= 0 && localY < height
+}
+
+/**
+ * Maps a point from [child]'s local unscaled coordinate space into [ancestor]'s coordinate
+ * space, accounting for layout bounds, `translationX/Y`, `scaleX/Y`, `pivotX/Y`, and parent
+ * `scrollX/Y` along the entire ancestor chain.
+ */
+internal fun childToAncestorPoint(child: View, ancestor: View, x: Float, y: Float): PointF? {
+    var cx = x
+    var cy = y
+    var cur: View = child
+    while (cur !== ancestor) {
+        val parent = cur.parent as? View ?: return null
+        cx = cur.left + cur.translationX + cur.pivotX + (cx - cur.pivotX) * cur.scaleX - parent.scrollX
+        cy = cur.top + cur.translationY + cur.pivotY + (cy - cur.pivotY) * cur.scaleY - parent.scrollY
+        cur = parent
+    }
+    return if (cx.isFinite() && cy.isFinite()) PointF(cx, cy) else null
+}
+
+/**
+ * Exact algebraic inverse of [childToAncestorPoint]: maps a point from [ancestor]'s
+ * coordinate space into [child]'s local unscaled coordinate space.
+ */
+internal fun ancestorToChildPoint(child: View, ancestor: View, x: Float, y: Float): PointF? {
+    val chain = ArrayList<View>(8)
+    var cur: View = child
+    while (cur !== ancestor) {
+        chain.add(cur)
+        cur = cur.parent as? View ?: return null
+    }
+    var cx = x
+    var cy = y
+    for (i in chain.lastIndex downTo 0) {
+        val node = chain[i]
+        val parent = node.parent as? View ?: return null
+        val sx = node.scaleX
+        val sy = node.scaleY
+        if (!sx.isFinite() || !sy.isFinite() || abs(sx) < 1e-6f || abs(sy) < 1e-6f) return null
+        cx = node.pivotX + (cx + parent.scrollX - node.left - node.translationX - node.pivotX) / sx
+        cy = node.pivotY + (cy + parent.scrollY - node.top - node.translationY - node.pivotY) / sy
+    }
+    return if (cx.isFinite() && cy.isFinite()) PointF(cx, cy) else null
 }
 
 internal fun RecyclerView.updateTransitionAppearance() {
