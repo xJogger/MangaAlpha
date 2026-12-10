@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { UI_SRC_DIR, listAppJSModules } = require('./ui-bundle.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -454,12 +455,53 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'apply-host.py must mark page images with data-reader-page-image'
   );
 
-  const globalMentions = applyHost.match(/GLOBAL_READER_SETTING_OBJECT/g) || [];
-  assert.equal(
-    globalMentions.length,
-    0,
-    'bubbleMagnifier is per-series only and must not be added to GLOBAL_READER_SETTING_OBJECT'
-  );
+  // Narrowed gate (P3-1): allow future genuinely-global reader settings to patch
+  // GLOBAL_READER_SETTING_OBJECT, while guaranteeing bubbleMagnifier is never added to it.
+  const globalRe = /\bGLOBAL_READER_SETTING_OBJECT\b/g;
+  let globalMatch;
+  while ((globalMatch = globalRe.exec(applyHost)) !== null) {
+    const idx = globalMatch.index;
+    const prefix = applyHost.slice(Math.max(0, idx - 2500), idx);
+    const callIdx = prefix.lastIndexOf('replace_exact(');
+    let block;
+    if (callIdx >= 0) {
+      const start = Math.max(0, idx - 2500) + callIdx;
+      let parenDepth = 0;
+      let end = Math.min(applyHost.length, idx + 1200);
+      let inTripleDouble = false;
+      let inTripleSingle = false;
+      for (let i = start; i < applyHost.length; i += 1) {
+        if (!inTripleSingle && applyHost.startsWith('"""', i)) {
+          inTripleDouble = !inTripleDouble;
+          i += 2;
+          continue;
+        }
+        if (!inTripleDouble && applyHost.startsWith("'''", i)) {
+          inTripleSingle = !inTripleSingle;
+          i += 2;
+          continue;
+        }
+        if (inTripleDouble || inTripleSingle) continue;
+        const ch = applyHost[i];
+        if (ch === '(') parenDepth += 1;
+        else if (ch === ')') {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      block = applyHost.slice(start, end);
+    } else {
+      block = applyHost.slice(Math.max(0, idx - 200), Math.min(applyHost.length, idx + 800));
+    }
+    assert.equal(
+      /\bbubbleMagnifier\b/.test(block),
+      false,
+      'bubbleMagnifier is per-series only and must not be added to GLOBAL_READER_SETTING_OBJECT'
+    );
+  }
   assert.match(
     applyHost,
     /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/,
@@ -513,4 +555,214 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     true,
     'en.po and untranslated locales must fall back to the msgid instead of a Lingui hash'
   );
+});
+
+function stripCLikeComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '');
+}
+
+function extractBalancedBlockFrom(source, openBraceIndex) {
+  let depth = 0;
+  for (let i = openBraceIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openBraceIndex, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+test('invariant: §6.10/§6.11 Android JNI Application.mk maintains APP_STL := none and C++17 cores forbid STL/JNI/Android headers', () => {
+  const appMkPath = path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk');
+  const appMk = fs.readFileSync(appMkPath, 'utf8').replace(/#[^\n]*/g, '');
+  assert.match(
+    appMk,
+    /^\s*APP_STL\s*:=\s*none\s*$/m,
+    'android/app/src/main/jni/Application.mk must keep APP_STL := none'
+  );
+  assert.equal(
+    /\bc\+\+_(?:shared|static)\b/.test(appMk),
+    false,
+    'Application.mk must never introduce c++_shared or c++_static'
+  );
+
+  const coreFiles = [
+    'spatial_filter_core.h',
+    'spatial_filter_core.cpp',
+    'color_lut_core.h',
+    'color_lut_core.cpp',
+    'bubble_detector_core.h',
+    'bubble_detector_core.cpp',
+  ];
+  const forbiddenIncludes = [
+    /#\s*include\s*<\s*vector\s*>/,
+    /#\s*include\s*<\s*string\s*>/,
+    /#\s*include\s*<\s*algorithm\s*>/,
+    /#\s*include\s*<\s*jni\.h\s*>/,
+    /#\s*include\s*<\s*android\//,
+  ];
+  for (const name of coreFiles) {
+    const filePath = path.join(REPO_ROOT, 'android/app/src/main/jni', name);
+    const codeOnly = stripCLikeComments(fs.readFileSync(filePath, 'utf8'));
+    for (const pattern of forbiddenIncludes) {
+      assert.equal(
+        pattern.test(codeOnly),
+        false,
+        `${name} must remain zero-STL & host-compilable (forbidden include ${pattern})`
+      );
+    }
+  }
+});
+
+test('invariant: §6.10 MangaAgslColorEffect.kt stays isolated with @RequiresApi(33), pm.a early-exit, and zero layout(color)', () => {
+  const agslPath = path.join(
+    REPO_ROOT,
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/MangaAgslColorEffect.kt'
+  );
+  const src = fs.readFileSync(agslPath, 'utf8');
+  const codeOnly = stripCLikeComments(src);
+
+  assert.match(
+    codeOnly,
+    /@RequiresApi\(\s*(?:Build\.VERSION_CODES\.TIRAMISU|33)\s*\)\s*(?:internal\s+)?object\s+MangaAgslColorEffect\b/,
+    'MangaAgslColorEffect.kt must annotate MangaAgslColorEffect with @RequiresApi(Build.VERSION_CODES.TIRAMISU / 33)'
+  );
+
+  const shaderMatch = /const\s+val\s+AGSL_SOURCE\s*:\s*String\s*=\s*"""([\s\S]*?)"""/.exec(src);
+  assert.ok(shaderMatch, 'MangaAgslColorEffect.kt must define AGSL_SOURCE triple-quoted shader string');
+  const shaderCode = stripCLikeComments(shaderMatch[1]);
+
+  assert.match(
+    shaderCode,
+    /if\s*\(\s*pm\.a\s*<=\s*1e-4\s*\)/,
+    'MangaAgslColorEffect AGSL_SOURCE must enforce transparent early-exit (pm.a <= 1e-4)'
+  );
+  assert.equal(
+    /\blayout\s*\(\s*color\s*\)/.test(shaderCode),
+    false,
+    'MangaAgslColorEffect AGSL_SOURCE must never use layout(color) on uLevelLut or color uniforms'
+  );
+  assert.equal(
+    /\blayout\s*\(\s*color\s*\)/.test(codeOnly),
+    false,
+    'MangaAgslColorEffect.kt code must never use layout(color)'
+  );
+  assert.match(
+    shaderCode,
+    /uLevelLut\.eval\(\s*float2\([^)]*\*\s*255\.0\s*\+\s*0\.5\s*,\s*0\.5\s*\)\s*\)/,
+    'MangaAgslColorEffect must sample 256x1 uLevelLut at exact pixel centers (* 255.0 + 0.5, 0.5)'
+  );
+});
+
+test('invariant: §6.11 ReaderPageStore.openCachedOnly and BubbleDetectionCoordinator enforce zero-network read-only pixel bounds', () => {
+  const storePath = path.join(
+    REPO_ROOT,
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStore.kt'
+  );
+  const storeSrc = fs.readFileSync(storePath, 'utf8');
+  const openCachedSig = /suspend\s+fun\s+openCachedOnly\s*\([\s\S]*?\)\s*:\s*InputStream\?\s*=\s*withContext\s*\([^)]*\)\s*\{/.exec(
+    storeSrc
+  );
+  assert.ok(openCachedSig, 'ReaderPageStore.kt must define openCachedOnly');
+  const braceStart = openCachedSig.index + openCachedSig[0].lastIndexOf('{');
+  const openCachedBody = extractBalancedBlockFrom(storeSrc, braceStart);
+  assert.ok(openCachedBody, 'ReaderPageStore.openCachedOnly body must have balanced braces');
+  const openCachedCode = stripCLikeComments(openCachedBody);
+
+  for (const forbidden of [/\bdownload/i, /\bfetch/i, /\bapi\./, /\bOkHttpClient\b/, /\bopenFile\s*\(/, /\binFlight\b/]) {
+    assert.equal(
+      forbidden.test(openCachedCode),
+      false,
+      `ReaderPageStore.openCachedOnly must remain pure local cache lookup without ${forbidden}`
+    );
+  }
+
+  const coordPath = path.join(
+    REPO_ROOT,
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt'
+  );
+  const coordCode = stripCLikeComments(fs.readFileSync(coordPath, 'utf8'));
+  for (const forbidden of [/\bReaderApi\b/, /\bOkHttpClient\b/, /\.open\s*\(/]) {
+    assert.equal(
+      forbidden.test(coordCode),
+      false,
+      `BubbleDetectionCoordinator.kt must never reference ${forbidden}; use openCachedOnly / RetainedBitmap`
+    );
+  }
+  assert.match(coordCode, /\bopenCachedOnly\b/, 'BubbleDetectionCoordinator must read cached files via openCachedOnly');
+  assert.match(coordCode, /\bRetainedBitmap\b/, 'BubbleDetectionCoordinator must lease display pixels via RetainedBitmap');
+});
+
+test('invariant: §6.9 BubbleDetectionService enforces per-image WeakMap generation and never falls back to sync CV on cancel/supersede', () => {
+  const servicePath = path.join(REPO_ROOT, 'web/reader/host/BubbleDetectionService.ts');
+  const service = fs.readFileSync(servicePath, 'utf8');
+
+  assert.match(
+    service,
+    /new\s+WeakMap<\s*HTMLImageElement\s*,\s*number\s*>\s*\(\s*\)/,
+    'BubbleDetectionService must track per-image generation via WeakMap<HTMLImageElement, number>'
+  );
+  assert.match(
+    service,
+    /export\s+class\s+BubbleSupersededError\s+extends\s+Error\b/,
+    'BubbleDetectionService must define a dedicated BubbleSupersededError cancellation error class'
+  );
+
+  // Every catch block that falls back to detectInMainThread or detectLocalSeed must exit early on BubbleSupersededError / stale.
+  const catchRe = /catch\s*\(\s*(\w+)\s*\)\s*\{/g;
+  let checkedFallbacks = 0;
+  let match;
+  while ((match = catchRe.exec(service)) !== null) {
+    const block = extractBalancedBlockFrom(service, match.index + match[0].length - 1);
+    assert.ok(block, 'catch block in BubbleDetectionService must be balanced');
+    const fallbackMatch = /\b(?:detectInMainThread|detectLocalSeed)\s*\(/.exec(block);
+    if (fallbackMatch) {
+      checkedFallbacks += 1;
+      const beforeFallback = block.slice(0, fallbackMatch.index);
+      const errVar = match[1];
+      const guardRe = new RegExp(`if\\s*\\([^\\n]*isSupersededError\\s*\\(\\s*${errVar}\\s*\\)[^\\n]*\\)\\s*return\\b`);
+      assert.match(
+        beforeFallback,
+        guardRe,
+        'catch block falling back to main-thread CV must immediately return on BubbleSupersededError before running sync CV'
+      );
+    }
+  }
+  assert.ok(
+    checkedFallbacks >= 2,
+    `expected at least 2 worker-to-main-thread fallback catch blocks (band + local), checked ${checkedFallbacks}`
+  );
+});
+
+test('invariant: §6.7/§6.10/§6.11 filter golden fixture matches export-filter-golden.cjs and INVARIANTS.md documents §6.10 and §6.11', () => {
+  const goldenPath = path.join(REPO_ROOT, 'tests/fixtures/manga-filter-golden.json');
+  assert.equal(fs.existsSync(goldenPath), true, 'tests/fixtures/manga-filter-golden.json must exist');
+  const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
+  assert.equal(golden.schemaVersion, 1, 'manga-filter-golden.json must declare schemaVersion 1');
+  assert.equal(
+    golden.generator,
+    'scripts/export-filter-golden.cjs',
+    'manga-filter-golden.json generator must match scripts/export-filter-golden.cjs'
+  );
+  assert.ok(Object.keys(golden.presets || {}).length > 0, 'manga-filter-golden.json must include presets');
+  assert.ok(Array.isArray(golden.levelLutCases) && golden.levelLutCases.length > 0, 'levelLutCases must be non-empty');
+  assert.ok(Array.isArray(golden.colorCases) && golden.colorCases.length > 0, 'colorCases must be non-empty');
+  assert.ok(Array.isArray(golden.spatialCases) && golden.spatialCases.length > 0, 'spatialCases must be non-empty');
+
+  const checkOut = execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts/export-filter-golden.cjs'), '--check'],
+    { cwd: REPO_ROOT, encoding: 'utf8' }
+  );
+  assert.match(checkOut, /\bOK:/, 'export-filter-golden.cjs --check must report OK (zero drift)');
+
+  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  assert.match(invariantsDoc, /^###\s+6\.10\s+/m, 'docs/INVARIANTS.md must define §6.10 section heading');
+  assert.match(invariantsDoc, /^###\s+6\.11\s+/m, 'docs/INVARIANTS.md must define §6.11 section heading');
 });

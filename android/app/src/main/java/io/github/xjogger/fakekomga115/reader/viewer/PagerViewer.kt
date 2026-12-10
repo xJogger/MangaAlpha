@@ -752,11 +752,13 @@ internal class PagerViewer(
                     touchY >= imageLocation[1] && touchY < imageLocation[1] + image.height
             }
             if (index < 0) return null
-            if (current.start == current.end) return LongPressPageTarget(current.start, half = current.half)
+            if (current.start == current.end) {
+                return LongPressPageTarget(current.start, half = current.half, viewportX = x, viewportY = y)
+            }
             return if ((index == 0) == (mode != ReadingMode.RIGHT_TO_LEFT)) {
-                LongPressPageTarget(current.start, current.end)
+                LongPressPageTarget(current.start, current.end, viewportX = x, viewportY = y)
             } else {
-                LongPressPageTarget(current.end, current.start)
+                LongPressPageTarget(current.end, current.start, viewportX = x, viewportY = y)
             }
         }
 

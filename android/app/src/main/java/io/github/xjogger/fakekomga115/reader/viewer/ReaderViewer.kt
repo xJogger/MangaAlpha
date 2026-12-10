@@ -40,6 +40,8 @@ internal data class LongPressPageTarget(
     val primaryPage: Int,
     val secondaryPage: Int? = null,
     val half: PageHalf = PageHalf.FULL,
+    val viewportX: Float = Float.NaN,
+    val viewportY: Float = Float.NaN,
 )
 
 internal data class ReaderPosition(val page: Int, val half: PageHalf = PageHalf.FULL)

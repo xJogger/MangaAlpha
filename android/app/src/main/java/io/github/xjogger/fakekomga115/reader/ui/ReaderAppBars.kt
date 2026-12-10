@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -161,18 +163,21 @@ internal fun ReaderBottomBar(
     onOrientation: () -> Unit,
     onCrop: () -> Unit,
     onSettings: () -> Unit,
+    bubbleEnabled: Boolean = false,
+    onToggleBubble: (() -> Unit)? = null,
 ) {
+    val einkMode = LocalReaderEinkMode.current
     Surface(
         color = readerChromeBackgroundColor(),
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column {
-            if (LocalReaderEinkMode.current) HorizontalDivider(thickness = 1.dp, color = Color.Black)
+            if (einkMode) HorizontalDivider(thickness = 1.dp, color = Color.Black)
             Row(
                 modifier = Modifier.fillMaxWidth().windowInsetsPadding(
                     readerNavigationBarInsets().union(
                         WindowInsets.displayCutout.only(
-                            if (LocalReaderEinkMode.current) WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                            if (einkMode) WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
                             else WindowInsetsSides.Horizontal,
                         ),
                     ),
@@ -194,6 +199,37 @@ internal fun ReaderBottomBar(
                         contentDescription = "自动裁切白边",
                         tint = if (cropBorders) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                     )
+                }
+                if (onToggleBubble != null) {
+                    val bubbleInteractions = rememberEinkControlInteractions()
+                    IconButton(
+                        onClick = onToggleBubble,
+                        modifier = Modifier.einkControlIndication(bubbleInteractions)
+                            .semantics { stateDescription = if (bubbleEnabled) "已开启" else "已关闭" },
+                        interactionSource = bubbleInteractions,
+                    ) {
+                        if (einkMode && bubbleEnabled) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .background(Color.Black)
+                                    .border(1.dp, Color.Black),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    ReaderIcons.BubbleZoom,
+                                    contentDescription = "气泡放大",
+                                    tint = Color.White,
+                                )
+                            }
+                        } else {
+                            Icon(
+                                if (bubbleEnabled) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff,
+                                contentDescription = "气泡放大",
+                                tint = if (bubbleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                 }
                 ChromeButton(ReaderIcons.Settings, "阅读设置", onSettings)
             }

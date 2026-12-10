@@ -61,6 +61,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -89,38 +90,54 @@ import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import kotlin.math.roundToInt
 
 @Composable
-internal fun ReaderColorOverlay(config: ReaderConfigSnapshot, modifier: Modifier = Modifier) {
-    val dim = if (config.customBrightness) -config.customBrightnessValue.coerceIn(-75, 0) else 0
-    if (dim == 0 && !config.colorFilterEnabled) return
-
+internal fun ReaderRgbaFilterCanvas(config: ReaderConfigSnapshot, modifier: Modifier = Modifier) {
+    if (!config.colorFilterEnabled) return
     // Drawing alone leaves the viewport as the touch target.
-    Canvas(modifier.fillMaxSize()) {
-        if (config.colorFilterEnabled) {
-            val alpha = config.colorFilterA.coerceIn(0, 255)
-            val legacyMultiply = Build.VERSION.SDK_INT < 29 && config.colorFilterBlendMode == ColorFilterBlendMode.MULTIPLY
-            fun component(value: Int): Int {
-                val channel = value.coerceIn(0, 255)
-                // Porter-Duff Modulate can multiply the opaque reader canvas by an opacity-adjusted color.
-                return if (legacyMultiply) 255 - ((255 - channel) * alpha / 255f).roundToInt() else channel
-            }
-            drawRect(
-                color = Color(
-                    red = component(config.colorFilterR),
-                    green = component(config.colorFilterG),
-                    blue = component(config.colorFilterB),
-                    alpha = if (legacyMultiply) 255 else alpha,
-                ),
-                blendMode = when (config.colorFilterBlendMode) {
-                    ColorFilterBlendMode.DEFAULT -> BlendMode.SrcOver
-                    ColorFilterBlendMode.MULTIPLY -> if (legacyMultiply) BlendMode.Modulate else BlendMode.Multiply
-                    ColorFilterBlendMode.SCREEN -> BlendMode.Screen
-                    ColorFilterBlendMode.OVERLAY -> BlendMode.Overlay
-                    ColorFilterBlendMode.LIGHTEN -> BlendMode.Lighten
-                    ColorFilterBlendMode.DARKEN -> BlendMode.Darken
-                },
-            )
+    Canvas(Modifier.testTag("reader_rgba_filter_canvas").then(modifier).fillMaxSize()) {
+        val alpha = config.colorFilterA.coerceIn(0, 255)
+        val legacyMultiply = Build.VERSION.SDK_INT < 29 && config.colorFilterBlendMode == ColorFilterBlendMode.MULTIPLY
+        fun component(value: Int): Int {
+            val channel = value.coerceIn(0, 255)
+            // Porter-Duff Modulate can multiply the opaque reader canvas by an opacity-adjusted color.
+            return if (legacyMultiply) 255 - ((255 - channel) * alpha / 255f).roundToInt() else channel
         }
-        if (dim > 0) drawRect(Color.Black.copy(alpha = dim / 100f))
+        drawRect(
+            color = Color(
+                red = component(config.colorFilterR),
+                green = component(config.colorFilterG),
+                blue = component(config.colorFilterB),
+                alpha = if (legacyMultiply) 255 else alpha,
+            ),
+            blendMode = when (config.colorFilterBlendMode) {
+                ColorFilterBlendMode.DEFAULT -> BlendMode.SrcOver
+                ColorFilterBlendMode.MULTIPLY -> if (legacyMultiply) BlendMode.Modulate else BlendMode.Multiply
+                ColorFilterBlendMode.SCREEN -> BlendMode.Screen
+                ColorFilterBlendMode.OVERLAY -> BlendMode.Overlay
+                ColorFilterBlendMode.LIGHTEN -> BlendMode.Lighten
+                ColorFilterBlendMode.DARKEN -> BlendMode.Darken
+            },
+        )
+    }
+}
+
+@Composable
+internal fun ReaderBrightnessDimOverlay(config: ReaderConfigSnapshot, modifier: Modifier = Modifier) {
+    val dim = if (config.customBrightness) -config.customBrightnessValue.coerceIn(-75, 0) else 0
+    if (dim <= 0) return
+    // Software dim mask positioned above both the reader page and bubble magnifier card.
+    Canvas(Modifier.testTag("reader_brightness_dim_overlay").then(modifier).fillMaxSize()) {
+        drawRect(Color.Black.copy(alpha = dim / 100f))
+    }
+}
+
+@Composable
+internal fun ReaderColorOverlay(config: ReaderConfigSnapshot, modifier: Modifier = Modifier) {
+    val hasRgba = config.colorFilterEnabled
+    val hasDim = config.customBrightness && config.customBrightnessValue < 0
+    if (!hasRgba && !hasDim) return
+    Box(modifier.fillMaxSize()) {
+        if (hasRgba) ReaderRgbaFilterCanvas(config)
+        if (hasDim) ReaderBrightnessDimOverlay(config)
     }
 }
 

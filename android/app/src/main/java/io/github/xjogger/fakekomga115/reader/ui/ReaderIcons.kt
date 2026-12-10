@@ -61,6 +61,16 @@ internal object ReaderIcons {
         "Palette",
         "M12,3a9,9 0,1 0,0 18h1.5a2.5,2.5 0,0 0,2.5 -2.5c0,-.61 -.22,-1.17 -.59,-1.6a.5,.5 0,0 1,.38 -.82H18a3,3 0,0 0,3 -3c0,-5.57 -4.03,-10.08 -9,-10.08z M6.5,13a1.5,1.5 0,1 1,0 -3 1.5,1.5 0,0 1,0 3z M9.5,9a1.5,1.5 0,1 1,0 -3 1.5,1.5 0,0 1,0 3z M14.5,9a1.5,1.5 0,1 1,0 -3 1.5,1.5 0,0 1,0 3z M17.5,13a1.5,1.5 0,1 1,0 -3 1.5,1.5 0,0 1,0 3z",
     )
+    val BubbleZoom = icon(
+        "BubbleZoom",
+        "M20,2H4c-1.1,0 -2,.9 -2,2v18l4,-4h14c1.1,0 2,-.9 2,-2V4c0,-1.1 -.9,-2 -2,-2z M20,16H6l-2,2V4h16v12z M11,6.5h2v2.5h2.5v2H13v2.5h-2V11H8.5V9H11V6.5z",
+    )
+    val BubbleZoomOff = icon(
+        "BubbleZoomOff",
+        "M20,2H4c-1.1,0 -2,.9 -2,2v18l4,-4h14c1.1,0 2,-.9 2,-2V4c0,-1.1 -.9,-2 -2,-2z M20,16H6l-2,2V4h16v12z",
+    )
+    val ExpandMore = icon("ExpandMore", "M16.59,8.59 12,13.17 7.41,8.59 6,10l6,6 6,-6z")
+    val ExpandLess = icon("ExpandLess", "M12,8l-6,6 1.41,1.41L12,10.83l4.59,4.58L18,14z")
 
     private fun icon(name: String, path: String): ImageVector =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)

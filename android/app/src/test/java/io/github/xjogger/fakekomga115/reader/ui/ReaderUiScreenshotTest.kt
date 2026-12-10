@@ -51,11 +51,14 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
@@ -64,14 +67,24 @@ import androidx.core.graphics.ColorUtils
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleGeometry
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.readerHidesSystemBars
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
+import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
+import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
+import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
 import io.github.xjogger.fakekomga115.reader.model.ReaderOrientation
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
@@ -908,6 +921,246 @@ class ReaderUiScreenshotTest {
             }
             bitmap.recycle()
         }
+    }
+
+    @Test
+    fun colorFilterTabPortraitAccordionPresetsWebImportCurveAndFiveButtonBottomBar() {
+        var bubbleEnabled by mutableStateOf(false)
+        var edited by mutableStateOf(
+            config.copy(
+                hasSeriesMangaFilter = true,
+                webSeriesMangaFilter = MangaFilterPresetId.WARM_PAPER.filter,
+            ),
+        )
+        var importedClicks = 0
+        var savedGlobal: ReaderMangaFilter? = null
+        var clearedSeries = 0
+        var showSheet by mutableStateOf(false)
+
+        compose.setContent {
+            ReaderTheme(dark.colors, dark.isDark) {
+                Box(Modifier.size(360.dp, 820.dp).background(pageColor)) {
+                    Box(Modifier.align(Alignment.BottomCenter)) {
+                        ReaderBottomBar(
+                            cropBorders = true,
+                            onMode = {},
+                            onOrientation = {},
+                            onCrop = {},
+                            onSettings = { showSheet = true },
+                            bubbleEnabled = bubbleEnabled,
+                            onToggleBubble = { bubbleEnabled = !bubbleEnabled },
+                        )
+                    }
+                    if (showSheet) {
+                        ReaderSettingsSheet(
+                            config = edited,
+                            effectiveMode = ReadingMode.RIGHT_TO_LEFT,
+                            fallbackMode = ReadingMode.RIGHT_TO_LEFT,
+                            controls = controls,
+                            selectedTab = ReaderColorTab,
+                            onTabChange = {},
+                            onDismiss = { showSheet = false },
+                            onMangaFilterChange = { edited = edited.copy(mangaFilter = it) },
+                            onSaveGlobalMangaFilter = { savedGlobal = it },
+                            onClearSeriesMangaFilter = { clearedSeries++ },
+                            onImportWebSeriesFilter = {
+                                importedClicks++
+                                edited = edited.copy(mangaFilter = MangaFilterPresetId.WARM_PAPER.filter)
+                            },
+                            onCompareOriginalChange = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        // Verify 5 bottom bar buttons fit cleanly within 360dp portrait width with zero overflow.
+        for (desc in listOf("阅读模式", "屏幕旋转", "自动裁切白边", "气泡放大", "阅读设置")) {
+            val node = compose.onNodeWithContentDescription(desc).assertIsDisplayed()
+            val bounds = node.fetchSemanticsNode().boundsInRoot
+            assertTrue("$desc left >= 0: $bounds", bounds.left >= 0f)
+            assertTrue("$desc right <= 360: $bounds", bounds.right <= 360.5f)
+        }
+        compose.onNodeWithContentDescription("气泡放大").performClick()
+        compose.runOnIdle { assertTrue(bubbleEnabled) }
+        compose.onRoot().captureRoboImage(screenshot("dark-bottom-bar-5-buttons-360dp"))
+
+        // Open Color Filter tab and verify action bar, 7 presets, and 3-layer accordion.
+        compose.onNodeWithContentDescription("阅读设置").performClick()
+        compose.onNodeWithTag("filter_compare_original").assertIsDisplayed()
+        compose.onNodeWithTag("filter_import_web_series").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(1, importedClicks)
+            assertEquals(MangaFilterPresetId.WARM_PAPER.filter, edited.mangaFilter)
+        }
+        compose.onNodeWithTag("filter_save_global").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(MangaFilterPresetId.WARM_PAPER.filter, savedGlobal) }
+        compose.onNodeWithTag("filter_clear_series").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, clearedSeries) }
+
+        // Presets row contains all 7 standard presets.
+        compose.onNodeWithTag("filter_presets_row").assertIsDisplayed()
+        for (preset in MangaFilterPresetId.standardPresets) {
+            compose.onNodeWithText(preset.label).performScrollTo().assertIsDisplayed()
+        }
+        compose.onNodeWithText(MangaFilterPresetId.BW_CLEAN.label).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(MangaFilterPresetId.BW_CLEAN.filter, edited.mangaFilter) }
+
+        // Accordion starts collapsed; expanding Layer 1 shows spatial options; expanding Layer 2 shows Level curve.
+        compose.onNodeWithText("启用防撞网与锐化").assertDoesNotExist()
+        compose.onNodeWithTag("filter_accordion_1").performScrollTo().performClick()
+        compose.onNodeWithText("启用防撞网与锐化").performScrollTo().assertIsDisplayed()
+
+        compose.onNodeWithTag("filter_accordion_2").performScrollTo().performClick()
+        compose.onNodeWithText("启用防撞网与锐化").assertDoesNotExist()
+        compose.onNodeWithTag("filter_level_curve_canvas").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("启用色阶调节").performScrollTo().assertIsDisplayed()
+        captureScreenRoboImage(screenshot("dark-color-filter-accordion-layer2"))
+
+        compose.onNodeWithTag("filter_accordion_3").performScrollTo().performClick()
+        compose.onNodeWithText("自定义亮度").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("色彩滤镜叠加").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun einkColorFilterTabIsolatesWebAndColorPresetsAndStaysReachableAt220Dp() {
+        var edited by mutableStateOf(
+            config.copy(
+                mangaFilter = ReaderMangaFilter.DEFAULT,
+                webSeriesMangaFilter = MangaFilterPresetId.WARM_PAPER.filter,
+            ),
+        )
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1.6f)) {
+                    Box(Modifier.size(380.dp, 220.dp).background(pageColor)) {
+                        ReaderSettingsSheet(
+                            config = edited,
+                            effectiveMode = ReadingMode.RIGHT_TO_LEFT,
+                            fallbackMode = ReadingMode.RIGHT_TO_LEFT,
+                            controls = controls,
+                            selectedTab = ReaderColorTab,
+                            onTabChange = {},
+                            onDismiss = {},
+                            onMangaFilterChange = { edited = edited.copy(mangaFilter = it) },
+                            onImportWebSeriesFilter = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        // E-ink mode strictly forbids web import, compare button, color presets, and HSV/ColorTone/ColorSelect.
+        for (forbidden in listOf("复制网页端本系列滤镜", "按住对比原图", "护眼暖纸", "暗夜柔光", "启用 HSV 色调", "启用双色调", "启用色彩选择")) {
+            compose.onAllNodesWithText(forbidden).assertCountEquals(0)
+        }
+        assertStaticControls()
+
+        // Activate e-ink clean contrast preset and verify Level click-step controls and的反色模式 stay reachable.
+        turnTo(MangaFilterPresetId.EINK_CLEAN_CONTRAST.label).performClick()
+        compose.runOnIdle { assertEquals(MangaFilterPresetId.EINK_CLEAN_CONTRAST.filter, edited.mangaFilter) }
+        turnTo("输入黑场")
+        compose.onRoot().captureRoboImage(screenshot("eink-clean-contrast-220dp"))
+        turnTo("反色模式")
+        compose.onNodeWithText("下一页").assertIsNotEnabled()
+    }
+
+    @Test
+    fun bubbleMagnifierOverlayAppliesScopedRgbaAndTopDimOverlayWithoutColorLeak() {
+        val crop = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(AndroidColor.WHITE)
+        }
+        val bubble = BubbleCandidate(40f, 80f, 160f, 120f, 0.92f, BubbleKind.NORMAL_LIGHT)
+        val scale = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 180f,
+            cropHeight = 140f,
+            contentScale = 0.5f,
+            viewportWidthDp = 393f,
+            viewportHeightDp = 820f,
+            density = 1f,
+        )
+        val sourceDp = android.graphics.RectF(40f, 80f, 180f, 200f)
+        val placement = BubbleGeometry.chooseBubblePopupPlacement(
+            sourceDp = sourceDp,
+            cardWidthDp = scale.cardWidthDp,
+            cardHeightDp = scale.cardHeightDp,
+            viewportWidthDp = 393f,
+            viewportHeightDp = 820f,
+        )
+        val popupState = BubblePopupState(
+            sessionId = 1L,
+            slotKey = BubblePageSlotKey("b1", 1, PageHalf.FULL, false, 0, 800, 1200),
+            bubbles = listOf(bubble),
+            currentIndex = 0,
+            localOnly = false,
+            triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+            activeZoom = 0f,
+            sourceRectDp = sourceDp,
+            scaleResult = scale,
+            placementResult = placement,
+            cropBitmap = crop,
+        )
+        val warmNightConfig = config.copy(
+            customBrightness = true,
+            customBrightnessValue = -35,
+            colorFilterEnabled = true,
+            colorFilterR = 245,
+            colorFilterG = 220,
+            colorFilterB = 170,
+            colorFilterA = 90,
+            colorFilterBlendMode = ColorFilterBlendMode.MULTIPLY,
+        )
+
+        try {
+            setThemedContent(dark) {
+                ReaderRgbaFilterCanvas(warmNightConfig)
+                ReaderBubbleMagnifierOverlay(
+                    state = popupState,
+                    onDismiss = {},
+                    onStepPrevious = {},
+                    onStepNext = {},
+                    onToggleZoom = {},
+                    onBackdropTap = {},
+                    rgbaOverlay = { ReaderRgbaFilterCanvas(warmNightConfig) },
+                    onOpenPageMenu = {},
+                )
+                ReaderBrightnessDimOverlay(warmNightConfig)
+            }
+            compose.onNodeWithTag("bubble_magnifier_card").assertIsDisplayed()
+            compose.onNodeWithTag("bubble_magnifier_image_box").assertIsDisplayed()
+            compose.onNodeWithTag("bubble_magnifier_page_menu").assertIsDisplayed()
+            compose.onAllNodesWithTag("reader_rgba_filter_canvas").assertCountEquals(2)
+            compose.onAllNodesWithTag("reader_brightness_dim_overlay").assertCountEquals(1)
+            compose.onRoot().captureRoboImage(screenshot("dark-bubble-magnifier-warm-dim"))
+        } finally {
+            crop.recycle()
+        }
+    }
+
+    @Test
+    fun bubbleSettingsSectionRevealsTriggerZoomAndOutlinesWhenEnabled() {
+        var edited by mutableStateOf(config)
+        setThemedContent(light) {
+            ReaderSettingsSheet(
+                config = edited,
+                effectiveMode = ReadingMode.RIGHT_TO_LEFT,
+                fallbackMode = ReadingMode.RIGHT_TO_LEFT,
+                controls = controls,
+                selectedTab = 1,
+                onTabChange = {},
+                onDismiss = {},
+                onBubbleConfigChange = { edited = edited.copy(bubbleConfig = it) },
+            )
+        }
+        compose.onNodeWithText("气泡点击放大").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertTrue(edited.bubbleConfig.enabled) }
+        compose.onNodeWithText("气泡触发方式").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("长按气泡放大").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(BubbleTriggerMode.LONG_PRESS_BUBBLE, edited.bubbleConfig.triggerMode) }
+        compose.onNodeWithText("2.5x").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(2.5f, edited.bubbleConfig.zoom, 0.01f) }
+        compose.onNodeWithText("显示气泡轮廓提示").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(edited.bubbleConfig.showOutlines) }
     }
 
     @Test

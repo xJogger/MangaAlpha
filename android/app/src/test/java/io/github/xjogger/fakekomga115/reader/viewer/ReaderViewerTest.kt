@@ -29,8 +29,12 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
+import io.github.xjogger.fakekomga115.reader.model.ReaderAntiMoireFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
 import io.github.xjogger.fakekomga115.reader.model.ScaleType
+import io.github.xjogger.fakekomga115.reader.model.SpatialFilterSpec
 import io.github.xjogger.fakekomga115.reader.model.TapAction
 import io.github.xjogger.fakekomga115.reader.model.TapInvert
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
@@ -1002,6 +1006,137 @@ class ReaderViewerTest {
         }
     }
 
+    @Test
+    fun longPressPageTargetCarriesViewportCoordinatesInPagerAndWebtoon() {
+        val defaultTarget = LongPressPageTarget(1)
+        assertTrue(defaultTarget.viewportX.isNaN())
+        assertTrue(defaultTarget.viewportY.isNaN())
+
+        // PagerViewer long-press forwards exact viewport pixel coordinates.
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT,
+            pages = listOf(ReaderPage(1, PageSize(400, 800))),
+            fetchImage = { png(400, 800) },
+        ) { viewer, events, _ ->
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount == 1
+            }
+            layout(viewer.view)
+            val touchX = 142f
+            val touchY = 278f
+            val downTime = SystemClock.uptimeMillis()
+            MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, touchX, touchY, 0).also {
+                viewer.view.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(700))
+            MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, touchX, touchY, 0).also {
+                viewer.view.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            val target = checkNotNull(events.lastLongPress)
+            assertEquals(1, target.primaryPage)
+            assertEquals(touchX, target.viewportX, 1f)
+            assertEquals(touchY, target.viewportY, 1f)
+        }
+
+        // WebtoonViewer long-press forwards exact viewport pixel coordinates.
+        withViewer(
+            ReadingMode.WEBTOON,
+            pages = listOf(ReaderPage(1, PageSize(400, 1600))),
+            fetchImage = { png(400, 1600) },
+        ) { viewer, events, _ ->
+            layout(viewer.view)
+            val touchX = 186f
+            val touchY = 310f
+            val downTime = SystemClock.uptimeMillis()
+            MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, touchX, touchY, 0).also {
+                viewer.view.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(700))
+            MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, touchX, touchY, 0).also {
+                viewer.view.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            val target = checkNotNull(events.lastLongPress)
+            assertEquals(1, target.primaryPage)
+            assertEquals(touchX, target.viewportX, 1f)
+            assertEquals(touchY, target.viewportY, 1f)
+        }
+    }
+
+    @Test
+    fun updateFilterPipelineHotUpdatesColorWithoutSpatialRebakeAndHitTestsBubble() {
+        val pageBytes = png(800, 1200)
+        val spatialCalls = AtomicInteger(0)
+        val renderBase: (InputStream, Rect?, Boolean, Int, Int, DownsampleFilter, Int) -> Bitmap? =
+            { _, _, _, width, height, _, _ ->
+                spatialCalls.incrementAndGet()
+                Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.WHITE)
+                }
+            }
+        fun tiledPage(viewer: ReaderViewer): ViewGroup {
+            val holder = checkNotNull(row(viewer, 1)) as ViewGroup
+            val spread = holder.getChildAt(0) as ViewGroup
+            return spread.getChildAt(0) as ViewGroup
+        }
+        fun field(target: Any, name: String): Any? =
+            target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
+
+        withViewer(
+            ReadingMode.LEFT_TO_RIGHT,
+            pages = listOf(ReaderPage(1, PageSize(800, 1200))),
+            configure = { it.copy(downsampleFilter = DownsampleFilter.MITCHELL) },
+            fetchImage = { pageBytes },
+            renderBase = renderBase,
+        ) { viewer, _, _ ->
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount == 1
+            }
+            val tile = tiledPage(viewer)
+            val image = tile.getChildAt(0) as SubsamplingScaleImageView
+            val bmp = Bitmap.createBitmap(800, 1200, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+            val frame = Bitmap.createBitmap(image.width.coerceAtLeast(1), image.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            try {
+                image.setImage(ImageSource.cachedBitmap(bmp))
+                image.draw(Canvas(frame))
+                eventually { field(tile, "spatialBase") != null }
+                assertEquals(1, spatialCalls.get())
+
+                val sameSpatial = SpatialFilterSpec.from(
+                    ReaderAntiMoireFilter(
+                        enabled = true,
+                        interpolation = ResizeInterpolationMode.MITCHELL,
+                        descreen = 0,
+                        sharpenEnabled = false,
+                    ),
+                )
+                val lut = PrecomputedColorLut.build(ReaderMangaFilter.DEFAULT, invertedColors = true)
+                viewer.updateFilterPipeline(sameSpatial, lut)
+                eventually { field(tile, "coloredBase") != null }
+                assertEquals("Hot color LUT update must not re-run spatial filter", 1, spatialCalls.get())
+                assertSame("Hot update must keep same TiledPage view instance", tile, tiledPage(viewer))
+
+                val visible = viewer.visibleBubblePages().single()
+                val vpRect = checkNotNull(visible.orientedToViewport(ViewerBubbleRect(120f, 180f, 160f, 200f)))
+                val hit = checkNotNull(viewer.hitTestBubblePage(vpRect.centerX(), vpRect.centerY()))
+                assertEquals(1, hit.page.number)
+                assertEquals(200f, hit.orientedPoint.x, 3f)
+                assertEquals(280f, hit.orientedPoint.y, 3f)
+            } finally {
+                image.recycle()
+                frame.recycle()
+                bmp.recycle()
+            }
+        }
+    }
+
     private fun withViewer(
         mode: ReadingMode,
         scale: ScaleType = ScaleType.FIT_SCREEN,
@@ -1195,7 +1330,8 @@ class ReaderViewerTest {
                 TapAction.NEXT -> viewer.move(true)
             }
         }
-        override fun longPress(target: LongPressPageTarget) = Unit
+        var lastLongPress: LongPressPageTarget? = null
+        override fun longPress(target: LongPressPageTarget) { lastLongPress = target }
         override fun toggleControls() { menuTaps++ }
         override fun pageError(error: Throwable) = Unit
         override fun transition(forward: Boolean) { advances += forward }

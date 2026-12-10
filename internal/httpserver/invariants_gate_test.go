@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -449,5 +450,221 @@ func TestInvariantsFeedbackAndIngestGates(t *testing.T) {
 			}
 			return true
 		})
+	}
+
+	// 5. internal/diagnostics/diagnostics.go reFeedbackCode must NOT use leading/trailing \b
+	// word boundaries so underscore/symbol-concatenated MAFB codes (e.g. _MAFB-..._) are redacted.
+	diagPath := filepath.Join(repoRoot, "internal", "diagnostics", "diagnostics.go")
+	diagRaw, err := os.ReadFile(diagPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", diagPath, err)
+	}
+	diagAST, err := parser.ParseFile(fset, diagPath, diagRaw, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", diagPath, err)
+	}
+	foundReFeedbackCode := false
+	foundReFeedbackCodeCompact := false
+	ast.Inspect(diagAST, func(n ast.Node) bool {
+		spec, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range spec.Names {
+			if name.Name != "reFeedbackCode" && name.Name != "reFeedbackCodeCompact" {
+				continue
+			}
+			if i >= len(spec.Values) {
+				t.Fatalf("%s: %s has no initializer", diagPath, name.Name)
+			}
+			call, ok := spec.Values[i].(*ast.CallExpr)
+			if !ok || len(call.Args) != 1 {
+				t.Fatalf("%s: %s must initialize via regexp.MustCompile(pattern)", diagPath, name.Name)
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok {
+				t.Fatalf("%s: %s pattern must be a string literal", diagPath, name.Name)
+			}
+			pattern, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatalf("%s: unquote %s pattern: %v", diagPath, name.Name, err)
+			}
+			if strings.Contains(pattern, `\b`) {
+				t.Fatalf("%s: %s must not contain \\b word boundaries (breaks _MAFB-..._ redaction): %q", diagPath, name.Name, pattern)
+			}
+			if name.Name == "reFeedbackCode" {
+				foundReFeedbackCode = true
+			} else {
+				foundReFeedbackCodeCompact = true
+			}
+		}
+		return true
+	})
+	if !foundReFeedbackCode || !foundReFeedbackCodeCompact {
+		t.Fatalf("%s: expected both reFeedbackCode (%v) and reFeedbackCodeCompact (%v)", diagPath, foundReFeedbackCode, foundReFeedbackCodeCompact)
+	}
+
+	// 6. Union NSFW propagation in internal/database/union.go and internal/database/union_scoped.go
+	// must call enableBulk() before executing both the UPDATE and fallback INSERT stub writes.
+	extractFuncSource := func(path, funcName string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		localFset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(localFset, path, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != funcName || fn.Body == nil {
+				continue
+			}
+			start := localFset.Position(fn.Body.Pos()).Offset
+			end := localFset.Position(fn.Body.End()).Offset
+			if start >= 0 && end > start && end <= len(raw) {
+				return string(raw[start:end])
+			}
+		}
+		t.Fatalf("%s: function %s not found", path, funcName)
+		return ""
+	}
+	checkUnionNSFWBulkGuard := func(relPath, funcName string) {
+		t.Helper()
+		body := extractFuncSource(filepath.Join(repoRoot, relPath), funcName)
+		checkWriteGuarded := func(guardToken, writeToken string) {
+			t.Helper()
+			guardIdx := strings.Index(body, guardToken)
+			if guardIdx < 0 {
+				t.Fatalf("%s (%s): missing NSFW pre-check token %q", relPath, funcName, guardToken)
+			}
+			writeIdx := strings.Index(body[guardIdx:], writeToken)
+			if writeIdx < 0 {
+				t.Fatalf("%s (%s): missing NSFW write %q after %q", relPath, funcName, writeToken, guardToken)
+			}
+			between := body[guardIdx : guardIdx+writeIdx]
+			if !strings.Contains(between, "enableBulk()") {
+				t.Fatalf("%s (%s): must invoke enableBulk() between %q and %q to prevent per-row shelf_revision trigger storms",
+					relPath, funcName, guardToken, writeToken)
+			}
+		}
+		checkWriteGuarded("if hasNSFWUpdate != 0", "UPDATE series_metadata SET is_nsfw=1")
+		checkWriteGuarded("if hasNSFWStub != 0", "INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw")
+	}
+	checkUnionNSFWBulkGuard("internal/database/union.go", "inheritUnionMetadataForSeriesTxWithNSFW")
+	checkUnionNSFWBulkGuard("internal/database/union_scoped.go", "inheritUnionMetadataScopedTx")
+
+	// 7. internal/ingest/providers.go collect115Dirs must guard recursive disappearance deletion
+	// with off-by-one-safe MaxRecursiveDirs truncation tracking and enforceDepthCap differentiation.
+	providersPath := filepath.Join(repoRoot, "internal", "ingest", "providers.go")
+	providersRaw, err := os.ReadFile(providersPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", providersPath, err)
+	}
+	providersSrc := string(providersRaw)
+	collect115Body := extractFuncSource(providersPath, "collect115Dirs")
+	for _, want := range []string{
+		"len(out)+1+len(queue) >= MaxRecursiveDirs",
+		"truncated = true",
+		"if entry.recursive && !truncated",
+		"existing115ParentCIDsForFullRel(ctx, lib.ID, startRelPath, true, true)",
+	} {
+		if !strings.Contains(collect115Body, want) {
+			t.Fatalf("internal/ingest/providers.go (collect115Dirs): missing recursive truncation/diff guard %q", want)
+		}
+	}
+	for _, want := range []string{
+		"existingParentCIDsInLocalScope(ctx context.Context, libraryID, relDir string, recursive, enforceDepthCap bool)",
+		"existing115ParentCIDsForFullRel(ctx context.Context, libraryID, fullRel string, recursive, enforceDepthCap bool)",
+		"if !enforceDepthCap ||",
+		"if enforceDepthCap {",
+	} {
+		if !strings.Contains(providersSrc, want) {
+			t.Fatalf("internal/ingest/providers.go: missing enforceDepthCap contract %q", want)
+		}
+	}
+
+	// 8. Frontend FEEDBACK_CATEGORIES in 90-cover-loader-and-init.js must align 1:1 with
+	// backend Category constants in internal/feedback/service.go (zero dead options such as 'feature').
+	feedbackSvcPath := filepath.Join(repoRoot, "internal", "feedback", "service.go")
+	feedbackSvcAST, err := parser.ParseFile(fset, feedbackSvcPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", feedbackSvcPath, err)
+	}
+	backendCats := map[string]bool{}
+	for _, decl := range feedbackSvcAST.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			typeIdent, ok := vs.Type.(*ast.Ident)
+			if !ok || typeIdent.Name != "Category" {
+				continue
+			}
+			for i := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("%s: unquote Category const: %v", feedbackSvcPath, err)
+				}
+				backendCats[val] = true
+			}
+		}
+	}
+	if len(backendCats) == 0 {
+		t.Fatalf("%s: failed to extract backend Category constants", feedbackSvcPath)
+	}
+
+	uiFeedbackPath := filepath.Join(repoRoot, "internal", "httpserver", "static", "ui", "src", "90-cover-loader-and-init.js")
+	uiFeedbackRaw, err := os.ReadFile(uiFeedbackPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", uiFeedbackPath, err)
+	}
+	reCatsBlock := regexp.MustCompile(`const\s+FEEDBACK_CATEGORIES\s*=\s*\[([\s\S]*?)\];`)
+	catsMatch := reCatsBlock.FindSubmatch(uiFeedbackRaw)
+	if len(catsMatch) < 2 {
+		t.Fatalf("%s: failed to locate const FEEDBACK_CATEGORIES = [...]", uiFeedbackPath)
+	}
+	reCatEntry := regexp.MustCompile(`\[\s*'([^']+)'\s*,`)
+	entryMatches := reCatEntry.FindAllSubmatch(catsMatch[1], -1)
+	if len(entryMatches) == 0 {
+		t.Fatalf("%s: FEEDBACK_CATEGORIES contains no entries", uiFeedbackPath)
+	}
+	frontendCats := map[string]bool{}
+	for _, m := range entryMatches {
+		cat := string(m[1])
+		if cat == "feature" {
+			t.Fatalf("%s: FEEDBACK_CATEGORIES must not include dead option 'feature'", uiFeedbackPath)
+		}
+		if frontendCats[cat] {
+			t.Fatalf("%s: duplicate category %q in FEEDBACK_CATEGORIES", uiFeedbackPath, cat)
+		}
+		frontendCats[cat] = true
+	}
+	if len(frontendCats) != len(backendCats) {
+		t.Fatalf("FEEDBACK_CATEGORIES count mismatch: frontend=%v backend=%v", frontendCats, backendCats)
+	}
+	for cat := range backendCats {
+		if !frontendCats[cat] {
+			t.Fatalf("FEEDBACK_CATEGORIES missing backend category %q (frontend=%v, backend=%v)", cat, frontendCats, backendCats)
+		}
+	}
+	for cat := range frontendCats {
+		if !backendCats[cat] {
+			t.Fatalf("FEEDBACK_CATEGORIES has unsupported category %q not in backend (frontend=%v, backend=%v)", cat, frontendCats, backendCats)
+		}
 	}
 }

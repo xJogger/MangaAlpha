@@ -512,7 +512,9 @@ internal class WebtoonViewer(
 
     private fun longPressTarget(x: Float, y: Float): LongPressPageTarget? {
         val holder = holderAt(x, y) ?: return null
-        return holder.strip?.let { LongPressPageTarget(it.page.number, half = it.half) }
+        return holder.strip?.let {
+            LongPressPageTarget(it.page.number, half = it.half, viewportX = x, viewportY = y)
+        }
     }
 
     private fun holderAt(x: Float, y: Float): StripHolder? {

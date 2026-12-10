@@ -1,0 +1,314 @@
+package io.github.xjogger.fakekomga115.reader
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Looper
+import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.ColorPipelineMode
+import io.github.xjogger.fakekomga115.NativeReaderActivity
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
+import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
+import io.github.xjogger.fakekomga115.reader.model.ReaderAntiMoireFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderColorSelectFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderColorToneFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderHsvFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderLevelFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderMonochromeFilter
+import io.github.xjogger.fakekomga115.reader.model.ReaderWrites
+import io.github.xjogger.fakekomga115.reader.model.ResizeInterpolationMode
+import io.github.xjogger.fakekomga115.reader.viewer.PrecomputedColorLut
+import io.github.xjogger.fakekomga115.resolveColorPipelineMode
+import io.github.xjogger.fakekomga115.resolveEffectiveMangaFilter
+import io.github.xjogger.fakekomga115.resolveTransitionAppearance
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+/**
+ * Architectural invariants & contract gate suite for Android v4.3.0 manga filter
+ * pipeline and speech-bubble magnifier.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AndroidInvariantsGateTest {
+
+    @Test
+    fun chapterTransitionAppearanceNeverInvertsUnderBitmapLutAndInvertsUnderViewportEffect() {
+        // API 26-32: bitmap/tile-level PrecomputedColorLut handles inversion on page pixels only;
+        // ReaderTransitionView is NOT inverted by the viewport, so invertedColors MUST stay false!
+        val api28Mode = resolveColorPipelineMode(
+            sdkInt = 28,
+            hasColorEffect = true,
+            agslApplied = false,
+            lutAvailable = true,
+        )
+        assertEquals(ColorPipelineMode.BITMAP_LUT, api28Mode)
+        val api28Appearance = resolveTransitionAppearance(Color.BLACK, invertedColors = true, pipelineMode = api28Mode)
+        assertFalse(
+            "API 26-32 bitmap LUT path must set ChapterTransitionAppearance.invertedColors=false to prevent black-on-black transition text",
+            api28Appearance.invertedColors,
+        )
+
+        // API 33+ AGSL RenderEffect applies to the entire viewport (including ReaderTransitionView),
+        // so invertedColors MUST be true when inversion is enabled.
+        val api34AgslMode = resolveColorPipelineMode(
+            sdkInt = 34,
+            hasColorEffect = true,
+            agslApplied = true,
+            lutAvailable = false,
+        )
+        assertEquals(ColorPipelineMode.VIEWPORT_AGSL, api34AgslMode)
+        assertTrue(
+            resolveTransitionAppearance(Color.BLACK, invertedColors = true, pipelineMode = api34AgslMode).invertedColors,
+        )
+        assertFalse(
+            resolveTransitionAppearance(Color.BLACK, invertedColors = false, pipelineMode = api34AgslMode).invertedColors,
+        )
+
+        // Hardware ColorMatrix fallback also inverts viewport children -> invertedColors MUST be true.
+        val matrixFallbackMode = resolveColorPipelineMode(
+            sdkInt = 29,
+            hasColorEffect = true,
+            agslApplied = false,
+            lutAvailable = false,
+        )
+        assertEquals(ColorPipelineMode.VIEWPORT_MATRIX, matrixFallbackMode)
+        assertTrue(
+            resolveTransitionAppearance(Color.WHITE, invertedColors = true, pipelineMode = matrixFallbackMode).invertedColors,
+        )
+
+        // Inactive color pipeline always keeps invertedColors=false.
+        val noneMode = resolveColorPipelineMode(
+            sdkInt = 34,
+            hasColorEffect = false,
+            agslApplied = false,
+            lutAvailable = false,
+        )
+        assertEquals(ColorPipelineMode.NONE, noneMode)
+        assertFalse(
+            resolveTransitionAppearance(Color.BLACK, invertedColors = true, pipelineMode = noneMode).invertedColors,
+        )
+    }
+
+    @Test
+    fun einkEffectiveFilterStrictlyStripsColorGradingDescreenAndSharpen() {
+        val fullColorFilter = ReaderMangaFilter(
+            antiMoire = ReaderAntiMoireFilter(
+                enabled = true,
+                interpolation = ResizeInterpolationMode.LANCZOS3,
+                descreen = 40,
+                dotKeep = true,
+                sharpenEnabled = true,
+                sharpenAmount = 90,
+                sharpenRadius = 1.6f,
+                sharpenThreshold = 5,
+            ),
+            level = ReaderLevelFilter(enabled = true, black = 12, white = 88, center = 46),
+            monochrome = ReaderMonochromeFilter(enabled = true, intensity = 80, tintColor = "#f3ead8"),
+            colorTone = ReaderColorToneFilter(enabled = true, toneAmount = 60, desaturation = 80),
+            hsv = ReaderHsvFilter(enabled = true, hue = 25, saturation = 30, value = 10),
+            colorSelect = ReaderColorSelectFilter(enabled = true, hue = 120, range = 20, curve = 10),
+        )
+
+        val einkResolved = resolveEffectiveMangaFilter(fullColorFilter, einkMode = true, compareOriginal = false)
+        assertTrue(einkResolved.antiMoire.enabled)
+        assertEquals(ResizeInterpolationMode.LANCZOS3, einkResolved.antiMoire.interpolation)
+        assertEquals(0, einkResolved.antiMoire.descreen)
+        assertFalse(einkResolved.antiMoire.sharpenEnabled)
+        assertEquals(fullColorFilter.level, einkResolved.level)
+        assertFalse(einkResolved.monochrome.enabled)
+        assertFalse(einkResolved.colorTone.enabled)
+        assertFalse(einkResolved.hsv.enabled)
+        assertFalse(einkResolved.colorSelect.enabled)
+
+        // Compare-original bypasses all spatial and color stages cleanly.
+        assertEquals(
+            ReaderMangaFilter.DEFAULT,
+            resolveEffectiveMangaFilter(fullColorFilter, einkMode = false, compareOriginal = true),
+        )
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun api26ClassLoadingIsolatesAgslFromNativeReaderActivityAndLut() {
+        // Loading NativeReaderActivity class metadata and methods on API 26 must NEVER trigger VerifyError/NoClassDefFoundError.
+        val activityClass = NativeReaderActivity::class.java
+        assertNotNull(activityClass.declaredMethods.firstOrNull { it.name == "applyAppearance" })
+
+        val mode = resolveColorPipelineMode(
+            sdkInt = android.os.Build.VERSION.SDK_INT,
+            hasColorEffect = true,
+            agslApplied = false,
+            lutAvailable = true,
+        )
+        assertEquals(ColorPipelineMode.BITMAP_LUT, mode)
+
+        val lut = PrecomputedColorLut.build(MangaFilterPresetId.WARM_PAPER.filter, invertedColors = true)
+        val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        try {
+            assertTrue(lut.applyInPlace(bmp))
+            assertTrue(Color.red(bmp.getPixel(1, 1)) < 128)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    @Test
+    fun nativeReaderSettingsIsolatesEinkAndProtectsWebAndGlobalKeysOnImport() {
+        val settingsStore = JSONObject()
+        val patches = mutableListOf<JSONObject>()
+        val webPreset = MangaFilterPresetId.WARM_PAPER.filter
+        val webPayload = JSONObject()
+            .put("webUI_customFilter", JSONObject().put("mangaFilter", webPreset.toJson()).toString())
+            .toString()
+        settingsStore.put("webui.reader.series.gate-series", JSONObject().put("value", webPayload))
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val (code, body) = synchronized(settingsStore) {
+                when {
+                    request.url.encodedPath == "/api/v1/users/me" -> 200 to """{"id":"gate-user"}"""
+                    request.url.encodedPath.endsWith("/list") -> 200 to settingsStore.toString()
+                    request.method == "PATCH" -> {
+                        val raw = Buffer().apply { requireNotNull(request.body).writeTo(this) }.readUtf8()
+                        val patch = JSONObject(raw)
+                        patches.add(patch)
+                        val key = patch.keys().next()
+                        val existing = JSONObject(settingsStore.optJSONObject(key)?.getString("value") ?: "{}")
+                        val changes = patch.getJSONObject(key).getJSONObject("changes")
+                        for (field in changes.keys()) {
+                            if (changes.isNull(field)) existing.remove(field) else existing.put(field, changes.get(field))
+                        }
+                        settingsStore.put(key, JSONObject().put("value", existing.toString()))
+                        204 to ""
+                    }
+                    else -> 404 to ""
+                }
+            }
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("OK")
+                .body(body.toResponseBody())
+                .build()
+        }.build()
+
+        val origin = ServerOrigin.parse("https://gate.example.com")
+        CookieManager.getInstance().setCookie(origin.url, "fk115_session=gate-${UUID.randomUUID()}")
+        val api = ReaderApi(ReaderPreferences.Session(origin, false), foregroundClient = client)
+        runBlocking { api.identify() }
+
+        // 1. E-ink mode strictly returns null and performs zero writes.
+        val eink = NativeReaderSettings(api, "gate-series", einkMode = true)
+        runBlocking { eink.load() }
+        assertNull(eink.snapshot().webSeriesMangaFilter)
+        assertNull(eink.importWebSeriesMangaFilter())
+        assertEquals(0, patches.size)
+
+        // 2. Color mode imports ONLY to android.reader.series.gate-series without touching global or webui.*.
+        val color = NativeReaderSettings(api, "gate-series", einkMode = false)
+        runBlocking { color.load() }
+        assertEquals(webPreset, color.snapshot().webSeriesMangaFilter)
+        assertEquals(webPreset, color.importWebSeriesMangaFilter())
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.MILLISECONDS)
+            if (patches.size >= 1 && !ReaderWrites.settings.isLocked) break
+            Thread.sleep(10)
+        }
+        assertEquals(1, patches.size)
+        val patchedKeys = patches.flatMap { it.keys().asSequence().toList() }.toSet()
+        assertEquals(setOf("android.reader.series.gate-series"), patchedKeys)
+        assertEquals(webPayload, settingsStore.getJSONObject("webui.reader.series.gate-series").getString("value"))
+        assertFalse(settingsStore.has("android.reader.global"))
+    }
+
+    @Test
+    fun bubbleCoordinatorZeroNetworkBoundaryAndAndroidMkExplicitFiveSourcesGate() {
+        // 1. Reflection gate on BubbleDetectionCoordinator constructors: must NEVER accept ReaderApi or OkHttpClient.
+        for (ctor in BubbleDetectionCoordinator::class.java.declaredConstructors) {
+            for (param in ctor.parameterTypes) {
+                assertFalse(
+                    "BubbleDetectionCoordinator must not depend on ${param.name}",
+                    param == ReaderApi::class.java || param == OkHttpClient::class.java,
+                )
+            }
+        }
+
+        val androidRoot = locateAndroidDir()
+
+        // 2. Source-level gate across Android bubble module: strictly zero network or uncached archive fetches.
+        val bubbleSources = listOf(
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt",
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectorNative.kt",
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectorSpi.kt",
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleGeometry.kt",
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderBubbleMagnifierOverlay.kt",
+        )
+        val forbiddenTokens = listOf("ReaderApi", "OkHttpClient", "HttpURLConnection", "api.image(", "store.open(", "fetchPage")
+        for (rel in bubbleSources) {
+            val file = File(androidRoot, rel)
+            assertTrue("Missing bubble source file: ${file.absolutePath}", file.isFile)
+            val content = file.readText(Charsets.UTF_8)
+            for (token in forbiddenTokens) {
+                assertFalse("Forbidden network/fetch reference '$token' found in $rel", content.contains(token))
+            }
+        }
+
+        // 3. NDK Android.mk & Application.mk lock gate: explicit 5 .cpp list, zero wildcard, APP_STL := none, 16KB page alignment.
+        val androidMk = File(androidRoot, "app/src/main/jni/Android.mk")
+        assertTrue(androidMk.isFile)
+        val mkText = androidMk.readText(Charsets.UTF_8)
+        assertFalse("Android.mk must not use wildcard for JNI sources", mkText.contains("wildcard"))
+        for (src in listOf(
+            "manga_resample_jni.cpp",
+            "spatial_filter_core.cpp",
+            "color_lut_core.cpp",
+            "bubble_detector_core.cpp",
+            "bubble_detector_jni.cpp",
+        )) {
+            assertTrue("Android.mk must explicitly list $src", mkText.contains(src))
+        }
+        assertTrue("Android.mk must enforce 16KB ELF page alignment", mkText.contains("max-page-size=16384"))
+
+        val appMk = File(androidRoot, "app/src/main/jni/Application.mk")
+        assertTrue(appMk.isFile)
+        assertTrue("Application.mk must lock APP_STL := none", appMk.readText(Charsets.UTF_8).contains("APP_STL := none"))
+    }
+
+    private fun locateAndroidDir(): File {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(5) {
+            val direct = File(dir, "app/src/main/jni/Android.mk")
+            if (direct.isFile) return dir!!
+            val nested = File(dir, "android/app/src/main/jni/Android.mk")
+            if (nested.isFile) return File(dir, "android")
+            dir = dir?.parentFile
+        }
+        error("Unable to locate android directory from ${System.getProperty("user.dir")}")
+    }
+}

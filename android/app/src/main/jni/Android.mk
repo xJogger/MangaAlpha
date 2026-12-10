@@ -7,7 +7,7 @@ LOCAL_SRC_FILES := \
 	spatial_filter_core.cpp \
 	color_lut_core.cpp \
 	bubble_detector_core.cpp \
-	$(notdir $(wildcard $(LOCAL_PATH)/bubble_detector_jni.cpp))
+	bubble_detector_jni.cpp
 LOCAL_CPPFLAGS := -std=c++17 -O3 -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
 LOCAL_LDLIBS := -ljnigraphics -lm
 LOCAL_LDFLAGS += -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
