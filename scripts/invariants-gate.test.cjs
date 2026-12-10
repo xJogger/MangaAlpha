@@ -343,6 +343,23 @@ test('invariant: §6.1 app.css protects :where/:has/color-mix, splits :hover/:fo
     /\.field input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\):not\(\[type="range"\]\):focus\s*,\s*\.field select:focus\s*,\s*\.field textarea:focus\s*\{/,
     'app.css must keep .field input:not(...):focus specificity parity with base .field input rule'
   );
+
+  // 5. .app-root must use overflow-x: clip without overflow-x: hidden (keeps position: sticky in Chromium 80-89),
+  //    and fall back to body { overflow-x: hidden; } inside @supports not (overflow-x: clip).
+  const appRootMatches = [...stripped.matchAll(/\.app-root\s*\{([^}]*)\}/g)];
+  assert.ok(appRootMatches.length > 0, 'app.css must define .app-root');
+  for (const m of appRootMatches) {
+    assert.equal(
+      /overflow-x:\s*hidden\b/.test(m[1]),
+      false,
+      '.app-root must not declare overflow-x: hidden (breaks position: sticky in Chromium 80-89)'
+    );
+  }
+  assert.match(
+    stripped,
+    /@supports\s+not\s*\(\s*overflow-x:\s*clip\s*\)\s*\{\s*body\s*\{[^}]*overflow-x:\s*hidden\s*;[^}]*\}\s*\}/,
+    'app.css must protect Chromium 80-89 via @supports not (overflow-x: clip) { body { overflow-x: hidden; } }'
+  );
 });
 
 test('invariant: §5.6 renderAdminSettings loads /admin/api/feedback/status asynchronously outside Promise.all and Retry uses ?refresh=1', () => {

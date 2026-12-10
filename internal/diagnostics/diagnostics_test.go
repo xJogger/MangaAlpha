@@ -382,9 +382,39 @@ func TestSanitizeFeedbackCodeUnderscoreAndSymbolConcatenation(t *testing.T) {
 			want: "ctx_[redacted-feedback-code]_tail",
 		},
 		{
+			name: "mixed compact hyphenated upper",
+			in:   "code=MAFBABCDEF-ABCDEF-ABCDEF-ABCDEF done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
+			name: "mixed compact hyphenated lower",
+			in:   "code=mafbabcdef-abcdef-abcdef-abcdef done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
+			name: "underscore separated upper",
+			in:   "code=MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
+			name: "underscore separated lower",
+			in:   "code=mafb_abcdef_abcdef_abcdef_abcdef done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
+			name: "dot separated upper",
+			in:   "code=MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
+			name: "dot separated lower",
+			in:   "code=mafb.abcdef.abcdef.abcdef.abcdef done",
+			want: "code=[redacted-feedback-code] done",
+		},
+		{
 			name: "ordinary text with MAFB prefix untouched",
-			in:   "module MAFB_HANDLER_123 returned MAFB-12345 ok",
-			want: "module MAFB_HANDLER_123 returned MAFB-12345 ok",
+			in:   "module MAFB_HANDLER_123 returned MAFB-12345 and pkg.mafb.service.v1 ok",
+			want: "module MAFB_HANDLER_123 returned MAFB-12345 and pkg.mafb.service.v1 ok",
 		},
 	}
 	for _, tc := range textCases {
@@ -424,6 +454,21 @@ func TestSanitizeFeedbackCodeUnderscoreAndSymbolConcatenation(t *testing.T) {
 			name: "underscore wrapped compact token",
 			in:   "backup_" + compactUpper + "_log",
 			want: "backup_[redacted-feedback-code]_log",
+		},
+		{
+			name: "mixed compact hyphenated token",
+			in:   "err:MAFBABCDEF-ABCDEF-ABCDEF-ABCDEF",
+			want: "err:[redacted-feedback-code]",
+		},
+		{
+			name: "underscore separated token",
+			in:   "err:MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF",
+			want: "err:[redacted-feedback-code]",
+		},
+		{
+			name: "dot separated token",
+			in:   "err:MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF",
+			want: "err:[redacted-feedback-code]",
 		},
 		{
 			name: "ordinary token untouched",

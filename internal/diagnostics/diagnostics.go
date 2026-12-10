@@ -497,8 +497,8 @@ var (
 	reURL                 = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file)://[^\s"'<>]+`)
 	reBearer              = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}`)
 	reSecretParam         = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|apikey|api_key|cookie|authorization|session|uid|cid|seid|kid|feedback_code|feedbackcode)\s*[:=]\s*[^\s,;'"&]+`)
-	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t-]+[0-9A-HJKMNP-TV-Z]{6}){4})`)
-	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:-?[0-9A-HJKMNP-TV-Z]{6}){4}`)
+	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t._-]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{6}){4})`)
+	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{6}){4}`)
 	reUnixPath            = regexp.MustCompile(`/(?:home|Users|storage|sdcard|mnt|Volumes|data/user|data/data|var|etc|root|srv|opt|tmp)/[^\s"'<>:,;)]+`)
 	reWinPath             = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>:,;)]+`)
 	reIPv4                = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
@@ -516,6 +516,7 @@ func SanitizeText(raw string) string {
 	s = reBearer.ReplaceAllString(s, "$1 [redacted]")
 	s = reSecretParam.ReplaceAllString(s, "$1=[redacted]")
 	s = reFeedbackCode.ReplaceAllString(s, "[redacted-feedback-code]")
+	s = reFeedbackCodeCompact.ReplaceAllString(s, "[redacted-feedback-code]")
 	s = reUnixPath.ReplaceAllString(s, "[redacted-path]")
 	s = reWinPath.ReplaceAllString(s, "[redacted-path]")
 	s = reIPv4.ReplaceAllStringFunc(s, func(m string) string {

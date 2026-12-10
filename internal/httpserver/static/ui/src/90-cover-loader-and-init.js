@@ -325,7 +325,7 @@
   };
   const FEEDBACK_ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
   const FEEDBACK_ALLOWED_EXT_RE = /\.(png|jpe?g|webp)$/i;
-  const FEEDBACK_CODE_LEAK_RE = /MAFB-|MAFB(?:[\s-]*[0-9A-HJKMNP-TV-Z]{6}){4}/i;
+  const FEEDBACK_CODE_LEAK_RE = /MAFB-|MAFB(?:[\s._-]*[0-9A-HJKMNP-TV-Z]{6}){4}/i;
 
   function containsFeedbackCodeLeak(str) {
     return FEEDBACK_CODE_LEAK_RE.test(String(str || ''));

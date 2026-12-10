@@ -81,12 +81,23 @@ interface CacheEntry {
     timestamp: number;
 }
 
+interface InFlightImageDetection {
+    token: string;
+    epoch: number;
+    imgGeneration: number;
+    priority: BubbleDetectionPriority;
+    activeWaiters: number;
+    aborted: boolean;
+    promise: Promise<BubbleCandidate[]>;
+}
+
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 2500;
 const MAX_CACHE_ENTRIES_PER_IMAGE = 1;
 
 let cache = new WeakMap<HTMLImageElement, CacheEntry>();
 let imageGenerations = new WeakMap<HTMLImageElement, number>();
+let inFlightDetections = new WeakMap<HTMLImageElement, InFlightImageDetection>();
 let cancelEpoch = 0;
 let worker: Worker | null = null;
 let workerSequence = 0;
@@ -289,6 +300,54 @@ function supersedeImageTasks(img: HTMLImageElement, currentGeneration: number): 
     }
 }
 
+function promoteImageTasks(img: HTMLImageElement, imgGeneration: number): void {
+    const promoted: WorkerTask[] = [];
+    for (let index = workerQueue.length - 1; index >= 0; index -= 1) {
+        const queued = workerQueue[index];
+        if (queued.img === img && queued.imgGeneration === imgGeneration && queued.priority !== 'high') {
+            workerQueue.splice(index, 1);
+            queued.priority = 'high';
+            promoted.push(queued);
+        }
+    }
+    for (let index = promoted.length - 1; index >= 0; index -= 1) {
+        enqueueWorkerTask(promoted[index]);
+    }
+    if (
+        activeWorkerTask &&
+        activeWorkerTask.img === img &&
+        activeWorkerTask.imgGeneration === imgGeneration
+    ) {
+        activeWorkerTask.priority = 'high';
+    }
+}
+
+function cancelImageGenerationTasks(
+    img: HTMLImageElement,
+    imgGeneration: number,
+    reason = 'Bubble detection aborted',
+): void {
+    const error = new BubbleSupersededError(reason);
+    for (let index = workerQueue.length - 1; index >= 0; index -= 1) {
+        const queued = workerQueue[index];
+        if (queued.img === img && queued.imgGeneration === imgGeneration) {
+            workerQueue.splice(index, 1);
+            settleWorkerTask(queued, false, error);
+        }
+    }
+    if (
+        activeWorkerTask &&
+        activeWorkerTask.img === img &&
+        activeWorkerTask.imgGeneration === imgGeneration
+    ) {
+        const active = activeWorkerTask;
+        activeWorkerTask = null;
+        terminateWorker();
+        settleWorkerTask(active, false, error);
+        pumpWorkerQueue();
+    }
+}
+
 function pumpWorkerQueue(): void {
     while (!activeWorkerTask && workerQueue.length > 0) {
         const task = workerQueue.shift()!;
@@ -461,6 +520,7 @@ async function detectBand(
     maxLongSide: number,
     options: BubbleDetectionRequestOptions,
     meta: WorkerTaskMeta,
+    getPriority: () => BubbleDetectionPriority,
 ): Promise<BubbleCandidate[]> {
     if (meta.isStale()) return [];
     const region = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
@@ -475,7 +535,7 @@ async function detectBand(
                 rgbaBuffer: region.rgba.buffer as ArrayBuffer,
                 options: workerOptions,
             },
-            options.priority ?? 'low',
+            getPriority(),
             meta,
         );
         if (meta.isStale()) return [];
@@ -522,18 +582,16 @@ async function detectWithCustomDetector(
     detector: BubbleDetector,
     options: BubbleDetectionRequestOptions,
     longSide: number,
+    isStale: () => boolean,
 ): Promise<BubbleCandidate[]> {
     const region = readRegion(img, 0, 0, img.naturalWidth, img.naturalHeight, longSide);
     if (!region) return [];
-    if (options.signal?.aborted) return [];
+    if (isStale()) return [];
     const bubbles = await detector.detect(
         { width: region.width, height: region.height, rgba: region.rgba },
-        {
-            ...options,
-            readingDirection: options.readingDirection ?? 'rtl',
-        },
+        toWorkerDetectorOptions(options),
     );
-    if (options.signal?.aborted) return [];
+    if (isStale()) return [];
     const scaleX = img.naturalWidth / region.width;
     const scaleY = img.naturalHeight / region.height;
     return (Array.isArray(bubbles) ? bubbles : []).map((bubble) => ({
@@ -548,36 +606,67 @@ async function detectWithCustomDetector(
     }));
 }
 
-export async function detectForImage(
+function attachInFlightWaiter(
     img: HTMLImageElement,
-    options: BubbleDetectionRequestOptions = {},
+    entry: InFlightImageDetection,
+    signal?: AbortSignal,
 ): Promise<BubbleCandidate[]> {
-    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return [];
-    if (!img.complete) return [];
-    if (options.signal?.aborted) return [];
-    const token = getBubbleDetectorSourceToken(img);
-    const cached = cache.get(img);
-    if (
-        cached &&
-        cached.token === token &&
-        Date.now() - cached.timestamp < CACHE_TTL_MS &&
-        !options.signal?.aborted
-    ) {
-        return cached.bubbles;
+    if (!signal) {
+        entry.activeWaiters += 1;
+        return entry.promise;
     }
-    const imgGeneration = (imageGenerations.get(img) ?? 0) + 1;
-    imageGenerations.set(img, imgGeneration);
-    const epoch = cancelEpoch;
-    supersedeImageTasks(img, imgGeneration);
+    if (signal.aborted) {
+        return Promise.resolve([]);
+    }
+    entry.activeWaiters += 1;
+    return new Promise<BubbleCandidate[]>((resolve) => {
+        let settled = false;
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+            if (entry.activeWaiters === 0) {
+                entry.aborted = true;
+                if (inFlightDetections.get(img) === entry) {
+                    inFlightDetections.delete(img);
+                }
+                cancelImageGenerationTasks(img, entry.imgGeneration, 'Bubble detection aborted');
+            }
+            resolve([]);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.promise.then(
+            (bubbles) => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                resolve(bubbles);
+            },
+            () => {
+                if (settled) return;
+                settled = true;
+                signal.removeEventListener('abort', onAbort);
+                resolve([]);
+            },
+        );
+    });
+}
+
+async function runFullPageDetection(
+    img: HTMLImageElement,
+    token: string,
+    options: BubbleDetectionRequestOptions,
+    entry: InFlightImageDetection,
+): Promise<BubbleCandidate[]> {
+    const { epoch, imgGeneration } = entry;
     const isStale = () =>
-        Boolean(options.signal?.aborted) ||
+        entry.aborted ||
         epoch !== cancelEpoch ||
         imageGenerations.get(img) !== imgGeneration;
     const taskMeta: WorkerTaskMeta = {
         epoch,
         img,
         imgGeneration,
-        signal: options.signal,
         isStale,
     };
     const longSide = options.longSide ?? defaultLongSide();
@@ -587,7 +676,7 @@ export async function detectForImage(
         // External providers own their own pipeline; keep per-image generation
         // and abort checks so a superseded request cannot poison the cache.
         try {
-            merged.push(...(await detectWithCustomDetector(img, detector, options, longSide)));
+            merged.push(...(await detectWithCustomDetector(img, detector, options, longSide, isStale)));
         } catch (error) {
             if (isSupersededError(error) || isStale()) return [];
         }
@@ -595,7 +684,14 @@ export async function detectForImage(
         const bands = planBubbleBands(img.naturalWidth, img.naturalHeight);
         for (const band of bands) {
             if (isStale()) return [];
-            const bandBubbles = await detectBand(img, band, longSide, options, taskMeta);
+            const bandBubbles = await detectBand(
+                img,
+                band,
+                longSide,
+                options,
+                taskMeta,
+                () => entry.priority,
+            );
             if (isStale()) return [];
             merged.push(...bandBubbles);
         }
@@ -609,6 +705,63 @@ export async function detectForImage(
         if (MAX_CACHE_ENTRIES_PER_IMAGE < 1) cache.delete(img);
     }
     return result;
+}
+
+export function detectForImage(
+    img: HTMLImageElement,
+    options: BubbleDetectionRequestOptions = {},
+): Promise<BubbleCandidate[]> {
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return Promise.resolve([]);
+    if (!img.complete) return Promise.resolve([]);
+    if (options.signal?.aborted) return Promise.resolve([]);
+    const token = getBubbleDetectorSourceToken(img);
+    const cached = cache.get(img);
+    if (
+        cached &&
+        cached.token === token &&
+        Date.now() - cached.timestamp < CACHE_TTL_MS &&
+        !options.signal?.aborted
+    ) {
+        return Promise.resolve(cached.bubbles);
+    }
+    const requestedPriority: BubbleDetectionPriority = options.priority ?? 'low';
+    const existing = inFlightDetections.get(img);
+    if (
+        existing &&
+        existing.token === token &&
+        !existing.aborted &&
+        existing.epoch === cancelEpoch &&
+        imageGenerations.get(img) === existing.imgGeneration
+    ) {
+        if (requestedPriority === 'high' && existing.priority !== 'high') {
+            existing.priority = 'high';
+            promoteImageTasks(img, existing.imgGeneration);
+        }
+        return attachInFlightWaiter(img, existing, options.signal);
+    }
+    const imgGeneration = (imageGenerations.get(img) ?? 0) + 1;
+    imageGenerations.set(img, imgGeneration);
+    const epoch = cancelEpoch;
+    if (existing) {
+        inFlightDetections.delete(img);
+    }
+    supersedeImageTasks(img, imgGeneration);
+    const entry: InFlightImageDetection = {
+        token,
+        epoch,
+        imgGeneration,
+        priority: requestedPriority,
+        activeWaiters: 0,
+        aborted: false,
+        promise: Promise.resolve([]),
+    };
+    inFlightDetections.set(img, entry);
+    entry.promise = runFullPageDetection(img, token, options, entry).finally(() => {
+        if (inFlightDetections.get(img) === entry) {
+            inFlightDetections.delete(img);
+        }
+    });
+    return attachInFlightWaiter(img, entry, options.signal);
 }
 
 export interface LocalRegionBounds {
@@ -785,6 +938,7 @@ export function detectClickCandidateSync(
 
 export function cancelBubbleDetection(): void {
     cancelEpoch += 1;
+    inFlightDetections = new WeakMap<HTMLImageElement, InFlightImageDetection>();
     const error = new BubbleSupersededError('Bubble detection cancelled');
     const queued = workerQueue.splice(0, workerQueue.length);
     if (activeWorkerTask) {
@@ -807,6 +961,7 @@ export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
     }
     cache = new WeakMap<HTMLImageElement, CacheEntry>();
     imageGenerations = new WeakMap<HTMLImageElement, number>();
+    inFlightDetections = new WeakMap<HTMLImageElement, InFlightImageDetection>();
     cancelBubbleDetection();
 }
 

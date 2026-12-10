@@ -852,6 +852,11 @@ test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 2
     '空格分隔 MAFB 234567 89ABCD EFGHJK MNPQRS 误贴',
     '小写空格分隔 mafb 234567 89abcd efghjk mnpqrs 误贴',
     '前缀空格 MAFB 23456789ABCDEFGHJKMNPQRS 误贴',
+    '下划线分隔 MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF 误贴',
+    '小写下划线分隔 mafb_abcdef_abcdef_abcdef_abcdef 误贴',
+    '点号分隔 MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF 误贴',
+    '小写点号分隔 mafb.abcdef.abcdef.abcdef.abcdef 误贴',
+    '混合紧凑格式 MAFBABCDEF-ABCDEF-ABCDEF-ABCDEF 误贴',
   ];
   for (const sample of leakCases) {
     assert.equal(ctx.containsFeedbackCodeLeak(sample), true, `expected leak match for: ${sample}`);
@@ -861,6 +866,8 @@ test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 2
     '在墨水屏连续翻页二十次后出现轻微残影，希望能支持自定义刷新间隔。',
     '仅提到 MAFB 缩写但没有反馈码',
     '非法字符 MAFB 123456 ILOUXX EFGHJK MNPQRS 不是 Crockford Base32',
+    '非法字符 MAFB_123456_ILOUXX_EFGHJK_MNPQRS 不是 Crockford Base32',
+    '正常标识符 module MAFB_HANDLER_123 与 pkg.mafb.service.v1 不应误杀',
   ];
   for (const sample of safeCases) {
     assert.equal(ctx.containsFeedbackCodeLeak(sample), false, `unexpected leak match for: ${sample}`);
@@ -888,8 +895,12 @@ test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 2
     { label: 'MAFB- in desc', title: '普通标题', desc: '问题描述包含 MAFB-234567-89ABCD-EFGHJK-MNPQRS 需要拦截' },
     { label: 'hyphenless 28-char in desc', title: '普通标题', desc: '问题描述包含 MAFB23456789ABCDEFGHJKMNPQRS 需要拦截' },
     { label: 'space-separated in desc', title: '普通标题', desc: '问题描述包含 MAFB 234567 89ABCD EFGHJK MNPQRS 需要拦截' },
+    { label: 'underscore-separated in desc', title: '普通标题', desc: '问题描述包含 MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF 需要拦截' },
+    { label: 'dot-separated in desc', title: '普通标题', desc: '问题描述包含 MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF 需要拦截' },
     { label: 'hyphenless 28-char in title', title: 'MAFB23456789ABCDEFGHJKMNPQRS', desc: '这是一个超过十个字的正常描述内容。' },
     { label: 'space-separated in title', title: 'MAFB 234567 89ABCD EFGHJK MNPQRS', desc: '这是一个超过十个字的正常描述内容。' },
+    { label: 'underscore-separated in title', title: 'MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF', desc: '这是一个超过十个字的正常描述内容。' },
+    { label: 'dot-separated in title', title: 'MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF', desc: '这是一个超过十个字的正常描述内容。' },
   ];
   for (const tc of formLeakSamples) {
     titleEl.value = tc.title;
@@ -1083,11 +1094,23 @@ test('v4.3 W1-B1 P2-3: feedback submit sends draft idempotencyKey, reuses on ret
   assert.notEqual(k7, k6, 'successful submission must rotate idempotencyKey for subsequent drafts');
 });
 
-test('v4.3 W1-B1 P2-4: app.css declares overflow-x: hidden fallback right before overflow-x: clip on .app-root', () => {
+test('v4.3 W1-B1 P2-4: app.css keeps overflow-x: clip on .app-root without overflow-x: hidden and falls back on body via @supports not (overflow-x: clip)', () => {
   const stripped = cssSource.replace(/\/\*[\s\S]*?\*\//g, '');
+  const appRootMatches = [...stripped.matchAll(/\.app-root\s*\{([^}]*)\}/g)];
+  assert.ok(appRootMatches.length > 0, '.app-root rule must exist in app.css');
+  let hasClip = false;
+  for (const m of appRootMatches) {
+    if (/overflow-x:\s*clip\s*;/.test(m[1])) hasClip = true;
+    assert.doesNotMatch(
+      m[1],
+      /overflow-x:\s*hidden\b/,
+      '.app-root must NOT declare overflow-x: hidden (breaks position: sticky in Chromium 80-89)'
+    );
+  }
+  assert.equal(hasClip, true, '.app-root must declare overflow-x: clip;');
   assert.match(
     stripped,
-    /\.app-root\s*\{[^}]*overflow-x:\s*hidden;\s*overflow-x:\s*clip;/,
-    '.app-root must declare overflow-x: hidden; immediately before overflow-x: clip; for Chromium 80-89 fallback'
+    /@supports\s+not\s*\(\s*overflow-x:\s*clip\s*\)\s*\{\s*body\s*\{[^}]*overflow-x:\s*hidden\s*;[^}]*\}\s*\}/,
+    'app.css must protect Chromium 80-89 against horizontal overflow via @supports not (overflow-x: clip) { body { overflow-x: hidden; } }'
   );
 });

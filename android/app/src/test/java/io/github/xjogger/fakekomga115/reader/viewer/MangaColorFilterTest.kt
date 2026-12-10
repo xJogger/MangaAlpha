@@ -3,8 +3,10 @@ package io.github.xjogger.fakekomga115.reader.viewer
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.PointF
 import android.graphics.Rect
@@ -18,6 +20,15 @@ import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
 import com.davemorrissey.labs.subscaleview.provider.InputProvider
+import io.github.xjogger.fakekomga115.NativeReaderActivity
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleGeometry
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupScaleResult
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleRuntimeBudget
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleTapHit
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -39,6 +50,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,11 +67,23 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.util.ReflectionHelpers
+import tachiyomi.decoder.ImageDecoder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
+import kotlin.jvm.internal.DefaultConstructorMarker
 import kotlin.math.abs
+import kotlin.math.max
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w393dp-h820dp-mdpi")
@@ -555,6 +580,420 @@ class MangaColorFilterTest {
             assertTrue(abs(Color.red(px) - 231) <= 2)
         } finally {
             bmp.recycle()
+        }
+    }
+
+    @Test
+    @Config(
+        sdk = [34],
+        qualifiers = "w393dp-h820dp-mdpi",
+        shadows = [ShadowHostImageDecoder::class],
+    )
+    fun webtoonCropBordersBubbleCoordinateAlignmentAcrossFullHalfAndRotation() {
+        val contentBg = Color.rgb(32, 32, 48)
+        val bubbleColor = Color.rgb(0, 220, 40)
+
+        fun encodePng(bitmap: Bitmap): ByteArray = try {
+            ByteArrayOutputStream().also { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+            }.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+
+        fun paintRect(bitmap: Bitmap, left: Int, top: Int, right: Int, bottom: Int, color: Int) {
+            val canvas = Canvas(bitmap)
+            val paint = Paint().apply { this.color = color }
+            canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
+        }
+
+        fun runWebtoonCase(
+            pngBytes: ByteArray,
+            rawSize: PageSize,
+            configure: (ViewerSpec) -> ViewerSpec,
+            expectedHalf: PageHalf,
+            expectedRotation: Int,
+            expectedEffectiveSize: PageSize,
+            expectedSourceRegion: Rect?,
+            bubbleEffective: BubbleCandidate,
+            expectedWorkingTopLeftColor: Int,
+        ) {
+            ShadowHostImageDecoder.reset()
+            val controller = Robolectric.buildActivity(Activity::class.java).setup()
+            val activity = controller.get()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, transfer ->
+                transfer(pngBytes.inputStream(), pngBytes.size.toLong())
+            }
+            val spec = configure(
+                ViewerSpec(
+                    effectiveMode = ReadingMode.WEBTOON,
+                    scaleType = ScaleType.FIT_SCREEN,
+                    zoomStart = ZoomStart.AUTOMATIC,
+                    landscapeZoom = false,
+                    navigateToPan = false,
+                    cropBorders = false,
+                    dualPageSplit = false,
+                    dualPageInvert = false,
+                    dualPageRotateToFit = false,
+                    dualPageRotateToFitInvert = false,
+                    doublePages = false,
+                    shiftDoublePages = false,
+                    webtoonSidePadding = 0,
+                    webtoonDoubleTapZoom = false,
+                    webtoonDisableZoomOut = false,
+                    pageTransitions = false,
+                    alwaysShowChapterTransition = true,
+                    autoBackground = false,
+                    downsampleFilter = DownsampleFilter.OFF,
+                    einkMode = true,
+                ),
+            )
+            val events = object : ViewerEvents {
+                override val transitionAppearance = ChapterTransitionAppearance(Color.BLACK, false)
+                override fun viewed(page: Int, pageFinished: Boolean, half: PageHalf) = Unit
+                override fun tap(x: Float, y: Float) = Unit
+                override fun longPress(target: LongPressPageTarget) = Unit
+                override fun toggleControls() = Unit
+                override fun pageError(error: Throwable) = Unit
+                override fun transition(forward: Boolean) = Unit
+                override fun transitionInfo(forward: Boolean) = ChapterTransitionInfo("Vol", "Next", forward)
+                override fun pageBackgroundDetected(color: Int) = Unit
+            }
+            val book = ReaderBook("book-crop", "series-crop", "Volume", "1", 1)
+            val pages = listOf(ReaderPage(1, rawSize))
+            val viewer = WebtoonViewer(activity, scope, store, book, pages, spec, events, start = 1, startHalf = expectedHalf)
+            try {
+                activity.setContentView(
+                    FrameLayout(activity).apply {
+                        addView(viewer.view, FrameLayout.LayoutParams(393, 720))
+                    },
+                )
+                layout(viewer.view)
+                eventually {
+                    layout(viewer.view)
+                    val loadedSizes = field(viewer, "sizes") as Map<*, *>
+                    loadedSizes.isNotEmpty() && viewer.visibleBubblePages().any { it.half == expectedHalf }
+                }
+                layout(viewer.view)
+
+                val visible = viewer.visibleBubblePages().first { it.half == expectedHalf }
+                assertEquals(expectedSourceRegion, visible.sourceRegion)
+                assertEquals(expectedEffectiveSize, visible.effectiveSize)
+                assertEquals(expectedRotation, visible.rotation)
+
+                val vpRect = checkNotNull(
+                    visible.orientedToViewport(
+                        ViewerBubbleRect(
+                            x = bubbleEffective.x,
+                            y = bubbleEffective.y,
+                            width = bubbleEffective.width,
+                            height = bubbleEffective.height,
+                        ),
+                    ),
+                )
+                val hit = checkNotNull(viewer.hitTestBubblePage(vpRect.centerX(), vpRect.centerY()))
+                assertEquals(expectedHalf, hit.half)
+                assertEquals(expectedRotation, hit.rotation)
+                assertEquals(expectedEffectiveSize, hit.effectiveSize)
+                assertEquals(expectedSourceRegion, hit.sourceRegion)
+                assertEquals(bubbleEffective.centerX, hit.orientedPoint.x, 2f)
+                assertEquals(bubbleEffective.centerY, hit.orientedPoint.y, 2f)
+
+                val cropRect = checkNotNull(
+                    BubbleGeometry.computeBubbleCropRect(
+                        bubble = bubbleEffective,
+                        effectiveW = hit.effectiveSize.width,
+                        effectiveH = hit.effectiveSize.height,
+                    ),
+                )
+                val slotKey = BubblePageSlotKey(
+                    bookId = book.id,
+                    pageNumber = hit.page.number,
+                    half = hit.half,
+                    cropBorders = spec.cropBorders,
+                    rotation = hit.rotation,
+                    effectiveW = hit.effectiveSize.width,
+                    effectiveH = hit.effectiveSize.height,
+                )
+                val tapHit = BubbleTapHit(
+                    book = book,
+                    page = hit.page,
+                    slotKey = slotKey,
+                    effectiveX = hit.orientedPoint.x,
+                    effectiveY = hit.orientedPoint.y,
+                    contentRectPx = RectF(0f, 0f, 393f, 720f),
+                    viewportWidthPx = 393,
+                    viewportHeightPx = 720,
+                    density = 1f,
+                    sourceRegion = hit.sourceRegion?.let(::Rect),
+                    displayBitmap = null,
+                )
+                val scaleResult = BubblePopupScaleResult(
+                    contentWidthDp = cropRect.width().toFloat(),
+                    contentHeightDp = cropRect.height().toFloat(),
+                    cardWidthDp = cropRect.width().toFloat(),
+                    cardHeightDp = cropRect.height().toFloat(),
+                    canvasWidthPx = cropRect.width(),
+                    canvasHeightPx = cropRect.height(),
+                    scale = 1f,
+                    density = 1f,
+                )
+
+                val coordinator = BubbleDetectionCoordinator(
+                    openCachedOnly = { b, p -> store.openCachedOnly(b, p) },
+                    budget = BubbleRuntimeBudget.STANDARD,
+                    workerDispatcher = Dispatchers.Unconfined,
+                    ioDispatcher = Dispatchers.Unconfined,
+                )
+                val cropped = checkNotNull(runBlocking { coordinator.cropFromCachedDisk(tapHit, bubbleEffective, scaleResult) })
+                try {
+                    assertEquals(cropRect.width(), cropped.width)
+                    assertEquals(cropRect.height(), cropped.height)
+                    // Center of cropped bubble must hit the real bubble pixels with zero (cropLeft, cropTop) offset.
+                    assertEquals(bubbleColor, cropped.getPixel(cropped.width / 2, cropped.height / 2))
+                    // Padded corner around the bubble must stay inside contentBg (never shifted into white margin).
+                    assertEquals(contentBg, cropped.getPixel(0, 0))
+                } finally {
+                    cropped.recycle()
+                }
+
+                // Verify NativeReaderActivity.decodeCachedWorkingBitmap produces the exact aligned working bitmap.
+                val readerActivity = Robolectric.buildActivity(NativeReaderActivity::class.java).get()
+                NativeReaderActivity::class.java.getDeclaredField("store").apply { isAccessible = true }
+                    .set(readerActivity, store)
+                NativeReaderActivity::class.java.getDeclaredMethod("setViewerSpec", ViewerSpec::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(readerActivity, spec)
+                val decodeMethod = NativeReaderActivity::class.java.getDeclaredMethod(
+                    "decodeCachedWorkingBitmap",
+                    ReaderBook::class.java,
+                    ViewerBubblePageHit::class.java,
+                    Int::class.javaPrimitiveType,
+                    Continuation::class.java,
+                ).apply { isAccessible = true }
+                val working = checkNotNull(
+                    runBlocking {
+                        suspendCancellableCoroutine<RetainedBitmap?> { cont ->
+                            val immediate = decodeMethod.invoke(readerActivity, book, hit, 960, cont)
+                            if (immediate !== COROUTINE_SUSPENDED) {
+                                cont.resume(immediate as RetainedBitmap?)
+                            }
+                        }
+                    },
+                )
+                try {
+                    assertEquals(expectedEffectiveSize.width, working.width)
+                    assertEquals(expectedEffectiveSize.height, working.height)
+                    val centerPixel = working.withBitmap { bmp ->
+                        bmp.getPixel(bubbleEffective.centerX.toInt(), bubbleEffective.centerY.toInt())
+                    }
+                    val topLeftPixel = working.withBitmap { bmp -> bmp.getPixel(0, 0) }
+                    assertEquals(bubbleColor, centerPixel)
+                    assertEquals(expectedWorkingTopLeftColor, topLeftPixel)
+                } finally {
+                    working.releaseOwner()
+                }
+            } finally {
+                scope.cancel()
+                viewer.recycle()
+                store.close()
+                shadowOf(Looper.getMainLooper()).idle()
+                controller.destroy()
+                ShadowHostImageDecoder.reset()
+            }
+        }
+
+        // Case 1: FULL + cropBorders = true with asymmetric white margins (left=40, top=60, right=20, bottom=30).
+        // Raw 300x450 -> cropped 240x360; bubble at cropped (16..64, 16..64) = raw (56..104, 76..124).
+        val fullAsymmetricPng = encodePng(
+            Bitmap.createBitmap(300, 450, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+                paintRect(this, 40, 60, 280, 420, contentBg)
+                paintRect(this, 56, 76, 104, 124, bubbleColor)
+            },
+        )
+        runWebtoonCase(
+            pngBytes = fullAsymmetricPng,
+            rawSize = PageSize(300, 450),
+            configure = { it.copy(cropBorders = true) },
+            expectedHalf = PageHalf.FULL,
+            expectedRotation = 0,
+            expectedEffectiveSize = PageSize(240, 360),
+            expectedSourceRegion = null,
+            bubbleEffective = BubbleCandidate(16f, 16f, 48f, 48f, 0.95f, BubbleKind.NORMAL_LIGHT),
+            expectedWorkingTopLeftColor = contentBg,
+        )
+
+        // Case 2: FULL + cropBorders = false on the same PNG -> uncropped 300x450, sourceRegion == null.
+        runWebtoonCase(
+            pngBytes = fullAsymmetricPng,
+            rawSize = PageSize(300, 450),
+            configure = { it.copy(cropBorders = false) },
+            expectedHalf = PageHalf.FULL,
+            expectedRotation = 0,
+            expectedEffectiveSize = PageSize(300, 450),
+            expectedSourceRegion = null,
+            bubbleEffective = BubbleCandidate(56f, 76f, 48f, 48f, 0.95f, BubbleKind.NORMAL_LIGHT),
+            expectedWorkingTopLeftColor = Color.WHITE,
+        )
+
+        // Case 3: FULL + cropBorders = true + dualPageRotateToFit (90° CW) on wide PNG with asymmetric borders.
+        // Raw 460x310 with (left=40, top=60, right=20, bottom=30) -> cropped 400x220 -> rotated 90° CW = 220x400.
+        // Cropped raw bubble (u=16..64, v=16..64) = raw (56..104, 76..124) -> rotated effective (ex=156..204, ey=16..64).
+        val wideRotatePng = encodePng(
+            Bitmap.createBitmap(460, 310, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+                paintRect(this, 40, 60, 440, 280, contentBg)
+                paintRect(this, 56, 76, 104, 124, bubbleColor)
+            },
+        )
+        runWebtoonCase(
+            pngBytes = wideRotatePng,
+            rawSize = PageSize(460, 310),
+            configure = { it.copy(cropBorders = true, dualPageRotateToFit = true) },
+            expectedHalf = PageHalf.FULL,
+            expectedRotation = 90,
+            expectedEffectiveSize = PageSize(220, 400),
+            expectedSourceRegion = null,
+            bubbleEffective = BubbleCandidate(156f, 16f, 48f, 48f, 0.95f, BubbleKind.NORMAL_LIGHT),
+            expectedWorkingTopLeftColor = contentBg,
+        )
+
+        // Case 4: HALF (LEFT) + cropBorders = true on wide spread PNG.
+        // Raw 600x320; left half [0..300) x [0..320) has borders (left=40, top=50, right=10, bottom=30) -> Rect(40, 50, 290, 290).
+        // Bubble at effective (16..64, 16..64) inside cropped left half = raw (56..104, 66..114).
+        val splitSpreadPng = encodePng(
+            Bitmap.createBitmap(600, 320, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+                paintRect(this, 40, 50, 290, 290, contentBg)
+                paintRect(this, 56, 66, 104, 114, bubbleColor)
+                paintRect(this, 320, 20, 580, 300, contentBg)
+            },
+        )
+        runWebtoonCase(
+            pngBytes = splitSpreadPng,
+            rawSize = PageSize(600, 320),
+            configure = { it.copy(cropBorders = true, dualPageSplit = true) },
+            expectedHalf = PageHalf.LEFT,
+            expectedRotation = 0,
+            expectedEffectiveSize = PageSize(250, 240),
+            expectedSourceRegion = Rect(40, 50, 290, 290),
+            bubbleEffective = BubbleCandidate(16f, 16f, 48f, 48f, 0.95f, BubbleKind.NORMAL_LIGHT),
+            expectedWorkingTopLeftColor = contentBg,
+        )
+
+        // Case 5: HALF (LEFT) + cropBorders = false -> raw left half Rect(0, 0, 300, 320), effective 300x320.
+        runWebtoonCase(
+            pngBytes = splitSpreadPng,
+            rawSize = PageSize(600, 320),
+            configure = { it.copy(cropBorders = false, dualPageSplit = true) },
+            expectedHalf = PageHalf.LEFT,
+            expectedRotation = 0,
+            expectedEffectiveSize = PageSize(300, 320),
+            expectedSourceRegion = Rect(0, 0, 300, 320),
+            bubbleEffective = BubbleCandidate(56f, 66f, 48f, 48f, 0.95f, BubbleKind.NORMAL_LIGHT),
+            expectedWorkingTopLeftColor = Color.WHITE,
+        )
+    }
+
+    @Implements(ImageDecoder::class)
+    class ShadowHostImageDecoder {
+        private data class DecodedEntry(val bitmap: Bitmap, val cropLeft: Int, val cropTop: Int)
+
+        @Implementation
+        protected fun nativeDecode(
+            nativePtr: Long,
+            sampleSize: Int,
+            x: Int,
+            y: Int,
+            width: Int,
+            height: Int,
+        ): Bitmap? {
+            val entry = entries[nativePtr] ?: return null
+            val srcLeft = entry.cropLeft + x
+            val srcTop = entry.cropTop + y
+            val s = max(1, sampleSize)
+            val outW = max(1, width / s)
+            val outH = max(1, height / s)
+            val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            canvas.drawBitmap(
+                entry.bitmap,
+                Rect(srcLeft, srcTop, srcLeft + width, srcTop + height),
+                Rect(0, 0, outW, outH),
+                Paint(),
+            )
+            return out
+        }
+
+        @Implementation
+        protected fun nativeRecycle(nativePtr: Long) {
+            entries.remove(nativePtr)?.bitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+
+        companion object {
+            private val nextHandle = AtomicLong(1L)
+            private val entries = ConcurrentHashMap<Long, DecodedEntry>()
+
+            fun reset() {
+                val iter = entries.entries.iterator()
+                while (iter.hasNext()) {
+                    val bmp = iter.next().value.bitmap
+                    iter.remove()
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+
+            @Implementation
+            @JvmStatic
+            fun __staticInitializer__() {
+                val ctor = ImageDecoder.Companion::class.java
+                    .getDeclaredConstructor(DefaultConstructorMarker::class.java)
+                    .apply { isAccessible = true }
+                ReflectionHelpers.setStaticField(ImageDecoder::class.java, "Companion", ctor.newInstance(null))
+            }
+
+            @Implementation
+            @JvmStatic
+            fun nativeNewInstance(
+                stream: InputStream,
+                cropBorders: Boolean,
+                displayProfile: ByteArray?,
+            ): ImageDecoder? {
+                val decoded = BitmapFactory.decodeStream(stream) ?: return null
+                val bounds = if (cropBorders) computeWhiteBorderBounds(decoded) else Rect(0, 0, decoded.width, decoded.height)
+                val handle = nextHandle.getAndIncrement()
+                entries[handle] = DecodedEntry(decoded, bounds.left, bounds.top)
+                val ctor = ImageDecoder::class.java.getDeclaredConstructor(
+                    Long::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                ).apply { isAccessible = true }
+                return ctor.newInstance(handle, bounds.width(), bounds.height())
+            }
+
+            private fun computeWhiteBorderBounds(bitmap: Bitmap): Rect {
+                val w = bitmap.width
+                val h = bitmap.height
+                val pixels = IntArray(w * h)
+                bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                fun isWhite(color: Int): Boolean =
+                    Color.alpha(color) < 16 ||
+                        (Color.red(color) >= 245 && Color.green(color) >= 245 && Color.blue(color) >= 245)
+
+                var left = 0
+                while (left < w && (0 until h).all { y -> isWhite(pixels[y * w + left]) }) left++
+                var right = w
+                while (right > left && (0 until h).all { y -> isWhite(pixels[y * w + right - 1]) }) right--
+                var top = 0
+                while (top < h && (left until right).all { x -> isWhite(pixels[top * w + x]) }) top++
+                var bottom = h
+                while (bottom > top && (left until right).all { x -> isWhite(pixels[(bottom - 1) * w + x]) }) bottom--
+                return if (right > left && bottom > top) Rect(left, top, right, bottom) else Rect(0, 0, w, h)
+            }
         }
     }
 

@@ -731,12 +731,61 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
     assert.equal(readCounts.get(img2), 1, 'img2 must not fall back to main thread');
     assert.equal(readCounts.get(img3), 1, 'img3 must not fall back to main thread');
 
-    // 2. Same-image superseding resolves old call silently to [] with zero main-thread fallback.
+    // 2a. Same-image + same-token consecutive calls reuse the exact in-flight detection with zero worker restarts.
+    const imgHover = makeImg('hover-reuse');
+    const postedBeforeHover = postedTasks.length;
+    const terminatedBeforeHover = workerTerminatedCount;
+    const hoverP1 = detectForImage(imgHover, { priority: 'low', longSide: 1000 });
+    const hoverP2 = detectForImage(imgHover, { priority: 'low', longSide: 1000 });
+    const hoverP3 = detectForImage(imgHover, { priority: 'high', longSide: 1000 });
+    assert.equal(hoverP2, hoverP1, 'consecutive same-token hover calls must reuse the same in-flight promise');
+    assert.equal(hoverP3, hoverP1, 'upgrading active same-token call to high must reuse in-flight promise without killing worker');
+    assert.equal(postedTasks.length, postedBeforeHover + 1, 'same-token calls must only post a single worker task');
+    assert.equal(workerTerminatedCount, terminatedBeforeHover, 'same-token calls must never terminate the active worker');
+    assert.equal(readCounts.get(imgHover), 1, 'same-token calls must only read image pixels once');
+    postedTasks[postedTasks.length - 1].resolve([makeBubble(55)]);
+    const [hoverR1, hoverR2, hoverR3] = await Promise.all([hoverP1, hoverP2, hoverP3]);
+    assert.equal(hoverR1.length, 1);
+    assert.equal(hoverR1[0].rect.x, 55);
+    assert.deepEqual(hoverR2, hoverR1);
+    assert.deepEqual(hoverR3, hoverR1);
+
+    // 2b. Queued low-priority same-token task promoted to high in-place jumps ahead of other queued low tasks without killing worker.
+    const imgBusy = makeImg('promote-busy');
+    const imgWaitLow = makeImg('promote-wait-low');
+    const imgPromote = makeImg('promote-target');
+    const terminatedBeforePromote = workerTerminatedCount;
+    const busyP = detectForImage(imgBusy, { priority: 'low', longSide: 1000 });
+    const waitLowP = detectForImage(imgWaitLow, { priority: 'low', longSide: 1000 });
+    const promoteLowP = detectForImage(imgPromote, { priority: 'low', longSide: 1000 });
+    const promoteHighP = detectForImage(imgPromote, { priority: 'high', longSide: 1000 });
+    assert.equal(promoteHighP, promoteLowP, 'queued same-token promotion must reuse the same in-flight promise');
+    assert.equal(workerTerminatedCount, terminatedBeforePromote, 'in-place priority promotion must not terminate worker');
+    assert.equal(readCounts.get(imgPromote), 1, 'in-place priority promotion must not re-read pixels');
+
+    const promoteBase = postedTasks.length - 1;
+    postedTasks[promoteBase].resolve([makeBubble(11)]);
+    assert.equal(postedTasks.length, promoteBase + 2);
+    postedTasks[promoteBase + 1].resolve([makeBubble(99)]);
+    assert.equal(postedTasks.length, promoteBase + 3);
+    postedTasks[promoteBase + 2].resolve([makeBubble(22)]);
+    const [busyR, waitLowR, promoteR] = await Promise.all([busyP, waitLowP, promoteHighP]);
+    assert.equal(busyR[0].rect.x, 11);
+    assert.equal(promoteR[0].rect.x, 99, 'promoted same-token task must jump ahead of queued low-priority tasks');
+    assert.equal(waitLowR[0].rect.x, 22);
+    assert.equal(workerTerminatedCount, terminatedBeforePromote, 'no worker termination during in-place promotion');
+
+    // 2c. Changing src/token on the same image supersedes the stale call silently with zero main-thread fallback.
     const imgSame = makeImg('same');
     const stalePromise = detectForImage(imgSame, { priority: 'low', longSide: 1000 });
+    const terminatedBeforeTokenChange = workerTerminatedCount;
+    imgSame.src = 'blob:same-filtered';
+    imgSame.currentSrc = 'blob:same-filtered';
+    imgSame.getAttribute = (attr) => (attr === 'src' ? 'blob:same-filtered' : null);
     const freshPromise = detectForImage(imgSame, { priority: 'high', longSide: 1000 });
     const staleResult = await stalePromise;
-    assert.deepEqual(staleResult, [], 'superseded call must return [] silently');
+    assert.deepEqual(staleResult, [], 'superseded call after token change must return [] silently');
+    assert.ok(workerTerminatedCount > terminatedBeforeTokenChange, 'changing src/token must preempt the stale active worker');
     assert.equal(readCounts.get(imgSame), 2, 'superseded call must NOT re-read pixels for main-thread fallback');
     postedTasks[postedTasks.length - 1].resolve([makeBubble(77)]);
     const freshResult = await freshPromise;
@@ -760,7 +809,7 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
     assert.equal(getCachedBubbles(imgActive), null, 'cancelled detection must not poison cache');
     assert.equal(getCachedBubbles(imgQueued), null, 'cancelled queued detection must not poison cache');
 
-    // 4. AbortSignal cancels silently without main-thread fallback.
+    // 4. AbortSignal cancels silently without main-thread fallback; aborting one waiter of a shared in-flight scan does not kill the remaining waiter.
     const imgAbort = makeImg('abort-signal');
     const controller = new AbortController();
     const abortPromise = detectForImage(imgAbort, { priority: 'low', longSide: 1000, signal: controller.signal });
@@ -768,6 +817,19 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
     const abortedResult = await abortPromise;
     assert.deepEqual(abortedResult, []);
     assert.equal(readCounts.get(imgAbort), 1, 'aborted task must NOT fall back to main thread');
+
+    const imgSharedAbort = makeImg('shared-abort-signal');
+    const sharedCtrl = new AbortController();
+    const terminatedBeforeSharedAbort = workerTerminatedCount;
+    const sharedP1 = detectForImage(imgSharedAbort, { priority: 'low', longSide: 1000, signal: sharedCtrl.signal });
+    const sharedP2 = detectForImage(imgSharedAbort, { priority: 'low', longSide: 1000 });
+    sharedCtrl.abort();
+    assert.deepEqual(await sharedP1, [], 'aborted waiter must resolve []');
+    assert.equal(workerTerminatedCount, terminatedBeforeSharedAbort, 'aborting one waiter must not terminate worker while another waiter remains');
+    postedTasks[postedTasks.length - 1].resolve([makeBubble(66)]);
+    const sharedR2 = await sharedP2;
+    assert.equal(sharedR2.length, 1);
+    assert.equal(sharedR2[0].rect.x, 66);
 
     // 5. Genuine worker crash STILL falls back to synchronous detectInMainThread.
     const imgCrash = makeImg('worker-crash');

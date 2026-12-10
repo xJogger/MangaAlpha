@@ -1688,3 +1688,90 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 		t.Fatalf("WebDAV unrelated Sibling affected: %+v err=%v", s, err)
 	}
 }
+
+func TestCollect115DeleteByCIDOneShotOnlyDirClearsSubtree(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+	t0 := time.Date(2026, 4, 2, 0, 0, 0, 0, time.UTC)
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-115-cid-os", Name: "CloudOS", ProviderType: database.Provider115,
+		RootCID: "100", Enabled: true, OneshotsDirectory: "Oneshots",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// CID 203 ("MangaRoot/Oneshots") contains ONLY one_shot=1 books (so NO series row has cid="203" & one_shot=0),
+	// plus nested one_shot=1 subdirectories including a depth-4 subtree beyond MaxRecursiveDepth.
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-115-cid-os", ExpectedOneshotsDir: "Oneshots",
+		Dirs: []database.ScopedRefreshDir{
+			{
+				ParentCID: "203", DirName: "Oneshots", RelativePath: "MangaRoot/Oneshots", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-os-root", Name: "SoloRoot.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "204", DirName: "SubA", RelativePath: "MangaRoot/Oneshots/SubA", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-os-sub", Name: "SoloSub.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "205", DirName: "L4", RelativePath: "MangaRoot/Oneshots/D1/D2/D3/L4", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-os-deep", Name: "SoloDeep.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "206", DirName: "OneshotsExtra", RelativePath: "MangaRoot/OneshotsExtra", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-sibling", Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify precondition: CID 203 has no one_shot=0 series row.
+	var regularCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series WHERE library_id=? AND cid=? AND one_shot=0`, "lib-115-cid-os", "203").Scan(&regularCount); err != nil {
+		t.Fatal(err)
+	}
+	if regularCount != 0 {
+		t.Fatalf("expected 0 regular series rows for one-shot-only CID 203, got %d", regularCount)
+	}
+
+	cli := newFake115Client()
+	rootDetail := oneonefive.FolderDetail{
+		ID: "100", Name: "MangaRoot", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}},
+	}
+	cli.byCID["100"] = rootDetail
+	cli.byPath["/MangaRoot"] = rootDetail
+	// CID 203 has been deleted from 115, while root still holds sibling OneshotsExtra.
+	cli.listing["100"] = []oneonefive.File{{ID: "206", ParentID: "100", Name: "OneshotsExtra", IsDir: true}}
+
+	coord := NewWithOptions(store, cli, nil, nil, nil, Options{
+		RetryDelays: []time.Duration{10 * time.Millisecond},
+	})
+	defer coord.Close()
+
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-cid-os", Action: ActionDelete, CIDs: []string{"203"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := waitIngestTerminal(t, coord, rec.IngestID)
+	if st.Status != StatusSuccess || st.BooksRemoved != 3 {
+		t.Fatalf("115 delete by CID on one-shot-only dir = %+v, want success with 3 removed books", st)
+	}
+
+	for _, goneID := range []string{
+		id.OneShotSeries("lib-115-cid-os", "f-os-root"),
+		id.OneShotSeries("lib-115-cid-os", "f-os-sub"),
+		id.OneShotSeries("lib-115-cid-os", "f-os-deep"),
+	} {
+		if _, err := store.SeriesByID(ctx, goneID); err == nil {
+			t.Fatalf("expected one-shot subtree series %s to be removed", goneID)
+		}
+	}
+	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cid-os", "206")); err != nil || s.BooksCount != 1 {
+		t.Fatalf("unrelated sibling OneshotsExtra was affected: %+v err=%v", s, err)
+	}
+}

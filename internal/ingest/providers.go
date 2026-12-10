@@ -639,15 +639,34 @@ func (c *Coordinator) collect115Dirs(
 		var parentCIDs []string
 		if entry.target.isCID {
 			if entry.recursive {
-				var seriesRel string
-				if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&seriesRel); err == nil && strings.TrimSpace(seriesRel) != "" {
+				var dirRel string
+				if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&dirRel); err == nil {
+					dirRel = normalize115RelDir(dirRel)
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return nil, false, "", err
+				}
+				if dirRel == "" {
+					var oneShotRel string
+					if err := c.store.DB().QueryRowContext(ctx, `
+SELECT s.relative_path
+FROM books b
+JOIN series s ON s.id=b.series_id
+WHERE b.library_id=? AND b.parent_cid=? AND s.one_shot=1
+LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
+						oneShotRel = strings.ReplaceAll(strings.TrimSpace(oneShotRel), "\\", "/")
+						if oneShotRel != "" {
+							dirRel = normalize115RelDir(path.Dir(oneShotRel))
+						}
+					} else if !errors.Is(err, sql.ErrNoRows) {
+						return nil, false, "", err
+					}
+				}
+				if dirRel != "" {
 					var qErr error
-					parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, seriesRel, true, false)
+					parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, dirRel, true, false)
 					if qErr != nil {
 						return nil, false, "", qErr
 					}
-				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return nil, false, "", err
 				}
 			}
 			if len(parentCIDs) == 0 {

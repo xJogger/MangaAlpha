@@ -130,8 +130,8 @@ func GenerateCode() (string, error) {
 var reCompactFeedbackCode = regexp.MustCompile(`MAFB[0-9A-HJKMNP-TV-Z]{24}`)
 
 // containsFeedbackCodeLeak reports whether free-form user text contains a feedback code prefix,
-// any 28-character Crockford Base32 MAFB code (even without hyphens or separated by whitespace),
-// or the currently bound canonical code.
+// any 28-character Crockford Base32 MAFB code (even without hyphens or separated by whitespace,
+// underscores, or dots), or the currently bound canonical code.
 func containsFeedbackCodeLeak(text, boundCanonical string) bool {
 	if text == "" {
 		return false
@@ -143,7 +143,7 @@ func containsFeedbackCodeLeak(text, boundCanonical string) bool {
 	var compact strings.Builder
 	compact.Grow(len(upper))
 	for _, r := range upper {
-		if !unicode.IsSpace(r) && r != '-' {
+		if !unicode.IsSpace(r) && r != '-' && r != '_' && r != '.' {
 			compact.WriteRune(r)
 		}
 	}

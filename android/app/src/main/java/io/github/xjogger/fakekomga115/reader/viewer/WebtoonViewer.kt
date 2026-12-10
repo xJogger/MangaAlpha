@@ -666,7 +666,7 @@ internal class WebtoonViewer(
                     val regionBounds = pageImageRegion(source, current.half, spec.cropBorders)
                     val region = StripRegion(regionBounds, rotation)
                     this@StripHolder.rotation = rotation
-                    this@StripHolder.sourceRegion = if (current.half != PageHalf.FULL || spec.cropBorders) {
+                    this@StripHolder.sourceRegion = if (current.half != PageHalf.FULL) {
                         Rect(regionBounds)
                     } else {
                         null

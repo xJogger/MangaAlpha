@@ -1199,6 +1199,8 @@ func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
 	boundCanonical, _ := makeValidCodeFromBody(t, "ABCDEFGHJKMNPQRSTVWX")
 	otherCanonical, otherFormatted := makeValidCodeFromBody(t, "0123456789ABCDEFGHJK")
 	otherSpaced := strings.ReplaceAll(otherFormatted, "-", " ")
+	otherUnderscored := strings.ReplaceAll(otherFormatted, "-", "_")
+	otherDotted := strings.ReplaceAll(otherFormatted, "-", ".")
 	otherTabNewline := otherCanonical[0:4] + " " + otherCanonical[4:10] + "\t" + otherCanonical[10:16] + "\n" + otherCanonical[16:22] + " " + otherCanonical[22:28]
 
 	store := NewMemoryStore()
@@ -1234,6 +1236,31 @@ func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
 			desc:  "用空格粘贴旧码 " + otherSpaced + " 看能否触发拦截",
 		},
 		{
+			name:  "unbound underscore-separated code in description",
+			title: "问题反馈",
+			desc:  "用下划线粘贴旧码 " + otherUnderscored + " 看能否触发拦截",
+		},
+		{
+			name:  "unbound lowercase underscore-separated code in description",
+			title: "问题反馈",
+			desc:  "小写下划线旧码 mafb_abcdef_abcdef_abcdef_abcdef 看能否触发拦截",
+		},
+		{
+			name:  "unbound dot-separated code in description",
+			title: "问题反馈",
+			desc:  "用点号粘贴旧码 " + otherDotted + " 看能否触发拦截",
+		},
+		{
+			name:  "unbound lowercase dot-separated code in description",
+			title: "问题反馈",
+			desc:  "小写点号旧码 mafb.abcdef.abcdef.abcdef.abcdef 看能否触发拦截",
+		},
+		{
+			name:  "unbound mixed compact hyphenated code in description",
+			title: "问题反馈",
+			desc:  "混合格式旧码 MAFBABCDEF-ABCDEF-ABCDEF-ABCDEF 看能否触发拦截",
+		},
+		{
 			name:  "unbound lowercase tab/newline-separated code in description",
 			title: "问题反馈",
 			desc:  "带换行的旧码 " + strings.ToLower(otherTabNewline) + " 请排查一下",
@@ -1253,6 +1280,16 @@ func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
 			title: "旧码 " + otherSpaced + " 异常",
 			desc:  "这是一段超过十个字的正常反馈描述正文内容测试",
 		},
+		{
+			name:  "unbound underscore-separated code in title",
+			title: "旧码 MAFB_ABCDEF_ABCDEF_ABCDEF_ABCDEF 异常",
+			desc:  "这是一段超过十个字的正常反馈描述正文内容测试",
+		},
+		{
+			name:  "unbound dot-separated code in title",
+			title: "旧码 MAFB.ABCDEF.ABCDEF.ABCDEF.ABCDEF 异常",
+			desc:  "这是一段超过十个字的正常反馈描述正文内容测试",
+		},
 	}
 
 	for _, tc := range blockedCases {
@@ -1270,11 +1307,11 @@ func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
 		t.Fatalf("blocked MAFB leaks unexpectedly hit remote server: hits=%d", hits.Load())
 	}
 
-	// Normal feedback mentioning the word MAFB without a code must still be allowed.
+	// Normal feedback mentioning the word MAFB or ordinary identifiers without a code must still be allowed.
 	res, err := svc.Submit(t.Context(), SubmitInput{
 		Category:    CategoryOther,
-		Title:       "关于 MAFB 反馈中心的建议",
-		Description: "希望在设置页说明 MAFB 码的获取步骤，整体体验非常好用。",
+		Title:       "关于 MAFB_HANDLER_123 与 pkg.mafb.service.v1 的建议",
+		Description: "希望在设置页说明 MAFB 码的获取步骤，日志里提到 MAFB_HANDLER_123 与 pkg.mafb.service.v1 属于正常文本。",
 	})
 	if err != nil || res.ID != "fb_ok_1" || hits.Load() != 1 {
 		t.Fatalf("normal feedback mentioning MAFB failed: res=%+v err=%v hits=%d", res, err, hits.Load())
