@@ -1,0 +1,2207 @@
+/*
+ * Copyright (C) fake-komga-115 contributors
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+#include "bubble_detector_core.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace {
+
+constexpr uint8_t DARK_FLOOR = 64;
+constexpr uint8_t DARK_FILL_FLOOR = 96;
+constexpr uint8_t BRIGHT_HOLE_FLOOR = 200;
+
+constexpr double COS_16[16] = {
+    1.0,
+    0.9238795325112867,
+    0.7071067811865476,
+    0.3826834323650898,
+    0.0,
+    -0.3826834323650898,
+    -0.7071067811865476,
+    -0.9238795325112867,
+    -1.0,
+    -0.9238795325112867,
+    -0.7071067811865476,
+    -0.3826834323650898,
+    0.0,
+    0.3826834323650898,
+    0.7071067811865476,
+    0.9238795325112867,
+};
+
+constexpr double SIN_16[16] = {
+    0.0,
+    0.3826834323650898,
+    0.7071067811865476,
+    0.9238795325112867,
+    1.0,
+    0.9238795325112867,
+    0.7071067811865476,
+    0.3826834323650898,
+    0.0,
+    -0.3826834323650898,
+    -0.7071067811865476,
+    -0.9238795325112867,
+    -1.0,
+    -0.9238795325112867,
+    -0.7071067811865476,
+    -0.3826834323650898,
+};
+
+static inline bool isCanceled(BubbleCancelFn fn, void* ctx) {
+    return fn != nullptr && fn(ctx);
+}
+
+static inline int32_t minI32(int32_t a, int32_t b) { return a < b ? a : b; }
+static inline int32_t maxI32(int32_t a, int32_t b) { return a > b ? a : b; }
+static inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float minF(float a, float b) { return a < b ? a : b; }
+static inline float maxF(float a, float b) { return a > b ? a : b; }
+static inline float clampF(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline double minD(double a, double b) { return a < b ? a : b; }
+static inline double maxD(double a, double b) { return a > b ? a : b; }
+static inline double clampD(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Matches JS Math.round(x) (round half toward +infinity) for finite numbers.
+static inline int32_t roundToI32(double x) {
+    return static_cast<int32_t>(floor(x + 0.5));
+}
+
+// Self-contained, zero-STL, exception-free RAII heap buffer for POD types.
+template <typename T>
+class OwnedBuf {
+public:
+    OwnedBuf() : ptr_(nullptr), count_(0) {}
+    ~OwnedBuf() { reset(); }
+
+    OwnedBuf(const OwnedBuf&) = delete;
+    OwnedBuf& operator=(const OwnedBuf&) = delete;
+
+    OwnedBuf(OwnedBuf&& other) noexcept : ptr_(other.ptr_), count_(other.count_) {
+        other.ptr_ = nullptr;
+        other.count_ = 0;
+    }
+
+    OwnedBuf& operator=(OwnedBuf&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = other.ptr_;
+            count_ = other.count_;
+            other.ptr_ = nullptr;
+            other.count_ = 0;
+        }
+        return *this;
+    }
+
+    bool allocate(size_t count) {
+        reset();
+        if (count == 0) return true;
+        if (count > SIZE_MAX / sizeof(T)) return false;
+        void* mem = malloc(count * sizeof(T));
+        if (mem == nullptr) return false;
+        ptr_ = static_cast<T*>(mem);
+        count_ = count;
+        return true;
+    }
+
+    bool allocateZeroed(size_t count) {
+        reset();
+        if (count == 0) return true;
+        if (count > SIZE_MAX / sizeof(T)) return false;
+        void* mem = calloc(count, sizeof(T));
+        if (mem == nullptr) return false;
+        ptr_ = static_cast<T*>(mem);
+        count_ = count;
+        return true;
+    }
+
+    void reset() {
+        if (ptr_ != nullptr) {
+            free(ptr_);
+            ptr_ = nullptr;
+        }
+        count_ = 0;
+    }
+
+    T* data() { return ptr_; }
+    const T* data() const { return ptr_; }
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+    T& operator[](size_t idx) { return ptr_[idx]; }
+    const T& operator[](size_t idx) const { return ptr_[idx]; }
+
+private:
+    T* ptr_;
+    size_t count_;
+};
+
+// Minimal growable POD array backed solely by realloc/free (APP_STL := none safe).
+template <typename T>
+class PodList {
+public:
+    PodList() : ptr_(nullptr), size_(0), cap_(0) {}
+    ~PodList() { reset(); }
+
+    PodList(const PodList&) = delete;
+    PodList& operator=(const PodList&) = delete;
+
+    PodList(PodList&& other) noexcept : ptr_(other.ptr_), size_(other.size_), cap_(other.cap_) {
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+        other.cap_ = 0;
+    }
+
+    PodList& operator=(PodList&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = other.ptr_;
+            size_ = other.size_;
+            cap_ = other.cap_;
+            other.ptr_ = nullptr;
+            other.size_ = 0;
+            other.cap_ = 0;
+        }
+        return *this;
+    }
+
+    bool reserve(size_t newCap) {
+        if (newCap <= cap_) return true;
+        if (newCap > SIZE_MAX / sizeof(T)) return false;
+        void* mem = realloc(ptr_, newCap * sizeof(T));
+        if (mem == nullptr) return false;
+        ptr_ = static_cast<T*>(mem);
+        cap_ = newCap;
+        return true;
+    }
+
+    bool resize(size_t newSize) {
+        if (newSize > cap_ && !reserve(newSize)) return false;
+        size_ = newSize;
+        return true;
+    }
+
+    bool push(const T& item) {
+        if (size_ == cap_) {
+            size_t nextCap = cap_ == 0 ? 32u : (cap_ <= SIZE_MAX / 2u ? cap_ * 2u : SIZE_MAX);
+            if (nextCap <= cap_ || !reserve(nextCap)) return false;
+        }
+        ptr_[size_++] = item;
+        return true;
+    }
+
+    void clear() { size_ = 0; }
+
+    void reset() {
+        if (ptr_ != nullptr) {
+            free(ptr_);
+            ptr_ = nullptr;
+        }
+        size_ = 0;
+        cap_ = 0;
+    }
+
+    T* data() { return ptr_; }
+    const T* data() const { return ptr_; }
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    T& operator[](size_t idx) { return ptr_[idx]; }
+    const T& operator[](size_t idx) const { return ptr_[idx]; }
+
+private:
+    T* ptr_;
+    size_t size_;
+    size_t cap_;
+};
+
+// Deterministic, zero-STL, iterative stable merge sort (O(N log N) worst-case).
+template <typename T, typename Less>
+void stableSort(T* data, size_t count, Less less) {
+    if (count < 2) return;
+    if (count <= 24) {
+        for (size_t i = 1; i < count; ++i) {
+            T key = data[i];
+            size_t j = i;
+            while (j > 0 && less(key, data[j - 1])) {
+                data[j] = data[j - 1];
+                --j;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+
+    OwnedBuf<T> scratch;
+    if (!scratch.allocate(count)) {
+        // Fallback under extreme memory pressure: in-place stable insertion sort.
+        for (size_t i = 1; i < count; ++i) {
+            T key = data[i];
+            size_t j = i;
+            while (j > 0 && less(key, data[j - 1])) {
+                data[j] = data[j - 1];
+                --j;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+
+    const size_t kRun = 16;
+    for (size_t start = 0; start < count; start += kRun) {
+        size_t end = start + kRun < count ? start + kRun : count;
+        for (size_t i = start + 1; i < end; ++i) {
+            T key = data[i];
+            size_t j = i;
+            while (j > start && less(key, data[j - 1])) {
+                data[j] = data[j - 1];
+                --j;
+            }
+            data[j] = key;
+        }
+    }
+
+    T* src = data;
+    T* dst = scratch.data();
+    for (size_t width = kRun; width < count; width *= 2) {
+        for (size_t left = 0; left < count; left += width * 2) {
+            size_t mid = left + width < count ? left + width : count;
+            size_t right = left + width * 2 < count ? left + width * 2 : count;
+            size_t i = left;
+            size_t j = mid;
+            size_t k = left;
+            while (i < mid && j < right) {
+                if (less(src[j], src[i])) {
+                    dst[k++] = src[j++];
+                } else {
+                    dst[k++] = src[i++];
+                }
+            }
+            while (i < mid) dst[k++] = src[i++];
+            while (j < right) dst[k++] = src[j++];
+        }
+        T* tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+    if (src != data) {
+        memcpy(data, src, count * sizeof(T));
+    }
+}
+
+static double medianInPlace(double* values, size_t count) {
+    if (count == 0) return 0.0;
+    stableSort(values, count, [](double a, double b) { return a < b; });
+    return values[count / 2];
+}
+
+struct Component {
+    int32_t id;
+    int32_t area;
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    uint8_t borderTouch;
+};
+
+struct StrokeBox {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+    int32_t area;
+};
+
+struct TextEvidence {
+    int32_t count;
+    int32_t rows;
+    double density;
+    double score;
+};
+
+struct InteriorStats {
+    double mean;
+    double stdDev;
+};
+
+struct WhiteCandidate {
+    Component comp;
+    BubbleCandidateC cand;
+};
+
+static inline uint8_t premulRgbaToWhiteBgLuma(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const uint32_t acc = 77u * static_cast<uint32_t>(r) +
+                         150u * static_cast<uint32_t>(g) +
+                         29u * static_cast<uint32_t>(b) +
+                         (255u - static_cast<uint32_t>(a)) * 255u + 128u;
+    const uint32_t luma = acc >> 8;
+    return static_cast<uint8_t>(luma > 255u ? 255u : luma);
+}
+
+/**
+ * Optimization #1: Fused strided premultiplied RGBA_8888 -> Gray8 downsampling.
+ * Reads directly from the caller's strided RGBA ROI and produces a single Gray8
+ * working buffer without allocating an intermediate scaled RGBA bitmap.
+ */
+static BubbleStatusC fusedSampleRgbaToGray(
+    const uint8_t* rgba,
+    size_t srcStrideBytes,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiW,
+    int32_t roiH,
+    int32_t workW,
+    int32_t workH,
+    bool invertLuma,
+    uint8_t* outGray,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    if (workW == roiW && workH == roiH) {
+        const size_t xByteOff = static_cast<size_t>(roiX) * 4u;
+        for (int32_t y = 0; y < workH; ++y) {
+            if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+                return BUBBLE_STATUS_CANCELED;
+            }
+            const uint8_t* srcRow = rgba + static_cast<size_t>(roiY + y) * srcStrideBytes + xByteOff;
+            uint8_t* dstRow = outGray + static_cast<size_t>(y) * static_cast<size_t>(workW);
+            if (!invertLuma) {
+                for (int32_t x = 0; x < workW; ++x) {
+                    const uint8_t* p = srcRow + static_cast<size_t>(x) * 4u;
+                    dstRow[x] = premulRgbaToWhiteBgLuma(p[0], p[1], p[2], p[3]);
+                }
+            } else {
+                for (int32_t x = 0; x < workW; ++x) {
+                    const uint8_t* p = srcRow + static_cast<size_t>(x) * 4u;
+                    dstRow[x] = static_cast<uint8_t>(255u - premulRgbaToWhiteBgLuma(p[0], p[1], p[2], p[3]));
+                }
+            }
+        }
+        return BUBBLE_STATUS_OK;
+    }
+
+    OwnedBuf<size_t> xOff0;
+    OwnedBuf<size_t> xOff1;
+    if (!xOff0.allocate(static_cast<size_t>(workW)) ||
+        !xOff1.allocate(static_cast<size_t>(workW))) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    const int64_t denomX = static_cast<int64_t>(workW) * 4;
+    const int64_t denomY = static_cast<int64_t>(workH) * 4;
+    const int32_t maxSrcX = roiX + roiW - 1;
+    const int32_t maxSrcY = roiY + roiH - 1;
+
+    for (int32_t wx = 0; wx < workW; ++wx) {
+        int32_t sx0 = roiX + static_cast<int32_t>((static_cast<int64_t>(4 * wx + 1) * roiW) / denomX);
+        int32_t sx1 = roiX + static_cast<int32_t>((static_cast<int64_t>(4 * wx + 3) * roiW) / denomX);
+        if (sx0 > maxSrcX) sx0 = maxSrcX;
+        if (sx1 > maxSrcX) sx1 = maxSrcX;
+        xOff0[static_cast<size_t>(wx)] = static_cast<size_t>(sx0) * 4u;
+        xOff1[static_cast<size_t>(wx)] = static_cast<size_t>(sx1) * 4u;
+    }
+
+    const size_t* off0 = xOff0.data();
+    const size_t* off1 = xOff1.data();
+
+    for (int32_t wy = 0; wy < workH; ++wy) {
+        if ((wy & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        int32_t sy0 = roiY + static_cast<int32_t>((static_cast<int64_t>(4 * wy + 1) * roiH) / denomY);
+        int32_t sy1 = roiY + static_cast<int32_t>((static_cast<int64_t>(4 * wy + 3) * roiH) / denomY);
+        if (sy0 > maxSrcY) sy0 = maxSrcY;
+        if (sy1 > maxSrcY) sy1 = maxSrcY;
+
+        const uint8_t* r0 = rgba + static_cast<size_t>(sy0) * srcStrideBytes;
+        const uint8_t* r1 = rgba + static_cast<size_t>(sy1) * srcStrideBytes;
+        uint8_t* dstRow = outGray + static_cast<size_t>(wy) * static_cast<size_t>(workW);
+
+        for (int32_t wx = 0; wx < workW; ++wx) {
+            const size_t o0 = off0[wx];
+            const size_t o1 = off1[wx];
+            const uint8_t* p00 = r0 + o0;
+            const uint8_t* p01 = r0 + o1;
+            const uint8_t* p10 = r1 + o0;
+            const uint8_t* p11 = r1 + o1;
+
+            const uint32_t r = static_cast<uint32_t>(p00[0]) + p01[0] + p10[0] + p11[0];
+            const uint32_t g = static_cast<uint32_t>(p00[1]) + p01[1] + p10[1] + p11[1];
+            const uint32_t b = static_cast<uint32_t>(p00[2]) + p01[2] + p10[2] + p11[2];
+            const uint32_t a = static_cast<uint32_t>(p00[3]) + p01[3] + p10[3] + p11[3];
+            const uint32_t acc = 77u * r + 150u * g + 29u * b + (1020u - a) * 255u + 512u;
+            uint32_t avg = acc >> 10;
+            if (avg > 255u) avg = 255u;
+            dstRow[wx] = invertLuma ? static_cast<uint8_t>(255u - avg) : static_cast<uint8_t>(avg);
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static BubbleStatusC contrastStretchInPlace(
+    uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    uint32_t histogram[256];
+    memset(histogram, 0, sizeof(histogram));
+    const size_t w = static_cast<size_t>(width);
+
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const uint8_t* row = gray + static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < width; ++x) {
+            histogram[row[x]] += 1u;
+        }
+    }
+
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    size_t target = static_cast<size_t>(floor(static_cast<double>(total) * 0.02));
+    if (target < 1u) target = 1u;
+
+    int32_t low = 0;
+    int32_t high = 255;
+    size_t accum = 0;
+    for (int32_t i = 0; i < 256; ++i) {
+        accum += histogram[i];
+        if (accum >= target) {
+            low = i;
+            break;
+        }
+    }
+    accum = 0;
+    for (int32_t i = 255; i >= 0; --i) {
+        accum += histogram[i];
+        if (accum >= target) {
+            high = i;
+            break;
+        }
+    }
+    if (high - low < 24) return BUBBLE_STATUS_OK;
+
+    uint8_t lut[256];
+    const double scale = 255.0 / static_cast<double>(high - low);
+    for (int32_t v = 0; v < 256; ++v) {
+        double mapped = clampD(static_cast<double>(v - low) * scale, 0.0, 255.0);
+        lut[v] = static_cast<uint8_t>(roundToI32(mapped));
+    }
+
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        uint8_t* row = gray + static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < width; ++x) {
+            row[x] = lut[row[x]];
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static BubbleStatusC boxBlur3(
+    const uint8_t* source,
+    int32_t width,
+    int32_t height,
+    uint8_t* target,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    const size_t w = static_cast<size_t>(width);
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        uint8_t* dstRow = target + static_cast<size_t>(y) * w;
+        if (y > 0 && y + 1 < height && width >= 3) {
+            const uint8_t* rPrev = source + static_cast<size_t>(y - 1) * w;
+            const uint8_t* rCurr = source + static_cast<size_t>(y) * w;
+            const uint8_t* rNext = source + static_cast<size_t>(y + 1) * w;
+
+            uint32_t col0 = static_cast<uint32_t>(rPrev[0]) + rCurr[0] + rNext[0];
+            uint32_t col1 = static_cast<uint32_t>(rPrev[1]) + rCurr[1] + rNext[1];
+            dstRow[0] = static_cast<uint8_t>((col0 + col1 + 3u) / 6u);
+
+            for (int32_t x = 1; x + 1 < width; ++x) {
+                uint32_t col2 = static_cast<uint32_t>(rPrev[x + 1]) + rCurr[x + 1] + rNext[x + 1];
+                dstRow[x] = static_cast<uint8_t>((col0 + col1 + col2 + 4u) / 9u);
+                col0 = col1;
+                col1 = col2;
+            }
+            dstRow[width - 1] = static_cast<uint8_t>((col0 + col1 + 3u) / 6u);
+        } else {
+            const int32_t y0 = y > 0 ? y - 1 : y;
+            const int32_t y1 = y + 1 < height ? y + 1 : y;
+            for (int32_t x = 0; x < width; ++x) {
+                const int32_t x0 = x > 0 ? x - 1 : x;
+                const int32_t x1 = x + 1 < width ? x + 1 : x;
+                uint32_t sum = 0;
+                uint32_t count = 0;
+                for (int32_t yy = y0; yy <= y1; ++yy) {
+                    const uint8_t* row = source + static_cast<size_t>(yy) * w;
+                    for (int32_t xx = x0; xx <= x1; ++xx) {
+                        sum += row[xx];
+                        count += 1u;
+                    }
+                }
+                dstRow[x] = static_cast<uint8_t>((sum + (count >> 1)) / count);
+            }
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+/**
+ * Optimizations #2 & #3:
+ * - 104-row circular sliding integral buffer (2*radius + 2 <= 102 <= 104 rows)
+ *   storing uint32_t sum_ring and uint64_t sum_sq_ring (~1.25 MB at width=1024).
+ * - Popoviciu variance upper-bound short-circuit: for [0, 255] luma, std <= 127.5
+ *   < 128 implies threshold <= mean, so value < DARK_FLOOR sets ink=1 directly,
+ *   value >= mean skips immediately, and exact integer variance < 16 skips sqrtf.
+ */
+static BubbleStatusC buildInkMaskSauvolaRing(
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    uint8_t* ink,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    const int32_t minDim = minI32(width, height);
+    const int32_t rawWin = roundToI32(0.03 * static_cast<double>(minDim));
+    const int32_t oddWin = (rawWin % 2 == 0) ? (rawWin + 1) : rawWin;
+    const int32_t windowSize = clampI32(oddWin, 15, 101);
+    const int32_t radius = windowSize / 2;  // 7 .. 50
+    const int32_t ringRows = 2 * radius + 2;  // 16 .. 102 (<= 104)
+    const size_t stride = static_cast<size_t>(width) + 1u;
+    const size_t ringCells = static_cast<size_t>(ringRows) * stride;
+
+    OwnedBuf<uint32_t> sumRing;
+    OwnedBuf<uint64_t> sumSqRing;
+    if (!sumRing.allocate(ringCells) || !sumSqRing.allocate(ringCells)) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    // Integral row 0 is all zeros.
+    memset(sumRing.data(), 0, stride * sizeof(uint32_t));
+    memset(sumSqRing.data(), 0, stride * sizeof(uint64_t));
+
+    int32_t filledRow = 0;
+    const size_t w = static_cast<size_t>(width);
+
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const int32_t y0 = y > radius ? y - radius : 0;
+        const int32_t y1 = y + radius < height ? y + radius : height - 1;
+        const int32_t needRow = y1 + 1;
+
+        while (filledRow < needRow) {
+            const int32_t prevIdx = filledRow % ringRows;
+            ++filledRow;
+            const int32_t currIdx = filledRow % ringRows;
+            const uint32_t* prevSum = sumRing.data() + static_cast<size_t>(prevIdx) * stride;
+            uint32_t* currSum = sumRing.data() + static_cast<size_t>(currIdx) * stride;
+            const uint64_t* prevSq = sumSqRing.data() + static_cast<size_t>(prevIdx) * stride;
+            uint64_t* currSq = sumSqRing.data() + static_cast<size_t>(currIdx) * stride;
+            const uint8_t* srcRow = gray + static_cast<size_t>(filledRow - 1) * w;
+
+            currSum[0] = 0u;
+            currSq[0] = 0ull;
+            uint32_t rowSum = 0u;
+            uint64_t rowSq = 0ull;
+            for (int32_t x = 0; x < width; ++x) {
+                const uint32_t v = srcRow[x];
+                rowSum += v;
+                rowSq += static_cast<uint64_t>(v) * static_cast<uint64_t>(v);
+                currSum[x + 1] = prevSum[x + 1] + rowSum;
+                currSq[x + 1] = prevSq[x + 1] + rowSq;
+            }
+        }
+
+        const uint32_t* topSum = sumRing.data() + static_cast<size_t>(y0 % ringRows) * stride;
+        const uint32_t* botSum = sumRing.data() + static_cast<size_t>(needRow % ringRows) * stride;
+        const uint64_t* topSq = sumSqRing.data() + static_cast<size_t>(y0 % ringRows) * stride;
+        const uint64_t* botSq = sumSqRing.data() + static_cast<size_t>(needRow % ringRows) * stride;
+        const uint8_t* grayRow = gray + static_cast<size_t>(y) * w;
+        uint8_t* inkRow = ink + static_cast<size_t>(y) * w;
+        const uint32_t rowSpan = static_cast<uint32_t>(y1 - y0 + 1);
+
+        for (int32_t x = 0; x < width; ++x) {
+            const uint8_t value = grayRow[x];
+            if (value < DARK_FLOOR) {
+                inkRow[x] = 1u;
+                continue;
+            }
+            const int32_t x0 = x > radius ? x - radius : 0;
+            const int32_t x1 = x + radius < width ? x + radius : width - 1;
+            const uint32_t count = static_cast<uint32_t>(x1 - x0 + 1) * rowSpan;
+            const uint32_t rectSum = botSum[x1 + 1] - topSum[x1 + 1] - botSum[x0] + topSum[x0];
+
+            // Popoviciu short-circuit: threshold <= mean always for [0, 255] luma.
+            if (static_cast<uint32_t>(value) * count >= rectSum) {
+                inkRow[x] = 0u;
+                continue;
+            }
+
+            const uint64_t rectSumSq = botSq[x1 + 1] - topSq[x1 + 1] - botSq[x0] + topSq[x0];
+            const uint64_t count64 = static_cast<uint64_t>(count);
+            const uint64_t countSq = count64 * count64;
+            const uint64_t rectSum64 = static_cast<uint64_t>(rectSum);
+            const uint64_t term = count64 * rectSumSq;
+            const uint64_t sqSum = rectSum64 * rectSum64;
+            if (term <= sqSum) {
+                inkRow[x] = 0u;
+                continue;
+            }
+            const uint64_t varNum = term - sqSum;
+            if (varNum < 16ull * countSq) {
+                inkRow[x] = 0u;
+                continue;
+            }
+
+            const float mean = static_cast<float>(rectSum) / static_cast<float>(count);
+            const float stdVal = sqrtf(static_cast<float>(varNum) / static_cast<float>(countSq));
+            const float threshold = mean * (1.0f + 0.2f * (stdVal * (1.0f / 128.0f) - 1.0f));
+            inkRow[x] = (static_cast<float>(value) < threshold) ? 1u : 0u;
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static inline int32_t ufFind(int32_t* parent, int32_t x) {
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+
+static inline int32_t ufUnion(int32_t* parent, int32_t a, int32_t b) {
+    a = ufFind(parent, a);
+    b = ufFind(parent, b);
+    if (a == b) return a;
+    if (a < b) {
+        parent[b] = a;
+        return a;
+    }
+    parent[a] = b;
+    return b;
+}
+
+/**
+ * Two-pass scanline Union-Find connected-component labeling.
+ * Foreground predicate is unified as `static_cast<uint8_t>(src[i] - fgLo) <= fgRange`,
+ * avoiding extra mask buffers for nonInk / dark / brightHole channels and keeping
+ * peak memory strictly free of a W*H DFS stack.
+ */
+static BubbleStatusC labelComponentsRange(
+    const uint8_t* src,
+    int32_t width,
+    int32_t height,
+    uint8_t fgLo,
+    uint8_t fgRange,
+    bool eightConnected,
+    int32_t* labels,
+    bool writeFinalLabels,
+    PodList<Component>& outComponents,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    outComponents.clear();
+    PodList<int32_t> parent;
+    if (!parent.reserve(1024u) || !parent.push(0)) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    int32_t nextLabel = 1;
+    const size_t w = static_cast<size_t>(width);
+
+    // Pass 1: provisional scanline labels + equivalence tree.
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const uint8_t* srcRow = src + static_cast<size_t>(y) * w;
+        int32_t* curRow = labels + static_cast<size_t>(y) * w;
+        const int32_t* upRow = y > 0 ? (curRow - w) : nullptr;
+
+        if (eightConnected) {
+            for (int32_t x = 0; x < width; ++x) {
+                if (static_cast<uint8_t>(srcRow[x] - fgLo) > fgRange) {
+                    curRow[x] = 0;
+                    continue;
+                }
+                const int32_t lUp = upRow != nullptr ? upRow[x] : 0;
+                if (lUp != 0) {
+                    curRow[x] = lUp;
+                    continue;
+                }
+                const int32_t lLeft = x > 0 ? curRow[x - 1] : 0;
+                int32_t best = lLeft;
+                if (best != 0) {
+                    if (upRow != nullptr && x + 1 < width) {
+                        const int32_t lUR = upRow[x + 1];
+                        if (lUR != 0 && lUR != best) {
+                            best = ufUnion(parent.data(), best, lUR);
+                        }
+                    }
+                    curRow[x] = best;
+                    continue;
+                }
+                if (upRow != nullptr) {
+                    if (x > 0) {
+                        const int32_t lUL = upRow[x - 1];
+                        if (lUL != 0) best = lUL;
+                    }
+                    if (x + 1 < width) {
+                        const int32_t lUR = upRow[x + 1];
+                        if (lUR != 0) {
+                            best = (best == 0) ? lUR : ufUnion(parent.data(), best, lUR);
+                        }
+                    }
+                }
+                if (best == 0) {
+                    if (!parent.push(nextLabel)) return BUBBLE_STATUS_OOM;
+                    best = nextLabel++;
+                }
+                curRow[x] = best;
+            }
+        } else {
+            for (int32_t x = 0; x < width; ++x) {
+                if (static_cast<uint8_t>(srcRow[x] - fgLo) > fgRange) {
+                    curRow[x] = 0;
+                    continue;
+                }
+                const int32_t lUp = upRow != nullptr ? upRow[x] : 0;
+                const int32_t lLeft = x > 0 ? curRow[x - 1] : 0;
+                int32_t best = 0;
+                if (lUp != 0 && lLeft != 0) {
+                    best = (lUp == lLeft) ? lUp : ufUnion(parent.data(), lUp, lLeft);
+                } else if (lUp != 0) {
+                    best = lUp;
+                } else if (lLeft != 0) {
+                    best = lLeft;
+                } else {
+                    if (!parent.push(nextLabel)) return BUBBLE_STATUS_OOM;
+                    best = nextLabel++;
+                }
+                curRow[x] = best;
+            }
+        }
+    }
+
+    // Flatten equivalence tree in-place to contiguous component IDs [0 .. numComponents - 1].
+    int32_t numComponents = 0;
+    int32_t* pData = parent.data();
+    for (int32_t i = 1; i < nextLabel; ++i) {
+        if (pData[i] == i) {
+            pData[i] = numComponents++;
+        } else {
+            pData[i] = pData[pData[i]];
+        }
+    }
+
+    if (numComponents == 0) {
+        if (writeFinalLabels) {
+            const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+            for (size_t i = 0; i < total; ++i) labels[i] = -1;
+        }
+        return BUBBLE_STATUS_OK;
+    }
+
+    if (!outComponents.resize(static_cast<size_t>(numComponents))) {
+        return BUBBLE_STATUS_OOM;
+    }
+    Component* comps = outComponents.data();
+    for (int32_t i = 0; i < numComponents; ++i) {
+        comps[i].id = i;
+        comps[i].area = 0;
+        comps[i].x = width;   // minX during accumulation
+        comps[i].y = height;  // minY during accumulation
+        comps[i].w = -1;      // maxX during accumulation
+        comps[i].h = -1;      // maxY during accumulation
+        comps[i].borderTouch = 0;
+    }
+
+    // Pass 2: finalize labels and bounding boxes.
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        int32_t* row = labels + static_cast<size_t>(y) * w;
+        const uint8_t yEdge = (y == 0 || y == height - 1) ? 1u : 0u;
+        for (int32_t x = 0; x < width; ++x) {
+            const int32_t raw = row[x];
+            if (raw == 0) {
+                if (writeFinalLabels) row[x] = -1;
+                continue;
+            }
+            const int32_t cid = pData[raw];
+            if (writeFinalLabels) row[x] = cid;
+            Component& c = comps[cid];
+            c.area += 1;
+            if (x < c.x) c.x = x;
+            if (x > c.w) c.w = x;
+            if (y < c.y) c.y = y;
+            if (y > c.h) c.h = y;
+            if (yEdge != 0u || x == 0 || x == width - 1) {
+                c.borderTouch = 1u;
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < numComponents; ++i) {
+        comps[i].w = comps[i].w - comps[i].x + 1;
+        comps[i].h = comps[i].h - comps[i].y + 1;
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static BubbleStatusC classifyInkInPlace(
+    const int32_t* inkLabels,
+    const PodList<Component>& inkComponents,
+    int32_t width,
+    int32_t height,
+    uint8_t* barrierOut,
+    PodList<StrokeBox>& outStrokes,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    outStrokes.clear();
+    OwnedBuf<uint8_t> strokeFlags;
+    if (!strokeFlags.allocateZeroed(inkComponents.size())) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    const int32_t minDim = minI32(width, height);
+    const int32_t maxStrokeArea = maxI32(
+        2600, roundToI32(0.0012 * static_cast<double>(width) * static_cast<double>(height)));
+    const int32_t maxStrokeWidth = maxI32(24, roundToI32(0.08 * static_cast<double>(width)));
+    const int32_t maxStrokeHeight = maxI32(20, roundToI32(0.07 * static_cast<double>(minDim)));
+
+    for (size_t i = 0; i < inkComponents.size(); ++i) {
+        if ((i & 63u) == 0u && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const Component& c = inkComponents[i];
+        if (c.area >= 6 && c.area <= maxStrokeArea && c.w <= maxStrokeWidth && c.h <= maxStrokeHeight) {
+            strokeFlags[static_cast<size_t>(c.id)] = 1u;
+            StrokeBox box;
+            box.x = c.x;
+            box.y = c.y;
+            box.w = c.w;
+            box.h = c.h;
+            box.area = c.area;
+            if (!outStrokes.push(box)) return BUBBLE_STATUS_OOM;
+        }
+    }
+
+    const size_t w = static_cast<size_t>(width);
+    const uint8_t* flags = strokeFlags.data();
+    for (int32_t y = 0; y < height; ++y) {
+        if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const int32_t* lRow = inkLabels + static_cast<size_t>(y) * w;
+        uint8_t* bRow = barrierOut + static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < width; ++x) {
+            const int32_t lbl = lRow[x];
+            bRow[x] = (lbl >= 0 && flags[lbl] == 0u) ? 1u : 0u;
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+// Exact separable 3x3 morphological closing (dilate then erode), in-place on `mask`.
+static BubbleStatusC closeMaskInPlace(
+    uint8_t* mask,
+    int32_t width,
+    int32_t height,
+    int32_t iterations,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    if (iterations <= 0) return BUBBLE_STATUS_OK;
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    OwnedBuf<uint8_t> tmp;
+    if (!tmp.allocate(total)) return BUBBLE_STATUS_OOM;
+
+    uint8_t* scratch = tmp.data();
+    const size_t w = static_cast<size_t>(width);
+
+    for (int32_t iter = 0; iter < iterations; ++iter) {
+        // Dilate Pass 1: horizontal 1x3 (mask -> scratch).
+        for (int32_t y = 0; y < height; ++y) {
+            if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+            const uint8_t* sRow = mask + static_cast<size_t>(y) * w;
+            uint8_t* dRow = scratch + static_cast<size_t>(y) * w;
+            if (width == 1) {
+                dRow[0] = sRow[0];
+            } else {
+                dRow[0] = static_cast<uint8_t>(sRow[0] | sRow[1]);
+                for (int32_t x = 1; x + 1 < width; ++x) {
+                    dRow[x] = static_cast<uint8_t>(sRow[x - 1] | sRow[x] | sRow[x + 1]);
+                }
+                dRow[width - 1] = static_cast<uint8_t>(sRow[width - 2] | sRow[width - 1]);
+            }
+        }
+        // Dilate Pass 2: vertical 3x1 (scratch -> mask).
+        for (int32_t y = 0; y < height; ++y) {
+            if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+            const uint8_t* r0 = scratch + static_cast<size_t>(y > 0 ? y - 1 : y) * w;
+            const uint8_t* r1 = scratch + static_cast<size_t>(y) * w;
+            const uint8_t* r2 = scratch + static_cast<size_t>(y + 1 < height ? y + 1 : y) * w;
+            uint8_t* dRow = mask + static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < width; ++x) {
+                dRow[x] = static_cast<uint8_t>(r0[x] | r1[x] | r2[x]);
+            }
+        }
+
+        // Erode: border pixels always become 0, matching BubbleDetectorCore.ts erode().
+        if (width < 3 || height < 3) {
+            memset(mask, 0, total);
+            continue;
+        }
+        // Erode Pass 1: horizontal 1x3 (mask -> scratch).
+        for (int32_t y = 0; y < height; ++y) {
+            if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+            const uint8_t* sRow = mask + static_cast<size_t>(y) * w;
+            uint8_t* dRow = scratch + static_cast<size_t>(y) * w;
+            dRow[0] = 0u;
+            for (int32_t x = 1; x + 1 < width; ++x) {
+                dRow[x] = static_cast<uint8_t>(sRow[x - 1] & sRow[x] & sRow[x + 1]);
+            }
+            dRow[width - 1] = 0u;
+        }
+        // Erode Pass 2: vertical 3x1 (scratch -> mask).
+        memset(mask, 0, w);
+        memset(mask + static_cast<size_t>(height - 1) * w, 0, w);
+        for (int32_t y = 1; y + 1 < height; ++y) {
+            if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+            const uint8_t* r0 = scratch + static_cast<size_t>(y - 1) * w;
+            const uint8_t* r1 = scratch + static_cast<size_t>(y) * w;
+            const uint8_t* r2 = scratch + static_cast<size_t>(y + 1) * w;
+            uint8_t* dRow = mask + static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < width; ++x) {
+                dRow[x] = static_cast<uint8_t>(r0[x] & r1[x] & r2[x]);
+            }
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static double componentBoundaryClosure(
+    const int32_t* labels,
+    const Component& c,
+    const uint8_t* barrier,
+    int32_t width,
+    int32_t height) {
+    int32_t boundary = 0;
+    int32_t covered = 0;
+    const int32_t x0 = c.x;
+    const int32_t x1 = c.x + c.w;
+    const int32_t y0 = c.y;
+    const int32_t y1 = c.y + c.h;
+    const size_t w = static_cast<size_t>(width);
+
+    const int32_t id = c.id;
+    for (int32_t y = y0; y < y1; ++y) {
+        const size_t rowBase = static_cast<size_t>(y) * w;
+        const bool yInterior = (y > 0 && y + 1 < height);
+        for (int32_t x = x0; x < x1; ++x) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (labels[idx] != id) continue;
+            if (yInterior && x > 0 && x + 1 < width) {
+                const size_t up = idx - w;
+                const size_t dn = idx + w;
+                if (labels[idx - 1] == id && labels[idx + 1] == id &&
+                    labels[up] == id && labels[dn] == id &&
+                    labels[up - 1] == id && labels[up + 1] == id &&
+                    labels[dn - 1] == id && labels[dn + 1] == id) {
+                    continue;
+                }
+                boundary += 1;
+                if ((labels[up - 1] != id && barrier[up - 1] == 1u) ||
+                    (labels[up] != id && barrier[up] == 1u) ||
+                    (labels[up + 1] != id && barrier[up + 1] == 1u) ||
+                    (labels[idx - 1] != id && barrier[idx - 1] == 1u) ||
+                    (labels[idx + 1] != id && barrier[idx + 1] == 1u) ||
+                    (labels[dn - 1] != id && barrier[dn - 1] == 1u) ||
+                    (labels[dn] != id && barrier[dn] == 1u) ||
+                    (labels[dn + 1] != id && barrier[dn + 1] == 1u)) {
+                    covered += 1;
+                }
+                continue;
+            }
+            bool isBoundary = false;
+            bool isCovered = false;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const int32_t ny = y + dy;
+                if (ny < 0 || ny >= height) continue;
+                const size_t nRowBase = static_cast<size_t>(ny) * w;
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int32_t nx = x + dx;
+                    if (nx < 0 || nx >= width) continue;
+                    const size_t next = nRowBase + static_cast<size_t>(nx);
+                    if (labels[next] != id) {
+                        isBoundary = true;
+                        if (barrier[next] == 1u) isCovered = true;
+                    }
+                }
+            }
+            if (isBoundary) {
+                boundary += 1;
+                if (isCovered) covered += 1;
+            }
+        }
+    }
+    if (boundary == 0) return 0.0;
+    return static_cast<double>(covered) / static_cast<double>(boundary);
+}
+
+static InteriorStats computeInteriorStats(
+    const int32_t* labels,
+    const Component& c,
+    const uint8_t* gray,
+    int32_t width) {
+    double sum = 0.0;
+    double sumSq = 0.0;
+    int32_t count = 0;
+    const int32_t x0 = c.x;
+    const int32_t x1 = c.x + c.w;
+    const int32_t y0 = c.y;
+    const int32_t y1 = c.y + c.h;
+    const size_t w = static_cast<size_t>(width);
+
+    for (int32_t y = y0; y < y1; y += 2) {
+        const size_t rowBase = static_cast<size_t>(y) * w;
+        for (int32_t x = x0; x < x1; x += 2) {
+            const size_t idx = rowBase + static_cast<size_t>(x);
+            if (labels[idx] != c.id) continue;
+            const double val = static_cast<double>(gray[idx]);
+            sum += val;
+            sumSq += val * val;
+            count += 1;
+        }
+    }
+    if (count == 0) return {0.0, 255.0};
+    const double mean = sum / static_cast<double>(count);
+    const double var = sumSq / static_cast<double>(count) - mean * mean;
+    return {mean, sqrt(var > 0.0 ? var : 0.0)};
+}
+
+static bool isTextSizedStroke(
+    const StrokeBox& stroke,
+    int32_t minDim,
+    double maxWidth,
+    double maxHeight) {
+    if (stroke.w < 1 || stroke.h < 3) return false;
+    if (static_cast<double>(stroke.h) > maxHeight || static_cast<double>(stroke.w) > maxWidth) {
+        return false;
+    }
+    const double aspect = static_cast<double>(stroke.w) / static_cast<double>(stroke.h);
+    if (aspect < 0.12 || aspect > 6.0) return false;
+    const double maxArea = maxD(2600.0, 0.002 * static_cast<double>(minDim) * static_cast<double>(minDim));
+    if (static_cast<double>(stroke.area) > maxArea) return false;
+    return true;
+}
+
+static inline double strokeCenterY(const StrokeBox& s) {
+    return static_cast<double>(s.y) + static_cast<double>(s.h) * 0.5;
+}
+
+static size_t lowerBoundStrokeCy(const StrokeBox* strokes, size_t count, double minCy) {
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (strokeCenterY(strokes[mid]) <= minCy) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static TextEvidence collectTextEvidence(
+    const Component& candidate,
+    const StrokeBox* sortedStrokes,
+    size_t strokeCount,
+    int32_t width,
+    int32_t height,
+    PodList<StrokeBox>& scratchInside,
+    PodList<double>& scratchHeights) {
+    const int32_t minDim = minI32(width, height);
+    const double maxStrokeHeight = static_cast<double>(maxI32(4, roundToI32(0.08 * static_cast<double>(minDim))));
+    const double maxStrokeWidth = static_cast<double>(maxI32(8, roundToI32(0.22 * static_cast<double>(minDim))));
+
+    scratchInside.clear();
+    int64_t textArea = 0;
+
+    const double minCx = static_cast<double>(candidate.x) + 1.0;
+    const double maxCx = static_cast<double>(candidate.x + candidate.w) - 1.0;
+    const double minCy = static_cast<double>(candidate.y) + 1.0;
+    const double maxCy = static_cast<double>(candidate.y + candidate.h) - 1.0;
+
+    size_t startIdx = lowerBoundStrokeCy(sortedStrokes, strokeCount, minCy);
+    for (size_t i = startIdx; i < strokeCount; ++i) {
+        const StrokeBox& stroke = sortedStrokes[i];
+        const double cy = strokeCenterY(stroke);
+        if (cy >= maxCy) break;
+        const double cx = static_cast<double>(stroke.x) + static_cast<double>(stroke.w) * 0.5;
+        if (cx <= minCx || cx >= maxCx) continue;
+        if (!isTextSizedStroke(stroke, minDim, maxStrokeWidth, maxStrokeHeight)) continue;
+        if (static_cast<double>(stroke.w) > static_cast<double>(candidate.w) * 0.72 &&
+            static_cast<double>(stroke.h) > static_cast<double>(candidate.h) * 0.72) {
+            continue;
+        }
+        if (!scratchInside.push(stroke)) break;
+        textArea += stroke.area;
+    }
+
+    if (scratchInside.empty()) {
+        return {0, 0, 0.0, 0.0};
+    }
+
+    scratchHeights.clear();
+    if (scratchHeights.reserve(scratchInside.size())) {
+        for (size_t i = 0; i < scratchInside.size(); ++i) {
+            scratchHeights.push(static_cast<double>(scratchInside[i].h));
+        }
+    }
+    const double medH = scratchHeights.empty()
+                            ? static_cast<double>(scratchInside[0].h)
+                            : medianInPlace(scratchHeights.data(), scratchHeights.size());
+    const double rowTolerance = maxD(2.0, 0.6 * medH);
+
+    // `sortedStrokes` is already sorted by cy ascending, so `scratchInside` is too.
+    int32_t rows = 1;
+    double rowCenter = strokeCenterY(scratchInside[0]);
+    for (size_t i = 1; i < scratchInside.size(); ++i) {
+        const double center = strokeCenterY(scratchInside[i]);
+        if (fabs(center - rowCenter) > rowTolerance) {
+            rows += 1;
+            rowCenter = center;
+        }
+    }
+
+    const double density = static_cast<double>(textArea) / static_cast<double>(maxI32(1, candidate.area));
+    const double densityScore = minD(1.0, density / 0.16);
+    const double rowScore = minD(1.0, static_cast<double>(rows) / 3.0);
+    const double countScore = minD(1.0, static_cast<double>(scratchInside.size()) / 6.0);
+    const double candidateAspect =
+        static_cast<double>(candidate.w) / static_cast<double>(maxI32(1, candidate.h));
+
+    int32_t minX = scratchInside[0].x;
+    int32_t maxX = scratchInside[0].x + scratchInside[0].w;
+    int32_t minY = scratchInside[0].y;
+    int32_t maxY = scratchInside[0].y + scratchInside[0].h;
+    for (size_t i = 1; i < scratchInside.size(); ++i) {
+        const StrokeBox& s = scratchInside[i];
+        if (s.x < minX) minX = s.x;
+        if (s.x + s.w > maxX) maxX = s.x + s.w;
+        if (s.y < minY) minY = s.y;
+        if (s.y + s.h > maxY) maxY = s.y + s.h;
+    }
+    const double textAspect =
+        static_cast<double>(maxX - minX) / static_cast<double>(maxI32(1, maxY - minY));
+    const double textAspectScore =
+        clampD(1.0 - fabs(log(maxD(0.2, candidateAspect) / maxD(0.2, textAspect))), 0.0, 1.0);
+    const double score =
+        0.35 * densityScore + 0.25 * rowScore + 0.2 * countScore + 0.2 * textAspectScore;
+    return {static_cast<int32_t>(scratchInside.size()), rows, density, score};
+}
+
+static double computeShapeScore(const Component& c, int32_t width, int32_t height) {
+    constexpr double kLog5 = 1.6094379124341003746;
+    const double aspect = static_cast<double>(c.w) / static_cast<double>(maxI32(1, c.h));
+    const double aspectScore = clampD(1.0 - fabs(log(maxD(0.2, aspect))) / kLog5, 0.0, 1.0);
+    const double areaFraction =
+        static_cast<double>(c.area) / (static_cast<double>(width) * static_cast<double>(height));
+    double areaScore = 1.0;
+    if (areaFraction < 0.002) {
+        areaScore = clampD(areaFraction / 0.002, 0.0, 1.0);
+    } else if (areaFraction > 0.18) {
+        areaScore = clampD(1.0 - (areaFraction - 0.18) / 0.2, 0.0, 1.0);
+    }
+    const double solidity =
+        static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
+    const double solidityScore =
+        solidity <= 0.9 ? clampD(solidity / 0.9, 0.0, 1.0) : clampD((1.0 - solidity) / 0.1, 0.0, 1.0);
+    const double sizePrior = clampD(static_cast<double>(minI32(c.w, c.h)) / 80.0, 0.0, 1.0);
+    return 0.45 * aspectScore + 0.3 * areaScore + 0.15 * solidityScore + 0.1 * sizePrior;
+}
+
+static bool containsCandidate(const Component& parent, const Component& child) {
+    const double cx = static_cast<double>(child.x) + static_cast<double>(child.w) * 0.5;
+    const double cy = static_cast<double>(child.y) + static_cast<double>(child.h) * 0.5;
+    return child.id != parent.id &&
+           cx > static_cast<double>(parent.x) &&
+           cx < static_cast<double>(parent.x + parent.w) &&
+           cy > static_cast<double>(parent.y) &&
+           cy < static_cast<double>(parent.y + parent.h) &&
+           child.area < parent.area;
+}
+
+static BubbleStatusC detectWhiteBubbles(
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    const uint8_t* barrier,
+    const StrokeBox* sortedStrokes,
+    size_t strokeCount,
+    double scoreThreshold,
+    bool allowSilent,
+    int32_t* labelsBuf,
+    PodList<BubbleCandidateC>& outCandidates,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    PodList<Component> nonInkComponents;
+    BubbleStatusC st = labelComponentsRange(
+        barrier, width, height, 0u, 0u, false, labelsBuf, true, nonInkComponents, cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    const double pageArea = static_cast<double>(width) * static_cast<double>(height);
+    PodList<WhiteCandidate> provisional;
+    PodList<StrokeBox> scratchInside;
+    PodList<double> scratchHeights;
+
+    for (size_t i = 0; i < nonInkComponents.size(); ++i) {
+        if ((i & 63u) == 0u && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const Component& c = nonInkComponents[i];
+        if (c.borderTouch != 0u) continue;
+        const double areaFraction = static_cast<double>(c.area) / pageArea;
+        if (areaFraction < 0.0002 || areaFraction > 0.35) continue;
+        if (c.w < 12 || c.h < 12) continue;
+        const double aspect = static_cast<double>(c.w) / static_cast<double>(c.h);
+        if (aspect < 0.2 || aspect > 5.0) continue;
+
+        const double borderClosure = componentBoundaryClosure(labelsBuf, c, barrier, width, height);
+        if (borderClosure < 0.42) continue;
+
+        const TextEvidence text = collectTextEvidence(
+            c, sortedStrokes, strokeCount, width, height, scratchInside, scratchHeights);
+        const InteriorStats stats = computeInteriorStats(labelsBuf, c, gray, width);
+        const double shape = computeShapeScore(c, width, height);
+        const double uniformity = clampD(1.0 - stats.stdDev / 48.0, 0.0, 1.0);
+        const bool silent = allowSilent &&
+                            text.score < 0.25 &&
+                            areaFraction >= 0.002 &&
+                            areaFraction <= 0.08 &&
+                            aspect >= 0.5 &&
+                            aspect <= 2.5 &&
+                            stats.stdDev < 14.0 &&
+                            borderClosure > 0.8;
+        if (!silent && text.score < 0.12) continue;
+        if (stats.stdDev > 34.0 && text.score < 0.5) continue;
+
+        const double score = 0.35 * text.score +
+                             0.25 * shape +
+                             0.2 * uniformity +
+                             0.1 * clampD(static_cast<double>(minI32(c.w, c.h)) / 80.0, 0.0, 1.0) +
+                             0.1 * borderClosure;
+        if (!silent && score < scoreThreshold) continue;
+
+        WhiteCandidate wc;
+        wc.comp = c;
+        wc.cand.x = static_cast<float>(c.x);
+        wc.cand.y = static_cast<float>(c.y);
+        wc.cand.w = static_cast<float>(c.w);
+        wc.cand.h = static_cast<float>(c.h);
+        wc.cand.score = static_cast<float>(score);
+        wc.cand.kind = BUBBLE_KIND_WHITE;
+        if (!provisional.push(wc)) return BUBBLE_STATUS_OOM;
+    }
+
+    // Panel/container rejection: drop outer containers wrapping child bubble candidates.
+    for (size_t i = 0; i < provisional.size(); ++i) {
+        if ((i & 63u) == 0u && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const Component& c = provisional[i].comp;
+        int32_t childCount = 0;
+        for (size_t j = 0; j < provisional.size(); ++j) {
+            if (i == j) continue;
+            if (containsCandidate(c, provisional[j].comp)) {
+                childCount += 1;
+            }
+        }
+        const double areaFraction = static_cast<double>(c.area) / pageArea;
+        if (childCount >= 2) continue;
+        if (childCount >= 1 && areaFraction > 0.15) continue;
+        if (areaFraction > 0.3) continue;
+        const bool nearEdge =
+            static_cast<double>(c.x) < static_cast<double>(width) * 0.08 ||
+            static_cast<double>(c.y) < static_cast<double>(height) * 0.08 ||
+            static_cast<double>(c.x + c.w) > static_cast<double>(width) * 0.92 ||
+            static_cast<double>(c.y + c.h) > static_cast<double>(height) * 0.92;
+        if (nearEdge && areaFraction > 0.18) continue;
+
+        if (!outCandidates.push(provisional[i].cand)) return BUBBLE_STATUS_OOM;
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static double brightHoleTextScore(const Component& hole, const Component& dark, int32_t minDim) {
+    if (hole.area < 3) return 0.0;
+    const double minH = maxD(2.0, 0.006 * static_cast<double>(minDim));
+    const double maxH = 0.1 * static_cast<double>(minDim);
+    if (static_cast<double>(hole.h) < minH || static_cast<double>(hole.h) > maxH) return 0.0;
+    if (hole.w < 1 || static_cast<double>(hole.w) > 0.35 * static_cast<double>(dark.w)) return 0.0;
+    const double aspect = static_cast<double>(hole.w) / static_cast<double>(maxI32(1, hole.h));
+    if (aspect < 0.1 || aspect > 8.0) return 0.0;
+    return clampD(
+        minD(static_cast<double>(hole.area) / 90.0, 1.0) * 0.6 +
+            minD(static_cast<double>(hole.w) / 16.0, 1.0) * 0.4,
+        0.0,
+        1.0);
+}
+
+static inline double componentCenterY(const Component& c) {
+    return static_cast<double>(c.y) + static_cast<double>(c.h) * 0.5;
+}
+
+static size_t lowerBoundCompCy(const Component* comps, size_t count, double minCy) {
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (componentCenterY(comps[mid]) <= minCy) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static BubbleStatusC detectDarkBubbles(
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height,
+    double scoreThreshold,
+    int32_t* labelsBuf,
+    PodList<BubbleCandidateC>& outCandidates,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    PodList<Component> darkComponents;
+    BubbleStatusC st = labelComponentsRange(
+        gray, width, height, 0u, static_cast<uint8_t>(DARK_FILL_FLOOR - 1u),
+        true, labelsBuf, false, darkComponents, cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    const double pageArea = static_cast<double>(width) * static_cast<double>(height);
+    PodList<Component> eligibleDark;
+    for (size_t i = 0; i < darkComponents.size(); ++i) {
+        const Component& c = darkComponents[i];
+        if (c.borderTouch != 0u) continue;
+        const double areaFraction = static_cast<double>(c.area) / pageArea;
+        if (areaFraction < 0.0015 || areaFraction > 0.22) continue;
+        if (c.w < 16 || c.h < 12) continue;
+        const double aspect = static_cast<double>(c.w) / static_cast<double>(c.h);
+        if (aspect < 0.25 || aspect > 4.0) continue;
+        const double solidity =
+            static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
+        if (solidity < 0.45) continue;
+        if (!eligibleDark.push(c)) return BUBBLE_STATUS_OOM;
+    }
+    darkComponents.reset();
+    if (eligibleDark.empty()) {
+        return BUBBLE_STATUS_OK;
+    }
+
+    PodList<Component> rawBright;
+    st = labelComponentsRange(
+        gray, width, height, static_cast<uint8_t>(BRIGHT_HOLE_FLOOR + 1u),
+        static_cast<uint8_t>(255u - (BRIGHT_HOLE_FLOOR + 1u)),
+        false, labelsBuf, false, rawBright, cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    // Keep only non-border bright holes with area >= 3 and sort by cy for O(log H) lookup.
+    PodList<Component> brightHoles;
+    for (size_t i = 0; i < rawBright.size(); ++i) {
+        if (rawBright[i].borderTouch == 0u && rawBright[i].area >= 3) {
+            if (!brightHoles.push(rawBright[i])) return BUBBLE_STATUS_OOM;
+        }
+    }
+    rawBright.reset();
+    stableSort(brightHoles.data(), brightHoles.size(), [](const Component& a, const Component& b) {
+        return componentCenterY(a) < componentCenterY(b);
+    });
+
+    const int32_t minDim = minI32(width, height);
+    const size_t w = static_cast<size_t>(width);
+
+    for (size_t i = 0; i < eligibleDark.size(); ++i) {
+        if ((i & 63u) == 0u && isCanceled(cancelFn, cancelCtx)) {
+            return BUBBLE_STATUS_CANCELED;
+        }
+        const Component& c = eligibleDark[i];
+
+        int32_t holeCount = 0;
+        double holeScoreSum = 0.0;
+        const double minX = static_cast<double>(c.x);
+        const double maxX = static_cast<double>(c.x + c.w);
+        const double minY = static_cast<double>(c.y);
+        const double maxY = static_cast<double>(c.y + c.h);
+        size_t hIdx = lowerBoundCompCy(brightHoles.data(), brightHoles.size(), minY);
+        for (; hIdx < brightHoles.size(); ++hIdx) {
+            const Component& hole = brightHoles[hIdx];
+            const double cy = componentCenterY(hole);
+            if (cy >= maxY) break;
+            const double cx = static_cast<double>(hole.x) + static_cast<double>(hole.w) * 0.5;
+            if (cx <= minX || cx >= maxX) continue;
+            const double hs = brightHoleTextScore(hole, c, minDim);
+            if (hs > 0.0) {
+                holeScoreSum += hs;
+                holeCount += 1;
+            }
+        }
+        if (holeCount < 2) continue;
+        const double holeScore = clampD(holeScoreSum / static_cast<double>(maxI32(2, holeCount)), 0.0, 1.0);
+
+        int32_t surroundBright = 0;
+        int32_t surroundCount = 0;
+        const double centerX = static_cast<double>(c.x) + static_cast<double>(c.w) * 0.5;
+        const double centerY = static_cast<double>(c.y) + static_cast<double>(c.h) * 0.5;
+        const double rx = static_cast<double>(c.w) * 0.5 + 5.0;
+        const double ry = static_cast<double>(c.h) * 0.5 + 5.0;
+        for (int32_t k = 0; k < 16; ++k) {
+            const int32_t sx = roundToI32(centerX + COS_16[k] * rx);
+            const int32_t sy = roundToI32(centerY + SIN_16[k] * ry);
+            if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
+            surroundCount += 1;
+            if (gray[static_cast<size_t>(sy) * w + static_cast<size_t>(sx)] > 150u) {
+                surroundBright += 1;
+            }
+        }
+        const double surround =
+            surroundCount > 0 ? static_cast<double>(surroundBright) / static_cast<double>(surroundCount) : 0.0;
+        if (surround < 0.4) continue;
+
+        const double score = 0.45 * holeScore +
+                             0.25 * computeShapeScore(c, width, height) +
+                             0.15 * surround +
+                             0.15 * clampD(static_cast<double>(holeCount) / 4.0, 0.0, 1.0);
+        if (score < scoreThreshold) continue;
+
+        BubbleCandidateC cand;
+        cand.x = static_cast<float>(c.x);
+        cand.y = static_cast<float>(c.y);
+        cand.w = static_cast<float>(c.w);
+        cand.h = static_cast<float>(c.h);
+        cand.score = static_cast<float>(score);
+        cand.kind = BUBBLE_KIND_DARK;
+        if (!outCandidates.push(cand)) return BUBBLE_STATUS_OOM;
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+static float rectIou(const BubbleCandidateC& a, const BubbleCandidateC& b) {
+    const float left = maxF(a.x, b.x);
+    const float top = maxF(a.y, b.y);
+    const float right = minF(a.x + a.w, b.x + b.w);
+    const float bottom = minF(a.y + a.h, b.y + b.h);
+    if (right <= left || bottom <= top) return 0.0f;
+    const float inter = (right - left) * (bottom - top);
+    const float uni = a.w * a.h + b.w * b.h - inter;
+    return uni > 0.0f ? inter / uni : 0.0f;
+}
+
+static bool clampCandidateToLogical(BubbleCandidateC& cand, float logicalW, float logicalH) {
+    const float x0 = clampF(cand.x, 0.0f, logicalW);
+    const float y0 = clampF(cand.y, 0.0f, logicalH);
+    const float x1 = clampF(cand.x + cand.w, 0.0f, logicalW);
+    const float y1 = clampF(cand.y + cand.h, 0.0f, logicalH);
+    const float w = x1 - x0;
+    const float h = y1 - y0;
+    if (!(w > 0.0f) || !(h > 0.0f)) return false;
+    cand.x = x0;
+    cand.y = y0;
+    cand.w = w;
+    cand.h = h;
+    return true;
+}
+
+static void computeWorkingDimensions(
+    int32_t roiW,
+    int32_t roiH,
+    int32_t maxWorkingSide,
+    int32_t& outWorkW,
+    int32_t& outWorkH) {
+    const int32_t longSide = maxI32(roiW, roiH);
+    if (maxWorkingSide <= 0 || longSide <= maxWorkingSide) {
+        outWorkW = roiW;
+        outWorkH = roiH;
+        return;
+    }
+    const double scale = static_cast<double>(maxWorkingSide) / static_cast<double>(longSide);
+    outWorkW = clampI32(roundToI32(static_cast<double>(roiW) * scale), 1, minI32(roiW, maxWorkingSide));
+    outWorkH = clampI32(roundToI32(static_cast<double>(roiH) * scale), 1, minI32(roiH, maxWorkingSide));
+}
+
+/**
+ * Core single-region detection pipeline. Produces candidates in working space
+ * [0, outWorkW] x [0, outWorkH] and optionally preserves classified ink strokes
+ * for single-pass local floating-text seed fallback.
+ */
+static BubbleStatusC detectRegionCore(
+    const uint8_t* rgba,
+    size_t srcStrideBytes,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiW,
+    int32_t roiH,
+    int32_t maxWorkingSide,
+    float scoreThresholdOverride,
+    bool allowSilent,
+    bool invertLuma,
+    uint8_t readingDirection,
+    int32_t maxCandidates,
+    PodList<BubbleCandidateC>& outWorkBubbles,
+    PodList<StrokeBox>* outWorkStrokes,
+    int32_t& outWorkW,
+    int32_t& outWorkH,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    outWorkBubbles.clear();
+    if (outWorkStrokes != nullptr) outWorkStrokes->clear();
+
+    computeWorkingDimensions(roiW, roiH, maxWorkingSide, outWorkW, outWorkH);
+    const size_t pixels = static_cast<size_t>(outWorkW) * static_cast<size_t>(outWorkH);
+    if (pixels == 0u) return BUBBLE_STATUS_OK;
+
+    // Stage 1-3: Fused RGBA -> Gray8, contrast stretch, 3x3 box blur.
+    OwnedBuf<uint8_t> blurred;
+    {
+        OwnedBuf<uint8_t> gray;
+        if (!gray.allocate(pixels)) return BUBBLE_STATUS_OOM;
+        BubbleStatusC st = fusedSampleRgbaToGray(
+            rgba, srcStrideBytes, roiX, roiY, roiW, roiH, outWorkW, outWorkH,
+            invertLuma, gray.data(), cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+
+        st = contrastStretchInPlace(gray.data(), outWorkW, outWorkH, cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+
+        if (!blurred.allocate(pixels)) return BUBBLE_STATUS_OOM;
+        st = boxBlur3(gray.data(), outWorkW, outWorkH, blurred.data(), cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+        // `gray` freed here before Sauvola ring allocation.
+    }
+
+    // Stage 4: Adaptive Sauvola ink mask via 104-row circular integral buffer.
+    OwnedBuf<uint8_t> barrier;
+    if (!barrier.allocate(pixels)) return BUBBLE_STATUS_OOM;
+    {
+        BubbleStatusC st = buildInkMaskSauvolaRing(
+            blurred.data(), outWorkW, outWorkH, barrier.data(), cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+    }
+
+    // Stage 5: 8-connected ink CCL -> classify into barrier + text strokes.
+    PodList<StrokeBox> strokes;
+    {
+        OwnedBuf<int32_t> inkLabels;
+        if (!inkLabels.allocate(pixels)) return BUBBLE_STATUS_OOM;
+        PodList<Component> inkComponents;
+        BubbleStatusC st = labelComponentsRange(
+            barrier.data(), outWorkW, outWorkH, 1u, 254u, true,
+            inkLabels.data(), true, inkComponents, cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+
+        st = classifyInkInPlace(
+            inkLabels.data(), inkComponents, outWorkW, outWorkH,
+            barrier.data(), strokes, cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+        // `inkLabels` and `inkComponents` freed before morphological closing.
+    }
+
+    // Sort strokes once by cy ascending so collectTextEvidence uses O(log S) lookup
+    // and never re-sorts per candidate.
+    stableSort(strokes.data(), strokes.size(), [](const StrokeBox& a, const StrokeBox& b) {
+        return strokeCenterY(a) < strokeCenterY(b);
+    });
+
+    // Stage 6: Morphological closing seals 1-3px outline gaps.
+    {
+        const int32_t closeIters = minI32(outWorkW, outWorkH) >= 1400 ? 2 : 1;
+        BubbleStatusC st = closeMaskInPlace(
+            barrier.data(), outWorkW, outWorkH, closeIters, cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+    }
+
+    // Stage 7-8: Reuse a single W*H label buffer for white and dark channels.
+    OwnedBuf<int32_t> labelsBuf;
+    if (!labelsBuf.allocate(pixels)) return BUBBLE_STATUS_OOM;
+
+    const double whiteThreshold = scoreThresholdOverride > 0.0f
+                                      ? static_cast<double>(scoreThresholdOverride)
+                                      : 0.45;
+    const double darkThreshold = scoreThresholdOverride > 0.0f
+                                     ? static_cast<double>(scoreThresholdOverride)
+                                     : 0.50;
+
+    BubbleStatusC st = detectWhiteBubbles(
+        blurred.data(), outWorkW, outWorkH, barrier.data(),
+        strokes.data(), strokes.size(), whiteThreshold, allowSilent,
+        labelsBuf.data(), outWorkBubbles, cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    // Free barrier before dark channel to keep peak memory strictly bounded.
+    barrier.reset();
+    if (outWorkStrokes == nullptr) {
+        strokes.reset();
+    }
+
+    st = detectDarkBubbles(
+        blurred.data(), outWorkW, outWorkH, darkThreshold,
+        labelsBuf.data(), outWorkBubbles, cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    if (outWorkStrokes != nullptr) {
+        *outWorkStrokes = static_cast<PodList<StrokeBox>&&>(strokes);
+    }
+
+    int32_t count = dedupeBubblesC(outWorkBubbles.data(), static_cast<int32_t>(outWorkBubbles.size()));
+    sortBubblesC(outWorkBubbles.data(), count, readingDirection);
+    if (maxCandidates > 0 && count > maxCandidates) {
+        count = maxCandidates;
+    }
+    outWorkBubbles.resize(static_cast<size_t>(count));
+    return BUBBLE_STATUS_OK;
+}
+
+static bool validateRgbaInput(
+    const uint8_t* rgba,
+    int32_t srcWidth,
+    int32_t srcHeight,
+    int32_t srcStrideBytes) {
+    if (rgba == nullptr) return false;
+    if (srcWidth <= 0 || srcHeight <= 0) return false;
+    if (srcWidth > INT32_MAX / 4) return false;
+    if (srcStrideBytes < srcWidth * 4) return false;
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t planBubbleBands(
+    int32_t width,
+    int32_t height,
+    BubbleBandC* outBands,
+    int32_t maxBands) {
+    if (width <= 0 || height <= 0) return 0;
+
+    const double ratio = static_cast<double>(height) / static_cast<double>(width);
+    if (ratio <= 2.2) {
+        if (outBands != nullptr && maxBands > 0) {
+            outBands[0].index = 0;
+            outBands[0].sx = 0;
+            outBands[0].sy = 0;
+            outBands[0].sw = width;
+            outBands[0].sh = height;
+        }
+        return 1;
+    }
+
+    const double overlapRatio = ratio > 8.0 ? 0.5 : 0.25;
+    int32_t bandHeight = maxI32(1024, minI32(2048, roundToI32(2.5 * static_cast<double>(width))));
+    int32_t overlap = roundToI32(overlapRatio * static_cast<double>(bandHeight));
+    int32_t step = maxI32(1, bandHeight - overlap);
+    int32_t rem = maxI32(0, height - bandHeight);
+    int32_t count = maxI32(1, static_cast<int32_t>(ceil(static_cast<double>(rem) / static_cast<double>(step))) + 1);
+
+    if (count > BUBBLE_MAX_BANDS) {
+        const double denom = 1.0 + 63.0 * (1.0 - overlapRatio);
+        bandHeight = minI32(
+            height,
+            maxI32(1024, static_cast<int32_t>(ceil(static_cast<double>(height) / denom))));
+        overlap = roundToI32(overlapRatio * static_cast<double>(bandHeight));
+        rem = maxI32(0, height - bandHeight);
+        const int32_t minStepFor64 =
+            static_cast<int32_t>(ceil(static_cast<double>(rem) / 63.0));
+        step = maxI32(1, maxI32(bandHeight - overlap, minStepFor64));
+        count = maxI32(
+            1, static_cast<int32_t>(ceil(static_cast<double>(rem) / static_cast<double>(step))) + 1);
+        if (count > BUBBLE_MAX_BANDS) count = BUBBLE_MAX_BANDS;
+    }
+
+    int32_t planned = 0;
+    for (int32_t index = 0; index < count; ++index) {
+        const int32_t sy = minI32(maxI32(0, height - bandHeight), index * step);
+        const int32_t sh = minI32(bandHeight, height - sy);
+        if (outBands != nullptr && maxBands > 0) {
+            if (planned < maxBands) {
+                outBands[planned].index = index;
+                outBands[planned].sx = 0;
+                outBands[planned].sy = sy;
+                outBands[planned].sw = width;
+                outBands[planned].sh = sh;
+                ++planned;
+            }
+        } else {
+            ++planned;
+        }
+        if (sy + bandHeight >= height) break;
+    }
+    return planned;
+}
+
+BubbleRegionC computeLocalBubbleBounds(
+    float pointX,
+    float pointY,
+    int32_t width,
+    int32_t height,
+    int32_t minRadius,
+    int32_t maxRadius,
+    float ratio) {
+    BubbleRegionC out = {0, 0, 0, 0};
+    if (width <= 0 || height <= 0) return out;
+
+    const int32_t safeMinR = minRadius > 0 ? minRadius : 256;
+    const int32_t safeMaxR = maxRadius >= safeMinR ? maxRadius : safeMinR;
+    const double safeRatio = (isfinite(ratio) && ratio > 0.0f) ? static_cast<double>(ratio) : 0.45;
+    const int32_t minDim = minI32(width, height);
+    const int32_t radius = maxI32(
+        safeMinR, minI32(safeMaxR, roundToI32(safeRatio * static_cast<double>(minDim))));
+    const int32_t sw = minI32(width, radius * 2);
+    const int32_t sh = minI32(height, radius * 2);
+    const double px = isfinite(pointX) ? static_cast<double>(pointX) : static_cast<double>(width) * 0.5;
+    const double py = isfinite(pointY) ? static_cast<double>(pointY) : static_cast<double>(height) * 0.5;
+    const int32_t sx = clampI32(
+        static_cast<int32_t>(floor(px - static_cast<double>(sw) * 0.5)), 0, maxI32(0, width - sw));
+    const int32_t sy = clampI32(
+        static_cast<int32_t>(floor(py - static_cast<double>(sh) * 0.5)), 0, maxI32(0, height - sh));
+
+    out.sx = sx;
+    out.sy = sy;
+    out.sw = sw;
+    out.sh = sh;
+    return out;
+}
+
+int32_t dedupeBubblesC(BubbleCandidateC* bubbles, int32_t count) {
+    if (bubbles == nullptr || count <= 1) return count > 0 ? count : 0;
+
+    stableSort(bubbles, static_cast<size_t>(count), [](const BubbleCandidateC& a, const BubbleCandidateC& b) {
+        return a.score > b.score;
+    });
+
+    int32_t kept = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const BubbleCandidateC& cand = bubbles[i];
+        bool duplicate = false;
+        const float candCx = cand.x + cand.w * 0.5f;
+        const float candCy = cand.y + cand.h * 0.5f;
+
+        for (int32_t j = 0; j < kept; ++j) {
+            const BubbleCandidateC& existing = bubbles[j];
+            const float overlap = rectIou(existing, cand);
+            if (overlap > 0.5f) {
+                duplicate = true;
+                break;
+            }
+            if (overlap > 0.3f) {
+                const float exCx = existing.x + existing.w * 0.5f;
+                const float exCy = existing.y + existing.h * 0.5f;
+                const float dist = hypotf(exCx - candCx, exCy - candCy);
+                if (dist < minF(existing.w, existing.h) * 0.5f) {
+                    duplicate = true;
+                    break;
+                }
+            }
+        }
+        if (!duplicate) {
+            bubbles[kept++] = cand;
+        }
+    }
+    return kept;
+}
+
+void sortBubblesC(BubbleCandidateC* bubbles, int32_t count, uint8_t readingDirection) {
+    if (bubbles == nullptr || count < 2) return;
+    const size_t n = static_cast<size_t>(count);
+
+    if (readingDirection == BUBBLE_DIR_VERTICAL) {
+        stableSort(bubbles, n, [](const BubbleCandidateC& a, const BubbleCandidateC& b) {
+            const float acy = a.y + a.h * 0.5f;
+            const float bcy = b.y + b.h * 0.5f;
+            const float dy = acy - bcy;
+            if (fabsf(dy) > 1.0f) return dy < 0.0f;
+            const float acx = a.x + a.w * 0.5f;
+            const float bcx = b.x + b.w * 0.5f;
+            const float dx = acx - bcx;
+            if (fabsf(dx) > 1.0f) return dx < 0.0f;
+            return a.y < b.y;
+        });
+        return;
+    }
+
+    // Compute horizontal row band tolerance: max(12, 0.6 * median(h)).
+    double tolerance = 12.0;
+    OwnedBuf<double> heights;
+    if (heights.allocate(n)) {
+        for (size_t i = 0; i < n; ++i) {
+            heights[i] = static_cast<double>(bubbles[i].h);
+        }
+        tolerance = maxD(12.0, 0.6 * medianInPlace(heights.data(), n));
+    }
+
+    // Sort initially by vertical center ascending.
+    stableSort(bubbles, n, [](const BubbleCandidateC& a, const BubbleCandidateC& b) {
+        return (a.y + a.h * 0.5f) < (b.y + b.h * 0.5f);
+    });
+
+    const bool isRtl = (readingDirection != BUBBLE_DIR_LTR);
+    auto sortRowBand = [isRtl](BubbleCandidateC* bandStart, size_t bandLen) {
+        if (bandLen < 2) return;
+        stableSort(bandStart, bandLen, [isRtl](const BubbleCandidateC& a, const BubbleCandidateC& b) {
+            const float ax = a.x + a.w * 0.5f;
+            const float bx = b.x + b.w * 0.5f;
+            const float delta = bx - ax;
+            if (fabsf(delta) > 1.0f) {
+                return isRtl ? (delta < 0.0f) : (delta > 0.0f);
+            }
+            return a.y < b.y;
+        });
+    };
+
+    size_t bandStart = 0;
+    double bandCenterSum = static_cast<double>(bubbles[0].y) + static_cast<double>(bubbles[0].h) * 0.5;
+    size_t bandLen = 1;
+
+    for (size_t i = 1; i < n; ++i) {
+        const double center = static_cast<double>(bubbles[i].y) + static_cast<double>(bubbles[i].h) * 0.5;
+        const double currentCenter = bandCenterSum / static_cast<double>(bandLen);
+        if (fabs(center - currentCenter) <= tolerance) {
+            bandCenterSum += center;
+            bandLen += 1;
+        } else {
+            sortRowBand(bubbles + bandStart, bandLen);
+            bandStart = i;
+            bandCenterSum = center;
+            bandLen = 1;
+        }
+    }
+    sortRowBand(bubbles + bandStart, bandLen);
+}
+
+BubbleStatusC detectBubblesRgba(
+    const uint8_t* rgba,
+    int32_t srcWidth,
+    int32_t srcHeight,
+    int32_t srcStrideBytes,
+    float logicalWidth,
+    float logicalHeight,
+    const BubbleDetectConfigC* config,
+    BubbleCandidateC* outCandidates,
+    int32_t outCapacity,
+    int32_t* outCount,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    if (outCount != nullptr) *outCount = 0;
+    if (!validateRgbaInput(rgba, srcWidth, srcHeight, srcStrideBytes) ||
+        outCount == nullptr || outCapacity < 0 ||
+        (outCapacity > 0 && outCandidates == nullptr)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    const BubbleDetectConfigC cfg = config != nullptr ? *config : bubbleDetectConfigDefault();
+    if (cfg.roiW < 0 || cfg.roiH < 0) return BUBBLE_STATUS_INVALID_ARG;
+    if (isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+
+    const float logW = (isfinite(logicalWidth) && logicalWidth > 0.0f)
+                           ? logicalWidth
+                           : static_cast<float>(srcWidth);
+    const float logH = (isfinite(logicalHeight) && logicalHeight > 0.0f)
+                           ? logicalHeight
+                           : static_cast<float>(srcHeight);
+    const float logScaleX = logW / static_cast<float>(srcWidth);
+    const float logScaleY = logH / static_cast<float>(srcHeight);
+
+    int32_t roiX = 0;
+    int32_t roiY = 0;
+    int32_t roiW = srcWidth;
+    int32_t roiH = srcHeight;
+    if (cfg.roiW > 0 && cfg.roiH > 0) {
+        const int32_t x0 = clampI32(cfg.roiX, 0, srcWidth);
+        const int32_t y0 = clampI32(cfg.roiY, 0, srcHeight);
+        const int32_t x1 = clampI32(cfg.roiX + cfg.roiW, 0, srcWidth);
+        const int32_t y1 = clampI32(cfg.roiY + cfg.roiH, 0, srcHeight);
+        roiX = x0;
+        roiY = y0;
+        roiW = x1 - x0;
+        roiH = y1 - y0;
+        if (roiW <= 0 || roiH <= 0) {
+            *outCount = 0;
+            return BUBBLE_STATUS_OK;
+        }
+    }
+
+    const int32_t maxCand = cfg.maxCandidates > 0 ? cfg.maxCandidates : 200;
+    const size_t stride = static_cast<size_t>(srcStrideBytes);
+
+    BubbleBandC bands[BUBBLE_MAX_BANDS];
+    int32_t bandCount = 1;
+    if (cfg.enableBanding != 0u &&
+        static_cast<double>(roiH) / static_cast<double>(roiW) > 2.2) {
+        bandCount = planBubbleBands(roiW, roiH, bands, BUBBLE_MAX_BANDS);
+        if (bandCount <= 0) {
+            *outCount = 0;
+            return BUBBLE_STATUS_OK;
+        }
+        for (int32_t b = 0; b < bandCount; ++b) {
+            bands[b].sx += roiX;
+            bands[b].sy += roiY;
+        }
+    } else {
+        bands[0].index = 0;
+        bands[0].sx = roiX;
+        bands[0].sy = roiY;
+        bands[0].sw = roiW;
+        bands[0].sh = roiH;
+    }
+
+    PodList<BubbleCandidateC> merged;
+    PodList<BubbleCandidateC> bandBubbles;
+
+    for (int32_t b = 0; b < bandCount; ++b) {
+        if (isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+        int32_t workW = 0;
+        int32_t workH = 0;
+        BubbleStatusC st = detectRegionCore(
+            rgba, stride,
+            bands[b].sx, bands[b].sy, bands[b].sw, bands[b].sh,
+            cfg.maxWorkingSide, cfg.scoreThreshold,
+            cfg.allowSilent != 0u, cfg.invertLuma != 0u,
+            cfg.readingDirection, maxCand,
+            bandBubbles, nullptr, workW, workH,
+            cancelFn, cancelCtx);
+        if (st != BUBBLE_STATUS_OK) return st;
+
+        const float scaleX = static_cast<float>(bands[b].sw) / static_cast<float>(maxI32(1, workW));
+        const float scaleY = static_cast<float>(bands[b].sh) / static_cast<float>(maxI32(1, workH));
+
+        for (size_t i = 0; i < bandBubbles.size(); ++i) {
+            BubbleCandidateC mapped = bandBubbles[i];
+            mapped.x = (static_cast<float>(bands[b].sx) + mapped.x * scaleX) * logScaleX;
+            mapped.y = (static_cast<float>(bands[b].sy) + mapped.y * scaleY) * logScaleY;
+            mapped.w = mapped.w * scaleX * logScaleX;
+            mapped.h = mapped.h * scaleY * logScaleY;
+            if (clampCandidateToLogical(mapped, logW, logH)) {
+                if (!merged.push(mapped)) return BUBBLE_STATUS_OOM;
+            }
+        }
+    }
+
+    int32_t finalCount = static_cast<int32_t>(merged.size());
+    if (bandCount > 1 && finalCount > 1) {
+        finalCount = dedupeBubblesC(merged.data(), finalCount);
+        sortBubblesC(merged.data(), finalCount, cfg.readingDirection);
+    }
+    if (finalCount > maxCand) finalCount = maxCand;
+
+    const int32_t toWrite = minI32(finalCount, outCapacity);
+    for (int32_t i = 0; i < toWrite; ++i) {
+        outCandidates[i] = merged[static_cast<size_t>(i)];
+    }
+    *outCount = toWrite;
+    return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC detectLocalBubbleRgba(
+    const uint8_t* rgba,
+    int32_t srcWidth,
+    int32_t srcHeight,
+    int32_t srcStrideBytes,
+    float logicalWidth,
+    float logicalHeight,
+    float logicalTapX,
+    float logicalTapY,
+    const BubbleLocalConfigC* config,
+    BubbleCandidateC* outCandidate,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    if (!validateRgbaInput(rgba, srcWidth, srcHeight, srcStrideBytes) ||
+        outCandidate == nullptr || !isfinite(logicalTapX) || !isfinite(logicalTapY)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
+
+    const BubbleLocalConfigC cfg = config != nullptr ? *config : bubbleLocalConfigDefault();
+    const float logW = (isfinite(logicalWidth) && logicalWidth > 0.0f)
+                           ? logicalWidth
+                           : static_cast<float>(srcWidth);
+    const float logH = (isfinite(logicalHeight) && logicalHeight > 0.0f)
+                           ? logicalHeight
+                           : static_cast<float>(srcHeight);
+    const float logScaleX = logW / static_cast<float>(srcWidth);
+    const float logScaleY = logH / static_cast<float>(srcHeight);
+
+    const float srcTapX = clampF(logicalTapX / logScaleX, 0.0f, static_cast<float>(srcWidth));
+    const float srcTapY = clampF(logicalTapY / logScaleY, 0.0f, static_cast<float>(srcHeight));
+
+    const BubbleRegionC region = computeLocalBubbleBounds(
+        srcTapX, srcTapY, srcWidth, srcHeight, cfg.minRadius, cfg.maxRadius, cfg.radiusRatio);
+    if (region.sw <= 0 || region.sh <= 0) {
+        return BUBBLE_STATUS_NOT_FOUND;
+    }
+
+    const float localThreshold = (cfg.scoreThreshold > 0.0f) ? cfg.scoreThreshold : 0.28f;
+
+    PodList<BubbleCandidateC> workBubbles;
+    PodList<StrokeBox> workStrokes;
+    int32_t workW = 0;
+    int32_t workH = 0;
+    BubbleStatusC st = detectRegionCore(
+        rgba, static_cast<size_t>(srcStrideBytes),
+        region.sx, region.sy, region.sw, region.sh,
+        cfg.maxWorkingSide, localThreshold,
+        cfg.allowSilent != 0u, cfg.invertLuma != 0u,
+        cfg.readingDirection, 64,
+        workBubbles, &workStrokes, workW, workH,
+        cancelFn, cancelCtx);
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    const float workScaleX = static_cast<float>(workW) / static_cast<float>(maxI32(1, region.sw));
+    const float workScaleY = static_cast<float>(workH) / static_cast<float>(maxI32(1, region.sh));
+    const float invWorkScaleX = static_cast<float>(region.sw) / static_cast<float>(maxI32(1, workW));
+    const float invWorkScaleY = static_cast<float>(region.sh) / static_cast<float>(maxI32(1, workH));
+    const float minWorkScale = minF(workScaleX, workScaleY);
+    const float pointX = (srcTapX - static_cast<float>(region.sx)) * workScaleX;
+    const float pointY = (srcTapY - static_cast<float>(region.sy)) * workScaleY;
+
+    // Tier 1: Direct bubble hit (inside or within tolerance in working pixels).
+    const float centerTol = maxF(16.0f, 48.0f * minWorkScale);
+    const float borderTol = maxF(8.0f, 24.0f * minWorkScale);
+    int32_t bestIdx = -1;
+    float bestDist = 1e30f;
+
+    for (size_t i = 0; i < workBubbles.size(); ++i) {
+        const BubbleCandidateC& b = workBubbles[i];
+        const bool inside =
+            pointX >= b.x && pointX <= b.x + b.w && pointY >= b.y && pointY <= b.y + b.h;
+        if (inside) {
+            bestIdx = static_cast<int32_t>(i);
+            bestDist = 0.0f;
+            break;
+        }
+        const float cx = b.x + b.w * 0.5f;
+        const float cy = b.y + b.h * 0.5f;
+        const float centerDist = hypotf(pointX - cx, pointY - cy);
+        const float dx = maxF(b.x - pointX, maxF(0.0f, pointX - (b.x + b.w)));
+        const float dy = maxF(b.y - pointY, maxF(0.0f, pointY - (b.y + b.h)));
+        const float borderDist = hypotf(dx, dy);
+        if ((centerDist < centerTol || borderDist <= borderTol) && centerDist < bestDist) {
+            bestIdx = static_cast<int32_t>(i);
+            bestDist = centerDist;
+        }
+    }
+
+    BubbleCandidateC chosen;
+    bool found = false;
+
+    if (bestIdx >= 0) {
+        chosen = workBubbles[static_cast<size_t>(bestIdx)];
+        chosen.kind = BUBBLE_KIND_LOCAL;
+        found = true;
+    }
+
+    // Tier 2: Floating text stroke cluster around tap point (reusing strokes from Tier 1).
+    if (!found) {
+        const int32_t minDim = minI32(workW, workH);
+        const double maxStrokeW = maxD(8.0, 0.22 * static_cast<double>(minDim));
+        const double maxStrokeH = maxD(4.0, 0.08 * static_cast<double>(minDim));
+        const float clusterRadius = maxF(60.0f, 180.0f * minWorkScale);
+
+        int32_t left = workW;
+        int32_t top = workH;
+        int32_t right = 0;
+        int32_t bottom = 0;
+        int32_t matchedStrokes = 0;
+
+        for (size_t i = 0; i < workStrokes.size(); ++i) {
+            const StrokeBox& s = workStrokes[i];
+            if (!isTextSizedStroke(s, minDim, maxStrokeW, maxStrokeH)) continue;
+            const float cx = static_cast<float>(s.x) + static_cast<float>(s.w) * 0.5f;
+            const float cy = static_cast<float>(s.y) + static_cast<float>(s.h) * 0.5f;
+            if (hypotf(cx - pointX, cy - pointY) <= clusterRadius) {
+                if (s.x < left) left = s.x;
+                if (s.y < top) top = s.y;
+                if (s.x + s.w > right) right = s.x + s.w;
+                if (s.y + s.h > bottom) bottom = s.y + s.h;
+                matchedStrokes += 1;
+            }
+        }
+
+        if (matchedStrokes > 0) {
+            const int32_t span = maxI32(right - left, bottom - top);
+            const int32_t pad = maxI32(8, roundToI32(0.18 * static_cast<double>(span)));
+            const float rx = clampF(static_cast<float>(left - pad), 0.0f, static_cast<float>(workW));
+            const float ry = clampF(static_cast<float>(top - pad), 0.0f, static_cast<float>(workH));
+            const float maxW = maxF(1.0f, static_cast<float>(workW) - rx);
+            const float maxH = maxF(1.0f, static_cast<float>(workH) - ry);
+            const float rw = clampF(static_cast<float>(right + pad) - rx, minF(24.0f, maxW), maxW);
+            const float rh = clampF(static_cast<float>(bottom + pad) - ry, minF(24.0f, maxH), maxH);
+            chosen.x = rx;
+            chosen.y = ry;
+            chosen.w = rw;
+            chosen.h = rh;
+            chosen.score = 0.34f;
+            chosen.kind = BUBBLE_KIND_LOCAL;
+            found = true;
+        }
+    }
+
+    // Tier 3: Optional fallback local box centered around tap point.
+    if (!found) {
+        if (cfg.allowFallback == 0u) {
+            return BUBBLE_STATUS_NOT_FOUND;
+        }
+        const float size = clampF(0.35f * static_cast<float>(minI32(workW, workH)), 120.0f, 640.0f);
+        const float w = minF(static_cast<float>(workW), size * 1.2f);
+        const float h = minF(static_cast<float>(workH), size);
+        chosen.x = clampF(pointX - w * 0.5f, 0.0f, maxF(0.0f, static_cast<float>(workW) - w));
+        chosen.y = clampF(pointY - h * 0.5f, 0.0f, maxF(0.0f, static_cast<float>(workH) - h));
+        chosen.w = w;
+        chosen.h = h;
+        chosen.score = 0.20f;
+        chosen.kind = BUBBLE_KIND_LOCAL;
+    }
+
+    chosen.x = (static_cast<float>(region.sx) + chosen.x * invWorkScaleX) * logScaleX;
+    chosen.y = (static_cast<float>(region.sy) + chosen.y * invWorkScaleY) * logScaleY;
+    chosen.w = chosen.w * invWorkScaleX * logScaleX;
+    chosen.h = chosen.h * invWorkScaleY * logScaleY;
+    if (!clampCandidateToLogical(chosen, logW, logH)) {
+        return BUBBLE_STATUS_NOT_FOUND;
+    }
+
+    *outCandidate = chosen;
+    return BUBBLE_STATUS_OK;
+}
+
+}  // extern "C"
