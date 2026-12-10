@@ -27,6 +27,12 @@ internal data class ReaderConfigSnapshot(
     val seriesMode: ReadingMode? = null,
     val globalMode: ReadingMode = ReadingMode.DEFAULT,
     val downsampleFilter: DownsampleFilter = DownsampleFilter.MITCHELL,
+    val mangaFilter: ReaderMangaFilter = ReaderMangaFilter(
+        antiMoire = migrateLegacyDownsampleFilter(DownsampleFilter.MITCHELL),
+    ),
+    val hasSeriesMangaFilter: Boolean = false,
+    val webSeriesMangaFilter: ReaderMangaFilter? = null,
+    val bubbleConfig: ReaderBubbleConfig = ReaderBubbleConfig.DEFAULT,
     val orientation: ReaderOrientation = ReaderOrientation.DEFAULT,
     val scaleType: ScaleType = ScaleType.FIT_SCREEN,
     val zoomStart: ZoomStart = ZoomStart.AUTOMATIC,
@@ -97,11 +103,13 @@ internal class NativeReaderSettings(
 ) {
     private val globalKey = ReaderApi.globalKey(einkMode)
     private val seriesKey = ReaderApi.seriesKey(seriesId, einkMode)
+    private val webSeriesKey = "$WEB_SERIES_PREFIX$seriesId"
     private val defaults = if (einkMode) einkDefaults else standardDefaults
     private var warnedUnsupported = false
     private val account = api.session.key to requireNotNull(api.userId)
     private var global = JSONObject()
     private var series = JSONObject()
+    private var webSeriesMangaFilter: ReaderMangaFilter? = null
 
     suspend fun load() = ReaderWrites.settings.withLock {
         val all = try {
@@ -111,11 +119,13 @@ internal class NativeReaderSettings(
         }
         global = unpack(all, globalKey)
         series = unpack(all, seriesKey)
+        webSeriesMangaFilter = if (einkMode) null else extractWebSeriesMangaFilter(all, webSeriesKey)
     }
 
     suspend fun loadFrom(all: JSONObject) = ReaderWrites.settings.withLock {
         global = unpack(all, globalKey)
         series = unpack(all, seriesKey)
+        webSeriesMangaFilter = if (einkMode) null else extractWebSeriesMangaFilter(all, webSeriesKey)
     }
 
     private fun unpack(all: JSONObject, key: String): JSONObject {
@@ -142,11 +152,21 @@ internal class NativeReaderSettings(
 
         val globalMode = ReadingMode.fromStored(stored(global, "mode") as? String)
         val seriesMode = (stored(series, "mode") as? String)?.let(ReadingMode::fromStored)
+        val seriesMangaFilter = resolveMangaFilterFrom(series)
+        val globalMangaFilter = resolveMangaFilterFrom(global) ?: defaults.mangaFilter
+        val effectiveMangaFilter = if (perSeriesView) seriesMangaFilter ?: globalMangaFilter else globalMangaFilter
+        val seriesBubbleConfig = resolveBubbleConfigFrom(series)
+        val globalBubbleConfig = resolveBubbleConfigFrom(global) ?: defaults.bubbleConfig
+        val effectiveBubbleConfig = if (perSeriesView) seriesBubbleConfig ?: globalBubbleConfig else globalBubbleConfig
         return ReaderConfigSnapshot(
             mode = if (perSeriesView) seriesMode ?: ReadingMode.DEFAULT else globalMode,
             seriesMode = seriesMode,
             globalMode = globalMode,
             downsampleFilter = choice(string("downsampleFilter"), defaults.downsampleFilter),
+            mangaFilter = effectiveMangaFilter,
+            hasSeriesMangaFilter = seriesMangaFilter != null,
+            webSeriesMangaFilter = if (einkMode) null else webSeriesMangaFilter,
+            bubbleConfig = effectiveBubbleConfig,
             orientation = choice(string("orientation"), defaults.orientation),
             scaleType = choice(string("scaleType"), defaults.scaleType),
             zoomStart = choice(string("zoomStart"), defaults.zoomStart),
@@ -250,6 +270,48 @@ internal class NativeReaderSettings(
         write(series.keys().asSequence().associateWith { JSONObject.NULL }, true, onError)
     }
 
+    fun updateSeriesMangaFilter(filter: ReaderMangaFilter, onError: (Boolean) -> Unit = {}) {
+        write(mapOf(FIELD_MANGA_FILTER to filter.sanitize().toJson()), perSeries = true, onError = onError)
+    }
+
+    fun saveGlobalMangaFilter(filter: ReaderMangaFilter, onError: (Boolean) -> Unit = {}) {
+        write(mapOf(FIELD_MANGA_FILTER to filter.sanitize().toJson()), perSeries = false, onError = onError)
+    }
+
+    fun clearSeriesMangaFilter(onError: (Boolean) -> Unit = {}) {
+        write(
+            linkedMapOf<String, Any>(
+                FIELD_MANGA_FILTER to JSONObject.NULL,
+                FIELD_DOWNSAMPLE_FILTER to JSONObject.NULL,
+            ),
+            perSeries = true,
+            onError = onError,
+        )
+    }
+
+    /**
+     * Copies the web reader's per-series manga filter into this Android series override.
+     * Strictly disabled in e-ink mode and never mutates web reader or global settings.
+     */
+    fun importWebSeriesMangaFilter(onError: (Boolean) -> Unit = {}): ReaderMangaFilter? {
+        if (einkMode) return null
+        val imported = webSeriesMangaFilter?.sanitize() ?: return null
+        updateSeriesMangaFilter(imported, onError)
+        return imported
+    }
+
+    fun updateSeriesBubbleConfig(config: ReaderBubbleConfig, onError: (Boolean) -> Unit = {}) {
+        write(mapOf(FIELD_BUBBLE_CONFIG to config.sanitize().toJson()), perSeries = true, onError = onError)
+    }
+
+    fun updateGlobalBubbleConfig(config: ReaderBubbleConfig, onError: (Boolean) -> Unit = {}) {
+        write(mapOf(FIELD_BUBBLE_CONFIG to config.sanitize().toJson()), perSeries = false, onError = onError)
+    }
+
+    fun clearSeriesBubbleConfig(onError: (Boolean) -> Unit = {}) {
+        write(mapOf(FIELD_BUBBLE_CONFIG to JSONObject.NULL), perSeries = true, onError = onError)
+    }
+
     fun hasOverride(field: String): Boolean = field !in globalOnlyFields && seriesOverride(field) != null
 
     private fun seriesOverride(field: String): Any? =
@@ -326,6 +388,11 @@ internal class NativeReaderSettings(
     }
 
     companion object {
+        private const val WEB_SERIES_PREFIX = "webui.reader.series."
+        private const val FIELD_MANGA_FILTER = "mangaFilter"
+        private const val FIELD_DOWNSAMPLE_FILTER = "downsampleFilter"
+        private const val FIELD_BUBBLE_CONFIG = "bubbleConfig"
+
         private val globalOnlyFields = setOf("useWebReader", "waterRippleMode")
 
         private class Edit(val value: Any)
@@ -337,6 +404,9 @@ internal class NativeReaderSettings(
         private val einkDefaults = ReaderConfigSnapshot(
             background = ReaderBackground.WHITE,
             downsampleFilter = DownsampleFilter.OFF,
+            mangaFilter = ReaderMangaFilter(
+                antiMoire = migrateLegacyDownsampleFilter(DownsampleFilter.OFF),
+            ),
             pageTransitions = false,
             flashEveryPages = EinkDefaultFlashInterval,
         )
@@ -358,7 +428,41 @@ internal class NativeReaderSettings(
             "customBrightnessValue" to "brightness",
             "grayscale" to "filter",
             "invertedColors" to "filter",
+            FIELD_MANGA_FILTER to FIELD_DOWNSAMPLE_FILTER,
         ) + webtoonLegacyFields
+
+        private fun resolveMangaFilterFrom(settings: JSONObject): ReaderMangaFilter? {
+            explicitValue(settings, FIELD_MANGA_FILTER)?.let { raw ->
+                ReaderMangaFilter.fromJsonOrNull(raw)?.let { return it }
+            }
+            (explicitValue(settings, FIELD_DOWNSAMPLE_FILTER) as? String)?.let { raw ->
+                DownsampleFilter.entries.find { it.name == raw }?.let { legacy ->
+                    return ReaderMangaFilter(antiMoire = migrateLegacyDownsampleFilter(legacy))
+                }
+            }
+            return null
+        }
+
+        private fun resolveBubbleConfigFrom(settings: JSONObject): ReaderBubbleConfig? =
+            explicitValue(settings, FIELD_BUBBLE_CONFIG)?.let(ReaderBubbleConfig::fromJsonOrNull)
+
+        private fun extractWebSeriesMangaFilter(all: JSONObject, key: String): ReaderMangaFilter? {
+            val container = parseFilterJsonObject(all.optJSONObject(key)?.opt("value")) ?: return null
+            parseFilterJsonObject(container.opt(FIELD_MANGA_FILTER))?.let {
+                return ReaderMangaFilter.fromJson(it)
+            }
+            parseFilterJsonObject(container.opt("customFilter"))?.let { custom ->
+                parseFilterJsonObject(custom.opt(FIELD_MANGA_FILTER))?.let {
+                    return ReaderMangaFilter.fromJson(it)
+                }
+            }
+            parseFilterJsonObject(container.opt("webUI_customFilter"))?.let { custom ->
+                parseFilterJsonObject(custom.opt(FIELD_MANGA_FILTER))?.let {
+                    return ReaderMangaFilter.fromJson(it)
+                }
+            }
+            return null
+        }
 
         private fun explicitValue(settings: JSONObject, field: String): Any? =
             settings.opt(field).takeUnless { settings.isNull(field) }

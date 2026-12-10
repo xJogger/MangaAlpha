@@ -2,8 +2,13 @@ LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := mangaresample
-LOCAL_SRC_FILES := manga_resample_jni.cpp
-LOCAL_CPPFLAGS := -O3 -fvisibility=hidden
+LOCAL_SRC_FILES := \
+	manga_resample_jni.cpp \
+	spatial_filter_core.cpp \
+	color_lut_core.cpp \
+	bubble_detector_core.cpp \
+	$(notdir $(wildcard $(LOCAL_PATH)/bubble_detector_jni.cpp))
+LOCAL_CPPFLAGS := -std=c++17 -O3 -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
 LOCAL_LDLIBS := -ljnigraphics -lm
-LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
+LOCAL_LDFLAGS += -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
 include $(BUILD_SHARED_LIBRARY)

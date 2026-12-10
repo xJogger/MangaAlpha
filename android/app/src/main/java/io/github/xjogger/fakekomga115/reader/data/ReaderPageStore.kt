@@ -112,6 +112,29 @@ internal class ReaderPageStore(
 
     suspend fun open(book: ReaderBook, page: ReaderPage): InputStream = openFile(book, page)
 
+    /**
+     * Pure local-cache read-only lookup for already-committed disk files.
+     * Immediately returns `null` on cache miss, closed store, or inactive session without
+     * ever invoking [fetchPage] or creating/awaiting [inFlight] downloads.
+     */
+    suspend fun openCachedOnly(
+        book: ReaderBook,
+        page: ReaderPage,
+        fallbackToRegular: Boolean = false,
+    ): InputStream? = withContext(Dispatchers.IO) {
+        synchronized(files) {
+            if (closed || !sessionCurrent()) return@synchronized null
+            val currentLowBw = lowBandwidth
+            val primaryKey = PageCacheKey(book.id, page.number, lowBw = currentLowBw)
+            cachedStreamLocked(primaryKey)?.let { return@synchronized it }
+            if (fallbackToRegular && currentLowBw) {
+                val regularKey = PageCacheKey(book.id, page.number, lowBw = false)
+                cachedStreamLocked(regularKey)?.let { return@synchronized it }
+            }
+            null
+        }
+    }
+
     suspend fun prefetch(book: ReaderBook, page: ReaderPage) {
         openFile(book, page, background = true).close()
     }

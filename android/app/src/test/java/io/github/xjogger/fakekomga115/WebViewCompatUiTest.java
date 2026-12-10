@@ -3,6 +3,7 @@ package io.github.xjogger.fakekomga115;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.os.Bundle;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
@@ -381,6 +382,76 @@ public class WebViewCompatUiTest {
             shadowOf(Looper.getMainLooper()).idle();
             assertNull("Bypassing SyntaxError overlay must persist across regular full-page navigations",
                     findVisibleButton(activity.findViewById(android.R.id.content), "切换电纸书极简书架（兼容旧机型）"));
+        }
+    }
+
+    @Test
+    public void legacyWebViewBypassPersistsAcrossActivitySaveAndRestore() {
+        configureWebView("com.google.android.webview", "74.0.3729.185",
+                "Mozilla/5.0 (Linux; Android 9; wv) AppleWebKit/537.36 Chrome/74.0.3729.185 Mobile Safari/537.36");
+        remoteStandardPreferences();
+
+        // 1. Without clicking bypass, saving & restoring state still shows the legacy guidance overlay.
+        Bundle notBypassedState = new Bundle();
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(findVisibleButton(activity.findViewById(android.R.id.content), "仍尝试继续打开"));
+            controller.saveInstanceState(notBypassedState);
+        }
+        assertFalse(notBypassedState.getBoolean("legacy_webview_bypassed", true));
+
+        try (ActivityController<MainActivity> recreated =
+                     Robolectric.buildActivity(MainActivity.class).setup(notBypassedState)) {
+            MainActivity activity = recreated.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull("Unbypassed recreate must still show legacy WebView guidance",
+                    findVisibleButton(activity.findViewById(android.R.id.content), "仍尝试继续打开"));
+        }
+
+        // 2. After clicking "仍尝试继续打开", saving & restoring Bundle must NOT re-show the guidance overlay.
+        Bundle bypassedState = new Bundle();
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity activity = controller.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            Button continueBtn = findVisibleButton(activity.findViewById(android.R.id.content), "仍尝试继续打开");
+            assertNotNull(continueBtn);
+            continueBtn.performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(SERVER + "/?standard=1", shadowOf(shelf(activity)).getLastLoadedUrl());
+
+            controller.saveInstanceState(bypassedState);
+        }
+        assertTrue(bypassedState.getBoolean("legacy_webview_bypassed", false));
+
+        try (ActivityController<MainActivity> recreated =
+                     Robolectric.buildActivity(MainActivity.class).setup(bypassedState)) {
+            MainActivity activity = recreated.get();
+            shadowOf(Looper.getMainLooper()).idle();
+            View content = activity.findViewById(android.R.id.content);
+            assertNull("Restored bypass must not re-show legacy Chromium guidance",
+                    findVisibleTextContaining(content, "Chromium v74"));
+            assertNull("Restored bypass must not show continue-legacy button again",
+                    findVisibleButton(content, "仍尝试继续打开"));
+            assertNull("Restored bypass must not show switch-eink button again",
+                    findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
+
+            WebView view = shelf(activity);
+            String pageUrl = SERVER + "/?standard=1";
+            assertEquals(pageUrl, shadowOf(view).getLastLoadedUrl());
+
+            // Subsequent SyntaxError on restored activity also stays suppressed.
+            view.getWebViewClient().onPageStarted(view, pageUrl, null);
+            view.getWebChromeClient().onConsoleMessage(new ConsoleMessage(
+                    "Uncaught SyntaxError: Unexpected token '?'",
+                    SERVER + "/ui/app.js?v=deadbeef",
+                    1,
+                    ConsoleMessage.MessageLevel.ERROR));
+            view.getWebViewClient().onPageCommitVisible(view, pageUrl);
+            view.getWebViewClient().onPageFinished(view, pageUrl);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNull("Restored bypass must keep SyntaxError guidance suppressed",
+                    findVisibleButton(content, "切换电纸书极简书架（兼容旧机型）"));
         }
     }
 

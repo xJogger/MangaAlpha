@@ -76,6 +76,7 @@ import mobile.Instance;
 
 public final class MainActivity extends Activity {
     public static final String ACTION_OPEN_SETTINGS = "io.github.xjogger.mangaalpha.OPEN_SETTINGS";
+    private static final String STATE_LEGACY_WEBVIEW_BYPASSED = "legacy_webview_bypassed";
     private static final int FOLDER = 11;
     private static final long PREFERENCE_FRESHNESS_MS = 15_000L;
     private static final int COLOR_LIGHT_BG = 0xFFF4F6FA;
@@ -167,6 +168,9 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (state != null) {
+            legacyWebViewBypassed = state.getBoolean(STATE_LEGACY_WEBVIEW_BYPASSED, false);
+        }
         ReaderLaunchInterceptor.register((host, requestCode, request) -> NativeReaderActivity.launch(
                 host, requestCode, request.origin, request.local, request.sessionKey,
                 request.seriesId, request.bookId, request.page, request.incognito, request.einkMode));
@@ -218,6 +222,11 @@ public final class MainActivity extends Activity {
         registerNetworkRecoveryCallback();
         applyMode();
         handleSettingsShortcut(getIntent());
+    }
+
+    @Override protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_LEGACY_WEBVIEW_BYPASSED, legacyWebViewBypassed);
     }
 
     @Override protected void onNewIntent(Intent intent) {

@@ -17,6 +17,8 @@ import okio.Buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -24,8 +26,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -33,6 +37,7 @@ class NativeReaderSettingsTest {
     private lateinit var api: ReaderApi
     private val settings = JSONObject()
     private val patches = mutableListOf<JSONObject>()
+    private val listRequests = AtomicInteger(0)
     @Volatile private var rejectEink = false
 
     @Before
@@ -221,8 +226,382 @@ class NativeReaderSettingsTest {
         assertEquals(TapAction.PREVIOUS, TapLayout.KINDLISH.action(.2f, .15f, TapInvert.BOTH, rtl = true))
     }
 
-    private fun load(einkMode: Boolean, waterRippleSupported: Boolean = false) =
-        NativeReaderSettings(api, "series", einkMode, waterRippleSupported).also { runBlocking { it.load() } }
+    @Test
+    fun legacyDownsampleFilterMigratesLosslesslyAndRespectsEinkDefault() {
+        // Direct migration mapping check for every legacy DownsampleFilter value.
+        val off = migrateLegacyDownsampleFilter(DownsampleFilter.OFF)
+        assertFalse(off.enabled)
+
+        val mitchell = migrateLegacyDownsampleFilter(DownsampleFilter.MITCHELL)
+        assertTrue(mitchell.enabled)
+        assertEquals(ResizeInterpolationMode.MITCHELL, mitchell.interpolation)
+        assertEquals(2, mitchell.interpolation.nativeCode)
+        assertEquals(0, mitchell.descreen)
+        assertFalse(mitchell.dotKeep)
+        assertFalse(mitchell.sharpenEnabled)
+
+        val area = migrateLegacyDownsampleFilter(DownsampleFilter.AREA)
+        assertTrue(area.enabled)
+        assertEquals(ResizeInterpolationMode.AREA, area.interpolation)
+        assertEquals(5, area.interpolation.nativeCode)
+        assertEquals(0, area.descreen)
+        assertFalse(area.sharpenEnabled)
+
+        val catmull = migrateLegacyDownsampleFilter(DownsampleFilter.CATMULL_ROM)
+        assertTrue(catmull.enabled)
+        assertEquals(ResizeInterpolationMode.BICUBIC, catmull.interpolation)
+        assertEquals(3, catmull.interpolation.nativeCode)
+        assertEquals(0, catmull.descreen)
+        assertFalse(catmull.sharpenEnabled)
+
+        val lanczos = migrateLegacyDownsampleFilter(DownsampleFilter.LANCZOS3)
+        assertTrue(lanczos.enabled)
+        assertEquals(ResizeInterpolationMode.LANCZOS3, lanczos.interpolation)
+        assertEquals(0, lanczos.interpolation.nativeCode)
+        assertEquals(0, lanczos.descreen)
+        assertFalse(lanczos.sharpenEnabled)
+
+        // Default regular mode migrates default DownsampleFilter.MITCHELL; e-ink defaults to antiMoire off.
+        val regularDefault = load(false).snapshot()
+        assertEquals(mitchell, regularDefault.mangaFilter.antiMoire)
+        assertFalse(regularDefault.mangaFilter.hasActiveColorFilter())
+        assertFalse(regularDefault.hasSeriesMangaFilter)
+
+        val einkDefault = load(true).snapshot()
+        assertFalse(einkDefault.mangaFilter.antiMoire.enabled)
+        assertFalse(einkDefault.mangaFilter.hasActiveSpatialFilter())
+        assertFalse(einkDefault.hasSeriesMangaFilter)
+
+        // Stored legacy downsampleFilter migrates automatically when mangaFilter is absent.
+        seed("android.reader.global", """{"downsampleFilter":"AREA"}""")
+        seed("android.reader.series.series", """{"downsampleFilter":"CATMULL_ROM"}""")
+        val migrated = load(false)
+        assertEquals(area, migrated.snapshot(perSeriesView = false).mangaFilter.antiMoire)
+        assertEquals(catmull, migrated.snapshot(perSeriesView = true).mangaFilter.antiMoire)
+        assertTrue(migrated.snapshot().hasSeriesMangaFilter)
+    }
+
+    @Test
+    fun sevenStandardPresetsAndEinkPresetRoundTripAndMatchGoldenFixture() {
+        val golden = loadGoldenFixture()
+        val goldenPresets = golden.getJSONObject("presets")
+        val goldenSignatures = golden.getJSONObject("presetSignatures")
+
+        assertEquals(7, MangaFilterPresetId.standardPresets.size)
+        assertEquals(7, MangaFilterPresetId.presetsFor(einkMode = false).size)
+        assertEquals(8, MangaFilterPresetId.presetsFor(einkMode = true).size)
+
+        for (preset in MangaFilterPresetId.standardPresets) {
+            val expectedJson = goldenPresets.getJSONObject(preset.wireId)
+            val expectedFilter = ReaderMangaFilter.fromJson(expectedJson)
+            assertEquals("Preset ${preset.wireId} must match golden JSON", expectedFilter, preset.filter)
+
+            val expectedSignature = goldenSignatures.getString(preset.wireId)
+            assertEquals("Preset ${preset.wireId} signature must match golden", expectedSignature, preset.filter.signature())
+
+            val roundTripped = ReaderMangaFilter.fromJson(preset.filter.toJson())
+            assertEquals("Preset ${preset.wireId} JSON round-trip failed", preset.filter, roundTripped)
+            assertEquals(preset, MangaFilterPresetId.match(roundTripped))
+        }
+
+        // E-ink dedicated quick preset check.
+        val einkPreset = MangaFilterPresetId.EINK_CLEAN_CONTRAST
+        assertTrue(einkPreset.einkOnly)
+        assertEquals("einkCleanContrast", einkPreset.wireId)
+        assertFalse(einkPreset.filter.hasActiveSpatialFilter())
+        assertFalse(einkPreset.filter.antiMoire.enabled)
+        assertEquals(0, einkPreset.filter.antiMoire.descreen)
+        assertFalse(einkPreset.filter.antiMoire.sharpenEnabled)
+        assertTrue(einkPreset.filter.hasActiveColorFilter())
+        assertEquals(
+            ReaderLevelFilter(enabled = true, black = 12, white = 88, center = 46, minimum = 0, maximum = 100),
+            einkPreset.filter.level,
+        )
+        assertEquals("none", einkPreset.filter.spatialSignature())
+        assertEquals("lv:12:88:46:0:100", einkPreset.filter.colorSignature())
+        assertEquals(einkPreset.filter, ReaderMangaFilter.fromJson(einkPreset.filter.toJson()))
+        assertNull(MangaFilterPresetId.match(einkPreset.filter, includeEink = false))
+        assertEquals(einkPreset, MangaFilterPresetId.match(einkPreset.filter, includeEink = true))
+
+        // SpatialFilterSpec ignores color-stage edits completely and collapses disabled antiMoire.
+        val base = MangaFilterPresetId.ANTI_MOIRE.filter
+        val recolored = base.copy(
+            level = ReaderLevelFilter(enabled = true, black = 10, white = 90, center = 45),
+            monochrome = ReaderMonochromeFilter(enabled = true, intensity = 80, tintColor = "#AABBCC"),
+            hsv = ReaderHsvFilter(enabled = true, hue = 45, saturation = 20, value = -10),
+        )
+        assertEquals(base.spatialSpec(), recolored.spatialSpec())
+        assertEquals(base.spatialSignature(), recolored.spatialSignature())
+        assertEquals(
+            SpatialFilterSpec.DISABLED,
+            SpatialFilterSpec.from(ReaderAntiMoireFilter(enabled = false, descreen = 99, sharpenAmount = 200)),
+        )
+
+        // Sanitization guards all numeric ranges, gaps, NaN/Inf, and hex color normalization.
+        val dirty = ReaderMangaFilter(
+            antiMoire = ReaderAntiMoireFilter(
+                enabled = true,
+                interpolation = ResizeInterpolationMode.SPLINE36,
+                descreen = 150,
+                dotKeep = true,
+                sharpenEnabled = true,
+                sharpenAmount = 999,
+                sharpenRadius = Float.NaN,
+                sharpenThreshold = -5,
+            ),
+            level = ReaderLevelFilter(enabled = true, black = 95, white = 92, center = 120, minimum = 95, maximum = 5),
+            monochrome = ReaderMonochromeFilter(enabled = true, intensity = -10, tintColor = "bad-hex"),
+            colorTone = ReaderColorToneFilter(
+                enabled = true,
+                darkColor = "#ABCDEF",
+                lightColor = "#12345",
+                toneAmount = 200,
+                desaturation = -5,
+            ),
+            hsv = ReaderHsvFilter(enabled = true, hue = 500, saturation = -200, value = 200),
+            colorSelect = ReaderColorSelectFilter(enabled = true, hue = -10, range = 150, curve = 0),
+        ).sanitize()
+        assertEquals(100, dirty.antiMoire.descreen)
+        assertEquals(200, dirty.antiMoire.sharpenAmount)
+        assertEquals(1.2f, dirty.antiMoire.sharpenRadius, 0.0001f)
+        assertEquals(0, dirty.antiMoire.sharpenThreshold)
+        assertEquals(95, dirty.level.black)
+        assertEquals(100, dirty.level.white)
+        assertEquals(95, dirty.level.center)
+        assertEquals(95, dirty.level.minimum)
+        assertEquals(96, dirty.level.maximum)
+        assertEquals(0, dirty.monochrome.intensity)
+        assertEquals("#ffffff", dirty.monochrome.tintColor)
+        assertEquals("#abcdef", dirty.colorTone.darkColor)
+        assertEquals("#f3ead8", dirty.colorTone.lightColor)
+        assertEquals(100, dirty.colorTone.toneAmount)
+        assertEquals(0, dirty.colorTone.desaturation)
+        assertEquals(180, dirty.hsv.hue)
+        assertEquals(-100, dirty.hsv.saturation)
+        assertEquals(100, dirty.hsv.value)
+        assertEquals(0, dirty.colorSelect.hue)
+        assertEquals(100, dirty.colorSelect.range)
+        assertEquals(1, dirty.colorSelect.curve)
+    }
+
+    @Test
+    fun levelCurveLut256MatchesGoldenFixtureByteForByte() {
+        val golden = loadGoldenFixture()
+        val cases = golden.getJSONArray("levelLutCases")
+        assertTrue("Expected at least 3 golden Level LUT cases", cases.length() >= 3)
+
+        for (caseIndex in 0 until cases.length()) {
+            val item = cases.getJSONObject(caseIndex)
+            val id = item.getString("id")
+            val level = ReaderLevelFilter.fromJson(item.getJSONObject("level"))
+            val expected = item.getJSONArray("lut")
+            assertEquals(256, expected.length())
+
+            val actual = level.computeLevelCurveLut256()
+            assertEquals(256, actual.size)
+            for (i in 0 until 256) {
+                assertEquals(
+                    "Level LUT mismatch for case=$id index=$i",
+                    expected.getInt(i),
+                    actual[i].toInt() and 0xFF,
+                )
+            }
+        }
+
+        // Disabled level filter yields identity 0..255.
+        val identity = ReaderLevelFilter(enabled = false, black = 15, white = 85, center = 35).computeLevelCurveLut256()
+        for (i in 0 until 256) {
+            assertEquals(i, identity[i].toInt() and 0xFF)
+        }
+    }
+
+    @Test
+    fun mangaFilterPerSeriesOverrideGlobalSaveAndClearFollowGlobal() {
+        val preferences = load(false)
+        assertFalse(preferences.snapshot().hasSeriesMangaFilter)
+
+        val globalFilter = MangaFilterPresetId.WARM_PAPER.filter
+        preferences.saveGlobalMangaFilter(globalFilter)
+        awaitPatches(1)
+        assertEquals(setOf("android.reader.global"), patchKeys())
+        assertEquals(globalFilter, preferences.snapshot(perSeriesView = false).mangaFilter)
+        assertEquals(globalFilter, preferences.snapshot(perSeriesView = true).mangaFilter)
+        assertFalse(preferences.snapshot().hasSeriesMangaFilter)
+
+        val seriesFilter = MangaFilterPresetId.BW_CLEAN.filter
+        preferences.updateSeriesMangaFilter(seriesFilter)
+        awaitPatches(2)
+        assertEquals(setOf("android.reader.global", "android.reader.series.series"), patchKeys())
+        assertEquals(seriesFilter, preferences.snapshot(perSeriesView = true).mangaFilter)
+        assertEquals(globalFilter, preferences.snapshot(perSeriesView = false).mangaFilter)
+        assertTrue(preferences.snapshot().hasSeriesMangaFilter)
+
+        // Verify persistence across reload and isolation from another series.
+        val reloaded = load(false)
+        assertEquals(seriesFilter, reloaded.snapshot(perSeriesView = true).mangaFilter)
+        assertEquals(globalFilter, reloaded.snapshot(perSeriesView = false).mangaFilter)
+        assertTrue(reloaded.snapshot().hasSeriesMangaFilter)
+        val otherSeries = load(false, seriesId = "other-series")
+        assertEquals(globalFilter, otherSeries.snapshot().mangaFilter)
+        assertFalse(otherSeries.snapshot().hasSeriesMangaFilter)
+
+        // Clearing series override removes mangaFilter (and any legacy downsampleFilter) and falls back to global.
+        seed("android.reader.series.series", """{"downsampleFilter":"AREA","mangaFilter":${seriesFilter.toJson()}}""")
+        val withLegacy = load(false)
+        withLegacy.clearSeriesMangaFilter()
+        awaitPatches(3)
+        assertFalse(withLegacy.snapshot().hasSeriesMangaFilter)
+        assertEquals(globalFilter, withLegacy.snapshot().mangaFilter)
+
+        val afterClear = load(false)
+        assertFalse(afterClear.snapshot().hasSeriesMangaFilter)
+        assertEquals(globalFilter, afterClear.snapshot().mangaFilter)
+    }
+
+    @Test
+    fun webSeriesMangaFilterExtractedWithZeroExtraRequestsAndImportedPerSeries() {
+        val webPreset = MangaFilterPresetId.STRONG_DESCREEN.filter
+        val webCustomFilterJson = JSONObject().put("mangaFilter", webPreset.toJson()).toString()
+        val webSeriesPayload = JSONObject().put("webUI_customFilter", webCustomFilterJson).toString()
+        seed("webui.reader.series.series", webSeriesPayload)
+
+        val beforeListCalls = listRequests.get()
+        val regular = load(false)
+        assertEquals("load() must extract webSeriesMangaFilter without extra GET calls", beforeListCalls + 1, listRequests.get())
+
+        val initial = regular.snapshot()
+        assertEquals(webPreset, initial.webSeriesMangaFilter)
+        assertFalse("Web series filter must not auto-overwrite Android series filter", initial.hasSeriesMangaFilter)
+        assertEquals(migrateLegacyDownsampleFilter(DownsampleFilter.MITCHELL), initial.mangaFilter.antiMoire)
+
+        // One-click import writes strictly to android.reader.series.series (never global or webui.*).
+        val imported = regular.importWebSeriesMangaFilter()
+        assertEquals(webPreset, imported)
+        awaitPatches(1)
+        assertEquals(setOf("android.reader.series.series"), patchKeys())
+        assertEquals(beforeListCalls + 1, listRequests.get())
+        assertEquals(webPreset, regular.snapshot().mangaFilter)
+        assertTrue(regular.snapshot().hasSeriesMangaFilter)
+        assertEquals(migrateLegacyDownsampleFilter(DownsampleFilter.MITCHELL), regular.snapshot(false).mangaFilter.antiMoire)
+
+        // Also supports direct `mangaFilter` and nested `customFilter.mangaFilter` shapes via loadFrom().
+        val directFilter = MangaFilterPresetId.NIGHT_SOFT.filter
+        val directAll = JSONObject().put(
+            "webui.reader.series.s-direct",
+            JSONObject().put("value", JSONObject().put("mangaFilter", directFilter.toJson()).toString()),
+        )
+        val directSettings = NativeReaderSettings(api, "s-direct", einkMode = false)
+        runBlocking { directSettings.loadFrom(directAll) }
+        assertEquals(directFilter, directSettings.snapshot().webSeriesMangaFilter)
+
+        val nestedFilter = MangaFilterPresetId.WARM_PAPER.filter
+        val nestedAll = JSONObject().put(
+            "webui.reader.series.s-nested",
+            JSONObject().put(
+                "value",
+                JSONObject().put("customFilter", JSONObject().put("mangaFilter", nestedFilter.toJson())).toString(),
+            ),
+        )
+        val nestedSettings = NativeReaderSettings(api, "s-nested", einkMode = false)
+        runBlocking { nestedSettings.loadFrom(nestedAll) }
+        assertEquals(nestedFilter, nestedSettings.snapshot().webSeriesMangaFilter)
+    }
+
+    @Test
+    fun einkModeStrictlyIsolatesWebSeriesMangaFilterToNull() {
+        val webPreset = MangaFilterPresetId.BW_CLEAN.filter
+        val webPayload = JSONObject()
+            .put("webUI_customFilter", JSONObject().put("mangaFilter", webPreset.toJson()).toString())
+            .put("mangaFilter", webPreset.toJson())
+            .toString()
+        seed("webui.reader.series.series", webPayload)
+
+        val eink = load(true)
+        assertNull("einkMode must never expose webSeriesMangaFilter", eink.snapshot(perSeriesView = true).webSeriesMangaFilter)
+        assertNull("einkMode global view must also keep webSeriesMangaFilter null", eink.snapshot(perSeriesView = false).webSeriesMangaFilter)
+        assertNull("importWebSeriesMangaFilter must be no-op in einkMode", eink.importWebSeriesMangaFilter())
+        assertEquals(0, synchronized(this) { patches.size })
+
+        // Verify loadFrom() also enforces strict null isolation in einkMode.
+        val einkFromAll = NativeReaderSettings(api, "series", einkMode = true)
+        runBlocking { einkFromAll.loadFrom(settings) }
+        assertNull(einkFromAll.snapshot().webSeriesMangaFilter)
+    }
+
+    @Test
+    fun bubbleConfigDefaultsOffSanitizesAndIsolatesPerSeries() {
+        val regular = load(false)
+        val eink = load(true)
+
+        for (snap in listOf(regular.snapshot(), eink.snapshot())) {
+            assertEquals(ReaderBubbleConfig.DEFAULT, snap.bubbleConfig)
+            assertFalse(snap.bubbleConfig.enabled)
+            assertEquals(BubbleTriggerMode.TAP_WHEN_ENABLED, snap.bubbleConfig.triggerMode)
+            assertEquals(0f, snap.bubbleConfig.zoom, 0.0001f)
+            assertTrue(snap.bubbleConfig.isAutoZoom)
+            assertEquals(1.95f, snap.bubbleConfig.effectiveZoom, 0.0001f)
+            assertFalse(snap.bubbleConfig.showOutlines)
+        }
+
+        // Sanitization & JSON round-trip.
+        assertEquals(0f, ReaderBubbleConfig(zoom = -2f).sanitize().zoom, 0.0001f)
+        assertEquals(0f, ReaderBubbleConfig(zoom = Float.NaN).sanitize().zoom, 0.0001f)
+        assertEquals(1.5f, ReaderBubbleConfig(zoom = 1.1f).sanitize().zoom, 0.0001f)
+        assertEquals(3.0f, ReaderBubbleConfig(zoom = 4.8f).sanitize().zoom, 0.0001f)
+        assertEquals(
+            0f,
+            ReaderBubbleConfig.fromJson(JSONObject().put("enabled", true).put("zoom", "auto")).zoom,
+            0.0001f,
+        )
+
+        val seriesBubble = ReaderBubbleConfig(
+            enabled = true,
+            triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+            zoom = 2.5f,
+            showOutlines = true,
+        )
+        assertEquals(seriesBubble, ReaderBubbleConfig.fromJson(seriesBubble.toJson()))
+
+        // Per-series bubble config writes only to this series and does not leak to global, other series, or e-ink.
+        regular.updateSeriesBubbleConfig(seriesBubble)
+        awaitPatches(1)
+        assertEquals(setOf("android.reader.series.series"), patchKeys())
+        assertEquals(seriesBubble, load(false).snapshot().bubbleConfig)
+        assertEquals(ReaderBubbleConfig.DEFAULT, load(false).snapshot(perSeriesView = false).bubbleConfig)
+        assertEquals(ReaderBubbleConfig.DEFAULT, load(false, seriesId = "other-series").snapshot().bubbleConfig)
+        assertEquals(ReaderBubbleConfig.DEFAULT, load(true).snapshot().bubbleConfig)
+
+        val globalBubble = ReaderBubbleConfig(
+            enabled = true,
+            triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+            zoom = 0f,
+            showOutlines = false,
+        )
+        regular.updateGlobalBubbleConfig(globalBubble)
+        awaitPatches(2)
+        assertEquals(seriesBubble, load(false).snapshot().bubbleConfig)
+        assertEquals(globalBubble, load(false).snapshot(perSeriesView = false).bubbleConfig)
+        assertEquals(globalBubble, load(false, seriesId = "other-series").snapshot().bubbleConfig)
+
+        regular.clearSeriesBubbleConfig()
+        awaitPatches(3)
+        assertEquals(globalBubble, load(false).snapshot().bubbleConfig)
+    }
+
+    private fun loadGoldenFixture(): JSONObject {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(5) {
+            val candidate = File(dir, "tests/fixtures/manga-filter-golden.json")
+            if (candidate.isFile) {
+                return JSONObject(candidate.readText(Charsets.UTF_8))
+            }
+            dir = dir?.parentFile
+        }
+        error("Unable to locate tests/fixtures/manga-filter-golden.json from ${System.getProperty("user.dir")}")
+    }
+
+    private fun load(einkMode: Boolean, waterRippleSupported: Boolean = false, seriesId: String = "series") =
+        NativeReaderSettings(api, seriesId, einkMode, waterRippleSupported).also { runBlocking { it.load() } }
 
     private fun seed(key: String, value: String) {
         settings.put(key, JSONObject().put("value", value))
@@ -231,7 +610,10 @@ class NativeReaderSettingsTest {
     private fun serve(request: Request): Response = synchronized(this) {
         val response = when {
             request.url.encodedPath == "/api/v1/users/me" -> 200 to """{"id":"reader"}"""
-            request.url.encodedPath.endsWith("/list") -> 200 to settings.toString()
+            request.url.encodedPath.endsWith("/list") -> {
+                listRequests.incrementAndGet()
+                200 to settings.toString()
+            }
             request.method == "PATCH" -> {
                 val patch = JSONObject(Buffer().apply { requireNotNull(request.body).writeTo(this) }.readUtf8())
                 val key = patch.keys().next()

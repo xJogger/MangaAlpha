@@ -389,4 +389,55 @@ class ReaderPageStoreTest {
             }
         }
     }
+
+    @Test
+    fun openCachedOnlyReturnsNullOnColdMissAndStreamsHitWithoutNetworkFetch() = runBlocking {
+        val fetchCount = AtomicInteger(0)
+        var sessionValid = true
+        val payload = byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55)
+        val store = ReaderPageStore(temporary.root, { sessionValid }) { _, _, transfer ->
+            fetchCount.incrementAndGet()
+            transfer(payload.inputStream(), payload.size.toLong())
+        }
+        val page = ReaderPage(1, null)
+        try {
+            // Cold miss: returns null immediately and never touches fetchPage.
+            assertNull(store.openCachedOnly(book, page))
+            assertEquals(0, fetchCount.get())
+
+            // Warm cache via normal open() (1 fetch), then reset counter to verify zero fetches on openCachedOnly().
+            assertEquals(payload.toList(), store.open(book, page).use { it.readBytes().toList() })
+            assertEquals(1, fetchCount.get())
+            fetchCount.set(0)
+
+            // Hot hit: returns complete cached stream with fetchCount == 0.
+            val cachedStream = store.openCachedOnly(book, page)
+            assertTrue("Expected cached InputStream on hot hit", cachedStream != null)
+            assertEquals(payload.toList(), cachedStream!!.use { it.readBytes().toList() })
+            assertEquals(0, fetchCount.get())
+
+            // Bandwidth separation + optional regular cache fallback when in lowBandwidth mode.
+            store.lowBandwidth = true
+            assertNull(store.openCachedOnly(book, page))
+            assertEquals(0, fetchCount.get())
+            val fallbackStream = store.openCachedOnly(book, page, fallbackToRegular = true)
+            assertTrue("Expected fallback to regular cached file", fallbackStream != null)
+            assertEquals(payload.toList(), fallbackStream!!.use { it.readBytes().toList() })
+            assertEquals(0, fetchCount.get())
+            store.lowBandwidth = false
+
+            // Invalid session returns null without throwing or fetching.
+            sessionValid = false
+            assertNull(store.openCachedOnly(book, page))
+            assertEquals(0, fetchCount.get())
+            sessionValid = true
+
+            // Closed store returns null without throwing or fetching.
+            store.close()
+            assertNull(store.openCachedOnly(book, page))
+            assertEquals(0, fetchCount.get())
+        } finally {
+            store.close()
+        }
+    }
 }
