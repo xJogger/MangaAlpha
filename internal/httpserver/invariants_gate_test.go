@@ -3,11 +3,15 @@ package httpserver
 import (
 	"bytes"
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -290,5 +294,160 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 	}
 	if len(directBeginTxHits) > 0 {
 		t.Fatalf("production files must use Store.WithTx instead of .DB().BeginTx(: %s", strings.Join(directBeginTxHits, ", "))
+	}
+}
+
+func TestInvariantsFeedbackAndIngestGates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	listProdGoFiles := func(dir string) []string {
+		t.Helper()
+		var files []string
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			files = append(files, path)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", dir, err)
+		}
+		if len(files) == 0 {
+			t.Fatalf("expected non-empty production Go files in %s", dir)
+		}
+		return files
+	}
+
+	// 1. internal/httpserver/feedback_admin.go must never use ParseMultipartForm
+	// (Android gomobile cannot spill multipart temp files into /tmp).
+	feedbackAdminPath := filepath.Join(repoRoot, "internal", "httpserver", "feedback_admin.go")
+	feedbackAdminRaw, err := os.ReadFile(feedbackAdminPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", feedbackAdminPath, err)
+	}
+	if strings.Contains(string(feedbackAdminRaw), "ParseMultipartForm") {
+		t.Fatalf("internal/httpserver/feedback_admin.go must not contain ParseMultipartForm")
+	}
+	fset := token.NewFileSet()
+	feedbackAdminAST, err := parser.ParseFile(fset, feedbackAdminPath, feedbackAdminRaw, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", feedbackAdminPath, err)
+	}
+	ast.Inspect(feedbackAdminAST, func(n ast.Node) bool {
+		if ident, ok := n.(*ast.Ident); ok && ident.Name == "ParseMultipartForm" {
+			t.Fatalf("internal/httpserver/feedback_admin.go must not reference ParseMultipartForm")
+		}
+		return true
+	})
+
+	// 2. Non-test Go files in internal/feedback/ must never call os.Getenv or os.LookupEnv
+	// (prevent container env tampering from hijacking the locked feedback endpoint).
+	feedbackFiles := listProdGoFiles(filepath.Join(repoRoot, "internal", "feedback"))
+	for _, path := range feedbackFiles {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		src := string(raw)
+		if strings.Contains(src, "os.Getenv") || strings.Contains(src, "os.LookupEnv") {
+			t.Fatalf("%s must not call os.Getenv or os.LookupEnv", path)
+		}
+		fileAST, err := parser.ParseFile(fset, path, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		osAliases := map[string]bool{}
+		hasDotOS := false
+		for _, imp := range fileAST.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || unquoted != "os" {
+				continue
+			}
+			if imp.Name == nil {
+				osAliases["os"] = true
+			} else if imp.Name.Name == "." {
+				hasDotOS = true
+			} else if imp.Name.Name != "_" {
+				osAliases[imp.Name.Name] = true
+			}
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				if x, ok := node.X.(*ast.Ident); ok && osAliases[x.Name] && (node.Sel.Name == "Getenv" || node.Sel.Name == "LookupEnv") {
+					t.Fatalf("%s must not call %s.%s", path, x.Name, node.Sel.Name)
+				}
+			case *ast.Ident:
+				if hasDotOS && (node.Name == "Getenv" || node.Name == "LookupEnv") {
+					t.Fatalf("%s must not call os.%s via dot-import", path, node.Name)
+				}
+			}
+			return true
+		})
+	}
+
+	// 3. Non-test Go files in internal/ingest/ must never import internal/extmeta
+	// (preserve one-way SeriesScraper interface decoupling).
+	ingestFiles := listProdGoFiles(filepath.Join(repoRoot, "internal", "ingest"))
+	for _, path := range ingestFiles {
+		fileAST, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports of %s: %v", path, err)
+		}
+		for _, imp := range fileAST.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if unquoted == "github.com/xJogger/fake-komga-115/internal/extmeta" || strings.HasSuffix(unquoted, "/internal/extmeta") {
+				t.Fatalf("%s must not import %s", path, unquoted)
+			}
+		}
+	}
+
+	// 4. internal/ingest/, internal/database/scoped_refresh.go, and internal/database/union_scoped.go
+	// must never invoke .DB().BeginTx( directly (all write transactions must go through Store.WithTx).
+	beginTxTargets := append([]string(nil), ingestFiles...)
+	beginTxTargets = append(beginTxTargets,
+		filepath.Join(repoRoot, "internal", "database", "scoped_refresh.go"),
+		filepath.Join(repoRoot, "internal", "database", "union_scoped.go"),
+	)
+	for _, path := range beginTxTargets {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if strings.Contains(string(raw), ".DB().BeginTx(") {
+			t.Fatalf("%s must not call .DB().BeginTx( directly; use Store.WithTx", path)
+		}
+		fileAST, err := parser.ParseFile(fset, path, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "BeginTx" {
+				return true
+			}
+			innerCall, ok := sel.X.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if innerSel, ok := innerCall.Fun.(*ast.SelectorExpr); ok && innerSel.Sel.Name == "DB" {
+				t.Fatalf("%s must not call .DB().BeginTx( directly; use Store.WithTx", path)
+			}
+			return true
+		})
 	}
 }

@@ -53,7 +53,7 @@
 
 ### 2. 响应式书架、阅读历史时间线与客户端生态
 
-- **全端自适应书架（`/`）与昼夜图标统一**：默认自动跟随系统日/夜模式（可手动固定），顶栏与浏览器标签页（含 `/reader/*` 阅读器）统一按书架主题切换黑底白鱼 / 白底线稿鱼标识；针对 `360px ~ 412px` 手机竖屏深度适配，零挤压裁切，空闲状态零后台轮询。
+- **全端自适应书架（`/`）、老旧 WebView（Chrome 80+）兼容与昼夜图标统一**：默认自动跟随系统日/夜模式（可手动固定），顶栏与浏览器标签页（含 `/reader/*` 阅读器）统一按书架主题切换黑底白鱼 / 白底线稿鱼标识；针对 `360px ~ 412px` 手机竖屏与老旧 Android WebView（Chromium 80+）深度适配加固，零挤压裁切，空闲状态零后台轮询。
 - **书库秒开缓存与分页 / 无限滚动浏览体验**：服务端通过 `groupedShelfCache`（`32 MiB` / 最多 `32` 条目 LRU）缓存合并代表 ID 列表（覆盖 5 种常用排序升降序与全部分页尺寸/页码），配合单书库未合并总数缓存、`WITH grouped AS MATERIALIZED` 单次扫描 CTE 及启动/目录变更后自动预热全库与前 16 个已启用顶层书库（自动跳过批量写入期）。网页书架分页模式提供顶部 + 底部双分页栏与页码直跳，翻页或切库时自动滚顶；无限滚动模式追加不跳顶，从作品页浏览器返回时按卡片锚点最多回填 5 页并恢复视口位置（静默刷新保留已加载页范围）。
 - **电纸书模式（`/eink`）**：支持按账号登记当前设备为电纸书并自动从 `/` 进入零动画纯黑白 ES5 分页壳 `/eink`，全列表展示原色等比居中封面（含冷封面自动重试、零隐式拆包），`/eink/libraries` 直接展示漫画网格并支持书库切换、排序、合并同名与多版本切换；按视口尺寸自动计算网格容量并支持页码直跳，官方 Android App 右上角直接进入「模式设置」，普通浏览器可随时切回标准版；配合 Android 电纸书模式提供完整电纸书浏览与阅读链路。
 - **阅读历史时间线（`/history`）**：按本机自然日分组（`今天` / `1~6 天前` / `YYYY-MM-DD`）记录阅读中与已读完卷；同一天连读同一部作品的多卷自动折叠并可一键展开「当天另有 N 卷」，支持按书名/卷名检索与分页加载。
@@ -91,7 +91,7 @@
   - 支持独立专用代理（`http` / `https` / `socks5` / `socks5h`），统一加速 Bangumi、元数据市场/封面抓取与 GitHub 更新检测，**不影响 115 与 WebDAV 直连流量**。
 - **Bangumi 单向进度追踪**在至少读完一卷或一话后触发，按账号向 Bangumi 同步卷进度（`vol_status`）和话进度（`ep_status`）。
 - **NSFW 精准分级与默认隐藏**：严格依据 Bangumi 官方 `nsfw: true` 字段与扩展源分级规则（如 `gallery_v1` 严格按 `Non-H` 分类豁免，辅以未命中目录成人关键词识别与手动锁定）标记，默认隐藏；支持按用户授权与个人开关独立控制。
-- **多用户分权体系、跨平台更新与自升级、AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`；受保护真实封面在携带经核验的 `?u=<userId>&v=<coverVer>` 且非 NSFW 显示账号时返回 `private, max-age=86400, must-revalidate` 与 `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`），内置阅读器正文页图在携带匹配的 `?u=<userId>` 时返回 `private, max-age=3600` + `ETag`，裸页图、`/raw` 与占位回退保持 `private, no-store`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志；本地与桌面端在移动蜂窝网络下同步保护远程离线包下载。管理员专属 `/api/agent/v1` 支持查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
+- **多用户分权体系、跨平台更新与自升级、官方反馈中心与 AI Agent API**。支持 1 个主管理员和多个普通用户（`argon2id` 密码哈希），按账号分配书库及 NSFW 访问权限。阅读数据、客户端设置、API Key 与 Bangumi 追踪均按账号隔离。接口支持 Session Cookie、HTTP Basic Auth、Bearer 和 `X-API-Key`；受保护真实封面在携带经核验的 `?u=<userId>&v=<coverVer>` 且非 NSFW 显示账号时返回 `private, max-age=86400, must-revalidate` 与 `ETag`（未带作用域或开启 NSFW 显示的账号返回 `private, no-cache` + `ETag`），内置阅读器正文页图在携带匹配的 `?u=<userId>` 时返回 `private, max-age=3600` + `ETag`，裸页图、`/raw` 与占位回退保持 `private, no-store`。服务端每 24 小时检测更新，支持校验 `SHA256SUMS` 后自升级，也可导出脱敏诊断日志或通过管理后台「**官方反馈中心**」（[malpha.cc/feedback](https://malpha.cc/feedback)）一键提交 Bug 报告（自动附带脱敏诊断包与纯内存剥离 EXIF 隐私后的截图）；本地与桌面端在移动蜂窝网络下同步保护远程离线包下载。管理员专属 `/api/agent/v1` 支持外部增量入库局部刷新（`POST /api/agent/v1/ingest/notify`）、查询扩展数据源、绑定元数据和调度多源刮削。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 
@@ -198,9 +198,9 @@ make build
 
 1. **官方 Android 客户端（Android 手机、平板及墨水屏首选）**。下载 `mangaalpha-arm64.apk`，首次打开按设备选择「电纸书模式（连接远程服务器）」或「阅读器模式（连接远程服务器）」，填入服务器地址后登录，即可使用 `/eink` 或完整书架与内置原生阅读器。[Releases](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 2. **Koharia（Android）、Mihon（Android）与 KMReader（iOS / macOS）（第三方 Komga 客户端）**。Koharia（Android）与 KMReader（iOS / macOS）新增 Komga 服务器时填入 `http://<服务器IP>:25600` 与账号密码，或使用个人 API Key；Mihon（Android）安装 Komga 扩展后填入同一地址与账号密码。[Koharia](https://github.com/Mister-album/Koharia) · [Mihon](https://mihon.app/)
-3. **Kobo 阅读器（无线书库同步与 `/kobo-send`）**。在网页「账号设置（`/account#kobo`）」添加 Kobo 设备并选择机型或自定义分辨率，将生成的同步链接填入 Kobo 配置文件的 `[OneStoreServices]` `api_endpoint`，即可无线同步勾选了「同步到 Kobo」的收藏夹/阅读列表及 `/kobo-send` 上传的 EPUB。
+3. **Kobo 阅读器（无线书库同步与 `/kobo-send`）**。在网页「账号设置（`/account#kobo`）」添加 Kobo 设备并选择机型或自定义分辨率，将生成的同步链接填入 Kobo 配置文件的 `[OneStoreServices]` `api_endpoint`，即可无线同步勾选了「同步到 Kobo」的收藏夹/阅读列表及 `/kobo-send` 上传的 EPUB；如需屏蔽官方固件联网检测，可参阅官网 [Kobo 离线检测补丁教程](https://malpha.cc/manual/account/kobo-offline-patch)。
 4. **KOReader（封闭式墨水屏推荐）**。安装漫画 OPDS 插件后，在 `OPDS catalog (Comic)` 填入 `http://<服务器IP>:25600/api/opds/v1.2` 与账号密码，支持章节直读、前后章节导航、章末切换下一章和双向进度同步。其他标准 OPDS 客户端可接入 `http://<服务器IP>:25600/opds/v1.2/catalog`，使用 OPDS-PSE 在线页流与 OpenSearch 搜索。[KOReader](https://koreader.rocks/) · [`opdsforcomic.koplugin`](https://github.com/hugo1120/opdsforcomic.koplugin/releases)
-5. **AI Agent 治理与反馈契约**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力；`manifest`、`guide?format=json` 与 `playbooks/bangumi-match?format=json` 统一返回 `feedback` 契约与脱敏引导规范，遇到能力缺口或疑似 Bug 时仅输出配套模板（[`bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) / [`feature_request.yml`](.github/ISSUE_TEMPLATE/feature_request.yml)）链接与可复制脱敏 Markdown 草稿交由用户审阅发布（严禁代发或泄露私密信息），疑似安全漏洞遵循 [SECURITY.md](SECURITY.md) 私下报告。[Agent API 参考手册](docs/AGENT_API.md)
+5. **AI Agent 治理、外部增量入库与反馈契约**。携带 `Authorization: Bearer <API_KEY>` 请求 `GET /api/agent/v1/manifest` 可发现管理能力，自动化下载/同步脚本可调用 `POST /api/agent/v1/ingest/notify` 按路径触发防抖增量刷新（无需全库重扫）；遇到 Bug 优先推荐使用管理后台「官方反馈中心」或 [malpha.cc/feedback](https://malpha.cc/feedback) 一键提交（严禁让 Agent 读取或提交 `MAFB-` 反馈码），功能建议与备选 Bug 报告继续支持配套模板（[`bug_report.yml`](.github/ISSUE_TEMPLATE/bug_report.yml) / [`feature_request.yml`](.github/ISSUE_TEMPLATE/feature_request.yml)）的脱敏 Markdown 草稿交由用户审阅发布，疑似安全漏洞遵循 [SECURITY.md](SECURITY.md) 私下报告。[Agent API 参考手册](docs/AGENT_API.md)
 
 ---
 

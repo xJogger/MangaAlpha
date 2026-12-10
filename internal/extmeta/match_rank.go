@@ -27,15 +27,22 @@ func StripArchiveExt(raw string) string {
 }
 
 type sidecarSearchPlan struct {
-	rawInputs      []string
-	exactRawKeys   map[string]bool
-	queryCoreKeys  []string
-	allQueryKeys   map[string]string
-	orderedQueries []string
-	authorKeys     []string
-	queryIssue     bangumi.MagazineIssue
-	hasQueryIssue  bool
-	queryMods      map[string]struct{}
+	rawInputs        []string
+	exactRawKeys     map[string]bool
+	queryCoreKeys    []string
+	primaryCoreKeys  []string
+	parenContextKeys []string
+	parenContextRaw  []string
+	allQueryKeys     map[string]string
+	orderedQueries   []string
+	authorKeys       []string
+	queryIssue       bangumi.MagazineIssue
+	hasQueryIssue    bool
+	queryMods        map[string]struct{}
+}
+
+func (p sidecarSearchPlan) isChapterInMagazine() bool {
+	return len(p.primaryCoreKeys) > 0 && len(p.parenContextKeys) > 0
 }
 
 type openMetaMatch struct {
@@ -85,11 +92,26 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 		derivedCores := make(map[string]bool)
 		for _, t := range cleanedTitles {
 			if strings.ContainsAny(t, "[【(（［") {
-				core, _ := parseGalleryTitle(t)
-				ck := cjk.ExactTitleKey(core)
 				tk := cjk.ExactTitleKey(t)
-				if ck != "" && ck != tk {
-					derivedCores[ck] = true
+				if gallery {
+					parts := parseGalleryTitleParts(t)
+					for _, p := range parts.primaryParts {
+						if ck := cjk.ExactTitleKey(p); ck != "" && ck != tk {
+							derivedCores[ck] = true
+						}
+					}
+					for _, pc := range parts.parenContexts {
+						for _, dk := range galleryParenDerivedKeys(pc) {
+							if dk != "" && dk != tk {
+								derivedCores[dk] = true
+							}
+						}
+					}
+				} else {
+					core, _ := parseGalleryTitle(t)
+					if ck := cjk.ExactTitleKey(core); ck != "" && ck != tk {
+						derivedCores[ck] = true
+					}
 				}
 			}
 		}
@@ -154,6 +176,32 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 		}
 	}
 
+	addPrimaryCoreKey := func(core string) {
+		for _, k := range collectCoreKeys(core) {
+			if !slices.Contains(plan.primaryCoreKeys, k) {
+				plan.primaryCoreKeys = append(plan.primaryCoreKeys, k)
+			}
+			if !slices.Contains(plan.queryCoreKeys, k) {
+				plan.queryCoreKeys = append(plan.queryCoreKeys, k)
+			}
+		}
+	}
+
+	addParenContext := func(rawParen string) {
+		rawParen = strings.TrimSpace(rawParen)
+		if rawParen == "" {
+			return
+		}
+		if !slices.Contains(plan.parenContextRaw, rawParen) {
+			plan.parenContextRaw = append(plan.parenContextRaw, rawParen)
+		}
+		for _, k := range collectCoreKeys(rawParen) {
+			if !slices.Contains(plan.parenContextKeys, k) {
+				plan.parenContextKeys = append(plan.parenContextKeys, k)
+			}
+		}
+	}
+
 	addAuthorKeys := func(keys []string) {
 		for _, k := range keys {
 			if k != "" && !slices.Contains(plan.authorKeys, k) {
@@ -173,25 +221,72 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 	allSourceTitles = append(allSourceTitles, plan.rawInputs...)
 	allSourceTitles = append(allSourceTitles, cleanedTitles...)
 
-	for _, title := range allSourceTitles {
-		addRecallQuery(title, true)
-		hasBrackets := strings.ContainsAny(title, "[【(（［")
-		if hasBrackets {
-			core, hints := parseGalleryTitle(title)
-			if core != "" {
-				addRecallQuery(core, true)
-				addCoreKey(core)
-				for _, variant := range bangumi.MagazineIssueQueryVariants(core) {
+	if gallery {
+		parenDerived := make(map[string]bool)
+		// Pass 1: parse bracketed/parenthesized inputs first so parenthesized publication
+		// sources stay strictly isolated in parenContextKeys and never leak into primaryCoreKeys.
+		for _, title := range allSourceTitles {
+			if !strings.ContainsAny(title, "[【(（［") {
+				continue
+			}
+			addRecallQuery(title, true)
+			parts := parseGalleryTitleParts(title)
+			for _, part := range parts.primaryParts {
+				addRecallQuery(part, true)
+				addPrimaryCoreKey(part)
+				for _, variant := range bangumi.MagazineIssueQueryVariants(part) {
 					addRecallQuery(variant, false)
 				}
 			}
-			if gallery {
-				addAuthorKeys(hints)
+			for _, pc := range parts.parenContexts {
+				addParenContext(pc)
+				addRecallQuery(pc, false)
+				for _, dk := range galleryParenDerivedKeys(pc) {
+					parenDerived[dk] = true
+				}
 			}
-		} else {
-			addCoreKey(title)
-			for _, variant := range bangumi.MagazineIssueQueryVariants(title) {
-				addRecallQuery(variant, false)
+			addAuthorKeys(parts.authors)
+		}
+		// Pass 2: process unbracketed titles, skipping any candidate derived solely from
+		// parenthesized publication sources (such as "COMIC X-EROS #80", "COMIC X", "EROS #80").
+		for _, title := range allSourceTitles {
+			if strings.ContainsAny(title, "[【(（［") {
+				continue
+			}
+			tk := cjk.ExactTitleKey(title)
+			if tk != "" && parenDerived[tk] && !slices.Contains(plan.primaryCoreKeys, tk) {
+				if slices.Contains(plan.parenContextKeys, tk) {
+					addRecallQuery(title, false)
+				}
+				continue
+			}
+			addRecallQuery(title, true)
+			for _, part := range splitGalleryBilingualParts(title) {
+				addRecallQuery(part, true)
+				addPrimaryCoreKey(part)
+				for _, variant := range bangumi.MagazineIssueQueryVariants(part) {
+					addRecallQuery(variant, false)
+				}
+			}
+		}
+	} else {
+		for _, title := range allSourceTitles {
+			addRecallQuery(title, true)
+			hasBrackets := strings.ContainsAny(title, "[【(（［")
+			if hasBrackets {
+				core, _ := parseGalleryTitle(title)
+				if core != "" {
+					addRecallQuery(core, true)
+					addCoreKey(core)
+					for _, variant := range bangumi.MagazineIssueQueryVariants(core) {
+						addRecallQuery(variant, false)
+					}
+				}
+			} else {
+				addCoreKey(title)
+				for _, variant := range bangumi.MagazineIssueQueryVariants(title) {
+					addRecallQuery(variant, false)
+				}
 			}
 		}
 	}

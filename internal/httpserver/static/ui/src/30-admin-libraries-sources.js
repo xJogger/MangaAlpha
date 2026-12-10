@@ -219,15 +219,15 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" id="admin-overview-feedback-card">
             <h3>问题反馈与需求建议</h3>
             <p style="font-size:12.5px;color:var(--text-secondary);margin:0 0 12px;line-height:1.6">
-              遇到异常或有新想法，欢迎按分类提交 GitHub Issue。反馈 Bug 建议附带<strong>脱敏诊断日志</strong>（自动剔除 Token、密码与私人路径），切勿粘贴真实凭据。
+              遇到异常推荐在后台直接一键反馈（自动附带<strong>脱敏诊断日志</strong>并支持隐私剥离后的截图上传），或前往官方反馈中心追踪进度；功能建议欢迎提交 GitHub Issue。疑似安全漏洞请走私下安全通道报告，切勿公开粘贴真实凭据或反馈码。
             </p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-              <a class="btn btn-sm btn-primary" href="https://github.com/xJogger/MangaAlpha/issues/new?template=bug_report.yml" target="_blank" rel="noopener noreferrer">反馈 Bug（附导出脱敏日志指引）↗</a>
-              <a class="btn btn-sm" href="https://github.com/xJogger/MangaAlpha/issues/new?template=feature_request.yml" target="_blank" rel="noopener noreferrer">提交功能需求 ↗</a>
-              <a class="btn btn-sm" href="/admin?tab=settings#diagnostics" data-nav>前往「诊断日志」导出 →</a>
+              <a class="btn btn-sm btn-primary" href="/admin?tab=settings#diagnostics" data-nav>一键反馈 Bug（附脱敏日志与截图）</a>
+              <a class="btn btn-sm" href="https://malpha.cc/feedback" target="_blank" rel="noopener noreferrer">官方反馈中心 ↗</a>
+              <a class="btn btn-sm" href="https://github.com/xJogger/MangaAlpha/issues/new?template=feature_request.yml" target="_blank" rel="noopener noreferrer">提交功能需求（GitHub）↗</a>
             </div>
           </div>
         </div>
@@ -505,8 +505,8 @@
     const hasOnlineCapable = extOverview?.hasOnlineCapable
       ?? extSources.some((source) => source.enabled && source.onlineEnabled);
     const sourcesByID = new Map([...extSources, ...chainCandidates].map((source) => [source.id, source]));
-    const chainNeedsRematchForLib = (lib) => Boolean(lib.metadataChainNeedsRematch);
-    const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && chainNeedsRematchForLib(lib)).length;
+    const chainNeedsRematchForLib = (lib) => Boolean(lib && lib.enabled !== false && lib.metadataChainNeedsRematch);
+    const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && lib.enabled !== false && chainNeedsRematchForLib(lib)).length;
     const scrapeModes = [
       ['incremental', '增量匹配'],
       ['retry_unmatched', '重试未命中'],
@@ -640,7 +640,7 @@
             </div>
             ${!isSub ? `<div class="extmeta-chain-badges">
               ${chainBadgesHTML(l)}
-              ${chainNeedsRematchForLib(l) ? '<span class="badge badge-warn">顺延链已变更 · 需全量重匹配</span>' : ''}
+              ${chainNeedsRematchForLib(l) ? `<span class="badge badge-warn">顺延链已变更 · 需全量重匹配</span><button type="button" class="btn btn-sm" data-lib-chain-dismiss="${id}">忽略提醒</button>` : ''}
             </div>` : ''}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
@@ -699,6 +699,9 @@
         </div>
         ${rematchLibsCount ? `<div class="extmeta-warn-banner" role="status">
           <div class="extmeta-warn-banner-body"><strong>有 ${rematchLibsCount} 个书库的顺延链已变更</strong>，请通过书库卡片「刮削 ▾ → 全量重匹配」或多选后点击「全量重匹配」使新顺延链生效。</div>
+          <div class="extmeta-warn-banner-actions">
+            <button type="button" class="btn btn-sm" id="lib-chain-dismiss-all">忽略全部提醒</button>
+          </div>
         </div>` : ''}
         ${topLibs.length ? `
           <div class="lib-batch-bar" role="group" aria-label="批量操作已选书库">
@@ -1423,6 +1426,27 @@
     body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
       const id = btn.getAttribute('data-lib-chain-edit');
       btn.onclick = () => openLibraryChainModal(libByID.get(id), chainCandidates, libraryChains[id], () => renderAdminLibraries(body));
+    });
+    const dismissChainReminder = async (btn, libraryId, okMsg) => {
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const payload = libraryId ? { libraryId } : {};
+        await api('/admin/api/metadata/chain-reminder/dismiss', { method: 'POST', body: payload });
+        toast(okMsg);
+        renderAdminLibraries(body);
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message || '忽略顺延链提醒失败', 'error');
+      }
+    };
+    const dismissAllBtn = body.querySelector('#lib-chain-dismiss-all') || document.getElementById('lib-chain-dismiss-all');
+    if (dismissAllBtn) {
+      dismissAllBtn.onclick = () => dismissChainReminder(dismissAllBtn, '', '已忽略全部顺延链变更提醒');
+    }
+    body.querySelectorAll('button[data-lib-chain-dismiss]').forEach((btn) => {
+      const id = btn.getAttribute('data-lib-chain-dismiss');
+      btn.onclick = () => dismissChainReminder(btn, id, '已忽略该书库的顺延链变更提醒');
     });
     body.syncLibraryBatch = syncLibBatch;
     syncLibBatch();

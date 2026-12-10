@@ -7,11 +7,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈 MangaAlpha 问题！为加快定位排查，提交 Bug 前请尽量附上**脱敏诊断日志**：
+        > **优先推荐：使用「[官方反馈中心（malpha.cc/feedback）](https://malpha.cc/feedback)」或软件内一键反馈**
+        > 在管理后台「**缓存与设置 → 官方反馈中心**」（`/admin?tab=settings#diagnostics`）绑定官方反馈码后，可直接**一键提交 Bug 报告**，自动打包**脱敏诊断日志**并在上传前**纯内存剥离截图 EXIF/GPS 隐私信息**，无需手工复制日志。GitHub Issue 模板继续作为备选反馈渠道保留。
+
+        如使用本模板提交 Bug，为加快定位排查，请尽量附上**脱敏诊断日志**：
         - **网页端 / 桌面端 / Docker 服务端**：进入「**管理后台 → 缓存与设置 → 脱敏诊断日志与排障导出**」（`/admin?tab=settings`），可按需勾选「详细排障模式」并复现问题后，点击「导出诊断报告 (.txt)」并附在下方。
         - **官方 Android 客户端**。从网页「个人设置 / 管理后台 / 登录页」顶栏点击「**手机端设置**」，或长按桌面应用图标选择同名快捷方式。本机服务模式也可下拉常驻通知打开设置。在「脱敏诊断日志与导出」中导出或分享报告并附在下方。
 
-        > **安全提醒**：导出的脱敏日志会自动剔除敏感凭据，但手工贴入报错截图、终端输出或配置时，**切勿粘贴任何真实 115 Token、Bangumi PAT、WebDAV 密码、代理密码、API Key、Session Cookie、真实 `downurl` 或私人目录隐私信息**。疑似安全漏洞请勿在公开 Issue 披露，请遵循仓库 [SECURITY.md](https://github.com/xJogger/MangaAlpha/blob/main/SECURITY.md) 私下报告。
+        > **安全提醒**：导出的脱敏日志会自动剔除敏感凭据，但手工贴入报错截图、终端输出或配置时，**切勿粘贴任何真实 115 Token、Bangumi PAT、WebDAV 密码、代理密码、API Key、`MAFB-` 官方反馈码、Session Cookie、真实 `downurl` 或私人目录隐私信息**。疑似安全漏洞请勿在公开 Issue 披露，请遵循仓库 [SECURITY.md](https://github.com/xJogger/MangaAlpha/blob/main/SECURITY.md) 私下报告。
 
   - type: input
     id: version
@@ -96,5 +99,5 @@ body:
     attributes:
       label: 隐私脱敏确认
       options:
-        - label: 我已移除真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、本地路径和私密书名。如果草稿由 AI Agent 协助起草，我已人工核对。
+        - label: 我已移除真实域名、内网 IP、Token、API Key、MAFB- 反馈码、Cookie、密码、真实下载链接、本地路径和私密书名。如果草稿由 AI Agent 协助起草，我已人工核对。
           required: true

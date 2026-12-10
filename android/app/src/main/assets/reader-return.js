@@ -1,7 +1,7 @@
-(() => {
+(function () {
     function hasNativeReaderReturnHandler() {
         if (typeof window.__mangaalphaOnReaderReturn === 'function') return true;
-        const root = typeof document !== 'undefined' ? document.documentElement : null;
+        var root = typeof document !== 'undefined' ? document.documentElement : null;
         return Boolean(root && typeof root.getAttribute === 'function' && (
             root.getAttribute('data-reader-return-native') === '1' ||
             root.getAttribute('data-mangaalpha-reader-return') === 'native'
@@ -11,175 +11,269 @@
     if (window.__mangaAlphaReaderReturn || hasNativeReaderReturnHandler()) return;
     window.__mangaAlphaReaderReturn = true;
 
-    function node(tag, className, text = '') {
-        const element = document.createElement(tag);
+    function hasOwn(obj, key) {
+        return Object.prototype.hasOwnProperty.call(obj, key);
+    }
+
+    function copyHeaders(headers, extraKey, extraValue) {
+        var out = {};
+        if (headers) {
+            for (var key in headers) {
+                if (hasOwn(headers, key)) out[key] = headers[key];
+            }
+        }
+        if (extraKey) out[extraKey] = extraValue;
+        return out;
+    }
+
+    function isNodeConnected(el) {
+        if (!el) return false;
+        if (typeof el.isConnected === 'boolean') return el.isConnected;
+        var root = typeof document !== 'undefined' ? document.documentElement : null;
+        return Boolean(root && typeof root.contains === 'function' && root.contains(el));
+    }
+
+    function setOnlyChild(parent, child) {
+        if (!parent) return;
+        while (parent.firstChild) {
+            parent.removeChild(parent.firstChild);
+        }
+        if (child) {
+            parent.appendChild(child);
+        }
+    }
+
+    function matchesSelector(el, selector) {
+        if (!el) return false;
+        var fn = el.matches || el.webkitMatchesSelector || el.msMatchesSelector;
+        return typeof fn === 'function' ? fn.call(el, selector) : false;
+    }
+
+    function node(tag, className, text) {
+        var element = document.createElement(tag);
         element.className = className;
-        element.textContent = text;
+        element.textContent = text == null ? '' : String(text);
         return element;
     }
 
     function badgeText(page, total) {
-        return `第 ${page}${total > 0 ? ` / ${total}` : ''} 页`;
+        return '第 ' + page + (total > 0 ? (' / ' + total) : '') + ' 页';
+    }
+
+    function isCompleted(update) {
+        return update.completed != null ? Boolean(update.completed) : (update.page >= update.total);
     }
 
     function replaceMarkAction(container, update, headers) {
-        const button = container.querySelector(
-            '[data-book-read], [data-book-unread], #bk-mark-read, #bk-mark-unread',
+        var button = container.querySelector(
+            '[data-book-read], [data-book-unread], #bk-mark-read, #bk-mark-unread'
         );
         if (!button) return;
-        const completed = update.completed ?? (update.page >= update.total);
-        const wasCompleted = button.hasAttribute('data-book-unread') || button.id === 'bk-mark-unread';
+        var completed = isCompleted(update);
+        var wasCompleted = button.hasAttribute('data-book-unread') || button.id === 'bk-mark-unread';
         if (completed === wasCompleted) return;
-        const next = button.cloneNode();
+        var next = button.cloneNode(false);
         if (button.id) next.id = completed ? 'bk-mark-unread' : 'bk-mark-read';
         if (!button.id) {
             next.removeAttribute(completed ? 'data-book-read' : 'data-book-unread');
             next.setAttribute(completed ? 'data-book-unread' : 'data-book-read', update.bookId);
         }
         next.textContent = completed ? '标为未读' : '标为已读';
-        next.addEventListener('click', async () => {
-            const url = `/api/v1/books/${encodeURIComponent(update.bookId)}/read-progress`;
+        next.addEventListener('click', function () {
+            if (typeof fetch !== 'function') return;
+            var url = '/api/v1/books/' + encodeURIComponent(update.bookId) + '/read-progress';
             next.disabled = true;
-            try {
-                const response = await fetch(url, completed ? {method: 'DELETE', headers} : {
+            var options = completed
+                ? {method: 'DELETE', headers: copyHeaders(headers)}
+                : {
                     method: 'PATCH',
-                    headers: {...headers, 'Content-Type': 'application/json'},
-                    body: JSON.stringify({completed: true}),
-                });
-                if (response.ok && next.isConnected) window.dispatchEvent(new PopStateEvent('popstate'));
-            } catch (_) {
-                // The control remains available for a subsequent attempt.
-            } finally {
+                    headers: copyHeaders(headers, 'Content-Type', 'application/json'),
+                    body: JSON.stringify({completed: true})
+                };
+            fetch(url, options).then(function (response) {
+                if (response && response.ok && isNodeConnected(next)) {
+                    window.dispatchEvent(new PopStateEvent('popstate'));
+                }
                 next.disabled = false;
-            }
+            }, function () {
+                next.disabled = false;
+            });
         });
-        button.replaceWith(next);
+        if (button.parentNode && typeof button.parentNode.replaceChild === 'function') {
+            button.parentNode.replaceChild(next, button);
+        }
     }
 
     function refreshVisibleBooks(updates, headers) {
-        for (const link of document.querySelectorAll('a[href^="/reader/series/"]')) {
-            const url = new URL(link.href);
-            const id = url.pathname.match(/^\/reader\/series\/[^/]+\/book\/([A-Za-z0-9_-]+)\/?$/)?.[1];
-            const update = updates.get(id);
-            if (!update || url.searchParams.has('incognito')) continue;
-            const {page, total} = update;
-            const done = update.completed ?? (page >= total);
-            const progress = badgeText(page, total);
-            url.searchParams.set('page', done ? 1 : page);
+        var links = document.querySelectorAll('a[href^="/reader/series/"]');
+        for (var i = 0; i < links.length; i++) {
+            var link = links[i];
+            var url;
+            try {
+                url = new URL(link.href);
+            } catch (err) {
+                continue;
+            }
+            var match = url.pathname.match(/^\/reader\/series\/[^/]+\/book\/([A-Za-z0-9_-]+)\/?$/);
+            var id = match ? match[1] : null;
+            var update = (id && hasOwn(updates, id)) ? updates[id] : null;
+            if (!update || (url.searchParams && url.searchParams.has('incognito'))) continue;
+            var page = update.page;
+            var total = update.total;
+            var done = isCompleted(update);
+            var progress = badgeText(page, total);
+            if (url.searchParams) {
+                url.searchParams.set('page', done ? '1' : String(page));
+            }
             link.href = url.pathname + url.search + url.hash;
-            const row = link.closest('[data-book-row], [data-book-card], .detail-hero, .history-main, .history-sub-item');
-            if (row?.matches('[data-book-row]')) {
-                const badge = row.querySelector('.volume-meta .badge');
-                if (badge) {
-                    badge.className = done ? 'badge badge-success' : 'badge badge-accent';
-                    badge.textContent = done ? '已读' : progress;
+            var row = typeof link.closest === 'function'
+                ? link.closest('[data-book-row], [data-book-card], .detail-hero, .history-main, .history-sub-item')
+                : null;
+            if (matchesSelector(row, '[data-book-row]')) {
+                var rowBadge = row.querySelector('.volume-meta .badge');
+                if (rowBadge) {
+                    rowBadge.className = done ? 'badge badge-success' : 'badge badge-accent';
+                    rowBadge.textContent = done ? '已读' : progress;
                 }
                 link.textContent = done ? '阅读' : '继续读';
                 replaceMarkAction(row, update, headers);
-            } else if (row?.matches('[data-book-card]')) {
-                const cover = row.querySelector('.poster-thumb');
+            } else if (matchesSelector(row, '[data-book-card]')) {
+                var cover = row.querySelector('.poster-thumb');
                 if (cover) {
-                    const badge = cover.querySelector('.poster-badge-top-right') || cover.appendChild(node('span', ''));
-                    badge.className = 'poster-badge-top-right' + (done ? ' is-read' : '');
-                    badge.textContent = done ? '已读' : `${page}/${total}`;
-                    let bar = cover.querySelector('.poster-progress-bar span');
+                    var cardBadge = cover.querySelector('.poster-badge-top-right') || cover.appendChild(node('span', '', ''));
+                    cardBadge.className = 'poster-badge-top-right' + (done ? ' is-read' : '');
+                    cardBadge.textContent = done ? '已读' : (page + '/' + total);
+                    var bar = cover.querySelector('.poster-progress-bar span');
                     if (!bar) {
-                        bar = node('span', '');
-                        cover.appendChild(node('div', 'poster-progress-bar')).appendChild(bar);
+                        bar = node('span', '', '');
+                        cover.appendChild(node('div', 'poster-progress-bar', '')).appendChild(bar);
                     }
-                    bar.style.width = `${Math.min(100, Math.round(page * 100 / total))}%`;
+                    var pct = total > 0 ? Math.min(100, Math.round(page * 100 / total)) : 0;
+                    bar.style.width = pct + '%';
                 }
                 link.textContent = done ? '阅读' : '继续读';
                 replaceMarkAction(row, update, headers);
-            } else if (row?.matches('.history-main, .history-sub-item')) {
-                const badge = row.querySelector('.badge-accent, .badge-success');
-                if (badge) {
-                    badge.className = done ? 'badge badge-success' : 'badge badge-accent';
-                    badge.textContent = done ? '已读完' : progress;
+            } else if (matchesSelector(row, '.history-main, .history-sub-item')) {
+                var histBadge = row.querySelector('.badge-accent, .badge-success');
+                if (histBadge) {
+                    histBadge.className = done ? 'badge badge-success' : 'badge badge-accent';
+                    histBadge.textContent = done ? '已读完' : progress;
                 }
-            } else if (row?.matches('.detail-hero') && link.matches('.detail-cta > a') &&
+            } else if (matchesSelector(row, '.detail-hero') && matchesSelector(link, '.detail-cta > a') &&
                 row.querySelector('#book-cover-img')) {
-                link.textContent = done ? '▶ 立即在线阅读' : `▶ 继续阅读（第 ${page} 页）`;
-                const badges = row.querySelector('.detail-badges');
-                if (badges) {
-                    const badge = [...badges.querySelectorAll('.badge')].find(
-                        item => /^(已读完|第 \d.*页|阅读至第)/.test(item.textContent.trim()),
-                    ) || badges.appendChild(node('span', ''));
-                    badge.className = done ? 'badge badge-success' : 'badge badge-accent';
-                    badge.textContent = done ? '已读完' : progress;
+                link.textContent = done ? '▶ 立即在线阅读' : ('▶ 继续阅读（第 ' + page + ' 页）');
+                var detailBadges = row.querySelector('.detail-badges');
+                if (detailBadges) {
+                    var badgeItems = detailBadges.querySelectorAll('.badge');
+                    var detailBadge = null;
+                    for (var j = 0; j < badgeItems.length; j++) {
+                        if (/^(已读完|第 \d.*页|阅读至第)/.test(badgeItems[j].textContent.trim())) {
+                            detailBadge = badgeItems[j];
+                            break;
+                        }
+                    }
+                    if (!detailBadge) {
+                        detailBadge = detailBadges.appendChild(node('span', '', ''));
+                    }
+                    detailBadge.className = done ? 'badge badge-success' : 'badge badge-accent';
+                    detailBadge.textContent = done ? '已读完' : progress;
                 }
                 replaceMarkAction(row, update, headers);
             }
         }
     }
 
-    async function refreshContinue(userId, headers) {
+    function refreshContinue(userId, headers) {
         if (hasNativeReaderReturnHandler()) return;
-        const target = document.getElementById('home-continue');
+        if (typeof fetch !== 'function') return;
+        var target = document.getElementById('home-continue');
         if (!target || location.pathname !== '/') return;
-        const raw = localStorage.getItem(`fk115_display.${userId}.homeContinueSize`);
-        const size = raw == null ? 8 : Math.max(0, Math.min(24, Number(raw)));
+        var raw = localStorage.getItem('fk115_display.' + userId + '.homeContinueSize');
+        var size = raw == null ? 8 : Math.max(0, Math.min(24, Number(raw)));
         if (!size) return;
-        const merge = localStorage.getItem('fk115_merge_bangumi') === '1' ? 1 : 0;
-        const response = await fetch(`/admin/api/bookshelf/continue-reading?size=${size}&merge_bangumi=${merge}`, {headers});
-        if (!response.ok) return;
-        const {content} = await response.json();
-        if (hasNativeReaderReturnHandler() || !target.isConnected || location.pathname !== '/') return;
-        if (!content?.length) {
-            target.replaceChildren();
-            return;
-        }
-        const section = node('section', 'section-block');
-        const heading = node('div', 'section-head');
-        heading.append(node('h2', '', '继续阅读'));
-        const cards = node('div', 'continue-grid');
-        section.append(heading, cards);
-        for (const group of content) {
-            const book = group.primary || group;
-            if (!book.id || !book.seriesId) continue;
-            const seriesId = encodeURIComponent(book.seriesId);
-            const page = book.readProgress?.page || 1;
-            const seriesUrl = `/series/${seriesId}${group.mergedByBangumi && group.bgmSubjectId ? '?versions=1' : ''}`;
-            const seriesTitle = book.seriesTitle || book.name || '未命名';
-            const cover = node('a', '');
-            cover.href = seriesUrl;
-            cover.setAttribute('data-nav', '');
-            const image = node('img', '');
-            image.src = `/api/v1/series/${seriesId}/thumbnail`;
-            image.alt = '';
-            image.loading = 'lazy';
-            cover.append(image);
+        var merge = localStorage.getItem('fk115_merge_bangumi') === '1' ? 1 : 0;
+        fetch('/admin/api/bookshelf/continue-reading?size=' + size + '&merge_bangumi=' + merge, {headers: headers})
+            .then(function (response) {
+                if (!response || !response.ok) return null;
+                return response.json();
+            })
+            .then(function (payload) {
+                if (!payload) return;
+                var content = payload.content;
+                if (hasNativeReaderReturnHandler() || !isNodeConnected(target) || location.pathname !== '/') return;
+                if (!content || !content.length) {
+                    setOnlyChild(target, null);
+                    return;
+                }
+                var section = node('section', 'section-block', '');
+                var heading = node('div', 'section-head', '');
+                heading.appendChild(node('h2', '', '继续阅读'));
+                var cards = node('div', 'continue-grid', '');
+                section.appendChild(heading);
+                section.appendChild(cards);
+                for (var i = 0; i < content.length; i++) {
+                    var group = content[i];
+                    var book = (group && group.primary) ? group.primary : group;
+                    if (!book || !book.id || !book.seriesId) continue;
+                    var seriesId = encodeURIComponent(book.seriesId);
+                    var page = (book.readProgress && book.readProgress.page) ? book.readProgress.page : 1;
+                    var seriesUrl = '/series/' + seriesId +
+                        (group.mergedByBangumi && group.bgmSubjectId ? '?versions=1' : '');
+                    var seriesTitle = book.seriesTitle || book.name || '未命名';
+                    var cover = node('a', '', '');
+                    cover.href = seriesUrl;
+                    cover.setAttribute('data-nav', '');
+                    var image = node('img', '', '');
+                    image.src = '/api/v1/series/' + seriesId + '/thumbnail';
+                    image.alt = '';
+                    image.loading = 'lazy';
+                    cover.appendChild(image);
 
-            const info = node('div', 'continue-info');
-            const series = node('a', 'continue-series', seriesTitle);
-            series.href = seriesUrl;
-            series.title = seriesTitle;
-            series.setAttribute('data-nav', '');
-            const volume = node('div', 'continue-book', book.metadata?.title || book.name);
-            volume.title = volume.textContent;
-            const badges = node('div', 'continue-badges');
-            badges.append(node('span', 'badge badge-accent', badgeText(page, book.media?.pagesCount)));
-            if (group.otherInProgressCount > 0) {
-                badges.append(node('span', 'badge', `另有 ${group.otherInProgressCount} 卷在读`));
-            }
-            info.append(series, volume, badges);
+                    var info = node('div', 'continue-info', '');
+                    var series = node('a', 'continue-series', seriesTitle);
+                    series.href = seriesUrl;
+                    series.title = seriesTitle;
+                    series.setAttribute('data-nav', '');
+                    var volumeTitle = (book.metadata && book.metadata.title) ? book.metadata.title : book.name;
+                    var volume = node('div', 'continue-book', volumeTitle);
+                    volume.title = volume.textContent;
+                    var badges = node('div', 'continue-badges', '');
+                    var pagesCount = (book.media && book.media.pagesCount) ? book.media.pagesCount : 0;
+                    badges.appendChild(node('span', 'badge badge-accent', badgeText(page, pagesCount)));
+                    if (group.otherInProgressCount > 0) {
+                        badges.appendChild(node('span', 'badge', '另有 ' + group.otherInProgressCount + ' 卷在读'));
+                    }
+                    info.appendChild(series);
+                    info.appendChild(volume);
+                    info.appendChild(badges);
 
-            const read = node('a', 'btn btn-primary btn-sm', '继续读');
-            read.href = `/reader/series/${seriesId}/book/${encodeURIComponent(book.id)}?page=${page}`;
-            const card = node('div', 'continue-card');
-            card.append(cover, info, read);
-            cards.append(card);
-        }
-        target.replaceChildren(section);
+                    var read = node('a', 'btn btn-primary btn-sm', '继续读');
+                    read.href = '/reader/series/' + seriesId + '/book/' + encodeURIComponent(book.id) + '?page=' + page;
+                    var card = node('div', 'continue-card', '');
+                    card.appendChild(cover);
+                    card.appendChild(info);
+                    card.appendChild(read);
+                    cards.appendChild(card);
+                }
+                setOnlyChild(target, section);
+            }, function () {});
     }
 
-    window.addEventListener('mangaalpha:reader-return', event => {
+    window.addEventListener('mangaalpha:reader-return', function (event) {
         if (hasNativeReaderReturnHandler()) return;
-        const {userId, progress} = event.detail || {};
+        var detail = (event && event.detail) ? event.detail : {};
+        var userId = detail.userId;
+        var progress = detail.progress;
         if (!userId || !Array.isArray(progress) || !progress.length) return;
-        const updates = new Map(progress.map(entry => [entry.bookId, entry]));
-        const headers = {'X-FK115-User-Id': userId, 'X-FK115-UI': '1'};
+        var updates = {};
+        for (var i = 0; i < progress.length; i++) {
+            var entry = progress[i];
+            if (entry && entry.bookId) {
+                updates[entry.bookId] = entry;
+            }
+        }
+        var headers = {'X-FK115-User-Id': userId, 'X-FK115-UI': '1'};
         refreshVisibleBooks(updates, headers);
-        refreshContinue(userId, headers).catch(() => {});
+        refreshContinue(userId, headers);
     });
 })();

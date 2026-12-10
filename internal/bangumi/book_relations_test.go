@@ -318,3 +318,69 @@ func TestRefreshBookCandidatesUsesCurrentOnlineRating(t *testing.T) {
 		t.Fatalf("live candidate = %+v (%t, %v), requests = %v", fresh, found, err, calls)
 	}
 }
+
+func TestArchiveBookRelationsIsolatesVersion1010FromAutomaticRelated(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ver1010.zip")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(file)
+	for name, content := range map[string]string{
+		"subject.jsonlines": `
+{"id":100,"type":1,"platform":1001,"name":"SLAM DUNK","name_cn":"灌篮高手","series":true}
+{"id":101,"type":1,"platform":1001,"name":"SLAM DUNK (1)","name_cn":"灌篮高手 (1)"}
+{"id":200,"type":1,"platform":1001,"name":"SLAM DUNK 完全版","name_cn":"灌篮高手 完全版","series":true}
+{"id":201,"type":1,"platform":1001,"name":"SLAM DUNK 完全版 (1)","name_cn":"灌篮高手 完全版 (1)"}
+{"id":300,"type":1,"platform":1001,"name":"SLAM DUNK 番外篇","name_cn":"灌篮高手 番外篇"}
+`,
+		"subject-relations.jsonlines": `
+{"subject_id":100,"related_subject_id":101,"relation_type":1003,"order":1}
+{"subject_id":100,"related_subject_id":200,"relation_type":1010,"order":2}
+{"subject_id":200,"related_subject_id":201,"relation_type":1003,"order":1}
+{"subject_id":100,"related_subject_id":300,"relation_type":1007,"order":3}
+`,
+	} {
+		entry, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(strings.TrimSpace(content) + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.ImportFromZipFile(ctx, path, "ver1010", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	auto, complete, err := a.bookRelations(ctx, 100, true)
+	if err != nil || !complete {
+		t.Fatalf("auto relations err=%v complete=%v", err, complete)
+	}
+	if len(auto.Related) != 1 || auto.Related[0].SubjectID != 300 {
+		t.Fatalf("1010 must not enter auto.Related; got %+v", auto.Related)
+	}
+	if len(auto.Versions) != 1 || auto.Versions[0].SubjectID != 200 ||
+		len(auto.Versions[0].SubTankobons) != 1 || auto.Versions[0].SubTankobons[0].SubjectID != 201 {
+		t.Fatalf("expected 1010 series 200 with SubTankobon 201 in Versions, got %+v", auto.Versions)
+	}
+
+	all, _, err := a.bookRelations(ctx, 100, false)
+	if err != nil || len(all.Related) != 2 || len(all.Versions) != 0 {
+		t.Fatalf("non-automatic BookCandidates should keep 1010 in Related: %+v err=%v", all, err)
+	}
+}

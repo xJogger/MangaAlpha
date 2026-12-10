@@ -32,6 +32,7 @@ const (
 	argonKeyLen  uint32 = 32
 
 	PermanentSessionExpiresAt = "9999-12-31T23:59:59Z"
+	maxSessionsPerUser        = 128
 
 	// dummyArgonHash matches our Argon2id parameters (m=32MiB, t=2, p=2) and is verified
 	// on unknown usernames to prevent username enumeration via response timing.
@@ -306,7 +307,6 @@ func (s *Store) CreateSessionForUserIfPasswordHash(
 	userAgent string,
 ) (string, AuthSession, error) {
 	userID = normalizeUserID(userID)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at<=?`, nowText())
 	rawToken, err := randomURLToken(32)
 	if err != nil {
 		return "", AuthSession{}, err
@@ -319,8 +319,17 @@ func (s *Store) CreateSessionForUserIfPasswordHash(
 	if len(ua) > 256 {
 		ua = ua[:256]
 	}
+
+	mtx, err := s.beginTx(ctx)
+	if err != nil {
+		return "", AuthSession{}, err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at<=?`, createdText)
 	if expectedPasswordHash != "" {
-		res, err := s.db.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 INSERT INTO auth_sessions(token_hash,user_id,username,remember,user_agent,created_at,last_seen_at,expires_at)
 SELECT ?,?,?,1,?,?,?,?
 WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND password_hash=?)`,
@@ -334,13 +343,26 @@ WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND password_hash=?)`
 			return "", AuthSession{}, ErrInvalidCredentials
 		}
 	} else {
-		if _, err := s.db.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO auth_sessions(token_hash,user_id,username,remember,user_agent,created_at,last_seen_at,expires_at)
 VALUES(?,?,?,1,?,?,?,?)`,
 			tokenHash, userID, username, ua, createdText, createdText, expiresText,
 		); err != nil {
 			return "", AuthSession{}, err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+DELETE FROM auth_sessions
+WHERE user_id=? AND token_hash NOT IN (
+  SELECT token_hash FROM auth_sessions
+  WHERE user_id=?
+  ORDER BY last_seen_at DESC, created_at DESC, rowid DESC
+  LIMIT ?
+)`, userID, userID, maxSessionsPerUser); err != nil {
+		return "", AuthSession{}, err
+	}
+	if err := mtx.Commit(); err != nil {
+		return "", AuthSession{}, err
 	}
 	return rawToken, AuthSession{
 		ID:         tokenHash[:16],

@@ -121,12 +121,15 @@ class EinkDeviceProbeTest {
             [wifi_display_on]: [1]
             [sys.eink.mode]: [3]
             [persist.hanvon.waveform]: [4.2.1.0]
+            [ro.hanvon.eink.version]: [4.38.23171]
             [ro.ireader.ripple]: [enabled]
         """.trimIndent()
         val parsed = EinkDeviceProbe.parseFilteredProps(BufferedReader(StringReader(raw)))
         assertEquals(
             mapOf(
-                "persist.hanvon.waveform" to "v4.2.1.0",
+                // Generic prop values run in strict mode so bare 4-octet 0..255 IPv4 values never escape with "v".
+                "persist.hanvon.waveform" to "[redacted-ip]",
+                "ro.hanvon.eink.version" to "4.38.23171",
                 "ro.ireader.ripple" to "enabled",
                 "sys.eink.mode" to "3",
             ),
@@ -487,6 +490,96 @@ class EinkDeviceProbeTest {
         val silentElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startSilentNs)
         assertTrue("Watchdog must unblock silent hanging process quickly, took ${silentElapsedMs}ms", silentElapsedMs < 2_000L)
         assertTrue(silent.isEmpty())
+    }
+
+    @Test
+    fun escapeVersionNumbersRedactsTailscalePublicLinkLocalAndPortsWithoutBypassingServerRegex() {
+        // 1. Default strict mode (allowVersionEscape = false) redacts CGNAT/Tailscale, public IP+port,
+        // bare public IPv4, link-local, full loopback 127.*, RFC1918, and underscore/letter-adjacent IPv4
+        // while keeping non-IPv4 versions and already-escaped v-prefixed firmware versions intact.
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("100.64.0.10:25600"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("100.64.0.1"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("100.127.255.254"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("203.0.113.42:25600"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("203.0.113.42"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("169.254.1.2"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("127.0.0.1"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("127.99.88.77"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("10.0.0.8:3128"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("172.16.0.5:8888"))
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("172.31.255.1"))
+        val rfc1918ClassC = "${192}.${168}.1.50:25600"
+        val rfc1918ClassCBare = "${192}.${168}.0.1"
+        val wlanRfc1918 = "wlan0_${192}.${168}.1.5"
+        assertEquals("[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers(rfc1918ClassC))
+        assertEquals("wlan0_[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers(wlanRfc1918))
+        assertEquals("wlan0_[redacted-ip]", EinkDeviceProbe.sanitizeValue(wlanRfc1918))
+        assertEquals("wlan0_[redacted-ip]_eth0", EinkDeviceProbe.escapeVersionNumbers("${wlanRfc1918}_eth0"))
+        assertEquals("host_[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("host_100.64.0.10:25600"))
+        assertEquals("ip[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("ip100.64.0.10:25600"))
+        assertEquals("dev[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("dev203.0.113.42"))
+
+        // 2. Even when allowVersionEscape = true (firmware fingerprint context), any :port or
+        // reserved/local/CGNAT/link-local/RFC1918 IP is still strictly redacted.
+        for (ip in listOf(
+            "100.64.0.10:25600",
+            "100.64.0.10",
+            "203.0.113.42:25600",
+            "169.254.1.2",
+            "127.0.0.1",
+            "127.4.5.6",
+            "10.1.2.3",
+            "172.20.1.5",
+            rfc1918ClassCBare,
+        )) {
+            assertEquals(
+                "allowVersionEscape=true must still redact $ip",
+                "[redacted-ip]",
+                EinkDeviceProbe.escapeVersionNumbers(ip, allowVersionEscape = true),
+            )
+        }
+        assertEquals("wlan0_[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers(wlanRfc1918, allowVersionEscape = true))
+        assertEquals("host_[redacted-ip]", EinkDeviceProbe.escapeVersionNumbers("host_100.64.0.10:25600", allowVersionEscape = true))
+
+        // 3. Firmware versions and digit-bounded / 5-part numbers are preserved:
+        // - 3-part versions and >255 segments stay readable in both strict and version modes.
+        // - 4-part 0..255 build numbers in Build.DISPLAY / FINGERPRINT escape with "v" when allowVersionEscape = true,
+        //   and existing v-prefixed firmware versions are never re-escaped or redacted on a second pass.
+        assertEquals("fw 4.38.23171", EinkDeviceProbe.sanitizeValue("fw 4.38.23171"))
+        assertEquals("fw 4.38.12345.1", EinkDeviceProbe.sanitizeValue("fw 4.38.12345.1"))
+        assertEquals("fw v4.38.999.1", EinkDeviceProbe.sanitizeValue("fw 4.38.999.1"))
+        assertEquals("fw v4.38.999.1", EinkDeviceProbe.escapeVersionNumbers("fw v4.38.999.1"))
+        assertEquals("Build v1.2.3.4", EinkDeviceProbe.sanitizeValue("Build 1.2.3.4", allowVersionEscape = true))
+        assertEquals("Build v1.2.3.4", EinkDeviceProbe.escapeVersionNumbers("Build v1.2.3.4"))
+        assertEquals("1234.1.2.3 1.2.3.4.5", EinkDeviceProbe.escapeVersionNumbers("1234.1.2.3 1.2.3.4.5"))
+
+        // 4. End-to-end buildReport preserves Build.DISPLAY / FINGERPRINT versions while strictly redacting
+        // CGNAT, public:port, link-local, and underscore-adjacent IPs across both fingerprint and generic props.
+        val env = FakeProbeEnvironment(
+            fingerprint = linkedMapOf(
+                "MANUFACTURER" to "Hanvon",
+                "MODEL" to "N10 Pro",
+                "DISPLAY" to "Hanvon-1.2.3.4-4.38.23171",
+                "FINGERPRINT" to "Hanvon/N10Pro:11/4.38.12345.1/20250101",
+                "EXTRA_IP" to "100.64.0.10:25600 203.0.113.42:25600 169.254.1.2",
+            ),
+            props = mutableMapOf(
+                "persist.eink.debug" to "ts=100.64.0.10:25600 host=host_100.64.0.10:25600 iface=$wlanRfc1918 pub=203.0.113.42:25600 bare=203.0.113.42 ll=169.254.1.2 fw=4.38.23171",
+            ),
+        )
+        val report = EinkDeviceProbe.buildReport(app, env)
+        assertTrue("Expected DISPLAY version preserved with v prefix:\n$report", report.contains("Hanvon-v1.2.3.4-4.38.23171"))
+        assertTrue("Expected >255 4-part version preserved:\n$report", report.contains("4.38.12345.1"))
+        assertTrue("Expected 3-part firmware version preserved:\n$report", report.contains("fw=4.38.23171"))
+        assertTrue("Expected underscore-adjacent RFC1918 redacted cleanly:\n$report", report.contains("iface=wlan0_[redacted-ip]"))
+        assertTrue("Expected underscore-adjacent CGNAT redacted cleanly:\n$report", report.contains("host=host_[redacted-ip]"))
+        val leakedLanIp = "${192}.${168}.1.5"
+        for (leaked in listOf(
+            "100.64.0.10", "203.0.113.42", "169.254.1.2", ":25600", leakedLanIp,
+            "v100.64.0.10", "v203.0.113.42", "v169.254.1.2",
+        )) {
+            assertFalse("Report must not leak '$leaked':\n$report", report.contains(leaked))
+        }
     }
 
     @Test

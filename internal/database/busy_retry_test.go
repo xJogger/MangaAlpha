@@ -385,6 +385,8 @@ func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
 	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -433,6 +435,8 @@ func TestRecordBookDownloadOptionalCoalescingUnderWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	reopened.ftsStopCancel()
+	reopened.ftsWG.Wait()
 	persisted, ok, err := reopened.BookDownloadStats(ctx, "bk")
 	if err != nil || !ok || persisted.Bytes != 5*1024 || persisted.Samples != 5 || persisted.Duration != 10*time.Millisecond {
 		t.Fatalf("persisted BookDownloadStats after Close = %+v, ok=%v, err=%v", persisted, ok, err)
@@ -447,6 +451,8 @@ func TestRecordBookDownloadNonOptionalRequeueStartsWorkerAndPreservesQueuedOnNon
 		t.Fatal(err)
 	}
 	defer store.Close()
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
 	if err := store.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}

@@ -1431,7 +1431,8 @@
     const rawBook = detail.book || {};
     const b = typeof mergePendingBookProgress === 'function' ? mergePendingBookProgress(rawBook) : rawBook;
     const meta = b.metadata || {};
-    const rawBookMeta = detail.rawBookMeta ||= {};
+    if (!detail.rawBookMeta) detail.rawBookMeta = {};
+    const rawBookMeta = detail.rawBookMeta;
     const rp = b.readProgress;
     const pgCount = (b.media && b.media.pagesCount) || 0;
     const epubLayout = String(detail.epubLayout || b.epubLayout || '').trim();

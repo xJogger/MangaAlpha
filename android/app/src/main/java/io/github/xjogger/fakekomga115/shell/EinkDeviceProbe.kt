@@ -195,7 +195,7 @@ object EinkDeviceProbe {
         // 2. Desensitized device fingerprint (no serial, no android_id, 4-segment versions escaped with v).
         sb.append("\n[DEVICE_FINGERPRINT]\n")
         for ((k, v) in env.deviceFingerprint()) {
-            sb.append(k).append('=').append(sanitizeValue(v)).append('\n')
+            sb.append(k).append('=').append(sanitizeValue(v, allowVersionEscape = true)).append('\n')
         }
 
         // 3. Filtered properties (strict whitelist + blacklist).
@@ -516,29 +516,47 @@ object EinkDeviceProbe {
     }
 
     @JvmStatic
-    fun escapeVersionNumbers(text: String): String {
+    @JvmOverloads
+    fun escapeVersionNumbers(text: String, allowVersionEscape: Boolean = false): String {
         if (text.isEmpty()) return ""
         return RE_FOUR_PART_NUM.replace(text) { match ->
-            val a = match.groupValues[1].toIntOrNull() ?: return@replace "v${match.value}"
-            val b = match.groupValues[2].toIntOrNull() ?: return@replace "v${match.value}"
-            val c = match.groupValues[3].toIntOrNull() ?: return@replace "v${match.value}"
-            val isPrivateIp = a == 10 ||
+            val a = match.groupValues[1].toIntOrNull() ?: return@replace match.value
+            val b = match.groupValues[2].toIntOrNull() ?: return@replace match.value
+            val c = match.groupValues[3].toIntOrNull() ?: return@replace match.value
+            val d = match.groupValues[4].toIntOrNull() ?: return@replace match.value
+            val hasPort = match.groupValues[5].isNotEmpty()
+            val start = match.range.first
+            val hasVersionPrefix = start > 0 &&
+                (text[start - 1] == 'v' || text[start - 1] == 'V') &&
+                (start == 1 || !text[start - 2].isLetterOrDigit())
+            val isValidIPv4 = a in 0..255 && b in 0..255 && c in 0..255 && d in 0..255
+            if (!isValidIPv4) {
+                return@replace if (hasPort) "[redacted-ip]" else if (hasVersionPrefix) match.value else "v${match.value}"
+            }
+            val isReservedOrPrivateIp = a == 10 ||
+                a == 127 ||
                 (a == 192 && b == 168) ||
                 (a == 172 && b in 16..31) ||
-                (a == 127 && b == 0 && c == 0)
-            if (isPrivateIp) "[redacted-ip]" else "v${match.value}"
+                (a == 100 && b in 64..127) ||
+                (a == 169 && b == 254)
+            if (hasPort || isReservedOrPrivateIp) {
+                return@replace "[redacted-ip]"
+            }
+            if (hasVersionPrefix) return@replace match.value
+            if (allowVersionEscape) "v${match.value}" else "[redacted-ip]"
         }
     }
 
     @JvmStatic
-    fun sanitizeValue(raw: String?): String {
+    @JvmOverloads
+    fun sanitizeValue(raw: String?, allowVersionEscape: Boolean = false): String {
         if (raw == null) return ""
         var s = raw.replace('\r', ' ').replace('\n', ' ').trim()
         if (s.isEmpty()) return ""
         s = RE_URL.matcher(s).replaceAll("[redacted-url]")
         s = RE_SECRET_KV.matcher(s).replaceAll("[redacted-kv]")
         s = RE_PRIVATE_PATH.matcher(s).replaceAll("[redacted-path]")
-        s = escapeVersionNumbers(s)
+        s = escapeVersionNumbers(s, allowVersionEscape)
         if (s.length > MAX_VALUE_LEN) {
             s = s.substring(0, MAX_VALUE_LEN) + "..."
         }
@@ -551,7 +569,7 @@ object EinkDeviceProbe {
         var s = RE_URL.matcher(raw).replaceAll("[redacted-url]")
         s = RE_SECRET_KV.matcher(s).replaceAll("[redacted-kv]")
         s = RE_PRIVATE_PATH.matcher(s).replaceAll("[redacted-path]")
-        s = escapeVersionNumbers(s)
+        s = escapeVersionNumbers(s, allowVersionEscape = false)
         return s
     }
 
@@ -1120,7 +1138,7 @@ object EinkDeviceProbe {
 
     private val RE_GETPROP_LINE = Regex("^\\[([^\\]]+)]: \\[(.*)]$")
 
-    private val RE_FOUR_PART_NUM = Regex("(?<![A-Za-z0-9_])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![A-Za-z0-9_])")
+    private val RE_FOUR_PART_NUM = Regex("(?<![0-9.])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?::(\\d{1,5}))?(?![0-9.])")
 
     private val RE_URL = java.util.regex.Pattern.compile("(?i)\\b(?:https?|socks5h?|content|file)://[^\\s\"'<>]+")
 

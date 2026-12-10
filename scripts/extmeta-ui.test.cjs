@@ -1772,7 +1772,16 @@ test('library cards group batch actions, offer metadata scraping, and run from t
 
   const warnBanner = libsDOM.find((el) => el.hasClass('extmeta-warn-banner'));
   assert.ok(warnBanner, 'expected chain change warning banner');
-  assert.equal(warnBanner.findAll((el) => el.tag === 'button').length, 0, 'chain change banner must not render a standalone rematch button');
+  const warnBannerButtons = warnBanner.findAll((el) => el.tag === 'button');
+  assert.equal(
+    warnBannerButtons.some((btn) => /重匹配/.test(normText(btn.textContent))),
+    false,
+    'chain change banner must not render a standalone rematch button',
+  );
+  assert.ok(
+    warnBannerButtons.some((btn) => btn.attrs.get('id') === 'lib-chain-dismiss-all'),
+    'chain change banner must render dismiss-all button',
+  );
 
   const normalActions = getLibraryCardActions(normalCard);
   const unionActions = getLibraryCardActions(unionCard);
@@ -2139,7 +2148,9 @@ test('chain change warning, Bangumi tankobon reimport and importCovers work end-
   const rematchDOM = parseRenderedHTML(h.body.innerHTML);
   const rematchBanner = rematchDOM.find((el) => el.hasClass('extmeta-warn-banner'));
   assert.ok(rematchBanner);
-  assert.equal(rematchBanner.findAll((el) => el.tag === 'button').length, 0);
+  const rematchBannerButtons = rematchBanner.findAll((el) => el.tag === 'button');
+  assert.equal(rematchBannerButtons.some((btn) => /重匹配/.test(normText(btn.textContent))), false);
+  assert.ok(rematchBannerButtons.some((btn) => btn.attrs.get('id') === 'lib-chain-dismiss-all'));
   const lib1Actions = getLibraryCardActions(findLibraryCardNode(rematchDOM, 'lib-1'));
   assert.equal(
     getTopLevelActionLabels(lib1Actions).some((label) => /重匹配/.test(label)),

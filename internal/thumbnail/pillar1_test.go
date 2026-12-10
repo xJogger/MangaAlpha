@@ -473,6 +473,24 @@ VALUES(?,?,0,'bangumi','')`, id, 5000+i); err != nil {
 		}
 	}
 
+	waitBgmSlotQueued := func(subj int64, wantQueued bool) {
+		t.Helper()
+		key := fmt.Sprintf("pub:%s", filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subj)))
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			svc.bgmSlots.mu.Lock()
+			_, queued := svc.bgmSlots.byKey[key]
+			svc.bgmSlots.mu.Unlock()
+			if queued == wantQueued {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("subject %d queued=%v, want %v", subj, queued, wantQueued)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
 	// 2. While all 10 slots are full, GetForThumbnail for subject 5011 must return ErrCoverWarming
 	// quickly (~60ms queuedForegroundBudget), NOT waiting the full 1500ms foregroundBudget!
 	t0 := time.Now()
@@ -484,40 +502,32 @@ VALUES(?,?,0,'bangumi','')`, id, 5000+i); err != nil {
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("queued GetForThumbnail took %v, expected fast return (~60ms)", elapsed)
 	}
+	waitBgmSlotQueued(5011, true)
 
 	// 3. Enqueue 5012 and 5013 (background warming), plus 5014 whose foreground ctx cancels immediately while queued.
 	_, _, err = svc.GetForThumbnail(ctx, "scroll-s-12")
 	if err != ErrCoverWarming {
 		t.Fatalf("5012 err=%v", err)
 	}
+	waitBgmSlotQueued(5012, true)
 	_, _, err = svc.GetForThumbnail(ctx, "scroll-s-13")
 	if err != ErrCoverWarming {
 		t.Fatalf("5013 err=%v", err)
 	}
+	waitBgmSlotQueued(5013, true)
 	abortCtx, abortCancel := context.WithCancel(ctx)
 	abortDone := make(chan error, 1)
 	go func() {
 		_, _, err := svc.GetForThumbnail(abortCtx, "scroll-s-14")
 		abortDone <- err
 	}()
-	// Wait until 5014 is queued in bgmSlots, then abort it.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		svc.bgmSlots.mu.Lock()
-		_, queued := svc.bgmSlots.byKey["pub:"+filepath.Join(svc.bgmDir, "bgm_5014.jpg")]
-		svc.bgmSlots.mu.Unlock()
-		if queued {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("5014 did not enqueue")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Wait until 5014 is queued in bgmSlots, then abort it and verify it leaves the LIFO stack.
+	waitBgmSlotQueued(5014, true)
 	abortCancel()
 	if err := <-abortDone; err != context.Canceled {
 		t.Fatalf("aborted queued request err=%v, want context.Canceled", err)
 	}
+	waitBgmSlotQueued(5014, false)
 
 	// 4. Release 1 slot (5001): LIFO must grant it to 5013 (latest non-aborted queued cover), NOT 5011 or aborted 5014!
 	close(gates[5001])

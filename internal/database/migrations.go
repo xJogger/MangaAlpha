@@ -234,7 +234,13 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureSeriesBooksMetadata(db); err != nil {
 		return err
 	}
-	return ensureKoboV41Migration(db)
+	if err := ensureKoboV41Migration(db); err != nil {
+		return err
+	}
+	if err := ensureExternalIngestLogsTable(db); err != nil {
+		return err
+	}
+	return ensureV42ClearStaleChainReminders(db)
 }
 
 const readingDirectionMigrationKey = "migration_v362_reading_direction_default_done"
@@ -443,6 +449,7 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_series_lib_sort_cre ON series(library_id, sort_created_at DESC, name COLLATE NOCASE, id)`,
 			`CREATE INDEX IF NOT EXISTS idx_series_sort_mod ON series(sort_modified_at DESC, name COLLATE NOCASE, id, library_id)`,
 			`CREATE INDEX IF NOT EXISTS idx_series_sort_cre ON series(sort_created_at DESC, name COLLATE NOCASE, id, library_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_series_library_relpath ON series(library_id, relative_path)`,
 		} {
 			if _, err := db.Exec(stmt); err != nil {
 				return err
@@ -453,6 +460,9 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 		return err
 	} else if exists {
 		if _, err := db.Exec(booksPerformanceIndexes); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_library_parent_cid ON books(library_id, parent_cid)`); err != nil {
 			return err
 		}
 	}
@@ -2017,6 +2027,49 @@ CREATE TABLE IF NOT EXISTS kobo_comic_page_maps (
 CREATE INDEX IF NOT EXISTS idx_kobo_comic_page_maps_book ON kobo_comic_page_maps(book_id);
 `); err != nil {
 		return err
+	}
+	return mtx.Commit()
+}
+
+const clearStaleChainRemindersMigrationKey = "migration_v42_clear_stale_chain_reminders"
+
+func ensureExternalIngestLogsTable(db *sql.DB) error {
+	ctx := context.Background()
+	mtx, err := beginDBTx(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	if _, err := mtx.tx.ExecContext(ctx, externalIngestLogsSchema); err != nil {
+		return err
+	}
+	return mtx.Commit()
+}
+
+func ensureV42ClearStaleChainReminders(db *sql.DB) error {
+	ctx := context.Background()
+	mtx, err := beginDBTx(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+
+	var done bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM settings WHERE key=?)`, clearStaleChainRemindersMigrationKey).Scan(&done); err != nil {
+		return err
+	}
+	if !done {
+		now := nowText()
+		if _, err := tx.ExecContext(ctx, `
+UPDATE library_metadata_chain_state
+SET applied_chain_version=chain_version,updated_at=?
+WHERE chain_version<>'' AND applied_chain_version<>chain_version`, now); err != nil {
+			return err
+		}
+		if err := upsertSetting(ctx, tx, clearStaleChainRemindersMigrationKey, "1", now); err != nil {
+			return err
+		}
 	}
 	return mtx.Commit()
 }

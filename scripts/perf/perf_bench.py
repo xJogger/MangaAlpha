@@ -705,7 +705,8 @@ def warm_catalog(session, search):
     for path in SHELF:
         for sort, size in (("lastModifiedDate,desc", 36), ("lastModifiedDate,desc", 18),
                            ("createdDate,desc", 12), ("lastModifiedDate,desc", 26),
-                           ("createdDate,desc", 20)):
+                           ("createdDate,desc", 20), ("lastModifiedDate,desc", 28),
+                           ("createdDate,desc", 22)):
             params = {"size": size, "sort": sort, "page": 0}
             if path == SHELF[1]:
                 params["merge_bangumi"] = 1
@@ -778,13 +779,13 @@ def book_ready(page):
 
 def admin_suite(session, dav, results, profile, version, number, error_type):
     page = session.page
-    # These render targets are shared by v3.7.0, v3.8.0 and the candidate.
+    # These render targets cover v3.7.0, v3.8.0 and v4.x candidates.
     for name, route, api_path, ready in (
         ("overview", "/admin", "/admin/api/status", ".stat-grid .stat-box .v"),
         ("settings", "/admin?tab=settings", "/admin/api/cache",
          '.stat-box:has([data-clear-cache="range"]) .v'),
         ("libraries", "/admin?tab=libraries", "/admin/api/libraries", "input[data-lib-select]"),
-        ("jobs", "/admin?tab=jobs", "/admin/api/scans", "#jobs-scan-card"),
+        ("jobs", "/admin?tab=jobs", "/admin/api/scans", ":is(#job-sec-scans, #jobs-scan-card)"),
     ):
         key = (profile, f"admin.{name}", version, number)
         with measure(session, dav, results, key, error_type, browsing=True) as phase:

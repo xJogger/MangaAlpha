@@ -272,17 +272,23 @@ async function bakeToEntry(
             priority: bake.priority,
             signal: bake.controller.signal,
         });
-        if (bake.cancelled) throw abortError(bake.controller.signal.reason);
+        if (bake.cancelled || bake.controller.signal.aborted) {
+            throw abortError(bake.controller.signal.reason);
+        }
         const bakedUrl = URL.createObjectURL(result.blob);
         try {
             const decoded = await loadImageElement(bakedUrl, bake.controller.signal);
             await decoded.decode?.().catch(() => {});
         } catch (error) {
-            if (bake.cancelled || isAbortError(error)) {
+            if (bake.cancelled || bake.controller.signal.aborted || isAbortError(error)) {
                 URL.revokeObjectURL(bakedUrl);
                 throw error;
             }
             // Ignore pre-decode quirks on fallback renderers; the image element still displays the blob URL.
+        }
+        if (bake.cancelled || bake.controller.signal.aborted) {
+            URL.revokeObjectURL(bakedUrl);
+            throw abortError(bake.controller.signal.reason);
         }
         return {
             key: bake.key,
@@ -317,7 +323,12 @@ function createInflightBake(
     bake.promise = (async () => {
         try {
             const entry = await bakeToEntry(bake, inputSrc, customFilter, targetWidth, targetHeight);
-            if (!bake.cancelled) putFilterCache(entry);
+            if (!bake.cancelled && !bake.controller.signal.aborted) {
+                putFilterCache(entry);
+            } else {
+                URL.revokeObjectURL(entry.url);
+                throw abortError(bake.controller.signal.reason);
+            }
             return entry;
         } finally {
             if (inflightBakes.get(key) === bake) {
@@ -386,7 +397,7 @@ function joinInflightBake(
     });
 }
 
-function requestFilterBake(
+export function requestFilterBake(
     key: string,
     inputSrc: string,
     customFilter: ReaderCustomFilterLike,

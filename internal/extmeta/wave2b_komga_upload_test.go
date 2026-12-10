@@ -477,6 +477,10 @@ VALUES('aria',539,'https://bgm.example.test/539.jpg','auto','none','2026-01-01T0
 	if err := upstream.Close(); err != nil {
 		t.Fatal(err)
 	}
+	beforeSync, err := store.GetLibraryMetadataChainState(ctx, "lib-main")
+	if err != nil || !beforeSync.NeedsRematch {
+		t.Fatalf("expected pending chain reminder before sync: %+v %v", beforeSync, err)
+	}
 	syncManagerFixture(t, m, src, true, "success")
 
 	// Surface a genuine write error in scrape statistics.
@@ -488,8 +492,8 @@ BEGIN SELECT RAISE(ABORT,'fixture book write failure'); END`)
 		t.Fatal(err)
 	}
 	state, err := store.GetLibraryMetadataChainState(ctx, "lib-main")
-	if err != nil || !state.NeedsRematch {
-		t.Fatalf("source sync did not invalidate chain: %+v %v", state, err)
+	if err != nil || !state.NeedsRematch || state.ChainVersion != beforeSync.ChainVersion {
+		t.Fatalf("routine content sync should preserve existing chain version without spurious invalidation: before=%+v after=%+v err=%v", beforeSync, state, err)
 	}
 	waitForManager(t, func() bool {
 		for _, current := range m.ScrapeRuns() {

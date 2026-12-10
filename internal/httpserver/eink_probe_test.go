@@ -129,3 +129,75 @@ func TestPostEinkProbeAuthCSRFSizeLimitAndExport(t *testing.T) {
 		t.Fatal("expected HasEinkProbe=false after DELETE /admin/api/diagnostics")
 	}
 }
+
+func TestEinkProbeRedactsTailscalePublicLinkLocalAndPreservesEscapedVersions(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.ClaimAdmin(ctx, "owner", v33TestPassword); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := diagnostics.New(dir, false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := New(store, oneonefive.New(store, logger), nil, nil, nil, nil, nil, nil, RuntimeInfo{DataDir: dir}, logger).WithDiagnostics(rec)
+	handler := srv.Handler()
+
+	payload := map[string]string{
+		"deviceId": "hanvon-n10-pro",
+		"label":    "Hanvon N10 Pro",
+		"report": strings.Join([]string{
+			"[DEVICE_FINGERPRINT]",
+			"DISPLAY=Hanvon-v1.2.3.4-4.38.23171",
+			"FINGERPRINT=Hanvon/N10Pro:11/4.38.12345.1/20250101",
+			"[FILTERED_PROPS]",
+			"tailscale=100.88.12.34:25600",
+			"public=203.0.113.42:25600",
+			"bare_public=203.0.113.42",
+			"linklocal=169.254.1.2",
+		}, "\n"),
+	}
+	rawPayload, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "http://bookshelf.local/api/v1/eink/probe", strings.NewReader(string(rawPayload)))
+	req.SetBasicAuth("owner", v33TestPassword)
+	req.Header.Set("Origin", "http://bookshelf.local")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/eink/probe status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	expReq := httptest.NewRequest(http.MethodGet, "http://bookshelf.local/admin/api/diagnostics/export", nil)
+	expReq.SetBasicAuth("owner", v33TestPassword)
+	expW := httptest.NewRecorder()
+	handler.ServeHTTP(expW, expReq)
+	if expW.Code != http.StatusOK {
+		t.Fatalf("GET /admin/api/diagnostics/export status=%d body=%s", expW.Code, expW.Body.String())
+	}
+	exported := expW.Body.String()
+
+	for _, leaked := range []string{"100.88.12.34", "203.0.113.42", "169.254.1.2", ":25600"} {
+		if strings.Contains(exported, leaked) {
+			t.Fatalf("diagnostics export leaked %q:\n%s", leaked, exported)
+		}
+	}
+	for _, preserved := range []string{
+		"DISPLAY=Hanvon-v1.2.3.4-4.38.23171",
+		"FINGERPRINT=Hanvon/N10Pro:11/4.38.12345.1/20250101",
+		"tailscale=[redacted-ip]",
+		"public=[redacted-ip]",
+		"bare_public=[redacted-ip]",
+		"linklocal=[redacted-ip]",
+	} {
+		if !strings.Contains(exported, preserved) {
+			t.Fatalf("diagnostics export missing expected line %q:\n%s", preserved, exported)
+		}
+	}
+}

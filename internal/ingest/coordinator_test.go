@@ -1,0 +1,1299 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/scanner"
+	"github.com/xJogger/fake-komga-115/internal/webdav"
+)
+
+func openIngestTestStore(t *testing.T) *database.Store {
+	t.Helper()
+	store, err := database.Open(filepath.Join(t.TempDir(), "ingest.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+type fakeScraper struct {
+	mu    sync.Mutex
+	calls [][]string
+}
+
+func (f *fakeScraper) ScrapeSeriesIDsOffline(_ context.Context, seriesIDs []string) {
+	f.mu.Lock()
+	f.calls = append(f.calls, slices.Clone(seriesIDs))
+	f.mu.Unlock()
+}
+
+func (f *fakeScraper) allScraped() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, batch := range f.calls {
+		out = append(out, batch...)
+	}
+	return out
+}
+
+type fakeScanner struct {
+	mu        sync.Mutex
+	active    map[string]string
+	listeners []func(libraryID, runID, trigger, status string)
+}
+
+func newFakeScanner() *fakeScanner {
+	return &fakeScanner{active: make(map[string]string)}
+}
+
+func (f *fakeScanner) ActiveOrQueuedRunID(libraryID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active[libraryID]
+}
+
+func (f *fakeScanner) AddCompletionListener(fn func(libraryID, runID, trigger, status string)) {
+	f.mu.Lock()
+	f.listeners = append(f.listeners, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeScanner) setActive(libraryID, runID string) {
+	f.mu.Lock()
+	if runID == "" {
+		delete(f.active, libraryID)
+	} else {
+		f.active[libraryID] = runID
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeScanner) complete(libraryID, runID, status string) {
+	f.mu.Lock()
+	delete(f.active, libraryID)
+	cbs := slices.Clone(f.listeners)
+	f.mu.Unlock()
+	for _, fn := range cbs {
+		fn(libraryID, runID, "manual", status)
+	}
+}
+
+type fake115Client struct {
+	mu      sync.Mutex
+	byCID   map[string]oneonefive.FolderDetail
+	byPath  map[string]oneonefive.FolderDetail
+	listing map[string][]oneonefive.File
+	onCall  func(op, key string)
+}
+
+func newFake115Client() *fake115Client {
+	return &fake115Client{
+		byCID:   make(map[string]oneonefive.FolderDetail),
+		byPath:  make(map[string]oneonefive.FolderDetail),
+		listing: make(map[string][]oneonefive.File),
+	}
+}
+
+func (f *fake115Client) FolderInfoWithPaths(_ context.Context, cid string) (oneonefive.FolderDetail, error) {
+	f.mu.Lock()
+	cb := f.onCall
+	d, ok := f.byCID[cid]
+	f.mu.Unlock()
+	if cb != nil {
+		cb("cid", cid)
+	}
+	if !ok {
+		return oneonefive.FolderDetail{}, oneonefive.ErrNotFound
+	}
+	return d, nil
+}
+
+func (f *fake115Client) FolderInfoByPath(_ context.Context, absPath string) (oneonefive.FolderDetail, error) {
+	f.mu.Lock()
+	cb := f.onCall
+	d, ok := f.byPath[absPath]
+	f.mu.Unlock()
+	if cb != nil {
+		cb("path", absPath)
+	}
+	if !ok {
+		return oneonefive.FolderDetail{}, oneonefive.ErrNotFound
+	}
+	return d, nil
+}
+
+func (f *fake115Client) ListDirectory(_ context.Context, cid string) ([]oneonefive.File, error) {
+	f.mu.Lock()
+	cb := f.onCall
+	files, ok := f.listing[cid]
+	f.mu.Unlock()
+	if cb != nil {
+		cb("list", cid)
+	}
+	if !ok {
+		return nil, oneonefive.ErrNotFound
+	}
+	return slices.Clone(files), nil
+}
+
+type fakeWebDAVClient struct {
+	mu      sync.Mutex
+	entries map[string][]webdav.Entry
+}
+
+func (f *fakeWebDAVClient) ListDirectory(_ context.Context, _ database.WebDAVAccountSecret, targetRemoteDir, _ string) ([]webdav.Entry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	items, ok := f.entries[targetRemoteDir]
+	if !ok {
+		return nil, webdav.ErrNotFound
+	}
+	return slices.Clone(items), nil
+}
+
+func waitIngestTerminal(t *testing.T, coord *Coordinator, ingestID string) database.ExternalIngestLog {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := coord.GetStatus(t.Context(), ingestID)
+		if err != nil {
+			t.Fatalf("GetStatus(%s): %v", ingestID, err)
+		}
+		if st.CompletedAt != "" {
+			return st
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st, _ := coord.GetStatus(t.Context(), ingestID)
+	t.Fatalf("timed out waiting for ingest %s, last state: %+v", ingestID, st)
+	return database.ExternalIngestLog{}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestCoordinatorLocalLongestPrefixAutoMatchDebounceAndScraper(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	baseDir := t.TempDir()
+	parentRoot := filepath.Join(baseDir, "manga")
+	subRoot := filepath.Join(parentRoot, "special")
+	seriesDir := filepath.Join(subRoot, "SeriesA")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []database.Library{
+		{ID: "lib-parent", Name: "Parent", ProviderType: database.ProviderLocal, RootCID: "local:parent", RootPath: parentRoot, Enabled: true},
+		{ID: "lib-sub", Name: "Special", ProviderType: database.ProviderLocal, RootCID: "local:sub", RootPath: subRoot, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scraper := &fakeScraper{}
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{
+		MinAggregateWindow: 40 * time.Millisecond,
+		MaxAggregateWindow: 150 * time.Millisecond,
+		DelayUnit:          25 * time.Millisecond,
+	})
+	defer coord.Close()
+	coord.SetScraper(scraper)
+
+	// Send two rapid notifications omitting libraryId -> should match longer prefix "lib-sub" AND coalesce!
+	r1, err := coord.Notify(ctx, NotifyRequest{
+		Source:   "rclone",
+		Paths:    []string{seriesDir},
+		DelaySec: intPtr(2),
+	})
+	if err != nil {
+		t.Fatalf("Notify 1: %v", err)
+	}
+	if r1.LibraryID != "lib-sub" {
+		t.Fatalf("longest prefix matched %q, want lib-sub", r1.LibraryID)
+	}
+	if strings.Contains(r1.PathsSummary, baseDir) {
+		t.Fatalf("PathsSummary leaked absolute host dir: %q", r1.PathsSummary)
+	}
+	r2, err := coord.Notify(ctx, NotifyRequest{
+		Source:   "rclone",
+		Paths:    []string{seriesDir},
+		DelaySec: intPtr(2),
+	})
+	if err != nil {
+		t.Fatalf("Notify 2: %v", err)
+	}
+
+	st1 := waitIngestTerminal(t, coord, r1.IngestID)
+	st2 := waitIngestTerminal(t, coord, r2.IngestID)
+	if st1.Status != StatusSuccess || st2.Status != StatusSuccess || !st1.ScrapeTriggered {
+		t.Fatalf("unexpected statuses: st1=%+v st2=%+v", st1, st2)
+	}
+
+	wantSeriesID := id.Series("lib-sub", "SeriesA")
+	series, err := store.SeriesByID(ctx, wantSeriesID)
+	if err != nil || series.BooksCount != 1 {
+		t.Fatalf("expected SeriesA in lib-sub with 1 book: %+v err=%v", series, err)
+	}
+	if scraped := scraper.allScraped(); !slices.Equal(scraped, []string{wantSeriesID}) {
+		t.Fatalf("scraper received %v, want [%s]", scraped, wantSeriesID)
+	}
+}
+
+func TestCoordinatorLocalEmptyMountpointProtection(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootDir := t.TempDir()
+	dirA := filepath.Join(rootDir, "SeriesA")
+	dirB := filepath.Join(rootDir, "SeriesB")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-local", Name: "Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:test", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{})
+	defer coord.Close()
+
+	// Seed both SeriesA and SeriesB via recursive refresh.
+	rInit, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rInit.IngestID); st.Status != StatusSuccess || st.SeriesAdded != 2 {
+		t.Fatalf("initial ingest = %+v", st)
+	}
+
+	// Remove ONLY SeriesA (SeriesB still present so root is non-empty) -> allowed to delete SeriesA!
+	if err := os.RemoveAll(dirA); err != nil {
+		t.Fatal(err)
+	}
+	rDelA, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local", Paths: []string{"SeriesA"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rDelA.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 1 {
+		t.Fatalf("delete SeriesA = %+v", st)
+	}
+
+	// Now empty the ENTIRE root directory (simulating disconnected mountpoint) and notify SeriesB!
+	if err := os.RemoveAll(dirB); err != nil {
+		t.Fatal(err)
+	}
+	rMountLost, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local", Paths: []string{"SeriesB"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stMount := waitIngestTerminal(t, coord, rMountLost.IngestID)
+	if stMount.Status != StatusFailed || !strings.Contains(stMount.Error, "empty") {
+		t.Fatalf("expected empty mountpoint rejection, got %+v", stMount)
+	}
+	// SeriesB MUST still exist in DB!
+	if sB, err := store.SeriesByID(ctx, id.Series("lib-local", "SeriesB")); err != nil || sB.BooksCount != 1 {
+		t.Fatalf("empty mountpoint wiped SeriesB: %+v err=%v", sB, err)
+	}
+}
+
+func TestCoordinatorWebDAVRefreshAndEmptyRootProtection(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "DAV", BaseURL: "https://dav.example.test", RatePerSecond: 10},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-dav", Name: "DAVLib", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:test", RootPath: "/manga", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	dav := &fakeWebDAVClient{entries: map[string][]webdav.Entry{
+		"/manga": {{RelPath: "Work1", Name: "Work1", IsDir: true}},
+		"/manga/Work1": {
+			{RelPath: "Work1/01.cbz", Name: "01.cbz", Size: 100, ModifiedAt: time.Now().UTC()},
+		},
+	}}
+	coord := NewWithOptions(store, nil, dav, nil, nil, Options{})
+	defer coord.Close()
+
+	r1, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav", Paths: []string{"Work1"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, r1.IngestID); st.Status != StatusSuccess || st.BooksAdded != 1 {
+		t.Fatalf("WebDAV initial ingest = %+v", st)
+	}
+
+	// Simulate WebDAV mount returning 404 for Work1 AND 0 entries for /manga -> MUST refuse wipe!
+	dav.mu.Lock()
+	delete(dav.entries, "/manga/Work1")
+	dav.entries["/manga"] = []webdav.Entry{}
+	dav.mu.Unlock()
+
+	r2, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav", Paths: []string{"Work1"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, r2.IngestID); st.Status != StatusFailed {
+		t.Fatalf("expected WebDAV empty root failure, got %+v", st)
+	}
+	if s, err := store.SeriesByID(ctx, id.Series("lib-dav", "Work1")); err != nil || s.BooksCount != 1 {
+		t.Fatalf("WebDAV empty root wiped Work1: %+v err=%v", s, err)
+	}
+}
+
+func TestCoordinator115CD2RetryIncompleteSkipAndDirectRootRefresh(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-115", Name: "Cloud115", ProviderType: database.Provider115,
+		RootCID: "100", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := newFake115Client()
+	// Root CID 100 (remember 115 Paths are parent-only before FolderDetailFromResp; FolderDetail has full chain).
+	rootDetail := oneonefive.FolderDetail{
+		ID: "100", Name: "MangaRoot", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}},
+	}
+	seriesDetail := oneonefive.FolderDetail{
+		ID: "200", Name: "Series115", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}, {ID: "200", Name: "Series115"}},
+	}
+	cli.byCID["100"] = rootDetail
+	cli.byPath["/MangaRoot"] = rootDetail
+	cli.listing["100"] = []oneonefive.File{{ID: "200", ParentID: "100", Name: "Series115", IsDir: true}}
+
+	var attempts atomic.Int32
+	cli.onCall = func(op, key string) {
+		if op != "path" || key != "/MangaRoot/Series115" {
+			return
+		}
+		n := attempts.Add(1)
+		cli.mu.Lock()
+		defer cli.mu.Unlock()
+		switch n {
+		case 1:
+			// Attempt 1: folder not yet visible on 115 -> returns ErrNotFound.
+		case 2:
+			// Attempt 2: folder appears, Vol01 complete, Vol02 Incomplete (fta!=1), Vol03 size==0.
+			cli.byPath["/MangaRoot/Series115"] = seriesDetail
+			cli.byCID["200"] = seriesDetail
+			cli.listing["200"] = []oneonefive.File{
+				{ID: "f1", ParentID: "200", Name: "Vol01.cbz", Size: 1000, Incomplete: false},
+				{ID: "f2", ParentID: "200", Name: "Vol02.cbz", Size: 2000, Incomplete: true},
+				{ID: "f3", ParentID: "200", Name: "Vol03.cbz", Size: 0, Incomplete: false},
+			}
+		default:
+			// Attempt 3: all files complete and ready!
+			cli.listing["200"] = []oneonefive.File{
+				{ID: "f1", ParentID: "200", Name: "Vol01.cbz", Size: 1000, Incomplete: false},
+				{ID: "f2", ParentID: "200", Name: "Vol02.cbz", Size: 2000, Incomplete: false},
+				{ID: "f3", ParentID: "200", Name: "Vol03.cbz", Size: 3000, Incomplete: false},
+			}
+		}
+	}
+
+	coord := NewWithOptions(store, cli, nil, nil, nil, Options{
+		RetryDelays: []time.Duration{25 * time.Millisecond, 25 * time.Millisecond, 25 * time.Millisecond, 25 * time.Millisecond},
+	})
+	defer coord.Close()
+
+	// 1. Direct root refresh via CID="100" must succeed (no false out-of-bounds error!).
+	rRoot, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115", CIDs: []string{"100"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("direct root notify: %v", err)
+	}
+	if st := waitIngestTerminal(t, coord, rRoot.IngestID); st.Status != StatusSuccess {
+		t.Fatalf("direct root refresh failed: %+v", st)
+	}
+
+	// 2. CD2->115 eventual consistency retry: not-found -> partial incomplete/0-byte -> all ready!
+	rCD2, err := coord.Notify(ctx, NotifyRequest{
+		Source:      "clouddrive2",
+		Paths:       []string{"/MangaRoot/Series115"},
+		ExpectFiles: []string{"Vol01.cbz", "Vol02.cbz", "Vol03.cbz"},
+		DelaySec:    intPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("CD2 notify: %v", err)
+	}
+	st := waitIngestTerminal(t, coord, rCD2.IngestID)
+	if st.Status != StatusSuccess {
+		t.Fatalf("CD2 retry did not succeed: %+v", st)
+	}
+	s, err := store.SeriesByID(ctx, id.Series("lib-115", "200"))
+	if err != nil || s.BooksCount != 3 || s.RelativePath != "MangaRoot/Series115" {
+		t.Fatalf("unexpected 115 series after CD2 retries: %+v err=%v", s, err)
+	}
+}
+
+func TestCoordinatorUnionSubLibraryRefreshesUnionAndScrapesParent(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootDir := t.TempDir()
+	seriesDir := filepath.Join(rootDir, "NewManga")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "01.cbz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "phys-member", Name: "Member", ProviderType: database.ProviderLocal,
+		RootCID: "local:member", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionTop", true, []string{"phys-member"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scraper := &fakeScraper{}
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{})
+	defer coord.Close()
+	coord.SetScraper(scraper)
+
+	// Directly notifying union library ID MUST fail with ErrUnionNotDirectlyIngestible.
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: unionLib.ID, Paths: []string{"NewManga"}, DelaySec: intPtr(0),
+	}); !errors.Is(err, ErrUnionNotDirectlyIngestible) {
+		t.Fatalf("union notify err = %v, want ErrUnionNotDirectlyIngestible", err)
+	}
+
+	// Notify omitting libraryId -> auto-matches physical member library -> refreshes union -> scrapes union series!
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		Paths: []string{seriesDir}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("member notify: %v", err)
+	}
+	st := waitIngestTerminal(t, coord, rec.IngestID)
+	if st.Status != StatusSuccess || !st.ScrapeTriggered {
+		t.Fatalf("member ingest status = %+v", st)
+	}
+	wantUnionSeriesID := id.Series(unionLib.ID, "NewManga")
+	us, err := store.SeriesByID(ctx, wantUnionSeriesID)
+	if err != nil || us.BooksCount != 1 {
+		t.Fatalf("parent union series not materialized: %+v err=%v", us, err)
+	}
+	if scraped := scraper.allScraped(); !slices.Equal(scraped, []string{wantUnionSeriesID}) {
+		t.Fatalf("expected parent union series [%s] scraped, got %v", wantUnionSeriesID, scraped)
+	}
+}
+
+func TestCoordinatorFullScanRaceParksAndReplaysAfterCompletion(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootDir := t.TempDir()
+	seriesDir := filepath.Join(rootDir, "DelayedWork")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "01.cbz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-race", Name: "RaceLib", ProviderType: database.ProviderLocal,
+		RootCID: "local:race", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := newFakeScanner()
+	scanner.setActive("lib-race", "full-scan-1")
+
+	coord := NewWithOptions(store, nil, nil, scanner, nil, Options{})
+	defer coord.Close()
+
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-race", Paths: []string{"DelayedWork"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until parked in waiting_scan.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := coord.GetStatus(ctx, rec.IngestID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Status == StatusWaitingScan {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stWaiting, _ := coord.GetStatus(ctx, rec.IngestID)
+	if stWaiting.Status != StatusWaitingScan || stWaiting.CompletedAt != "" {
+		t.Fatalf("expected waiting_scan while full scan active, got %+v", stWaiting)
+	}
+
+	// Full scan finishes -> listener must wake and replay parked ingest automatically!
+	scanner.complete("lib-race", "full-scan-1", "success")
+
+	stDone := waitIngestTerminal(t, coord, rec.IngestID)
+	if stDone.Status != StatusSuccess || stDone.BooksAdded != 1 {
+		t.Fatalf("parked ingest did not replay after full scan: %+v", stDone)
+	}
+}
+
+func TestCoordinatorValidationQueueFullAndCancelLibrary(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootDir := t.TempDir()
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-vis", Name: "Vis", ProviderType: database.ProviderLocal,
+		RootCID: "local:vis", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-hid", Name: "Hid", ProviderType: database.ProviderLocal,
+		RootCID: "local:hid", RootPath: filepath.Join(rootDir, "hid"), Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{
+		MaxQueueSize: 2,
+	})
+	defer coord.Close()
+
+	// Security rejections.
+	for _, badPath := range []string{"../escape", "a/../../b", "bad\x00path", "bad\nline"} {
+		if _, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-vis", Paths: []string{badPath}}); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("bad path %q err = %v, want ErrInvalidPath", badPath, err)
+		}
+	}
+	if _, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-vis", Paths: []string{"/etc/passwd"}}); !errors.Is(err, ErrPathOutsideLibrary) {
+		t.Fatalf("outside path err = %v, want ErrPathOutsideLibrary", err)
+	}
+	if _, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-hid", Paths: []string{"S1"}}); !errors.Is(err, ErrLibraryHidden) {
+		t.Fatalf("hidden library err = %v, want ErrLibraryHidden", err)
+	}
+
+	// > 100 paths rejected.
+	tooMany := make([]string, 101)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("Dir%03d", i)
+	}
+	if _, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-vis", Paths: tooMany}); !errors.Is(err, ErrTooManyPaths) {
+		t.Fatalf(">100 paths err = %v, want ErrTooManyPaths", err)
+	}
+
+	// Queue cap = 2 -> 3rd distinct path returns ErrQueueFull.
+	rec1, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-vis", Paths: []string{"D1", "D2"}, DelaySec: intPtr(60)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.Notify(ctx, NotifyRequest{LibraryID: "lib-vis", Paths: []string{"D3"}, DelaySec: intPtr(60)}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("queue full err = %v, want ErrQueueFull", err)
+	}
+
+	// CancelLibrary cancels queued jobs and marks ingest log canceled.
+	coord.CancelLibrary("lib-vis")
+	st := waitIngestTerminal(t, coord, rec1.IngestID)
+	if st.Status != StatusCanceled {
+		t.Fatalf("CancelLibrary status = %+v, want canceled", st)
+	}
+}
+
+func TestCoordinatorStartupSweepsStaleLogsAndCloseCancelsRemaining(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	// Seed stale active logs (as left behind after a crash) plus a completed log before startup.
+	for _, entry := range []database.ExternalIngestLog{
+		{IngestID: "stale_queued", Status: StatusQueued},
+		{IngestID: "stale_running", Status: StatusRunning},
+		{IngestID: "stale_retrying", Status: StatusRetrying},
+		{IngestID: "stale_waiting", Status: StatusWaitingScan},
+		{IngestID: "done_ok", Status: StatusSuccess, CompletedAt: "2026-01-01T00:00:00Z"},
+	} {
+		if err := store.UpsertExternalIngestLog(ctx, entry); err != nil {
+			t.Fatalf("seed %s: %v", entry.IngestID, err)
+		}
+	}
+
+	rootDir := t.TempDir()
+	for _, sub := range []string{"PendingSeries", "ParkedSeries"} {
+		d := filepath.Join(rootDir, sub)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-life", Name: "Life", ProviderType: database.ProviderLocal,
+		RootCID: "local:life", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scan := newFakeScanner()
+	coord := NewWithOptions(store, nil, nil, scan, nil, Options{})
+
+	// 1. Startup immediately canceled all 4 stale active rows and kept done_ok intact.
+	for _, sid := range []string{"stale_queued", "stale_running", "stale_retrying", "stale_waiting"} {
+		got, err := store.GetExternalIngestLog(ctx, sid)
+		if err != nil {
+			t.Fatalf("GetExternalIngestLog(%s): %v", sid, err)
+		}
+		if got.Status != StatusCanceled || got.Error != "service restarted" || got.CompletedAt == "" {
+			t.Fatalf("stale %s not swept on startup: %+v", sid, got)
+		}
+	}
+	if okLog, err := store.GetExternalIngestLog(ctx, "done_ok"); err != nil || okLog.Status != StatusSuccess {
+		t.Fatalf("done_ok mutated on startup: %+v err=%v", okLog, err)
+	}
+
+	// 2. Create a waiting_scan job AND a delayed pending job, then shut down via Close().
+	scan.setActive("lib-life", "scan-run-1")
+	rParked, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-life", Paths: []string{"ParkedSeries"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := coord.GetStatus(ctx, rParked.IngestID)
+		if st.Status == StatusWaitingScan {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st, _ := coord.GetStatus(ctx, rParked.IngestID); st.Status != StatusWaitingScan {
+		t.Fatalf("expected waiting_scan before Close, got %+v", st)
+	}
+
+	rPending, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-life", Paths: []string{"PendingSeries"}, DelaySec: intPtr(60),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coord.Close()
+
+	// Both pending and waiting_scan jobs must be terminal 'canceled' in memory AND DB.
+	for _, idVal := range []string{rParked.IngestID, rPending.IngestID} {
+		memSt, err := coord.GetStatus(ctx, idVal)
+		if err != nil {
+			t.Fatalf("GetStatus(%s): %v", idVal, err)
+		}
+		if memSt.Status != StatusCanceled || memSt.Error != "service shutting down" || memSt.CompletedAt == "" {
+			t.Fatalf("in-memory %s after Close = %+v, want canceled/service shutting down", idVal, memSt)
+		}
+		dbSt, err := store.GetExternalIngestLog(ctx, idVal)
+		if err != nil {
+			t.Fatalf("DB GetExternalIngestLog(%s): %v", idVal, err)
+		}
+		if dbSt.Status != StatusCanceled || dbSt.Error != "service shutting down" || dbSt.CompletedAt == "" {
+			t.Fatalf("DB %s after Close = %+v, want canceled/service shutting down", idVal, dbSt)
+		}
+	}
+
+	// Verify zero active logs remain in DB.
+	logs, err := store.ListExternalIngestLogs(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range logs {
+		if isActiveIngestStatus(item.Status) {
+			t.Fatalf("found leftover active ingest log after Close: %+v", item)
+		}
+	}
+}
+
+func TestCoordinatorJobCacheZeroLeakOnEvictionAndActivePreservation(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	for _, d := range []string{filepath.Join(rootA, "WaitWork"), filepath.Join(rootB, "FastWork")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, lib := range []database.Library{
+		{ID: "lib-wait", Name: "Wait", ProviderType: database.ProviderLocal, RootCID: "local:wait", RootPath: rootA, Enabled: true},
+		{ID: "lib-fast", Name: "Fast", ProviderType: database.ProviderLocal, RootCID: "local:fast", RootPath: rootB, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scan := newFakeScanner()
+	scan.setActive("lib-wait", "run-hold")
+	coord := NewWithOptions(store, nil, nil, scan, nil, Options{})
+	defer coord.Close()
+	coord.mu.Lock()
+	coord.maxJobCacheSize = 5
+	coord.mu.Unlock()
+
+	// 1. Park a long-running job (first in jobOrder).
+	waitRec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-wait", Paths: []string{"WaitWork"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := coord.GetStatus(ctx, waitRec.IngestID); st.Status == StatusWaitingScan {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. Push 12 fast completed jobs past maxJobCacheSize=5.
+	for i := range 12 {
+		r, err := coord.Notify(ctx, NotifyRequest{
+			LibraryID: "lib-fast", Paths: []string{"FastWork"}, DelaySec: intPtr(0), Source: fmt.Sprintf("job-%d", i),
+		})
+		if err != nil {
+			t.Fatalf("fast notify %d: %v", i, err)
+		}
+		if st := waitIngestTerminal(t, coord, r.IngestID); st.Status != StatusSuccess {
+			t.Fatalf("fast job %d status = %+v", i, st)
+		}
+	}
+
+	// Active job must still be tracked in c.jobs and c.jobOrder; completed excess must have been evicted.
+	coord.mu.Lock()
+	_, activeStillInJobs := coord.jobs[waitRec.IngestID]
+	activeStillInOrder := slices.Contains(coord.jobOrder, waitRec.IngestID)
+	jobsWhileActive := len(coord.jobs)
+	orderWhileActive := len(coord.jobOrder)
+	coord.mu.Unlock()
+
+	if !activeStillInJobs || !activeStillInOrder {
+		t.Fatalf("active job lost from cache: inJobs=%v inOrder=%v", activeStillInJobs, activeStillInOrder)
+	}
+	if jobsWhileActive != 5 || orderWhileActive != 5 {
+		t.Fatalf("cache size while 1 active = (jobs=%d, order=%d), want (5, 5)", jobsWhileActive, orderWhileActive)
+	}
+
+	// 3. Complete the long-running job and push one more job -> old job must be evicted cleanly with zero leak.
+	scan.complete("lib-wait", "run-hold", "success")
+	if st := waitIngestTerminal(t, coord, waitRec.IngestID); st.Status != StatusSuccess {
+		t.Fatalf("waited job failed: %+v", st)
+	}
+
+	rLast, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-fast", Paths: []string{"FastWork"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIngestTerminal(t, coord, rLast.IngestID)
+
+	coord.mu.Lock()
+	_, leakedOld := coord.jobs[waitRec.IngestID]
+	finalJobsLen := len(coord.jobs)
+	finalOrderLen := len(coord.jobOrder)
+	coord.mu.Unlock()
+
+	if leakedOld {
+		t.Fatalf("completed old job %s leaked in c.jobs after eviction", waitRec.IngestID)
+	}
+	if finalJobsLen != 5 || finalOrderLen != 5 {
+		t.Fatalf("final cache sizes = (jobs=%d, order=%d), want (5, 5)", finalJobsLen, finalOrderLen)
+	}
+}
+
+func TestCoordinator115ZeroByteFilePreservesBookAndProgress(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-115-zero", Name: "Cloud115", ProviderType: database.Provider115,
+		RootCID: "100", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an existing 0-byte comic file and reading progress (as created by a full scan).
+	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-115-zero",
+		Dirs: []database.ScopedRefreshDir{{
+			ParentCID: "200", DirName: "ZeroSeries", RelativePath: "MangaRoot/ZeroSeries", ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{
+				{FileID: "f-zero", Name: "Vol01.cbz", Size: 0, FileCreatedAt: t0, FileModifiedAt: t0},
+			},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seriesID := id.Series("lib-115-zero", "200")
+	zeroBookID := id.Book("lib-115-zero", "f-zero")
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at)
+VALUES('admin',?,?,0,12,'2026-02-02T00:00:00Z')`, zeroBookID, seriesID); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := newFake115Client()
+	rootDetail := oneonefive.FolderDetail{
+		ID: "100", Name: "MangaRoot", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}},
+	}
+	seriesDetail := oneonefive.FolderDetail{
+		ID: "200", Name: "ZeroSeries", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}, {ID: "200", Name: "ZeroSeries"}},
+	}
+	cli.byCID["100"] = rootDetail
+	cli.byCID["200"] = seriesDetail
+	cli.byPath["/MangaRoot/ZeroSeries"] = seriesDetail
+	cli.listing["200"] = []oneonefive.File{
+		{ID: "f-zero", ParentID: "200", Name: "Vol01.cbz", Size: 0, Incomplete: false, CreatedAt: t0, ModifiedAt: t0},
+		{ID: "f-two", ParentID: "200", Name: "Vol02.cbz", Size: 2048, Incomplete: false, CreatedAt: t0, ModifiedAt: t0},
+	}
+
+	var listCalls atomic.Int32
+	cli.onCall = func(op, key string) {
+		if op == "list" && key == "200" {
+			listCalls.Add(1)
+		}
+	}
+
+	coord := NewWithOptions(store, cli, nil, nil, nil, Options{
+		RetryDelays: []time.Duration{20 * time.Millisecond, 20 * time.Millisecond},
+	})
+	defer coord.Close()
+
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-zero", CIDs: []string{"200"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := waitIngestTerminal(t, coord, rec.IngestID)
+	if st.Status != StatusSuccess || st.BooksAdded != 1 || st.BooksRemoved != 0 {
+		t.Fatalf("unexpected 0-byte scoped refresh status: %+v", st)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("complete 0-byte file unexpectedly triggered retries (listCalls=%d)", listCalls.Load())
+	}
+
+	var page int
+	if err := store.DB().QueryRowContext(ctx, `SELECT page FROM book_read_progress WHERE book_id=?`, zeroBookID).Scan(&page); err != nil || page != 12 {
+		t.Fatalf("0-byte book reading progress lost: page=%d err=%v", page, err)
+	}
+}
+
+func TestCoordinatorWebDAVRefreshIdempotentNoShelfRevisionBump(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "DAVIdem", BaseURL: "https://dav.example.test", RatePerSecond: 10},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-dav-idem", Name: "DAVIdem", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:idem", RootPath: "/manga", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fileMod := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	dav := &fakeWebDAVClient{entries: map[string][]webdav.Entry{
+		"/manga": {{RelPath: "Work1", Name: "Work1", IsDir: true}},
+		"/manga/Work1": {
+			{RelPath: "Work1/01.cbz", Name: "01.cbz", Size: 100, ModifiedAt: fileMod},
+		},
+	}}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	scraper := &fakeScraper{}
+	coord := NewWithOptions(store, nil, dav, nil, nil, Options{NowFunc: nowFn})
+	defer coord.Close()
+	coord.SetScraper(scraper)
+
+	readCatalogRev := func() int64 {
+		var rev int64
+		if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+
+	// First notify inserts Work1 with file_modified_at = now (T1).
+	r1, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav-idem", Paths: []string{"Work1"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1 := waitIngestTerminal(t, coord, r1.IngestID)
+	if st1.Status != StatusSuccess || st1.BooksAdded != 1 || !st1.ScrapeTriggered {
+		t.Fatalf("first WebDAV ingest = %+v", st1)
+	}
+	revAfterFirst := readCatalogRev()
+	var modAfterFirst string
+	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, id.Series("lib-dav-idem", "Work1")).Scan(&modAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock by 10 minutes and re-notify identical unchanged WebDAV directory.
+	clockMu.Lock()
+	now = now.Add(10 * time.Minute)
+	clockMu.Unlock()
+
+	r2, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav-idem", Paths: []string{"Work1"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2 := waitIngestTerminal(t, coord, r2.IngestID)
+	if st2.Status != StatusSuccess || st2.SeriesAdded != 0 || st2.BooksAdded != 0 || st2.BooksRemoved != 0 || st2.ScrapeTriggered {
+		t.Fatalf("repeat unchanged WebDAV ingest should be no-op, got %+v", st2)
+	}
+	if revAfterSecond := readCatalogRev(); revAfterSecond != revAfterFirst {
+		t.Fatalf("unchanged WebDAV repeat bumped shelf_revision.catalog: %d -> %d", revAfterFirst, revAfterSecond)
+	}
+	var modAfterSecond string
+	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, id.Series("lib-dav-idem", "Work1")).Scan(&modAfterSecond); err != nil {
+		t.Fatal(err)
+	}
+	if modAfterSecond != modAfterFirst {
+		t.Fatalf("series.file_modified_at drifted on unchanged WebDAV repeat: %q -> %q", modAfterFirst, modAfterSecond)
+	}
+	if got := scraper.allScraped(); len(got) != 1 {
+		t.Fatalf("scraper should only run once, got %v", got)
+	}
+}
+
+func TestCoordinatorRecursiveTruncationDisablesDisappearanceDeletion(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	// --- Part 1: Local library with MaxRecursiveDirs + 2 (52) live subdirs ---
+	localRoot := t.TempDir()
+	const totalDirs = MaxRecursiveDirs + 2
+	var seedLocalDirs []database.ScopedRefreshDir
+	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	for i := 1; i <= totalDirs; i++ {
+		name := fmt.Sprintf("Dir%03d", i)
+		full := filepath.Join(localRoot, name)
+		if err := os.MkdirAll(full, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(full, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedLocalDirs = append(seedLocalDirs, database.ScopedRefreshDir{
+			ParentCID: name, DirName: name, RelativePath: "LocalTrunc/" + name, ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{{FileID: name + "/01.cbz", Name: "01.cbz", Size: 1, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-local-trunc", Name: "LocalTrunc", ProviderType: database.ProviderLocal,
+		RootCID: "local:trunc", RootPath: localRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-local-trunc", Dirs: seedLocalDirs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Part 2: WebDAV library with MaxRecursiveDirs + 2 (52) live subdirs ---
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "DAVTrunc", BaseURL: "https://dav.example.test", RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-dav-trunc", Name: "DAVTrunc", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:trunc", RootPath: "/manga", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	davEntries := map[string][]webdav.Entry{}
+	var seedDavDirs []database.ScopedRefreshDir
+	for i := 1; i <= totalDirs; i++ {
+		name := fmt.Sprintf("Dir%03d", i)
+		davEntries["/manga"] = append(davEntries["/manga"], webdav.Entry{
+			RelPath: name, Name: name, IsDir: true, ModifiedAt: t0,
+		})
+		davEntries["/manga/"+name] = []webdav.Entry{
+			{RelPath: name + "/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+		}
+		seedDavDirs = append(seedDavDirs, database.ScopedRefreshDir{
+			ParentCID: name, DirName: name, RelativePath: "manga/" + name, ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{{FileID: name + "/01.cbz", Name: "01.cbz", Size: 10, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-dav-trunc", Dirs: seedDavDirs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dav := &fakeWebDAVClient{entries: davEntries}
+
+	coord := NewWithOptions(store, nil, dav, nil, nil, Options{})
+	defer coord.Close()
+
+	// Recursive refresh on local root hits MaxRecursiveDirs (50) -> truncated=true -> must NOT delete Dir052!
+	rLocal, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local-trunc", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stLocal := waitIngestTerminal(t, coord, rLocal.IngestID)
+	if stLocal.Status != StatusSuccess || stLocal.BooksRemoved != 0 {
+		t.Fatalf("truncated local recursive refresh unexpectedly removed books: %+v", stLocal)
+	}
+	lastName := fmt.Sprintf("Dir%03d", totalDirs)
+	if s, err := store.SeriesByID(ctx, id.Series("lib-local-trunc", lastName)); err != nil || s.BooksCount != 1 {
+		t.Fatalf("truncated local recursive refresh deleted live subdir %s: %+v err=%v", lastName, s, err)
+	}
+
+	// Recursive refresh on WebDAV root hits MaxRecursiveDirs (50) -> truncated=true -> must NOT delete Dir052!
+	rDav, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav-trunc", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDav := waitIngestTerminal(t, coord, rDav.IngestID)
+	if stDav.Status != StatusSuccess || stDav.BooksRemoved != 0 {
+		t.Fatalf("truncated WebDAV recursive refresh unexpectedly removed books: %+v", stDav)
+	}
+	if s, err := store.SeriesByID(ctx, id.Series("lib-dav-trunc", lastName)); err != nil || s.BooksCount != 1 {
+		t.Fatalf("truncated WebDAV recursive refresh deleted live subdir %s: %+v err=%v", lastName, s, err)
+	}
+}
+
+func TestCoordinatorScanActiveNoInMemoryRunBacksOffAndFails(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	rootDir := t.TempDir()
+	seriesDir := filepath.Join(rootDir, "StuckScan")
+	if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "01.cbz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-orphan-scan", Name: "OrphanScan", ProviderType: database.ProviderLocal,
+		RootCID: "local:orphan", RootPath: rootDir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert an orphan active scan_runs row in DB while scanner reports ActiveOrQueuedRunID == "".
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at)
+VALUES('orphan-run-1','lib-orphan-scan','running','manual','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	scan := newFakeScanner() // ActiveOrQueuedRunID("lib-orphan-scan") == ""
+	coord := NewWithOptions(store, nil, nil, scan, nil, Options{
+		RetryDelays: []time.Duration{15 * time.Millisecond, 30 * time.Millisecond, 60 * time.Millisecond},
+	})
+	defer coord.Close()
+
+	start := time.Now()
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-orphan-scan", Paths: []string{"StuckScan"}, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := waitIngestTerminal(t, coord, rec.IngestID)
+	elapsed := time.Since(start)
+	if st.Status != StatusFailed || !strings.Contains(st.Error, "scan") || st.CompletedAt == "" {
+		t.Fatalf("expected bounded failure for orphan scan_runs row, got %+v", st)
+	}
+	// Backoff sum is 15+30+60=105ms; ensure it actually waited for backoff rather than failing immediately.
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("expected increasing backoff retries (>=80ms), completed too quickly in %v", elapsed)
+	}
+}
+
+func TestCoordinatorRealScannerNotifyCompletedOnExit(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	// Library pointing to a non-existent local root so scanner fails quickly, then confirm
+	// completion listener still fires on exit.
+	missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-real-scan", Name: "RealScan", ProviderType: database.ProviderLocal,
+		RootCID: "local:realscan", RootPath: missingRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := scanner.New(store, nil, nil)
+	defer mgr.Close()
+
+	doneCh := make(chan string, 1)
+	mgr.AddCompletionListener(func(libraryID, _, _, status string) {
+		if libraryID == "lib-real-scan" {
+			doneCh <- status
+		}
+	})
+
+	if _, err := mgr.StartLibrary(ctx, "lib-real-scan", "manual"); err != nil {
+		t.Fatalf("StartLibrary: %v", err)
+	}
+
+	select {
+	case status := <-doneCh:
+		if status != "failed" {
+			t.Fatalf("completion listener status = %q, want failed", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scanner notifyCompleted callback")
+	}
+}
+
+func TestCoordinatorAutoMatchSkips115RootCIDZero(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	hiddenRoot := filepath.Join(t.TempDir(), "hidden-local")
+	if err := os.MkdirAll(hiddenRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []database.Library{
+		{ID: "lib-115-root", Name: "All115", ProviderType: database.Provider115, RootCID: "0", Enabled: true},
+		{ID: "lib-115-sub", Name: "Sub115", ProviderType: database.Provider115, RootCID: "100", Enabled: true},
+		{ID: "lib-local-hid", Name: "HiddenLocal", ProviderType: database.ProviderLocal, RootCID: "local:hid", RootPath: hiddenRoot, Enabled: false},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cli := newFake115Client()
+	cli.byCID["100"] = oneonefive.FolderDetail{
+		ID: "100", Name: "MangaSub", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaSub"}},
+	}
+
+	coord := NewWithOptions(store, cli, nil, nil, nil, Options{})
+	defer coord.Close()
+
+	// 1. Unmatched local path omitting libraryId MUST return ErrNoMatchingLibrary (NOT swallowed by cid=0 115 lib!).
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		Paths: []string{"/some/unmatched/local/series"}, DelaySec: intPtr(60),
+	}); !errors.Is(err, ErrNoMatchingLibrary) {
+		t.Fatalf("unmatched path err = %v, want ErrNoMatchingLibrary", err)
+	}
+
+	// 2. Hidden local library path omitting libraryId MUST return ErrLibraryHidden (NOT swallowed by cid=0 115 lib!).
+	if _, err := coord.Notify(ctx, NotifyRequest{
+		Paths: []string{filepath.Join(hiddenRoot, "Work1")}, DelaySec: intPtr(60),
+	}); !errors.Is(err, ErrLibraryHidden) {
+		t.Fatalf("hidden local path err = %v, want ErrLibraryHidden", err)
+	}
+
+	// 3. Non-root 115 library path omitting libraryId still auto-matches lib-115-sub.
+	recSub, err := coord.Notify(ctx, NotifyRequest{
+		Paths: []string{"/MangaSub/Work1"}, DelaySec: intPtr(60),
+	})
+	if err != nil {
+		t.Fatalf("non-root 115 auto-match failed: %v", err)
+	}
+	if recSub.LibraryID != "lib-115-sub" {
+		t.Fatalf("non-root 115 matched %q, want lib-115-sub", recSub.LibraryID)
+	}
+
+	// 4. Explicit libraryId pointing to cid=0 115 library still works normally.
+	recExplicit, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-root", Paths: []string{"/AnyTopFolder/Work2"}, DelaySec: intPtr(60),
+	})
+	if err != nil {
+		t.Fatalf("explicit cid=0 115 library notify failed: %v", err)
+	}
+	if recExplicit.LibraryID != "lib-115-root" {
+		t.Fatalf("explicit cid=0 matched %q, want lib-115-root", recExplicit.LibraryID)
+	}
+}

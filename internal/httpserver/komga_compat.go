@@ -234,7 +234,9 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			err = s.store.DeleteClientSetting(r.Context(), key)
 		default:
 			value := *patch.value
-			if _, enum := webUIClientSettingEnums[strings.TrimSpace(key)]; enum {
+			if _, enum := webUIClientSettingEnums[key]; enum {
+				value = strings.TrimSpace(value)
+			} else if _, ranged := webUIClientSettingRanges[key]; ranged {
 				value = strings.TrimSpace(value)
 			}
 			err = s.store.UpsertClientSetting(r.Context(), key, value, update.AllowUnauthenticated && !android)
@@ -288,16 +290,19 @@ ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value,allow_unauthenticate
 }
 
 func validateClientSetting(key string, value *string) error {
-	rawKey := key
-	key = strings.TrimSpace(key)
-	switch {
-	case key == "":
+	trimmedKey := strings.TrimSpace(key)
+	if trimmedKey == "" {
 		return errors.New("client setting key cannot be empty")
+	}
+	if key != trimmedKey {
+		return errors.New("client setting key cannot have leading or trailing whitespace")
+	}
+	switch {
 	case len(key) > maxClientSettingKeyLength:
 		return errors.New("client setting key is too long")
-	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(rawKey):
+	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(key):
 		return errors.New("Android reader setting key must be android.reader.global, android.reader.series.<seriesId>, android.reader.eink.global or android.reader.eink.series.<seriesId>")
-	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !isAndroidReaderSetting(rawKey):
+	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !isAndroidReaderSetting(key):
 		return errors.New("client setting key must start with koharia., webui. or android.reader.")
 	}
 	lowerKey := strings.ToLower(key)
@@ -310,12 +315,12 @@ func validateClientSetting(key string, value *string) error {
 		return errors.New("client setting value is too long")
 	}
 	if value != nil {
-		if allowed, ok := webUIClientSettingEnums[strings.TrimSpace(key)]; ok {
+		if allowed, ok := webUIClientSettingEnums[key]; ok {
 			if _, valid := allowed[strings.TrimSpace(*value)]; !valid {
 				return fmt.Errorf("%s must be %s", key, formatAllowedSettingValues(allowed))
 			}
 		}
-		if limits, ok := webUIClientSettingRanges[strings.TrimSpace(key)]; ok {
+		if limits, ok := webUIClientSettingRanges[key]; ok {
 			n, err := strconv.Atoi(strings.TrimSpace(*value))
 			if err != nil {
 				return fmt.Errorf("%s must be an integer", key)
@@ -703,10 +708,8 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if err := json.Unmarshal(condition.Value, &authorObj); err == nil &&
 			(strings.TrimSpace(authorObj.Name) != "" || strings.TrimSpace(authorObj.Role) != "") {
 			name := strings.TrimSpace(authorObj.Name)
-			if name == "" {
-				return database.FilterNode{ConstFalse: true}, nil
-			}
-			return database.FilterNode{Field: "author", Op: op, Value: name, Role: strings.TrimSpace(authorObj.Role)}, nil
+			role := strings.TrimSpace(authorObj.Role)
+			return database.FilterNode{Field: "author", Op: op, Value: name, Role: role}, nil
 		}
 		var name string
 		if err := json.Unmarshal(condition.Value, &name); err == nil {

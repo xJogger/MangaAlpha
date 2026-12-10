@@ -1432,3 +1432,668 @@ test('reader compat: polyfill satisfies ES2023/ES2024 semantics with zero for..i
   assert.equal(idempotent.sameGroupBy, true);
   assert.equal(idempotent.sameToSorted, true);
 });
+
+// ---------------------------------------------------------------------------
+// P1-3 & P1-4: WebGL2 tile budget bounds, GPU cleanup on abort, and decode()
+// cancellation zero-blob-leak regression tests.
+// ---------------------------------------------------------------------------
+
+test('reader filter: WebGL2 tile plan keeps every tile region <= 2048 across scale 1..8 and sharpenRadius 0..3.0', async () => {
+  const { computeWebGLTilePlan } = await loadRenderer();
+  const { sanitizeMangaFilter, DEFAULT_MANGA_FILTER } = await loadFilterTypes();
+
+  const TILE_OVERLAP = 16;
+  const TILE_LIMIT = 2048;
+
+  const verifyAllTilesWithinLimit = (sourceWidth, sourceHeight, targetWidth, targetHeight, sharpenRadius, descreen = 25) => {
+    const filter = sanitizeMangaFilter({
+      ...DEFAULT_MANGA_FILTER,
+      antiMoire: {
+        ...DEFAULT_MANGA_FILTER.antiMoire,
+        enabled: true,
+        descreen,
+        sharpenEnabled: sharpenRadius > 0,
+        sharpenAmount: sharpenRadius > 0 ? 45 : 0,
+        sharpenRadius: Math.max(0.5, sharpenRadius),
+      },
+    });
+    const plan = computeWebGLTilePlan(sourceWidth, sourceHeight, targetWidth, targetHeight, filter, TILE_LIMIT);
+    assert.equal(plan.fitsTileLimit, true, `expected fitsTileLimit=true for ${sourceWidth}x${sourceHeight}->${targetWidth}x${targetHeight} r=${sharpenRadius}`);
+    assert.ok(plan.maxCoreWidth >= 16, `maxCoreWidth >= 16 for ${sourceWidth}->${targetWidth}`);
+    assert.ok(plan.maxCoreHeight >= 16, `maxCoreHeight >= 16 for ${sourceHeight}->${targetHeight}`);
+
+    let tileCount = 0;
+    for (let coreY0 = 0; coreY0 < targetHeight; coreY0 += plan.maxCoreHeight) {
+      const coreY1 = Math.min(targetHeight, coreY0 + plan.maxCoreHeight);
+      for (let coreX0 = 0; coreX0 < targetWidth; coreX0 += plan.maxCoreWidth) {
+        const coreX1 = Math.min(targetWidth, coreX0 + plan.maxCoreWidth);
+        tileCount += 1;
+        const expandedX0 = Math.max(0, coreX0 - plan.padTargetX);
+        const expandedY0 = Math.max(0, coreY0 - plan.padTargetY);
+        const expandedX1 = Math.min(targetWidth, coreX1 + plan.padTargetX);
+        const expandedY1 = Math.min(targetHeight, coreY1 + plan.padTargetY);
+        const expandedWidth = expandedX1 - expandedX0;
+        const expandedHeight = expandedY1 - expandedY0;
+
+        const sourceX0 = plan.needsResample
+          ? Math.max(0, Math.floor(expandedX0 * plan.scaleX - plan.supportX - TILE_OVERLAP))
+          : expandedX0;
+        const sourceY0 = plan.needsResample
+          ? Math.max(0, Math.floor(expandedY0 * plan.scaleY - plan.supportY - TILE_OVERLAP))
+          : expandedY0;
+        const sourceX1 = plan.needsResample
+          ? Math.min(sourceWidth, Math.ceil(expandedX1 * plan.scaleX + plan.supportX + TILE_OVERLAP))
+          : expandedX1;
+        const sourceY1 = plan.needsResample
+          ? Math.min(sourceHeight, Math.ceil(expandedY1 * plan.scaleY + plan.supportY + TILE_OVERLAP))
+          : expandedY1;
+        const regionWidth = sourceX1 - sourceX0;
+        const regionHeight = sourceY1 - sourceY0;
+
+        const label = `src=${sourceWidth}x${sourceHeight} dst=${targetWidth}x${targetHeight} r=${sharpenRadius} tile=(${coreX0},${coreY0})-(${coreX1},${coreY1})`;
+        assert.ok(expandedWidth > 0 && expandedWidth <= TILE_LIMIT, `expandedWidth=${expandedWidth} > ${TILE_LIMIT} (${label})`);
+        assert.ok(expandedHeight > 0 && expandedHeight <= TILE_LIMIT, `expandedHeight=${expandedHeight} > ${TILE_LIMIT} (${label})`);
+        assert.ok(regionWidth > 0 && regionWidth <= TILE_LIMIT, `regionWidth=${regionWidth} > ${TILE_LIMIT} (${label})`);
+        assert.ok(regionHeight > 0 && regionHeight <= TILE_LIMIT, `regionHeight=${regionHeight} > ${TILE_LIMIT} (${label})`);
+      }
+    }
+    assert.ok(tileCount > 0);
+  };
+
+  // Exhaustive grid: scale in [1..8.0004] (integer, fractional, and prepareSource 8x boundary) x sharpenRadius in [0..3.0]
+  const scales = [1, 1.25, 1.5, 2, 2.5, 3, 3.7, 4, 5, 6, 7.5, 7.99, 8, 8.0004];
+  const radii = [0, 0.5, 1.2, 1.4, 2.0, 2.5, 3.0];
+  for (const scale of scales) {
+    const targetDim = scale === 8.0004 ? 2500 : 800;
+    const sourceDim = Math.round(targetDim * scale);
+    for (const radius of radii) {
+      verifyAllTilesWithinLimit(sourceDim, sourceDim, targetDim, targetDim, radius);
+    }
+  }
+
+  // Explicit high-downscale manga / long-strip dimensions (including 7.99 and 8.0004 boundary pairs).
+  const explicitPairs = [
+    [6000, 6000, 800, 800],
+    [4800, 4800, 800, 800],
+    [8000, 8000, 1000, 1000],
+    [6392, 6392, 800, 800],
+    [7990, 7990, 1000, 1000],
+    [6400, 6400, 800, 800],
+    [20001, 20001, 2500, 2500],
+    [20001, 100, 2500, 100],
+    [6000, 9600, 800, 1280],
+    [2400, 4800, 2400, 800],
+  ];
+  for (const [sw, sh, tw, th] of explicitPairs) {
+    for (const radius of [0, 1.2, 3.0]) {
+      verifyAllTilesWithinLimit(sw, sh, tw, th, radius);
+    }
+  }
+});
+
+test('reader filter: WebGL2 renderTile renders 6000->800 without exceeding 2048 and frees all GL resources on abort/error', async () => {
+  const { WebGLFilterRendererImpl } = await loadRenderer();
+  const { sanitizeMangaFilter, DEFAULT_MANGA_FILTER } = await loadFilterTypes();
+  const originalOffscreen = globalThis.OffscreenCanvas;
+
+  const createMockEnv = ({ abortOnDrawCall = -1, throwOnDrawCall = -1, controller = null } = {}) => {
+    const liveTextures = new Set();
+    const liveFramebuffers = new Set();
+    let doubleDeletedTextures = 0;
+    let doubleDeletedFramebuffers = 0;
+    let maxTexDim = 0;
+    let drawCalls = 0;
+    let nextId = 1;
+
+    class MockCanvas {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      getContext(kind) {
+        if (kind === '2d') {
+          return {
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            drawImage() {},
+            createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+            putImageData() {},
+            getImageData: () => ({ data: new Uint8ClampedArray(this.width * this.height * 4) }),
+          };
+        }
+        if (kind !== 'webgl2') return null;
+        return {
+          MAX_TEXTURE_SIZE: 0x0d33,
+          VERTEX_SHADER: 1,
+          FRAGMENT_SHADER: 2,
+          COMPILE_STATUS: 3,
+          LINK_STATUS: 4,
+          ARRAY_BUFFER: 5,
+          STATIC_DRAW: 6,
+          UNPACK_FLIP_Y_WEBGL: 7,
+          UNPACK_PREMULTIPLY_ALPHA_WEBGL: 8,
+          BLEND: 9,
+          DEPTH_TEST: 10,
+          TEXTURE_2D: 11,
+          RGBA8: 12,
+          RGBA16F: 13,
+          RGBA: 14,
+          UNSIGNED_BYTE: 15,
+          HALF_FLOAT: 16,
+          TEXTURE_MIN_FILTER: 17,
+          TEXTURE_MAG_FILTER: 18,
+          TEXTURE_WRAP_S: 19,
+          TEXTURE_WRAP_T: 20,
+          NEAREST: 21,
+          CLAMP_TO_EDGE: 22,
+          FRAMEBUFFER: 23,
+          COLOR_ATTACHMENT0: 24,
+          FRAMEBUFFER_COMPLETE: 25,
+          TEXTURE0: 26,
+          FLOAT: 27,
+          TRIANGLE_STRIP: 28,
+          isContextLost: () => false,
+          getParameter: (p) => (p === 0x0d33 ? 4096 : 0),
+          getExtension: () => ({}),
+          createShader: () => ({}),
+          shaderSource() {},
+          compileShader() {},
+          getShaderParameter: () => true,
+          createProgram: () => ({}),
+          attachShader() {},
+          linkProgram() {},
+          deleteShader() {},
+          getProgramParameter: () => true,
+          getUniformLocation: () => ({}),
+          uniform1f() {},
+          uniform1i() {},
+          uniform2fv() {},
+          uniform3fv() {},
+          uniform4fv() {},
+          createBuffer: () => ({}),
+          bindBuffer() {},
+          bufferData() {},
+          pixelStorei() {},
+          disable() {},
+          createTexture: () => {
+            const tex = { id: nextId++ };
+            liveTextures.add(tex);
+            return tex;
+          },
+          deleteTexture: (tex) => {
+            if (!tex) return;
+            if (!liveTextures.delete(tex)) doubleDeletedTextures += 1;
+          },
+          createFramebuffer: () => {
+            const fb = { id: nextId++ };
+            liveFramebuffers.add(fb);
+            return fb;
+          },
+          deleteFramebuffer: (fb) => {
+            if (!fb) return;
+            if (!liveFramebuffers.delete(fb)) doubleDeletedFramebuffers += 1;
+          },
+          bindTexture() {},
+          texImage2D(...args) {
+            if (args.length === 9) {
+              maxTexDim = Math.max(maxTexDim, args[3], args[4]);
+            } else if (args.length === 6 && args[5]) {
+              maxTexDim = Math.max(maxTexDim, args[5].width || 0, args[5].height || 0);
+            }
+          },
+          texParameteri() {},
+          bindFramebuffer() {},
+          framebufferTexture2D() {},
+          checkFramebufferStatus: () => 25,
+          viewport() {},
+          useProgram() {},
+          activeTexture() {},
+          enableVertexAttribArray() {},
+          vertexAttribPointer() {},
+          drawArrays() {
+            drawCalls += 1;
+            if (drawCalls === abortOnDrawCall && controller) {
+              controller.abort(new DOMException('aborted mid-tile', 'AbortError'));
+            }
+            if (drawCalls === throwOnDrawCall) {
+              throw new Error('simulated GPU draw failure');
+            }
+          },
+          readPixels() {},
+        };
+      }
+      convertToBlob() {
+        return Promise.resolve(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/webp' }));
+      }
+    }
+
+    return {
+      MockCanvas,
+      stats: () => ({
+        liveTextures: liveTextures.size,
+        liveFramebuffers: liveFramebuffers.size,
+        doubleDeletedTextures,
+        doubleDeletedFramebuffers,
+        maxTexDim,
+        drawCalls,
+      }),
+    };
+  };
+
+  const strongSharpen = sanitizeMangaFilter({
+    ...DEFAULT_MANGA_FILTER,
+    antiMoire: {
+      ...DEFAULT_MANGA_FILTER.antiMoire,
+      enabled: true,
+      descreen: 25,
+      sharpenEnabled: true,
+      sharpenAmount: 55,
+      sharpenRadius: 3.0,
+      sharpenThreshold: 4,
+    },
+  });
+
+  // 1. Happy path: 6000x6000 -> 800x800 with max sharpenRadius=3.0 succeeds on WebGL2 with zero leaks.
+  const okEnv = createMockEnv();
+  globalThis.OffscreenCanvas = okEnv.MockCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const res = await renderer.render({
+      source: { width: 6000, height: 6000 },
+      sourceWidth: 6000,
+      sourceHeight: 6000,
+      targetWidth: 800,
+      targetHeight: 800,
+      mangaFilter: strongSharpen,
+      customFilter: {},
+    });
+    assert.equal(res.renderer, 'webgl2');
+    const st = okEnv.stats();
+    assert.ok(st.maxTexDim > 0 && st.maxTexDim <= 2048, `maxTexDim=${st.maxTexDim} exceeded 2048`);
+    assert.equal(st.liveTextures, 0, 'all WebGL textures must be deleted');
+    assert.equal(st.liveFramebuffers, 0, 'all WebGL framebuffers must be deleted');
+    assert.equal(st.doubleDeletedTextures, 0, 'no texture may be double-deleted');
+    assert.equal(st.doubleDeletedFramebuffers, 0, 'no framebuffer may be double-deleted');
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+
+  // 2. Abort mid-renderTile (after resampleH pass) frees every live texture & FBO cleanly.
+  const abortController = new AbortController();
+  const abortEnv = createMockEnv({ abortOnDrawCall: 3, controller: abortController });
+  globalThis.OffscreenCanvas = abortEnv.MockCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    await assert.rejects(
+      () =>
+        renderer.render({
+          source: { width: 2000, height: 2000 },
+          sourceWidth: 2000,
+          sourceHeight: 2000,
+          targetWidth: 500,
+          targetHeight: 500,
+          mangaFilter: strongSharpen,
+          customFilter: {},
+          signal: abortController.signal,
+        }),
+      (err) => err && err.name === 'AbortError',
+    );
+    const st = abortEnv.stats();
+    assert.equal(st.liveTextures, 0, 'aborted renderTile leaked WebGL textures');
+    assert.equal(st.liveFramebuffers, 0, 'aborted renderTile leaked WebGL framebuffers');
+    assert.equal(st.doubleDeletedTextures, 0, 'aborted renderTile double-deleted textures');
+    assert.equal(st.doubleDeletedFramebuffers, 0, 'aborted renderTile double-deleted framebuffers');
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+
+  // 3. Throw inside drawPass cleans up both previous live target and newly allocated target.
+  const throwEnv = createMockEnv({ throwOnDrawCall: 4 });
+  globalThis.OffscreenCanvas = throwEnv.MockCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const fallbackRes = await renderer.render({
+      source: { width: 2000, height: 2000 },
+      sourceWidth: 2000,
+      sourceHeight: 2000,
+      targetWidth: 500,
+      targetHeight: 500,
+      mangaFilter: strongSharpen,
+      customFilter: {},
+    });
+    assert.equal(fallbackRes.renderer, 'canvas2d', 'GPU draw failure should fall back to Canvas2D');
+    const st = throwEnv.stats();
+    assert.equal(st.liveTextures, 0, 'failed drawPass leaked WebGL textures');
+    assert.equal(st.liveFramebuffers, 0, 'failed drawPass leaked WebGL framebuffers');
+    assert.equal(st.doubleDeletedTextures, 0, 'failed drawPass double-deleted textures');
+    assert.equal(st.doubleDeletedFramebuffers, 0, 'failed drawPass double-deleted framebuffers');
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+
+  // 4. Extreme downscale (e.g. prepareSource failed so scale >= 57) pre-checks before the
+  // tile loop and routes straight to Canvas2D with zero GPU draw calls or tile uploads.
+  const { computeWebGLTilePlan } = await loadRenderer();
+  const extremePlan = computeWebGLTilePlan(57000, 100, 1000, 100, strongSharpen, 2048);
+  assert.equal(extremePlan.fitsTileLimit, false, 'scale=57 with sharpenRadius=3.0 must be rejected before tiling');
+
+  const extremeEnv = createMockEnv();
+  let createdTextures = 0;
+  let failedPrepare2d = false;
+  class ExtremeMockCanvas extends extremeEnv.MockCanvas {
+    getContext(kind) {
+      if (kind === '2d' && !failedPrepare2d && this.width >= 8000) {
+        // Simulate prepareSource 2D canvas allocation failing so WebGL sees raw scale=57.
+        failedPrepare2d = true;
+        return null;
+      }
+      const ctx = super.getContext(kind);
+      if (kind === 'webgl2' && ctx) {
+        const origCreateTex = ctx.createTexture;
+        ctx.createTexture = () => {
+          createdTextures += 1;
+          return origCreateTex();
+        };
+      }
+      return ctx;
+    }
+  }
+  globalThis.OffscreenCanvas = ExtremeMockCanvas;
+  try {
+    const renderer = new WebGLFilterRendererImpl();
+    const res = await renderer.render({
+      source: { width: 57000, height: 100 },
+      sourceWidth: 57000,
+      sourceHeight: 100,
+      targetWidth: 1000,
+      targetHeight: 100,
+      mangaFilter: strongSharpen,
+      customFilter: {},
+    });
+    assert.equal(res.renderer, 'canvas2d', 'extreme scale must fall back cleanly to Canvas2D');
+    const st = extremeEnv.stats();
+    assert.equal(st.drawCalls, 0, 'extreme scale pre-check must avoid wasting GPU draw calls');
+    assert.equal(createdTextures, 0, 'extreme scale pre-check must avoid uploading any GPU tile textures');
+    assert.equal(st.liveTextures, 0);
+    assert.equal(st.liveFramebuffers, 0);
+  } finally {
+    globalThis.OffscreenCanvas = originalOffscreen;
+  }
+});
+
+test('reader filter: aborting or clearing cache during decoded.decode() revokes baked blob URL with zero leak', async () => {
+  const fs = require('node:fs');
+  const { stripTypeScriptTypes } = require('node:module');
+  const filterTypes = await loadFilterTypes();
+
+  const rawSource = fs.readFileSync(
+    path.join(__dirname, '..', 'web/reader/host/ReaderImageFilterService.ts'),
+    'utf8',
+  );
+  // Strip TS annotations and rewrite imports to injectable test doubles so we execute
+  // the real bakeToEntry / createInflightBake / requestFilterBake / clearReaderImageFilterCache code.
+  const jsSource = stripTypeScriptTypes(rawSource, { mode: 'strip' })
+    .replace(/import\s+[\s\S]*?from\s+['"][^'"]+['"];?/g, '')
+    .replace(/export\s+\{[\s\S]*?\}\s+from\s+['"][^'"]+['"];?/g, '')
+    .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|var|class)/g, '');
+
+  const factory = new Function(
+    'deps',
+    `
+    const {
+      useEffect, useRef, useState,
+      requestManager, KomgaHostBridge, useReaderPageURL,
+      WebGLFilterRenderer,
+      getMangaFilterSignature, hasActiveAdvancedFilter,
+      isPinchZoomedScale, isReaderFilterViewportEqual, resolveFilterBakeDebounceMs,
+      Image, URL, DOMException, AbortController,
+    } = deps;
+    ${jsSource}
+    return { bakeToEntry, requestFilterBake, clearReaderImageFilterCache, buildFilterCacheKey };
+    `,
+  );
+
+  const runDecodeCancelScenario = async (mode) => {
+    const activeBlobUrls = new Set();
+    const revokedBlobUrls = [];
+    let blobSeq = 0;
+    let resolveDecode;
+    let rejectDecode;
+    let decodeEnteredResolve;
+    const decodeEntered = new Promise((r) => {
+      decodeEnteredResolve = r;
+    });
+
+    const mockURL = {
+      createObjectURL() {
+        blobSeq += 1;
+        const url = `blob:mock-baked-${mode}-${blobSeq}`;
+        activeBlobUrls.add(url);
+        return url;
+      },
+      revokeObjectURL(url) {
+        revokedBlobUrls.push(url);
+        activeBlobUrls.delete(url);
+      },
+    };
+
+    class MockImage {
+      constructor() {
+        this.naturalWidth = 800;
+        this.naturalHeight = 1200;
+        this.width = 800;
+        this.height = 1200;
+        this._src = '';
+      }
+      set src(value) {
+        this._src = value;
+        if (!value) return;
+        queueMicrotask(() => {
+          this.onload?.();
+        });
+      }
+      get src() {
+        return this._src;
+      }
+      decode() {
+        if (this._src.startsWith('blob:mock-baked-')) {
+          decodeEnteredResolve();
+          return new Promise((resolve, reject) => {
+            resolveDecode = resolve;
+            rejectDecode = reject;
+          });
+        }
+        return Promise.resolve();
+      }
+    }
+
+    const svc = factory({
+      useEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+      requestManager: {
+        requestImage: async (src) => ({
+          response: Promise.resolve(src),
+          abortRequest() {},
+          cleanup() {},
+        }),
+      },
+      KomgaHostBridge: { subscribeLowBandwidthInvalidation: () => () => {} },
+      useReaderPageURL: (src) => src,
+      WebGLFilterRenderer: {
+        render: async ({ targetWidth, targetHeight }) => ({
+          blob: new Blob([new Uint8Array([9, 8, 7])], { type: 'image/webp' }),
+          width: targetWidth,
+          height: targetHeight,
+          renderer: 'webgl2',
+        }),
+      },
+      ...filterTypes,
+      Image: MockImage,
+      URL: mockURL,
+      DOMException: globalThis.DOMException,
+      AbortController: globalThis.AbortController,
+    });
+
+    const customFilter = { mangaFilter: filterTypes.MANGA_FILTER_PRESETS.antiMoire.filter };
+    const controller = new AbortController();
+    const bakePromise = svc.requestFilterBake(
+      `key-${mode}`,
+      'data:image/png;base64,AA==',
+      customFilter,
+      800,
+      1200,
+      10,
+      controller.signal,
+    );
+
+    // Wait until bakeToEntry has created bakedUrl and suspended inside decoded.decode().
+    await decodeEntered;
+    assert.equal(activeBlobUrls.size, 1, `${mode}: expected 1 live baked blob URL during decode()`);
+
+    if (mode === 'consumer-abort') {
+      controller.abort(new DOMException('page turned during decode', 'AbortError'));
+      resolveDecode();
+    } else if (mode === 'clear-cache') {
+      svc.clearReaderImageFilterCache();
+      resolveDecode();
+    } else if (mode === 'clear-cache-decode-reject') {
+      svc.clearReaderImageFilterCache();
+      rejectDecode(new Error('decode failed'));
+    }
+
+    await assert.rejects(
+      () => bakePromise,
+      (err) => err && err.name === 'AbortError',
+      `${mode}: cancelled bake must reject with AbortError`,
+    );
+
+    // Allow bake.promise finally/cleanup microtasks to drain.
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(activeBlobUrls.size, 0, `${mode}: leaked blob URLs: ${Array.from(activeBlobUrls)}`);
+    assert.equal(revokedBlobUrls.length, 1, `${mode}: expected URL.revokeObjectURL called once, got ${revokedBlobUrls.length}`);
+  };
+
+  await runDecodeCancelScenario('consumer-abort');
+  await runDecodeCancelScenario('clear-cache');
+  await runDecodeCancelScenario('clear-cache-decode-reject');
+
+  // Directly invoke bakeToEntry (bypassing createInflightBake's outer fallback) to prove
+  // bakeToEntry itself revokes bakedUrl immediately after decoded.decode() when cancelled.
+  const runDirectBakeToEntryDecodeCancel = async (rejectDuringDecode) => {
+    const activeBlobUrls = new Set();
+    const revokedBlobUrls = [];
+    let blobSeq = 0;
+    let resolveDecode;
+    let rejectDecode;
+    let decodeEnteredResolve;
+    const decodeEntered = new Promise((r) => {
+      decodeEnteredResolve = r;
+    });
+
+    const mockURL = {
+      createObjectURL() {
+        blobSeq += 1;
+        const url = `blob:mock-direct-${rejectDuringDecode ? 'rej' : 'res'}-${blobSeq}`;
+        activeBlobUrls.add(url);
+        return url;
+      },
+      revokeObjectURL(url) {
+        revokedBlobUrls.push(url);
+        activeBlobUrls.delete(url);
+      },
+    };
+
+    class MockImage {
+      constructor() {
+        this.naturalWidth = 800;
+        this.naturalHeight = 1200;
+        this.width = 800;
+        this.height = 1200;
+        this._src = '';
+      }
+      set src(value) {
+        this._src = value;
+        if (!value) return;
+        queueMicrotask(() => {
+          this.onload?.();
+        });
+      }
+      get src() {
+        return this._src;
+      }
+      decode() {
+        if (this._src.startsWith('blob:mock-direct-')) {
+          decodeEnteredResolve();
+          return new Promise((resolve, reject) => {
+            resolveDecode = resolve;
+            rejectDecode = reject;
+          });
+        }
+        return Promise.resolve();
+      }
+    }
+
+    const svc = factory({
+      useEffect: () => {},
+      useRef: (v) => ({ current: v }),
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+      requestManager: {
+        requestImage: async (src) => ({
+          response: Promise.resolve(src),
+          abortRequest() {},
+          cleanup() {},
+        }),
+      },
+      KomgaHostBridge: { subscribeLowBandwidthInvalidation: () => () => {} },
+      useReaderPageURL: (src) => src,
+      WebGLFilterRenderer: {
+        render: async ({ targetWidth, targetHeight }) => ({
+          blob: new Blob([new Uint8Array([9, 8, 7])], { type: 'image/webp' }),
+          width: targetWidth,
+          height: targetHeight,
+          renderer: 'webgl2',
+        }),
+      },
+      ...filterTypes,
+      Image: MockImage,
+      URL: mockURL,
+      DOMException: globalThis.DOMException,
+      AbortController: globalThis.AbortController,
+    });
+
+    const customFilter = { mangaFilter: filterTypes.MANGA_FILTER_PRESETS.antiMoire.filter };
+    const bake = {
+      key: `direct-${rejectDuringDecode ? 'rej' : 'res'}`,
+      controller: new AbortController(),
+      consumers: new Set(),
+      priority: 10,
+      cancelled: false,
+    };
+    const directPromise = svc.bakeToEntry(bake, 'data:image/png;base64,AA==', customFilter, 800, 1200);
+
+    await decodeEntered;
+    assert.equal(activeBlobUrls.size, 1, 'direct bakeToEntry should hold 1 live blob URL while decoding');
+
+    bake.cancelled = true;
+    bake.controller.abort(new DOMException('cancelled during decode', 'AbortError'));
+    if (rejectDuringDecode) {
+      rejectDecode(new Error('decode interrupted'));
+    } else {
+      resolveDecode();
+    }
+
+    await assert.rejects(
+      () => directPromise,
+      (err) => err && err.name === 'AbortError',
+      'bakeToEntry itself must reject with AbortError after decode cancellation',
+    );
+    assert.equal(activeBlobUrls.size, 0, 'bakeToEntry itself must revoke bakedUrl immediately before throwing');
+    assert.equal(revokedBlobUrls.length, 1, 'bakeToEntry itself must invoke URL.revokeObjectURL exactly once');
+  };
+
+  await runDirectBakeToEntryDecodeCancel(false);
+  await runDirectBakeToEntryDecodeCancel(true);
+});

@@ -616,3 +616,82 @@ INSERT INTO bgm_subjects(id,name,name_cn,release_date,summary,is_nsfw) VALUES
 		t.Fatalf("expected 0 diff writes on forced repeat, got %d, %v", n3, err)
 	}
 }
+
+func TestTankobonBackfillV5PassesSeriesContextForEdition1010AndProtectsManual(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	execTankobonFixture(t, store, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('default','Catalog','root',1,'','');
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+ ('s-kanzen','default','c1','灌篮高手 完全版','漫画库/灌篮高手 完全版',2,'','',''),
+ ('s-plain','default','c2','灌篮高手','漫画库/灌篮高手',1,'','',''),
+ ('s-manual','default','c3','灌篮高手 完全版','漫画库/灌篮高手 完全版',1,'','','');
+INSERT INTO series_metadata(series_id,bgm_subject_id,match_origin,updated_at) VALUES
+ ('s-kanzen',100,'auto',''),
+ ('s-plain',100,'auto',''),
+ ('s-manual',100,'auto','');
+-- Note: book filenames carry NO edition keyword; only series.name / relative_path indicates 完全版!
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+ ('b-k1','s-kanzen','default','fk1','c1','01.cbz',100,'',1,'','',''),
+ ('b-k2','s-kanzen','default','fk2','c1','02.cbz',100,'',2,'','',''),
+ ('b-p1','s-plain','default','fp1','c2','01.cbz',100,'',1,'','',''),
+ ('b-m1','s-manual','default','fm1','c3','01.cbz',100,'',1,'','','');
+INSERT INTO book_metadata(book_id,bgm_subject_id,summary,summary_lock,release_date,release_date_lock,match_origin,updated_at) VALUES
+ ('b-k1',101,'',0,'',0,'auto',''),
+ ('b-m1',101,'手动简介',1,'1991-02-08',1,'manual','');
+`)
+
+	archiveDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archiveDB.Close()
+	archiveDB.SetMaxOpenConns(1)
+	if _, err := archiveDB.ExecContext(ctx, `
+CREATE TABLE bgm_subject_relations(subject_id,related_subject_id,relation_type,sort_order);
+CREATE TABLE bgm_subjects(id INTEGER PRIMARY KEY, name TEXT, name_cn TEXT, release_date TEXT, summary TEXT, isbn TEXT, is_nsfw INTEGER, is_series INTEGER);
+INSERT INTO bgm_subjects VALUES
+ (100,'SLAM DUNK','灌篮高手','','','',0,1),
+ (101,'SLAM DUNK (1)','灌篮高手 (1)','1991-02-08','普通第1卷','',0,0),
+ (200,'SLAM DUNK 完全版','灌篮高手 完全版','','','',0,1),
+ (201,'SLAM DUNK 完全版 (1)','灌篮高手 完全版 (1)','2001-03-19','完全版第1卷','',0,0),
+ (202,'SLAM DUNK 完全版 (2)','灌篮高手 完全版 (2)','2001-03-19','完全版第2卷','',0,0);
+INSERT INTO bgm_subject_relations VALUES
+ (100,101,1003,1),
+ (100,200,1010,2),
+ (200,201,1003,1),
+ (200,202,1003,2);
+`); err != nil {
+		t.Fatal(err)
+	}
+
+	status := ArchiveStatus{Ready: true, DumpName: "fixture.zip", DumpDigest: "sha256:v5test"}
+	svc := &Service{store: store, archive: &ArchiveIndex{db: archiveDB, status: status, hasISBNCol: true}}
+	// Simulate v4 already synced; v5 must trigger idempotent upgrade backfill!
+	if err := store.SetSetting(ctx, settingArchiveSyncedBooksDump, archiveDumpSignature(status)+"|algo:v4"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := svc.syncOfflineTankobonBooks(ctx, false)
+	if err != nil || n != 3 {
+		t.Fatalf("v4->v5 upgrade backfill = %d, err = %v (want 3: b-k1, b-k2, b-p1)", n, err)
+	}
+	for id, wantSubj := range map[string]int64{
+		"b-k1": 201, // upgraded from ordinary 101 to 完全版 201 via series.name + 1010!
+		"b-k2": 202,
+		"b-p1": 101, // plain series stays on ordinary 101!
+		"b-m1": 101, // manual binding strictly protected!
+	} {
+		bm, ok, err := store.BookMetadataByID(ctx, id)
+		if err != nil || !ok || bm.BgmSubjectID != wantSubj {
+			t.Fatalf("%s metadata = %+v (ok=%v err=%v), want bgm_subject_id=%d", id, bm, ok, err, wantSubj)
+		}
+	}
+	if sig, _ := store.GetSetting(ctx, settingArchiveSyncedBooksDump); sig != archiveDumpSignature(status)+"|algo:v5" {
+		t.Fatalf("expected v5 signature, got %q", sig)
+	}
+}

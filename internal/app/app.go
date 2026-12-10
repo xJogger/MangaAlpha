@@ -20,11 +20,14 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/feedback"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
@@ -77,6 +80,7 @@ type App struct {
 	routes     http.Handler
 	store      *database.Store
 	scanner    *scanner.Manager
+	ingest     *ingest.Coordinator
 	pipelines  *pipeline.Manager
 	thumbs     *thumbnail.Service
 	covers     *thumbnail.BatchManager
@@ -88,6 +92,7 @@ type App struct {
 	bangumi    *bangumi.Service
 	metadata   *extmeta.Manager
 	updater    *updater.Service
+	feedback   *feedback.Service
 	diag       *diagnostics.Recorder
 	logger     *slog.Logger
 	listenAddr atomic.Value
@@ -239,7 +244,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		for i, book := range books {
 			volumes[i] = bangumi.VolumeMatchBook{BookID: book.BookID, Name: book.Name, Number: book.Number}
 		}
-		matches := bangumi.MatchBooksToSeriesRelations(subjectID, series.EffectiveOneShot(), volumes, relations)
+		matches := bangumi.MatchBooksToSeriesRelationsWithContext(subjectID, series.EffectiveOneShot(), series.Name, series.RelativePath, volumes, relations)
 		for i := range matches {
 			match := &matches[i]
 			if match.MatchedBy == "oneshot_fallback" {
@@ -330,8 +335,23 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store, scanManager, bangumiService, coverManager, options.Logger,
 	)
 	pipelineManager.SetMetadataManager(metadataManager)
+	ingestCoordinator := ingest.New(
+		store, client, webdavManager, scanManager, options.Logger,
+	)
+	ingestCoordinator.SetScraper(metadataManager)
 	updaterService := updater.NewService(store, options.Logger)
 	updaterService.SetDataDir(dataDir)
+	feedbackService := feedback.NewService(feedback.Options{
+		Store:            feedback.NewSettingStore(store),
+		ProxyURLProvider: proxyURLProvider,
+		AppVersion:       buildinfo.Version,
+		DiagnosticsExport: func(ctx context.Context) string {
+			if diagRecorder == nil {
+				return ""
+			}
+			return diagRecorder.ExportText(500)
+		},
+	})
 	handler := httpserver.New(
 		store, client, scanManager, cacheManager, archiveService, thumbnailService,
 		coverManager, maintenanceManager, httpserver.RuntimeInfo{
@@ -341,7 +361,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService)
+	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -360,9 +380,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
 	a := &App{
-		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, pipelines: pipelineManager,
+		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, pipelines: pipelineManager,
 		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
-		updater: updaterService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
+		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		publicCov: publicCoverFetcher, Kobo: koboService,
 		host: options.Host, port: effectivePort, portManagedBy: portManagedBy, onPortChanged: options.OnPortChanged,
 		stagger: stagger, initStartedAt: initStart,
@@ -744,6 +764,9 @@ func (a *App) cancelWork() {
 	if a.pipelines != nil {
 		a.pipelines.Stop()
 	}
+	if a.ingest != nil {
+		a.ingest.Stop()
+	}
 	a.tasks.Stop()
 	a.covers.Stop()
 	a.scanner.Stop()
@@ -779,12 +802,16 @@ func (a *App) closeResources() error {
 	a.signalShutdownCh()
 	_ = a.StopLANServer()
 	a.srvMu.Lock()
-	draining := make([]*activeHTTPServer, 0, len(a.drainingSrvs))
+	a.shuttingDown = true
+	targets := make([]*activeHTTPServer, 0, 1+len(a.drainingSrvs))
+	if a.activeSrv != nil {
+		targets = append(targets, a.activeSrv)
+	}
 	for inst := range a.drainingSrvs {
-		draining = append(draining, inst)
+		targets = append(targets, inst)
 	}
 	a.srvMu.Unlock()
-	for _, inst := range draining {
+	for _, inst := range targets {
 		inst.cancelBase()
 		_ = inst.srv.Close()
 		<-inst.done
@@ -794,6 +821,9 @@ func (a *App) closeResources() error {
 	}
 	if a.pipelines != nil {
 		a.pipelines.Close()
+	}
+	if a.ingest != nil {
+		a.ingest.Close()
 	}
 	if a.metadata != nil {
 		a.metadata.Close()
@@ -814,6 +844,9 @@ func (a *App) closeResources() error {
 	}
 	if a.updater != nil {
 		a.updater.Close()
+	}
+	if a.feedback != nil {
+		a.feedback.Close()
 	}
 	var bgmErr error
 	if a.bangumi != nil {

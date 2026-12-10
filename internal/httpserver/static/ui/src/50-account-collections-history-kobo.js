@@ -1428,9 +1428,7 @@
   async function renderKoboDevices(panel, isCurrent, onCount = () => {}) {
     let syncURL = '';
     const deviceList = panel?.querySelector('[data-kobo-devices]');
-    const wizard = panel?.querySelector('#kobo-wizard');
-    if (!deviceList || !wizard) return;
-    const endpoint = panel.querySelector('[name="apiEndpoint"]');
+    if (!deviceList) return;
     const showError = err => { if (isCurrent() && err.name !== 'AbortError') toast(err.message, 'error'); };
     const copy = async value => {
       const copied = await copyTextSafeGlobal(value);
@@ -1438,7 +1436,6 @@
     };
     const setURL = value => {
       syncURL = value;
-      endpoint.value = value;
     };
     const load = async () => {
       const { devices = [], models = [], koboBaseUrl = '' } = await api(koboDeviceAPI, { isCurrent });
@@ -1517,19 +1514,6 @@
           return true;
         });
       }
-    };
-    wizard.onsubmit = async event => {
-      event.preventDefault();
-      const output = panel.querySelector('#kobo-patch-result');
-      try {
-        const body = Object.fromEntries(new FormData(wizard));
-        const result = await api('/admin/api/me/kobo/kobopatch', { method: 'POST', body, isCurrent });
-        output.innerHTML = `<p class="kobo-warning">${esc(result.warning)}</p>
-          <ol>${result.checklist.map(item => `<li>${esc(item)}</li>`).join('')}</ol>
-          <pre class="kobo-patch-code">${esc(result.configuration)}\n\n${esc(result.yaml)}</pre>
-          <button type="button" class="btn btn-sm">复制 YAML</button>`;
-        output.querySelector('button').onclick = () => copy(result.yaml);
-      } catch (err) { showError(err); }
     };
     try { await load(); }
     catch (err) { if (isCurrent() && err.name !== 'AbortError') deviceList.textContent = err.message; }
@@ -1610,7 +1594,7 @@
       const lastSeen = time(session.lastSeenAt);
       if (row) {
         row.sessions.push(session);
-        row.current ||= Boolean(session.current);
+        row.current = row.current || Boolean(session.current);
         row.lastSeen = Math.max(row.lastSeen, lastSeen);
       } else {
         sessionRows.push({ session, current: Boolean(session.current), lastSeen });
@@ -2143,18 +2127,21 @@
           <div id="kobo" class="account-kobo">
             <h4>Kobo 无线书库同步设备</h4>
             <div data-kobo-devices>正在加载 Kobo 设备…</div>
-            <details>
-              <summary>离线/屏蔽官方服务器（高级实验功能）</summary>
-              <p class="kobo-warning"><strong>实验功能，需手工配置与数据库备份。</strong></p>
-              <form id="kobo-wizard" class="kobo-form">
-                <div class="grid-2">
-                  <label class="field">固件版本<input name="firmwareVersion" required placeholder="4.38.12345" pattern="4[.][0-9]{1,2}[.][0-9]{5}"></label>
-                  <label class="field">api_endpoint<input name="apiEndpoint" required type="url"></label>
-                </div>
-                <div><button type="submit" class="btn btn-sm">生成 kobopatch YAML</button></div>
-              </form>
-              <div id="kobo-patch-result" aria-live="polite"></div>
-            </details>
+            <div class="kobo-offline-patch-guide" id="kobo-offline-patch-card">
+              <div class="kobo-offline-patch-head">
+                <strong>Kobo 离线检测补丁（可选进阶）</strong>
+                <span class="badge">进阶教程</span>
+              </div>
+              <p class="kobo-muted" style="margin:6px 0 8px">
+                如需屏蔽 Kobo 官方固件的联网检测并仅使用自建 MangaAlpha 同步，可按对应固件版本应用社区离线补丁。
+              </p>
+              <p class="kobo-warning" style="margin:0 0 10px">
+                <strong>风险警示：</strong>应用固件补丁前请务必核对设备精确固件版本号，并提前完整备份原机配置与数据库，避免不匹配补丁导致同步异常或重置。
+              </p>
+              <div class="kobo-actions">
+                <a class="btn btn-sm btn-primary" id="kobo-offline-patch-link" href="https://malpha.cc/manual/account/kobo-offline-patch" target="_blank" rel="noopener noreferrer">查看官网详细教程 ↗</a>
+              </div>
+            </div>
           </div>
         </section>
       `;

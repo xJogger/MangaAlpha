@@ -34,6 +34,8 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/feedback"
+	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
@@ -48,33 +50,36 @@ import (
 var staticFiles embed.FS
 
 type Server struct {
-	store          *database.Store
-	client         *oneonefive.Client
-	webdav         *webdav.Manager
-	bangumi        *bangumi.Service
-	metadata       *extmeta.Manager
-	scanner        *scanner.Manager
-	pipelines      *pipeline.Manager
-	cache          *cache.Manager
-	cacheUsage     adminCacheUsage
-	archive        *archive.Service
-	thumbs         *thumbnail.Service
-	covers         *thumbnail.BatchManager
-	tasks          *maintenance.Manager
-	diag           *diagnostics.Recorder
-	updater        *updater.Service
-	logger         *slog.Logger
-	router         chi.Router
-	web            *template.Template
-	runtime        RuntimeInfo
-	runtimeMu      sync.RWMutex
-	runtimePort    int
-	onPortChange   func(ctx context.Context, newPort int) error
-	sse            *sseHub
-	trustedProxies *trustedProxyChecker
-	authLimiter    *authRateLimiter
-	bgmOAuthStates *bangumiOAuthStateStore
-	agentAuth      *agentAuthStore
+	store             *database.Store
+	client            *oneonefive.Client
+	webdav            *webdav.Manager
+	bangumi           *bangumi.Service
+	metadata          *extmeta.Manager
+	scanner           *scanner.Manager
+	ingest            *ingest.Coordinator
+	pipelines         *pipeline.Manager
+	cache             *cache.Manager
+	cacheUsage        adminCacheUsage
+	archive           *archive.Service
+	thumbs            *thumbnail.Service
+	covers            *thumbnail.BatchManager
+	tasks             *maintenance.Manager
+	diag              *diagnostics.Recorder
+	updater           *updater.Service
+	feedback          *feedback.Service
+	feedbackSubmitSem chan struct{}
+	logger            *slog.Logger
+	router            chi.Router
+	web               *template.Template
+	runtime           RuntimeInfo
+	runtimeMu         sync.RWMutex
+	runtimePort       int
+	onPortChange      func(ctx context.Context, newPort int) error
+	sse               *sseHub
+	trustedProxies    *trustedProxyChecker
+	authLimiter       *authRateLimiter
+	bgmOAuthStates    *bangumiOAuthStateStore
+	agentAuth         *agentAuthStore
 
 	placeholder          []byte
 	opdsIndexSem         chan struct{}
@@ -123,21 +128,22 @@ func New(
 		store: store, client: client, webdav: webdav.NewManager(),
 		scanner: scanManager, cache: cacheManager,
 		archive: archiveService, thumbs: thumbnailService, covers: coverManager,
-		tasks:          maintenanceManager,
-		runtime:        runtimeInfo,
-		runtimePort:    runtimeInfo.Port,
-		logger:         logger,
-		sse:            newSSEHub(),
-		trustedProxies: newTrustedProxyChecker(runtimeInfo.TrustedProxies),
-		authLimiter:    newAuthRateLimiter(),
-		bgmOAuthStates: newBangumiOAuthStateStore(),
-		agentAuth:      newAgentAuthStore(),
-		placeholder:    makePlaceholder(),
-		opdsIndexSem:   make(chan struct{}, opdsDetachedIndexMaxConcurrent),
-		koboHints:      make(chan struct{}, 4),
-		chunkUploads:   newChunkUploadStore(),
-		clientConnSeen: make(map[string]time.Time),
-		web:            template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
+		tasks:             maintenanceManager,
+		runtime:           runtimeInfo,
+		runtimePort:       runtimeInfo.Port,
+		logger:            logger,
+		sse:               newSSEHub(),
+		trustedProxies:    newTrustedProxyChecker(runtimeInfo.TrustedProxies),
+		authLimiter:       newAuthRateLimiter(),
+		bgmOAuthStates:    newBangumiOAuthStateStore(),
+		agentAuth:         newAgentAuthStore(),
+		placeholder:       makePlaceholder(),
+		opdsIndexSem:      make(chan struct{}, opdsDetachedIndexMaxConcurrent),
+		feedbackSubmitSem: make(chan struct{}, 1),
+		koboHints:         make(chan struct{}, 4),
+		chunkUploads:      newChunkUploadStore(),
+		clientConnSeen:    make(map[string]time.Time),
+		web:               template.Must(template.ParseFS(staticFiles, "static/web_*.html")),
 	}
 	if s.archive != nil && s.thumbs != nil {
 		s.archive.SetEPUBCoverSink(s.thumbs)
@@ -172,6 +178,13 @@ func (s *Server) WithPipeline(pipelineManager *pipeline.Manager) *Server {
 	return s
 }
 
+func (s *Server) WithIngest(coordinator *ingest.Coordinator) *Server {
+	if coordinator != nil {
+		s.ingest = coordinator
+	}
+	return s
+}
+
 func (s *Server) WithDiagnostics(rec *diagnostics.Recorder) *Server {
 	if rec != nil {
 		s.diag = rec
@@ -183,6 +196,11 @@ func (s *Server) WithUpdater(u *updater.Service) *Server {
 	if u != nil {
 		s.updater = u
 	}
+	return s
+}
+
+func (s *Server) WithFeedback(svc *feedback.Service) *Server {
+	s.feedback = svc
 	return s
 }
 

@@ -77,9 +77,13 @@ func legacyArchiveFormat(version string) bool {
 
 // SeriesBookRelations holds the direct book relations and one level of offprints
 // beneath related series. The parent title aliases are used for subtitle comparison.
+// Versions holds relation_type=1010 ("不同版本") entries separately from Related so
+// ordinary matching never touches 1010 while explicit high-spec edition queries can
+// conditionally penetrate matching version series.
 type SeriesBookRelations struct {
 	Tankobons []TankobonSubject
 	Related   []TankobonSubject
+	Versions  []TankobonSubject
 	Parent    TankobonSubject
 }
 
@@ -135,7 +139,7 @@ WHERE r.subject_id IN ` + database.Placeholders(len(chunk))
 func loadArchiveBookRelations(ctx context.Context, db *sql.DB, hasISBN bool, parents []int64, automatic bool) (map[int64]SeriesBookRelations, error) {
 	var kinds []int
 	if automatic {
-		kinds = automaticBookRelations
+		kinds = append(slices.Clone(automaticBookRelations), relationTypeVersion)
 	}
 	rows, err := loadArchiveRelatedRows(ctx, db, hasISBN, parents, kinds)
 	if err != nil {
@@ -174,6 +178,10 @@ func loadArchiveBookRelations(ctx context.Context, db *sql.DB, hasISBN bool, par
 				}
 			}
 			item.SubTankobons = subvolumes
+			if automatic && item.RelationType == relationTypeVersion {
+				withParent.Versions = append(withParent.Versions, item)
+				continue
+			}
 			withParent.Related = append(withParent.Related, item)
 		}
 		out[id] = withParent
@@ -479,6 +487,16 @@ func (r SeriesBookRelations) find(subjectID int64) TankobonSubject {
 		}
 	}
 	for _, item := range r.Related {
+		if item.SubjectID == subjectID {
+			return item
+		}
+		for _, child := range item.SubTankobons {
+			if child.SubjectID == subjectID {
+				return child
+			}
+		}
+	}
+	for _, item := range r.Versions {
 		if item.SubjectID == subjectID {
 			return item
 		}

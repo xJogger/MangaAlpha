@@ -71,6 +71,32 @@ curl -fsS -H "Authorization: Bearer $FK115_API_KEY" \
 - `POST /api/agent/v1/scans`：`{"libraryId": ""}` 触发全部未隐藏书库扫描。
 - `DELETE /api/agent/v1/libraries/{libraryID}`：删除书库索引记录（不会删除网盘或磁盘原始文件）。
 
+### 2.2.1 外部增量入库（局部路径刷新，无需全库重扫）
+
+供外部下载器、网盘同步脚本（如 rclone / CloudDrive2 钩子 / 自动化整理工具）在文件写入或删除后通知 MangaAlpha 仅刷新受影响目录，自动防抖合并、尊重全量扫描互斥、执行空挂载点保护并按主键增量传播至所属联合库（`RefreshUnionSeriesKeys`），同时严守「零隐式拆包」：
+
+- `POST /api/agent/v1/ingest/notify`：按路径自动按最长根前缀匹配已启用的物理书库（也可显式指定 `libraryId`），返回 `202 Accepted` 与入库回执 `{"ingestId", "status", "libraryId", "libraryName", "providerType", "action", "delaySec"}`；
+- `POST /api/agent/v1/libraries/{libraryID}/ingest`：显式向指定物理书库投递局部刷新（请求体可省略 `libraryId`，若提供须与路径一致）；
+- `GET /api/agent/v1/ingest/{ingestID}`：查询单次外部入库通知的执行状态（`queued` / `running` / `retrying` / `waiting_scan` / `success` / `partial` / `failed` / `canceled`）与增量统计（`seriesAdded`、`booksAdded`、`booksRemoved`、`scrapeTriggered`、`pathsSummary`、`error`）。
+
+请求体示例（最大 `256 KiB`，严格拒绝未知字段，单次最多 `100` 条路径）：
+
+```json
+{
+  "source": "rclone-hook",
+  "action": "refresh",
+  "paths": ["/share/manga/某作品/Vol01.cbz"],
+  "expectFiles": ["Vol01.cbz"],
+  "delaySec": 3,
+  "recursive": false,
+  "triggerScrape": true
+}
+```
+
+- 字段说明：`action` 支持 `"refresh"`（默认）与 `"delete"`；支持 `paths`（或单条 `path`）与 115 目录 `cids`；`delaySec` 范围 `0..300`（默认 `3` 秒防抖合并）；`triggerScrape` 默认 `true`（新增系列完成后自动触发纯离线增量刮削）；
+- 安全与边界错误码：队列满载返 `429 QUEUE_FULL`（含 `Retry-After`）；隐藏书库返 `409 LIBRARY_HIDDEN`；联合库不可直接入库（须通知物理子库）返 `400 UNION_NOT_DIRECTLY_INGESTIBLE`；路径越界/`..` 穿越返 `400 PATH_OUTSIDE_LIBRARY` / `INVALID_PATH`；超过 100 路径返 `400 TOO_MANY_PATHS`；
+- 仅当库内产生过至少 1 条外部入库记录时，管理后台「任务监控（`/admin?tab=jobs`）」才自动展示「外部入库日志」面板（无记录时保持零干扰）。
+
 ### 2.3 系列检索与详情审查
 
 - `GET /api/agent/v1/series`：紧凑分页检索，支持查询参数：
@@ -212,13 +238,14 @@ Agent 仅开放只读源/源链发现与多源刮削生命周期接口，**不�
 
 ---
 
-## 4. AI Agent GitHub Issue 反馈契约
+## 4. AI Agent 问题反馈与脱敏契约
 
 当 AI Agent 在调用过程中遇到能力缺口、接口契约异常或疑似 Bug 时，应严格遵循服务端返回的反馈契约与脱敏引导规范，仅协助整理脱敏草稿交由用户审阅提交。
 
-### 4.1 统一 `feedback` 契约对象
+### 4.1 统一 `feedback` 契约对象与官方反馈中心
 
-`GET /api/agent/v1/manifest`、`GET /api/agent/v1/guide?format=json` 与 `GET /api/agent/v1/playbooks/bangumi-match?format=json`（以及 `/guide`、`/playbooks/bangumi-match` 在请求头偏好 `application/json` 且非 `text/markdown` 时）均返回统一的 `feedback` 对象：
+- **Bug 反馈优先引导「官方反馈中心」**：遇到疑似 Bug 时，优先整理脱敏说明并引导用户通过管理后台「**缓存与设置 → 官方反馈中心**」（`/admin?tab=settings#diagnostics`，支持一键附带脱敏诊断日志与 EXIF 剥离截图）或官网 [https://malpha.cc/feedback](https://malpha.cc/feedback) 提交；**严禁 Agent 读取、索要、持久化或代为提交用户的 `MAFB-` 官方反馈码**。
+- **GitHub Issue 契约对象**：`GET /api/agent/v1/manifest`、`GET /api/agent/v1/guide?format=json` 与 `GET /api/agent/v1/playbooks/bangumi-match?format=json`（以及 `/guide`、`/playbooks/bangumi-match` 在请求头偏好 `application/json` 且非 `text/markdown` 时）继续返回统一的 `feedback` 对象（用于功能需求及备选 Bug 报告）：
 
 ```json
 {
@@ -236,10 +263,10 @@ Agent 仅开放只读源/源链发现与多源刮削生命周期接口，**不�
 `GET /api/agent/v1/guide` 与 `GET /api/agent/v1/playbooks/bangumi-match` 返回的 Markdown 指引（以及上述 JSON 响应中的 `guideMarkdown` 字段）包含统一的反馈处理规范：
 
 1. **能力缺口走功能模板**：若 `manifest` 中没有对应端点、方法或参数，应如实告知用户——**严禁探测未文档化的内部接口或谎称任务已完成**；整理脱敏功能需求草稿，并提供功能需求模板（`featureUrl`）。
-2. **合法调用异常走 Bug 模板**：遇到 5xx、数据不一致、响应与契约不符或死循环时，先**停止危险重试**，通过已文档化的只读接口核对状态，再整理脱敏 Bug 草稿并提供 Bug 反馈模板（`bugUrl`）。
+2. **合法调用异常优先官方反馈中心**：遇到 5xx、数据不一致、响应与契约不符或死循环时，先**停止危险重试**，通过已文档化的只读接口核对状态，再整理脱敏 Bug 草稿，优先引导用户经后台「官方反馈中心」或 `https://malpha.cc/feedback` 提交（绝不索要或处理 `MAFB-` 反馈码），并可附带 GitHub Bug 模板（`bugUrl`）作为备选渠道。
 3. **疑似安全漏洞走私下报告通道**：涉及鉴权绕过、信息泄露或隐私安全风险时，遵循仓库 [SECURITY.md](../SECURITY.md)，引导使用私下报告安全漏洞通道（`securityUrl`），严禁在公开 Issue 中披露。
 4. **仅出草稿，严禁代发（`draftOnly: true`）**：向用户同时输出对应模板链接（其他反馈可从 `newIssueUrl` 选择模板）和可一键复制的脱敏 Markdown 代码块（避免用超长 URL 参数预填）。**严禁 Agent 代为提交**，必须由用户审阅草稿后自行发布。
-5. **强制脱敏清单与诊断字段限制**：草稿中禁止写入 `status.dir`、真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要补充诊断上下文时，**只从 `GET /api/agent/v1/diagnostics` 摘取相关事件的 `component`、`stage`、`status`、`code` 四个字段**并再次检查脱敏；内置标准草稿包含「使用场景或异常现象」「环境与调用（`appVersion`、`apiVersion`、HTTP 方法与路径模板、HTTP 状态码与稳定错误码）」「脱敏复现步骤」与「相关诊断（可选：`component / stage / status / code`）」。
+5. **强制脱敏清单与诊断字段限制**：草稿中禁止写入 `status.dir`、真实域名、内网 IP、Token、API Key、`MAFB-` 官方反馈码、Cookie、密码、真实下载链接、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要补充诊断上下文时，**只从 `GET /api/agent/v1/diagnostics` 摘取相关事件的 `component`、`stage`、`status`、`code` 四个字段**并再次检查脱敏；内置标准草稿包含「使用场景或异常现象」「环境与调用（`appVersion`、`apiVersion`、HTTP 方法与路径模板、HTTP 状态码与稳定错误码）」「脱敏复现步骤」与「相关诊断（可选：`component / stage / status / code`）」。
 
 ### 4.3 仓库配套 Issue 模板
 

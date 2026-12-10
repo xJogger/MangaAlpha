@@ -240,3 +240,135 @@ test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup
     '40-admin-scrape-jobs-settings-users.js port-switch probe must bind routeSeq via schedulePoll'
   );
 });
+
+test('invariant: §6.1 static/ui/src module count (6..8), line balance (1200..3000), and zero ES2021 logical assignments', () => {
+  const modules = readUIModules();
+  assert.ok(modules.length >= 6 && modules.length <= 8, `expected 6..8 UI modules, got ${modules.length}`);
+  const logicalAssignRe = /\?\?=|\|\|=|&&=/;
+  for (const mod of modules) {
+    const normalized = mod.content.replace(/\r\n/g, '\n');
+    const lines = normalized.endsWith('\n')
+      ? normalized.slice(0, -1).split('\n').length
+      : normalized.split('\n').length;
+    assert.ok(
+      lines >= 1200 && lines <= 3000,
+      `${mod.name} has ${lines} lines (must stay strictly within 1200..3000)`
+    );
+    assert.equal(
+      logicalAssignRe.test(mod.content),
+      false,
+      `${mod.name} must not use ES2021 logical assignment operators (??=, ||=, &&=) for Chrome 80+ WebView compatibility`
+    );
+  }
+});
+
+test('invariant: §6.1 Android reader-return.js stays strictly ES5 syntax', () => {
+  const src = fs.readFileSync(READER_RETURN_JS, 'utf8');
+  // Strip comments and single/double-quoted string literals so checks target code tokens only.
+  const codeOnly = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+
+  assert.equal(/\bconst\b/.test(codeOnly), false, 'reader-return.js must not use ES6 const');
+  assert.equal(/\blet\b/.test(codeOnly), false, 'reader-return.js must not use ES6 let');
+  assert.equal(/=>/.test(codeOnly), false, 'reader-return.js must not use arrow functions');
+  assert.equal(/\?\./.test(codeOnly), false, 'reader-return.js must not use optional chaining (?.)');
+  assert.equal(/\?\?/.test(codeOnly), false, 'reader-return.js must not use nullish coalescing (??)');
+  assert.equal(/`/.test(codeOnly), false, 'reader-return.js must not use template literals');
+  assert.equal(/\?\?=|\|\|=|&&=/.test(codeOnly), false, 'reader-return.js must not use logical assignments');
+});
+
+test('invariant: §6.1 app.css protects :where/:has/color-mix, splits :hover/:focus-visible, and has zero hardcoded colors after .cover-warming-frame,', () => {
+  const cssPath = path.join(REPO_ROOT, 'internal/httpserver/static/ui/app.css');
+  const css = fs.readFileSync(cssPath, 'utf8');
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // 1. No :where( anywhere outside @supports
+  let depth = 0;
+  let supportsWhereDepth = -1;
+  let supportsHasDepth = -1;
+  let supportsMixDepth = -1;
+  const lines = stripped.split('\n');
+  const badWhere = [];
+  const badHas = [];
+  const badMix = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/@supports\s+selector\(:where\(/.test(line) && supportsWhereDepth < 0) supportsWhereDepth = depth + 1;
+    if (/@supports\s+selector\(:has\(/.test(line) && supportsHasDepth < 0) supportsHasDepth = depth + 1;
+    if (/@supports\s*\([^)]*color-mix/.test(line) && supportsMixDepth < 0) supportsMixDepth = depth + 1;
+    if (/:where\(/.test(line) && !/@supports/.test(line) && supportsWhereDepth < 0) badWhere.push(`${i + 1}: ${line.trim()}`);
+    if (/:has\(/.test(line) && !/@supports/.test(line) && supportsHasDepth < 0) badHas.push(`${i + 1}: ${line.trim()}`);
+    if (/color-mix\(/.test(line) && !/@supports/.test(line) && supportsMixDepth < 0) badMix.push(`${i + 1}: ${line.trim()}`);
+    for (const ch of line) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth < supportsWhereDepth) supportsWhereDepth = -1;
+        if (depth < supportsHasDepth) supportsHasDepth = -1;
+        if (depth < supportsMixDepth) supportsMixDepth = -1;
+      }
+    }
+  }
+  assert.deepEqual(badWhere, [], `app.css must not contain unprotected :where(: ${badWhere.join('; ')}`);
+  assert.deepEqual(badHas, [], `app.css must not contain unprotected :has(: ${badHas.join('; ')}`);
+  assert.deepEqual(badMix, [], `app.css must not contain unprotected color-mix(: ${badMix.join('; ')}`);
+
+  // 2. No :hover and :focus-visible combined in the same comma-separated selector list
+  const badFocusLists = [];
+  for (const m of stripped.matchAll(/([^{}@]+)\{/g)) {
+    const sel = m[1].trim();
+    if (sel.includes(',') && sel.includes(':focus-visible') && sel.includes(':hover')) {
+      badFocusLists.push(sel);
+    }
+  }
+  assert.deepEqual(badFocusLists, [], `app.css must split :hover and :focus-visible rules: ${badFocusLists.join(' | ')}`);
+
+  // 3. No hardcoded hex/rgb/rgba colors after .cover-warming-frame,
+  const warmingIdx = css.indexOf('.cover-warming-frame,');
+  assert.ok(warmingIdx >= 0, 'expected .cover-warming-frame, marker in app.css');
+  const afterWarming = css.slice(warmingIdx);
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|rgba?\(/.test(afterWarming),
+    false,
+    'app.css must contain zero hardcoded #hex / rgb() / rgba() color literals after .cover-warming-frame,'
+  );
+
+  // 4. .field input focus rule must match the specificity of .field input:not(...) base rule
+  assert.match(
+    stripped,
+    /\.field input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\):not\(\[type="range"\]\):focus\s*,\s*\.field select:focus\s*,\s*\.field textarea:focus\s*\{/,
+    'app.css must keep .field input:not(...):focus specificity parity with base .field input rule'
+  );
+});
+
+test('invariant: §5.6 renderAdminSettings loads /admin/api/feedback/status asynchronously outside Promise.all and Retry uses ?refresh=1', () => {
+  const settingsModule = fs.readFileSync(
+    path.join(UI_SRC_DIR, '40-admin-scrape-jobs-settings-users.js'),
+    'utf8'
+  );
+  const fnStart = settingsModule.indexOf('async function renderAdminSettings(');
+  assert.ok(fnStart >= 0, 'renderAdminSettings must exist in 40-admin-scrape-jobs-settings-users.js');
+  const promiseAllStart = settingsModule.indexOf('await Promise.all([', fnStart);
+  assert.ok(promiseAllStart > fnStart, 'renderAdminSettings must issue initial Promise.all');
+  const promiseAllEnd = settingsModule.indexOf(']);', promiseAllStart);
+  assert.ok(promiseAllEnd > promiseAllStart, 'renderAdminSettings Promise.all closing bracket must exist');
+  const promiseAllBlock = settingsModule.slice(promiseAllStart, promiseAllEnd);
+  assert.equal(
+    promiseAllBlock.includes('/admin/api/feedback/status'),
+    false,
+    'renderAdminSettings must NOT block initial Promise.all on /admin/api/feedback/status'
+  );
+
+  const feedbackModule = fs.readFileSync(
+    path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'),
+    'utf8'
+  );
+  assert.match(
+    feedbackModule,
+    /\/admin\/api\/feedback\/status\?refresh=1/,
+    '90-cover-loader-and-init.js offline retry button must call /admin/api/feedback/status?refresh=1'
+  );
+});

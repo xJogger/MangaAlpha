@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +37,186 @@ type Folder struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	PickCode string `json:"pickCode"`
+}
+
+type PathSegment struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type FolderDetail struct {
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	PickCode   string        `json:"pickCode"`
+	IsDir      bool          `json:"isDir"`
+	ModifiedAt time.Time     `json:"modifiedAt"`
+	Paths      []PathSegment `json:"paths"`
+}
+
+var ErrNotFound = errors.New("115 folder or file not found")
+
+// IsNotFoundError reports whether an error from 115 indicates a missing file or folder.
+func IsNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"not exist",
+		"not found",
+		"不存在",
+		"已删除",
+		"code: 990002",
+		"code: 50038",
+		"code: 20018",
+		"code: 20130827",
+		"code: 400002",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeAbsPath normalizes a 115 absolute path to clean forward-slash form starting with "/".
+func NormalizeAbsPath(raw string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return "/"
+	}
+	cleaned = path.Clean("/" + cleaned)
+	if cleaned == "" || cleaned == "." {
+		return "/"
+	}
+	return cleaned
+}
+
+// FolderDetailFromResp converts a 115 SDK GetFolderInfoResp into FolderDetail,
+// appending (FileID, FileName) to the parent-only Paths chain with deduplication
+// so containment checks work even when targeting a library root directly.
+func FolderDetailFromResp(info *sdk.GetFolderInfoResp) FolderDetail {
+	if info == nil {
+		return FolderDetail{}
+	}
+	fileID := strings.TrimSpace(info.FileID)
+	fileName := strings.TrimSpace(info.FileName)
+	seen := make(map[string]struct{}, len(info.Paths)+1)
+	segments := make([]PathSegment, 0, len(info.Paths)+1)
+	for _, seg := range info.Paths {
+		segID := strings.TrimSpace(seg.FileID)
+		segName := strings.TrimSpace(seg.FileName)
+		if segID == "" {
+			continue
+		}
+		if _, dup := seen[segID]; dup {
+			continue
+		}
+		seen[segID] = struct{}{}
+		segments = append(segments, PathSegment{ID: segID, Name: segName})
+	}
+	if fileID != "" {
+		if _, dup := seen[fileID]; !dup {
+			segments = append(segments, PathSegment{ID: fileID, Name: fileName})
+		}
+	}
+	var modified time.Time
+	if raw := strings.TrimSpace(info.UTime); raw != "" {
+		if ts, err := strconv.ParseInt(raw, 10, 64); err == nil && ts > 0 {
+			modified = time.Unix(ts, 0).UTC()
+		}
+	}
+	return FolderDetail{
+		ID:         fileID,
+		Name:       fileName,
+		PickCode:   strings.TrimSpace(info.PickCode),
+		IsDir:      strings.TrimSpace(info.FileCategory) != "1",
+		ModifiedAt: modified,
+		Paths:      segments,
+	}
+}
+
+// FullAbsPath returns the normalized absolute path from 115 root ("/").
+func (f FolderDetail) FullAbsPath() string {
+	var parts []string
+	for _, seg := range f.Paths {
+		if seg.ID == "0" {
+			continue
+		}
+		name := strings.Trim(strings.ReplaceAll(strings.TrimSpace(seg.Name), "\\", "/"), "/")
+		if name == "" {
+			continue
+		}
+		parts = append(parts, name)
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + path.Join(parts...)
+}
+
+// ParentID returns the immediate parent folder CID, or "0" at root.
+func (f FolderDetail) ParentID() string {
+	if len(f.Paths) >= 2 {
+		if pid := strings.TrimSpace(f.Paths[len(f.Paths)-2].ID); pid != "" {
+			return pid
+		}
+	}
+	return "0"
+}
+
+// RelativePathInLibrary verifies that this folder belongs to the given 115 library
+// (matching rootCID anywhere in the full path chain, including self) and computes
+// the exact series.relative_path matching scanner.scan115.
+func (f FolderDetail) RelativePathInLibrary(rootCID, libraryName string) (string, bool) {
+	rootCID = strings.TrimSpace(rootCID)
+	libraryName = strings.TrimSpace(libraryName)
+	if rootCID == "" {
+		return "", false
+	}
+	if rootCID == "0" {
+		rootName := libraryName
+		if rootName == "" {
+			rootName = "115"
+		}
+		parts := []string{rootName}
+		for _, seg := range f.Paths {
+			if seg.ID == "0" {
+				continue
+			}
+			name := strings.Trim(strings.ReplaceAll(strings.TrimSpace(seg.Name), "\\", "/"), "/")
+			if name != "" {
+				parts = append(parts, name)
+			}
+		}
+		return path.Join(parts...), true
+	}
+
+	rootIdx := -1
+	for i, seg := range f.Paths {
+		if seg.ID == rootCID {
+			rootIdx = i
+			break
+		}
+	}
+	if rootIdx < 0 {
+		return "", false
+	}
+	rootName := strings.Trim(strings.ReplaceAll(strings.TrimSpace(f.Paths[rootIdx].Name), "\\", "/"), "/")
+	if rootName == "" {
+		rootName = libraryName
+	}
+	parts := []string{rootName}
+	for _, seg := range f.Paths[rootIdx+1:] {
+		name := strings.Trim(strings.ReplaceAll(strings.TrimSpace(seg.Name), "\\", "/"), "/")
+		if name != "" {
+			parts = append(parts, name)
+		}
+	}
+	return path.Join(parts...), true
 }
 
 type Download struct {
@@ -199,6 +382,54 @@ func (c *Client) FolderInfo(ctx context.Context, cid string) (Folder, error) {
 		return Folder{}, err
 	}
 	return Folder{ID: info.FileID, Name: info.FileName, PickCode: info.PickCode}, nil
+}
+
+func (c *Client) FolderInfoWithPaths(ctx context.Context, cid string) (FolderDetail, error) {
+	cid = strings.TrimSpace(cid)
+	if cid == "" || cid == "0" {
+		return FolderDetail{
+			ID:    "0",
+			Name:  "115",
+			IsDir: true,
+			Paths: []PathSegment{{ID: "0", Name: "115"}},
+		}, nil
+	}
+	client, err := c.current()
+	if err != nil {
+		return FolderDetail{}, err
+	}
+	if err := c.wait(ctx); err != nil {
+		return FolderDetail{}, err
+	}
+	info, err := client.GetFolderInfo(ctx, cid)
+	if err != nil {
+		return FolderDetail{}, err
+	}
+	return FolderDetailFromResp(info), nil
+}
+
+func (c *Client) FolderInfoByPath(ctx context.Context, absPath string) (FolderDetail, error) {
+	clean := NormalizeAbsPath(absPath)
+	if clean == "/" {
+		return FolderDetail{
+			ID:    "0",
+			Name:  "115",
+			IsDir: true,
+			Paths: []PathSegment{{ID: "0", Name: "115"}},
+		}, nil
+	}
+	client, err := c.current()
+	if err != nil {
+		return FolderDetail{}, err
+	}
+	if err := c.wait(ctx); err != nil {
+		return FolderDetail{}, err
+	}
+	info, err := client.GetFolderInfoByPath(ctx, clean)
+	if err != nil {
+		return FolderDetail{}, err
+	}
+	return FolderDetailFromResp(info), nil
 }
 
 func (c *Client) ListDirectory(ctx context.Context, cid string) ([]File, error) {

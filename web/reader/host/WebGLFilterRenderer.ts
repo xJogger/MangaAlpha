@@ -870,7 +870,11 @@ class WebGLFilterRendererImpl {
     private createTarget(gl: WebGL2RenderingContext, width: number, height: number, floatBuffer = false): Target {
         const texture = gl.createTexture();
         const framebuffer = gl.createFramebuffer();
-        if (!texture || !framebuffer) throw new Error('Failed to allocate filter surface');
+        if (!texture || !framebuffer) {
+            if (framebuffer) gl.deleteFramebuffer(framebuffer);
+            if (texture) gl.deleteTexture(texture);
+            throw new Error('Failed to allocate filter surface');
+        }
         gl.bindTexture(gl.TEXTURE_2D, texture);
         const useFloat = floatBuffer && this.hasColorBufferFloat;
         gl.texImage2D(
@@ -954,24 +958,29 @@ class WebGLFilterRendererImpl {
         const info = this.programs.get(programKey);
         if (!info) throw new Error(`Missing filter program ${programKey}`);
         const target = this.createTarget(gl, outputWidth, outputHeight, floatBuffer);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-        gl.viewport(0, 0, outputWidth, outputHeight);
-        gl.useProgram(info.program);
+        try {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+            gl.viewport(0, 0, outputWidth, outputHeight);
+            gl.useProgram(info.program);
 
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-        this.setUniform(gl, info, 'uSource', 0);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
+            this.setUniform(gl, info, 'uSource', 0);
 
-        for (const [name, value] of Object.entries(uniforms)) {
-            this.setUniform(gl, info, name, value);
+            for (const [name, value] of Object.entries(uniforms)) {
+                this.setUniform(gl, info, name, value);
+            }
+
+            if (!this.quadBuffer) throw new Error('Missing quad buffer');
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
+            gl.enableVertexAttribArray(0);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            return target;
+        } catch (error) {
+            this.deleteTarget(gl, target);
+            throw error;
         }
-
-        if (!this.quadBuffer) throw new Error('Missing quad buffer');
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
-        gl.enableVertexAttribArray(0);
-        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        return target;
     }
 
     private setUniform(
@@ -1027,57 +1036,43 @@ class WebGLFilterRendererImpl {
         }
 
         const maxTexture = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
-        const tileLimit = Math.max(256, Math.min(Number.isFinite(maxTexture) ? maxTexture : TILE_TEXTURE_CAP, TILE_TEXTURE_CAP));
-        const needsResample = targetWidth !== sourceWidth || targetHeight !== sourceHeight;
-        const scaleX = needsResample ? sourceWidth / targetWidth : 1;
-        const scaleY = needsResample ? sourceHeight / targetHeight : 1;
+        const tilePlan = computeWebGLTilePlan(
+            sourceWidth,
+            sourceHeight,
+            targetWidth,
+            targetHeight,
+            mangaFilter,
+            maxTexture,
+        );
+        if (!tilePlan.fitsTileLimit) {
+            return this.renderCanvas2D(
+                source,
+                sourceWidth,
+                sourceHeight,
+                targetWidth,
+                targetHeight,
+                mangaFilter,
+                customFilter,
+                signal,
+            );
+        }
+        const {
+            tileLimit,
+            needsResample,
+            scaleX,
+            scaleY,
+            supportX,
+            supportY,
+            padTargetX,
+            padTargetY,
+            maxCoreWidth,
+            maxCoreHeight,
+        } = tilePlan;
         const descreenEnabled = mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.descreen > 0;
         const sharpenEnabled =
             mangaFilter.antiMoire.enabled &&
             mangaFilter.antiMoire.sharpenEnabled &&
             mangaFilter.antiMoire.sharpenAmount > 0;
-        const supportX = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleX) : 0;
-        const supportY = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleY) : 0;
-        const padSourceX = needsResample ? Math.ceil(supportX) + TILE_OVERLAP : 0;
-        const padSourceY = needsResample ? Math.ceil(supportY) + TILE_OVERLAP : 0;
-        // The GPU sharpen pass uses a square kernel whose radius can reach six
-        // target pixels. Every tile needs at least `radius + 1` target-space
-        // overlap, otherwise the seam loses the outer convolution ring.
-        const sharpenRadiusPx = sharpenEnabled
-            ? Math.min(6, Math.max(1, Math.ceil(Math.max(0.5, mangaFilter.antiMoire.sharpenRadius) * 2)))
-            : 0;
-        const basePadTargetX = needsResample
-            ? Math.max(1, Math.ceil(padSourceX / scaleX))
-            : descreenEnabled || sharpenEnabled
-              ? TILE_OVERLAP
-              : 0;
-        const basePadTargetY = needsResample
-            ? Math.max(1, Math.ceil(padSourceY / scaleY))
-            : descreenEnabled || sharpenEnabled
-              ? TILE_OVERLAP
-              : 0;
-        const sharpenPad = sharpenEnabled ? sharpenRadiusPx + 1 : 0;
-        const padTargetX = Math.max(basePadTargetX, sharpenPad);
-        const padTargetY = Math.max(basePadTargetY, sharpenPad);
-
-        const maxCoreWidth = needsResample
-            ? Math.max(
-                  16,
-                  Math.min(
-                      tileLimit - 2 * padTargetX,
-                      Math.floor((tileLimit - 4 * supportX - 4 * TILE_OVERLAP - 8) / scaleX),
-                  ),
-              )
-            : Math.max(16, tileLimit - 2 * padTargetX);
-        const maxCoreHeight = needsResample
-            ? Math.max(
-                  16,
-                  Math.min(
-                      tileLimit - 2 * padTargetY,
-                      Math.floor((tileLimit - 4 * supportY - 4 * TILE_OVERLAP - 8) / scaleY),
-                  ),
-              )
-            : Math.max(16, tileLimit - 2 * padTargetY);
 
         const output = new Uint8ClampedArray(targetWidth * targetHeight * 4);
         const mode = interpolationMode(mangaFilter.antiMoire.interpolation);
@@ -1126,107 +1121,121 @@ class WebGLFilterRendererImpl {
                 regionHeight,
             );
 
-            let workingTexture = sourceTexture;
-            let workingTarget: Target | null = null;
-            const workingWidth = regionWidth;
-            const workingHeight = regionHeight;
-            const workingOriginX = sourceX0;
-            const workingOriginY = sourceY0;
+            let liveTexture: WebGLTexture | null = sourceTexture;
+            let liveTarget: Target | null = null;
+            let pendingTarget: Target | null = null;
 
-            if (descreenEnabled) {
-                const horizontal = this.drawPass(gl, 'descreenH', workingTexture, workingWidth, workingHeight, {
-                    uSrcSize: [workingWidth, workingHeight],
-                    uSigma: sigma,
-                });
-                gl.deleteTexture(workingTexture);
-                const vertical = this.drawPass(gl, 'descreenV', horizontal.texture, workingWidth, workingHeight, {
-                    uSrcSize: [workingWidth, workingHeight],
-                    uSigma: sigma,
-                });
-                this.deleteTarget(gl, horizontal);
-                workingTexture = vertical.texture;
-                workingTarget = vertical;
-            }
+            const releaseLive = () => {
+                if (liveTarget) {
+                    this.deleteTarget(gl, liveTarget);
+                    liveTarget = null;
+                    liveTexture = null;
+                } else if (liveTexture) {
+                    gl.deleteTexture(liveTexture);
+                    liveTexture = null;
+                }
+            };
 
-            throwIfAborted(signal);
+            const adoptTarget = (next: Target) => {
+                pendingTarget = next;
+                releaseLive();
+                liveTarget = next;
+                liveTexture = next.texture;
+                pendingTarget = null;
+            };
 
-            let currentTarget: Target | null = workingTarget;
-            let currentTexture: WebGLTexture = workingTexture;
-            if (needsResample) {
-                const horizontal = this.drawPass(
-                    gl,
-                    'resampleH',
-                    workingTexture,
-                    expandedWidth,
-                    regionHeight,
-                    {
-                        uSrcSize: [workingWidth, workingHeight],
-                        uSrcOriginX: workingOriginX,
-                        uTargetOriginX: expandedX0,
-                        uScaleX: scaleX,
-                        uOutW: expandedWidth,
-                        uMode: mode,
-                    },
-                    true,
-                );
-                if (workingTarget) {
-                    this.deleteTarget(gl, workingTarget);
-                } else {
-                    gl.deleteTexture(workingTexture);
+            try {
+                const workingWidth = regionWidth;
+                const workingHeight = regionHeight;
+                const workingOriginX = sourceX0;
+                const workingOriginY = sourceY0;
+
+                if (descreenEnabled) {
+                    adoptTarget(
+                        this.drawPass(gl, 'descreenH', liveTexture!, workingWidth, workingHeight, {
+                            uSrcSize: [workingWidth, workingHeight],
+                            uSigma: sigma,
+                        }),
+                    );
+                    adoptTarget(
+                        this.drawPass(gl, 'descreenV', liveTexture!, workingWidth, workingHeight, {
+                            uSrcSize: [workingWidth, workingHeight],
+                            uSigma: sigma,
+                        }),
+                    );
                 }
 
                 throwIfAborted(signal);
 
-                const vertical = this.drawPass(gl, 'resampleV', horizontal.texture, expandedWidth, expandedHeight, {
-                    uSrcSize: [expandedWidth, regionHeight],
-                    uSrcOriginY: workingOriginY,
-                    uTargetOriginY: expandedY0,
-                    uScaleY: scaleY,
-                    uOutH: expandedHeight,
-                    uMode: mode,
-                });
-                this.deleteTarget(gl, horizontal);
-                currentTarget = vertical;
-                currentTexture = vertical.texture;
-            }
+                if (needsResample) {
+                    adoptTarget(
+                        this.drawPass(
+                            gl,
+                            'resampleH',
+                            liveTexture!,
+                            expandedWidth,
+                            regionHeight,
+                            {
+                                uSrcSize: [workingWidth, workingHeight],
+                                uSrcOriginX: workingOriginX,
+                                uTargetOriginX: expandedX0,
+                                uScaleX: scaleX,
+                                uOutW: expandedWidth,
+                                uMode: mode,
+                            },
+                            true,
+                        ),
+                    );
 
-            if (sharpenEnabled) {
-                const sharpened = this.drawPass(gl, 'sharpen', currentTexture, expandedWidth, expandedHeight, {
-                    uSrcSize: [expandedWidth, expandedHeight],
-                    uAmount: mangaFilter.antiMoire.sharpenAmount,
-                    uRadius: mangaFilter.antiMoire.sharpenRadius,
-                    uThreshold: mangaFilter.antiMoire.sharpenThreshold,
-                });
-                if (currentTarget) {
-                    this.deleteTarget(gl, currentTarget);
-                } else {
-                    gl.deleteTexture(currentTexture);
+                    throwIfAborted(signal);
+
+                    adoptTarget(
+                        this.drawPass(gl, 'resampleV', liveTexture!, expandedWidth, expandedHeight, {
+                            uSrcSize: [expandedWidth, regionHeight],
+                            uSrcOriginY: workingOriginY,
+                            uTargetOriginY: expandedY0,
+                            uScaleY: scaleY,
+                            uOutH: expandedHeight,
+                            uMode: mode,
+                        }),
+                    );
                 }
-                currentTarget = sharpened;
-                currentTexture = sharpened.texture;
+
+                if (sharpenEnabled) {
+                    adoptTarget(
+                        this.drawPass(gl, 'sharpen', liveTexture!, expandedWidth, expandedHeight, {
+                            uSrcSize: [expandedWidth, expandedHeight],
+                            uAmount: mangaFilter.antiMoire.sharpenAmount,
+                            uRadius: mangaFilter.antiMoire.sharpenRadius,
+                            uThreshold: mangaFilter.antiMoire.sharpenThreshold,
+                        }),
+                    );
+                }
+
+                throwIfAborted(signal);
+
+                adoptTarget(
+                    this.drawPass(
+                        gl,
+                        'color',
+                        liveTexture!,
+                        expandedWidth,
+                        expandedHeight,
+                        buildColorUniforms(mangaFilter, customFilter),
+                    ),
+                );
+
+                const pixels = new Uint8Array(expandedWidth * expandedHeight * 4);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, liveTarget!.framebuffer);
+                gl.readPixels(0, 0, expandedWidth, expandedHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                return pixels;
+            } finally {
+                if (pendingTarget) {
+                    this.deleteTarget(gl, pendingTarget);
+                    pendingTarget = null;
+                }
+                releaseLive();
             }
-
-            throwIfAborted(signal);
-
-            const colored = this.drawPass(
-                gl,
-                'color',
-                currentTexture,
-                expandedWidth,
-                expandedHeight,
-                buildColorUniforms(mangaFilter, customFilter),
-            );
-            if (currentTarget) {
-                this.deleteTarget(gl, currentTarget);
-            } else {
-                gl.deleteTexture(currentTexture);
-            }
-
-            const pixels = new Uint8Array(expandedWidth * expandedHeight * 4);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, colored.framebuffer);
-            gl.readPixels(0, 0, expandedWidth, expandedHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-            this.deleteTarget(gl, colored);
-            return pixels;
         };
 
         for (let coreY = 0; coreY < targetHeight; coreY += maxCoreHeight) {
@@ -1372,6 +1381,151 @@ class WebGLFilterRendererImpl {
             releaseCanvas(canvas);
         }
     }
+}
+
+export interface WebGLTilePlan {
+    tileLimit: number;
+    needsResample: boolean;
+    scaleX: number;
+    scaleY: number;
+    supportX: number;
+    supportY: number;
+    padTargetX: number;
+    padTargetY: number;
+    maxCoreWidth: number;
+    maxCoreHeight: number;
+    fitsTileLimit: boolean;
+}
+
+function axisFitsTileLimit(
+    sourceDim: number,
+    targetDim: number,
+    maxCore: number,
+    padTarget: number,
+    needsResample: boolean,
+    scale: number,
+    support: number,
+    tileLimit: number,
+): boolean {
+    for (let core0 = 0; core0 < targetDim; core0 += maxCore) {
+        const core1 = Math.min(targetDim, core0 + maxCore);
+        const expanded0 = Math.max(0, core0 - padTarget);
+        const expanded1 = Math.min(targetDim, core1 + padTarget);
+        const expanded = expanded1 - expanded0;
+        const source0 = needsResample
+            ? Math.max(0, Math.floor(expanded0 * scale - support - TILE_OVERLAP))
+            : expanded0;
+        const source1 = needsResample
+            ? Math.min(sourceDim, Math.ceil(expanded1 * scale + support + TILE_OVERLAP))
+            : expanded1;
+        const region = source1 - source0;
+        if (expanded > tileLimit || region > tileLimit || region <= 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+export function computeWebGLTilePlan(
+    sourceWidth: number,
+    sourceHeight: number,
+    targetWidth: number,
+    targetHeight: number,
+    mangaFilter: ReaderMangaFilter,
+    maxTextureSize: number = TILE_TEXTURE_CAP,
+): WebGLTilePlan {
+    const tileLimit = Math.max(
+        256,
+        Math.min(Number.isFinite(maxTextureSize) ? maxTextureSize : TILE_TEXTURE_CAP, TILE_TEXTURE_CAP),
+    );
+    const needsResample = targetWidth !== sourceWidth || targetHeight !== sourceHeight;
+    const scaleX = needsResample ? sourceWidth / targetWidth : 1;
+    const scaleY = needsResample ? sourceHeight / targetHeight : 1;
+    const descreenEnabled = mangaFilter.antiMoire.enabled && mangaFilter.antiMoire.descreen > 0;
+    const sharpenEnabled =
+        mangaFilter.antiMoire.enabled &&
+        mangaFilter.antiMoire.sharpenEnabled &&
+        mangaFilter.antiMoire.sharpenAmount > 0;
+    const supportX = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleX) : 0;
+    const supportY = needsResample ? KERNEL_SUPPORT_MAX * Math.max(1, scaleY) : 0;
+    const padSourceX = needsResample ? Math.ceil(supportX) + TILE_OVERLAP : 0;
+    const padSourceY = needsResample ? Math.ceil(supportY) + TILE_OVERLAP : 0;
+    // The GPU sharpen pass uses a square kernel whose radius can reach six
+    // target pixels. Every tile needs at least `radius + 1` target-space
+    // overlap, otherwise the seam loses the outer convolution ring.
+    const sharpenRadiusPx = sharpenEnabled
+        ? Math.min(6, Math.max(1, Math.ceil(Math.max(0.5, mangaFilter.antiMoire.sharpenRadius) * 2)))
+        : 0;
+    const basePadTargetX = needsResample
+        ? Math.max(1, Math.ceil(padSourceX / scaleX))
+        : descreenEnabled || sharpenEnabled
+          ? TILE_OVERLAP
+          : 0;
+    const basePadTargetY = needsResample
+        ? Math.max(1, Math.ceil(padSourceY / scaleY))
+        : descreenEnabled || sharpenEnabled
+          ? TILE_OVERLAP
+          : 0;
+    const sharpenPad = sharpenEnabled ? sharpenRadiusPx + 1 : 0;
+    const padTargetX = Math.max(basePadTargetX, sharpenPad);
+    const padTargetY = Math.max(basePadTargetY, sharpenPad);
+
+    const sourceMarginX = 2 * (Math.ceil(supportX) + TILE_OVERLAP) + 4;
+    const sourceMarginY = 2 * (Math.ceil(supportY) + TILE_OVERLAP) + 4;
+    const maxCoreWidth = needsResample
+        ? Math.max(
+              16,
+              Math.min(
+                  tileLimit - 2 * padTargetX,
+                  Math.floor((tileLimit - sourceMarginX) / scaleX) - 2 * padTargetX,
+              ),
+          )
+        : Math.max(16, tileLimit - 2 * padTargetX);
+    const maxCoreHeight = needsResample
+        ? Math.max(
+              16,
+              Math.min(
+                  tileLimit - 2 * padTargetY,
+                  Math.floor((tileLimit - sourceMarginY) / scaleY) - 2 * padTargetY,
+              ),
+          )
+        : Math.max(16, tileLimit - 2 * padTargetY);
+
+    const fitsTileLimit =
+        axisFitsTileLimit(
+            sourceWidth,
+            targetWidth,
+            maxCoreWidth,
+            padTargetX,
+            needsResample,
+            scaleX,
+            supportX,
+            tileLimit,
+        ) &&
+        axisFitsTileLimit(
+            sourceHeight,
+            targetHeight,
+            maxCoreHeight,
+            padTargetY,
+            needsResample,
+            scaleY,
+            supportY,
+            tileLimit,
+        );
+
+    return {
+        tileLimit,
+        needsResample,
+        scaleX,
+        scaleY,
+        supportX,
+        supportY,
+        padTargetX,
+        padTargetY,
+        maxCoreWidth,
+        maxCoreHeight,
+        fitsTileLimit,
+    };
 }
 
 function interpolationMode(mode: string): number {

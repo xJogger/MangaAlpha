@@ -994,48 +994,228 @@ LIMIT ?`, matchExpr, recallBudget)
 }
 
 type galleryMatch struct {
-	gid, rootGID    int64
-	cores, authors  []string
-	issues          []bangumi.MagazineIssue
-	tier            int
-	exactRaw        bool
-	issueMatched    bool
-	issueConflict   bool
-	active          bool
-	modifierMatched int
-	modifierExtra   int
-	authorMatched   bool
-	chinese         bool
-	authorConflict  bool
-	rating          float64
-	hasCover        bool
+	gid, rootGID        int64
+	cores, authors      []string
+	parenContexts       []string
+	issues              []bangumi.MagazineIssue
+	tier                int
+	exactRaw            bool
+	issueMatched        bool
+	issueConflict       bool
+	parenContextMatched bool
+	isAnthology         bool
+	active              bool
+	modifierMatched     int
+	modifierExtra       int
+	authorMatched       bool
+	chinese             bool
+	authorConflict      bool
+	rating              float64
+	hasCover            bool
+}
+
+type galleryTitleParts struct {
+	primaryCore   string
+	primaryParts  []string
+	parenContexts []string
+	authors       []string
 }
 
 var (
-	gallerySuffix = regexp.MustCompile(`(?:\s*(?:\[[^\[\]]*\]|【[^【】]*】|［[^［］]*］))+\s*$`)
-	galleryCredit = regexp.MustCompile(`\[[^\[\]]*?[(（]([^()（）]+)[)）][^\[\]]*\]|【[^【】]*?[(（]([^()（）]+)[)）][^【】]*】|［[^［］]*?[(（]([^()（）]+)[)）][^［］]*］`)
+	gallerySuffix           = regexp.MustCompile(`(?:\s*(?:\[[^\[\]]*\]|【[^【】]*】|［[^［］]*］))+\s*$`)
+	galleryCredit           = regexp.MustCompile(`\[[^\[\]]*?[(（]([^()（）]+)[)）][^\[\]]*\]|【[^【】]*?[(（]([^()（）]+)[)）][^【】]*】|［[^［］]*?[(（]([^()（）]+)[)）][^［］]*］`)
+	galleryTwoDigitDateRe   = regexp.MustCompile(`^\d{2}[.\-/](?:0[1-9]|1[0-2])(?:[.\-/](?:0[1-9]|[12]\d|3[01]))?$`)
+	gallerySquareBracketRe  = regexp.MustCompile(`\[([^\[\]]*)\]|【([^【】]*)】|［([^［］]*)］`)
+	galleryParenGroupRe     = regexp.MustCompile(`\(([^()]+)\)|（([^（）]+)）`)
+	galleryAnthologyTitleRe = regexp.MustCompile(`(?i)(?:\bcomic\b.*(?:#\s*\d+|\bvol\.?\s*\d+|\bno\.?\s*\d+|第?\d+号)|\banthology\b|\bcompilation\b|\bmagazine\b|アンソロジー|合集|总集篇|增刊|月号|月刊|周刊|季刊)`)
 )
 
-func parseGalleryTitle(raw string) (core string, authors []string) {
+func isGalleryTwoDigitDate(raw string) bool {
+	return galleryTwoDigitDateRe.MatchString(strings.TrimSpace(bangumi.ToSimplified(raw)))
+}
+
+func isGalleryNoiseParen(raw string) bool {
+	t := strings.TrimSpace(bangumi.ToSimplified(raw))
+	if t == "" || utf8.RuneCountInString(t) < 2 {
+		return true
+	}
+	if isGalleryTwoDigitDate(t) {
+		return true
+	}
+	if _, pure := classifyReleaseModifier(t); pure {
+		return true
+	}
+	return bangumi.IsNoiseBracket(t)
+}
+
+func splitGalleryBilingualParts(core string) []string {
+	core = strings.TrimSpace(core)
+	if core == "" {
+		return nil
+	}
+	out := []string{core}
+	if !strings.ContainsAny(core, "|｜") {
+		return out
+	}
+	seen := map[string]bool{}
+	if k := cjk.ExactTitleKey(core); k != "" {
+		seen[k] = true
+	}
+	for _, part := range strings.FieldsFunc(core, func(r rune) bool { return r == '|' || r == '｜' }) {
+		part = strings.TrimSpace(part)
+		k := cjk.ExactTitleKey(part)
+		if part == "" || k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, part)
+	}
+	return out
+}
+
+func galleryParenDerivedKeys(rawParen string) []string {
+	keys := collectCoreKeys(rawParen)
+	for _, cand := range bangumi.ParseSeriesName(rawParen).Candidates {
+		for _, k := range collectCoreKeys(cand) {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
+}
+
+func parseGalleryTitleParts(raw string) galleryTitleParts {
 	raw = firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+	if raw == "" {
+		return galleryTitleParts{}
+	}
 	parsed := bangumi.ParseSeriesName(raw)
 	if len(parsed.Candidates) == 0 {
-		return "", nil
+		return galleryTitleParts{}
 	}
-	core = parsed.Candidates[0]
+	core := parsed.Candidates[0]
 	// Trailing release/language labels can look like author brackets to the folder parser.
-	if trimmed := gallerySuffix.ReplaceAllString(raw, ""); trimmed != raw {
+	authorRaw := raw
+	if trimmed := gallerySuffix.ReplaceAllString(authorRaw, ""); trimmed != authorRaw {
 		if prefix := bangumi.ParseSeriesName(trimmed); len(prefix.Candidates) > 0 &&
 			cjk.ExactTitleKey(prefix.Candidates[0]) == cjk.ExactTitleKey(core) {
-			raw, parsed = trimmed, prefix
+			authorRaw, parsed = trimmed, prefix
 		}
 	}
 	// In a circle (artist) credit, the artist identifies the work across releases.
-	credited := galleryCredit.ReplaceAllString(raw, "[$1$2$3]")
-	if credited != raw {
+	credited := galleryCredit.ReplaceAllString(authorRaw, "[$1$2$3]")
+	if credited != authorRaw {
 		parsed = bangumi.ParseSeriesName(credited)
 	}
-	return core, titleKeys(parsed.Authors)
+	filteredAuthors := make([]string, 0, len(parsed.Authors))
+	for _, a := range parsed.Authors {
+		if !isGalleryTwoDigitDate(a) {
+			filteredAuthors = append(filteredAuthors, a)
+		}
+	}
+
+	var parenContexts []string
+	outsideSquare := gallerySquareBracketRe.ReplaceAllString(raw, " ")
+	outsideNoParens := strings.TrimSpace(galleryParenGroupRe.ReplaceAllString(outsideSquare, " "))
+	if cjk.ExactTitleKey(outsideNoParens) != "" {
+		for _, m := range galleryParenGroupRe.FindAllStringSubmatch(outsideSquare, -1) {
+			inner := firstNonEmpty(m[1], m[2])
+			if inner == "" || isGalleryNoiseParen(inner) {
+				continue
+			}
+			if !slices.Contains(parenContexts, inner) {
+				parenContexts = append(parenContexts, inner)
+			}
+		}
+	}
+
+	return galleryTitleParts{
+		primaryCore:   core,
+		primaryParts:  splitGalleryBilingualParts(core),
+		parenContexts: parenContexts,
+		authors:       titleKeys(filteredAuthors),
+	}
+}
+
+func parseGalleryTitle(raw string) (core string, authors []string) {
+	parts := parseGalleryTitleParts(raw)
+	return parts.primaryCore, parts.authors
+}
+
+func isGalleryAnthologyTitle(title, titleJPN string, authors []string) bool {
+	if len(authors) > 0 {
+		return false
+	}
+	for _, raw := range []string{title, titleJPN} {
+		cleaned := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+		if cleaned == "" {
+			continue
+		}
+		outside := strings.TrimSpace(gallerySquareBracketRe.ReplaceAllString(cleaned, " "))
+		if outside == "" {
+			continue
+		}
+		if _, ok := bangumi.ExtractMagazineIssue(outside); ok {
+			return true
+		}
+		if galleryAnthologyTitleRe.MatchString(bangumi.ToSimplified(outside)) {
+			return true
+		}
+	}
+	return false
+}
+
+func galleryParenContextMatches(plan sidecarSearchPlan, candParenKeys, candParenRaw []string, issueMatched bool) bool {
+	if len(plan.parenContextKeys) == 0 {
+		return false
+	}
+	if sharesKey(plan.parenContextKeys, candParenKeys) {
+		return true
+	}
+	if plan.hasQueryIssue && issueMatched {
+		return true
+	}
+	for _, qRaw := range plan.parenContextRaw {
+		qKey := cjk.SearchKey(qRaw)
+		if qKey == "" {
+			continue
+		}
+		for _, cRaw := range candParenRaw {
+			cKey := cjk.SearchKey(cRaw)
+			if cKey == "" {
+				continue
+			}
+			if searchKeyContainsBounded(cKey, qKey) || searchKeyContainsBounded(qKey, cKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func searchKeyContainsBounded(haystack, needle string) bool {
+	if haystack == "" || needle == "" {
+		return false
+	}
+	idx := strings.Index(haystack, needle)
+	if idx < 0 {
+		return false
+	}
+	if idx > 0 {
+		prev := haystack[idx-1]
+		if (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') {
+			return false
+		}
+	}
+	end := idx + len(needle)
+	if end < len(haystack) {
+		next := haystack[end]
+		if (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') {
+			return false
+		}
+	}
+	return true
 }
 
 func titleKeys(values []string) []string {
@@ -1077,36 +1257,160 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	type loadedGalleryRow struct {
+		g            galleryMatch
+		id           string
+		title        string
+		titleJPN     string
+		rawTitleKey  string
+		rawAltKey    string
+		primaryHit   bool
+		parenOnlyHit bool
+		prelimScore  float64
+		candParenRaw []string
+	}
+	loaded := make([]loadedGalleryRow, 0, len(ids))
+	primaryKeys := plan.primaryCoreKeys
+	if len(primaryKeys) == 0 {
+		primaryKeys = plan.queryCoreKeys
+	}
+	queryIsChapterInMagazine := plan.isChapterInMagazine()
+
 	for rows.Next() {
-		var g galleryMatch
-		var title, titleJPN string
+		var item loadedGalleryRow
 		var expunged, removed, replaced int
-		if err := rows.Scan(&g.gid, &title, &titleJPN, &expunged, &removed, &replaced, &g.rootGID, &g.rating, &g.hasCover); err != nil {
+		if err := rows.Scan(&item.g.gid, &item.title, &item.titleJPN, &expunged, &removed, &replaced, &item.g.rootGID, &item.g.rating, &item.g.hasCover); err != nil {
+			rows.Close()
 			return err
 		}
+		g := &item.g
 		g.active = expunged == 0 && removed == 0 && replaced == 0
-		core, authors := parseGalleryTitle(title)
-		altCore, altAuthors := parseGalleryTitle(titleJPN)
-		g.chinese = galleryHasChineseMarker(title, titleJPN) || galleryCoreHasHan(core) || galleryCoreHasHan(altCore)
-		g.cores = collectCoreKeys(core, altCore)
-		g.issues = collectMagazineIssues(title, titleJPN)
+		titleParts := parseGalleryTitleParts(item.title)
+		jpnParts := parseGalleryTitleParts(item.titleJPN)
+		g.chinese = galleryHasChineseMarker(item.title, item.titleJPN) || galleryCoreHasHan(titleParts.primaryCore) || galleryCoreHasHan(jpnParts.primaryCore)
+		primaryAll := append(slices.Clone(titleParts.primaryParts), jpnParts.primaryParts...)
+		g.cores = collectCoreKeys(primaryAll...)
+		item.candParenRaw = append(slices.Clone(titleParts.parenContexts), jpnParts.parenContexts...)
+		g.parenContexts = collectCoreKeys(item.candParenRaw...)
+		g.issues = collectMagazineIssues(item.title, item.titleJPN)
 		g.issueMatched, g.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, g.issues)
-		g.authors = titleKeys(append(authors, altAuthors...))
+		g.parenContextMatched = galleryParenContextMatches(plan, g.parenContexts, item.candParenRaw, g.issueMatched)
+		g.authors = titleKeys(append(slices.Clone(titleParts.authors), jpnParts.authors...))
 		g.authorMatched = sharesKey(plan.authorKeys, g.authors)
 		g.authorConflict = len(plan.authorKeys) > 0 && len(g.authors) > 0 && !g.authorMatched
-		candMods := extractReleaseModifiers(title, titleJPN)
+		candMods := extractReleaseModifiers(item.title, item.titleJPN)
 		g.modifierMatched, g.modifierExtra = compareModifiers(plan.queryMods, candMods)
 
-		id := strconv.FormatInt(g.gid, 10)
-		hit := hits[id]
-		rawTitleKey, rawAltKey := cjk.ExactTitleKey(title), cjk.ExactTitleKey(titleJPN)
-		g.exactRaw = !g.issueConflict && ((rawTitleKey != "" && plan.exactRawKeys[rawTitleKey]) || (rawAltKey != "" && plan.exactRawKeys[rawAltKey]))
+		item.id = strconv.FormatInt(g.gid, 10)
+		item.rawTitleKey, item.rawAltKey = cjk.ExactTitleKey(item.title), cjk.ExactTitleKey(item.titleJPN)
+		g.exactRaw = !g.issueConflict && ((item.rawTitleKey != "" && plan.exactRawKeys[item.rawTitleKey]) || (item.rawAltKey != "" && plan.exactRawKeys[item.rawAltKey]))
+		item.primaryHit = sharesKey(primaryKeys, g.cores)
+		item.parenOnlyHit = queryIsChapterInMagazine && !item.primaryHit && !g.exactRaw &&
+			(sharesKey(plan.parenContextKeys, g.cores) || g.parenContextMatched)
+		item.prelimScore = hits[item.id].Score
+		loaded = append(loaded, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
 
+	// Probe gid_tid + tag tables once and batch-check anthology tags & artist counts for Top <= 120 candidates.
+	anthologyByGID := make(map[int64]bool)
+	if len(loaded) > 0 {
+		if tables, tErr := listSQLiteTables(ctx, s.upstreamDB); tErr == nil && tables["gid_tid"] && tables["tag"] {
+			const maxAnthologyProbe = 120
+			probeIdx := make([]int, len(loaded))
+			for i := range loaded {
+				probeIdx[i] = i
+			}
+			if len(probeIdx) > maxAnthologyProbe {
+				slices.SortFunc(probeIdx, func(a, b int) int {
+					la, lb := loaded[a], loaded[b]
+					rank := func(r loadedGalleryRow) int {
+						switch {
+						case r.g.exactRaw:
+							return 4
+						case r.primaryHit:
+							return 3
+						case r.parenOnlyHit:
+							return 2
+						default:
+							return 1
+						}
+					}
+					if ra, rb := rank(la), rank(lb); ra != rb {
+						return rb - ra
+					}
+					if la.prelimScore != lb.prelimScore {
+						if la.prelimScore > lb.prelimScore {
+							return -1
+						}
+						return 1
+					}
+					if la.g.rating != lb.g.rating {
+						if la.g.rating > lb.g.rating {
+							return -1
+						}
+						return 1
+					}
+					if lb.g.gid > la.g.gid {
+						return 1
+					}
+					if lb.g.gid < la.g.gid {
+						return -1
+					}
+					return 0
+				})
+				probeIdx = probeIdx[:maxAnthologyProbe]
+			}
+			probeGIDs := make([]int64, len(probeIdx))
+			for i, idx := range probeIdx {
+				probeGIDs[i] = loaded[idx].g.gid
+			}
+			if tagBatch, mErr := json.Marshal(probeGIDs); mErr == nil {
+				tagRows, qErr := s.upstreamDB.QueryContext(ctx, `
+SELECT gt.gid,
+       MAX(CASE WHEN lower(trim(t.name)) IN ('other:anthology','other:compilation','other:magazine') THEN 1 ELSE 0 END),
+       SUM(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' THEN 1 ELSE 0 END)
+FROM gid_tid gt
+JOIN tag t ON t.id = gt.tid
+WHERE gt.gid IN (SELECT value FROM json_each(?))
+GROUP BY gt.gid`, string(tagBatch))
+				if qErr != nil {
+					return qErr
+				}
+				for tagRows.Next() {
+					var gid int64
+					var hasAnthTag, artistCnt int
+					if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt); sErr != nil {
+						tagRows.Close()
+						return sErr
+					}
+					if hasAnthTag != 0 || artistCnt >= 4 {
+						anthologyByGID[gid] = true
+					}
+				}
+				if rErr := tagRows.Err(); rErr != nil {
+					tagRows.Close()
+					return rErr
+				}
+				tagRows.Close()
+			}
+		}
+	}
+
+	for i := range loaded {
+		item := &loaded[i]
+		g := &item.g
+		g.isAnthology = anthologyByGID[g.gid] || isGalleryAnthologyTitle(item.title, item.titleJPN, g.authors)
+
+		hit := hits[item.id]
 		switch {
 		case g.issueConflict:
 			g.tier = matchTierIssueConflict
-			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, g.cores)
+			best := bestFuzzyScore(plan, item.rawTitleKey, item.rawAltKey, g.cores)
 			if best <= 0 {
 				best = 0.25
 			}
@@ -1116,7 +1420,7 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 			g.tier = matchTierExactRaw
 			hit.Score = 1.0
 			hit.MatchType = "exact"
-		case sharesKey(plan.queryCoreKeys, g.cores):
+		case item.primaryHit:
 			switch {
 			case g.authorMatched:
 				hit.Score = 0.99
@@ -1134,9 +1438,21 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 				g.tier = matchTierCoreExact
 			}
 			hit.MatchType = "core"
+		case item.parenOnlyHit || (queryIsChapterInMagazine && g.isAnthology):
+			g.tier = matchTierFuzzy
+			best := bestFuzzyScore(plan, item.rawTitleKey, item.rawAltKey, g.cores)
+			if best <= 0 {
+				best = 0.25
+			}
+			capScore := 0.55
+			if g.isAnthology {
+				capScore = 0.45
+			}
+			hit.Score = min(best, capScore)
+			hit.MatchType = "fts"
 		default:
 			g.tier = matchTierFuzzy
-			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, g.cores)
+			best := bestFuzzyScore(plan, item.rawTitleKey, item.rawAltKey, g.cores)
 			if best <= 0 {
 				best = 0.25
 			}
@@ -1151,10 +1467,11 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		}
 		hit.tier = g.tier
 		hit.issueConflict = g.issueConflict
-		hit.gallery = &g
-		hits[id] = hit
+		gCopy := *g
+		hit.gallery = &gCopy
+		hits[item.id] = hit
 	}
-	return rows.Err()
+	return nil
 }
 
 func galleryCoreHasHan(core string) bool {
@@ -1168,6 +1485,11 @@ func compareGalleryVersions(a, b *galleryMatch) int {
 	switch {
 	case a.active != b.active:
 		if a.active {
+			return -1
+		}
+		return 1
+	case a.parenContextMatched != b.parenContextMatched:
+		if a.parenContextMatched {
 			return -1
 		}
 		return 1

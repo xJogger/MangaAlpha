@@ -42,6 +42,8 @@ var (
 	vmVolWordPrefixRe              = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:vol\.?|volume)\.?[\s_-]*0*(\d+(?:\.\d+)?)(?:\s*[-~～]\s*(?:vol\.?|v)?[\s._-]*0*\d+(?:\.\d+)?)?`)
 	vmVLetterPrefixRe              = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])v\.?[\s_-]*0*(\d+(?:\.\d+)?)(?:\s*[-~～]\s*v?[\s._-]*0*\d+(?:\.\d+)?)?`)
 	vmSeriesCompleteBracketRe      = regexp.MustCompile(`(?i)[\[【(（]\s*(?:(?:完结|完結|完|已完结|已完結|未完)|全\s*\d+\s*[卷册冊集巻]?|\d+(?:\s*[-~～]\s*\d+)?\s*[卷册冊集巻]?\s*(?:完|全|未完))\s*[\]】)）]`)
+	vmUnbracketedTotalVolRe        = regexp.MustCompile(`全\s*(?:0*[2-9]\d*|0*1\d+|[二三四五六七八九十]{1,3})\s*[卷册冊集巻]`)
+	vmCompletionTagRe              = regexp.MustCompile(`(?i)(?:[\[【(（]\s*(?:(?:完结|完結|完|已完结|已完結)|全\s*\d+\s*[卷册冊集巻]?|\d+(?:\s*[-~～]\s*\d+)?\s*[卷册冊集巻]?\s*(?:完|全))\s*[\]】)）]|全\s*(?:0*[2-9]\d*|0*1\d+|[二三四五六七八九十]{1,3})\s*[卷册冊集巻]|(?:^|[\s_\-()（）\[\]【】])\d+\s*[-~～]\s*\d+\s*[卷册冊集巻]?\s*(?:完结|完結|完|全)(?:$|[\s_\-()（）\[\]【】])|\d+\s*[卷册冊集巻]?\s*(?:完结|完結|完)(?:$|[\s_\-()（）\[\]【】])|(?:^|[\s_\-()（）\[\]【】])(?:已?完结|已?完結)(?:$|[\s_\-()（）\[\]【】]))`)
 	vmFullOneVolRe                 = regexp.MustCompile(`(?:全\s*[一1]\s*[卷册冊]|全\s*0*1\s*[卷册冊集巻])`)
 	vmDateNoiseRe                  = regexp.MustCompile(`(?:\b(?:19|20)\d{2}[-./年]\d{1,2}(?:[-./月]\d{1,2}日?)?\b|[\[【(（]\s*(?:19|20)\d{2}\s*[\]】)）])`)
 	vmResNoiseRe                   = regexp.MustCompile(`(?i)(?:\b\d+\s*(?:px|dpi|mb|gb|kb|k)\b|\b\d{3,5}\s*p\b|[\[【(（]\s*\d{2,4}\s*[p页頁]\s*[\]】)）]|\b\d+\s*[x×]\s*\d+\b|\b(?:r-?18|18\+|18禁|c\d{2,3})\b|\brev\s*\d+\b)`)
@@ -85,9 +87,36 @@ var (
 // single-chapter / missing-volume protections.
 func MatchBooksToTankobons(
 	parentSubjectID int64,
+	isOneShot bool,
+	books []VolumeMatchBook,
+	tankobons []TankobonSubject,
+) []VolumeMatchResult {
+	if len(books) == 0 {
+		return nil
+	}
+	if len(tankobons) > 0 {
+		ordinary, editionGroups := partitionTankobonsByEdition(tankobons, nil)
+		if len(editionGroups) > 0 && len(ordinary) > 0 {
+			localFamilies := inferBooksEditionFamilies(books)
+			for _, fam := range localFamilies {
+				if group := editionGroups[fam]; len(group) > 0 {
+					return matchBooksToTankobonGroup(parentSubjectID, isOneShot, books, group, true)
+				}
+			}
+			if len(localFamilies) == 0 {
+				return matchBooksToTankobonGroup(parentSubjectID, isOneShot, books, ordinary, false)
+			}
+		}
+	}
+	return matchBooksToTankobonGroup(parentSubjectID, isOneShot, books, tankobons, false)
+}
+
+func matchBooksToTankobonGroup(
+	parentSubjectID int64,
 	_ bool,
 	books []VolumeMatchBook,
 	tankobons []TankobonSubject,
+	isEditionSubgroup bool,
 ) []VolumeMatchResult {
 	if len(books) == 0 {
 		return nil
@@ -122,7 +151,7 @@ func MatchBooksToTankobons(
 		}
 	}
 
-	parsedTankobons := parseTankobonsForMatchWithIgnored(tankobons, ignoredExtras)
+	parsedTankobons := parseTankobonsForMatchInGroup(tankobons, ignoredExtras, isEditionSubgroup)
 	nonExtraCount := 0
 	maxTankobonVol := 0.0
 	for _, pt := range parsedTankobons {
@@ -155,6 +184,7 @@ func MatchBooksToTankobons(
 		if matchedBy == "volume_number" {
 			priority = 2
 			stem := vmSeriesCompleteBracketRe.ReplaceAllString(pb.stemSimp, " ")
+			stem = vmUnbracketedTotalVolRe.ReplaceAllString(stem, " ")
 			stem = vmDateNoiseRe.ReplaceAllString(stem, " ")
 			if !hasVolumeRange(stem) {
 				priority = 3
@@ -244,6 +274,7 @@ func stripArchiveExt(name string) string {
 
 func isSingleChapterFilename(rawName string) bool {
 	stem := vmSeriesCompleteBracketRe.ReplaceAllString(normalizeVolumeText(stripArchiveExt(rawName)), " ")
+	stem = vmUnbracketedTotalVolRe.ReplaceAllString(stem, " ")
 	if stem == "" {
 		return false
 	}
@@ -515,6 +546,10 @@ func parseTankobonsForMatch(tankobons []TankobonSubject) []parsedMatchTankobon {
 }
 
 func parseTankobonsForMatchWithIgnored(tankobons []TankobonSubject, ignoredExtras map[string]bool) []parsedMatchTankobon {
+	return parseTankobonsForMatchInGroup(tankobons, ignoredExtras, false)
+}
+
+func parseTankobonsForMatchInGroup(tankobons []TankobonSubject, ignoredExtras map[string]bool, isEditionSubgroup bool) []parsedMatchTankobon {
 	out := make([]parsedMatchTankobon, len(tankobons))
 	for i, t := range tankobons {
 		cn := normalizeVolumeText(strings.TrimSpace(t.NameCN))
@@ -544,11 +579,11 @@ func parseTankobonsForMatchWithIgnored(tankobons []TankobonSubject, ignoredExtra
 		out[i] = pt
 	}
 
-	applyMonotonicOrderFallback(out)
+	applyMonotonicOrderFallback(out, isEditionSubgroup)
 	return out
 }
 
-func applyMonotonicOrderFallback(items []parsedMatchTankobon) {
+func applyMonotonicOrderFallback(items []parsedMatchTankobon, isEditionSubgroup bool) {
 	type ordItem struct {
 		idx   int
 		order int
@@ -599,13 +634,35 @@ func applyMonotonicOrderFallback(items []parsedMatchTankobon) {
 		}
 	}
 
+	// When a mixed-1003 high-spec edition subgroup follows ordinary volumes (e.g. Order 32..55
+	// for Vol.1..24), normalize Order relative to the subgroup's starting offset.
+	orderOffset := 0
+	if len(nonExtra) > 0 && nonExtra[0].order > 1 {
+		baseOffset := nonExtra[0].order - 1
+		shifted := true
+		hasAnyVol := false
+		for _, oi := range nonExtra {
+			it := items[oi.idx]
+			if it.hasVol {
+				hasAnyVol = true
+				if it.vol >= float64(nonExtra[0].order) {
+					shifted = false
+					break
+				}
+			}
+		}
+		if shifted && (hasAnyVol || isEditionSubgroup) {
+			orderOffset = baseOffset
+		}
+	}
+
 	for pos, oi := range nonExtra {
 		it := &items[oi.idx]
 		if it.hasVol || it.partKind != "" || it.subj.Order <= 0 {
 			continue
 		}
-		candVol := float64(it.subj.Order)
-		if usedVols[candVol] {
+		candVol := float64(it.subj.Order - orderOffset)
+		if candVol <= 0 || usedVols[candVol] {
 			continue
 		}
 		consistent := true
@@ -649,6 +706,7 @@ func extractVolumeAndPart(stem string, stripCompletionTags bool) (vol float64, h
 			}()
 		}
 		working = vmSeriesCompleteBracketRe.ReplaceAllString(working, " ")
+		working = vmUnbracketedTotalVolRe.ReplaceAllString(working, " ")
 	} else {
 		for {
 			next := strings.TrimSpace(vmTrailingNonNumParenRe.ReplaceAllString(working, ""))

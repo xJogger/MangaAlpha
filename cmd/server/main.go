@@ -204,15 +204,12 @@ func main() {
 	if pendingPlan != nil {
 		shutdownTimeout = 10 * time.Second
 	}
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer shutdownCancel()
-	if err := a.Shutdown(shutdownCtx); err != nil {
+	closeErr := shutdownAndCloseApp(a, shutdownTimeout, 10*time.Second, func(err error) {
 		if pendingPlan != nil {
 			err = updater.UpdateError("关闭 HTTP 服务时遇到问题", err)
 		}
 		logger.Error("shutdown", "error", err)
-	}
-	closeErr := a.CloseContext(shutdownCtx)
+	})
 	if pendingPlan == nil {
 		if closeErr != nil {
 			logger.Error("close application", "error", closeErr)
@@ -237,6 +234,26 @@ func main() {
 		_, _ = fmt.Fprintln(os.Stderr, diagnostics.SanitizeText(err.Error()))
 		os.Exit(1)
 	}
+}
+
+type appShutdownCloser interface {
+	Shutdown(context.Context) error
+	CloseContext(context.Context) error
+}
+
+func shutdownAndCloseApp(
+	a appShutdownCloser,
+	shutdownTimeout, closeTimeout time.Duration,
+	onShutdownErr func(error),
+) error {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
+	if err := a.Shutdown(shutdownCtx); err != nil && onShutdownErr != nil {
+		onShutdownErr(err)
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer closeCancel()
+	return a.CloseContext(closeCtx)
 }
 
 func envOr(key, fallback string) string {

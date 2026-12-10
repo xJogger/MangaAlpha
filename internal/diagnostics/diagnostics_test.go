@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"bytes"
 	"errors"
 	"net/url"
 	"os"
@@ -170,5 +171,173 @@ func TestRecorderKeepsExtmetaLifecycleWithSafeEnums(t *testing.T) {
 		events[1].Meta["kind"] != "offline_sqlite" || events[1].Meta["phase"] != "indexing" ||
 		len(events[2].Meta) != 1 || events[2].Meta["skipped"] != true {
 		t.Fatalf("unexpected concise metadata diagnostics: %+v", events)
+	}
+}
+
+func TestSanitizeFeedbackCodeAllChannels(t *testing.T) {
+	const (
+		upperCode      = "MAFB-234567-89ABCD-EFGHJK-MNPQRS"
+		lowerCode      = "mafb-234567-89abcd-efghjk-mnpqrs"
+		shortCode      = "MAFB-234567-89ABCD"
+		canonicalUpper = "MAFB23456789ABCDEFGHJKMNPQRS"
+		canonicalLower = "mafb23456789abcdefghjkmnpqrs"
+		spacedGroups   = "MAFB 234567 89ABCD EFGHJK MNPQRS"
+		spacedPrefix   = "MAFB 23456789ABCDEFGHJKMNPQRS"
+	)
+
+	t.Run("SanitizeText", func(t *testing.T) {
+		input := "header=" + upperCode +
+			" lower=" + lowerCode +
+			" compact=" + canonicalUpper +
+			" compactLower=" + canonicalLower +
+			" spaced=" + spacedGroups +
+			" spacedPrefix=" + spacedPrefix +
+			" feedback_code=rawsecret123 feedbackcode:anotherSecret99"
+		got := SanitizeText(input)
+		for _, leaked := range []string{
+			upperCode, lowerCode, canonicalUpper, canonicalLower, spacedGroups, spacedPrefix,
+			"234567-89ABCD", "234567-89abcd", "23456789ABCD", "23456789abcd", "rawsecret123", "anotherSecret99",
+		} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("SanitizeText leaked %q in %q", leaked, got)
+			}
+		}
+		if strings.Count(got, "[redacted-feedback-code]") != 6 {
+			t.Fatalf("expected 6 feedback code redaction markers, got %q", got)
+		}
+		if !strings.Contains(got, "feedback_code=[redacted]") || !strings.Contains(got, "feedbackcode=[redacted]") {
+			t.Fatalf("expected secret param redaction markers, got %q", got)
+		}
+	})
+
+	t.Run("SanitizeToken", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{upperCode, "[redacted-feedback-code]"},
+			{lowerCode, "[redacted-feedback-code]"},
+			{canonicalUpper, "[redacted-feedback-code]"},
+			{canonicalLower, "[redacted-feedback-code]"},
+			{spacedGroups, "[redacted-feedback-code]"},
+			{"err:" + upperCode, "err:[redacted-feedback-code]"},
+			{"err:" + canonicalUpper, "err:[redacted-feedback-code]"},
+			{"prefix " + shortCode, "prefix[redacted-feedback-code]"},
+			{"MAFB-2345!67-89ABCD-EFGHJK-MNPQRS", "[redacted-feedback-code]"},
+			{"MAFB2345!6789ABCDEFGHJKMNPQRS", "[redacted-feedback-code]"},
+			{"normal_code-200:ok.v1", "normal_code-200:ok.v1"},
+		}
+		for _, tc := range cases {
+			got := SanitizeToken(tc.in)
+			if got != tc.want {
+				t.Errorf("SanitizeToken(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("SanitizeMultilineText", func(t *testing.T) {
+		multi := "line1 ok\nline2 " + upperCode + "\nline3 feedback_code=secret_abc&x=1\nline4 " + lowerCode + "\nline5 " + canonicalUpper + "\nline6 " + spacedGroups
+		got := SanitizeMultilineText(multi, 4096)
+		for _, leaked := range []string{upperCode, lowerCode, canonicalUpper, spacedGroups, "secret_abc", "234567"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("SanitizeMultilineText leaked %q in %q", leaked, got)
+			}
+		}
+		if strings.Count(got, "[redacted-feedback-code]") != 4 {
+			t.Fatalf("expected 4 redacted feedback codes in multiline output: %q", got)
+		}
+		if !strings.Contains(got, "feedback_code=[redacted]") {
+			t.Fatalf("expected feedback_code param redaction in multiline output: %q", got)
+		}
+		if strings.Count(got, "\n") != 5 {
+			t.Fatalf("expected newline boundaries preserved, got %q", got)
+		}
+	})
+
+	t.Run("ExportText", func(t *testing.T) {
+		rec, err := New(t.TempDir(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Record(Event{
+			Level:         LevelError,
+			Component:     "feedback",
+			Stage:         "verify",
+			Code:          canonicalUpper,
+			CorrelationID: lowerCode,
+			Detail:        "verify failed for " + upperCode + " canonical=" + canonicalLower + " query feedback_code=mycode999",
+			Meta:          map[string]any{"reason": spacedGroups},
+		})
+		androidLog := filepath.Join(rec.Dir(), androidEventsFileName)
+		if err := os.WriteFile(androidLog, []byte("android event "+upperCode+" compact="+canonicalUpper+" feedbackcode=xyz123\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.SaveEinkProbe(upperCode, "Device "+canonicalLower, "prop=ok\ncode="+upperCode+"\ncompact="+canonicalUpper+"\nfeedback_code=probeSecret"); err != nil {
+			t.Fatal(err)
+		}
+
+		exported := rec.ExportText(200)
+		for _, leaked := range []string{upperCode, lowerCode, canonicalUpper, canonicalLower, spacedGroups, "234567", "mycode999", "xyz123", "probeSecret"} {
+			if strings.Contains(exported, leaked) {
+				t.Fatalf("ExportText leaked %q:\n%s", leaked, exported)
+			}
+		}
+		if !strings.Contains(exported, "[redacted-feedback-code]") {
+			t.Fatalf("ExportText missing [redacted-feedback-code]:\n%s", exported)
+		}
+	})
+}
+
+func TestStatusMaxTotalBytesIncludesSidecarFiles(t *testing.T) {
+	rec, err := New(t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Default budget accounts for events.jsonl + events.jsonl.1 + android-events.jsonl + eink-probe.txt.
+	wantDefaultMax := int64(MaxFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes)
+	if st := rec.Status(); st.MaxTotalBytes != wantDefaultMax {
+		t.Fatalf("default MaxTotalBytes = %d, want %d", st.MaxTotalBytes, wantDefaultMax)
+	}
+
+	// Use a small maxFileBytes so filling primary + backup + Android + E-Ink easily exceeds maxFileBytes*2
+	// while remaining strictly within Status().MaxTotalBytes.
+	rec.maxFileBytes = 4096
+	for i := range 60 {
+		rec.RecordVerbose(Event{
+			Level:     LevelInfo,
+			Component: "diagnostics",
+			Stage:     "budget_test",
+			Detail:    strings.Repeat("x", 180),
+			Meta:      map[string]any{"attempt": i},
+		})
+	}
+	if _, err := os.Stat(rec.backupPath); err != nil {
+		t.Fatalf("expected rotated backup file to exist: %v", err)
+	}
+
+	androidLog := filepath.Join(rec.Dir(), androidEventsFileName)
+	if err := os.WriteFile(androidLog, bytes.Repeat([]byte("a"), MaxAndroidEventsBytes), 0o600); err != nil {
+		t.Fatalf("write android log: %v", err)
+	}
+	for _, dev := range []string{"eink-dev-1", "eink-dev-2", "eink-dev-3"} {
+		if err := rec.SaveEinkProbe(dev, "Label "+dev, strings.Repeat("prop=val\n", 6000)); err != nil {
+			t.Fatalf("SaveEinkProbe(%s): %v", dev, err)
+		}
+	}
+
+	st := rec.Status()
+	wantMax := rec.maxFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes
+	if st.MaxTotalBytes != wantMax {
+		t.Fatalf("MaxTotalBytes = %d, want %d", st.MaxTotalBytes, wantMax)
+	}
+	if !st.HasAndroidLog || !st.HasEinkProbe {
+		t.Fatalf("expected HasAndroidLog=true and HasEinkProbe=true, got %+v", st)
+	}
+	if st.TotalBytes <= rec.maxFileBytes*2 {
+		t.Fatalf("expected TotalBytes (%d) to exceed main-only budget (%d) when sidecars exist", st.TotalBytes, rec.maxFileBytes*2)
+	}
+	if st.TotalBytes > st.MaxTotalBytes {
+		t.Fatalf("TotalBytes (%d) exceeded MaxTotalBytes (%d)", st.TotalBytes, st.MaxTotalBytes)
 	}
 }

@@ -593,3 +593,200 @@ func TestRelatedVolumeMatchDisambiguatesTypeFallbacks(t *testing.T) {
 		})
 	}
 }
+
+func TestVolumeMatchUnbracketedTotalVolumeFix(t *testing.T) {
+	tankobons := make([]TankobonSubject, 24)
+	for i := 1; i <= 24; i++ {
+		tankobons[i-1] = TankobonSubject{
+			SubjectID: int64(7000 + i),
+			Name:      "SLAM DUNK 完全版 (" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ")",
+			NameCN:    "灌篮高手 完全版 (" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ")",
+			Order:     i,
+		}
+	}
+	books := []VolumeMatchBook{
+		{BookID: "b01", Name: "灌篮高手 完全版 全24卷 01.cbz"},
+		{BookID: "b02", Name: "灌篮高手 完全版 全24卷 02.cbz"},
+		{BookID: "b18", Name: "灌篮高手 完全版 全24册 Vol.18.cbz"},
+		{BookID: "b24", Name: "灌篮高手 完全版 全24卷 24.cbz"},
+		{BookID: "ch", Name: "灌篮高手 完全版 全24卷 第01话.cbz"},
+	}
+	got := MatchBooksToSeriesRelationsWithContext(7000, false, "灌篮高手 完全版", "漫画库/灌篮高手 完全版", books, SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 7000, Name: "SLAM DUNK 完全版", NameCN: "灌篮高手 完全版", IsSeries: true},
+		Tankobons: tankobons,
+	})
+	want := map[string]int64{"b01": 7001, "b02": 7002, "b18": 7018, "b24": 7024}
+	if len(got) != len(want) {
+		t.Fatalf("unbracketed 全24卷 matches = %+v, want %d matches", got, len(want))
+	}
+	for _, r := range got {
+		if r.SubjectID != want[r.BookID] {
+			t.Fatalf("book %s matched %d, want %d", r.BookID, r.SubjectID, want[r.BookID])
+		}
+	}
+}
+
+func TestMatchBooksToSeriesRelationsMixed1003AndConditional1010And2AGuardrail(t *testing.T) {
+	// Verify relationTypeVersion (1010) is NEVER in automaticBookRelations or isSupplementRelation.
+	if isSupplementRelation(relationTypeVersion) {
+		t.Fatal("isSupplementRelation(1010) must strictly remain false")
+	}
+	for _, kind := range automaticBookRelations {
+		if kind == relationTypeVersion {
+			t.Fatal("automaticBookRelations must strictly exclude 1010")
+		}
+	}
+
+	makeVols := func(base int64, prefix string, count, startOrder int, untitledFirst bool) []TankobonSubject {
+		out := make([]TankobonSubject, count)
+		for i := 1; i <= count; i++ {
+			name := prefix + " (" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ")"
+			if untitledFirst && i == 1 {
+				name = prefix + " 序章"
+			}
+			out[i-1] = TankobonSubject{
+				SubjectID:    base + int64(i),
+				RelationType: relationTypeTankobon,
+				Name:         name,
+				NameCN:       name,
+				Order:        startOrder + i - 1,
+				NSFWKnown:    true,
+			}
+		}
+		return out
+	}
+	makeLocal := func(prefix string, count int) []VolumeMatchBook {
+		out := make([]VolumeMatchBook, count)
+		for i := 1; i <= count; i++ {
+			out[i-1] = VolumeMatchBook{
+				BookID: "bk-" + string(rune('0'+i/10)) + string(rune('0'+i%10)),
+				Name:   prefix + " " + string(rune('0'+i/10)) + string(rune('0'+i%10)) + ".cbz",
+			}
+		}
+		return out
+	}
+
+	// 1. Same-parent 1003 mixing ordinary (1..31) + 完全版 (Order 32..55, untitled first) + 新装再编版 (Order 56..75).
+	ord31 := makeVols(1000, "灌篮高手", 31, 1, true)
+	kan24 := makeVols(2000, "灌篮高手 完全版", 24, 32, true)
+	shin20 := makeVols(3000, "灌篮高手 新装再編版", 20, 56, false)
+	mixed := append(append(append([]TankobonSubject{}, ord31...), kan24...), shin20...)
+	mixedRel := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 100, Name: "SLAM DUNK", NameCN: "灌篮高手", IsSeries: true},
+		Tankobons: mixed,
+	}
+
+	// Ordinary incomplete shelf (1..6) strictly matches ordinary group (including untitled Order 1 via monotonic fallback!).
+	gotOrd := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手", "漫画库/灌篮高手", makeLocal("灌篮高手", 6), mixedRel)
+	if len(gotOrd) != 6 || gotOrd[0].SubjectID != 1001 || gotOrd[5].SubjectID != 1006 {
+		t.Fatalf("ordinary mixed-1003 match = %+v", gotOrd)
+	}
+
+	// Incomplete 完全版 shelf (1..6 of 24) matches 完全版 group (including untitled Order 32 normalized to Vol.1!) and is exempt from 2A!
+	gotKan := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手 完全版", "漫画库/灌篮高手 完全版", makeLocal("Vol", 6), mixedRel)
+	if len(gotKan) != 6 || gotKan[0].SubjectID != 2001 || gotKan[5].SubjectID != 2006 {
+		t.Fatalf("kanzenban mixed-1003 match = %+v", gotKan)
+	}
+
+	// 新装再编版 matches 新装再編版 group.
+	gotShin := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手 新装再编版", "漫画库/灌篮高手 新装再编版", makeLocal("Vol", 3), mixedRel)
+	if len(gotShin) != 3 || gotShin[0].SubjectID != 3001 || gotShin[2].SubjectID != 3003 {
+		t.Fatalf("shinsou_saihen mixed-1003 match = %+v", gotShin)
+	}
+
+	// 2. Conditional 1010 penetration: parent has ONLY ordinary 1003; Versions has 1010 完全版 series with SubTankobons.
+	ver1010Rel := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 100, Name: "SLAM DUNK", NameCN: "灌篮高手", IsSeries: true},
+		Tankobons: ord31,
+		Versions: []TankobonSubject{
+			{
+				SubjectID:    200,
+				RelationType: relationTypeVersion,
+				Name:         "SLAM DUNK 完全版",
+				NameCN:       "灌篮高手 完全版",
+				IsSeries:     true,
+				SubTankobons: makeVols(2000, "灌篮高手 完全版", 24, 1, false),
+			},
+		},
+	}
+	// Ordinary series MUST NOT touch 1010.
+	gotOrd1010 := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手", "漫画库/灌篮高手", makeLocal("灌篮高手", 3), ver1010Rel)
+	if len(gotOrd1010) != 3 || gotOrd1010[0].SubjectID != 1001 || gotOrd1010[0].MatchedBy != "volume_number" {
+		t.Fatalf("ordinary series must stay on 1003: %+v", gotOrd1010)
+	}
+	// High-spec 完全版 penetrates 1010 (even when incomplete 1..6!).
+	gotKan1010 := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手 完全版", "漫画库/灌篮高手 完全版", makeLocal("0", 6), ver1010Rel)
+	if len(gotKan1010) != 6 || gotKan1010[0].SubjectID != 2001 || gotKan1010[5].SubjectID != 2006 || gotKan1010[0].MatchedBy != "related_version" {
+		t.Fatalf("kanzenban 1010 penetration = %+v", gotKan1010)
+	}
+
+	// 3. 2A Smart Tiered Guardrail: Bangumi has ONLY ordinary tankobons (NO high-spec edition anywhere).
+	ord12 := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 500, Name: "普通作品", NameCN: "普通作品", IsSeries: true},
+		Tankobons: makeVols(5000, "普通作品", 12, 1, false),
+	}
+	ord10 := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 600, Name: "十卷作品", NameCN: "十卷作品", IsSeries: true},
+		Tankobons: makeVols(6000, "十卷作品", 10, 1, false),
+	}
+	ord31Only := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 100, Name: "SLAM DUNK", NameCN: "灌篮高手", IsSeries: true},
+		Tankobons: ord31,
+	}
+
+	// Pre-condition #1 exempt: ordinary incomplete shelf (1..6 out of 12) -> binds!
+	if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品", "漫画库/普通作品", makeLocal("普通作品", 6), ord12); len(got) != 6 {
+		t.Fatalf("pre-condition #1 ordinary incomplete shelf blocked: %+v", got)
+	}
+	// Pre-condition #2 exempt: Form A parent itself IS 完全版 (incomplete 1..6 out of 24) -> binds!
+	formARel := SeriesBookRelations{
+		Parent:    TankobonSubject{SubjectID: 200, Name: "SLAM DUNK 完全版", NameCN: "灌篮高手 完全版", IsSeries: true},
+		Tankobons: makeVols(2000, "灌篮高手 完全版", 24, 1, false),
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(200, false, "灌篮高手 完全版", "漫画库/灌篮高手 完全版", makeLocal("Vol", 6), formARel); len(got) != 6 || got[0].SubjectID != 2001 {
+		t.Fatalf("pre-condition #2 Form A incomplete shelf blocked: %+v", got)
+	}
+	// Pre-condition #3 exempt: 1:1 spec editions fall back cleanly to ordinary tankobons!
+	for _, spec := range []string{"盒装版", "全彩版", "彩色版", "电子版", "复刻版", "特装版", "限定版"} {
+		if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品 "+spec, "漫画库/普通作品 "+spec, makeLocal("普通作品", 6), ord12); len(got) != 6 {
+			t.Fatalf("pre-condition #3 1:1 spec %q was blocked: %+v", spec, got)
+		}
+	}
+
+	// Trigger Condition 1: local omnibus range (01-02 / 2合1 / 3合1) -> conservatively skip ordinary!
+	omniBooks := []VolumeMatchBook{
+		{BookID: "o1", Name: "普通作品 爱藏版 Vol.01-02.cbz"},
+		{BookID: "o2", Name: "普通作品 爱藏版 Vol.03-04.cbz"},
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品 爱藏版", "", omniBooks, ord12); len(got) != 0 {
+		t.Fatalf("2A Condition 1 (01-02 range) failed to block: %+v", got)
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品 2合1", "", makeLocal("普通作品 2合1", 6), ord12); len(got) != 0 {
+		t.Fatalf("2A Condition 1 (2合1) failed to block: %+v", got)
+	}
+
+	// Trigger Condition 2: completion marker (全9卷 / 1-9完) with maxLocalVol(9) < maxOrdVol(10) -> skip!
+	if got := MatchBooksToSeriesRelationsWithContext(600, false, "十卷作品 爱藏版 [全9卷]", "", makeLocal("Vol", 9), ord10); len(got) != 0 {
+		t.Fatalf("2A Condition 2 (全9卷 < 10) failed to block: %+v", got)
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(600, false, "十卷作品 完全版 1-9完", "", makeLocal("Vol", 9), ord10); len(got) != 0 {
+		t.Fatalf("2A Condition 2 (1-9完 < 10) failed to block: %+v", got)
+	}
+
+	// Trigger Condition 3: significant volume count mismatch (<= 80%) without completion marker:
+	// 6-vol 爱藏版 vs 12-vol ordinary, 8-vol 完全版 vs 10-vol ordinary, 20-vol 新装再编版 vs 31-vol ordinary -> skip!
+	if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品 爱藏版", "", makeLocal("Vol", 6), ord12); len(got) != 0 {
+		t.Fatalf("2A Condition 3 (6 vs 12 爱藏版) failed to block: %+v", got)
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(600, false, "十卷作品 完全版", "", makeLocal("Vol", 8), ord10); len(got) != 0 {
+		t.Fatalf("2A Condition 3 (8 vs 10 完全版) failed to block: %+v", got)
+	}
+	if got := MatchBooksToSeriesRelationsWithContext(100, false, "灌篮高手 新装再编版", "", makeLocal("Vol", 20), ord31Only); len(got) != 0 {
+		t.Fatalf("2A Condition 3 (20 vs 31 新装再编版) failed to block: %+v", got)
+	}
+
+	// 1:1 re-edition PASS: 12-vol 新装版 [1-12完] vs 12-vol ordinary -> allowed to reuse ordinary 1..12!
+	if got := MatchBooksToSeriesRelationsWithContext(500, false, "普通作品 新装版 [1-12完]", "", makeLocal("普通作品 新装版 [1-12完]", 12), ord12); len(got) != 12 {
+		t.Fatalf("12-vol 1:1 新装版 should reuse ordinary 12 vols, got %d matches", len(got))
+	}
+}

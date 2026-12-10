@@ -167,9 +167,25 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 		b.SeriesBonus = 0.06
 	}
 
-	// Edition hint alignment (e.g. "完全版" in folder name matches "完全版" in Bangumi title)
+	// Edition hint alignment (e.g. "完全版" in folder name matches "完全版" in Bangumi title,
+	// normalized by edition family across CN/JP/EN variants).
 	combinedTitle := ToSimplified(cand.NameCN + " " + cand.Name)
-	if len(query.EditionHints) > 0 {
+	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	candFamilies := extractHighSpecEditionFamilies(combinedTitle)
+	switch {
+	case len(queryFamilies) > 0:
+		switch {
+		case sharesEditionFamily(queryFamilies, candFamilies):
+			score += 0.06
+			b.EditionDelta = 0.06
+		case len(candFamilies) > 0:
+			score -= 0.08
+			b.EditionDelta = -0.08
+		default:
+			score -= 0.03
+			b.EditionDelta = -0.03
+		}
+	case len(query.EditionHints) > 0:
 		for _, ed := range query.EditionHints {
 			if strings.Contains(combinedTitle, ed) {
 				score += 0.04
@@ -177,13 +193,18 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 				break
 			}
 		}
-	} else {
-		// When folder has NO edition hint, slightly prefer main entry over "完全版 / 原画集 / 公式书 / 外传"
-		for _, suffix := range []string{"完全版", "爱藏版", "新装版", "文库版", "画集", "公式", "外传", "选集", "公式ガイド"} {
-			if strings.Contains(combinedTitle, suffix) {
-				score -= 0.05
-				b.EditionDelta = -0.05
-				break
+	default:
+		// When folder has NO edition hint, slightly prefer main entry over high-spec editions / extras.
+		if len(candFamilies) > 0 {
+			score -= 0.05
+			b.EditionDelta = -0.05
+		} else {
+			for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
+				if strings.Contains(combinedTitle, suffix) {
+					score -= 0.05
+					b.EditionDelta = -0.05
+					break
+				}
 			}
 		}
 	}
@@ -276,6 +297,9 @@ func sortSubjectCandidates(candidates []SubjectCandidate, exactQuery string, one
 		if exact && c.Breakdown.PlatformDelta >= 0 {
 			eff = conf + 0.05
 		}
+		if c.Breakdown != nil && c.Breakdown.PlatformDelta >= 0 && c.Breakdown.EditionDelta != 0 {
+			eff += c.Breakdown.EditionDelta
+		}
 		return conf, eff, exact
 	}
 	slices.SortFunc(candidates, func(a, b SubjectCandidate) int {
@@ -360,6 +384,9 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 	var candKeys []string
 	primaryKeys := map[string]bool{}
 	fullKeys := map[string]bool{}
+	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	candFamilies := extractHighSpecEditionFamilies(cand.NameCN + " " + cand.Name)
+	editionFamilyMatched := len(queryFamilies) > 0 && sharesEditionFamily(queryFamilies, candFamilies)
 	addKey := func(raw string, primary bool) {
 		k := NormalizeMatchKey(raw)
 		if k == "" {
@@ -374,6 +401,10 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 		stripped := NormalizeMatchKey(editionRe.ReplaceAllString(simp, " "))
 		if stripped != "" && stripped != k {
 			candKeys = appendUniqueText(candKeys, stripped)
+			if editionFamilyMatched && primary {
+				primaryKeys[stripped] = true
+				fullKeys[stripped] = true
+			}
 		}
 		noParen := NormalizeMatchKey(stripTrailingParens(simp))
 		if noParen != "" && noParen != k {

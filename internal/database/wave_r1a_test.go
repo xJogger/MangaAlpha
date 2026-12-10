@@ -567,19 +567,38 @@ func TestR1AMetadataChainVersionStateMachine(t *testing.T) {
 	if current := state("configured"); current != enabled {
 		t.Fatalf("stale application cleared the reminder: %+v", current)
 	}
-	digest := "new-generation"
-	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{LocalSHA256: &digest}); err != nil {
+	// Routine content refresh (digest/etag/timestamps) must NOT dirty the chain.
+	if err := store.MarkLibraryMetadataChainApplied(ctx, "configured", enabled.ChainVersion); err != nil {
+		t.Fatal(err)
+	}
+	digest, etag, remoteUpdated, lastUpdated := "new-generation", "etag-v2", "2026-05-01T00:00:00Z", "2026-05-01T00:01:00Z"
+	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{
+		LocalSHA256:     &digest,
+		RemoteETag:      &etag,
+		RemoteUpdatedAt: &remoteUpdated,
+		LastUpdatedAt:   &lastUpdated,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if afterRoutine := state("configured"); afterRoutine.ChainVersion != enabled.ChainVersion || afterRoutine.NeedsRematch {
+		t.Fatalf("routine sync unexpectedly dirtied chain: %+v", afterRoutine)
+	}
+	// First sync readiness transition (ready: false -> true) MUST dirty the chain.
+	ready := true
+	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{Ready: &ready}); err != nil {
 		t.Fatal(err)
 	}
 	published := state("configured")
 	if published.ChainVersion == enabled.ChainVersion || !published.NeedsRematch {
-		t.Fatalf("source publication failed to dirty chain: %+v", published)
+		t.Fatalf("initial readiness transition failed to dirty chain: %+v", published)
 	}
-	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{LocalSHA256: &digest}); err != nil {
+	// Subsequent digest-only update while already ready must NOT re-dirty the chain.
+	digest2 := "weekly-refresh-2"
+	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{LocalSHA256: &digest2, Ready: &ready}); err != nil {
 		t.Fatal(err)
 	}
 	if state("configured") != published {
-		t.Fatal("identical source publication marked the chain again")
+		t.Fatal("routine digest update while ready marked the chain again")
 	}
 	if err := store.MarkLibraryMetadataChainApplied(ctx, "configured", published.ChainVersion); err != nil {
 		t.Fatal(err)
@@ -615,6 +634,127 @@ func TestR1AMetadataChainVersionStateMachine(t *testing.T) {
 	states, err = store.ListAllLibraryMetadataChainStates(ctx)
 	if _, found := states["configured"]; err != nil || found {
 		t.Fatalf("deleted library retained state: %+v, %v", states, err)
+	}
+}
+
+func TestV42ChainReminderHiddenLibraryRestoreDismissAndOneTimeMigration(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "chain_v42.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r1aLibrary(t, store, "visible", true)
+	r1aLibrary(t, store, "hidden", false)
+	src, err := store.CreateMetadataSource(ctx, MetadataSource{
+		ID: "ext-src", Name: "Ext Source", Kind: "offline_sqlite", Enabled: true, Ready: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, libID := range []string{"visible", "hidden"} {
+		if err := store.SetLibraryMetadataSources(ctx, libID, []string{src.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Dismiss both to establish a clean baseline.
+	if err := store.DismissMetadataChainReminder(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, libID := range []string{"visible", "hidden"} {
+		st, err := store.GetLibraryMetadataChainState(ctx, libID)
+		if err != nil || st.NeedsRematch {
+			t.Fatalf("expected clean state for %s after dismiss all, got %+v err=%v", libID, st, err)
+		}
+	}
+
+	// First sync ready: false -> true dirties both visible and hidden rows in storage,
+	// while read-side summaries hide the reminder for disabled libraries.
+	ready := true
+	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, MetadataSourceSyncState{Ready: &ready}); err != nil {
+		t.Fatal(err)
+	}
+	visibleLib, err := store.Library(ctx, "visible")
+	if err != nil || !visibleLib.MetadataChainNeedsRematch {
+		t.Fatalf("visible library should need rematch: %+v err=%v", visibleLib, err)
+	}
+	hiddenLib, err := store.Library(ctx, "hidden")
+	if err != nil || hiddenLib.MetadataChainNeedsRematch {
+		t.Fatalf("hidden library should suppress MetadataChainNeedsRematch: %+v err=%v", hiddenLib, err)
+	}
+	allStates, err := store.ListAllLibraryMetadataChainStates(ctx)
+	if err != nil || !allStates["visible"].NeedsRematch || allStates["hidden"].NeedsRematch {
+		t.Fatalf("ListAllLibraryMetadataChainStates hidden masking failed: %+v err=%v", allStates, err)
+	}
+	// Hidden row still records chain_version != applied_chain_version underneath.
+	rawHidden, err := store.GetLibraryMetadataChainState(ctx, "hidden")
+	if err != nil || rawHidden.ChainVersion == "" || rawHidden.ChainVersion == rawHidden.AppliedChainVersion {
+		t.Fatalf("hidden library lost pending structural change: %+v err=%v", rawHidden, err)
+	}
+
+	// Unhiding restores the reminder immediately.
+	enable := true
+	if _, _, err := store.UpdatePhysicalLibrary(ctx, "hidden", nil, &enable, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	unhiddenLib, err := store.Library(ctx, "hidden")
+	if err != nil || !unhiddenLib.MetadataChainNeedsRematch {
+		t.Fatalf("unhidden library did not restore reminder: %+v err=%v", unhiddenLib, err)
+	}
+	allStates, err = store.ListAllLibraryMetadataChainStates(ctx)
+	if err != nil || !allStates["hidden"].NeedsRematch {
+		t.Fatalf("ListAllLibraryMetadataChainStates after unhide = %+v err=%v", allStates, err)
+	}
+
+	// Single-library dismiss clears only the target library.
+	if err := store.DismissMetadataChainReminder(ctx, "visible"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DismissMetadataChainReminder(ctx, "does-not-exist"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing library dismiss err = %v, want sql.ErrNoRows", err)
+	}
+	allStates, err = store.ListAllLibraryMetadataChainStates(ctx)
+	if err != nil || allStates["visible"].NeedsRematch || !allStates["hidden"].NeedsRematch {
+		t.Fatalf("single dismiss affected wrong libraries: %+v err=%v", allStates, err)
+	}
+
+	// Simulate pre-v4.2 stale reminder by deleting the one-time migration marker and dirtying visible again.
+	r1aExec(t, store, `DELETE FROM settings WHERE key=?`, clearStaleChainRemindersMigrationKey)
+	if err := store.MarkLibraryMetadataChainChanged(ctx, "visible", "legacy-weekly-hash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// First open runs the one-time migration and clears stale reminders.
+	store, err = Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, libID := range []string{"visible", "hidden"} {
+		st, err := store.GetLibraryMetadataChainState(ctx, libID)
+		if err != nil || st.NeedsRematch {
+			t.Fatalf("one-time migration did not clear stale reminder for %s: %+v err=%v", libID, st, err)
+		}
+	}
+	// A subsequent real structural change must survive a later restart (migration runs only once).
+	if err := store.MarkLibraryMetadataChainChanged(ctx, "visible", "real-post-upgrade-change"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	st, err := store.GetLibraryMetadataChainState(ctx, "visible")
+	if err != nil || !st.NeedsRematch || st.ChainVersion != "real-post-upgrade-change" {
+		t.Fatalf("post-upgrade structural reminder was wiped on restart: %+v err=%v", st, err)
 	}
 }
 

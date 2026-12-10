@@ -245,3 +245,146 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 		t.Fatalf("catalog deletion left an orphaned derivative: %v", err)
 	}
 }
+
+func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
+	srv, store, bgm := newV27TestServer(t, "")
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "fixture-owner", "FixturePassword123!"); err != nil {
+		t.Fatal(err)
+	}
+	adminKey, _, err := store.CreateAPIKey(ctx, "fixture admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "fixture-reader", Password: "FixturePassword123!", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerKey, _, err := store.CreateAPIKeyForUser(ctx, reader.ID, "fixture reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := extmeta.NewManager(store, bgm, nil, srv.runtime.DataDir, nil, extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Close)
+	handler := srv.WithMetadata(manager).Handler()
+
+	request := func(key, method, reqPath, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, reqPath, strings.NewReader(body))
+		req.Header.Set("X-API-Key", key)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("%s %s: got %d want %d, body %s", method, reqPath, w.Code, status, w.Body.String())
+		}
+		return w
+	}
+
+	for _, lib := range []database.Library{
+		{ID: "lib-vis", Name: "Visible", RootCID: "vis", Enabled: true},
+		{ID: "lib-hid", Name: "Hidden", RootCID: "hid", Enabled: false},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src, err := store.CreateMetadataSource(ctx, database.MetadataSource{
+		ID: "ext-src", Kind: "offline_sqlite", Name: "Weekly Source", Enabled: true, Ready: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, libID := range []string{"lib-vis", "lib-hid"} {
+		if err := store.SetLibraryMetadataSources(ctx, libID, []string{src.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DismissMetadataChainReminder(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Routine weekly sync (digest + etag + timestamp change) must NOT trigger reminders.
+	sha, etag, ts := "sha-weekly-2", "etag-2", "2026-06-01T00:00:00Z"
+	if _, err := store.UpdateMetadataSourceSyncState(ctx, src.ID, database.MetadataSourceSyncState{
+		LocalSHA256: &sha, RemoteETag: &etag, RemoteUpdatedAt: &ts, LastUpdatedAt: &ts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	getOverviewStates := func() map[string]database.LibraryMetadataChainState {
+		t.Helper()
+		body := decodeMetadataFixture[struct {
+			States map[string]database.LibraryMetadataChainState `json:"libraryChainStates"`
+		}](t, request(adminKey, http.MethodGet, "/admin/api/metadata/overview", "", http.StatusOK))
+		return body.States
+	}
+	getAgentOverviewNeeding := func() int {
+		t.Helper()
+		body := decodeMetadataFixture[struct {
+			ExtMeta struct {
+				LibrariesNeedingRematch int `json:"librariesNeedingRematch"`
+			} `json:"extmeta"`
+		}](t, request(adminKey, http.MethodGet, "/api/agent/v1/overview", "", http.StatusOK))
+		return body.ExtMeta.LibrariesNeedingRematch
+	}
+
+	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || st["lib-hid"].NeedsRematch {
+		t.Fatalf("routine weekly sync triggered reminder: %+v", st)
+	}
+	if n := getAgentOverviewNeeding(); n != 0 {
+		t.Fatalf("agent overview librariesNeedingRematch = %d, want 0", n)
+	}
+
+	// Structural change (importCovers toggle) marks visible library dirty; hidden library stays masked while hidden.
+	request(adminKey, http.MethodPut, "/admin/api/metadata/sources/"+src.ID, `{"importCovers":true}`, http.StatusOK)
+
+	states := getOverviewStates()
+	if !states["lib-vis"].NeedsRematch || states["lib-hid"].NeedsRematch {
+		t.Fatalf("expected only visible library dirty while hidden is masked: %+v", states)
+	}
+	if n := getAgentOverviewNeeding(); n != 1 {
+		t.Fatalf("agent overview librariesNeedingRematch = %d, want 1", n)
+	}
+	hidAgentChain := decodeMetadataFixture[struct {
+		ChainState database.LibraryMetadataChainState `json:"chainState"`
+	}](t, request(adminKey, http.MethodGet, "/api/agent/v1/libraries/lib-hid/metadata-sources", "", http.StatusOK))
+	if hidAgentChain.ChainState.NeedsRematch {
+		t.Fatalf("agent library metadata-sources leaked NeedsRematch for hidden library: %+v", hidAgentChain)
+	}
+
+	// Unhiding lib-hid restores its structural reminder.
+	request(adminKey, http.MethodPatch, "/api/agent/v1/libraries/lib-hid", `{"enabled":true}`, http.StatusOK)
+	if st := getOverviewStates(); !st["lib-hid"].NeedsRematch {
+		t.Fatalf("unhiding library did not restore reminder: %+v", st)
+	}
+	if n := getAgentOverviewNeeding(); n != 2 {
+		t.Fatalf("agent overview after unhide = %d, want 2", n)
+	}
+
+	// RBAC check: reader gets 403 on dismiss endpoint.
+	request(readerKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", `{}`, http.StatusForbidden)
+	// Missing library returns 404.
+	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", `{"libraryId":"unknown-lib"}`, http.StatusNotFound)
+	// Dismiss single library.
+	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", `{"libraryId":"lib-vis"}`, http.StatusOK)
+	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || !st["lib-hid"].NeedsRematch {
+		t.Fatalf("single library dismiss failed: %+v", st)
+	}
+	// Dismiss all libraries (empty body).
+	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", "", http.StatusOK)
+	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || st["lib-hid"].NeedsRematch {
+		t.Fatalf("dismiss all failed: %+v", st)
+	}
+	if n := getAgentOverviewNeeding(); n != 0 {
+		t.Fatalf("agent overview after dismiss all = %d, want 0", n)
+	}
+}

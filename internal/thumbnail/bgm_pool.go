@@ -48,6 +48,11 @@ type coverWarmProbe struct {
 	queuedOnce sync.Once
 	localOnce  sync.Once
 	abortOnce  sync.Once
+
+	mu          sync.Mutex
+	abortCalled bool
+	onAbort     func()
+	onAbortGen  uint64
 }
 
 func newCoverWarmProbe() *coverWarmProbe {
@@ -84,11 +89,47 @@ func (p *coverWarmProbe) markLocalDisk() {
 	p.localOnce.Do(func() { close(p.localDisk) })
 }
 
+// setOnAbort registers a callback invoked synchronously when abort() fires,
+// after releasing p.mu to avoid lock nesting with bgmSlotPool.mu.
+// If abort() already ran, fn is invoked immediately outside p.mu.
+func (p *coverWarmProbe) setOnAbort(fn func()) func() {
+	if p == nil || fn == nil {
+		return func() {}
+	}
+	p.mu.Lock()
+	if p.abortCalled {
+		p.mu.Unlock()
+		fn()
+		return func() {}
+	}
+	p.onAbortGen++
+	gen := p.onAbortGen
+	p.onAbort = fn
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		if p.onAbortGen == gen {
+			p.onAbort = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
 func (p *coverWarmProbe) abort() {
 	if p == nil {
 		return
 	}
-	p.abortOnce.Do(func() { close(p.aborted) })
+	p.abortOnce.Do(func() {
+		p.mu.Lock()
+		p.abortCalled = true
+		fn := p.onAbort
+		p.onAbort = nil
+		p.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		close(p.aborted)
+	})
 }
 
 func (p *coverWarmProbe) abortedChan() <-chan struct{} {

@@ -504,9 +504,7 @@ func (m *Manager) execute(item job) {
 	m.enqueueMu.Unlock()
 	if finishErr != nil {
 		m.logger.Error("finish scan job", "run", item.runID, "error", finishErr)
-		return
-	}
-	if status == "success" {
+	} else if status == "success" {
 		m.logger.Info("scan completed", "run", item.runID, "library", item.library.ID, "trigger", item.trigger,
 			"directories", counts.directories, "files", counts.files, "series", counts.series, "books", counts.books)
 	}

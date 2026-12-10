@@ -2029,7 +2029,7 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 			return "0", nil
 		}
 	case "author":
-		if val == "" {
+		if val == "" && role == "" {
 			if op == "isnot" {
 				return "1", nil
 			}
@@ -2038,7 +2038,10 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 		if role != "" {
 			var expr string
 			var args []any
-			if folded := cjk.SearchKey(val); folded != "" {
+			if val == "" {
+				expr = "EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=" + seriesIDCol + " AND sa.role=? COLLATE NOCASE)"
+				args = []any{role}
+			} else if folded := cjk.SearchKey(val); folded != "" {
 				expr = "EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=" + seriesIDCol + " AND sa.role=? COLLATE NOCASE AND (sa.name=? COLLATE NOCASE OR cjk_key(sa.name)=?))"
 				args = []any{role, val, folded}
 			} else {

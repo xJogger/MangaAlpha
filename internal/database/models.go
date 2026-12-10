@@ -533,3 +533,22 @@ type BangumiMatch struct {
 	OneShot           bool   `json:"oneshot"`
 	URL               string `json:"url"`
 }
+
+type ExternalIngestLog struct {
+	Seq             int64  `json:"seq"`
+	IngestID        string `json:"ingestId"`
+	Source          string `json:"source"`
+	LibraryID       string `json:"libraryId"`
+	LibraryName     string `json:"libraryName"`
+	ProviderType    string `json:"providerType"`
+	Action          string `json:"action"`
+	PathsSummary    string `json:"pathsSummary"`
+	Status          string `json:"status"`
+	SeriesAdded     int    `json:"seriesAdded"`
+	BooksAdded      int    `json:"booksAdded"`
+	BooksRemoved    int    `json:"booksRemoved"`
+	ScrapeTriggered bool   `json:"scrapeTriggered"`
+	Error           string `json:"error"`
+	CreatedAt       string `json:"createdAt"`
+	CompletedAt     string `json:"completedAt"`
+}

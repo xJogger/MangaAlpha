@@ -901,7 +901,7 @@
       !url.startsWith('/admin/api/auth/logout') &&
       !url.startsWith('/admin/api/auth/setup')
     ) {
-      headers['X-FK115-User-Id'] ??= state.auth.userId;
+      if (headers['X-FK115-User-Id'] == null) headers['X-FK115-User-Id'] = state.auth.userId;
     }
     const requestUserId = headers['X-FK115-User-Id'];
     const throwIfAborted = () => {

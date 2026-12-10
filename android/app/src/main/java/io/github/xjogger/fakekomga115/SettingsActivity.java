@@ -36,6 +36,7 @@ import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+import io.github.xjogger.fakekomga115.shell.WebViewCompat;
 import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
@@ -80,6 +81,7 @@ public final class SettingsActivity extends Activity {
     private Button reportEinkProbeBtn;
     private Switch webReaderSwitch;
     private TextView readerStatus;
+    private TextView webReaderCompatHint;
     private ReaderPreferences.Session preferenceSession;
     private String preferenceUserId;
     private int preferenceSequence;
@@ -218,6 +220,12 @@ public final class SettingsActivity extends Activity {
         readerStatus.setTextSize(12.5f);
         readerStatus.setPadding(0, dp(6), 0, 0);
         preferenceCard.addView(readerStatus);
+        webReaderCompatHint = new TextView(this);
+        webReaderCompatHint.setTextColor(dark ? 0xFFF2C066 : 0xFF9A5A00);
+        webReaderCompatHint.setTextSize(12.5f);
+        webReaderCompatHint.setPadding(0, dp(6), 0, 0);
+        webReaderCompatHint.setVisibility(View.GONE);
+        preferenceCard.addView(webReaderCompatHint);
         container.addView(preferenceCard);
 
         // Card 1.25: E-Ink Hardware Probe (no ADB / no Root, visible only in e-ink mode)
@@ -471,6 +479,7 @@ public final class SettingsActivity extends Activity {
         final Context appCtx = getApplicationContext();
         updateExecutor.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, activeInstallApk));
         applyMode();
+        refreshWebReaderCompatHint();
     }
 
     private void addModeOption(LinearLayout card, String title, String description, int color, Runnable action) {
@@ -612,6 +621,19 @@ public final class SettingsActivity extends Activity {
         updatingUi = false;
         readerStatus.setText(state.synced ? "与当前账号同步"
                 : "仅在本次运行中生效。请检查登录状态、网络或服务端版本。");
+    }
+
+    private void refreshWebReaderCompatHint() {
+        if (webReaderCompatHint == null) return;
+        int chromiumMajor = WebViewCompat.detectChromiumMajor(this);
+        String hint = WebViewCompat.formatWebReaderCompatHint(chromiumMajor);
+        if (hint.isEmpty()) {
+            webReaderCompatHint.setText("");
+            webReaderCompatHint.setVisibility(View.GONE);
+        } else {
+            webReaderCompatHint.setText(hint);
+            webReaderCompatHint.setVisibility(View.VISIBLE);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -920,6 +942,7 @@ public final class SettingsActivity extends Activity {
         super.onResume();
         activityResumed = true;
         applyMode();
+        refreshWebReaderCompatHint();
         refreshEinkProbeUi();
         if (isLocal()) connectLocal();
         if (preferenceSession != null && !preferenceSession.current()) refreshReaderPreference(true);

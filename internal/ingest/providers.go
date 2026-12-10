@@ -1,0 +1,807 @@
+package ingest
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/localfs"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/webdav"
+)
+
+func (c *Coordinator) collectScopedDirs(
+	ctx context.Context,
+	entry *pendingEntry,
+	isFinalAttempt bool,
+) (dirs []database.ScopedRefreshDir, notReady bool, notReadyReason string, err error) {
+	switch entry.library.EffectiveProvider() {
+	case database.ProviderLocal:
+		dirs, err = c.collectLocalDirs(ctx, entry)
+		return dirs, false, "", err
+	case database.ProviderWebDAV:
+		dirs, err = c.collectWebDAVDirs(ctx, entry)
+		return dirs, false, "", err
+	default:
+		return c.collect115Dirs(ctx, entry, isFinalAttempt)
+	}
+}
+
+func (c *Coordinator) libraryBookCount(ctx context.Context, libraryID string) (int64, error) {
+	var count int64
+	err := c.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, libraryID).Scan(&count)
+	return count, err
+}
+
+func (c *Coordinator) existingSeriesModifiedAt(ctx context.Context, libraryID, cid string) (time.Time, bool) {
+	var raw sql.NullString
+	err := c.store.DB().QueryRowContext(ctx, `
+SELECT file_modified_at FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`,
+		libraryID, cid).Scan(&raw)
+	if err != nil || !raw.Valid {
+		return time.Time{}, false
+	}
+	s := strings.TrimSpace(raw.String)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts.UTC(), true
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (c *Coordinator) existingParentCIDsInLocalScope(ctx context.Context, libraryID, relDir string, recursive bool) ([]string, error) {
+	if !recursive {
+		var exists bool
+		if err := c.store.DB().QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, libraryID, relDir).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, nil
+		}
+		return []string{relDir}, nil
+	}
+
+	var rowsQuery string
+	var args []any
+	if relDir == "." {
+		rowsQuery = `SELECT DISTINCT parent_cid FROM books WHERE library_id=?`
+		args = []any{libraryID}
+	} else {
+		rowsQuery = `SELECT DISTINCT parent_cid FROM books WHERE library_id=? AND (parent_cid=? OR (parent_cid>=? AND parent_cid<?))`
+		args = []any{libraryID, relDir, relDir + "/", relDir + "0"}
+	}
+	rows, err := c.store.DB().QueryContext(ctx, rowsQuery, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	baseDepth := relDirDepth(relDir)
+	var out []string
+	for rows.Next() {
+		var pcid string
+		if err := rows.Scan(&pcid); err != nil {
+			return nil, err
+		}
+		if relDirDepth(pcid)-baseDepth <= MaxRecursiveDepth {
+			out = append(out, pcid)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (c *Coordinator) existing115ParentCIDsForPath(ctx context.Context, lib database.Library, rootName, relPath string, recursive bool) ([]string, error) {
+	fullRel := rootName
+	if relPath != "" && relPath != "." {
+		fullRel = path.Join(rootName, relPath)
+	}
+	var query string
+	var args []any
+	if !recursive {
+		query = `SELECT DISTINCT cid FROM series WHERE library_id=? AND relative_path=? AND one_shot=0
+UNION
+SELECT DISTINCT b.parent_cid FROM series s JOIN books b ON b.series_id=s.id
+WHERE s.library_id=? AND s.one_shot=1 AND s.relative_path>=? AND s.relative_path<?`
+		args = []any{lib.ID, fullRel, lib.ID, fullRel + "/", fullRel + "0"}
+	} else {
+		query = `SELECT DISTINCT b.parent_cid FROM series s JOIN books b ON b.series_id=s.id
+WHERE s.library_id=? AND (s.relative_path=? OR (s.relative_path>=? AND s.relative_path<?))`
+		args = []any{lib.ID, fullRel, fullRel + "/", fullRel + "0"}
+	}
+	rows, err := c.store.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pcid string
+		if err := rows.Scan(&pcid); err != nil {
+			return nil, err
+		}
+		if pcid != "" {
+			out = append(out, pcid)
+		}
+	}
+	return out, rows.Err()
+}
+
+func relDirDepth(relDir string) int {
+	relDir = strings.Trim(strings.ReplaceAll(strings.TrimSpace(relDir), "\\", "/"), "/")
+	if relDir == "" || relDir == "." {
+		return 0
+	}
+	return strings.Count(relDir, "/") + 1
+}
+
+func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, error) {
+	lib := entry.library
+	rootClean, err := localfs.CleanRoot(lib.RootPath)
+	if err != nil {
+		return nil, fmt.Errorf("local library root: %w", err)
+	}
+	rootResolved, rErr := filepath.EvalSymlinks(rootClean)
+	if rErr != nil || rootResolved == "" {
+		rootResolved = rootClean
+	}
+	rootName := path.Base(strings.ReplaceAll(rootClean, "\\", "/"))
+	if localfs.IsDocumentRoot(rootClean) || rootName == "" || rootName == "/" || rootName == "." {
+		rootName = lib.Name
+	}
+
+	relDir := entry.target.relPath
+	if relDir == "" {
+		relDir = "."
+	}
+
+	// If caller notified a comic file path (existing file or missing comic file), target its parent dir.
+	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
+		fullTarget, err := localfs.ResolveSafePath(rootClean, relDir)
+		if err != nil {
+			return nil, ErrPathOutsideLibrary
+		}
+		info, statErr := os.Stat(fullTarget)
+		if statErr == nil && !info.IsDir() {
+			relDir = path.Dir(relDir)
+		} else if errors.Is(statErr, fs.ErrNotExist) && isComic(path.Base(relDir)) {
+			parentRel := path.Dir(relDir)
+			parentFull, pErr := localfs.ResolveSafePath(rootClean, parentRel)
+			if pErr == nil {
+				if pInfo, pStatErr := os.Stat(parentFull); pStatErr == nil && pInfo.IsDir() {
+					relDir = parentRel
+				}
+			}
+		}
+	}
+
+	probeLocalRootNonEmpty := func() error {
+		rootEntries, err := localfs.ListDirectory(rootClean, ".")
+		if err != nil {
+			return fmt.Errorf("probe local library root: %w", err)
+		}
+		if len(rootEntries) == 0 {
+			existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+			if err != nil {
+				return err
+			}
+			if existingBooks > 0 {
+				return fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
+			}
+		}
+		return nil
+	}
+
+	entries, err := localfs.ListDirectory(rootClean, relDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive)
+			if qErr != nil {
+				return nil, qErr
+			}
+			if len(existingParents) == 0 {
+				return nil, nil
+			}
+			// Mountpoint protection: MUST verify library root is reachable and non-empty before clearing!
+			if err := probeLocalRootNonEmpty(); err != nil {
+				return nil, err
+			}
+			dirs := make([]database.ScopedRefreshDir, 0, len(existingParents))
+			for _, pcid := range existingParents {
+				dirs = append(dirs, makeEmptyLocalScopedDir(rootName, pcid))
+			}
+			return dirs, nil
+		}
+		return nil, fmt.Errorf("list local %s: %w", relDir, err)
+	}
+	if relDir == "." && len(entries) == 0 {
+		existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+		if err != nil {
+			return nil, err
+		}
+		if existingBooks > 0 {
+			return nil, fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
+		}
+	}
+
+	type queueItem struct {
+		relDir  string
+		depth   int
+		realKey string
+		modTime time.Time
+		entries []localfs.Entry
+	}
+	visitedReal := map[string]bool{
+		rootClean:    true,
+		rootResolved: true,
+	}
+	startReal := rootResolved
+	startMod := c.nowFn()
+	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
+		if fullPath, pErr := localfs.ResolveSafePath(rootClean, relDir); pErr == nil {
+			if info, sErr := os.Stat(fullPath); sErr == nil {
+				startMod = info.ModTime().UTC()
+			}
+			if resolved, eErr := filepath.EvalSymlinks(fullPath); eErr == nil && resolved != "" {
+				startReal = resolved
+			} else {
+				startReal = fullPath
+			}
+			visitedReal[startReal] = true
+		}
+	}
+
+	queue := []queueItem{{
+		relDir:  relDir,
+		depth:   0,
+		realKey: startReal,
+		modTime: startMod,
+		entries: entries,
+	}}
+	visitedRel := make(map[string]struct{})
+	var out []database.ScopedRefreshDir
+	truncated := false
+
+	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		curEntries := cur.entries
+		if curEntries == nil {
+			var lErr error
+			curEntries, lErr = localfs.ListDirectory(rootClean, cur.relDir)
+			if lErr != nil {
+				if errors.Is(lErr, fs.ErrNotExist) {
+					continue
+				}
+				return nil, fmt.Errorf("list local %s: %w", cur.relDir, lErr)
+			}
+		}
+
+		visitedRel[cur.relDir] = struct{}{}
+		var comics []database.ScopedRefreshFile
+		for _, e := range curEntries {
+			if e.IsDir {
+				if entry.recursive && cur.depth < MaxRecursiveDepth {
+					rk := e.RealDirKey
+					if rk == "" && cur.realKey != "" {
+						rk = filepath.Join(cur.realKey, e.Name)
+					}
+					if rk != "" && visitedReal[rk] {
+						continue
+					}
+					if len(out)+1+len(queue) >= MaxRecursiveDirs {
+						truncated = true
+						continue
+					}
+					if rk != "" {
+						visitedReal[rk] = true
+					}
+					queue = append(queue, queueItem{
+						relDir:  e.RelPath,
+						depth:   cur.depth + 1,
+						realKey: rk,
+						modTime: e.ModifiedAt,
+					})
+				}
+				continue
+			}
+			if isComic(e.Name) {
+				comics = append(comics, database.ScopedRefreshFile{
+					FileID:         e.RelPath,
+					Name:           e.Name,
+					Size:           e.Size,
+					FileCreatedAt:  e.ModifiedAt,
+					FileModifiedAt: e.ModifiedAt,
+				})
+			}
+		}
+
+		dirName := rootName
+		fullRel := rootName
+		if cur.relDir != "." {
+			dirName = path.Base(cur.relDir)
+			fullRel = path.Join(rootName, cur.relDir)
+		}
+		out = append(out, database.ScopedRefreshDir{
+			ParentCID:    cur.relDir,
+			DirName:      dirName,
+			RelativePath: fullRel,
+			ModifiedAt:   cur.modTime,
+			Files:        comics,
+		})
+	}
+	if len(queue) > 0 {
+		truncated = true
+	}
+
+	// On recursive refresh, only remove previously indexed child directories when traversal
+	// completed without hitting MaxRecursiveDirs; otherwise unvisited live directories could be wiped.
+	if entry.recursive && !truncated {
+		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true)
+		if qErr == nil {
+			for _, pcid := range existingParents {
+				if _, seen := visitedRel[pcid]; !seen {
+					out = append(out, makeEmptyLocalScopedDir(rootName, pcid))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func makeEmptyLocalScopedDir(rootName, relDir string) database.ScopedRefreshDir {
+	dirName := rootName
+	fullRel := rootName
+	if relDir != "." {
+		dirName = path.Base(relDir)
+		fullRel = path.Join(rootName, relDir)
+	}
+	return database.ScopedRefreshDir{
+		ParentCID:    relDir,
+		DirName:      dirName,
+		RelativePath: fullRel,
+		Files:        nil,
+	}
+}
+
+func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, error) {
+	if c.webdav == nil {
+		return nil, errors.New("WebDAV manager is not configured")
+	}
+	lib := entry.library
+	account, err := c.store.WebDAVAccountSecret(ctx, lib.WebDAVAccountID)
+	if err != nil {
+		return nil, fmt.Errorf("load WebDAV account: %w", err)
+	}
+	rootRemote := webdav.CleanRemotePath(lib.RootPath)
+	rootName := path.Base(rootRemote)
+	if rootName == "" || rootName == "/" || rootName == "." {
+		rootName = lib.Name
+	}
+
+	relDir := entry.target.relPath
+	if relDir == "" {
+		relDir = "."
+	}
+	if relDir != "." && isComic(path.Base(relDir)) {
+		relDir = path.Dir(relDir)
+	}
+
+	probeWebDAVRootNonEmpty := func() error {
+		rootEntries, err := c.webdav.ListDirectory(ctx, account, rootRemote, rootRemote)
+		if err != nil {
+			return fmt.Errorf("probe WebDAV library root: %w", err)
+		}
+		if len(rootEntries) == 0 {
+			existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+			if err != nil {
+				return err
+			}
+			if existingBooks > 0 {
+				return fmt.Errorf("%w (WebDAV library has %d books)", ErrEmptyMountpoint, existingBooks)
+			}
+		}
+		return nil
+	}
+
+	targetRemote := webdav.JoinRemotePath(rootRemote, relDir)
+	entries, err := c.webdav.ListDirectory(ctx, account, targetRemote, rootRemote)
+	if err != nil {
+		if errors.Is(err, webdav.ErrNotFound) {
+			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive)
+			if qErr != nil {
+				return nil, qErr
+			}
+			if len(existingParents) == 0 {
+				return nil, nil
+			}
+			if err := probeWebDAVRootNonEmpty(); err != nil {
+				return nil, err
+			}
+			dirs := make([]database.ScopedRefreshDir, 0, len(existingParents))
+			for _, pcid := range existingParents {
+				dirs = append(dirs, makeEmptyLocalScopedDir(rootName, pcid))
+			}
+			return dirs, nil
+		}
+		return nil, fmt.Errorf("list WebDAV %s: %w", relDir, err)
+	}
+	if relDir == "." && len(entries) == 0 {
+		existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+		if err != nil {
+			return nil, err
+		}
+		if existingBooks > 0 {
+			return nil, fmt.Errorf("%w (WebDAV library has %d books)", ErrEmptyMountpoint, existingBooks)
+		}
+	}
+
+	type queueItem struct {
+		relDir  string
+		depth   int
+		modTime time.Time
+		entries []webdav.Entry
+	}
+	queue := []queueItem{{
+		relDir:  relDir,
+		depth:   0,
+		entries: entries,
+	}}
+	visitedRel := make(map[string]struct{})
+	var out []database.ScopedRefreshDir
+	truncated := false
+
+	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		curEntries := cur.entries
+		if curEntries == nil {
+			var lErr error
+			curEntries, lErr = c.webdav.ListDirectory(ctx, account, webdav.JoinRemotePath(rootRemote, cur.relDir), rootRemote)
+			if lErr != nil {
+				if errors.Is(lErr, webdav.ErrNotFound) {
+					continue
+				}
+				return nil, fmt.Errorf("list WebDAV %s: %w", cur.relDir, lErr)
+			}
+		}
+
+		visitedRel[cur.relDir] = struct{}{}
+		var comics []database.ScopedRefreshFile
+		for _, e := range curEntries {
+			if e.IsDir {
+				if entry.recursive && cur.depth < MaxRecursiveDepth {
+					if len(out)+1+len(queue) >= MaxRecursiveDirs {
+						truncated = true
+						continue
+					}
+					queue = append(queue, queueItem{
+						relDir:  e.RelPath,
+						depth:   cur.depth + 1,
+						modTime: e.ModifiedAt,
+					})
+				}
+				continue
+			}
+			if isComic(e.Name) {
+				comics = append(comics, database.ScopedRefreshFile{
+					FileID:         e.RelPath,
+					Name:           e.Name,
+					Size:           e.Size,
+					SHA1:           e.ETag,
+					FileCreatedAt:  e.ModifiedAt,
+					FileModifiedAt: e.ModifiedAt,
+				})
+			}
+		}
+
+		dirName := rootName
+		fullRel := rootName
+		if cur.relDir != "." {
+			dirName = path.Base(cur.relDir)
+			fullRel = path.Join(rootName, cur.relDir)
+		}
+		dirMod := cur.modTime
+		if dirMod.IsZero() {
+			if existingMod, ok := c.existingSeriesModifiedAt(ctx, lib.ID, cur.relDir); ok {
+				dirMod = existingMod
+			} else {
+				dirMod = c.nowFn()
+			}
+		}
+		out = append(out, database.ScopedRefreshDir{
+			ParentCID:    cur.relDir,
+			DirName:      dirName,
+			RelativePath: fullRel,
+			ModifiedAt:   dirMod,
+			Files:        comics,
+		})
+	}
+	if len(queue) > 0 {
+		truncated = true
+	}
+
+	if entry.recursive && !truncated {
+		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true)
+		if qErr == nil {
+			for _, pcid := range existingParents {
+				if _, seen := visitedRel[pcid]; !seen {
+					out = append(out, makeEmptyLocalScopedDir(rootName, pcid))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *Coordinator) collect115Dirs(
+	ctx context.Context,
+	entry *pendingEntry,
+	isFinalAttempt bool,
+) ([]database.ScopedRefreshDir, bool, string, error) {
+	if c.one115 == nil {
+		return nil, false, "", errors.New("115 client is not configured")
+	}
+	lib := entry.library
+
+	probe115RootNonEmpty := func() error {
+		rootFiles, err := c.one115.ListDirectory(ctx, lib.RootCID)
+		if err != nil {
+			return fmt.Errorf("probe 115 library root: %w", err)
+		}
+		if len(rootFiles) == 0 {
+			existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+			if err != nil {
+				return err
+			}
+			if existingBooks > 0 {
+				return fmt.Errorf("%w (115 library has %d books)", ErrEmptyMountpoint, existingBooks)
+			}
+		}
+		return nil
+	}
+
+	handleMissing115 := func() ([]database.ScopedRefreshDir, bool, string, error) {
+		// On explicit delete, immediately check DB + probe root and wipe cleanly.
+		// On refresh, retry with backoff for CD2->115 eventual consistency first.
+		if entry.action != ActionDelete && !isFinalAttempt {
+			return nil, true, "115 target folder not yet visible; retrying", nil
+		}
+		var parentCIDs []string
+		if entry.target.isCID {
+			var exists bool
+			if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
+				return nil, false, "", err
+			}
+			if exists {
+				parentCIDs = []string{entry.target.cid}
+			}
+		} else if rootInfo, rErr := c.cached115RootPath(ctx, lib, false); rErr == nil {
+			rootName := rootInfo.rootName
+			if lib.RootCID == "0" || strings.TrimSpace(rootName) == "" {
+				rootName = lib.Name
+			}
+			var qErr error
+			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive)
+			if qErr != nil {
+				return nil, false, "", qErr
+			}
+		}
+
+		if len(parentCIDs) == 0 {
+			if entry.action == ActionDelete {
+				return nil, false, "", nil
+			}
+			return nil, true, "115 target folder not found after retries", nil
+		}
+		if entry.action != ActionDelete && len(entry.expectFiles) > 0 {
+			return nil, true, "115 target folder not found for expected files", nil
+		}
+		if err := probe115RootNonEmpty(); err != nil {
+			return nil, false, "", err
+		}
+		dirs := make([]database.ScopedRefreshDir, 0, len(parentCIDs))
+		for _, pcid := range parentCIDs {
+			dirs = append(dirs, database.ScopedRefreshDir{ParentCID: pcid, Files: nil})
+		}
+		return dirs, false, "", nil
+	}
+
+	var detail oneonefive.FolderDetail
+	var err error
+	if entry.target.isCID {
+		detail, err = c.one115.FolderInfoWithPaths(ctx, entry.target.cid)
+	} else {
+		detail, err = c.one115.FolderInfoByPath(ctx, entry.target.abs115Path)
+		if err != nil && oneonefive.IsNotFoundError(err) && isComic(path.Base(entry.target.abs115Path)) {
+			// Caller notified a specific comic file path; try its parent folder.
+			parentAbs := oneonefive.NormalizeAbsPath(path.Dir(entry.target.abs115Path))
+			if pDetail, pErr := c.one115.FolderInfoByPath(ctx, parentAbs); pErr == nil {
+				detail, err = pDetail, nil
+			}
+		}
+	}
+	if err != nil {
+		if oneonefive.IsNotFoundError(err) {
+			return handleMissing115()
+		}
+		return nil, false, "", err
+	}
+
+	// If target resolved to a file rather than a directory, switch to its parent folder.
+	if !detail.IsDir {
+		detail, err = c.one115.FolderInfoWithPaths(ctx, detail.ParentID())
+		if err != nil {
+			if oneonefive.IsNotFoundError(err) {
+				return handleMissing115()
+			}
+			return nil, false, "", err
+		}
+	}
+
+	// Authoritative containment check using full path chain (including self).
+	startRelPath, within := detail.RelativePathInLibrary(lib.RootCID, lib.Name)
+	if !within {
+		return nil, false, "", ErrPathOutsideLibrary
+	}
+	startDirName := detail.Name
+	if detail.ID == lib.RootCID || strings.TrimSpace(startDirName) == "" {
+		startDirName = path.Base(startRelPath)
+	}
+
+	type queueItem struct {
+		cid     string
+		name    string
+		relPath string
+		modTime time.Time
+		depth   int
+	}
+	visitedCID := map[string]bool{detail.ID: true}
+	queue := []queueItem{{
+		cid:     detail.ID,
+		name:    startDirName,
+		relPath: startRelPath,
+		modTime: detail.ModifiedAt,
+		depth:   0,
+	}}
+
+	var (
+		out             []database.ScopedRefreshDir
+		notReady        bool
+		notReadyReasons []string
+		completeNames   = make(map[string]struct{})
+	)
+
+	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
+		if err := ctx.Err(); err != nil {
+			return nil, false, "", err
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		files, lErr := c.one115.ListDirectory(ctx, cur.cid)
+		if lErr != nil {
+			if oneonefive.IsNotFoundError(lErr) && cur.depth > 0 {
+				continue
+			}
+			return nil, false, "", fmt.Errorf("list 115 %s: %w", cur.relPath, lErr)
+		}
+		if cur.cid == lib.RootCID && len(files) == 0 {
+			existingBooks, err := c.libraryBookCount(ctx, lib.ID)
+			if err != nil {
+				return nil, false, "", err
+			}
+			if existingBooks > 0 {
+				return nil, false, "", fmt.Errorf("%w (115 library has %d books)", ErrEmptyMountpoint, existingBooks)
+			}
+		}
+
+		var comics []database.ScopedRefreshFile
+		for _, f := range files {
+			if f.IsDir {
+				if entry.recursive && cur.depth < MaxRecursiveDepth && len(out)+len(queue) < MaxRecursiveDirs {
+					childCID := strings.TrimSpace(f.ID)
+					if childCID == "" || visitedCID[childCID] {
+						continue
+					}
+					visitedCID[childCID] = true
+					queue = append(queue, queueItem{
+						cid:     childCID,
+						name:    f.Name,
+						relPath: path.Join(cur.relPath, f.Name),
+						modTime: f.ModifiedAt,
+						depth:   cur.depth + 1,
+					})
+				}
+				continue
+			}
+			if !isComic(f.Name) {
+				continue
+			}
+			// Align with scanner/manager.go: only skip Incomplete (fta != "1") files.
+			// Never skip Size == 0 files that are complete, so existing 0-byte books are not deleted.
+			if f.Incomplete {
+				notReady = true
+				notReadyReasons = appendUniqueString(notReadyReasons, "incomplete 115 file(s) pending")
+				continue
+			}
+			completeNames[strings.ToLower(f.Name)] = struct{}{}
+			comics = append(comics, database.ScopedRefreshFile{
+				FileID:         f.ID,
+				Name:           f.Name,
+				Size:           f.Size,
+				PickCode:       f.PickCode,
+				SHA1:           f.SHA1,
+				FileCreatedAt:  f.CreatedAt,
+				FileModifiedAt: f.ModifiedAt,
+			})
+		}
+
+		out = append(out, database.ScopedRefreshDir{
+			ParentCID:    cur.cid,
+			DirName:      cur.name,
+			RelativePath: cur.relPath,
+			ModifiedAt:   cur.modTime,
+			Files:        comics,
+		})
+	}
+
+	// Verify all expected files are present and complete.
+	for expected := range entry.expectFiles {
+		if _, ok := completeNames[strings.ToLower(expected)]; !ok {
+			notReady = true
+			notReadyReasons = appendUniqueString(notReadyReasons, "expected file(s) not yet ready on 115")
+			break
+		}
+	}
+
+	return out, notReady, strings.Join(notReadyReasons, "; "), nil
+}
+
+// isComic mirrors scanner.isComic to ensure identical archive file selection.
+func isComic(name string) bool {
+	name = strings.ToLower(name)
+	if strings.HasSuffix(name, ".cbz") || strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".pdf") || strings.HasSuffix(name, ".epub") {
+		return true
+	}
+	if !strings.HasSuffix(name, ".cbr") && !strings.HasSuffix(name, ".rar") {
+		return false
+	}
+	return !isSecondaryRARVolume(name)
+}
+
+func isSecondaryRARVolume(name string) bool {
+	extension := path.Ext(name)
+	stem := strings.TrimSuffix(name, extension)
+	index := strings.LastIndex(stem, ".part")
+	if index < 0 {
+		return false
+	}
+	number := strings.TrimPrefix(stem[index:], ".part")
+	if number == "" {
+		return false
+	}
+	volume, err := strconv.Atoi(number)
+	return err == nil && volume > 1
+}

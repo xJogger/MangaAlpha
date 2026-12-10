@@ -577,14 +577,15 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 	}
 	probe := coverWarmProbeFromContext(ctx)
 	s.bgmSlots.enter(flightKey, probe)
-	left := false
+	var leaveOnce sync.Once
 	leave := func() {
-		if !left {
-			left = true
+		leaveOnce.Do(func() {
 			s.bgmSlots.leave(flightKey)
-		}
+		})
 	}
 	defer leave()
+	unregisterAbort := probe.setOnAbort(leave)
+	defer unregisterAbort()
 
 	result := s.bgmFlight.DoChan(flightKey, func() (any, error) {
 		s.bgmMu.RLock()

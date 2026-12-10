@@ -102,3 +102,102 @@ func TestOneOneFiveTransportPoolDefaults(t *testing.T) {
 			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout)
 	}
 }
+
+func TestFolderDetailFromRespAppendsSelfAndValidatesLibraryRoot(t *testing.T) {
+	// 115 GetFolderInfoResp.Paths only contains parent ancestors (not self).
+	rootResp := &sdk.GetFolderInfoResp{
+		FileID:       "100",
+		FileName:     "MangaRoot",
+		FileCategory: "0",
+		UTime:        "1700000000",
+		Paths: []struct {
+			FileID   string `json:"file_id"`
+			FileName string `json:"file_name"`
+		}{
+			{FileID: "0", FileName: "根目录"},
+		},
+	}
+	rootDetail := FolderDetailFromResp(rootResp)
+	if !rootDetail.IsDir || rootDetail.ID != "100" || len(rootDetail.Paths) != 2 || rootDetail.Paths[1].ID != "100" {
+		t.Fatalf("rootDetail did not append self: %+v", rootDetail)
+	}
+	if got := rootDetail.FullAbsPath(); got != "/MangaRoot" {
+		t.Fatalf("FullAbsPath = %q, want /MangaRoot", got)
+	}
+	// Refreshing library root directly must succeed (within=true) and match scan115 rootName!
+	rel, ok := rootDetail.RelativePathInLibrary("100", "My Lib")
+	if !ok || rel != "MangaRoot" {
+		t.Fatalf("direct root refresh: rel=%q ok=%v, want MangaRoot/true", rel, ok)
+	}
+
+	childResp := &sdk.GetFolderInfoResp{
+		FileID:       "300",
+		FileName:     "SeriesA",
+		FileCategory: "0",
+		Paths: []struct {
+			FileID   string `json:"file_id"`
+			FileName string `json:"file_name"`
+		}{
+			{FileID: "0", FileName: "根目录"},
+			{FileID: "100", FileName: "MangaRoot"},
+			{FileID: "200", FileName: "AuthorX"},
+		},
+	}
+	childDetail := FolderDetailFromResp(childResp)
+	if got := childDetail.FullAbsPath(); got != "/MangaRoot/AuthorX/SeriesA" {
+		t.Fatalf("child FullAbsPath = %q", got)
+	}
+	if pid := childDetail.ParentID(); pid != "200" {
+		t.Fatalf("child ParentID = %q, want 200", pid)
+	}
+	// Relative path under rootCID="100" starts with root folder name "MangaRoot" (matching scanner.scan115).
+	rel, ok = childDetail.RelativePathInLibrary("100", "My Lib")
+	if !ok || rel != "MangaRoot/AuthorX/SeriesA" {
+		t.Fatalf("child under root 100: rel=%q ok=%v", rel, ok)
+	}
+	// Under rootCID="0", first segment MUST be library.Name (matching scanner.scan115).
+	rel, ok = childDetail.RelativePathInLibrary("0", "My Lib")
+	if !ok || rel != "My Lib/MangaRoot/AuthorX/SeriesA" {
+		t.Fatalf("child under root 0: rel=%q ok=%v", rel, ok)
+	}
+	// Unrelated library root must be rejected (within=false).
+	if rel, ok := childDetail.RelativePathInLibrary("999", "Other Lib"); ok || rel != "" {
+		t.Fatalf("unrelated root should be rejected: rel=%q ok=%v", rel, ok)
+	}
+
+	// Deduplication when Paths already contains self.
+	dupResp := &sdk.GetFolderInfoResp{
+		FileID:       "100",
+		FileName:     "MangaRoot",
+		FileCategory: "0",
+		Paths: []struct {
+			FileID   string `json:"file_id"`
+			FileName string `json:"file_name"`
+		}{
+			{FileID: "0", FileName: "根目录"},
+			{FileID: "100", FileName: "MangaRoot"},
+		},
+	}
+	dupDetail := FolderDetailFromResp(dupResp)
+	if len(dupDetail.Paths) != 2 {
+		t.Fatalf("duplicate self was not deduplicated: %+v", dupDetail.Paths)
+	}
+}
+
+func TestFolderInfoRootShortcutsAndNotFound(t *testing.T) {
+	c := &Client{}
+	d1, err := c.FolderInfoWithPaths(context.Background(), "0")
+	if err != nil || d1.ID != "0" || !d1.IsDir || d1.FullAbsPath() != "/" {
+		t.Fatalf("FolderInfoWithPaths(0) = %+v err=%v", d1, err)
+	}
+	d2, err := c.FolderInfoByPath(context.Background(), "/")
+	if err != nil || d2.ID != "0" || !d2.IsDir || d2.FullAbsPath() != "/" {
+		t.Fatalf("FolderInfoByPath(/) = %+v err=%v", d2, err)
+	}
+	if !IsNotFoundError(ErrNotFound) || !IsNotFoundError(&sdk.Error{Code: 990002, Message: "文件不存在"}) {
+		t.Fatal("expected IsNotFoundError to match ErrNotFound and 115 missing codes")
+	}
+	if IsNotFoundError(context.Canceled) {
+		t.Fatal("context.Canceled must not be classified as not found")
+	}
+}

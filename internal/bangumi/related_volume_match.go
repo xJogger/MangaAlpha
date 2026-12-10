@@ -1,6 +1,7 @@
 package bangumi
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -38,16 +39,96 @@ func isExplicitVolumeZero(stem string) bool {
 // MatchBooksToSeriesRelations gives real offprints the existing volume matcher,
 // then considers precisely identified zero volumes and supplemental relations.
 func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeMatchBook, relations SeriesBookRelations) []VolumeMatchResult {
-	extras := relations.Related
-	if len(extras) == 0 {
-		if len(relations.Tankobons) == 0 && len(books) == 1 && isExplicitVolumeZero(normalizeVolumeText(stripArchiveExt(books[0].Name))) {
-			return nil
-		}
-		return MatchBooksToTankobons(parentID, isOneShot, books, relations.Tankobons)
+	return MatchBooksToSeriesRelationsWithContext(parentID, isOneShot, "", "", books, relations)
+}
+
+// MatchBooksToSeriesRelationsWithContext is MatchBooksToSeriesRelations augmented with
+// local series naming/path context for high-spec edition grouping, conditional 1010
+// version penetration, and the 2A tiered anti-misbinding guardrail.
+func MatchBooksToSeriesRelationsWithContext(
+	parentID int64,
+	isOneShot bool,
+	seriesName string,
+	seriesRelPath string,
+	books []VolumeMatchBook,
+	relations SeriesBookRelations,
+) []VolumeMatchResult {
+	if len(books) == 0 {
+		return nil
 	}
+	parentFamilies := extractHighSpecEditionFamilies(relations.Parent.NameCN + " " + relations.Parent.Name)
+	localFamilies := detectLocalEditionFamilies(seriesName, seriesRelPath, books)
+	ordinaryTankobons, editionTankobons := partitionTankobonsByEdition(relations.Tankobons, parentFamilies)
+
+	extras := relations.Related
 	var results []VolumeMatchResult
-	if len(relations.Tankobons) > 0 {
-		results = MatchBooksToTankobons(parentID, isOneShot, books, relations.Tankobons)
+	skippedOrdinaryBy2A := false
+
+	switch {
+	case len(localFamilies) == 0:
+		// Ordinary local series (no high-spec edition hint): strictly match ordinary 1003 group;
+		// never touch other edition subgroups under 1003 or relation_type=1010.
+		if len(ordinaryTankobons) > 0 {
+			results = matchBooksToTankobonGroup(parentID, isOneShot, books, ordinaryTankobons, false)
+		} else if len(extras) == 0 {
+			if len(relations.Tankobons) == 0 && len(books) == 1 && isExplicitVolumeZero(normalizeVolumeText(stripArchiveExt(books[0].Name))) {
+				return nil
+			}
+			if len(relations.Tankobons) == 0 {
+				return matchBooksToTankobonGroup(parentID, isOneShot, books, nil, false)
+			}
+		}
+
+	case sharesEditionFamily(localFamilies, parentFamilies):
+		// Form A: Bound Bangumi parent subject itself already matches the local high-spec edition.
+		// Pre-condition #2 exempt from 2A guardrail (even on incomplete shelves).
+		if len(ordinaryTankobons) > 0 {
+			results = matchBooksToTankobonGroup(parentID, isOneShot, books, ordinaryTankobons, false)
+		} else if len(extras) == 0 && len(relations.Tankobons) == 0 {
+			if len(books) == 1 && isExplicitVolumeZero(normalizeVolumeText(stripArchiveExt(books[0].Name))) {
+				return nil
+			}
+			return matchBooksToTankobonGroup(parentID, isOneShot, books, nil, false)
+		}
+
+	default:
+		// Local series explicitly requests a high-spec edition that differs from the parent subject.
+		// 1) Check same-parent 1003 edition subgroup first (Form B).
+		matchedGroup := false
+		for _, fam := range localFamilies {
+			if group := editionTankobons[fam]; len(group) > 0 {
+				results = matchBooksToTankobonGroup(parentID, isOneShot, books, group, true)
+				matchedGroup = true
+				break
+			}
+		}
+		// 2) Conditionally penetrate relation_type=1010 ("不同版本") matching the edition family.
+		if !matchedGroup {
+			if verResults, found := matchVersionRelation(localFamilies, books, relations, isOneShot); found {
+				results = verResults
+				matchedGroup = true
+			}
+		}
+		// 3) Upstream has NO matching high-spec edition volumes; apply 2A tiered guardrail before
+		//    falling back to ordinary 1003 tankobons.
+		if !matchedGroup {
+			if len(ordinaryTankobons) > 0 {
+				if shouldSkipOrdinaryVolumesForEdition(localFamilies, seriesName, seriesRelPath, books, ordinaryTankobons) {
+					skippedOrdinaryBy2A = true
+				} else {
+					results = matchBooksToTankobonGroup(parentID, isOneShot, books, ordinaryTankobons, false)
+				}
+			} else if len(extras) == 0 && len(relations.Tankobons) == 0 {
+				if len(books) == 1 && isExplicitVolumeZero(normalizeVolumeText(stripArchiveExt(books[0].Name))) {
+					return nil
+				}
+				return matchBooksToTankobonGroup(parentID, isOneShot, books, nil, false)
+			}
+		}
+	}
+
+	if len(extras) == 0 {
+		return results
 	}
 	matched := make(map[string]bool, len(results))
 	for _, result := range results {
@@ -57,7 +138,7 @@ func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeM
 		NormalizeMatchKey(relations.Parent.Name),
 		NormalizeMatchKey(relations.Parent.NameCN),
 	}
-	boundSingleVolume := len(books) == 1 && len(relations.Tankobons) == 0 &&
+	boundSingleVolume := !skippedOrdinaryBy2A && len(books) == 1 && len(relations.Tankobons) == 0 &&
 		relations.Parent.SubjectID > 0 && !relations.Parent.IsSeries
 	type fallbackClaim struct {
 		stem      string
@@ -113,10 +194,10 @@ func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeM
 				fallbackIndexes = append(fallbackIndexes, len(results))
 			}
 			results = append(results, toVolumeMatchResult(book.BookID, item, "related_title"))
-		} else if boundSingleVolume || (len(books) == 1 && len(relations.Tankobons) == 0 && len(hints) == 0 && !relatedOtherMarkers.MatchString(stem) &&
+		} else if !skippedOrdinaryBy2A && (boundSingleVolume || (len(books) == 1 && len(relations.Tankobons) == 0 && len(hints) == 0 && !relatedOtherMarkers.MatchString(stem) &&
 			(!hasVol || (vol == 1 && isOneShot)) &&
-			(relations.Parent.SubjectID == 0 || len(keys) == 0)) {
-			results = append(results, MatchBooksToTankobons(parentID, isOneShot, books, nil)...)
+			(relations.Parent.SubjectID == 0 || len(keys) == 0))) {
+			results = append(results, matchBooksToTankobonGroup(parentID, isOneShot, books, nil, false)...)
 		}
 	}
 	if len(fallbackIndexes) == 0 {
@@ -134,6 +215,246 @@ func MatchBooksToSeriesRelations(parentID int64, isOneShot bool, books []VolumeM
 		kept = append(kept, result)
 	}
 	return kept
+}
+
+func partitionTankobonsByEdition(tankobons []TankobonSubject, parentFamilies []string) (ordinary []TankobonSubject, byEdition map[string][]TankobonSubject) {
+	for _, t := range tankobons {
+		fams := extractHighSpecEditionFamilies(t.NameCN + " " + t.Name)
+		if len(fams) == 0 || (len(parentFamilies) > 0 && sharesEditionFamily(fams, parentFamilies)) {
+			ordinary = append(ordinary, t)
+			continue
+		}
+		if byEdition == nil {
+			byEdition = make(map[string][]TankobonSubject)
+		}
+		for _, fam := range fams {
+			byEdition[fam] = append(byEdition[fam], t)
+		}
+	}
+	return ordinary, byEdition
+}
+
+func detectLocalEditionFamilies(seriesName, seriesRelPath string, books []VolumeMatchBook) []string {
+	var out []string
+	if strings.TrimSpace(seriesName) != "" || strings.TrimSpace(seriesRelPath) != "" {
+		parsed := ParseSeriesWithPath(seriesName, seriesRelPath)
+		for _, fam := range extractEditionFamiliesFromHints(parsed.EditionHints) {
+			out = appendUniqueText(out, fam)
+		}
+		for _, fam := range extractHighSpecEditionFamilies(seriesName) {
+			out = appendUniqueText(out, fam)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return inferBooksEditionFamilies(books)
+}
+
+func inferBooksEditionFamilies(books []VolumeMatchBook) []string {
+	if len(books) == 0 {
+		return nil
+	}
+	counts := make(map[string]int)
+	var order []string
+	nonChapter := 0
+	for _, b := range books {
+		if isSingleChapterFilename(b.Name) {
+			continue
+		}
+		nonChapter++
+		fams := extractHighSpecEditionFamilies(stripArchiveExt(b.Name))
+		for _, fam := range fams {
+			if counts[fam] == 0 {
+				order = append(order, fam)
+			}
+			counts[fam]++
+		}
+	}
+	if nonChapter == 0 {
+		return nil
+	}
+	var out []string
+	for _, fam := range order {
+		if counts[fam]*2 >= nonChapter {
+			out = append(out, fam)
+		}
+	}
+	return out
+}
+
+func matchVersionRelation(localFamilies []string, books []VolumeMatchBook, relations SeriesBookRelations, isOneShot bool) ([]VolumeMatchResult, bool) {
+	if len(localFamilies) == 0 {
+		return nil, false
+	}
+	seen := make(map[int64]bool)
+	var seriesMatches []TankobonSubject
+	var singleMatches []TankobonSubject
+	collect := func(items []TankobonSubject) {
+		for _, item := range items {
+			if item.RelationType != relationTypeVersion || item.SubjectID <= 0 || seen[item.SubjectID] {
+				continue
+			}
+			seen[item.SubjectID] = true
+			candFamilies := extractHighSpecEditionFamilies(item.NameCN + " " + item.Name)
+			if !sharesEditionFamily(localFamilies, candFamilies) {
+				continue
+			}
+			if len(item.SubTankobons) > 0 {
+				seriesMatches = append(seriesMatches, item)
+			} else if !item.IsSeries {
+				singleMatches = append(singleMatches, item)
+			}
+		}
+	}
+	collect(relations.Versions)
+	collect(relations.Related)
+
+	if len(seriesMatches) > 0 {
+		chosen := seriesMatches[0]
+		if len(seriesMatches) > 1 {
+			localMax, _, _ := inspectLocalVolumeStats("", "", books, nil)
+			bestDiff := math.MaxInt
+			bestCovers := false
+			for _, cand := range seriesMatches {
+				candMax := maxTankobonVolume(cand.SubTankobons, nil)
+				covers := localMax == 0 || candMax >= localMax
+				diff := candMax - localMax
+				if diff < 0 {
+					diff = -diff
+				}
+				if (covers && !bestCovers) || (covers == bestCovers && diff < bestDiff) {
+					chosen = cand
+					bestCovers = covers
+					bestDiff = diff
+				}
+			}
+		}
+		res := matchBooksToTankobonGroup(chosen.SubjectID, isOneShot, books, chosen.SubTankobons, false)
+		for i := range res {
+			res[i].MatchedBy = "related_version"
+		}
+		return res, true
+	}
+	if len(singleMatches) == 1 && len(books) == 1 && !isSingleChapterFilename(books[0].Name) {
+		return []VolumeMatchResult{toVolumeMatchResult(books[0].BookID, singleMatches[0], "related_version")}, true
+	}
+	return nil, false
+}
+
+func shouldSkipOrdinaryVolumesForEdition(localFamilies []string, seriesName, seriesRelPath string, books []VolumeMatchBook, ordinaryTankobons []TankobonSubject) bool {
+	// Pre-condition #1 & #3: no edition hint or purely 1:1 spec (盒装版/全彩版/电子版/复刻版/特装版/限定版) -> exempt!
+	if len(localFamilies) == 0 || !hasReeditedEditionFamily(localFamilies) {
+		return false
+	}
+	ignoredExtras := detectIgnoredExtraKeywords(books, ordinaryTankobons)
+	maxOrdVol := maxTankobonVolume(ordinaryTankobons, ignoredExtras)
+	if maxOrdVol < 4 {
+		return false
+	}
+	maxLocalVol, hasOmnibusRange, hasCompletionTag := inspectLocalVolumeStats(seriesName, seriesRelPath, books, ignoredExtras)
+	// Condition 1: local carries omnibus/combined volume ranges (e.g. 01-02, 2合1, 3合1).
+	if hasOmnibusRange {
+		return true
+	}
+	// Condition 2: local carries completion/total-volume marker (e.g. 全N卷, 1-N完) and maxLocalVol < maxOrdVol.
+	if hasCompletionTag && maxLocalVol > 0 && maxLocalVol < maxOrdVol {
+		return true
+	}
+	// Condition 3: local re-edited volume count is significantly fewer than ordinary edition (<= 80%).
+	if maxOrdVol >= 5 && maxLocalVol > 0 && maxLocalVol <= (maxOrdVol*80)/100 {
+		return true
+	}
+	return false
+}
+
+func maxTankobonVolume(tankobons []TankobonSubject, ignoredExtras map[string]bool) int {
+	parsed := parseTankobonsForMatchWithIgnored(tankobons, ignoredExtras)
+	maxVol := 0
+	for _, pt := range parsed {
+		if pt.isExtra || !pt.hasVol {
+			continue
+		}
+		if v := int(math.Floor(pt.vol)); v > maxVol {
+			maxVol = v
+		}
+	}
+	return maxVol
+}
+
+func inspectLocalVolumeStats(seriesName, seriesRelPath string, books []VolumeMatchBook, ignoredExtras map[string]bool) (maxLocalVol int, hasOmnibusRange bool, hasCompletionTag bool) {
+	checkSeriesText := func(raw string) {
+		simp := normalizeVolumeText(raw)
+		if simp == "" {
+			return
+		}
+		if omnibusRatioRe.MatchString(simp) {
+			hasOmnibusRange = true
+		}
+		if vmCompletionTagRe.MatchString(simp) {
+			hasCompletionTag = true
+		}
+	}
+	checkSeriesText(seriesName)
+	if rel := strings.Trim(strings.ReplaceAll(seriesRelPath, "\\", "/"), "/"); rel != "" {
+		segments := strings.Split(rel, "/")
+		start := 0
+		if len(segments) >= 2 {
+			start = 1 // Exclude library root folder name.
+		}
+		for _, seg := range segments[start:] {
+			checkSeriesText(seg)
+		}
+	}
+
+	hasMidPart := false
+	parsedBooks := make([]parsedMatchBook, 0, len(books))
+	for _, b := range books {
+		pb := parseBookForMatchWithIgnored(b, ignoredExtras)
+		if pb.blockedChapter {
+			continue
+		}
+		if pb.partKind == "中" {
+			hasMidPart = true
+		}
+		if !pb.isExtra {
+			if omnibusRatioRe.MatchString(pb.stemSimp) {
+				hasOmnibusRange = true
+			}
+			if vmCompletionTagRe.MatchString(pb.stemSimp) {
+				hasCompletionTag = true
+			}
+			cleaned := vmSeriesCompleteBracketRe.ReplaceAllString(pb.stemSimp, " ")
+			cleaned = vmUnbracketedTotalVolRe.ReplaceAllString(cleaned, " ")
+			cleaned = vmDateNoiseRe.ReplaceAllString(cleaned, " ")
+			if hasVolumeRange(cleaned) {
+				hasOmnibusRange = true
+			}
+		}
+		parsedBooks = append(parsedBooks, pb)
+	}
+	lowerPartNum := 2.0
+	if hasMidPart || len(parsedBooks) >= 3 {
+		lowerPartNum = 3.0
+	}
+	for _, pb := range parsedBooks {
+		if pb.isExtra {
+			continue
+		}
+		vol := pb.vol
+		hasVol := pb.hasVol
+		if !hasVol && pb.partKind != "" {
+			if n, ok := partKindToNumber(pb.partKind, lowerPartNum); ok {
+				vol, hasVol = n, true
+			}
+		}
+		if hasVol {
+			if v := int(math.Floor(vol)); v > maxLocalVol {
+				maxLocalVol = v
+			}
+		}
+	}
+	return maxLocalVol, hasOmnibusRange, hasCompletionTag
 }
 
 func matchSupplementalTitle(keys []string, stem string, hints []int, vol float64, hasVol bool, prefixes []string, extras []TankobonSubject, boundSingleVolume bool) (subject TankobonSubject, typeFallback bool) {

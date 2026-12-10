@@ -36,6 +36,9 @@ func (s *Server) agentRoutes(r chi.Router) {
 		ar.Patch("/libraries/{libraryID}", s.agentPatchLibrary)
 		ar.Delete("/libraries/{libraryID}", s.deleteLibrary)
 		ar.Post("/libraries/{libraryID}/scan", s.agentScanLibrary)
+		ar.Post("/libraries/{libraryID}/ingest", s.agentIngestLibrary)
+		ar.Post("/ingest/notify", s.agentIngestNotify)
+		ar.Get("/ingest/{ingestID}", s.agentGetIngestStatus)
 		ar.Post("/scans", s.startScan)
 
 		ar.Get("/series", s.agentListSeries)
@@ -75,6 +78,8 @@ const (
 	agentFeatureURL          = agentIssueURL + "?template=feature_request.yml"
 	agentSecurityURL         = "https://github.com/xJogger/MangaAlpha/security/advisories/new"
 	agentDiagnosticsEndpoint = "/api/agent/v1/diagnostics"
+	agentFeedbackCenterURL   = "https://malpha.cc/feedback"
+	agentInAppFeedbackPath   = "/admin?tab=settings#diagnostics"
 )
 
 func agentFeedback() map[string]any {
@@ -85,6 +90,8 @@ func agentFeedback() map[string]any {
 		"securityUrl":         agentSecurityURL,
 		"draftOnly":           true,
 		"diagnosticsEndpoint": agentDiagnosticsEndpoint,
+		"feedbackCenterUrl":   agentFeedbackCenterURL,
+		"inAppFeedbackPath":   agentInAppFeedbackPath,
 	}
 }
 
@@ -121,6 +128,9 @@ func (s *Server) agentManifest(w http.ResponseWriter, _ *http.Request) {
 			{"method": "PATCH", "path": "/api/agent/v1/libraries/{libraryID}", "summary": "Update library name, hidden/enabled state, or oneShot mode"},
 			{"method": "DELETE", "path": "/api/agent/v1/libraries/{libraryID}", "summary": "Delete a library"},
 			{"method": "POST", "path": "/api/agent/v1/libraries/{libraryID}/scan", "summary": "Queue a directory scan for one library"},
+			{"method": "POST", "path": "/api/agent/v1/libraries/{libraryID}/ingest", "summary": "Queue debounced incremental path refresh for one physical library"},
+			{"method": "POST", "path": "/api/agent/v1/ingest/notify", "summary": "Notify external file/folder arrival or deletion for debounced incremental refresh (auto-matches library by longest root prefix when libraryId omitted)"},
+			{"method": "GET", "path": "/api/agent/v1/ingest/{ingestID}", "summary": "Query status and counters of an external incremental ingest notification"},
 			{"method": "GET", "path": "/api/agent/v1/libraries/{libraryID}/metadata-sources", "summary": "Read effective per-library multi-source metadata fallback chain and readiness"},
 			{"method": "POST", "path": "/api/agent/v1/scans", "summary": "Queue scans for one libraryId or all unhidden libraries"},
 			{"method": "GET", "path": "/api/agent/v1/metadata/sources", "summary": "List configured external metadata sources (sanitized DTO, optional ?kind= filter)"},

@@ -2,8 +2,10 @@ package httpserver
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -21,13 +23,14 @@ const (
 
 // Each committed page retains its change IDs for a retry of the previous cursor.
 type koboSyncPoint struct {
-	Cursor         string                     `json:"cursor"`
-	Previous       string                     `json:"previous,omitempty"`
-	LegacyRemovals []database.KoboEntitlement `json:"legacyRemovals,omitempty"`
-	Page           []database.KoboEntitlement `json:"page,omitempty"`
-	StateOnly      map[string]bool            `json:"stateOnly,omitempty"`
-	More           bool                       `json:"more,omitempty"`
-	SentAt         *time.Time                 `json:"sentAt,omitempty"`
+	Cursor            string                     `json:"cursor"`
+	Previous          string                     `json:"previous,omitempty"`
+	PreviousRawSHA256 string                     `json:"previousRawSha256,omitempty"`
+	LegacyRemovals    []database.KoboEntitlement `json:"legacyRemovals,omitempty"`
+	Page              []database.KoboEntitlement `json:"page,omitempty"`
+	StateOnly         map[string]bool            `json:"stateOnly,omitempty"`
+	More              bool                       `json:"more,omitempty"`
+	SentAt            *time.Time                 `json:"sentAt,omitempty"`
 }
 
 func koboCursor(cursor string) string {
@@ -98,7 +101,13 @@ func (s *Server) recordKoboSyncDegrade(deviceID, reason string) {
 }
 
 func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
-	receivedCursor, isEmptyToken, degradeReason := parseKoboSyncToken(r.Header.Get("x-kobo-synctoken"))
+	rawSyncHeader := strings.TrimSpace(r.Header.Get("x-kobo-synctoken"))
+	var rawHeaderHash string
+	if rawSyncHeader != "" {
+		sum := sha256.Sum256([]byte(rawSyncHeader))
+		rawHeaderHash = hex.EncodeToString(sum[:])
+	}
+	receivedCursor, isEmptyToken, degradeReason := parseKoboSyncToken(rawSyncHeader)
 
 	ctx := r.Context()
 	device := koboDevice(r)
@@ -114,9 +123,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 	degraded := degradeReason != ""
 	var replay bool
 	var full bool
-	if !degraded {
+	if current.Cursor != "" && rawHeaderHash != "" && rawHeaderHash == current.PreviousRawSHA256 {
+		replay = true
+		degraded = false
+		full = false
+	} else if !degraded {
 		if isEmptyToken {
-			if current.Cursor != "" && current.Previous == "" {
+			if current.Cursor != "" && current.Previous == "" && current.PreviousRawSHA256 == "" {
 				replay = true
 			} else {
 				full = true
@@ -185,12 +198,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 					cs = cs[:koboSyncPageSize]
 				}
 				next = koboSyncPoint{
-					Cursor:    rand.Text(),
-					Previous:  previous,
-					Page:      cs,
-					More:      more,
-					StateOnly: make(map[string]bool),
-					SentAt:    &now,
+					Cursor:            rand.Text(),
+					Previous:          previous,
+					PreviousRawSHA256: rawHeaderHash,
+					Page:              cs,
+					More:              more,
+					StateOnly:         make(map[string]bool),
+					SentAt:            &now,
 				}
 				commitChanges = next.Page
 			case len(legacyTombstones) > koboSyncPageSize:
@@ -199,12 +213,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 				legacyPage := legacyTombstones[:koboSyncPageSize]
 				more = true
 				next = koboSyncPoint{
-					Cursor:         rand.Text(),
-					Previous:       previous,
-					LegacyRemovals: legacyPage,
-					More:           true,
-					StateOnly:      make(map[string]bool),
-					SentAt:         &now,
+					Cursor:            rand.Text(),
+					Previous:          previous,
+					PreviousRawSHA256: rawHeaderHash,
+					LegacyRemovals:    legacyPage,
+					More:              true,
+					StateOnly:         make(map[string]bool),
+					SentAt:            &now,
 				}
 				commitChanges = legacyPage
 			default:
@@ -217,13 +232,14 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 					cs = cs[:rem]
 				}
 				next = koboSyncPoint{
-					Cursor:         rand.Text(),
-					Previous:       previous,
-					LegacyRemovals: legacyTombstones,
-					Page:           cs,
-					More:           more,
-					StateOnly:      make(map[string]bool),
-					SentAt:         &now,
+					Cursor:            rand.Text(),
+					Previous:          previous,
+					PreviousRawSHA256: rawHeaderHash,
+					LegacyRemovals:    legacyTombstones,
+					Page:              cs,
+					More:              more,
+					StateOnly:         make(map[string]bool),
+					SentAt:            &now,
 				}
 				commitChanges = next.Page
 			}
@@ -249,12 +265,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 				cs = cs[:koboSyncPageSize]
 			}
 			next = koboSyncPoint{
-				Cursor:    rand.Text(),
-				Previous:  previous,
-				Page:      cs,
-				More:      more,
-				StateOnly: make(map[string]bool),
-				SentAt:    &now,
+				Cursor:            rand.Text(),
+				Previous:          previous,
+				PreviousRawSHA256: rawHeaderHash,
+				Page:              cs,
+				More:              more,
+				StateOnly:         make(map[string]bool),
+				SentAt:            &now,
 			}
 			if !full {
 				for _, c := range cs {

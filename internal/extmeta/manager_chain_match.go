@@ -561,7 +561,7 @@ func (m *Manager) mergeBangumiBooks(ctx context.Context, series database.Series,
 		volumes = append(volumes, bangumi.VolumeMatchBook{BookID: local.ID, Name: local.Name, Number: local.MetadataNumber})
 	}
 	parent := strconv.FormatInt(hit.meta.SubjectID, 10)
-	for _, aligned := range bangumi.MatchBooksToSeriesRelations(hit.meta.SubjectID, series.OneShot || len(locals) == 1, volumes, relations) {
+	for _, aligned := range bangumi.MatchBooksToSeriesRelationsWithContext(hit.meta.SubjectID, series.OneShot || len(locals) == 1, series.Name, series.RelativePath, volumes, relations) {
 		if aligned.MatchedBy == "oneshot_fallback" {
 			aligned.NSFWKnown, aligned.NSFW = true, hit.meta.IsNSFW
 			aligned.CoverURL = hit.meta.CoverURL

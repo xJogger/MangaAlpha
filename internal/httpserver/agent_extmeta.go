@@ -283,6 +283,9 @@ func (s *Server) agentGetLibraryMetadataSources(w http.ResponseWriter, r *http.R
 		s.metadataError(w, err)
 		return
 	}
+	if !lib.Enabled {
+		chainState.NeedsRematch = false
+	}
 	allSources, err := s.store.ListMetadataSources(ctx, "")
 	if err != nil {
 		s.metadataError(w, err)
@@ -803,15 +806,34 @@ func buildAgentExtMetaGuideSection(origin string) string {
 	return replacer.Replace(raw)
 }
 
+func buildAgentIngestGuideSection(origin string) string {
+	if origin == "" {
+		origin = "<MANGAALPHA_BASE_URL>"
+	}
+	raw := `
+---
+
+## 第 4 步：外部入库增量通知（定向局部刷新）
+
+外部工具（如 CloudDrive2、rclone、下载脚本或整理 Agent）新增或删除单目录漫画后，无需触发全库扫描，可直接通知增量刷新（复用管理员 API Key，单次请求体 <= 256 KiB、路径 <= 100 条）：
+
+1. **自动匹配书库并局部刷新**：{{BT}}POST {{ORIGIN}}/api/agent/v1/ingest/notify{{BT}}，请求体示例 {{BT}}{"source":"rclone","paths":["/path/to/series"],"action":"refresh","delaySec":3,"recursive":false,"triggerScrape":true}{{BT}}（省略 {{BT}}libraryId{{BT}} 时按最长根路径前缀匹配启用的物理书库；支持可选 {{BT}}expectFiles{{BT}} 应对 115/CD2 同步延迟）。
+2. **指定物理书库刷新**：{{BT}}POST {{ORIGIN}}/api/agent/v1/libraries/{libraryID}/ingest{{BT}}（隐藏库返回 {{BT}}409 LIBRARY_HIDDEN{{BT}}，联合库返回 {{BT}}400 UNION_NOT_DIRECTLY_INGESTIBLE{{BT}}，队列满返回 {{BT}}429 QUEUE_FULL{{BT}} + {{BT}}Retry-After{{BT}}）。
+3. **查询入库任务状态**：{{BT}}GET {{ORIGIN}}/api/agent/v1/ingest/{ingestID}{{BT}}（返回 {{BT}}queued | running | retrying | waiting_scan | success | partial | failed | canceled{{BT}} 及增删计数）。
+`
+	return strings.NewReplacer("{{ORIGIN}}", origin, "{{BT}}", "`").Replace(raw)
+}
+
 func buildAgentFeedbackGuideSection() string {
 	return `
 
 ## 遇到能力缺口或疑似 Bug 时如何引导用户反馈
 
-- **能力缺口**。如果 manifest 没有对应端点、方法或参数，如实告知用户。严禁探测未文档化的内部接口或谎称任务已完成。整理脱敏功能需求草稿，并提供[功能需求模板](` + agentFeatureURL + `)。
-- **合法调用异常**。遇到 5xx、数据不一致、响应与契约不符或死循环时，停止危险重试，通过已文档化的只读接口核对状态，整理脱敏 Bug 草稿，并提供 [Bug 反馈模板](` + agentBugURL + `)。疑似安全漏洞应遵循仓库 [SECURITY.md](https://github.com/xJogger/MangaAlpha/blob/main/SECURITY.md)，使用[私下报告安全漏洞](` + agentSecurityURL + `)渠道。
-- **只出草稿**。同时给出模板链接和可一键复制的脱敏 Markdown 代码块，避免用超长 URL 参数预填。严禁 Agent 代为提交。用户审阅草稿后自行发布。其他反馈可从 [GitHub Issue 入口](` + agentIssueURL + `)选择模板。
-- **隐私脱敏**。禁止写入 status.dir、真实域名、内网 IP、Token、API Key、Cookie、密码、真实下载链接、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要诊断时，只从 GET ` + agentDiagnosticsEndpoint + ` 摘取相关事件的 component、stage、status、code，并再次检查脱敏。
+- **Bug 报错 / 适配与刮削异常（优先走官方反馈中心）**。遇到 5xx、数据不一致、适配与刮削异常、响应与契约不符或死循环时，停止危险重试，通过已文档化的只读接口核对状态，整理脱敏 Bug 草稿，优先引导用户前往官网 [官方反馈中心](` + agentFeedbackCenterURL + `) 领取专属反馈码，并在软件后台「缓存与设置 → 官方反馈中心」（` + agentInAppFeedbackPath + `）一键附带脱敏诊断日志与截图上报；如遇无法访问官方反馈中心，可退回到 GitHub [Bug 反馈模板](` + agentBugURL + `)。
+- **功能建议 / 能力缺口**。如果 manifest 没有对应端点、方法或参数，如实告知用户。严禁探测未文档化的内部接口或谎称任务已完成。整理脱敏功能需求草稿，并引导至 GitHub [功能需求模板](` + agentFeatureURL + `)。
+- **安全漏洞**。疑似安全漏洞应遵循仓库 [SECURITY.md](https://github.com/xJogger/MangaAlpha/blob/main/SECURITY.md)，使用[私下报告安全漏洞](` + agentSecurityURL + `)渠道。
+- **只出草稿（` + "`draftOnly: true`" + `）**。同时给出反馈入口链接和可一键复制的脱敏 Markdown 代码块，避免用超长 URL 参数预填。严禁 Agent 代为提交，**严禁索取或读取用户的 ` + "`MAFB-`" + ` 反馈码**；用户审阅草稿后自行发布。其他反馈可从 [GitHub Issue 入口](` + agentIssueURL + `)选择模板。
+- **隐私脱敏**。禁止写入 status.dir、真实域名、内网 IP、Token、API Key、Cookie、密码、` + "`MAFB-`" + ` 反馈码、真实下载链接、115 账号、本地绝对路径、私密书名或原始未脱敏错误。需要诊断时，只从 GET ` + agentDiagnosticsEndpoint + ` 摘取相关事件的 component、stage、status、code，并再次检查脱敏。
 
 ~~~markdown
 ## 使用场景或异常现象
@@ -835,7 +857,7 @@ func buildAgentFeedbackGuideSection() string {
 
 func (s *Server) agentGuideWithExtMeta(w http.ResponseWriter, r *http.Request) {
 	origin := s.requestOrigin(r)
-	md := s.buildAgentGuideMarkdown(origin) + buildAgentExtMetaGuideSection(origin) + buildAgentFeedbackGuideSection()
+	md := s.buildAgentGuideMarkdown(origin) + buildAgentExtMetaGuideSection(origin) + buildAgentIngestGuideSection(origin) + buildAgentFeedbackGuideSection()
 	wantJSON := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") ||
 		(strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
 			!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/markdown"))

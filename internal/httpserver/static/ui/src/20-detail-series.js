@@ -453,8 +453,11 @@
     const oneShotBookObj = rawOneShotBookObj ? mergeBook(rawOneShotBookObj) : null;
     const oneShotBookMeta = (oneShotBookObj && oneShotBookObj.metadata) || {};
     const oneShotExtra = oneShotBook ? (extras[oneShotBook.id] || {}) : {};
+    if (isOneShotView && oneShotBookDetail && !oneShotBookDetail.rawBookMeta) {
+      oneShotBookDetail.rawBookMeta = {};
+    }
     const oneShotRawBookMeta = isOneShotView
-      ? ((oneShotBookDetail && (oneShotBookDetail.rawBookMeta ||= {})) || oneShotExtra)
+      ? ((oneShotBookDetail && oneShotBookDetail.rawBookMeta) || oneShotExtra)
       : {};
     const oneShotBookTitle = isOneShotView
       ? ((oneShotBookMeta.title || '').trim() || oneShotBookObj?.name || title)
@@ -1273,7 +1276,10 @@
               books.push(...slice.books.map(mergeBook));
               Object.assign(extras, slice.bookExtras);
               for (const { id } of slice.books) {
-                if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+                if (bookMaint[id]) {
+                  if (extras[id] == null) extras[id] = {};
+                  Object.assign(extras[id], bookMaint[id]);
+                }
               }
               hasMoreBooks = Boolean(slice.hasMoreBooks);
             }
@@ -1702,7 +1708,10 @@
           statsLoaded = true;
           bookMaint = result.bookMaint || {};
           for (const { id } of books) {
-            if (bookMaint[id]) Object.assign(extras[id] ??= {}, bookMaint[id]);
+            if (bookMaint[id]) {
+              if (extras[id] == null) extras[id] = {};
+              Object.assign(extras[id], bookMaint[id]);
+            }
           }
           if (booksBody?.isConnected && Object.keys(bookMaint).length > 0 && typeof seriesBooks.patchBookMaint === 'function') {
             seriesBooks.patchBookMaint(bookMaint);

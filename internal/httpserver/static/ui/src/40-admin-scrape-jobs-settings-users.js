@@ -127,7 +127,7 @@
       const nsfwNote = includeNsfw
         ? '本次请同时包含 NSFW 作品（使用 nsfw=all）。'
         : '本次仅处理非 NSFW 作品（默认 nsfw=exclude）。';
-      return `请帮我把 MangaAlpha（${base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：${guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。${nsfwNote}\n遇到 Agent API 能力缺口或疑似 Bug 时，按内置指引生成脱敏 Markdown 草稿和 GitHub Issue 模板链接，交由我审阅后自行提交。勿代发或泄露隐私。`;
+      return `请帮我把 MangaAlpha（${base}）中规则未命中的漫画精确匹配并绑定 Bangumi 条目。\n请先读取公开内置指引：${guideUrl}\n然后严格按指引完成两步：\n1. 如尚未授权，先发起一键授权请求并把「授权确认链接」和「核对码」发给我，待我点击批准后自动领取 API Key；\n2. 领取授权后按内置防幻觉 SOP 逐条核实候选并批量绑定。${nsfwNote}\n补充能力：如用于自动化上传/下载后通知增量刷新，可调用 POST /api/agent/v1/ingest/notify（或 /libraries/{libraryID}/ingest）局部入库，无需全库重扫。\n遇到疑似 Bug 请优先整理脱敏说明，引导我通过后台「官方反馈中心」或 https://malpha.cc/feedback 提交（严禁读取、索要或提交用户的 MAFB- 反馈码，严禁代发或泄露隐私）；功能需求可生成脱敏 Markdown 草稿与 GitHub 模板链接交由我自行提交。`;
     };
     const agentPromptText = buildAgentPrompt(agentIncludeNsfw);
     const srcForm = document.getElementById('bgm-arch-source-form');
@@ -997,7 +997,7 @@
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminJobsReqSeq = (state.adminJobsReqSeq || 0) + 1);
     const uid = currentUserId();
-    const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs, kobo] = await Promise.all([
+    const [pipelines, scans, bgmRuns, extScrapeRes, covers, maints, libs, kobo, ingestLogs] = await Promise.all([
       api('/admin/api/pipelines?limit=20').catch(() => []),
       api('/admin/api/scans?limit=25'),
       api('/admin/api/bangumi/runs?limit=20').catch(() => []),
@@ -1006,6 +1006,7 @@
       api('/admin/api/maintenance-jobs?limit=20'),
       api('/admin/api/libraries').catch(() => []),
       api('/admin/api/kobo/queue').catch(() => null),
+      api('/admin/api/ingest-logs?limit=50').catch(() => []),
     ]);
     const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     if (curSeq !== seq || reqSeq !== state.adminJobsReqSeq || body?.isConnected === false || currentUserId() !== uid) return;
@@ -1023,15 +1024,18 @@
       Array.isArray(libs) ? libs : [],
       kobo?.koboQueue,
       seq,
+      Array.isArray(ingestLogs) ? ingestLogs : [],
     );
   }
 
-  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null, pollSeq = (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0))) {
+  function paintAdminJobs(body, pipelines = [], scans = [], covers = [], maints = [], bgmRuns = [], extScrapeRuns = [], libs = [], koboQueue = null, pollSeq = (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)), ingestLogs = []) {
     const pipelineList = Array.isArray(pipelines) ? pipelines : [];
     const scanList = Array.isArray(scans) ? scans : [];
     const coverList = Array.isArray(covers) ? covers : [];
     const maintList = Array.isArray(maints) ? maints : [];
+    const ingestList = Array.isArray(ingestLogs) ? ingestLogs : [];
     const isActive = (r) => r && (r.status === 'queued' || r.status === 'running');
+    const isIngestActive = (r) => r && (r.status === 'queued' || r.status === 'running' || r.status === 'retrying' || r.status === 'waiting_scan');
     const isCoverJob = (job) => job.operation === 'series_thumbnail' || job.operation === 'batch_book_covers';
     const archiveCoverJobs = maintList.filter(isCoverJob);
     const archiveMaintJobs = maintList.filter((job) => !isCoverJob(job));
@@ -1080,6 +1084,7 @@
       || mergedScrapes.some(isActive)
       || coverList.some(isActive)
       || maintList.some(isActive)
+      || ingestList.some(isIngestActive)
       || Boolean(koboQueue?.activeJob || koboQueue?.queuedCount);
     const jobLibrary = (r) => `<strong>${esc(r.libraryName || r.libraryId)}</strong>
       ${r.providerType ? `<span class="badge">${esc(providerLabel(r.providerType, r.webdavAccountName))}</span>` : ''}`;
@@ -1107,6 +1112,23 @@
       ['covers', '批量封面', coverJobs.filter(isActive).length, coverJobs.length],
       ['maint', '归档维护', archiveMaintJobs.filter(isActive).length, archiveMaintJobs.length],
     ];
+    if (ingestList.length > 0) {
+      jobSections.push(['ingest', '外部入库', ingestList.filter(isIngestActive).length, ingestList.length]);
+    }
+    const ingestStatusMeta = (status) => ({
+      queued: { label: '排队中', cls: 'badge-accent' },
+      running: { label: '执行中', cls: 'badge-accent' },
+      retrying: { label: '重试中', cls: 'badge-warn' },
+      waiting_scan: { label: '等待全量扫描', cls: 'badge-warn' },
+      success: { label: '成功', cls: 'badge-success' },
+      partial: { label: '部分完成', cls: 'badge-warn' },
+      failed: { label: '失败', cls: 'badge-danger' },
+      canceled: { label: '已取消', cls: '' },
+    }[status] || { label: status || '-', cls: '' });
+    const ingestActionLabel = (action) => ({
+      refresh: '增量刷新',
+      delete: '删除移除',
+    }[action] || action || 'refresh');
     const requestedSection = new URLSearchParams(location.search).get('section');
 
     body.innerHTML = `
@@ -1245,6 +1267,38 @@
         <h3>归档健康检查与维护</h3>
         ${archiveMaintJobs.length === 0 ? `<div class="empty-box">暂无维护任务记录。</div>` : renderMaintJobRows(archiveMaintJobs)}
       </div>
+
+      ${ingestList.length > 0 ? `
+      <div class="card" id="job-sec-ingest" data-job-section="ingest">
+        <h3>外部入库日志（${ingestList.length}）</h3>
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>来源</th><th>目标书库</th><th>操作</th><th>状态</th><th>路径摘要</th><th>增量统计</th><th>错误摘要</th><th>时间</th></tr></thead>
+          <tbody>
+            ${ingestList.map((r) => {
+              const stMeta = ingestStatusMeta(r.status);
+              const statsParts = [
+                `+系列 ${Number(r.seriesAdded || 0)}`,
+                `+单册 ${Number(r.booksAdded || 0)}`,
+              ];
+              if (Number(r.booksRemoved || 0) > 0) statsParts.push(`-单册 ${Number(r.booksRemoved)}`);
+              return `
+                <tr>
+                  <td><span class="badge">${esc(r.source || 'external')}</span></td>
+                  <td>${jobLibrary(r)}</td>
+                  <td><span class="badge">${esc(ingestActionLabel(r.action))}</span></td>
+                  <td><span class="badge ${stMeta.cls}">${esc(stMeta.label)}</span></td>
+                  <td class="cell-wrap" style="font-size:12px">${esc(r.pathsSummary || '—')}</td>
+                  <td style="font-size:12px">
+                    <div>${esc(statsParts.join(' · '))}</div>
+                    ${r.scrapeTriggered ? '<span class="badge badge-accent" style="margin-top:3px">已触发离线刮削</span>' : ''}
+                  </td>
+                  <td class="cell-wrap" style="color:var(--danger);font-size:12px">${esc(r.error || '')}</td>
+                  <td style="font-size:12px;color:var(--text-muted)">${fmtTime(r.completedAt || r.createdAt)}</td>
+                </tr>`;
+            }).join('')}
+          </tbody>
+        </table></div>
+      </div>` : ''}
     `;
 
     const pills = body.querySelectorAll('button[data-job-jump]');
@@ -1479,7 +1533,7 @@
 
   function enterSelfUpdateRestart(tracker) {
     tracker.phase = 'restarting';
-    tracker.restartStartedAt ??= Date.now();
+    if (tracker.restartStartedAt == null) tracker.restartStartedAt = Date.now();
   }
 
   async function pollSelfUpdateProgress() {
@@ -1718,6 +1772,10 @@
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminSettingsReqSeq = (state.adminSettingsReqSeq || 0) + 1);
     const uid = state.auth?.userId;
+    const isCurrent = () => (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0)) === seq
+      && reqSeq === state.adminSettingsReqSeq
+      && body.isConnected !== false
+      && state.auth?.userId === uid;
     const [cache, settings, diagData, updStatus, apwData] = await Promise.all([
       api('/admin/api/cache'),
       api('/admin/api/settings'),
@@ -1725,8 +1783,7 @@
       api('/admin/api/update/status').catch(() => null),
       api('/admin/api/archive-passwords').catch(() => ({ groups: [], totalPasswords: 0, totalBindings: 0 })),
     ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    if (curSeq !== seq || reqSeq !== state.adminSettingsReqSeq || body.isConnected === false || state.auth?.userId !== uid) return;
+    if (!isCurrent()) return;
     if (updStatus) {
       state.updateStatus = updStatus;
       paintAdminUpdateBanner(updStatus);
@@ -1983,6 +2040,8 @@
               </div>`).join('')}
           </div>`}
       </div>
+
+      ${typeof renderAdminFeedbackCardHTML === 'function' ? renderAdminFeedbackCardHTML({ loading: true }) : ''}
 
       <div class="card" id="admin-diagnostics-card">
         <div class="section-head" style="flex-wrap:wrap;gap:10px">
@@ -2378,322 +2437,22 @@
       };
     }
 
-    if (location.hash === '#diagnostics') {
+    if (typeof bindAdminFeedbackCard === 'function') {
+      bindAdminFeedbackCard(body, { loading: true }, isCurrent);
+    }
+
+    if (location.hash === '#diagnostics' || location.hash === '#feedback') {
+      const targetId = location.hash === '#feedback' ? 'admin-feedback-card' : 'admin-diagnostics-card';
       history.replaceState(null, '', location.pathname + location.search);
       requestAnimationFrame(() => {
-        const diagCard = document.getElementById('admin-diagnostics-card');
-        if (diagCard && typeof diagCard.scrollIntoView === 'function') {
-          diagCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const targetEl = document.getElementById(targetId)
+          || document.getElementById('admin-feedback-card')
+          || document.getElementById('admin-diagnostics-card');
+        if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       });
     }
   }
 
   // --- Admin Security & API Keys Tab ---
-
-  // --- Admin Multi-User Management Tab ---
-
-  async function renderAdminUsers(body) {
-    const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    const reqSeq = (state.adminUsersReqSeq = (state.adminUsersReqSeq || 0) + 1);
-    const uid = state.auth?.userId || '';
-    const [users, libs] = await Promise.all([
-      api('/admin/api/users'),
-      api('/admin/api/libraries'),
-    ]);
-    const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-    if (curSeq !== seq || reqSeq !== state.adminUsersReqSeq || body?.isConnected === false || (state.auth?.userId || '') !== uid) return;
-    const userList = Array.isArray(users) ? users : [];
-    const topLibs = (Array.isArray(libs) ? libs : []).filter((l) => !l.unionParentId);
-    const libNameMap = new Map(topLibs.map((l) => [l.id, l.name]));
-
-    const renderLibScopeBadges = (u) => {
-      if (u.role === 'admin' || u.allLibraries) {
-        return `<span class="badge badge-accent">全部可见书库</span>`;
-      }
-      const ids = Array.isArray(u.allowedLibraryIds) ? u.allowedLibraryIds : [];
-      if (ids.length === 0) {
-        return `<span class="badge badge-danger">未分配任何书库</span>`;
-      }
-      return ids.map((lid) => `<span class="badge">${esc(libNameMap.get(lid) || lid)}</span>`).join(' ');
-    };
-
-    body.innerHTML = `
-      <div class="card">
-        <div class="section-head" style="margin-bottom:8px">
-          <h3 style="margin:0">多用户与权限管理（${userList.length} 个账号）</h3>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-create-user">+ 新建普通用户</button>
-        </div>
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0;line-height:1.65">
-          每位普通用户拥有完全独立的<strong>阅读进度、阅读历史、收藏夹、阅读列表、内置阅读器设置、API Key 与 Bangumi 进度追踪器</strong>；同时支持按账号精细控制可访问的书库范围与 NSFW 权限。普通用户不可访问管理后台、不可编辑作品元数据或自行修改用户名。
-        </p>
-        <div class="table-wrap"><table class="data-table">
-          <thead>
-            <tr>
-              <th>用户名</th>
-              <th>角色 / 状态</th>
-              <th>书库权限</th>
-              <th>NSFW 权限</th>
-              <th>会话 / Key</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${userList.map((u) => {
-              const isPrimaryAdmin = u.role === 'admin';
-              const nsfwBadge = isPrimaryAdmin
-                ? `<span class="badge badge-accent">允许${u.showNsfw ? '（当前开启）' : '（当前隐藏）'}</span>`
-                : (u.allowNsfw
-                  ? `<span class="badge badge-success">已授权${u.showNsfw ? '（当前开启）' : '（当前隐藏）'}</span>`
-                  : `<span class="badge">禁止</span>`);
-              return `
-                <tr>
-                  <td>
-                    <strong>${esc(u.username)}</strong>
-                    <div style="font-size:11.5px;color:var(--text-muted)">创建于 ${esc(fmtTime(u.createdAt))}</div>
-                  </td>
-                  <td>
-                    <span class="badge ${isPrimaryAdmin ? 'badge-accent' : ''}">${isPrimaryAdmin ? '主管理员' : '普通用户'}</span>
-                    ${u.enabled ? `<span class="badge badge-success">正常</span>` : `<span class="badge badge-danger">已停用</span>`}
-                  </td>
-                  <td class="cell-wrap">${renderLibScopeBadges(u)}</td>
-                  <td>${nsfwBadge}</td>
-                  <td style="font-size:12px;color:var(--text-secondary)">${Number(u.sessionCount || 0)} 会话 · ${Number(u.apiKeyCount || 0)} Key</td>
-                  <td>
-                    ${isPrimaryAdmin
-                      ? `<a href="/admin?tab=security" data-nav class="btn btn-sm">管理凭据</a>`
-                      : `<div class="table-actions">
-                          <button type="button" class="btn btn-sm" data-usr-edit="${esc(u.id)}">编辑权限</button>
-                          <button type="button" class="btn btn-sm" data-usr-reset="${esc(u.id)}">重置密码</button>
-                          <button type="button" class="btn btn-sm" data-usr-toggle="${esc(u.id)}" data-usr-enabled="${u.enabled ? '1' : '0'}">${u.enabled ? '停用' : '启用'}</button>
-                          <button type="button" class="btn btn-sm" data-usr-kick="${esc(u.id)}">下线</button>
-                          <button type="button" class="btn btn-sm" data-usr-del="${esc(u.id)}">删除</button>
-                        </div>`}
-                  </td>
-                </tr>`;
-            }).join('')}
-          </tbody>
-        </table></div>
-      </div>
-    `;
-
-    if (!body || !body.isConnected) return;
-    const userByID = new Map(userList.map((u) => [u.id, u]));
-
-    const createBtn = body.querySelector('#btn-create-user');
-    if (createBtn) {
-      createBtn.onclick = () => {
-        openUserFormModal(null, topLibs, () => renderAdminUsers(body));
-      };
-    }
-
-    body.querySelectorAll('button[data-usr-edit]').forEach((btn) => {
-      btn.onclick = () => {
-        const u = userByID.get(btn.getAttribute('data-usr-edit'));
-        if (u) openUserFormModal(u, topLibs, () => renderAdminUsers(body));
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-reset]').forEach((btn) => {
-      btn.onclick = () => {
-        const u = userByID.get(btn.getAttribute('data-usr-reset'));
-        if (!u) return;
-        openModal({
-          title: `重置用户「${u.username}」的登录密码`,
-          maxWidth: '460px',
-          bodyHTML: `
-            <form id="usr-reset-form">
-              <p style="font-size:12.5px;color:var(--text-secondary);margin-top:0">重置密码后该用户的所有活跃浏览器会话将立即下线，需要使用新密码重新登录。</p>
-              <div class="field">
-                <label>新密码（至少 8 位）</label>
-                <input type="password" id="usr-reset-pw" autocomplete="new-password" required minlength="8">
-              </div>
-              <div class="field">
-                <label>确认新密码</label>
-                <input type="password" id="usr-reset-pw2" autocomplete="new-password" required minlength="8">
-              </div>
-              <button type="submit" class="btn btn-primary">确认重置密码</button>
-            </form>`,
-          onMount: () => {
-            document.getElementById('usr-reset-form').onsubmit = async (e) => {
-              e.preventDefault();
-              const pw = document.getElementById('usr-reset-pw').value;
-              const pw2 = document.getElementById('usr-reset-pw2').value;
-              if (pw.length < 8) { toast('密码至少需要 8 位字符', 'error'); return; }
-              if (pw !== pw2) { toast('两次输入的密码不一致', 'error'); return; }
-              try {
-                await api(`/admin/api/users/${encodeURIComponent(u.id)}/reset-password`, {
-                  method: 'POST',
-                  body: { password: pw },
-                });
-                closeModal();
-                toast(`已重置「${u.username}」的密码`);
-                renderAdminUsers(body);
-              } catch (err) { toast(err.message, 'error'); }
-            };
-          },
-        });
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-toggle]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-toggle');
-        const u = userByID.get(uid);
-        if (!u) return;
-        const nextEnabled = !u.enabled;
-        if (!nextEnabled) {
-          const confirmed = await confirmModal(
-            `确认停用用户「${u.username}」？\n停用后将立即强制下线其所有会话，且其 API Key 与 Komga / OPDS Basic 登录将被拒绝；其阅读进度与收藏夹数据会保留，重新启用即可恢复。`,
-            { title: '停用用户', confirmText: '确认停用' },
-          );
-          if (!confirmed || !btn.isConnected) return;
-        }
-        try {
-          await api(`/admin/api/users/${encodeURIComponent(uid)}`, {
-            method: 'PUT',
-            body: { enabled: nextEnabled },
-          });
-          toast(nextEnabled ? `已启用用户「${u.username}」` : `已停用用户「${u.username}」`);
-          renderAdminUsers(body);
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-kick]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-kick');
-        const u = userByID.get(uid);
-        if (!u) return;
-        if (!(await confirmModal(`确认将用户「${u.username}」的所有登录会话强制下线？`, { title: '强制下线', confirmText: '确认下线' }))) return;
-        if (!btn.isConnected) return;
-        try {
-          const res = await api(`/admin/api/users/${encodeURIComponent(uid)}/kick`, { method: 'POST' });
-          toast(`已下线 ${Number(res?.kickedSessions || 0)} 个会话`);
-          renderAdminUsers(body);
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-
-    body.querySelectorAll('button[data-usr-del]').forEach((btn) => {
-      btn.onclick = async () => {
-        const uid = btn.getAttribute('data-usr-del');
-        const u = userByID.get(uid);
-        if (!u) return;
-        const confirmed = await confirmModal(
-          `确认永久删除用户「${u.username}」？\n此操作将彻底清除该用户的阅读进度、阅读历史、收藏夹、阅读列表、API Key 与个人 Bangumi 追踪配置，且不可恢复（不会影响共享书库或其他用户）。`,
-          { title: '永久删除用户', confirmText: '永久删除' },
-        );
-        if (!confirmed || !btn.isConnected) return;
-        try {
-          await api(`/admin/api/users/${encodeURIComponent(uid)}`, { method: 'DELETE' });
-          toast(`已删除用户「${u.username}」`);
-          renderAdminUsers(body);
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
-  }
-
-  function openUserFormModal(existing, topLibs, onSaved) {
-    const isEdit = Boolean(existing);
-    const curAllLibs = isEdit ? Boolean(existing.allLibraries) : true;
-    const curAllowedSet = new Set(isEdit && Array.isArray(existing.allowedLibraryIds) ? existing.allowedLibraryIds : []);
-    const curAllowNSFW = isEdit ? Boolean(existing.allowNsfw) : false;
-
-    openModal({
-      title: isEdit ? `编辑用户「${existing.username}」` : '新建普通用户',
-      maxWidth: '560px',
-      bodyHTML: `
-        <form id="usr-form">
-          <div class="field">
-            <label>用户名（2–64 个字符，普通用户不可自行修改）</label>
-            <input type="text" id="usr-f-name" value="${esc(isEdit ? existing.username : '')}" required minlength="2" maxlength="64" placeholder="例如：alice">
-          </div>
-          ${!isEdit ? `
-            <div class="field">
-              <label>初始密码（至少 8 位）</label>
-              <input type="password" id="usr-f-pw" autocomplete="new-password" required minlength="8" placeholder="至少 8 位字符">
-            </div>
-            <div class="field">
-              <label>确认初始密码</label>
-              <input type="password" id="usr-f-pw2" autocomplete="new-password" required minlength="8" placeholder="再次输入密码">
-            </div>` : ''}
-          <div class="field">
-            <label>书库访问范围</label>
-            <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px">
-              <label class="check-row"><input type="radio" name="usr-lib-mode" value="all" ${curAllLibs ? 'checked' : ''}><span>全部可见书库（含未来新建书库）</span></label>
-              <label class="check-row"><input type="radio" name="usr-lib-mode" value="custom" ${!curAllLibs ? 'checked' : ''}><span>仅允许指定书库</span></label>
-            </div>
-            <div id="usr-lib-picker" class="org-picker-list" style="${curAllLibs ? 'display:none' : ''}">
-              ${topLibs.length === 0
-                ? `<div style="font-size:12px;color:var(--text-muted);padding:8px">当前暂无书库，创建书库后可回来勾选。</div>`
-                : topLibs.map((l) => `
-                  <label class="org-check-item">
-                    <input type="checkbox" name="usr-lib-id" value="${esc(l.id)}" ${curAllowedSet.has(l.id) ? 'checked' : ''}>
-                    <span class="org-check-name">${esc(l.name)}</span>
-                    <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-                    ${l.enabled === false ? `<span class="badge">全局隐藏</span>` : ''}
-                  </label>`).join('')}
-            </div>
-          </div>
-          <div class="field">
-            <label class="check-row">
-              <input type="checkbox" id="usr-f-nsfw" ${curAllowNSFW ? 'checked' : ''}>
-              <span>允许该用户访问 NSFW 作品（开启后用户可在「账号设置」中自行开关 NSFW 显示，默认仍关闭）</span>
-            </label>
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-            <button type="button" class="btn" id="usr-f-cancel">取消</button>
-            <button type="submit" class="btn btn-primary" id="usr-f-submit">${isEdit ? '保存更改' : '创建用户'}</button>
-          </div>
-        </form>
-      `,
-      onMount: () => {
-        document.getElementById('usr-f-cancel').onclick = closeModal;
-        const picker = document.getElementById('usr-lib-picker');
-        document.querySelectorAll('input[name="usr-lib-mode"]').forEach((r) => {
-          r.onchange = () => {
-            if (picker) picker.style.display = r.value === 'custom' && r.checked ? '' : (document.querySelector('input[name="usr-lib-mode"]:checked')?.value === 'custom' ? '' : 'none');
-          };
-        });
-        document.getElementById('usr-form').onsubmit = async (e) => {
-          e.preventDefault();
-          const username = document.getElementById('usr-f-name').value.trim();
-          const allLibraries = document.querySelector('input[name="usr-lib-mode"]:checked')?.value !== 'custom';
-          const visibleLibSet = new Set(topLibs.map((l) => l.id));
-          const preservedHiddenGrants = isEdit
-            ? Array.from(curAllowedSet).filter((lid) => !visibleLibSet.has(lid))
-            : [];
-          const pickedVisible = Array.from(document.querySelectorAll('input[name="usr-lib-id"]:checked')).map((el) => el.value);
-          const allowedLibraryIds = allLibraries ? [] : Array.from(new Set([...pickedVisible, ...preservedHiddenGrants]));
-          const allowNsfw = Boolean(document.getElementById('usr-f-nsfw').checked);
-          const btn = document.getElementById('usr-f-submit');
-          btn.disabled = true;
-          try {
-            if (isEdit) {
-              await api(`/admin/api/users/${encodeURIComponent(existing.id)}`, {
-                method: 'PUT',
-                body: { username, allLibraries, allowedLibraryIds, allowNsfw },
-              });
-              toast(`已更新用户「${username}」`);
-            } else {
-              const password = document.getElementById('usr-f-pw').value;
-              const password2 = document.getElementById('usr-f-pw2').value;
-              if (password.length < 8) { toast('密码至少需要 8 位字符', 'error'); btn.disabled = false; return; }
-              if (password !== password2) { toast('两次输入的密码不一致', 'error'); btn.disabled = false; return; }
-              await api('/admin/api/users', {
-                method: 'POST',
-                body: { username, password, allLibraries, allowedLibraryIds, allowNsfw },
-              });
-              toast(`已创建普通用户「${username}」`);
-            }
-            closeModal();
-            if (onSaved) onSaved();
-          } catch (err) {
-            toast(err.message, 'error');
-            btn.disabled = false;
-          }
-        };
-      },
-    });
-  }

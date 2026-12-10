@@ -45,6 +45,10 @@ MangaAlpha 官方 Android 客户端支持 Android 8.0 及以上版本的 ARM64 �
 - **断连和通知入口**。无法连接服务器时可从状态页打开「手机端设置」，也可长按桌面应用图标选择同名快捷方式。本机模式另有常驻通知入口。在 MIUI / HyperOS 等系统中，下拉或长按折叠的通知即可展开设置与停止按钮。
 - **应用内更新与蜂窝流量保护**。两种模式均可在原生「手机端设置」检查 GitHub Releases、查看更新说明和下载进度。远端模式由 Android 原生层查询，运行中的本机模式可复用内嵌服务的更新检测及元数据代理。移动蜂窝计量网络下会自动跳过非手动的后台更新检查，用户点击下载更新 APK 前弹出流量确认框；更新 APK 在通过 `SHA256SUMS` 校验后交由系统 `PackageInstaller` 确认覆盖安装，首次从应用内安装需要系统授予「允许安装未知应用」权限。本机内嵌服务模式还会通过 `mobile.SetNetworkMetered` 实时向 Go 服务同步系统计量网络状态，在蜂窝网络下对 Bangumi 与扩展元数据离线包下载实施手动二次确认（`409 CELLULAR_CONFIRM_REQUIRED`）和定时自动跳过。
 - **脱敏诊断**。在「手机端设置 → 脱敏诊断日志与导出」可保存或分享报告。本机模式可开启详细排障。日志按白名单记录关键事件，在本地限量轮转，不自动上传，报告会过滤凭据、下载链接、原始地址和私人文件路径。
+- **老旧系统 WebView（Chromium 80+）兼容加固与分级提示**。
+  - 网页书架 SPA 与样式已全面向下兼容至 **Chromium 80+**（移除 ES2021 逻辑赋值、`app.css` 全量提供 `color-mix()` / `:where()` / `:has()` / `aspect-ratio` / `100dvh` 回退），原生注入脚本 `reader-return.js` 保持纯 ES5 语法，避免老旧 Android 8~11 手机及平板启动白屏或错位。
+  - 客户端 `WebViewCompat` 优先从 WebView User-Agent 提取真实 `Chrome/<major>` 主版本号，仅对标准 Google/AOSP WebView 包名回退读取 `versionName`（避免将华为 ArkWeb 等厂商自有版本号误判为低版本），无法判定时按 fail-open 放行。
+  - 当检测到系统 WebView 内核 **低于 Chromium 80**（或加载主界面脚本触发致命 `SyntaxError`）时，自动弹出友好降级提示，引导切换电纸书纯 ES5 界面（`/eink`）或升级系统 WebView；当内核 **低于 Chromium 95** 时，在「手机端设置」及网页阅读器入口给出明确兼容提示，推荐继续使用内置 Mihon 原生阅读器或升级系统 WebView。
 
 ## SAF 与 WebDAV 运行约束
 

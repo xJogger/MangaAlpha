@@ -302,6 +302,7 @@ VALUES(?,nullif(?,''),?,?,?,'running',?,?)`, run.ID, libraryID, idsJSON, storedM
 		return ScrapeRun{}, err
 	}
 	jobCtx, cancel := context.WithCancel(m.ctx)
+	waitIngest := m.preemptIngestScrapeLocked()
 	m.scrapeCancel = cancel
 	m.scrapeFlush = make(chan struct{}, 1)
 	m.scrapes = append(m.scrapes, run)
@@ -311,15 +312,21 @@ VALUES(?,nullif(?,''),?,?,?,'running',?,?)`, run.ID, libraryID, idsJSON, storedM
 	flush := m.scrapeFlush
 	m.wg.Go(func() {
 		defer cancel()
-		m.executeScrape(jobCtx, run, flush, selected, versions)
+		m.executeScrape(jobCtx, run, flush, selected, versions, waitIngest)
 	})
 	response := run
 	response.LibraryIDs = slices.Clone(run.LibraryIDs)
 	return response, nil
 }
 
-func (m *Manager) executeScrape(ctx context.Context, run ScrapeRun, flush <-chan struct{}, selected []string, versions map[string]string) {
+func (m *Manager) executeScrape(ctx context.Context, run ScrapeRun, flush <-chan struct{}, selected []string, versions map[string]string, waitIngest <-chan struct{}) {
 	started := time.Now()
+	if waitIngest != nil {
+		select {
+		case <-waitIngest:
+		case <-ctx.Done():
+		}
+	}
 	flushCtx, stopFlush := context.WithCancel(ctx)
 	flushed := make(chan struct{})
 	initial := run
@@ -377,6 +384,7 @@ func (m *Manager) executeScrape(ctx context.Context, run ScrapeRun, flush <-chan
 	m.scrapes[len(m.scrapes)-1] = run
 	m.scrapeCancel = nil
 	m.scrapeFlush = nil
+	m.resumeIngestScrapeLocked()
 }
 
 func (m *Manager) flushScrapeProgress(ctx context.Context, saved ScrapeRun, flush <-chan struct{}) {
@@ -523,6 +531,9 @@ func (m *Manager) CancelLibrary(libraryID string) {
 		if run.LibraryID == libraryID || slices.Contains(run.LibraryIDs, libraryID) {
 			m.scrapeCancel()
 		}
+	}
+	if m.ingestCancel != nil {
+		m.ingestCancel()
 	}
 	// An all-library run checks visibility at each write and before online requests.
 }

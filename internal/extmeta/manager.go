@@ -65,6 +65,14 @@ type Manager struct {
 	scrapes                 []ScrapeRun
 	scrapeCancel            context.CancelFunc
 	scrapeFlush             chan struct{}
+	ingestWorker            bool
+	ingestWake              chan struct{}
+	ingestDebounce          time.Duration
+	ingestImmediate         bool
+	pendingIngestSeries     map[string]struct{}
+	ingestCancel            context.CancelFunc
+	ingestDone              chan struct{}
+	ingestHookForTest       func(context.Context, string)
 	online                  OnlineStatus
 	nextOnline              time.Time
 	sidecars                map[string]*SidecarStore
@@ -89,9 +97,12 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 		store: store, bangumi: bgm, covers: covers, root: root, importedCovers: opts.ImportedCoversDir, logger: logger, opts: opts,
 		ctx: ctx, cancel: cancel, activeSync: make(map[string]bool), sourceSyncWork: make(map[string]sourceSyncWork),
 		sidecars: make(map[string]*SidecarStore), dictionaries: make(map[string]*TagDictionary),
-		mappings:           make(map[string][]MappingRecord),
-		galleryWake:        make(chan struct{}, 1),
-		activeTitleRefresh: make(map[string]bool),
+		mappings:            make(map[string][]MappingRecord),
+		galleryWake:         make(chan struct{}, 1),
+		activeTitleRefresh:  make(map[string]bool),
+		ingestWake:          make(chan struct{}, 1),
+		ingestDebounce:      defaultIngestScrapeDebounce,
+		pendingIngestSeries: make(map[string]struct{}),
 	}
 	if err := m.recoverSourcePublications(ctx); err != nil {
 		cancel()

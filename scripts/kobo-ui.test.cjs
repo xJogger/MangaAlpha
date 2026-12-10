@@ -37,7 +37,10 @@ test('Kobo send is linked from account settings and uses its navigation highligh
   assert.match(devicesCard, /我的设备与连接/);
   assert.match(devicesCard, sendLink);
   assert.match(devicesCard, /<div id="kobo" class="account-kobo">/);
-  assert.match(devicesCard, /<details>\s*<summary>离线\/屏蔽官方服务器（高级实验功能）<\/summary>/);
+  assert.match(devicesCard, /id="kobo-offline-patch-card"/);
+  assert.match(devicesCard, /Kobo 离线检测补丁（可选进阶）/);
+  assert.match(devicesCard, /https:\/\/malpha\.cc\/manual\/account\/kobo-offline-patch/);
+  assert.doesNotMatch(devicesCard, /id="kobo-wizard"/);
 
   const panel = {};
   let shell;
@@ -105,7 +108,7 @@ test('Kobo opt-in restores the checkbox after a failed write and preconverts the
 
 test('new Kobo device form starts collapsed for empty and populated device lists', async () => {
   const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
-  assert.match(css, /\.field :where\(input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\):not\(\[type="range"\]\)\)/);
+  assert.match(css, /\.field input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="file"\]\):not\(\[type="range"\]\)/);
   assert.match(css, /\.inline-action-bar input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\)\s*\{[\s\S]*?height: 34px;/);
   for (const devices of [[], [{ id: 'k1', name: 'Kobo', tokenPreview: 'fixture' }]]) {
     const deviceList = { querySelector: () => null, querySelectorAll: () => [] };

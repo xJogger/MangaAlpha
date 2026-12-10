@@ -82,6 +82,7 @@ func (s *Server) CleanupMetadataUploads() error {
 }
 
 func (s *Server) metadataRoutes(r chi.Router) {
+	r.Post("/metadata/chain-reminder/dismiss", s.dismissMetadataChainReminder)
 	r.Group(func(r chi.Router) {
 		r.Use(s.requireMetadata)
 		r.Get("/metadata/overview", s.metadataOverview)
@@ -726,8 +727,37 @@ func (s *Server) setLibraryMetadataSources(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		state, err := s.store.GetLibraryMetadataChainState(r.Context(), id)
+		if err == nil {
+			if lib, lErr := s.store.LibraryBasic(r.Context(), id); lErr == nil && !lib.Enabled {
+				state.NeedsRematch = false
+			}
+		}
 		s.metadataResult(w, http.StatusOK, map[string]any{"sources": chain, "chainState": state}, err)
 	}
+}
+
+func (s *Server) dismissMetadataChainReminder(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	var req struct {
+		LibraryID string `json:"libraryId"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	libID := strings.TrimSpace(req.LibraryID)
+	if err := s.store.DismissMetadataChainReminder(r.Context(), libID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dismissed": true,
+		"libraryId": libID,
+	})
 }
 
 func (s *Server) startMetadataScrape(w http.ResponseWriter, r *http.Request) {

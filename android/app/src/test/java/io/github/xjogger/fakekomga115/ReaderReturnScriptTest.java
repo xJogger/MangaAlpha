@@ -13,12 +13,12 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -28,11 +28,40 @@ import static org.junit.Assert.assertTrue;
 @Config(sdk = 34)
 public class ReaderReturnScriptTest {
     @Test
-    public void mainActivitySkipsLegacyInjectionInLocalModeAndReaderPages() {
+    public void mainActivitySkipsLegacyInjectionInLocalModeReaderAndEinkPages() {
         assertFalse(MainActivity.shouldInjectLegacyReaderReturn(true, "http://127.0.0.1:8080/"));
         assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/reader/series/s1/book/b1"));
+        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink"));
+        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink/"));
+        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink/series/s1"));
+        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/eink?tab=books"));
+        assertFalse(MainActivity.shouldInjectLegacyReaderReturn(false, true, "https://manga.example.com/"));
         assertTrue(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/"));
         assertTrue(MainActivity.shouldInjectLegacyReaderReturn(false, "https://manga.example.com/series/s1"));
+    }
+
+    @Test
+    public void scriptUsesPureEs5WithoutModernSyntaxOrReplaceChildren() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        String script = ServerHttp.readText(app.getAssets().open("reader-return.js"), 64 * 1024);
+
+        assertFalse("reader-return.js must not use optional chaining (?.)", script.contains("?."));
+        assertFalse("reader-return.js must not use nullish coalescing (??)", script.contains("??"));
+        assertFalse("reader-return.js must not use Element.replaceChildren()", script.contains("replaceChildren"));
+        assertFalse("reader-return.js must not use arrow functions (=>)", script.contains("=>"));
+        assertFalse("reader-return.js must not use const declarations", Pattern.compile("\\bconst\\s").matcher(script).find());
+        assertFalse("reader-return.js must not use let declarations", Pattern.compile("\\blet\\s").matcher(script).find());
+        assertFalse("reader-return.js must not use template literals", script.contains("`"));
+        assertFalse("reader-return.js must not use spread syntax (...)", script.contains("..."));
+        assertFalse("reader-return.js must not use async/await", Pattern.compile("\\b(?:async|await)\\b").matcher(script).find());
+        assertFalse("reader-return.js must not use for..of loops", Pattern.compile("\\s+of\\s+").matcher(script).find());
+        assertFalse("reader-return.js must not use ParentNode.append()", Pattern.compile("\\.append\\s*\\(").matcher(script).find());
+        assertFalse("reader-return.js must not use ChildNode.replaceWith()", script.contains(".replaceWith("));
+
+        assertTrue("reader-return.js must clear children with firstChild/removeChild loop",
+                script.contains("firstChild") && script.contains("removeChild"));
+        assertTrue("reader-return.js must retain hasNativeReaderReturnHandler() contract",
+                script.contains("hasNativeReaderReturnHandler") && script.contains("window.__mangaalphaOnReaderReturn"));
     }
 
     @Test
@@ -64,6 +93,7 @@ public class ReaderReturnScriptTest {
         assertEquals(1, legacyServer.getInt("listenerCount"));
         assertEquals(1, legacyServer.getInt("fetchCount"));
         assertEquals("LEGACY_REPLACED", legacyServer.getString("homeContinueMarker"));
+        assertEquals("section-block", legacyServer.getString("homeContinueFirstChildClass"));
         assertEquals("第 7 / 10 页", legacyServer.getString("badgeText"));
     }
 
@@ -82,8 +112,10 @@ public class ReaderReturnScriptTest {
             const scriptSource = fs_read_stdin();
             const mode = process.argv[1];
 
+            // Intentionally omit ES6+ DOM methods (replaceChildren, append, replaceWith)
+            // and omit Map from the sandbox to prove Chromium 49+ ES5 compatibility.
             function makeEl(tag) {
-              return {
+              const el = {
                 tagName: tag.toUpperCase(),
                 className: '',
                 textContent: '',
@@ -94,23 +126,44 @@ public class ReaderReturnScriptTest {
                 loading: '',
                 attrs: {},
                 children: [],
+                parentNode: null,
                 isConnected: true,
                 style: {},
+                get firstChild() { return this.children.length ? this.children[0] : null; },
                 setAttribute(k, v) { this.attrs[k] = String(v); },
                 getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
                 hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
                 removeAttribute(k) { delete this.attrs[k]; },
-                append(...items) { this.children.push(...items); },
-                appendChild(item) { this.children.push(item); return item; },
-                replaceChildren(...items) { this.children = items; this.marker = 'LEGACY_REPLACED'; },
+                appendChild(item) {
+                  item.parentNode = this;
+                  this.children.push(item);
+                  return item;
+                },
+                removeChild(item) {
+                  const idx = this.children.indexOf(item);
+                  if (idx >= 0) {
+                    this.children.splice(idx, 1);
+                    item.parentNode = null;
+                  }
+                  return item;
+                },
+                replaceChild(next, prev) {
+                  const idx = this.children.indexOf(prev);
+                  if (idx >= 0) {
+                    next.parentNode = this;
+                    prev.parentNode = null;
+                    this.children[idx] = next;
+                  }
+                  return prev;
+                },
                 querySelector() { return null; },
                 querySelectorAll() { return []; },
                 closest() { return null; },
                 matches() { return false; },
                 cloneNode() { return makeEl(tag); },
                 addEventListener() {},
-                replaceWith() {},
               };
+              return el;
             }
 
             const badge = makeEl('span');
@@ -124,7 +177,9 @@ public class ReaderReturnScriptTest {
             bookLink.closest = () => row;
 
             const homeContinue = makeEl('section');
-            homeContinue.marker = 'SPA_RENDERED';
+            const spaInitial = makeEl('div');
+            spaInitial.className = 'spa-initial';
+            homeContinue.appendChild(spaInitial);
             const docRoot = makeEl('html');
             if (mode === 'modern-root-marker') {
               docRoot.setAttribute('data-reader-return-native', '1');
@@ -148,10 +203,13 @@ public class ReaderReturnScriptTest {
               window: win,
               location: { pathname: '/' },
               URL,
-              Map,
               Array,
               Number,
               Math,
+              Boolean,
+              String,
+              Object,
+              JSON,
               encodeURIComponent,
               localStorage: { getItem: () => null },
               document: {
@@ -160,11 +218,11 @@ public class ReaderReturnScriptTest {
                 getElementById: (id) => (id === 'home-continue' ? homeContinue : null),
                 querySelectorAll: (sel) => (sel === 'a[href^="/reader/series/"]' ? [bookLink] : []),
               },
-              fetch: async () => {
+              fetch: () => {
                 fetchCount++;
-                return {
+                return Promise.resolve({
                   ok: true,
-                  json: async () => ({
+                  json: () => Promise.resolve({
                     content: [{
                       primary: {
                         id: 'b1',
@@ -176,7 +234,7 @@ public class ReaderReturnScriptTest {
                       },
                     }],
                   }),
-                };
+                });
               },
               PopStateEvent: function () {},
             };
@@ -191,10 +249,13 @@ public class ReaderReturnScriptTest {
               },
             });
             setTimeout(() => {
+              const first = homeContinue.children[0] || null;
+              const marker = first === spaInitial ? 'SPA_RENDERED' : 'LEGACY_REPLACED';
               process.stdout.write(JSON.stringify({
                 listenerCount: listeners.length,
                 fetchCount,
-                homeContinueMarker: homeContinue.marker,
+                homeContinueMarker: marker,
+                homeContinueFirstChildClass: first ? first.className : '',
                 badgeText: badge.textContent,
               }));
             }, 30);

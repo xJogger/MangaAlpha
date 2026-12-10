@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 type LibraryMetadataChainState struct {
@@ -14,7 +15,7 @@ type LibraryMetadataChainState struct {
 	NeedsRematch        bool   `json:"needsRematch"`
 }
 
-const metadataChainNeedsRematchSQL = "coalesce(mcs.chain_version<>'' AND mcs.chain_version<>mcs.applied_chain_version,0)"
+const metadataChainNeedsRematchSQL = "coalesce(l.enabled=1 AND mcs.chain_version<>'' AND mcs.chain_version<>mcs.applied_chain_version,0)"
 
 func scanLibraryMetadataChainState(row interface{ Scan(...any) error }) (LibraryMetadataChainState, error) {
 	var state LibraryMetadataChainState
@@ -31,17 +32,21 @@ FROM libraries l LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.
 
 func (s *Store) ListAllLibraryMetadataChainStates(ctx context.Context) (map[string]LibraryMetadataChainState, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT library_id,chain_version,applied_chain_version FROM library_metadata_chain_state`)
+SELECT mcs.library_id,mcs.chain_version,mcs.applied_chain_version,l.enabled
+FROM library_metadata_chain_state mcs
+JOIN libraries l ON l.id=mcs.library_id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make(map[string]LibraryMetadataChainState)
 	for rows.Next() {
-		state, err := scanLibraryMetadataChainState(rows)
-		if err != nil {
+		var state LibraryMetadataChainState
+		var enabled bool
+		if err := rows.Scan(&state.LibraryID, &state.ChainVersion, &state.AppliedChainVersion, &enabled); err != nil {
 			return nil, err
 		}
+		state.NeedsRematch = enabled && state.ChainVersion != "" && state.ChainVersion != state.AppliedChainVersion
 		out[state.LibraryID] = state
 	}
 	return out, rows.Err()
@@ -98,18 +103,42 @@ AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=library
 	return err
 }
 
+func (s *Store) DismissMetadataChainReminder(ctx context.Context, libraryID string) error {
+	libraryID = strings.TrimSpace(libraryID)
+	now := nowText()
+	return RetryOnBusyDefault(ctx, func() error {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			if libraryID != "" {
+				var exists int
+				if err := tx.QueryRowContext(ctx, `SELECT 1 FROM libraries WHERE id=?`, libraryID).Scan(&exists); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `
+UPDATE library_metadata_chain_state
+SET applied_chain_version=chain_version,updated_at=?
+WHERE library_id=? AND chain_version<>'' AND applied_chain_version<>chain_version`, now, libraryID)
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `
+UPDATE library_metadata_chain_state
+SET applied_chain_version=chain_version,updated_at=?
+WHERE chain_version<>'' AND applied_chain_version<>chain_version`, now)
+			return err
+		})
+	})
+}
+
 type metadataChainSourceVersion struct {
-	enabled, ready, importCovers                     bool
-	digest, etag, remoteUpdated, lastUpdated, schema string
+	enabled, ready, importCovers bool
+	schema                       string
 }
 
 func metadataSourceChainVersion(ctx context.Context, tx *sql.Tx, id string) (metadataChainSourceVersion, error) {
 	var version metadataChainSourceVersion
 	err := tx.QueryRowContext(ctx, `
-SELECT enabled,ready,import_covers,local_sha256,remote_etag,remote_updated_at,last_updated_at,schema_type
+SELECT enabled,ready,import_covers,schema_type
 FROM metadata_sources WHERE id=?`, id).Scan(
-		&version.enabled, &version.ready, &version.importCovers, &version.digest,
-		&version.etag, &version.remoteUpdated, &version.lastUpdated, &version.schema,
+		&version.enabled, &version.ready, &version.importCovers, &version.schema,
 	)
 	return version, err
 }

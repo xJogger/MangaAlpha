@@ -142,6 +142,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Get("/scans", s.listScans)
 		ar.Post("/scans", s.startScan)
 		ar.Post("/scans/{runID}/cancel", s.cancelScan)
+		ar.Get("/ingest-logs", s.listIngestLogs)
 		ar.Get("/cover-jobs", s.listCoverJobs)
 		ar.Post("/cover-jobs", s.startCoverJob)
 		ar.Post("/cover-jobs/{runID}/cancel", s.cancelCoverJob)
@@ -164,6 +165,12 @@ func (s *Server) adminRoutes(r chi.Router) {
 		ar.Put("/diagnostics/config", s.putDiagnosticsConfig)
 		ar.Get("/diagnostics/export", s.exportDiagnostics)
 		ar.Delete("/diagnostics", s.clearDiagnostics)
+
+		// Official feedback center status, code binding & submission
+		ar.Get("/feedback/status", s.getFeedbackStatus)
+		ar.Post("/feedback/bind", s.bindFeedbackCode)
+		ar.Delete("/feedback/bind", s.unbindFeedbackCode)
+		ar.Post("/feedback/submit", s.submitFeedback)
 
 		// Cross-platform release update detection & self-update
 		ar.Get("/update", s.getUpdateStatus)
@@ -864,6 +871,9 @@ func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
 	}
 	if s.scanner != nil {
 		s.scanner.CancelLibrary(ctx, libraryID)
+	}
+	if s.ingest != nil {
+		s.ingest.CancelLibrary(libraryID)
 	}
 	if s.covers != nil {
 		s.covers.CancelLibrary(ctx, libraryID)

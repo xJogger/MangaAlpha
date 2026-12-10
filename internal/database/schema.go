@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS series (
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_series_library_name ON series(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_series_library_relpath ON series(library_id, relative_path);
 CREATE INDEX IF NOT EXISTS idx_series_seen_scan ON series(library_id, seen_scan_id);
 
 CREATE TABLE IF NOT EXISTS books (
@@ -219,6 +220,7 @@ CREATE INDEX IF NOT EXISTS idx_books_series_number ON books(series_id, number_so
 CREATE INDEX IF NOT EXISTS idx_books_series_modified ON books(series_id, file_modified_at);
 CREATE INDEX IF NOT EXISTS idx_books_library_name ON books(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_books_library_size ON books(library_id, size);
+CREATE INDEX IF NOT EXISTS idx_books_library_parent_cid ON books(library_id, parent_cid);
 CREATE INDEX IF NOT EXISTS idx_books_seen_scan ON books(library_id, seen_scan_id);
 
 CREATE TABLE IF NOT EXISTS scan_series_staging (
@@ -732,7 +734,7 @@ CREATE TABLE IF NOT EXISTS library_metadata_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_prio ON library_metadata_sources(library_id, priority);
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_source ON library_metadata_sources(source_id);
-` + metadataUnionSchema
+` + metadataUnionSchema + externalIngestLogsSchema
 
 const effectiveBookNumberIndexes = `
 CREATE INDEX IF NOT EXISTS idx_books_series_eff_number ON books(series_id, effective_number_sort, name COLLATE NOCASE, id);
@@ -926,6 +928,27 @@ CREATE TABLE IF NOT EXISTS library_metadata_chain_state (
   chain_version TEXT NOT NULL DEFAULT '',
   applied_chain_version TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
+);
+`
+
+const externalIngestLogsSchema = `
+CREATE TABLE IF NOT EXISTS external_ingest_logs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  ingest_id TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL DEFAULT '',
+  library_id TEXT NOT NULL DEFAULT '',
+  library_name TEXT NOT NULL DEFAULT '',
+  provider_type TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'refresh',
+  paths_summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued',
+  series_added INTEGER NOT NULL DEFAULT 0,
+  books_added INTEGER NOT NULL DEFAULT 0,
+  books_removed INTEGER NOT NULL DEFAULT 0,
+  scrape_triggered INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL DEFAULT ''
 );
 `
 

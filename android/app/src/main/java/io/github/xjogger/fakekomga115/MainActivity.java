@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -29,6 +30,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -58,6 +60,7 @@ import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+import io.github.xjogger.fakekomga115.shell.WebViewCompat;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
 import org.json.JSONArray;
@@ -107,7 +110,17 @@ public final class MainActivity extends Activity {
     private int redirects;
     private Button retryButton;
     private Button browserButton;
+    private Button switchEinkButton;
+    private Button continueLegacyButton;
     private ServerOrigin browserFallback;
+    private int detectedChromiumMajor = WebViewCompat.UNKNOWN_CHROMIUM_MAJOR;
+    private boolean legacyWebViewBypassed;
+    private ServerOrigin pendingLegacyOrigin;
+    private String pendingLegacyGuard;
+    private boolean uiScriptSyntaxError;
+    private boolean pageConsoleSyntaxError;
+    private boolean syntaxErrorOverlayDismissed;
+    private boolean mainFramePageFinished;
     private final ReaderLaunchInterceptor reader = new ReaderLaunchInterceptor();
     private String readerReturnScript;
     private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
@@ -175,12 +188,19 @@ public final class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setTextColor(sysDark ? 0xFFEEF1F7 : 0xFF141923);
         statusPane.addView(status);
-        retryButton = actionButton("重试", this::retry);
-        statusPane.addView(retryButton);
-        statusPane.addView(actionButton("打开手机端设置", this::openSettings));
+        switchEinkButton = actionButton("切换电纸书极简书架（兼容旧机型）", this::switchToEinkShelf);
+        switchEinkButton.setSingleLine(false);
+        switchEinkButton.setVisibility(View.GONE);
+        statusPane.addView(switchEinkButton);
         browserButton = actionButton("在系统浏览器中打开", this::openBrowserFallback);
         browserButton.setVisibility(View.GONE);
         statusPane.addView(browserButton);
+        continueLegacyButton = actionButton("仍尝试继续打开", this::continueWithLegacyWebView);
+        continueLegacyButton.setVisibility(View.GONE);
+        statusPane.addView(continueLegacyButton);
+        retryButton = actionButton("重试", this::retry);
+        statusPane.addView(retryButton);
+        statusPane.addView(actionButton("打开手机端设置", this::openSettings));
 
         frame = new FrameLayout(this);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -322,7 +342,10 @@ public final class MainActivity extends Activity {
 
     private void showStatus(String message, boolean canRetry) {
         browserFallback = null;
+        browserButton.setText("在系统浏览器中打开");
         browserButton.setVisibility(View.GONE);
+        switchEinkButton.setVisibility(View.GONE);
+        continueLegacyButton.setVisibility(View.GONE);
         status.setText(message);
         retryButton.setVisibility(canRetry ? View.VISIBLE : View.GONE);
         if (viewerPane != null && viewerPane.getParent() == frame) {
@@ -337,6 +360,68 @@ public final class MainActivity extends Activity {
         if (mode == AppBootstrapPrefs.Mode.REMOTE) {
             browserFallback = target;
             browserButton.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void showLegacyWebViewGuidance(
+            ServerOrigin target, String guard, boolean local, int chromiumMajor, boolean syntaxError) {
+        if (web == null) {
+            pendingLegacyOrigin = target;
+            pendingLegacyGuard = guard;
+        } else {
+            pendingLegacyOrigin = null;
+            pendingLegacyGuard = null;
+        }
+        String message;
+        if (syntaxError) {
+            String versionHint = chromiumMajor > 0 ? "（检测到 Chromium v" + chromiumMajor + "）" : "";
+            message = local
+                    ? "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
+                            + "，无法正常运行标准书架。\n\n建议升级系统 Android System WebView 或 Chrome 后重试。"
+                    : "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
+                            + "，无法正常运行标准书架。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。";
+        } else {
+            message = local
+                    ? "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
+                            + "，标准书架需要 Chromium " + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR
+                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议升级系统 Android System WebView 或 Chrome 后重试，也可先尝试继续打开。"
+                    : "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
+                            + "，标准书架需要 Chromium " + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR
+                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。";
+        }
+        showStatus(message, false);
+        if (!local && mode == AppBootstrapPrefs.Mode.REMOTE) {
+            switchEinkButton.setVisibility(View.VISIBLE);
+            browserFallback = target;
+            browserButton.setText("用系统浏览器打开");
+            browserButton.setVisibility(View.VISIBLE);
+        }
+        continueLegacyButton.setVisibility(View.VISIBLE);
+    }
+
+    private void switchToEinkShelf() {
+        if (bootstrap == null || mode != AppBootstrapPrefs.Mode.REMOTE) return;
+        pendingLegacyOrigin = null;
+        pendingLegacyGuard = null;
+        bootstrap.setEinkMode(true);
+        applyMode();
+    }
+
+    private void continueWithLegacyWebView() {
+        legacyWebViewBypassed = true;
+        if (web != null) {
+            syntaxErrorOverlayDismissed = true;
+            frame.removeView(statusPane);
+            return;
+        }
+        ServerOrigin target = pendingLegacyOrigin;
+        String guard = pendingLegacyGuard;
+        pendingLegacyOrigin = null;
+        pendingLegacyGuard = null;
+        if (target != null) {
+            openWeb(target, guard);
+        } else {
+            retry();
         }
     }
 
@@ -505,6 +590,10 @@ public final class MainActivity extends Activity {
             return;
         }
         ServerOrigin target = ServerOrigin.parse(instance.origin());
+        if (web == null && pendingLegacyOrigin != null && pendingLegacyOrigin.url.equals(target.url)) {
+            pendingLegacyGuard = instance.token();
+            return;
+        }
         if (web == null || origin == null || !origin.url.equals(target.url)) {
             openWeb(target, instance.token());
         }
@@ -518,7 +607,8 @@ public final class MainActivity extends Activity {
         final String userAgent;
         WebView initializing = null;
         try {
-            if (WebView.getCurrentWebViewPackage() == null) {
+            PackageInfo webViewPackage = WebView.getCurrentWebViewPackage();
+            if (webViewPackage == null) {
                 showWebViewUnavailable(target);
                 return;
             }
@@ -532,7 +622,17 @@ public final class MainActivity extends Activity {
             settings.setAllowFileAccess(false);
             settings.setAllowContentAccess(false);
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-            userAgent = settings.getUserAgentString()
+            String rawUserAgent = settings.getUserAgentString();
+            int chromiumMajor = WebViewCompat.detectChromiumMajor(rawUserAgent, webViewPackage);
+            detectedChromiumMajor = chromiumMajor;
+            if (!einkMode && !legacyWebViewBypassed && WebViewCompat.isBelowSpaMinimum(chromiumMajor)) {
+                try { initializing.destroy(); } catch (UnsatisfiedLinkError | RuntimeException ignored) {}
+                DiagnosticsLog.append(this, "warn", "android_webview", "legacy_kernel_prompt",
+                        "CHROMIUM_" + chromiumMajor, "below_spa_min=" + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR);
+                showLegacyWebViewGuidance(target, guard, local, chromiumMajor, false);
+                return;
+            }
+            userAgent = (rawUserAgent == null ? "" : rawUserAgent)
                     + (local ? " FK115Android/1 FK115AndroidLocal/1" : " FK115Android/1");
             settings.setUserAgentString(userAgent);
             view.addJavascriptInterface(new AndroidBridge(), "FK115AndroidBridge");
@@ -645,6 +745,10 @@ public final class MainActivity extends Activity {
                     openExternal(Uri.parse(url));
                     return;
                 }
+                uiScriptSyntaxError = false;
+                pageConsoleSyntaxError = false;
+                syntaxErrorOverlayDismissed = false;
+                mainFramePageFinished = false;
                 mainFrameUrl = url;
             }
 
@@ -672,12 +776,19 @@ public final class MainActivity extends Activity {
             @Override public void onPageCommitVisible(WebView current, String url) {
                 if (web != current || !url.equals(mainFrameUrl) || url.equals(failedUrl)) return;
                 redirects = 0;
-                frame.removeView(statusPane);
+                if (!uiScriptSyntaxError || syntaxErrorOverlayDismissed || legacyWebViewBypassed) {
+                    frame.removeView(statusPane);
+                }
             }
 
             @Override public void onPageFinished(WebView current, String url) {
                 if (web == current && url.equals(mainFrameUrl) && !url.equals(failedUrl)) {
-                    frame.removeView(statusPane);
+                    mainFramePageFinished = true;
+                    if (!uiScriptSyntaxError || syntaxErrorOverlayDismissed || legacyWebViewBypassed) {
+                        frame.removeView(statusPane);
+                    } else if (!einkMode && !isWebReaderPage(url) && !isEinkPage(url)) {
+                        showLegacyWebViewGuidance(target, guard, local, detectedChromiumMajor, true);
+                    }
                     showPickedFolder();
                     syncSystemBarsFromPage(current, url);
                     if (isAuthPage(url)) {
@@ -691,9 +802,13 @@ public final class MainActivity extends Activity {
                             replayPendingProgress(null);
                         }
                         current.evaluateJavascript(ReaderLaunchInterceptor.SPA_SCRIPT, null);
-                        if (shouldInjectLegacyReaderReturn(local, url) && readerReturnScript != null) {
+                        if (shouldInjectLegacyReaderReturn(local, einkMode && !legacyShelf, url) && readerReturnScript != null) {
                             current.evaluateJavascript(readerReturnScript, null);
                         }
+                    }
+                    if (!einkMode && !legacyWebViewBypassed && pageConsoleSyntaxError && !uiScriptSyntaxError
+                            && !syntaxErrorOverlayDismissed && !isWebReaderPage(url) && !isEinkPage(url)) {
+                        verifySpaAppMountedAfterSyntaxError(current, target, guard, local, url);
                     }
                 }
             }
@@ -707,6 +822,40 @@ public final class MainActivity extends Activity {
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+                if (consoleMessage != null && web == view && !einkMode && !legacyWebViewBypassed
+                        && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    String msg = consoleMessage.message();
+                    String sourceId = consoleMessage.sourceId();
+                    boolean sameOriginSource = sourceId != null && !sourceId.isEmpty() && target.contains(sourceId);
+                    boolean knownModernChromium = detectedChromiumMajor >= WebViewCompat.MIN_SPA_CHROMIUM_MAJOR;
+                    if (sameOriginSource && WebViewCompat.isFatalUiSyntaxError(sourceId, msg)) {
+                        pageConsoleSyntaxError = true;
+                        if (!syntaxErrorOverlayDismissed
+                                && !isWebReaderPage(mainFrameUrl) && !isEinkPage(mainFrameUrl)) {
+                            if (knownModernChromium) {
+                                if (mainFramePageFinished && mainFrameUrl != null) {
+                                    verifySpaAppMountedAfterSyntaxError(view, target, guard, local, mainFrameUrl);
+                                }
+                            } else {
+                                uiScriptSyntaxError = true;
+                                DiagnosticsLog.append(MainActivity.this, "warn", "android_webview",
+                                        "ui_syntax_error", "SYNTAX_ERROR", "chromium=" + detectedChromiumMajor);
+                                showLegacyWebViewGuidance(target, guard, local, detectedChromiumMajor, true);
+                            }
+                        }
+                    } else if (WebViewCompat.isSyntaxErrorMessage(msg)
+                            && (sourceId == null || sourceId.isEmpty() || sameOriginSource)
+                            && !isWebReaderPage(mainFrameUrl) && !isEinkPage(mainFrameUrl)) {
+                        pageConsoleSyntaxError = true;
+                        if (mainFramePageFinished && !syntaxErrorOverlayDismissed && mainFrameUrl != null) {
+                            verifySpaAppMountedAfterSyntaxError(view, target, guard, local, mainFrameUrl);
+                        }
+                    }
+                }
+                return false;
+            }
+
             @Override public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
                 if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
                     result.cancel();
@@ -1002,8 +1151,41 @@ public final class MainActivity extends Activity {
                 }));
     }
 
+    private void verifySpaAppMountedAfterSyntaxError(
+            WebView current, ServerOrigin target, String guard, boolean local, String url) {
+        current.evaluateJavascript(
+                "(function(){var a=document.getElementById('app');"
+                        + "if(!a)return 'no-app';"
+                        + "if(typeof window.__mangaalphaOnReaderReturn==='function')return 'mounted';"
+                        + "var c=a.children;"
+                        + "if(!c||c.length===0)return 'unmounted';"
+                        + "if(c.length===1&&c[0].className&&c[0].className.indexOf('boot-splash')!==-1)return 'unmounted';"
+                        + "return 'mounted';})()",
+                result -> {
+                    if (web != current || einkMode || legacyWebViewBypassed || syntaxErrorOverlayDismissed
+                            || !url.equals(mainFrameUrl)) return;
+                    String state = result == null ? "" : result.replace("\"", "").trim();
+                    if ("unmounted".equals(state)) {
+                        uiScriptSyntaxError = true;
+                        DiagnosticsLog.append(MainActivity.this, "warn", "android_webview",
+                                "ui_app_unmounted", "SYNTAX_ERROR", "chromium=" + detectedChromiumMajor);
+                        showLegacyWebViewGuidance(target, guard, local, detectedChromiumMajor, true);
+                    }
+                });
+    }
+
     static boolean shouldInjectLegacyReaderReturn(boolean local, String url) {
-        return !local && !isWebReaderPage(url);
+        return shouldInjectLegacyReaderReturn(local, false, url);
+    }
+
+    static boolean shouldInjectLegacyReaderReturn(boolean local, boolean einkMode, String url) {
+        return !local && !einkMode && !isWebReaderPage(url) && !isEinkPage(url);
+    }
+
+    static boolean isEinkPage(String address) {
+        if (address == null) return false;
+        String path = Uri.parse(address).getPath();
+        return "/eink".equals(path) || (path != null && path.startsWith("/eink/"));
     }
 
     private static boolean isEinkShelf(String address) {
@@ -1023,6 +1205,10 @@ public final class MainActivity extends Activity {
     }
 
     private void loadMainFrame(WebView view, String url) {
+        uiScriptSyntaxError = false;
+        pageConsoleSyntaxError = false;
+        syntaxErrorOverlayDismissed = false;
+        mainFramePageFinished = false;
         mainFrameUrl = url;
         view.loadUrl(url, Collections.singletonMap(ServerHttp.DEVICE_ID_HEADER, bootstrap.deviceId()));
     }
@@ -1060,6 +1246,13 @@ public final class MainActivity extends Activity {
         failedUrl = null;
         mainFrameUrl = null;
         pendingFolder = null;
+        pendingLegacyOrigin = null;
+        pendingLegacyGuard = null;
+        uiScriptSyntaxError = false;
+        pageConsoleSyntaxError = false;
+        syntaxErrorOverlayDismissed = false;
+        mainFramePageFinished = false;
+        detectedChromiumMajor = WebViewCompat.UNKNOWN_CHROMIUM_MAJOR;
         origin = null;
         if (webRequests != null) webRequests.close();
         webRequests = null;

@@ -15,7 +15,7 @@ import (
 
 const (
 	tankobonSeriesBatchSize     = 50
-	tankobonBackfillAlgoVersion = "v4"
+	tankobonBackfillAlgoVersion = "v5"
 )
 
 func tankobonBackfillSignature(status ArchiveStatus) string {
@@ -99,7 +99,7 @@ const visibleTankobonLibrary = `l.enabled=1 AND NOT EXISTS (
 
 func (s *Service) tankobonSeriesBatch(ctx context.Context, after int64, plan tankobonBackfillPlan) ([]tankobonSeriesRow, error) {
 	rows, err := s.store.DB().QueryContext(ctx, `
-SELECT sm.rowid, s.id, s.library_id, s.one_shot, s.one_shot_override, s.books_count, sm.bgm_subject_id
+SELECT sm.rowid, s.id, s.library_id, s.name, s.relative_path, s.one_shot, s.one_shot_override, s.books_count, sm.bgm_subject_id
 FROM series_metadata sm CROSS JOIN series s ON s.id=sm.series_id
 JOIN libraries l ON l.id=s.library_id
 WHERE sm.rowid>? AND sm.bgm_subject_id>0 AND `+visibleTankobonLibrary+`
@@ -111,7 +111,7 @@ ORDER BY sm.rowid LIMIT ?`, after, tankobonSeriesBatchSize)
 	batch := make([]tankobonSeriesRow, 0, tankobonSeriesBatchSize)
 	for rows.Next() {
 		var row tankobonSeriesRow
-		if err := rows.Scan(&row.rowID, &row.ID, &row.LibraryID, &row.OneShot, &row.OneShotOverride, &row.BooksCount, &row.subjectID); err != nil {
+		if err := rows.Scan(&row.rowID, &row.ID, &row.LibraryID, &row.Name, &row.RelativePath, &row.OneShot, &row.OneShotOverride, &row.BooksCount, &row.subjectID); err != nil {
 			return nil, err
 		}
 		chain, ok := plan.chains[row.LibraryID]
@@ -346,7 +346,7 @@ func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map
 			}
 		}
 		relations := items[target.subjectID]
-		if len(relations.Tankobons) == 0 && len(relations.Related) == 0 && target.BooksCount != 1 {
+		if len(relations.Tankobons) == 0 && len(relations.Related) == 0 && len(relations.Versions) == 0 && target.BooksCount != 1 {
 			continue
 		}
 		volumes := make([]VolumeMatchBook, 0, len(batch))
@@ -355,7 +355,7 @@ func diffTankobonBatch(ctx context.Context, books []tankobonBookRow, targets map
 			volumes = append(volumes, book.VolumeMatchBook)
 			byID[book.BookID] = book
 		}
-		matches := MatchBooksToSeriesRelations(target.subjectID, target.EffectiveOneShot(), volumes, relations)
+		matches := MatchBooksToSeriesRelationsWithContext(target.subjectID, target.EffectiveOneShot(), target.Name, target.RelativePath, volumes, relations)
 		if len(matches) != 0 {
 			matchedSeries++
 		}
