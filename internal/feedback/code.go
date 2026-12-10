@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -126,8 +127,11 @@ func GenerateCode() (string, error) {
 	return FormatCode(CodePrefix + body20 + string(chk[:]))
 }
 
-// containsFeedbackCodeLeak reports whether free-form user text contains a feedback code prefix
-// or the currently bound canonical code (including hyphen/whitespace-separated variants).
+var reCompactFeedbackCode = regexp.MustCompile(`MAFB[0-9A-HJKMNP-TV-Z]{24}`)
+
+// containsFeedbackCodeLeak reports whether free-form user text contains a feedback code prefix,
+// any 28-character Crockford Base32 MAFB code (even without hyphens or separated by whitespace),
+// or the currently bound canonical code.
 func containsFeedbackCodeLeak(text, boundCanonical string) bool {
 	if text == "" {
 		return false
@@ -136,19 +140,20 @@ func containsFeedbackCodeLeak(text, boundCanonical string) bool {
 	if strings.Contains(upper, "MAFB-") {
 		return true
 	}
+	var compact strings.Builder
+	compact.Grow(len(upper))
+	for _, r := range upper {
+		if !unicode.IsSpace(r) && r != '-' {
+			compact.WriteRune(r)
+		}
+	}
+	compactStr := compact.String()
+	if reCompactFeedbackCode.MatchString(compactStr) {
+		return true
+	}
 	if boundCanonical != "" {
 		target := strings.ToUpper(boundCanonical)
-		if strings.Contains(upper, target) {
-			return true
-		}
-		var compact strings.Builder
-		compact.Grow(len(upper))
-		for _, r := range upper {
-			if !unicode.IsSpace(r) && r != '-' {
-				compact.WriteRune(r)
-			}
-		}
-		if strings.Contains(compact.String(), target) {
+		if strings.Contains(upper, target) || strings.Contains(compactStr, target) {
 			return true
 		}
 	}

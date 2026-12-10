@@ -26,6 +26,7 @@ import {
     useReaderSettingsStore,
 } from '@/features/reader/stores/ReaderStore.ts';
 import {
+    cancelBubbleDetection,
     detectClickCandidateSync,
     detectForImage,
     detectLocalForImage,
@@ -308,8 +309,11 @@ export const ReaderBubbleMagnifier = ({
             close();
             setOutlines([]);
             setHovered(null);
+            cancelBubbleDetection();
         }
     }, [close, settings.enabled]);
+
+    useEffect(() => () => cancelBubbleDetection(), []);
 
     // Any navigation, layout or filter change invalidates the crop, so close
     // instead of showing a stale bubble from the previous page.
@@ -417,8 +421,11 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [openLocalAt, scrollElementRef, settings.enabled]);
 
+    const hasPopup = Boolean(popup);
+
     // Keep popups and outlines aligned while scrolling, resizing, or zooming.
     useEffect(() => {
+        if (!settings.enabled && !hasPopup) return () => {};
         const element = scrollElementRef.current;
         if (!element) return () => {};
         let frame = 0;
@@ -444,7 +451,7 @@ export const ReaderBubbleMagnifier = ({
             window.visualViewport?.removeEventListener('resize', schedule);
             window.visualViewport?.removeEventListener('scroll', schedule);
         };
-    }, [bumpLayout, close, scrollElementRef]);
+    }, [bumpLayout, close, hasPopup, scrollElementRef, settings.enabled]);
 
     // Close on a decisive continuous-mode scroll or when the page src changes.
     useEffect(() => {
@@ -458,13 +465,16 @@ export const ReaderBubbleMagnifier = ({
                 close();
             }
         };
-        const observer = new MutationObserver(() => {
+        const handleSourceChange = () => {
             if (getBubbleDetectorSourceToken(popup.img) !== popup.token) close();
-        });
+        };
+        const observer = new MutationObserver(handleSourceChange);
         observer.observe(popup.img, { attributes: true, attributeFilter: ['src'] });
+        popup.img.addEventListener('load', handleSourceChange);
         element?.addEventListener('scroll', handleScroll, { passive: true });
         return () => {
             observer.disconnect();
+            popup.img.removeEventListener('load', handleSourceChange);
             element?.removeEventListener('scroll', handleScroll, false);
             startLeft = 0;
             startTop = 0;
@@ -478,9 +488,12 @@ export const ReaderBubbleMagnifier = ({
             return () => {};
         }
         let cancelled = false;
-        const timer = setTimeout(() => {
+        let scanSeq = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const runScan = () => {
             const element = scrollElementRef.current;
-            if (!element) return;
+            if (!element || cancelled) return;
+            const seq = ++scanSeq;
             const images = Array.from(element.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'))
                 .filter(isVisibleImage)
                 .slice(0, 4);
@@ -503,15 +516,73 @@ export const ReaderBubbleMagnifier = ({
                 }),
             )
                 .then((groups) => {
-                    if (cancelled) return;
+                    if (cancelled || seq !== scanSeq) return;
                     const next = groups.flat().filter((entry): entry is OutlineEntry => entry !== null).slice(0, 100);
                     setOutlines(next);
                 })
                 .catch(() => {});
-        }, 180);
+        };
+        const scheduleScan = () => {
+            if (cancelled) return;
+            if (timer !== undefined) clearTimeout(timer);
+            timer = setTimeout(() => {
+                timer = undefined;
+                runScan();
+            }, 180);
+        };
+        scheduleScan();
+
+        const element = scrollElementRef.current;
+        const handleImageLoad = (event: Event) => {
+            const target = event.target;
+            if (target instanceof HTMLImageElement && target.dataset.readerPageImage === 'true') {
+                scheduleScan();
+            }
+        };
+        let observer: MutationObserver | null = null;
+        if (element) {
+            element.addEventListener('load', handleImageLoad, true);
+            observer = new MutationObserver((mutations) => {
+                for (const mutation of mutations) {
+                    if (mutation.type === 'attributes') {
+                        const target = mutation.target;
+                        if (target instanceof HTMLImageElement && target.dataset.readerPageImage === 'true') {
+                            scheduleScan();
+                            return;
+                        }
+                    } else if (mutation.type === 'childList') {
+                        for (const nodes of [mutation.addedNodes, mutation.removedNodes]) {
+                            for (const node of Array.from(nodes)) {
+                                if (node instanceof HTMLImageElement && node.dataset.readerPageImage === 'true') {
+                                    scheduleScan();
+                                    return;
+                                }
+                                if (
+                                    node instanceof Element &&
+                                    node.querySelector('img[data-reader-page-image="true"]')
+                                ) {
+                                    scheduleScan();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            observer.observe(element, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['src'],
+            });
+        }
         return () => {
             cancelled = true;
-            clearTimeout(timer);
+            if (timer !== undefined) clearTimeout(timer);
+            if (element) {
+                element.removeEventListener('load', handleImageLoad, true);
+            }
+            observer?.disconnect();
         };
     }, [
         scrollElementRef,
@@ -662,13 +733,15 @@ export const ReaderBubbleMagnifier = ({
             viewportWidth: viewport.width,
             viewportHeight: viewport.height,
             insets,
+            margin: 8,
+            reservedLeft,
             zoom: settings.zoom,
             padding: 12,
             minCardWidth: 176,
             footerHeight: 40,
             devicePixelRatio: window.devicePixelRatio || 1,
         });
-    }, [bubble?.rect.w, crop, insets, settings.zoom, sourceRect, viewport]);
+    }, [bubble?.rect.w, crop, insets, reservedLeft, settings.zoom, sourceRect, viewport]);
     const placement = useMemo(() => {
         if (!sourceRect || !scaleResult) return null;
         // `position: fixed` is relative to the layout viewport, while inset and
@@ -782,14 +855,16 @@ export const ReaderBubbleMagnifier = ({
                 const hit = findBubbleAt(candidate.bubbles, siblingPoint.x, siblingPoint.y, 24);
                 if (!hit) continue;
                 const index = candidate.bubbles.indexOf(hit);
-                setPopup({
+                const next: OpenPopup = {
                     img,
                     bubbles: candidate.bubbles,
                     index: index >= 0 ? index : candidate.index,
                     token: getBubbleDetectorSourceToken(img),
                     point: siblingPoint,
                     localOnly: false,
-                });
+                };
+                setPopup(next);
+                refineWithFullPage(next);
                 return;
             }
         }
@@ -895,8 +970,6 @@ export const ReaderBubbleMagnifier = ({
                             top: placement.y,
                             width: scaleResult.cardWidth,
                             height: scaleResult.cardHeight,
-                            maxWidth: 'calc(100vw - 24px)',
-                            maxHeight: 'calc(100vh - 24px)',
                             boxSizing: 'border-box',
                             p: '12px',
                             display: 'flex',

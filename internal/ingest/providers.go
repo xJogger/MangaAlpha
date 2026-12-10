@@ -63,7 +63,7 @@ SELECT file_modified_at FROM series WHERE library_id=? AND cid=? AND one_shot=0 
 	return time.Time{}, false
 }
 
-func (c *Coordinator) existingParentCIDsInLocalScope(ctx context.Context, libraryID, relDir string, recursive bool) ([]string, error) {
+func (c *Coordinator) existingParentCIDsInLocalScope(ctx context.Context, libraryID, relDir string, recursive, enforceDepthCap bool) ([]string, error) {
 	if !recursive {
 		var exists bool
 		if err := c.store.DB().QueryRowContext(ctx, `
@@ -97,45 +97,93 @@ SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, library
 		if err := rows.Scan(&pcid); err != nil {
 			return nil, err
 		}
-		if relDirDepth(pcid)-baseDepth <= MaxRecursiveDepth {
+		if !enforceDepthCap || relDirDepth(pcid)-baseDepth <= MaxRecursiveDepth {
 			out = append(out, pcid)
 		}
 	}
 	return out, rows.Err()
 }
 
-func (c *Coordinator) existing115ParentCIDsForPath(ctx context.Context, lib database.Library, rootName, relPath string, recursive bool) ([]string, error) {
-	fullRel := rootName
-	if relPath != "" && relPath != "." {
-		fullRel = path.Join(rootName, relPath)
+func normalize115RelDir(raw string) string {
+	cleaned := strings.Trim(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "/")
+	if cleaned == "" || cleaned == "." {
+		return ""
 	}
+	cleaned = path.Clean(cleaned)
+	if cleaned == "." || cleaned == "/" {
+		return ""
+	}
+	return strings.Trim(cleaned, "/")
+}
+
+func (c *Coordinator) existing115ParentCIDsForPath(ctx context.Context, lib database.Library, rootName, relPath string, recursive, enforceDepthCap bool) ([]string, error) {
+	fullRel := normalize115RelDir(rootName)
+	relClean := normalize115RelDir(relPath)
+	if relClean != "" {
+		if fullRel == "" {
+			fullRel = relClean
+		} else {
+			fullRel = path.Join(fullRel, relClean)
+		}
+	}
+	return c.existing115ParentCIDsForFullRel(ctx, lib.ID, fullRel, recursive, enforceDepthCap)
+}
+
+func (c *Coordinator) existing115ParentCIDsForFullRel(ctx context.Context, libraryID, fullRel string, recursive, enforceDepthCap bool) ([]string, error) {
+	fullRel = normalize115RelDir(fullRel)
 	var query string
 	var args []any
-	if !recursive {
-		query = `SELECT DISTINCT cid FROM series WHERE library_id=? AND relative_path=? AND one_shot=0
-UNION
-SELECT DISTINCT b.parent_cid FROM series s JOIN books b ON b.series_id=s.id
-WHERE s.library_id=? AND s.one_shot=1 AND s.relative_path>=? AND s.relative_path<?`
-		args = []any{lib.ID, fullRel, lib.ID, fullRel + "/", fullRel + "0"}
+	if fullRel == "" {
+		query = `SELECT DISTINCT b.parent_cid,
+CASE WHEN s.one_shot=1 THEN s.relative_path ELSE s.relative_path || '/_' END AS book_like_rel
+FROM series s JOIN books b ON b.series_id=s.id
+WHERE s.library_id=?`
+		args = []any{libraryID}
 	} else {
-		query = `SELECT DISTINCT b.parent_cid FROM series s JOIN books b ON b.series_id=s.id
+		query = `SELECT DISTINCT b.parent_cid,
+CASE WHEN s.one_shot=1 THEN s.relative_path ELSE s.relative_path || '/_' END AS book_like_rel
+FROM series s JOIN books b ON b.series_id=s.id
 WHERE s.library_id=? AND (s.relative_path=? OR (s.relative_path>=? AND s.relative_path<?))`
-		args = []any{lib.ID, fullRel, fullRel + "/", fullRel + "0"}
+		args = []any{libraryID, fullRel, fullRel + "/", fullRel + "0"}
 	}
 	rows, err := c.store.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	baseDepth := relDirDepth(fullRel)
+	seen := make(map[string]struct{})
 	var out []string
 	for rows.Next() {
-		var pcid string
-		if err := rows.Scan(&pcid); err != nil {
+		var pcid, bookLikeRel string
+		if err := rows.Scan(&pcid, &bookLikeRel); err != nil {
 			return nil, err
 		}
-		if pcid != "" {
-			out = append(out, pcid)
+		if pcid == "" {
+			continue
 		}
+		bookLikeRel = strings.ReplaceAll(strings.TrimSpace(bookLikeRel), "\\", "/")
+		dirRel := normalize115RelDir(path.Dir(bookLikeRel))
+		if !recursive {
+			if dirRel != fullRel {
+				continue
+			}
+		} else {
+			if fullRel != "" && dirRel != fullRel && !strings.HasPrefix(dirRel, fullRel+"/") {
+				continue
+			}
+			if enforceDepthCap {
+				depth := relDirDepth(dirRel) - baseDepth
+				if depth < 0 || depth > MaxRecursiveDepth {
+					continue
+				}
+			}
+		}
+		if _, dup := seen[pcid]; dup {
+			continue
+		}
+		seen[pcid] = struct{}{}
+		out = append(out, pcid)
 	}
 	return out, rows.Err()
 }
@@ -208,7 +256,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	entries, err := localfs.ListDirectory(rootClean, relDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive)
+			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive, false)
 			if qErr != nil {
 				return nil, qErr
 			}
@@ -354,7 +402,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	// On recursive refresh, only remove previously indexed child directories when traversal
 	// completed without hitting MaxRecursiveDirs; otherwise unvisited live directories could be wiped.
 	if entry.recursive && !truncated {
-		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true)
+		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true, true)
 		if qErr == nil {
 			for _, pcid := range existingParents {
 				if _, seen := visitedRel[pcid]; !seen {
@@ -425,7 +473,7 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 	entries, err := c.webdav.ListDirectory(ctx, account, targetRemote, rootRemote)
 	if err != nil {
 		if errors.Is(err, webdav.ErrNotFound) {
-			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive)
+			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive, false)
 			if qErr != nil {
 				return nil, qErr
 			}
@@ -543,7 +591,7 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 	}
 
 	if entry.recursive && !truncated {
-		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true)
+		existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, true, true)
 		if qErr == nil {
 			for _, pcid := range existingParents {
 				if _, seen := visitedRel[pcid]; !seen {
@@ -590,12 +638,26 @@ func (c *Coordinator) collect115Dirs(
 		}
 		var parentCIDs []string
 		if entry.target.isCID {
-			var exists bool
-			if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
-				return nil, false, "", err
+			if entry.recursive {
+				var seriesRel string
+				if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&seriesRel); err == nil && strings.TrimSpace(seriesRel) != "" {
+					var qErr error
+					parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, seriesRel, true, false)
+					if qErr != nil {
+						return nil, false, "", qErr
+					}
+				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, false, "", err
+				}
 			}
-			if exists {
-				parentCIDs = []string{entry.target.cid}
+			if len(parentCIDs) == 0 {
+				var exists bool
+				if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
+					return nil, false, "", err
+				}
+				if exists {
+					parentCIDs = []string{entry.target.cid}
+				}
 			}
 		} else if rootInfo, rErr := c.cached115RootPath(ctx, lib, false); rErr == nil {
 			rootName := rootInfo.rootName
@@ -603,7 +665,7 @@ func (c *Coordinator) collect115Dirs(
 				rootName = lib.Name
 			}
 			var qErr error
-			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive)
+			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive, false)
 			if qErr != nil {
 				return nil, false, "", qErr
 			}
@@ -678,6 +740,7 @@ func (c *Coordinator) collect115Dirs(
 		depth   int
 	}
 	visitedCID := map[string]bool{detail.ID: true}
+	listedCID := map[string]bool{}
 	queue := []queueItem{{
 		cid:     detail.ID,
 		name:    startDirName,
@@ -691,6 +754,7 @@ func (c *Coordinator) collect115Dirs(
 		notReady        bool
 		notReadyReasons []string
 		completeNames   = make(map[string]struct{})
+		truncated       bool
 	)
 
 	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
@@ -720,9 +784,13 @@ func (c *Coordinator) collect115Dirs(
 		var comics []database.ScopedRefreshFile
 		for _, f := range files {
 			if f.IsDir {
-				if entry.recursive && cur.depth < MaxRecursiveDepth && len(out)+len(queue) < MaxRecursiveDirs {
+				if entry.recursive && cur.depth < MaxRecursiveDepth {
 					childCID := strings.TrimSpace(f.ID)
 					if childCID == "" || visitedCID[childCID] {
+						continue
+					}
+					if len(out)+1+len(queue) >= MaxRecursiveDirs {
+						truncated = true
 						continue
 					}
 					visitedCID[childCID] = true
@@ -765,6 +833,35 @@ func (c *Coordinator) collect115Dirs(
 			ModifiedAt:   cur.modTime,
 			Files:        comics,
 		})
+		listedCID[cur.cid] = true
+	}
+	if len(queue) > 0 {
+		truncated = true
+	}
+
+	// On recursive refresh, remove previously indexed child directories within MaxRecursiveDepth
+	// only when traversal completed without hitting MaxRecursiveDirs.
+	if entry.recursive && !truncated {
+		existingParents, qErr := c.existing115ParentCIDsForFullRel(ctx, lib.ID, startRelPath, true, true)
+		if qErr != nil {
+			return nil, false, "", qErr
+		}
+		var missingParents []string
+		for _, pcid := range existingParents {
+			if !listedCID[pcid] {
+				missingParents = append(missingParents, pcid)
+			}
+		}
+		if len(missingParents) > 0 {
+			if !listedCID[lib.RootCID] {
+				if err := probe115RootNonEmpty(); err != nil {
+					return nil, false, "", err
+				}
+			}
+			for _, pcid := range missingParents {
+				out = append(out, database.ScopedRefreshDir{ParentCID: pcid, Files: nil})
+			}
+		}
 	}
 
 	// Verify all expected files are present and complete.

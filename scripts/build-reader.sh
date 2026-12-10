@@ -52,7 +52,7 @@ tar -xzf "${TARBALL}" -C "${WORK_DIR}" --strip-components=1
 echo "==> Applying Komga REST host adapter..."
 PYTHON_BIN=""
 for candidate in python3 python; do
-  if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import sys' >/dev/null 2>&1; then
+  if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
     PYTHON_BIN="${candidate}"
     break
   fi

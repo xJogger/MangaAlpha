@@ -34,6 +34,13 @@ export interface ObjectPosition {
     py: number;
 }
 
+export interface PositionComponent {
+    /** Pixel offset from the container start edge (used for `px` values). */
+    pxOffset: number;
+    /** Fractional ratio of the remaining letterbox space (0..1 for keywords/%). */
+    ratio: number;
+}
+
 const POSITION_KEYWORDS: Record<string, number> = {
     left: 0,
     top: 0,
@@ -42,19 +49,43 @@ const POSITION_KEYWORDS: Record<string, number> = {
     bottom: 1,
 };
 
-function parsePositionComponent(value: string): number | null {
+const CENTER_COMPONENT: PositionComponent = { pxOffset: 0, ratio: 0.5 };
+
+export function parsePositionComponent(value: string): PositionComponent | null {
     const normalized = value.trim().toLowerCase();
-    if (normalized in POSITION_KEYWORDS) return POSITION_KEYWORDS[normalized];
+    if (normalized in POSITION_KEYWORDS) {
+        return { pxOffset: 0, ratio: POSITION_KEYWORDS[normalized] };
+    }
     if (normalized.endsWith('%')) {
         const percentage = Number.parseFloat(normalized);
-        return Number.isFinite(percentage) ? percentage / 100 : null;
+        return Number.isFinite(percentage) ? { pxOffset: 0, ratio: percentage / 100 } : null;
     }
     if (normalized.endsWith('px')) {
         const pixels = Number.parseFloat(normalized);
-        return Number.isFinite(pixels) ? pixels : null;
+        return Number.isFinite(pixels) ? { pxOffset: pixels, ratio: 0 } : null;
     }
     const number = Number.parseFloat(normalized);
-    return Number.isFinite(number) ? number : null;
+    return Number.isFinite(number) ? { pxOffset: 0, ratio: number } : null;
+}
+
+export function parseObjectPositionComponents(
+    value: string | null | undefined,
+): { x: PositionComponent; y: PositionComponent } {
+    if (!value) return { x: { ...CENTER_COMPONENT }, y: { ...CENTER_COMPONENT } };
+    const parts = value.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return { x: { ...CENTER_COMPONENT }, y: { ...CENTER_COMPONENT } };
+    if (parts.length === 1) {
+        const single = parsePositionComponent(parts[0]);
+        const normalized = parts[0].toLowerCase();
+        if (normalized === 'top' || normalized === 'bottom') {
+            return { x: { ...CENTER_COMPONENT }, y: single ?? { ...CENTER_COMPONENT } };
+        }
+        return { x: single ?? { ...CENTER_COMPONENT }, y: { ...CENTER_COMPONENT } };
+    }
+    return {
+        x: parsePositionComponent(parts[0]) ?? { ...CENTER_COMPONENT },
+        y: parsePositionComponent(parts[1]) ?? { ...CENTER_COMPONENT },
+    };
 }
 
 /**
@@ -62,20 +93,10 @@ function parsePositionComponent(value: string): number | null {
  * `"50% 50%"`, `"left center"`, `"left"`, `"0px 100%"`, etc.
  */
 export function parseObjectPosition(value: string | null | undefined): ObjectPosition {
-    if (!value) return { px: 0.5, py: 0.5 };
-    const parts = value.trim().split(/\s+/).filter(Boolean);
-    if (parts.length === 0) return { px: 0.5, py: 0.5 };
-    if (parts.length === 1) {
-        const single = parsePositionComponent(parts[0]);
-        const normalized = parts[0].toLowerCase();
-        if (normalized === 'top' || normalized === 'bottom') {
-            return { px: 0.5, py: single ?? 0.5 };
-        }
-        return { px: single ?? 0.5, py: 0.5 };
-    }
+    const { x, y } = parseObjectPositionComponents(value);
     return {
-        px: parsePositionComponent(parts[0]) ?? 0.5,
-        py: parsePositionComponent(parts[1]) ?? 0.5,
+        px: x.ratio,
+        py: y.ratio,
     };
 }
 
@@ -104,10 +125,10 @@ export function computeImageContentRect(
     } catch {
         // Detached or cross-document element: fall back to centered content.
     }
-    const { px, py } = parseObjectPosition(objectPosition);
+    const { x: posX, y: posY } = parseObjectPositionComponents(objectPosition);
     return {
-        x: rect.left + (rect.width - w) * px,
-        y: rect.top + (rect.height - h) * py,
+        x: rect.left + posX.pxOffset + (rect.width - w) * posX.ratio,
+        y: rect.top + posY.pxOffset + (rect.height - h) * posY.ratio,
         w,
         h,
         scale,
@@ -205,6 +226,10 @@ export interface PopupScaleInput {
     viewportWidth: number;
     viewportHeight: number;
     insets?: Partial<PopupInsets>;
+    /** Outer margin on each viewport side matching `choosePopupPlacement`. Defaults to 0. */
+    margin?: number;
+    /** Optional nav bar width reserved on the left on desktop. Defaults to 0. */
+    reservedLeft?: number;
     zoom: BubbleMagnifierZoom;
     /** CSS padding inside the card around the canvas. */
     padding?: number;
@@ -245,8 +270,10 @@ export function computePopupScale(input: PopupScaleInput): PopupScaleResult {
     const minCardWidth = Math.max(0, input.minCardWidth ?? 0);
     const footerHeight = Math.max(0, input.footerHeight ?? 0);
     const insets = normalizeInsets(input.insets);
-    const availW = Math.max(1, input.viewportWidth - insets.left - insets.right);
-    const availH = Math.max(1, input.viewportHeight - insets.top - insets.bottom);
+    const margin = Math.max(0, input.margin ?? 0);
+    const reservedLeft = Math.max(0, input.reservedLeft ?? 0);
+    const availW = Math.max(1, input.viewportWidth - insets.left - insets.right - reservedLeft - margin * 2);
+    const availH = Math.max(1, input.viewportHeight - insets.top - insets.bottom - margin * 2);
     const innerAvailW = Math.max(1, availW - 2 * padding);
     const innerAvailH = Math.max(1, availH - 2 * padding - footerHeight);
     const contentW = Math.max(1, input.cropWidth * Math.max(0.01, input.contentScale));
@@ -397,9 +424,9 @@ export function findBubbleAt(
         if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) {
             return bubble;
         }
-        const cx = rect.x + rect.w / 2;
-        const cy = rect.y + rect.h / 2;
-        const distance = Math.hypot(x - cx, y - cy);
+        const dx = Math.max(rect.x - x, 0, x - (rect.x + rect.w));
+        const dy = Math.max(rect.y - y, 0, y - (rect.y + rect.h));
+        const distance = Math.hypot(dx, dy);
         if (distance <= toleranceNatural && distance < bestDistance) {
             best = bubble;
             bestDistance = distance;

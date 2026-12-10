@@ -1,0 +1,1237 @@
+{
+  "schemaVersion": 1,
+  "generator": "scripts/export-filter-golden.cjs",
+  "conventions": {
+    "pixelFormat": "RGBA8_STRAIGHT",
+    "hexEncoding": "lowercase_rrggbbaa_row_major",
+    "quantization": "round(clamp(v, 0, 1) * 255)",
+    "luma": "BT.709(0.2126, 0.7152, 0.0722)",
+    "descreenSigma": "0.3 + (descreen / 100) * 2.4",
+    "colorOrder": [
+      "level",
+      "hsv",
+      "colorSelect",
+      "monochrome",
+      "colorTone",
+      "basic"
+    ],
+    "spatialOrder": [
+      "descreen",
+      "resample",
+      "usm"
+    ]
+  },
+  "presets": {
+    "reset": {
+      "antiMoire": {
+        "enabled": false,
+        "interpolation": "lanczos3",
+        "descreen": 25,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "level": {
+        "enabled": false,
+        "black": 0,
+        "white": 100,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "pureAntiMoire": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "mitchell",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "level": {
+        "enabled": false,
+        "black": 0,
+        "white": 100,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "antiMoire": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "lanczos3",
+        "descreen": 25,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "level": {
+        "enabled": false,
+        "black": 0,
+        "white": 100,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "strongDescreen": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "mitchell",
+        "descreen": 55,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 35,
+        "sharpenRadius": 1.4,
+        "sharpenThreshold": 6
+      },
+      "level": {
+        "enabled": true,
+        "black": 4,
+        "white": 96,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "bwClean": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "lanczos3",
+        "descreen": 25,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "level": {
+        "enabled": true,
+        "black": 10,
+        "white": 90,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": true,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "warmPaper": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "lanczos3",
+        "descreen": 18,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 28,
+        "sharpenRadius": 1.1,
+        "sharpenThreshold": 5
+      },
+      "level": {
+        "enabled": false,
+        "black": 0,
+        "white": 100,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": true,
+        "darkColor": "#1f1b16",
+        "lightColor": "#f2ead9",
+        "toneAmount": 55,
+        "desaturation": 85
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    },
+    "nightSoft": {
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "lanczos3",
+        "descreen": 18,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 28,
+        "sharpenRadius": 1.1,
+        "sharpenThreshold": 5
+      },
+      "level": {
+        "enabled": true,
+        "black": 0,
+        "white": 100,
+        "center": 48,
+        "minimum": 4,
+        "maximum": 84
+      },
+      "monochrome": {
+        "enabled": false,
+        "intensity": 100,
+        "tintColor": "#ffffff"
+      },
+      "colorTone": {
+        "enabled": false,
+        "darkColor": "#1c1917",
+        "lightColor": "#f3ead8",
+        "toneAmount": 60,
+        "desaturation": 80
+      },
+      "hsv": {
+        "enabled": false,
+        "hue": 0,
+        "saturation": 0,
+        "value": 0
+      },
+      "colorSelect": {
+        "enabled": false,
+        "hue": 15,
+        "range": 10,
+        "curve": 10
+      }
+    }
+  },
+  "presetSignatures": {
+    "reset": "none",
+    "pureAntiMoire": "am:mitchell:0:0:0:45:1.2:4",
+    "antiMoire": "am:lanczos3:25:0:1:45:1.2:4",
+    "strongDescreen": "am:mitchell:55:0:1:35:1.4:6|lv:4:96:50:0:100",
+    "bwClean": "am:lanczos3:25:0:1:45:1.2:4|lv:10:90:50:0:100|mono:100:#ffffff",
+    "warmPaper": "am:lanczos3:18:0:1:28:1.1:5|tone:#1f1b16:#f2ead9:55:85",
+    "nightSoft": "am:lanczos3:18:0:1:28:1.1:5|lv:0:100:48:4:84"
+  },
+  "levelLutCases": [
+    {
+      "id": "bwClean",
+      "level": {
+        "enabled": true,
+        "black": 10,
+        "white": 90,
+        "center": 50,
+        "minimum": 0,
+        "maximum": 100
+      },
+      "lut": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4,6,7,8,9,11,12,13,14,16,17,18,19,21,22,23,24,26,27,28,29,31,32,33,34,36,37,38,39,41,42,43,44,46,47,48,49,51,52,53,54,56,57,58,59,61,62,63,64,66,67,68,69,71,72,73,74,76,77,78,79,81,82,83,84,86,87,88,89,91,92,93,94,96,97,98,99,101,102,103,104,106,107,108,109,111,112,113,114,116,117,118,119,121,122,123,124,126,127,128,129,131,132,133,134,136,137,138,139,141,142,143,144,146,147,148,149,151,152,153,154,156,157,158,159,161,162,163,164,166,167,168,169,171,172,173,174,176,177,178,179,181,182,183,184,186,187,188,189,191,192,193,194,196,197,198,199,201,202,203,204,206,207,208,209,211,212,213,214,216,217,218,219,221,222,223,224,226,227,228,229,231,232,233,234,236,237,238,239,241,242,243,244,246,247,248,249,251,252,253,254,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255]
+    },
+    {
+      "id": "nightSoft",
+      "level": {
+        "enabled": true,
+        "black": 0,
+        "white": 100,
+        "center": 48,
+        "minimum": 4,
+        "maximum": 84
+      },
+      "lut": [10,11,12,13,14,15,15,16,17,18,19,20,21,21,22,23,24,25,26,27,28,28,29,30,31,32,33,34,34,35,36,37,38,39,40,41,41,42,43,44,45,46,47,47,48,49,50,51,52,53,54,54,55,56,57,58,59,60,60,61,62,63,64,65,66,67,67,68,69,70,71,72,73,73,74,75,76,77,78,79,80,80,81,82,83,84,85,86,86,87,88,89,90,91,92,93,93,94,95,96,97,98,99,99,100,101,102,103,104,105,106,106,107,108,109,110,111,112,112,113,114,115,116,117,117,118,119,120,120,121,122,123,123,124,125,126,126,127,128,129,129,130,131,131,132,133,134,134,135,136,137,137,138,139,140,140,141,142,143,143,144,145,146,146,147,148,148,149,150,151,151,152,153,154,154,155,156,157,157,158,159,160,160,161,162,163,163,164,165,165,166,167,168,168,169,170,171,171,172,173,174,174,175,176,177,177,178,179,179,180,181,182,182,183,184,185,185,186,187,188,188,189,190,191,191,192,193,194,194,195,196,196,197,198,199,199,200,201,202,202,203,204,205,205,206,207,208,208,209,210,211,211,212,213,213,214]
+    },
+    {
+      "id": "customAsymmetricBias",
+      "level": {
+        "enabled": true,
+        "black": 12,
+        "white": 88,
+        "center": 35,
+        "minimum": 5,
+        "maximum": 95
+      },
+      "lut": [13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,14,16,18,20,22,25,27,29,31,33,36,38,40,42,44,47,49,51,53,55,58,60,62,64,66,69,71,73,75,77,80,82,84,86,88,91,93,95,97,99,102,104,106,108,110,113,115,117,119,121,124,126,128,130,132,135,137,139,141,143,146,148,150,152,154,157,159,161,162,163,164,164,165,165,166,167,167,168,169,169,170,171,171,172,172,173,174,174,175,176,176,177,178,178,179,180,180,181,181,182,183,183,184,185,185,186,187,187,188,188,189,190,190,191,192,192,193,194,194,195,195,196,197,197,198,199,199,200,201,201,202,202,203,204,204,205,206,206,207,208,208,209,209,210,211,211,212,213,213,214,215,215,216,216,217,218,218,219,220,220,221,222,222,223,224,224,225,225,226,227,227,228,229,229,230,231,231,232,232,233,234,234,235,236,236,237,238,238,239,239,240,241,241,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242,242]
+    }
+  ],
+  "colorSamples": [
+    {
+      "name": "black",
+      "rgba": [0,0,0,255]
+    },
+    {
+      "name": "white",
+      "rgba": [255,255,255,255]
+    },
+    {
+      "name": "gray_dark",
+      "rgba": [64,64,64,255]
+    },
+    {
+      "name": "gray_mid",
+      "rgba": [128,128,128,255]
+    },
+    {
+      "name": "gray_light",
+      "rgba": [210,210,210,255]
+    },
+    {
+      "name": "red",
+      "rgba": [255,0,0,255]
+    },
+    {
+      "name": "green",
+      "rgba": [0,255,0,255]
+    },
+    {
+      "name": "blue",
+      "rgba": [0,0,255,255]
+    },
+    {
+      "name": "yellow",
+      "rgba": [255,255,0,255]
+    },
+    {
+      "name": "cyan",
+      "rgba": [0,255,255,255]
+    },
+    {
+      "name": "magenta",
+      "rgba": [255,0,255,255]
+    },
+    {
+      "name": "high_sat_orange",
+      "rgba": [240,88,16,255]
+    },
+    {
+      "name": "high_sat_teal",
+      "rgba": [16,196,176,255]
+    },
+    {
+      "name": "low_luma_plum",
+      "rgba": [36,18,48,255]
+    },
+    {
+      "name": "warm_skin",
+      "rgba": [224,176,144,255]
+    },
+    {
+      "name": "semitransparent_edge",
+      "rgba": [200,100,50,128]
+    }
+  ],
+  "colorCases": [
+    {
+      "id": "preset_bwClean",
+      "presetId": "bwClean",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": true,
+          "black": 10,
+          "white": 90,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": true,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [0,0,0,255],
+        [255,255,255,255],
+        [48,48,48,255],
+        [128,128,128,255],
+        [231,231,231,255],
+        [54,54,54,255],
+        [182,182,182,255],
+        [18,18,18,255],
+        [237,237,237,255],
+        [201,201,201,255],
+        [73,73,73,255],
+        [110,110,110,255],
+        [166,166,166,255],
+        [5,5,5,255],
+        [198,198,198,255],
+        [115,115,115,128]
+      ]
+    },
+    {
+      "id": "preset_warmPaper",
+      "presetId": "warmPaper",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": true,
+          "darkColor": "#1f1b16",
+          "lightColor": "#f2ead9",
+          "toneAmount": 55,
+          "desaturation": 85
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [17,15,12,255],
+        [248,243,234,255],
+        [75,72,68,255],
+        [133,130,124,255],
+        [207,203,195,255],
+        [80,60,56,255],
+        [170,183,159,255],
+        [32,30,44,255],
+        [232,228,202,255],
+        [185,199,191,255],
+        [95,75,88,255],
+        [130,116,106,255],
+        [149,158,149,255],
+        [40,36,35,255],
+        [186,179,170,255],
+        [129,119,110,128]
+      ]
+    },
+    {
+      "id": "preset_nightSoft",
+      "presetId": "nightSoft",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": true,
+          "black": 0,
+          "white": 100,
+          "center": 48,
+          "minimum": 4,
+          "maximum": 84
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [10,10,10,255],
+        [214,214,214,255],
+        [66,66,66,255],
+        [120,120,120,255],
+        [181,181,181,255],
+        [214,10,10,255],
+        [10,214,10,255],
+        [10,10,214,255],
+        [214,214,10,255],
+        [10,214,214,255],
+        [214,10,214,255],
+        [203,86,24,255],
+        [24,171,156,255],
+        [41,26,52,255],
+        [191,156,132,255],
+        [174,97,54,128]
+      ]
+    },
+    {
+      "id": "custom_level",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": true,
+          "black": 12,
+          "white": 88,
+          "center": 35,
+          "minimum": 5,
+          "maximum": 95
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [13,13,13,255],
+        [242,242,242,255],
+        [86,86,86,255],
+        [181,181,181,255],
+        [233,233,233,255],
+        [242,13,13,255],
+        [13,242,13,255],
+        [13,13,242,255],
+        [242,242,13,255],
+        [13,242,242,255],
+        [242,13,242,255],
+        [242,139,13,255],
+        [13,224,211,255],
+        [25,13,51,255],
+        [242,211,191,255],
+        [227,163,55,128]
+      ]
+    },
+    {
+      "id": "custom_monochrome",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": true,
+          "intensity": 75,
+          "tintColor": "#d8e6ff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [0,0,0,255],
+        [226,236,255,255],
+        [57,59,64,255],
+        [113,119,128,255],
+        [186,195,210,255],
+        [98,37,41,255],
+        [116,187,137,255],
+        [12,12,78,255],
+        [214,224,177,255],
+        [128,200,214,255],
+        [110,49,118,255],
+        [133,100,90,255],
+        [103,155,161,255],
+        [24,21,30,255],
+        [173,168,174,255],
+        [125,105,101,128]
+      ]
+    },
+    {
+      "id": "custom_colorTone",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": true,
+          "darkColor": "#1b2234",
+          "lightColor": "#f7ecd4",
+          "toneAmount": 70,
+          "desaturation": 65
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [19,24,36,255],
+        [249,242,225,255],
+        [77,78,84,255],
+        [135,133,131,255],
+        [209,203,192,255],
+        [89,64,71,255],
+        [165,187,152,255],
+        [34,38,75,255],
+        [235,228,186,255],
+        [179,201,191,255],
+        [104,78,109,255],
+        [136,119,111,255],
+        [145,162,154,255],
+        [42,44,57,255],
+        [189,180,168,255],
+        [134,122,116,128]
+      ]
+    },
+    {
+      "id": "custom_hsv_pos50_neg40",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": true,
+          "hue": 25,
+          "saturation": 50,
+          "value": -40
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [0,0,0,255],
+        [153,153,153,255],
+        [38,38,38,255],
+        [77,77,77,255],
+        [126,126,126,255],
+        [153,64,0,255],
+        [0,153,64,255],
+        [64,0,153,255],
+        [89,153,0,255],
+        [0,89,153,255],
+        [153,0,89,255],
+        [144,108,5,255],
+        [5,83,118,255],
+        [29,7,28,255],
+        [134,123,71,255],
+        [120,95,19,128]
+      ]
+    },
+    {
+      "id": "custom_hsv_neg40_pos35",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": true,
+          "hue": -35,
+          "saturation": -40,
+          "value": 35
+        },
+        "colorSelect": {
+          "enabled": false,
+          "hue": 15,
+          "range": 10,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [0,0,0,255],
+        [255,255,255,255],
+        [81,81,81,255],
+        [150,150,150,255],
+        [223,223,223,255],
+        [255,102,191,255],
+        [191,255,102,255],
+        [102,191,255,255],
+        [255,166,102,255],
+        [102,255,166,255],
+        [166,102,255,255],
+        [245,108,144,255],
+        [95,212,131,255],
+        [39,39,62,255],
+        [234,183,193,255],
+        [215,118,143,128]
+      ]
+    },
+    {
+      "id": "custom_colorSelect_red",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": false,
+          "black": 0,
+          "white": 100,
+          "center": 50,
+          "minimum": 0,
+          "maximum": 100
+        },
+        "monochrome": {
+          "enabled": false,
+          "intensity": 100,
+          "tintColor": "#ffffff"
+        },
+        "colorTone": {
+          "enabled": false,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 60,
+          "desaturation": 80
+        },
+        "hsv": {
+          "enabled": false,
+          "hue": 0,
+          "saturation": 0,
+          "value": 0
+        },
+        "colorSelect": {
+          "enabled": true,
+          "hue": 0,
+          "range": 30,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [0,0,0,255],
+        [255,255,255,255],
+        [64,64,64,255],
+        [128,128,128,255],
+        [210,210,210,255],
+        [255,0,0,255],
+        [255,255,255,255],
+        [255,255,255,255],
+        [255,255,17,255],
+        [255,255,255,255],
+        [255,17,255,255],
+        [240,88,16,255],
+        [196,196,196,255],
+        [47,46,48,255],
+        [224,176,144,255],
+        [200,100,50,128]
+      ]
+    },
+    {
+      "id": "custom_chain_all",
+      "mangaFilter": {
+        "antiMoire": {
+          "enabled": false,
+          "interpolation": "lanczos3",
+          "descreen": 25,
+          "dotKeep": false,
+          "sharpenEnabled": true,
+          "sharpenAmount": 45,
+          "sharpenRadius": 1.2,
+          "sharpenThreshold": 4
+        },
+        "level": {
+          "enabled": true,
+          "black": 6,
+          "white": 94,
+          "center": 46,
+          "minimum": 2,
+          "maximum": 98
+        },
+        "monochrome": {
+          "enabled": true,
+          "intensity": 35,
+          "tintColor": "#f4efe6"
+        },
+        "colorTone": {
+          "enabled": true,
+          "darkColor": "#1c1917",
+          "lightColor": "#f3ead8",
+          "toneAmount": 40,
+          "desaturation": 50
+        },
+        "hsv": {
+          "enabled": true,
+          "hue": 18,
+          "saturation": 40,
+          "value": -15
+        },
+        "colorSelect": {
+          "enabled": true,
+          "hue": 0,
+          "range": 30,
+          "curve": 10
+        }
+      },
+      "expectedRgba": [
+        [15,14,13,255],
+        [206,203,196,255],
+        [64,62,60,255],
+        [125,123,118,255],
+        [185,182,175,255],
+        [119,89,73,255],
+        [206,203,196,255],
+        [206,203,196,255],
+        [198,198,181,255],
+        [206,203,196,255],
+        [95,52,78,255],
+        [161,145,112,255],
+        [175,171,166,255],
+        [33,27,31,255],
+        [178,170,154,255],
+        [145,134,108,128]
+      ]
+    }
+  ],
+  "spatialInput": {
+    "width": 32,
+    "height": 32,
+    "rgbaHex": "f0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818ff101010fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8ff101010fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8ff101010fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8ff101010ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0ff181818fff0f0f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff101010ff0000d2ff1000d2ff200030ff300030ff4000d2ff5000d2ff600030ff700030ff8000d2ff9000d2ffa00030ffb00030ffc000d2ffd000d2ffe00030fff00030ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff0014d2ff1014d2ff201430ff301430ff4014d2ff5014d2ff601430ff701430ff8014d2ff9014d2ffa01430ffb01430ffc014d2ffd014d2ffe01430fff01430ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff0028d2ff1028d2ff202830ff302830ff4028d2ff5028d2ff602830ff702830ff8028d2ff9028d2ffa02830ffb02830ffc028d2ffd028d2ffe02830fff02830ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff003cd2ff103cd2ff203c30ff303c30ff403cd2ff503cd2ff603c30ff703c30ff803cd2ff903cd2ffa03c30ffb03c30ffc03cd2ffd03cd2ffe03c30fff03c30ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff0050d2ff1050d2ff205030ff305030ff4050d2ff5050d2ff605030ff705030ff8050d2ff9050d2ffa05030ffb05030ffc050d2ffd050d2ffe05030fff05030ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff0064d2ff1064d2ff206430ff306430ff4064d2ff5064d2ff606430ff706430ff8064d2ff9064d2ffa06430ffb06430ffc064d2ffd064d2ffe06430fff06430ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff0078d2ff1078d2ff207830ff307830ff4078d2ff5078d2ff607830ff707830ff8078d2ff9078d2ffa07830ffb07830ffc078d2ffd078d2ffe07830fff07830ff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff5c5c5cff008cd2ff108cd2ff208c30ff308c30ff408cd2ff508cd2ff608c30ff708c30ff808cd2ff908cd2ffa08c30ffb08c30ffc08cd2ffd08cd2ffe08c30fff08c30ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff00a0d2ff10a0d2ff20a030ff30a030ff40a0d2ff50a0d2ff60a030ff70a030ff80a0d2ff90a0d2ffa0a030ffb0a030ffc0a0d2ffd0a0d2ffe0a030fff0a030ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff00b4d2ff10b4d2ff20b430ff30b430ff40b4d2ff50b4d2ff60b430ff70b430ff80b4d2ff90b4d2ffa0b430ffb0b430ffc0b4d2ffd0b4d2ffe0b430fff0b430ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff00c8d2ff10c8d2ff20c830ff30c830ff40c8d2ff50c8d2ff60c830ff70c830ff80c8d2ff90c8d2ffa0c830ffb0c830ffc0c8d2ffd0c8d2ffe0c830fff0c830ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff141414ffe6e6e6ff00dcd2ff10dcd2ff20dc30ff30dc30ff40dcd2ff50dcd2ff60dc30ff70dc30ff80dcd2ff90dcd2ffa0dc30ffb0dc30ffc0dcd2ffd0dcd2ffe0dc30fff0dc30ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ffe6e6e6ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ff28dcf0ffc8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280c8643280b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20b4c83c20ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00"
+  },
+  "spatialCases": [
+    {
+      "id": "resample_lanczos3_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "lanczos3",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "898989ff838383ff848484ff848484ff848484ff848484ff868686ff7e7e7eff8c8a85ffcac7c0ff928f8bfffffcf4fff0ece4fff3efe7fff3efe7fff3efe7ff838383ff848484ff848484ff848484ff848484ff858584ff808081ff919190fff2eee7ff7c7a76ff93918dfffffffffff6f2eafffcf8f0fffcf8effffcf8efff848484ff848484ff848484ff848484ff848484ff848484ff838383ff858585ffdbd8d1ffbdbab4ff494846ffdedad3ffd9d6cfffd3cfc9ffd5d2cbffd5d2cbff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff908e8aff807e7aff51504eff5f5e5bff7a7874ff989590ff8c8985ff8f8c88ff848484ff848484ff848484ff848484ff848484ff848484ff828282ff8a8a89fffffff8ffe2dfd7ff9d9b96fffffdf4ff9b9893fff8f3ebfffffffefffffcf4ff838384ff848484ff848484ff848484ff848484ff858484ff838283ff898888fff2eee6ffd4d0c9ff8a8783fffffffbffe1ddd6ff8a8884ffe5e1dafff8f4ecff878784ff858685ff858683ff848685ff848683ff848785ff818582ff888b89fff9f5edffdad6cfff908e89fffffff7fffcf8efffece8e0ff92908bffebe7dfff7a7884ff807c82ff817b87ff827b81ff847b87ff867c81ff867a85ff8f8185ffebe7e0ffccc9c2ff888581fff7f3ebffe2dfd7fff0ece4ffdcd9d2ff85837fff0b0dbfff2e1249ff4b11b8ff6a114bff8811b8ffa6114affc710baffd91340ffab9e9dffacafafffa7a6a6ffaeadadffadadacffababaaffb0afafffb1b1b1ff0731c8ff263043ff4730bcff683047ff8830bbffa83046ffcd31bfffdd2e39ffafa4a0ffb6b9baffb6b5b5ffb4b4b4ffb4b4b4ffb5b5b5ffafafafffc2c2c2ff085ac6ff285b45ff485bbbff685b48ff885bbaffa75b47ffca5bbdffde593dffaca39dffadb0b1ffadacacffadadadffadadadffadadadffabababffb5b5b5ff0882c6ff288245ff4882bbff688248ff8882bbffa78248ffc982bcffe38342ffa7a199ffa1a4a6ffa3a3a3ffa2a3a3ffa2a3a3ffa2a3a3ffa2a3a3ffa4a4a4ff08a8c4fc29a83efc4aa8b8fc6ba842fc8ca8b8fcaca841fcd1abbcfce19f33fcb1a59afcb8b2b4fcb6afadfcb6afaefcb6afaefcb7b0affcb2abaafcc4bdbbfc05d7d1ff22d75bff3fd7c7ff5cd75eff79d7c6ff96d75effb6d9c9ffc8d054ffa4bcb6ffa7c2caffa6c1c5ffa6c1c6ffa6c1c6ffa7c1c6ffa4bec3ffaec9ceff59b9afbd5cb9a6bd5eb9afbd60b9a6bd63b9afbd65b9a6bd67b9aebd6bbba8bd72c0b9bd70bfb9bd71bfb9bd71bfb9bd71bfb9bd71bfb9bd71c0b9bd6fbeb7bdff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000bff00000b"
+    },
+    {
+      "id": "resample_spline36_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "spline36",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "898989ff838383ff848484ff848484ff848484ff848484ff858586ff7d7d7dff8d8a86ffc8c5bfff93918cfffefaf2fff1ede5fff3efe7fff3efe7fff3efe7ff838383ff848484ff848484ff848484ff848484ff858585ff808181ff919190ffefebe3ff7f7d79ff92908cfffffffefff7f3ebfffbf7effffbf7effffbf7efff848484ff848484ff848484ff848484ff848484ff848484ff838383ff868686ffdbd7d0ffbcb9b2ff4c4b49ffdbd8d1ffdad7d0ffd3d0c9ffd6d2cbffd5d2cbff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff928f8bff817f7bff52514fff61605dff7b7a76ff989691ff8d8b87ff908e89ff848484ff848484ff848484ff848484ff848484ff858585ff828282ff8a8a8afffffdf5ffe1ddd6ff9d9b96fffcf8efff9d9b96fff4f0e8fffffffcfffffaf2ff838384ff848384ff848384ff848384ff848384ff858484ff838283ff8a8988fff2eee6ffd5d2cbff8c8a85fffffffaffe2ded7ff8f8d88ffe4e0d9fff9f5edff878784ff858685ff858783ff848785ff848783ff848786ff818581ff888c8afff7f3ecffdad6cfff918e8afffffef5fffcf8f0ffeae6deff95928effe9e5ddff797784ff7f7c81ff807a87ff827b81ff847b87ff877b81ff867986ff8f8185ffeae5deffccc9c3ff898783fff4f0e8ffe3e0d8ffefebe4ffdbd7d0ff878581ff0c0ebdff2e134cff4c12b5ff6a124eff8812b4ffa5124effc611b7ffd81542ffac9e9cffabafafffa7a6a6ffaeaeadffadadadffacababffb0b0afffb1b1b1ff0731c7ff263046ff4730b9ff68304aff8830b8ffa83049ffcc30bcffdd2f3bffafa29fffb5b8b9ffb5b4b4ffb3b3b3ffb3b3b4ffb4b4b4ffafafafffc2c2c2ff085bc4ff295b47ff485bb8ff685b4bff885bb7ffa75b4bffca5bbaffde5a3fffaca29cffadb0b1ffadacacffadadadffadadadffaeaeadffabababffb5b5b5ff0882c5ff288248ff4882b8ff68824cff8782b8ffa7824bffc982b9ffe28344ffa7a198ffa1a4a7ffa3a3a3ffa3a3a4ffa3a3a4ffa3a4a4ffa2a3a3ffa4a5a5ff08a9c2fd29a942fd4aa9b6fd6ba945fd8ba9b5fdaba945fdd0abb8fde1a036fdb1a69afdb7b2b4fdb6afaefdb6b0affdb6b0affdb7b0affdb3adacfdc3bdbcfd06d6cfff23d65eff40d6c4ff5dd661ff7ad6c3ff96d660ffb6d8c5ffc8cf56ffa5bcb4ffa7c2c9ffa7c0c4ffa7c1c5ffa7c1c5ffa7c1c5ffa5bfc3ffafc9cdff58baafbc5bbaa5bc5ebaaebc60baa6bc63baaebc66baa6bc68b9aebc6cbba7bc72c0b8bc71bfb9bc71bfb9bc71bfb9bc71bfb9bc71bfb9bc72c0b9bc70beb8bcff16000cff16000cff16000cff16000cff16000cff16000cff18000cff12000cff04000cff07000cff07000cff07000cff07000cff07000cff06000cff0b000c"
+    },
+    {
+      "id": "resample_mitchell_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "mitchell",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "8a8a8aff848484ff848484ff848484ff848484ff848484ff848484ff7f7f7fff93918cffc3c0baff9c9a95fff7f3ebfff4f0e8fff4f0e8fff4f0e8fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff838383ff929291ffd7d4cdff908d89ff93908cfff9f5edfff6f2eafff6f2eafff6f2eafff6f2eaff848484ff848484ff848484ff848484ff848484ff848484ff838383ff8d8d8cffd1cdc7ffb5b2acff62615effcfccc5ffd8d5ceffd7d3ccffd7d3ccffd7d3ccff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff999793ff8a8884ff5b5957ff72706dff85837fff9d9a95ff9b9893ff9b9894ff848484ff848484ff848484ff848484ff848484ff848484ff838383ff90908fffece8e1ffdad6cfff9e9c97ffe4e0d9ffa9a7a1ffe2dfd7fff9f5ecfff7f3eaff848484ff848484ff848484ff848484ff848484ff848484ff838383ff90908fffe9e6dfffd8d4cdff9b9893fff9f5ecffe0dcd5ffa7a49fffe0dcd5fff6f2eaff858584ff858584ff848584ff848584ff848584ff848584ff838483ff90918fffeae7dfffd8d5ceff9b9994fff8f3ebfff7f3ebffe1ddd6ffa8a5a0ffe0ddd5ff737287ff7a757fff7d7588ff81757fff847588ff88757fff8b7488ff988188ffded8d2ffccc9c3ff969490ffe8e5ddffe6e2dbffe8e4ddffd2cfc8ff96948fff1317b5ff321a5aff4f1aa8ff6b1a5bff881aa8ffa41a5bffc119a8ffd12552ffb39c9dffafb0afffa8a8a7ffb2b2b1ffb2b1b0ffb2b1b0ffb3b2b1ffb1b1b1ff0931c0ff273154ff4831adff683155ff8831adffa83155ffc930adffd93849ffb29c9bffb2b3b3ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb1b1b1ffbfbfbfff095abfff285a54ff485aacff685a56ff885aacffa85a56ffc95aadffda5e4bffb09f99ffadaeaeffadadadffadadadffadadadffadadadffadadadffb7b7b7ff0982bfff288254ff4882acff688256ff8882acffa88256ffc982adffdd844effac9f95ffa4a5a6ffa5a5a5ffa5a5a5ffa5a5a5ffa5a5a5ffa4a4a4ffa7a7a7ff09aabfff28aa53ff48aaacff68aa55ff89aaacffa9aa55ffcaaaacffdaa449ffb3a99affb2b2b2ffb3b1b1ffb3b1b1ffb3b1b1ffb3b1b1ffb2b0b0ffc0bebeff0cd1c6ff27d168ff43d1b6ff5fd169ff7bd1b6ff98d169ffb5d2b6ffc4ca61ffa7bbaeffa7bec2ffa7bec1ffa7bec1ffa7bec1ffa7bec1ffa6bec1ffb0c8cbff53bbb0b657bba0b65cbbadb661bba0b666bbadb66bbba0b670bbadb675bca1b676beb5b676beb8b676beb8b676beb8b676beb8b676beb8b676beb8b676bdb7b6e0801518de801d18dc801618d9801d18d6801618d4801d18d1801618cf801d18cf7f1318cf7f1118cf7f1118cf7f1118cf7f1118cf7f1118cf7f1118cf7f1118"
+    },
+    {
+      "id": "resample_bicubic_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "bicubic",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "888888ff838383ff848484ff848484ff848484ff848484ff848484ff7f7f7fff8d8b86ffcdc9c3ff94928dfffcf8f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff838383ff848484ff848484ff848484ff848484ff848484ff838383ff8f8f8effe4e0d9ff85827eff8f8c88fffffdf4fff7f3eafff7f3ebfff7f3ebfff7f3ebff848484ff848484ff848484ff848484ff848484ff848484ff838383ff8a8989ffdad6d0ffc0bdb7ff545351ffdad7d0ffdddad3ffdad6cfffdad7d0ffdad7d0ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff858584ff92908bff85837fff52514fff656360ff7f7d79ff95938eff918f8aff918f8aff848484ff848484ff848484ff848484ff848484ff848484ff838383ff8c8c8bfff7f3ebffe3dfd7ff999792fff2eee6ffa09e99ffede9e2fffffcf4fffcf8efff848484ff848484ff848484ff848484ff848484ff848484ff838383ff8b8b8bffefebe4ffdbd8d1ff918f8afffffcf4ffe5e1daff989591ffe5e1dafff8f4ecff868683ff858685ff858683ff848685ff848683ff848685ff828482ff8a8d8bfff0ede5ffddd9d2ff918f8bfffdf9f1fffaf5edffe7e3dbff999792ffe7e3dbff797785ff7e7a80ff807a87ff827a80ff847a87ff867a80ff877986ff918286ffe5e1daffd1cec7ff8c8a86fff0ece4ffe8e4ddffede9e1ffdad7d0ff8b8985ff0d10beff2e134cff4c13b5ff6a134dff8813b5ffa6134dffc512b6ffd81844ffae9f9fffadafaeffa8a8a8ffafafaeffafaeaeffafaeaeffb1b0b0ffb1b1b1ff0730c6ff273047ff4730b9ff683049ff8830b9ffa83049ffca2fbaffdd313dffafa2a0ffb2b4b4ffb3b3b3ffb2b2b2ffb2b2b2ffb2b2b2ffb0b0b0ffbebebeff085ac5ff285a47ff485ab9ff685a49ff885ab9ffa85a49ffc959baffde5a3fffaea39effadafb0ffaeaeaeffaeaeaeffaeaeaeffaeaeaeffadadadffb6b6b6ff0882c5ff288247ff4882b9ff688249ff8882b9ffa88249ffc982b9ffe28343ffa8a099ffa2a4a5ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa3a3a3ffa5a5a5ff08aac5ff28aa45ff48aab8ff69aa47ff89aab8ffaaaa47ffcbabb9ffdea33bffb1a99fffb4b2b4ffb4b2b1ffb4b2b1ffb4b2b1ffb4b2b1ffb2b0b0ffbfbdbdff08d4cdff25d45aff42d4c1ff5fd45cff7cd4c1ff99d45cffb8d5c2ffcacd53ffa8bab2ffa9bfc4ffa9bec2ffa9bec2ffa9bec2ffa9bec2ffa8bec1ffb1c7caff57bab0bb5abaa5bb5dbaafbb60baa5bb63baafbb66baa5bb69b9afbb6dbba6bb71beb7bb71beb8bb71beb8bb71beb8bb71beb8bb71beb8bb71beb8bb70bdb7bbff610010ff610010ff610010ff610010ff610010ff610010ff610010ff610010ff5f0010ff5f0010ff5f0010ff5f0010ff5f0010ff5f0010ff5f0010ff5f0010"
+    },
+    {
+      "id": "resample_bilinear_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "bilinear",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "8b8b8bff848484ff848484ff848484ff848484ff848484ff848484ff808080ff94928effc2bfb9ff9f9c97fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff929291ffd1cdc7ff94928dff94928dfff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff8e8e8dffcdcac4ffb4b1abff696864ffcdcac3ffd8d4cdffd8d4cdffd8d4cdffd8d4cdff848484ff848484ff848484ff848484ff848484ff848484ff848484ff878786ff9b9995ff8d8b86ff5e5d5aff777672ff898783ff9f9c97ff9f9c97ff9f9c97ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff929291ffe6e3dcffd8d4cdff9f9c97ffdfdbd4ffadaaa4ffdfdbd4fff4f0e8fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff929291ffe6e3dcffd8d4cdff9f9c97fff4f0e8ffdfdbd4ffadaaa4ffdfdbd4fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff929291ffe6e3dcffd8d4cdff9f9c97fff4f0e8fff4f0e8ffdfdbd4ffadaaa4ffdfdbd4ff717088ff78737fff7c7389ff81737fff847389ff89737fff8c7389ff9b8188ffdbd4cfffccc9c3ff9a9894ffe5e2dbffe5e2dbffe5e2dbffd0cdc6ff9a9894ff161ab3ff341d5eff501da5ff6c1d5eff881da5ffa41d5effc01da5ffcf2b56ffb49b9effb0afaeffa9a8a8ffb3b3b2ffb3b3b2ffb3b3b2ffb3b3b2ffb2b2b1ff0a32beff283259ff4832aaff683259ff8832aaffa83259ffc832aaffd83b4effb39b9bffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffbfbfbfff0a5abeff285a59ff485aaaff685a59ff885aaaffa85a59ffc85aaaffd9604fffb19e99ffadadadffadadadffadadadffadadadffadadadffadadadffb7b7b7ff0a82beff288259ff4882aaff688259ff8882aaffa88259ffc882aaffdb8551ffad9f95ffa5a5a5ffa5a5a5ffa5a5a5ffa5a5a5ffa5a5a5ffa5a5a5ffa8a8a8ff0aaabeff28aa59ff48aaaaff68aa59ff88aaaaffa8aa59ffc8aaaaffd8a44effb3aa9bffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffbfbfbfff0ed0c4ff28d06bff44d0b2ff60d06bff7cd0b2ff98d06bffb4d0b2ffc3c864ffa8bbacffa7bdc0ffa7bdc0ffa7bdc0ffa7bdc0ffa7bdc0ffa7bdc0ffb1c7caff51bbb0b356bb9eb35cbbadb361bb9eb367bbadb36dbb9eb372bbadb377bc9fb378bdb3b378bdb7b378bdb7b378bdb7b378bdb7b378bdb7b378bdb7b378bdb7b3bf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361cbf8f361c"
+    },
+    {
+      "id": "descreen_40_32x32",
+      "targetWidth": 32,
+      "targetHeight": 32,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "bilinear",
+        "descreen": 40,
+        "dotKeep": false,
+        "sharpenEnabled": false,
+        "sharpenAmount": 45,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "9f9f9fff8e8e8eff868686ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff828282ff7e7e7dff7a7978ff878682ffa7a49fffbbb8b2ffb1afa9ffa8a5a0ffbebbb5ffdfdcd4fff0ece4fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff8e8e8eff888888ff858585ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff8e8d8bff9c9a96ffaba9a3ffb0ada7ffa4a29dffa19e99ffbcb9b3ffdfdbd4fff0ece4fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff868686ff858585ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868685ff8d8c8bff9d9c9affb1afaaffb7b4afffaba8a3ff989591ff979490ffb7b4afffddd9d2ffefebe3fff3efe7fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff8f8f8effa5a3a1ffbebcb7ffc5c2bdffb3b0aaff95938eff8e8c88ffaeaba6ffd5d2cbffe9e6deffefebe3fff0ece4fff0ece4fff0ece4fff0ece4fff0ece4fff0ece4fff0ece4ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff8e8e8dffa2a19fffbcbab5ffc7c4beffb6b3aeff95928eff83817dff999792ffbfbcb5ffd5d2cbffddd9d2ffdfdbd4ffdfdcd4ffdfdcd5ffe0dcd5ffe0dcd5ffe0dcd5ffe0dcd5ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff858585ff8b8a8aff989795ffaaa8a4ffb2b0abffa7a49fff898782ff72706cff7c7a76ff999792ffaeaba6ffb7b4afffbcb9b3ffbebbb5ffbfbcb6ffbfbcb6ffbfbcb6ffbfbcb6ffbfbcb6ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff858585ff888887ff92918fff9e9c98ffa4a29dff9b9894ff817f7bff6c6b67ff72706cff83817dff8e8c88ff979490ffa19e99ffa8a5a0ffaba8a3ffaca9a3ffaca9a4ffaca9a4ffaca9a4ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff858585ff8b8a8aff989795ffaba9a5ffb5b3adffaeaba6ff95928eff817f7cff898782ff95938eff95938eff989691ffa5a29dffb3b0aaffbbb8b2ffbebbb5ffbfbcb6ffbfbcb6ffbfbcb6ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff8e8e8dffa3a2a0ffc0bdb9ffd2cec8ffcbc8c1ffafaca7ff9c9994ffa8a5a0ffb8b5afffb5b2acffaeaba6ffb4b1acffc4c1bbffd3d0c9ffdbd8d1ffdfdbd4ffdfdcd4ffdfdcd5ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff908f8fffa9a7a5ffcbc8c3ffe0dcd5ffd9d6cfffbcb9b3ffa8a6a0ffb9b6b0ffd1cdc6ffd1cec7ffc4c1bbffbdbab4ffc4c1bbffd5d1caffe3e0d8ffece8e0ffefebe3fff0ece4ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff90908fffaaa9a6ffcdcac5ffe3dfd9ffddd9d2ffbfbcb6ffaba9a3ffbebbb5ffdbd8d0ffe3dfd8ffd8d4cdffc8c5beffc0bdb7ffc8c5beffd8d5ceffe7e3dcffefece4fff3efe7ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff90908fffaaa9a6ffcdcbc5ffe3e0d9ffdddad3ffbfbcb6ffaca9a4ffbfbcb6ffdfdbd4ffece8e0ffe7e3dcffd9d5ceffc8c5bfffc1beb8ffc8c5bfffd9d5ceffe8e4dcfff0ece4ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff848484ff868686ff91908fffaaa9a6ffcdcac5ffe3e0d9ffddd9d2ffbfbcb6ffaca9a4ffbfbcb6ffdfdcd4ffefebe3ffefebe3ffe7e4dcffd9d5ceffc8c5beffc1beb7ffc8c5beffd8d5ceffe6e2dbff808084ff818184ff828184ff828184ff838184ff838184ff838184ff848184ff848184ff848184ff858184ff858184ff858284ff888486ff928d8effaba6a5ffcdc8c4ffe2ded7ffdbd8d1ffbebbb5ffaba8a3ffbebbb5ffdedad3ffedeae2fff0ece5ffeeeae2ffe5e2daffd7d3ccffc6c3bdffbebbb5ffc5c1bbffd2cec8ff727287ff767485ff797682ff7b7682ff7c7685ff7e7685ff807682ff827682ff847685ff857685ff877682ff897682ff8b7685ff8e7887ff98828bffad9c9effc9bebcffdbd5cfffd5d1cbffbab7b2ffa9a6a1ffbab7b2ffd7d3cdffe5e2dbffe8e5deffe8e4ddffe5e1daffdcd9d2ffcecac4ffbdbab5ffb4b1acffb5b3adff515190ff5a568aff615980ff675a7fff6d5a87ff725a87ff785a7fff7d5a7fff835a87ff885a87ff8e5a7fff935a7fff995a87ff9f5c88ffa76684ffb4818fffc3a7aaffcdc2bfffc6c2beffb2b0acffa5a4a0ffb2b0acffc7c5c0ffd2d0caffd5d2cdffd5d2cdffd4d1ccffd1cec9ffc9c6c1ffbab8b4ffaba9a6ffa4a3a0ff2a2ea3ff363392ff42367cff4d377bff57378aff62378aff6c377aff77377bff81378aff8c378aff96377affa1377bffab3789ffb53989ffbc4479ffbe617affbe8c94ffbeacacffb9b4b2ffaeadaaffa7a6a4ffaeadabffb9b8b5ffbebdbaffc0bebcffc0bfbcffc0bebcffbfbebbffbcbbb8ffb6b4b2ffaeadabffaeadacff1121b6ff1d249aff2b257aff392577ff48258bff56258cff642577ff722577ff80258bff8f258cff9d2577ffab2577ffb9258bffc6288affcc3272ffc7506cffbc7d86ffb6a1a3ffb3afaeffafafaeffadadacffafafaeffb3b2b2ffb5b4b3ffb5b5b4ffb5b5b4ffb5b5b4ffb5b5b4ffb4b4b3ffb4b3b2ffb6b6b5ffc0c0bfff092abeff142b9dff222b79ff322b76ff412b8cff512b8cff612b76ff702b76ff802b8cff902b8cff9f2b76ffaf2b76ffbf2b8cffcc2d8bffd2366fffca5167ffbc7c81ffb49fa0ffb2aeaeffb1b0b0ffb0b0b0ffb1b1b1ffb1b1b1ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb2b2b2ffb3b3b3ffbababaffc9c9c9ff083cc0ff123c9eff213c79ff303c76ff403c8cff503c8cff603c76ff703c76ff803c8cff903c8cffa03c76ffb03c76ffc03c8cffcd3e8bffd3466fffcb5c66ffbc8180ffb4a09fffb1aeadffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb3b3b3ffbababaffcacacaff0850c0ff12509eff205079ff305076ff40508cff50508cff605076ff705076ff80508cff90508cffa05076ffb05076ffc0508cffce518bffd3576fffcb6966ffbc8780ffb2a19effafacabffafaeaeffaeaeaeffafafafffaeaeaeffafafafffaeaeaeffafafafffaeaeaeffafafafffafafafffb0b0b0ffb6b6b6ffc4c4c4ff0864c0ff12649eff206479ff306476ff40648cff50648cff606476ff706476ff80648cff90648cffa06476ffb06476ffc0648cffce658bffd46a6fffcc7767ffbb8e7fffafa09bffaba8a7ffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffabababffafafafffb8b8b8ff0878c0ff12789eff207879ff307876ff40788cff50788cff607876ff707876ff80788cff90788cffa07876ffb07876ffc0788cffce798bffd47c70ffcc8567ffbb947fffada099ffa8a6a4ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa7a7a7ffa8a8a8ffabababffb1b1b1ff088cc0ff128c9eff208c79ff308c76ff408c8cff508c8cff608c76ff708c76ff808c8cff908c8cffa08c76ffb08c76ffc08c8cffce8c8bffd48d6fffcc9267ffbb9b7fffafa59bffaba9a7ffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffaaaaaaffabababffafafafffb8b8b8ff08a0c1ff12a09eff20a079ff30a076ff40a08dff50a08dff60a076ff70a076ff80a08dff90a08dffa0a076ffb0a076ffbfa08cffcda08bffd39e6fffcb9e66ffbca380ffb2aa9effafaeabffaeafaeffaeafafffaeafafffaeafafffaeafafffaeafafffaeafafffaeafafffaeafafffaeafafffb0b0b0ffb6b7b7ffc4c4c4ff08b3c1ff13b39fff21b37bff30b378ff40b38eff4fb38eff5fb378ff6fb378ff7eb38eff8eb38eff9eb378ffadb378ffbdb38effcab38dffd0b071ffc8ab69ffbaab83ffb2afa2ffb0b2afffafb2b3ffafb2b3ffafb3b3ffafb2b3ffafb3b3ffafb2b3ffafb3b3ffafb2b3ffafb3b3ffafb3b3ffb1b4b5ffb8bbbcffc8cbcbff0cc4c3fc16c4a4fc23c483fc31c480fc3fc495fc4ec495fc5cc480fc6ac480fc79c495fc87c495fc95c480fca4c480fcb2c494fcbfc393fcc4c07afcbeb974fcb2b58dfcabb7aafca9b8b6fca9b8b9fca9b8bafca9b8bafca9b8bafca9b8bafca9b8bafca9b8bafca9b8bafca9b8bafca9b9bafcabbabbfcb1c0c2fcbfcecffc19ccc5ef21ccadef2bcc93ef36cc91ef41cca0ef4ccca0ef57cc90ef63cc90ef6ecca0ef79cca0ef84cc90ef90cc90ef9bcca0efa5cba0efaac98defa7c48aefa0c09fef9bc0b7ef9ac1c1ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9ac1c3ef9bc2c4ef9fc6c9efa8cfd1ef34c7bdc838c7aec83ec79ec845c79cc84cc7a6c853c7a6c85ac79cc861c79cc868c7a6c86fc7a6c876c79cc87dc79cc884c7a6c88ac6a6c88ec59bc88ec39ac88bc2a9c889c2b9c888c2bfc888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c2c1c888c3c1c88ac4c3c88ec8c7c859b6a3875bb69c875eb6948761b6948765b6988768b698876bb694876fb6948772b6988775b6988779b694877cb694877fb6988782b6988785b6938785b5948785b59c8784b5a38784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b5a78784b6a88785b7a98780a57f4481a57c4482a5794483a5794484a57b4486a57b4487a5794488a5794489a57b448ba57b448ca579448da579448ea57b4490a57b4490a5794491a4794491a57c4491a57f4491a5804491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a5814491a581449e9d5d189f9d5d189f9d5c189f9d5c18a09d5c18a09d5c18a09d5c18a19d5c18a19d5c18a19d5c18a29d5c18a29d5c18a29d5c18a39d5c18a39d5c18a39d5c18a39d5d18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18a39d5e18"
+    },
+    {
+      "id": "usm_100_1p2_4_32x32",
+      "targetWidth": 32,
+      "targetHeight": 32,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "bilinear",
+        "descreen": 0,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 100,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "ffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ff000000ffffffffffffffffffffffffff000000fffffffffffffffbfff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffff000000ffffffffffffffffff000000fffffffffffffffbfff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffff000000ffffffffff000000fffffffffffffffcfff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffff000000ff000000fffffffffffffffffffcf8f0fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8fff4f0e8ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffff000000fffffffffffffffffffffffffffffffcfffffffbfffffffbfffffffbfffffffbfffffffbfffffffbfffffffbff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffffffffffff000000ff000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffffffffffff000000ffffffffffffffffff000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffff000000ffffffffffffffffffffffffff000000fffffffffffffffffffffffffffffffefffffffbfffffffbfffffffbff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000fffffffffffffffffffffff9ffffffffffffffffff000000ffffffffffffffffffffffffffffffffff000000fffffffffffffffffffffef6fffaf6eefff4f0e8fff4f0e8ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000fffffffffffffef6fffffffcffffffffff000000fffffffffffffffefffffef6ffffffffffffffffff000000fffffffffffffffffffffbf3fff4f0e8fff4f0e8ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000fffffffffffffffffffffef6fffffffcffffffffff000000fffffffffffffffbfffaf6eefffffbf3ffffffffffffffffff000000fffffffffffffffffffffbf3fff4f0e8ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000fffffffffffffef6fffffffcffffffffff000000fffffffffffffffbfff4f0e8fff4f0e8fffffbf3ffffffffffffffffff000000fffffffffffffffffffffcf4ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000fffffffffffffffffffffff7fffffffeffffffffff000000fffffffffffffffcfff9f5edfff4f0e8fff9f5edfffffdf5ffffffffffffffffff000000ffffffffffffffffffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffff000000fffffffffffffffffffffdf5fffefaf2fffefaf2fffffdf5fffffffdffffffffffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffffffffffffffffffffffffffffffffffff000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000ff0000adff0000abff000000ff000000ff1a00acff2c00aeff320002ff430003ff5f00b1ff7000b2ff770007ff880008ffa400b6ffb400b6ffb40004ffb20000ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000ac8ff080ccaff0e021eff1e021eff390dcbff490dcbff4f031fff600420ff7a0eccff8a0eccff910521ffa10521ffbb0fcdffcb0fcdffcc001cffcc000cffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0028d2ff1028d2ff192129ff292129ff4028d2ff5028d2ff592129ff692129ff8028d2ff9028d2ff9a222affaa222affc028d2ffd028d2ffd61e26ffd81018ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff003cd2ff103cd2ff1b372bff2b372bff4541d7ff5541d7ff5b372bff6b372bff8541d7ff9541d7ff9b372bffab372bffc541d7ffd541d7ffd83428ffde2a1effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0050d2ff1050d2ff1b4b2bff2b4b2bff4555d7ff5555d7ff5b4b2bff6b4b2bff8555d7ff9555d7ff9b4b2bffab4b2bffc555d7ffd555d7ffd94929ffe34323ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff0064d2ff1064d2ff1b5f2bff2b5f2bff4569d7ff5569d7ff5b5f2bff6b5f2bff8569d7ff9569d7ff9b5f2bffab5f2bffc569d7ffd569d7ffda5e2affe65a26ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0078d2ff1078d2ff1b732bff2b732bff457dd7ff557dd7ff5b732bff6b732bff857dd7ff957dd7ff9b732bffab732bffc57dd7ffd57dd7ffdb732bffeb732bff1d1d1dff151515ff121212ff111111ff111111ff111111ff111111ff111111ff111111ff111111ff111111ff111111ff111111ff111111ff0f0f0fff090909ff008cd2ff108cd2ff1b872bff2b872bff4591d7ff5591d7ff5b872bff6b872bff8591d7ff9591d7ff9b872bffab872bffc591d7ffd591d7ffe08c30fff08c30ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00a0d2ff10a0d2ff1b9b2bff2b9b2bff45a5d7ff55a5d7ff5b9b2bff6b9b2bff85a5d7ff95a5d7ff9b9b2bffab9b2bffc5a5d7ffd6a6d8ffe0a030fff6a636ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff00b4d2ff10b4d2ff1baf2bff2baf2bff45b9d7ff55b9d7ff5baf2bff6baf2bff85b9d7ff95b9d7ff9cb02cffacb02cffc5b9d7ffd7bbd9ffe0b430fffbbf3bffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00c8d2ff16ced8ff20c830ff30c830ff48d0daff58d0daff60c830ff70c830ff89d1dbff9ad2dcffa0c830ffb0c830ffcbd3ddffdcd4deffe7cf37ffffda42ff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff000000ffffffffff0febe1ff23efe5ff2ae63aff3ce83cff57f3e9ff68f4eaff6feb3fff80ec40ff9cf8eeffadf9efffb4f044ffc5f145ffe0fcf2fff2fef4fffcf84cffffff54ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5affffff5affffff5affffff59ffffff57ffffff56ffffff56ffffff55ffffff53ffffff52ffffff51ffffff50ffffff4effffff4dffffff4effffff4fffffff4fffffff4fffffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4effffff4dffffff4afeffff94300080943000809430008094300080932f0080922e0080922e0080912d0080902c00808f2b00808f2b00808e2a00808d2900808d2900808d2900808d2900808d2900808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808c2800808b2700808a2600803347002033470020334700203347002032460020324600203246002031450020314500203044002030440020304400202f4300202f4300202f4300202e4200202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100202d4100200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "id": "descreen40_spline36_usm_16x16",
+      "targetWidth": 16,
+      "targetHeight": 16,
+      "antiMoire": {
+        "enabled": true,
+        "interpolation": "spline36",
+        "descreen": 40,
+        "dotKeep": false,
+        "sharpenEnabled": true,
+        "sharpenAmount": 100,
+        "sharpenRadius": 1.2,
+        "sharpenThreshold": 4
+      },
+      "rgbaHex": "979797ff848484ff848484ff848484ff848484ff848484ff808080ff727170ff9e9c97ffaeaba5ffa5a29dfffcf8f0fffffff8fffaf6eefff8f4ecfff8f4ecff848484ff848484ff848484ff848484ff848484ff848484ff7d7d7dff999896ffdddad5ff9e9b96ff93908bfffffff8fffffffffffffffafffffff7fffffef6ff848484ff848484ff848484ff848484ff848484ff848484ff7c7c7cff959492ffd0cec9ff94918cff575551ffb5b2acffd2cfc8ffcdcac3ffc6c3bcffc4c1baff848484ff848484ff848484ff848484ff848484ff848484ff7b7b7bff848382ffaeaca7ff878580ff4c4a46ff6a6864ff7f7c77ff9d9a94ff9e9b95ff999791ff848484ff848484ff848484ff848484ff848484ff848484ff7a7a7aff959493fff2efe9ffd2cfc9ffa09d97ffcdcac3ffafaca6ffcbc8c1fff8f4edfffaf6eeff848484ff848484ff848484ff848484ff848484ff848484ff797879ff989795fffffcf6ffdddad3ffa9a7a1fffffef6ffe6e2dbffb7b4aeffdedad3ffffffffff939393ff929292ff919191ff909090ff8e8e8eff8b8c8bff7f8080ff9d9c9afffffef7ffdad7d0ffa3a09afffffdf5ffffffffffdcd8d1ffb6b3acffdad7d0ff6b698fff78718aff80718eff856f89ff8b6e8bff8c6882ff8b5f7dffa37c8affecdedbffcac7c2ff9b9995ffe2dfd9fff3f0eaffebe7e1ffc3c0bbff979591ff080d84ff241563ff411873ff581766ff731974ff8a1766ff9d116bffa82c59ffbc9699ffb6b6b4ffa3a2a1ffb2b1afffb5b4b3ffb6b5b4ffb1b0afffadadacff001d99ff141e65ff361f77ff561f68ff792379ff972169ffb31c74ffb73053ffb88e8dffbcbcbcffb1b1b1ffb1b1b1ffb1b1b1ffb1b1b1ffb1b2b2ffcfcfcfff0855a7ff225473ff485a89ff685a7aff885a88ffa85b7affc25483ffc65e62ffb6968cffb3b3b3ffacacacffacacacffacacacffacacacffa6a6a6ffb7b7b7ff0d82acff288279ff488289ff68827aff888288ffa8827affc88289ffd1886dffb49d8affa8a8a9ffa8a8a8ffa8a8a8ffa4a4a4ffa3a3a3ffa0a0a0ffb0b0b0ff16b4b7ff32b483ff55b796ff75b787ff97b998ffb8ba8affdbbd9cffdbb278ffc0b196ffbabbbbffb9b9b9ffb9b9b9ffb9b9baffb8b8b9ffb5b5b6ffd1d1d1ff39ebd7f94febaef96beebdf985eeb1f9a0f0bff9baf1b4f9d7f4c3f9dae8a9f9c4dac1f9c2dee1f9c1dddff9c1dddff9c1dddff9c0dcdef9bfdcdef9d3eff1f959d5c0a861d4ada86bd3b1a875d2aba87fd1afa888d0a9a894d1afa899cea8a896cbb8a895ccc6a895ccc6a894cbc5a894cbc5a894cbc5a892c9c3a895ccc5a80000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d0000002d"
+    }
+  ]
+}

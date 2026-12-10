@@ -1991,31 +1991,41 @@ SELECT EXISTS(
 	// Conservatively propagate NSFW status from ANY backing source series (or any
 	// volume with bgm_is_nsfw=1) to unlocked union metadata so a non-NSFW metadata
 	// winner can never expose NSFW volumes from another source.
-	nsfwArgs := make([]any, 0, 1+len(args)*2)
-	nsfwArgs = append(nsfwArgs, now)
-	nsfwArgs = append(nsfwArgs, args...)
-	nsfwArgs = append(nsfwArgs, args...)
-	resNSFW, err := tx.ExecContext(ctx, `
-UPDATE series_metadata
-SET is_nsfw=1, updated_at=?
-WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN (
+	nsfwWhere := `WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN (
   SELECT us.id
   FROM series_metadata ssm
   CROSS JOIN union_series_sources uss ON uss.source_series_id=ssm.series_id
   CROSS JOIN series us ON us.id=uss.union_series_id
-  WHERE ssm.is_nsfw=1 AND `+filter+`
+  WHERE ssm.is_nsfw=1 AND ` + filter + `
   UNION
   SELECT us.id
   FROM book_metadata bm
   CROSS JOIN books b ON b.id=bm.book_id
   CROSS JOIN union_series_sources uss ON uss.source_series_id=b.series_id
   CROSS JOIN series us ON us.id=uss.union_series_id
-  WHERE bm.bgm_is_nsfw=1 AND `+filter+`
-)`, nsfwArgs...)
-	if err != nil {
+  WHERE bm.bgm_is_nsfw=1 AND ` + filter + `
+)`
+	nsfwFilterArgs := make([]any, 0, len(args)*2)
+	nsfwFilterArgs = append(nsfwFilterArgs, args...)
+	nsfwFilterArgs = append(nsfwFilterArgs, args...)
+	var hasNSFWUpdate int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM series_metadata `+nsfwWhere+`)`, nsfwFilterArgs...).Scan(&hasNSFWUpdate); err != nil {
 		return 0, 0, err
 	}
-	nsfwUpdated, _ := resNSFW.RowsAffected()
+	var nsfwUpdated int64
+	if hasNSFWUpdate != 0 {
+		if err := enableBulk(); err != nil {
+			return 0, 0, err
+		}
+		nsfwArgs := make([]any, 0, 1+len(nsfwFilterArgs))
+		nsfwArgs = append(nsfwArgs, now)
+		nsfwArgs = append(nsfwArgs, nsfwFilterArgs...)
+		resNSFW, err := tx.ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1, updated_at=? `+nsfwWhere, nsfwArgs...)
+		if err != nil {
+			return 0, 0, err
+		}
+		nsfwUpdated, _ = resNSFW.RowsAffected()
+	}
 	if hasMissing == 0 {
 		return 0, int(nsfwUpdated), nil
 	}
@@ -2130,20 +2140,30 @@ ORDER BY p.union_series_id`); err != nil {
 
 	// Fallback: even if no physical source series had a series_metadata row yet,
 	// ensure a union series containing any physical volume with bgm_is_nsfw=1 gets is_nsfw=1.
-	stubArgs := append([]any{now}, args...)
-	resStubs, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw, updated_at)
-SELECT DISTINCT us.id, 1, ?
-FROM book_metadata bm
+	stubFrom := `FROM book_metadata bm
 CROSS JOIN books b ON b.id=bm.book_id
 CROSS JOIN union_series_sources uss ON uss.source_series_id=b.series_id
 CROSS JOIN series us ON us.id=uss.union_series_id
 LEFT JOIN series_metadata um ON um.series_id=us.id
-WHERE bm.bgm_is_nsfw=1 AND `+filter+` AND um.series_id IS NULL`, stubArgs...)
-	if err != nil {
+WHERE bm.bgm_is_nsfw=1 AND ` + filter + ` AND um.series_id IS NULL`
+	var hasNSFWStub int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+stubFrom+`)`, args...).Scan(&hasNSFWStub); err != nil {
 		return int(picked), int(nsfwUpdated), err
 	}
-	nsfwStubs, _ := resStubs.RowsAffected()
+	var nsfwStubs int64
+	if hasNSFWStub != 0 {
+		if err := enableBulk(); err != nil {
+			return int(picked), int(nsfwUpdated), err
+		}
+		stubArgs := append([]any{now}, args...)
+		resStubs, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw, updated_at)
+SELECT DISTINCT us.id, 1, ? `+stubFrom, stubArgs...)
+		if err != nil {
+			return int(picked), int(nsfwUpdated), err
+		}
+		nsfwStubs, _ = resStubs.RowsAffected()
+	}
 	return int(picked), int(nsfwUpdated + nsfwStubs), nil
 }
 

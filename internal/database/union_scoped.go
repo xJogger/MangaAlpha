@@ -1000,13 +1000,7 @@ func inheritUnionMetadataScopedTx(
 		}
 
 		// 1. Propagate NSFW from any backing physical series or volume to unlocked union series_metadata.
-		nsfwArgs := make([]any, 0, 1+len(chunk))
-		nsfwArgs = append(nsfwArgs, now)
-		nsfwArgs = append(nsfwArgs, idArgs...)
-		resNSFW, err := tx.ExecContext(ctx, `
-UPDATE series_metadata
-SET is_nsfw=1, updated_at=?
-WHERE series_id IN `+ph+` AND nsfw_lock=0 AND is_nsfw=0 AND (
+		nsfwWhere := `WHERE series_id IN ` + ph + ` AND nsfw_lock=0 AND is_nsfw=0 AND (
   EXISTS (
     SELECT 1 FROM union_series_sources uss
     JOIN series_metadata ssm ON ssm.series_id=uss.source_series_id
@@ -1017,12 +1011,25 @@ WHERE series_id IN `+ph+` AND nsfw_lock=0 AND is_nsfw=0 AND (
     JOIN book_metadata bm ON bm.book_id=b.id
     WHERE uss.union_series_id=series_metadata.series_id AND bm.bgm_is_nsfw=1
   )
-)`, nsfwArgs...)
-		if err != nil {
+)`
+		var hasNSFWUpdate int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM series_metadata `+nsfwWhere+`)`, idArgs...).Scan(&hasNSFWUpdate); err != nil {
 			return int(totalPicked), int(totalNSFW), err
 		}
-		if n, _ := resNSFW.RowsAffected(); n > 0 {
-			totalNSFW += n
+		if hasNSFWUpdate != 0 {
+			if err := enableBulk(); err != nil {
+				return int(totalPicked), int(totalNSFW), err
+			}
+			nsfwArgs := make([]any, 0, 1+len(chunk))
+			nsfwArgs = append(nsfwArgs, now)
+			nsfwArgs = append(nsfwArgs, idArgs...)
+			resNSFW, err := tx.ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1, updated_at=? `+nsfwWhere, nsfwArgs...)
+			if err != nil {
+				return int(totalPicked), int(totalNSFW), err
+			}
+			if n, _ := resNSFW.RowsAffected(); n > 0 {
+				totalNSFW += n
+			}
 		}
 
 		// 2. Check if any union series in this chunk lacks series_metadata.
@@ -1148,23 +1155,32 @@ ORDER BY p.union_series_id`); err != nil {
 		}
 
 		// 3. Fallback NSFW stub if a physical volume has bgm_is_nsfw=1 but no series_metadata exists yet.
-		stubArgs := make([]any, 0, 1+len(chunk))
-		stubArgs = append(stubArgs, now)
-		stubArgs = append(stubArgs, idArgs...)
-		resStubs, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw, updated_at)
-SELECT DISTINCT us.id, 1, ?
-FROM series us
+		stubFrom := `FROM series us
 JOIN union_series_sources uss ON uss.union_series_id=us.id
 JOIN books b ON b.series_id=uss.source_series_id
 JOIN book_metadata bm ON bm.book_id=b.id
 LEFT JOIN series_metadata um ON um.series_id=us.id
-WHERE us.id IN `+ph+` AND bm.bgm_is_nsfw=1 AND um.series_id IS NULL`, stubArgs...)
-		if err != nil {
+WHERE us.id IN ` + ph + ` AND bm.bgm_is_nsfw=1 AND um.series_id IS NULL`
+		var hasNSFWStub int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 `+stubFrom+`)`, idArgs...).Scan(&hasNSFWStub); err != nil {
 			return int(totalPicked), int(totalNSFW), err
 		}
-		if n, _ := resStubs.RowsAffected(); n > 0 {
-			totalNSFW += n
+		if hasNSFWStub != 0 {
+			if err := enableBulk(); err != nil {
+				return int(totalPicked), int(totalNSFW), err
+			}
+			stubArgs := make([]any, 0, 1+len(chunk))
+			stubArgs = append(stubArgs, now)
+			stubArgs = append(stubArgs, idArgs...)
+			resStubs, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw, updated_at)
+SELECT DISTINCT us.id, 1, ? `+stubFrom, stubArgs...)
+			if err != nil {
+				return int(totalPicked), int(totalNSFW), err
+			}
+			if n, _ := resStubs.RowsAffected(); n > 0 {
+				totalNSFW += n
+			}
 		}
 	}
 	_ = unionLibraryID

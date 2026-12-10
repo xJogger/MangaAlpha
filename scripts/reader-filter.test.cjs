@@ -2097,3 +2097,138 @@ test('reader filter: aborting or clearing cache during decoded.decode() revokes 
   await runDirectBakeToEntryDecodeCancel(false);
   await runDirectBakeToEntryDecodeCancel(true);
 });
+
+test('reader filter: golden test vectors match ReaderFilterTypes and reference pipeline with zero drift', async () => {
+  const fs = require('node:fs');
+  const {
+    GOLDEN_PATH,
+    buildGoldenDocument,
+    serializeGoldenDocument,
+    hexToRgbaBytes,
+  } = require('./export-filter-golden.cjs');
+  const {
+    MANGA_FILTER_PRESETS,
+    MANGA_FILTER_PRESET_LIST,
+    computeLevelCurveLUT,
+    getMangaFilterSignature,
+  } = await loadFilterTypes();
+  const { applyColorPipelinePixel, applyCpuUnsharpMask } = await loadRenderer();
+
+  assert.equal(fs.existsSync(GOLDEN_PATH), true, 'tests/fixtures/manga-filter-golden.json must exist');
+  const rawDisk = fs.readFileSync(GOLDEN_PATH, 'utf8');
+  const diskBytes = Buffer.byteLength(rawDisk, 'utf8');
+  assert.ok(
+    diskBytes >= 30_000 && diskBytes <= 120_000,
+    `golden fixture size ${diskBytes} bytes must stay within 30..120 KB`,
+  );
+
+  const generated = await buildGoldenDocument();
+  const serialized = serializeGoldenDocument(generated);
+  assert.equal(
+    rawDisk,
+    serialized,
+    'tests/fixtures/manga-filter-golden.json drifted from current ReaderFilterTypes/reference; run `node scripts/export-filter-golden.cjs --write`',
+  );
+
+  const doc = JSON.parse(rawDisk);
+  assert.equal(doc.schemaVersion, 1);
+
+  // 1. All 7 presets match ReaderFilterTypes verbatim.
+  const expectedIds = MANGA_FILTER_PRESET_LIST.map((item) => item.id);
+  assert.deepEqual(Object.keys(doc.presets), expectedIds);
+  for (const id of expectedIds) {
+    assert.deepEqual(doc.presets[id], MANGA_FILTER_PRESETS[id].filter, `preset ${id} mismatch`);
+    assert.equal(doc.presetSignatures[id], getMangaFilterSignature(MANGA_FILTER_PRESETS[id].filter));
+  }
+
+  // 2. Level LUT cases cover 3 representative sets of 256 bytes.
+  assert.equal(doc.levelLutCases.length, 3);
+  for (const lutCase of doc.levelLutCases) {
+    assert.equal(lutCase.lut.length, 256, `LUT ${lutCase.id} must have 256 entries`);
+    const refLut = computeLevelCurveLUT(lutCase.level, 256).map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255));
+    assert.deepEqual(lutCase.lut, refLut, `LUT ${lutCase.id} mismatch`);
+  }
+
+  // 3. Color cases cover 16 samples (including A=128) and match applyColorPipelinePixel.
+  assert.equal(doc.colorSamples.length, 16);
+  assert.ok(doc.colorSamples.some((sample) => sample.rgba[3] === 128), 'must include A=128 edge sample');
+  const colorCaseIds = new Set(doc.colorCases.map((c) => c.id));
+  for (const requiredId of [
+    'preset_bwClean',
+    'preset_warmPaper',
+    'preset_nightSoft',
+    'custom_level',
+    'custom_monochrome',
+    'custom_colorTone',
+    'custom_hsv_pos50_neg40',
+    'custom_colorSelect_red',
+    'custom_chain_all',
+  ]) {
+    assert.equal(colorCaseIds.has(requiredId), true, `missing colorCase ${requiredId}`);
+  }
+  for (const colorCase of doc.colorCases) {
+    assert.equal(colorCase.expectedRgba.length, doc.colorSamples.length);
+    for (let i = 0; i < doc.colorSamples.length; i += 1) {
+      const [r, g, b, a] = doc.colorSamples[i].rgba;
+      const [outR, outG, outB] = applyColorPipelinePixel(r / 255, g / 255, b / 255, colorCase.mangaFilter, {});
+      const expected = [
+        Math.round(Math.min(1, Math.max(0, outR)) * 255),
+        Math.round(Math.min(1, Math.max(0, outG)) * 255),
+        Math.round(Math.min(1, Math.max(0, outB)) * 255),
+        a,
+      ];
+      assert.deepEqual(colorCase.expectedRgba[i], expected, `${colorCase.id} sample ${i} mismatch`);
+    }
+  }
+
+  // 4. Spatial cases cover 5 kernels, descreen=40, USM, and combined pipeline.
+  assert.equal(doc.spatialInput.width, 32);
+  assert.equal(doc.spatialInput.height, 32);
+  assert.equal(doc.spatialInput.rgbaHex.length, 32 * 32 * 8);
+
+  const spatialById = new Map(doc.spatialCases.map((entry) => [entry.id, entry]));
+  for (const id of [
+    'resample_lanczos3_16x16',
+    'resample_spline36_16x16',
+    'resample_mitchell_16x16',
+    'resample_bicubic_16x16',
+    'resample_bilinear_16x16',
+    'descreen_40_32x32',
+    'usm_100_1p2_4_32x32',
+    'descreen40_spline36_usm_16x16',
+  ]) {
+    const entry = spatialById.get(id);
+    assert.ok(entry, `missing spatialCase ${id}`);
+    assert.equal(
+      entry.rgbaHex.length,
+      entry.targetWidth * entry.targetHeight * 8,
+      `${id} hex length mismatch`,
+    );
+  }
+
+  // Premultiplied alpha edge safety: bilinear downscale of row 30 (A=32, B=60) + row 31 (A=0, B=255)
+  // must NOT bleed row 31's hidden magenta blue=255 into the bottom output row.
+  const bilinearBytes = hexToRgbaBytes(spatialById.get('resample_bilinear_16x16').rgbaHex);
+  const bottomRowOffset = 15 * 16 * 4;
+  assert.ok(
+    bilinearBytes[bottomRowOffset + 2] < 100,
+    `transparent magenta leaked into bilinear bottom edge: B=${bilinearBytes[bottomRowOffset + 2]}`,
+  );
+
+  // Opaque interior parity between golden 1D separable USM and WebGLFilterRenderer.applyCpuUnsharpMask.
+  const srcBytes = hexToRgbaBytes(doc.spatialInput.rgbaHex);
+  const cpuUsm = new Uint8ClampedArray(srcBytes);
+  applyCpuUnsharpMask(cpuUsm, 32, 32, 100, 1.2, 4);
+  const goldenUsm = hexToRgbaBytes(spatialById.get('usm_100_1p2_4_32x32').rgbaHex);
+  for (let y = 0; y < 24; y += 1) {
+    for (let x = 0; x < 32; x += 1) {
+      const off = (y * 32 + x) * 4;
+      for (let c = 0; c < 4; c += 1) {
+        assert.ok(
+          Math.abs(goldenUsm[off + c] - cpuUsm[off + c]) <= 1,
+          `opaque USM mismatch at (${x},${y}) ch=${c}: golden=${goldenUsm[off + c]} cpu=${cpuUsm[off + c]}`,
+        );
+      }
+    }
+  }
+});

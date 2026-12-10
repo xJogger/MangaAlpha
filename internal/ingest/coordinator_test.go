@@ -1297,3 +1297,394 @@ func TestCoordinatorAutoMatchSkips115RootCIDZero(t *testing.T) {
 		t.Fatalf("explicit cid=0 matched %q, want lib-115-root", recExplicit.LibraryID)
 	}
 }
+
+func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	// Part 1: 115 recursive diff deletes missing regular + one_shot=1 subdirs (including exact depth 3
+	// and a child dir that returns NotFound during BFS), while protecting live depth > MaxRecursiveDepth (depth 4).
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-115-diff", Name: "CloudDiff", ProviderType: database.Provider115,
+		RootCID: "100", Enabled: true, OneshotsDirectory: "Oneshots",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-115-diff", ExpectedOneshotsDir: "Oneshots",
+		Dirs: []database.ScopedRefreshDir{
+			{
+				ParentCID: "201", DirName: "AliveSeries", RelativePath: "MangaRoot/Parent/AliveSeries", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-alive", Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "202", DirName: "DeletedSeries", RelativePath: "MangaRoot/Parent/DeletedSeries", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-del-s", Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				ParentCID: "203", DirName: "Oneshots", RelativePath: "MangaRoot/Parent/Oneshots", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-del-os1", Name: "Solo1.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				// Depth 3 below Parent: one_shot=1 series.relative_path has an extra filename segment
+				// ("MangaRoot/Parent/Oneshots/L2/L3/Solo3.cbz"), whose true dir depth is 3 == MaxRecursiveDepth.
+				ParentCID: "204", DirName: "L3", RelativePath: "MangaRoot/Parent/Oneshots/L2/L3", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-del-os3", Name: "Solo3.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				// Enqueued from Parent, then returns NotFound on ListDirectory -> must NOT be treated as listed.
+				ParentCID: "205", DirName: "VanishedInFlight", RelativePath: "MangaRoot/Parent/VanishedInFlight", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-vanish", Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				// Alive depth 4 regular series (beyond MaxRecursiveDepth=3): MUST NOT be deleted by live BFS diff.
+				ParentCID: "206", DirName: "L4", RelativePath: "MangaRoot/Parent/Deep1/Deep2/Deep3/L4", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-deep4", Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+			{
+				// Alive depth 4 one_shot=1 series (beyond MaxRecursiveDepth=3): MUST NOT be deleted by live BFS diff.
+				ParentCID: "207", DirName: "L4OS", RelativePath: "MangaRoot/Parent/Oneshots/Deep2/Deep3/L4OS", ModifiedAt: t0,
+				Files: []database.ScopedRefreshFile{{FileID: "f-deep4-os", Name: "DeepSolo.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := newFake115Client()
+	rootDetail := oneonefive.FolderDetail{
+		ID: "100", Name: "MangaRoot", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}},
+	}
+	parentDetail := oneonefive.FolderDetail{
+		ID: "200", Name: "Parent", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "100", Name: "MangaRoot"}, {ID: "200", Name: "Parent"}},
+	}
+	cli.byCID["100"] = rootDetail
+	cli.byCID["200"] = parentDetail
+	cli.byPath["/MangaRoot"] = rootDetail
+	cli.byPath["/MangaRoot/Parent"] = parentDetail
+	cli.listing["100"] = []oneonefive.File{{ID: "200", ParentID: "100", Name: "Parent", IsDir: true}}
+	cli.listing["200"] = []oneonefive.File{
+		{ID: "201", ParentID: "200", Name: "AliveSeries", IsDir: true},
+		{ID: "205", ParentID: "200", Name: "VanishedInFlight", IsDir: true}, // listing["205"] absent -> ErrNotFound
+		{ID: "210", ParentID: "200", Name: "Deep1", IsDir: true},
+	}
+	cli.listing["201"] = []oneonefive.File{
+		{ID: "f-alive", ParentID: "201", Name: "01.cbz", Size: 100, CreatedAt: t0, ModifiedAt: t0},
+	}
+	cli.listing["210"] = []oneonefive.File{{ID: "211", ParentID: "210", Name: "Deep2", IsDir: true}}
+	cli.listing["211"] = []oneonefive.File{{ID: "212", ParentID: "211", Name: "Deep3", IsDir: true}}
+	cli.listing["212"] = []oneonefive.File{{ID: "206", ParentID: "212", Name: "L4", IsDir: true}}
+
+	coord := NewWithOptions(store, cli, nil, nil, nil, Options{
+		RetryDelays: []time.Duration{10 * time.Millisecond},
+	})
+	defer coord.Close()
+
+	rec, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-diff", Paths: []string{"/MangaRoot/Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := waitIngestTerminal(t, coord, rec.IngestID)
+	if st.Status != StatusSuccess || st.BooksRemoved != 4 {
+		t.Fatalf("115 recursive diff status = %+v, want success with 4 removed books", st)
+	}
+
+	// Deleted series (regular, depth-1 oneshot, depth-3 oneshot, and mid-BFS NotFound child) MUST be gone.
+	for _, goneID := range []string{
+		id.Series("lib-115-diff", "202"),
+		id.OneShotSeries("lib-115-diff", "f-del-os1"),
+		id.OneShotSeries("lib-115-diff", "f-del-os3"),
+		id.Series("lib-115-diff", "205"),
+	} {
+		if _, err := store.SeriesByID(ctx, goneID); err == nil {
+			t.Fatalf("expected deleted 115 series %s to be removed", goneID)
+		}
+	}
+	// Alive series + depth-4 regular & depth-4 one_shot series MUST survive!
+	for _, keepID := range []string{
+		id.Series("lib-115-diff", "201"),
+		id.Series("lib-115-diff", "206"),
+		id.OneShotSeries("lib-115-diff", "f-deep4-os"),
+	} {
+		if s, err := store.SeriesByID(ctx, keepID); err != nil || s.BooksCount != 1 {
+			t.Fatalf("expected live/deep 115 series %s to survive: %+v err=%v", keepID, s, err)
+		}
+	}
+
+	// Part 2: Exactly hitting MaxRecursiveDirs (1 parent + 50 subdirs = 51 dirs) triggers truncated=true
+	// and MUST NOT delete the 50th subdir (51st dir) due to off-by-1 enqueue budget.
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-115-cap", Name: "CloudCap", ProviderType: database.Provider115,
+		RootCID: "300", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	capRootDetail := oneonefive.FolderDetail{
+		ID: "300", Name: "CapRoot", IsDir: true,
+		Paths: []oneonefive.PathSegment{{ID: "0", Name: "根目录"}, {ID: "300", Name: "CapRoot"}},
+	}
+	cli.mu.Lock()
+	cli.byCID["300"] = capRootDetail
+	cli.byPath["/CapRoot"] = capRootDetail
+	var rootChildren []oneonefive.File
+	var seedCapDirs []database.ScopedRefreshDir
+	for i := 1; i <= MaxRecursiveDirs; i++ {
+		cid := fmt.Sprintf("3%03d", i)
+		name := fmt.Sprintf("Sub%03d", i)
+		fid := fmt.Sprintf("cf-%03d", i)
+		rootChildren = append(rootChildren, oneonefive.File{ID: cid, ParentID: "300", Name: name, IsDir: true})
+		cli.listing[cid] = []oneonefive.File{{ID: fid, ParentID: cid, Name: "01.cbz", Size: 100, CreatedAt: t0, ModifiedAt: t0}}
+		seedCapDirs = append(seedCapDirs, database.ScopedRefreshDir{
+			ParentCID: cid, DirName: name, RelativePath: "CapRoot/" + name, ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{{FileID: fid, Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	cli.listing["300"] = rootChildren
+	cli.mu.Unlock()
+
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-115-cap", Dirs: seedCapDirs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rCap, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-cap", Paths: []string{"/CapRoot"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stCap := waitIngestTerminal(t, coord, rCap.IngestID)
+	if stCap.Status != StatusSuccess || stCap.BooksRemoved != 0 {
+		t.Fatalf("truncated 115 recursive refresh unexpectedly removed books: %+v", stCap)
+	}
+	lastSubCID := fmt.Sprintf("3%03d", MaxRecursiveDirs)
+	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cap", lastSubCID)); err != nil || s.BooksCount != 1 {
+		t.Fatalf("truncated 115 refresh deleted 51st dir (%s): %+v err=%v", lastSubCID, s, err)
+	}
+
+	// Part 3: Deleting Parent on 115 (handleMissing115 with recursive=true) clears deep depth-4 orphans too!
+	cli.mu.Lock()
+	delete(cli.byPath, "/MangaRoot/Parent")
+	delete(cli.byCID, "200")
+	cli.listing["100"] = []oneonefive.File{{ID: "999", ParentID: "100", Name: "OtherAlive", IsDir: true}}
+	cli.mu.Unlock()
+
+	rDelTree, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-115-diff", Action: ActionDelete, Paths: []string{"/MangaRoot/Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDelTree := waitIngestTerminal(t, coord, rDelTree.IngestID)
+	if stDelTree.Status != StatusSuccess || stDelTree.BooksRemoved != 3 {
+		t.Fatalf("115 deleted parent subtree status = %+v, want success with 3 removed books", stDelTree)
+	}
+	for _, goneID := range []string{
+		id.Series("lib-115-diff", "201"),
+		id.Series("lib-115-diff", "206"),
+		id.OneShotSeries("lib-115-diff", "f-deep4-os"),
+	} {
+		if _, err := store.SeriesByID(ctx, goneID); err == nil {
+			t.Fatalf("expected 115 deleted parent to clear deep orphan %s", goneID)
+		}
+	}
+}
+
+func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	// --- Part 1: Local library ---
+	localRoot := t.TempDir()
+	localPaths := []string{
+		"Sibling",
+		"Parent/L1",
+		"Parent/L1/DeletedChild",
+		"Parent/L1/L2/L3",
+		"Parent/L1/L2/L3/L4",
+		"Parent/L1/L2/L3/L4/L5",
+	}
+	var seedLocal []database.ScopedRefreshDir
+	for _, rel := range localPaths {
+		full := filepath.Join(localRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(full, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(full, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedLocal = append(seedLocal, database.ScopedRefreshDir{
+			ParentCID: rel, DirName: filepath.Base(rel), RelativePath: "LocalDeep/" + rel, ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{{FileID: rel + "/01.cbz", Name: "01.cbz", Size: 1, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-local-deep", Name: "LocalDeep", ProviderType: database.ProviderLocal,
+		RootCID: "local:deep", RootPath: localRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-local-deep", Dirs: seedLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Part 2: WebDAV library ---
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "DAVDeep", BaseURL: "https://dav.example.test", RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-dav-deep", Name: "DAVDeep", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:deep", RootPath: "/manga", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dav := &fakeWebDAVClient{entries: map[string][]webdav.Entry{
+		"/manga": {
+			{RelPath: "Sibling", Name: "Sibling", IsDir: true, ModifiedAt: t0},
+			{RelPath: "Parent", Name: "Parent", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Sibling": {
+			{RelPath: "Sibling/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+		},
+		"/manga/Parent": {
+			{RelPath: "Parent/L1", Name: "L1", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Parent/L1": {
+			{RelPath: "Parent/L1/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+			{RelPath: "Parent/L1/L2", Name: "L2", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Parent/L1/L2": {
+			{RelPath: "Parent/L1/L2/L3", Name: "L3", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Parent/L1/L2/L3": {
+			{RelPath: "Parent/L1/L2/L3/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+			{RelPath: "Parent/L1/L2/L3/L4", Name: "L4", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Parent/L1/L2/L3/L4": {
+			{RelPath: "Parent/L1/L2/L3/L4/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+			{RelPath: "Parent/L1/L2/L3/L4/L5", Name: "L5", IsDir: true, ModifiedAt: t0},
+		},
+		"/manga/Parent/L1/L2/L3/L4/L5": {
+			{RelPath: "Parent/L1/L2/L3/L4/L5/01.cbz", Name: "01.cbz", Size: 10, ModifiedAt: t0},
+		},
+	}}
+	var seedDav []database.ScopedRefreshDir
+	for _, rel := range localPaths {
+		seedDav = append(seedDav, database.ScopedRefreshDir{
+			ParentCID: rel, DirName: filepath.Base(rel), RelativePath: "manga/" + rel, ModifiedAt: t0,
+			Files: []database.ScopedRefreshFile{{FileID: rel + "/01.cbz", Name: "01.cbz", Size: 10, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	if _, err := store.CommitScopedRefresh(ctx, database.ScopedRefreshRequest{
+		LibraryID: "lib-dav-deep", Dirs: seedDav,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, dav, nil, nil, Options{})
+	defer coord.Close()
+
+	// 1a. Local alive parent BFS diff: delete only depth-2 child, verify depth 4 & 5 stay protected!
+	if err := os.RemoveAll(filepath.Join(localRoot, "Parent", "L1", "DeletedChild")); err != nil {
+		t.Fatal(err)
+	}
+	rLocalAlive, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local-deep", Paths: []string{"Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rLocalAlive.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 1 {
+		t.Fatalf("local alive parent BFS diff = %+v, want 1 removed", st)
+	}
+	if _, err := store.SeriesByID(ctx, id.Series("lib-local-deep", "Parent/L1/DeletedChild")); err == nil {
+		t.Fatal("local deleted depth-2 child should have been removed")
+	}
+	for _, keepRel := range []string{"Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
+		if s, err := store.SeriesByID(ctx, id.Series("lib-local-deep", keepRel)); err != nil || s.BooksCount != 1 {
+			t.Fatalf("local alive BFS diff deleted deep subdir %s: %+v err=%v", keepRel, s, err)
+		}
+	}
+
+	// 1b. Local deleted parent subtree: remove entire Parent dir (Sibling still keeps root non-empty) -> clears depth 4 & 5!
+	if err := os.RemoveAll(filepath.Join(localRoot, "Parent")); err != nil {
+		t.Fatal(err)
+	}
+	rLocalDel, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-local-deep", Paths: []string{"Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rLocalDel.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 4 {
+		t.Fatalf("local deleted parent subtree = %+v, want 4 removed (including depth 4 & 5)", st)
+	}
+	for _, goneRel := range []string{"Parent/L1", "Parent/L1/L2/L3", "Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
+		if _, err := store.SeriesByID(ctx, id.Series("lib-local-deep", goneRel)); err == nil {
+			t.Fatalf("local deleted parent left orphan %s", goneRel)
+		}
+	}
+	if s, err := store.SeriesByID(ctx, id.Series("lib-local-deep", "Sibling")); err != nil || s.BooksCount != 1 {
+		t.Fatalf("local unrelated Sibling affected: %+v err=%v", s, err)
+	}
+
+	// 2a. WebDAV alive parent BFS diff: DeletedChild absent from /manga/Parent/L1, depth 4 & 5 stay protected!
+	rDavAlive, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav-deep", Paths: []string{"Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rDavAlive.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 1 {
+		t.Fatalf("WebDAV alive parent BFS diff = %+v, want 1 removed", st)
+	}
+	if _, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", "Parent/L1/DeletedChild")); err == nil {
+		t.Fatal("WebDAV deleted depth-2 child should have been removed")
+	}
+	for _, keepRel := range []string{"Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
+		if s, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", keepRel)); err != nil || s.BooksCount != 1 {
+			t.Fatalf("WebDAV alive BFS diff deleted deep subdir %s: %+v err=%v", keepRel, s, err)
+		}
+	}
+
+	// 2b. WebDAV deleted parent subtree: remove /manga/Parent* (Sibling keeps /manga non-empty) -> clears depth 4 & 5!
+	dav.mu.Lock()
+	for k := range dav.entries {
+		if k == "/manga/Parent" || strings.HasPrefix(k, "/manga/Parent/") {
+			delete(dav.entries, k)
+		}
+	}
+	dav.entries["/manga"] = []webdav.Entry{{RelPath: "Sibling", Name: "Sibling", IsDir: true, ModifiedAt: t0}}
+	dav.mu.Unlock()
+
+	rDavDel, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-dav-deep", Paths: []string{"Parent"}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := waitIngestTerminal(t, coord, rDavDel.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 4 {
+		t.Fatalf("WebDAV deleted parent subtree = %+v, want 4 removed (including depth 4 & 5)", st)
+	}
+	for _, goneRel := range []string{"Parent/L1", "Parent/L1/L2/L3", "Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
+		if _, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", goneRel)); err == nil {
+			t.Fatalf("WebDAV deleted parent left orphan %s", goneRel)
+		}
+	}
+	if s, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", "Sibling")); err != nil || s.BooksCount != 1 {
+		t.Fatalf("WebDAV unrelated Sibling affected: %+v err=%v", s, err)
+	}
+}

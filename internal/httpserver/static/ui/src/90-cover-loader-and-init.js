@@ -313,7 +313,6 @@
     ['eink', '墨水屏适配'],
     ['metadata', '元数据刮削'],
     ['perf', '性能与卡顿'],
-    ['feature', '功能建议'],
     ['other', '其他问题'],
   ];
   const FEEDBACK_CATEGORY_LABELS = {
@@ -326,6 +325,43 @@
   };
   const FEEDBACK_ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
   const FEEDBACK_ALLOWED_EXT_RE = /\.(png|jpe?g|webp)$/i;
+  const FEEDBACK_CODE_LEAK_RE = /MAFB-|MAFB(?:[\s-]*[0-9A-HJKMNP-TV-Z]{6}){4}/i;
+
+  function containsFeedbackCodeLeak(str) {
+    return FEEDBACK_CODE_LEAK_RE.test(String(str || ''));
+  }
+
+  function genFeedbackIdempotencyKey() {
+    const c = typeof crypto !== 'undefined' && crypto ? crypto : null;
+    if (c && typeof c.randomUUID === 'function') {
+      try {
+        const id = c.randomUUID();
+        if (id) return String(id);
+      } catch (_) {}
+    }
+    if (c && typeof c.getRandomValues === 'function' && typeof Uint8Array === 'function') {
+      try {
+        const bytes = new Uint8Array(16);
+        c.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex = '';
+        for (let i = 0; i < 16; i += 1) {
+          hex += bytes[i].toString(16).padStart(2, '0');
+        }
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      } catch (_) {}
+    }
+    const ts = (typeof Date === 'function' ? Date.now() : 0).toString(16).padStart(12, '0').slice(-12);
+    let randHex = '';
+    while (randHex.length < 20) {
+      randHex += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
+    }
+    const raw = (ts + randHex).slice(0, 32);
+    const v4 = '4' + raw.slice(13, 16);
+    const variant = ((parseInt(raw[16], 16) & 0x3) | 0x8).toString(16) + raw.slice(17, 20);
+    return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-${v4}-${variant}-${raw.slice(20, 32)}`;
+  }
 
   function safeFeedbackURL(raw, fallback = FEEDBACK_PORTAL_DEFAULT) {
     const s = String(raw || '').trim();
@@ -478,6 +514,7 @@
             <select id="fb-category" name="category">
               ${FEEDBACK_CATEGORIES.map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join('')}
             </select>
+            <div class="field-hint">功能建议欢迎前往 <a href="https://github.com/xJogger/MangaAlpha/issues/new?template=feature_request.yml" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">GitHub Issue 模板 ↗</a></div>
           </div>
           <div class="field" style="margin-bottom:0">
             <label for="fb-title">一句话标题（可选）</label>
@@ -650,6 +687,33 @@
         const submitBtn = card.querySelector('#fb-submit-btn');
         const selectedFiles = [];
         let submitting = false;
+        let attachmentMutationSeq = 0;
+
+        const snapshotDraftPayload = () => JSON.stringify({
+          category: (catEl && catEl.value) || 'bug',
+          title: String((titleEl && titleEl.value) || '').trim(),
+          description: String((descEl && descEl.value) || '').trim(),
+          includeDiagnostics: Boolean(diagEl && diagEl.checked),
+          attachmentMutationSeq,
+        });
+
+        let draftIdempotencyKey = genFeedbackIdempotencyKey();
+        let lastDraftSnapshot = snapshotDraftPayload();
+
+        const rotateDraftIdempotencyKey = () => {
+          const prev = draftIdempotencyKey;
+          let next = genFeedbackIdempotencyKey();
+          if (next === prev) next = genFeedbackIdempotencyKey();
+          draftIdempotencyKey = next;
+        };
+
+        const syncDraftIdempotencyKey = () => {
+          const snap = snapshotDraftPayload();
+          if (snap !== lastDraftSnapshot) {
+            lastDraftSnapshot = snap;
+            rotateDraftIdempotencyKey();
+          }
+        };
 
         const setWarn = (msg) => {
           if (!warnEl) return;
@@ -669,11 +733,12 @@
           if (counterEl) {
             counterEl.textContent = `${count} / ${lim.maxDescChars}（至少 ${lim.minDescChars} 字）`;
           }
-          if (/MAFB-/i.test(descVal) || /MAFB-/i.test(titleVal)) {
+          if (containsFeedbackCodeLeak(descVal) || containsFeedbackCodeLeak(titleVal)) {
             setWarn('检测到疑似官方反馈码（MAFB-），请先删除后再提交，切勿在反馈正文中粘贴反馈码。');
           } else {
             setWarn('');
           }
+          syncDraftIdempotencyKey();
         };
 
         const renderFilesList = () => {
@@ -693,14 +758,18 @@
               const idx = Number(btn.getAttribute('data-fb-remove-img'));
               if (Number.isInteger(idx) && idx >= 0 && idx < selectedFiles.length) {
                 selectedFiles.splice(idx, 1);
+                attachmentMutationSeq += 1;
+                syncDraftIdempotencyKey();
                 renderFilesList();
               }
             };
           });
         };
 
+        if (catEl) catEl.onchange = syncDraftIdempotencyKey;
         if (descEl) descEl.oninput = syncDescHint;
         if (titleEl) titleEl.oninput = syncDescHint;
+        if (diagEl) diagEl.onchange = syncDraftIdempotencyKey;
         if (imgInput) {
           imgInput.onchange = () => {
             const incoming = Array.from(imgInput.files || []);
@@ -721,7 +790,9 @@
                 continue;
               }
               selectedFiles.push(file);
+              attachmentMutationSeq += 1;
             }
+            syncDraftIdempotencyKey();
             renderFilesList();
           };
         }
@@ -731,7 +802,7 @@
           if (submitting || (currentStatus && currentStatus.canSubmitNow === false)) return;
           const descVal = String((descEl && descEl.value) || '').trim();
           const titleVal = String((titleEl && titleEl.value) || '').trim();
-          if (/MAFB-/i.test(descVal) || /MAFB-/i.test(titleVal)) {
+          if (containsFeedbackCodeLeak(descVal) || containsFeedbackCodeLeak(titleVal)) {
             setWarn('检测到疑似官方反馈码（MAFB-），已拦截提交，请移除后重试。');
             toast('请勿在反馈内容中包含反馈码（MAFB-）', 'error');
             return;
@@ -747,6 +818,7 @@
             toast(`问题描述超出长度上限`, 'error');
             return;
           }
+          syncDraftIdempotencyKey();
           setWarn('');
           submitting = true;
           if (submitBtn) {
@@ -760,10 +832,13 @@
             if (titleVal) fd.append('title', titleVal);
             fd.append('description', descVal);
             fd.append('includeDiagnostics', diagEl && diagEl.checked ? 'true' : 'false');
+            fd.append('idempotencyKey', draftIdempotencyKey);
             for (const file of selectedFiles) {
               fd.append('images', file, file.name || 'screenshot.png');
             }
             const res = await api('/admin/api/feedback/submit', { method: 'POST', body: fd });
+            rotateDraftIdempotencyKey();
+            lastDraftSnapshot = snapshotDraftPayload();
             if (myFetch !== fetchSeq || !active()) return;
             toast(`反馈已提交（${(res && res.id) || '成功'}）`);
             const refreshed = await api('/admin/api/feedback/status').catch(() => currentStatus);

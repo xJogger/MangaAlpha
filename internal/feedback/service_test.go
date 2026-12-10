@@ -1182,3 +1182,101 @@ func TestStatusShortTimeoutNegativeCacheForceRefreshSingleflightAndInvalidation(
 		t.Fatalf("expected unbound after Unbind, got %+v err=%v", stUnbound, err)
 	}
 }
+
+func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"id":     "fb_ok_1",
+			"status": "pending",
+		})
+	}))
+	defer srv.Close()
+
+	boundCanonical, _ := makeValidCodeFromBody(t, "ABCDEFGHJKMNPQRSTVWX")
+	otherCanonical, otherFormatted := makeValidCodeFromBody(t, "0123456789ABCDEFGHJK")
+	otherSpaced := strings.ReplaceAll(otherFormatted, "-", " ")
+	otherTabNewline := otherCanonical[0:4] + " " + otherCanonical[4:10] + "\t" + otherCanonical[10:16] + "\n" + otherCanonical[16:22] + " " + otherCanonical[22:28]
+
+	store := NewMemoryStore()
+	if err := store.SaveFeedbackCode(t.Context(), boundCanonical); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(Options{
+		Endpoint:   srv.URL + "/api/feedback/v1",
+		HTTPClient: srv.Client(),
+		Store:      store,
+	})
+	defer svc.Close()
+
+	blockedCases := []struct {
+		name  string
+		title string
+		desc  string
+	}{
+		{
+			name:  "unbound compact 28-char code in description",
+			title: "问题反馈",
+			desc:  "之前绑定的旧码是 " + otherCanonical + " 换新码后依然报异常",
+		},
+		{
+			name:  "unbound lowercase compact 28-char code in description",
+			title: "问题反馈",
+			desc:  "朋友分享的旧码 " + strings.ToLower(otherCanonical) + " 帮看下状态",
+		},
+		{
+			name:  "unbound space-separated code in description",
+			title: "问题反馈",
+			desc:  "用空格粘贴旧码 " + otherSpaced + " 看能否触发拦截",
+		},
+		{
+			name:  "unbound lowercase tab/newline-separated code in description",
+			title: "问题反馈",
+			desc:  "带换行的旧码 " + strings.ToLower(otherTabNewline) + " 请排查一下",
+		},
+		{
+			name:  "unbound underscore-wrapped compact code in description",
+			title: "问题反馈",
+			desc:  "日志片段 err_" + otherCanonical + "_log 需要脱敏拦截",
+		},
+		{
+			name:  "unbound compact code in title",
+			title: "旧码 " + otherCanonical + " 异常",
+			desc:  "这是一段超过十个字的正常反馈描述正文内容测试",
+		},
+		{
+			name:  "unbound space-separated code in title",
+			title: "旧码 " + otherSpaced + " 异常",
+			desc:  "这是一段超过十个字的正常反馈描述正文内容测试",
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.Submit(t.Context(), SubmitInput{
+				Category:    CategoryBug,
+				Title:       tc.title,
+				Description: tc.desc,
+			}); !errors.Is(err, ErrValidation) {
+				t.Fatalf("Submit(%s) err = %v, want ErrValidation", tc.name, err)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocked MAFB leaks unexpectedly hit remote server: hits=%d", hits.Load())
+	}
+
+	// Normal feedback mentioning the word MAFB without a code must still be allowed.
+	res, err := svc.Submit(t.Context(), SubmitInput{
+		Category:    CategoryOther,
+		Title:       "关于 MAFB 反馈中心的建议",
+		Description: "希望在设置页说明 MAFB 码的获取步骤，整体体验非常好用。",
+	})
+	if err != nil || res.ID != "fb_ok_1" || hits.Load() != 1 {
+		t.Fatalf("normal feedback mentioning MAFB failed: res=%+v err=%v hits=%d", res, err, hits.Load())
+	}
+}

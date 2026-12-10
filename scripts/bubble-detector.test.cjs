@@ -468,3 +468,318 @@ test('long-strip local window keeps its full width near the right/bottom edge', 
     `IoU too low: ${JSON.stringify(bubbles[0].rect)} vs ${JSON.stringify(expected)}`,
   );
 });
+
+test('parsePositionComponent distinguishes pixel offsets from ratios in computeImageContentRect', async () => {
+  const { computeImageContentRect, parsePositionComponent } = await geometryPromise;
+  assert.deepEqual(parsePositionComponent('16px'), { pxOffset: 16, ratio: 0 });
+  assert.deepEqual(parsePositionComponent('-8px'), { pxOffset: -8, ratio: 0 });
+  assert.deepEqual(parsePositionComponent('50%'), { pxOffset: 0, ratio: 0.5 });
+  assert.deepEqual(parsePositionComponent('center'), { pxOffset: 0, ratio: 0.5 });
+  assert.deepEqual(parsePositionComponent('left'), { pxOffset: 0, ratio: 0 });
+  assert.deepEqual(parsePositionComponent('bottom'), { pxOffset: 0, ratio: 1 });
+  assert.equal(parsePositionComponent('not-a-pos'), null);
+
+  const image = {
+    naturalWidth: 800,
+    naturalHeight: 500,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 400, height: 400 }),
+  };
+  const pxBoth = computeImageContentRect(image, () => ({ objectPosition: '16px 24px' }));
+  assert.deepEqual(pxBoth, { x: 116, y: 74, w: 400, h: 250, scale: 0.5 });
+
+  const mixed = computeImageContentRect(image, () => ({ objectPosition: '16px center' }));
+  assert.deepEqual(mixed, { x: 116, y: 125, w: 400, h: 250, scale: 0.5 });
+});
+
+test('findBubbleAt measures shortest Euclidean distance to rect border for large bubbles', async () => {
+  const { findBubbleAt } = await geometryPromise;
+  const large = { rect: { x: 100, y: 100, w: 240, h: 320 }, kind: 'white', score: 0.9, textDensity: 0.12 };
+  const bubbles = [large];
+
+  // 12px outside each edge of a 240x320 bubble must hit with toleranceNatural=24
+  // (center distance would be >= 132px and falsely miss).
+  assert.equal(findBubbleAt(bubbles, 352, 260, 24), large, '12px outside right edge');
+  assert.equal(findBubbleAt(bubbles, 88, 260, 24), large, '12px outside left edge');
+  assert.equal(findBubbleAt(bubbles, 220, 88, 24), large, '12px outside top edge');
+  assert.equal(findBubbleAt(bubbles, 220, 432, 24), large, '12px outside bottom edge');
+
+  // 12px diagonally outside bottom-right corner: hypot(12, 12) ~= 16.97 <= 24.
+  assert.equal(findBubbleAt(bubbles, 352, 432, 24), large, '12px diagonal corner hit');
+  // 25px outside right edge exceeds tolerance=24.
+  assert.equal(findBubbleAt(bubbles, 365, 260, 24), null, '25px outside must miss');
+  // 20px diagonally outside corner: hypot(20, 20) ~= 28.28 > 24.
+  assert.equal(findBubbleAt(bubbles, 360, 440, 24), null, 'corner distance > 24 must miss');
+});
+
+test('computePopupScale deducts reservedLeft and margin so desktop popups never overflow or clip footer', async () => {
+  const { choosePopupPlacement, computePopupScale } = await geometryPromise;
+  const insets = { top: 8, right: 8, bottom: 8, left: 8 };
+  const reservedLeft = 260;
+  const margin = 8;
+
+  // Wide bubble on desktop with sidebar: must stay strictly inside [leftBound, rightBound].
+  const wideScale = computePopupScale({
+    cropWidth: 1000,
+    cropHeight: 400,
+    contentScale: 1,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    insets,
+    margin,
+    reservedLeft,
+    zoom: '3',
+    padding: 12,
+    minCardWidth: 176,
+    footerHeight: 40,
+    devicePixelRatio: 1,
+  });
+  const maxAvailW = 1280 - insets.left - insets.right - reservedLeft - margin * 2;
+  assert.ok(wideScale.cardWidth <= maxAvailW + 1e-6, `cardWidth ${wideScale.cardWidth} > ${maxAvailW}`);
+
+  const widePlacement = choosePopupPlacement({
+    source: { x: 600, y: 300, w: 120, h: 80 },
+    cardWidth: wideScale.cardWidth,
+    cardHeight: wideScale.cardHeight,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    insets,
+    margin,
+    reservedLeft,
+  });
+  assert.ok(widePlacement.x >= insets.left + margin + reservedLeft - 1e-6);
+  assert.ok(widePlacement.x + wideScale.cardWidth <= 1280 - insets.right - margin + 1e-6);
+
+  // Tall bubble: total card height including 40px footer must fit within available height.
+  const tallScale = computePopupScale({
+    cropWidth: 260,
+    cropHeight: 920,
+    contentScale: 1,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    insets,
+    margin,
+    reservedLeft,
+    zoom: '3',
+    padding: 12,
+    minCardWidth: 176,
+    footerHeight: 40,
+    devicePixelRatio: 1,
+  });
+  const maxAvailH = 720 - insets.top - insets.bottom - margin * 2;
+  assert.ok(tallScale.cardHeight <= maxAvailH + 1e-6, `cardHeight ${tallScale.cardHeight} > ${maxAvailH}`);
+  assert.equal(tallScale.cardHeight, tallScale.contentHeight + 24 + 40);
+
+  const tallPlacement = choosePopupPlacement({
+    source: { x: 500, y: 120, w: 80, h: 200 },
+    cardWidth: tallScale.cardWidth,
+    cardHeight: tallScale.cardHeight,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    insets,
+    margin,
+    reservedLeft,
+  });
+  assert.ok(tallPlacement.y >= insets.top + margin - 1e-6);
+  assert.ok(tallPlacement.y + tallScale.cardHeight <= 720 - insets.bottom - margin + 1e-6);
+});
+
+test('getBubbleDetectorSourceToken prefers latest src attribute over stale currentSrc', async () => {
+  const { getBubbleDetectorSourceToken } = await servicePromise;
+  const img = {
+    currentSrc: '/api/v1/books/1/pages/0?u=1',
+    src: 'http://localhost/blob-next',
+    getAttribute: (name) => (name === 'src' ? 'blob:filtered-page-2' : null),
+    naturalWidth: 640,
+    naturalHeight: 900,
+    dataset: { readerPageSrc: '/api/v1/books/1/pages/0' },
+  };
+  assert.match(getBubbleDetectorSourceToken(img), /\|blob:filtered-page-2\|640x900\|/);
+});
+
+test('concurrent multi-image detectForImage serializes via priority queue and never falls back on cancel/supersede', async () => {
+  const {
+    cancelBubbleDetection,
+    clearBubbleDetectionCache,
+    detectForImage,
+    getCachedBubbles,
+  } = await servicePromise;
+
+  const originalDocument = globalThis.document;
+  const originalWorker = globalThis.Worker;
+
+  const sample = bubbleImage();
+  const readCounts = new Map();
+  let currentDrawnImg = null;
+  const postedTasks = [];
+  let workerCreatedCount = 0;
+  let workerTerminatedCount = 0;
+  let activeWorkerInstance = null;
+
+  class MockWorker {
+    constructor() {
+      workerCreatedCount += 1;
+      this.onmessage = null;
+      this.onerror = null;
+      this.terminated = false;
+      activeWorkerInstance = this;
+    }
+    postMessage(message) {
+      assert.equal(this.terminated, false, 'must not post to a terminated worker');
+      const entry = {
+        worker: this,
+        message,
+        img: message.rgbaBuffer ? currentDrawnImg : null,
+        resolve: (bubbles) => {
+          if (this.terminated) return;
+          this.onmessage?.({ data: { id: message.id, bubbles } });
+        },
+        fail: (errMsg) => {
+          if (this.terminated) return;
+          this.onerror?.({ message: errMsg });
+        },
+      };
+      postedTasks.push(entry);
+    }
+    terminate() {
+      this.terminated = true;
+      workerTerminatedCount += 1;
+    }
+  }
+
+  globalThis.Worker = MockWorker;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return {
+            fillStyle: '',
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            fillRect() {},
+            drawImage(img) {
+              currentDrawnImg = img;
+            },
+            getImageData(_x, _y, w, h) {
+              readCounts.set(currentDrawnImg, (readCounts.get(currentDrawnImg) ?? 0) + 1);
+              // Return a fresh copy of the synthetic bubble page so if main-thread
+              // fallback ever ran it would detect a real bubble (and bump readCounts).
+              const data = new Uint8ClampedArray(w * h * 4);
+              if (w === sample.width && h === sample.height) {
+                data.set(sample.rgba);
+              }
+              return { data };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  function makeImg(label) {
+    return {
+      label,
+      complete: true,
+      naturalWidth: sample.width,
+      naturalHeight: sample.height,
+      src: `blob:${label}`,
+      currentSrc: `blob:${label}`,
+      getAttribute: (attr) => (attr === 'src' ? `blob:${label}` : null),
+      dataset: { readerPageSrc: `/pages/${label}` },
+    };
+  }
+
+  function makeBubble(x) {
+    return { rect: { x, y: 20, w: 80, h: 60 }, kind: 'white', score: 0.9, textDensity: 0.1 };
+  }
+
+  try {
+    clearBubbleDetectionCache();
+
+    // 1. Multi-image concurrent low-priority scans must NOT cancel each other or fall back.
+    const img1 = makeImg('p1');
+    const img2 = makeImg('p2');
+    const img3 = makeImg('p3');
+
+    const p1 = detectForImage(img1, { priority: 'low', longSide: 1000 });
+    const p2 = detectForImage(img2, { priority: 'low', longSide: 1000 });
+    const p3 = detectForImage(img3, { priority: 'high', longSide: 1000 });
+
+    // Serial queue: only img1 is active in the worker; img2 (low) and img3 (high) are queued.
+    assert.equal(postedTasks.length, 1);
+    assert.equal(workerTerminatedCount, 0);
+
+    // Finish img1 -> high-priority img3 must jump ahead of queued low-priority img2.
+    postedTasks[0].resolve([makeBubble(10)]);
+    assert.equal(postedTasks.length, 2);
+    // Distinguish by cache-free ordering: resolve task 2 with marker x=30, task 3 with x=20.
+    postedTasks[1].resolve([makeBubble(30)]);
+    assert.equal(postedTasks.length, 3);
+    postedTasks[2].resolve([makeBubble(20)]);
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.length, 1);
+    assert.equal(r1[0].rect.x, 10);
+    assert.equal(r3.length, 1);
+    assert.equal(r3[0].rect.x, 30, 'high priority task must preempt queued low priority tasks');
+    assert.equal(r2.length, 1);
+    assert.equal(r2[0].rect.x, 20);
+    assert.equal(workerTerminatedCount, 0, 'concurrent scans across different images must not terminate worker');
+    assert.equal(readCounts.get(img1), 1, 'img1 must not fall back to main thread');
+    assert.equal(readCounts.get(img2), 1, 'img2 must not fall back to main thread');
+    assert.equal(readCounts.get(img3), 1, 'img3 must not fall back to main thread');
+
+    // 2. Same-image superseding resolves old call silently to [] with zero main-thread fallback.
+    const imgSame = makeImg('same');
+    const stalePromise = detectForImage(imgSame, { priority: 'low', longSide: 1000 });
+    const freshPromise = detectForImage(imgSame, { priority: 'high', longSide: 1000 });
+    const staleResult = await stalePromise;
+    assert.deepEqual(staleResult, [], 'superseded call must return [] silently');
+    assert.equal(readCounts.get(imgSame), 2, 'superseded call must NOT re-read pixels for main-thread fallback');
+    postedTasks[postedTasks.length - 1].resolve([makeBubble(77)]);
+    const freshResult = await freshPromise;
+    assert.equal(freshResult.length, 1);
+    assert.equal(freshResult[0].rect.x, 77);
+
+    // 3. cancelBubbleDetection cancels active + queued tasks silently with zero main-thread fallback.
+    const imgActive = makeImg('cancel-active');
+    const imgQueued = makeImg('cancel-queued');
+    const cancelP1 = detectForImage(imgActive, { priority: 'low', longSide: 1000 });
+    const cancelP2 = detectForImage(imgQueued, { priority: 'low', longSide: 1000 });
+    const terminatedBefore = workerTerminatedCount;
+    cancelBubbleDetection();
+
+    const [cancelled1, cancelled2] = await Promise.all([cancelP1, cancelP2]);
+    assert.deepEqual(cancelled1, [], 'cancelled active task must return []');
+    assert.deepEqual(cancelled2, [], 'cancelled queued task must return []');
+    assert.ok(workerTerminatedCount > terminatedBefore, 'cancelBubbleDetection must terminate worker');
+    assert.equal(readCounts.get(imgActive), 1, 'cancelled active task must NOT fall back to main thread');
+    assert.equal(readCounts.get(imgQueued), 1, 'cancelled queued task must NOT fall back to main thread');
+    assert.equal(getCachedBubbles(imgActive), null, 'cancelled detection must not poison cache');
+    assert.equal(getCachedBubbles(imgQueued), null, 'cancelled queued detection must not poison cache');
+
+    // 4. AbortSignal cancels silently without main-thread fallback.
+    const imgAbort = makeImg('abort-signal');
+    const controller = new AbortController();
+    const abortPromise = detectForImage(imgAbort, { priority: 'low', longSide: 1000, signal: controller.signal });
+    controller.abort();
+    const abortedResult = await abortPromise;
+    assert.deepEqual(abortedResult, []);
+    assert.equal(readCounts.get(imgAbort), 1, 'aborted task must NOT fall back to main thread');
+
+    // 5. Genuine worker crash STILL falls back to synchronous detectInMainThread.
+    const imgCrash = makeImg('worker-crash');
+    const crashPromise = detectForImage(imgCrash, { priority: 'high', longSide: 1000 });
+    postedTasks[postedTasks.length - 1].fail('simulated worker crash');
+    const crashResult = await crashPromise;
+    assert.equal(crashResult.length, 1, 'worker crash must fall back to detectInMainThread');
+    assert.equal(readCounts.get(imgCrash), 2, 'genuine worker error should re-read for fallback');
+    assert.ok(workerCreatedCount >= 2 && activeWorkerInstance !== null);
+  } finally {
+    clearBubbleDetectionCache();
+    globalThis.document = originalDocument;
+    globalThis.Worker = originalWorker;
+  }
+});

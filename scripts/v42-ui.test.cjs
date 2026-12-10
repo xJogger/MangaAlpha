@@ -66,7 +66,7 @@ function createInteractiveContainer() {
       get innerHTML() { return html; },
       set innerHTML(val) {
         html = String(val || '');
-        if (this.id === 'admin-feedback-card' || this.id === 'root-body') {
+        if (this.id === 'admin-feedback-card' || this.id === 'root-body' || this.id === 'fb-images-list') {
           indexTree(this, html);
         }
       },
@@ -753,5 +753,341 @@ test('v4.2 R2 P1-1: .field text input focus border rule matches or exceeds base 
   assert.ok(
     compareSpecificity(focusSpec, baseSpec) >= 0,
     `focus selector specificity ${focusSpec} must not be lower than base specificity ${baseSpec}`
+  );
+});
+
+test('v4.3 W1-B1 P1-1: frontend FEEDBACK_CATEGORIES matches backend Category* constants 1:1 without dead feature option', () => {
+  const feedbackJSPath = path.join(__dirname, '../internal/httpserver/static/ui/src/90-cover-loader-and-init.js');
+  const feedbackGoPath = path.join(__dirname, '../internal/feedback/service.go');
+  const releaseNotesPath = path.join(__dirname, '../docs/release-notes/v4.2.0.md');
+  const feedbackJS = fs.readFileSync(feedbackJSPath, 'utf8');
+  const feedbackGo = fs.readFileSync(feedbackGoPath, 'utf8');
+  const releaseNotes = fs.readFileSync(releaseNotesPath, 'utf8');
+
+  const catBlockMatch = feedbackJS.match(/const\s+FEEDBACK_CATEGORIES\s*=\s*\[([\s\S]*?)\];/);
+  assert.ok(catBlockMatch, 'FEEDBACK_CATEGORIES array must exist in 90-cover-loader-and-init.js');
+  const frontendKeys = Array.from(catBlockMatch[1].matchAll(/\[\s*'([^']+)'\s*,/g), (m) => m[1]);
+  assert.ok(frontendKeys.length > 0, 'FEEDBACK_CATEGORIES must not be empty');
+  assert.equal(frontendKeys.length, new Set(frontendKeys).size, 'FEEDBACK_CATEGORIES must not contain duplicate keys');
+
+  const backendKeys = Array.from(feedbackGo.matchAll(/\bCategory[A-Za-z0-9_]+\s+Category\s*=\s*"([^"]+)"/g), (m) => m[1]);
+  assert.ok(backendKeys.length > 0, 'backend Category* constants must exist in internal/feedback/service.go');
+  assert.equal(backendKeys.length, new Set(backendKeys).size, 'backend Category* constants must not contain duplicates');
+
+  assert.equal(frontendKeys.includes('feature'), false, 'FEEDBACK_CATEGORIES must not contain dead feature option');
+  assert.equal(backendKeys.includes('feature'), false, 'backend Category* constants must not contain feature');
+  assert.deepEqual(
+    [...frontendKeys].sort(),
+    [...backendKeys].sort(),
+    `frontend FEEDBACK_CATEGORIES (${frontendKeys.join(', ')}) must strictly match backend Category* (${backendKeys.join(', ')})`
+  );
+
+  // Historical/remote display label for feature stays intact, and rendered select omits feature option.
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtTime: (t) => String(t || '-'),
+  });
+  vm.runInContext(feedbackSlice, ctx);
+  const html = ctx.renderAdminFeedbackCardHTML({
+    bound: true,
+    online: true,
+    nickname: 'tester',
+    portalUrl: 'https://malpha.cc/feedback',
+    recent: [{ id: 'fb_hist_1', category: 'feature', title: '历史建议', status: 'adopted', statusLabel: '已采纳' }],
+  });
+  assert.doesNotMatch(html, /<option\s+value="feature"/, 'feedback form select must not render feature option');
+  assert.match(html, /<span class="badge">功能建议<\/span>/, 'historical recent item with category=feature must still render label 功能建议');
+  assert.match(html, /feature_request\.yml/, 'feedback form should hint GitHub Issue template for feature requests');
+
+  // Release notes line 10 must not mention dead / 功能建议 category.
+  const line10 = releaseNotes.split(/\r?\n/)[9] || '';
+  assert.equal(line10.includes('/ 功能建议'), false, 'docs/release-notes/v4.2.0.md line 10 must not list / 功能建议');
+});
+
+test('v4.3 W1-B1 P1-3: containsFeedbackCodeLeak and feedback form block MAFB-, 28-char hyphenless, and space-separated variants', async () => {
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+  const dom = createInteractiveContainer();
+  const toasts = [];
+  const submitCalls = [];
+
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    FormData: MockFormData,
+    document: { getElementById: (id) => dom.byId.get(id) || null },
+    confirmModal: async () => true,
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: (n) => `${n} B`,
+    fmtTime: (t) => String(t || '-'),
+    api: async (url, opts = {}) => {
+      if (url === '/admin/api/feedback/submit') submitCalls.push({ url, opts });
+      return { id: 'fb_should_not_submit' };
+    },
+  });
+  vm.runInContext(feedbackSlice, ctx);
+
+  // Direct helper unit assertions
+  const leakCases = [
+    '附带反馈码 MAFB-234567-89ABCD-EFGHJK-MNPQRS 请查看',
+    '小写前缀 mafb-test-1234',
+    '无连字符规范码 MAFB23456789ABCDEFGHJKMNPQRS 误贴',
+    '小写无连字符 mafb23456789abcdefghjkmnpqrs 误贴',
+    '空格分隔 MAFB 234567 89ABCD EFGHJK MNPQRS 误贴',
+    '小写空格分隔 mafb 234567 89abcd efghjk mnpqrs 误贴',
+    '前缀空格 MAFB 23456789ABCDEFGHJKMNPQRS 误贴',
+  ];
+  for (const sample of leakCases) {
+    assert.equal(ctx.containsFeedbackCodeLeak(sample), true, `expected leak match for: ${sample}`);
+  }
+  const safeCases = [
+    '',
+    '在墨水屏连续翻页二十次后出现轻微残影，希望能支持自定义刷新间隔。',
+    '仅提到 MAFB 缩写但没有反馈码',
+    '非法字符 MAFB 123456 ILOUXX EFGHJK MNPQRS 不是 Crockford Base32',
+  ];
+  for (const sample of safeCases) {
+    assert.equal(ctx.containsFeedbackCodeLeak(sample), false, `unexpected leak match for: ${sample}`);
+  }
+
+  // Integrated form real-time warning & submit block (both description and title)
+  const onlineStatus = {
+    bound: true,
+    online: true,
+    nickname: 'tester',
+    canSubmitNow: true,
+    portalUrl: 'https://malpha.cc/feedback',
+    limits: { maxImages: 3, maxImageBytes: 3145728, minDescChars: 10, maxDescChars: 4000 },
+  };
+  dom.root.innerHTML = ctx.renderAdminFeedbackCardHTML(onlineStatus);
+  ctx.bindAdminFeedbackCard(dom.root, onlineStatus, () => true);
+
+  const card = dom.byId.get('admin-feedback-card');
+  const titleEl = card.querySelector('#fb-title');
+  const descEl = card.querySelector('#fb-description');
+  const warnEl = card.querySelector('#fb-desc-warn');
+  const formEl = card.querySelector('#fb-submit-form');
+
+  const formLeakSamples = [
+    { label: 'MAFB- in desc', title: '普通标题', desc: '问题描述包含 MAFB-234567-89ABCD-EFGHJK-MNPQRS 需要拦截' },
+    { label: 'hyphenless 28-char in desc', title: '普通标题', desc: '问题描述包含 MAFB23456789ABCDEFGHJKMNPQRS 需要拦截' },
+    { label: 'space-separated in desc', title: '普通标题', desc: '问题描述包含 MAFB 234567 89ABCD EFGHJK MNPQRS 需要拦截' },
+    { label: 'hyphenless 28-char in title', title: 'MAFB23456789ABCDEFGHJKMNPQRS', desc: '这是一个超过十个字的正常描述内容。' },
+    { label: 'space-separated in title', title: 'MAFB 234567 89ABCD EFGHJK MNPQRS', desc: '这是一个超过十个字的正常描述内容。' },
+  ];
+  for (const tc of formLeakSamples) {
+    titleEl.value = tc.title;
+    descEl.value = tc.desc;
+    descEl.oninput();
+    assert.equal(warnEl.hidden, false, `${tc.label}: real-time warning must be visible`);
+    await formEl.onsubmit({ preventDefault() {} });
+    assert.equal(submitCalls.length, 0, `${tc.label}: submit must be blocked before calling API`);
+  }
+});
+
+test('v4.3 W1-B1 P2-3: feedback submit sends draft idempotencyKey, reuses on retry after failure, and rotates on content/attachment changes or success', async () => {
+  const feedbackSlice = extractSlice('  // --- Admin Official Feedback Center Card ---', '  const coverRetryDelays');
+
+  // 1. Verify genFeedbackIdempotencyKey across Chrome 92+ (randomUUID), Chrome 80+ (getRandomValues), and Math.random fallback
+  const idKeyRe = /^[0-9a-zA-Z-]{32,36}$/;
+  const cryptoModes = [
+    {
+      name: 'crypto.randomUUID',
+      crypto: {
+        _n: 0,
+        randomUUID() {
+          this._n += 1;
+          return `11111111-2222-4333-8444-55555555550${this._n}`;
+        },
+      },
+    },
+    {
+      name: 'crypto.getRandomValues',
+      crypto: {
+        _seed: 1,
+        getRandomValues(arr) {
+          for (let i = 0; i < arr.length; i += 1) {
+            arr[i] = (this._seed * 31 + i * 17) & 0xff;
+          }
+          this._seed += 1;
+          return arr;
+        },
+      },
+    },
+    {
+      name: 'Math.random fallback',
+      crypto: undefined,
+    },
+  ];
+  for (const mode of cryptoModes) {
+    const keyCtx = vm.createContext({
+      Object,
+      Array,
+      Map,
+      Set,
+      Number,
+      String,
+      Boolean,
+      Math,
+      crypto: mode.crypto,
+    });
+    vm.runInContext(feedbackSlice, keyCtx);
+    const a = keyCtx.genFeedbackIdempotencyKey();
+    const b = keyCtx.genFeedbackIdempotencyKey();
+    assert.match(a, idKeyRe, `${mode.name}: key must be 32..36 ASCII chars, got ${a}`);
+    assert.match(b, idKeyRe, `${mode.name}: second key must be 32..36 ASCII chars, got ${b}`);
+    assert.notEqual(a, b, `${mode.name}: consecutive keys must be distinct`);
+  }
+
+  // 2. Integrated form retry / edit / attachment / success rotation behavior
+  const dom = createInteractiveContainer();
+  const submitKeys = [];
+  let shouldFailSubmit = true;
+  const onlineStatus = {
+    bound: true,
+    online: true,
+    nickname: 'tester',
+    canSubmitNow: true,
+    portalUrl: 'https://malpha.cc/feedback',
+    limits: { maxImages: 3, maxImageBytes: 3145728, minDescChars: 10, maxDescChars: 4000 },
+  };
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    FormData: MockFormData,
+    document: { getElementById: (id) => dom.byId.get(id) || null },
+    confirmModal: async () => true,
+    toast() {},
+    esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: (n) => `${n} B`,
+    fmtTime: (t) => String(t || '-'),
+    api: async (url, opts = {}) => {
+      if (url === '/admin/api/feedback/submit') {
+        submitKeys.push(opts.body.get('idempotencyKey'));
+        if (shouldFailSubmit) throw new Error('network timeout');
+        return { id: `fb_ok_${submitKeys.length}`, status: 'pending', webDetailUrl: 'https://malpha.cc/feedback#ok' };
+      }
+      if (url === '/admin/api/feedback/status') return onlineStatus;
+      return {};
+    },
+  });
+  vm.runInContext(feedbackSlice, ctx);
+
+  dom.root.innerHTML = ctx.renderAdminFeedbackCardHTML(onlineStatus);
+  ctx.bindAdminFeedbackCard(dom.root, onlineStatus, () => true);
+
+  const card = dom.byId.get('admin-feedback-card');
+  const getControls = () => ({
+    catEl: card.querySelector('#fb-category'),
+    titleEl: card.querySelector('#fb-title'),
+    descEl: card.querySelector('#fb-description'),
+    diagEl: card.querySelector('#fb-include-diag'),
+    imgInput: card.querySelector('#fb-images-input'),
+    imgListEl: card.querySelector('#fb-images-list'),
+    formEl: card.querySelector('#fb-submit-form'),
+  });
+
+  let c = getControls();
+  c.descEl.value = '第一次提交时遭遇弱网超时的详细描述内容。';
+  c.descEl.oninput();
+
+  // Attempt 1 fails -> records k1
+  await c.formEl.onsubmit({ preventDefault() {} });
+  assert.equal(submitKeys.length, 1);
+  assert.match(submitKeys[0], idKeyRe);
+  const k1 = submitKeys[0];
+
+  // Attempt 2 retries unchanged draft -> MUST reuse exact same idempotencyKey
+  await c.formEl.onsubmit({ preventDefault() {} });
+  assert.equal(submitKeys.length, 2);
+  assert.equal(submitKeys[1], k1, 'retry after failed submission must reuse identical idempotencyKey');
+
+  // Modify description -> MUST rotate to a new idempotencyKey
+  c.descEl.value = '补充了复现步骤后的第二次草稿描述内容。';
+  c.descEl.oninput();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  assert.equal(submitKeys.length, 3);
+  const k2 = submitKeys[2];
+  assert.match(k2, idKeyRe);
+  assert.notEqual(k2, k1, 'modifying description must rotate idempotencyKey');
+
+  // Retry unchanged modified draft -> MUST reuse k2
+  await c.formEl.onsubmit({ preventDefault() {} });
+  assert.equal(submitKeys[3], k2, 'retrying modified draft without further edits must reuse k2');
+
+  // Add PNG attachment -> MUST rotate to k3
+  c.imgInput.files = [{ name: 'shot1.png', type: 'image/png', size: 2048 }];
+  c.imgInput.onchange();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  const k3 = submitKeys[4];
+  assert.match(k3, idKeyRe);
+  assert.notEqual(k3, k2, 'adding screenshot attachment must rotate idempotencyKey');
+
+  // Remove PNG attachment -> MUST rotate to k4
+  const removeBtn = c.imgListEl.querySelector('button[data-fb-remove-img="0"]');
+  assert.ok(removeBtn, 'added screenshot must render remove button');
+  removeBtn.onclick();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  const k4 = submitKeys[5];
+  assert.match(k4, idKeyRe);
+  assert.notEqual(k4, k3, 'removing screenshot attachment must rotate idempotencyKey');
+
+  // Change category -> MUST rotate to k5
+  c.catEl.value = 'perf';
+  c.catEl.onchange();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  const k5 = submitKeys[6];
+  assert.notEqual(k5, k4, 'changing category must rotate idempotencyKey');
+
+  // Toggle includeDiagnostics -> MUST rotate to k6
+  c.diagEl.checked = false;
+  c.diagEl.onchange();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  const k6 = submitKeys[7];
+  assert.notEqual(k6, k5, 'toggling includeDiagnostics must rotate idempotencyKey');
+
+  // Succeed with k6, then submit a new draft after repaint -> MUST rotate to k7
+  shouldFailSubmit = false;
+  await c.formEl.onsubmit({ preventDefault() {} });
+  assert.equal(submitKeys[8], k6, 'final retry before success must still reuse k6');
+
+  c = getControls();
+  c.descEl.value = '上一条成功提交后发起的一条全新反馈内容。';
+  c.descEl.oninput();
+  await c.formEl.onsubmit({ preventDefault() {} });
+  const k7 = submitKeys[9];
+  assert.match(k7, idKeyRe);
+  assert.notEqual(k7, k6, 'successful submission must rotate idempotencyKey for subsequent drafts');
+});
+
+test('v4.3 W1-B1 P2-4: app.css declares overflow-x: hidden fallback right before overflow-x: clip on .app-root', () => {
+  const stripped = cssSource.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.match(
+    stripped,
+    /\.app-root\s*\{[^}]*overflow-x:\s*hidden;\s*overflow-x:\s*clip;/,
+    '.app-root must declare overflow-x: hidden; immediately before overflow-x: clip; for Chromium 80-89 fallback'
   );
 });

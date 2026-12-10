@@ -34,6 +34,20 @@ export interface BubbleBand {
     sh: number;
 }
 
+export class BubbleSupersededError extends Error {
+    constructor(message = 'Bubble detection superseded') {
+        super(message);
+        this.name = 'BubbleSupersededError';
+    }
+}
+
+function isSupersededError(error: unknown): boolean {
+    return (
+        error instanceof BubbleSupersededError ||
+        (error instanceof Error && error.name === 'BubbleSupersededError')
+    );
+}
+
 interface WorkerRequest {
     id: number;
     width: number;
@@ -43,11 +57,22 @@ interface WorkerRequest {
     seed?: { x: number; y: number };
 }
 
-interface ActiveWorkerTask {
+interface WorkerTaskMeta {
+    epoch: number;
+    img?: HTMLImageElement;
+    imgGeneration?: number;
+    signal?: AbortSignal;
+    isStale: () => boolean;
+}
+
+interface WorkerTask extends WorkerTaskMeta {
     id: number;
+    request: Omit<WorkerRequest, 'id'>;
+    priority: BubbleDetectionPriority;
     resolve: (bubbles: BubbleCandidate[]) => void;
     reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer?: ReturnType<typeof setTimeout>;
+    abortListener?: () => void;
 }
 
 interface CacheEntry {
@@ -61,10 +86,12 @@ const WORKER_TIMEOUT_MS = 2500;
 const MAX_CACHE_ENTRIES_PER_IMAGE = 1;
 
 let cache = new WeakMap<HTMLImageElement, CacheEntry>();
+let imageGenerations = new WeakMap<HTMLImageElement, number>();
+let cancelEpoch = 0;
 let worker: Worker | null = null;
 let workerSequence = 0;
-let generation = 0;
-let activeWorkerTask: ActiveWorkerTask | null = null;
+let activeWorkerTask: WorkerTask | null = null;
+const workerQueue: WorkerTask[] = [];
 
 const BUILTIN_DETECTOR_ID = 'classic-cv';
 
@@ -125,7 +152,8 @@ function yieldToMainThread(): Promise<void> {
 }
 
 export function getBubbleDetectorSourceToken(img: HTMLImageElement): string {
-    const currentSrc = img.currentSrc || img.src || '';
+    const attrSrc = typeof img.getAttribute === 'function' ? img.getAttribute('src') : null;
+    const currentSrc = attrSrc || img.src || img.currentSrc || '';
     const pageSrc = img.dataset?.readerPageSrc ?? '';
     const detector = getActiveBubbleDetector();
     return `${detector.id}@${detector.version}|${currentSrc}|${img.naturalWidth}x${img.naturalHeight}|${pageSrc}`;
@@ -192,63 +220,188 @@ function terminateWorker(): void {
     worker = null;
 }
 
-function rejectActiveTask(error: Error): void {
-    if (!activeWorkerTask) return;
-    const task = activeWorkerTask;
-    activeWorkerTask = null;
-    clearTimeout(task.timer);
-    task.reject(error);
+function settleWorkerTask(task: WorkerTask, ok: boolean, payload: BubbleCandidate[] | Error): void {
+    if (task.timer !== undefined) {
+        clearTimeout(task.timer);
+        task.timer = undefined;
+    }
+    if (task.abortListener && task.signal) {
+        task.signal.removeEventListener('abort', task.abortListener);
+        task.abortListener = undefined;
+    }
+    if (ok) {
+        task.resolve(payload as BubbleCandidate[]);
+    } else {
+        task.reject(payload as Error);
+    }
 }
 
-function runOnWorker(request: Omit<WorkerRequest, 'id'>, priority: BubbleDetectionPriority): Promise<BubbleCandidate[]> {
-    const instance = ensureWorker();
-    if (!instance) return Promise.reject(new Error('Bubble worker unavailable'));
-    if (activeWorkerTask) {
-        rejectActiveTask(new Error('Bubble detection superseded'));
-        if (priority === 'high') terminateWorker();
+function enqueueWorkerTask(task: WorkerTask): void {
+    if (task.priority === 'high') {
+        let insertIndex = workerQueue.length;
+        for (let index = 0; index < workerQueue.length; index += 1) {
+            if (workerQueue[index].priority !== 'high') {
+                insertIndex = index;
+                break;
+            }
+        }
+        workerQueue.splice(insertIndex, 0, task);
+        return;
     }
-    const currentWorker = ensureWorker();
-    if (!currentWorker) return Promise.reject(new Error('Bubble worker unavailable'));
-    const id = ++workerSequence;
-    const taskGeneration = generation;
-    return new Promise<BubbleCandidate[]>((resolve, reject) => {
-        const timer = setTimeout(() => {
-            if (activeWorkerTask?.id !== id) return;
+    workerQueue.push(task);
+}
+
+function cancelQueuedOrActiveTask(task: WorkerTask, error: Error): void {
+    const queuedIndex = workerQueue.indexOf(task);
+    if (queuedIndex >= 0) {
+        workerQueue.splice(queuedIndex, 1);
+        settleWorkerTask(task, false, error);
+        return;
+    }
+    if (activeWorkerTask && activeWorkerTask.id === task.id) {
+        const active = activeWorkerTask;
+        activeWorkerTask = null;
+        terminateWorker();
+        settleWorkerTask(active, false, error);
+        pumpWorkerQueue();
+    }
+}
+
+function supersedeImageTasks(img: HTMLImageElement, currentGeneration: number): void {
+    const error = new BubbleSupersededError('Bubble detection superseded');
+    for (let index = workerQueue.length - 1; index >= 0; index -= 1) {
+        const queued = workerQueue[index];
+        if (queued.img === img && queued.imgGeneration !== currentGeneration) {
+            workerQueue.splice(index, 1);
+            settleWorkerTask(queued, false, error);
+        }
+    }
+    if (
+        activeWorkerTask &&
+        activeWorkerTask.img === img &&
+        activeWorkerTask.imgGeneration !== currentGeneration
+    ) {
+        const active = activeWorkerTask;
+        activeWorkerTask = null;
+        terminateWorker();
+        settleWorkerTask(active, false, error);
+        pumpWorkerQueue();
+    }
+}
+
+function pumpWorkerQueue(): void {
+    while (!activeWorkerTask && workerQueue.length > 0) {
+        const task = workerQueue.shift()!;
+        if (task.isStale()) {
+            settleWorkerTask(task, false, new BubbleSupersededError('Bubble detection superseded'));
+            continue;
+        }
+        const currentWorker = ensureWorker();
+        if (!currentWorker) {
+            settleWorkerTask(task, false, new Error('Bubble worker unavailable'));
+            continue;
+        }
+        task.timer = setTimeout(() => {
+            if (activeWorkerTask?.id !== task.id) return;
             activeWorkerTask = null;
             terminateWorker();
-            reject(new Error('Bubble detection timed out'));
+            settleWorkerTask(task, false, new Error('Bubble detection timed out'));
+            pumpWorkerQueue();
         }, WORKER_TIMEOUT_MS);
-        activeWorkerTask = { id, resolve, reject, timer };
-        currentWorker.onmessage = (event: MessageEvent<{ id: number; bubbles?: BubbleCandidate[]; error?: string }>) => {
-            if (activeWorkerTask?.id !== id) return;
+        activeWorkerTask = task;
+        currentWorker.onmessage = (
+            event: MessageEvent<{ id: number; bubbles?: BubbleCandidate[]; error?: string }>,
+        ) => {
+            if (activeWorkerTask?.id !== task.id) return;
             const message = event.data;
-            if (!message || message.id !== id) return;
-            const task = activeWorkerTask;
+            if (!message || message.id !== task.id) return;
             activeWorkerTask = null;
-            clearTimeout(task.timer);
-            if (message.error || taskGeneration !== generation) {
-                reject(new Error(message.error || 'Bubble detection superseded'));
-                return;
+            if (task.isStale()) {
+                settleWorkerTask(task, false, new BubbleSupersededError('Bubble detection superseded'));
+            } else if (message.error) {
+                settleWorkerTask(task, false, new Error(message.error));
+            } else {
+                settleWorkerTask(task, true, Array.isArray(message.bubbles) ? message.bubbles : []);
             }
-            task.resolve(Array.isArray(message.bubbles) ? message.bubbles : []);
+            pumpWorkerQueue();
         };
         currentWorker.onerror = (event) => {
-            if (activeWorkerTask?.id !== id) return;
-            const task = activeWorkerTask;
+            if (activeWorkerTask?.id !== task.id) return;
             activeWorkerTask = null;
-            clearTimeout(task.timer);
             terminateWorker();
-            reject(new Error(event.message || 'Bubble worker error'));
+            if (task.isStale()) {
+                settleWorkerTask(task, false, new BubbleSupersededError('Bubble detection superseded'));
+            } else {
+                settleWorkerTask(task, false, new Error(event?.message || 'Bubble worker error'));
+            }
+            pumpWorkerQueue();
         };
         try {
-            currentWorker.postMessage({ ...request, id }, [request.rgbaBuffer]);
+            currentWorker.postMessage({ ...task.request, id: task.id }, [task.request.rgbaBuffer]);
         } catch (error) {
-            const task = activeWorkerTask;
-            activeWorkerTask = null;
-            if (task) clearTimeout(task.timer);
-            reject(error instanceof Error ? error : new Error('Failed to post bubble detection task'));
+            if (activeWorkerTask?.id === task.id) {
+                activeWorkerTask = null;
+            }
+            terminateWorker();
+            settleWorkerTask(
+                task,
+                false,
+                error instanceof Error ? error : new Error('Failed to post bubble detection task'),
+            );
+            continue;
         }
+        return;
+    }
+}
+
+function runOnWorker(
+    request: Omit<WorkerRequest, 'id'>,
+    priority: BubbleDetectionPriority,
+    meta: WorkerTaskMeta,
+): Promise<BubbleCandidate[]> {
+    if (meta.isStale()) {
+        return Promise.reject(new BubbleSupersededError('Bubble detection cancelled'));
+    }
+    if (typeof Worker === 'undefined') {
+        return Promise.reject(new Error('Bubble worker unavailable'));
+    }
+    return new Promise<BubbleCandidate[]>((resolve, reject) => {
+        const task: WorkerTask = {
+            id: ++workerSequence,
+            request,
+            priority,
+            epoch: meta.epoch,
+            img: meta.img,
+            imgGeneration: meta.imgGeneration,
+            signal: meta.signal,
+            isStale: meta.isStale,
+            resolve,
+            reject,
+        };
+        if (meta.signal) {
+            task.abortListener = () => {
+                cancelQueuedOrActiveTask(task, new BubbleSupersededError('Bubble detection aborted'));
+            };
+            meta.signal.addEventListener('abort', task.abortListener, { once: true });
+        }
+        enqueueWorkerTask(task);
+        pumpWorkerQueue();
     });
+}
+
+function toWorkerDetectorOptions(
+    options: BubbleDetectionRequestOptions,
+    overrides?: Partial<BubbleDetectorOptions>,
+): BubbleDetectorOptions {
+    const result: BubbleDetectorOptions = {
+        readingDirection: options.readingDirection ?? 'rtl',
+    };
+    if (options.scoreThreshold !== undefined) result.scoreThreshold = options.scoreThreshold;
+    if (options.allowSilent !== undefined) result.allowSilent = options.allowSilent;
+    if (options.maxCandidates !== undefined) result.maxCandidates = options.maxCandidates;
+    if (options.minDim !== undefined) result.minDim = options.minDim;
+    if (overrides) Object.assign(result, overrides);
+    return result;
 }
 
 interface RgbaRegion {
@@ -307,14 +460,13 @@ async function detectBand(
     band: BubbleBand,
     maxLongSide: number,
     options: BubbleDetectionRequestOptions,
+    meta: WorkerTaskMeta,
 ): Promise<BubbleCandidate[]> {
+    if (meta.isStale()) return [];
     const region = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
     if (!region) return [];
-    if (options.signal?.aborted) return [];
-    const workerOptions: BubbleDetectorOptions = {
-        ...options,
-        readingDirection: options.readingDirection ?? 'rtl',
-    };
+    if (meta.isStale()) return [];
+    const workerOptions = toWorkerDetectorOptions(options);
     try {
         const bubbles = await runOnWorker(
             {
@@ -324,7 +476,9 @@ async function detectBand(
                 options: workerOptions,
             },
             options.priority ?? 'low',
+            meta,
         );
+        if (meta.isStale()) return [];
         const scaleX = band.sw / region.width;
         const scaleY = band.sh / region.height;
         return bubbles.map((bubble) => ({
@@ -337,15 +491,16 @@ async function detectBand(
             },
             bandIndex: band.index,
         }));
-    } catch {
-        if (options.signal?.aborted) return [];
+    } catch (error) {
+        if (isSupersededError(error) || meta.isStale()) return [];
         await yieldToMainThread();
+        if (meta.isStale()) return [];
         // `runOnWorker` transfers the RGBA buffer to the worker, which detaches
         // `region.rgba` (byteLength 0). Re-read the same band from the already
         // decoded <img> so the fallback sees real pixels; this never issues a
         // second HTTP request.
         const fallback = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
-        if (!fallback) return [];
+        if (!fallback || meta.isStale()) return [];
         const bubbles = detectInMainThread(fallback, workerOptions);
         const scaleX = band.sw / fallback.width;
         const scaleY = band.sh / fallback.height;
@@ -399,6 +554,7 @@ export async function detectForImage(
 ): Promise<BubbleCandidate[]> {
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return [];
     if (!img.complete) return [];
+    if (options.signal?.aborted) return [];
     const token = getBubbleDetectorSourceToken(img);
     const cached = cache.get(img);
     if (
@@ -409,31 +565,46 @@ export async function detectForImage(
     ) {
         return cached.bubbles;
     }
-    generation += 1;
-    const requestGeneration = generation;
+    const imgGeneration = (imageGenerations.get(img) ?? 0) + 1;
+    imageGenerations.set(img, imgGeneration);
+    const epoch = cancelEpoch;
+    supersedeImageTasks(img, imgGeneration);
+    const isStale = () =>
+        Boolean(options.signal?.aborted) ||
+        epoch !== cancelEpoch ||
+        imageGenerations.get(img) !== imgGeneration;
+    const taskMeta: WorkerTaskMeta = {
+        epoch,
+        img,
+        imgGeneration,
+        signal: options.signal,
+        isStale,
+    };
     const longSide = options.longSide ?? defaultLongSide();
     const detector = getActiveBubbleDetector();
     const merged: BubbleCandidate[] = [];
     if (detector.id !== BUILTIN_DETECTOR_ID) {
-        // External providers own their own pipeline; keep the same generation
+        // External providers own their own pipeline; keep per-image generation
         // and abort checks so a superseded request cannot poison the cache.
         try {
             merged.push(...(await detectWithCustomDetector(img, detector, options, longSide)));
-        } catch {
-            if (options.signal?.aborted || requestGeneration !== generation) return [];
+        } catch (error) {
+            if (isSupersededError(error) || isStale()) return [];
         }
     } else {
         const bands = planBubbleBands(img.naturalWidth, img.naturalHeight);
         for (const band of bands) {
-            if (options.signal?.aborted || requestGeneration !== generation) break;
-            merged.push(...(await detectBand(img, band, longSide, options)));
+            if (isStale()) return [];
+            const bandBubbles = await detectBand(img, band, longSide, options, taskMeta);
+            if (isStale()) return [];
+            merged.push(...bandBubbles);
         }
     }
-    if (options.signal?.aborted || requestGeneration !== generation) return [];
+    if (isStale()) return [];
     const deduped = dedupeBubbles(merged);
     const ordered = sortBubbles(deduped, options.readingDirection ?? 'rtl');
     const result = ordered.slice(0, options.maxCandidates ?? 200);
-    if (getBubbleDetectorSourceToken(img) === token) {
+    if (!isStale() && getBubbleDetectorSourceToken(img) === token) {
         cache.set(img, { token, bubbles: result, timestamp: Date.now() });
         if (MAX_CACHE_ENTRIES_PER_IMAGE < 1) cache.delete(img);
     }
@@ -485,6 +656,9 @@ export async function detectLocalForImage(
     options: BubbleDetectionRequestOptions = {},
 ): Promise<BubbleCandidate | null> {
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    const epoch = cancelEpoch;
+    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch;
+    if (isStale()) return null;
     const point = clientToNatural(img, clientX, clientY);
     if (!point) return null;
     const { sx, sy, sw, sh } = computeLocalRegionBounds(
@@ -496,15 +670,14 @@ export async function detectLocalForImage(
         384,
     );
     const region = readRegion(img, sx, sy, sw, sh, 768);
-    if (!region) return null;
+    if (!region || isStale()) return null;
     const localX = (point.x - sx) * region.scale;
     const localY = (point.y - sy) * region.scale;
-    const workerOptions: BubbleDetectorOptions = {
-        ...options,
+    const workerOptions = toWorkerDetectorOptions(options, {
         scoreThreshold: Math.min(0.28, options.scoreThreshold ?? 0.28),
         allowSilent: true,
         maxCandidates: 8,
-    };
+    });
     let bubble: BubbleCandidate | null = null;
     try {
         const results = await runOnWorker(
@@ -516,14 +689,18 @@ export async function detectLocalForImage(
                 seed: { x: localX, y: localY },
             },
             options.priority ?? 'high',
+            { epoch, signal: options.signal, isStale },
         );
+        if (isStale()) return null;
         bubble = results[0] ?? null;
-    } catch {
+    } catch (error) {
+        if (isSupersededError(error) || isStale()) return null;
         await yieldToMainThread();
+        if (isStale()) return null;
         // The worker transfer detached `region.rgba`; re-read the same crop
         // from the decoded image (no extra HTTP request) before falling back.
         const fallback = readRegion(img, sx, sy, sw, sh, 768);
-        if (!fallback) return null;
+        if (!fallback || isStale()) return null;
         bubble = detectLocalSeed(
             { width: fallback.width, height: fallback.height, rgba: fallback.rgba },
             (point.x - sx) * fallback.scale,
@@ -531,7 +708,7 @@ export async function detectLocalForImage(
             workerOptions,
         );
     }
-    if (!bubble) return null;
+    if (!bubble || isStale()) return null;
     const rect: BubbleRect = {
         x: sx + bubble.rect.x / region.scale,
         y: sy + bubble.rect.y / region.scale,
@@ -607,9 +784,20 @@ export function detectClickCandidateSync(
 }
 
 export function cancelBubbleDetection(): void {
-    generation += 1;
-    rejectActiveTask(new Error('Bubble detection cancelled'));
-    terminateWorker();
+    cancelEpoch += 1;
+    const error = new BubbleSupersededError('Bubble detection cancelled');
+    const queued = workerQueue.splice(0, workerQueue.length);
+    if (activeWorkerTask) {
+        const active = activeWorkerTask;
+        activeWorkerTask = null;
+        terminateWorker();
+        settleWorkerTask(active, false, error);
+    } else {
+        terminateWorker();
+    }
+    for (const task of queued) {
+        settleWorkerTask(task, false, error);
+    }
 }
 
 export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
@@ -618,6 +806,7 @@ export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
         return;
     }
     cache = new WeakMap<HTMLImageElement, CacheEntry>();
+    imageGenerations = new WeakMap<HTMLImageElement, number>();
     cancelBubbleDetection();
 }
 

@@ -392,3 +392,168 @@ func TestRefreshUnionSeriesKeysThresholdsFallbackAndNoop(t *testing.T) {
 	}
 	_ = context.Background
 }
+
+func TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump(t *testing.T) {
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	r1aLibrary(t, store, "m-nsfw", true)
+	t0 := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+
+	const count = 5
+	var seedDirs []ScopedRefreshDir
+	keys := make([]string, 0, count)
+	physSeriesIDs := make([]string, 0, count)
+	for i := 1; i <= count; i++ {
+		name := fmt.Sprintf("Work%02d", i)
+		cid := fmt.Sprintf("cid-%02d", i)
+		fid := fmt.Sprintf("fid-%02d", i)
+		keys = append(keys, name)
+		physSeriesIDs = append(physSeriesIDs, id.Series("m-nsfw", cid))
+		seedDirs = append(seedDirs, ScopedRefreshDir{
+			ParentCID: cid, DirName: name, RelativePath: "Root/" + name, ModifiedAt: t0,
+			Files: []ScopedRefreshFile{{FileID: fid, Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	// Also seed 5 series without series_metadata to verify Step 3 (volume bgm_is_nsfw stub insert) bulk_mode.
+	stubKeys := make([]string, 0, count)
+	physStubBookIDs := make([]string, 0, count)
+	for i := 1; i <= count; i++ {
+		name := fmt.Sprintf("StubWork%02d", i)
+		cid := fmt.Sprintf("scid-%02d", i)
+		fid := fmt.Sprintf("sfid-%02d", i)
+		stubKeys = append(stubKeys, name)
+		physStubBookIDs = append(physStubBookIDs, id.Book("m-nsfw", fid))
+		seedDirs = append(seedDirs, ScopedRefreshDir{
+			ParentCID: cid, DirName: name, RelativePath: "Root/" + name, ModifiedAt: t0,
+			Files: []ScopedRefreshFile{{FileID: fid, Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
+		})
+	}
+	if _, err := store.CommitScopedRefresh(ctx, ScopedRefreshRequest{
+		LibraryID: "m-nsfw", Dirs: seedDirs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed non-NSFW series_metadata on the first 5 physical series before creating the union library.
+	now := nowText()
+	for i, sid := range physSeriesIDs {
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,title,is_nsfw,nsfw_lock,updated_at)
+VALUES(?,?,0,0,?)`, sid, fmt.Sprintf("Title %d", i+1), now)
+	}
+
+	union, _, err := store.CreateUnionLibrary(ctx, "UnionNSFWBulk", true, []string{"m-nsfw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Mark all 5 physical series as is_nsfw=1 (no book adds/deletes), then run RefreshUnionSeriesKeys.
+	for _, sid := range physSeriesIDs {
+		r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=1, updated_at=? WHERE series_id=?`, now, sid)
+	}
+
+	revBefore, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.RefreshUnionSeriesKeys(ctx, union.ID, keys)
+	if err != nil {
+		t.Fatalf("RefreshUnionSeriesKeys (NSFW update): %v", err)
+	}
+	if res.FellBackToFull {
+		t.Fatal("unexpected fallback to full refresh")
+	}
+	revAfter, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revAfter.catalog - revBefore.catalog; delta != 1 {
+		t.Fatalf("shelf_revision.catalog delta after 5-series NSFW propagation = %d, want 1", delta)
+	}
+	if revAfter.bulk {
+		t.Fatal("shelf_revision.bulk_mode left enabled after RefreshUnionSeriesKeys")
+	}
+	for _, k := range keys {
+		var isNSFW int
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, id.Series(union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
+			t.Fatalf("union series %s is_nsfw=%d err=%v, want 1", k, isNSFW, err)
+		}
+	}
+
+	// Second call with zero changes MUST NOT bump shelf_revision.catalog.
+	if _, err := store.RefreshUnionSeriesKeys(ctx, union.ID, keys); err != nil {
+		t.Fatalf("second no-op RefreshUnionSeriesKeys: %v", err)
+	}
+	revNoop, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revNoop.catalog - revAfter.catalog; delta != 0 {
+		t.Fatalf("no-op second RefreshUnionSeriesKeys bumped shelf_revision.catalog by %d, want 0", delta)
+	}
+
+	// 2. Step 3 (volume bgm_is_nsfw=1 fallback stub insert on 5 series without series_metadata) also bumps once!
+	for _, bid := range physStubBookIDs {
+		r1aExec(t, store, `INSERT INTO book_metadata(book_id,bgm_is_nsfw,updated_at) VALUES(?,1,?)`, bid, now)
+	}
+	revBeforeStub, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resStub, err := store.RefreshUnionSeriesKeys(ctx, union.ID, stubKeys); err != nil || resStub.FellBackToFull {
+		t.Fatalf("RefreshUnionSeriesKeys (stub insert): res=%+v err=%v", resStub, err)
+	}
+	revAfterStub, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revAfterStub.catalog - revBeforeStub.catalog; delta != 1 {
+		t.Fatalf("shelf_revision.catalog delta after 5-series NSFW stub insert = %d, want 1", delta)
+	}
+	for _, k := range stubKeys {
+		var isNSFW int
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, id.Series(union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
+			t.Fatalf("union stub series %s is_nsfw=%d err=%v, want 1", k, isNSFW, err)
+		}
+	}
+	if _, err := store.RefreshUnionSeriesKeys(ctx, union.ID, stubKeys); err != nil {
+		t.Fatalf("second no-op stub RefreshUnionSeriesKeys: %v", err)
+	}
+	revAfterStubNoop, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revAfterStubNoop.catalog - revAfterStub.catalog; delta != 0 {
+		t.Fatalf("no-op stub RefreshUnionSeriesKeys bumped shelf_revision.catalog by %d, want 0", delta)
+	}
+
+	// 3. Full RefreshUnionLibrary (union.go) also enables bulk_mode for 5-series NSFW propagation -> delta == 1, no-op == 0.
+	for _, k := range keys {
+		r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=0, updated_at=? WHERE series_id=?`, now, id.Series(union.ID, k))
+	}
+	revBeforeFull, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatalf("RefreshUnionLibrary (NSFW update): %v", err)
+	}
+	revAfterFull, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revAfterFull.catalog - revBeforeFull.catalog; delta != 1 {
+		t.Fatalf("RefreshUnionLibrary shelf_revision.catalog delta after 5-series NSFW propagation = %d, want 1", delta)
+	}
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatalf("no-op RefreshUnionLibrary: %v", err)
+	}
+	revAfterFullNoop, err := store.shelfRevision(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := revAfterFullNoop.catalog - revAfterFull.catalog; delta != 0 {
+		t.Fatalf("no-op RefreshUnionLibrary bumped shelf_revision.catalog by %d, want 0", delta)
+	}
+}

@@ -341,3 +341,101 @@ func TestStatusMaxTotalBytesIncludesSidecarFiles(t *testing.T) {
 		t.Fatalf("TotalBytes (%d) exceeded MaxTotalBytes (%d)", st.TotalBytes, st.MaxTotalBytes)
 	}
 }
+
+func TestSanitizeFeedbackCodeUnderscoreAndSymbolConcatenation(t *testing.T) {
+	const (
+		dashedUpper  = "MAFB-234567-89ABCD-EFGHJK-MNPQRS"
+		dashedLower  = "mafb-234567-89abcd-efghjk-mnpqrs"
+		compactUpper = "MAFB23456789ABCDEFGHJKMNPQRS"
+		compactLower = "mafb23456789abcdefghjkmnpqrs"
+		spacedUpper  = "MAFB 234567 89ABCD EFGHJK MNPQRS"
+	)
+
+	textCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "underscore wrapped dashed upper",
+			in:   "err_" + dashedUpper + "_v1",
+			want: "err_[redacted-feedback-code]_v1",
+		},
+		{
+			name: "underscore wrapped dashed lower",
+			in:   "err_" + dashedLower + "_v1",
+			want: "err_[redacted-feedback-code]_v1",
+		},
+		{
+			name: "underscore wrapped compact upper",
+			in:   "backup_" + compactUpper + "_log",
+			want: "backup_[redacted-feedback-code]_log",
+		},
+		{
+			name: "underscore wrapped compact lower",
+			in:   "backup_" + compactLower + "_log",
+			want: "backup_[redacted-feedback-code]_log",
+		},
+		{
+			name: "underscore wrapped spaced",
+			in:   "ctx_" + spacedUpper + "_tail",
+			want: "ctx_[redacted-feedback-code]_tail",
+		},
+		{
+			name: "ordinary text with MAFB prefix untouched",
+			in:   "module MAFB_HANDLER_123 returned MAFB-12345 ok",
+			want: "module MAFB_HANDLER_123 returned MAFB-12345 ok",
+		},
+	}
+	for _, tc := range textCases {
+		t.Run("SanitizeText/"+tc.name, func(t *testing.T) {
+			if got := SanitizeText(tc.in); got != tc.want {
+				t.Fatalf("SanitizeText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	tokenCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "symbol concat compact with prefix",
+			in:   "err MAFB2345!6789ABCDEFGHJKMNPQRS",
+			want: "err[redacted-feedback-code]",
+		},
+		{
+			name: "symbol concat dashed with prefix",
+			in:   "err MAFB-2345!67-89ABCD-EFGHJK-MNPQRS",
+			want: "err[redacted-feedback-code]",
+		},
+		{
+			name: "symbol concat mixed space and hyphen",
+			in:   "err MAFB 2345!67-89ABCD EFGHJK-MNPQRS",
+			want: "err[redacted-feedback-code]",
+		},
+		{
+			name: "underscore wrapped dashed token",
+			in:   "err_" + dashedUpper + "_v1",
+			want: "err_[redacted-feedback-code]_v1",
+		},
+		{
+			name: "underscore wrapped compact token",
+			in:   "backup_" + compactUpper + "_log",
+			want: "backup_[redacted-feedback-code]_log",
+		},
+		{
+			name: "ordinary token untouched",
+			in:   "normal_MAFB_token-200:ok.v1",
+			want: "normal_MAFB_token-200:ok.v1",
+		},
+	}
+	for _, tc := range tokenCases {
+		t.Run("SanitizeToken/"+tc.name, func(t *testing.T) {
+			if got := SanitizeToken(tc.in); got != tc.want {
+				t.Fatalf("SanitizeToken(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

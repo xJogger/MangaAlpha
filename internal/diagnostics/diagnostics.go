@@ -494,13 +494,14 @@ func normalizeEvent(ev Event) Event {
 }
 
 var (
-	reURL          = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file)://[^\s"'<>]+`)
-	reBearer       = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}`)
-	reSecretParam  = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|apikey|api_key|cookie|authorization|session|uid|cid|seid|kid|feedback_code|feedbackcode)\s*[:=]\s*[^\s,;'"&]+`)
-	reFeedbackCode = regexp.MustCompile(`(?i)\bMAFB(?:-[A-Z0-9-]{12,48}|[ \t]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t-]+[0-9A-HJKMNP-TV-Z]{6}){4})\b`)
-	reUnixPath     = regexp.MustCompile(`/(?:home|Users|storage|sdcard|mnt|Volumes|data/user|data/data|var|etc|root|srv|opt|tmp)/[^\s"'<>:,;)]+`)
-	reWinPath      = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>:,;)]+`)
-	reIPv4         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
+	reURL                 = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file)://[^\s"'<>]+`)
+	reBearer              = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}`)
+	reSecretParam         = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|apikey|api_key|cookie|authorization|session|uid|cid|seid|kid|feedback_code|feedbackcode)\s*[:=]\s*[^\s,;'"&]+`)
+	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t-]+[0-9A-HJKMNP-TV-Z]{6}){4})`)
+	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:-?[0-9A-HJKMNP-TV-Z]{6}){4}`)
+	reUnixPath            = regexp.MustCompile(`/(?:home|Users|storage|sdcard|mnt|Volumes|data/user|data/data|var|etc|root|srv|opt|tmp)/[^\s"'<>:,;)]+`)
+	reWinPath             = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>:,;)]+`)
+	reIPv4                = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
 )
 
 // SanitizeText scrubs URLs, credentials, tokens, feedback codes, private paths, and raw IPs from free-form error text.
@@ -552,7 +553,8 @@ func SanitizeToken(raw string) string {
 		last = loc[1]
 	}
 	out.WriteString(scrub(s[last:]))
-	return reFeedbackCode.ReplaceAllString(out.String(), redactedFeedbackCode)
+	res := reFeedbackCode.ReplaceAllString(out.String(), redactedFeedbackCode)
+	return reFeedbackCodeCompact.ReplaceAllString(res, redactedFeedbackCode)
 }
 
 // ClassifyError maps arbitrary Go errors to safe, stable error category codes.
