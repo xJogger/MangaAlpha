@@ -50,7 +50,18 @@ mkdir -p "${WORK_DIR}"
 tar -xzf "${TARBALL}" -C "${WORK_DIR}" --strip-components=1
 
 echo "==> Applying Komga REST host adapter..."
-python3 "${HOST_DIR}/apply-host.py" "${HOST_DIR}" "${WORK_DIR}"
+PYTHON_BIN=""
+for candidate in python3 python; do
+  if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import sys' >/dev/null 2>&1; then
+    PYTHON_BIN="${candidate}"
+    break
+  fi
+done
+if [[ -z "${PYTHON_BIN}" ]]; then
+  echo "ERROR: Python 3 interpreter not found" >&2
+  exit 1
+fi
+"${PYTHON_BIN}" "${HOST_DIR}/apply-host.py" "${HOST_DIR}" "${WORK_DIR}"
 
 echo "==> Installing Suwayomi-WebUI dependencies..."
 (
@@ -63,6 +74,11 @@ echo "==> Installing Suwayomi-WebUI dependencies..."
 echo "==> Syncing bundle to internal/httpserver/static/reader_dist..."
 find "${OUT_DIR}" -mindepth 1 ! -name 'placeholder.txt' -exec rm -rf {} +
 cp -R "${WORK_DIR}/build/." "${OUT_DIR}/"
+WORKER_ASSET="$(find "${OUT_DIR}/assets" -maxdepth 1 -type f -name 'BubbleDetectorWorker-*.js' -print -quit)"
+if [[ -z "${WORKER_ASSET}" ]]; then
+  echo "ERROR: BubbleDetectorWorker chunk is missing from ${OUT_DIR}/assets" >&2
+  exit 1
+fi
 cp "${HOST_DIR}/LICENSE" "${OUT_DIR}/LICENSE-Suwayomi.txt"
 cat > "${OUT_DIR}/BUILD-MANIFEST.json" <<EOF
 {

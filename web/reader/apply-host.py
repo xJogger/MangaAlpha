@@ -46,6 +46,15 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "ReaderImageFilterService.ts", target_host_dir / "ReaderImageFilterService.ts")
     shutil.copy2(host_dir / "host" / "MangaFilterSettings.tsx", target_host_dir / "MangaFilterSettings.tsx")
     shutil.copy2(host_dir / "host" / "ReaderFilterQuickControl.tsx", target_host_dir / "ReaderFilterQuickControl.tsx")
+    shutil.copy2(host_dir / "host" / "BubbleDetectorTypes.ts", target_host_dir / "BubbleDetectorTypes.ts")
+    shutil.copy2(host_dir / "host" / "BubbleDetectorCore.ts", target_host_dir / "BubbleDetectorCore.ts")
+    shutil.copy2(host_dir / "host" / "BubbleDetectorWorker.ts", target_host_dir / "BubbleDetectorWorker.ts")
+    shutil.copy2(host_dir / "host" / "BubbleDetectionService.ts", target_host_dir / "BubbleDetectionService.ts")
+    shutil.copy2(host_dir / "host" / "BubbleGeometry.ts", target_host_dir / "BubbleGeometry.ts")
+    shutil.copy2(host_dir / "host" / "BubbleInteraction.ts", target_host_dir / "BubbleInteraction.ts")
+    shutil.copy2(host_dir / "host" / "ReaderBubbleMagnifier.tsx", target_host_dir / "ReaderBubbleMagnifier.tsx")
+    shutil.copy2(host_dir / "host" / "ReaderBubbleSettings.tsx", target_host_dir / "ReaderBubbleSettings.tsx")
+    shutil.copy2(host_dir / "host" / "ReaderBubbleQuickControl.tsx", target_host_dir / "ReaderBubbleQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
 
     # 2. Relax Node engine constraint & simplify build script in package.json
@@ -3463,6 +3472,350 @@ import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';"
                 openFilters={() => openSettings(ReaderSettingTab.FILTER)}
             />""",
     )
+
+
+    # 14. Optional speech-bubble magnifier (host modules copied in step 1).
+    # 14a. Per-series settings type and a dedicated hotkey.
+    replace_exact(
+        reader_types,
+        "import type { ReaderMangaFilter } from '@/host/ReaderFilterTypes.ts';",
+        """import type { ReaderMangaFilter } from '@/host/ReaderFilterTypes.ts';
+import type { BubbleMagnifierSettings } from '@/host/BubbleDetectorTypes.ts';""",
+    )
+    replace_exact(
+        reader_types,
+        """    shouldCropBorders: boolean;
+    customFilter: ReaderCustomFilter;
+}""",
+        """    shouldCropBorders: boolean;
+    customFilter: ReaderCustomFilter;
+    bubbleMagnifier: BubbleMagnifierSettings;
+}""",
+    )
+    replace_exact(
+        reader_types,
+        """    EXIT_READER,
+}""",
+        """    EXIT_READER,
+    MAGNIFY_BUBBLE,
+}""",
+    )
+
+    # 14b. Defaults, tab, and default hotkey.
+    replace_exact(
+        reader_consts,
+        "import { DEFAULT_MANGA_FILTER } from '@/host/ReaderFilterTypes.ts';",
+        """import { DEFAULT_MANGA_FILTER } from '@/host/ReaderFilterTypes.ts';
+import { DEFAULT_BUBBLE_SETTINGS } from '@/host/BubbleDetectorTypes.ts';""",
+    )
+    replace_exact(
+        reader_consts,
+        "    pageGap: PAGE_GAP.default,",
+        """    bubbleMagnifier: DEFAULT_BUBBLE_SETTINGS,
+    pageGap: PAGE_GAP.default,""",
+    )
+    replace_exact(
+        reader_consts,
+        "        [ReaderHotkey.EXIT_READER]: ['c'],",
+        """        [ReaderHotkey.EXIT_READER]: ['c'],
+        [ReaderHotkey.MAGNIFY_BUBBLE]: ['q'],""",
+    )
+    replace_exact(
+        reader_consts,
+        """    HOTKEYS,
+}""",
+        """    HOTKEYS,
+    BUBBLE,
+}""",
+    )
+    replace_exact(
+        reader_consts,
+        """    [ReaderSettingTab.HOTKEYS]: {
+        id: ReaderSettingTab.HOTKEYS,
+        label: msg`Keybinds`,
+        supportsTouchDevices: false,
+    },
+};""",
+        """    [ReaderSettingTab.HOTKEYS]: {
+        id: ReaderSettingTab.HOTKEYS,
+        label: msg`Keybinds`,
+        supportsTouchDevices: false,
+    },
+    [ReaderSettingTab.BUBBLE]: {
+        id: ReaderSettingTab.BUBBLE,
+        label: msg`Bubble`,
+        supportsTouchDevices: true,
+    },
+};""",
+    )
+
+    # 14c. Metadata conversion must know the object field or reads crash.
+    #      Registers the bubbleMagnifier entry in APP_METADATA
+    #      (src/features/metadata/Metadata.constants.ts) and keeps
+    #      convertSettingsToMetadata (ReaderSettingsMetadata.ts) in sync.
+    replace_exact(
+        metadata_consts,
+        "import { sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';",
+        """import { sanitizeMangaFilter } from '@/host/ReaderFilterTypes.ts';
+import {
+    DEFAULT_BUBBLE_SETTINGS,
+    sanitizeBubbleSettings,
+    type BubbleMagnifierSettings,
+} from '@/host/BubbleDetectorTypes.ts';""",
+    )
+    replace_exact(
+        metadata_consts,
+        """    shouldSkipDupChapters: {
+        convert: convertToBoolean,
+    },""",
+        """    bubbleMagnifier: {
+        convert: (value: string, defaultValue: BubbleMagnifierSettings): BubbleMagnifierSettings => {
+            const merged = convertToObject<BubbleMagnifierSettings>(value, defaultValue);
+            return {
+                ...DEFAULT_BUBBLE_SETTINGS,
+                ...merged,
+                ...sanitizeBubbleSettings(merged),
+            };
+        },
+        toConstrainedValue: (value: BubbleMagnifierSettings): BubbleMagnifierSettings =>
+            sanitizeBubbleSettings(value),
+    },
+    shouldSkipDupChapters: {
+        convert: convertToBoolean,
+    },""",
+    )
+    replace_exact(
+        root / "src/features/reader/settings/ReaderSettingsMetadata.ts",
+        """    autoScroll: JSON.stringify(settings.autoScroll),
+    safeAreaInset: JSON.stringify(settings.autoScroll),
+});""",
+        """    autoScroll: JSON.stringify(settings.autoScroll),
+    bubbleMagnifier: JSON.stringify(settings.bubbleMagnifier ?? DEFAULT_READER_SETTINGS.bubbleMagnifier),
+    safeAreaInset: JSON.stringify(settings.autoScroll),
+});""",
+    )
+
+    # 14d. Settings tab and hotkey title.
+    replace_exact(
+        root / "src/features/reader/settings/components/ReaderSettingsTabs.tsx",
+        "import { ReaderHotkeysSettings } from '@/features/reader/hotkeys/settings/ReaderHotkeysSettings.tsx';",
+        """import { ReaderHotkeysSettings } from '@/features/reader/hotkeys/settings/ReaderHotkeysSettings.tsx';
+import { ReaderBubbleSettings } from '@/host/ReaderBubbleSettings.tsx';""",
+    )
+    replace_exact(
+        root / "src/features/reader/settings/components/ReaderSettingsTabs.tsx",
+        """                        default:
+                            throw new Error(`Unexpected "ReaderSettingTab" (${id})`);""",
+        """                        case ReaderSettingTab.BUBBLE:
+                            return (
+                                <TabPanel
+                                    key={id}
+                                    index={id}
+                                    currentIndex={activeTab}
+                                    sx={{ p: areDefaultSettings ? 2 : undefined }}
+                                >
+                                    <ReaderBubbleSettings
+                                        settings={settings}
+                                        updateSetting={(...args) => updateSetting(...args)}
+                                        // @ts-expect-error - TS2322: Type boolean is not assignable to type true
+                                        isDefaultable={!areDefaultSettings}
+                                        onDefault={(...args) => deleteSetting?.(...args)}
+                                    />
+                                </TabPanel>
+                            );
+                        default:
+                            throw new Error(`Unexpected "ReaderSettingTab" (${id})`);""",
+    )
+    replace_exact(
+        root / "src/features/reader/hotkeys/settings/components/ReaderSettingHotkey.tsx",
+        "    [ReaderHotkey.EXIT_READER]: msg`Exit reader`,",
+        """    [ReaderHotkey.EXIT_READER]: msg`Exit reader`,
+    [ReaderHotkey.MAGNIFY_BUBBLE]: msg`Magnify bubble`,""",
+    )
+    replace_exact(
+        root / "src/features/reader/hotkeys/ReaderHotkeys.tsx",
+        "import { ReaderControls } from '@/features/reader/services/ReaderControls.ts';",
+        """import { ReaderControls } from '@/features/reader/services/ReaderControls.ts';
+import { toggleBubbleAtViewportCenter } from '@/host/BubbleInteraction.ts';""",
+    )
+    replace_exact(
+        root / "src/features/reader/hotkeys/ReaderHotkeys.tsx",
+        "    useHotkeys(hotkeys[ReaderHotkey.EXIT_READER], exitReader, [exitReader]);",
+        """    useHotkeys(hotkeys[ReaderHotkey.EXIT_READER], exitReader, [exitReader]);
+    useHotkeys(hotkeys[ReaderHotkey.MAGNIFY_BUBBLE], () => toggleBubbleAtViewportCenter(), {});""",
+    )
+
+    # 14e. Click predicate, page identity, and the Reader.tsx mount point.
+    replace_exact(
+        root / "src/features/reader/viewer/ReaderViewer.tsx",
+        "import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSwipeGesture.ts';",
+        """import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSwipeGesture.ts';
+import { consumeBubbleClick } from '@/host/BubbleInteraction.ts';""",
+    )
+    replace_exact(
+        root / "src/features/reader/viewer/ReaderViewer.tsx",
+        "            onClick={(e) => !isDragging && ReaderControls.handleClick(scrollElementRef.current, e)}",
+        """            onClick={(e) =>
+                !isDragging &&
+                !consumeBubbleClick(e.nativeEvent) &&
+                ReaderControls.handleClick(scrollElementRef.current, e)
+            }""",
+    )
+    replace_exact(
+        reader_screen,
+        "import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';",
+        """import { ReaderAutoScroll } from '@/features/reader/auto-scroll/ReaderAutoScroll.tsx';
+import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
+    )
+    replace_exact(
+        reader_screen,
+        """            <ReaderRGBAFilter />
+            <ReaderAutoScroll />""",
+        """            <ReaderRGBAFilter />
+            <ReaderAutoScroll />
+            <ReaderBubbleMagnifier scrollElementRef={scrollElementRef} />""",
+    )
+    replace_exact(
+        reader_page,
+        "            src={baseSrc}",
+        """            src={baseSrc}
+            dataPageIndex={pageIndex}
+            dataPageSrc={src}""",
+    )
+    replace_exact(
+        reader_page,
+        "                userSelect: 'none',",
+        """                userSelect: 'none',
+                WebkitTouchCallout: 'none',""",
+    )
+
+    # 14f. Page <img> identity attributes used by hit-testing/caching.
+    spinner_img = root / "src" / "base" / "components" / "SpinnerImage.tsx"
+    replace_exact(
+        spinner_img,
+        """    overrideSrc?: string;
+    onSourceDimensions?: (src: string, width: number, height: number) => void;""",
+        """    overrideSrc?: string;
+    onSourceDimensions?: (src: string, width: number, height: number) => void;
+    dataPageIndex?: number;
+    dataPageSrc?: string;""",
+    )
+    replace_exact(
+        spinner_img,
+        """        overrideSrc,
+        onSourceDimensions,
+    } = props;""",
+        """        overrideSrc,
+        onSourceDimensions,
+        dataPageIndex,
+        dataPageSrc,
+    } = props;""",
+    )
+    replace_exact(
+        spinner_img,
+        """                    alt={alt}
+                    draggable={false}""",
+        """                    data-reader-page-image={dataPageSrc ? 'true' : undefined}
+                    data-reader-page-index={dataPageIndex}
+                    data-reader-page-src={dataPageSrc}
+                    alt={alt}
+                    draggable={false}""",
+    )
+
+    # 14g. Quick toggles in desktop/mobile reader navigation.
+    replace_exact(
+        desktop_quick,
+        "import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';",
+        """import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';
+import { ReaderBubbleQuickControl } from '@/host/ReaderBubbleQuickControl.tsx';""",
+    )
+    replace_exact(
+        desktop_quick,
+        "    const { readingMode, shouldOffsetDoubleSpreads, pageScaleMode, shouldStretchPage, readingDirection, autoScroll, customFilter } =\n        useReaderSettingsStore(",
+        "    const { readingMode, shouldOffsetDoubleSpreads, pageScaleMode, shouldStretchPage, readingDirection, autoScroll, customFilter, bubbleMagnifier } =\n        useReaderSettingsStore(",
+    )
+    replace_exact(
+        desktop_quick,
+        "            'customFilter',\n        );",
+        "            'customFilter',\n            'bubbleMagnifier',\n        );",
+    )
+    replace_exact(
+        desktop_quick,
+        """            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />""",
+        """            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />
+            <ReaderBubbleQuickControl
+                bubbleMagnifier={bubbleMagnifier.value}
+                update={(value, commit) => ReaderService.updateSetting('bubbleMagnifier', value, commit)}
+                openSettings={() => openSettings(ReaderSettingTab.BUBBLE)}
+            />""",
+    )
+    replace_exact(
+        mobile_quick,
+        "import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';",
+        """import { ReaderFilterQuickControl } from '@/host/ReaderFilterQuickControl.tsx';
+import { ReaderBubbleQuickControl } from '@/host/ReaderBubbleQuickControl.tsx';""",
+    )
+    replace_exact(
+        mobile_quick,
+        "    const { readingMode, readingDirection, autoScroll, customFilter } = useReaderSettingsStore(\n        'readingMode',\n        'readingDirection',\n        'autoScroll',\n        'customFilter',\n    );",
+        "    const { readingMode, readingDirection, autoScroll, customFilter, bubbleMagnifier } = useReaderSettingsStore(\n        'readingMode',\n        'readingDirection',\n        'autoScroll',\n        'customFilter',\n        'bubbleMagnifier',\n    );",
+    )
+    replace_exact(
+        mobile_quick,
+        """            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />""",
+        """            <ReaderFilterQuickControl
+                customFilter={customFilter.value}
+                update={(value, commit) => ReaderService.updateSetting('customFilter', value, commit)}
+                openFilters={() => openSettings(ReaderSettingTab.FILTER)}
+            />
+            <ReaderBubbleQuickControl
+                bubbleMagnifier={bubbleMagnifier.value}
+                update={(value, commit) => ReaderService.updateSetting('bubbleMagnifier', value, commit)}
+                openSettings={() => openSettings(ReaderSettingTab.BUBBLE)}
+            />""",
+    )
+    replace_exact(
+        reader_settings_dialog,
+        "            hideBackdrop={activeTab === ReaderSettingTab.FILTER}",
+        "            hideBackdrop={activeTab === ReaderSettingTab.FILTER || activeTab === ReaderSettingTab.BUBBLE}",
+    )
+
+    # 14h. Short catalog entries for the new tab and hotkey across every locale.
+    # Lingui's production build replaces msg`...` with a six-character hash, so a
+    # catalog without these msgids (notably en.po) renders as a raw hash instead
+    # of falling back to the English source text. Seed translations where known
+    # and an identity msgstr everywhere else.
+    bubble_catalog = {
+        "zh-Hans": (("Bubble", "气泡"), ("Magnify bubble", "气泡放大")),
+        "zh-Hant": (("Bubble", "氣泡"), ("Magnify bubble", "氣泡放大")),
+    }
+    locales_dir = root / "src" / "i18n" / "locales"
+    catalogs = sorted(locales_dir.glob("*.po"))
+    if not catalogs:
+        raise SystemExit(f"no .po catalogs found under {locales_dir}")
+    for catalog in catalogs:
+        catalog_text = catalog.read_text(encoding="utf-8")
+        if catalog_text and not catalog_text.endswith("\n"):
+            catalog_text += "\n"
+        translations = dict(bubble_catalog.get(catalog.stem, ()))
+        for msgid in ("Bubble", "Magnify bubble"):
+            marker = f'msgid "{msgid}"'
+            if marker not in catalog_text:
+                msgstr = translations.get(msgid, msgid)
+                catalog_text += f'\n{marker}\nmsgstr "{msgstr}"\n'
+        catalog.write_text(catalog_text, encoding="utf-8")
 
 
 if __name__ == "__main__":

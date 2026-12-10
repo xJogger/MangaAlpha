@@ -16,6 +16,27 @@ export const READER_SWIPE_LONG_PRESS_MS = 600;
 export const READER_SWIPE_CLICK_SUPPRESS_MS = 400;
 export const READER_SWIPE_ZOOM_TOLERANCE = 1.01;
 export const READER_SWIPE_OVERFLOW_TOLERANCE_PX = 1;
+export const READER_SWIPE_BUBBLE_SUPPRESS_MS = 900;
+
+let swipeSuppressedUntil = 0;
+
+/**
+ * Temporarily block page swipes after a long-press bubble action. The window
+ * is module-level so touch listeners and the host interaction bridge can share
+ * it without threading extra props through the upstream viewer.
+ */
+export function suppressReaderSwipeFor(ms: number = READER_SWIPE_BUBBLE_SUPPRESS_MS, now: number = Date.now()): void {
+    swipeSuppressedUntil = Math.max(swipeSuppressedUntil, now + Math.max(0, ms));
+}
+
+export function isReaderSwipeSuppressed(now: number = Date.now()): boolean {
+    return now < swipeSuppressedUntil;
+}
+
+/** Test hook for the vm-based unit suite. */
+export function resetReaderSwipeSuppression(): void {
+    swipeSuppressedUntil = 0;
+}
 
 const INTERACTIVE_SWIPE_TARGET_SELECTOR = [
     'button',
@@ -244,6 +265,9 @@ export function attachReaderTouchSwipe(
         if (!isSwipePagedReadingMode(options.getReadingMode())) {
             return true;
         }
+        if (isReaderSwipeSuppressed(nowFn())) {
+            return true;
+        }
         if (hasActiveReaderModal(getDocument())) {
             return true;
         }
@@ -311,6 +335,7 @@ export function attachReaderTouchSwipe(
         }
         if (
             !isSwipePagedReadingMode(options.getReadingMode()) ||
+            isReaderSwipeSuppressed(nowFn()) ||
             hasActiveReaderModal(getDocument()) ||
             isViewportZoomedOrHorizontallyScrollable(element, getVisualViewport())
         ) {

@@ -1,0 +1,419 @@
+/*
+ * Copyright (C) fake-komga-115 contributors
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import type { BubbleCandidate, BubbleMagnifierZoom, BubbleRect } from './BubbleDetectorTypes.ts';
+
+/**
+ * Coordinate mapping shared by hit-testing, source highlighting and cropping.
+ *
+ * Reader pages use `object-fit: contain` with `object-position: left|right`.
+ * Mapping through the computed content box (instead of the element rect)
+ * keeps clicks and highlights aligned even when the page is letterboxed.
+ */
+
+export interface ImageContentRect {
+    /** Client-space origin of the drawn image content. */
+    x: number;
+    y: number;
+    /** Client-space size of the drawn image content. */
+    w: number;
+    h: number;
+    /** Natural pixels per client pixel. */
+    scale: number;
+}
+
+export interface ObjectPosition {
+    /** 0 = left, 0.5 = center, 1 = right. */
+    px: number;
+    /** 0 = top, 0.5 = center, 1 = bottom. */
+    py: number;
+}
+
+const POSITION_KEYWORDS: Record<string, number> = {
+    left: 0,
+    top: 0,
+    center: 0.5,
+    right: 1,
+    bottom: 1,
+};
+
+function parsePositionComponent(value: string): number | null {
+    const normalized = value.trim().toLowerCase();
+    if (normalized in POSITION_KEYWORDS) return POSITION_KEYWORDS[normalized];
+    if (normalized.endsWith('%')) {
+        const percentage = Number.parseFloat(normalized);
+        return Number.isFinite(percentage) ? percentage / 100 : null;
+    }
+    if (normalized.endsWith('px')) {
+        const pixels = Number.parseFloat(normalized);
+        return Number.isFinite(pixels) ? pixels : null;
+    }
+    const number = Number.parseFloat(normalized);
+    return Number.isFinite(number) ? number : null;
+}
+
+/**
+ * Accepts the forms browsers return for `getComputedStyle(...).objectPosition`:
+ * `"50% 50%"`, `"left center"`, `"left"`, `"0px 100%"`, etc.
+ */
+export function parseObjectPosition(value: string | null | undefined): ObjectPosition {
+    if (!value) return { px: 0.5, py: 0.5 };
+    const parts = value.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return { px: 0.5, py: 0.5 };
+    if (parts.length === 1) {
+        const single = parsePositionComponent(parts[0]);
+        const normalized = parts[0].toLowerCase();
+        if (normalized === 'top' || normalized === 'bottom') {
+            return { px: 0.5, py: single ?? 0.5 };
+        }
+        return { px: single ?? 0.5, py: 0.5 };
+    }
+    return {
+        px: parsePositionComponent(parts[0]) ?? 0.5,
+        py: parsePositionComponent(parts[1]) ?? 0.5,
+    };
+}
+
+export function computeImageContentRect(
+    img: Pick<HTMLImageElement, 'getBoundingClientRect' | 'naturalWidth' | 'naturalHeight'>,
+    getStyle?: (element: Element) => Pick<CSSStyleDeclaration, 'objectPosition'>,
+): ImageContentRect | null {
+    const rect = img.getBoundingClientRect();
+    const naturalWidth = img.naturalWidth;
+    const naturalHeight = img.naturalHeight;
+    if (!(rect.width > 0) || !(rect.height > 0) || !(naturalWidth > 0) || !(naturalHeight > 0)) {
+        return null;
+    }
+    const scale = Math.min(rect.width / naturalWidth, rect.height / naturalHeight);
+    if (!(scale > 0) || !Number.isFinite(scale)) return null;
+    const w = naturalWidth * scale;
+    const h = naturalHeight * scale;
+    let objectPosition = '50% 50%';
+    try {
+        const style = getStyle
+            ? getStyle(img as unknown as Element)
+            : typeof window !== 'undefined'
+              ? window.getComputedStyle(img as unknown as Element)
+              : undefined;
+        objectPosition = style?.objectPosition || objectPosition;
+    } catch {
+        // Detached or cross-document element: fall back to centered content.
+    }
+    const { px, py } = parseObjectPosition(objectPosition);
+    return {
+        x: rect.left + (rect.width - w) * px,
+        y: rect.top + (rect.height - h) * py,
+        w,
+        h,
+        scale,
+    };
+}
+
+export function clientToNatural(
+    img: HTMLImageElement,
+    clientX: number,
+    clientY: number,
+    contentRect?: ImageContentRect | null,
+): { x: number; y: number } | null {
+    const content = contentRect ?? computeImageContentRect(img);
+    if (!content) return null;
+    const x = (clientX - content.x) / content.scale;
+    const y = (clientY - content.y) / content.scale;
+    if (x < 0 || y < 0 || x > img.naturalWidth || y > img.naturalHeight) return null;
+    return { x, y };
+}
+
+export function naturalRectToClient(
+    img: HTMLImageElement,
+    rect: BubbleRect,
+    contentRect?: ImageContentRect | null,
+): { x: number; y: number; w: number; h: number } | null {
+    const content = contentRect ?? computeImageContentRect(img);
+    if (!content) return null;
+    return {
+        x: content.x + rect.x * content.scale,
+        y: content.y + rect.y * content.scale,
+        w: rect.w * content.scale,
+        h: rect.h * content.scale,
+    };
+}
+
+export function isClientPointInsideRect(x: number, y: number, rect: { x: number; y: number; w: number; h: number }): boolean {
+    return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
+}
+
+function clamp(value: number, min: number, max: number): number {
+    if (max < min) return min;
+    return value < min ? min : value > max ? max : value;
+}
+
+export function clampBubbleRect(rect: BubbleRect, width: number, height: number): BubbleRect | null {
+    if (!(width > 0) || !(height > 0)) return null;
+    const x = clamp(rect.x, 0, width);
+    const y = clamp(rect.y, 0, height);
+    const right = clamp(rect.x + rect.w, 0, width);
+    const bottom = clamp(rect.y + rect.h, 0, height);
+    const w = right - x;
+    const h = bottom - y;
+    if (!(w > 0) || !(h > 0)) return null;
+    return { x, y, w, h };
+}
+
+export interface CropRect extends BubbleRect {
+    padding: number;
+}
+
+export function computeCropRect(
+    rect: BubbleRect,
+    naturalWidth: number,
+    naturalHeight: number,
+    paddingRatio = 0.14,
+): CropRect | null {
+    if (!(naturalWidth > 0) || !(naturalHeight > 0)) return null;
+    const base = clampBubbleRect(rect, naturalWidth, naturalHeight);
+    if (!base) return null;
+    const padding = clamp(
+        Math.round(Math.max(base.w, base.h) * paddingRatio),
+        8,
+        Math.max(8, Math.min(36, Math.round(Math.min(naturalWidth, naturalHeight) * 0.08))),
+    );
+    const x = clamp(base.x - padding, 0, naturalWidth);
+    const y = clamp(base.y - padding, 0, naturalHeight);
+    const right = clamp(base.x + base.w + padding, 0, naturalWidth);
+    const bottom = clamp(base.y + base.h + padding, 0, naturalHeight);
+    if (!(right > x) || !(bottom > y)) return null;
+    return { x, y, w: right - x, h: bottom - y, padding };
+}
+
+export interface PopupInsets {
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+}
+
+export interface PopupScaleInput {
+    cropWidth: number;
+    cropHeight: number;
+    /** Client pixels per natural pixel of the currently rendered page. */
+    contentScale: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    insets?: Partial<PopupInsets>;
+    zoom: BubbleMagnifierZoom;
+    /** CSS padding inside the card around the canvas. */
+    padding?: number;
+    /** Minimum card width so the footer controls never collapse. */
+    minCardWidth?: number;
+    /** Reserved footer height below the canvas (0 when there is no footer). */
+    footerHeight?: number;
+    devicePixelRatio?: number;
+    maxCanvasLongSide?: number;
+    maxCanvasPixels?: number;
+}
+
+export interface PopupScaleResult {
+    /** CSS size of the scaled crop inside the card. */
+    contentWidth: number;
+    contentHeight: number;
+    /** CSS size of the card, including padding. */
+    cardWidth: number;
+    cardHeight: number;
+    canvasWidth: number;
+    canvasHeight: number;
+    /** Effective magnification relative to the page's rendered pixels. */
+    scale: number;
+    devicePixelRatio: number;
+}
+
+function normalizeInsets(insets: Partial<PopupInsets> | undefined): PopupInsets {
+    return {
+        top: Math.max(0, insets?.top ?? 0),
+        right: Math.max(0, insets?.right ?? 0),
+        bottom: Math.max(0, insets?.bottom ?? 0),
+        left: Math.max(0, insets?.left ?? 0),
+    };
+}
+
+export function computePopupScale(input: PopupScaleInput): PopupScaleResult {
+    const padding = Math.max(0, input.padding ?? 12);
+    const minCardWidth = Math.max(0, input.minCardWidth ?? 0);
+    const footerHeight = Math.max(0, input.footerHeight ?? 0);
+    const insets = normalizeInsets(input.insets);
+    const availW = Math.max(1, input.viewportWidth - insets.left - insets.right);
+    const availH = Math.max(1, input.viewportHeight - insets.top - insets.bottom);
+    const innerAvailW = Math.max(1, availW - 2 * padding);
+    const innerAvailH = Math.max(1, availH - 2 * padding - footerHeight);
+    const contentW = Math.max(1, input.cropWidth * Math.max(0.01, input.contentScale));
+    const contentH = Math.max(1, input.cropHeight * Math.max(0.01, input.contentScale));
+    const fitScale = Math.min(innerAvailW / contentW, innerAvailH / contentH);
+    const requested =
+        input.zoom === 'auto'
+            ? // Round to 2 decimals so the auto zoom is stable and testable
+              // (0.65 * 3 is 1.9500000000000002 in IEEE-754).
+              Math.round(
+                  clamp(
+                      0.65 * Math.min(input.viewportWidth / contentW, input.viewportHeight / contentH),
+                      1.5,
+                      3,
+                  ) * 100,
+              ) / 100
+            : Number.parseFloat(input.zoom);
+    const safeRequested = Number.isFinite(requested) && requested > 0 ? requested : 1.5;
+    let scale = Math.min(safeRequested, fitScale);
+    if (fitScale < 1) scale = fitScale;
+    if (!(scale > 0) || !Number.isFinite(scale)) scale = Math.min(1, fitScale);
+
+    const cssW = Math.max(1, contentW * scale);
+    const cssH = Math.max(1, contentH * scale);
+    const devicePixelRatio = clamp(input.devicePixelRatio ?? 1, 1, 2.5);
+    const maxLongSide = input.maxCanvasLongSide ?? 4096;
+    const maxPixels = input.maxCanvasPixels ?? 8_000_000;
+    let canvasWidth = Math.max(1, Math.round(cssW * devicePixelRatio));
+    let canvasHeight = Math.max(1, Math.round(cssH * devicePixelRatio));
+    const longSide = Math.max(canvasWidth, canvasHeight);
+    const longSideLimit = longSide > maxLongSide ? maxLongSide / longSide : 1;
+    const pixelLimit =
+        canvasWidth * canvasHeight > maxPixels
+            ? Math.sqrt(maxPixels / Math.max(1, canvasWidth * canvasHeight))
+            : 1;
+    const canvasScale = Math.min(1, longSideLimit, pixelLimit);
+    if (canvasScale < 1) {
+        canvasWidth = Math.max(1, Math.floor(canvasWidth * canvasScale));
+        canvasHeight = Math.max(1, Math.floor(canvasHeight * canvasScale));
+    }
+    return {
+        contentWidth: cssW,
+        contentHeight: cssH,
+        cardWidth: Math.max(cssW + 2 * padding, Math.min(availW, minCardWidth)),
+        cardHeight: cssH + 2 * padding + footerHeight,
+        canvasWidth,
+        canvasHeight,
+        scale,
+        devicePixelRatio,
+    };
+}
+
+export type BubblePlacement = 'above' | 'below' | 'left' | 'right';
+
+export interface PopupPlacementInput {
+    source: { x: number; y: number; w: number; h: number };
+    cardWidth: number;
+    cardHeight: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    insets?: Partial<PopupInsets>;
+    gap?: number;
+    margin?: number;
+    /** Optional nav bar width that must stay clear on desktop. */
+    reservedLeft?: number;
+}
+
+export interface PopupPlacementResult {
+    x: number;
+    y: number;
+    placement: BubblePlacement;
+    /** 0..1 estimate of how well the card fits in the chosen direction. */
+    fit: number;
+}
+
+export function choosePopupPlacement(input: PopupPlacementInput): PopupPlacementResult {
+    const insets = normalizeInsets(input.insets);
+    const gap = Math.max(0, input.gap ?? 14);
+    const margin = Math.max(0, input.margin ?? 8);
+    const reservedLeft = Math.max(0, input.reservedLeft ?? 0);
+    const leftBound = insets.left + margin + reservedLeft;
+    const rightBound = input.viewportWidth - insets.right - margin;
+    const topBound = insets.top + margin;
+    const bottomBound = input.viewportHeight - insets.bottom - margin;
+    const { source, cardWidth, cardHeight } = input;
+    const centerX = source.x + source.w / 2;
+    const centerY = source.y + source.h / 2;
+    const directions: Array<{
+        placement: BubblePlacement;
+        space: number;
+        dimension: number;
+        rect: { x: number; y: number };
+    }> = [
+        {
+            placement: 'above',
+            space: source.y - gap - topBound,
+            dimension: cardHeight,
+            rect: { x: centerX - cardWidth / 2, y: source.y - gap - cardHeight },
+        },
+        {
+            placement: 'below',
+            space: bottomBound - (source.y + source.h + gap),
+            dimension: cardHeight,
+            rect: { x: centerX - cardWidth / 2, y: source.y + source.h + gap },
+        },
+        {
+            placement: 'left',
+            space: source.x - gap - leftBound,
+            dimension: cardWidth,
+            rect: { x: source.x - gap - cardWidth, y: centerY - cardHeight / 2 },
+        },
+        {
+            placement: 'right',
+            space: rightBound - (source.x + source.w + gap),
+            dimension: cardWidth,
+            rect: { x: source.x + source.w + gap, y: centerY - cardHeight / 2 },
+        },
+    ];
+    let best = directions[0];
+    let bestFit = -1;
+    for (const direction of directions) {
+        const fit = Math.max(0, Math.min(1, direction.space / Math.max(1, direction.dimension)));
+        if (fit > bestFit) {
+            best = direction;
+            bestFit = fit;
+        }
+    }
+    const x = clamp(best.rect.x, leftBound, Math.max(leftBound, rightBound - cardWidth));
+    const y = clamp(best.rect.y, topBound, Math.max(topBound, bottomBound - cardHeight));
+    return {
+        x,
+        y,
+        placement: best.placement,
+        fit: bestFit < 0 ? 0 : bestFit,
+    };
+}
+
+export function findBubbleAt(
+    bubbles: BubbleCandidate[],
+    x: number,
+    y: number,
+    toleranceNatural: number,
+): BubbleCandidate | null {
+    let best: BubbleCandidate | null = null;
+    let bestDistance = Infinity;
+    for (const bubble of bubbles) {
+        const { rect } = bubble;
+        if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) {
+            return bubble;
+        }
+        const cx = rect.x + rect.w / 2;
+        const cy = rect.y + rect.h / 2;
+        const distance = Math.hypot(x - cx, y - cy);
+        if (distance <= toleranceNatural && distance < bestDistance) {
+            best = bubble;
+            bestDistance = distance;
+        }
+    }
+    return best;
+}
+
+export function moveBubbleSelection(
+    currentIndex: number,
+    delta: number,
+    total: number,
+): number {
+    if (total <= 0) return -1;
+    if (currentIndex < 0) return delta >= 0 ? 0 : total - 1;
+    return (currentIndex + delta + total * 4) % total;
+}

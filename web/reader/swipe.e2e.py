@@ -1,6 +1,7 @@
 """Exercise mobile touch swipe paging, bottom progress bar direction, and guards in headless Chromium."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import runpy
@@ -15,8 +16,11 @@ from playwright.sync_api import expect, sync_playwright
 helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
 temporary_server = helpers["temporary_server"]
 png_page = helpers["png_page"]
+bubbles_png_pages = helpers["bubbles_png_pages"]
+BUBBLES_BLANK_POINT = helpers["BUBBLES_BLANK_POINT"]
 
 TOTAL_PAGES = 6
+GLOBAL_SETTING = "webui.reader.globalMeta"
 
 
 def build_swipe_fixtures(comic_dir):
@@ -33,6 +37,12 @@ def build_swipe_fixtures(comic_dir):
     with ZipFile(wide_dir / "Volume 01.cbz", "w") as archive:
         for idx in range(1, TOTAL_PAGES + 1):
             archive.writestr(f"{idx:03}.png", png_page(idx, width=1200, height=500))
+
+    bubbles_dir = comic_dir / "SwipeBubbles"
+    bubbles_dir.mkdir(parents=True)
+    with ZipFile(bubbles_dir / "Volume 01.cbz", "w") as archive:
+        for idx, data in enumerate(bubbles_png_pages(), 1):
+            archive.writestr(f"{idx:03}.png", data)
 
 
 def setup_fixture(context, origin, comic_dir):
@@ -57,7 +67,7 @@ def setup_fixture(context, origin, comic_dir):
     deadline = time.monotonic() + 15
     while True:
         items = call("GET", "/api/agent/v1/series")["items"]
-        if len(items) == 2:
+        if len(items) == 3:
             break
         assert time.monotonic() < deadline, "scan did not finish in time"
         time.sleep(0.05)
@@ -405,6 +415,260 @@ def run_double_page_and_webtoon_tests(browser, origin, storage_state, call, seri
         context.close()
 
 
+def _bubble_client_point(page, alt, nx, ny):
+    """Map normalized natural-image coordinates to client coordinates for the displayed page img."""
+    point = page.evaluate(
+        """({ alt, nx, ny }) => {
+            const img = [...document.querySelectorAll('img')].find((el) => el.alt === alt);
+            if (!img) return null;
+            const rect = img.getBoundingClientRect();
+            const naturalWidth = img.naturalWidth || rect.width;
+            const naturalHeight = img.naturalHeight || rect.height;
+            const scale = Math.min(rect.width / naturalWidth, rect.height / naturalHeight);
+            const drawnWidth = naturalWidth * scale;
+            const drawnHeight = naturalHeight * scale;
+            const axisValue = (value, axis) => {
+                const parts = String(value || '50% 50%').trim().split(/\\s+/);
+                let part = parts[axis] || parts[0] || '50%';
+                if (part === 'left' || part === 'top') part = '0%';
+                else if (part === 'center') part = '50%';
+                else if (part === 'right' || part === 'bottom') part = '100%';
+                return part;
+            };
+            const offset = (part, free) => part.endsWith('%')
+                ? (free * parseFloat(part)) / 100
+                : (parseFloat(part) || 0);
+            const position = getComputedStyle(img).objectPosition;
+            const offsetX = offset(axisValue(position, 0), rect.width - drawnWidth);
+            const offsetY = offset(axisValue(position, 1), rect.height - drawnHeight);
+            return {
+                x: rect.left + offsetX + drawnWidth * nx,
+                y: rect.top + offsetY + drawnHeight * ny,
+            };
+        }""",
+        {"alt": alt, "nx": nx, "ny": ny},
+    )
+    assert point is not None, f"missing reader page image {alt}"
+    return point["x"], point["y"]
+
+
+def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books):
+    context = browser.new_context(
+        base_url=origin,
+        storage_state=storage_state,
+        viewport={"width": 390, "height": 844},
+        has_touch=True,
+        is_mobile=True,
+    )
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    cdp = context.new_cdp_session(page)
+    popup = page.locator('[data-reader-bubble-popup="true"]')
+
+    series_id = series["SwipeBubbles"]
+    series_setting = f"webui.reader.series.{series_id}"
+
+    def bubble_setting_toggle(value):
+        call("PATCH", "/api/v1/client-settings/user", {
+            series_setting: {"changes": {"webUI_bubbleMagnifier": value}},
+        })
+
+    def long_press(x, y):
+        # A stationary CDP touch can be cancelled by headless Chromium's native
+        # long-press gesture (context-menu/selection takeover) before the
+        # magnifier's 520ms timer fires, and the touch target may land on a
+        # reader overlay that never bubbles to the scroll container. Dispatch
+        # the exact DOM touchstart/touchend sequence the host handler consumes
+        # on the page image itself so this path is deterministic. Gesture
+        # suppression is still exercised separately with real CDP swipes.
+        page.evaluate(
+            """({ x, y }) => {
+                const target = document.querySelector('img[alt="Page #1"]');
+                if (!target) throw new Error('missing Page #1 image');
+                const touch = new Touch({
+                    identifier: 1, target, clientX: x, clientY: y,
+                    pageX: x, pageY: y, screenX: x, screenY: y,
+                });
+                const init = {
+                    bubbles: true, cancelable: true, composed: true,
+                    touches: [touch], targetTouches: [touch], changedTouches: [touch],
+                };
+                target.dispatchEvent(new TouchEvent('touchstart', init));
+                window.__bubbleLongPressEnd = () => {
+                    target.dispatchEvent(new TouchEvent('touchend', {
+                        bubbles: true, cancelable: true, composed: true,
+                        touches: [], targetTouches: [], changedTouches: [touch],
+                    }));
+                };
+            }""",
+            {"x": x, "y": y},
+        )
+        page.wait_for_timeout(700)
+        page.evaluate(
+            """() => {
+                const end = window.__bubbleLongPressEnd;
+                if (end) { end(); delete window.__bubbleLongPressEnd; }
+            }"""
+        )
+
+    try:
+        vol1, = books("SwipeBubbles")
+        entry_url = f"/reader/series/{series_id}/book/{vol1['id']}"
+
+        # Global default: RTL single-page; bubble magnifier starts disabled.
+        call("PATCH", "/api/v1/client-settings/user", {
+            GLOBAL_SETTING: {
+                "changes": {
+                    "webUI_readingDirection": "1",
+                    "webUI_readingMode": "0",
+                    "webUI_shouldUseAutoWebtoonMode": "false",
+                    "webUI_bubbleMagnifier": None,
+                },
+            },
+        })
+        bubble_setting_toggle(None)
+        call("PATCH", f"/api/v1/books/{vol1['id']}/read-progress", {"page": 1, "completed": False})
+
+        page.goto(entry_url)
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # 1. Mobile quick toggle enables the magnifier and persists it per series.
+        page.touchscreen.tap(195, 422)
+        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        # Mobile quick toggles live inside the bottom bar's "Quick settings" dialog,
+        # unlike the desktop navigation which renders them inline.
+        # MUI tooltips expose their title as the child's aria-label; upstream icon
+        # SVGs carry no data-testid in the production bundle.
+        quick_settings = page.get_by_role(
+            "button", name=re.compile(r"^(快捷设置|Quick settings)$")
+        )
+        expect(quick_settings).to_be_visible()
+        quick_settings.click()
+        bubble_toggle = page.get_by_role("button", name="开启气泡放大", exact=True)
+        expect(bubble_toggle).to_be_visible()
+        bubble_toggle.click()
+        expect(page.get_by_role("button", name="气泡放大已开启", exact=True)).to_be_visible()
+        # Close the quick-settings dialog first; Escape may also dismiss the overlay.
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("dialog")).not_to_be_visible()
+        if page.get_by_text("Volume 01.cbz").first.is_visible():
+            page.touchscreen.tap(195, 422)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
+
+        deadline = time.monotonic() + 10
+        while True:
+            settings = call("GET", "/api/v1/client-settings/user/list")
+            series_raw = (settings.get(series_setting) or {}).get("value") or "{}"
+            series_meta = json.loads(series_raw)
+            stored = series_meta.get("webUI_bubbleMagnifier")
+            if isinstance(stored, str):
+                stored = json.loads(stored or "null")
+            if isinstance(stored, dict) and stored.get("enabled") is True:
+                break
+            assert time.monotonic() < deadline, f"bubble magnifier was not persisted per series: {stored}"
+            page.wait_for_timeout(100)
+        global_meta = json.loads((settings.get(GLOBAL_SETTING) or {}).get("value") or "{}")
+        assert "webUI_bubbleMagnifier" not in global_meta, (
+            f"bubble magnifier leaked into global settings: {global_meta}"
+        )
+
+        # 2. Tapping page 1 bubble #1 opens the magnifier without paging or opening the overlay.
+        page.wait_for_function(
+            """() => {
+                const img = document.querySelector('img[alt="Page #1"]');
+                return !!img && img.complete && img.naturalWidth > 0;
+            }""",
+            timeout=10000,
+        )
+        page.wait_for_timeout(200)
+        bubble_x, bubble_y = _bubble_client_point(page, "Page #1", 380 / 640, 205 / 900)
+        page.touchscreen.tap(bubble_x, bubble_y)
+        expect(popup).to_be_visible(timeout=10000)
+        expect(page.locator('[data-reader-bubble-source="true"]')).to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
+
+        # Backdrop edge tap closes the popup and must not flip the page.
+        popup_box = popup.bounding_box()
+        close_x, close_y = 20, 20
+        if popup_box and (
+            popup_box["x"] <= close_x <= popup_box["x"] + popup_box["width"]
+            and popup_box["y"] <= close_y <= popup_box["y"] + popup_box["height"]
+        ):
+            close_x, close_y = 370, 20
+        page.touchscreen.tap(close_x, close_y)
+        expect(popup).not_to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # 3. Long press at a blank spot opens the local magnifier, survives release, blocks swipes.
+        blank_x, blank_y = _bubble_client_point(
+            page, "Page #1", BUBBLES_BLANK_POINT[0] / 640, BUBBLES_BLANK_POINT[1] / 900,
+        )
+        long_press(blank_x, blank_y)
+        page.wait_for_timeout(200)
+        expect(popup).to_be_visible(timeout=10000)
+        expect(popup.get_by_text("局部", exact=False).first).to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
+
+        cdp_swipe(cdp, 80, 422, 200, 422)
+        page.wait_for_timeout(150)
+        expect_indicator(page, 1, rtl=True, total=4)
+        expect(popup).to_be_visible()
+
+        page.locator('[aria-label="关闭气泡放大"]').click()
+        expect(popup).not_to_be_visible()
+        page.wait_for_timeout(1000)
+
+        cdp_swipe(cdp, 80, 422, 200, 422)
+        expect_indicator(page, 2, rtl=True, total=4)
+        cdp_swipe(cdp, 280, 422, 160, 422)
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # 4. A normal swipe moves past the long-press threshold and must not open the popup.
+        cdp_swipe(cdp, 80, 422, 200, 422)
+        expect_indicator(page, 2, rtl=True, total=4)
+        expect(popup).not_to_be_visible()
+        cdp_swipe(cdp, 280, 422, 160, 422)
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # 5. Pinch-zoom (visualViewport.scale > 1) shields both tap and long-press bubble triggers.
+        page.evaluate("""() => {
+            Object.defineProperty(window, 'visualViewport', {
+                configurable: true,
+                value: { scale: 1.5, width: 390, height: 844, offsetLeft: 0, offsetTop: 0 },
+            });
+        }""")
+        bubble_x, bubble_y = _bubble_client_point(page, "Page #1", 380 / 640, 205 / 900)
+        page.touchscreen.tap(bubble_x, bubble_y)
+        page.wait_for_timeout(300)
+        expect(popup).not_to_be_visible()
+
+        blank_x, blank_y = _bubble_client_point(
+            page, "Page #1", BUBBLES_BLANK_POINT[0] / 640, BUBBLES_BLANK_POINT[1] / 900,
+        )
+        long_press(blank_x, blank_y)
+        page.wait_for_timeout(300)
+        expect(popup).not_to_be_visible()
+        # The zoomed tap falls through to the reader's tap zones, which can open
+        # the overlay (whose progress bar renders current/total as separate
+        # nodes). Assert the actual page image so this check is independent of
+        # overlay visibility.
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
+
+        assert not errors, errors
+    finally:
+        try:
+            bubble_setting_toggle(None)
+            call("PATCH", "/api/v1/client-settings/user", {
+                GLOBAL_SETTING: {"changes": {"webUI_bubbleMagnifier": None}},
+            })
+        finally:
+            context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
@@ -421,6 +685,8 @@ def main():
             print("PASS mobile default bottom bar, RTL/LTR swipe, click guard, volume transition, zoom/overflow guards, and override")
             run_double_page_and_webtoon_tests(browser, origin, storage_state, call, series, books)
             print("PASS double-page spread swipe and webtoon no-op guard")
+            run_bubble_gesture_tests(browser, origin, storage_state, call, series, books)
+            print("PASS mobile bubble toggle, tap/long-press magnifier, gesture suppression, and pinch shield")
             setup_ctx.close()
             browser.close()
 

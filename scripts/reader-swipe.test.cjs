@@ -24,7 +24,9 @@ function loadSwipeModule() {
     stripTypeScriptTypes(swipeSource)
     + '\nglobalThis.swipeApi = {'
     + ' READER_SWIPE_MIN_DISTANCE_PX, READER_SWIPE_AXIS_RATIO, READER_SWIPE_LONG_PRESS_MS,'
-    + ' READER_SWIPE_CLICK_SUPPRESS_MS, isSwipePagedReadingMode, isInteractiveSwipeTarget,'
+    + ' READER_SWIPE_CLICK_SUPPRESS_MS, READER_SWIPE_BUBBLE_SUPPRESS_MS, isSwipePagedReadingMode,'
+    + ' isInteractiveSwipeTarget, suppressReaderSwipeFor, isReaderSwipeSuppressed,'
+    + ' resetReaderSwipeSuppression,'
     + ' hasActiveReaderModal, isViewportZoomedOrHorizontallyScrollable, resolveSwipeDirection,'
     + ' attachReaderTouchSwipe };',
   );
@@ -119,6 +121,60 @@ test('interactive target, modal, zoom, and horizontal overflow guards reject uns
   assert.equal(swipe.isViewportZoomedOrHorizontallyScrollable({ scrollWidth: 391, clientWidth: 390 }, { scale: 1.01 }), false);
   assert.equal(swipe.isViewportZoomedOrHorizontallyScrollable({ scrollWidth: 392, clientWidth: 390 }, { scale: 1 }), true);
   assert.equal(swipe.isViewportZoomedOrHorizontallyScrollable({ scrollWidth: 390, clientWidth: 390 }, { scale: 1.02 }), true);
+});
+
+test('bubble long-press suppression window prevents swipes until it expires', () => {
+  swipe.resetReaderSwipeSuppression();
+  assert.equal(swipe.isReaderSwipeSuppressed(1000), false);
+
+  swipe.suppressReaderSwipeFor(900, 5000);
+  assert.equal(swipe.isReaderSwipeSuppressed(5001), true);
+  assert.equal(swipe.isReaderSwipeSuppressed(5899), true);
+  assert.equal(swipe.isReaderSwipeSuppressed(5900), false);
+
+  // Repeated suppression requests extend the window but never shorten it.
+  swipe.suppressReaderSwipeFor(100, 6000);
+  assert.equal(swipe.isReaderSwipeSuppressed(6050), true);
+  swipe.suppressReaderSwipeFor(100, 4000);
+  assert.equal(swipe.isReaderSwipeSuppressed(6099), true);
+
+  swipe.resetReaderSwipeSuppression();
+  assert.equal(swipe.isReaderSwipeSuppressed(0), false);
+});
+
+test('long-press bubble suppression blocks the swipe and recovers after expiry', () => {
+  swipe.resetReaderSwipeSuppression();
+  const element = createEventTargetMock({ scrollWidth: 390, clientWidth: 390 });
+  let nowMs = 10000;
+  const swipes = [];
+
+  const detach = swipe.attachReaderTouchSwipe(element, {
+    getReadingMode: () => ReadingMode.SINGLE_PAGE,
+    getReadingDirection: () => ReadingDirection.RTL,
+    onSwipe: (direction) => swipes.push(direction),
+    getVisualViewport: () => ({ scale: 1 }),
+    getDocument: () => ({ querySelector: () => null }),
+    now: () => nowMs,
+  });
+
+  swipe.suppressReaderSwipeFor(swipe.READER_SWIPE_BUBBLE_SUPPRESS_MS, nowMs);
+  element.dispatch('touchstart', makeTouchEvent([makeTouch(1, 80, 300)]));
+  nowMs += 40;
+  element.dispatch('touchmove', makeTouchEvent([makeTouch(1, 200, 310)]));
+  nowMs += 40;
+  element.dispatch('touchend', makeTouchEvent([], [makeTouch(1, 220, 310)]));
+  assert.deepEqual(swipes, []);
+
+  nowMs += swipe.READER_SWIPE_BUBBLE_SUPPRESS_MS;
+  element.dispatch('touchstart', makeTouchEvent([makeTouch(2, 80, 300)]));
+  nowMs += 40;
+  element.dispatch('touchmove', makeTouchEvent([makeTouch(2, 200, 310)]));
+  nowMs += 40;
+  element.dispatch('touchend', makeTouchEvent([], [makeTouch(2, 220, 310)]));
+  assert.deepEqual(swipes, ['next']);
+
+  detach();
+  swipe.resetReaderSwipeSuppression();
 });
 
 test('attachReaderTouchSwipe only listens to touch events, suppresses trailing synthetic click, and respects all guards', () => {
