@@ -2283,7 +2283,7 @@ class KomgaBridgeImpl {
         }
     }
 
-    private async sendProgressWrite(bookId: string): Promise<void> {
+    private async sendProgressWrite(bookId: string, unloading = false): Promise<void> {
         const write = this.progressWrites.get(bookId);
         if (!write || write.inFlight || !write.ready || write.pending === undefined ||
             this.identityMismatch || this.incognito || !this.currentUserId) {
@@ -2310,6 +2310,7 @@ class KomgaBridgeImpl {
         this.saveLocalPendingProgress(bookId, entry);
 
         try {
+            const detachAbortSignal = unloading || this.isUnloading;
             await komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
                 method: payload === null ? 'DELETE' : 'PATCH',
                 headers: {
@@ -2318,7 +2319,7 @@ class KomgaBridgeImpl {
                 },
                 body: payload === null ? undefined : JSON.stringify(payload),
                 keepalive: true,
-                signal: controller.signal,
+                signal: detachAbortSignal ? undefined : controller.signal,
             });
             this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
             this.clearLegacySessionPendingProgress(bookId);
@@ -2369,7 +2370,7 @@ class KomgaBridgeImpl {
             }
             if (write.pending !== undefined) {
                 write.ready = true;
-                void this.sendProgressWrite(bookId);
+                void this.sendProgressWrite(bookId, unloading);
             }
         }
     }
