@@ -2,7 +2,7 @@
 
 MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的构建风味（同签名证书、不同包名，可同机并存）：
 
-- **标准版（`standard`）**：包名 `io.github.xjogger.mangaalpha`，发布资产 `mangaalpha-arm64.apk`，支持 Android 8.0+（`minSdk 26`）`arm64-v8a` 手机、平板与开放式墨水屏。支持**远端连接**与**本机内嵌服务**两种运行架构，首次启动提供三选一引导，之后可在「手机端设置」随时切换。
+- **标准版（`standard`）**：包名 `io.github.xjogger.mangaalpha`，发布资产 `mangaalpha-arm64.apk`，支持 Android 8.0+（`minSdk 26`）`arm64-v8a` 手机与平板。全新安装默认直入远端连接阅读器（网页壳 + 原生阅读器），可在「手机端设置」按需切换至**本机内嵌服务模式**或**电纸书模式**；从旧版服务器模式原地升级自动保留原有本机服务模式。
 - **独立墨水屏专版（`eink`）**：包名 `io.github.xjogger.mangaalpha.eink`（桌面名「MangaAlpha 墨水屏」），发布资产 `mangaalpha-eink.apk`，支持 Android 6.0+（`minSdk 23`）`arm64-v8a` + `armeabi-v7a` 墨水屏设备。**零 WebView、零内嵌 Go 服务**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架与设置页，内嵌官方 Let's Encrypt `ISRG Root X1/X2` 证书与按源 TOFU 自签证书钉扎，并支持专版自更新与免 ADB 硬件探测。
 
 ## 下载与安装
@@ -12,9 +12,9 @@ MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的
    - 开放式 Android 墨水屏（含老旧 Android 6/7 或 32 位 ARMv7 机型）：`mangaalpha-eink.apk`
    - 开发分支的双包签名预览工件可从 **Android APK preview** 工作流的 `mangaalpha-android-signed` 取得。
 2. 同一风味使用相同包名、相同签名证书且版本更高的 APK 可直接覆盖安装并保留应用数据；标准版与墨水屏专版彼此数据独立，可共存安装。卸载会删除对应应用内的数据库、缓存和设置。
-3. 标准版首次启动时在引导页三选一选择运行模式（电纸书模式、阅读器模式或服务器 + 阅读器模式）；墨水屏专版启动后直接进入纯黑白原生书架与远端连接配置。
+3. 标准版新装直接进入远端连接配置（需要本机内嵌服务或电纸书模式时在「手机端设置」切换）；墨水屏专版启动后直接进入纯黑白原生书架与远端连接配置。
 
-## 运行架构与三选一启动引导
+## 运行架构与模式切换
 
 ### 1. 远端连接架构（电纸书模式 / 阅读器模式）
 

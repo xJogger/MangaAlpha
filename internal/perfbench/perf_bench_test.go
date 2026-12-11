@@ -349,7 +349,7 @@ func TestPerfSimulatedHDDPageBudgetAndBangumiStatsZeroDisk(t *testing.T) {
 				// Full-cold shelf_revision reset recomputes Counts/ScrapeSummary (GlobalPerformance itself is 1 page).
 				limit = adminColdShelfMaxMisses
 			case (c.scenario == "series" && (c.name == "big-detail" || c.name == "monster-detail" || c.name == "monster-books-only" || c.name == "oneshot-detail")) ||
-				(c.scenario == "book" && (c.name == "first-detail" || c.name == "union-detail")):
+				(c.scenario == "book" && (c.name == "first-detail" || c.name == "middle-detail" || c.name == "last-detail" || c.name == "union-detail")):
 				// 60-volume long-ID rich detail pages or single-book encrypted-index JSON overflow reads.
 				limit = heavyRichDetailMax
 			}

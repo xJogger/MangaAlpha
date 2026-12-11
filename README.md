@@ -111,7 +111,7 @@
 
 ### 方式一：Windows 下载即用
 
-1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.2.0_windows_amd64.zip`）并解压。
+1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.3.0_windows_amd64.zip`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
 3. **数据目录策略（v3.7.0+）**：未显式传入 `--data-dir` / `FK115_DATA_DIR` 时，全新安装默认优先在 `mangaalpha.exe` 同目录创建并使用 `data` 文件夹（避免长期占用 C 盘空间）；若安装目录无读写权限（如 `C:\Program Files\`）则自动回退至 `%LOCALAPPDATA%\fake-komga-115\data`。从旧版原地升级且 C 盘已有主库 `fake-komga-115.db` 时会自动沿用旧目录，零数据丢失；如需迁出 C 盘，右键托盘退出程序后将旧数据目录整体复制到 `mangaalpha.exe` 同目录并命名为 `data` 即可自动切换。
 
@@ -136,7 +136,7 @@ docker run -d \
   -v mangaalpha-data:/data \
   -v /share/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  xjogger/mangaalpha:v4.2.0
+  xjogger/mangaalpha:v4.3.0
 ```
 
 > 镜像说明：主镜像仓库为 `xjogger/mangaalpha`（自 `v3.8.0` 起由发版流水线双仓自动构建同步）；旧镜像地址 `blacktal/fake-komga-115` 继续同步推送完全一致的多架构镜像，已有部署无需迁移。
@@ -152,15 +152,14 @@ make build
 ./mangaalpha
 ```
 
-### 官方 Android 客户端（远端连接 + 本机服务两种架构）
+### 官方 Android 客户端（标准版 + 独立墨水屏专版，可同机共存）
 
-下载官方签名包 `mangaalpha-arm64.apk`，支持 Android 8.0+ ARM64 设备。首次启动提供三选一引导：
+官方 Android 客户端按设备形态提供两个独立签名 APK（同证书不同包名，可共存安装）：
 
-- **电纸书模式（连接远程服务器）**：优先进入 `/eink` 黑白分页书架（连接旧服务端返回 404 时自动回退标准书架）并默认使用原生阅读器；
-- **阅读器模式（连接远程服务器）**：使用常规书架与原生 Mihon 阅读器，不启动本机服务或常驻通知；
-- **服务器 + 阅读器模式（本机内嵌服务）**：在手机上运行内嵌纯 Go 服务，管理手机目录（SAF）、115 和 WebDAV 书库，可按需开启局域网共享。
+- **标准版（`mangaalpha-arm64.apk`）**：面向 Android 8.0+ ARM64 手机与平板。全新安装默认直入远端连接网页书架 + 原生 Mihon 阅读器（无需复杂引导），可在「手机端设置」按需切换至**电纸书模式**或**服务器 + 阅读器模式**（本机内嵌纯 Go 服务，管理手机目录 SAF / 115 / WebDAV 并可选局域网共享）；老版本覆盖升级自动保留原有运行模式。
+- **独立墨水屏专版（`mangaalpha-eink.apk`）**：面向开放式 Android 墨水屏设备（向下兼容 **Android 6.0+** 及 **32 位 `armeabi-v7a` / 64 位 `arm64-v8a`**）。**零 WebView、零内嵌 Go 服务**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架、独立高对比黑白图标与原生阅读器，内置 Let's Encrypt `ISRG Root X1/X2` 证书与自签证书 TOFU 信任钉扎、多厂商 EPD 硬件全刷与免 ADB 墨水屏硬件探测。
 
-两种架构均可在「手机端设置」切换模式、检查应用更新（移动蜂窝网络下下载前二次确认）、校验 `SHA256SUMS` 并导出脱敏诊断日志；本机服务模式同时通过蜂窝网络状态桥接保护离线元数据包下载。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
+双版本均支持应用内检查更新（蜂窝网络确认 + `SHA256SUMS` 校验 + 专版自动匹配对应 APK）与脱敏诊断日志导出。[APK 下载](https://github.com/xJogger/MangaAlpha/releases/latest) · [使用说明](docs/ANDROID.md)
 
 ### 命令行参数与环境变量
 

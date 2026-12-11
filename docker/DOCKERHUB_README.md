@@ -41,7 +41,7 @@ docker run -d \
   xjogger/mangaalpha:latest
 ```
 
-> 生产环境推荐将 `:latest` 替换为具体稳定版本标签（如 `xjogger/mangaalpha:v4.2.0`）以按计划升级。
+> 生产环境推荐将 `:latest` 替换为具体稳定版本标签（如 `xjogger/mangaalpha:v4.3.0`）以按计划升级。
 
 ### `docker-compose.yml`
 
