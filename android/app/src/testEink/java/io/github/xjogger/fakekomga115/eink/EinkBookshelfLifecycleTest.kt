@@ -34,6 +34,13 @@ import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
+import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import javax.net.ssl.SSLHandshakeException
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -73,6 +80,7 @@ class EinkBookshelfLifecycleTest {
     private lateinit var origin: ServerOrigin
 
     private val forceUnauthorized = AtomicBoolean(false)
+    private val forceUserContextMismatch = AtomicBoolean(false)
     private val forceSeriesMetaUnauthorized = AtomicBoolean(false)
     private val logoutGate = AtomicReference<CountDownLatch?>(null)
     private val shelfTotalPages = AtomicInteger(5)
@@ -98,7 +106,9 @@ class EinkBookshelfLifecycleTest {
         File(app.cacheDir, "shared_books").deleteRecursively()
 
         forceUnauthorized.set(false)
+        forceUserContextMismatch.set(false)
         forceSeriesMetaUnauthorized.set(false)
+        EinkEpubExporter.downloadClientOverrideForTest = null
         logoutGate.set(null)
         shelfTotalPages.set(5)
         coverRequestCount.set(0)
@@ -136,6 +146,8 @@ class EinkBookshelfLifecycleTest {
                         LocalTestHttpServer.Response(204, "No Content")
                     }
                 }
+                forceUserContextMismatch.get() && (req.path.startsWith("/api/v1/") || req.path.startsWith("/admin/api/bookshelf/")) ->
+                    json(409, """{"error":"USER_CONTEXT_MISMATCH","message":"Active session user changed; please reload."}""")
                 forceUnauthorized.get() && (req.path.startsWith("/api/v1/") || req.path.startsWith("/admin/api/bookshelf/")) ->
                     json(401, """{"code":"UNAUTHORIZED","message":"session expired"}""")
                 req.path == "/api/v1/libraries" -> json(
@@ -237,6 +249,7 @@ class EinkBookshelfLifecycleTest {
 
     @After
     fun tearDown() {
+        EinkEpubExporter.downloadClientOverrideForTest = null
         logoutGate.getAndSet(null)?.countDown()
         server.close()
         PlatformCookieStore.clearAll()
@@ -596,11 +609,27 @@ class EinkBookshelfLifecycleTest {
                 assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN)))
                 waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
 
-                // Disabling volumeKeysPageTurn stops intercepting volume keys
+                // Disabling volumeKeysPageTurn stops intercepting volume keys,
+                // while dedicated KEYCODE_PAGE_DOWN / KEYCODE_PAGE_UP continue turning bookshelf pages.
                 val disabled = shelfPrefsOf(activity).copy(volumeKeysPageTurn = false)
                 invokePrivate(activity, "handlePrefsChange", arrayOf(EinkShelfPrefs::class.java), disabled)
                 assertFalse(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)))
+                assertFalse(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)))
                 assertEquals(1, routeStackOf(activity).last().currentPage())
+
+                assertTrue(
+                    "Dedicated KEYCODE_PAGE_DOWN must keep turning pages when volumeKeysPageTurn=false",
+                    activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN)),
+                )
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 2 }
+
+                assertTrue(
+                    "Dedicated KEYCODE_PAGE_UP must keep turning pages when volumeKeysPageTurn=false",
+                    activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_UP)),
+                )
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_UP)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
             }
         } finally {
             setField(refreshHelper, "selected", origSelected)
@@ -922,6 +951,192 @@ class EinkBookshelfLifecycleTest {
     }
 
     // -------------------------------------------------------------------------
+    // 9. [P2-2] 409 USER_CONTEXT_MISMATCH Resets pinnedUserId, Preserves Queue & Relogins
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun conflict409UserContextMismatchResetsPinnedUserIdPreservesQueueAndRestoresRouteOnRelogin() {
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    seriesItemsOf(activity).isNotEmpty()
+            }
+            assertEquals("u-1", shelfPrefsOf(activity).pinnedUserId)
+
+            val targetRoute = EinkRoute.SeriesDetail(seriesId = "s-42", page = 1)
+            invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), targetRoute)
+            waitUntil {
+                !pageLoadingOf(activity) &&
+                    routeStackOf(activity).lastOrNull() == targetRoute &&
+                    detailBooksOf(activity).isNotEmpty()
+            }
+
+            // Enqueue pending offline progress for (origin, u-1)
+            val queueStore = SharedPreferencesProgressQueueStore.forContext(app)
+            val originKey = progressOriginKey(origin, false)
+            val (writerId, seq) = queueStore.allocateOrder(originKey, "u-1")
+            queueStore.upsert(
+                originKey,
+                "u-1",
+                PersistedProgressEntry(
+                    bookId = "b-offline-409",
+                    seriesId = "s-42",
+                    page = 12,
+                    total = 32,
+                    completed = false,
+                    writerId = writerId,
+                    sequence = seq,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            assertTrue(ReaderProgressReplayer.hasPending(app, origin, false, "u-1"))
+
+            // Trigger 409 USER_CONTEXT_MISMATCH -> handleUnauthorized() resets pinnedUserId & keeps queue/route
+            forceUserContextMismatch.set(true)
+            invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+
+            waitUntil { stageOf(activity) is EinkAppStage.Login }
+            assertEquals("", shelfPrefsOf(activity).pinnedUserId)
+            assertEquals("", EinkShelfPrefs.load(app, origin.url).pinnedUserId)
+            assertTrue(
+                "Offline progress queue must remain intact on 409 USER_CONTEXT_MISMATCH",
+                ReaderProgressReplayer.hasPending(app, origin, false, "u-1"),
+            )
+            assertEquals(targetRoute, routeStackOf(activity).lastOrNull())
+
+            // Re-login restores pinnedUserId, exact remembered route, and drains offline progress queue
+            forceUserContextMismatch.set(false)
+            invokePrivate(
+                activity,
+                "handleLoginRequest",
+                arrayOf(String::class.java, String::class.java),
+                "reader",
+                "secret-pass",
+            )
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    !ReaderProgressReplayer.hasPending(app, origin, false, "u-1")
+            }
+            assertEquals("u-1", shelfPrefsOf(activity).pinnedUserId)
+            assertEquals(targetRoute, routeStackOf(activity).lastOrNull())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. [P2-2] startEpubAction Catches TofuCertificateUntrustedException & Retries After Trust
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun startEpubActionCatchesTofuCertChangeAndRetriesDownloadAfterTrust() {
+        var fakeMediaProvider: FakeMediaStoreDownloadsProvider? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mediaTempDir = File(
+                System.getProperty("java.io.tmpdir"),
+                "eink-mediastore-tofu-${UUID.randomUUID()}",
+            ).apply { mkdirs() }
+            cleanupFiles.add(mediaTempDir)
+            fakeMediaProvider = FakeMediaStoreDownloadsProvider(app, mediaTempDir)
+            ShadowContentResolver.registerProviderInternal(MediaStore.AUTHORITY, fakeMediaProvider)
+        } else {
+            shadowOf(app).grantPermissions(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+
+        val expectedFingerprint = "cd".repeat(32)
+        val tofuError = TofuCertificateUntrustedException(
+            originUrl = origin.url,
+            sha256Hex = expectedFingerprint,
+            subjectDn = "CN=rotated-eink.example.com",
+            issuerDn = "CN=Self-Signed CA",
+            notBeforeMs = 1735689600000L,
+            notAfterMs = 1798761600000L,
+            fingerprintChanged = true,
+        )
+        val downloadAttempts = AtomicInteger(0)
+        EinkEpubExporter.downloadClientOverrideForTest = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                downloadAttempts.incrementAndGet()
+                val pinned = TofuCertStore.getPinnedFingerprint(origin.url)
+                if (pinned != expectedFingerprint) {
+                    throw SSLHandshakeException("certificate changed").apply { initCause(tofuError) }
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", EinkEpubExporter.EPUB_MIME_TYPE)
+                    .header("Content-Disposition", "attachment; filename=\"RotatedTofu.epub\"")
+                    .body(epubPayload.toResponseBody(EinkEpubExporter.EPUB_MIME_TYPE.toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val epubBook = EinkBookItem(
+            id = "b-epub-tofu",
+            seriesId = "s-42",
+            seriesTitle = "迷宫饭",
+            name = "RotatedTofu.epub",
+            title = "证书变更测试电子书",
+            pagesCount = 0,
+            mediaProfile = "EPUB",
+            epubLayout = "reflow",
+            fileDownloadUrl = "/api/v1/books/b-epub-tofu/file",
+        )
+
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            waitUntil { stageOf(activity) == EinkAppStage.Shelf && !pageLoadingOf(activity) }
+
+            invokePrivate(activity, "openEpubDialog", arrayOf(EinkBookItem::class.java), epubBook)
+            invokePrivate(
+                activity,
+                "startEpubAction",
+                arrayOf(EinkBookItem::class.java, Boolean::class.javaPrimitiveType!!),
+                epubBook,
+                true,
+            )
+
+            waitUntil { pendingTofuErrorOf(activity) != null }
+            val captured = requireNotNull(pendingTofuErrorOf(activity))
+            assertEquals(expectedFingerprint, captured.sha256Hex)
+            assertTrue(captured.fingerprintChanged)
+            assertEquals(EinkEpubDialogState.Idle, epubDialogStateOf(activity))
+            assertEquals(1, downloadAttempts.get())
+
+            // User trusts rotated certificate -> handleTrustTofuCertificate pins fingerprint & retries EPUB export!
+            invokePrivate(
+                activity,
+                "handleTrustTofuCertificate",
+                arrayOf(TofuCertificateUntrustedException::class.java),
+                captured,
+            )
+            waitUntil {
+                pendingTofuErrorOf(activity) == null &&
+                    epubDialogStateOf(activity) is EinkEpubDialogState.Done
+            }
+            assertEquals(2, downloadAttempts.get())
+            assertEquals(expectedFingerprint, TofuCertStore.getPinnedFingerprint(origin.url))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                assertArrayEquals(epubPayload, requireNotNull(fakeMediaProvider?.lastWrittenFile).readBytes())
+            } else {
+                val done = epubDialogStateOf(activity) as EinkEpubDialogState.Done
+                @Suppress("DEPRECATION")
+                val downloadsDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "MangaAlpha",
+                )
+                val exportedFile = File(downloadsDir, done.message.substringAfter("Downloads/MangaAlpha/"))
+                cleanupFiles.add(exportedFile)
+                assertTrue(exportedFile.isFile)
+                assertArrayEquals(epubPayload, exportedFile.readBytes())
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Fake MediaStore ContentProvider for API 29+ Robolectric Fallback Verification
     // -------------------------------------------------------------------------
 
@@ -1009,6 +1224,9 @@ class EinkBookshelfLifecycleTest {
 
     private fun epubDialogStateOf(activity: EinkBookshelfActivity): EinkEpubDialogState =
         invokePrivate(activity, "getEpubDialogState") as EinkEpubDialogState
+
+    private fun pendingTofuErrorOf(activity: EinkBookshelfActivity): TofuCertificateUntrustedException? =
+        invokePrivate(activity, "getPendingTofuError") as TofuCertificateUntrustedException?
 
     private fun coversReleasedOf(activity: EinkBookshelfActivity): Boolean =
         invokePrivate(activity, "getCoversReleasedForBackground") as Boolean

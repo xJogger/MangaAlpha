@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const moduleApi = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
@@ -844,4 +846,82 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
     globalThis.document = originalDocument;
     globalThis.Worker = originalWorker;
   }
+});
+
+test('refineWithFullPage preserves user-stepped bubble focus instead of snapping back to initial tap', async () => {
+  const { findBubbleAt } = await geometryPromise;
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  assert.match(
+    magnifierSrc,
+    /refineWithFullPage[\s\S]{0,450}?setPopup\(\(current\)\s*=>\s*resolveRefinedPopupState\(current,\s*initial,\s*bubbles,\s*24\)\)/,
+    'refineWithFullPage must delegate popup merge to resolveRefinedPopupState',
+  );
+
+  const fnStart = magnifierSrc.indexOf('export function resolveRefinedPopupState');
+  assert.ok(fnStart >= 0, 'ReaderBubbleMagnifier.tsx must export resolveRefinedPopupState');
+  const openBrace = magnifierSrc.indexOf('): OpenPopup | null {', fnStart);
+  assert.ok(openBrace >= 0, 'resolveRefinedPopupState opening brace not found');
+  const braceStart = magnifierSrc.indexOf('{', openBrace);
+  let depth = 0;
+  let fnEnd = -1;
+  for (let i = braceStart; i < magnifierSrc.length; i += 1) {
+    if (magnifierSrc[i] === '{') depth += 1;
+    else if (magnifierSrc[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        fnEnd = i + 1;
+        break;
+      }
+    }
+  }
+  assert.ok(fnEnd > braceStart, 'resolveRefinedPopupState closing brace not found');
+
+  const rawTsFn = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+  const jsFn =
+    typeof moduleApi.stripTypeScriptTypes === 'function'
+      ? moduleApi.stripTypeScriptTypes(rawTsFn)
+      : `function resolveRefinedPopupState(current, initial, fullBubbles, toleranceNatural = 24) ${magnifierSrc.slice(braceStart, fnEnd)}`;
+  const resolveRefinedPopupState = new Function(
+    'findBubbleAt',
+    `${jsFn}\nreturn resolveRefinedPopupState;`,
+  )(findBubbleAt);
+
+  const bubbleA = { rect: { x: 400, y: 80, w: 120, h: 90 }, kind: 'white', score: 0.9, textDensity: 0.12 };
+  const bubbleB = { rect: { x: 100, y: 120, w: 130, h: 95 }, kind: 'white', score: 0.88, textDensity: 0.11 };
+  const bubbleC = { rect: { x: 240, y: 360, w: 140, h: 100 }, kind: 'dark', score: 0.85, textDensity: 0.1 };
+
+  const initial = {
+    bubbles: [bubbleA, bubbleB],
+    index: 0,
+    token: 'classic-cv@1|page1|800x1200|/pages/1',
+    point: { x: 450, y: 120 },
+    localOnly: false,
+  };
+
+  // 1. User stepped to bubbleB (index 1) before full-page refine completes with a reordered list.
+  const steppedCurrent = { ...initial, index: 1 };
+  const fullBubbles = [
+    bubbleC,
+    { ...bubbleB, rect: { x: 102, y: 118, w: 128, h: 96 } },
+    { ...bubbleA, rect: { x: 398, y: 82, w: 122, h: 88 } },
+  ];
+  const merged = resolveRefinedPopupState(steppedCurrent, initial, fullBubbles, 24);
+  assert.equal(merged.bubbles, fullBubbles);
+  assert.equal(merged.index, 1, 'must stay focused on user-stepped bubbleB instead of jumping back to bubbleA');
+  assert.equal(merged.localOnly, false);
+
+  // 2. If full-page pass misses the stepped bubbleB, preserve current list instead of jumping back to initial tap.
+  const withoutB = [fullBubbles[0], fullBubbles[2]];
+  const preserved = resolveRefinedPopupState(steppedCurrent, initial, withoutB, 24);
+  assert.equal(preserved, steppedCurrent, 'must keep current popup state when stepped bubble is missing from full-page pass');
+
+  // 3. When user did NOT step (current.index === initial.index), initial click point maps onto refined bubbleA.
+  const unsteppedMerged = resolveRefinedPopupState(initial, initial, fullBubbles, 24);
+  assert.equal(unsteppedMerged.bubbles, fullBubbles);
+  assert.equal(unsteppedMerged.index, 2, 'unstepped popup must map initial tap point to refined bubbleA');
+
+  // 4. Stale token must be ignored.
+  const staleCurrent = { ...steppedCurrent, token: 'classic-cv@1|page2|800x1200|/pages/2' };
+  assert.equal(resolveRefinedPopupState(staleCurrent, initial, fullBubbles, 24), staleCurrent);
 });

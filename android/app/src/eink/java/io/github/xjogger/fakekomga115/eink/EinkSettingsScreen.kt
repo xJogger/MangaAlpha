@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,6 +33,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.xjogger.fakekomga115.BuildConfig
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
@@ -97,6 +101,7 @@ internal fun EinkSettingsScreen(
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext ?: context }
     val activity = remember(context) { context.findActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val pages = EinkSettingsPage.entries
 
@@ -132,6 +137,7 @@ internal fun EinkSettingsScreen(
     var showMeteredConfirmDialog by remember { mutableStateOf(false) }
     var permissionPromptMessage by remember { mutableStateOf<String?>(null) }
     var pendingChooser by remember { mutableStateOf<PendingInstallerChooser?>(null) }
+    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
 
     LaunchedEffect(appContext) {
         withContext(Dispatchers.IO) {
@@ -175,9 +181,19 @@ internal fun EinkSettingsScreen(
         }
     }
 
+    fun deferInstallUntilForeground(apkFile: File) {
+        UpdateInstaller.markProtectedApk(appContext, apkFile)
+        pendingInstallApk = apkFile
+        updateProgressText = "更新包已就绪，回到前台自动继续安装"
+    }
+
     fun launchDownloadedApk(apkFile: File) {
         if (!apkFile.isFile) {
             dialogNotice = EinkDialogNotice("安装失败", "未找到已下载的安装包文件，请重新下载。")
+            return
+        }
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            deferInstallUntilForeground(apkFile)
             return
         }
         UpdateInstaller.markProtectedApk(appContext, apkFile)
@@ -206,6 +222,23 @@ internal fun EinkSettingsScreen(
         }
     }
 
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val apk = pendingInstallApk
+                if (apk != null) {
+                    pendingInstallApk = null
+                    updateProgressText = "SHA-256 校验通过，正在调起安装器…"
+                    launchDownloadedApk(apk)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     fun startUpdateDownload(meteredApproved: Boolean) {
         val release = updateRelease ?: return
         if (updateBusy || !updateHasNew || release.apk == null || release.checksums == null) return
@@ -222,6 +255,7 @@ internal fun EinkSettingsScreen(
             return
         }
 
+        pendingInstallApk = null
         updateBusy = true
         updateProgressText = "正在校验 SHA256SUMS 并准备下载 ${release.version}…"
         scope.launch {
@@ -267,8 +301,12 @@ internal fun EinkSettingsScreen(
             }
             updateBusy = false
             outcome.onSuccess { apkFile ->
-                updateProgressText = "SHA-256 校验通过，正在调起安装器…"
-                launchDownloadedApk(apkFile)
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    deferInstallUntilForeground(apkFile)
+                } else {
+                    updateProgressText = "SHA-256 校验通过，正在调起安装器…"
+                    launchDownloadedApk(apkFile)
+                }
             }.onFailure { err ->
                 val reason = err.message ?: "下载或校验失败"
                 updateProgressText = "更新失败：$reason"
@@ -687,6 +725,7 @@ internal fun EinkSettingsScreen(
                             enabled = !updateBusy,
                             onClick = {
                                 if (updateBusy) return@EinkMonoButton
+                                pendingInstallApk = null
                                 updateBusy = true
                                 updateProgressText = ""
                                 updateStatusText = "正在从 GitHub 检查 ${BuildConfig.UPDATER_APK_ASSET} 最新版本…"

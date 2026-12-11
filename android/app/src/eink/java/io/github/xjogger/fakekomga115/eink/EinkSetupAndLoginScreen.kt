@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,8 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
@@ -74,8 +79,9 @@ internal fun EinkMonoTextField(
     isPassword: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text,
     imeAction: ImeAction = ImeAction.Done,
-    onImeAction: () -> Unit = {},
+    onImeAction: (() -> Unit)? = null,
 ) {
+    val focusManager = LocalFocusManager.current
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
             text = label,
@@ -104,10 +110,16 @@ internal fun EinkMonoTextField(
                     autoCorrectEnabled = false,
                 ),
                 keyboardActions = KeyboardActions(
-                    onDone = { onImeAction() },
-                    onGo = { onImeAction() },
-                    onSearch = { onImeAction() },
-                    onNext = { onImeAction() },
+                    onDone = onImeAction?.let { action -> { action() } },
+                    onGo = onImeAction?.let { action -> { action() } },
+                    onSearch = onImeAction?.let { action -> { action() } },
+                    onNext = {
+                        if (onImeAction != null) {
+                            onImeAction()
+                        } else {
+                            focusManager.moveFocus(FocusDirection.Down)
+                        }
+                    },
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -150,6 +162,7 @@ internal fun EinkServerSetupScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -270,6 +283,7 @@ internal fun EinkLoginScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.White)
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -323,7 +337,7 @@ internal fun EinkLoginScreen(
             enabled = !busy,
             keyboardType = KeyboardType.Text,
             imeAction = ImeAction.Next,
-            onImeAction = {},
+            onImeAction = { focusManager.moveFocus(FocusDirection.Down) },
         )
 
         EinkMonoTextField(
@@ -389,11 +403,19 @@ internal fun EinkTofuCertDialog(
     onTrust: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.55f).dp.coerceAtLeast(160.dp)
     EinkDialog(
         onDismissRequest = onDismiss,
         title = if (certError.fingerprintChanged) "证书指纹变更警告" else "核对服务器证书",
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .heightIn(max = maxBodyHeight)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             if (certError.fingerprintChanged) {
                 Box(
                     modifier = Modifier
@@ -460,24 +482,24 @@ internal fun EinkTofuCertDialog(
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.Black,
             )
+        }
 
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                EinkMonoButton(
-                    label = "取消",
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                EinkMonoButton(
-                    label = "信任此服务器证书",
-                    onClick = onTrust,
-                    filled = true,
-                    modifier = Modifier.weight(1.4f),
-                )
-            }
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            EinkMonoButton(
+                label = "取消",
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f),
+            )
+            EinkMonoButton(
+                label = "信任此服务器证书",
+                onClick = onTrust,
+                filled = true,
+                modifier = Modifier.weight(1.4f),
+            )
         }
     }
 }

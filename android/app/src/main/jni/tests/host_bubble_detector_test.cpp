@@ -596,6 +596,46 @@ static bool testInvalidAndEdgeInputs() {
     CHECK(detectLocalBubbleRgba(blank.rgba, 64, 64, blank.stride, 64, 64, 32, 32,
                                 &noFb, &localOut, nullptr, nullptr) == BUBBLE_STATUS_NOT_FOUND,
           "blank local without fallback must return NOT_FOUND");
+
+    // Extreme ROI & local radius boundaries must never trigger signed int32 overflow UB.
+    TestImage bubblePage;
+    CHECK(buildStandardBubbleImage(bubblePage, 0, false), "bubblePage init failed");
+
+    BubbleDetectConfigC overflowRoi = bubbleDetectConfigDefault();
+    overflowRoi.roiX = INT32_MAX - 10;
+    overflowRoi.roiW = 100;
+    overflowRoi.roiY = INT32_MAX - 10;
+    overflowRoi.roiH = 100;
+    count = 99;
+    CHECK(detectBubblesRgba(bubblePage.rgba, bubblePage.width, bubblePage.height, bubblePage.stride,
+                            static_cast<float>(bubblePage.width), static_cast<float>(bubblePage.height),
+                            &overflowRoi, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "INT32_MAX ROI overflow must return OK");
+    CHECK(count == 0, "out-of-bounds INT32_MAX ROI must yield 0 bubbles, got %d", count);
+
+    BubbleDetectConfigC fullSpanRoi = bubbleDetectConfigDefault();
+    fullSpanRoi.roiX = -50;
+    fullSpanRoi.roiW = INT32_MAX;
+    fullSpanRoi.roiY = -50;
+    fullSpanRoi.roiH = INT32_MAX;
+    count = 0;
+    CHECK(detectBubblesRgba(bubblePage.rgba, bubblePage.width, bubblePage.height, bubblePage.stride,
+                            static_cast<float>(bubblePage.width), static_cast<float>(bubblePage.height),
+                            &fullSpanRoi, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "negative roiX + INT32_MAX roiW must clamp cleanly");
+    CHECK(count == 1, "full-span clamped ROI must still detect 1 bubble, got %d", count);
+
+    const BubbleRegionC hugeRadius = computeLocalBubbleBounds(
+        200.0f, 160.0f, 400, 320, INT32_MAX, INT32_MAX, 0.45f);
+    CHECK(hugeRadius.sx == 0 && hugeRadius.sy == 0 && hugeRadius.sw == 400 && hugeRadius.sh == 320,
+          "INT32_MAX radius must clamp to full image, got (%d,%d,%d,%d)",
+          hugeRadius.sx, hugeRadius.sy, hugeRadius.sw, hugeRadius.sh);
+
+    const BubbleRegionC extremePoint = computeLocalBubbleBounds(
+        1e30f, -1e30f, 400, 320, 100, 100, 0.45f);
+    CHECK(extremePoint.sx == 200 && extremePoint.sy == 0 && extremePoint.sw == 200 && extremePoint.sh == 200,
+          "extreme float coordinates must clamp cleanly, got (%d,%d,%d,%d)",
+          extremePoint.sx, extremePoint.sy, extremePoint.sw, extremePoint.sh);
     return true;
 }
 

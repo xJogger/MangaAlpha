@@ -67,6 +67,13 @@ static inline int32_t maxI32(int32_t a, int32_t b) { return a > b ? a : b; }
 static inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
+static inline int32_t clampI64ToI32(int64_t v, int32_t lo, int32_t hi) {
+    const int64_t lo64 = static_cast<int64_t>(lo);
+    const int64_t hi64 = static_cast<int64_t>(hi);
+    if (v < lo64) return lo;
+    if (v > hi64) return hi;
+    return static_cast<int32_t>(v);
+}
 
 static inline float minF(float a, float b) { return a < b ? a : b; }
 static inline float maxF(float a, float b) { return a > b ? a : b; }
@@ -590,8 +597,15 @@ static BubbleStatusC buildInkMaskSauvolaRing(
     const int32_t windowSize = clampI32(oddWin, 15, 101);
     const int32_t radius = windowSize / 2;  // 7 .. 50
     const int32_t ringRows = 2 * radius + 2;  // 16 .. 102 (<= 104)
-    const size_t stride = static_cast<size_t>(width) + 1u;
-    const size_t ringCells = static_cast<size_t>(ringRows) * stride;
+    if (width <= 0 || height <= 0) return BUBBLE_STATUS_INVALID_ARG;
+    const uint64_t stride64 = static_cast<uint64_t>(width) + 1ull;
+    const uint64_t ringRows64 = static_cast<uint64_t>(ringRows);
+    const uint64_t maxRingCells = static_cast<uint64_t>(SIZE_MAX) / sizeof(uint64_t);
+    if (stride64 > maxRingCells / ringRows64) {
+        return BUBBLE_STATUS_OOM;
+    }
+    const size_t stride = static_cast<size_t>(stride64);
+    const size_t ringCells = static_cast<size_t>(ringRows64 * stride64);
 
     OwnedBuf<uint32_t> sumRing;
     OwnedBuf<uint64_t> sumSqRing;
@@ -1588,8 +1602,19 @@ static BubbleStatusC detectRegionCore(
     if (outWorkStrokes != nullptr) outWorkStrokes->clear();
 
     computeWorkingDimensions(roiW, roiH, maxWorkingSide, outWorkW, outWorkH);
-    const size_t pixels = static_cast<size_t>(outWorkW) * static_cast<size_t>(outWorkH);
-    if (pixels == 0u) return BUBBLE_STATUS_OK;
+    if (outWorkW <= 0 || outWorkH <= 0) return BUBBLE_STATUS_OK;
+    const uint64_t workW64 = static_cast<uint64_t>(outWorkW);
+    const uint64_t workH64 = static_cast<uint64_t>(outWorkH);
+    const uint64_t maxPixels64 = static_cast<uint64_t>(SIZE_MAX) / sizeof(uint64_t);
+    if (workW64 > maxPixels64 / workH64) {
+        return BUBBLE_STATUS_OOM;
+    }
+    const uint64_t pixels64 = workW64 * workH64;
+    if (pixels64 == 0ull) return BUBBLE_STATUS_OK;
+    if (pixels64 > static_cast<uint64_t>(SIZE_MAX)) {
+        return BUBBLE_STATUS_OOM;
+    }
+    const size_t pixels = static_cast<size_t>(pixels64);
 
     // Stage 1-3: Fused RGBA -> Gray8, contrast stretch, 3x3 box blur.
     OwnedBuf<uint8_t> blurred;
@@ -1787,14 +1812,15 @@ BubbleRegionC computeLocalBubbleBounds(
     const int32_t minDim = minI32(width, height);
     const int32_t radius = maxI32(
         safeMinR, minI32(safeMaxR, roundToI32(safeRatio * static_cast<double>(minDim))));
-    const int32_t sw = minI32(width, radius * 2);
-    const int32_t sh = minI32(height, radius * 2);
+    const int64_t diameter = static_cast<int64_t>(radius) * 2ll;
+    const int32_t sw = clampI64ToI32(diameter, 0, width);
+    const int32_t sh = clampI64ToI32(diameter, 0, height);
     const double px = isfinite(pointX) ? static_cast<double>(pointX) : static_cast<double>(width) * 0.5;
     const double py = isfinite(pointY) ? static_cast<double>(pointY) : static_cast<double>(height) * 0.5;
-    const int32_t sx = clampI32(
-        static_cast<int32_t>(floor(px - static_cast<double>(sw) * 0.5)), 0, maxI32(0, width - sw));
-    const int32_t sy = clampI32(
-        static_cast<int32_t>(floor(py - static_cast<double>(sh) * 0.5)), 0, maxI32(0, height - sh));
+    const int32_t maxSx = maxI32(0, width - sw);
+    const int32_t maxSy = maxI32(0, height - sh);
+    const int32_t sx = static_cast<int32_t>(clampD(floor(px - static_cast<double>(sw) * 0.5), 0.0, static_cast<double>(maxSx)));
+    const int32_t sy = static_cast<int32_t>(clampD(floor(py - static_cast<double>(sh) * 0.5), 0.0, static_cast<double>(maxSy)));
 
     out.sx = sx;
     out.sy = sy;
@@ -1949,8 +1975,10 @@ BubbleStatusC detectBubblesRgba(
     if (cfg.roiW > 0 && cfg.roiH > 0) {
         const int32_t x0 = clampI32(cfg.roiX, 0, srcWidth);
         const int32_t y0 = clampI32(cfg.roiY, 0, srcHeight);
-        const int32_t x1 = clampI32(cfg.roiX + cfg.roiW, 0, srcWidth);
-        const int32_t y1 = clampI32(cfg.roiY + cfg.roiH, 0, srcHeight);
+        const int64_t rawX1 = static_cast<int64_t>(cfg.roiX) + static_cast<int64_t>(cfg.roiW);
+        const int64_t rawY1 = static_cast<int64_t>(cfg.roiY) + static_cast<int64_t>(cfg.roiH);
+        const int32_t x1 = clampI64ToI32(rawX1, 0, srcWidth);
+        const int32_t y1 = clampI64ToI32(rawY1, 0, srcHeight);
         roiX = x0;
         roiY = y0;
         roiW = x1 - x0;

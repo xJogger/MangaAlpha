@@ -109,6 +109,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     private var authBusy by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
+    private var lastAuthenticatedUserId: String = ""
     private var pendingTofuError by mutableStateOf<TofuCertificateUntrustedException?>(null)
     private var lastTofuRetryAction: (() -> Unit)? = null
 
@@ -266,7 +267,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val code = event.keyCode
         val isVolumeKey = code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
         val isPageKey = code == KeyEvent.KEYCODE_PAGE_UP || code == KeyEvent.KEYCODE_PAGE_DOWN
-        if ((isVolumeKey || isPageKey) && canHandleHardwarePageTurn()) {
+        if ((isVolumeKey || isPageKey) && canHandleHardwarePageTurn(isVolumeKey)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 val goNext = when (code) {
                     KeyEvent.KEYCODE_PAGE_UP -> false
@@ -484,9 +485,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
     }
 
-    private fun canHandleHardwarePageTurn(): Boolean {
+    private fun canHandleHardwarePageTurn(isVolumeKey: Boolean): Boolean {
         if (stage != EinkAppStage.Shelf) return false
-        if (!shelfPrefs.volumeKeysPageTurn) return false
+        if (isVolumeKey && !shelfPrefs.volumeKeysPageTurn) return false
         if (currentRoute() == EinkRoute.Settings) return false
         if (showSearchDialog || showJumpDialog || showLibraryPicker || epubDialogBook != null || pendingTofuError != null) {
             return false
@@ -497,6 +498,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun handleBackAction(): Boolean {
+        if (pendingTofuError != null) {
+            pendingTofuError = null
+            lastTofuRetryAction = null
+            return true
+        }
         if (epubDialogBook != null) {
             dismissEpubDialog()
             return true
@@ -511,11 +517,6 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
         if (showLibraryPicker) {
             showLibraryPicker = false
-            return true
-        }
-        if (pendingTofuError != null) {
-            pendingTofuError = null
-            lastTofuRetryAction = null
             return true
         }
         if (stage == EinkAppStage.Shelf) {
@@ -597,6 +598,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 }
                 if (status.authenticated) {
                     EinkShelfPrefs.savePinnedIdentity(this@EinkBookshelfActivity, origin.url, status.userId, status.username)
+                    lastAuthenticatedUserId = status.userId
                     shelfPrefs = shelfPrefs.copy(
                         pinnedUserId = status.userId,
                         pinnedUsername = status.username,
@@ -652,8 +654,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
         authJob = lifecycleScope.launch {
             try {
                 val result = api.login(cleanUser, password)
-                val previousUserId = shelfPrefs.pinnedUserId
+                val previousUserId = shelfPrefs.pinnedUserId.ifBlank { lastAuthenticatedUserId }
                 EinkShelfPrefs.savePinnedIdentity(this@EinkBookshelfActivity, origin.url, result.userId, result.username)
+                lastAuthenticatedUserId = result.userId
                 shelfPrefs = shelfPrefs.copy(
                     pinnedUserId = result.userId,
                     pinnedUsername = result.username,
@@ -718,6 +721,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             }
             PlatformCookieStore.clearOrigin(origin)
             EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
+            lastAuthenticatedUserId = ""
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
             loadJob?.cancel()
             epubJob?.cancel()
@@ -751,6 +755,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 PlatformCookieStore.clearOrigin(origin)
                 EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             }
+            lastAuthenticatedUserId = ""
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
             loadJob?.cancel()
             epubJob?.cancel()
@@ -820,6 +825,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
         showLibraryPicker = false
         pageLoading = false
         authError = null
+        if (shelfPrefs.pinnedUserId.isNotBlank()) {
+            lastAuthenticatedUserId = shelfPrefs.pinnedUserId
+        }
+        EinkShelfPrefs.clearPinnedIdentity(this, origin.url)
+        shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
         // Preserve offline progress queue and routeStack so re-login restores exact route!
         stage = EinkAppStage.Login(
             originUrl = origin.url,
@@ -1411,6 +1421,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 throw ce
             } catch (_: EinkUnauthorizedException) {
                 handleUnauthorized()
+            } catch (tofu: TofuCertificateUntrustedException) {
+                epubDialogState = EinkEpubDialogState.Idle
+                pendingTofuError = tofu
+                lastTofuRetryAction = { startEpubAction(book, exportToFile) }
             } catch (error: Throwable) {
                 epubDialogState = EinkEpubDialogState.Error(error.message ?: "处理 EPUB 失败")
             }

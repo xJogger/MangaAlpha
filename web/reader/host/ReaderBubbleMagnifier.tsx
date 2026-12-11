@@ -54,7 +54,7 @@ import {
 } from '@/host/BubbleDetectorTypes.ts';
 import { measureSafeAreaInsets } from '@/host/ReaderImageFilterService.ts';
 
-interface OpenPopup {
+export interface OpenPopup {
     img: HTMLImageElement;
     bubbles: BubbleCandidate[];
     index: number;
@@ -147,6 +147,36 @@ function matchesHotkey(event: KeyboardEvent, bindings: readonly string[] | undef
     });
 }
 
+export function resolveRefinedPopupState(
+    current: OpenPopup | null,
+    initial: Pick<OpenPopup, 'token' | 'index' | 'point'>,
+    fullBubbles: BubbleCandidate[],
+    toleranceNatural = 24,
+): OpenPopup | null {
+    if (!current || current.token !== initial.token) return current;
+    if (fullBubbles.length === 0) return current;
+    const currentBubble = current.bubbles[current.index];
+    const currentCenter = currentBubble
+        ? {
+              x: currentBubble.rect.x + currentBubble.rect.w / 2,
+              y: currentBubble.rect.y + currentBubble.rect.h / 2,
+          }
+        : null;
+    const hit =
+        current.index !== initial.index && currentCenter !== null
+            ? findBubbleAt(fullBubbles, currentCenter.x, currentCenter.y, toleranceNatural)
+            : (findBubbleAt(fullBubbles, initial.point.x, initial.point.y, toleranceNatural) ??
+                (currentCenter
+                    ? findBubbleAt(fullBubbles, currentCenter.x, currentCenter.y, toleranceNatural)
+                    : null));
+    // The full-page pass may miss the clicked/active bubble (e.g. a
+    // local seed on artwork). Keep the sync result instead of
+    // replacing it with an unrelated list.
+    if (!hit) return current;
+    const index = fullBubbles.indexOf(hit);
+    return { ...current, bubbles: fullBubbles, index: index >= 0 ? index : current.index, localOnly: false };
+}
+
 export const ReaderBubbleMagnifier = ({
     scrollElementRef,
 }: {
@@ -219,16 +249,7 @@ export const ReaderBubbleMagnifier = ({
         })
             .then((bubbles) => {
                 if (bubbles.length === 0) return;
-                setPopup((current) => {
-                    if (!current || current.token !== initial.token) return current;
-                    const hit = findBubbleAt(bubbles, initial.point.x, initial.point.y, 24);
-                    // The full-page pass may miss the clicked bubble (e.g. a
-                    // local seed on artwork). Keep the sync result instead of
-                    // replacing it with an unrelated list.
-                    if (!hit) return current;
-                    const index = bubbles.indexOf(hit);
-                    return { ...current, bubbles, index: index >= 0 ? index : current.index, localOnly: false };
-                });
+                setPopup((current) => resolveRefinedPopupState(current, initial, bubbles, 24));
             })
             .catch(() => {});
     }, []);

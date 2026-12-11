@@ -357,6 +357,11 @@ internal class EinkBookshelfApi(
                 }
                 if (status !in 200..299) {
                     val parsedErr = parseServerError(rawBody)
+                    if (treat401AsUnauthorized && status == 409 &&
+                        parsedErr.first.equals("USER_CONTEXT_MISMATCH", ignoreCase = true)
+                    ) {
+                        throw EinkUnauthorizedException()
+                    }
                     throw EinkHttpException(
                         statusCode = status,
                         errorCode = parsedErr.first,

@@ -34,6 +34,10 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.isEditable
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
@@ -134,6 +138,65 @@ class EinkBookshelfScreenshotGateTest {
     @Config(qualifiers = QUALIFIER_10_3_INCH)
     fun tofuCertDialog10Inch1404x1872ClearsDimBehindAndKeepsPureWhiteBackdrop() {
         verifyTofuDialogPurity(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH_SHORT_IME)
+    fun loginAndTofuDialogKeepActionButtonsReachableUnderShortViewportAndLargeFontAndImeNextMovesFocus() {
+        var loginSubmitted = false
+        var tofuTrusted = false
+        val showTofu = androidx.compose.runtime.mutableStateOf(false)
+        val longDn = (1..12).joinToString(", ") { idx -> "OU=VeryLongOrganizationalUnitSegment$idx" }
+        val longTofuError = TofuCertificateUntrustedException(
+            originUrl = "https://very-long-subdomain-manga-library.internal.example.com:25600",
+            sha256Hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            subjectDn = "CN=manga.example.com, $longDn",
+            issuerDn = "CN=Private Root Authority, $longDn",
+            notBeforeMs = 1735689600000L,
+            notAfterMs = 1798761600000L,
+            fingerprintChanged = true,
+        )
+
+        compose.setContent {
+            EinkMonoTheme(textScale = EinkTextScale.LARGE) {
+                EinkLoginScreen(
+                    originUrl = "https://very-long-subdomain-manga-library.internal.example.com:25600",
+                    reason = "登录会话已失效，请重新登录（重新登录后自动恢复原页面并继续同步进度）",
+                    busy = false,
+                    errorMessage = "测试错误提示：请确认账号与密码输入正确后再试。",
+                    pendingTofuError = if (showTofu.value) longTofuError else null,
+                    onLogin = { _, _ -> loginSubmitted = true },
+                    onSwitchServer = {},
+                    onTrustTofu = { tofuTrusted = true },
+                    onDismissTofu = { showTofu.value = false },
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        // ImeAction.Next on username field must move focus down to the password field (not swallowed by {}).
+        val editableFields = compose.onAllNodes(isEditable(), useUnmergedTree = true)
+        editableFields.assertCountEquals(2)
+        editableFields[0].performClick()
+        compose.waitForIdle()
+        editableFields[0].assertIsFocused()
+        editableFields[0].performImeAction()
+        compose.waitForIdle()
+        editableFields[1].assertIsFocused()
+
+        // Short 600x420 viewport + 1.30x font scale: login button must be reachable via scroll and clickable.
+        compose.onNodeWithText("登录").performScrollTo().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertTrue("Login button must remain reachable and clickable in short viewport", loginSubmitted)
+
+        // Open TOFU cert dialog with long DN at 1.30x font scale on 600x420 viewport:
+        // action bar buttons ("取消" & "信任此服务器证书") must stay pinned and unclipped at the bottom!
+        compose.runOnIdle { showTofu.value = true }
+        compose.waitForIdle()
+        compose.onNodeWithText("取消").assertFullyDisplayed()
+        compose.onNodeWithText("信任此服务器证书").assertFullyDisplayed().performClick()
+        compose.waitForIdle()
+        assertTrue("TOFU trust button must stay visible and clickable with long DN + 1.30x font", tofuTrusted)
     }
 
     // -------------------------------------------------------------------------
@@ -367,7 +430,6 @@ class EinkBookshelfScreenshotGateTest {
             }
         }
         compose.waitForIdle()
-        assertNoScrollableNodes()
         compose.onNodeWithText("MangaAlpha 墨水屏").assertFullyDisplayed()
         compose.onNodeWithText("配置远端书库服务器").assertFullyDisplayed()
         compose.onNodeWithText("连接检测").assertFullyDisplayed()
@@ -380,7 +442,6 @@ class EinkBookshelfScreenshotGateTest {
             loginState.value = showLogin
         }
         compose.waitForIdle()
-        assertNoScrollableNodes()
         compose.onNodeWithText("登录书库").assertFullyDisplayed()
         compose.onNodeWithText("换服务器").assertFullyDisplayed()
         compose.onNodeWithText("登录").assertFullyDisplayed()
@@ -1314,6 +1375,7 @@ class EinkBookshelfScreenshotGateTest {
         const val PURE_WHITE = 0xFFFFFFFF.toInt()
         const val TEXT_AA_EXPAND_PX = 2
         const val QUALIFIER_6_INCH = "zh-rCN-w600dp-h800dp-notnight-mdpi"
+        const val QUALIFIER_6_INCH_SHORT_IME = "zh-rCN-w600dp-h420dp-notnight-mdpi"
         // 702x936 dp at xhdpi (320dpi, closest standard density to 300PPI) = exact 1404x1872 px
         const val QUALIFIER_10_3_INCH = "zh-rCN-w702dp-h936dp-notnight-xhdpi"
 

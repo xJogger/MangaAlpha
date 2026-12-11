@@ -23,6 +23,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import javax.net.ssl.SSLHandshakeException
 
@@ -463,6 +464,62 @@ class EinkBookshelfApiTest {
         } catch (caught: TofuCertificateUntrustedException) {
             assertEquals(expectedTofu.sha256Hex, caught.sha256Hex)
             assertTrue(caught.fingerprintChanged)
+        }
+    }
+
+    @Test
+    fun conflict409UserContextMismatchThrowsUnauthorizedInApiAndEpubExporter() = runBlocking {
+        val mismatchClient = buildClient(ArrayList()) { request, _ ->
+            jsonResponse(
+                request,
+                409,
+                """{"error":"USER_CONTEXT_MISMATCH","message":"Active session user changed; please reload."}""",
+            )
+        }
+        val mismatchApi = EinkBookshelfApi(origin = origin, userIdProvider = { "u-stale" }, httpClient = mismatchClient)
+        try {
+            mismatchApi.libraries()
+            fail("Expected EinkUnauthorizedException on 409 USER_CONTEXT_MISMATCH")
+        } catch (_: EinkUnauthorizedException) {
+            // Expected
+        }
+
+        // Other 409 conflict codes must still surface as EinkHttpException(409)
+        val otherConflictClient = buildClient(ArrayList()) { request, _ ->
+            jsonResponse(request, 409, """{"code":"JOB_ALREADY_RUNNING","message":"conflict"}""")
+        }
+        val otherConflictApi = EinkBookshelfApi(origin = origin, httpClient = otherConflictClient)
+        try {
+            otherConflictApi.libraries()
+            fail("Expected EinkHttpException on non-mismatch 409")
+        } catch (err: EinkHttpException) {
+            assertEquals(409, err.statusCode)
+            assertEquals("JOB_ALREADY_RUNNING", err.errorCode)
+        }
+
+        // EinkEpubExporter.downloadEpub must also treat 409 USER_CONTEXT_MISMATCH as EinkUnauthorizedException
+        val book = EinkBookItem(
+            id = "b-epub-409",
+            seriesId = "s-1",
+            name = "novel.epub",
+            title = "轻小说",
+            mediaProfile = "EPUB",
+            epubLayout = "reflow",
+            fileDownloadUrl = "/api/v1/books/b-epub-409/file",
+        )
+        try {
+            EinkEpubExporter.downloadEpub(
+                context = RuntimeEnvironment.getApplication(),
+                origin = origin,
+                book = book,
+                deviceId = "dev-1",
+                userId = "u-stale",
+                onProgress = { _, _ -> },
+                httpClient = mismatchClient,
+            )
+            fail("Expected EinkUnauthorizedException on EPUB 409 USER_CONTEXT_MISMATCH")
+        } catch (_: EinkUnauthorizedException) {
+            // Expected
         }
     }
 

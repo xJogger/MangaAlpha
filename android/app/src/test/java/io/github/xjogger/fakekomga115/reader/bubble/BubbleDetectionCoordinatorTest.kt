@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
+import io.github.xjogger.fakekomga115.computeBubbleWorkingSampleSize
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -615,5 +616,35 @@ class BubbleDetectionCoordinatorTest {
         } finally {
             bmp.recycle()
         }
+    }
+
+    @Test
+    fun computeBubbleWorkingSampleSizePreservesTallStripShortSideAndCapsTotalPixels() {
+        // Tall webtoon strip 800x16000 (standard maxSide=960): short-side + 4M px cap -> sample=2 (400x8000 = 3.2M px).
+        val sample800x16k = computeBubbleWorkingSampleSize(800, 16_000, 960)
+        assertEquals(2, sample800x16k)
+        assertEquals(400, 800 / sample800x16k)
+        assertTrue((800L / sample800x16k) * (16_000L / sample800x16k) <= 4_194_304L)
+
+        // Tall webtoon strip 720x25000 (standard maxSide=960): sample=4 (180x6250 = 1.125M px), not crushed to 45px wide.
+        val sample720x25kStd = computeBubbleWorkingSampleSize(720, 25_000, 960)
+        assertEquals(4, sample720x25kStd)
+        assertEquals(180, 720 / sample720x25kStd)
+        assertTrue((720L / sample720x25kStd) * (25_000L / sample720x25kStd) <= 4_194_304L)
+
+        // Tall webtoon strip 720x25000 (Low-RAM maxSide=256): 512K px cap -> sample=8 (90x3125 = 281K px), not 11px wide.
+        val sample720x25kLowRam = computeBubbleWorkingSampleSize(720, 25_000, 256)
+        assertEquals(8, sample720x25kLowRam)
+        assertEquals(90, 720 / sample720x25kLowRam)
+        assertTrue((720L / sample720x25kLowRam) * (25_000L / sample720x25kLowRam) <= 524_288L)
+
+        // Regular single page 1600x2400 keeps exact original long-side downsampling behavior.
+        assertEquals(2, computeBubbleWorkingSampleSize(1600, 2400, 960))
+        assertEquals(8, computeBubbleWorkingSampleSize(1600, 2400, 256))
+
+        // Extreme tall strip 800x120000 is bounded by 4M px cap to prevent OOM.
+        val sampleExtreme = computeBubbleWorkingSampleSize(800, 120_000, 960)
+        assertEquals(8, sampleExtreme)
+        assertTrue((800L / sampleExtreme) * (120_000L / sampleExtreme) <= 4_194_304L)
     }
 }

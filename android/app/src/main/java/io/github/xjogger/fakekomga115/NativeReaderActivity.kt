@@ -174,6 +174,7 @@ import org.json.JSONObject
 import tachiyomi.decoder.ImageDecoder
 import java.io.IOException
 import kotlin.math.max
+import kotlin.math.min
 
 internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1875,11 +1876,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                         )
                     } ?: Rect(0, 0, decoder.width, decoder.height)
                     if (bounds.isEmpty) return@withContext null
-                    val limit = maxSide.coerceIn(256, 960)
-                    var sample = 1
-                    while (max(bounds.width(), bounds.height()) / (sample * 2) >= limit) {
-                        sample *= 2
-                    }
+                    val sample = computeBubbleWorkingSampleSize(bounds.width(), bounds.height(), maxSide)
                     val raw = decoder.decode(bounds, sample) ?: return@withContext null
                     val rot = ((pageHit.rotation % 360) + 360) % 360
                     if (rot == 0) {
@@ -2557,6 +2554,25 @@ internal fun serializeSavedProgress(entries: Collection<ProgressUpdate>): String
     val updates = JSONArray()
     entries.toList().takeLast(64).forEach { updates.put(it.toJson()) }
     return updates.toString()
+}
+
+internal fun computeBubbleWorkingSampleSize(width: Int, height: Int, maxSide: Int): Int {
+    if (width <= 0 || height <= 0) return 1
+    val limit = maxSide.coerceIn(256, 960)
+    val isTallStrip = height.toLong() > width.toLong() * 2L
+    val refSide = if (isTallStrip) min(width, height) else max(width, height)
+    val maxPixels = if (limit <= 256) 524_288L else 4_194_304L
+    var sample = 1
+    while (
+        sample < (1 shl 30) &&
+        (
+            refSide.toLong() / (sample.toLong() * 2L) >= limit.toLong() ||
+                (width / sample).toLong() * (height / sample).toLong() > maxPixels
+            )
+    ) {
+        sample *= 2
+    }
+    return sample
 }
 
 internal fun parseSavedProgress(raw: String): List<ProgressUpdate> {

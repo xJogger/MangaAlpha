@@ -41,6 +41,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -80,6 +81,8 @@ internal object EinkEpubExporter {
             .build()
     }
 
+    internal var downloadClientOverrideForTest: OkHttpClient? = null
+
     fun resolveBookDownloadUrl(origin: ServerOrigin, book: EinkBookItem): String {
         val raw = book.fileDownloadUrl.trim()
         if (raw.isNotEmpty()) {
@@ -109,7 +112,7 @@ internal object EinkEpubExporter {
         deviceId: String,
         userId: String,
         onProgress: (loaded: Long, total: Long) -> Unit,
-        httpClient: OkHttpClient = downloadClient,
+        httpClient: OkHttpClient = downloadClientOverrideForTest ?: downloadClient,
     ): EinkDownloadedEpub = withContext(Dispatchers.IO) {
         val url = resolveBookDownloadUrl(origin, book)
         if (!origin.contains(url)) {
@@ -153,6 +156,15 @@ internal object EinkEpubExporter {
                 val status = response.code
                 if (status == 401) {
                     throw EinkUnauthorizedException()
+                }
+                if (status == 409) {
+                    val rawErr = response.body?.let { body ->
+                        runCatching { ServerHttp.readText(body.byteStream(), 16 * 1024) }.getOrDefault("")
+                    }.orEmpty()
+                    if (isUserContextMismatch(rawErr)) {
+                        throw EinkUnauthorizedException()
+                    }
+                    throw EinkHttpException(status, serverMessage = "下载 EPUB 失败（HTTP $status）")
                 }
                 if (status !in 200..299) {
                     throw EinkHttpException(status, serverMessage = "下载 EPUB 失败（HTTP $status）")
@@ -219,6 +231,18 @@ internal object EinkEpubExporter {
             throw error
         } finally {
             cancelHandle?.dispose()
+        }
+    }
+
+    private fun isUserContextMismatch(rawBody: String): Boolean {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val obj = JSONObject(trimmed)
+            val code = obj.optString("code", "").ifBlank { obj.optString("error", "") }
+            code.equals("USER_CONTEXT_MISMATCH", ignoreCase = true)
+        } catch (_: Exception) {
+            trimmed.contains("USER_CONTEXT_MISMATCH", ignoreCase = true)
         }
     }
 
