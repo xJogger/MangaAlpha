@@ -147,6 +147,7 @@ type benchServer struct {
 	server        *httpserver.Server
 	store         *database.Store
 	cache         *pagecache.Manager
+	thumbs        *thumbnail.Service
 	admin, reader *http.Client
 }
 
@@ -182,7 +183,7 @@ func openBenchServer(ctx context.Context, dir string, m Manifest) (*benchServer,
 		archives.Close()
 		store.Close()
 	}
-	b := &benchServer{testServer: server, server: s, store: store, cache: cache}
+	b := &benchServer{testServer: server, server: s, store: store, cache: cache, thumbs: thumbs}
 	b.admin, err = b.login(ctx, m.Credentials.Admin)
 	if err == nil {
 		b.reader, err = b.login(ctx, m.Credentials.Reader)

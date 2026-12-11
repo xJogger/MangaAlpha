@@ -240,7 +240,10 @@ func applyMigrations(db *sql.DB) error {
 	if err := ensureExternalIngestLogsTable(db); err != nil {
 		return err
 	}
-	return ensureV42ClearStaleChainReminders(db)
+	if err := ensureV42ClearStaleChainReminders(db); err != nil {
+		return err
+	}
+	return ensureStatsRollupTables(db)
 }
 
 const readingDirectionMigrationKey = "migration_v362_reading_direction_default_done"

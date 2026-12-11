@@ -734,7 +734,7 @@ CREATE TABLE IF NOT EXISTS library_metadata_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_prio ON library_metadata_sources(library_id, priority);
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_source ON library_metadata_sources(source_id);
-` + metadataUnionSchema + externalIngestLogsSchema
+` + metadataUnionSchema + externalIngestLogsSchema + statsRollupSchema
 
 const effectiveBookNumberIndexes = `
 CREATE INDEX IF NOT EXISTS idx_books_series_eff_number ON books(series_id, effective_number_sort, name COLLATE NOCASE, id);

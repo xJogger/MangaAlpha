@@ -998,16 +998,57 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 		writeError(w, 499, "REQUEST_CANCELED", "request canceled")
 		return
 	}
+	method, urlPath, routePath := "", "", ""
+	if r != nil {
+		method, urlPath = r.Method, redactRequestLogPath(r)
+		routePath = urlPath
+		if rctx := chi.RouteContext(r.Context()); rctx != nil {
+			if pat := strings.TrimSpace(rctx.RoutePattern()); pat != "" {
+				routePath = pat
+			}
+		}
+	}
 	if errors.Is(err, context.DeadlineExceeded) || (r != nil && errors.Is(r.Context().Err(), context.DeadlineExceeded)) {
+		if s.logger != nil {
+			s.logger.Warn("database query timeout", "method", method, "path", urlPath, "error", err)
+		}
+		if rec := s.diagnosticsRecorder(); rec != nil {
+			rec.Record(diagnostics.Event{
+				Level:     diagnostics.LevelWarn,
+				Component: "http",
+				Stage:     "db_query",
+				Action:    "timeout",
+				Code:      "REQUEST_TIMEOUT",
+				Status:    http.StatusGatewayTimeout,
+				Detail:    "database query exceeded deadline",
+				Meta: map[string]any{
+					"method": method,
+					"route":  routePath,
+				},
+			})
+		}
 		writeError(w, http.StatusGatewayTimeout, "REQUEST_TIMEOUT", "request timed out")
 		return
 	}
+	sqliteCode := database.SQLiteErrorCode(err)
 	if s.logger != nil {
-		method, urlPath := "", ""
-		if r != nil {
-			method, urlPath = r.Method, redactRequestLogPath(r)
-		}
-		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", database.SQLiteErrorCode(err))
+		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", sqliteCode)
+	}
+	if rec := s.diagnosticsRecorder(); rec != nil {
+		rec.Record(diagnostics.Event{
+			Level:     diagnostics.LevelError,
+			Component: "http",
+			Stage:     "db_query",
+			Action:    "error",
+			Code:      "DATABASE_ERROR",
+			Status:    http.StatusInternalServerError,
+			Detail:    "internal database error",
+			Meta: map[string]any{
+				"method":     method,
+				"route":      routePath,
+				"sqliteCode": sqliteCode,
+			},
+		})
 	}
 	if message == "" {
 		message = "Internal database error."

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -513,5 +514,68 @@ func TestGetFreshNonBlockingUnderSQLiteLockAndThrottledFlush(t *testing.T) {
 	mgr2.touchMu.Unlock()
 	if pendingAfterThrottle != 0 {
 		t.Fatalf("expected throttled second GetFresh to skip pending queue, got %d pending", pendingAfterThrottle)
+	}
+}
+
+func TestCacheStatsRollupEnforceLimitAndClearZeroing(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "cache-rollup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	mgr, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Seed range, page, and pdf_page entries and verify Stats uses cache_stats_rollup accurately.
+	if err := mgr.Put(ctx, TypeRange, "r:1", bytes.Repeat([]byte("a"), 100), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Put(ctx, TypePage, "p:1", bytes.Repeat([]byte("b"), 200), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Put(ctx, TypePDFPage, "p:2", bytes.Repeat([]byte("c"), 300), 1000); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := mgr.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 2 || stats[0].Type != TypeRange || stats[0].Files != 1 || stats[0].Bytes != 100 ||
+		stats[1].Type != TypePage || stats[1].Files != 2 || stats[1].Bytes != 500 {
+		t.Fatalf("Stats = %+v, want range(1,100) and page(2,500)", stats)
+	}
+
+	// EnforceLimit reads total bytes from cache_stats_rollup and evicts oldest entries down to limit.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE cache_entries SET last_access_at='2000-01-01T00:00:00Z' WHERE cache_key='p:1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnforceLimit(ctx, TypePage, 350); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = mgr.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats[1].Files != 1 || stats[1].Bytes != 300 {
+		t.Fatalf("page Stats after EnforceLimit(350) = %+v, want 1 file / 300 bytes", stats[1])
+	}
+
+	// Double-insurance Clear zeroing even if cache_stats_rollup had drifted.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE cache_stats_rollup SET file_count=99, total_bytes=99999 WHERE cache_type=?`, TypeRange); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Clear(ctx, TypeRange); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = mgr.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats[0].Files != 0 || stats[0].Bytes != 0 || stats[1].Files != 1 || stats[1].Bytes != 300 {
+		t.Fatalf("Stats after Clear(range) = %+v, want range(0,0) page(1,300)", stats)
 	}
 }

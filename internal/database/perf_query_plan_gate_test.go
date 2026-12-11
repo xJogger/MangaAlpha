@@ -501,8 +501,11 @@ func TestPerfZipIndexesOverflowNoScan(t *testing.T) {
 	// series lookup that touched zip_indexes table pages would read >= 48 overflow pages.
 	payload := `["` + strings.Repeat("x", 24<<10) + `"]`
 	r1aExec(t, fixture, `
-INSERT OR REPLACE INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
-SELECT id,'v1',8,?,100,'2000','2000' FROM books WHERE series_id='series-001'`, payload)
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+SELECT id,'v1',8,?,100,'2000','2000' FROM books WHERE series_id='series-001'
+ON CONFLICT(book_id) DO UPDATE SET
+ version=excluded.version,page_count=excluded.page_count,index_json=excluded.index_json,
+ index_duration_ns=excluded.index_duration_ns,updated_at=excluded.updated_at`, payload)
 	var pageSize, overflow int
 	if err := fixture.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
 		t.Fatal(err)
@@ -683,7 +686,7 @@ func perfPlanChecks(name string) []perfPlanCheck {
 	switch name {
 	case "admin-overview":
 		return []perfPlanCheck{
-			{"count(*) FROM zip_indexes", []string{"SCAN zip_indexes USING COVERING INDEX", "SCAN series_thumbnails USING COVERING INDEX"}},
+			{"FROM global_stats_rollup", []string{"SEARCH global_stats_rollup USING INTEGER PRIMARY KEY (rowid=?)"}},
 			{"sum(size),0) FROM books WHERE library_id", []string{"SEARCH books USING COVERING INDEX idx_books_library_size (library_id=?)"}},
 			{"coalesce(sum(b.size),0) FROM books b WHERE b.series_id IN", []string{"SEARCH b USING COVERING INDEX idx_books_series_size (series_id=?)"}},
 			{"WHERE sm.is_nsfw=1", []string{"SEARCH sm USING COVERING INDEX idx_series_metadata_nsfw_series (is_nsfw=?)"}},
@@ -860,11 +863,6 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 				continue
 			}
 			switch {
-			case name == "admin-overview" && strings.Contains(query, "SELECT count(*) FROM zip_indexes") &&
-				(alias == "zip_indexes" || alias == "series_thumbnails") && strings.Contains(step, " USING COVERING INDEX "):
-				// The overview counts keys without reading row payloads.
-			case name == "admin-overview" && alias == "book_download_stats" && strings.Contains(query, "sum(samples)"):
-				// The cold overview sums the dedicated narrow download-stats table.
 			case name == "libraries-counts" && (alias == "series" || alias == "books") &&
 				strings.Contains(query, "GROUP BY library_id") && strings.Contains(step, " USING COVERING INDEX "):
 				// A cold catalog revision computes each library rollup in index order.
@@ -1080,5 +1078,192 @@ WHERE sm.publisher<>'' AND s.library_id IN ('left','right') AND sm.is_nsfw=0
 ORDER BY sm.publisher COLLATE NOCASE ASC`)
 	if !strings.Contains(plan, "USING COVERING INDEX idx_series_metadata_pub_nsfw_series") {
 		t.Fatalf("Publishers query did not use covering index idx_series_metadata_pub_nsfw_series:\n%s", plan)
+	}
+}
+
+func TestPerfRollupScalingRatioGate(t *testing.T) {
+	ctx := t.Context()
+	// 160-byte pad + 10-byte prefix ("bk-000001-") = 170-byte realistic Base64-like book IDs.
+	longPad := strings.Repeat("AbCdEf0123456789_-", 8) + "AbCdEf0123456789"
+	payload := `["` + strings.Repeat("x", 24<<10) + `"]`
+
+	seedScaledDB := func(t *testing.T, rows int) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("rollup-scale-%d.db", rows))
+		store, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(%d): %v", rows, err)
+		}
+		store.ftsStopCancel()
+		store.ftsWG.Wait()
+		if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib 1", RootCID: "lib1", Enabled: true}); err != nil {
+			store.Close()
+			t.Fatalf("UpsertLibrary: %v", err)
+		}
+		err = store.WithTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
+SELECT printf('s-%06d-%s',i,?), 'lib1', printf('cid-%06d',i), printf('Series %06d',i), printf('Series %06d',i),
+       1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'scan'
+FROM n`, rows, longPad[:64]); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+SELECT printf('bk-%06d-%s',i,?), printf('s-%06d-%s',i,?), 'lib1', printf('Series %06d/Vol 01.cbz',i), printf('cid-%06d',i),
+       'Vol 01.cbz', 4096, '', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'scan'
+FROM n`, rows, longPad, longPad[:64]); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+SELECT id, 'v1', 24, ?, 1500000, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+FROM books`, payload); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
+SELECT series_id, id, 'v1', printf('thumb-%06d.jpg', rowid), 'image/jpeg', 300, 420, 8192, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+FROM books`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_download_stats(book_id,series_id,bytes,duration_ns,samples,updated_at)
+SELECT id, series_id, 65536, 5000000, 2, '2026-01-01T00:00:00Z'
+FROM books`); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
+SELECT id || ':p1',
+       CASE rowid % 3 WHEN 0 THEN 'range' WHEN 1 THEN 'page' ELSE 'pdf_page' END,
+       printf('cache/%06d.bin', rowid),
+       16384, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+FROM books`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`)
+			return err
+		})
+		if err != nil {
+			store.Close()
+			t.Fatalf("seed(%d): %v", rows, err)
+		}
+		// Verify long book IDs (>= 165 bytes) and overflow pages exist.
+		var idLen, overflowPages int
+		if err := store.db.QueryRow(`SELECT min(length(id)) FROM books`).Scan(&idLen); err != nil || idLen < 165 {
+			store.Close()
+			t.Fatalf("min(length(books.id)) = %d (err=%v), want >= 165", idLen, err)
+		}
+		if err := store.db.QueryRow(`SELECT count(*) FROM dbstat WHERE name='zip_indexes' AND pagetype='overflow'`).Scan(&overflowPages); err != nil || overflowPages < rows*5 {
+			store.Close()
+			t.Fatalf("zip_indexes overflow pages = %d (err=%v), want >= %d", overflowPages, err, rows*5)
+		}
+		var busy, logFrames, checkpointed int
+		if err := store.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil || busy != 0 {
+			store.Close()
+			t.Fatalf("wal_checkpoint(TRUNCATE): busy=%d err=%v", busy, err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", rows, err)
+		}
+		return path
+	}
+
+	measureCold := func(t *testing.T, path string, run func(context.Context, *Store) error) int32 {
+		t.Helper()
+		db, err := sql.Open("sqlite", SQLiteFileURI(path, "mode=ro&cache=private"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		var schemaCount int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&schemaCount); err != nil {
+			t.Fatal(err)
+		}
+		before := perfSQLiteCacheMisses(t, db)
+		if err := run(ctx, &Store{db: db}); err != nil {
+			t.Fatal(err)
+		}
+		return perfSQLiteCacheMisses(t, db) - before
+	}
+
+	pathS1 := seedScaledDB(t, 200)
+	pathS2 := seedScaledDB(t, 2000)
+
+	cases := []struct {
+		name string
+		run  func(int) func(context.Context, *Store) error
+	}{
+		{
+			name: "GlobalPerformance",
+			run: func(want int) func(context.Context, *Store) error {
+				return func(ctx context.Context, s *Store) error {
+					st, err := s.GlobalPerformance(ctx)
+					if err != nil {
+						return err
+					}
+					if st.IndexCount != int64(want) || st.CoverCount != int64(want) ||
+						st.DownloadSamples != int64(want*2) || st.DownloadBytes != int64(want)*65536 {
+						return fmt.Errorf("unexpected GlobalPerformance(%d): %+v", want, st)
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "AdminCacheDBRollup",
+			run: func(want int) func(context.Context, *Store) error {
+				return func(ctx context.Context, s *Store) error {
+					r, err := s.AdminCacheDBRollup(ctx)
+					if err != nil {
+						return err
+					}
+					if r.ArchiveIndexes != int64(want) || r.ThumbFiles != int64(want) ||
+						r.ThumbBytes != int64(want)*8192 || r.RangeFiles+r.PageFiles != int64(want) ||
+						r.RangeBytes+r.PageBytes != int64(want)*16384 {
+						return fmt.Errorf("unexpected AdminCacheDBRollup(%d): %+v", want, r)
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "CacheEnforceLimitRollup",
+			run: func(want int) func(context.Context, *Store) error {
+				return func(ctx context.Context, s *Store) error {
+					var total int64
+					if err := s.db.QueryRowContext(ctx,
+						`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf_page')`).Scan(&total); err != nil {
+						return err
+					}
+					if total <= 0 {
+						return fmt.Errorf("unexpected page cache rollup bytes=%d", total)
+					}
+					return nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			missesS1 := measureCold(t, pathS1, tc.run(200))
+			missesS2 := measureCold(t, pathS2, tc.run(2000))
+			t.Logf("%s cold SQLITE_DBSTATUS_CACHE_MISS: S1(200)=%d S2(2000)=%d delta=%d", tc.name, missesS1, missesS2, missesS2-missesS1)
+			if missesS2 > 8 {
+				t.Fatalf("%s S2(2000) cold misses = %d, want <= 8", tc.name, missesS2)
+			}
+			if missesS2-missesS1 > 1 {
+				t.Fatalf("%s cold misses grew with scale: S1(200)=%d -> S2(2000)=%d (delta %d > 1)", tc.name, missesS1, missesS2, missesS2-missesS1)
+			}
+		})
 	}
 }

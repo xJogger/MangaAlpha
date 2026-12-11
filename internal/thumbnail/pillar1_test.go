@@ -802,3 +802,122 @@ func TestMigrateLegacyBangumiCoversConcurrentReadAndAtomicity(t *testing.T) {
 		}
 	}
 }
+
+func TestBangumiStatsMemoryIndexZeroDiskIncrementalAndClear(t *testing.T) {
+	store, _, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	root := filepath.Join(dataDir, "thumbnails", "series")
+	svc, err := NewWithDataDir(store, root, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	ctx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
+	})
+
+	// Seed 3 Bangumi covers on disk before the initial lazy BangumiStats load.
+	var wantBytes int64
+	for i := 1; i <= 3; i++ {
+		raw := bytes.Repeat([]byte{byte('a' + i)}, 100*i)
+		wantBytes += int64(len(raw))
+		if err := os.WriteFile(filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", i)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Non-.jpg sidecars must be ignored.
+	if err := os.WriteFile(filepath.Join(svc.bgmDir, "bgm_1.jpg.public"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st1, err := svc.BangumiStats(ctx)
+	if err != nil {
+		t.Fatalf("first BangumiStats: %v", err)
+	}
+	if st1.Files != 3 || st1.Bytes != wantBytes {
+		t.Fatalf("first BangumiStats = %+v, want files=3 bytes=%d", st1, wantBytes)
+	}
+
+	// Prove the second BangumiStats call performs zero disk ReadDir/Stat by temporarily moving bgmDir away.
+	hiddenDir := svc.bgmDir + ".moved"
+	if err := os.Rename(svc.bgmDir, hiddenDir); err != nil {
+		t.Fatalf("rename bgmDir: %v", err)
+	}
+	st2, err := svc.BangumiStats(ctx)
+	restoreErr := os.Rename(hiddenDir, svc.bgmDir)
+	if restoreErr != nil {
+		t.Fatalf("restore bgmDir: %v", restoreErr)
+	}
+	if err != nil {
+		t.Fatalf("second BangumiStats unexpectedly failed: %v", err)
+	}
+	if st2 != st1 {
+		t.Fatalf("second BangumiStats = %+v, want cached %+v", st2, st1)
+	}
+
+	// Incremental maintenance via fetchBangumiCover (GetOrFetchBangumiCover).
+	pngBytes := testPNG(t, 40, 60)
+	svc.SetBangumiCoverFetcher(func(_ context.Context, _ string, _ int64) ([]byte, error) {
+		return pngBytes, nil
+	})
+	fetched, err := svc.GetOrFetchBangumiCover(ctx, 9001, "")
+	if err != nil || len(fetched.Bytes) == 0 {
+		t.Fatalf("GetOrFetchBangumiCover: len=%d err=%v", len(fetched.Bytes), err)
+	}
+	st3, err := svc.BangumiStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Files != 4 || st3.Bytes != wantBytes+int64(len(fetched.Bytes)) {
+		t.Fatalf("BangumiStats after fetch = %+v, want files=4 bytes=%d", st3, wantBytes+int64(len(fetched.Bytes)))
+	}
+
+	// ClearBangumiCovers resets the in-memory index directly to (0, 0).
+	if err := svc.ClearBangumiCovers(ctx); err != nil {
+		t.Fatalf("ClearBangumiCovers: %v", err)
+	}
+	st4, err := svc.BangumiStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st4.Files != 0 || st4.Bytes != 0 {
+		t.Fatalf("BangumiStats after Clear = %+v, want (0, 0)", st4)
+	}
+}
+
+func TestThumbnailStatsRollupAndClearZeroing(t *testing.T) {
+	store, first, _ := thumbnailTestStore(t)
+	svc, err := New(store, filepath.Join(t.TempDir(), "thumbs"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	ctx := t.Context()
+	if err := svc.Generate(ctx, first, testPNG(t, 40, 60)); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	st, err := svc.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Files != 1 || st.Bytes <= 0 {
+		t.Fatalf("Stats after Generate = %+v, want files=1 bytes>0", st)
+	}
+
+	// Verify Clear performs double-insurance zeroing even if global_stats_rollup drifted.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE global_stats_rollup SET thumb_count=77, thumb_bytes=77777 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Clear(ctx); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	st, err = svc.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Files != 0 || st.Bytes != 0 {
+		t.Fatalf("Stats after Clear = %+v, want (0, 0)", st)
+	}
+}

@@ -2564,86 +2564,103 @@
       state.seriesBooksViewOverride = { seriesId: '', mode: '' };
     }
 
-    if (p === '/' || p === '') {
-      if (state.auth.einkDevice && new URLSearchParams(location.search).get('standard') !== '1') {
-        let standard = false;
-        try { standard = sessionStorage.getItem('fk115_standard:' + state.auth.userId) === '1'; } catch (_) {}
-        if (!standard) {
-          location.replace('/eink');
-          return;
+    try {
+      if (p === '/' || p === '') {
+        if (state.auth.einkDevice && new URLSearchParams(location.search).get('standard') !== '1') {
+          let standard = false;
+          try { standard = sessionStorage.getItem('fk115_standard:' + state.auth.userId) === '1'; } catch (_) {}
+          if (!standard) {
+            location.replace('/eink');
+            return;
+          }
+        }
+        await renderHome();
+        return;
+      }
+      if (p === '/libraries') {
+        await renderLibraries('', { scrollTop, shelfAnchor });
+        return;
+      }
+      if (p.startsWith('/libraries/')) {
+        const libID = decodeURIComponent(p.slice('/libraries/'.length));
+        await renderLibraries(libID, { scrollTop, shelfAnchor });
+        return;
+      }
+      if (p === '/collections') {
+        await renderCollections();
+        return;
+      }
+      if (p.startsWith('/collections/')) {
+        const cid = decodeURIComponent(p.slice('/collections/'.length));
+        await renderCollectionDetail(cid);
+        return;
+      }
+      if (p === '/readlists') {
+        await renderReadLists();
+        return;
+      }
+      if (p.startsWith('/readlists/')) {
+        const rid = decodeURIComponent(p.slice('/readlists/'.length));
+        await renderReadListDetail(rid);
+        return;
+      }
+      if (p === '/history') {
+        await renderHistory();
+        return;
+      }
+      if (p.startsWith('/series/')) {
+        const sid = decodeURIComponent(p.slice('/series/'.length));
+        await renderSeriesDetail(sid);
+        if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+      if (p.startsWith('/book/')) {
+        const bid = decodeURIComponent(p.slice('/book/'.length));
+        await renderBookDetail(bid);
+        if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+      if (p.startsWith('/books/')) {
+        const bid = decodeURIComponent(p.slice('/books/'.length));
+        await renderBookDetail(bid);
+        if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+      if (p.startsWith('/agent-auth/')) {
+        const rid = decodeURIComponent(p.slice('/agent-auth/'.length));
+        await renderAgentAuthPage(rid);
+        return;
+      }
+      if (p === '/kobo-send') {
+        await renderKoboSend();
+        return;
+      }
+      if (p === '/account' || p === '/account/') {
+        await renderAccountPage();
+        return;
+      }
+      if (p === '/admin' || p === '/admin/') {
+        await renderAdmin();
+        return;
+      }
+
+      renderShell('', `<div class="empty-box">页面不存在（404） · <a href="/" data-nav style="color:var(--accent)">返回书架首页</a></div>`);
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.recovered)) return;
+      if (seq !== routeSeq) return;
+      const msg = (err && err.message) ? String(err.message) : '页面加载失败，请稍后重试。';
+      if (typeof toast === 'function') toast(msg, 'error');
+      const appEl = typeof document !== 'undefined' ? document.getElementById('app') : null;
+      if (appEl && typeof renderShell === 'function') {
+        renderShell('', `<div class="card"><h3>页面加载失败</h3><p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${esc(msg)}</p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary" id="route-retry-btn">重新加载</button></div></div>`);
+        const retryBtn = document.getElementById('route-retry-btn');
+        if (retryBtn) {
+          retryBtn.onclick = () => {
+            void route({ reuseAuth: false, scrollTop, shelfAnchor, authTimeoutMs });
+          };
         }
       }
-      await renderHome();
-      return;
     }
-    if (p === '/libraries') {
-      await renderLibraries('', { scrollTop, shelfAnchor });
-      return;
-    }
-    if (p.startsWith('/libraries/')) {
-      const libID = decodeURIComponent(p.slice('/libraries/'.length));
-      await renderLibraries(libID, { scrollTop, shelfAnchor });
-      return;
-    }
-    if (p === '/collections') {
-      await renderCollections();
-      return;
-    }
-    if (p.startsWith('/collections/')) {
-      const cid = decodeURIComponent(p.slice('/collections/'.length));
-      await renderCollectionDetail(cid);
-      return;
-    }
-    if (p === '/readlists') {
-      await renderReadLists();
-      return;
-    }
-    if (p.startsWith('/readlists/')) {
-      const rid = decodeURIComponent(p.slice('/readlists/'.length));
-      await renderReadListDetail(rid);
-      return;
-    }
-    if (p === '/history') {
-      await renderHistory();
-      return;
-    }
-    if (p.startsWith('/series/')) {
-      const sid = decodeURIComponent(p.slice('/series/'.length));
-      await renderSeriesDetail(sid);
-      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
-      return;
-    }
-    if (p.startsWith('/book/')) {
-      const bid = decodeURIComponent(p.slice('/book/'.length));
-      await renderBookDetail(bid);
-      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
-      return;
-    }
-    if (p.startsWith('/books/')) {
-      const bid = decodeURIComponent(p.slice('/books/'.length));
-      await renderBookDetail(bid);
-      if (scrollTop && seq === routeSeq) window.scrollTo({ top: 0, behavior: 'auto' });
-      return;
-    }
-    if (p.startsWith('/agent-auth/')) {
-      const rid = decodeURIComponent(p.slice('/agent-auth/'.length));
-      await renderAgentAuthPage(rid);
-      return;
-    }
-    if (p === '/kobo-send') {
-      await renderKoboSend();
-      return;
-    }
-    if (p === '/account' || p === '/account/') {
-      await renderAccountPage();
-      return;
-    }
-    if (p === '/admin' || p === '/admin/') {
-      await renderAdmin();
-      return;
-    }
-
-    renderShell('', `<div class="empty-box">页面不存在（404） · <a href="/" data-nav style="color:var(--accent)">返回书架首页</a></div>`);
   }
 
   route();

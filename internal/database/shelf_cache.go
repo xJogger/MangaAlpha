@@ -26,9 +26,17 @@ type shelfCacheEntry struct {
 
 const (
 	shelfCacheMaxItems   = 256
+	maxPinnedItems       = 64
 	groupedShelfMaxBytes = 32 << 20
 	groupedShelfMaxItems = 32
 )
+
+func isPinnedShelfCacheKey(key string) bool {
+	return key == "library-counts" ||
+		strings.HasPrefix(key, "counts|") ||
+		strings.HasPrefix(key, "scrape-summary|") ||
+		strings.HasPrefix(key, "nsfw-series-count|")
+}
 
 type groupedShelfEntry struct {
 	key      string
@@ -105,12 +113,14 @@ type shelfFlight struct {
 }
 
 type shelfCache struct {
-	mu      sync.Mutex
-	items   map[string]shelfCacheEntry
-	itemSeq map[string]uint64
-	seq     uint64
-	grouped groupedShelfCache
-	flights map[string]*shelfFlight
+	mu        sync.Mutex
+	items     map[string]shelfCacheEntry
+	itemSeq   map[string]uint64
+	pinned    map[string]shelfCacheEntry
+	pinnedSeq map[string]uint64
+	seq       uint64
+	grouped   groupedShelfCache
+	flights   map[string]*shelfFlight
 }
 
 func ensureShelfRevisionTable(db *sql.DB) error {
@@ -287,7 +297,27 @@ func shelfCachedByKey[T any](ctx context.Context, s *Store, key string, progress
 }
 
 // The caller holds the shelf cache lock.
+func (c *shelfCache) clear() {
+	clear(c.items)
+	clear(c.itemSeq)
+	clear(c.pinned)
+	clear(c.pinnedSeq)
+	c.grouped = groupedShelfCache{}
+}
+
+// The caller holds the shelf cache lock.
 func (c *shelfCache) getItem(key string, rev shelfRevision) (any, bool) {
+	if isPinnedShelfCacheKey(key) {
+		if hit, ok := c.pinned[key]; ok && hit.revision == rev {
+			if c.pinnedSeq == nil {
+				c.pinnedSeq = make(map[string]uint64)
+			}
+			c.seq++
+			c.pinnedSeq[key] = c.seq
+			return hit.value, true
+		}
+		return nil, false
+	}
 	if hit, ok := c.items[key]; ok && hit.revision == rev {
 		if c.itemSeq == nil {
 			c.itemSeq = make(map[string]uint64)
@@ -301,6 +331,39 @@ func (c *shelfCache) getItem(key string, rev shelfRevision) (any, bool) {
 
 // The caller holds the shelf cache lock.
 func (c *shelfCache) putItem(key string, rev shelfRevision, value any) {
+	if isPinnedShelfCacheKey(key) {
+		if c.pinned == nil {
+			c.pinned = make(map[string]shelfCacheEntry)
+		}
+		if c.pinnedSeq == nil {
+			c.pinnedSeq = make(map[string]uint64)
+		}
+		for k, entry := range c.pinned {
+			if entry.revision.catalog != rev.catalog {
+				delete(c.pinned, k)
+				delete(c.pinnedSeq, k)
+			}
+		}
+		if _, exists := c.pinned[key]; !exists && len(c.pinned) >= maxPinnedItems {
+			var oldestKey string
+			var oldestSeq uint64
+			first := true
+			for k := range c.pinned {
+				seq := c.pinnedSeq[k]
+				if first || seq < oldestSeq || (seq == oldestSeq && k < oldestKey) {
+					oldestKey, oldestSeq, first = k, seq, false
+				}
+			}
+			if !first {
+				delete(c.pinned, oldestKey)
+				delete(c.pinnedSeq, oldestKey)
+			}
+		}
+		c.seq++
+		c.pinned[key] = shelfCacheEntry{rev, value}
+		c.pinnedSeq[key] = c.seq
+		return
+	}
 	if c.items == nil {
 		c.items = make(map[string]shelfCacheEntry)
 	}

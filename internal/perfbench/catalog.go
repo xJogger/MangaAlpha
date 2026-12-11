@@ -135,12 +135,20 @@ func boolNumber(b bool) int {
 	return 0
 }
 
+// perfBookIDPad pads synthetic book IDs to ~170 bytes, matching realistic URL-safe
+// Base64 path IDs so SQLite B-tree leaf fanout mirrors production large libraries.
+const perfBookIDPad = "L3N5bnRoZXRpYy9tYW5nYS9hcmNoaXZlL2NvbGxlY3Rpb24vZGlnaXRhbC1tYXN0ZXIvaGlnaC1yZXNvbHV0aW9uL3ZvbHVtZS1wYXRoLWV4YW1wbGUvc2VyaWVzLWZvbGRlci92b2x1bWU"
+
 func catalogSeriesID(ordinal int, library string) string {
 	return fmt.Sprintf("perf-s%05d-%s", ordinal, library)
 }
 
+func catalogBookIDForSeries(seriesID string, volume int) string {
+	return fmt.Sprintf("%s-%s-%04d", seriesID, perfBookIDPad, volume)
+}
+
 func catalogBookID(ordinal int, library string, volume int) string {
-	return fmt.Sprintf("%s-%04d", catalogSeriesID(ordinal, library), volume)
+	return catalogBookIDForSeries(catalogSeriesID(ordinal, library), volume)
 }
 
 func buildBase(ctx context.Context, dir string, options Options, spec scaleSpec) (m Manifest, err error) {
@@ -343,7 +351,7 @@ func seedCovers(ctx context.Context, store *database.Store, dir string, m Manife
 	if err != nil {
 		return err
 	}
-	ids := []string{m.Slots.FirstBookID, catalogBookID(2, mainLibrary, 1), m.Slots.MedianSeriesID + "-0001",
+	ids := []string{m.Slots.FirstBookID, catalogBookID(2, mainLibrary, 1), catalogBookIDForSeries(m.Slots.MedianSeriesID, 1),
 		catalogBookID(4, mainLibrary, 1), m.Slots.UnionBookID, m.Slots.SyntheticCBZBookID,
 		m.Slots.SyntheticPDFBookID, m.Slots.SyntheticEncBookID}
 	for i, id := range ids {

@@ -931,3 +931,75 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
   const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.match(invariantsDoc, /^###\s+6\.12\s+/m, 'docs/INVARIANTS.md must define §6.12 section heading');
 });
+
+test('invariant: §2.7/§6.1 renderAdmin wraps tab switch in try/catch with #admin-tab-retry-btn, route() has top-level catch, and INVARIANTS.md documents §2.7', () => {
+  const adminMod = fs.readFileSync(
+    path.join(UI_SRC_DIR, '30-admin-libraries-sources.js'),
+    'utf8'
+  );
+  const sigMatch = /async\s+function\s+renderAdmin\s*\(\s*\)\s*\{/.exec(adminMod);
+  assert.ok(sigMatch, '30-admin-libraries-sources.js must define async function renderAdmin()');
+  const braceIdx = sigMatch.index + sigMatch[0].lastIndexOf('{');
+  const renderAdminBody = extractBalancedBlockFrom(adminMod, braceIdx);
+  assert.ok(renderAdminBody, 'renderAdmin body must have balanced braces');
+
+  const switchIdx = renderAdminBody.indexOf('switch (tab)');
+  assert.ok(switchIdx >= 0, 'renderAdmin must contain switch (tab)');
+  const tryIdx = renderAdminBody.lastIndexOf('try {', switchIdx);
+  const catchIdx = renderAdminBody.indexOf('} catch (', switchIdx);
+  assert.ok(
+    tryIdx >= 0 && switchIdx > tryIdx && catchIdx > switchIdx,
+    'renderAdmin must wrap switch (tab) inside try { ... } catch (...) { ... }'
+  );
+  const catchBlock = renderAdminBody.slice(catchIdx);
+  assert.match(
+    catchBlock,
+    /AbortError/,
+    'renderAdmin catch block must silently return on AbortError'
+  );
+  assert.match(
+    catchBlock,
+    /curSeq\s*!==\s*renderSeq/,
+    'renderAdmin catch block must guard against stale routeSeq (curSeq !== renderSeq)'
+  );
+  assert.match(
+    catchBlock,
+    /!body\.isConnected/,
+    'renderAdmin catch block must guard against detached body (!body.isConnected)'
+  );
+  assert.match(
+    catchBlock,
+    /state\.adminTab\s*!==\s*tab/,
+    'renderAdmin catch block must guard against tab switches (state.adminTab !== tab)'
+  );
+  assert.match(
+    catchBlock,
+    /id="admin-tab-retry-btn"/,
+    'renderAdmin catch block must render retry button #admin-tab-retry-btn'
+  );
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/.test(catchBlock),
+    false,
+    'renderAdmin catch fallback HTML must only use dual-theme CSS variables (no hardcoded #hex/rgb/rgba)'
+  );
+
+  const initMod = fs.readFileSync(
+    path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'),
+    'utf8'
+  );
+  const routeSig = /async\s+function\s+route\s*\([^)]*\)\s*\{/.exec(initMod);
+  assert.ok(routeSig, '90-cover-loader-and-init.js must define async function route()');
+  const routeBody = extractBalancedBlockFrom(initMod, routeSig.index + routeSig[0].lastIndexOf('{'));
+  assert.ok(routeBody, 'route() body must have balanced braces');
+  const adminDispatchIdx = routeBody.indexOf('await renderAdmin()');
+  assert.ok(adminDispatchIdx >= 0, 'route() must dispatch await renderAdmin()');
+  const afterDispatch = routeBody.slice(adminDispatchIdx);
+  assert.match(
+    afterDispatch,
+    /\}\s*catch\s*\(/,
+    'route() must wrap top-level page dispatch in try / catch to prevent unhandled Promise rejections'
+  );
+
+  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  assert.match(invariantsDoc, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
+});

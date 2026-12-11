@@ -127,13 +127,23 @@ WHERE id=? AND (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>
 }
 
 func (s *Store) ClearArchiveIndexes(ctx context.Context) error {
-	if err := s.deleteArchiveIndexes(ctx, `DELETE FROM zip_indexes`); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE global_stats_rollup SET zip_index_count=0 WHERE id=1`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
 UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
 WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`)
-	return err
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.invalidateArchiveIndexStats()
+	return nil
 }
 
 func normalizeEPUBExpectedMode(mode string) string {
@@ -863,6 +873,11 @@ func (s *Store) GlobalPerformance(ctx context.Context) (GlobalPerformanceStats, 
 			return GlobalPerformanceStats{}, ctx.Err()
 		case res := <-ch:
 			if res.Err != nil {
+				if ctx.Err() == nil && (IsBusyError(res.Err) || errors.Is(res.Err, context.DeadlineExceeded)) {
+					if prev := s.performance.entry.Load(); prev != nil {
+						return prev.stats, nil
+					}
+				}
 				return GlobalPerformanceStats{}, res.Err
 			}
 			entry := res.Val.(*globalPerformanceEntry)
@@ -873,22 +888,21 @@ func (s *Store) GlobalPerformance(ctx context.Context) (GlobalPerformanceStats, 
 	}
 	// A busy writer can invalidate every shared load. Return a fresh read
 	// snapshot without publishing it when there is no stable cache generation.
-	return s.queryGlobalPerformance(ctx)
+	stats, err := s.queryGlobalPerformance(ctx)
+	if err != nil && ctx.Err() == nil && (IsBusyError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		if prev := s.performance.entry.Load(); prev != nil {
+			return prev.stats, nil
+		}
+	}
+	return stats, err
 }
 
 func (s *Store) queryGlobalPerformance(ctx context.Context) (GlobalPerformanceStats, error) {
 	var stats GlobalPerformanceStats
-	// A single read snapshot keeps the totals consistent. Both counts can use
-	// narrow covering indexes without reading the table payload.
 	err := s.db.QueryRowContext(ctx, `
-SELECT (SELECT count(*) FROM zip_indexes),
-       (SELECT count(*) FROM series_thumbnails),
-       d.bytes, d.duration_ns, d.samples
-FROM (
- SELECT coalesce(sum(bytes),0) AS bytes, coalesce(sum(duration_ns),0) AS duration_ns,
-        coalesce(sum(samples),0) AS samples
- FROM book_download_stats
-) d`).Scan(&stats.IndexCount, &stats.CoverCount, &stats.DownloadBytes,
+SELECT zip_index_count, thumb_count, dl_bytes, dl_duration_ns, dl_samples
+FROM global_stats_rollup
+WHERE id=1`).Scan(&stats.IndexCount, &stats.CoverCount, &stats.DownloadBytes,
 		&stats.DownloadDurationNs, &stats.DownloadSamples)
 	return stats, err
 }

@@ -65,7 +65,7 @@ FROM perf_series ORDER BY ordinal,lib`},
 INSERT INTO books
 (id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_created_at,file_modified_at,
  number_sort,created_at,updated_at,seen_scan_id)
-SELECT printf('%s-%04d',s.sid,v),s.sid,s.lib,
+SELECT printf('%s-` + perfBookIDPad + `-%04d',s.sid,v),s.sid,s.lib,
  CASE WHEN volumes=1 THEN rel ELSE rel||printf('/Volume %04d.cbz',v) END,
  CASE WHEN volumes=1 THEN '_oneshots' ELSE series_key END,
  CASE WHEN volumes=1 THEN printf('Work %05d.cbz',ordinal) ELSE printf('Volume %04d.cbz',v) END,
@@ -102,7 +102,7 @@ FROM series_metadata m,json_each(m.authors_json) j`},
 SELECT printf('perf-s%05d-perf-union',ordinal),lib='perf-vault',sid,lib FROM perf_series
 WHERE lib IN ('perf-secondary','perf-vault')`},
 	{"union book mappings", `INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size)
-SELECT printf('perf-s%05d-perf-union-%04d',s.ordinal,b.number_sort),s.lib='perf-vault',b.id,s.lib,b.size
+SELECT printf('perf-s%05d-perf-union-` + perfBookIDPad + `-%04d',s.ordinal,b.number_sort),s.lib='perf-vault',b.id,s.lib,b.size
 FROM perf_series s JOIN books b ON b.series_id=s.sid WHERE s.lib IN ('perf-secondary','perf-vault')`},
 	{"volume metadata", `INSERT INTO book_metadata(book_id,title,summary,release_date,tags_json,authors_json,updated_at)
 SELECT b.id,printf('Perf Volume %04d',b.number_sort),'合成连载章节',substr(b.file_created_at,1,10),

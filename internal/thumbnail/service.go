@@ -106,18 +106,21 @@ type Service struct {
 	bgmDir string
 	logger *slog.Logger
 
-	bgmFetcher       CoverFetcher
-	publicBgmFetcher CoverFetcher
-	bgmFlight        singleflight.Group
-	importedFlight   singleflight.Group
-	importedSem      chan struct{}
-	bgmSlots         *bgmSlotPool
-	bgmMu            sync.RWMutex
-	bgmFailures      map[string]time.Time
-	bgmNSFWFailures  map[string]bgmNSFWFailure
-	bgmUserEpoch     map[string]uint64
-	bgmEpoch         uint64
-	bgmClearEpoch    uint64
+	bgmFetcher         CoverFetcher
+	publicBgmFetcher   CoverFetcher
+	bgmFlight          singleflight.Group
+	importedFlight     singleflight.Group
+	importedSem        chan struct{}
+	bgmSlots           *bgmSlotPool
+	bgmMu              sync.RWMutex
+	bgmFailures        map[string]time.Time
+	bgmNSFWFailures    map[string]bgmNSFWFailure
+	bgmUserEpoch       map[string]uint64
+	bgmEpoch           uint64
+	bgmClearEpoch      uint64
+	bgmStatsLoaded     bool
+	bgmStatsSizes      map[string]int64
+	bgmStatsTotalBytes int64
 
 	externalMu             sync.RWMutex
 	externalFetcher        ExternalCoverFetcher
@@ -677,6 +680,9 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 		if err := os.Rename(tmpCover, diskFull); err != nil {
 			return nil, err
 		}
+		if s.bgmStatsLoaded && filepath.Ext(diskFull) == ".jpg" {
+			s.recordBangumiCoverLocked(filepath.Base(diskFull), int64(len(compressed)))
+		}
 		if publicOnly {
 			if err := os.Rename(tmpPub, diskFull+".public"); err != nil {
 				return nil, err
@@ -1185,11 +1191,45 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 	return Data{}, oneShotCustomChecked
 }
 
+func (s *Service) recordBangumiCoverLocked(name string, size int64) {
+	if !s.bgmStatsLoaded || filepath.Ext(name) != ".jpg" {
+		return
+	}
+	if s.bgmStatsSizes == nil {
+		s.bgmStatsSizes = make(map[string]int64)
+	}
+	if size < 0 {
+		size = 0
+	}
+	if prev, exists := s.bgmStatsSizes[name]; exists {
+		s.bgmStatsTotalBytes -= prev
+	}
+	s.bgmStatsSizes[name] = size
+	s.bgmStatsTotalBytes += size
+}
+
 func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 	s.bgmMu.RLock()
-	defer s.bgmMu.RUnlock()
-	var st Stats
-	seen := make(map[string]struct{})
+	if s.bgmStatsLoaded {
+		st := Stats{
+			Files: int64(len(s.bgmStatsSizes)),
+			Bytes: s.bgmStatsTotalBytes,
+		}
+		s.bgmMu.RUnlock()
+		return st, nil
+	}
+	s.bgmMu.RUnlock()
+
+	s.bgmMu.Lock()
+	defer s.bgmMu.Unlock()
+	if s.bgmStatsLoaded {
+		return Stats{
+			Files: int64(len(s.bgmStatsSizes)),
+			Bytes: s.bgmStatsTotalBytes,
+		}, nil
+	}
+	sizes := make(map[string]int64)
+	var totalBytes int64
 	dirs := []string{s.bgmDir}
 	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
 		dirs = append(dirs, s.legacyBgmDir)
@@ -1200,24 +1240,33 @@ func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 			continue
 		}
 		if err != nil {
-			return st, err
+			return Stats{}, err
 		}
 		for _, entry := range entries {
 			name := entry.Name()
 			if entry.IsDir() || filepath.Ext(name) != ".jpg" || (dir != s.bgmDir && !isBangumiCoverFile(name)) {
 				continue
 			}
-			if _, dup := seen[name]; dup {
+			if _, dup := sizes[name]; dup {
 				continue
 			}
 			if info, err := entry.Info(); err == nil {
-				seen[name] = struct{}{}
-				st.Files++
-				st.Bytes += info.Size()
+				sz := info.Size()
+				if sz < 0 {
+					sz = 0
+				}
+				sizes[name] = sz
+				totalBytes += sz
 			}
 		}
 	}
-	return st, nil
+	s.bgmStatsSizes = sizes
+	s.bgmStatsTotalBytes = totalBytes
+	s.bgmStatsLoaded = true
+	return Stats{
+		Files: int64(len(sizes)),
+		Bytes: totalBytes,
+	}, nil
 }
 
 // StatsCleanupRevision changes when a cleanup may have removed cached covers.
@@ -1252,6 +1301,9 @@ func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 			}
 		}
 	}
+	s.bgmStatsSizes = make(map[string]int64)
+	s.bgmStatsTotalBytes = 0
+	s.bgmStatsLoaded = true
 	_, err := s.store.DB().ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
 	return err
 }
@@ -1317,7 +1369,7 @@ func (s *Service) hasValidOwnLocked(ctx context.Context, seriesID string, includ
 func (s *Service) Stats(ctx context.Context) (Stats, error) {
 	var stats Stats
 	err := s.store.DB().QueryRowContext(ctx,
-		`SELECT count(*),coalesce(sum(size),0) FROM series_thumbnails`).
+		`SELECT thumb_count,thumb_bytes FROM global_stats_rollup WHERE id=1`).
 		Scan(&stats.Files, &stats.Bytes)
 	return stats, err
 }
@@ -1372,7 +1424,13 @@ func (s *Service) Clear(ctx context.Context) error {
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return err
 	}
-	_, err := s.store.DB().ExecContext(ctx, `DELETE FROM series_thumbnails`)
+	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM series_thumbnails`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE global_stats_rollup SET thumb_count=0,thumb_bytes=0 WHERE id=1`)
+		return err
+	})
 	if err == nil {
 		s.store.InvalidateGlobalPerformance()
 	}

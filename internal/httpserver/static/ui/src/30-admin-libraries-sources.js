@@ -51,15 +51,39 @@
 
     const body = document.getElementById('admin-tab-body');
     if (!body) return;
+    const renderSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
 
-    switch (tab) {
-      case 'sources': await renderAdminSources(body); break;
-      case 'libraries': await renderAdminLibraries(body); break;
-      case 'bangumi': await renderAdminBangumi(body); break;
-      case 'jobs': await renderAdminJobs(body); break;
-      case 'settings': await renderAdminSettings(body); break;
-      case 'users': await renderAdminUsers(body); break;
-      default: await renderAdminOverview(body); break;
+    try {
+      switch (tab) {
+        case 'sources': await renderAdminSources(body); break;
+        case 'libraries': await renderAdminLibraries(body); break;
+        case 'bangumi': await renderAdminBangumi(body); break;
+        case 'jobs': await renderAdminJobs(body); break;
+        case 'settings': await renderAdminSettings(body); break;
+        case 'users': await renderAdminUsers(body); break;
+        default: await renderAdminOverview(body); break;
+      }
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.recovered)) return;
+      const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      if (curSeq !== renderSeq || !body.isConnected || state.adminTab !== tab) return;
+      const msg = (err && err.message) ? String(err.message) : '管理后台加载失败，请稍后重试。';
+      toast(msg, 'error');
+      body.innerHTML = `
+        <div class="card">
+          <h3>页面加载失败</h3>
+          <p style="color:var(--text-secondary);font-size:13px;margin:8px 0 14px">${esc(msg)}</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary" id="admin-tab-retry-btn">重新加载</button>
+          </div>
+        </div>
+      `;
+      const retryBtn = (body.querySelector && body.querySelector('#admin-tab-retry-btn')) || document.getElementById('admin-tab-retry-btn');
+      if (retryBtn) {
+        retryBtn.onclick = () => {
+          void renderAdmin();
+        };
+      }
     }
   }
 

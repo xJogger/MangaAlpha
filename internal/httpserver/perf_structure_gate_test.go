@@ -115,6 +115,8 @@ func perfCountStatement(tls *libc.TLS, event uint32, _, stmt, detail uintptr) in
 	trace.count.Add(1)
 	if strings.Contains(query, "GROUP BY library_id") ||
 		strings.Contains(query, "GROUP BY cache_type") ||
+		strings.Contains(query, "FROM global_stats_rollup") ||
+		strings.Contains(query, "FROM cache_stats_rollup") ||
 		strings.Contains(query, "FROM zip_indexes") && strings.Contains(query, "count(*)") ||
 		strings.Contains(query, "FROM series_thumbnails") && strings.Contains(query, "count(*)") ||
 		strings.Contains(query, "sm.scrape_status IN") ||

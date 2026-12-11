@@ -492,8 +492,14 @@ func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 		if err := os.MkdirAll(filepath.Join(m.root, item), 0o700); err != nil {
 			return err
 		}
-		if _, err := m.store.DB().ExecContext(ctx,
-			`DELETE FROM cache_entries WHERE cache_type=?`, item); err != nil {
+		if err := m.store.WithTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM cache_entries WHERE cache_type=?`, item); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx,
+				`UPDATE cache_stats_rollup SET file_count=0,total_bytes=0 WHERE cache_type=?`, item)
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -508,7 +514,7 @@ func (m *Manager) StatsCleanupRevision() uint64 {
 
 func (m *Manager) Stats(ctx context.Context) ([]database.CacheStats, error) {
 	rows, err := m.store.DB().QueryContext(ctx, `
-SELECT cache_type,count(*),coalesce(sum(size),0) FROM cache_entries GROUP BY cache_type`)
+SELECT cache_type,file_count,total_bytes FROM cache_stats_rollup`)
 	if err != nil {
 		return nil, err
 	}
@@ -682,7 +688,7 @@ func (m *Manager) enforceLimit(ctx context.Context, db cacheQueries, cacheType s
 	}
 	var total int64
 	if err := db.QueryRowContext(ctx,
-		`SELECT coalesce(sum(size),0) FROM cache_entries WHERE cache_type IN (?,?)`, cacheType, other).Scan(&total); err != nil {
+		`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN (?,?)`, cacheType, other).Scan(&total); err != nil {
 		return err
 	}
 	if total <= maxBytes {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
 
 func TestInvariantReadOnlyEndpointsNeverBumpShelfCatalog(t *testing.T) {
@@ -666,5 +667,168 @@ func TestInvariantsFeedbackAndIngestGates(t *testing.T) {
 		if !backendCats[cat] {
 			t.Fatalf("FEEDBACK_CATEGORIES has unsupported category %q not in backend (frontend=%v, backend=%v)", cat, frontendCats, backendCats)
 		}
+	}
+}
+
+func TestInvariantsRollupAndDiagnosticsGates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	// 1. Scan ALL internal/**/*.go files: forbid INSERT OR REPLACE INTO / REPLACE INTO on the 4 rollup-tracked tables.
+	forbiddenReplaceRe := regexp.MustCompile("(?is)\\b(?:INSERT\\s+OR\\s+REPLACE|REPLACE)\\s+INTO\\s+(?:[\"'`\\[]?main[\"'`\\]]?\\.)?[\"'`\\[]?(zip_indexes|series_thumbnails|book_download_stats|cache_entries)\\b")
+	internalDir := filepath.Join(repoRoot, "internal")
+	fset := token.NewFileSet()
+	var replaceHits []string
+	if err := filepath.WalkDir(internalDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		fileAST, err := parser.ParseFile(fset, path, raw, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			if forbiddenReplaceRe.MatchString(val) {
+				pos := fset.Position(lit.Pos())
+				replaceHits = append(replaceHits, relSlash+":"+strconv.Itoa(pos.Line))
+			}
+			return true
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", internalDir, err)
+	}
+	if len(replaceHits) > 0 {
+		t.Fatalf("INSERT OR REPLACE / REPLACE INTO on rollup-tracked tables is forbidden (use ON CONFLICT DO UPDATE): %s", strings.Join(replaceHits, ", "))
+	}
+
+	// 2. Static source assertion on server.go writeDBErrorMessage:
+	//    - 499 REQUEST_CANCELED returns before logging or recording diagnostics (§5.3)
+	//    - 504 REQUEST_TIMEOUT logs Warn and records LevelWarn diagnostics event
+	//    - 500 DATABASE_ERROR logs Error and records LevelError diagnostics event with sqliteCode and sanitized Detail
+	serverPath := filepath.Join(repoRoot, "internal", "httpserver", "server.go")
+	serverRaw, err := os.ReadFile(serverPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", serverPath, err)
+	}
+	serverAST, err := parser.ParseFile(fset, serverPath, serverRaw, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", serverPath, err)
+	}
+	var writeDBBody string
+	for _, decl := range serverAST.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "writeDBErrorMessage" || fn.Body == nil {
+			continue
+		}
+		start := fset.Position(fn.Body.Pos()).Offset
+		end := fset.Position(fn.Body.End()).Offset
+		if start >= 0 && end > start && end <= len(serverRaw) {
+			writeDBBody = string(serverRaw[start:end])
+		}
+	}
+	if writeDBBody == "" {
+		t.Fatal("server.go: writeDBErrorMessage not found")
+	}
+	cancelIdx := strings.Index(writeDBBody, `"REQUEST_CANCELED"`)
+	timeoutIdx := strings.Index(writeDBBody, `"REQUEST_TIMEOUT"`)
+	dbErrIdx := strings.Index(writeDBBody, `"DATABASE_ERROR"`)
+	if cancelIdx < 0 || timeoutIdx <= cancelIdx || dbErrIdx <= timeoutIdx {
+		t.Fatalf("writeDBErrorMessage must handle REQUEST_CANCELED before REQUEST_TIMEOUT before DATABASE_ERROR")
+	}
+	for _, want := range []string{
+		`s.logger.Warn("database query timeout"`,
+		`diagnostics.LevelWarn`,
+		`Code:      "REQUEST_TIMEOUT"`,
+		`diagnostics.LevelError`,
+		`Code:      "DATABASE_ERROR"`,
+		`database.SQLiteErrorCode(err)`,
+		`redactRequestLogPath(r)`,
+	} {
+		if !strings.Contains(writeDBBody, want) {
+			t.Fatalf("server.go writeDBErrorMessage missing required diagnostics/logging contract %q", want)
+		}
+	}
+	if strings.Contains(writeDBBody, "err.Error()") {
+		t.Fatal("server.go writeDBErrorMessage must never pass raw unsanitized err.Error() into diagnostics Detail")
+	}
+
+	// 3. Runtime verification of writeDBErrorMessage for 499 / 504 / 500 with real diagnostics.Recorder.
+	f := newKoboHTTPFixture(t)
+	diagRec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+	f.server.WithDiagnostics(diagRec)
+
+	// 499 REQUEST_CANCELED -> 0 diagnostic events (§5.3).
+	rec499 := httptest.NewRecorder()
+	req499 := httptest.NewRequest(http.MethodGet, "/admin/api/status", nil)
+	f.server.writeDBErrorMessage(rec499, req499, context.Canceled, "")
+	if rec499.Code != 499 {
+		t.Fatalf("canceled status = %d, want 499", rec499.Code)
+	}
+	if got := diagRec.Recent(20); len(got) != 0 {
+		t.Fatalf("499 REQUEST_CANCELED must not emit diagnostic events, got %+v", got)
+	}
+
+	// 504 REQUEST_TIMEOUT -> LevelWarn with method & route.
+	rec504 := httptest.NewRecorder()
+	req504 := httptest.NewRequest(http.MethodGet, "/admin/api/status", nil)
+	f.server.writeDBErrorMessage(rec504, req504, context.DeadlineExceeded, "")
+	if rec504.Code != http.StatusGatewayTimeout {
+		t.Fatalf("timeout status = %d, want 504", rec504.Code)
+	}
+
+	// 500 DATABASE_ERROR -> LevelError with sqliteCode != 0 and no raw err.Error() leak in Detail.
+	_, sqlErr := f.store.DB().Exec(`INSERT INTO global_stats_rollup(id) VALUES(2)`)
+	if sqlErr == nil || database.SQLiteErrorCode(sqlErr) == 0 {
+		t.Fatalf("expected real SQLite constraint error, got %v (code=%d)", sqlErr, database.SQLiteErrorCode(sqlErr))
+	}
+	rec500 := httptest.NewRecorder()
+	req500 := httptest.NewRequest(http.MethodGet, "/kobo/secret-token-123/v1/library/sync", nil)
+	f.server.writeDBErrorMessage(rec500, req500, sqlErr, "")
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("db error status = %d, want 500", rec500.Code)
+	}
+
+	events := diagRec.Recent(20)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 diagnostic events (504 + 500), got %d: %+v", len(events), events)
+	}
+	if events[0].Level != diagnostics.LevelWarn || events[0].Code != "REQUEST_TIMEOUT" ||
+		events[0].Status != 504 || events[0].Stage != "db_query" || events[0].Action != "timeout" ||
+		events[0].Meta["method"] != "GET" || events[0].Meta["route"] != "/admin/api/status" {
+		t.Fatalf("unexpected 504 diagnostic event: %+v", events[0])
+	}
+	if events[1].Level != diagnostics.LevelError || events[1].Code != "DATABASE_ERROR" ||
+		events[1].Status != 500 || events[1].Stage != "db_query" ||
+		events[1].Detail != "internal database error" ||
+		strings.Contains(events[1].Detail, "CHECK") ||
+		events[1].Meta["route"] != "/kobo/{token}/v1/library/sync" ||
+		events[1].Meta["sqliteCode"] == float64(0) || events[1].Meta["sqliteCode"] == 0 {
+		t.Fatalf("unexpected 500 diagnostic event: %+v", events[1])
 	}
 }

@@ -1479,7 +1479,7 @@ func (s *Server) cancelMaintenanceJob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-const adminCacheUsageTTL = 5 * time.Second
+const adminCacheUsageTTL = 15 * time.Second
 
 type adminCacheUsage struct {
 	mu      sync.Mutex
@@ -1554,26 +1554,28 @@ func (s *Server) cacheStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) queryCacheStats(ctx context.Context) (map[string]any, error) {
-	stats, err := s.cache.Stats(ctx)
+	rollup, err := s.store.AdminCacheDBRollup(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var indexes int64
-	_ = s.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes`).Scan(&indexes)
-	thumbnailStats, err := s.thumbs.Stats(ctx)
-	if err != nil {
-		return nil, err
+	stats := []database.CacheStats{
+		{Type: cache.TypeRange, Files: rollup.RangeFiles, Bytes: rollup.RangeBytes},
+		{Type: cache.TypePage, Files: rollup.PageFiles, Bytes: rollup.PageBytes},
+	}
+	thumbnailStats := thumbnail.Stats{
+		Files: rollup.ThumbFiles,
+		Bytes: rollup.ThumbBytes,
 	}
 	bgmThumbStats, _ := s.thumbs.BangumiStats(ctx)
 	var koboCache any
 	if s.kobo != nil {
-		stats := s.kobo.Cache.Stats()
-		koboCache = map[string]any{"count": stats.FileCount, "sizeBytes": stats.TotalBytes, "maxBytes": stats.MaxBytes}
+		kStats := s.kobo.Cache.Stats()
+		koboCache = map[string]any{"count": kStats.FileCount, "sizeBytes": kStats.TotalBytes, "maxBytes": kStats.MaxBytes}
 	}
 	return map[string]any{
 		"entries":          stats,
-		"archiveIndexes":   indexes,
-		"zipIndexes":       indexes,
+		"archiveIndexes":   rollup.ArchiveIndexes,
+		"zipIndexes":       rollup.ArchiveIndexes,
 		"seriesThumbnails": thumbnailStats,
 		"bangumiCovers":    bgmThumbStats,
 		"koboCache":        koboCache,

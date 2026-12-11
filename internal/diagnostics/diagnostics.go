@@ -24,6 +24,8 @@ import (
 const (
 	// MaxFileBytes bounds each rotating diagnostics file (~1 MiB x 2 files = ~2 MiB total).
 	MaxFileBytes = 1 << 20
+	// MaxAlertsFileBytes bounds each rotating high-priority alerts file (256 KiB x 2 files = 512 KiB total).
+	MaxAlertsFileBytes = 256 << 10
 	// MaxAndroidEventsBytes mirrors Android DiagnosticsLog.MAX_ANDROID_BYTES (512 KiB for android-events.jsonl).
 	MaxAndroidEventsBytes = 512 << 10
 
@@ -34,7 +36,11 @@ const (
 
 	eventsFileName        = "events.jsonl"
 	backupEventsFileName  = "events.jsonl.1"
+	alertsFileName        = "alerts.jsonl"
+	backupAlertsFileName  = "alerts.jsonl.1"
 	androidEventsFileName = "android-events.jsonl"
+
+	maxExportPreservedAlerts = 100
 )
 
 // Event is a strictly allow-listed, sanitized diagnostic record.
@@ -55,12 +61,15 @@ type Event struct {
 
 // Recorder persists sanitized diagnostic events to bounded rotating JSONL files.
 type Recorder struct {
-	dir           string
-	eventsPath    string
-	backupPath    string
-	androidPath   string
-	einkProbePath string
-	maxFileBytes  int64
+	dir              string
+	eventsPath       string
+	backupPath       string
+	alertsPath       string
+	backupAlertsPath string
+	androidPath      string
+	einkProbePath    string
+	maxFileBytes     int64
+	maxAlertsBytes   int64
 
 	verbose atomic.Bool
 	mu      sync.Mutex
@@ -93,12 +102,15 @@ func New(dataDir string, verbose bool) (*Recorder, error) {
 		return nil, err
 	}
 	r := &Recorder{
-		dir:           dir,
-		eventsPath:    filepath.Join(dir, eventsFileName),
-		backupPath:    filepath.Join(dir, backupEventsFileName),
-		androidPath:   filepath.Join(dir, androidEventsFileName),
-		einkProbePath: filepath.Join(dir, einkProbeFileName),
-		maxFileBytes:  MaxFileBytes,
+		dir:              dir,
+		eventsPath:       filepath.Join(dir, eventsFileName),
+		backupPath:       filepath.Join(dir, backupEventsFileName),
+		alertsPath:       filepath.Join(dir, alertsFileName),
+		backupAlertsPath: filepath.Join(dir, backupAlertsFileName),
+		androidPath:      filepath.Join(dir, androidEventsFileName),
+		einkProbePath:    filepath.Join(dir, einkProbeFileName),
+		maxFileBytes:     MaxFileBytes,
+		maxAlertsBytes:   MaxAlertsFileBytes,
 	}
 	r.verbose.Store(verbose)
 	return r, nil
@@ -163,6 +175,9 @@ func (r *Recorder) Record(ev Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.appendLocked(line)
+	if ev.Level == LevelWarn || ev.Level == LevelError {
+		r.appendAlertLocked(line)
+	}
 }
 
 // RecordVerbose records an event only when verbose mode is active.
@@ -207,6 +222,23 @@ func (r *Recorder) appendLocked(line []byte) {
 	_ = f.Close()
 }
 
+func (r *Recorder) appendAlertLocked(line []byte) {
+	limit := r.maxAlertsBytes
+	if limit <= 0 {
+		limit = MaxAlertsFileBytes
+	}
+	if info, err := os.Stat(r.alertsPath); err == nil && info.Size()+int64(len(line)) > limit {
+		_ = os.Remove(r.backupAlertsPath)
+		_ = os.Rename(r.alertsPath, r.backupAlertsPath)
+	}
+	f, err := os.OpenFile(r.alertsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(line)
+	_ = f.Close()
+}
+
 // Status summarizes the diagnostic recorder state.
 type Status struct {
 	Verbose       bool   `json:"verbose"`
@@ -227,7 +259,7 @@ func (r *Recorder) Status() Status {
 	var total int64
 	hasAndroid := false
 	hasEinkProbe := false
-	for _, p := range []string{r.backupPath, r.eventsPath, r.androidPath, r.einkProbePath} {
+	for _, p := range []string{r.backupPath, r.eventsPath, r.backupAlertsPath, r.alertsPath, r.androidPath, r.einkProbePath} {
 		if info, err := os.Stat(p); err == nil {
 			total += info.Size()
 			if p == r.androidPath && info.Size() > 0 {
@@ -239,12 +271,16 @@ func (r *Recorder) Status() Status {
 		}
 	}
 	events := r.readAllLocked()
+	alertsLimit := r.maxAlertsBytes
+	if alertsLimit <= 0 {
+		alertsLimit = MaxAlertsFileBytes
+	}
 	return Status{
 		Verbose:       r.verbose.Load(),
 		Dir:           r.dir,
 		EventsCount:   len(events),
 		TotalBytes:    total,
-		MaxTotalBytes: r.maxFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes,
+		MaxTotalBytes: r.maxFileBytes*2 + alertsLimit*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes,
 		HasAndroidLog: hasAndroid,
 		HasEinkProbe:  hasEinkProbe,
 	}
@@ -275,7 +311,7 @@ func (r *Recorder) Clear() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var firstErr error
-	for _, p := range []string{r.eventsPath, r.backupPath, r.androidPath, r.einkProbePath} {
+	for _, p := range []string{r.eventsPath, r.backupPath, r.alertsPath, r.backupAlertsPath, r.androidPath, r.einkProbePath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = err
 		}
@@ -302,6 +338,7 @@ func (r *Recorder) ExportText(limit int) string {
 
 	r.mu.Lock()
 	events := r.readAllLocked()
+	alerts := r.readAllAlertsLocked()
 	androidRaw := readAndroidTailLocked(r.androidPath, 300)
 	einkProbes := r.readEinkProbesLocked()
 	r.mu.Unlock()
@@ -309,12 +346,47 @@ func (r *Recorder) ExportText(limit int) string {
 	if len(events) > limit {
 		events = events[len(events)-limit:]
 	}
+	coreSeen := make(map[string]struct{}, len(events))
 	fmt.Fprintf(&buf, "## Core Events (%d)\n", len(events))
 	for _, ev := range events {
 		line, err := json.Marshal(ev)
 		if err == nil {
+			coreSeen[string(line)] = struct{}{}
 			buf.Write(line)
 			buf.WriteByte('\n')
+		}
+	}
+	if len(alerts) > 0 {
+		preserved := make([]string, 0, min(len(alerts), maxExportPreservedAlerts))
+		alertSeen := make(map[string]struct{}, len(alerts))
+		for _, ev := range alerts {
+			ev = normalizeEvent(ev)
+			if ev.Level != LevelWarn && ev.Level != LevelError {
+				continue
+			}
+			line, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			s := string(line)
+			if _, inCore := coreSeen[s]; inCore {
+				continue
+			}
+			if _, dup := alertSeen[s]; dup {
+				continue
+			}
+			alertSeen[s] = struct{}{}
+			preserved = append(preserved, s)
+		}
+		if len(preserved) > maxExportPreservedAlerts {
+			preserved = preserved[len(preserved)-maxExportPreservedAlerts:]
+		}
+		if len(preserved) > 0 {
+			fmt.Fprintf(&buf, "\n## Preserved Warnings & Errors (%d)\n", len(preserved))
+			for _, line := range preserved {
+				buf.WriteString(line)
+				buf.WriteByte('\n')
+			}
 		}
 	}
 	if len(androidRaw) > 0 {
@@ -347,6 +419,14 @@ func (r *Recorder) ExportText(limit int) string {
 func (r *Recorder) readAllLocked() []Event {
 	var out []Event
 	for _, p := range []string{r.backupPath, r.eventsPath} {
+		out = append(out, parseEventsFile(p)...)
+	}
+	return out
+}
+
+func (r *Recorder) readAllAlertsLocked() []Event {
+	var out []Event
+	for _, p := range []string{r.backupAlertsPath, r.alertsPath} {
 		out = append(out, parseEventsFile(p)...)
 	}
 	return out
@@ -431,6 +511,9 @@ var allowedMetaKeys = map[string]bool{
 	"mapped":         true,
 	"unmatched":      true,
 	"failed":         true,
+	"method":         true,
+	"route":          true,
+	"sqliteCode":     true,
 }
 
 var allowedMetaEnums = map[string][]string{

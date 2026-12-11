@@ -294,8 +294,8 @@ func TestStatusMaxTotalBytesIncludesSidecarFiles(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	// Default budget accounts for events.jsonl + events.jsonl.1 + android-events.jsonl + eink-probe.txt.
-	wantDefaultMax := int64(MaxFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes)
+	// Default budget accounts for events.jsonl + events.jsonl.1 + alerts.jsonl + alerts.jsonl.1 + android-events.jsonl + eink-probe.txt.
+	wantDefaultMax := int64(MaxFileBytes*2 + MaxAlertsFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes)
 	if st := rec.Status(); st.MaxTotalBytes != wantDefaultMax {
 		t.Fatalf("default MaxTotalBytes = %d, want %d", st.MaxTotalBytes, wantDefaultMax)
 	}
@@ -327,7 +327,7 @@ func TestStatusMaxTotalBytesIncludesSidecarFiles(t *testing.T) {
 	}
 
 	st := rec.Status()
-	wantMax := rec.maxFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes
+	wantMax := rec.maxFileBytes*2 + MaxAlertsFileBytes*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes
 	if st.MaxTotalBytes != wantMax {
 		t.Fatalf("MaxTotalBytes = %d, want %d", st.MaxTotalBytes, wantMax)
 	}
@@ -482,5 +482,140 @@ func TestSanitizeFeedbackCodeUnderscoreAndSymbolConcatenation(t *testing.T) {
 				t.Fatalf("SanitizeToken(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRecorderAlertsVaultSurvivesFloodRotationDedupSanitizeAndClear(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := New(dir, true)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec.maxFileBytes = 512
+	rec.maxAlertsBytes = 768
+
+	// Record early high-priority warn/error alerts that will be flushed out of events.jsonl by verbose debug flood.
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "http",
+		Stage:     "db_query",
+		Action:    "timeout",
+		Code:      "REQUEST_TIMEOUT",
+		Status:    504,
+		Detail:    "database query exceeded deadline",
+		Meta:      map[string]any{"method": "GET", "route": "/admin/api/status"},
+	})
+	rec.Record(Event{
+		Level:     LevelError,
+		Component: "http",
+		Stage:     "db_query",
+		Action:    "error",
+		Code:      "DATABASE_ERROR",
+		Status:    500,
+		Detail:    "internal database error",
+		Meta:      map[string]any{"method": "GET", "route": "/admin/api/cache", "sqliteCode": 5},
+	})
+	// When alerts are still inside Core Events, ExportText must NOT duplicate them into Preserved Warnings & Errors.
+	earlyExport := rec.ExportText(100)
+	if strings.Contains(earlyExport, "## Preserved Warnings & Errors") {
+		t.Fatalf("expected no duplicate preserved alerts while events are still in Core Events:\n%s", earlyExport)
+	}
+	if !strings.Contains(earlyExport, `"route":"/admin/api/status"`) || !strings.Contains(earlyExport, `"sqliteCode":5`) {
+		t.Fatalf("expected allowedMetaKeys method/route/sqliteCode preserved:\n%s", earlyExport)
+	}
+
+	// Flood events.jsonl with info/debug entries so events.jsonl rotates multiple times and evicts the early alerts.
+	for i := range 60 {
+		rec.RecordVerbose(Event{
+			Level:     LevelDebug,
+			Component: "archive",
+			Stage:     "page_read",
+			Detail:    strings.Repeat("v", 120),
+			Meta:      map[string]any{"pageNumber": i + 1},
+		})
+	}
+	// Record one recent alert that stays in Core Events to verify deduplication.
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "http",
+		Stage:     "db_query",
+		Action:    "timeout",
+		Code:      "RECENT_IN_CORE",
+		Status:    504,
+		Detail:    "recent timeout still in core window",
+		Meta:      map[string]any{"method": "GET", "route": "/admin/api/libraries"},
+	})
+
+	exported := rec.ExportText(50)
+	if !strings.Contains(exported, "## Preserved Warnings & Errors (2)") {
+		t.Fatalf("expected 2 preserved alerts after verbose flood, got:\n%s", exported)
+	}
+	coreIdx := strings.Index(exported, "## Core Events")
+	preservedIdx := strings.Index(exported, "## Preserved Warnings & Errors")
+	if coreIdx < 0 || preservedIdx <= coreIdx {
+		t.Fatalf("expected Preserved Warnings & Errors section after Core Events:\n%s", exported)
+	}
+	preservedSection := exported[preservedIdx:]
+	if !strings.Contains(preservedSection, `"code":"REQUEST_TIMEOUT"`) || !strings.Contains(preservedSection, `"code":"DATABASE_ERROR"`) {
+		t.Fatalf("preserved section missing evicted alerts:\n%s", preservedSection)
+	}
+	if strings.Contains(preservedSection, `"code":"RECENT_IN_CORE"`) {
+		t.Fatalf("recent alert already in Core Events must be deduplicated from Preserved section:\n%s", preservedSection)
+	}
+
+	// Verify alerts.jsonl rotation (alerts.jsonl.1) + 100-entry export cap + sanitization on read.
+	for i := range 120 {
+		rec.Record(Event{
+			Level:     LevelError,
+			Component: "http",
+			Stage:     "db_query",
+			Code:      "ALERT_ROTATE",
+			Detail:    "failed with MAFB-234567-89ABCD-EFGHJK-MNPQRS and /home/alice/secret.db",
+			Meta:      map[string]any{"attempt": i},
+		})
+	}
+	if _, err := os.Stat(rec.backupAlertsPath); err != nil {
+		t.Fatalf("expected alerts.jsonl.1 rotation file to exist: %v", err)
+	}
+	// Inject an unsanitized line directly into alerts.jsonl to verify ExportText re-sanitizes on export.
+	f, err := os.OpenFile(rec.alertsPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open alerts.jsonl: %v", err)
+	}
+	_, _ = f.WriteString(`{"ts":"2026-01-01T00:00:00Z","level":"error","component":"http","stage":"db_query","code":"RAW_LEAK","detail":"Bearer supersecret999 http://u:p@10.0.0.8/secret","meta":{"secret":"nope","route":"/admin/api/status"}}` + "\n")
+	_ = f.Close()
+
+	// Flood events.jsonl again so all alerts are outside Core Events.
+	for i := range 40 {
+		rec.RecordVerbose(Event{Level: LevelDebug, Component: "archive", Stage: "page_read", Detail: strings.Repeat("z", 120), Meta: map[string]any{"pageNumber": i}})
+	}
+	rec.maxAlertsBytes = MaxAlertsFileBytes
+	capExport := rec.ExportText(10)
+	for _, leaked := range []string{"MAFB-234567-89ABCD-EFGHJK-MNPQRS", "/home/alice/secret.db", "supersecret999", "10.0.0.8", `"secret":"nope"`} {
+		if strings.Contains(capExport, leaked) {
+			t.Fatalf("ExportText leaked %q from alerts vault:\n%s", leaked, capExport)
+		}
+	}
+	if pIdx := strings.Index(capExport, "## Preserved Warnings & Errors ("); pIdx >= 0 {
+		lines := strings.Split(strings.TrimSpace(capExport[pIdx:]), "\n")
+		// Header + at most 100 event lines.
+		if len(lines)-1 > maxExportPreservedAlerts {
+			t.Fatalf("preserved alerts exceeded cap %d: got %d", maxExportPreservedAlerts, len(lines)-1)
+		}
+	} else {
+		t.Fatalf("expected Preserved Warnings & Errors section:\n%s", capExport)
+	}
+
+	st := rec.Status()
+	if st.TotalBytes == 0 {
+		t.Fatalf("expected non-zero TotalBytes before Clear")
+	}
+	if err := rec.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	for _, p := range []string{rec.eventsPath, rec.backupPath, rec.alertsPath, rec.backupAlertsPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed after Clear, stat err=%v", p, err)
+		}
 	}
 }

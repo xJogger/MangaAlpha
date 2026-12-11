@@ -441,6 +441,13 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 		return
 	}
 	if err := os.Rename(srcJPG, dstJPG); err == nil {
+		if s.bgmStatsLoaded {
+			if _, exists := s.bgmStatsSizes[base]; !exists {
+				if info, statErr := os.Stat(dstJPG); statErr == nil {
+					s.recordBangumiCoverLocked(base, info.Size())
+				}
+			}
+		}
 		if hasPublic {
 			if pubErr := os.Rename(srcPub, dstPub); pubErr == nil {
 				s.bgmMu.Unlock()
@@ -504,6 +511,9 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 	if err := os.Rename(tmpCover, dstJPG); err != nil {
 		s.bgmMu.Unlock()
 		return
+	}
+	if s.bgmStatsLoaded {
+		s.recordBangumiCoverLocked(base, int64(len(raw)))
 	}
 	if hasPublic {
 		if err := os.Rename(tmpPub, dstPub); err != nil {
