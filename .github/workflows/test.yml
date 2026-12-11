@@ -121,7 +121,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          mapfile -t all_pkgs < <(go list ./... | grep -v '/internal/perfbench$')
+          raw_pkgs="$(go list ./...)"
+          all_pkgs=()
+          while IFS= read -r pkg; do
+            [[ -n "${pkg}" ]] || continue
+            [[ "${pkg}" == */internal/perfbench ]] && continue
+            all_pkgs+=("${pkg}")
+          done <<< "${raw_pkgs}"
           pkgs=()
           case "${SHARD}" in
             database)

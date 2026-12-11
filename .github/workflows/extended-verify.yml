@@ -82,25 +82,31 @@ jobs:
               should_run_reader="true"
               should_run_android="true"
             else
-              if ! mapfile -t changed_files < <(git diff --name-only "${base_commit}" HEAD); then
+              if ! diff_out="$(git diff --name-only "${base_commit}" HEAD)"; then
                 echo "git diff failed; conservatively enabling both suites."
                 should_run_reader="true"
                 should_run_android="true"
               else
+                changed_files=()
+                if [[ -n "${diff_out}" ]]; then
+                  mapfile -t changed_files <<< "${diff_out}"
+                fi
                 echo "Changed files (${#changed_files[@]}):"
-                printf '  %s\n' "${changed_files[@]}"
-                for f in "${changed_files[@]}"; do
-                  case "${f}" in
-                    web/reader/*|internal/httpserver/*|internal/archive/*|internal/kobo/*|internal/thumbnail/*|internal/app/*|cmd/server/*|scripts/build-reader.sh|.github/workflows/extended-verify.yml)
-                      should_run_reader="true"
-                      ;;
-                  esac
-                  case "${f}" in
-                    android/*|mobile/*|go.mod|go.sum|scripts/verify-android-*|.github/workflows/extended-verify.yml|internal/*)
-                      should_run_android="true"
-                      ;;
-                  esac
-                done
+                if [[ ${#changed_files[@]} -gt 0 ]]; then
+                  printf '  %s\n' "${changed_files[@]}"
+                  for f in "${changed_files[@]}"; do
+                    case "${f}" in
+                      web/reader/*|internal/httpserver/*|internal/archive/*|internal/kobo/*|internal/thumbnail/*|internal/app/*|cmd/server/*|scripts/build-reader.sh|.github/workflows/extended-verify.yml)
+                        should_run_reader="true"
+                        ;;
+                    esac
+                    case "${f}" in
+                      android/*|mobile/*|go.mod|go.sum|scripts/verify-android-*|.github/workflows/extended-verify.yml|internal/*)
+                        should_run_android="true"
+                        ;;
+                    esac
+                  done
+                fi
               fi
             fi
           fi

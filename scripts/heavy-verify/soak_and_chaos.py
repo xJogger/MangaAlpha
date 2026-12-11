@@ -21,13 +21,15 @@ Execution stages:
     updates, local ingest notifications with both delaySec=0 and delaySec=3,
     page/range cache & download stats writes), sends SIGKILL (`kill -9`) to the
     live server, restarts it until `/health` is 200 OK (WAL recovery + ingest
-    convergence), gracefully stops it with SIGTERM, and executes 4 strict
+    convergence), gracefully stops it with SIGTERM, and executes 6 strict
     read-only SQLite invariants:
       1. `PRAGMA integrity_check` == "ok"
       2. `PRAGMA foreign_key_check` == 0 rows
       3. 100% zero-drift reconciliation of `global_stats_rollup` and
          `cache_stats_rollup` against base tables
       4. 0 non-terminal rows in `external_ingest_logs`
+      5. `shelf_revision.bulk_mode == 0` (when `shelf_revision` exists)
+      6. `series.books_count` == `COUNT(*) FROM books WHERE books.series_id = series.id` (zero drift)
 """
 
 from __future__ import annotations
@@ -154,7 +156,7 @@ def make_synthetic_cbz(path: Path, page_count: int = 2) -> None:
 
 
 def audit_sqlite_invariants(db_path: Path) -> dict[str, Any]:
-    """Open SQLite strictly read-only and verify all 4 crash-recovery invariants.
+    """Open SQLite strictly read-only and verify all 6 crash-recovery invariants.
 
     Returns a structured dict with `"passed": bool`, `"failures": list[str]`,
     and detailed reconciliation snapshots.
@@ -169,6 +171,9 @@ def audit_sqlite_invariants(db_path: Path) -> dict[str, Any]:
             "globalRollupDiff": {},
             "cacheRollupDiff": {},
             "nonTerminalIngestLogs": -1,
+            "shelfRevisionBulkMode": None,
+            "seriesBooksCountDrift": -1,
+            "seriesBooksCountDriftSamples": [],
         }
 
     uri = db_path.as_uri() + "?mode=ro"
@@ -186,6 +191,9 @@ def audit_sqlite_invariants(db_path: Path) -> dict[str, Any]:
         "cacheRollupDiff": {},
         "nonTerminalIngestLogs": 0,
         "totalIngestLogs": 0,
+        "shelfRevisionBulkMode": None,
+        "seriesBooksCountDrift": 0,
+        "seriesBooksCountDriftSamples": [],
         "failures": failures,
         "passed": False,
     }
@@ -320,6 +328,49 @@ def audit_sqlite_invariants(db_path: Path) -> dict[str, Any]:
             if non_term != 0:
                 failures.append(f"non_terminal_external_ingest_logs:{non_term}")
 
+        # 5. shelf_revision (when present) must not be stuck in bulk_mode != 0 trigger suppression.
+        if "shelf_revision" in tables:
+            sr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shelf_revision)").fetchall()}
+            if "bulk_mode" in sr_cols:
+                sr_row = conn.execute("SELECT bulk_mode FROM shelf_revision WHERE id = 1").fetchone()
+                if sr_row is None:
+                    failures.append("shelf_revision_missing_row_1")
+                else:
+                    bulk_mode = int(sr_row[0])
+                    report["shelfRevisionBulkMode"] = bulk_mode
+                    if bulk_mode != 0:
+                        failures.append(f"shelf_revision_stuck_bulk_mode:{bulk_mode}")
+
+        # 6. series.books_count must exactly match COUNT(*) FROM books WHERE books.series_id = series.id.
+        if "series" in tables and "books" in tables:
+            series_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(series)").fetchall()}
+            books_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(books)").fetchall()}
+            if "books_count" in series_cols and "series_id" in books_cols:
+                drift_rows = conn.execute(
+                    """
+                    SELECT s.id, s.books_count, COALESCE(b.actual_count, 0) AS actual_count
+                    FROM series s
+                    LEFT JOIN (
+                        SELECT series_id, COUNT(*) AS actual_count
+                        FROM books
+                        GROUP BY series_id
+                    ) b ON b.series_id = s.id
+                    WHERE s.books_count != COALESCE(b.actual_count, 0)
+                    ORDER BY s.id
+                    """
+                ).fetchall()
+                report["seriesBooksCountDrift"] = len(drift_rows)
+                report["seriesBooksCountDriftSamples"] = [
+                    {
+                        "seriesId": str(r[0]),
+                        "booksCount": int(r[1]),
+                        "actualCount": int(r[2]),
+                    }
+                    for r in drift_rows[:10]
+                ]
+                if drift_rows:
+                    failures.append(f"series_books_count_drift:{len(drift_rows)}")
+
     report["passed"] = len(failures) == 0
     return report
 
@@ -333,6 +384,37 @@ def _run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProce
     return subprocess.run(cmd, check=check, text=True, capture_output=True)
 
 
+def _check_dm_delay_unavailable_reason() -> str | None:
+    """Return a diagnostic reason when dm-delay cannot be enabled on this host, else None."""
+    if os.geteuid() != 0:
+        return "current process is not root (euid != 0)"
+    for tool in ("losetup", "dmsetup", "blockdev", "mkfs.ext4", "mount", "umount"):
+        if shutil.which(tool) is None:
+            return f"required tool not found in PATH: {tool}"
+    targets_res = _run_cmd(["dmsetup", "targets"], check=False)
+    if targets_res.returncode != 0:
+        detail = (targets_res.stderr or targets_res.stdout or "").strip()
+        return f"dmsetup targets failed (rc={targets_res.returncode}): {detail or 'device-mapper unavailable'}"
+    target_names = {
+        line.split()[0]
+        for line in (targets_res.stdout or "").splitlines()
+        if line.strip()
+    }
+    if "delay" not in target_names:
+        modprobe = shutil.which("modprobe")
+        if modprobe is not None:
+            _run_cmd([modprobe, "dm-delay"], check=False)
+            targets_res = _run_cmd(["dmsetup", "targets"], check=False)
+            target_names = {
+                line.split()[0]
+                for line in (targets_res.stdout or "").splitlines()
+                if line.strip()
+            }
+        if "delay" not in target_names:
+            return "dm_delay target is not available in host kernel"
+    return None
+
+
 @contextmanager
 def managed_workspace(
     *,
@@ -341,6 +423,7 @@ def managed_workspace(
     image_size_gb: int,
     read_delay_ms: int,
     write_delay_ms: int,
+    require_dm_delay: bool = False,
 ):
     """Yield (workspace_path, disk_info_dict) and guarantee clean teardown on exit/signal."""
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -360,6 +443,22 @@ def managed_workspace(
     mounted = False
 
     try:
+        fallback_reason: str | None = None
+        if use_dm_delay:
+            fallback_reason = _check_dm_delay_unavailable_reason()
+            if fallback_reason is not None:
+                if require_dm_delay:
+                    raise RuntimeError(
+                        f"--require-dm-delay set, but dm-delay is unavailable: {fallback_reason}"
+                    )
+                print(
+                    f"[WARN] dm-delay unavailable ({fallback_reason}); "
+                    "falling back to direct-fs mode (pass --require-dm-delay to fail hard).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                use_dm_delay = False
+
         if not use_dm_delay:
             if work_dir is not None:
                 work_dir = work_dir.resolve()
@@ -368,19 +467,16 @@ def managed_workspace(
             else:
                 target = Path(tempfile.mkdtemp(prefix="ma-soak-run-"))
             created_temp_root = target
-            yield target, {
+            disk_info: dict[str, Any] = {
                 "mode": "direct-fs",
                 "readDelayMs": 0,
                 "writeDelayMs": 0,
                 "mountPath": str(target),
             }
+            if fallback_reason is not None:
+                disk_info["fallbackReason"] = fallback_reason
+            yield target, disk_info
             return
-
-        if os.geteuid() != 0:
-            raise RuntimeError("--use-dm-delay requires root privileges (or pass --no-dm-delay)")
-        for tool in ("losetup", "dmsetup", "blockdev", "mkfs.ext4", "mount", "umount"):
-            if shutil.which(tool) is None:
-                raise RuntimeError(f"required tool not found in PATH: {tool}")
 
         base_dir = work_dir.resolve() if work_dir is not None else Path(tempfile.gettempdir())
         base_dir.mkdir(parents=True, exist_ok=True)
@@ -415,7 +511,7 @@ def managed_workspace(
         }
     finally:
         # Always tear down mount -> dmsetup -> losetup -> backing image in strict order.
-        if mounted and mount_dir is not None:
+        if mount_dir is not None and (mounted or os.path.ismount(mount_dir)):
             _run_cmd(["sync"], check=False)
             um = _run_cmd(["umount", str(mount_dir)], check=False)
             if um.returncode != 0:
@@ -1304,6 +1400,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **cache_stats_rollup drift**: `{report['audit']['cacheRollupDiff'] or 'ZERO DRIFT'}`",
         f"- **Non-terminal external_ingest_logs**: `{report['audit']['nonTerminalIngestLogs']}` "
         f"(total rows: `{report['audit']['totalIngestLogs']}`)",
+        f"- **shelf_revision.bulk_mode**: `{report['audit'].get('shelfRevisionBulkMode')}`",
+        f"- **series.books_count drift rows**: `{report['audit'].get('seriesBooksCountDrift', 0)}`",
     ]
     if report["failures"]:
         lines += ["", "## Failures", ""]
@@ -1324,6 +1422,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     disk_group = parser.add_mutually_exclusive_group()
     disk_group.add_argument("--use-dm-delay", dest="use_dm_delay", action="store_true", default=True)
     disk_group.add_argument("--no-dm-delay", dest="use_dm_delay", action="store_false")
+    parser.add_argument(
+        "--require-dm-delay",
+        action="store_true",
+        default=False,
+        help="Fail hard instead of falling back to direct-fs when dm-delay is unavailable",
+    )
     parser.add_argument("--dm-read-delay-ms", type=int, default=10)
     parser.add_argument("--dm-write-delay-ms", type=int, default=14)
     parser.add_argument("--image-size-gb", type=int, default=30)
@@ -1344,6 +1448,7 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         image_size_gb=args.image_size_gb,
         read_delay_ms=args.dm_read_delay_ms,
         write_delay_ms=args.dm_write_delay_ms,
+        require_dm_delay=args.require_dm_delay,
     ) as (workspace, disk_info):
         fixture_dir = workspace / "fixture"
         archives_dir = fixture_dir / "archives"

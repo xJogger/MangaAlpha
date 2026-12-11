@@ -509,9 +509,34 @@ test('extended-verify.yml Classify changed paths script accurately filters reade
     );
 
     // 9. Workflow file change itself -> both true
-    writeAndCommit(['.github/workflows/extended-verify.yml'], 'workflow');
+    const wfSha = writeAndCommit(['.github/workflows/extended-verify.yml'], 'workflow');
     assert.deepEqual(
       runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: dbSha }),
+      { should_run_reader: 'true', should_run_android: 'true' }
+    );
+
+    // 10. Empty diff (identical base and HEAD) -> both false with clean exit
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: wfSha }),
+      { should_run_reader: 'false', should_run_android: 'false' }
+    );
+
+    // 11. git diff failure -> conservative fail-open enables both suites
+    const fakeBin = path.join(tmpDir, 'fake-bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const fakeGit = path.join(fakeBin, 'git');
+    fs.writeFileSync(
+      fakeGit,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "diff" ]]; then exit 1; fi\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    assert.deepEqual(
+      runFilter({
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        EVENT_NAME: 'pull_request',
+        PR_BASE_SHA: dbSha,
+      }),
       { should_run_reader: 'true', should_run_android: 'true' }
     );
   } finally {
