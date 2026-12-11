@@ -183,6 +183,32 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 		request("blocked", path+scoped, bareETag, http.StatusNotFound)
 	}
 
+	// Chrome 160+ forces network revalidation when Vary names Authorization.
+	// Verify Cookie-authenticated cover requests omit Authorization from Vary
+	// while keeping Cookie/X-Auth-Token/X-API-Key/X-FK115-User-Id.
+	rawSession, _, err := f.store.CreateSessionForUser(ctx, reader.ID, reader.Username, true, "Test Browser")
+	if err != nil {
+		t.Fatalf("CreateSessionForUser: %v", err)
+	}
+	for _, path := range []string{seriesPath + scoped, bookPath + scoped} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: rawSession})
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("cookie cover %s status=%d want 200", path, rec.Code)
+		}
+		vary := rec.Header().Get("Vary")
+		if strings.Contains(vary, "Authorization") {
+			t.Fatalf("cookie cover %s Vary unexpectedly included Authorization: %q", path, vary)
+		}
+		for _, want := range []string{"Cookie", "X-Auth-Token", "X-API-Key", "X-FK115-User-Id"} {
+			if !strings.Contains(vary, want) {
+				t.Fatalf("cookie cover %s Vary missing %s: %q", path, want, vary)
+			}
+		}
+	}
+
 	cover := request("reader", seriesPath, "", http.StatusOK)
 	derived, err := os.ReadFile(filepath.Join(root, ".thumbs", ref+".jpg"))
 	cfg, kind, decodeErr := image.DecodeConfig(bytes.NewReader(cover.Body.Bytes()))

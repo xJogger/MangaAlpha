@@ -935,7 +935,7 @@ func (s *Server) writeKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 		variant = "-lowbw"
 	}
 	etag := `"` + pageDigest(data) + variant + `"`
-	w.Header().Add("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+	writePrivateAuthVary(w, r, principal)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("ETag", etag)
 	if matchesETag(r, etag, false) {
@@ -1085,11 +1085,26 @@ func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Requ
 	s.writeUncachedPlaceholder(w)
 }
 
+func writePrivateAuthVary(w http.ResponseWriter, r *http.Request, principal authPrincipal) {
+	// Starting in Chromium 160, naming Authorization in Vary forces network
+	// revalidation on every HTTP cache lookup (ignoring fresh max-age and
+	// rejecting only-if-cached), even for Cookie-authenticated browser sessions
+	// that never send Authorization. Because session cookies / X-Auth-Token take
+	// precedence over Authorization in authenticateRequest and cacheable image
+	// URLs are user-scoped via ?u=<principal.UserID>, omit Authorization from
+	// Vary when authenticated by session without an Authorization header.
+	if principal.Method == "session" && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+		w.Header().Add("Vary", "Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+		return
+	}
+	w.Header().Add("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+}
+
 func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data thumbnail.Data) {
 	principal, _ := s.currentPrincipal(r)
 	q := r.URL.Query()
 	uid := q.Get("u")
-	w.Header().Add("Vary", "Cookie, Authorization, X-Auth-Token, X-API-Key, X-FK115-User-Id")
+	writePrivateAuthVary(w, r, principal)
 	showNSFW := s.store.ShowNSFW(r.Context())
 	sum := sha256.Sum256(data.Bytes)
 	etag := fmt.Sprintf(`W/"%x-%t"`, sum[:8], showNSFW)

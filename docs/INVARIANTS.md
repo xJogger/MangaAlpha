@@ -115,6 +115,12 @@
 - **破坏后果**：热切新端口后所有新旧 SSE 客户端永久断联；热切换与退出并发竞态时残留监听端口或触发 `-race` 数据竞争；托管模式误改监听端口导致容器或外部映射失联；慢连接下载触发退出超时后导致缓存刷新/SQLite 关闭被强杀或在线自升级无谓失败。
 - **守卫单测**：`TestPortHotSwapSuccessSSEAndPersistence`、`TestPortHotSwapPortInUseAndInvalidPort`、`TestPortHotSwapManagedLocking`、`TestPortHotSwapConcurrentWithShutdownNoListenerLeak`（`internal/app/port_hotswap_test.go`）、`TestAppCloseWithoutShutdownStopsActiveListener`（`internal/app/wiring_test.go`）。
 
+### 3.6 纯会话 Cookie 图片/封面私有缓存 `Vary` 严禁输出 `Authorization`（Chrome 160+ HTTP 缓存兼容）
+- **隐藏假设**：Chromium 160+ 将响应头 `Vary: Authorization` 视为强制联网重验证（即使 `Cache-Control: private, max-age=3600` 仍在新鲜期内且请求未带 `Authorization`，也会忽略强缓存并使 `only-if-cached` 报 `ERR_CACHE_MISS`）。鉴于 `authenticateRequest` 始终优先采用会话 Cookie / `X-Auth-Token` 且可缓存页图/封面 URL 均经 `?u=<principal.UserID>` 绑定用户作用域，`writePrivateAuthVary`（`internal/httpserver/komga.go`）在 `principal.Method == "session"` 且请求未携带 `Authorization` 头时仅输出 `Vary: Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id`；携带 `Authorization` 或走 Basic/API Key 鉴权时仍保留 `Authorization`。
+- **易冲突改动**：在 `writeKomgaPageImage` / `writeKomgaCover` 中无条件硬编码 `Vary: Cookie, Authorization, ...`。
+- **破坏后果**：Chrome 160+ 浏览器用户在阅读器翻页与跨页回看书架/详情时私有 HTTP 磁盘缓存全面失效，每次命中都回源重验证，同时触发云端 Chromium 160 Playwright E2E（`progress.e2e.py` `paged_switch`）失败。
+- **守卫单测**：`TestPageImageCacheHeaders`（`internal/httpserver/low_bandwidth_test.go`）、`web/reader/progress.e2e.py`（`paged_switch`）、`web/reader/series_detail.e2e.py`。
+
 ---
 
 ## 4. 联合库（OverlayFS）状态一致性

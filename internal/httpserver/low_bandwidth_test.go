@@ -301,4 +301,41 @@ func TestKomgaPageUserScopedCache(t *testing.T) {
 	if lowTag == originalTag || !strings.HasSuffix(lowTag, `-lowbw"`) || strings.HasSuffix(originalTag, `-lowbw"`) {
 		t.Fatalf("original ETag=%q, low-bandwidth ETag=%q", originalTag, lowTag)
 	}
+
+	// Chrome 160+ forces network revalidation whenever Vary includes Authorization.
+	// Verify Cookie-authenticated browser sessions omit Authorization from Vary on
+	// page images while keeping all other auth/user headers, and requests carrying
+	// an Authorization header retain Authorization in Vary.
+	rawSession, _, err := f.store.CreateSessionForUser(t.Context(), reader.ID, reader.Username, true, "Test Browser")
+	if err != nil {
+		t.Fatalf("CreateSessionForUser: %v", err)
+	}
+	parseVary := func(h http.Header) map[string]bool {
+		m := make(map[string]bool)
+		for _, name := range strings.Split(strings.Join(h.Values("Vary"), ","), ",") {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				m[http.CanonicalHeaderKey(trimmed)] = true
+			}
+		}
+		return m
+	}
+	cookieReq := httptest.NewRequest(http.MethodGet, scoped, nil)
+	cookieReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: rawSession})
+	cookieRec := f.serve(t, cookieReq, http.StatusOK)
+	varyCookie := parseVary(cookieRec.Header())
+	if varyCookie["Authorization"] {
+		t.Fatalf("%s cookie session Vary unexpectedly included Authorization: %v", scoped, cookieRec.Header().Values("Vary"))
+	}
+	for _, want := range []string{"Cookie", "X-Auth-Token", "X-Api-Key", "X-Fk115-User-Id"} {
+		if !varyCookie[want] {
+			t.Fatalf("%s cookie session Vary missing %s: %v", scoped, want, cookieRec.Header().Values("Vary"))
+		}
+	}
+	mixedReq := httptest.NewRequest(http.MethodGet, scoped, nil)
+	mixedReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: rawSession})
+	mixedReq.SetBasicAuth("reader", v33TestPassword)
+	mixedRec := f.serve(t, mixedReq, http.StatusOK)
+	if !parseVary(mixedRec.Header())["Authorization"] {
+		t.Fatalf("%s mixed cookie+Authorization request Vary missing Authorization: %v", scoped, mixedRec.Header().Values("Vary"))
+	}
 }
