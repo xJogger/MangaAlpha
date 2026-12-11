@@ -18,6 +18,7 @@ from playwright.sync_api import expect, sync_playwright
 fixtures = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
 temporary_server = fixtures["temporary_server"]
 png_page = fixtures["png_page"]
+launch_e2e_browser = fixtures["launch_e2e_browser"]
 
 
 def seed(context, origin, root):
@@ -70,21 +71,23 @@ def seed(context, origin, root):
     return sid, volume_82["id"]
 
 
-def verify(context, origin, sid, bid):
+def verify(context, origin, sid, bid, browser_name="chromium"):
     page = context.new_page()
     requests, errors = [], []
     page.on("request", lambda request: requests.append(request.url))
     page.on("pageerror", lambda error: errors.append(str(error)))
-    cdp = context.new_cdp_session(page)
-    cdp.send("Network.enable")
     paths, network_status = {}, {}
+    cdp = None
+    if browser_name == "chromium":
+        cdp = context.new_cdp_session(page)
+        cdp.send("Network.enable")
 
-    def record_request(event):
-        paths[event["requestId"]] = urlsplit(event["request"]["url"]).path
+        def record_request(event):
+            paths[event["requestId"]] = urlsplit(event["request"]["url"]).path
 
-    cdp.on("Network.requestWillBeSent", record_request)
-    cdp.on("Network.responseReceivedExtraInfo",
-           lambda event: network_status.update({event["requestId"]: event["statusCode"]}))
+        cdp.on("Network.requestWillBeSent", record_request)
+        cdp.on("Network.responseReceivedExtraInfo",
+               lambda event: network_status.update({event["requestId"]: event["statusCode"]}))
 
     page.goto(origin)
     card = page.locator(f'#home-updated a[href="/series/{sid}"]').first
@@ -110,9 +113,12 @@ def verify(context, origin, sid, bid):
     expect(page.locator("#series-books-more-bar")).to_contain_text("60 / 130")
     expect(page.locator("#series-cover-img")).to_have_js_property("src", cover_url)
     page.wait_for_function("document.getElementById('series-cover-img').naturalWidth > 0")
-    cache_hits = [network_status[rid] for rid, path in paths.items()
-                  if path.endswith("/thumbnail") and rid in network_status]
-    assert cache_hits == [], f"warm navigation transferred the cover again: {cache_hits}"
+    if cdp is not None:
+        cache_hits = [network_status[rid] for rid, path in paths.items()
+                      if path.endswith("/thumbnail") and rid in network_status]
+        assert cache_hits == [], f"warm navigation transferred the cover again: {cache_hits}"
+    else:
+        print(f"SKIP (chromium-only CDP probe: warm thumbnail network transfer check on {browser_name})")
     assert not any(url.endswith("/admin/api/auth/status") for url in requests)
     assert not any("maintOnly=1" in url for url in requests)
     print("Warm shelf navigation issued zero auth/status requests and zero thumbnail network transfers")
@@ -145,9 +151,12 @@ def verify(context, origin, sid, bid):
     network_status.clear()
     page.goto(origin)
     expect(card).to_be_visible()
-    transfers = {path: network_status[rid] for rid, path in paths.items()
-                 if path in ("/ui/app.js", "/ui/app.css") and rid in network_status}
-    assert not transfers, transfers
+    if cdp is not None:
+        transfers = {path: network_status[rid] for rid, path in paths.items()
+                     if path in ("/ui/app.js", "/ui/app.css") and rid in network_status}
+        assert not transfers, transfers
+    else:
+        print(f"SKIP (chromium-only CDP probe: immutable asset transfer check on {browser_name})")
 
     page.goto(f"/series/{sid}")
     page.reload()
@@ -233,10 +242,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mangaalpha-detail-e2e-") as directory:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin, sync_playwright() as playwright:
-            browser = playwright.chromium.launch(args=["--no-proxy-server"])
+            browser_name, browser = launch_e2e_browser(playwright)
             context = browser.new_context(base_url=origin)
             sid, bid = seed(context, origin, root)
-            verify(context, origin, sid, bid)
+            verify(context, origin, sid, bid, browser_name=browser_name)
             context.close()
             browser.close()
 

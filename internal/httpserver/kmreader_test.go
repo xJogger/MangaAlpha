@@ -18,7 +18,7 @@ import (
 
 func newKMReaderTestServer(t *testing.T, claim bool) (*Server, *database.Store) {
 	t.Helper()
-	store, err := database.Open(t.TempDir() + "/kmreader.db")
+	store, err := database.OpenTestStore(t, t.TempDir()+"/kmreader.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +33,7 @@ func newKMReaderTestServer(t *testing.T, claim bool) (*Server, *database.Store) 
 }
 
 func TestKMReaderGlobalClientSettingsUnauthenticated(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, false)
 	handler := srv.Handler()
 
@@ -72,6 +73,7 @@ func TestKMReaderGlobalClientSettingsUnauthenticated(t *testing.T) {
 }
 
 func TestKMReaderUsersMeSessionMintAndNoDuplicateRows(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 
@@ -178,6 +180,7 @@ func TestKMReaderUsersMeSessionMintAndNoDuplicateRows(t *testing.T) {
 }
 
 func TestKMReaderV2APIKeysLifecycleAndSecurity(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 	ctx := t.Context()
@@ -328,6 +331,7 @@ func TestKMReaderV2APIKeysLifecycleAndSecurity(t *testing.T) {
 }
 
 func TestKMReaderLogoutAndGETCSRFProtection(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 	ctx := t.Context()
@@ -444,6 +448,7 @@ func TestKMReaderLogoutAndGETCSRFProtection(t *testing.T) {
 }
 
 func TestKMReaderDashboardSeriesNewUpdatedAndBooksOnDeck(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 	ctx := t.Context()
@@ -613,6 +618,7 @@ VALUES(?,?,?,?,?,?,1024,'',?,?,?,?,?,'scan')`,
 }
 
 func TestKMReaderRootSSEAuthAndStream(t *testing.T) {
+	t.Parallel()
 	srv, _ := newKMReaderTestServer(t, true)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -665,6 +671,7 @@ func TestKMReaderRootSSEAuthAndStream(t *testing.T) {
 }
 
 func TestKMReaderSortAliasAndUnpagedListLimits(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 	ctx := t.Context()
@@ -747,6 +754,7 @@ func TestKMReaderSortAliasAndUnpagedListLimits(t *testing.T) {
 }
 
 func TestKMReaderRecursiveFilterTreeConditions(t *testing.T) {
+	t.Parallel()
 	srv, store := newKMReaderTestServer(t, true)
 	handler := srv.Handler()
 	ctx := t.Context()

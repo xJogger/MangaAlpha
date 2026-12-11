@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from mock_webdav import DAV, STAT_KEYS, serve_in_thread
-from perf_bench import (DATABASE, Results, admin_suite, classify, cold_copy, json_report,
+from perf_bench import (DATABASE, Results, admin_suite, arguments, classify, cold_copy,
+                        exit_code_for_report, json_report, main as perf_main,
                         markdown_report, percentile, run_order, run_version, structural_gate)
 
 
@@ -314,6 +315,84 @@ class ResultTest(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT version FROM zip_indexes").fetchone()[0], "old")
                     self.assertEqual(db.execute("SELECT size FROM cache_entries").fetchone()[0], 100)
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM downurl_cache").fetchone()[0], 0)
+
+    def test_timing_regression_policy_fail_vs_warn(self):
+        # Timing-only REGRESSION report (all structural gates OK).
+        reg_results = Results()
+        for n, pairs in enumerate(((400, 525), (400, 400), (400, 525)), 1):
+            for version, duration in zip(("baseline", "candidate"), pairs):
+                reg_results.record("lan", "home", version, n, [
+                    ("first_card", "browser", "ms", [duration]),
+                ], {"rangeBytes": 0})
+        reg_report = reg_results.report("smoke", 3, True)
+        self.assertEqual(reg_report["status"], "REGRESSION")
+
+        # Structural FAIL report (must fail under both fail and warn policies).
+        fail_results = Results()
+        fail_results.record("wan", "series.big", "candidate", 1, [
+            ("details_visible", "browser", "ms", [120]),
+        ], failures=["archive_read_during_browse"])
+        fail_report = fail_results.report("smoke", 1, False)
+        self.assertEqual(fail_report["status"], "FAIL")
+
+        # Clean OK report.
+        ok_results = Results()
+        ok_results.record("lan", "home", "candidate", 1, [
+            ("first_card", "browser", "ms", [100]),
+        ])
+        ok_report = ok_results.report("smoke", 1, False)
+        self.assertEqual(ok_report["status"], "OK")
+
+        # Default CLI policy must remain 'fail' for backwards compatibility.
+        parsed_default = arguments(["--candidate-binary", "/tmp/bin", "--fixture-dir", "/tmp/fix"])
+        self.assertEqual(parsed_default.timing_regression_policy, "fail")
+        parsed_warn = arguments([
+            "--candidate-binary", "/tmp/bin", "--fixture-dir", "/tmp/fix",
+            "--timing-regression-policy", "warn",
+        ])
+        self.assertEqual(parsed_warn.timing_regression_policy, "warn")
+
+        # Exit code matrix.
+        self.assertEqual(exit_code_for_report(fail_report, "fail"), 1)
+        self.assertEqual(exit_code_for_report(fail_report, "warn"), 1)
+        self.assertEqual(exit_code_for_report(reg_report, "fail"), 1)
+        self.assertEqual(exit_code_for_report(reg_report, "warn"), 0)
+        self.assertEqual(exit_code_for_report(ok_report, "fail"), 0)
+        self.assertEqual(exit_code_for_report(ok_report, "warn"), 0)
+
+        # Markdown rendering: warn + REGRESSION adds top > [!WARNING] summary block.
+        md_warn_reg = markdown_report(reg_report, timing_regression_policy="warn")
+        self.assertTrue(md_warn_reg.startswith("> [!WARNING]\n"), md_warn_reg[:200])
+        self.assertIn("lan / home / first_card (ms)", md_warn_reg)
+        self.assertIn("🟡 REGRESSION (WARN)", md_warn_reg)
+        self.assertNotIn("> [!WARNING]", markdown_report(reg_report, timing_regression_policy="fail"))
+        self.assertNotIn("> [!WARNING]", markdown_report(fail_report, timing_regression_policy="warn"))
+        self.assertNotIn("> [!WARNING]", markdown_report(ok_report, timing_regression_policy="warn"))
+
+        # End-to-end main() CLI verification across FAIL / REGRESSION / OK under warn & fail.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for label, report, policy, want_rc, want_warn in (
+                ("fail-warn", fail_report, "warn", 1, False),
+                ("fail-fail", fail_report, "fail", 1, False),
+                ("reg-warn", reg_report, "warn", 0, True),
+                ("reg-fail", reg_report, "fail", 1, False),
+                ("ok-warn", ok_report, "warn", 0, False),
+            ):
+                out_md = root / f"{label}.md"
+                out_json = root / f"{label}.json"
+                with patch("perf_bench.benchmark", return_value=report):
+                    rc = perf_main([
+                        "--candidate-binary", str(root / "bin"),
+                        "--fixture-dir", str(root / "fix"),
+                        "--timing-regression-policy", policy,
+                        "--out-md", str(out_md),
+                        "--out-json", str(out_json),
+                    ])
+                self.assertEqual(rc, want_rc, label)
+                md_text = out_md.read_text(encoding="utf-8")
+                self.assertEqual(md_text.startswith("> [!WARNING]\n"), want_warn, label)
+                self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["status"], report["status"])
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import (
 // immediately after the client receives ": connected" never loses the event
 // under concurrent load (regression test for subscribe-after-flush race).
 func TestKomgaSSESubscribesBeforeConnectedFlush(t *testing.T) {
-	store, err := database.Open(t.TempDir() + "/sse.db")
+	store, err := database.OpenTestStore(t, t.TempDir()+"/sse.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestKomgaSSESubscribesBeforeConnectedFlush(t *testing.T) {
 }
 
 func TestHistoryRouteAndTimelineBooksQuery(t *testing.T) {
-	store, err := database.Open(t.TempDir() + "/history.db")
+	store, err := database.OpenTestStore(t, t.TempDir()+"/history.db")
 	if err != nil {
 		t.Fatal(err)
 	}

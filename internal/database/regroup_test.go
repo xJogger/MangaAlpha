@@ -116,6 +116,7 @@ func assertRegroupState(t *testing.T, store *Store, bookID, seriesID, parentCID,
 }
 
 func TestRegroupLibraryOneShotRoundTrip(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	lib := Library{ID: "regroup", Name: "Root", RootCID: "root", Enabled: true}
@@ -186,6 +187,7 @@ WHERE s.library_id=? AND s.one_shot=1 AND sm.is_nsfw=1`, lib.ID).Scan(&count); e
 }
 
 func TestRegroupLibraryOneShotLegacyAndRollback(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	lib := Library{ID: "legacy", Name: "Root", RootCID: "root", Enabled: true}
@@ -228,6 +230,7 @@ func TestRegroupLibraryOneShotLegacyAndRollback(t *testing.T) {
 }
 
 func TestUnionRegroupMovesCatalogStateByStablePhysicalBook(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	for _, lib := range []Library{
@@ -287,6 +290,7 @@ func TestUnionRegroupMovesCatalogStateByStablePhysicalBook(t *testing.T) {
 }
 
 func TestCommitLibraryScanRejectsStaleOneShotShape(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	if err := store.UpsertLibrary(ctx, Library{ID: "lib", RootCID: "root", Enabled: true, OneshotsDirectory: "Short"}); err != nil {
@@ -306,6 +310,7 @@ VALUES('stale','wrong-shape','lib','dir','Short','Root/Short',0,'time','time');`
 }
 
 func TestUnionRegroupMatchesSharedReplicaAfterWinnerChanges(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	for _, name := range []string{"First", "Backup", "New"} {
@@ -351,6 +356,7 @@ func assertRegroupRecord(t *testing.T, store *Store, query string, args ...any) 
 }
 
 func TestRegroupLiteralBackslashInFilename(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	lib := Library{ID: "files", RootCID: "files", Name: "Root", Enabled: true}
@@ -371,6 +377,7 @@ func TestRegroupLiteralBackslashInFilename(t *testing.T) {
 }
 
 func TestUnionRegroupMixedRuleAndExistingBookState(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	for _, name := range []string{"Upper", "Lower"} {
@@ -457,6 +464,7 @@ VALUES('admin',?,?,0,1,'2026-01-04T00:00:00Z'),('reader',?,?,0,2,'2026-01-04T00:
 }
 
 func TestUnionRegroupKeepsDistinctFileAndDirectorySeriesIDs(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	lib := Library{ID: "source", Name: "Root", RootCID: "root", Enabled: true}

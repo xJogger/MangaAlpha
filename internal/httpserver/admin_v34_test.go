@@ -154,6 +154,7 @@ func (f adminV34Fixture) assertCoverPathsPrivate(t *testing.T, rec *httptest.Res
 }
 
 func TestAdminV34SeriesOneShot(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "single", "single-book", false)
@@ -211,6 +212,7 @@ func TestAdminV34SeriesOneShot(t *testing.T) {
 }
 
 func TestAdminV34BookCustomCover(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "book", false)
@@ -328,6 +330,7 @@ func TestAdminV34BookCustomCover(t *testing.T) {
 }
 
 func TestAdminV34BookSummaryHidesNSFWBangumiIDWhenDisabled(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "book", false)
@@ -363,6 +366,7 @@ func TestAdminV34BookSummaryHidesNSFWBangumiIDWhenDisabled(t *testing.T) {
 }
 
 func TestAdminV34BookCoverSource(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "book", false)
@@ -383,6 +387,7 @@ func TestAdminV34BookCoverSource(t *testing.T) {
 }
 
 func TestAdminV34BookCustomCoverActivatesFromExternal(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "book", false)
@@ -447,6 +452,7 @@ func TestAdminV34BookCustomCoverActivatesFromExternal(t *testing.T) {
 }
 
 func TestAdminV34BookComicInfoRefreshAndRichDetail(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.comicArchive(t, "catalog", "series", "book")
@@ -534,6 +540,7 @@ func (f adminV34Fixture) waitMaintenance(t *testing.T, id string) maintenance.Ru
 }
 
 func TestAdminV34BatchMaintenance(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "hidden", "Hidden", false)
 	f.user(t, "reader", false, "hidden")
@@ -623,6 +630,7 @@ func TestAdminV34BatchMaintenance(t *testing.T) {
 }
 
 func TestAdminV34MaintenanceDuplicateAndLegacy(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.comicArchive(t, "catalog", "series", "book")
@@ -659,6 +667,7 @@ func TestAdminV34MaintenanceDuplicateAndLegacy(t *testing.T) {
 }
 
 func TestAdminV34EffectiveBookCoverUsesExistingCaches(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	ctx := t.Context()
 	f.library(t, "catalog", "Catalog", true)
@@ -792,6 +801,7 @@ func TestAdminV34EffectiveBookCoverUsesExistingCaches(t *testing.T) {
 }
 
 func TestBookCoverUnreadableCacheDoesNotFailDetailOrMutations(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "local", "Local", true)
 	f.book(t, "local", "series", "book", false)
@@ -828,6 +838,7 @@ func TestBookCoverUnreadableCacheDoesNotFailDetailOrMutations(t *testing.T) {
 }
 
 func TestAdminV34CachedCoverAfterManagedSourceMove(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	ctx := t.Context()
 	root := filepath.Join(f.dir, "extmeta")

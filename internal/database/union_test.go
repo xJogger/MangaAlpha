@@ -34,7 +34,8 @@ func TestNormalizeUnionSeriesPath(t *testing.T) {
 }
 
 func TestUnionLibraryOverlayInheritanceWritebackAndDissolve(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +231,8 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestUnionRefreshDiffZeroMutationAndWinningSourceZipInvalidation(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union_diff.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union_diff.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,6 +364,7 @@ VALUES('bb2','sb','lib_b','f2','900','02.cbz',3000,'pk2',?,?,2,?,?,'s2')`, t2, t
 }
 
 func TestMigrateLegacyShelfRevisionWithoutBulkMode(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "legacy_v22.db")
 	// Simulate an existing v2.2 DB whose shelf_revision has only (id, catalog, progress).
 	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
@@ -396,7 +399,8 @@ INSERT INTO shelf_revision VALUES(1, 42, 7);
 }
 
 func TestUnionZipIndexInheritSameSizeOnly(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union_zip_size.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union_zip_size.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +465,8 @@ INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,
 }
 
 func TestUnionSubLibraryLegacyIDTransparentResolution(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union_alias.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union_alias.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,8 +553,9 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "mixed-union.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "mixed-union.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,6 +634,7 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 }
 
 func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx := t.Context()
 	for _, name := range []string{"Upper", "Lower"} {
@@ -669,8 +676,9 @@ func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
 }
 
 func TestUnionRefreshInheritsBookMetadataIncrementally(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "union_book_meta.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union_book_meta.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,6 +843,7 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestUnionLargeIncrementalRefreshMatchesSingleTransaction(t *testing.T) {
+	t.Parallel()
 	const existingBooks, addedBooks = 1200, 125
 	type projection struct {
 		volume, sources, title, comicInfo string
@@ -1019,6 +1028,7 @@ FROM books b LEFT JOIN book_metadata bm ON bm.book_id=b.id WHERE b.library_id=? 
 }
 
 func TestUpdateUnionLibraryRenameOnlySkipsRefresh(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, member := range []string{"m1", "m2"} {
@@ -1083,6 +1093,7 @@ VALUES('b2','s2','m2','f2','w2','01.cbz',100,'',1,?,?,'scan');`, now, now, now, 
 }
 
 func TestUnionInheritsBindingsCoversZipVersionProgressTombstonesAndVolumeNSFW(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, member := range []string{"top", "bot"} {
@@ -1277,8 +1288,9 @@ VALUES('b_top_a1','phys-top-a1:zip:100:sha-a1:2026-01-02T03:04:05Z',1,?,4200,?,?
 }
 
 func TestUnionChunkedProgressInheritAtomicTombstoneGuard(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "union-tombstone-guard.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union-tombstone-guard.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

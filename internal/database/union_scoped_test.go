@@ -229,6 +229,7 @@ VALUES('admin',?,?,'2026-02-10T00:00:00Z')`, uBookB2, uWorkB)
 }
 
 func TestRefreshUnionSeriesKeysMatchesFullRefreshSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	scopedStore := openR1AStore(t)
 	fullStore := openR1AStore(t)
@@ -262,6 +263,7 @@ func TestRefreshUnionSeriesKeysMatchesFullRefreshSnapshot(t *testing.T) {
 }
 
 func TestRefreshUnionSeriesKeysQueryPlanGates(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "m1", true)
@@ -339,6 +341,7 @@ WHERE ub.id IN (?,?)`,
 }
 
 func TestRefreshUnionSeriesKeysThresholdsFallbackAndNoop(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "m1", true)
@@ -394,6 +397,7 @@ func TestRefreshUnionSeriesKeysThresholdsFallbackAndNoop(t *testing.T) {
 }
 
 func TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 

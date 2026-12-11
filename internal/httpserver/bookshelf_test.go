@@ -15,8 +15,9 @@ import (
 )
 
 func TestBookshelfVersionsAndMergedSelectionPreferMostBooks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	store, err := database.Open(filepath.Join(t.TempDir(), "bookshelf_versions.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "bookshelf_versions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +283,8 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,updated_
 }
 
 func TestBookshelfVersionsQueryPlans(t *testing.T) {
-	store, err := database.Open(filepath.Join(t.TempDir(), "versions.db"))
+	t.Parallel()
+	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "versions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

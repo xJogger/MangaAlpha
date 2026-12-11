@@ -128,6 +128,8 @@ test('perf-bench.yml triggers on v*.*.0 tags and workflow_dispatch, uses resolve
   assert.match(afterParamsSection, /steps\.params\.outputs\.should_run == 'true'/);
   assert.match(afterParamsSection, /steps\.params\.outputs\.run_e2e == 'true'/);
   assert.match(afterParamsSection, /steps\.params\.outputs\.baseline_ref != ''/);
+  assert.match(afterParamsSection, /--timing-regression-policy warn/);
+  assert.match(afterParamsSection, /PYTHONUNBUFFERED=1 python3 scripts\/perf\/perf_bench\.py/);
   assert.match(afterParamsSection, /name:\s*perf-report-\$\{\{\s*steps\.params\.outputs\.scale\s*\}\}/);
 });
 
@@ -278,37 +280,65 @@ test('perf-bench.yml Resolve benchmark parameters script resolves push tags, ski
   }
 });
 
-test('extended-verify.yml runs parallel G1 reader Playwright E2E (all 5 suites) and G2 Android unit/Roborazzi tests on v*.*.* tags with zero secrets', () => {
+test('extended-verify.yml uses concurrency, smart path filtering, 3-browser Playwright matrix, and aligned Android unit tests with zero secrets', () => {
   const verifyYml = readRepoFile('.github/workflows/extended-verify.yml');
   const androidPkgYml = readRepoFile('.github/workflows/android-package.yml');
 
   assertBasicYamlStructure('.github/workflows/extended-verify.yml', verifyYml);
-  assertReleaseTagAndDispatchTriggers('.github/workflows/extended-verify.yml', verifyYml, 'v*.*.*');
 
   assert.match(verifyYml, /^name:\s*Extended Verification$/m);
   assert.match(verifyYml, /^permissions:\r?\n\s+contents:\s*read$/m);
   assert.equal(/secrets\./.test(verifyYml), false, 'extended-verify.yml must not reference any secrets');
-  assert.equal(
-    (verifyYml.match(/\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\$/g) || []).length >= 2,
-    true,
-    'extended-verify.yml gate checks must accept all stable v*.*.* release tags'
-  );
 
+  // Triggers: push (main, chore/test-arch-*, v*.*.* tags), pull_request, workflow_dispatch
   const onSection = extractTopLevelSection(verifyYml, 'on');
+  assert.match(onSection, /^\s+push:/m);
+  assert.match(onSection, /^\s+branches:\r?\n[\s\S]*?- ["']main["']/m);
+  assert.match(onSection, /^\s+branches:\r?\n[\s\S]*?- ["']chore\/test-arch-\*["']/m);
+  assert.match(onSection, /^\s+tags:\r?\n\s+- ["']v\*\.\*\.\*["']/m);
+  assert.match(onSection, /^\s+pull_request:/m);
+  assert.match(onSection, /^\s+workflow_dispatch:/m);
   assert.match(onSection, /^\s+run_reader_e2e:/m);
   assert.match(onSection, /^\s+run_android_unit:/m);
 
-  // Two parallel jobs with no cross-job needs
-  const jobsSection = extractTopLevelSection(verifyYml, 'jobs');
-  assert.match(jobsSection, /^  reader-e2e:/m);
-  assert.match(jobsSection, /^  android-unit:/m);
-  assert.equal(/^\s+needs:/m.test(jobsSection), false, 'reader-e2e and android-unit must run in parallel without needs');
+  // Concurrency group protects main and release tags from cancellation
+  const concurrencySection = extractTopLevelSection(verifyYml, 'concurrency');
+  assert.match(concurrencySection, /cancel-in-progress:\s*\$\{\{\s*github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/tags\/v'\)\s*\}\}/);
 
-  // G1: reader-e2e requirements (all 5 Playwright E2E suites)
-  assert.match(verifyYml, /timeout-minutes:\s*25/);
-  assert.match(verifyYml, /bash scripts\/build-reader\.sh/);
-  assert.match(verifyYml, /CGO_ENABLED=0 go build -o \/tmp\/mangaalpha \.\/cmd\/server/);
-  assert.match(verifyYml, /python3 -m playwright install --with-deps chromium/);
+  // Jobs topology: changes -> parallel (reader-e2e matrix, android-unit)
+  const jobsSection = extractTopLevelSection(verifyYml, 'jobs');
+  const extractJob = jobName => {
+    const re = new RegExp(`^  ${jobName}:\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:|(?![\\s\\S]))`, 'm');
+    const match = jobsSection.match(re);
+    assert.ok(match, `extended-verify.yml must define job "${jobName}"`);
+    return match[1];
+  };
+
+  const changesJob = extractJob('changes');
+  const readerJob = extractJob('reader-e2e');
+  const androidJob = extractJob('android-unit');
+
+  assert.match(changesJob, /fetch-depth:\s*0/);
+  assert.match(changesJob, /should_run_reader:/);
+  assert.match(changesJob, /should_run_android:/);
+  assert.match(changesJob, /\^v\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\.\(0\|\[1-9\]\[0-9\]\*\)\$/);
+
+  assert.match(readerJob, /^\s+needs:\s*\[changes\]/m);
+  assert.match(readerJob, /if:\s*needs\.changes\.outputs\.should_run_reader == 'true'/);
+  assert.match(androidJob, /^\s+needs:\s*\[changes\]/m);
+  assert.match(androidJob, /if:\s*needs\.changes\.outputs\.should_run_android == 'true'/);
+
+  // G1: reader-e2e 3-browser matrix requirements (all 5 Playwright E2E suites)
+  assert.match(readerJob, /timeout-minutes:\s*25/);
+  assert.match(readerJob, /fail-fast:\s*false/);
+  for (const browser of ['chromium', 'webkit', 'firefox']) {
+    assert.match(readerJob, new RegExp(`^\\s+- ${browser}$`, 'm'), `reader-e2e matrix must include ${browser}`);
+  }
+  assert.match(readerJob, /bash scripts\/build-reader\.sh/);
+  assert.match(readerJob, /CGO_ENABLED=0 go build -o \/tmp\/mangaalpha \.\/cmd\/server/);
+  assert.match(readerJob, /python3 -m playwright install --with-deps "\$\{BROWSER_NAME\}"/);
+  assert.match(readerJob, /FK115_E2E_BROWSER:\s*\$\{\{\s*matrix\.browser\s*\}\}/);
+  assert.match(readerJob, /name:\s*reader-e2e-log-\$\{\{\s*matrix\.browser\s*\}\}/);
   for (const suite of [
     'web/reader/progress.e2e.py',
     'web/reader/series_detail.e2e.py',
@@ -316,39 +346,283 @@ test('extended-verify.yml runs parallel G1 reader Playwright E2E (all 5 suites) 
     'web/reader/swipe.e2e.py',
     'web/reader/kobo.e2e.py',
   ]) {
-    assert.ok(verifyYml.includes(suite), `extended-verify.yml must run ${suite}`);
+    assert.ok(readerJob.includes(suite), `extended-verify.yml must run ${suite}`);
+    const suiteSrc = readRepoFile(suite);
+    assert.equal(
+      /playwright\.chromium\.launch/.test(suiteSrc),
+      false,
+      `${suite} must use launch_e2e_browser instead of hardcoded playwright.chromium.launch`
+    );
+    assert.ok(
+      suiteSrc.includes('launch_e2e_browser'),
+      `${suite} must support FK115_E2E_BROWSER via launch_e2e_browser`
+    );
   }
-  assert.match(verifyYml, /\/tmp\/reader-e2e\.log/);
+  assert.match(readerJob, /\/tmp\/reader-e2e\.log/);
 
   // G2: android-unit requirements aligned with android-package.yml
-  assert.match(verifyYml, /timeout-minutes:\s*35/);
+  assert.match(androidJob, /timeout-minutes:\s*35/);
   const ndkVersion = androidPkgYml.match(/NDK_VERSION:\s*(\S+)/)[1];
   const gomobileVersion = androidPkgYml.match(/GOMOBILE_VERSION:\s*(\S+)/)[1];
   const setupAndroidAction = androidPkgYml.match(/(android-actions\/setup-android@[0-9a-f]{40})/)[1];
 
-  assert.ok(verifyYml.includes(`NDK_VERSION: ${ndkVersion}`), 'android-unit must align NDK_VERSION with android-package.yml');
+  assert.ok(androidJob.includes(`NDK_VERSION: ${ndkVersion}`), 'android-unit must align NDK_VERSION with android-package.yml');
   assert.ok(
-    verifyYml.includes(`GOMOBILE_VERSION: ${gomobileVersion}`),
+    androidJob.includes(`GOMOBILE_VERSION: ${gomobileVersion}`),
     'android-unit must align GOMOBILE_VERSION with android-package.yml'
   );
   assert.ok(
-    verifyYml.includes(setupAndroidAction),
+    androidJob.includes(setupAndroidAction),
     'android-unit must align pinned android-actions/setup-android commit with android-package.yml'
   );
-  assert.match(verifyYml, /sdkmanager "platforms;android-35" "build-tools;35\.0\.0" "ndk;\$\{NDK_VERSION\}"/);
-  assert.match(verifyYml, /gomobile bind -target=android\/arm64 -androidapi 26/);
-  assert.match(verifyYml, /-o android\/app\/libs\/fk115\.aar \.\/mobile/);
+  assert.match(androidJob, /sdkmanager "platforms;android-35" "build-tools;35\.0\.0" "ndk;\$\{NDK_VERSION\}"/);
+  assert.match(androidJob, /gomobile bind -target=android\/arm64 -androidapi 26/);
+  assert.match(androidJob, /-o android\/app\/libs\/fk115\.aar \.\/mobile/);
   assert.match(
-    verifyYml,
+    androidJob,
     /gradle -p android --no-daemon --stacktrace :app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease/
   );
-  assert.match(verifyYml, /actions\/upload-artifact@v7/);
-  assert.match(verifyYml, /android\/app\/build\/outputs\/roborazzi\//);
-  assert.match(verifyYml, /android\/app\/build\/test-results\/testStandardDebugUnitTest\//);
-  assert.match(verifyYml, /android\/app\/build\/test-results\/testEinkDebugUnitTest\//);
-  assert.match(verifyYml, /retention-days:\s*14/);
-  assert.match(verifyYml, /if:\s*always\(\)/);
-  assert.match(verifyYml, /GITHUB_STEP_SUMMARY/);
+  assert.match(androidJob, /actions\/upload-artifact@v7/);
+  assert.match(androidJob, /android\/app\/build\/outputs\/roborazzi\//);
+  assert.match(androidJob, /android\/app\/build\/test-results\/testStandardDebugUnitTest\//);
+  assert.match(androidJob, /android\/app\/build\/test-results\/testEinkDebugUnitTest\//);
+  assert.match(androidJob, /retention-days:\s*14/);
+  assert.match(androidJob, /if:\s*always\(\)/);
+  assert.match(androidJob, /GITHUB_STEP_SUMMARY/);
+});
+
+test('extended-verify.yml Classify changed paths script accurately filters reader/android/docs/tags/dispatch/shallow-clone', () => {
+  const verifyYml = readRepoFile('.github/workflows/extended-verify.yml');
+  const script = extractStepRunBlock(verifyYml, 'Classify changed paths');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-ext-changes-test-'));
+  try {
+    const git = args =>
+      execFileSync('git', args, {
+        cwd: tmpDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+        stdio: 'pipe',
+      });
+    git(['init', '-q']);
+    const writeAndCommit = (relPaths, msg) => {
+      for (const rel of relPaths) {
+        const full = path.join(tmpDir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, `${msg}\n${Math.random()}\n`, 'utf8');
+        git(['add', rel]);
+      }
+      git(['commit', '-q', '-m', msg]);
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim();
+    };
+
+    const baseSha = writeAndCommit(['README.md'], 'initial');
+
+    const runFilter = extraEnv => {
+      const outputFile = path.join(tmpDir, `gh-out-${Math.random().toString(36).slice(2)}`);
+      fs.writeFileSync(outputFile, '', 'utf8');
+      const res = spawnSync('bash', ['-c', script], {
+        cwd: tmpDir,
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: outputFile,
+          EVENT_NAME: '',
+          REF_NAME: '',
+          REF_TYPE: '',
+          FULL_REF: '',
+          PR_BASE_SHA: '',
+          PUSH_BEFORE: '',
+          INPUT_RUN_READER_E2E: '',
+          INPUT_RUN_ANDROID_UNIT: '',
+          ...extraEnv,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, `filter failed: ${res.stderr}`);
+      return parseGithubOutput(fs.readFileSync(outputFile, 'utf8'));
+    };
+
+    // 1. Shallow clone / initial commit with no parent & no valid base -> conservative both true
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'push', REF_NAME: 'main', REF_TYPE: 'branch', FULL_REF: 'refs/heads/main', PUSH_BEFORE: '0000000000000000000000000000000000000000' }),
+      { should_run_reader: 'true', should_run_android: 'true' }
+    );
+
+    // 2. workflow_dispatch respects inputs
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'true', INPUT_RUN_ANDROID_UNIT: 'false' }),
+      { should_run_reader: 'true', should_run_android: 'false' }
+    );
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'workflow_dispatch', INPUT_RUN_READER_E2E: 'false', INPUT_RUN_ANDROID_UNIT: 'true' }),
+      { should_run_reader: 'false', should_run_android: 'true' }
+    );
+
+    // 3. Stable tag runs both; prerelease tag skips both
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'push', REF_NAME: 'v4.3.0', REF_TYPE: 'tag', FULL_REF: 'refs/tags/v4.3.0' }),
+      { should_run_reader: 'true', should_run_android: 'true' }
+    );
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'push', REF_NAME: 'v4.3.0-rc.1', REF_TYPE: 'tag', FULL_REF: 'refs/tags/v4.3.0-rc.1' }),
+      { should_run_reader: 'false', should_run_android: 'false' }
+    );
+
+    // 4. Docs / script tests only -> both false
+    const docsSha = writeAndCommit(['docs/INVARIANTS.md', 'README.md', 'scripts/extended-workflows.test.cjs'], 'docs');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: baseSha }),
+      { should_run_reader: 'false', should_run_android: 'false' }
+    );
+
+    // 5. Reader-only change -> reader=true, android=false
+    const readerSha = writeAndCommit(['web/reader/progress.e2e.py'], 'reader');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: docsSha }),
+      { should_run_reader: 'true', should_run_android: 'false' }
+    );
+
+    // 6. Android-only change -> reader=false, android=true
+    const androidSha = writeAndCommit(['android/app/src/main/java/Test.java'], 'android');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: readerSha }),
+      { should_run_reader: 'false', should_run_android: 'true' }
+    );
+
+    // 7. internal/httpserver change -> both true (web server + gomobile binding)
+    const httpSha = writeAndCommit(['internal/httpserver/komga.go'], 'http');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'push', REF_NAME: 'main', REF_TYPE: 'branch', FULL_REF: 'refs/heads/main', PUSH_BEFORE: androidSha }),
+      { should_run_reader: 'true', should_run_android: 'true' }
+    );
+
+    // 8. internal/database change -> reader=false, android=true
+    const dbSha = writeAndCommit(['internal/database/catalog.go'], 'db');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: httpSha }),
+      { should_run_reader: 'false', should_run_android: 'true' }
+    );
+
+    // 9. Workflow file change itself -> both true
+    writeAndCommit(['.github/workflows/extended-verify.yml'], 'workflow');
+    assert.deepEqual(
+      runFilter({ EVENT_NAME: 'pull_request', PR_BASE_SHA: dbSha }),
+      { should_run_reader: 'true', should_run_android: 'true' }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbench), 4 disjoint/complete go-race shards, and required test aggregator job', () => {
+  const testYml = readRepoFile('.github/workflows/test.yml');
+  assertBasicYamlStructure('.github/workflows/test.yml', testYml);
+
+  // Concurrency group protects main and release tags
+  const concurrencySection = extractTopLevelSection(testYml, 'concurrency');
+  assert.match(concurrencySection, /cancel-in-progress:\s*\$\{\{\s*github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/tags\/v'\)\s*\}\}/);
+
+  const jobsSection = extractTopLevelSection(testYml, 'jobs');
+  const extractJob = jobName => {
+    const re = new RegExp(`^  ${jobName}:\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:|(?![\\s\\S]))`, 'm');
+    const match = jobsSection.match(re);
+    assert.ok(match, `test.yml must define job "${jobName}"`);
+    return match[1];
+  };
+
+  const fastGates = extractJob('fast-gates');
+  const goRace = extractJob('go-race');
+  const aggTest = extractJob('test');
+
+  // fast-gates & go-race run in parallel
+  assert.equal(/^\s+needs:/m.test(fastGates), false, 'fast-gates must not depend on another job');
+  assert.equal(/^\s+needs:/m.test(goRace), false, 'go-race must not depend on another job');
+
+  // fast-gates checks
+  for (const required of [
+    'node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js',
+    'node --test scripts/*.test.cjs',
+    "python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v",
+    'scripts/heavy-verify',
+    'bash scripts/build-reader.sh',
+    'gofmt -l cmd internal',
+    'go vet ./...',
+    'GOOS=windows GOARCH=amd64 go vet ./...',
+    'CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server',
+    'CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed',
+    'go test -count=1 ./internal/perfbench',
+    '-fsanitize=address,undefined',
+    'host_bubble_detector_test.cpp',
+    'host_filter_golden_test.cpp',
+    'fuzz_*.cpp',
+    '-fsanitize=fuzzer,address,undefined',
+    '-runs=32',
+  ]) {
+    assert.ok(fastGates.includes(required), `fast-gates must include "${required}"`);
+  }
+
+  // go-race 4 shards must partition (go list ./... \ {internal/perfbench}) completely with zero overlap
+  const shards = ['database', 'httpserver', 'archive-extmeta', 'core-rest'];
+  for (const shard of shards) {
+    assert.match(goRace, new RegExp(`^\\s+- ${shard}$`, 'm'), `go-race matrix must include shard "${shard}"`);
+  }
+  assert.match(goRace, /go test -count=1 -race -timeout 15m/);
+
+  const allRepoPkgs = execFileSync('go', ['list', './...'], { cwd: repoRoot, encoding: 'utf8' })
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
+  const nonPerfPkgs = allRepoPkgs.filter(p => !p.endsWith('/internal/perfbench'));
+  const shardScript = extractStepRunBlock(testYml, 'Run Go race shard')
+    .replace(/go test .*$/m, 'printf "%s\\n" "${pkgs[@]}"');
+
+  const covered = [];
+  const seen = new Set();
+  for (const shard of shards) {
+    const out = execFileSync('bash', ['-c', shardScript], {
+      cwd: repoRoot,
+      env: { ...process.env, SHARD: shard },
+      encoding: 'utf8',
+    })
+      .trim()
+      .split(/\r?\n/)
+      .filter(line => !line.startsWith('Running go-race'))
+      .filter(Boolean);
+    const expanded = execFileSync('go', ['list', ...out], { cwd: repoRoot, encoding: 'utf8' })
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.ok(expanded.length > 0, `shard "${shard}" must resolve to at least 1 package`);
+    for (const pkg of expanded) {
+      assert.equal(pkg.endsWith('/internal/perfbench'), false, `shard "${shard}" must exclude internal/perfbench`);
+      assert.equal(seen.has(pkg), false, `package ${pkg} duplicated across go-race shards`);
+      seen.add(pkg);
+      covered.push(pkg);
+    }
+  }
+  assert.deepEqual(
+    [...covered].sort(),
+    [...nonPerfPkgs].sort(),
+    'go-race shards must cover every non-perfbench package with zero gaps'
+  );
+
+  // Final required aggregator job `test` matching GitHub Ruleset require-main-ci
+  assert.match(aggTest, /^\s+name:\s*test$/m);
+  assert.match(aggTest, /^\s+needs:\s*\[fast-gates,\s*go-race\]$/m);
+  assert.match(aggTest, /^\s+if:\s*always\(\)$/m);
+  assert.match(aggTest, /FAST_GATES_RESULT:\s*\$\{\{\s*needs\.fast-gates\.result\s*\}\}/);
+  assert.match(aggTest, /GO_RACE_RESULT:\s*\$\{\{\s*needs\.go-race\.result\s*\}\}/);
+  assert.match(aggTest, /FAST_GATES_RESULT.*!=.*"success".*GO_RACE_RESULT.*!=.*"success"/);
+
+  // scripts/go-test-race.sh exists and is executable
+  const raceScriptPath = path.join(repoRoot, 'scripts/go-test-race.sh');
+  assert.equal(fs.existsSync(raceScriptPath), true, 'scripts/go-test-race.sh must exist');
+  assert.ok((fs.statSync(raceScriptPath).mode & 0o111) !== 0, 'scripts/go-test-race.sh must be executable');
 });
 
 test('android-package.yml builds standard and zero-Go/Node e-ink APKs in parallel, verifies e-ink APK, signs both, and release.yml checksums both', () => {

@@ -11,6 +11,7 @@ import (
 )
 
 func TestAuthSessionsDeviceIDAndClientConnectionsMigration(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, err := Open(filepath.Join(t.TempDir(), "legacy-auth-v382.db"))
 	if err != nil {
@@ -174,8 +175,9 @@ WHEN NEW.device_id = '' BEGIN SELECT RAISE(ABORT, 'test unlink failure'); END`);
 }
 
 func TestRecordClientConnectionRetainsNewestPerUser(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "client-connection-cap.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "client-connection-cap.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,8 +220,9 @@ func TestRecordClientConnectionRetainsNewestPerUser(t *testing.T) {
 }
 
 func TestRecordClientConnectionRequiresLiveUserAndOwnedKey(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "client-connection-auth.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "client-connection-auth.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,8 +315,9 @@ func TestDefaultClientConnectionLabel(t *testing.T) {
 }
 
 func TestClientConnectionsStoreLifecycleAndCascade(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "client-conns.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "client-conns.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

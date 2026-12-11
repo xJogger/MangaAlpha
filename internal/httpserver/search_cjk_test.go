@@ -25,7 +25,7 @@ import (
 
 func TestSeriesSearchTraditionalSimplifiedHTTP(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "cjk.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "cjk.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -187,8 +187,10 @@ SELECT id,'v1',8,?,100,'2000','2000' FROM (
 }
 
 func TestPerfQueryPlans(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"fresh", "analyzed", "stale"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			store, union, unionSeries, unionBooks := perfPlanFixture(t, name)
 			t.Run("admin", func(t *testing.T) {
 				perfCheckAdminPlans(t, store, union)
@@ -438,6 +440,7 @@ func perfSyncCachedUnionIndexes(ctx context.Context, store *Store, union string)
 }
 
 func TestPerfGlobalPerformanceInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, lib := range []string{"top", "bottom", "standalone"} {
@@ -496,6 +499,7 @@ VALUES('standalone-work','standalone-work-book-a','v1','synthetic.jpg','image/jp
 }
 
 func TestPerfZipIndexesOverflowNoScan(t *testing.T) {
+	t.Parallel()
 	fixture, union, _, _ := perfPlanFixture(t, "stale")
 	// Seed ALL 8 volumes of series-001 with 24 KiB overflow payloads so a multi-volume
 	// series lookup that touched zip_indexes table pages would read >= 48 overflow pages.
@@ -659,6 +663,7 @@ func perfSQLiteCacheMisses(t *testing.T, db *sql.DB) int32 {
 }
 
 func TestPerfOptimizeCreatesPlannerStats(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
 	insertCatalogSeries(t, store, "lib", "work", "Work", nil)
@@ -946,6 +951,7 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 }
 
 func TestOnDeckBooksPageSemanticsAndConstantQueries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, lib := range []Library{
@@ -1062,6 +1068,7 @@ func TestOnDeckBooksPageSemanticsAndConstantQueries(t *testing.T) {
 }
 
 func TestPublishersCoveringIndexPlan(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store, _, _, _ := perfPlanFixture(t, "analyzed")
 	r1aExec(t, store, `UPDATE series_metadata SET publisher=printf('Publisher %02d', rowid%15) WHERE rowid%2=0`)
@@ -1082,6 +1089,7 @@ ORDER BY sm.publisher COLLATE NOCASE ASC`)
 }
 
 func TestPerfRollupScalingRatioGate(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	// 160-byte pad + 10-byte prefix ("bk-000001-") = 170-byte realistic Base64-like book IDs.
 	longPad := strings.Repeat("AbCdEf0123456789_-", 8) + "AbCdEf0123456789"
@@ -1090,7 +1098,7 @@ func TestPerfRollupScalingRatioGate(t *testing.T) {
 	seedScaledDB := func(t *testing.T, rows int) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), fmt.Sprintf("rollup-scale-%d.db", rows))
-		store, err := Open(path)
+		store, err := OpenTestStore(t, path)
 		if err != nil {
 			t.Fatalf("Open(%d): %v", rows, err)
 		}

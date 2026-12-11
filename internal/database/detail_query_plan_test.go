@@ -8,6 +8,7 @@ import (
 )
 
 func TestSingleSeriesDetailQueryPlans(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	requireNoPlannerStats(t, store)
 	r1aLibrary(t, store, "visible", true)
@@ -82,6 +83,7 @@ VALUES ('reader','work-book-b','work',0,3,'2026-06-11T00:00:00Z'),
 }
 
 func TestBooksWithExternalCoverQueryPlan(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	requireNoPlannerStats(t, store)
 	r1aLibrary(t, store, "visible", true)

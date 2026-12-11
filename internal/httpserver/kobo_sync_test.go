@@ -12,6 +12,7 @@ import (
 )
 
 func TestKoboLegacyV1ToV2DegradedSyncRetryPreservesTombstones(t *testing.T) {
+	t.Parallel()
 	type wireEntry struct {
 		ChangedEntitlement *struct {
 			BookEntitlement struct {

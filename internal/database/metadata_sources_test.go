@@ -19,6 +19,7 @@ func indexExists(db *sql.DB, name string) (bool, error) {
 }
 
 func TestFreshOpenAndIdempotentReopenMetadataTables(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "fresh.db")
 	store, err := Open(dbPath)
 	if err != nil {
@@ -75,6 +76,7 @@ CREATE INDEX idx_series_metadata_ext ON series_metadata(ext_source_id, ext_entry
 }
 
 func TestMigrateV311ToV32PreservesAllDataAndIsIdempotent(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "v311.db")
 	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
 	if err != nil {
@@ -347,7 +349,8 @@ VALUES('admin','b_aria_1','s_aria',0,12,?,?);
 }
 
 func TestMetadataRepoAndSourceCRUDAndCascadeDelete(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "repo_crud.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "repo_crud.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +616,8 @@ VALUES(?,'lib_1',?,?,?, ?,?,'scan')`, fixture.id, fixture.id, fixture.id, fixtur
 }
 
 func TestLibraryMetadataSourceChainOrderingAndDeduplication(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "chains.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "chains.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +687,8 @@ func TestLibraryMetadataSourceChainOrderingAndDeduplication(t *testing.T) {
 }
 
 func TestSeriesMetadataExternalFieldsRoundTrip(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "ext_roundtrip.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "ext_roundtrip.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +831,8 @@ INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,created_at,upda
 }
 
 func TestUnionInheritsExternalMetadataFieldsByLayerPriority(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union_ext.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union_ext.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -999,7 +1005,8 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestListSeriesForMappingExportFilteringAndNSFWDefault(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "export.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "export.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1169,6 +1176,7 @@ INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,created_at,upda
 }
 
 func TestGalleryTitleModeMigrationPreservesExistingSource(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	store, err := Open(path)
 	if err != nil {
@@ -1208,7 +1216,8 @@ func TestGalleryTitleModeMigrationPreservesExistingSource(t *testing.T) {
 }
 
 func TestDeleteMetadataRepoPreservesSharedGalleryDictionary(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "bundled-gallery.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "bundled-gallery.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

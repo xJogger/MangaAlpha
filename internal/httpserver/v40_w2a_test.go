@@ -260,7 +260,7 @@ func TestW2ACoverCache24HAndUnifiedWriteKomgaCover(t *testing.T) {
 func TestW2AThumbnailCanceledContextNoPlaceholderNoErrorLog(t *testing.T) {
 	dir := t.TempDir()
 	ctx := t.Context()
-	store, err := database.Open(filepath.Join(dir, "cancel.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "cancel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ VALUES('wdb1','wds1','wd1','/Remote Manga/01.cbz','wds1','','01.cbz',?,1,CURRENT
 
 	// Part B: Verify bounded 4-slot semaphore on listPagesDetached prevents unbounded goroutine pileup.
 	dir := t.TempDir()
-	store2, err := database.Open(filepath.Join(dir, "sem.db"))
+	store2, err := database.OpenTestStore(t, filepath.Join(dir, "sem.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1016,7 +1016,7 @@ func TestW2AArchiveErrorCancelAndTimeoutPrecedence(t *testing.T) {
 func TestW2ADeleteAndHideLibraryCancelJobs(t *testing.T) {
 	dir := t.TempDir()
 	ctx := t.Context()
-	store, err := database.Open(filepath.Join(dir, "jobs.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "jobs.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,7 @@ func buildTestServerWithUpdater(t *testing.T, updSvc *updater.Service) (*Server,
 	t.Helper()
 	dir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	store, err := database.Open(filepath.Join(dir, "fake-komga-115.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "fake-komga-115.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestSelfUpdateHTTPAuthCSRFConflictAnd202(t *testing.T) {
 
 	// Wire updater with a mock server + standalone layout
 	tmpDBDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tmpDBDir, "fake-komga-115.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tmpDBDir, "fake-komga-115.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

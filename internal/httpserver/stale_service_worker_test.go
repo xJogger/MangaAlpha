@@ -13,7 +13,7 @@ import (
 )
 
 func TestStaleServiceWorker(t *testing.T) {
-	store, err := database.Open(filepath.Join(t.TempDir(), "service-worker.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "service-worker.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

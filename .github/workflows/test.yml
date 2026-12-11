@@ -4,12 +4,18 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
 permissions:
   contents: read
 
 jobs:
-  test:
+  fast-gates:
+    name: Fast Gates & C++17 ASan/UBSan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v6
@@ -23,19 +29,149 @@ jobs:
         run: corepack enable
       - name: Check UI JS syntax
         run: node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
-      - name: Check UI form & picker scripts
+      - name: Check UI form & invariant scripts
         run: node --test scripts/*.test.cjs
-      - name: Check performance harness unit tests
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
+      - name: Check Python harness unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
+          if [[ -d scripts/heavy-verify ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/heavy-verify -p 'test_*.py' -v
+          fi
       - name: Build built-in reader bundle
         run: bash scripts/build-reader.sh
       - name: Format check
         run: test -z "$(gofmt -l cmd internal)"
-      - name: Test
-        run: go test -race -timeout 20m ./...
-      - name: Vet
-        run: go vet ./...
-      - name: Build pure-Go binary
-        run: CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
-      - name: Build pure-Go perfseed tool
-        run: CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
+      - name: Vet (Linux & Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+      - name: Build pure-Go binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
+          CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
+      - name: Deterministic mechanical-disk page budget gate
+        run: go test -count=1 ./internal/perfbench
+      - name: C++17 ASan + UBSan host & fuzz smoke gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          CXX="${CXX:-clang++}"
+          if ! command -v "${CXX}" >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          SAN_FLAGS=(-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
+
+          echo "=== C++17 ASan/UBSan: host_bubble_detector_test ==="
+          "${CXX}" "${SAN_FLAGS[@]}" \
+            -Iandroid/app/src/main/jni \
+            android/app/src/main/jni/bubble_detector_core.cpp \
+            android/app/src/main/jni/tests/host_bubble_detector_test.cpp \
+            -o /tmp/host_bubble_detector_asan -lm
+          /tmp/host_bubble_detector_asan
+
+          echo "=== C++17 ASan/UBSan: host_filter_golden_test ==="
+          "${CXX}" "${SAN_FLAGS[@]}" \
+            -Iandroid/app/src/main/jni \
+            android/app/src/main/jni/spatial_filter_core.cpp \
+            android/app/src/main/jni/color_lut_core.cpp \
+            android/app/src/main/jni/tests/host_filter_golden_test.cpp \
+            -o /tmp/host_filter_golden_asan -lm
+          /tmp/host_filter_golden_asan tests/fixtures/manga-filter-golden.json
+
+          shopt -s nullglob
+          for fuzz_src in android/app/src/main/jni/tests/fuzz_*.cpp; do
+            fuzz_bin="/tmp/$(basename "${fuzz_src}" .cpp)_fuzz"
+            echo "=== C++17 libFuzzer + ASan/UBSan smoke: ${fuzz_src} ==="
+            "${CXX}" -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
+              -Iandroid/app/src/main/jni \
+              android/app/src/main/jni/bubble_detector_core.cpp \
+              android/app/src/main/jni/spatial_filter_core.cpp \
+              android/app/src/main/jni/color_lut_core.cpp \
+              "${fuzz_src}" -o "${fuzz_bin}" -lm
+            "${fuzz_bin}" -runs=32
+          done
+
+  go-race:
+    name: Go Race (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - database
+          - httpserver
+          - archive-extmeta
+          - core-rest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go race shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          mapfile -t all_pkgs < <(go list ./... | grep -v '/internal/perfbench$')
+          pkgs=()
+          case "${SHARD}" in
+            database)
+              pkgs=("./internal/database")
+              ;;
+            httpserver)
+              pkgs=("./internal/httpserver")
+              ;;
+            archive-extmeta)
+              pkgs=("./internal/archive" "./internal/extmeta")
+              ;;
+            core-rest)
+              for pkg in "${all_pkgs[@]}"; do
+                case "${pkg}" in
+                  */internal/database|*/internal/httpserver|*/internal/archive|*/internal/extmeta)
+                    ;;
+                  *)
+                    pkgs+=("${pkg}")
+                    ;;
+                esac
+              done
+              ;;
+            *)
+              echo "Unknown shard: ${SHARD}" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ${#pkgs[@]} -eq 0 ]]; then
+            echo "Shard ${SHARD} resolved to 0 packages" >&2
+            exit 1
+          fi
+          echo "Running go-race shard=${SHARD} (${#pkgs[@]} packages): ${pkgs[*]}"
+          go test -count=1 -race -timeout 15m "${pkgs[@]}"
+
+  test:
+    name: test
+    needs: [fast-gates, go-race]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs passed
+        shell: bash
+        env:
+          FAST_GATES_RESULT: ${{ needs.fast-gates.result }}
+          GO_RACE_RESULT: ${{ needs.go-race.result }}
+        run: |
+          set -euo pipefail
+          echo "fast-gates=${FAST_GATES_RESULT} go-race=${GO_RACE_RESULT}"
+          if [[ "${FAST_GATES_RESULT}" != "success" || "${GO_RACE_RESULT}" != "success" ]]; then
+            echo "CI aggregate gate failed: fast-gates=${FAST_GATES_RESULT}, go-race=${GO_RACE_RESULT}" >&2
+            exit 1
+          fi

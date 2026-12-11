@@ -2,12 +2,16 @@ name: Extended Verification
 
 on:
   push:
+    branches:
+      - "main"
+      - "chore/test-arch-*"
     tags:
       - "v*.*.*"
+  pull_request:
   workflow_dispatch:
     inputs:
       run_reader_e2e:
-        description: 'Run built-in web reader Playwright Chromium E2E suite'
+        description: 'Run built-in web reader Playwright multi-browser E2E suite'
         type: boolean
         default: true
       run_android_unit:
@@ -15,52 +19,128 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') }}
+
 permissions:
   contents: read
 
 jobs:
-  reader-e2e:
-    name: Reader Playwright E2E (G1)
-    if: github.event_name == 'push' || inputs.run_reader_e2e
+  changes:
+    name: Detect Affected Suites
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
+    outputs:
+      should_run_reader: ${{ steps.filter.outputs.should_run_reader }}
+      should_run_android: ${{ steps.filter.outputs.should_run_android }}
     steps:
-      - name: Check trigger ref
-        id: gate
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          FULL_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          INPUT_RUN_READER_E2E: ${{ inputs.run_reader_e2e }}
+          INPUT_RUN_ANDROID_UNIT: ${{ inputs.run_android_unit }}
         run: |
           set -euo pipefail
-          if [[ "${EVENT_NAME}" == "push" && ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Skipping Extended Verification (reader-e2e) for non-stable release tag: ${REF_NAME}"
-            echo "should_run=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "should_run=true" >> "${GITHUB_OUTPUT}"
 
+          should_run_reader="false"
+          should_run_android="false"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            [[ "${INPUT_RUN_READER_E2E}" == "true" ]] && should_run_reader="true"
+            [[ "${INPUT_RUN_ANDROID_UNIT}" == "true" ]] && should_run_android="true"
+          elif [[ "${EVENT_NAME}" == "push" && ( "${REF_TYPE}" == "tag" || "${FULL_REF}" == refs/tags/* ) ]]; then
+            if [[ "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              should_run_reader="true"
+              should_run_android="true"
+            else
+              echo "Skipping Extended Verification for non-stable release tag: ${REF_NAME}"
+            fi
+          else
+            base_commit=""
+            if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              base_commit="${PR_BASE_SHA}"
+            elif [[ -n "${PUSH_BEFORE}" && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              base_commit="${PUSH_BEFORE}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              base_commit="HEAD~1"
+            fi
+
+            if [[ -z "${base_commit}" ]]; then
+              echo "No baseline commit available (shallow clone or initial push); conservatively enabling both suites."
+              should_run_reader="true"
+              should_run_android="true"
+            else
+              if ! mapfile -t changed_files < <(git diff --name-only "${base_commit}" HEAD); then
+                echo "git diff failed; conservatively enabling both suites."
+                should_run_reader="true"
+                should_run_android="true"
+              else
+                echo "Changed files (${#changed_files[@]}):"
+                printf '  %s\n' "${changed_files[@]}"
+                for f in "${changed_files[@]}"; do
+                  case "${f}" in
+                    web/reader/*|internal/httpserver/*|internal/archive/*|internal/kobo/*|internal/thumbnail/*|internal/app/*|cmd/server/*|scripts/build-reader.sh|.github/workflows/extended-verify.yml)
+                      should_run_reader="true"
+                      ;;
+                  esac
+                  case "${f}" in
+                    android/*|mobile/*|go.mod|go.sum|scripts/verify-android-*|.github/workflows/extended-verify.yml|internal/*)
+                      should_run_android="true"
+                      ;;
+                  esac
+                done
+              fi
+            fi
+          fi
+
+          echo "Resolved suites: should_run_reader=${should_run_reader} should_run_android=${should_run_android}"
+          {
+            echo "should_run_reader=${should_run_reader}"
+            echo "should_run_android=${should_run_android}"
+          } >> "${GITHUB_OUTPUT}"
+
+  reader-e2e:
+    name: Reader Playwright E2E (${{ matrix.browser }})
+    needs: [changes]
+    if: needs.changes.outputs.should_run_reader == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser:
+          - chromium
+          - webkit
+          - firefox
+    steps:
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.should_run == 'true'
 
       - uses: actions/setup-node@v6
-        if: steps.gate.outputs.should_run == 'true'
         with:
           node-version: "24"
 
       - uses: actions/setup-go@v6
-        if: steps.gate.outputs.should_run == 'true'
         with:
           go-version-file: go.mod
           cache: true
 
       - uses: actions/setup-python@v5
-        if: steps.gate.outputs.should_run == 'true'
         with:
           python-version: "3.12"
 
       - name: Build built-in reader and pure-Go server
-        if: steps.gate.outputs.should_run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -68,17 +148,19 @@ jobs:
           bash scripts/build-reader.sh
           CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
 
-      - name: Install Playwright Chromium
-        if: steps.gate.outputs.should_run == 'true'
+      - name: Install Playwright (${{ matrix.browser }})
         shell: bash
+        env:
+          BROWSER_NAME: ${{ matrix.browser }}
         run: |
           set -euo pipefail
           python3 -m pip install --no-cache-dir playwright
-          python3 -m playwright install --with-deps chromium
+          python3 -m playwright install --with-deps "${BROWSER_NAME}"
 
       - name: Run built-in reader & web Playwright E2E suites
-        if: steps.gate.outputs.should_run == 'true'
         shell: bash
+        env:
+          FK115_E2E_BROWSER: ${{ matrix.browser }}
         run: |
           set -euo pipefail
           : > /tmp/reader-e2e.log
@@ -88,21 +170,23 @@ jobs:
             web/reader/eink.e2e.py \
             web/reader/swipe.e2e.py \
             web/reader/kobo.e2e.py; do
-            echo "=== Running ${suite} ===" | tee -a /tmp/reader-e2e.log
+            echo "=== Running ${suite} (browser=${FK115_E2E_BROWSER}) ===" | tee -a /tmp/reader-e2e.log
             PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 python3 "${suite}" /tmp/mangaalpha 2>&1 | tee -a /tmp/reader-e2e.log
           done
 
       - name: Write job summary
-        if: always() && steps.gate.outputs.should_run == 'true'
+        if: always()
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BROWSER_NAME: ${{ matrix.browser }}
         run: |
           {
-            echo "## Built-in Reader Playwright E2E (G1)"
+            echo "## Built-in Reader Playwright E2E (${BROWSER_NAME})"
             echo ""
             echo "- **Trigger**: \`${EVENT_NAME}\` (\`${REF_NAME}\`)"
+            echo "- **Browser**: \`${BROWSER_NAME}\`"
             if [[ -f /tmp/reader-e2e.log ]]; then
               pass_count="$(grep -c '^PASS ' /tmp/reader-e2e.log || true)"
               echo "- **Passed assertions**: \`${pass_count}\`"
@@ -116,76 +200,54 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload reader E2E log
-        if: always() && steps.gate.outputs.should_run == 'true'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: reader-e2e-log
+          name: reader-e2e-log-${{ matrix.browser }}
           path: /tmp/reader-e2e.log
           if-no-files-found: ignore
           retention-days: 14
 
   android-unit:
     name: Android Unit & Roborazzi Tests (G2)
-    if: github.event_name == 'push' || inputs.run_android_unit
+    needs: [changes]
+    if: needs.changes.outputs.should_run_android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
       NDK_VERSION: 28.2.13676358
       GOMOBILE_VERSION: v0.0.0-20261117202452-47699113848a
     steps:
-      - name: Check trigger ref
-        id: gate
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ "${EVENT_NAME}" == "push" && ! "${REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Skipping Extended Verification (android-unit) for non-stable release tag: ${REF_NAME}"
-            echo "should_run=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "should_run=true" >> "${GITHUB_OUTPUT}"
-
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.should_run == 'true'
 
       - uses: actions/setup-node@v6
-        if: steps.gate.outputs.should_run == 'true'
         with:
           node-version: "24"
 
       - uses: actions/setup-go@v6
-        if: steps.gate.outputs.should_run == 'true'
         with:
           go-version-file: go.mod
           cache: true
 
       - uses: actions/setup-java@v5
-        if: steps.gate.outputs.should_run == 'true'
         with:
           distribution: temurin
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
-        if: steps.gate.outputs.should_run == 'true'
         with:
           gradle-version: "8.9"
 
       - name: Set up Android SDK command-line tools
-        if: steps.gate.outputs.should_run == 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: ""
           log-accepted-android-sdk-licenses: "false"
 
       - name: Prepare SDK and NDK
-        if: steps.gate.outputs.should_run == 'true'
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
 
       - name: Build bundled reader
-        if: steps.gate.outputs.should_run == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -193,7 +255,6 @@ jobs:
           bash scripts/build-reader.sh
 
       - name: Bind Go runtime
-        if: steps.gate.outputs.should_run == 'true'
         shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -216,11 +277,10 @@ jobs:
             -o android/app/libs/fk115.aar ./mobile
 
       - name: Run Android unit tests and e-ink release lint
-        if: steps.gate.outputs.should_run == 'true'
         run: gradle -p android --no-daemon --stacktrace :app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease
 
       - name: Write job summary
-        if: always() && steps.gate.outputs.should_run == 'true'
+        if: always()
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -276,7 +336,7 @@ jobs:
           PY
 
       - name: Upload Android unit test reports and Roborazzi screenshots
-        if: always() && steps.gate.outputs.should_run == 'true'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: android-unit-reports

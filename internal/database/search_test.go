@@ -9,7 +9,8 @@ import (
 )
 
 func TestSearchParserKohariaAndFields(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "search.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "search.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +271,8 @@ func TestSearchParserKohariaAndFields(t *testing.T) {
 }
 
 func TestSearchFoldsTraditionalSimplified(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "cjk-search.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "cjk-search.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,6 +397,7 @@ func TestSearchFoldsTraditionalSimplified(t *testing.T) {
 }
 
 func TestSearchFTSBackgroundRebuildAndAlternateTitlesAndKana(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "cjk-fts-rebuild.db")
 	store, err := Open(dbPath)
 	if err != nil {
@@ -610,6 +613,7 @@ func TestSearchFTSLiveCopyBenchmark(t *testing.T) {
 }
 
 func TestDrainSearchFTSRetriesBusyWithoutAnotherWake(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

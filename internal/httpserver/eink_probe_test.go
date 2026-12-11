@@ -18,7 +18,7 @@ import (
 func TestPostEinkProbeAuthCSRFSizeLimitAndExport(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "server.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "server.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestPostEinkProbeAuthCSRFSizeLimitAndExport(t *testing.T) {
 func TestEinkProbeRedactsTailscalePublicLinkLocalAndPreservesEscapedVersions(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "server.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "server.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

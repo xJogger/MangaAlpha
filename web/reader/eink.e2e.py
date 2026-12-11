@@ -15,6 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
 temporary_server = helpers["temporary_server"]
 png_page = helpers["png_page"]
+launch_e2e_browser = helpers["launch_e2e_browser"]
 DEVICES = "/admin/api/me/devices"
 
 
@@ -460,7 +461,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="eink-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin:
-            browser = playwright.chromium.launch(args=["--no-proxy-server"])
+            _browser_name, browser = launch_e2e_browser(playwright)
             try:
                 run(browser, origin, root)
             finally:

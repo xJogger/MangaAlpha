@@ -24,6 +24,7 @@ import (
 )
 
 func TestPDFOPDSBrowseAndRead(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, true, false)
 	f.library(t, "fixture", "Fixture library", true)
 	f.book(t, "fixture", "series", "book", false)
@@ -106,6 +107,7 @@ SELECT EXISTS(SELECT 1 FROM book_thumbnails WHERE book_id='book')
 }
 
 func TestPDFOpeningPasswordEndpoints(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, true, false)
 	f.library(t, "fixture", "Fixture library", true)
 	f.book(t, "fixture", "series", "book", false)
@@ -132,6 +134,7 @@ func TestPDFOpeningPasswordEndpoints(t *testing.T) {
 }
 
 func TestPDFOPDSRescanHidesStalePageCount(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, true, false)
 	ctx := t.Context()
 	payloads := [][]byte{pdffixture.Blank(3), pdffixture.Blank(1)}

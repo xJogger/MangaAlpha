@@ -16,6 +16,7 @@ import (
 )
 
 func TestOpenRepairsLegacySeriesProgressIndex(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy-progress-index.db")
 	legacy, err := Open(path)
@@ -67,6 +68,7 @@ WHERE user_id=? AND series_id=? ORDER BY updated_at DESC LIMIT 1`
 }
 
 func TestOpenMigratesReadingDirectionOnce(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "legacy-direction.db")
 	legacy, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -143,6 +145,7 @@ VALUES ('locked',42,'LEFT_TO_RIGHT',1,'["日漫"]',''),('locked-empty',42,'',1,'
 }
 
 func TestOpenMigratesBookProgressWriteOrder(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "progress.db")
 	ctx := t.Context()
 	openStore := func() *Store {
@@ -209,6 +212,7 @@ func TestOpenMigratesBookProgressWriteOrder(t *testing.T) {
 }
 
 func TestOpenClearsLegacyBangumiBookTitlesOnce(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy-book-titles.db")
 	openStore := func() *Store {
@@ -332,6 +336,7 @@ WHEN NEW.key='migration_v35_clear_bgm_book_titles_done' BEGIN SELECT RAISE(ABORT
 }
 
 func TestOpenBackfillsLegacyMatchOrigin(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "legacy-origins.db")
 	store, err := Open(path)
 	if err != nil {
@@ -412,6 +417,7 @@ VALUES(?,?,?,?,?,'')`, row.id, row.subject, row.confidence, row.extEntry, row.or
 }
 
 func TestOpenMigratesLegacyToV2(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -505,6 +511,7 @@ CREATE TABLE series (
 }
 
 func TestOpenMigratesEarlyV2SeriesMetadataWithoutNSFWColumn(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "early-v2.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -604,6 +611,7 @@ CREATE TABLE series_metadata (
 }
 
 func TestOpenMigratesSparseBookMetadataAndOneShots(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "legacy-books.db")
 	old, err := Open(dbPath)
@@ -671,6 +679,7 @@ SELECT (SELECT count(*) FROM book_thumbnails), (SELECT count(*) FROM sqlite_mast
 }
 
 func TestTrackerEpisodeColumnsUpgradeAndReopen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "tracker-upgrade.db")
 	open := func() *Store {
@@ -738,6 +747,7 @@ func TestTrackerEpisodeColumnsUpgradeAndReopen(t *testing.T) {
 }
 
 func TestLowBandwidthMigrationPreservesExistingUsers(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "legacy.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -781,6 +791,7 @@ func TestLowBandwidthMigrationPreservesExistingUsers(t *testing.T) {
 }
 
 func TestOpenSingleConnMigrationCacheSizePoolRestored(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "cache-size-pool.db")
 	var logBuf bytes.Buffer
@@ -840,6 +851,7 @@ func TestOpenWithFTSStartDelayClosesPromptly(t *testing.T) {
 }
 
 func TestBackfillLegacyMatchOriginZeroWriteOnSecondOpen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy-origin-once.db")
 

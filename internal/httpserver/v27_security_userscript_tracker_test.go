@@ -39,7 +39,7 @@ func setupV27TestServer(t *testing.T, trustedProxies string) (*Server, *database
 func newV27TestServer(t *testing.T, trustedProxies string) (*Server, *database.Store, *bangumi.Service) {
 	t.Helper()
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "v27.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "v27.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +614,7 @@ VALUES('b1','fixture',5,'[]',?,?)`, now, now); err != nil {
 
 func TestKomgaSeriesReadProgressWithoutBangumiService(t *testing.T) {
 	ctx := t.Context()
-	store, err := database.Open(filepath.Join(t.TempDir(), "catalog.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "catalog.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

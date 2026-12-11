@@ -247,6 +247,7 @@ func (f koboHTTPFixture) sync(path, cursor, kind, id string) string {
 }
 
 func TestKoboHTTPDeviceInitializationAndSync(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	f.seedComic(false)
 	owner := "fixture-owner"
@@ -316,6 +317,7 @@ func TestKoboHTTPDeviceInitializationAndSync(t *testing.T) {
 }
 
 func TestKoboHTTPComicStateLWWAndTracker(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	book := f.seedComic(false)
 	owner := "fixture-owner"
@@ -376,6 +378,7 @@ VALUES('kseries',54321,'matched','ENDED','Fixture',1,0,?)`, now.Format(time.RFC3
 }
 
 func TestKoboHTTPSendUploadIsolationProgressAndRemoval(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	owner, reader := "fixture-owner", "fixture-reader"
 	if _, err := f.store.CreateUser(t.Context(), database.CreateUserInput{Username: reader, Password: koboFixturePassword}); err != nil {
@@ -481,6 +484,7 @@ func assertKoboZipEntry(t *testing.T, raw []byte, name, contains string) {
 }
 
 func TestKoboCacheLimitInvalidatesAdminCacheUsage(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	maxBytes := func() int64 {
@@ -500,6 +504,7 @@ func TestKoboCacheLimitInvalidatesAdminCacheUsage(t *testing.T) {
 }
 
 func TestKoboHTTPDownloadPriorityAndAdminCompatibility(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	f.seedComic(true)
 	owner := "fixture-owner"
@@ -597,6 +602,7 @@ func TestKoboHTTPDownloadPriorityAndAdminCompatibility(t *testing.T) {
 }
 
 func TestKoboHTTPSyncPaginationAndCursorRetry(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	path, deviceID := f.createDevice("fixture-owner", map[string]any{"name": "Fixture device"})
 	f.sql(`WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n < ?)
@@ -629,6 +635,7 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 }
 
 func TestKoboHTTPFullSyncWithoutCursorPaginatesAndReplays(t *testing.T) {
+	t.Parallel()
 	for _, removed := range []int{1, koboSyncPageSize + 1} {
 		t.Run(fmt.Sprintf("remove %d", removed), func(t *testing.T) {
 			f := newKoboHTTPFixture(t)
@@ -706,6 +713,7 @@ SELECT printf('fixture-%03d',n),?,'fixture.epub','Fixture','fixture',1,1,1 FROM 
 }
 
 func TestKoboUploadDiskQuotaIncludesAllFilesAndSerializesUploads(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	raw := koboFixtureEPUB(t)
@@ -812,6 +820,7 @@ type koboFixtureReadFunc func([]byte) (int, error)
 func (f koboFixtureReadFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestKoboSplitComicProgressRoundTrip(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	book := f.seedComic(false)
@@ -879,6 +888,7 @@ func TestKoboSplitComicProgressRoundTrip(t *testing.T) {
 }
 
 func TestKoboReadyToReadClearsContinueReadingAndRejectsOlderProgress(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	book := f.seedComic(false)
@@ -912,6 +922,7 @@ func TestKoboReadyToReadClearsContinueReadingAndRejectsOlderProgress(t *testing.
 }
 
 func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	book := f.seedComic(false)
@@ -961,6 +972,7 @@ func TestKoboSyncUsesReadyToReadTombstoneTimestamp(t *testing.T) {
 }
 
 func TestKoboHTTPCatalogScopeAndPreconversion(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	f.seedComic(false)
 	reader := "fixture-reader"
@@ -999,6 +1011,7 @@ func TestKoboHTTPCatalogScopeAndPreconversion(t *testing.T) {
 }
 
 func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	device, deviceID := f.createDevice(owner, map[string]any{"name": "Relocation fixture"})
@@ -1107,6 +1120,7 @@ func TestKoboHTTPUploadsAfterDataDirMove(t *testing.T) {
 }
 
 func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Init Test Device"})
@@ -1244,6 +1258,7 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 }
 
 func TestKoboBaseURLPortRestorationAndProxySafety(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	devicePath, _ := f.createDevice("fixture-owner", map[string]any{"name": "Port Test Device"})
 
@@ -1307,6 +1322,7 @@ func TestKoboBaseURLPortRestorationAndProxySafety(t *testing.T) {
 }
 
 func TestKoboShortAliasIDsAndLegacyV1ToV2Migration(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	book := f.seedComic(false)
@@ -1486,6 +1502,7 @@ SELECT ?,'comic',printf('old-%03d',n),'rev',0,100 FROM seq`, bigV1ID)
 }
 
 func TestKoboSyncDegradesIncompatibleTokensToFullSync(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	diagRec, err := diagnostics.New(t.TempDir(), true)
 	if err != nil {
@@ -1542,6 +1559,7 @@ func TestKoboSyncDegradesIncompatibleTokensToFullSync(t *testing.T) {
 }
 
 func TestKoboMetadataFieldsCachedKepubSizeZeroImplicitUnpackAndSecondTimestamps(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	ctx := t.Context()
 	const owner = "fixture-owner"
@@ -1669,6 +1687,7 @@ VALUES('metacomic','metas','metawd','/Meta Series/01.cbz','metas','','01.cbz',?,
 }
 
 func TestKoboThumbnailAllBranchesOutputJPEG(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	devicePath, _ := f.createDevice(owner, map[string]any{"name": "Thumb Device"})

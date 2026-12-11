@@ -14,8 +14,9 @@ import (
 )
 
 func TestBooksPageCountCache(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "book-count.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "book-count.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +141,7 @@ func TestBooksPageCountCache(t *testing.T) {
 }
 
 func TestUserShowNSFWShelfRevisionMigration(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "preferences.db"))
 	if err != nil {
@@ -266,8 +268,9 @@ END`)
 }
 
 func TestShelfCacheGroupingRankAndCatalogVisibility(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "shelf.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "shelf.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,8 +331,9 @@ VALUES ('a-anchor',100,NULL,''),('b-edition',100,1,''),('c-ranked',200,20,'')`)
 }
 
 func TestGroupBangumiPrefersMostBooksAndUnionTieBreak(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "group_most_books.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "group_most_books.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,8 +409,9 @@ func TestGroupBangumiPrefersMostBooksAndUnionTieBreak(t *testing.T) {
 }
 
 func TestShelfCacheContinueReadingInvalidatedOnCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "shelf.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "shelf.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -450,8 +455,9 @@ func TestShelfCacheContinueReadingInvalidatedOnCommit(t *testing.T) {
 }
 
 func TestGroupedShelfPagesMatchLiveQueries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "grouped.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "grouped.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,8 +510,9 @@ FROM series WHERE substr(id,2)%4<>0`)
 }
 
 func TestGroupedShelfVisibilityAndSingleLibraryCounts(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "visibility.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "visibility.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,8 +616,9 @@ func TestGroupedShelfLRULimits(t *testing.T) {
 }
 
 func TestWarmShelfPreloadsFirst16TopLevelLibraries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "warm.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "warm.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,8 +649,9 @@ func TestWarmShelfPreloadsFirst16TopLevelLibraries(t *testing.T) {
 }
 
 func TestShelfCacheDynamicPageSizesAndWarmup(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "dynamic-sizes.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "dynamic-sizes.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -747,6 +756,7 @@ func TestShelfCacheDynamicPageSizesAndWarmup(t *testing.T) {
 }
 
 func TestShelfRevisionNarrowedTriggers(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, err := Open(filepath.Join(t.TempDir(), "narrow-triggers.db"))
 	if err != nil {
@@ -815,6 +825,7 @@ VALUES('book1','Vol 1','1','[]','[]',0,0,'2026-01-01T00:00:00Z')`)
 }
 
 func TestCreateShelfRevisionsRepairsDriftedTriggers(t *testing.T) {
+	t.Parallel()
 	s, err := Open(filepath.Join(t.TempDir(), "drift.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -860,8 +871,9 @@ func TestCreateShelfRevisionsRepairsDriftedTriggers(t *testing.T) {
 }
 
 func TestLoadShelfCachedNoDiscardSnowballAndCancel(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "flight.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "flight.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -964,7 +976,7 @@ func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
 	// 3. warmShelfQueries leaves global lastModifiedDate,desc at the MRU front of groupedShelfCache
 	// with slices.Clip applied (cap == len), and aborts immediately when revision changes mid-run.
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "warm-order.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "warm-order.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1004,8 +1016,9 @@ func TestShelfCachePutItemEvictsStaleBeforeHotAndWarmOrder(t *testing.T) {
 }
 
 func TestShelfCacheReverseTitleSortAndAliasNormalization(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	s, err := Open(filepath.Join(t.TempDir(), "shelf-sort-alias.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "shelf-sort-alias.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
