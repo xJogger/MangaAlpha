@@ -80,6 +80,10 @@ android {
                 test.systemProperty 'mangaalpha.roborazzi.outputDir', screenshots.get().asFile.absolutePath
                 test.systemProperty 'robolectric.graphicsMode', 'NATIVE'
                 test.systemProperty 'roborazzi.test.record', 'true'
+                test.systemProperty 'robolectric.dependency.repo.id',
+                        System.getProperty('robolectric.dependency.repo.id', 'mavenCentralMirror')
+                test.systemProperty 'robolectric.dependency.repo.url',
+                        System.getProperty('robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2')
             }
         }
     }

@@ -459,6 +459,7 @@ func TestV27BangumiLookupArchiveSummaryAndSourceGate(t *testing.T) {
 	if err := bgmSvc.ImportArchiveZip(ctx, zipPath, "dump-zh.zip", "2026-11-23T00:00:00Z"); err != nil {
 		t.Fatalf("import archive zip: %v", err)
 	}
+	waitBangumiArchiveBackfill(t, store)
 
 	rawKey, _, err := store.CreateAPIKey(ctx, "UserscriptSummaryTest")
 	if err != nil {

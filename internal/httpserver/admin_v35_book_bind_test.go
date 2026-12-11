@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -39,12 +40,27 @@ func newBookBangumiFixture(t *testing.T, offline bool) (*bangumi.Service, adminV
 	f.book(t, "hidden", "hidden-series", "hidden-book", false)
 	f.user(t, "reader", false, "catalog")
 	if offline {
-		writeV35BookRelationsZip(t, bgm, f.dir)
+		writeV35BookRelationsZip(t, bgm, f.store, f.dir)
 	}
 	return bgm, f
 }
 
-func writeV35BookRelationsZip(t *testing.T, bgm *bangumi.Service, dir string) {
+func waitBangumiArchiveBackfill(t *testing.T, store *database.Store) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		val, err := store.GetSetting(t.Context(), "bangumi_archive_synced_books_dump")
+		if err == nil && val != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for bangumi_archive_synced_books_dump (val=%q, err=%v)", val, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func writeV35BookRelationsZip(t *testing.T, bgm *bangumi.Service, store *database.Store, dir string) {
 	t.Helper()
 	path := filepath.Join(dir, "books.zip")
 	out, err := os.Create(path)
@@ -91,6 +107,7 @@ func writeV35BookRelationsZip(t *testing.T, bgm *bangumi.Service, dir string) {
 	if err := bgm.ImportArchiveZip(t.Context(), path, "book-fixture", ""); err != nil {
 		t.Fatal(err)
 	}
+	waitBangumiArchiveBackfill(t, store)
 }
 
 func TestBookBangumiBindingAdminAndAgent(t *testing.T) {
