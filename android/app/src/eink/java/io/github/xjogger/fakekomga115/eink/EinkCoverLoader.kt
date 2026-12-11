@@ -23,6 +23,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
 internal enum class EinkCoverResource(
@@ -97,6 +98,34 @@ internal class EinkCoverLoader(
 
     private val semaphore = Semaphore(MAX_CONCURRENCY)
     private val diskLock = Any()
+    private val memoryEpoch = AtomicInteger(0)
+    private val uiBitmapSlotsLock = Any()
+    private val uiBitmapSlots = LinkedHashSet<UiBitmapSlot>()
+
+    internal interface UiBitmapSlot {
+        val hasBitmap: Boolean
+        fun clearBitmap()
+    }
+
+    internal fun registerUiBitmapSlot(slot: UiBitmapSlot) {
+        synchronized(uiBitmapSlotsLock) {
+            uiBitmapSlots.add(slot)
+        }
+    }
+
+    internal fun unregisterUiBitmapSlot(slot: UiBitmapSlot) {
+        synchronized(uiBitmapSlotsLock) {
+            uiBitmapSlots.remove(slot)
+        }
+    }
+
+    internal fun activeUiBitmapCount(): Int = synchronized(uiBitmapSlotsLock) {
+        var count = 0
+        for (slot in uiBitmapSlots) {
+            if (slot.hasBitmap) count++
+        }
+        count
+    }
 
     private val memoryCache = object : LruCache<String, Bitmap>(memoryCacheBytes.coerceAtLeast(1024 * 1024)) {
         override fun sizeOf(key: String, value: Bitmap): Int =
@@ -128,6 +157,7 @@ internal class EinkCoverLoader(
         targetHeightPx: Int,
     ): Bitmap? {
         if (itemId.isBlank()) return null
+        val startEpoch = memoryEpoch.get()
         val diskKey = diskKeyFor(origin, resource, itemId, userId, version)
         val memKey = memoryKeyFor(diskKey, targetWidthPx, targetHeightPx)
 
@@ -138,10 +168,15 @@ internal class EinkCoverLoader(
 
         val diskHitBytes = withContext(Dispatchers.IO) { readDiskCache(diskKey) }
         if (diskHitBytes != null) {
+            if (memoryEpoch.get() != startEpoch) return null
             val decoded = withContext(Dispatchers.Default) {
                 decodeSampledRgb565(diskHitBytes, targetWidthPx, targetHeightPx)
             }
             if (decoded != null) {
+                if (memoryEpoch.get() != startEpoch) {
+                    decoded.recycle()
+                    return null
+                }
                 memoryCache.put(memKey, decoded)
                 return decoded
             }
@@ -155,26 +190,41 @@ internal class EinkCoverLoader(
             version = version,
         ) ?: return null
 
+        if (fetched.cacheable) {
+            withContext(Dispatchers.IO) { writeDiskCache(diskKey, fetched.bytes) }
+        }
+        if (memoryEpoch.get() != startEpoch) return null
+
         val decoded = withContext(Dispatchers.Default) {
             decodeSampledRgb565(fetched.bytes, targetWidthPx, targetHeightPx)
         } ?: return null
 
-        if (fetched.cacheable) {
-            withContext(Dispatchers.IO) { writeDiskCache(diskKey, fetched.bytes) }
+        if (memoryEpoch.get() != startEpoch) {
+            decoded.recycle()
+            return null
         }
         memoryCache.put(memKey, decoded)
         return decoded
     }
 
     /**
-     * Releases decoded in-memory bitmaps before entering NativeReaderActivity to leave heap
-     * headroom for full-page manga decoding while keeping the on-disk cache intact.
+     * Releases decoded in-memory bitmaps (both LRU cache and live Compose UI slots) before
+     * entering NativeReaderActivity to leave heap headroom for full-page manga decoding while
+     * keeping the on-disk cache intact.
      */
     fun evictMemoryForReader() {
+        memoryEpoch.incrementAndGet()
         memoryCache.evictAll()
+        val snapshot = synchronized(uiBitmapSlotsLock) {
+            ArrayList(uiBitmapSlots)
+        }
+        for (slot in snapshot) {
+            slot.clearBitmap()
+        }
     }
 
     fun clearAllCaches() {
+        memoryEpoch.incrementAndGet()
         memoryCache.evictAll()
         synchronized(diskLock) {
             val files = diskCacheDir.listFiles() ?: return

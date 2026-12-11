@@ -17,6 +17,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import org.json.JSONArray
 import org.junit.After
@@ -51,6 +52,7 @@ class NativeReaderLifecycleTest {
 
     @Before
     fun setUp() {
+        ServerHttp.init(RuntimeEnvironment.getApplication())
         PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
         RuntimeEnvironment.getApplication()

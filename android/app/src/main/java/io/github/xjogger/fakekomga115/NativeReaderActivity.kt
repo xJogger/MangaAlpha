@@ -155,6 +155,7 @@ import io.github.xjogger.fakekomga115.reader.viewer.readerKeyDirection
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -305,6 +306,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         get() = showChrome && !colorTabVisible && status == null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ServerHttp.init(this)
         super.onCreate(savedInstanceState)
         val origin = runCatching { ServerOrigin.parse(intent.getStringExtra("origin").orEmpty()) }.getOrNull()
         val local = intent.getBooleanExtra("local", false)

@@ -34,7 +34,10 @@ internal enum class EinkSeriesSort(val queryParam: String, val label: String) {
 }
 
 internal sealed interface EinkAppStage {
-    data object Checking : EinkAppStage
+    data class Checking(
+        val message: String = "正在连接服务器…",
+        val allowSwitchServer: Boolean = true,
+    ) : EinkAppStage
     data class ServerSetup(
         val initialUrl: String = "",
         val errorMessage: String? = null,
@@ -181,7 +184,6 @@ internal data class EinkSeriesItem(
     val booksReadCount: Int = 0,
     val booksInProgressCount: Int = 0,
     val oneshot: Boolean = false,
-    val mergedCount: Int = 0,
 )
 
 internal data class EinkReadProgress(

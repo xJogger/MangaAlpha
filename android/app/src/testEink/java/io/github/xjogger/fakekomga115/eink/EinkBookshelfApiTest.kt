@@ -203,7 +203,6 @@ class EinkBookshelfApiTest {
                           "booksReadCount": 4,
                           "booksInProgressCount": 1,
                           "oneshot": false,
-                          "mergedCount": 3,
                           "metadata": {"title": "精选漫画", "summary": "简介"}
                         }
                       ],
@@ -258,7 +257,6 @@ class EinkBookshelfApiTest {
         val recent = api.recentSeries(page = 1, size = 9, search = "海贼")
         assertEquals(1, recent.content.size)
         assertEquals("精选漫画", recent.content[0].title)
-        assertEquals(3, recent.content[0].mergedCount)
         assertEquals(25L, recent.totalElements)
         assertEquals(3, recent.totalPages)
         assertEquals(1, recent.number)
@@ -466,5 +464,58 @@ class EinkBookshelfApiTest {
             assertEquals(expectedTofu.sha256Hex, caught.sha256Hex)
             assertTrue(caught.fingerprintChanged)
         }
+    }
+
+    @Test
+    fun resolveSeriesPrimaryActionSupportsSameVersionAndCrossVersionResume() {
+        val books = listOf(
+            EinkBookItem(
+                id = "b-1",
+                seriesId = "s-1",
+                name = "Vol01.cbz",
+                title = "第 1 卷",
+                pagesCount = 120,
+                mediaProfile = "DIVINA",
+            ),
+        )
+
+        val sameVersionVersions = EinkVersionsResponse(
+            versions = listOf(
+                EinkSeriesVersion(id = "s-1", name = "单行本", library = "本地库", provider = "local", booksCount = 10),
+                EinkSeriesVersion(id = "s-2", name = "完全版", library = "115网盘", provider = "115", booksCount = 8),
+            ),
+            lastRead = EinkVersionLastRead(seriesId = "s-1", bookId = "b-3", page = 27, completed = false),
+        )
+        val sameAction = resolveSeriesPrimaryAction("s-1", sameVersionVersions, books)
+        assertNotNull(sameAction)
+        assertEquals("继续阅读（第 27 页）", sameAction!!.label)
+        assertEquals("s-1", sameAction.seriesId)
+        assertEquals("b-3", sameAction.bookId)
+        assertEquals(27, sameAction.page)
+        assertFalse(sameAction.crossVersion)
+
+        val crossVersionVersions = EinkVersionsResponse(
+            versions = sameVersionVersions.versions,
+            lastRead = EinkVersionLastRead(seriesId = "s-2", bookId = "b-9", page = 55, completed = false),
+        )
+        val crossAction = resolveSeriesPrimaryAction("s-1", crossVersionVersions, books)
+        assertNotNull(crossAction)
+        assertEquals("继续最近阅读（切换版本）", crossAction!!.label)
+        assertEquals("s-2", crossAction.seriesId)
+        assertEquals("b-9", crossAction.bookId)
+        assertEquals(55, crossAction.page)
+        assertTrue(crossAction.crossVersion)
+
+        val completedCrossVersions = EinkVersionsResponse(
+            versions = sameVersionVersions.versions,
+            lastRead = EinkVersionLastRead(seriesId = "s-2", bookId = "b-9", page = 120, completed = true),
+        )
+        val fallbackAction = resolveSeriesPrimaryAction("s-1", completedCrossVersions, books)
+        assertNotNull(fallbackAction)
+        assertEquals("开始阅读", fallbackAction!!.label)
+        assertEquals("s-1", fallbackAction.seriesId)
+        assertEquals("b-1", fallbackAction.bookId)
+        assertEquals(1, fallbackAction.page)
+        assertFalse(fallbackAction.crossVersion)
     }
 }

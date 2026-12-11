@@ -17,6 +17,7 @@ import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.viewer.ViewerSpec
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -50,6 +51,7 @@ class NativeReaderEpubFlowTest {
     @Before
     fun setUp() {
         resetFileProviderCache()
+        ServerHttp.init(RuntimeEnvironment.getApplication())
         PlatformCookieStore.clearAll()
         requestedPaths.clear()
         settingsPatches.clear()

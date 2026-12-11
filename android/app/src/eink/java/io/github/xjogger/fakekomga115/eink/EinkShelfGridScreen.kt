@@ -21,6 +21,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -181,23 +182,68 @@ internal fun EinkCoverImage(
     coverHeightPx: Int,
     fallbackTitle: String,
     modifier: Modifier = Modifier,
+    coversReleased: Boolean = false,
+    coverSessionEpoch: Int = 0,
 ) {
-    var bitmap by remember(origin.url, resource, itemId, userId, coverVersion, coverWidthPx, coverHeightPx) {
+    val bitmapState = remember(
+        origin.url,
+        resource,
+        itemId,
+        userId,
+        coverVersion,
+        coverWidthPx,
+        coverHeightPx,
+        coverSessionEpoch,
+    ) {
         mutableStateOf(
-            coverLoader.getMemoryCached(
-                origin = origin,
-                resource = resource,
-                itemId = itemId,
-                userId = userId,
-                version = coverVersion,
-                targetWidthPx = coverWidthPx,
-                targetHeightPx = coverHeightPx,
-            ),
+            if (coversReleased) {
+                null
+            } else {
+                coverLoader.getMemoryCached(
+                    origin = origin,
+                    resource = resource,
+                    itemId = itemId,
+                    userId = userId,
+                    version = coverVersion,
+                    targetWidthPx = coverWidthPx,
+                    targetHeightPx = coverHeightPx,
+                )
+            },
         )
     }
 
-    LaunchedEffect(origin.url, resource, itemId, userId, coverVersion, coverWidthPx, coverHeightPx) {
-        val current = bitmap
+    DisposableEffect(coverLoader, bitmapState) {
+        val slot = object : EinkCoverLoader.UiBitmapSlot {
+            override val hasBitmap: Boolean
+                get() = bitmapState.value?.let { !it.isRecycled } == true
+
+            override fun clearBitmap() {
+                bitmapState.value = null
+            }
+        }
+        coverLoader.registerUiBitmapSlot(slot)
+        onDispose {
+            coverLoader.unregisterUiBitmapSlot(slot)
+            bitmapState.value = null
+        }
+    }
+
+    LaunchedEffect(
+        origin.url,
+        resource,
+        itemId,
+        userId,
+        coverVersion,
+        coverWidthPx,
+        coverHeightPx,
+        coversReleased,
+        coverSessionEpoch,
+    ) {
+        if (coversReleased) {
+            bitmapState.value = null
+            return@LaunchedEffect
+        }
+        val current = bitmapState.value
         if (current != null && !current.isRecycled) return@LaunchedEffect
         val loaded = coverLoader.loadCover(
             origin = origin,
@@ -208,7 +254,9 @@ internal fun EinkCoverImage(
             targetWidthPx = coverWidthPx,
             targetHeightPx = coverHeightPx,
         )
-        bitmap = loaded
+        if (!coversReleased) {
+            bitmapState.value = loaded
+        }
     }
 
     Box(
@@ -217,7 +265,7 @@ internal fun EinkCoverImage(
             .border(1.dp, Color.Black),
         contentAlignment = Alignment.Center,
     ) {
-        val active = bitmap
+        val active = if (coversReleased) null else bitmapState.value
         if (active != null && !active.isRecycled) {
             Image(
                 bitmap = active.asImageBitmap(),
@@ -251,6 +299,8 @@ internal fun EinkStaticGrid(
     userId: String,
     coverVersion: String,
     modifier: Modifier = Modifier,
+    coversReleased: Boolean = false,
+    coverSessionEpoch: Int = 0,
 ) {
     val density = LocalDensity.current
     val cellW = with(density) { layout.cellWidthPx.toDp() }
@@ -299,6 +349,8 @@ internal fun EinkStaticGrid(
                                     coverHeightPx = layout.coverHeightPx,
                                     fallbackTitle = tile.title,
                                     modifier = Modifier.fillMaxSize(),
+                                    coversReleased = coversReleased,
+                                    coverSessionEpoch = coverSessionEpoch,
                                 )
                                 if (tile.badge.isNotBlank()) {
                                     Box(
@@ -720,6 +772,8 @@ internal fun EinkShelfGridScreen(
     onBackSubPage: () -> Unit,
     onOpenSettings: () -> Unit,
     onSelectTab: (EinkMainTab) -> Unit,
+    coversReleased: Boolean = false,
+    coverSessionEpoch: Int = 0,
 ) {
     val activeTab = route.mainTab() ?: EinkMainTab.HOME
     val activeSearch = when (route) {
@@ -961,6 +1015,8 @@ internal fun EinkShelfGridScreen(
                         coverLoader = coverLoader,
                         userId = userId,
                         coverVersion = coverVersion,
+                        coversReleased = coversReleased,
+                        coverSessionEpoch = coverSessionEpoch,
                     )
                 }
             }

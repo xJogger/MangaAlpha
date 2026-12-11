@@ -84,6 +84,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -100,9 +101,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var currentOrigin by mutableStateOf<ServerOrigin?>(null)
     private var currentApi: EinkBookshelfApi? = null
     private var shelfPrefs by mutableStateOf(EinkShelfPrefs())
-    private var stage by mutableStateOf<EinkAppStage>(EinkAppStage.Checking)
+    private var stage by mutableStateOf<EinkAppStage>(EinkAppStage.Checking())
     private var routeStack by mutableStateOf<List<EinkRoute>>(listOf(EinkRoute.Home()))
     private var coverVersion by mutableStateOf("1")
+    private var coversReleasedForBackground by mutableStateOf(false)
+    private var coverSessionEpoch by mutableIntStateOf(0)
 
     private var authBusy by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
@@ -219,6 +222,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (coversReleasedForBackground) {
+            coversReleasedForBackground = false
+            coverSessionEpoch++
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if ((returnedFromReader || awaitingReaderResult) && stage == EinkAppStage.Shelf) {
@@ -230,8 +241,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        super.onStop()
+        coversReleasedForBackground = true
         coverLoader.evictMemoryForReader()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -273,9 +285,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
     @Composable
     private fun RenderRootContent() {
         when (val activeStage = stage) {
-            EinkAppStage.Checking -> {
+            is EinkAppStage.Checking -> {
                 CheckingConnectionView(
+                    message = activeStage.message,
                     originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl(),
+                    allowSwitchServer = activeStage.allowSwitchServer,
                     onSwitchServer = {
                         authJob?.cancel()
                         stage = EinkAppStage.ServerSetup(initialUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl())
@@ -359,7 +373,19 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             onPageSizeMeasured = { size -> handlePageSizeMeasured(size) },
                             onBack = { popRouteOrHome() },
                             onSelectVersion = { targetSeriesId -> switchSeriesVersion(targetSeriesId) },
-                            onOpenBook = { sId, bId, page -> launchComicReader(origin, sId, bId, page) },
+                            onOpenBook = { sId, bId, page ->
+                                val opened = launchComicReader(origin, sId, bId, page)
+                                if (opened && sId != route.seriesId) {
+                                    detailLoadedSeriesId = ""
+                                    detailSeries = null
+                                    detailBooks = emptyList()
+                                    val updated = routeStack.toMutableList()
+                                    if (updated.isNotEmpty()) {
+                                        updated[updated.lastIndex] = EinkRoute.SeriesDetail(seriesId = sId, page = 0)
+                                        routeStack = updated
+                                    }
+                                }
+                            },
                             onOpenEpub = { book -> openEpubDialog(book) },
                             onPreviousPage = { turnToPreviousPage() },
                             onNextPage = { turnToNextPage() },
@@ -367,6 +393,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             onDismissJumpDialog = { showJumpDialog = false },
                             onJumpPage = { target -> jumpToPage(target) },
                             onRetry = { loadCurrentRoute(silent = false) },
+                            coversReleased = coversReleasedForBackground,
+                            coverSessionEpoch = coverSessionEpoch,
                         )
                     }
                     else -> {
@@ -425,6 +453,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             onBackSubPage = { popRouteOrHome() },
                             onOpenSettings = { pushRoute(EinkRoute.Settings) },
                             onSelectTab = { tab -> selectMainTab(tab) },
+                            coversReleased = coversReleasedForBackground,
+                            coverSessionEpoch = coverSessionEpoch,
                         )
                     }
                 }
@@ -500,6 +530,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
             return false
         }
         val currentStage = stage
+        if (currentStage is EinkAppStage.Checking && !currentStage.allowSwitchServer) {
+            return true
+        }
         if (currentStage is EinkAppStage.Login) {
             stage = EinkAppStage.ServerSetup(initialUrl = currentStage.originUrl)
             return true
@@ -545,7 +578,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         shelfPrefs = loadedPrefs
         val api = ensureApi(origin)
         if (!persistOrigin) {
-            stage = EinkAppStage.Checking
+            stage = EinkAppStage.Checking()
         }
 
         authJob = lifecycleScope.launch {
@@ -671,14 +704,23 @@ class EinkBookshelfActivity : AppCompatActivity() {
         loadJob?.cancel()
         epubJob?.cancel()
         authJob?.cancel()
+        showSearchDialog = false
+        showJumpDialog = false
+        showLibraryPicker = false
+        epubDialogBook = null
+        pendingTofuError = null
+        lastTofuRetryAction = null
+        stage = EinkAppStage.Checking(message = "正在退出登录…", allowSwitchServer = false)
         authJob = lifecycleScope.launch {
             flushProgressBeforeAccountChange(origin, userId)
-            runCatching {
+            runCatchingCancellable {
                 withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
             }
             PlatformCookieStore.clearOrigin(origin)
             EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
+            loadJob?.cancel()
+            epubJob?.cancel()
             clearLoadedDataInMemory()
             coverLoader.evictMemoryForReader()
             routeStack = listOf(EinkRoute.Home())
@@ -693,16 +735,25 @@ class EinkBookshelfActivity : AppCompatActivity() {
         loadJob?.cancel()
         epubJob?.cancel()
         authJob?.cancel()
+        showSearchDialog = false
+        showJumpDialog = false
+        showLibraryPicker = false
+        epubDialogBook = null
+        pendingTofuError = null
+        lastTofuRetryAction = null
+        stage = EinkAppStage.Checking(message = "正在切换服务器…", allowSwitchServer = false)
         authJob = lifecycleScope.launch {
             if (origin != null) {
                 flushProgressBeforeAccountChange(origin, userId)
-                runCatching {
+                runCatchingCancellable {
                     withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
                 }
                 PlatformCookieStore.clearOrigin(origin)
                 EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
             }
             shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
+            loadJob?.cancel()
+            epubJob?.cancel()
             clearLoadedDataInMemory()
             coverLoader.evictMemoryForReader()
             routeStack = listOf(EinkRoute.Home())
@@ -958,6 +1009,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun loadCurrentRoute(silent: Boolean) {
+        if (stage != EinkAppStage.Shelf) return
         val origin = currentOrigin ?: return
         val api = ensureApi(origin)
         val route = currentRoute()
@@ -1030,13 +1082,18 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         totalPages = page.effectiveTotalPages
                     }
                     is EinkRoute.CollectionDetail -> {
-                        val detailDeferred = if (route.collectionName.isBlank()) {
-                            async { runCatching { api.collection(route.collectionId) }.getOrNull() }
-                        } else {
-                            null
+                        val (page, infoResult) = coroutineScope {
+                            val detailDeferred = if (route.collectionName.isBlank()) {
+                                async { runCatchingCancellable { api.collection(route.collectionId) } }
+                            } else {
+                                null
+                            }
+                            val fetchedPage = api.collectionSeries(route.collectionId, route.page, pageSize, route.search)
+                            fetchedPage to detailDeferred?.await()
                         }
-                        val page = api.collectionSeries(route.collectionId, route.page, pageSize, route.search)
-                        val info = detailDeferred?.await()
+                        val infoErr = infoResult?.exceptionOrNull()
+                        if (infoErr is EinkUnauthorizedException) throw infoErr
+                        val info = infoResult?.getOrNull()
                         shelfHeaderTitle = info?.name?.ifBlank { route.collectionName }
                             ?: route.collectionName.ifBlank { "收藏夹" }
                         if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
@@ -1059,13 +1116,18 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         totalPages = page.effectiveTotalPages
                     }
                     is EinkRoute.ReadListDetail -> {
-                        val detailDeferred = if (route.readListName.isBlank()) {
-                            async { runCatching { api.readList(route.readListId) }.getOrNull() }
-                        } else {
-                            null
+                        val (page, infoResult) = coroutineScope {
+                            val detailDeferred = if (route.readListName.isBlank()) {
+                                async { runCatchingCancellable { api.readList(route.readListId) } }
+                            } else {
+                                null
+                            }
+                            val fetchedPage = api.readListBooks(route.readListId, route.page, pageSize, route.search)
+                            fetchedPage to detailDeferred?.await()
                         }
-                        val page = api.readListBooks(route.readListId, route.page, pageSize, route.search)
-                        val info = detailDeferred?.await()
+                        val infoErr = infoResult?.exceptionOrNull()
+                        if (infoErr is EinkUnauthorizedException) throw infoErr
+                        val info = infoResult?.getOrNull()
                         shelfHeaderTitle = info?.name?.ifBlank { route.readListName }
                             ?: route.readListName.ifBlank { "阅读列表" }
                         if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
@@ -1089,19 +1151,28 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     }
                     is EinkRoute.SeriesDetail -> {
                         val needMeta = detailLoadedSeriesId != route.seriesId || detailSeries == null || silent
-                        val seriesDeferred = if (needMeta) async { api.series(route.seriesId) } else null
-                        val versionsDeferred = if (needMeta) {
-                            async { runCatching { api.seriesVersions(route.seriesId) }.getOrNull() }
-                        } else {
-                            null
+                        val (booksPage, seriesResult, versionsResult) = coroutineScope {
+                            val seriesDeferred = if (needMeta) {
+                                async { runCatchingCancellable { api.series(route.seriesId) } }
+                            } else {
+                                null
+                            }
+                            val versionsDeferred = if (needMeta) {
+                                async { runCatchingCancellable { api.seriesVersions(route.seriesId) } }
+                            } else {
+                                null
+                            }
+                            val fetchedBooks = api.seriesBooks(route.seriesId, route.page, pageSize)
+                            Triple(fetchedBooks, seriesDeferred?.await(), versionsDeferred?.await())
                         }
-                        val booksPage = api.seriesBooks(route.seriesId, route.page, pageSize)
-                        if (seriesDeferred != null) {
-                            detailSeries = seriesDeferred.await()
+                        if (seriesResult != null) {
+                            detailSeries = seriesResult.getOrThrow()
                             detailLoadedSeriesId = route.seriesId
                         }
-                        if (versionsDeferred != null) {
-                            detailVersions = versionsDeferred.await()
+                        if (versionsResult != null) {
+                            val versionsErr = versionsResult.exceptionOrNull()
+                            if (versionsErr is EinkUnauthorizedException) throw versionsErr
+                            detailVersions = versionsResult.getOrNull()
                         }
                         if (clampOutOfRangePageIfNeeded(route, booksPage.effectiveTotalPages)) return@launch
                         detailBooks = booksPage.content
@@ -1196,11 +1267,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val out = ArrayList<EinkTileModel>(items.size)
         for (series in items) {
             val allRead = series.booksCount > 0 && series.booksReadCount >= series.booksCount
-            val baseBadge = when {
-                series.mergedCount > 1 -> "${series.mergedCount}版·${series.booksCount}卷"
-                allRead -> "✓ ${series.booksCount}卷"
-                else -> "${series.booksCount}卷"
-            }
+            val baseBadge = if (allRead) "✓ ${series.booksCount}卷" else "${series.booksCount}卷"
             out.add(
                 EinkTileModel(
                     id = series.id,
@@ -1261,7 +1328,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         seriesId: String,
         bookId: String,
         page: Int,
-    ) {
+    ): Boolean {
         awaitingReaderResult = true
         val opened = openNativeReader(
             origin = origin,
@@ -1273,6 +1340,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         if (!opened) {
             awaitingReaderResult = false
         }
+        return opened
     }
 
     private fun openEpubDialog(book: EinkBookItem) {
@@ -1389,6 +1457,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
         )
     }
 
+    private suspend inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (error: Throwable) {
+        Result.failure(error)
+    }
+
     companion object {
         internal const val REQUEST_NATIVE_READER = 4101
         private const val PROGRESS_FLUSH_TIMEOUT_MS = 3500L
@@ -1397,7 +1473,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
 @Composable
 private fun CheckingConnectionView(
+    message: String,
     originUrl: String,
+    allowSwitchServer: Boolean,
     onSwitchServer: () -> Unit,
 ) {
     Box(
@@ -1412,7 +1490,7 @@ private fun CheckingConnectionView(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "正在连接服务器…",
+                text = message,
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 color = Color.Black,
             )
@@ -1423,8 +1501,10 @@ private fun CheckingConnectionView(
                     color = Color.Black,
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            EinkMonoButton(label = "更换服务器", onClick = onSwitchServer)
+            if (allowSwitchServer) {
+                Spacer(modifier = Modifier.height(8.dp))
+                EinkMonoButton(label = "更换服务器", onClick = onSwitchServer)
+            }
         }
     }
 }

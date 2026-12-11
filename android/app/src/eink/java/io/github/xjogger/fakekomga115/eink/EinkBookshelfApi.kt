@@ -434,7 +434,6 @@ internal class EinkBookshelfApi(
             booksReadCount = obj.optInt("booksReadCount", 0).coerceAtLeast(0),
             booksInProgressCount = obj.optInt("booksInProgressCount", 0).coerceAtLeast(0),
             oneshot = obj.optBoolean("oneshot", false),
-            mergedCount = obj.optInt("mergedCount", 0).coerceAtLeast(0),
         )
     }
 

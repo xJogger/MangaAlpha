@@ -35,6 +35,7 @@ internal data class EinkSeriesReadAction(
     val seriesId: String,
     val bookId: String,
     val page: Int,
+    val crossVersion: Boolean = false,
 )
 
 internal fun resolveSeriesPrimaryAction(
@@ -43,12 +44,15 @@ internal fun resolveSeriesPrimaryAction(
     books: List<EinkBookItem>,
 ): EinkSeriesReadAction? {
     val lastRead = versionsResponse?.lastRead
-    if (lastRead != null && lastRead.seriesId == seriesId && !lastRead.completed) {
+    if (lastRead != null && !lastRead.completed) {
+        val page = lastRead.page.coerceAtLeast(1)
+        val crossVersion = lastRead.seriesId != seriesId
         return EinkSeriesReadAction(
-            label = "继续阅读（第 ${lastRead.page} 页）",
+            label = if (crossVersion) "继续最近阅读（切换版本）" else "继续阅读（第 $page 页）",
             seriesId = lastRead.seriesId,
             bookId = lastRead.bookId,
-            page = lastRead.page.coerceAtLeast(1),
+            page = page,
+            crossVersion = crossVersion,
         )
     }
 
@@ -161,6 +165,8 @@ internal fun EinkSeriesDetailScreen(
     onDismissJumpDialog: () -> Unit,
     onJumpPage: (Int) -> Unit,
     onRetry: () -> Unit,
+    coversReleased: Boolean = false,
+    coverSessionEpoch: Int = 0,
 ) {
     var showVersionDialog by remember { mutableStateOf(false) }
     val versions = versionsResponse?.versions.orEmpty()
@@ -370,6 +376,8 @@ internal fun EinkSeriesDetailScreen(
                         coverLoader = coverLoader,
                         userId = userId,
                         coverVersion = coverVersion,
+                        coversReleased = coversReleased,
+                        coverSessionEpoch = coverSessionEpoch,
                     )
                 }
             }
