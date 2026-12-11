@@ -246,19 +246,39 @@ if [[ "${SKIP_SOAK}" -eq 0 ]]; then
     if [[ "${USE_DM_DELAY}" -eq 0 ]]; then
       dm_args=("--no-dm-delay")
     fi
+    soak_cmd=(env PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/soak_and_chaos.py")
+    soak_used_sudo=0
+    if [[ "${USE_DM_DELAY}" -eq 1 && "${EUID}" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      soak_path="${PATH}"
+      case ":${soak_path}:" in
+        *:/usr/sbin:*) ;;
+        *) soak_path="${soak_path}:/usr/sbin" ;;
+      esac
+      case ":${soak_path}:" in
+        *:/sbin:*) ;;
+        *) soak_path="${soak_path}:/sbin" ;;
+      esac
+      echo "=== [4B Soak & Chaos] Elevating via passwordless sudo for dm-delay ==="
+      soak_cmd=(sudo -n -E env "PATH=${soak_path}" PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/soak_and_chaos.py")
+      soak_used_sudo=1
+    fi
     echo "=== [4B Soak & Chaos] Running soak_and_chaos.py (scale=${SCALE}, soak=${SOAK_SECONDS}s) ==="
-    if PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/soak_and_chaos.py" \
+    soak_rc=0
+    "${soak_cmd[@]}" \
       --mangaalpha-bin "${TMP_BINS}/mangaalpha" \
       --perfseed-bin "${TMP_BINS}/perfseed" \
       --scale "${SCALE}" \
       --soak-seconds "${SOAK_SECONDS}" \
       --chaos-storm-seconds "${CHAOS_STORM_SECONDS}" \
       "${dm_args[@]}" \
-      --out-dir "${soak_out}" > "${OUT_DIR}/logs/soak-chaos.log" 2>&1; then
-      t1="$(date +%s)"
+      --out-dir "${soak_out}" > "${OUT_DIR}/logs/soak-chaos.log" 2>&1 || soak_rc=$?
+    if [[ "${soak_used_sudo}" -eq 1 ]]; then
+      sudo -n chown -R "$(id -u):$(id -g)" "${soak_out}" 2>/dev/null || true
+    fi
+    t1="$(date +%s)"
+    if [[ "${soak_rc}" -eq 0 ]]; then
       record_stage "4B_soak_and_chaos" "PASS" "$((t1 - t0))" "scale=${SCALE}, soak=${SOAK_SECONDS}s, zero rollup drift & clean SIGKILL recovery"
     else
-      t1="$(date +%s)"
       record_stage "4B_soak_and_chaos" "FAIL" "$((t1 - t0))" "soak_and_chaos.py failed (see logs/soak-chaos.log & soak/soak-chaos-report.md)"
     fi
   else
