@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -29,9 +31,21 @@ def _create_minimal_audit_db(path: Path) -> None:
             CREATE TABLE libraries (
                 id TEXT PRIMARY KEY
             );
+            CREATE TABLE series (
+                id TEXT PRIMARY KEY,
+                library_id TEXT NOT NULL REFERENCES libraries(id),
+                books_count INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE books (
                 id TEXT PRIMARY KEY,
+                series_id TEXT NOT NULL REFERENCES series(id),
                 library_id TEXT NOT NULL REFERENCES libraries(id)
+            );
+            CREATE TABLE shelf_revision (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                catalog INTEGER NOT NULL DEFAULT 0,
+                progress INTEGER NOT NULL DEFAULT 0,
+                bulk_mode INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE zip_indexes (
                 book_id TEXT PRIMARY KEY,
@@ -76,7 +90,9 @@ def _create_minimal_audit_db(path: Path) -> None:
             );
 
             INSERT INTO libraries(id) VALUES ('lib-1');
-            INSERT INTO books(id, library_id) VALUES ('book-1', 'lib-1');
+            INSERT INTO series(id, library_id, books_count) VALUES ('s-1', 'lib-1', 1), ('s-empty', 'lib-1', 0);
+            INSERT INTO books(id, series_id, library_id) VALUES ('book-1', 's-1', 'lib-1');
+            INSERT INTO shelf_revision(id, catalog, progress, bulk_mode) VALUES (1, 10, 2, 0);
             INSERT INTO zip_indexes(book_id, version, page_count, index_json)
                 VALUES ('book-1', 'v1', 10, '[]');
             INSERT INTO series_thumbnails(series_id, size) VALUES ('s-1', 4096), ('s-2', 2048);
@@ -134,6 +150,9 @@ class SoakAndChaosUnitTests(unittest.TestCase):
             self.assertEqual(res["cacheRollupDiff"], {})
             self.assertEqual(res["nonTerminalIngestLogs"], 0)
             self.assertEqual(res["totalIngestLogs"], 2)
+            self.assertEqual(res["shelfRevisionBulkMode"], 0)
+            self.assertEqual(res["seriesBooksCountDrift"], 0)
+            self.assertEqual(res["seriesBooksCountDriftSamples"], [])
 
     def test_audit_detects_one_byte_global_rollup_drift(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-audit-gdrift-") as tmp:
@@ -191,11 +210,93 @@ class SoakAndChaosUnitTests(unittest.TestCase):
             _create_minimal_audit_db(db)
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("PRAGMA foreign_keys = OFF")
-                conn.execute("INSERT INTO books(id, library_id) VALUES ('orphan-book', 'missing-lib')")
+                conn.execute(
+                    "INSERT INTO books(id, series_id, library_id) VALUES ('orphan-book', 's-1', 'missing-lib')"
+                )
             res = sc.audit_sqlite_invariants(db)
             self.assertFalse(res["passed"])
             self.assertEqual(res["foreignKeyViolations"], 1)
             self.assertTrue(any("foreign_key_violations" in f for f in res["failures"]))
+
+    def test_audit_detects_stuck_shelf_revision_bulk_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-audit-bulk-") as tmp:
+            db = Path(tmp) / "test.db"
+            _create_minimal_audit_db(db)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE shelf_revision SET bulk_mode = 1 WHERE id = 1")
+            res = sc.audit_sqlite_invariants(db)
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["shelfRevisionBulkMode"], 1)
+            self.assertIn("shelf_revision_stuck_bulk_mode:1", res["failures"])
+
+    def test_audit_detects_series_books_count_drift(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-audit-bcount-") as tmp:
+            db = Path(tmp) / "test.db"
+            _create_minimal_audit_db(db)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE series SET books_count = 2 WHERE id = 's-1'")
+                conn.execute("UPDATE series SET books_count = 1 WHERE id = 's-empty'")
+            res = sc.audit_sqlite_invariants(db)
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["seriesBooksCountDrift"], 2)
+            self.assertIn("series_books_count_drift:2", res["failures"])
+            samples = {s["seriesId"]: s for s in res["seriesBooksCountDriftSamples"]}
+            self.assertEqual(samples["s-1"], {"seriesId": "s-1", "booksCount": 2, "actualCount": 1})
+            self.assertEqual(samples["s-empty"], {"seriesId": "s-empty", "booksCount": 1, "actualCount": 0})
+
+    def test_managed_workspace_dm_delay_fallback_and_require_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-dm-fallback-") as tmp:
+            base = Path(tmp)
+            # Non-root without --require-dm-delay degrades cleanly to direct-fs with [WARN].
+            err_buf = io.StringIO()
+            with mock.patch.object(sc.os, "geteuid", return_value=1000), redirect_stderr(err_buf):
+                with sc.managed_workspace(
+                    use_dm_delay=True,
+                    work_dir=base,
+                    image_size_gb=1,
+                    read_delay_ms=10,
+                    write_delay_ms=14,
+                    require_dm_delay=False,
+                ) as (ws, disk_info):
+                    self.assertTrue(ws.is_dir())
+                    self.assertEqual(disk_info["mode"], "direct-fs")
+                    self.assertIn("fallbackReason", disk_info)
+            self.assertIn("[WARN]", err_buf.getvalue())
+
+            # Non-root WITH --require-dm-delay fails hard.
+            with mock.patch.object(sc.os, "geteuid", return_value=1000):
+                with self.assertRaises(RuntimeError):
+                    with sc.managed_workspace(
+                        use_dm_delay=True,
+                        work_dir=base,
+                        image_size_gb=1,
+                        read_delay_ms=10,
+                        write_delay_ms=14,
+                        require_dm_delay=True,
+                    ):
+                        pass
+
+            # Root without dm_delay / dmsetup target also falls back smoothly unless required.
+            err_buf2 = io.StringIO()
+            fake_targets = subprocess.CompletedProcess(["dmsetup", "targets"], 0, stdout="linear v1.4.0\n", stderr="")
+            with (
+                mock.patch.object(sc.os, "geteuid", return_value=0),
+                mock.patch.object(sc.shutil, "which", side_effect=lambda name: None if name == "modprobe" else f"/sbin/{name}"),
+                mock.patch.object(sc, "_run_cmd", return_value=fake_targets),
+                redirect_stderr(err_buf2),
+            ):
+                with sc.managed_workspace(
+                    use_dm_delay=True,
+                    work_dir=base,
+                    image_size_gb=1,
+                    read_delay_ms=10,
+                    write_delay_ms=14,
+                    require_dm_delay=False,
+                ) as (ws, disk_info):
+                    self.assertTrue(ws.is_dir())
+                    self.assertEqual(disk_info["mode"], "direct-fs")
+                    self.assertIn("dm_delay", disk_info["fallbackReason"])
+            self.assertIn("[WARN]", err_buf2.getvalue())
 
 
 class SoakAndChaosSmokeE2ETest(unittest.TestCase):
@@ -274,6 +375,8 @@ class SoakAndChaosSmokeE2ETest(unittest.TestCase):
             self.assertEqual(report["audit"]["cacheRollupDiff"], {})
             self.assertEqual(report["audit"]["nonTerminalIngestLogs"], 0)
             self.assertGreater(report["audit"]["totalIngestLogs"], 0)
+            self.assertEqual(report["audit"]["shelfRevisionBulkMode"], 0)
+            self.assertEqual(report["audit"]["seriesBooksCountDrift"], 0)
             self.assertFalse(report["panicDetected"])
         finally:
             shutil.rmtree(work_tmp, ignore_errors=True)

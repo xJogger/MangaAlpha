@@ -72,19 +72,22 @@ REDROID_STARTED=0
 ADB_SERIAL="127.0.0.1:${ADB_PORT}"
 
 cleanup() {
-  set +e
-  if [[ "${MA_STARTED}" -eq 1 ]]; then
+  local rc=$?
+  if [[ "${MA_STARTED:-0}" -eq 1 ]]; then
     docker rm -f "${MA_CONTAINER}" >/dev/null 2>&1 || true
   fi
-  if [[ "${REDROID_STARTED}" -eq 1 ]]; then
+  if [[ "${REDROID_STARTED:-0}" -eq 1 ]]; then
     if command -v adb >/dev/null 2>&1; then
       adb disconnect "${ADB_SERIAL}" >/dev/null 2>&1 || true
     fi
     docker rm -f "${REDROID_CONTAINER}" >/dev/null 2>&1 || true
   fi
-  rm -rf -- "${TMP_ROOT}"
+  rm -rf -- "${TMP_ROOT}" || true
+  return "${rc}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 pick_free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
@@ -352,7 +355,7 @@ verify_single_apk_redroid() {
 
   if [[ -x "${emu_smoke_script}" ]]; then
     echo "[Part 2] Delegating to repository script: ${emu_smoke_script}"
-    if ! ANDROID_SERIAL="${ADB_SERIAL}" bash "${emu_smoke_script}" "${apk_path}" "${flavor}" > "${OUT_DIR}/emu-smoke-${flavor}.log" 2>&1; then
+    if ! ANDROID_SERIAL="${ADB_SERIAL}" bash "${emu_smoke_script}" --apk "${apk_path}" --flavor "${flavor}" --out-dir "${OUT_DIR}/emu-smoke-${flavor}" > "${OUT_DIR}/emu-smoke-${flavor}.log" 2>&1; then
       echo "FAIL [Part 2]: ${emu_smoke_script} failed for ${flavor}" >&2
       tail -n 40 "${OUT_DIR}/emu-smoke-${flavor}.log" >&2 || true
       return 1

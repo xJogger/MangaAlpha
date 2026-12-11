@@ -18,6 +18,7 @@ Optional arguments:
   --server-bin <path>  Prebuilt mangaalpha server binary (default: auto-builds with CGO_ENABLED=0)
   --serial <serial>    ADB device serial (default: $ANDROID_SERIAL or the sole online ADB device)
   --server-url <url>   Explicit server origin reachable from Android (overrides adb reverse / 10.0.2.2)
+  --self-test          Run embedded Python unit tests without ADB or APK and exit
   -h, --help           Show this help message
 EOF
 }
@@ -28,6 +29,7 @@ OUT_DIR=""
 SERVER_BIN=""
 SERIAL="${ANDROID_SERIAL:-}"
 SERVER_URL=""
+SELF_TEST=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +63,10 @@ while [[ $# -gt 0 ]]; do
       SERVER_URL="$2"
       shift 2
       ;;
+    --self-test)
+      SELF_TEST=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -73,76 +79,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${APK_PATH}" || -z "${FLAVOR}" || -z "${OUT_DIR}" ]]; then
-  echo "ERROR: --apk, --flavor, and --out-dir are required." >&2
-  usage >&2
-  exit 2
-fi
-
-if [[ "${FLAVOR}" != "standard" && "${FLAVOR}" != "eink" ]]; then
-  echo "ERROR: --flavor must be 'standard' or 'eink', got: ${FLAVOR}" >&2
-  exit 2
-fi
-
-if [[ ! -f "${APK_PATH}" ]]; then
-  echo "ERROR: APK file not found: ${APK_PATH}" >&2
-  exit 1
-fi
-
-for cmd in adb python3; do
-  if ! command -v "${cmd}" >/dev/null 2>&1; then
-    echo "ERROR: Required command not found in PATH: ${cmd}" >&2
-    exit 1
-  fi
-done
-
-if [[ -n "${SERVER_BIN}" ]]; then
-  if [[ ! -f "${SERVER_BIN}" ]]; then
-    echo "ERROR: --server-bin file not found: ${SERVER_BIN}" >&2
-    exit 1
-  fi
-  if [[ ! -x "${SERVER_BIN}" ]]; then
-    echo "ERROR: --server-bin is not executable (check chmod +x and ensure it is not on a noexec mount such as /dev/shm): ${SERVER_BIN}" >&2
-    exit 1
-  fi
-fi
-
-if [[ -z "${SERIAL}" ]]; then
-  online_devices=()
-  while IFS= read -r dev_line; do
-    [[ -n "${dev_line}" ]] && online_devices+=("${dev_line}")
-  done < <(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }')
-  if [[ "${#online_devices[@]}" -eq 1 ]]; then
-    SERIAL="${online_devices[0]}"
-  elif [[ "${#online_devices[@]}" -eq 0 ]]; then
-    echo "ERROR: No online ADB device found. Start a device/emulator or pass --serial." >&2
-    exit 1
-  else
-    echo "ERROR: Multiple online ADB devices found (${online_devices[*]}). Specify --serial or ANDROID_SERIAL." >&2
-    exit 1
-  fi
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-if [[ -n "${TMPDIR:-}" ]]; then
-  TEMP_BASE="${TMPDIR}"
-elif [[ -d /dev/shm && -w /dev/shm ]]; then
-  TEMP_BASE="/dev/shm"
-else
-  TEMP_BASE="/tmp"
-fi
-
-WORK_DIR="$(mktemp -d "${TEMP_BASE%/}/mangaalpha-emu-smoke.XXXXXXXX")"
+WORK_DIR=""
 EXEC_DIR=""
 cleanup() {
-  rm -rf -- "${WORK_DIR}"
-  if [[ -n "${EXEC_DIR}" ]]; then
-    rm -rf -- "${EXEC_DIR}"
+  local rc=$?
+  if [[ -n "${WORK_DIR}" ]]; then
+    rm -rf -- "${WORK_DIR}" || true
   fi
+  if [[ -n "${EXEC_DIR}" ]]; then
+    rm -rf -- "${EXEC_DIR}" || true
+  fi
+  return "${rc}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 dir_allows_exec() {
   local dir="$1"
@@ -158,38 +109,114 @@ dir_allows_exec() {
   return 1
 }
 
-mkdir -p -- "${OUT_DIR}"
-APK_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${APK_PATH}")"
-OUT_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${OUT_DIR}")"
-
-if [[ -z "${SERVER_BIN}" ]]; then
-  if ! command -v go >/dev/null 2>&1; then
-    echo "ERROR: --server-bin not provided and 'go' not found in PATH." >&2
+PY_ARGS=()
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: Required command not found in PATH: python3" >&2
     exit 1
   fi
-  if dir_allows_exec "${WORK_DIR}"; then
-    SERVER_BIN="${WORK_DIR}/mangaalpha"
-  else
-    EXEC_DIR="$(mktemp -d "/tmp/mangaalpha-emu-bin.XXXXXXXX")"
-    SERVER_BIN="${EXEC_DIR}/mangaalpha"
-  fi
-  echo "[smoke] Building temporary mangaalpha server into ${SERVER_BIN} ..."
-  (
-    cd "${REPO_ROOT}"
-    CGO_ENABLED=0 go build -o "${SERVER_BIN}" ./cmd/server
-  )
+  PY_ARGS=(--self-test)
 else
-  SERVER_BIN="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${SERVER_BIN}")"
+  if [[ -z "${APK_PATH}" || -z "${FLAVOR}" || -z "${OUT_DIR}" ]]; then
+    echo "ERROR: --apk, --flavor, and --out-dir are required." >&2
+    usage >&2
+    exit 2
+  fi
+
+  if [[ "${FLAVOR}" != "standard" && "${FLAVOR}" != "eink" ]]; then
+    echo "ERROR: --flavor must be 'standard' or 'eink', got: ${FLAVOR}" >&2
+    exit 2
+  fi
+
+  if [[ ! -f "${APK_PATH}" ]]; then
+    echo "ERROR: APK file not found: ${APK_PATH}" >&2
+    exit 1
+  fi
+
+  for cmd in adb python3; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+      echo "ERROR: Required command not found in PATH: ${cmd}" >&2
+      exit 1
+    fi
+  done
+
+  if [[ -n "${SERVER_BIN}" ]]; then
+    if [[ ! -f "${SERVER_BIN}" ]]; then
+      echo "ERROR: --server-bin file not found: ${SERVER_BIN}" >&2
+      exit 1
+    fi
+    if [[ ! -x "${SERVER_BIN}" ]]; then
+      echo "ERROR: --server-bin is not executable (check chmod +x and ensure it is not on a noexec mount such as /dev/shm): ${SERVER_BIN}" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ -z "${SERIAL}" ]]; then
+    adb_devices_out="$(adb devices)"
+    online_devices=()
+    while IFS= read -r dev_line; do
+      [[ -n "${dev_line}" ]] && online_devices+=("${dev_line}")
+    done <<< "$(awk 'NR > 1 && $2 == "device" { print $1 }' <<< "${adb_devices_out}")"
+    if [[ "${#online_devices[@]}" -eq 1 ]]; then
+      SERIAL="${online_devices[0]}"
+    elif [[ "${#online_devices[@]}" -eq 0 ]]; then
+      echo "ERROR: No online ADB device found. Start a device/emulator or pass --serial." >&2
+      exit 1
+    else
+      echo "ERROR: Multiple online ADB devices found (${online_devices[*]}). Specify --serial or ANDROID_SERIAL." >&2
+      exit 1
+    fi
+  fi
+
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+  if [[ -n "${TMPDIR:-}" ]]; then
+    TEMP_BASE="${TMPDIR}"
+  elif [[ -d /dev/shm && -w /dev/shm ]]; then
+    TEMP_BASE="/dev/shm"
+  else
+    TEMP_BASE="/tmp"
+  fi
+
+  WORK_DIR="$(mktemp -d "${TEMP_BASE%/}/mangaalpha-emu-smoke.XXXXXXXX")"
+
+  mkdir -p -- "${OUT_DIR}"
+  APK_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${APK_PATH}")"
+  OUT_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${OUT_DIR}")"
+
+  if [[ -z "${SERVER_BIN}" ]]; then
+    if ! command -v go >/dev/null 2>&1; then
+      echo "ERROR: --server-bin not provided and 'go' not found in PATH." >&2
+      exit 1
+    fi
+    if dir_allows_exec "${WORK_DIR}"; then
+      SERVER_BIN="${WORK_DIR}/mangaalpha"
+    else
+      EXEC_DIR="$(mktemp -d "/tmp/mangaalpha-emu-bin.XXXXXXXX")"
+      SERVER_BIN="${EXEC_DIR}/mangaalpha"
+    fi
+    echo "[smoke] Building temporary mangaalpha server into ${SERVER_BIN} ..."
+    (
+      cd "${REPO_ROOT}"
+      CGO_ENABLED=0 go build -o "${SERVER_BIN}" ./cmd/server
+    )
+  else
+    SERVER_BIN="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${SERVER_BIN}")"
+  fi
+
+  PY_ARGS=(
+    --apk "${APK_ABS}"
+    --flavor "${FLAVOR}"
+    --out-dir "${OUT_ABS}"
+    --server-bin "${SERVER_BIN}"
+    --serial "${SERIAL}"
+    --work-dir "${WORK_DIR}"
+    --server-url "${SERVER_URL}"
+  )
 fi
 
-python3 - \
-  --apk "${APK_ABS}" \
-  --flavor "${FLAVOR}" \
-  --out-dir "${OUT_ABS}" \
-  --server-bin "${SERVER_BIN}" \
-  --serial "${SERIAL}" \
-  --work-dir "${WORK_DIR}" \
-  --server-url "${SERVER_URL}" <<'PYEOF'
+PYTHONDONTWRITEBYTECODE=1 python3 - "${PY_ARGS[@]}" <<'PYEOF'
 import argparse
 import http.cookiejar
 import json
@@ -199,11 +226,14 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import unittest
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 import urllib.request
@@ -230,6 +260,64 @@ FLAVOR_CONFIG = {
         "reader_activity_token": "NativeReaderActivity",
     },
 }
+
+
+class _TerminationSignal(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+
+
+def install_signal_handlers():
+    """Register SIGINT/SIGTERM handlers that raise _TerminationSignal so finally: cleans up."""
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+
+    def _on_signal(signum, _frame):
+        raise _TerminationSignal(signum)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+    return prev_int, prev_term
+
+
+def parse_am_start_output(output: str) -> dict:
+    """Parse `am start -W` output for cold-start launch telemetry."""
+    status = ""
+    launch_state = ""
+    total_time_ms = None
+    wait_time_ms = None
+    this_time_ms = None
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "Status":
+            status = val
+        elif key == "LaunchState":
+            launch_state = val
+        elif key == "TotalTime":
+            m = re.match(r"^(\d+)$", val)
+            if m:
+                total_time_ms = int(m.group(1))
+        elif key == "WaitTime":
+            m = re.match(r"^(\d+)$", val)
+            if m:
+                wait_time_ms = int(m.group(1))
+        elif key == "ThisTime":
+            m = re.match(r"^(\d+)$", val)
+            if m:
+                this_time_ms = int(m.group(1))
+    return {
+        "status": status,
+        "launchState": launch_state,
+        "coldStartTotalTimeMs": total_time_ms,
+        "coldStartWaitTimeMs": wait_time_ms,
+        "thisTimeMs": this_time_ms,
+    }
 
 
 def log(msg: str) -> None:
@@ -350,11 +438,12 @@ class AdbClient:
         res = self.cmd("logcat", "-d", "-v", "threadtime", timeout=30, check=False)
         return res.stdout or ""
 
-    def start_activity(self, component: str) -> None:
+    def start_activity(self, component: str) -> dict:
         res = self.shell("am", "start", "-W", "-n", component, timeout=30, check=True)
         out = f"{res.stdout}\n{res.stderr}"
         if "Error:" in out or "Exception" in out:
             raise RuntimeError(f"am start failed for {component}: {out.strip()}")
+        return parse_am_start_output(out)
 
     def tap(self, x: int, y: int) -> None:
         self.shell("input", "tap", str(x), str(y), timeout=15, check=True)
@@ -1012,7 +1101,12 @@ def drive_eink_flow(
     cfg = FLAVOR_CONFIG["eink"]
 
     log(f"Cold launching {cfg['main_activity']} ...")
-    adb.start_activity(cfg["main_activity"])
+    launch_metrics = adb.start_activity(cfg["main_activity"])
+    log(
+        f"Cold start metrics: launchState={launch_metrics['launchState'] or 'unknown'} "
+        f"totalTimeMs={launch_metrics['coldStartTotalTimeMs']} "
+        f"waitTimeMs={launch_metrics['coldStartWaitTimeMs']}"
+    )
 
     # Stage 1: Server setup screen
     log("Waiting for E-Ink server setup screen ...")
@@ -1155,6 +1249,7 @@ def drive_eink_flow(
     time.sleep(1.5)
 
     return {
+        "launch": launch_metrics,
         "screenshots": [shot1_stats, shot2_stats],
         "finalActivity": adb.resumed_activity(),
         "pageTurnTriggered": True,
@@ -1174,7 +1269,12 @@ def drive_standard_flow(
     cfg = FLAVOR_CONFIG["standard"]
 
     log(f"Cold launching {cfg['main_activity']} ...")
-    adb.start_activity(cfg["main_activity"])
+    launch_metrics = adb.start_activity(cfg["main_activity"])
+    log(
+        f"Cold start metrics: launchState={launch_metrics['launchState'] or 'unknown'} "
+        f"totalTimeMs={launch_metrics['coldStartTotalTimeMs']} "
+        f"waitTimeMs={launch_metrics['coldStartWaitTimeMs']}"
+    )
 
     # Stage 1: Native bootstrap remote server screen
     log("Waiting for Standard bootstrap screen ...")
@@ -1312,6 +1412,7 @@ def drive_standard_flow(
     time.sleep(1.5)
 
     return {
+        "launch": launch_metrics,
         "screenshots": [shot1_stats, shot2_stats],
         "finalActivity": adb.resumed_activity(),
         "pageTurnTriggered": True,
@@ -1327,6 +1428,7 @@ def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
     checks = {
         "fatalExceptions": [ln for ln in lines if "FATAL EXCEPTION" in ln],
         "unsatisfiedLinkErrors": [ln for ln in lines if "UnsatisfiedLinkError" in ln],
+        "fatalSignalCount": [ln for ln in lines if "Fatal signal" in ln],
         "sigsegvCount": [ln for ln in lines if "SIGSEGV" in ln],
         "backtraceCount": [ln for ln in lines if "backtrace:" in ln],
         "anrCount": [ln for ln in lines if anr_re.search(ln)],
@@ -1340,6 +1442,7 @@ def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
         "totalLines": len(lines),
         "fatalExceptions": 0,
         "unsatisfiedLinkErrors": 0,
+        "fatalSignalCount": 0,
         "sigsegvCount": 0,
         "backtraceCount": 0,
         "anrCount": 0,
@@ -1369,7 +1472,186 @@ def resolve_network(adb: AdbClient, port: int, explicit_url: str):
     return "0.0.0.0", port, f"http://10.0.2.2:{port}", "emulator_gateway", False
 
 
+def run_self_tests() -> int:
+    class SmokeHelperTests(unittest.TestCase):
+        def test_parse_am_start_output_full_and_api23(self) -> None:
+            out_a14 = (
+                "Starting: Intent { cmp=io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.MainActivity }\n"
+                "Status: ok\n"
+                "LaunchState: COLD\n"
+                "Activity: io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.MainActivity\n"
+                "TotalTime: 842\n"
+                "WaitTime: 879\n"
+                "Complete\n"
+            )
+            parsed = parse_am_start_output(out_a14)
+            self.assertEqual(parsed["status"], "ok")
+            self.assertEqual(parsed["launchState"], "COLD")
+            self.assertEqual(parsed["coldStartTotalTimeMs"], 842)
+            self.assertEqual(parsed["coldStartWaitTimeMs"], 879)
+            self.assertIsNone(parsed["thisTimeMs"])
+
+            out_a23 = (
+                "Starting: Intent { cmp=io.github.xjogger.mangaalpha.eink/.EinkBookshelfActivity }\r\n"
+                "Status: ok\r\n"
+                "Activity: io.github.xjogger.mangaalpha.eink/.EinkBookshelfActivity\r\n"
+                "ThisTime: 510\r\n"
+                "TotalTime: 510\r\n"
+                "WaitTime: 545\r\n"
+                "Complete\r\n"
+            )
+            parsed23 = parse_am_start_output(out_a23)
+            self.assertEqual(parsed23["launchState"], "")
+            self.assertEqual(parsed23["coldStartTotalTimeMs"], 510)
+            self.assertEqual(parsed23["coldStartWaitTimeMs"], 545)
+            self.assertEqual(parsed23["thisTimeMs"], 510)
+
+            parsed_empty = parse_am_start_output("")
+            self.assertEqual(parsed_empty["launchState"], "")
+            self.assertIsNone(parsed_empty["coldStartTotalTimeMs"])
+            self.assertIsNone(parsed_empty["coldStartWaitTimeMs"])
+
+        def test_start_activity_returns_parsed_metrics_and_detects_error(self) -> None:
+            client = AdbClient("emulator-5554")
+
+            def fake_ok(*args, **kwargs):
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout="Status: ok\nLaunchState: COLD\nTotalTime: 615\nWaitTime: 640\nComplete\n",
+                    stderr="",
+                )
+
+            client.shell = fake_ok
+            metrics = client.start_activity("pkg/.MainActivity")
+            self.assertEqual(metrics["launchState"], "COLD")
+            self.assertEqual(metrics["coldStartTotalTimeMs"], 615)
+            self.assertEqual(metrics["coldStartWaitTimeMs"], 640)
+
+            def fake_err(*args, **kwargs):
+                return subprocess.CompletedProcess(
+                    args, 0, stdout="Error: Activity class {pkg/.Missing} does not exist.\n", stderr=""
+                )
+
+            client.shell = fake_err
+            with self.assertRaises(RuntimeError):
+                client.start_activity("pkg/.Missing")
+
+        def test_analyze_logcat_clean_and_fatal_signal_detection(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha.eink"
+            with tempfile.TemporaryDirectory(prefix="ma-emu-self-test-") as td:
+                tail = Path(td) / "logcat-tail.txt"
+                clean_log = (
+                    "04-12 10:00:00.001  1000  1000 I ActivityTaskManager: Displayed io.github.xjogger.mangaalpha.eink/.EinkBookshelfActivity: +450ms\n"
+                    "04-12 10:00:01.000  1234  1234 E ActivityManager: ANR in com.unrelated.app\n"
+                )
+                stats = analyze_logcat(clean_log, pkg, tail)
+                self.assertEqual(stats["fatalSignalCount"], 0)
+                self.assertEqual(stats["sigsegvCount"], 0)
+                self.assertEqual(stats["anrCount"], 0)
+                self.assertEqual(stats["totalLines"], 2)
+
+                for label, bad_line in (
+                    ("sigill_fatal_signal", "04-12 10:00:02.000  2000  2000 F libc    : Fatal signal 4 (SIGILL), code 1 (ILL_ILLOPC), fault addr 0x1234"),
+                    ("sigabrt_fatal_signal", "04-12 10:00:02.100  2000  2000 F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 2000"),
+                    ("fatal_exception", "04-12 10:00:02.200  2000  2000 E AndroidRuntime: FATAL EXCEPTION: main"),
+                    ("unsatisfied_link", "04-12 10:00:02.300  2000  2000 E AndroidRuntime: java.lang.UnsatisfiedLinkError: dlopen failed"),
+                    ("sigsegv", "04-12 10:00:02.400  2000  2000 F DEBUG   : signal 11 (SIGSEGV), code 1"),
+                    ("backtrace", "04-12 10:00:02.500  2000  2000 F DEBUG   : backtrace:"),
+                    ("pkg_anr", f"04-12 10:00:02.600  1000  1000 E ActivityManager: ANR in {pkg} (reason)"),
+                ):
+                    with self.subTest(case=label):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            analyze_logcat(clean_log + bad_line + "\n", pkg, tail)
+                        if "fatal_signal" in label:
+                            self.assertIn("fatalSignalCount", str(ctx.exception))
+
+        def test_png_verification_and_ui_node_parsing(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="ma-emu-png-test-") as td:
+                valid_png = Path(td) / "valid.png"
+                valid_png.write_bytes(make_comic_page_png(1, width=320, height=480))
+                stats = verify_png_screenshot(valid_png, "valid")
+                self.assertEqual(stats["width"], 320)
+                self.assertEqual(stats["height"], 480)
+                self.assertGreaterEqual(stats["lumaSpan"], 32)
+
+                # Construct a solid white 240x320 PNG that must be rejected as blank.
+                w, h = 240, 320
+                raw = b"".join(b"\x00" + (b"\xff\xff\xff" * w) for _ in range(h))
+
+                def chunk(kind: bytes, payload: bytes) -> bytes:
+                    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+
+                blank_bytes = (
+                    b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(raw))
+                    + chunk(b"IEND", b"")
+                )
+                blank_png = Path(td) / "blank.png"
+                blank_png.write_bytes(blank_bytes)
+                with self.assertRaises(RuntimeError):
+                    verify_png_screenshot(blank_png, "blank")
+
+            sample_xml = (
+                '<hierarchy rotation="0">'
+                '<node text="" content-desc="" class="android.widget.EditText" package="pkg" '
+                'clickable="true" focusable="true" editable="true" bounds="[40,200][1000,320]" />'
+                '<node text="连接检测" content-desc="" class="android.widget.Button" package="pkg" '
+                'clickable="true" focusable="true" bounds="[40,360][1000,480]" />'
+                "</hierarchy>"
+            )
+            nodes = parse_ui_nodes(sample_xml)
+            self.assertEqual(len(find_editable_nodes(nodes)), 1)
+            btn = find_node_by_text(nodes, "连接检测")
+            self.assertIsNotNone(btn)
+            self.assertEqual(btn["cx"], 520)
+
+        def test_sigterm_handler_executes_finally_and_cleans_subprocess(self) -> None:
+            prev_int, prev_term = install_signal_handlers()
+            reverse_removed = []
+            child = None
+            finally_ran = False
+            caught_signum = None
+            try:
+                try:
+                    child = subprocess.Popen(
+                        [sys.executable, "-c", "import time; time.sleep(30)"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except _TerminationSignal as sig_err:
+                    caught_signum = sig_err.signum
+                finally:
+                    finally_ran = True
+                    reverse_removed.append(12345)
+                    if child is not None and child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=5.0)
+            finally:
+                signal.signal(signal.SIGINT, prev_int)
+                signal.signal(signal.SIGTERM, prev_term)
+
+            self.assertEqual(caught_signum, signal.SIGTERM)
+            self.assertTrue(finally_ran)
+            self.assertEqual(reverse_removed, [12345])
+            self.assertIsNotNone(child)
+            self.assertIsNotNone(child.poll())
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(SmokeHelperTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return run_self_tests()
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--apk", required=True)
     parser.add_argument("--flavor", required=True, choices=("standard", "eink"))
@@ -1380,6 +1662,8 @@ def main() -> int:
     parser.add_argument("--server-url", default="")
     args = parser.parse_args()
 
+    prev_sigint, prev_sigterm = install_signal_handlers()
+
     started_at = time.monotonic()
     out_dir = Path(args.out_dir)
     work_dir = Path(args.work_dir)
@@ -1388,31 +1672,36 @@ def main() -> int:
     package = cfg["package"]
 
     adb = AdbClient(args.serial)
-    adb.wait_boot_ready()
-    device = adb.device_info()
-    log(
-        f"Target device ready: serial={device['serial']} sdk={device['sdkInt']} "
-        f"release={device['androidRelease']} abi={device['abi']} screen={device['screenWidth']}x{device['screenHeight']}"
-    )
-
-    port = find_free_port()
-    bind_host, bind_port, device_server_url, net_mode, used_reverse = resolve_network(
-        adb, port, args.server_url
-    )
-    host_server_url = f"http://127.0.0.1:{bind_port}"
-    log(f"Network mode={net_mode}, bind={bind_host}:{bind_port}, device_url={device_server_url}")
-
-    data_dir = work_dir / "data"
-    lib_dir = work_dir / "library"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    create_fixture_library(lib_dir)
-
-    server_log_path = work_dir / "server.log"
-    server_log = server_log_path.open("w", encoding="utf-8")
+    device = {"serial": args.serial}
+    used_reverse = False
+    bind_port = 0
     server_proc = None
-    password = f"Smoke{secrets.token_hex(4)}"
+    server_log = None
 
     try:
+        adb.wait_boot_ready()
+        device = adb.device_info()
+        log(
+            f"Target device ready: serial={device['serial']} sdk={device['sdkInt']} "
+            f"release={device['androidRelease']} abi={device['abi']} screen={device['screenWidth']}x{device['screenHeight']}"
+        )
+
+        port = find_free_port()
+        bind_host, bind_port, device_server_url, net_mode, used_reverse = resolve_network(
+            adb, port, args.server_url
+        )
+        host_server_url = f"http://127.0.0.1:{bind_port}"
+        log(f"Network mode={net_mode}, bind={bind_host}:{bind_port}, device_url={device_server_url}")
+
+        data_dir = work_dir / "data"
+        lib_dir = work_dir / "library"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        create_fixture_library(lib_dir)
+
+        server_log_path = work_dir / "server.log"
+        server_log = server_log_path.open("w", encoding="utf-8")
+        password = f"Smoke{secrets.token_hex(4)}"
+
         server_proc = subprocess.Popen(
             [
                 args.server_bin,
@@ -1450,10 +1739,11 @@ def main() -> int:
         logcat_stats = analyze_logcat(logcat_text, package, out_dir / "logcat-tail.txt")
         log(
             f"Logcat clean ({logcat_stats['totalLines']} lines): "
-            "0 FATAL EXCEPTION, 0 UnsatisfiedLinkError, 0 SIGSEGV, 0 backtrace, 0 ANR."
+            "0 FATAL EXCEPTION, 0 UnsatisfiedLinkError, 0 Fatal signal, 0 SIGSEGV, 0 backtrace, 0 ANR."
         )
 
         duration = round(time.monotonic() - started_at, 2)
+        launch_info = flow.get("launch") or {}
         summary = {
             "status": "passed",
             "flavor": args.flavor,
@@ -1466,10 +1756,16 @@ def main() -> int:
                 "serverUrl": device_server_url,
             },
             "fixture": fixture_info,
+            "launchState": launch_info.get("launchState") or "",
+            "coldStartTotalTimeMs": launch_info.get("coldStartTotalTimeMs"),
+            "coldStartWaitTimeMs": launch_info.get("coldStartWaitTimeMs"),
             "runtime": {
                 "alivePids": alive_pids,
                 "finalActivity": flow["finalActivity"],
                 "pageTurnTriggered": flow["pageTurnTriggered"],
+                "launchState": launch_info.get("launchState") or "",
+                "coldStartTotalTimeMs": launch_info.get("coldStartTotalTimeMs"),
+                "coldStartWaitTimeMs": launch_info.get("coldStartWaitTimeMs"),
             },
             "screenshots": flow["screenshots"],
             "logcat": logcat_stats,
@@ -1479,6 +1775,10 @@ def main() -> int:
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         log(f"ALL SMOKE CHECKS PASSED in {duration}s. Summary: {summary_path}")
         return 0
+    except (_TerminationSignal, KeyboardInterrupt) as sig_err:
+        signum = sig_err.signum if isinstance(sig_err, _TerminationSignal) else signal.SIGINT
+        print(f"[smoke] Interrupted by signal {signum}; cleaning up...", file=sys.stderr, flush=True)
+        return 128 + int(signum)
     except Exception as err:
         # Always preserve diagnostics and a structured failure summary before exiting.
         try:
@@ -1518,7 +1818,10 @@ def main() -> int:
         print(f"[smoke] FAIL: {err}", file=sys.stderr, flush=True)
         return 1
     finally:
-        if used_reverse:
+        # Ignore secondary signals during cleanup so teardown completes deterministically.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if used_reverse and bind_port > 0:
             try:
                 adb.remove_reverse(bind_port)
             except Exception:
@@ -1531,7 +1834,13 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     server_proc.kill()
                     server_proc.wait(timeout=5.0)
-        server_log.close()
+        if server_log is not None:
+            try:
+                server_log.close()
+            except Exception:
+                pass
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

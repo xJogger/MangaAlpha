@@ -13,23 +13,23 @@ PERFBENCH_PKG="github.com/xJogger/fake-komga-115/internal/perfbench"
 run_perfbench=0
 pkgs=()
 if [[ $# -eq 0 ]]; then
-  run_perfbench=1
-  while IFS= read -r pkg; do
-    [[ -n "${pkg}" ]] || continue
-    if [[ "${pkg}" == "${PERFBENCH_PKG}" ]]; then
-      continue
-    fi
-    pkgs+=("${pkg}")
-  done < <(go list ./...)
+  raw_pkgs="$(go list ./...)"
 else
-  while IFS= read -r pkg; do
-    [[ -n "${pkg}" ]] || continue
-    if [[ "${pkg}" == "${PERFBENCH_PKG}" ]]; then
-      run_perfbench=1
-      continue
-    fi
-    pkgs+=("${pkg}")
-  done < <(go list "$@")
+  raw_pkgs="$(go list "$@")"
+fi
+
+while IFS= read -r pkg; do
+  [[ -n "${pkg}" ]] || continue
+  if [[ "${pkg}" == "${PERFBENCH_PKG}" ]]; then
+    run_perfbench=1
+    continue
+  fi
+  pkgs+=("${pkg}")
+done <<< "${raw_pkgs}"
+
+if (( ${#pkgs[@]} + run_perfbench == 0 )); then
+  echo "ERROR: no Go packages resolved to test." >&2
+  exit 1
 fi
 
 total_start="$(date +%s)"
@@ -61,9 +61,11 @@ run_one() {
   fi
 }
 
-for pkg in "${pkgs[@]}"; do
-  run_one "race" "${pkg}"
-done
+if [[ ${#pkgs[@]} -gt 0 ]]; then
+  for pkg in "${pkgs[@]}"; do
+    run_one "race" "${pkg}"
+  done
+fi
 
 if [[ ${run_perfbench} -eq 1 ]]; then
   run_one "non-race" "${PERFBENCH_PKG}"
