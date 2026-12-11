@@ -1026,7 +1026,7 @@ def unload_while_patch_in_flight(fixture):
             # Observe the actual unload request. In the second run, simulate losing
             # it during teardown to exercise the sessionStorage replay on reload.
             page.evaluate("""({ path, drop }) => {
-                const fetch = window.fetch;
+                const fetch = window.fetch.bind(window);
                 window.fetch = (url, options) => {
                     if (url === path && options?.method === 'PATCH' && JSON.parse(options.body).page === 4) {
                         sessionStorage.setItem('test-unload-keepalive', String(options.keepalive));
