@@ -45,7 +45,7 @@ VALUES('ser1-book-a','ser1',10000,500000,2,'2026-01-01T00:00:00Z'),
 INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
 VALUES('r1','range','range/r1',1024,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
       ('p1','page','page/p1',2048,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
-      ('p2','pdf_page','pdf_page/p2',3072,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`)
+      ('p2','pdf-pages','pdf-pages/p2',3072,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`)
 	for _, trig := range statsRollupTriggers {
 		r1aExec(t, seedStore, "DROP TRIGGER IF EXISTS "+trig.name)
 	}
@@ -223,7 +223,7 @@ VALUES('k1','range','p/k1',450,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
 ON CONFLICT(cache_key) DO UPDATE SET size=excluded.size,last_access_at=excluded.last_access_at`)
 	r1aExec(t, store, `
 INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
-VALUES('k2','pdf_page','p/k2',900,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
+VALUES('k2','pdf-pages','p/k2',900,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
 ON CONFLICT(cache_key) DO UPDATE SET cache_type=excluded.cache_type,size=excluded.size,last_access_at=excluded.last_access_at`)
 	r1aExec(t, store, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1 WHERE id=1`)
 

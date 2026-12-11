@@ -530,7 +530,7 @@ func TestCacheStatsRollupEnforceLimitAndClearZeroing(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	// Seed range, page, and pdf_page entries and verify Stats uses cache_stats_rollup accurately.
+	// Seed range, page, and pdf-pages (TypePDFPage) entries and verify Stats uses cache_stats_rollup accurately.
 	if err := mgr.Put(ctx, TypeRange, "r:1", bytes.Repeat([]byte("a"), 100), 1000); err != nil {
 		t.Fatal(err)
 	}

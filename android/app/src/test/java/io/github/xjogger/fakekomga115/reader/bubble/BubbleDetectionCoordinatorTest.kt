@@ -11,7 +11,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
+import io.github.xjogger.fakekomga115.bubbleWorkingMaxPixels
 import io.github.xjogger.fakekomga115.computeBubbleWorkingSampleSize
+import io.github.xjogger.fakekomga115.isBubbleWorkingWithinBudget
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -646,5 +648,51 @@ class BubbleDetectionCoordinatorTest {
         val sampleExtreme = computeBubbleWorkingSampleSize(800, 120_000, 960)
         assertEquals(8, sampleExtreme)
         assertTrue((800L / sampleExtreme) * (120_000L / sampleExtreme) <= 4_194_304L)
+    }
+
+    @Test
+    fun computeBubbleWorkingSampleSizeGuardsExtremeNarrowStripsAgainstZeroWidthAndChecksBudget() {
+        assertEquals(524_288L, bubbleWorkingMaxPixels(256))
+        assertEquals(4_194_304L, bubbleWorkingMaxPixels(960))
+
+        // Extreme narrow tall strip 16x20_000_000 (Low-RAM maxSide=256): must stop at sample=16 (never 32 -> 0 width)
+        // and fail the pixel budget check so decodeCachedWorkingBitmap safely skips decoding.
+        val sample16x20M = computeBubbleWorkingSampleSize(16, 20_000_000, 256)
+        assertTrue(sample16x20M <= minOf(16, 20_000_000))
+        assertEquals(16, sample16x20M)
+        assertTrue(16 / sample16x20M >= 1)
+        assertFalse(isBubbleWorkingWithinBudget(16, 20_000_000, sample16x20M, 256))
+
+        // Extreme narrow tall strip 16x100_000_000 (standard maxSide=960): stops at sample=16, still exceeds 4M px budget.
+        val sample16x100M = computeBubbleWorkingSampleSize(16, 100_000_000, 960)
+        assertTrue(sample16x100M <= minOf(16, 100_000_000))
+        assertEquals(16, sample16x100M)
+        assertTrue(16 / sample16x100M >= 1)
+        assertFalse(isBubbleWorkingWithinBudget(16, 100_000_000, sample16x100M, 960))
+
+        // Narrow tall strip 16x100_000 (Low-RAM maxSide=256): sample=2 keeps width/sample=8 >= 1 and fits 512K px budget.
+        val sample16x100k = computeBubbleWorkingSampleSize(16, 100_000, 256)
+        assertTrue(sample16x100k <= minOf(16, 100_000))
+        assertEquals(2, sample16x100k)
+        assertTrue(16 / sample16x100k >= 1)
+        assertTrue(isBubbleWorkingWithinBudget(16, 100_000, sample16x100k, 256))
+
+        // Extreme wide thin strip 20_000_000x16 (Low-RAM maxSide=256): height/sample stays >= 1 and budget rejects it.
+        val sample20Mx16 = computeBubbleWorkingSampleSize(20_000_000, 16, 256)
+        assertTrue(sample20Mx16 <= minOf(20_000_000, 16))
+        assertEquals(16, sample20Mx16)
+        assertTrue(16 / sample20Mx16 >= 1)
+        assertFalse(isBubbleWorkingWithinBudget(20_000_000, 16, sample20Mx16, 256))
+
+        // Normal tall webtoon strip 800x20_000 stays within budget for both standard and Low-RAM tiers.
+        val sampleNormalStd = computeBubbleWorkingSampleSize(800, 20_000, 960)
+        assertTrue(sampleNormalStd <= minOf(800, 20_000))
+        assertTrue(800 / sampleNormalStd >= 1)
+        assertTrue(isBubbleWorkingWithinBudget(800, 20_000, sampleNormalStd, 960))
+
+        val sampleNormalLowRam = computeBubbleWorkingSampleSize(800, 20_000, 256)
+        assertTrue(sampleNormalLowRam <= minOf(800, 20_000))
+        assertTrue(800 / sampleNormalLowRam >= 1)
+        assertTrue(isBubbleWorkingWithinBudget(800, 20_000, sampleNormalLowRam, 256))
     }
 }

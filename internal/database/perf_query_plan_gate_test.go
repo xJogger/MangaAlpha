@@ -1141,7 +1141,7 @@ FROM books`); err != nil {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
 SELECT id || ':p1',
-       CASE rowid % 3 WHEN 0 THEN 'range' WHEN 1 THEN 'page' ELSE 'pdf_page' END,
+       CASE rowid % 3 WHEN 0 THEN 'range' WHEN 1 THEN 'page' ELSE 'pdf-pages' END,
        printf('cache/%06d.bin', rowid),
        16384, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
 FROM books`); err != nil {
@@ -1241,7 +1241,7 @@ FROM books`); err != nil {
 				return func(ctx context.Context, s *Store) error {
 					var total int64
 					if err := s.db.QueryRowContext(ctx,
-						`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf_page')`).Scan(&total); err != nil {
+						`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf-pages')`).Scan(&total); err != nil {
 						return err
 					}
 					if total <= 0 {

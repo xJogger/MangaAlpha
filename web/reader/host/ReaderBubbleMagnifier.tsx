@@ -153,7 +153,15 @@ export function resolveRefinedPopupState(
     fullBubbles: BubbleCandidate[],
     toleranceNatural = 24,
 ): OpenPopup | null {
-    if (!current || current.token !== initial.token) return current;
+    if (
+        !current ||
+        current.token !== initial.token ||
+        Boolean(current.localOnly) ||
+        current.point.x !== initial.point.x ||
+        current.point.y !== initial.point.y
+    ) {
+        return current;
+    }
     if (fullBubbles.length === 0) return current;
     const currentBubble = current.bubbles[current.index];
     const currentCenter = currentBubble

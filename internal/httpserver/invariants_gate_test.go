@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
@@ -830,5 +831,53 @@ func TestInvariantsRollupAndDiagnosticsGates(t *testing.T) {
 		events[1].Meta["route"] != "/kobo/{token}/v1/library/sync" ||
 		events[1].Meta["sqliteCode"] == float64(0) || events[1].Meta["sqliteCode"] == 0 {
 		t.Fatalf("unexpected 500 diagnostic event: %+v", events[1])
+	}
+}
+
+func TestAdminCacheStatsMergesPageAndPDFPageRollup(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+
+	if cache.TypePDFPage != "pdf-pages" {
+		t.Fatalf("cache.TypePDFPage = %q, want %q", cache.TypePDFPage, "pdf-pages")
+	}
+
+	// Write real cache entries for range, page, and pdf-pages (TypePDFPage) so
+	// cache_entries triggers populate cache_stats_rollup with production cache_type values.
+	for _, item := range []struct {
+		cacheType string
+		key       string
+		size      int
+	}{
+		{cache.TypeRange, "range:1", 100},
+		{cache.TypeRange, "range:2", 250},
+		{cache.TypePage, "page:1", 400},
+		{cache.TypePDFPage, "pdf:1", 500},
+		{cache.TypePDFPage, "pdf:2", 600},
+	} {
+		if err := f.server.cache.Put(ctx, item.cacheType, item.key, bytes.Repeat([]byte("x"), item.size), 1<<20); err != nil {
+			t.Fatalf("cache.Put(%s, %s): %v", item.cacheType, item.key, err)
+		}
+	}
+
+	rec := f.request(http.MethodGet, "/admin/api/cache", "fixture-owner", nil, nil, http.StatusOK)
+	payload := koboTestDecode[struct {
+		Entries []database.CacheStats `json:"entries"`
+	}](t, rec)
+
+	byType := make(map[string]database.CacheStats, len(payload.Entries))
+	for _, entry := range payload.Entries {
+		byType[entry.Type] = entry
+	}
+	if len(payload.Entries) != 2 {
+		t.Fatalf("GET /admin/api/cache entries len = %d (%+v), want 2", len(payload.Entries), payload.Entries)
+	}
+	gotRange, ok := byType[cache.TypeRange]
+	if !ok || gotRange.Files != 2 || gotRange.Bytes != 350 {
+		t.Fatalf("range entry = %+v (present=%v), want files=2 bytes=350", gotRange, ok)
+	}
+	gotPage, ok := byType[cache.TypePage]
+	if !ok || gotPage.Files != 3 || gotPage.Bytes != 1500 {
+		t.Fatalf("page entry (merged page+pdf-pages) = %+v (present=%v), want files=3 bytes=1500", gotPage, ok)
 	}
 }

@@ -1795,8 +1795,9 @@
     const selfUpdateBusy = isSelfUpdateBusyState(upd.selfUpdateState) || Boolean(state.selfUpdateTracker && state.selfUpdateTracker.active);
     const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate);
     const entries = cache.entries || {};
-    const rangeStat = entries.range || {};
-    const pageStat = entries.page || {};
+    const pickCacheStat = (t) => (Array.isArray(entries) ? entries.find((e) => e && e.type === t) : entries[t]) || {};
+    const rangeStat = pickCacheStat('range');
+    const pageStat = pickCacheStat('page');
     const thumbStat = cache.seriesThumbnails || {};
     const bgmThumb = cache.bangumiCovers || {};
     const koboCache = cache.koboCache;

@@ -848,7 +848,7 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
   }
 });
 
-test('refineWithFullPage preserves user-stepped bubble focus instead of snapping back to initial tap', async () => {
+async function loadResolveRefinedPopupState() {
   const { findBubbleAt } = await geometryPromise;
   const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
 
@@ -882,10 +882,11 @@ test('refineWithFullPage preserves user-stepped bubble focus instead of snapping
     typeof moduleApi.stripTypeScriptTypes === 'function'
       ? moduleApi.stripTypeScriptTypes(rawTsFn)
       : `function resolveRefinedPopupState(current, initial, fullBubbles, toleranceNatural = 24) ${magnifierSrc.slice(braceStart, fnEnd)}`;
-  const resolveRefinedPopupState = new Function(
-    'findBubbleAt',
-    `${jsFn}\nreturn resolveRefinedPopupState;`,
-  )(findBubbleAt);
+  return new Function('findBubbleAt', `${jsFn}\nreturn resolveRefinedPopupState;`)(findBubbleAt);
+}
+
+test('refineWithFullPage preserves user-stepped bubble focus instead of snapping back to initial tap', async () => {
+  const resolveRefinedPopupState = await loadResolveRefinedPopupState();
 
   const bubbleA = { rect: { x: 400, y: 80, w: 120, h: 90 }, kind: 'white', score: 0.9, textDensity: 0.12 };
   const bubbleB = { rect: { x: 100, y: 120, w: 130, h: 95 }, kind: 'white', score: 0.88, textDensity: 0.11 };
@@ -924,4 +925,81 @@ test('refineWithFullPage preserves user-stepped bubble focus instead of snapping
   // 4. Stale token must be ignored.
   const staleCurrent = { ...steppedCurrent, token: 'classic-cv@1|page2|800x1200|/pages/2' };
   assert.equal(resolveRefinedPopupState(staleCurrent, initial, fullBubbles, 24), staleCurrent);
+});
+
+test('resolveRefinedPopupState ignores late full-page refinement when same-page openLocalAt popup is active', async () => {
+  const resolveRefinedPopupState = await loadResolveRefinedPopupState();
+
+  const bubbleA = { rect: { x: 400, y: 80, w: 120, h: 90 }, kind: 'white', score: 0.9, textDensity: 0.12 };
+  const bubbleB = { rect: { x: 100, y: 120, w: 130, h: 95 }, kind: 'white', score: 0.88, textDensity: 0.11 };
+  const localSeed = { rect: { x: 420, y: 95, w: 80, h: 60 }, kind: 'local', score: 0.5, textDensity: 0.08 };
+  const token = 'classic-cv@1|page1|800x1200|/pages/1';
+  const fullBubbles = [bubbleB, bubbleA];
+
+  const initialFull = {
+    bubbles: [bubbleA],
+    index: 0,
+    token,
+    point: { x: 450, y: 120 },
+    localOnly: false,
+  };
+
+  // Same-page right-click openLocalAt at the exact same point must not be overwritten.
+  const localSamePoint = {
+    bubbles: [localSeed],
+    index: 0,
+    token,
+    point: { x: 450, y: 120 },
+    localOnly: true,
+  };
+  assert.equal(
+    resolveRefinedPopupState(localSamePoint, initialFull, fullBubbles, 24),
+    localSamePoint,
+    'openLocalAt popup at same point must not be replaced by stale full-page refine',
+  );
+
+  // Same-page right-click openLocalAt at another point must also remain untouched.
+  const localOtherPoint = {
+    bubbles: [localSeed],
+    index: 0,
+    token,
+    point: { x: 150, y: 160 },
+    localOnly: true,
+  };
+  assert.equal(
+    resolveRefinedPopupState(localOtherPoint, initialFull, fullBubbles, 24),
+    localOtherPoint,
+    'openLocalAt popup at another point must not be replaced by stale full-page refine',
+  );
+});
+
+test('resolveRefinedPopupState ignores late pointA refinement after reopening same page at pointB', async () => {
+  const resolveRefinedPopupState = await loadResolveRefinedPopupState();
+
+  const bubbleA = { rect: { x: 400, y: 80, w: 120, h: 90 }, kind: 'white', score: 0.9, textDensity: 0.12 };
+  const bubbleB = { rect: { x: 100, y: 120, w: 130, h: 95 }, kind: 'white', score: 0.88, textDensity: 0.11 };
+  const token = 'classic-cv@1|page1|800x1200|/pages/1';
+  const fullBubbles = [bubbleA, bubbleB];
+
+  const initialPointA = {
+    bubbles: [bubbleA],
+    index: 0,
+    token,
+    point: { x: 450, y: 120 },
+    localOnly: false,
+  };
+  const reopenedPointB = {
+    bubbles: [bubbleB],
+    index: 0,
+    token,
+    point: { x: 160, y: 160 },
+    localOnly: false,
+  };
+
+  const result = resolveRefinedPopupState(reopenedPointB, initialPointA, fullBubbles, 24);
+  assert.equal(
+    result,
+    reopenedPointB,
+    'late full-page refine for pointA must not snap reopened pointB popup back to pointA',
+  );
 });

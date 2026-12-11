@@ -1877,6 +1877,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     } ?: Rect(0, 0, decoder.width, decoder.height)
                     if (bounds.isEmpty) return@withContext null
                     val sample = computeBubbleWorkingSampleSize(bounds.width(), bounds.height(), maxSide)
+                    if (!isBubbleWorkingWithinBudget(bounds.width(), bounds.height(), sample, maxSide)) {
+                        return@withContext null
+                    }
                     val raw = decoder.decode(bounds, sample) ?: return@withContext null
                     val rot = ((pageHit.rotation % 360) + 360) % 360
                     if (rot == 0) {
@@ -2556,18 +2559,32 @@ internal fun serializeSavedProgress(entries: Collection<ProgressUpdate>): String
     return updates.toString()
 }
 
+internal fun bubbleWorkingMaxPixels(maxSide: Int): Long {
+    val limit = maxSide.coerceIn(256, 960)
+    return if (limit <= 256) 524_288L else 4_194_304L
+}
+
+internal fun isBubbleWorkingWithinBudget(width: Int, height: Int, sample: Int, maxSide: Int): Boolean {
+    if (width <= 0 || height <= 0 || sample <= 0) return false
+    val scaledW = max(1, width / sample).toLong()
+    val scaledH = max(1, height / sample).toLong()
+    return scaledW * scaledH <= bubbleWorkingMaxPixels(maxSide)
+}
+
 internal fun computeBubbleWorkingSampleSize(width: Int, height: Int, maxSide: Int): Int {
     if (width <= 0 || height <= 0) return 1
     val limit = maxSide.coerceIn(256, 960)
     val isTallStrip = height.toLong() > width.toLong() * 2L
     val refSide = if (isTallStrip) min(width, height) else max(width, height)
-    val maxPixels = if (limit <= 256) 524_288L else 4_194_304L
+    val maxPixels = bubbleWorkingMaxPixels(maxSide)
     var sample = 1
     while (
         sample < (1 shl 30) &&
+        width / (sample * 2) > 0 &&
+        height / (sample * 2) > 0 &&
         (
             refSide.toLong() / (sample.toLong() * 2L) >= limit.toLong() ||
-                (width / sample).toLong() * (height / sample).toLong() > maxPixels
+                max(1, width / sample).toLong() * max(1, height / sample).toLong() > maxPixels
             )
     ) {
         sample *= 2

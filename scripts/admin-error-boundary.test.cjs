@@ -246,3 +246,108 @@ test('top-level route() catches unexpected page renderer rejections without unha
   assert.match(toasts[0].msg, /unexpected render boom/);
   assert.ok(retryButtons.has('route-retry-btn'), 'route() catch fallback must render #route-retry-btn');
 });
+
+test('renderAdminSettings parses /admin/api/cache entries array and stays compatible with legacy object stub', async () => {
+  const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function bytesToMiBInput(');
+  const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
+
+  async function renderWithCachePayload(cachePayload) {
+    const body = {
+      innerHTML: '',
+      isConnected: true,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const stubForm = { onsubmit: null };
+    const ctx = vm.createContext({
+      Object,
+      Array,
+      Map,
+      Number,
+      String,
+      Boolean,
+      URLSearchParams,
+      Promise,
+      Error,
+      navigator: { userAgent: 'Mozilla/5.0' },
+      location: {
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port: '25600',
+        pathname: '/admin',
+        search: '?tab=settings',
+        hash: '',
+        origin: 'http://127.0.0.1:25600',
+      },
+      history: { replaceState() {} },
+      requestAnimationFrame: (fn) => fn(),
+      document: {
+        getElementById: (id) => (id === 'sys-settings-form' ? stubForm : null),
+      },
+      routeSeq: 1,
+      state: {
+        auth: { userId: 'u-admin', isAdmin: true },
+        routeSeq: 1,
+        taxonomies: { loaded: true },
+      },
+      paintAdminUpdateBanner() {},
+      selfUpdateLayoutLabel: (v) => String(v || ''),
+      selfUpdateProgressHTML: () => '',
+      isSelfUpdateBusyState: () => false,
+      bytesToMiBInput: (v, d) => String(v ? Number(v) / 1048576 : d),
+      mibInputToBytes: (v) => String(Math.round(Number(v) * 1048576)),
+      fmtBytes: (n) => `${n || 0} B`,
+      fmtTime: (t) => String(t || '-'),
+      esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+      toast() {},
+      api: async (url) => {
+        if (url === '/admin/api/cache') return cachePayload;
+        if (url === '/admin/api/settings') return { listenPort: '25600', portEditable: 'false', portManagedBy: 'docker' };
+        if (url === '/admin/api/diagnostics?limit=80') return { status: { eventsCount: 0, totalBytes: 0 }, events: [] };
+        if (url === '/admin/api/update/status') return { currentVersion: 'v4.3.0' };
+        if (url === '/admin/api/archive-passwords') return { groups: [], totalPasswords: 0, totalBindings: 0 };
+        return {};
+      },
+    });
+    vm.runInContext(fmtMiBSlice + '\n' + settingsSlice, ctx);
+    await ctx.renderAdminSettings(body);
+    return body.innerHTML;
+  }
+
+  // 1. Production /admin/api/cache array shape: entries: [{ type, files, bytes }, ...]
+  const arrayHTML = await renderWithCachePayload({
+    entries: [
+      { type: 'range', files: 3, bytes: 2097152 },
+      { type: 'page', files: 5, bytes: 3145728 },
+    ],
+    archiveIndexes: 12,
+    seriesThumbnails: { files: 4, bytes: 1048576 },
+    bangumiCovers: { files: 2, bytes: 524288 },
+  });
+  assert.match(arrayHTML, /2\.0 MiB · 3 块/, 'Range cache card must render 2.0 MiB · 3 块 from entries array');
+  assert.match(arrayHTML, /3\.0 MiB · 5 页/, 'Page cache card must render 3.0 MiB · 5 页 from entries array');
+  assert.equal(arrayHTML.includes('0.0 MiB · 0 块'), false, 'Range cache must not fall back to 0.0 MiB');
+  assert.equal(arrayHTML.includes('0.0 MiB · 0 页'), false, 'Page cache must not fall back to 0.0 MiB');
+
+  // 2. Legacy object stub compatibility: { entries: {} } and keyed object entries
+  const emptyObjHTML = await renderWithCachePayload({
+    entries: {},
+    archiveIndexes: 0,
+    seriesThumbnails: {},
+    bangumiCovers: {},
+  });
+  assert.match(emptyObjHTML, /0\.0 MiB · 0 块/, 'empty object stub should render 0.0 MiB · 0 块 cleanly');
+  assert.match(emptyObjHTML, /0\.0 MiB · 0 页/, 'empty object stub should render 0.0 MiB · 0 页 cleanly');
+
+  const keyedObjHTML = await renderWithCachePayload({
+    entries: {
+      range: { files: 2, bytes: 1048576 },
+      page: { files: 4, bytes: 4194304 },
+    },
+    archiveIndexes: 1,
+    seriesThumbnails: {},
+    bangumiCovers: {},
+  });
+  assert.match(keyedObjHTML, /1\.0 MiB · 2 块/, 'keyed object stub must remain supported for range');
+  assert.match(keyedObjHTML, /4\.0 MiB · 4 页/, 'keyed object stub must remain supported for page');
+});

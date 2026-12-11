@@ -255,7 +255,7 @@ WHERE id=1`,
 }
 
 // AdminCacheDBRollup fetches all SQLite-backed admin cache usage metrics
-// (archive indexes, series thumbnails, range cache, and merged page+pdf_page cache)
+// (archive indexes, series thumbnails, range cache, and merged page+pdf-pages cache)
 // in a single O(1) read-only statement.
 func (s *Store) AdminCacheDBRollup(ctx context.Context) (AdminCacheDBRollup, error) {
 	var out AdminCacheDBRollup
@@ -265,8 +265,8 @@ SELECT g.zip_index_count,
        g.thumb_bytes,
        coalesce((SELECT file_count FROM cache_stats_rollup WHERE cache_type='range'), 0),
        coalesce((SELECT total_bytes FROM cache_stats_rollup WHERE cache_type='range'), 0),
-       coalesce((SELECT sum(file_count) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf_page')), 0),
-       coalesce((SELECT sum(total_bytes) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf_page')), 0)
+       coalesce((SELECT sum(file_count) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf-pages')), 0),
+       coalesce((SELECT sum(total_bytes) FROM cache_stats_rollup WHERE cache_type IN ('page','pdf-pages')), 0)
 FROM global_stats_rollup g
 WHERE g.id=1`).Scan(
 		&out.ArchiveIndexes,
