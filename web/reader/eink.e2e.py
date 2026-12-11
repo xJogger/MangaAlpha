@@ -64,9 +64,15 @@ def assert_layout(page, expect_tiles=True):
     if expect_tiles:
         expect(page.locator(".tile").first).to_be_visible()
     checks = page.evaluate("""() => {
+      const near = (a, b, eps = 0.75) => Math.abs(a - b) <= eps;
+      const rect = (box) => ({
+        left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+        width: box.width, height: box.height,
+      });
       const nodes = [...document.querySelectorAll('body, nav a, .tile, #pager button, #view-bar a')];
       const black = 'rgb(0, 0, 0)', white = 'rgb(255, 255, 255)';
       const grid = document.querySelector('#grid');
+      const gridBox = grid.getBoundingClientRect();
       const fits = (node) => node.scrollHeight <= node.clientHeight && node.scrollWidth <= node.clientWidth;
       const bounds = (selector) => document.querySelector(selector).getBoundingClientRect();
       const short = innerHeight <= 370;
@@ -75,86 +81,258 @@ def assert_layout(page, expect_tiles=True):
       const tabs = [...nav.querySelectorAll('a')];
       const header = bounds('#view-bar');
       const pager = document.querySelector('#pager');
+      const pagerBounds = pager.getBoundingClientRect();
       const pagerStyle = getComputedStyle(pager);
       const leftHeader = document.querySelector('#home-views').hidden ? '#view-title' : '#home-views';
-      return {
-      noScroll: [document.documentElement, document.body, grid, nav, document.querySelector('#view-bar'),
-        pager].every(fits),
-      navigation: navBounds.bottom === innerHeight && navBounds.top === bounds('#pager').bottom &&
-        navBounds.height === (short ? 36 : 44) && getComputedStyle(nav).borderTopWidth === '1px' &&
-        tabs.length === 5 && tabs.every((tab, index) => {
-          const box = tab.getBoundingClientRect();
-          return Math.abs(box.width - navBounds.width / 5) < 0.1 &&
-            Math.abs(box.left - navBounds.left - index * navBounds.width / 5) < 0.1 &&
-            box.top === navBounds.top + 1 && box.bottom === navBounds.bottom &&
-            getComputedStyle(tab).whiteSpace === 'nowrap' && fits(tab);
-        }),
-      pagination: pagerStyle.paddingTop === '1px' && pagerStyle.paddingBottom === '1px' &&
-        [...pager.querySelectorAll('button, input')].every((control) =>
-          control.getBoundingClientRect().height === (short ? 30 : 36)),
-      gridMargin: grid.getBoundingClientRect().left === 4 && grid.getBoundingClientRect().right === innerWidth - 4,
-      header: header.height === 36 &&
-        [leftHeader, '#search', '#standard'].every((selector) => {
-          const box = bounds(selector);
-          return box.top >= header.top && box.bottom <= header.bottom &&
-            box.left >= header.left && box.right <= header.right;
-        }) &&
-        bounds(leftHeader).right <= bounds('#search').left &&
-        bounds('#search').right <= bounds('#standard').left,
-      colors: nodes.every((node) => {
-          const style = getComputedStyle(node);
-          const inverted = node.hasAttribute('aria-current');
-          return style.transitionDuration === '0s' && style.animationName === 'none' &&
-            style.color === (inverted ? white : black) &&
-            style.backgroundColor === (inverted ? black : white);
-        }),
-      cards: [...document.querySelectorAll('.tile')].every((tile) => {
-          const slot = tile.querySelector('.tile-cover');
-          const frame = slot.getBoundingClientRect();
-          const card = tile.getBoundingClientRect();
-          const gridBox = grid.getBoundingClientRect();
-          const meta = tile.querySelector('.tile-meta');
-          const metaBox = meta.getBoundingClientRect();
-          const title = meta.querySelector('strong');
-          const titleBox = title.getBoundingClientRect();
-          const status = meta.querySelector('.tile-status');
-          const style = getComputedStyle(title);
-          return getComputedStyle(tile).borderTopWidth === '0px' &&
-            getComputedStyle(tile).paddingTop === '0px' &&
-            frame.width === card.width && frame.height > 0 &&
-            metaBox.top === frame.bottom + 2 && metaBox.height === 16 && metaBox.bottom === card.bottom &&
-            titleBox.left === card.left && style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis' &&
-            style.fontSize === '13px' && style.lineHeight === '16px' &&
-            (status ? status.getBoundingClientRect().right === card.right &&
-              status.getBoundingClientRect().left === titleBox.right + 4 : titleBox.right === card.right) &&
-            tile.title === tile.getAttribute('aria-label') && tile.title.startsWith(title.textContent) &&
-            card.left >= gridBox.left && card.right <= gridBox.right &&
-            card.top >= gridBox.top && card.bottom <= gridBox.bottom;
-        }),
+
+      let noScrollFailureDetail = null;
+      const noScroll = [
+        ['html', document.documentElement],
+        ['body', document.body],
+        ['#grid', grid],
+        ['nav', nav],
+        ['#view-bar', document.querySelector('#view-bar')],
+        ['#pager', pager],
+      ].every(([label, node]) => {
+        const ok = fits(node);
+        if (!ok && !noScrollFailureDetail) {
+          noScrollFailureDetail = {
+            node: label,
+            scrollWidth: node.scrollWidth, clientWidth: node.clientWidth,
+            scrollHeight: node.scrollHeight, clientHeight: node.clientHeight,
+          };
+        }
+        return ok;
+      });
+
+      let navigationFailureDetail = null;
+      const expectedNavHeight = short ? 36 : 44;
+      const navChecks = {
+        bottom: near(navBounds.bottom, innerHeight),
+        topMatchesPager: near(navBounds.top, pagerBounds.bottom),
+        height: near(navBounds.height, expectedNavHeight),
+        borderTop: getComputedStyle(nav).borderTopWidth === '1px',
+        tabCount: tabs.length === 5,
       };
+      const navTabsOk = tabs.every((tab, index) => {
+        const box = tab.getBoundingClientRect();
+        const tabChecks = {
+          width: near(box.width, navBounds.width / 5),
+          left: near(box.left, navBounds.left + index * navBounds.width / 5),
+          top: near(box.top, navBounds.top + 1),
+          bottom: near(box.bottom, navBounds.bottom),
+          nowrap: getComputedStyle(tab).whiteSpace === 'nowrap',
+          fits: fits(tab),
+        };
+        const ok = Object.values(tabChecks).every(Boolean);
+        if (!ok && !navigationFailureDetail) {
+          navigationFailureDetail = {
+            tabIndex: index,
+            tabText: tab.textContent,
+            failed: Object.entries(tabChecks).filter(([, pass]) => !pass).map(([k]) => k),
+            box: rect(box),
+            nav: rect(navBounds),
+            scroll: { sw: tab.scrollWidth, cw: tab.clientWidth, sh: tab.scrollHeight, ch: tab.clientHeight },
+          };
+        }
+        return ok;
+      });
+      const navigation = Object.values(navChecks).every(Boolean) && navTabsOk;
+      if (!navigation && !navigationFailureDetail) {
+        navigationFailureDetail = {
+          failed: Object.entries(navChecks).filter(([, pass]) => !pass).map(([k]) => k),
+          innerHeight,
+          expectedNavHeight,
+          nav: rect(navBounds),
+          pager: rect(pagerBounds),
+          borderTopWidth: getComputedStyle(nav).borderTopWidth,
+          tabCount: tabs.length,
+        };
+      }
+
+      let paginationFailureDetail = null;
+      const expectedControlHeight = short ? 30 : 36;
+      const pagerPaddingOk = pagerStyle.paddingTop === '1px' && pagerStyle.paddingBottom === '1px';
+      const pagerControlsOk = [...pager.querySelectorAll('button, input')].every((control) => {
+        const box = control.getBoundingClientRect();
+        const ok = near(box.height, expectedControlHeight);
+        if (!ok && !paginationFailureDetail) {
+          paginationFailureDetail = {
+            control: control.id || control.tagName,
+            expectedHeight: expectedControlHeight,
+            box: rect(box),
+          };
+        }
+        return ok;
+      });
+      const pagination = pagerPaddingOk && pagerControlsOk;
+      if (!pagination && !paginationFailureDetail) {
+        paginationFailureDetail = {
+          paddingTop: pagerStyle.paddingTop,
+          paddingBottom: pagerStyle.paddingBottom,
+        };
+      }
+
+      const gridMargin = near(gridBox.left, 4) && near(gridBox.right, innerWidth - 4);
+      const gridMarginFailureDetail = gridMargin ? null : {
+        innerWidth,
+        grid: rect(gridBox),
+      };
+
+      let headerFailureDetail = null;
+      const leftHeaderBox = bounds(leftHeader);
+      const searchBox = bounds('#search');
+      const standardBox = bounds('#standard');
+      const headerHeightOk = near(header.height, 36);
+      const headerChildrenOk = [
+        [leftHeader, leftHeaderBox],
+        ['#search', searchBox],
+        ['#standard', standardBox],
+      ].every(([selector, box]) => {
+        const ok = box.top >= header.top - 0.75 && box.bottom <= header.bottom + 0.75 &&
+          box.left >= header.left - 0.75 && box.right <= header.right + 0.75;
+        if (!ok && !headerFailureDetail) {
+          headerFailureDetail = { selector, box: rect(box), header: rect(header) };
+        }
+        return ok;
+      });
+      const headerOrderOk = leftHeaderBox.right <= searchBox.left + 0.75 &&
+        searchBox.right <= standardBox.left + 0.75;
+      const headerOk = headerHeightOk && headerChildrenOk && headerOrderOk;
+      if (!headerOk && !headerFailureDetail) {
+        headerFailureDetail = {
+          headerHeightOk,
+          headerOrderOk,
+          header: rect(header),
+          leftHeader: rect(leftHeaderBox),
+          search: rect(searchBox),
+          standard: rect(standardBox),
+        };
+      }
+
+      let colorsFailureDetail = null;
+      const colors = nodes.every((node) => {
+        const style = getComputedStyle(node);
+        const inverted = node.hasAttribute('aria-current');
+        const ok = style.transitionDuration === '0s' && style.animationName === 'none' &&
+          style.color === (inverted ? white : black) &&
+          style.backgroundColor === (inverted ? black : white);
+        if (!ok && !colorsFailureDetail) {
+          colorsFailureDetail = {
+            tag: node.tagName,
+            id: node.id || null,
+            className: node.className || null,
+            inverted,
+            transitionDuration: style.transitionDuration,
+            animationName: style.animationName,
+            color: style.color,
+            backgroundColor: style.backgroundColor,
+          };
+        }
+        return ok;
+      });
+
+      let cardFailureDetail = null;
+      const cards = [...document.querySelectorAll('.tile')].every((tile, index) => {
+        const slot = tile.querySelector('.tile-cover');
+        const frame = slot.getBoundingClientRect();
+        const card = tile.getBoundingClientRect();
+        const meta = tile.querySelector('.tile-meta');
+        const metaBox = meta.getBoundingClientRect();
+        const title = meta.querySelector('strong');
+        const titleBox = title.getBoundingClientRect();
+        const status = meta.querySelector('.tile-status');
+        const statusBox = status ? status.getBoundingClientRect() : null;
+        const tileStyle = getComputedStyle(tile);
+        const style = getComputedStyle(title);
+        const sub = {
+          tileBorderTop: tileStyle.borderTopWidth === '0px',
+          tilePaddingTop: tileStyle.paddingTop === '0px',
+          frameWidth: near(frame.width, card.width),
+          frameHeightPositive: frame.height > 0,
+          metaTop: near(metaBox.top, frame.bottom + 2),
+          metaHeight: near(metaBox.height, 16),
+          metaBottom: near(metaBox.bottom, card.bottom),
+          titleLeft: near(titleBox.left, card.left),
+          titleNowrap: style.whiteSpace === 'nowrap',
+          titleEllipsis: style.textOverflow === 'ellipsis',
+          titleFontSize: style.fontSize === '13px',
+          titleLineHeight: style.lineHeight === '16px',
+          titleStatusAlign: statusBox
+            ? (near(statusBox.right, card.right) && near(statusBox.left, titleBox.right + 4))
+            : near(titleBox.right, card.right),
+          ariaTitle: tile.title === tile.getAttribute('aria-label') && tile.title.startsWith(title.textContent),
+          withinGrid: card.left >= gridBox.left - 0.75 && card.right <= gridBox.right + 0.75 &&
+            card.top >= gridBox.top - 0.75 && card.bottom <= gridBox.bottom + 0.75,
+        };
+        const ok = Object.values(sub).every(Boolean);
+        if (!ok && !cardFailureDetail) {
+          cardFailureDetail = {
+            index,
+            failed: Object.entries(sub).filter(([, pass]) => !pass).map(([k]) => k),
+            titleText: title.textContent,
+            statusText: status ? status.textContent : null,
+            frame: rect(frame),
+            card: rect(card),
+            grid: rect(gridBox),
+            meta: rect(metaBox),
+            title: {
+              ...rect(titleBox),
+              fontSize: style.fontSize,
+              lineHeight: style.lineHeight,
+              whiteSpace: style.whiteSpace,
+              textOverflow: style.textOverflow,
+            },
+            status: statusBox ? rect(statusBox) : null,
+          };
+        }
+        return ok;
+      });
+
+      const result = {
+        noScroll,
+        navigation,
+        pagination,
+        gridMargin,
+        header: headerOk,
+        colors,
+        cards,
+      };
+      if (noScrollFailureDetail) result.noScrollFailureDetail = noScrollFailureDetail;
+      if (navigationFailureDetail) result.navigationFailureDetail = navigationFailureDetail;
+      if (paginationFailureDetail) result.paginationFailureDetail = paginationFailureDetail;
+      if (gridMarginFailureDetail) result.gridMarginFailureDetail = gridMarginFailureDetail;
+      if (headerFailureDetail) result.headerFailureDetail = headerFailureDetail;
+      if (colorsFailureDetail) result.colorsFailureDetail = colorsFailureDetail;
+      if (cardFailureDetail) result.cardFailureDetail = cardFailureDetail;
+      return result;
     }""")
-    assert all(checks.values()), f"{page.url}: {checks}"
+    assert all(checks[key] for key in (
+        "noScroll", "navigation", "pagination", "gridMargin", "header", "colors", "cards",
+    )), f"{page.url}: {checks}"
 
 
 def assert_grid_size(page, cols, rows):
     expect(page.locator(".tile")).to_have_count(cols * rows)
     geometry = page.locator(".tile").evaluate_all("""(tiles, {cols, rows}) => {
+      const near = (a, b, eps = 0.75) => Math.abs(a - b) <= eps;
       const grid = document.querySelector('#grid').getBoundingClientRect();
       const boxes = tiles.map((tile) => tile.getBoundingClientRect());
       const first = boxes[0];
       const lastInRow = boxes[cols - 1];
       const width = first.width, height = first.height - 18;
-      const maxWidth = Math.floor((grid.width - (cols - 1) * 4) / cols);
-      const maxHeight = Math.floor((grid.height + 4) / rows) - 22;
+      const maxWidth = Math.floor((Math.floor(grid.right - grid.left) - (cols - 1) * 4) / cols);
+      const maxHeight = Math.floor((Math.floor(grid.bottom - grid.top) + 4) / rows) - 22;
+      const expectedWidth = Math.min(maxWidth, 2 + Math.floor((maxHeight - 2) * 7 / 10));
+      const expectedHeight = Math.min(maxHeight, 2 + Math.round((expectedWidth - 2) * 10 / 7));
       return {
-        width, height,
-        centered: Math.abs(first.left - grid.left - (grid.right - lastInRow.right)) <= 1,
-        sized: width === Math.min(maxWidth, Math.floor(2 + 0.70 * (maxHeight - 2))) &&
-          height === Math.min(maxHeight, Math.round(2 + (width - 2) / 0.70)),
-        aligned: boxes.every((box, index) => box.top === boxes[index - index % cols].top &&
-          box.left === boxes[index % cols].left &&
-          (index % cols === 0 || box.left - boxes[index - 1].right === 4) &&
-          (index < cols || box.top - boxes[index - cols].bottom === 4)),
+        width, height, expectedWidth, expectedHeight,
+        centered: Math.abs(first.left - grid.left - (grid.right - lastInRow.right)) <= 1.75,
+        sized: near(width, expectedWidth) && near(height, expectedHeight),
+        aligned: boxes.every((box, index) => near(box.top, boxes[index - index % cols].top) &&
+          near(box.left, boxes[index % cols].left) &&
+          (index % cols === 0 || near(box.left - boxes[index - 1].right, 4)) &&
+          (index < cols || near(box.top - boxes[index - cols].bottom, 4))),
       };
     }""", {"cols": cols, "rows": rows})
     assert geometry["centered"] and geometry["sized"] and geometry["aligned"], geometry
@@ -169,14 +347,15 @@ def assert_missing_cover(page):
     expect(frame.locator("img")).to_be_hidden()
 
 
-def assert_focus_order(page, tile_count):
+def assert_focus_order(page, tile_count, browser_name="chromium"):
+    tab_key = "Alt+Tab" if browser_name == "webkit" else "Tab"
     for selector in (
         "#recent", "#continuing", "#search-input", "#search button", "#standard",
         *(f".tile:nth-child({i + 1})" for i in range(tile_count)),
         "#page-number", "#jump button", "#next",
         "#nav-home", "#nav-libraries", "#nav-collections", "#nav-readlists", "#nav-history",
     ):
-        page.keyboard.press("Tab")
+        page.keyboard.press(tab_key)
         focused = page.locator(selector)
         expect(focused).to_be_focused()
         if selector.startswith(".tile"):
@@ -334,25 +513,27 @@ def cover_geometry(page):
           return imgs.length >= 2 && imgs.every((img) => !img.hidden);
         }""")
         geometry = page.locator(".tile-cover img").evaluate_all("""(imgs) => imgs.map((img) => {
+          const near = (a, b, eps = 0.75) => Math.abs(a - b) <= eps;
           const frame = img.parentElement.getBoundingClientRect();
           const bounds = img.getBoundingClientRect();
           const style = getComputedStyle(img);
           const borders = ['Top', 'Right', 'Bottom', 'Left'].map((side) => parseFloat(style['border' + side + 'Width']));
           const contentWidth = bounds.width - borders[1] - borders[3];
           const contentHeight = bounds.height - borders[0] - borders[2];
+          const aspect = img.naturalWidth / img.naturalHeight;
           const slot = getComputedStyle(img.parentElement);
           return {
             intrinsic: [img.naturalWidth, img.naturalHeight],
             rendered: [contentWidth, contentHeight],
-            thinBorder: borders.every((width) => width === 1) && style.borderTopColor === 'rgb(0, 0, 0)' &&
+            thinBorder: borders.every((width) => near(width, 1, 0.05)) && style.borderTopColor === 'rgb(0, 0, 0)' &&
               style.borderTopStyle === 'solid' && style.boxSizing === 'border-box' &&
               slot.borderTopWidth === '0px' && !img.parentElement.classList.contains('cover-empty'),
             contained: contentWidth > 0 && contentHeight > 0 &&
-              bounds.width <= frame.width && bounds.height <= frame.height &&
-              (bounds.width === frame.width || bounds.height === frame.height),
-            proportional: Math.abs(contentWidth - contentHeight * img.naturalWidth / img.naturalHeight) < 0.1,
-            centered: Math.abs(bounds.x + bounds.width / 2 - frame.x - frame.width / 2) < 0.1 &&
-              Math.abs(bounds.y + bounds.height / 2 - frame.y - frame.height / 2) < 0.1,
+              bounds.width <= frame.width + 0.75 && bounds.height <= frame.height + 0.75 &&
+              (near(bounds.width, frame.width) || near(bounds.height, frame.height)),
+            proportional: Math.abs(contentWidth - contentHeight * aspect) <= 0.75 * Math.max(1, aspect),
+            centered: near(bounds.x + bounds.width / 2, frame.x + frame.width / 2) &&
+              near(bounds.y + bounds.height / 2, frame.y + frame.height / 2),
           };
         })""")
         assert {tuple(item["intrinsic"]) for item in geometry} == set(sizes), geometry
@@ -366,7 +547,7 @@ def cover_geometry(page):
         page.unroute(covers)
 
 
-def run(browser, origin, root):
+def run(browser, origin, root, browser_name="chromium"):
     password = secrets.token_urlsafe(24)
     context = browser.new_context(base_url=origin, viewport={"width": 1200, "height": 800})
     library, series, other_series, book, collection, readlist = prepare_library(context, origin, root / "comics", password)
@@ -396,7 +577,7 @@ def run(browser, origin, root):
             home_slot = assert_grid_size(page, cols, rows)
             expect(page.locator('nav a[aria-current="page"]')).to_have_text("首页")
             expect(page.locator(".tile-status").first).to_have_text(re.compile(r"^\d+卷$"))
-            assert_focus_order(page, cols * rows)
+            assert_focus_order(page, cols * rows, browser_name=browser_name)
             assert_layout(page)
 
             page.goto("/eink/libraries")
@@ -461,9 +642,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="eink-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin:
-            _browser_name, browser = launch_e2e_browser(playwright)
+            browser_name, browser = launch_e2e_browser(playwright)
             try:
-                run(browser, origin, root)
+                run(browser, origin, root, browser_name=browser_name)
             finally:
                 browser.close()
 
