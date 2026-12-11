@@ -515,6 +515,11 @@ object EinkDeviceProbe {
             path.startsWith("/vendor/")
     }
 
+    internal fun matchesVendorPackage(packageName: String?): Boolean {
+        if (packageName.isNullOrBlank()) return false
+        return RE_VENDOR_PACKAGE.containsMatchIn(packageName)
+    }
+
     @JvmStatic
     @JvmOverloads
     fun escapeVersionNumbers(text: String, allowVersionEscape: Boolean = false): String {
@@ -1176,21 +1181,21 @@ object EinkDeviceProbe {
     )
 
     private val RE_SYMBOL_KEYWORD = Regex(
-        "(?i)(?:eink|epdc?|waveform|refresh|regal|ripple|dither|contrast|hanvon|ireader|smartos|boox|onyx|meebook|bigme|viwoods|ebc|post-mode|effect-type|water|fullrefresh|partialrefresh|gc16|a2mode|hvpen|stylus)",
+        "(?i)(?:eink|epdc?|epdhint|oec|tolino|veradroid|waveform|refresh|regal|ripple|dither|contrast|hanvon|ireader|smartos|boox|onyx|meebook|bigme|viwoods|ebc|post-mode|effect-type|water|fullrefresh|partialrefresh|gc16|a2mode|hvpen|stylus)",
     )
 
     private val RE_VIEW_EXTENSION_METHOD = Regex(
-        "(?i)(?:eink|epdc?|ebc|waveform|refresh|regal|ripple|dither|contrast|hanvon|onyx|boox|ireader|ntx|gc16|water|postmode|effect|stylus|handwrit)",
+        "(?i)(?:eink|epdc?|epdhint|oec|tolino|veradroid|ebc|waveform|refresh|regal|ripple|dither|contrast|hanvon|onyx|boox|ireader|ntx|gc16|water|postmode|effect|stylus|handwrit)",
     )
 
     private val RE_VENDOR_PACKAGE = Regex(
-        "(?i)(?:eink|epd|hanvon|hvreader|hvbook|hvsettings|ireader|zhangyue|onyx|boox|meebook|bigme|viwoods|ntx|ebc|ereader|ebook)",
+        "(?i)(?:eink|epd|epdhint|oec|tolino|veradroid|hanvon|hvreader|hvbook|hvsettings|ireader|zhangyue|onyx|boox|meebook|bigme|viwoods|ntx|ebc|ereader|ebook)",
     )
 
     private val WHITELIST_SUBSTRINGS = listOf(
-        "eink", "epdc", "waveform", "refresh", "regal", "ripple", "dither", "contrast",
-        "display", "screen", "stylus", "boox", "onyx", "hanvon", "ireader", "smartos",
-        "meebook", "bigme", "viwoods", "wave", "water",
+        "eink", "epdc", "epdhint", "oec", "tolino", "veradroid", "waveform", "refresh",
+        "regal", "ripple", "dither", "contrast", "display", "screen", "stylus", "boox",
+        "onyx", "hanvon", "ireader", "smartos", "meebook", "bigme", "viwoods", "wave", "water",
     )
 
     private val NON_PEN_SUFFIX_WORDS = setOf(
@@ -1226,12 +1231,15 @@ object EinkDeviceProbe {
         "eink_service", "epd_service", "display_eink", "onyx_epd", "ireader_eink", "ntx_eink",
     )
 
-    private val VENDOR_CLASSES = listOf(
+    internal val VENDOR_CLASSES = listOf(
         "android.os.EinkManager",
         "android.os.IEinkManager",
         "android.os.IEinkManager\$Stub",
         "android.hardware.eink.EinkManager",
         "com.ntx.eink.EinkManager",
+        "android.eink.EpdHint",
+        "android.eink.EinkConfig",
+        "android.eink.OecConfig",
         "android.eink.EPDCDevice",
         "android.eink.api.EinkAPI",
         "android.eink.api.ViewAPI",

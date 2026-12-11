@@ -772,9 +772,13 @@ test('invariant: §6.7/§6.10/§6.11 filter golden fixture matches export-filter
   assert.ok(Array.isArray(golden.colorCases) && golden.colorCases.length > 0, 'colorCases must be non-empty');
   assert.ok(Array.isArray(golden.spatialCases) && golden.spatialCases.length > 0, 'spatialCases must be non-empty');
 
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  const exportArgs = nodeMajor === 22
+    ? ['--experimental-strip-types', path.join(REPO_ROOT, 'scripts/export-filter-golden.cjs'), '--check']
+    : [path.join(REPO_ROOT, 'scripts/export-filter-golden.cjs'), '--check'];
   const checkOut = execFileSync(
     process.execPath,
-    [path.join(REPO_ROOT, 'scripts/export-filter-golden.cjs'), '--check'],
+    exportArgs,
     { cwd: REPO_ROOT, encoding: 'utf8' }
   );
   assert.match(checkOut, /\bOK:/, 'export-filter-golden.cjs --check must report OK (zero drift)');
@@ -782,4 +786,148 @@ test('invariant: §6.7/§6.10/§6.11 filter golden fixture matches export-filter
   const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.match(invariantsDoc, /^###\s+6\.10\s+/m, 'docs/INVARIANTS.md must define §6.10 section heading');
   assert.match(invariantsDoc, /^###\s+6\.11\s+/m, 'docs/INVARIANTS.md must define §6.11 section heading');
+});
+
+function listSourceFilesRecursive(dir, exts) {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listSourceFilesRecursive(full, exts));
+    } else if (entry.isFile() && exts.some((ext) => entry.name.endsWith(ext))) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/NDK boundaries, B&W icons, and VeraDroid refresh order', () => {
+  // 1. Recursively scan all .java/.kt files under main/java and eink/java for forbidden APIs & WebView/Go leaks.
+  const mainJavaDir = path.join(REPO_ROOT, 'android/app/src/main/java');
+  const einkJavaDir = path.join(REPO_ROOT, 'android/app/src/eink/java');
+  const mainFiles = listSourceFilesRecursive(mainJavaDir, ['.java', '.kt']);
+  const einkFiles = listSourceFilesRecursive(einkJavaDir, ['.java', '.kt']);
+  assert.ok(mainFiles.length > 0, 'android/app/src/main/java must contain source files');
+  assert.ok(einkFiles.length > 0, 'android/app/src/eink/java must contain source files');
+
+  const forbiddenSourcePatterns = [
+    { name: 'android.webkit', re: /\bandroid\.webkit\b/ },
+    { name: 'import mobile.', re: /\bimport\s+mobile\./ },
+    { name: 'LazyVerticalGrid', re: /\bLazyVerticalGrid\b/ },
+    { name: 'ripple(', re: /\bripple\s*\(/ },
+    { name: 'java.nio.file', re: /\bjava\.nio\.file\b/ },
+    { name: 'Color.luminance(', re: /\bColor\.luminance\s*\(/ },
+    { name: '.parameterCount', re: /\.parameterCount\b/ },
+  ];
+
+  for (const filePath of [...mainFiles, ...einkFiles]) {
+    const rel = path.relative(REPO_ROOT, filePath);
+    const codeOnly = stripCLikeComments(fs.readFileSync(filePath, 'utf8'));
+    for (const { name, re } of forbiddenSourcePatterns) {
+      assert.equal(
+        re.test(codeOnly),
+        false,
+        `${rel} violates §6.12 minSdk 23 / zero-WebView / monochrome gate (found forbidden ${name})`
+      );
+    }
+  }
+
+  // 2. GitHubApkUpdater binds flavor asset via BuildConfig.UPDATER_APK_ASSET and uses publicHttpsClient()
+  const updaterPath = path.join(
+    REPO_ROOT,
+    'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java'
+  );
+  const updaterCode = stripCLikeComments(fs.readFileSync(updaterPath, 'utf8'));
+  assert.equal(
+    updaterCode.includes('"mangaalpha-arm64.apk"'),
+    false,
+    'GitHubApkUpdater.java must not hardcode "mangaalpha-arm64.apk"'
+  );
+  assert.match(
+    updaterCode,
+    /\bBuildConfig\.UPDATER_APK_ASSET\b/,
+    'GitHubApkUpdater.java must reference BuildConfig.UPDATER_APK_ASSET'
+  );
+  assert.match(
+    updaterCode,
+    /\bServerHttp\.publicHttpsClient\s*\(\s*\)/,
+    'GitHubApkUpdater.java must route public HTTPS requests through ServerHttp.publicHttpsClient()'
+  );
+
+  // 3. NDK Application.mk & Android.mk minSdk 23 + Cortex-A9 safety + 16KB 64-bit alignment
+  const appMk = fs
+    .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk'), 'utf8')
+    .replace(/#[^\n]*/g, '');
+  assert.match(appMk, /^\s*APP_PLATFORM\s*:=\s*android-23\s*$/m, 'Application.mk must lock APP_PLATFORM := android-23');
+  assert.match(appMk, /^\s*APP_STL\s*:=\s*none\s*$/m, 'Application.mk must lock APP_STL := none');
+
+  const androidMk = fs
+    .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Android.mk'), 'utf8')
+    .replace(/#[^\n]*/g, '');
+  assert.equal(
+    androidMk.includes('-mcpu=cortex-a53'),
+    false,
+    'Android.mk must never set -mcpu=cortex-a53 (prevents ARMv7 Cortex-A9 SIGILL instructions)'
+  );
+  assert.match(androidMk, /16384/, 'Android.mk must retain 16384 (16KB) page alignment for 64-bit ABIs');
+
+  // 4. All 5 e-ink legacy bitmap launcher icons exist with valid PNG signatures & exact density dimensions
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const expectedDensities = [
+    ['mdpi', 48],
+    ['hdpi', 72],
+    ['xhdpi', 96],
+    ['xxhdpi', 144],
+    ['xxxhdpi', 192],
+  ];
+  for (const [density, size] of expectedDensities) {
+    const iconPath = path.join(REPO_ROOT, `android/app/src/eink/res/mipmap-${density}/ic_launcher.png`);
+    assert.equal(fs.existsSync(iconPath), true, `missing e-ink launcher icon: mipmap-${density}/ic_launcher.png`);
+    const buf = fs.readFileSync(iconPath);
+    assert.ok(buf.length >= 26, `mipmap-${density}/ic_launcher.png is truncated`);
+    assert.equal(buf.subarray(0, 8).equals(pngMagic), true, `mipmap-${density}/ic_launcher.png must have valid PNG signature`);
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR', `mipmap-${density}/ic_launcher.png must start with IHDR chunk`);
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    assert.equal(width, size, `mipmap-${density}/ic_launcher.png width must be ${size}, got ${width}`);
+    assert.equal(height, size, `mipmap-${density}/ic_launcher.png height must be ${size}, got ${height}`);
+  }
+
+  // 5. Bundled Let's Encrypt ISRG Root X1 & X2 PEM certificates exist
+  for (const pemName of ['isrg_root_x1.pem', 'isrg_root_x2.pem']) {
+    const pemPath = path.join(
+      REPO_ROOT,
+      'android/app/src/main/resources/io/github/xjogger/fakekomga115/shell',
+      pemName
+    );
+    assert.equal(fs.existsSync(pemPath), true, `missing bundled CA resource: ${pemName}`);
+    const pem = fs.readFileSync(pemPath, 'utf8');
+    assert.match(pem, /-----BEGIN CERTIFICATE-----/, `${pemName} must contain PEM header`);
+    assert.match(pem, /-----END CERTIFICATE-----/, `${pemName} must contain PEM footer`);
+  }
+
+  // 6. EinkRefreshHelper registers veradroidEpdHintRefresh (0x12) strictly after onyxFrameworkRefresh and before onyxRegionRefresh
+  const refreshSrc = stripCLikeComments(
+    fs.readFileSync(
+      path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/EinkRefreshHelper.kt'),
+      'utf8'
+    )
+  );
+  assert.match(refreshSrc, /\bVERADROID_FULL_REFRESH_HINT\s*=\s*0x12\b/, 'EinkRefreshHelper must define VERADROID_FULL_REFRESH_HINT = 0x12');
+  const probesStart = refreshSrc.indexOf('fun vendorProbes(');
+  assert.ok(probesStart >= 0, 'EinkRefreshHelper must define vendorProbes()');
+  const probesSection = refreshSrc.slice(probesStart, probesStart + 1600);
+  const idxOnyxFramework = probesSection.indexOf('onyxFrameworkRefresh(');
+  const idxVeradroid = probesSection.indexOf('veradroidEpdHintRefresh(');
+  const idxOnyxRegion = probesSection.indexOf('onyxRegionRefresh(');
+  assert.ok(idxOnyxFramework >= 0 && idxVeradroid >= 0 && idxOnyxRegion >= 0, 'vendorProbes must register onyxFrameworkRefresh, veradroidEpdHintRefresh, and onyxRegionRefresh');
+  assert.ok(
+    idxOnyxFramework < idxVeradroid && idxVeradroid < idxOnyxRegion,
+    'veradroidEpdHintRefresh must be registered immediately after onyxFrameworkRefresh and strictly before onyxRegionRefresh'
+  );
+
+  // 7. docs/INVARIANTS.md documents §6.12
+  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  assert.match(invariantsDoc, /^###\s+6\.12\s+/m, 'docs/INVARIANTS.md must define §6.12 section heading');
 });

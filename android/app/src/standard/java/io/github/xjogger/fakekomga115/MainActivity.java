@@ -366,7 +366,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showWebViewUnavailable(ServerOrigin target) {
-        showStatus("当前设备缺少可用的 Android System WebView。请启用或安装系统支持的 WebView 组件，然后重试。", true);
+        showStatus("当前设备缺少可用的 Android System WebView。请启用或安装系统支持的 WebView 组件，然后重试。"
+                + "\n\n提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。", true);
         if (mode == AppBootstrapPrefs.Mode.REMOTE) {
             browserFallback = target;
             browserButton.setVisibility(View.VISIBLE);
@@ -389,7 +390,8 @@ public final class MainActivity extends Activity {
                     ? "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
                             + "，无法正常运行标准书架。\n\n建议升级系统 Android System WebView 或 Chrome 后重试。"
                     : "检测到标准书架脚本解析失败（SyntaxError），当前设备系统 WebView 内核可能过旧" + versionHint
-                            + "，无法正常运行标准书架。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。";
+                            + "，无法正常运行标准书架。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。"
+                            + "\n提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。";
         } else {
             message = local
                     ? "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
@@ -397,7 +399,8 @@ public final class MainActivity extends Activity {
                             + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议升级系统 Android System WebView 或 Chrome 后重试，也可先尝试继续打开。"
                     : "当前设备系统 WebView 内核版本过旧（检测到 Chromium v" + chromiumMajor
                             + "，标准书架需要 Chromium " + WebViewCompat.MIN_SPA_CHROMIUM_MAJOR
-                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。";
+                            + "+），直接加载可能会白屏或卡在「正在加载书架…」。\n\n建议切换为「电纸书极简书架」（兼容旧机型，搭配原生 Mihon 阅读器），或改用系统浏览器打开 / 升级系统 WebView。"
+                            + "\n提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。";
         }
         showStatus(message, false);
         if (!local && mode == AppBootstrapPrefs.Mode.REMOTE) {
@@ -486,6 +489,9 @@ public final class MainActivity extends Activity {
         card.addView(text(eink ? "电纸书模式（连接远程服务器）" : "阅读器模式（连接远程服务器）", 18, true));
         card.addView(text(eink ? "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。"
                 : "常规书架与原生 Mihon 阅读器，无需启动本机服务。", 14, false));
+        if (eink) {
+            card.addView(text("提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。", 12, false));
+        }
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);

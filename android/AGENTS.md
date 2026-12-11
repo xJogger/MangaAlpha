@@ -4,12 +4,12 @@
 
 ## 关键文件
 
-- `app/src/main/AndroidManifest.xml` / `MainActivity.java`：活动配置与 WebView 壳生命周期。
-- `shell/OriginWebRequests.java` / `assets/reader-return.js`：条件缓存代理与返回首页兼容脚本。
-- `NativeReaderActivity.kt` / `reader/data/ReaderPageStore.kt` / `reader/data/ReaderProgress.kt`：原生阅读器页流、去重与离线进度队列。
-- `app/src/test/...`：JVM、Robolectric 与 Roborazzi 单元测试。
+- `app/src/main/`：双风味共享核心（`NativeReaderActivity.kt`、阅读器页流/滤镜/气泡、`EinkRefreshHelper.kt`、`EinkDeviceProbe.kt`、`CompositeX509TrustManager.kt`/`TofuCertStore.kt`、`GitHubApkUpdater.java`/`UpdateInstaller.java`），严禁引入 `android.webkit` 与 `mobile.*`。
+- `app/src/standard/`：标准版（`minSdk 26`，`arm64-v8a`）WebView 壳、`MainActivity.java`、`SettingsActivity.java`、`ReaderService.java` 与 `OriginWebRequests.java`。
+- `app/src/eink/`：独立墨水屏专版（`minSdk 23`，`arm64-v8a` + `armeabi-v7a`，零 WebView/零 Go）纯黑白原生书架与设置页（`EinkBookshelfActivity.kt`、`EinkTheme.kt`、`EinkSettingsScreen.kt`）。
+- `app/src/test*`：共享与分风味 JVM、Robolectric 与 Roborazzi 单元测试。
 
-## 硬边界（6 条）
+## 硬边界（7 条）
 
 1. **`WebResourceResponse` 严禁传入 `300..399` 状态码**：
    - `OriginWebRequests` 拦截本机或非版本化资源时，须通过内存条件缓存发送 `If-None-Match` 并将服务端 `304` 透明还原为 `200` + 缓存体返回，严禁直接把 `304` 交给 Chromium WebView。
@@ -21,9 +21,11 @@
    - `ReaderProgress` 离线失败队列须按服务器源与账号分桶持久化，携带单调序列头重放；遇 `404` 等不可重试错误须丢弃该条并继续重放其余条目。
 5. **`reader-return.js` 自动让位与 ES5 / 命名空间隔离**：
    - `reader-return.js` 检测到 `window.__mangaalphaOnReaderReturn`（或原生标记）存在时必须立即让位，防止返回首页双跑刷新；桥接脚本保持低版本 WebView 兼容，常规（`android.reader.*`）与电纸书（`android.reader.eink.*`）设置严格隔离。
-6. **无本地 SDK 时走云端验证**：
-   - 本地可运行 `gradle -p android --no-daemon :app:testDebugUnitTest`，缺少环境时在个人 Fork 触发 `Android` 或 `Extended Verification` 工作流验证。
+6. **双风味物理隔离与 `minSdk 23` 红线（§6.12）**：
+   - `src/main/java` 与 `src/eink/java` 严禁 `android.webkit`、`import mobile.`、`LazyVerticalGrid`、`ripple(` 及未守卫 API 24+ API（`java.nio.file`、`Color.luminance(`、`.parameterCount`）；`Application.mk` 锁定 `APP_PLATFORM := android-23` / `APP_STL := none`，`Android.mk` 禁用 `-mcpu=cortex-a53`；`GitHubApkUpdater` 经 `BuildConfig.UPDATER_APK_ASSET` + `ServerHttp.publicHttpsClient()` 拉取对应风味包。
+7. **本地双风味验证与云端回退**：
+   - 墨水屏专版（免 `fk115.aar`）：`gradle -p android --no-daemon :app:lintEinkRelease :app:assembleEinkRelease :app:testEinkDebugUnitTest` + `bash scripts/verify-android-eink-apk.sh <apk>`；双风味全量：`gradle -p android --no-daemon :app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease`；缺少本地 SDK 时在个人 Fork 触发 `Android` 或 `Extended Verification` 工作流。
 
 ## 关键守卫单测
 
-- `OriginWebRequestsTest`、`ReaderPageStoreHttpDeduplicationTest`、`NativeReaderLifecycleTest`、`ReaderProgressTest`、`ReaderReturnScriptTest`
+- `OriginWebRequestsTest`、`ReaderPageStoreHttpDeduplicationTest`、`NativeReaderLifecycleTest`、`ReaderProgressTest`、`ReaderReturnScriptTest`、`TlsAndTofuTrustManagerTest`、`EinkRefreshHelperTest`、`EinkDeviceProbeTest`、`EinkPlatformCookieStoreTest`

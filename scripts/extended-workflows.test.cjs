@@ -338,13 +338,95 @@ test('extended-verify.yml runs parallel G1 reader Playwright E2E (all 5 suites) 
   assert.match(verifyYml, /sdkmanager "platforms;android-35" "build-tools;35\.0\.0" "ndk;\$\{NDK_VERSION\}"/);
   assert.match(verifyYml, /gomobile bind -target=android\/arm64 -androidapi 26/);
   assert.match(verifyYml, /-o android\/app\/libs\/fk115\.aar \.\/mobile/);
-  assert.match(verifyYml, /gradle -p android --no-daemon --stacktrace :app:testDebugUnitTest/);
+  assert.match(
+    verifyYml,
+    /gradle -p android --no-daemon --stacktrace :app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease/
+  );
   assert.match(verifyYml, /actions\/upload-artifact@v7/);
   assert.match(verifyYml, /android\/app\/build\/outputs\/roborazzi\//);
-  assert.match(verifyYml, /android\/app\/build\/test-results\/testDebugUnitTest\//);
+  assert.match(verifyYml, /android\/app\/build\/test-results\/testStandardDebugUnitTest\//);
+  assert.match(verifyYml, /android\/app\/build\/test-results\/testEinkDebugUnitTest\//);
   assert.match(verifyYml, /retention-days:\s*14/);
   assert.match(verifyYml, /if:\s*always\(\)/);
   assert.match(verifyYml, /GITHUB_STEP_SUMMARY/);
+});
+
+test('android-package.yml builds standard and zero-Go/Node e-ink APKs in parallel, verifies e-ink APK, signs both, and release.yml checksums both', () => {
+  const pkgYml = readRepoFile('.github/workflows/android-package.yml');
+  const releaseYml = readRepoFile('.github/workflows/release.yml');
+  assertBasicYamlStructure('.github/workflows/android-package.yml', pkgYml);
+
+  const jobsSection = extractTopLevelSection(pkgYml, 'jobs');
+  const extractJob = jobName => {
+    const re = new RegExp(`^  ${jobName}:\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_-]+:|(?![\\s\\S]))`, 'm');
+    const match = jobsSection.match(re);
+    assert.ok(match, `android-package.yml must define job "${jobName}"`);
+    return match[1];
+  };
+
+  const buildStandard = extractJob('build-standard');
+  const buildEink = extractJob('build-eink');
+  const signAndroid = extractJob('sign-android');
+
+  // build-standard and build-eink run in parallel with no needs
+  assert.equal(/^\s+needs:/m.test(buildStandard), false, 'build-standard must not depend on another job');
+  assert.equal(/^\s+needs:/m.test(buildEink), false, 'build-eink must not depend on another job');
+
+  // build-standard assembles standard release and uploads arm64 unsigned APK
+  assert.match(buildStandard, /gradle -p android --no-daemon --stacktrace :app:assembleStandardRelease/);
+  assert.match(buildStandard, /mangaalpha-arm64-unsigned\.apk/);
+
+  // build-eink requires zero Node, zero Go, zero gomobile, zero reader-dist
+  for (const forbidden of [
+    'actions/setup-node',
+    'actions/setup-go',
+    'gomobile',
+    'build-reader.sh',
+    'reader-dist',
+    'fk115.aar',
+  ]) {
+    assert.equal(
+      buildEink.includes(forbidden),
+      false,
+      `build-eink must remain zero-Go/Node and not reference "${forbidden}"`
+    );
+  }
+  assert.match(buildEink, /gradle -p android --no-daemon --stacktrace :app:lintEinkRelease :app:assembleEinkRelease/);
+  assert.match(buildEink, /bash scripts\/verify-android-eink-apk\.sh/);
+  assert.match(buildEink, /zipalign" -P 16 -f 4/);
+  assert.match(buildEink, /mangaalpha-eink-unsigned\.apk/);
+
+  // sign-android depends on both build jobs, signs & verifies both packages, and uploads both in mangaalpha-android-signed
+  assert.match(signAndroid, /needs:\s*\[build-standard,\s*build-eink\]/);
+  assert.match(signAndroid, /--out signed\/mangaalpha-arm64\.apk unsigned\/mangaalpha-arm64-unsigned\.apk/);
+  assert.match(signAndroid, /--out signed\/mangaalpha-eink\.apk unsigned\/mangaalpha-eink-unsigned\.apk/);
+  assert.match(signAndroid, /io\.github\.xjogger\.mangaalpha\s+26/);
+  assert.match(signAndroid, /io\.github\.xjogger\.mangaalpha\.eink\s+23/);
+  assert.match(signAndroid, /name:\s*mangaalpha-android-signed/);
+  assert.match(signAndroid, /signed\/mangaalpha-arm64\.apk/);
+  assert.match(signAndroid, /signed\/mangaalpha-eink\.apk/);
+
+  // release.yml checksums both standard and e-ink APKs
+  assert.match(releaseYml, /sha256sum mangaalpha_\* mangaalpha-arm64\.apk mangaalpha-eink\.apk > SHA256SUMS/);
+
+  // verify-android-eink-apk.sh exists, is executable, and enforces all 4 hard gates
+  const verifyScriptPath = path.join(repoRoot, 'scripts/verify-android-eink-apk.sh');
+  assert.equal(fs.existsSync(verifyScriptPath), true, 'scripts/verify-android-eink-apk.sh must exist');
+  const stat = fs.statSync(verifyScriptPath);
+  assert.ok((stat.mode & 0o111) !== 0, 'scripts/verify-android-eink-apk.sh must be executable');
+  const verifyScript = fs.readFileSync(verifyScriptPath, 'utf8');
+  for (const token of [
+    'libgojni',
+    'libmangaresample.so',
+    'libimagedecoder.so',
+    'sdiv|udiv|vfma',
+    'Landroid/webkit/',
+    'Lmobile/',
+    'io.github.xjogger.mangaalpha.eink',
+    "sdkVersion:'23'",
+  ]) {
+    assert.ok(verifyScript.includes(token), `verify-android-eink-apk.sh must enforce "${token}"`);
+  }
 });
 
 test('release.yml, docker.yml, and test.yml remain completely decoupled from perf-bench.yml and extended-verify.yml', () => {

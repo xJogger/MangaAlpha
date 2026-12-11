@@ -1,12 +1,18 @@
 # 官方 Android 客户端
 
-MangaAlpha 官方 Android 客户端支持 Android 8.0 及以上版本的 ARM64 手机、平板和开放式 Android 墨水屏设备。应用包名为 `io.github.xjogger.mangaalpha`。客户端区分**远端连接**与**本机内嵌服务**两种运行架构，首次启动提供三选一引导，之后可在「手机端设置」随时切换。
+MangaAlpha 官方 Android 客户端按设备形态拆分为两个独立共存的构建风味（同签名证书、不同包名，可同机并存）：
+
+- **标准版（`standard`）**：包名 `io.github.xjogger.mangaalpha`，发布资产 `mangaalpha-arm64.apk`，支持 Android 8.0+（`minSdk 26`）`arm64-v8a` 手机、平板与开放式墨水屏。支持**远端连接**与**本机内嵌服务**两种运行架构，首次启动提供三选一引导，之后可在「手机端设置」随时切换。
+- **独立墨水屏专版（`eink`）**：包名 `io.github.xjogger.mangaalpha.eink`（桌面名「MangaAlpha 墨水屏」），发布资产 `mangaalpha-eink.apk`，支持 Android 6.0+（`minSdk 23`）`arm64-v8a` + `armeabi-v7a` 墨水屏设备。**零 WebView、零内嵌 Go 服务**，采用纯黑白（`#000000`/`#FFFFFF`）无动画分页原生书架与设置页，内嵌官方 Let's Encrypt `ISRG Root X1/X2` 证书与按源 TOFU 自签证书钉扎，并支持专版自更新与免 ADB 硬件探测。
 
 ## 下载与安装
 
-1. 从 [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载官方签名包 `mangaalpha-arm64.apk`。开发分支的签名预览包可从 **Android APK preview** 工作流的 `mangaalpha-android-signed` 工件解压取得。
-2. 使用相同包名、相同签名证书且版本更高的 APK 可直接覆盖安装并保留应用数据。卸载会删除应用内的数据库、缓存和设置。旧的 Fake Komga 115 调试版使用不同的包名和独立的数据目录。
-3. 首次启动时在引导页三选一选择运行模式（电纸书模式、阅读器模式或服务器 + 阅读器模式）。之后可在「手机端设置」切换模式或修改远端地址。
+1. 从 [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 按设备下载官方签名包：
+   - 手机 / 平板 / 需本机内嵌服务：`mangaalpha-arm64.apk`
+   - 开放式 Android 墨水屏（含老旧 Android 6/7 或 32 位 ARMv7 机型）：`mangaalpha-eink.apk`
+   - 开发分支的双包签名预览工件可从 **Android APK preview** 工作流的 `mangaalpha-android-signed` 取得。
+2. 同一风味使用相同包名、相同签名证书且版本更高的 APK 可直接覆盖安装并保留应用数据；标准版与墨水屏专版彼此数据独立，可共存安装。卸载会删除对应应用内的数据库、缓存和设置。
+3. 标准版首次启动时在引导页三选一选择运行模式（电纸书模式、阅读器模式或服务器 + 阅读器模式）；墨水屏专版启动后直接进入纯黑白原生书架与远端连接配置。
 
 ## 运行架构与三选一启动引导
 
@@ -32,7 +38,7 @@ MangaAlpha 官方 Android 客户端支持 Android 8.0 及以上版本的 ARM64 �
 
 - **界面、Mihon 主题与导航**。Jetpack Compose Material 3 界面默认采用 Mihon 经典浅/深色 30-token 调色板（`ReaderMihonLightColors` / `ReaderMihonDarkColors`），提供半透明滑入式上下栏、圆角胶囊水平进度条、可选左侧或右侧竖向步进滑块、描边页码及点击区引导；电纸书模式下自动切换纯黑白无动画主题（`ReaderEinkColors`）。切卷过渡页随深浅背景、电纸书模式及反色设置调整。
 - **电纸书模式专项优化**。
-  - **硬件反射 EPD 全刷与软件双闪回退**：`EinkRefreshHelper` 在运行时通过反射探测并调用硬件全刷接口（覆盖 Onyx `EpdController` / `ViewUpdateHelper`、Rockchip `requestEpdMode`、NTX 及通用 `EinkManager` 等），硬件调用不可用或失败时自动回退为 `250ms` 白黑双闪（`125ms` 白 + `125ms` 黑）软件消残影；默认每 5 次翻页触发一次全刷，可在设置中自定义 `1–10` 页间隔。
+  - **硬件反射 EPD 全刷与软件双闪回退**：`EinkRefreshHelper` 在运行时通过反射探测并调用硬件全刷接口（覆盖 Onyx `EpdController` / `ViewUpdateHelper`、VeraDroid `android.eink.EpdHint.refresh(0x12)`、Rockchip `requestEpdMode`、NTX 及通用 `EinkManager` 等），硬件调用不可用或失败时自动回退为 `250ms` 白黑双闪（`125ms` 白 + `125ms` 黑）软件消残影；默认每 5 次翻页触发一次全刷，可在设置中自定义 `1–10` 页间隔。
   - **实体键翻页与条漫 85% 步进**：支持 `PageUp` / `PageDown`、方向键与音量键翻页（电纸书模式下默认启用音量键翻页并支持反转）。条漫模式在电纸书模式下禁用平滑滚动与滑动惯性，上滑/下滑手势及翻页热区统一按 `85%` 视口高度步进翻页（接近切卷过渡页时精确补齐剩余距离），减少屏幕拖动残影。
 - **阅读方向与缩放**。支持默认、从左向右、从右向左、纵向分页、无缝条漫和连续纵向 6 种模式。缩放有适应屏幕、拉伸填满、适应宽度、适应高度、原始大小和智能适应 6 种方式，起始位置可选自动、靠左、靠右或居中。支持横屏缩放和点击优先平移，并提供 `stb_image_resize2`（Mitchell / 区域平均 / Catmull-Rom / Lanczos3）抗摩尔纹降采样。
 - **页面布局与非电纸书闪屏**。支持自动裁切白边、宽幅双页拆分与旋转适配、平板或横屏并排合并两张单页（可将首页单独显示以调整配对）。背景可选纯黑、深灰、纯白或自动采样页面边缘色。非电纸书模式也可按需开启纯黑、纯白或白黑双闪消残影，自定义每 `1–10` 页刷新、时长 `100–1500 ms`。
@@ -56,10 +62,12 @@ MangaAlpha 官方 Android 客户端支持 Android 8.0 及以上版本的 ARM64 �
 - WebDAV 支持瞬断及 `429` / `5xx` 有限退避重试、重定向时保留 Range 并对跨主机请求脱敏，以及文件大小为零时的校准。使用同机 CloudDrive2 扫描大库或长时间阅读时，可将 CloudDrive2 和 MangaAlpha 的系统后台权限设为「无限制」，避免被省电策略中断。
 - 本机数据库、封面、Range 和页面缓存保存在应用私有目录，SQLite 临时文件写入应用私有缓存目录。可按手机可用空间调整缓存上限。
 
-## 开发与签名
+## 开发、验证与签名
 
-先构建 `/reader` 静态包，再用 Android NDK 和 Go `gomobile bind` 生成 `android/app/libs/fk115.aar`，最后用 Gradle 打包。服务端二进制与镜像保持 `CGO_ENABLED=0`，独立于 Android 工具链。打包步骤见 [Android 打包流程](../.github/workflows/android-package.yml)。
+代码按双风味目录组织：`android/app/src/main/` 为双风味共享核心（原生阅读器、TLS/TOFU、硬件全刷与探测、更新安装器，零 WebView / 零 `mobile.*`），`android/app/src/standard/` 承载 WebView 壳与 `gomobile` 本机服务，`android/app/src/eink/` 承载纯黑白零滚动原生书架与设置页。服务端二进制与镜像保持 `CGO_ENABLED=0`，独立于 Android 工具链。打包步骤见 [Android 打包流程](../.github/workflows/android-package.yml)。
 
-- **`debug` 与 Roborazzi 截图单测**。使用 `gomobile bind` 构建同时包含 `arm64-v8a` 与 `x86_64` 的 Go AAR 并置于 `android/app/libs/fk115-debug.aar` 时，调试版 Gradle 构建会自动启用 `arm64-v8a` + `x86_64` 双架构调试（`release` 仍仅保留 `arm64-v8a`）。运行 `gradle -p android :app:testDebugUnitTest` 会执行 `ReaderUiScreenshotTest` 等单元测试，通过 Roborazzi 将深色、浅色、电纸书及加载提示截图输出至 `android/app/build/outputs/roborazzi`（可通过系统属性 `mangaalpha.roborazzi.outputDir` 覆盖）并断言前景对比度与可读性。
-- **`release`**。正式发布与签名预览均仅包含 `arm64-v8a`。打包流程检查原生库 ELF 加载段与 APK 内的 16 KB 页对齐。
-- **签名**。推送 `feat/v*` 开发分支触发签名预览，正式版由 `v*` 标签触发。两者共用证书，预览版的 `versionCode` 低于同版本正式包（末两位为 `99`）。构建与签名分开执行，签名任务使用 `android-signing` 保护环境。公开证书摘要可用于核验，签名库与密码应在仓库之外备份，后续覆盖更新需继续使用原证书。
+- **本地双风味单测、Lint 与专版 APK 验核**：
+  - 独立墨水屏专版（**无需 `fk115.aar`、Node 或 Go**）：运行 `gradle -p android --no-daemon :app:lintEinkRelease :app:assembleEinkRelease :app:testEinkDebugUnitTest`，并使用 `bash scripts/verify-android-eink-apk.sh android/app/build/outputs/apk/eink/release/app-eink-release-unsigned.apk` 执行 `.so` 白名单、16KB/4KB 对齐与零 `sdiv`/`udiv`/`vfma`、DEX 零 `WebView`/`mobile` 引用及 `minSdk 23` 四重门禁。
+  - 标准版（需 `android/app/libs/fk115.aar`）：先构建 `/reader` 静态包并用 `gomobile bind` 生成 AAR，随后运行 `gradle -p android --no-daemon :app:testStandardDebugUnitTest`（或并行跑双风味 `:app:testStandardDebugUnitTest :app:testEinkDebugUnitTest :app:lintEinkRelease`）。Roborazzi 截图按变体输出至 `android/app/build/outputs/roborazzi/{standard-debug,eink-debug}`。
+  - 若需标准版模拟器双架构调试，可将同时含 `arm64-v8a` + `x86_64` 的 Go AAR 置于 `android/app/libs/fk115-debug.aar`（`standardRelease` 仍仅保留 `arm64-v8a`）。
+- **`release` 与并行签名**：CI 并行构建 `build-standard`（`mangaalpha-arm64.apk`，`arm64-v8a`，16 KB 页对齐）与 `build-eink`（`mangaalpha-eink.apk`，`arm64-v8a` + `armeabi-v7a`，免 Node/Go/`gomobile`），由受保护的 `sign-android`（`android-signing` 环境）使用同一证书连续签出并统一上传至 `mangaalpha-android-signed`，正式发布由 `release.yml` 统一生成含双 APK 的 `SHA256SUMS`。推送 `feat/v*` 分支触发签名预览，正式版由 `v*` 标签触发。

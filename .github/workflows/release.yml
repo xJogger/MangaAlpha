@@ -180,7 +180,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd dist
-          sha256sum mangaalpha_* mangaalpha-arm64.apk > SHA256SUMS
+          sha256sum mangaalpha_* mangaalpha-arm64.apk mangaalpha-eink.apk > SHA256SUMS
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

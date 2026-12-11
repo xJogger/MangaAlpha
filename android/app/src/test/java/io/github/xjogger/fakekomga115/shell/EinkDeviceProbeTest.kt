@@ -111,6 +111,81 @@ class EinkDeviceProbeTest {
     }
 
     @Test
+    fun veradroidTolinoOecAndEpdHintExpansionsPreservePrivacyDoubleFilterAndSizeCap() {
+        // 1. New vendor classes registered
+        assertTrue(EinkDeviceProbe.VENDOR_CLASSES.contains("android.eink.EpdHint"))
+        assertTrue(EinkDeviceProbe.VENDOR_CLASSES.contains("android.eink.EinkConfig"))
+        assertTrue(EinkDeviceProbe.VENDOR_CLASSES.contains("android.eink.OecConfig"))
+
+        // 2. Whitelist accepts new keywords while blacklist still blocks sensitive variants
+        val newAllowed = listOf(
+            "persist.sys.epdhint.mode",
+            "ro.oec.waveform_mode",
+            "persist.tolino.frontlight",
+            "ro.veradroid.epd.version",
+        )
+        for (key in newAllowed) {
+            assertTrue("Expanded whitelist key must be allowed: $key", EinkDeviceProbe.isAllowedKey(key))
+        }
+        val sensitiveNewVariants = listOf(
+            "persist.epdhint.serialno",
+            "oec_android_id",
+            "tolino_device_name",
+            "veradroid_wifi_mac",
+            "veradroid_auth_token",
+            "tolino_account_email",
+        )
+        for (key in sensitiveNewVariants) {
+            assertFalse("Sensitive key with expanded prefix must stay blocked: $key", EinkDeviceProbe.isAllowedKey(key))
+        }
+
+        // 3. Vendor package regex matches new vendor families
+        assertTrue(EinkDeviceProbe.matchesVendorPackage("de.tolino.reader"))
+        assertTrue(EinkDeviceProbe.matchesVendorPackage("org.veradroid.settings"))
+        assertTrue(EinkDeviceProbe.matchesVendorPackage("com.vendor.oec.service"))
+        assertTrue(EinkDeviceProbe.matchesVendorPackage("android.eink.epdhint"))
+
+        // 4. Streaming binary symbol scanner captures new keywords and enforces 56 KiB cap
+        val bin = tempFolder.newFile("libveradroid.so")
+        FileOutputStream(bin).use { fos ->
+            fos.write("android.eink.EpdHint".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+            fos.write("oec_waveform_refresh".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+            fos.write("tolino_epd_controller".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+            fos.write("veradroid_full_hint_0x12".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+            fos.write("token=secret_should_drop_epdhint".toByteArray(StandardCharsets.US_ASCII))
+            fos.write(0)
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val outcome = EinkDeviceProbe.scanFileStreaming(bin, deadline)
+        assertTrue(outcome is EinkDeviceProbe.ScanOutcome.Scanned)
+        val matches = (outcome as EinkDeviceProbe.ScanOutcome.Scanned).matches
+        assertTrue(matches.contains("android.eink.EpdHint"))
+        assertTrue(matches.contains("oec_waveform_refresh"))
+        assertTrue(matches.contains("tolino_epd_controller"))
+        assertTrue(matches.contains("veradroid_full_hint_0x12"))
+        assertFalse(matches.any { it.contains("secret_should_drop") })
+
+        val env = FakeProbeEnvironment(
+            props = mutableMapOf(
+                "ro.veradroid.epd.version" to "1.0",
+                "tolino_device_name" to "MySecretTolino",
+                "oec_auth_token" to "tok_secret_999",
+            ),
+            binaries = listOf(bin),
+        )
+        val report = EinkDeviceProbe.buildReport(app, env)
+        assertTrue(report.contains("ro.veradroid.epd.version=1.0"))
+        assertTrue(report.contains("veradroid_full_hint_0x12"))
+        assertFalse(report.contains("MySecretTolino"))
+        assertFalse(report.contains("tok_secret_999"))
+        assertTrue(report.toByteArray(StandardCharsets.UTF_8).size <= EinkDeviceProbe.MAX_REPORT_BYTES)
+    }
+
+    @Test
     fun parseFilteredPropsDropsSensitiveKeysImmediately() {
         val raw = """
             [device_name]: [My Private Tablet]

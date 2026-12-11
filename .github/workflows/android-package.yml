@@ -23,7 +23,8 @@ permissions:
   contents: read
 
 jobs:
-  build-arm64:
+  build-standard:
+    name: Build Standard APK (arm64)
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -78,15 +79,15 @@ jobs:
           gomobile bind -target=android/arm64 -androidapi 26 \
             -ldflags "-X github.com/xJogger/fake-komga-115/internal/buildinfo.Version=${ver_tag}" \
             -o android/app/libs/fk115.aar ./mobile
-      - name: Assemble unsigned APK and verify alignment
+      - name: Assemble unsigned standard APK and verify alignment
         shell: bash
         env:
           MANGAALPHA_VERSION_CODE: ${{ inputs.version-code }}
           MANGAALPHA_VERSION_NAME: ${{ inputs.version-name }}
         run: |
           set -euo pipefail
-          gradle -p android --no-daemon --stacktrace :app:assembleRelease
-          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          gradle -p android --no-daemon --stacktrace :app:assembleStandardRelease
+          apk=android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk
           libraries=$(unzip -Z1 "${apk}" 'lib/*/*.so')
           objdump="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
           saw_go=false
@@ -116,14 +117,57 @@ jobs:
           "${tools}/zipalign" -c -P 16 4 "${RUNNER_TEMP}/mangaalpha-arm64-unsigned.apk"
       - uses: actions/upload-artifact@v7
         with:
-          name: mangaalpha-android-unsigned
+          name: mangaalpha-standard-unsigned
           path: ${{ runner.temp }}/mangaalpha-arm64-unsigned.apk
           if-no-files-found: error
           retention-days: 3
 
-  sign-arm64:
-    name: Sign Android APK
-    needs: build-arm64
+  build-eink:
+    name: Build E-Ink APK (arm64 + armeabi-v7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: ""
+          log-accepted-android-sdk-licenses: "false"
+      - name: Prepare SDK and NDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
+      - name: Lint, assemble, and verify unsigned e-ink APK
+        shell: bash
+        env:
+          MANGAALPHA_VERSION_CODE: ${{ inputs.version-code }}
+          MANGAALPHA_VERSION_NAME: ${{ inputs.version-name }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          gradle -p android --no-daemon --stacktrace :app:lintEinkRelease :app:assembleEinkRelease
+          apk=android/app/build/outputs/apk/eink/release/app-eink-release-unsigned.apk
+          bash scripts/verify-android-eink-apk.sh "${apk}"
+          tools="${ANDROID_HOME}/build-tools/35.0.0"
+          "${tools}/zipalign" -P 16 -f 4 "${apk}" "${RUNNER_TEMP}/mangaalpha-eink-unsigned.apk"
+          "${tools}/zipalign" -c -P 16 4 "${RUNNER_TEMP}/mangaalpha-eink-unsigned.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mangaalpha-eink-unsigned
+          path: ${{ runner.temp }}/mangaalpha-eink-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  sign-android:
+    name: Sign Android APKs
+    needs: [build-standard, build-eink]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Build and dependencies never need signing secrets. Only this isolated
@@ -140,9 +184,13 @@ jobs:
           log-accepted-android-sdk-licenses: "false"
       - uses: actions/download-artifact@v8
         with:
-          name: mangaalpha-android-unsigned
+          name: mangaalpha-standard-unsigned
           path: unsigned
-      - name: Sign and verify certificate and alignment
+      - uses: actions/download-artifact@v8
+        with:
+          name: mangaalpha-eink-unsigned
+          path: unsigned
+      - name: Sign and verify certificates, alignment, and badging
         shell: bash
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_B64 }}
@@ -163,18 +211,34 @@ jobs:
           "${tools}/apksigner" sign --ks "${ks}" --ks-type PKCS12 --ks-key-alias mangaalpha \
             --ks-pass env:SIGNING_STOREPASS --v4-signing-enabled false \
             --out signed/mangaalpha-arm64.apk unsigned/mangaalpha-arm64-unsigned.apk
+          "${tools}/apksigner" sign --ks "${ks}" --ks-type PKCS12 --ks-key-alias mangaalpha \
+            --ks-pass env:SIGNING_STOREPASS --v4-signing-enabled false \
+            --out signed/mangaalpha-eink.apk unsigned/mangaalpha-eink-unsigned.apk
           unset SIGNING_STOREPASS
-          report=$("${tools}/apksigner" verify --verbose --print-certs signed/mangaalpha-arm64.apk)
-          cert=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' <<< "${report}")
-          if [[ "${cert,,}" != "${EXPECTED_CERT_SHA256}" ]]; then
-            echo "::error::APK signing certificate does not match the configured fingerprint"
-            exit 1
-          fi
-          "${tools}/zipalign" -c -P 16 4 signed/mangaalpha-arm64.apk
-          "${tools}/aapt" dump badging signed/mangaalpha-arm64.apk |
-            grep -F "package: name='io.github.xjogger.mangaalpha'"
+
+          verify_signed() {
+            local apk_file="$1"
+            local expected_pkg="$2"
+            local expected_sdk="$3"
+            local report cert badging
+            report=$("${tools}/apksigner" verify --verbose --print-certs "${apk_file}")
+            cert=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' <<< "${report}")
+            if [[ "${cert,,}" != "${EXPECTED_CERT_SHA256}" ]]; then
+              echo "::error::APK signing certificate does not match the configured fingerprint for ${apk_file}"
+              exit 1
+            fi
+            "${tools}/zipalign" -c -P 16 4 "${apk_file}"
+            badging=$("${tools}/aapt" dump badging "${apk_file}")
+            grep -Fq "package: name='${expected_pkg}'" <<< "${badging}"
+            grep -Fq "sdkVersion:'${expected_sdk}'" <<< "${badging}"
+          }
+
+          verify_signed signed/mangaalpha-arm64.apk io.github.xjogger.mangaalpha 26
+          verify_signed signed/mangaalpha-eink.apk io.github.xjogger.mangaalpha.eink 23
       - uses: actions/upload-artifact@v7
         with:
           name: mangaalpha-android-signed
-          path: signed/mangaalpha-arm64.apk
+          path: |
+            signed/mangaalpha-arm64.apk
+            signed/mangaalpha-eink.apk
           if-no-files-found: error

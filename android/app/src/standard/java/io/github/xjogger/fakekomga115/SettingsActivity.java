@@ -194,7 +194,7 @@ public final class SettingsActivity extends Activity {
         modeCard.addView(remoteInput);
 
         addModeOption(modeCard, "电纸书模式（连接远程服务器）",
-                "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。",
+                "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。\n提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。",
                 mutedColor, () -> connectRemote(true));
         addModeOption(modeCard, "阅读器模式（连接远程服务器）",
                 "标准书架与原生 Mihon 阅读器，无需启动本机服务。",
