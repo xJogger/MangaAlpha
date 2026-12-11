@@ -387,6 +387,12 @@ class AdbClient:
         }
 
     def prepare_screen(self, screen_w: int, screen_h: int) -> None:
+        # Ensure AOSP/Redroid WebView exposes HTML nodes to uiautomator dump
+        # and disable system animations so uiautomator reaches idle state cleanly.
+        self.shell("settings", "put", "secure", "accessibility_enabled", "1", check=False)
+        self.shell("settings", "put", "global", "window_animation_scale", "0", check=False)
+        self.shell("settings", "put", "global", "transition_animation_scale", "0", check=False)
+        self.shell("settings", "put", "global", "animator_duration_scale", "0", check=False)
         self.shell("input", "keyevent", "KEYCODE_WAKEUP", check=False)
         self.shell("wm", "dismiss-keyguard", check=False)
         win_dump = (self.shell("dumpsys", "window", check=False).stdout or "")
@@ -1536,6 +1542,28 @@ def run_self_tests() -> int:
             client.shell = fake_err
             with self.assertRaises(RuntimeError):
                 client.start_activity("pkg/.Missing")
+
+        def test_prepare_screen_enables_accessibility_and_disables_animations(self) -> None:
+            client = AdbClient("127.0.0.1:5555")
+            calls = []
+
+            def fake_shell(*args, **kwargs):
+                calls.append((args, kwargs.get("check", True)))
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            client.shell = fake_shell
+            client.prepare_screen(1080, 1920)
+            self.assertEqual(
+                calls[:4],
+                [
+                    (("settings", "put", "secure", "accessibility_enabled", "1"), False),
+                    (("settings", "put", "global", "window_animation_scale", "0"), False),
+                    (("settings", "put", "global", "transition_animation_scale", "0"), False),
+                    (("settings", "put", "global", "animator_duration_scale", "0"), False),
+                ],
+            )
+            self.assertEqual(calls[4], (("input", "keyevent", "KEYCODE_WAKEUP"), False))
+            self.assertEqual(calls[5], (("wm", "dismiss-keyguard"), False))
 
         def test_analyze_logcat_clean_and_fatal_signal_detection(self) -> None:
             pkg = "io.github.xjogger.mangaalpha.eink"
