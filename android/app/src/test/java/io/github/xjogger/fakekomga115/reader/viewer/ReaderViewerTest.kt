@@ -550,8 +550,7 @@ class ReaderViewerTest {
             val frame = Bitmap.createBitmap(image.width.coerceAtLeast(1), image.height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
             try {
                 setReadyImage(image, bitmap)
-                shadowOf(Looper.getMainLooper()).idle()
-                assertTrue(startedLatch.await(5, TimeUnit.SECONDS))
+                eventually { startedLatch.count == 0L }
                 assertEquals(View.VISIBLE, loading.visibility)
                 assertNotNull(field(tile, "deferredLoaded"))
 

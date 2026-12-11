@@ -673,7 +673,10 @@ class MangaColorFilterTest {
                 eventually {
                     layout(viewer.view)
                     val loadedSizes = field(viewer, "sizes") as Map<*, *>
-                    loadedSizes.isNotEmpty() && viewer.visibleBubblePages().any { it.half == expectedHalf }
+                    loadedSizes.isNotEmpty() && viewer.visibleBubblePages().any {
+                        it.half == expectedHalf &&
+                            (expectedSourceRegion == null || it.sourceRegion != null)
+                    }
                 }
                 layout(viewer.view)
 
