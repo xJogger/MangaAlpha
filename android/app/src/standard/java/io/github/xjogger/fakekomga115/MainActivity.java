@@ -132,7 +132,7 @@ public final class MainActivity extends Activity {
     private final ReaderService.Observer observer = this::update;
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-            if (!isLocal() || !bound) return;
+            if (!isLocal() || !bound || !(binder instanceof ReaderService.LocalBinder)) return;
             service = (ReaderService.LocalBinder) binder;
             service.watch(observer);
         }
@@ -461,6 +461,11 @@ public final class MainActivity extends Activity {
     }
 
     private void showBootstrap() {
+        boolean dark = isSystemNightMode();
+        int primaryColor = dark ? 0xFFEEF1F7 : 0xFF141923;
+        int mutedColor = dark ? 0xFF9AA4B8 : 0xFF4E5A6E;
+        int borderColor = dark ? 0xFF343D4F : 0xFFD0D7E2;
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         LinearLayout content = new LinearLayout(this);
@@ -468,44 +473,75 @@ public final class MainActivity extends Activity {
         content.setGravity(Gravity.CENTER_VERTICAL);
         content.setPadding(dp(24), dp(24), dp(24), dp(24));
         scroll.addView(content);
-        content.addView(text("MangaAlpha", 28, true));
-        content.addView(text("选择书库的运行方式", 16, false));
 
-        addRemoteSetupCard(content, true);
-        addRemoteSetupCard(content, false);
+        TextView brand = text("MangaAlpha", 28, true);
+        brand.setTextColor(primaryColor);
+        content.addView(brand);
 
-        LinearLayout local = setupCard(content);
-        local.addView(text("服务器 + 阅读器模式（本机内嵌服务）", 18, true));
-        local.addView(text("管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。", 14, false));
+        TextView subtitle = text("连接远程服务器开始阅读", 15, false);
+        subtitle.setTextColor(mutedColor);
+        subtitle.setPadding(0, dp(4), 0, 0);
+        content.addView(subtitle);
+
+        addRemoteSetupCard(content, primaryColor, mutedColor);
+
+        LinearLayout secondary = new LinearLayout(this);
+        secondary.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams secondaryLp = new LinearLayout.LayoutParams(-1, -2);
+        secondaryLp.topMargin = dp(20);
+        content.addView(secondary, secondaryLp);
+
         if (AppBootstrapPrefs.hasExistingLibrary(this)) {
-            local.addView(text("检测到已有本机书库，进入后可继续使用。", 14, false));
+            TextView existingHint = text("检测到已有本机书库，可前往「手机端设置」继续启用本机服务端模式。", 13, false);
+            existingHint.setTextColor(mutedColor);
+            existingHint.setPadding(dp(4), 0, dp(4), dp(10));
+            secondary.addView(existingHint);
         }
-        local.addView(actionButton("启动本机书库", bootstrap::useLocal));
+
+        Button otherModesButton = actionButton("其他运行模式（本机服务端 / 电纸书）· 打开手机端设置", this::openSettings);
+        otherModesButton.setSingleLine(false);
+        otherModesButton.setTextSize(13.5f);
+        otherModesButton.setTextColor(mutedColor);
+        otherModesButton.setPadding(dp(14), dp(10), dp(14), dp(10));
+        otherModesButton.setStateListAnimator(null);
+        GradientDrawable secondaryBg = new GradientDrawable();
+        secondaryBg.setColor(Color.TRANSPARENT);
+        secondaryBg.setCornerRadius(dp(12));
+        secondaryBg.setStroke(Math.max(1, dp(1)), borderColor);
+        otherModesButton.setBackground(secondaryBg);
+        secondary.addView(otherModesButton, new LinearLayout.LayoutParams(-1, -2));
+
         show(scroll);
     }
 
-    private void addRemoteSetupCard(LinearLayout content, boolean eink) {
+    private void addRemoteSetupCard(LinearLayout content, int primaryColor, int mutedColor) {
         LinearLayout card = setupCard(content);
-        card.addView(text(eink ? "电纸书模式（连接远程服务器）" : "阅读器模式（连接远程服务器）", 18, true));
-        card.addView(text(eink ? "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。"
-                : "常规书架与原生 Mihon 阅读器，无需启动本机服务。", 14, false));
-        if (eink) {
-            card.addView(text("提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。", 12, false));
-        }
+        TextView cardTitle = text("连接远程服务器（网页壳模式）", 18, true);
+        cardTitle.setTextColor(primaryColor);
+        card.addView(cardTitle);
+
+        TextView cardDesc = text("输入 MangaAlpha 服务器地址即可使用完整书架与原生 Mihon 阅读器。", 14, false);
+        cardDesc.setTextColor(mutedColor);
+        cardDesc.setPadding(0, dp(6), 0, dp(8));
+        card.addView(cardDesc);
+
         EditText address = new EditText(this);
         address.setSingleLine(true);
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setHint("https://manga.example.com");
         address.setText(configuredRemote);
         card.addView(address);
-        card.addView(actionButton("连接服务器", () -> {
+
+        Button connectButton = actionButton("连接服务器", () -> {
             try {
-                if (eink) bootstrap.useEinkRemote(address.getText().toString());
-                else bootstrap.useRemote(address.getText().toString());
+                bootstrap.useRemote(address.getText().toString());
             } catch (IllegalArgumentException e) {
                 address.setError(e.getMessage());
             }
-        }));
+        });
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1, -2);
+        btnLp.topMargin = dp(8);
+        card.addView(connectButton, btnLp);
     }
 
     private LinearLayout setupCard(LinearLayout parent) {

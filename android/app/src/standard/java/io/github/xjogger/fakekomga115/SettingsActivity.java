@@ -138,7 +138,7 @@ public final class SettingsActivity extends Activity {
     };
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
-            if (!isLocal() || !bound) return;
+            if (!isLocal() || !bound || !(binder instanceof ReaderService.LocalBinder)) return;
             service = (ReaderService.LocalBinder) binder;
             service.watch(observer);
         }
@@ -193,17 +193,34 @@ public final class SettingsActivity extends Activity {
         remoteInput.setHint("https://manga.example.com");
         modeCard.addView(remoteInput);
 
-        addModeOption(modeCard, "电纸书模式（连接远程服务器）",
-                "黑白分页书架，原生阅读支持全刷、实体键和条漫按屏步进。\n提示：墨水屏设备可安装独立共存的「MangaAlpha 墨水屏（mangaalpha-eink.apk）」零 WebView 轻量专版。",
-                mutedColor, () -> connectRemote(true));
-        addModeOption(modeCard, "阅读器模式（连接远程服务器）",
-                "标准书架与原生 Mihon 阅读器，无需启动本机服务。",
+        addModeOption(modeCard, "网页壳模式（连接远程服务器 · 默认）",
+                "常规网页书架与原生 Mihon 阅读器，无需启动本机服务。",
                 mutedColor, () -> connectRemote(false));
-        addModeOption(modeCard, "服务器 + 阅读器模式（本机内嵌服务）",
+
+        View modeDivider = new View(this);
+        modeDivider.setBackgroundColor(dark ? 0xFF2B3242 : 0xFFE2E7F0);
+        LinearLayout.LayoutParams modeDividerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        modeDividerLp.topMargin = dp(8);
+        modeDividerLp.bottomMargin = dp(10);
+        modeCard.addView(modeDivider, modeDividerLp);
+
+        TextView advancedModeHeading = new TextView(this);
+        advancedModeHeading.setText("进阶 / 兼容模式");
+        advancedModeHeading.setTextSize(13.5f);
+        advancedModeHeading.setTypeface(null, Typeface.BOLD);
+        advancedModeHeading.setTextColor(mutedColor);
+        advancedModeHeading.setPadding(0, 0, 0, dp(6));
+        modeCard.addView(advancedModeHeading);
+
+        addModeOption(modeCard, "本机内嵌服务端模式（服务器 + 阅读器）",
                 "管理本机目录（SAF）、115 和 WebDAV 书库，可向局域网共享。", mutedColor, () -> {
                     bootstrap.useLocal();
                     openViewer();
                 });
+        addModeOption(modeCard, "电纸书模式（连接远程服务器 · 兼容备用）",
+                "黑白分页书架与原生墨水屏阅读，支持全刷、实体键和条漫按屏步进。\n提示：墨水屏设备推荐优先安装独立共存的零 WebView 专版「MangaAlpha 墨水屏（mangaalpha-eink.apk）」。",
+                mutedColor, () -> connectRemote(true));
         container.addView(modeCard);
 
         LinearLayout preferenceCard = makeCard(cardColor);
@@ -486,6 +503,7 @@ public final class SettingsActivity extends Activity {
     private void addModeOption(LinearLayout card, String title, String description, int color, Runnable action) {
         Button button = makeRowButton(title);
         button.setSingleLine(false);
+        button.setEllipsize(null);
         button.setOnClickListener(v -> action.run());
         card.addView(button, new LinearLayout.LayoutParams(-1, -2));
         TextView summary = new TextView(this);
@@ -525,9 +543,10 @@ public final class SettingsActivity extends Activity {
         mode = next;
         einkMode = nextEink;
         remoteAddress = address;
-        modeStatus.setText(isLocal() ? "当前在手机本机运行"
+        modeStatus.setText(isLocal() ? "当前使用本机内嵌服务端模式"
                 : einkMode ? "当前使用电纸书模式"
-                : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前使用阅读器模式" : "请选择运行模式");
+                : mode == AppBootstrapPrefs.Mode.REMOTE ? "当前使用网页壳模式（远程服务器）"
+                : "尚未配置服务器地址");
         remoteInput.setText(address);
         serviceCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);
         lanCard.setVisibility(isLocal() ? View.VISIBLE : View.GONE);

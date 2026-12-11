@@ -1,0 +1,827 @@
+package io.github.xjogger.fakekomga115.eink
+
+import android.Manifest
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.util.LruCache
+import android.view.KeyEvent
+import android.view.View
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import io.github.xjogger.fakekomga115.EinkBookshelfActivity
+import io.github.xjogger.fakekomga115.reader.data.PersistedProgressEntry
+import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
+import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
+import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
+import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
+import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import io.github.xjogger.fakekomga115.shell.TofuCertStore
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
+class EinkBookshelfLifecycleTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+    private lateinit var server: LocalTestHttpServer
+    private lateinit var origin: ServerOrigin
+
+    private val forceUnauthorized = AtomicBoolean(false)
+    private val shelfTotalPages = AtomicInteger(5)
+    private val coverRequestCount = AtomicInteger(0)
+    private val recordedRequests = CopyOnWriteArrayList<String>()
+    private val progressPatchCookies = CopyOnWriteArrayList<String>()
+    private val epubPayload = "PK\u0003\u0004mock-eink-reflow-epub-content-v430".toByteArray(StandardCharsets.UTF_8)
+    private lateinit var sampleCoverPng: ByteArray
+    private val cleanupFiles = ArrayList<File>()
+
+    @Before
+    fun setUp() {
+        PlatformCookieStore.resetMemoryForTest()
+        PlatformCookieStore.init(app)
+        PlatformCookieStore.clearAll()
+        TofuCertStore.resetMemoryForTest()
+        TofuCertStore.init(app)
+        TofuCertStore.clearAll()
+        app.getSharedPreferences("bootstrap", Context.MODE_PRIVATE).edit().clear().commit()
+        app.getSharedPreferences(EinkShelfPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        app.getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE).edit().clear().commit()
+        File(app.cacheDir, EinkCoverLoader.COVER_CACHE_DIR_NAME).deleteRecursively()
+        File(app.cacheDir, "shared_books").deleteRecursively()
+
+        forceUnauthorized.set(false)
+        shelfTotalPages.set(5)
+        coverRequestCount.set(0)
+        recordedRequests.clear()
+        progressPatchCookies.clear()
+        sampleCoverPng = createSamplePng(120, 170)
+
+        server = LocalTestHttpServer { req ->
+            recordedRequests.add("${req.method} ${req.target}")
+            when {
+                req.path == "/admin/api/auth/status" -> json(
+                    200,
+                    """{"claimed":true,"authenticated":true,"userId":"u-1","username":"reader","isAdmin":false,"version":"4.3.0"}""",
+                )
+                req.path == "/admin/api/auth/login" && req.method == "POST" -> json(
+                    200,
+                    """{"userId":"u-1","username":"reader","isAdmin":false}""",
+                ).addHeader("Set-Cookie", "fk115_session=relogin-tok-2; Path=/; HttpOnly")
+                req.path == "/admin/api/auth/logout" && req.method == "POST" ->
+                    LocalTestHttpServer.Response(204, "No Content")
+                        .addHeader("Set-Cookie", "fk115_session=; Path=/; Max-Age=0")
+                req.path == "/admin/api/me/devices/register" && req.method == "POST" ->
+                    LocalTestHttpServer.Response(204, "No Content")
+                req.path == "/api/v1/users/me" -> json(
+                    200,
+                    """{"id":"u-1","roles":["USER"]}""",
+                )
+                req.path.endsWith("/read-progress") && req.method == "PATCH" -> {
+                    if (forceUnauthorized.get()) {
+                        json(401, """{"code":"UNAUTHORIZED","message":"session expired"}""")
+                    } else {
+                        progressPatchCookies.add(req.header("Cookie").orEmpty())
+                        LocalTestHttpServer.Response(204, "No Content")
+                    }
+                }
+                forceUnauthorized.get() && (req.path.startsWith("/api/v1/") || req.path.startsWith("/admin/api/bookshelf/")) ->
+                    json(401, """{"code":"UNAUTHORIZED","message":"session expired"}""")
+                req.path == "/api/v1/libraries" -> json(
+                    200,
+                    """[{"id":"lib-1","name":"本地漫画","providerType":"local"}]""",
+                )
+                req.path == "/admin/api/bookshelf/series" -> {
+                    val pages = shelfTotalPages.get()
+                    val pageNum = extractQueryInt(req.target, "page", 0)
+                    json(
+                        200,
+                        """
+                        {
+                          "content": [
+                            {
+                              "id": "s-cover-1",
+                              "libraryId": "lib-1",
+                              "name": "钢之炼金术师",
+                              "booksCount": 27,
+                              "booksReadCount": 2,
+                              "metadata": {"title": "钢之炼金术师", "summary": "测试简介"}
+                            }
+                          ],
+                          "totalElements": ${pages * 6},
+                          "totalPages": $pages,
+                          "number": $pageNum,
+                          "size": 6
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                req.path == "/api/v1/series/s-42" -> json(
+                    200,
+                    """{"id":"s-42","libraryId":"lib-1","name":"迷宫饭","booksCount":14,"booksReadCount":3,"metadata":{"title":"迷宫饭","summary":"迷宫冒险"}}""",
+                )
+                req.path == "/admin/api/bookshelf/versions/s-42" -> json(
+                    200,
+                    """{"versions":[{"id":"s-42","name":"单行本","library":"本地漫画","provider":"local","booksCount":14}],"lastRead":null}""",
+                )
+                req.path == "/api/v1/series/s-42/books" -> {
+                    val pageNum = extractQueryInt(req.target, "page", 0)
+                    json(
+                        200,
+                        """
+                        {
+                          "content": [
+                            {
+                              "id": "b-42-$pageNum",
+                              "seriesId": "s-42",
+                              "name": "Vol.0${pageNum + 1}.cbz",
+                              "metadata": {"title": "第 ${pageNum + 1} 卷", "number": "${pageNum + 1}"},
+                              "media": {"pagesCount": 180, "mediaProfile": "DIVINA"}
+                            }
+                          ],
+                          "totalElements": 12,
+                          "totalPages": 3,
+                          "number": $pageNum,
+                          "size": 6
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                req.path == "/api/v1/series/s-cover-1/thumbnail" -> {
+                    coverRequestCount.incrementAndGet()
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "image/png")
+                        .setHeader("Cache-Control", "private, max-age=86400")
+                        .body(sampleCoverPng)
+                }
+                req.path == "/api/v1/books/b-epub-1/file" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", EinkEpubExporter.EPUB_MIME_TYPE)
+                    .setHeader("Content-Disposition", "attachment; filename=\"TextNovel.epub\"")
+                    .body(epubPayload)
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+        origin = ServerOrigin.parse(server.url())
+        AppBootstrapPrefs(app).useEinkRemote(origin.url)
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=initial-tok-1; Path=/")
+    }
+
+    @After
+    fun tearDown() {
+        server.close()
+        PlatformCookieStore.clearAll()
+        TofuCertStore.clearAll()
+        for (f in cleanupFiles) {
+            f.deleteRecursively()
+        }
+        cleanupFiles.clear()
+        File(app.cacheDir, EinkCoverLoader.COVER_CACHE_DIR_NAME).deleteRecursively()
+        File(app.cacheDir, "shared_books").deleteRecursively()
+        // Drain MainLooper & Compose GlobalSnapshotManager trampolines before Robolectric clears
+        // the looper queue, preventing AndroidUiDispatcher.scheduledTrampolineDispatch wedging.
+        Snapshot.sendApplyNotifications()
+        shadowOf(Looper.getMainLooper()).idle()
+        compose.waitForIdle()
+        Snapshot.sendApplyNotifications()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Cold-Start Direct Entry + 401 Preserves Offline Queue & Restores Route
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun coldStartDirectEntryAnd401PreservesOfflineQueueAndRestoresRouteAfterRelogin() {
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+
+            // Cold start with saved origin + valid cookie goes straight to Shelf
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    seriesItemsOf(activity).isNotEmpty()
+            }
+            assertEquals("u-1", shelfPrefsOf(activity).pinnedUserId)
+
+            // Navigate to a specific deep route & page (SeriesDetail s-42, page 1)
+            val targetRoute = EinkRoute.SeriesDetail(seriesId = "s-42", page = 1)
+            invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), targetRoute)
+            waitUntil {
+                !pageLoadingOf(activity) &&
+                    routeStackOf(activity).lastOrNull() == targetRoute &&
+                    detailBooksOf(activity).isNotEmpty()
+            }
+
+            // Enqueue pending offline progress for (origin, u-1)
+            val queueStore = SharedPreferencesProgressQueueStore.forContext(app)
+            val originKey = progressOriginKey(origin, false)
+            val (writerId, seq) = queueStore.allocateOrder(originKey, "u-1")
+            queueStore.upsert(
+                originKey,
+                "u-1",
+                PersistedProgressEntry(
+                    bookId = "b-offline",
+                    seriesId = "s-42",
+                    page = 19,
+                    total = 40,
+                    completed = false,
+                    writerId = writerId,
+                    sequence = seq,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            assertTrue(ReaderProgressReplayer.hasPending(app, origin, false, "u-1"))
+
+            // Server session expires -> 401 on bookshelf reload
+            forceUnauthorized.set(true)
+            invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+
+            waitUntil { stageOf(activity) is EinkAppStage.Login }
+            val loginStage = stageOf(activity) as EinkAppStage.Login
+            assertEquals(origin.url, loginStage.originUrl)
+            assertTrue(
+                "401 login banner must explain session expiry",
+                loginStage.reason.orEmpty().contains("登录会话已失效"),
+            )
+
+            // Critical invariants on 401: offline queue MUST NOT be wiped & route MUST be remembered!
+            assertTrue(
+                "Offline progress queue must remain intact across 401",
+                ReaderProgressReplayer.hasPending(app, origin, false, "u-1"),
+            )
+            assertEquals(
+                "Current route must remain remembered across 401",
+                targetRoute,
+                routeStackOf(activity).lastOrNull(),
+            )
+
+            // Re-login with valid credentials restores server session, replays offline queue, and restores exact route!
+            val reqCountBeforeRelogin = recordedRequests.size
+            forceUnauthorized.set(false)
+            invokePrivate(
+                activity,
+                "handleLoginRequest",
+                arrayOf(String::class.java, String::class.java),
+                "reader",
+                "secret-pass",
+            )
+
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    !ReaderProgressReplayer.hasPending(app, origin, false, "u-1")
+            }
+
+            assertEquals("Exact route must be restored after re-login", targetRoute, routeStackOf(activity).lastOrNull())
+            val postReloginReqs = recordedRequests.subList(reqCountBeforeRelogin, recordedRequests.size)
+            assertTrue(
+                "Expected remembered route /api/v1/series/s-42/books?page=1 to reload after re-login, got $postReloginReqs",
+                postReloginReqs.any { it.startsWith("GET /api/v1/series/s-42/books") && it.contains("page=1") },
+            )
+            assertTrue(
+                "Expected offline progress PATCH to replay with refreshed session cookie, got $progressPatchCookies",
+                progressPatchCookies.any { it.contains("fk115_session=relogin-tok-2") },
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Explicit Logout & Switch Server Flush Queue + Scoped Cookie/Identity Clear
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun explicitLogoutAndSwitchServerFlushQueueAndClearOnlyCurrentOriginCredentials() {
+        val otherOrigin = ServerOrigin.parse("https://other-nas.example.com:25600")
+        PlatformCookieStore.setCookie(otherOrigin.url, "fk115_session=other-origin-tok; Path=/")
+        EinkShelfPrefs.savePinnedIdentity(app, otherOrigin.url, "u-other", "bob")
+
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    seriesItemsOf(activity).isNotEmpty()
+            }
+
+            // Enqueue pending offline progress that must flush BEFORE logout clears the session
+            val queueStore = SharedPreferencesProgressQueueStore.forContext(app)
+            val originKey = progressOriginKey(origin, false)
+            val (writerId, seq) = queueStore.allocateOrder(originKey, "u-1")
+            queueStore.upsert(
+                originKey,
+                "u-1",
+                PersistedProgressEntry(
+                    bookId = "b-flush-logout",
+                    seriesId = "s-cover-1",
+                    page = 8,
+                    total = 20,
+                    completed = false,
+                    writerId = writerId,
+                    sequence = seq,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            assertTrue(ReaderProgressReplayer.hasPending(app, origin, false, "u-1"))
+
+            val reqStart = recordedRequests.size
+            invokePrivate(activity, "handleLogout")
+            waitUntil { stageOf(activity) is EinkAppStage.Login }
+
+            val logoutSequence = recordedRequests.subList(reqStart, recordedRequests.size)
+            val flushIdx = logoutSequence.indexOfFirst { it.startsWith("PATCH /api/v1/books/b-flush-logout/read-progress") }
+            val logoutIdx = logoutSequence.indexOfFirst { it.startsWith("POST /admin/api/auth/logout") }
+            assertTrue("Expected offline progress flush before logout; seq=$logoutSequence", flushIdx >= 0)
+            assertTrue("Expected /admin/api/auth/logout call; seq=$logoutSequence", logoutIdx > flushIdx)
+            assertFalse("Offline queue must be drained on explicit logout", ReaderProgressReplayer.hasPending(app, origin, false, "u-1"))
+
+            // Current origin cookies & pinned identity cleared; other origin completely untouched!
+            assertNull(PlatformCookieStore.getCookieHeader(origin.url + "/api/v1/libraries"))
+            assertEquals(
+                "fk115_session=other-origin-tok",
+                PlatformCookieStore.getCookieHeader(otherOrigin.url + "/api/v1/libraries"),
+            )
+            assertEquals("", EinkShelfPrefs.load(app, origin.url).pinnedUserId)
+            assertEquals("", EinkShelfPrefs.load(app, origin.url).pinnedUsername)
+            assertEquals("u-other", EinkShelfPrefs.load(app, otherOrigin.url).pinnedUserId)
+            assertEquals("bob", EinkShelfPrefs.load(app, otherOrigin.url).pinnedUsername)
+            assertEquals(listOf(EinkRoute.Home()), routeStackOf(activity))
+
+            // Re-login and verify handleSwitchServer also clears only current origin while preserving other origin
+            invokePrivate(
+                activity,
+                "handleLoginRequest",
+                arrayOf(String::class.java, String::class.java),
+                "reader",
+                "secret-pass",
+            )
+            waitUntil { stageOf(activity) == EinkAppStage.Shelf && !pageLoadingOf(activity) }
+            assertNotNull(PlatformCookieStore.getCookieHeader(origin.url + "/api/v1/libraries"))
+
+            invokePrivate(activity, "handleSwitchServer")
+            waitUntil { stageOf(activity) is EinkAppStage.ServerSetup }
+
+            assertNull(PlatformCookieStore.getCookieHeader(origin.url + "/api/v1/libraries"))
+            assertEquals("", EinkShelfPrefs.load(app, origin.url).pinnedUserId)
+            assertEquals(
+                "fk115_session=other-origin-tok",
+                PlatformCookieStore.getCookieHeader(otherOrigin.url + "/api/v1/libraries"),
+            )
+            assertEquals("u-other", EinkShelfPrefs.load(app, otherOrigin.url).pinnedUserId)
+            assertEquals("bob", EinkShelfPrefs.load(app, otherOrigin.url).pinnedUsername)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. onStop() Evicts Cover Memory LRU While Keeping Disk Cache Intact
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun onStopEvictsCoverMemoryLruWhilePreservingDiskCache() {
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val loader = fieldOf<EinkCoverLoader>(activity, "coverLoader")
+            val memCache = fieldOf<LruCache<String, Bitmap>>(loader, "memoryCache")
+
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    coverRequestCount.get() >= 1 &&
+                    memCache.size() > 0
+            }
+
+            val diskKey = EinkCoverLoader.diskKeyFor(
+                origin = origin,
+                resource = EinkCoverResource.SERIES,
+                itemId = "s-cover-1",
+                userId = "u-1",
+                version = "1",
+            )
+            val diskFile = File(File(app.cacheDir, EinkCoverLoader.COVER_CACHE_DIR_NAME), "$diskKey.img")
+            assertTrue("Expected cover file in disk cache before onStop()", diskFile.isFile && diskFile.length() > 0L)
+            val diskBytesBeforeStop = diskFile.readBytes()
+            val fetchesBeforeStop = coverRequestCount.get()
+
+            // Trigger real lifecycle onStop()
+            controller.pause().stop()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals("Memory LRU must be evicted to 0 bytes on onStop()", 0, memCache.size())
+            assertTrue("Memory LRU snapshot must be empty on onStop()", memCache.snapshot().isEmpty())
+            assertTrue("Disk cache file must remain intact after onStop()", diskFile.isFile)
+            assertArrayEquals(diskBytesBeforeStop, diskFile.readBytes())
+
+            // Reloading the cover must hit disk cache with zero additional HTTP requests
+            val reloaded = runBlocking {
+                loader.loadCover(
+                    origin = origin,
+                    resource = EinkCoverResource.SERIES,
+                    itemId = "s-cover-1",
+                    userId = "u-1",
+                    version = "1",
+                    targetWidthPx = 120,
+                    targetHeightPx = 170,
+                )
+            }
+            assertNotNull("Cover reload from disk cache should succeed", reloaded)
+            assertEquals("Reload after onStop() must hit disk cache without extra HTTP call", fetchesBeforeStop, coverRequestCount.get())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Hardware Volume & Page Keys Consume Down/Up, Support Inversion & Auto Full Refresh
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun hardwareVolumeAndPageKeysConsumeDownAndUpSupportInversionAndTriggerAutoFullRefresh() {
+        EinkShelfPrefs.save(
+            app,
+            EinkShelfPrefs(
+                volumeKeysPageTurn = true,
+                invertVolumeKeys = false,
+                autoFullRefreshEveryPages = 3,
+            ),
+            origin.url,
+        )
+
+        val refreshHelper = EinkRefreshHelper.process
+        val origSelected = fieldOf<Any?>(refreshHelper, "selected")
+        val origRefreshHardware = fieldOf<Any?>(refreshHelper, "refreshHardware")
+        val hardwareRefreshCalls = AtomicInteger(0)
+
+        try {
+            val spyProbe = EinkRefreshHelper.Probe(EinkRefreshHelper.Strategy.HARDWARE_VERADROID) {
+                { _: View ->
+                    hardwareRefreshCalls.incrementAndGet()
+                    true
+                }
+            }
+            val spyFn: (View) -> Boolean = { _ ->
+                hardwareRefreshCalls.incrementAndGet()
+                true
+            }
+            setField(refreshHelper, "selected", spyProbe)
+            setField(refreshHelper, "refreshHardware", spyFn)
+
+            Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        totalPagesOf(activity) == 5 &&
+                        routeStackOf(activity).last().currentPage() == 0
+                }
+                hardwareRefreshCalls.set(0)
+
+                // Turn #1: VOLUME_DOWN advances 0 -> 1; both ACTION_DOWN, repeat, and ACTION_UP return true
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)))
+                assertTrue(
+                    "Repeated key-down must be consumed without double turning",
+                    activity.dispatchKeyEvent(KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN, 1)),
+                )
+                assertTrue(
+                    "ACTION_UP must be consumed to suppress Android volume HUD",
+                    activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN)),
+                )
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
+                assertEquals(0, hardwareRefreshCalls.get())
+
+                // Turn #2: PAGE_DOWN advances 1 -> 2
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 2 }
+                assertEquals(0, hardwareRefreshCalls.get())
+
+                // Turn #3: PAGE_UP retreats 2 -> 1 -> hits autoFullRefreshEveryPages = 3!
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_UP)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_UP)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
+                assertEquals("3rd page turn must trigger hardware full refresh", 1, hardwareRefreshCalls.get())
+
+                // Turn #4: VOLUME_UP retreats 1 -> 0
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_UP)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 0 }
+                assertEquals(1, hardwareRefreshCalls.get())
+
+                // Enable invertVolumeKeys: VOLUME_UP now goes next (0 -> 1), VOLUME_DOWN goes prev (1 -> 0)
+                val inverted = shelfPrefsOf(activity).copy(invertVolumeKeys = true)
+                invokePrivate(activity, "handlePrefsChange", arrayOf(EinkShelfPrefs::class.java), inverted)
+
+                // Turn #5: inverted VOLUME_UP -> page 1
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_UP)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
+                assertEquals(1, hardwareRefreshCalls.get())
+
+                // Turn #6: inverted VOLUME_DOWN -> page 0 -> triggers 2nd hardware full refresh!
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 0 }
+                assertEquals("6th page turn must trigger 2nd hardware full refresh", 2, hardwareRefreshCalls.get())
+
+                // Dedicated PAGE_DOWN / PAGE_UP stay unaffected by invertVolumeKeys
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN)))
+                assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN)))
+                waitUntil { !pageLoadingOf(activity) && routeStackOf(activity).last().currentPage() == 1 }
+
+                // Disabling volumeKeysPageTurn stops intercepting volume keys
+                val disabled = shelfPrefsOf(activity).copy(volumeKeysPageTurn = false)
+                invokePrivate(activity, "handlePrefsChange", arrayOf(EinkShelfPrefs::class.java), disabled)
+                assertFalse(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)))
+                assertEquals(1, routeStackOf(activity).last().currentPage())
+            }
+        } finally {
+            setField(refreshHelper, "selected", origSelected)
+            setField(refreshHelper, "refreshHardware", origRefreshHardware)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Non-Comic EPUB Export Without DocumentsUI Falls Back to Public Downloads
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun nonComicEpubExportWithoutDocumentsUiFallsBackToPublicDownloadsWithoutException() {
+        assertFalse(
+            "Robolectric default PackageManager should have no ACTION_CREATE_DOCUMENT receiver",
+            EinkEpubExporter.hasSafDocumentPicker(app, "TextNovel.epub"),
+        )
+
+        var fakeMediaProvider: FakeMediaStoreDownloadsProvider? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mediaTempDir = File(
+                System.getProperty("java.io.tmpdir"),
+                "eink-mediastore-${UUID.randomUUID()}",
+            ).apply { mkdirs() }
+            cleanupFiles.add(mediaTempDir)
+            fakeMediaProvider = FakeMediaStoreDownloadsProvider(app, mediaTempDir)
+            ShadowContentResolver.registerProviderInternal(MediaStore.AUTHORITY, fakeMediaProvider)
+        } else {
+            shadowOf(app).grantPermissions(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+
+        val epubBook = EinkBookItem(
+            id = "b-epub-1",
+            seriesId = "s-42",
+            seriesTitle = "迷宫饭",
+            name = "TextNovel.epub",
+            title = "轻小说特典",
+            pagesCount = 0,
+            mediaProfile = "EPUB",
+            epubLayout = "reflow",
+            fileDownloadUrl = "/api/v1/books/b-epub-1/file",
+        )
+        assertTrue("Reflow EPUB must be classified as non-comic EPUB", epubBook.isTextOrDrmEpub)
+
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            waitUntil { stageOf(activity) == EinkAppStage.Shelf && !pageLoadingOf(activity) }
+
+            invokePrivate(activity, "openEpubDialog", arrayOf(EinkBookItem::class.java), epubBook)
+            invokePrivate(
+                activity,
+                "startEpubAction",
+                arrayOf(EinkBookItem::class.java, Boolean::class.javaPrimitiveType!!),
+                epubBook,
+                true,
+            )
+
+            waitUntil { epubDialogStateOf(activity) is EinkEpubDialogState.Done }
+            val done = epubDialogStateOf(activity) as EinkEpubDialogState.Done
+            assertTrue(
+                "Expected fallback export message targeting Downloads/MangaAlpha, got: ${done.message}",
+                done.message.contains("Downloads/MangaAlpha/"),
+            )
+            assertNull(
+                "Must not launch missing ACTION_CREATE_DOCUMENT activity",
+                shadowOf(activity).nextStartedActivity,
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val provider = requireNotNull(fakeMediaProvider)
+                assertEquals(Environment.DIRECTORY_DOWNLOADS + "/MangaAlpha", provider.lastRelativePath)
+                assertEquals(EinkEpubExporter.EPUB_MIME_TYPE, provider.lastMimeType)
+                assertEquals(1, provider.insertedPendingFlag)
+                assertEquals(0, provider.updatedPendingFlag)
+                val exported = requireNotNull(provider.lastWrittenFile)
+                assertTrue(exported.isFile)
+                assertArrayEquals(epubPayload, exported.readBytes())
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "MangaAlpha",
+                )
+                val exportedName = done.message.substringAfter("Downloads/MangaAlpha/")
+                val exportedFile = File(downloadsDir, exportedName)
+                cleanupFiles.add(exportedFile)
+                assertTrue("Expected exported EPUB at ${exportedFile.absolutePath}", exportedFile.isFile)
+                assertArrayEquals(epubPayload, exportedFile.readBytes())
+            }
+
+            // Also confirm openInExternalReader handles missing external EPUB reader cleanly without throwing
+            val downloaded = fieldOf<EinkDownloadedEpub?>(activity, "pendingDownloadedEpub")
+            assertNotNull(downloaded)
+            val (opened, message) = EinkEpubExporter.openInExternalReader(activity, downloaded!!)
+            assertFalse(opened)
+            assertTrue(message.contains("未找到可用的 EPUB 阅读器"))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fake MediaStore ContentProvider for API 29+ Robolectric Fallback Verification
+    // -------------------------------------------------------------------------
+
+    private class FakeMediaStoreDownloadsProvider(
+        private val appContext: Context,
+        private val rootDir: File,
+    ) : ContentProvider() {
+        var lastDisplayName: String? = null
+        var lastMimeType: String? = null
+        var lastRelativePath: String? = null
+        var insertedPendingFlag: Int? = null
+        var updatedPendingFlag: Int? = null
+        var lastWrittenFile: File? = null
+
+        override fun onCreate(): Boolean = true
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri {
+            val name = values?.getAsString(MediaStore.Downloads.DISPLAY_NAME).orEmpty().ifBlank { "export.epub" }
+            lastDisplayName = name
+            lastMimeType = values?.getAsString(MediaStore.Downloads.MIME_TYPE)
+            lastRelativePath = values?.getAsString(MediaStore.Downloads.RELATIVE_PATH)
+            insertedPendingFlag = values?.getAsInteger(MediaStore.Downloads.IS_PENDING)
+            val target = File(rootDir, name)
+            target.parentFile?.mkdirs()
+            target.writeBytes(ByteArray(0))
+            lastWrittenFile = target
+            val returnedUri = Uri.withAppendedPath(uri, "1")
+            shadowOf(appContext.contentResolver).registerOutputStream(returnedUri, target.outputStream())
+            return returnedUri
+        }
+
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            val target = requireNotNull(lastWrittenFile) { "No file inserted for $uri" }
+            return ParcelFileDescriptor.open(target, ParcelFileDescriptor.parseMode(mode))
+        }
+
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
+            updatedPendingFlag = values?.getAsInteger(MediaStore.Downloads.IS_PENDING)
+            return 1
+        }
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            lastWrittenFile?.delete()
+            return 1
+        }
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor? = null
+
+        override fun getType(uri: Uri): String = EinkEpubExporter.EPUB_MIME_TYPE
+    }
+
+    // -------------------------------------------------------------------------
+    // Activity State Inspection & Wait Helpers
+    // -------------------------------------------------------------------------
+
+    private fun stageOf(activity: EinkBookshelfActivity): EinkAppStage =
+        invokePrivate(activity, "getStage") as EinkAppStage
+
+    @Suppress("UNCHECKED_CAST")
+    private fun routeStackOf(activity: EinkBookshelfActivity): List<EinkRoute> =
+        invokePrivate(activity, "getRouteStack") as List<EinkRoute>
+
+    private fun shelfPrefsOf(activity: EinkBookshelfActivity): EinkShelfPrefs =
+        invokePrivate(activity, "getShelfPrefs") as EinkShelfPrefs
+
+    private fun pageLoadingOf(activity: EinkBookshelfActivity): Boolean =
+        invokePrivate(activity, "getPageLoading") as Boolean
+
+    private fun totalPagesOf(activity: EinkBookshelfActivity): Int =
+        invokePrivate(activity, "getTotalPages") as Int
+
+    @Suppress("UNCHECKED_CAST")
+    private fun seriesItemsOf(activity: EinkBookshelfActivity): List<EinkSeriesItem> =
+        invokePrivate(activity, "getSeriesPageItems") as List<EinkSeriesItem>
+
+    @Suppress("UNCHECKED_CAST")
+    private fun detailBooksOf(activity: EinkBookshelfActivity): List<EinkBookItem> =
+        invokePrivate(activity, "getDetailBooks") as List<EinkBookItem>
+
+    private fun epubDialogStateOf(activity: EinkBookshelfActivity): EinkEpubDialogState =
+        invokePrivate(activity, "getEpubDialogState") as EinkEpubDialogState
+
+    private fun invokePrivate(
+        target: Any,
+        name: String,
+        paramTypes: Array<Class<*>> = emptyArray(),
+        vararg args: Any?,
+    ): Any? {
+        val method = target.javaClass.getDeclaredMethod(name, *paramTypes)
+        method.isAccessible = true
+        return method.invoke(target, *args)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> fieldOf(target: Any, name: String): T {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(target) as T
+    }
+
+    private fun setField(target: Any, name: String, value: Any?) {
+        val field = target.javaClass.getDeclaredField(name)
+        field.isAccessible = true
+        field.set(target, value)
+    }
+
+    private fun waitUntil(timeoutSeconds: Long = 10L, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        val looper = shadowOf(Looper.getMainLooper())
+        while (System.nanoTime() < deadline) {
+            Snapshot.sendApplyNotifications()
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+            compose.waitForIdle()
+            if (condition()) return
+            Thread.sleep(20)
+        }
+        Snapshot.sendApplyNotifications()
+        looper.idleFor(25, TimeUnit.MILLISECONDS)
+        compose.waitForIdle()
+        assertTrue("Condition was not satisfied within ${timeoutSeconds}s", condition())
+    }
+
+    private fun extractQueryInt(target: String, key: String, fallback: Int): Int {
+        val qIdx = target.indexOf('?')
+        if (qIdx < 0) return fallback
+        for (pair in target.substring(qIdx + 1).split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0 && pair.substring(0, eq) == key) {
+                return pair.substring(eq + 1).toIntOrNull() ?: fallback
+            }
+        }
+        return fallback
+    }
+
+    private fun json(status: Int, body: String): LocalTestHttpServer.Response =
+        LocalTestHttpServer.Response(status, if (status == 200) "OK" else "Error")
+            .setHeader("Content-Type", "application/json; charset=utf-8")
+            .body(body)
+
+    private fun createSamplePng(width: Int, height: Int): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            bmp.eraseColor(Color.WHITE)
+            val out = ByteArrayOutputStream()
+            check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
+            out.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
+    }
+}

@@ -1,0 +1,1324 @@
+package io.github.xjogger.fakekomga115.eink
+
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint
+import android.graphics.Rect as AndroidRect
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.geometry.Rect as ComposeRect
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
+import com.github.takahirom.roborazzi.captureRoboImage
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import io.github.xjogger.fakekomga115.shell.TofuCertStore
+import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import kotlin.math.floor
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
+@OptIn(ExperimentalRoborazziApi::class)
+class EinkBookshelfScreenshotGateTest {
+    @get:Rule(order = 0)
+    val registerTestActivity = object : ExternalResource() {
+        override fun before() {
+            val app = RuntimeEnvironment.getApplication()
+            Shadows.shadowOf(app.packageManager).addActivityIfNotPresent(
+                ComponentName(app, ComponentActivity::class.java),
+            )
+        }
+    }
+
+    @get:Rule(order = 1)
+    val compose = createComposeRule()
+
+    private lateinit var tempCoverDir: File
+    private val origin = ServerOrigin.parse("https://manga.example.com")
+
+    @Before
+    fun setUp() {
+        tempCoverDir = File(
+            System.getProperty("java.io.tmpdir"),
+            "eink-screenshot-covers-${UUID.randomUUID()}",
+        ).apply { mkdirs() }
+        TofuCertStore.resetMemoryForTest()
+        TofuCertStore.init(RuntimeEnvironment.getApplication())
+        TofuCertStore.clearAll()
+    }
+
+    @After
+    fun tearDown() {
+        TofuCertStore.clearAll()
+        tempCoverDir.deleteRecursively()
+        Snapshot.sendApplyNotifications()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Setup, Login & TOFU Certificate Dialog (600x800 & 1404x1872)
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun setupLoginAndTofuDialog6Inch600x800PureMonochromeAndZeroDimScrim() {
+        verifySetupAndLoginScreens(tag = "600x800", expectedW = 600, expectedH = 800)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun setupLoginAndTofuDialog10Inch1404x1872PureMonochromeAndZeroDimScrim() {
+        verifySetupAndLoginScreens(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun tofuCertDialog6Inch600x800ClearsDimBehindAndKeepsPureWhiteBackdrop() {
+        verifyTofuDialogPurity(tag = "600x800", expectedW = 600, expectedH = 800)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun tofuCertDialog10Inch1404x1872ClearsDimBehindAndKeepsPureWhiteBackdrop() {
+        verifyTofuDialogPurity(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. 5-Tab Main Bookshelf Grid (Home + Libraries 4 Sorts + Merge + Jump Dialog)
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun shelfGridHomeAndLibraries6Inch600x800ZeroOverflowAndPureMonochrome() {
+        verifyShelfHomeScreen(tag = "600x800", expectedW = 600, expectedH = 800)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun shelfGridLibrariesFourSortsAndMerge6Inch600x800PureMonochrome() {
+        verifyShelfLibrariesScreen(tag = "600x800", expectedW = 600, expectedH = 800)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun shelfGridHome10Inch1404x1872ZeroOverflowAndPureMonochrome() {
+        verifyShelfHomeScreen(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun shelfGridLibrariesFourSortsAndMerge10Inch1404x1872PureMonochrome() {
+        verifyShelfLibrariesScreen(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun jumpPageDialog6Inch600x800ClearsDimBehindAndKeepsPureMonochrome() {
+        val coverLoader = createMonochromeCoverLoader(loadedCounter = AtomicInteger(0))
+        compose.setContent {
+            EinkMonoTheme {
+                EinkShelfGridScreen(
+                    route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 1),
+                    origin = origin,
+                    coverLoader = coverLoader,
+                    userId = "u-1",
+                    coverVersion = "1",
+                    prefs = EinkShelfPrefs(),
+                    libraries = sampleLibraries(),
+                    headerTitle = "首页",
+                    tiles = emptyList(),
+                    totalElements = 45L,
+                    totalPages = 5,
+                    loading = false,
+                    errorMessage = null,
+                    showSearchDialog = false,
+                    showJumpDialog = true,
+                    showLibraryPicker = false,
+                    onPageSizeMeasured = {},
+                    onSelectHomeView = {},
+                    onSelectLibrary = {},
+                    onSelectSort = {},
+                    onToggleMerge = {},
+                    onOpenSearchDialog = {},
+                    onDismissSearchDialog = {},
+                    onApplySearch = {},
+                    onOpenJumpDialog = {},
+                    onDismissJumpDialog = {},
+                    onJumpPage = {},
+                    onOpenLibraryPicker = {},
+                    onDismissLibraryPicker = {},
+                    onPreviousPage = {},
+                    onNextPage = {},
+                    onRetry = {},
+                    onBackSubPage = {},
+                    onOpenSettings = {},
+                    onSelectTab = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("跳转到指定页").assertIsDisplayed()
+        compose.onNodeWithText("共 45 项，共 5 页").assertIsDisplayed()
+
+        assertLatestDialogZeroDim()
+        val file = screenshot("eink-jump-dialog-600x800")
+        captureScreenRoboImage(file)
+        assertScreenScreenshotPurity(
+            file = file,
+            expectedW = 600,
+            expectedH = 800,
+            expectedPureWhiteSamplePoints = listOf(
+                4 to 100,
+                595 to 100,
+                4 to 400,
+                595 to 400,
+            ),
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Series Detail with Multi-Version Switcher (600x800 & 1404x1872)
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun seriesDetailMultiVersion6Inch600x800PureMonochrome() {
+        verifySeriesDetailScreen(tag = "600x800", expectedW = 600, expectedH = 800)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun seriesDetailMultiVersion10Inch1404x1872PureMonochrome() {
+        verifySeriesDetailScreen(tag = "1404x1872", expectedW = 1404, expectedH = 1872)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Complete Settings Screen (All 4 Pages Reachable, Zero Scroll, Pure B&W)
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun settingsAllFourPages6Inch600x800ReachableZeroScrollAndPureMonochrome() {
+        verifySettingsAllFourPages(tag = "600x800", expectedW = 600, expectedH = 800, captureAllPages = true)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_10_3_INCH)
+    fun settingsAllFourPages10Inch1404x1872ReachableZeroScrollAndPureMonochrome() {
+        verifySettingsAllFourPages(tag = "1404x1872", expectedW = 1404, expectedH = 1872, captureAllPages = false)
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Raw 5-Density Launcher PNG Icons Strict Binary Verification
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun allFiveEinkLauncherPngIconsAreStrictlyBinaryBlackOrWhite() {
+        val resDir = locateEinkResDir()
+        val expectedSizes = linkedMapOf(
+            "mdpi" to 48,
+            "hdpi" to 72,
+            "xhdpi" to 96,
+            "xxhdpi" to 144,
+            "xxxhdpi" to 192,
+        )
+        for ((bucket, expectedSide) in expectedSizes) {
+            val iconFile = File(resDir, "mipmap-$bucket/ic_launcher.png")
+            assertTrue("Missing launcher icon: ${iconFile.path}", iconFile.isFile)
+            val opts = BitmapFactory.Options().apply {
+                inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeFile(iconFile.absolutePath, opts)
+            assertNotNull("Failed to decode ${iconFile.path}", bitmap)
+            try {
+                assertEquals("$bucket width", expectedSide, bitmap!!.width)
+                assertEquals("$bucket height", expectedSide, bitmap.height)
+                var blackCount = 0
+                var whiteCount = 0
+                var nonBinaryCount = 0
+                var firstViolation = ""
+                for (y in 0 until bitmap.height) {
+                    for (x in 0 until bitmap.width) {
+                        val px = bitmap.getPixel(x, y)
+                        val alpha = AndroidColor.alpha(px)
+                        if (alpha == 0) continue
+                        val isStrictBlack = alpha == 0xFF && px == PURE_BLACK
+                        val isStrictWhite = alpha == 0xFF && px == PURE_WHITE
+                        if (isStrictBlack) {
+                            blackCount++
+                        } else if (isStrictWhite) {
+                            whiteCount++
+                        } else {
+                            nonBinaryCount++
+                            if (firstViolation.isEmpty()) {
+                                firstViolation = String.format(
+                                    "%s pixel (%d,%d)=0x%08X",
+                                    bucket,
+                                    x,
+                                    y,
+                                    px,
+                                )
+                            }
+                        }
+                    }
+                }
+                assertEquals(
+                    "mipmap-$bucket/ic_launcher.png must have 100% strictly #000000 or #FFFFFF non-transparent pixels ($firstViolation)",
+                    0,
+                    nonBinaryCount,
+                )
+                assertTrue("mipmap-$bucket/ic_launcher.png must contain black pixels", blackCount > 0)
+                assertTrue("mipmap-$bucket/ic_launcher.png must contain white pixels", whiteCount > 0)
+            } finally {
+                bitmap?.recycle()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Screen Verifiers
+    // -------------------------------------------------------------------------
+
+    private fun verifySetupAndLoginScreens(tag: String, expectedW: Int, expectedH: Int) {
+        var showLogin = false
+        val loginState = androidx.compose.runtime.mutableStateOf(false)
+        compose.setContent {
+            EinkMonoTheme {
+                if (!loginState.value) {
+                    EinkServerSetupScreen(
+                        initialUrl = "https://manga.example.com",
+                        busy = false,
+                        errorMessage = null,
+                        unclaimedHintUrl = null,
+                        pendingTofuError = null,
+                        canCancel = true,
+                        onConnect = {},
+                        onTrustTofu = {},
+                        onDismissTofu = {},
+                        onCancel = {},
+                    )
+                } else {
+                    EinkLoginScreen(
+                        originUrl = "https://manga.example.com",
+                        reason = "登录会话已失效，请重新登录（重新登录后自动恢复原页面）",
+                        busy = false,
+                        errorMessage = null,
+                        pendingTofuError = null,
+                        onLogin = { _, _ -> },
+                        onSwitchServer = {},
+                        onTrustTofu = {},
+                        onDismissTofu = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("MangaAlpha 墨水屏").assertFullyDisplayed()
+        compose.onNodeWithText("配置远端书库服务器").assertFullyDisplayed()
+        compose.onNodeWithText("连接检测").assertFullyDisplayed()
+        val setupFile = screenshot("eink-setup-$tag")
+        compose.onRoot().captureRoboImage(setupFile)
+        assertRootScreenshotPurity(setupFile, expectedW, expectedH)
+
+        compose.runOnIdle {
+            showLogin = true
+            loginState.value = showLogin
+        }
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("登录书库").assertFullyDisplayed()
+        compose.onNodeWithText("换服务器").assertFullyDisplayed()
+        compose.onNodeWithText("登录").assertFullyDisplayed()
+        val loginFile = screenshot("eink-login-$tag")
+        compose.onRoot().captureRoboImage(loginFile)
+        assertRootScreenshotPurity(loginFile, expectedW, expectedH)
+    }
+
+    private fun verifyTofuDialogPurity(tag: String, expectedW: Int, expectedH: Int) {
+        val tofuError = TofuCertificateUntrustedException(
+            originUrl = "https://manga.example.com:8443",
+            sha256Hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            subjectDn = "CN=manga.example.com",
+            issuerDn = "CN=MangaAlpha Self-Signed CA",
+            notBeforeMs = 1735689600000L,
+            notAfterMs = 1798761600000L,
+            fingerprintChanged = false,
+        )
+        compose.setContent {
+            EinkMonoTheme {
+                EinkServerSetupScreen(
+                    initialUrl = "https://manga.example.com:8443",
+                    busy = false,
+                    errorMessage = null,
+                    unclaimedHintUrl = null,
+                    pendingTofuError = tofuError,
+                    canCancel = false,
+                    onConnect = {},
+                    onTrustTofu = {},
+                    onDismissTofu = {},
+                    onCancel = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("核对服务器证书").assertIsDisplayed()
+        compose.onNodeWithText("信任此服务器证书").assertIsDisplayed()
+
+        assertLatestDialogZeroDim()
+        val file = screenshot("eink-tofu-dialog-$tag")
+        captureScreenRoboImage(file)
+        // Outer corners (4px inset) sit outside the dialog's 20dp horizontal padding and
+        // on the blank white area of EinkServerSetupScreen, proving zero grey dim scrim.
+        assertScreenScreenshotPurity(
+            file = file,
+            expectedW = expectedW,
+            expectedH = expectedH,
+            expectedPureWhiteSamplePoints = listOf(
+                4 to 4,
+                expectedW - 5 to 4,
+                4 to expectedH - 5,
+                expectedW - 5 to expectedH - 5,
+            ),
+        )
+    }
+
+    private fun verifyShelfHomeScreen(tag: String, expectedW: Int, expectedH: Int) {
+        val loadedCovers = AtomicInteger(0)
+        val coverLoader = createMonochromeCoverLoader(loadedCovers, missingItemId = "s-6")
+        var measuredPageSize = 0
+        val remountPass = mutableIntStateOf(0)
+        val tiles = sampleHomeTiles()
+        compose.setContent {
+            key(remountPass.intValue) {
+                EinkMonoTheme {
+                    EinkShelfGridScreen(
+                        route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 0),
+                        origin = origin,
+                        coverLoader = coverLoader,
+                        userId = "u-1",
+                        coverVersion = "1",
+                        prefs = EinkShelfPrefs(gridDensity = EinkGridDensity.STANDARD, textScale = EinkTextScale.NORMAL),
+                        libraries = sampleLibraries(),
+                        headerTitle = "首页",
+                        tiles = tiles,
+                        totalElements = 24L,
+                        totalPages = 3,
+                        loading = false,
+                        errorMessage = null,
+                        showSearchDialog = false,
+                        showJumpDialog = false,
+                        showLibraryPicker = false,
+                        onPageSizeMeasured = { measuredPageSize = it },
+                        onSelectHomeView = {},
+                        onSelectLibrary = {},
+                        onSelectSort = {},
+                        onToggleMerge = {},
+                        onOpenSearchDialog = {},
+                        onDismissSearchDialog = {},
+                        onApplySearch = {},
+                        onOpenJumpDialog = {},
+                        onDismissJumpDialog = {},
+                        onJumpPage = {},
+                        onOpenLibraryPicker = {},
+                        onDismissLibraryPicker = {},
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        onRetry = {},
+                        onBackSubPage = {},
+                        onOpenSettings = {},
+                        onSelectTab = {},
+                    )
+                }
+            }
+        }
+        waitForCoversRendered(
+            coverLoader = coverLoader,
+            expectedCachedCovers = 5,
+            isReady = { measuredPageSize > 0 && loadedCovers.get() >= 5 },
+            absentFallbackTexts = listOf("钢之", "葬送", "迷宫", "光死", "虫师"),
+            triggerRemount = { remountPass.intValue++ },
+        )
+        assertNoScrollableNodes()
+
+        compose.onNodeWithText("最近添加").assertFullyDisplayed().assertIsSelected()
+        compose.onNodeWithText("继续阅读").assertFullyDisplayed()
+        compose.onNodeWithText("搜索").assertFullyDisplayed()
+        compose.onNodeWithText("设置").assertFullyDisplayed()
+        compose.onNodeWithText("第 1 / 3 页 [跳页]").assertFullyDisplayed()
+        for (tab in EinkMainTab.entries) {
+            compose.onNodeWithText(tab.label).assertFullyDisplayed()
+        }
+        compose.onNodeWithText("首页").assertIsSelected()
+
+        val file = screenshot("eink-shelf-home-$tag")
+        compose.onRoot().captureRoboImage(file)
+        val coverExclusionRects = computeTileCoverExclusionRects(tiles.map { it.title })
+        assertRootScreenshotPurity(
+            file = file,
+            expectedW = expectedW,
+            expectedH = expectedH,
+            extraExcludedRects = coverExclusionRects,
+        )
+        assertBottomNavHighlightPureBlackAndOthersWhite(file, activeTabLabel = "首页", inactiveTabLabel = "书库")
+    }
+
+    private fun verifyShelfLibrariesScreen(tag: String, expectedW: Int, expectedH: Int) {
+        val loadedCovers = AtomicInteger(0)
+        val coverLoader = createMonochromeCoverLoader(loadedCovers, missingItemId = "s-6")
+        var measuredPageSize = 0
+        val remountPass = mutableIntStateOf(0)
+        val tiles = sampleLibraryTiles()
+        compose.setContent {
+            key(remountPass.intValue) {
+                EinkMonoTheme {
+                    EinkShelfGridScreen(
+                        route = EinkRoute.Libraries(
+                            libraryId = "lib-1",
+                            sort = EinkSeriesSort.BGM_RANK,
+                            mergeBangumi = true,
+                            page = 1,
+                        ),
+                        origin = origin,
+                        coverLoader = coverLoader,
+                        userId = "u-1",
+                        coverVersion = "1",
+                        prefs = EinkShelfPrefs(
+                            gridDensity = EinkGridDensity.STANDARD,
+                            textScale = EinkTextScale.NORMAL,
+                            mergeBangumi = true,
+                        ),
+                        libraries = sampleLibraries(),
+                        headerTitle = "本地漫画",
+                        tiles = tiles,
+                        totalElements = 42L,
+                        totalPages = 5,
+                        loading = false,
+                        errorMessage = null,
+                        showSearchDialog = false,
+                        showJumpDialog = false,
+                        showLibraryPicker = false,
+                        onPageSizeMeasured = { measuredPageSize = it },
+                        onSelectHomeView = {},
+                        onSelectLibrary = {},
+                        onSelectSort = {},
+                        onToggleMerge = {},
+                        onOpenSearchDialog = {},
+                        onDismissSearchDialog = {},
+                        onApplySearch = {},
+                        onOpenJumpDialog = {},
+                        onDismissJumpDialog = {},
+                        onJumpPage = {},
+                        onOpenLibraryPicker = {},
+                        onDismissLibraryPicker = {},
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        onRetry = {},
+                        onBackSubPage = {},
+                        onOpenSettings = {},
+                        onSelectTab = {},
+                    )
+                }
+            }
+        }
+        waitForCoversRendered(
+            coverLoader = coverLoader,
+            expectedCachedCovers = 5,
+            isReady = { measuredPageSize > 0 && loadedCovers.get() >= 5 },
+            absentFallbackTexts = listOf("钢之", "葬送", "迷宫", "光死", "虫师"),
+            triggerRemount = { remountPass.intValue++ },
+        )
+        assertNoScrollableNodes()
+
+        for (sortOpt in EinkSeriesSort.entries) {
+            compose.onNodeWithText(sortOpt.label).assertFullyDisplayed()
+        }
+        compose.onNodeWithText(EinkSeriesSort.BGM_RANK.label).assertIsSelected()
+        compose.onNodeWithText("[✓] 合并同名").assertFullyDisplayed().assertIsSelected()
+        compose.onNodeWithText("第 2 / 5 页 [跳页]").assertFullyDisplayed()
+        for (tab in EinkMainTab.entries) {
+            compose.onNodeWithText(tab.label).assertFullyDisplayed()
+        }
+        compose.onNodeWithText("书库").assertIsSelected()
+
+        val file = screenshot("eink-shelf-libraries-$tag")
+        compose.onRoot().captureRoboImage(file)
+        val coverExclusionRects = computeTileCoverExclusionRects(tiles.map { it.title })
+        assertRootScreenshotPurity(
+            file = file,
+            expectedW = expectedW,
+            expectedH = expectedH,
+            extraExcludedRects = coverExclusionRects,
+        )
+        assertBottomNavHighlightPureBlackAndOthersWhite(file, activeTabLabel = "书库", inactiveTabLabel = "首页")
+    }
+
+    private fun verifySeriesDetailScreen(tag: String, expectedW: Int, expectedH: Int) {
+        val loadedCovers = AtomicInteger(0)
+        val coverLoader = createMonochromeCoverLoader(loadedCovers, missingItemId = "b-6")
+        var measuredPageSize = 0
+        val remountPass = mutableIntStateOf(0)
+        val series = EinkSeriesItem(
+            id = "s-1",
+            libraryId = "lib-1",
+            name = "钢之炼金术师",
+            title = "钢之炼金术师",
+            summary = "兄弟二人踏上寻找贤者之石的等价交换旅途。",
+            booksCount = 27,
+            booksReadCount = 5,
+            booksInProgressCount = 1,
+        )
+        val versions = EinkVersionsResponse(
+            versions = listOf(
+                EinkSeriesVersion(id = "s-1", name = "完全版", library = "本地漫画", provider = "local", booksCount = 27),
+                EinkSeriesVersion(id = "s-2", name = "单行本", library = "115网盘", provider = "115", booksCount = 18),
+            ),
+            lastRead = EinkVersionLastRead(seriesId = "s-1", bookId = "b-2", page = 42, completed = false),
+        )
+        val books = sampleDetailBooks()
+        compose.setContent {
+            key(remountPass.intValue) {
+                EinkMonoTheme {
+                    EinkSeriesDetailScreen(
+                        seriesId = "s-1",
+                        origin = origin,
+                        coverLoader = coverLoader,
+                        userId = "u-1",
+                        coverVersion = "1",
+                        prefs = EinkShelfPrefs(),
+                        series = series,
+                        versionsResponse = versions,
+                        books = books,
+                        currentPage = 0,
+                        totalElements = 12L,
+                        totalPages = 2,
+                        loading = false,
+                        errorMessage = null,
+                        showJumpDialog = false,
+                        onPageSizeMeasured = { measuredPageSize = it },
+                        onBack = {},
+                        onSelectVersion = {},
+                        onOpenBook = { _, _, _ -> },
+                        onOpenEpub = {},
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        onOpenJumpDialog = {},
+                        onDismissJumpDialog = {},
+                        onJumpPage = {},
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        waitForCoversRendered(
+            coverLoader = coverLoader,
+            expectedCachedCovers = 5,
+            isReady = { measuredPageSize > 0 && loadedCovers.get() >= 5 },
+            absentFallbackTexts = listOf("外传", "特典"),
+            triggerRemount = { remountPass.intValue++ },
+        )
+        assertNoScrollableNodes()
+
+        compose.onNodeWithText("钢之炼金术师").assertFullyDisplayed()
+        compose.onNodeWithText("继续阅读（第 42 页）").assertFullyDisplayed()
+        compose.onNodeWithText("本地漫画 · 27卷").assertFullyDisplayed().assertIsSelected()
+        compose.onNodeWithText("115网盘 · 18卷").assertFullyDisplayed()
+        compose.onNodeWithText("✓ 已读").assertFullyDisplayed()
+        compose.onNodeWithText("第 42/192 页").assertFullyDisplayed()
+        compose.onNodeWithText("EPUB").assertFullyDisplayed()
+        compose.onNodeWithText("第 1 / 2 页 [跳页]").assertFullyDisplayed()
+
+        val file = screenshot("eink-series-detail-$tag")
+        compose.onRoot().captureRoboImage(file)
+        val coverExclusionRects = computeTileCoverExclusionRects(books.map { it.title })
+        assertRootScreenshotPurity(
+            file = file,
+            expectedW = expectedW,
+            expectedH = expectedH,
+            extraExcludedRects = coverExclusionRects,
+        )
+    }
+
+    private fun verifySettingsAllFourPages(
+        tag: String,
+        expectedW: Int,
+        expectedH: Int,
+        captureAllPages: Boolean,
+    ) {
+        TofuCertStore.pin(
+            "https://manga.example.com",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        compose.setContent {
+            EinkMonoTheme {
+                EinkSettingsScreen(
+                    originUrl = "https://manga.example.com",
+                    username = "eink_reader",
+                    prefs = EinkShelfPrefs(
+                        gridDensity = EinkGridDensity.STANDARD,
+                        textScale = EinkTextScale.NORMAL,
+                        volumeKeysPageTurn = true,
+                        invertVolumeKeys = false,
+                        autoFullRefreshEveryPages = 5,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        // Page 1/4: Account & Server
+        assertNoScrollableNodes()
+        compose.onNodeWithText("账户与服务器").assertFullyDisplayed()
+        compose.onNodeWithText("切换服务器").assertFullyDisplayed()
+        compose.onNodeWithText("退出登录").assertFullyDisplayed()
+        compose.onNodeWithText("管理证书 (1)").assertFullyDisplayed()
+        compose.onNodeWithText("第 1 / 4 页 · 账户").assertFullyDisplayed()
+        val accountFile = screenshot("eink-settings-account-$tag")
+        compose.onRoot().captureRoboImage(accountFile)
+        assertRootScreenshotPurity(accountFile, expectedW, expectedH)
+
+        // Page 2/4: Display & Controls
+        compose.onNodeWithText("下一页").performClick()
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("显示与操控").assertFullyDisplayed()
+        compose.onNodeWithText("书架网格密度").assertFullyDisplayed()
+        compose.onNodeWithText("物理音量键翻书架页").assertFullyDisplayed()
+        compose.onNodeWithText("书架自动全刷间隔").assertFullyDisplayed()
+        compose.onNodeWithText("清理本地封面缓存").assertFullyDisplayed()
+        compose.onNodeWithText("第 2 / 4 页 · 显示").assertFullyDisplayed()
+        val displayFile = screenshot("eink-settings-display-$tag")
+        compose.onRoot().captureRoboImage(displayFile)
+        assertRootScreenshotPurity(displayFile, expectedW, expectedH)
+
+        // Page 3/4: Hardware Refresh & No-ADB Probe
+        compose.onNodeWithText("下一页").performClick()
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("墨水屏硬件与免 ADB 探测").assertFullyDisplayed()
+        compose.onNodeWithText("立即全刷清残影").assertFullyDisplayed()
+        compose.onNodeWithText("记录探测基线（换页前）").assertFullyDisplayed()
+        compose.onNodeWithText("上报硬件探测结果（免 ADB）").assertFullyDisplayed()
+        compose.onNodeWithText("第 3 / 4 页 · 硬件").assertFullyDisplayed()
+        if (captureAllPages) {
+            val hardwareFile = screenshot("eink-settings-hardware-$tag")
+            compose.onRoot().captureRoboImage(hardwareFile)
+            assertRootScreenshotPurity(hardwareFile, expectedW, expectedH)
+        }
+
+        // Page 4/4: Dedicated E-Ink Self-Updater
+        compose.onNodeWithText("下一页").performClick()
+        compose.waitForIdle()
+        assertNoScrollableNodes()
+        compose.onNodeWithText("专版应用自更新").assertFullyDisplayed()
+        compose.onNodeWithText("检查更新").assertFullyDisplayed()
+        compose.onNodeWithText("第 4 / 4 页 · 更新").assertFullyDisplayed()
+        if (captureAllPages) {
+            val updateFile = screenshot("eink-settings-update-$tag")
+            compose.onRoot().captureRoboImage(updateFile)
+            assertRootScreenshotPurity(updateFile, expectedW, expectedH)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pixel-Level Monochrome Purity Gates
+    // -------------------------------------------------------------------------
+
+    private fun assertRootScreenshotPurity(
+        file: File,
+        expectedW: Int,
+        expectedH: Int,
+        extraExcludedRects: List<AndroidRect> = emptyList(),
+    ) {
+        val bitmap = decodeRawPng(file)
+        try {
+            assertEquals("${file.name} width", expectedW, bitmap.width)
+            assertEquals("${file.name} height", expectedH, bitmap.height)
+            val textRects = collectSemanticsTextRects(
+                useWindowCoords = false,
+                screenW = bitmap.width,
+                screenH = bitmap.height,
+            )
+            assertZeroChromaAndOpaque(bitmap, file.name)
+            assertStrictBinaryOutsideExclusions(
+                bitmap = bitmap,
+                label = file.name,
+                excludedRects = textRects + extraExcludedRects,
+            )
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun assertScreenScreenshotPurity(
+        file: File,
+        expectedW: Int,
+        expectedH: Int,
+        expectedPureWhiteSamplePoints: List<Pair<Int, Int>>,
+        extraExcludedRects: List<AndroidRect> = emptyList(),
+    ) {
+        val bitmap = decodeRawPng(file)
+        try {
+            assertEquals("${file.name} width", expectedW, bitmap.width)
+            assertEquals("${file.name} height", expectedH, bitmap.height)
+            val textRects = collectSemanticsTextRects(
+                useWindowCoords = true,
+                screenW = bitmap.width,
+                screenH = bitmap.height,
+            )
+            assertZeroChromaAndOpaque(bitmap, file.name)
+            assertStrictBinaryOutsideExclusions(
+                bitmap = bitmap,
+                label = file.name,
+                excludedRects = textRects + extraExcludedRects,
+            )
+            for ((x, y) in expectedPureWhiteSamplePoints) {
+                val px = bitmap.getPixel(x, y)
+                assertEquals(
+                    "${file.name}: backdrop outside dialog at ($x,$y) must be pure white 0xFFFFFFFF (no grey dim scrim), got 0x${px.toUInt().toString(16)}",
+                    PURE_WHITE,
+                    px,
+                )
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * Gate ①: 100% of pixels across the entire screenshot (zero exclusions) must satisfy
+     * alpha == 0xFF && R == G && G == B (zero chroma, zero translucency).
+     */
+    private fun assertZeroChromaAndOpaque(bitmap: Bitmap, label: String) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val row = IntArray(w)
+        var violations = 0
+        var first = ""
+        for (y in 0 until h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val px = row[x]
+                val a = (px ushr 24) and 0xFF
+                val r = (px ushr 16) and 0xFF
+                val g = (px ushr 8) and 0xFF
+                val b = px and 0xFF
+                if (a != 0xFF || r != g || g != b) {
+                    violations++
+                    if (first.isEmpty()) {
+                        first = String.format("(%d,%d)=ARGB(%d,%d,%d,%d) 0x%08X", x, y, a, r, g, b, px)
+                    }
+                }
+            }
+        }
+        assertEquals(
+            "$label Gate ① failed: $violations colored/translucent pixels detected; first at $first",
+            0,
+            violations,
+        )
+    }
+
+    /**
+     * Gate ②: Outside all Compose Text/EditableText (and optional cover image) rects expanded by 2px,
+     * 100% of remaining UI chrome pixels (backgrounds, borders, dividers, buttons, nav bar, dialog backdrop)
+     * must be strictly 0xFF000000 or 0xFFFFFFFF (zero grey shadow/ripple/scrim).
+     */
+    private fun assertStrictBinaryOutsideExclusions(
+        bitmap: Bitmap,
+        label: String,
+        excludedRects: List<AndroidRect>,
+    ) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val expanded = excludedRects.mapNotNull { rect ->
+            val l = (rect.left - TEXT_AA_EXPAND_PX).coerceIn(0, w)
+            val t = (rect.top - TEXT_AA_EXPAND_PX).coerceIn(0, h)
+            val r = (rect.right + TEXT_AA_EXPAND_PX).coerceIn(0, w)
+            val b = (rect.bottom + TEXT_AA_EXPAND_PX).coerceIn(0, h)
+            if (r > l && b > t) AndroidRect(l, t, r, b) else null
+        }
+
+        val row = IntArray(w)
+        var grayViolations = 0
+        var first = ""
+        for (y in 0 until h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val px = row[x]
+                if (px == PURE_BLACK || px == PURE_WHITE) continue
+                if (isInsideAny(x, y, expanded)) continue
+                grayViolations++
+                if (first.isEmpty()) {
+                    first = String.format("(%d,%d)=0x%08X", x, y, px)
+                }
+            }
+        }
+        assertEquals(
+            "$label Gate ② failed: $grayViolations non-binary grey pixels outside text/cover rects; first at $first",
+            0,
+            grayViolations,
+        )
+    }
+
+    /**
+     * Gate ③: Verifies the active EinkDialog window explicitly clears FLAG_DIM_BEHIND,
+     * sets dimAmount == 0f, and disables window animations.
+     */
+    private fun assertLatestDialogZeroDim() {
+        val dialog = ShadowDialog.getLatestDialog()
+        assertNotNull("Expected an active EinkDialog window", dialog)
+        val attrs = requireNotNull(dialog.window?.attributes) { "Dialog window attributes missing" }
+        assertEquals(
+            "EinkDialog must clear FLAG_DIM_BEHIND",
+            0,
+            attrs.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+        )
+        assertEquals("EinkDialog dimAmount must be 0f", 0f, attrs.dimAmount, 0.0001f)
+        assertEquals("EinkDialog must disable window animations", 0, attrs.windowAnimations)
+    }
+
+    private fun assertBottomNavHighlightPureBlackAndOthersWhite(
+        file: File,
+        activeTabLabel: String,
+        inactiveTabLabel: String,
+    ) {
+        val bitmap = decodeRawPng(file)
+        try {
+            val activeNode = compose.onNodeWithText(activeTabLabel).fetchSemanticsNode()
+            val inactiveNode = compose.onNodeWithText(inactiveTabLabel).fetchSemanticsNode()
+            val activeBounds = activeNode.boundsInRoot
+            val inactiveBounds = inactiveNode.boundsInRoot
+            val activeBgX = (activeBounds.left + 8f).toInt().coerceIn(0, bitmap.width - 1)
+            val activeBgY = activeBounds.center.y.toInt().coerceIn(0, bitmap.height - 1)
+            val inactiveBgX = (inactiveBounds.left + 8f).toInt().coerceIn(0, bitmap.width - 1)
+            val inactiveBgY = inactiveBounds.center.y.toInt().coerceIn(0, bitmap.height - 1)
+            assertEquals("Active bottom tab '$activeTabLabel' background must be pure black", PURE_BLACK, bitmap.getPixel(activeBgX, activeBgY))
+            assertEquals("Inactive bottom tab '$inactiveTabLabel' background must be pure white", PURE_WHITE, bitmap.getPixel(inactiveBgX, inactiveBgY))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Semantics & Geometry Helpers
+    // -------------------------------------------------------------------------
+
+    private fun collectSemanticsTextRects(
+        useWindowCoords: Boolean,
+        screenW: Int,
+        screenH: Int,
+    ): List<AndroidRect> {
+        val dialogExtraOffset = if (useWindowCoords) computeDialogExtraScreenOffset(screenW, screenH) else (0 to 0)
+        val matcher = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) or
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText)
+        val nodes = compose.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes()
+        val out = ArrayList<AndroidRect>(nodes.size)
+        for (node in nodes) {
+            val hasText = node.config.getOrNull(SemanticsProperties.Text)?.any { it.text.isNotEmpty() } == true
+            val hasEditable = node.config.getOrNull(SemanticsProperties.EditableText)?.text?.isNotEmpty() == true
+            if (!hasText && !hasEditable) continue
+            val rect: ComposeRect = if (useWindowCoords) node.boundsInWindow else node.boundsInRoot
+            if (rect.width <= 0f || rect.height <= 0f) continue
+            val (dx, dy) = if (useWindowCoords && isInDialogSubtree(node)) dialogExtraOffset else (0 to 0)
+            out.add(
+                AndroidRect(
+                    floor(rect.left).toInt() + dx,
+                    floor(rect.top).toInt() + dy,
+                    ceil(rect.right).toInt() + dx,
+                    ceil(rect.bottom).toInt() + dy,
+                ),
+            )
+        }
+        return out
+    }
+
+    /**
+     * In Robolectric, centered Dialog windows report (0,0) from View.getLocationOnScreen,
+     * while Roborazzi's captureScreenRoboImage composites them using Gravity.apply on screen bounds.
+     * Compute the missing screen offset so dialog text exclusions align pixel-for-pixel.
+     */
+    private fun computeDialogExtraScreenOffset(screenW: Int, screenH: Int): Pair<Int, Int> {
+        val views: List<View> = WindowInspector.getGlobalWindowViews()
+        if (views.size < 2) return 0 to 0
+        val dialogView = views.last()
+        val lp = dialogView.layoutParams as? WindowManager.LayoutParams ?: return 0 to 0
+        val out = AndroidRect()
+        Gravity.apply(
+            lp.gravity,
+            dialogView.width,
+            dialogView.height,
+            AndroidRect(0, 0, screenW, screenH),
+            lp.x,
+            lp.y,
+            out,
+        )
+        val loc = IntArray(2)
+        dialogView.getLocationOnScreen(loc)
+        val dx = if (loc[0] == 0) out.left else 0
+        val dy = if (loc[1] == 0) out.top else 0
+        return dx to dy
+    }
+
+    private fun isInDialogSubtree(node: SemanticsNode): Boolean {
+        var cursor: SemanticsNode? = node
+        while (cursor != null) {
+            if (cursor.config.getOrNull(SemanticsProperties.IsDialog) != null) return true
+            cursor = cursor.parent
+        }
+        return false
+    }
+
+    private fun waitForCoversRendered(
+        coverLoader: EinkCoverLoader,
+        expectedCachedCovers: Int,
+        isReady: () -> Boolean,
+        absentFallbackTexts: List<String>,
+        triggerRemount: () -> Unit,
+        timeoutMs: Long = 5_000L,
+    ) {
+        val memField = EinkCoverLoader::class.java.getDeclaredField("memoryCache").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val memCache = memField.get(coverLoader) as android.util.LruCache<String, Bitmap>
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        var remounted = false
+        while (System.nanoTime() < deadline) {
+            mainLooper.idleFor(20L, TimeUnit.MILLISECONDS)
+            Snapshot.sendApplyNotifications()
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            val allLoaded = isReady() && memCache.snapshot().size >= expectedCachedCovers
+            val allRendered = allLoaded && absentFallbackTexts.all { label ->
+                compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+            }
+            if (allRendered) return
+            if (allLoaded && !remounted) {
+                remounted = true
+                compose.runOnIdle { triggerRemount() }
+                continue
+            }
+            Thread.sleep(20L)
+        }
+        mainLooper.idleFor(20L, TimeUnit.MILLISECONDS)
+        Snapshot.sendApplyNotifications()
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        val snapshot = memCache.snapshot()
+        assertTrue(
+            "Timed out waiting for monochrome covers (ready=${isReady()}, memCached=${snapshot.size}, diskFiles=${tempCoverDir.listFiles()?.size ?: 0}, remainingFallbacks=${
+                absentFallbackTexts.filter {
+                    compose.onAllNodesWithText(it, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+                }
+            })",
+            isReady() && snapshot.size >= expectedCachedCovers && absentFallbackTexts.all { label ->
+                compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+            },
+        )
+    }
+
+    /**
+     * Locates the inner cover image rect inside each rendered grid tile (shrunk inside the
+     * 1dp black outer border so the cover border itself remains strictly checked by Gate ②).
+     */
+    private fun computeTileCoverExclusionRects(tileTitles: List<String>): List<AndroidRect> {
+        val titleSet = tileTitles.toSet()
+        val density = RuntimeEnvironment.getApplication().resources.displayMetrics.density
+        val borderInsetPx = ceil(density).toInt().coerceAtLeast(1)
+        val tileNodes = compose.onAllNodes(
+            SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button),
+            useUnmergedTree = false,
+        ).fetchSemanticsNodes()
+
+        val rects = ArrayList<AndroidRect>()
+        for (node in tileNodes) {
+            val texts = node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            val matchedTitle = texts.firstOrNull { it in titleSet } ?: continue
+            val tileBounds = node.boundsInRoot
+            val captionNodes = compose.onAllNodesWithText(matchedTitle, useUnmergedTree = true).fetchSemanticsNodes()
+            val captionTop = captionNodes
+                .firstOrNull { it.boundsInRoot.top >= tileBounds.top && it.boundsInRoot.bottom <= tileBounds.bottom + 2f }
+                ?.boundsInRoot
+                ?.top
+                ?: continue
+            val availCoverH = (captionTop - tileBounds.top).toInt()
+            if (availCoverH <= borderInsetPx * 4) continue
+            val cellW = tileBounds.width.toInt()
+            val coverW = minOf(cellW, (availCoverH * 7) / 10)
+            val coverH = minOf(availCoverH, (coverW * 10) / 7)
+            val coverLeft = floor(tileBounds.left).toInt() + ((cellW - coverW) / 2)
+            val coverTop = floor(tileBounds.top).toInt()
+            val innerLeft = coverLeft + borderInsetPx
+            val innerTop = coverTop + borderInsetPx
+            val innerRight = coverLeft + coverW - borderInsetPx
+            val innerBottom = coverTop + coverH - borderInsetPx
+            if (innerRight > innerLeft && innerBottom > innerTop) {
+                rects.add(AndroidRect(innerLeft, innerTop, innerRight, innerBottom))
+            }
+        }
+        return rects
+    }
+
+    private fun isInsideAny(x: Int, y: Int, rects: List<AndroidRect>): Boolean {
+        for (i in rects.indices) {
+            val r = rects[i]
+            if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true
+        }
+        return false
+    }
+
+    private fun assertNoScrollableNodes() {
+        compose.onAllNodes(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress) or
+                SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy) or
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) or
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange),
+            useUnmergedTree = true,
+        ).assertCountEquals(0)
+    }
+
+    private fun SemanticsNodeInteraction.assertFullyDisplayed(): SemanticsNodeInteraction {
+        assertIsDisplayed()
+        assertEquals(getUnclippedBoundsInRoot(), getBoundsInRoot())
+        return this
+    }
+
+    private fun decodeRawPng(file: File): Bitmap {
+        assertTrue("Expected screenshot PNG to exist: ${file.absolutePath}", file.isFile && file.length() > 0L)
+        val opts = BitmapFactory.Options().apply {
+            inScaled = false
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return requireNotNull(BitmapFactory.decodeFile(file.absolutePath, opts)) {
+            "Failed to decode screenshot ${file.absolutePath}"
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Deterministic Pure-B&W Cover Fixture & Sample Data
+    // -------------------------------------------------------------------------
+
+    private fun createMonochromeCoverLoader(
+        loadedCounter: AtomicInteger,
+        missingItemId: String? = null,
+    ): EinkCoverLoader {
+        val coverPng = createPureMonochromeCoverPng(width = 140, height = 200)
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (missingItemId != null && req.url.encodedPath.contains("/$missingItemId/")) {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                } else {
+                    loadedCounter.incrementAndGet()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Cache-Control", "private, max-age=86400")
+                        .body(coverPng.toResponseBody("image/png".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+        return EinkCoverLoader(
+            diskCacheDir = tempCoverDir,
+            httpClient = client,
+            sleepFn = {},
+        )
+    }
+
+    private fun createPureMonochromeCoverPng(width: Int, height: Int): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(bmp)
+            canvas.drawColor(PURE_WHITE)
+            val black = Paint().apply {
+                color = PURE_BLACK
+                isAntiAlias = false
+                style = Paint.Style.FILL
+            }
+            // Pure-B&W geometric manga placeholder artwork (spine + title band + inset frame)
+            canvas.drawRect(0f, 0f, 14f, height.toFloat(), black)
+            canvas.drawRect(22f, 20f, (width - 14).toFloat(), 52f, black)
+            canvas.drawRect(22f, 66f, (width - 14).toFloat(), 72f, black)
+            canvas.drawRect(22f, (height - 32).toFloat(), (width - 14).toFloat(), (height - 20).toFloat(), black)
+            val out = ByteArrayOutputStream()
+            check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out))
+            out.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun sampleLibraries(): List<EinkLibrary> = listOf(
+        EinkLibrary(id = "lib-1", name = "本地漫画", providerType = "local"),
+        EinkLibrary(id = "lib-2", name = "115网盘", providerType = "115"),
+        EinkLibrary(id = "lib-3", name = "联合书库", providerType = "union"),
+    )
+
+    private fun sampleHomeTiles(): List<EinkTileModel> = listOf(
+        EinkTileModel("s-1", "钢之炼金术师", "27卷", false, EinkCoverResource.SERIES, "s-1") {},
+        EinkTileModel("s-2", "葬送的芙莉莲", "✓ 13卷", true, EinkCoverResource.SERIES, "s-2") {},
+        EinkTileModel("s-3", "迷宫饭", "14卷", false, EinkCoverResource.SERIES, "s-3") {},
+        EinkTileModel("s-4", "光死去的夏天", "6卷", false, EinkCoverResource.SERIES, "s-4") {},
+        EinkTileModel("s-5", "虫师 完全版", "2版·10卷", false, EinkCoverResource.SERIES, "s-5") {},
+        EinkTileModel("s-6", "横滨购物纪行", "14卷", false, EinkCoverResource.SERIES, "s-6") {},
+    )
+
+    private fun sampleLibraryTiles(): List<EinkTileModel> = listOf(
+        EinkTileModel("s-1", "钢之炼金术师", "2版·27卷", false, EinkCoverResource.SERIES, "s-1") {},
+        EinkTileModel("s-2", "葬送的芙莉莲", "✓ 13卷", true, EinkCoverResource.SERIES, "s-2") {},
+        EinkTileModel("s-3", "迷宫饭", "14卷", false, EinkCoverResource.SERIES, "s-3") {},
+        EinkTileModel("s-4", "光死去的夏天", "6卷", false, EinkCoverResource.SERIES, "s-4") {},
+        EinkTileModel("s-5", "虫师 完全版", "2版·10卷", false, EinkCoverResource.SERIES, "s-5") {},
+        EinkTileModel("s-6", "横滨购物纪行", "14卷", false, EinkCoverResource.SERIES, "s-6") {},
+    )
+
+    private fun sampleDetailBooks(): List<EinkBookItem> = listOf(
+        EinkBookItem(
+            id = "b-1",
+            seriesId = "s-1",
+            name = "Vol.01.cbz",
+            title = "第 1 卷",
+            number = "1",
+            pagesCount = 190,
+            mediaProfile = "DIVINA",
+            readProgress = EinkReadProgress(page = 190, completed = true),
+        ),
+        EinkBookItem(
+            id = "b-2",
+            seriesId = "s-1",
+            name = "Vol.02.cbz",
+            title = "第 2 卷",
+            number = "2",
+            pagesCount = 192,
+            mediaProfile = "DIVINA",
+            readProgress = EinkReadProgress(page = 42, completed = false),
+        ),
+        EinkBookItem(
+            id = "b-3",
+            seriesId = "s-1",
+            name = "Vol.03.cbz",
+            title = "第 3 卷",
+            number = "3",
+            pagesCount = 188,
+            mediaProfile = "DIVINA",
+            readProgress = null,
+        ),
+        EinkBookItem(
+            id = "b-4",
+            seriesId = "s-1",
+            name = "SideStory.epub",
+            title = "外传小说",
+            number = "4",
+            pagesCount = 0,
+            mediaProfile = "EPUB",
+            epubLayout = "reflow",
+        ),
+        EinkBookItem(
+            id = "b-5",
+            seriesId = "s-1",
+            name = "Protected.epub",
+            title = "特典书",
+            number = "5",
+            pagesCount = 0,
+            mediaProfile = "EPUB",
+            epubLayout = "drm",
+        ),
+        EinkBookItem(
+            id = "b-6",
+            seriesId = "s-1",
+            name = "Vol.06.cbz",
+            title = "第 6 卷",
+            number = "6",
+            pagesCount = 0,
+            mediaProfile = "DIVINA",
+            readProgress = null,
+        ),
+    )
+
+    private fun locateEinkResDir(): File {
+        val candidates = listOf(
+            File("src/eink/res"),
+            File("app/src/eink/res"),
+            File("android/app/src/eink/res"),
+        )
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Unable to locate src/eink/res from cwd=${File(".").absolutePath}")
+    }
+
+    private fun screenshot(name: String): File = File(screenshotDirectory, "$name.png")
+
+    private companion object {
+        const val PURE_BLACK = 0xFF000000.toInt()
+        const val PURE_WHITE = 0xFFFFFFFF.toInt()
+        const val TEXT_AA_EXPAND_PX = 2
+        const val QUALIFIER_6_INCH = "zh-rCN-w600dp-h800dp-notnight-mdpi"
+        // 702x936 dp at xhdpi (320dpi, closest standard density to 300PPI) = exact 1404x1872 px
+        const val QUALIFIER_10_3_INCH = "zh-rCN-w702dp-h936dp-notnight-xhdpi"
+
+        val screenshotDirectory = File(
+            System.getProperty("mangaalpha.roborazzi.outputDir") ?: "build/outputs/roborazzi",
+        ).apply { mkdirs() }
+    }
+}
