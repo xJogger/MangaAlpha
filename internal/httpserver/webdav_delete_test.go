@@ -24,7 +24,7 @@ import (
 
 func TestDeleteWebDAVAccountHTTPStatusAndMessages(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "webdav_http.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "webdav_http.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

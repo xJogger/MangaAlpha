@@ -57,7 +57,7 @@ func newEPUBTestFixture(t *testing.T) *epubTestFixture {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "server.sqlite"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "server.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +311,7 @@ func makeComicMangaFixtureEPUB(t *testing.T, withFontObfuscation, withDRM bool) 
 }
 
 func TestEPUBLightNovelStateTransitionAndAdminForceImages(t *testing.T) {
+	t.Parallel()
 	f := newEPUBTestFixture(t)
 	raw := makeLightNovelFixtureEPUB(t)
 	book := f.seedLocalBook("lib-ln", "series-ln", "book-ln", "轻小说.epub", raw, false)
@@ -438,6 +439,7 @@ func TestEPUBLightNovelStateTransitionAndAdminForceImages(t *testing.T) {
 }
 
 func TestEPUBDRMVsFontObfuscationHTTP(t *testing.T) {
+	t.Parallel()
 	f := newEPUBTestFixture(t)
 	fontBook := f.seedLocalBook("lib-drm", "s-drm", "b-font", "FontObf.epub", makeComicMangaFixtureEPUB(t, true, false), false)
 	drmBook := f.seedLocalBook("lib-drm", "s-drm", "b-drm", "Protected.epub", makeComicMangaFixtureEPUB(t, false, true), false)
@@ -470,6 +472,7 @@ func TestEPUBDRMVsFontObfuscationHTTP(t *testing.T) {
 }
 
 func TestEPUBZeroImplicitUnpackingGate(t *testing.T) {
+	t.Parallel()
 	f := newEPUBTestFixture(t)
 	ctx := context.Background()
 	epubRaw := makeLightNovelFixtureEPUB(t)
@@ -538,6 +541,7 @@ func TestEPUBZeroImplicitUnpackingGate(t *testing.T) {
 }
 
 func TestBookFileEndpointAuthRBACNSFWHeadRangeAndKoboPassthrough(t *testing.T) {
+	t.Parallel()
 	f := newEPUBTestFixture(t)
 	ctx := context.Background()
 
@@ -713,6 +717,7 @@ func TestBookFileEndpointAuthRBACNSFWHeadRangeAndKoboPassthrough(t *testing.T) {
 }
 
 func TestBookshelfActivityPreservesProbedEPUBLayoutAndPagesCount(t *testing.T) {
+	t.Parallel()
 	f := newEPUBTestFixture(t)
 	comicBook := f.seedLocalBook("lib-act", "s-act-comic", "b-act-comic", "Vol01.epub", makeComicMangaFixtureEPUB(t, false, false), false)
 	reflowBook := f.seedLocalBook("lib-act", "s-act-reflow", "b-act-reflow", "Novel01.epub", makeLightNovelFixtureEPUB(t), false)

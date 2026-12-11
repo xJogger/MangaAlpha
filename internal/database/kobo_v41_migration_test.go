@@ -8,6 +8,7 @@ import (
 )
 
 func TestKoboV41MigrationOfflineCompatDefaultOnOnce(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "kobo-v41.db")
 	store, err := Open(file)
 	if err != nil {
@@ -67,6 +68,7 @@ func TestKoboV41MigrationOfflineCompatDefaultOnOnce(t *testing.T) {
 }
 
 func TestKoboV41MigrationDeviceFormatVersionAndAliases(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "kobo-v41-alias.db")
 	store, err := Open(file)
 	if err != nil {

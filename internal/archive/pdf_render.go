@@ -25,6 +25,23 @@ import (
 
 const pdfRenderVersion = "pdfium-jpeg-v1"
 
+var (
+	pdfCompilationCacheOnce sync.Once
+	pdfCompilationCache     wazero.CompilationCache
+	pdfInitMu               sync.Mutex
+)
+
+// sharedPDFCompilationCache returns a process-wide in-memory wazero
+// CompilationCache shared across pdfRenderer instances so the embedded PDFium
+// WASM module is compiled once per process. Individual pdfRenderer.close()
+// calls must only close their own pool and never close this shared cache.
+func sharedPDFCompilationCache() wazero.CompilationCache {
+	pdfCompilationCacheOnce.Do(func() {
+		pdfCompilationCache = wazero.NewCompilationCache()
+	})
+	return pdfCompilationCache
+}
+
 type pdfRenderer struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -42,13 +59,16 @@ func newPDFRenderer() *pdfRenderer {
 
 func (r *pdfRenderer) init() {
 	initPool := func(config wazero.RuntimeConfig) (pdfium.Pool, error) {
+		pdfInitMu.Lock()
 		pool, err := webassembly.Init(webassembly.Config{
 			MaxIdle: r.workers, MaxTotal: r.workers,
 			FSConfig: wazero.NewFSConfig(), Stdout: io.Discard, Stderr: io.Discard,
 			RuntimeConfig: config.
+				WithCompilationCache(sharedPDFCompilationCache()).
 				WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
 				WithMemoryLimitPages(4096),
 		})
+		pdfInitMu.Unlock()
 		if err != nil {
 			return nil, err
 		}

@@ -89,6 +89,7 @@ func doIngestHTTP(t *testing.T, handler http.Handler, key, method, target, body 
 }
 
 func TestAgentIngestNotifyAutoMatchAndAdminLogs(t *testing.T) {
+	t.Parallel()
 	_, store, _, scraper, handler, adminKey, _ := setupAgentIngestFixture(t, ingest.Options{
 		DelayUnit:          time.Millisecond,
 		MinAggregateWindow: 5 * time.Millisecond,
@@ -225,6 +226,7 @@ func TestAgentIngestNotifyAutoMatchAndAdminLogs(t *testing.T) {
 }
 
 func TestAgentIngestLibraryErrorsAndGuards(t *testing.T) {
+	t.Parallel()
 	_, store, _, _, handler, adminKey, _ := setupAgentIngestFixture(t, ingest.Options{
 		MaxQueueSize:       1,
 		DelayUnit:          time.Second,
@@ -339,6 +341,7 @@ func TestAgentIngestLibraryErrorsAndGuards(t *testing.T) {
 }
 
 func TestAgentIngestRBACAndManifestAndGuide(t *testing.T) {
+	t.Parallel()
 	_, _, _, _, handler, adminKey, readerKey := setupAgentIngestFixture(t, ingest.Options{})
 
 	// Non-admin user must receive 403 on all ingest & ingest-log endpoints.
@@ -399,6 +402,7 @@ func TestAgentIngestRBACAndManifestAndGuide(t *testing.T) {
 }
 
 func TestAgentIngestCancelOnHideAndDelete(t *testing.T) {
+	t.Parallel()
 	_, store, _, _, handler, adminKey, _ := setupAgentIngestFixture(t, ingest.Options{
 		DelayUnit:          time.Second,
 		MinAggregateWindow: time.Second,

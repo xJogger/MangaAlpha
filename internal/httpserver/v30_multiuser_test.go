@@ -52,7 +52,7 @@ func TestV30MultiUserRBACIsolationAndCodename(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	store, err := database.Open(filepath.Join(tmpDir, "test.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tmpDir, "test.db"))
 	if err != nil {
 		t.Fatalf("database.Open: %v", err)
 	}

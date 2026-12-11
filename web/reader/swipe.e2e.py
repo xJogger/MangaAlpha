@@ -18,6 +18,7 @@ temporary_server = helpers["temporary_server"]
 png_page = helpers["png_page"]
 bubbles_png_pages = helpers["bubbles_png_pages"]
 BUBBLES_BLANK_POINT = helpers["BUBBLES_BLANK_POINT"]
+launch_e2e_browser = helpers["launch_e2e_browser"]
 
 TOTAL_PAGES = 6
 GLOBAL_SETTING = "webui.reader.globalMeta"
@@ -83,6 +84,75 @@ def setup_fixture(context, origin, comic_dir):
     return call, series, books
 
 
+def mobile_context_kwargs(origin, storage_state, viewport, browser_name):
+    kwargs = {
+        "base_url": origin,
+        "storage_state": storage_state,
+        "viewport": viewport,
+        "has_touch": True,
+    }
+    # Playwright Firefox rejects options.is_mobile=True.
+    if browser_name != "firefox":
+        kwargs["is_mobile"] = True
+    return kwargs
+
+
+_DOM_TOUCH_DISPATCH_HELPER_JS = """
+const dispatchSyntheticTouch = (target, type, activePoints, changedPoints) => {
+    const makePoint = (pt) => {
+        if (typeof Touch === 'function') {
+            try {
+                return new Touch({
+                    identifier: pt.id,
+                    target,
+                    clientX: pt.x,
+                    clientY: pt.y,
+                    pageX: pt.x,
+                    pageY: pt.y,
+                    screenX: pt.x,
+                    screenY: pt.y,
+                });
+            } catch (_) {
+                // Fall back to TouchLike object below on WebKit/Firefox.
+            }
+        }
+        return {
+            identifier: pt.id,
+            target,
+            clientX: pt.x,
+            clientY: pt.y,
+            pageX: pt.x,
+            pageY: pt.y,
+            screenX: pt.x,
+            screenY: pt.y,
+        };
+    };
+    const touches = activePoints.map(makePoint);
+    const changed = changedPoints.map(makePoint);
+    if (typeof TouchEvent === 'function' && typeof Touch === 'function' && (!touches.length || touches[0] instanceof Touch) && (!changed.length || changed[0] instanceof Touch)) {
+        try {
+            target.dispatchEvent(new TouchEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                touches,
+                targetTouches: touches,
+                changedTouches: changed,
+            }));
+            return;
+        } catch (_) {
+            // Fall back to Event with TouchList-like arrays below.
+        }
+    }
+    const ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+    Object.defineProperty(ev, 'touches', { value: touches });
+    Object.defineProperty(ev, 'targetTouches', { value: touches });
+    Object.defineProperty(ev, 'changedTouches', { value: changed });
+    target.dispatchEvent(ev);
+};
+"""
+
+
 def cdp_swipe(cdp, start_x, start_y, end_x, end_y, steps=6, step_delay_ms=12):
     cdp.send("Input.dispatchTouchEvent", {
         "type": "touchStart",
@@ -101,6 +171,33 @@ def cdp_swipe(cdp, start_x, start_y, end_x, end_y, steps=6, step_delay_ms=12):
         "type": "touchEnd",
         "touchPoints": [],
     })
+
+
+def dispatch_swipe(page, cdp, start_x, start_y, end_x, end_y, steps=6, step_delay_ms=12):
+    if cdp is not None:
+        cdp_swipe(cdp, start_x, start_y, end_x, end_y, steps=steps, step_delay_ms=step_delay_ms)
+        return
+    page.evaluate(
+        """async ({ startX, startY, endX, endY, steps, stepDelayMs }) => {
+""" + _DOM_TOUCH_DISPATCH_HELPER_JS + """
+            const target = document.elementFromPoint(startX, startY) || document.body;
+            dispatchSyntheticTouch(target, 'touchstart', [{ id: 1, x: startX, y: startY }], [{ id: 1, x: startX, y: startY }]);
+            let lastX = startX;
+            let lastY = startY;
+            for (let step = 1; step <= steps; step++) {
+                const ratio = step / steps;
+                lastX = Math.round(startX + (endX - startX) * ratio);
+                lastY = Math.round(startY + (endY - startY) * ratio);
+                dispatchSyntheticTouch(target, 'touchmove', [{ id: 1, x: lastX, y: lastY }], [{ id: 1, x: lastX, y: lastY }]);
+                await new Promise((r) => setTimeout(r, stepDelayMs));
+            }
+            dispatchSyntheticTouch(target, 'touchend', [], [{ id: 1, x: lastX, y: lastY }]);
+        }""",
+        {
+            "startX": start_x, "startY": start_y, "endX": end_x, "endY": end_y,
+            "steps": steps, "stepDelayMs": step_delay_ms,
+        },
+    )
 
 
 def expect_indicator(page, current_label, rtl, total=TOTAL_PAGES):
@@ -165,18 +262,16 @@ def assert_bottom_horizontal_bar(metrics, rtl):
         assert metrics["currentX"] < metrics["totalX"], f"LTR should place current page on left: {metrics}"
 
 
-def run_mobile_tests(browser, origin, storage_state, call, series, books):
+def run_mobile_tests(browser, origin, storage_state, call, series, books, browser_name="chromium"):
     context = browser.new_context(
-        base_url=origin,
-        storage_state=storage_state,
-        viewport={"width": 390, "height": 844},
-        has_touch=True,
-        is_mobile=True,
+        **mobile_context_kwargs(origin, storage_state, {"width": 390, "height": 844}, browser_name)
     )
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
-    cdp = context.new_cdp_session(page)
+    cdp = context.new_cdp_session(page) if browser_name == "chromium" else None
+    if cdp is None:
+        print(f"SKIP (chromium-only CDP probe: Input.dispatchTouchEvent on {browser_name}; using DOM touch fallback)")
 
     try:
         vol1, vol2 = books("SwipeVolumes")
@@ -199,7 +294,7 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
         expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
         # RTL: swipe left-to-right (dx = +120) -> page advances strictly 1 -> 2 (no double flip)
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
         expect_indicator(page, 2, rtl=True)
         page.wait_for_timeout(150)
@@ -207,17 +302,11 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
 
         # Synthetic trailing click after a short swipe must be eaten (no 2 -> 4 or 2 -> 1 bounce)
         page.evaluate("""() => {
+""" + _DOM_TOUCH_DISPATCH_HELPER_JS + """
             const target = document.querySelector('img[alt="Page #2"]')?.closest('.MuiStack-root')
                 || document.elementFromPoint(195, 422);
-            const makeTouch = (x, y) => new Touch({
-                identifier: 99, target, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
-            });
-            target.dispatchEvent(new TouchEvent('touchstart', {
-                bubbles: true, cancelable: true, touches: [makeTouch(100, 422)], changedTouches: [makeTouch(100, 422)],
-            }));
-            target.dispatchEvent(new TouchEvent('touchend', {
-                bubbles: true, cancelable: true, touches: [], changedTouches: [makeTouch(180, 422)],
-            }));
+            dispatchSyntheticTouch(target, 'touchstart', [{ id: 99, x: 100, y: 422 }], [{ id: 99, x: 100, y: 422 }]);
+            dispatchSyntheticTouch(target, 'touchend', [], [{ id: 99, x: 180, y: 422 }]);
             const clickTarget = document.elementFromPoint(350, 422);
             clickTarget.dispatchEvent(new MouseEvent('click', {
                 bubbles: true, cancelable: true, clientX: 350, clientY: 422,
@@ -237,25 +326,25 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
         page.touchscreen.tap(195, 422)
 
         # RTL: swipe right-to-left (dx = -120) -> page goes back 3 -> 2 -> 1
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 2, rtl=True)
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 1, rtl=True)
 
         # 2. Transition page and volume switching in RTL
         for expected_page in range(2, TOTAL_PAGES + 1):
-            cdp_swipe(cdp, 80, 422, 200, 422)
+            dispatch_swipe(page, cdp, 80, 422, 200, 422)
             expect_indicator(page, expected_page, rtl=True)
         # Swipe past last page -> enters Volume 1 -> Volume 2 transition page
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect(page.get_by_text("Volume 02.cbz").first).to_be_visible()
         # Reverse swipe returns to last page of Volume 1
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect(page.get_by_role("img", name=f"Page #{TOTAL_PAGES}", exact=True)).to_be_visible()
         # Forward twice -> enters transition page, then switches to Volume 2
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect(page.get_by_text("Volume 02.cbz").first).to_be_visible()
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect(page).to_have_url(re.compile(r"/chapter/2$"))
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         expect_indicator(page, 1, rtl=True)
@@ -277,9 +366,9 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
         page.touchscreen.tap(195, 422)
 
         # LTR: right-to-left (dx = -120) -> 1 -> 2 -> 3
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 2, rtl=False)
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 3, rtl=False)
 
         # Verify LTR progress bar thumb moved from left toward right (1 -> 3)
@@ -292,9 +381,9 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
         page.touchscreen.tap(195, 422)
 
         # LTR: left-to-right (dx = +120) -> 3 -> 2 -> 1
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect_indicator(page, 2, rtl=False)
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect_indicator(page, 1, rtl=False)
 
         # 4. Guards: zoomed visualViewport.scale > 1.01 does not turn pages
@@ -304,7 +393,7 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
                 value: { scale: 1.5, width: 390, height: 844, offsetLeft: 0, offsetTop: 0 },
             });
         }""")
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         page.wait_for_timeout(150)
         expect_indicator(page, 1, rtl=False)
 
@@ -323,7 +412,7 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
             return el ? el.scrollWidth - el.clientWidth : 0;
         }""")
         assert overflow > 1, f"expected horizontal overflow for 1200px ORIGINAL page, got {overflow}"
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         page.wait_for_timeout(150)
         expect_indicator(page, 1, rtl=False)
 
@@ -350,18 +439,14 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books):
         context.close()
 
 
-def run_double_page_and_webtoon_tests(browser, origin, storage_state, call, series, books):
+def run_double_page_and_webtoon_tests(browser, origin, storage_state, call, series, books, browser_name="chromium"):
     context = browser.new_context(
-        base_url=origin,
-        storage_state=storage_state,
-        viewport={"width": 1024, "height": 768},
-        has_touch=True,
-        is_mobile=True,
+        **mobile_context_kwargs(origin, storage_state, {"width": 1024, "height": 768}, browser_name)
     )
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
-    cdp = context.new_cdp_session(page)
+    cdp = context.new_cdp_session(page) if browser_name == "chromium" else None
 
     try:
         vol1, _ = books("SwipeVolumes")
@@ -382,19 +467,19 @@ def run_double_page_and_webtoon_tests(browser, origin, storage_state, call, seri
         expect(page.get_by_text(f"{TOTAL_PAGES}/2-1", exact=True).last).to_be_visible()
 
         # RTL double page: swipe left-to-right (dx = +140) moves whole spread 2-1 -> 4-3 (never splits a spread)
-        cdp_swipe(cdp, 250, 380, 390, 380)
+        dispatch_swipe(page, cdp, 250, 380, 390, 380)
         expect(page.get_by_role("img", name="Page #3", exact=True)).to_be_visible()
         expect(page.get_by_role("img", name="Page #4", exact=True)).to_be_visible()
         expect(page.get_by_text(f"{TOTAL_PAGES}/4-3", exact=True).last).to_be_visible()
 
         # Next spread: 4-3 -> 6-5
-        cdp_swipe(cdp, 250, 380, 390, 380)
+        dispatch_swipe(page, cdp, 250, 380, 390, 380)
         expect(page.get_by_role("img", name="Page #5", exact=True)).to_be_visible()
         expect(page.get_by_role("img", name="Page #6", exact=True)).to_be_visible()
         expect(page.get_by_text(f"{TOTAL_PAGES}/6-5", exact=True).last).to_be_visible()
 
         # Reverse swipe returns whole spread 6-5 -> 4-3
-        cdp_swipe(cdp, 650, 380, 510, 380)
+        dispatch_swipe(page, cdp, 650, 380, 510, 380)
         expect(page.get_by_text(f"{TOTAL_PAGES}/4-3", exact=True).last).to_be_visible()
 
         # WEBTOON mode: horizontal swipe must NOT flip pages
@@ -405,7 +490,7 @@ def run_double_page_and_webtoon_tests(browser, origin, storage_state, call, seri
         page.goto(f"/reader/series/{series['SwipeVolumes']}/book/{vol1['id']}")
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         before = page.get_by_text(re.compile(rf"^{TOTAL_PAGES}/\d+$")).last.text_content()
-        cdp_swipe(cdp, 250, 380, 420, 380)
+        dispatch_swipe(page, cdp, 250, 380, 420, 380)
         page.wait_for_timeout(150)
         after = page.get_by_text(re.compile(rf"^{TOTAL_PAGES}/\d+$")).last.text_content()
         assert before == after, (before, after)
@@ -452,18 +537,14 @@ def _bubble_client_point(page, alt, nx, ny):
     return point["x"], point["y"]
 
 
-def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books):
+def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books, browser_name="chromium"):
     context = browser.new_context(
-        base_url=origin,
-        storage_state=storage_state,
-        viewport={"width": 390, "height": 844},
-        has_touch=True,
-        is_mobile=True,
+        **mobile_context_kwargs(origin, storage_state, {"width": 390, "height": 844}, browser_name)
     )
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
-    cdp = context.new_cdp_session(page)
+    cdp = context.new_cdp_session(page) if browser_name == "chromium" else None
     popup = page.locator('[data-reader-bubble-popup="true"]')
 
     series_id = series["SwipeBubbles"]
@@ -484,22 +565,12 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         # suppression is still exercised separately with real CDP swipes.
         page.evaluate(
             """({ x, y }) => {
+""" + _DOM_TOUCH_DISPATCH_HELPER_JS + """
                 const target = document.querySelector('img[alt="Page #1"]');
                 if (!target) throw new Error('missing Page #1 image');
-                const touch = new Touch({
-                    identifier: 1, target, clientX: x, clientY: y,
-                    pageX: x, pageY: y, screenX: x, screenY: y,
-                });
-                const init = {
-                    bubbles: true, cancelable: true, composed: true,
-                    touches: [touch], targetTouches: [touch], changedTouches: [touch],
-                };
-                target.dispatchEvent(new TouchEvent('touchstart', init));
+                dispatchSyntheticTouch(target, 'touchstart', [{ id: 1, x, y }], [{ id: 1, x, y }]);
                 window.__bubbleLongPressEnd = () => {
-                    target.dispatchEvent(new TouchEvent('touchend', {
-                        bubbles: true, cancelable: true, composed: true,
-                        touches: [], targetTouches: [], changedTouches: [touch],
-                    }));
+                    dispatchSyntheticTouch(target, 'touchend', [], [{ id: 1, x, y }]);
                 };
             }""",
             {"x": x, "y": y},
@@ -613,7 +684,7 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         expect_indicator(page, 1, rtl=True, total=4)
         expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         page.wait_for_timeout(150)
         expect_indicator(page, 1, rtl=True, total=4)
         expect(popup).to_be_visible()
@@ -622,16 +693,16 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         expect(popup).not_to_be_visible()
         page.wait_for_timeout(1000)
 
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect_indicator(page, 2, rtl=True, total=4)
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 1, rtl=True, total=4)
 
         # 4. A normal swipe moves past the long-press threshold and must not open the popup.
-        cdp_swipe(cdp, 80, 422, 200, 422)
+        dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect_indicator(page, 2, rtl=True, total=4)
         expect(popup).not_to_be_visible()
-        cdp_swipe(cdp, 280, 422, 160, 422)
+        dispatch_swipe(page, cdp, 280, 422, 160, 422)
         expect_indicator(page, 1, rtl=True, total=4)
 
         # 5. Pinch-zoom (visualViewport.scale > 1) shields both tap and long-press bubble triggers.
@@ -676,16 +747,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="reader-swipe-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin:
-            browser = playwright.chromium.launch(args=["--no-proxy-server"])
+            browser_name, browser = launch_e2e_browser(playwright)
             setup_ctx = browser.new_context(base_url=origin, viewport={"width": 390, "height": 844})
             call, series, books = setup_fixture(setup_ctx, origin, root / "comic")
             storage_state = setup_ctx.storage_state()
 
-            run_mobile_tests(browser, origin, storage_state, call, series, books)
+            run_mobile_tests(browser, origin, storage_state, call, series, books, browser_name=browser_name)
             print("PASS mobile default bottom bar, RTL/LTR swipe, click guard, volume transition, zoom/overflow guards, and override")
-            run_double_page_and_webtoon_tests(browser, origin, storage_state, call, series, books)
+            run_double_page_and_webtoon_tests(browser, origin, storage_state, call, series, books, browser_name=browser_name)
             print("PASS double-page spread swipe and webtoon no-op guard")
-            run_bubble_gesture_tests(browser, origin, storage_state, call, series, books)
+            run_bubble_gesture_tests(browser, origin, storage_state, call, series, books, browser_name=browser_name)
             print("PASS mobile bubble toggle, tap/long-press magnifier, gesture suppression, and pinch shield")
             setup_ctx.close()
             browser.close()

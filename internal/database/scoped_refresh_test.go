@@ -13,6 +13,7 @@ import (
 )
 
 func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
@@ -158,6 +159,7 @@ func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
 }
 
 func TestCommitScopedRefreshOneShotAndOneshotsDirectory(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	if err := store.UpsertLibrary(ctx, Library{
@@ -207,6 +209,7 @@ func TestCommitScopedRefreshOneShotAndOneshotsDirectory(t *testing.T) {
 }
 
 func TestCommitScopedRefreshCrossDirectoryMovePreservesStateAndRollups(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
@@ -329,6 +332,7 @@ func TestCommitScopedRefreshCrossDirectoryMovePreservesStateAndRollups(t *testin
 }
 
 func TestCommitScopedRefreshPreconditionGuards(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "vis", true)
@@ -356,6 +360,7 @@ func TestCommitScopedRefreshPreconditionGuards(t *testing.T) {
 }
 
 func TestExternalIngestLogsRingBuffer200AndSanitization(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 
@@ -395,6 +400,7 @@ func TestExternalIngestLogsRingBuffer200AndSanitization(t *testing.T) {
 }
 
 func TestExternalIngestLogsCancelActiveTransitionsOnlyActiveAndSanitizesReason(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 

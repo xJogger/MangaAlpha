@@ -8,8 +8,9 @@ import (
 )
 
 func TestV33ReadingActivityGrouping(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "activity.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "activity.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +128,9 @@ VALUES('other','a-1','edition-a',0,'2026-02-01T14:30:00Z')`)
 }
 
 func TestV33ReadProgressUsesSavedIndexAndMirrorsFinalValues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "progress.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "progress.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

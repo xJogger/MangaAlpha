@@ -203,6 +203,15 @@
 - **破坏后果**：外部增量入库期间管理员手动启动多源刮削被 `ErrBusy` 阻塞或任务页被微任务记录刷屏；普通单行本作品被误匹配到完全版/新装版等不同版本的卷目与封面。
 - **守卫单测**：`TestIngestMicroScrapeOfflineProtectsManualAndAlignsNewVolumeWithoutScrapeRuns`、`TestIngestMicroScrapeQueuesDuringActiveManualScrapeAndResumes`、`TestIngestMicroScrapeYieldsImmediatelyToStartMultiScrapeWithoutErrBusy`、`TestIngestMicroScrapeBoundedCapAndCloseSafety`（`internal/extmeta/manager_ingest_scrape_test.go`）、`TestArchiveBookRelationsIsolatesVersion1010FromAutomaticRelated`（`internal/bangumi/book_relations_test.go`）、`TestMatchBooksToSeriesRelationsMixed1003AndConditional1010And2AGuardrail`（`internal/bangumi/volume_match_test.go`）、`TestTankobonBackfillV5PassesSeriesContextForEdition1010AndProtectsManual`（`internal/bangumi/tankobon_backfill_test.go`）。
 
+### 5.8 PDFium WASM 进程级 `wazero.CompilationCache` 共享与单例生命周期契约
+- **隐藏假设**：
+  - `internal/archive/pdf_render.go` 通过包级 `sync.Once` 单例 `sharedPDFCompilationCache()` 维护唯一的进程内内存编译缓存（`wazero.NewCompilationCache()`），在 `pdfRenderer.init()` 中通过 `config.WithCompilationCache(sharedPDFCompilationCache())` 挂载（并以 `pdfInitMu` 避免并行初始化期重复 JIT 编译同一十几 MB PDFium WASM 模块）。
+  - **独立关闭边界**：单个 `pdfRenderer.close()` 仅取消自身 `r.ctx` 并关闭自身的 `r.pool`，**严禁调用共享 `pdfCompilationCache.Close(...)`**，否则会导致同进程内其他并发或后续新建的 `pdfRenderer` / `archive.Service` 渲染失败或崩溃。
+  - **测试库隔离与迁移红线**：`database.OpenTestStore`（`internal/database/testopen.go`）受 `testing.Testing()` 强制守卫，仅允许在测试进程内基于一次完整 `Open()` + `PRAGMA wal_checkpoint(TRUNCATE)` + `Close()` 生成的内存样板字节克隆隔离库；任何生产代码路径不得调用，且专门验证 Schema 初始化、旧库升级迁移、触发器漂移修复、`PRAGMA cache_size` 池恢复与 `1B` 首次回填的测试必须继续直调原始 `database.Open()`。
+- **易冲突改动**：在 `pdfRenderer.init()` 中移除 `WithCompilationCache(sharedPDFCompilationCache())`；在 `pdfRenderer.close()` 中误调用 `pdfCompilationCache.Close(...)` 或 `sharedPDFCompilationCache().Close(...)`；在生产代码引入对 `database.OpenTestStore` 的调用或把迁移/漂移单测改走样板克隆。
+- **破坏后果**：`-race` 单测与多实例启停反复重复 JIT 编译 PDFium WASM 模块导致耗时暴涨至 10+ 分钟；误关全局编译缓存会导致关闭单个 `archive.Service` 后同进程后续全部 PDF 渲染失败；绕过 `database.Open()` 测试迁移会让 Schema/触发器回归漏测。
+- **守卫单测**：`TestPDFSharedCompilationCacheAcrossIndependentRenderers`（`internal/archive/pdf_test.go`）、`TestOpenTestStoreMatchesFreshOpenAndIsolatesState`（`internal/database/testopen_test.go`）、`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`，静态校验 `pdf_render.go` 挂载 `WithCompilationCache(sharedPDFCompilationCache())`、`pdfRenderer.close()` 严禁关闭 `pdfCompilationCache`，且生产代码严禁调用 `OpenTestStore`）。
+
 ---
 
 ## 6. 前端模块化、阅读器与 Android 桥接契约

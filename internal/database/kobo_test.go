@@ -10,6 +10,7 @@ import (
 )
 
 func TestKoboMigrationPreservesOrganization(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "upgrade.db")
 	store, err := Open(file)
 	if err != nil {
@@ -73,7 +74,8 @@ DROP TABLE kobo_comic_page_maps;`, col.ID); err != nil {
 }
 
 func TestKoboOrganizationVisibilityAndDeviceIsolation(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "kobo.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +192,8 @@ func TestKoboOrganizationVisibilityAndDeviceIsolation(t *testing.T) {
 }
 
 func TestKoboUploadProgressEntitlementsAndUserCleanup(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "uploads.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "uploads.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

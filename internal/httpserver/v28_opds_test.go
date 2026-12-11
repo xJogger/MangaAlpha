@@ -89,7 +89,7 @@ func assertValidXML(t *testing.T, body string) {
 func TestV28OPDSDualEntrypointsForKOReaderAndKomga(t *testing.T) {
 	dir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	store, err := database.Open(filepath.Join(dir, "v28.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "v28.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

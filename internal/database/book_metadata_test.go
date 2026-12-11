@@ -12,8 +12,9 @@ import (
 )
 
 func TestBookMetadataLocksBindingsSearchAndOrder(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "fixture.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "fixture.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,8 +179,9 @@ SELECT COUNT(*) FROM books_search_fts f JOIN books b ON b.rowid=f.rowid WHERE f.
 }
 
 func TestSeriesOneShotOverrideTracksBookCount(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "fixture.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "fixture.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,8 +240,9 @@ func TestSeriesOneShotOverrideTracksBookCount(t *testing.T) {
 }
 
 func TestSeriesScrapePreservesBangumiAndComicInfoOnlyFillsBlanks(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "fixture.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "fixture.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,8 +309,9 @@ func TestSeriesScrapePreservesBangumiAndComicInfoOnlyFillsBlanks(t *testing.T) {
 }
 
 func TestClearSeriesExternalBindingClearsChildBooksSafely(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "clear_ext_books.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "clear_ext_books.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,8 +417,9 @@ func TestClearSeriesExternalBindingClearsChildBooksSafely(t *testing.T) {
 }
 
 func TestCommitLibraryScanCarriesPasswordBindingsAndSeriesThumbnails(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "scan_carry.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "scan_carry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,8 +485,9 @@ INSERT INTO scan_books_staging(run_id,id,series_id,library_id,file_id,parent_cid
 }
 
 func TestTrackerSnapshotAndReadingActivityEffectiveOneShotAndNumberSort(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "tracker_eff.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "tracker_eff.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

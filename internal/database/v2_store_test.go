@@ -7,7 +7,8 @@ import (
 )
 
 func TestAuthLifecycle(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "auth.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "auth.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,8 @@ func TestAuthLifecycle(t *testing.T) {
 }
 
 func TestMetadataLocksAndSearchFilters(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -183,14 +183,43 @@ STATUS = {"FAIL": "🔴 FAIL", "REGRESSION": "🔴 REGRESSION", "IMPROVED": "�
           "OK": "✅ OK", "SKIPPED": "SKIPPED"}
 
 
-def markdown_report(report):
+def exit_code_for_report(report, timing_regression_policy="fail"):
+    status = report.get("status")
+    if status == "FAIL":
+        return 1
+    if status == "REGRESSION":
+        return 0 if timing_regression_policy == "warn" else 1
+    return 0
+
+
+def markdown_report(report, timing_regression_policy="fail"):
     def cell(value):
         return "—" if value is None else f"{value:.2f}"
 
-    lines = [
+    warn_regression = (
+        timing_regression_policy == "warn" and report.get("status") == "REGRESSION"
+    )
+    lines = []
+    if warn_regression:
+        regressed = [row for row in report.get("metrics", []) if row.get("status") == "REGRESSION"]
+        lines += [
+            "> [!WARNING]",
+            "> **云端耗时波动黄牌（`--timing-regression-policy=warn`）**：全部结构性门禁（零隐式拆包、禁整包 GET、零 HTTP 5xx 等）已 **100% 通过**，仅以下耗时分位数指标超出回归阈值，已降级为黄牌提示（退出码 `0`）；请在独占算力/固定硬件环境复核：",
+        ]
+        for row in regressed:
+            label = f'{row["profile"]} / {row["scenario"]} / {row["metric"]} ({row["unit"]})'
+            a, b = ((row.get(v) or {}).get("p95") for v in ("baseline", "candidate"))
+            lines.append(
+                f'> - `{label}`：基线 P95 `{cell(a)}` → 当前 P95 `{cell(b)}` '
+                f'（Δms `{cell(row.get("deltaMs"))}` · Δ% `{cell(row.get("deltaPct"))}%` · 阈值 {row.get("threshold", "—")}）'
+            )
+        lines.append("")
+
+    header_status = "🟡 REGRESSION (WARN)" if warn_regression else STATUS[report["status"]]
+    lines += [
         "# MangaAlpha 性能回归",
         "",
-        f'规模 **{report["scale"]}** · {report["rounds"]} 轮 · {STATUS[report["status"]]}',
+        f'规模 **{report["scale"]}** · {report["rounds"]} 轮 · {header_status}',
         "",
         "| 场景 / 指标 | 基线 P95 | 当前 P95 | Δms | Δ% | 阈值 | 状态 |",
         "| --- | ---: | ---: | ---: | ---: | --- | --- |",
@@ -1111,6 +1140,12 @@ def arguments(argv=None):
     parser.add_argument("--startup-timeout", type=positive, default=180, help="server readiness timeout, seconds")
     parser.add_argument("--out-json", type=Path)
     parser.add_argument("--out-md", type=Path)
+    parser.add_argument(
+        "--timing-regression-policy",
+        choices=("fail", "warn"),
+        default="fail",
+        help="how to handle timing-only REGRESSION when all structural gates pass (default: fail)",
+    )
     args = parser.parse_args(argv)
     if args.scale and (not args.perfseed_bin or not args.cache_dir):
         parser.error("--scale requires --cache-dir and --perfseed-bin")
@@ -1161,14 +1196,14 @@ def main(argv=None):
         signal.signal(signum, stop)
     try:
         report = benchmark(args)
-        rendered = markdown_report(report)
+        rendered = markdown_report(report, timing_regression_policy=args.timing_regression_policy)
         if args.out_json:
             args.out_json.write_text(json_report(report), encoding="utf-8")
         if args.out_md:
             args.out_md.write_text(rendered, encoding="utf-8")
         else:
             print(rendered, end="")
-        return int(report["status"] in ("FAIL", "REGRESSION"))
+        return exit_code_for_report(report, args.timing_regression_policy)
     except Interrupted as stopped:
         return 128 + stopped.args[0]
     except BenchError as error:

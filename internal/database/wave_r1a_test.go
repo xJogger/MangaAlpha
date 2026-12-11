@@ -11,7 +11,7 @@ import (
 
 func openR1AStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := Open(filepath.Join(t.TempDir(), "catalog.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "catalog.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,6 +232,7 @@ ELSE 'aardvark.cbz' END WHERE series_id='work'`)
 }
 
 func TestR1ALegacyMigrationAndScanOrder(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	store, err := Open(path)
@@ -336,6 +337,7 @@ VALUES('multi',NULL,'["lib","other"]','force','done','');`)
 }
 
 func TestR1ASparseBindingsAndCoverSourceDeletion(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
@@ -503,6 +505,7 @@ VALUES('work-book-b','sqlite-blob://primary/open-book/stale')`)
 }
 
 func TestR1AMetadataChainVersionStateMachine(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, id := range []string{"configured", "default", "unrelated", "member"} {
@@ -638,6 +641,7 @@ func TestR1AMetadataChainVersionStateMachine(t *testing.T) {
 }
 
 func TestV42ChainReminderHiddenLibraryRestoreDismissAndOneTimeMigration(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "chain_v42.db")
 	store, err := Open(dbPath)
@@ -759,6 +763,7 @@ func TestV42ChainReminderHiddenLibraryRestoreDismissAndOneTimeMigration(t *testi
 }
 
 func TestR1AUnionMetadataQueueIsScopedAndTracksRemovedWinner(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, id := range []string{"upper", "lower", "other-source", "unrelated"} {
@@ -847,6 +852,7 @@ SELECT union_book_id FROM union_book_sources WHERE source_book_id='upper-work-bo
 }
 
 func TestR1AMetadataWritesAreDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)

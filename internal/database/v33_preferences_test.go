@@ -26,6 +26,7 @@ VALUES(?,?,?,?,?,'','',100,1,?,?,'scan')`, bookID, seriesID, libraryID, bookID, 
 }
 
 func TestV33HiddenLibrariesMigrationAndVisibility(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(filepath.Join(t.TempDir(), "preferences.db"))
 	if err != nil {
@@ -174,8 +175,9 @@ func TestV33HiddenLibrariesMigrationAndVisibility(t *testing.T) {
 }
 
 func TestV33AdminShowNSFWWritesAreAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "nsfw.db"))
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "nsfw.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

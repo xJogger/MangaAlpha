@@ -20,6 +20,7 @@ import (
 )
 
 func TestMetadataChainHTTPImportedCoverSurvivesSourceDeletion(t *testing.T) {
+	t.Parallel()
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "fixture-owner", "FixturePassword123!"); err != nil {
@@ -247,6 +248,7 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 }
 
 func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
+	t.Parallel()
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "fixture-owner", "FixturePassword123!"); err != nil {

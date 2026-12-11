@@ -32,7 +32,7 @@ import (
 
 func TestV2AuthAndMihonKomgaContract(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "test.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

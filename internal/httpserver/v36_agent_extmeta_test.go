@@ -298,6 +298,7 @@ INSERT INTO BOOK_METADATA VALUES ('kb1','Vol 1 Title','Vol 1 Sum','1',1.0,'2024-
 }
 
 func TestV36AgentExtMetaAuthAndReadOnlyBoundary(t *testing.T) {
+	t.Parallel()
 	env := setupV36AgentExtMetaEnv(t, nil)
 
 	routes := []struct {
@@ -344,6 +345,7 @@ func TestV36AgentExtMetaAuthAndReadOnlyBoundary(t *testing.T) {
 }
 
 func TestV36AgentExtMetaSourcesChainAndCandidateSanitization(t *testing.T) {
+	t.Parallel()
 	env := setupV36AgentExtMetaEnv(t, nil)
 
 	// 1. GET /api/agent/v1/metadata/sources (all + kind filter + strict redaction)
@@ -529,6 +531,7 @@ func TestV36AgentExtMetaSourcesChainAndCandidateSanitization(t *testing.T) {
 }
 
 func TestV36AgentExtMetaBindingsBatchAndHiddenProtection(t *testing.T) {
+	t.Parallel()
 	env := setupV36AgentExtMetaEnv(t, nil)
 	ctx := t.Context()
 
@@ -779,6 +782,7 @@ func TestV36AgentExtMetaBindingsBatchAndHiddenProtection(t *testing.T) {
 }
 
 func TestV36AgentExtMetaSanitizeSafeURLTrailingDot(t *testing.T) {
+	t.Parallel()
 	blocked := []string{
 		"http://localhost./admin",
 		"http://LOCALHOST../admin",
@@ -799,6 +803,7 @@ func TestV36AgentExtMetaSanitizeSafeURLTrailingDot(t *testing.T) {
 }
 
 func TestV36AgentExtMetaScrapeJobsCancelManifestOverviewAndGuide(t *testing.T) {
+	t.Parallel()
 	onlineEntered := make(chan struct{}, 1)
 	blockingTransport := bangumiTestTransport(func(r *http.Request) (*http.Response, error) {
 		select {

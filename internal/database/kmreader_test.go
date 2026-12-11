@@ -12,6 +12,7 @@ import (
 )
 
 func TestOnDeckBooksQueryPlanAndSemantics(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, lib := range []Library{
@@ -182,8 +183,9 @@ VALUES('s-ready-new-book-b','v1',42,'[]','2026-01-01','2026-01-01')`)
 }
 
 func TestAPIKeyAtomicUserEnabledAndUniqueComment(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "apikey-atomic.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "apikey-atomic.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,8 +247,9 @@ func TestAPIKeyAtomicUserEnabledAndUniqueComment(t *testing.T) {
 }
 
 func TestKMReaderCatalogSortAliasAndUnpagedCaps(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "sort-alias-cap.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "sort-alias-cap.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

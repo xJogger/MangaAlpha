@@ -9,7 +9,8 @@ import (
 )
 
 func TestProgressTombstonesAndLargeLibraryUnpagedBooks(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "tombstone.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "tombstone.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +92,8 @@ func TestProgressTombstonesAndLargeLibraryUnpagedBooks(t *testing.T) {
 }
 
 func TestChunkedBatchLookupsExceedingSQLiteVarLimit(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "chunk.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "chunk.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

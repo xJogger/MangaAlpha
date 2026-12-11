@@ -29,7 +29,7 @@ import (
 
 func TestV22KohariaCollectionsReadListsSSEGzipAndIcons(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "v22.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "v22.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ VALUES(?,?,'lib1',?,'p',?,512,'pk',1,?,?,'scan')`, s.id+"-b1", s.id, "f-"+s.id+"
 
 func TestWriteDBErrorCanceledTimeoutAndLogging(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "cancel.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "cancel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

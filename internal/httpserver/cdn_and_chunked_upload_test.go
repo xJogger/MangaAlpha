@@ -127,6 +127,7 @@ func buildLargeEPUBFixture(t *testing.T, minBytes int) []byte {
 }
 
 func TestMetadataChunkedUploadFullLifecycle(t *testing.T) {
+	t.Parallel()
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "owner", "FixturePassword123!"); err != nil {
@@ -464,6 +465,7 @@ func TestMetadataChunkedUploadFullLifecycle(t *testing.T) {
 }
 
 func TestKoboSendChunkedUploadFullLifecycle(t *testing.T) {
+	t.Parallel()
 	f := newKoboHTTPFixture(t)
 	const owner = "fixture-owner"
 	const other = "fixture-other"
@@ -674,6 +676,7 @@ VALUES('fill-at-complete',?,'old.epub','Old','old',?,1,1)`, database.PrimaryAdmi
 }
 
 func TestCloudflareTrustedProxiesAndHTTPSDetection(t *testing.T) {
+	t.Parallel()
 	checker := newTrustedProxyChecker("default,cloudflare")
 
 	// Cloudflare IPv4 + IPv6 + default private/loopback are trusted; public visitor IP is not.
@@ -849,6 +852,7 @@ func TestCloudflareTrustedProxiesAndHTTPSDetection(t *testing.T) {
 }
 
 func TestCDNCacheControlIsolationAndStaticETag(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if err := f.store.UpsertLibrary(t.Context(), database.Library{
@@ -1022,6 +1026,7 @@ func (w *flushCaptureWriter) Flush() {
 }
 
 func TestChunkedUploadSessionPoolIsolationAndPendingQuota(t *testing.T) {
+	t.Parallel()
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "owner", "FixturePassword123!"); err != nil {
@@ -1266,6 +1271,7 @@ func TestChunkedUploadSessionPoolIsolationAndPendingQuota(t *testing.T) {
 }
 
 func TestDefaultProxyRejectsSpoofedCloudflareHeaders(t *testing.T) {
+	t.Parallel()
 	// Default FK115_TRUSTED_PROXIES="" (and "default"): loopback/private reverse proxy is trusted
 	// for standard XFF/XFP, but MUST ignore CF-Connecting-IP and CF-Visitor.
 	for _, rawCfg := range []string{"", "default"} {
@@ -1348,6 +1354,7 @@ func TestDefaultProxyRejectsSpoofedCloudflareHeaders(t *testing.T) {
 }
 
 func TestCleanupMetadataUploadsCleansKoboWithoutExtmetaTmp(t *testing.T) {
+	t.Parallel()
 	srv, store, _ := newV27TestServer(t, "")
 	koboSvc, err := kobo.NewService(t.Context(), srv.runtime.DataDir, store, srv.archive)
 	if err != nil {
@@ -1378,6 +1385,7 @@ func TestCleanupMetadataUploadsCleansKoboWithoutExtmetaTmp(t *testing.T) {
 }
 
 func TestChunkedUploadPartSizeTooLargeAndCompleteRetry(t *testing.T) {
+	t.Parallel()
 	srv, store, bgm := newV27TestServer(t, "")
 	ctx := t.Context()
 	if _, err := store.ClaimAdmin(ctx, "owner", "FixturePassword123!"); err != nil {

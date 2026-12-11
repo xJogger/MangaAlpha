@@ -326,6 +326,86 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 	if len(directBeginTxHits) > 0 {
 		t.Fatalf("production files must use Store.WithTx instead of .DB().BeginTx(: %s", strings.Join(directBeginTxHits, ", "))
 	}
+
+	// 5. §5.8 PDFium WASM process-wide wazero.CompilationCache lifecycle contract:
+	//    internal/archive/pdf_render.go must attach sharedPDFCompilationCache() in init()
+	//    and pdfRenderer.close() must never close the shared compilation cache.
+	pdfRenderPath := filepath.Join(repoRoot, "internal", "archive", "pdf_render.go")
+	pdfRenderRaw, err := os.ReadFile(pdfRenderPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", pdfRenderPath, err)
+	}
+	pdfRenderSrc := string(pdfRenderRaw)
+	for _, want := range []string{
+		"wazero.NewCompilationCache()",
+		"WithCompilationCache(sharedPDFCompilationCache())",
+	} {
+		if !strings.Contains(pdfRenderSrc, want) {
+			t.Fatalf("internal/archive/pdf_render.go must contain %q (§5.8)", want)
+		}
+	}
+	pdfFset := token.NewFileSet()
+	pdfAST, err := parser.ParseFile(pdfFset, pdfRenderPath, pdfRenderRaw, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", pdfRenderPath, err)
+	}
+	foundPDFClose := false
+	for _, decl := range pdfAST.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "close" || fn.Recv == nil || fn.Body == nil {
+			continue
+		}
+		foundPDFClose = true
+		start := pdfFset.Position(fn.Body.Pos()).Offset
+		end := pdfFset.Position(fn.Body.End()).Offset
+		if start >= 0 && end > start && end <= len(pdfRenderRaw) {
+			closeBody := string(pdfRenderRaw[start:end])
+			if strings.Contains(closeBody, "pdfCompilationCache") || strings.Contains(closeBody, "sharedPDFCompilationCache") {
+				t.Fatalf("internal/archive/pdf_render.go pdfRenderer.close() must never close the shared wazero.CompilationCache (§5.8)")
+			}
+		}
+	}
+	if !foundPDFClose {
+		t.Fatalf("internal/archive/pdf_render.go: pdfRenderer.close() not found")
+	}
+
+	// 6. §5.8 Production Go files (excluding internal/database/testopen.go) must never call OpenTestStore.
+	var openTestStoreHits []string
+	for _, dirName := range []string{"internal", "cmd", "mobile"} {
+		dirPath := filepath.Join(repoRoot, dirName)
+		if _, err := os.Stat(dirPath); os.IsNotExist(err) {
+			continue
+		}
+		if err := filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == "internal/database/testopen.go" {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(string(raw), "OpenTestStore") {
+				openTestStoreHits = append(openTestStoreHits, relSlash)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", dirPath, err)
+		}
+	}
+	if len(openTestStoreHits) > 0 {
+		t.Fatalf("production files must never call database.OpenTestStore: %s", strings.Join(openTestStoreHits, ", "))
+	}
 }
 
 func TestInvariantsFeedbackAndIngestGates(t *testing.T) {

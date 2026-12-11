@@ -124,6 +124,7 @@ func pdfFixtureFast(t *testing.T, raw []byte, page int) ([]byte, string) {
 }
 
 func TestPDFJPEGAndIndexPersistence(t *testing.T) {
+	t.Parallel()
 	jpg := pdfFixtureJPEG(t)
 	p := pdfFixtureBase("q 0 0 200 300 re W n 200 0 0 300 0 0 cm /I#6d Do Q",
 		"/Resources << /XObject << /Im 5 0 R >> >>", "")
@@ -165,6 +166,7 @@ func TestPDFJPEGAndIndexPersistence(t *testing.T) {
 }
 
 func TestPDFFlateColorsAndRotate(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, space, params string
 		raw                 []byte
@@ -196,6 +198,7 @@ func TestPDFFlateColorsAndRotate(t *testing.T) {
 }
 
 func TestPDFFlatePackedSamples(t *testing.T) {
+	t.Parallel()
 	const gray = "/DeviceGray"
 	const indexed = "[/Indexed /DeviceRGB 3 <ff000000ff000000ffff00ff>]"
 	const indexed16 = "[/Indexed /DeviceGray 15 <000102030405060708090a0b0c0d0e0f>]"
@@ -246,6 +249,7 @@ func TestPDFFlatePackedSamples(t *testing.T) {
 }
 
 func TestPDFFlatePackedFallback(t *testing.T) {
+	t.Parallel()
 	store, service, book, file := comicInfoFixture(t, "")
 	for _, tc := range []struct {
 		name, dict, placement string
@@ -295,6 +299,7 @@ func pdfFixtureBits(bits string) []byte {
 }
 
 func TestPDFCCITT(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		k    int
@@ -318,6 +323,7 @@ func TestPDFCCITT(t *testing.T) {
 }
 
 func TestPDFCrossReferenceStreamsAndRevisions(t *testing.T) {
+	t.Parallel()
 	for _, hybrid := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hybrid=%t", hybrid), func(t *testing.T) {
 			p := newPDFFixture()
@@ -379,6 +385,7 @@ func TestPDFCrossReferenceStreamsAndRevisions(t *testing.T) {
 }
 
 func TestPDFNestedFormsAndBlank(t *testing.T) {
+	t.Parallel()
 	for _, depth := range []int{6, 12} {
 		t.Run(fmt.Sprint(depth), func(t *testing.T) {
 			jpg := pdfFixtureJPEG(t)
@@ -422,6 +429,7 @@ func (r *pdfCountingReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestPDFReadsOnlyTargetRanges(t *testing.T) {
+	t.Parallel()
 	jpg := pdfFixtureJPEG(t)
 	p := newPDFFixture()
 	p.add("<< /Type /Catalog /Pages 2 0 R >>")
@@ -540,6 +548,7 @@ func pdfFixtureScattered(t *testing.T, balanced bool, rootCount int) *pdfFixture
 }
 
 func TestPDFScatteredPagesReadOnlyTargetBlocks(t *testing.T) {
+	t.Parallel()
 	for _, topology := range []string{"flat", "balanced"} {
 		t.Run(topology, func(t *testing.T) {
 			p := pdfFixtureScattered(t, topology == "balanced", pdfScatteredPages)
@@ -619,6 +628,7 @@ func TestPDFScatteredPagesReadOnlyTargetBlocks(t *testing.T) {
 }
 
 func TestPDFScatteredPagesInvalidCounts(t *testing.T) {
+	t.Parallel()
 	t.Run("invalid root count uses eager index", func(t *testing.T) {
 		p := pdfFixtureScattered(t, false, 0)
 		doc, err := openPDF(pdfFixtureReader(t, p.Bytes()))
@@ -670,6 +680,7 @@ func TestPDFScatteredPagesInvalidCounts(t *testing.T) {
 }
 
 func TestPDFScatteredPagesProbeReturnsRangeError(t *testing.T) {
+	t.Parallel()
 	p := pdfFixtureScattered(t, false, pdfScatteredPages)
 	size := int64(p.Len())
 	rangeReader := &pdfRangeReader{
@@ -690,6 +701,7 @@ func TestPDFScatteredPagesProbeReturnsRangeError(t *testing.T) {
 }
 
 func TestPDFPageAtFallsThroughToSubtrees(t *testing.T) {
+	t.Parallel()
 	p := newPDFFixture()
 	p.add("<< /Type /Catalog /Pages 2 0 R >>")
 	p.add("<< /Type /Pages /Kids 7 0 R /Count 8 0 R /MediaBox [0 0 200 300] >>")
@@ -721,6 +733,7 @@ func TestPDFPageAtFallsThroughToSubtrees(t *testing.T) {
 }
 
 func TestPDFRenderAndCache(t *testing.T) {
+	t.Parallel()
 	jpg := pdfFixtureJPEG(t)
 	p := pdfFixtureBase("q 200 0 0 300 0 0 cm /Im Do Q BT /F 24 Tf 20 250 Td (PDF fixture) Tj ET 1 0 0 rg 10 10 20 20 re f",
 		"/Resources << /XObject << /Im 5 0 R >> /Font << /F 6 0 R >> >>", "/Rotate 90")
@@ -789,6 +802,7 @@ func TestPDFRenderAndCache(t *testing.T) {
 }
 
 func TestPDFPasswordHandling(t *testing.T) {
+	t.Parallel()
 	renderer := newPDFRenderer()
 	t.Cleanup(renderer.close)
 	s := &pdfService{renderer: renderer}
@@ -823,6 +837,7 @@ type pdfErrorReader struct{}
 func (pdfErrorReader) ReadAt([]byte, int64) (int, error) { return 0, ErrRangeNotSupported }
 
 func TestPDFNeverFallsBackToZIP(t *testing.T) {
+	t.Parallel()
 	_, service, book, _ := comicInfoFixture(t, "")
 	book.Name = "misnamed.pdf"
 	if _, err := service.ListPages(t.Context(), book); !errors.Is(err, ErrInvalidPDF) {
@@ -831,6 +846,7 @@ func TestPDFNeverFallsBackToZIP(t *testing.T) {
 }
 
 func TestPDFSingleImageGraphicsState(t *testing.T) {
+	t.Parallel()
 	const fullPage = "200 0 0 300 0 0 cm /Im Do"
 	const neutral = "/Type /ExtGState /ca 1 /CA 1 /BM /Normal /SMask /None /AIS false /SA true /LW 2 /LC 1 /LJ 2 /ML 4 /RI /RelativeColorimetric"
 	original := pdfFixtureJPEG(t)
@@ -890,9 +906,88 @@ func TestPDFSingleImageGraphicsState(t *testing.T) {
 }
 
 func TestPDFGraphicsStateRejectsUnsafeEntries(t *testing.T) {
+	t.Parallel()
 	for _, key := range []string{"TR", "TR2", "OP", "op", "FL", "Unknown"} {
 		if safePDFGraphicsStateValue(key, pdfName("Default")) {
 			t.Errorf("accepted ExtGState key %s", key)
 		}
+	}
+}
+
+func TestPDFSharedCompilationCacheAcrossIndependentRenderers(t *testing.T) {
+	t.Parallel()
+	if sharedPDFCompilationCache() != sharedPDFCompilationCache() {
+		t.Fatal("sharedPDFCompilationCache did not return a process-wide singleton")
+	}
+
+	jpg := pdfFixtureJPEG(t)
+	p := pdfFixtureBase("q 200 0 0 300 0 0 cm /Im Do Q 1 0 0 rg 10 10 20 20 re f",
+		"/Resources << /XObject << /Im 5 0 R >> >>", "/Rotate 90")
+	p.add(pdfFixtureStream("/Subtype /Image /Width 2 /Height 3 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode", jpg))
+	p.classic("")
+	rawPDF := p.Bytes()
+
+	renderAndClose := func(t *testing.T, label string) []byte {
+		t.Helper()
+		s := &pdfService{renderer: newPDFRenderer()}
+		if s.renderer == nil {
+			t.Fatalf("%s: nil renderer", label)
+		}
+		data, err := s.renderer.render(pdfFixtureReader(t, rawPDF), 1)
+		if err != nil {
+			s.renderer.close()
+			t.Fatalf("%s: render failed: %v", label, err)
+		}
+		if s.renderer.pool == nil {
+			s.renderer.close()
+			t.Fatalf("%s: expected PDFium pool initialized", label)
+		}
+		decoded, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil || decoded.Bounds().Dx() <= decoded.Bounds().Dy() {
+			s.renderer.close()
+			t.Fatalf("%s: invalid rendered JPEG (%v): %v", label, decoded, err)
+		}
+		r, g, b, _ := decoded.At(40, 40).RGBA()
+		if r < 50_000 || g > 7_000 || b > 7_000 {
+			s.renderer.close()
+			t.Fatalf("%s: lost red vector overlay: RGB=(%d,%d,%d)", label, r, g, b)
+		}
+		s.renderer.close()
+		if s.renderer.pool != nil {
+			t.Fatalf("%s: close() did not release renderer pool", label)
+		}
+		return data
+	}
+
+	// Sequential create -> render -> close cycles must keep reusing the shared
+	// compilation cache without any renderer.close() invalidating it.
+	first := renderAndClose(t, "seq-1")
+	second := renderAndClose(t, "seq-2")
+	third := renderAndClose(t, "seq-3")
+	if !bytes.Equal(first, second) || !bytes.Equal(first, third) {
+		t.Fatal("independent pdfService instances produced differing rendered output")
+	}
+
+	// Concurrent independent renderers sharing the compilation cache must remain
+	// race-free and closing them must not affect subsequent instances.
+	var wg sync.WaitGroup
+	outputs := make([][]byte, 2)
+	for i := range outputs {
+		idx := i
+		wg.Go(func() {
+			outputs[idx] = renderAndClose(t, fmt.Sprintf("concurrent-%d", idx))
+		})
+	}
+	wg.Wait()
+	for i, out := range outputs {
+		if !bytes.Equal(first, out) {
+			t.Fatalf("concurrent-%d output differed from sequential render", i)
+		}
+	}
+
+	// Final fresh instance after concurrent closes confirms the shared cache stayed open.
+	after := renderAndClose(t, "post-concurrent")
+	if !bytes.Equal(first, after) {
+		t.Fatal("post-concurrent render differed from initial render")
 	}
 }

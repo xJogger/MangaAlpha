@@ -36,7 +36,7 @@ func newV33HTTPFixture(t *testing.T, withArchives, withBangumi bool) v33HTTPFixt
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "server.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "server.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

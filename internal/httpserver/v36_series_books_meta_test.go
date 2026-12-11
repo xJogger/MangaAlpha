@@ -32,6 +32,7 @@ type v36SeriesDTO struct {
 }
 
 func TestV36KomgaSeriesBooksMetadataAndTags(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	f.library(t, "visible", "Visible", true)
 	f.library(t, "private", "Private", true)
@@ -144,6 +145,7 @@ func decodeV36BookDetail(t *testing.T, raw json.RawMessage) v36BookDetail {
 }
 
 func TestV36OneShotDetailAndAtomicEdit(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, true, false)
 	f.library(t, "local", "Local", true)
 	f.book(t, "local", "shot", "single", false)
@@ -249,6 +251,7 @@ WHEN NEW.book_id='single' AND NEW.summary='New Volume Summary' BEGIN SELECT RAIS
 }
 
 func TestV36OneShotUnionLayersPreserveActiveFlagAndScope(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	f.library(t, "top", "Top", true)
 	f.library(t, "fallback", "Fallback", true)
@@ -285,6 +288,7 @@ func TestV36OneShotUnionLayersPreserveActiveFlagAndScope(t *testing.T) {
 }
 
 func TestV36UnionEncryptedOneShotVisibleToUnionOnlyReader(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	f.library(t, "phys", "Physical", true)
 	f.book(t, "phys", "phys-series", "phys-volume", false)
@@ -345,6 +349,7 @@ func TestV36UnionEncryptedOneShotVisibleToUnionOnlyReader(t *testing.T) {
 }
 
 func TestV36OneShotCustomBookCoverServedBySeriesThumbnail(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "local", "Local", true)
 	f.book(t, "local", "shot", "single", false)

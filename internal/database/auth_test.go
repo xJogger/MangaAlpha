@@ -8,8 +8,9 @@ import (
 )
 
 func TestAuthSessionPerUserCapPrunesOldestTo128(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "auth-sessions-cap.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "auth-sessions-cap.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

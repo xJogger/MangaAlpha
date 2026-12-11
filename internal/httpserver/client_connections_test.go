@@ -20,7 +20,7 @@ const clientConnsAPI = "/admin/api/me/client-connections"
 
 func newClientConnTestServer(t *testing.T, claimAdmin bool) (*Server, *database.Store) {
 	t.Helper()
-	store, err := database.Open(filepath.Join(t.TempDir(), "server.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "server.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

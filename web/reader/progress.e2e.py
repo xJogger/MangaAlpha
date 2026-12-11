@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import closing, contextmanager
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -24,6 +25,26 @@ from playwright.sync_api import Error as PlaywrightError, expect, sync_playwrigh
 PAGE_COUNT = 30
 GLOBAL_SETTING = "webui.reader.globalMeta"
 PAGE_NUMBER = re.compile(rf"^\d+/{PAGE_COUNT}$")
+SUPPORTED_E2E_BROWSERS = ("chromium", "webkit", "firefox")
+
+
+def resolve_e2e_browser_name():
+    name = (os.environ.get("FK115_E2E_BROWSER") or "chromium").strip().lower()
+    if name not in SUPPORTED_E2E_BROWSERS:
+        raise ValueError(
+            f"Unsupported FK115_E2E_BROWSER={name!r}; expected one of {', '.join(SUPPORTED_E2E_BROWSERS)}"
+        )
+    return name
+
+
+def launch_e2e_browser(playwright, browser_name=None):
+    name = browser_name or resolve_e2e_browser_name()
+    launcher = getattr(playwright, name)
+    if name == "chromium":
+        return name, launcher.launch(args=["--no-proxy-server"])
+    if name == "firefox":
+        return name, launcher.launch(firefox_user_prefs={"network.proxy.type": 0})
+    return name, launcher.launch()
 
 
 def png_page(number, width=320, height=600, compression=-1):
@@ -345,11 +366,12 @@ def temporary_server(binary, root):
 
 
 class ReaderFixture:
-    def __init__(self, context, origin, comic_dir, database):
+    def __init__(self, context, origin, comic_dir, database, browser_name="chromium"):
         self.context = context
         self.origin = origin
         self.api = context.request
         self.database = database
+        self.browser_name = browser_name
         self.headers = {"Origin": origin, "X-FK115-UI": "1"}
         self.call("POST", "/admin/api/auth/setup", {
             "username": "reader-test", "password": secrets.token_urlsafe(24),
@@ -675,99 +697,109 @@ def paged_switch(fixture):
 
         # Playwright may report cache hits as requests. Count bytes transferred using Resource Timing
         # with normal browser caching enabled (Playwright routing would disable it).
-        def snapshot_resource_timing():
-            entries = page.evaluate("""() => performance.getEntriesByType('resource').map(
-                ({ name, transferSize }) => [new URL(name).pathname, transferSize])""")
-            net_transfers, hits = Counter(), Counter()
-            for path, size in entries:
-                if match := image_path.fullmatch(path):
-                    (net_transfers if size else hits)[int(match[1])] += 1
-            return net_transfers, hits
+        if fixture.browser_name == "chromium":
+            def snapshot_resource_timing():
+                entries = page.evaluate("""() => performance.getEntriesByType('resource').map(
+                    ({ name, transferSize }) => [new URL(name).pathname, transferSize])""")
+                net_transfers, hits = Counter(), Counter()
+                for path, size in entries:
+                    if match := image_path.fullmatch(path):
+                        (net_transfers if size else hits)[int(match[1])] += 1
+                return net_transfers, hits
 
-        transfers, cache_hits = snapshot_resource_timing()
-        assert all(transfers[number] == 1 for number in range(1, 7)), (transfers, cache_hits, page_reqs, page_resps)
-        assert all(count == 1 for count in transfers.values()), (transfers, cache_hits)
+            transfers, cache_hits = snapshot_resource_timing()
+            assert all(transfers[number] == 1 for number in range(1, 7)), (transfers, cache_hits, page_reqs, page_resps)
+            assert all(count == 1 for count in transfers.values()), (transfers, cache_hits)
 
-        # Verify Page #6 is served purely from Chromium's HTTP cache. Under CI load, Chromium's
-        # SimpleCache disk entry commit (or post-visibilitychange img re-sync) can lag by a few
-        # milliseconds, causing an immediate `only-if-cached` fetch to throw `TypeError: Failed to fetch`
-        # (net::ERR_CACHE_MISS/ERR_CACHE_RACE). Retry within a short bounded window while asserting
-        # zero additional network transfers occurred.
-        page6_img = page.get_by_role("img", name="Page #6", exact=True)
-        cache_deadline = time.monotonic() + 1.5
-        cache_probe = None
-        cache_attempts = 0
-        while True:
-            cache_attempts += 1
-            cache_probe = page6_img.evaluate(
-                """async img => {
-                    const rawAttr = img.getAttribute('src') || '';
-                    const src = rawAttr ? img.src : '';
-                    const complete = Boolean(img.complete);
-                    const naturalWidth = Number(img.naturalWidth || 0);
-                    let sameOriginHttp = false;
-                    let parsedPathname = '';
-                    try {
-                        const parsed = new URL(src, window.location.href);
-                        parsedPathname = parsed.pathname;
-                        sameOriginHttp = (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-                            && parsed.origin === window.location.origin;
-                    } catch {
-                        sameOriginHttp = false;
-                    }
-                    if (!complete || naturalWidth <= 0 || !rawAttr || !src || !sameOriginHttp) {
-                        return { ok: false, stage: 'not-ready', complete, naturalWidth, rawAttr, src, parsedPathname };
-                    }
-                    try {
-                        const response = await fetch(src, { cache: 'only-if-cached', mode: 'same-origin' });
-                        return { ok: true, status: response.status, src, parsedPathname };
-                    } catch (err) {
-                        return {
-                            ok: false,
-                            stage: 'fetch',
-                            src,
-                            parsedPathname,
-                            errorName: err && err.name ? String(err.name) : '',
-                            errorMessage: err && err.message ? String(err.message) : String(err),
-                        };
-                    }
-                }"""
-            )
-            if cache_probe["ok"]:
-                break
-            transient_miss = (
-                cache_probe["stage"] == "not-ready"
-                or (
-                    cache_probe["stage"] == "fetch"
-                    and (
-                        cache_probe.get("errorName") == "TypeError"
-                        or "Failed to fetch" in cache_probe.get("errorMessage", "")
+            # Verify Page #6 is served purely from Chromium's HTTP cache. Under CI load, Chromium's
+            # SimpleCache disk entry commit (or post-visibilitychange img re-sync) can lag by a few
+            # milliseconds, causing an immediate `only-if-cached` fetch to throw `TypeError: Failed to fetch`
+            # (net::ERR_CACHE_MISS/ERR_CACHE_RACE). Retry within a short bounded window while asserting
+            # zero additional network transfers occurred.
+            page6_img = page.get_by_role("img", name="Page #6", exact=True)
+            cache_deadline = time.monotonic() + 1.5
+            cache_probe = None
+            cache_attempts = 0
+            while True:
+                cache_attempts += 1
+                cache_probe = page6_img.evaluate(
+                    """async img => {
+                        const rawAttr = img.getAttribute('src') || '';
+                        const src = rawAttr ? img.src : '';
+                        const complete = Boolean(img.complete);
+                        const naturalWidth = Number(img.naturalWidth || 0);
+                        let sameOriginHttp = false;
+                        let parsedPathname = '';
+                        try {
+                            const parsed = new URL(src, window.location.href);
+                            parsedPathname = parsed.pathname;
+                            sameOriginHttp = (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+                                && parsed.origin === window.location.origin;
+                        } catch {
+                            sameOriginHttp = false;
+                        }
+                        if (!complete || naturalWidth <= 0 || !rawAttr || !src || !sameOriginHttp) {
+                            return { ok: false, stage: 'not-ready', complete, naturalWidth, rawAttr, src, parsedPathname };
+                        }
+                        try {
+                            const response = await fetch(src, { cache: 'only-if-cached', mode: 'same-origin' });
+                            return { ok: true, status: response.status, src, parsedPathname };
+                        } catch (err) {
+                            return {
+                                ok: false,
+                                stage: 'fetch',
+                                src,
+                                parsedPathname,
+                                errorName: err && err.name ? String(err.name) : '',
+                                errorMessage: err && err.message ? String(err.message) : String(err),
+                            };
+                        }
+                    }"""
+                )
+                if cache_probe["ok"]:
+                    break
+                transient_miss = (
+                    cache_probe["stage"] == "not-ready"
+                    or (
+                        cache_probe["stage"] == "fetch"
+                        and (
+                            cache_probe.get("errorName") == "TypeError"
+                            or "Failed to fetch" in cache_probe.get("errorMessage", "")
+                        )
                     )
                 )
+                if not transient_miss or time.monotonic() >= cache_deadline:
+                    break
+                page.wait_for_timeout(50)
+
+            assert cache_probe and cache_probe["ok"], (
+                f"Page #6 only-if-cached probe failed after {cache_attempts} attempt(s): "
+                f"{cache_probe!r}, transfers={dict(transfers)}, cache_hits={dict(cache_hits)}"
             )
-            if not transient_miss or time.monotonic() >= cache_deadline:
-                break
-            page.wait_for_timeout(50)
+            cached_status = cache_probe["status"]
+            assert cached_status == 200, (cached_status, cache_probe)
+            matched_page = image_path.fullmatch(cache_probe["parsedPathname"])
+            assert matched_page and int(matched_page[1]) == 6, cache_probe
 
-        assert cache_probe and cache_probe["ok"], (
-            f"Page #6 only-if-cached probe failed after {cache_attempts} attempt(s): "
-            f"{cache_probe!r}, transfers={dict(transfers)}, cache_hits={dict(cache_hits)}"
-        )
-        cached_status = cache_probe["status"]
-        assert cached_status == 200, (cached_status, cache_probe)
-        matched_page = image_path.fullmatch(cache_probe["parsedPathname"])
-        assert matched_page and int(matched_page[1]) == 6, cache_probe
-
-        transfers, cache_hits = snapshot_resource_timing()
-        assert all(transfers[number] == 1 for number in range(1, 7)), (
-            f"Page #6 cache probe triggered network transfer: transfers={dict(transfers)}, "
-            f"cache_hits={dict(cache_hits)}, probe={cache_probe!r}"
-        )
-        assert all(count == 1 for count in transfers.values()), (transfers, cache_hits, cache_probe)
+            transfers, cache_hits = snapshot_resource_timing()
+            assert all(transfers[number] == 1 for number in range(1, 7)), (
+                f"Page #6 cache probe triggered network transfer: transfers={dict(transfers)}, "
+                f"cache_hits={dict(cache_hits)}, probe={cache_probe!r}"
+            )
+            assert all(count == 1 for count in transfers.values()), (transfers, cache_hits, cache_probe)
+            cache_summary = (
+                f"{dict(sorted(transfers.items()))} transfers, "
+                f"page 6 cache-only fetch returned {cached_status}"
+            )
+        else:
+            req_counts = Counter(n for n, _, _, _ in page_reqs)
+            assert all(req_counts[number] >= 1 for number in range(1, 7)), (req_counts, page_reqs, page_resps)
+            print(f"SKIP (chromium-only CDP probe: only-if-cached/transferSize cache check on {fixture.browser_name})")
+            cache_summary = f"SKIP (chromium-only cache probe on {fixture.browser_name})"
     print("PASS paged switch and changed global/series settings (page 6, zero index overlays or page-list reloads)")
     print(f"PASS page image cache (page 1 speculative no-store, scoped pages {sorted({n for n, _, _ in scoped_resps})}, "
           f"{dict(sorted(Counter(n for n, _, _, _ in page_reqs).items()))} requests, "
-          f"{dict(sorted(transfers.items()))} transfers, page 6 cache-only fetch returned {cached_status})")
+          f"{cache_summary})")
 
 
 def queued_page_priority(fixture):
@@ -1418,9 +1450,18 @@ def mobile_autocrop_singleflight_and_low_bw_cache_isolation(fixture):
             for path_str, size in timing:
                 if (match := image_path.fullmatch(path_str)) and size > 0:
                     transfers[int(match[1])] += 1
-            assert transfers[1] == 1 and transfers[2] == 1, (
-                f"mobile auto-crop caused duplicate transfers: {transfers}, reqs={reqs}"
-            )
+            if fixture.browser_name == "chromium":
+                assert transfers[1] == 1 and transfers[2] == 1, (
+                    f"mobile auto-crop caused duplicate transfers: {transfers}, reqs={reqs}"
+                )
+            else:
+                req_counts = Counter(n for n, _ in reqs)
+                assert req_counts[1] == 1 and req_counts[2] == 1, (
+                    f"mobile auto-crop caused duplicate requests on {fixture.browser_name}: {req_counts}, reqs={reqs}"
+                )
+                assert transfers[1] <= 1 and transfers[2] <= 1, (
+                    f"mobile auto-crop caused duplicate transfers on {fixture.browser_name}: {transfers}, reqs={reqs}"
+                )
 
         # 2. Toggle account low-bandwidth OFF and immediately reopen in the SAME BrowserContext:
         #    must NOT hit the 1-hour low_bw=1 cached images; must fetch lossless PNGs without low_bw.
@@ -2729,9 +2770,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="reader-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
         with temporary_server(args.server.resolve(), root) as origin:
-            browser = playwright.chromium.launch(args=["--no-proxy-server"])
+            browser_name, browser = launch_e2e_browser(playwright)
             context = browser.new_context(base_url=origin, viewport={"width": 1100, "height": 800})
-            fixture = ReaderFixture(context, origin, root / "comic", root / "data" / "fake-komga-115.db")
+            fixture = ReaderFixture(
+                context, origin, root / "comic", root / "data" / "fake-komga-115.db",
+                browser_name=browser_name,
+            )
             fixture.settings({
                 "webUI_readingMode": "0", "webUI_readingDirection": "0",
                 "webUI_shouldUseAutoWebtoonMode": "false", "webUI_shouldShowPageNumber": "true",

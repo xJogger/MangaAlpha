@@ -9,6 +9,7 @@ import (
 )
 
 func TestV30LegacyUpgradePreservesAllAdminData(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy-v29.db")
 
@@ -270,6 +271,7 @@ CREATE TABLE bangumi_tracker_records (
 }
 
 func TestV30MultiUserIsolationAndLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, err := Open(filepath.Join(t.TempDir(), "multi.db"))
 	if err != nil {

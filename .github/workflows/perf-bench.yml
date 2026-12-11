@@ -226,13 +226,14 @@ jobs:
             --candidate-binary /tmp/mangaalpha-candidate
             --profiles "$PROFILES"
             --rounds "$E2E_ROUNDS"
+            --timing-regression-policy warn
             --out-json /tmp/perf-out/e2e-bench.json
             --out-md /tmp/perf-out/e2e-bench.md
           )
           if [[ -n "$BASELINE_REF" ]]; then
             ARGS+=(--baseline-binary /tmp/mangaalpha-baseline)
           fi
-          PYTHONDONTWRITEBYTECODE=1 python3 scripts/perf/perf_bench.py "${ARGS[@]}"
+          PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 python3 scripts/perf/perf_bench.py "${ARGS[@]}"
 
       - name: Write job summary
         if: always() && steps.params.outputs.should_run == 'true'

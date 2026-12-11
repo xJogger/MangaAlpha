@@ -12,6 +12,7 @@ import (
 )
 
 func TestFilteredSeriesPageUsesVisibleUniqueIDsInTitleOrder(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "visible", true)
 	r1aLibrary(t, store, "restricted", true)
@@ -60,7 +61,8 @@ INSERT INTO series_book_tags(series_id,tag) VALUES ('a','SCI-FI'),('b','籃球')
 }
 
 func TestSeriesPageSortsByRemoteBookTimes(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +118,8 @@ func TestSeriesPageSortsByRemoteBookTimes(t *testing.T) {
 }
 
 func TestNextBookInSeries(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +186,8 @@ INSERT INTO books(
 }
 
 func TestSeriesReadProgressStrictlyFollowsMihon(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +259,8 @@ INSERT INTO books(
 }
 
 func TestBookPageProgressRecordsLastAndMaxLoadedPages(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +302,8 @@ INSERT INTO books(
 }
 
 func TestPerformanceStatsRecordIndexAndDownloads(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

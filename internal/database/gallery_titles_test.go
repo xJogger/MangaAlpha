@@ -6,8 +6,9 @@ import (
 )
 
 func TestGalleryTitleRowsPagePastHiddenLibraries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	store, err := Open(filepath.Join(t.TempDir(), "gallery-visibility.db"))
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "gallery-visibility.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

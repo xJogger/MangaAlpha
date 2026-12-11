@@ -91,9 +91,10 @@ func buildFeedbackMultipartRequest(t *testing.T, fields map[string]string, files
 }
 
 func TestFeedbackAdminEndpointsLifecycleSecurityAndConcurrency(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
-	store, err := database.Open(filepath.Join(dir, "server.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "server.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

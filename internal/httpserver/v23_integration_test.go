@@ -26,7 +26,7 @@ import (
 
 func TestV23UnionSourcesSchedulesBangumiJumpAndUserscript(t *testing.T) {
 	tempDir := t.TempDir()
-	store, err := database.Open(filepath.Join(tempDir, "v23.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(tempDir, "v23.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

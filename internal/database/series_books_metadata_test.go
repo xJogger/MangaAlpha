@@ -40,6 +40,7 @@ func requireSeriesBooksMetadata(t *testing.T, store *Store, seriesID string, wan
 }
 
 func TestSeriesBooksMetadataWritesAndOrdering(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
 	series, books := seedRegroupSeries(t, store, "lib", "series", "Root/Series", "Zero.cbz", "Zulu.cbz", "Alpha.cbz", "Alpha.cbz.copy")
@@ -137,6 +138,7 @@ func TestSeriesBooksMetadataWritesAndOrdering(t *testing.T) {
 }
 
 func TestSeriesBooksMetadataRegroupAndScanDeletion(t *testing.T) {
+	t.Parallel()
 	store := openR1AStore(t)
 	r1aLibrary(t, store, "lib", true)
 	original, books := seedRegroupSeries(t, store, "lib", "parent", "Root/Series", "01.cbz", "02.cbz")
@@ -215,6 +217,7 @@ DELETE FROM settings WHERE key=?`, seriesBooksMetadataMigrationKey)
 }
 
 func TestSeriesBooksMetadataMigration(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
 	store, err := Open(dbPath)
 	if err != nil {
@@ -255,6 +258,7 @@ VALUES(?,'Legacy synopsis',' V-1 ','2020-02-29','not JSON','["Legacy",42,null]',
 }
 
 func TestSeriesBooksMetadataUsesVirtualUnionVolumes(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, layer := range []string{"top", "middle", "bottom"} {
@@ -308,6 +312,7 @@ func TestSeriesBooksMetadataUsesVirtualUnionVolumes(t *testing.T) {
 }
 
 func TestSeriesBooksMetadataScopedTagsAndFilters(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := openR1AStore(t)
 	for _, library := range []string{"visible", "restricted", "disabled"} {
@@ -357,6 +362,7 @@ func TestSeriesBooksMetadataScopedTagsAndFilters(t *testing.T) {
 }
 
 func TestSeriesBooksMetadataUnionRegroupUpdatesAggregates(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "union-regroup.db")
 	store, err := Open(dbPath)
@@ -509,6 +515,7 @@ func TestSeriesBooksMetadataUnionRegroupUpdatesAggregates(t *testing.T) {
 }
 
 func TestSeriesBooksMetadataCJKFoldedTagsAndBooksPageFilter(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "cjk-book-tags.db")
 	store, err := Open(dbPath)

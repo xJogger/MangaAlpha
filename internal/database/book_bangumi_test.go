@@ -6,6 +6,7 @@ import (
 )
 
 func TestPatchSeriesMetadataDemotesAutomaticNSFWVolumes(t *testing.T) {
+	t.Parallel()
 	for _, lock := range []bool{false, true} {
 		name := "unlocked"
 		if lock {
@@ -61,6 +62,7 @@ INSERT INTO book_cover_candidates(book_id,source_id,entry_id,cover_kind,cover_re
 }
 
 func TestPatchSeriesMetadataConflictsWithExplicitNSFWVolume(t *testing.T) {
+	t.Parallel()
 	for _, origin := range []string{"manual", "agent"} {
 		t.Run(origin, func(t *testing.T) {
 			s := openR1AStore(t)
@@ -94,6 +96,7 @@ INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin) VALUE
 }
 
 func TestBookBangumiSourceRankSkipsDisabledBuiltin(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)
@@ -124,6 +127,7 @@ func TestBookBangumiSourceRankSkipsDisabledBuiltin(t *testing.T) {
 }
 
 func TestSetBookBangumiBindingPreservesExistingTitle(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)
@@ -173,6 +177,7 @@ VALUES(?,?,?,?,'Old summary','1999-09-09','old-isbn',105,'old.jpg')`, tc.id, tc.
 }
 
 func TestUnsetNSFWBookBangumiBindingClearsUnlockedLegacyFields(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)
@@ -197,6 +202,7 @@ VALUES ('book','Legacy adult title','Locked summary',1,'2020-01-01','old-isbn',1
 }
 
 func TestBangumiBookRematchPreservesTitle(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)
@@ -224,6 +230,7 @@ INSERT INTO book_metadata(book_id,title,comicinfo_status,match_origin) VALUES ('
 }
 
 func TestBookBangumiRebindClearsOnlySourceOwnedAdultTitle(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)
@@ -272,6 +279,7 @@ VALUES (?,?,?,?,101,1,'manual')`, book.ID, title, tc.lock, tc.status)
 }
 
 func TestForcedBookRematchClearsOldExternalTitlesAndProtectsOverrides(t *testing.T) {
+	t.Parallel()
 	s := openR1AStore(t)
 	ctx := t.Context()
 	r1aLibrary(t, s, "catalog", true)

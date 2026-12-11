@@ -8,7 +8,7 @@
 
 1. **改前必查不变量**：修改任意子系统前，**必须**先查阅 [docs/INVARIANTS.md](docs/INVARIANTS.md) 对应故障域章节，以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`）。
 2. **新增隐藏假设必同步落盘**：若改动引入任何新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、跨层事件或桥接钩子），**必须在同一提交**更新 `docs/INVARIANTS.md` 并补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
-3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例。
+3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例；涉及 `android/`、`mobile/` 或 `android/app/src/main/jni/` 的改动，除 JVM/Robolectric 单测外须在真实 Android 运行时/模拟器通过 `bash scripts/verify-android-emu-smoke.sh` 验证装包与渲染。
 
 ## 核心架构铁律
 
@@ -45,7 +45,7 @@ node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/ei
 node --test scripts/*.test.cjs
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/perf -p 'test_*.py' -v
 gofmt -w cmd internal
-go test -count=1 -race ./...
+bash scripts/go-test-race.sh  # 按包分段执行 race 测试，替代易静默超时的裸长跑
 go vet ./...
 GOOS=windows GOARCH=amd64 go vet ./...
 CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server

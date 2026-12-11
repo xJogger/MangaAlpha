@@ -9,7 +9,8 @@ import (
 )
 
 func TestCollectionsReadListsAndAuthorsPage(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "org.db"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "org.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

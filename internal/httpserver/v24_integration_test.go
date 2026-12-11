@@ -26,7 +26,7 @@ import (
 func TestV24DiagnosticsAndBangumiArchiveScheduleEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	store, err := database.Open(filepath.Join(dir, "v24.db"))
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "v24.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

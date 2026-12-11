@@ -94,6 +94,7 @@ func writeV35BookRelationsZip(t *testing.T, bgm *bangumi.Service, dir string) {
 }
 
 func TestBookBangumiBindingAdminAndAgent(t *testing.T) {
+	t.Parallel()
 	_, f := newBookBangumiFixture(t, true)
 	ctx := t.Context()
 	const admin = "/admin/api/books/book/bangumi/"
@@ -286,6 +287,7 @@ VALUES ('automatic-book','bangumi','100','101','bangumi','https://covers.example
 }
 
 func TestBookBangumiLiveRefreshAndUnknownRating(t *testing.T) {
+	t.Parallel()
 	bgm, f := newBookBangumiFixture(t, false)
 	f.exec(t, `INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES ('series',100,'')`)
 	bgm.SetAPITransportForTest(bookBangumiTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -317,6 +319,7 @@ func TestBookBangumiLiveRefreshAndUnknownRating(t *testing.T) {
 }
 
 func TestKomgaPatchSeriesNSFWOverridesAutomaticButConflictsWithManual(t *testing.T) {
+	t.Parallel()
 	_, f := newBookBangumiFixture(t, false)
 	f.book(t, "catalog", "explicit-series", "explicit-book", false)
 	f.exec(t, `

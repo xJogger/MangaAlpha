@@ -21,6 +21,7 @@ import (
 )
 
 func TestV363StaticUIConditionalRequests(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	for _, path := range []string{"/", "/ui/app.js", "/ui/app.css", "/ui/mangaalpha-icon.png", "/ui/codename-subset.woff2"} {
 		t.Run(path, func(t *testing.T) {
@@ -60,6 +61,7 @@ func TestV363StaticUIConditionalRequests(t *testing.T) {
 }
 
 func TestVersionedShelfAssetsAndReaderEntry(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	get := func(path, etag string, status int) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -103,6 +105,7 @@ func TestVersionedShelfAssetsAndReaderEntry(t *testing.T) {
 }
 
 func TestV363ThumbnailCachingAndImportedCover(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "volume", false)
@@ -238,6 +241,7 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 }
 
 func TestKomgaThumbnailWarmingOptIn(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "volume", false)
@@ -317,6 +321,7 @@ VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
 }
 
 func TestKomgaThumbnailWithoutPlaceholderKeepsColdArchivesUnindexed(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "volume", true)
@@ -372,6 +377,7 @@ func TestKomgaThumbnailWithoutPlaceholderKeepsColdArchivesUnindexed(t *testing.T
 }
 
 func TestV363PaginatedSeriesDetail(t *testing.T) {
+	t.Parallel()
 	f := newV33HTTPFixture(t, false, false)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "vol001", false)
@@ -438,6 +444,7 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 }
 
 func TestV363SeriesMaintenanceReturnsBookDiagnosticsOnDemand(t *testing.T) {
+	t.Parallel()
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "volume", false)

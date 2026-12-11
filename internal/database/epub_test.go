@@ -32,6 +32,7 @@ func TestEPUBFilenameHelpers(t *testing.T) {
 }
 
 func TestEPUBBooksColumnsMigrationAndState(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "legacy.sqlite")
 
@@ -138,7 +139,8 @@ VALUES('b1','s1','lib1','f1','c1','Novel.epub',4096,'pk1',1,?,?,'scan1');
 }
 
 func TestUnionRefreshSkipsEPUBZipIndexCopy(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union-epub.sqlite"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union-epub.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +219,8 @@ VALUES(?,?,?,?,?,?,12345,'',1,?,?,'scan1')`, item.bID, item.sID, item.libID, "Wo
 }
 
 func TestSetBookEPUBModeOverrideClosureAcrossSharedMemberUnions(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union-closure.sqlite"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union-closure.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +304,8 @@ INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_libr
 }
 
 func TestRefreshUnionLibrarySyncsEPUBModeOverrideAcrossLayers(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "union-mode-sync.sqlite"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "union-mode-sync.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +383,8 @@ VALUES('b-top','s-top','lib-top','Work/Vol01.epub','Work','Vol01.epub',4096,'',1
 }
 
 func TestRecordBookEPUBStateAndIndexRejectMismatchedMode(t *testing.T) {
-	store, err := Open(filepath.Join(t.TempDir(), "epub-race-guard.sqlite"))
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "epub-race-guard.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}

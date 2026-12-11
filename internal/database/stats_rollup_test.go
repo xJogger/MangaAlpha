@@ -14,6 +14,7 @@ import (
 )
 
 func TestStatsRollupLegacyUpgrade1BBackfillAndSecondReopenSkip(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "legacy-rollup-upgrade.db")
 
@@ -133,6 +134,7 @@ VALUES('r1','range','range/r1',1024,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z
 }
 
 func TestStatsRollupTriggersDriftRepairBulkModeCascadeUpsertAndClear(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "rollup-triggers.db")
 	store, err := Open(dbPath)
@@ -335,6 +337,7 @@ func TestGlobalPerformanceDegradesToPreviousSnapshotOnLockTimeout(t *testing.T) 
 }
 
 func TestShelfCachePinnedImmunityAgainst300OrdinaryWrites(t *testing.T) {
+	t.Parallel()
 	c := &shelfCache{}
 	rev1 := shelfRevision{catalog: 10, progress: 0}
 	pinnedKeys := []struct {

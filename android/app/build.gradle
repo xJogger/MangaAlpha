@@ -42,7 +42,7 @@ android {
             resValue "string", "app_name", "MangaAlpha 墨水屏"
             buildConfigField "boolean", "IS_EINK_EDITION", "true"
             buildConfigField "String", "UPDATER_APK_ASSET", "\"mangaalpha-eink.apk\""
-            ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+            ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
         }
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
@@ -95,6 +95,10 @@ androidComponents {
             variant.externalNativeBuild?.abiFilters?.set(['arm64-v8a'])
             variant.packaging.jniLibs.excludes.add('**/x86_64/**')
         }
+    }
+    onVariants(selector().withBuildType("release").withFlavor(new kotlin.Pair("edition", "eink"))) { variant ->
+        variant.externalNativeBuild?.abiFilters?.set(['arm64-v8a', 'armeabi-v7a'])
+        variant.packaging.jniLibs.excludes.add('**/x86_64/**')
     }
 }
 
