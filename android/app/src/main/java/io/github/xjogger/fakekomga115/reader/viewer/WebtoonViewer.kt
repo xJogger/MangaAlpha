@@ -256,7 +256,7 @@ internal class WebtoonViewer(
         val halves = spec.pageHalves()
         for (page in pages) {
             if (spec.dualPageSplit && page.size?.wide == true) {
-                halves.forEach { add(StripPage(page, it)) }
+                for (half in halves) add(StripPage(page, half))
             } else {
                 add(StripPage(page))
             }

@@ -82,7 +82,7 @@ private fun readerSpreads(pages: List<ReaderPage>, spec: ViewerSpec): List<Reade
         val second = pages.getOrNull(index + 1)
         when {
             spec.dualPageSplit && first.size?.wide == true -> {
-                halves.forEach { add(ReaderSpread(first.number, half = it)) }
+                for (half in halves) add(ReaderSpread(first.number, half = half))
             }
             !spec.dualPageSplit && spec.doublePages && !(spec.shiftDoublePages && index == 0) &&
                 first.size?.wide != true && second != null && second.size?.wide != true -> {

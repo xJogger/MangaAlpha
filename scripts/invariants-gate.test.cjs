@@ -204,7 +204,7 @@ test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup
 
   for (const rel of [
     'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java',
-    'android/app/src/main/java/io/github/xjogger/fakekomga115/ReaderService.java',
+    'android/app/src/standard/java/io/github/xjogger/fakekomga115/ReaderService.java',
   ]) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     assert.equal(

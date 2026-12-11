@@ -8,7 +8,14 @@ LOCAL_SRC_FILES := \
 	color_lut_core.cpp \
 	bubble_detector_core.cpp \
 	bubble_detector_jni.cpp
-LOCAL_CPPFLAGS := -std=c++17 -O3 -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
+LOCAL_CPPFLAGS := -std=c++17 -O3 -Wall -Wextra -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
 LOCAL_LDLIBS := -ljnigraphics -lm
-LOCAL_LDFLAGS += -Wl,--gc-sections -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
+LOCAL_LDFLAGS := -Wl,--gc-sections
+ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)
+LOCAL_ARM_NEON := true
+LOCAL_CPPFLAGS += -march=armv7-a -mfpu=neon -mfloat-abi=softfp
+LOCAL_LDFLAGS += -Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096
+else
+LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384
+endif
 include $(BUILD_SHARED_LIBRARY)

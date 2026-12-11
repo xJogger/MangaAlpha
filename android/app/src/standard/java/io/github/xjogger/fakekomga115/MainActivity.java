@@ -167,6 +167,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onCreate(Bundle state) {
+        ServerHttp.init(this);
         super.onCreate(state);
         if (state != null) {
             legacyWebViewBypassed = state.getBoolean(STATE_LEGACY_WEBVIEW_BYPASSED, false);

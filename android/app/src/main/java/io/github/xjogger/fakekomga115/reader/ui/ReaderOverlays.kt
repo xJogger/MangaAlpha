@@ -195,7 +195,7 @@ internal fun ReaderTapZonesOverlay(
             ),
         ) {
             Canvas(Modifier.fillMaxSize()) {
-                regions.forEach { (rect, action) ->
+                for ((rect, action) in regions) {
                     val pageAction = when (action) {
                         TapAction.LEFT -> if (rtl) TapAction.NEXT else TapAction.PREVIOUS
                         TapAction.RIGHT -> if (rtl) TapAction.PREVIOUS else TapAction.NEXT

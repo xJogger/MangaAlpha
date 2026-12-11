@@ -1,6 +1,6 @@
 package io.github.xjogger.fakekomga115.shell;
 
-import android.webkit.CookieManager;
+import android.content.Context;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -20,23 +20,59 @@ public final class ServerHttp {
     public static final String LOOPBACK = "http://127.0.0.1";
 
     private static volatile OkHttpClient sharedClient;
+    private static volatile OkHttpClient sharedPublicHttpsClient;
 
     private ServerHttp() {}
 
-    /** Shared process-wide OkHttpClient base with HTTP/2 multiplexing and HTTP/1.1 connection pooling. */
+    /** Initializes flavor cookie store and TOFU certificate pin persistence. */
+    public static void init(Context context) {
+        if (context == null) return;
+        Context appCtx = context.getApplicationContext();
+        Context target = appCtx != null ? appCtx : context;
+        PlatformCookieStore.init(target);
+        TofuCertStore.init(target);
+    }
+
+    /**
+     * Shared process-wide OkHttpClient for user-configured MangaAlpha servers.
+     * Supports system CAs, bundled ISRG Root X1/X2, and per-origin TOFU leaf pinning.
+     */
     public static OkHttpClient client() {
         OkHttpClient existing = sharedClient;
         if (existing != null) return existing;
         synchronized (ServerHttp.class) {
             if (sharedClient == null) {
-                sharedClient = new OkHttpClient.Builder()
+                OkHttpClient.Builder builder = new OkHttpClient.Builder()
                         .followRedirects(false)
                         .followSslRedirects(false)
                         .connectTimeout(10, TimeUnit.SECONDS)
-                        .readTimeout(20, TimeUnit.SECONDS)
-                        .build();
+                        .readTimeout(20, TimeUnit.SECONDS);
+                CompositeX509TrustManager.configureBuilder(builder, true);
+                sharedClient = builder.build();
             }
             return sharedClient;
+        }
+    }
+
+    /**
+     * Isolated HTTPS client for public endpoints (such as GitHub Releases updates).
+     * Uses system CAs + bundled ISRG Root X1/X2 with standard hostname verification and
+     * strictly disables TOFU certificate pinning.
+     */
+    public static OkHttpClient publicHttpsClient() {
+        OkHttpClient existing = sharedPublicHttpsClient;
+        if (existing != null) return existing;
+        synchronized (ServerHttp.class) {
+            if (sharedPublicHttpsClient == null) {
+                OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(20, TimeUnit.SECONDS);
+                CompositeX509TrustManager.configureBuilder(builder, false);
+                sharedPublicHttpsClient = builder.build();
+            }
+            return sharedPublicHttpsClient;
         }
     }
 
@@ -55,7 +91,7 @@ public final class ServerHttp {
     }
 
     public static String cookies(String address, boolean local) {
-        String header = CookieManager.getInstance().getCookie(address);
+        String header = PlatformCookieStore.getCookieHeader(address);
         if (header == null) return "";
         if (local) return header;
         StringBuilder filtered = new StringBuilder();
@@ -75,7 +111,7 @@ public final class ServerHttp {
             for (int i = values.size() - 1; i >= 0; i--) {
                 String value = values.get(i);
                 if (local || !value.trim().startsWith(GUARD + "=")) {
-                    CookieManager.getInstance().setCookie(address, value);
+                    PlatformCookieStore.setCookie(address, value);
                 }
             }
         }

@@ -1,7 +1,7 @@
 package io.github.xjogger.fakekomga115.reader.model
 
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.ui.WaterRippleMode
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
@@ -46,7 +46,7 @@ class NativeReaderSettingsTest {
         seed("android.reader.series.series", """{"cropBordersPager":true}""")
         val client = OkHttpClient.Builder().addInterceptor { serve(it.request()) }.build()
         val origin = ServerOrigin.parse("https://manga.example.com")
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=fixture-${UUID.randomUUID()}")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=fixture-${UUID.randomUUID()}")
         api = ReaderApi(ReaderPreferences.Session(origin, false), foregroundClient = client)
         runBlocking { api.identify() }
     }

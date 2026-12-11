@@ -3,14 +3,14 @@ package io.github.xjogger.fakekomga115.shell;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import io.github.xjogger.fakekomga115.ReaderService;
-
 import java.io.File;
 import java.util.UUID;
 
 public final class AppBootstrapPrefs {
     public enum Mode { UNSET, REMOTE, LOCAL }
 
+    private static final String EMBEDDED_PREFS = "embedded";
+    private static final String EMBEDDED_KEY_PORT = "port";
     private static final Object DEVICE_ID_LOCK = new Object();
     private final SharedPreferences prefs;
 
@@ -79,6 +79,6 @@ public final class AppBootstrapPrefs {
         File files = context.getFilesDir();
         return new File(files, "library/fake-komga-115.db").exists()
                 || new File(files, "data/mangaalpha.db").exists()
-                || context.getSharedPreferences(ReaderService.PREFS, Context.MODE_PRIVATE).contains(ReaderService.KEY_PORT);
+                || context.getSharedPreferences(EMBEDDED_PREFS, Context.MODE_PRIVATE).contains(EMBEDDED_KEY_PORT);
     }
 }

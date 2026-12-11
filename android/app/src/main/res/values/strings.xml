@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="shortcut_settings_short">手机端设置</string>
-    <string name="shortcut_settings_long">打开手机端设置</string>
     <string name="reader_try_low_bandwidth">页面较大，本次临时开启省流模式</string>
     <string name="reader_ignore_low_bandwidth">忽略</string>
 </resources>

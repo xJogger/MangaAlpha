@@ -103,8 +103,8 @@ internal class SmartOsWaterRipple(private val postCommand: ((String) -> Unit)?) 
         internal fun readPropertyProcess(vararg command: String, timeoutMs: Long = 200L): String? = runCatching {
             val process = ProcessBuilder(*command).redirectErrorStream(true).start()
             try {
-                if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                    process.destroyForcibly()
+                if (!waitForCompat(process, timeoutMs)) {
+                    destroyForciblyCompat(process)
                     return null
                 }
                 if (process.exitValue() != 0) return null
@@ -115,5 +115,30 @@ internal class SmartOsWaterRipple(private val postCommand: ((String) -> Unit)?) 
                 process.destroy()
             }
         }.getOrNull()
+
+        private fun waitForCompat(process: Process, timeoutMs: Long): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            }
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            while (true) {
+                try {
+                    process.exitValue()
+                    return true
+                } catch (_: IllegalThreadStateException) {
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                    if (remainingMs <= 0L) return false
+                    Thread.sleep(minOf(10L, remainingMs))
+                }
+            }
+        }
+
+        private fun destroyForciblyCompat(process: Process) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                process.destroyForcibly()
+            } else {
+                process.destroy()
+            }
+        }
     }
 }

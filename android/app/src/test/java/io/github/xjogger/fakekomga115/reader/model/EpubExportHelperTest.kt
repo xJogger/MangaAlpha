@@ -3,7 +3,7 @@ package io.github.xjogger.fakekomga115.reader.model
 import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import androidx.core.content.FileProvider
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
@@ -37,7 +37,7 @@ class EpubExportHelperTest {
     fun clearCache() {
         resetFileProviderCache()
         File(context.cacheDir, "shared_books").deleteRecursively()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
     }
 
     private fun resetFileProviderCache() {
@@ -78,7 +78,7 @@ class EpubExportHelperTest {
     @Test
     fun downloadsToShareCacheBuildsFileProviderViewIntentAndChecksExternalViewers() = runBlocking {
         val origin = ServerOrigin.parse("https://manga.example.com")
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=s-${UUID.randomUUID()}")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=s-${UUID.randomUUID()}")
         val epubBytes = "PK\u0003\u0004dummy-epub-content".toByteArray()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
@@ -141,7 +141,7 @@ class EpubExportHelperTest {
     @Test
     fun deletesPartialFileIfSessionChangesMidDownload() = runBlocking {
         val origin = ServerOrigin.parse("https://manga.example.com")
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=user-a")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=user-a")
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val req = chain.request()
             if (req.url.encodedPath == "/api/v1/users/me") {
@@ -149,7 +149,7 @@ class EpubExportHelperTest {
                     .body("""{"id":"user-a"}""".toResponseBody()).build()
             } else {
                 // Switch account session while request is in flight.
-                CookieManager.getInstance().setCookie(origin.url, "fk115_session=user-b")
+                PlatformCookieStore.setCookie(origin.url, "fk115_session=user-b")
                 Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                     .body("epub-bytes".toResponseBody()).build()
             }

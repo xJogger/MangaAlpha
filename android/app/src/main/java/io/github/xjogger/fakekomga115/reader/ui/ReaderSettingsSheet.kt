@@ -520,7 +520,7 @@ private fun LowBandwidthToggle(
     ) {
         Column(Modifier.weight(1f)) {
             Text("省流模式（压缩至 1280px）", style = MaterialTheme.typography.bodyMedium)
-            descriptions.forEach { LowBandwidthDescription(it) }
+            for (description in descriptions) LowBandwidthDescription(description)
         }
         SettingSwitch(checked, enabled)
     }
@@ -685,7 +685,7 @@ private fun SettingBlocks.bubbleSettingsBlocks(
                 Text("气泡触发方式", style = MaterialTheme.typography.titleSmall)
                 @OptIn(ExperimentalLayoutApi::class)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    BubbleTriggerMode.entries.forEach { mode ->
+                    for (mode in BubbleTriggerMode.entries) {
                         ReaderFilterChip(
                             selected = safeBubble.triggerMode == mode,
                             onClick = { update(safeBubble.copy(triggerMode = mode)) },
@@ -939,7 +939,7 @@ private fun ColorFilterAccordionPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MangaFilterPresetId.standardPresets.forEach { preset ->
+            for (preset in MangaFilterPresetId.standardPresets) {
                 ReaderFilterChip(
                     selected = matchedPreset == preset,
                     onClick = { commitFilter(preset.filter) },
@@ -981,7 +981,7 @@ private fun ColorFilterAccordionPanel(
                     onClick = { commitFilter(activeFilter.copy(antiMoire = antiMoire.copy(enabled = false))) },
                     label = { Text("关闭") },
                 )
-                ResizeInterpolationMode.entries.forEach { mode ->
+                for (mode in ResizeInterpolationMode.entries) {
                     ReaderFilterChip(
                         selected = antiMoire.enabled && antiMoire.interpolation == mode,
                         onClick = {
@@ -1519,7 +1519,7 @@ private fun HexColorSwatchRow(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("$title · ${selectedHex.uppercase(Locale.ROOT)}", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            swatches.forEach { (hex, label) ->
+            for ((hex, label) in swatches) {
                 val selected = selectedHex.equals(hex, ignoreCase = true)
                 val parsed = parseSwatchColor(hex)
                 Box(
@@ -1730,7 +1730,7 @@ private fun <T : Enum<T>> ChoiceGroup(
     Column {
         if (title != null) FieldHeading(title, field, controls)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            options.forEach { item ->
+            for (item in options) {
                 ReaderFilterChip(
                     item == selected,
                     onClick = {

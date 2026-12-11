@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -316,7 +317,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             super.finish()
             return
         }
-        einkMode = intent.getBooleanExtra("einkMode", false)
+        einkMode = BuildConfig.IS_EINK_EDITION || intent.getBooleanExtra("einkMode", false)
         api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
         ReaderPreferences.cachedIdentity(session)?.let { cached ->
             api.seedIdentity(cached.userId, cached.isAdmin, cached.rolesKnown)
@@ -2252,7 +2253,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val darkIcons = einkMode || if (chromeVisible) {
             (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
         } else {
-            AndroidColor.luminance(background) > .5f
+            ColorUtils.calculateLuminance(background) > 0.5
         }
         applyReaderSystemBarAppearance(window, root, darkIcons)
         val hideBars = readerHidesSystemBars(einkMode, snapshot?.fullscreen == true, chromeVisible, status != null)

@@ -14,34 +14,68 @@ android {
     compileSdk 35
     ndkVersion '28.2.13676358'
     defaultConfig {
-        applicationId 'io.github.xjogger.mangaalpha'
-        minSdk 26
         targetSdk 35
         versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "4020099").toInteger())
         versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "4.2.0")
+    }
+    flavorDimensions = ["edition"]
+    productFlavors {
+        standard {
+            dimension "edition"
+            applicationId "io.github.xjogger.mangaalpha"
+            minSdk 26
+            resValue "string", "app_name", "MangaAlpha"
+            buildConfigField "boolean", "IS_EINK_EDITION", "false"
+            buildConfigField "String", "UPDATER_APK_ASSET", "\"mangaalpha-arm64.apk\""
+            ndk {
+                if (debugHasX86_64) {
+                    abiFilters 'arm64-v8a', 'x86_64'
+                } else {
+                    abiFilters 'arm64-v8a'
+                }
+            }
+        }
+        eink {
+            dimension "edition"
+            applicationId "io.github.xjogger.mangaalpha.eink"
+            minSdk 23
+            resValue "string", "app_name", "MangaAlpha 墨水屏"
+            buildConfigField "boolean", "IS_EINK_EDITION", "true"
+            buildConfigField "String", "UPDATER_APK_ASSET", "\"mangaalpha-eink.apk\""
+            ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+        }
     }
     sourceSets { main.assets.srcDir("../../docs/licenses") }
     externalNativeBuild {
         ndkBuild { path file('src/main/jni/Android.mk') }
     }
-    buildFeatures { compose true }
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
     packaging { jniLibs.useLegacyPackaging = false }
     buildTypes {
         debug {
-            ndk { abiFilters(*(debugHasX86_64 ? ['arm64-v8a', 'x86_64'] : ['arm64-v8a'])) }
         }
         release {
-            ndk { abiFilters 'arm64-v8a' }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+    }
+    lint {
+        abortOnError true
+        checkReleaseBuilds true
+        error 'NewApi', 'InlinedApi'
     }
     testOptions {
         unitTests {
             includeAndroidResources = true
             all { test ->
-                def screenshots = layout.buildDirectory.dir(
-                    test.name == 'testDebugUnitTest' ? 'outputs/roborazzi' : 'outputs/roborazzi-release'
-                )
+                def variantDir = test.name
+                        .replaceFirst(/^test/, '')
+                        .replaceFirst(/UnitTest$/, '')
+                        .replaceAll(/([a-z0-9])([A-Z])/, '$1-$2')
+                        .toLowerCase(Locale.ROOT)
+                def screenshots = layout.buildDirectory.dir("outputs/roborazzi/${variantDir}")
                 test.outputs.dir(screenshots)
                 test.systemProperty 'mangaalpha.roborazzi.outputDir', screenshots.get().asFile.absolutePath
                 test.systemProperty 'robolectric.graphicsMode', 'NATIVE'
@@ -52,6 +86,15 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release").withFlavor(new kotlin.Pair("edition", "standard"))) { variant ->
+        if (debugHasX86_64) {
+            variant.externalNativeBuild?.abiFilters?.set(['arm64-v8a'])
+            variant.packaging.jniLibs.excludes.add('**/x86_64/**')
+        }
     }
 }
 
@@ -67,10 +110,10 @@ kotlin {
 
 dependencies {
     if (file('libs/fk115-debug.aar').exists()) {
-        debugImplementation files('libs/fk115-debug.aar')
-        releaseImplementation files('libs/fk115.aar')
-    } else {
-        implementation files('libs/fk115.aar')
+        standardDebugImplementation files('libs/fk115-debug.aar')
+        standardReleaseImplementation files('libs/fk115.aar')
+    } else if (file('libs/fk115.aar').exists()) {
+        standardImplementation files('libs/fk115.aar')
     }
     implementation platform('androidx.compose:compose-bom:2025.02.00')
     implementation 'androidx.compose.ui:ui'

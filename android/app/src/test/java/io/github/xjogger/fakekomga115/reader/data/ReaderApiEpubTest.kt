@@ -1,6 +1,6 @@
 package io.github.xjogger.fakekomga115.reader.data
 
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
@@ -32,7 +32,7 @@ class ReaderApiEpubTest {
     @Before
     fun setUp() {
         origin = ServerOrigin.parse("https://manga.example.com")
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
     }
 
     @Test
@@ -219,11 +219,11 @@ class ReaderApiEpubTest {
         assertEquals("remote-user", capturedUserIds.single())
 
         val localOrigin = ServerOrigin.parse("http://127.0.0.1:18080")
-        CookieManager.getInstance().setCookie(
+        PlatformCookieStore.setCookie(
             localOrigin.url,
             "fk115_session=local-sess-${UUID.randomUUID()}",
         )
-        CookieManager.getInstance().setCookie(
+        PlatformCookieStore.setCookie(
             localOrigin.url,
             "${ServerHttp.GUARD}=guard-token",
         )
@@ -298,8 +298,8 @@ class ReaderApiEpubTest {
 
     private fun createApi(local: Boolean = false, handler: (Request) -> Response): ReaderApi {
         val cookieValue = "fk115_session=test-${UUID.randomUUID()}"
-        CookieManager.getInstance().setCookie(origin.url, cookieValue)
-        CookieManager.getInstance().setCookie(origin.url, "${ServerHttp.GUARD}=should-strip-in-remote")
+        PlatformCookieStore.setCookie(origin.url, cookieValue)
+        PlatformCookieStore.setCookie(origin.url, "${ServerHttp.GUARD}=should-strip-in-remote")
         val client = OkHttpClient.Builder().addInterceptor { handler(it.request()) }.build()
         return ReaderApi(ReaderPreferences.Session(origin, local), foregroundClient = client)
     }

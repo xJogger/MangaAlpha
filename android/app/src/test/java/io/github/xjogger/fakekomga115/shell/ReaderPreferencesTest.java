@@ -1,7 +1,6 @@
 package io.github.xjogger.fakekomga115.shell;
 
 import android.os.Looper;
-import android.webkit.CookieManager;
 
 import org.junit.After;
 import org.junit.Before;
@@ -41,7 +40,7 @@ public class ReaderPreferencesTest {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build());
-        CookieManager.getInstance().removeAllCookies(null);
+        PlatformCookieStore.clearAll();
         shadowOf(Looper.getMainLooper()).idle();
 
         server = new LocalTestHttpServer(req -> {
@@ -82,7 +81,7 @@ public class ReaderPreferencesTest {
     public void tearDown() {
         ReaderPreferences.setHttpClientForTest(null);
         ReaderPreferences.resetCachesForTest();
-        CookieManager.getInstance().removeAllCookies(null);
+        PlatformCookieStore.clearAll();
         shadowOf(Looper.getMainLooper()).idle();
         if (server != null) server.close();
     }
@@ -155,7 +154,7 @@ public class ReaderPreferencesTest {
     }
 
     private void setSessionCookie(String value) {
-        CookieManager.getInstance().setCookie(origin.url, value);
+        PlatformCookieStore.setCookie(origin.url, value);
         shadowOf(Looper.getMainLooper()).idle();
     }
 

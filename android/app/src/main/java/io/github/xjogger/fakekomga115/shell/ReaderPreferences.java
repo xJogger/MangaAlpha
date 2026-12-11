@@ -44,7 +44,23 @@ public final class ReaderPreferences {
     };
     private static volatile OkHttpClient testClient;
 
-    private record CachedPreference(boolean value, boolean fallback) {}
+    private static final class CachedPreference {
+        private final boolean value;
+        private final boolean fallback;
+
+        CachedPreference(boolean value, boolean fallback) {
+            this.value = value;
+            this.fallback = fallback;
+        }
+
+        boolean value() {
+            return value;
+        }
+
+        boolean fallback() {
+            return fallback;
+        }
+    }
 
     public static final class CachedIdentity {
         public final String userId;

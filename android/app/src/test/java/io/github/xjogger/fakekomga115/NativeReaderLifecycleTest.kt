@@ -9,7 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
@@ -51,7 +51,7 @@ class NativeReaderLifecycleTest {
 
     @Before
     fun setUp() {
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE)
@@ -117,14 +117,14 @@ class NativeReaderLifecycleTest {
             }
         }
         origin = ServerOrigin.parse(server.url())
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=life-${UUID.randomUUID()}; Path=/")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=life-${UUID.randomUUID()}; Path=/")
         shadowOf(Looper.getMainLooper()).idle()
     }
 
     @After
     fun tearDown() {
         server.close()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 

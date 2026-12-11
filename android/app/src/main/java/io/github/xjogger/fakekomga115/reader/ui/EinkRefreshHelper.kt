@@ -73,7 +73,7 @@ internal class EinkRefreshHelper(
 
         private fun onyx(type: Class<*>, name: String): ((View) -> Boolean)? {
             val methods = type.methods.filter { it.name == name && Modifier.isStatic(it.modifiers) }
-            for (method in methods.sortedByDescending { it.parameterCount }) {
+            for (method in methods.sortedByDescending { it.parameterTypes.size }) {
                 val parameters = method.parameterTypes
                 if (name == "invalidate" && (parameters.size != 2 || parameters.first() != View::class.java)) continue
                 val argumentBuilders = parameters.map { parameter ->
@@ -136,13 +136,13 @@ internal class EinkRefreshHelper(
             for (name in listOf("sendOneFullFrame", "requestFullRefresh", "fullRefresh", "refreshScreen", "refresh")) {
                 val noArg = name in listOf("sendOneFullFrame", "requestFullRefresh", "fullRefresh")
                 val method = type.methods.firstOrNull {
-                    it.name == name && if (noArg) it.parameterCount == 0
+                    it.name == name && if (noArg) it.parameterTypes.isEmpty()
                     else it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
                 } ?: continue
                 val mode = if (noArg) 0 else fullMode(type) ?: continue
                 val singleton = type.methods.firstOrNull {
                     it.name == "getInstance" && Modifier.isStatic(it.modifiers) &&
-                        it.parameterCount == 0 && type.isAssignableFrom(it.returnType)
+                        it.parameterTypes.isEmpty() && type.isAssignableFrom(it.returnType)
                 }
                 return refresh@{ view ->
                     val receiver = if (Modifier.isStatic(method.modifiers)) null else

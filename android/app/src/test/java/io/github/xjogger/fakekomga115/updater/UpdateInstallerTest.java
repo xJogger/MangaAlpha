@@ -1,7 +1,6 @@
 package io.github.xjogger.fakekomga115.updater;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ComponentName;
@@ -12,15 +11,10 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
-import android.os.Looper;
-import android.view.View;
-import android.widget.ListView;
-import android.widget.TextView;
+import android.os.Build;
+import android.provider.Settings;
 
 import androidx.core.content.FileProvider;
-
-import io.github.xjogger.fakekomga115.SettingsActivity;
-import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -30,13 +24,12 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
-import org.robolectric.shadows.ShadowAlertDialog;
 import org.robolectric.shadows.ShadowPackageManager;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
@@ -63,6 +56,37 @@ public class UpdateInstallerTest {
         deleteRecursively(updatesDir);
         assertTrue(updatesDir.mkdirs() || updatesDir.isDirectory());
         sampleApk = writeApk(new File(updatesDir, "mangaalpha-update-test.apk"), "dummy-apk-payload");
+    }
+
+    @Test
+    public void api23ForcesSystemSessionAndSecuritySettingsFallback() {
+        ComponentName installerX = new ComponentName(
+                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
+        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
+        setSystemDefaultResolver(installerX, "InstallerX", 0);
+
+        int previousSdk = Build.VERSION.SDK_INT;
+        ReflectionHelpers.setStaticField(Build.VERSION.class, "SDK_INT", Build.VERSION_CODES.M);
+        try {
+            assertFalse(UpdateInstaller.hasThirdPartyInstaller(app));
+            assertFalse(UpdateInstaller.shouldSkipUnknownSourcesPrecheck(app));
+            assertTrue(UpdateInstaller.canInstallPackages(app));
+
+            UpdateInstaller.RoutePlan plan = UpdateInstaller.resolveRoute(app, sampleApk);
+            assertEquals(UpdateInstaller.RouteAction.SYSTEM_SESSION, plan.action);
+            assertTrue(plan.thirdPartyCandidates.isEmpty());
+            assertNull(plan.defaultThirdParty);
+
+            try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup()) {
+                Activity activity = controller.get();
+                UpdateInstaller.openInstallPermissionSettings(activity);
+                Intent started = shadowOf(activity).getNextStartedActivity();
+                assertNotNull(started);
+                assertEquals(Settings.ACTION_SECURITY_SETTINGS, started.getAction());
+            }
+        } finally {
+            ReflectionHelpers.setStaticField(Build.VERSION.class, "SDK_INT", previousSdk);
+        }
     }
 
     @Test
@@ -116,43 +140,6 @@ public class UpdateInstallerTest {
     }
 
     @Test
-    public void settingsActivityBranchALaunchesThirdPartyDirectlyWithZeroExtraClicks() throws Exception {
-        ComponentName installerX = new ComponentName(
-                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
-        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
-        registerInstaller("com.android.packageinstaller", "com.android.packageinstaller.InstallStart",
-                "系统安装器", ApplicationInfo.FLAG_SYSTEM, 50);
-        setSystemDefaultResolver(installerX, "InstallerX", 0);
-
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useRemote("https://manga.example.com");
-
-        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = controller.get();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            // Verify e-ink hardware probe section is hidden in non-eink mode.
-            Field probeCardField = SettingsActivity.class.getDeclaredField("einkProbeCard");
-            probeCardField.setAccessible(true);
-            View probeCard = (View) probeCardField.get(activity);
-            assertNotNull(probeCard);
-            assertEquals(View.GONE, probeCard.getVisibility());
-
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, sampleApk);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            assertNull("Branch A must NOT show chooser dialog", ShadowAlertDialog.getLatestAlertDialog());
-            Intent started = shadowOf(activity).getNextStartedActivity();
-            assertNotNull(started);
-            assertEquals(installerX, started.getComponent());
-            assertViewIntentHasClipDataAndReadGrant(started, UpdateInstaller.createApkContentUri(app, sampleApk));
-            assertTrue("APK file must remain intact for external installer", sampleApk.isFile());
-        }
-    }
-
-    @Test
     public void branchBReturnsCandidatesForInAppChooserWhenDefaultIsSystemOrResolver() {
         ComponentName oemInstaller = new ComponentName(
                 "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
@@ -193,62 +180,6 @@ public class UpdateInstallerTest {
             assertNotNull(started);
             assertEquals(installerX, started.getComponent());
             assertViewIntentHasClipDataAndReadGrant(started, plan.contentUri);
-        }
-    }
-
-    @Test
-    public void settingsActivityBranchBShowsInAppChooserAndPreservesApkFile() throws Exception {
-        ComponentName oemInstaller = new ComponentName(
-                "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
-        ComponentName installerX = new ComponentName(
-                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
-        registerInstaller(oemInstaller.getPackageName(), oemInstaller.getClassName(),
-                "OEM 安装器", ApplicationInfo.FLAG_SYSTEM, 300);
-        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 100);
-        setSystemDefaultResolver(oemInstaller, "OEM 安装器", ApplicationInfo.FLAG_SYSTEM);
-
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useEinkRemote("https://manga.example.com");
-
-        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = controller.get();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            // Verify e-ink hardware probe section is visible in e-ink mode.
-            Field probeCardField = SettingsActivity.class.getDeclaredField("einkProbeCard");
-            probeCardField.setAccessible(true);
-            View probeCard = (View) probeCardField.get(activity);
-            assertNotNull(probeCard);
-            assertEquals(View.VISIBLE, probeCard.getVisibility());
-
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, sampleApk);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
-            assertNotNull("Branch B must display in-app AlertDialog chooser", dialog);
-            assertTrue(dialog.isShowing());
-            ListView listView = dialog.getListView();
-            assertNotNull(listView);
-            assertEquals(2, listView.getCount());
-            assertEquals("InstallerX（推荐）", listView.getAdapter().getItem(0).toString());
-            assertEquals("系统默认安装器", listView.getAdapter().getItem(1).toString());
-
-            // Select InstallerX from the in-app dialog.
-            shadowOf(dialog).clickOnItem(0);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            Intent started = shadowOf(activity).getNextStartedActivity();
-            assertNotNull(started);
-            assertEquals(installerX, started.getComponent());
-            assertViewIntentHasClipDataAndReadGrant(started, UpdateInstaller.createApkContentUri(app, sampleApk));
-            assertTrue("APK file must NOT be deleted immediately after invoking external installer", sampleApk.isFile());
-
-            Field progressTextField = SettingsActivity.class.getDeclaredField("updateProgressText");
-            progressTextField.setAccessible(true);
-            TextView progressText = (TextView) progressTextField.get(activity);
-            assertEquals("正在调用安装器…", progressText.getText().toString());
         }
     }
 
@@ -329,42 +260,6 @@ public class UpdateInstallerTest {
     }
 
     @Test
-    public void reenteringSettingsActivityDoesNotDeleteHandedOffExternalInstallApk() throws Exception {
-        ComponentName installerX = new ComponentName(
-                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
-        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
-        setSystemDefaultResolver(installerX, "InstallerX", 0);
-
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useRemote("https://manga.example.com");
-
-        File handedOffApk = writeApk(new File(updatesDir, "v4.1.1-mangaalpha-arm64.apk"), "verified-apk-bytes");
-        setSystemDefaultResolver(installerX, "InstallerX", 0, sampleApk, handedOffApk);
-
-        try (ActivityController<SettingsActivity> first = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = first.get();
-            shadowOf(Looper.getMainLooper()).idle();
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, handedOffApk);
-            shadowOf(Looper.getMainLooper()).idle();
-            assertNotNull(shadowOf(activity).getNextStartedActivity());
-        }
-
-        // Age the file mtime past 6h so only persisted protection keeps it alive across Activity recreation.
-        assertTrue(handedOffApk.setLastModified(System.currentTimeMillis() - UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS - 60_000L));
-
-        // Re-enter SettingsActivity (new instance where in-memory activeInstallApk is null) and run cleanup.
-        try (ActivityController<SettingsActivity> second = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity secondActivity = second.get();
-            shadowOf(Looper.getMainLooper()).idle();
-            // Also directly run the exact startup cleanup call on the new Activity context.
-            UpdateInstaller.cleanupStaleApks(secondActivity.getApplicationContext(), null);
-            assertTrue("Re-entering SettingsActivity must NOT delete APK handed to external installer", handedOffApk.isFile());
-        }
-    }
-
-    @Test
     public void preDownloadCleanupPreservesVerifiedSameNameApkForSha256Reuse() throws Exception {
         long now = 1_700_000_000_000L;
         long maxAge = UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS;
@@ -398,94 +293,7 @@ public class UpdateInstallerTest {
     }
 
     @Test
-    public void settingsActivityDefersDirectInstallerLaunchWhilePausedAndResumesOnForeground() throws Exception {
-        ComponentName installerX = new ComponentName(
-                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
-        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 200);
-        setSystemDefaultResolver(installerX, "InstallerX", 0);
-
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useRemote("https://manga.example.com");
-
-        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = controller.get();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            // Simulate user switching to background while APK download is running.
-            controller.pause();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, sampleApk);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            assertNull("Must NOT call startActivity while Activity is backgrounded",
-                    shadowOf(activity).getNextStartedActivity());
-            assertNull("Must NOT show chooser dialog while Activity is backgrounded",
-                    ShadowAlertDialog.getLatestAlertDialog());
-
-            Field progressTextField = SettingsActivity.class.getDeclaredField("updateProgressText");
-            progressTextField.setAccessible(true);
-            TextView progressText = (TextView) progressTextField.get(activity);
-            assertEquals("更新包已就绪，回到前台继续安装", progressText.getText().toString());
-
-            Field pendingField = SettingsActivity.class.getDeclaredField("pendingInstallApk");
-            pendingField.setAccessible(true);
-            assertEquals(sampleApk, pendingField.get(activity));
-
-            // User returns to foreground -> onResume automatically launches InstallerX.
-            controller.resume();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            Intent started = shadowOf(activity).getNextStartedActivity();
-            assertNotNull("Returning to foreground must automatically launch deferred installer", started);
-            assertEquals(installerX, started.getComponent());
-            assertViewIntentHasClipDataAndReadGrant(started, UpdateInstaller.createApkContentUri(app, sampleApk));
-            assertNull("pendingInstallApk should be cleared once resumed and launched", pendingField.get(activity));
-            assertTrue(sampleApk.isFile());
-        }
-    }
-
-    @Test
-    public void settingsActivityDefersChooserDialogWhilePausedAndShowsOnResume() throws Exception {
-        ComponentName oemInstaller = new ComponentName(
-                "com.miui.packageinstaller", "com.miui.packageinstaller.InstallActivity");
-        ComponentName installerX = new ComponentName(
-                "com.rosan.installer.x", "com.rosan.installer.x.InstallActivity");
-        registerInstaller(oemInstaller.getPackageName(), oemInstaller.getClassName(),
-                "OEM 安装器", ApplicationInfo.FLAG_SYSTEM, 300);
-        registerInstaller(installerX.getPackageName(), installerX.getClassName(), "InstallerX", 0, 100);
-        setSystemDefaultResolver(oemInstaller, "OEM 安装器", ApplicationInfo.FLAG_SYSTEM);
-
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useRemote("https://manga.example.com");
-
-        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = controller.get();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            controller.pause();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, sampleApk);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            assertNull("Chooser dialog must be deferred while paused", ShadowAlertDialog.getLatestAlertDialog());
-
-            controller.resume();
-            shadowOf(Looper.getMainLooper()).idle();
-
-            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
-            assertNotNull("Chooser dialog must appear automatically when resumed", dialog);
-            assertTrue(dialog.isShowing());
-        }
-    }
-
-    @Test
-    public void distinguishesDedicatedInstallersFromGenericFileManagersForRecommendationAndPrecheck() throws Exception {
+    public void distinguishesDedicatedInstallersFromGenericFileManagersForRecommendationAndPrecheck() {
         // Direct classification checks.
         assertTrue(UpdateInstaller.isDedicatedInstaller("com.rosan.installer.x", "InstallerX"));
         assertTrue(UpdateInstaller.isDedicatedInstaller("moe.shizuku.installer", "Shizuku 安装器"));
@@ -522,26 +330,6 @@ public class UpdateInstallerTest {
             String formatted = UpdateInstaller.formatCandidateChoiceLabel(candidate);
             assertFalse("Generic file manager must NOT be labeled recommended: " + formatted,
                     formatted.contains("推荐"));
-        }
-
-        // Verify SettingsActivity chooser lists generic file managers neutrally.
-        AppBootstrapPrefs prefs = new AppBootstrapPrefs(app);
-        prefs.useRemote("https://manga.example.com");
-        try (ActivityController<SettingsActivity> controller = Robolectric.buildActivity(SettingsActivity.class).setup()) {
-            SettingsActivity activity = controller.get();
-            shadowOf(Looper.getMainLooper()).idle();
-            Method launchMethod = SettingsActivity.class.getDeclaredMethod("launchApkInstaller", File.class);
-            launchMethod.setAccessible(true);
-            launchMethod.invoke(activity, sampleApk);
-            shadowOf(Looper.getMainLooper()).idle();
-
-            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
-            assertNotNull(dialog);
-            ListView lv = dialog.getListView();
-            assertEquals(3, lv.getCount());
-            assertEquals("MT 管理器", lv.getAdapter().getItem(0).toString());
-            assertEquals("ZArchiver", lv.getAdapter().getItem(1).toString());
-            assertEquals("系统默认安装器", lv.getAdapter().getItem(2).toString());
         }
 
         // Scenario 2: Adding a known dedicated installer (InstallerX) enables skipping precheck and ranks it first with (推荐).

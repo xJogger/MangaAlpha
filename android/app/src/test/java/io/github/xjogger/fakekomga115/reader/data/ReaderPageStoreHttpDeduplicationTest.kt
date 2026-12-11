@@ -1,7 +1,7 @@
 package io.github.xjogger.fakekomga115.reader.data
 
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -39,14 +39,14 @@ class ReaderPageStoreHttpDeduplicationTest {
 
     @Before
     fun setUp() {
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 
     @After
     fun tearDown() {
         if (::server.isInitialized) server.close()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -74,7 +74,7 @@ class ReaderPageStoreHttpDeduplicationTest {
             }
         }
         origin = ServerOrigin.parse(server.url())
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=sess-${UUID.randomUUID()}; Path=/")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=sess-${UUID.randomUUID()}; Path=/")
         shadowOf(Looper.getMainLooper()).idle()
 
         val api = ReaderApi(ReaderPreferences.Session(origin, false))

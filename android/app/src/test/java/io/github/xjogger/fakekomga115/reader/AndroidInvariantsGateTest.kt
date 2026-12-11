@@ -3,7 +3,7 @@ package io.github.xjogger.fakekomga115.reader
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.ColorPipelineMode
 import io.github.xjogger.fakekomga115.NativeReaderActivity
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
@@ -217,7 +217,7 @@ class AndroidInvariantsGateTest {
         }.build()
 
         val origin = ServerOrigin.parse("https://gate.example.com")
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=gate-${UUID.randomUUID()}")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=gate-${UUID.randomUUID()}")
         val api = ReaderApi(ReaderPreferences.Session(origin, false), foregroundClient = client)
         runBlocking { api.identify() }
 

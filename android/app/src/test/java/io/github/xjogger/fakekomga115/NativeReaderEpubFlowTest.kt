@@ -5,7 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -50,7 +50,7 @@ class NativeReaderEpubFlowTest {
     @Before
     fun setUp() {
         resetFileProviderCache()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         requestedPaths.clear()
         settingsPatches.clear()
         server = LocalTestHttpServer { req ->
@@ -177,7 +177,7 @@ class NativeReaderEpubFlowTest {
             }
         }
         origin = ServerOrigin.parse(server.url())
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=sess-${UUID.randomUUID()}")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=sess-${UUID.randomUUID()}")
     }
 
     @After

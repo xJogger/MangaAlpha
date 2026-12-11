@@ -372,7 +372,9 @@ internal class ReaderApi(
             .header("Cookie", cookie)
             .header("X-FK115-UI", "1")
         deviceId?.let { request.header(ServerHttp.DEVICE_ID_HEADER, it) }
-        extraHeaders.forEach { (name, value) -> request.header(name, value) }
+        for ((name, value) in extraHeaders) {
+            request.header(name, value)
+        }
         if (body != null) {
             request.header("Origin", origin.url)
                 .header("X-FK115-User-Id", requireNotNull(userId))
@@ -446,7 +448,7 @@ internal class ReaderApi(
         private const val SETTINGS = "/api/v1/client-settings/user"
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
         private val jsonType = "application/json; charset=utf-8".toMediaType()
-        private val client = OkHttpClient.Builder()
+        private val client = ServerHttp.client().newBuilder()
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val response = chain.proceed(request)

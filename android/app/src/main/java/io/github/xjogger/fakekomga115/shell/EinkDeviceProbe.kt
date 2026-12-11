@@ -644,7 +644,7 @@ object EinkDeviceProbe {
             val watchdogTask = processWatchdog.schedule(
                 {
                     killedByWatchdog.set(true)
-                    runCatching { process.destroyForcibly() }
+                    runCatching { destroyForciblyCompat(process) }
                     runCatching { process.inputStream.close() }
                 },
                 boundedMs,
@@ -656,7 +656,7 @@ object EinkDeviceProbe {
                 val waitLeftMs = TimeUnit.NANOSECONDS.toMillis((deadlineNs - System.nanoTime()).coerceAtLeast(0L))
                     .coerceAtMost(200L)
                 if (waitLeftMs > 0L && !killedByWatchdog.get()) {
-                    runCatching { process.waitFor(waitLeftMs, TimeUnit.MILLISECONDS) }
+                    runCatching { waitForCompat(process, waitLeftMs) }
                 }
                 parsed
             } finally {
@@ -664,9 +664,34 @@ object EinkDeviceProbe {
                 runCatching { process.inputStream.close() }
                 runCatching { process.outputStream.close() }
                 runCatching { process.errorStream.close() }
-                runCatching { process.destroyForcibly() }
+                runCatching { destroyForciblyCompat(process) }
             }
         }.getOrDefault(emptyMap())
+    }
+
+    private fun waitForCompat(process: Process, timeoutMs: Long): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        while (true) {
+            try {
+                process.exitValue()
+                return true
+            } catch (_: IllegalThreadStateException) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) return false
+                Thread.sleep(minOf(10L, remainingMs))
+            }
+        }
+    }
+
+    private fun destroyForciblyCompat(process: Process) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            process.destroyForcibly()
+        } else {
+            process.destroy()
+        }
     }
 
     internal fun scanFileStreaming(
@@ -850,7 +875,7 @@ object EinkDeviceProbe {
             if (SystemClock.elapsedRealtime() >= deadlineMs) break
             if (method.declaringClass == Any::class.java) continue
             if (Modifier.isStatic(method.modifiers)) continue
-            if (method.parameterCount != 0) continue
+            if (method.parameterTypes.isNotEmpty()) continue
             val name = method.name
             val readOnlyPrefix = name.startsWith("get") ||
                 name.startsWith("is") ||

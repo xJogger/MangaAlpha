@@ -231,7 +231,7 @@ internal class NativeReaderSettings(
 
     fun updateMany(changes: Map<String, Any>, perSeries: Boolean = false, onError: (Boolean) -> Unit = {}) {
         val patch = linkedMapOf<String, Any>()
-        changes.forEach { (field, raw) ->
+        for ((field, raw) in changes) {
             val value = if (raw is Enum<*>) raw.name else raw
             patch[field] = value
             when {
@@ -368,7 +368,7 @@ internal class NativeReaderSettings(
         val webDefault = if (key == ReaderApi.GLOBAL) changes["useWebReader"] as? Boolean else null
         try {
             api.changeSettings(key, JSONObject(changes))
-            edits.forEach { (field, edit) ->
+            for ((field, edit) in edits) {
                 if (pending[field] === edit) pending.remove(field)
             }
             if (webDefault != null) ReaderPreferences.noteWebReader(api.session, webDefault, false)

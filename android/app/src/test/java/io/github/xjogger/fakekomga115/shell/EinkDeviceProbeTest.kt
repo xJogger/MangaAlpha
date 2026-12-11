@@ -3,7 +3,6 @@ package io.github.xjogger.fakekomga115.shell
 import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
-import android.webkit.CookieManager
 import okhttp3.OkHttpClient
 import org.json.JSONObject
 import org.junit.After
@@ -45,7 +44,7 @@ class EinkDeviceProbeTest {
     fun setUp() {
         EinkDeviceProbe.clearBaseline()
         ReaderPreferences.resetCachesForTest()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -54,7 +53,7 @@ class EinkDeviceProbeTest {
         EinkDeviceProbe.clearBaseline()
         ReaderPreferences.setHttpClientForTest(null)
         ReaderPreferences.resetCachesForTest()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -623,7 +622,7 @@ class EinkDeviceProbeTest {
         }
         try {
             val origin = ServerOrigin.parse(server.url())
-            CookieManager.getInstance().setCookie(origin.url, "fk115_session=eink-session-1; Path=/")
+            PlatformCookieStore.setCookie(origin.url, "fk115_session=eink-session-1; Path=/")
             shadowOf(Looper.getMainLooper()).idle()
             val session = ReaderPreferences.Session(origin, false)
 

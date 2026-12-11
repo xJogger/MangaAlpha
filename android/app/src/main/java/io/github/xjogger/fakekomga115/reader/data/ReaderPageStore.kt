@@ -29,7 +29,7 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
-import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
@@ -69,7 +69,7 @@ internal class ReaderPageStore(
     @Volatile var lowBandwidth = false
     @Volatile internal var beforeStartInFlightForTest: (suspend () -> Unit)? = null
 
-    private val directory = Files.createTempDirectory(cacheDir.toPath(), "reader-pages-").toFile()
+    private val directory = createTempPageDir(cacheDir)
     private data class Cached(val file: File, val bytes: Long)
     private class InFlightDownload(
         val key: PageCacheKey,
@@ -722,5 +722,16 @@ internal class ReaderPageStore(
         private const val MAX_COVER_DIMENSION = 2400
         private val PNG_HEADER = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val pruneOldDirectories = java.util.concurrent.atomic.AtomicBoolean()
+
+        private fun createTempPageDir(parent: File): File {
+            if (!parent.isDirectory && !parent.mkdirs()) {
+                throw IOException("Unable to create cache directory")
+            }
+            repeat(16) {
+                val candidate = File(parent, "reader-pages-${UUID.randomUUID()}")
+                if (!candidate.exists() && candidate.mkdirs()) return candidate
+            }
+            throw IOException("Unable to create temporary page directory")
+        }
     }
 }

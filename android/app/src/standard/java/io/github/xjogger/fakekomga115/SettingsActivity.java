@@ -36,6 +36,7 @@ import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe;
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
+import io.github.xjogger.fakekomga115.shell.StandardDiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
 import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
@@ -450,7 +451,7 @@ public final class SettingsActivity extends Activity {
         shareDiagBtn.setOnClickListener(v -> shareDiagnosticsText());
         Button clearDiagBtn = makeRowButton("清空日志");
         clearDiagBtn.setOnClickListener(v -> {
-            DiagnosticsLog.clearAll(this, service != null ? service.getInstance() : null);
+            StandardDiagnosticsLog.clearAll(this, service != null ? service.getInstance() : null);
             Toast.makeText(this, "诊断日志已清空", Toast.LENGTH_SHORT).show();
             refreshDiagnosticsPreview();
         });
@@ -769,7 +770,7 @@ public final class SettingsActivity extends Activity {
             diagExecutor.execute(() -> {
                 String text;
                 try {
-                    text = DiagnosticsLog.buildExportText(appCtx, inst);
+                    text = StandardDiagnosticsLog.buildExportText(appCtx, inst);
                 } catch (Throwable t) {
                     DiagnosticsLog.append(appCtx, "error", "android_diag", "preview",
                             t.getClass().getSimpleName(), t.getMessage());
@@ -790,7 +791,7 @@ public final class SettingsActivity extends Activity {
         final Context appCtx = getApplicationContext();
         try {
             diagExecutor.execute(() -> {
-                final String text = DiagnosticsLog.buildExportText(appCtx, inst);
+                final String text = StandardDiagnosticsLog.buildExportText(appCtx, inst);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     pendingExportText = text;
@@ -815,7 +816,7 @@ public final class SettingsActivity extends Activity {
         final Context appCtx = getApplicationContext();
         try {
             diagExecutor.execute(() -> {
-                String text = DiagnosticsLog.buildExportText(appCtx, inst);
+                String text = StandardDiagnosticsLog.buildExportText(appCtx, inst);
                 if (text.length() > MAX_SHARE_CHARS) {
                     text = "# 提示：日志较长，分享仅包含末尾 " + MAX_SHARE_CHARS + " 字符，完整内容请使用「保存文件」。\n\n"
                             + text.substring(text.length() - MAX_SHARE_CHARS);

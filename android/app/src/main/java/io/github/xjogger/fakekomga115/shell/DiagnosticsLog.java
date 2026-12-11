@@ -19,12 +19,9 @@ import java.util.Locale;
 import java.util.TimeZone;
 import java.util.regex.Pattern;
 
-import mobile.Instance;
-import mobile.Mobile;
-
 public final class DiagnosticsLog {
     private static final long MAX_ANDROID_BYTES = 512L * 1024L;
-    private static final Object LOCK = new Object();
+    static final Object LOCK = new Object();
 
     private static final Pattern RE_URL = Pattern.compile("(?i)\\b(?:https?|socks5h?|content|file)://\\S+");
     private static final Pattern RE_PATH = Pattern.compile("/(?:storage|sdcard|data/user|data/data|mnt|home|Users)/[^\\s\"'<>:,;)]+");
@@ -38,6 +35,14 @@ public final class DiagnosticsLog {
 
     static File diagDir(Context context) {
         return new File(dataDir(context), "diagnostics");
+    }
+
+    static void appendDeviceHeader(StringBuilder sb) {
+        sb.append("# MangaAlpha Android Diagnostics\n");
+        sb.append("androidSdk=").append(Build.VERSION.SDK_INT)
+          .append(" release=").append(Build.VERSION.RELEASE)
+          .append(" abi=").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown")
+          .append('\n');
     }
 
     public static String sanitize(String raw) {
@@ -86,40 +91,10 @@ public final class DiagnosticsLog {
         }
     }
 
-    public static String buildExportText(Context context, Instance instance) {
+    public static String buildAndroidExportText(Context context) {
         StringBuilder sb = new StringBuilder();
-        sb.append("# MangaAlpha Android Diagnostics\n");
-        sb.append("androidSdk=").append(Build.VERSION.SDK_INT)
-          .append(" release=").append(Build.VERSION.RELEASE)
-          .append(" abi=").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown")
-          .append('\n');
-
-        boolean local = new AppBootstrapPrefs(context).mode() == AppBootstrapPrefs.Mode.LOCAL;
-        String coreReport = null;
-        if (local && instance != null) {
-            try {
-                coreReport = instance.exportDiagnostics();
-            } catch (Throwable ignored) {}
-        }
-        if (local && coreReport == null) {
-            try {
-                coreReport = Mobile.exportDiagnosticsFromDir(dataDir(context).getAbsolutePath());
-            } catch (Throwable ignored) {}
-        }
-        if (coreReport != null && !coreReport.isEmpty()) {
-            sb.append('\n').append(coreReport);
-            return sb.toString();
-        }
-
-        // Pure-Java fallback when Go runtime is unavailable (e.g. startup/LinkageError).
+        appendDeviceHeader(sb);
         File dir = diagDir(context);
-        List<String> coreLines = new ArrayList<>();
-        if (local) {
-            readTail(new File(dir, "events.jsonl.1"), coreLines, 200);
-            readTail(new File(dir, "events.jsonl"), coreLines, 300);
-            sb.append("\n## Core Events (").append(coreLines.size()).append(")\n");
-            for (String line : coreLines) sb.append(sanitize(line)).append('\n');
-        }
         List<String> androidLines = new ArrayList<>();
         readTail(new File(dir, "android-events.jsonl"), androidLines, 300);
         sb.append("\n## Android Native Events (").append(androidLines.size()).append(")\n");
@@ -129,16 +104,10 @@ public final class DiagnosticsLog {
         return sb.toString();
     }
 
-    public static void clearAll(Context context, Instance instance) {
-        boolean local = new AppBootstrapPrefs(context).mode() == AppBootstrapPrefs.Mode.LOCAL;
-        if (local && instance != null) {
-            try { instance.clearDiagnostics(); } catch (Throwable ignored) {}
-        }
+    public static void clearAndroidOnly(Context context) {
         synchronized (LOCK) {
             File dir = diagDir(context);
-            String[] names = local
-                    ? new String[] { "events.jsonl", "events.jsonl.1", "android-events.jsonl", "android-events.jsonl.1" }
-                    : new String[] { "android-events.jsonl", "android-events.jsonl.1" };
+            String[] names = new String[] { "android-events.jsonl", "android-events.jsonl.1" };
             for (String n : names) {
                 File f = new File(dir, n);
                 if (f.exists()) f.delete();
@@ -146,7 +115,7 @@ public final class DiagnosticsLog {
         }
     }
 
-    private static void readTail(File file, List<String> out, int maxLines) {
+    static void readTail(File file, List<String> out, int maxLines) {
         if (file == null || !file.exists()) return;
         List<String> tmp = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {

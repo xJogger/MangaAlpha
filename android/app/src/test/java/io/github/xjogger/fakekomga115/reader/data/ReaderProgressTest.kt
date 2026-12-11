@@ -2,7 +2,7 @@ package io.github.xjogger.fakekomga115.reader.data
 
 import android.content.Context
 import android.os.Looper
-import android.webkit.CookieManager
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -50,7 +50,7 @@ class ReaderProgressTest {
 
     @Before
     fun setUp() {
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
         RuntimeEnvironment.getApplication()
             .getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE)
@@ -70,7 +70,7 @@ class ReaderProgressTest {
     fun tearDown() {
         server1.close()
         server2.close()
-        CookieManager.getInstance().removeAllCookies(null)
+        PlatformCookieStore.clearAll()
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -362,7 +362,7 @@ class ReaderProgressTest {
     }
 
     private fun setSession(origin: ServerOrigin, token: String) {
-        CookieManager.getInstance().setCookie(origin.url, "fk115_session=$token; Path=/")
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=$token; Path=/")
         shadowOf(Looper.getMainLooper()).idle()
     }
 

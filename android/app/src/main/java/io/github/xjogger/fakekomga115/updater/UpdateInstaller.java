@@ -118,8 +118,13 @@ public final class UpdateInstaller {
 
     public static void openInstallPermissionSettings(Activity activity) {
         if (activity == null) return;
-        Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:" + activity.getPackageName()));
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + activity.getPackageName()));
+        } else {
+            intent = new Intent(Settings.ACTION_SECURITY_SETTINGS);
+        }
         activity.startActivity(intent);
     }
 
@@ -163,7 +168,7 @@ public final class UpdateInstaller {
     }
 
     public static boolean hasThirdPartyInstaller(Context context) {
-        if (context == null) return false;
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
         try {
             Uri probeUri = Uri.parse("content://" + context.getPackageName()
                     + ".fileprovider/" + UPDATES_DIR_NAME + "/probe.apk");
@@ -179,7 +184,7 @@ public final class UpdateInstaller {
      * (e.g. MT Manager, ZArchiver) do NOT bypass unknown-sources permission precheck unless set as default.
      */
     public static boolean shouldSkipUnknownSourcesPrecheck(Context context) {
-        if (context == null) return false;
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
         try {
             Uri probeUri = Uri.parse("content://" + context.getPackageName()
                     + ".fileprovider/" + UPDATES_DIR_NAME + "/probe.apk");
@@ -190,7 +195,7 @@ public final class UpdateInstaller {
     }
 
     static boolean shouldSkipUnknownSourcesPrecheck(Context context, Intent viewIntent) {
-        if (context == null || viewIntent == null) return false;
+        if (context == null || viewIntent == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
         List<InstallerCandidate> thirdParty = queryThirdPartyInstallers(context, viewIntent);
         if (thirdParty.isEmpty()) return false;
         for (InstallerCandidate candidate : thirdParty) {
@@ -246,7 +251,8 @@ public final class UpdateInstaller {
     }
 
     public static RoutePlan resolveRoute(Context context, File apkFile) {
-        if (context == null || apkFile == null || !apkFile.isFile() || apkFile.length() <= 0) {
+        if (context == null || apkFile == null || !apkFile.isFile() || apkFile.length() <= 0
+                || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
             return new RoutePlan(RouteAction.SYSTEM_SESSION, null, null, null, Collections.emptyList());
         }
         Uri contentUri;
