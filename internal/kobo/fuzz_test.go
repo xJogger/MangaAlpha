@@ -1,6 +1,7 @@
 package kobo_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -39,6 +40,24 @@ func sanitizeHTTPPath(raw string) string {
 		b.WriteByte(c)
 	}
 	return strings.TrimLeft(b.String(), "/")
+}
+
+// newFuzzHTTPRequest validates target as a legal HTTP request-target URI before
+// calling httptest.NewRequest. httptest.NewRequest panics on malformed targets
+// (such as invalid percent-escapes like "%0X000000000"), whereas production
+// net/http.Server rejects them with 400 Bad Request during protocol parsing
+// before routing.
+func newFuzzHTTPRequest(method, target string, body io.Reader) (*http.Request, bool) {
+	if _, err := url.ParseRequestURI(target); err != nil {
+		return nil, false
+	}
+	if _, err := http.NewRequest(method, target, nil); err != nil {
+		return nil, false
+	}
+	if _, err := http.ReadRequest(bufio.NewReader(strings.NewReader(method + " " + target + " HTTP/1.0\r\n\r\n"))); err != nil {
+		return nil, false
+	}
+	return httptest.NewRequest(method, target, body), true
 }
 
 func FuzzKoboSyncTokenAndRoutes(f *testing.F) {
@@ -95,6 +114,9 @@ func FuzzKoboSyncTokenAndRoutes(f *testing.F) {
 	f.Add(base64.StdEncoding.EncodeToString([]byte(`{"cursor":12345}`)), "a:b:c:d", "v1/deals")
 	f.Add(strings.Repeat("A", 3000), strings.Repeat("x", 256), "v1/books/1/download")
 	f.Add("!!!not-base64!!!", "\x00null", "v1/analytics/gettests")
+	// Regression seed: malformed percent-escape in fuzz subpath must be skipped
+	// as an invalid HTTP request-target rather than panicking in httptest.NewRequest.
+	f.Add("0", "0", "%0X000000000")
 
 	f.Fuzz(func(t *testing.T, rawToken, itemID, subPath string) {
 		if len(rawToken) > fuzzKoboMaxBytes || len(itemID) > 2048 || len(subPath) > 2048 {
@@ -126,7 +148,10 @@ func FuzzKoboSyncTokenAndRoutes(f *testing.F) {
 			{http.MethodGet, "/kobo/" + fuzzKoboDeviceTok + "/v1/library/" + escapedID + "/state"},
 			{http.MethodHead, "/kobo/" + fuzzKoboDeviceTok + "/v1/books/" + escapedID + "/download"},
 		} {
-			req := httptest.NewRequest(spec.method, spec.target, nil)
+			req, ok := newFuzzHTTPRequest(spec.method, spec.target, nil)
+			if !ok {
+				continue
+			}
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			if rec.Code >= 500 {
@@ -136,11 +161,13 @@ func FuzzKoboSyncTokenAndRoutes(f *testing.F) {
 
 		// 3. Fuzz arbitrary Kobo request paths under the authenticated token prefix.
 		cleanSub := sanitizeHTTPPath(subPath)
-		pathReq := httptest.NewRequest(http.MethodGet, "/kobo/"+fuzzKoboDeviceTok+"/"+cleanSub, nil)
-		pathRec := httptest.NewRecorder()
-		handler.ServeHTTP(pathRec, pathReq)
-		if pathRec.Code >= 500 {
-			t.Fatalf("GET /kobo/<tok>/%s returned 5xx status %d", cleanSub, pathRec.Code)
+		subTarget := "/kobo/" + fuzzKoboDeviceTok + "/" + cleanSub
+		if pathReq, ok := newFuzzHTTPRequest(http.MethodGet, subTarget, nil); ok {
+			pathRec := httptest.NewRecorder()
+			handler.ServeHTTP(pathRec, pathReq)
+			if pathRec.Code >= 500 {
+				t.Fatalf("GET /kobo/<tok>/%s returned 5xx status %d", cleanSub, pathRec.Code)
+			}
 		}
 	})
 }
