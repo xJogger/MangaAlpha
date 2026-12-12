@@ -148,7 +148,15 @@ out.chmod(0o644)
 PY
 
   echo "[Part 1] Building Docker image ${DOCKER_IMAGE}..."
-  if ! docker build -t "${DOCKER_IMAGE}" "${REPO_ROOT}" > "${OUT_DIR}/docker-build.log" 2>&1; then
+  local build_cmd=(docker build -t "${DOCKER_IMAGE}" "${REPO_ROOT}")
+  local buildx_help=""
+  if docker buildx version >/dev/null 2>&1; then
+    buildx_help="$(docker buildx build --help 2>&1 || true)"
+    if [[ "${buildx_help}" == *"--load"* ]]; then
+      build_cmd=(docker buildx build --load -t "${DOCKER_IMAGE}" "${REPO_ROOT}")
+    fi
+  fi
+  if ! DOCKER_BUILDKIT=1 "${build_cmd[@]}" > "${OUT_DIR}/docker-build.log" 2>&1; then
     DOCKER_STATUS="FAIL"
     DOCKER_DETAIL="docker build failed (see docker-build.log)"
     OVERALL_OK=0
