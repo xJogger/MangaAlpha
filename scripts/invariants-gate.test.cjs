@@ -399,6 +399,9 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   const bubbleModules = [
     'BubbleDetectorTypes.ts',
     'BubbleDetectorCore.ts',
+    'BubbleMicroUnetCore.ts',
+    'BubbleModelAssetLoader.ts',
+    'NaturalBubbleStickerEngine.ts',
     'BubbleDetectorWorker.ts',
     'BubbleDetectionService.ts',
     'BubbleGeometry.ts',
@@ -408,6 +411,19 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'ReaderBubbleQuickControl.tsx',
   ];
 
+  // Static model asset packaging + size verification gates
+  assert.equal(
+    applyHost.includes('bubble_micro_unet_v1.mabm'),
+    true,
+    'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v1.mabm into public/models/'
+  );
+  const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
+  assert.match(
+    buildReaderSh,
+    /bubble_micro_unet_v1\.mabm[\s\S]{0,400}?215772/,
+    'scripts/build-reader.sh must verify bubble_micro_unet_v1.mabm exists with exact 215772 bytes'
+  );
+
   for (const name of bubbleModules) {
     assert.equal(
       applyHost.includes(`shutil.copy2(host_dir / "host" / "${name}"`),
@@ -416,6 +432,44 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     );
 
     const source = fs.readFileSync(path.join(hostDir, name), 'utf8');
+    const codeOnly = stripCLikeComments(source);
+
+    // Main-thread / bubble sticker rendering must NEVER use CSS drop-shadow (3-pass Worker box shadow only).
+    assert.equal(
+      /drop-shadow/i.test(codeOnly),
+      false,
+      `${name} must not use CSS drop-shadow; contour shadow must be pre-composited in BubbleDetectorWorker`
+    );
+
+    if (name === 'BubbleModelAssetLoader.ts') {
+      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v1.mabm' only.
+      assert.match(
+        codeOnly,
+        /BUBBLE_MODEL_ASSET_URL\s*=\s*['"]\.\/models\/bubble_micro_unet_v1\.mabm['"]/,
+        'BubbleModelAssetLoader.ts must lock static constant BUBBLE_MODEL_ASSET_URL to ./models/bubble_micro_unet_v1.mabm'
+      );
+      assert.match(
+        codeOnly,
+        /export\s+function\s+loadBubbleModelAsset\s*\(\s*\)/,
+        'BubbleModelAssetLoader.loadBubbleModelAsset must accept zero dynamic URL parameters'
+      );
+      const loaderForbidden = [
+        'XMLHttpRequest',
+        'requestManager.requestImage',
+        'useReaderPageURL',
+        'URL.createObjectURL',
+        '/api/',
+      ];
+      for (const token of loaderForbidden) {
+        assert.equal(
+          codeOnly.includes(token),
+          false,
+          `BubbleModelAssetLoader.ts must never access pages or APIs (${token})`
+        );
+      }
+      continue;
+    }
+
     const forbidden = [
       'fetch(',
       'XMLHttpRequest',
@@ -447,6 +501,87 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     service.includes('?worker&inline'),
     false,
     'BubbleDetectionService must not inline the detector worker (?worker&inline)'
+  );
+
+  // Worker must transfer pre-composited sticker RGBA buffer with zero-copy transferable list.
+  const workerSrc = fs.readFileSync(path.join(hostDir, 'BubbleDetectorWorker.ts'), 'utf8');
+  assert.match(
+    workerSrc,
+    /workerScope\.postMessage\([\s\S]{0,900}?,\s*\[rgbaBuffer\],?\s*\)/,
+    'BubbleDetectorWorker must transfer pre-composited sticker RGBA buffer via [rgbaBuffer]'
+  );
+
+  // Rev-P2-5 & Pro-Test-3 & academic dataset acknowledgements gates
+  const magnifierSrcForGate = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  assert.match(
+    magnifierSrcForGate,
+    /\blocalReqSeqRef\b/,
+    'ReaderBubbleMagnifier must guard async openLocalAt with localReqSeqRef (Rev-P2-5)'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /putImageData\s*\(/,
+    'ReaderBubbleMagnifier must paint Worker-transferred sticker pixels via single putImageData()'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /export\s+function\s+createHoverToZoomController\b/,
+    'ReaderBubbleMagnifier must export createHoverToZoomController for hoverToZoom'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /\[data-reader-bubble-backdrop="true"\],\s*\[data-reader-bubble-popup="true"\]/,
+    'hoverToZoom handleHoverLeave must ignore pointerleave targeting bubble Portal backdrop/popup'
+  );
+
+  const bridgeSrc = fs.readFileSync(path.join(hostDir, 'KomgaHostBridge.ts'), 'utf8');
+  assert.match(
+    bridgeSrc,
+    /navigator\.sendBeacon\s*\(/,
+    'KomgaHostBridge must use navigator.sendBeacon on pagehide (Pro-Test-3)'
+  );
+  assert.match(
+    bridgeSrc,
+    /\/read-progress\/beacon\?u=/,
+    'KomgaHostBridge beacon URL must target /read-progress/beacon?u=<uid>'
+  );
+  assert.match(
+    bridgeSrc,
+    /if\s*\(\s*queued\s*&&\s*\(\s*typeof\s+navigator\s*===\s*['"]undefined['"]\s*\|\|\s*navigator\.onLine\s*!==\s*false\s*\)\s*\)/,
+    'trySendProgressBeacon must only clear localStorage pending progress when navigator.onLine !== false'
+  );
+  assert.match(
+    bridgeSrc,
+    /if\s*\(\s*this\.trySendProgressBeacon\s*\(\s*bookId\s*,\s*latest\s*\)\s*\)\s*\{[\s\S]{0,600}?superseded\.entry\.sequence\s*<\s*latest\.sequence[\s\S]{0,200}?superseded\.controller\.abort\s*\(\s*\)[\s\S]{0,200}?this\.notifyProgressDrained\s*\(\s*write\s*\)/,
+    'flushAllProgress beacon handoff must clear write.inFlight, abort older superseded PATCH, and notifyProgressDrained'
+  );
+
+  const invariantsLedger = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  assert.equal(
+    invariantsLedger.includes('komgaBeaconBookReadProgress'),
+    false,
+    'docs/INVARIANTS.md must use exact handler name postKomgaBookReadProgressBeacon'
+  );
+  assert.match(invariantsLedger, /\bpostKomgaBookReadProgressBeacon\b/);
+  assert.match(invariantsLedger, /\bNaturalBubbleStickerOverlay\b/);
+  assert.match(invariantsLedger, /\bAndroidInvariantsGateTest\b/);
+  assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
+
+  const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
+  assert.equal(
+    progressE2E.includes('SKIP (webkit Linux engine cancels non-beacon PATCH keepalive'),
+    false,
+    'web/reader/progress.e2e.py must not keep the legacy WebKit pagehide SKIP bypass (Pro-Test-3)'
+  );
+
+  const datasetsLicensePath = path.join(REPO_ROOT, 'docs/licenses/BUBBLE_MODEL_DATASETS.md');
+  assert.equal(fs.existsSync(datasetsLicensePath), true, 'docs/licenses/BUBBLE_MODEL_DATASETS.md must exist');
+  const datasetsDoc = fs.readFileSync(datasetsLicensePath, 'utf8');
+  assert.match(datasetsDoc, /Manga109-s/, 'BUBBLE_MODEL_DATASETS.md must acknowledge Manga109-s');
+  assert.match(
+    datasetsDoc,
+    /Copyrighted by Minshan Xie/,
+    'BUBBLE_MODEL_DATASETS.md must include verbatim MS92/MangaSegmentation attribution "Copyrighted by Minshan Xie"'
   );
 
   assert.match(applyHost, /APP_METADATA/, 'apply-host.py must register the APP_METADATA bubbleMagnifier entry');
@@ -616,6 +751,8 @@ test('invariant: §6.10/§6.11 Android JNI Application.mk maintains APP_STL := n
     'color_lut_core.cpp',
     'bubble_detector_core.h',
     'bubble_detector_core.cpp',
+    'bubble_micro_unet_core.h',
+    'bubble_micro_unet_core.cpp',
   ];
   const forbiddenIncludes = [
     /#\s*include\s*<\s*vector\s*>/,

@@ -13,6 +13,9 @@ const corePromise = import(pathToFileURL(path.join(hostDir, 'BubbleDetectorCore.
 const geometryPromise = import(pathToFileURL(path.join(hostDir, 'BubbleGeometry.ts')).href);
 const typesPromise = import(pathToFileURL(path.join(hostDir, 'BubbleDetectorTypes.ts')).href);
 const servicePromise = import(pathToFileURL(path.join(hostDir, 'BubbleDetectionService.ts')).href);
+const unetPromise = import(pathToFileURL(path.join(hostDir, 'BubbleMicroUnetCore.ts')).href);
+const loaderPromise = import(pathToFileURL(path.join(hostDir, 'BubbleModelAssetLoader.ts')).href);
+const stickerPromise = import(pathToFileURL(path.join(hostDir, 'NaturalBubbleStickerEngine.ts')).href);
 
 function createImage(width, height, value = 245) {
   const rgba = new Uint8ClampedArray(width * height * 4);
@@ -229,20 +232,64 @@ test('local seed wraps floating text and stays inside the page', async () => {
   assert.ok(seed.rect.y + seed.rect.h <= height);
 });
 
-test('bubble settings sanitize defaults, unknown fields, and invalid zoom', async () => {
+test('bubble settings sanitize defaults, unknown fields, displayStyle, hoverToZoom, and invalid zoom', async () => {
   const { DEFAULT_BUBBLE_SETTINGS, sanitizeBubbleSettings, bubbleSettingsSignature } = await typesPromise;
   assert.deepEqual(sanitizeBubbleSettings(undefined), DEFAULT_BUBBLE_SETTINGS);
-  assert.deepEqual(sanitizeBubbleSettings({ enabled: 1, showOutlines: 'yes', zoom: '9', extra: true }), {
-    enabled: false,
-    showOutlines: false,
-    zoom: 'auto',
-  });
-  assert.deepEqual(sanitizeBubbleSettings({ enabled: true, showOutlines: true, zoom: '2.5' }), {
-    enabled: true,
-    showOutlines: true,
-    zoom: '2.5',
-  });
-  assert.equal(bubbleSettingsSignature({ enabled: true, showOutlines: false, zoom: '2' }), '1:0:2');
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.displayStyle, 'natural_sticker');
+  assert.equal(DEFAULT_BUBBLE_SETTINGS.hoverToZoom, false);
+  assert.deepEqual(
+    sanitizeBubbleSettings({
+      enabled: 1,
+      showOutlines: 'yes',
+      zoom: '9',
+      displayStyle: 'invalid',
+      hoverToZoom: 'true',
+      extra: true,
+    }),
+    {
+      enabled: false,
+      showOutlines: false,
+      zoom: 'auto',
+      displayStyle: 'natural_sticker',
+      hoverToZoom: false,
+    },
+  );
+  assert.deepEqual(
+    sanitizeBubbleSettings({
+      enabled: true,
+      showOutlines: true,
+      zoom: '2.5',
+      displayStyle: 'classic_card',
+      hoverToZoom: true,
+    }),
+    {
+      enabled: true,
+      showOutlines: true,
+      zoom: '2.5',
+      displayStyle: 'classic_card',
+      hoverToZoom: true,
+    },
+  );
+  assert.equal(
+    bubbleSettingsSignature({
+      enabled: true,
+      showOutlines: false,
+      zoom: '2',
+      displayStyle: 'natural_sticker',
+      hoverToZoom: false,
+    }),
+    '1:0:2:natural_sticker:0',
+  );
+  assert.equal(
+    bubbleSettingsSignature({
+      enabled: true,
+      showOutlines: false,
+      zoom: '2',
+      displayStyle: 'classic_card',
+      hoverToZoom: true,
+    }),
+    '1:0:2:classic_card:1',
+  );
 });
 
 test('object-fit contain mapping honours object-position and letterboxing', async () => {
@@ -1002,4 +1049,690 @@ test('resolveRefinedPopupState ignores late pointA refinement after reopening sa
     reopenedPointB,
     'late full-page refine for pointA must not snap reopened pointB popup back to pointA',
   );
+});
+
+test('BubbleMicroUNet v1 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=0.999) and 8x8 Fast Guided Filter (<=1 LSB)', async () => {
+  const {
+    MABM_EXPECTED_BYTES,
+    parseMabmModel,
+    runBubbleMicroUnetForward,
+    guidedFilterSnapMaskToNativeCrop,
+  } = await unetPromise;
+
+  const goldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
+  const mabmPath = path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm');
+  const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
+  const raw = fs.readFileSync(mabmPath);
+  assert.equal(raw.byteLength, MABM_EXPECTED_BYTES);
+  assert.equal(raw.byteLength, golden.modelBytes);
+
+  const model = parseMabmModel(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+  assert.ok(model, 'valid .mabm must parse cleanly');
+  assert.equal(model.header.crc32.toString(16).padStart(8, '0'), golden.crc32Hex);
+  assert.equal(model.weights.length, 103924);
+  assert.equal(model.biases.length, 1965);
+
+  // Reconstruct exact analytic 256x256x4 fixture from golden JSON.
+  const f = golden.fixture;
+  const size = f.inputSize;
+  const hw = size * size;
+  const inp = new Float32Array(4 * hw);
+  const [cx, cy] = f.ellipseCenter;
+  const [rx, ry] = f.ellipseAxes;
+  const [dMin, dMax] = f.ringDist2Range;
+  const [sy0, sy1] = f.strokeYRange;
+  const [tx, ty] = f.tapSeed;
+  const invTwoSigmaSq = 1 / (2 * f.sigma * f.sigma);
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const idx = y * size + x;
+      const dist2 = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      let rgb = 255;
+      if (dist2 >= dMin && dist2 <= dMax) {
+        rgb = 0;
+      } else {
+        const inCol = f.strokeColumns.some(([x0, x1]) => x >= x0 && x <= x1);
+        if (inCol && y >= sy0 && y <= sy1 && ((y - sy0) % f.strokeDashPeriod) < f.strokeDashOn) {
+          rgb = f.strokeValue;
+        }
+      }
+      const v = rgb / 255.0;
+      inp[idx] = v;
+      inp[hw + idx] = v;
+      inp[2 * hw + idx] = v;
+      inp[3 * hw + idx] = Math.exp(-((x - tx) ** 2 + (y - ty) ** 2) * invTwoSigmaSq);
+    }
+  }
+
+  const prob = runBubbleMicroUnetForward(model, inp);
+  assert.equal(prob.length, hw);
+
+  let maxAbsErr = 0;
+  let inter = 0;
+  let union = 0;
+  let fgArea = 0;
+  for (let i = 0; i < hw; i += 1) {
+    if (prob[i] >= 0.5) fgArea += 1;
+  }
+  for (let gy = 0; gy < 16; gy += 1) {
+    for (let gx = 0; gx < 16; gx += 1) {
+      const y = 8 + gy * 16;
+      const x = 8 + gx * 16;
+      const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
+      const exp = f.expectedGrid16x16U8[gy][gx];
+      const diff = Math.abs(got - exp);
+      if (diff > maxAbsErr) maxAbsErr = diff;
+      const gb = got >= 128 ? 1 : 0;
+      const eb = exp >= 128 ? 1 : 0;
+      if (gb && eb) inter += 1;
+      if (gb || eb) union += 1;
+    }
+  }
+  const binaryIoU = union > 0 ? inter / union : 0;
+  assert.ok(maxAbsErr <= 1, `16x16 grid max abs error ${maxAbsErr} LSB > 1 LSB`);
+  assert.ok(binaryIoU >= 0.999, `16x16 binary IoU ${binaryIoU} < 0.999`);
+  assert.ok(
+    Math.abs(fgArea - f.expectedForegroundArea) <= 4,
+    `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
+  );
+
+  // Fast Guided Filter 64x64 golden check.
+  const gf = golden.guidedFilterFixture;
+  const gs = gf.size;
+  const gLuma = new Float32Array(gs * gs);
+  const gProb = new Float32Array(gs * gs);
+  for (let y = 0; y < gs; y += 1) {
+    for (let x = 0; x < gs; x += 1) {
+      const d2 = ((x - 32.0) / 18.0) ** 2 + ((y - 32.0) / 22.0) ** 2;
+      gLuma[y * gs + x] = d2 >= 0.85 && d2 <= 1.15 ? 0.05 : 0.96;
+      gProb[y * gs + x] = Math.max(0, Math.min(1, 1.0 - (d2 - 0.75) * 1.1));
+    }
+  }
+  const gfOut = guidedFilterSnapMaskToNativeCrop(gLuma, gProb, gs, gs, gf.r, gf.eps);
+  let gfMaxAbsErr = 0;
+  for (let gy = 0; gy < 8; gy += 1) {
+    for (let gx = 0; gx < 8; gx += 1) {
+      const got = gfOut[(4 + gy * 8) * gs + (4 + gx * 8)];
+      const exp = gf.expectedGrid8x8U8[gy][gx];
+      const diff = Math.abs(got - exp);
+      if (diff > gfMaxAbsErr) gfMaxAbsErr = diff;
+    }
+  }
+  assert.ok(gfMaxAbsErr <= 1, `guidedFilter 8x8 max abs error ${gfMaxAbsErr} LSB > 1 LSB`);
+});
+
+test('malformed .mabm payloads safely reject without throwing and fall back cleanly to classic kernel', async () => {
+  const { MABM_EXPECTED_BYTES, validateMabmBuffer, parseMabmModel } = await unetPromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
+
+  const raw = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm'));
+  const validCopy = new Uint8Array(raw.byteLength);
+  validCopy.set(raw);
+
+  // 1. Truncated buffer
+  assert.equal(validateMabmBuffer(validCopy.subarray(0, 128)), null);
+  assert.equal(parseMabmModel(validCopy.subarray(0, MABM_EXPECTED_BYTES - 1)), null);
+
+  // 2. Bad magic
+  const badMagic = new Uint8Array(validCopy);
+  badMagic[0] = 0x00;
+  assert.equal(validateMabmBuffer(badMagic), null);
+  assert.equal(parseMabmModel(badMagic), null);
+
+  // 3. Corrupted payload CRC32
+  const badCrc = new Uint8Array(validCopy);
+  badCrc[1000] ^= 0xff;
+  assert.equal(validateMabmBuffer(badCrc), null);
+  assert.equal(parseMabmModel(badCrc), null);
+
+  // 4. Invalid version header
+  const badVer = new Uint8Array(validCopy);
+  new DataView(badVer.buffer).setUint32(4, 99, true);
+  assert.equal(parseMabmModel(badVer), null);
+
+  // 5. Sticker engine with null model safely uses classic connected-component/capsule fallback.
+  const img = bubbleImage();
+  const roi = computeNaturalStickerRoi({ x: 100, y: 85, w: 200, h: 150 }, img.width, img.height, {
+    x: 200,
+    y: 160,
+  });
+  const modelRgba = new Uint8ClampedArray(256 * 256 * 4);
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < 256; x += 1) {
+      const sx = Math.floor(roi.roiX + (x / 256) * roi.roiSpan);
+      const sy = Math.floor(roi.roiY + (y / 256) * roi.roiSpan);
+      const dstP = (y * 256 + x) * 4;
+      if (sx >= 0 && sy >= 0 && sx < img.width && sy < img.height) {
+        const srcP = (sy * img.width + sx) * 4;
+        modelRgba[dstP] = img.rgba[srcP];
+        modelRgba[dstP + 1] = img.rgba[srcP + 1];
+        modelRgba[dstP + 2] = img.rgba[srcP + 2];
+        modelRgba[dstP + 3] = 255;
+      } else {
+        modelRgba[dstP] = 255;
+        modelRgba[dstP + 1] = 255;
+        modelRgba[dstP + 2] = 255;
+        modelRgba[dstP + 3] = 255;
+      }
+    }
+  }
+  const hdCrop = cropImage(img, { sx: roi.hdX, sy: roi.hdY, sw: roi.hdW, sh: roi.hdH });
+  const fallbackOut = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: true,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.equal(fallbackOut.usedNeuralModel, false);
+  const outRgba = new Uint8ClampedArray(fallbackOut.rgbaBuffer);
+  const { width: w, height: h } = fallbackOut;
+  const alphaAt = (x, y) => outRgba[(y * w + x) * 4 + 3];
+  assert.equal(alphaAt(0, 0), 0, 'top-left corner must be transparent');
+  assert.equal(alphaAt(w - 1, 0), 0, 'top-right corner must be transparent');
+  assert.equal(alphaAt(0, h - 1), 0, 'bottom-left corner must be transparent');
+  assert.equal(alphaAt(w - 1, h - 1), 0, 'bottom-right corner must be transparent');
+  assert.ok(alphaAt(Math.floor(w / 2), Math.floor(h / 2)) > 200, 'bubble center must be opaque');
+});
+
+test('3-pass O(1) box-blur shadow pre-compositing preserves 4 transparent corners, opaque core, tint, and no-shadow toggle', async () => {
+  const { compositeStickerWithBoxShadow } = await stickerPromise;
+  const fgW = 80;
+  const fgH = 60;
+  const fgRgba = createImage(fgW, fgH, 250);
+  const mask = new Uint8Array(fgW * fgH);
+  for (let y = 0; y < fgH; y += 1) {
+    for (let x = 0; x < fgW; x += 1) {
+      const d = ((x - 40) / 30) ** 2 + ((y - 30) / 22) ** 2;
+      if (d <= 1) mask[y * fgW + x] = 255;
+    }
+  }
+
+  const withShadow = compositeStickerWithBoxShadow(fgRgba, mask, fgW, fgH, {
+    shadowEnabled: true,
+    blurRadius: 5,
+    offsetY: 4,
+    shadowOpacity: 0.3,
+    rgbaTint: { enabled: true, red: 240, green: 200, blue: 140, alpha: 30, blendMode: 'multiply' },
+  });
+  const sData = new Uint8ClampedArray(withShadow.rgbaBuffer);
+  const sAlpha = (x, y) => sData[(y * withShadow.width + x) * 4 + 3];
+  assert.equal(sAlpha(0, 0), 0);
+  assert.equal(sAlpha(withShadow.width - 1, 0), 0);
+  assert.equal(sAlpha(0, withShadow.height - 1), 0);
+  assert.equal(sAlpha(withShadow.width - 1, withShadow.height - 1), 0);
+
+  const cx = withShadow.padLeft + 40;
+  const cy = withShadow.padTop + 30;
+  assert.equal(sAlpha(cx, cy), 255, 'bubble center must stay fully opaque');
+  // Warm sepia multiply tint should pull blue channel noticeably below red channel.
+  const centerP = (cy * withShadow.width + cx) * 4;
+  assert.ok(sData[centerP] > sData[centerP + 2] + 10, 'rgbaTint must tint foreground pixels');
+
+  // Verify soft shadow halo exists just below the bubble bottom edge.
+  const shadowProbeY = withShadow.padTop + 30 + 25;
+  const shadowProbeAlpha = sAlpha(cx, shadowProbeY);
+  assert.ok(shadowProbeAlpha > 0 && shadowProbeAlpha < 120, `expected soft shadow alpha, got ${shadowProbeAlpha}`);
+
+  // No-shadow mode (e.g. reduced-motion / e-ink) must produce zero shadow halo outside foreground.
+  const noShadow = compositeStickerWithBoxShadow(fgRgba, mask, fgW, fgH, { shadowEnabled: false });
+  const nData = new Uint8ClampedArray(noShadow.rgbaBuffer);
+  const nAlpha = (x, y) => nData[(y * noShadow.width + x) * 4 + 3];
+  assert.equal(nAlpha(0, 0), 0);
+  assert.equal(nAlpha(noShadow.width - 1, 0), 0);
+  assert.equal(nAlpha(0, noShadow.height - 1), 0);
+  assert.equal(nAlpha(noShadow.width - 1, noShadow.height - 1), 0);
+  assert.equal(nAlpha(noShadow.padLeft + 40, noShadow.padTop + 30 + 25), 0, 'no-shadow mode must not paint shadow pixels');
+  assert.equal(nAlpha(noShadow.padLeft + 40, noShadow.padTop + 30), 255);
+});
+
+test('Rev-P2-5: openLocalAt stale sequence and state changes reject ghost popups unconditionally', async () => {
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  // Static structure verification: localReqSeqRef must exist and increment unconditionally
+  // in close(), openFromClick(), and the navigation/filter/overlay effect BEFORE `if (!openRef.current)`.
+  assert.match(magnifierSrc, /const\s+localReqSeqRef\s*=\s*useRef\(\s*0\s*\)/);
+  assert.match(magnifierSrc, /const\s+close\s*=\s*useCallback\(\(\)\s*=>\s*\{\s*localReqSeqRef\.current\s*\+=\s*1;/);
+  assert.match(
+    magnifierSrc,
+    /useEffect\(\(\)\s*=>\s*\{\s*localReqSeqRef\.current\s*\+=\s*1;\s*if\s*\(!openRef\.current\)\s*return;\s*close\(\);/,
+    'navigation/filter/overlay effect must increment localReqSeqRef unconditionally before openRef check',
+  );
+  assert.match(
+    magnifierSrc,
+    /const\s+reqId\s*=\s*\+\+localReqSeqRef\.current;\s*const\s+startToken\s*=\s*getBubbleDetectorSourceToken\(img\);/,
+  );
+
+  const fnStart = magnifierSrc.indexOf('export function shouldCommitLocalPopup');
+  assert.ok(fnStart >= 0, 'ReaderBubbleMagnifier.tsx must export shouldCommitLocalPopup');
+  const openBrace = magnifierSrc.indexOf('): boolean {', fnStart);
+  assert.ok(openBrace >= 0);
+  const braceStart = magnifierSrc.indexOf('{', openBrace);
+  let depth = 0;
+  let fnEnd = -1;
+  for (let i = braceStart; i < magnifierSrc.length; i += 1) {
+    if (magnifierSrc[i] === '{') depth += 1;
+    else if (magnifierSrc[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        fnEnd = i + 1;
+        break;
+      }
+    }
+  }
+  const rawTsFn = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+  const jsFn =
+    typeof moduleApi.stripTypeScriptTypes === 'function'
+      ? moduleApi.stripTypeScriptTypes(rawTsFn)
+      : `function shouldCommitLocalPopup(check) ${magnifierSrc.slice(braceStart, fnEnd)}`;
+  const shouldCommitLocalPopup = new Function(`${jsFn}\nreturn shouldCommitLocalPopup;`)();
+
+  const valid = {
+    reqId: 3,
+    currentReqSeq: 3,
+    enabled: true,
+    overlayVisible: false,
+    blockingModal: false,
+    imgConnected: true,
+    startToken: 'classic-cv@1|p1|800x1200|/p1',
+    currentToken: 'classic-cv@1|p1|800x1200|/p1',
+  };
+  assert.equal(shouldCommitLocalPopup(valid), true);
+  assert.equal(shouldCommitLocalPopup({ ...valid, currentReqSeq: 4 }), false, 'stale reqId must be rejected');
+  assert.equal(shouldCommitLocalPopup({ ...valid, enabled: false }), false, 'disabled magnifier must reject');
+  assert.equal(shouldCommitLocalPopup({ ...valid, overlayVisible: true }), false, 'visible overlay must reject');
+  assert.equal(shouldCommitLocalPopup({ ...valid, blockingModal: true }), false, 'blocking modal must reject');
+  assert.equal(shouldCommitLocalPopup({ ...valid, imgConnected: false }), false, 'disconnected img must reject');
+  assert.equal(
+    shouldCommitLocalPopup({ ...valid, currentToken: 'classic-cv@1|p2|800x1200|/p2' }),
+    false,
+    'changed source token must reject',
+  );
+});
+
+test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v1.mabm once and safely fails on bad payloads', async () => {
+  const {
+    BUBBLE_MODEL_ASSET_URL,
+    getLoadedBubbleModelBytes,
+    loadBubbleModelAsset,
+    resetBubbleModelAssetLoaderForTests,
+  } = await loaderPromise;
+  assert.equal(BUBBLE_MODEL_ASSET_URL, './models/bubble_micro_unet_v1.mabm');
+
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  const validBuf = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm'));
+
+  try {
+    resetBubbleModelAssetLoaderForTests();
+    let fetchCount = 0;
+    let lastUrl = '';
+    globalThis.window = {
+      location: { origin: 'https://reader.example', pathname: '/reader/manga/1/chapter/2' },
+    };
+    globalThis.fetch = async (url) => {
+      fetchCount += 1;
+      lastUrl = String(url);
+      return {
+        ok: true,
+        arrayBuffer: async () => validBuf.buffer.slice(validBuf.byteOffset, validBuf.byteOffset + validBuf.byteLength),
+      };
+    };
+
+    const [a, b] = await Promise.all([loadBubbleModelAsset(), loadBubbleModelAsset()]);
+    const c = await loadBubbleModelAsset();
+    assert.equal(fetchCount, 1, 'singleton loader must fetch static model at most once');
+    assert.equal(lastUrl, 'https://reader.example/reader/models/bubble_micro_unet_v1.mabm');
+    assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
+    assert.equal(a.byteLength, 215772);
+
+    // Corrupt payload fails safely to null without throwing.
+    resetBubbleModelAssetLoaderForTests();
+    globalThis.fetch = async () => ({
+      ok: true,
+      arrayBuffer: async () => new ArrayBuffer(128),
+    });
+    assert.equal(await loadBubbleModelAsset(), null);
+    assert.equal(getLoadedBubbleModelBytes(), null);
+  } finally {
+    resetBubbleModelAssetLoaderForTests();
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('chooseStickerPlacement centers over R_tight with minimal clamping and cycleStickerZoom rotates cleanly', async () => {
+  const { chooseStickerPlacement, cycleStickerZoom } = await geometryPromise;
+  const centered = chooseStickerPlacement({
+    source: { x: 400, y: 300, w: 120, h: 100 },
+    stickerWidth: 260,
+    stickerHeight: 220,
+    contentWidth: 260,
+    viewportWidth: 1100,
+    viewportHeight: 800,
+    margin: 8,
+  });
+  assert.equal(centered.x, 330);
+  assert.equal(centered.y, 240);
+  assert.equal(centered.originDx, 0);
+  assert.equal(centered.originDy, 0);
+  assert.ok(centered.initialScale > 0.35 && centered.initialScale < 0.6);
+
+  const clampedEdge = chooseStickerPlacement({
+    source: { x: 4, y: 4, w: 80, h: 60 },
+    stickerWidth: 260,
+    stickerHeight: 220,
+    contentWidth: 260,
+    viewportWidth: 360,
+    viewportHeight: 640,
+    margin: 8,
+  });
+  assert.equal(clampedEdge.x, 8);
+  assert.equal(clampedEdge.y, 8);
+  assert.ok(clampedEdge.originDx < 0 && clampedEdge.originDy < 0);
+
+  assert.equal(cycleStickerZoom('auto'), '2');
+  assert.equal(cycleStickerZoom('2'), '2.5');
+  assert.equal(cycleStickerZoom('2.5'), '3');
+  assert.equal(cycleStickerZoom('3'), '1.5');
+  assert.equal(cycleStickerZoom('1.5'), 'auto');
+});
+
+function loadCreateHoverToZoomController() {
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  assert.match(
+    magnifierSrc,
+    /if\s*\(\s*settings\.hoverToZoom\s*\)\s*\{[\s\S]{0,200}?createHoverToZoomController\s*\(/,
+    'ReaderBubbleMagnifier must delegate hoverToZoom handling to createHoverToZoomController',
+  );
+
+  const fnStart = magnifierSrc.indexOf('export function createHoverToZoomController');
+  assert.ok(fnStart >= 0, 'ReaderBubbleMagnifier.tsx must export createHoverToZoomController');
+  const openBrace = magnifierSrc.indexOf('{', fnStart);
+  assert.ok(openBrace >= 0, 'createHoverToZoomController opening brace not found');
+  let depth = 0;
+  let fnEnd = -1;
+  for (let i = openBrace; i < magnifierSrc.length; i += 1) {
+    if (magnifierSrc[i] === '{') depth += 1;
+    else if (magnifierSrc[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        fnEnd = i + 1;
+        break;
+      }
+    }
+  }
+  assert.ok(fnEnd > openBrace, 'createHoverToZoomController closing brace not found');
+
+  const rawTsFn = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+  const jsFn =
+    typeof moduleApi.stripTypeScriptTypes === 'function'
+      ? moduleApi.stripTypeScriptTypes(rawTsFn)
+      : rawTsFn;
+  return new Function(`${jsFn}\nreturn createHoverToZoomController;`)();
+}
+
+function createFakeHoverHarness(createHoverToZoomController) {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+
+  const scheduleTimeout = (fn, ms) => {
+    const id = nextId;
+    nextId += 1;
+    timers.set(id, { due: now + ms, fn });
+    return id;
+  };
+  const cancelTimeout = (id) => {
+    timers.delete(id);
+  };
+  const advance = (ms) => {
+    const target = now + ms;
+    while (true) {
+      let earliestId = null;
+      let earliestDue = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.due <= target && entry.due < earliestDue) {
+          earliestDue = entry.due;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const entry = timers.get(earliestId);
+      timers.delete(earliestId);
+      now = entry.due;
+      entry.fn();
+    }
+    now = target;
+  };
+
+  const bubbleA = { rect: { x: 100, y: 100, w: 120, h: 100 }, kind: 'white', score: 0.9, textDensity: 0.1 };
+  const bubbleB = { rect: { x: 400, y: 100, w: 120, h: 100 }, kind: 'white', score: 0.88, textDensity: 0.1 };
+  const bubbles = [bubbleA, bubbleB];
+  const img = { id: 'page-1' };
+
+  let popup = null;
+  let closeCount = 0;
+  let refineCount = 0;
+  let preloadCount = 0;
+  const settings = { enabled: true, hoverToZoom: true };
+
+  const inRect = (x, y, rect) => x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
+
+  const controller = createHoverToZoomController({
+    getSettings: () => settings,
+    isOverlayVisible: () => false,
+    hasBlockingModal: () => false,
+    getPopup: () => popup,
+    setPopup: (next) => {
+      popup = next;
+    },
+    close: () => {
+      closeCount += 1;
+      popup = null;
+    },
+    refineWithFullPage: () => {
+      refineCount += 1;
+    },
+    getActiveSourceRect: (current) => current.bubbles[current.index]?.rect ?? null,
+    getCardRect: () => {
+      if (!popup) return null;
+      const r = popup.bubbles[popup.index].rect;
+      return { x: r.x - 20, y: r.y - 20, w: r.w + 40, h: r.h + 40 };
+    },
+    findPageImageAt: () => img,
+    clientToNatural: (_img, x, y) => ({ x, y }),
+    detectClickCandidateSync: (_img, x, y) => {
+      if (inRect(x, y, bubbleA.rect)) return { bubbles, index: 0 };
+      if (inRect(x, y, bubbleB.rect)) return { bubbles, index: 1 };
+      return null;
+    },
+    getSourceToken: () => 'classic-cv@1|page-1|800x1200|/p1',
+    preloadDetection: () => {
+      preloadCount += 1;
+    },
+    scheduleTimeout,
+    cancelTimeout,
+  });
+
+  return {
+    controller,
+    advance,
+    getPopup: () => popup,
+    getCloseCount: () => closeCount,
+    getRefineCount: () => refineCount,
+    getPreloadCount: () => preloadCount,
+  };
+}
+
+test('hoverToZoom: Portal backdrop/popup pointerleave and null-relatedTarget reflow do not self-close newly opened sticker', () => {
+  const createHoverToZoomController = loadCreateHoverToZoomController();
+  const originalElement = globalThis.Element;
+  const originalWindow = globalThis.window;
+
+  class MockElement {
+    constructor(attrs = {}) {
+      this.attrs = attrs;
+    }
+    closest(selector) {
+      if (
+        selector.includes('data-reader-bubble-backdrop="true"') &&
+        this.attrs['data-reader-bubble-backdrop'] === 'true'
+      ) {
+        return this;
+      }
+      if (
+        selector.includes('data-reader-bubble-popup="true"') &&
+        this.attrs['data-reader-bubble-popup'] === 'true'
+      ) {
+        return this;
+      }
+      return null;
+    }
+  }
+
+  globalThis.Element = MockElement;
+  globalThis.window = { innerWidth: 1200, innerHeight: 800, visualViewport: { scale: 1 } };
+
+  try {
+    const h = createFakeHoverHarness(createHoverToZoomController);
+
+    // Hover over bubble A for 80ms -> opens hover popup.
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    h.advance(80);
+    assert.ok(h.getPopup()?.openedByHover);
+    assert.equal(h.getPopup().index, 0);
+
+    // 1. Body-level Portal backdrop mounts under the stationary cursor -> scrollElement fires pointerleave.
+    const backdropEl = new MockElement({ 'data-reader-bubble-backdrop': 'true' });
+    h.controller.handleHoverLeave({ relatedTarget: backdropEl, clientX: 150, clientY: 150 });
+    h.advance(200);
+    assert.ok(h.getPopup(), 'pointerleave onto Portal backdrop must not self-close sticker');
+    assert.equal(h.getCloseCount(), 0);
+
+    // 2. pointerleave onto popup dialog itself must also stay open.
+    const popupEl = new MockElement({ 'data-reader-bubble-popup': 'true' });
+    h.controller.handleHoverLeave({ relatedTarget: popupEl, clientX: 150, clientY: 150 });
+    h.advance(200);
+    assert.ok(h.getPopup(), 'pointerleave onto Portal popup must not self-close sticker');
+    assert.equal(h.getCloseCount(), 0);
+
+    // 3. Layout/reflow hit-test recomputation emitting relatedTarget === null while pointer stays inside source/card.
+    h.controller.handleHoverLeave({ relatedTarget: null, clientX: 150, clientY: 150 });
+    h.advance(200);
+    assert.ok(h.getPopup(), 'null relatedTarget while last pointer is inside active bubble must not close');
+    assert.equal(h.getCloseCount(), 0);
+
+    // Synthetic null relatedTarget with default (0,0) coordinates still falls back to lastPointer inside bubble.
+    h.controller.handleHoverLeave({ relatedTarget: null, clientX: 0, clientY: 0 });
+    h.advance(200);
+    assert.ok(h.getPopup(), 'synthetic null relatedTarget reflow must stay open via lastPointer');
+    assert.equal(h.getCloseCount(), 0);
+
+    // 4. Genuine leave to an unrelated element outside the reader DOES close after 120ms.
+    const sidebarEl = new MockElement({});
+    h.controller.handleHoverLeave({ relatedTarget: sidebarEl, clientX: 10, clientY: 10 });
+    h.advance(120);
+    assert.equal(h.getPopup(), null, 'leaving to unrelated non-portal element must close after 120ms');
+    assert.equal(h.getCloseCount(), 1);
+
+    // 5. Genuine viewport exit (relatedTarget === null and clientY < 0) DOES close after 120ms.
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    h.advance(80);
+    assert.ok(h.getPopup());
+    h.controller.handleHoverLeave({ relatedTarget: null, clientX: 150, clientY: -4 });
+    h.advance(120);
+    assert.equal(h.getPopup(), null, 'leaving browser viewport must close hover popup after 120ms');
+    assert.equal(h.getCloseCount(), 2);
+  } finally {
+    globalThis.Element = originalElement;
+    globalThis.window = originalWindow;
+  }
+});
+
+test('hoverToZoom: switching from bubble A to sibling bubble B cancels stale closeTimer and never kills B', () => {
+  const createHoverToZoomController = loadCreateHoverToZoomController();
+  const originalWindow = globalThis.window;
+  globalThis.window = { innerWidth: 1200, innerHeight: 800, visualViewport: { scale: 1 } };
+
+  try {
+    const h = createFakeHoverHarness(createHoverToZoomController);
+
+    // Open bubble A (index 0).
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    h.advance(80);
+    assert.equal(h.getPopup()?.index, 0);
+
+    // Move directly onto bubble B: starts A's 120ms closeTimer AND B's 80ms openTimer.
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 450, clientY: 150 });
+    // At 80ms, openTimer switches to bubble B and MUST clear A's pending 120ms closeTimer.
+    h.advance(80);
+    assert.equal(h.getPopup()?.index, 1, 'bubble B must open at 80ms');
+
+    // Advance past the original 120ms mark (+80ms more = 160ms total): bubble B must remain open.
+    h.advance(80);
+    assert.equal(h.getPopup()?.index, 1, 'stale closeTimer from bubble A must not kill bubble B at 120ms');
+    assert.equal(h.getCloseCount(), 0);
+
+    // Moving briefly off bubble B then back inside bubble B within 120ms cancels closeTimer & stays open.
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 300, clientY: 300 });
+    h.advance(60);
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 450, clientY: 150 });
+    h.advance(200);
+    assert.equal(h.getPopup()?.index, 1, 'returning inside bubble B must cancel closeTimer');
+    assert.equal(h.getCloseCount(), 0);
+
+    // Moving off bubble B into blank area and staying there closes after 120ms (openTimer at 80ms does not cancel closeTimer).
+    h.controller.handleHoverMove({ pointerType: 'mouse', clientX: 300, clientY: 300 });
+    h.advance(80);
+    assert.equal(h.getPreloadCount(), 1);
+    assert.equal(h.getPopup()?.index, 1, 'popup should wait full 120ms before closing');
+    h.advance(40);
+    assert.equal(h.getPopup(), null, 'popup must close at 120ms when hovering blank space');
+    assert.equal(h.getCloseCount(), 1);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test('hoverToZoom: visualViewport.scale > 1.01 suppresses both handleHoverMove and pending openTimer', () => {
+  const createHoverToZoomController = loadCreateHoverToZoomController();
+  const originalWindow = globalThis.window;
+
+  try {
+    // 1. Already zoomed (> 1.01): handleHoverMove must not schedule/open a popup.
+    globalThis.window = { innerWidth: 1200, innerHeight: 800, visualViewport: { scale: 1.25 } };
+    const hZoomed = createFakeHoverHarness(createHoverToZoomController);
+    hZoomed.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    hZoomed.advance(200);
+    assert.equal(hZoomed.getPopup(), null, 'hover move under visualViewport.scale > 1.01 must not open popup');
+
+    // 2. Pinch-zoom starts after hover begins (scale crosses 1.01 before 80ms openTimer fires): openTimer must abort.
+    globalThis.window = { innerWidth: 1200, innerHeight: 800, visualViewport: { scale: 1.0 } };
+    const hRace = createFakeHoverHarness(createHoverToZoomController);
+    hRace.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    hRace.advance(40);
+    globalThis.window.visualViewport.scale = 1.15;
+    hRace.advance(100);
+    assert.equal(hRace.getPopup(), null, 'pending openTimer must abort when visualViewport.scale > 1.01');
+
+    // 3. Moving while zoomed cancels any pending openTimer even if scale returns to 1.0 before 80ms.
+    globalThis.window.visualViewport.scale = 1.0;
+    hRace.controller.handleHoverMove({ pointerType: 'mouse', clientX: 150, clientY: 150 });
+    hRace.advance(30);
+    globalThis.window.visualViewport.scale = 1.2;
+    hRace.controller.handleHoverMove({ pointerType: 'mouse', clientX: 152, clientY: 152 });
+    globalThis.window.visualViewport.scale = 1.0;
+    hRace.advance(100);
+    assert.equal(hRace.getPopup(), null, 'pointermove during zoom must clear already-scheduled openTimer');
+  } finally {
+    globalThis.window = originalWindow;
+  }
 });

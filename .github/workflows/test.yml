@@ -70,6 +70,7 @@ jobs:
           echo "=== C++17 ASan/UBSan: host_bubble_detector_test ==="
           "${CXX}" "${SAN_FLAGS[@]}" \
             -Iandroid/app/src/main/jni \
+            android/app/src/main/jni/bubble_micro_unet_core.cpp \
             android/app/src/main/jni/bubble_detector_core.cpp \
             android/app/src/main/jni/tests/host_bubble_detector_test.cpp \
             -o /tmp/host_bubble_detector_asan -lm
@@ -90,6 +91,7 @@ jobs:
             echo "=== C++17 libFuzzer + ASan/UBSan smoke: ${fuzz_src} ==="
             "${CXX}" -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined \
               -Iandroid/app/src/main/jni \
+              android/app/src/main/jni/bubble_micro_unet_core.cpp \
               android/app/src/main/jni/bubble_detector_core.cpp \
               android/app/src/main/jni/spatial_filter_core.cpp \
               android/app/src/main/jni/color_lut_core.cpp \

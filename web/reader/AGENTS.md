@@ -24,8 +24,8 @@
 6. **变更须覆盖 5 套 Playwright E2E 回归**：
    - 涉及阅读器、详情、电纸书、手势或 Kobo 时须验证 `progress.e2e.py`、`series_detail.e2e.py`、`eink.e2e.py`、`swipe.e2e.py`、`kobo.e2e.py`。
 7. **气泡点选放大不得二次拉图且交互不得污染上游**：
-   - `ReaderBubbleMagnifier` 只能复用已展示 `<img data-reader-page-image="true">` 的解码像素，严禁 `fetch(`、`XMLHttpRequest`、`requestManager.requestImage`、`useReaderPageURL` 或 `URL.createObjectURL` 重新拉取页图；检测 Worker 必须使用 `new Worker(new URL('./BubbleDetectorWorker.ts', import.meta.url), { type: 'module' })`，禁用 `?worker&inline`。
-   - 任何新增 `web/reader/host/` 气泡模块（当前 9 个：`BubbleDetectorTypes.ts`、`BubbleDetectorCore.ts`、`BubbleDetectorWorker.ts`、`BubbleDetectionService.ts`、`BubbleGeometry.ts`、`BubbleInteraction.ts`、`ReaderBubbleMagnifier.tsx`、`ReaderBubbleSettings.tsx`、`ReaderBubbleQuickControl.tsx`）必须在同一提交加入 `apply-host.py` 的步骤 1 复制清单。
+   - `ReaderBubbleMagnifier` 只能复用已展示 `<img data-reader-page-image="true">` 的解码像素，严禁 `fetch(`、`XMLHttpRequest`、`requestManager.requestImage`、`useReaderPageURL` 或 `URL.createObjectURL` 重新拉取页图（仅允许 `BubbleModelAssetLoader.ts` 通过静态常量 `'./models/bubble_micro_unet_v1.mabm'` 单例加载预训练模型，且全模块禁用 CSS `drop-shadow`）；检测与原位异形贴纸预合成 Worker 必须使用 `new Worker(new URL('./BubbleDetectorWorker.ts', import.meta.url), { type: 'module' })`，禁用 `?worker&inline`。
+   - 任何新增 `web/reader/host/` 气泡模块（当前 12 个：`BubbleDetectorTypes.ts`、`BubbleDetectorCore.ts`、`BubbleMicroUnetCore.ts`、`BubbleModelAssetLoader.ts`、`NaturalBubbleStickerEngine.ts`、`BubbleDetectorWorker.ts`、`BubbleDetectionService.ts`、`BubbleGeometry.ts`、`BubbleInteraction.ts`、`ReaderBubbleMagnifier.tsx`、`ReaderBubbleSettings.tsx`、`ReaderBubbleQuickControl.tsx`）必须在同一提交加入 `apply-host.py` 的步骤 1 复制清单。
    - 点击只经 `consumeBubbleClick` 接管；长按/右键仅调用 `suppressBubbleClickFor` 与 `suppressBubbleSwipeFor`（内部转发 `suppressReaderSwipeFor`），不得重复直调；弹窗内 `Escape` / `ArrowLeft` / `ArrowRight` / 关闭按钮必须 `stopPropagation`。涉及手势或弹窗尺寸的改动须回归 `swipe.e2e.py` 与 `progress.e2e.py`，并跑通 `scripts/bubble-detector.test.cjs`、`scripts/invariants-gate.test.cjs`。
 
 ## 本地验证

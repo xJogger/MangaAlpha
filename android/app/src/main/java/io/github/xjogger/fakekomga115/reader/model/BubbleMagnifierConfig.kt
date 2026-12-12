@@ -25,12 +25,37 @@ internal enum class BubbleTriggerMode(
 }
 
 /**
+ * Visual presentation style for the speech-bubble magnifier in the Android native reader.
+ * Both standard and e-ink editions default to [NATURAL_STICKER] (in-place die-cut bubble sticker);
+ * users may switch back to [CLASSIC_CARD] in reader bubble settings at any time.
+ */
+internal enum class BubbleDisplayStyle(
+    val wireValue: String,
+    val label: String,
+) {
+    NATURAL_STICKER("naturalSticker", "原位气泡贴纸"),
+    CLASSIC_CARD("classicCard", "经典浮窗卡片"),
+    ;
+
+    companion object {
+        fun fromStored(raw: String?, fallback: BubbleDisplayStyle = NATURAL_STICKER): BubbleDisplayStyle {
+            if (raw.isNullOrBlank()) return fallback
+            val trimmed = raw.trim()
+            return entries.find {
+                it.name.equals(trimmed, ignoreCase = true) || it.wireValue.equals(trimmed, ignoreCase = true)
+            } ?: fallback
+        }
+    }
+}
+
+/**
  * Per-series / global configuration for the optional Android speech-bubble magnifier.
  * Default is strictly disabled (`enabled = false`, zero listeners and zero CV detection).
  */
 internal data class ReaderBubbleConfig(
     val enabled: Boolean = false,
     val triggerMode: BubbleTriggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+    val displayStyle: BubbleDisplayStyle = BubbleDisplayStyle.NATURAL_STICKER,
     /** `0f` means automatic `1.95x` magnification; otherwise clamped to `1.5f..3.0f`. */
     val zoom: Float = AUTO_ZOOM,
     val showOutlines: Boolean = false,
@@ -43,6 +68,7 @@ internal data class ReaderBubbleConfig(
     fun sanitize(): ReaderBubbleConfig = ReaderBubbleConfig(
         enabled = enabled,
         triggerMode = triggerMode,
+        displayStyle = displayStyle,
         zoom = sanitizeZoom(zoom),
         showOutlines = showOutlines,
     )
@@ -50,7 +76,7 @@ internal data class ReaderBubbleConfig(
     fun signature(): String {
         val s = sanitize()
         val zoomTag = if (s.isAutoZoom) "auto" else formatJsDecimal(s.zoom)
-        return "${if (s.enabled) 1 else 0}:${s.triggerMode.name}:${if (s.showOutlines) 1 else 0}:$zoomTag"
+        return "${if (s.enabled) 1 else 0}:${s.triggerMode.name}:${s.displayStyle.name}:${if (s.showOutlines) 1 else 0}:$zoomTag"
     }
 
     fun toJson(): JSONObject {
@@ -58,6 +84,7 @@ internal data class ReaderBubbleConfig(
         return JSONObject()
             .put("enabled", s.enabled)
             .put("triggerMode", s.triggerMode.name)
+            .put("displayStyle", s.displayStyle.name)
             .put("zoom", if (s.isAutoZoom) 0.0 else roundedDouble(s.zoom, 2))
             .put("showOutlines", s.showOutlines)
     }
@@ -86,6 +113,10 @@ internal data class ReaderBubbleConfig(
                 triggerMode = BubbleTriggerMode.fromStored(
                     obj.opt("triggerMode") as? String,
                     DEFAULT.triggerMode,
+                ),
+                displayStyle = BubbleDisplayStyle.fromStored(
+                    obj.opt("displayStyle") as? String,
+                    DEFAULT.displayStyle,
                 ),
                 zoom = parsedZoom,
                 showOutlines = obj.opt("showOutlines") as? Boolean ?: DEFAULT.showOutlines,

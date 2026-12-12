@@ -537,6 +537,7 @@ class NativeReaderSettingsTest {
             assertEquals(ReaderBubbleConfig.DEFAULT, snap.bubbleConfig)
             assertFalse(snap.bubbleConfig.enabled)
             assertEquals(BubbleTriggerMode.TAP_WHEN_ENABLED, snap.bubbleConfig.triggerMode)
+            assertEquals(BubbleDisplayStyle.NATURAL_STICKER, snap.bubbleConfig.displayStyle)
             assertEquals(0f, snap.bubbleConfig.zoom, 0.0001f)
             assertTrue(snap.bubbleConfig.isAutoZoom)
             assertEquals(1.95f, snap.bubbleConfig.effectiveZoom, 0.0001f)
@@ -553,12 +554,17 @@ class NativeReaderSettingsTest {
             ReaderBubbleConfig.fromJson(JSONObject().put("enabled", true).put("zoom", "auto")).zoom,
             0.0001f,
         )
+        assertEquals(
+            BubbleDisplayStyle.NATURAL_STICKER,
+            ReaderBubbleConfig.fromJson(JSONObject().put("enabled", true).put("displayStyle", "UNKNOWN_STYLE")).displayStyle,
+        )
 
         val seriesBubble = ReaderBubbleConfig(
             enabled = true,
             triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
             zoom = 2.5f,
             showOutlines = true,
+            displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
         )
         assertEquals(seriesBubble, ReaderBubbleConfig.fromJson(seriesBubble.toJson()))
 

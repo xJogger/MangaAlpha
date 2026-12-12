@@ -12,11 +12,26 @@ import type {
     BubbleDetector,
     BubbleDetectorOptions,
     BubbleDetectorProvider,
+    BubbleKind,
     BubbleReadingDirection,
     BubbleRect,
 } from './BubbleDetectorTypes.ts';
 import { BUBBLE_DETECTOR_VERSION } from './BubbleDetectorTypes.ts';
 import { clampBubbleRect, clientToNatural, findBubbleAt } from './BubbleGeometry.ts';
+import { MABM_INPUT_SIZE } from './BubbleMicroUnetCore.ts';
+import {
+    getLoadedBubbleModelBytes,
+    loadBubbleModelAsset,
+    preloadBubbleModelAsset,
+} from './BubbleModelAssetLoader.ts';
+import {
+    computeNaturalStickerRoi,
+    renderNaturalBubbleSticker,
+    type NaturalStickerRoi,
+    type StickerRgbaTint,
+} from './NaturalBubbleStickerEngine.ts';
+
+export { preloadBubbleModelAsset };
 
 export type BubbleDetectionPriority = 'high' | 'low';
 
@@ -48,13 +63,58 @@ function isSupersededError(error: unknown): boolean {
     );
 }
 
-interface WorkerRequest {
-    id: number;
+interface WorkerDetectRequest {
     width: number;
     height: number;
     rgbaBuffer: ArrayBuffer;
     options: BubbleDetectorOptions;
     seed?: { x: number; y: number };
+}
+
+export interface NaturalStickerResult {
+    rgbaBuffer: ArrayBuffer;
+    width: number;
+    height: number;
+    tightWidth: number;
+    tightHeight: number;
+    padLeft: number;
+    padTop: number;
+    padRight: number;
+    padBottom: number;
+    tightNaturalRect: BubbleRect;
+    usedNeuralModel: boolean;
+}
+
+export interface NaturalStickerRequestOptions {
+    bubbleRect: BubbleRect;
+    tapPoint?: { x: number; y: number } | null;
+    bubbleKind?: BubbleKind;
+    /** Target pixel scale (CSS zoom * contentScale * dpr) for crisp HD crop extraction. */
+    targetPixelScale?: number;
+    rgbaTint?: StickerRgbaTint | null;
+    shadowEnabled?: boolean;
+    shadowBlurRadius?: number;
+    shadowOffsetY?: number;
+    shadowOpacity?: number;
+    devicePixelRatio?: number;
+    signal?: AbortSignal;
+}
+
+interface WorkerStickerRequest {
+    cacheKey: string;
+    modelRgbaBuffer: ArrayBuffer;
+    hdRgbaBuffer: ArrayBuffer;
+    hdPixelWidth: number;
+    hdPixelHeight: number;
+    roi: NaturalStickerRoi;
+    bubbleKind?: BubbleKind;
+    rgbaTint?: StickerRgbaTint | null;
+    shadowEnabled?: boolean;
+    shadowBlurRadius?: number;
+    shadowOffsetY?: number;
+    shadowOpacity?: number;
+    devicePixelRatio?: number;
+    modelBytes: Uint8Array | null;
 }
 
 interface WorkerTaskMeta {
@@ -65,15 +125,29 @@ interface WorkerTaskMeta {
     isStale: () => boolean;
 }
 
-interface WorkerTask extends WorkerTaskMeta {
+interface WorkerDetectTask extends WorkerTaskMeta {
+    kind: 'detect';
     id: number;
-    request: Omit<WorkerRequest, 'id'>;
+    request: WorkerDetectRequest;
     priority: BubbleDetectionPriority;
     resolve: (bubbles: BubbleCandidate[]) => void;
     reject: (error: Error) => void;
     timer?: ReturnType<typeof setTimeout>;
     abortListener?: () => void;
 }
+
+interface WorkerStickerTask extends WorkerTaskMeta {
+    kind: 'sticker';
+    id: number;
+    request: WorkerStickerRequest;
+    priority: BubbleDetectionPriority;
+    resolve: (sticker: NaturalStickerResult) => void;
+    reject: (error: Error) => void;
+    timer?: ReturnType<typeof setTimeout>;
+    abortListener?: () => void;
+}
+
+type WorkerTask = WorkerDetectTask | WorkerStickerTask;
 
 interface CacheEntry {
     token: string;
@@ -93,6 +167,10 @@ interface InFlightImageDetection {
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 2500;
+const STICKER_WORKER_TIMEOUT_MS = 8000;
+const MODEL_GRACE_MS = 250;
+const MAX_STICKER_HD_LONG_SIDE = 1280;
+const MAX_STICKER_HD_PIXELS = 2_000_000;
 const MAX_CACHE_ENTRIES_PER_IMAGE = 1;
 
 let cache = new WeakMap<HTMLImageElement, CacheEntry>();
@@ -100,6 +178,7 @@ let imageGenerations = new WeakMap<HTMLImageElement, number>();
 let inFlightDetections = new WeakMap<HTMLImageElement, InFlightImageDetection>();
 let cancelEpoch = 0;
 let worker: Worker | null = null;
+let workerModelSynced = false;
 let workerSequence = 0;
 let activeWorkerTask: WorkerTask | null = null;
 const workerQueue: WorkerTask[] = [];
@@ -216,7 +295,10 @@ function createDetectionWorker(): Worker | null {
 }
 
 function ensureWorker(): Worker | null {
-    if (!worker) worker = createDetectionWorker();
+    if (!worker) {
+        worker = createDetectionWorker();
+        workerModelSynced = false;
+    }
     return worker;
 }
 
@@ -229,9 +311,10 @@ function terminateWorker(): void {
         }
     }
     worker = null;
+    workerModelSynced = false;
 }
 
-function settleWorkerTask(task: WorkerTask, ok: boolean, payload: BubbleCandidate[] | Error): void {
+function settleWorkerTask(task: WorkerTask, ok: boolean, payload: BubbleCandidate[] | NaturalStickerResult | Error): void {
     if (task.timer !== undefined) {
         clearTimeout(task.timer);
         task.timer = undefined;
@@ -241,7 +324,11 @@ function settleWorkerTask(task: WorkerTask, ok: boolean, payload: BubbleCandidat
         task.abortListener = undefined;
     }
     if (ok) {
-        task.resolve(payload as BubbleCandidate[]);
+        if (task.kind === 'sticker') {
+            task.resolve(payload as NaturalStickerResult);
+        } else {
+            task.resolve(payload as BubbleCandidate[]);
+        }
     } else {
         task.reject(payload as Error);
     }
@@ -360,16 +447,22 @@ function pumpWorkerQueue(): void {
             settleWorkerTask(task, false, new Error('Bubble worker unavailable'));
             continue;
         }
+        const timeoutMs = task.kind === 'sticker' ? STICKER_WORKER_TIMEOUT_MS : WORKER_TIMEOUT_MS;
         task.timer = setTimeout(() => {
             if (activeWorkerTask?.id !== task.id) return;
             activeWorkerTask = null;
             terminateWorker();
             settleWorkerTask(task, false, new Error('Bubble detection timed out'));
             pumpWorkerQueue();
-        }, WORKER_TIMEOUT_MS);
+        }, timeoutMs);
         activeWorkerTask = task;
         currentWorker.onmessage = (
-            event: MessageEvent<{ id: number; bubbles?: BubbleCandidate[]; error?: string }>,
+            event: MessageEvent<{
+                id: number;
+                bubbles?: BubbleCandidate[];
+                sticker?: NaturalStickerResult;
+                error?: string;
+            }>,
         ) => {
             if (activeWorkerTask?.id !== task.id) return;
             const message = event.data;
@@ -379,6 +472,12 @@ function pumpWorkerQueue(): void {
                 settleWorkerTask(task, false, new BubbleSupersededError('Bubble detection superseded'));
             } else if (message.error) {
                 settleWorkerTask(task, false, new Error(message.error));
+            } else if (task.kind === 'sticker') {
+                if (message.sticker && message.sticker.rgbaBuffer instanceof ArrayBuffer) {
+                    settleWorkerTask(task, true, message.sticker);
+                } else {
+                    settleWorkerTask(task, false, new Error('Missing sticker output from worker'));
+                }
             } else {
                 settleWorkerTask(task, true, Array.isArray(message.bubbles) ? message.bubbles : []);
             }
@@ -396,7 +495,24 @@ function pumpWorkerQueue(): void {
             pumpWorkerQueue();
         };
         try {
-            currentWorker.postMessage({ ...task.request, id: task.id }, [task.request.rgbaBuffer]);
+            if (task.kind === 'sticker') {
+                if (task.request.modelBytes && !workerModelSynced) {
+                    const modelCopy = task.request.modelBytes.slice().buffer;
+                    currentWorker.postMessage({ type: 'initModel', modelBuffer: modelCopy }, [modelCopy]);
+                    workerModelSynced = true;
+                }
+                const { modelBytes: _unusedModelBytes, ...stickerPayload } = task.request;
+                currentWorker.postMessage(
+                    {
+                        type: 'renderSticker',
+                        id: task.id,
+                        ...stickerPayload,
+                    },
+                    [stickerPayload.modelRgbaBuffer, stickerPayload.hdRgbaBuffer],
+                );
+            } else {
+                currentWorker.postMessage({ ...task.request, id: task.id }, [task.request.rgbaBuffer]);
+            }
         } catch (error) {
             if (activeWorkerTask?.id === task.id) {
                 activeWorkerTask = null;
@@ -414,7 +530,7 @@ function pumpWorkerQueue(): void {
 }
 
 function runOnWorker(
-    request: Omit<WorkerRequest, 'id'>,
+    request: WorkerDetectRequest,
     priority: BubbleDetectionPriority,
     meta: WorkerTaskMeta,
 ): Promise<BubbleCandidate[]> {
@@ -425,7 +541,8 @@ function runOnWorker(
         return Promise.reject(new Error('Bubble worker unavailable'));
     }
     return new Promise<BubbleCandidate[]>((resolve, reject) => {
-        const task: WorkerTask = {
+        const task: WorkerDetectTask = {
+            kind: 'detect',
             id: ++workerSequence,
             request,
             priority,
@@ -440,6 +557,41 @@ function runOnWorker(
         if (meta.signal) {
             task.abortListener = () => {
                 cancelQueuedOrActiveTask(task, new BubbleSupersededError('Bubble detection aborted'));
+            };
+            meta.signal.addEventListener('abort', task.abortListener, { once: true });
+        }
+        enqueueWorkerTask(task);
+        pumpWorkerQueue();
+    });
+}
+
+function runStickerOnWorker(
+    request: WorkerStickerRequest,
+    meta: WorkerTaskMeta,
+): Promise<NaturalStickerResult> {
+    if (meta.isStale()) {
+        return Promise.reject(new BubbleSupersededError('Bubble sticker cancelled'));
+    }
+    if (typeof Worker === 'undefined') {
+        return Promise.reject(new Error('Bubble worker unavailable'));
+    }
+    return new Promise<NaturalStickerResult>((resolve, reject) => {
+        const task: WorkerStickerTask = {
+            kind: 'sticker',
+            id: ++workerSequence,
+            request,
+            priority: 'high',
+            epoch: meta.epoch,
+            img: meta.img,
+            imgGeneration: meta.imgGeneration,
+            signal: meta.signal,
+            isStale: meta.isStale,
+            resolve,
+            reject,
+        };
+        if (meta.signal) {
+            task.abortListener = () => {
+                cancelQueuedOrActiveTask(task, new BubbleSupersededError('Bubble sticker aborted'));
             };
             meta.signal.addEventListener('abort', task.abortListener, { once: true });
         }
@@ -969,4 +1121,203 @@ export function getBubbleReadingDirection(value: number): BubbleReadingDirection
     // ReadingDirection.RTL === 1 in the upstream enum; keep this helper free
     // of a hard import so host services stay testable in isolation.
     return value === 1 ? 'rtl' : 'ltr';
+}
+
+function readSquareModelRoi(img: HTMLImageElement, roi: NaturalStickerRoi): Uint8ClampedArray | null {
+    if (typeof document === 'undefined') return null;
+    const size = MABM_INPUT_SIZE;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!context) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return null;
+    }
+    try {
+        // Fill out-of-page margins white (exact match to BubbleMicroUNet training framing).
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, size, size);
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = 'high';
+        const dstX = ((roi.hdX - roi.roiX) / roi.roiSpan) * size;
+        const dstY = ((roi.hdY - roi.roiY) / roi.roiSpan) * size;
+        const dstW = (roi.hdW / roi.roiSpan) * size;
+        const dstH = (roi.hdH / roi.roiSpan) * size;
+        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, dstX, dstY, dstW, dstH);
+        return context.getImageData(0, 0, size, size).data;
+    } catch {
+        return null;
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+    }
+}
+
+function readHdStickerRegion(
+    img: HTMLImageElement,
+    roi: NaturalStickerRoi,
+    targetPixelScale: number,
+): { width: number; height: number; rgba: Uint8ClampedArray } | null {
+    if (typeof document === 'undefined') return null;
+    const safeScale = Number.isFinite(targetPixelScale) && targetPixelScale > 0 ? targetPixelScale : 1;
+    let width = Math.max(1, Math.round(roi.hdW * safeScale));
+    let height = Math.max(1, Math.round(roi.hdH * safeScale));
+    const longSide = Math.max(width, height);
+    const longScale = longSide > MAX_STICKER_HD_LONG_SIDE ? MAX_STICKER_HD_LONG_SIDE / longSide : 1;
+    const pixelScale =
+        width * height > MAX_STICKER_HD_PIXELS
+            ? Math.sqrt(MAX_STICKER_HD_PIXELS / Math.max(1, width * height))
+            : 1;
+    const clampScale = Math.min(1, longScale, pixelScale);
+    if (clampScale < 1) {
+        width = Math.max(1, Math.floor(width * clampScale));
+        height = Math.max(1, Math.floor(height * clampScale));
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!context) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return null;
+    }
+    try {
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, width, height);
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(img, roi.hdX, roi.hdY, roi.hdW, roi.hdH, 0, 0, width, height);
+        return { width, height, rgba: context.getImageData(0, 0, width, height).data };
+    } catch {
+        return null;
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+    }
+}
+
+async function resolveModelBytesWithGrace(graceMs: number): Promise<Uint8Array | null> {
+    const loaded = getLoadedBubbleModelBytes();
+    if (loaded) return loaded;
+    const loadPromise = loadBubbleModelAsset();
+    if (graceMs <= 0 || typeof setTimeout !== 'function') {
+        return getLoadedBubbleModelBytes();
+    }
+    return new Promise<Uint8Array | null>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve(getLoadedBubbleModelBytes());
+        }, graceMs);
+        loadPromise.then(
+            (bytes) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(bytes);
+            },
+            () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+            },
+        );
+    });
+}
+
+/**
+ * Extracts ROI + HD pixels from the already-displayed `<img>` (zero network
+ * page fetches) and delegates the entire sticker pipeline (BubbleMicroUNet /
+ * fallback mask -> R_tight -> Fast Guided Filter -> RGBA tint -> 3-pass O(1)
+ * box-blur contour shadow) to `BubbleDetectorWorker.ts`, returning a zero-copy
+ * Transferable RGBA ArrayBuffer ready for a single main-thread `putImageData`.
+ */
+export async function renderNaturalStickerForImage(
+    img: HTMLImageElement,
+    options: NaturalStickerRequestOptions,
+): Promise<NaturalStickerResult | null> {
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    const epoch = cancelEpoch;
+    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch;
+    if (isStale()) return null;
+
+    const roi = computeNaturalStickerRoi(
+        options.bubbleRect,
+        img.naturalWidth,
+        img.naturalHeight,
+        options.tapPoint,
+    );
+    const modelBytes = await resolveModelBytesWithGrace(MODEL_GRACE_MS);
+    if (isStale()) return null;
+
+    const targetPixelScale = options.targetPixelScale ?? 1;
+    const modelRgba = readSquareModelRoi(img, roi);
+    const hdRegion = readHdStickerRegion(img, roi, targetPixelScale);
+    if (!modelRgba || !hdRegion || isStale()) return null;
+
+    const cacheKey = `${getBubbleDetectorSourceToken(img)}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}`;
+    try {
+        return await runStickerOnWorker(
+            {
+                cacheKey,
+                modelRgbaBuffer: modelRgba.buffer as ArrayBuffer,
+                hdRgbaBuffer: hdRegion.rgba.buffer as ArrayBuffer,
+                hdPixelWidth: hdRegion.width,
+                hdPixelHeight: hdRegion.height,
+                roi,
+                bubbleKind: options.bubbleKind,
+                rgbaTint: options.rgbaTint,
+                shadowEnabled: options.shadowEnabled,
+                shadowBlurRadius: options.shadowBlurRadius,
+                shadowOffsetY: options.shadowOffsetY,
+                shadowOpacity: options.shadowOpacity,
+                devicePixelRatio: options.devicePixelRatio,
+                modelBytes,
+            },
+            { epoch, signal: options.signal, isStale },
+        );
+    } catch (error) {
+        if (isSupersededError(error) || isStale()) return null;
+        await yieldToMainThread();
+        if (isStale()) return null;
+        // Worker unavailable or crashed: zero-network classic fallback on freshly re-read pixels.
+        const fallbackModel = readSquareModelRoi(img, roi);
+        const fallbackHd = readHdStickerRegion(img, roi, targetPixelScale);
+        if (!fallbackModel || !fallbackHd || isStale()) return null;
+        const rendered = renderNaturalBubbleSticker(
+            {
+                modelRgba: fallbackModel,
+                hdRgba: fallbackHd.rgba,
+                hdPixelWidth: fallbackHd.width,
+                hdPixelHeight: fallbackHd.height,
+                roi,
+                bubbleKind: options.bubbleKind,
+                rgbaTint: options.rgbaTint,
+                shadowEnabled: options.shadowEnabled,
+                shadowBlurRadius: options.shadowBlurRadius,
+                shadowOffsetY: options.shadowOffsetY,
+                shadowOpacity: options.shadowOpacity,
+                devicePixelRatio: options.devicePixelRatio,
+            },
+            null,
+        );
+        return {
+            rgbaBuffer: rendered.rgbaBuffer,
+            width: rendered.width,
+            height: rendered.height,
+            tightWidth: rendered.tightWidth,
+            tightHeight: rendered.tightHeight,
+            padLeft: rendered.padLeft,
+            padTop: rendered.padTop,
+            padRight: rendered.padRight,
+            padBottom: rendered.padBottom,
+            tightNaturalRect: rendered.tightNaturalRect,
+            usedNeuralModel: rendered.usedNeuralModel,
+        };
+    }
 }

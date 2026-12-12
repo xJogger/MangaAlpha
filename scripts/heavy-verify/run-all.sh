@@ -208,6 +208,7 @@ run_cpp_fuzz() {
   }
 
   run_one_cpp_fuzzer "fuzz_bubble_detector" \
+    "${jni_dir}/bubble_micro_unet_core.cpp" \
     "${jni_dir}/bubble_detector_core.cpp" \
     "${jni_dir}/tests/fuzz_bubble_detector.cpp"
 

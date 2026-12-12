@@ -465,6 +465,8 @@ function readerNavHarness(options = {}) {
     URL,
     URLSearchParams,
     Response,
+    Blob,
+    ...(options.navigator ? { navigator: options.navigator } : {}),
     fetch: wrappedFetch,
     Promise,
     Date,
@@ -756,6 +758,197 @@ test('direct pagehide with pending progress writes syncPending before unloading'
   assert.equal(hint.syncPending, true, 'browser Back without exitToPrevious still tells the shelf to recheck');
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(progressCalls, 1, 'pagehide flushes the queued progress immediately');
+});
+
+test('Pro-Test-3: pagehide prefers navigator.sendBeacon to /read-progress/beacon?u=<uid> and falls back to keepalive fetch on false', async () => {
+  const beacons = [];
+  let fetchCalls = 0;
+  let acceptBeacon = true;
+  const harness = readerWithActiveBook({
+    pathname: '/subpath/reader/manga/1/chapter/1',
+    navigator: {
+      sendBeacon: (url, blob) => {
+        beacons.push({ url, blob });
+        return acceptBeacon;
+      },
+    },
+    fetch: (url) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        fetchCalls += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+
+  // 1. pagehide sends beacon with subpath prefix, ?u=<uid>, and monotonic writerId/sequence JSON.
+  harness.bridge.recordViewportPage(7, 4, false);
+  harness.window.dispatchEvent(new Event('pagehide'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(beacons.length, 1);
+  assert.equal(fetchCalls, 0, 'successful sendBeacon must not duplicate a fetch on pagehide');
+  assert.equal(beacons[0].url, '/subpath/api/v1/books/B1/read-progress/beacon?u=reader');
+  assert.equal(beacons[0].blob.type, 'application/json');
+  const payload = JSON.parse(await beacons[0].blob.text());
+  assert.equal(payload.page, 5);
+  assert.equal(payload.completed, false);
+  assert.match(payload.writerId, /^[a-f0-9]{32}$/);
+  assert.ok(Number.isSafeInteger(payload.sequence) && payload.sequence >= 1);
+  assert.equal(
+    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader'),
+    undefined,
+    'accepted sendBeacon while online must clear localStorage pending progress to prevent stale replays',
+  );
+
+  // 2. When sendBeacon returns false, pagehide falls back cleanly to keepalive fetch PATCH.
+  acceptBeacon = false;
+  harness.bridge.recordViewportPage(7, 6, false);
+  harness.window.dispatchEvent(new Event('pagehide'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(beacons.length, 2);
+  assert.equal(fetchCalls, 1, 'sendBeacon returning false must fall back to keepalive fetch');
+});
+
+test('Pro-Test-3 offline guard: navigator.onLine === false still sends beacon for LAN/loopback but retains localStorage pending progress', async () => {
+  const beacons = [];
+  let fetchCalls = 0;
+  const nav = {
+    onLine: false,
+    sendBeacon: (url, blob) => {
+      beacons.push({ url, blob });
+      return true;
+    },
+  };
+  const harness = readerWithActiveBook({
+    navigator: nav,
+    fetch: (url) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        fetchCalls += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+
+  // 1. Offline (airplane mode or loopback-only): sendBeacon still fires, but localStorage retains pending record.
+  harness.bridge.recordViewportPage(7, 4, false);
+  harness.window.dispatchEvent(new Event('pagehide'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(beacons.length, 1, 'sendBeacon must still fire when navigator.onLine === false for LAN/loopback');
+  assert.equal(fetchCalls, 0);
+  const retainedRaw = harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader');
+  assert.ok(retainedRaw, 'offline sendBeacon must NOT prematurely wipe localStorage pending progress');
+  const retained = JSON.parse(retainedRaw);
+  assert.equal(retained.B1.page, 5);
+
+  // 2. Online (navigator.onLine === true): sendBeacon clears localStorage pending record.
+  nav.onLine = true;
+  harness.bridge.recordViewportPage(7, 6, false);
+  harness.window.dispatchEvent(new Event('pagehide'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(beacons.length, 2);
+  assert.equal(
+    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader'),
+    undefined,
+    'online sendBeacon must clear localStorage pending progress',
+  );
+});
+
+test('Pro-Test-3 superseded inFlight: pagehide beacon clears & aborts older inFlight PATCH and prevents old page resurrection', async () => {
+  const beacons = [];
+  const patchRequests = [];
+  let rejectOldPatch;
+  const nav = {
+    onLine: false,
+    sendBeacon: (url, blob) => {
+      beacons.push({ url, blob });
+      return true;
+    },
+  };
+  const harness = readerWithActiveBook({
+    navigator: nav,
+    fetch: (url, init) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        patchRequests.push({ url, init, body: init?.body ? JSON.parse(init.body) : null });
+        if (patchRequests.length === 1) {
+          return new Promise((_resolve, reject) => {
+            rejectOldPatch = reject;
+          });
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+
+  // 1. Start an older PATCH for page 2 (inFlight), then queue a newer pending page 5.
+  harness.bridge.recordViewportPage(7, 1, false);
+  harness.bridge.flushAllProgress(false);
+  assert.equal(patchRequests.length, 1);
+  assert.equal(patchRequests[0].body.page, 2);
+  const firstSignal = patchRequests[0].init.signal;
+  assert.ok(firstSignal && !firstSignal.aborted, 'first PATCH must start with active AbortSignal');
+
+  harness.bridge.recordViewportPage(7, 4, false);
+
+  // Register a drain waiter via flushAllProgressAndWait-like check before pagehide.
+  let drained = false;
+  const writeEntry = harness.bridge.progressWrites.get('B1');
+  assert.ok(writeEntry);
+  writeEntry.drainWaiters = new Set([() => { drained = true; }]);
+
+  // 2. pagehide sends beacon for page 5, clears & aborts older page 2 inFlight, and notifies drain waiters.
+  harness.window.dispatchEvent(new Event('pagehide'));
+  assert.equal(beacons.length, 1);
+  const beaconBody = JSON.parse(await beacons[0].blob.text());
+  assert.equal(beaconBody.page, 5);
+  assert.equal(firstSignal.aborted, true, 'older superseded inFlight PATCH must be aborted');
+  assert.equal(drained, true, 'drainWaiters must be notified after beacon takes over');
+  assert.equal(harness.bridge.progressWrites.has('B1'), false, 'book write state must be cleared from progressWrites');
+
+  // 3. Old page 2 PATCH now rejects -> MUST NOT resurrect page 2 into write.pending or localStorage!
+  rejectOldPatch(new Error('Aborted older PATCH'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.bridge.progressWrites.has('B1'), false, 'failed old PATCH must not resurrect write state');
+  const stored = JSON.parse(harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader'));
+  assert.equal(stored.B1.page, 5, 'localStorage must still hold page 5, never resurrected page 2');
+
+  // Subsequent flush must not issue a stale page 2 PATCH.
+  harness.bridge.flushAllProgress(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(patchRequests.length, 1, 'no stale page 2 PATCH may be re-emitted after failure');
+
+  // 4. Same-sequence inFlight (no newer write.pending): pagehide beacon clears inFlight without aborting same-sequence controller.
+  let resolveSameSeq;
+  const hSame = readerWithActiveBook({
+    navigator: {
+      onLine: true,
+      sendBeacon: (url, blob) => {
+        beacons.push({ url, blob });
+        return true;
+      },
+    },
+    fetch: (url, init) => {
+      if (url === '/admin/api/me') return Promise.resolve(new Response(null, { status: 503 }));
+      if (url.endsWith('/read-progress')) {
+        patchRequests.push({ url, init, body: init?.body ? JSON.parse(init.body) : null });
+        return new Promise((resolve) => { resolveSameSeq = resolve; });
+      }
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+  hSame.bridge.recordViewportPage(7, 3, false);
+  hSame.bridge.flushAllProgress(false);
+  const sameSignal = patchRequests[patchRequests.length - 1].init.signal;
+  assert.ok(sameSignal && !sameSignal.aborted);
+  hSame.window.dispatchEvent(new Event('pagehide'));
+  assert.equal(sameSignal.aborted, false, 'same-sequence inFlight PATCH must not be aborted');
+  assert.equal(hSame.bridge.progressWrites.has('B1'), false);
+  resolveSameSeq(new Response(null, { status: 204 }));
+  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test('reader exit skips #hash reader entries through the Navigation API', async () => {

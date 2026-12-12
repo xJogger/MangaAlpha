@@ -15,6 +15,7 @@
  */
 
 export type BubbleMagnifierZoom = 'auto' | '1.5' | '2' | '2.5' | '3';
+export type BubbleDisplayStyle = 'natural_sticker' | 'classic_card';
 export type BubbleKind = 'white' | 'dark' | 'local';
 export type BubbleReadingDirection = 'ltr' | 'rtl';
 
@@ -32,6 +33,10 @@ export interface BubbleMagnifierSettings {
     showOutlines: boolean;
     /** Magnification preference; the popup may clamp it down to fit the viewport. */
     zoom: BubbleMagnifierZoom;
+    /** Display style: natural irregular cutout sticker (default) or classic card. */
+    displayStyle: BubbleDisplayStyle;
+    /** Desktop fine-pointer hover-to-zoom toggle. Default off. */
+    hoverToZoom: boolean;
 }
 
 export interface BubbleCandidate {
@@ -95,10 +100,17 @@ export const BUBBLE_MAGNIFIER_ZOOM_VALUES: readonly BubbleMagnifierZoom[] = Obje
     '3',
 ]);
 
+export const BUBBLE_DISPLAY_STYLE_VALUES: readonly BubbleDisplayStyle[] = Object.freeze([
+    'natural_sticker',
+    'classic_card',
+]);
+
 export const DEFAULT_BUBBLE_SETTINGS: BubbleMagnifierSettings = Object.freeze({
     enabled: false,
     showOutlines: false,
     zoom: 'auto' as BubbleMagnifierZoom,
+    displayStyle: 'natural_sticker' as BubbleDisplayStyle,
+    hoverToZoom: false,
 });
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -108,6 +120,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 export function sanitizeBubbleSettings(value: unknown): BubbleMagnifierSettings {
     const record = asRecord(value);
     const zoom = record.zoom;
+    const displayStyle = record.displayStyle;
     return {
         enabled: record.enabled === true,
         showOutlines: record.showOutlines === true,
@@ -115,11 +128,17 @@ export function sanitizeBubbleSettings(value: unknown): BubbleMagnifierSettings 
             typeof zoom === 'string' && (BUBBLE_MAGNIFIER_ZOOM_VALUES as readonly string[]).includes(zoom)
                 ? (zoom as BubbleMagnifierZoom)
                 : DEFAULT_BUBBLE_SETTINGS.zoom,
+        displayStyle:
+            typeof displayStyle === 'string' &&
+            (BUBBLE_DISPLAY_STYLE_VALUES as readonly string[]).includes(displayStyle)
+                ? (displayStyle as BubbleDisplayStyle)
+                : DEFAULT_BUBBLE_SETTINGS.displayStyle,
+        hoverToZoom: record.hoverToZoom === true,
     };
 }
 
 export function bubbleSettingsSignature(settings: BubbleMagnifierSettings): string {
-    return `${settings.enabled ? 1 : 0}:${settings.showOutlines ? 1 : 0}:${settings.zoom}`;
+    return `${settings.enabled ? 1 : 0}:${settings.showOutlines ? 1 : 0}:${settings.zoom}:${settings.displayStyle}:${settings.hoverToZoom ? 1 : 0}`;
 }
 
 export function isBubbleRect(value: unknown): value is BubbleRect {

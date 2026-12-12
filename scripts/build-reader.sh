@@ -79,6 +79,16 @@ if [[ -z "${WORKER_ASSET}" ]]; then
   echo "ERROR: BubbleDetectorWorker chunk is missing from ${OUT_DIR}/assets" >&2
   exit 1
 fi
+MODEL_ASSET="${OUT_DIR}/models/bubble_micro_unet_v1.mabm"
+if [[ ! -f "${MODEL_ASSET}" ]]; then
+  echo "ERROR: bubble_micro_unet_v1.mabm is missing from ${OUT_DIR}/models" >&2
+  exit 1
+fi
+MODEL_BYTES="$(wc -c < "${MODEL_ASSET}" | tr -d '[:space:]')"
+if [[ "${MODEL_BYTES}" != "215772" ]]; then
+  echo "ERROR: bubble_micro_unet_v1.mabm byte size mismatch: ${MODEL_BYTES} != 215772" >&2
+  exit 1
+fi
 cp "${HOST_DIR}/LICENSE" "${OUT_DIR}/LICENSE-Suwayomi.txt"
 cat > "${OUT_DIR}/BUILD-MANIFEST.json" <<EOF
 {

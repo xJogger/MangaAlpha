@@ -355,4 +355,91 @@ class BubbleGeometryTest {
         )
         assertNotNull(crop)
     }
+
+    @Test
+    fun computeInPlaceStickerPlacementScales195And250WithMinimalSafeAreaShiftAndCapsCanvas() {
+        val insets = BubblePopupInsets(top = 48f, right = 12f, bottom = 32f, left = 12f)
+        val margin = 8f
+        val viewportW = 390f
+        val viewportH = 844f
+
+        // 1. Centered bubble: default zoom = 1.95x, ZERO center shift!
+        val centered = BubbleGeometry.computeInPlaceStickerPlacement(
+            tightRectDp = RectF(150f, 350f, 230f, 450f),
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = insets,
+            marginDp = margin,
+            zoom = ReaderBubbleConfig.AUTO_ZOOM,
+            density = 3f,
+            einkMode = false,
+        )
+        assertEquals(1.95f, centered.scale, 1e-4f)
+        assertEquals(190f, centered.originCenterXDp, 1e-3f)
+        assertEquals(400f, centered.originCenterYDp, 1e-3f)
+        assertEquals(centered.originCenterXDp, centered.clampedCenterXDp, 1e-3f)
+        assertEquals(centered.originCenterYDp, centered.clampedCenterYDp, 1e-3f)
+        assertEquals(80f * 1.95f, centered.targetWidthDp, 1e-2f)
+        assertEquals(100f * 1.95f, centered.targetHeightDp, 1e-2f)
+
+        // 2. Double-tap toggles 1.95x -> 2.5x on same bubble.
+        val zoomed25 = BubbleGeometry.computeInPlaceStickerPlacement(
+            tightRectDp = RectF(150f, 350f, 230f, 450f),
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = insets,
+            marginDp = margin,
+            zoom = BubbleGeometry.DOUBLE_TAP_STICKER_ZOOM,
+            density = 3f,
+            einkMode = false,
+        )
+        assertEquals(2.5f, zoomed25.scale, 1e-4f)
+        assertEquals(80f * 2.5f, zoomed25.targetWidthDp, 1e-2f)
+
+        // 3. Corner bubble under notch shifts by exact minimum offset to stay strictly within safe bounds.
+        val corner = BubbleGeometry.computeInPlaceStickerPlacement(
+            tightRectDp = RectF(10f, 40f, 90f, 140f),
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = insets,
+            marginDp = margin,
+            zoom = ReaderBubbleConfig.AUTO_ZOOM,
+            density = 2f,
+            einkMode = false,
+        )
+        val safeLeft = insets.left + margin
+        val safeTop = insets.top + margin
+        assertEquals(safeLeft + corner.targetWidthDp * 0.5f, corner.clampedCenterXDp, 1e-2f)
+        assertEquals(safeTop + corner.targetHeightDp * 0.5f, corner.clampedCenterYDp, 1e-2f)
+
+        // 4. Giant bubble clamped to safe viewport + canvas memory caps (<= 1024px long side & <= 786,432 px).
+        val giant = BubbleGeometry.computeInPlaceStickerPlacement(
+            tightRectDp = RectF(0f, 0f, 380f, 700f),
+            viewportWidthDp = viewportW,
+            viewportHeightDp = viewportH,
+            insetsDp = insets,
+            marginDp = margin,
+            zoom = 2.5f,
+            density = 3f,
+            einkMode = false,
+        )
+        val safeW = viewportW - insets.left - insets.right - 2f * margin
+        val safeH = viewportH - insets.top - insets.bottom - 2f * margin
+        assertTrue(giant.targetWidthDp <= safeW + 1e-2f)
+        assertTrue(giant.targetHeightDp <= safeH + 1e-2f)
+        assertTrue(giant.canvasWidthPx <= BubbleGeometry.MAX_CANVAS_LONG_SIDE_PX)
+        assertTrue(giant.canvasHeightPx <= BubbleGeometry.MAX_CANVAS_LONG_SIDE_PX)
+        assertTrue(giant.canvasWidthPx.toLong() * giant.canvasHeightPx <= BubbleGeometry.MAX_CANVAS_PIXELS.toLong())
+        assertTrue(giant.padPx >= 2)
+
+        // 5. Adaptive square ROI stays square and centered on bubble.
+        val roi = BubbleGeometry.computeAdaptiveStickerRoi(
+            BubbleCandidate(100f, 200f, 80f, 120f, 0.9f, BubbleKind.NORMAL_LIGHT),
+            effectiveW = 1000,
+            effectiveH = 1500,
+        )
+        assertEquals(roi.width(), roi.height(), 1e-3f)
+        assertEquals(140f, roi.centerX(), 1e-3f)
+        assertEquals(260f, roi.centerY(), 1e-3f)
+    }
 }

@@ -444,3 +444,73 @@ export function moveBubbleSelection(
     if (currentIndex < 0) return delta >= 0 ? 0 : total - 1;
     return (currentIndex + delta + total * 4) % total;
 }
+
+export interface StickerPlacementInput {
+    /** Source tight bubble bounding rect (`R_tight`) in visual-viewport CSS coordinates. */
+    source: { x: number; y: number; w: number; h: number };
+    /** Total CSS width of the sticker popup (canvas + horizontal bounds). */
+    stickerWidth: number;
+    /** Total CSS height of the sticker popup (canvas + optional pill footer). */
+    stickerHeight: number;
+    /** CSS width of the sticker image area (used to compute spring start scale). */
+    contentWidth?: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    insets?: Partial<PopupInsets>;
+    margin?: number;
+    reservedLeft?: number;
+}
+
+export interface StickerPlacementResult {
+    x: number;
+    y: number;
+    /** Translation offset from final sticker center back to `R_tight` center for 180ms grow animation. */
+    originDx: number;
+    originDy: number;
+    /** Starting scale ratio (0.35..0.95) for elastic pop-out from `R_tight`. */
+    initialScale: number;
+}
+
+/**
+ * Computes in-place centered placement for `NATURAL_STICKER` mode:
+ * centers directly over `R_tight` with minimal safe-area clamping so the
+ * bubble pops out from its panel position without jumping across the page.
+ */
+export function chooseStickerPlacement(input: StickerPlacementInput): StickerPlacementResult {
+    const insets = normalizeInsets(input.insets);
+    const margin = Math.max(0, input.margin ?? 8);
+    const reservedLeft = Math.max(0, input.reservedLeft ?? 0);
+    const leftBound = insets.left + margin + reservedLeft;
+    const rightBound = input.viewportWidth - insets.right - margin;
+    const topBound = insets.top + margin;
+    const bottomBound = input.viewportHeight - insets.bottom - margin;
+
+    const { source, stickerWidth, stickerHeight } = input;
+    const sourceCx = source.x + source.w * 0.5;
+    const sourceCy = source.y + source.h * 0.5;
+    const idealX = sourceCx - stickerWidth * 0.5;
+    const idealY = sourceCy - stickerHeight * 0.5;
+    const x = clamp(idealX, leftBound, Math.max(leftBound, rightBound - stickerWidth));
+    const y = clamp(idealY, topBound, Math.max(topBound, bottomBound - stickerHeight));
+
+    const targetCx = x + stickerWidth * 0.5;
+    const targetCy = y + stickerHeight * 0.5;
+    const refWidth = Math.max(1, input.contentWidth ?? stickerWidth);
+    const initialScale = clamp(source.w / refWidth, 0.35, 0.95);
+
+    return {
+        x,
+        y,
+        originDx: sourceCx - targetCx,
+        originDy: sourceCy - targetCy,
+        initialScale,
+    };
+}
+
+const STICKER_ZOOM_CYCLE: readonly BubbleMagnifierZoom[] = ['auto', '2', '2.5', '3', '1.5'];
+
+export function cycleStickerZoom(current: BubbleMagnifierZoom): BubbleMagnifierZoom {
+    const idx = STICKER_ZOOM_CYCLE.indexOf(current);
+    if (idx < 0) return '2';
+    return STICKER_ZOOM_CYCLE[(idx + 1) % STICKER_ZOOM_CYCLE.length];
+}

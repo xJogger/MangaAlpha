@@ -7,14 +7,29 @@
  */
 package io.github.xjogger.fakekomga115.reader.bubble
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
+import java.io.FileNotFoundException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+internal data class BubbleMaskPrediction(
+    val mask256: FloatArray,
+    val minX: Int,
+    val minY: Int,
+    val maxX: Int,
+    val maxY: Int,
+    val area: Int,
+    val usedMicroUNet: Boolean,
+)
+
 /**
- * Safe JNI bridge to `libmangaresample.so` for native C++17 speech-bubble detection.
+ * Safe JNI bridge to `libmangaresample.so` for native C++17 speech-bubble detection,
+ * BubbleMicroUNet v1 mask inference, Fast Guided Filter cutout, contour shadow, and
+ * e-ink pure B&W moat composition.
  *
  * - Lazy-loads `mangaresample` with `UnsatisfiedLinkError` / `LinkageError` protection so
  *   pure-JVM tests or unsupported ABIs degrade safely instead of crashing.
@@ -23,6 +38,13 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 internal object BubbleDetectorNative {
     private const val FLOATS_PER_BUBBLE = 6
+    const val MICRO_UNET_ASSET_NAME = "bubble_micro_unet_v1.mabm"
+    const val MICRO_UNET_EXPECTED_BYTES = 215_772
+    const val MASK_SIDE = 256
+    const val MASK_PIXELS = MASK_SIDE * MASK_SIDE
+
+    private val modelLoadAttempted = AtomicBoolean(false)
+    private val modelLoadLock = Any()
 
     private val epochLock = Any()
     private val epochCounter = AtomicInteger(1)
@@ -75,8 +97,57 @@ internal object BubbleDetectorNative {
         ) -> BubbleCandidate?
     )? = null
 
+    @Volatile
+    internal var isMicroUNetLoadedOverrideForTest: Boolean? = null
+
+    @Volatile
+    internal var predictMaskOverrideForTest: (
+        (
+            roiBitmap256: Bitmap,
+            tapX256: Float,
+            tapY256: Float,
+            invertLuma: Boolean,
+            allowModel: Boolean,
+            jobEpoch: Int,
+        ) -> BubbleMaskPrediction?
+    )? = null
+
+    @Volatile
+    internal var applyGuidedCutoutOverrideForTest: (
+        (
+            guideUncoloredBitmap: Bitmap,
+            foregroundBitmap: Bitmap,
+            shadowBitmapOrNull: Bitmap?,
+            mask256: FloatArray,
+            maskLeft: Float,
+            maskTop: Float,
+            maskRight: Float,
+            maskBottom: Float,
+            guardMarginPx: Int,
+            shadowOffsetY: Int,
+            shadowBlurRadius: Int,
+            einkMoatRadiusPx: Int,
+            einkBorderRadiusPx: Int,
+            einkMode: Boolean,
+            jobEpoch: Int,
+        ) -> Boolean
+    )? = null
+
     val isNativeAvailable: Boolean
         get() = nativeAvailableOverrideForTest ?: nativeLoaded
+
+    val isMicroUNetLoaded: Boolean
+        get() {
+            isMicroUNetLoadedOverrideForTest?.let { return it }
+            if (!isNativeAvailable) return false
+            return try {
+                isMicroUNetLoadedNative()
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            } catch (_: LinkageError) {
+                false
+            }
+        }
 
     val activeEpoch: Int
         get() = epochCounter.get()
@@ -205,10 +276,187 @@ internal object BubbleDetectorNative {
         return unpackCandidates(raw).firstOrNull()
     }
 
+    /**
+     * Loads and validates `bubble_micro_unet_v1.mabm` into the native process-wide singleton.
+     * Silently returns `false` on `eink` builds (where the asset is intentionally excluded) or
+     * when native libraries are unavailable.
+     */
+    fun loadMicroUNetBytes(modelBytes: ByteArray): Boolean {
+        if (modelBytes.size != MICRO_UNET_EXPECTED_BYTES) return false
+        if (!isNativeAvailable) return false
+        return try {
+            loadMicroUNetNative(modelBytes)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    /**
+     * Lazy single-attempt loader reading `assets/bubble_micro_unet_v1.mabm` on `standard` builds.
+     * Safely ignores `FileNotFoundException` on `eink` variants so fallback stays 0ms and silent.
+     */
+    fun ensureMicroUNetLoadedFromAssets(context: Context): Boolean {
+        if (isMicroUNetLoaded) return true
+        if (!isNativeAvailable) return false
+        if (modelLoadAttempted.get()) return isMicroUNetLoaded
+        synchronized(modelLoadLock) {
+            if (isMicroUNetLoaded) return true
+            if (modelLoadAttempted.get()) return false
+            modelLoadAttempted.set(true)
+            val bytes = try {
+                context.assets.open(MICRO_UNET_ASSET_NAME).use { it.readBytes() }
+            } catch (_: FileNotFoundException) {
+                return false
+            } catch (_: Exception) {
+                return false
+            }
+            return loadMicroUNetBytes(bytes)
+        }
+    }
+
+    /**
+     * Runs 256x256 bubble mask prediction via BubbleMicroUNet (when `allowModel == true` and
+     * loaded) or the upgraded classic CV zero-weight fallback kernel.
+     */
+    fun predictBubbleMask256(
+        roiBitmap256: Bitmap,
+        tapX256: Float,
+        tapY256: Float,
+        invertLuma: Boolean = false,
+        allowModel: Boolean = true,
+        jobEpoch: Int = activeEpoch,
+    ): BubbleMaskPrediction? {
+        if (roiBitmap256.isRecycled || roiBitmap256.width != MASK_SIDE || roiBitmap256.height != MASK_SIDE) {
+            return null
+        }
+        if (isEpochCancelled(jobEpoch)) return null
+
+        predictMaskOverrideForTest?.let { override ->
+            return override(roiBitmap256, tapX256, tapY256, invertLuma, allowModel, jobEpoch)
+        }
+
+        if (!isNativeAvailable) return null
+        if (!isCompatibleBitmap(roiBitmap256)) return null
+
+        val outMask = FloatArray(MASK_PIXELS)
+        val outBounds = IntArray(5)
+        val mode = try {
+            predictBubbleMask256Native(
+                roiBitmap256 = roiBitmap256,
+                tapX256 = tapX256,
+                tapY256 = tapY256,
+                invertLuma = invertLuma,
+                allowModel = allowModel,
+                epochDirectBuf = epochDirectBuf,
+                jobEpoch = jobEpoch,
+                outMask256 = outMask,
+                outBounds5 = outBounds,
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            return null
+        } catch (_: LinkageError) {
+            return null
+        }
+
+        if (mode <= 0 || isEpochCancelled(jobEpoch)) return null
+        return BubbleMaskPrediction(
+            mask256 = outMask,
+            minX = outBounds[0],
+            minY = outBounds[1],
+            maxX = outBounds[2],
+            maxY = outBounds[3],
+            area = outBounds[4],
+            usedMicroUNet = (mode == 1),
+        )
+    }
+
+    /**
+     * Runs Fast Guided Filter (`r=4, eps=1e-3`) strictly using [guideUncoloredBitmap] as guide,
+     * writes snapped premultiplied alpha into [foregroundBitmap] (guaranteed `alpha == 0` outside
+     * bubble silhouette), and generates either [shadowBitmapOrNull] (color screen, 3-pass separable
+     * box shadow) or pure B&W `#FFFFFF` moat + `#000000` outline (`einkMode == true`).
+     */
+    fun applyGuidedStickerCutout(
+        guideUncoloredBitmap: Bitmap,
+        foregroundBitmap: Bitmap,
+        shadowBitmapOrNull: Bitmap?,
+        mask256: FloatArray,
+        maskLeft: Float,
+        maskTop: Float,
+        maskRight: Float,
+        maskBottom: Float,
+        guardMarginPx: Int,
+        shadowOffsetY: Int,
+        shadowBlurRadius: Int,
+        einkMoatRadiusPx: Int = 4,
+        einkBorderRadiusPx: Int = 2,
+        einkMode: Boolean = false,
+        jobEpoch: Int = activeEpoch,
+    ): Boolean {
+        if (guideUncoloredBitmap.isRecycled || foregroundBitmap.isRecycled) return false
+        if (mask256.size < MASK_PIXELS) return false
+        if (isEpochCancelled(jobEpoch)) return false
+
+        applyGuidedCutoutOverrideForTest?.let { override ->
+            return override(
+                guideUncoloredBitmap,
+                foregroundBitmap,
+                shadowBitmapOrNull,
+                mask256,
+                maskLeft,
+                maskTop,
+                maskRight,
+                maskBottom,
+                guardMarginPx,
+                shadowOffsetY,
+                shadowBlurRadius,
+                einkMoatRadiusPx,
+                einkBorderRadiusPx,
+                einkMode,
+                jobEpoch,
+            )
+        }
+
+        if (!isNativeAvailable) return false
+        if (!isCompatibleBitmap(guideUncoloredBitmap) || !isCompatibleBitmap(foregroundBitmap)) return false
+        if (!einkMode && shadowBitmapOrNull != null && !isCompatibleBitmap(shadowBitmapOrNull)) return false
+
+        return try {
+            applyGuidedStickerCutoutNative(
+                guideUncoloredBitmap = guideUncoloredBitmap,
+                foregroundBitmap = foregroundBitmap,
+                shadowBitmapOrNull = if (einkMode) null else shadowBitmapOrNull,
+                mask256 = mask256,
+                maskLeft = maskLeft,
+                maskTop = maskTop,
+                maskRight = maskRight,
+                maskBottom = maskBottom,
+                guardMarginPx = guardMarginPx,
+                shadowOffsetY = shadowOffsetY,
+                shadowBlurRadius = shadowBlurRadius,
+                einkMoatRadiusPx = einkMoatRadiusPx,
+                einkBorderRadiusPx = einkBorderRadiusPx,
+                einkMode = einkMode,
+                epochDirectBuf = epochDirectBuf,
+                jobEpoch = jobEpoch,
+            )
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
     internal fun resetTestOverrides() {
         nativeAvailableOverrideForTest = null
         detectPageOverrideForTest = null
         detectLocalOverrideForTest = null
+        isMicroUNetLoadedOverrideForTest = null
+        predictMaskOverrideForTest = null
+        applyGuidedCutoutOverrideForTest = null
+        modelLoadAttempted.set(false)
     }
 
     private fun isCompatibleBitmap(bitmap: Bitmap): Boolean =
@@ -272,4 +520,39 @@ internal object BubbleDetectorNative {
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
     ): FloatArray?
+
+    private external fun loadMicroUNetNative(modelBytes: ByteArray): Boolean
+
+    private external fun isMicroUNetLoadedNative(): Boolean
+
+    private external fun predictBubbleMask256Native(
+        roiBitmap256: Bitmap,
+        tapX256: Float,
+        tapY256: Float,
+        invertLuma: Boolean,
+        allowModel: Boolean,
+        epochDirectBuf: ByteBuffer,
+        jobEpoch: Int,
+        outMask256: FloatArray,
+        outBounds5: IntArray,
+    ): Int
+
+    private external fun applyGuidedStickerCutoutNative(
+        guideUncoloredBitmap: Bitmap,
+        foregroundBitmap: Bitmap,
+        shadowBitmapOrNull: Bitmap?,
+        mask256: FloatArray,
+        maskLeft: Float,
+        maskTop: Float,
+        maskRight: Float,
+        maskBottom: Float,
+        guardMarginPx: Int,
+        shadowOffsetY: Int,
+        shadowBlurRadius: Int,
+        einkMoatRadiusPx: Int,
+        einkBorderRadiusPx: Int,
+        einkMode: Boolean,
+        epochDirectBuf: ByteBuffer,
+        jobEpoch: Int,
+    ): Boolean
 }

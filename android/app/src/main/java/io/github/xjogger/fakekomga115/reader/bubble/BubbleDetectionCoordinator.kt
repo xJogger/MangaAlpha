@@ -19,9 +19,11 @@ import android.graphics.RectF
 import android.util.LruCache
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
 import io.github.xjogger.fakekomga115.reader.viewer.RetainedBitmap
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerStripTileSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -36,8 +38,11 @@ import tachiyomi.decoder.ImageDecoder
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Hardware / memory capability tier for speech-bubble detection and high-res cropping.
@@ -166,10 +171,36 @@ internal data class BubbleTapHit(
     val invertLuma: Boolean = false,
     /** Optional ref-counted lease to the currently displayed page bitmap (zero re-download). */
     val displayBitmap: RetainedBitmap? = null,
+    /** Optional resident WebtoonViewer strip tiles for seamless cross-tile bubble stitching. */
+    val stripTiles: List<ViewerStripTileSlice> = emptyList(),
 )
 
 /**
- * Immutable UI snapshot consumed by [io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay].
+ * Result of 256x256 MicroUNet / classic CV mask prediction over an adaptive square ROI.
+ */
+internal data class NaturalStickerMaskData(
+    val mask256: FloatArray,
+    val roiEffective: RectF,
+    val tightEffective: RectF,
+    val usedMicroUNet: Boolean,
+)
+
+/**
+ * Composed die-cut sticker layers:
+ * - [foreground]: color-graded (API 26-32) or uncolored (API 33+ AGSL) premultiplied RGBA
+ *   with guided-filter snapped alpha (strictly `alpha == 0` outside silhouette), OR pure
+ *   B&W `#FFFFFF` moat + `#000000` outline in e-ink mode.
+ * - [shadow]: independent pure-black translucent 3-pass box-blur contour shadow (color mode
+ *   only; strictly `null` in e-ink mode, NEVER attached to AGSL `RenderEffect`).
+ */
+internal data class NaturalStickerBitmaps(
+    val foreground: Bitmap,
+    val shadow: Bitmap?,
+)
+
+/**
+ * Immutable UI snapshot consumed by [io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay]
+ * and [io.github.xjogger.fakekomga115.reader.ui.NaturalBubbleStickerOverlay].
  */
 internal data class BubblePopupState(
     val sessionId: Long,
@@ -186,6 +217,10 @@ internal data class BubblePopupState(
     val cropBitmap: Bitmap?,
     val isRefining: Boolean = false,
     val isHighResCrop: Boolean = false,
+    val displayStyle: BubbleDisplayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+    val stickerPlacement: InPlaceStickerPlacement? = null,
+    val stickerForegroundBitmap: Bitmap? = null,
+    val stickerShadowBitmap: Bitmap? = null,
 ) {
     val currentBubble: BubbleCandidate
         get() = bubbles[currentIndex.coerceIn(0, bubbles.lastIndex)]
@@ -225,6 +260,9 @@ internal class BubbleDetectionCoordinator(
         ) -> Bitmap?
     )? = null,
     @Volatile var colorizeCropBitmap: ((Bitmap) -> Unit)? = null,
+    @Volatile var applyStickerRgbaTint: ((Bitmap) -> Unit)? = null,
+    val einkMode: Boolean = budget.tier == BubbleBudgetTier.EINK_ON_DEMAND,
+    private val loadMicroUNetModel: (suspend () -> Boolean)? = null,
     private val onCircuitBreakerTripped: ((String) -> Unit)? = null,
 ) {
     /** Pure geometry cache only — NEVER stores any [Bitmap] reference. */
@@ -232,9 +270,45 @@ internal class BubbleDetectionCoordinator(
 
     private val circuitBroken = AtomicBoolean(!budget.enabled)
     private val circuitNotified = AtomicBoolean(false)
+    private val modelLoadAttempted = AtomicBoolean(false)
 
     val isCircuitBroken: Boolean
         get() = circuitBroken.get()
+
+    internal fun shouldUseMicroUNet(): Boolean =
+        !einkMode && !budget.localOnly && budget.tier == BubbleBudgetTier.STANDARD
+
+    internal fun canUseNativeStickerPipeline(): Boolean =
+        BubbleDetectorNative.isNativeAvailable || BubbleDetectorNative.predictMaskOverrideForTest != null
+
+    /**
+     * Lazily loads `bubble_micro_unet_v1.mabm` on `standard` non-low-RAM builds once.
+     * Strictly no-op on `eink` edition and `LOW_RAM_LOCAL_ONLY` tier (0ms classic CV fallback).
+     */
+    suspend fun ensureMicroUNetLoadedIfEligible(): Boolean {
+        if (isCircuitBroken || !shouldUseMicroUNet()) return false
+        if (BubbleDetectorNative.isMicroUNetLoaded) return true
+        val loader = loadMicroUNetModel ?: return false
+        if (!modelLoadAttempted.compareAndSet(false, true)) {
+            return BubbleDetectorNative.isMicroUNetLoaded
+        }
+        return withContext(ioDispatcher) {
+            try {
+                loader()
+            } catch (cancel: CancellationException) {
+                modelLoadAttempted.set(false)
+                throw cancel
+            } catch (oom: OutOfMemoryError) {
+                tripCircuitBreaker(oom)
+                false
+            } catch (link: LinkageError) {
+                tripCircuitBreaker(link)
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
 
     internal fun notifyCircuitBrokenIfNeeded() {
         if (circuitBroken.get() && circuitNotified.compareAndSet(false, true)) {
@@ -628,6 +702,532 @@ internal class BubbleDetectionCoordinator(
         }
     }
 
+    /**
+     * Renders an uncolored effective-page rectangle [effectiveRect] (which may extend past
+     * `[0, effectiveW] x [0, effectiveH]`; out-of-bounds areas are padded with pure white paper)
+     * into an `outW x outH` ARGB_8888 bitmap using ONLY resident in-memory pixels.
+     *
+     * In long-strip Webtoon mode (`hit.stripTiles`), when [effectiveRect] spans across two
+     * adjacent resident [ViewerStripTileSlice]s, acquires read leases on ALL intersecting
+     * uncolored tiles simultaneously and stitches them at their exact vertical offsets so
+     * cross-tile bubbles are never sliced in half. Falls back cleanly to `hit.displayBitmap`.
+     */
+    internal fun renderUncoloredEffectiveRegionFromMemory(
+        hit: BubbleTapHit,
+        effectiveRect: RectF,
+        outW: Int,
+        outH: Int,
+    ): Bitmap? {
+        if (isCircuitBroken || outW <= 0 || outH <= 0) return null
+        val effW = hit.slotKey.effectiveW.toFloat()
+        val effH = hit.slotKey.effectiveH.toFloat()
+        if (effW <= 0f || effH <= 0f || effectiveRect.width() <= 0f || effectiveRect.height() <= 0f) {
+            return null
+        }
+
+        // Try Webtoon cross-tile simultaneous read-lease stitching first when uncolored resident tiles cover the ROI.
+        val stitched = stitchUncoloredWebtoonTiles(hit, effectiveRect, outW, outH)
+        if (stitched != null) return stitched
+
+        val display = hit.displayBitmap ?: return null
+        return try {
+            display.withBitmap { source ->
+                if (source.isRecycled || source.width <= 0 || source.height <= 0) return@withBitmap null
+                val interLeft = effectiveRect.left.coerceIn(0f, effW)
+                val interTop = effectiveRect.top.coerceIn(0f, effH)
+                val interRight = effectiveRect.right.coerceIn(interLeft, effW)
+                val interBottom = effectiveRect.bottom.coerceIn(interTop, effH)
+                if (interRight <= interLeft || interBottom <= interTop) return@withBitmap null
+
+                val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                try {
+                    val canvas = Canvas(output)
+                    canvas.drawColor(Color.WHITE)
+                    val sx = source.width.toFloat() / effW
+                    val sy = source.height.toFloat() / effH
+                    val srcRect = Rect(
+                        floor(interLeft * sx).toInt().coerceIn(0, source.width - 1),
+                        floor(interTop * sy).toInt().coerceIn(0, source.height - 1),
+                        ceil(interRight * sx).toInt().coerceIn(1, source.width),
+                        ceil(interBottom * sy).toInt().coerceIn(1, source.height),
+                    )
+                    val dstScaleX = outW.toFloat() / effectiveRect.width()
+                    val dstScaleY = outH.toFloat() / effectiveRect.height()
+                    val dstRect = RectF(
+                        (interLeft - effectiveRect.left) * dstScaleX,
+                        (interTop - effectiveRect.top) * dstScaleY,
+                        (interRight - effectiveRect.left) * dstScaleX,
+                        (interBottom - effectiveRect.top) * dstScaleY,
+                    )
+                    val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                    canvas.drawBitmap(source, srcRect, dstRect, paint)
+                    output
+                } catch (t: Throwable) {
+                    output.recycle()
+                    throw t
+                }
+            }
+        } catch (oom: OutOfMemoryError) {
+            tripCircuitBreaker(oom)
+            null
+        } catch (link: LinkageError) {
+            tripCircuitBreaker(link)
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun stitchUncoloredWebtoonTiles(
+        hit: BubbleTapHit,
+        effectiveRect: RectF,
+        outW: Int,
+        outH: Int,
+    ): Bitmap? {
+        if (hit.stripTiles.isEmpty()) return null
+        val effW = hit.slotKey.effectiveW.toFloat()
+        val effH = hit.slotKey.effectiveH.toFloat()
+        val reqTop = effectiveRect.top.coerceIn(0f, effH)
+        val reqBottom = effectiveRect.bottom.coerceIn(reqTop, effH)
+        val reqLeft = effectiveRect.left.coerceIn(0f, effW)
+        val reqRight = effectiveRect.right.coerceIn(reqLeft, effW)
+        if (reqBottom <= reqTop || reqRight <= reqLeft) return null
+
+        val intersecting = ArrayList<ViewerStripTileSlice>(2)
+        for (tile in hit.stripTiles) {
+            if (tile.isColored || tile.retained.isOwnerReleased) continue
+            if (tile.effectiveBottom > reqTop && tile.effectiveTop < reqBottom) {
+                intersecting.add(tile)
+            }
+        }
+        if (intersecting.isEmpty()) return null
+
+        // Verify contiguous vertical coverage across intersecting resident tiles.
+        intersecting.sortBy { it.effectiveTop }
+        var coveredUntil = reqTop
+        for (tile in intersecting) {
+            if (tile.effectiveTop > coveredUntil + 2f) return null
+            if (tile.effectiveBottom > coveredUntil) {
+                coveredUntil = tile.effectiveBottom
+            }
+        }
+        if (coveredUntil + 2f < reqBottom) return null
+
+        // Simultaneously acquire read leases on ALL intersecting tiles before drawing.
+        val leased = ArrayList<Pair<ViewerStripTileSlice, Bitmap>>(intersecting.size)
+        try {
+            for (tile in intersecting) {
+                val bmp = tile.retained.tryAcquireLease() ?: return null
+                leased.add(tile to bmp)
+            }
+            val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(output)
+                canvas.drawColor(Color.WHITE)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                val dstScaleX = outW.toFloat() / effectiveRect.width()
+                val dstScaleY = outH.toFloat() / effectiveRect.height()
+
+                for ((tile, bmp) in leased) {
+                    if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
+                        output.recycle()
+                        return null
+                    }
+                    val bandTop = max(reqTop, tile.effectiveTop)
+                    val bandBottom = min(reqBottom, tile.effectiveBottom)
+                    if (bandBottom <= bandTop) continue
+
+                    val tileSpanH = max(1f, tile.bitmapEffectiveBottom - tile.bitmapEffectiveTop)
+                    val srcLeft = floor(reqLeft * bmp.width / effW).toInt().coerceIn(0, bmp.width - 1)
+                    val srcRight = max(srcLeft + 1, ceil(reqRight * bmp.width / effW).toInt().coerceIn(1, bmp.width))
+                    val srcTop = floor((bandTop - tile.bitmapEffectiveTop) * bmp.height / tileSpanH)
+                        .toInt().coerceIn(0, bmp.height - 1)
+                    val srcBottom = max(
+                        srcTop + 1,
+                        ceil((bandBottom - tile.bitmapEffectiveTop) * bmp.height / tileSpanH)
+                            .toInt().coerceIn(1, bmp.height),
+                    )
+                    val srcRect = Rect(srcLeft, srcTop, srcRight, srcBottom)
+                    val dstRect = RectF(
+                        (reqLeft - effectiveRect.left) * dstScaleX,
+                        (bandTop - effectiveRect.top) * dstScaleY,
+                        (reqRight - effectiveRect.left) * dstScaleX,
+                        (bandBottom - effectiveRect.top) * dstScaleY,
+                    )
+                    canvas.drawBitmap(bmp, srcRect, dstRect, paint)
+                }
+                return output
+            } catch (t: Throwable) {
+                output.recycle()
+                throw t
+            }
+        } catch (oom: OutOfMemoryError) {
+            tripCircuitBreaker(oom)
+            return null
+        } finally {
+            for ((tile, _) in leased) {
+                tile.retained.releaseLease()
+            }
+        }
+    }
+
+    /**
+     * Predicts the 256x256 irregular speech-bubble mask via BubbleMicroUNet (on `standard`
+     * non-low-RAM builds) or the upgraded classic CV fallback kernel (on `eink` / Low-RAM /
+     * missing `.mabm`), returning tight effective page bounds `R_tight`.
+     */
+    suspend fun predictNaturalStickerMask(
+        hit: BubbleTapHit,
+        bubble: BubbleCandidate,
+        jobEpoch: Int,
+    ): NaturalStickerMaskData? {
+        if (isCircuitBroken || !canUseNativeStickerPipeline()) return null
+        if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
+
+        if (shouldUseMicroUNet()) {
+            ensureMicroUNetLoadedIfEligible()
+        }
+        if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
+
+        val effW = hit.slotKey.effectiveW
+        val effH = hit.slotKey.effectiveH
+        if (effW <= 0 || effH <= 0) return null
+
+        return withContext(workerDispatcher) {
+            val roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(bubble, effW, effH)
+            val roi256 = renderUncoloredEffectiveRegionFromMemory(
+                hit = hit,
+                effectiveRect = roiEffective,
+                outW = BubbleDetectorNative.MASK_SIDE,
+                outH = BubbleDetectorNative.MASK_SIDE,
+            ) ?: return@withContext null
+
+            try {
+                if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return@withContext null
+                val seedX = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveX else bubble.centerX
+                val seedY = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveY else bubble.centerY
+                val tapX256 = ((seedX - roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiEffective.width())
+                    .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
+                val tapY256 = ((seedY - roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiEffective.height())
+                    .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
+
+                val pred = BubbleDetectorNative.predictBubbleMask256(
+                    roiBitmap256 = roi256,
+                    tapX256 = tapX256,
+                    tapY256 = tapY256,
+                    invertLuma = hit.invertLuma,
+                    allowModel = shouldUseMicroUNet(),
+                    jobEpoch = jobEpoch,
+                ) ?: return@withContext null
+
+                if (pred.area < 24 || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
+                    return@withContext null
+                }
+
+                val scaleX = roiEffective.width() / BubbleDetectorNative.MASK_SIDE.toFloat()
+                val scaleY = roiEffective.height() / BubbleDetectorNative.MASK_SIDE.toFloat()
+                val tightLeft = (roiEffective.left + pred.minX * scaleX).coerceIn(0f, effW.toFloat())
+                val tightTop = (roiEffective.top + pred.minY * scaleY).coerceIn(0f, effH.toFloat())
+                val tightRight = (roiEffective.left + pred.maxX * scaleX).coerceIn(tightLeft + 1f, effW.toFloat())
+                val tightBottom = (roiEffective.top + pred.maxY * scaleY).coerceIn(tightTop + 1f, effH.toFloat())
+
+                NaturalStickerMaskData(
+                    mask256 = pred.mask256,
+                    roiEffective = roiEffective,
+                    tightEffective = RectF(tightLeft, tightTop, tightRight, tightBottom),
+                    usedMicroUNet = pred.usedMicroUNet,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (oom: OutOfMemoryError) {
+                tripCircuitBreaker(oom)
+                null
+            } catch (link: LinkageError) {
+                tripCircuitBreaker(link)
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (!roi256.isRecycled) roi256.recycle()
+            }
+        }
+    }
+
+    /**
+     * Composes an immediate in-memory die-cut sticker strictly enforcing:
+     *   1. Uncolored guide bitmap extracted from memory (with Webtoon cross-tile stitching).
+     *   2. Color grading FIRST on foreground (API 26-32 LUT + RGBA tint; API 33+ AGSL stays uncolored).
+     *   3. Guided Filter alpha snap (`r=4, eps=1e-3`) SECOND using the UNCOLORED guide bitmap,
+     *      emitting independent `shadowBitmap` (color) or pure B&W moat+outline (`einkMode`).
+     */
+    suspend fun composeNaturalStickerFromMemory(
+        hit: BubbleTapHit,
+        maskData: NaturalStickerMaskData,
+        placement: InPlaceStickerPlacement,
+        jobEpoch: Int,
+    ): NaturalStickerBitmaps? {
+        if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
+        return withContext(workerDispatcher) {
+            val expandedEffective = computeExpandedEffectiveRect(maskData.tightEffective, placement)
+            val guideUncolored = renderUncoloredEffectiveRegionFromMemory(
+                hit = hit,
+                effectiveRect = expandedEffective,
+                outW = placement.canvasWidthPx,
+                outH = placement.canvasHeightPx,
+            ) ?: return@withContext null
+            try {
+                composeStickerFromUncoloredGuide(
+                    guideUncolored = guideUncolored,
+                    maskData = maskData,
+                    expandedEffective = expandedEffective,
+                    placement = placement,
+                    jobEpoch = jobEpoch,
+                )
+            } finally {
+                if (!guideUncolored.isRecycled) guideUncolored.recycle()
+            }
+        }
+    }
+
+    /**
+     * Composes an HD print-grade die-cut sticker solely from `openCachedOnly` local disk cache,
+     * keeping the exact same colorize-before-guided-cutout invariant with zero network calls.
+     */
+    suspend fun composeNaturalStickerFromCachedDisk(
+        hit: BubbleTapHit,
+        maskData: NaturalStickerMaskData,
+        placement: InPlaceStickerPlacement,
+        jobEpoch: Int,
+    ): NaturalStickerBitmaps? {
+        if (isCircuitBroken || !budget.allowHighResDecodeRegion || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+            return null
+        }
+        val expandedEffective = computeExpandedEffectiveRect(maskData.tightEffective, placement)
+        val guideUncolored = decodeUncoloredEffectiveRegionFromCachedDisk(
+            hit = hit,
+            expandedEffective = expandedEffective,
+            outW = placement.canvasWidthPx,
+            outH = placement.canvasHeightPx,
+        ) ?: return null
+
+        return withContext(workerDispatcher) {
+            try {
+                if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return@withContext null
+                composeStickerFromUncoloredGuide(
+                    guideUncolored = guideUncolored,
+                    maskData = maskData,
+                    expandedEffective = expandedEffective,
+                    placement = placement,
+                    jobEpoch = jobEpoch,
+                )
+            } finally {
+                if (!guideUncolored.isRecycled) guideUncolored.recycle()
+            }
+        }
+    }
+
+    private suspend fun decodeUncoloredEffectiveRegionFromCachedDisk(
+        hit: BubbleTapHit,
+        expandedEffective: RectF,
+        outW: Int,
+        outH: Int,
+    ): Bitmap? {
+        val effW = hit.slotKey.effectiveW
+        val effH = hit.slotKey.effectiveH
+        if (effW <= 0 || effH <= 0 || outW <= 0 || outH <= 0) return null
+
+        val clampedLeft = floor(expandedEffective.left).toInt().coerceIn(0, effW - 1)
+        val clampedTop = floor(expandedEffective.top).toInt().coerceIn(0, effH - 1)
+        val clampedRight = max(clampedLeft + 1, ceil(expandedEffective.right).toInt().coerceIn(1, effW))
+        val clampedBottom = max(clampedTop + 1, ceil(expandedEffective.bottom).toInt().coerceIn(1, effH))
+        val clampedEffRect = Rect(clampedLeft, clampedTop, clampedRight, clampedBottom)
+
+        val decoderRegion = BubbleGeometry.effectiveCropToDecoderRegion(
+            crop = clampedEffRect,
+            sourceRegion = hit.sourceRegion,
+            effectiveW = effW,
+            effectiveH = effH,
+            rotation = hit.slotKey.rotation,
+        )
+        if (decoderRegion.isEmpty) return null
+
+        val dstScaleX = outW.toFloat() / max(1f, expandedEffective.width())
+        val dstScaleY = outH.toFloat() / max(1f, expandedEffective.height())
+        val innerDstW = max(1, (clampedEffRect.width() * dstScaleX).roundToInt()).coerceAtMost(outW)
+        val innerDstH = max(1, (clampedEffRect.height() * dstScaleY).roundToInt()).coerceAtMost(outH)
+        val cropBordersForDecoder = hit.slotKey.cropBorders && hit.sourceRegion == null
+
+        return withContext(ioDispatcher) {
+            val stream = try {
+                openCachedOnly(hit.book, hit.page)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
+            } ?: return@withContext null
+
+            try {
+                stream.use { input ->
+                    val decoded = decodeRegionCrop?.invoke(
+                        input,
+                        decoderRegion,
+                        cropBordersForDecoder,
+                        hit.slotKey.rotation,
+                        innerDstW,
+                        innerDstH,
+                    ) ?: defaultDecodeRegionCrop(
+                        input = input,
+                        cropRect = clampedEffRect,
+                        sourceRegion = hit.sourceRegion,
+                        effectiveW = effW,
+                        effectiveH = effH,
+                        decoderRegion = decoderRegion,
+                        cropBorders = cropBordersForDecoder,
+                        rotation = hit.slotKey.rotation,
+                        targetW = innerDstW,
+                        targetH = innerDstH,
+                    ) ?: return@withContext null
+
+                    // Embed decoded region into white-padded full sticker canvas at exact sub-pixel offset.
+                    if (decoded.width == outW && decoded.height == outH &&
+                        clampedLeft.toFloat() == expandedEffective.left &&
+                        clampedTop.toFloat() == expandedEffective.top
+                    ) {
+                        return@withContext decoded
+                    }
+                    val canvasBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    try {
+                        val canvas = Canvas(canvasBmp)
+                        canvas.drawColor(Color.WHITE)
+                        val dstRect = RectF(
+                            (clampedLeft - expandedEffective.left) * dstScaleX,
+                            (clampedTop - expandedEffective.top) * dstScaleY,
+                            (clampedRight - expandedEffective.left) * dstScaleX,
+                            (clampedBottom - expandedEffective.top) * dstScaleY,
+                        )
+                        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                        canvas.drawBitmap(decoded, Rect(0, 0, decoded.width, decoded.height), dstRect, paint)
+                        canvasBmp
+                    } catch (t: Throwable) {
+                        canvasBmp.recycle()
+                        throw t
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (oom: OutOfMemoryError) {
+                tripCircuitBreaker(oom)
+                null
+            } catch (link: LinkageError) {
+                tripCircuitBreaker(link)
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    private fun composeStickerFromUncoloredGuide(
+        guideUncolored: Bitmap,
+        maskData: NaturalStickerMaskData,
+        expandedEffective: RectF,
+        placement: InPlaceStickerPlacement,
+        jobEpoch: Int,
+    ): NaturalStickerBitmaps? {
+        if (guideUncolored.isRecycled || BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
+        val foreground = try {
+            guideUncolored.copy(Bitmap.Config.ARGB_8888, true)
+        } catch (oom: OutOfMemoryError) {
+            tripCircuitBreaker(oom)
+            return null
+        } ?: return null
+
+        var shadow: Bitmap? = null
+        try {
+            // 1. Color grade FIRST (API 26-32 LUT + software RGBA paper tint; API 33+ AGSL keeps uncolored).
+            colorizeCropBitmap?.invoke(foreground)
+            applyStickerRgbaTint?.invoke(foreground)
+
+            if (!einkMode) {
+                shadow = Bitmap.createBitmap(foreground.width, foreground.height, Bitmap.Config.ARGB_8888)
+            }
+
+            // 2. Map expandedEffective into mask256 coordinate space.
+            val roiW = max(1f, maskData.roiEffective.width())
+            val roiH = max(1f, maskData.roiEffective.height())
+            val maskLeft = (expandedEffective.left - maskData.roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiW
+            val maskTop = (expandedEffective.top - maskData.roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiH
+            val maskRight = (expandedEffective.right - maskData.roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiW
+            val maskBottom = (expandedEffective.bottom - maskData.roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiH
+
+            val padPx = placement.padPx
+            val guardMarginPx = max(2, (padPx * 0.65f).roundToInt()).coerceAtMost(max(2, padPx))
+            val shadowOffsetY = max(2, (5f * placement.density).roundToInt().coerceAtMost(max(2, padPx)))
+            val shadowBlurRadius = max(2, (4.5f * placement.density).roundToInt().coerceAtMost(max(2, padPx)))
+            val einkMoatRadiusPx = max(2, (3.5f * placement.density).roundToInt().coerceAtMost(max(2, padPx / 2)))
+            val einkBorderRadiusPx = max(1, (2f * placement.density).roundToInt().coerceAtMost(max(1, padPx / 3)))
+
+            // 3. Guided Filter alpha cutout SECOND using strictly UNCOLORED guideUncolored bitmap!
+            val ok = BubbleDetectorNative.applyGuidedStickerCutout(
+                guideUncoloredBitmap = guideUncolored,
+                foregroundBitmap = foreground,
+                shadowBitmapOrNull = shadow,
+                mask256 = maskData.mask256,
+                maskLeft = maskLeft,
+                maskTop = maskTop,
+                maskRight = maskRight,
+                maskBottom = maskBottom,
+                guardMarginPx = guardMarginPx,
+                shadowOffsetY = shadowOffsetY,
+                shadowBlurRadius = shadowBlurRadius,
+                einkMoatRadiusPx = einkMoatRadiusPx,
+                einkBorderRadiusPx = einkBorderRadiusPx,
+                einkMode = einkMode,
+                jobEpoch = jobEpoch,
+            )
+            if (!ok || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                if (!foreground.isRecycled) foreground.recycle()
+                if (shadow != null && !shadow.isRecycled) shadow.recycle()
+                return null
+            }
+            return NaturalStickerBitmaps(foreground = foreground, shadow = shadow)
+        } catch (oom: OutOfMemoryError) {
+            if (!foreground.isRecycled) foreground.recycle()
+            if (shadow != null && !shadow.isRecycled) shadow.recycle()
+            tripCircuitBreaker(oom)
+            return null
+        } catch (link: LinkageError) {
+            if (!foreground.isRecycled) foreground.recycle()
+            if (shadow != null && !shadow.isRecycled) shadow.recycle()
+            tripCircuitBreaker(link)
+            return null
+        } catch (_: Throwable) {
+            if (!foreground.isRecycled) foreground.recycle()
+            if (shadow != null && !shadow.isRecycled) shadow.recycle()
+            return null
+        }
+    }
+
+    private fun computeExpandedEffectiveRect(
+        tightEffective: RectF,
+        placement: InPlaceStickerPlacement,
+    ): RectF {
+        val innerW = max(1, placement.canvasWidthPx - 2 * placement.padPx)
+        val innerH = max(1, placement.canvasHeightPx - 2 * placement.padPx)
+        val effPerPxX = max(1e-3f, tightEffective.width()) / innerW.toFloat()
+        val effPerPxY = max(1e-3f, tightEffective.height()) / innerH.toFloat()
+        val padEffX = placement.padPx * effPerPxX
+        val padEffY = placement.padPx * effPerPxY
+        return RectF(
+            tightEffective.left - padEffX,
+            tightEffective.top - padEffY,
+            tightEffective.right + padEffX,
+            tightEffective.bottom + padEffY,
+        )
+    }
+
     companion object {
         const val DEFAULT_CACHE_CAPACITY: Int = 32
         private const val MAX_HD_DECODE_PIXELS: Long = 4_000_000L
@@ -675,6 +1275,12 @@ internal class BubbleSessionController(
         get() = coordinator.colorizeCropBitmap
         set(value) {
             coordinator.colorizeCropBitmap = value
+        }
+
+    var applyStickerRgbaTint: ((Bitmap) -> Unit)?
+        get() = coordinator.applyStickerRgbaTint
+        set(value) {
+            coordinator.applyStickerRgbaTint = value
         }
 
     /**
@@ -733,9 +1339,18 @@ internal class BubbleSessionController(
                 return true
             }
 
-            // Double-page / continuous mode: allow one-step switch to a sibling page's bubble.
-            val siblingBubbles = coordinator.getCachedBubbles(hit.slotKey)
-                ?: coordinator.detectFastRoi(hit, BubbleDetectorNative.activeEpoch)
+            // Rev-P2-4 #2: Double-page / continuous mode sibling page tap cache-miss branch MUST
+            // cancel any in-flight previous-page refineJob and bump activeEpoch BEFORE calling
+            // detectFastRoi so the old full-page scan aborts cooperatively in < 1ms.
+            val cachedSibling = coordinator.getCachedBubbles(hit.slotKey)
+            val siblingBubbles = if (cachedSibling != null) {
+                cachedSibling
+            } else {
+                refineJob?.cancel()
+                refineJob = null
+                val siblingEpoch = BubbleDetectorNative.bumpEpoch()
+                coordinator.detectFastRoi(hit, siblingEpoch)
+            }
             if (coordinator.isCircuitBroken) {
                 dismiss()
                 return true
@@ -749,12 +1364,13 @@ internal class BubbleSessionController(
                 )
                 if (tapped != null) {
                     val idx = siblingBubbles.indexOf(tapped).coerceAtLeast(0)
-                    val fromCache = coordinator.getCachedBubbles(hit.slotKey) != null
+                    val fromCache = cachedSibling != null
                     openPopup(
                         hit = hit,
                         bubbles = siblingBubbles,
                         index = idx,
                         triggerMode = config.triggerMode,
+                        displayStyle = config.displayStyle,
                         zoom = current.activeZoom,
                         needsFullPageRefinement = !fromCache && coordinator.budget.allowFullPageRefinement,
                     )
@@ -784,6 +1400,7 @@ internal class BubbleSessionController(
                 bubbles = cached,
                 index = idx,
                 triggerMode = config.triggerMode,
+                displayStyle = config.displayStyle,
                 zoom = config.sanitize().zoom,
                 needsFullPageRefinement = false,
             )
@@ -806,6 +1423,7 @@ internal class BubbleSessionController(
             bubbles = localBubbles,
             index = idx,
             triggerMode = config.triggerMode,
+            displayStyle = config.displayStyle,
             zoom = config.sanitize().zoom,
             needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
         )
@@ -853,6 +1471,7 @@ internal class BubbleSessionController(
                     bubbles = cached,
                     index = idx,
                     triggerMode = config.triggerMode,
+                    displayStyle = config.displayStyle,
                     zoom = config.sanitize().zoom,
                     needsFullPageRefinement = false,
                 )
@@ -876,6 +1495,7 @@ internal class BubbleSessionController(
                     bubbles = roiBubbles,
                     index = idx,
                     triggerMode = config.triggerMode,
+                    displayStyle = config.displayStyle,
                     zoom = config.sanitize().zoom,
                     needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
                 )
@@ -896,6 +1516,7 @@ internal class BubbleSessionController(
             bubbles = listOf(localCandidate),
             index = 0,
             triggerMode = config.triggerMode,
+            displayStyle = config.displayStyle,
             zoom = config.sanitize().zoom,
             needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
         )
@@ -941,7 +1562,7 @@ internal class BubbleSessionController(
     }
 
     /**
-     * Toggles the popup magnification between `Auto` (`0f`) and `2.5x`.
+     * Toggles the popup magnification between `Auto` (`0f` -> `1.95x`) and `2.5x`.
      */
     fun toggleZoomMode() {
         val current = _popupState.value ?: return
@@ -954,8 +1575,14 @@ internal class BubbleSessionController(
             index = current.currentIndex,
             localOnly = current.localOnly,
             triggerMode = current.triggerMode,
+            displayStyle = current.displayStyle,
             zoom = nextZoom,
             isRefining = current.isRefining,
+            jobEpoch = if (current.isRefining) {
+                BubbleDetectorNative.activeEpoch
+            } else {
+                BubbleDetectorNative.bumpEpoch()
+            },
         )
     }
 
@@ -983,6 +1610,27 @@ internal class BubbleSessionController(
     fun onConfigChanged(config: ReaderBubbleConfig) {
         if (!config.enabled) {
             dismiss()
+        } else {
+            val live = _popupState.value
+            val ctx = activeContext
+            if (live != null && ctx != null && live.displayStyle != config.displayStyle) {
+                updatePopupGeometryAndCrop(
+                    sessionId = live.sessionId,
+                    hit = ctx.hit,
+                    bubbles = live.bubbles,
+                    index = live.currentIndex,
+                    localOnly = live.localOnly,
+                    triggerMode = config.triggerMode,
+                    displayStyle = config.displayStyle,
+                    zoom = live.activeZoom,
+                    isRefining = live.isRefining,
+                    jobEpoch = if (live.isRefining) {
+                        BubbleDetectorNative.activeEpoch
+                    } else {
+                        BubbleDetectorNative.bumpEpoch()
+                    },
+                )
+            }
         }
     }
 
@@ -1001,6 +1649,7 @@ internal class BubbleSessionController(
         bubbles: List<BubbleCandidate>,
         index: Int,
         triggerMode: BubbleTriggerMode,
+        displayStyle: BubbleDisplayStyle,
         zoom: Float,
         needsFullPageRefinement: Boolean,
     ): Boolean {
@@ -1015,6 +1664,10 @@ internal class BubbleSessionController(
             tapY = hit.effectiveY,
         )
         val localOnly = coordinator.budget.localOnly
+        // Always bump epoch ONCE before launching cropJob and optional refineJob so both share
+        // one epoch while immediately preempting any cancelled prior page/sticker C++ work,
+        // even when hitting a cached sibling page or running in localOnly tier.
+        val sessionEpoch = BubbleDetectorNative.bumpEpoch()
         val ok = updatePopupGeometryAndCrop(
             sessionId = sessionId,
             hit = hit,
@@ -1022,15 +1675,16 @@ internal class BubbleSessionController(
             index = index,
             localOnly = localOnly,
             triggerMode = triggerMode,
+            displayStyle = displayStyle,
             zoom = zoom,
             isRefining = needsFullPageRefinement && !localOnly,
+            jobEpoch = sessionEpoch,
         )
         if (!ok) return false
 
         if (needsFullPageRefinement && !localOnly) {
-            val refineEpoch = BubbleDetectorNative.bumpEpoch()
             refineJob = scope.launch {
-                val fullBubbles = coordinator.detectFullPage(hit, refineEpoch)
+                val fullBubbles = coordinator.detectFullPage(hit, sessionEpoch)
                 if (coordinator.isCircuitBroken) {
                     if (_popupState.value?.sessionId == sessionId) dismiss()
                     return@launch
@@ -1062,11 +1716,29 @@ internal class BubbleSessionController(
                     return@launch
                 }
                 val newIndex = fullBubbles.indexOf(matched).coerceAtLeast(0)
-                _popupState.value = live.copy(
-                    bubbles = fullBubbles,
-                    currentIndex = newIndex,
-                    isRefining = false,
-                )
+                // Rev-P2-4 #1: When refined bubble geometry/merged box changed (`matched != live.currentBubble`),
+                // synchronously refresh geometry, HD crop, and natural sticker mask so a late cropJob
+                // does not drop its HD bitmap or leave the popup stuck on the old low-res small box!
+                if (matched != live.currentBubble) {
+                    updatePopupGeometryAndCrop(
+                        sessionId = live.sessionId,
+                        hit = activeContext?.hit ?: hit,
+                        bubbles = fullBubbles,
+                        index = newIndex,
+                        localOnly = live.localOnly,
+                        triggerMode = live.triggerMode,
+                        displayStyle = live.displayStyle,
+                        zoom = live.activeZoom,
+                        isRefining = false,
+                        jobEpoch = sessionEpoch,
+                    )
+                } else {
+                    _popupState.value = live.copy(
+                        bubbles = fullBubbles,
+                        currentIndex = newIndex,
+                        isRefining = false,
+                    )
+                }
             }
         }
         return true
@@ -1091,8 +1763,14 @@ internal class BubbleSessionController(
             index = newIndex,
             localOnly = current.localOnly,
             triggerMode = current.triggerMode,
+            displayStyle = current.displayStyle,
             zoom = current.activeZoom,
             isRefining = current.isRefining,
+            jobEpoch = if (current.isRefining) {
+                BubbleDetectorNative.activeEpoch
+            } else {
+                BubbleDetectorNative.bumpEpoch()
+            },
         )
     }
 
@@ -1103,8 +1781,10 @@ internal class BubbleSessionController(
         index: Int,
         localOnly: Boolean,
         triggerMode: BubbleTriggerMode,
+        displayStyle: BubbleDisplayStyle,
         zoom: Float,
         isRefining: Boolean,
+        jobEpoch: Int,
     ): Boolean {
         val bubble = bubbles.getOrNull(index) ?: return false
         val cropRect = BubbleGeometry.computeBubbleCropRect(
@@ -1154,6 +1834,20 @@ internal class BubbleSessionController(
             insetsDp = insetsDp,
         )
 
+        val initialStickerPlacement = if (displayStyle == BubbleDisplayStyle.NATURAL_STICKER) {
+            BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = sourceRectDp,
+                viewportWidthDp = viewportWidthDp,
+                viewportHeightDp = viewportHeightDp,
+                insetsDp = insetsDp,
+                zoom = zoom,
+                density = density,
+                einkMode = coordinator.einkMode,
+            )
+        } else {
+            null
+        }
+
         val fastMemoryCrop = coordinator.cropFromDisplayBitmap(hit, bubble, scaleResult)
         if (coordinator.isCircuitBroken) {
             dismiss()
@@ -1174,35 +1868,158 @@ internal class BubbleSessionController(
             cropBitmap = fastMemoryCrop,
             isRefining = isRefining,
             isHighResCrop = false,
+            displayStyle = displayStyle,
+            stickerPlacement = initialStickerPlacement,
+            stickerForegroundBitmap = null,
+            stickerShadowBitmap = null,
         )
 
-        if (coordinator.budget.allowHighResDecodeRegion) {
+        val useNaturalStickerNative =
+            displayStyle == BubbleDisplayStyle.NATURAL_STICKER && coordinator.canUseNativeStickerPipeline()
+
+        if (useNaturalStickerNative) {
             cropJob?.cancel()
             cropJob = scope.launch {
-                val hdBitmap = coordinator.cropFromCachedDisk(hit, bubble, scaleResult)
+                val maskData = coordinator.predictNaturalStickerMask(hit, bubble, jobEpoch)
                 if (coordinator.isCircuitBroken) {
-                    if (hdBitmap != null && !hdBitmap.isRecycled) hdBitmap.recycle()
                     if (_popupState.value?.sessionId == sessionId) dismiss()
                     return@launch
                 }
-                if (hdBitmap == null) return@launch
-                val live = _popupState.value
-                if (live == null ||
-                    live.sessionId != sessionId ||
-                    live.slotKey != hit.slotKey ||
-                    live.currentBubble != bubble ||
-                    live.activeZoom != zoom
-                ) {
-                    if (!hdBitmap.isRecycled) hdBitmap.recycle()
+                if (maskData == null) {
+                    // Fallback cleanly to HD rectangular crop if native mask prediction yielded nothing.
+                    if (coordinator.budget.allowHighResDecodeRegion) {
+                        upgradeClassicHdCrop(sessionId, hit, bubble, zoom, scaleResult)
+                    }
                     return@launch
                 }
-                _popupState.value = live.copy(
-                    cropBitmap = hdBitmap,
-                    isHighResCrop = true,
+
+                val tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
+                    rect = maskData.tightEffective,
+                    contentRectPx = hit.contentRectPx,
+                    effectiveW = hit.slotKey.effectiveW,
+                    effectiveH = hit.slotKey.effectiveH,
+                    density = density,
                 )
+                val refinedPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
+                    tightRectDp = if (tightRectDp.width() > 0f && tightRectDp.height() > 0f) tightRectDp else sourceRectDp,
+                    viewportWidthDp = viewportWidthDp,
+                    viewportHeightDp = viewportHeightDp,
+                    insetsDp = insetsDp,
+                    zoom = zoom,
+                    density = density,
+                    einkMode = coordinator.einkMode,
+                )
+
+                val memSticker = coordinator.composeNaturalStickerFromMemory(
+                    hit = hit,
+                    maskData = maskData,
+                    placement = refinedPlacement,
+                    jobEpoch = jobEpoch,
+                )
+                if (coordinator.isCircuitBroken) {
+                    memSticker?.let {
+                        if (!it.foreground.isRecycled) it.foreground.recycle()
+                        if (it.shadow != null && !it.shadow.isRecycled) it.shadow.recycle()
+                    }
+                    if (_popupState.value?.sessionId == sessionId) dismiss()
+                    return@launch
+                }
+                if (memSticker != null) {
+                    val live = _popupState.value
+                    if (live == null ||
+                        live.sessionId != sessionId ||
+                        live.slotKey != hit.slotKey ||
+                        live.currentBubble != bubble ||
+                        live.activeZoom != zoom ||
+                        live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
+                    ) {
+                        if (!memSticker.foreground.isRecycled) memSticker.foreground.recycle()
+                        if (memSticker.shadow != null && !memSticker.shadow.isRecycled) memSticker.shadow.recycle()
+                        return@launch
+                    }
+                    _popupState.value = live.copy(
+                        stickerPlacement = refinedPlacement,
+                        stickerForegroundBitmap = memSticker.foreground,
+                        stickerShadowBitmap = memSticker.shadow,
+                        cropBitmap = memSticker.foreground,
+                    )
+                }
+
+                if (coordinator.budget.allowHighResDecodeRegion) {
+                    val hdSticker = coordinator.composeNaturalStickerFromCachedDisk(
+                        hit = hit,
+                        maskData = maskData,
+                        placement = refinedPlacement,
+                        jobEpoch = jobEpoch,
+                    )
+                    if (coordinator.isCircuitBroken) {
+                        hdSticker?.let {
+                            if (!it.foreground.isRecycled) it.foreground.recycle()
+                            if (it.shadow != null && !it.shadow.isRecycled) it.shadow.recycle()
+                        }
+                        if (_popupState.value?.sessionId == sessionId) dismiss()
+                        return@launch
+                    }
+                    if (hdSticker != null) {
+                        val live = _popupState.value
+                        if (live == null ||
+                            live.sessionId != sessionId ||
+                            live.slotKey != hit.slotKey ||
+                            live.currentBubble != bubble ||
+                            live.activeZoom != zoom ||
+                            live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
+                        ) {
+                            if (!hdSticker.foreground.isRecycled) hdSticker.foreground.recycle()
+                            if (hdSticker.shadow != null && !hdSticker.shadow.isRecycled) hdSticker.shadow.recycle()
+                            return@launch
+                        }
+                        _popupState.value = live.copy(
+                            stickerPlacement = refinedPlacement,
+                            stickerForegroundBitmap = hdSticker.foreground,
+                            stickerShadowBitmap = hdSticker.shadow,
+                            cropBitmap = hdSticker.foreground,
+                            isHighResCrop = true,
+                        )
+                    }
+                }
+            }
+        } else if (coordinator.budget.allowHighResDecodeRegion) {
+            cropJob?.cancel()
+            cropJob = scope.launch {
+                upgradeClassicHdCrop(sessionId, hit, bubble, zoom, scaleResult)
             }
         }
         return true
+    }
+
+    private suspend fun upgradeClassicHdCrop(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        bubble: BubbleCandidate,
+        zoom: Float,
+        scaleResult: BubblePopupScaleResult,
+    ) {
+        val hdBitmap = coordinator.cropFromCachedDisk(hit, bubble, scaleResult)
+        if (coordinator.isCircuitBroken) {
+            if (hdBitmap != null && !hdBitmap.isRecycled) hdBitmap.recycle()
+            if (_popupState.value?.sessionId == sessionId) dismiss()
+            return
+        }
+        if (hdBitmap == null) return
+        val live = _popupState.value
+        if (live == null ||
+            live.sessionId != sessionId ||
+            live.slotKey != hit.slotKey ||
+            live.currentBubble != bubble ||
+            live.activeZoom != zoom
+        ) {
+            if (!hdBitmap.isRecycled) hdBitmap.recycle()
+            return
+        }
+        _popupState.value = live.copy(
+            cropBitmap = hdBitmap,
+            isHighResCrop = true,
+        )
     }
 
     companion object {

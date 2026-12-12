@@ -57,6 +57,23 @@ internal data class ViewerBubbleRect(
     val height: Float,
 )
 
+/**
+ * Descriptor of a single resident vertical strip tile inside `WebtoonViewer` so speech-bubble
+ * ROI / tight-crop extraction can simultaneously lease adjacent tiles across a strip boundary
+ * and stitch them without cutting tall speech bubbles in half.
+ */
+internal data class ViewerStripTileSlice(
+    /** Effective-page Y range represented by the tile's visible band `[effectiveTop, effectiveBottom)`. */
+    val effectiveTop: Float,
+    val effectiveBottom: Float,
+    /** Full effective-page Y span covered by [retained]'s bitmap pixels (including top/bottom halo). */
+    val bitmapEffectiveTop: Float,
+    val bitmapEffectiveBottom: Float,
+    val retained: RetainedBitmap,
+    /** `true` when API 26-32 color LUT was already baked into this tile (must NOT feed uncolored guide/UNet). */
+    val isColored: Boolean = false,
+)
+
 internal data class ViewerBubblePageHit(
     val page: ReaderPage,
     val half: PageHalf,
@@ -68,6 +85,7 @@ internal data class ViewerBubblePageHit(
     val isManuallyZoomed: Boolean,
     val spatialBase: RetainedBitmap?,
     val orientedToViewport: (ViewerBubbleRect) -> RectF?,
+    val stripTiles: List<ViewerStripTileSlice> = emptyList(),
 )
 
 internal data class ViewerBubbleVisiblePage(

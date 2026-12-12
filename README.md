@@ -254,6 +254,7 @@ systemctl --user start fake-komga-115
 - **PDF 阅读**由 [go-pdfium](https://github.com/klippa-app/go-pdfium)、[wazero](https://github.com/tetratelabs/wazero) 和 [PDFium](https://pdfium.googlesource.com/pdfium/) 提供支持。发行版包含[许可与声明](docs/licenses/pdf/)。
 - **[霞鹜文楷 (LXGW WenKai)](https://github.com/lxgw/LxgwWenKai)**（SIL OFL 1.1）：大版本代号展示所用中文字形子集取材自霞鹜文楷开源字体。
 - **[OpenCC](https://github.com/BYVoid/OpenCC)**（Apache-2.0）：繁简与日文异体字搜索折叠字表（`internal/cjk/table_data.go`）基于 OpenCC 开放词典生成。
+- **原位异形气泡贴纸模型学术数据集致谢**：内置轻量级气泡分割模型 `BubbleMicroUNet v1`（`210.7 KiB` 独立训练权重，绝不二次分发任何数据集图像）训练期间参考并致谢东京大学 Aizawa-Yamasaki-Matsui Lab 的 **`Manga109-s`** 数据集以及 **`MS92 / MangaSegmentation`**（`"Copyrighted by Minshan Xie"`，Minshan Xie et al., CVPR 2025）。[完整引用与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)
 
 <p align="center">
   <img src="docs/images/mangaalpha-stamp.png" alt="MangaAlpha 的 Café Alpha 风格线稿小鱼印章" width="96">
@@ -268,3 +269,4 @@ systemctl --user start fake-komga-115
 - Android 原生阅读器中的 Mihon `v0.21.3` Compose 界面和分页、条漫渲染适配，以及 ImageDecoder 与 Subsampling Scale Image View，均遵循 Apache License 2.0。[第三方许可全文与组件来源](docs/licenses/android-reader/)
 - 内嵌的大版本代号字形子集（`internal/httpserver/static/ui/codename-subset.woff2`）源自 [LXGW WenKai](https://github.com/lxgw/LxgwWenKai)，遵循 [SIL Open Font License 1.1](internal/httpserver/static/ui/LICENSE-LXGW-WenKai-OFL.txt)。
 - CJK 繁简与日文异体字折叠字表（`internal/cjk/table_data.go`）源自 [OpenCC](https://github.com/BYVoid/OpenCC) 开源词典，遵循 Apache License 2.0。
+- 气泡分割权重 `BubbleMicroUNet v1`（`web/reader/public/models/bubble_micro_unet_v1.mabm`）仅发布独立训练的参数权重，不二次分发任何学术数据集原图，详见[学术数据集致谢与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)。

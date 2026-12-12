@@ -1199,7 +1199,7 @@ class KomgaBridgeImpl {
             this.clearWarmPage(true);
             if (this.pendingExit?.timer) clearTimeout(this.pendingExit.timer);
             if (!this.returnHintWritten) this.writeReaderReturnHint(undefined, this.hasUnconfirmedProgress());
-            this.flushAllProgress(true);
+            this.flushAllProgress(true, true);
         });
         window.addEventListener('beforeunload', () => {
             if (this.pendingExit) {
@@ -1214,7 +1214,7 @@ class KomgaBridgeImpl {
                     }
                 }, 150);
             }
-            this.flushAllProgress(true);
+            this.flushAllProgress(true, false);
         });
         window.addEventListener('pageshow', (e) => {
             this.isUnloading = false;
@@ -2350,7 +2350,41 @@ class KomgaBridgeImpl {
         settle();
     }
 
-    public flushAllProgress(unloading = false): void {
+    private buildProgressBeaconUrl(bookId: string): string {
+        const uid = this.currentUserId || '';
+        const pathname = typeof window !== 'undefined' && window.location ? window.location.pathname || '' : '';
+        const readerIdx = pathname.indexOf('/reader/');
+        const prefix = readerIdx > 0 ? pathname.slice(0, readerIdx) : '';
+        return `${prefix}/api/v1/books/${encodeURIComponent(bookId)}/read-progress/beacon?u=${encodeURIComponent(uid)}`;
+    }
+
+    private trySendProgressBeacon(bookId: string, entry: ProgressEntry): boolean {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) return false;
+        if (!entry.payload) return false;
+        if (typeof navigator === 'undefined' || typeof navigator.sendBeacon !== 'function') return false;
+        if (typeof Blob === 'undefined') return false;
+        const writerId = (entry.writerId || this.getProgressWriterId()).toLowerCase();
+        if (!/^[a-f0-9]{32}$/.test(writerId)) return false;
+        const beaconUrl = this.buildProgressBeaconUrl(bookId);
+        const body = JSON.stringify({
+            page: entry.payload.page,
+            completed: entry.payload.completed,
+            writerId,
+            sequence: entry.sequence,
+        });
+        try {
+            const queued = navigator.sendBeacon(beaconUrl, new Blob([body], { type: 'application/json' }));
+            if (queued && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+                this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
+                this.clearLegacySessionPendingProgress(bookId);
+            }
+            return queued;
+        } catch {
+            return false;
+        }
+    }
+
+    public flushAllProgress(unloading = false, preferBeacon = false): void {
         if (this.incognito || this.identityMismatch || !this.currentUserId) {
             this.cancelAllPendingProgress();
             return;
@@ -2360,6 +2394,24 @@ class KomgaBridgeImpl {
             const latest = write.pending ?? write.inFlight?.entry;
             if (latest) {
                 this.saveLocalPendingProgress(bookId, latest);
+            }
+            if (unloading && preferBeacon && latest && latest.payload !== null) {
+                if (this.trySendProgressBeacon(bookId, latest)) {
+                    if (write.pending) {
+                        write.pending = undefined;
+                        write.ready = false;
+                    }
+                    if (write.inFlight) {
+                        const superseded = write.inFlight;
+                        write.inFlight = undefined;
+                        if (superseded.entry.sequence < latest.sequence) {
+                            superseded.controller.abort();
+                        }
+                    }
+                    this.progressWrites.delete(bookId);
+                    this.notifyProgressDrained(write);
+                    continue;
+                }
             }
             if (unloading) {
                 if (write.pending && write.inFlight) {

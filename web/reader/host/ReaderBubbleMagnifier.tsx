@@ -32,12 +32,17 @@ import {
     detectLocalForImage,
     getBubbleDetectorSourceToken,
     getBubbleReadingDirection,
+    preloadBubbleModelAsset,
+    renderNaturalStickerForImage,
 } from '@/host/BubbleDetectionService.ts';
 import {
     choosePopupPlacement,
+    chooseStickerPlacement,
     clientToNatural,
     computeCropRect,
+    computeImageContentRect,
     computePopupScale,
+    cycleStickerZoom,
     findBubbleAt,
     moveBubbleSelection,
     naturalRectToClient,
@@ -51,6 +56,8 @@ import {
 import {
     sanitizeBubbleSettings,
     type BubbleCandidate,
+    type BubbleMagnifierZoom,
+    type BubbleRect,
 } from '@/host/BubbleDetectorTypes.ts';
 import { measureSafeAreaInsets } from '@/host/ReaderImageFilterService.ts';
 
@@ -61,18 +68,278 @@ export interface OpenPopup {
     token: string;
     point: { x: number; y: number };
     localOnly: boolean;
+    openedByHover?: boolean;
 }
 
-interface ScreenRect {
+export interface LocalPopupCommitCheck {
+    reqId: number;
+    currentReqSeq: number;
+    enabled: boolean;
+    overlayVisible: boolean;
+    blockingModal: boolean;
+    imgConnected: boolean;
+    startToken: string;
+    currentToken: string;
+}
+
+/**
+ * Pure guard (`Rev-P2-5`) preventing late `openLocalAt` async completions from
+ * resurfacing ghost popups after close, page flip, filter/layout change,
+ * overlay toggle, or a newer click.
+ */
+export function shouldCommitLocalPopup(check: LocalPopupCommitCheck): boolean {
+    return (
+        check.reqId === check.currentReqSeq &&
+        check.enabled &&
+        !check.overlayVisible &&
+        !check.blockingModal &&
+        check.imgConnected &&
+        check.currentToken === check.startToken
+    );
+}
+
+export interface ScreenRect {
     x: number;
     y: number;
     w: number;
     h: number;
 }
 
+export interface HoverToZoomDeps {
+    getSettings: () => { enabled: boolean; hoverToZoom: boolean };
+    isOverlayVisible: () => boolean;
+    hasBlockingModal: () => boolean;
+    getVisualViewportScale?: () => number;
+    getViewportSize?: () => { width: number; height: number };
+    getPopup: () => OpenPopup | null;
+    setPopup: (next: OpenPopup) => void;
+    close: () => void;
+    refineWithFullPage: (next: OpenPopup) => void;
+    getActiveSourceRect: (popup: OpenPopup) => ScreenRect | null;
+    getCardRect: () => ScreenRect | null;
+    findPageImageAt: (clientX: number, clientY: number) => HTMLImageElement | null;
+    clientToNatural: (img: HTMLImageElement, clientX: number, clientY: number) => { x: number; y: number } | null;
+    detectClickCandidateSync: (
+        img: HTMLImageElement,
+        clientX: number,
+        clientY: number,
+    ) => { bubbles: BubbleCandidate[]; index: number } | null;
+    getSourceToken: (img: HTMLImageElement) => string;
+    preloadDetection: (img: HTMLImageElement) => void;
+    scheduleTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+    cancelTimeout?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+/**
+ * Pure controller for desktop fine-pointer `hoverToZoom`:
+ * 1. Ignores `pointerleave` caused by mounting the body-level bubble Portal backdrop/popup
+ *    (both direct `relatedTarget` hits and `relatedTarget === null` reflow hit-test drops
+ *    when the latest pointer still lies inside the active source/sticker bounds).
+ * 2. Cancels stale `closeTimer` both when returning inside the active bubble/sticker and
+ *    before switching to a newly hovered sibling bubble.
+ * 3. Guards both `handleHoverMove` and `openTimer` against `visualViewport.scale > 1.01`
+ *    so trackpad pinch-zoom never fights the rAF zoom-close listener.
+ */
+export function createHoverToZoomController(deps: HoverToZoomDeps) {
+    const schedule = deps.scheduleTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    const cancel = deps.cancelTimeout ?? ((id) => clearTimeout(id));
+
+    let openTimer: ReturnType<typeof setTimeout> | undefined;
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastPointer: { x: number; y: number } | null = null;
+
+    const clearOpenTimer = () => {
+        if (openTimer !== undefined) {
+            cancel(openTimer);
+            openTimer = undefined;
+        }
+    };
+
+    const clearCloseTimer = () => {
+        if (closeTimer !== undefined) {
+            cancel(closeTimer);
+            closeTimer = undefined;
+        }
+    };
+
+    const clearTimers = () => {
+        clearOpenTimer();
+        clearCloseTimer();
+    };
+
+    const isPointInsideRect = (x: number, y: number, rect: ScreenRect, pad: number): boolean =>
+        x >= rect.x - pad &&
+        x <= rect.x + rect.w + pad &&
+        y >= rect.y - pad &&
+        y <= rect.y + rect.h + pad;
+
+    const isBubblePortalTarget = (target: EventTarget | null): boolean => {
+        if (typeof Element !== 'undefined') {
+            return (
+                target instanceof Element &&
+                Boolean(
+                    target.closest('[data-reader-bubble-backdrop="true"], [data-reader-bubble-popup="true"]'),
+                )
+            );
+        }
+        const maybeClosest = (target as unknown as { closest?: (selector: string) => unknown } | null)?.closest;
+        return (
+            typeof maybeClosest === 'function' &&
+            Boolean(
+                maybeClosest.call(
+                    target,
+                    '[data-reader-bubble-backdrop="true"], [data-reader-bubble-popup="true"]',
+                ),
+            )
+        );
+    };
+
+    const isVisualViewportZoomed = (): boolean => {
+        if (deps.getVisualViewportScale) {
+            return deps.getVisualViewportScale() > 1.01;
+        }
+        return typeof window !== 'undefined' && Boolean(window.visualViewport && window.visualViewport.scale > 1.01);
+    };
+
+    const isPointInsideHoverPopup = (x: number, y: number, currentPopup: OpenPopup): boolean => {
+        const activeSource = deps.getActiveSourceRect(currentPopup);
+        const cardBox = deps.getCardRect();
+        const insideSource = activeSource !== null && isPointInsideRect(x, y, activeSource, 16);
+        const insideCard =
+            cardBox !== null &&
+            cardBox.w > 0 &&
+            cardBox.h > 0 &&
+            isPointInsideRect(x, y, cardBox, 16);
+        return insideSource || insideCard;
+    };
+
+    const handleHoverMove = (event: Pick<PointerEvent, 'pointerType' | 'clientX' | 'clientY'>) => {
+        if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+        lastPointer = { x: event.clientX, y: event.clientY };
+        if (isVisualViewportZoomed()) {
+            clearOpenTimer();
+            return;
+        }
+        if (deps.isOverlayVisible() || deps.hasBlockingModal()) return;
+        const currentPopup = deps.getPopup();
+        if (currentPopup && !currentPopup.openedByHover) return;
+
+        if (currentPopup && currentPopup.openedByHover) {
+            if (isPointInsideHoverPopup(event.clientX, event.clientY, currentPopup)) {
+                clearOpenTimer();
+                clearCloseTimer();
+                return;
+            }
+            if (closeTimer === undefined) {
+                closeTimer = schedule(() => {
+                    closeTimer = undefined;
+                    if (deps.getPopup()?.openedByHover) deps.close();
+                }, 120);
+            }
+        }
+
+        const img = deps.findPageImageAt(event.clientX, event.clientY);
+        if (!img) {
+            clearOpenTimer();
+            return;
+        }
+        clearOpenTimer();
+        const { clientX, clientY } = event;
+        openTimer = schedule(() => {
+            openTimer = undefined;
+            const currentSettings = deps.getSettings();
+            if (!currentSettings.enabled || !currentSettings.hoverToZoom) return;
+            if (isVisualViewportZoomed()) return;
+            if (deps.isOverlayVisible() || deps.hasBlockingModal()) return;
+            const latestPopup = deps.getPopup();
+            if (latestPopup && !latestPopup.openedByHover) return;
+            const point = deps.clientToNatural(img, clientX, clientY);
+            if (!point) return;
+            const candidate = deps.detectClickCandidateSync(img, clientX, clientY);
+            if (!candidate) {
+                deps.preloadDetection(img);
+                return;
+            }
+            const next: OpenPopup = {
+                img,
+                bubbles: candidate.bubbles,
+                index: candidate.index,
+                token: deps.getSourceToken(img),
+                point,
+                localOnly: false,
+                openedByHover: true,
+            };
+            clearCloseTimer();
+            deps.setPopup(next);
+            deps.refineWithFullPage(next);
+        }, 80);
+    };
+
+    const handleHoverLeave = (event: Pick<PointerEvent, 'relatedTarget' | 'clientX' | 'clientY'>) => {
+        if (isBubblePortalTarget(event.relatedTarget)) {
+            return;
+        }
+        const currentPopup = deps.getPopup();
+        if (event.relatedTarget === null && currentPopup?.openedByHover) {
+            const viewport = deps.getViewportSize
+                ? deps.getViewportSize()
+                : {
+                      width: typeof window !== 'undefined' ? window.innerWidth : Number.POSITIVE_INFINITY,
+                      height: typeof window !== 'undefined' ? window.innerHeight : Number.POSITIVE_INFINITY,
+                  };
+            const eventOutsideViewport =
+                Number.isFinite(event.clientX) &&
+                Number.isFinite(event.clientY) &&
+                (event.clientX < 0 ||
+                    event.clientY < 0 ||
+                    event.clientX > viewport.width ||
+                    event.clientY > viewport.height);
+            if (!eventOutsideViewport) {
+                const probe =
+                    lastPointer ??
+                    (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+                        ? { x: event.clientX, y: event.clientY }
+                        : null);
+                if (probe && isPointInsideHoverPopup(probe.x, probe.y, currentPopup)) {
+                    return;
+                }
+            }
+        }
+        clearOpenTimer();
+        if (currentPopup?.openedByHover) {
+            clearCloseTimer();
+            closeTimer = schedule(() => {
+                closeTimer = undefined;
+                if (deps.getPopup()?.openedByHover) deps.close();
+            }, 120);
+        }
+    };
+
+    return {
+        handleHoverMove,
+        handleHoverLeave,
+        clearTimers,
+    };
+}
+
 interface OutlineEntry extends ScreenRect {
     key: string;
     kind: BubbleCandidate['kind'];
+}
+
+interface StickerMetrics {
+    key: string;
+    width: number;
+    height: number;
+    tightWidth: number;
+    tightHeight: number;
+    padLeft: number;
+    padTop: number;
+    padRight: number;
+    padBottom: number;
+    tightNaturalRect: BubbleRect;
+    usedNeuralModel: boolean;
+    dpr: number;
 }
 
 function findPageImageAt(clientX: number, clientY: number): HTMLImageElement | null {
@@ -185,6 +452,11 @@ export function resolveRefinedPopupState(
     return { ...current, bubbles: fullBubbles, index: index >= 0 ? index : current.index, localOnly: false };
 }
 
+function queryPrefersReducedMotion(): boolean {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export const ReaderBubbleMagnifier = ({
     scrollElementRef,
 }: {
@@ -204,9 +476,8 @@ export const ReaderBubbleMagnifier = ({
     const currentChapter = useReaderChaptersStore('currentChapter');
     const isOverlayVisible = useReaderOverlayStore('isVisible');
     const settings = sanitizeBubbleSettings(bubbleMagnifier.value);
-    // Keep the popup clear of the viewport edge, the desktop nav bar and any
-    // device safe-area insets. measureSafeAreaInsets aggregates left+right and
-    // top+bottom, so each enabled side receives the aggregate.
+    const isNaturalSticker = settings.displayStyle === 'natural_sticker';
+
     const insets = useMemo(() => {
         const safe = measureSafeAreaInsets(safeAreaInset);
         return {
@@ -217,10 +488,15 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [safeAreaInset]);
     const reservedLeft = Math.max(0, readerNavBarWidth || 0);
+
     const [popup, setPopup] = useState<OpenPopup | null>(null);
     const [outlines, setOutlines] = useState<OutlineEntry[]>([]);
     const [hovered, setHovered] = useState<OutlineEntry | null>(null);
     const [layoutTick, setLayoutTick] = useState(0);
+    const [stickerMetrics, setStickerMetrics] = useState<StickerMetrics | null>(null);
+    const [stickerZoomOverride, setStickerZoomOverride] = useState<BubbleMagnifierZoom | null>(null);
+    const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(queryPrefersReducedMotion);
+
     const popupRef = useRef<OpenPopup | null>(null);
     const settingsRef = useRef(settings);
     const directionRef = useRef(readingDirection.value);
@@ -228,6 +504,10 @@ export const ReaderBubbleMagnifier = ({
     const cardRef = useRef<HTMLDivElement | null>(null);
     const openRef = useRef(false);
     const overlayVisibleRef = useRef(isOverlayVisible);
+    // Rev-P2-5: Monotonic request counter invalidating in-flight async `openLocalAt` completions.
+    const localReqSeqRef = useRef(0);
+    const stickerReqSeqRef = useRef(0);
+    const singleClickCloseTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
     popupRef.current = popup;
     settingsRef.current = settings;
@@ -235,20 +515,37 @@ export const ReaderBubbleMagnifier = ({
     openRef.current = !!popup;
     overlayVisibleRef.current = isOverlayVisible;
 
+    const clearSingleClickCloseTimer = useCallback(() => {
+        if (singleClickCloseTimerRef.current !== undefined) {
+            clearTimeout(singleClickCloseTimerRef.current);
+            singleClickCloseTimerRef.current = undefined;
+        }
+    }, []);
+
     const close = useCallback(() => {
+        localReqSeqRef.current += 1;
+        stickerReqSeqRef.current += 1;
+        clearSingleClickCloseTimer();
         setPopup(null);
         setHovered(null);
-    }, []);
+        setStickerMetrics(null);
+        setStickerZoomOverride(null);
+    }, [clearSingleClickCloseTimer]);
 
     const bumpLayout = useCallback(() => setLayoutTick((tick) => tick + 1), []);
 
-    const setBubbleIndex = useCallback((index: number) => {
-        setPopup((current) => {
-            if (!current || index < 0 || index >= current.bubbles.length) return current;
-            if (index === current.index) return current;
-            return { ...current, index };
-        });
-    }, []);
+    const setBubbleIndex = useCallback(
+        (index: number) => {
+            clearSingleClickCloseTimer();
+            setStickerZoomOverride(null);
+            setPopup((current) => {
+                if (!current || index < 0 || index >= current.bubbles.length) return current;
+                if (index === current.index) return current;
+                return { ...current, index, openedByHover: false };
+            });
+        },
+        [clearSingleClickCloseTimer],
+    );
 
     const refineWithFullPage = useCallback((initial: OpenPopup) => {
         detectForImage(initial.img, {
@@ -280,6 +577,9 @@ export const ReaderBubbleMagnifier = ({
                 getBubbleReadingDirection(directionRef.current),
             );
             if (!candidate) return false;
+            localReqSeqRef.current += 1;
+            clearSingleClickCloseTimer();
+            setStickerZoomOverride(null);
             const next: OpenPopup = {
                 img,
                 bubbles: candidate.bubbles,
@@ -287,12 +587,13 @@ export const ReaderBubbleMagnifier = ({
                 token: getBubbleDetectorSourceToken(img),
                 point,
                 localOnly: false,
+                openedByHover: false,
             };
             setPopup(next);
             refineWithFullPage(next);
             return true;
         },
-        [refineWithFullPage],
+        [clearSingleClickCloseTimer, refineWithFullPage],
     );
 
     const openLocalAt = useCallback(async (clientX: number, clientY: number) => {
@@ -305,20 +606,39 @@ export const ReaderBubbleMagnifier = ({
         if (!img) return;
         const point = clientToNatural(img, clientX, clientY);
         if (!point) return;
+        const reqId = ++localReqSeqRef.current;
+        const startToken = getBubbleDetectorSourceToken(img);
         const bubble = await detectLocalForImage(img, clientX, clientY, {
             priority: 'high',
             readingDirection: getBubbleReadingDirection(directionRef.current),
         });
-        if (!bubble) return;
+        if (
+            !bubble ||
+            !shouldCommitLocalPopup({
+                reqId,
+                currentReqSeq: localReqSeqRef.current,
+                enabled: settingsRef.current.enabled,
+                overlayVisible: overlayVisibleRef.current,
+                blockingModal: hasBlockingModal(),
+                imgConnected: img.isConnected,
+                startToken,
+                currentToken: getBubbleDetectorSourceToken(img),
+            })
+        ) {
+            return;
+        }
+        clearSingleClickCloseTimer();
+        setStickerZoomOverride(null);
         setPopup({
             img,
             bubbles: [bubble],
             index: 0,
-            token: getBubbleDetectorSourceToken(img),
+            token: startToken,
             point,
             localOnly: true,
+            openedByHover: false,
         });
-    }, []);
+    }, [clearSingleClickCloseTimer]);
 
     const toggleAtViewportCenter = useCallback(() => {
         if (openRef.current) {
@@ -333,20 +653,50 @@ export const ReaderBubbleMagnifier = ({
 
     useDisableAllHotkeysWhileMounted(!!popup);
 
+    // Track prefers-reduced-motion dynamically so media emulation / OS changes apply immediately.
+    useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        const update = () => setPrefersReducedMotion(mq.matches);
+        update();
+        if (typeof mq.addEventListener === 'function') {
+            mq.addEventListener('change', update);
+            return () => mq.removeEventListener('change', update);
+        }
+        mq.addListener(update);
+        return () => mq.removeListener(update);
+    }, []);
+
     useEffect(() => {
         if (!settings.enabled) {
             close();
             setOutlines([]);
             setHovered(null);
             cancelBubbleDetection();
+            return;
         }
-    }, [close, settings.enabled]);
+        if (settings.displayStyle === 'natural_sticker') {
+            preloadBubbleModelAsset();
+        }
+    }, [close, settings.displayStyle, settings.enabled]);
 
-    useEffect(() => () => cancelBubbleDetection(), []);
-
-    // Any navigation, layout or filter change invalidates the crop, so close
-    // instead of showing a stale bubble from the previous page.
     useEffect(() => {
+        setStickerZoomOverride(null);
+    }, [settings.zoom, settings.displayStyle]);
+
+    useEffect(
+        () => () => {
+            localReqSeqRef.current += 1;
+            stickerReqSeqRef.current += 1;
+            clearSingleClickCloseTimer();
+            cancelBubbleDetection();
+        },
+        [clearSingleClickCloseTimer],
+    );
+
+    // Any navigation, layout or filter change invalidates pending local requests AND open popups.
+    useEffect(() => {
+        localReqSeqRef.current += 1;
         if (!openRef.current) return;
         close();
     }, [
@@ -627,16 +977,73 @@ export const ReaderBubbleMagnifier = ({
         layoutTick,
     ]);
 
-    // Desktop hover hint uses only already-detected bubbles.
+    // Desktop fine-pointer hover hint (when hoverToZoom is off) OR 80ms hover-to-zoom auto sticker.
     useEffect(() => {
         const element = scrollElementRef.current;
-        if (!element || !settings.enabled || settings.showOutlines) {
+        if (!element || !settings.enabled) {
             setHovered(null);
             return () => {};
         }
-        if (typeof window === 'undefined' || !window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+        if (
+            typeof window === 'undefined' ||
+            typeof window.matchMedia !== 'function' ||
+            !window.matchMedia('(hover: hover) and (pointer: fine)').matches
+        ) {
             return () => {};
         }
+
+        if (settings.hoverToZoom) {
+            setHovered(null);
+            const controller = createHoverToZoomController({
+                getSettings: () => settingsRef.current,
+                isOverlayVisible: () => overlayVisibleRef.current,
+                hasBlockingModal,
+                getPopup: () => popupRef.current,
+                setPopup: (next) => {
+                    localReqSeqRef.current += 1;
+                    clearSingleClickCloseTimer();
+                    setStickerZoomOverride(null);
+                    popupRef.current = next;
+                    setPopup(next);
+                },
+                close,
+                refineWithFullPage,
+                getActiveSourceRect: (currentPopup) => {
+                    const activeBubble = currentPopup.bubbles[currentPopup.index];
+                    return activeBubble ? naturalRectToClient(currentPopup.img, activeBubble.rect) : null;
+                },
+                getCardRect: () => {
+                    const box = cardRef.current?.getBoundingClientRect();
+                    return box ? { x: box.left, y: box.top, w: box.width, h: box.height } : null;
+                },
+                findPageImageAt,
+                clientToNatural,
+                detectClickCandidateSync: (img, clientX, clientY) =>
+                    detectClickCandidateSync(
+                        img,
+                        clientX,
+                        clientY,
+                        getBubbleReadingDirection(directionRef.current),
+                    ),
+                getSourceToken: getBubbleDetectorSourceToken,
+                preloadDetection: (img) => {
+                    void detectForImage(img, { priority: 'low' });
+                },
+            });
+            window.addEventListener('pointermove', controller.handleHoverMove, { passive: true });
+            element.addEventListener('pointerleave', controller.handleHoverLeave, { passive: true });
+            return () => {
+                controller.clearTimers();
+                window.removeEventListener('pointermove', controller.handleHoverMove, false);
+                element.removeEventListener('pointerleave', controller.handleHoverLeave, false);
+            };
+        }
+
+        if (settings.showOutlines) {
+            setHovered(null);
+            return () => {};
+        }
+
         let timer: ReturnType<typeof setTimeout> | undefined;
         const handleMove = (event: PointerEvent) => {
             if (openRef.current) return;
@@ -680,7 +1087,15 @@ export const ReaderBubbleMagnifier = ({
             element.removeEventListener('pointermove', handleMove, false);
             element.removeEventListener('pointerleave', handleLeave, false);
         };
-    }, [scrollElementRef, settings.enabled, settings.showOutlines]);
+    }, [
+        clearSingleClickCloseTimer,
+        close,
+        refineWithFullPage,
+        scrollElementRef,
+        settings.enabled,
+        settings.hoverToZoom,
+        settings.showOutlines,
+    ]);
 
     // Keyboard handling (Escape, arrows) while the popup is open.
     useEffect(() => {
@@ -693,8 +1108,6 @@ export const ReaderBubbleMagnifier = ({
                 close();
                 return;
             }
-            // All hotkey scopes are disabled while the popup is mounted, so the
-            // magnifier binding must close it from here.
             if (matchesHotkey(event, magnifyBindings)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -724,11 +1137,16 @@ export const ReaderBubbleMagnifier = ({
     }, [popup]);
 
     const bubble = popup?.bubbles[popup.index];
+    const activeStickerKey = popup && bubble ? `${popup.token}:${popup.index}` : '';
+    const activeStickerMetrics =
+        stickerMetrics && stickerMetrics.key === activeStickerKey ? stickerMetrics : null;
+
     const sourceRect = useMemo<ScreenRect | null>(
-        () => (popup && bubble ? naturalRectToClient(popup.img, bubble.rect) : null),
-        // Scrolling changes the client rect while the natural bubble is
-        // unchanged; layoutTick deliberately forces a fresh measurement.
-        [popup, bubble, layoutTick],
+        () =>
+            popup && bubble
+                ? naturalRectToClient(popup.img, activeStickerMetrics?.tightNaturalRect ?? bubble.rect)
+                : null,
+        [activeStickerMetrics?.tightNaturalRect, popup, bubble, layoutTick],
     );
     const crop = useMemo(
         () =>
@@ -750,32 +1168,81 @@ export const ReaderBubbleMagnifier = ({
             offsetLeft: visual?.offsetLeft ?? 0,
             offsetTop: visual?.offsetTop ?? 0,
         };
-        // Scrolling and pinch zoom both change the visual viewport; layoutTick
-        // is bumped by the same listeners that keep the popup aligned.
     }, [layoutTick]);
+
+    const effectiveZoom = stickerZoomOverride ?? settings.zoom;
+    const contentScale = useMemo(
+        () => (popup ? computeImageContentRect(popup.img)?.scale ?? 1 : 1),
+        [popup, layoutTick],
+    );
+
     const scaleResult = useMemo(() => {
-        if (!crop) return null;
+        if (!crop || !bubble) return null;
+        const targetW = isNaturalSticker ? bubble.rect.w : crop.w;
+        const targetH = isNaturalSticker ? bubble.rect.h : crop.h;
+        const shadowPadEstimate = isNaturalSticker ? (prefersReducedMotion ? 4 : 24) : 12;
         return computePopupScale({
-            cropWidth: crop.w,
-            cropHeight: crop.h,
-            contentScale: sourceRect ? sourceRect.w / Math.max(1, bubble?.rect.w ?? 0) : 1,
+            cropWidth: targetW,
+            cropHeight: targetH,
+            contentScale,
             viewportWidth: viewport.width,
             viewportHeight: viewport.height,
             insets,
             margin: 8,
             reservedLeft,
-            zoom: settings.zoom,
-            padding: 12,
+            zoom: effectiveZoom,
+            padding: shadowPadEstimate,
             minCardWidth: 176,
             footerHeight: 40,
-            devicePixelRatio: window.devicePixelRatio || 1,
+            devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
         });
-    }, [bubble?.rect.w, crop, insets, reservedLeft, settings.zoom, sourceRect, viewport]);
-    const placement = useMemo(() => {
-        if (!sourceRect || !scaleResult) return null;
-        // `position: fixed` is relative to the layout viewport, while inset and
-        // visualViewport sizes describe the visible area. Place in visual
-        // coordinates, then translate back by the visual offset.
+    }, [
+        bubble,
+        contentScale,
+        crop,
+        effectiveZoom,
+        insets,
+        isNaturalSticker,
+        prefersReducedMotion,
+        reservedLeft,
+        viewport,
+    ]);
+
+    const stickerCanvasCss = useMemo(() => {
+        if (!scaleResult) return null;
+        const availW = Math.max(1, viewport.width - insets.left - insets.right - reservedLeft - 16);
+        const availH = Math.max(1, viewport.height - insets.top - insets.bottom - 16 - 40);
+        if (!isNaturalSticker) {
+            return {
+                width: scaleResult.contentWidth,
+                height: scaleResult.contentHeight,
+                cardWidth: scaleResult.cardWidth,
+                cardHeight: scaleResult.cardHeight,
+            };
+        }
+        let cssW = scaleResult.contentWidth;
+        let cssH = scaleResult.contentHeight;
+        if (activeStickerMetrics) {
+            const rawW = activeStickerMetrics.width / Math.max(1, activeStickerMetrics.dpr);
+            const rawH = activeStickerMetrics.height / Math.max(1, activeStickerMetrics.dpr);
+            const fit = Math.min(1, availW / Math.max(1, rawW), availH / Math.max(1, rawH));
+            cssW = Math.max(1, rawW * fit);
+            cssH = Math.max(1, rawH * fit);
+        } else {
+            const fit = Math.min(1, availW / Math.max(1, cssW), availH / Math.max(1, cssH));
+            cssW = Math.max(1, cssW * fit);
+            cssH = Math.max(1, cssH * fit);
+        }
+        return {
+            width: cssW,
+            height: cssH,
+            cardWidth: Math.max(cssW, Math.min(availW, 176)),
+            cardHeight: cssH + 40,
+        };
+    }, [activeStickerMetrics, insets, isNaturalSticker, reservedLeft, scaleResult, viewport]);
+
+    const classicPlacement = useMemo(() => {
+        if (isNaturalSticker || !sourceRect || !scaleResult) return null;
         const result = choosePopupPlacement({
             source: {
                 x: sourceRect.x - viewport.offsetLeft,
@@ -797,46 +1264,168 @@ export const ReaderBubbleMagnifier = ({
             x: result.x + viewport.offsetLeft,
             y: result.y + viewport.offsetTop,
         };
-    }, [insets, reservedLeft, scaleResult, sourceRect, viewport]);
+    }, [insets, isNaturalSticker, reservedLeft, scaleResult, sourceRect, viewport]);
 
-    // Draw the crop from the already-displayed page pixels. No fetch, no
-    // ObjectURL, no archive access: the <img> is the single source of truth.
+    const stickerPlacement = useMemo(() => {
+        if (!isNaturalSticker || !sourceRect || !stickerCanvasCss) return null;
+        const result = chooseStickerPlacement({
+            source: {
+                x: sourceRect.x - viewport.offsetLeft,
+                y: sourceRect.y - viewport.offsetTop,
+                w: sourceRect.w,
+                h: sourceRect.h,
+            },
+            stickerWidth: stickerCanvasCss.cardWidth,
+            stickerHeight: stickerCanvasCss.cardHeight,
+            contentWidth: stickerCanvasCss.width,
+            viewportWidth: viewport.width,
+            viewportHeight: viewport.height,
+            insets,
+            margin: 8,
+            reservedLeft,
+        });
+        return {
+            ...result,
+            x: result.x + viewport.offsetLeft,
+            y: result.y + viewport.offsetTop,
+        };
+    }, [insets, isNaturalSticker, reservedLeft, sourceRect, stickerCanvasCss, viewport]);
+
+    const rgbaFilter = customFilter.value.rgba;
+
+    // Render pipeline:
+    // - NATURAL_STICKER: Worker runs U-Net / classic fallback -> R_tight -> Fast Guided Filter ->
+    //   optional RGBA tint -> 3-pass O(1) box-blur shadow -> Transferable RGBA -> single putImageData!
+    // - CLASSIC_CARD: synchronous canvas drawImage from displayed <img>.
     useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas || !popup || !bubble || !crop || !scaleResult) return;
-        canvas.width = scaleResult.canvasWidth;
-        canvas.height = scaleResult.canvasHeight;
-        const context = canvas.getContext('2d', { alpha: false });
-        if (!context) return;
-        const background = theme.palette.background.default;
-        try {
-            context.fillStyle = background;
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            context.imageSmoothingEnabled = true;
-            context.imageSmoothingQuality = 'high';
-            context.drawImage(
-                popup.img,
-                crop.x,
-                crop.y,
-                crop.w,
-                crop.h,
-                0,
-                0,
-                canvas.width,
-                canvas.height,
-            );
-        } catch {
-            context.fillStyle = background;
-            context.fillRect(0, 0, canvas.width, canvas.height);
+
+        if (!isNaturalSticker) {
+            canvas.width = scaleResult.canvasWidth;
+            canvas.height = scaleResult.canvasHeight;
+            canvas.dataset.readerBubbleStickerReady = 'true';
+            const context = canvas.getContext('2d', { alpha: false });
+            if (!context) return;
+            const background = theme.palette.background.default;
+            try {
+                context.fillStyle = background;
+                context.fillRect(0, 0, canvas.width, canvas.height);
+                context.imageSmoothingEnabled = true;
+                context.imageSmoothingQuality = 'high';
+                context.drawImage(
+                    popup.img,
+                    crop.x,
+                    crop.y,
+                    crop.w,
+                    crop.h,
+                    0,
+                    0,
+                    canvas.width,
+                    canvas.height,
+                );
+            } catch {
+                context.fillStyle = background;
+                context.fillRect(0, 0, canvas.width, canvas.height);
+            }
+            const computed = window.getComputedStyle(popup.img);
+            canvas.style.filter = computed.filter && computed.filter !== 'none' ? computed.filter : '';
+            canvas.style.imageRendering = computed.imageRendering || '';
+            return () => {
+                canvas.width = 0;
+                canvas.height = 0;
+            };
         }
+
+        // NATURAL_STICKER path: full calculation offloaded to BubbleDetectorWorker.
+        const reqSeq = ++stickerReqSeqRef.current;
+        const controller = new AbortController();
+        let cancelled = false;
+        canvas.dataset.readerBubbleStickerReady = 'false';
+
+        const dpr = scaleResult.devicePixelRatio;
+        const targetPixelScale = Math.max(0.5, scaleResult.scale * contentScale * dpr);
         const computed = window.getComputedStyle(popup.img);
-        canvas.style.filter = computed.filter && computed.filter !== 'none' ? computed.filter : '';
-        canvas.style.imageRendering = computed.imageRendering || '';
+        const imgFilter = computed.filter && computed.filter !== 'none' ? computed.filter : '';
+        const hasInvertFilter = imgFilter.includes('invert(');
+        const shadowEnabled = !prefersReducedMotion && !hasInvertFilter;
+        const stickerKey = `${popup.token}:${popup.index}`;
+
+        void renderNaturalStickerForImage(popup.img, {
+            bubbleRect: bubble.rect,
+            tapPoint: popup.point,
+            bubbleKind: bubble.kind,
+            targetPixelScale,
+            rgbaTint: rgbaFilter.enabled
+                ? {
+                      enabled: true,
+                      red: rgbaFilter.value.red,
+                      green: rgbaFilter.value.green,
+                      blue: rgbaFilter.value.blue,
+                      alpha: rgbaFilter.value.alpha,
+                      blendMode: rgbaFilter.value.blendMode,
+                  }
+                : null,
+            shadowEnabled,
+            devicePixelRatio: dpr,
+            signal: controller.signal,
+        }).then((result) => {
+            if (cancelled || reqSeq !== stickerReqSeqRef.current) return;
+            const activeCanvas = canvasRef.current;
+            if (!activeCanvas || !result) return;
+            const context = activeCanvas.getContext('2d', { alpha: true });
+            if (!context) return;
+            activeCanvas.width = result.width;
+            activeCanvas.height = result.height;
+            // Single zero-loop paint from Worker-transferred RGBA buffer.
+            const imageData = new ImageData(
+                new Uint8ClampedArray(result.rgbaBuffer),
+                result.width,
+                result.height,
+            );
+            context.putImageData(imageData, 0, 0);
+            activeCanvas.style.filter = imgFilter;
+            activeCanvas.style.imageRendering = computed.imageRendering || '';
+            activeCanvas.dataset.readerBubbleStickerReady = 'true';
+            activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
+            setStickerMetrics({
+                key: stickerKey,
+                width: result.width,
+                height: result.height,
+                tightWidth: result.tightWidth,
+                tightHeight: result.tightHeight,
+                padLeft: result.padLeft,
+                padTop: result.padTop,
+                padRight: result.padRight,
+                padBottom: result.padBottom,
+                tightNaturalRect: result.tightNaturalRect,
+                usedNeuralModel: result.usedNeuralModel,
+                dpr,
+            });
+        });
+
         return () => {
+            cancelled = true;
+            controller.abort();
             canvas.width = 0;
             canvas.height = 0;
         };
-    }, [bubble, crop, popup, scaleResult, theme.palette.background.default]);
+    }, [
+        bubble,
+        contentScale,
+        crop,
+        isNaturalSticker,
+        popup,
+        prefersReducedMotion,
+        rgbaFilter.enabled,
+        rgbaFilter.value.alpha,
+        rgbaFilter.value.blendMode,
+        rgbaFilter.value.blue,
+        rgbaFilter.value.green,
+        rgbaFilter.value.red,
+        scaleResult,
+        theme.palette.background.default,
+    ]);
 
     // Recompute client rects after scrolling (the natural bubble is stable).
     useEffect(() => {
@@ -851,57 +1440,94 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [bumpLayout, popup, scrollElementRef]);
 
+    const trySwitchToBubbleAt = useCallback(
+        (clientX: number, clientY: number): 'switched' | 'same' | 'none' => {
+            if (!popup) return 'none';
+            const point = clientToNatural(popup.img, clientX, clientY);
+            if (point) {
+                const hit = findBubbleAt(popup.bubbles, point.x, point.y, 24);
+                if (hit && hit !== bubble) {
+                    setBubbleIndex(popup.bubbles.indexOf(hit));
+                    return 'switched';
+                }
+                if (hit === bubble) {
+                    return 'same';
+                }
+            }
+            if (typeof document !== 'undefined') {
+                const images = Array.from(
+                    document.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'),
+                );
+                for (const img of images) {
+                    if (img === popup.img || !isVisibleImage(img)) continue;
+                    const siblingPoint = clientToNatural(img, clientX, clientY);
+                    if (!siblingPoint) continue;
+                    const candidate = detectClickCandidateSync(
+                        img,
+                        clientX,
+                        clientY,
+                        getBubbleReadingDirection(directionRef.current),
+                    );
+                    if (!candidate) continue;
+                    const hit = findBubbleAt(candidate.bubbles, siblingPoint.x, siblingPoint.y, 24);
+                    if (!hit) continue;
+                    const index = candidate.bubbles.indexOf(hit);
+                    localReqSeqRef.current += 1;
+                    clearSingleClickCloseTimer();
+                    setStickerZoomOverride(null);
+                    const next: OpenPopup = {
+                        img,
+                        bubbles: candidate.bubbles,
+                        index: index >= 0 ? index : candidate.index,
+                        token: getBubbleDetectorSourceToken(img),
+                        point: siblingPoint,
+                        localOnly: false,
+                        openedByHover: false,
+                    };
+                    setPopup(next);
+                    refineWithFullPage(next);
+                    return 'switched';
+                }
+            }
+            return 'none';
+        },
+        [bubble, clearSingleClickCloseTimer, popup, refineWithFullPage, setBubbleIndex],
+    );
+
     const handleBackdropClick = (event: React.MouseEvent<HTMLDivElement>) => {
         if (!popup) return;
-        const point = clientToNatural(popup.img, event.clientX, event.clientY);
-        if (point) {
-            const hit = findBubbleAt(popup.bubbles, point.x, point.y, 24);
-            if (hit && hit !== bubble) {
-                setBubbleIndex(popup.bubbles.indexOf(hit));
-                return;
-            }
-            if (hit === bubble) {
-                close();
-                return;
-            }
-        }
-        // Double-page / continuous mode: the click may land on a sibling page.
-        if (typeof document !== 'undefined') {
-            const images = Array.from(
-                document.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'),
-            );
-            for (const img of images) {
-                if (img === popup.img || !isVisibleImage(img)) continue;
-                const siblingPoint = clientToNatural(img, event.clientX, event.clientY);
-                if (!siblingPoint) continue;
-                const candidate = detectClickCandidateSync(
-                    img,
-                    event.clientX,
-                    event.clientY,
-                    getBubbleReadingDirection(directionRef.current),
-                );
-                if (!candidate) continue;
-                const hit = findBubbleAt(candidate.bubbles, siblingPoint.x, siblingPoint.y, 24);
-                if (!hit) continue;
-                const index = candidate.bubbles.indexOf(hit);
-                const next: OpenPopup = {
-                    img,
-                    bubbles: candidate.bubbles,
-                    index: index >= 0 ? index : candidate.index,
-                    token: getBubbleDetectorSourceToken(img),
-                    point: siblingPoint,
-                    localOnly: false,
-                };
-                setPopup(next);
-                refineWithFullPage(next);
-                return;
-            }
-        }
+        const outcome = trySwitchToBubbleAt(event.clientX, event.clientY);
+        if (outcome === 'switched') return;
         close();
     };
 
-    const rgbaFilter = customFilter.value.rgba;
-    const showPopup = popup && bubble && crop && scaleResult && placement && sourceRect;
+    const handleStickerCanvasClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
+        event.stopPropagation();
+        if (!popup) return;
+        // If clicking a sibling bubble overlapped by the sticker's transparent margin, switch in 1 step.
+        const outcome = trySwitchToBubbleAt(event.clientX, event.clientY);
+        if (outcome === 'switched') return;
+        if (event.detail >= 2) {
+            clearSingleClickCloseTimer();
+            return;
+        }
+        clearSingleClickCloseTimer();
+        singleClickCloseTimerRef.current = setTimeout(() => {
+            singleClickCloseTimerRef.current = undefined;
+            close();
+        }, 220);
+    };
+
+    const handleStickerCanvasDoubleClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
+        event.stopPropagation();
+        clearSingleClickCloseTimer();
+        setStickerZoomOverride((previous) => cycleStickerZoom(previous ?? settingsRef.current.zoom));
+    };
+
+    const activePlacement = isNaturalSticker ? stickerPlacement : classicPlacement;
+    const showPopup = Boolean(
+        popup && bubble && crop && scaleResult && stickerCanvasCss && activePlacement && sourceRect,
+    );
     const zIndex = theme.zIndex.modal + 1;
 
     const overlay = (
@@ -934,7 +1560,7 @@ export const ReaderBubbleMagnifier = ({
                     ))}
                 </Box>
             )}
-            {settings.enabled && !settings.showOutlines && hovered && !popup && (
+            {settings.enabled && !settings.showOutlines && !settings.hoverToZoom && hovered && !popup && (
                 <Box
                     data-reader-bubble-outline="hover"
                     sx={{
@@ -952,7 +1578,7 @@ export const ReaderBubbleMagnifier = ({
                     }}
                 />
             )}
-            {showPopup && (
+            {showPopup && popup && bubble && scaleResult && stickerCanvasCss && activePlacement && sourceRect && (
                 <Box
                     data-reader-bubble-backdrop="true"
                     onClick={handleBackdropClick}
@@ -960,7 +1586,7 @@ export const ReaderBubbleMagnifier = ({
                         position: 'fixed',
                         inset: 0,
                         zIndex,
-                        background: 'rgba(0, 0, 0, 0.32)',
+                        background: isNaturalSticker ? 'rgba(0, 0, 0, 0.16)' : 'rgba(0, 0, 0, 0.32)',
                         '@media (prefers-reduced-motion: no-preference)': {
                             animation: 'reader-bubble-fade 120ms ease-out',
                         },
@@ -978,122 +1604,287 @@ export const ReaderBubbleMagnifier = ({
                             top: sourceRect.y,
                             width: sourceRect.w,
                             height: sourceRect.h,
-                            border: '2px solid',
+                            border: isNaturalSticker ? '1px solid' : '2px solid',
                             borderColor: 'primary.main',
                             borderRadius: '12px',
+                            opacity: isNaturalSticker ? 0.28 : 1,
                             pointerEvents: 'none',
                             boxSizing: 'border-box',
                         }}
                     />
-                    <Box
-                        ref={cardRef}
-                        data-reader-bubble-popup="true"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-label="气泡放大"
-                        tabIndex={-1}
-                        onClick={(event) => event.stopPropagation()}
-                        sx={{
-                            position: 'fixed',
-                            left: placement.x,
-                            top: placement.y,
-                            width: scaleResult.cardWidth,
-                            height: scaleResult.cardHeight,
-                            boxSizing: 'border-box',
-                            p: '12px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 0,
-                            bgcolor: 'background.paper',
-                            color: 'text.primary',
-                            border: '1px solid',
-                            borderColor: 'divider',
-                            borderRadius: '16px',
-                            boxShadow: 8,
-                            isolation: 'isolate',
-                            overflow: 'hidden',
-                            outline: 'none',
-                            '@media (prefers-reduced-motion: reduce)': {
-                                boxShadow: 'none',
-                                transition: 'none',
-                            },
-                        }}
-                    >
+                    {isNaturalSticker && stickerPlacement ? (
                         <Box
+                            key={activeStickerKey}
+                            ref={cardRef}
+                            data-reader-bubble-popup="true"
+                            data-reader-bubble-style="natural_sticker"
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="气泡放大"
+                            tabIndex={-1}
+                            onClick={(event) => event.stopPropagation()}
+                            style={
+                                {
+                                    '--sticker-dx': `${stickerPlacement.originDx.toFixed(1)}px`,
+                                    '--sticker-dy': `${stickerPlacement.originDy.toFixed(1)}px`,
+                                    '--sticker-scale': `${stickerPlacement.initialScale.toFixed(3)}`,
+                                } as React.CSSProperties
+                            }
                             sx={{
-                                position: 'relative',
-                                flex: '0 0 auto',
-                                width: scaleResult.contentWidth,
-                                height: scaleResult.contentHeight,
-                                mx: 'auto',
-                                borderRadius: '10px',
-                                overflow: 'hidden',
-                                background: theme.palette.background.default,
+                                position: 'fixed',
+                                left: stickerPlacement.x,
+                                top: stickerPlacement.y,
+                                width: stickerCanvasCss.cardWidth,
+                                height: stickerCanvasCss.cardHeight,
+                                boxSizing: 'border-box',
+                                p: 0,
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'center',
+                                justifyContent: 'flex-start',
+                                gap: 0,
+                                background: 'transparent',
+                                border: 'none',
+                                boxShadow: 'none',
+                                outline: 'none',
+                                overflow: 'visible',
+                                '@media (prefers-reduced-motion: no-preference)': {
+                                    animation:
+                                        'reader-bubble-sticker-grow 180ms cubic-bezier(0.22, 1.18, 0.36, 1)',
+                                },
+                                '@media (prefers-reduced-motion: reduce)': {
+                                    animation: 'none',
+                                    transition: 'none',
+                                    boxShadow: 'none',
+                                },
+                                '@keyframes reader-bubble-sticker-grow': {
+                                    from: {
+                                        opacity: 0.72,
+                                        transform:
+                                            'translate(var(--sticker-dx), var(--sticker-dy)) scale(var(--sticker-scale))',
+                                    },
+                                    to: {
+                                        opacity: 1,
+                                        transform: 'translate(0px, 0px) scale(1)',
+                                    },
+                                },
                             }}
                         >
-                            <canvas
-                                ref={canvasRef}
-                                aria-label="放大的气泡"
-                                style={{
-                                    display: 'block',
-                                    width: '100%',
-                                    height: '100%',
-                                    objectFit: 'contain',
+                            <Box
+                                sx={{
+                                    position: 'relative',
+                                    flex: '0 0 auto',
+                                    width: stickerCanvasCss.width,
+                                    height: stickerCanvasCss.height,
+                                    background: 'transparent',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
                                 }}
-                            />
-                            {rgbaFilter.enabled && (
-                                <Box
-                                    sx={{
-                                        position: 'absolute',
-                                        inset: 0,
-                                        pointerEvents: 'none',
-                                        background: `rgba(${rgbaFilter.value.red} ${rgbaFilter.value.green} ${rgbaFilter.value.blue} / ${rgbaFilter.value.alpha}%)`,
-                                        mixBlendMode: rgbaFilter.value.blendMode,
+                            >
+                                <canvas
+                                    key="natural_sticker"
+                                    ref={canvasRef}
+                                    aria-label="放大的气泡"
+                                    data-reader-bubble-sticker-canvas="true"
+                                    onClick={handleStickerCanvasClick}
+                                    onDoubleClick={handleStickerCanvasDoubleClick}
+                                    style={{
+                                        display: 'block',
+                                        width: '100%',
+                                        height: '100%',
+                                        background: 'transparent',
+                                        cursor: 'pointer',
                                     }}
                                 />
-                            )}
-                        </Box>
-                        <Stack
-                            direction="row"
-                            sx={{
-                                flex: '0 0 auto',
-                                mt: '4px',
-                                height: 36,
-                                boxSizing: 'border-box',
-                                borderTop: '1px solid',
-                                borderColor: 'divider',
-                                pt: 0.5,
-                                justifyContent: 'space-between',
-                                alignItems: 'center',
-                                gap: 1,
-                            }}
-                        >
-                            <Stack direction="row" sx={{ alignItems: 'center', gap: 0.5 }}>
+                            </Box>
+                            <Stack
+                                direction="row"
+                                onClick={(event) => event.stopPropagation()}
+                                sx={{
+                                    flex: '0 0 auto',
+                                    mt: '4px',
+                                    height: 36,
+                                    minWidth: Math.min(176, stickerCanvasCss.cardWidth),
+                                    px: 1,
+                                    boxSizing: 'border-box',
+                                    borderRadius: '999px',
+                                    bgcolor: 'background.paper',
+                                    color: 'text.primary',
+                                    border: '1px solid',
+                                    borderColor: 'divider',
+                                    boxShadow: 'none',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    gap: 0.5,
+                                    opacity: 0.92,
+                                }}
+                            >
+                                <Stack direction="row" sx={{ alignItems: 'center', gap: 0.25 }}>
+                                    <IconButton
+                                        size="small"
+                                        aria-label="上一个气泡"
+                                        disabled={popup.localOnly}
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            setBubbleIndex(moveBubbleSelection(popup.index, -1, popup.bubbles.length));
+                                        }}
+                                    >
+                                        <ChevronLeftIcon fontSize="small" />
+                                    </IconButton>
+                                    <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
+                                        {popup.localOnly ? '局部' : `${popup.index + 1} / ${popup.bubbles.length}`}
+                                    </Typography>
+                                    <IconButton
+                                        size="small"
+                                        aria-label="下一个气泡"
+                                        disabled={popup.localOnly}
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            setBubbleIndex(moveBubbleSelection(popup.index, 1, popup.bubbles.length));
+                                        }}
+                                    >
+                                        <ChevronRightIcon fontSize="small" />
+                                    </IconButton>
+                                </Stack>
                                 <IconButton
                                     size="small"
-                                    aria-label="上一个气泡"
-                                    disabled={popup.localOnly}
-                                    onClick={() => setBubbleIndex(moveBubbleSelection(popup.index, -1, popup.bubbles.length))}
+                                    aria-label="关闭气泡放大"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        close();
+                                    }}
                                 >
-                                    <ChevronLeftIcon />
-                                </IconButton>
-                                <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
-                                    {popup.localOnly ? '局部' : `${popup.index + 1} / ${popup.bubbles.length}`}
-                                </Typography>
-                                <IconButton
-                                    size="small"
-                                    aria-label="下一个气泡"
-                                    disabled={popup.localOnly}
-                                    onClick={() => setBubbleIndex(moveBubbleSelection(popup.index, 1, popup.bubbles.length))}
-                                >
-                                    <ChevronRightIcon />
+                                    <CloseIcon fontSize="small" />
                                 </IconButton>
                             </Stack>
-                            <IconButton size="small" aria-label="关闭气泡放大" onClick={close}>
-                                <CloseIcon />
-                            </IconButton>
-                        </Stack>
-                    </Box>
+                        </Box>
+                    ) : (
+                        <Box
+                            ref={cardRef}
+                            data-reader-bubble-popup="true"
+                            data-reader-bubble-style="classic_card"
+                            role="dialog"
+                            aria-modal="true"
+                            aria-label="气泡放大"
+                            tabIndex={-1}
+                            onClick={(event) => event.stopPropagation()}
+                            sx={{
+                                position: 'fixed',
+                                left: activePlacement.x,
+                                top: activePlacement.y,
+                                width: scaleResult.cardWidth,
+                                height: scaleResult.cardHeight,
+                                boxSizing: 'border-box',
+                                p: '12px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 0,
+                                bgcolor: 'background.paper',
+                                color: 'text.primary',
+                                border: '1px solid',
+                                borderColor: 'divider',
+                                borderRadius: '16px',
+                                boxShadow: 8,
+                                isolation: 'isolate',
+                                overflow: 'hidden',
+                                outline: 'none',
+                                '@media (prefers-reduced-motion: reduce)': {
+                                    boxShadow: 'none',
+                                    transition: 'none',
+                                },
+                            }}
+                        >
+                            <Box
+                                sx={{
+                                    position: 'relative',
+                                    flex: '0 0 auto',
+                                    width: scaleResult.contentWidth,
+                                    height: scaleResult.contentHeight,
+                                    mx: 'auto',
+                                    borderRadius: '10px',
+                                    overflow: 'hidden',
+                                    background: theme.palette.background.default,
+                                }}
+                            >
+                                <canvas
+                                    key="classic_card"
+                                    ref={canvasRef}
+                                    aria-label="放大的气泡"
+                                    style={{
+                                        display: 'block',
+                                        width: '100%',
+                                        height: '100%',
+                                        objectFit: 'contain',
+                                    }}
+                                />
+                                {rgbaFilter.enabled && (
+                                    <Box
+                                        sx={{
+                                            position: 'absolute',
+                                            inset: 0,
+                                            pointerEvents: 'none',
+                                            background: `rgba(${rgbaFilter.value.red} ${rgbaFilter.value.green} ${rgbaFilter.value.blue} / ${rgbaFilter.value.alpha}%)`,
+                                            mixBlendMode: rgbaFilter.value.blendMode,
+                                        }}
+                                    />
+                                )}
+                            </Box>
+                            <Stack
+                                direction="row"
+                                sx={{
+                                    flex: '0 0 auto',
+                                    mt: '4px',
+                                    height: 36,
+                                    boxSizing: 'border-box',
+                                    borderTop: '1px solid',
+                                    borderColor: 'divider',
+                                    pt: 0.5,
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    gap: 1,
+                                }}
+                            >
+                                <Stack direction="row" sx={{ alignItems: 'center', gap: 0.5 }}>
+                                    <IconButton
+                                        size="small"
+                                        aria-label="上一个气泡"
+                                        disabled={popup.localOnly}
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            setBubbleIndex(moveBubbleSelection(popup.index, -1, popup.bubbles.length));
+                                        }}
+                                    >
+                                        <ChevronLeftIcon />
+                                    </IconButton>
+                                    <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
+                                        {popup.localOnly ? '局部' : `${popup.index + 1} / ${popup.bubbles.length}`}
+                                    </Typography>
+                                    <IconButton
+                                        size="small"
+                                        aria-label="下一个气泡"
+                                        disabled={popup.localOnly}
+                                        onClick={(event) => {
+                                            event.stopPropagation();
+                                            setBubbleIndex(moveBubbleSelection(popup.index, 1, popup.bubbles.length));
+                                        }}
+                                    >
+                                        <ChevronRightIcon />
+                                    </IconButton>
+                                </Stack>
+                                <IconButton
+                                    size="small"
+                                    aria-label="关闭气泡放大"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
+                                        close();
+                                    }}
+                                >
+                                    <CloseIcon />
+                                </IconButton>
+                            </Stack>
+                        </Box>
+                    )}
                 </Box>
             )}
         </>

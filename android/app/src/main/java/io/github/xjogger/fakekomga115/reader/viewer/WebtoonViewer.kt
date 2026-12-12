@@ -53,6 +53,7 @@ internal data class StripTile(
     val extraTop: Float = 0f,
     val extraBottom: Float = 0f,
     val retained: RetainedBitmap = RetainedBitmap(bitmap),
+    val isColored: Boolean = false,
 ) {
     fun releaseOwner() = retained.releaseOwner()
 }
@@ -151,7 +152,12 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
                 }
                 bitmap = ColorFilteredRegionDecoder.applyLutToDecodedBitmap(bitmap, activeLut)
             }
-            return StripTile(bitmap, ((top - firstRow) / step).toFloat(), ((endRow - bottom) / step).toFloat())
+            return StripTile(
+                bitmap = bitmap,
+                extraTop = ((top - firstRow) / step).toFloat(),
+                extraBottom = ((endRow - bottom) / step).toFloat(),
+                isColored = activeLut != null,
+            )
         }
         val decodedHeight = if (rotation == 0) decoded.height else decoded.width
         val decodedScale = decodedHeight.toDouble() / (endRow - firstRow)
@@ -187,9 +193,9 @@ internal data class StripRegion(val bounds: Rect, val rotation: Int) {
                 if (!filtered.isRecycled) filtered.recycle()
                 throw t
             }
-            return StripTile(colored)
+            return StripTile(colored, isColored = true)
         }
-        return StripTile(filtered)
+        return StripTile(filtered, isColored = false)
     }
 }
 
@@ -809,6 +815,7 @@ internal class WebtoonViewer(
                 isManuallyZoomed = recycler.currentScale > 1.03f,
                 spatialBase = null,
                 orientedToViewport = { rect -> mapOrientedToViewport(rect, size) },
+                stripTiles = image.residentBubbleSlices(size.height),
             )
         }
 
@@ -1082,6 +1089,35 @@ internal class StripImageView(context: Context) : View(context) {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     fun currentImageSize(): PageSize? = imageSize
+
+    /**
+     * Snapshots currently resident [StripTile]s mapped into effective page Y coordinates
+     * so bubble ROI / crop extraction can lease adjacent tiles simultaneously across seams.
+     */
+    fun residentBubbleSlices(effectiveHeight: Int): List<ViewerStripTileSlice> {
+        val plan = lastPlan ?: return emptyList()
+        if (plan.height <= 0 || effectiveHeight <= 0 || bitmaps.isEmpty()) return emptyList()
+        val scaleY = effectiveHeight.toFloat() / plan.height.toFloat()
+        val slices = ArrayList<ViewerStripTileSlice>(bitmaps.size)
+        for ((index, tile) in bitmaps) {
+            val strip = tile.strip
+            if (strip.retained.isOwnerReleased) continue
+            val start = index * plan.stride
+            val end = plan.endOf(index)
+            slices.add(
+                ViewerStripTileSlice(
+                    effectiveTop = start * scaleY,
+                    effectiveBottom = end * scaleY,
+                    bitmapEffectiveTop = (start - strip.extraTop) * scaleY,
+                    bitmapEffectiveBottom = (end + strip.extraBottom) * scaleY,
+                    retained = strip.retained,
+                    isColored = strip.isColored,
+                ),
+            )
+        }
+        slices.sortBy { it.effectiveTop }
+        return slices
+    }
 
     fun setSize(size: PageSize?) {
         if (imageSize != size) {

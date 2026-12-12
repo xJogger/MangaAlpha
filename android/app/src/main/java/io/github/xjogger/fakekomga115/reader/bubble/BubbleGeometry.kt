@@ -120,6 +120,38 @@ internal data class BubblePopupPlacementResult(
 )
 
 /**
+ * In-place die-cut bubble sticker geometry computed from tight bubble bounds `R_tight`
+ * in viewport dp, scaling around its original panel center with minimal safe-area shift.
+ */
+internal data class InPlaceStickerPlacement(
+    val originCenterXDp: Float,
+    val originCenterYDp: Float,
+    val clampedCenterXDp: Float,
+    val clampedCenterYDp: Float,
+    val originWidthDp: Float,
+    val originHeightDp: Float,
+    val targetWidthDp: Float,
+    val targetHeightDp: Float,
+    /** Total sticker canvas dimensions in dp (target tight bounds + 2 * padDp for drop shadow / e-ink moat). */
+    val canvasWidthDp: Float,
+    val canvasHeightDp: Float,
+    val canvasWidthPx: Int,
+    val canvasHeightPx: Int,
+    /** Symmetric transparent guard margin around `R_tight` in canvas pixels. */
+    val padPx: Int,
+    /** Symmetric transparent guard margin in dp at target scale. */
+    val padDp: Float,
+    val scale: Float,
+    val density: Float,
+) {
+    /** Canvas top-left X in viewport dp when fully grown to [clampedCenterXDp]. */
+    val targetLeftDp: Float get() = clampedCenterXDp - canvasWidthDp * 0.5f
+
+    /** Canvas top-left Y in viewport dp when fully grown to [clampedCenterYDp]. */
+    val targetTopDp: Float get() = clampedCenterYDp - canvasHeightDp * 0.5f
+}
+
+/**
  * Four-layer coordinate geometry for the Android comic speech-bubble magnifier:
  * 1. Decoder raw pixel coordinates (unrotated archive image space, before split/rotation)
  * 2. Effective logical page coordinates (`[0, effectiveW] x [0, effectiveH]`)
@@ -138,6 +170,10 @@ internal object BubbleGeometry {
     const val MAX_CANVAS_LONG_SIDE_PX: Int = 1024
     const val MAX_CANVAS_PIXELS: Int = 786_432
     const val TAP_BORDER_TOLERANCE_DP: Float = 6f
+    const val DEFAULT_STICKER_ZOOM: Float = ReaderBubbleConfig.AUTO_EFFECTIVE_ZOOM
+    const val DOUBLE_TAP_STICKER_ZOOM: Float = 2.5f
+    const val DEFAULT_STICKER_PAD_COLOR_DP: Float = 18f
+    const val DEFAULT_STICKER_PAD_EINK_DP: Float = 10f
 
     fun normalizeRotation(rotation: Int): Int {
         val mod = ((rotation % 360) + 360) % 360
@@ -336,6 +372,24 @@ internal object BubbleGeometry {
         effectiveW: Int,
         effectiveH: Int,
         density: Float,
+    ): RectF = effectiveRectToViewportDp(
+        rect = RectF(bubble.x, bubble.y, bubble.x + bubble.width, bubble.y + bubble.height),
+        contentRectPx = contentRectPx,
+        effectiveW = effectiveW,
+        effectiveH = effectiveH,
+        density = density,
+    )
+
+    /**
+     * Maps an arbitrary effective-page [RectF] (e.g., neural/classic tight mask box `R_tight`)
+     * into viewport-space dp.
+     */
+    fun effectiveRectToViewportDp(
+        rect: RectF,
+        contentRectPx: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+        density: Float,
     ): RectF {
         val d = density.takeIf { it.isFinite() && it > 0f } ?: 1f
         if (effectiveW <= 0 || effectiveH <= 0 || contentRectPx.width() <= 0f || contentRectPx.height() <= 0f) {
@@ -344,10 +398,145 @@ internal object BubbleGeometry {
         val sx = contentRectPx.width() / effectiveW
         val sy = contentRectPx.height() / effectiveH
         return RectF(
-            (contentRectPx.left + bubble.x * sx) / d,
-            (contentRectPx.top + bubble.y * sy) / d,
-            (contentRectPx.left + (bubble.x + bubble.width) * sx) / d,
-            (contentRectPx.top + (bubble.y + bubble.height) * sy) / d,
+            (contentRectPx.left + rect.left * sx) / d,
+            (contentRectPx.top + rect.top * sy) / d,
+            (contentRectPx.left + rect.right * sx) / d,
+            (contentRectPx.top + rect.bottom * sy) / d,
+        )
+    }
+
+    /**
+     * Computes square adaptive ROI `R_roi` in effective page coordinates centered on [bubble]
+     * (`span = round(max(bw, bh) * 1.48)`), matching the BubbleMicroUNet training framing.
+     * Note: `R_roi` may extend beyond `[0, effectiveW] x [0, effectiveH]`; out-of-bounds pixels
+     * must be padded with pure white paper (255, 255, 255) rather than stretched.
+     */
+    fun computeAdaptiveStickerRoi(
+        bubble: BubbleCandidate,
+        effectiveW: Int,
+        effectiveH: Int,
+        scaleMul: Float = 1.48f,
+    ): RectF {
+        val bw = max(16f, bubble.width)
+        val bh = max(16f, bubble.height)
+        val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
+        val span = (max(bw, bh) * scaleMul).coerceIn(48f, maxPageSpan)
+        val cx = bubble.centerX.coerceIn(0f, max(1f, effectiveW.toFloat()))
+        val cy = bubble.centerY.coerceIn(0f, max(1f, effectiveH.toFloat()))
+        val half = span * 0.5f
+        return RectF(cx - half, cy - half, cx + half, cy + half)
+    }
+
+    /**
+     * Computes in-place die-cut bubble sticker scale and minimal-shift clamped center
+     * starting from the tight effective bubble rect `tightRectDp` (origin panel center).
+     *
+     * - Default magnification (`zoom <= 0f`) uses `1.95x`; double-tap toggles `1.95x <-> 2.5x`.
+     * - Target size is strictly clamped inside the safe-area viewport (minus cutouts & margins)
+     *   so oversized bubbles never blow out of bounds.
+     * - `(clampedCenterXDp, clampedCenterYDp)` equals `(originCenterXDp, originCenterYDp)`
+     *   whenever the magnified sticker already fits in place, and shifts by the exact minimum
+     *   offset required near viewport/notch edges.
+     */
+    fun computeInPlaceStickerPlacement(
+        tightRectDp: RectF,
+        viewportWidthDp: Float,
+        viewportHeightDp: Float,
+        insetsDp: BubblePopupInsets = BubblePopupInsets.ZERO,
+        marginDp: Float = DEFAULT_MARGIN_DP,
+        zoom: Float = ReaderBubbleConfig.AUTO_ZOOM,
+        density: Float = 1f,
+        einkMode: Boolean = false,
+        padDpAtTarget: Float = if (einkMode) DEFAULT_STICKER_PAD_EINK_DP else DEFAULT_STICKER_PAD_COLOR_DP,
+        maxCanvasLongSidePx: Int = MAX_CANVAS_LONG_SIDE_PX,
+        maxCanvasPixels: Int = MAX_CANVAS_PIXELS,
+    ): InPlaceStickerPlacement {
+        val insets = insetsDp.normalized()
+        val margin = max(0f, marginDp)
+        val safeLeft = insets.left + margin
+        val safeRight = max(safeLeft + 1f, viewportWidthDp - insets.right - margin)
+        val safeTop = insets.top + margin
+        val safeBottom = max(safeTop + 1f, viewportHeightDp - insets.bottom - margin)
+        val safeW = max(1f, safeRight - safeLeft)
+        val safeH = max(1f, safeBottom - safeTop)
+
+        val originW = max(1f, tightRectDp.width())
+        val originH = max(1f, tightRectDp.height())
+        val originCenterX = if (tightRectDp.centerX().isFinite()) tightRectDp.centerX() else (safeLeft + safeRight) * 0.5f
+        val originCenterY = if (tightRectDp.centerY().isFinite()) tightRectDp.centerY() else (safeTop + safeBottom) * 0.5f
+
+        val requestedZoom = if (!zoom.isFinite() || zoom <= 0f) {
+            DEFAULT_STICKER_ZOOM
+        } else {
+            zoom.coerceIn(ReaderBubbleConfig.MIN_ZOOM, ReaderBubbleConfig.MAX_ZOOM)
+        }
+
+        // Clamp against safe viewport so the visible tight bubble always fits cleanly inside safe bounds.
+        val fitScale = min(safeW / originW, safeH / originH)
+        var effectiveScale = min(requestedZoom, fitScale)
+        if (!effectiveScale.isFinite() || effectiveScale <= 0f) {
+            effectiveScale = min(1f, fitScale).coerceAtLeast(0.05f)
+        }
+
+        val targetW = max(1f, originW * effectiveScale)
+        val targetH = max(1f, originH * effectiveScale)
+
+        val halfW = targetW * 0.5f
+        val halfH = targetH * 0.5f
+        val clampedCenterX = if (targetW >= safeW) {
+            (safeLeft + safeRight) * 0.5f
+        } else {
+            originCenterX.coerceIn(safeLeft + halfW, safeRight - halfW)
+        }
+        val clampedCenterY = if (targetH >= safeH) {
+            (safeTop + safeBottom) * 0.5f
+        } else {
+            originCenterY.coerceIn(safeTop + halfH, safeBottom - halfH)
+        }
+
+        val padDp = max(4f, padDpAtTarget).coerceAtMost(min(safeW, safeH) * 0.25f)
+        val canvasWidthDp = targetW + 2f * padDp
+        val canvasHeightDp = targetH + 2f * padDp
+
+        val dpr = (if (density.isFinite()) density else 1f).coerceIn(1f, 3f)
+        val maxLongSide = max(8, maxCanvasLongSidePx)
+        val maxPixels = max(64, maxCanvasPixels).toLong()
+
+        var canvasW = max(8, (canvasWidthDp * dpr).roundToInt())
+        var canvasH = max(8, (canvasHeightDp * dpr).roundToInt())
+        val longSide = max(canvasW, canvasH)
+        val longSideLimit = if (longSide > maxLongSide) maxLongSide.toDouble() / longSide else 1.0
+        val pixelCount = canvasW.toLong() * canvasH.toLong()
+        val pixelLimit = if (pixelCount > maxPixels) {
+            sqrt(maxPixels.toDouble() / max(1L, pixelCount))
+        } else {
+            1.0
+        }
+        val canvasScale = min(1.0, min(longSideLimit, pixelLimit))
+        if (canvasScale < 1.0) {
+            canvasW = max(8, floor(canvasW * canvasScale).toInt())
+            canvasH = max(8, floor(canvasH * canvasScale).toInt())
+        }
+        val maxSafePadPx = max(2, min(canvasW, canvasH) / 4)
+        val padPx = (padDp * dpr * canvasScale).roundToInt().coerceIn(2, maxSafePadPx)
+
+        return InPlaceStickerPlacement(
+            originCenterXDp = originCenterX,
+            originCenterYDp = originCenterY,
+            clampedCenterXDp = clampedCenterX,
+            clampedCenterYDp = clampedCenterY,
+            originWidthDp = originW,
+            originHeightDp = originH,
+            targetWidthDp = targetW,
+            targetHeightDp = targetH,
+            canvasWidthDp = canvasWidthDp,
+            canvasHeightDp = canvasHeightDp,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            padPx = padPx,
+            padDp = padDp,
+            scale = effectiveScale,
+            density = dpr,
         )
     }
 

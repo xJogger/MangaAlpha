@@ -7,6 +7,7 @@
  */
 
 #include "bubble_detector_core.h"
+#include "bubble_micro_unet_core.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -636,6 +637,29 @@ static bool testInvalidAndEdgeInputs() {
     CHECK(extremePoint.sx == 200 && extremePoint.sy == 0 && extremePoint.sw == 200 && extremePoint.sh == 200,
           "extreme float coordinates must clamp cleanly, got (%d,%d,%d,%d)",
           extremePoint.sx, extremePoint.sy, extremePoint.sw, extremePoint.sh);
+
+    // applyStickerAlphaPremulRgba must reject oversized width/height/pixels BEFORE computing width * 4
+    // so large widths like 0x20000001 cannot trigger signed int32 overflow UB.
+    uint8_t dummyRgba[16] = {200u, 150u, 100u, 255u, 0u};
+    uint8_t dummyAlpha[4] = {0u, 128u, 255u, 255u};
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 4, dummyAlpha, 0x20000001, 1) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject width=0x20000001 without width*4 UB");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 4, dummyAlpha, INT32_MAX, 1) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject width=INT32_MAX");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 16388, dummyAlpha, 4097, 1) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject width > kMaxGuidedDim");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 4, dummyAlpha, 1, 4097) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject height > kMaxGuidedDim");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 4096 * 4, dummyAlpha, 4096, 1025) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject width*height > kMaxGuidedPixels");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 3, dummyAlpha, 1, 1) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject short stride");
+    CHECK(applyStickerAlphaPremulRgba(nullptr, 4, dummyAlpha, 1, 1) == BUBBLE_STATUS_INVALID_ARG &&
+              applyStickerAlphaPremulRgba(dummyRgba, 4, nullptr, 1, 1) == BUBBLE_STATUS_INVALID_ARG,
+          "applyStickerAlphaPremulRgba must reject null buffers");
+    CHECK(applyStickerAlphaPremulRgba(dummyRgba, 4, dummyAlpha, 1, 1) == BUBBLE_STATUS_OK &&
+              dummyRgba[0] == 0u && dummyRgba[1] == 0u && dummyRgba[2] == 0u && dummyRgba[3] == 0u,
+          "applyStickerAlphaPremulRgba valid 1x1 alpha=0 must zero RGBA cleanly");
     return true;
 }
 
@@ -773,6 +797,415 @@ static bool testFullPage1600x2400AndBenchmark() {
     return true;
 }
 
+static uint8_t* readFileBytes(const char* const* candidatePaths, int pathCount, size_t* outSize) {
+    *outSize = 0u;
+    for (int i = 0; i < pathCount; ++i) {
+        FILE* f = fopen(candidatePaths[i], "rb");
+        if (!f) continue;
+        if (fseek(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            continue;
+        }
+        long sz = ftell(f);
+        if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            continue;
+        }
+        uint8_t* buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(sz) + 1u));
+        if (!buf) {
+            fclose(f);
+            return nullptr;
+        }
+        const size_t got = fread(buf, 1u, static_cast<size_t>(sz), f);
+        fclose(f);
+        if (got != static_cast<size_t>(sz)) {
+            free(buf);
+            continue;
+        }
+        buf[got] = 0u;
+        *outSize = got;
+        return buf;
+    }
+    return nullptr;
+}
+
+static bool parseJsonIntAfterKey(const char* json, const char* key, int32_t* outVal) {
+    const char* p = strstr(json, key);
+    if (!p) return false;
+    p += strlen(key);
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ':')) ++p;
+    char* end = nullptr;
+    long v = strtol(p, &end, 10);
+    if (end == p) return false;
+    *outVal = static_cast<int32_t>(v);
+    return true;
+}
+
+static bool parseJson2DGridU8(const char* json, const char* key, int32_t rows, int32_t cols, uint8_t* outGrid) {
+    const char* p = strstr(json, key);
+    if (!p) return false;
+    p = strchr(p, '[');
+    if (!p) return false;
+    int32_t count = 0;
+    const int32_t total = rows * cols;
+    while (*p && count < total) {
+        if (*p >= '0' && *p <= '9') {
+            char* end = nullptr;
+            long v = strtol(p, &end, 10);
+            if (end == p || v < 0 || v > 255) return false;
+            outGrid[count++] = static_cast<uint8_t>(v);
+            p = end;
+        } else {
+            ++p;
+        }
+    }
+    return count == total;
+}
+
+static void buildAnalyticGoldenInput256(float* inp4x256x256) {
+    constexpr size_t kPlane = 256u * 256u;
+    float* chR = inp4x256x256 + 0u * kPlane;
+    float* chG = inp4x256x256 + 1u * kPlane;
+    float* chB = inp4x256x256 + 2u * kPlane;
+    float* chT = inp4x256x256 + 3u * kPlane;
+    const float inv255 = 1.0f / 255.0f;
+    const float inv2Sigma2 = -1.0f / (2.0f * 28.0f * 28.0f);
+
+    for (int32_t y = 0; y < 256; ++y) {
+        const float yf = static_cast<float>(y);
+        const float dyEll = (yf - 124.0f) / 92.0f;
+        const float dyTap = yf - 124.0f;
+        for (int32_t x = 0; x < 256; ++x) {
+            const float xf = static_cast<float>(x);
+            const float dxEll = (xf - 128.0f) / 72.0f;
+            const float dist2 = dxEll * dxEll + dyEll * dyEll;
+            uint8_t val = 255u;
+            if (dist2 >= 0.94f && dist2 <= 1.06f) {
+                val = 0u;
+            }
+            const bool inStrokeCol = ((x >= 106 && x <= 114) || (x >= 138 && x <= 146));
+            if (inStrokeCol && y >= 74 && y <= 172 && ((y - 74) % 14) < 10) {
+                val = 20u;
+            }
+            const size_t idx = static_cast<size_t>(y) * 256u + static_cast<size_t>(x);
+            const float fv = static_cast<float>(val) * inv255;
+            chR[idx] = fv;
+            chG[idx] = fv;
+            chB[idx] = fv;
+            const float dxTap = xf - 128.0f;
+            chT[idx] = expf((dxTap * dxTap + dyTap * dyTap) * inv2Sigma2);
+        }
+    }
+}
+
+// 16. BubbleMicroUNet .mabm v1 golden parity (<= 1 LSB, IoU >= 0.999) + Guided Filter golden parity
+static bool testMicroUNetAndGuidedFilterGoldenParity() {
+    static const char* kMabmPaths[] = {
+        "android/app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v1.mabm",
+    };
+    static const char* kGoldenPaths[] = {
+        "tests/fixtures/manga-bubble-mask-golden.json",
+        "../tests/fixtures/manga-bubble-mask-golden.json",
+        "../../tests/fixtures/manga-bubble-mask-golden.json",
+    };
+
+    size_t mabmSize = 0u;
+    uint8_t* mabmBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
+    CHECK(mabmBytes != nullptr, "unable to locate bubble_micro_unet_v1.mabm");
+    CHECK(mabmSize == BUBBLE_MABM_FILE_BYTES, "unexpected .mabm size %zu", mabmSize);
+
+    size_t goldenSize = 0u;
+    uint8_t* goldenBytes = readFileBytes(kGoldenPaths, 3, &goldenSize);
+    CHECK(goldenBytes != nullptr, "unable to locate tests/fixtures/manga-bubble-mask-golden.json");
+    const char* goldenJson = reinterpret_cast<const char*>(goldenBytes);
+
+    uint8_t expectedGrid16[256];
+    uint8_t expectedGf8[64];
+    int32_t expectedFgArea = 0;
+    CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid16x16U8\"", 16, 16, expectedGrid16),
+          "failed to parse expectedGrid16x16U8");
+    CHECK(parseJsonIntAfterKey(goldenJson, "\"expectedForegroundArea\"", &expectedFgArea),
+          "failed to parse expectedForegroundArea");
+    CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid8x8U8\"", 8, 8, expectedGf8),
+          "failed to parse expectedGrid8x8U8");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+
+    const BubbleStatusC loadSt = bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize);
+    CHECK(loadSt == BUBBLE_STATUS_OK, "model load failed: %d", loadSt);
+    CHECK(model.loaded == 1u && model.crc32 == 0x3eb94a10u,
+          "unexpected CRC32 0x%08x (expected 0x3eb94a10)", model.crc32);
+
+    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    float* prob = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(inp != nullptr && prob != nullptr, "alloc failed");
+
+    buildAnalyticGoldenInput256(inp);
+
+    const double t0 = nowMs();
+    const BubbleStatusC fwdSt = bubbleMicroUNetForward(
+        &model, &arena, inp, prob, nullptr, nullptr, nullptr, 0);
+    const double dtMs = nowMs() - t0;
+    CHECK(fwdSt == BUBBLE_STATUS_OK, "forward pass failed: %d", fwdSt);
+
+    int32_t maxAbsDiff = 0;
+    int32_t inter16 = 0;
+    int32_t union16 = 0;
+    for (int32_t r = 0; r < 16; ++r) {
+        for (int32_t c = 0; c < 16; ++c) {
+            const float p = prob[(8 + r * 16) * 256 + (8 + c * 16)];
+            const int32_t actualU8 = static_cast<int32_t>(floorf(p * 255.0f + 0.5f));
+            const int32_t expU8 = static_cast<int32_t>(expectedGrid16[r * 16 + c]);
+            const int32_t diff = abs(actualU8 - expU8);
+            if (diff > maxAbsDiff) maxAbsDiff = diff;
+            const bool aBin = actualU8 >= 128;
+            const bool eBin = expU8 >= 128;
+            if (aBin && eBin) ++inter16;
+            if (aBin || eBin) ++union16;
+        }
+    }
+    const double gridIou = union16 > 0 ? static_cast<double>(inter16) / static_cast<double>(union16) : 0.0;
+
+    int32_t fgArea = 0;
+    for (size_t i = 0u; i < 256u * 256u; ++i) {
+        if (prob[i] >= 0.5f) ++fgArea;
+    }
+    const int32_t areaDelta = abs(fgArea - expectedFgArea);
+    const double areaRatio = 1.0 - static_cast<double>(areaDelta) / static_cast<double>(expectedFgArea);
+
+    printf("  [GOLDEN] BubbleMicroUNet: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
+           maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
+
+    CHECK(maxAbsDiff <= 1, "BubbleMicroUNet maxAbsDiff=%d > 1 LSB", maxAbsDiff);
+    CHECK(gridIou >= 0.999, "BubbleMicroUNet binary IoU=%.6f < 0.999", gridIou);
+    CHECK(areaRatio >= 0.999, "BubbleMicroUNet fgArea mismatch: got %d vs expected %d", fgArea, expectedFgArea);
+
+    // Fast Guided Filter golden fixture (64x64, r=4, eps=1e-3 -> 8x8 checkpoints)
+    float gfGuide[64 * 64];
+    float gfProb[64 * 64];
+    uint8_t gfOut[64 * 64];
+    for (int32_t y = 0; y < 64; ++y) {
+        const float dy = (static_cast<float>(y) - 32.0f) / 22.0f;
+        for (int32_t x = 0; x < 64; ++x) {
+            const float dx = (static_cast<float>(x) - 32.0f) / 18.0f;
+            const float d2 = dx * dx + dy * dy;
+            const int32_t idx = y * 64 + x;
+            gfGuide[idx] = (d2 >= 0.85f && d2 <= 1.15f) ? 0.05f : 0.96f;
+            float p = 1.0f - (d2 - 0.75f) * 1.1f;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            gfProb[idx] = p;
+        }
+    }
+    const BubbleStatusC gfSt = guidedFilterSnapMaskToNativeCrop(
+        gfGuide, gfProb, 64, 64, 4, 1.0e-3f, gfOut, nullptr, nullptr);
+    CHECK(gfSt == BUBBLE_STATUS_OK, "guidedFilter failed: %d", gfSt);
+
+    int32_t gfMaxErr = 0;
+    for (int32_t r = 0; r < 8; ++r) {
+        for (int32_t c = 0; c < 8; ++c) {
+            const int32_t act = static_cast<int32_t>(gfOut[(4 + r * 8) * 64 + (4 + c * 8)]);
+            const int32_t exp = static_cast<int32_t>(expectedGf8[r * 8 + c]);
+            const int32_t diff = abs(act - exp);
+            if (diff > gfMaxErr) gfMaxErr = diff;
+        }
+    }
+    printf("  [GOLDEN] GuidedFilter 64x64->8x8: maxAbsErr=%d LSB\n", gfMaxErr);
+    CHECK(gfMaxErr <= 1, "GuidedFilter maxAbsErr=%d > 1 LSB", gfMaxErr);
+
+    free(inp);
+    free(prob);
+    free(mabmBytes);
+    free(goldenBytes);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+    return true;
+}
+
+// 17. Malformed / truncated / CRC-corrupted .mabm safety + FP16 unpack + epoch cancel
+static bool testMabmSafetyValidationAndEpochCancel() {
+    // IEEE-754 FP16 edge cases
+    CHECK(bubbleUnpackFp16ToFloat(0x0000u) == 0.0f, "+0 failed");
+    CHECK(signbit(bubbleUnpackFp16ToFloat(0x8000u)) != 0, "-0 sign failed");
+    CHECK(bubbleUnpackFp16ToFloat(0x3C00u) == 1.0f, "1.0 failed");
+    CHECK(bubbleUnpackFp16ToFloat(0xC000u) == -2.0f, "-2.0 failed");
+    CHECK(fabsf(bubbleUnpackFp16ToFloat(0x0001u) - ldexpf(1.0f, -24)) < 1e-12f, "min subnormal failed");
+    CHECK(fabsf(bubbleUnpackFp16ToFloat(0x03FFu) - (1023.0f * ldexpf(1.0f, -24))) < 1e-10f, "max subnormal failed");
+    CHECK(fabsf(bubbleUnpackFp16ToFloat(0x0400u) - ldexpf(1.0f, -14)) < 1e-10f, "min normal failed");
+    CHECK(bubbleUnpackFp16ToFloat(0x7BFFu) == 65504.0f, "max finite failed");
+
+    static const char* kMabmPaths[] = {
+        "android/app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v1.mabm",
+    };
+    size_t mabmSize = 0u;
+    uint8_t* validBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
+    CHECK(validBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "load valid .mabm failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+
+    // Null / truncated / oversized rejected safely
+    CHECK(bubbleMicroUNetModelLoad(&model, nullptr, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "null rejected");
+    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, 64u) == BUBBLE_STATUS_INVALID_ARG, "truncated rejected");
+    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, BUBBLE_MABM_FILE_BYTES - 1u) == BUBBLE_STATUS_INVALID_ARG, "short rejected");
+    CHECK(model.loaded == 0u, "model must remain unloaded");
+
+    // Corrupted magic rejected
+    uint8_t* badBuf = static_cast<uint8_t*>(malloc(BUBBLE_MABM_FILE_BYTES));
+    CHECK(badBuf != nullptr, "alloc failed");
+    memcpy(badBuf, validBytes, BUBBLE_MABM_FILE_BYTES);
+    badBuf[0] = 'X';
+    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "bad magic rejected");
+
+    // Corrupted payload CRC mismatch rejected
+    memcpy(badBuf, validBytes, BUBBLE_MABM_FILE_BYTES);
+    badBuf[BUBBLE_MABM_FILE_BYTES - 1u] ^= 0x01u;
+    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "bad crc rejected");
+    CHECK(model.loaded == 0u, "model must stay unloaded on bad crc");
+
+    // Valid load then test epoch cooperative cancellation
+    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_OK, "valid load failed");
+    float* inp = static_cast<float*>(calloc(4u * 256u * 256u, sizeof(float)));
+    float* prob = static_cast<float*>(calloc(256u * 256u, sizeof(float)));
+    CHECK(inp != nullptr && prob != nullptr, "alloc failed");
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsure(&arena) == BUBBLE_STATUS_OK, "arena ensure failed");
+
+    int32_t epoch = 42;
+    CHECK(bubbleMicroUNetForward(&model, &arena, inp, prob, nullptr, nullptr, &epoch, 41) == BUBBLE_STATUS_CANCELED,
+          "mismatched activeEpoch must immediately cancel");
+
+    CancelState mid = {0, 6, 0.0};
+    const BubbleStatusC midSt = bubbleMicroUNetForward(&model, &arena, inp, prob, cancelCallback, &mid, &epoch, 42);
+    const double cancelLatencyMs = nowMs() - mid.cancelTimestampMs;
+    printf("  [INFO] UNet mid-flight cancel latency = %.4f ms (triggered at check #%d)\n",
+           cancelLatencyMs, mid.calls);
+    const bool midOk = (midSt == BUBBLE_STATUS_CANCELED) &&
+                       (mid.cancelTimestampMs > 0.0) &&
+                       (cancelLatencyMs < 15.0);
+
+    bubbleMicroUNetArenaFree(&arena);
+    free(inp);
+    free(prob);
+    free(badBuf);
+    free(validBytes);
+    bubbleMicroUNetModelFree(&model);
+    CHECK(midSt == BUBBLE_STATUS_CANCELED, "mid-flight UNet cancel expected CANCELED, got %d", midSt);
+    CHECK(midOk, "UNet cancel latency %.3f ms >= 15.0 ms", cancelLatencyMs);
+    return true;
+}
+
+// 18. Classic CV zero-weight fallback, contour drop shadow, and e-ink pure B&W moat sticker
+static bool testClassicFallbackShadowAndEinkSticker() {
+    // Build a 256x256 oval speech bubble with dark text strokes directly at tap seed (128, 128)
+    TestImage roi;
+    CHECK(roi.init(256, 256, 210), "roi init failed");
+    roi.ellipse(128, 128, 72, 86, 250, 0);
+    roi.ellipse(128, 128, 72, 86, 10, 4);
+    roi.drawText(128, 128, 3, 3, 12, 10, 12, 6, 6);
+
+    float prob256[256 * 256];
+    BubbleStatusC st = predictClassicBubbleMask256(
+        roi.rgba, roi.stride, 128.0f, 128.0f, 0u, prob256, nullptr, nullptr);
+    CHECK(st == BUBBLE_STATUS_OK, "classic fallback failed: %d", st);
+
+    BubbleMaskBoundsC bounds{};
+    st = extractTightBubbleBounds256(prob256, 128.0f, 128.0f, 0.45f, 3, 1u, &bounds);
+    CHECK(st == BUBBLE_STATUS_OK, "extract bounds failed: %d", st);
+    CHECK(bounds.area > 5000 && bounds.area < 30000, "unexpected classic bubble area: %d", bounds.area);
+    CHECK(prob256[128 * 256 + 128] > 0.8f, "center text stroke must be hole-filled inside mask");
+    CHECK(prob256[4 * 256 + 4] < 0.05f, "outer corner must be background");
+
+    // Broken outline leak -> narrow-neck cutoff / capsule fallback still yields bounded foreground
+    TestImage leaked;
+    CHECK(leaked.init(256, 256, 252), "leaked init failed");
+    leaked.drawText(128, 128, 3, 2, 15, 10, 12, 6, 6);
+    float leakedProb[256 * 256];
+    st = predictClassicBubbleMask256(
+        leaked.rgba, leaked.stride, 128.0f, 128.0f, 0u, leakedProb, nullptr, nullptr);
+    CHECK(st == BUBBLE_STATUS_OK, "leaked classic fallback failed: %d", st);
+    CHECK(leakedProb[128 * 256 + 128] > 0.7f, "leaked fallback center must stay foreground");
+    CHECK(leakedProb[0] < 0.1f, "leaked fallback corner must stay background");
+
+    // Color mode guided cutout + independent contour drop shadow
+    TestImage fgColor;
+    TestImage shadowColor;
+    CHECK(fgColor.init(256, 256, 240) && shadowColor.init(256, 256, 0), "fg/shadow init failed");
+    memcpy(fgColor.rgba, roi.rgba, static_cast<size_t>(roi.stride) * 256u);
+
+    st = applyGuidedStickerCutoutRgba(
+        roi.rgba, roi.stride,
+        fgColor.rgba, fgColor.stride,
+        shadowColor.rgba, shadowColor.stride,
+        256, 256,
+        prob256,
+        0.0f, 0.0f, 256.0f, 256.0f,
+        10, 8, 6, 4, 2,
+        0u, nullptr, nullptr);
+    CHECK(st == BUBBLE_STATUS_OK, "color cutout+shadow failed: %d", st);
+
+    // Outer guard margin must be strictly alpha == 0 (for AGSL pm.a <= 1e-4 early exit!)
+    CHECK(fgColor.rgba[3] == 0u && fgColor.rgba[0] == 0u, "outer corner foreground must be transparent");
+    int32_t nonZeroShadowPx = 0;
+    for (int32_t y = 0; y < 256; ++y) {
+        const uint8_t* row = shadowColor.rgba + static_cast<size_t>(y) * static_cast<size_t>(shadowColor.stride);
+        for (int32_t x = 0; x < 256; ++x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+            CHECK(px[0] == 0u && px[1] == 0u && px[2] == 0u,
+                  "shadow RGB must stay pure black premultiplied, got (%u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+            if (px[3] > 0u) ++nonZeroShadowPx;
+        }
+    }
+    CHECK(nonZeroShadowPx > 1000, "shadow bitmap should contain blurred silhouette, got %d px", nonZeroShadowPx);
+
+    // E-ink pure B&W moat + black outline sticker (STRICTLY #000000, #FFFFFF, or transparent!)
+    TestImage fgEink;
+    CHECK(fgEink.init(256, 256, 240), "eink init failed");
+    memcpy(fgEink.rgba, roi.rgba, static_cast<size_t>(roi.stride) * 256u);
+    st = applyGuidedStickerCutoutRgba(
+        roi.rgba, roi.stride,
+        fgEink.rgba, fgEink.stride,
+        nullptr, 0,
+        256, 256,
+        prob256,
+        0.0f, 0.0f, 256.0f, 256.0f,
+        10, 0, 0, 4, 2,
+        1u, nullptr, nullptr);
+    CHECK(st == BUBBLE_STATUS_OK, "eink cutout failed: %d", st);
+
+    int32_t pureWhiteCount = 0;
+    int32_t pureBlackCount = 0;
+    int32_t transparentCount = 0;
+    for (int32_t y = 0; y < 256; ++y) {
+        const uint8_t* row = fgEink.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgEink.stride);
+        for (int32_t x = 0; x < 256; ++x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+            const bool isTransparent = (px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 0u);
+            const bool isWhite = (px[0] == 255u && px[1] == 255u && px[2] == 255u && px[3] == 255u);
+            const bool isBlack = (px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 255u);
+            CHECK(isTransparent || isWhite || isBlack,
+                  "e-ink sticker pixel at (%d,%d) has illegal gray/alpha (%u,%u,%u,%u)",
+                  x, y, px[0], px[1], px[2], px[3]);
+            if (isWhite) ++pureWhiteCount;
+            else if (isBlack) ++pureBlackCount;
+            else ++transparentCount;
+        }
+    }
+    CHECK(pureWhiteCount > 1000 && pureBlackCount > 200 && transparentCount > 1000,
+          "e-ink sticker missing white/black/transparent regions: W=%d B=%d T=%d",
+          pureWhiteCount, pureBlackCount, transparentCount);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -801,6 +1234,9 @@ int main() {
     runTest("cooperative_cancellation", testCooperativeCancellation);
     runTest("invalid_and_edge_inputs", testInvalidAndEdgeInputs);
     runTest("full_page_1600x2400_and_benchmark", testFullPage1600x2400AndBenchmark);
+    runTest("micro_unet_and_guided_filter_golden_parity", testMicroUNetAndGuidedFilterGoldenParity);
+    runTest("mabm_safety_validation_and_epoch_cancel", testMabmSafetyValidationAndEpochCancel);
+    runTest("classic_fallback_shadow_and_eink_sticker", testClassicFallbackShadowAndEinkSticker);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

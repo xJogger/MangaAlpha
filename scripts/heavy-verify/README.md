@@ -68,6 +68,7 @@ go test ./internal/archive -run='^$' -fuzz='^FuzzZIPListAndRead$' -fuzztime=30s
 # C++17 libFuzzer + ASan + UBSan build & run
 clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined \
   -Iandroid/app/src/main/jni \
+  android/app/src/main/jni/bubble_micro_unet_core.cpp \
   android/app/src/main/jni/bubble_detector_core.cpp \
   android/app/src/main/jni/tests/fuzz_bubble_detector.cpp \
   -o /tmp/fuzz_bubble_detector -lm

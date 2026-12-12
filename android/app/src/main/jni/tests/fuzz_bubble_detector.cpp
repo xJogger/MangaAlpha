@@ -7,16 +7,18 @@
  */
 
 /*
- * libFuzzer + ASan + UBSan harness for `bubble_detector_core.cpp`.
+ * libFuzzer + ASan + UBSan harness for `bubble_detector_core.cpp` and `bubble_micro_unet_core.cpp`.
  * Build example:
  *   clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined \
  *     -Iandroid/app/src/main/jni \
  *     android/app/src/main/jni/bubble_detector_core.cpp \
+ *     android/app/src/main/jni/bubble_micro_unet_core.cpp \
  *     android/app/src/main/jni/tests/fuzz_bubble_detector.cpp \
  *     -o /tmp/fuzz_bubble_detector -lm
  */
 
 #include "bubble_detector_core.h"
+#include "bubble_micro_unet_core.h"
 
 #include <cmath>
 #include <cstddef>
@@ -289,6 +291,94 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         tapX, tapY, &localCfg, &localCandidate, localCancelFn, &localBudget);
     if (localSt == BUBBLE_STATUS_OK) {
         assertValidCandidate(localCandidate);
+    }
+
+    // 6. Fuzz .mabm v1 binary loader (raw fuzz stream + synthesized header edge cases).
+    {
+        BubbleMicroUNetModelC model;
+        bubbleMicroUNetModelInit(&model);
+        (void)bubbleMicroUNetModelLoad(&model, data, size);
+        bubbleMicroUNetModelFree(&model);
+
+        if ((flags & 0x03u) == 0u) {
+            // Exercise header parsing with corrupted/fuzzed header + exact length 215,772.
+            std::vector<uint8_t> synth(BUBBLE_MABM_FILE_BYTES, 0u);
+            const size_t copyLen = size < synth.size() ? size : synth.size();
+            std::memcpy(synth.data(), data, copyLen);
+            if ((flags & 0x04u) != 0u) {
+                synth[0] = 'M';
+                synth[1] = 'A';
+                synth[2] = 'B';
+                synth[3] = 'M';
+            }
+            (void)bubbleMicroUNetModelLoad(&model, synth.data(), synth.size());
+            bubbleMicroUNetModelFree(&model);
+        }
+    }
+
+    // 7. Fuzz Fast Guided Filter, contour drop shadow, premul alpha cutout, and e-ink pure B&W moat composer.
+    {
+        // Guard against signed int32 `width * 4` overflow and oversized dimension/pixel budgets.
+        uint8_t tinyRgba[4] = {255u, 255u, 255u, 255u};
+        const uint8_t tinyAlpha[1] = {128u};
+        if (applyStickerAlphaPremulRgba(tinyRgba, 4, tinyAlpha, 0x20000001, 1) != BUBBLE_STATUS_INVALID_ARG ||
+            applyStickerAlphaPremulRgba(tinyRgba, 16388, tinyAlpha, 4097, 1) != BUBBLE_STATUS_INVALID_ARG ||
+            applyStickerAlphaPremulRgba(tinyRgba, 4096 * 4, tinyAlpha, 4096, 1025) != BUBBLE_STATUS_INVALID_ARG) {
+            std::abort();
+        }
+
+        const int32_t gfW = width > 128 ? 128 : width;
+        const int32_t gfH = height > 128 ? 128 : height;
+        const size_t gfN = static_cast<size_t>(gfW) * static_cast<size_t>(gfH);
+        std::vector<float> guide(gfN);
+        std::vector<float> prob(gfN);
+        std::vector<uint8_t> snapped(gfN, 0u);
+        for (size_t i = 0u; i < gfN; ++i) {
+            const uint8_t b0 = payloadLen > 0 ? payload[i % payloadLen] : 128u;
+            const uint8_t b1 = payloadLen > 0 ? payload[(i * 3u + 1u) % payloadLen] : 200u;
+            guide[i] = (i == 0u && (flags & 0x08u)) ? NAN : (static_cast<float>(b0) / 255.0f);
+            prob[i] = (i == 1u && (flags & 0x10u)) ? INFINITY : (static_cast<float>(b1) / 255.0f);
+        }
+        const int32_t gfR = static_cast<int32_t>(geomMode % 12u) - 1;  // includes invalid -1
+        const float gfEps = (flags & 0x20u) ? 0.0f : (1.0e-4f * static_cast<float>((strideMode & 0x0Fu) + 1u));
+        CancelBudget gfBudget{(cancelMode & 0x30u) == 0x10u ? static_cast<int32_t>(cancelMode & 0x0Fu) : -1};
+        BubbleCancelFn gfCancelFn = (gfBudget.remaining >= 0) ? cancelAfterBudget : nullptr;
+        const BubbleStatusC gfSt = guidedFilterSnapMaskToNativeCrop(
+            guide.data(), prob.data(), gfW, gfH, gfR, gfEps, snapped.data(), gfCancelFn, &gfBudget);
+        if (gfSt == BUBBLE_STATUS_OK && gfW >= 4 && gfH >= 4) {
+            const int32_t sStride = gfW * 4;
+            std::vector<uint8_t> shadowOut(static_cast<size_t>(sStride) * static_cast<size_t>(gfH), 0xCCu);
+            (void)generateStickerShadowRgba(
+                snapped.data(), gfW, gfH, 4, 3, 0.40f, shadowOut.data(), sStride, nullptr, nullptr);
+
+            std::vector<uint8_t> fgOut(static_cast<size_t>(sStride) * static_cast<size_t>(gfH), 200u);
+            const BubbleStatusC alphaSt = applyStickerAlphaPremulRgba(
+                fgOut.data(), sStride, snapped.data(), gfW, gfH);
+            if (alphaSt != BUBBLE_STATUS_OK) {
+                std::abort();
+            }
+            for (size_t i = 0u; i < gfN; ++i) {
+                if (snapped[i] == 0u) {
+                    const uint8_t* px = fgOut.data() + i * 4u;
+                    if (px[0] != 0u || px[1] != 0u || px[2] != 0u || px[3] != 0u) {
+                        std::abort();
+                    }
+                }
+            }
+
+            std::vector<uint8_t> einkOut(static_cast<size_t>(sStride) * static_cast<size_t>(gfH), 180u);
+            const BubbleStatusC einkSt = composeEinkStickerRgba(
+                einkOut.data(), sStride, snapped.data(), gfW, gfH, 3, 2, nullptr, nullptr);
+            if (einkSt == BUBBLE_STATUS_OK) {
+                for (size_t i = 0u; i < gfN; ++i) {
+                    const uint8_t* px = einkOut.data() + i * 4u;
+                    const bool ok = (px[3] == 0u && px[0] == 0u && px[1] == 0u && px[2] == 0u) ||
+                                    (px[3] == 255u && px[0] == 255u && px[1] == 255u && px[2] == 255u) ||
+                                    (px[3] == 255u && px[0] == 0u && px[1] == 0u && px[2] == 0u);
+                    if (!ok) std::abort();
+                }
+            }
+        }
     }
 
     return 0;

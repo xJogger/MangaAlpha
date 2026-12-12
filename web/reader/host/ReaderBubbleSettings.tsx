@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { useMemo } from 'react';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Divider from '@mui/material/Divider';
@@ -17,9 +18,11 @@ import Switch from '@mui/material/Switch';
 import Typography from '@mui/material/Typography';
 import type { ReaderSettingsTypeProps } from '@/features/reader/Reader.types.ts';
 import {
+    BUBBLE_DISPLAY_STYLE_VALUES,
     BUBBLE_MAGNIFIER_ZOOM_VALUES,
     DEFAULT_BUBBLE_SETTINGS,
     sanitizeBubbleSettings,
+    type BubbleDisplayStyle,
     type BubbleMagnifierSettings,
     type BubbleMagnifierZoom,
 } from '@/host/BubbleDetectorTypes.ts';
@@ -30,6 +33,11 @@ const ZOOM_LABELS: Record<BubbleMagnifierZoom, string> = {
     '2': '2 倍',
     '2.5': '2.5 倍',
     '3': '3 倍',
+};
+
+const DISPLAY_STYLE_LABELS: Record<BubbleDisplayStyle, string> = {
+    natural_sticker: '原位异形贴纸（推荐）',
+    classic_card: '经典浮窗卡片',
 };
 
 const ToggleRow = ({
@@ -63,6 +71,13 @@ export const ReaderBubbleSettings = ({
     isDefaultable,
 }: ReaderSettingsTypeProps) => {
     const current = sanitizeBubbleSettings(settings.bubbleMagnifier.value);
+    const isFinePointer = useMemo(
+        () =>
+            typeof window !== 'undefined' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(hover: hover) and (pointer: fine)').matches,
+        [],
+    );
     const update = (value: BubbleMagnifierSettings, commit: boolean = true) => {
         updateSetting('bubbleMagnifier', sanitizeBubbleSettings(value), commit);
     };
@@ -77,7 +92,7 @@ export const ReaderBubbleSettings = ({
             <Box>
                 <Typography variant="subtitle2">气泡放大</Typography>
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                    点击识别到的对白气泡即可放大阅读。桌面右键或移动端长按可对任意位置局部放大。
+                    点击识别到的对白气泡即可原位浮起放大阅读。桌面右键或移动端长按可对任意位置局部放大。
                 </Typography>
             </Box>
 
@@ -91,6 +106,40 @@ export const ReaderBubbleSettings = ({
                 checked={current.showOutlines}
                 onChange={(showOutlines) => updateField('showOutlines', showOutlines)}
             />
+
+            {isFinePointer && (
+                <Stack sx={{ gap: 0.5 }}>
+                    <ToggleRow
+                        label="桌面悬停自动放大"
+                        checked={current.hoverToZoom}
+                        onChange={(hoverToZoom) => updateField('hoverToZoom', hoverToZoom)}
+                    />
+                    <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                        开启后鼠标悬停气泡 80ms 自动弹出原位贴纸，移出气泡自动收起（默认关闭）。
+                    </Typography>
+                </Stack>
+            )}
+
+            <Stack sx={{ gap: 1 }}>
+                <Typography variant="body2">展示样式</Typography>
+                <Select
+                    size="small"
+                    value={current.displayStyle}
+                    onChange={(event) =>
+                        updateField('displayStyle', event.target.value as BubbleDisplayStyle)
+                    }
+                    inputProps={{ 'aria-label': '气泡展示样式' }}
+                >
+                    {BUBBLE_DISPLAY_STYLE_VALUES.map((value) => (
+                        <MenuItem key={value} value={value}>
+                            {DISPLAY_STYLE_LABELS[value]}
+                        </MenuItem>
+                    ))}
+                </Select>
+                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                    原位异形贴纸沿漫画气泡墨线透明抠图浮起，双击贴纸可循环切换倍率；也可切回经典矩形卡片。
+                </Typography>
+            </Stack>
 
             <Stack sx={{ gap: 1 }}>
                 <Typography variant="body2">放大倍数</Typography>

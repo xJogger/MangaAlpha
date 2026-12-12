@@ -82,6 +82,7 @@ class EinkBookshelfLifecycleTest {
     private val forceUnauthorized = AtomicBoolean(false)
     private val forceUserContextMismatch = AtomicBoolean(false)
     private val forceSeriesMetaUnauthorized = AtomicBoolean(false)
+    private val activeAuthUser = AtomicReference("u-1" to "reader")
     private val logoutGate = AtomicReference<CountDownLatch?>(null)
     private val shelfTotalPages = AtomicInteger(5)
     private val coverRequestCount = AtomicInteger(0)
@@ -108,6 +109,7 @@ class EinkBookshelfLifecycleTest {
         forceUnauthorized.set(false)
         forceUserContextMismatch.set(false)
         forceSeriesMetaUnauthorized.set(false)
+        activeAuthUser.set("u-1" to "reader")
         EinkEpubExporter.downloadClientOverrideForTest = null
         logoutGate.set(null)
         shelfTotalPages.set(5)
@@ -119,10 +121,13 @@ class EinkBookshelfLifecycleTest {
         server = LocalTestHttpServer { req ->
             recordedRequests.add("${req.method} ${req.target}")
             when {
-                req.path == "/admin/api/auth/status" -> json(
-                    200,
-                    """{"claimed":true,"authenticated":true,"userId":"u-1","username":"reader","isAdmin":false,"version":"4.3.0"}""",
-                )
+                req.path == "/admin/api/auth/status" -> {
+                    val (uid, uname) = activeAuthUser.get()
+                    json(
+                        200,
+                        """{"claimed":true,"authenticated":true,"userId":"$uid","username":"$uname","isAdmin":false,"version":"4.3.0"}""",
+                    )
+                }
                 req.path == "/admin/api/auth/login" && req.method == "POST" -> json(
                     200,
                     """{"userId":"u-1","username":"reader","isAdmin":false}""",
@@ -134,10 +139,13 @@ class EinkBookshelfLifecycleTest {
                 }
                 req.path == "/admin/api/me/devices/register" && req.method == "POST" ->
                     LocalTestHttpServer.Response(204, "No Content")
-                req.path == "/api/v1/users/me" -> json(
-                    200,
-                    """{"id":"u-1","roles":["USER"]}""",
-                )
+                req.path == "/api/v1/users/me" -> {
+                    val (uid, _) = activeAuthUser.get()
+                    json(
+                        200,
+                        """{"id":"$uid","roles":["USER"]}""",
+                    )
+                }
                 req.path.endsWith("/read-progress") && req.method == "PATCH" -> {
                     if (forceUnauthorized.get() || forceSeriesMetaUnauthorized.get()) {
                         json(401, """{"code":"UNAUTHORIZED","message":"session expired"}""")
@@ -1026,6 +1034,314 @@ class EinkBookshelfLifecycleTest {
     }
 
     // -------------------------------------------------------------------------
+    // 9b. [Rev-P1-2] 409 Return to Setup & Reconnect as Different User Clears Cross-Account State
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun revP1_2Conflict409ReturnToSetupReconnectAsDifferentUserClearsCrossAccountState() {
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val loader = fieldOf<EinkCoverLoader>(activity, "coverLoader")
+            val memCache = fieldOf<LruCache<String, Bitmap>>(loader, "memoryCache")
+
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    seriesItemsOf(activity).isNotEmpty() &&
+                    memCache.size() > 0
+            }
+            assertEquals("u-1", shelfPrefsOf(activity).pinnedUserId)
+            val u1CacheKeys = memCache.snapshot().keys.toSet()
+            assertTrue("Expected u-1 cover cached in memory LRU", u1CacheKeys.isNotEmpty())
+
+            // Navigate into deep SeriesDetail route for u-1.
+            val targetRoute = EinkRoute.SeriesDetail(seriesId = "s-42", page = 1)
+            invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), targetRoute)
+            waitUntil {
+                !pageLoadingOf(activity) &&
+                    routeStackOf(activity).lastOrNull() == targetRoute &&
+                    detailBooksOf(activity).isNotEmpty()
+            }
+
+            // Trigger 409 USER_CONTEXT_MISMATCH -> handleUnauthorized clears pinnedUserId while retaining
+            // lastAuthenticatedUserId ("u-1") and deep routeStack.
+            forceUserContextMismatch.set(true)
+            invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+            waitUntil { stageOf(activity) is EinkAppStage.Login }
+            assertEquals("", shelfPrefsOf(activity).pinnedUserId)
+            assertEquals(targetRoute, routeStackOf(activity).lastOrNull())
+
+            // User goes back to ServerSetup and reconnects when server cookie authenticates as a DIFFERENT user (u-2).
+            forceUserContextMismatch.set(false)
+            activeAuthUser.set("u-2" to "bob")
+            invokePrivate(
+                activity,
+                "connectAndCheckOrigin",
+                arrayOf(
+                    ServerOrigin::class.java,
+                    Boolean::class.javaPrimitiveType!!,
+                    Boolean::class.javaPrimitiveType!!,
+                ),
+                origin,
+                true,
+                true,
+            )
+
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    shelfPrefsOf(activity).pinnedUserId == "u-2"
+            }
+
+            assertEquals("u-2", shelfPrefsOf(activity).pinnedUserId)
+            assertEquals("bob", shelfPrefsOf(activity).pinnedUsername)
+            assertEquals(
+                "Cross-account reconnect must reset routeStack back to Home",
+                listOf(EinkRoute.Home()),
+                routeStackOf(activity),
+            )
+            assertTrue(
+                "Previous user's SeriesDetail books must be cleared in memory",
+                detailBooksOf(activity).isEmpty(),
+            )
+            assertNull(
+                "Previous user's detailSeries must be cleared in memory",
+                invokePrivate(activity, "getDetailSeries") as EinkSeriesItem?,
+            )
+            val postReconnectKeys = memCache.snapshot().keys
+            assertTrue(
+                "Previous user's memory cover LRU entries must be evicted on cross-account reconnect; old=$u1CacheKeys new=$postReconnectKeys",
+                postReconnectKeys.none { it in u1CacheKeys },
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9c. [Rev-P1-2] Cross-Origin Switch from Login->Back->ServerSetup Clears All In-Memory State
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun revP1_2Conflict409BackToSetupConnectOtherOriginWithSavedPinnedUserClearsMemoryState() {
+        val originBAuth = AtomicReference("u-2" to "bob")
+        val originBAuthenticated = AtomicBoolean(true)
+        val serverB = LocalTestHttpServer { req ->
+            when {
+                req.path == "/admin/api/auth/status" -> {
+                    if (originBAuthenticated.get()) {
+                        val (uid, uname) = originBAuth.get()
+                        json(
+                            200,
+                            """{"claimed":true,"authenticated":true,"userId":"$uid","username":"$uname","isAdmin":false,"version":"4.4.0"}""",
+                        )
+                    } else {
+                        json(200, """{"claimed":true,"authenticated":false,"version":"4.4.0"}""")
+                    }
+                }
+                req.path == "/admin/api/me/devices/register" && req.method == "POST" ->
+                    LocalTestHttpServer.Response(204, "No Content")
+                req.path == "/api/v1/users/me" -> {
+                    val (uid, _) = originBAuth.get()
+                    json(200, """{"id":"$uid","roles":["USER"]}""")
+                }
+                req.path == "/api/v1/libraries" -> json(
+                    200,
+                    """[{"id":"lib-b","name":"远程书库 B","providerType":"local"}]""",
+                )
+                req.path == "/admin/api/bookshelf/series" -> json(
+                    200,
+                    """
+                    {
+                      "content": [
+                        {
+                          "id": "s-origin-b",
+                          "libraryId": "lib-b",
+                          "name": "服务器 B 作品",
+                          "booksCount": 3,
+                          "booksReadCount": 0,
+                          "metadata": {"title": "服务器 B 作品", "summary": "Origin B"}
+                        }
+                      ],
+                      "totalElements": 1,
+                      "totalPages": 1,
+                      "number": 0,
+                      "size": 6
+                    }
+                    """.trimIndent(),
+                )
+                req.path == "/api/v1/series/s-origin-b/thumbnail" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "image/png")
+                    .body(sampleCoverPng)
+                else -> json(404, """{"error":"NOT_FOUND"}""")
+            }
+        }
+
+        try {
+            val originB = ServerOrigin.parse(serverB.url())
+            assertTrue("Expected distinct origin URLs", origin.url != originB.url)
+
+            // Pre-seed originB with saved pinnedUserId="u-2" (matching originB's cookie identity)
+            // so the old buggy code would mask originA's "u-1" with originB's loadedPrefs.pinnedUserId!
+            EinkShelfPrefs.savePinnedIdentity(app, originB.url, "u-2", "bob")
+            PlatformCookieStore.setCookie(originB.url, "fk115_session=origin-b-tok; Path=/")
+
+            Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+                val activity = controller.get()
+                val loader = fieldOf<EinkCoverLoader>(activity, "coverLoader")
+                val memCache = fieldOf<LruCache<String, Bitmap>>(loader, "memoryCache")
+
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        seriesItemsOf(activity).isNotEmpty() &&
+                        memCache.size() > 0
+                }
+                assertEquals("u-1", shelfPrefsOf(activity).pinnedUserId)
+                val originACacheKeys = memCache.snapshot().keys.toSet()
+                assertTrue("Expected originA cover in memory LRU", originACacheKeys.isNotEmpty())
+
+                // Populate originA libraries and deep SeriesDetail route.
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), EinkRoute.Libraries())
+                waitUntil { !pageLoadingOf(activity) && librariesOf(activity).isNotEmpty() }
+                assertEquals("lib-1", librariesOf(activity).first().id)
+
+                val deepRoute = EinkRoute.SeriesDetail(seriesId = "s-42", page = 0)
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), deepRoute)
+                waitUntil {
+                    !pageLoadingOf(activity) &&
+                        routeStackOf(activity).size == 3 &&
+                        (routeStackOf(activity).lastOrNull() as? EinkRoute.SeriesDetail)?.seriesId == "s-42" &&
+                        detailSeriesOf(activity)?.id == "s-42" &&
+                        detailBooksOf(activity).isNotEmpty()
+                }
+
+                // 409 USER_CONTEXT_MISMATCH on originA -> Login(originA) -> Back -> ServerSetup(originA).
+                forceUserContextMismatch.set(true)
+                invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+                waitUntil { stageOf(activity) is EinkAppStage.Login }
+                assertTrue(invokePrivate(activity, "handleBackAction") as Boolean)
+                assertTrue(stageOf(activity) is EinkAppStage.ServerSetup)
+
+                // Connect to originB (whose saved pinnedUserId="u-2" matches originB's auth status!).
+                invokePrivate(activity, "handleConnectRequest", arrayOf(String::class.java), originB.url)
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        shelfPrefsOf(activity).pinnedUserId == "u-2" &&
+                        seriesItemsOf(activity).any { it.id == "s-origin-b" }
+                }
+
+                assertEquals("Cross-origin connect must reset routeStack to Home", listOf(EinkRoute.Home()), routeStackOf(activity))
+                assertTrue("Cross-origin connect must clear originA libraries", librariesOf(activity).isEmpty())
+                assertFalse("Cross-origin connect must reset librariesLoaded", librariesLoadedOf(activity))
+                assertNull("Cross-origin connect must clear originA detailSeries", detailSeriesOf(activity))
+                assertTrue("Cross-origin connect must clear originA detailBooks", detailBooksOf(activity).isEmpty())
+                val keysAfterOriginB = memCache.snapshot().keys
+                assertTrue(
+                    "Cross-origin connect must evict originA cover LRU entries; old=$originACacheKeys new=$keysAfterOriginB",
+                    keysAfterOriginB.none { it in originACacheKeys },
+                )
+
+                // Now test the unauthenticated cross-origin branch (originB -> originA where originA is unauthenticated
+                // or originB -> originA -> originB unauthenticated): switch back to originA first, then to unauthenticated originB.
+                forceUserContextMismatch.set(false)
+                // Populate originB libraries & push a deep route before switching to unauthenticated originB/originA.
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), EinkRoute.Libraries())
+                waitUntil { !pageLoadingOf(activity) && librariesOf(activity).any { it.id == "lib-b" } }
+
+                // Switch back to originA (authenticated as u-1), then test SAME userId ("u-1") on originB!
+                invokePrivate(activity, "connectAndCheckOrigin", arrayOf(ServerOrigin::class.java, Boolean::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!), origin, true, true)
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        shelfPrefsOf(activity).pinnedUserId == "u-1" &&
+                        seriesItemsOf(activity).any { it.id == "s-cover-1" } &&
+                        memCache.size() > 0
+                }
+                val originACacheKeysRound2 = memCache.snapshot().keys.toSet()
+
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), EinkRoute.Libraries())
+                waitUntil { !pageLoadingOf(activity) && librariesOf(activity).any { it.id == "lib-1" } }
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), deepRoute)
+                waitUntil {
+                    !pageLoadingOf(activity) &&
+                        routeStackOf(activity).size == 3 &&
+                        (routeStackOf(activity).lastOrNull() as? EinkRoute.SeriesDetail)?.seriesId == "s-42" &&
+                        detailSeriesOf(activity)?.id == "s-42"
+                }
+
+                // Trigger 401 on originA -> Login -> Back -> ServerSetup -> connect originB with SAME userId "u-1"!
+                forceUnauthorized.set(true)
+                invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+                waitUntil { stageOf(activity) is EinkAppStage.Login }
+                assertTrue(invokePrivate(activity, "handleBackAction") as Boolean)
+                assertTrue(stageOf(activity) is EinkAppStage.ServerSetup)
+
+                originBAuth.set("u-1" to "reader-on-b")
+                EinkShelfPrefs.savePinnedIdentity(app, originB.url, "u-1", "reader-on-b")
+                invokePrivate(activity, "handleConnectRequest", arrayOf(String::class.java), originB.url)
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        shelfPrefsOf(activity).pinnedUsername == "reader-on-b" &&
+                        seriesItemsOf(activity).any { it.id == "s-origin-b" }
+                }
+
+                assertEquals(
+                    "Cross-origin connect with identical userId ('u-1') must still reset routeStack to Home",
+                    listOf(EinkRoute.Home()),
+                    routeStackOf(activity),
+                )
+                assertTrue("Cross-origin connect with identical userId must clear originA libraries", librariesOf(activity).isEmpty())
+                assertFalse("Cross-origin connect with identical userId must reset librariesLoaded", librariesLoadedOf(activity))
+                assertNull("Cross-origin connect with identical userId must clear originA detailSeries", detailSeriesOf(activity))
+                assertTrue("Cross-origin connect with identical userId must clear originA detailBooks", detailBooksOf(activity).isEmpty())
+                val keysAfterSameIdOriginB = memCache.snapshot().keys
+                assertTrue(
+                    "Cross-origin connect with identical userId must evict originA covers; old=$originACacheKeysRound2 new=$keysAfterSameIdOriginB",
+                    keysAfterSameIdOriginB.none { it in originACacheKeysRound2 },
+                )
+
+                // Finally, verify unauthenticated cross-origin connect also clears in-memory state + pinned identity!
+                forceUnauthorized.set(false)
+                invokePrivate(activity, "connectAndCheckOrigin", arrayOf(ServerOrigin::class.java, Boolean::class.javaPrimitiveType!!, Boolean::class.javaPrimitiveType!!), origin, true, true)
+                waitUntil {
+                    stageOf(activity) == EinkAppStage.Shelf &&
+                        !pageLoadingOf(activity) &&
+                        seriesItemsOf(activity).any { it.id == "s-cover-1" }
+                }
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), EinkRoute.Libraries())
+                waitUntil { !pageLoadingOf(activity) && librariesOf(activity).any { it.id == "lib-1" } }
+                invokePrivate(activity, "pushRoute", arrayOf(EinkRoute::class.java), deepRoute)
+                waitUntil { !pageLoadingOf(activity) && detailSeriesOf(activity)?.id == "s-42" }
+
+                forceUnauthorized.set(true)
+                invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+                waitUntil { stageOf(activity) is EinkAppStage.Login }
+                assertTrue(invokePrivate(activity, "handleBackAction") as Boolean)
+                assertTrue(stageOf(activity) is EinkAppStage.ServerSetup)
+
+                originBAuthenticated.set(false)
+                EinkShelfPrefs.savePinnedIdentity(app, originB.url, "u-stale", "stale-user")
+                invokePrivate(activity, "handleConnectRequest", arrayOf(String::class.java), originB.url)
+                waitUntil {
+                    val s = stageOf(activity)
+                    s is EinkAppStage.Login && s.originUrl == originB.url
+                }
+
+                assertEquals(listOf(EinkRoute.Home()), routeStackOf(activity))
+                assertTrue("Unauthenticated cross-origin connect must clear originA libraries", librariesOf(activity).isEmpty())
+                assertNull("Unauthenticated cross-origin connect must clear originA detailSeries", detailSeriesOf(activity))
+                assertEquals("Unauthenticated cross-origin connect must clear in-memory pinnedUserId", "", shelfPrefsOf(activity).pinnedUserId)
+                assertEquals("Unauthenticated cross-origin connect must clear in-memory pinnedUsername", "", shelfPrefsOf(activity).pinnedUsername)
+                assertEquals("Unauthenticated cross-origin connect must clear lastAuthenticatedUserId", "", fieldOf<String>(activity, "lastAuthenticatedUserId"))
+                assertEquals("Unauthenticated cross-origin connect must evict cover memory LRU", 0, memCache.size())
+            }
+        } finally {
+            serverB.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 10. [P2-2] startEpubAction Catches TofuCertificateUntrustedException & Retries After Trust
     // -------------------------------------------------------------------------
 
@@ -1217,6 +1533,16 @@ class EinkBookshelfLifecycleTest {
     @Suppress("UNCHECKED_CAST")
     private fun seriesItemsOf(activity: EinkBookshelfActivity): List<EinkSeriesItem> =
         invokePrivate(activity, "getSeriesPageItems") as List<EinkSeriesItem>
+
+    @Suppress("UNCHECKED_CAST")
+    private fun librariesOf(activity: EinkBookshelfActivity): List<EinkLibrary> =
+        invokePrivate(activity, "getLibraries") as List<EinkLibrary>
+
+    private fun librariesLoadedOf(activity: EinkBookshelfActivity): Boolean =
+        invokePrivate(activity, "getLibrariesLoaded") as Boolean
+
+    private fun detailSeriesOf(activity: EinkBookshelfActivity): EinkSeriesItem? =
+        invokePrivate(activity, "getDetailSeries") as EinkSeriesItem?
 
     @Suppress("UNCHECKED_CAST")
     private fun detailBooksOf(activity: EinkBookshelfActivity): List<EinkBookItem> =

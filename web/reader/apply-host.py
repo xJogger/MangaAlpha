@@ -48,6 +48,9 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "ReaderFilterQuickControl.tsx", target_host_dir / "ReaderFilterQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "BubbleDetectorTypes.ts", target_host_dir / "BubbleDetectorTypes.ts")
     shutil.copy2(host_dir / "host" / "BubbleDetectorCore.ts", target_host_dir / "BubbleDetectorCore.ts")
+    shutil.copy2(host_dir / "host" / "BubbleMicroUnetCore.ts", target_host_dir / "BubbleMicroUnetCore.ts")
+    shutil.copy2(host_dir / "host" / "BubbleModelAssetLoader.ts", target_host_dir / "BubbleModelAssetLoader.ts")
+    shutil.copy2(host_dir / "host" / "NaturalBubbleStickerEngine.ts", target_host_dir / "NaturalBubbleStickerEngine.ts")
     shutil.copy2(host_dir / "host" / "BubbleDetectorWorker.ts", target_host_dir / "BubbleDetectorWorker.ts")
     shutil.copy2(host_dir / "host" / "BubbleDetectionService.ts", target_host_dir / "BubbleDetectionService.ts")
     shutil.copy2(host_dir / "host" / "BubbleGeometry.ts", target_host_dir / "BubbleGeometry.ts")
@@ -56,6 +59,12 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "ReaderBubbleSettings.tsx", target_host_dir / "ReaderBubbleSettings.tsx")
     shutil.copy2(host_dir / "host" / "ReaderBubbleQuickControl.tsx", target_host_dir / "ReaderBubbleQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "KomgaReaderApp.tsx", root / "src" / "App.tsx")
+    target_models_dir = root / "public" / "models"
+    target_models_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        host_dir / "public" / "models" / "bubble_micro_unet_v1.mabm",
+        target_models_dir / "bubble_micro_unet_v1.mabm",
+    )
 
     # 2. Relax Node engine constraint & simplify build script in package.json
     pkg_path = root / "package.json"

@@ -575,20 +575,46 @@ class EinkBookshelfActivity : AppCompatActivity() {
         authBusy = true
         authError = null
         pendingTofuError = null
+        val originChanged = currentOrigin != null && currentOrigin?.url != origin.url
+        val activeInMemoryUserId = shelfPrefs.pinnedUserId.ifBlank { lastAuthenticatedUserId }
         val loadedPrefs = EinkShelfPrefs.load(this, origin.url)
-        shelfPrefs = loadedPrefs
-        val api = ensureApi(origin)
+        val probeApi = if (!originChanged && currentApi != null && currentApi?.origin?.url == origin.url) {
+            currentApi!!
+        } else {
+            EinkBookshelfApi(
+                origin = origin,
+                deviceId = deviceId,
+                userIdProvider = { loadedPrefs.pinnedUserId },
+            )
+        }
         if (!persistOrigin) {
             stage = EinkAppStage.Checking()
         }
 
         authJob = lifecycleScope.launch {
             try {
-                val status = api.authStatus()
+                val status = probeApi.authStatus()
                 if (persistOrigin) {
                     bootstrapPrefs.useEinkRemote(origin.url)
                 }
+                if (originChanged) {
+                    loadJob?.cancel()
+                    epubJob?.cancel()
+                    epubDialogBook = null
+                    showSearchDialog = false
+                    showJumpDialog = false
+                    showLibraryPicker = false
+                    clearLoadedDataInMemory()
+                    routeStack = listOf(EinkRoute.Home())
+                    coverLoader.evictMemoryForReader()
+                    lastAuthenticatedUserId = ""
+                }
+                shelfPrefs = loadedPrefs
+                ensureApi(origin)
                 if (!status.claimed) {
+                    if (originChanged) {
+                        shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
+                    }
                     authBusy = false
                     stage = EinkAppStage.ServerSetup(
                         initialUrl = origin.url,
@@ -597,6 +623,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     return@launch
                 }
                 if (status.authenticated) {
+                    val previousUserId = activeInMemoryUserId.ifBlank { loadedPrefs.pinnedUserId }
                     EinkShelfPrefs.savePinnedIdentity(this@EinkBookshelfActivity, origin.url, status.userId, status.username)
                     lastAuthenticatedUserId = status.userId
                     shelfPrefs = shelfPrefs.copy(
@@ -608,6 +635,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     lifecycleScope.launch(Dispatchers.IO) {
                         ReaderPreferences.registerDevice(session, deviceId, Build.MODEL ?: "E-Ink", true)
                     }
+                    if (!originChanged && previousUserId.isNotBlank() && previousUserId != status.userId) {
+                        clearLoadedDataInMemory()
+                        routeStack = listOf(EinkRoute.Home())
+                        coverLoader.evictMemoryForReader()
+                    }
                     authBusy = false
                     stage = EinkAppStage.Shelf
                     replayPendingProgressAsync()
@@ -615,6 +647,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         loadCurrentRoute(silent = false)
                     }
                 } else {
+                    if (originChanged) {
+                        shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
+                    }
                     authBusy = false
                     stage = EinkAppStage.Login(originUrl = origin.url)
                 }

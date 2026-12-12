@@ -51,6 +51,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -72,12 +73,14 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubbleGeometry
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
+import io.github.xjogger.fakekomga115.reader.bubble.InPlaceStickerPlacement
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
 import io.github.xjogger.fakekomga115.readerHidesSystemBars
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
+import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
@@ -1153,7 +1156,15 @@ class ReaderUiScreenshotTest {
             )
         }
         compose.onNodeWithText("气泡点击放大").performScrollTo().assertIsDisplayed().performClick()
-        compose.runOnIdle { assertTrue(edited.bubbleConfig.enabled) }
+        compose.runOnIdle {
+            assertTrue(edited.bubbleConfig.enabled)
+            assertEquals(BubbleDisplayStyle.NATURAL_STICKER, edited.bubbleConfig.displayStyle)
+        }
+        compose.onNodeWithText("气泡展示样式").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("经典浮窗卡片").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(BubbleDisplayStyle.CLASSIC_CARD, edited.bubbleConfig.displayStyle) }
+        compose.onNodeWithText("原位气泡贴纸").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(BubbleDisplayStyle.NATURAL_STICKER, edited.bubbleConfig.displayStyle) }
         compose.onNodeWithText("气泡触发方式").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("长按气泡放大").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(BubbleTriggerMode.LONG_PRESS_BUBBLE, edited.bubbleConfig.triggerMode) }
@@ -1161,6 +1172,103 @@ class ReaderUiScreenshotTest {
         compose.runOnIdle { assertEquals(2.5f, edited.bubbleConfig.zoom, 0.01f) }
         compose.onNodeWithText("显示气泡轮廓提示").performScrollTo().performClick()
         compose.runOnIdle { assertTrue(edited.bubbleConfig.showOutlines) }
+    }
+
+    @Test
+    fun naturalBubbleStickerOverlayRendersDualLayerOnColorAndZeroShadowOnEink() {
+        val fg = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(AndroidColor.WHITE) }
+        val shadow = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(0x55000000) }
+        val bubble = BubbleCandidate(60f, 120f, 160f, 120f, 0.94f, BubbleKind.NORMAL_LIGHT)
+        val sourceDp = android.graphics.RectF(60f, 120f, 220f, 240f)
+        val scale = BubbleGeometry.computeBubblePopupScale(
+            cropWidth = 160f,
+            cropHeight = 120f,
+            contentScale = 1f,
+            viewportWidthDp = 393f,
+            viewportHeightDp = 820f,
+            density = 1f,
+        )
+        val placement = BubbleGeometry.chooseBubblePopupPlacement(
+            sourceDp = sourceDp,
+            cardWidthDp = scale.cardWidthDp,
+            cardHeightDp = scale.cardHeightDp,
+            viewportWidthDp = 393f,
+            viewportHeightDp = 820f,
+        )
+        val stickerPlacement: InPlaceStickerPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
+            tightRectDp = sourceDp,
+            viewportWidthDp = 393f,
+            viewportHeightDp = 820f,
+            density = 1f,
+            einkMode = false,
+        )
+        val popupState = BubblePopupState(
+            sessionId = 7L,
+            slotKey = BubblePageSlotKey("b1", 1, PageHalf.FULL, false, 0, 800, 1200),
+            bubbles = listOf(bubble),
+            currentIndex = 0,
+            localOnly = false,
+            triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+            activeZoom = 0f,
+            sourceRectDp = sourceDp,
+            scaleResult = scale,
+            placementResult = placement,
+            cropBitmap = fg,
+            displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            stickerPlacement = stickerPlacement,
+            stickerForegroundBitmap = fg,
+            stickerShadowBitmap = shadow,
+        )
+
+        var einkMode by mutableStateOf(false)
+        var dismissed = 0
+        var zoomToggled = 0
+        try {
+            compose.setContent {
+                if (einkMode) {
+                    ReaderTheme(einkMode = true) {
+                        Box(Modifier.fillMaxSize().background(Color.White)) {
+                            NaturalBubbleStickerOverlay(
+                                state = popupState,
+                                onDismiss = { dismissed++ },
+                                onToggleZoom = { zoomToggled++ },
+                                onBackdropTap = {},
+                                einkMode = true,
+                            )
+                        }
+                    }
+                } else {
+                    ReaderTheme(dark.colors, dark.isDark) {
+                        Box(Modifier.fillMaxSize().background(pageColor)) {
+                            NaturalBubbleStickerOverlay(
+                                state = popupState,
+                                onDismiss = { dismissed++ },
+                                onToggleZoom = { zoomToggled++ },
+                                onBackdropTap = {},
+                                einkMode = false,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Color mode renders BOTH independent shadow layer & top foreground layer.
+            compose.onNodeWithTag("natural_bubble_sticker_shadow").assertIsDisplayed()
+            compose.onNodeWithTag("natural_bubble_sticker_foreground").assertIsDisplayed()
+            compose.onNodeWithTag("natural_bubble_sticker_container").performTouchInput { doubleClick(center) }
+            compose.runOnIdle { assertEquals(1, zoomToggled) }
+
+            // E-ink mode renders foreground at 0ms with ZERO shadow layer.
+            compose.runOnIdle { einkMode = true }
+            compose.onNodeWithTag("natural_bubble_sticker_foreground").assertIsDisplayed()
+            compose.onNodeWithTag("natural_bubble_sticker_shadow").assertDoesNotExist()
+            compose.onNodeWithTag("natural_bubble_sticker_container").performTouchInput { click(center) }
+            compose.mainClock.advanceTimeBy(400L)
+            compose.runOnIdle { assertEquals(1, dismissed) }
+        } finally {
+            fg.recycle()
+            shadow.recycle()
+        }
     }
 
     @Test

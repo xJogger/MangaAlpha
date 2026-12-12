@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
+import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
@@ -647,6 +648,18 @@ private fun SettingBlocks.bubbleSettingsBlocks(
     }
     if (!safeBubble.enabled) return
     if (einkMode) {
+        add { Text("气泡展示样式", style = MaterialTheme.typography.titleSmall) }
+        BubbleDisplayStyle.entries.chunked(2).forEach { row ->
+            add {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    row.forEach { style ->
+                        EinkButton(style.label, Modifier.weight(1f), selected = safeBubble.displayStyle == style) {
+                            update(safeBubble.copy(displayStyle = style))
+                        }
+                    }
+                }
+            }
+        }
         add { Text("气泡触发方式", style = MaterialTheme.typography.titleSmall) }
         BubbleTriggerMode.entries.chunked(2).forEach { row ->
             add {
@@ -682,6 +695,17 @@ private fun SettingBlocks.bubbleSettingsBlocks(
     } else {
         add {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("气泡展示样式", style = MaterialTheme.typography.titleSmall)
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (style in BubbleDisplayStyle.entries) {
+                        ReaderFilterChip(
+                            selected = safeBubble.displayStyle == style,
+                            onClick = { update(safeBubble.copy(displayStyle = style)) },
+                            label = { Text(style.label) },
+                        )
+                    }
+                }
                 Text("气泡触发方式", style = MaterialTheme.typography.titleSmall)
                 @OptIn(ExperimentalLayoutApi::class)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

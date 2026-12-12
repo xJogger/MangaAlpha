@@ -248,7 +248,7 @@ class AndroidInvariantsGateTest {
     }
 
     @Test
-    fun bubbleCoordinatorZeroNetworkBoundaryAndAndroidMkExplicitFiveSourcesGate() {
+    fun bubbleCoordinatorZeroNetworkBoundaryAndAndroidMkExplicitSixSourcesGate() {
         // 1. Reflection gate on BubbleDetectionCoordinator constructors: must NEVER accept ReaderApi or OkHttpClient.
         for (ctor in BubbleDetectionCoordinator::class.java.declaredConstructors) {
             for (param in ctor.parameterTypes) {
@@ -268,6 +268,7 @@ class AndroidInvariantsGateTest {
             "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectorSpi.kt",
             "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleGeometry.kt",
             "app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderBubbleMagnifierOverlay.kt",
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/NaturalBubbleStickerOverlay.kt",
         )
         val forbiddenTokens = listOf("ReaderApi", "OkHttpClient", "HttpURLConnection", "api.image(", "store.open(", "fetchPage")
         for (rel in bubbleSources) {
@@ -279,26 +280,80 @@ class AndroidInvariantsGateTest {
             }
         }
 
-        // 3. NDK Android.mk & Application.mk lock gate: explicit 5 .cpp list, zero wildcard, APP_STL := none, 16KB page alignment.
+        // 3. NDK Android.mk & Application.mk lock gate: explicit 6 .cpp list, zero wildcard, APP_STL := none, 16KB page alignment.
         val androidMk = File(androidRoot, "app/src/main/jni/Android.mk")
         assertTrue(androidMk.isFile)
         val mkText = androidMk.readText(Charsets.UTF_8)
         assertFalse("Android.mk must not use wildcard for JNI sources", mkText.contains("wildcard"))
-        for (src in listOf(
+        val expectedCppSources = listOf(
             "manga_resample_jni.cpp",
             "spatial_filter_core.cpp",
             "color_lut_core.cpp",
             "bubble_detector_core.cpp",
+            "bubble_micro_unet_core.cpp",
             "bubble_detector_jni.cpp",
-        )) {
+        )
+        for (src in expectedCppSources) {
             assertTrue("Android.mk must explicitly list $src", mkText.contains(src))
         }
+        val listedCpp = Regex("""\b[a-zA-Z0-9_]+\.cpp\b""").findAll(mkText).map { it.value }.toList()
+        assertEquals("Android.mk must list exactly 6 explicit .cpp files", expectedCppSources.size, listedCpp.size)
         assertTrue("Android.mk must enforce 16KB ELF page alignment", mkText.contains("max-page-size=16384"))
 
         val appMk = File(androidRoot, "app/src/main/jni/Application.mk")
         assertTrue(appMk.isFile)
         assertTrue("Application.mk must lock APP_STL := none", appMk.readText(Charsets.UTF_8).contains("APP_STL := none"))
+
+        // 4. Zero-STL & Cortex-A9 safety gate on bubble_micro_unet_core.{h,cpp}: no STL/JNI/Android headers and zero vfmaq_f32.
+        val forbiddenCoreHeaders = listOf("<vector>", "<string>", "<algorithm>", "<jni.h>", "<android/")
+        for (coreName in listOf("bubble_micro_unet_core.h", "bubble_micro_unet_core.cpp")) {
+            val coreFile = File(androidRoot, "app/src/main/jni/$coreName")
+            assertTrue("Missing $coreName", coreFile.isFile)
+            val codeOnly = stripCLikeComments(coreFile.readText(Charsets.UTF_8))
+            for (hdr in forbiddenCoreHeaders) {
+                assertFalse("$coreName must forbid $hdr", codeOnly.contains(hdr))
+            }
+            assertFalse("$coreName must forbid vfmaq_f32 for ARMv7 Cortex-A9 safety", codeOnly.contains("vfmaq_f32"))
+        }
+
+        // 5. E-ink flavor & shared main assets MUST contain zero .mabm weights; standard flavor owns the 215,772 B .mabm.
+        val standardMabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
+        assertTrue("standard flavor must bundle bubble_micro_unet_v1.mabm", standardMabm.isFile)
+        assertEquals(215_772L, standardMabm.length())
+        for (forbiddenDirRel in listOf("app/src/eink/assets", "app/src/main/assets")) {
+            val dir = File(androidRoot, forbiddenDirRel)
+            val mabmFiles = if (dir.isDirectory) {
+                dir.walkTopDown().filter { it.isFile && it.name.endsWith(".mabm", ignoreCase = true) }.toList()
+            } else {
+                emptyList()
+            }
+            assertTrue("$forbiddenDirRel must not contain any .mabm weight files, found: $mabmFiles", mabmFiles.isEmpty())
+        }
+
+        // 6. NaturalBubbleStickerOverlay dual-layer anti-halo gate: shadowBitmap Image MUST NOT attach agslImageModifier!
+        val stickerOverlayFile = File(
+            androidRoot,
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/NaturalBubbleStickerOverlay.kt",
+        )
+        assertTrue(stickerOverlayFile.isFile)
+        val overlayCode = stripCLikeComments(stickerOverlayFile.readText(Charsets.UTF_8))
+        val shadowBlockMatch = Regex("""if\s*\(\s*shadowBitmap\s*!=\s*null\s*\)\s*\{([^}]*)\}""").find(overlayCode)
+        assertNotNull("NaturalBubbleStickerOverlay must render dedicated shadowBitmap block", shadowBlockMatch)
+        val shadowBlock = shadowBlockMatch!!.groupValues[1]
+        assertTrue("shadowBitmap block must draw shadowImageBitmap", shadowBlock.contains("shadowImageBitmap"))
+        assertFalse(
+            "shadowBitmap layer must NEVER attach agslImageModifier (causes inverted white halo on API 33+)",
+            shadowBlock.contains("agslImageModifier") || shadowBlock.contains("renderEffect"),
+        )
+        assertTrue(
+            "foreground layer must attach agslImageModifier",
+            overlayCode.contains(".then(agslImageModifier)"),
+        )
     }
+
+    private fun stripCLikeComments(src: String): String = src
+        .replace(Regex("""/\*[\s\S]*?\*/"""), "")
+        .replace(Regex("""//[^\n]*"""), "")
 
     private fun locateAndroidDir(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

@@ -18,13 +18,17 @@ import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
+import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
 import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
 import io.github.xjogger.fakekomga115.reader.viewer.RetainedBitmap
+import io.github.xjogger.fakekomga115.reader.viewer.ViewerStripTileSlice
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -39,7 +43,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -694,5 +702,606 @@ class BubbleDetectionCoordinatorTest {
         assertTrue(sampleNormalLowRam <= minOf(800, 20_000))
         assertTrue(800 / sampleNormalLowRam >= 1)
         assertTrue(isBubbleWorkingWithinBudget(800, 20_000, sampleNormalLowRam, 256))
+    }
+
+    @Test
+    fun revP2_4RefineChangedBubbleRefreshesGeometryAndHdCropInsteadOfDropping() = runBlocking {
+        // Initial fast ROI returns a smaller unmerged box; full-page refine returns a wider merged box.
+        val initialSmall = BubbleCandidate(110f, 110f, 180f, 140f, 0.85f, BubbleKind.NORMAL_LIGHT)
+        val refinedMerged = BubbleCandidate(90f, 90f, 240f, 190f, 0.96f, BubbleKind.NORMAL_LIGHT)
+        val decodeCount = AtomicInteger(0)
+        val refineGate = CountDownLatch(1)
+        val provider = FakeProvider(
+            onDetectPage = { roi, _ ->
+                if (roi != null) {
+                    listOf(initialSmall)
+                } else {
+                    refineGate.await(5, TimeUnit.SECONDS)
+                    listOf(refinedMerged, bubbleB)
+                }
+            },
+        )
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> ByteArrayInputStream(byteArrayOf(0x42)) },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.Default,
+                decodeRegionCrop = { _: InputStream, region: Rect, _, _, targetW: Int, targetH: Int ->
+                    val call = decodeCount.incrementAndGet()
+                    Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).apply {
+                        eraseColor(if (region.width() >= 220) Color.GREEN else Color.YELLOW)
+                    }
+                },
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val config = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
+            )
+
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), config, hudVisible = false))
+            assertEquals(initialSmall, controller.popupState.value?.currentBubble)
+
+            // Let full-page refinement complete with a changed/merged box.
+            refineGate.countDown()
+            controller.awaitPendingJobsForTest()
+
+            val finalState = controller.popupState.value
+            assertNotNull(finalState)
+            assertEquals("Refined bubble box must replace initial small ROI box", refinedMerged, finalState!!.currentBubble)
+            assertFalse("isRefining must settle to false", finalState.isRefining)
+            assertTrue("HD crop must be refreshed for the refined bubble box (not dropped/recycled)", finalState.isHighResCrop)
+            assertNotNull(finalState.cropBitmap)
+            assertFalse(finalState.cropBitmap!!.isRecycled)
+            assertEquals("Refreshed HD crop must decode the wider refined bubble region", Color.GREEN, finalState.cropBitmap!!.getPixel(0, 0))
+            assertTrue("Expected HD decode for refined bubble", decodeCount.get() >= 1)
+        } finally {
+            refineGate.countDown()
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun revP2_4OpenPopupSiblingPageCacheMissCancelsRefineAndBumpsEpochBeforeFastRoi() = runBlocking {
+        val refineStarted = CountDownLatch(1)
+        val releaseRefine = CountDownLatch(1)
+        val refineFinished = CountDownLatch(1)
+        val refineEpochRef = AtomicInteger(-1)
+        val siblingFastRoiEpochRef = AtomicInteger(-1)
+        val refineSawCancel = AtomicBoolean(false)
+
+        val siblingBubble = BubbleCandidate(400f, 300f, 220f, 180f, 0.93f, BubbleKind.NORMAL_LIGHT)
+        val epochAwareProvider = object : BubbleDetectorProvider {
+            override val id: String = "epoch-probe"
+            override val version: String = "1"
+            override fun detectPage(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                roi: Rect?,
+                maxWorkingSide: Int,
+                readingDirection: BubbleReadingDirection,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): List<BubbleCandidate>? {
+                val isPage2 = bitmap.getPixel(0, 0) == Color.LTGRAY
+                return if (roi == null && !isPage2) {
+                    // Full-page refinement for page 1
+                    try {
+                        refineEpochRef.set(jobEpoch)
+                        refineStarted.countDown()
+                        releaseRefine.await(5, TimeUnit.SECONDS)
+                        if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                            refineSawCancel.set(true)
+                            return null
+                        }
+                        listOf(bubbleA, bubbleB)
+                    } finally {
+                        refineFinished.countDown()
+                    }
+                } else if (roi != null && isPage2) {
+                    // Fast ROI for sibling page 2
+                    siblingFastRoiEpochRef.set(jobEpoch)
+                    listOf(siblingBubble)
+                } else if (roi == null) {
+                    // Full-page refinement for page 2
+                    listOf(siblingBubble)
+                } else {
+                    // Fast ROI for page 1
+                    listOf(bubbleA)
+                }
+            }
+
+            override fun detectLocal(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                tapX: Float,
+                tapY: Float,
+                maxWorkingSide: Int,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): BubbleCandidate? = null
+        }
+
+        val display1 = makeDisplayBitmap(Color.WHITE)
+        val display2 = makeDisplayBitmap(Color.LTGRAY)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { epochAwareProvider },
+                workerDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.Default,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val config = ReaderBubbleConfig(enabled = true, triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED)
+
+            // Open popup on page 1 -> spawns background refineJob.
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue("Expected page 1 refineJob to enter detectFullPage", refineStarted.await(5, TimeUnit.SECONDS))
+            val page1RefineEpoch = refineEpochRef.get()
+            assertTrue(page1RefineEpoch > 0)
+
+            // While page 1 refineJob is still in flight, tap sibling page 2 (cache miss).
+            assertTrue(controller.onSingleTap(makeHit(500f, 380f, display2, pageNumber = 2), config, hudVisible = false))
+            val siblingEpoch = siblingFastRoiEpochRef.get()
+            assertTrue(
+                "Sibling cache-miss fast ROI must bump activeEpoch past page 1 refineEpoch ($page1RefineEpoch -> $siblingEpoch)",
+                siblingEpoch > page1RefineEpoch,
+            )
+            assertTrue(
+                "Page 1 refineEpoch must already be cooperatively cancelled before sibling scan finishes",
+                BubbleDetectorNative.isEpochCancelled(page1RefineEpoch),
+            )
+            assertEquals(2, controller.popupState.value?.slotKey?.pageNumber)
+            assertEquals(siblingBubble, controller.popupState.value?.currentBubble)
+
+            releaseRefine.countDown()
+            assertTrue("Expected page 1 refine scan to exit promptly", refineFinished.await(5, TimeUnit.SECONDS))
+            controller.awaitPendingJobsForTest()
+            assertTrue("Old refine scan must observe epoch cancellation", refineSawCancel.get())
+        } finally {
+            releaseRefine.countDown()
+            scope.cancel()
+            display1.releaseOwner()
+            display2.releaseOwner()
+        }
+    }
+
+    @Test
+    fun naturalStickerPipelineColorizesBeforeGuidedCutoutIsolatesEinkAndLowRamAndStitchesWebtoonTiles() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val modelLoads = AtomicInteger(0)
+        val seenAllowModel = AtomicReference<Boolean?>(null)
+        val seenShadowNonNull = AtomicBoolean(false)
+        val seenGuideUncolored = AtomicBoolean(false)
+        val seenForegroundColorizedBeforeCutout = AtomicBoolean(false)
+
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_SIDE * BubbleDetectorNative.MASK_SIDE)
+        for (y in 48 until 208) {
+            for (x in 48 until 208) {
+                fakeMask[y * BubbleDetectorNative.MASK_SIDE + x] = 1.0f
+            }
+        }
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            seenAllowModel.set(allowModel)
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 48,
+                minY = 48,
+                maxX = 208,
+                maxY = 208,
+                area = 160 * 160,
+                usedMicroUNet = allowModel,
+            )
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { guide, fg, shadow, _, _, _, _, _, _, _, _, _, _, _, _ ->
+            // Verify guide stays strictly UNCOLORED (WHITE) while fg already had LUT + RGBA tint applied!
+            seenGuideUncolored.set(guide.getPixel(0, 0) == Color.WHITE)
+            seenForegroundColorizedBeforeCutout.set(
+                fg.getPixel(0, 0) == Color.CYAN && fg.getPixel(1, 0) == Color.MAGENTA,
+            )
+            seenShadowNonNull.set(shadow != null)
+            // Simulate transparent exterior alpha == 0 at corner.
+            fg.setPixel(0, 0, Color.TRANSPARENT)
+            true
+        }
+
+        val provider = FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) })
+        try {
+            // 1. Standard color mode: lazy model load + colorize-before-guided-cutout + independent shadow.
+            val stdCoord = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> ByteArrayInputStream(byteArrayOf(0x42)) },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+                decodeRegionCrop = { _, _, _, _, targetW, targetH ->
+                    Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+                },
+                colorizeCropBitmap = { bmp -> bmp.setPixel(0, 0, Color.CYAN) },
+                applyStickerRgbaTint = { bmp -> bmp.setPixel(1, 0, Color.MAGENTA) },
+                einkMode = false,
+                loadMicroUNetModel = {
+                    modelLoads.incrementAndGet()
+                    true
+                },
+            )
+            val stdCtrl = BubbleSessionController(stdCoord, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            assertTrue(stdCtrl.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            stdCtrl.awaitPendingJobsForTest()
+
+            val stdState = stdCtrl.popupState.value
+            assertNotNull(stdState)
+            assertEquals(1, modelLoads.get())
+            assertEquals(true, seenAllowModel.get())
+            assertTrue("Guide bitmap must stay uncolored for guided filter", seenGuideUncolored.get())
+            assertTrue("Foreground must be color-graded BEFORE guided cutout", seenForegroundColorizedBeforeCutout.get())
+            assertTrue("Color mode must allocate independent shadowBitmap", seenShadowNonNull.get())
+            assertNotNull(stdState!!.stickerForegroundBitmap)
+            assertNotNull(stdState.stickerShadowBitmap)
+            assertTrue(stdState.isHighResCrop)
+            assertEquals(0, Color.alpha(stdState.stickerForegroundBitmap!!.getPixel(0, 0)))
+
+            // 2. E-ink mode: ZERO model load, allowModel=false, shadowBitmap == null.
+            modelLoads.set(0)
+            seenAllowModel.set(null)
+            seenShadowNonNull.set(true)
+            val einkCoord = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.resolve(2L * 1024L * 1024L * 1024L, isLowRamDevice = false, einkMode = true),
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+                einkMode = true,
+                loadMicroUNetModel = {
+                    modelLoads.incrementAndGet()
+                    true
+                },
+            )
+            val einkCtrl = BubbleSessionController(einkCoord, scope)
+            assertTrue(einkCtrl.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            einkCtrl.awaitPendingJobsForTest()
+            assertEquals("E-ink must never load .mabm model", 0, modelLoads.get())
+            assertEquals(false, seenAllowModel.get())
+            assertFalse("E-ink must pass shadowBitmapOrNull == null", seenShadowNonNull.get())
+            assertNull(einkCtrl.popupState.value?.stickerShadowBitmap)
+
+            // 3. Low-RAM mode: ZERO model load, allowModel=false.
+            modelLoads.set(0)
+            seenAllowModel.set(null)
+            val lowRamCoord = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.resolve(768L * 1024L * 1024L, isLowRamDevice = true, einkMode = false),
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+                einkMode = false,
+                loadMicroUNetModel = {
+                    modelLoads.incrementAndGet()
+                    true
+                },
+            )
+            val lowRamCtrl = BubbleSessionController(lowRamCoord, scope)
+            assertTrue(lowRamCtrl.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            lowRamCtrl.awaitPendingJobsForTest()
+            assertEquals("Low-RAM must never load .mabm model", 0, modelLoads.get())
+            assertEquals(false, seenAllowModel.get())
+
+            // 4. Webtoon cross-tile simultaneous read-lease stitching across seam y=600.
+            val topTileBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+            val botTileBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+            val topRetained = RetainedBitmap(topTileBmp)
+            val botRetained = RetainedBitmap(botTileBmp)
+            try {
+                val webtoonHit = makeHit(300f, 600f, display).copy(
+                    slotKey = BubblePageSlotKey(testBook.id, 1, PageHalf.FULL, false, 0, 1000, 1200),
+                    stripTiles = listOf(
+                        ViewerStripTileSlice(
+                            effectiveTop = 0f,
+                            effectiveBottom = 600f,
+                            bitmapEffectiveTop = 0f,
+                            bitmapEffectiveBottom = 600f,
+                            isColored = false,
+                            retained = topRetained,
+                        ),
+                        ViewerStripTileSlice(
+                            effectiveTop = 600f,
+                            effectiveBottom = 1200f,
+                            bitmapEffectiveTop = 600f,
+                            bitmapEffectiveBottom = 1200f,
+                            isColored = false,
+                            retained = botRetained,
+                        ),
+                    ),
+                )
+                val stitched = stdCoord.renderUncoloredEffectiveRegionFromMemory(
+                    hit = webtoonHit,
+                    effectiveRect = RectF(200f, 500f, 400f, 700f),
+                    outW = 100,
+                    outH = 100,
+                )
+                assertNotNull("Expected Webtoon cross-tile stitch bitmap", stitched)
+                try {
+                    assertEquals("Top half across seam must come from upper tile", Color.RED, stitched!!.getPixel(50, 15))
+                    assertEquals("Bottom half across seam must come from lower tile", Color.BLUE, stitched.getPixel(50, 85))
+                } finally {
+                    stitched?.recycle()
+                }
+            } finally {
+                topRetained.releaseOwner()
+                botRetained.releaseOwner()
+            }
+            assertTrue("Upper tile lease must be released cleanly", topTileBmp.isRecycled)
+            assertTrue("Lower tile lease must be released cleanly", botTileBmp.isRecycled)
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun cachedSiblingPageTapAndLocalOnlyOpenPopupBumpActiveEpochToPreemptInFlightNativeWork() = runBlocking {
+        val page1RefineStarted = CountDownLatch(1)
+        val releasePage1Refine = CountDownLatch(1)
+        val page1RefineFinished = CountDownLatch(1)
+        val page1RefineEpochRef = AtomicInteger(-1)
+        val page1RefineSawCancel = AtomicBoolean(false)
+
+        val siblingBubble = BubbleCandidate(400f, 300f, 220f, 180f, 0.93f, BubbleKind.NORMAL_LIGHT)
+        val epochAwareProvider = object : BubbleDetectorProvider {
+            override val id: String = "cached-sibling-epoch-probe"
+            override val version: String = "1"
+            override fun detectPage(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                roi: Rect?,
+                maxWorkingSide: Int,
+                readingDirection: BubbleReadingDirection,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): List<BubbleCandidate>? {
+                val isPage2 = bitmap.getPixel(0, 0) == Color.LTGRAY
+                return if (isPage2) {
+                    listOf(siblingBubble)
+                } else if (roi == null) {
+                    try {
+                        page1RefineEpochRef.set(jobEpoch)
+                        page1RefineStarted.countDown()
+                        releasePage1Refine.await(5, TimeUnit.SECONDS)
+                        if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                            page1RefineSawCancel.set(true)
+                            return null
+                        }
+                        listOf(bubbleA, bubbleB)
+                    } finally {
+                        page1RefineFinished.countDown()
+                    }
+                } else {
+                    listOf(bubbleA)
+                }
+            }
+
+            override fun detectLocal(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                tapX: Float,
+                tapY: Float,
+                maxWorkingSide: Int,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): BubbleCandidate? = null
+        }
+
+        val display1 = makeDisplayBitmap(Color.WHITE)
+        val display2 = makeDisplayBitmap(Color.LTGRAY)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { epochAwareProvider },
+                workerDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.Default,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val config = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
+            )
+
+            // Warm page 2 into coordinator's LRU pageCache, then close popup.
+            val hitPage2 = makeHit(500f, 380f, display2, pageNumber = 2)
+            assertTrue(controller.onSingleTap(hitPage2, config, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertNotNull("Expected page 2 bubbles cached after full-page refine", coordinator.getCachedBubbles(hitPage2.slotKey))
+            controller.dismiss()
+
+            // Open popup on uncached page 1 -> spawns background refineJob blocked inside detectFullPage.
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue("Expected page 1 refineJob to enter detectFullPage", page1RefineStarted.await(5, TimeUnit.SECONDS))
+            val page1RefineEpoch = page1RefineEpochRef.get()
+            assertTrue(page1RefineEpoch > 0)
+
+            // Tap ALREADY-CACHED sibling page 2 while page 1 refineJob is in flight:
+            // openPopup must unconditionally bump activeEpoch so page 1's C++ scan cancels immediately!
+            assertTrue(controller.onSingleTap(hitPage2, config, hudVisible = false))
+            val epochAfterCachedSibling = BubbleDetectorNative.activeEpoch
+            assertTrue(
+                "Cached sibling page tap must bump activeEpoch past page 1 refineEpoch ($page1RefineEpoch -> $epochAfterCachedSibling)",
+                epochAfterCachedSibling > page1RefineEpoch,
+            )
+            assertTrue(
+                "Page 1 refineEpoch must already be cancelled on cached sibling switch",
+                BubbleDetectorNative.isEpochCancelled(page1RefineEpoch),
+            )
+            assertEquals(2, controller.popupState.value?.slotKey?.pageNumber)
+            assertFalse(controller.popupState.value!!.isRefining)
+
+            releasePage1Refine.countDown()
+            assertTrue("Expected page 1 refine scan to exit promptly", page1RefineFinished.await(5, TimeUnit.SECONDS))
+            controller.awaitPendingJobsForTest()
+            assertTrue("Cancelled page 1 refine scan must observe epoch cancellation", page1RefineSawCancel.get())
+
+            // Low-RAM localOnly tier openPopup must also bump activeEpoch on cached hit.
+            val lowRamBudget = BubbleRuntimeBudget.resolve(768L * 1024L * 1024L, isLowRamDevice = true, einkMode = false)
+            val lowRamCoord = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = lowRamBudget,
+                detectorProvider = { FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) }) },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val lowRamCtrl = BubbleSessionController(lowRamCoord, scope)
+            val epochBeforeLocalOnly = BubbleDetectorNative.activeEpoch
+            assertTrue(lowRamCtrl.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue(
+                "localOnly openPopup must advance activeEpoch ($epochBeforeLocalOnly -> ${BubbleDetectorNative.activeEpoch})",
+                BubbleDetectorNative.activeEpoch > epochBeforeLocalOnly,
+            )
+        } finally {
+            releasePage1Refine.countDown()
+            scope.cancel()
+            display1.releaseOwner()
+            display2.releaseOwner()
+        }
+    }
+
+    @Test
+    fun nonRefiningFastSwitchToggleZoomAndConfigChangeBumpEpochWhileRefiningPreservesEpoch() = runBlocking {
+        val refineStarted = CountDownLatch(1)
+        val releaseRefine = CountDownLatch(1)
+        val refineEpochRef = AtomicInteger(-1)
+        val refineSawCancel = AtomicBoolean(false)
+
+        val provider = object : BubbleDetectorProvider {
+            override val id: String = "fast-switch-epoch-probe"
+            override val version: String = "1"
+            override fun detectPage(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                roi: Rect?,
+                maxWorkingSide: Int,
+                readingDirection: BubbleReadingDirection,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): List<BubbleCandidate>? {
+                return if (roi != null) {
+                    listOf(bubbleA, bubbleB)
+                } else {
+                    refineEpochRef.set(jobEpoch)
+                    refineStarted.countDown()
+                    releaseRefine.await(5, TimeUnit.SECONDS)
+                    if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                        refineSawCancel.set(true)
+                        return null
+                    }
+                    listOf(bubbleA, bubbleB, bubbleC)
+                }
+            }
+
+            override fun detectLocal(
+                bitmap: Bitmap,
+                logicalWidth: Float,
+                logicalHeight: Float,
+                tapX: Float,
+                tapY: Float,
+                maxWorkingSide: Int,
+                invertLuma: Boolean,
+                jobEpoch: Int,
+            ): BubbleCandidate? = null
+        }
+
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Default,
+                ioDispatcher = Dispatchers.Default,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val classicConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
+            )
+
+            // Open popup while full-page refinement is still in flight (isRefining == true).
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), classicConfig, hudVisible = false))
+            assertTrue("Expected refineJob to start", refineStarted.await(5, TimeUnit.SECONDS))
+            val refiningEpoch = refineEpochRef.get()
+            assertTrue(controller.popupState.value!!.isRefining)
+            assertEquals(refiningEpoch, BubbleDetectorNative.activeEpoch)
+
+            // While isRefining == true, intra-session bubble switch, zoom toggle, and style change
+            // must preserve activeEpoch so they do NOT prematurely cancel our own refineJob.
+            assertTrue(controller.stepBubble(1))
+            assertEquals("stepBubble during isRefining must preserve activeEpoch", refiningEpoch, BubbleDetectorNative.activeEpoch)
+            controller.toggleZoomMode()
+            assertEquals("toggleZoomMode during isRefining must preserve activeEpoch", refiningEpoch, BubbleDetectorNative.activeEpoch)
+            controller.onConfigChanged(classicConfig.copy(displayStyle = BubbleDisplayStyle.NATURAL_STICKER))
+            assertEquals("onConfigChanged during isRefining must preserve activeEpoch", refiningEpoch, BubbleDetectorNative.activeEpoch)
+            assertFalse(BubbleDetectorNative.isEpochCancelled(refiningEpoch))
+
+            // Let full-page refinement settle so isRefining becomes false.
+            releaseRefine.countDown()
+            controller.awaitPendingJobsForTest()
+            assertFalse("Refinement must complete without cancellation", refineSawCancel.get())
+            assertFalse("isRefining must now be false", controller.popupState.value!!.isRefining)
+
+            // Now with !isRefining, every fast intra-session switch/zoom/style change MUST bump activeEpoch
+            // to immediately preempt any superseded C++ sticker/mask job and avoid head-of-line blocking!
+            val settledEpoch = BubbleDetectorNative.activeEpoch
+
+            assertTrue(controller.stepBubble(-1))
+            val epochAfterBubbleSwitch = BubbleDetectorNative.activeEpoch
+            assertTrue(
+                "switchBubbleInOpenSession when !isRefining must bump activeEpoch ($settledEpoch -> $epochAfterBubbleSwitch)",
+                epochAfterBubbleSwitch > settledEpoch,
+            )
+            assertTrue(BubbleDetectorNative.isEpochCancelled(settledEpoch))
+
+            controller.toggleZoomMode()
+            val epochAfterZoomToggle = BubbleDetectorNative.activeEpoch
+            assertTrue(
+                "toggleZoomMode when !isRefining must bump activeEpoch ($epochAfterBubbleSwitch -> $epochAfterZoomToggle)",
+                epochAfterZoomToggle > epochAfterBubbleSwitch,
+            )
+            assertTrue(BubbleDetectorNative.isEpochCancelled(epochAfterBubbleSwitch))
+
+            controller.onConfigChanged(classicConfig.copy(displayStyle = BubbleDisplayStyle.CLASSIC_CARD))
+            val epochAfterConfigChange = BubbleDetectorNative.activeEpoch
+            assertTrue(
+                "onConfigChanged when !isRefining must bump activeEpoch ($epochAfterZoomToggle -> $epochAfterConfigChange)",
+                epochAfterConfigChange > epochAfterZoomToggle,
+            )
+            assertTrue(BubbleDetectorNative.isEpochCancelled(epochAfterZoomToggle))
+        } finally {
+            releaseRefine.countDown()
+            scope.cancel()
+            display.releaseOwner()
+        }
     }
 }

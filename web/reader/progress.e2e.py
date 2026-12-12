@@ -1028,8 +1028,9 @@ def unload_while_patch_in_flight(fixture):
             assert len(held) == 1
             fixture.assert_saved(book, 1)
 
-            # Observe the actual unload request. In the second run, simulate losing
-            # it during teardown to exercise the sessionStorage replay on reload.
+            # Observe the actual unload request (both keepalive PATCH on beforeunload
+            # and navigator.sendBeacon POST on pagehide). In the second run, simulate
+            # losing both during teardown to exercise localStorage replay on reload.
             page.evaluate("""({ path, drop }) => {
                 const fetch = window.fetch.bind(window);
                 window.fetch = (url, options) => {
@@ -1039,6 +1040,16 @@ def unload_while_patch_in_flight(fixture):
                     }
                     return fetch(url, options);
                 };
+                if (typeof navigator.sendBeacon === 'function') {
+                    const sendBeacon = navigator.sendBeacon.bind(navigator);
+                    navigator.sendBeacon = (url, data) => {
+                        if (typeof url === 'string' && url.includes(`${path}/beacon?u=`)) {
+                            sessionStorage.setItem('test-unload-beacon', 'true');
+                            if (drop) return false;
+                        }
+                        return sendBeacon(url, data);
+                    };
+                }
             }""", {"path": path, "drop": drop_keepalive})
             turn_to(page, 2, 4)
 
@@ -1048,21 +1059,20 @@ def unload_while_patch_in_flight(fixture):
             else:
                 page.evaluate("() => window.location.assign('/health')")
                 page.wait_for_url("**/health")
-                if fixture.browser_name == "webkit":
-                    page.wait_for_timeout(150)
-                    if fixture.call("GET", path)["page"] != 4:
-                        print(
-                            "SKIP (webkit Linux engine cancels non-beacon PATCH keepalive during "
-                            "cross-document pagehide; verifying keepalive flag + localStorage "
-                            "pending-progress replay)"
-                        )
-                else:
-                    deadline = time.monotonic() + 5
-                    while fixture.call("GET", path)["page"] != 4:
-                        assert time.monotonic() < deadline, "latest keepalive did not save progress"
-                        page.wait_for_timeout(20)
+                deadline = time.monotonic() + 5
+                while fixture.call("GET", path)["page"] != 4:
+                    assert time.monotonic() < deadline, (
+                        f"pagehide sendBeacon/keepalive did not persist page 4 on {fixture.browser_name}"
+                    )
+                    page.wait_for_timeout(20)
 
-            assert page.evaluate("sessionStorage.getItem('test-unload-keepalive')") == "true"
+            unload_keepalive = page.evaluate("sessionStorage.getItem('test-unload-keepalive')")
+            unload_beacon = page.evaluate("sessionStorage.getItem('test-unload-beacon')")
+            assert unload_keepalive == "true" or unload_beacon == "true", (
+                f"expected keepalive or sendBeacon during unload, got keepalive={unload_keepalive!r} beacon={unload_beacon!r}"
+            )
+            if drop_keepalive:
+                assert unload_beacon == "true", "simulated teardown must exercise pagehide sendBeacon fallback"
             # Release the old intercepted request after the new write was saved.
             # The browser may already have canceled the intercepted request during navigation.
             try:
@@ -1078,7 +1088,7 @@ def unload_while_patch_in_flight(fixture):
                 .some(key => key.startsWith('fk115_reader_pending_progress_v1:')) &&
                 !Object.keys(sessionStorage)
                 .some(key => key.startsWith('fk115_reader_pending_progress_v1:'))""")
-    print("PASS real navigation with an older PATCH held (latest keepalive and reload replay both saved page 4)")
+    print("PASS real navigation with an older PATCH held (pagehide sendBeacon and reload replay both saved page 4)")
 
 
 def unload_and_incognito(fixture):
@@ -1088,12 +1098,18 @@ def unload_and_incognito(fixture):
         page.goto(fixture.entry("Volumes", first))
         expect_page(page, 1)
         for number, event in [(2, "beforeunload"), (3, "pagehide")]:
-            with page.expect_response(lambda response: (
-                urlsplit(response.url).path == fixture.progress(first) and response.request.method == "PATCH"
+            expected_path = (
+                f"{fixture.progress(first)}/beacon" if event == "pagehide" else fixture.progress(first)
+            )
+            expected_method = "POST" if event == "pagehide" else "PATCH"
+            with page.expect_response(lambda response, p=expected_path, m=expected_method: (
+                urlsplit(response.url).path == p and response.request.method == m
             )) as saved:
                 turn_to(page, number - 1, number)
                 page.evaluate("name => window.dispatchEvent(new Event(name))", event)
             assert saved.value.ok
+            if event == "pagehide":
+                assert parse_qs(urlsplit(saved.value.url).query).get("u"), saved.value.url
             fixture.assert_saved(first, number)
 
     baseline = fixture.snapshot_progress(first, second)
@@ -2100,11 +2116,12 @@ def _bubble_client_point(page, alt, nx, ny):
 
 
 def _bub_canvas_sample(page):
-    # React commit 后 useEffect 才绘第一帧；慢 CI 上先轮询尺寸与非透明像素，避免读空画布。
-    for _ in range(60):  # ~3s at 50ms intervals
+    # React commit 后 useEffect / Worker 才绘第一帧；慢 CI 上先轮询尺寸与非透明像素，避免读空画布。
+    for _ in range(120):  # ~6s at 50ms intervals (covers cold JIT Worker U-Net inference)
         sample = page.locator('canvas[aria-label="放大的气泡"]').evaluate(
             """
         (canvas) => {
+            if (canvas.dataset.readerBubbleStickerReady === 'false') return null;
             if (!canvas.width || !canvas.height) return null;
             const ctx = canvas.getContext('2d');
             if (!ctx) return null;
@@ -2129,14 +2146,37 @@ def _bub_canvas_sample(page):
                 if (r > 210 && g > 210 && b > 210) brightText += 1;
             }
             if (!painted) return null;
+            const w = canvas.width;
+            const h = canvas.height;
+            const alphaAt = (x, y) => data[(y * w + x) * 4 + 3];
+            const corners = [
+                alphaAt(0, 0),
+                alphaAt(w - 1, 0),
+                alphaAt(0, h - 1),
+                alphaAt(w - 1, h - 1),
+            ];
+            let centerMaxAlpha = 0;
+            const cx = Math.floor(w / 2);
+            const cy = Math.floor(h / 2);
+            const cr = Math.max(2, Math.floor(Math.min(w, h) * 0.12));
+            for (let y = Math.max(0, cy - cr); y <= Math.min(h - 1, cy + cr); y += 1) {
+                for (let x = Math.max(0, cx - cr); x <= Math.min(w - 1, cx + cr); x += 1) {
+                    const a = alphaAt(x, y);
+                    if (a > centerMaxAlpha) centerMaxAlpha = a;
+                }
+            }
             return {
-                width: canvas.width,
-                height: canvas.height,
+                width: w,
+                height: h,
                 bright,
                 dark,
                 red,
                 darkBackdrop,
                 brightText,
+                corners,
+                centerMaxAlpha,
+                filter: getComputedStyle(canvas).filter || '',
+                neural: canvas.dataset.readerBubbleNeural || '',
             };
         }
         """
@@ -2490,12 +2530,15 @@ def bubble_magnifier_interactions_and_modes(fixture):
             )
             _bub_close_overlay(page)
 
-            # --- Single page: click magnify, no extra page fetch, canvas + keys. ---
+            # --- Single page: natural sticker cutout, zero extra page fetch, <=1 model fetch, canvas + keys. ---
             page_requests = []
+            model_requests = []
 
             def record_page_request(request):
                 if f"/api/v1/books/{book['id']}/pages/" in request.url:
                     page_requests.append(request.url)
+                if "bubble_micro_unet_v1.mabm" in request.url:
+                    model_requests.append(request.url)
 
             page.on("request", record_page_request)
             fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
@@ -2503,7 +2546,10 @@ def bubble_magnifier_interactions_and_modes(fixture):
             requests_before = len(page_requests)
 
             click_point("Page #1", 380, 205)
-            _bub_wait_popup(page)
+            popup_el = _bub_wait_popup(page)
+            assert popup_el.get_attribute("data-reader-bubble-style") == "natural_sticker", (
+                f"expected default natural_sticker style, got {popup_el.get_attribute('data-reader-bubble-style')!r}"
+            )
             page.locator('[data-reader-bubble-source="true"]').wait_for(
                 state="visible", timeout=10000
             )
@@ -2516,11 +2562,23 @@ def bubble_magnifier_interactions_and_modes(fixture):
                 "bubble magnifier issued extra page requests: "
                 f"{page_requests[requests_before:]}"
             )
+            assert len(model_requests) <= 1, (
+                f"expected at most 1 cached static model fetch, saw {len(model_requests)}: {model_requests}"
+            )
 
             sample = _bub_canvas_sample(page)
             assert sample["bright"] > 0, "magnified canvas has no bright bubble pixels"
             assert sample["dark"] > 0, "magnified canvas has no dark ink pixels"
             assert sample["red"] > 0, "magnified canvas lost the deep-red caption strip"
+            assert sample["corners"] == [0, 0, 0, 0], (
+                f"natural sticker corners must be strictly transparent (alpha===0): {sample['corners']}"
+            )
+            assert sample["centerMaxAlpha"] > 200, (
+                f"natural sticker center must be opaque (alpha>200): {sample['centerMaxAlpha']}"
+            )
+            assert "drop-shadow" not in sample["filter"].lower(), (
+                f"natural sticker canvas must not use CSS drop-shadow: {sample['filter']!r}"
+            )
 
             popup_box = _bub_popup(page).bounding_box()
             viewport = page.viewport_size
@@ -2546,14 +2604,43 @@ def bubble_magnifier_interactions_and_modes(fixture):
             _bub_wait_popup_closed(page)
             _bub_assert_overlay_closed(page)
 
-            # --- Backdrop direct switch + blank close. ---
-            # Pin a non-auto zoom: at the 1100x800 viewport the `auto` popup
-            # grows large enough to cover the sibling bubble, so a later click
-            # lands on the card (stopPropagation) instead of the backdrop.
+            # --- Classic card fallback mode verification ---
             fixture.settings(
                 {
                     setting_key: json.dumps(
-                        {"enabled": True, "showOutlines": False, "zoom": "1.5"}
+                        {
+                            "enabled": True,
+                            "showOutlines": False,
+                            "zoom": "2",
+                            "displayStyle": "classic_card",
+                        }
+                    )
+                },
+                key=bubbles_key,
+            )
+            goto_page("Page #1")
+            classic_req_before = len(page_requests)
+            click_point("Page #1", 380, 205)
+            classic_popup = _bub_wait_popup(page)
+            assert classic_popup.get_attribute("data-reader-bubble-style") == "classic_card", (
+                f"expected classic_card fallback style, got {classic_popup.get_attribute('data-reader-bubble-style')!r}"
+            )
+            classic_sample = _bub_canvas_sample(page)
+            assert classic_sample["bright"] > 0 and classic_sample["red"] > 0, classic_sample
+            assert len(page_requests) == classic_req_before, "classic card issued extra page requests"
+            page.keyboard.press("Escape")
+            _bub_wait_popup_closed(page)
+
+            # --- Backdrop direct switch + blank close (back in natural_sticker mode). ---
+            fixture.settings(
+                {
+                    setting_key: json.dumps(
+                        {
+                            "enabled": True,
+                            "showOutlines": False,
+                            "zoom": "1.5",
+                            "displayStyle": "natural_sticker",
+                        }
                     )
                 },
                 key=bubbles_key,
@@ -2800,12 +2887,36 @@ def bubble_magnifier_interactions_and_modes(fixture):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("server", type=Path, help="Go server binary embedding the freshly built reader")
+    parser.add_argument(
+        "server",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Go server binary embedding the freshly built reader (auto-built if omitted)",
+    )
+    parser.add_argument(
+        "--browser",
+        choices=SUPPORTED_E2E_BROWSERS,
+        default=None,
+        help="Browser engine to launch (overrides FK115_E2E_BROWSER)",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="reader-e2e-") as directory, sync_playwright() as playwright:
         root = Path(directory)
-        with temporary_server(args.server.resolve(), root) as origin:
-            browser_name, browser = launch_e2e_browser(playwright)
+        if args.server is not None:
+            server_bin = args.server.resolve()
+        else:
+            repo_root = Path(__file__).resolve().parents[2]
+            server_bin = root / "mangaalpha"
+            env = dict(os.environ, CGO_ENABLED="0")
+            subprocess.run(
+                ["go", "build", "-o", str(server_bin), "./cmd/server"],
+                cwd=str(repo_root),
+                env=env,
+                check=True,
+            )
+        with temporary_server(server_bin, root) as origin:
+            browser_name, browser = launch_e2e_browser(playwright, args.browser)
             context = browser.new_context(base_url=origin, viewport={"width": 1100, "height": 800})
             fixture = ReaderFixture(
                 context, origin, root / "comic", root / "data" / "fake-komga-115.db",

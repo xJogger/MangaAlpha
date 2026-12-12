@@ -6,8 +6,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BlendMode as AndroidBlendMode
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
+import android.graphics.Paint as AndroidPaint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
@@ -64,7 +69,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleBudgetTier
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectorNative
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleReadingDirection
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleRuntimeBudget
@@ -85,7 +92,9 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
+import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
+import io.github.xjogger.fakekomga115.reader.model.ColorFilterBlendMode
 import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.EinkDefaultFlashInterval
 import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
@@ -107,6 +116,7 @@ import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.ui.ChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.EinkRefreshHelper
 import io.github.xjogger.fakekomga115.reader.ui.EpubUnsupportedUiState
+import io.github.xjogger.fakekomga115.reader.ui.NaturalBubbleStickerOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBrightnessDimOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleMagnifierOverlay
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBubbleOutlinesOverlay
@@ -175,6 +185,7 @@ import tachiyomi.decoder.ImageDecoder
 import java.io.IOException
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -350,9 +361,19 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         val bubbleBudget = BubbleRuntimeBudget.fromContext(this, einkMode)
+        val appContext = applicationContext
         val coordinator = BubbleDetectionCoordinator(
             openCachedOnly = { targetBook, targetPage -> store.openCachedOnly(targetBook, targetPage) },
             budget = bubbleBudget,
+            einkMode = einkMode,
+            loadMicroUNetModel = if (!BuildConfig.IS_EINK_EDITION &&
+                !einkMode &&
+                bubbleBudget.tier == BubbleBudgetTier.STANDARD
+            ) {
+                { BubbleDetectorNative.ensureMicroUNetLoadedFromAssets(appContext) }
+            } else {
+                null
+            },
             onCircuitBreakerTripped = { message ->
                 readerScope.launch { toast(message) }
             },
@@ -499,18 +520,30 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             if (outlinesVisible && bubbleOutlinesDp.isNotEmpty()) {
                 ReaderBubbleOutlinesOverlay(bubbleOutlinesDp)
             }
-            // 3. Floating speech-bubble magnifier card (RGBA scoped strictly inside its image box).
-            ReaderBubbleMagnifierOverlay(
-                state = bubblePopupState,
-                onDismiss = { dismissBubblePopup() },
-                onStepPrevious = { stepBubbleAndAlign(-1) },
-                onStepNext = { stepBubbleAndAlign(1) },
-                onToggleZoom = { bubbleController?.toggleZoomMode() },
-                onBackdropTap = { offset -> handleBubbleBackdropTap(offset.x, offset.y, inViewerSpace = false) },
-                imageModifier = bubbleImageModifier,
-                rgbaOverlay = bubbleRgbaOverlay,
-                onOpenPageMenu = bubbleOpenPageMenu,
-            )
+            // 3. Speech-bubble magnifier: default in-place die-cut sticker or classic floating card.
+            if (bubblePopupState?.displayStyle == BubbleDisplayStyle.CLASSIC_CARD) {
+                ReaderBubbleMagnifierOverlay(
+                    state = bubblePopupState,
+                    onDismiss = { dismissBubblePopup() },
+                    onStepPrevious = { stepBubbleAndAlign(-1) },
+                    onStepNext = { stepBubbleAndAlign(1) },
+                    onToggleZoom = { bubbleController?.toggleZoomMode() },
+                    onBackdropTap = { offset -> handleBubbleBackdropTap(offset.x, offset.y, inViewerSpace = false) },
+                    imageModifier = bubbleImageModifier,
+                    rgbaOverlay = bubbleRgbaOverlay,
+                    onOpenPageMenu = bubbleOpenPageMenu,
+                )
+            } else {
+                NaturalBubbleStickerOverlay(
+                    state = bubblePopupState,
+                    onDismiss = { dismissBubblePopup() },
+                    onToggleZoom = { bubbleController?.toggleZoomMode() },
+                    onBackdropTap = { offset -> handleBubbleBackdropTap(offset.x, offset.y, inViewerSpace = false) },
+                    agslImageModifier = bubbleImageModifier,
+                    rgbaOverlay = bubbleRgbaOverlay,
+                    applyMaskedRgbaOnAgsl = activeAgslActive && bubbleRgbaOverlay != null,
+                )
+            }
             // 4. Negative custom-brightness dim overlay ABOVE bubble popup card for eye protection.
             effectConfig?.let { ReaderBrightnessDimOverlay(it) }
             if (!showChrome && !colorTab && status == null && snapshot?.showPageNumber == true && total > 0) {
@@ -1616,6 +1649,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             inspecting = null
         }
         bubbleController?.onConfigChanged(updated.bubbleConfig)
+        if (updated.bubbleConfig.enabled &&
+            updated.bubbleConfig.displayStyle == BubbleDisplayStyle.NATURAL_STICKER &&
+            bubbleCoordinator?.shouldUseMicroUNet() == true
+        ) {
+            readerScope.launch { bubbleCoordinator?.ensureMicroUNetLoadedIfEligible() }
+        }
         refreshBubbleOutlines()
         applyAppearance()
         renderViewer()
@@ -1835,6 +1874,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             readingDirection = BubbleReadingDirection.fromReadingMode(effectiveMode),
             invertLuma = false,
             displayBitmap = workingBitmap,
+            stripTiles = pageHit.stripTiles,
         )
     }
 
@@ -2230,6 +2270,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleController?.colorizeCropBitmap = viewerLut?.let { lut ->
             { bmp: Bitmap -> lut.applyInPlace(bmp) }
         }
+        bubbleController?.applyStickerRgbaTint = if (!einkMode && !activeAgslActive && effects?.colorFilterEnabled == true) {
+            val rgbaSnapshot = effects
+            { bmp: Bitmap -> applyRgbaPaperTintToBitmap(bmp, rgbaSnapshot) }
+        } else {
+            null
+        }
         if (snapshot != null && requestedOrientation != snapshot.orientation.activityFlag) {
             requestedOrientation = snapshot.orientation.activityFlag
         }
@@ -2590,6 +2636,46 @@ internal fun computeBubbleWorkingSampleSize(width: Int, height: Int, maxSide: In
         sample *= 2
     }
     return sample
+}
+
+internal fun applyRgbaPaperTintToBitmap(bitmap: Bitmap, config: ReaderConfigSnapshot) {
+    if (!config.colorFilterEnabled || bitmap.isRecycled || !bitmap.isMutable) return
+    val alpha = config.colorFilterA.coerceIn(0, 255)
+    val legacyMultiply = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+        config.colorFilterBlendMode == ColorFilterBlendMode.MULTIPLY
+    fun component(value: Int): Int {
+        val channel = value.coerceIn(0, 255)
+        return if (legacyMultiply) 255 - ((255 - channel) * alpha / 255f).roundToInt() else channel
+    }
+    val paint = AndroidPaint().apply {
+        color = AndroidColor.argb(
+            if (legacyMultiply) 255 else alpha,
+            component(config.colorFilterR),
+            component(config.colorFilterG),
+            component(config.colorFilterB),
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            blendMode = when (config.colorFilterBlendMode) {
+                ColorFilterBlendMode.DEFAULT -> AndroidBlendMode.SRC_OVER
+                ColorFilterBlendMode.MULTIPLY -> AndroidBlendMode.MULTIPLY
+                ColorFilterBlendMode.SCREEN -> AndroidBlendMode.SCREEN
+                ColorFilterBlendMode.OVERLAY -> AndroidBlendMode.OVERLAY
+                ColorFilterBlendMode.LIGHTEN -> AndroidBlendMode.LIGHTEN
+                ColorFilterBlendMode.DARKEN -> AndroidBlendMode.DARKEN
+            }
+        } else {
+            val mode = when (config.colorFilterBlendMode) {
+                ColorFilterBlendMode.DEFAULT -> PorterDuff.Mode.SRC_OVER
+                ColorFilterBlendMode.MULTIPLY -> PorterDuff.Mode.MULTIPLY
+                ColorFilterBlendMode.SCREEN -> PorterDuff.Mode.SCREEN
+                ColorFilterBlendMode.OVERLAY -> PorterDuff.Mode.OVERLAY
+                ColorFilterBlendMode.LIGHTEN -> PorterDuff.Mode.LIGHTEN
+                ColorFilterBlendMode.DARKEN -> PorterDuff.Mode.DARKEN
+            }
+            xfermode = PorterDuffXfermode(mode)
+        }
+    }
+    AndroidCanvas(bitmap).drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(), paint)
 }
 
 internal fun parseSavedProgress(raw: String): List<ProgressUpdate> {

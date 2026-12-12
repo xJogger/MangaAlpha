@@ -7,6 +7,7 @@ LOCAL_SRC_FILES := \
 	spatial_filter_core.cpp \
 	color_lut_core.cpp \
 	bubble_detector_core.cpp \
+	bubble_micro_unet_core.cpp \
 	bubble_detector_jni.cpp
 LOCAL_CPPFLAGS := -std=c++17 -O3 -Wall -Wextra -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
 LOCAL_LDLIBS := -ljnigraphics -lm
