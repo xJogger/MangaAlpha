@@ -1425,14 +1425,49 @@ def drive_standard_flow(
     }
 
 
+def _is_uiautomator_cli_teardown_fatal(lines: list[str], idx: int, package: str) -> bool:
+    """Return True only for AOSP `uiautomator dump` CLI teardown races outside the app under test."""
+    line = lines[idx]
+    if "FATAL EXCEPTION: UiAutomation" not in line:
+        return False
+    m_pid = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", line)
+    pid = m_pid.group(1) if m_pid else None
+    window = []
+    for follow in lines[idx + 1 : idx + 25]:
+        if pid is not None:
+            m_fpid = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", follow)
+            if m_fpid and m_fpid.group(1) != pid:
+                continue
+        window.append(follow)
+        if len(window) >= 12:
+            break
+    joined = "\n".join(window)
+    if package in joined or "io.github.xjogger" in joined:
+        return False
+    for follow in window:
+        m_proc = re.search(r"Process:\s*([^,\r\n]*)", follow)
+        if m_proc:
+            proc_name = m_proc.group(1).strip()
+            return proc_name in ("", "null", "(null)", "com.android.commands.uiautomator")
+    return "android.app.UiAutomation" in joined or "com.android.commands.uiautomator" in joined or not window
+
+
 def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
     lines = logcat_text.splitlines()
     tail_lines = lines[-4000:] if len(lines) > 4000 else lines
     tail_path.write_text("\n".join(tail_lines) + ("\n" if tail_lines else ""), encoding="utf-8")
 
     anr_re = re.compile(r"ANR in\s+" + re.escape(package) + r"(?:\b|\s|$)")
+    fatal_exceptions = []
+    ignored_uiautomation = 0
+    for idx, ln in enumerate(lines):
+        if "FATAL EXCEPTION" in ln:
+            if _is_uiautomator_cli_teardown_fatal(lines, idx, package):
+                ignored_uiautomation += 1
+            else:
+                fatal_exceptions.append(ln)
     checks = {
-        "fatalExceptions": [ln for ln in lines if "FATAL EXCEPTION" in ln],
+        "fatalExceptions": fatal_exceptions,
         "unsatisfiedLinkErrors": [ln for ln in lines if "UnsatisfiedLinkError" in ln],
         "fatalSignalCount": [ln for ln in lines if "Fatal signal" in ln],
         "sigsegvCount": [ln for ln in lines if "SIGSEGV" in ln],
@@ -1447,6 +1482,7 @@ def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
     return {
         "totalLines": len(lines),
         "fatalExceptions": 0,
+        "ignoredUiAutomationFatals": ignored_uiautomation,
         "unsatisfiedLinkErrors": 0,
         "fatalSignalCount": 0,
         "sigsegvCount": 0,
@@ -1577,7 +1613,27 @@ def run_self_tests() -> int:
                 self.assertEqual(stats["fatalSignalCount"], 0)
                 self.assertEqual(stats["sigsegvCount"], 0)
                 self.assertEqual(stats["anrCount"], 0)
+                self.assertEqual(stats["ignoredUiAutomationFatals"], 0)
                 self.assertEqual(stats["totalLines"], 2)
+
+                uiauto_teardown = (
+                    clean_log
+                    + "12-12 18:51:33.775  2686  2763 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                    + "12-12 18:51:33.775  2686  2763 E AndroidRuntime: Process: (null), PID: 2686\n"
+                    + "12-12 18:51:33.775  2686  2763 E AndroidRuntime: java.lang.RuntimeException: android.os.DeadObjectException\n"
+                    + "12-12 18:51:33.775  2686  2763 E AndroidRuntime: \tat android.app.UiAutomation$IAccessibilityServiceClientImpl.onAccessibilityEvent(UiAutomation.java:1620)\n"
+                )
+                u_stats = analyze_logcat(uiauto_teardown, pkg, tail)
+                self.assertEqual(u_stats["fatalExceptions"], 0)
+                self.assertEqual(u_stats["ignoredUiAutomationFatals"], 1)
+
+                uiauto_in_app = (
+                    clean_log
+                    + "12-12 18:51:33.775  2502  2510 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                    + f"12-12 18:51:33.775  2502  2510 E AndroidRuntime: Process: {pkg}, PID: 2502\n"
+                )
+                with self.assertRaises(RuntimeError):
+                    analyze_logcat(uiauto_in_app, pkg, tail)
 
                 for label, bad_line in (
                     ("sigill_fatal_signal", "04-12 10:00:02.000  2000  2000 F libc    : Fatal signal 4 (SIGILL), code 1 (ILL_ILLOPC), fault addr 0x1234"),
