@@ -37,7 +37,8 @@ inline void rgbToHsvD(double r, double g, double b, double* outH, double* outS, 
 }
 
 inline void hsvToRgbD(double h, double s, double v, double* outR, double* outG, double* outB) noexcept {
-    const double wrapped = fracD(h + 1.0);
+    const double safeH = isfinite(h) ? h : 0.0;
+    const double wrapped = clamp01D(fracD(safeH + 1.0));
     const int sector = static_cast<int>(floor(wrapped * 6.0));
     const double fraction = wrapped * 6.0 - static_cast<double>(sector);
     const double p = v * (1.0 - s);
@@ -91,6 +92,10 @@ inline void evaluateNeeViewColorD(
     double* outR,
     double* outG,
     double* outB) noexcept {
+    r = clamp01D(r);
+    g = clamp01D(g);
+    b = clamp01D(b);
+
     // 1. Level (NeeView LevelEffect.fx)
     if (p.levelEnabled) {
         r = evaluateLevelChannel(r, p);

@@ -1364,6 +1364,56 @@ int testScratchBudgetAndColumnTiling() noexcept {
     return failures;
 }
 
+int testNonFiniteColorInputs() {
+    printf("[Test] Non-finite RGB inputs (NaN / +-Inf) in evaluateNeeViewColor\n");
+    int failures = 0;
+    ColorFilterParams p{};
+    p.hsvEnabled = true;
+    p.hsvHue = 45.0f;
+    p.hsvSaturation = 25.0f;
+    p.hsvValue = 15.0f;
+    p.colorSelectEnabled = true;
+    p.colorSelectHue = 120.0f;
+    p.colorSelectRange = 30.0f;
+    p.colorSelectCurve = 10.0f;
+    p.monochromeEnabled = true;
+    p.colorToneEnabled = true;
+
+    const float badVals[5] = {
+        NAN,
+        INFINITY,
+        -INFINITY,
+        -1.0e30f,
+        1.0e30f,
+    };
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            float outR = -1.0f, outG = -1.0f, outB = -1.0f;
+            evaluateNeeViewColor(badVals[i], badVals[j], 0.5f, p, &outR, &outG, &outB);
+            if (!(outR >= 0.0f && outR <= 1.0f && outG >= 0.0f && outG <= 1.0f && outB >= 0.0f && outB <= 1.0f)) {
+                fprintf(stderr, "  FAIL non-finite RGB (%d,%d) -> (%f,%f,%f)\n", i, j, outR, outG, outB);
+                ++failures;
+            }
+        }
+    }
+    // Also test ColorSelect-only (levelEnabled=false, hsvEnabled=false), the exact fuzzer crash path.
+    ColorFilterParams csOnly{};
+    csOnly.colorSelectEnabled = true;
+    csOnly.colorSelectHue = 15.0f;
+    csOnly.colorSelectRange = 10.0f;
+    csOnly.colorSelectCurve = 10.0f;
+    for (int i = 0; i < 5; ++i) {
+        float outR = -1.0f, outG = -1.0f, outB = -1.0f;
+        evaluateNeeViewColor(badVals[i], INFINITY, 0.0f, csOnly, &outR, &outG, &outB);
+        if (!(outR >= 0.0f && outR <= 1.0f && outG >= 0.0f && outG <= 1.0f && outB >= 0.0f && outB <= 1.0f)) {
+            fprintf(stderr, "  FAIL colorSelect non-finite RGB (%d) -> (%f,%f,%f)\n", i, outR, outG, outB);
+            ++failures;
+        }
+    }
+    printf("  non-finite RGB guard                   : %s\n", failures == 0 ? "PASS" : "FAIL");
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1394,6 +1444,7 @@ int main(int argc, char** argv) {
     failures += testWebtoonSeamlessSplit();
     failures += testCancellation();
     failures += testScratchBudgetAndColumnTiling();
+    failures += testNonFiniteColorInputs();
 
     JsonValue::destroy(root);
 
