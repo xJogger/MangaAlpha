@@ -165,6 +165,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Kobo offline compatibility endpoints requested at the origin root
+		// after Kobo firmware strips the /kobo/{token} prefix.
+		if status, payload, ok := matchKoboRootCompatPath(p); ok &&
+			s.store.BoolSetting(r.Context(), "kobo_offline_compat_enabled", true) {
+			writeKoboCompatResponse(w, r, status, payload)
+			return
+		}
+
 		// 3. Claimed state: try authenticating incoming credentials.
 		principal, authed, basicRateLimited, basicRetryAfter := s.authenticateRequest(r)
 

@@ -1169,9 +1169,11 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 		res["deals"] != wantBase+"/v1/deals" ||
 		res["tags"] != wantBase+"/v1/library/tags" ||
 		res["library_items"] != wantBase+"/v1/user/library" ||
-		res["reading_services_host"] != wantBase {
-		t.Fatalf("offline self-hosted mode did not rewrite auxiliary endpoints to local base: device_refresh=%q get_tests_request=%q post_analytics_event=%q library_items=%q reading_services_host=%q",
-			res["device_refresh"], res["get_tests_request"], res["post_analytics_event"], res["library_items"], res["reading_services_host"])
+		res["dictionary_host"] != wantBase ||
+		res["userguide_host"] != wantBase ||
+		res["reading_services_host"] != wantOrigin {
+		t.Fatalf("offline self-hosted mode did not rewrite auxiliary endpoints properly: device_refresh=%q get_tests_request=%q post_analytics_event=%q library_items=%q dictionary_host=%q userguide_host=%q reading_services_host=%q",
+			res["device_refresh"], res["get_tests_request"], res["post_analytics_event"], res["library_items"], res["dictionary_host"], res["userguide_host"], res["reading_services_host"])
 	}
 
 	// Reject invalid kobo_compat_host values.
@@ -1195,9 +1197,11 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 		res["get_tests_request"] != "https://kb.malpha.cc/v1/analytics/gettests" ||
 		res["post_analytics_event"] != "https://kb.malpha.cc/v1/analytics/event" ||
 		res["tags"] != "https://kb.malpha.cc/v1/library/tags" ||
+		res["dictionary_host"] != "https://kb.malpha.cc" ||
+		res["userguide_host"] != "https://kb.malpha.cc" ||
 		res["reading_services_host"] != "https://kb.malpha.cc" {
-		t.Fatalf("compat host mode did not rewrite auxiliary endpoints: device_refresh=%q tags=%q reading_services_host=%q",
-			res["device_refresh"], res["tags"], res["reading_services_host"])
+		t.Fatalf("compat host mode did not rewrite auxiliary endpoints: device_refresh=%q tags=%q dictionary_host=%q userguide_host=%q reading_services_host=%q",
+			res["device_refresh"], res["tags"], res["dictionary_host"], res["userguide_host"], res["reading_services_host"])
 	}
 
 	// Offline compat disabled mode: keeps official Kobo domains for auxiliary endpoints, still returns 120+ keys + core local endpoints.
@@ -1212,9 +1216,11 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 		res["get_tests_request"] != "https://storeapi.kobo.com/v1/analytics/gettests" ||
 		res["post_analytics_event"] != "https://storeapi.kobo.com/v1/analytics/event" ||
 		res["library_items"] != "https://storeapi.kobo.com/v1/user/library" ||
+		res["dictionary_host"] != "https://ereaderfiles.kobo.com" ||
+		res["userguide_host"] != "https://ereaderfiles.kobo.com" ||
 		res["reading_services_host"] != "https://readingservices.kobo.com" {
-		t.Fatalf("offline disabled mode did not preserve official Kobo domains: device_refresh=%q library_items=%q reading_services_host=%q",
-			res["device_refresh"], res["library_items"], res["reading_services_host"])
+		t.Fatalf("offline disabled mode did not preserve official Kobo domains: device_refresh=%q library_items=%q dictionary_host=%q userguide_host=%q reading_services_host=%q",
+			res["device_refresh"], res["library_items"], res["dictionary_host"], res["userguide_host"], res["reading_services_host"])
 	}
 
 	// Unknown routes & stub routes always return 200 OK for valid tokens, and 401 for invalid tokens.
@@ -1632,8 +1638,8 @@ VALUES('metacomic','metas','metawd','/Meta Series/01.cbz','metas','','01.cbz',?,
 	}
 	dls := meta["DownloadUrls"].([]any)
 	dl0 := dls[0].(map[string]any)
-	if dl0["Format"] != "KEPUB" || int(dl0["Size"].(float64)) != len(cbzBytes) {
-		t.Fatalf("cold DownloadUrls[0] = %+v, want Format=KEPUB Size=%d", dl0, len(cbzBytes))
+	if dl0["Format"] != "EPUB3FL" || int(dl0["Size"].(float64)) != len(cbzBytes) {
+		t.Fatalf("cold DownloadUrls[0] = %+v, want Format=EPUB3FL Size=%d", dl0, len(cbzBytes))
 	}
 
 	// Explicit GET converts and caches the KePub on disk.
@@ -1654,8 +1660,8 @@ VALUES('metacomic','metas','metawd','/Meta Series/01.cbz','metas','','01.cbz',?,
 	}
 	metaList := koboTestDecode[[]map[string]any](t, metaRec)
 	warmDL := metaList[0]["DownloadUrls"].([]any)[0].(map[string]any)
-	if warmDL["Format"] != "KEPUB" || int(warmDL["Size"].(float64)) != kepubSize {
-		t.Fatalf("cached metadata DownloadUrls[0] = %+v, want Format=KEPUB Size=%d", warmDL, kepubSize)
+	if warmDL["Format"] != "EPUB3FL" || int(warmDL["Size"].(float64)) != kepubSize {
+		t.Fatalf("cached metadata DownloadUrls[0] = %+v, want Format=EPUB3FL Size=%d", warmDL, kepubSize)
 	}
 	warmSync := f.request("GET", devicePath+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": koboCursor("force-full")}, 200)
 	warmSyncMeta := koboTestDecode[[]map[string]any](t, warmSync)[0]["NewEntitlement"].(map[string]any)["BookMetadata"].(map[string]any)
@@ -1774,4 +1780,336 @@ func TestKoboThumbnailAllBranchesOutputJPEG(t *testing.T) {
 	})
 	libPNGRec := f.request("GET", devicePath+"/v1/books/comic:"+book.ID+"/thumbnail/300/400/false/image.jpg", "", nil, nil, 200)
 	assertValidJPEG(t, libPNGRec)
+}
+
+func TestKoboOfflineCompatEreader404ReadingServicesAndOIDC(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	devicePath, deviceID := f.createDevice(owner, map[string]any{"name": "Offline Compat Device"})
+	wantOrigin := "http://kobo.example.test"
+	wantBase := wantOrigin + devicePath
+
+	// 1. Static font/userguide/dictionary paths MUST return 404 both inside /kobo/{token}
+	// (never falling into koboFallbackOK 200 {}) and at root when offline compat is enabled
+	// (never redirecting 302/307 to /login).
+	static404Paths := []string{
+		"/ereader",
+		"/ereader/",
+		"/ereader/fonts/kobo-serif.ttf",
+		"/userguide",
+		"/userguide/en/guide.pdf",
+		"/dictionaries",
+		"/dictionaries/dicthtml-en.zip",
+	}
+	for _, p := range static404Paths {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+			recKobo := f.request(method, devicePath+p, "", nil, nil, http.StatusNotFound)
+			if strings.TrimSpace(recKobo.Body.String()) == "{}" {
+				t.Fatalf("%s %s%s unexpectedly returned koboFallbackOK JSON", method, devicePath, p)
+			}
+			f.request(method, "/kobo/invalid-token"+p, "", nil, nil, http.StatusUnauthorized)
+
+			recRoot := f.request(method, p, "", nil, nil, http.StatusNotFound)
+			if recRoot.Header().Get("Location") != "" {
+				t.Fatalf("root %s %s redirected to %q instead of 404", method, p, recRoot.Header().Get("Location"))
+			}
+			if recRoot.Header().Get("Cache-Control") != "private, no-store" || recRoot.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("root %s %s missing no-store/no-referrer headers: cc=%q rp=%q",
+					method, p, recRoot.Header().Get("Cache-Control"), recRoot.Header().Get("Referrer-Policy"))
+			}
+		}
+	}
+
+	// 2. Reading Services stateless compatibility endpoints work both at root (no auth) and under /kobo/{token},
+	// discard oversized bodies safely, and NEVER relax auth on Komga /api/v1/* or /api/v2/* routes.
+	rsCases := []struct {
+		method string
+		path   string
+		body   string
+		want   string
+	}{
+		{http.MethodGet, "/api/v3/content/checkforchanges", "", `[]`},
+		{http.MethodPost, "/api/v3/content/checkforchanges", `{"syncToken":"x"}`, `[]`},
+		{http.MethodGet, "/api/v3/content/book-123/annotations", "", `{"annotations":[]}`},
+		{http.MethodPatch, "/api/v3/content/book-123/annotations", `{"updatedAnnotations":[]}`, `{"annotations":[]}`},
+		{http.MethodGet, "/api/v3/content/book-123/annotations/ann-9/attachments", "", `{}`},
+		{http.MethodPost, "/api/v3/content/book-123/annotations/ann-9/attachments/blob.png", strings.Repeat("A", 128<<10), `{}`},
+		{http.MethodPost, "/api/v1/ReadingSessions", `{"ReadingSessions":[{"Id":"s1"}]}`, `{"result":"Success"}`},
+		{http.MethodGet, "/api/v1/ReadingSessions", "", `{"result":"Success"}`},
+		{http.MethodGet, "/api/UserStorage/Metadata", "", `[]`},
+		{http.MethodGet, "/api/UserStorage/Metadata/sync/items", "", `[]`},
+	}
+	for _, tc := range rsCases {
+		for _, target := range []string{tc.path, devicePath + tc.path} {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			rec := f.request(tc.method, target, "", body, nil, http.StatusOK)
+			if strings.TrimSpace(rec.Body.String()) != tc.want {
+				t.Fatalf("%s %s body = %q, want %q", tc.method, target, rec.Body.String(), tc.want)
+			}
+			if rec.Header().Get("Cache-Control") != "private, no-store" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("%s %s missing security headers: cc=%q rp=%q",
+					tc.method, target, rec.Header().Get("Cache-Control"), rec.Header().Get("Referrer-Policy"))
+			}
+		}
+		f.request(tc.method, "/kobo/invalid-token"+tc.path, "", nil, nil, http.StatusUnauthorized)
+	}
+
+	// Non-matching root Reading Services variants and adjacent Komga API endpoints MUST stay 401.
+	for _, protected := range []string{
+		"/api/v3/content//annotations",
+		"/api/v3/content/book-123/annotations/extra",
+		"/api/v3/content/book-123/sub/annotations",
+		"/api/v3/content/book-123/annotations//attachments",
+		"/api/UserStorage/MetadataOther",
+		"/api/v1/books",
+		"/api/v1/series",
+		"/api/v1/libraries",
+		"/api/v1/readlists",
+		"/api/v2/users/me",
+	} {
+		f.request(http.MethodGet, protected, "", nil, nil, http.StatusUnauthorized)
+	}
+
+	// 3. OIDC offline stubs under /kobo/{token}.
+	oidcRec := f.request(http.MethodGet, devicePath+"/.well-known/openid-configuration", "", nil, nil, http.StatusOK)
+	oidc := koboTestDecode[map[string]string](t, oidcRec)
+	if oidc["authorization_endpoint"] != wantBase+"/oauth/authorize" ||
+		oidc["token_endpoint"] != wantBase+"/oauth/token" ||
+		oidc["userinfo_endpoint"] != wantBase+"/oauth/userinfo" {
+		t.Fatalf("unexpected OIDC configuration: %+v", oidc)
+	}
+	f.request(http.MethodGet, "/kobo/invalid-token/.well-known/openid-configuration", "", nil, nil, http.StatusUnauthorized)
+
+	authOK := f.request(http.MethodGet, devicePath+"/oauth/authorize?state=abc-123_XYZ", "", nil, nil, http.StatusFound)
+	if got := authOK.Header().Get("Location"); got != "kobo://UserAuthenticated?code=offline&state=abc-123_XYZ" {
+		t.Fatalf("oauth authorize Location = %q, want kobo://UserAuthenticated?code=offline&state=abc-123_XYZ", got)
+	}
+	authCRLF := f.request(http.MethodGet, devicePath+"/oauth/authorize?state=ok%0d%0aSet-Cookie:%20evil=1%20%E4%B8%AD%E6%96%87", "", nil, nil, http.StatusFound)
+	loc := authCRLF.Header().Get("Location")
+	if !strings.HasPrefix(loc, "kobo://UserAuthenticated?code=offline&state=") {
+		t.Fatalf("unexpected sanitized redirect Location: %q", loc)
+	}
+	if strings.ContainsAny(loc, "\r\n ") || authCRLF.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("CRLF/space header injection leaked in Location=%q Set-Cookie=%q", loc, authCRLF.Header().Get("Set-Cookie"))
+	}
+	if strings.Contains(loc, "中文") || !strings.Contains(loc, "%E4%B8%AD%E6%96%87") {
+		t.Fatalf("non-ASCII state was not QueryEscaped: %q", loc)
+	}
+	f.request(http.MethodGet, "/kobo/invalid-token/oauth/authorize?state=ok", "", nil, nil, http.StatusUnauthorized)
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		tokRec := f.request(method, devicePath+"/oauth/token", "", strings.NewReader("grant_type=authorization_code"), nil, http.StatusOK)
+		tok := koboTestDecode[map[string]any](t, tokRec)
+		if tok["access_token"] != "offline" || tok["refresh_token"] != "offline" ||
+			tok["expires_in"].(float64) != 31536000 || tok["token_type"] != "Bearer" {
+			t.Fatalf("%s /oauth/token unexpected payload: %+v", method, tok)
+		}
+		f.request(method, "/kobo/invalid-token/oauth/token", "", nil, nil, http.StatusUnauthorized)
+	}
+
+	userInfoRec := f.request(http.MethodGet, devicePath+"/oauth/userinfo", "", nil, nil, http.StatusOK)
+	userInfo := koboTestDecode[map[string]string](t, userInfoRec)
+	if userInfo["sub"] != deviceID {
+		t.Fatalf("/oauth/userinfo sub = %q, want %q", userInfo["sub"], deviceID)
+	}
+	f.request(http.MethodGet, "/kobo/invalid-token/oauth/userinfo", "", nil, nil, http.StatusUnauthorized)
+
+	// 4. Disabling kobo_offline_compat_enabled stops intercepting root compat paths:
+	// Reading Services API paths return 401 and /ereader|/userguide|/dictionaries redirect to /login.
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{"kobo_offline_compat_enabled": false}, http.StatusOK)
+	for _, tc := range rsCases {
+		f.request(tc.method, tc.path, "", nil, nil, http.StatusUnauthorized)
+	}
+	for _, p := range []string{"/ereader/fonts/kobo-serif.ttf", "/userguide/en/guide.pdf", "/dictionaries/dicthtml-en.zip"} {
+		rec := f.request(http.MethodGet, p, "", nil, nil, http.StatusTemporaryRedirect)
+		if !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+			t.Fatalf("disabled compat root %s redirected to %q, want /login", p, rec.Header().Get("Location"))
+		}
+		// Inside /kobo/{token}, font/userguide/dictionary paths still return 404 (never 200 {}).
+		f.request(http.MethodGet, devicePath+p, "", nil, nil, http.StatusNotFound)
+	}
+}
+
+func TestKoboSeriesMetadataFormatsAndCacheKeyIsolation(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	const owner = "fixture-owner"
+	root := f.t.TempDir()
+	if err := f.store.UpsertLibrary(t.Context(), database.Library{
+		ID: "mlib", Name: "Meta Lib", ProviderType: database.ProviderLocal, RootPath: root, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cbzRaw := koboFixtureZip(t, map[string][]byte{"1.png": koboFixturePNG(t)})
+	epubRaw := koboFixtureEPUB(t)
+	for name, content := range map[string][]byte{
+		"vol2_5.cbz":        cbzRaw,
+		"vol0.cbz":          cbzRaw,
+		"comic_book.epub":   epubRaw,
+		"reflow_book.epub":  epubRaw,
+		"reflow.kepub.epub": epubRaw,
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('mseries','mlib','ms','Folder Series Name','Folder Series Name',5,?,?,'scan')`, now, now)
+	f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,epub_layout,created_at,updated_at,seen_scan_id) VALUES
+('b_cbz','mseries','mlib','vol2_5.cbz','','Vol 2.5.cbz',?,'',2.5,'unknown',?,?,'scan'),
+('b_zero','mseries','mlib','vol0.cbz','','Special.cbz',?,'',0,'unknown',?,?,'scan'),
+('b_comic_epub','mseries','mlib','comic_book.epub','','Comic.epub',?,'',1,'comic',?,?,'scan'),
+('b_reflow_epub','mseries','mlib','reflow_book.epub','','Novel.epub',?,'',2,'reflow',?,?,'scan'),
+('b_reflow_kepub','mseries','mlib','reflow.kepub.epub','','Novel.kepub.epub',?,'',3,'unknown',?,?,'scan')`,
+		len(cbzRaw), now, now,
+		len(cbzRaw), now, now,
+		len(epubRaw), now, now,
+		len(epubRaw), now, now,
+		len(epubRaw), now, now)
+
+	col := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/api/v1/collections", owner,
+		map[string]any{"name": "Meta Format Col", "seriesIds": []string{"mseries"}}, http.StatusOK))
+	f.jsonRequest(http.MethodPatch, "/api/v1/collections/"+col["id"].(string), owner, map[string]bool{"koboSync": true}, http.StatusNoContent)
+
+	// Also upload a /kobo-send book to confirm upload format stays KEPUB and omits Series.
+	uploadResp := koboTestDecode[map[string]any](t, f.upload(owner, bytes.NewReader(epubRaw), "", http.StatusCreated))
+	uploadAlias := database.KoboAliasID("upload", uploadResp["id"].(string))
+
+	devicePath, deviceID := f.createDevice(owner, map[string]any{"name": "Format Device"})
+	dev, err := f.store.KoboDeviceByID(t.Context(), deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bookCBZ, err := f.store.BookByID(t.Context(), "b_cbz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheKeyBefore := kobo.ComicCacheKey(bookCBZ, dev)
+
+	// Download CBZ once so its .kepub.epub is cached on disk.
+	f.request(http.MethodGet, devicePath+"/v1/books/comic:b_cbz/download", "", nil, nil, http.StatusOK)
+	cachedPathBefore, ok := f.server.kobo.Cache.Get(cacheKeyBefore)
+	if !ok {
+		t.Fatal("expected downloaded comic to be cached under kobo.ComicCacheKey")
+	}
+
+	// Initial sync before series_metadata exists: Series.Name falls back to folder name, formats match rules.
+	sync1 := f.request(http.MethodGet, devicePath+"/v1/library/sync", "", nil, nil, http.StatusOK)
+	cursor1 := sync1.Header().Get("x-kobo-synctoken")
+	byID := map[string]map[string]any{}
+	for _, entry := range koboTestDecode[[]map[string]any](t, sync1) {
+		ne := entry["NewEntitlement"].(map[string]any)
+		m := ne["BookMetadata"].(map[string]any)
+		byID[m["EntitlementId"].(string)] = m
+	}
+
+	wantSeriesID := database.KoboAliasID("series", "mseries")
+	hex32 := regexp.MustCompile(`^[0-9a-f]{32}$`)
+	if !hex32.MatchString(wantSeriesID) {
+		t.Fatalf("series alias ID %q is not 32-char hex", wantSeriesID)
+	}
+
+	checkFormat := func(bookID, want string) {
+		t.Helper()
+		alias := database.KoboAliasID("comic", bookID)
+		m := byID[alias]
+		if m == nil {
+			t.Fatalf("missing synced metadata for %s (%s)", bookID, alias)
+		}
+		got := m["DownloadUrls"].([]any)[0].(map[string]any)["Format"].(string)
+		if got != want {
+			t.Fatalf("book %s Format = %q, want %q", bookID, got, want)
+		}
+	}
+	checkFormat("b_cbz", "EPUB3FL")
+	checkFormat("b_zero", "EPUB3FL")
+	checkFormat("b_comic_epub", "EPUB3FL")
+	checkFormat("b_reflow_epub", "EPUB3")
+	checkFormat("b_reflow_kepub", "KEPUB")
+
+	uploadMeta := byID[uploadAlias]
+	if uploadMeta["DownloadUrls"].([]any)[0].(map[string]any)["Format"] != "KEPUB" {
+		t.Fatalf("upload Format = %v, want KEPUB", uploadMeta["DownloadUrls"])
+	}
+	if _, hasSeries := uploadMeta["Series"]; hasSeries {
+		t.Fatalf("upload metadata should not have Series: %+v", uploadMeta["Series"])
+	}
+
+	cbzMeta := byID[database.KoboAliasID("comic", "b_cbz")]
+	seriesObj := cbzMeta["Series"].(map[string]any)
+	if seriesObj["Id"] != wantSeriesID || seriesObj["Name"] != "Folder Series Name" ||
+		seriesObj["Number"] != "2.5" || seriesObj["NumberFloat"].(float64) != 2.5 {
+		t.Fatalf("unexpected fallback Series object: %+v", seriesObj)
+	}
+	if cbzMeta["Language"] != "en" {
+		t.Fatalf("empty language should default to en, got %v", cbzMeta["Language"])
+	}
+	zeroSeriesObj := byID[database.KoboAliasID("comic", "b_zero")]["Series"].(map[string]any)
+	if _, hasNum := zeroSeriesObj["Number"]; hasNum {
+		t.Fatalf("NumberSort=0 should omit Number/NumberFloat: %+v", zeroSeriesObj)
+	}
+	if _, hasNumFloat := zeroSeriesObj["NumberFloat"]; hasNumFloat {
+		t.Fatalf("NumberSort=0 should omit NumberFloat: %+v", zeroSeriesObj)
+	}
+
+	// Insert series_metadata with scraped title, duplicate authors, summary, language:
+	// must trigger metadata refresh on next sync WITHOUT changing ComicCacheKey!
+	f.sql(`INSERT INTO series_metadata(series_id,title,authors_json,summary,language,updated_at)
+VALUES('mseries','Scraped Series Title','[{"name":"Author One","role":"writer"},{"name":"Author One","role":"artist"},{"name":"Author Two","role":"penciller"}]','Exciting adventure story.','ja',?)`, now)
+
+	bookCBZAfter, err := f.store.BookByID(t.Context(), "b_cbz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey := kobo.ComicCacheKey(bookCBZAfter, dev); gotKey != cacheKeyBefore {
+		t.Fatalf("ComicCacheKey changed after series_metadata edit: before=%+v after=%+v", cacheKeyBefore, gotKey)
+	}
+	if cachedPathAfter, ok := f.server.kobo.Cache.Get(cacheKeyBefore); !ok || cachedPathAfter != cachedPathBefore {
+		t.Fatalf("cached .kepub.epub lost after series_metadata edit: ok=%v path=%q want %q", ok, cachedPathAfter, cachedPathBefore)
+	}
+
+	sync2 := f.request(http.MethodGet, devicePath+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": cursor1}, http.StatusOK)
+	sync2Entries := koboTestDecode[[]map[string]any](t, sync2)
+	if len(sync2Entries) != 5 {
+		t.Fatalf("expected 5 refreshed comic entitlements after series_metadata update, got %d", len(sync2Entries))
+	}
+	var refreshedMeta map[string]any
+	cbzAlias := database.KoboAliasID("comic", "b_cbz")
+	for _, e := range sync2Entries {
+		ne, ok := e["NewEntitlement"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected NewEntitlement for metadata refresh, got %+v", e)
+		}
+		m := ne["BookMetadata"].(map[string]any)
+		if m["EntitlementId"] == cbzAlias {
+			refreshedMeta = m
+		}
+	}
+	if refreshedMeta == nil {
+		t.Fatalf("missing refreshed metadata for %s in sync2", cbzAlias)
+	}
+
+	// Also verify GET /v1/library/{id}/metadata matches sync output identically.
+	singleRec := f.request(http.MethodGet, devicePath+"/v1/library/"+cbzAlias+"/metadata", "", nil, nil, http.StatusOK)
+	singleMeta := koboTestDecode[[]map[string]any](t, singleRec)[0]
+	for label, m := range map[string]map[string]any{"sync": refreshedMeta, "metadata": singleMeta} {
+		if m["Description"] != "Exciting adventure story." || m["Language"] != "ja" {
+			t.Fatalf("%s Description=%v Language=%v", label, m["Description"], m["Language"])
+		}
+		contribs := m["Contributors"].([]any)
+		if len(contribs) != 2 || contribs[0] != "Author One" || contribs[1] != "Author Two" {
+			t.Fatalf("%s Contributors = %+v, want [Author One Author Two]", label, contribs)
+		}
+		roles := m["ContributorRoles"].([]any)
+		if len(roles) != 2 || roles[0].(map[string]any)["Name"] != "Author One" || roles[1].(map[string]any)["Name"] != "Author Two" {
+			t.Fatalf("%s ContributorRoles = %+v", label, roles)
+		}
+		so := m["Series"].(map[string]any)
+		if so["Id"] != wantSeriesID || so["Name"] != "Scraped Series Title" || so["Number"] != "2.5" || so["NumberFloat"].(float64) != 2.5 {
+			t.Fatalf("%s Series = %+v", label, so)
+		}
+	}
 }

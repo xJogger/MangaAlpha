@@ -113,9 +113,13 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 		if device.CropMargins {
 			bounds = cropComicMargins(src)
 		}
-		for _, part := range comicParts(bounds, device.SpreadMode, direction) {
+		parts := comicParts(bounds, device.SpreadMode, direction)
+		for _, part := range parts {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if device.CropMargins && len(parts) > 1 {
+				part.bounds = cropComicMargins(comicPartImage{Image: src, bounds: part.bounds})
 			}
 			img := processComicImage(src, part, model, device)
 			pageMap = append(pageMap, sourcePage)
@@ -185,7 +189,7 @@ func writeComicPage(zw *zip.Writer, number int, img image.Image, direction strin
 	}
 	width, height := img.Bounds().Dx(), img.Bounds().Dy()
 	xhtml := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>html,body{margin:0;padding:0}img{display:block}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.jpg" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
+<html xmlns="http://www.w3.org/1999/xhtml" dir="%s"><head><title>%d</title><meta name="viewport" content="width=%d, height=%d"/><style>@page{margin:0}html,body{margin:0;padding:0;width:100%%;height:100%%;text-align:center}img{display:block;margin:0 auto}</style></head><body><div id="book-columns"><div id="book-inner"><span class="koboSpan" id="kobo.1.1"><img src="images/%d.jpg" width="%d" height="%d" alt="Page %d"/></span></div></div></body></html>`,
 		direction, number, width, height, number, width, height, number)
 	return writeEPUBEntry(zw, fmt.Sprintf("OEBPS/page-%d.xhtml", number), xhtml)
 }
@@ -220,7 +224,7 @@ func writeComicPackage(zw *zip.Writer, meta ComicMeta, count int, direction stri
 		fmt.Fprintf(&spine, `<itemref idref="page%d"/>`, n)
 	}
 	opf := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">%s</dc:identifier><dc:title>%s</dc:title><dc:language>%s</dc:language>%s</manifest><spine toc="ncx" page-progression-direction="%s">%s</spine></package>`, id, title, xmlText(meta.Language), manifest.String(), direction, spine.String())
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" prefix="rendition: http://www.idpf.org/vocab/rendition/#"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">%s</dc:identifier><dc:title>%s</dc:title><dc:language>%s</dc:language>%s</manifest><spine toc="ncx" page-progression-direction="%s">%s</spine></package>`, id, title, xmlText(meta.Language), manifest.String(), direction, spine.String())
 	if err := writeEPUBEntry(zw, "OEBPS/content.opf", opf); err != nil {
 		return err
 	}

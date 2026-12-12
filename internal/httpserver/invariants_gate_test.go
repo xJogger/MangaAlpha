@@ -265,6 +265,34 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 		t.Fatalf("kobo_sync.go must not call EnqueueComics during library/sync")
 	}
 
+	// 3b. kobo.go must delegate ComicCacheKey to internal/kobo (single source of truth)
+	// and register 404 static paths, Reading Services stubs, and OIDC stubs before koboFallbackOK.
+	koboPath := filepath.Join(repoRoot, "internal", "httpserver", "kobo.go")
+	koboRaw, err := os.ReadFile(koboPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", koboPath, err)
+	}
+	koboSrc := string(koboRaw)
+	if strings.Contains(koboSrc, "func koboComicCacheKey(") {
+		t.Fatalf("kobo.go must use kobo.ComicCacheKey instead of duplicating koboComicCacheKey")
+	}
+	fallbackIdx := strings.Index(koboSrc, `r.HandleFunc("/*", s.koboFallbackOK)`)
+	if fallbackIdx < 0 {
+		t.Fatalf("kobo.go missing koboFallbackOK catch-all registration")
+	}
+	for _, wantBeforeFallback := range []string{
+		`r.HandleFunc("/ereader"`,
+		`r.HandleFunc("/userguide"`,
+		`r.HandleFunc("/dictionaries"`,
+		`r.HandleFunc("/api/v1/ReadingSessions"`,
+		`r.Get("/.well-known/openid-configuration"`,
+	} {
+		idx := strings.Index(koboSrc, wantBeforeFallback)
+		if idx < 0 || idx > fallbackIdx {
+			t.Fatalf("kobo.go must register %s before koboFallbackOK", wantBeforeFallback)
+		}
+	}
+
 	// 4. Non-test production Go files under internal/ (except internal/database/tx.go)
 	// must route main-DB write transactions through Store.WithTx instead of calling .DB().BeginTx(.
 	internalDir := filepath.Join(repoRoot, "internal")

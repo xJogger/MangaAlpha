@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,12 +91,64 @@ func comicTitle(book database.Book) string {
 	return database.StripArchiveExt(book.Name)
 }
 
-func comicKey(book database.Book, device database.KoboDevice) CacheKey {
-	revision := hashRevision(archive.BookVersion(book), comicTitle(book))
+// ComicCacheKey returns the unified conversion cache key for a comic book and
+// device profile. Series display metadata (title, authors, summary, language,
+// sort number) is intentionally excluded so metadata edits never invalidate
+// cached .kepub.epub artifacts on disk.
+func ComicCacheKey(book database.Book, device database.KoboDevice) CacheKey {
+	revision := hashRevision(archive.BookVersion(book), comicTitle(book), "comic-kepub-v2")
 	if ComicSplitsSpreads(device) {
-		revision = hashRevision(revision, "comic-page-map-v1")
+		revision = hashRevision(revision, "comic-page-map-v2")
 	}
 	return CacheKey{BookID: book.ID, ProfileHash: ProfileHash(device), Revision: revision}
+}
+
+// ComicDownloadFormat returns the Kobo DownloadUrls.Format value for a catalog book.
+func ComicDownloadFormat(book database.Book) string {
+	if !archive.IsEPUB(book.Name) {
+		return "EPUB3FL"
+	}
+	if book.EPUBLayout == database.EPUBLayoutComic {
+		return "EPUB3FL"
+	}
+	if archive.IsKEPUBFileName(book.Name) {
+		return "KEPUB"
+	}
+	return "EPUB3"
+}
+
+func normalizeKoboAuthors(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, author := range raw {
+		name := strings.TrimSpace(author)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
+}
+
+func comicMetadataFingerprint(book database.Book, meta database.KoboSeriesMeta) string {
+	authors := normalizeKoboAuthors(meta.Authors)
+	authorsJSON, _ := json.Marshal(authors)
+	return hashRevision(
+		"kobo-meta-v2",
+		strings.TrimSpace(meta.Title),
+		string(authorsJSON),
+		strings.TrimSpace(meta.Summary),
+		strings.TrimSpace(meta.Language),
+		strconv.FormatFloat(book.NumberSort, 'f', -1, 64),
+		ComicDownloadFormat(book),
+	)
 }
 
 // CachedComicPageMap maps generated pages (slice index + 1) to source pages.
@@ -114,7 +167,7 @@ func (s *Service) CachedComicPageMaps(ctx context.Context, books []database.Book
 		if !ComicSplitsSpreads(device) && book.PageCount > 0 {
 			continue
 		}
-		key := comicKey(book, device)
+		key := ComicCacheKey(book, device)
 		name := key.filename()
 		keys[name] = key
 		names = append(names, name)
@@ -223,7 +276,7 @@ func (s *Service) EnsureComic(ctx context.Context, deviceID, bookID string) (str
 }
 
 func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book database.Book, explicit bool) Job {
-	key := comicKey(book, device)
+	key := ComicCacheKey(book, device)
 	scope, _ := database.UserScopeFromContext(ctx)
 	return Job{Key: key, Convert: func(ctx context.Context, out io.Writer, wait func(context.Context) error) error {
 		ctx = database.WithUserScope(ctx, scope)
@@ -243,7 +296,7 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 		if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(currentBook.LibraryID) {
 			return sql.ErrNoRows
 		}
-		if comicKey(currentBook, currentDevice) != key {
+		if ComicCacheKey(currentBook, currentDevice) != key {
 			return errors.New("Kobo book or conversion profile changed")
 		}
 		model, err := ResolveModel(currentDevice)
@@ -257,7 +310,24 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 		if currentBook.FileModifiedAt != nil {
 			modified = *currentBook.FileModifiedAt
 		}
-		return convertComicToKepub(ctx, out, ComicMeta{ID: currentBook.ID, Title: comicTitle(currentBook), Modified: modified}, currentDevice, source, wait,
+		var author, language string
+		if currentBook.SeriesID != "" {
+			if metas, metaErr := s.store.KoboSeriesMetaByIDs(ctx, []string{currentBook.SeriesID}); metaErr == nil {
+				if sm, ok := metas[currentBook.SeriesID]; ok {
+					author = strings.Join(normalizeKoboAuthors(sm.Authors), ", ")
+					language = strings.TrimSpace(sm.Language)
+				}
+			} else if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		return convertComicToKepub(ctx, out, ComicMeta{
+			ID:       currentBook.ID,
+			Title:    comicTitle(currentBook),
+			Author:   author,
+			Language: language,
+			Modified: modified,
+		}, currentDevice, source, wait,
 			func(pages []int) error {
 				return s.store.SaveKoboComicPageMap(ctx, key.filename(), currentBook.ID, pages)
 			})
@@ -273,6 +343,7 @@ type SyncPlan struct {
 	Active          []database.KoboEntitlement
 	Changes         []database.KoboEntitlement
 	Progress        map[string]database.BookReadProgress
+	SeriesMeta      map[string]database.KoboSeriesMeta
 	StateOnly       map[string]bool
 }
 
@@ -297,18 +368,27 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 		return SyncPlan{}, err
 	}
 	bookIDs := make([]string, 0, len(books))
+	seriesIDs := make([]string, 0, len(books))
 	for _, b := range books {
 		bookIDs = append(bookIDs, b.ID)
+		if b.SeriesID != "" {
+			seriesIDs = append(seriesIDs, b.SeriesID)
+		}
 	}
 	progress, err := s.store.KoboBookReadProgresses(ctx, bookIDs)
 	if err != nil {
 		return SyncPlan{}, err
 	}
+	seriesMeta, err := s.store.KoboSeriesMetaByIDs(ctx, seriesIDs)
+	if err != nil {
+		return SyncPlan{}, err
+	}
 	desired := make([]database.KoboEntitlement, 0, len(books)+len(uploads))
 	for _, b := range books {
-		key := comicKey(b, device)
+		key := ComicCacheKey(b, device)
 		p := progress[b.ID]
-		content := hashRevision(key.Revision, key.ProfileHash)
+		metaFP := comicMetadataFingerprint(b, seriesMeta[b.SeriesID])
+		content := hashRevision(key.Revision, key.ProfileHash, metaFP)
 		state := hashRevision(p.UpdatedAt.UTC().Format(time.RFC3339Nano))
 		desired = append(desired, database.KoboEntitlement{DeviceID: deviceID, ItemID: b.ID,
 			ItemType: "comic", Revision: content + ":" + state})
@@ -355,6 +435,7 @@ func (s *Service) PlanSync(ctx context.Context, deviceID string) (SyncPlan, erro
 		Active:          desired,
 		Changes:         changes,
 		Progress:        progress,
+		SeriesMeta:      seriesMeta,
 		StateOnly:       stateOnly,
 	}, nil
 }

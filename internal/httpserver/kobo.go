@@ -14,6 +14,7 @@ import (
 	"image/jpeg"
 	"io"
 	"maps"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -213,6 +214,7 @@ var koboOfficialAuxOrigins = []string{
 	"https://social.kobobooks.com",
 	"https://auth.kobobooks.com",
 	"https://secure.kobobooks.com",
+	"https://ereaderfiles.kobo.com",
 }
 
 var (
@@ -339,6 +341,27 @@ func (s *Server) koboRoutes(r chi.Router) {
 	r.Get("/v1/analytics/gettests", s.koboOfflineTests)
 	r.Post("/v1/analytics/gettests", s.koboOfflineTests)
 	r.Post("/v1/analytics/event", s.koboOfflineEvent)
+	// Static font/userguide/dictionary hosts must return 404 rather than 200 {}.
+	r.HandleFunc("/ereader", s.koboNotFound)
+	r.HandleFunc("/ereader/*", s.koboNotFound)
+	r.HandleFunc("/userguide", s.koboNotFound)
+	r.HandleFunc("/userguide/*", s.koboNotFound)
+	r.HandleFunc("/dictionaries", s.koboNotFound)
+	r.HandleFunc("/dictionaries/*", s.koboNotFound)
+	// Kobo Reading Services stateless compatibility stubs (when firmware keeps /kobo/{token}).
+	r.HandleFunc("/api/v3/content/checkforchanges", s.koboReadingServicesCheckForChanges)
+	r.HandleFunc("/api/v3/content/{contentID}/annotations", s.koboReadingServicesAnnotations)
+	r.HandleFunc("/api/v3/content/{contentID}/annotations/{annotationID}/attachments", s.koboReadingServicesAttachments)
+	r.HandleFunc("/api/v3/content/{contentID}/annotations/{annotationID}/attachments/*", s.koboReadingServicesAttachments)
+	r.HandleFunc("/api/v1/ReadingSessions", s.koboReadingServicesSessions)
+	r.HandleFunc("/api/UserStorage/Metadata", s.koboReadingServicesUserStorage)
+	r.HandleFunc("/api/UserStorage/Metadata/*", s.koboReadingServicesUserStorage)
+	// OIDC offline stubs under /kobo/{token}.
+	r.Get("/.well-known/openid-configuration", s.koboOfflineOpenIDConfig)
+	r.Get("/oauth/authorize", s.koboOfflineOAuthAuthorize)
+	r.Get("/oauth/token", s.koboOfflineOAuthToken)
+	r.Post("/oauth/token", s.koboOfflineOAuthToken)
+	r.Get("/oauth/userinfo", s.koboOfflineOAuthUserInfo)
 	r.HandleFunc("/*", s.koboFallbackOK)
 	fallback := s.koboAuthenticate(http.HandlerFunc(s.koboFallbackOK))
 	r.NotFound(fallback.ServeHTTP)
@@ -476,6 +499,9 @@ func (s *Server) koboInitialization(w http.ResponseWriter, r *http.Request) {
 		for key, val := range resources {
 			resources[key] = rewriteKoboAuxURL(val, auxBase)
 		}
+		if auxBase == base {
+			resources["reading_services_host"] = koboOriginURL(base)
+		}
 	}
 
 	image := base + "/v1/books/{ImageId}/thumbnail"
@@ -528,17 +554,17 @@ func (i koboItem) modified() time.Time {
 	return koboTime(i.book.UpdatedAt)
 }
 
-func (s *Server) koboItemMetadata(i koboItem, base string, device database.KoboDevice) map[string]any {
+func (s *Server) koboItemMetadata(i koboItem, base string, device database.KoboDevice, seriesMeta database.KoboSeriesMeta) map[string]any {
 	var cachedSize int64
 	if i.upload.ID == "" && i.book.ID != "" && !archive.IsEPUB(i.book.Name) && s.kobo != nil && s.kobo.Cache != nil {
-		if sz, ok := s.kobo.Cache.Stat(koboComicCacheKey(i.book, device)); ok && sz > 0 {
+		if sz, ok := s.kobo.Cache.Stat(kobo.ComicCacheKey(i.book, device)); ok && sz > 0 {
 			cachedSize = sz
 		}
 	}
-	return i.metadata(base, cachedSize)
+	return i.metadata(base, cachedSize, seriesMeta)
 }
 
-func (i koboItem) metadata(base string, cachedSize int64) map[string]any {
+func (i koboItem) metadata(base string, cachedSize int64, seriesMeta database.KoboSeriesMeta) map[string]any {
 	title := database.StripArchiveExt(i.book.Name)
 	var authors []string
 	var description, language string
@@ -551,14 +577,28 @@ func (i koboItem) metadata(base string, cachedSize int64) map[string]any {
 		if !u.IsKepub && u.KepubPath == "" {
 			format = "EPUB3"
 		}
-	} else if archive.IsEPUB(i.book.Name) {
-		if archive.IsKEPUBFileName(i.book.Name) {
-			format = "KEPUB"
-		} else {
-			format = "EPUB3"
+	} else {
+		format = kobo.ComicDownloadFormat(i.book)
+		if !archive.IsEPUB(i.book.Name) && cachedSize > 0 {
+			size = cachedSize
 		}
-	} else if cachedSize > 0 {
-		size = cachedSize
+		if len(seriesMeta.Authors) > 0 {
+			seen := make(map[string]struct{}, len(seriesMeta.Authors))
+			authors = make([]string, 0, len(seriesMeta.Authors))
+			for _, author := range seriesMeta.Authors {
+				name := strings.TrimSpace(author)
+				if name == "" {
+					continue
+				}
+				if _, dup := seen[name]; dup {
+					continue
+				}
+				seen[name] = struct{}{}
+				authors = append(authors, name)
+			}
+		}
+		description = strings.TrimSpace(seriesMeta.Summary)
+		language = strings.TrimSpace(seriesMeta.Language)
 	}
 	if authors == nil {
 		authors = []string{}
@@ -571,7 +611,7 @@ func (i koboItem) metadata(base string, cachedSize int64) map[string]any {
 		language = "en"
 	}
 	id := i.aliasID()
-	return map[string]any{
+	meta := map[string]any{
 		"RevisionId":              id,
 		"EntitlementId":           id,
 		"CrossRevisionId":         id,
@@ -602,6 +642,20 @@ func (i koboItem) metadata(base string, cachedSize int64) map[string]any {
 		"IsInternetArchive": false,
 		"PublicationDate":   i.modified(),
 	}
+	if i.upload.ID == "" && i.book.ID != "" && i.book.SeriesID != "" {
+		if seriesTitle := strings.TrimSpace(seriesMeta.Title); seriesTitle != "" {
+			seriesObj := map[string]any{
+				"Id":   database.KoboAliasID("series", i.book.SeriesID),
+				"Name": seriesTitle,
+			}
+			if i.book.NumberSort > 0 && !math.IsInf(i.book.NumberSort, 0) {
+				seriesObj["Number"] = strconv.FormatFloat(i.book.NumberSort, 'f', -1, 64)
+				seriesObj["NumberFloat"] = i.book.NumberSort
+			}
+			meta["Series"] = seriesObj
+		}
+	}
+	return meta
 }
 
 func (s *Server) lookupKoboUploadItem(ctx context.Context, deviceID, uploadID string) (koboItem, error) {
@@ -656,21 +710,16 @@ func (s *Server) koboMetadata(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, []any{s.koboItemMetadata(i, s.koboEndpoint(r), koboDevice(r))})
-}
-
-func koboHashRevision(parts ...string) string {
-	encoded, _ := json.Marshal(parts)
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
-}
-
-func koboComicCacheKey(book database.Book, device database.KoboDevice) kobo.CacheKey {
-	revision := koboHashRevision(archive.BookVersion(book), database.StripArchiveExt(book.Name))
-	if kobo.ComicSplitsSpreads(device) {
-		revision = koboHashRevision(revision, "comic-page-map-v1")
+	var seriesMeta database.KoboSeriesMeta
+	if i.upload.ID == "" && i.book.ID != "" && i.book.SeriesID != "" {
+		metas, err := s.store.KoboSeriesMetaByIDs(r.Context(), []string{i.book.SeriesID})
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		seriesMeta = metas[i.book.SeriesID]
 	}
-	return kobo.CacheKey{BookID: book.ID, ProfileHash: kobo.ProfileHash(device), Revision: revision}
+	writeJSON(w, 200, []any{s.koboItemMetadata(i, s.koboEndpoint(r), koboDevice(r), seriesMeta)})
 }
 
 func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
@@ -711,7 +760,7 @@ func (s *Server) koboDownload(w http.ResponseWriter, r *http.Request) {
 	downloadName := database.StripArchiveExt(book.Name) + ".kepub.epub"
 	if r.Method == http.MethodHead {
 		if s.kobo != nil && s.kobo.Cache != nil {
-			if file, ok := s.kobo.Cache.Get(koboComicCacheKey(book, koboDevice(r))); ok {
+			if file, ok := s.kobo.Cache.Get(kobo.ComicCacheKey(book, koboDevice(r))); ok {
 				serveKoboFile(w, r, file, downloadName, "application/epub+zip")
 				return
 			}
@@ -904,6 +953,139 @@ func (s *Server) koboOfflineEvent(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) koboFallbackOK(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{})
+}
+
+func discardKoboCompatBody(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.Body != nil {
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 64<<10))
+	}
+}
+
+// matchKoboRootCompatPath performs a zero-allocation exact match on Kobo-only
+// stateless auxiliary paths (Reading Services & eReader static asset paths)
+// that Kobo firmware requests at the origin root after stripping /kobo/{token}.
+func matchKoboRootCompatPath(p string) (status int, jsonPayload string, matched bool) {
+	switch {
+	case p == "/ereader" || strings.HasPrefix(p, "/ereader/") ||
+		p == "/userguide" || strings.HasPrefix(p, "/userguide/") ||
+		p == "/dictionaries" || strings.HasPrefix(p, "/dictionaries/"):
+		return http.StatusNotFound, "", true
+	case p == "/api/v1/ReadingSessions":
+		return http.StatusOK, `{"result":"Success"}`, true
+	case p == "/api/UserStorage/Metadata" || strings.HasPrefix(p, "/api/UserStorage/Metadata/"):
+		return http.StatusOK, `[]`, true
+	}
+	if rest, ok := strings.CutPrefix(p, "/api/v3/content/"); ok {
+		if rest == "checkforchanges" {
+			return http.StatusOK, `[]`, true
+		}
+		if contentID, tail, ok := strings.Cut(rest, "/"); ok && contentID != "" && contentID != "." && contentID != ".." {
+			if tail == "annotations" {
+				return http.StatusOK, `{"annotations":[]}`, true
+			}
+			if afterAnn, ok := strings.CutPrefix(tail, "annotations/"); ok {
+				if annID, attTail, ok := strings.Cut(afterAnn, "/"); ok && annID != "" && annID != "." && annID != ".." &&
+					(attTail == "attachments" || strings.HasPrefix(attTail, "attachments/")) {
+					return http.StatusOK, `{}`, true
+				}
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func writeKoboCompatResponse(w http.ResponseWriter, r *http.Request, status int, jsonPayload string) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	discardKoboCompatBody(w, r)
+	if status == http.StatusNotFound {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if r == nil || r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, jsonPayload)
+	}
+}
+
+func (s *Server) koboNotFound(w http.ResponseWriter, r *http.Request) {
+	writeKoboCompatResponse(w, r, http.StatusNotFound, "")
+}
+
+func (s *Server) koboReadingServicesCheckForChanges(w http.ResponseWriter, r *http.Request) {
+	writeKoboCompatResponse(w, r, http.StatusOK, `[]`)
+}
+
+func (s *Server) koboReadingServicesAnnotations(w http.ResponseWriter, r *http.Request) {
+	if contentID := chi.URLParam(r, "contentID"); contentID == "" || contentID == "." || contentID == ".." {
+		s.koboFallbackOK(w, r)
+		return
+	}
+	writeKoboCompatResponse(w, r, http.StatusOK, `{"annotations":[]}`)
+}
+
+func (s *Server) koboReadingServicesAttachments(w http.ResponseWriter, r *http.Request) {
+	contentID := chi.URLParam(r, "contentID")
+	annID := chi.URLParam(r, "annotationID")
+	if contentID == "" || contentID == "." || contentID == ".." || annID == "" || annID == "." || annID == ".." {
+		s.koboFallbackOK(w, r)
+		return
+	}
+	writeKoboCompatResponse(w, r, http.StatusOK, `{}`)
+}
+
+func (s *Server) koboReadingServicesSessions(w http.ResponseWriter, r *http.Request) {
+	writeKoboCompatResponse(w, r, http.StatusOK, `{"result":"Success"}`)
+}
+
+func (s *Server) koboReadingServicesUserStorage(w http.ResponseWriter, r *http.Request) {
+	writeKoboCompatResponse(w, r, http.StatusOK, `[]`)
+}
+
+func sanitizeKoboOAuthState(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' || raw[i] == '\n' {
+			continue
+		}
+		cleaned.WriteByte(raw[i])
+	}
+	return url.QueryEscape(cleaned.String())
+}
+
+func (s *Server) koboOfflineOpenIDConfig(w http.ResponseWriter, r *http.Request) {
+	base := s.koboEndpoint(r)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"authorization_endpoint": base + "/oauth/authorize",
+		"token_endpoint":         base + "/oauth/token",
+		"userinfo_endpoint":      base + "/oauth/userinfo",
+	})
+}
+
+func (s *Server) koboOfflineOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	state := sanitizeKoboOAuthState(r.URL.Query().Get("state"))
+	http.Redirect(w, r, "kobo://UserAuthenticated?code=offline&state="+state, http.StatusFound)
+}
+
+func (s *Server) koboOfflineOAuthToken(w http.ResponseWriter, r *http.Request) {
+	discardKoboCompatBody(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token":  "offline",
+		"refresh_token": "offline",
+		"expires_in":    31536000,
+		"token_type":    "Bearer",
+	})
+}
+
+func (s *Server) koboOfflineOAuthUserInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"sub": koboDevice(r).ID,
+	})
 }
 
 func decodeKoboCursor(value string) (string, bool) {

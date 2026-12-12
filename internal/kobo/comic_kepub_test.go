@@ -246,3 +246,79 @@ func TestComicConversionContextCancellation(t *testing.T) {
 		t.Fatalf("cancelled conversion: %v", err)
 	}
 }
+
+func TestComicKepubFixedLayoutOPFPrefixCSSAndSecondPassGutterCrop(t *testing.T) {
+	// 240x120 double-page spread:
+	// - 10px outer white margin on all sides
+	// - Left artwork at x=[10,100), y=[10,110) (90x100, red)
+	// - 40px white center binding gutter at x=[100,140) (20px per split half)
+	// - Right artwork at x=[140,230), y=[10,110) (90x100, blue)
+	spread := image.NewRGBA(image.Rect(0, 0, 240, 120))
+	draw.Draw(spread, spread.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(spread, image.Rect(10, 10, 100, 110), image.NewUniform(color.RGBA{R: 220, G: 30, B: 30, A: 255}), image.Point{}, draw.Src)
+	draw.Draw(spread, image.Rect(140, 10, 230, 110), image.NewUniform(color.RGBA{R: 30, G: 30, B: 220, A: 255}), image.Point{}, draw.Src)
+
+	zr := comicTestZip(t, spread, database.KoboDevice{
+		ReadingDirection: "RTL",
+		SpreadMode:       "split",
+		CropMargins:      true,
+	})
+
+	opf := entryText(t, zr, "OEBPS/content.opf")
+	if !strings.Contains(opf, `prefix="rendition: http://www.idpf.org/vocab/rendition/#"`) {
+		t.Fatalf("OPF missing fixed-layout rendition prefix: %s", opf)
+	}
+
+	page1 := entryText(t, zr, "OEBPS/page-1.xhtml")
+	wantCSS := `<style>@page{margin:0}html,body{margin:0;padding:0;width:100%;height:100%;text-align:center}img{display:block;margin:0 auto}</style>`
+	if !strings.Contains(page1, wantCSS) {
+		t.Fatalf("page-1.xhtml missing KCC-style zero-margin CSS:\ngot:  %s\nwant: %s", page1, wantCSS)
+	}
+	if !strings.Contains(page1, `<meta name="viewport" content="width=90, height=100"/>`) ||
+		!strings.Contains(page1, `<span class="koboSpan" id="kobo.1.1">`) {
+		t.Fatalf("page-1.xhtml missing cropped viewport or koboSpan: %s", page1)
+	}
+
+	// Both split halves must have their 20px inner gutter cropped off -> 90x100 each (NOT 110x100).
+	for idx, name := range []string{"1", "2"} {
+		img := comicJPEG(t, zr, name)
+		if img.Bounds() != image.Rect(0, 0, 90, 100) {
+			t.Fatalf("split half %s bounds = %v, want (0,0)-(90,100) after second-pass gutter crop", name, img.Bounds())
+		}
+		r, _, b, _ := img.At(45, 50).RGBA()
+		if idx == 0 && b < 45000 {
+			t.Fatalf("RTL page 1 should be blue right half, got r=%d b=%d", r, b)
+		}
+		if idx == 1 && r < 45000 {
+			t.Fatalf("RTL page 2 should be red left half, got r=%d b=%d", r, b)
+		}
+	}
+
+	// When CropMargins=false, split halves keep full 120x120 dimensions.
+	uncropped := comicTestZip(t, spread, database.KoboDevice{
+		ReadingDirection: "RTL",
+		SpreadMode:       "split",
+		CropMargins:      false,
+	})
+	if got := comicJPEG(t, uncropped, "1").Bounds(); got != image.Rect(0, 0, 120, 120) {
+		t.Fatalf("uncropped split half bounds = %v, want (0,0)-(120,120)", got)
+	}
+
+	// Edge case: spread with one blank white half and ink only on the right edge (still wide enough to split)
+	// must not fail or collapse the blank half to empty bounds.
+	halfBlank := image.NewRGBA(image.Rect(0, 0, 240, 100))
+	draw.Draw(halfBlank, halfBlank.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.Draw(halfBlank, image.Rect(0, 0, 2, 100), image.Black, image.Point{}, draw.Src)
+	draw.Draw(halfBlank, image.Rect(160, 10, 230, 90), image.Black, image.Point{}, draw.Src)
+	halfBlankZip := comicTestZip(t, halfBlank, database.KoboDevice{
+		ReadingDirection: "RTL",
+		SpreadMode:       "split",
+		CropMargins:      true,
+	})
+	if b1 := comicJPEG(t, halfBlankZip, "1").Bounds(); b1 != image.Rect(0, 0, 70, 80) {
+		t.Fatalf("halfBlank page 1 (right artwork) bounds = %v, want (0,0)-(70,80)", b1)
+	}
+	if b2 := comicJPEG(t, halfBlankZip, "2").Bounds(); b2.Dx() <= 0 || b2.Dy() <= 0 {
+		t.Fatalf("halfBlank page 2 bounds must be non-empty: %v", b2)
+	}
+}

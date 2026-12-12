@@ -3,7 +3,9 @@ package database
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -268,5 +270,71 @@ func TestKoboUploadProgressEntitlementsAndUserCleanup(t *testing.T) {
 		if err := store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil || n != 0 {
 			t.Fatalf("after user deletion, %s has %d rows, %v", table, n, err)
 		}
+	}
+}
+
+func TestKoboSeriesMetaByIDsChunkedDedupeAndFallback(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "series_meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib1", RootCID: "lib1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := store.KoboSeriesMetaByIDs(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty query = %+v, %v", empty, err)
+	}
+
+	// Seed 520 series (> sqlInChunkSize=500) to verify chunked IN batching with zero N+1.
+	const total = 520
+	if _, err := store.DB().ExecContext(ctx, `
+WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < ?)
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+SELECT printf('s-%03d',n),'lib1',printf('cid-%03d',n),printf('Folder Series %03d',n),printf('Folder Series %03d',n),1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan' FROM seq`, total); err != nil {
+		t.Fatal(err)
+	}
+	// s-001: full scraped metadata with duplicate author names across roles and extra whitespace.
+	// s-002: whitespace-only metadata title -> must fall back to series.name; malformed authors_json ignored safely.
+	// s-003: no series_metadata row -> must fall back to series.name.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,title,authors_json,summary,language,updated_at) VALUES
+('s-001','  Scraped Title 001  ','[{"name":" Author A ","role":"writer"},{"name":"Author A","role":"penciller"},{"name":"   ","role":"editor"},{"name":"Author B","role":"artist"},{"name":"Author A","role":"inker"}]','  A great manga summary.  ',' ja ','2026-01-01T00:00:00Z'),
+('s-002','   ','not-valid-json','Summary 2','zh','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := make([]string, 0, total+3)
+	ids = append(ids, "", "s-001", "s-missing")
+	for i := 1; i <= total; i++ {
+		ids = append(ids, fmt.Sprintf("s-%03d", i))
+	}
+	metas, err := store.KoboSeriesMetaByIDs(ctx, ids)
+	if err != nil {
+		t.Fatalf("KoboSeriesMetaByIDs: %v", err)
+	}
+	if len(metas) != total {
+		t.Fatalf("got %d series meta rows, want %d", len(metas), total)
+	}
+	m1 := metas["s-001"]
+	if m1.SeriesID != "s-001" || m1.Title != "Scraped Title 001" ||
+		!slices.Equal(m1.Authors, []string{"Author A", "Author B"}) ||
+		m1.Summary != "A great manga summary." || m1.Language != "ja" {
+		t.Fatalf("unexpected s-001 meta: %+v", m1)
+	}
+	m2 := metas["s-002"]
+	if m2.Title != "Folder Series 002" || len(m2.Authors) != 0 || m2.Summary != "Summary 2" || m2.Language != "zh" {
+		t.Fatalf("unexpected s-002 meta: %+v", m2)
+	}
+	m3 := metas["s-003"]
+	if m3.Title != "Folder Series 003" || len(m3.Authors) != 0 || m3.Summary != "" || m3.Language != "" {
+		t.Fatalf("unexpected s-003 meta: %+v", m3)
+	}
+	mLast := metas[fmt.Sprintf("s-%03d", total)]
+	if mLast.Title != fmt.Sprintf("Folder Series %03d", total) {
+		t.Fatalf("unexpected last chunked series meta: %+v", mLast)
 	}
 }

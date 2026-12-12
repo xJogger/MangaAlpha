@@ -588,3 +588,78 @@ func (s *Store) KoboSyncedBookForDevice(ctx context.Context, deviceID, bookID st
 	}
 	return books[0], nil
 }
+
+// KoboSeriesMeta holds series-level display metadata surfaced to Kobo clients
+// without touching any comic archive bytes.
+type KoboSeriesMeta struct {
+	SeriesID string
+	Title    string
+	Authors  []string
+	Summary  string
+	Language string
+}
+
+// KoboSeriesMetaByIDs batch-loads series display titles, deduplicated authors,
+// summaries, and languages for the requested series IDs via chunked IN queries.
+func (s *Store) KoboSeriesMetaByIDs(ctx context.Context, seriesIDs []string) (map[string]KoboSeriesMeta, error) {
+	out := make(map[string]KoboSeriesMeta)
+	unique := cleanStringSliceCaseSensitive(seriesIDs)
+	if len(unique) == 0 {
+		return out, nil
+	}
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		query := `SELECT s.id,s.name,COALESCE(sm.title,''),COALESCE(sm.authors_json,'[]'),COALESCE(sm.summary,''),COALESCE(sm.language,'')
+FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
+WHERE s.id IN ` + Placeholders(len(chunk))
+		args := make([]any, 0, len(chunk))
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var seriesID, seriesName, metaTitle, authorsJSON, summary, language string
+			if err := rows.Scan(&seriesID, &seriesName, &metaTitle, &authorsJSON, &summary, &language); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			title := strings.TrimSpace(metaTitle)
+			if title == "" {
+				title = strings.TrimSpace(seriesName)
+			}
+			var parsedAuthors []Author
+			_ = json.Unmarshal([]byte(authorsJSON), &parsedAuthors)
+			var authors []string
+			if len(parsedAuthors) > 0 {
+				seen := make(map[string]struct{}, len(parsedAuthors))
+				authors = make([]string, 0, len(parsedAuthors))
+				for _, a := range parsedAuthors {
+					name := strings.TrimSpace(a.Name)
+					if name == "" {
+						continue
+					}
+					if _, dup := seen[name]; dup {
+						continue
+					}
+					seen[name] = struct{}{}
+					authors = append(authors, name)
+				}
+			}
+			out[seriesID] = KoboSeriesMeta{
+				SeriesID: seriesID,
+				Title:    title,
+				Authors:  authors,
+				Summary:  strings.TrimSpace(summary),
+				Language: strings.TrimSpace(language),
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}

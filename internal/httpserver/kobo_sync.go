@@ -330,9 +330,13 @@ func (s *Server) koboSync(w http.ResponseWriter, r *http.Request) {
 			}})
 			continue
 		}
+		var seriesMeta database.KoboSeriesMeta
+		if i.upload.ID == "" && i.book.SeriesID != "" {
+			seriesMeta = plan.SeriesMeta[i.book.SeriesID]
+		}
 		results = append(results, map[string]any{"NewEntitlement": map[string]any{
 			"BookEntitlement": koboEntitlement(wireID, i.created(), i.modified(), false),
-			"BookMetadata":    s.koboItemMetadata(i, base, device),
+			"BookMetadata":    s.koboItemMetadata(i, base, device, seriesMeta),
 			"ReadingState":    s.koboReadingState(i, progress, pageMaps[i.book.ID]),
 		}})
 	}
