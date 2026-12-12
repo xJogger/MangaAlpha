@@ -15,6 +15,11 @@ gh workflow run docker-promote.yml --ref main -f version="$VERSION" -f digest="$
 
 其中 `VERSION` 为 `vX.Y.Z`，`VERIFIED_DIGEST` 为核对后的 `sha256:…` 索引摘要。
 
+7. **同步官方文档站（`xJogger/MangaAlpha-docs` → `https://malpha.cc`）**：完成 GitHub Release 与 Docker `latest` 晋升后，按版本级别将官方文档站同步至 `vX.Y.Z`（严禁在 `MangaAlpha-docs` 写入任何本地路径、内网 IP 或版权漫画原图）：
+   - **大 / 次版本（`vX.Y.0` 全量更新）**：新增 `docs/changelog/vX.Y.0.md`，更新顶部导航、侧边栏、页脚、首页与受影响的功能手册/参数字典，并更新源码漂移检查脚本（若新增 Go 常量配置键）；若本版本包含直观 UI 视觉变化，基于零版权自绘素材实拍/更新浅深双主题 2x WebP 截图并经维护者目检确认后再推送。
+   - **补丁版本（`vX.Y.Z`，`Z > 0` 轻量更新）**：新增 `docs/changelog/vX.Y.Z.md` 并同步导航、侧边栏、页脚、首页与安装/升级示例版本号（如涉及新增默认参数或 CLI 选项，同步补齐参数字典）。
+   - **本地门禁与线上验收**：提交前须在 `MangaAlpha-docs` 本地全绿通过 `python3 tools/docs-capture/check_drift.py --source-repo <MangaAlpha源码目录>`、`python3 tools/docs-capture/check_drift.py --self-test`、`python3 -m unittest discover -s tools/docs-capture -p 'test_*.py' -v`、`npm run check` 与 `npm run docs:build`；推送至 `main` 后确认 `Cloudflare Pages` 与 `Docs Drift & Capture Check` 双工作流全绿，且 `https://malpha.cc/changelog/vX.Y.Z` 返回 `HTTP 200`。
+
 从 `v2.3.0` 起，GitHub Release 服务端归档与二进制名统一为 `mangaalpha_vX.Y.Z_<os>_<arch>` / `mangaalpha`（`mangaalpha.exe`）；`Promote Docker latest` 同时兼容新命名与历史 `fake-komga-115_vX.Y.Z_*` 归档以便回退。自 `v3.8.0` 起新增官方同名 Docker 镜像仓 `xjogger/mangaalpha`（推荐新部署使用），历史镜像仓 `blacktal/fake-komga-115` 继续同步推送完全一致的多架构镜像与版本标签；容器入口（`/usr/local/bin/fake-komga-115`）、`FK115_*` 环境变量与既有默认 `/data` 数据路径保持不变。
 
 更新 PDF 渲染依赖时，核对 [PDF 许可与声明](licenses/pdf/)。Release 压缩包、Android APK 与容器镜像均需携带与嵌入版本对应的许可文件。
