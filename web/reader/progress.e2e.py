@@ -709,9 +709,14 @@ def paged_switch(fixture):
         watch.assert_stable()
         fixture.assert_saved(book, 6)
         assert user_context_seen
-        # The initial speculative fetch starts before identity arrives and supplies a Blob to the viewer.
-        warm_reqs = [(number, query, has_user, boot) for number, query, has_user, boot in page_reqs if "u" not in query]
-        assert warm_reqs == [(1, {"updateProgress": ["false"]}, False, "1")], warm_reqs
+        # The initial speculative fetch starts before identity resolves in JS (`"u"` omitted and
+        # `X-FK115-Reader-Boot: 1` set) and supplies a Blob to the viewer. Note: without `page.route`
+        # holding `/api/v2/users/me`, loopback `/users/me` can respond on the wire in <1ms so Playwright's
+        # `response` event (especially over Firefox Juggler IPC) may arrive before `request` for `/pages/1`
+        # or before `resp.json()` settles `currentUserId` in JS; `"u" not in query` + `boot == "1"` +
+        # `private, no-store` deterministically prove pre-identity boot dispatch.
+        warm_reqs = [(number, query, boot) for number, query, _, boot in page_reqs if "u" not in query]
+        assert warm_reqs == [(1, {"updateProgress": ["false"]}, "1")], warm_reqs
         warm_resps = [(number, cache) for number, query, cache in page_resps if "u" not in query]
         assert warm_resps == [(1, "private, no-store")], warm_resps
         assert all(has_user and query["u"] == [uid] for _, query, has_user, _ in page_reqs if "u" in query), page_reqs
