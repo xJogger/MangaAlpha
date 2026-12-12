@@ -464,7 +464,7 @@ test('Dockerfile, README.md, and docs/RELEASING.md preserve runtime compatibilit
   const readme = readRepoFile('README.md');
   assert.match(readme, /--name mangaalpha/);
   assert.match(readme, /-v mangaalpha-data:\/data/);
-  assert.match(readme, /xjogger\/mangaalpha:v4\.3\.0/);
+  assert.match(readme, /xjogger\/mangaalpha:v4\.4\.0/);
   assert.match(readme, /v3\.8\.0/);
   assert.match(readme, /blacktal\/fake-komga-115/);
 

@@ -1,7 +1,7 @@
 services:
   fake-komga-115:
     # 官方主镜像仓为 xjogger/mangaalpha（历史仓 blacktal/fake-komga-115 继续同步更新）；保留原卷名可直接原地升级
-    image: xjogger/mangaalpha:v4.3.0
+    image: xjogger/mangaalpha:v4.4.0
     container_name: fake-komga-115
     restart: unless-stopped
     ports:
