@@ -487,7 +487,7 @@ func (s *Store) UpdateBookReadProgress(
 		var pageCount int
 		var seriesID string
 		if err := tx.QueryRowContext(ctx, `
-SELECT b.series_id,COALESCE(z.page_count,0) FROM books b LEFT JOIN zip_indexes z ON z.book_id=b.id
+SELECT b.series_id,COALESCE(z.page_count,0) FROM books b LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.id=?`, book.ID).Scan(&seriesID, &pageCount); err != nil {
 			return err
 		}
@@ -873,7 +873,7 @@ LEFT JOIN books b ON b.id=a.book_id
 LEFT JOIN series s ON s.id=b.series_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN book_metadata bm ON bm.book_id=b.id
-LEFT JOIN zip_indexes z ON z.book_id=b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
 ORDER BY g.day_key DESC,g.latest DESC,g.group_key,a.sort_at DESC,a.book_id ASC`
 	rows, err := s.db.QueryContext(ctx, query, args...)

@@ -830,6 +830,34 @@ func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 		return err
 	}
+	var providerType string
+	_ = tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, id).Scan(&providerType)
+	isUnionWriteback := providerType == ProviderUnion
+	if !isUnionWriteback {
+		var hasUnionSources int
+		if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM union_series_sources uss JOIN series s ON s.id=uss.union_series_id WHERE s.library_id=?
+) OR EXISTS(
+  SELECT 1 FROM union_book_sources ubs JOIN books b ON b.id=ubs.union_book_id WHERE b.library_id=?
+)`, id, id).Scan(&hasUnionSources); err != nil {
+			return err
+		}
+		isUnionWriteback = hasUnionSources != 0
+	}
+	if isUnionWriteback {
+		seriesIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM series WHERE library_id=?`, id)
+		if err != nil {
+			return err
+		}
+		bookIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM books WHERE library_id=?`, id)
+		if err != nil {
+			return err
+		}
+		if err := writebackUnionCatalogStateTx(ctx, tx, bookIDs, seriesIDs); err != nil {
+			return err
+		}
+	}
 	cleanup := s.importedCoverCleanup()
 	var coverRefs []string
 	if cleanup != nil {
@@ -873,6 +901,9 @@ WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err !
 		return err
 	}
 	s.invalidateArchiveIndexStats()
+	if isUnionWriteback {
+		s.NotifyBookSearchDirty()
+	}
 	if len(coverRefs) > 0 {
 		cleanup(ctx, coverRefs)
 	}

@@ -579,3 +579,87 @@ func TestCacheStatsRollupEnforceLimitAndClearZeroing(t *testing.T) {
 		t.Fatalf("Stats after Clear(range) = %+v, want range(0,0) page(1,300)", stats)
 	}
 }
+
+func TestPutSameSizeOverwritePreservesDiskFileOnSQLiteBusyTimeout(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "cache-overwrite-busy.db")
+	store, err := database.OpenTestStore(t, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dir := t.TempDir()
+	mgr, err := New(store, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	const sameKey = "page:same-size"
+	initial := bytes.Repeat([]byte("A"), 128)
+	if err := mgr.Put(ctx, TypePage, sameKey, initial, 0); err != nil {
+		t.Fatal(err)
+	}
+	samePath := mgr.path(TypePage, sameKey)
+
+	holdWriteLock := func() *sql.Tx {
+		locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = locker.Close() })
+		lockTx, err := locker.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lockTx
+	}
+
+	// 1. Same-size overwrite under SQLite write lock timeout must keep the valid disk file
+	// so cache_stats_rollup stays consistent with real disk bytes.
+	lockTx := holdWriteLock()
+	replaced := bytes.Repeat([]byte("B"), 128)
+	shortCtx, cancelShort := context.WithTimeout(database.WithOptionalCacheWrites(ctx, nil), 120*time.Millisecond)
+	err = mgr.Put(shortCtx, TypePage, sameKey, replaced, 0)
+	cancelShort()
+	if err == nil {
+		_ = lockTx.Rollback()
+		t.Fatal("expected SQLite lock timeout error on same-size overwrite")
+	}
+	diskData, statErr := os.ReadFile(samePath)
+	if statErr != nil {
+		_ = lockTx.Rollback()
+		t.Fatalf("same-size overwrite unexpectedly deleted disk file: %v", statErr)
+	}
+	if !bytes.Equal(diskData, replaced) {
+		_ = lockTx.Rollback()
+		t.Fatalf("same-size overwrite disk content mismatch: got len=%d, want %d", len(diskData), len(replaced))
+	}
+
+	// 2. Brand-new key encountering SQLite write lock timeout must still clean up its disk file.
+	const newKey = "page:brand-new"
+	newPath := mgr.path(TypePage, newKey)
+	shortCtx2, cancelShort2 := context.WithTimeout(database.WithOptionalCacheWrites(ctx, nil), 120*time.Millisecond)
+	err = mgr.Put(shortCtx2, TypePage, newKey, bytes.Repeat([]byte("C"), 128), 0)
+	cancelShort2()
+	if err == nil {
+		_ = lockTx.Rollback()
+		t.Fatal("expected SQLite lock timeout error on new-key Put")
+	}
+	if _, err := os.Stat(newPath); !errors.Is(err, os.ErrNotExist) {
+		_ = lockTx.Rollback()
+		t.Fatalf("new-key disk file should be removed after failed DB write, stat err=%v", err)
+	}
+
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := mgr.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 2 || stats[1].Type != TypePage || stats[1].Files != 1 || stats[1].Bytes != 128 {
+		t.Fatalf("cache_stats_rollup = %+v, want page(1, 128) matching real disk", stats)
+	}
+}

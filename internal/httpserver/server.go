@@ -301,7 +301,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(func(next http.Handler) http.Handler {
 		recoverer := middleware.Recoverer(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/kobo/") {
+			if strings.HasPrefix(redactRequestLogPath(r), "/kobo/") {
 				defer func() {
 					if recovered := recover(); recovered != nil {
 						if recovered == http.ErrAbortHandler {
@@ -934,22 +934,34 @@ func setStaticContentType(w http.ResponseWriter, rel string) {
 	}
 }
 
+func collapseSlashes(p string) string {
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	return p
+}
+
 func redactRequestLogPath(r *http.Request) string {
 	if r == nil || r.URL == nil {
 		return ""
 	}
-	escaped := r.URL.EscapedPath()
-	if strings.HasPrefix(escaped, "/kobo/") {
-		return redactKoboPath(escaped)
-	}
-	if strings.HasPrefix(r.URL.Path, "/kobo/") {
-		return redactKoboPath(r.URL.Path)
+	for _, candidate := range []string{r.URL.EscapedPath(), r.URL.Path} {
+		if candidate == "" {
+			continue
+		}
+		collapsed := collapseSlashes(candidate)
+		if strings.HasPrefix(collapsed, "/kobo/") {
+			return redactKoboPath(collapsed)
+		}
+		if cleaned := path.Clean("/" + collapsed); strings.HasPrefix(cleaned, "/kobo/") {
+			return redactKoboPath(cleaned)
+		}
 	}
 	return r.URL.Path
 }
 
 func redactKoboPath(p string) string {
-	rest := strings.TrimPrefix(p, "/kobo/")
+	rest := strings.TrimLeft(strings.TrimPrefix(collapseSlashes(p), "/kobo/"), "/")
 	if rest == "" {
 		return "/kobo/"
 	}
@@ -957,6 +969,21 @@ func redactKoboPath(p string) string {
 		return "/kobo/{token}" + rest[slash:]
 	}
 	return "/kobo/{token}"
+}
+
+func diagnosticRouteForRequest(r *http.Request, redactedPath string) string {
+	if r == nil {
+		return ""
+	}
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		if pat := strings.TrimSpace(rctx.RoutePattern()); pat != "" {
+			return pat
+		}
+	}
+	if strings.HasPrefix(redactedPath, "/kobo/{token}") {
+		return "/kobo/{token}"
+	}
+	return "<unmatched>"
 }
 
 func (s *Server) requestLogger(next http.Handler) http.Handler {
@@ -1001,12 +1028,7 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 	method, urlPath, routePath := "", "", ""
 	if r != nil {
 		method, urlPath = r.Method, redactRequestLogPath(r)
-		routePath = urlPath
-		if rctx := chi.RouteContext(r.Context()); rctx != nil {
-			if pat := strings.TrimSpace(rctx.RoutePattern()); pat != "" {
-				routePath = pat
-			}
-		}
+		routePath = diagnosticRouteForRequest(r, urlPath)
 	}
 	if errors.Is(err, context.DeadlineExceeded) || (r != nil && errors.Is(r.Context().Err(), context.DeadlineExceeded)) {
 		if s.logger != nil {

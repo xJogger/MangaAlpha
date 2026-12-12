@@ -54,6 +54,9 @@ func newKoboHTTPFixture(t *testing.T) koboHTTPFixture {
 	if _, err := store.ClaimAdmin(t.Context(), "fixture-owner", koboFixturePassword); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetSetting(t.Context(), kobo.SettingAutoPreconvertEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
 	return koboHTTPFixture{t, server, store, bgm}
 }
 
@@ -2130,5 +2133,294 @@ VALUES('mseries','Scraped Series Title','[{"name":"Author One","role":"writer"},
 		if so["Id"] != wantSeriesID || so["Name"] != "Scraped Series Title" || so["Number"] != "2.5" || so["NumberFloat"].(float64) != 2.5 {
 			t.Fatalf("%s Series = %+v", label, so)
 		}
+	}
+}
+
+func TestKoboAutoPreconvertSlidingWindow(t *testing.T) {
+	t.Parallel()
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+	const owner = "fixture-owner"
+
+	// Speed up conversion limiter inside this test after asserting default 1 QPS.
+	if qps := f.server.kobo.Queue.Status().QPS; qps != kobo.DefaultConversionQPS {
+		t.Fatalf("default kobo queue QPS = %v, want %v", qps, kobo.DefaultConversionQPS)
+	}
+	if err := f.server.kobo.Queue.SetQPS(1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify kobo_auto_preconvert_enabled is configurable via /admin/api/settings.
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{
+		kobo.SettingAutoPreconvertEnabled: true,
+	}, http.StatusOK)
+	settings := koboTestDecode[map[string]string](t, f.request(http.MethodGet, "/admin/api/settings", owner, nil, nil, http.StatusOK))
+	if settings[kobo.SettingAutoPreconvertEnabled] != "true" {
+		t.Fatalf("GET /admin/api/settings %s = %q, want true", kobo.SettingAutoPreconvertEnabled, settings[kobo.SettingAutoPreconvertEnabled])
+	}
+
+	root := t.TempDir()
+	if err := f.store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-sw", Name: "Sliding Window", ProviderType: database.ProviderLocal, RootPath: root, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('ser-sw','lib-sw','ser-sw','Sliding Series','',14,?,?,'scan')`, now, now)
+
+	cbzRaw := koboFixtureZip(t, map[string][]byte{"001.png": koboFixturePNG(t)})
+	epubRaw := koboFixtureEPUB(t)
+
+	insertBook := func(id, name string, raw []byte, sortNum float64) database.Book {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'ser-sw','lib-sw',?,'',?,?,'',?,?,?,'scan')`, id, name, name, len(raw), sortNum, now, now)
+		b, err := f.store.BookByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	completedBook := insertBook("sw-00", "Vol00.cbz", cbzRaw, 0)
+	epubBook := insertBook("sw-epub", "Vol00b.epub", epubRaw, 0.5)
+	comics := make([]database.Book, 12)
+	for i := range 12 {
+		id := fmt.Sprintf("sw-%02d", i+1)
+		name := fmt.Sprintf("Vol%02d.cbz", i+1)
+		comics[i] = insertBook(id, name, cbzRaw, float64(i+1))
+	}
+	// Mark sw-00 already completed so it must be skipped.
+	f.sql(`INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,read_date,completed_at,updated_at)
+VALUES(?,'sw-00','ser-sw',1,1,?,?,?)`, database.PrimaryAdminUserID, now, now, now)
+
+	devicePath, deviceID := f.createDevice(owner, map[string]any{"name": "Window Kobo"})
+	device, err := f.store.KoboDeviceByID(ctx, deviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitQueueIdle := func(wantCompleted uint64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			st := f.server.kobo.Queue.Status()
+			if st.CompletedCount >= wantCompleted && st.ActiveJob == nil && len(st.QueuedJobs) == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for Kobo queue completed>=%d; status=%+v", wantCompleted, f.server.kobo.Queue.Status())
+	}
+
+	// 1. Bind collection to Kobo sync -> triggers sliding window for first 10 unread comics only.
+	col := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/api/v1/collections", owner,
+		map[string]any{"name": "Window Sync", "seriesIds": []string{"ser-sw"}}, http.StatusOK))
+	f.jsonRequest(http.MethodPatch, "/api/v1/collections/"+col["id"].(string), owner,
+		map[string]any{"koboSync": true}, http.StatusNoContent)
+
+	waitQueueIdle(10)
+
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(completedBook, device)) {
+		t.Fatalf("already-completed book %s must not be auto-preconverted", completedBook.ID)
+	}
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(epubBook, device)) {
+		t.Fatalf("native EPUB %s must not be auto-preconverted", epubBook.ID)
+	}
+	for i := range 10 {
+		if !f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[i], device)) {
+			t.Fatalf("expected unread comic %s (#%d) to be cached in 10-book window", comics[i].ID, i+1)
+		}
+	}
+	for _, idx := range []int{10, 11} {
+		if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[idx], device)) {
+			t.Fatalf("comic %s (#%d) outside 10-book window must not be preconverted yet", comics[idx].ID, idx+1)
+		}
+	}
+
+	// 2. Read-only GET /v1/library/sync and HEAD /download for uncached sw-12 must NEVER trigger conversion.
+	beforeSyncStatus := f.server.kobo.Queue.Status()
+	f.request(http.MethodGet, devicePath+"/v1/library/sync", "", nil, nil, http.StatusOK)
+	sw12Alias := database.KoboAliasID("comic", comics[11].ID)
+	f.request(http.MethodHead, devicePath+"/v1/books/"+sw12Alias+"/download", "", nil, nil, http.StatusOK)
+	afterSyncStatus := f.server.kobo.Queue.Status()
+	if afterSyncStatus.CompletedCount != beforeSyncStatus.CompletedCount ||
+		afterSyncStatus.ActiveJob != nil || len(afterSyncStatus.QueuedJobs) != 0 ||
+		f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[11], device)) {
+		t.Fatalf("read-only GET sync / HEAD download triggered unexpected conversion: before=%+v after=%+v", beforeSyncStatus, afterSyncStatus)
+	}
+
+	// 3. Mark sw-01 completed via Kobo PUT /v1/library/{id}/state -> slides window and pre-converts sw-11 only.
+	sw01Alias := database.KoboAliasID("comic", comics[0].ID)
+	finishedStamp := time.Now().UTC().Add(time.Second).Format(time.RFC3339)
+	f.jsonRequest(http.MethodPut, devicePath+"/v1/library/"+sw01Alias+"/state", "", map[string]any{
+		"ReadingStates": []map[string]any{{
+			"EntitlementId":   sw01Alias,
+			"LastModified":    finishedStamp,
+			"StatusInfo":      map[string]any{"Status": "Finished", "LastModified": finishedStamp},
+			"CurrentBookmark": map[string]any{"ProgressPercent": 100.0, "LastModified": finishedStamp},
+		}},
+	}, http.StatusOK)
+
+	waitQueueIdle(11)
+	if !f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[10], device)) {
+		t.Fatalf("marking sw-01 finished must slide window and preconvert sw-11")
+	}
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[11], device)) {
+		t.Fatalf("sw-12 must still remain outside the 10-book window after only sw-01 finished")
+	}
+
+	// 4. Setting kobo_auto_preconvert_enabled=false disables auto preconversion completely.
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{
+		kobo.SettingAutoPreconvertEnabled: false,
+	}, http.StatusOK)
+	sw02Alias := database.KoboAliasID("comic", comics[1].ID)
+	finishedStamp2 := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339)
+	f.jsonRequest(http.MethodPut, devicePath+"/v1/library/"+sw02Alias+"/state", "", map[string]any{
+		"ReadingStates": []map[string]any{{
+			"EntitlementId":   sw02Alias,
+			"LastModified":    finishedStamp2,
+			"StatusInfo":      map[string]any{"Status": "Finished", "LastModified": finishedStamp2},
+			"CurrentBookmark": map[string]any{"ProgressPercent": 100.0, "LastModified": finishedStamp2},
+		}},
+	}, http.StatusOK)
+	if got := f.server.kobo.EnqueueSyncedWindowForUser(ctx, database.PrimaryAdminUserID); got != 0 {
+		t.Fatalf("EnqueueSyncedWindowForUser with setting disabled = %d, want 0", got)
+	}
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[11], device)) {
+		t.Fatalf("sw-12 must not be preconverted while kobo_auto_preconvert_enabled=false")
+	}
+
+	// 5. 50% Cache.MaxBytes budget truncation + oversized 1st book guaranteed pass.
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{
+		kobo.SettingAutoPreconvertEnabled: true,
+	}, http.StatusOK)
+	if err := f.server.kobo.Cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	makePaddedCBZ := func(padBytes int) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("001.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(koboFixturePNG(t)); err != nil {
+			t.Fatal(err)
+		}
+		if padBytes > 0 {
+			pw, err := zw.CreateHeader(&zip.FileHeader{Name: "pad.txt", Method: zip.Store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pw.Write(make([]byte, padBytes)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	rewriteComicSize := func(id, name string, padBytes int) database.Book {
+		t.Helper()
+		raw := makePaddedCBZ(padBytes)
+		if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.sql(`UPDATE books SET size=? WHERE id=?`, len(raw), id)
+		b, err := f.store.BookByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// Make total cache limit 400 KiB -> 50% budget = 200 KiB.
+	// Give unread comics real ~90 KiB CBZ files -> only first 2 unread comics (~180 KiB <= 200 KiB) fit.
+	const cacheCap = 400 << 10
+	if err := f.server.kobo.Cache.SetMaxBytes(cacheCap); err != nil {
+		t.Fatal(err)
+	}
+	for i := 2; i < 12; i++ {
+		comics[i] = rewriteComicSize(fmt.Sprintf("sw-%02d", i+1), fmt.Sprintf("Vol%02d.cbz", i+1), 90<<10)
+	}
+	if enq := f.server.kobo.EnqueueSyncedWindowForDevice(ctx, deviceID); enq != 2 {
+		t.Fatalf("budget-capped EnqueueSyncedWindowForDevice = %d, want 2 (~180 KiB <= 200 KiB)", enq)
+	}
+	waitQueueIdle(13)
+	// First 2 unread comics are sw-03 and sw-04 because sw-01 & sw-02 are completed.
+	if !f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[2], device)) ||
+		!f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[3], device)) {
+		t.Fatalf("expected sw-03 and sw-04 cached under 50%% budget cap")
+	}
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[4], device)) {
+		t.Fatalf("sw-05 exceeded 50%% budget cap and must not be preconverted")
+	}
+
+	// Oversized 1st book (> 50% maxBudget) still gets guaranteed pass for 1 book only.
+	if err := f.server.kobo.Cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	comics[2] = rewriteComicSize("sw-03", "Vol03.cbz", 300<<10) // > 200 KiB half-budget
+	comics[3] = rewriteComicSize("sw-04", "Vol04.cbz", 10<<10)
+	if enq := f.server.kobo.EnqueueSyncedWindowForDevice(ctx, deviceID); enq != 1 {
+		t.Fatalf("oversized 1st-book EnqueueSyncedWindowForDevice = %d, want 1", enq)
+	}
+	waitQueueIdle(14)
+	if !f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[2], device)) {
+		t.Fatalf("oversized 1st unread book sw-03 must receive guaranteed pass")
+	}
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[3], device)) {
+		t.Fatalf("second book sw-04 must not be enqueued when 1st book already exceeds budget")
+	}
+
+	// 6. Cross-user isolation: another user's Kobo device is never enqueued by owner's trigger.
+	if err := f.server.kobo.Cache.SetMaxBytes(10 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.kobo.Cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 2; i < 12; i++ {
+		comics[i] = rewriteComicSize(fmt.Sprintf("sw-%02d", i+1), fmt.Sprintf("Vol%02d.cbz", i+1), 0)
+	}
+	otherUser, err := f.store.CreateUser(ctx, database.CreateUserInput{
+		Username: "kobo-other", Password: koboFixturePassword, AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Disable auto-preconvert while provisioning otherUser's device (LTR profile so cache keys differ from owner's RTL).
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{kobo.SettingAutoPreconvertEnabled: false}, http.StatusOK)
+	_, otherDeviceID := f.createDevice("kobo-other", map[string]any{"name": "Other User Kobo", "readingDirection": "LTR"})
+	otherCol := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/api/v1/collections", "kobo-other",
+		map[string]any{"name": "Other Sync", "seriesIds": []string{"ser-sw"}}, http.StatusOK))
+	f.jsonRequest(http.MethodPatch, "/api/v1/collections/"+otherCol["id"].(string), "kobo-other",
+		map[string]any{"koboSync": true}, http.StatusNoContent)
+	otherCtx := database.WithUserScope(ctx, otherUser.Scope())
+	otherDevice, err := f.store.KoboDeviceByID(otherCtx, otherDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{kobo.SettingAutoPreconvertEnabled: true}, http.StatusOK)
+	// Calling with otherUser's scope for owner's userID must fail-closed (0).
+	if got := f.server.kobo.EnqueueSyncedWindowForUser(otherCtx, database.PrimaryAdminUserID); got != 0 {
+		t.Fatalf("cross-user EnqueueSyncedWindowForUser = %d, want 0", got)
+	}
+	// Owner trigger must only touch owner's device (sw-03..sw-12 = 10 unread), never otherUser's device.
+	startCompleted := f.server.kobo.Queue.Status().CompletedCount
+	enqOwner := f.server.kobo.EnqueueSyncedWindowForUser(ctx, database.PrimaryAdminUserID)
+	if enqOwner != 10 {
+		t.Fatalf("owner EnqueueSyncedWindowForUser = %d, want 10", enqOwner)
+	}
+	waitQueueIdle(startCompleted + 10)
+	if f.server.kobo.Cache.Has(kobo.ComicCacheKey(comics[2], otherDevice)) {
+		t.Fatalf("owner window trigger leaked conversion onto otherUser's Kobo device")
 	}
 }

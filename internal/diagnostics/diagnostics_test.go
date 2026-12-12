@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSanitizeTextRedactsSensitiveValues(t *testing.T) {
@@ -617,5 +618,132 @@ func TestRecorderAlertsVaultSurvivesFloodRotationDedupSanitizeAndClear(t *testin
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected %s removed after Clear, stat err=%v", p, err)
 		}
+	}
+}
+
+func TestSanitizeTextIPv6AndExemptions(t *testing.T) {
+	redactedCases := []struct {
+		in     string
+		leaked string
+	}{
+		{"dial tcp [240e:390:1234:5678::1]:25600: i/o timeout", "240e:390:1234:5678::1"},
+		{"peer 240e:390:1234:5678::42 closed", "240e:390:1234:5678::42"},
+		{"read tcp 2001:db8:85a3:0:0:8a2e:370:7334: connection reset", "2001:db8"},
+		{"dial tcp [::ffff:203.0.113.9]:443: refused", "203.0.113.9"},
+		{"host:240e:390::9 failed", "240e:390::9"},
+		{"remote:240e:390:1234::9", "240e:390:1234::9"},
+		{"ipv6:240e:390:1234::9", "240e:390:1234::9"},
+		{"tcp6:240e:390:1234::9", "240e:390:1234::9"},
+		{"source:240e:390:1234::9", "240e:390:1234::9"},
+		{"240e:390::9:failed", "240e:390::9"},
+		{"ipv6:240e:390::9:failed", "240e:390::9"},
+		{"link-local [fe80::1%eth0]:8080 refused", "fe80::1"},
+		{"ula fd12:3456:789a::1 unreachable", "fd12:3456:789a::1"},
+	}
+	for _, tc := range redactedCases {
+		got := SanitizeText(tc.in)
+		if strings.Contains(got, tc.leaked) {
+			t.Errorf("SanitizeText(%q) leaked %q: %q", tc.in, tc.leaked, got)
+		}
+		if !strings.Contains(got, "[redacted-ip]") {
+			t.Errorf("SanitizeText(%q) = %q, want [redacted-ip]", tc.in, got)
+		}
+	}
+
+	exactCases := []struct {
+		in   string
+		want string
+	}{
+		{"remote:240e:390:1234::9", "remote:[redacted-ip]"},
+		{"ipv6:240e:390:1234::9", "ipv6:[redacted-ip]"},
+		{"tcp6:240e:390:1234::9", "tcp6:[redacted-ip]"},
+		{"source:240e:390:1234::9", "source:[redacted-ip]"},
+		{"240e:390::9:failed", "[redacted-ip]:failed"},
+		{"ipv6:240e:390::9:failed", "ipv6:[redacted-ip]:failed"},
+	}
+	for _, tc := range exactCases {
+		if got := SanitizeText(tc.in); got != tc.want {
+			t.Errorf("SanitizeText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	preservedCases := []struct {
+		in   string
+		want string
+	}{
+		{"listening on [::1]:25600", "[::1]:25600"},
+		{"loopback ::1 ok", "::1"},
+		{"bind [::]:25600", "[::]:25600"},
+		{"unspecified :: ok", "::"},
+		{"at 2026-12-12T12:34:56Z done", "12:34:56"},
+		{"duration 12:34:56 elapsed", "12:34:56"},
+		{"colon token abc:def:123 ok", "abc:def:123"},
+		{"ident g240e::1 stays", "g240e::1"},
+	}
+	for _, tc := range preservedCases {
+		got := SanitizeText(tc.in)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("SanitizeText(%q) = %q, want %q preserved", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTruncateUTF8RuneSafe(t *testing.T) {
+	zh := strings.Repeat("中文日志测试", 60) // 18 bytes * 60 = 1080 bytes
+	for _, limit := range []int{0, 1, 2, 3, 4, 5, 10, 120, 300} {
+		got := truncate(zh, limit)
+		if len(got) > limit {
+			t.Fatalf("truncate(limit=%d) len=%d > limit", limit, len(got))
+		}
+		if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+			t.Fatalf("truncate(limit=%d) produced invalid UTF-8 / replacement rune: %q", limit, got)
+		}
+	}
+	// Verify normalizeEvent Detail (300-byte limit) never splits Chinese runes.
+	ev := normalizeEvent(Event{
+		Level:     LevelWarn,
+		Component: "http",
+		Stage:     "db_query",
+		Detail:    strings.Repeat("汉", 150), // 450 bytes -> must cut cleanly at 300 bytes (100 runes)
+	})
+	if !utf8.ValidString(ev.Detail) || strings.ContainsRune(ev.Detail, utf8.RuneError) || len(ev.Detail) != 300 {
+		t.Fatalf("normalized Detail invalid UTF-8 or wrong byte len=%d: %q", len(ev.Detail), ev.Detail)
+	}
+}
+
+func TestExportTextNormalizesCoreEventsAndDedupsWithAlerts(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Write an identical historical unsanitized line to both events.jsonl and alerts.jsonl
+	// containing a public IPv6 and unlisted meta key to simulate logs persisted before rule upgrades.
+	rawLine := `{"ts":"2026-01-01T00:00:00Z","level":"error","component":"http","stage":"db_query","code":"DB_ERR","detail":"dial tcp [240e:390:1234::9]:25600 failed","meta":{"secret":"drop-me","route":"/admin/api/status"}}` + "\n"
+	if err := os.WriteFile(rec.eventsPath, []byte(rawLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rec.alertsPath, []byte(rawLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exported := rec.ExportText(50)
+	for _, leaked := range []string{"240e:390:1234::9", "drop-me"} {
+		if strings.Contains(exported, leaked) {
+			t.Fatalf("ExportText leaked %q from historical Core Events:\n%s", leaked, exported)
+		}
+	}
+	if !strings.Contains(exported, "[redacted-ip]") {
+		t.Fatalf("ExportText did not re-sanitize IPv6 in Core Events:\n%s", exported)
+	}
+	if strings.Contains(exported, "## Preserved Warnings & Errors") {
+		t.Fatalf("duplicate alert matching normalized Core Event must be deduped:\n%s", exported)
+	}
+
+	// Verify Snapshot returns consistent Status + Recent in one pass.
+	st, recent := rec.Snapshot(10)
+	wantSt := rec.Status()
+	wantRecent := rec.Recent(10)
+	if st != wantSt || len(recent) != len(wantRecent) || len(recent) != 1 {
+		t.Fatalf("Snapshot mismatch: st=%+v wantSt=%+v len=%d wantLen=%d", st, wantSt, len(recent), len(wantRecent))
 	}
 }

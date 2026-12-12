@@ -332,18 +332,52 @@ func (s *Store) DeleteCollection(ctx context.Context, id string) error {
 }
 
 func (s *Store) replaceCollectionSeriesTx(ctx context.Context, tx *sql.Tx, collectionID string, seriesIDs []string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collection_series WHERE collection_id=?`, collectionID); err != nil {
-		return err
-	}
 	scope, hasScope := UserScopeFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
+
+	var existingVisible, preservedInvisible []string
+	rows, err := tx.QueryContext(ctx, `
+SELECT cs.series_id, s.library_id,
+       l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
+       COALESCE(sm.is_nsfw, 0)
+FROM collection_series cs
+JOIN series s ON s.id=cs.series_id
+JOIN libraries l ON l.id=s.library_id
+LEFT JOIN series_metadata sm ON sm.series_id=s.id
+WHERE cs.collection_id=?
+ORDER BY cs.position ASC`, collectionID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var sid, lid string
+		var enabled, isNSFW int
+		if err := rows.Scan(&sid, &lid, &enabled, &isNSFW); err != nil {
+			rows.Close()
+			return err
+		}
+		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+			preservedInvisible = append(preservedInvisible, sid)
+		} else {
+			existingVisible = append(existingVisible, sid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	unique := cleanStringSliceCaseSensitive(seriesIDs)
+	kept := make(map[string]struct{}, len(unique)+len(preservedInvisible))
 	pos := 0
 	for _, sid := range unique {
 		var libID string
 		var enabled, isNSFW int
 		err := tx.QueryRowContext(ctx, `
-SELECT s.library_id, l.enabled, COALESCE(sm.is_nsfw, 0)
+SELECT s.library_id,
+       l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
+       COALESCE(sm.is_nsfw, 0)
 FROM series s
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
@@ -357,12 +391,44 @@ WHERE s.id=?`, sid).Scan(&libID, &enabled, &isNSFW)
 		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO collection_series(collection_id,series_id,position) VALUES(?,?,?)`,
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO collection_series(collection_id,series_id,position) VALUES(?,?,?)
+ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`,
 			collectionID, sid, pos); err != nil {
 			return err
 		}
+		kept[sid] = struct{}{}
 		pos++
+	}
+	for _, sid := range preservedInvisible {
+		if _, dup := kept[sid]; dup {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE collection_series SET position=? WHERE collection_id=? AND series_id=?`,
+			pos, collectionID, sid); err != nil {
+			return err
+		}
+		kept[sid] = struct{}{}
+		pos++
+	}
+	var toDelete []string
+	for _, sid := range existingVisible {
+		if _, ok := kept[sid]; !ok {
+			toDelete = append(toDelete, sid)
+		}
+	}
+	for _, chunk := range chunkStrings(toDelete, sqlInChunkSize) {
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, collectionID)
+		for _, sid := range chunk {
+			args = append(args, sid)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM collection_series WHERE collection_id=? AND series_id IN `+Placeholders(len(chunk)),
+			args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -933,18 +999,52 @@ GROUP BY requested.key,b.library_id`, string(readlistJSON), showNSFW)
 }
 
 func (s *Store) replaceReadListBooksTx(ctx context.Context, tx *sql.Tx, readListID string, bookIDs []string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM readlist_books WHERE readlist_id=?`, readListID); err != nil {
-		return err
-	}
 	scope, hasScope := UserScopeFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
+
+	var existingVisible, preservedInvisible []string
+	rows, err := tx.QueryContext(ctx, `
+SELECT rb.book_id, b.library_id,
+       l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
+       COALESCE(sm.is_nsfw, 0)
+FROM readlist_books rb
+JOIN books b ON b.id=rb.book_id
+JOIN libraries l ON l.id=b.library_id
+LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+WHERE rb.readlist_id=?
+ORDER BY rb.position ASC`, readListID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var bid, lid string
+		var enabled, isNSFW int
+		if err := rows.Scan(&bid, &lid, &enabled, &isNSFW); err != nil {
+			rows.Close()
+			return err
+		}
+		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
+			preservedInvisible = append(preservedInvisible, bid)
+		} else {
+			existingVisible = append(existingVisible, bid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	unique := cleanStringSliceCaseSensitive(bookIDs)
+	kept := make(map[string]struct{}, len(unique)+len(preservedInvisible))
 	pos := 0
 	for _, bid := range unique {
 		var libID string
 		var enabled, isNSFW int
 		err := tx.QueryRowContext(ctx, `
-SELECT b.library_id, l.enabled, COALESCE(sm.is_nsfw, 0)
+SELECT b.library_id,
+       l.enabled AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id),
+       COALESCE(sm.is_nsfw, 0)
 FROM books b
 JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
@@ -958,12 +1058,44 @@ WHERE b.id=?`, bid).Scan(&libID, &enabled, &isNSFW)
 		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO readlist_books(readlist_id,book_id,position) VALUES(?,?,?)`,
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO readlist_books(readlist_id,book_id,position) VALUES(?,?,?)
+ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 			readListID, bid, pos); err != nil {
 			return err
 		}
+		kept[bid] = struct{}{}
 		pos++
+	}
+	for _, bid := range preservedInvisible {
+		if _, dup := kept[bid]; dup {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE readlist_books SET position=? WHERE readlist_id=? AND book_id=?`,
+			pos, readListID, bid); err != nil {
+			return err
+		}
+		kept[bid] = struct{}{}
+		pos++
+	}
+	var toDelete []string
+	for _, bid := range existingVisible {
+		if _, ok := kept[bid]; !ok {
+			toDelete = append(toDelete, bid)
+		}
+	}
+	for _, chunk := range chunkStrings(toDelete, sqlInChunkSize) {
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, readListID)
+		for _, bid := range chunk {
+			args = append(args, bid)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM readlist_books WHERE readlist_id=? AND book_id IN `+Placeholders(len(chunk)),
+			args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1026,7 +1158,7 @@ func (s *Store) ReadListBooksPage(
 	query := `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + from + ` LEFT JOIN zip_indexes z ON z.book_id=b.id` + where + ` ORDER BY ` + order
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + from + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), rlArgs...)
 	if !q.Unpaged {
 		query += ` LIMIT ? OFFSET ?`

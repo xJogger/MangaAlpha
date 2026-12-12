@@ -128,15 +128,29 @@ WHERE id=? AND (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>
 
 func (s *Store) ClearArchiveIndexes(ctx context.Context) error {
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes`); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 			return err
 		}
+		resZip, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes`)
+		if err != nil {
+			return err
+		}
+		zipAffected, _ := resZip.RowsAffected()
 		if _, err := tx.ExecContext(ctx, `UPDATE global_stats_rollup SET zip_index_count=0 WHERE id=1`); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `
+		resEPUB, err := tx.ExecContext(ctx, `
 UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
 WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`)
+		if err != nil {
+			return err
+		}
+		epubAffected, _ := resEPUB.RowsAffected()
+		if zipAffected > 0 || epubAffected > 0 {
+			_, err = tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, progress=progress+1 WHERE id=1`)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0 WHERE id=1`)
+		}
 		return err
 	})
 	if err != nil {

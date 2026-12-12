@@ -85,19 +85,24 @@
     `;
 
     if (!body || !body.isConnected) return;
+    const refreshUsers = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('users', body, () => renderAdminUsers(body))
+      : renderAdminUsers(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
     const userByID = new Map(userList.map((u) => [u.id, u]));
 
     const createBtn = body.querySelector('#btn-create-user');
     if (createBtn) {
       createBtn.onclick = () => {
-        openUserFormModal(null, topLibs, () => renderAdminUsers(body));
+        openUserFormModal(null, topLibs, refreshUsers);
       };
     }
 
     body.querySelectorAll('button[data-usr-edit]').forEach((btn) => {
       btn.onclick = () => {
         const u = userByID.get(btn.getAttribute('data-usr-edit'));
-        if (u) openUserFormModal(u, topLibs, () => renderAdminUsers(body));
+        if (u) openUserFormModal(u, topLibs, refreshUsers);
       };
     });
 
@@ -135,7 +140,7 @@
                 });
                 closeModal();
                 toast(`已重置「${u.username}」的密码`);
-                renderAdminUsers(body);
+                void refreshUsers();
               } catch (err) { toast(err.message, 'error'); }
             };
           },
@@ -162,7 +167,7 @@
             body: { enabled: nextEnabled },
           });
           toast(nextEnabled ? `已启用用户「${u.username}」` : `已停用用户「${u.username}」`);
-          renderAdminUsers(body);
+          void refreshUsers();
         } catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -177,7 +182,7 @@
         try {
           const res = await api(`/admin/api/users/${encodeURIComponent(uid)}/kick`, { method: 'POST' });
           toast(`已下线 ${Number(res?.kickedSessions || 0)} 个会话`);
-          renderAdminUsers(body);
+          void refreshUsers();
         } catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -195,7 +200,7 @@
         try {
           await api(`/admin/api/users/${encodeURIComponent(uid)}`, { method: 'DELETE' });
           toast(`已删除用户「${u.username}」`);
-          renderAdminUsers(body);
+          void refreshUsers();
         } catch (err) { toast(err.message, 'error'); }
       };
     });

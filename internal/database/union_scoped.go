@@ -1682,7 +1682,20 @@ WHERE uss.union_series_id IN `+ph, args...)
 			}
 			n, _ := resIns.RowsAffected()
 			migCol += n
-			if n > 0 {
+			needColDelete := n > 0
+			if !needColDelete {
+				var hasSource int
+				if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM union_series_sources uss
+  JOIN collection_series cs ON cs.series_id=uss.source_series_id
+  WHERE uss.union_series_id IN `+ph+`
+)`, args...).Scan(&hasSource); err != nil {
+					return int(migCol), 0, err
+				}
+				needColDelete = hasSource != 0
+			}
+			if needColDelete {
 				if _, err := tx.ExecContext(ctx, `
 DELETE FROM collection_series
 WHERE series_id IN (
@@ -1712,7 +1725,20 @@ WHERE ubs.union_book_id IN `+ph, args...)
 			}
 			n, _ := resIns.RowsAffected()
 			migRL += n
-			if n > 0 {
+			needRLDelete := n > 0
+			if !needRLDelete {
+				var hasSource int
+				if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM union_book_sources ubs
+  JOIN readlist_books rb ON rb.book_id=ubs.source_book_id
+  WHERE ubs.union_book_id IN `+ph+`
+)`, args...).Scan(&hasSource); err != nil {
+					return int(migCol), int(migRL), err
+				}
+				needRLDelete = hasSource != 0
+			}
+			if needRLDelete {
 				if _, err := tx.ExecContext(ctx, `
 DELETE FROM readlist_books
 WHERE book_id IN (

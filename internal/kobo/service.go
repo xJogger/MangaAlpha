@@ -13,11 +13,32 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
+
+const (
+	SettingAutoPreconvertEnabled = "kobo_auto_preconvert_enabled"
+	AutoPreconvertWindowSize     = 10
+)
+
+// Has reports whether a cached KePub artifact currently exists on disk without
+// touching LRU timestamps or opening any comic archive.
+func (c *Cache) Has(key CacheKey) bool {
+	_, ok := c.Stat(key)
+	return ok
+}
+
+// MaxBytes returns the configured Kobo cache capacity in bytes.
+func (c *Cache) MaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.Stats().MaxBytes
+}
 
 type Service struct {
 	store      *database.Store
@@ -25,6 +46,12 @@ type Service struct {
 	Cache      *Cache
 	Queue      *Queue
 	UploadsDir string
+
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgClosed bool
+	bgWg     sync.WaitGroup
 }
 
 func NewService(ctx context.Context, dataDir string, store *database.Store, archives *archive.Service) (*Service, error) {
@@ -41,12 +68,43 @@ func NewService(ctx context.Context, dataDir string, store *database.Store, arch
 		return nil, err
 	}
 	queue := NewQueue(cache, store.Float64Setting(ctx, "kobo_convert_qps", DefaultConversionQPS))
-	return &Service{store: store, archive: archives, Cache: cache, Queue: queue, UploadsDir: uploads}, nil
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	return &Service{
+		store: store, archive: archives, Cache: cache, Queue: queue, UploadsDir: uploads,
+		bgCtx: bgCtx, bgCancel: bgCancel,
+	}, nil
 }
 
-func (s *Service) Stop()                          { s.Queue.Stop() }
-func (s *Service) Wait(ctx context.Context) error { return s.Queue.Wait(ctx) }
-func (s *Service) Close()                         { s.Queue.Close() }
+func (s *Service) Stop() {
+	s.bgMu.Lock()
+	s.bgClosed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.Queue.Stop()
+}
+
+func (s *Service) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.bgWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.Queue.Wait(ctx)
+}
+
+func (s *Service) Close() {
+	s.Stop()
+	s.bgWg.Wait()
+	s.Queue.Close()
+}
 
 func (s *Service) deviceContext(ctx context.Context, deviceID string) (context.Context, database.KoboDevice, error) {
 	device, err := s.store.KoboDeviceByID(ctx, deviceID)
@@ -214,6 +272,238 @@ func (s *Service) EnqueueSyncedBooks(ctx context.Context, deviceID string) error
 	}
 	_, err = s.enqueueComics(ctx, device, books, false)
 	return err
+}
+
+func (s *Service) autoPreconvertEnabled(ctx context.Context) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	raw, err := s.store.GetSetting(ctx, SettingAutoPreconvertEnabled)
+	if err != nil {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	switch strings.ToLower(trimmed) {
+	case "false", "0":
+		return false
+	case "true", "1":
+		return true
+	default:
+		if parsed, parseErr := strconv.ParseBool(trimmed); parseErr == nil {
+			return parsed
+		}
+		return true
+	}
+}
+
+func (s *Service) userScopedContext(ctx context.Context, userID string) (context.Context, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, sql.ErrNoRows
+	}
+	if requested, ok := database.UserScopeFromContext(ctx); ok && requested.UserID != userID {
+		return nil, sql.ErrNoRows
+	}
+	user, err := s.store.UserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !user.Enabled {
+		return nil, sql.ErrNoRows
+	}
+	scope := user.Scope()
+	if requested, ok := database.UserScopeFromContext(ctx); ok {
+		scope.AllowNSFW = scope.AllowNSFW && requested.AllowNSFW
+		scope.ShowNSFW = scope.ShowNSFW && requested.ShowNSFW
+		if !requested.AllLibraries && !requested.IsAdmin {
+			filtered := make([]string, 0, len(requested.AllowedLibraryIDs))
+			for _, id := range requested.AllowedLibraryIDs {
+				if scope.AllowsLibrary(id) {
+					filtered = append(filtered, id)
+				}
+			}
+			scope = intersectedScope(scope, filtered)
+		}
+		for id := range requested.HiddenLibraries {
+			scope.HiddenLibraries[id] = struct{}{}
+		}
+	}
+	return database.WithUserScope(ctx, scope), nil
+}
+
+// TriggerSyncedWindowForUser asynchronously triggers sliding-window auto
+// preconversion for all of userID's Kobo devices, bound to Service lifecycle.
+func (s *Service) TriggerSyncedWindowForUser(userID string) {
+	userID = strings.TrimSpace(userID)
+	if s == nil || userID == "" {
+		return
+	}
+	s.bgMu.Lock()
+	if s.bgClosed || s.bgCtx == nil {
+		s.bgMu.Unlock()
+		return
+	}
+	bgCtx := s.bgCtx
+	if !s.autoPreconvertEnabled(bgCtx) {
+		s.bgMu.Unlock()
+		return
+	}
+	s.bgWg.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bgWg.Done()
+		s.EnqueueSyncedWindowForUser(bgCtx, userID)
+	}()
+}
+
+// TriggerSyncedWindowForDevice asynchronously triggers sliding-window auto
+// preconversion for a single Kobo device belonging to userID.
+func (s *Service) TriggerSyncedWindowForDevice(userID, deviceID string) {
+	userID = strings.TrimSpace(userID)
+	deviceID = strings.TrimSpace(deviceID)
+	if s == nil || userID == "" || deviceID == "" {
+		return
+	}
+	s.bgMu.Lock()
+	if s.bgClosed || s.bgCtx == nil {
+		s.bgMu.Unlock()
+		return
+	}
+	bgCtx := s.bgCtx
+	if !s.autoPreconvertEnabled(bgCtx) {
+		s.bgMu.Unlock()
+		return
+	}
+	s.bgWg.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bgWg.Done()
+		userCtx, err := s.userScopedContext(bgCtx, userID)
+		if err != nil {
+			return
+		}
+		s.EnqueueSyncedWindowForDevice(userCtx, deviceID)
+	}()
+}
+
+// EnqueueSyncedWindowForUser schedules the unread-first sliding window (up to
+// AutoPreconvertWindowSize comics and <= 50% of Cache.MaxBytes, guaranteeing at
+// least the 1st unread comic) for every Kobo device owned by userID.
+func (s *Service) EnqueueSyncedWindowForUser(ctx context.Context, userID string) int {
+	if s == nil || s.store == nil || s.Queue == nil || s.Cache == nil || ctx.Err() != nil {
+		return 0
+	}
+	if !s.autoPreconvertEnabled(ctx) {
+		return 0
+	}
+	userCtx, err := s.userScopedContext(ctx, userID)
+	if err != nil {
+		return 0
+	}
+	devices, err := s.store.ListKoboDevices(userCtx)
+	if err != nil || len(devices) == 0 {
+		return 0
+	}
+	total := 0
+	for _, device := range devices {
+		if userCtx.Err() != nil {
+			break
+		}
+		total += s.enqueueSyncedWindowForDevice(userCtx, device)
+	}
+	return total
+}
+
+// EnqueueSyncedWindowForDevice schedules the unread-first sliding window for a
+// single Kobo device authorized under ctx's UserScope.
+func (s *Service) EnqueueSyncedWindowForDevice(ctx context.Context, deviceID string) int {
+	if s == nil || s.store == nil || s.Queue == nil || s.Cache == nil || strings.TrimSpace(deviceID) == "" || ctx.Err() != nil {
+		return 0
+	}
+	if !s.autoPreconvertEnabled(ctx) {
+		return 0
+	}
+	userCtx, device, err := s.deviceContext(ctx, deviceID)
+	if err != nil {
+		return 0
+	}
+	return s.enqueueSyncedWindowForDevice(userCtx, device)
+}
+
+func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device database.KoboDevice) int {
+	if userCtx.Err() != nil {
+		return 0
+	}
+	if _, err := ResolveModel(device); err != nil {
+		return 0
+	}
+	books, err := s.store.ListKoboSyncedBooksForDevice(userCtx, device.ID)
+	if err != nil || len(books) == 0 {
+		return 0
+	}
+	slices.SortFunc(books, func(a, b database.Book) int {
+		if c := strings.Compare(a.SeriesID, b.SeriesID); c != 0 {
+			return c
+		}
+		if a.NumberSort < b.NumberSort {
+			return -1
+		}
+		if a.NumberSort > b.NumberSort {
+			return 1
+		}
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	bookIDs := make([]string, 0, len(books))
+	for _, b := range books {
+		bookIDs = append(bookIDs, b.ID)
+	}
+	progress, err := s.store.KoboBookReadProgresses(userCtx, bookIDs)
+	if err != nil {
+		return 0
+	}
+
+	maxBudget := s.Cache.MaxBytes() / 2
+	scope, _ := database.UserScopeFromContext(userCtx)
+	selected := make([]database.Book, 0, AutoPreconvertWindowSize)
+	windowCount := 0
+	var totalBytes int64
+
+	for _, b := range books {
+		if !scope.DisplaysLibrary(b.LibraryID) {
+			continue
+		}
+		if progress[b.ID].Completed {
+			continue
+		}
+		if archive.IsEPUB(b.Name) {
+			continue
+		}
+		if windowCount >= AutoPreconvertWindowSize {
+			break
+		}
+		size := max(b.Size, int64(0))
+		if maxBudget > 0 && windowCount > 0 && totalBytes+size > maxBudget {
+			break
+		}
+		windowCount++
+		totalBytes += size
+		if s.Cache.Has(ComicCacheKey(b, device)) {
+			continue
+		}
+		selected = append(selected, b)
+	}
+	if len(selected) == 0 {
+		return 0
+	}
+	enqueued, _ := s.enqueueComics(userCtx, device, selected, false)
+	return enqueued
 }
 
 // EnqueueComics schedules the selected metadata records. An explicit selection

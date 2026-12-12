@@ -61,6 +61,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/books/{bookID}/previous", s.komgaBookPrevious)
 	r.Get("/books/{bookID}/read-progress", s.komgaBookReadProgress)
 	r.Patch("/books/{bookID}/read-progress", s.patchKomgaBookReadProgress)
+	r.Post("/books/{bookID}/read-progress/beacon", s.postKomgaBookReadProgressBeacon)
 	r.Delete("/books/{bookID}/read-progress", s.deleteKomgaBookReadProgress)
 	r.Get("/books/{bookID}/pages", s.komgaPages)
 	r.Get("/books/{bookID}/load-status", s.komgaBookLoadStatus)
@@ -725,11 +726,6 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
-	if err != nil {
-		writeError(w, 404, "NOT_FOUND", "Book not found.")
-		return
-	}
 	var request struct {
 		Completed *bool `json:"completed"`
 		Page      *int  `json:"page"`
@@ -740,16 +736,85 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	if request.Completed == nil && request.Page == nil {
+	s.applyKomgaBookReadProgress(ctx, w, r, chi.URLParam(r, "bookID"), request.Completed, request.Page)
+}
+
+const maxBeaconProgressBodyBytes = 16 << 10
+
+func (s *Server) postKomgaBookReadProgressBeacon(w http.ResponseWriter, r *http.Request) {
+	// Lock 1: Same-origin CSRF check (blocks cross-site form/sendBeacon forgery).
+	if !checkSameOriginCSRF(r) {
+		writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
+		return
+	}
+	// Lock 2: Mandatory ?u=<uid> user-context lock (prevents cross-account writes).
+	principal, ok := s.currentPrincipal(r)
+	expectedUID := strings.TrimSpace(r.URL.Query().Get("u"))
+	if !ok || expectedUID == "" || expectedUID != principal.UserID {
+		writeError(w, http.StatusConflict, "USER_CONTEXT_MISMATCH", "Active session user changed; please reload.")
+		return
+	}
+	// Accept JSON body under application/json or text/plain;charset=UTF-8 (sendBeacon default).
+	var request struct {
+		Completed *bool  `json:"completed"`
+		Page      *int   `json:"page"`
+		WriterID  string `json:"writerId"`
+		Sequence  *int64 `json:"sequence"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBeaconProgressBodyBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Beacon payload too large.")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid read progress beacon payload.")
+		return
+	}
+	// Lock 3: Monotonic write ordering via writerId + sequence (falls back to header if omitted).
+	ctx := r.Context()
+	if strings.TrimSpace(request.WriterID) != "" || request.Sequence != nil {
+		if request.Sequence == nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
+			return
+		}
+		writer, seq, valid := parseBookProgressOrder(request.WriterID, *request.Sequence)
+		if !valid {
+			writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
+			return
+		}
+		ctx = database.WithBookProgressOrder(ctx, writer, seq)
+	} else {
+		var valid bool
+		ctx, valid = bookProgressWriteContext(w, r)
+		if !valid {
+			return
+		}
+	}
+	s.applyKomgaBookReadProgress(ctx, w, r, chi.URLParam(r, "bookID"), request.Completed, request.Page)
+}
+
+func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.ResponseWriter, r *http.Request, bookID string, completed *bool, page *int) {
+	book, err := s.store.BookByID(ctx, bookID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "NOT_FOUND", "Book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	if completed == nil && page == nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "completed or page is required.")
 		return
 	}
-	if request.Page != nil && *request.Page < 1 {
+	if page != nil && *page < 1 {
 		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "page must be greater than zero.")
 		return
 	}
 	// Keep omitted fields distinct so the store can infer progress from the saved page count.
-	if err := s.store.UpdateBookReadProgress(ctx, book, request.Completed, request.Page); errors.Is(err, database.ErrStaleBookProgressWrite) {
+	if err := s.store.UpdateBookReadProgress(ctx, book, completed, page); errors.Is(err, database.ErrStaleBookProgressWrite) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	} else if err != nil {
@@ -762,21 +827,32 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 		"userId": userID,
 	})
 	if s.bangumi != nil {
-		var completed bool
-		if request.Completed != nil {
-			completed = *request.Completed
+		var isCompleted bool
+		if completed != nil {
+			isCompleted = *completed
 		} else {
 			var err error
-			completed, err = s.store.BookReadCompleted(ctx, book.ID)
+			isCompleted, err = s.store.BookReadCompleted(ctx, book.ID)
 			if err != nil {
 				s.logger.Warn("read completion for Bangumi tracker", "error", err, "book_id", book.ID)
 			}
 		}
-		if completed {
+		if isCompleted {
 			s.notifyBangumiTracker(ctx, book.SeriesID)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func parseBookProgressOrder(rawWriter string, sequence int64) (string, int64, bool) {
+	writer := strings.TrimSpace(rawWriter)
+	if len(writer) != 32 || sequence < 1 {
+		return "", 0, false
+	}
+	if _, err := hex.DecodeString(writer); err != nil {
+		return "", 0, false
+	}
+	return strings.ToLower(writer), sequence, true
 }
 
 func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
@@ -787,15 +863,16 @@ func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.C
 	}
 	writer, sequenceText, _ := strings.Cut(header, ":")
 	sequence, err := strconv.ParseInt(sequenceText, 10, 64)
-	if len(writer) != 32 || err != nil || sequence < 1 {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
 		return ctx, false
 	}
-	if _, err := hex.DecodeString(writer); err != nil {
+	normalizedWriter, seq, ok := parseBookProgressOrder(writer, sequence)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", "Invalid reader write order.")
 		return ctx, false
 	}
-	return database.WithBookProgressOrder(ctx, strings.ToLower(writer), sequence), true
+	return database.WithBookProgressOrder(ctx, normalizedWriter, seq), true
 }
 
 func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {

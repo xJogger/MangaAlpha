@@ -438,6 +438,8 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 		defer release()
 		db = conn
 	}
+	prevInfo, prevErr := os.Stat(path)
+	existedSameSize := prevErr == nil && prevInfo.Size() == int64(len(data))
 	if err := os.Rename(tempName, path); err != nil {
 		return err
 	}
@@ -450,7 +452,9 @@ ON CONFLICT(cache_key) DO UPDATE SET
  cache_type=excluded.cache_type,path=excluded.path,size=excluded.size,last_access_at=excluded.last_access_at`,
 		key, cacheType, path, len(data), now, now)
 	if err != nil {
-		_ = m.remove(cacheType, key)
+		if !existedSameSize {
+			_ = m.remove(cacheType, key)
+		}
 		if fromLoad {
 			return database.OptionalCacheWriteError(ctx, "upsert "+cacheType+" cache entry", err)
 		}

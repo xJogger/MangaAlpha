@@ -233,12 +233,14 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 		err = s.updateKoboUploadState(ctx, koboDevice(r).ID, i.upload.ID, state, percent)
 	} else {
 		var updated, finished bool
-		updated, finished, err = s.updateKoboComicState(ctx, i.book, koboDevice(r), state, percent)
+		device := koboDevice(r)
+		updated, finished, err = s.updateKoboComicState(ctx, i.book, device, state, percent)
 		if err == nil && updated {
 			userID := database.UserIDFromContext(ctx)
 			s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{"bookId": i.book.ID, "userId": userID})
 			if finished {
 				s.notifyBangumiTracker(ctx, i.book.SeriesID)
+				s.triggerKoboAutoPreconvertForDevice(device.UserID, device.ID)
 			}
 		}
 	}

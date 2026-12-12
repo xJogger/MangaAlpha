@@ -38,9 +38,10 @@ func (s *Server) getDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 500 {
 		limit = 120
 	}
+	status, events := rec.Snapshot(limit)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": rec.Status(),
-		"events": rec.Recent(limit),
+		"status": status,
+		"events": events,
 	})
 }
 

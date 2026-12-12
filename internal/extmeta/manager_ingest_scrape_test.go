@@ -16,7 +16,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-func importIngestBangumiFixture(t *testing.T, bgm *bangumi.Service, root string) {
+func importIngestBangumiFixture(t *testing.T, store *database.Store, bgm *bangumi.Service, root string) {
 	t.Helper()
 	var raw bytes.Buffer
 	zw := zip.NewWriter(&raw)
@@ -47,6 +47,7 @@ func importIngestBangumiFixture(t *testing.T, bgm *bangumi.Service, root string)
 	if err := bgm.ImportArchiveZip(t.Context(), zipPath, "ingest-bgm.zip", "2026-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
+	waitBangumiArchiveBooksSynced(t, store)
 }
 
 func TestIngestMicroScrapeOfflineProtectsManualAndAlignsNewVolumeWithoutScrapeRuns(t *testing.T) {
@@ -65,7 +66,7 @@ func TestIngestMicroScrapeOfflineProtectsManualAndAlignsNewVolumeWithoutScrapeRu
 	}
 	t.Cleanup(func() { m.Close(); bgm.Close() })
 	m.bangumi = bgm
-	importIngestBangumiFixture(t, bgm, root)
+	importIngestBangumiFixture(t, store, bgm, root)
 
 	// Register an online source as well to prove micro-scrape strictly enforces allowOnline=false.
 	addManagerSource(t, m, database.MetadataSource{

@@ -11,20 +11,41 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
-var knownArchiveExts = map[string]struct{}{
-	".cbz":   {},
-	".cbr":   {},
-	".cb7":   {},
-	".cbt":   {},
-	".zip":   {},
-	".rar":   {},
-	".7z":    {},
-	".tar":   {},
-	".pdf":   {},
-	".epub":  {},
-	".kepub": {},
-	".mobi":  {},
-	".azw3":  {},
+var knownArchiveSuffixes = []string{
+	".kepub.epub",
+	".cbz",
+	".cbr",
+	".cb7",
+	".cbt",
+	".zip",
+	".rar",
+	".7z",
+	".tar",
+	".pdf",
+	".epub",
+	".kepub",
+	".mobi",
+	".azw3",
+}
+
+// hasSuffixASCIIFold reports whether s ends with lowerASCII (which must contain
+// only lowercase ASCII bytes), comparing ASCII A-Z case-insensitively without
+// Unicode case-folding that can alter UTF-8 byte lengths.
+func hasSuffixASCIIFold(s, lowerASCII string) bool {
+	if len(s) < len(lowerASCII) {
+		return false
+	}
+	tail := s[len(s)-len(lowerASCII):]
+	for i := 0; i < len(lowerASCII); i++ {
+		c := tail[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerASCII[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // StripArchiveExt removes a single trailing known comic/ebook archive extension
@@ -35,16 +56,9 @@ func StripArchiveExt(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	lower := strings.ToLower(trimmed)
-	const compoundKepub = ".kepub.epub"
-	if strings.HasSuffix(lower, compoundKepub) {
-		return strings.TrimSpace(trimmed[:len(trimmed)-len(compoundKepub)])
-	}
-	if idx := strings.LastIndexByte(lower, '.'); idx >= 0 {
-		if slash := strings.LastIndexAny(lower, "/\\"); idx > slash {
-			if _, ok := knownArchiveExts[lower[idx:]]; ok {
-				return strings.TrimSpace(trimmed[:idx])
-			}
+	for _, ext := range knownArchiveSuffixes {
+		if hasSuffixASCIIFold(trimmed, ext) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(ext)])
 		}
 	}
 	return trimmed

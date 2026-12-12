@@ -6,9 +6,15 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,12 +43,27 @@ func (c perfPlanConnector) Connect(context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return perfPlanConn{Conn: conn, query: conn.(driver.QueryerContext)}, nil
+	return perfPlanConn{
+		Conn:    conn,
+		query:   conn.(driver.QueryerContext),
+		exec:    conn.(driver.ExecerContext),
+		beginTx: conn.(driver.ConnBeginTx),
+	}, nil
 }
 
 type perfPlanConn struct {
 	driver.Conn
-	query driver.QueryerContext
+	query   driver.QueryerContext
+	exec    driver.ExecerContext
+	beginTx driver.ConnBeginTx
+}
+
+func (c perfPlanConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.exec.ExecContext(ctx, query, args)
+}
+
+func (c perfPlanConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return c.beginTx.BeginTx(ctx, opts)
 }
 
 func (c perfPlanConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -142,6 +163,24 @@ SELECT id,series_id,size,100,1,'2000' FROM books WHERE library_id='left' AND num
 INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at)
 SELECT series_id,id,'v1','synthetic.jpg','image/jpeg',120,180,1024,'2000','2000'
 FROM books WHERE library_id='left' AND number_sort=1`)
+	r1aExec(t, store, `
+INSERT OR IGNORE INTO users(id,username,password_hash,role,enabled,all_libraries,allow_nsfw,show_nsfw,created_at,updated_at)
+VALUES('reader','reader','hash','user',1,1,1,0,'2000','2000')`)
+	r1aExec(t, store, `
+INSERT INTO collections(id,user_id,name,ordered,kobo_sync,created_at,updated_at)
+VALUES('col-kobo','reader','Kobo Sync Col',1,1,'2000','2000')`)
+	r1aExec(t, store, `
+INSERT INTO collection_series(collection_id,series_id,position)
+VALUES('col-kobo','series-001',0)`)
+	r1aExec(t, store, `
+INSERT INTO readlists(id,user_id,name,summary,ordered,kobo_sync,created_at,updated_at)
+VALUES('rl-reader','reader','Reader List','',1,1,'2000','2000')`)
+	r1aExec(t, store, `
+INSERT INTO readlist_books(readlist_id,book_id,position)
+VALUES('rl-reader','series-001-1',0),('rl-reader','series-001-2',1)`)
+	r1aExec(t, store, `
+UPDATE books SET epub_layout='comic',epub_layout_version='v1',reading_dir_hint='rtl'
+WHERE id='series-001-1'`)
 	if statsMode != "stale" {
 		perfSeedZipIndexes(t, store, union.ID)
 	}
@@ -195,9 +234,6 @@ func TestPerfQueryPlans(t *testing.T) {
 			t.Run("admin", func(t *testing.T) {
 				perfCheckAdminPlans(t, store, union)
 			})
-			if name == "stale" {
-				return
-			}
 			scope := UserScope{UserID: "reader", AllowedLibraryIDs: []string{"left", "right", union, "layer-a", "layer-b"}}
 			ctx := WithUserScope(t.Context(), scope)
 			left := []string{"left"}
@@ -349,6 +385,39 @@ func TestPerfQueryPlans(t *testing.T) {
 					}
 					return nil
 				})
+			})
+			t.Run("kobo-synced-books", func(t *testing.T) {
+				perfExplain(t, store, ctx, "kobo-synced-books", func(ctx context.Context) error {
+					items, err := store.ListKoboSyncedBooksByUser(ctx, "reader")
+					if err != nil || len(items) != 8 {
+						return fmt.Errorf("kobo synced books = %d, %v", len(items), err)
+					}
+					return nil
+				})
+			})
+			t.Run("readlist-books-page", func(t *testing.T) {
+				perfExplain(t, store, ctx, "readlist-books-page", func(ctx context.Context) error {
+					items, total, err := store.ReadListBooksPage(ctx, "rl-reader", BookQuery{Size: 20})
+					if err != nil || total != 2 || len(items) != 2 {
+						return fmt.Errorf("readlist books page = %d/%d, %v", len(items), total, err)
+					}
+					return nil
+				})
+			})
+			t.Run("save-book-read-progress", func(t *testing.T) {
+				perfExplain(t, store, ctx, "save-book-read-progress", func(ctx context.Context) error {
+					page := 2
+					completed := false
+					return store.UpdateBookReadProgress(ctx, Book{ID: "series-001-2", SeriesID: "series-001"}, &completed, &page)
+				})
+			})
+			t.Run("clear-archive-indexes-epub-update", func(t *testing.T) {
+				plan := explainR1A(t, store, `
+UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
+WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`)
+				if !strings.Contains(plan, "idx_books_epub_state_nonempty") {
+					t.Fatalf("ClearArchiveIndexes EPUB update did not hit idx_books_epub_state_nonempty:\n%s", plan)
+				}
 			})
 		})
 	}
@@ -536,7 +605,7 @@ ON CONFLICT(book_id) DO UPDATE SET
 			"union-sync-covering",
 			`SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at, ubs.source_book_id, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
 FROM books ub INDEXED BY idx_books_library_size
-LEFT JOIN zip_indexes uz ON uz.book_id=ub.id
+LEFT JOIN zip_indexes uz INDEXED BY idx_zip_indexes_summary ON uz.book_id=ub.id
 CROSS JOIN union_book_sources ubs ON ubs.union_book_id=ub.id AND ubs.source_size=ub.size
 CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=ubs.source_book_id
 WHERE ub.library_id=? AND uz.book_id IS NULL
@@ -709,13 +778,13 @@ func perfPlanChecks(name string) []perfPlanCheck {
 	case "union-refresh-zip-indexes":
 		return []perfPlanCheck{
 			{"CROSS JOIN zip_indexes z", []string{"SEARCH ub USING INDEX idx_books_library_size (library_id=?)",
-				"SEARCH uz USING COVERING INDEX sqlite_autoindex_zip_indexes_1 (book_id=?)",
+				"SEARCH uz USING COVERING INDEX idx_zip_indexes_summary (book_id=?)",
 				"SEARCH ubs USING PRIMARY KEY (union_book_id=?)",
 				"SEARCH z USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "continue-reading":
 		return []perfPlanCheck{
-			{"WITH matching AS", []string{"(user_id=? AND completed=?)", "(user_id=? AND book_id=?)", "SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)", "(group_key=? AND day_key=?)"}},
+			{"WITH matching AS", []string{"(user_id=? AND completed=?)", "(user_id=? AND book_id=?)", "SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)", "(group_key=? AND day_key=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "books-single-updated":
 		return []perfPlanCheck{
@@ -740,17 +809,29 @@ func perfPlanChecks(name string) []perfPlanCheck {
 			{"FROM union_series_sources uss", []string{"(union_series_id=?)"}},
 			{"FROM union_book_sources ubs", []string{"(union_book_id=?)", "(id=?)"}},
 			{"SELECT count(*) FROM books b", []string{"idx_books_series_eff_number (series_id=?)"}},
-			{"FROM books b INDEXED BY idx_books_series_eff_number LEFT JOIN zip_indexes", []string{"idx_books_series_eff_number (series_id=?)", "(book_id=?)"}},
+			{"FROM books b INDEXED BY idx_books_series_eff_number LEFT JOIN zip_indexes", []string{"idx_books_series_eff_number (series_id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "book-detail":
 		return []perfPlanCheck{
-			{"WHERE b.id=?", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "(book_id=?)"}},
+			{"WHERE b.id=?", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 			{"FROM book_metadata WHERE book_id=?", []string{"(book_id=?)"}},
 			{"FROM book_read_progress WHERE user_id=? AND book_id=?", []string{"(user_id=? AND book_id=?)"}},
 			{"FROM book_page_progress WHERE user_id=? AND book_id=?", []string{"(user_id=? AND book_id=?)"}},
 			{"FROM zip_indexes INDEXED BY idx_zip_indexes_summary WHERE book_id=?", []string{"USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 			{"FROM book_download_stats WHERE book_id=?", []string{"(book_id=?)"}},
 			{"FROM books cur", []string{"SEARCH cur USING INDEX sqlite_autoindex_books_1 (id=?)", "(series_id=? AND effective_number_sort=? AND name=?"}},
+		}
+	case "kobo-synced-books":
+		return []perfPlanCheck{
+			{"WITH opted_books AS", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+		}
+	case "readlist-books-page":
+		return []perfPlanCheck{
+			{"FROM readlist_books rb JOIN books b ON b.id=rb.book_id LEFT JOIN zip_indexes", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+		}
+	case "save-book-read-progress":
+		return []perfPlanCheck{
+			{"SELECT b.series_id,COALESCE(z.page_count,0) FROM books b", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "fts", "fts-offset", "category":
 		return []perfPlanCheck{{"WITH _cand(series_id)", []string{"MATERIALIZE _cand", "SCAN f VIRTUAL TABLE INDEX", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}}}
@@ -1273,5 +1354,106 @@ FROM books`); err != nil {
 				t.Fatalf("%s cold misses grew with scale: S1(200)=%d -> S2(2000)=%d (delta %d > 1)", tc.name, missesS1, missesS2, missesS2-missesS1)
 			}
 		})
+	}
+}
+
+func TestInvariantZipIndexesCoveringIndexStaticGate(t *testing.T) {
+	t.Parallel()
+	internalRoot := filepath.Clean(filepath.Join("..", "..", "internal"))
+	refRe := regexp.MustCompile(`(?i)\b(DELETE\s+FROM|FROM|JOIN)\s+zip_indexes(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?`)
+	indexedRe := regexp.MustCompile(`(?i)^\s+INDEXED\s+BY\s+idx_zip_indexes_summary\b`)
+
+	// Explicit allowlist: ONLY queries that read index_json (not in covering index)
+	// or the one-time startup migration COUNT(*) backfill.
+	allowedFunc := map[string]bool{
+		"ArchiveIndexRaw":           true,
+		"ArchiveIndexRawForVersion": true,
+		"insertUnionZipIndexesTx":   true,
+		"ensureStatsRollupTables":   true,
+	}
+	allowedRelPath := map[string]bool{
+		"perfbench/catalog_sql.go": true,
+	}
+
+	var violations []string
+	var scanned int
+	err := filepath.WalkDir(internalRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(internalRoot, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if allowedRelPath[rel] {
+			return nil
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rel, err)
+		}
+		scanned++
+
+		checkLit := func(funcName string, lit *ast.BasicLit) {
+			if lit.Kind != token.STRING {
+				return
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil || !strings.Contains(strings.ToLower(val), "zip_indexes") {
+				return
+			}
+			normalized := strings.Join(strings.Fields(val), " ")
+			matches := refRe.FindAllStringSubmatchIndex(normalized, -1)
+			if len(matches) == 0 {
+				return
+			}
+			pos := fset.Position(lit.Pos())
+			for _, m := range matches {
+				kw := strings.ToUpper(strings.Join(strings.Fields(normalized[m[2]:m[3]]), " "))
+				if kw == "DELETE FROM" {
+					continue
+				}
+				tailStart := m[1]
+				if m[4] >= 0 && strings.EqualFold(normalized[m[4]:m[5]], "INDEXED") {
+					tailStart = m[4] - 1
+				}
+				tail := normalized[tailStart:]
+				if indexedRe.MatchString(tail) {
+					continue
+				}
+				if allowedFunc[funcName] {
+					continue
+				}
+				violations = append(violations, fmt.Sprintf("%s:%d (%s): missing INDEXED BY idx_zip_indexes_summary in %q", rel, pos.Line, funcName, normalized))
+			}
+		}
+
+		for _, decl := range file.Decls {
+			funcName := "<package>"
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil {
+				funcName = fn.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if lit, ok := n.(*ast.BasicLit); ok {
+					checkLit(funcName, lit)
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/: %v", err)
+	}
+	if scanned == 0 {
+		t.Fatal("static gate scanned 0 Go files under internal/")
+	}
+	if len(violations) > 0 {
+		t.Fatalf("zip_indexes queries missing INDEXED BY idx_zip_indexes_summary:\n%s", strings.Join(violations, "\n"))
 	}
 }

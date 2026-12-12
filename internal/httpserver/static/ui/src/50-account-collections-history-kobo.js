@@ -2734,6 +2734,12 @@
     }
     const target = state.bgmOAuthRefreshTarget || document.getElementById('admin-tab-body');
     if (target && state.adminTab === 'bangumi') {
-      renderAdminBangumi(target);
+      if (typeof runAdminSubRender === 'function') {
+        void runAdminSubRender('bangumi', target, () => renderAdminBangumi(target));
+      } else {
+        renderAdminBangumi(target).catch((err) => {
+          if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+        });
+      }
     }
   });

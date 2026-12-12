@@ -540,7 +540,7 @@ b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM opted_books o JOIN books b ON b.id=o.id
 JOIN libraries l ON l.id=b.library_id AND l.enabled=1
 JOIN users u ON u.id=? AND u.enabled=1
-LEFT JOIN zip_indexes z ON z.book_id=b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
 AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (

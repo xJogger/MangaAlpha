@@ -40,23 +40,42 @@ var archiveSuffixes = []string{
 	".pdf",
 }
 
+// hasSuffixASCIIFold reports whether s ends with lowerASCII (which must contain
+// only lowercase ASCII bytes), comparing ASCII A-Z case-insensitively without
+// Unicode case-folding that can alter UTF-8 byte lengths.
+func hasSuffixASCIIFold(s, lowerASCII string) bool {
+	if len(s) < len(lowerASCII) {
+		return false
+	}
+	tail := s[len(s)-len(lowerASCII):]
+	for i := 0; i < len(lowerASCII); i++ {
+		c := tail[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerASCII[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // IsEPUBFileName reports whether name has an EPUB filename extension (including .kepub.epub).
 func IsEPUBFileName(name string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ".epub")
+	return hasSuffixASCIIFold(strings.TrimSpace(name), ".epub")
 }
 
 // IsKEPUBFileName reports whether name has a Kobo KEPUB filename extension (.kepub.epub or .kepub).
 func IsKEPUBFileName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	return strings.HasSuffix(lower, ".kepub.epub") || strings.HasSuffix(lower, ".kepub")
+	trimmed := strings.TrimSpace(name)
+	return hasSuffixASCIIFold(trimmed, ".kepub.epub") || hasSuffixASCIIFold(trimmed, ".kepub")
 }
 
 // StripArchiveExt removes the longest known archive extension (case-insensitive, prioritizing .kepub.epub).
 // For unknown extensions it falls back to trimming path.Ext(name).
 func StripArchiveExt(name string) string {
-	lower := strings.ToLower(name)
 	for _, ext := range archiveSuffixes {
-		if len(name) > len(ext) && strings.HasSuffix(lower, ext) {
+		if len(name) > len(ext) && hasSuffixASCIIFold(name, ext) {
 			return name[:len(name)-len(ext)]
 		}
 	}

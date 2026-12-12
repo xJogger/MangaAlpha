@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
@@ -255,14 +257,24 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 		t.Fatalf("expected non-empty modular JS files in %s", uiSrcDir)
 	}
 
-	// 3. kobo_sync.go must never invoke EnqueueComics (no implicit unpacking during library/sync).
+	// 3. kobo_sync.go must never invoke conversion or auto-preconversion entry points
+	// (no implicit unpacking or preheating during read-only library/sync).
 	koboSyncPath := filepath.Join(repoRoot, "internal", "httpserver", "kobo_sync.go")
 	koboSyncRaw, err := os.ReadFile(koboSyncPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", koboSyncPath, err)
 	}
-	if strings.Contains(string(koboSyncRaw), "EnqueueComics") {
-		t.Fatalf("kobo_sync.go must not call EnqueueComics during library/sync")
+	koboSyncSrc := string(koboSyncRaw)
+	for _, forbidden := range []string{
+		"EnqueueComics",
+		"EnqueueSyncedBooks",
+		"EnqueueSyncedWindow",
+		"TriggerSyncedWindow",
+		"triggerKoboAutoPreconvert",
+	} {
+		if strings.Contains(koboSyncSrc, forbidden) {
+			t.Fatalf("kobo_sync.go must not reference %s during read-only library/sync", forbidden)
+		}
 	}
 
 	// 3b. kobo.go must delegate ComicCacheKey to internal/kobo (single source of truth)
@@ -903,9 +915,12 @@ func TestInvariantsRollupAndDiagnosticsGates(t *testing.T) {
 		t.Fatalf("499 REQUEST_CANCELED must not emit diagnostic events, got %+v", got)
 	}
 
-	// 504 REQUEST_TIMEOUT -> LevelWarn with method & route.
+	// 504 REQUEST_TIMEOUT -> LevelWarn with method & matched chi route pattern.
 	rec504 := httptest.NewRecorder()
 	req504 := httptest.NewRequest(http.MethodGet, "/admin/api/status", nil)
+	rctx504 := chi.NewRouteContext()
+	rctx504.RoutePatterns = []string{"/admin/api/status"}
+	req504 = req504.WithContext(context.WithValue(req504.Context(), chi.RouteCtxKey, rctx504))
 	f.server.writeDBErrorMessage(rec504, req504, context.DeadlineExceeded, "")
 	if rec504.Code != http.StatusGatewayTimeout {
 		t.Fatalf("timeout status = %d, want 504", rec504.Code)
@@ -936,7 +951,7 @@ func TestInvariantsRollupAndDiagnosticsGates(t *testing.T) {
 		events[1].Status != 500 || events[1].Stage != "db_query" ||
 		events[1].Detail != "internal database error" ||
 		strings.Contains(events[1].Detail, "CHECK") ||
-		events[1].Meta["route"] != "/kobo/{token}/v1/library/sync" ||
+		events[1].Meta["route"] != "/kobo/{token}" ||
 		events[1].Meta["sqliteCode"] == float64(0) || events[1].Meta["sqliteCode"] == 0 {
 		t.Fatalf("unexpected 500 diagnostic event: %+v", events[1])
 	}
@@ -987,5 +1002,221 @@ func TestAdminCacheStatsMergesPageAndPDFPageRollup(t *testing.T) {
 	gotPage, ok := byType[cache.TypePage]
 	if !ok || gotPage.Files != 3 || gotPage.Bytes != 1500 {
 		t.Fatalf("page entry (merged page+pdf-pages) = %+v (present=%v), want files=3 bytes=1500", gotPage, ok)
+	}
+}
+
+func TestInvariantPrivateAuthVaryStaticGate(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	fset := token.NewFileSet()
+	komgaPath := filepath.Join(repoRoot, "internal", "httpserver", "komga.go")
+	komgaAST, err := parser.ParseFile(fset, komgaPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", komgaPath, err)
+	}
+
+	// 1. Assert writeKomgaPageImage and writeKomgaCover both call writePrivateAuthVary.
+	requiredCallers := map[string]bool{
+		"writeKomgaPageImage": false,
+		"writeKomgaCover":     false,
+	}
+	foundHelper := false
+	for _, decl := range komgaAST.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Name.Name == "writePrivateAuthVary" {
+			foundHelper = true
+			continue
+		}
+		if _, wanted := requiredCallers[fn.Name.Name]; !wanted {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "writePrivateAuthVary" {
+				requiredCallers[fn.Name.Name] = true
+				return false
+			}
+			return true
+		})
+	}
+	if !foundHelper {
+		t.Fatalf("%s: writePrivateAuthVary helper not found", komgaPath)
+	}
+	for fnName, called := range requiredCallers {
+		if !called {
+			t.Fatalf("%s: %s must call writePrivateAuthVary (§3.6)", komgaPath, fnName)
+		}
+	}
+
+	// 2. Forbid hardcoded Vary headers containing Authorization anywhere in internal/httpserver/*.go
+	//    (excluding *_test.go) outside the body of writePrivateAuthVary.
+	httpDir := filepath.Join(repoRoot, "internal", "httpserver")
+	entries, err := os.ReadDir(httpDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", httpDir, err)
+	}
+	exprContainsAuth := func(expr ast.Expr) bool {
+		found := false
+		ast.Inspect(expr, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err == nil && strings.Contains(strings.ToLower(val), "authorization") {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	isVaryStringLit := func(expr ast.Expr) bool {
+		lit, ok := expr.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return false
+		}
+		val, err := strconv.Unquote(lit.Value)
+		return err == nil && strings.EqualFold(strings.TrimSpace(val), "vary")
+	}
+
+	var violations []string
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		filePath := filepath.Join(httpDir, entry.Name())
+		fileAST, err := parser.ParseFile(fset, filePath, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filePath, err)
+		}
+		var exemptStart, exemptEnd token.Pos
+		for _, decl := range fileAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if ok && fn.Name.Name == "writePrivateAuthVary" && fn.Body != nil {
+				exemptStart, exemptEnd = fn.Body.Pos(), fn.Body.End()
+			}
+		}
+		inExempt := func(pos token.Pos) bool {
+			return exemptStart.IsValid() && pos >= exemptStart && pos <= exemptEnd
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				if inExempt(node.Pos()) || len(node.Args) < 2 {
+					return true
+				}
+				sel, ok := node.Fun.(*ast.SelectorExpr)
+				if !ok || (sel.Sel.Name != "Set" && sel.Sel.Name != "Add") {
+					return true
+				}
+				if isVaryStringLit(node.Args[0]) && exprContainsAuth(node.Args[1]) {
+					pos := fset.Position(node.Pos())
+					violations = append(violations, entry.Name()+":"+strconv.Itoa(pos.Line))
+				}
+			case *ast.KeyValueExpr:
+				if inExempt(node.Pos()) {
+					return true
+				}
+				if isVaryStringLit(node.Key) && exprContainsAuth(node.Value) {
+					pos := fset.Position(node.Pos())
+					violations = append(violations, entry.Name()+":"+strconv.Itoa(pos.Line))
+				}
+			}
+			return true
+		})
+	}
+	if len(violations) > 0 {
+		t.Fatalf("hardcoded Vary header containing Authorization outside writePrivateAuthVary (§3.6): %s", strings.Join(violations, ", "))
+	}
+
+	// 3. Assert docs/INVARIANTS.md documents section ### 3.6.
+	invariantsPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
+	invariantsRaw, err := os.ReadFile(invariantsPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", invariantsPath, err)
+	}
+	if !strings.Contains(string(invariantsRaw), "### 3.6") {
+		t.Fatalf("%s must contain ### 3.6 section for writePrivateAuthVary invariant", invariantsPath)
+	}
+}
+
+func TestClearCacheErrorNormalizationAndRedaction(t *testing.T) {
+	f := newKoboHTTPFixture(t)
+	diagRec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+	f.server.WithDiagnostics(diagRec)
+
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodDelete, "/admin/api/cache/thumbnail", nil)
+		rctx := chi.NewRouteContext()
+		rctx.RoutePatterns = []string{"/admin/api/cache/{cacheType}"}
+		return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	}
+
+	// 1. context.Canceled -> 499 REQUEST_CANCELED, zero alerts (§5.3).
+	rec499 := httptest.NewRecorder()
+	f.server.writeCacheClearError(rec499, makeReq(), context.Canceled)
+	if rec499.Code != 499 || !strings.Contains(rec499.Body.String(), "REQUEST_CANCELED") {
+		t.Fatalf("canceled cache clear = %d %s, want 499 REQUEST_CANCELED", rec499.Code, rec499.Body.String())
+	}
+	if got := diagRec.Recent(10); len(got) != 0 {
+		t.Fatalf("canceled cache clear must not emit diagnostics, got %+v", got)
+	}
+
+	// 2. context.DeadlineExceeded -> 504 REQUEST_TIMEOUT + LevelWarn in alerts.
+	rec504 := httptest.NewRecorder()
+	f.server.writeCacheClearError(rec504, makeReq(), context.DeadlineExceeded)
+	if rec504.Code != http.StatusGatewayTimeout || !strings.Contains(rec504.Body.String(), "REQUEST_TIMEOUT") {
+		t.Fatalf("timeout cache clear = %d %s, want 504 REQUEST_TIMEOUT", rec504.Code, rec504.Body.String())
+	}
+
+	// 3. SQLite error -> 500 DATABASE_ERROR with fixed safe message + LevelError with sqliteCode.
+	_, sqlErr := f.store.DB().Exec(`INSERT INTO global_stats_rollup(id) VALUES(2)`)
+	if sqlErr == nil || database.SQLiteErrorCode(sqlErr) == 0 {
+		t.Fatalf("expected SQLite error, got %v", sqlErr)
+	}
+	recSQL := httptest.NewRecorder()
+	f.server.writeCacheClearError(recSQL, makeReq(), sqlErr)
+	if recSQL.Code != http.StatusInternalServerError || !strings.Contains(recSQL.Body.String(), "DATABASE_ERROR") ||
+		!strings.Contains(recSQL.Body.String(), "failed to clear cache") || strings.Contains(recSQL.Body.String(), "CHECK") {
+		t.Fatalf("sqlite cache clear = %d %s, want sanitized 500 DATABASE_ERROR", recSQL.Code, recSQL.Body.String())
+	}
+
+	// 4. Filesystem error -> 500 CACHE_CLEAR_FAILED with fixed safe message, never exposing local path.
+	fsErr := &os.PathError{Op: "remove", Path: "/var/private/secret-cache-dir/thumb.webp", Err: os.ErrPermission}
+	recFS := httptest.NewRecorder()
+	f.server.writeCacheClearError(recFS, makeReq(), fsErr)
+	if recFS.Code != http.StatusInternalServerError || !strings.Contains(recFS.Body.String(), "CACHE_CLEAR_FAILED") ||
+		!strings.Contains(recFS.Body.String(), "failed to clear cache") {
+		t.Fatalf("fs cache clear = %d %s, want 500 CACHE_CLEAR_FAILED", recFS.Code, recFS.Body.String())
+	}
+	if strings.Contains(recFS.Body.String(), "secret-cache-dir") || strings.Contains(recFS.Body.String(), "permission denied") {
+		t.Fatalf("fs cache clear leaked local path or raw err.Error(): %s", recFS.Body.String())
+	}
+
+	events := diagRec.Recent(10)
+	if len(events) != 3 {
+		t.Fatalf("expected 3 diagnostic events (504 + sqlite + fs), got %d: %+v", len(events), events)
+	}
+	if events[0].Level != diagnostics.LevelWarn || events[0].Code != "REQUEST_TIMEOUT" ||
+		events[1].Level != diagnostics.LevelError || events[1].Code != "DATABASE_ERROR" ||
+		events[2].Level != diagnostics.LevelError || events[2].Code != "CACHE_CLEAR_FAILED" ||
+		events[2].Detail != "failed to clear cache" {
+		t.Fatalf("unexpected cache clear diagnostic events: %+v", events)
+	}
+	if exported := diagRec.ExportText(20); strings.Contains(exported, "secret-cache-dir") {
+		t.Fatalf("diagnostics export leaked cache path:\n%s", exported)
 	}
 }

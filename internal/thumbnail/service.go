@@ -1277,9 +1277,22 @@ func (s *Service) StatsCleanupRevision() uint64 {
 func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 	defer s.statsCleanup.Add(1)
 	defer s.invalidateFallbackCoverCache()
+	if err := s.clearBangumiCoverFiles(); err != nil {
+		return err
+	}
+	_, err := s.store.DB().ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
+	return err
+}
+
+func (s *Service) clearBangumiCoverFiles() error {
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
 	s.bgmClearEpoch++
+	// Invalidate in-memory stats BEFORE removing files so any partial failure forces
+	// the next BangumiStats call to rescan disk instead of serving drifted counts.
+	s.bgmStatsLoaded = false
+	s.bgmStatsSizes = nil
+	s.bgmStatsTotalBytes = 0
 	s.invalidateBangumiCoverFailuresLocked()
 	if err := os.RemoveAll(s.bgmDir); err != nil {
 		return err
@@ -1304,8 +1317,7 @@ func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 	s.bgmStatsSizes = make(map[string]int64)
 	s.bgmStatsTotalBytes = 0
 	s.bgmStatsLoaded = true
-	_, err := s.store.DB().ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
-	return err
+	return nil
 }
 
 func isBangumiCoverFile(name string) bool {

@@ -14,6 +14,11 @@
   }
 
   function paintAdminBangumi(body, st, libs = [], tracker = {}, extOverview = {}, pollSeq = (typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0))) {
+    const refreshBangumi = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('bangumi', body, () => renderAdminBangumi(body))
+      : renderAdminBangumi(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
     const arch = st.archive || {};
     const archSrc = st.archiveSource || { source: 'zh_cn', customUrl: '', metaUrl: '' };
     const defaultDowForSrc = archSrc.source === 'official' ? 3 : 4;
@@ -590,7 +595,7 @@
           await api('/admin/api/metadata/repos', { method: 'POST', body: { url } });
           if (typeof state === 'object' && state) state.extMetaRepoDraft = '';
           toast('仓库订阅成功');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           repoSubBtn.disabled = false;
           toast(err.message, 'error');
@@ -605,7 +610,7 @@
         try {
           await api(`/admin/api/metadata/repos/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
           toast('仓库已刷新');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -622,7 +627,7 @@
         try {
           await api(`/admin/api/metadata/repos/${encodeURIComponent(id)}`, { method: 'DELETE' });
           toast('已删除订阅仓库');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -632,7 +637,7 @@
 
     const addSourceBtn = document.getElementById('extmeta-source-add-btn');
     if (addSourceBtn) {
-      addSourceBtn.onclick = () => openExtMetaAddSourceModal(tagDictSources, () => renderAdminBangumi(body));
+      addSourceBtn.onclick = () => openExtMetaAddSourceModal(tagDictSources, () => refreshBangumi());
     }
 
     body.querySelectorAll('input[data-extmeta-src-toggle]').forEach((cb) => {
@@ -651,7 +656,7 @@
             },
           });
           toast(nextEnabled ? `已启用数据源「${src.name}」` : `已停用数据源「${src.name}」`);
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           cb.checked = !nextEnabled;
           cb.disabled = false;
@@ -671,7 +676,7 @@
             return;
           }
           toast(force ? '已开始强制重下并重建索引' : '已开始检查并同步数据源');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -682,7 +687,7 @@
     body.querySelectorAll('button[data-extmeta-src-edit]').forEach((btn) => {
       btn.onclick = () => {
         const src = sourceByID.get(btn.getAttribute('data-extmeta-src-edit'));
-        if (src) openExtMetaSourceModal(src, tagDictSources, () => renderAdminBangumi(body));
+        if (src) openExtMetaSourceModal(src, tagDictSources, () => refreshBangumi());
       };
     });
 
@@ -696,7 +701,7 @@
         try {
           await api(`/admin/api/metadata/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
           toast('数据源已删除');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -765,7 +770,7 @@
       try {
         await api('/admin/api/bangumi/config', { method: 'PUT', body: { proxyUrl } });
         toast(proxyUrl ? '代理已保存并立即生效' : '已切换为直连模式');
-        renderAdminBangumi(body);
+        void refreshBangumi();
       } catch (err) { toast(err.message, 'error'); }
     };
     const clearProxyBtn = document.getElementById('bgm-proxy-clear');
@@ -775,7 +780,7 @@
           state.bgmProxyProbeHTML = '';
           await api('/admin/api/bangumi/config', { method: 'PUT', body: { proxyUrl: '' } });
           toast('已清空代理并恢复直连');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -823,7 +828,7 @@
             body: { source, customUrl },
           });
           toast('离线索引数据源已保存；点击「检查并更新离线索引库」即可拉取对应源');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -832,7 +837,7 @@
       try {
         if (!(await startOfflineDownload('/admin/api/bangumi/archive/update', { force: false }))) return;
         toast('已开始检查并更新离线索引库');
-        renderAdminBangumi(body);
+        void refreshBangumi();
       } catch (err) { toast(err.message, 'error'); }
     };
     const archReimportBtn = document.getElementById('bgm-arch-reimport-tankobon-btn');
@@ -846,7 +851,7 @@
             return;
           }
           toast('已开始重新导入 Bangumi 离线索引库');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           if (archReimportBtn.isConnected) archReimportBtn.disabled = false;
           toast(err.message, 'error');
@@ -879,14 +884,14 @@
             },
           });
           toast('Bangumi 离线库定时更新配置已保存');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
     const cancelArch = document.getElementById('bgm-arch-cancel');
     if (cancelArch) {
       cancelArch.onclick = async () => {
-        try { await api('/admin/api/bangumi/archive/cancel', { method: 'POST' }); renderAdminBangumi(body); }
+        try { await api('/admin/api/bangumi/archive/cancel', { method: 'POST' }); void refreshBangumi(); }
         catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -935,7 +940,7 @@
           if (csec) payload.customOAuthClientSecret = csec;
           await api('/admin/api/bangumi/tracker/config', { method: 'PUT', body: payload });
           toast('全局自定义 Bangumi OAuth App 配置已保存');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) {
           toast(err.message || '保存自定义 OAuth App 失败', 'error');
         } finally {
@@ -951,7 +956,7 @@
         try {
           await api('/admin/api/bangumi/tracker/config', { method: 'PUT', body: { clearCustomOAuthApp: true } });
           toast('已恢复默认内置 Bangumi OAuth 应用');
-          renderAdminBangumi(body);
+          void refreshBangumi();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -1323,17 +1328,22 @@
       body.jobsInitialJumpDone = true;
       if (jobSections.some(([key]) => key === requestedSection)) jump(requestedSection);
     }
+    const refreshJobs = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('jobs', body, () => renderAdminJobs(body))
+      : renderAdminJobs(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
 
-    document.getElementById('jobs-refresh-btn').onclick = () => renderAdminJobs(body);
+    document.getElementById('jobs-refresh-btn').onclick = () => refreshJobs();
     body.querySelectorAll('button[data-cancel-pipeline]').forEach((btn) => {
       btn.onclick = async () => {
-        try { await api(`/admin/api/pipelines/${encodeURIComponent(btn.getAttribute('data-cancel-pipeline'))}/cancel`, { method: 'POST' }); renderAdminJobs(body); }
+        try { await api(`/admin/api/pipelines/${encodeURIComponent(btn.getAttribute('data-cancel-pipeline'))}/cancel`, { method: 'POST' }); void refreshJobs(); }
         catch (err) { toast(err.message, 'error'); }
       };
     });
     body.querySelectorAll('button[data-cancel-scan]').forEach((btn) => {
       btn.onclick = async () => {
-        try { await api(`/admin/api/scans/${encodeURIComponent(btn.getAttribute('data-cancel-scan'))}/cancel`, { method: 'POST' }); renderAdminJobs(body); }
+        try { await api(`/admin/api/scans/${encodeURIComponent(btn.getAttribute('data-cancel-scan'))}/cancel`, { method: 'POST' }); void refreshJobs(); }
         catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -1344,7 +1354,7 @@
         try {
           await api(`/admin/api/metadata/scrape-runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
           toast('已发送取消请求');
-          renderAdminJobs(body);
+          void refreshJobs();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -1358,7 +1368,7 @@
         try {
           await api(`/admin/api/bangumi/runs/${encodeURIComponent(rid)}/cancel`, { method: 'POST' });
           toast('已发送取消请求');
-          renderAdminJobs(body);
+          void refreshJobs();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -1367,11 +1377,11 @@
     });
     body.querySelectorAll('button[data-cancel-cover]').forEach((btn) => {
       btn.onclick = async () => {
-        try { await api(`/admin/api/cover-jobs/${encodeURIComponent(btn.getAttribute('data-cancel-cover'))}/cancel`, { method: 'POST' }); renderAdminJobs(body); }
+        try { await api(`/admin/api/cover-jobs/${encodeURIComponent(btn.getAttribute('data-cancel-cover'))}/cancel`, { method: 'POST' }); void refreshJobs(); }
         catch (err) { toast(err.message, 'error'); }
       };
     });
-    bindMaintCancelButtons(body, () => renderAdminJobs(body));
+    bindMaintCancelButtons(body, () => refreshJobs());
 
     const curPollSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     if (curPollSeq === pollSeq) {
@@ -2087,6 +2097,12 @@
       scheduleSelfUpdateTick(pollSelfUpdateProgress, 700, seq);
     }
     const updCheckBtn = document.getElementById('upd-check-now');
+    const refreshSettings = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('settings', body, () => renderAdminSettings(body))
+      : renderAdminSettings(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
+
     if (updCheckBtn) {
       updCheckBtn.onclick = async () => {
         updCheckBtn.disabled = true;
@@ -2098,7 +2114,7 @@
           if (st && st.lastError) toast(`检查失败：${st.lastError}`, 'error');
           else if (st && st.hasUpdate) toast(`发现新版本 ${st.latestVersion}`);
           else toast('当前已是最新版本');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) {
           toast(err.message, 'error');
           updCheckBtn.disabled = false;
@@ -2137,7 +2153,7 @@
           state.updateStatus = await api('/admin/api/update/config', { method: 'PUT', body: { dismissVersion: upd.latestVersion } });
           paintAdminUpdateBanner(state.updateStatus);
           toast(`已忽略 ${upd.latestVersion} 的顶部提醒`);
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -2147,7 +2163,7 @@
         try {
           state.updateStatus = await api('/admin/api/update/config', { method: 'PUT', body: { dismissVersion: '' } });
           paintAdminUpdateBanner(state.updateStatus);
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -2161,7 +2177,7 @@
           await api(`/admin/api/cache/${encodeURIComponent(ct)}`, { method: 'DELETE' });
           bumpCoverVersion();
           toast('缓存清理完成');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -2352,7 +2368,7 @@
         await api('/admin/api/settings', { method: 'PUT', body: payload });
         state.taxonomies.loaded = false;
         toast('系统设置已保存');
-        renderAdminSettings(body);
+        void refreshSettings();
       } catch (err) { toast(err.message, 'error'); }
     };
 
@@ -2382,7 +2398,7 @@
         try {
           await api('/admin/api/archive-passwords', { method: 'DELETE' });
           toast('已清空全部压缩包密码');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     }
@@ -2393,7 +2409,7 @@
         try {
           await api(`/admin/api/archive-passwords/${encodeURIComponent(btn.getAttribute('data-apw-del-group'))}`, { method: 'DELETE' });
           toast('压缩包密码已删除');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -2402,7 +2418,7 @@
         try {
           await api(`/admin/api/archive-passwords/bindings/${encodeURIComponent(btn.getAttribute('data-apw-del-binding'))}`, { method: 'DELETE' });
           toast('已解除该卷密码绑定');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     });
@@ -2414,7 +2430,7 @@
         try {
           await api('/admin/api/diagnostics/config', { method: 'PUT', body: { verbose } });
           toast(verbose ? '已开启详细诊断记录' : '已切换回精简诊断记录');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) {
           e.target.checked = !verbose;
           toast(err.message, 'error');
@@ -2423,7 +2439,7 @@
     }
     const diagRefreshBtn = document.getElementById('diag-refresh-btn');
     if (diagRefreshBtn) {
-      diagRefreshBtn.onclick = () => renderAdminSettings(body);
+      diagRefreshBtn.onclick = () => refreshSettings();
     }
     const diagClearBtn = document.getElementById('diag-clear-btn');
     if (diagClearBtn) {
@@ -2433,7 +2449,7 @@
         try {
           await api('/admin/api/diagnostics', { method: 'DELETE' });
           toast('诊断日志已清空');
-          renderAdminSettings(body);
+          void refreshSettings();
         } catch (err) { toast(err.message, 'error'); }
       };
     }

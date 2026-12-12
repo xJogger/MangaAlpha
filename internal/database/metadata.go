@@ -1193,6 +1193,19 @@ WHERE s.id=? AND l.enabled=1 AND NOT EXISTS (
 		}
 	}
 
+	return upsertSeriesMetadataAndTaxonomyTx(ctx, tx, m, now)
+}
+
+func upsertSeriesMetadataAndTaxonomyTx(ctx context.Context, tx *sql.Tx, m SeriesMetadata, now string) error {
+	if m.CoverSource == "" {
+		m.CoverSource = CoverSourceAuto
+	}
+	if m.Status == "" {
+		m.Status = "ONGOING"
+	}
+	if m.ScrapeStatus == "" {
+		m.ScrapeStatus = ScrapeStatusNone
+	}
 	genres := cleanStringSlice(m.Genres)
 	tags := cleanStringSlice(m.Tags)
 	authors := cleanAuthors(m.Authors)

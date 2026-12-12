@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1451,6 +1452,7 @@ func TestForceScrapePreservesProtectedBindings(t *testing.T) {
 	if err := bgm.ImportArchiveZip(ctx, dumpPath, "fixture.zip", "2026-11-25T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
+	waitBangumiArchiveBooksSynced(t, store)
 	seedMetadataLibrary(t, store, "main", true)
 	upstream := filepath.Join(root, "upstream.sqlite")
 	createManagerGallery(t, upstream, "Blue River")
@@ -2127,5 +2129,48 @@ INSERT INTO entries(id,title,title_alt,rating,is_nsfw) VALUES
 	}
 	if got := readMetadata(t, store, "s-miss").ExtEntryID; got != "" {
 		t.Fatalf("s-miss falsely bound %q when 2020-09 is absent", got)
+	}
+}
+
+func waitBangumiArchiveBooksSynced(t *testing.T, store *database.Store) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		val, err := store.GetSetting(t.Context(), "bangumi_archive_synced_books_dump")
+		if err == nil && strings.TrimSpace(val) != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for bangumi_archive_synced_books_dump (last err=%v val=%q)", err, val)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRuneBigramDiceSingleRuneSymmetryAndBounds(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want float64
+	}{
+		{"a", "a", 1.0},
+		{"a", "b", 0.0},
+		{"a", "aaa", 0.5},
+		{"aaa", "a", 0.5},
+		{"0", "00", 2.0 / 3.0},
+		{"00", "0", 2.0 / 3.0},
+		{"猫", "猫猫猫猫", 2.0 / 5.0},
+		{"猫猫猫猫", "猫", 2.0 / 5.0},
+		{"x", "abc", 0.0},
+		{"", "a", 0.0},
+	}
+	for _, tc := range cases {
+		gotAB := runeBigramDice(tc.a, tc.b)
+		gotBA := runeBigramDice(tc.b, tc.a)
+		if gotAB < 0.0 || gotAB > 1.0 || math.Abs(gotAB-tc.want) > 1e-12 {
+			t.Errorf("runeBigramDice(%q, %q) = %v, want %v", tc.a, tc.b, gotAB, tc.want)
+		}
+		if math.Abs(gotAB-gotBA) > 1e-12 {
+			t.Errorf("runeBigramDice not symmetric for (%q, %q): %v vs %v", tc.a, tc.b, gotAB, gotBA)
+		}
 	}
 }

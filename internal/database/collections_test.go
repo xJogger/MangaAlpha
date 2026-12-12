@@ -92,11 +92,11 @@ func TestCollectionsReadListsAndAuthorsPage(t *testing.T) {
 		t.Fatalf("CollectionsForSeries=%#v err=%v", forS1, err)
 	}
 
-	// Update collection order & name
+	// Update collection order & name; invisible entries (hidden library / NSFW) must be preserved.
 	newName := "Top Picks"
 	reordered := []string{"s1", "s2"}
 	updated, err := store.UpdateCollection(ctx, col.ID, &newName, nil, &reordered)
-	if err != nil || updated.Name != "Top Picks" || updated.Filtered || len(updated.SeriesIDs) != 2 || updated.SeriesIDs[0] != "s1" {
+	if err != nil || updated.Name != "Top Picks" || !updated.Filtered || len(updated.SeriesIDs) != 2 || updated.SeriesIDs[0] != "s1" || updated.SeriesIDs[1] != "s2" {
 		t.Fatalf("UpdateCollection failed: %#v err=%v", updated, err)
 	}
 

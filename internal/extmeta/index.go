@@ -1690,17 +1690,16 @@ func runeBigramDice(a, b string) float64 {
 		return 0
 	}
 	if len(ra) == 1 || len(rb) == 1 {
-		set := make(map[rune]struct{}, len(ra))
-		for _, r := range ra {
-			set[r] = struct{}{}
+		single, other := ra[0], rb
+		if len(ra) != 1 {
+			single, other = rb[0], ra
 		}
-		overlap := 0
-		for _, r := range rb {
-			if _, ok := set[r]; ok {
-				overlap++
+		for _, r := range other {
+			if r == single {
+				return 2.0 / float64(len(ra)+len(rb))
 			}
 		}
-		return float64(2*overlap) / float64(len(ra)+len(rb))
+		return 0
 	}
 
 	bgA := make(map[string]int, len(ra)-1)

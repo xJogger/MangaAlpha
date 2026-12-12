@@ -81,6 +81,7 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
   const toasts = [];
   let statusCalls = 0;
   let apiMode = 'timeout504';
+  const routeCalls = [];
 
   const ctx = vm.createContext({
     Object,
@@ -100,9 +101,16 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
       adminTab: 'overview',
       routeSeq: 1,
     },
+    currentUserId: () => ctx.state.auth?.userId || '',
     isAdminUser: () => true,
     isAndroidClient: () => false,
     navigate() {},
+    route: async (opts) => {
+      routeCalls.push(opts || {});
+      ctx.routeSeq += 1;
+      ctx.state.routeSeq = ctx.routeSeq;
+      return ctx.renderAdmin();
+    },
     refreshAdminUpdateBanner() {},
     renderShell: (nav, html) => dom.renderShell(nav, html),
     esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
@@ -152,10 +160,13 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
   const retryBtn = dom.byId.get('admin-tab-retry-btn');
   assert.ok(retryBtn && typeof retryBtn.onclick === 'function', '#admin-tab-retry-btn must be rendered with onclick handler');
 
-  // 2. Clicking #admin-tab-retry-btn when /admin/api/status recovers renders the normal overview.
+  // 2. Clicking #admin-tab-retry-btn calls route({ reuseAuth: true }), increments routeSeq, and renders overview.
   apiMode = 'ok';
   retryBtn.onclick();
   await new Promise((r) => setTimeout(r, 10));
+  assert.equal(routeCalls.length, 1, '#admin-tab-retry-btn must invoke route({ reuseAuth: true })');
+  assert.equal(routeCalls[0].reuseAuth, true, '#admin-tab-retry-btn must pass { reuseAuth: true } to route');
+  assert.equal(ctx.routeSeq, 2, 'retry route() call must increment routeSeq');
   const recoveredBody = dom.byId.get('admin-tab-body');
   assert.ok(recoveredBody.querySelector('.stat-grid'), 'retry click must render overview .stat-grid');
   assert.equal(dom.byId.get('admin-tab-retry-btn'), undefined, 'successful retry must replace error card');
@@ -350,4 +361,271 @@ test('renderAdminSettings parses /admin/api/cache entries array and stays compat
   });
   assert.match(keyedObjHTML, /1\.0 MiB · 2 块/, 'keyed object stub must remain supported for range');
   assert.match(keyedObjHTML, /4\.0 MiB · 4 页/, 'keyed object stub must remain supported for page');
+});
+
+test('runAdminSubRender catches sub-page refresh errors into toast and respects stale guards', async () => {
+  const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
+  const toasts = [];
+  const body = { isConnected: true };
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    Error,
+    routeSeq: 1,
+    state: {
+      auth: { authenticated: true, userId: 'u-admin', isAdmin: true },
+      adminTab: 'settings',
+      routeSeq: 1,
+    },
+    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+  });
+  vm.runInContext(adminSlice, ctx);
+
+  // 1. Rejection turns into error toast without propagating an unhandled rejection.
+  await ctx.runAdminSubRender('settings', body, async () => {
+    throw new Error('backend 504 timeout');
+  });
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'error');
+  assert.match(toasts[0].msg, /backend 504 timeout/);
+
+  // 2. AbortError is silently discarded.
+  toasts.length = 0;
+  await ctx.runAdminSubRender('settings', body, async () => {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  });
+  assert.equal(toasts.length, 0);
+
+  // 3. Cross-account switch during in-flight refresh silently discards late error.
+  let rejLate;
+  const p = ctx.runAdminSubRender('settings', body, () => new Promise((_, rej) => { rejLate = rej; }));
+  ctx.state.auth.userId = 'u-other';
+  rejLate(new Error('late error'));
+  await p;
+  assert.equal(toasts.length, 0, 'cross-account stale sub-render error must be silenced');
+
+  // 4. Tab switch during in-flight refresh silently discards late error.
+  ctx.state.auth.userId = 'u-admin';
+  const p2 = ctx.runAdminSubRender('settings', body, () => new Promise((_, rej) => { rejLate = rej; }));
+  ctx.state.adminTab = 'jobs';
+  rejLate(new Error('switched tab error'));
+  await p2;
+  assert.equal(toasts.length, 0, 'switched-tab stale sub-render error must be silenced');
+});
+
+test('renderAdminSources discards stale responses after cross-account switch (uid === currentUserId())', async () => {
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  let resolveAccount;
+  let resolveWebdav;
+  const body = {
+    isConnected: true,
+    innerHTML: 'initial',
+    querySelectorAll: () => [],
+  };
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Promise,
+    Error,
+    routeSeq: 5,
+    state: {
+      auth: { authenticated: true, userId: 'u-admin-a', isAdmin: true },
+      routeSeq: 5,
+    },
+    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
+    document: { getElementById: () => ({ onclick: null }) },
+    esc: (v) => String(v ?? ''),
+    fmtTime: (v) => String(v || '-'),
+    toast() {},
+    api: (url) => {
+      if (url === '/admin/api/account') return new Promise((res) => { resolveAccount = res; });
+      if (url === '/admin/api/webdav-accounts') return new Promise((res) => { resolveWebdav = res; });
+      return Promise.resolve({});
+    },
+  });
+  vm.runInContext(sourcesSlice, ctx);
+
+  const pending = ctx.renderAdminSources(body);
+  // Switch active user before API responses arrive.
+  ctx.state.auth.userId = 'u-admin-b';
+  resolveAccount({ hasRefreshToken: true, hasAccessToken: true, updatedAt: '2026-01-01T00:00:00Z' });
+  resolveWebdav([{ id: 'wd-1', name: 'Private NAS', baseUrl: 'http://example.invalid/dav' }]);
+  await pending;
+
+  assert.equal(body.innerHTML, 'initial', 'renderAdminSources must discard cross-account stale response');
+});
+
+test('renderAdminUsers wraps post-write refreshes in runAdminSubRender into toast without unhandled rejections', async () => {
+  const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
+  const usersSlice = extractSlice('  async function renderAdminUsers(body) {', '  function openUserFormModal(');
+
+  const toasts = [];
+  const modalCallbacks = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    let failRefresh = false;
+    const buttons = {
+      create: { id: 'btn-create-user', isConnected: true, onclick: null },
+      edit: { isConnected: true, onclick: null, getAttribute: (k) => (k === 'data-usr-edit' ? 'u-2' : null) },
+      reset: { isConnected: true, onclick: null, getAttribute: (k) => (k === 'data-usr-reset' ? 'u-2' : null) },
+      toggle: { isConnected: true, onclick: null, getAttribute: (k) => (k === 'data-usr-toggle' ? 'u-2' : null) },
+      kick: { isConnected: true, onclick: null, getAttribute: (k) => (k === 'data-usr-kick' ? 'u-2' : null) },
+      del: { isConnected: true, onclick: null, getAttribute: (k) => (k === 'data-usr-del' ? 'u-2' : null) },
+    };
+    const resetForm = { onsubmit: null };
+    const body = {
+      isConnected: true,
+      innerHTML: '',
+      querySelector: (sel) => (sel === '#btn-create-user' ? buttons.create : null),
+      querySelectorAll: (sel) => {
+        if (sel === 'button[data-usr-edit]') return [buttons.edit];
+        if (sel === 'button[data-usr-reset]') return [buttons.reset];
+        if (sel === 'button[data-usr-toggle]') return [buttons.toggle];
+        if (sel === 'button[data-usr-kick]') return [buttons.kick];
+        if (sel === 'button[data-usr-del]') return [buttons.del];
+        return [];
+      },
+    };
+    const ctx = vm.createContext({
+      Object,
+      Array,
+      Map,
+      Number,
+      String,
+      Boolean,
+      Promise,
+      Error,
+      encodeURIComponent,
+      routeSeq: 1,
+      state: {
+        auth: { authenticated: true, userId: 'u-admin', isAdmin: true },
+        adminTab: 'users',
+        routeSeq: 1,
+      },
+      currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
+      document: {
+        getElementById: (id) => {
+          if (id === 'usr-reset-form') return resetForm;
+          if (id === 'usr-reset-pw' || id === 'usr-reset-pw2') return { value: 'NewSecret!123' };
+          return null;
+        },
+      },
+      esc: (v) => String(v ?? ''),
+      fmtTime: (v) => String(v || '-'),
+      toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+      confirmModal: async () => true,
+      closeModal() {},
+      openModal: ({ onMount }) => { if (onMount) onMount(); },
+      openUserFormModal: (_existing, _libs, onSaved) => { modalCallbacks.push(onSaved); },
+      api: async (url, opts) => {
+        if (url === '/admin/api/users' && !opts) {
+          if (failRefresh) throw new Error('users refresh 504 timeout');
+          return [
+            { id: 'u-admin', username: 'owner', role: 'admin', enabled: true, allLibraries: true },
+            { id: 'u-2', username: 'reader', role: 'user', enabled: true, allLibraries: true },
+          ];
+        }
+        if (url === '/admin/api/libraries') return [];
+        if (url.endsWith('/kick')) return { kickedSessions: 1 };
+        return {};
+      },
+    });
+    vm.runInContext(adminSlice + '\n' + usersSlice, ctx);
+
+    await ctx.renderAdminUsers(body);
+    failRefresh = true;
+
+    // Exercise all 6 post-write refresh paths when renderAdminUsers fails with 504.
+    buttons.create.onclick();
+    buttons.edit.onclick();
+    assert.equal(modalCallbacks.length, 2, 'create and edit modal triggers must pass refreshUsers callback');
+    for (const cb of modalCallbacks) {
+      await cb();
+    }
+
+    buttons.reset.onclick();
+    assert.equal(typeof resetForm.onsubmit, 'function');
+    await resetForm.onsubmit({ preventDefault() {} });
+    await buttons.toggle.onclick();
+    await buttons.kick.onclick();
+    await buttons.del.onclick();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const errToasts = toasts.filter((t) => t.kind === 'error');
+    assert.equal(errToasts.length, 6, `expected all 6 users refresh failures toasted, got ${JSON.stringify(errToasts)}`);
+    for (const t of errToasts) {
+      assert.match(t.msg, /users refresh 504 timeout/);
+    }
+    assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got ${unhandled}`);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('Bangumi OAuth postMessage callback wraps renderAdminBangumi in runAdminSubRender into toast without unhandled rejections', async () => {
+  const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
+  const oauthMsgSlice = extractSlice("  window.addEventListener('message', (event) => {", '  // --- Admin Multi-User Management Tab ---');
+
+  const toasts = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    let messageHandler = null;
+    const target = { id: 'admin-tab-body', isConnected: true };
+    const ctx = vm.createContext({
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Promise,
+      Error,
+      routeSeq: 1,
+      location: { origin: 'http://127.0.0.1:25600', pathname: '/admin' },
+      state: {
+        auth: { authenticated: true, userId: 'u-admin', isAdmin: true },
+        adminTab: 'bangumi',
+        bgmOAuthRefreshTarget: target,
+        routeSeq: 1,
+      },
+      currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
+      document: { getElementById: (id) => (id === 'admin-tab-body' ? target : null) },
+      window: { addEventListener: (ev, fn) => { if (ev === 'message') messageHandler = fn; } },
+      toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+      renderAccountPage() {},
+      renderAdminBangumi: async () => {
+        throw new Error('bangumi oauth refresh 504 timeout');
+      },
+    });
+    vm.runInContext(adminSlice + '\n' + oauthMsgSlice, ctx);
+    assert.equal(typeof messageHandler, 'function', 'message listener must register');
+
+    messageHandler({
+      origin: 'http://127.0.0.1:25600',
+      data: { type: 'MANGAALPHA_BGM_OAUTH_DONE', ok: true, message: '授权成功' },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const errToasts = toasts.filter((t) => t.kind === 'error');
+    assert.equal(errToasts.length, 1, `expected OAuth refresh error toasted, got ${JSON.stringify(toasts)}`);
+    assert.match(errToasts[0].msg, /bangumi oauth refresh 504 timeout/);
+    assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got ${unhandled}`);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
 });

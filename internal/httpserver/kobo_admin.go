@@ -161,6 +161,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, device.ID, database.UserIDFromCont
 		s.writeDBError(w, r, err)
 		return
 	}
+	s.triggerKoboAutoPreconvertForDevice(database.UserIDFromContext(ctx), device.ID)
 	s.koboDeviceWithURL(w, r, 201, device, token)
 }
 
@@ -184,6 +185,7 @@ func (s *Server) koboPatchDevice(w http.ResponseWriter, r *http.Request) {
 		s.writeKoboItemError(w, r, err)
 		return
 	}
+	s.triggerKoboAutoPreconvertForDevice(device.UserID, device.ID)
 	writeJSON(w, 200, koboDeviceDTO(device))
 }
 
@@ -301,10 +303,23 @@ func (s *Server) koboPatchWizard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) triggerKoboAutoPreconvertForUser(userID string) {
+	if s != nil && s.kobo != nil && strings.TrimSpace(userID) != "" {
+		s.kobo.TriggerSyncedWindowForUser(userID)
+	}
+}
+
+func (s *Server) triggerKoboAutoPreconvertForDevice(userID, deviceID string) {
+	if s != nil && s.kobo != nil && strings.TrimSpace(userID) != "" && strings.TrimSpace(deviceID) != "" {
+		s.kobo.TriggerSyncedWindowForDevice(userID, deviceID)
+	}
+}
+
 var koboSettingDefaults = map[string]string{
 	"kobo_convert_qps": "1", "kobo_cache_max_gib": "10", "kobo_base_url": "",
 	"kobo_upload_max_book_mib": "200", "kobo_upload_user_quota_gib": "5",
 	"kobo_offline_compat_enabled": "true", "kobo_compat_host": "",
+	kobo.SettingAutoPreconvertEnabled: "true",
 }
 
 func normalizeKoboSetting(key, value string) (string, bool) {
@@ -316,7 +331,7 @@ func normalizeKoboSetting(key, value string) (string, bool) {
 		}
 		_, ok := parseKoboURL(value)
 		return strings.TrimRight(value, "/"), ok && len(value) <= 1024
-	case "kobo_offline_compat_enabled":
+	case "kobo_offline_compat_enabled", kobo.SettingAutoPreconvertEnabled:
 		flag, err := strconv.ParseBool(value)
 		return strconv.FormatBool(flag), err == nil
 	case "kobo_convert_qps":

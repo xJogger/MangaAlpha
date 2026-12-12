@@ -400,7 +400,7 @@ func (s *Server) agentGetSeries(w http.ResponseWriter, r *http.Request) {
 	bRows, qErr := s.store.DB().QueryContext(ctx, `
 SELECT b.id,b.name,b.size,b.number_sort,coalesce(z.page_count,0)
 FROM books b
-LEFT JOIN zip_indexes z ON z.book_id=b.id
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?
 ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 	if qErr == nil {

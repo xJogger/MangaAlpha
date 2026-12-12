@@ -101,7 +101,7 @@ func TestForceMergesCompleteMetadataChain(t *testing.T) {
 	}
 	t.Cleanup(func() { m.Close(); bgm.Close() })
 	m.bangumi = bgm
-	importChainBangumi(t, bgm, root)
+	importChainBangumi(t, store, bgm, root)
 	thumbs, err := thumbnail.NewWithDataDir(store, filepath.Join(root, "thumbs"), root, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ VALUES ('auto',100,'auto','','',0,''),('legacy',100,'','Legacy title','Legacy su
 	assertImportedCover()
 }
 
-func importChainBangumi(t *testing.T, bgm *bangumi.Service, root string) {
+func importChainBangumi(t *testing.T, store *database.Store, bgm *bangumi.Service, root string) {
 	t.Helper()
 	var raw bytes.Buffer
 	writer := zip.NewWriter(&raw)
@@ -271,6 +271,7 @@ func importChainBangumi(t *testing.T, bgm *bangumi.Service, root string) {
 	if err := bgm.ImportArchiveZip(t.Context(), path, "fixture.zip", "2025-01-01T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
+	waitBangumiArchiveBooksSynced(t, store)
 }
 
 func runChainFixture(t *testing.T, m *Manager, legacy, mode string, ids []string) ScrapeRun {
@@ -491,7 +492,7 @@ func TestForceKeepsBangumiAnchorWhenReplacementChainMisses(t *testing.T) {
 	}
 	t.Cleanup(func() { m.Close(); bgm.Close() })
 	m.bangumi = bgm
-	importChainBangumi(t, bgm, root)
+	importChainBangumi(t, store, bgm, root)
 
 	path := filepath.Join(root, "replacement.sqlite")
 	createManagerGallery(t, path, "Blue River")

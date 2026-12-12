@@ -48,10 +48,39 @@ func TestStripArchiveExtBoundaries(t *testing.T) {
 		{"Dr. Stone.cbz", "Dr. Stone"},
 		{"Title.zip.bak", "Title.zip.bak"},
 		{"foo.zip/bar", "foo.zip/bar"},
+		// Non-length-preserving Unicode case-folding runes & invalid UTF-8 must never panic or split runes.
+		{"\u0130.cbz", "\u0130"},
+		{"\u023a.zip", "\u023a"},
+		{"\u023e.CBR", "\u023e"},
+		{"\u212a.KEPUB.EPUB", "\u212a"},
+		{"\u0130stanbul \u212akelvin \u023a.cbz", "\u0130stanbul \u212akelvin \u023a"},
+		{"foo.CBZ", "foo"},
+		{"a.tar.gz", "a.tar.gz"},
+		{"\xff\xfeTitle.cbz", "\xff\xfeTitle"},
 	}
 	for _, tc := range cases {
 		if got := StripArchiveExt(tc.in); got != tc.want {
 			t.Errorf("StripArchiveExt(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify database.StripArchiveExt equally handles non-length-preserving Unicode runes and ASCII case folding.
+	dbCases := []struct {
+		in   string
+		want string
+	}{
+		{"\u0130.cbz", "\u0130"},
+		{"\u023a.zip", "\u023a"},
+		{"\u023e.RAR", "\u023e"},
+		{"\u212a.KEPUB.EPUB", "\u212a"},
+		{"foo.CBZ", "foo"},
+		{"a.tar.gz", "a.tar"},
+		{".epub", ".epub"},
+		{"\xff\xfeTitle.cbz", "\xff\xfeTitle"},
+	}
+	for _, tc := range dbCases {
+		if got := database.StripArchiveExt(tc.in); got != tc.want {
+			t.Errorf("database.StripArchiveExt(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

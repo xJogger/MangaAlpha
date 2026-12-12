@@ -81,9 +81,25 @@
       const retryBtn = (body.querySelector && body.querySelector('#admin-tab-retry-btn')) || document.getElementById('admin-tab-retry-btn');
       if (retryBtn) {
         retryBtn.onclick = () => {
-          void renderAdmin();
+          void route({ reuseAuth: true });
         };
       }
+    }
+  }
+
+  async function runAdminSubRender(tab, body, fn) {
+    if (!body || body.isConnected === false || typeof fn !== 'function') return;
+    const renderSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+    const uid = typeof currentUserId === 'function' ? currentUserId() : (state?.auth?.userId || '');
+    try {
+      await fn();
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.recovered)) return;
+      const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+      const curUID = typeof currentUserId === 'function' ? currentUserId() : (state?.auth?.userId || '');
+      if (curSeq !== renderSeq || body.isConnected === false || curUID !== uid || (tab && state.adminTab !== tab)) return;
+      const msg = (err && err.message) ? String(err.message) : '刷新管理后台视图失败，请稍后重试。';
+      toast(msg, 'error');
     }
   }
 
@@ -146,7 +162,13 @@
         openSelfUpdateConfirmModal(st, () => {
           const tabBody = document.getElementById('admin-tab-body');
           if (state.adminTab === 'settings' && tabBody) {
-            renderAdminSettings(tabBody);
+            if (typeof runAdminSubRender === 'function') {
+              void runAdminSubRender('settings', tabBody, () => renderAdminSettings(tabBody));
+            } else {
+              void renderAdminSettings(tabBody).catch((err) => {
+                if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+              });
+            }
           } else {
             state.adminTab = 'settings';
             navigate('/admin?tab=settings', true);
@@ -265,11 +287,12 @@
     if (!body || !body.isConnected) return;
     const reqSeq = ++sourcesRenderSeq;
     const renderRouteSeq = routeSeq;
+    const uid = currentUserId();
     const [acc115, webdavs] = await Promise.all([
       api('/admin/api/account'),
       api('/admin/api/webdav-accounts'),
     ]);
-    if (reqSeq !== sourcesRenderSeq || renderRouteSeq !== routeSeq || !body.isConnected) return;
+    if (reqSeq !== sourcesRenderSeq || renderRouteSeq !== routeSeq || !body.isConnected || uid !== currentUserId()) return;
     body.innerHTML = `
       <div class="grid-2">
         <div class="card">
@@ -339,6 +362,12 @@
       </div>
     `;
 
+    const refreshSources = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('sources', body, () => renderAdminSources(body))
+      : renderAdminSources(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
+
     document.getElementById('s115-save').onclick = async () => {
       try {
         await api('/admin/api/account', {
@@ -349,7 +378,7 @@
           },
         });
         toast('115 账号保存并验证成功');
-        renderAdminSources(body);
+        void refreshSources();
       } catch (err) { toast(err.message, 'error'); }
     };
     document.getElementById('s115-test').onclick = async () => {
@@ -357,11 +386,11 @@
       catch (err) { toast(err.message, 'error'); }
     };
     document.getElementById('s115-force-refresh').onclick = async () => {
-      try { await api('/admin/api/account/refresh', { method: 'POST' }); toast('115 令牌刷新成功'); renderAdminSources(body); }
+      try { await api('/admin/api/account/refresh', { method: 'POST' }); toast('115 令牌刷新成功'); void refreshSources(); }
       catch (err) { toast(err.message, 'error'); }
     };
 
-    document.getElementById('wd-add-btn').onclick = () => openWebDAVModal(null, () => renderAdminSources(body));
+    document.getElementById('wd-add-btn').onclick = () => openWebDAVModal(null, () => refreshSources());
     body.querySelectorAll('button[data-wd-test]').forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -371,7 +400,7 @@
       };
     });
     body.querySelectorAll('button[data-wd-edit]').forEach((btn) => {
-      btn.onclick = () => openWebDAVModal(JSON.parse(btn.getAttribute('data-wd-edit')), () => renderAdminSources(body));
+      btn.onclick = () => openWebDAVModal(JSON.parse(btn.getAttribute('data-wd-edit')), () => refreshSources());
     });
     body.querySelectorAll('button[data-wd-del]').forEach((btn) => {
       btn.onclick = async () => {
@@ -480,6 +509,11 @@
   // --- Admin Libraries Tab ---
 
   async function renderAdminLibraries(body) {
+    const refreshLibraries = () => (typeof runAdminSubRender === 'function'
+      ? runAdminSubRender('libraries', body, () => renderAdminLibraries(body))
+      : renderAdminLibraries(body).catch((err) => {
+        if (err && err.name !== 'AbortError' && !err.recovered) toast(err.message || '刷新失败', 'error');
+      }));
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminLibrariesReqSeq = (state.adminLibrariesReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
@@ -1020,7 +1054,7 @@
                 toast('书库已创建');
               }
               closeModal();
-              renderAdminLibraries(body);
+              void refreshLibraries();
             } catch (err) {
               btn.disabled = false;
               btn.textContent = origText;
@@ -1177,7 +1211,7 @@
                   navigate('/admin?tab=jobs&section=pipelines');
                 } else {
                   closeModal();
-                  renderAdminLibraries(body);
+                  void refreshLibraries();
                 }
               } catch (err) {
                 if (isCurrent()) toast(err.message, 'error');
@@ -1247,7 +1281,7 @@
                 state.libraries = [];
                 reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
                 closeModal();
-                renderAdminLibraries(body);
+                void refreshLibraries();
               } catch (err) {
                 saveBtn.disabled = false;
                 saveBtn.textContent = origText;
@@ -1274,7 +1308,7 @@
           toast(nextEnabled
             ? `已恢复显示书库「${libName}」`
             : `已隐藏书库「${libName}」（数据完整保留，相关运行中任务已自动中止）`);
-          renderAdminLibraries(body);
+          void refreshLibraries();
         } catch (err) {
           btn.disabled = false;
           toast(err.message, 'error');
@@ -1449,7 +1483,7 @@
     });
     body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
       const id = btn.getAttribute('data-lib-chain-edit');
-      btn.onclick = () => openLibraryChainModal(libByID.get(id), chainCandidates, libraryChains[id], () => renderAdminLibraries(body));
+      btn.onclick = () => openLibraryChainModal(libByID.get(id), chainCandidates, libraryChains[id], () => refreshLibraries());
     });
     const dismissChainReminder = async (btn, libraryId, okMsg) => {
       if (!btn || btn.disabled) return;
@@ -1458,7 +1492,7 @@
         const payload = libraryId ? { libraryId } : {};
         await api('/admin/api/metadata/chain-reminder/dismiss', { method: 'POST', body: payload });
         toast(okMsg);
-        renderAdminLibraries(body);
+        void refreshLibraries();
       } catch (err) {
         btn.disabled = false;
         toast(err.message || '忽略顺延链提醒失败', 'error');
@@ -1571,7 +1605,7 @@
                 state.libraries = [];
                 reportLibraryUpdate(res, '书库', '书库配置已更新');
                 closeModal();
-                renderAdminLibraries(body);
+                void refreshLibraries();
               } catch (err) {
                 save.disabled = false;
                 save.textContent = origText;
@@ -1597,7 +1631,7 @@
           await api(`/admin/api/libraries/${encodeURIComponent(btn.getAttribute('data-lib-del'))}`, { method: 'DELETE' });
           state.libraries = [];
           toast('书库已删除');
-          renderAdminLibraries(body);
+          void refreshLibraries();
         } catch (err) {
           btn.disabled = false;
           btn.textContent = origText;

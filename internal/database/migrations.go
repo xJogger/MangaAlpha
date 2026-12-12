@@ -468,6 +468,9 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_library_parent_cid ON books(library_id, parent_cid)`); err != nil {
 			return err
 		}
+		if _, err := db.Exec(booksEPUBStateNonEmptyIndex); err != nil {
+			return err
+		}
 	}
 	if exists, err := tableExists(db, "zip_indexes"); err != nil {
 		return err

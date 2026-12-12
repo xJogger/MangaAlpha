@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -919,5 +921,156 @@ func TestThumbnailStatsRollupAndClearZeroing(t *testing.T) {
 	}
 	if st.Files != 0 || st.Bytes != 0 {
 		t.Fatalf("Stats after Clear = %+v, want (0, 0)", st)
+	}
+}
+
+func TestClearBangumiCoversReleasesLockBeforeDBWriteAndSelfHealsOnDiskError(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "bgm-clear-lock.db")
+	store, err := database.OpenTestStore(t, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib1", Name: "Lib 1", RootCID: "r1", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id)
+VALUES('s1','lib1','c1','Work 1','Work 1',?,?,'sc1')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,bgm_cover_path,updated_at)
+VALUES('s1',1001,'bgm_1001.jpg',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := New(store, filepath.Join(t.TempDir(), "thumbs"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	coverPath := filepath.Join(svc.bgmDir, "bgm_1001.jpg")
+	if err := os.WriteFile(coverPath, []byte("fake-jpg-1001"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := svc.BangumiStats(ctx); err != nil || st.Files != 1 {
+		t.Fatalf("initial BangumiStats = %+v, err=%v", st, err)
+	}
+
+	// Part 1: Hold SQLite exclusive write lock; ClearBangumiCovers must release bgmMu
+	// BEFORE waiting on SQLite so BangumiStats and readBangumiCover never block.
+	locker, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "_txlock=immediate&_pragma=busy_timeout(0)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockTx, err := locker.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clearDone := make(chan error, 1)
+	go func() {
+		clearDone <- svc.ClearBangumiCovers(ctx)
+	}()
+
+	// Wait until ClearBangumiCovers finishes the disk clear phase and is blocked on SQLite.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, statErr := os.Stat(coverPath); errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = lockTx.Rollback()
+			t.Fatal("ClearBangumiCovers did not clear bgmDir in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-clearDone:
+		_ = lockTx.Rollback()
+		t.Fatalf("ClearBangumiCovers unexpectedly returned while SQLite write lock was held: %v", err)
+	default:
+	}
+
+	// Verify BangumiStats and readBangumiCover do not block on bgmMu while SQLite lock is held.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		st, err := svc.BangumiStats(ctx)
+		if err != nil || st.Files != 0 || st.Bytes != 0 {
+			t.Errorf("BangumiStats during SQLite lock = %+v, err=%v", st, err)
+		}
+		if raw := svc.readBangumiCover(coverPath, false); raw != nil {
+			t.Errorf("readBangumiCover during SQLite lock returned %d bytes, want nil", len(raw))
+		}
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(500 * time.Millisecond):
+		_ = lockTx.Rollback()
+		t.Fatal("BangumiStats / readBangumiCover blocked on bgmMu while ClearBangumiCovers waited for SQLite lock")
+	}
+
+	if err := lockTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-clearDone:
+		if err != nil {
+			t.Fatalf("ClearBangumiCovers after lock release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClearBangumiCovers did not finish after SQLite lock release")
+	}
+	var dbCoverPath string
+	if err := store.DB().QueryRowContext(ctx, `SELECT bgm_cover_path FROM series_metadata WHERE series_id='s1'`).Scan(&dbCoverPath); err != nil {
+		t.Fatal(err)
+	}
+	if dbCoverPath != "" {
+		t.Fatalf("series_metadata.bgm_cover_path = %q, want empty", dbCoverPath)
+	}
+
+	// Part 2: Mid-clear disk error must leave bgmStatsLoaded=false so BangumiStats self-heals.
+	cover2 := filepath.Join(svc.bgmDir, "bgm_2002.jpg")
+	if err := os.WriteFile(cover2, []byte("fake-jpg-2002-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Reset loaded flag and warm in-memory stats so files=1.
+	svc.bgmMu.Lock()
+	svc.bgmStatsLoaded = false
+	svc.bgmMu.Unlock()
+	if st, err := svc.BangumiStats(ctx); err != nil || st.Files != 1 {
+		t.Fatalf("BangumiStats before partial error = %+v, err=%v", st, err)
+	}
+
+	// Point legacyBgmDir to a regular file so os.ReadDir fails AFTER os.RemoveAll(s.bgmDir).
+	badLegacy := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badLegacy, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.legacyBgmDir = badLegacy
+	if err := svc.ClearBangumiCovers(ctx); err == nil {
+		t.Fatal("expected ClearBangumiCovers to fail when legacyBgmDir is a file")
+	}
+	svc.bgmMu.RLock()
+	loadedAfterErr := svc.bgmStatsLoaded
+	svc.bgmMu.RUnlock()
+	if loadedAfterErr {
+		t.Fatal("bgmStatsLoaded must be reset to false after mid-clear disk error")
+	}
+
+	// Clear broken legacy path and verify BangumiStats rescans disk and self-heals to (0, 0).
+	svc.legacyBgmDir = ""
+	stHealed, err := svc.BangumiStats(ctx)
+	if err != nil || stHealed.Files != 0 || stHealed.Bytes != 0 {
+		t.Fatalf("self-healed BangumiStats = %+v, err=%v, want (0, 0)", stHealed, err)
 	}
 }

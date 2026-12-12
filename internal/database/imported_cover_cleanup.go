@@ -39,6 +39,11 @@ func queryImportedCoverRefs(ctx context.Context, tx *sql.Tx, query string, args 
 
 // deleteUnionCatalogRows runs inside either of the union deletion transactions.
 func (s *Store) deleteUnionCatalogRows(ctx context.Context, tx *sql.Tx, bookIDs, seriesIDs []string) ([]string, error) {
+	if len(bookIDs) > 0 || len(seriesIDs) > 0 {
+		if err := writebackUnionCatalogStateTx(ctx, tx, bookIDs, seriesIDs); err != nil {
+			return nil, err
+		}
+	}
 	var refs []string
 	if s.importedCoverCleanup() != nil && (len(bookIDs) > 0 || len(seriesIDs) > 0) {
 		books, _ := json.Marshal(bookIDs)

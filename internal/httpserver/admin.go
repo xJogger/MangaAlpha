@@ -23,6 +23,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
@@ -1582,6 +1583,39 @@ func (s *Server) queryCacheStats(ctx context.Context) (map[string]any, error) {
 	}, nil
 }
 
+func (s *Server) writeCacheClearError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) || (r != nil && errors.Is(r.Context().Err(), context.Canceled)) ||
+		errors.Is(err, context.DeadlineExceeded) || (r != nil && errors.Is(r.Context().Err(), context.DeadlineExceeded)) ||
+		database.SQLiteErrorCode(err) != 0 {
+		s.writeDBErrorMessage(w, r, err, "failed to clear cache")
+		return
+	}
+	method, urlPath, routePath := "", "", ""
+	if r != nil {
+		method, urlPath = r.Method, redactRequestLogPath(r)
+		routePath = diagnosticRouteForRequest(r, urlPath)
+	}
+	if s.logger != nil {
+		s.logger.Error("cache clear failed", "method", method, "path", urlPath, "error", err)
+	}
+	if rec := s.diagnosticsRecorder(); rec != nil {
+		rec.Record(diagnostics.Event{
+			Level:     diagnostics.LevelError,
+			Component: "http",
+			Stage:     "cache_clear",
+			Action:    "clear",
+			Code:      "CACHE_CLEAR_FAILED",
+			Status:    http.StatusInternalServerError,
+			Detail:    "failed to clear cache",
+			Meta: map[string]any{
+				"method": method,
+				"route":  routePath,
+			},
+		})
+	}
+	writeError(w, http.StatusInternalServerError, "CACHE_CLEAR_FAILED", "failed to clear cache")
+}
+
 func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 	cacheType := chi.URLParam(r, "cacheType")
 	if cacheType == "kobo" || (cacheType == "all" && s.kobo != nil) {
@@ -1591,7 +1625,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.InvalidateAdminCacheUsage()
 		if err := s.kobo.Cache.Clear(); err != nil {
-			writeError(w, 500, "CACHE_CLEAR_FAILED", "Unable to clear the Kobo cache.")
+			s.writeCacheClearError(w, r, err)
 			return
 		}
 		if cacheType == "kobo" {
@@ -1600,6 +1634,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if cacheType == "archive" || cacheType == "zip" {
+		defer s.InvalidateAdminCacheUsage()
 		err := s.store.ClearArchiveIndexes(r.Context())
 		if err != nil {
 			s.writeDBError(w, r, err)
@@ -1609,16 +1644,18 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cacheType == "thumbnail" {
+		defer s.InvalidateAdminCacheUsage()
 		if err := s.thumbs.Clear(r.Context()); err != nil {
-			writeError(w, 500, "CACHE_CLEAR_FAILED", err.Error())
+			s.writeCacheClearError(w, r, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if cacheType == "bangumi" {
+		defer s.InvalidateAdminCacheUsage()
 		if err := s.thumbs.ClearBangumiCovers(r.Context()); err != nil {
-			writeError(w, 500, "CACHE_CLEAR_FAILED", err.Error())
+			s.writeCacheClearError(w, r, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -1628,15 +1665,16 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_CACHE_TYPE", "Use range, page, archive, thumbnail, bangumi, or all.")
 		return
 	}
+	defer s.InvalidateAdminCacheUsage()
 	if err := s.cache.Clear(r.Context(), cacheType); err != nil {
-		writeError(w, 500, "CACHE_CLEAR_FAILED", err.Error())
+		s.writeCacheClearError(w, r, err)
 		return
 	}
 	if cacheType == "all" {
 		_ = s.store.ClearArchiveIndexes(r.Context())
 		_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM downurl_cache`)
 		if err := s.thumbs.Clear(r.Context()); err != nil {
-			writeError(w, 500, "CACHE_CLEAR_FAILED", err.Error())
+			s.writeCacheClearError(w, r, err)
 			return
 		}
 		_ = s.thumbs.ClearBangumiCovers(r.Context())

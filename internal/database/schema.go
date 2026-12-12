@@ -754,6 +754,8 @@ CREATE INDEX IF NOT EXISTS idx_books_lib_sort_mod ON books(library_id, COALESCE(
 CREATE INDEX IF NOT EXISTS idx_books_lib_sort_cre ON books(library_id, COALESCE(file_created_at, created_at) DESC, name COLLATE NOCASE ASC, id ASC);
 `
 
+const booksEPUBStateNonEmptyIndex = `CREATE INDEX IF NOT EXISTS idx_books_epub_state_nonempty ON books(id) WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`
+
 const seriesMetadataPublisherNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_series_metadata_pub_nsfw_series ON series_metadata(publisher COLLATE NOCASE, is_nsfw, series_id)`
 
 const bookMetadataNSFWIndex = `CREATE INDEX IF NOT EXISTS idx_book_metadata_nsfw ON book_metadata(book_id) WHERE bgm_is_nsfw = 1`

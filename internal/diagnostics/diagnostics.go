@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -256,6 +257,11 @@ func (r *Recorder) Status() Status {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	events := r.readAllLocked()
+	return r.statusWithCountLocked(len(events))
+}
+
+func (r *Recorder) statusWithCountLocked(eventsCount int) Status {
 	var total int64
 	hasAndroid := false
 	hasEinkProbe := false
@@ -270,7 +276,6 @@ func (r *Recorder) Status() Status {
 			}
 		}
 	}
-	events := r.readAllLocked()
 	alertsLimit := r.maxAlertsBytes
 	if alertsLimit <= 0 {
 		alertsLimit = MaxAlertsFileBytes
@@ -278,12 +283,34 @@ func (r *Recorder) Status() Status {
 	return Status{
 		Verbose:       r.verbose.Load(),
 		Dir:           r.dir,
-		EventsCount:   len(events),
+		EventsCount:   eventsCount,
 		TotalBytes:    total,
 		MaxTotalBytes: r.maxFileBytes*2 + alertsLimit*2 + MaxAndroidEventsBytes + MaxEinkProbeBytes,
 		HasAndroidLog: hasAndroid,
 		HasEinkProbe:  hasEinkProbe,
 	}
+}
+
+// Snapshot returns both Status and up to limit newest events in a single locked
+// pass over the rotating event files.
+func (r *Recorder) Snapshot(limit int) (Status, []Event) {
+	if r == nil {
+		return Status{}, []Event{}
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	all := r.readAllLocked()
+	status := r.statusWithCountLocked(len(all))
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	if all == nil {
+		all = []Event{}
+	}
+	return status, all
 }
 
 // Recent returns up to limit newest events (in chronological order).
@@ -349,6 +376,7 @@ func (r *Recorder) ExportText(limit int) string {
 	coreSeen := make(map[string]struct{}, len(events))
 	fmt.Fprintf(&buf, "## Core Events (%d)\n", len(events))
 	for _, ev := range events {
+		ev = normalizeEvent(ev)
 		line, err := json.Marshal(ev)
 		if err == nil {
 			coreSeen[string(line)] = struct{}{}
@@ -584,8 +612,76 @@ var (
 	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{6}){4}`)
 	reUnixPath            = regexp.MustCompile(`/(?:home|Users|storage|sdcard|mnt|Volumes|data/user|data/data|var|etc|root|srv|opt|tmp)/[^\s"'<>:,;)]+`)
 	reWinPath             = regexp.MustCompile(`(?i)\b[a-z]:\\[^\s"'<>:,;)]+`)
+	reIPv6                = regexp.MustCompile(`\[[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]*(?:%[A-Za-z0-9_.-]+)?`)
 	reIPv4                = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
 )
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func redactIPv6(s string) string {
+	locs := reIPv6.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		token := s[start:end]
+		replacement := token
+		if strings.HasPrefix(token, "[") {
+			if closeIdx := strings.IndexByte(token, ']'); closeIdx > 1 {
+				inner := token[1:closeIdx]
+				if addr, err := netip.ParseAddr(inner); err == nil && addr.Is6() && !addr.IsLoopback() && !addr.IsUnspecified() {
+					replacement = "[redacted-ip]"
+				}
+			}
+		} else {
+			prefix := ""
+			suffix := ""
+			core := token
+			if strings.HasPrefix(core, ":") && !strings.HasPrefix(core, "::") {
+				prefix = ":"
+				core = core[1:]
+			}
+			// Reject bare matches embedded inside alphanumeric words unless separated by a peeled single ':'.
+			wordBefore := start > 0 && isASCIIWordByte(s[start-1]) && prefix == ""
+			if wordBefore {
+				if idx := strings.IndexByte(core, ':'); idx > 0 && idx+1 < len(core) && core[idx+1] != ':' {
+					prefix = core[:idx+1]
+					core = core[idx+1:]
+					wordBefore = false
+				}
+			}
+			wordAfter := end < len(s) && isASCIIWordByte(s[end])
+			if wordAfter {
+				if lastColon := strings.LastIndexByte(core, ':'); lastColon > 0 && core[lastColon-1] != ':' {
+					suffix = core[lastColon:]
+					core = core[:lastColon]
+					wordAfter = false
+				}
+			}
+			if !wordBefore && !wordAfter {
+				addr, err := netip.ParseAddr(core)
+				if err != nil && strings.HasSuffix(core, ":") && !strings.HasSuffix(core, "::") {
+					suffix = ":" + suffix
+					addr, err = netip.ParseAddr(core[:len(core)-1])
+				}
+				if err == nil && addr.Is6() && !addr.IsLoopback() && !addr.IsUnspecified() {
+					replacement = prefix + "[redacted-ip]" + suffix
+				}
+			}
+		}
+		out.WriteString(s[last:start])
+		out.WriteString(replacement)
+		last = end
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
 
 // SanitizeText scrubs URLs, credentials, tokens, feedback codes, private paths, and raw IPs from free-form error text.
 func SanitizeText(raw string) string {
@@ -602,6 +698,7 @@ func SanitizeText(raw string) string {
 	s = reFeedbackCodeCompact.ReplaceAllString(s, "[redacted-feedback-code]")
 	s = reUnixPath.ReplaceAllString(s, "[redacted-path]")
 	s = reWinPath.ReplaceAllString(s, "[redacted-path]")
+	s = redactIPv6(s)
 	s = reIPv4.ReplaceAllStringFunc(s, func(m string) string {
 		if strings.HasPrefix(m, "127.0.0.1") || strings.HasPrefix(m, "0.0.0.0") {
 			return m
@@ -712,8 +809,5 @@ func ClassifyError(err error) string {
 }
 
 func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
+	return truncateUTF8Bytes(s, maxLen)
 }

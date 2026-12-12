@@ -112,6 +112,9 @@ func (s *Server) komgaCreateCollection(w http.ResponseWriter, r *http.Request) {
 		"collectionId": item.ID,
 		"seriesIds":    item.SeriesIDs,
 	})
+	if item.KoboSync {
+		s.triggerKoboAutoPreconvertForUser(userID)
+	}
 	writeJSON(w, http.StatusOK, collectionDTO(item))
 }
 
@@ -146,6 +149,9 @@ func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 		"collectionId": item.ID,
 		"seriesIds":    item.SeriesIDs,
 	})
+	if item.KoboSync && (req.KoboSync != nil || req.SeriesIDs != nil) {
+		s.triggerKoboAutoPreconvertForUser(userID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -315,6 +321,9 @@ func (s *Server) komgaCreateReadList(w http.ResponseWriter, r *http.Request) {
 		"readListId": item.ID,
 		"bookIds":    item.BookIDs,
 	})
+	if item.KoboSync {
+		s.triggerKoboAutoPreconvertForUser(userID)
+	}
 	writeJSON(w, http.StatusOK, readListDTO(item))
 }
 
@@ -336,13 +345,18 @@ func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.writeDBError(w, r, err)
 	default:
-		if s.sse != nil {
-			userID := database.UserIDFromContext(ctx)
-			for _, item := range updated {
-				if item.AddedCount > 0 {
+		userID := database.UserIDFromContext(ctx)
+		addedAny := false
+		for _, item := range updated {
+			if item.AddedCount > 0 {
+				addedAny = true
+				if s.sse != nil {
 					s.sse.PublishForUser(userID, "ReadListChanged", map[string]any{"readListId": item.ID})
 				}
 			}
+		}
+		if addedAny {
+			s.triggerKoboAutoPreconvertForUser(userID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"updated": updated})
 	}
@@ -380,6 +394,9 @@ func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 		"readListId": item.ID,
 		"bookIds":    item.BookIDs,
 	})
+	if item.KoboSync && (req.KoboSync != nil || req.BookIDs != nil) {
+		s.triggerKoboAutoPreconvertForUser(userID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
