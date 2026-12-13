@@ -274,21 +274,33 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	defer srcDB.Close()
 	srcDB.SetMaxOpenConns(1)
 
+	// Preload child tankobon subject IDs in a single O(R) linear scan instead of a
+	// correlated EXISTS subquery (bgm_subject_relations has no index on related_subject_id,
+	// so a correlated EXISTS degrades to O(N*R) = 100B+ comparisons on the 384MB archive!).
+	childTankobons := make(map[int64]struct{})
 	var relExists int
-	chunkQuery := `SELECT id, name, name_cn, authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
 	if srcDB.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists) == nil && relExists == 1 {
-		chunkQuery = `
-SELECT s.id, s.name, s.name_cn, s.authors_json, s.aliases_json
-FROM bgm_subjects s
-WHERE s.id > ? AND NOT (
-  coalesce(s.is_series, 0) = 0 AND EXISTS (
-    SELECT 1 FROM bgm_subject_relations r
-    JOIN bgm_subjects p ON p.id = r.subject_id
-    WHERE r.relation_type = 1003 AND r.related_subject_id = s.id AND coalesce(p.is_series, 0) = 1
-  )
-)
-ORDER BY s.id ASC LIMIT 4000`
+		rRows, rErr := srcDB.QueryContext(ctx, `
+SELECT r.related_subject_id
+FROM bgm_subject_relations r
+JOIN bgm_subjects p ON p.id = r.subject_id
+WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
+		if rErr != nil {
+			return fmt.Errorf("preload child tankobons for companion fts: %w", rErr)
+		}
+		for rRows.Next() {
+			var cid int64
+			if rRows.Scan(&cid) == nil && cid > 0 {
+				childTankobons[cid] = struct{}{}
+			}
+		}
+		rScanErr := rRows.Err()
+		_ = rRows.Close()
+		if rScanErr != nil {
+			return rScanErr
+		}
 	}
+	const chunkQuery = `SELECT id, coalesce(is_series, 0), name, name_cn, authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
 
 	var randBuf [6]byte
 	_, _ = rand.Read(randBuf[:])
@@ -367,6 +379,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 
 	type rawSubj struct {
 		id          int64
+		isSeries    int
 		name        string
 		nameCN      string
 		authorsJSON string
@@ -398,7 +411,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		}
 		for rows.Next() {
 			var item rawSubj
-			if scanErr := rows.Scan(&item.id, &item.name, &item.nameCN, &item.authorsJSON, &item.aliasStr); scanErr != nil {
+			if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.authorsJSON, &item.aliasStr); scanErr != nil {
 				_ = rows.Close()
 				_ = ftsStmt.Close()
 				_ = authorStmt.Close()
@@ -406,8 +419,13 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				_ = tx.Rollback()
 				return scanErr
 			}
-			batch = append(batch, item)
 			lastID = item.id
+			if item.isSeries == 0 {
+				if _, isChild := childTankobons[item.id]; isChild {
+					continue
+				}
+			}
+			batch = append(batch, item)
 		}
 		rErr := rows.Err()
 		_ = rows.Close()
@@ -418,8 +436,16 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			_ = tx.Rollback()
 			return rErr
 		}
-		if len(batch) == 0 {
+		if len(batch) == 0 && lastID == 0 {
 			break
+		}
+		if len(batch) == 0 {
+			// Still check if a full 4000-row chunk was skipped because all rows were child tankobons!
+			var nextExists int
+			if srcDB.QueryRowContext(ctx, `SELECT 1 FROM bgm_subjects WHERE id > ? LIMIT 1`, lastID).Scan(&nextExists) != nil {
+				break
+			}
+			continue
 		}
 
 		for _, item := range batch {
