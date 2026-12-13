@@ -3065,15 +3065,29 @@ def run_preflight_architecture_selftest(device: torch.device) -> None:
     ring = ((d2 <= 42.0 ** 2) & (d2 >= 36.0 ** 2)).astype(np.float32) * 0.92
     assert passes_stage3_six_gates(ring, 128.0, 89.0) is False
 
-    # Verify R5 spiky burst exemption: 24-spike burst passes, while thin sieve mesh fails!
+    # Verify R5 spiky burst exemption: realistic 24-spike manga burst (raw compactness ~0.10 < 0.12,
+    # r=3 shaved core compactness ~0.74 >= 0.22) passes, while thin sieve mesh fails!
     burst_bin = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
-    pts_b = []
-    for si in range(48):
-        ang = (si / 48.0) * 2.0 * math.pi
-        rad = 78.0 if (si % 2 == 0) else 36.0
-        pts_b.append([int(round(128.0 + math.cos(ang) * rad)), int(round(128.0 + math.sin(ang) * rad))])
-    cv2.fillPoly(burst_bin, [np.array(pts_b, dtype=np.int32)], 1)
+    cv2.ellipse(burst_bin, (128, 128), (44, 52), 0, 0, 360, 1, -1)
+    for si in range(24):
+        ang = (si / 24.0) * 2.0 * math.pi
+        ca, sa = math.cos(ang), math.sin(ang)
+        bx_s, by_s = 128.0 + ca * 42.0, 128.0 + sa * 50.0
+        tx_s, ty_s = 128.0 + ca * 66.0, 128.0 + sa * 74.0
+        px_p, py_p = -sa * 2.5, ca * 2.5
+        tri = np.array([
+            [int(round(bx_s + px_p)), int(round(by_s + py_p))],
+            [int(round(bx_s - px_p)), int(round(by_s - py_p))],
+            [int(round(tx_s)), int(round(ty_s))],
+        ], dtype=np.int32)
+        cv2.fillPoly(burst_bin, [tri], 1)
     assert passes_stage3_six_gates(burst_bin.astype(np.float32) * 0.92, 128.0, 128.0) is True, "R5 spiky burst should pass!"
+    # Open thin comb (2px spine + 2px prongs: preFillSolidity=1.0, compactness<0.08, r=3 shave -> 0px) MUST fail R5!
+    sieve_bin = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
+    sieve_bin[88:168, 127:129] = 1
+    for sy_i in range(88, 168, 6):
+        sieve_bin[sy_i:sy_i + 2, 88:168] = 1
+    assert passes_stage3_six_gates(sieve_bin.astype(np.float32) * 0.92, 128.0, 128.0) is False, "Thin open comb/sieve must fail R5!"
 
     pf_ood_ds = MangaBubbleV2Dataset([], [], [], [], is_train=False, epoch_length=4, only_ood_neg=True, return_tap_xy=True)
     pf_ood_loader = DataLoader(pf_ood_ds, batch_size=4, shuffle=False, num_workers=0)
