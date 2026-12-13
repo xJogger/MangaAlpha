@@ -2059,8 +2059,10 @@ SELECT union_series_id, source_series_id FROM (
            ORDER BY CASE
              WHEN sm.scrape_status='matched' THEN 0
              WHEN sm.ext_source_id<>'' AND sm.ext_entry_id<>'' THEN 0
-             WHEN sm.title<>'' OR sm.summary<>'' THEN 1
-             ELSE 2
+             WHEN sm.title_lock=1 OR sm.summary_lock=1 THEN 1
+             WHEN sm.scrape_status='ambiguous' THEN 2
+             WHEN sm.title<>'' OR sm.summary<>'' THEN 3
+             ELSE 4
            END ASC,
            uss.priority ASC
          ) AS rn
@@ -2082,7 +2084,7 @@ SELECT union_series_id, source_series_id FROM (
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO series_metadata(
  series_id,bgm_subject_id,ext_source_id,ext_entry_id,ext_cover_url,ext_cover_path,match_origin,
- scrape_status,scrape_confidence,scrape_synced_at,
+ scrape_status,scrape_confidence,scrape_synced_at,scrape_candidates_json,
  cover_source,bgm_cover_url,bgm_cover_path,bgm_score,bgm_rank,
  status,status_lock,title,title_lock,title_sort,title_sort_lock,
  summary,summary_lock,reading_direction,reading_direction_lock,
@@ -2095,7 +2097,7 @@ INSERT INTO series_metadata(
 )
 SELECT
  p.union_series_id,sm.bgm_subject_id,sm.ext_source_id,sm.ext_entry_id,sm.ext_cover_url,sm.ext_cover_path,sm.match_origin,
- sm.scrape_status,sm.scrape_confidence,sm.scrape_synced_at,
+ sm.scrape_status,sm.scrape_confidence,sm.scrape_synced_at,sm.scrape_candidates_json,
  sm.cover_source,sm.bgm_cover_url,sm.bgm_cover_path,sm.bgm_score,sm.bgm_rank,
  sm.status,sm.status_lock,sm.title,sm.title_lock,sm.title_sort,sm.title_sort_lock,
  sm.summary,sm.summary_lock,sm.reading_direction,sm.reading_direction_lock,
@@ -4591,6 +4593,7 @@ func mergeUnionSeriesMetadataWriteback(dst *SeriesMetadata, src SeriesMetadata) 
 			dst.MatchOrigin = "manual_unmatched"
 			dst.ScrapeStatus = ScrapeStatusUnmatched
 			dst.ScrapeConfidence = 0
+			dst.ScrapeCandidates = nil
 			dst.ScrapeSyncedAt = clonePtr(src.ScrapeSyncedAt)
 			dst.BgmSubjectID = nil
 			dst.BgmScore = nil
@@ -4608,6 +4611,7 @@ func mergeUnionSeriesMetadataWriteback(dst *SeriesMetadata, src SeriesMetadata) 
 			dst.MatchOrigin = src.MatchOrigin
 			dst.ScrapeStatus = src.ScrapeStatus
 			dst.ScrapeConfidence = src.ScrapeConfidence
+			dst.ScrapeCandidates = nil
 			dst.ScrapeSyncedAt = clonePtr(src.ScrapeSyncedAt)
 			dst.BgmSubjectID = clonePtr(src.BgmSubjectID)
 			dst.BgmCoverURL = src.BgmCoverURL

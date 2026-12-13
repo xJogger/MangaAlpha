@@ -1369,6 +1369,11 @@ func seriesDTOFull(
 		totalBookCount = *meta.TotalBookCount
 	}
 
+	scrapeCandidates := meta.ScrapeCandidates
+	if scrapeCandidates == nil {
+		scrapeCandidates = []database.ScrapeCandidateSummary{}
+	}
+
 	return map[string]any{
 		"id": item.ID, "libraryId": item.LibraryID, "name": item.Name, "url": "",
 		"created": created, "lastModified": updated, "fileLastModified": fileModified,
@@ -1380,6 +1385,7 @@ func seriesDTOFull(
 		"bgmScore":             meta.BgmScore,
 		"bgmRank":              meta.BgmRank,
 		"scrapeStatus":         meta.ScrapeStatus,
+		"scrapeCandidates":     scrapeCandidates,
 		"coverSource":          meta.CoverSource,
 		"isNsfw":               meta.IsNSFW,
 		"metadata": map[string]any{

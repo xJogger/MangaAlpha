@@ -1375,7 +1375,6 @@ func (a *ArchiveIndex) SearchDetailed(
 	}
 
 	// Tier 2A: Exact dictionary lookup (bgm_terms + companion bgm_extra_terms).
-	hasExactRecall := false
 	if len(keys) > 0 {
 		placeholders := database.Placeholders(len(keys))
 		args := make([]any, len(keys))
@@ -1391,7 +1390,6 @@ func (a *ArchiveIndex) SearchDetailed(
 			var id int64
 			if rows.Scan(&id) == nil {
 				recordTier(id, RecallTierExact)
-				hasExactRecall = true
 			}
 		}
 		rows.Close()
@@ -1403,7 +1401,6 @@ func (a *ArchiveIndex) SearchDetailed(
 					var id int64
 					if eRows.Scan(&id) == nil {
 						recordTier(id, RecallTierExact)
-						hasExactRecall = true
 					}
 				}
 				eRows.Close()
@@ -1457,13 +1454,6 @@ func (a *ArchiveIndex) SearchDetailed(
 			if len(subjectTiers) == 0 && len(runes) >= 12 {
 				probePrefix(string(runes[:max(6, len(runes)/2)]))
 			}
-		}
-	}
-
-	// Tier 2C: Companion FTS5 single-character BM25 recall when < 5 hits or no exact hit.
-	if ftsDB != nil && (len(subjectTiers) < 5 || !hasExactRecall) && len(keys) > 0 {
-		for _, id := range queryCompanionFTS(ctx, ftsDB, parsed, 20) {
-			recordTier(id, RecallTierFTS)
 		}
 	}
 
@@ -1575,6 +1565,27 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 	hits, maxConf, err := loadAndScore(initialIDs, false)
 	if err != nil {
 		return nil, err
+	}
+
+	// Tier 2C: Companion FTS5 single-character BM25 recall when Tiers 2A-2B produced
+	// no high-confidence match yet (avoids pulling fuzzy distractors onto exact/prefix hits).
+	if ftsDB != nil && len(keys) > 0 && maxConf < AutoMatchMinConfidence {
+		var newFTSIDs []int64
+		for _, id := range queryCompanionFTS(ctx, ftsDB, parsed, 20) {
+			if _, exists := subjectTiers[id]; !exists {
+				subjectTiers[id] = RecallTierFTS
+				newFTSIDs = append(newFTSIDs, id)
+			}
+		}
+		if len(newFTSIDs) > 0 {
+			ftsHits, ftsMax, fErr := loadAndScore(newFTSIDs, false)
+			if fErr == nil {
+				hits = append(hits, ftsHits...)
+				if ftsMax > maxConf {
+					maxConf = ftsMax
+				}
+			}
+		}
 	}
 
 	// Tier 2D: Author-anchored fallback via bgm_author_works when clear author hints exist

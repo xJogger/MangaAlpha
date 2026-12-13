@@ -93,6 +93,7 @@ func defaultSeriesMetadata(series Series) SeriesMetadata {
 	return SeriesMetadata{
 		SeriesID:         series.ID,
 		ScrapeStatus:     ScrapeStatusNone,
+		ScrapeCandidates: []ScrapeCandidateSummary{},
 		CoverSource:      CoverSourceAuto,
 		Status:           "ONGOING",
 		Title:            series.Name,
@@ -110,7 +111,7 @@ func defaultSeriesMetadata(series Series) SeriesMetadata {
 
 const seriesMetadataColumns = `
 series_id,bgm_subject_id,ext_source_id,ext_entry_id,ext_cover_url,ext_cover_path,match_origin,
-scrape_status,scrape_confidence,scrape_synced_at,
+scrape_status,scrape_confidence,scrape_synced_at,scrape_candidates_json,
 cover_source,bgm_cover_url,bgm_cover_path,bgm_score,bgm_rank,
 status,status_lock,title,title_lock,title_sort,title_sort_lock,
 summary,summary_lock,reading_direction,reading_direction_lock,
@@ -131,43 +132,44 @@ func scanSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMetad
 
 func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMetadata, error) {
 	var (
-		m                  SeriesMetadata
-		bgmID              sql.NullInt64
-		syncedAt           sql.NullString
-		bgmScore           sql.NullFloat64
-		bgmRank            sql.NullInt64
-		ageRating          sql.NullInt64
-		totalBooks         sql.NullInt64
-		totalEpisodes      sql.NullInt64
-		statusLock         int
-		titleLock          int
-		titleSortLock      int
-		summaryLock        int
-		readingDirLock     int
-		publisherLock      int
-		ageRatingLock      int
-		languageLock       int
-		totalBookCountLock int
-		releaseDateLock    int
-		genresJSON         string
-		genresLock         int
-		tagsJSON           string
-		tagsLock           int
-		authorsJSON        string
-		authorsLock        int
-		altTitlesJSON      string
-		altTitlesLock      int
-		linksJSON          string
-		linksLock          int
-		sharingJSON        string
-		sharingLock        int
-		isNSFW             int
-		nsfwLock           int
-		updatedAt          string
+		m                    SeriesMetadata
+		bgmID                sql.NullInt64
+		syncedAt             sql.NullString
+		scrapeCandidatesJSON string
+		bgmScore             sql.NullFloat64
+		bgmRank              sql.NullInt64
+		ageRating            sql.NullInt64
+		totalBooks           sql.NullInt64
+		totalEpisodes        sql.NullInt64
+		statusLock           int
+		titleLock            int
+		titleSortLock        int
+		summaryLock          int
+		readingDirLock       int
+		publisherLock        int
+		ageRatingLock        int
+		languageLock         int
+		totalBookCountLock   int
+		releaseDateLock      int
+		genresJSON           string
+		genresLock           int
+		tagsJSON             string
+		tagsLock             int
+		authorsJSON          string
+		authorsLock          int
+		altTitlesJSON        string
+		altTitlesLock        int
+		linksJSON            string
+		linksLock            int
+		sharingJSON          string
+		sharingLock          int
+		isNSFW               int
+		nsfwLock             int
+		updatedAt            string
 	)
 	err := scanner.Scan(
 		&m.SeriesID, &bgmID, &m.ExtSourceID, &m.ExtEntryID, &m.ExtCoverURL, &m.ExtCoverPath, &m.MatchOrigin,
-		&m.ScrapeStatus, &m.ScrapeConfidence, &syncedAt,
+		&m.ScrapeStatus, &m.ScrapeConfidence, &syncedAt, &scrapeCandidatesJSON,
 		&m.CoverSource, &m.BgmCoverURL, &m.BgmCoverPath, &bgmScore, &bgmRank,
 		&m.Status, &statusLock, &m.Title, &titleLock, &m.TitleSort, &titleSortLock,
 		&m.Summary, &summaryLock, &m.ReadingDirection, &readingDirLock,
@@ -252,6 +254,8 @@ func scanRawSeriesMetadataRow(scanner interface{ Scan(...any) error }) (SeriesMe
 	if m.SharingLabels == nil {
 		m.SharingLabels = []string{}
 	}
+	_ = json.Unmarshal([]byte(scrapeCandidatesJSON), &m.ScrapeCandidates)
+	m.ScrapeCandidates = cleanScrapeCandidates(m.ScrapeCandidates)
 	if m.CoverSource == "" {
 		m.CoverSource = CoverSourceAuto
 	}
@@ -445,6 +449,7 @@ func (s *Store) applyScrapedMetadataTx(ctx context.Context, tx *sql.Tx, series S
 		current.ScrapeStatus = ScrapeStatusUnmatched
 		current.MatchOrigin = ""
 	}
+	current.ScrapeCandidates = nil
 	current.ScrapeConfidence = incoming.Confidence
 	now := nowText()
 	current.ScrapeSyncedAt = &now
@@ -684,6 +689,31 @@ func (s *Store) MarkSeriesScrapeStatusWithNSFW(
 	current.ScrapeStatus = status
 	current.ScrapeConfidence = confidence
 	current.ScrapeSyncedAt = &now
+	if status != ScrapeStatusAmbiguous {
+		current.ScrapeCandidates = nil
+	}
+	if !current.NSFWLock && inferredNSFW {
+		current.IsNSFW = true
+	}
+	return s.saveSeriesMetadata(ctx, current, now)
+}
+
+func (s *Store) MarkSeriesAmbiguous(
+	ctx context.Context,
+	series Series,
+	confidence float64,
+	inferredNSFW bool,
+	candidates []ScrapeCandidateSummary,
+) error {
+	current, err := s.SeriesMetadataByID(ctx, series)
+	if err != nil {
+		return err
+	}
+	now := nowText()
+	current.ScrapeStatus = ScrapeStatusAmbiguous
+	current.ScrapeConfidence = confidence
+	current.ScrapeSyncedAt = &now
+	current.ScrapeCandidates = cleanScrapeCandidates(candidates)
 	if !current.NSFWLock && inferredNSFW {
 		current.IsNSFW = true
 	}
@@ -708,6 +738,7 @@ func (s *Store) ClearSeriesBangumiBinding(ctx context.Context, series Series) (S
 	current.TotalEpisodeCount = nil
 	current.ScrapeStatus = ScrapeStatusNone
 	current.ScrapeConfidence = 0
+	current.ScrapeCandidates = nil
 	current.BgmCoverURL = ""
 	current.BgmCoverPath = ""
 	current.BgmScore = nil
@@ -1069,6 +1100,7 @@ func (s *Store) ClearSeriesExternalBindingWithCoverRefs(ctx context.Context, ser
 	if current.BgmSubjectID == nil || *current.BgmSubjectID <= 0 {
 		current.ScrapeStatus = ScrapeStatusNone
 		current.ScrapeConfidence = 0
+		current.ScrapeCandidates = nil
 		current.MatchOrigin = ""
 		if !current.NSFWLock {
 			current.IsNSFW, err = queryUnionHasNSFWSource(ctx, tx, series.ID)
@@ -1215,6 +1247,7 @@ func upsertSeriesMetadataAndTaxonomyTx(ctx context.Context, tx *sql.Tx, m Series
 	altTitlesJSON, _ := json.Marshal(cleanAlternateTitles(m.AlternateTitles))
 	linksJSON, _ := json.Marshal(cleanWebLinks(m.Links))
 	sharingJSON, _ := json.Marshal(cleanStringSlice(m.SharingLabels))
+	scrapeCandidatesJSON, _ := json.Marshal(cleanScrapeCandidates(m.ScrapeCandidates))
 
 	var oldGenres, oldTags, oldAuthors string
 	err := tx.QueryRowContext(ctx, `
@@ -1238,7 +1271,7 @@ INSERT INTO series_metadata(
  `+seriesMetadataColumns+`
 ) VALUES(
  ?,?,?,?,?,?,?,
- ?,?,?,
+ ?,?,?,?,
  ?,?,?,?,?,
  ?,?,?,?,?,?,
  ?,?,?,?,
@@ -1259,6 +1292,7 @@ ON CONFLICT(series_id) DO UPDATE SET
  scrape_status=excluded.scrape_status,
  scrape_confidence=excluded.scrape_confidence,
  scrape_synced_at=excluded.scrape_synced_at,
+ scrape_candidates_json=excluded.scrape_candidates_json,
  cover_source=excluded.cover_source,
  bgm_cover_url=excluded.bgm_cover_url,
  bgm_cover_path=excluded.bgm_cover_path,
@@ -1288,7 +1322,7 @@ WHERE `+seriesMetadataChangedSQL,
 		m.SeriesID, nullableInt64Ptr(m.BgmSubjectID),
 		strings.TrimSpace(m.ExtSourceID), strings.TrimSpace(m.ExtEntryID),
 		strings.TrimSpace(m.ExtCoverURL), strings.TrimSpace(m.ExtCoverPath), strings.TrimSpace(m.MatchOrigin),
-		m.ScrapeStatus, m.ScrapeConfidence, nullableStringPtr(m.ScrapeSyncedAt),
+		m.ScrapeStatus, m.ScrapeConfidence, nullableStringPtr(m.ScrapeSyncedAt), string(scrapeCandidatesJSON),
 		m.CoverSource, m.BgmCoverURL, m.BgmCoverPath, nullableFloat64Ptr(m.BgmScore), nullableIntPtr(m.BgmRank),
 		m.Status, boolInt(m.StatusLock), m.Title, boolInt(m.TitleLock), m.TitleSort, boolInt(m.TitleSortLock),
 		m.Summary, boolInt(m.SummaryLock), m.ReadingDirection, boolInt(m.ReadingDirLock),
@@ -1417,7 +1451,7 @@ type AuthorQuery struct {
 }
 
 type scrapeSummaryResult struct {
-	matched, unmatched, total int64
+	matched, unmatched, ambiguous, total int64
 }
 
 func (s *Store) queryPublishers(ctx context.Context, libraryIDs []string) ([]string, error) {
@@ -1692,14 +1726,15 @@ WHERE sm.is_nsfw=1 AND s.library_id IN `+libPH, libArgs...).Scan(&nsfwSeries); e
 	statusQuery := `
 SELECT
  coalesce(sum(CASE WHEN sm.scrape_status='matched' THEN 1 ELSE 0 END), 0),
- coalesce(sum(CASE WHEN sm.scrape_status='unmatched' THEN 1 ELSE 0 END), 0)
+ coalesce(sum(CASE WHEN sm.scrape_status='unmatched' THEN 1 ELSE 0 END), 0),
+ coalesce(sum(CASE WHEN sm.scrape_status='ambiguous' THEN 1 ELSE 0 END), 0)
 FROM series s
 CROSS JOIN series_metadata sm ON sm.series_id=s.id
-WHERE s.library_id IN ` + libPH + ` AND sm.scrape_status IN ('matched','unmatched')`
+WHERE s.library_id IN ` + libPH + ` AND sm.scrape_status IN ('matched','unmatched','ambiguous')`
 	if !showNSFW {
 		statusQuery += ` AND sm.is_nsfw=0`
 	}
-	if err := s.db.QueryRowContext(ctx, statusQuery, libArgs...).Scan(&out.matched, &out.unmatched); err != nil {
+	if err := s.db.QueryRowContext(ctx, statusQuery, libArgs...).Scan(&out.matched, &out.unmatched, &out.ambiguous); err != nil {
 		return scrapeSummaryResult{}, err
 	}
 	return out, nil
@@ -1877,6 +1912,40 @@ func cleanWebLinks(items []WebLink) []WebLink {
 		}
 		seen[url] = true
 		out = append(out, WebLink{Label: label, URL: url})
+	}
+	return out
+}
+
+func cleanScrapeCandidates(items []ScrapeCandidateSummary) []ScrapeCandidateSummary {
+	out := make([]ScrapeCandidateSummary, 0, min(3, len(items)))
+	seen := make(map[int64]bool, len(items))
+	for _, item := range items {
+		if item.SubjectID <= 0 || seen[item.SubjectID] {
+			continue
+		}
+		seen[item.SubjectID] = true
+		item.Name = strings.TrimSpace(item.Name)
+		item.NameCN = strings.TrimSpace(item.NameCN)
+		item.Authors = cleanStringSlice(item.Authors)
+		item.PlatformLabel = strings.TrimSpace(item.PlatformLabel)
+		item.CoverURL = strings.TrimSpace(item.CoverURL)
+		item.Reason = strings.TrimSpace(item.Reason)
+		if item.TotalVolumes != nil {
+			v := *item.TotalVolumes
+			if v > 0 {
+				item.TotalVolumes = &v
+			} else {
+				item.TotalVolumes = nil
+			}
+		}
+		if item.Score != nil {
+			s := *item.Score
+			item.Score = &s
+		}
+		out = append(out, item)
+		if len(out) >= 3 {
+			break
+		}
 	}
 	return out
 }

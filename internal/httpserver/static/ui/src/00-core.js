@@ -1741,7 +1741,7 @@
   const FILTER_CHIP_DEFS = [
     { key: 'q', label: '关键词' },
     { key: 'read_status', label: '阅读', values: { UNREAD: '未读', IN_PROGRESS: '阅读中', READ: '已读完' } },
-    { key: 'scrape_status', label: '匹配', values: { matched: '已匹配', manual: '手动指定', unmatched: '未匹配', none: '尚未刮削', pending: '尚未刮削' } },
+    { key: 'scrape_status', label: '匹配', values: { matched: '已匹配', manual: '手动指定', ambiguous: '同名待确认', unmatched: '未匹配', none: '尚未刮削', pending: '尚未刮削' } },
     { key: 'oneshot', label: '形态', values: { true: '单本 One-Shot', false: '多卷系列' } },
     { key: 'status', label: '连载', values: { ONGOING: '连载中', ENDED: '已完结', HIATUS: '休刊', ABANDONED: '中止' } },
     { key: 'genre', label: '类型' },

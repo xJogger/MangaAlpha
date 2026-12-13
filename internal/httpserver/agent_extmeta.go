@@ -531,6 +531,21 @@ func sanitizeAgentSeriesMetadata(meta database.SeriesMetadata) database.SeriesMe
 	if meta.BgmCoverURL != "" {
 		meta.BgmCoverURL = sanitizeAgentSafeURL(meta.BgmCoverURL)
 	}
+	if len(meta.ScrapeCandidates) > 0 {
+		cands := make([]database.ScrapeCandidateSummary, 0, len(meta.ScrapeCandidates))
+		for _, c := range meta.ScrapeCandidates {
+			if c.CoverURL != "" {
+				c.CoverURL = sanitizeAgentSafeURL(c.CoverURL)
+			}
+			if c.Authors == nil {
+				c.Authors = []string{}
+			}
+			cands = append(cands, c)
+		}
+		meta.ScrapeCandidates = cands
+	} else {
+		meta.ScrapeCandidates = []database.ScrapeCandidateSummary{}
+	}
 	return meta
 }
 
@@ -589,6 +604,7 @@ func (s *Server) agentGetSeriesMetadataBindings(w http.ResponseWriter, r *http.R
 		s.writeDBError(w, r, err)
 		return
 	}
+	meta = sanitizeAgentSeriesMetadata(meta)
 	bindings := s.agentSeriesSourceBindings(ctx, series.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"seriesId":         series.ID,
@@ -600,6 +616,7 @@ func (s *Server) agentGetSeriesMetadataBindings(w http.ResponseWriter, r *http.R
 		"matchOrigin":      meta.MatchOrigin,
 		"scrapeStatus":     meta.ScrapeStatus,
 		"scrapeConfidence": meta.ScrapeConfidence,
+		"scrapeCandidates": meta.ScrapeCandidates,
 		"bindings":         bindings,
 	})
 }

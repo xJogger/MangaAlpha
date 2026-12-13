@@ -231,6 +231,15 @@
 - **破坏后果**：`-race` 单测与多实例启停反复重复 JIT 编译 PDFium WASM 模块导致耗时暴涨至 10+ 分钟；误关全局编译缓存会导致关闭单个 `archive.Service` 后同进程后续全部 PDF 渲染失败；绕过 `database.Open()` 测试迁移会让 Schema/触发器回归漏测。
 - **守卫单测**：`TestPDFSharedCompilationCacheAcrossIndependentRenderers`（`internal/archive/pdf_test.go`）、`TestOpenTestStoreMatchesFreshOpenAndIsolatesState`（`internal/database/testopen_test.go`）、`TestInvariantSourceChokePoints`（`internal/httpserver/invariants_gate_test.go`，静态校验 `pdf_render.go` 挂载 `WithCompilationCache(sharedPDFCompilationCache())`、`pdfRenderer.close()` 严禁关闭 `pdfCompilationCache`，且生产代码严禁调用 `OpenTestStore`）。
 
+### 5.9 零拆包子卷探针、`2A` 同名刹车、`scrape_candidates_json` 清理与多源防抢绑契约
+- **隐藏假设**：
+  - **索引零拆包探针**：`probeSeriesVolumes`（`internal/bangumi/volume_probe.go`）只通过索引 `books INDEXED BY idx_books_series_number` 读取最多 250 条文件名（零全表扫描、零临时 B-Tree），**严禁打开任何本地/SMB/WebDAV/115 归档文件**；按话存放目录（`IsChapterMode == true`）严禁将话数比对 `total_volumes`；仅在撞上精确同名、存在 `RecallTierAuthor` 候选、初筛落入灰区 `[0.45, 0.86]` 或系列缺作者时触发。
+  - **`scrape_candidates_json` 触发器排除与自动清零**：`series_metadata.scrape_candidates_json`（最多 3 条候选摘要）**严禁加入 `shelfSeriesMetadataColumns`**（§1.2，由 `scrape_status` 驱动书架缓存刷新），在 `ApplyScrapedMetadata`、`ApplyMetadataChain`、`ClearSeriesBangumiBinding`、`ClearSeriesExternalBinding` 及非 `ambiguous` 状态写入时必须自动清零为 `'[]'`；联合库刷新同步继承 `scrape_candidates_json` 且优先级排在 `matched` 之后。
+  - **多源防抢绑护栏与 `3B` 零请求弹窗**：当高优先级 Bangumi 在 `matchOffline` 中因精确同名踩下 `ambiguous` 刹车时，下游低优先级扩展源（如 `gallery_v1` / `komga_sqlite_v1`）若仅靠低阶模糊或无作者佐证的普通重名命中（`tier < matchTierCoreIssueExact` 且非 `tier == matchTierCoreExact && authorMatched`，且非 `origin == "mapping"`），必须丢弃该低阶命中严禁抢绑，并落盘 `scrape_status='ambiguous'` 与 Top-3 候选（批量多源与外部入库微刮削共用）；作品详情页正面保持 `3B` 零横幅，打开「Bangumi 绑定」弹窗时若 `rawMeta.scrapeCandidates` 非空则零搜索请求直接置顶渲染已存候选并支持一键绑定。
+- **易冲突改动**：去掉 `volumeProbeBooksQuery` 的覆盖索引或在探针内读取归档字节；把 `scrape_candidates_json` 加入 `shelfSeriesMetadataColumns`；在绑定/解绑路径漏清 `scrape_candidates_json`；移除 `matchOffline` 中 `bangumiAmbiguous != nil` 时的低阶下游拦截；或在 `openBangumiMatchModal` 挂载时无条件发起 `/bangumi/candidates` 请求覆盖已存同名候选。
+- **破坏后果**：离线刮削触碰远程/NAS 归档引发限速与慢扫；候选 JSON 变更反复触发 `shelf_revision.catalog` 抖动；下游同人/模糊库借 Bangumi 同名刹车漏洞误绑作品；或用户打开待确认弹窗被迫等待实时搜索丢失离线发现的同名候选。
+- **守卫单测**：`TestVolumeProbeCoveringIndexQueryPlan`、`TestVolumeProbeZeroArchiveUnpackGate`（`internal/bangumi/volume_probe_test.go`）、`TestEvaluateOfflineMatchEndedVolumeOverflowEliminatesHomonym`、`TestEvaluateOfflineMatchNationalHitGapRelease`、`TestEvaluateOfflineMatchEvenlyMatchedHomonymsBrakeAndRetryPromotes`（`internal/bangumi/match_decision_test.go`）、`TestBangumiAmbiguousAntiHijackGuardAndHighTierTakeover`（`internal/extmeta/manager_chain_match_test.go`）、`TestScrapeCandidatesIdempotentMigrationAndShelfTriggerExclusion`、`TestScrapeAmbiguousPersistenceFilterAutoClearAndUnionInheritance`（`internal/database/scrape_ambiguous_test.go`）、`TestV45AmbiguousSeriesDTOFilterAndBindClearsCandidates`（`internal/httpserver/v45_ambiguous_test.go`）、`scripts/v45-ambiguous-ui.test.cjs`。
+
 ---
 
 ## 6. 前端模块化、阅读器与 Android 桥接契约

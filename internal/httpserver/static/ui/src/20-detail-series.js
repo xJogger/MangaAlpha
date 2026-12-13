@@ -810,7 +810,7 @@
               ? `<span class="badge badge-accent" title="单卷扩展数据源 ${esc(oneShotBookExtSrcName)} · 条目 #${esc(oneShotBookExtEntryID)}">单卷扩展源：${esc(oneShotBookExtSrcName)} #${esc(oneShotBookExtEntryID)}</span>`
               : ''}
             ${!hasAnyMatchBadge
-              ? `<span class="badge">${rawMeta.scrapeStatus === 'unmatched' ? '元数据未命中' : '尚未匹配元数据'}</span>`
+              ? `<span class="badge">${rawMeta.scrapeStatus === 'ambiguous' ? '同名待确认' : (rawMeta.scrapeStatus === 'unmatched' ? '元数据未命中' : '尚未匹配元数据')}</span>`
               : ''}
             ${bgmID > 0 ? renderSeriesTrackerBadge(detail.tracker) : ''}
           </div>

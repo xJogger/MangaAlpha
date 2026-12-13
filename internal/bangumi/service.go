@@ -616,10 +616,10 @@ func (s *Service) SearchCandidates(
 	var parsed ParsedQuery
 	if useSeriesName {
 		queryText = cleanSeriesName
-		parsed = ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
+		parsed = ParseSeriesHybrid(cleanSeriesName, series.RelativePath)
 	} else {
 		queryText = firstNonEmptyString(StripArchiveExt(rawQuery), rawQuery)
-		parsed = ParseSeriesName(queryText)
+		parsed = ParseSeriesHybrid(queryText, "")
 	}
 
 	if id, ok := ParseSubjectIDInput(rawQuery); ok {
@@ -735,18 +735,117 @@ func (s *Service) BindSubjectWithOrigin(ctx context.Context, series database.Ser
 	return meta, err
 }
 
-// OfflineMatch uses the same archive and confidence threshold as the Bangumi
+// OfflineMatch uses the same archive and decision gate as the Bangumi
 // scraper, and leaves the final write to the caller.
 func (s *Service) OfflineMatch(ctx context.Context, series database.Series) (database.ScrapedMetadata, bool, error) {
-	if !s.archive.Ready() {
-		return database.ScrapedMetadata{}, false, nil
-	}
-	parsed := ParseSeriesWithPath(series.Name, series.RelativePath)
-	candidates, err := s.archive.Search(ctx, parsed, series.EffectiveOneShot(), 10)
-	if err != nil || len(candidates) == 0 || candidates[0].Confidence < AutoMatchMinConfidence {
+	outcome, err := s.OfflineMatchDetailed(ctx, series)
+	if err != nil || outcome.Decision != MatchDecisionMatched {
 		return database.ScrapedMetadata{}, false, err
 	}
-	return ToScrapedMetadataWithQuery(series.Name, parsed, candidates[0]), true, nil
+	return outcome.Metadata, true, nil
+}
+
+// OfflineMatchDetailed executes four-tier offline recall, conditional zero-unpack
+// SQLite volume probing, Head B listwise reranking, and the 2A homonym decision gate.
+func (s *Service) OfflineMatchDetailed(ctx context.Context, series database.Series) (OfflineMatchOutcome, error) {
+	if s == nil || s.archive == nil || !s.archive.Ready() {
+		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}, nil
+	}
+	parsed := ParseSeriesHybrid(series.Name, series.RelativePath)
+	oneShot := series.EffectiveOneShot()
+
+	filterNSFW := func(in []SearchHit) []SearchHit {
+		if scope, ok := database.UserScopeFromContext(ctx); ok && !scope.EffectiveShowNSFW() {
+			return slices.DeleteFunc(in, func(h SearchHit) bool { return h.Candidate.NSFW })
+		}
+		return in
+	}
+
+	hits, err := s.archive.SearchDetailed(ctx, parsed, oneShot, 15)
+	if err != nil {
+		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}, err
+	}
+	hits = filterNSFW(hits)
+
+	exactCompetitors := 0
+	hasTierAuthor := false
+	topConf := 0.0
+	for i, h := range hits {
+		if i == 0 {
+			topConf = h.Candidate.Confidence
+		}
+		if h.RecallTier == RecallTierAuthor {
+			hasTierAuthor = true
+		}
+		if (h.Candidate.Breakdown != nil && h.Candidate.Breakdown.ExactTitle) ||
+			(h.RecallTier == RecallTierExact && h.Candidate.Confidence >= 0.65) {
+			exactCompetitors++
+		}
+	}
+
+	hadAuthor := hasDistinctParsedAuthor(parsed)
+	shouldProbe := exactCompetitors >= 2 ||
+		hasTierAuthor ||
+		(topConf >= 0.45 && topConf <= 0.86) ||
+		!hadAuthor
+
+	effectiveParsed := parsed
+	var probe SeriesVolumeProbe
+	if shouldProbe {
+		probe = probeSeriesVolumes(ctx, s.store, series)
+		if len(probe.ExtraAuthors) > 0 {
+			effectiveParsed.Authors = slices.Clone(effectiveParsed.Authors)
+			for _, a := range probe.ExtraAuthors {
+				effectiveParsed.Authors = appendUniqueText(effectiveParsed.Authors, a)
+			}
+		}
+		if len(probe.ExtraEditionHints) > 0 {
+			effectiveParsed.EditionHints = slices.Clone(effectiveParsed.EditionHints)
+			for _, ed := range probe.ExtraEditionHints {
+				effectiveParsed.EditionHints = appendUniqueText(effectiveParsed.EditionHints, ed)
+			}
+		}
+		hasNovelHit := func(list []SearchHit) bool {
+			for _, h := range list {
+				if h.Candidate.Platform == PlatformNovel {
+					return true
+				}
+			}
+			return false
+		}
+		if probe.EpubRatio > 0.5 && hasNovelHit(hits) {
+			effectiveParsed.IsNovelHint = true
+		}
+		// If we previously lacked an author so Tier 2D could not run, and we still have
+		// no high-confidence match, perform one author-anchored retry with rescued authors.
+		if !hadAuthor && hasDistinctParsedAuthor(effectiveParsed) && (len(hits) == 0 || topConf < AutoMatchMinConfidence) {
+			if retryHits, rErr := s.archive.SearchDetailed(ctx, effectiveParsed, oneShot, 15); rErr == nil && len(retryHits) > 0 {
+				hits = filterNSFW(retryHits)
+				if probe.EpubRatio > 0.5 && hasNovelHit(hits) {
+					effectiveParsed.IsNovelHint = true
+				}
+			}
+		}
+	}
+
+	if len(hits) == 0 {
+		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}, nil
+	}
+
+	var linkedTankobons map[int64]int
+	if !probe.IsChapterMode && probe.NetVolumeCount > 0 {
+		var missingVolIDs []int64
+		for _, h := range hits {
+			if h.Candidate.TotalVolumes == nil || *h.Candidate.TotalVolumes <= 0 {
+				missingVolIDs = append(missingVolIDs, h.Candidate.ID)
+			}
+		}
+		if len(missingVolIDs) > 0 {
+			linkedTankobons, _ = s.archive.CountLinkedTankobonsBatch(ctx, missingVolIDs)
+		}
+	}
+
+	return EvaluateOfflineMatch(series.Name, effectiveParsed, hits, oneShot, probe, linkedTankobons, DefaultMicroEngine()), nil
 }
 
 func (s *Service) OfflineSubject(ctx context.Context, series database.Series, subjectID int64) (database.ScrapedMetadata, bool, error) {
@@ -825,18 +924,40 @@ func (s *Service) AutoScrapeOneDetailed(
 	if err != nil {
 		return false, database.SeriesMetadata{}, nil, err
 	}
-	parsed := ParseSeriesWithPath(series.Name, series.RelativePath)
+	if s.archive.Ready() {
+		outcome, oErr := s.OfflineMatchDetailed(ctx, series)
+		if oErr != nil {
+			return false, database.SeriesMetadata{}, nil, oErr
+		}
+		switch outcome.Decision {
+		case MatchDecisionMatched:
+			scraped := outcome.Metadata
+			scraped.MatchOrigin = "auto"
+			meta, err = s.store.ApplyScrapedMetadata(ctx, series, scraped)
+			if err != nil {
+				return false, database.SeriesMetadata{}, nil, err
+			}
+			return true, meta, outcome.TopCandidates, nil
+		case MatchDecisionAmbiguous:
+			inferredNSFW := InferPathNSFW(series.Name, series.RelativePath)
+			if mErr := s.store.MarkSeriesAmbiguous(ctx, series, outcome.BestConfidence, inferredNSFW, outcome.AmbiguousList); mErr != nil {
+				return false, database.SeriesMetadata{}, nil, mErr
+			}
+			cur, _ := s.store.SeriesMetadataByID(ctx, series)
+			return false, cur, outcome.TopCandidates, nil
+		default:
+			inferredNSFW := InferPathNSFW(series.Name, series.RelativePath)
+			if mErr := s.store.MarkSeriesScrapeStatusWithNSFW(ctx, series, database.ScrapeStatusUnmatched, outcome.BestConfidence, inferredNSFW); mErr != nil {
+				return false, database.SeriesMetadata{}, nil, mErr
+			}
+			cur, _ := s.store.SeriesMetadataByID(ctx, series)
+			return false, cur, outcome.TopCandidates, nil
+		}
+	}
+	parsed := ParseSeriesHybrid(series.Name, series.RelativePath)
 	terms := parsed.lookupTitles()
 	oneShot := series.EffectiveOneShot()
-	if s.archive.Ready() {
-		candidates, err = s.archive.Search(ctx, parsed, oneShot, 10)
-		if err != nil {
-			return false, database.SeriesMetadata{}, nil, err
-		}
-		if !showLiveNSFW(ctx) {
-			candidates = slices.DeleteFunc(candidates, func(candidate SubjectCandidate) bool { return candidate.NSFW })
-		}
-	} else if len(terms) > 0 {
+	if len(terms) > 0 {
 		maxTries := min(2, len(terms))
 		for i := 0; i < maxTries; i++ {
 			res, sErr := s.live.Search(ctx, terms[i], parsed, oneShot, 10)
@@ -868,7 +989,7 @@ func (s *Service) AutoScrapeOneDetailed(
 	}
 	best := candidates[0]
 	// When matching via online search (which lacks full infobox persons), enrich via SubjectByID if needed.
-	if !s.archive.Ready() && len(best.Authors) == 0 {
+	if len(best.Authors) == 0 {
 		if full, fErr := s.live.SubjectByID(ctx, best.ID); fErr == nil {
 			full.Confidence = best.Confidence
 			best = full
@@ -1200,7 +1321,9 @@ func shouldSkipByMode(mode string, scrapeStatus string) bool {
 	case ScrapeModeRetryUnmatched:
 		return scrapeStatus == database.ScrapeStatusMatched
 	default:
-		return scrapeStatus == database.ScrapeStatusMatched || scrapeStatus == database.ScrapeStatusUnmatched
+		return scrapeStatus == database.ScrapeStatusMatched ||
+			scrapeStatus == database.ScrapeStatusUnmatched ||
+			scrapeStatus == database.ScrapeStatusAmbiguous
 	}
 }
 

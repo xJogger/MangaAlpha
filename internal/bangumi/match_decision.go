@@ -1,0 +1,1059 @@
+package bangumi
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+const (
+	MatchDecisionMatched   = "matched"
+	MatchDecisionAmbiguous = "ambiguous"
+	MatchDecisionUnmatched = "unmatched"
+
+	headBAutoMatchProb     = 0.78
+	homonymGapMaxTop1Rank  = 2500
+	homonymGapMinTop2Rank  = 15000
+	homonymMarginThreshold = 0.12
+)
+
+// OfflineMatchOutcome carries the structured result of offline Bangumi matching,
+// including ambiguous Top-3 candidate summaries for 3B modal disambiguation.
+type OfflineMatchOutcome struct {
+	Decision       string                   // matched | ambiguous | unmatched
+	Metadata       database.ScrapedMetadata // Decision == matched 时有效
+	BestConfidence float64
+	TopCandidates  []SubjectCandidate                // 最多 3 条（供诊断与 UI）
+	AmbiguousList  []database.ScrapeCandidateSummary // Decision == ambiguous 时保存的 Top-3 摘要
+}
+
+var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|全彩版?|特装版|限定版|复刻版|画集|公式书|公式ガイド|外传|选集)`)
+
+type headBCandidateMetrics struct {
+	hit              SearchHit
+	feats            [32]float32
+	ruleScore        float64
+	breakdown        ScoreBreakdown
+	unclampedRule    float64
+	probB            float64
+	finalConf        float64
+	sortKey          float64
+	isExact          bool
+	isExactPrimary   bool
+	effTotalVols     int
+	volFullMatch     bool
+	volNearFullMatch bool
+	volOverflowElim  bool
+	authorMatched    bool
+	authorMismatch   bool
+	platCompat       float64
+	edCompat         float64
+}
+
+// BuildHeadBFeatures builds the 32-dimensional numerical feature vectors (F0..F31)
+// matching tools/colab_train_scrape_micro.py:build_head_b_dataset dimension-for-dimension.
+func BuildHeadBFeatures(
+	query ParsedQuery,
+	hits []SearchHit,
+	targetIsOneShot bool,
+	probe SeriesVolumeProbe,
+	linkedTankobons map[int64]int,
+) [][32]float32 {
+	if len(hits) == 0 {
+		return nil
+	}
+	metrics := computeHeadBCandidateMetrics(query, hits, targetIsOneShot, probe, linkedTankobons, nil)
+	out := make([][32]float32, len(metrics))
+	for i := range metrics {
+		out[i] = metrics[i].feats
+	}
+	return out
+}
+
+func computeHeadBCandidateMetrics(
+	query ParsedQuery,
+	hits []SearchHit,
+	targetIsOneShot bool,
+	probe SeriesVolumeProbe,
+	linkedTankobons map[int64]int,
+	engine *MicroEngine,
+) []headBCandidateMetrics {
+	n := len(hits)
+	if n == 0 {
+		return nil
+	}
+
+	var qKeys []string
+	var qRawTitles []string
+	for _, c := range query.Candidates {
+		if k := NormalizeMatchKey(c); k != "" {
+			if !slices.Contains(qKeys, k) {
+				qKeys = append(qKeys, k)
+				qRawTitles = append(qRawTitles, c)
+			}
+		}
+	}
+	if len(qKeys) == 0 && strings.TrimSpace(query.Raw) != "" {
+		rawClean := StripArchiveExt(query.Raw)
+		if k := NormalizeMatchKey(rawClean); k != "" {
+			qKeys = append(qKeys, k)
+			qRawTitles = append(qRawTitles, rawClean)
+		}
+	}
+
+	qNovelRatio := 0.0
+	if query.IsNovelHint {
+		qNovelRatio = 1.0
+	} else if probe.EpubRatio > 0 {
+		qNovelRatio = min(1.0, max(0.0, probe.EpubRatio))
+	}
+
+	qLocalVols := 0
+	qLocalCh := 0
+	if probe.IsChapterMode {
+		qLocalCh = probe.MaxChapter
+	} else {
+		qLocalVols = probe.NetVolumeCount
+	}
+
+	qPub := strings.ToLower(ToSimplified(strings.TrimSpace(query.Publisher)))
+	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+
+	metrics := make([]headBCandidateMetrics, n)
+	rawBases := make([]float64, n)
+	rqs := make([]float64, n)
+	exactCnt := 0
+
+	for i, hit := range hits {
+		cand := hit.Candidate
+		m := &metrics[i]
+		m.hit = hit
+
+		kCN := NormalizeMatchKey(cand.NameCN)
+		kJP := NormalizeMatchKey(cand.Name)
+		var primKeys []string
+		for _, raw := range []string{cand.NameCN, cand.Name} {
+			if k := NormalizeMatchKey(raw); k != "" {
+				primKeys = appendUniqueText(primKeys, k)
+			}
+			if ck := crossTitleKey(ToSimplified(raw)); ck != "" {
+				primKeys = appendUniqueText(primKeys, ck)
+			}
+		}
+		var kAlts []string
+		for _, alt := range cand.AlternateTitles {
+			parts := SplitSafeAliases(alt.Title)
+			if len(parts) == 0 && strings.TrimSpace(alt.Title) != "" {
+				parts = []string{alt.Title}
+			}
+			for _, p := range parts {
+				if k := NormalizeMatchKey(p); k != "" {
+					kAlts = appendUniqueText(kAlts, k)
+				}
+			}
+		}
+		var cStripped []string
+		for _, raw := range []string{cand.NameCN, cand.Name} {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			simp := ToSimplified(raw)
+			if k := NormalizeMatchKey(reHeadBEditionSimp.ReplaceAllString(simp, " ")); k != "" {
+				cStripped = appendUniqueText(cStripped, k)
+			}
+			if k := NormalizeMatchKey(editionRe.ReplaceAllString(simp, " ")); k != "" {
+				cStripped = appendUniqueText(cStripped, k)
+			}
+			if k := NormalizeMatchKey(stripTrailingParens(simp)); k != "" {
+				cStripped = appendUniqueText(cStripped, k)
+			}
+		}
+		allCKeys := make([]string, 0, len(primKeys)+len(kAlts))
+		allCKeys = append(allCKeys, primKeys...)
+		allCKeys = append(allCKeys, kAlts...)
+
+		var (
+			exactPrim  float64
+			exactAlias float64
+			exactStrip float64
+			bestTitle  float64
+			bestPrefix float64
+			bestEdit   float64
+			bestF1     float64
+			matchedIdx int
+			matchedQK  string
+		)
+		if len(qKeys) > 0 {
+			matchedQK = qKeys[0]
+		}
+
+		for qi, qk := range qKeys {
+			if qk == "" {
+				continue
+			}
+			qCross := ""
+			if qi < len(qRawTitles) {
+				qCross = crossTitleKey(qRawTitles[qi])
+			}
+			pen := float64(max(0, qi-1)) * 0.02
+			for _, ck := range primKeys {
+				if qk == ck || (qCross != "" && qCross == ck) {
+					exactPrim = 1.0
+					sc := 0.88 - pen
+					if sc > bestTitle {
+						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+					}
+					bestPrefix, bestEdit, bestF1 = 1.0, 1.0, 1.0
+				}
+			}
+			for _, ck := range kAlts {
+				if qk == ck || (qCross != "" && qCross == ck) {
+					exactAlias = 1.0
+					sc := 0.83 - pen
+					if sc > bestTitle {
+						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+					}
+					bestPrefix = max(bestPrefix, 1.0)
+					bestEdit = max(bestEdit, 1.0)
+					bestF1 = max(bestF1, 1.0)
+				}
+			}
+			for _, ck := range cStripped {
+				if qk == ck {
+					exactStrip = 1.0
+					sc := 0.82 - pen
+					if sc > bestTitle {
+						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+					}
+				}
+			}
+			if exactPrim < 1.0 && exactAlias < 1.0 {
+				limitC := min(len(allCKeys), 5)
+				qRunes := []rune(qk)
+				for _, ck := range allCKeys[:limitC] {
+					if ck == "" {
+						continue
+					}
+					cRunes := []rune(ck)
+					ml := min(len(qRunes), len(cRunes))
+					xl := max(len(qRunes), len(cRunes))
+					rat := 0.0
+					if xl > 0 {
+						rat = float64(ml) / float64(xl)
+					}
+					if ml >= 2 && (strings.HasPrefix(ck, qk) || strings.HasPrefix(qk, ck)) {
+						if rat > bestPrefix {
+							bestPrefix = rat
+						}
+						sc := 0.0
+						if rat >= 0.65 {
+							sc = 0.68 + 0.14*rat - pen
+						} else if ml >= 4 && rat >= 0.45 {
+							sc = 0.56 + 0.12*rat - pen
+						}
+						if sc > bestTitle {
+							bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						}
+					} else if ml >= 4 && (strings.Contains(ck, qk) || strings.Contains(qk, ck)) && rat >= 0.55 {
+						sc := 0.54 + 0.12*rat - pen
+						if sc > bestTitle {
+							bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						}
+					}
+					if bestF1 < 0.99 {
+						if cf := charMultisetF1(qk, ck); cf > bestF1 {
+							bestF1 = cf
+						}
+					}
+					if bestEdit < 0.99 && bestF1 >= 0.25 {
+						if es := levenshteinSim(qk, ck); es > bestEdit {
+							bestEdit = es
+						}
+					}
+				}
+			}
+		}
+
+		// Authors (F9..F13)
+		var cAuthorRaw []string
+		var cAuthorKeys []string
+		for _, a := range cand.Authors {
+			an := strings.TrimSpace(a.Name)
+			if an == "" {
+				continue
+			}
+			if k := NormalizeMatchKey(an); len([]rune(k)) >= 2 {
+				cAuthorRaw = append(cAuthorRaw, an)
+				cAuthorKeys = appendUniqueText(cAuthorKeys, k)
+			}
+			for _, part := range splitAuthorsToken(an) {
+				if k := NormalizeMatchKey(part); len([]rune(k)) >= 2 {
+					cAuthorRaw = append(cAuthorRaw, part)
+					cAuthorKeys = appendUniqueText(cAuthorKeys, k)
+				}
+			}
+		}
+
+		// Filter query authors: exclude ambiguous bracket tokens identical to matchedQK
+		// unless they genuinely match one of the candidate's authors.
+		type qAuthItem struct {
+			raw string
+			key string
+		}
+		var effQAuthors []qAuthItem
+		seenQAK := make(map[string]bool, len(query.Authors))
+		for _, qa := range query.Authors {
+			qak := NormalizeMatchKey(qa)
+			if len([]rune(qak)) < 2 || seenQAK[qak] {
+				continue
+			}
+			if qak == matchedQK {
+				matchesCandAuthor := false
+				for _, ca := range cAuthorRaw {
+					if authorsMatch(qa, ca) {
+						matchesCandAuthor = true
+						break
+					}
+				}
+				if !matchesCandAuthor {
+					continue
+				}
+			}
+			seenQAK[qak] = true
+			effQAuthors = append(effQAuthors, qAuthItem{raw: qa, key: qak})
+		}
+
+		hasQA := 0.0
+		if len(effQAuthors) > 0 {
+			hasQA = 1.0
+		}
+		hasCA := 0.0
+		if len(cAuthorKeys) > 0 {
+			hasCA = 1.0
+		}
+		authExact := 0.0
+		authFuzzy := 0.0
+		matchedQA := 0
+		if len(effQAuthors) > 0 && len(cAuthorKeys) > 0 {
+			for _, qa := range effQAuthors {
+				hitThis := false
+				for _, cak := range cAuthorKeys {
+					if qa.key == cak {
+						authExact = 1.0
+						authFuzzy = 1.0
+						hitThis = true
+						break
+					}
+				}
+				if !hitThis {
+					for _, caRaw := range cAuthorRaw {
+						if authorsMatch(qa.raw, caRaw) {
+							authFuzzy = 1.0
+							hitThis = true
+							break
+						}
+					}
+				}
+				if hitThis {
+					matchedQA++
+				}
+			}
+		}
+		coauthRatio := 0.0
+		if len(effQAuthors) > 0 {
+			coauthRatio = float64(matchedQA) / float64(len(effQAuthors))
+		}
+
+		// Platform & media (F14..F18)
+		plat := cand.Platform
+		isComic := 0.0
+		if plat == PlatformComic {
+			isComic = 1.0
+		} else if plat == 0 {
+			isComic = 0.5
+		}
+		isNovel := 0.0
+		if plat == PlatformNovel {
+			isNovel = 1.0
+		}
+		isOther := 0.0
+		if plat >= 1003 && plat <= 1006 {
+			isOther = 1.0
+		}
+		platCompat := 0.0
+		if qNovelRatio > 0.5 {
+			if plat == PlatformNovel {
+				platCompat = 1.0
+			} else if plat == PlatformComic {
+				platCompat = -1.0
+			}
+		} else {
+			if plat == PlatformComic {
+				platCompat = 1.0
+			} else if plat == PlatformNovel {
+				platCompat = -1.0
+			} else if isOther > 0 {
+				platCompat = -0.5
+			}
+		}
+
+		// Series vs one-shot compatibility (F19)
+		serCompat := 0.0
+		if (!targetIsOneShot && cand.IsSeries) || (targetIsOneShot && !cand.IsSeries) {
+			serCompat = 1.0
+		} else if !targetIsOneShot && !cand.IsSeries && qLocalVols >= 2 {
+			serCompat = -0.5
+		}
+
+		// Edition compatibility (F20)
+		candTitleComb := ToSimplified(cand.NameCN + " " + cand.Name)
+		candFamilies := extractHighSpecEditionFamilies(candTitleComb)
+		candHasEd := len(candFamilies) > 0 || reHeadBEditionSimp.MatchString(candTitleComb)
+		edCompat := 0.0
+		switch {
+		case len(queryFamilies) > 0:
+			switch {
+			case sharesEditionFamily(queryFamilies, candFamilies):
+				edCompat = 1.0
+			case candHasEd:
+				edCompat = -1.0
+			default:
+				edCompat = -0.3
+			}
+		case len(query.EditionHints) > 0:
+			matchedEd := false
+			for _, ed := range query.EditionHints {
+				if ed != "" && strings.Contains(candTitleComb, ToSimplified(ed)) {
+					matchedEd = true
+					break
+				}
+			}
+			switch {
+			case matchedEd:
+				edCompat = 1.0
+			case candHasEd:
+				edCompat = -1.0
+			default:
+				edCompat = -0.3
+			}
+		default:
+			if candHasEd {
+				edCompat = -0.5
+			}
+		}
+
+		// Publisher match (F21)
+		cPub := strings.ToLower(ToSimplified(strings.TrimSpace(cand.Publisher)))
+		pubMatch := 0.0
+		if qPub != "" && cPub != "" && (strings.Contains(qPub, cPub) || strings.Contains(cPub, qPub)) {
+			pubMatch = 1.0
+		}
+
+		// Smart net volume & episode compatibility (F22..F25)
+		effVols := effectiveCandidateVolumes(cand, linkedTankobons)
+		hasVolEv := 0.0
+		if qLocalVols > 0 && effVols > 0 {
+			hasVolEv = 1.0
+		}
+		volFull := 0.0
+		volOver := 0.0
+		volFullMatch := false
+		volNearFullMatch := false
+		volOverflowElim := false
+		if hasVolEv > 0 {
+			if qLocalVols >= 2 && qLocalVols == effVols {
+				volFull = 1.0
+				volFullMatch = true
+			} else if qLocalVols >= 3 && absInt(qLocalVols-effVols) <= 1 {
+				volFull = 0.5
+				volNearFullMatch = true
+			}
+			tol := max(2, int(math.Ceil(0.15*float64(effVols))))
+			if qLocalVols > effVols+tol {
+				if strings.EqualFold(cand.Status, "ENDED") {
+					volOver = min(1.0, float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
+					volOverflowElim = true
+				} else {
+					volOver = min(0.4, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
+				}
+			}
+		}
+
+		effEp := 0
+		if cand.TotalEpisodes != nil && *cand.TotalEpisodes > 0 {
+			effEp = *cand.TotalEpisodes
+		}
+		epCompat := 0.0
+		if qLocalCh > 0 && effEp > 0 {
+			epTol := max(5, int(math.Ceil(0.2*float64(effEp))))
+			if qLocalCh <= effEp {
+				epCompat = 1.0
+			} else if strings.EqualFold(cand.Status, "ENDED") && qLocalCh > effEp+epTol {
+				epCompat = -1.0
+				volOverflowElim = true
+			}
+		}
+
+		// Score & Rank (F26..F27)
+		scoreNorm := 0.0
+		if cand.Score != nil && *cand.Score > 0 {
+			scoreNorm = min(1.0, *cand.Score/10.0)
+		}
+		rq := headBRankQuality(cand.Rank)
+
+		authMissPenalty := 0.0
+		if hasQA > 0 && hasCA > 0 && authFuzzy == 0 && bestTitle < 0.86 {
+			authMissPenalty = 0.08
+		}
+		rawBase := bestTitle +
+			0.14*authFuzzy -
+			authMissPenalty +
+			0.08*platCompat +
+			0.05*serCompat +
+			0.05*edCompat +
+			0.06*volFull -
+			0.35*volOver +
+			0.02*rq
+
+		tierNorm := recallTierNorm(hit.RecallTier)
+
+		var f [32]float32
+		f[0] = float32(max(0.0, bestTitle))
+		f[1] = float32(exactPrim)
+		f[2] = float32(exactAlias)
+		f[3] = float32(exactStrip)
+		f[4] = float32(bestPrefix)
+		f[5] = float32(bestEdit)
+		f[6] = float32(bestF1)
+		f[7] = float32(1.0 / (1.0 + float64(matchedIdx)))
+		f[8] = float32(min(1.0, float64(len([]rune(matchedQK)))/12.0))
+		f[9] = float32(hasQA)
+		f[10] = float32(hasCA)
+		f[11] = float32(authExact)
+		f[12] = float32(authFuzzy)
+		f[13] = float32(coauthRatio)
+		f[14] = float32(isComic)
+		f[15] = float32(isNovel)
+		f[16] = float32(isOther)
+		f[17] = float32(qNovelRatio)
+		f[18] = float32(platCompat)
+		f[19] = float32(serCompat)
+		f[20] = float32(edCompat)
+		f[21] = float32(pubMatch)
+		f[22] = float32(hasVolEv)
+		f[23] = float32(volFull)
+		f[24] = float32(volOver)
+		f[25] = float32(epCompat)
+		f[26] = float32(scoreNorm)
+		f[27] = float32(rq)
+		// f[28..30] filled across group below
+		f[31] = float32(tierNorm)
+
+		// Rule score & breakdown
+		ruleScore, breakdown := ScoreCandidateDetailed(query, cand, targetIsOneShot)
+		if ruleScore == 0 && cand.Confidence > 0 {
+			ruleScore = cand.Confidence
+			if cand.Breakdown != nil {
+				breakdown = *cand.Breakdown
+			} else {
+				breakdown.Final = ruleScore
+			}
+		}
+		unclampedRule := breakdown.TitleScore +
+			breakdown.PlatformDelta +
+			breakdown.SeriesBonus +
+			breakdown.EditionDelta +
+			breakdown.AuthorDelta +
+			breakdown.ScanlatorPenalty +
+			breakdown.ShortTitlePenalty +
+			breakdown.PopularityBonus
+		if unclampedRule <= 0 && ruleScore > 0 {
+			unclampedRule = ruleScore
+		}
+		if breakdown.PopularityBonus == 0 && rq > 0 {
+			unclampedRule += 0.005 * rq
+		}
+
+		isExact := exactPrim > 0.5 || exactAlias > 0.5
+		if isExact {
+			exactCnt++
+		}
+		isExactPrimary := exactPrim > 0.5 || (len(qKeys) > 0 && (qKeys[0] == kCN || qKeys[0] == kJP))
+
+		m.feats = f
+		m.ruleScore = ruleScore
+		m.breakdown = breakdown
+		m.unclampedRule = unclampedRule
+		m.isExact = isExact
+		m.isExactPrimary = isExactPrimary
+		m.effTotalVols = effVols
+		m.volFullMatch = volFullMatch
+		m.volNearFullMatch = volNearFullMatch
+		m.volOverflowElim = volOverflowElim
+		m.authorMatched = authFuzzy > 0.5
+		m.authorMismatch = hasQA > 0.5 && hasCA > 0.5 && authFuzzy < 0.5
+		m.platCompat = platCompat
+		m.edCompat = edCompat
+
+		rawBases[i] = rawBase
+		rqs[i] = rq
+	}
+
+	// Fill listwise group context F28..F30 and score with Head B (if loaded).
+	exactCntNorm := min(1.0, math.Log1p(float64(exactCnt))/math.Log1p(10.0))
+	for i := range metrics {
+		otherRaw := 0.0
+		hasOtherRaw := false
+		otherRQ := 0.0
+		hasOtherExactRQ := false
+		for j := range metrics {
+			if j == i {
+				continue
+			}
+			if !hasOtherRaw || rawBases[j] > otherRaw {
+				otherRaw = rawBases[j]
+				hasOtherRaw = true
+			}
+			if metrics[j].isExact && (!hasOtherExactRQ || rqs[j] > otherRQ) {
+				otherRQ = rqs[j]
+				hasOtherExactRQ = true
+			}
+		}
+		if !hasOtherRaw {
+			otherRaw = 0.0
+		}
+		if !hasOtherExactRQ {
+			otherRQ = 0.0
+		}
+
+		m := &metrics[i]
+		m.feats[28] = float32(exactCntNorm)
+		m.feats[29] = float32(clampFloat64(rawBases[i]-otherRaw, -1.0, 1.0))
+		m.feats[30] = float32(clampFloat64(rqs[i]-otherRQ, -1.0, 1.0))
+
+		// Adjust rule score using smart net volume / episode evidence.
+		volAdj := 0.0
+		switch {
+		case m.volOverflowElim:
+			volAdj = -0.55
+		case m.feats[24] > 0:
+			volAdj = -0.12 * float64(m.feats[24])
+		case m.volFullMatch:
+			volAdj = 0.06
+		case m.volNearFullMatch:
+			volAdj = 0.03
+		}
+		if probe.IsChapterMode && m.feats[25] > 0.5 {
+			volAdj += 0.03
+		}
+
+		adjustedRule := m.ruleScore + volAdj
+		if m.volOverflowElim {
+			adjustedRule = min(adjustedRule, 0.40)
+		}
+		adjustedRule = round3(min(0.99, max(0.0, adjustedRule)))
+
+		unclampedAdj := m.unclampedRule + volAdj
+		if m.isExact && m.platCompat >= 0 {
+			unclampedAdj += 0.05
+		}
+
+		if engine != nil {
+			_, probB := engine.ScoreHeadB(m.feats)
+			m.probB = probB
+			if m.volOverflowElim {
+				m.finalConf = round3(min(0.42, min(adjustedRule, probB*0.5)))
+				m.sortKey = m.finalConf - 1.0
+			} else {
+				fused := 0.55*adjustedRule + 0.45*probB
+				hasTitleOrAuthorVolSupport := float64(m.feats[0]) >= 0.50 ||
+					float64(m.feats[6]) >= 0.55 ||
+					(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
+				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && m.platCompat >= 0 {
+					fused = max(fused, probB)
+				}
+				// Guard against blind pure-author binding (zero title/volume support) and non-exact OOD wrong author.
+				if !hasTitleOrAuthorVolSupport && !m.isExact {
+					fused = min(fused, 0.65)
+				}
+				if m.authorMismatch && !m.isExact {
+					fused = min(fused, 0.62)
+				}
+				m.finalConf = round3(min(0.99, max(0.0, fused)))
+				m.sortKey = unclampedAdj + 0.45*probB
+			}
+		} else {
+			m.finalConf = adjustedRule
+			if m.volOverflowElim {
+				m.sortKey = m.finalConf - 1.0
+			} else {
+				m.sortKey = unclampedAdj
+			}
+		}
+
+		m.hit.Candidate.Confidence = m.finalConf
+		bd := m.breakdown
+		bd.Final = m.finalConf
+		m.hit.Candidate.Breakdown = &bd
+	}
+
+	return metrics
+}
+
+// EvaluateOfflineMatch performs list-aware Head B reranking, ended-volume overflow
+// elimination, and the 2A homonym anti-misbind decision gate.
+func EvaluateOfflineMatch(
+	seriesName string,
+	query ParsedQuery,
+	hits []SearchHit,
+	targetIsOneShot bool,
+	probe SeriesVolumeProbe,
+	linkedTankobons map[int64]int,
+	engine *MicroEngine,
+) OfflineMatchOutcome {
+	if len(hits) == 0 {
+		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}
+	}
+
+	metrics := computeHeadBCandidateMetrics(query, hits, targetIsOneShot, probe, linkedTankobons, engine)
+
+	slices.SortFunc(metrics, func(a, b headBCandidateMetrics) int {
+		if a.volOverflowElim != b.volOverflowElim {
+			if !a.volOverflowElim {
+				return -1
+			}
+			return 1
+		}
+		if a.sortKey > b.sortKey+1e-9 {
+			return -1
+		}
+		if a.sortKey+1e-9 < b.sortKey {
+			return 1
+		}
+		if a.isExact != b.isExact {
+			if a.isExact {
+				return -1
+			}
+			return 1
+		}
+		if a.isExactPrimary != b.isExactPrimary {
+			if a.isExactPrimary {
+				return -1
+			}
+			return 1
+		}
+		if a.finalConf > b.finalConf {
+			return -1
+		}
+		if a.finalConf < b.finalConf {
+			return 1
+		}
+		if !targetIsOneShot && a.hit.Candidate.IsSeries != b.hit.Candidate.IsSeries {
+			if a.hit.Candidate.IsSeries {
+				return -1
+			}
+			return 1
+		}
+		if a.hit.Candidate.Rank != b.hit.Candidate.Rank {
+			if a.hit.Candidate.Rank > 0 && (b.hit.Candidate.Rank == 0 || a.hit.Candidate.Rank < b.hit.Candidate.Rank) {
+				return -1
+			}
+			if b.hit.Candidate.Rank > 0 && (a.hit.Candidate.Rank == 0 || b.hit.Candidate.Rank < a.hit.Candidate.Rank) {
+				return 1
+			}
+		}
+		if a.hit.Candidate.ID < b.hit.Candidate.ID {
+			return -1
+		}
+		if a.hit.Candidate.ID > b.hit.Candidate.ID {
+			return 1
+		}
+		return 0
+	})
+
+	topCands := make([]SubjectCandidate, 0, min(3, len(metrics)))
+	for i := 0; i < len(metrics) && i < 3; i++ {
+		topCands = append(topCands, metrics[i].hit.Candidate)
+	}
+	best := metrics[0]
+	outcome := OfflineMatchOutcome{
+		Decision:       MatchDecisionUnmatched,
+		BestConfidence: best.finalConf,
+		TopCandidates:  topCands,
+	}
+
+	if best.volOverflowElim {
+		return outcome
+	}
+
+	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
+	// platform-compatible / no cross-media comic-vs-novel conflict).
+	var qualifiedHomonyms []headBCandidateMetrics
+	for _, m := range metrics {
+		if m.volOverflowElim || !m.isExact || m.platCompat < 0 {
+			continue
+		}
+		qualifiedHomonyms = append(qualifiedHomonyms, m)
+	}
+
+	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+
+	if len(qualifiedHomonyms) >= 2 {
+		top1 := qualifiedHomonyms[0]
+		top2 := qualifiedHomonyms[1]
+
+		uniqueAuthor := top1.authorMatched && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.authorMatched
+		})
+		uniqueVolFull := top1.volFullMatch && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.volFullMatch
+		})
+		uniqueEdition := len(queryFamilies) > 0 && top1.edCompat > 0.5 && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.edCompat > 0
+		})
+		nationalGap := top1.hit.Candidate.Rank > 0 &&
+			top1.hit.Candidate.Rank <= homonymGapMaxTop1Rank &&
+			!anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+				return m.hit.Candidate.Rank > 0 && m.hit.Candidate.Rank <= homonymGapMinTop2Rank
+			}) &&
+			top1.platCompat >= top2.platCompat
+
+		if !uniqueAuthor && !uniqueVolFull && !uniqueEdition && !nationalGap {
+			// Check whether the top-2 exact homonyms are genuinely competitive.
+			// If both are viable and lack decisive author/volume/edition/gap separation,
+			// brake to MatchDecisionAmbiguous instead of blind-binding.
+			if top1.finalConf >= 0.65 && (top1.finalConf-top2.finalConf < homonymMarginThreshold || top2.finalConf >= 0.65) {
+				// If query supplied an explicit author and NEITHER homonym matched it and
+				// neither reached AutoMatchMinConfidence, prefer unmatched over ambiguous.
+				if !(top1.authorMismatch && top2.authorMismatch && top1.finalConf < AutoMatchMinConfidence) {
+					outcome.Decision = MatchDecisionAmbiguous
+					outcome.BestConfidence = top1.finalConf
+					outcome.AmbiguousList = buildAmbiguousSummaries(qualifiedHomonyms, metrics, 3)
+					return outcome
+				}
+			}
+		}
+	}
+
+	// Single surviving exact homonym (e.g. after volume overflow elimination) or
+	// disambiguated winner / ordinary best candidate: check match threshold.
+	if candidatePassesMatchThreshold(best, engine) {
+		outcome.Decision = MatchDecisionMatched
+		outcome.BestConfidence = best.finalConf
+		outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
+		return outcome
+	}
+
+	return outcome
+}
+
+func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
+	if m.volOverflowElim {
+		return false
+	}
+	if m.finalConf >= AutoMatchMinConfidence {
+		return true
+	}
+	if engine != nil && m.probB >= headBAutoMatchProb && !m.authorMismatch && m.platCompat >= 0 {
+		hasSupport := float64(m.feats[0]) >= 0.50 ||
+			float64(m.feats[6]) >= 0.55 ||
+			(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
+		return hasSupport
+	}
+	return false
+}
+
+func buildAmbiguousSummaries(qualified, all []headBCandidateMetrics, limit int) []database.ScrapeCandidateSummary {
+	out := make([]database.ScrapeCandidateSummary, 0, limit)
+	seen := make(map[int64]bool, limit)
+	add := func(m headBCandidateMetrics) {
+		if len(out) >= limit || m.hit.Candidate.ID <= 0 || seen[m.hit.Candidate.ID] {
+			return
+		}
+		seen[m.hit.Candidate.ID] = true
+		c := m.hit.Candidate
+		authors := make([]string, 0, len(c.Authors))
+		for _, a := range c.Authors {
+			if name := strings.TrimSpace(a.Name); name != "" {
+				authors = appendUniqueText(authors, name)
+			}
+		}
+		platLabel := strings.TrimSpace(c.PlatformLabel)
+		if platLabel == "" {
+			platLabel = PlatformName(c.Platform)
+		}
+		var totalVols *int
+		if c.TotalVolumes != nil && *c.TotalVolumes > 0 {
+			v := *c.TotalVolumes
+			totalVols = &v
+		} else if m.effTotalVols > 0 {
+			v := m.effTotalVols
+			totalVols = &v
+		}
+		var scorePtr *float64
+		if c.Score != nil && *c.Score > 0 {
+			sc := *c.Score
+			scorePtr = &sc
+		}
+		coverURL := strings.TrimSpace(c.CoverURL)
+		if coverURL == "" {
+			coverURL = CoverEndpointURL(c.ID)
+		}
+		parts := []string{"同名候选"}
+		if platLabel != "" {
+			parts = append(parts, platLabel)
+		}
+		if m.authorMatched {
+			parts = append(parts, "作者命中")
+		}
+		if totalVols != nil && *totalVols > 0 {
+			parts = append(parts, fmt.Sprintf("%d卷", *totalVols))
+		}
+		if c.Rank > 0 {
+			parts = append(parts, fmt.Sprintf("排名#%d", c.Rank))
+		}
+		out = append(out, database.ScrapeCandidateSummary{
+			SubjectID:     c.ID,
+			Name:          c.Name,
+			NameCN:        c.NameCN,
+			Authors:       authors,
+			PlatformLabel: platLabel,
+			TotalVolumes:  totalVols,
+			Rank:          c.Rank,
+			Score:         scorePtr,
+			Confidence:    m.finalConf,
+			CoverURL:      coverURL,
+			Reason:        strings.Join(parts, " · "),
+		})
+	}
+	for _, m := range qualified {
+		add(m)
+	}
+	for _, m := range all {
+		if !m.volOverflowElim {
+			add(m)
+		}
+	}
+	return out
+}
+
+func anyMetricHas(items []headBCandidateMetrics, pred func(headBCandidateMetrics) bool) bool {
+	for _, m := range items {
+		if pred(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDistinctParsedAuthor(parsed ParsedQuery) bool {
+	if len(parsed.Authors) == 0 {
+		return false
+	}
+	primaryKey := ""
+	if len(parsed.Candidates) > 0 {
+		primaryKey = NormalizeMatchKey(parsed.Candidates[0])
+	}
+	for _, a := range parsed.Authors {
+		k := NormalizeMatchKey(a)
+		if len([]rune(k)) >= 2 && k != primaryKey {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveCandidateVolumes(cand SubjectCandidate, linkedTankobons map[int64]int) int {
+	if cand.TotalVolumes != nil && *cand.TotalVolumes > 0 {
+		return *cand.TotalVolumes
+	}
+	if linkedTankobons != nil && linkedTankobons[cand.ID] > 0 {
+		return linkedTankobons[cand.ID]
+	}
+	return 0
+}
+
+func headBRankQuality(rank int) float64 {
+	if rank <= 0 {
+		return 0.0
+	}
+	return max(0.0, 1.0-math.Log10(float64(rank))/5.0)
+}
+
+func recallTierNorm(tier int) float64 {
+	switch tier {
+	case RecallTierExact:
+		return 1.0
+	case RecallTierPrefix:
+		return 0.75
+	case RecallTierFTS:
+		return 0.50
+	case RecallTierAuthor:
+		return 0.25
+	default:
+		return 1.0
+	}
+}
+
+func levenshteinSim(a, b string) float64 {
+	if a == "" || b == "" {
+		return 0.0
+	}
+	if a == b {
+		return 1.0
+	}
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) > 48 {
+		ra = ra[:48]
+	}
+	if len(rb) > 48 {
+		rb = rb[:48]
+	}
+	la, lb := len(ra), len(rb)
+	prev := make([]int, lb+1)
+	curr := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		curr[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			v := prev[j] + 1
+			if curr[j-1]+1 < v {
+				v = curr[j-1] + 1
+			}
+			if prev[j-1]+cost < v {
+				v = prev[j-1] + cost
+			}
+			curr[j] = v
+		}
+		prev, curr = curr, prev
+	}
+	return max(0.0, 1.0-float64(prev[lb])/float64(max(la, lb)))
+}
+
+func clampFloat64(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}

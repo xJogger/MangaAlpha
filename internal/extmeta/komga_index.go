@@ -199,13 +199,18 @@ type komgaMatch struct {
 }
 
 func (s *SidecarStore) matchKomgaTitle(ctx context.Context, titles, authors []string, hints *komgaMatchHints) (*Entry, float64, error) {
+	detail, err := s.matchKomgaTitleDetailed(ctx, titles, authors, hints)
+	return detail.entry, detail.confidence, err
+}
+
+func (s *SidecarStore) matchKomgaTitleDetailed(ctx context.Context, titles, authors []string, hints *komgaMatchHints) (sidecarMatchDetail, error) {
 	var variants []string
 	for _, title := range titles {
 		variants = append(variants, komgaCleanTitleVariants(title, authors)...)
 	}
 	titleKeysJSON, err := json.Marshal(titleKeys(append(slices.Clone(titles), variants...)))
 	if err != nil {
-		return nil, 0, err
+		return sidecarMatchDetail{}, err
 	}
 	var fileKeys []string
 	if hints != nil {
@@ -213,12 +218,12 @@ func (s *SidecarStore) matchKomgaTitle(ctx context.Context, titles, authors []st
 	}
 	fileKeysJSON, err := json.Marshal(fileKeys)
 	if err != nil {
-		return nil, 0, err
+		return sidecarMatchDetail{}, err
 	}
 	localAuthors := titleKeys(authors)
 	authorKeysJSON, err := json.Marshal(localAuthors)
 	if err != nil {
-		return nil, 0, err
+		return sidecarMatchDetail{}, err
 	}
 	rows, err := s.sidecarDB.QueryContext(ctx, `
 WITH matches AS (
@@ -238,7 +243,7 @@ GROUP BY e.entry_id
 ORDER BY title_author_match DESC, file_match DESC, e.entry_id
 LIMIT ?`, komgaTitleKey, string(titleKeysJSON), komgaFileKey, string(fileKeysJSON), string(authorKeysJSON), komgaMatchLimit+1)
 	if err != nil {
-		return nil, 0, err
+		return sidecarMatchDetail{}, err
 	}
 	defer rows.Close()
 	var matches []komgaMatch
@@ -250,7 +255,7 @@ LIMIT ?`, komgaTitleKey, string(titleKeysJSON), komgaFileKey, string(fileKeysJSO
 		var singleVolume, defaultTitle bool
 		var keyLength int
 		if err := rows.Scan(&candidate.id, &authorJSON, &singleVolume, &defaultTitle, &candidate.cover, &candidate.titleAuthor, &candidate.file, &keyLength); err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		recalled++
 		if recalled > komgaMatchLimit {
@@ -258,7 +263,7 @@ LIMIT ?`, komgaTitleKey, string(titleKeysJSON), komgaFileKey, string(fileKeysJSO
 			break
 		}
 		if err := json.Unmarshal([]byte(authorJSON), &candidate.authors); err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		candidate.author = sharesKey(localAuthors, candidate.authors)
 		if !candidate.author && (keyLength < 2 || len(localAuthors) > 0 && len(candidate.authors) > 0) {
@@ -269,42 +274,49 @@ LIMIT ?`, komgaTitleKey, string(titleKeysJSON), komgaFileKey, string(fileKeysJSO
 		matches = append(matches, candidate)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return sidecarMatchDetail{}, err
 	}
 	rows.Close()
 	if len(matches) == 0 {
-		return nil, 0, nil
+		return sidecarMatchDetail{}, nil
 	}
 	slices.SortFunc(matches, compareKomgaMatches)
 	best := matches[0]
 	if recalled > komgaMatchLimit && best.titleAuthor == overflow.titleAuthor && best.file == overflow.file {
-		return nil, 0, nil
+		return sidecarMatchDetail{}, nil
 	}
 	for i, other := range matches[1:] {
 		if other.titleAuthor != best.titleAuthor || other.file != best.file || other.author != best.author {
 			break
 		}
 		if compareKomgaMatches(best, other) == 0 {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
 		// Edition and cover quality cannot resolve two distinct author credits.
 		for _, previous := range matches[:i+1] {
 			if len(previous.authors) > 0 && len(other.authors) > 0 && !sharesKey(previous.authors, other.authors) {
-				return nil, 0, nil
+				return sidecarMatchDetail{}, nil
 			}
 		}
 	}
 	score := 0.96
+	tier := matchTierCoreExact
 	if best.file {
 		score = 1
+		tier = matchTierExactRaw
 	} else if best.author {
 		score = 0.98
 	}
 	entry, err := s.GetEntry(ctx, best.id)
 	if errors.Is(err, ErrEntryNotFound) {
-		return nil, 0, nil
+		return sidecarMatchDetail{}, nil
 	}
-	return entry, score, err
+	return sidecarMatchDetail{
+		entry:         entry,
+		confidence:    score,
+		tier:          tier,
+		authorMatched: best.author || best.titleAuthor,
+	}, err
 }
 
 func compareKomgaMatches(a, b komgaMatch) int {

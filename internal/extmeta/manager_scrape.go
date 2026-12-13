@@ -682,8 +682,8 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 			m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, database.ScrapedMetadata{}, false, database.ErrMetadataChanged)
 			continue
 		}
-		hits, err := m.matchOffline(ctx, target, plan, force)
-		if err == nil && len(hits) == 0 && !target.bound && allowOnline {
+		hits, bangumiAmbiguous, err := m.matchOffline(ctx, target, plan, force)
+		if err == nil && len(hits) == 0 && bangumiAmbiguous == nil && !target.bound && allowOnline {
 			pending = append(pending, target)
 			continue
 		}
@@ -695,9 +695,16 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 			_, _, err = m.store.ApplyMetadataChain(ctx, target.series, database.ChainSeriesMatch{
 				Metadata: database.ScrapedMetadata{IsNSFW: inferred}, Replace: true, MarkUnmatched: true, ExpectedSubjectID: &target.subjectID,
 			})
+			if err == nil && bangumiAmbiguous != nil {
+				err = m.store.MarkSeriesAmbiguous(ctx, target.series, bangumiAmbiguous.BestConfidence, inferred, bangumiAmbiguous.AmbiguousList)
+			}
 		} else if err == nil && !target.bound {
 			inferred := bangumi.InferPathNSFW(target.series.Name, target.series.RelativePath)
-			err = m.store.MarkSeriesScrapeStatusWithNSFW(ctx, target.series, database.ScrapeStatusUnmatched, 0, inferred)
+			if bangumiAmbiguous != nil {
+				err = m.store.MarkSeriesAmbiguous(ctx, target.series, bangumiAmbiguous.BestConfidence, inferred, bangumiAmbiguous.AmbiguousList)
+			} else {
+				err = m.store.MarkSeriesScrapeStatusWithNSFW(ctx, target.series, database.ScrapeStatusUnmatched, 0, inferred)
+			}
 		}
 		m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, incoming, len(hits) > 0, err)
 	}
@@ -752,16 +759,28 @@ func (m *Manager) publishScrapeProgress(run *ScrapeRun) {
 	m.scrapes[i] = *run
 }
 
+type sidecarMatchDetail struct {
+	entry         *Entry
+	confidence    float64
+	tier          int
+	authorMatched bool
+}
+
 func (m *Manager) matchSidecar(ctx context.Context, id string, titles, authors []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (*Entry, float64, error) {
 	return m.matchSidecarWithRaw(ctx, id, titles, authors, nil, sha1, embedded, komga)
 }
 
 func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, authors, rawInputs []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (*Entry, float64, error) {
+	detail, err := m.matchSidecarWithRawDetailed(ctx, id, titles, authors, rawInputs, sha1, embedded, komga)
+	return detail.entry, detail.confidence, err
+}
+
+func (m *Manager) matchSidecarWithRawDetailed(ctx context.Context, id string, titles, authors, rawInputs []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (sidecarMatchDetail, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sidecar := m.sidecars[id]
 	if sidecar == nil {
-		return nil, 0, database.ErrMetadataChanged
+		return sidecarMatchDetail{}, database.ErrMetadataChanged
 	}
 	if embedded != nil {
 		if sidecar.Schema() == SchemaGalleryV1 {
@@ -772,7 +791,7 @@ func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, au
 			if ok {
 				entry, err := getEntryWithToken(ctx, sidecar, entryID, token)
 				if !errors.Is(err, ErrEntryNotFound) {
-					return entry, 1, err
+					return sidecarMatchDetail{entry: entry, confidence: 1, tier: matchTierDirectID, authorMatched: true}, err
 				}
 			}
 		}
@@ -787,19 +806,19 @@ func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, au
 	if sha1 != "" {
 		hits, err := sidecar.LookupByThumbSHA1(ctx, sha1)
 		if err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		if len(hits) == 1 {
 			entry, err := sidecar.GetEntry(ctx, hits[0].EntryID)
 			if !errors.Is(err, ErrEntryNotFound) {
-				return entry, 1, err
+				return sidecarMatchDetail{entry: entry, confidence: 1, tier: matchTierExactRaw}, err
 			}
 		}
 	}
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
-		return sidecar.matchKomgaTitle(ctx, titles, authors, komga)
+		return sidecar.matchKomgaTitleDetailed(ctx, titles, authors, komga)
 	}
-	return matchSidecarTitleWithRaw(ctx, sidecar, titles, authors, rawInputs, false)
+	return matchSidecarTitleWithRawDetailed(ctx, sidecar, titles, authors, rawInputs, false)
 }
 
 func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, authors []string, requireCover bool) (*Entry, float64, error) {
@@ -807,48 +826,69 @@ func matchSidecarTitle(ctx context.Context, sidecar *SidecarStore, titles, autho
 }
 
 func matchSidecarTitleWithRaw(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs []string, requireCover bool) (*Entry, float64, error) {
+	detail, err := matchSidecarTitleWithRawDetailed(ctx, sidecar, titles, authors, rawInputs, requireCover)
+	return detail.entry, detail.confidence, err
+}
+
+func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore, titles, authors, rawInputs []string, requireCover bool) (sidecarMatchDetail, error) {
 	if sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != "1" {
-		entry, score, err := sidecar.matchKomgaTitle(ctx, titles, authors, nil)
-		if requireCover && entry != nil && entry.CoverURL == "" {
-			return nil, 0, nil
+		detail, err := sidecar.matchKomgaTitleDetailed(ctx, titles, authors, nil)
+		if requireCover && detail.entry != nil && detail.entry.CoverURL == "" {
+			return sidecarMatchDetail{}, nil
 		}
-		return entry, score, err
+		return detail, err
 	}
 	if sidecar.Schema() == SchemaGalleryV1 {
 		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
 		if err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		hit, ok := selectGalleryMatch(hits, requireCover)
 		if !ok {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
 		entry, err := sidecar.GetEntry(ctx, hit.EntryID)
 		if errors.Is(err, ErrEntryNotFound) {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
-		return entry, hit.Score, err
+		tier := hit.tier
+		authorMatched := false
+		if hit.gallery != nil {
+			if tier == 0 {
+				tier = hit.gallery.tier
+			}
+			authorMatched = hit.gallery.authorMatched
+		}
+		return sidecarMatchDetail{entry: entry, confidence: hit.Score, tier: tier, authorMatched: authorMatched}, err
 	}
 	if sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2 {
 		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
 		if err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		hit, ok := selectOpenMetaMatch(hits, requireCover)
 		if !ok {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
 		entry, err := sidecar.GetEntry(ctx, hit.EntryID)
 		if errors.Is(err, ErrEntryNotFound) {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
 		if err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		if requireCover && entry.CoverURL == "" {
-			return nil, 0, nil
+			return sidecarMatchDetail{}, nil
 		}
-		return entry, hit.Score, nil
+		tier := hit.tier
+		authorMatched := false
+		if hit.openMeta != nil {
+			if tier == 0 {
+				tier = hit.openMeta.tier
+			}
+			authorMatched = hit.openMeta.authorMatched
+		}
+		return sidecarMatchDetail{entry: entry, confidence: hit.Score, tier: tier, authorMatched: authorMatched}, nil
 	}
 	seen := make(map[string]bool, len(titles))
 	for _, raw := range titles {
@@ -859,7 +899,7 @@ func matchSidecarTitleWithRaw(ctx context.Context, sidecar *SidecarStore, titles
 		seen[title] = true
 		hits, err := sidecar.SearchByTitle(ctx, title, 2)
 		if err != nil {
-			return nil, 0, err
+			return sidecarMatchDetail{}, err
 		}
 		if len(hits) > 0 && !hits[0].issueConflict && hits[0].Score >= 0.95 && (len(hits) == 1 || hits[0].Score-hits[1].Score >= 0.05) {
 			entry, err := sidecar.GetEntry(ctx, hits[0].EntryID)
@@ -867,14 +907,18 @@ func matchSidecarTitleWithRaw(ctx context.Context, sidecar *SidecarStore, titles
 				continue
 			}
 			if err != nil {
-				return nil, 0, err
+				return sidecarMatchDetail{}, err
 			}
 			if !requireCover || entry.CoverURL != "" {
-				return entry, hits[0].Score, nil
+				tier := hits[0].tier
+				if tier == 0 {
+					tier = matchTierFuzzy
+				}
+				return sidecarMatchDetail{entry: entry, confidence: hits[0].Score, tier: tier}, nil
 			}
 		}
 	}
-	return nil, 0, nil
+	return sidecarMatchDetail{}, nil
 }
 
 func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
