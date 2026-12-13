@@ -1289,7 +1289,7 @@ export function computeLocalRegionBounds(
     naturalHeight: number,
     minRadius: number,
     maxRadius: number,
-    ratio = 0.5,
+    ratio = 0.65,
 ): LocalRegionBounds {
     if (!(naturalWidth > 0) || !(naturalHeight > 0)) {
         return { sx: 0, sy: 0, sw: 0, sh: 0 };
@@ -1328,9 +1328,9 @@ export async function detectLocalForImage(
         origPoint.y,
         sourceDims.width,
         sourceDims.height,
-        256,
-        480,
-        0.5,
+        280,
+        720,
+        0.65,
     );
     const region = readRegion(sourceImg, sx, sy, sw, sh, 768);
     if (!region || isStale()) return null;
@@ -1457,9 +1457,9 @@ export function detectClickCandidateSync(
         origPoint.y,
         sourceDims.width,
         sourceDims.height,
-        240,
-        480,
-        0.5,
+        280,
+        720,
+        0.65,
     );
     const region = readRegion(sourceImg, sx, sy, sw, sh, 960);
     if (!region) return null;
@@ -1661,11 +1661,11 @@ async function resolveModelBytesWithGrace(graceMs: number): Promise<Uint8Array |
 /**
  * Extracts ROI + HD pixels from the unfiltered in-memory original image (zero
  * network page fetches; decoupled from baked `overrideSrc` filters per `Rev44-P1-2`)
- * and delegates the entire v2 sticker pipeline (BubbleMicroUNet v2 -> Stage-2
- * single 1.42x inner-wall auto-expand -> Stage-3 black-line neck cut + 6-metric
- * anti-sieve gate -> Stage-4 BT.709 Fast Guided Filter + white-core dark-spike
- * shaving + AA-preserving hole closing -> foreground-only color filter + RGBA
- * tint + independent 3-pass O(1) box-blur shadow) to `BubbleDetectorWorker.ts`.
+ * and delegates the entire v2.2 sticker pipeline (BubbleMicroUNet v2.2 -> Stage-2
+ * single 1.46x/1.65x inner-wall auto-expand -> Stage-3 black-line neck cut + internal
+ * bold-text exemption + 6-metric/R5 spiky-burst gate -> Stage-4 BT.709 Fast Guided Filter
+ * + white-core dark-spike shaving + AA-preserving hole closing -> foreground-only color
+ * filter + RGBA tint + independent 3-pass O(1) box-blur shadow) to `BubbleDetectorWorker.ts`.
  *
  * Returns `null` when Stage-3 rejects a non-bubble click (never falls back to
  * rectangular card).

@@ -683,34 +683,49 @@ function detectWhiteBubbles(
 
     for (const component of labeled.components) {
         const bt = component.borderMask;
+        const physBt = bt & physEdgeMask;
+        const innerRoiBt = bt & ~physEdgeMask;
         const areaFraction = component.area / pageArea;
-        if (bt !== 0) {
-            // 5-gate safe admission for border-touching bubbles (1:1 with C++17):
+        if (physBt !== 0) {
+            // 5-gate safe admission for physical page-edge bleed bubbles (1:1 with C++17):
             // 1. Reject full-width (L+R) or full-height (T+B) spanning strips/margins.
-            if ((bt & 3) === 3 || (bt & 12) === 12) continue;
+            if ((physBt & 3) === 3 || (physBt & 12) === 12) continue;
             // 2. Single-side span ceiling & area fraction cap.
-            if ((bt & 3) !== 0 && component.h > 0.62 * height) continue;
-            if ((bt & 12) !== 0 && component.w > 0.62 * width) continue;
+            if ((physBt & 3) !== 0 && component.h > 0.62 * height) continue;
+            if ((physBt & 12) !== 0 && component.w > 0.62 * width) continue;
             if (areaFraction > 0.16) continue;
             // 3. Solidity gate excluding L-shaped page-corner margins.
             const solidity = component.area / Math.max(1, component.w * component.h);
-            const cornerTouch = (bt & 3) !== 0 && (bt & 12) !== 0;
+            const cornerTouch = (physBt & 3) !== 0 && (physBt & 12) !== 0;
             if (solidity < (cornerTouch ? 0.52 : 0.42)) continue;
+        } else if (innerRoiBt !== 0) {
+            // R1: Non-physical local FastROI crop edge admission (1:1 with C++17):
+            // Reject full-ROI 4-side sweep; allow single-axis span up to 0.86 with strict text evidence.
+            const spansBothX = (innerRoiBt & 3) === 3;
+            const spansBothY = (innerRoiBt & 12) === 12;
+            if (spansBothX && spansBothY) continue;
+            if ((innerRoiBt & 3) !== 0 && component.h > 0.86 * height) continue;
+            if ((innerRoiBt & 12) !== 0 && component.w > 0.86 * width) continue;
+            const innerAreaCap = spansBothX || spansBothY ? 0.22 : 0.26;
+            if (areaFraction > innerAreaCap) continue;
+            const solidity = component.area / Math.max(1, component.w * component.h);
+            if (solidity < 0.30) continue;
         }
         if (areaFraction < 0.0002 || areaFraction > 0.35) continue;
         if (component.w < 12 || component.h < 12) continue;
         const aspect = component.w / component.h;
         if (aspect < 0.2 || aspect > 5) continue;
         const borderClosure = componentBoundaryClosure(labeled.labels, component, barrier, width, height);
-        // 4. Higher interior ink-frame closure required for border-touching bubbles.
-        if (borderClosure < (bt !== 0 ? 0.72 : 0.42)) continue;
+        // 4. Interior ink-frame closure: 0.72 for physical page edge, 0.48 for inner ROI edge, 0.42 interior.
+        const minBorderClosure = physBt !== 0 ? 0.72 : innerRoiBt !== 0 ? 0.48 : 0.42;
+        if (borderClosure < minBorderClosure) continue;
         const stats = interiorStats(labeled.labels, component, gray, rawGray, ink, width, height);
         // Stage-1 white-paper luminance gate (1:1 with C++17): reject gray faces/clothes/backgrounds.
         if (stats.mean < 196.0 || stats.rawMean < 170.0) continue;
         const text = collectTextEvidence(component, strokes, labeled.labels, barrier, gray, width, height);
         const shape = shapeScore(component, pageArea);
         const uniformity = clamp(1 - stats.std / 48, 0, 1);
-        // 5. Border-touching components must carry real detached text strokes (never silent).
+        // 5. Border-touching components (physical or inner ROI) must carry real detached text strokes (never silent).
         const silent =
             bt === 0 &&
             allowSilent &&
@@ -721,14 +736,21 @@ function detectWhiteBubbles(
             aspect <= 2.5 &&
             stats.std < 14 &&
             borderClosure > 0.8;
-        // Stage-1 bright white enclosed bubble: allow a single strictly detached centered glyph (e.g. ♡ / ー / 一).
+        const isInnerRoiClipped = physBt === 0 && innerRoiBt !== 0;
+        // Stage-1 bright white enclosed bubble: allow a single strictly detached centered glyph (e.g. ♡ / ー / 一),
+        // explicitly never bypassing R1 innerRoiBt >= 2 detached strokes & text.score >= 0.18 requirement.
         const singleGlyphBrightBubble =
+            !isInnerRoiClipped &&
             text.count === 1 &&
             text.hasCenteredDetachedStroke &&
             stats.mean >= 210 &&
             stats.rawMean >= 195 &&
-            borderClosure >= (bt !== 0 ? 0.72 : 0.65);
-        if (!silent && !singleGlyphBrightBubble && (text.count < 2 || text.score < 0.12)) continue;
+            borderClosure >= (physBt !== 0 ? 0.72 : 0.65);
+        if (isInnerRoiClipped) {
+            if (silent || text.count < 2 || text.score < 0.18) continue;
+        } else if (!silent && !singleGlyphBrightBubble && (text.count < 2 || text.score < 0.12)) {
+            continue;
+        }
         if (stats.std > 34 && text.score < 0.5) continue;
         const score =
             0.35 * text.score +

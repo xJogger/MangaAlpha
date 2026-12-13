@@ -8,7 +8,7 @@
 
 import {
     MABM_INPUT_SIZE,
-    buildBubbleUnetInputFromRgba,
+    buildMicroUnetInputRgba256,
     buildRoundedCapsuleMask,
     computeClassicBubbleFallbackMask,
     guidedFilterSnapMaskToNativeCrop,
@@ -33,13 +33,16 @@ import {
  * Worker-side natural speech-bubble sticker synthesis engine (v2).
  *
  * Performs the complete pixel pipeline off the main thread on unfiltered pixels:
- *   - Stage-2: Giant candidate ROI clamping/re-centering + single inner-wall
- *              1.42x auto-expand for conjoined bubbles (`2A`).
- *   - Stage-3: 256x256 BubbleMicroUNet v2 inference (with finite check & safe
- *              classic fallback on non-finite output), black-line barrier neck
- *              cutting (`luma < 142`, 1.5px erosion, 22px seed 4-connected BFS,
- *              3.5px dilation, > 4px neighbor hard-zeroing `Rev44-P1-3`), and
- *              6-metric anti-sieve hard gate (returns `null` on fake bubbles).
+ *   - Stage-2: Gentle inward seed pull (`0.70/0.30`), giant candidate ROI clamping
+ *              (`0.72` / `0.28` -> `0.74`, `0.55` tap pull), and single inner-wall
+ *              (`<= 6` / `>= 249`) `1.46x` / opposite-wall `1.65x` auto-expand (`R2/R3`).
+ *   - Stage-3: 256x256 BubbleMicroUNet v2.2 inference (with finite check & safe
+ *              classic fallback on non-finite output), internal floating bold-text
+ *              exemption (`area <= 420 && w/h <= 48`), black-line barrier neck
+ *              cutting (`luma < 142`, `1.12px` erosion, 22px seed 4-connected BFS,
+ *              `1.70px` white-rim / `3.20px` dark-outline restore, `> 4px` neighbor
+ *              hard-zeroing `Rev44-P1-3`), and 6-metric + R5 spiky-burst gate
+ *              (returns `null` on fake bubbles).
  *   - Stage-4: BT.709 Fast Guided Filter (r=4, eps=1e-3) 1px ink snapping,
  *              white-core Euclidean distance external dark-spike shaving, and
  *              outer-AA-preserving interior hole closing (`alpha < 180` exterior
@@ -78,6 +81,9 @@ export interface NaturalStickerRoi {
     /** Natural page dimensions for physical-border vs inner-wall detection (`2A`). */
     pageWidth?: number;
     pageHeight?: number;
+    /** Natural-space center of the Stage-1 bubble candidate for R3 opposite-wall re-centering. */
+    bubbleCenterX?: number;
+    bubbleCenterY?: number;
 }
 
 export interface InnerWallHit {
@@ -131,6 +137,8 @@ export interface NaturalStickerRenderInput {
     cachedUsedNeural?: boolean;
     /** When true, inner-wall hit returns `expandRoi` instead of finishing HD render (max 1 pass). */
     allowExpand?: boolean;
+    /** Optional Stage-1 bubble center in natural coordinates for R3 opposite-wall re-centering. */
+    bubbleCenter?: { x: number; y: number } | null;
     /** True ONLY for explicit manual local loupe (long-press / right-click / hotkey) on non-bubble regions. */
     allowManualFallback?: boolean;
 }
@@ -149,7 +157,7 @@ export interface NaturalStickerRenderOutput {
     tightNaturalRect: BubbleRect;
     usedNeuralModel: boolean;
     prob256: Float32Array;
-    /** Present only when Pass-1 hit an inner wall and requests a single 1.42x expanded Pass-2. */
+    /** Present only when Pass-1 hit an inner wall and requests a single 1.46x/1.65x expanded Pass-2. */
     expandRoi?: NaturalStickerRoi;
 }
 
@@ -176,9 +184,11 @@ const STAGE3_BLACK_BARRIER_LUMA = 142;
 const STAGE3_DARK_BUBBLE_RATIO = 0.55;
 const STAGE3_DARK_BUBBLE_MEAN_LUMA = 120;
 const STAGE3_SEED_SEARCH_RADIUS = 22;
-const STAGE3_ERODE_RADIUS_SQ = 2.25; // 1.5px Euclidean erosion
-const STAGE3_WHITE_RIM_KEEP_SQ = 4.0; // <= 2.0px own white rim behind 1~2px black divider
-const STAGE3_DARK_OUTLINE_KEEP_SQ = 12.25; // <= 3.5px own black outline / internal ink
+const STAGE3_TEXT_STROKE_MAX_AREA = 420;
+const STAGE3_TEXT_STROKE_MAX_SPAN = 48;
+const STAGE3_ERODE_RADIUS_SQ = 1.25; // 1.12px Euclidean erosion (preserves thin white necks, still severs 1px black divider)
+const STAGE3_WHITE_RIM_KEEP_SQ = 2.89; // <= 1.70px own white rim behind 1~2px black divider
+const STAGE3_DARK_OUTLINE_KEEP_SQ = 10.24; // <= 3.20px own black outline / internal ink
 const STAGE3_FOREIGN_ZERO_SQ = 16.0; // > 4.0px outside keepFilled hard-zeroed
 const STAGE3_SCREENTONE_FALLBACK_MIN_AREA = 320;
 const STAGE3_SCREENTONE_FALLBACK_MIN_PROB = 0.72;
@@ -188,7 +198,17 @@ const STAGE3_MIN_MEAN_PROB = 0.62;
 const STAGE3_MIN_HIGH_CONF_RATIO = 0.40;
 const STAGE3_HIGH_CONF_THRESHOLD = 0.75;
 const STAGE3_MIN_FILL_TO_BOX = 0.34;
+const STAGE3_LARGE_MULTI_MIN_AREA = 2400;
+const STAGE3_LARGE_MULTI_MIN_PROB = 0.70;
+const STAGE3_LARGE_MULTI_MIN_SOLIDITY = 0.76;
+const STAGE3_LARGE_MULTI_MIN_FILL_TO_BOX = 0.24;
 const STAGE3_MIN_COMPACTNESS = 0.12;
+const STAGE3_SPIKY_MIN_AREA = 640;
+const STAGE3_SPIKY_MIN_SOLIDITY = 0.75;
+const STAGE3_SPIKY_MIN_PROB = 0.68;
+const STAGE3_SPIKY_SHAVE_RADIUS_SQ = 9.0; // r = 3px Euclidean shave for spiky shout bursts
+const STAGE3_SPIKY_MIN_SHAVED_AREA = 240;
+const STAGE3_SPIKY_MIN_CORE_COMPACTNESS = 0.22;
 
 const EDT_INF = 1e12;
 
@@ -287,9 +307,12 @@ export function computeSquaredEuclideanDistance(
 
 /**
  * Computes the square framing ROI (matching BubbleMicroUNet training framing
- * `scaleMul = 1.48`) with Stage-2 giant candidate clamping & tap re-centering:
- *   When `max(w, h) > 0.46 * pageMinSide` or `w * h > 0.18 * pageArea`, caps
- *   `roiSpan` at `0.56 * pageMinSide` and shifts ROI center 82% toward tapPoint.
+ * `scaleMul = 1.48`) with Stage-2 R2-hardening gentle inward seed pull & R3
+ * giant candidate clamping/re-centering:
+ *   - When `max(w, h) > 0.72 * pageMinSide` or `w * h > 0.28 * pageArea`, caps
+ *     `roiSpan` at `0.74 * pageMinSide` and shifts ROI center 55% toward tapPoint.
+ *   - When `!isGiantCandidate` and `tapPoint` lies inside `bubbleRect`, gently
+ *     pulls the tap seed inward `0.70 * tap + 0.30 * bubbleCenter`.
  */
 export function computeNaturalStickerRoi(
     bubbleRect: BubbleRect,
@@ -305,20 +328,22 @@ export function computeNaturalStickerRoi(
     const candLongSide = Math.max(bubbleRect.w, bubbleRect.h);
     const candArea = bubbleRect.w * bubbleRect.h;
 
-    let cx = bubbleRect.x + bubbleRect.w * 0.5;
-    let cy = bubbleRect.y + bubbleRect.h * 0.5;
+    const bubbleCenterX = bubbleRect.x + bubbleRect.w * 0.5;
+    const bubbleCenterY = bubbleRect.y + bubbleRect.h * 0.5;
+    let cx = bubbleCenterX;
+    let cy = bubbleCenterY;
     let roiSpan = Math.max(64, Math.round(candLongSide * scaleMul));
 
     const hasValidTap = Boolean(tapPoint && Number.isFinite(tapPoint.x) && Number.isFinite(tapPoint.y));
-    const isGiantCandidate = candLongSide > 0.46 * pageMinSide || candArea > 0.18 * pageArea;
+    const isGiantCandidate = candLongSide > 0.72 * pageMinSide || candArea > 0.28 * pageArea;
     if (isGiantCandidate) {
-        const giantCap = Math.max(64, Math.round(0.56 * pageMinSide));
+        const giantCap = Math.max(64, Math.round(0.74 * pageMinSide));
         if (roiSpan > giantCap) {
             roiSpan = giantCap;
         }
         if (hasValidTap && tapPoint) {
-            cx = cx * 0.18 + tapPoint.x * 0.82;
-            cy = cy * 0.18 + tapPoint.y * 0.82;
+            cx = cx * 0.45 + tapPoint.x * 0.55;
+            cy = cy * 0.45 + tapPoint.y * 0.55;
         }
     }
 
@@ -332,18 +357,26 @@ export function computeNaturalStickerRoi(
     const hdW = hdRight - hdX;
     const hdH = hdBottom - hdY;
 
-    // Use the explicit tap point when it lies near the active bubble (or on giant candidates).
+    // R2-hardening: gently pull taps inside normal bubbles 30% toward bubbleCenter
+    // to steer edge taps clear of ink outlines; keep raw tap for margin or giant candidates.
     let seedX = cx;
     let seedY = cy;
     if (hasValidTap && tapPoint) {
+        const insideBubble =
+            tapPoint.x >= bubbleRect.x &&
+            tapPoint.x <= bubbleRect.x + bubbleRect.w &&
+            tapPoint.y >= bubbleRect.y &&
+            tapPoint.y <= bubbleRect.y + bubbleRect.h;
         const margin = Math.max(16, Math.min(bubbleRect.w, bubbleRect.h) * 0.2);
-        if (
-            isGiantCandidate ||
-            (tapPoint.x >= bubbleRect.x - margin &&
-                tapPoint.x <= bubbleRect.x + bubbleRect.w + margin &&
-                tapPoint.y >= bubbleRect.y - margin &&
-                tapPoint.y <= bubbleRect.y + bubbleRect.h + margin)
-        ) {
+        const nearBubble =
+            tapPoint.x >= bubbleRect.x - margin &&
+            tapPoint.x <= bubbleRect.x + bubbleRect.w + margin &&
+            tapPoint.y >= bubbleRect.y - margin &&
+            tapPoint.y <= bubbleRect.y + bubbleRect.h + margin;
+        if (!isGiantCandidate && insideBubble) {
+            seedX = 0.70 * tapPoint.x + 0.30 * bubbleCenterX;
+            seedY = 0.70 * tapPoint.y + 0.30 * bubbleCenterY;
+        } else if (isGiantCandidate || nearBubble) {
             seedX = tapPoint.x;
             seedY = tapPoint.y;
         }
@@ -364,12 +397,14 @@ export function computeNaturalStickerRoi(
         tapModelY,
         pageWidth: safeW,
         pageHeight: safeH,
+        bubbleCenterX,
+        bubbleCenterY,
     };
 }
 
 /**
- * Stage-2 (`2A`): Detects whether a Pass-1 256x256 mask touches any non-physical
- * inner wall (`minX/Y <= 3` or `maxX/Y >= 253` while the ROI edge does not lie
+ * Stage-2 (`2A` / `R3`): Detects whether a Pass-1 256x256 mask touches any non-physical
+ * inner wall (`minX/Y <= 6` or `maxX/Y >= 249` while the ROI edge does not lie
  * on the physical page border).
  */
 export function detectInnerWallHit(
@@ -383,23 +418,25 @@ export function detectInnerWallHit(
     if (!(pw > 0) || !(ph > 0)) {
         return { hit: false, left: false, right: false, top: false, bottom: false };
     }
-    const left = bounds256.minX <= 3 && roi.roiX > 2;
-    const top = bounds256.minY <= 3 && roi.roiY > 2;
-    const right = bounds256.maxX >= MABM_INPUT_SIZE - 3 && roi.roiX + roi.roiSpan < pw - 2;
-    const bottom = bounds256.maxY >= MABM_INPUT_SIZE - 3 && roi.roiY + roi.roiSpan < ph - 2;
+    const left = bounds256.minX <= 6 && roi.roiX > 2;
+    const top = bounds256.minY <= 6 && roi.roiY > 2;
+    const right = bounds256.maxX >= 249 && roi.roiX + roi.roiSpan < pw - 2;
+    const bottom = bounds256.maxY >= 249 && roi.roiY + roi.roiSpan < ph - 2;
     return { hit: left || right || top || bottom, left, right, top, bottom };
 }
 
 /**
- * Stage-2 (`2A`): Shifts the ROI center 16% toward the hit inner wall(s) and
- * expands the square ROI span by `1.42x` for a single Pass-2 re-run so conjoined
- * multi-chamber bubbles are captured completely.
+ * Stage-2 (`2A` / `R3`): Expands the square ROI span by `1.46x` (single wall,
+ * shifting center 18% toward the hit wall) or `1.65x` (opposite-wall hit,
+ * re-centering 40% toward `bubbleCenter`) for a single Pass-2 re-run so
+ * conjoined multi-chamber or oversized bubbles are captured completely.
  */
 export function computeExpandedNaturalStickerRoi(
     roi: NaturalStickerRoi,
     hit: InnerWallHit,
     pageWidth?: number,
     pageHeight?: number,
+    bubbleCenter?: { x: number; y: number } | null,
 ): NaturalStickerRoi {
     const pw = Math.max(1, pageWidth ?? roi.pageWidth ?? roi.hdX + roi.hdW);
     const ph = Math.max(1, pageHeight ?? roi.pageHeight ?? roi.hdY + roi.hdH);
@@ -408,13 +445,36 @@ export function computeExpandedNaturalStickerRoi(
     const tapNatX = roi.roiX + (roi.tapModelX / MABM_INPUT_SIZE) * roi.roiSpan;
     const tapNatY = roi.roiY + (roi.tapModelY / MABM_INPUT_SIZE) * roi.roiSpan;
 
+    const effectiveCenter =
+        bubbleCenter !== undefined
+            ? bubbleCenter
+            : typeof roi.bubbleCenterX === 'number' &&
+                Number.isFinite(roi.bubbleCenterX) &&
+                typeof roi.bubbleCenterY === 'number' &&
+                Number.isFinite(roi.bubbleCenterY)
+              ? { x: roi.bubbleCenterX, y: roi.bubbleCenterY }
+              : null;
+
+    const hitBothX = hit.left && hit.right;
+    const hitBothY = hit.top && hit.bottom;
+    const hitOpposite = hitBothX || hitBothY;
+    const expandMul = hitOpposite ? 1.65 : 1.46;
+
     const dirX = (hit.right ? 1 : 0) - (hit.left ? 1 : 0);
     const dirY = (hit.bottom ? 1 : 0) - (hit.top ? 1 : 0);
-    const newCx = oldCx + dirX * 0.16 * roi.roiSpan;
-    const newCy = oldCy + dirY * 0.16 * roi.roiSpan;
+    const newCx = hitBothX
+        ? effectiveCenter
+            ? oldCx * 0.60 + effectiveCenter.x * 0.40
+            : oldCx
+        : oldCx + dirX * 0.18 * roi.roiSpan;
+    const newCy = hitBothY
+        ? effectiveCenter
+            ? oldCy * 0.60 + effectiveCenter.y * 0.40
+            : oldCy
+        : oldCy + dirY * 0.18 * roi.roiSpan;
 
     const maxSpan = Math.max(roi.roiSpan + 1, Math.round(Math.max(pw, ph) * 1.25));
-    const newSpan = Math.min(maxSpan, Math.max(roi.roiSpan + 16, Math.round(roi.roiSpan * 1.42)));
+    const newSpan = Math.min(maxSpan, Math.max(roi.roiSpan + 16, Math.round(roi.roiSpan * expandMul)));
     const roiX = Math.round(newCx - newSpan * 0.5);
     const roiY = Math.round(newCy - newSpan * 0.5);
 
@@ -435,6 +495,8 @@ export function computeExpandedNaturalStickerRoi(
         tapModelY: clamp(((tapNatY - roiY) / newSpan) * MABM_INPUT_SIZE, 0, MABM_INPUT_SIZE - 1),
         pageWidth: pw,
         pageHeight: ph,
+        bubbleCenterX: effectiveCenter ? effectiveCenter.x : roi.bubbleCenterX,
+        bubbleCenterY: effectiveCenter ? effectiveCenter.y : roi.bubbleCenterY,
     };
 }
 
@@ -1046,7 +1108,89 @@ export function isolateAndGateBubbleMask256(
         for (let i = 0; i < total; i += 1) {
             notCavity[i] = rawMask[i] !== 0 && modelLuma[i] >= STAGE3_BLACK_BARRIER_LUMA ? 0 : 1;
         }
-        // 2. Exact 1.5px Euclidean erosion (dist2 >= 2.25) severs 1~2px touching-bubble dividers.
+        // 1b. R4-hardening (Anti-Bleed Patch #3): Exempt strictly interior floating bold text strokes
+        //     (`rawMask[i] !== 0 && luma < 142`) that never touch exterior (`rawMask === 0`) or border
+        //     and satisfy `area <= 420 && w <= 48 && h <= 48`. Shared inter-bubble black dividers always
+        //     touch exterior (`rawMask === 0`) at their endpoints and are never exempted.
+        const darkVisited = new Uint8Array(total);
+        const darkQueue = new Int32Array(total);
+        for (let start = 0; start < total; start += 1) {
+            if (
+                darkVisited[start] !== 0 ||
+                rawMask[start] === 0 ||
+                modelLuma[start] >= STAGE3_BLACK_BARRIER_LUMA
+            ) {
+                continue;
+            }
+            let head = 0;
+            let tail = 0;
+            darkVisited[start] = 1;
+            darkQueue[tail++] = start;
+            let minX = start % size;
+            let maxX = minX;
+            let minY = (start - minX) / size;
+            let maxY = minY;
+            let touchesBorder = false;
+            let touchesExterior = false;
+
+            while (head < tail) {
+                const idx = darkQueue[head++];
+                const x = idx % size;
+                const y = (idx - x) / size;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                if (x === 0 || x === size - 1 || y === 0 || y === size - 1) {
+                    touchesBorder = true;
+                }
+                if (x > 0) {
+                    const ni = idx - 1;
+                    if (rawMask[ni] === 0) touchesExterior = true;
+                    else if (darkVisited[ni] === 0 && modelLuma[ni] < STAGE3_BLACK_BARRIER_LUMA) {
+                        darkVisited[ni] = 1;
+                        darkQueue[tail++] = ni;
+                    }
+                }
+                if (x + 1 < size) {
+                    const ni = idx + 1;
+                    if (rawMask[ni] === 0) touchesExterior = true;
+                    else if (darkVisited[ni] === 0 && modelLuma[ni] < STAGE3_BLACK_BARRIER_LUMA) {
+                        darkVisited[ni] = 1;
+                        darkQueue[tail++] = ni;
+                    }
+                }
+                if (y > 0) {
+                    const ni = idx - size;
+                    if (rawMask[ni] === 0) touchesExterior = true;
+                    else if (darkVisited[ni] === 0 && modelLuma[ni] < STAGE3_BLACK_BARRIER_LUMA) {
+                        darkVisited[ni] = 1;
+                        darkQueue[tail++] = ni;
+                    }
+                }
+                if (y + 1 < size) {
+                    const ni = idx + size;
+                    if (rawMask[ni] === 0) touchesExterior = true;
+                    else if (darkVisited[ni] === 0 && modelLuma[ni] < STAGE3_BLACK_BARRIER_LUMA) {
+                        darkVisited[ni] = 1;
+                        darkQueue[tail++] = ni;
+                    }
+                }
+            }
+
+            if (
+                !touchesExterior &&
+                !touchesBorder &&
+                tail <= STAGE3_TEXT_STROKE_MAX_AREA &&
+                maxX - minX + 1 <= STAGE3_TEXT_STROKE_MAX_SPAN &&
+                maxY - minY + 1 <= STAGE3_TEXT_STROKE_MAX_SPAN
+            ) {
+                for (let k = 0; k < tail; k += 1) {
+                    notCavity[darkQueue[k]] = 0;
+                }
+            }
+        }
+        // 2. Exact 1.12px Euclidean erosion (dist2 >= 1.25) preserves thin white necks while severing 1~2px black dividers.
         const dist2NotCavity = computeSquaredEuclideanDistance(notCavity, size, size);
         const eroded = new Uint8Array(total);
         for (let i = 0; i < total; i += 1) {
@@ -1065,9 +1209,9 @@ export function isolateAndGateBubbleMask256(
         }
 
         if (floodCore && cavityArea >= 16) {
-            // 3. Selective re-dilation (Rev44-P1-3, 1:1 with C++17):
-            //    - Own black border / internal ink (luma < 142): restore up to 3.5px (dist2 <= 12.25).
-            //    - Own white interior rim (luma >= 142): restore ONLY up to 2.0px (dist2 <= 4.0),
+            // 3. Selective re-dilation (R4 + Rev44-P1-3, 1:1 with C++17):
+            //    - Own black border / internal ink (luma < 142): restore up to 3.20px (dist2 <= 10.24).
+            //    - Own white interior rim (luma >= 142): restore ONLY up to 1.70px (dist2 <= 2.89),
             //      strictly staying behind any 1px shared black line (neighbor white starts at d >= 3px).
             dist2Flood = computeSquaredEuclideanDistance(floodCore, size, size);
             const dilatedCore = new Uint8Array(total);
@@ -1237,13 +1381,80 @@ export function isolateAndGateBubbleMask256(
                   maxY: Math.min(size - 1, rawMaxY + pad),
               };
 
+    const minFillToBox =
+        filledArea >= STAGE3_LARGE_MULTI_MIN_AREA &&
+        meanProb >= STAGE3_LARGE_MULTI_MIN_PROB &&
+        preFillSolidity >= STAGE3_LARGE_MULTI_MIN_SOLIDITY
+            ? STAGE3_LARGE_MULTI_MIN_FILL_TO_BOX
+            : STAGE3_MIN_FILL_TO_BOX;
+
     let rejectReason: string | undefined;
     if (filledArea < STAGE3_MIN_FILLED_AREA) rejectReason = 'filledArea';
     else if (preFillSolidity < STAGE3_MIN_PREFILL_SOLIDITY) rejectReason = 'preFillSolidity';
     else if (meanProb < STAGE3_MIN_MEAN_PROB) rejectReason = 'meanProb';
     else if (highConfRatio < STAGE3_MIN_HIGH_CONF_RATIO) rejectReason = 'highConfRatio';
-    else if (fillToBox < STAGE3_MIN_FILL_TO_BOX) rejectReason = 'fillToBox';
-    else if (compactness < STAGE3_MIN_COMPACTNESS) rejectReason = 'compactness';
+    else if (fillToBox < minFillToBox) rejectReason = 'fillToBox';
+    else if (compactness < STAGE3_MIN_COMPACTNESS) {
+        // R5: Spiky shout-burst r=3 shaved-core compactness exemption (1:1 with Python & C++17).
+        let spikyBurstExempt = false;
+        if (
+            filledArea >= STAGE3_SPIKY_MIN_AREA &&
+            preFillSolidity >= STAGE3_SPIKY_MIN_SOLIDITY &&
+            meanProb >= STAGE3_SPIKY_MIN_PROB
+        ) {
+            const invKeep = new Uint8Array(total);
+            for (let i = 0; i < total; i += 1) {
+                invKeep[i] = keepFilled[i] !== 0 ? 0 : 1;
+            }
+            const dist2Ext = computeSquaredEuclideanDistance(invKeep, size, size);
+            const shaved = new Uint8Array(total);
+            let shavedArea = 0;
+            for (let y = 0; y < size; y += 1) {
+                const row = y * size;
+                const borderDy = Math.min(y + 1, size - y);
+                for (let x = 0; x < size; x += 1) {
+                    const idx = row + x;
+                    if (keepFilled[idx] === 0) continue;
+                    const borderD = Math.min(x + 1, size - x, borderDy);
+                    const effD2 = Math.min(dist2Ext[idx], borderD * borderD);
+                    if (effD2 >= STAGE3_SPIKY_SHAVE_RADIUS_SQ) {
+                        shaved[idx] = 1;
+                        shavedArea += 1;
+                    }
+                }
+            }
+            if (shavedArea >= STAGE3_SPIKY_MIN_SHAVED_AREA) {
+                let shavedPerim = 0;
+                for (let y = 0; y < size; y += 1) {
+                    const row = y * size;
+                    for (let x = 0; x < size; x += 1) {
+                        const idx = row + x;
+                        if (shaved[idx] === 0) continue;
+                        if (
+                            x === 0 ||
+                            x === size - 1 ||
+                            y === 0 ||
+                            y === size - 1 ||
+                            shaved[idx - 1] === 0 ||
+                            shaved[idx + 1] === 0 ||
+                            shaved[idx - size] === 0 ||
+                            shaved[idx + size] === 0
+                        ) {
+                            shavedPerim += 1;
+                        }
+                    }
+                }
+                const coreCompactness =
+                    shavedPerim > 0 ? (4 * Math.PI * shavedArea) / (shavedPerim * shavedPerim) : 0;
+                if (coreCompactness >= STAGE3_SPIKY_MIN_CORE_COMPACTNESS) {
+                    spikyBurstExempt = true;
+                }
+            }
+        }
+        if (!spikyBurstExempt) {
+            rejectReason = 'compactness';
+        }
+    }
 
     return {
         accepted: rejectReason === undefined,
@@ -1481,7 +1692,7 @@ export function renderNaturalBubbleSticker(
     } else {
         let neuralProb: Float32Array | null = null;
         if (model && modelRgba.length >= size * size * 4) {
-            const tensor = buildBubbleUnetInputFromRgba(modelRgba, roi.tapModelX, roi.tapModelY);
+            const tensor = buildMicroUnetInputRgba256(modelRgba, roi.tapModelX, roi.tapModelY);
             const candidate = runBubbleMicroUnetForward(model, tensor);
             // Rev44-P2-5: Non-finite neural output falls back safely to classic kernel.
             if (hasOnlyFiniteValues(candidate)) {
@@ -1520,7 +1731,7 @@ export function renderNaturalBubbleSticker(
         input.bubbleKind,
     );
 
-    // Stage-2 (2A): Pass-1 inner-wall hit triggers at most ONE 1.42x expanded re-run.
+    // Stage-2 (2A / R3): Pass-1 inner-wall hit triggers at most ONE 1.46x/1.65x expanded re-run.
     if (
         input.allowExpand === true &&
         stage3.metrics.filledArea >= STAGE3_MIN_FILLED_AREA &&
@@ -1529,7 +1740,22 @@ export function renderNaturalBubbleSticker(
     ) {
         const wallHit = detectInnerWallHit(stage3.rawBounds, roi, roi.pageWidth, roi.pageHeight);
         if (wallHit.hit) {
-            const expandRoi = computeExpandedNaturalStickerRoi(roi, wallHit, roi.pageWidth, roi.pageHeight);
+            const bubbleCenter =
+                input.bubbleCenter !== undefined
+                    ? input.bubbleCenter
+                    : typeof roi.bubbleCenterX === 'number' &&
+                        Number.isFinite(roi.bubbleCenterX) &&
+                        typeof roi.bubbleCenterY === 'number' &&
+                        Number.isFinite(roi.bubbleCenterY)
+                      ? { x: roi.bubbleCenterX, y: roi.bubbleCenterY }
+                      : null;
+            const expandRoi = computeExpandedNaturalStickerRoi(
+                roi,
+                wallHit,
+                roi.pageWidth,
+                roi.pageHeight,
+                bubbleCenter,
+            );
             return {
                 rgbaBuffer: new ArrayBuffer(0),
                 width: 0,

@@ -619,8 +619,29 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     coreSrc,
-    /const\s+bt\s*=\s*component\.borderMask\b[\s\S]{0,450}?\(bt\s*&\s*3\)\s*===\s*3\s*\|\|\s*\(bt\s*&\s*12\)\s*===\s*12/,
-    'BubbleDetectorCore.ts must enforce 4-bit borderMask 5-gate admission (1:1 with C++17)'
+    /const\s+bt\s*=\s*component\.borderMask\b[\s\S]{0,200}?const\s+physBt\s*=\s*bt\s*&\s*physEdgeMask\b[\s\S]{0,120}?const\s+innerRoiBt\s*=\s*bt\s*&\s*~physEdgeMask\b[\s\S]{0,350}?\(physBt\s*&\s*3\)\s*===\s*3\s*\|\|\s*\(physBt\s*&\s*12\)\s*===\s*12/,
+    'BubbleDetectorCore.ts must enforce R1 physBt / innerRoiBt split with 5-gate physical border admission (1:1 with C++17)'
+  );
+  assert.match(
+    coreSrc,
+    /const\s+isInnerRoiClipped\s*=\s*physBt\s*===\s*0\s*&&\s*innerRoiBt\s*!==\s*0\b[\s\S]{0,450}?!isInnerRoiClipped[\s\S]{0,300}?text\.count\s*<\s*2\s*\|\|\s*text\.score\s*<\s*0\.18/,
+    'BubbleDetectorCore.ts R1 innerRoiBt branch must require detached >= 2 & text.score >= 0.18 without singleGlyphBrightBubble bypass'
+  );
+  // v4.4.2 R1 FastROI expansion (280 / 720 / 0.65)
+  assert.match(
+    serviceCodeOnly,
+    /export\s+function\s+computeLocalRegionBounds\([\s\S]{0,220}?ratio\s*=\s*0\.65\b/,
+    'BubbleDetectionService.computeLocalRegionBounds must default ratio to 0.65 (R1)'
+  );
+  const localRoiExpandedCalls = serviceCodeOnly.match(/computeLocalRegionBounds\([\s\S]{0,180}?,\s*280,\s*720,\s*0\.65,?\s*\)/g) || [];
+  assert.ok(
+    localRoiExpandedCalls.length >= 2,
+    `BubbleDetectionService must use (280, 720, 0.65) in both detectLocalForImage and detectClickCandidateSync (found ${localRoiExpandedCalls.length})`
+  );
+  assert.equal(
+    /computeLocalRegionBounds\([\s\S]{0,180}?,\s*(?:240|256),\s*480,\s*0\.5\b/.test(serviceCodeOnly),
+    false,
+    'BubbleDetectionService must not leave residual 240/256/480/0.5 local ROI calls'
   );
   const toWorkerIdx = serviceCodeOnly.indexOf('export function toWorkerDetectorOptions(');
   assert.ok(toWorkerIdx >= 0, 'BubbleDetectionService.ts must export toWorkerDetectorOptions');
@@ -661,6 +682,67 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     renderStickerBody,
     /computeClassicBubbleFallbackMask\s*\([\s\S]{0,240}?validBounds\s*,?\s*\)/,
     'renderNaturalBubbleSticker must pass validBounds into computeClassicBubbleFallbackMask'
+  );
+  assert.match(
+    renderStickerBody,
+    /\bbuildMicroUnetInputRgba256\s*\(/,
+    'renderNaturalBubbleSticker must invoke v2.2 buildMicroUnetInputRgba256'
+  );
+  assert.match(
+    renderStickerBody,
+    /computeExpandedNaturalStickerRoi\s*\([\s\S]{0,200}?bubbleCenter\s*,?\s*\)/,
+    'renderNaturalBubbleSticker must pass bubbleCenter into computeExpandedNaturalStickerRoi (R3)'
+  );
+  // v4.4.2 R2/R3/R4/R5 static contract gates in NaturalBubbleStickerEngine.ts
+  assert.match(
+    stickerEngineSrc,
+    /candLongSide\s*>\s*0\.72\s*\*\s*pageMinSide\s*\|\|\s*candArea\s*>\s*0\.28\s*\*\s*pageArea/,
+    'computeNaturalStickerRoi must enforce R3 giant candidate thresholds (0.72 / 0.28)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /0\.74\s*\*\s*pageMinSide[\s\S]{0,200}?0\.45\s*\+\s*tapPoint\.x\s*\*\s*0\.55/,
+    'computeNaturalStickerRoi must cap giant roiSpan at 0.74*pageMinSide with 0.55 tap pull (R3)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /0\.70\s*\*\s*tapPoint\.x\s*\+\s*0\.30\s*\*\s*bubbleCenterX/,
+    'computeNaturalStickerRoi must apply R2-hardening 0.70/0.30 gentle inward seed pull'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /bounds256\.minX\s*<=\s*6[\s\S]{0,180}?bounds256\.maxX\s*>=\s*249[\s\S]{0,120}?bounds256\.maxY\s*>=\s*249/,
+    'detectInnerWallHit must enforce R3 <= 6 / >= 249 inner-wall margins'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /hitOpposite\s*\?\s*1\.65\s*:\s*1\.46/,
+    'computeExpandedNaturalStickerRoi must expand 1.65x on opposite-wall hit and 1.46x on single-wall hit (R3)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /oldCx\s*\*\s*0\.60\s*\+\s*effectiveCenter\.x\s*\*\s*0\.40/,
+    'computeExpandedNaturalStickerRoi must re-center 40% toward bubbleCenter on opposite-wall hit (R3)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /STAGE3_TEXT_STROKE_MAX_AREA\s*=\s*420\b[\s\S]{0,80}?STAGE3_TEXT_STROKE_MAX_SPAN\s*=\s*48\b/,
+    'NaturalBubbleStickerEngine must lock R4-hardening Patch #3 bold-text thresholds (area <= 420, span <= 48)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /!touchesExterior\s*&&\s*!touchesBorder\s*&&\s*tail\s*<=\s*STAGE3_TEXT_STROKE_MAX_AREA/,
+    'NaturalBubbleStickerEngine Patch #3 must require !touchesExterior && !touchesBorder before exempting dark strokes'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /STAGE3_ERODE_RADIUS_SQ\s*=\s*1\.25\b[\s\S]{0,80}?STAGE3_WHITE_RIM_KEEP_SQ\s*=\s*2\.89\b[\s\S]{0,80}?STAGE3_DARK_OUTLINE_KEEP_SQ\s*=\s*10\.24\b/,
+    'NaturalBubbleStickerEngine must lock R4 white-neck preservation constants (1.25 / 2.89 / 10.24)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /STAGE3_LARGE_MULTI_MIN_FILL_TO_BOX\s*=\s*0\.24\b[\s\S]{0,240}?STAGE3_SPIKY_SHAVE_RADIUS_SQ\s*=\s*9\.0\b[\s\S]{0,120}?STAGE3_SPIKY_MIN_SHAVED_AREA\s*=\s*240\b[\s\S]{0,120}?STAGE3_SPIKY_MIN_CORE_COMPACTNESS\s*=\s*0\.22\b/,
+    'NaturalBubbleStickerEngine must lock R5 adaptive fillToBox=0.24 and r=3 spiky-burst shaved-core constants'
   );
   const magnifierCodeOnly = stripCLikeComments(magnifierSrcForGate);
   const magnifierComponentIdx = magnifierCodeOnly.indexOf('export const ReaderBubbleMagnifier =');
@@ -762,13 +844,29 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'handleStage3NullRejection must never cancel a pending 1A 220ms single-click close timer'
   );
   const unetSrc = fs.readFileSync(path.join(hostDir, 'BubbleMicroUnetCore.ts'), 'utf8');
+  const unetCodeOnly = stripCLikeComments(unetSrc);
   assert.match(
-    unetSrc,
+    unetCodeOnly,
     /MABM_EXPECTED_BYTES\s*=\s*221508/,
     'BubbleMicroUnetCore must pin MABM_EXPECTED_BYTES to 221508 (v2)'
   );
   assert.match(
-    unetSrc,
+    unetCodeOnly,
+    /BUBBLE_UNET_TAP_SIGMA_NEAR\s*=\s*14\.0\b[\s\S]{0,80}?BUBBLE_UNET_TAP_SIGMA_FAR\s*=\s*56\.0\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_NEAR\s*=\s*0\.28\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_FAR\s*=\s*0\.42\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_CAV\s*=\s*0\.30\b[\s\S]{0,80}?BUBBLE_UNET_CAV_PULL_ALPHA\s*=\s*0\.45\b[\s\S]{0,80}?BUBBLE_UNET_CAV_WHITE_LUMA_MIN\s*=\s*192\b[\s\S]{0,80}?BUBBLE_UNET_BOT_DILATION_1\s*=\s*2\b[\s\S]{0,80}?BUBBLE_UNET_BOT_DILATION_2\s*=\s*4\b/,
+    'BubbleMicroUnetCore must lock all v2.2 Channel-4 and bottleneck dilation constants (14/56/0.28/0.42/0.30/0.45/192/2/4)'
+  );
+  assert.match(
+    unetCodeOnly,
+    /export\s+function\s+buildMicroUnetInputRgba256\s*\([\s\S]{0,3500}?whiteCore\[idx\]\s*=[\s\S]{0,200}?white\[idx\s*-\s*size\]\s*&&\s*white\[idx\s*\+\s*size\]/,
+    'BubbleMicroUnetCore.buildMicroUnetInputRgba256 must implement 1px 4-neighbor whiteCore pre-erosion (Patch #2)'
+  );
+  assert.match(
+    unetCodeOnly,
+    /dsRes\s*\(\s*d4\s*,\s*128\s*,\s*16\s*,\s*16\s*,\s*BUBBLE_UNET_BOT_DILATION_1\s*\)[\s\S]{0,120}?dsRes\s*\(\s*b1\s*,\s*128\s*,\s*16\s*,\s*16\s*,\s*BUBBLE_UNET_BOT_DILATION_2\s*\)/,
+    'BubbleMicroUnetCore bottleneck must use bot1/bot2 dilations (2, 4)'
+  );
+  assert.match(
+    unetCodeOnly,
     /Number\.isFinite\s*\(/,
     'BubbleMicroUnetCore must reject non-finite weights/biases and outputs (Rev44-P2-5)'
   );
@@ -906,8 +1004,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     invariantsLedger,
+    /###\s+6\.9[\s\S]*?whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?280[\s\S]*?720[\s\S]*?0\.65[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25[\s\S]*?2\.89[\s\S]*?10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
+    'docs/INVARIANTS.md §6.9 must document v4.4.2 Ch4 whiteCore, bot d=(2,4), R1/R2/R3/R4/R5 contracts'
+  );
+  assert.match(
+    invariantsLedger,
     /###\s+6\.11[\s\S]*?gMicroUNetCancelGen[\s\S]*?onPageChanged[\s\S]*?onDestroy[\s\S]*?onTrimMemory[\s\S]*?tripCircuitBreaker/,
     'docs/INVARIANTS.md §6.11 must document gMicroUNetCancelGen lock-before-sampling order and onPageChanged/onDestroy/onTrimMemory/tripCircuitBreaker release points (3B-P2-6)'
+  );
+  assert.match(
+    invariantsLedger,
+    /###\s+6\.11[\s\S]*?whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25\s*\/\s*2\.89\s*\/\s*10\.24[\s\S]*?0\.24/,
+    'docs/INVARIANTS.md §6.11 must document v4.4.2 cross-platform parity contracts'
   );
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');

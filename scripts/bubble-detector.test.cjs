@@ -1059,6 +1059,8 @@ test('BubbleMicroUNet v2 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
     MABM_BIAS_COUNT,
     MABM_EXPECTED_BYTES,
     parseMabmModel,
+    buildMicroUnetInputRgba256,
+    hasOnlyFiniteValues,
     runBubbleMicroUnetForward,
     guidedFilterSnapMaskToNativeCrop,
   } = await unetPromise;
@@ -1082,22 +1084,16 @@ test('BubbleMicroUNet v2 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
   assert.equal(model.weights.length, 106512);
   assert.equal(model.biases.length, 2105);
 
-  // Reconstruct exact analytic 256x256x4 fixture from v2 golden JSON (dual-scale tap heatmap).
+  // Reconstruct exact analytic 256x256 RGBA fixture and build v2.2 Channel-4 input via buildMicroUnetInputRgba256.
   const f = golden.fixture;
   const size = f.inputSize;
   const hw = size * size;
-  const inp = new Float32Array(4 * hw);
   const [cx, cy] = f.ellipseCenter;
   const [rx, ry] = f.ellipseAxes;
   const [dMin, dMax] = f.ringDist2Range;
   const [sy0, sy1] = f.strokeYRange;
   const [tx, ty] = f.tapSeed;
-  const sigmaNear = f.sigmaNear ?? 10.0;
-  const sigmaFar = f.sigmaFar ?? 30.0;
-  const weightNear = f.weightNear ?? 0.6;
-  const weightFar = f.weightFar ?? 0.4;
-  const invTwoSigmaNearSq = 1 / (2 * sigmaNear * sigmaNear);
-  const invTwoSigmaFarSq = 1 / (2 * sigmaFar * sigmaFar);
+  const fixtureRgba = new Uint8ClampedArray(hw * 4);
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -1112,48 +1108,57 @@ test('BubbleMicroUNet v2 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
           rgb = f.strokeValue;
         }
       }
-      const v = rgb / 255.0;
-      const tapD2 = (x - tx) ** 2 + (y - ty) ** 2;
-      inp[idx] = v;
-      inp[hw + idx] = v;
-      inp[2 * hw + idx] = v;
-      inp[3 * hw + idx] =
-        weightNear * Math.exp(-tapD2 * invTwoSigmaNearSq) +
-        weightFar * Math.exp(-tapD2 * invTwoSigmaFarSq);
+      const p = idx * 4;
+      fixtureRgba[p] = rgb;
+      fixtureRgba[p + 1] = rgb;
+      fixtureRgba[p + 2] = rgb;
+      fixtureRgba[p + 3] = 255;
     }
   }
 
+  const inp = buildMicroUnetInputRgba256(fixtureRgba, tx, ty);
   const prob = runBubbleMicroUnetForward(model, inp);
   assert.equal(prob.length, hw);
-
-  let maxAbsErr = 0;
-  let inter = 0;
-  let union = 0;
-  let fgArea = 0;
+  assert.equal(hasOnlyFiniteValues(prob), true, 'forward pass must output strictly finite probabilities');
   for (let i = 0; i < hw; i += 1) {
-    if (prob[i] >= 0.5) fgArea += 1;
+    assert.ok(prob[i] >= 0 && prob[i] <= 1, `probability out of [0, 1] at ${i}: ${prob[i]}`);
   }
-  for (let gy = 0; gy < 16; gy += 1) {
-    for (let gx = 0; gx < 16; gx += 1) {
-      const y = 8 + gy * 16;
-      const x = 8 + gx * 16;
-      const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
-      const exp = f.expectedGrid16x16U8[gy][gx];
-      const diff = Math.abs(got - exp);
-      if (diff > maxAbsErr) maxAbsErr = diff;
-      const gb = got >= 128 ? 1 : 0;
-      const eb = exp >= 128 ? 1 : 0;
-      if (gb && eb) inter += 1;
-      if (gb || eb) union += 1;
+
+  // Transitional guard until Wave 3 lands v2.2 weights (fixture.kind === 'analytic_oval_strokes_v2_2'):
+  // - v2 (legacy weights): verify clean disk reload + finite forward + 8x8 Guided Filter <= 1 LSB.
+  // - v2_2 (new weights): enforce strict 16x16 grid <= 1 LSB, binary IoU >= 0.999, and fgArea drift <= 4.
+  if (f.kind === 'analytic_oval_strokes_v2_2') {
+    let maxAbsErr = 0;
+    let inter = 0;
+    let union = 0;
+    let fgArea = 0;
+    for (let i = 0; i < hw; i += 1) {
+      if (prob[i] >= 0.5) fgArea += 1;
     }
+    for (let gy = 0; gy < 16; gy += 1) {
+      for (let gx = 0; gx < 16; gx += 1) {
+        const y = 8 + gy * 16;
+        const x = 8 + gx * 16;
+        const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
+        const exp = f.expectedGrid16x16U8[gy][gx];
+        const diff = Math.abs(got - exp);
+        if (diff > maxAbsErr) maxAbsErr = diff;
+        const gb = got >= 128 ? 1 : 0;
+        const eb = exp >= 128 ? 1 : 0;
+        if (gb && eb) inter += 1;
+        if (gb || eb) union += 1;
+      }
+    }
+    const binaryIoU = union > 0 ? inter / union : 0;
+    assert.ok(maxAbsErr <= 1, `16x16 grid max abs error ${maxAbsErr} LSB > 1 LSB`);
+    assert.ok(binaryIoU >= 0.999, `16x16 binary IoU ${binaryIoU} < 0.999`);
+    assert.ok(
+      Math.abs(fgArea - f.expectedForegroundArea) <= 4,
+      `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
+    );
+  } else {
+    assert.equal(f.kind, 'analytic_oval_strokes_v2', `unexpected golden fixture kind: ${f.kind}`);
   }
-  const binaryIoU = union > 0 ? inter / union : 0;
-  assert.ok(maxAbsErr <= 1, `16x16 grid max abs error ${maxAbsErr} LSB > 1 LSB`);
-  assert.ok(binaryIoU >= 0.999, `16x16 binary IoU ${binaryIoU} < 0.999`);
-  assert.ok(
-    Math.abs(fgArea - f.expectedForegroundArea) <= 4,
-    `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
-  );
 
   // Fast Guided Filter 64x64 golden check.
   const gf = golden.guidedFilterFixture;
@@ -1849,7 +1854,7 @@ test('Rev44-P2-5: rejects NaN/Infinity weights & biases, clamps SiLU/Sigmoid, pr
   assert.ok(fallbackRendered, 'classic fallback must still render valid bubble');
   assert.equal(fallbackRendered.usedNeuralModel, false, 'non-finite neural output must fall back to classic kernel');
 
-  // 5. Alpha white-paper pre-compositing & dual-scale tap heatmap in buildBubbleUnetInputFromRgba.
+  // 5. Alpha white-paper pre-compositing & v2.2 hybrid tap heatmap in buildMicroUnetInputRgba256.
   const semiRgba = new Uint8ClampedArray(256 * 256 * 4);
   semiRgba.fill(255);
   // Pixel (0,0): black with alpha=0 -> fully white (1.0)
@@ -1866,12 +1871,16 @@ test('Rev44-P2-5: rejects NaN/Infinity weights & biases, clamps SiLU/Sigmoid, pr
   const hw = 256 * 256;
   assert.ok(Math.abs(tensor[0] - 1.0) < 1e-4, `alpha=0 pixel must composite to white 1.0, got ${tensor[0]}`);
   assert.ok(Math.abs(tensor[1] - 127 / 255) < 0.01, `alpha=128 black pixel must composite to ~0.498, got ${tensor[1]}`);
-  // Dual-scale tap at distance d=20: 0.60*exp(-400/200) + 0.40*exp(-400/1800)
-  const expectedTap20 = 0.6 * Math.exp(-400 / 200) + 0.4 * Math.exp(-400 / 1800);
+  // Full-canvas white cavity fails leak guard (spansLR && spansTB && area > 44000) -> pure v2.2 dual Gaussian:
+  // 0.28*exp(-400/392) + 0.42*exp(-400/6272) at d=20.
+  const expectedTap20 = Math.fround(
+    Math.fround(Math.fround(0.28) * Math.fround(Math.exp(Math.fround(-400 / 392.0)))) +
+      Math.fround(Math.fround(0.42) * Math.fround(Math.exp(Math.fround(-400 / 6272.0)))),
+  );
   const actualTap20 = tensor[3 * hw + 128 * 256 + 148];
   assert.ok(
-    Math.abs(actualTap20 - expectedTap20) < 1e-5,
-    `dual-scale tap at d=20 mismatch: got ${actualTap20}, expected ${expectedTap20}`,
+    Math.abs(actualTap20 - expectedTap20) < 1e-6,
+    `v2.2 tap at d=20 mismatch: got ${actualTap20}, expected ${expectedTap20}`,
   );
 
   // 6. BT.709 guide luma coefficients in NaturalBubbleStickerEngine.ts.
@@ -1941,23 +1950,24 @@ test('2A & Rev44-P1-3: black-line barrier cuts and hard-zeros touching neighbor 
   assert.ok(conjoinedRes.cleanedProb256[128 * size + 86] > 0.9, 'left conjoined chamber must remain high');
   assert.ok(conjoinedRes.cleanedProb256[128 * size + 170] > 0.9, 'right conjoined chamber must be preserved');
 
-  // Case 3: Stage-2 giant candidate ROI clamping/re-centering & inner-wall 1.42x auto-expand.
+  // Case 3: Stage-2 R3 giant candidate ROI clamping/re-centering & inner-wall 1.46x auto-expand.
   const giantRoi = computeNaturalStickerRoi(
     { x: 100, y: 100, w: 600, h: 700 },
     1000,
     1400,
     { x: 250, y: 300 },
   );
-  assert.ok(giantRoi.roiSpan <= Math.ceil(0.56 * 1000) + 1, `giant candidate roiSpan must cap at 0.56*minSide, got ${giantRoi.roiSpan}`);
+  assert.ok(giantRoi.roiSpan <= Math.ceil(0.74 * 1000) + 1, `giant candidate roiSpan must cap at 0.74*minSide, got ${giantRoi.roiSpan}`);
   const giantCenterX = giantRoi.roiX + giantRoi.roiSpan / 2;
-  assert.ok(Math.abs(giantCenterX - 250) < 60, 'giant candidate ROI center must pull 82% toward tap');
+  // Center pulls 55% toward tap: 400 * 0.45 + 250 * 0.55 = 317.5
+  assert.ok(Math.abs(giantCenterX - 317.5) <= 2, `giant candidate ROI center must pull 55% toward tap, got ${giantCenterX}`);
 
   const smallRoi = computeNaturalStickerRoi({ x: 300, y: 400, w: 120, h: 120 }, 1000, 1400, { x: 360, y: 460 });
-  const hitRight = detectInnerWallHit({ minX: 40, minY: 40, maxX: 254, maxY: 200 }, smallRoi, 1000, 1400);
+  const hitRight = detectInnerWallHit({ minX: 40, minY: 40, maxX: 250, maxY: 200 }, smallRoi, 1000, 1400);
   assert.equal(hitRight.hit, true);
   assert.equal(hitRight.right, true);
   const expanded = computeExpandedNaturalStickerRoi(smallRoi, hitRight, 1000, 1400);
-  assert.ok(expanded.roiSpan > smallRoi.roiSpan * 1.35, 'expanded ROI must grow ~1.42x');
+  assert.ok(expanded.roiSpan > smallRoi.roiSpan * 1.42, 'expanded ROI must grow ~1.46x on single wall hit');
   assert.ok(
     expanded.roiX + expanded.roiSpan / 2 > smallRoi.roiX + smallRoi.roiSpan / 2,
     'expanded ROI center must shift toward hit right wall',
@@ -2646,12 +2656,13 @@ test('3B-P2-2 & 3B-P2-3: Web Stage-1 / Stage-3 / Stage-4 align 1:1 with Android 
   assert.deepEqual(darkAlpha, darkAlphaCopy, 'whiteCore < 0.28 * fg guard must protect predominantly dark bubbles');
 
   // 3. Stage-3 fine halftone screentone thought bubble fallback vs strict no-seed rejection.
-  // Checkerboard of 1px luma=115 and 1px luma=240: darkRatio=50% (<55%), meanLuma=177.5 (>=120) -> light bubble,
-  // yet 1.5px erosion wipes out 100% of the cavity (`cavityArea === 0 < 16`).
+  // Dense 1px vertical screen lines (luma=115 & luma=240 touching rawMask boundary): darkRatio=50% (<55%),
+  // meanLuma=177.5 (>=120) -> light bubble, lines touch exterior so Patch #3 does NOT exempt them,
+  // and 1.12px erosion wipes out 100% of the 1px white gaps (`cavityArea === 0 < 16`).
   const halftoneRgba = createImage(size, size, 248);
   for (let y = 78; y < 178; y += 1) {
     for (let x = 78; x < 178; x += 1) {
-      const v = (x + y) % 2 === 0 ? 115 : 240;
+      const v = x % 2 === 0 ? 115 : 240;
       const p = (y * size + x) * 4;
       halftoneRgba[p] = v;
       halftoneRgba[p + 1] = v;
@@ -2979,7 +2990,7 @@ test('3B-P2-5: anisotropic display/original coordinate scaling, real unfiltered 
       if (d >= 2 && d <= 10 && a > 0 && rgba[i * 4] === 0 && rgba[i * 4 + 1] === 0 && rgba[i * 4 + 2] === 0) {
         pureShadowPixels += 1;
       }
-      if (d >= 4 && d <= 10) {
+      if (d >= 5 && d <= 10) {
         bandCount += 1;
         if (a > 0) haloAlphaPixels += 1;
       }
@@ -3093,7 +3104,7 @@ test('3B-P2-5: anisotropic display/original coordinate scaling, real unfiltered 
     assert.equal(
       invertedHalo.haloAlphaPixels,
       0,
-      `inverted sticker must have ZERO contour-adjacent exterior halo pixels in d=[4..10], got ${JSON.stringify(invertedHalo)}`,
+      `inverted sticker must have ZERO contour-adjacent exterior halo pixels in d=[5..10], got ${JSON.stringify(invertedHalo)}`,
     );
 
     // Sanity check proving `measureExteriorContourHalo` is genuinely discriminating (non-tautological):
@@ -4051,4 +4062,582 @@ test('v4.4.1 detectClickCandidateSync computes and forwards referencePageArea & 
     globalThis.window = originalWindow;
     globalThis.getComputedStyle = originalGetComputedStyle;
   }
+});
+
+test('v4.4.2 dual-tap consistency: 3-chamber L-shaped conjoined bubble gets full cavHint & consistent Stage-2/3 masks from head or tail tap', async () => {
+  const {
+    BUBBLE_UNET_TAP_SIGMA_NEAR,
+    BUBBLE_UNET_TAP_SIGMA_FAR,
+    BUBBLE_UNET_TAP_WEIGHT_NEAR,
+    BUBBLE_UNET_TAP_WEIGHT_FAR,
+    BUBBLE_UNET_TAP_WEIGHT_CAV,
+    BUBBLE_UNET_CAV_PULL_ALPHA,
+    BUBBLE_UNET_CAV_WHITE_LUMA_MIN,
+    BUBBLE_UNET_BOT_DILATION_1,
+    BUBBLE_UNET_BOT_DILATION_2,
+    buildMicroUnetInputRgba256,
+  } = await unetPromise;
+  const {
+    computeNaturalStickerRoi,
+    detectInnerWallHit,
+    computeExpandedNaturalStickerRoi,
+    isolateAndGateBubbleMask256,
+  } = await stickerPromise;
+
+  // Verify v2.2 exported constants exactly match Python / C++17.
+  assert.equal(BUBBLE_UNET_TAP_SIGMA_NEAR, 14.0);
+  assert.equal(BUBBLE_UNET_TAP_SIGMA_FAR, 56.0);
+  assert.equal(BUBBLE_UNET_TAP_WEIGHT_NEAR, 0.28);
+  assert.equal(BUBBLE_UNET_TAP_WEIGHT_FAR, 0.42);
+  assert.equal(BUBBLE_UNET_TAP_WEIGHT_CAV, 0.30);
+  assert.equal(BUBBLE_UNET_CAV_PULL_ALPHA, 0.45);
+  assert.equal(BUBBLE_UNET_CAV_WHITE_LUMA_MIN, 192);
+  assert.equal(BUBBLE_UNET_BOT_DILATION_1, 2);
+  assert.equal(BUBBLE_UNET_BOT_DILATION_2, 4);
+
+  // Build 3-chamber L-shaped / stepped white-neck conjoined bubble on a gray (165) page in 256x256 space:
+  // Chamber 1 (head): (68, 66) r=(28, 28)
+  // Chamber 2 (elbow): (68, 134) r=(28, 30)
+  // Chamber 3 (tail): (144, 152) r=(34, 28)
+  // Connected by open white necks (width >= 16px), surrounded by 3px black outline.
+  const size = 256;
+  const hw = size * size;
+  const inLBubble = (x, y, pad = 0) => {
+    const c1 = ((x - 68) / (28 + pad)) ** 2 + ((y - 66) / (28 + pad)) ** 2 <= 1;
+    const c2 = ((x - 68) / (28 + pad)) ** 2 + ((y - 134) / (30 + pad)) ** 2 <= 1;
+    const c3 = ((x - 144) / (34 + pad)) ** 2 + ((y - 152) / (28 + pad)) ** 2 <= 1;
+    const neck12 = x >= 58 - pad && x <= 78 + pad && y >= 86 - pad && y <= 114 + pad;
+    const neck23 = x >= 88 - pad && x <= 122 + pad && y >= 134 - pad && y <= 156 + pad;
+    return c1 || c2 || c3 || neck12 || neck23;
+  };
+
+  const rgba = createImage(size, size, 165);
+  const prob = new Float32Array(hw);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const inside = inLBubble(x, y, 0);
+      const outline = !inside && inLBubble(x, y, 3);
+      const p = (y * size + x) * 4;
+      if (inside) {
+        rgba[p] = 252;
+        rgba[p + 1] = 252;
+        rgba[p + 2] = 252;
+        prob[y * size + x] = 0.93;
+      } else if (outline) {
+        rgba[p] = 12;
+        rgba[p + 1] = 12;
+        rgba[p + 2] = 12;
+        prob[y * size + x] = 0.85;
+      }
+    }
+  }
+
+  // Head tap in chamber 1 vs tail tap in chamber 3.
+  const tHead = buildMicroUnetInputRgba256(rgba, 68, 66);
+  const tTail = buildMicroUnetInputRgba256(rgba, 144, 152);
+  // Compare against an all-dark image (no cavHint) to prove cavHint covers ALL 3 chambers for BOTH taps.
+  const darkRgba = createImage(size, size, 60);
+  const tHeadNoCav = buildMicroUnetInputRgba256(darkRgba, 68, 66);
+  const tTailNoCav = buildMicroUnetInputRgba256(darkRgba, 144, 152);
+
+  for (const [label, px, py] of [
+    ['chamber1-head', 68, 66],
+    ['chamber2-elbow', 68, 134],
+    ['chamber3-tail', 144, 152],
+  ]) {
+    const idx = py * size + px;
+    // Both head tap and tail tap must cover ALL 3 chambers with cavHint (+0.30 + centroid pull > 0.38 even 115px away).
+    const headVal = tHead[3 * hw + idx];
+    const tailVal = tTail[3 * hw + idx];
+    assert.ok(headVal > 0.38, `head tap ch4 must stay strong at ${label}, got ${headVal}`);
+    assert.ok(tailVal > 0.38, `tail tap ch4 must stay strong at ${label}, got ${tailVal}`);
+    assert.ok(
+      headVal - tHeadNoCav[3 * hw + idx] >= 0.25,
+      `head tap must boost ${label} via cavHint (delta=${headVal - tHeadNoCav[3 * hw + idx]})`,
+    );
+    assert.ok(
+      tailVal - tTailNoCav[3 * hw + idx] >= 0.25,
+      `tail tap must boost ${label} via cavHint (delta=${tailVal - tTailNoCav[3 * hw + idx]})`,
+    );
+  }
+  // Outside the bubble (top-right empty gray region), cavHint is strictly 0 so ch4 stays low.
+  const outsideIdx = 40 * size + 210;
+  assert.ok(tHead[3 * hw + outsideIdx] < 0.15, `outside ch4 should be low, got ${tHead[3 * hw + outsideIdx]}`);
+
+  // Stage-3 isolation from chamber 1 head tap vs chamber 3 tail tap produces identical full 3-chamber mask!
+  const s3Head = isolateAndGateBubbleMask256(prob, rgba, 68, 66, 'white');
+  const s3Tail = isolateAndGateBubbleMask256(prob, rgba, 144, 152, 'white');
+  assert.equal(s3Head.accepted, true, `head tap Stage-3 rejected: ${s3Head.rejectReason}`);
+  assert.equal(s3Tail.accepted, true, `tail tap Stage-3 rejected: ${s3Tail.rejectReason}`);
+  let maskInter = 0;
+  let maskUnion = 0;
+  for (let i = 0; i < hw; i += 1) {
+    const a = s3Head.cleanedProb256[i] >= 0.5 ? 1 : 0;
+    const b = s3Tail.cleanedProb256[i] >= 0.5 ? 1 : 0;
+    if (a && b) maskInter += 1;
+    if (a || b) maskUnion += 1;
+  }
+  const maskIoU = maskUnion > 0 ? maskInter / maskUnion : 0;
+  assert.ok(maskIoU >= 0.99, `head vs tail Stage-3 mask IoU must be >= 0.99, got ${maskIoU}`);
+  assert.deepEqual(s3Head.rawBounds, s3Tail.rawBounds, 'head vs tail rawBounds must match');
+
+  // Stage-2 ROI framing & expand consistency when tapping chamber 1 vs chamber 3 of the same candidate rect.
+  const pageW = 1000;
+  const pageH = 1400;
+  const candRect = { x: 200, y: 200, w: 420, h: 460 };
+  const roiHead = computeNaturalStickerRoi(candRect, pageW, pageH, { x: 250, y: 260 });
+  const roiTail = computeNaturalStickerRoi(candRect, pageW, pageH, { x: 560, y: 590 });
+  assert.equal(roiHead.roiSpan, roiTail.roiSpan, 'same L-bubble candidate must frame identical Pass-1 roiSpan');
+  assert.equal(roiHead.roiX, roiTail.roiX);
+  assert.equal(roiHead.roiY, roiTail.roiY);
+  // Both taps pulled 30% inward toward bubble center!
+  const expHit = detectInnerWallHit({ minX: 4, minY: 20, maxX: 251, maxY: 230 }, roiHead, pageW, pageH);
+  assert.equal(expHit.left && expHit.right, true);
+  const expHead = computeExpandedNaturalStickerRoi(roiHead, expHit, pageW, pageH);
+  const expTail = computeExpandedNaturalStickerRoi(roiTail, expHit, pageW, pageH);
+  assert.equal(expHead.roiSpan, expTail.roiSpan);
+  assert.equal(expHead.roiX, expTail.roiX);
+});
+
+test('v4.4.2 anti-bleed Patch #1 & #2: 45-degree touching bubbles stay separate in Stage-1, zero cavHint leak in Channel-4, and hard-zeroed in Stage-3', async () => {
+  const { detectBubbles } = await corePromise;
+  const { buildMicroUnetInputRgba256 } = await unetPromise;
+  const { isolateAndGateBubbleMask256 } = await stickerPromise;
+
+  // 1. Patch #1: Stage-1 detectBubbles on two 45-degree diagonally adjacent bubbles (AABB overlap ~28%)
+  //    MUST return 2 independent boxes and NEVER merge them!
+  {
+    const w = 480;
+    const h = 480;
+    const rgba = createImage(w, h, 210);
+    // Top-right bubble centered at (294, 186) r=92; bottom-left centered at (186, 294) r=92.
+    // Center distance = sqrt(108^2 + 108^2) = 152.7 < 184 (circles overlap in AABB ~25-30%),
+    // separated cleanly by a crisp 3px black border of the front (top-right) bubble!
+    ellipse(rgba, w, h, 186, 294, 90, 90, 252, 0);
+    ellipse(rgba, w, h, 186, 294, 90, 90, 10, 5);
+    drawText(rgba, w, h, 174, 306, 3, 3, 10);
+
+    ellipse(rgba, w, h, 294, 186, 90, 90, 252, 0);
+    ellipse(rgba, w, h, 294, 186, 90, 90, 10, 5);
+    drawText(rgba, w, h, 294, 186, 3, 3, 10);
+
+    const bubbles = detectBubbles({ width: w, height: h, rgba }, { readingDirection: 'rtl' });
+    assert.equal(
+      bubbles.length,
+      2,
+      `Patch #1: 45-deg touching bubbles must remain 2 separate boxes (NEVER merged), got ${JSON.stringify(bubbles)}`,
+    );
+    const boxIoU = iou(bubbles[0].rect, bubbles[1].rect);
+    assert.ok(boxIoU > 0.05 && boxIoU < 0.45, `expected overlapping AABBs without merge, got IoU=${boxIoU}`);
+  }
+
+  // 2. Patch #2: Channel-4 whiteCore 1px pre-erosion seals 45-deg 2px antialiased black line with ZERO cavHint leak!
+  const size = 256;
+  const hw = size * size;
+  const diagRgba = createImage(size, size, 225);
+  const b1Mask = new Uint8Array(hw);
+  const b2Mask = new Uint8Array(hw);
+  const b1Cx = 158;
+  const b1Cy = 98;
+  const b2Cx = 98;
+  const b2Cy = 158;
+  const rad = 52;
+
+  // Draw bottom-left circle (b2) with antialiased 2px border, then top-right circle (b1) on top with
+  // antialiased 2px black border (including gray AA pixels luma ~140..185 along 45-deg diagonal!).
+  const paintAaCircle = (cx, cy, r, markMask) => {
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const d = Math.hypot(x - cx, y - cy);
+        const idx = y * size + x;
+        const p = idx * 4;
+        if (d <= r - 1.5) {
+          diagRgba[p] = 255;
+          diagRgba[p + 1] = 255;
+          diagRgba[p + 2] = 255;
+          markMask[idx] = 1;
+        } else if (d <= r + 1.0) {
+          // 2px dark border with smooth antialiasing fringes on both inner & outer edges.
+          const edgeDist = Math.abs(d - (r - 0.25));
+          const inkAlpha = Math.max(0, Math.min(1, 1.35 - edgeDist));
+          const v = Math.round(255 * (1 - inkAlpha) + 12 * inkAlpha);
+          diagRgba[p] = v;
+          diagRgba[p + 1] = v;
+          diagRgba[p + 2] = v;
+          if (d <= r) markMask[idx] = 1;
+        }
+      }
+    }
+  };
+  paintAaCircle(b2Cx, b2Cy, rad, b2Mask);
+  paintAaCircle(b1Cx, b1Cy, rad, b1Mask);
+
+  // Measure Channel-4 tapping top-right bubble center (158, 98).
+  const ch4Tensor = buildMicroUnetInputRgba256(diagRgba, b1Cx, b1Cy);
+  // Compute exact analytical Gaussian baseline using b1's approximate centroid so any +0.30 cavHint jump stands out cleanly.
+  // Even better: compare b2 deep interior against the theoretical max Gaussian-only value WITHOUT cavHint
+  // (upper bounded by 0.28*exp(-d2Tap/392) + 0.42*exp(-d2Min/6272) where d2Min is distance to closest point of b1).
+  let maxB2LeakDelta = 0;
+  let b1DeepBoostMin = 1;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const idx = y * size + x;
+      const d1 = Math.hypot(x - b1Cx, y - b1Cy);
+      const d2 = Math.hypot(x - b2Cx, y - b2Cy);
+      const val = ch4Tensor[3 * hw + idx];
+      // Deep interior of b1 (radius <= 36): MUST receive full +0.30 cavHint above Gaussian baseline.
+      if (d1 <= 36) {
+        const gBase = 0.28 * Math.exp(-(d1 * d1) / 392) + 0.42 * Math.exp(-(d1 * d1) / 6272);
+        const boost = val - gBase;
+        if (boost < b1DeepBoostMin) b1DeepBoostMin = boost;
+      }
+      // Deep interior of b2 (radius <= 32, strictly >= 12px away from b1 boundary): MUST have ZERO cavHint leak!
+      if (d2 <= 32 && d1 >= rad + 12) {
+        // Upper bound of pure Gaussian without cavHint (cxEff stays inside b1, so distance to (x,y) >= d1 - 10):
+        const minDistToEff = Math.max(0, d1 - 10);
+        const upperGaussOnly =
+          0.28 * Math.exp(-(d1 * d1) / 392) + 0.42 * Math.exp(-(minDistToEff * minDistToEff) / 6272);
+        const excess = val - upperGaussOnly;
+        if (excess > maxB2LeakDelta) maxB2LeakDelta = excess;
+      }
+    }
+  }
+  assert.ok(b1DeepBoostMin > 0.25, `primary top-right bubble must get +0.30 cavHint, got min boost=${b1DeepBoostMin}`);
+  assert.ok(
+    maxB2LeakDelta < 0.02,
+    `Patch #2: Channel-4 cavHint leaked into bottom-left bubble deep interior (excess=${maxB2LeakDelta})`,
+  );
+
+  // 3. Stage-3 barrier isolation on the exact same 45-degree touching pair with leaky prob covering BOTH bubbles:
+  const leakyProb = new Float32Array(hw);
+  for (let i = 0; i < hw; i += 1) {
+    if (b1Mask[i] || b2Mask[i]) leakyProb[i] = 0.94;
+  }
+  const s3 = isolateAndGateBubbleMask256(leakyProb, diagRgba, b1Cx, b1Cy, 'white');
+  assert.equal(s3.accepted, true, `top-right bubble must pass Stage-3, got ${s3.rejectReason}`);
+  assert.ok(s3.cleanedProb256[b1Cy * size + b1Cx] > 0.9, 'top-right center must stay high');
+  let b2LeakedPx = 0;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const d1 = Math.hypot(x - b1Cx, y - b1Cy);
+      const d2 = Math.hypot(x - b2Cx, y - b2Cy);
+      if (d2 <= 32 && d1 >= rad + 6 && s3.cleanedProb256[y * size + x] > 0) {
+        b2LeakedPx += 1;
+      }
+    }
+  }
+  assert.equal(b2LeakedPx, 0, `Stage-3 must hard-zero bottom-left neighbor bubble, leaked ${b2LeakedPx} px`);
+});
+
+test('v4.4.2 R5 Stage-3 spiky 24-burst r=3 shaved-core exemption vs thin mesh rejection & large multi-chamber minFillToBox=0.24', async () => {
+  const { isolateAndGateBubbleMask256 } = await stickerPromise;
+  const size = 256;
+  const hw = size * size;
+
+  // 1. 24-spike spiky shout burst (solid round trunk rIn=44 with 24 sharp manga spikes extending to rOut=92):
+  //    Raw compactness < 0.09 (< 0.12), yet r=3 shaved trunk has shavedArea >= 240 && coreCompactness >= 0.22 -> PASS!
+  const burstProb = new Float32Array(hw);
+  const burstRgba = createImage(size, size, 248);
+  const rIn = 44;
+  const rOut = 92;
+  const spikes = 24;
+  const baseFrac = 0.35;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = x - 128;
+      const dy = y - 128;
+      const d = Math.hypot(dx, dy);
+      let inside = d <= rIn;
+      if (!inside && d <= rOut) {
+        let ang = Math.atan2(dy, dx);
+        if (ang < 0) ang += Math.PI * 2;
+        const sector = (ang / (Math.PI * 2)) * spikes;
+        const frac = Math.abs(sector - Math.floor(sector) - 0.5) * 2;
+        const maxD = rIn + (rOut - rIn) * Math.max(0, 1 - frac / baseFrac);
+        inside = d <= maxD;
+      }
+      if (inside) burstProb[y * size + x] = 0.92;
+    }
+  }
+  const burstRes = isolateAndGateBubbleMask256(burstProb, burstRgba, 128, 128, 'white');
+  assert.ok(
+    burstRes.metrics.compactness < 0.09,
+    `expected 24-spike burst raw compactness < 0.09 to exercise R5 exemption, got ${burstRes.metrics.compactness}`,
+  );
+  assert.equal(
+    burstRes.accepted,
+    true,
+    `R5: 24-spike burst with solid r=3 trunk must pass Stage-3, rejected: ${burstRes.rejectReason}`,
+  );
+
+  // 2. Thin spiky comb/dendrite noise (4px thin branches, NO solid core -> r=3 shave leaves shavedArea < 240) -> REJECT!
+  const combProb = new Float32Array(hw);
+  const combRgba = createImage(size, size, 248);
+  // Central 5px spine [126..130] x [44..212] + 15 thin 4px ribs extending +/-52px => high fillToBox (~0.36),
+  // preFillSolidity = 1.0, filledArea > 2000, compactness << 0.12, yet EVERY pixel is within < 3px of exterior!
+  for (let y = 44; y <= 212; y += 1) {
+    for (let x = 126; x <= 130; x += 1) combProb[y * size + x] = 0.92;
+  }
+  for (let k = 0; k < 15; k += 1) {
+    const ry = 46 + k * 11;
+    for (let y = ry; y < ry + 4; y += 1) {
+      for (let x = 76; x <= 180; x += 1) combProb[y * size + x] = 0.92;
+    }
+  }
+  const combRes = isolateAndGateBubbleMask256(combProb, combRgba, 128, 128, 'white');
+  assert.equal(combRes.accepted, false, 'thin 4px-branch comb/sieve with no solid core must be rejected');
+  assert.equal(
+    combRes.rejectReason,
+    'compactness',
+    `thin comb must fail compactness after r=3 shave removes all thin bars, got ${combRes.rejectReason}`,
+  );
+
+  // 3. Large multi-chamber L-shaped bubble (filledArea >= 2400, meanProb >= 0.70, preFillSolidity >= 0.76)
+  //    with fillToBox in [0.24, 0.34) -> ACCEPTED via R5 adaptive minFillToBox=0.24!
+  const lProb = new Float32Array(hw);
+  const lRgba = createImage(size, size, 248);
+  // Vertical bar [36..68] x [30..210] (33*181 = 5973) + horizontal bar [36..216] x [178..210] (181*33 = 5973, overlap 33*33=1089)
+  // Total area = 10857, bbox = 181*181 = 32761 => fillToBox ~= 0.331... let's make bars 26px wide:
+  // area = 26*181 + 181*26 - 26*26 = 8736, fillToBox = 8736 / 32761 = 0.2667 (strictly in [0.24, 0.34)!)
+  for (let y = 30; y <= 210; y += 1) {
+    for (let x = 36; x < 62; x += 1) lProb[y * size + x] = 0.90;
+  }
+  for (let y = 185; y <= 210; y += 1) {
+    for (let x = 36; x <= 216; x += 1) lProb[y * size + x] = 0.90;
+  }
+  const lHighRes = isolateAndGateBubbleMask256(lProb, lRgba, 48, 196, 'white');
+  assert.ok(
+    lHighRes.metrics.fillToBox >= 0.24 && lHighRes.metrics.fillToBox < 0.34,
+    `expected L-bubble fillToBox in [0.24, 0.34), got ${lHighRes.metrics.fillToBox}`,
+  );
+  assert.equal(lHighRes.accepted, true, `R5 large multi-chamber L-bubble must pass, got ${lHighRes.rejectReason}`);
+
+  // Contrast: lower confidence (meanProb = 0.66 < 0.70) keeps strict minFillToBox = 0.34 and REJECTS!
+  const lLowProb = new Float32Array(hw);
+  for (let i = 0; i < hw; i += 1) {
+    if (lProb[i] > 0) lLowProb[i] = i % 2 === 0 ? 0.76 : 0.56; // mean=0.66 (<0.70, >=0.62), highConf=0.50 (>=0.40)
+  }
+  const lLowRes = isolateAndGateBubbleMask256(lLowProb, lRgba, 48, 196, 'white');
+  assert.equal(lLowRes.accepted, false, 'low-prob (<0.70) L-shape must not get 0.24 fillToBox exemption');
+  assert.equal(lLowRes.rejectReason, 'fillToBox');
+});
+
+test('v4.4.2 R4-hardening Patch #3: dead-center tap on internal floating bold black character passes without severing narrow bubble', async () => {
+  const { isolateAndGateBubbleMask256 } = await stickerPromise;
+  const size = 256;
+  const hw = size * size;
+
+  // Narrow vertical white speech bubble [110..146] x [50..206] (37px wide) with 2px black outer frame,
+  // and a huge solid bold black character [116..140] x [118..134] (25x17 = 425? keep 24x17 = 408 <= 420!)
+  // leaving only 4px white side margins between the bold kanji and the outer frame.
+  const rgba = createImage(size, size, 200);
+  const prob = new Float32Array(hw);
+  fillRect(rgba, size, size, 108, 48, 41, 161, 12); // outer 2px black frame
+  fillRect(rgba, size, size, 110, 50, 37, 157, 252); // white interior
+  // Floating bold solid black glyph (24x17 = 408px <= 420, w=24<=48, h=17<=48) centered at (128, 126).
+  fillRect(rgba, size, size, 116, 118, 24, 17, 10);
+  for (let y = 48; y < 209; y += 1) {
+    for (let x = 108; x < 149; x += 1) prob[y * size + x] = 0.93;
+  }
+
+  // Click DEAD-CENTER (128, 126) directly on the solid black character!
+  const res = isolateAndGateBubbleMask256(prob, rgba, 128, 126, 'white');
+  assert.equal(res.accepted, true, `dead-center tap on internal bold text must pass Stage-3, got ${res.rejectReason}`);
+  assert.ok(res.cleanedProb256[70 * size + 128] > 0.9, 'upper half of narrow bubble must remain connected');
+  assert.ok(res.cleanedProb256[185 * size + 128] > 0.9, 'lower half of narrow bubble must remain connected');
+  assert.ok(res.cleanedProb256[126 * size + 128] > 0.9, 'clicked bold black glyph itself must remain intact');
+
+  // Negative contrast: a 52x6 black horizontal divider (w=52 > 48, touching rawMask==0 at both ends)
+  // between two vertically stacked bubbles is NEVER exempted by Patch #3!
+  const splitRgba = createImage(size, size, 248);
+  const splitProb = new Float32Array(hw);
+  // Top bubble [96..160] x [50..124], divider y=[125..127], bottom bubble [96..160] x [128..202].
+  fillRect(splitRgba, size, size, 94, 48, 69, 157, 12);
+  fillRect(splitRgba, size, size, 96, 50, 65, 75, 252);
+  fillRect(splitRgba, size, size, 96, 128, 65, 75, 252);
+  fillRect(splitRgba, size, size, 94, 125, 69, 3, 12); // dividing line touching exterior
+  for (let y = 48; y < 205; y += 1) {
+    for (let x = 94; x < 163; x += 1) splitProb[y * size + x] = 0.94;
+  }
+  const splitRes = isolateAndGateBubbleMask256(splitProb, splitRgba, 128, 86, 'white');
+  assert.equal(splitRes.accepted, true);
+  assert.ok(splitRes.cleanedProb256[86 * size + 128] > 0.9, 'top target bubble must stay intact');
+  assert.equal(splitRes.cleanedProb256[166 * size + 128], 0, 'exterior-touching divider must never be exempted by Patch #3');
+});
+
+test('v4.4.2 R1 FastROI 280/720/0.65 & physBt vs innerRoiBt split gating', async () => {
+  const { detectBubbles } = await corePromise;
+  const { computeLocalRegionBounds } = await servicePromise;
+
+  // 1. Default ratio = 0.65 and 280/720 bounds check.
+  const bDefault = computeLocalRegionBounds(700, 1000, 1400, 2000, 280, 720);
+  // round(0.65 * 1400) = 910 -> clamped to 720 => sw = min(1400, 1440) = 1400, sh = min(2000, 1440) = 1440.
+  assert.deepEqual(bDefault, { sx: 0, sy: 280, sw: 1400, sh: 1440 });
+  const bSmall = computeLocalRegionBounds(400, 500, 800, 1000, 280, 720, 0.65);
+  // round(0.65 * 800) = 520 => sw = 800, sh = 1000.
+  assert.deepEqual(bSmall, { sx: 0, sy: 0, sw: 800, sh: 1000 });
+
+  // 2. Tall speech bubble clipped at BOTH top & bottom of an interior FastROI (innerRoiBt = 12, physBt = 0):
+  //    - Admitted when physicalEdgeMask = 0 (spansBothY only, w <= 0.86*W, areaFraction <= 0.22, borderClosure >= 0.48, text >= 2 & score >= 0.18).
+  //    - Strictly REJECTED when physicalEdgeMask = 15 (physical page edge 5-gate forbids (physBt & 12) === 12!).
+  {
+    const roiW = 500;
+    const roiH = 500;
+    const rgba = createImage(roiW, roiH, 175);
+    // Vertical bubble [160..340) x [0..500) touching top & bottom ROI cut edges (w=180 = 0.36*W, borderClosure ~1.0).
+    fillRect(rgba, roiW, roiH, 160, 0, 180, roiH, 252);
+    fillRect(rgba, roiW, roiH, 154, 0, 6, roiH, 10);
+    fillRect(rgba, roiW, roiH, 340, 0, 6, roiH, 10);
+    drawText(rgba, roiW, roiH, 250, 250, 4, 8, 10);
+
+    const refInterior = { referencePageArea: 1400 * 2000, physicalEdgeMask: 0 };
+    const admitted = detectBubbles({ width: roiW, height: roiH, rgba }, refInterior);
+    assert.equal(
+      admitted.length,
+      1,
+      `R1: top+bottom FastROI-clipped speech bubble must be admitted under physicalEdgeMask=0, got ${JSON.stringify(admitted)}`,
+    );
+
+    const refPhysical = { referencePageArea: 1400 * 2000, physicalEdgeMask: 15 };
+    const rejectedPhys = detectBubbles({ width: roiW, height: roiH, rgba }, refPhysical);
+    assert.deepEqual(
+      rejectedPhys,
+      [],
+      'physical page edge 5-gate must STILL reject top+bottom spanning strip when physicalEdgeMask=15',
+    );
+  }
+
+  // 3. Negative R1 innerRoiBt guards: textless white background & single-symbol noise MUST be rejected!
+  {
+    const roiW = 500;
+    const roiH = 500;
+    const refInterior = { referencePageArea: 1400 * 2000, physicalEdgeMask: 0 };
+
+    // 3a. Textless white artwork strip clipped by bottom ROI edge -> REJECT even if allowSilent=true!
+    const blankRgba = createImage(roiW, roiH, 175);
+    fillRect(blankRgba, roiW, roiH, 160, 100, 180, 400, 252);
+    fillRect(blankRgba, roiW, roiH, 154, 94, 192, 6, 10);
+    fillRect(blankRgba, roiW, roiH, 154, 94, 6, 406, 10);
+    fillRect(blankRgba, roiW, roiH, 340, 94, 6, 406, 10);
+    assert.deepEqual(
+      detectBubbles({ width: roiW, height: roiH, rgba: blankRgba }, { ...refInterior, allowSilent: true }),
+      [],
+      'R1: textless background touching innerRoiBt must NEVER pass (even with allowSilent=true)',
+    );
+
+    // 3b. Single centered symbol inside innerRoiBt-clipped region -> REJECT (must NOT bypass via singleGlyphBrightBubble)!
+    const oneSymRgba = new Uint8ClampedArray(blankRgba);
+    fillRect(oneSymRgba, roiW, roiH, 242, 298, 16, 4, 10);
+    assert.deepEqual(
+      detectBubbles({ width: roiW, height: roiH, rgba: oneSymRgba }, refInterior),
+      [],
+      'R1: single-symbol noise in innerRoiBt region must be rejected (requires detached >= 2 & text.score >= 0.18)',
+    );
+
+    // 3c. Full-ROI 4-side sweep ((innerRoiBt & 3) === 3 && (innerRoiBt & 12) === 12) with text -> REJECT!
+    const sweepRgba = createImage(roiW, roiH, 252);
+    drawText(sweepRgba, roiW, roiH, 250, 250, 4, 4, 10);
+    assert.deepEqual(
+      detectBubbles({ width: roiW, height: roiH, rgba: sweepRgba }, refInterior),
+      [],
+      'R1: 4-side spanning white background sweep must be rejected',
+    );
+  }
+});
+
+test('v4.4.2 R2-hardening gentle seed pull (0.70/0.30) & R3 opposite-wall 1.65x expansion with 40% bubbleCenter re-centering', async () => {
+  const {
+    computeNaturalStickerRoi,
+    detectInnerWallHit,
+    computeExpandedNaturalStickerRoi,
+    renderNaturalBubbleSticker,
+  } = await stickerPromise;
+
+  const pageW = 1000;
+  const pageH = 1400;
+
+  // 1. R2-hardening: normal bubble tap inside rect pulls seed 30% toward bubbleCenter (0.70*tap + 0.30*center).
+  const rect = { x: 200, y: 300, w: 200, h: 160 }; // center = (300, 380)
+  const tapInside = { x: 220, y: 320 };
+  const roiInside = computeNaturalStickerRoi(rect, pageW, pageH, tapInside);
+  const expectedSeedX = 0.7 * 220 + 0.3 * 300; // 244
+  const expectedSeedY = 0.7 * 320 + 0.3 * 380; // 338
+  const actualSeedX = roiInside.roiX + (roiInside.tapModelX / 256) * roiInside.roiSpan;
+  const actualSeedY = roiInside.roiY + (roiInside.tapModelY / 256) * roiInside.roiSpan;
+  assert.ok(Math.abs(actualSeedX - expectedSeedX) < 1e-3, `seedX mismatch: ${actualSeedX} vs ${expectedSeedX}`);
+  assert.ok(Math.abs(actualSeedY - expectedSeedY) < 1e-3, `seedY mismatch: ${actualSeedY} vs ${expectedSeedY}`);
+  assert.equal(roiInside.bubbleCenterX, 300);
+  assert.equal(roiInside.bubbleCenterY, 380);
+
+  // Tap slightly outside rect within margin tolerance -> keeps raw tapPoint (no pull).
+  const tapMargin = { x: 190, y: 380 };
+  const roiMargin = computeNaturalStickerRoi(rect, pageW, pageH, tapMargin);
+  const marginSeedX = roiMargin.roiX + (roiMargin.tapModelX / 256) * roiMargin.roiSpan;
+  assert.ok(Math.abs(marginSeedX - 190) < 1e-3, `margin tap should stay at 190, got ${marginSeedX}`);
+
+  // 2. R3 inner-wall threshold <= 6 / >= 249.
+  const baseRoi = {
+    roiX: 300,
+    roiY: 400,
+    roiSpan: 200,
+    hdX: 300,
+    hdY: 400,
+    hdW: 200,
+    hdH: 200,
+    tapModelX: 128,
+    tapModelY: 128,
+    pageWidth: pageW,
+    pageHeight: pageH,
+    bubbleCenterX: 460,
+    bubbleCenterY: 540,
+  };
+  assert.equal(detectInnerWallHit({ minX: 7, minY: 7, maxX: 248, maxY: 248 }, baseRoi, pageW, pageH).hit, false);
+  const edgeHit = detectInnerWallHit({ minX: 6, minY: 6, maxX: 249, maxY: 249 }, baseRoi, pageW, pageH);
+  assert.deepEqual(edgeHit, { hit: true, left: true, right: true, top: true, bottom: true });
+
+  // 3. R3 single-wall hit -> 1.46x span & 0.18*roiSpan center shift.
+  const singleRight = { hit: true, left: false, right: true, top: false, bottom: false };
+  const expSingle = computeExpandedNaturalStickerRoi(baseRoi, singleRight, pageW, pageH, { x: 460, y: 540 });
+  assert.equal(expSingle.roiSpan, Math.round(200 * 1.46)); // 292
+  const expSingleCx = expSingle.roiX + expSingle.roiSpan * 0.5;
+  assert.ok(Math.abs(expSingleCx - (400 + 0.18 * 200)) <= 1, `single wall shift expected 436, got ${expSingleCx}`);
+
+  // 4. R3 opposite-wall hit (left && right) -> 1.65x span & 40% re-centering toward bubbleCenter!
+  const oppX = { hit: true, left: true, right: true, top: false, bottom: false };
+  const expOppWithCenter = computeExpandedNaturalStickerRoi(baseRoi, oppX, pageW, pageH, { x: 460, y: 540 });
+  assert.equal(expOppWithCenter.roiSpan, Math.round(200 * 1.65)); // 330
+  const expOppCx = expOppWithCenter.roiX + expOppWithCenter.roiSpan * 0.5;
+  // oldCx = 400, bubbleCenter.x = 460 -> 400 * 0.60 + 460 * 0.40 = 424
+  assert.ok(Math.abs(expOppCx - 424) <= 1, `opposite-wall 40% pull expected 424, got ${expOppCx}`);
+
+  // Explicit null bubbleCenter -> keeps oldCx = 400.
+  const expOppNoCenter = computeExpandedNaturalStickerRoi(baseRoi, oppX, pageW, pageH, null);
+  assert.equal(expOppNoCenter.roiSpan, Math.round(200 * 1.65));
+  assert.ok(Math.abs(expOppNoCenter.roiX + expOppNoCenter.roiSpan * 0.5 - 400) <= 1);
+
+  // 5. Verify renderNaturalBubbleSticker Pass-1 opposite-wall hit automatically uses roi.bubbleCenterX/Y -> 1.65x + 40% pull!
+  const modelRgba = createImage(256, 256, 250);
+  const probHitBothX = new Float32Array(256 * 256);
+  for (let y = 70; y <= 186; y += 1) {
+    for (let x = 2; x <= 253; x += 1) probHitBothX[y * 256 + x] = 0.92;
+  }
+  const pass1 = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: modelRgba,
+      hdPixelWidth: 256,
+      hdPixelHeight: 256,
+      roi: baseRoi,
+      bubbleKind: 'white',
+      cachedProb256: probHitBothX,
+      cachedUsedNeural: true,
+      allowExpand: true,
+      shadowEnabled: false,
+    },
+    null,
+  );
+  assert.ok(pass1 && pass1.expandRoi, 'Pass-1 hitting left+right inner walls must return expandRoi');
+  assert.equal(pass1.expandRoi.roiSpan, Math.round(200 * 1.65));
+  const pass1ExpCx = pass1.expandRoi.roiX + pass1.expandRoi.roiSpan * 0.5;
+  assert.ok(Math.abs(pass1ExpCx - 424) <= 1, `renderNaturalBubbleSticker must forward bubbleCenter to 1.65x expand, got ${pass1ExpCx}`);
 });

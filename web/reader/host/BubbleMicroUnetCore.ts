@@ -25,10 +25,15 @@ export const MABM_WEIGHT_COUNT = 106512;
 export const MABM_BIAS_COUNT = 2105;
 export const MABM_HEADER_BYTES = 64;
 export const MABM_EXPECTED_BYTES = 221508;
-export const BUBBLE_UNET_TAP_SIGMA_NEAR = 10.0;
-export const BUBBLE_UNET_TAP_SIGMA_FAR = 30.0;
-export const BUBBLE_UNET_TAP_WEIGHT_NEAR = 0.6;
-export const BUBBLE_UNET_TAP_WEIGHT_FAR = 0.4;
+export const BUBBLE_UNET_TAP_SIGMA_NEAR = 14.0;
+export const BUBBLE_UNET_TAP_SIGMA_FAR = 56.0;
+export const BUBBLE_UNET_TAP_WEIGHT_NEAR = 0.28;
+export const BUBBLE_UNET_TAP_WEIGHT_FAR = 0.42;
+export const BUBBLE_UNET_TAP_WEIGHT_CAV = 0.30;
+export const BUBBLE_UNET_CAV_PULL_ALPHA = 0.45;
+export const BUBBLE_UNET_CAV_WHITE_LUMA_MIN = 192;
+export const BUBBLE_UNET_BOT_DILATION_1 = 2;
+export const BUBBLE_UNET_BOT_DILATION_2 = 4;
 export const ACTIVATION_CLAMP_LIMIT = 80.0;
 
 /** Clamped SiLU (`[-80, 80]`) matching Python/C++17 numerical stability (`Rev44-P2-5`). */
@@ -211,61 +216,253 @@ export const parseMabmBuffer = parseMabmModel;
 
 /**
  * Builds the 4-channel CHW input tensor `[4, 256, 256]` from a 256x256 RGBA buffer
- * and a tap coordinate `(tapX, tapY)` in `[0, 255]`.
+ * and a tap coordinate `(tapX256, tapY256)` in `[0, 255]`, bit-aligned (0 LSB) with
+ * Python (`compute_hybrid_cavity_tap_map_256`) and C++17 (`bubbleBuildMicroUNetInputRgba256`)
+ * for BubbleMicroUNet v2.2:
  *
- * - Semi-transparent RGBA pixels (`alpha < 255`) are pre-composited onto white
- *   paper `(255, 255, 255)` to match C++17 (`Rev44-P2-5`).
- * - Channel 3 uses the locked v2 dual-scale isotropic tap heatmap:
- *   `0.60 * exp(-d^2 / (2 * 10^2)) + 0.40 * exp(-d^2 / (2 * 30^2))`.
+ *  1. Semi-transparent RGBA pixels (`alpha < 255`) are composited onto white paper
+ *     `(255, 255, 255)` as integer RGB (`0..255`, inverted via `255 - c` if `invertLuma`),
+ *     writing `chR/chG/chB = Math.fround(c * Math.fround(1 / 255))`.
+ *  2. Integer BT.709-like luma `(54 * r + 183 * g + 19 * b + 128) >> 8`, `white = luma >= 192`.
+ *  3. 1px 4-neighbor pre-erosion on interior `[1..254]` -> `whiteCore` (border ring preserves
+ *     `white[]`), sealing 45-degree antialiased black borders against inter-bubble leakage.
+ *  4. Seed at `clamp(floor(fround(tap) + 0.5), 0, 255)` or strictly nearest `whiteCore === 1`
+ *     in `[-12..+12]` (row-major tie-break), then 4-connected BFS on `whiteCore`.
+ *  5. Valid cavity iff `found && 48 <= areaCore <= 44000 && !spansLR && !spansTB`:
+ *     pulls far-kernel center `0.55 * tap + 0.45 * mean` and builds separable 5x5 dilation `cavHint`.
+ *  6. Channel 3: `0.28 * exp(-d2Tap / 392) + 0.42 * exp(-d2Eff / 6272) + (cavHint ? 0.30 : 0)`.
  */
-export function buildBubbleUnetInputFromRgba(
+export function buildMicroUnetInputRgba256(
     rgba256: Uint8ClampedArray | Uint8Array,
-    tapX: number,
-    tapY: number,
-    sigmaNear = BUBBLE_UNET_TAP_SIGMA_NEAR,
-    sigmaFar = BUBBLE_UNET_TAP_SIGMA_FAR,
-    weightNear = BUBBLE_UNET_TAP_WEIGHT_NEAR,
-    weightFar = BUBBLE_UNET_TAP_WEIGHT_FAR,
+    tapX256: number,
+    tapY256: number,
+    invertLuma = false,
 ): Float32Array {
     const size = MABM_INPUT_SIZE;
     const hw = size * size;
     const out = new Float32Array(4 * hw);
-    const inv255 = 1 / 255;
-    const invTwoNearSq = 1 / (2 * sigmaNear * sigmaNear);
-    const invTwoFarSq = 1 / (2 * sigmaFar * sigmaFar);
+    const inv255 = Math.fround(1 / 255);
     const planeR = 0;
     const planeG = hw;
     const planeB = 2 * hw;
     const planeT = 3 * hw;
 
+    const txF = Math.fround(Number.isFinite(tapX256) ? tapX256 : 128.0);
+    const tyF = Math.fround(Number.isFinite(tapY256) ? tapY256 : 128.0);
+
+    // Step 1 & 2: Composite onto white paper -> integer RGB (0..255), write chR/G/B, compute white mask.
+    const white = new Uint8Array(hw);
+    for (let idx = 0; idx < hw; idx += 1) {
+        const p = idx * 4;
+        const a = rgba256[p + 3] ?? 255;
+        let r = 255;
+        let g = 255;
+        let b = 255;
+        if (a === 255) {
+            r = rgba256[p];
+            g = rgba256[p + 1];
+            b = rgba256[p + 2];
+        } else if (a > 0) {
+            const invA = 255 - a;
+            r = Math.round((rgba256[p] * a + 255 * invA) / 255);
+            g = Math.round((rgba256[p + 1] * a + 255 * invA) / 255);
+            b = Math.round((rgba256[p + 2] * a + 255 * invA) / 255);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+        }
+        if (invertLuma) {
+            r = 255 - r;
+            g = 255 - g;
+            b = 255 - b;
+        }
+        out[planeR + idx] = Math.fround(r * inv255);
+        out[planeG + idx] = Math.fround(g * inv255);
+        out[planeB + idx] = Math.fround(b * inv255);
+        const luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
+        white[idx] = luma >= BUBBLE_UNET_CAV_WHITE_LUMA_MIN ? 1 : 0;
+    }
+
+    // Step 3: 1px 4-neighbor pre-erosion on interior [1..254] (border ring preserves white[]).
+    const whiteCore = new Uint8Array(hw);
+    whiteCore.set(white);
+    for (let y = 1; y < size - 1; y += 1) {
+        const row = y * size;
+        for (let x = 1; x < size - 1; x += 1) {
+            const idx = row + x;
+            whiteCore[idx] =
+                white[idx] && white[idx - 1] && white[idx + 1] && white[idx - size] && white[idx + size]
+                    ? 1
+                    : 0;
+        }
+    }
+
+    // Step 4: Seed lookup (floor(fround(tap) + 0.5) or strictly nearest whiteCore in [-12..+12], row-major tie-break).
+    const itxRaw = Math.floor(txF + 0.5);
+    const ityRaw = Math.floor(tyF + 0.5);
+    const itx = itxRaw < 0 ? 0 : itxRaw > 255 ? 255 : itxRaw;
+    const ity = ityRaw < 0 ? 0 : ityRaw > 255 ? 255 : ityRaw;
+
+    let found = false;
+    let sx = itx;
+    let sy = ity;
+    if (whiteCore[ity * size + itx] === 1) {
+        found = true;
+    } else {
+        const y0s = ity > 12 ? ity - 12 : 0;
+        const y1s = ity + 12 < size ? ity + 12 : size - 1;
+        const x0s = itx > 12 ? itx - 12 : 0;
+        const x1s = itx + 12 < size ? itx + 12 : size - 1;
+        let bestD2 = 0x7fffffff;
+        for (let py = y0s; py <= y1s; py += 1) {
+            const dy = py - ity;
+            const dy2 = dy * dy;
+            const row = py * size;
+            for (let px = x0s; px <= x1s; px += 1) {
+                if (whiteCore[row + px] !== 1) continue;
+                const dx = px - itx;
+                const d2 = dx * dx + dy2;
+                if (d2 < bestD2) {
+                    bestD2 = d2;
+                    sx = px;
+                    sy = py;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    // Step 4b & 5: 4-connected BFS on whiteCore with break-leak & dark-bubble guards + 5x5 dilation cavHint.
+    let cxEff = txF;
+    let cyEff = tyF;
+    let cavHint: Uint8Array | null = null;
+
+    if (found) {
+        const compCore = new Uint8Array(hw);
+        const queue = new Int32Array(hw);
+        let head = 0;
+        let tail = 0;
+        const seedIdx = sy * size + sx;
+        compCore[seedIdx] = 1;
+        queue[tail++] = seedIdx;
+
+        let areaCore = 0;
+        let minX = sx;
+        let maxX = sx;
+        let minY = sy;
+        let maxY = sy;
+        let sumX = 0;
+        let sumY = 0;
+
+        while (head < tail) {
+            const idx = queue[head++];
+            const x = idx & 255;
+            const y = idx >> 8;
+            areaCore += 1;
+            sumX += x;
+            sumY += y;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+
+            if (x > 0 && whiteCore[idx - 1] === 1 && compCore[idx - 1] === 0) {
+                compCore[idx - 1] = 1;
+                queue[tail++] = idx - 1;
+            }
+            if (x < 255 && whiteCore[idx + 1] === 1 && compCore[idx + 1] === 0) {
+                compCore[idx + 1] = 1;
+                queue[tail++] = idx + 1;
+            }
+            if (y > 0 && whiteCore[idx - size] === 1 && compCore[idx - size] === 0) {
+                compCore[idx - size] = 1;
+                queue[tail++] = idx - size;
+            }
+            if (y < 255 && whiteCore[idx + size] === 1 && compCore[idx + size] === 0) {
+                compCore[idx + size] = 1;
+                queue[tail++] = idx + size;
+            }
+        }
+
+        const spansLR = minX <= 1 && maxX >= 254;
+        const spansTB = minY <= 1 && maxY >= 254;
+        if (areaCore >= 48 && areaCore <= 44000 && !spansLR && !spansTB) {
+            const meanX = Math.fround(sumX / areaCore);
+            const meanY = Math.fround(sumY / areaCore);
+            const wTap = Math.fround(1.0 - BUBBLE_UNET_CAV_PULL_ALPHA);
+            const wMean = Math.fround(BUBBLE_UNET_CAV_PULL_ALPHA);
+            cxEff = Math.fround(Math.fround(wTap * txF) + Math.fround(wMean * meanX));
+            cyEff = Math.fround(Math.fround(wTap * tyF) + Math.fround(wMean * meanY));
+
+            // Separable 5x5 square dilation (radius=2): 1D horizontal 5-pt OR -> 1D vertical 5-pt OR.
+            const dilH = new Uint8Array(hw);
+            for (let y = 0; y < size; y += 1) {
+                const row = y * size;
+                for (let x = 0; x < size; x += 1) {
+                    const x0 = x > 2 ? x - 2 : 0;
+                    const x1 = x + 2 < size ? x + 2 : size - 1;
+                    let hit = 0;
+                    for (let xx = x0; xx <= x1; xx += 1) {
+                        if (compCore[row + xx] !== 0) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                    dilH[row + x] = hit;
+                }
+            }
+            cavHint = new Uint8Array(hw);
+            for (let y = 0; y < size; y += 1) {
+                const y0 = y > 2 ? y - 2 : 0;
+                const y1 = y + 2 < size ? y + 2 : size - 1;
+                const dstRow = y * size;
+                for (let x = 0; x < size; x += 1) {
+                    let hit = 0;
+                    for (let yy = y0; yy <= y1; yy += 1) {
+                        if (dilH[yy * size + x] !== 0) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                    cavHint[dstRow + x] = hit;
+                }
+            }
+        }
+    }
+
+    // Step 6: Synthesize float32 Channel-4 hybrid cavity-aware tap prior.
+    const twoNearSq = Math.fround(2.0 * BUBBLE_UNET_TAP_SIGMA_NEAR * BUBBLE_UNET_TAP_SIGMA_NEAR); // 392.0
+    const twoFarSq = Math.fround(2.0 * BUBBLE_UNET_TAP_SIGMA_FAR * BUBBLE_UNET_TAP_SIGMA_FAR); // 6272.0
+    const wNear = Math.fround(BUBBLE_UNET_TAP_WEIGHT_NEAR); // 0.28
+    const wFar = Math.fround(BUBBLE_UNET_TAP_WEIGHT_FAR); // 0.42
+    const wCav = Math.fround(BUBBLE_UNET_TAP_WEIGHT_CAV); // 0.30
+
     for (let y = 0; y < size; y += 1) {
-        const dy = y - tapY;
-        const dy2 = dy * dy;
+        const dyTap = Math.fround(y - tyF);
+        const dyTap2 = Math.fround(dyTap * dyTap);
+        const dyEff = Math.fround(y - cyEff);
+        const dyEff2 = Math.fround(dyEff * dyEff);
         const row = y * size;
         for (let x = 0; x < size; x += 1) {
             const idx = row + x;
-            const p = idx * 4;
-            const a = rgba256[p + 3];
-            if (a === 255) {
-                out[planeR + idx] = rgba256[p] * inv255;
-                out[planeG + idx] = rgba256[p + 1] * inv255;
-                out[planeB + idx] = rgba256[p + 2] * inv255;
-            } else {
-                const a01 = a * inv255;
-                const invA = 1 - a01;
-                out[planeR + idx] = rgba256[p] * inv255 * a01 + invA;
-                out[planeG + idx] = rgba256[p + 1] * inv255 * a01 + invA;
-                out[planeB + idx] = rgba256[p + 2] * inv255 * a01 + invA;
+            const dxTap = Math.fround(x - txF);
+            const d2Tap = Math.fround(Math.fround(dxTap * dxTap) + dyTap2);
+            const dxEff = Math.fround(x - cxEff);
+            const d2Eff = Math.fround(Math.fround(dxEff * dxEff) + dyEff2);
+            const gNear = Math.fround(Math.exp(Math.fround(-d2Tap / twoNearSq)));
+            const gFar = Math.fround(Math.exp(Math.fround(-d2Eff / twoFarSq)));
+            let val = Math.fround(Math.fround(wNear * gNear) + Math.fround(wFar * gFar));
+            if (cavHint !== null && cavHint[idx] !== 0) {
+                val = Math.fround(val + wCav);
             }
-            const dx = x - tapX;
-            const d2 = dx * dx + dy2;
-            out[planeT + idx] =
-                weightNear * Math.exp(-d2 * invTwoNearSq) +
-                weightFar * Math.exp(-d2 * invTwoFarSq);
+            out[planeT + idx] = val;
         }
     }
     return out;
 }
+
+/** Backwards-compatible alias for `buildMicroUnetInputRgba256`. */
+export const buildBubbleUnetInputFromRgba = buildMicroUnetInputRgba256;
 
 /**
  * Exact 2x bilinear upsampling locked by Redline #3:
@@ -783,10 +980,10 @@ export function runBubbleMicroUnetForward(
     // 4. enc3 (32): DSConv(48->96, s=2) -> DSResBlock(96, d=1) => s3 (96@32)
     const s3 = dsRes(dsConv(s2, 48, 96, 64, 64, 2), 96, 32, 32, 1);
 
-    // 5. bot (16): DSConv(96->128, s=2) -> DSResBlock(128, d=1) -> DSResBlock(128, d=2) => b (128@16)
+    // 5. bot (16): DSConv(96->128, s=2) -> DSResBlock(128, d=2) -> DSResBlock(128, d=4) => b (128@16)
     const d4 = dsConv(s3, 96, 128, 32, 32, 2);
-    const b1 = dsRes(d4, 128, 16, 16, 1);
-    const b = dsRes(b1, 128, 16, 16, 2);
+    const b1 = dsRes(d4, 128, 16, 16, BUBBLE_UNET_BOT_DILATION_1);
+    const b = dsRes(b1, 128, 16, 16, BUBBLE_UNET_BOT_DILATION_2);
 
     // 6. dec3 (32): DSConv(cat(up2x(b), s3)[224] -> 96, s=1) => u3 (96@32)
     const u3 = dsConv(concatUpAndSkip(b, 128, 16, 16, s3, 96), 224, 96, 32, 32, 1);
