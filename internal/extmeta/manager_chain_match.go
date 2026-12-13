@@ -89,6 +89,16 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 		}
 		entry, confidence, matchTier, authorMatched := detail.entry, detail.confidence, detail.tier, detail.authorMatched
 		origin := "auto"
+		// Anti-hijack guard: when upstream Bangumi braked on exact homonym ambiguity,
+		// block low-tier/unverified downstream sidecar hits from hijacking the series
+		// before consulting explicit mapping fallback.
+		if entry != nil && bangumiAmbiguous != nil {
+			highConfidenceTakeover := matchTier >= matchTierCoreIssueExact ||
+				(matchTier == matchTierCoreExact && authorMatched)
+			if !highConfidenceTakeover {
+				entry = nil
+			}
+		}
 		if entry == nil {
 			entry, err = m.mappedOfflineEntry(ctx, series, parsed, src, plan)
 			if err != nil {
@@ -96,15 +106,6 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 			}
 			if entry != nil {
 				origin, confidence, matchTier = "mapping", 1, matchTierDirectID
-			}
-		}
-		// Anti-hijack guard: when upstream Bangumi braked on exact homonym ambiguity,
-		// block low-tier/unverified downstream sidecar hits from hijacking the series.
-		if entry != nil && bangumiAmbiguous != nil && origin != "mapping" {
-			highConfidenceTakeover := matchTier >= matchTierCoreIssueExact ||
-				(matchTier == matchTierCoreExact && authorMatched)
-			if !highConfidenceTakeover {
-				entry = nil
 			}
 		}
 		if entry != nil {

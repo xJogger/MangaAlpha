@@ -132,6 +132,7 @@ type ArchiveIndex struct {
 	proxyRaw   string
 
 	mu                  sync.RWMutex
+	ftsReadMu           sync.RWMutex // guards in-flight companion ftsDB reads against premature Close() during hot-swap/close
 	db                  *sql.DB
 	ftsDB               *sql.DB
 	ftsSig              string
@@ -165,6 +166,7 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 		},
 		logger: logger,
 	}
+	cleanupStaleFTSTempFiles(dir)
 	idx.openExistingIfPresent()
 	return idx, nil
 }
@@ -230,6 +232,7 @@ func (a *ArchiveIndex) clientAndProxy() (*http.Client, string) {
 func (a *ArchiveIndex) Close() error {
 	a.mu.Lock()
 	a.closed = true
+	a.ftsBuildGen++
 	if a.cancel != nil {
 		a.cancel()
 	}
@@ -239,17 +242,14 @@ func (a *ArchiveIndex) Close() error {
 	}
 	db := a.db
 	a.db = nil
-	ftsDB := a.ftsDB
-	a.ftsDB = nil
 	a.mu.Unlock()
 
 	a.ftsWg.Wait()
 
 	a.mu.Lock()
-	if a.ftsDB != nil && a.ftsDB != ftsDB {
-		_ = a.ftsDB.Close()
-		a.ftsDB = nil
-	}
+	ftsDB := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
 	a.mu.Unlock()
 
 	a.clientMu.RLock()
@@ -258,9 +258,7 @@ func (a *ArchiveIndex) Close() error {
 	if client != nil {
 		client.CloseIdleConnections()
 	}
-	if ftsDB != nil {
-		_ = ftsDB.Close()
-	}
+	a.closeDetachedFTS(ftsDB)
 	if db != nil {
 		return db.Close()
 	}
@@ -929,23 +927,33 @@ PRAGMA journal_mode = DELETE;
 	})
 	ftsStagingPath := filepath.Join(a.dir, ".bangumi-archive.fts.staging.db")
 	_ = os.Remove(ftsStagingPath)
-	ftsBuilt := buildFTSCompanionFile(ctx, stagingPath, ftsStagingPath, newSig, normDigest) == nil
+	ftsBuildErr := buildFTSCompanionFile(ctx, stagingPath, ftsStagingPath, newSig, normDigest)
+	ftsBuilt := ftsBuildErr == nil
+	if ftsBuildErr != nil && ctx.Err() == nil && a.logger != nil {
+		a.logger.Warn("build staging Bangumi companion FTS index failed", "error", ftsBuildErr)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(ftsStagingPath)
+		return err
+	}
 
 	a.mu.Lock()
+	a.ftsBuildGen++
 	if a.ftsCancel != nil {
 		a.ftsCancel()
 		a.ftsCancel = nil
 	}
 	oldDB := a.db
 	a.db = nil
+	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
 	oldFTS := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
 	a.mu.Unlock()
-	a.ftsWg.Wait()
-	if oldFTS != nil {
-		_ = oldFTS.Close()
-	}
+	a.closeDetachedFTS(oldFTS)
 	if oldDB != nil {
 		_ = oldDB.Close()
 	}
@@ -958,6 +966,9 @@ PRAGMA journal_mode = DELETE;
 	if ftsBuilt {
 		if err := os.Rename(ftsStagingPath, a.ftsPath); err != nil {
 			_ = os.Remove(ftsStagingPath)
+			if a.logger != nil {
+				a.logger.Warn("rename staging Bangumi companion FTS index failed", "error", err)
+			}
 		}
 	}
 	a.openExistingIfPresent()
@@ -1341,6 +1352,8 @@ func (a *ArchiveIndex) SearchDetailed(
 	targetIsOneShot bool,
 	limit int,
 ) ([]SearchHit, error) {
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
 	db, ftsDB, hasTotalEpisodes := a.db, a.ftsDB, a.hasTotalEpisodesCol
 	a.mu.RUnlock()

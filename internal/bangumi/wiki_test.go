@@ -83,3 +83,31 @@ func TestParseRawInfoboxTraditionalKeysAndGluedAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestWikiAliasFractionProtectionAndTraditionalKeys(t *testing.T) {
+	// Fullwidth digits + unspaced Latin slash/semicolon titles in infobox blocks must remain intact.
+	raw := `{{Infobox animanga/Manga
+|中文名= 命运零
+|別名= {
+[Fate/Zero]
+[Steins;Gate]
+[港譯|乱马１／２ / 七笑拳]
+}
+|譯名= Fate/Zero / 命运之夜前传 ; らんま１/２
+}}`
+	info := ParseRawInfobox(raw)
+	var titles []string
+	for _, a := range info.Aliases {
+		titles = append(titles, a.Title)
+	}
+	for _, want := range []string{"Fate/Zero", "Steins;Gate", "乱马１／２", "七笑拳", "命运之夜前传", "らんま１/２"} {
+		if !slices.Contains(titles, want) {
+			t.Fatalf("expected alias %q preserved in %#v", want, titles)
+		}
+	}
+	for _, bad := range []string{"Fate", "Zero", "Steins", "Gate", "乱马１", "２"} {
+		if slices.Contains(titles, bad) {
+			t.Fatalf("alias was erroneously fractured into %q in %#v", bad, titles)
+		}
+	}
+}

@@ -709,6 +709,12 @@ func (s *Store) MarkSeriesAmbiguous(
 	if err != nil {
 		return err
 	}
+	// Never overwrite an already bound or manual/agent-origin series with ambiguous.
+	if (current.BgmSubjectID != nil && *current.BgmSubjectID > 0) ||
+		strings.TrimSpace(current.ExtEntryID) != "" ||
+		current.MatchOrigin == "manual" || current.MatchOrigin == "agent" {
+		return nil
+	}
 	now := nowText()
 	current.ScrapeStatus = ScrapeStatusAmbiguous
 	current.ScrapeConfidence = confidence
@@ -1689,6 +1695,11 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 func (s *Store) ScrapeSummary(ctx context.Context) (matched, unmatched, total int64, err error) {
 	r, err := shelfCached(ctx, s, "scrape-summary", false, s.queryScrapeSummary)
 	return r.matched, r.unmatched, r.total, err
+}
+
+func (s *Store) ScrapeSummaryDetailed(ctx context.Context) (matched, unmatched, ambiguous, total int64, err error) {
+	r, err := shelfCached(ctx, s, "scrape-summary", false, s.queryScrapeSummary)
+	return r.matched, r.unmatched, r.ambiguous, r.total, err
 }
 
 func (s *Store) queryScrapeSummary(ctx context.Context) (scrapeSummaryResult, error) {

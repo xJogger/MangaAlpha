@@ -279,3 +279,62 @@ func TestArchiveCompanionFTSCloseDuringBuildClean(t *testing.T) {
 		t.Fatal("Close deadlocked waiting for background FTS build")
 	}
 }
+
+func TestArchiveSearchFourTierRecallAndGluedAliasResurrection(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bgm.zip")
+	writeFTSFixtureZip(t, zipPath, 0)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if err := idx.ImportFromZipFile(t.Context(), zipPath, "bgm.zip", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tier 2A glued alias resurrection (split out of aliases_json into bgm_extra_terms)
+	gluedHits, err := idx.SearchDetailed(t.Context(), ParseSeriesName("七笑拳"), false, 10)
+	if err != nil || len(gluedHits) == 0 || gluedHits[0].Candidate.ID != 1001 || gluedHits[0].RecallTier != RecallTierExact {
+		t.Fatalf("glued alias resurrection failed: hits=%+v err=%v", gluedHits, err)
+	}
+	// Tier 2C FTS5 fuzzy 1-char variant recall
+	ftsHits, err := idx.SearchDetailed(t.Context(), ParseSeriesName("异界大冒险记"), false, 10)
+	if err != nil || len(ftsHits) == 0 || ftsHits[0].Candidate.ID != 1002 || ftsHits[0].RecallTier != RecallTierFTS {
+		t.Fatalf("Tier 2C FTS5 recall failed: hits=%+v err=%v", ftsHits, err)
+	}
+	// Tier 2D author-anchored fallback
+	authHits, err := idx.SearchDetailed(t.Context(), ParseSeriesName("[完全不同的译名][铃木花子]"), false, 10)
+	if err != nil || len(authHits) == 0 || authHits[0].Candidate.ID != 1003 || authHits[0].RecallTier != RecallTierAuthor {
+		t.Fatalf("Tier 2D author-anchored recall failed: hits=%+v err=%v", authHits, err)
+	}
+}
+
+func TestCountLinkedTankobonsBatchExcludesExtras(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bgm.zip")
+	writeFTSFixtureZip(t, zipPath, 0)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	if err := idx.ImportFromZipFile(t.Context(), zipPath, "bgm.zip", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := idx.CountLinkedTankobonsBatch(t.Context(), []int64{1003, 1002, 999999})
+	if err != nil {
+		t.Fatalf("CountLinkedTankobonsBatch error: %v", err)
+	}
+	if counts[1003] != 3 {
+		t.Fatalf("CountLinkedTankobonsBatch[1003] = %d, want 3 (extra/fanbook tankobon excluded)", counts[1003])
+	}
+	if counts[999999] != 0 {
+		t.Fatalf("CountLinkedTankobonsBatch[999999] = %d, want 0", counts[999999])
+	}
+}

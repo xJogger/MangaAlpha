@@ -200,4 +200,52 @@ VALUES(?,?,?,?,?,'','01.cbz',100,1,?,?,'scan1')`, "b_"+stmt.id, stmt.id, stmt.li
 	if err != nil || len(m4.ScrapeCandidates) != 0 {
 		t.Fatalf("ClearSeriesExternalBinding did not clear candidates: %+v err=%v", m4, err)
 	}
+
+	// 5) MarkSeriesAmbiguous must NEVER overwrite a manual/bound series, and ScrapeSummaryDetailed
+	// reports ambiguous separately so pendingCount excludes ambiguous series.
+	if _, err := store.ApplyScrapedMetadata(ctx, sAmb, ScrapedMetadata{
+		SubjectID:   99001,
+		MatchOrigin: "manual",
+		Confidence:  1.0,
+		Title:       "Manual Bound Series",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkSeriesAmbiguous(ctx, sAmb, 0.85, false, cands[:2]); err != nil {
+		t.Fatal(err)
+	}
+	m5, err := store.SeriesMetadataByID(ctx, sAmb)
+	if err != nil || m5.ScrapeStatus != ScrapeStatusMatched || m5.MatchOrigin != "manual" || m5.BgmSubjectID == nil || *m5.BgmSubjectID != 99001 || len(m5.ScrapeCandidates) != 0 {
+		t.Fatalf("MarkSeriesAmbiguous overwrote manual binding: %+v err=%v", m5, err)
+	}
+	// Bind one visible union series manually and verify MarkSeriesAmbiguous does not overwrite it
+	// and ScrapeSummaryDetailed counts matched, unmatched, and ambiguous distinctly.
+	if len(unionItems) == 0 {
+		t.Fatalf("expected non-empty unionItems")
+	}
+	if _, err := store.ApplyScrapedMetadata(ctx, unionItems[0], ScrapedMetadata{
+		SubjectID:   99002,
+		MatchOrigin: "manual",
+		Confidence:  1.0,
+		Title:       "Manual Union Bound Series",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkSeriesAmbiguous(ctx, unionItems[0], 0.85, false, cands[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkSeriesAmbiguous(ctx, sClearExt, 0.88, false, cands[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RefreshUnionLibrary(ctx, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+	matchedCnt, unmatchedCnt, ambigCnt, totalCnt, err := store.ScrapeSummaryDetailed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matchedCnt < 1 || unmatchedCnt < 1 || ambigCnt < 1 || totalCnt < matchedCnt+unmatchedCnt+ambigCnt {
+		t.Fatalf("ScrapeSummaryDetailed = (matched=%d unmatched=%d ambiguous=%d total=%d), want all >= 1",
+			matchedCnt, unmatchedCnt, ambigCnt, totalCnt)
+	}
 }

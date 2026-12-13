@@ -394,6 +394,53 @@ func TestFloat16ToFloat32(t *testing.T) {
 	}
 }
 
+func TestFloat16ToFloat32FullBitspace(t *testing.T) {
+	t.Parallel()
+	for raw := 0; raw <= 0xFFFF; raw++ {
+		bits := uint16(raw)
+		got := float16ToFloat32(bits)
+		sign := bits >> 15
+		exp := int((bits >> 10) & 0x1F)
+		frac := int(bits & 0x3FF)
+
+		switch {
+		case exp == 0 && frac == 0:
+			wantBits := uint32(sign) << 31
+			if math.Float32bits(got) != wantBits {
+				t.Fatalf("0x%04x: got bits %#08x want %#08x", bits, math.Float32bits(got), wantBits)
+			}
+		case exp == 0:
+			val := float32(math.Ldexp(float64(frac), -24))
+			if sign == 1 {
+				val = -val
+			}
+			if math.Float32bits(got) != math.Float32bits(val) {
+				t.Fatalf("subnormal 0x%04x: got %v (%#08x) want %v (%#08x)", bits, got, math.Float32bits(got), val, math.Float32bits(val))
+			}
+		case exp == 0x1F && frac == 0:
+			wantSign := 1
+			if sign == 1 {
+				wantSign = -1
+			}
+			if !math.IsInf(float64(got), wantSign) {
+				t.Fatalf("inf 0x%04x: got %v want Inf(%d)", bits, got, wantSign)
+			}
+		case exp == 0x1F:
+			if !math.IsNaN(float64(got)) {
+				t.Fatalf("nan 0x%04x: got %v want NaN", bits, got)
+			}
+		default:
+			val := float32(math.Ldexp(float64(1024+frac), exp-25))
+			if sign == 1 {
+				val = -val
+			}
+			if math.Float32bits(got) != math.Float32bits(val) {
+				t.Fatalf("normal 0x%04x: got %v (%#08x) want %v (%#08x)", bits, got, math.Float32bits(got), val, math.Float32bits(val))
+			}
+		}
+	}
+}
+
 func TestLoadMicroEngineValidCorruptAndFallback(t *testing.T) {
 	// Default embedded model is the calibrated v4.5.0 C=96 MASM v1 binary.
 	origDefault := DefaultMicroEngine()

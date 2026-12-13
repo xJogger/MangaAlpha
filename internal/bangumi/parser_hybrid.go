@@ -46,6 +46,7 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 
 	micro := engine.ParseFilename(cleanRaw)
 	postPubTokens := collectPostPublisherBracketKeys(cleanRaw)
+	isWindowed := len([]rune(cleanRaw)) > masmWindowMax
 
 	// Merge Titles and AltTitles into Candidates without breaking compoundTitles guard.
 	if len(base.compoundTitles) == 0 {
@@ -64,6 +65,10 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 				continue
 			}
 			addVariant := func(v string) {
+				if isWindowed {
+					deferredTitles = appendUniqueText(deferredTitles, v)
+					return
+				}
 				if hasFullIssue {
 					if tIssue, ok := ExtractMagazineIssue(v); ok && tIssue == fullIssue {
 						frontTitles = appendUniqueText(frontTitles, v)

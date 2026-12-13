@@ -2349,7 +2349,7 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) bangumiStatus(w http.ResponseWriter, r *http.Request) {
-	matched, unmatched, total, _ := s.store.ScrapeSummary(r.Context())
+	matched, unmatched, ambiguous, total, _ := s.store.ScrapeSummaryDetailed(r.Context())
 	nsfwCount, _ := s.store.NSFWSeriesCount(r.Context())
 	showNSFW := s.store.ShowNSFW(r.Context())
 	var arch bangumi.ArchiveStatus
@@ -2374,7 +2374,8 @@ func (s *Server) bangumiStatus(w http.ResponseWriter, r *http.Request) {
 		"nsfwCount":       nsfwCount,
 		"matchedCount":    matched,
 		"unmatchedCount":  unmatched,
-		"pendingCount":    max(int64(0), total-matched-unmatched),
+		"ambiguousCount":  ambiguous,
+		"pendingCount":    max(int64(0), total-matched-unmatched-ambiguous),
 		"totalSeries":     total,
 	})
 }

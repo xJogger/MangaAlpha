@@ -268,4 +268,24 @@ func TestParseSeriesHybridRealWorldBoundaryGuards(t *testing.T) {
 			t.Fatalf("SplitSafeAliases fractured 乱马1/2: %v", parts)
 		}
 	})
+
+	t.Run("over-192-rune long filename never promotes truncated window fragment to Candidates[0]", func(t *testing.T) {
+		longTitle := "星海边境冒险录" + strings.Repeat("传说篇章纪行", 30) // > 190 runes
+		raw := "[作者甲][" + longTitle + "][东立][01-05完]"
+		if len([]rune(raw)) <= masmWindowMax {
+			t.Fatalf("fixture must exceed %d runes, got %d", masmWindowMax, len([]rune(raw)))
+		}
+		base := ParseSeriesWithPath(raw, "")
+		got := ParseSeriesHybrid(raw, "")
+		if len(got.Candidates) < len(base.Candidates) {
+			t.Fatalf("expected hybrid candidates >= base candidates")
+		}
+		if !slices.Equal(got.Candidates[:len(base.Candidates)], base.Candidates) {
+			t.Fatalf("windowed micro fragment displaced baseline Candidates prefix:\ngot:  %v\nbase: %v",
+				got.Candidates[:len(base.Candidates)], base.Candidates)
+		}
+		if !slices.Contains(got.Candidates[:len(base.Candidates)], longTitle) {
+			t.Fatalf("expected full untruncated title in leading baseline candidates: %v", got.Candidates)
+		}
+	})
 }

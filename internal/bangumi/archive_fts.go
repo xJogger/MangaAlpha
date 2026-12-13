@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,10 +37,38 @@ type SearchHit struct {
 }
 
 func archiveFTSSignature(st ArchiveStatus) string {
+	base := strings.TrimSpace(st.DumpName) + "|" + strings.TrimSpace(st.ImportedAt) + "|" + strconv.FormatInt(st.SubjectCount, 10)
 	if d := strings.ToLower(strings.TrimSpace(st.DumpDigest)); d != "" {
-		return d
+		base = d
 	}
-	return strings.TrimSpace(st.DumpName) + "|" + strings.TrimSpace(st.ImportedAt) + "|" + strconv.FormatInt(st.SubjectCount, 10)
+	return base + "|t" + currentTermsSchemaVersion
+}
+
+func (a *ArchiveIndex) closeDetachedFTS(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	a.ftsReadMu.Lock()
+	a.ftsReadMu.Unlock()
+	_ = db.Close()
+}
+
+func cleanupStaleFTSTempFiles(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	for _, pat := range []string{
+		filepath.Join(dir, ftsCompanionFilename+".tmp.*"),
+		filepath.Join(dir, ".bangumi-archive.fts.staging.db*"),
+	} {
+		matches, err := filepath.Glob(pat)
+		if err != nil {
+			continue
+		}
+		for _, p := range matches {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 func tryOpenCompanionFTS(ftsPath, expectedSig string) (*sql.DB, bool) {
@@ -133,9 +163,7 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 	a.ftsDB = db
 	a.ftsSig = sig
 	a.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
+	a.closeDetachedFTS(old)
 	return nil
 }
 
@@ -164,9 +192,7 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 		a.ftsDB = db
 		a.ftsSig = sig
 		a.mu.Unlock()
-		if old != nil {
-			_ = old.Close()
-		}
+		a.closeDetachedFTS(old)
 		return
 	}
 
@@ -193,9 +219,7 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 	a.ftsWg.Add(1)
 	a.mu.Unlock()
 
-	if oldFTS != nil {
-		_ = oldFTS.Close()
-	}
+	a.closeDetachedFTS(oldFTS)
 
 	go func() {
 		defer a.ftsWg.Done()
@@ -224,9 +248,7 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 		a.ftsDB = db
 		a.ftsSig = sig
 		a.mu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
+		a.closeDetachedFTS(prev)
 		if a.logger != nil {
 			a.logger.Info("Bangumi companion FTS index mounted", "duration_ms", time.Since(started).Milliseconds())
 		}
@@ -442,8 +464,16 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		if len(batch) == 0 {
 			// Still check if a full 4000-row chunk was skipped because all rows were child tankobons!
 			var nextExists int
-			if srcDB.QueryRowContext(ctx, `SELECT 1 FROM bgm_subjects WHERE id > ? LIMIT 1`, lastID).Scan(&nextExists) != nil {
+			qErr := srcDB.QueryRowContext(ctx, `SELECT 1 FROM bgm_subjects WHERE id > ? LIMIT 1`, lastID).Scan(&nextExists)
+			if errors.Is(qErr, sql.ErrNoRows) {
 				break
+			}
+			if qErr != nil {
+				_ = ftsStmt.Close()
+				_ = authorStmt.Close()
+				_ = extraStmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("probe next subject chunk after %d: %w", lastID, qErr)
 			}
 			continue
 		}
@@ -583,6 +613,10 @@ PRAGMA journal_mode = DELETE;
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		return err
 	}
+	if f, err := os.OpenFile(tmpPath, os.O_RDWR, 0o600); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
 	if err := os.Rename(tmpPath, dstFTSPath); err != nil {
 		return err
 	}
@@ -651,6 +685,9 @@ func queryCompanionFTS(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, l
 				out = append(out, id)
 				added++
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return added
 		}
 		return added
 	}
@@ -760,6 +797,9 @@ func queryCompanionAuthors(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuer
 		if rows.Scan(&id) == nil && id > 0 {
 			out = append(out, id)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return out
 	}
 	return out
 }

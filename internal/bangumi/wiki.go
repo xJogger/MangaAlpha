@@ -21,9 +21,10 @@ type WikiInfo struct {
 }
 
 var (
-	digitsPrefixRe  = regexp.MustCompile(`\d+`)
-	dateExtractRe   = regexp.MustCompile(`(\d{4})(?:[年./\-](\d{1,2}))?(?:[月./\-](\d{1,2}))?`)
-	aliasFractionRe = regexp.MustCompile(`\d+\s*[/／]\s*\d+`)
+	digitsPrefixRe   = regexp.MustCompile(`\d+`)
+	dateExtractRe    = regexp.MustCompile(`(\d{4})(?:[年./\-](\d{1,2}))?(?:[月./\-](\d{1,2}))?`)
+	aliasFractionRe  = regexp.MustCompile(`[0-9０-９]+\s*[/／]\s*[0-9０-９]+`)
+	aliasLatinJoinRe = regexp.MustCompile(`[A-Za-z0-9]+(?:[/;]+[A-Za-z0-9]+)+`)
 
 	knownGenres = map[string]string{
 		"科幻": "科幻", "奇幻": "奇幻", "冒险": "冒险", "战斗": "战斗", "热血": "热血",
@@ -121,8 +122,12 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 			info.TitleCN = val
 		}
 	case "别名", "其它名称", "其他名称", "译名", "港译", "台译":
+		label := strings.TrimSpace(key)
+		if label == "" {
+			label = simpKey
+		}
 		for _, part := range SplitSafeAliases(val) {
-			info.Aliases = append(info.Aliases, database.AlternateTitle{Label: simpKey, Title: part})
+			info.Aliases = append(info.Aliases, database.AlternateTitle{Label: label, Title: part})
 		}
 	case "作者":
 		for _, name := range splitMultiValue(val) {
@@ -220,18 +225,21 @@ func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
 }
 
 // SplitSafeAliases splits multi-alias strings on /, ／, 、, ;, ； while strictly
-// preserving numeric fractions such as "乱马1/2" or "1/2王子".
+// preserving ASCII/fullwidth numeric fractions (e.g. "乱马1/2", "乱马１／２", "1/2王子")
+// and unspaced Latin title joins (e.g. "Fate/Zero", "Steins;Gate", ".hack//Link").
 func SplitSafeAliases(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
 	var placeholders []string
-	protected := aliasFractionRe.ReplaceAllStringFunc(raw, func(match string) string {
-		token := "\x00FRAC" + strconv.Itoa(len(placeholders)) + "\x00"
+	protect := func(match string) string {
+		token := "\x00SAFE" + strconv.Itoa(len(placeholders)) + "\x00"
 		placeholders = append(placeholders, match)
 		return token
-	})
+	}
+	protected := aliasFractionRe.ReplaceAllStringFunc(raw, protect)
+	protected = aliasLatinJoinRe.ReplaceAllStringFunc(protected, protect)
 	fields := strings.FieldsFunc(protected, func(r rune) bool {
 		switch r {
 		case '/', '／', '、', ';', '；':
@@ -243,7 +251,7 @@ func SplitSafeAliases(raw string) []string {
 	var out []string
 	for _, f := range fields {
 		for idx, orig := range placeholders {
-			f = strings.ReplaceAll(f, "\x00FRAC"+strconv.Itoa(idx)+"\x00", orig)
+			f = strings.ReplaceAll(f, "\x00SAFE"+strconv.Itoa(idx)+"\x00", orig)
 		}
 		f = strings.TrimSpace(f)
 		if f != "" {

@@ -43,6 +43,7 @@ type headBCandidateMetrics struct {
 	finalConf        float64
 	sortKey          float64
 	matchedIdx       int
+	matchedQKLen     int
 	isExact          bool
 	isExactPrimary   bool
 	effTotalVols     int
@@ -455,6 +456,7 @@ func computeHeadBCandidateMetrics(
 		}
 
 		// Smart net volume & episode compatibility (F22..F25)
+		hasExplicitTotalVols := cand.TotalVolumes != nil && *cand.TotalVolumes > 0
 		effVols := effectiveCandidateVolumes(cand, linkedTankobons)
 		hasVolEv := 0.0
 		if qLocalVols > 0 && effVols > 0 {
@@ -475,11 +477,16 @@ func computeHeadBCandidateMetrics(
 			}
 			tol := max(2, int(math.Ceil(0.15*float64(effVols))))
 			if qLocalVols > effVols+tol {
-				if strings.EqualFold(cand.Status, "ENDED") {
+				// Authoritative TotalVolumes eliminates on standard tolerance; linked-tankobon
+				// fallback may miss 1-2 volumes on Bangumi so require a wider >=2x / +5 margin
+				// before hard elimination (otherwise apply soft penalty).
+				hardElim := strings.EqualFold(cand.Status, "ENDED") &&
+					(hasExplicitTotalVols || qLocalVols >= max(effVols*2, effVols+5))
+				if hardElim {
 					volOver = min(1.0, float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
 					volOverflowElim = true
 				} else {
-					volOver = min(0.4, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
+					volOver = min(0.35, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
 				}
 			}
 		}
@@ -590,6 +597,7 @@ func computeHeadBCandidateMetrics(
 		m.breakdown = breakdown
 		m.unclampedRule = unclampedRule
 		m.matchedIdx = matchedIdx
+		m.matchedQKLen = len([]rune(matchedQK))
 		m.isExact = isExact
 		m.isExactPrimary = isExactPrimary
 		m.effTotalVols = effVols
@@ -679,8 +687,10 @@ func computeHeadBCandidateMetrics(
 					fused = max(fused, probB)
 				}
 				// Protect unique non-homonym exact primary matches against cross-script author spelling
-				// variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule evidence is strong.
-				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 && (m.matchedIdx == 0 || !m.authorMismatch) {
+				// variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule evidence is strong,
+				// while refusing to override author mismatch on ultra-short (<3 rune) ambiguous titles.
+				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 &&
+					(!m.authorMismatch || (m.matchedIdx == 0 && (m.matchedQKLen >= 3 || m.volFullMatch))) {
 					fused = max(fused, 0.85*adjustedRule+0.15*probB)
 				}
 				// Guard against blind pure-author binding (zero title/volume support) and scanlator/wrong-author hijacks.

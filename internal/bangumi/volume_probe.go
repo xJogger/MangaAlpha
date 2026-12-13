@@ -33,6 +33,7 @@ type SeriesVolumeProbe struct {
 
 var (
 	vpChapterRangeNumRe = regexp.MustCompile(`(?i)(?:第?\s*0*(\d{1,5})(?:\.\d+)?(?:\s*[-~～]\s*第?\s*0*(\d{1,5})(?:\.\d+)?)?\s*[话話回]|(?:^|[^a-z0-9])(?:ch|chap|chapter|ep|episode)\.?\s*[\s_-]*0*(\d{1,5})(?:\.\d+)?(?:\s*[-~～]\s*(?:(?:ch|chap|chapter|ep|episode)\.?\s*)?0*(\d{1,5})(?:\.\d+)?)?)`)
+	vpBare3DigitNumRe   = regexp.MustCompile(`^\s*0*\d{3,4}(?:\.\d+)?\s*$`)
 
 	vpRangeVolMarkerRe   = regexp.MustCompile(`(?i)(?:(?:vol\.?|volume|v\.?)\s*0*(\d{1,3})\s*[-~～]\s*(?:vol\.?|volume|v\.?)?\s*0*(\d{1,3})|第?\s*0*(\d{1,3})\s*[-~～]\s*第?\s*0*(\d{1,3})\s*[卷册冊集巻])`)
 	vpRangeBracketRe     = regexp.MustCompile(`(?i)[\[【(（]\s*0*(\d{1,3})\s*[-~～]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完|全|未完|未|连载中?)?\s*[\]】)）]`)
@@ -62,7 +63,11 @@ func probeSeriesVolumesWithParsed(ctx context.Context, store *database.Store, se
 					names = append(names, name)
 				}
 			}
+			rErr := rows.Err()
 			_ = rows.Close()
+			if rErr != nil {
+				names = nil
+			}
 		}
 	}
 	return analyzeSeriesVolumeProbeWithParsed(series.Name, series.RelativePath, seriesParsed, names)
@@ -112,13 +117,15 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 	}
 
 	var (
-		epubCount           int
-		chapterFiles        int
-		explicitVolFiles    int
-		nonExtraVolumeFiles int
-		maxChapter          int
-		maxRangeVol         = seriesRangeMax
-		maxSingleExplicit   int
+		epubCount            int
+		chapterFiles         int
+		bare3DigitFiles      int
+		explicitVolFiles     int
+		maxChapter           int
+		maxRangeVol          = seriesRangeMax
+		maxSingleExplicit    int
+		distinctExplicitVols = make(map[int]bool)
+		distinctNonExtraStem = make(map[string]bool)
 	)
 
 	neuralChildProbes := 0
@@ -133,7 +140,12 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 			continue
 		}
 
-		isChapter := isSingleChapterFilename(rawName)
+		stemNoComplete := vmSeriesCompleteBracketRe.ReplaceAllString(stem, " ")
+		stemNoComplete = vmUnbracketedTotalVolRe.ReplaceAllString(stemNoComplete, " ")
+
+		// Files carrying a chapter marker (including Mihon-style "Vol.01 Ch.001.cbz")
+		// are always single-chapter files, never tankobon volumes.
+		isChapter := vmChapterRe.MatchString(stemNoComplete)
 		isExtra := !isChapter && hasVolumeExtraKeyword(stem, ignoredExtras)
 
 		// Rescue missing authors and high-spec edition hints from the first 5 child filenames.
@@ -175,36 +187,51 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 			continue
 		}
 
-		stemNoComplete := vmSeriesCompleteBracketRe.ReplaceAllString(stem, " ")
-		stemNoComplete = vmUnbracketedTotalVolRe.ReplaceAllString(stemNoComplete, " ")
 		hasExplicitVol := hasExplicitVolumeMarker(stemNoComplete)
 		bookRangeVol := extractCollectionMaxVolume(rawName)
 		if hasExplicitVol || bookRangeVol > 0 {
 			explicitVolFiles++
+		} else if vpBare3DigitNumRe.MatchString(stemNoComplete) {
+			bare3DigitFiles++
 		}
 
 		if isExtra {
 			continue
 		}
 
-		nonExtraVolumeFiles++
+		// Deduplicate across duplicate archive formats (e.g. "Vol.01.zip" + "Vol.01.epub").
+		stemKey := strings.ToLower(strings.TrimSpace(stem))
+		if stemKey != "" {
+			distinctNonExtraStem[stemKey] = true
+		}
 		if bookRangeVol > maxRangeVol {
 			maxRangeVol = bookRangeVol
 		}
 		if hasExplicitVol {
-			if v := extractExplicitSingleVolume(stemNoComplete); v > maxSingleExplicit {
-				maxSingleExplicit = v
+			if v := extractExplicitSingleVolume(stemNoComplete); v > 0 {
+				distinctExplicitVols[v] = true
+				if v > maxSingleExplicit {
+					maxSingleExplicit = v
+				}
 			}
 		}
 	}
 
 	probe.EpubRatio = float64(epubCount) / float64(len(bookNames))
 
-	// Chapter-mode guard: when >= 2 chapter-tagged files account for >= 50% of files
-	// and outnumber volume-tagged files, treat as chapter directory (never compare to total_volumes).
-	if chapterFiles >= 2 && float64(chapterFiles)/float64(len(bookNames)) >= 0.5 && explicitVolFiles < chapterFiles {
+	// Chapter-mode guard:
+	// 1. >= 2 chapter-tagged files accounting for >= 50% of files (including "Vol.01 Ch.001"), OR
+	// 2. >= 20 bare 3-4 digit numbered files (e.g. "001.zip".."060.zip") with zero explicit volume markers.
+	if chapterFiles >= 2 && float64(chapterFiles)/float64(len(bookNames)) >= 0.5 {
 		probe.IsChapterMode = true
 		probe.MaxChapter = maxChapter
+		probe.MaxExplicitVol = 0
+		probe.NetVolumeCount = 0
+		return probe
+	}
+	if explicitVolFiles == 0 && maxRangeVol == 0 && bare3DigitFiles >= 20 && float64(bare3DigitFiles)/float64(len(bookNames)) >= 0.7 {
+		probe.IsChapterMode = true
+		probe.MaxChapter = bare3DigitFiles
 		probe.MaxExplicitVol = 0
 		probe.NetVolumeCount = 0
 		return probe
@@ -220,7 +247,14 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 		probe.NetVolumeCount = 1
 		return probe
 	}
-	probe.NetVolumeCount = max(nonExtraVolumeFiles, maxVol)
+	if explicitVolFiles > 0 || maxRangeVol > 0 {
+		// When explicit volume markers or collection ranges exist, use the deduplicated
+		// explicit volume count / upper bound instead of raw file count (ignores duplicate
+		// formats and unmarked loose files).
+		probe.NetVolumeCount = max(len(distinctExplicitVols), maxVol)
+		return probe
+	}
+	probe.NetVolumeCount = len(distinctNonExtraStem)
 	return probe
 }
 

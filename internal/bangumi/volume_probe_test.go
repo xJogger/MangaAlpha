@@ -13,7 +13,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-func TestVolumeProbeCoveringIndexQueryPlan(t *testing.T) {
+func TestVolumeProbeIndexedSeekQueryPlan(t *testing.T) {
 	t.Parallel()
 	store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -142,6 +142,64 @@ func TestAnalyzeSeriesVolumeProbeCollectionAndExtras(t *testing.T) {
 		probe := analyzeSeriesVolumeProbe("86", "86", []string{"86.cbz"})
 		if probe.NetVolumeCount != 1 || probe.MaxExplicitVol != 0 {
 			t.Fatalf("single numeric title probe = %+v, want NetVolumeCount=1 MaxExplicitVol=0", probe)
+		}
+	})
+
+	t.Run("Mihon Vol+Ch files, dual-format zip+epub duplicates, and bare 001..060 chapters never false-eliminate ENDED 10-vol subject", func(t *testing.T) {
+		totalVols := 10
+		cand := SubjectCandidate{
+			ID:           9101,
+			Platform:     PlatformComic,
+			IsSeries:     true,
+			Name:         "测试漫画",
+			NameCN:       "测试漫画",
+			Status:       "ENDED",
+			TotalVolumes: &totalVols,
+		}
+		q := ParseSeriesName("测试漫画")
+		score, bd := ScoreCandidateDetailed(q, cand, false)
+		cand.Confidence = score
+		cand.Breakdown = &bd
+
+		// 1) Mihon-style "Vol.01 Ch.001.cbz" x 95
+		mihon := make([]string, 0, 95)
+		for i := 1; i <= 95; i++ {
+			vol := (i-1)/10 + 1
+			mihon = append(mihon, "Vol."+itoa2(vol)+" Ch."+itoa2(i)+".cbz")
+		}
+		pMihon := analyzeSeriesVolumeProbe("测试漫画", "测试漫画", mihon)
+		if !pMihon.IsChapterMode || pMihon.NetVolumeCount != 0 {
+			t.Fatalf("Mihon Vol+Ch probe = %+v, want IsChapterMode=true NetVolumeCount=0", pMihon)
+		}
+		if out := EvaluateOfflineMatch("测试漫画", q, []SearchHit{{Candidate: cand, RecallTier: RecallTierExact}}, false, pMihon, nil, nil); out.Decision != MatchDecisionMatched {
+			t.Fatalf("Mihon Vol+Ch falsely eliminated 10-vol ENDED subject: %+v", out)
+		}
+
+		// 2) Dual-format duplicates: Vol.01.zip + Vol.01.epub .. Vol.10.zip + Vol.10.epub (20 files = 10 volumes)
+		dual := make([]string, 0, 20)
+		for i := 1; i <= 10; i++ {
+			dual = append(dual, "测试漫画 Vol."+itoa2(i)+".zip", "测试漫画 Vol."+itoa2(i)+".epub")
+		}
+		pDual := analyzeSeriesVolumeProbe("测试漫画", "测试漫画", dual)
+		if pDual.NetVolumeCount != 10 {
+			t.Fatalf("dual-format probe NetVolumeCount = %d, want 10 (%+v)", pDual.NetVolumeCount, pDual)
+		}
+		if out := EvaluateOfflineMatch("测试漫画", q, []SearchHit{{Candidate: cand, RecallTier: RecallTierExact}}, false, pDual, nil, nil); out.Decision != MatchDecisionMatched {
+			t.Fatalf("dual-format zip+epub falsely eliminated 10-vol ENDED subject: %+v", out)
+		}
+
+		// 3) Bare 3-digit chapter zips: 001.zip .. 060.zip
+		bare := make([]string, 0, 60)
+		for i := 1; i <= 60; i++ {
+			num := string(rune('0'+i/100)) + itoa2(i%100)
+			bare = append(bare, num+".zip")
+		}
+		pBare := analyzeSeriesVolumeProbe("测试漫画", "测试漫画", bare)
+		if !pBare.IsChapterMode || pBare.NetVolumeCount != 0 {
+			t.Fatalf("bare 001..060 probe = %+v, want IsChapterMode=true NetVolumeCount=0", pBare)
+		}
+		if out := EvaluateOfflineMatch("测试漫画", q, []SearchHit{{Candidate: cand, RecallTier: RecallTierExact}}, false, pBare, nil, nil); out.Decision != MatchDecisionMatched {
+			t.Fatalf("bare 001..060 chapters falsely eliminated 10-vol ENDED subject: %+v", out)
 		}
 	})
 }
