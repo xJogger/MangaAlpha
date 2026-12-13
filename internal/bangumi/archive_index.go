@@ -123,6 +123,7 @@ type ArchiveStatus struct {
 type ArchiveIndex struct {
 	dir     string
 	dbPath  string
+	ftsPath string
 	metaURL string
 	logger  *slog.Logger
 
@@ -132,6 +133,13 @@ type ArchiveIndex struct {
 
 	mu                  sync.RWMutex
 	db                  *sql.DB
+	ftsDB               *sql.DB
+	ftsSig              string
+	ftsBuildGen         uint64
+	ftsCancel           context.CancelFunc
+	ftsDoneCh           chan struct{}
+	ftsWg               sync.WaitGroup
+	closed              bool
 	hasRelationsTable   bool
 	importFormatVersion string
 	hasISBNCol          bool
@@ -150,6 +158,7 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 	idx := &ArchiveIndex{
 		dir:     dir,
 		dbPath:  filepath.Join(dir, "bangumi-archive.db"),
+		ftsPath: filepath.Join(dir, ftsCompanionFilename),
 		metaURL: DefaultArchiveMetaURL,
 		httpClient: &http.Client{
 			Transport: tr,
@@ -220,17 +229,37 @@ func (a *ArchiveIndex) clientAndProxy() (*http.Client, string) {
 
 func (a *ArchiveIndex) Close() error {
 	a.mu.Lock()
+	a.closed = true
 	if a.cancel != nil {
 		a.cancel()
 	}
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
 	db := a.db
 	a.db = nil
+	ftsDB := a.ftsDB
+	a.ftsDB = nil
 	a.mu.Unlock()
+
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
+	if a.ftsDB != nil && a.ftsDB != ftsDB {
+		_ = a.ftsDB.Close()
+		a.ftsDB = nil
+	}
+	a.mu.Unlock()
+
 	a.clientMu.RLock()
 	client := a.httpClient
 	a.clientMu.RUnlock()
 	if client != nil {
 		client.CloseIdleConnections()
+	}
+	if ftsDB != nil {
+		_ = ftsDB.Close()
 	}
 	if db != nil {
 		return db.Close()
@@ -888,17 +917,48 @@ PRAGMA journal_mode = DELETE;
 		return err
 	}
 
+	// Build companion FTS DB from the staging archive before atomic swap so
+	// fresh imports immediately mount an up-to-date companion index without
+	// holding a post-import read lock on bangumi-archive.db.
+	normDigest := strings.ToLower(strings.TrimSpace(dumpDigest))
+	newSig := archiveFTSSignature(ArchiveStatus{
+		DumpName:     dumpName,
+		DumpDigest:   normDigest,
+		ImportedAt:   importedAt,
+		SubjectCount: importedCount,
+	})
+	ftsStagingPath := filepath.Join(a.dir, ".bangumi-archive.fts.staging.db")
+	_ = os.Remove(ftsStagingPath)
+	ftsBuilt := buildFTSCompanionFile(ctx, stagingPath, ftsStagingPath, newSig, normDigest) == nil
+
 	a.mu.Lock()
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
 	oldDB := a.db
 	a.db = nil
+	oldFTS := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
 	a.mu.Unlock()
+	a.ftsWg.Wait()
+	if oldFTS != nil {
+		_ = oldFTS.Close()
+	}
 	if oldDB != nil {
 		_ = oldDB.Close()
 	}
 
 	if err := os.Rename(stagingPath, a.dbPath); err != nil {
+		_ = os.Remove(ftsStagingPath)
 		a.openExistingIfPresent()
 		return err
+	}
+	if ftsBuilt {
+		if err := os.Rename(ftsStagingPath, a.ftsPath); err != nil {
+			_ = os.Remove(ftsStagingPath)
+		}
 	}
 	a.openExistingIfPresent()
 	if a.onImport != nil {
@@ -950,8 +1010,14 @@ func insertSubjectTerms(
 		return err
 	}
 	for _, alt := range aliases {
-		if err := insertRaw(alt.Title, 0); err != nil {
-			return err
+		parts := SplitSafeAliases(alt.Title)
+		if len(parts) == 0 {
+			parts = []string{alt.Title}
+		}
+		for _, part := range parts {
+			if err := insertRaw(part, 0); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1212,7 +1278,14 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	if !a.status.Updating {
 		a.status.Phase = "idle"
 	}
+	sig := archiveFTSSignature(a.status)
+	dumpDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+	isReady := a.status.Ready
 	a.mu.Unlock()
+
+	if isReady {
+		a.syncCompanionFTSAsync(sig, dumpDigest)
+	}
 }
 
 // Old archives also remain usable on read-only storage.
@@ -1243,8 +1316,33 @@ func (a *ArchiveIndex) Search(
 	targetIsOneShot bool,
 	limit int,
 ) ([]SubjectCandidate, error) {
+	hits, err := a.SearchDetailed(ctx, parsed, targetIsOneShot, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SubjectCandidate, len(hits))
+	for i, h := range hits {
+		out[i] = h.Candidate
+	}
+	return out, nil
+}
+
+// SearchDetailed executes four-tier progressive offline recall across
+// bangumi-archive.db and the lock-free companion bangumi-archive.fts.db:
+//
+//	Tier 2A: bgm_terms + bgm_extra_terms (resurrected split aliases) exact lookup
+//	Tier 2B: B-Tree prefix lookup (when < 8 candidates)
+//	Tier 2C: bgm_fts single-character FTS5 BM25 recall (when < 5 or no exact hit)
+//	Tier 2D: bgm_author_works author-anchored fallback (when author hint exists and
+//	         tiers 2A-2C yielded no high-confidence candidate)
+func (a *ArchiveIndex) SearchDetailed(
+	ctx context.Context,
+	parsed ParsedQuery,
+	targetIsOneShot bool,
+	limit int,
+) ([]SearchHit, error) {
 	a.mu.RLock()
-	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
+	db, ftsDB, hasTotalEpisodes := a.db, a.ftsDB, a.hasTotalEpisodesCol
 	a.mu.RUnlock()
 	if db == nil {
 		return nil, errors.New("Bangumi offline index is not initialized")
@@ -1262,109 +1360,257 @@ func (a *ArchiveIndex) Search(
 			keys = appendUniqueText(keys, k)
 		}
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(parsed.Authors) == 0 {
 		return nil, nil
 	}
 
-	subjectIDSet := make(map[int64]bool)
-	placeholders := database.Placeholders(len(keys))
-	args := make([]any, len(keys))
-	for i, k := range keys {
-		args[i] = k
-	}
-	rows, err := db.QueryContext(ctx,
-		`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+placeholders+` LIMIT 120`, args...)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			subjectIDSet[id] = true
+	subjectTiers := make(map[int64]int)
+	recordTier := func(id int64, tier int) {
+		if id <= 0 {
+			return
+		}
+		if prev, ok := subjectTiers[id]; !ok || tier < prev {
+			subjectTiers[id] = tier
 		}
 	}
-	rows.Close()
 
+	// Tier 2A: Exact dictionary lookup (bgm_terms + companion bgm_extra_terms).
+	hasExactRecall := false
+	if len(keys) > 0 {
+		placeholders := database.Placeholders(len(keys))
+		args := make([]any, len(keys))
+		for i, k := range keys {
+			args[i] = k
+		}
+		rows, err := db.QueryContext(ctx,
+			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+placeholders+` LIMIT 120`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				recordTier(id, RecallTierExact)
+				hasExactRecall = true
+			}
+		}
+		rows.Close()
+
+		if ftsDB != nil {
+			if eRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+placeholders+` LIMIT 80`, args...); eErr == nil {
+				for eRows.Next() {
+					var id int64
+					if eRows.Scan(&id) == nil {
+						recordTier(id, RecallTierExact)
+						hasExactRecall = true
+					}
+				}
+				eRows.Close()
+			}
+		}
+	}
+
+	// Tier 2B: B-Tree prefix fallback on top candidate keys.
 	probePrefix := func(prefix string) {
 		pRows, err := db.QueryContext(ctx,
 			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`,
 			prefix, prefix+"\uffff")
-		if err != nil {
-			return
+		if err == nil {
+			for pRows.Next() {
+				var id int64
+				if pRows.Scan(&id) == nil {
+					recordTier(id, RecallTierPrefix)
+				}
+			}
+			pRows.Close()
 		}
-		defer pRows.Close()
-		for pRows.Next() {
-			var id int64
-			if pRows.Scan(&id) == nil {
-				subjectIDSet[id] = true
+		if ftsDB != nil {
+			if epRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key>=? AND term_key<? LIMIT 40`,
+				prefix, prefix+"\uffff"); eErr == nil {
+				for epRows.Next() {
+					var id int64
+					if epRows.Scan(&id) == nil {
+						recordTier(id, RecallTierPrefix)
+					}
+				}
+				epRows.Close()
 			}
 		}
 	}
 	prefixKeys := keys[:min(2, len(keys))]
-
-	// Prefix fallback on top candidate keys if exact term_key returned few hits and key has >= 3 runes.
-	if len(subjectIDSet) < 8 {
+	if len(subjectTiers) < 8 {
 		for _, key := range prefixKeys {
 			if len([]rune(key)) >= 3 {
 				probePrefix(key)
 			}
 		}
 	}
-
-	// A local title may extend an indexed alias. Use shorter lookup prefixes
-	// only after the exact and full-prefix probes miss, and score the full titles.
-	if len(subjectIDSet) == 0 {
+	if len(subjectTiers) == 0 {
 		for _, key := range prefixKeys {
 			runes := []rune(key)
 			if len(runes) < 8 {
 				continue
 			}
 			probePrefix(string(runes[:max(6, len(runes)*2/3)]))
-			if len(subjectIDSet) == 0 && len(runes) >= 12 {
+			if len(subjectTiers) == 0 && len(runes) >= 12 {
 				probePrefix(string(runes[:max(6, len(runes)/2)]))
 			}
 		}
 	}
-	if len(subjectIDSet) == 0 {
-		return nil, nil
+
+	// Tier 2C: Companion FTS5 single-character BM25 recall when < 5 hits or no exact hit.
+	if ftsDB != nil && (len(subjectTiers) < 5 || !hasExactRecall) && len(keys) > 0 {
+		for _, id := range queryCompanionFTS(ctx, ftsDB, parsed, 20) {
+			recordTier(id, RecallTierFTS)
+		}
 	}
 
-	idArgs := make([]any, 0, len(subjectIDSet))
-	for id := range subjectIDSet {
-		idArgs = append(idArgs, id)
-	}
-	sRows, err := db.QueryContext(ctx, `
+	loadAndScore := func(ids []int64, allowAuthorFallback bool) ([]SearchHit, float64, error) {
+		if len(ids) == 0 {
+			return nil, 0, nil
+		}
+		idArgs := make([]any, len(ids))
+		for i, id := range ids {
+			idArgs[i] = id
+		}
+		sRows, err := db.QueryContext(ctx, `
 SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer sRows.Close()
+
+		var (
+			hits    []SearchHit
+			maxConf float64
+		)
+		primaryKey := ""
+		if len(keys) > 0 {
+			primaryKey = keys[0]
+		}
+		for sRows.Next() {
+			cand, err := scanSubjectCandidateRow(sRows)
+			if err != nil {
+				return nil, 0, err
+			}
+			tier := subjectTiers[cand.ID]
+			score, breakdown := ScoreCandidateDetailed(parsed, cand, targetIsOneShot)
+			if score == 0 && (tier == RecallTierFTS || (allowAuthorFallback && tier == RecallTierAuthor)) {
+				bestF1 := 0.0
+				for _, qk := range keys[:min(2, len(keys))] {
+					for _, rawTitle := range []string{cand.NameCN, cand.Name} {
+						if ck := NormalizeMatchKey(rawTitle); ck != "" {
+							bestF1 = max(bestF1, charMultisetF1(qk, ck))
+						}
+					}
+					for _, alt := range cand.AlternateTitles {
+						for _, part := range SplitSafeAliases(alt.Title) {
+							if ck := NormalizeMatchKey(part); ck != "" {
+								bestF1 = max(bestF1, charMultisetF1(qk, ck))
+							}
+						}
+					}
+				}
+				authorHit := false
+				if len(parsed.Authors) > 0 && len(cand.Authors) > 0 {
+					for _, qa := range parsed.Authors {
+						qak := NormalizeMatchKey(qa)
+						if len([]rune(qak)) < 2 || qak == primaryKey {
+							continue
+						}
+						for _, ca := range cand.Authors {
+							if authorsMatch(qa, ca.Name) {
+								authorHit = true
+								break
+							}
+						}
+						if authorHit {
+							break
+						}
+					}
+				}
+				if tier == RecallTierFTS && bestF1 >= 0.65 {
+					// Fuzzy FTS5 character match (e.g. 1-2 char HK/TW variant).
+					// Keep strictly below AutoMatchMinConfidence (0.72) unless Module C's
+					// Head B + author/volume evidence confirms it.
+					base := 0.36 + 0.28*bestF1
+					if authorHit {
+						base += 0.06
+						breakdown.AuthorDelta = 0.14
+					}
+					score = round3(min(0.70, base))
+					breakdown.TitleScore = round3(bestF1 * 0.72)
+					breakdown.Final = score
+				} else if allowAuthorFallback && tier == RecallTierAuthor && authorHit {
+					// Keep strictly below AutoMatchMinConfidence (0.72) so legacy callers
+					// never blind-bind purely by author while letting Head B + volume
+					// disambiguation inspect and decide.
+					score = round3(min(0.62, 0.36+0.25*bestF1))
+					breakdown.AuthorDelta = 0.14
+					breakdown.TitleScore = round3(bestF1 * 0.5)
+					breakdown.Final = score
+				}
+			}
+			cand.Confidence = score
+			cand.Breakdown = &breakdown
+			if cand.Confidence > 0 {
+				if cand.Confidence > maxConf {
+					maxConf = cand.Confidence
+				}
+				hits = append(hits, SearchHit{Candidate: cand, RecallTier: tier})
+			}
+		}
+		if err := sRows.Err(); err != nil {
+			return nil, 0, err
+		}
+		return hits, maxConf, nil
+	}
+
+	initialIDs := make([]int64, 0, len(subjectTiers))
+	for id := range subjectTiers {
+		initialIDs = append(initialIDs, id)
+	}
+	hits, maxConf, err := loadAndScore(initialIDs, false)
 	if err != nil {
 		return nil, err
 	}
-	defer sRows.Close()
 
-	var candidates []SubjectCandidate
-	for sRows.Next() {
-		cand, err := scanSubjectCandidateRow(sRows)
-		if err != nil {
-			return nil, err
+	// Tier 2D: Author-anchored fallback via bgm_author_works when clear author hints exist
+	// and Tiers 2A-2C produced no high-confidence match.
+	if ftsDB != nil && len(parsed.Authors) > 0 && maxConf < AutoMatchMinConfidence {
+		primaryKey := ""
+		if len(keys) > 0 {
+			primaryKey = keys[0]
 		}
-		score, breakdown := ScoreCandidateDetailed(parsed, cand, targetIsOneShot)
-		cand.Confidence = score
-		cand.Breakdown = &breakdown
-		if cand.Confidence > 0 {
-			candidates = append(candidates, cand)
+		var newAuthorIDs []int64
+		for _, id := range queryCompanionAuthors(ctx, ftsDB, parsed, primaryKey, 120) {
+			if _, exists := subjectTiers[id]; !exists {
+				subjectTiers[id] = RecallTierAuthor
+				newAuthorIDs = append(newAuthorIDs, id)
+			}
+		}
+		if len(newAuthorIDs) > 0 {
+			extraHits, _, aErr := loadAndScore(newAuthorIDs, true)
+			if aErr == nil {
+				hits = append(hits, extraHits...)
+			}
 		}
 	}
-	if err := sRows.Err(); err != nil {
-		return nil, err
+
+	if len(hits) == 0 {
+		return nil, nil
 	}
 	exactQuery := parsed.Raw
 	if len(parsed.Candidates) > 0 {
 		exactQuery = parsed.Candidates[0]
 	}
-	sortSubjectCandidates(candidates, exactQuery, targetIsOneShot)
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	sortSearchHits(hits, exactQuery, targetIsOneShot)
+	if len(hits) > limit {
+		hits = hits[:limit]
 	}
-	return candidates, nil
+	return hits, nil
 }
 
 func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (SubjectCandidate, bool, error) {
@@ -1489,7 +1735,26 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	_ = json.Unmarshal([]byte(genresJSON), &c.Genres)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	_ = json.Unmarshal([]byte(authorsJSON), &c.Authors)
-	_ = json.Unmarshal([]byte(altTitlesJSON), &c.AlternateTitles)
+	var rawAlts []database.AlternateTitle
+	_ = json.Unmarshal([]byte(altTitlesJSON), &rawAlts)
+	if len(rawAlts) > 0 {
+		expanded := make([]database.AlternateTitle, 0, len(rawAlts))
+		seenAlt := make(map[string]bool, len(rawAlts))
+		for _, alt := range rawAlts {
+			parts := SplitSafeAliases(alt.Title)
+			if len(parts) == 0 {
+				parts = []string{strings.TrimSpace(alt.Title)}
+			}
+			for _, part := range parts {
+				if part == "" || seenAlt[part] {
+					continue
+				}
+				seenAlt[part] = true
+				expanded = append(expanded, database.AlternateTitle{Label: alt.Label, Title: part})
+			}
+		}
+		c.AlternateTitles = expanded
+	}
 	return c, nil
 }
 

@@ -21,8 +21,9 @@ type WikiInfo struct {
 }
 
 var (
-	digitsPrefixRe = regexp.MustCompile(`\d+`)
-	dateExtractRe  = regexp.MustCompile(`(\d{4})(?:[年./\-](\d{1,2}))?(?:[月./\-](\d{1,2}))?`)
+	digitsPrefixRe  = regexp.MustCompile(`\d+`)
+	dateExtractRe   = regexp.MustCompile(`(\d{4})(?:[年./\-](\d{1,2}))?(?:[月./\-](\d{1,2}))?`)
+	aliasFractionRe = regexp.MustCompile(`\d+\s*[/／]\s*\d+`)
 
 	knownGenres = map[string]string{
 		"科幻": "科幻", "奇幻": "奇幻", "冒险": "冒险", "战斗": "战斗", "热血": "热血",
@@ -113,14 +114,15 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 	if val == "" {
 		return
 	}
-	switch key {
+	simpKey := strings.TrimSpace(ToSimplified(key))
+	switch simpKey {
 	case "中文名", "简体中文名":
 		if info.TitleCN == "" {
 			info.TitleCN = val
 		}
-	case "别名", "其它名称", "其他名称":
-		for _, part := range splitMultiValue(val) {
-			info.Aliases = append(info.Aliases, database.AlternateTitle{Label: "别名", Title: part})
+	case "别名", "其它名称", "其他名称", "译名", "港译", "台译":
+		for _, part := range SplitSafeAliases(val) {
+			info.Aliases = append(info.Aliases, database.AlternateTitle{Label: simpKey, Title: part})
 		}
 	case "作者":
 		for _, name := range splitMultiValue(val) {
@@ -131,7 +133,7 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 		for _, name := range splitMultiValue(val) {
 			info.Authors = append(info.Authors, database.Author{Name: name, Role: "writer"})
 		}
-	case "作画", "漫画", "插图", "人物原案", "作畫":
+	case "作画", "漫画", "插图", "人物原案":
 		for _, name := range splitMultiValue(val) {
 			info.Authors = append(info.Authors, database.Author{Name: name, Role: "penciller"})
 		}
@@ -154,7 +156,7 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 			info.ReleaseDate = normalizeDateString(val)
 		}
 	case "结束", "连载结束", "完结":
-		if strings.Contains(val, "休刊") {
+		if strings.Contains(ToSimplified(val), "休刊") {
 			info.Status = "HIATUS"
 		} else {
 			info.Status = "ENDED"
@@ -168,7 +170,7 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 		if strings.Contains(val, "完") {
 			info.Status = "ENDED"
 		}
-	case "话数", "話数", "章节数", "章節數", "总话数", "總話數", "集数", "集數", "話數":
+	case "话数", "章节数", "总话数", "集数":
 		value := ToSimplified(val)
 		if digits := digitsPrefixRe.FindString(value); digits != "" && strings.HasPrefix(value, digits) {
 			if n, err := strconv.Atoi(digits); err == nil && n > 0 {
@@ -189,14 +191,20 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 }
 
 func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
-	if key == "别名" || strings.HasPrefix(key, "版本") {
+	simpKey := strings.TrimSpace(ToSimplified(key))
+	isAliasKey := simpKey == "别名" || simpKey == "译名" || simpKey == "港译" || simpKey == "台译"
+	if isAliasKey || strings.HasPrefix(simpKey, "版本") {
 		for _, raw := range items {
 			label := "别名"
+			if isAliasKey && simpKey != "" {
+				label = simpKey
+			}
 			title := raw
 			if pipe := strings.IndexByte(raw, '|'); pipe >= 0 {
 				k := strings.TrimSpace(raw[:pipe])
 				v := strings.TrimSpace(raw[pipe+1:])
-				if key != "别名" && k != "版本名" && k != "别名" {
+				kSimp := strings.TrimSpace(ToSimplified(k))
+				if !isAliasKey && kSimp != "版本名" && kSimp != "别名" {
 					continue
 				}
 				if k != "" {
@@ -204,12 +212,45 @@ func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
 				}
 				title = v
 			}
-			title = strings.TrimSpace(title)
-			if title != "" {
-				info.Aliases = append(info.Aliases, database.AlternateTitle{Label: label, Title: title})
+			for _, part := range SplitSafeAliases(title) {
+				info.Aliases = append(info.Aliases, database.AlternateTitle{Label: label, Title: part})
 			}
 		}
 	}
+}
+
+// SplitSafeAliases splits multi-alias strings on /, ／, 、, ;, ； while strictly
+// preserving numeric fractions such as "乱马1/2" or "1/2王子".
+func SplitSafeAliases(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var placeholders []string
+	protected := aliasFractionRe.ReplaceAllStringFunc(raw, func(match string) string {
+		token := "\x00FRAC" + strconv.Itoa(len(placeholders)) + "\x00"
+		placeholders = append(placeholders, match)
+		return token
+	})
+	fields := strings.FieldsFunc(protected, func(r rune) bool {
+		switch r {
+		case '/', '／', '、', ';', '；':
+			return true
+		default:
+			return false
+		}
+	})
+	var out []string
+	for _, f := range fields {
+		for idx, orig := range placeholders {
+			f = strings.ReplaceAll(f, "\x00FRAC"+strconv.Itoa(idx)+"\x00", orig)
+		}
+		f = strings.TrimSpace(f)
+		if f != "" {
+			out = appendUniqueText(out, f)
+		}
+	}
+	return out
 }
 
 func splitMultiValue(val string) []string {

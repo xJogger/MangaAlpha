@@ -1,0 +1,281 @@
+package bangumi
+
+import (
+	"archive/zip"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+func writeFTSFixtureZip(t *testing.T, zipPath string, extraSubjectID int64) {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+
+	writeLines := func(name string, rows []map[string]any) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			b, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = w.Write(b)
+			_, _ = w.Write([]byte("\n"))
+		}
+	}
+
+	subjects := []map[string]any{
+		{
+			"id": 1001, "type": 1, "platform": 1001, "series": true,
+			"name": "らんま1/2", "name_cn": "乱马1/2",
+			"infobox": "{{Infobox\n|作者= 高桥留美子\n|别名={\n[港译|七笑拳 / 格斗喜剧]\n}\n|册数= 38完\n}}",
+			"score":   8.2, "rank": 200,
+		},
+		{
+			"id": 1002, "type": 1, "platform": 1001, "series": true,
+			"name": "異世界冒険記", "name_cn": "异世界冒险记",
+			"infobox": "{{Infobox\n|作者= 佐藤太郎\n|别名={\n[台译|奇幻异界大冒险]\n}\n}}",
+			"score":   7.5, "rank": 1500,
+		},
+		{
+			"id": 1003, "type": 1, "platform": 1001, "series": true,
+			"name": "星屑の旅人", "name_cn": "星尘旅人",
+			"infobox": "{{Infobox\n|作者= 铃木花子\n}}",
+			"score":   7.8, "rank": 1200,
+		},
+		// Linked child tankobons for subject 1003 (3 normal + 1 extra formula book)
+		{"id": 2001, "type": 1, "platform": 1001, "series": false, "name": "星屑の旅人 (1)", "name_cn": "星尘旅人 1"},
+		{"id": 2002, "type": 1, "platform": 1001, "series": false, "name": "星屑の旅人 (2)", "name_cn": "星尘旅人 2"},
+		{"id": 2003, "type": 1, "platform": 1001, "series": false, "name": "星屑の旅人 (3)", "name_cn": "星尘旅人 3"},
+		{"id": 2004, "type": 1, "platform": 1001, "series": false, "name": "星屑の旅人 公式ガイドブック", "name_cn": "星尘旅人 公式书"},
+	}
+	if extraSubjectID > 0 {
+		subjects = append(subjects, map[string]any{
+			"id": extraSubjectID, "type": 1, "platform": 1001, "series": true,
+			"name": "新追加作品", "name_cn": "新追加作品",
+			"infobox": "{{Infobox\n|作者= 测试作者\n}}",
+		})
+	}
+	writeLines("subject.jsonlines", subjects)
+	writeLines("subject-relations.jsonlines", []map[string]any{
+		{"subject_id": 1003, "relation_type": 1003, "related_subject_id": 2001, "order": 1},
+		{"subject_id": 1003, "relation_type": 1003, "related_subject_id": 2002, "order": 2},
+		{"subject_id": 1003, "relation_type": 1003, "related_subject_id": 2003, "order": 3},
+		{"subject_id": 1003, "relation_type": 1003, "related_subject_id": 2004, "order": 4},
+	})
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArchiveCompanionFTSColdStartZeroBlockAndConcurrentZeroBusy(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bgm.zip")
+	writeFTSFixtureZip(t, zipPath, 0)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ImportFromZipFileWithDigest(t.Context(), zipPath, "bgm.zip", "2026-01-01T00:00:00Z", "sha256:aaa111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !idx.FTSReady() {
+		t.Fatal("expected companion FTS index ready after import")
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an existing archive DB WITHOUT companion fts.db (cold start upgrade)
+	// AND inject a legacy glued alias directly into bgm_subjects.aliases_json (not in bgm_terms)
+	if err := os.Remove(filepath.Join(dir, ftsCompanionFilename)); err != nil {
+		t.Fatal(err)
+	}
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(filepath.Join(dir, "bangumi-archive.db"), "mode=rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rwDB.Exec(`UPDATE bgm_subjects SET aliases_json=? WHERE id=1002`,
+		`[{"label":"别名","title":"遗留粘连港译甲 / 遗留粘连台译乙、别称丙"}]`)
+	if closeErr := rwDB.Close(); err != nil || closeErr != nil {
+		t.Fatalf("inject legacy glued alias: %v / %v", err, closeErr)
+	}
+
+	start := time.Now()
+	reopened, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("NewArchiveIndex blocked cold start for %v", elapsed)
+	}
+	if !reopened.Ready() {
+		t.Fatal("expected main archive index immediately ready on cold start")
+	}
+
+	// Hammer concurrent reads while companion FTS is building in the background -> 0 SQLITE_BUSY!
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				if _, err := reopened.Search(t.Context(), ParseSeriesName("乱马1/2"), false, 5); err != nil {
+					errCh <- err
+					return
+				}
+				if _, _, err := reopened.SubjectByID(t.Context(), 1001); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent read error during companion FTS build: %v", e)
+	}
+
+	if err := reopened.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.FTSReady() {
+		t.Fatal("expected companion FTS ready after background build")
+	}
+
+	// Verify 1: Legacy glued alias resurrected in Tier 2A exact search!
+	hits, err := reopened.SearchDetailed(t.Context(), ParseSeriesName("遗留粘连台译乙"), false, 5)
+	if err != nil || len(hits) == 0 || hits[0].Candidate.ID != 1002 || hits[0].RecallTier != RecallTierExact {
+		t.Fatalf("Tier 2A resurrected alias failed: hits=%+v err=%v", hits, err)
+	}
+	if hits[0].Candidate.Confidence < AutoMatchMinConfidence {
+		t.Fatalf("resurrected alias confidence = %.3f, want >= %.2f", hits[0].Candidate.Confidence, AutoMatchMinConfidence)
+	}
+
+	// Verify 2: Tier 2C FTS5 character fuzzy recall (1-2 char variant mismatch)
+	ftsHits, err := reopened.SearchDetailed(t.Context(), ParseSeriesName("异界大冒险记"), false, 5)
+	if err != nil || len(ftsHits) == 0 {
+		t.Fatalf("Tier 2C FTS5 recall failed: hits=%+v err=%v", ftsHits, err)
+	}
+	found1002 := false
+	for _, h := range ftsHits {
+		if h.Candidate.ID == 1002 && h.RecallTier == RecallTierFTS {
+			found1002 = true
+			break
+		}
+	}
+	if !found1002 {
+		t.Fatalf("expected subject 1002 via Tier 2C FTS, got %+v", ftsHits)
+	}
+
+	// Verify 3: Tier 2D Author-anchored recall (completely different HK/TW title, same author!)
+	authHits, err := reopened.SearchDetailed(t.Context(), ParseSeriesName("[铃木花子] 银河游记"), false, 10)
+	if err != nil || len(authHits) == 0 {
+		t.Fatalf("Tier 2D author recall failed: hits=%+v err=%v", authHits, err)
+	}
+	found1003 := false
+	for _, h := range authHits {
+		if h.Candidate.ID == 1003 && h.RecallTier == RecallTierAuthor {
+			found1003 = true
+			if h.Candidate.Confidence >= AutoMatchMinConfidence {
+				t.Fatalf("Tier 2D fallback should stay < %.2f for legacy callers, got %.3f", AutoMatchMinConfidence, h.Candidate.Confidence)
+			}
+			break
+		}
+	}
+	if !found1003 {
+		t.Fatalf("expected subject 1003 via Tier 2D author fallback, got %+v", authHits)
+	}
+
+	// Verify 4: CountLinkedTankobonsBatch excludes extra/guidebook (3 normal out of 4 linked)
+	counts, err := reopened.CountLinkedTankobonsBatch(t.Context(), []int64{1001, 1003})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts[1003] != 3 {
+		t.Fatalf("CountLinkedTankobonsBatch[1003] = %d, want 3 (excluding 公式书)", counts[1003])
+	}
+
+	// Verify 5: Reopen reuses existing companion FTS immediately without rebuilding
+	reopened2, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened2.Close()
+	if !reopened2.FTSReady() {
+		t.Fatal("expected immediate FTS mount on second open when dump_digest matches")
+	}
+
+	// Verify 6: Re-importing with new digest triggers companion refresh with new subject
+	zipPath2 := filepath.Join(dir, "bgm2.zip")
+	writeFTSFixtureZip(t, zipPath2, 1099)
+	if err := reopened2.ImportFromZipFileWithDigest(t.Context(), zipPath2, "bgm2.zip", "2026-01-08T00:00:00Z", "sha256:bbb222"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened2.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	newAuthHits, err := reopened2.SearchDetailed(t.Context(), ParseSeriesName("[测试作者] 完全不同标题"), false, 5)
+	if err != nil || len(newAuthHits) == 0 || newAuthHits[0].Candidate.ID != 1099 {
+		t.Fatalf("companion FTS did not refresh after new dump digest: hits=%+v err=%v", newAuthHits, err)
+	}
+}
+
+func TestArchiveCompanionFTSCloseDuringBuildClean(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bgm.zip")
+	writeFTSFixtureZip(t, zipPath, 0)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ImportFromZipFile(t.Context(), zipPath, "bgm.zip", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Remove companion FTS so reopening triggers an async background build,
+	// then close immediately to verify clean cancellation with zero goroutine leak.
+	_ = os.Remove(filepath.Join(dir, ftsCompanionFilename))
+	idx2, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- idx2.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Close deadlocked waiting for background FTS build")
+	}
+}

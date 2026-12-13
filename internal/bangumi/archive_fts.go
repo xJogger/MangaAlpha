@@ -1,0 +1,927 @@
+package bangumi
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/cjk"
+	"github.com/xJogger/fake-komga-115/internal/database"
+)
+
+const (
+	ftsCompanionFilename = "bangumi-archive.fts.db"
+	ftsSchemaVersion     = "1"
+
+	RecallTierExact  = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
+	RecallTierPrefix = 2 // Tier 2B: B-Tree prefix
+	RecallTierFTS    = 3 // Tier 2C: bgm_fts FTS5 character BM25
+	RecallTierAuthor = 4 // Tier 2D: bgm_author_works author-anchored fallback
+)
+
+// SearchHit pairs a retrieved SubjectCandidate with the best (lowest) recall tier
+// that surfaced it.
+type SearchHit struct {
+	Candidate  SubjectCandidate
+	RecallTier int
+}
+
+func archiveFTSSignature(st ArchiveStatus) string {
+	if d := strings.ToLower(strings.TrimSpace(st.DumpDigest)); d != "" {
+		return d
+	}
+	return strings.TrimSpace(st.DumpName) + "|" + strings.TrimSpace(st.ImportedAt) + "|" + strconv.FormatInt(st.SubjectCount, 10)
+}
+
+func tryOpenCompanionFTS(ftsPath, expectedSig string) (*sql.DB, bool) {
+	if _, err := os.Stat(ftsPath); err != nil {
+		return nil, false
+	}
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(ftsPath, "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		return nil, false
+	}
+	db.SetMaxOpenConns(4)
+	meta := map[string]string{}
+	rows, err := db.Query(`SELECT key, value FROM fts_meta`)
+	if err != nil {
+		_ = db.Close()
+		return nil, false
+	}
+	for rows.Next() {
+		var k, v string
+		if rows.Scan(&k, &v) == nil {
+			meta[k] = v
+		}
+	}
+	_ = rows.Close()
+	if meta["fts_schema_version"] != ftsSchemaVersion || meta["source_sig"] != expectedSig {
+		_ = db.Close()
+		return nil, false
+	}
+	return db, true
+}
+
+// FTSReady reports whether the read-only companion FTS/alias/author index is mounted.
+func (a *ArchiveIndex) FTSReady() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ftsDB != nil
+}
+
+// WaitFTSReady waits until any active background companion FTS build completes
+// (or ctx is canceled). Returns nil immediately if no build is running.
+func (a *ArchiveIndex) WaitFTSReady(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	doneCh := a.ftsDoneCh
+	a.mu.RUnlock()
+	if doneCh == nil {
+		return nil
+	}
+	select {
+	case <-doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// BuildFTSCompanionSync synchronously builds and mounts the companion FTS DB
+// into the archive index's directory (intended for offline tools and tests).
+func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	ready := a.status.Ready
+	sig := archiveFTSSignature(a.status)
+	digest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+	srcPath := a.dbPath
+	ftsPath := a.ftsPath
+	a.mu.RUnlock()
+	if !ready || srcPath == "" || ftsPath == "" {
+		return nil
+	}
+	if err := buildFTSCompanionFile(ctx, srcPath, ftsPath, sig, digest); err != nil {
+		return err
+	}
+	db, ok := tryOpenCompanionFTS(ftsPath, sig)
+	if !ok {
+		return fmt.Errorf("reopen built companion FTS index %s", ftsPath)
+	}
+	a.mu.Lock()
+	if a.closed || archiveFTSSignature(a.status) != sig {
+		a.mu.Unlock()
+		_ = db.Close()
+		return nil
+	}
+	old := a.ftsDB
+	a.ftsDB = db
+	a.ftsSig = sig
+	a.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
+func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
+	a.mu.Lock()
+	if a.closed || !a.status.Ready {
+		a.mu.Unlock()
+		return
+	}
+	if a.ftsDB != nil && a.ftsSig == sig {
+		a.mu.Unlock()
+		return
+	}
+	ftsPath := a.ftsPath
+	srcPath := a.dbPath
+	a.mu.Unlock()
+
+	if db, ok := tryOpenCompanionFTS(ftsPath, sig); ok {
+		a.mu.Lock()
+		if a.closed || archiveFTSSignature(a.status) != sig {
+			a.mu.Unlock()
+			_ = db.Close()
+			return
+		}
+		old := a.ftsDB
+		a.ftsDB = db
+		a.ftsSig = sig
+		a.mu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		return
+	}
+
+	// Companion DB is missing or stale: immediately detach stale DB and schedule
+	// a single low-priority background build without blocking cold startup!
+	a.mu.Lock()
+	if a.closed || archiveFTSSignature(a.status) != sig {
+		a.mu.Unlock()
+		return
+	}
+	oldFTS := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.ftsCancel = cancel
+	a.ftsBuildGen++
+	gen := a.ftsBuildGen
+	doneCh := make(chan struct{})
+	a.ftsDoneCh = doneCh
+	a.ftsWg.Add(1)
+	a.mu.Unlock()
+
+	if oldFTS != nil {
+		_ = oldFTS.Close()
+	}
+
+	go func() {
+		defer a.ftsWg.Done()
+		defer close(doneCh)
+		defer cancel()
+
+		started := time.Now()
+		err := buildFTSCompanionFile(ctx, srcPath, ftsPath, sig, dumpDigest)
+		if err != nil {
+			if ctx.Err() == nil && a.logger != nil {
+				a.logger.Warn("build Bangumi companion FTS index failed", "error", err)
+			}
+			return
+		}
+		db, ok := tryOpenCompanionFTS(ftsPath, sig)
+		if !ok {
+			return
+		}
+		a.mu.Lock()
+		if a.closed || a.ftsBuildGen != gen || archiveFTSSignature(a.status) != sig {
+			a.mu.Unlock()
+			_ = db.Close()
+			return
+		}
+		prev := a.ftsDB
+		a.ftsDB = db
+		a.ftsSig = sig
+		a.mu.Unlock()
+		if prev != nil {
+			_ = prev.Close()
+		}
+		if a.logger != nil {
+			a.logger.Info("Bangumi companion FTS index mounted", "duration_ms", time.Since(started).Milliseconds())
+		}
+	}()
+}
+
+// BuildFTSCompanionStandalone builds a companion FTS DB at dstFTSPath by reading
+// srcArchivePath strictly read-only (useful for dry-run tooling targeting /tmp).
+func BuildFTSCompanionStandalone(ctx context.Context, srcArchivePath, dstFTSPath string) error {
+	srcDB, err := sql.Open("sqlite", database.SQLiteFileURI(srcArchivePath, "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		return err
+	}
+	meta := map[string]string{}
+	if rows, qErr := srcDB.QueryContext(ctx, `SELECT key, value FROM meta`); qErr == nil {
+		for rows.Next() {
+			var k, v string
+			if rows.Scan(&k, &v) == nil {
+				meta[k] = v
+			}
+		}
+		_ = rows.Close()
+	}
+	var cnt int64
+	_ = srcDB.QueryRowContext(ctx, `SELECT count(*) FROM bgm_subjects`).Scan(&cnt)
+	_ = srcDB.Close()
+
+	st := ArchiveStatus{
+		DumpName:     meta["dump_name"],
+		DumpDigest:   meta["dump_digest"],
+		ImportedAt:   meta["imported_at"],
+		SubjectCount: cnt,
+	}
+	return buildFTSCompanionFile(ctx, srcArchivePath, dstFTSPath, archiveFTSSignature(st), strings.ToLower(strings.TrimSpace(meta["dump_digest"])))
+}
+
+func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig, dumpDigest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	srcDB, err := sql.Open("sqlite", database.SQLiteFileURI(srcDBPath, "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		return fmt.Errorf("open readonly bangumi archive: %w", err)
+	}
+	defer srcDB.Close()
+	srcDB.SetMaxOpenConns(1)
+
+	var relExists int
+	chunkQuery := `SELECT id, name, name_cn, authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
+	if srcDB.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists) == nil && relExists == 1 {
+		chunkQuery = `
+SELECT s.id, s.name, s.name_cn, s.authors_json, s.aliases_json
+FROM bgm_subjects s
+WHERE s.id > ? AND NOT (
+  coalesce(s.is_series, 0) = 0 AND EXISTS (
+    SELECT 1 FROM bgm_subject_relations r
+    JOIN bgm_subjects p ON p.id = r.subject_id
+    WHERE r.relation_type = 1003 AND r.related_subject_id = s.id AND coalesce(p.is_series, 0) = 1
+  )
+)
+ORDER BY s.id ASC LIMIT 4000`
+	}
+
+	var randBuf [6]byte
+	_, _ = rand.Read(randBuf[:])
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%s", dstFTSPath, os.Getpid(), hex.EncodeToString(randBuf[:]))
+	_ = os.Remove(tmpPath)
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	buildDB, err := sql.Open("sqlite", database.SQLiteFileURI(tmpPath, ""))
+	if err != nil {
+		return fmt.Errorf("create companion fts tmp db: %w", err)
+	}
+	buildDB.SetMaxOpenConns(1)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = buildDB.Close()
+		}
+	}()
+
+	if _, err := buildDB.ExecContext(ctx, `
+PRAGMA journal_mode = MEMORY;
+PRAGMA synchronous = OFF;
+PRAGMA temp_store = MEMORY;
+CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE bgm_extra_terms (
+  term_key TEXT NOT NULL,
+  subject_id INTEGER NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(term_key, subject_id)
+);
+CREATE TABLE bgm_author_works (
+  author_key TEXT NOT NULL,
+  subject_id INTEGER NOT NULL,
+  PRIMARY KEY(author_key, subject_id)
+);
+CREATE VIRTUAL TABLE bgm_fts USING fts5(
+  subject_id UNINDEXED,
+  titles,
+  authors,
+  tokenize='unicode61'
+);
+`); err != nil {
+		return fmt.Errorf("init companion fts schema: %w", err)
+	}
+
+	tx, err := buildDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	extraStmt, err := tx.PrepareContext(ctx, `
+INSERT OR IGNORE INTO bgm_extra_terms(term_key, subject_id, is_primary) VALUES(?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	authorStmt, err := tx.PrepareContext(ctx, `
+INSERT OR IGNORE INTO bgm_author_works(author_key, subject_id) VALUES(?, ?)`)
+	if err != nil {
+		_ = extraStmt.Close()
+		_ = tx.Rollback()
+		return err
+	}
+	ftsStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
+	if err != nil {
+		_ = authorStmt.Close()
+		_ = extraStmt.Close()
+		_ = tx.Rollback()
+		return err
+	}
+
+	type rawSubj struct {
+		id          int64
+		name        string
+		nameCN      string
+		authorsJSON string
+		aliasStr    string
+	}
+	var (
+		subjectCount int64
+		lastID       int64
+		batch        = make([]rawSubj, 0, 4000)
+		authorsList  []database.Author
+		aliasesList  []database.AlternateTitle
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = ftsStmt.Close()
+			_ = authorStmt.Close()
+			_ = extraStmt.Close()
+			_ = tx.Rollback()
+			return err
+		}
+		batch = batch[:0]
+		rows, err := srcDB.QueryContext(ctx, chunkQuery, lastID)
+		if err != nil {
+			_ = ftsStmt.Close()
+			_ = authorStmt.Close()
+			_ = extraStmt.Close()
+			_ = tx.Rollback()
+			return fmt.Errorf("scan bangumi archive for companion fts: %w", err)
+		}
+		for rows.Next() {
+			var item rawSubj
+			if scanErr := rows.Scan(&item.id, &item.name, &item.nameCN, &item.authorsJSON, &item.aliasStr); scanErr != nil {
+				_ = rows.Close()
+				_ = ftsStmt.Close()
+				_ = authorStmt.Close()
+				_ = extraStmt.Close()
+				_ = tx.Rollback()
+				return scanErr
+			}
+			batch = append(batch, item)
+			lastID = item.id
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			_ = ftsStmt.Close()
+			_ = authorStmt.Close()
+			_ = extraStmt.Close()
+			_ = tx.Rollback()
+			return rErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, item := range batch {
+			id := item.id
+			name, nameCN, authorsJSON, aliasStr := item.name, item.nameCN, item.authorsJSON, item.aliasStr
+
+			authorsList = authorsList[:0]
+			aliasesList = aliasesList[:0]
+			_ = json.Unmarshal([]byte(authorsJSON), &authorsList)
+			_ = json.Unmarshal([]byte(aliasStr), &aliasesList)
+
+			titleTexts := make([]string, 0, 2+len(aliasesList))
+			if s := strings.TrimSpace(nameCN); s != "" {
+				titleTexts = append(titleTexts, s)
+			}
+			if s := strings.TrimSpace(name); s != "" && s != strings.TrimSpace(nameCN) {
+				titleTexts = append(titleTexts, s)
+			}
+
+			for _, alt := range aliasesList {
+				rawAlias := strings.TrimSpace(alt.Title)
+				if rawAlias == "" {
+					continue
+				}
+				parts := SplitSafeAliases(rawAlias)
+				if len(parts) == 0 {
+					parts = []string{rawAlias}
+				}
+				for _, part := range parts {
+					titleTexts = appendUniqueText(titleTexts, part)
+					// Resurrect glued multi-aliases (len(parts) > 1) and also derived keys
+					if len(parts) > 1 {
+						if err := insertExtraTermKeys(ctx, extraStmt, id, part); err != nil {
+							_ = ftsStmt.Close()
+							_ = authorStmt.Close()
+							_ = extraStmt.Close()
+							_ = tx.Rollback()
+							return err
+						}
+					}
+				}
+			}
+
+			authorTexts := make([]string, 0, len(authorsList))
+			seenAuthorKey := make(map[string]struct{}, len(authorsList)*2)
+			addAuthorKey := func(raw string) error {
+				raw = strings.TrimSpace(raw)
+				if raw == "" {
+					return nil
+				}
+				ak := NormalizeMatchKey(raw)
+				if len([]rune(ak)) < 2 {
+					return nil
+				}
+				if _, ok := seenAuthorKey[ak]; ok {
+					return nil
+				}
+				seenAuthorKey[ak] = struct{}{}
+				_, err := authorStmt.ExecContext(ctx, ak, id)
+				return err
+			}
+			for _, a := range authorsList {
+				an := strings.TrimSpace(a.Name)
+				if an == "" {
+					continue
+				}
+				authorTexts = appendUniqueText(authorTexts, an)
+				if err := addAuthorKey(an); err != nil {
+					_ = ftsStmt.Close()
+					_ = authorStmt.Close()
+					_ = extraStmt.Close()
+					_ = tx.Rollback()
+					return err
+				}
+				for _, part := range splitAuthorsToken(an) {
+					if err := addAuthorKey(part); err != nil {
+						_ = ftsStmt.Close()
+						_ = authorStmt.Close()
+						_ = extraStmt.Close()
+						_ = tx.Rollback()
+						return err
+					}
+				}
+			}
+
+			ftsTitles := cjk.FTSJoinValues(titleTexts)
+			ftsAuthors := cjk.FTSJoinValues(authorTexts)
+			if ftsTitles != "" || ftsAuthors != "" {
+				if _, err := ftsStmt.ExecContext(ctx, id, ftsTitles, ftsAuthors); err != nil {
+					_ = ftsStmt.Close()
+					_ = authorStmt.Close()
+					_ = extraStmt.Close()
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			subjectCount++
+		}
+	}
+	_ = ftsStmt.Close()
+	_ = authorStmt.Close()
+	_ = extraStmt.Close()
+
+	builtAt := time.Now().UTC().Format(time.RFC3339)
+	for k, v := range map[string]string{
+		"fts_schema_version": ftsSchemaVersion,
+		"source_sig":         sourceSig,
+		"dump_digest":        dumpDigest,
+		"built_at":           builtAt,
+		"subject_count":      strconv.FormatInt(subjectCount, 10),
+	} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fts_meta(key, value) VALUES(?, ?)`, k, v); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := buildDB.ExecContext(ctx, `
+CREATE INDEX idx_bgm_extra_terms_key ON bgm_extra_terms(term_key);
+INSERT INTO bgm_fts(bgm_fts) VALUES('optimize');
+PRAGMA journal_mode = DELETE;
+`); err != nil {
+		return fmt.Errorf("finalize companion fts db: %w", err)
+	}
+	if err := buildDB.Close(); err != nil {
+		return err
+	}
+	closed = true
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstFTSPath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func insertExtraTermKeys(ctx context.Context, stmt *sql.Stmt, subjectID int64, raw string) error {
+	k := NormalizeMatchKey(raw)
+	if k == "" {
+		return nil
+	}
+	if _, err := stmt.ExecContext(ctx, k, subjectID, 0); err != nil {
+		return err
+	}
+	simp := ToSimplified(raw)
+	for _, derived := range []string{
+		editionRe.ReplaceAllString(simp, " "),
+		stripTrailingParens(simp),
+		editionRe.ReplaceAllString(stripTrailingParens(simp), " "),
+	} {
+		dk := NormalizeMatchKey(derived)
+		if dk != "" && dk != k && len([]rune(dk)) >= 2 {
+			if _, err := stmt.ExecContext(ctx, dk, subjectID, 0); err != nil {
+				return err
+			}
+		}
+	}
+	if ck := crossTitleKey(simp); ck != "" && ck != k {
+		if _, err := stmt.ExecContext(ctx, ck, subjectID, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// queryCompanionFTS performs Tier 2C character-level FTS5 BM25 recall on bgm_fts.
+func queryCompanionFTS(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, limit int) []int64 {
+	if ftsDB == nil || limit <= 0 {
+		return nil
+	}
+	titles := parsed.lookupTitles()
+	if len(titles) == 0 {
+		return nil
+	}
+	maxTitles := min(2, len(titles))
+	seen := make(map[int64]bool, limit*2)
+	var out []int64
+
+	runMatch := func(matchExpr string, rowLimit int) int {
+		if matchExpr == "" {
+			return 0
+		}
+		rows, err := ftsDB.QueryContext(ctx,
+			`SELECT subject_id FROM bgm_fts WHERE bgm_fts MATCH ? ORDER BY bm25(bgm_fts) LIMIT ?`,
+			matchExpr, rowLimit)
+		if err != nil {
+			return 0
+		}
+		defer rows.Close()
+		added := 0
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil && id > 0 && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+				added++
+			}
+		}
+		return added
+	}
+
+	for i := 0; i < maxTitles && len(out) < limit; i++ {
+		toks := extractFTSTokens(titles[i])
+		if len(toks) < 2 {
+			continue
+		}
+		// 1. Strict AND query across distinct tokens (capped at 12 tokens)
+		uniq := dedupeStringsPreserveOrder(toks)
+		andToks := uniq
+		if len(andToks) > 12 {
+			andToks = andToks[:12]
+		}
+		andExpr := buildFTSColumnExpr("titles", andToks, " AND ")
+		hits := runMatch(andExpr, limit)
+
+		// 2. If AND returned < 3 hits and query has >= 4 distinct tokens, try relaxed
+		// coverage query (sliding 75% subsets or OR filtered by >=75% token coverage)
+		if hits < 3 && len(uniq) >= 4 {
+			probeToks := uniq
+			if len(probeToks) > 8 {
+				probeToks = probeToks[:8]
+			}
+			orExpr := buildFTSColumnExpr("titles", probeToks, " OR ")
+			rows, err := ftsDB.QueryContext(ctx,
+				`SELECT subject_id, titles FROM bgm_fts WHERE bgm_fts MATCH ? ORDER BY bm25(bgm_fts) LIMIT 60`,
+				orExpr)
+			if err == nil {
+				need := (len(uniq)*3 + 3) / 4 // ceil(0.75 * len(uniq))
+				for rows.Next() {
+					var id int64
+					var indexedTitles string
+					if rows.Scan(&id, &indexedTitles) != nil || id <= 0 || seen[id] {
+						continue
+					}
+					if countFTSTokenHits(indexedTitles, uniq) >= need {
+						seen[id] = true
+						out = append(out, id)
+						if len(out) >= limit {
+							break
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+	}
+
+	// 3. Optional title + author constrained FTS recall when author hints exist
+	if len(out) < 5 && len(parsed.Authors) > 0 && len(titles) > 0 {
+		tToks := dedupeStringsPreserveOrder(extractFTSTokens(titles[0]))
+		aToks := dedupeStringsPreserveOrder(extractFTSTokens(parsed.Authors[0]))
+		if len(tToks) >= 2 && len(aToks) >= 2 {
+			if len(tToks) > 6 {
+				tToks = tToks[:6]
+			}
+			if len(aToks) > 4 {
+				aToks = aToks[:4]
+			}
+			expr := "(" + buildFTSColumnExpr("titles", tToks, " OR ") + ") AND (" + buildFTSColumnExpr("authors", aToks, " AND ") + ")"
+			runMatch(expr, min(12, limit))
+		}
+	}
+	return out
+}
+
+// queryCompanionAuthors performs Tier 2D author-anchored lookup on bgm_author_works.
+func queryCompanionAuthors(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, primaryTitleKey string, limit int) []int64 {
+	if ftsDB == nil || len(parsed.Authors) == 0 || limit <= 0 {
+		return nil
+	}
+	var authorKeys []string
+	for _, raw := range parsed.Authors {
+		if k := NormalizeMatchKey(raw); len([]rune(k)) >= 2 && k != primaryTitleKey {
+			authorKeys = appendUniqueText(authorKeys, k)
+		}
+		for _, part := range splitAuthorsToken(raw) {
+			if k := NormalizeMatchKey(part); len([]rune(k)) >= 2 && k != primaryTitleKey {
+				authorKeys = appendUniqueText(authorKeys, k)
+			}
+		}
+	}
+	if len(authorKeys) == 0 {
+		return nil
+	}
+	if len(authorKeys) > 6 {
+		authorKeys = authorKeys[:6]
+	}
+	args := make([]any, len(authorKeys)+1)
+	for i, k := range authorKeys {
+		args[i] = k
+	}
+	args[len(authorKeys)] = limit
+	rows, err := ftsDB.QueryContext(ctx,
+		`SELECT DISTINCT subject_id FROM bgm_author_works WHERE author_key IN `+database.Placeholders(len(authorKeys))+` LIMIT ?`,
+		args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil && id > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func extractFTSTokens(input string) []string {
+	idx := cjk.FTSIndexText(input)
+	if idx == "" {
+		return nil
+	}
+	fields := strings.Fields(idx)
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f == cjk.FTSSeparator {
+			break // ignore appended camel subparts duplicated after separator
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func dedupeStringsPreserveOrder(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if it != "" && !seen[it] {
+			seen[it] = true
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func buildFTSColumnExpr(col string, toks []string, op string) string {
+	if len(toks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(col)
+	b.WriteString(" : (")
+	for i, tok := range toks {
+		if i > 0 {
+			b.WriteString(op)
+		}
+		b.WriteByte('"')
+		b.WriteString(strings.ReplaceAll(tok, `"`, `""`))
+		b.WriteByte('"')
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func countFTSTokenHits(indexed string, queryToks []string) int {
+	if indexed == "" || len(queryToks) == 0 {
+		return 0
+	}
+	set := make(map[string]struct{}, 64)
+	for _, tok := range strings.Fields(indexed) {
+		set[tok] = struct{}{}
+	}
+	hits := 0
+	for _, qt := range queryToks {
+		if _, ok := set[qt]; ok {
+			hits++
+		}
+	}
+	return hits
+}
+
+func isExtraTankobonTitle(name, nameCN string) bool {
+	combined := strings.ToLower(ToSimplified(strings.TrimSpace(name + " " + nameCN)))
+	if combined == "" {
+		return false
+	}
+	for _, kw := range vmExtraCJKKeywords {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return vmExtraLatinRe.MatchString(combined)
+}
+
+// CountLinkedTankobonsBatch counts non-extra linked single-volume (relation_type=1003)
+// tankobons for a batch of parent subject IDs using a single read-only SQL query.
+// Used as fallback official volume count when bgm_subjects.total_volumes IS NULL.
+func (a *ArchiveIndex) CountLinkedTankobonsBatch(ctx context.Context, subjectIDs []int64) (map[int64]int, error) {
+	out := make(map[int64]int)
+	if a == nil || len(subjectIDs) == 0 {
+		return out, nil
+	}
+	a.mu.RLock()
+	db := a.db
+	hasRel := a.hasRelationsTable
+	a.mu.RUnlock()
+	if db == nil || !hasRel {
+		return out, nil
+	}
+	uniq := make([]int64, 0, len(subjectIDs))
+	seen := make(map[int64]bool, len(subjectIDs))
+	for _, id := range subjectIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := min(len(uniq), start+chunkSize)
+		chunk := uniq[start:end]
+		args := make([]any, len(chunk)+1)
+		args[0] = relationTypeTankobon
+		for i, id := range chunk {
+			args[i+1] = id
+		}
+		rows, err := db.QueryContext(ctx, `
+SELECT r.subject_id, coalesce(c.name,''), coalesce(c.name_cn,'')
+FROM bgm_subject_relations r
+JOIN bgm_subjects c ON c.id = r.related_subject_id
+WHERE r.relation_type = ? AND r.subject_id IN `+database.Placeholders(len(chunk)), args...)
+		if err != nil {
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
+				return out, nil
+			}
+			return out, err
+		}
+		for rows.Next() {
+			var parentID int64
+			var cName, cNameCN string
+			if rows.Scan(&parentID, &cName, &cNameCN) == nil {
+				if !isExtraTankobonTitle(cName, cNameCN) {
+					out[parentID]++
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return out, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// authorFallbackCharF1 computes character-multiset F1 between two normalized keys.
+func charMultisetF1(a, b string) float64 {
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) == 0 || len(rb) == 0 {
+		return 0
+	}
+	if a == b {
+		return 1
+	}
+	ca := make(map[rune]int, len(ra))
+	for _, r := range ra {
+		ca[r]++
+	}
+	cb := make(map[rune]int, len(rb))
+	for _, r := range rb {
+		cb[r]++
+	}
+	inter := 0
+	for r, cntA := range ca {
+		if cntB := cb[r]; cntB > 0 {
+			inter += min(cntA, cntB)
+		}
+	}
+	if inter == 0 {
+		return 0
+	}
+	return float64(2*inter) / float64(len(ra)+len(rb))
+}
+
+func sortSearchHits(hits []SearchHit, exactQuery string, oneShot bool) {
+	if len(hits) <= 1 {
+		return
+	}
+	cands := make([]SubjectCandidate, len(hits))
+	tierByID := make(map[int64]int, len(hits))
+	for i, h := range hits {
+		cands[i] = h.Candidate
+		tierByID[h.Candidate.ID] = h.RecallTier
+	}
+	sortSubjectCandidates(cands, exactQuery, oneShot)
+	for i, c := range cands {
+		hits[i] = SearchHit{Candidate: c, RecallTier: tierByID[c.ID]}
+	}
+	_ = slices.Clip(hits)
+}
