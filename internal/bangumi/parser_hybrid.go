@@ -1,8 +1,11 @@
 package bangumi
 
 import (
+	"regexp"
 	"strings"
 )
+
+var microNumericSymbolTitleRe = regexp.MustCompile(`^\d{1,4}\s*[+/／]\s*\d{1,4}$`)
 
 // ParseSeriesHybrid parses rawName and relativePath using the default embedded
 // ScrapeMicroEngine when available, and behaves identically to
@@ -42,6 +45,7 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	fullIssue, hasFullIssue := ExtractMagazineIssue(cleanRaw)
 
 	micro := engine.ParseFilename(cleanRaw)
+	postPubTokens := collectPostPublisherBracketKeys(cleanRaw)
 
 	// Merge Titles and AltTitles into Candidates without breaking compoundTitles guard.
 	if len(base.compoundTitles) == 0 {
@@ -52,14 +56,27 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if cleaned == "" {
 				continue
 			}
-			if hasFullIssue {
-				if tIssue, ok := ExtractMagazineIssue(cleaned); ok && tIssue == fullIssue {
-					frontTitles = appendUniqueText(frontTitles, cleaned)
+			lowerCleaned := strings.ToLower(cleaned)
+			if postPubTokens[NormalizeMatchKey(cleaned)] && (len(frontTitles) > 0 || len(base.Candidates) > 0) {
+				continue
+			}
+			if ambiguousScanlators[lowerCleaned] && (len(frontTitles) > 0 || len(base.Candidates) > 0) {
+				continue
+			}
+			addVariant := func(v string) {
+				if hasFullIssue {
+					if tIssue, ok := ExtractMagazineIssue(v); ok && tIssue == fullIssue {
+						frontTitles = appendUniqueText(frontTitles, v)
+					} else {
+						deferredTitles = appendUniqueText(deferredTitles, v)
+					}
 				} else {
-					deferredTitles = appendUniqueText(deferredTitles, cleaned)
+					frontTitles = appendUniqueText(frontTitles, v)
 				}
-			} else {
-				frontTitles = appendUniqueText(frontTitles, cleaned)
+			}
+			addVariant(cleaned)
+			if strippedEd := cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")); strippedEd != "" && strippedEd != cleaned && !isNoiseBracket(strippedEd) {
+				addVariant(strippedEd)
 			}
 		}
 
@@ -74,9 +91,17 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			merged = appendUniqueText(merged, t)
 		}
 		for _, rawAlt := range micro.AltTitles {
-			if cleaned := cleanMicroTitleCandidate(rawAlt); cleaned != "" {
-				merged = appendUniqueText(merged, cleaned)
+			cleaned := cleanMicroTitleCandidate(rawAlt)
+			if cleaned == "" {
+				continue
 			}
+			if postPubTokens[NormalizeMatchKey(cleaned)] && len(merged) > 0 {
+				continue
+			}
+			if ambiguousScanlators[strings.ToLower(cleaned)] && len(merged) > 0 {
+				continue
+			}
+			merged = appendUniqueText(merged, cleaned)
 		}
 		if hasFullIssue && len(deferredTitles) > 0 && !anyCandidateHasIssue(merged, fullIssue) {
 			merged = appendUniqueText(merged, deferredTitles[0]+" "+fullIssue.Key())
@@ -108,19 +133,64 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	return base
 }
 
+// collectPostPublisherBracketKeys returns normalized keys of bracket tokens
+// located strictly after a recognized publisher bracket (e.g. [Title][Author][東販][惡之華]
+// -> {"恶之华": true}) so trailing scanlator credits are never promoted into title candidates.
+func collectPostPublisherBracketKeys(raw string) map[string]bool {
+	simp := ToSimplified(strings.TrimSpace(raw))
+	matches := squareBracketRe.FindAllStringSubmatch(simp, -1)
+	if len(matches) < 3 {
+		return nil
+	}
+	var out map[string]bool
+	seenPub := false
+	leadingClean := 0
+	for _, m := range matches {
+		tok := strings.TrimSpace(m[1])
+		if tok == "" {
+			tok = strings.TrimSpace(m[2])
+		}
+		if tok == "" {
+			continue
+		}
+		if seenPub {
+			if k := NormalizeMatchKey(tok); k != "" {
+				if out == nil {
+					out = make(map[string]bool)
+				}
+				out[k] = true
+			}
+			continue
+		}
+		if matchPublisher(tok) != "" {
+			if leadingClean >= 2 {
+				seenPub = true
+			}
+			continue
+		}
+		if !isNoiseBracket(tok) {
+			leadingClean++
+		}
+	}
+	return out
+}
+
 func cleanMicroTitleCandidate(raw string) string {
 	simp := ToSimplified(strings.TrimSpace(raw))
 	if simp == "" {
 		return ""
 	}
+	if microNumericSymbolTitleRe.MatchString(simp) {
+		return simp
+	}
 	cleaned := cleanTitleSurface(simp)
 	if cleaned == "" {
 		return ""
 	}
-	if isNoiseBracket(cleaned) && !bareNumericTitleRe.MatchString(cleaned) {
+	if isNoiseBracket(cleaned) && !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) {
 		return ""
 	}
-	if !bareNumericTitleRe.MatchString(cleaned) && cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")) == "" {
+	if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) && cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")) == "" {
 		return ""
 	}
 	return cleaned

@@ -31,7 +31,7 @@ type OfflineMatchOutcome struct {
 	AmbiguousList  []database.ScrapeCandidateSummary // Decision == ambiguous 时保存的 Top-3 摘要
 }
 
-var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|全彩版?|特装版|限定版|复刻版|画集|公式书|公式ガイド|外传|选集)`)
+var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|全彩版?|特装版|限定版|复刻版|画集|公式书|公式ガイド|导读|手册|设定集|攻略本?|外传|选集)`)
 
 type headBCandidateMetrics struct {
 	hit              SearchHit
@@ -42,6 +42,7 @@ type headBCandidateMetrics struct {
 	probB            float64
 	finalConf        float64
 	sortKey          float64
+	matchedIdx       int
 	isExact          bool
 	isExactPrimary   bool
 	effTotalVols     int
@@ -588,6 +589,7 @@ func computeHeadBCandidateMetrics(
 		m.ruleScore = ruleScore
 		m.breakdown = breakdown
 		m.unclampedRule = unclampedRule
+		m.matchedIdx = matchedIdx
 		m.isExact = isExact
 		m.isExactPrimary = isExactPrimary
 		m.effTotalVols = effVols
@@ -676,12 +678,17 @@ func computeHeadBCandidateMetrics(
 				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && m.platCompat >= 0 {
 					fused = max(fused, probB)
 				}
-				// Guard against blind pure-author binding (zero title/volume support) and non-exact OOD wrong author.
+				// Protect unique non-homonym exact primary matches against cross-script author spelling
+				// variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule evidence is strong.
+				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 && (m.matchedIdx == 0 || !m.authorMismatch) {
+					fused = max(fused, 0.85*adjustedRule+0.15*probB)
+				}
+				// Guard against blind pure-author binding (zero title/volume support) and scanlator/wrong-author hijacks.
 				if !hasTitleOrAuthorVolSupport && !m.isExact {
 					fused = min(fused, 0.65)
 				}
-				if m.authorMismatch && !m.isExact {
-					fused = min(fused, 0.62)
+				if m.authorMismatch && (!m.isExact || m.matchedIdx > 0 || m.ruleScore < AutoMatchMinConfidence) {
+					fused = min(fused, 0.65)
 				}
 				m.finalConf = round3(min(0.99, max(0.0, fused)))
 				m.sortKey = unclampedAdj + 0.45*probB

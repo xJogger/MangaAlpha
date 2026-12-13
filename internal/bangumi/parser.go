@@ -41,6 +41,7 @@ var (
 	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?\s*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
 	scanlatorSuffixRe      = regexp.MustCompile(`(?i)(?:汉化组|汉化社|翻译组|制作组|扫图组|数码组|个人汉化|联合汉化|自扫|自购|手打|出品|压制|收集|整理|补档)$`)
 	releaseTagRe           = regexp.MustCompile(`(?i)(?:^(?:jpe?g|png|webp|avif|\d{3,5}\s*px)$|(?:汉化|翻译|扫图|压制|上传|发布)(?:组|版)?$|^(?:扫图|压制|上传|发布)[:：])`)
+	releaseCreditNoiseRe   = regexp.MustCompile(`(?i)(?:(?:双页|单页|重排|汉化|自购|自扫|扫图|精校|修图|嵌字|去码|去马|无修|修正|符号居中).*(?:[&+]|\bby\s+|\d+k版?)|(?:双页|单页)\d*k版?|\d+k重排版|其它扫者|其他扫者|扫者)`)
 	twoDigitDateBracketRe  = regexp.MustCompile(`^\d{2}[.\-/](?:0[1-9]|1[0-2])(?:[.\-/](?:0[1-9]|[12]\d|3[01]))?$`)
 	coAuthorSplitRe        = regexp.MustCompile(`\s*[×✕xX]\s*`)
 	coAuthorExplicitRe     = regexp.MustCompile(`\s*[×✕]\s*|\s+[xX]\s+`)
@@ -232,15 +233,25 @@ func parseCoreName(rawName string) ParsedQuery {
 			releaseTail = i
 		}
 	}
+	seenPublisherAfterPair := false
 	for idx, token := range brackets {
 		if pub := matchPublisher(token); pub != "" {
 			if publisher == "" {
 				publisher = pub
 			}
+			for _, ed := range editionRe.FindAllString(token, -1) {
+				editionHints = appendUniqueText(editionHints, ed)
+			}
+			if outside == "" && len(cleanBrackets) >= 2 {
+				seenPublisherAfterPair = true
+			}
 			continue
 		}
 		for _, ed := range editionRe.FindAllString(token, -1) {
 			editionHints = appendUniqueText(editionHints, ed)
+		}
+		if seenPublisherAfterPair {
+			continue
 		}
 		numericTitle := outside == "" && idx == 0 && bareNumericTitleRe.MatchString(token)
 		if !numericTitle && isNoiseBracket(token) {
@@ -308,8 +319,8 @@ func parseCoreName(rawName string) ParsedQuery {
 
 	var candidates []string
 	var compoundTitles []compoundTitle
-	var addCandidate func(val string, depth int)
-	addCandidate = func(val string, depth int) {
+	var addCandidate func(val string, depth int, allowCompound bool)
+	addCandidate = func(val string, depth int, allowCompound bool) {
 		if depth > 2 {
 			return
 		}
@@ -326,11 +337,13 @@ func parseCoreName(rawName string) ParsedQuery {
 		}
 		if cleaned != "" && (!isNoiseBracket(cleaned) || bareNumericTitleRe.MatchString(cleaned)) {
 			candidates = appendUniqueText(candidates, cleaned)
-			if parts := splitCompoundTitle(cleaned); len(parts) > 1 {
-				// A component can help retrieve a candidate, but is not a title
-				// candidate by itself. One Bangumi subject must cover the whole name.
-				compoundTitles = append(compoundTitles, compoundTitle{whole: cleaned, parts: parts})
-				return
+			if allowCompound {
+				if parts := splitCompoundTitle(cleaned); len(parts) > 1 {
+					// A component can help retrieve a candidate, but is not a title
+					// candidate by itself. One Bangumi subject must cover the whole name.
+					compoundTitles = append(compoundTitles, compoundTitle{whole: cleaned, parts: parts})
+					return
+				}
 			}
 
 			strippedEd := cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " "))
@@ -378,7 +391,7 @@ func parseCoreName(rawName string) ParsedQuery {
 		for _, inner := range innerParts {
 			innerClean := cleanTitleSurface(inner)
 			if len([]rune(innerClean)) >= 2 && matchPublisher(innerClean) == "" && !isNoiseBracket(innerClean) && !editionRe.MatchString(innerClean) {
-				addCandidate(innerClean, depth+1)
+				addCandidate(innerClean, depth+1, false)
 			}
 		}
 	}
@@ -392,18 +405,18 @@ func parseCoreName(rawName string) ParsedQuery {
 			left := cleanTitleSurface(parts[0])
 			right := cleanTitleSurface(parts[1])
 			if left != "" && right != "" {
-				addCandidate(outsideWithParens, 0)
-				addCandidate(right, 0)
-				addCandidate(left, 0)
+				addCandidate(outsideWithParens, 0, true)
+				addCandidate(right, 0, false)
+				addCandidate(left, 0, false)
 			} else {
-				addCandidate(outsideWithParens, 0)
+				addCandidate(outsideWithParens, 0, true)
 			}
 		} else {
-			addCandidate(outsideWithParens, 0)
+			addCandidate(outsideWithParens, 0, true)
 		}
 	}
-	for _, tok := range titleTokens {
-		addCandidate(tok, 0)
+	for i, tok := range titleTokens {
+		addCandidate(tok, 0, i == 0 && outside == "")
 	}
 	if len(candidates) == 0 {
 		fallback := cleanTitleSurface(simp)
@@ -773,7 +786,7 @@ func isNoiseBracket(token string) bool {
 	if twoDigitDateBracketRe.MatchString(lower) {
 		return true
 	}
-	if noiseWordRe.MatchString(lower) || releaseTagRe.MatchString(lower) {
+	if noiseWordRe.MatchString(lower) || releaseTagRe.MatchString(lower) || releaseCreditNoiseRe.MatchString(lower) {
 		return true
 	}
 	if len([]rune(lower)) <= 9 && scanlatorSuffixRe.MatchString(lower) {
