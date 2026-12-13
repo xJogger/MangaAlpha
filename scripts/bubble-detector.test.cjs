@@ -4545,6 +4545,188 @@ test('v4.4.2 R1 FastROI 280/720/0.65 & physBt vs innerRoiBt split gating', async
   }
 });
 
+test('v4.4.2 R1 mixed border touch (physBt !== 0 && innerRoiBt !== 0) enforces physBt 5-gate instead of innerRoiBt branch', async () => {
+  const { detectBubbles } = await corePromise;
+  const roiW = 500;
+  const roiH = 500;
+
+  // Helper: bubble touching BOTH left (bit 1) and bottom (bit 8) of a 500x500 ROI.
+  // Under physicalEdgeMask = 0 -> physBt = 0, innerRoiBt = 9 (pure inner ROI cut).
+  // Under physicalEdgeMask = 1 -> physBt = 1, innerRoiBt = 8 (mixed physical + inner ROI cut).
+
+  // 1. Span cap: h = 370 (0.74 * roiH, strictly > 0.62 physBt cap and <= 0.86 innerRoiBt cap).
+  {
+    const rgba = createImage(roiW, roiH, 175);
+    const bw = 180;
+    const bh = 370;
+    const topY = roiH - bh; // 130
+    fillRect(rgba, roiW, roiH, 0, topY, bw, bh, 252);
+    fillRect(rgba, roiW, roiH, 0, topY - 6, bw + 6, 6, 10);
+    fillRect(rgba, roiW, roiH, bw, topY - 6, 6, bh + 6, 10);
+    drawText(rgba, roiW, roiH, Math.round(bw / 2), topY + Math.round(bh / 2), 4, 6, 10);
+
+    const pureInner = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 0 },
+    );
+    assert.equal(
+      pureInner.length,
+      1,
+      `baseline: h=0.74*roiH left+bottom bubble must pass pure innerRoiBt (<= 0.86), got ${JSON.stringify(pureInner)}`,
+    );
+
+    const mixedPhys = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 1 },
+    );
+    assert.deepEqual(
+      mixedPhys,
+      [],
+      'mixed touch (physBt=1, innerRoiBt=8) must enforce physBt 5-gate h <= 0.62*height and reject h=0.74*roiH',
+    );
+  }
+
+  // 2. Area fraction cap: 200x215 = 43000 / 250000 = 0.172 (strictly > 0.16 physBt cap, <= 0.18 nearEdge, <= 0.26 innerRoiBt).
+  {
+    const rgba = createImage(roiW, roiH, 175);
+    const bw = 200;
+    const bh = 215;
+    const topY = roiH - bh; // 285
+    fillRect(rgba, roiW, roiH, 0, topY, bw, bh, 252);
+    fillRect(rgba, roiW, roiH, 0, topY - 6, bw + 6, 6, 10);
+    fillRect(rgba, roiW, roiH, bw, topY - 6, 6, bh + 6, 10);
+    drawText(rgba, roiW, roiH, Math.round(bw / 2), topY + Math.round(bh / 2), 4, 4, 10);
+
+    const pureInner = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: roiW * roiH, physicalEdgeMask: 0 },
+    );
+    assert.equal(
+      pureInner.length,
+      1,
+      `baseline: areaFraction=0.172 left+bottom bubble must pass pure innerRoiBt (<= 0.26), got ${JSON.stringify(pureInner)}`,
+    );
+
+    const mixedPhys = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: roiW * roiH, physicalEdgeMask: 1 },
+    );
+    assert.deepEqual(
+      mixedPhys,
+      [],
+      'mixed touch (physBt=1, innerRoiBt=8) must enforce physBt 5-gate areaFraction <= 0.16 and reject 0.172',
+    );
+  }
+
+  // 3. Solidity cap: L-shaped component touching left+bottom with h=240<=0.62*roiH, w=240, solidity ~= 0.36
+  //    (strictly >= 0.30 innerRoiBt floor and < 0.42 physBt side floor).
+  {
+    const rgba = createImage(roiW, roiH, 175);
+    // Outer L-shell of 6px black outline enclosing white L:
+    // vertical arm [0..56) x [260..500) + bottom arm [0..240) x [444..500) -> area ~= 56*240 + 184*56 = 23744,
+    // bbox 240x240 = 57600 => solidity ~= 0.41... make arms 48px wide:
+    // area = 48*240 + 192*48 = 20736, solidity = 20736 / 57600 = 0.36!
+    const arm = 48;
+    const span = 240;
+    const topY = roiH - span; // 260
+    const botArmTop = roiH - arm; // 452
+    // Black outer shell first, then carve white L interior.
+    fillRect(rgba, roiW, roiH, 0, topY - 6, arm + 6, span + 6, 10);
+    fillRect(rgba, roiW, roiH, 0, botArmTop - 6, span + 6, arm + 6, 10);
+    fillRect(rgba, roiW, roiH, 0, topY, arm, span, 252);
+    fillRect(rgba, roiW, roiH, 0, botArmTop, span, arm, 252);
+    // Detached text strokes along the vertical and horizontal arms.
+    drawText(rgba, roiW, roiH, 24, 340, 1, 4, 10);
+    drawText(rgba, roiW, roiH, 140, 476, 4, 1, 10);
+
+    const pureInner = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 0, scoreThreshold: 0.36 },
+    );
+    assert.equal(
+      pureInner.length,
+      1,
+      `baseline: solidity~=0.36 L-shape touching left+bottom must pass pure innerRoiBt (>= 0.30), got ${JSON.stringify(pureInner)}`,
+    );
+
+    const mixedPhys = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 1, scoreThreshold: 0.36 },
+    );
+    assert.deepEqual(
+      mixedPhys,
+      [],
+      'mixed touch (physBt=1, innerRoiBt=8) must enforce physBt 5-gate solidity >= 0.42 and reject solidity~=0.36',
+    );
+  }
+
+  // 4. Text gate branch parity (Wave 2F C++ & Web alignment):
+  //    Compact bright-white bubble touching left+bottom that satisfies ALL physBt 5-gate geometry/closure rules
+  //    with 1 centered detached symbol (e.g. ♡ / 一):
+  //    - Pure innerRoiBt (physicalEdgeMask=0, physBt=0 && innerRoiBt=9): REJECTED (requires detached >= 2 & score >= 0.18).
+  //    - Mixed touch (physicalEdgeMask=1, physBt=1 && innerRoiBt=8): ADMITTED via physBt 5-gate singleGlyphBrightBubble
+  //      (must NOT fall into the innerRoiBt text branch!).
+  {
+    const rgba = createImage(roiW, roiH, 175);
+    const bw = 180;
+    const bh = 220;
+    const topY = roiH - bh; // 280
+    // Quarter-ellipse / rounded top-right corner so solidity stays in [0.78, 0.90] for clean shapeScore.
+    for (let y = topY - 6; y < roiH; y += 1) {
+      for (let x = 0; x < bw + 6; x += 1) {
+        const nx = x / bw;
+        const ny = (roiH - 1 - y) / bh;
+        const d2 = nx * nx + ny * ny;
+        const p = (y * roiW + x) * 4;
+        if (d2 <= 1.0) {
+          rgba[p] = 252;
+          rgba[p + 1] = 252;
+          rgba[p + 2] = 252;
+        } else if (d2 <= 1.09) {
+          rgba[p] = 10;
+          rgba[p + 1] = 10;
+          rgba[p + 2] = 10;
+        }
+      }
+    }
+    // Single centered detached symbol (12x14) inside the bubble cavity.
+    fillRect(rgba, roiW, roiH, 76, 388, 12, 14, 10);
+
+    const pureInnerSingle = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 0 },
+    );
+    assert.deepEqual(
+      pureInnerSingle,
+      [],
+      'pure innerRoiBt (physBt=0, innerRoiBt=9) must reject single-symbol bubble (requires detached >= 2 & text.score >= 0.18)',
+    );
+
+    const mixedPhysSingle = detectBubbles(
+      { width: roiW, height: roiH, rgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 1 },
+    );
+    assert.equal(
+      mixedPhysSingle.length,
+      1,
+      `mixed touch (physBt=1, innerRoiBt=8) must take physBt 5-gate branch (NOT innerRoiBt text branch) and admit valid bright single-glyph bleed bubble, got ${JSON.stringify(mixedPhysSingle)}`,
+    );
+
+    // Multi-stroke dialogue on the same compact mixed-edge bubble also passes cleanly under physicalEdgeMask=1.
+    const multiRgba = new Uint8ClampedArray(rgba);
+    drawText(multiRgba, roiW, roiH, 76, 405, 3, 3, 10);
+    const mixedPhysMulti = detectBubbles(
+      { width: roiW, height: roiH, rgba: multiRgba },
+      { referencePageArea: 1400 * 2000, physicalEdgeMask: 1 },
+    );
+    assert.equal(
+      mixedPhysMulti.length,
+      1,
+      `valid compact mixed-edge dialogue bubble must pass physBt 5-gate, got ${JSON.stringify(mixedPhysMulti)}`,
+    );
+  }
+});
+
 test('v4.4.2 R2-hardening gentle seed pull (0.70/0.30) & R3 opposite-wall 1.65x expansion with 40% bubbleCenter re-centering', async () => {
   const {
     computeNaturalStickerRoi,
@@ -4569,11 +4751,28 @@ test('v4.4.2 R2-hardening gentle seed pull (0.70/0.30) & R3 opposite-wall 1.65x 
   assert.equal(roiInside.bubbleCenterX, 300);
   assert.equal(roiInside.bubbleCenterY, 380);
 
-  // Tap slightly outside rect within margin tolerance -> keeps raw tapPoint (no pull).
+  // Tap slightly outside rect within margin = max(16, min(w,h)*0.2) = 32 tolerance -> keeps raw tapPoint (no pull).
   const tapMargin = { x: 190, y: 380 };
   const roiMargin = computeNaturalStickerRoi(rect, pageW, pageH, tapMargin);
   const marginSeedX = roiMargin.roiX + (roiMargin.tapModelX / 256) * roiMargin.roiSpan;
   assert.ok(Math.abs(marginSeedX - 190) < 1e-3, `margin tap should stay at 190, got ${marginSeedX}`);
+
+  // Tap farther than margin outside normal rect -> falls back to bubble.center (300, 380).
+  const tapFar = { x: 120, y: 200 };
+  const roiFar = computeNaturalStickerRoi(rect, pageW, pageH, tapFar);
+  const farSeedX = roiFar.roiX + (roiFar.tapModelX / 256) * roiFar.roiSpan;
+  const farSeedY = roiFar.roiY + (roiFar.tapModelY / 256) * roiFar.roiSpan;
+  assert.ok(Math.abs(farSeedX - 300) < 1e-3, `far-outside tap must fall back to bubbleCenterX=300, got ${farSeedX}`);
+  assert.ok(Math.abs(farSeedY - 380) < 1e-3, `far-outside tap must fall back to bubbleCenterY=380, got ${farSeedY}`);
+
+  // Giant candidate (0.72/0.28): tap inside giant box keeps raw tapPoint (no 0.70/0.30 pull).
+  const giantRect = { x: 100, y: 200, w: 760, h: 600 }; // longSide=760 > 0.72*1000=720, area=456000 > 0.28*1400000=392000
+  const giantTap = { x: 240, y: 360 };
+  const roiGiant = computeNaturalStickerRoi(giantRect, pageW, pageH, giantTap);
+  const giantSeedX = roiGiant.roiX + (roiGiant.tapModelX / 256) * roiGiant.roiSpan;
+  const giantSeedY = roiGiant.roiY + (roiGiant.tapModelY / 256) * roiGiant.roiSpan;
+  assert.ok(Math.abs(giantSeedX - giantTap.x) < 1e-3, `giant candidate seedX must keep raw tap ${giantTap.x}, got ${giantSeedX}`);
+  assert.ok(Math.abs(giantSeedY - giantTap.y) < 1e-3, `giant candidate seedY must keep raw tap ${giantTap.y}, got ${giantSeedY}`);
 
   // 2. R3 inner-wall threshold <= 6 / >= 249.
   const baseRoi = {

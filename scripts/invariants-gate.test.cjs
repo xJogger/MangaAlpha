@@ -997,25 +997,92 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   assert.match(invariantsLedger, /\bNaturalBubbleStickerOverlay\b/);
   assert.match(invariantsLedger, /\bAndroidInvariantsGateTest\b/);
   assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
+
+  // P2-3: Slice §6.9 and §6.11 independently (up to the next `\n### ` heading) before matching
+  // so no regex can accidentally bleed across sections to EOF.
+  const section69 = extractMarkdownSection(invariantsLedger, '6.9');
+  const section611 = extractMarkdownSection(invariantsLedger, '6.11');
+  assert.equal(
+    /\n###\s+/.test(section69),
+    false,
+    'extracted §6.9 section must terminate strictly before the next ### heading'
+  );
+  assert.equal(
+    /\n###\s+/.test(section611),
+    false,
+    'extracted §6.11 section must terminate strictly before the next ### heading'
+  );
+  assert.equal(
+    /^###\s+6\.(?:10|11)\b/m.test(section69),
+    false,
+    'extracted §6.9 section must not contain §6.10 or §6.11 headings'
+  );
+  assert.equal(
+    /^###\s+6\.12\b/m.test(section611),
+    false,
+    'extracted §6.11 section must not contain §6.12 heading'
+  );
+
   assert.match(
-    invariantsLedger,
-    /###\s+6\.9[\s\S]*?bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
+    section69,
+    /bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
     'docs/INVARIANTS.md §6.9 must document bubbleSettings.enabled ImageBitmap gating, releaseUnfilteredBitmap (.close()), and MAX_UNFILTERED_DECODE_CACHE = 8 (3B-P2-6)'
   );
   assert.match(
-    invariantsLedger,
-    /###\s+6\.9[\s\S]*?whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?280[\s\S]*?720[\s\S]*?0\.65[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25[\s\S]*?2\.89[\s\S]*?10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
+    section69,
+    /whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?280[\s\S]*?720[\s\S]*?0\.65[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25[\s\S]*?2\.89[\s\S]*?10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
     'docs/INVARIANTS.md §6.9 must document v4.4.2 Ch4 whiteCore, bot d=(2,4), R1/R2/R3/R4/R5 contracts'
   );
   assert.match(
-    invariantsLedger,
-    /###\s+6\.11[\s\S]*?gMicroUNetCancelGen[\s\S]*?onPageChanged[\s\S]*?onDestroy[\s\S]*?onTrimMemory[\s\S]*?tripCircuitBreaker/,
+    section69,
+    /physBt\s*!=\s*0[\s\S]*?physBt\s*==\s*0\s*&&\s*innerRoiBt\s*!=\s*0[\s\S]*?!silent\s*&&\s*detached\.total\s*>=\s*2\s*&&\s*text\.score\s*>=\s*0\.18/,
+    'docs/INVARIANTS.md §6.9 must document R1 mixed-edge precedence (physBt != 0 vs physBt == 0 && innerRoiBt != 0)'
+  );
+  assert.match(
+    section69,
+    /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
+    'docs/INVARIANTS.md §6.9 must document unified R2-hardening computeStickerSeed 4-branch contract'
+  );
+  assert.match(
+    section69,
+    /bubbleLocalConfigDefault[\s\S]*?280\/720\/0\.65f/,
+    'docs/INVARIANTS.md §6.9 must align FastROI expansion with Android bubbleLocalConfigDefault (280/720/0.65f)'
+  );
+  assert.match(
+    section69,
+    /bubble_micro_unet_core\.cpp[\s\S]*?#pragma clang fp contract\(off\)/,
+    'docs/INVARIANTS.md §6.9 must reference Android bubble_micro_unet_core.cpp #pragma clang fp contract(off) parity'
+  );
+
+  assert.match(
+    section611,
+    /gMicroUNetCancelGen[\s\S]*?onPageChanged[\s\S]*?onDestroy[\s\S]*?onTrimMemory[\s\S]*?tripCircuitBreaker/,
     'docs/INVARIANTS.md §6.11 must document gMicroUNetCancelGen lock-before-sampling order and onPageChanged/onDestroy/onTrimMemory/tripCircuitBreaker release points (3B-P2-6)'
   );
   assert.match(
-    invariantsLedger,
-    /###\s+6\.11[\s\S]*?whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25\s*\/\s*2\.89\s*\/\s*10\.24[\s\S]*?0\.24/,
+    section611,
+    /whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25\s*\/\s*2\.89\s*\/\s*10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
     'docs/INVARIANTS.md §6.11 must document v4.4.2 cross-platform parity contracts'
+  );
+  assert.match(
+    section611,
+    /bubble_micro_unet_core\.cpp[\s\S]*?#pragma clang fp contract\(off\)/,
+    'docs/INVARIANTS.md §6.11 must document #pragma clang fp contract(off) in bubble_micro_unet_core.cpp'
+  );
+  assert.match(
+    section611,
+    /bubbleLocalConfigDefault[\s\S]*?280\/720\/0\.65f/,
+    'docs/INVARIANTS.md §6.11 must document Android bubbleLocalConfigDefault expansion to 280/720/0.65f'
+  );
+  assert.match(
+    section611,
+    /physBt\s*!=\s*0[\s\S]*?physBt\s*==\s*0\s*&&\s*innerRoiBt\s*!=\s*0[\s\S]*?!silent\s*&&\s*detached\.total\s*>=\s*2\s*&&\s*text\.score\s*>=\s*0\.18/,
+    'docs/INVARIANTS.md §6.11 must document R1 mixed-edge precedence (physBt != 0 vs physBt == 0 && innerRoiBt != 0)'
+  );
+  assert.match(
+    section611,
+    /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
+    'docs/INVARIANTS.md §6.11 must document unified R2-hardening computeStickerSeed 4-branch contract'
   );
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
@@ -1164,6 +1231,19 @@ function stripCLikeComments(source) {
   return source
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
+}
+
+function extractMarkdownSection(markdown, sectionNum) {
+  const normalized = markdown.replace(/\r\n/g, '\n');
+  const escaped = sectionNum.replace(/\./g, '\\.');
+  const startMatch = new RegExp(`^###\\s+${escaped}(?:\\s|$)`, 'm').exec(normalized);
+  assert.ok(startMatch, `docs/INVARIANTS.md must define ### ${sectionNum} section heading`);
+  const startIdx = startMatch.index;
+  const bodyStart = startIdx + startMatch[0].length;
+  const nextHeadingOffset = normalized.slice(bodyStart).search(/\n###?\s+/);
+  return nextHeadingOffset >= 0
+    ? normalized.slice(startIdx, bodyStart + nextHeadingOffset)
+    : normalized.slice(startIdx);
 }
 
 function extractBalancedBlockFrom(source, openBraceIndex) {
