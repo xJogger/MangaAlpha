@@ -2,8 +2,12 @@ package bangumi
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -391,9 +395,12 @@ func TestFloat16ToFloat32(t *testing.T) {
 }
 
 func TestLoadMicroEngineValidCorruptAndFallback(t *testing.T) {
-	// Default embedded model is an empty 0-byte placeholder -> graceful nil without panic.
-	if got := DefaultMicroEngine(); got != nil {
-		t.Fatalf("DefaultMicroEngine() with empty placeholder = %v, want nil", got)
+	// Default embedded model is the calibrated v4.5.0 C=96 MASM v1 binary.
+	origDefault := DefaultMicroEngine()
+	if origDefault == nil {
+		t.Fatalf("DefaultMicroEngine() = nil, want embedded MASM v1 model")
+	} else if origDefault.Channels() != 96 {
+		t.Fatalf("DefaultMicroEngine().Channels() = %d, want 96", origDefault.Channels())
 	}
 
 	// Both C=64 and C=96 load cleanly.
@@ -494,8 +501,8 @@ func TestLoadMicroEngineValidCorruptAndFallback(t *testing.T) {
 	}
 	wg.Wait()
 	restore()
-	if DefaultMicroEngine() != nil {
-		t.Fatal("restore() did not clear test engine override")
+	if DefaultMicroEngine() != origDefault {
+		t.Fatal("restore() did not restore default embedded micro engine")
 	}
 }
 
@@ -894,5 +901,113 @@ func TestExtractHeadAStructuralFeatures(t *testing.T) {
 	// '汉' at index 9: han=1 (sf[8]=1)
 	if featAt(9, 8) != 1.0 {
 		t.Errorf("pos 9 '汉' han flag = %v, want 1.0", featAt(9, 8))
+	}
+}
+
+func TestMicroEngineEmbeddedGoldenParity(t *testing.T) {
+	eng := DefaultMicroEngine()
+	if eng == nil {
+		t.Fatalf("DefaultMicroEngine() = nil, want embedded MASM v1 model")
+	}
+
+	raw, err := os.ReadFile(filepath.Join("testdata", "micro_golden_v1.json"))
+	if err != nil {
+		t.Fatalf("read testdata/micro_golden_v1.json: %v", err)
+	}
+	var gf struct {
+		MasmVersion int     `json:"masm_version"`
+		Channels    int     `json:"channels"`
+		Temperature float32 `json:"temperature"`
+		FNV1a       []struct {
+			Input   string `json:"input"`
+			FNV1a32 uint32 `json:"fnv1a32"`
+		} `json:"fnv1a_vectors"`
+		HeadACases []struct {
+			Input        string               `json:"input"`
+			WindowLen    int                  `json:"window_len"`
+			ViterbiTags  []int                `json:"viterbi_tags"`
+			SampleLogits map[string][]float64 `json:"sample_logits"`
+		} `json:"head_a_cases"`
+		HeadBCases []struct {
+			Features []float32 `json:"features"`
+			Logit    float64   `json:"logit"`
+			Prob     float64   `json:"prob"`
+		} `json:"head_b_cases"`
+	}
+	if err := json.Unmarshal(raw, &gf); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+	if eng.Channels() != gf.Channels {
+		t.Fatalf("embedded channels=%d != golden channels=%d", eng.Channels(), gf.Channels)
+	}
+	if math.Abs(float64(eng.Temperature()-gf.Temperature)) > 1e-5 {
+		t.Fatalf("embedded temperature=%f != golden=%f", eng.Temperature(), gf.Temperature)
+	}
+	for _, v := range gf.FNV1a {
+		if got := FNV1a32([]byte(v.Input)); got != v.FNV1a32 {
+			t.Fatalf("FNV1a32(%q) = %#x, want %#x", v.Input, got, v.FNV1a32)
+		}
+	}
+	if len(gf.HeadACases) < 20 || len(gf.HeadBCases) < 10 {
+		t.Fatalf("golden fixture too small: headA=%d headB=%d", len(gf.HeadACases), len(gf.HeadBCases))
+	}
+	for i, tc := range gf.HeadACases {
+		emissions, tags := eng.InferHeadARaw(tc.Input)
+		if len(tags) != tc.WindowLen {
+			t.Fatalf("HeadA[%d] len=%d want %d", i, len(tags), tc.WindowLen)
+		}
+		if !slices.Equal(tags, tc.ViterbiTags) {
+			t.Fatalf("HeadA[%d] (%q) viterbi mismatch:\ngot:  %v\nwant: %v", i, tc.Input, tags, tc.ViterbiTags)
+		}
+		for posStr, wantVec := range tc.SampleLogits {
+			var pos int
+			if _, err := fmt.Sscanf(posStr, "%d", &pos); err != nil {
+				t.Fatalf("HeadA[%d] bad pos key %q", i, posStr)
+			}
+			base := pos * MicroNumTags
+			for k := 0; k < MicroNumTags; k++ {
+				if diff := math.Abs(float64(emissions[base+k]) - wantVec[k]); diff > 1e-5 {
+					t.Fatalf("HeadA[%d] pos=%d tag=%d logit diff=%.3e > 1e-5 (got=%f want=%f)",
+						i, pos, k, diff, emissions[base+k], wantVec[k])
+				}
+			}
+		}
+	}
+	for i, tc := range gf.HeadBCases {
+		var fv [32]float32
+		copy(fv[:], tc.Features)
+		logit, prob := eng.ScoreHeadB(fv)
+		if diff := math.Abs(float64(logit) - tc.Logit); diff > 1e-5 {
+			t.Fatalf("HeadB[%d] logit diff=%.3e > 1e-5 (got=%f want=%f)", i, diff, logit, tc.Logit)
+		}
+		if diff := math.Abs(prob - tc.Prob); diff > 1e-5 {
+			t.Fatalf("HeadB[%d] prob diff=%.3e > 1e-5 (got=%f want=%f)", i, diff, prob, tc.Prob)
+		}
+	}
+}
+
+func TestMicroEngineLongTitleHeadTailWindowRetainsTailTags(t *testing.T) {
+	eng := DefaultMicroEngine()
+	if eng == nil {
+		t.Fatalf("DefaultMicroEngine() = nil")
+	}
+	longName := "[作者甲][示例长标题] " + strings.Repeat("超长副标题内容", 40) + " (Original) [中国翻訳][DL版][01-14完]"
+	win, origIdx := ApplyHeadTailWindow(longName)
+	wantLen := masmWindowHead + 1 + masmWindowTail
+	if len(origIdx) != len(win) || len(win) != wantLen {
+		t.Fatalf("window len=%d origIdx=%d want %d", len(win), len(origIdx), wantLen)
+	}
+	if !slices.Contains(win, masmSepRune) {
+		t.Fatalf("expected separator rune U+241E in truncated head+tail window")
+	}
+	winStr := string(win)
+	for _, tailTag := range []string{"[中国翻訳]", "[DL版]", "[01-14完]"} {
+		if !strings.Contains(winStr, tailTag) {
+			t.Fatalf("tail tag %q lost from 192-rune head+tail window: %q", tailTag, winStr)
+		}
+	}
+	parsed := eng.ParseFilename(longName)
+	if len(parsed.Titles) == 0 {
+		t.Fatalf("expected embedded Head A to extract title from long windowed filename, got %+v", parsed)
 	}
 }

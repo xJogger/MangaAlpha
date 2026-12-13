@@ -8,6 +8,9 @@ import (
 )
 
 func TestParseSeriesHybridNilEngineIdenticalToBaseline(t *testing.T) {
+	restore := SetDefaultMicroEngineForTest(nil)
+	defer restore()
+
 	cases := []struct {
 		raw     string
 		relPath string
@@ -221,6 +224,48 @@ func TestParseSeriesHybridMergesMicroSpansWithZeroRegression(t *testing.T) {
 		got := ParseSeriesHybrid("[富坚义博][幽游白书]", "")
 		if len(got.Candidates) == 0 || got.Candidates[0] != "幽游白书" {
 			t.Fatalf("ParseSeriesHybrid did not use default micro engine: %v", got.Candidates)
+		}
+	})
+}
+
+func TestParseSeriesHybridRealWorldBoundaryGuards(t *testing.T) {
+	t.Run("repack credit bracket with ampersand does not poison compoundTitles", func(t *testing.T) {
+		got := ParseSeriesHybrid("[灌篮高手 全彩][井上雄彦][31卷全][东立][自购&汉化&双页8K版 by 示例压制组]", "")
+		if len(got.compoundTitles) != 0 {
+			t.Fatalf("repack credit bracket leaked into compoundTitles: %+v", got.compoundTitles)
+		}
+		if !slices.Contains(got.Candidates, "灌篮高手") {
+			t.Fatalf("expected clean title 灌篮高手 in Candidates, got %v", got.Candidates)
+		}
+	})
+
+	t.Run("post-publisher ambiguous scanlator bracket is never promoted to title candidate", func(t *testing.T) {
+		got := ParseSeriesHybrid("[示例漫画家][示例冒险物语][东贩][恶之华][1-5完]", "")
+		for _, c := range got.Candidates {
+			if NormalizeMatchKey(c) == NormalizeMatchKey("恶之华") {
+				t.Fatalf("post-publisher scanlator 恶之华 leaked into Candidates: %v", got.Candidates)
+			}
+		}
+		if !slices.Contains(got.Candidates, "示例冒险物语") {
+			t.Fatalf("expected 示例冒险物语 in Candidates, got %v", got.Candidates)
+		}
+	})
+
+	t.Run("numeric plus-symbol title is preserved by hybrid parser", func(t *testing.T) {
+		got := ParseSeriesHybrid("[2001+5][星野之宣][长鸿][1完]", "")
+		if !slices.Contains(got.Candidates, "2001+5") {
+			t.Fatalf("expected 2001+5 in Candidates, got %v", got.Candidates)
+		}
+	})
+
+	t.Run("fraction title 乱马1/2 stays intact across hybrid parser and alias split", func(t *testing.T) {
+		got := ParseSeriesHybrid("[乱马1/2][高桥留美子][青文][01-38完]", "")
+		if !slices.Contains(got.Candidates, "乱马1/2") {
+			t.Fatalf("expected 乱马1/2 in Candidates, got %v", got.Candidates)
+		}
+		parts := SplitSafeAliases("乱马1/2 / 乱马二分之一")
+		if !slices.Contains(parts, "乱马1/2") {
+			t.Fatalf("SplitSafeAliases fractured 乱马1/2: %v", parts)
 		}
 	})
 }
