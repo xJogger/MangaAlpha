@@ -48,6 +48,10 @@ var (
 // using the index idx_books_series_number and computes SeriesVolumeProbe
 // with zero archive I/O.
 func probeSeriesVolumes(ctx context.Context, store *database.Store, series database.Series) SeriesVolumeProbe {
+	return probeSeriesVolumesWithParsed(ctx, store, series, ParseSeriesHybrid(series.Name, series.RelativePath))
+}
+
+func probeSeriesVolumesWithParsed(ctx context.Context, store *database.Store, series database.Series, seriesParsed ParsedQuery) SeriesVolumeProbe {
 	var names []string
 	if store != nil && store.DB() != nil && strings.TrimSpace(series.ID) != "" {
 		rows, err := store.DB().QueryContext(ctx, volumeProbeBooksQuery, series.ID)
@@ -61,10 +65,14 @@ func probeSeriesVolumes(ctx context.Context, store *database.Store, series datab
 			_ = rows.Close()
 		}
 	}
-	return analyzeSeriesVolumeProbe(series.Name, series.RelativePath, names)
+	return analyzeSeriesVolumeProbeWithParsed(series.Name, series.RelativePath, seriesParsed, names)
 }
 
 func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []string) SeriesVolumeProbe {
+	return analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath, ParseSeriesHybrid(seriesName, relativePath), bookNames)
+}
+
+func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesParsed ParsedQuery, bookNames []string) SeriesVolumeProbe {
 	probe := SeriesVolumeProbe{
 		TotalFiles: len(bookNames),
 	}
@@ -82,7 +90,6 @@ func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []strin
 	}
 
 	// Build series title keys so child-filename author rescue never copies the series title.
-	seriesParsed := ParseSeriesHybrid(seriesName, relativePath)
 	seriesTitleKeys := make(map[string]bool, len(seriesParsed.Candidates)+2)
 	if k := NormalizeMatchKey(StripArchiveExt(seriesName)); k != "" {
 		seriesTitleKeys[k] = true
@@ -92,6 +99,7 @@ func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []strin
 			seriesTitleKeys[k] = true
 		}
 	}
+	seriesHasAuthor := hasDistinctParsedAuthor(seriesParsed)
 
 	// Detect extra keywords that belong to the title itself (e.g. a series named "XX外传" or "XX短篇集").
 	vmBooks := make([]VolumeMatchBook, len(bookNames))
@@ -113,6 +121,7 @@ func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []strin
 		maxSingleExplicit   int
 	)
 
+	neuralChildProbes := 0
 	for i, rawName := range bookNames {
 		lower := strings.ToLower(strings.TrimSpace(rawName))
 		if strings.HasSuffix(lower, ".epub") {
@@ -128,8 +137,14 @@ func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []strin
 		isExtra := !isChapter && hasVolumeExtraKeyword(stem, ignoredExtras)
 
 		// Rescue missing authors and high-spec edition hints from the first 5 child filenames.
+		// Use fast rule parsing first; only invoke the neural micro-model on at most 2 child
+		// filenames when neither the series nor rule parsing yielded an author yet.
 		if i < 5 {
-			childParsed := ParseSeriesHybrid(rawName, "")
+			childParsed := ParseSeriesName(rawName)
+			if !seriesHasAuthor && len(probe.ExtraAuthors) == 0 && len(childParsed.Authors) == 0 && neuralChildProbes < 2 {
+				childParsed = ParseSeriesHybrid(rawName, "")
+				neuralChildProbes++
+			}
 			for _, a := range childParsed.Authors {
 				ak := NormalizeMatchKey(a)
 				if len([]rune(ak)) < 2 || seriesTitleKeys[ak] {

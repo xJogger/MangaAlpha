@@ -75,10 +75,11 @@ type MicroParseResult struct {
 }
 
 type microTCNBlock struct {
-	dwW []float32 // [channels * kernelSize]
-	dwB []float32 // [channels]
-	pwW []float32 // [channels * channels]
-	pwB []float32 // [channels]
+	dwW  []float32 // [channels * kernelSize]
+	dwWT []float32 // [kernelSize * channels] contiguous transpose for SIMD/cache-friendly depthwise conv
+	dwB  []float32 // [channels]
+	pwW  []float32 // [channels * channels]
+	pwB  []float32 // [channels]
 }
 
 // MicroEngine is the pure-Go, read-only, concurrency-safe inference engine for
@@ -407,11 +408,19 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 	}
 
 	for i := 0; i < nb; i++ {
+		dwW := readF16AsF32(c * ks)
+		dwWT := make([]float32, ks*c)
+		for ch := 0; ch < c; ch++ {
+			for k := 0; k < ks; k++ {
+				dwWT[k*c+ch] = dwW[ch*ks+k]
+			}
+		}
 		eng.blocks[i] = microTCNBlock{
-			dwW: readF16AsF32(c * ks),
-			dwB: readF32Slice(c),
-			pwW: readF16AsF32(c * c),
-			pwB: readF32Slice(c),
+			dwW:  dwW,
+			dwWT: dwWT,
+			dwB:  readF32Slice(c),
+			pwW:  readF16AsF32(c * c),
+			pwB:  readF32Slice(c),
 		}
 	}
 
@@ -847,11 +856,7 @@ func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
 		outRow := xCur[t*c : (t+1)*c]
 		for ch := 0; ch < c; ch++ {
 			wRow := e.stemW[ch*dIn : (ch+1)*dIn]
-			sum := e.stemB[ch]
-			for i := 0; i < dIn; i++ {
-				sum += inRow[i] * wRow[i]
-			}
-			outRow[ch] = silu32(sum)
+			outRow[ch] = silu32(e.stemB[ch] + dot32(inRow, wRow))
 		}
 	}
 
@@ -861,7 +866,7 @@ func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
 		blk := &e.blocks[bIdx]
 		dil := e.dilations[bIdx]
 
-		// Depthwise 1D conv + SiLU
+		// Depthwise 1D conv + SiLU (contiguous [k][ch] layout)
 		for t := 0; t < L; t++ {
 			hRow := hBuf[t*c : (t+1)*c]
 			copy(hRow, blk.dwB)
@@ -871,8 +876,12 @@ func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
 					continue
 				}
 				srcRow := xCur[srcT*c : (srcT+1)*c]
+				kwRow := blk.dwWT[k*c : (k+1)*c]
+				_ = hRow[c-1]
+				_ = srcRow[c-1]
+				_ = kwRow[c-1]
 				for ch := 0; ch < c; ch++ {
-					hRow[ch] += srcRow[ch] * blk.dwW[ch*kSize+k]
+					hRow[ch] += srcRow[ch] * kwRow[ch]
 				}
 			}
 			for ch := 0; ch < c; ch++ {
@@ -887,11 +896,7 @@ func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
 			outRow := xNext[t*c : (t+1)*c]
 			for ch := 0; ch < c; ch++ {
 				wRow := blk.pwW[ch*c : (ch+1)*c]
-				sum := blk.pwB[ch]
-				for j := 0; j < c; j++ {
-					sum += hRow[j] * wRow[j]
-				}
-				outRow[ch] = silu32(xRow[ch] + sum)
+				outRow[ch] = silu32(xRow[ch] + blk.pwB[ch] + dot32(hRow, wRow))
 			}
 		}
 		xCur, xNext = xNext, xCur
@@ -904,11 +909,7 @@ func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
 		eRow := emissions[t*nt : (t+1)*nt]
 		for tag := 0; tag < nt; tag++ {
 			wRow := e.clsW[tag*c : (tag+1)*c]
-			sum := e.clsB[tag]
-			for j := 0; j < c; j++ {
-				sum += xRow[j] * wRow[j]
-			}
-			eRow[tag] = sum
+			eRow[tag] = e.clsB[tag] + dot32(xRow, wRow)
 		}
 	}
 
@@ -1150,4 +1151,26 @@ func (e *MicroEngine) ScoreHeadB(features [32]float32) (logit float32, prob floa
 	}
 	prob = 1.0 / (1.0 + math.Exp(-scaled))
 	return logit, prob
+}
+
+func dot32(a, b []float32) float32 {
+	n := len(a)
+	if n == 0 {
+		return 0
+	}
+	_ = a[n-1]
+	_ = b[n-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i+7 < n; i += 8 {
+		s0 += a[i]*b[i] + a[i+4]*b[i+4]
+		s1 += a[i+1]*b[i+1] + a[i+5]*b[i+5]
+		s2 += a[i+2]*b[i+2] + a[i+6]*b[i+6]
+		s3 += a[i+3]*b[i+3] + a[i+7]*b[i+7]
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		sum += a[i] * b[i]
+	}
+	return sum
 }

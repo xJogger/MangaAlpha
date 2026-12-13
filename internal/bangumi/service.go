@@ -792,7 +792,7 @@ func (s *Service) OfflineMatchDetailed(ctx context.Context, series database.Seri
 	effectiveParsed := parsed
 	var probe SeriesVolumeProbe
 	if shouldProbe {
-		probe = probeSeriesVolumes(ctx, s.store, series)
+		probe = probeSeriesVolumesWithParsed(ctx, s.store, series, parsed)
 		if len(probe.ExtraAuthors) > 0 {
 			effectiveParsed.Authors = slices.Clone(effectiveParsed.Authors)
 			for _, a := range probe.ExtraAuthors {

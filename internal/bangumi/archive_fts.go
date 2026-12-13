@@ -669,17 +669,18 @@ func queryCompanionFTS(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, l
 		andExpr := buildFTSColumnExpr("titles", andToks, " AND ")
 		hits := runMatch(andExpr, limit)
 
-		// 2. If AND returned < 3 hits and query has >= 4 distinct tokens, try relaxed
-		// coverage query (sliding 75% subsets or OR filtered by >=75% token coverage)
+		// 2. If AND returned < 3 hits and query has >= 4 distinct tokens, use a bounded
+		// union of 3-token AND clauses (pigeonhole 1-2 char edit coverage) instead of a
+		// raw single-token OR that would scan tens of thousands of common CJK postings.
 		if hits < 3 && len(uniq) >= 4 {
 			probeToks := uniq
 			if len(probeToks) > 8 {
 				probeToks = probeToks[:8]
 			}
-			orExpr := buildFTSColumnExpr("titles", probeToks, " OR ")
+			relaxedExpr := buildFTSRelaxed3GramExpr("titles", probeToks)
 			rows, err := ftsDB.QueryContext(ctx,
 				`SELECT subject_id, titles FROM bgm_fts WHERE bgm_fts MATCH ? ORDER BY bm25(bgm_fts) LIMIT 60`,
-				orExpr)
+				relaxedExpr)
 			if err == nil {
 				need := (len(uniq)*3 + 3) / 4 // ceil(0.75 * len(uniq))
 				for rows.Next() {
@@ -805,6 +806,60 @@ func buildFTSColumnExpr(col string, toks []string, op string) string {
 		b.WriteByte('"')
 		b.WriteString(strings.ReplaceAll(tok, `"`, `""`))
 		b.WriteByte('"')
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+// buildFTSRelaxed3GramExpr builds a bounded disjunction of 3-token AND clauses
+// so 1-2 character edits still recall reliably without scanning raw single-char
+// OR posting lists across tens of thousands of CJK documents.
+func buildFTSRelaxed3GramExpr(col string, toks []string) string {
+	n := len(toks)
+	if n < 3 {
+		return buildFTSColumnExpr(col, toks, " AND ")
+	}
+	var triples [][3]int
+	if n == 3 {
+		triples = [][3]int{{0, 1, 2}}
+	} else if n == 4 {
+		// All 4 choose-3 combinations: exact 1-char edit guarantee on 4-token titles.
+		triples = [][3]int{{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}}
+	} else {
+		// Overlapping head, tail, outer+mid, even-strided, and odd-strided 3-grams.
+		mid := n / 2
+		candidates := [][3]int{
+			{0, 1, 2},
+			{n - 3, n - 2, n - 1},
+			{0, mid, n - 1},
+			{0, 2, min(4, n-1)},
+			{1, 3, min(5, n-1)},
+		}
+		seen := make(map[[3]int]bool, len(candidates))
+		for _, c := range candidates {
+			if c[0] < c[1] && c[1] < c[2] && !seen[c] {
+				seen[c] = true
+				triples = append(triples, c)
+			}
+		}
+	}
+	var b strings.Builder
+	b.WriteString(col)
+	b.WriteString(" : (")
+	for i, tr := range triples {
+		if i > 0 {
+			b.WriteString(" OR ")
+		}
+		b.WriteByte('(')
+		for j, idx := range tr {
+			if j > 0 {
+				b.WriteString(" AND ")
+			}
+			b.WriteByte('"')
+			b.WriteString(strings.ReplaceAll(toks[idx], `"`, `""`))
+			b.WriteByte('"')
+		}
+		b.WriteByte(')')
 	}
 	b.WriteByte(')')
 	return b.String()
