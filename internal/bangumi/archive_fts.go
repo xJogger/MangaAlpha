@@ -21,7 +21,7 @@ import (
 
 const (
 	ftsCompanionFilename = "bangumi-archive.fts.db"
-	ftsSchemaVersion     = "1"
+	ftsSchemaVersion     = "2"
 
 	RecallTierExact  = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
 	RecallTierPrefix = 2 // Tier 2B: B-Tree prefix
@@ -356,6 +356,7 @@ CREATE TABLE bgm_extra_terms (
   term_key TEXT NOT NULL,
   subject_id INTEGER NOT NULL,
   is_primary INTEGER NOT NULL DEFAULT 0,
+  is_weak INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(term_key, subject_id)
 );
 CREATE TABLE bgm_author_works (
@@ -378,7 +379,8 @@ CREATE VIRTUAL TABLE bgm_fts USING fts5(
 		return err
 	}
 	extraStmt, err := tx.PrepareContext(ctx, `
-INSERT OR IGNORE INTO bgm_extra_terms(term_key, subject_id, is_primary) VALUES(?, ?, ?)`)
+INSERT INTO bgm_extra_terms(term_key, subject_id, is_primary, is_weak) VALUES(?, ?, ?, ?)
+ON CONFLICT(term_key, subject_id) DO UPDATE SET is_weak = MIN(bgm_extra_terms.is_weak, excluded.is_weak)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -506,9 +508,14 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				}
 				for _, part := range parts {
 					titleTexts = appendUniqueText(titleTexts, part)
-					// Resurrect glued multi-aliases (len(parts) > 1) and also derived keys
+					// Resurrect glued multi-aliases (len(parts) > 1) and mark ultra-short
+					// (<=2 rune) fragments sharing zero runes with primary titles as weak.
 					if len(parts) > 1 {
-						if err := insertExtraTermKeys(ctx, extraStmt, id, part); err != nil {
+						isWeak := 0
+						if isWeakSplitAliasFragment(part, nameCN, name) {
+							isWeak = 1
+						}
+						if err := insertExtraTermKeys(ctx, extraStmt, id, part, nameCN, name, isWeak); err != nil {
 							_ = ftsStmt.Close()
 							_ = authorStmt.Close()
 							_ = extraStmt.Close()
@@ -624,12 +631,37 @@ PRAGMA journal_mode = DELETE;
 	return nil
 }
 
-func insertExtraTermKeys(ctx context.Context, stmt *sql.Stmt, subjectID int64, raw string) error {
+// isWeakSplitAliasFragment reports whether a fragment produced by splitting a
+// glued multi-alias is an ultra-short (<= 2 rune) token sharing zero rune
+// overlap with the subject's primary titles (NameCN / Name). Such generic
+// fragments must never trigger high-confidence direct binding without author
+// corroboration.
+func isWeakSplitAliasFragment(part, nameCN, name string) bool {
+	pk := NormalizeMatchKey(part)
+	pRunes := []rune(pk)
+	if len(pRunes) == 0 || len(pRunes) > 2 {
+		return false
+	}
+	primRunes := make(map[rune]struct{}, 32)
+	for _, raw := range []string{nameCN, name} {
+		for _, r := range NormalizeMatchKey(raw) {
+			primRunes[r] = struct{}{}
+		}
+	}
+	for _, r := range pRunes {
+		if _, ok := primRunes[r]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func insertExtraTermKeys(ctx context.Context, stmt *sql.Stmt, subjectID int64, raw, nameCN, name string, isWeak int) error {
 	k := NormalizeMatchKey(raw)
 	if k == "" {
 		return nil
 	}
-	if _, err := stmt.ExecContext(ctx, k, subjectID, 0); err != nil {
+	if _, err := stmt.ExecContext(ctx, k, subjectID, 0, isWeak); err != nil {
 		return err
 	}
 	simp := ToSimplified(raw)
@@ -640,13 +672,21 @@ func insertExtraTermKeys(ctx context.Context, stmt *sql.Stmt, subjectID int64, r
 	} {
 		dk := NormalizeMatchKey(derived)
 		if dk != "" && dk != k && len([]rune(dk)) >= 2 {
-			if _, err := stmt.ExecContext(ctx, dk, subjectID, 0); err != nil {
+			dWeak := isWeak
+			if dWeak == 0 && isWeakSplitAliasFragment(dk, nameCN, name) {
+				dWeak = 1
+			}
+			if _, err := stmt.ExecContext(ctx, dk, subjectID, 0, dWeak); err != nil {
 				return err
 			}
 		}
 	}
 	if ck := crossTitleKey(simp); ck != "" && ck != k {
-		if _, err := stmt.ExecContext(ctx, ck, subjectID, 0); err != nil {
+		cWeak := isWeak
+		if cWeak == 0 && isWeakSplitAliasFragment(ck, nameCN, name) {
+			cWeak = 1
+		}
+		if _, err := stmt.ExecContext(ctx, ck, subjectID, 0, cWeak); err != nil {
 			return err
 		}
 	}

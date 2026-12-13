@@ -320,6 +320,47 @@ VALUES(?,?,?,?,?,?,?,1024,?,?,?,'scan1')`,
 	}
 }
 
+func TestAnalyzeSeriesVolumeProbeIncompleteMarkerAndUnderscoreVolNoise(t *testing.T) {
+	t.Parallel()
+
+	positives := []string{
+		"[示例漫画 全彩][虚构作者甲][6卷未][东贩]",
+		"[示例漫画][虚构作者甲][12未]",
+		"[示例漫画][虚构作者甲][1-5未]",
+		"[示例漫画][虚构作者甲][未完]",
+		"示例漫画 (连载中)",
+		"示例漫画 6卷未补齐",
+	}
+	for _, name := range positives {
+		probe := analyzeSeriesVolumeProbe(name, name, []string{
+			"[虚构作者甲][示例漫画 数码全彩][Vol_01].cbz",
+			"[虚构作者甲][示例漫画 数码全彩][Vol_02].cbz",
+		})
+		if !probe.HasIncompleteMarker {
+			t.Errorf("%q: HasIncompleteMarker = false, want true", name)
+		}
+		for _, a := range probe.ExtraAuthors {
+			if strings.HasPrefix(strings.ToLower(a), "vol") {
+				t.Errorf("%q: volume token %q leaked into ExtraAuthors: %v", name, a, probe.ExtraAuthors)
+			}
+		}
+	}
+
+	negatives := []string{
+		"[示例漫画][虚构作者甲][6卷完]",
+		"[示例漫画][虚构作者甲][28卷全]",
+		"[未来日记][虚构作者甲][12完]",
+		"[未闻花名][虚构作者甲][3完]",
+		"[2024未解之谜][虚构作者甲][1-4全]",
+	}
+	for _, name := range negatives {
+		probe := analyzeSeriesVolumeProbe(name, name, nil)
+		if probe.HasIncompleteMarker {
+			t.Errorf("%q: HasIncompleteMarker = true, want false", name)
+		}
+	}
+}
+
 func itoa2(n int) string {
 	if n < 10 {
 		return "0" + string(rune('0'+n))

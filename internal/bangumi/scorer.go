@@ -19,28 +19,30 @@ const (
 )
 
 type SubjectCandidate struct {
-	ID              int64                     `json:"id"`
-	Platform        int                       `json:"platform"`
-	PlatformLabel   string                    `json:"platformLabel"`
-	IsSeries        bool                      `json:"isSeries"`
-	NSFW            bool                      `json:"nsfw"`
-	Name            string                    `json:"name"`
-	NameCN          string                    `json:"nameCn"`
-	Summary         string                    `json:"summary"`
-	Publisher       string                    `json:"publisher"`
-	Status          string                    `json:"status"`
-	ReleaseDate     string                    `json:"releaseDate"`
-	TotalVolumes    *int                      `json:"totalVolumes,omitempty"`
-	TotalEpisodes   *int                      `json:"totalEpisodes,omitempty"`
-	Score           *float64                  `json:"score,omitempty"`
-	Rank            int                       `json:"rank,omitempty"`
-	CoverURL        string                    `json:"coverUrl"`
-	Genres          []string                  `json:"genres"`
-	Tags            []string                  `json:"tags"`
-	Authors         []database.Author         `json:"authors"`
-	AlternateTitles []database.AlternateTitle `json:"alternateTitles"`
-	Confidence      float64                   `json:"confidence"`
-	Breakdown       *ScoreBreakdown           `json:"breakdown,omitempty"`
+	ID                 int64                     `json:"id"`
+	Platform           int                       `json:"platform"`
+	PlatformLabel      string                    `json:"platformLabel"`
+	IsSeries           bool                      `json:"isSeries"`
+	NSFW               bool                      `json:"nsfw"`
+	Name               string                    `json:"name"`
+	NameCN             string                    `json:"nameCn"`
+	Summary            string                    `json:"summary"`
+	Publisher          string                    `json:"publisher"`
+	Status             string                    `json:"status"`
+	ReleaseDate        string                    `json:"releaseDate"`
+	TotalVolumes       *int                      `json:"totalVolumes,omitempty"`
+	TotalEpisodes      *int                      `json:"totalEpisodes,omitempty"`
+	Score              *float64                  `json:"score,omitempty"`
+	Rank               int                       `json:"rank,omitempty"`
+	CoverURL           string                    `json:"coverUrl"`
+	Genres             []string                  `json:"genres"`
+	Tags               []string                  `json:"tags"`
+	Authors            []database.Author         `json:"authors"`
+	AlternateTitles    []database.AlternateTitle `json:"alternateTitles"`
+	Confidence         float64                   `json:"confidence"`
+	Breakdown          *ScoreBreakdown           `json:"breakdown,omitempty"`
+	splitAliasKeys     []string
+	weakSplitAliasKeys []string
 }
 
 // ScoreBreakdown explains why a candidate received its confidence so an
@@ -168,26 +170,47 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	}
 
 	// Edition hint alignment (e.g. "完全版" in folder name matches "完全版" in Bangumi title,
-	// normalized by edition family across CN/JP/EN variants).
+	// normalized by edition family across CN/JP/EN variants). Cosmetic color modifiers such as
+	// "全彩 / 彩色版 / 全彩版" never penalize the standard main entry, while still keeping main
+	// editions ahead of unrelated structural re-editions (e.g. 文库版 / 完全版 / 完全收录版).
 	combinedTitle := ToSimplified(cand.NameCN + " " + cand.Name)
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 	candFamilies := extractHighSpecEditionFamilies(combinedTitle)
+	candStructuralFams, candHasColor := splitEditionFamilies(candFamilies)
+	qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
+	hasExtraSuffix := false
+	for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
+		if strings.Contains(combinedTitle, suffix) {
+			hasExtraSuffix = true
+			break
+		}
+	}
 	switch {
-	case len(queryFamilies) > 0:
+	case len(qStructuralFams) > 0:
 		switch {
-		case sharesEditionFamily(queryFamilies, candFamilies):
+		case sharesEditionFamily(qStructuralFams, candStructuralFams):
 			score += 0.06
 			b.EditionDelta = 0.06
-		case len(candFamilies) > 0:
+		case len(candStructuralFams) > 0:
 			score -= 0.08
 			b.EditionDelta = -0.08
 		default:
 			score -= 0.03
 			b.EditionDelta = -0.03
 		}
-	case len(query.EditionHints) > 0:
-		for _, ed := range query.EditionHints {
-			if strings.Contains(combinedTitle, ed) {
+	case qHasColor:
+		switch {
+		case candHasColor && len(candStructuralFams) == 0:
+			score += 0.06
+			b.EditionDelta = 0.06
+		case len(candStructuralFams) > 0 || hasExtraSuffix:
+			score -= 0.05
+			b.EditionDelta = -0.05
+		}
+	case len(qNonCosmeticHints) > 0:
+		for _, ed := range qNonCosmeticHints {
+			if strings.Contains(combinedTitle, ToSimplified(ed)) {
 				score += 0.04
 				b.EditionDelta = 0.04
 				break
@@ -195,17 +218,9 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 		}
 	default:
 		// When folder has NO edition hint, slightly prefer main entry over high-spec editions / extras.
-		if len(candFamilies) > 0 {
+		if len(candFamilies) > 0 || hasExtraSuffix {
 			score -= 0.05
 			b.EditionDelta = -0.05
-		} else {
-			for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
-				if strings.Contains(combinedTitle, suffix) {
-					score -= 0.05
-					b.EditionDelta = -0.05
-					break
-				}
-			}
 		}
 	}
 
@@ -385,8 +400,11 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 	primaryKeys := map[string]bool{}
 	fullKeys := map[string]bool{}
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 	candFamilies := extractHighSpecEditionFamilies(cand.NameCN + " " + cand.Name)
-	editionFamilyMatched := len(queryFamilies) > 0 && sharesEditionFamily(queryFamilies, candFamilies)
+	candStructuralFams, candHasColor := splitEditionFamilies(candFamilies)
+	editionFamilyMatched := (len(qStructuralFams) > 0 && sharesEditionFamily(qStructuralFams, candStructuralFams)) ||
+		(len(qStructuralFams) == 0 && qHasColor && candHasColor && len(candStructuralFams) == 0)
 	addKey := func(raw string, primary bool) {
 		k := NormalizeMatchKey(raw)
 		if k == "" {

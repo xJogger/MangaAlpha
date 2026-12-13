@@ -21,14 +21,15 @@ const (
 // SeriesVolumeProbe summarizes lightweight, SQLite-only filename signals for a
 // series without ever opening any comic archive file.
 type SeriesVolumeProbe struct {
-	TotalFiles        int
-	NetVolumeCount    int      // 有效净单行本册数（剔除番外/特典/公式书/设定集/画集/SP 后的净册数 与 合集包如 01-14完 最大卷号 取较大有效值）
-	MaxExplicitVol    int      // 从合集包/卷号解析出的最大单行本卷号（如 01-14完 -> 14）
-	IsChapterMode     bool     // 判定为按话存放的连载目录（严禁拿话数比对 total_volumes！）
-	MaxChapter        int      // 按话存放时的最大话数（仅比 total_episodes）
-	EpubRatio         float64  // .epub/.kepub.epub 文件占比 [0, 1]
-	ExtraAuthors      []string // 从前 5 本子文件名中补充提取的括号作者名（去重）
-	ExtraEditionHints []string // 从前 5 本子文件名中补充提取的高规格版本标记（完全版/爱藏版等）
+	TotalFiles          int
+	NetVolumeCount      int      // 有效净单行本册数（剔除番外/特典/公式书/设定集/画集/SP 后的净册数 与 合集包如 01-14完 最大卷号 取较大有效值）
+	MaxExplicitVol      int      // 从合集包/卷号解析出的最大单行本卷号（如 01-14完 -> 14）
+	HasIncompleteMarker bool     // 系列名含明确未收齐/未完标记（如 [6卷未]、[12未]、[未完]），此时本地净卷数仅为严格下界
+	IsChapterMode       bool     // 判定为按话存放的连载目录（严禁拿话数比对 total_volumes！）
+	MaxChapter          int      // 按话存放时的最大话数（仅比 total_episodes）
+	EpubRatio           float64  // .epub/.kepub.epub 文件占比 [0, 1]
+	ExtraAuthors        []string // 从前 5 本子文件名中补充提取的括号作者名（去重）
+	ExtraEditionHints   []string // 从前 5 本子文件名中补充提取的高规格版本标记（完全版/爱藏版等）
 }
 
 var (
@@ -43,6 +44,7 @@ var (
 	vpTotalAllBracketRe  = regexp.MustCompile(`[\[【(（]\s*全\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*[\]】)）]`)
 	vpSingleCompleteBrRe = regexp.MustCompile(`[\[【(（]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完)(?:\s*\+\s*\d+[^\]】)）]*)?\s*[\]】)）]`)
 	vpSingleCompleteCkRe = regexp.MustCompile(`(?i)(?:^|[\s_\-\[\]【】()（）])0*(\d{1,3})\s*[卷册冊集巻]\s*(?:完结|完結|完)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpIncompleteMarkerRe = regexp.MustCompile(`(?i)(?:(?:^|[\s_\-\[\]【】()（）~～])0*\d{1,3}\s*[卷册冊集巻]?\s*未(?:完|补齐|補齊)?(?:$|[\s_\-\[\]【】()（）+])|[\[【(（]\s*(?:未完|连载中?|連載中?)\s*[\]】)）]|(?:^|[\s_\-])(?:未完|连载中?|連載中?)(?:$|[\s_\-\[\]【】()（）]))`)
 )
 
 // probeSeriesVolumes queries at most 250 book filenames for series from SQLite
@@ -79,7 +81,8 @@ func analyzeSeriesVolumeProbe(seriesName, relativePath string, bookNames []strin
 
 func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesParsed ParsedQuery, bookNames []string) SeriesVolumeProbe {
 	probe := SeriesVolumeProbe{
-		TotalFiles: len(bookNames),
+		TotalFiles:          len(bookNames),
+		HasIncompleteMarker: hasIncompleteVolumeMarker(seriesName),
 	}
 
 	// Extract collection/range upper bound on the series folder name itself
@@ -343,6 +346,17 @@ func extractExplicitSingleVolume(stemNoComplete string) int {
 		return int(v)
 	}
 	return 0
+}
+
+func hasIncompleteVolumeMarker(seriesName string) bool {
+	stem := normalizeVolumeText(StripArchiveExt(seriesName))
+	if stem == "" {
+		return false
+	}
+	cleaned := vmDateNoiseRe.ReplaceAllString(stem, " ")
+	cleaned = vmResNoiseRe.ReplaceAllString(cleaned, " ")
+	cleaned = vmYearWordRe.ReplaceAllString(cleaned, " ")
+	return vpIncompleteMarkerRe.MatchString(cleaned)
 }
 
 func extractMaxChapterNumber(stem string) int {

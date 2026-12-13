@@ -31,29 +31,35 @@ type OfflineMatchOutcome struct {
 	AmbiguousList  []database.ScrapeCandidateSummary // Decision == ambiguous 时保存的 Top-3 摘要
 }
 
-var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|全彩版?|特装版|限定版|复刻版|画集|公式书|公式ガイド|导读|手册|设定集|攻略本?|外传|选集)`)
+var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|完全收录版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|特装版|限定版|复刻版|画集|公式书|公式ガイド|导读|手册|设定集|攻略本?|外传|选集)`)
 
 type headBCandidateMetrics struct {
-	hit              SearchHit
-	feats            [32]float32
-	ruleScore        float64
-	breakdown        ScoreBreakdown
-	unclampedRule    float64
-	probB            float64
-	finalConf        float64
-	sortKey          float64
-	matchedIdx       int
-	matchedQKLen     int
-	isExact          bool
-	isExactPrimary   bool
-	effTotalVols     int
-	volFullMatch     bool
-	volNearFullMatch bool
-	volOverflowElim  bool
-	authorMatched    bool
-	authorMismatch   bool
-	platCompat       float64
-	edCompat         float64
+	hit                      SearchHit
+	feats                    [32]float32
+	ruleScore                float64
+	breakdown                ScoreBreakdown
+	unclampedRule            float64
+	probB                    float64
+	finalConf                float64
+	sortKey                  float64
+	matchedIdx               int
+	matchedQKLen             int
+	bestPrefixMinLen         int
+	isExact                  bool
+	isExactPrimary           bool
+	matchedViaSplitAlias     bool
+	matchedViaWeakSplitAlias bool
+	effTotalVols             int
+	volFullMatch             bool
+	volNearFullMatch         bool
+	volOverflowElim          bool
+	incompleteEndedTooSmall  bool
+	authorMatched            bool
+	authorExact              bool
+	matchedQACount           int
+	authorMismatch           bool
+	platCompat               float64
+	edCompat                 float64
 }
 
 // BuildHeadBFeatures builds the 32-dimensional numerical feature vectors (F0..F31)
@@ -147,14 +153,65 @@ func computeHeadBCandidateMetrics(
 			}
 		}
 		var kAlts []string
+		var kSplitAlts map[string]bool
+		var kIntactAlts map[string]bool
+		var kWeakSplitAlts map[string]bool
+		var kStrongAlts map[string]bool
+		if len(cand.splitAliasKeys) > 0 {
+			kSplitAlts = make(map[string]bool, len(cand.splitAliasKeys))
+			for _, sk := range cand.splitAliasKeys {
+				if sk != "" {
+					kSplitAlts[sk] = true
+				}
+			}
+		}
+		if len(cand.weakSplitAliasKeys) > 0 {
+			kWeakSplitAlts = make(map[string]bool, len(cand.weakSplitAliasKeys))
+			for _, wk := range cand.weakSplitAliasKeys {
+				if wk != "" {
+					kWeakSplitAlts[wk] = true
+				}
+			}
+		}
 		for _, alt := range cand.AlternateTitles {
 			parts := SplitSafeAliases(alt.Title)
 			if len(parts) == 0 && strings.TrimSpace(alt.Title) != "" {
 				parts = []string{alt.Title}
 			}
+			isSplit := len(parts) > 1
 			for _, p := range parts {
 				if k := NormalizeMatchKey(p); k != "" {
 					kAlts = appendUniqueText(kAlts, k)
+					if isSplit {
+						if kSplitAlts == nil {
+							kSplitAlts = make(map[string]bool)
+						}
+						kSplitAlts[k] = true
+						if isWeakSplitAliasFragment(p, cand.NameCN, cand.Name) {
+							if kWeakSplitAlts == nil {
+								kWeakSplitAlts = make(map[string]bool)
+							}
+							kWeakSplitAlts[k] = true
+						} else {
+							if kStrongAlts == nil {
+								kStrongAlts = make(map[string]bool)
+							}
+							kStrongAlts[k] = true
+						}
+					} else {
+						if kSplitAlts == nil || !kSplitAlts[k] {
+							if kIntactAlts == nil {
+								kIntactAlts = make(map[string]bool)
+							}
+							kIntactAlts[k] = true
+						}
+						if kWeakSplitAlts == nil || !kWeakSplitAlts[k] {
+							if kStrongAlts == nil {
+								kStrongAlts = make(map[string]bool)
+							}
+							kStrongAlts[k] = true
+						}
+					}
 				}
 			}
 		}
@@ -179,15 +236,16 @@ func computeHeadBCandidateMetrics(
 		allCKeys = append(allCKeys, kAlts...)
 
 		var (
-			exactPrim  float64
-			exactAlias float64
-			exactStrip float64
-			bestTitle  float64
-			bestPrefix float64
-			bestEdit   float64
-			bestF1     float64
-			matchedIdx int
-			matchedQK  string
+			exactPrim        float64
+			exactAlias       float64
+			exactStrip       float64
+			bestTitle        float64
+			bestPrefix       float64
+			bestPrefixMinLen int
+			bestEdit         float64
+			bestF1           float64
+			matchedIdx       int
+			matchedQK        string
 		)
 		if len(qKeys) > 0 {
 			matchedQK = qKeys[0]
@@ -210,6 +268,9 @@ func computeHeadBCandidateMetrics(
 						bestTitle, matchedIdx, matchedQK = sc, qi, qk
 					}
 					bestPrefix, bestEdit, bestF1 = 1.0, 1.0, 1.0
+					if rl := len([]rune(qk)); rl > bestPrefixMinLen {
+						bestPrefixMinLen = rl
+					}
 				}
 			}
 			for _, ck := range kAlts {
@@ -220,6 +281,9 @@ func computeHeadBCandidateMetrics(
 						bestTitle, matchedIdx, matchedQK = sc, qi, qk
 					}
 					bestPrefix = max(bestPrefix, 1.0)
+					if rl := len([]rune(qk)); rl > bestPrefixMinLen {
+						bestPrefixMinLen = rl
+					}
 					bestEdit = max(bestEdit, 1.0)
 					bestF1 = max(bestF1, 1.0)
 				}
@@ -248,8 +312,9 @@ func computeHeadBCandidateMetrics(
 						rat = float64(ml) / float64(xl)
 					}
 					if ml >= 2 && (strings.HasPrefix(ck, qk) || strings.HasPrefix(qk, ck)) {
-						if rat > bestPrefix {
+						if rat > bestPrefix || (rat == bestPrefix && ml > bestPrefixMinLen) {
 							bestPrefix = rat
+							bestPrefixMinLen = ml
 						}
 						sc := 0.0
 						if rat >= 0.65 {
@@ -283,6 +348,7 @@ func computeHeadBCandidateMetrics(
 		// Authors (F9..F13)
 		var cAuthorRaw []string
 		var cAuthorKeys []string
+		hasRealCA := false
 		for _, a := range cand.Authors {
 			an := strings.TrimSpace(a.Name)
 			if an == "" {
@@ -291,17 +357,24 @@ func computeHeadBCandidateMetrics(
 			if k := NormalizeMatchKey(an); len([]rune(k)) >= 2 {
 				cAuthorRaw = append(cAuthorRaw, an)
 				cAuthorKeys = appendUniqueText(cAuthorKeys, k)
+				if matchPublisher(an) == "" {
+					hasRealCA = true
+				}
 			}
 			for _, part := range splitAuthorsToken(an) {
 				if k := NormalizeMatchKey(part); len([]rune(k)) >= 2 {
 					cAuthorRaw = append(cAuthorRaw, part)
 					cAuthorKeys = appendUniqueText(cAuthorKeys, k)
+					if matchPublisher(part) == "" {
+						hasRealCA = true
+					}
 				}
 			}
 		}
 
-		// Filter query authors: exclude ambiguous bracket tokens identical to matchedQK
-		// unless they genuinely match one of the candidate's authors.
+		// Filter query authors: exclude publisher/noise/scanlator credits and bracket tokens
+		// identical to matchedQK (including edition-stripped variants) unless they genuinely
+		// match one of the candidate's authors.
 		type qAuthItem struct {
 			raw string
 			key string
@@ -313,7 +386,15 @@ func computeHeadBCandidateMetrics(
 			if len([]rune(qak)) < 2 || seenQAK[qak] {
 				continue
 			}
-			if qak == matchedQK {
+			qaSimp := strings.TrimSpace(ToSimplified(qa))
+			strippedQAK := NormalizeMatchKey(editionRe.ReplaceAllString(qaSimp, " "))
+			isNonAuthorToken := qak == matchedQK ||
+				(strippedQAK != "" && strippedQAK == matchedQK) ||
+				isNoiseBracket(qa) ||
+				matchPublisher(qa) != "" ||
+				releaseCreditNoiseRe.MatchString(qaSimp) ||
+				ambiguousScanlators[strings.ToLower(qaSimp)]
+			if isNonAuthorToken {
 				matchesCandAuthor := false
 				for _, ca := range cAuthorRaw {
 					if authorsMatch(qa, ca) {
@@ -412,23 +493,38 @@ func computeHeadBCandidateMetrics(
 		}
 
 		// Edition compatibility (F20)
+		// Cosmetic color/layout tags (全彩 / 彩色版 / 全彩版 / 双页版) never penalize
+		// a standard main edition, while unrelated structural re-editions (e.g. 文库版 /
+		// 完全版 / 完全收录版) stay penalized when the query did not ask for them.
+		qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
+		qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
 		candTitleComb := ToSimplified(cand.NameCN + " " + cand.Name)
-		candFamilies := extractHighSpecEditionFamilies(candTitleComb)
-		candHasEd := len(candFamilies) > 0 || reHeadBEditionSimp.MatchString(candTitleComb)
+		candAllFams := extractHighSpecEditionFamilies(candTitleComb)
+		candStructuralFams, candHasColor := splitEditionFamilies(candAllFams)
+		candHasEd := len(candStructuralFams) > 0 || reHeadBEditionSimp.MatchString(candTitleComb)
 		edCompat := 0.0
 		switch {
-		case len(queryFamilies) > 0:
+		case len(qStructuralFams) > 0:
 			switch {
-			case sharesEditionFamily(queryFamilies, candFamilies):
+			case sharesEditionFamily(qStructuralFams, candStructuralFams):
 				edCompat = 1.0
 			case candHasEd:
 				edCompat = -1.0
 			default:
 				edCompat = -0.3
 			}
-		case len(query.EditionHints) > 0:
+		case qHasColor:
+			switch {
+			case candHasColor && !candHasEd:
+				edCompat = 1.0
+			case candHasEd:
+				edCompat = -0.5
+			default:
+				edCompat = 0.0
+			}
+		case len(qNonCosmeticHints) > 0:
 			matchedEd := false
-			for _, ed := range query.EditionHints {
+			for _, ed := range qNonCosmeticHints {
 				if ed != "" && strings.Contains(candTitleComb, ToSimplified(ed)) {
 					matchedEd = true
 					break
@@ -443,7 +539,7 @@ func computeHeadBCandidateMetrics(
 				edCompat = -0.3
 			}
 		default:
-			if candHasEd {
+			if candHasEd || candHasColor {
 				edCompat = -0.5
 			}
 		}
@@ -467,13 +563,22 @@ func computeHeadBCandidateMetrics(
 		volFullMatch := false
 		volNearFullMatch := false
 		volOverflowElim := false
+		incompleteEndedTooSmall := false
 		if hasVolEv > 0 {
-			if qLocalVols >= 2 && qLocalVols == effVols {
-				volFull = 1.0
-				volFullMatch = true
-			} else if qLocalVols >= 3 && absInt(qLocalVols-effVols) <= 1 {
-				volFull = 0.5
-				volNearFullMatch = true
+			if !probe.HasIncompleteMarker {
+				if qLocalVols >= 2 && qLocalVols == effVols {
+					volFull = 1.0
+					volFullMatch = true
+				} else if qLocalVols >= 3 && absInt(qLocalVols-effVols) <= 1 {
+					volFull = 0.5
+					volNearFullMatch = true
+				}
+			} else if qLocalVols >= 1 && effVols <= qLocalVols && strings.EqualFold(cand.Status, "ENDED") {
+				// Explicit incomplete collection marker (e.g. "[6卷未]" / "[未完]") means local
+				// net volumes is strictly a lower bound; an already ENDED edition with <= N
+				// volumes cannot hold the remaining uncollected volumes.
+				incompleteEndedTooSmall = true
+				volOver = max(volOver, 0.45)
 			}
 			tol := max(2, int(math.Ceil(0.15*float64(effVols))))
 			if qLocalVols > effVols+tol {
@@ -486,7 +591,7 @@ func computeHeadBCandidateMetrics(
 					volOver = min(1.0, float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
 					volOverflowElim = true
 				} else {
-					volOver = min(0.35, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
+					volOver = max(volOver, min(0.35, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols))))
 				}
 			}
 		}
@@ -591,6 +696,10 @@ func computeHeadBCandidateMetrics(
 			exactCnt++
 		}
 		isExactPrimary := exactPrim > 0.5 || (len(qKeys) > 0 && (qKeys[0] == kCN || qKeys[0] == kJP))
+		matchedViaSplitAlias := exactPrim < 0.5 && exactAlias > 0.5 &&
+			kSplitAlts != nil && kSplitAlts[matchedQK] && !kIntactAlts[matchedQK]
+		matchedViaWeakSplitAlias := exactPrim < 0.5 && exactAlias > 0.5 &&
+			kWeakSplitAlts != nil && kWeakSplitAlts[matchedQK] && !kStrongAlts[matchedQK]
 
 		m.feats = f
 		m.ruleScore = ruleScore
@@ -598,14 +707,20 @@ func computeHeadBCandidateMetrics(
 		m.unclampedRule = unclampedRule
 		m.matchedIdx = matchedIdx
 		m.matchedQKLen = len([]rune(matchedQK))
+		m.bestPrefixMinLen = bestPrefixMinLen
 		m.isExact = isExact
 		m.isExactPrimary = isExactPrimary
+		m.matchedViaSplitAlias = matchedViaSplitAlias
+		m.matchedViaWeakSplitAlias = matchedViaWeakSplitAlias
 		m.effTotalVols = effVols
 		m.volFullMatch = volFullMatch
 		m.volNearFullMatch = volNearFullMatch
 		m.volOverflowElim = volOverflowElim
+		m.incompleteEndedTooSmall = incompleteEndedTooSmall
 		m.authorMatched = authFuzzy > 0.5
-		m.authorMismatch = hasQA > 0.5 && hasCA > 0.5 && authFuzzy < 0.5
+		m.authorExact = authExact > 0.5
+		m.matchedQACount = matchedQA
+		m.authorMismatch = hasQA > 0.5 && hasRealCA && authFuzzy < 0.5
 		m.platCompat = platCompat
 		m.edCompat = edCompat
 
@@ -650,6 +765,8 @@ func computeHeadBCandidateMetrics(
 		switch {
 		case m.volOverflowElim:
 			volAdj = -0.55
+		case m.incompleteEndedTooSmall:
+			volAdj = -0.10
 		case m.feats[24] > 0:
 			volAdj = -0.12 * float64(m.feats[24])
 		case m.volFullMatch:
@@ -672,6 +789,28 @@ func computeHeadBCandidateMetrics(
 			unclampedAdj += 0.05
 		}
 
+		// Hard guard against:
+		// 1) Explicit author conflict on short titles (<=3 runes) or derived/split non-primary aliases
+		//    (while still allowing intact >=4-rune official primary/alias matches with cross-script
+		//    Romaji-vs-Kana author spelling variants when exactCnt == 1), and
+		// 2) Ultra-short weak split-alias fragments without author corroboration.
+		authorConflictHardCap := m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias)
+		weakSplitNoAuthorCap := m.matchedViaWeakSplitAlias && !m.authorMatched
+
+		// Author-corroborated prefix-inclusion floor (e.g. 5-rune HK/TW title "异界笔记本"
+		// prefix-containing 4-rune main title "异界笔记" with exact single/co-author match,
+		// compatible edition/platform, and no volume conflict).
+		prefixAuthorFloor := 0.0
+		if !m.volOverflowElim && !m.incompleteEndedTooSmall && m.feats[24] == 0 &&
+			m.authorExact && !m.authorMismatch && m.platCompat >= 0 && m.edCompat >= 0 &&
+			m.matchedQKLen >= 4 && m.bestPrefixMinLen >= 4 && float64(m.feats[4]) >= 0.80 {
+			if m.matchedQACount >= 2 {
+				prefixAuthorFloor = 0.80
+			} else {
+				prefixAuthorFloor = 0.76
+			}
+		}
+
 		if engine != nil {
 			_, probB := engine.ScoreHeadB(m.feats)
 			m.probB = probB
@@ -683,15 +822,20 @@ func computeHeadBCandidateMetrics(
 				hasTitleOrAuthorVolSupport := float64(m.feats[0]) >= 0.50 ||
 					float64(m.feats[6]) >= 0.55 ||
 					(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
-				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && m.platCompat >= 0 {
+				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && !weakSplitNoAuthorCap && m.platCompat >= 0 {
 					fused = max(fused, probB)
 				}
-				// Protect unique non-homonym exact primary matches against cross-script author spelling
-				// variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule evidence is strong,
-				// while refusing to override author mismatch on ultra-short (<3 rune) ambiguous titles.
+				// Protect unique non-homonym exact matches (>=4 runes, non-split) against cross-script
+				// author spelling variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule
+				// evidence is strong, while refusing to override author mismatch on short (<=3 rune) or
+				// derived/split non-primary titles.
 				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 &&
-					(!m.authorMismatch || (m.matchedIdx == 0 && (m.matchedQKLen >= 3 || m.volFullMatch))) {
+					!weakSplitNoAuthorCap && !authorConflictHardCap &&
+					(!m.authorMismatch || (m.matchedIdx == 0 && m.matchedQKLen >= 4)) {
 					fused = max(fused, 0.85*adjustedRule+0.15*probB)
+				}
+				if prefixAuthorFloor > 0 {
+					fused = max(fused, prefixAuthorFloor)
 				}
 				// Guard against blind pure-author binding (zero title/volume support) and scanlator/wrong-author hijacks.
 				if !hasTitleOrAuthorVolSupport && !m.isExact {
@@ -700,15 +844,49 @@ func computeHeadBCandidateMetrics(
 				if m.authorMismatch && (!m.isExact || m.matchedIdx > 0 || m.ruleScore < AutoMatchMinConfidence) {
 					fused = min(fused, 0.65)
 				}
+				if authorConflictHardCap || weakSplitNoAuthorCap {
+					fused = min(fused, 0.58)
+				}
 				m.finalConf = round3(min(0.99, max(0.0, fused)))
-				m.sortKey = unclampedAdj + 0.45*probB
+				edSortDelta := 0.0
+				if m.edCompat < 0 {
+					// Ensure standard main editions (edCompat == 0) outrank unrequested
+					// structural re-editions (e.g. 文库版 / 完全收录版 / 完全版) even when
+					// edition-stripping inflated the re-edition's stripped-title score.
+					edSortDelta = 0.25 * m.edCompat
+				} else if m.edCompat > 0.5 {
+					edSortDelta = 0.08
+				}
+				sortProb := probB
+				if prefixAuthorFloor > sortProb {
+					sortProb = prefixAuthorFloor
+				}
+				m.sortKey = unclampedAdj + 0.45*sortProb + edSortDelta
+				if authorConflictHardCap || weakSplitNoAuthorCap {
+					m.sortKey = min(m.sortKey, m.finalConf)
+				}
 			}
 		} else {
-			m.finalConf = adjustedRule
+			conf := adjustedRule
+			if prefixAuthorFloor > 0 {
+				conf = max(conf, prefixAuthorFloor)
+			}
+			if authorConflictHardCap || weakSplitNoAuthorCap {
+				conf = min(conf, 0.58)
+			}
+			m.finalConf = round3(min(0.99, max(0.0, conf)))
+			edSortDelta := 0.0
+			if m.edCompat < 0 {
+				edSortDelta = 0.25 * m.edCompat
+			} else if m.edCompat > 0.5 {
+				edSortDelta = 0.08
+			}
 			if m.volOverflowElim {
 				m.sortKey = m.finalConf - 1.0
+			} else if authorConflictHardCap || weakSplitNoAuthorCap {
+				m.sortKey = min(unclampedAdj, m.finalConf)
 			} else {
-				m.sortKey = unclampedAdj
+				m.sortKey = unclampedAdj + edSortDelta
 			}
 		}
 
@@ -734,6 +912,9 @@ func EvaluateOfflineMatch(
 ) OfflineMatchOutcome {
 	if len(hits) == 0 {
 		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}
+	}
+	if !probe.HasIncompleteMarker && hasIncompleteVolumeMarker(seriesName) {
+		probe.HasIncompleteMarker = true
 	}
 
 	metrics := computeHeadBCandidateMetrics(query, hits, targetIsOneShot, probe, linkedTankobons, engine)
@@ -808,16 +989,30 @@ func EvaluateOfflineMatch(
 	}
 
 	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
-	// platform-compatible / no cross-media comic-vs-novel conflict).
+	// platform-compatible / no cross-media comic-vs-novel conflict). When local volumes
+	// carry an explicit incomplete marker (e.g. [6卷未]), an already ENDED candidate with
+	// <= local volumes cannot hold the uncollected tail and is demoted if any larger /
+	// ongoing exact homonym survives.
+	hasNonTooSmallExact := false
+	for _, m := range metrics {
+		if !m.volOverflowElim && m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
+			hasNonTooSmallExact = true
+			break
+		}
+	}
 	var qualifiedHomonyms []headBCandidateMetrics
 	for _, m := range metrics {
 		if m.volOverflowElim || !m.isExact || m.platCompat < 0 {
+			continue
+		}
+		if hasNonTooSmallExact && m.incompleteEndedTooSmall {
 			continue
 		}
 		qualifiedHomonyms = append(qualifiedHomonyms, m)
 	}
 
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qStructuralFams, _ := splitEditionFamilies(queryFamilies)
 
 	if len(qualifiedHomonyms) >= 2 {
 		top1 := qualifiedHomonyms[0]
@@ -829,7 +1024,7 @@ func EvaluateOfflineMatch(
 		uniqueVolFull := top1.volFullMatch && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
 			return m.volFullMatch
 		})
-		uniqueEdition := len(queryFamilies) > 0 && top1.edCompat > 0.5 && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+		uniqueEdition := len(qStructuralFams) > 0 && top1.edCompat > 0.5 && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
 			return m.edCompat > 0
 		})
 		nationalGap := top1.hit.Candidate.Rank > 0 &&
@@ -870,6 +1065,12 @@ func EvaluateOfflineMatch(
 
 func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
 	if m.volOverflowElim {
+		return false
+	}
+	if m.matchedViaWeakSplitAlias && !m.authorMatched {
+		return false
+	}
+	if m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias) {
 		return false
 	}
 	if m.finalConf >= AutoMatchMinConfidence {

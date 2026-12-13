@@ -1396,6 +1396,8 @@ func (a *ArchiveIndex) SearchDetailed(
 	}
 
 	subjectTiers := make(map[int64]int)
+	strongExactIDs := make(map[int64]bool)
+	weakOnlyExtraIDs := make(map[int64]bool)
 	recordTier := func(id int64, tier int) {
 		if id <= 0 {
 			return
@@ -1420,6 +1422,8 @@ func (a *ArchiveIndex) SearchDetailed(
 		for rows.Next() {
 			var id int64
 			if rows.Scan(&id) == nil {
+				strongExactIDs[id] = true
+				delete(weakOnlyExtraIDs, id)
 				recordTier(id, RecallTierExact)
 			}
 		}
@@ -1427,6 +1431,23 @@ func (a *ArchiveIndex) SearchDetailed(
 
 		if ftsDB != nil {
 			if eRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT subject_id, MIN(is_weak) FROM bgm_extra_terms WHERE term_key IN `+placeholders+` GROUP BY subject_id LIMIT 80`, args...); eErr == nil {
+				for eRows.Next() {
+					var id int64
+					var isWeak int
+					if eRows.Scan(&id, &isWeak) == nil {
+						if isWeak == 0 {
+							strongExactIDs[id] = true
+							delete(weakOnlyExtraIDs, id)
+							recordTier(id, RecallTierExact)
+						} else if !strongExactIDs[id] {
+							weakOnlyExtraIDs[id] = true
+							recordTier(id, RecallTierExact)
+						}
+					}
+				}
+				eRows.Close()
+			} else if eRows, eErr := ftsDB.QueryContext(ctx,
 				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+placeholders+` LIMIT 80`, args...); eErr == nil {
 				for eRows.Next() {
 					var id int64
@@ -1574,6 +1595,12 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 					breakdown.Final = score
 				}
 			}
+			if weakOnlyExtraIDs[cand.ID] && breakdown.AuthorDelta <= 0 && score > 0.58 {
+				// Weak split alias fragment (<=2 rune, zero overlap with primary title)
+				// must never trigger high-confidence direct binding without author support.
+				score = 0.58
+				breakdown.Final = score
+			}
 			cand.Confidence = score
 			cand.Breakdown = &breakdown
 			if cand.Confidence > 0 {
@@ -1598,9 +1625,85 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 		return nil, err
 	}
 
+	hasCompatibleHighConfHit := func(list []SearchHit) bool {
+		for _, h := range list {
+			if h.Candidate.Confidence >= AutoMatchMinConfidence &&
+				h.Candidate.Breakdown != nil &&
+				h.Candidate.Breakdown.PlatformDelta >= 0 &&
+				h.Candidate.Breakdown.EditionDelta >= 0 &&
+				!weakOnlyExtraIDs[h.Candidate.ID] {
+				return true
+			}
+		}
+		return false
+	}
+	hasCompatibleHighConf := hasCompatibleHighConfHit(hits)
+
+	// When Tiers 2A-2B yielded no edition/platform-compatible high-confidence hit
+	// (e.g. a 5-rune HK/TW title like "异界笔记本" matching only a stripped alias on
+	// "文库版" / "完全收录版"), probe the 1-rune trimmed exact stem (coverage >= 80%)
+	// so the standard main edition enters the candidate pool immediately.
+	if !hasCompatibleHighConf && len(prefixKeys) > 0 {
+		var trimKeys []string
+		for _, key := range prefixKeys {
+			runes := []rune(key)
+			if len(runes) >= 5 {
+				trimKeys = appendUniqueText(trimKeys, string(runes[:len(runes)-1]))
+			}
+		}
+		if len(trimKeys) > 0 {
+			var trimIDs []int64
+			trimArgs := make([]any, len(trimKeys))
+			for i, k := range trimKeys {
+				trimArgs[i] = k
+			}
+			trimPh := database.Placeholders(len(trimKeys))
+			if tRows, tErr := db.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+trimPh+` LIMIT 60`, trimArgs...); tErr == nil {
+				for tRows.Next() {
+					var id int64
+					if tRows.Scan(&id) == nil && id > 0 {
+						if _, exists := subjectTiers[id]; !exists {
+							subjectTiers[id] = RecallTierPrefix
+							trimIDs = append(trimIDs, id)
+						}
+					}
+				}
+				tRows.Close()
+			}
+			if ftsDB != nil {
+				if etRows, eErr := ftsDB.QueryContext(ctx,
+					`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+trimPh+` AND is_weak=0 LIMIT 40`, trimArgs...); eErr == nil {
+					for etRows.Next() {
+						var id int64
+						if etRows.Scan(&id) == nil && id > 0 {
+							if _, exists := subjectTiers[id]; !exists {
+								subjectTiers[id] = RecallTierPrefix
+								trimIDs = append(trimIDs, id)
+							}
+						}
+					}
+					etRows.Close()
+				}
+			}
+			if len(trimIDs) > 0 {
+				trimHits, trimMax, tErr := loadAndScore(trimIDs, false)
+				if tErr == nil {
+					hits = append(hits, trimHits...)
+					if trimMax > maxConf {
+						maxConf = trimMax
+					}
+					if !hasCompatibleHighConf {
+						hasCompatibleHighConf = hasCompatibleHighConfHit(trimHits)
+					}
+				}
+			}
+		}
+	}
+
 	// Tier 2C: Companion FTS5 single-character BM25 recall when Tiers 2A-2B produced
-	// no high-confidence match yet (avoids pulling fuzzy distractors onto exact/prefix hits).
-	if ftsDB != nil && len(keys) > 0 && maxConf < AutoMatchMinConfidence {
+	// no edition/platform-compatible high-confidence match yet.
+	if ftsDB != nil && len(keys) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) {
 		var newFTSIDs []int64
 		for _, id := range queryCompanionFTS(ctx, ftsDB, parsed, 20) {
 			if _, exists := subjectTiers[id]; !exists {
@@ -1615,13 +1718,16 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				if ftsMax > maxConf {
 					maxConf = ftsMax
 				}
+				if !hasCompatibleHighConf {
+					hasCompatibleHighConf = hasCompatibleHighConfHit(ftsHits)
+				}
 			}
 		}
 	}
 
 	// Tier 2D: Author-anchored fallback via bgm_author_works when clear author hints exist
-	// and Tiers 2A-2C produced no high-confidence match.
-	if ftsDB != nil && len(parsed.Authors) > 0 && maxConf < AutoMatchMinConfidence {
+	// and Tiers 2A-2C produced no edition/platform-compatible high-confidence match.
+	if ftsDB != nil && len(parsed.Authors) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) {
 		primaryKey := ""
 		if len(keys) > 0 {
 			primaryKey = keys[0]
@@ -1782,13 +1888,34 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	if len(rawAlts) > 0 {
 		expanded := make([]database.AlternateTitle, 0, len(rawAlts))
 		seenAlt := make(map[string]bool, len(rawAlts))
+		splitKeys := make(map[string]bool)
+		intactKeys := make(map[string]bool)
+		weakKeys := make(map[string]bool)
+		strongKeys := make(map[string]bool)
 		for _, alt := range rawAlts {
 			parts := SplitSafeAliases(alt.Title)
 			if len(parts) == 0 {
 				parts = []string{strings.TrimSpace(alt.Title)}
 			}
+			isSplit := len(parts) > 1
 			for _, part := range parts {
-				if part == "" || seenAlt[part] {
+				if part == "" {
+					continue
+				}
+				if k := NormalizeMatchKey(part); k != "" {
+					if isSplit {
+						splitKeys[k] = true
+						if isWeakSplitAliasFragment(part, c.NameCN, c.Name) {
+							weakKeys[k] = true
+						} else {
+							strongKeys[k] = true
+						}
+					} else {
+						intactKeys[k] = true
+						strongKeys[k] = true
+					}
+				}
+				if seenAlt[part] {
 					continue
 				}
 				seenAlt[part] = true
@@ -1796,6 +1923,16 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 			}
 		}
 		c.AlternateTitles = expanded
+		for k := range splitKeys {
+			if !intactKeys[k] {
+				c.splitAliasKeys = append(c.splitAliasKeys, k)
+			}
+		}
+		for k := range weakKeys {
+			if !strongKeys[k] {
+				c.weakSplitAliasKeys = append(c.weakSplitAliasKeys, k)
+			}
+		}
 	}
 	return c, nil
 }

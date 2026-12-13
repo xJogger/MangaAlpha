@@ -338,3 +338,90 @@ func TestCountLinkedTankobonsBatchExcludesExtras(t *testing.T) {
 		t.Fatalf("CountLinkedTankobonsBatch[999999] = %d, want 0", counts[999999])
 	}
 }
+
+func TestArchiveCompanionFTSWeakSplitAliasGuard(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "bgm.zip")
+	writeCustomBangumiZip(t, zipPath, []map[string]any{
+		{
+			"id": 9201, "type": 1, "platform": 1001, "series": true,
+			"name": "Galaxy Racer: Horizon", "name_cn": "",
+			"infobox": "{{Infobox\n|作者= Studio Beta\n}}",
+			"score":   7.2, "rank": 0,
+		},
+	}, nil)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ImportFromZipFileWithDigest(t.Context(), zipPath, "bgm.zip", "2026-01-01T00:00:00Z", "sha256:weak1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a legacy glued alias whose split produces an ultra-short (<=2 rune) generic
+	// fragment ("疾风！") sharing zero rune overlap with primary title "Galaxy Racer: Horizon".
+	_ = os.Remove(filepath.Join(dir, ftsCompanionFilename))
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(filepath.Join(dir, "bangumi-archive.db"), "mode=rw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rwDB.Exec(`UPDATE bgm_subjects SET aliases_json=? WHERE id=9201`,
+		`[{"label":"日版","title":"Galaxy Racer 目指せ、疾风！"}]`)
+	if closeErr := rwDB.Close(); err != nil || closeErr != nil {
+		t.Fatalf("inject glued weak alias: %v / %v", err, closeErr)
+	}
+
+	reopened, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.WaitFTSReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify bgm_extra_terms flagged the <=2-rune zero-overlap split fragment with is_weak=1.
+	ftsRO, err := sql.Open("sqlite", database.SQLiteFileURI(filepath.Join(dir, ftsCompanionFilename), "mode=ro&_pragma=query_only(1)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ftsRO.Close()
+	var isWeak int
+	if err := ftsRO.QueryRow(`SELECT is_weak FROM bgm_extra_terms WHERE term_key='疾风' AND subject_id=9201`).Scan(&isWeak); err != nil {
+		t.Fatalf("query bgm_extra_terms weak flag: %v", err)
+	}
+	if isWeak != 1 {
+		t.Fatalf("bgm_extra_terms is_weak for '疾风' = %d, want 1", isWeak)
+	}
+
+	// Without author corroboration, SearchDetailed must cap confidence <= 0.58 (< 0.72).
+	noAuthHits, err := reopened.SearchDetailed(t.Context(), ParseSeriesName("疾风!!"), false, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(noAuthHits) > 0 && noAuthHits[0].Candidate.Confidence >= AutoMatchMinConfidence {
+		t.Fatalf("weak split alias without author must stay < %.2f, got %.3f", AutoMatchMinConfidence, noAuthHits[0].Candidate.Confidence)
+	}
+	outNoAuth := EvaluateOfflineMatch("疾风!!", ParseSeriesName("疾风!!"), noAuthHits, false, SeriesVolumeProbe{}, nil, nil)
+	if outNoAuth.Decision != MatchDecisionUnmatched {
+		t.Fatalf("weak split alias without author must not auto-match, got %+v", outNoAuth)
+	}
+
+	// With matching author corroboration ("Studio Beta"), it is allowed to bind.
+	withAuthQuery := ParseSeriesName("[疾风!!][Studio Beta]")
+	withAuthHits, err := reopened.SearchDetailed(t.Context(), withAuthQuery, false, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outWithAuth := EvaluateOfflineMatch("[疾风!!][Studio Beta]", withAuthQuery, withAuthHits, false, SeriesVolumeProbe{}, nil, nil)
+	if outWithAuth.Decision != MatchDecisionMatched || outWithAuth.Metadata.SubjectID != 9201 {
+		t.Fatalf("weak split alias WITH matching author should match 9201, got %+v", outWithAuth)
+	}
+}
