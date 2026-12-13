@@ -13,6 +13,10 @@
 //
 // ARMv7 Cortex-A9 safety (§6.12): strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32).
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+
 #include "bubble_micro_unet_core.h"
 
 #include <math.h>

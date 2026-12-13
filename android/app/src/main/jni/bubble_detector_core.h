@@ -110,11 +110,11 @@ struct BubbleDetectConfigC {
 struct BubbleLocalConfigC {
     /** Maximum working long side for local crop (e.g., 768 or 256 for <512 KB mode). */
     int32_t maxWorkingSide;
-    /** Minimum half-window radius in source pixels (default 256). */
+    /** Minimum half-window radius in source pixels (default 280). */
     int32_t minRadius;
-    /** Maximum half-window radius in source pixels (default 480). */
+    /** Maximum half-window radius in source pixels (default 720). */
     int32_t maxRadius;
-    /** Radius fraction of min(srcWidth, srcHeight) before clamping (default 0.50). */
+    /** Radius fraction of min(srcWidth, srcHeight) before clamping (default 0.65). */
     float radiusRatio;
     /** Score threshold for local pass (<= 0 defaults to 0.28). */
     float scoreThreshold;
@@ -147,9 +147,9 @@ static inline BubbleDetectConfigC bubbleDetectConfigDefault(void) {
 static inline BubbleLocalConfigC bubbleLocalConfigDefault(void) {
     BubbleLocalConfigC cfg;
     cfg.maxWorkingSide = 768;
-    cfg.minRadius = 256;
-    cfg.maxRadius = 480;
-    cfg.radiusRatio = 0.50f;
+    cfg.minRadius = 280;
+    cfg.maxRadius = 720;
+    cfg.radiusRatio = 0.65f;
     cfg.scoreThreshold = 0.28f;
     cfg.readingDirection = BUBBLE_DIR_RTL;
     cfg.allowSilent = 0;

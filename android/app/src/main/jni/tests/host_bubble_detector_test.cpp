@@ -2372,9 +2372,19 @@ static bool testDefaultAllowSilentZeroRejectsHollowCircleKeepsSingleSymbol() {
     const BubbleLocalConfigC defLocal = bubbleLocalConfigDefault();
     CHECK(defDetect.allowSilent == 0u, "bubbleDetectConfigDefault().allowSilent must default to 0");
     CHECK(defLocal.allowSilent == 0u, "bubbleLocalConfigDefault().allowSilent must default to 0");
-    CHECK(defLocal.maxRadius == 480, "bubbleLocalConfigDefault().maxRadius must default to 480, got %d", defLocal.maxRadius);
-    CHECK(fabsf(defLocal.radiusRatio - 0.50f) < 1e-5f,
-          "bubbleLocalConfigDefault().radiusRatio must default to 0.50, got %.3f", defLocal.radiusRatio);
+    CHECK(defLocal.minRadius == 280, "bubbleLocalConfigDefault().minRadius must default to 280, got %d", defLocal.minRadius);
+    CHECK(defLocal.maxRadius == 720, "bubbleLocalConfigDefault().maxRadius must default to 720, got %d", defLocal.maxRadius);
+    CHECK(fabsf(defLocal.radiusRatio - 0.65f) < 1e-5f,
+          "bubbleLocalConfigDefault().radiusRatio must default to 0.65, got %.3f", defLocal.radiusRatio);
+    const BubbleRegionC expandedLocal = computeLocalBubbleBounds(
+        800.0f, 1200.0f, 1600, 2400, defLocal.minRadius, defLocal.maxRadius, defLocal.radiusRatio);
+    CHECK(expandedLocal.sx == 80 && expandedLocal.sy == 480 && expandedLocal.sw == 1440 && expandedLocal.sh == 1440,
+          "expanded local bounds expected (80,480,1440,1440), got (%d,%d,%d,%d)",
+          expandedLocal.sx, expandedLocal.sy, expandedLocal.sw, expandedLocal.sh);
+    const BubbleRegionC fallbackRatio = computeLocalBubbleBounds(400.0f, 600.0f, 800, 1200, 0, 720, 0.0f);
+    CHECK(fallbackRatio.sw == 800 && fallbackRatio.sh == 1040,
+          "computeLocalBubbleBounds fallback ratio=0.65 expected 800x1040, got %dx%d",
+          fallbackRatio.sw, fallbackRatio.sh);
 
     // 1) 0-stroke pure hollow geometric circle (thin pen outline, areaFraction ~ 0.055 inside [0.002, 0.08], stdDev < 14) ->
     //    rejected under default allowSilent=0 (both full & local), accepted only if allowSilent=1.
@@ -3006,6 +3016,50 @@ static bool testV442R1InnerRoiVsPhysicalEdgeSplit() {
           "R1 physPage detect failed");
     CHECK(count == 0,
           "R1: real physical-edge 0.78-span (>0.62) cut must remain strictly rejected, got count=%d", count);
+
+    // Mixed border touch (physBt != 0 && innerRoiBt != 0):
+    // ROI [0..800) x [400..1200) on 1600x2400 page -> physEdgeMask == 1 (left physical only; bottom y=1200 is inner ROI cut).
+    // (A) Bright left-bleed bubble touching BOTH left physical edge (x=0, physBt=1) AND bottom inner ROI cut (y=1200,
+    //     innerRoiBt=8) with valid physical span (240/800=0.30 <= 0.62), high closure (>= 0.72), and 1 centered glyph:
+    //     MUST take the physical-edge branch (passesWhiteBubbleTextGate), NOT the physBt==0 && innerRoiBt!=0 branch!
+    TestImage mixedSingle;
+    CHECK(mixedSingle.init(1600, 2400, 248), "R1 mixedSingle init failed");
+    mixedSingle.outlineRect(0, 960, 220, 300, 8, 10);
+    mixedSingle.fillRect(0, 968, 8, 292, 248);  // Open left physical bleed at x=0; y=1200 is clipped by inner ROI bottom
+    mixedSingle.fillRect(96, 1054, 18, 46, 10);  // Single strictly detached centered glyph inside [0..212) x [968..1200)
+
+    BubbleDetectConfigC mixedRoiCfg = bubbleDetectConfigDefault();
+    mixedRoiCfg.maxWorkingSide = 768;
+    mixedRoiCfg.roiX = 0;
+    mixedRoiCfg.roiY = 400;
+    mixedRoiCfg.roiW = 800;
+    mixedRoiCfg.roiH = 800;
+    count = 0;
+    CHECK(detectBubblesRgba(mixedSingle.rgba, mixedSingle.width, mixedSingle.height, mixedSingle.stride,
+                            1600.0f, 2400.0f, &mixedRoiCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "R1 mixedSingle detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "R1: mixed physBt!=0 && innerRoiBt!=0 single-centered-symbol bleed bubble must pass physical branch (Web 1:1), got count=%d",
+          count);
+
+    // (B) Mixed border bubble exceeding physical 0.62 span cap (592/800=0.74 > 0.62, even though <= 0.86 inner ROI cap
+    //     and carrying dense multi-stroke text) MUST still be rejected by the physical 5-gate!
+    TestImage mixedTall;
+    CHECK(mixedTall.init(1600, 2400, 248), "R1 mixedTall init failed");
+    mixedTall.outlineRect(0, 608, 220, 660, 8, 10);
+    mixedTall.fillRect(0, 616, 8, 644, 248);
+    for (int32_t row = 0; row < 8; ++row) {
+        mixedTall.fillRect(34, 650 + row * 68, 22, 34, 10);
+        mixedTall.fillRect(94, 650 + row * 68, 22, 34, 10);
+        mixedTall.fillRect(154, 650 + row * 68, 22, 34, 10);
+    }
+    count = 0;
+    CHECK(detectBubblesRgba(mixedTall.rgba, mixedTall.width, mixedTall.height, mixedTall.stride,
+                            1600.0f, 2400.0f, &mixedRoiCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "R1 mixedTall detect failed");
+    CHECK(count == 0,
+          "R1: mixed physBt!=0 && innerRoiBt!=0 bubble exceeding 0.62 physical span must remain rejected, got count=%d",
+          count);
 
     return true;
 }

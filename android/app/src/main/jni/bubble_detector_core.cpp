@@ -1542,9 +1542,10 @@ static BubbleStatusC detectWhiteBubbles(
         if (!silent) {
             const DetachedStrokeStats detached = countDetachedTextStrokes(
                 c, scratchInside, labelsBuf, barrier, gray, width, height);
-            if (innerRoiBt != 0u) {
-                // R1 strict anti-background / anti-single-symbol gate on inner ROI cut edges:
-                // bypasses passesWhiteBubbleTextGate's single-centered-symbol shortcut intentionally.
+            if (physBt == 0u && innerRoiBt != 0u) {
+                // R1 strict anti-background / anti-single-symbol gate on inner-only ROI cut edges:
+                // bypasses passesWhiteBubbleTextGate's single-centered-symbol shortcut intentionally,
+                // while mixed borders (physBt != 0 && innerRoiBt != 0) preserve v4.4.1 physical 5-gate.
                 if (detached.total < 2 || !(text.score >= 0.18)) {
                     continue;
                 }
@@ -2097,9 +2098,9 @@ BubbleRegionC computeLocalBubbleBounds(
     BubbleRegionC out = {0, 0, 0, 0};
     if (width <= 0 || height <= 0) return out;
 
-    const int32_t safeMinR = minRadius > 0 ? minRadius : 256;
+    const int32_t safeMinR = minRadius > 0 ? minRadius : 280;
     const int32_t safeMaxR = maxRadius >= safeMinR ? maxRadius : safeMinR;
-    const double safeRatio = (isfinite(ratio) && ratio > 0.0f) ? static_cast<double>(ratio) : 0.50;
+    const double safeRatio = (isfinite(ratio) && ratio > 0.0f) ? static_cast<double>(ratio) : 0.65;
     const int32_t minDim = minI32(width, height);
     const int32_t radius = maxI32(
         safeMinR, minI32(safeMaxR, roundToI32(safeRatio * static_cast<double>(minDim))));

@@ -407,6 +407,60 @@ internal object BubbleGeometry {
     }
 
     /**
+     * Returns `true` when [bubble] exceeds Stage-2 oversized thresholds (`longSide > 0.72 * pageMinSide`
+     * or `area > 28%` of page area), 1:1 aligned with Web `NaturalBubbleStickerEngine.ts`.
+     */
+    fun isOversizedBubble(
+        bubble: BubbleCandidate,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): Boolean {
+        if (effectiveW <= 0 || effectiveH <= 0) return false
+        val pageMinSide = min(effectiveW, effectiveH).toFloat()
+        val pageArea = effectiveW.toFloat() * effectiveH.toFloat()
+        val bw = max(0f, bubble.width)
+        val bh = max(0f, bubble.height)
+        return max(bw, bh) > 0.72f * pageMinSide || (bw * bh) > 0.28f * pageArea
+    }
+
+    /**
+     * Computes the Stage-2 sticker seed point in effective page coordinates, 1:1 aligned with
+     * Web `NaturalBubbleStickerEngine.ts#computeNaturalStickerRoi`:
+     * - Non-oversized bubble interior tap: gentle inward pull `0.70 * tap + 0.30 * bubbleCenter`.
+     * - Oversized bubble OR tap within `margin = max(16f, min(w, h) * 0.20f)` outside [bubble]:
+     *   preserves the raw ([tapX], [tapY]) point.
+     * - Far outside [bubble] (or non-finite tap): falls back to `(bubble.centerX, bubble.centerY)`.
+     */
+    fun computeStickerSeed(
+        bubble: BubbleCandidate,
+        tapX: Float,
+        tapY: Float,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): PointF {
+        if (!tapX.isFinite() || !tapY.isFinite()) {
+            return PointF(bubble.centerX, bubble.centerY)
+        }
+        val isGiant = isOversizedBubble(bubble, effectiveW, effectiveH)
+        if (!isGiant && bubble.contains(tapX, tapY)) {
+            return PointF(
+                0.70f * tapX + 0.30f * bubble.centerX,
+                0.70f * tapY + 0.30f * bubble.centerY,
+            )
+        }
+        val margin = max(16f, min(bubble.width, bubble.height) * 0.20f)
+        val nearBubble = tapX >= bubble.x - margin &&
+            tapX <= bubble.x + bubble.width + margin &&
+            tapY >= bubble.y - margin &&
+            tapY <= bubble.y + bubble.height + margin
+        return if (isGiant || nearBubble) {
+            PointF(tapX, tapY)
+        } else {
+            PointF(bubble.centerX, bubble.centerY)
+        }
+    }
+
+    /**
      * Computes square adaptive ROI `R_roi` in effective page coordinates centered on [bubble]
      * (`span = max(bw, bh) * 1.48`), matching the BubbleMicroUNet v2.2 training framing.
      *
@@ -432,14 +486,12 @@ internal object BubbleGeometry {
         val effHf = max(1f, effectiveH.toFloat())
         val pageMinSide = max(64f, min(effectiveW, effectiveH).toFloat())
         val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
-        val pageArea = effWf * effHf
 
         var span = (max(bw, bh) * scaleMul).coerceIn(48f, maxPageSpan)
         var cx = bubble.centerX.coerceIn(0f, effWf)
         var cy = bubble.centerY.coerceIn(0f, effHf)
 
-        val isOversized = max(bw, bh) > 0.72f * pageMinSide || (bw * bh) > 0.28f * pageArea
-        if (isOversized) {
+        if (isOversizedBubble(bubble, effectiveW, effectiveH)) {
             val cappedSpan = max(48f, 0.74f * pageMinSide)
             span = min(span, cappedSpan)
             if (tapX.isFinite() && tapY.isFinite()) {

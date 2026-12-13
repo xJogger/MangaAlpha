@@ -898,23 +898,19 @@ internal class BubbleDetectionCoordinator(
         if (effW <= 0 || effH <= 0) return null
 
         return withContext(workerDispatcher) {
-            val insideBubble = bubble.contains(hit.effectiveX, hit.effectiveY)
-            val seedX = if (insideBubble) {
-                0.70f * hit.effectiveX + 0.30f * bubble.centerX
-            } else {
-                bubble.centerX
-            }
-            val seedY = if (insideBubble) {
-                0.70f * hit.effectiveY + 0.30f * bubble.centerY
-            } else {
-                bubble.centerY
-            }
+            val seed = BubbleGeometry.computeStickerSeed(
+                bubble = bubble,
+                tapX = hit.effectiveX,
+                tapY = hit.effectiveY,
+                effectiveW = effW,
+                effectiveH = effH,
+            )
             var roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(
                 bubble = bubble,
                 effectiveW = effW,
                 effectiveH = effH,
-                tapX = seedX,
-                tapY = seedY,
+                tapX = hit.effectiveX,
+                tapY = hit.effectiveY,
             )
 
             fun runMaskPass(roiRect: RectF): BubbleMaskPrediction? {
@@ -926,9 +922,9 @@ internal class BubbleDetectionCoordinator(
                 ) ?: return null
                 return try {
                     if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
-                    val tapX256 = ((seedX - roiRect.left) * BubbleDetectorNative.MASK_SIDE / roiRect.width())
+                    val tapX256 = ((seed.x - roiRect.left) * BubbleDetectorNative.MASK_SIDE / roiRect.width())
                         .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
-                    val tapY256 = ((seedY - roiRect.top) * BubbleDetectorNative.MASK_SIDE / roiRect.height())
+                    val tapY256 = ((seed.y - roiRect.top) * BubbleDetectorNative.MASK_SIDE / roiRect.height())
                         .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
                     val validBounds = BubbleGeometry.computeValidMaskBounds256(
                         roiRect = roiRect,

@@ -1841,24 +1841,28 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
-    fun stage2GentleInwardSeedPullAndDualWall165xRecenterTowardBubbleCenter() = runBlocking {
+    fun stage2GiantBubblePreservesRawTapAndDualWall165xRecenterTowardBubbleCenter() = runBlocking {
         val display = makeDisplayBitmap(Color.WHITE)
         val seenTaps256 = mutableListOf<Pair<Float, Float>>()
         val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
-        // Oversized bubble (width=760 > 0.72*1000) so Pass-1 ROI is shifted away from bubble.center toward tap;
-        // then simulate Pass-1 hitting BOTH left & right inner walls (minX=5, maxX=250) to verify 1.65x + 40% recenter!
+        // Oversized bubble (width=760 > 0.72*1000) keeps raw tap for BOTH seed and ROI recentering
+        // (exact 0.45 * center + 0.55 * tap, NEVER double-pulled to 0.615 / 0.385);
+        // then Pass-1 hitting BOTH left & right inner walls (minX=5, maxX=250) verifies 1.65x + 40% recenter!
         val oversizedBubble = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
         val tapX = 220f
         val tapY = 440f
-        val expectedSeedX = 0.70f * tapX + 0.30f * oversizedBubble.centerX
-        val expectedSeedY = 0.70f * tapY + 0.30f * oversizedBubble.centerY
+        val expectedSeed = BubbleGeometry.computeStickerSeed(oversizedBubble, tapX, tapY, 1000, 1500)
+        assertEquals("Giant bubble must keep raw tapX", tapX, expectedSeed.x, 1e-4f)
+        assertEquals("Giant bubble must keep raw tapY", tapY, expectedSeed.y, 1e-4f)
         val expectedPass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
             bubble = oversizedBubble,
             effectiveW = 1000,
             effectiveH = 1500,
-            tapX = expectedSeedX,
-            tapY = expectedSeedY,
+            tapX = tapX,
+            tapY = tapY,
         )
+        assertEquals(0.45f * oversizedBubble.centerX + 0.55f * tapX, expectedPass1Roi.centerX(), 1e-2f)
+        assertEquals(0.45f * oversizedBubble.centerY + 0.55f * tapY, expectedPass1Roi.centerY(), 1e-2f)
         val expectedPass2Roi = BubbleGeometry.computeExpandedRoiOnWallHit(
             roiEffective = expectedPass1Roi,
             minX = 5,
@@ -1899,9 +1903,9 @@ class BubbleDetectionCoordinatorTest {
             assertNotNull(maskData)
             assertEquals("Dual-wall hit must trigger strictly 1 retry (2 calls total)", 2, seenTaps256.size)
 
-            // Pass-1 tapX256/tapY256 must use 0.70*tap + 0.30*bubbleCenter (NOT raw tap).
-            val expTap1X = ((expectedSeedX - expectedPass1Roi.left) * 256f / expectedPass1Roi.width()).coerceIn(0f, 255f)
-            val expTap1Y = ((expectedSeedY - expectedPass1Roi.top) * 256f / expectedPass1Roi.height()).coerceIn(0f, 255f)
+            // Pass-1 tapX256/tapY256 must map the raw tap (NOT 0.70*tap + 0.30*center) inside the 0.45c + 0.55tap ROI.
+            val expTap1X = ((tapX - expectedPass1Roi.left) * 256f / expectedPass1Roi.width()).coerceIn(0f, 255f)
+            val expTap1Y = ((tapY - expectedPass1Roi.top) * 256f / expectedPass1Roi.height()).coerceIn(0f, 255f)
             assertEquals(expTap1X, seenTaps256[0].first, 1e-2f)
             assertEquals(expTap1Y, seenTaps256[0].second, 1e-2f)
 
@@ -1909,6 +1913,121 @@ class BubbleDetectionCoordinatorTest {
             assertEquals(expectedPass2Roi.width(), maskData!!.roiEffective.width(), 1e-2f)
             assertEquals(expectedPass2Roi.centerX(), maskData.roiEffective.centerX(), 1e-2f)
             assertEquals(expectedPass2Roi.centerY(), maskData.roiEffective.centerY(), 1e-2f)
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun stage2ComputeStickerSeedFourCasesParityInCoordinator() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenTaps256 = mutableListOf<Pair<Float, Float>>()
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, tx256, ty256, _, allowModel, _ ->
+            seenTaps256.add(tx256 to ty256)
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 40,
+                minY = 40,
+                maxX = 216,
+                maxY = 216,
+                area = 176 * 176,
+                usedMicroUNet = allowModel,
+            )
+        }
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // Case 1: Normal bubble interior tap -> 0.70 * tap + 0.30 * bubbleCenter inward pull.
+            val normalBubble = BubbleCandidate(200f, 300f, 200f, 160f, 0.91f, BubbleKind.NORMAL_LIGHT)
+            val normalTapX = 220f
+            val normalTapY = 340f
+            seenTaps256.clear()
+            val normalMask = coordinator.predictNaturalStickerMask(
+                makeHit(normalTapX, normalTapY, display),
+                normalBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(normalMask)
+            assertEquals(1, seenTaps256.size)
+            assertEquals(normalBubble.centerX, normalMask!!.roiEffective.centerX(), 1e-2f)
+            assertEquals(normalBubble.centerY, normalMask.roiEffective.centerY(), 1e-2f)
+            val expNormalSeedX = 0.70f * normalTapX + 0.30f * normalBubble.centerX
+            val expNormalSeedY = 0.70f * normalTapY + 0.30f * normalBubble.centerY
+            assertEquals(
+                ((expNormalSeedX - normalMask.roiEffective.left) * 256f / normalMask.roiEffective.width()).coerceIn(0f, 255f),
+                seenTaps256[0].first,
+                1e-2f,
+            )
+            assertEquals(
+                ((expNormalSeedY - normalMask.roiEffective.top) * 256f / normalMask.roiEffective.height()).coerceIn(0f, 255f),
+                seenTaps256[0].second,
+                1e-2f,
+            )
+
+            // Case 2: Giant bubble interior tap -> raw tap preserved & ROI center exact 0.45 * center + 0.55 * tap.
+            val giantBubble = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
+            val giantTapX = 220f
+            val giantTapY = 440f
+            seenTaps256.clear()
+            val giantMask = coordinator.predictNaturalStickerMask(
+                makeHit(giantTapX, giantTapY, display),
+                giantBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(giantMask)
+            assertEquals(1, seenTaps256.size)
+            assertEquals(0.45f * giantBubble.centerX + 0.55f * giantTapX, giantMask!!.roiEffective.centerX(), 1e-2f)
+            assertEquals(0.45f * giantBubble.centerY + 0.55f * giantTapY, giantMask.roiEffective.centerY(), 1e-2f)
+            assertEquals(
+                ((giantTapX - giantMask.roiEffective.left) * 256f / giantMask.roiEffective.width()).coerceIn(0f, 255f),
+                seenTaps256[0].first,
+                1e-2f,
+            )
+            assertEquals(
+                ((giantTapY - giantMask.roiEffective.top) * 256f / giantMask.roiEffective.height()).coerceIn(0f, 255f),
+                seenTaps256[0].second,
+                1e-2f,
+            )
+
+            // Case 3: Tap outside normal bubble within margin (margin = max(16, 160*0.20) = 32px) -> preserves raw tap.
+            val nearTapX = 176f // 24px left of normalBubble.x = 200f (<= 32px margin)
+            val nearTapY = 380f
+            seenTaps256.clear()
+            val nearMask = coordinator.predictNaturalStickerMask(
+                makeHit(nearTapX, nearTapY, display),
+                normalBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(nearMask)
+            assertEquals(1, seenTaps256.size)
+            assertEquals(
+                ((nearTapX - nearMask!!.roiEffective.left) * 256f / nearMask.roiEffective.width()).coerceIn(0f, 255f),
+                seenTaps256[0].first,
+                1e-2f,
+            )
+            assertEquals(
+                ((nearTapY - nearMask.roiEffective.top) * 256f / nearMask.roiEffective.height()).coerceIn(0f, 255f),
+                seenTaps256[0].second,
+                1e-2f,
+            )
+
+            // Case 4: Tap far outside normal bubble (beyond 32px margin) -> falls back to bubble.center (128, 128).
+            seenTaps256.clear()
+            val farMask = coordinator.predictNaturalStickerMask(
+                makeHit(820f, 1200f, display),
+                normalBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(farMask)
+            assertEquals(1, seenTaps256.size)
+            assertEquals(128f, seenTaps256[0].first, 1e-2f)
+            assertEquals(128f, seenTaps256[0].second, 1e-2f)
         } finally {
             display.releaseOwner()
         }

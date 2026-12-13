@@ -464,9 +464,15 @@ class AndroidInvariantsGateTest {
         assertTrue("Expected BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f", unetH.contains("BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f"))
         assertTrue("Expected BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u", unetH.contains("BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u"))
 
-        // 2. bubble_micro_unet_core.cpp: bot dilations (2, 4), double centroid division (no 64-bit int div),
-        //    Patch #3 internal bold text exemption, R4 neck thresholds (1.25/2.89/10.24), R5 burst/fillToBox gates.
+        // 2. bubble_micro_unet_core.cpp: clang FP contract(off) for arm64 0-ULP parity, bot dilations (2, 4),
+        //    double centroid division (no 64-bit int div), Patch #3 internal bold text exemption,
+        //    R4 neck thresholds (1.25/2.89/10.24), R5 burst/fillToBox gates.
         val unetCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_micro_unet_core.cpp").readText(Charsets.UTF_8))
+        assertTrue(
+            "bubble_micro_unet_core.cpp must disable clang FP contraction (#pragma clang fp contract(off)) for arm64 0-ULP parity",
+            unetCpp.contains("#if defined(__clang__)") &&
+                unetCpp.contains("#pragma clang fp contract(off)"),
+        )
         assertTrue(
             "Bottleneck DSResBlocks must use dilations (2, 4)",
             unetCpp.contains("runRes(workA, 128, 16, 16, 2, workB)") &&
@@ -500,18 +506,37 @@ class AndroidInvariantsGateTest {
                 unetCpp.contains("coreCompactness >= 0.22f"),
         )
 
-        // 3. bubble_detector_core.cpp: R1 physBt vs innerRoiBt split with hard text gate on innerRoiBt != 0u.
+        // 3. bubble_detector_core.{h,cpp} & bubble_detector_jni.cpp:
+        //    R1 physBt vs innerRoiBt split with hard text gate ONLY on physBt == 0u && innerRoiBt != 0u,
+        //    plus expanded detectLocalSeed defaults (280 / 720 / 0.65f).
+        val detH = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_core.h").readText(Charsets.UTF_8))
+        assertTrue(
+            "bubbleLocalConfigDefault must expand to minRadius=280, maxRadius=720, radiusRatio=0.65f",
+            detH.contains("cfg.minRadius = 280;") &&
+                detH.contains("cfg.maxRadius = 720;") &&
+                detH.contains("cfg.radiusRatio = 0.65f;"),
+        )
+        val detJni = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_jni.cpp").readText(Charsets.UTF_8))
+        assertTrue(
+            "detectLocalNative must reuse bubbleLocalConfigDefault() without hardcoded legacy radius overrides",
+            detJni.contains("bubbleLocalConfigDefault()") &&
+                !detJni.contains("cfg.minRadius") &&
+                !detJni.contains("cfg.maxRadius") &&
+                !detJni.contains("cfg.radiusRatio"),
+        )
         val detCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_core.cpp").readText(Charsets.UTF_8))
         assertTrue(
             "detectWhiteBubbles must split physBt and innerRoiBt",
             detCpp.contains("physBt") && detCpp.contains("innerRoiBt"),
         )
         assertTrue(
-            "detectWhiteBubbles must enforce detached.total < 2 || !(text.score >= 0.18) on innerRoiBt != 0u",
-            detCpp.contains("innerRoiBt != 0u") && detCpp.contains("detached.total < 2 || !(text.score >= 0.18)"),
+            "detectWhiteBubbles must enforce detached.total < 2 || !(text.score >= 0.18) ONLY on physBt == 0u && innerRoiBt != 0u",
+            Regex("""if\s*\(\s*physBt\s*==\s*0u\s*&&\s*innerRoiBt\s*!=\s*0u\s*\)[\s\S]{0,160}?detached\.total\s*<\s*2\s*\|\|\s*!\(text\.score\s*>=\s*0\.18\)""")
+                .containsMatchIn(detCpp),
         )
 
-        // 4. BubbleGeometry.kt: R1 FastROI defaults (280/720/0.65f) & R2/R3 thresholds (0.72/0.28/0.74/0.45/0.55, <=6/>=249, 1.46/1.65/0.40).
+        // 4. BubbleGeometry.kt: R1 FastROI defaults (280/720/0.65f), unified isOversizedBubble & computeStickerSeed,
+        //    and R2/R3 thresholds (0.72/0.28/0.74/0.45/0.55, <=6/>=249, 1.46/1.65/0.40).
         val geomKt = stripCLikeComments(
             File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleGeometry.kt").readText(Charsets.UTF_8),
         )
@@ -522,9 +547,19 @@ class AndroidInvariantsGateTest {
                 geomKt.contains("ratio: Float = 0.65f"),
         )
         assertTrue(
-            "computeAdaptiveStickerRoi must enforce 0.72/0.28/0.74/0.45/0.55 R2/R3 thresholds",
-            geomKt.contains("0.72f * pageMinSide") &&
+            "BubbleGeometry must define unified isOversizedBubble and computeStickerSeed (0.70/0.30 inside, raw on giant or margin)",
+            geomKt.contains("fun isOversizedBubble(") &&
+                geomKt.contains("fun computeStickerSeed(") &&
+                geomKt.contains("0.72f * pageMinSide") &&
                 geomKt.contains("0.28f * pageArea") &&
+                geomKt.contains("0.70f * tapX + 0.30f * bubble.centerX") &&
+                geomKt.contains("0.70f * tapY + 0.30f * bubble.centerY") &&
+                geomKt.contains("max(16f, min(bubble.width, bubble.height) * 0.20f)"),
+        )
+        assertTrue(
+            "computeAdaptiveStickerRoi must reuse isOversizedBubble and enforce 0.74/0.45/0.55 R2/R3 thresholds",
+            Regex("""fun\s+computeAdaptiveStickerRoi\([\s\S]{0,900}?isOversizedBubble\(bubble,\s*effectiveW,\s*effectiveH\)""")
+                .containsMatchIn(geomKt) &&
                 geomKt.contains("0.74f * pageMinSide") &&
                 geomKt.contains("0.45f") &&
                 geomKt.contains("0.55f"),
@@ -539,14 +574,16 @@ class AndroidInvariantsGateTest {
                 geomKt.contains("0.40f"),
         )
 
-        // 5. BubbleDetectionCoordinator.kt: gentle 0.70/0.30 seed pull + forwards bubbleCenterX/Y to computeExpandedRoiOnWallHit.
+        // 5. BubbleDetectionCoordinator.kt: delegates seed calculation to BubbleGeometry.computeStickerSeed,
+        //    passes raw tapX/tapY to computeAdaptiveStickerRoi, and forwards bubbleCenterX/Y to computeExpandedRoiOnWallHit.
         val coordKt = stripCLikeComments(
             File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt").readText(Charsets.UTF_8),
         )
         assertTrue(
-            "predictNaturalStickerMask must apply 0.70/0.30 gentle inward seed pull",
-            coordKt.contains("0.70f * hit.effectiveX + 0.30f * bubble.centerX") &&
-                coordKt.contains("0.70f * hit.effectiveY + 0.30f * bubble.centerY"),
+            "predictNaturalStickerMask must delegate to BubbleGeometry.computeStickerSeed and pass raw hit coordinates to computeAdaptiveStickerRoi",
+            coordKt.contains("BubbleGeometry.computeStickerSeed(") &&
+                Regex("""BubbleGeometry\.computeAdaptiveStickerRoi\([\s\S]{0,200}?tapX\s*=\s*hit\.effectiveX[\s\S]{0,80}?tapY\s*=\s*hit\.effectiveY""")
+                    .containsMatchIn(coordKt),
         )
         assertTrue(
             "predictNaturalStickerMask must pass bubbleCenterX/Y to computeExpandedRoiOnWallHit",

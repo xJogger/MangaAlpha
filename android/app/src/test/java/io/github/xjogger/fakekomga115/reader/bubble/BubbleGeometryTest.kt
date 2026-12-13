@@ -488,6 +488,60 @@ class BubbleGeometryTest {
     }
 
     @Test
+    fun stage2IsOversizedBubbleAndComputeStickerSeedAlignWithWebContract() {
+        val effW = 1000
+        val effH = 1500
+        // Boundary checks for isOversizedBubble (0.72 * 1000 = 720, 0.28 * 1_500_000 = 420_000)
+        val normalBoundary = BubbleCandidate(100f, 200f, 720f, 500f, 0.9f, BubbleKind.NORMAL_LIGHT)
+        val oversizedBySide = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
+        val oversizedByArea = BubbleCandidate(150f, 200f, 650f, 650f, 0.88f, BubbleKind.NORMAL_LIGHT)
+        assertEquals(false, BubbleGeometry.isOversizedBubble(normalBoundary, effW, effH))
+        assertEquals(true, BubbleGeometry.isOversizedBubble(oversizedBySide, effW, effH))
+        assertEquals(true, BubbleGeometry.isOversizedBubble(oversizedByArea, effW, effH))
+        assertEquals(false, BubbleGeometry.isOversizedBubble(oversizedBySide, 0, effH))
+
+        // 1. Normal bubble interior tap -> gentle 0.70 * tap + 0.30 * bubbleCenter pull.
+        val normal = BubbleCandidate(200f, 300f, 200f, 160f, 0.9f, BubbleKind.NORMAL_LIGHT)
+        val insideSeed = BubbleGeometry.computeStickerSeed(normal, 230f, 330f, effW, effH)
+        assertEquals(0.70f * 230f + 0.30f * normal.centerX, insideSeed.x, 1e-3f)
+        assertEquals(0.70f * 330f + 0.30f * normal.centerY, insideSeed.y, 1e-3f)
+
+        // 2. Giant bubble tap -> preserves raw (tapX, tapY) without 0.70/0.30 inward pull.
+        val giantInsideSeed = BubbleGeometry.computeStickerSeed(oversizedBySide, 220f, 440f, effW, effH)
+        assertEquals(220f, giantInsideSeed.x, 1e-4f)
+        assertEquals(440f, giantInsideSeed.y, 1e-4f)
+        val giantAreaSeed = BubbleGeometry.computeStickerSeed(oversizedByArea, 260f, 310f, effW, effH)
+        assertEquals(260f, giantAreaSeed.x, 1e-4f)
+        assertEquals(310f, giantAreaSeed.y, 1e-4f)
+
+        // 3. Tap outside normal bubble within margin = max(16f, min(w, h) * 0.20f) -> preserves raw tap.
+        // normal: min(200, 160) * 0.20 = 32f -> x in [168..432], y in [268..492].
+        val nearEdgeSeed = BubbleGeometry.computeStickerSeed(normal, 170f, 380f, effW, effH)
+        assertEquals(170f, nearEdgeSeed.x, 1e-4f)
+        assertEquals(380f, nearEdgeSeed.y, 1e-4f)
+        val nearCornerSeed = BubbleGeometry.computeStickerSeed(normal, 432f, 492f, effW, effH)
+        assertEquals(432f, nearCornerSeed.x, 1e-4f)
+        assertEquals(492f, nearCornerSeed.y, 1e-4f)
+
+        // Tiny bubble exercises the 16f minimum margin floor: min(50, 40) * 0.20 = 8 < 16 -> margin = 16f.
+        val tiny = BubbleCandidate(200f, 300f, 50f, 40f, 0.9f, BubbleKind.NORMAL_LIGHT)
+        val tinyNearSeed = BubbleGeometry.computeStickerSeed(tiny, 185f, 320f, effW, effH)
+        assertEquals(185f, tinyNearSeed.x, 1e-4f)
+        assertEquals(320f, tinyNearSeed.y, 1e-4f)
+        val tinyOutsideSeed = BubbleGeometry.computeStickerSeed(tiny, 183f, 320f, effW, effH)
+        assertEquals(tiny.centerX, tinyOutsideSeed.x, 1e-4f)
+        assertEquals(tiny.centerY, tinyOutsideSeed.y, 1e-4f)
+
+        // 4. Far outside normal bubble (beyond margin) or non-finite tap -> falls back to bubble.center.
+        val farSeed = BubbleGeometry.computeStickerSeed(normal, 167f, 380f, effW, effH)
+        assertEquals(normal.centerX, farSeed.x, 1e-4f)
+        assertEquals(normal.centerY, farSeed.y, 1e-4f)
+        val nanSeed = BubbleGeometry.computeStickerSeed(normal, Float.NaN, 380f, effW, effH)
+        assertEquals(normal.centerX, nanSeed.x, 1e-4f)
+        assertEquals(normal.centerY, nanSeed.y, 1e-4f)
+    }
+
+    @Test
     fun stage2WallHitExpands146xSingleWallAnd165xDualWallWith40PercentCenterPull() {
         val effW = 1000
         val effH = 1500
