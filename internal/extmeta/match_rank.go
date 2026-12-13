@@ -221,8 +221,9 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 	allSourceTitles = append(allSourceTitles, plan.rawInputs...)
 	allSourceTitles = append(allSourceTitles, cleanedTitles...)
 
+	var parenDerived map[string]bool
 	if gallery {
-		parenDerived := make(map[string]bool)
+		parenDerived = make(map[string]bool)
 		// Pass 1: parse bracketed/parenthesized inputs first so parenthesized publication
 		// sources stay strictly isolated in parenContextKeys and never leak into primaryCoreKeys.
 		for _, title := range allSourceTitles {
@@ -288,6 +289,59 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 					addRecallQuery(variant, false)
 				}
 			}
+		}
+	}
+
+	// 3. Supplemental micro-model tokenization (1A): zero-overhead no-op when
+	//    no MASM model is loaded; preserves exactRawKeys and primaryCoreKeys priority.
+	if bangumi.DefaultMicroEngine() != nil {
+		microInputs := plan.rawInputs
+		if len(microInputs) == 0 {
+			microInputs = cleanedTitles
+		}
+		for _, raw := range microInputs {
+			mp, ok := enrichGalleryPartsWithMicro(raw)
+			if !ok {
+				continue
+			}
+			for _, pc := range mp.parodyParens {
+				pk := cjk.ExactTitleKey(pc)
+				if pk != "" && slices.Contains(plan.primaryCoreKeys, pk) {
+					continue
+				}
+				addParenContext(pc)
+				addRecallQuery(pc, false)
+				if gallery {
+					for _, dk := range galleryParenDerivedKeys(pc) {
+						parenDerived[dk] = true
+					}
+				}
+			}
+			injectMicroTitles := func(vals []string) {
+				for _, t := range vals {
+					for _, part := range splitGalleryBilingualParts(t) {
+						pk := cjk.ExactTitleKey(part)
+						if pk == "" {
+							continue
+						}
+						if slices.Contains(plan.parenContextKeys, pk) || (gallery && parenDerived[pk] && !slices.Contains(plan.primaryCoreKeys, pk)) {
+							continue
+						}
+						addRecallQuery(part, true)
+						if gallery {
+							addPrimaryCoreKey(part)
+						} else {
+							addCoreKey(part)
+						}
+						for _, variant := range bangumi.MagazineIssueQueryVariants(part) {
+							addRecallQuery(variant, false)
+						}
+					}
+				}
+			}
+			injectMicroTitles(mp.titles)
+			injectMicroTitles(mp.altTitles)
+			addAuthorKeys(titleKeys(mp.authors))
 		}
 	}
 

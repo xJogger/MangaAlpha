@@ -2,9 +2,12 @@ package extmeta
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/cjk"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
@@ -157,4 +160,116 @@ func mergeGalleryAliases(existing, additional []database.AlternateTitle) []datab
 		}
 	}
 	return existing
+}
+
+type microGalleryParts struct {
+	titles       []string
+	altTitles    []string
+	authors      []string
+	parodyParens []string
+}
+
+func appendUniqueMicroText(list []string, item string) []string {
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return list
+	}
+	for _, existing := range list {
+		if strings.EqualFold(existing, item) {
+			return list
+		}
+	}
+	return append(list, item)
+}
+
+func isMicroMagazineIssueToken(raw string) bool {
+	if _, ok := bangumi.ExtractMagazineIssue(raw); ok {
+		return true
+	}
+	if _, ok := bangumi.ExtractMagazineIssue("M " + raw); ok {
+		return true
+	}
+	return false
+}
+
+func matchesOutsideParenInner(token string, parenInners []string) bool {
+	tk := cjk.ExactTitleKey(token)
+	if tk == "" {
+		return false
+	}
+	lowerTok := strings.ToLower(token)
+	for _, inner := range parenInners {
+		if ik := cjk.ExactTitleKey(inner); ik != "" && (ik == tk || strings.Contains(ik, tk)) {
+			return true
+		}
+		if strings.Contains(strings.ToLower(inner), lowerTok) {
+			return true
+		}
+	}
+	return false
+}
+
+// enrichGalleryPartsWithMicro extracts supplemental titles, alt-titles, authors/circles,
+// and parenthesized non-issue parody context via bangumi.DefaultMicroEngine() when available.
+// Returns (zero, false) with zero allocation when no micro engine is loaded.
+func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
+	eng := bangumi.DefaultMicroEngine()
+	if eng == nil {
+		return microGalleryParts{}, false
+	}
+	cleaned := firstNonEmpty(StripArchiveExt(raw), strings.TrimSpace(raw))
+	if cleaned == "" {
+		return microGalleryParts{}, false
+	}
+	res := eng.ParseFilename(cleaned)
+	var out microGalleryParts
+	for _, t := range res.Titles {
+		t = strings.TrimSpace(t)
+		if t != "" && !bangumi.IsNoiseBracket(t) && !isGalleryTwoDigitDate(t) {
+			out.titles = appendUniqueMicroText(out.titles, t)
+		}
+	}
+	for _, alt := range res.AltTitles {
+		alt = strings.TrimSpace(alt)
+		if alt != "" && !bangumi.IsNoiseBracket(alt) && !isGalleryTwoDigitDate(alt) {
+			out.altTitles = appendUniqueMicroText(out.altTitles, alt)
+		}
+	}
+	for _, a := range res.Authors {
+		a = strings.TrimSpace(a)
+		if a != "" && !bangumi.IsNoiseBracket(a) && !isGalleryTwoDigitDate(a) {
+			out.authors = appendUniqueMicroText(out.authors, a)
+		}
+	}
+	for _, pub := range res.Publishers {
+		pub = strings.TrimSpace(pub)
+		if pub != "" && !bangumi.IsNoiseBracket(pub) && !isGalleryTwoDigitDate(pub) {
+			out.authors = appendUniqueMicroText(out.authors, pub)
+		}
+	}
+	if len(res.Parodies) > 0 {
+		outsideSquare := gallerySquareBracketRe.ReplaceAllString(cleaned, " ")
+		var parenInners []string
+		for _, m := range galleryParenGroupRe.FindAllStringSubmatch(outsideSquare, -1) {
+			if inner := firstNonEmpty(m[1], m[2]); inner != "" && !slices.Contains(parenInners, inner) {
+				parenInners = append(parenInners, inner)
+			}
+		}
+		if len(parenInners) > 0 {
+			for _, p := range res.Parodies {
+				p = strings.TrimSpace(p)
+				if p == "" || isGalleryNoiseParen(p) || isMicroMagazineIssueToken(p) || galleryTitleEvent.MatchString("("+p+")") {
+					continue
+				}
+				if !matchesOutsideParenInner(p, parenInners) {
+					continue
+				}
+				out.parodyParens = appendUniqueMicroText(out.parodyParens, p)
+			}
+		}
+	}
+	if len(out.titles) == 0 && len(out.altTitles) == 0 && len(out.authors) == 0 && len(out.parodyParens) == 0 {
+		return microGalleryParts{}, false
+	}
+	return out, true
 }
