@@ -1433,13 +1433,13 @@ def _is_uiautomator_cli_teardown_fatal(lines: list[str], idx: int, package: str)
     m_pid = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", line)
     pid = m_pid.group(1) if m_pid else None
     window = []
-    for follow in lines[idx + 1 : idx + 25]:
+    for follow in lines[idx + 1 : idx + 40]:
         if pid is not None:
             m_fpid = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", follow)
             if m_fpid and m_fpid.group(1) != pid:
                 continue
         window.append(follow)
-        if len(window) >= 12:
+        if len(window) >= 16:
             break
     joined = "\n".join(window)
     if package in joined or "io.github.xjogger" in joined:
@@ -1449,6 +1449,29 @@ def _is_uiautomator_cli_teardown_fatal(lines: list[str], idx: int, package: str)
         if m_proc:
             proc_name = m_proc.group(1).strip()
             return proc_name in ("", "null", "(null)", "com.android.commands.uiautomator")
+    # Android 14+ bare CLI app_process (`uiautomator dump`) omits `Process:` and logs only
+    # `AndroidRuntime: PID: <pid>` while shutting down its VM during an incoming accessibility callback.
+    has_bare_pid = any(re.search(r"AndroidRuntime:\s*PID:\s*\d+\s*$", follow) for follow in window)
+    has_a11y_marker = any(
+        tok in joined
+        for tok in (
+            "android.app.UiAutomation",
+            "com.android.commands.uiautomator",
+            "android.accessibilityservice.",
+            "android.view.accessibility.Accessibility",
+        )
+    )
+    if has_bare_pid and has_a11y_marker:
+        return True
+    if pid is not None:
+        prev_same_pid = []
+        for prev in lines[max(0, idx - 25) : idx]:
+            m_ppid = re.match(r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+", prev)
+            if m_ppid and m_ppid.group(1) == pid:
+                prev_same_pid.append(prev)
+        prev_joined = "\n".join(prev_same_pid)
+        if "AccessibilityNodeInfoDumper" in prev_joined or "AndroidRuntime: Shutting down VM" in prev_joined:
+            return has_bare_pid or has_a11y_marker or not window
     return "android.app.UiAutomation" in joined or "com.android.commands.uiautomator" in joined or not window
 
 
@@ -1626,6 +1649,19 @@ def run_self_tests() -> int:
                 u_stats = analyze_logcat(uiauto_teardown, pkg, tail)
                 self.assertEqual(u_stats["fatalExceptions"], 0)
                 self.assertEqual(u_stats["ignoredUiAutomationFatals"], 1)
+
+                uiauto_api34_bare_pid = (
+                    clean_log
+                    + "12-13 17:24:11.040  2631  2631 W AccessibilityNodeInfoDumper: Fetch time: 10ms\n"
+                    + "12-13 17:24:11.042  2631  2631 D AndroidRuntime: Shutting down VM\n"
+                    + "12-13 17:24:11.042  2631  2711 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                    + "12-13 17:24:11.042  2631  2711 E AndroidRuntime: PID: 2631\n"
+                    + "12-13 17:24:11.042  2631  2711 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                    + "12-13 17:24:11.042  2631  2711 E AndroidRuntime: \tat android.accessibilityservice.AccessibilityService$IAccessibilityServiceClientWrapper.lambda$onAccessibilityEvent$2(AccessibilityService.java:2925)\n"
+                )
+                u34_stats = analyze_logcat(uiauto_api34_bare_pid, pkg, tail)
+                self.assertEqual(u34_stats["fatalExceptions"], 0)
+                self.assertEqual(u34_stats["ignoredUiAutomationFatals"], 1)
 
                 uiauto_in_app = (
                     clean_log
