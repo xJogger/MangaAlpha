@@ -638,15 +638,21 @@ def parallel_startup(fixture):
         assert len(first_page_requests) == 1, first_page_requests
         assert sum(url.path == base + "/pages" for url in requests) == 1, "eager page list was fetched twice"
 
-        page.keyboard.press(".")
-        expect(page).to_have_url(re.compile(r"/chapter/3$"))
+        press_chapter_hotkey(page, ".", re.compile(r"/chapter/3$"))
         expect_page(page, 1)
+        expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         with page.expect_response(lambda response: urlsplit(response.url).path == series + "/books"):
             full_list.pop().continue_()
         # The fourth volume was outside the seed and is now available to the mounted viewer.
         chapter_select = page.locator('[aria-labelledby="reader-nav-bar-desktop-chapter-select"]')
-        if not chapter_select.is_visible():
-            page.mouse.click(550, 400)
+        overlay_deadline = time.monotonic() + 6.0
+        last_toggle = None
+        while not chapter_select.is_visible() and time.monotonic() < overlay_deadline:
+            now = time.monotonic()
+            if last_toggle is None or now - last_toggle >= 0.5:
+                page.mouse.click(550, 400)
+                last_toggle = now
+            page.wait_for_timeout(50)
         expect(chapter_select).to_contain_text(third["name"])
         chapter_select.click()
         expect(page.get_by_text("Volume 04.cbz", exact=True)).to_be_visible()
