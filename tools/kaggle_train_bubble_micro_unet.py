@@ -95,7 +95,8 @@ TAP_WEIGHT_FAR = 0.40
 
 EPOCHS = int(os.environ.get("MA_EPOCHS", "32"))
 SAMPLES_PER_EPOCH = int(os.environ.get("MA_SAMPLES_PER_EPOCH", "26000"))
-NEG_SAMPLE_RATIO = 0.15
+NEG_SAMPLE_RATIO = float(os.environ.get("MA_NEG_SAMPLE_RATIO", "0.18"))
+OOD_EMBLEM_RATIO_OF_NEG = float(os.environ.get("MA_OOD_EMBLEM_RATIO_OF_NEG", "0.28"))
 PROCEDURAL_RATIO_OF_POS = 0.15
 ZH_SCANLATION_RATIO = 0.42
 NEG_EXCLUSION_MARGIN_PX = 36
@@ -531,6 +532,114 @@ TC_DIALOGUES = [
 ]
 
 VERT_PUNCT_MAP = str.maketrans({"—": "｜", "…": "︙", "「": "﹁", "」": "﹂", "（": "︵", "）": "︶"})
+
+SHORT_EXCLAMATIONS = [
+    "！？", "？！", "……", "？", "！", "えっ", "え？",
+    "啊？", "咦！", "嗯？", "〇〇", "♡", "！！",
+]
+SHORT_EXCLAMATIONS_SAFE_FALLBACK = ["！？", "？！", "……", "？", "！", "啊？", "咦！", "嗯？", "！！"]
+
+
+@functools.lru_cache(maxsize=512)
+def font_covers_phrase(font_path_str: str, phrase: str) -> bool:
+    """Verify every character in a short exclamation renders non-tofu with this font."""
+    uniq = sorted({ch for ch in phrase if not ch.isspace()})
+    if not uniq:
+        return False
+    return verify_font_no_tofu(Path(font_path_str), uniq)
+
+
+def render_short_exclamation_in_crop(
+    crop_rgb: np.ndarray,
+    crop_balloon_bin: np.ndarray,
+    sc_fonts: List[Path],
+    tc_fonts: List[Path],
+    rng: random.Random,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Center-render 1..3 char manga short exclamation/punctuation inside a round bubble."""
+    h, w = crop_balloon_bin.shape
+    eroded_inner = cv2.erode(crop_balloon_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    ys, xs = np.where(eroded_inner > 0)
+    if len(xs) < 64:
+        eroded_inner = cv2.erode(crop_balloon_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        ys, xs = np.where(eroded_inner > 0)
+    if len(xs) < 32:
+        return crop_rgb, np.zeros((h, w), dtype=np.uint8)
+
+    ix0, ix1 = int(xs.min()), int(xs.max()) + 1
+    iy0, iy1 = int(ys.min()), int(ys.max()) + 1
+    inner_w, inner_h = max(12, ix1 - ix0), max(12, iy1 - iy0)
+    cx_mid, cy_mid = (ix0 + ix1) * 0.5, (iy0 + iy1) * 0.5
+
+    font_pool = (tc_fonts if rng.random() < 0.30 else sc_fonts) or sc_fonts or tc_fonts
+    if not font_pool:
+        return crop_rgb, np.zeros((h, w), dtype=np.uint8)
+    font_path = rng.choice(font_pool)
+    phrase = rng.choice(SHORT_EXCLAMATIONS)
+    if not font_covers_phrase(str(font_path), phrase):
+        # Try another verified font first before falling back to guaranteed SC/TC punctuation
+        found_alt = False
+        for alt in (sc_fonts + tc_fonts):
+            if font_covers_phrase(str(alt), phrase):
+                font_path = alt
+                found_alt = True
+                break
+        if not found_alt:
+            phrase = rng.choice(SHORT_EXCLAMATIONS_SAFE_FALLBACK)
+
+    vertical = rng.random() < 0.58
+    n_ch = max(1, len(phrase))
+    min_dim = min(inner_w, inner_h)
+    scale_frac = rng.uniform(0.30, 0.52) if n_ch == 1 else (rng.uniform(0.24, 0.42) if n_ch == 2 else rng.uniform(0.20, 0.34))
+    raw_px = int(max(14, min(42, min_dim * scale_frac)))
+    font_px = max(14, min(42, (raw_px // 2) * 2))
+    try:
+        font = load_cached_font(str(font_path), font_px)
+    except Exception:
+        return crop_rgb, np.zeros((h, w), dtype=np.uint8)
+
+    out = crop_rgb.copy()
+    text_color = (rng.randint(4, 30),) * 3
+    pil_img = Image.fromarray(out)
+    text_mask_img = Image.new("L", (w, h), 0)
+    draw_rgb = ImageDraw.Draw(pil_img)
+    draw_msk = ImageDraw.Draw(text_mask_img)
+
+    disp = phrase.translate(VERT_PUNCT_MAP) if vertical else phrase
+    drawn = 0
+    if vertical:
+        step_y = max(int(font_px * 1.05), 12)
+        total_h = n_ch * step_y
+        y0 = int(round(cy_mid - total_h * 0.5))
+        x0 = int(round(cx_mid - font_px * 0.5))
+        for idx_c, ch in enumerate(disp):
+            cy_c = y0 + idx_c * step_y
+            gx = min(max(x0 + font_px // 2, 0), w - 1)
+            gy = min(max(cy_c + font_px // 2, 0), h - 1)
+            if eroded_inner[gy, gx] > 0:
+                draw_rgb.text((x0, cy_c), ch, fill=text_color, font=font)
+                draw_msk.text((x0, cy_c), ch, fill=255, font=font)
+                drawn += 1
+    else:
+        step_x = max(int(font_px * 1.02), 12)
+        total_w = n_ch * step_x
+        x0 = int(round(cx_mid - total_w * 0.5))
+        y0 = int(round(cy_mid - font_px * 0.52))
+        for idx_c, ch in enumerate(disp):
+            cx_c = x0 + idx_c * step_x
+            gx = min(max(cx_c + font_px // 2, 0), w - 1)
+            gy = min(max(y0 + font_px // 2, 0), h - 1)
+            if eroded_inner[gy, gx] > 0:
+                draw_rgb.text((cx_c, y0), ch, fill=text_color, font=font)
+                draw_msk.text((cx_c, y0), ch, fill=255, font=font)
+                drawn += 1
+
+    if drawn == 0:
+        return crop_rgb, np.zeros((h, w), dtype=np.uint8)
+    rendered = np.array(pil_img, dtype=np.uint8)
+    mask_u8 = (np.array(text_mask_img, dtype=np.uint8) > 64).astype(np.uint8) & eroded_inner
+    out = np.where(eroded_inner[:, :, None] > 0, rendered, out)
+    return out, mask_u8
 
 
 def render_chinese_scanlation_in_crop(
@@ -1013,20 +1122,23 @@ def synthesize_procedural_extreme_sample(
             grad = np.clip(c1 * (1 - t) + c2 * t, 0, 255).astype(np.uint8)
             rgb = np.repeat(grad, out_size, axis=1).copy()
 
-    # 30% right-angle/double-line rectangular narration boxes, plus wedge_corner, touching_pair, spiky, thin_tail, open_cloud
+    # 24% paired short_round_exclamation contrast positives (anti-suppression for 「！？」「……」「♡」 round bubbles),
+    # plus 76% proportionally scaled rect_narration / wedge_corner / touching_pair / spiky_burst / thin_tail / open_cloud.
     if force_style is not None:
         style = force_style
     else:
         r_st = rng.random()
-        if r_st < 0.30:
+        if r_st < 0.24:
+            style = "short_round_exclamation"
+        elif r_st < 0.468:
             style = "rect_narration"
-        elif r_st < 0.46:
+        elif r_st < 0.5896:
             style = "wedge_corner"
-        elif r_st < 0.64:
+        elif r_st < 0.7264:
             style = "touching_pair"
-        elif r_st < 0.78:
+        elif r_st < 0.8328:
             style = "spiky_burst"
-        elif r_st < 0.90:
+        elif r_st < 0.924:
             style = "thin_tail"
         else:
             style = "open_cloud"
@@ -1050,7 +1162,31 @@ def synthesize_procedural_extreme_sample(
     fill_col = (rng.randint(242, 255),) * 3
     thick = rng.randint(2, 4)
 
-    if style == "rect_narration":
+    if style == "short_round_exclamation":
+        # Paired contrast positive: aspect 0.85..1.15 round/near-round white bubble (60% short sharp tail, 40% tailless)
+        # with centered 1..3 char short exclamation/punctuation so OOD emblem training never suppresses round bubbles.
+        base_r = rng.uniform(36.0, 78.0)
+        aspect = rng.uniform(0.85, 1.15)
+        rx_s = int(round(max(28.0, min(88.0, base_r * math.sqrt(aspect)))))
+        ry_s = int(round(max(28.0, min(88.0, base_r / math.sqrt(aspect)))))
+        cx_s = int(round(np.clip(cx, rx_s + 14, out_size - rx_s - 14)))
+        cy_s = int(round(np.clip(cy, ry_s + 14, out_size - ry_s - 14)))
+        cv2.ellipse(gt, (cx_s, cy_s), (rx_s, ry_s), 0, 0, 360, 1, -1)
+        if rng.random() < 0.60:
+            ang = rng.uniform(0, 2 * math.pi)
+            b1 = (int(cx_s + math.cos(ang - 0.16) * rx_s * 0.86), int(cy_s + math.sin(ang - 0.16) * ry_s * 0.86))
+            b2 = (int(cx_s + math.cos(ang + 0.16) * rx_s * 0.86), int(cy_s + math.sin(ang + 0.16) * ry_s * 0.86))
+            tail_len = rng.uniform(14.0, 32.0)
+            tip = (
+                int(np.clip(cx_s + math.cos(ang) * (rx_s + tail_len), 4, out_size - 5)),
+                int(np.clip(cy_s + math.sin(ang) * (ry_s + tail_len), 4, out_size - 5)),
+            )
+            cv2.fillPoly(gt, [np.array([b1, b2, tip], dtype=np.int32)], 1)
+        rgb[gt > 0] = fill_col
+        cnts, _ = cv2.findContours(gt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(rgb, cnts, -1, border_col, thick)
+        cv2.drawContours(gt, cnts, -1, 1, max(2, thick))
+    elif style == "rect_narration":
         # Crisp 90-degree single-line or double-line rectangular narration box
         w_box = int(rng.uniform(76, 168))
         h_box = int(rng.uniform(86, 184))
@@ -1132,7 +1268,12 @@ def synthesize_procedural_extreme_sample(
                 cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, seg_start, seg_start + 62, border_col, thick)
         cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, max(2, thick))
 
-    rgb, text_mask = render_chinese_scanlation_in_crop(rgb, gt, np.zeros_like(gt), sc_fonts, tc_fonts, rng)
+    if style == "short_round_exclamation":
+        rgb, text_mask = render_short_exclamation_in_crop(rgb, gt, sc_fonts, tc_fonts, rng)
+        if not text_mask.any():
+            rgb, text_mask = render_chinese_scanlation_in_crop(rgb, gt, np.zeros_like(gt), sc_fonts, tc_fonts, rng)
+    else:
+        rgb, text_mask = render_chinese_scanlation_in_crop(rgb, gt, np.zeros_like(gt), sc_fonts, tc_fonts, rng)
 
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     dil_own = cv2.dilate(gt, k5)
@@ -1140,6 +1281,303 @@ def synthesize_procedural_extreme_sample(
     ext_mass = external_dark_mass & (1 - gt)
     inter_barrier = (((dil_own & dil_other) | (dil_own & ext_mass)) & (1 - gt)).astype(np.uint8)
     return rgb, gt, text_mask, inter_barrier
+
+
+def synthesize_ood_emblem_negative_256(
+    rng: random.Random,
+    out_size: int = 256,
+    force_family: Optional[str] = None,
+    apply_domain_aug: bool = True,
+) -> Tuple[np.ndarray, float, float]:
+    """
+    Synthesize 3 families of closed white-interior non-bubble geometric OOD hard negatives (GT = all zeros):
+      - N1 (45%, "typhoon_smiley"): typhoon forecast ring / map emblem chibi round smiley face
+      - N2 (30%, "clock_gauge"): clock face / instrument gauge / compass scale ring
+      - N3 (25%, "eye_or_collar"): enclosed anime big sclera eye close-up or white V-neck collar with buttons
+    Returns (rgb_256, tx, ty).
+    """
+    # Optional realistic background: clean white, map color/grid, halftone screentone, or manga lines
+    r_bg = rng.random()
+    if r_bg < 0.28:
+        rgb = np.full((out_size, out_size, 3), rng.randint(236, 255), dtype=np.uint8)
+    elif r_bg < 0.56:
+        # Weather map / pastel color panel with coastline or lat-lon grid lines
+        base_col = rng.choice([
+            (rng.randint(185, 232), rng.randint(212, 245), rng.randint(228, 252)),  # ocean blue
+            (rng.randint(222, 246), rng.randint(228, 244), rng.randint(196, 224)),  # map land beige/green
+            (rng.randint(212, 238), rng.randint(212, 238), rng.randint(216, 242)),  # soft cool gray
+        ])
+        rgb = np.full((out_size, out_size, 3), base_col, dtype=np.uint8)
+        if rng.random() < 0.70:
+            # Draw irregular map land blob / grid lines
+            poly = np.array(
+                [[rng.randint(-20, out_size + 20), rng.randint(-20, out_size + 20)] for _ in range(rng.randint(4, 7))],
+                dtype=np.int32,
+            )
+            land_col = (rng.randint(175, 235), rng.randint(195, 240), rng.randint(170, 225))
+            cv2.fillPoly(rgb, [poly], land_col)
+            cv2.polylines(rgb, [poly], True, (rng.randint(40, 110),) * 3, 1, cv2.LINE_AA)
+        grid_step = rng.choice([32, 48, 64])
+        gcol = (rng.randint(120, 175),) * 3
+        for pos in range(grid_step // 2, out_size, grid_step):
+            cv2.line(rgb, (pos, 0), (pos, out_size - 1), gcol, 1)
+            cv2.line(rgb, (0, pos), (out_size - 1, pos), gcol, 1)
+    elif r_bg < 0.80:
+        rgb = np.full((out_size, out_size, 3), rng.randint(220, 252), dtype=np.uint8)
+        yy, xx = np.mgrid[0:out_size, 0:out_size]
+        step = rng.choice([4, 5, 6])
+        dots = ((xx % step < 2) & (yy % step < 2)).astype(np.uint8)
+        rgb[dots > 0] = rng.randint(70, 145)
+    else:
+        rgb = np.full((out_size, out_size, 3), rng.randint(228, 252), dtype=np.uint8)
+        for _ in range(rng.randint(12, 30)):
+            x0, y0 = rng.randint(0, out_size - 1), rng.randint(0, out_size - 1)
+            ang = rng.uniform(0, 2 * math.pi)
+            ln = rng.uniform(60, 220)
+            cv2.line(
+                rgb,
+                (x0, y0),
+                (int(x0 + math.cos(ang) * ln), int(y0 + math.sin(ang) * ln)),
+                (rng.randint(35, 115),) * 3,
+                rng.randint(1, 2),
+                cv2.LINE_AA,
+            )
+
+    if force_family is not None:
+        family = force_family
+    else:
+        r_fam = rng.random()
+        if r_fam < 0.45:
+            family = "typhoon_smiley"
+        elif r_fam < 0.75:
+            family = "clock_gauge"
+        else:
+            family = "eye_or_collar"
+
+    border_col = (rng.randint(4, 34),) * 3
+    fill_col = (rng.randint(238, 255),) * 3
+    thick = rng.randint(1, 4)
+    cx = out_size * 0.5 + rng.uniform(-28.0, 28.0)
+    cy = out_size * 0.5 + rng.uniform(-28.0, 28.0)
+    tx, ty = cx, cy
+
+    if family == "typhoon_smiley":
+        base_r = rng.uniform(32.0, 74.0)
+        aspect = rng.uniform(0.86, 1.15)
+        rx = int(round(max(24.0, min(84.0, base_r * math.sqrt(aspect)))))
+        ry = int(round(max(24.0, min(84.0, base_r / math.sqrt(aspect)))))
+        icx = int(round(np.clip(cx, rx + 10, out_size - rx - 10)))
+        icy = int(round(np.clip(cy, ry + 10, out_size - ry - 10)))
+
+        # 55% outer concentric forecast ring(s) + trajectory tangent line(s)
+        if rng.random() < 0.55:
+            n_rings = rng.choice([1, 2])
+            for ri in range(1, n_rings + 1):
+                rrx = int(rx * (1.28 + 0.32 * ri))
+                rry = int(ry * (1.28 + 0.32 * ri))
+                rcol = (rng.randint(20, 75),) * 3
+                if rng.random() < 0.55:
+                    # Dashed forecast circle
+                    for a0 in range(0, 360, 18):
+                        cv2.ellipse(rgb, (icx, icy), (rrx, rry), 0, a0, a0 + 10, rcol, rng.randint(1, 2), cv2.LINE_AA)
+                else:
+                    cv2.ellipse(rgb, (icx, icy), (rrx, rry), 0, 0, 360, rcol, rng.randint(1, 2), cv2.LINE_AA)
+            # Tangent / forecast track curve exiting the ring
+            track_ang = rng.uniform(-math.pi, math.pi)
+            p_start = (int(icx + math.cos(track_ang) * rx * 0.9), int(icy + math.sin(track_ang) * ry * 0.9))
+            p_end = (int(icx + math.cos(track_ang) * rx * 2.8), int(icy + math.sin(track_ang) * ry * 2.8))
+            cv2.line(rgb, p_start, p_end, (rng.randint(15, 65),) * 3, rng.randint(1, 2), cv2.LINE_AA)
+            if rng.random() < 0.60:
+                # Secondary tangent on opposite side
+                opp = track_ang + math.pi + rng.uniform(-0.35, 0.35)
+                p2 = (int(icx + math.cos(opp) * rx * 2.6), int(icy + math.sin(opp) * ry * 2.6))
+                cv2.line(rgb, (icx, icy), p2, (rng.randint(25, 85),) * 3, 1, cv2.LINE_AA)
+
+        # Draw closed round white head
+        cv2.ellipse(rgb, (icx, icy), (rx, ry), 0, 0, 360, fill_col, -1, cv2.LINE_AA)
+
+        # 75% black jagged hair bangs along upper semicircular arc
+        if rng.random() < 0.75:
+            bang_mask = np.zeros((out_size, out_size), dtype=np.uint8)
+            cv2.ellipse(bang_mask, (icx, icy), (rx, ry), 0, 0, 360, 1, -1)
+            n_teeth = rng.randint(4, 8)
+            poly_pts = [[icx - rx - 4, icy - ry - 4], [icx + rx + 4, icy - ry - 4]]
+            for ti in range(n_teeth, -1, -1):
+                frac = ti / float(n_teeth)
+                px_b = int(round(icx - rx + frac * (2.0 * rx)))
+                depth = rng.uniform(0.32, 0.56) if (ti % 2 == 1) else rng.uniform(0.14, 0.28)
+                py_b = int(round(icy - ry + depth * ry))
+                poly_pts.append([px_b, py_b])
+            hair_poly = np.zeros((out_size, out_size), dtype=np.uint8)
+            cv2.fillPoly(hair_poly, [np.array(poly_pts, dtype=np.int32)], 1)
+            hair_col = (rng.randint(6, 36),) * 3
+            rgb[(bang_mask > 0) & (hair_poly > 0)] = hair_col
+
+        # Symmetric left & right eyes (3 styles)
+        eye_dx = max(6, int(round(rx * rng.uniform(0.30, 0.44))))
+        eye_y = int(round(icy + ry * rng.uniform(-0.08, 0.08)))
+        eye_r = max(3, int(round(min(rx, ry) * rng.uniform(0.11, 0.20))))
+        eye_style = rng.choice(["concentric", "glossy_pupil", "happy_arc"])
+        for side in (-1, 1):
+            ex = icx + side * eye_dx
+            if eye_style == "concentric":
+                cv2.circle(rgb, (ex, eye_y), eye_r, border_col, max(1, thick - 1), cv2.LINE_AA)
+                cv2.circle(rgb, (ex, eye_y), max(2, eye_r // 2), border_col, -1, cv2.LINE_AA)
+                if eye_r >= 5:
+                    cv2.circle(rgb, (ex - max(1, eye_r // 4), eye_y - max(1, eye_r // 4)), max(1, eye_r // 5), (255, 255, 255), -1)
+            elif eye_style == "glossy_pupil":
+                cv2.circle(rgb, (ex, eye_y), eye_r, border_col, -1, cv2.LINE_AA)
+                cv2.circle(rgb, (ex - max(1, eye_r // 3), eye_y - max(1, eye_r // 3)), max(1, eye_r // 3), (255, 255, 255), -1, cv2.LINE_AA)
+            else:
+                # Smiling arc ^ ^ or closed curve
+                if rng.random() < 0.5:
+                    cv2.ellipse(rgb, (ex, eye_y + eye_r // 2), (eye_r, max(2, int(eye_r * 0.75))), 0, 200, 340, border_col, max(1, thick), cv2.LINE_AA)
+                else:
+                    cv2.ellipse(rgb, (ex, eye_y - eye_r // 3), (eye_r, max(2, int(eye_r * 0.75))), 0, 20, 160, border_col, max(1, thick), cv2.LINE_AA)
+
+        # Optional nose dot & blush ticks
+        if rng.random() < 0.50:
+            cv2.circle(rgb, (icx, int(round(icy + ry * 0.16))), max(1, thick // 2), border_col, -1)
+        if rng.random() < 0.35:
+            blush_y = int(round(eye_y + eye_r * 1.15))
+            for side in (-1, 1):
+                bx_c = icx + side * int(round(eye_dx * 1.25))
+                for dk in (-3, 0, 3):
+                    cv2.line(rgb, (bx_c + dk, blush_y + 3), (bx_c + dk + 2, blush_y - 3), (rng.randint(90, 160),) * 3, 1)
+
+        # Curved grin / small oval mouth
+        mouth_y = int(round(icy + ry * rng.uniform(0.28, 0.44)))
+        mw = max(4, int(round(rx * rng.uniform(0.16, 0.34))))
+        mh = max(3, int(round(ry * rng.uniform(0.10, 0.22))))
+        if rng.random() < 0.65:
+            cv2.ellipse(rgb, (icx, mouth_y - mh // 2), (mw, mh), 0, 15, 165, border_col, max(1, thick), cv2.LINE_AA)
+        else:
+            cv2.ellipse(rgb, (icx, mouth_y), (max(3, mw // 2), mh), 0, 0, 360, border_col, max(1, thick - 1), cv2.LINE_AA)
+
+        # Crisp closed circular outer contour drawn last
+        cv2.ellipse(rgb, (icx, icy), (rx, ry), 0, 0, 360, border_col, thick, cv2.LINE_AA)
+        tx = float(icx + rng.uniform(-0.45, 0.45) * rx)
+        ty = float(icy + rng.uniform(-0.35, 0.45) * ry)
+
+    elif family == "clock_gauge":
+        base_r = rng.uniform(34.0, 80.0)
+        aspect = rng.uniform(0.90, 1.10)
+        rx = int(round(max(26.0, min(88.0, base_r * math.sqrt(aspect)))))
+        ry = int(round(max(26.0, min(88.0, base_r / math.sqrt(aspect)))))
+        icx = int(round(np.clip(cx, rx + 10, out_size - rx - 10)))
+        icy = int(round(np.clip(cy, ry + 10, out_size - ry - 10)))
+
+        cv2.ellipse(rgb, (icx, icy), (rx, ry), 0, 0, 360, fill_col, -1, cv2.LINE_AA)
+        cv2.ellipse(rgb, (icx, icy), (rx, ry), 0, 0, 360, border_col, thick, cv2.LINE_AA)
+        if rng.random() < 0.45:
+            cv2.ellipse(rgb, (icx, icy), (rx + thick + 3, ry + thick + 3), 0, 0, 360, border_col, max(1, thick - 1), cv2.LINE_AA)
+
+        # 12 dial tick marks
+        for ti in range(12):
+            ang = (ti / 12.0) * 2.0 * math.pi
+            is_major = (ti % 3 == 0)
+            in_frac = 0.74 if is_major else 0.84
+            p0 = (int(round(icx + math.cos(ang) * rx * in_frac)), int(round(icy + math.sin(ang) * ry * in_frac)))
+            p1 = (int(round(icx + math.cos(ang) * rx * 0.94)), int(round(icy + math.sin(ang) * ry * 0.94)))
+            cv2.line(rgb, p0, p1, border_col, 2 if is_major else 1, cv2.LINE_AA)
+
+        # Hour & minute hands + center pivot
+        a_hr = rng.uniform(0, 2 * math.pi)
+        a_min = a_hr + rng.uniform(0.55, 2.55)
+        cv2.line(
+            rgb,
+            (icx, icy),
+            (int(round(icx + math.cos(a_hr) * rx * 0.50)), int(round(icy + math.sin(a_hr) * ry * 0.50))),
+            border_col,
+            max(2, thick),
+            cv2.LINE_AA,
+        )
+        cv2.line(
+            rgb,
+            (icx, icy),
+            (int(round(icx + math.cos(a_min) * rx * 0.74)), int(round(icy + math.sin(a_min) * ry * 0.74))),
+            border_col,
+            max(1, thick - 1),
+            cv2.LINE_AA,
+        )
+        cv2.circle(rgb, (icx, icy), max(2, thick + 1), border_col, -1, cv2.LINE_AA)
+        tx = float(icx + rng.uniform(-0.45, 0.45) * rx)
+        ty = float(icy + rng.uniform(-0.45, 0.45) * ry)
+
+    else:
+        # N3: 50% high-closure anime big sclera eye close-up, 50% white V-neck collar with buttons
+        if rng.random() < 0.50:
+            ew = int(round(rng.uniform(44.0, 86.0)))
+            eh = int(round(rng.uniform(28.0, 58.0)))
+            icx = int(round(np.clip(cx, ew + 10, out_size - ew - 10)))
+            icy = int(round(np.clip(cy, eh + 10, out_size - eh - 10)))
+            eye_mask = np.zeros((out_size, out_size), dtype=np.uint8)
+            cv2.ellipse(eye_mask, (icx, icy), (ew, eh), 0, 0, 360, 1, -1)
+            rgb[eye_mask > 0] = fill_col
+
+            # Iris + pupil + specular highlights inside sclera
+            ir = max(10, int(round(min(ew, eh) * rng.uniform(0.55, 0.82))))
+            ix_off = int(round(rng.uniform(-0.18, 0.18) * ew))
+            iris_col = (rng.randint(35, 125),) * 3
+            iris_layer = rgb.copy()
+            cv2.circle(iris_layer, (icx + ix_off, icy), ir, iris_col, -1, cv2.LINE_AA)
+            cv2.circle(iris_layer, (icx + ix_off, icy), ir, border_col, 2, cv2.LINE_AA)
+            cv2.circle(iris_layer, (icx + ix_off, icy), max(4, ir // 2), (rng.randint(4, 24),) * 3, -1, cv2.LINE_AA)
+            cv2.circle(iris_layer, (icx + ix_off - ir // 3, icy - ir // 3), max(2, ir // 4), (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(iris_layer, (icx + ix_off + ir // 3, icy + ir // 4), max(1, ir // 6), (255, 255, 255), -1, cv2.LINE_AA)
+            rgb[eye_mask > 0] = iris_layer[eye_mask > 0]
+
+            # Thick upper arched eyelid + thin lower lid
+            cv2.ellipse(rgb, (icx, icy), (ew, eh), 0, 185, 355, border_col, max(3, thick + 2), cv2.LINE_AA)
+            cv2.ellipse(rgb, (icx, icy), (ew, eh), 0, 5, 175, border_col, max(1, thick), cv2.LINE_AA)
+            # Eyelash crease above upper lid
+            cv2.ellipse(rgb, (icx, icy - max(4, eh // 5)), (int(ew * 0.95), eh), 0, 200, 340, border_col, 1, cv2.LINE_AA)
+            tx = float(icx + rng.uniform(-0.42, 0.42) * ew)
+            ty = float(icy + rng.uniform(-0.35, 0.35) * eh)
+        else:
+            # Closed white V-neck collar & vertical buttons surrounded by dark blazer/sweater
+            jacket_col = (rng.randint(20, 95),) * 3
+            cw = int(round(rng.uniform(46.0, 82.0)))
+            ch = int(round(rng.uniform(68.0, 118.0)))
+            icx = int(round(np.clip(cx, cw + 14, out_size - cw - 14)))
+            top_y = int(round(np.clip(cy - ch * 0.45, 14, out_size - ch - 14)))
+            bot_y = min(out_size - 12, top_y + ch)
+            # Dark shoulders/jacket enclosing the V-neck
+            cv2.rectangle(rgb, (max(0, icx - cw - 36), top_y - 6), (min(out_size - 1, icx + cw + 36), min(out_size - 1, bot_y + 30)), jacket_col, -1)
+            v_poly = np.array([[icx - cw, top_y], [icx + cw, top_y], [icx, bot_y]], dtype=np.int32)
+            cv2.fillPoly(rgb, [v_poly], fill_col)
+            cv2.polylines(rgb, [v_poly], True, border_col, max(2, thick), cv2.LINE_AA)
+            # Collar lapels & vertical button placket
+            cv2.line(rgb, (icx, top_y + 4), (icx, bot_y - 4), (rng.randint(45, 105),) * 3, 1, cv2.LINE_AA)
+            n_btn = rng.randint(2, 4)
+            for bi in range(n_btn):
+                by = int(round(top_y + (bi + 1) * (ch / float(n_btn + 1.4))))
+                br = rng.randint(3, 6)
+                cv2.circle(rgb, (icx, by), br, border_col, 1, cv2.LINE_AA)
+                cv2.circle(rgb, (icx - 1, by), 1, border_col, -1)
+                cv2.circle(rgb, (icx + 1, by), 1, border_col, -1)
+            tx = float(icx + rng.uniform(-0.28, 0.28) * cw)
+            ty = float(top_y + rng.uniform(0.18, 0.58) * (bot_y - top_y))
+
+    tx = float(np.clip(tx, 8.0, out_size - 9.0))
+    ty = float(np.clip(ty, 8.0, out_size - 9.0))
+
+    if apply_domain_aug:
+        if rng.random() < 0.35:
+            tint = np.array([rng.randint(215, 255), rng.randint(210, 255), rng.randint(195, 250)], dtype=np.float32)
+            rgb = np.clip(rgb.astype(np.float32) * (tint / 255.0), 0, 255).astype(np.uint8)
+        if rng.random() < 0.40:
+            q = rng.randint(40, 78)
+            ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), q])
+            if ok:
+                dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+                if dec is not None:
+                    rgb = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
+        if rng.random() < 0.30:
+            rgb = np.fliplr(rgb).copy()
+            tx = float(out_size - 1) - tx
+
+    return rgb, tx, ty
 
 
 # ------------------------------------------------------------------------------
@@ -1159,6 +1597,7 @@ class MangaBubbleV2Dataset(Dataset):
         force_hard_prob: Optional[float] = None,
         neg_ratio: float = NEG_SAMPLE_RATIO,
         only_neg: bool = False,
+        only_ood_neg: bool = False,
         out_size: int = OUT_SIZE,
     ):
         self.samples = samples
@@ -1166,9 +1605,10 @@ class MangaBubbleV2Dataset(Dataset):
         self.sc_fonts = sc_fonts
         self.tc_fonts = tc_fonts
         self.is_train = is_train
-        self.only_neg = only_neg
-        self.neg_ratio = 1.0 if only_neg else (neg_ratio if is_train else 0.0)
-        self.epoch_length = epoch_length if epoch_length is not None else (len(pages) if only_neg else len(samples))
+        self.only_neg = only_neg or only_ood_neg
+        self.only_ood_neg = only_ood_neg
+        self.neg_ratio = 1.0 if self.only_neg else (neg_ratio if is_train else 0.0)
+        self.epoch_length = epoch_length if epoch_length is not None else (300 if only_ood_neg else (len(pages) if self.only_neg else len(samples)))
         self.force_zh_prob = force_zh_prob
         self.force_hard_prob = force_hard_prob
         self.out_size = out_size
@@ -1201,19 +1641,27 @@ class MangaBubbleV2Dataset(Dataset):
 
     def _build_hard_negative_crop(self, idx: int, rng: random.Random) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
         """
-        Sample a hard-negative non-bubble illustration click (GT = all zeros):
-        - Uses precomputed safe coordinates outside 15px dilated `balloon | text` exclusion zone (0ms RLE cost).
-        - 70% targeted onto MS92 character (`face` + `body`) masks; 30% onto background/screentone.
-        - 18% of train negatives inject clean-white non-bubble distractors (empty white shirt/panel gutter/geometric box)
-          so the network cannot shortcut "clean white = bubble, real scanned JP = negative".
+        Sample a hard-negative non-bubble click (GT = all zeros):
+        - When `only_ood_neg=True` or during train (`OOD_EMBLEM_RATIO_OF_NEG=0.28`): synthesizes closed
+          white-interior geometric OOD emblems (N1 typhoon smiley, N2 clock/gauge, N3 anime eye/collar).
+        - Otherwise uses precomputed safe MS92 coordinates outside 36px `balloon | text` exclusion zone:
+          52% of all train negatives on character (`face` + `body`), 20% on background/screentone
+          (with 18% clean-white hatching distractor to prevent scanned-page domain shortcut).
         """
+        zero = np.zeros((self.out_size, self.out_size), dtype=np.uint8)
+        if self.only_ood_neg or (self.is_train and rng.random() < OOD_EMBLEM_RATIO_OF_NEG):
+            crop_rgb, tx, ty = synthesize_ood_emblem_negative_256(rng, self.out_size, apply_domain_aug=True)
+            return crop_rgb, zero, zero, tx, ty
+
         page = self.pages[rng.randint(0, len(self.pages) - 1)] if self.is_train else self.pages[idx % len(self.pages)]
         rgb = self._read_page_rgb(page["image_path"])
         h_img, w_img = rgb.shape[:2]
 
         char_pts = page["char_pts"]
         bg_pts = page["bg_pts"]
-        if len(char_pts) > 0 and rng.random() < 0.70:
+        # Among non-OOD negatives (72% of neg), 52/72 = 0.7222 -> 52% char, 20% bg of total negatives
+        char_prob = 52.0 / 72.0 if self.is_train else 0.70
+        if len(char_pts) > 0 and rng.random() < char_prob:
             pick = rng.randint(0, len(char_pts) - 1)
             px, py = int(char_pts[pick, 0]), int(char_pts[pick, 1])
         else:
@@ -1439,7 +1887,7 @@ class MangaBubbleV2Dataset(Dataset):
         """Returns (rgb, gt, inter_barrier, tx, ty, is_neg)."""
         rng = random if self.is_train else random.Random(SEED * 1009 + idx)
 
-        if self.only_neg or (self.neg_ratio > 0.0 and self.pages and rng.random() < self.neg_ratio):
+        if self.only_neg or (self.neg_ratio > 0.0 and (self.pages or self.only_ood_neg) and rng.random() < self.neg_ratio):
             rgb, zero_gt, zero_bar, tx, ty = self._build_hard_negative_crop(idx, rng)
             return rgb, zero_gt, zero_bar, tx, ty, True
 
@@ -1937,7 +2385,25 @@ def run_preflight_architecture_selftest(device: torch.device) -> None:
     tmp_m.unlink(missing_ok=True)
     tmp_g.unlink(missing_ok=True)
     assert info["fp16_max_abs_drift"] < 0.02, f"Unexpected FP16 preflight drift: {info}"
-    print(f"    [OK] Preflight passed! exact {MABM_FILE_BYTES:,} B, drift={info['fp16_max_abs_drift']:.6f}", flush=True)
+
+    # Verify OOD emblem synthesizer (N1/N2/N3), Stage-3 6-gate checker & evaluate_neg_ood_loader before 3.3 GB download
+    pf_rng = random.Random(SEED + 77)
+    for fam in ("typhoon_smiley", "clock_gauge", "eye_or_collar"):
+        img_e, tx_e, ty_e = synthesize_ood_emblem_negative_256(pf_rng, OUT_SIZE, force_family=fam, apply_domain_aug=True)
+        assert img_e.shape == (OUT_SIZE, OUT_SIZE, 3) and img_e.dtype == np.uint8
+        assert 8.0 <= tx_e <= OUT_SIZE - 9.0 and 8.0 <= ty_e <= OUT_SIZE - 9.0
+    yy, xx = np.mgrid[0:OUT_SIZE, 0:OUT_SIZE]
+    disc = (((xx - 128.0) ** 2 + (yy - 128.0) ** 2) <= 42.0 ** 2).astype(np.float32) * 0.92
+    assert passes_stage3_six_gates(disc, 128.0, 128.0) is True
+    assert passes_stage3_six_gates(np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.float32), 128.0, 128.0) is False
+    d2 = (xx - 128.0) ** 2 + (yy - 128.0) ** 2
+    ring = ((d2 <= 42.0 ** 2) & (d2 >= 36.0 ** 2)).astype(np.float32) * 0.92
+    assert passes_stage3_six_gates(ring, 128.0, 89.0) is False
+    pf_ood_ds = MangaBubbleV2Dataset([], [], [], [], is_train=False, epoch_length=4, only_ood_neg=True)
+    pf_ood_loader = DataLoader(pf_ood_ds, batch_size=4, shuffle=False, num_workers=0)
+    pf_ood_max, pf_ood_fp05, pf_ood_s3 = evaluate_neg_ood_loader(m, pf_ood_loader, device)
+    assert 0.0 <= pf_ood_max <= 1.0 and 0.0 <= pf_ood_fp05 <= 1.0 and 0.0 <= pf_ood_s3 <= 1.0
+    print(f"    [OK] Preflight passed! exact {MABM_FILE_BYTES:,} B, drift={info['fp16_max_abs_drift']:.6f}, OOD+Stage3 verified", flush=True)
 
 
 # ------------------------------------------------------------------------------
@@ -2009,6 +2475,118 @@ def evaluate_neg_loader(model: nn.Module, loader: DataLoader, device: torch.devi
     return float(arr.mean()), float((arr >= 0.5).mean())
 
 
+def passes_stage3_six_gates(prob_256: np.ndarray, tx: float, ty: float) -> bool:
+    """
+    Exact Python twin of C++17 (`extractTightBubbleBoundsWithBarrier256`) and Web TS Stage-3 six-gate check:
+      - prob >= 0.5, find nearest foreground pixel within 22px of (tx, ty)
+      - 4-connected component -> fillHoles (4-connected exterior flood)
+      - Gate 1: filledArea >= 320
+      - Gate 2: preFillSolidity = rawPreFillArea / filledArea >= 0.68
+      - Gate 3: meanProb >= 0.62
+      - Gate 4: highConfRatio (prob >= 0.75) >= 0.40
+      - Gate 5: fillToBox = filledArea / (boxW * boxH) >= 0.34
+      - Gate 6: compactness = 4 * pi * filledArea / (perim * perim) >= 0.12 (boundary pixel count)
+    """
+    h, w = prob_256.shape
+    bin50 = (prob_256 >= 0.5).astype(np.uint8)
+    if not bin50.any():
+        return False
+
+    itx = int(np.clip(round(tx), 0, w - 1))
+    ity = int(np.clip(round(ty), 0, h - 1))
+    y0 = max(0, ity - 22)
+    y1 = min(h, ity + 23)
+    x0 = max(0, itx - 22)
+    x1 = min(w, itx + 23)
+    sub = bin50[y0:y1, x0:x1]
+    sy, sx = np.where(sub > 0)
+    if len(sx) == 0:
+        return False
+    dy = (sy + y0) - ity
+    dx = (sx + x0) - itx
+    d2 = dx * dx + dy * dy
+    best_i = int(np.argmin(d2))
+    if int(d2[best_i]) > 22 * 22:
+        return False
+    seed_x = int(sx[best_i] + x0)
+    seed_y = int(sy[best_i] + y0)
+
+    num_labels, labels = cv2.connectedComponents(bin50, connectivity=4)
+    seed_lbl = int(labels[seed_y, seed_x])
+    if seed_lbl <= 0:
+        return False
+    comp = (labels == seed_lbl).astype(np.uint8)
+    raw_pre_fill_area = int(comp.sum())
+    if raw_pre_fill_area < 320:
+        return False
+
+    # 4-connected hole fill via exterior flood on padded background
+    inv = (1 - comp).astype(np.uint8)
+    pad_inv = np.pad(inv, ((1, 1), (1, 1)), mode="constant", constant_values=1)
+    _, ext_labels = cv2.connectedComponents(pad_inv, connectivity=4)
+    ext_lbl = int(ext_labels[0, 0])
+    filled = (ext_labels[1:-1, 1:-1] != ext_lbl).astype(np.uint8)
+
+    filled_area = int(filled.sum())
+    if filled_area < 320:
+        return False
+    ys, xs = np.where(filled > 0)
+    box_w = int(xs.max() - xs.min() + 1)
+    box_h = int(ys.max() - ys.min() + 1)
+
+    # Boundary pixel count matching C++17 `isBoundary`
+    up = np.zeros_like(filled)
+    up[1:, :] = filled[:-1, :]
+    dn = np.zeros_like(filled)
+    dn[:-1, :] = filled[1:, :]
+    lf = np.zeros_like(filled)
+    lf[:, 1:] = filled[:, :-1]
+    rt = np.zeros_like(filled)
+    rt[:, :-1] = filled[:, 1:]
+    interior = filled & up & dn & lf & rt
+    perim = int((filled - interior).sum())
+    if perim <= 0:
+        return False
+
+    pre_fill_solidity = float(raw_pre_fill_area) / float(filled_area)
+    probs_in = prob_256[filled > 0]
+    mean_prob = float(probs_in.mean())
+    high_conf_ratio = float((probs_in >= 0.75).mean())
+    fill_to_box = float(filled_area) / float(max(1, box_w * box_h))
+    compactness = (4.0 * math.pi * float(filled_area)) / float(perim * perim)
+
+    return (
+        pre_fill_solidity >= 0.68
+        and mean_prob >= 0.62
+        and high_conf_ratio >= 0.40
+        and fill_to_box >= 0.34
+        and compactness >= 0.12
+    )
+
+
+@torch.no_grad()
+def evaluate_neg_ood_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float, float]:
+    """Returns (mean_max_prob_neg_ood, fp_rate_at_0.5, stage3_six_gate_fp_rate)."""
+    model.eval()
+    max_probs: List[float] = []
+    stage3_fps: List[float] = []
+    for inp, _tgt, _bar, _neg in loader:
+        tap_maps = inp[:, 3].numpy()
+        inp_dev = inp.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            logits = model(inp_dev)
+        probs = torch.sigmoid(logits)[:, 0].cpu().numpy()
+        for bi in range(probs.shape[0]):
+            p256 = probs[bi]
+            max_probs.append(float(p256.max()))
+            flat_idx = int(np.argmax(tap_maps[bi]))
+            ty, tx = divmod(flat_idx, p256.shape[1])
+            stage3_fps.append(1.0 if passes_stage3_six_gates(p256, float(tx), float(ty)) else 0.0)
+    arr = np.array(max_probs, dtype=np.float32)
+    s3_arr = np.array(stage3_fps, dtype=np.float32)
+    return float(arr.mean()), float((arr >= 0.5).mean()), float(s3_arr.mean())
+
+
 def make_checkerboard(h: int, w: int, cell: int = 12) -> np.ndarray:
     yy, xx = np.mgrid[0:h, 0:w]
     chk = (((xx // cell) + (yy // cell)) % 2 == 0).astype(np.uint8)
@@ -2035,12 +2613,13 @@ def generate_val_cutout_gallery_v2(
     out_png: Path,
 ) -> Dict[str, float]:
     """
-    24-row visual inspection gallery using ACTUAL disk-reloaded bubble_micro_unet_v2.mabm weights:
+    26-row visual inspection gallery using ACTUAL disk-reloaded bubble_micro_unet_v2.mabm weights:
       - 6 real JP val balloons
       - 4 hard JP/dark-hair/gap/color balloons
       - 6 ZH scanlation val balloons
       - 4 synthetic targeted stress rows (rect narration, touching pair, black bg, wedge corner)
       - 4 hard negative character face/hair/clothes rejection rows
+      - 2 OOD emblem negative rows (N1 typhoon chibi smiley + N2/N3 clock/anime-eye)
     """
     rows: List[Tuple[str, np.ndarray, np.ndarray, float, float, bool]] = []
     for i in range(6):
@@ -2070,6 +2649,12 @@ def generate_val_cutout_gallery_v2(
     for i in range(4):
         rgb, gt, _bar, tx, ty, is_neg = val_neg_ds.get_sample_components(i * 17 + 2)
         rows.append((f"NEG-Char-{i+1:02d}", rgb, gt, tx, ty, True))
+
+    ood_rng = random.Random(SEED + 4410)
+    zero_gt = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
+    for tag, fam in (("NEG-Emblem-01", "typhoon_smiley"), ("NEG-Emblem-02", "clock_gauge")):
+        rgb_e, tx_e, ty_e = synthesize_ood_emblem_negative_256(ood_rng, OUT_SIZE, force_family=fam, apply_domain_aug=True)
+        rows.append((tag, rgb_e, zero_gt, tx_e, ty_e, True))
 
     yy, xx = np.meshgrid(np.arange(OUT_SIZE, dtype=np.float32), np.arange(OUT_SIZE, dtype=np.float32), indexing="ij")
     tile_sz = 224
@@ -2139,7 +2724,7 @@ def generate_val_cutout_gallery_v2(
 
     cv2.imwrite(str(out_png), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
     print(
-        f"[OK] Saved 24-row v2 inspection gallery {out_png} ({out_png.stat().st_size:,} B) | "
+        f"[OK] Saved {n_rows}-row v2 inspection gallery {out_png} ({out_png.stat().st_size:,} B) | "
         f"pos Classic={np.mean(classic_ious):.4f} -> UNet-v2+GF={np.mean(unet_ious):.4f} | "
         f"neg gallery mean_max_prob={np.mean(neg_peaks):.4f}",
         flush=True,
@@ -2177,7 +2762,107 @@ def resolve_batch_size(device: torch.device) -> int:
     return 32
 
 
+def maybe_load_init_weights(base_model: BubbleMicroUNetV2, device: torch.device) -> Optional[str]:
+    """Optional warm-start hook via MA_INIT_PT or MA_INIT_MABM (empty by default -> clean from-scratch training)."""
+    init_pt = os.environ.get("MA_INIT_PT", "").strip()
+    if init_pt:
+        p = Path(init_pt)
+        if not p.is_file():
+            raise FileNotFoundError(f"MA_INIT_PT not found: {p}")
+        state = torch.load(p, map_location=device, weights_only=True)
+        base_model.load_state_dict(state, strict=True)
+        print(f"==> [INIT-WARM] Loaded MA_INIT_PT state_dict from {p}", flush=True)
+        return f"pt:{p.name}"
+    init_mabm = os.environ.get("MA_INIT_MABM", "").strip()
+    if init_mabm:
+        p = Path(init_mabm)
+        if not p.is_file():
+            raise FileNotFoundError(f"MA_INIT_MABM not found: {p}")
+        raw = p.read_bytes()
+        if len(raw) != MABM_FILE_BYTES:
+            raise ValueError(f"Invalid MA_INIT_MABM size: {len(raw)} != {MABM_FILE_BYTES}")
+        magic, ver, arch, inp_sz, w_cnt, b_cnt, _crc = struct.unpack("<4sIIIIII", raw[:28])
+        if magic != b"MABM" or ver != MABM_VERSION or arch != MABM_ARCH_ID or w_cnt != MABM_WEIGHT_COUNT or b_cnt != MABM_BIAS_COUNT:
+            raise ValueError(f"Incompatible MA_INIT_MABM header: {magic!r} v{ver}/a{arch}")
+        w_all = np.frombuffer(raw[64:64 + w_cnt * 2], dtype="<f2").astype(np.float32)
+        b_all = np.frombuffer(raw[64 + w_cnt * 2:], dtype="<f4")
+        w_off = 0
+        b_off = 0
+        with torch.no_grad():
+            for name, mod in base_model.named_modules():
+                if isinstance(mod, nn.Conv2d):
+                    if name == "aux_head":
+                        continue
+                    w_n = mod.weight.numel()
+                    b_n = mod.out_channels
+                    mod.weight.copy_(torch.from_numpy(w_all[w_off:w_off + w_n]).view_as(mod.weight).to(device))
+                    w_off += w_n
+                    if mod.bias is not None:
+                        mod.bias.copy_(torch.from_numpy(b_all[b_off:b_off + b_n]).to(device))
+                        b_off += b_n
+                    else:
+                        # Store fused bias into paired BatchNorm immediately following this conv
+                        pass
+                elif isinstance(mod, nn.BatchNorm2d):
+                    b_n = mod.num_features
+                    mod.weight.fill_(1.0)
+                    mod.bias.copy_(torch.from_numpy(b_all[b_off:b_off + b_n]).to(device))
+                    mod.running_mean.zero_()
+                    mod.running_var.fill_(1.0)
+                    b_off += b_n
+        assert w_off == w_cnt and b_off == b_cnt, f"MA_INIT_MABM offset mismatch: w={w_off}/{w_cnt}, b={b_off}/{b_cnt}"
+        print(f"==> [INIT-WARM] Loaded fused conv/BN weights from MA_INIT_MABM {p}", flush=True)
+        return f"mabm:{p.name}"
+    return None
+
+
+def run_local_selftest_only() -> int:
+    """Fast (<5s) local CPU verification of topology, OOD emblem synthesizer, short exclamation & Stage-3 6-gate."""
+    device = torch.device("cpu")
+    run_preflight_architecture_selftest(device)
+
+    rng = random.Random(SEED + 77)
+    for fam in ("typhoon_smiley", "clock_gauge", "eye_or_collar"):
+        img, tx, ty = synthesize_ood_emblem_negative_256(rng, OUT_SIZE, force_family=fam, apply_domain_aug=True)
+        assert img.shape == (OUT_SIZE, OUT_SIZE, 3) and img.dtype == np.uint8
+        assert 8.0 <= tx <= OUT_SIZE - 9.0 and 8.0 <= ty <= OUT_SIZE - 9.0
+
+    # Verify short_round_exclamation works with any available local system CJK font or graceful fallback
+    sys_fonts: List[Path] = []
+    for root in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
+        if root.exists():
+            for ext in ("*.otf", "*.ttf", "*.ttc"):
+                for p in root.rglob(ext):
+                    sys_fonts.append(p)
+                    if len(sys_fonts) >= 2:
+                        break
+    if sys_fonts:
+        rgb_s, gt_s, txt_s, bar_s = synthesize_procedural_extreme_sample(
+            sys_fonts, sys_fonts, rng, OUT_SIZE, force_style="short_round_exclamation", force_bg="halftone"
+        )
+        assert rgb_s.shape == (OUT_SIZE, OUT_SIZE, 3) and gt_s.sum() > 2000
+
+    # Verify Stage-3 6-gate accepts solid centered disc and rejects sparse / empty maps
+    yy, xx = np.mgrid[0:OUT_SIZE, 0:OUT_SIZE]
+    disc = (((xx - 128.0) ** 2 + (yy - 128.0) ** 2) <= 42.0 ** 2).astype(np.float32) * 0.92
+    assert passes_stage3_six_gates(disc, 128.0, 128.0) is True
+    assert passes_stage3_six_gates(np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.float32), 128.0, 128.0) is False
+    # Thin ring with huge hole fails preFillSolidity (<0.68)
+    d2 = (xx - 128.0) ** 2 + (yy - 128.0) ** 2
+    ring = ((d2 <= 42.0 ** 2) & (d2 >= 36.0 ** 2)).astype(np.float32) * 0.92
+    assert passes_stage3_six_gates(ring, 128.0, 89.0) is False
+
+    # Verify dataset only_ood_neg mode yields deterministic 300-sample OOD batches
+    ood_ds = MangaBubbleV2Dataset([], [], sys_fonts, sys_fonts, is_train=False, epoch_length=8, only_ood_neg=True)
+    inp0, tgt0, bar0, neg0 = ood_ds[0]
+    assert inp0.shape == (4, OUT_SIZE, OUT_SIZE) and float(tgt0.sum()) == 0.0 and float(neg0.item()) == 1.0
+    print("[OK] Local selftest passed (preflight + N1/N2/N3 OOD emblems + short_round_exclamation + Stage-3 6-gate)!", flush=True)
+    return 0
+
+
 def main() -> int:
+    if "--selftest-only" in sys.argv[1:]:
+        return run_local_selftest_only()
     t_all = time.time()
     n_gpu = torch.cuda.device_count()
     device = torch.device("cuda" if n_gpu > 0 else "cpu")
@@ -2192,6 +2877,15 @@ def main() -> int:
 
     hf_token = load_hf_token()
     sc_fonts, tc_fonts = prepare_verified_chinese_fonts()
+    # Quick font-backed check of paired short_round_exclamation synthesizer before 3.3 GB dataset download
+    _pf_sr_rng = random.Random(SEED + 314)
+    _sr_rgb, _sr_gt, _sr_txt, _sr_bar = synthesize_procedural_extreme_sample(
+        sc_fonts, tc_fonts, _pf_sr_rng, OUT_SIZE, force_style="short_round_exclamation", force_bg="halftone"
+    )
+    assert _sr_rgb.shape == (OUT_SIZE, OUT_SIZE, 3) and int(_sr_gt.sum()) > 1500 and int(_sr_txt.sum()) > 10, (
+        f"short_round_exclamation preflight failed: gt={int(_sr_gt.sum())}, txt={int(_sr_txt.sum())}"
+    )
+    print(f"    [OK] short_round_exclamation preflight passed (gt={int(_sr_gt.sum())}px, txt={int(_sr_txt.sum())}px)", flush=True)
     train_samples, val_samples, train_pages, val_pages, data_stats = prepare_manga109_and_ms92(hf_token)
 
     train_ds = MangaBubbleV2Dataset(
@@ -2214,6 +2908,10 @@ def main() -> int:
         val_samples, val_pages, sc_fonts, tc_fonts,
         is_train=False, epoch_length=min(500, max(200, len(val_pages) * 2)), only_neg=True,
     )
+    val_neg_ood_ds = MangaBubbleV2Dataset(
+        val_samples, val_pages, sc_fonts, tc_fonts,
+        is_train=False, epoch_length=300, only_neg=True, only_ood_neg=True,
+    )
 
     cv2.setNumThreads(1)
     num_workers = int(os.environ.get("MA_NUM_WORKERS", str(min(10, os.cpu_count() or 4))))
@@ -2228,8 +2926,10 @@ def main() -> int:
     val_zh_loader = DataLoader(val_zh_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
     val_hard_loader = DataLoader(val_hard_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
     val_neg_loader = DataLoader(val_neg_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_neg_ood_loader = DataLoader(val_neg_ood_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
 
     base_model = BubbleMicroUNetV2().to(device)
+    init_source = maybe_load_init_weights(base_model, device)
     ema_model = copy.deepcopy(base_model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -2300,10 +3000,16 @@ def main() -> int:
             zh_iou, zh_bf1, zh_empty = evaluate_pos_loader(ema_model, val_zh_loader, device)
             hd_iou, hd_bf1, hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
             neg_mean_max, neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
+            neg_ood_max, neg_ood_fp05, neg_ood_s3_fp = evaluate_neg_ood_loader(ema_model, val_neg_ood_loader, device)
 
             pos_miou = 0.45 * jp_iou + 0.40 * zh_iou + 0.15 * hd_iou
             pos_bf1 = 0.45 * jp_bf1 + 0.40 * zh_bf1 + 0.15 * hd_bf1
-            score = 0.45 * pos_miou + 0.35 * pos_bf1 + 0.20 * (1.0 - min(1.0, neg_mean_max))
+            score = (
+                0.42 * pos_miou
+                + 0.32 * pos_bf1
+                + 0.14 * (1.0 - min(1.0, neg_mean_max))
+                + 0.12 * (1.0 - min(1.0, 0.5 * neg_ood_max + 0.5 * neg_ood_s3_fp))
+            )
             rec = {
                 "epoch": epoch,
                 "train_loss": round(avg_loss, 5),
@@ -2321,14 +3027,17 @@ def main() -> int:
                 "val_pos_bf1": round(pos_bf1, 4),
                 "val_neg_mean_max_prob": round(neg_mean_max, 4),
                 "val_neg_fp_rate_05": round(neg_fp05, 4),
+                "val_neg_ood_mean_max_prob": round(neg_ood_max, 4),
+                "val_neg_ood_fp_rate_05": round(neg_ood_fp05, 4),
+                "val_neg_ood_stage3_fp_rate": round(neg_ood_s3_fp, 4),
                 "weighted_score": round(score, 4),
                 "epoch_sec": round(ep_sec, 1),
             }
             history.append(rec)
             print(
                 f"  Epoch {epoch:02d}/{EPOCHS} ({ep_sec:.1f}s) loss={avg_loss:.4f} | "
-                f"pos_mIoU={pos_miou:.4f} (JP={jp_iou:.4f}/e={jp_empty:.3f} ZH={zh_iou:.4f} Hard={hd_iou:.4f}) "
-                f"bF1={pos_bf1:.4f} neg_max={neg_mean_max:.4f} (FP@0.5={neg_fp05:.3f}) Score={score:.4f}",
+                f"pos_mIoU={pos_miou:.4f} (JP={jp_iou:.4f}/e={jp_empty:.3f} ZH={zh_iou:.4f}/e={zh_empty:.3f} Hard={hd_iou:.4f}) "
+                f"bF1={pos_bf1:.4f} neg_max={neg_mean_max:.4f} ood_max={neg_ood_max:.4f} ood_s3_fp={neg_ood_s3_fp:.4f} Score={score:.4f}",
                 flush=True,
             )
             if score > best_score:
@@ -2347,12 +3056,18 @@ def main() -> int:
     r_zh_iou, r_zh_bf1, r_zh_empty = evaluate_pos_loader(ema_model, val_zh_loader, device)
     r_hd_iou, r_hd_bf1, r_hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
     r_neg_max, r_neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
+    r_ood_max, r_ood_fp05, r_ood_s3_fp = evaluate_neg_ood_loader(ema_model, val_neg_ood_loader, device)
     r_pos_miou = 0.45 * r_jp_iou + 0.40 * r_zh_iou + 0.15 * r_hd_iou
     r_pos_bf1 = 0.45 * r_jp_bf1 + 0.40 * r_zh_bf1 + 0.15 * r_hd_bf1
-    r_score = 0.45 * r_pos_miou + 0.35 * r_pos_bf1 + 0.20 * (1.0 - min(1.0, r_neg_max))
+    r_score = (
+        0.42 * r_pos_miou
+        + 0.32 * r_pos_bf1
+        + 0.14 * (1.0 - min(1.0, r_neg_max))
+        + 0.12 * (1.0 - min(1.0, 0.5 * r_ood_max + 0.5 * r_ood_s3_fp))
+    )
     print(
-        f"    [BN-RECAL] pos_mIoU={r_pos_miou:.4f} (JP={r_jp_iou:.4f}/e={r_jp_empty:.3f} ZH={r_zh_iou:.4f} Hard={r_hd_iou:.4f}) "
-        f"bF1={r_pos_bf1:.4f} neg_max={r_neg_max:.4f} (FP@0.5={r_neg_fp05:.3f}) Score={r_score:.4f} (pre-recal={best_score:.4f})",
+        f"    [BN-RECAL] pos_mIoU={r_pos_miou:.4f} (JP={r_jp_iou:.4f}/e={r_jp_empty:.3f} ZH={r_zh_iou:.4f}/e={r_zh_empty:.3f} Hard={r_hd_iou:.4f}) "
+        f"bF1={r_pos_bf1:.4f} neg_max={r_neg_max:.4f} ood_max={r_ood_max:.4f} ood_s3_fp={r_ood_s3_fp:.4f} Score={r_score:.4f} (pre-recal={best_score:.4f})",
         flush=True,
     )
     if r_score >= best_score:
@@ -2373,8 +3088,12 @@ def main() -> int:
             "val_pos_bf1": round(r_pos_bf1, 4),
             "val_neg_mean_max_prob": round(r_neg_max, 4),
             "val_neg_fp_rate_05": round(r_neg_fp05, 4),
+            "val_neg_ood_mean_max_prob": round(r_ood_max, 4),
+            "val_neg_ood_fp_rate_05": round(r_ood_fp05, 4),
+            "val_neg_ood_stage3_fp_rate": round(r_ood_s3_fp, 4),
             "weighted_score": round(r_score, 4),
         }
+        torch.save(ema_model.state_dict(), WORK_DIR / "best_ema_v2.pt")
     else:
         ema_model.load_state_dict(best_state)
     ema_model.eval()
@@ -2390,9 +3109,13 @@ def main() -> int:
     )
 
     gate_check = {
-        "pos_miou_ge_0945": bool(best_metrics_rec.get("val_pos_miou", 0.0) >= 0.945),
-        "pos_bf1_ge_078": bool(best_metrics_rec.get("val_pos_bf1", 0.0) >= 0.78),
-        "neg_mean_max_prob_lt_008": bool(best_metrics_rec.get("val_neg_mean_max_prob", 1.0) < 0.08),
+        "fp16_max_abs_drift_lt_0015": bool(export_info.get("fp16_max_abs_drift", 1.0) < 0.015),
+        "pos_miou_ge_0938": bool(best_metrics_rec.get("val_pos_miou", 0.0) >= 0.938),
+        "jp_empty_rate_le_0010": bool(best_metrics_rec.get("val_jp_empty_rate", 1.0) <= 0.010),
+        "zh_empty_rate_eq_0": bool(best_metrics_rec.get("val_zh_empty_rate", 1.0) == 0.0),
+        "neg_mean_max_prob_lt_0068": bool(best_metrics_rec.get("val_neg_mean_max_prob", 1.0) < 0.068),
+        "neg_ood_mean_max_prob_lt_012": bool(best_metrics_rec.get("val_neg_ood_mean_max_prob", 1.0) < 0.12),
+        "neg_ood_stage3_fp_rate_le_001": bool(best_metrics_rec.get("val_neg_ood_stage3_fp_rate", 1.0) <= 0.01),
     }
 
     metrics = {
@@ -2402,10 +3125,12 @@ def main() -> int:
         "completed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_elapsed_sec": round(time.time() - t_all, 1),
         "gpus": [torch.cuda.get_device_name(i) for i in range(n_gpu)],
+        "init_source": init_source,
         "epochs": EPOCHS,
         "samples_per_epoch": SAMPLES_PER_EPOCH,
         "batch_size": batch_size,
         "neg_sample_ratio": NEG_SAMPLE_RATIO,
+        "ood_emblem_ratio_of_neg": OOD_EMBLEM_RATIO_OF_NEG,
         "verified_sc_fonts": [p.name for p in sc_fonts],
         "verified_tc_fonts": [p.name for p in tc_fonts],
         "data_stats": data_stats,

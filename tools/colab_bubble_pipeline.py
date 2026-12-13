@@ -53,6 +53,7 @@ EXPECTED_ARTIFACTS = (
     "manga-bubble-mask-golden.json",
     "train_metrics.json",
     "val_cutout_gallery.png",
+    "best_ema_v2.pt",
 )
 
 GPU_SHAPES: List[Tuple[str, bool]] = [
@@ -308,6 +309,7 @@ def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
         "arch": arch,
         "crc32Hex": f"{crc:08x}",
         "fp16_drift": golden.get("fp16ReloadMaxAbsDriftVsFp32"),
+        "best_ema_pt_bytes": (out_dir / "best_ema_v2.pt").stat().st_size,
         "best_weighted_score": metrics.get("best_weighted_score"),
         "best_epoch_metrics": metrics.get("best_epoch_metrics"),
         "gate_check": metrics.get("gate_check"),
@@ -455,7 +457,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             raise RuntimeError(f"Remote training script failed with exit code {remote_rc}")
 
-        print("==> [5/6] Downloading 4 v2 artifacts + training log from Colab (8x retry hardened)...", flush=True)
+        print(f"==> [5/6] Downloading {len(EXPECTED_ARTIFACTS)} v2 artifacts + training log from Colab (8x retry hardened)...", flush=True)
         for fname in EXPECTED_ARTIFACTS:
             remote_p = f"{REMOTE_WORK_DIR}/{fname}"
             local_p = out_dir / fname
@@ -529,7 +531,7 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--accounts", default=os.environ.get("COLAB_ACCOUNTS", "default"), help="Comma-separated colab account aliases")
     parser.add_argument("--session-name", default=SESSION_NAME)
-    parser.add_argument("--max-wall-sec", type=int, default=7200, help="Hard wall timeout in seconds (default 120m)")
+    parser.add_argument("--max-wall-sec", type=int, default=8400, help="Hard wall timeout in seconds (default 140m)")
     args = parser.parse_args()
     return run_pipeline(args)
 
