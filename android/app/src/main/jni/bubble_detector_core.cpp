@@ -1479,30 +1479,48 @@ static BubbleStatusC detectWhiteBubbles(
         }
         const Component& c = nonInkComponents[i];
         const uint8_t bt = c.borderTouch;
+        const uint8_t physBt = static_cast<uint8_t>(bt & physEdgeMask);
+        const uint8_t innerRoiBt = static_cast<uint8_t>(bt & ~physEdgeMask);
         const double areaFraction = static_cast<double>(c.area) / pageArea;
         if (areaFraction < 0.0002 || areaFraction > 0.35) continue;
         if (c.w < 12 || c.h < 12) continue;
         const double aspect = static_cast<double>(c.w) / static_cast<double>(c.h);
         if (aspect < 0.2 || aspect > 5.0) continue;
 
-        if (bt != 0u) {
-            // 5-rule safety gate for border-touching bleed/ROI-sliced bubbles (1A / 1C):
-            // 1) Forbid spanning opposite left+right or top+bottom borders.
-            if ((bt & 3u) == 3u || (bt & 12u) == 12u) continue;
+        if (physBt != 0u) {
+            // 5-rule safety gate for real physical page-edge bleed bubbles (v4.4.1 unchanged):
+            // 1) Forbid spanning opposite left+right or top+bottom physical borders.
+            if ((physBt & 3u) == 3u || (physBt & 12u) == 12u) continue;
             // 2) Single-edge span caps and tighter area cap (<= 16% reference page area).
-            if ((bt & 3u) != 0u && static_cast<double>(c.h) > 0.62 * static_cast<double>(height)) continue;
-            if ((bt & 12u) != 0u && static_cast<double>(c.w) > 0.62 * static_cast<double>(width)) continue;
+            if ((physBt & 3u) != 0u && static_cast<double>(c.h) > 0.62 * static_cast<double>(height)) continue;
+            if ((physBt & 12u) != 0u && static_cast<double>(c.w) > 0.62 * static_cast<double>(width)) continue;
             if (areaFraction > 0.16) continue;
             // 3) Solidity gate eliminating L-shaped page-corner margins.
             const double solidity =
                 static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
-            const bool cornerTouch = ((bt & 3u) != 0u) && ((bt & 12u) != 0u);
+            const bool cornerTouch = ((physBt & 3u) != 0u) && ((physBt & 12u) != 0u);
             if (solidity < (cornerTouch ? 0.52 : 0.42)) continue;
+        } else if (innerRoiBt != 0u) {
+            // R1 relaxed gate for components touching ONLY inner local FastROI cut borders:
+            // 1) Forbid spanning BOTH left+right AND top+bottom simultaneously.
+            const bool spansLR = ((innerRoiBt & 3u) == 3u);
+            const bool spansTB = ((innerRoiBt & 12u) == 12u);
+            if (spansLR && spansTB) continue;
+            // 2) Relaxed single-axis span cap (<= 0.86) and area cap (0.22 axis-spanning / 0.26 single-side).
+            if ((innerRoiBt & 3u) != 0u && static_cast<double>(c.h) > 0.86 * static_cast<double>(height)) continue;
+            if ((innerRoiBt & 12u) != 0u && static_cast<double>(c.w) > 0.86 * static_cast<double>(width)) continue;
+            const double maxInnerAreaFrac = (spansLR || spansTB) ? 0.22 : 0.26;
+            if (areaFraction > maxInnerAreaFrac) continue;
+            // 3) Solidity floor (>= 0.30).
+            const double solidity =
+                static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
+            if (solidity < 0.30) continue;
         }
 
-        // 4) Higher interior black-outline closure required for border-touching candidates.
+        // 4) Interior black-outline closure gate: physical bleed >= 0.72, inner ROI cut >= 0.48, interior >= 0.42.
         const double borderClosure = componentBoundaryClosure(labelsBuf, c, barrier, width, height);
-        if (borderClosure < (bt != 0u ? 0.72 : 0.42)) continue;
+        const double minBorderClosure = (physBt != 0u) ? 0.72 : ((innerRoiBt != 0u) ? 0.48 : 0.42);
+        if (borderClosure < minBorderClosure) continue;
 
         const TextEvidence text = collectTextEvidence(
             c, sortedStrokes, strokeCount, width, height, scratchInside, scratchHeights);
@@ -1524,15 +1542,21 @@ static BubbleStatusC detectWhiteBubbles(
         if (!silent) {
             const DetachedStrokeStats detached = countDetachedTextStrokes(
                 c, scratchInside, labelsBuf, barrier, gray, width, height);
-            if (!passesWhiteBubbleTextGate(
-                    bt,
-                    false,
-                    detached.total,
-                    detached.centered,
-                    text.score,
-                    stats.mean,
-                    stats.rawNonInkMean,
-                    borderClosure)) {
+            if (innerRoiBt != 0u) {
+                // R1 strict anti-background / anti-single-symbol gate on inner ROI cut edges:
+                // bypasses passesWhiteBubbleTextGate's single-centered-symbol shortcut intentionally.
+                if (detached.total < 2 || !(text.score >= 0.18)) {
+                    continue;
+                }
+            } else if (!passesWhiteBubbleTextGate(
+                           bt,
+                           false,
+                           detached.total,
+                           detached.centered,
+                           text.score,
+                           stats.mean,
+                           stats.rawNonInkMean,
+                           borderClosure)) {
                 continue;
             }
         }

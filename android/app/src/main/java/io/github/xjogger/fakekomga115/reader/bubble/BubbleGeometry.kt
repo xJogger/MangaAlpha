@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -407,12 +408,12 @@ internal object BubbleGeometry {
 
     /**
      * Computes square adaptive ROI `R_roi` in effective page coordinates centered on [bubble]
-     * (`span = max(bw, bh) * 1.48`), matching the BubbleMicroUNet v2 training framing.
+     * (`span = max(bw, bh) * 1.48`), matching the BubbleMicroUNet v2.2 training framing.
      *
-     * Stage-2 oversized box protection: when Stage-1 produces a giant candidate (long side
-     * `> 0.46 * pageMinSide` or area `> 18%` of page area, e.g. cross-panel false merge), caps
-     * `roiSpan` to `0.56 * pageMinSide` and pulls the ROI center toward ([tapX], [tapY]) with
-     * `0.82` weight.
+     * Stage-2 (R2/R3) oversized box protection: when Stage-1 produces a giant candidate (long side
+     * `> 0.72 * pageMinSide` or area `> 28%` of page area, e.g. cross-panel false merge), caps
+     * `roiSpan` to `0.74 * pageMinSide` and pulls the ROI center toward ([tapX], [tapY]) with
+     * `0.55` weight (`0.45 * bubbleCenter + 0.55 * tap`).
      *
      * Note: `R_roi` may extend beyond `[0, effectiveW] x [0, effectiveH]`; out-of-bounds pixels
      * must be padded with pure white paper (255, 255, 255) rather than stretched.
@@ -437,15 +438,15 @@ internal object BubbleGeometry {
         var cx = bubble.centerX.coerceIn(0f, effWf)
         var cy = bubble.centerY.coerceIn(0f, effHf)
 
-        val isOversized = max(bw, bh) > 0.46f * pageMinSide || (bw * bh) > 0.18f * pageArea
+        val isOversized = max(bw, bh) > 0.72f * pageMinSide || (bw * bh) > 0.28f * pageArea
         if (isOversized) {
-            val cappedSpan = max(48f, 0.56f * pageMinSide)
+            val cappedSpan = max(48f, 0.74f * pageMinSide)
             span = min(span, cappedSpan)
             if (tapX.isFinite() && tapY.isFinite()) {
                 val clampedTapX = tapX.coerceIn(0f, effWf)
                 val clampedTapY = tapY.coerceIn(0f, effHf)
-                cx = cx * 0.18f + clampedTapX * 0.82f
-                cy = cy * 0.18f + clampedTapY * 0.82f
+                cx = cx * 0.45f + clampedTapX * 0.55f
+                cy = cy * 0.45f + clampedTapY * 0.55f
             }
         }
 
@@ -454,12 +455,17 @@ internal object BubbleGeometry {
     }
 
     /**
-     * Stage-2 (2A) inner-wall hit expansion: when Pass-1's 256x256 mask touches any inner wall
-     * (`minX <= 3`, `minY <= 3`, `maxX >= 253`, or `maxY >= 253`) that is NOT flush with a real
-     * physical page edge, shifts the ROI center `16%` toward the hit wall(s) and expands `1.42x`
-     * for a single retry pass (capturing white-connected twin/conjoined bubbles cleanly).
+     * Stage-2 (R3) inner-wall hit expansion: when Pass-1's 256x256 mask touches any inner wall
+     * (`minX <= 6`, `minY <= 6`, `maxX >= 249`, or `maxY >= 249`) that is NOT flush with a real
+     * physical page edge:
+     * - Single-wall hit on an axis: shifts `18%` (`0.18 * oldSpan`) toward the hit wall and
+     *   expands `1.46x`.
+     * - Opposite dual-wall hit on the same axis (`(hitLeft && hitRight)` or `(hitTop && hitBottom)`):
+     *   expands `1.65x` and pulls that axis's center `40%` toward [bubbleCenterX]/[bubbleCenterY]
+     *   (`0.60 * roiCenter + 0.40 * bubbleCenter`, preserving `roiCenter` if not supplied); any
+     *   other axis with a single-wall hit still shifts `0.18 * oldSpan`.
      *
-     * Returns `null` when no non-physical-edge wall was hit or no meaningful expansion is possible.
+     * Returns `null` when no non-physical-edge wall was hit or no meaningful expansion/recenter is possible.
      */
     fun computeExpandedRoiOnWallHit(
         roiEffective: RectF,
@@ -469,32 +475,58 @@ internal object BubbleGeometry {
         maxY: Int,
         effectiveW: Int,
         effectiveH: Int,
+        bubbleCenterX: Float = Float.NaN,
+        bubbleCenterY: Float = Float.NaN,
     ): RectF? {
         if (effectiveW <= 0 || effectiveH <= 0) return null
         val oldSpan = max(roiEffective.width(), roiEffective.height())
         if (!oldSpan.isFinite() || oldSpan <= 0f) return null
 
+        val effWf = effectiveW.toFloat()
+        val effHf = effectiveH.toFloat()
         val pageEdgeEps = max(4f, 0.015f * min(effectiveW, effectiveH).toFloat())
-        val hitLeft = minX <= 3 && roiEffective.left > pageEdgeEps
-        val hitRight = maxX >= 253 && roiEffective.right < effectiveW.toFloat() - pageEdgeEps
-        val hitTop = minY <= 3 && roiEffective.top > pageEdgeEps
-        val hitBottom = maxY >= 253 && roiEffective.bottom < effectiveH.toFloat() - pageEdgeEps
+        val hitLeft = minX <= 6 && roiEffective.left > pageEdgeEps
+        val hitRight = maxX >= 249 && roiEffective.right < effWf - pageEdgeEps
+        val hitTop = minY <= 6 && roiEffective.top > pageEdgeEps
+        val hitBottom = maxY >= 249 && roiEffective.bottom < effHf - pageEdgeEps
 
         if (!hitLeft && !hitRight && !hitTop && !hitBottom) return null
 
-        var shiftX = 0f
-        var shiftY = 0f
-        if (hitLeft && !hitRight) shiftX = -0.16f * oldSpan
-        else if (hitRight && !hitLeft) shiftX = 0.16f * oldSpan
-        if (hitTop && !hitBottom) shiftY = -0.16f * oldSpan
-        else if (hitBottom && !hitTop) shiftY = 0.16f * oldSpan
+        val dualX = hitLeft && hitRight
+        val dualY = hitTop && hitBottom
+        val roiCx = roiEffective.centerX()
+        val roiCy = roiEffective.centerY()
 
+        val targetCx = when {
+            dualX -> if (bubbleCenterX.isFinite()) {
+                0.60f * roiCx + 0.40f * bubbleCenterX.coerceIn(0f, effWf)
+            } else {
+                roiCx
+            }
+            hitLeft -> roiCx - 0.18f * oldSpan
+            hitRight -> roiCx + 0.18f * oldSpan
+            else -> roiCx
+        }
+        val targetCy = when {
+            dualY -> if (bubbleCenterY.isFinite()) {
+                0.60f * roiCy + 0.40f * bubbleCenterY.coerceIn(0f, effHf)
+            } else {
+                roiCy
+            }
+            hitTop -> roiCy - 0.18f * oldSpan
+            hitBottom -> roiCy + 0.18f * oldSpan
+            else -> roiCy
+        }
+
+        val expandMul = if (dualX || dualY) 1.65f else 1.46f
         val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
-        val newSpan = (oldSpan * 1.42f).coerceIn(oldSpan, maxPageSpan)
-        if (newSpan <= oldSpan + 1f && shiftX == 0f && shiftY == 0f) return null
+        val newSpan = (oldSpan * expandMul).coerceIn(oldSpan, maxPageSpan)
+        val newCx = targetCx.coerceIn(0f, effWf)
+        val newCy = targetCy.coerceIn(0f, effHf)
+        if (newSpan <= oldSpan + 1f && abs(newCx - roiCx) < 1e-3f && abs(newCy - roiCy) < 1e-3f) {
+            return null
+        }
 
-        val newCx = (roiEffective.centerX() + shiftX).coerceIn(0f, effectiveW.toFloat())
-        val newCy = (roiEffective.centerY() + shiftY).coerceIn(0f, effectiveH.toFloat())
         val half = newSpan * 0.5f
         return RectF(newCx - half, newCy - half, newCx + half, newCy + half)
     }
@@ -766,9 +798,9 @@ internal object BubbleGeometry {
         effectiveH: Int,
         bitmapW: Int,
         bitmapH: Int,
-        minRadius: Int = 240,
-        maxRadius: Int = 480,
-        ratio: Float = 0.50f,
+        minRadius: Int = 280,
+        maxRadius: Int = 720,
+        ratio: Float = 0.65f,
     ): Rect? {
         if (effectiveW <= 0 || effectiveH <= 0 || bitmapW <= 0 || bitmapH <= 0) return null
         val bx = (tapEffectiveX * bitmapW / effectiveW).coerceIn(0f, bitmapW.toFloat())

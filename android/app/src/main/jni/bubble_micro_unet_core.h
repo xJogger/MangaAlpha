@@ -31,10 +31,13 @@ static const uint32_t BUBBLE_MABM_ARCH_ID = 2u;
 static const uint32_t BUBBLE_MABM_INPUT_SIZE = 256u;
 static const uint32_t BUBBLE_MABM_WEIGHT_COUNT = 106512u;
 static const uint32_t BUBBLE_MABM_BIAS_COUNT = 2105u;
-static const float BUBBLE_MABM_TAP_SIGMA_NEAR = 10.0f;
-static const float BUBBLE_MABM_TAP_SIGMA_FAR = 30.0f;
-static const float BUBBLE_MABM_TAP_WEIGHT_NEAR = 0.60f;
-static const float BUBBLE_MABM_TAP_WEIGHT_FAR = 0.40f;
+static const float BUBBLE_MABM_TAP_SIGMA_NEAR = 14.0f;
+static const float BUBBLE_MABM_TAP_SIGMA_FAR = 56.0f;
+static const float BUBBLE_MABM_TAP_WEIGHT_NEAR = 0.28f;
+static const float BUBBLE_MABM_TAP_WEIGHT_FAR = 0.42f;
+static const float BUBBLE_MABM_TAP_WEIGHT_CAV = 0.30f;
+static const float BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f;
+static const uint8_t BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u;
 
 struct BubbleMicroUNetModelC {
     float* weights;  // length BUBBLE_MABM_WEIGHT_COUNT when loaded
@@ -96,9 +99,14 @@ BubbleStatusC bubbleMicroUNetArenaEnsure(BubbleMicroUNetArenaC* arena);
 
 /**
  * Builds the [4, 256, 256] planar CHW float32 input tensor from a 256x256
- * premultiplied RGBA_8888 ROI crop (unpremultiplied onto white paper) plus
- * dual-scale Gaussian tap channel:
- *   0.60 * exp(-d^2 / (2 * 10^2)) + 0.40 * exp(-d^2 / (2 * 30^2)).
+ * premultiplied RGBA_8888 ROI crop (composited onto white paper) plus the v2.2
+ * hybrid cavity-aware tap prior channel:
+ *   0.28 * exp(-d2Tap / (2 * 14^2)) +
+ *   0.42 * exp(-d2Eff / (2 * 56^2)) +
+ *   (cavHint ? 0.30 : 0.0)
+ * where `cavHint` is the 5x5-dilated 4-connected cavity over 1px 4-neighbor
+ * pre-eroded `whiteCore` (integer luma >= 192) with leak/dark-bubble guards
+ * and 0.45 centroid pull `(cxEff, cyEff) = 0.55 * tap + 0.45 * cavityMean`.
  */
 BubbleStatusC bubbleBuildMicroUNetInputRgba256(
     const uint8_t* rgba256,

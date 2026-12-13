@@ -450,6 +450,111 @@ class AndroidInvariantsGateTest {
         )
     }
 
+    @Test
+    fun v442BubbleStickerContractAndAntiBleedInvariantsGate() {
+        val androidRoot = locateAndroidDir()
+
+        // 1. Channel-4 v2.2 hybrid cavity-aware prior constants in bubble_micro_unet_core.h
+        val unetH = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_micro_unet_core.h").readText(Charsets.UTF_8))
+        assertTrue("Expected BUBBLE_MABM_TAP_SIGMA_NEAR = 14.0f", unetH.contains("BUBBLE_MABM_TAP_SIGMA_NEAR = 14.0f"))
+        assertTrue("Expected BUBBLE_MABM_TAP_SIGMA_FAR = 56.0f", unetH.contains("BUBBLE_MABM_TAP_SIGMA_FAR = 56.0f"))
+        assertTrue("Expected BUBBLE_MABM_TAP_WEIGHT_NEAR = 0.28f", unetH.contains("BUBBLE_MABM_TAP_WEIGHT_NEAR = 0.28f"))
+        assertTrue("Expected BUBBLE_MABM_TAP_WEIGHT_FAR = 0.42f", unetH.contains("BUBBLE_MABM_TAP_WEIGHT_FAR = 0.42f"))
+        assertTrue("Expected BUBBLE_MABM_TAP_WEIGHT_CAV = 0.30f", unetH.contains("BUBBLE_MABM_TAP_WEIGHT_CAV = 0.30f"))
+        assertTrue("Expected BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f", unetH.contains("BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f"))
+        assertTrue("Expected BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u", unetH.contains("BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u"))
+
+        // 2. bubble_micro_unet_core.cpp: bot dilations (2, 4), double centroid division (no 64-bit int div),
+        //    Patch #3 internal bold text exemption, R4 neck thresholds (1.25/2.89/10.24), R5 burst/fillToBox gates.
+        val unetCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_micro_unet_core.cpp").readText(Charsets.UTF_8))
+        assertTrue(
+            "Bottleneck DSResBlocks must use dilations (2, 4)",
+            unetCpp.contains("runRes(workA, 128, 16, 16, 2, workB)") &&
+                unetCpp.contains("runRes(workB, 128, 16, 16, 4, workA)"),
+        )
+        assertTrue(
+            "Channel-4 centroid division must use double FP division (Cortex-A9 safety, no __aeabi_ldivmod)",
+            unetCpp.contains("static_cast<double>(sumX) / static_cast<double>(areaCore)") &&
+                unetCpp.contains("static_cast<double>(sumY) / static_cast<double>(areaCore)"),
+        )
+        assertTrue(
+            "Stage-3 Patch #3 must guard internal bold glyph exemption with !touchesExterior && !touchesBorder && <= 420 && <= 48",
+            unetCpp.contains("!touchesExterior && !touchesBorder") &&
+                unetCpp.contains("compArea <= 420") &&
+                unetCpp.contains("(maxXComp - minXComp + 1) <= 48") &&
+                unetCpp.contains("(maxYComp - minYComp + 1) <= 48"),
+        )
+        assertTrue(
+            "Stage-3 R4 thresholds must be 1.25f erosion, 2.89f white rim / suppressForeign, 10.24f black border",
+            unetCpp.contains(">= 1.25f") &&
+                unetCpp.contains("<= 2.89f") &&
+                unetCpp.contains("> 2.89f") &&
+                unetCpp.contains("<= 10.24f"),
+        )
+        assertTrue(
+            "Stage-3 R5 must enforce adaptive minFillToBox (0.24f / 0.34f) and r=3 shaved core (effD2 >= 9.0f, >= 240, >= 0.22f)",
+            unetCpp.contains("minFillToBox") &&
+                unetCpp.contains("? 0.24f : 0.34f") &&
+                unetCpp.contains("effD2 >= 9.0f") &&
+                unetCpp.contains("shavedArea >= 240") &&
+                unetCpp.contains("coreCompactness >= 0.22f"),
+        )
+
+        // 3. bubble_detector_core.cpp: R1 physBt vs innerRoiBt split with hard text gate on innerRoiBt != 0u.
+        val detCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_core.cpp").readText(Charsets.UTF_8))
+        assertTrue(
+            "detectWhiteBubbles must split physBt and innerRoiBt",
+            detCpp.contains("physBt") && detCpp.contains("innerRoiBt"),
+        )
+        assertTrue(
+            "detectWhiteBubbles must enforce detached.total < 2 || !(text.score >= 0.18) on innerRoiBt != 0u",
+            detCpp.contains("innerRoiBt != 0u") && detCpp.contains("detached.total < 2 || !(text.score >= 0.18)"),
+        )
+
+        // 4. BubbleGeometry.kt: R1 FastROI defaults (280/720/0.65f) & R2/R3 thresholds (0.72/0.28/0.74/0.45/0.55, <=6/>=249, 1.46/1.65/0.40).
+        val geomKt = stripCLikeComments(
+            File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleGeometry.kt").readText(Charsets.UTF_8),
+        )
+        assertTrue(
+            "computeLocalSearchRoi must default to minRadius=280, maxRadius=720, ratio=0.65f",
+            geomKt.contains("minRadius: Int = 280") &&
+                geomKt.contains("maxRadius: Int = 720") &&
+                geomKt.contains("ratio: Float = 0.65f"),
+        )
+        assertTrue(
+            "computeAdaptiveStickerRoi must enforce 0.72/0.28/0.74/0.45/0.55 R2/R3 thresholds",
+            geomKt.contains("0.72f * pageMinSide") &&
+                geomKt.contains("0.28f * pageArea") &&
+                geomKt.contains("0.74f * pageMinSide") &&
+                geomKt.contains("0.45f") &&
+                geomKt.contains("0.55f"),
+        )
+        assertTrue(
+            "computeExpandedRoiOnWallHit must enforce <=6/>=249 thresholds, 0.18f shift, 1.46f single & 1.65f dual-wall + 0.40f center pull",
+            geomKt.contains("minX <= 6") &&
+                geomKt.contains("maxX >= 249") &&
+                geomKt.contains("0.18f * oldSpan") &&
+                geomKt.contains("1.46f") &&
+                geomKt.contains("1.65f") &&
+                geomKt.contains("0.40f"),
+        )
+
+        // 5. BubbleDetectionCoordinator.kt: gentle 0.70/0.30 seed pull + forwards bubbleCenterX/Y to computeExpandedRoiOnWallHit.
+        val coordKt = stripCLikeComments(
+            File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt").readText(Charsets.UTF_8),
+        )
+        assertTrue(
+            "predictNaturalStickerMask must apply 0.70/0.30 gentle inward seed pull",
+            coordKt.contains("0.70f * hit.effectiveX + 0.30f * bubble.centerX") &&
+                coordKt.contains("0.70f * hit.effectiveY + 0.30f * bubble.centerY"),
+        )
+        assertTrue(
+            "predictNaturalStickerMask must pass bubbleCenterX/Y to computeExpandedRoiOnWallHit",
+            coordKt.contains("bubbleCenterX = bubble.centerX") &&
+                coordKt.contains("bubbleCenterY = bubble.centerY"),
+        )
+    }
+
     private fun stripCLikeComments(src: String): String = src
         .replace(Regex("""/\*[\s\S]*?\*/"""), "")
         .replace(Regex("""//[^\n]*"""), "")

@@ -1518,9 +1518,11 @@ class BubbleDetectionCoordinatorTest {
             assertNotNull(maskData)
             assertEquals("Wall hit must retry strictly ONCE (total 2 inference calls)", 2, predictCalls.get())
             val pass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(centeredBubble, 1000, 1500, tapX = 430f, tapY = 570f)
-            assertTrue(
-                "Final ROI must be expanded 1.42x over Pass-1 ROI (${pass1Roi.width()} -> ${maskData!!.roiEffective.width()})",
-                maskData.roiEffective.width() > pass1Roi.width() * 1.35f,
+            assertEquals(
+                "Final ROI must be expanded 1.46x over Pass-1 ROI",
+                pass1Roi.width() * 1.46f,
+                maskData!!.roiEffective.width(),
+                1e-2f,
             )
         } finally {
             display.releaseOwner()
@@ -1773,6 +1775,8 @@ class BubbleDetectionCoordinatorTest {
                 maxY = 220,
                 effectiveW = 1000,
                 effectiveH = 1500,
+                bubbleCenterX = bleedBubble.centerX,
+                bubbleCenterY = bleedBubble.centerY,
             )
             assertNotNull("Expected right inner-wall expansion on Pass-1", expectedPass2Roi)
             val expectedPass2Valid = BubbleGeometry.computeValidMaskBounds256(expectedPass2Roi!!, 1000, 1500)
@@ -1832,6 +1836,148 @@ class BubbleDetectionCoordinatorTest {
             assertNotNull(interiorMask)
             assertEquals(listOf(Rect(0, 0, 256, 256)), seenMaskValidBounds)
         } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun stage2GentleInwardSeedPullAndDualWall165xRecenterTowardBubbleCenter() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenTaps256 = mutableListOf<Pair<Float, Float>>()
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        // Oversized bubble (width=760 > 0.72*1000) so Pass-1 ROI is shifted away from bubble.center toward tap;
+        // then simulate Pass-1 hitting BOTH left & right inner walls (minX=5, maxX=250) to verify 1.65x + 40% recenter!
+        val oversizedBubble = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
+        val tapX = 220f
+        val tapY = 440f
+        val expectedSeedX = 0.70f * tapX + 0.30f * oversizedBubble.centerX
+        val expectedSeedY = 0.70f * tapY + 0.30f * oversizedBubble.centerY
+        val expectedPass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
+            bubble = oversizedBubble,
+            effectiveW = 1000,
+            effectiveH = 1500,
+            tapX = expectedSeedX,
+            tapY = expectedSeedY,
+        )
+        val expectedPass2Roi = BubbleGeometry.computeExpandedRoiOnWallHit(
+            roiEffective = expectedPass1Roi,
+            minX = 5,
+            minY = 40,
+            maxX = 250,
+            maxY = 210,
+            effectiveW = 1000,
+            effectiveH = 1500,
+            bubbleCenterX = oversizedBubble.centerX,
+            bubbleCenterY = oversizedBubble.centerY,
+        )!!
+
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, tx256, ty256, _, allowModel, _ ->
+            seenTaps256.add(tx256 to ty256)
+            val isPass1 = seenTaps256.size == 1
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = if (isPass1) 5 else 30,
+                minY = 40,
+                maxX = if (isPass1) 250 else 226,
+                maxY = 210,
+                area = 180 * 170,
+                usedMicroUNet = allowModel,
+            )
+        }
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val maskData = coordinator.predictNaturalStickerMask(
+                makeHit(tapX, tapY, display),
+                oversizedBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(maskData)
+            assertEquals("Dual-wall hit must trigger strictly 1 retry (2 calls total)", 2, seenTaps256.size)
+
+            // Pass-1 tapX256/tapY256 must use 0.70*tap + 0.30*bubbleCenter (NOT raw tap).
+            val expTap1X = ((expectedSeedX - expectedPass1Roi.left) * 256f / expectedPass1Roi.width()).coerceIn(0f, 255f)
+            val expTap1Y = ((expectedSeedY - expectedPass1Roi.top) * 256f / expectedPass1Roi.height()).coerceIn(0f, 255f)
+            assertEquals(expTap1X, seenTaps256[0].first, 1e-2f)
+            assertEquals(expTap1Y, seenTaps256[0].second, 1e-2f)
+
+            // Final ROI must match exact 1.65x dual-wall expansion + 40% center pull toward bubble.centerX!
+            assertEquals(expectedPass2Roi.width(), maskData!!.roiEffective.width(), 1e-2f)
+            assertEquals(expectedPass2Roi.centerX(), maskData.roiEffective.centerX(), 1e-2f)
+            assertEquals(expectedPass2Roi.centerY(), maskData.roiEffective.centerY(), 1e-2f)
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun sameBubbleHeadAndTailTapsAndAntiBleedPatch1CandidateListPreservation() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 36,
+                minY = 36,
+                maxX = 220,
+                maxY = 220,
+                area = 184 * 184,
+                usedMicroUNet = allowModel,
+            )
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        // 1. Same 3-lobe conjoined bubble tapped at head vs tail produces identical non-oversized ROI & tight bounds.
+        val triBubble = BubbleCandidate(200f, 300f, 400f, 400f, 0.93f, BubbleKind.NORMAL_LIGHT)
+        // 2. Two tightly-touching 45-deg diagonal bubbles (~28% AABB overlap) MUST remain 2 separate candidates (Patch #1).
+        val diagTR = BubbleCandidate(360f, 200f, 220f, 220f, 0.91f, BubbleKind.NORMAL_LIGHT)
+        val diagBL = BubbleCandidate(240f, 320f, 220f, 220f, 0.90f, BubbleKind.NORMAL_LIGHT)
+        val provider = FakeProvider(onDetectPage = { _, _ -> listOf(diagTR, diagBL) })
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val headMask = coordinator.predictNaturalStickerMask(
+                makeHit(240f, 340f, display),
+                triBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            val tailMask = coordinator.predictNaturalStickerMask(
+                makeHit(560f, 660f, display),
+                triBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(headMask)
+            assertNotNull(tailMask)
+            assertEquals(headMask!!.roiEffective, tailMask!!.roiEffective)
+            assertEquals(headMask.tightEffective, tailMask.tightEffective)
+
+            // Patch #1: opening popup on top-right diagonal bubble preserves both separate candidates without merging.
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+            assertTrue(controller.onSingleTap(makeHit(490f, 290f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            val state = controller.popupState.value
+            assertNotNull(state)
+            assertEquals("Patch #1: diagonal touching bubbles must NEVER be merged", 2, state!!.bubbles.size)
+            assertEquals(diagTR, state.currentBubble)
+            assertEquals(listOf(diagTR, diagBL), state.bubbles)
+        } finally {
+            scope.cancel()
             display.releaseOwner()
         }
     }

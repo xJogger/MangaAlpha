@@ -898,8 +898,17 @@ internal class BubbleDetectionCoordinator(
         if (effW <= 0 || effH <= 0) return null
 
         return withContext(workerDispatcher) {
-            val seedX = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveX else bubble.centerX
-            val seedY = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveY else bubble.centerY
+            val insideBubble = bubble.contains(hit.effectiveX, hit.effectiveY)
+            val seedX = if (insideBubble) {
+                0.70f * hit.effectiveX + 0.30f * bubble.centerX
+            } else {
+                bubble.centerX
+            }
+            val seedY = if (insideBubble) {
+                0.70f * hit.effectiveY + 0.30f * bubble.centerY
+            } else {
+                bubble.centerY
+            }
             var roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(
                 bubble = bubble,
                 effectiveW = effW,
@@ -949,8 +958,9 @@ internal class BubbleDetectionCoordinator(
                     return@withContext null
                 }
 
-                // Stage-2 (2A): If Pass-1 mask hits a non-physical-edge inner wall, shift 16% toward
-                // the hit wall(s) and expand 1.42x, retrying model inference STRICTLY AT MOST ONCE.
+                // Stage-2 (R3): If Pass-1 mask hits a non-physical-edge inner wall (<=6 or >=249),
+                // shift 18% & expand 1.46x on single wall (or expand 1.65x & pull 40% toward
+                // bubble center on opposite dual-wall hit), retrying STRICTLY AT MOST ONCE.
                 val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
                     roiEffective = roiEffective,
                     minX = pred.minX,
@@ -959,6 +969,8 @@ internal class BubbleDetectionCoordinator(
                     maxY = pred.maxY,
                     effectiveW = effW,
                     effectiveH = effH,
+                    bubbleCenterX = bubble.centerX,
+                    bubbleCenterY = bubble.centerY,
                 )
                 if (expandedRoi != null && !isCircuitBroken && !BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                     val retryPred = runMaskPass(expandedRoi)

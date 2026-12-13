@@ -1489,13 +1489,26 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
     float* chT = outInput4x256x256 + 3u * kPlane256;
 
     const float inv255 = 1.0f / 255.0f;
-    const float invTwoSigmaNear2 = -1.0f / (2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR);
-    const float invTwoSigmaFar2 = -1.0f / (2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR);
 
+    // Temporary cavity buffers via OwnedPodBuf; on OOM safely degrade to validCavity = false.
+    OwnedPodBuf<uint8_t> whiteBuf;
+    OwnedPodBuf<uint8_t> whiteCoreBuf;
+    OwnedPodBuf<uint8_t> compCoreBuf;
+    OwnedPodBuf<uint8_t> cavHintBuf;
+    OwnedPodBuf<int32_t> queueBuf;
+    const bool hasCavityBufs =
+        whiteBuf.alloc(kPlane256) &&
+        whiteCoreBuf.alloc(kPlane256) &&
+        compCoreBuf.allocZeroed(kPlane256) &&
+        cavHintBuf.alloc(kPlane256) &&
+        queueBuf.alloc(kPlane256);
+
+    uint8_t* white = hasCavityBufs ? whiteBuf.data() : nullptr;
+
+    // 1. Composite onto white paper, apply optional invertLuma, emit planar RGB [0..1].
+    // 2. Compute integer luma = (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
     for (int32_t y = 0; y < kInputSize; ++y) {
         const uint8_t* row = rgba256 + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
-        const float dy = static_cast<float>(y) - tapY256;
-        const float dy2 = dy * dy;
         const size_t rowOff = static_cast<size_t>(y) * kInputSize;
 
         for (int32_t x = 0; x < kInputSize; ++x) {
@@ -1523,10 +1536,204 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
             chR[idx] = static_cast<float>(r) * inv255;
             chG[idx] = static_cast<float>(g) * inv255;
             chB[idx] = static_cast<float>(b) * inv255;
-            const float dx = static_cast<float>(x) - tapX256;
-            const float d2 = dx * dx + dy2;
-            chT[idx] = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(d2 * invTwoSigmaNear2) +
-                       BUBBLE_MABM_TAP_WEIGHT_FAR * expf(d2 * invTwoSigmaFar2);
+            if (white) {
+                const int32_t luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
+                white[idx] = (luma >= static_cast<int32_t>(BUBBLE_MABM_CAV_WHITE_LUMA_MIN)) ? 1u : 0u;
+            }
+        }
+    }
+
+    bool validCavity = false;
+    float cxEff = tapX256;
+    float cyEff = tapY256;
+    uint8_t* cavHint = nullptr;
+
+    if (hasCavityBufs) {
+        // 3. 1px 4-neighbor pre-erosion on interior [1..254] to seal 45-deg AA gray seams;
+        //    outer 1px border ring preserves white[].
+        uint8_t* whiteCore = whiteCoreBuf.data();
+        memcpy(whiteCore, white, kInputSize);
+        memcpy(whiteCore + static_cast<size_t>(kInputSize - 1) * kInputSize,
+               white + static_cast<size_t>(kInputSize - 1) * kInputSize,
+               kInputSize);
+        for (int32_t y = 1; y < kInputSize - 1; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+            whiteCore[rowOff] = white[rowOff];
+            whiteCore[rowOff + (kInputSize - 1)] = white[rowOff + (kInputSize - 1)];
+            for (int32_t x = 1; x < kInputSize - 1; ++x) {
+                const size_t idx = rowOff + static_cast<size_t>(x);
+                whiteCore[idx] =
+                    (white[idx] && white[idx - 1u] && white[idx + 1u] &&
+                     white[idx - kInputSize] && white[idx + kInputSize])
+                        ? 1u
+                        : 0u;
+            }
+        }
+
+        // 4. Seed localization (strictly smallest d2 in row-major [-12..+12]) & 4-connected BFS.
+        const int32_t itx = clampI32(static_cast<int32_t>(floorf(tapX256 + 0.5f)), 0, 255);
+        const int32_t ity = clampI32(static_cast<int32_t>(floorf(tapY256 + 0.5f)), 0, 255);
+        bool found = false;
+        int32_t sx = itx;
+        int32_t sy = ity;
+        if (whiteCore[ity * kInputSize + itx] == 1u) {
+            found = true;
+        } else {
+            const int32_t py0 = maxI32(0, ity - 12);
+            const int32_t py1 = minI32(255, ity + 12);
+            const int32_t px0 = maxI32(0, itx - 12);
+            const int32_t px1 = minI32(255, itx + 12);
+            int32_t bestD2 = INT32_MAX;
+            for (int32_t py = py0; py <= py1; ++py) {
+                const size_t rowOff = static_cast<size_t>(py) * kInputSize;
+                const int32_t dy = py - ity;
+                const int32_t dy2 = dy * dy;
+                for (int32_t px = px0; px <= px1; ++px) {
+                    if (whiteCore[rowOff + static_cast<size_t>(px)] == 1u) {
+                        const int32_t dx = px - itx;
+                        const int32_t d2 = dx * dx + dy2;
+                        if (d2 < bestD2) {
+                            bestD2 = d2;
+                            sx = px;
+                            sy = py;
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (found) {
+            uint8_t* compCore = compCoreBuf.data();
+            int32_t* q = queueBuf.data();
+            int32_t head = 0;
+            int32_t tail = 0;
+            const int32_t startIdx = sy * kInputSize + sx;
+            compCore[startIdx] = 1u;
+            q[tail++] = startIdx;
+
+            int32_t areaCore = 0;
+            int32_t minX = 255;
+            int32_t maxX = 0;
+            int32_t minY = 255;
+            int32_t maxY = 0;
+            int64_t sumX = 0;
+            int64_t sumY = 0;
+
+            while (head < tail) {
+                const int32_t cur = q[head++];
+                const int32_t cx = cur & 255;
+                const int32_t cy = cur >> 8;
+                ++areaCore;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (cy < minY) minY = cy;
+                if (cy > maxY) maxY = cy;
+                sumX += static_cast<int64_t>(cx);
+                sumY += static_cast<int64_t>(cy);
+
+                if (cx > 0) {
+                    const int32_t ni = cur - 1;
+                    if (whiteCore[ni] && !compCore[ni]) {
+                        compCore[ni] = 1u;
+                        q[tail++] = ni;
+                    }
+                }
+                if (cx < 255) {
+                    const int32_t ni = cur + 1;
+                    if (whiteCore[ni] && !compCore[ni]) {
+                        compCore[ni] = 1u;
+                        q[tail++] = ni;
+                    }
+                }
+                if (cy > 0) {
+                    const int32_t ni = cur - kInputSize;
+                    if (whiteCore[ni] && !compCore[ni]) {
+                        compCore[ni] = 1u;
+                        q[tail++] = ni;
+                    }
+                }
+                if (cy < 255) {
+                    const int32_t ni = cur + kInputSize;
+                    if (whiteCore[ni] && !compCore[ni]) {
+                        compCore[ni] = 1u;
+                        q[tail++] = ni;
+                    }
+                }
+            }
+
+            // 5. Broken-outline leak guard & dark-bubble guard.
+            const bool spansLR = (minX <= 1 && maxX >= 254);
+            const bool spansTB = (minY <= 1 && maxY >= 254);
+            if (areaCore >= 48 && areaCore <= 44000 && !spansLR && !spansTB) {
+                validCavity = true;
+                // Must use double FP division (forbids 64-bit soft integer div __aeabi_ldivmod on ARMv7).
+                const float meanX = static_cast<float>(static_cast<double>(sumX) / static_cast<double>(areaCore));
+                const float meanY = static_cast<float>(static_cast<double>(sumY) / static_cast<double>(areaCore));
+                cxEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapX256 + BUBBLE_MABM_CAV_PULL_ALPHA * meanX;
+                cyEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapY256 + BUBBLE_MABM_CAV_PULL_ALPHA * meanY;
+
+                // Separable 5x5 square dilation (radius 2) of compCore -> cavHint.
+                // Reuse whiteBuf as horizontal 1D OR intermediate (white[] no longer needed).
+                uint8_t* tmpH = whiteBuf.data();
+                for (int32_t y = 0; y < kInputSize; ++y) {
+                    const uint8_t* srcRow = compCore + static_cast<size_t>(y) * kInputSize;
+                    uint8_t* dstRow = tmpH + static_cast<size_t>(y) * kInputSize;
+                    for (int32_t x = 0; x < kInputSize; ++x) {
+                        const int32_t x0 = maxI32(0, x - 2);
+                        const int32_t x1 = minI32(255, x + 2);
+                        uint8_t hit = 0u;
+                        for (int32_t kx = x0; kx <= x1; ++kx) {
+                            if (srcRow[kx]) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                        dstRow[x] = hit;
+                    }
+                }
+                cavHint = cavHintBuf.data();
+                for (int32_t y = 0; y < kInputSize; ++y) {
+                    const int32_t y0 = maxI32(0, y - 2);
+                    const int32_t y1 = minI32(255, y + 2);
+                    uint8_t* dstRow = cavHint + static_cast<size_t>(y) * kInputSize;
+                    for (int32_t x = 0; x < kInputSize; ++x) {
+                        uint8_t hit = 0u;
+                        for (int32_t ky = y0; ky <= y1; ++ky) {
+                            if (tmpH[static_cast<size_t>(ky) * kInputSize + static_cast<size_t>(x)]) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                        dstRow[x] = hit;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Synthesize Channel-4 in pure float32 (exact match to Python & Web TS).
+    const float denomNear = 2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR;
+    const float denomFar = 2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR;
+    for (int32_t y = 0; y < kInputSize; ++y) {
+        const float yf = static_cast<float>(y);
+        const float dyTap = yf - tapY256;
+        const float dyTap2 = dyTap * dyTap;
+        const float dyEff = yf - cyEff;
+        const float dyEff2 = dyEff * dyEff;
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+        for (int32_t x = 0; x < kInputSize; ++x) {
+            const float xf = static_cast<float>(x);
+            const float dxTap = xf - tapX256;
+            const float d2Tap = dxTap * dxTap + dyTap2;
+            const float dxEff = xf - cxEff;
+            const float d2Eff = dxEff * dxEff + dyEff2;
+            const size_t idx = rowOff + static_cast<size_t>(x);
+            const float cavAdd =
+                (validCavity && cavHint != nullptr && cavHint[idx] != 0u) ? BUBBLE_MABM_TAP_WEIGHT_CAV : 0.0f;
+            chT[idx] = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-d2Tap / denomNear) +
+                       BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-d2Eff / denomFar) +
+                       cavAdd;
         }
     }
     return BUBBLE_STATUS_OK;
@@ -1655,12 +1862,12 @@ BubbleStatusC bubbleMicroUNetForward(
     st = runRes(workA, 96, 32, 32, 1, s3);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=1) -> DSResBlock(128, d=2) => workA
+    // 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=2) -> DSResBlock(128, d=4) => workA
     st = runDs(s3, 96, 32, 32, false, nullptr, 0, 128, 2, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, 128, 16, 16, 1, workB);
+    st = runRes(workA, 128, 16, 16, 2, workB);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workB, 128, 16, 16, 2, workA);
+    st = runRes(workB, 128, 16, 16, 4, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
     // 6. dec3 (32x32): DSConv(cat(up2x(b), s3)[224] -> 96, s=1) => workB (u3)
@@ -2146,12 +2353,102 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
             const bool inCavity = (binBuf.data()[i] != 0u) && (luma[i] >= 142u);
             notCavity[i] = inCavity ? 0u : 1u;
         }
-        // 2. Erode interior cavity by 1.5px (dist2 >= 2.25f) to sever 1~2px touching-bubble dividers.
+        // 1b. Anti-bleed Patch #3 (R4-hardened): exempt strictly internal floating bold text strokes
+        //     inside binBuf (not touching image border or binBuf==0 exterior, area<=420, bbox<=48x48)
+        //     so center taps on large bold text traverse cleanly while 100% preserving black borders
+        //     and long dividing lines.
+        {
+            OwnedPodBuf<uint8_t> darkVisitedBuf;
+            if (!darkVisitedBuf.allocZeroed(kPlane256)) return BUBBLE_STATUS_OOM;
+            uint8_t* darkVisited = darkVisitedBuf.data();
+            const uint8_t* bin = binBuf.data();
+            int32_t* q = queueBuf.data();
+
+            for (int32_t startIdx = 0; startIdx < static_cast<int32_t>(kPlane256); ++startIdx) {
+                if (!bin[startIdx] || luma[startIdx] >= 142u || darkVisited[startIdx]) {
+                    continue;
+                }
+                int32_t head = 0;
+                int32_t tail = 0;
+                darkVisited[startIdx] = 1u;
+                q[tail++] = startIdx;
+
+                int32_t minXComp = 255;
+                int32_t maxXComp = 0;
+                int32_t minYComp = 255;
+                int32_t maxYComp = 0;
+                bool touchesBorder = false;
+                bool touchesExterior = false;
+
+                while (head < tail) {
+                    const int32_t cur = q[head++];
+                    const int32_t cx = cur & 255;
+                    const int32_t cy = cur >> 8;
+                    if (cx < minXComp) minXComp = cx;
+                    if (cx > maxXComp) maxXComp = cx;
+                    if (cy < minYComp) minYComp = cy;
+                    if (cy > maxYComp) maxYComp = cy;
+
+                    if (cx == 0 || cx == kInputSize - 1 || cy == 0 || cy == kInputSize - 1) {
+                        touchesBorder = true;
+                    }
+
+                    if (cx > 0) {
+                        const int32_t ni = cur - 1;
+                        if (!bin[ni]) {
+                            touchesExterior = true;
+                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
+                            darkVisited[ni] = 1u;
+                            q[tail++] = ni;
+                        }
+                    }
+                    if (cx < kInputSize - 1) {
+                        const int32_t ni = cur + 1;
+                        if (!bin[ni]) {
+                            touchesExterior = true;
+                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
+                            darkVisited[ni] = 1u;
+                            q[tail++] = ni;
+                        }
+                    }
+                    if (cy > 0) {
+                        const int32_t ni = cur - kInputSize;
+                        if (!bin[ni]) {
+                            touchesExterior = true;
+                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
+                            darkVisited[ni] = 1u;
+                            q[tail++] = ni;
+                        }
+                    }
+                    if (cy < kInputSize - 1) {
+                        const int32_t ni = cur + kInputSize;
+                        if (!bin[ni]) {
+                            touchesExterior = true;
+                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
+                            darkVisited[ni] = 1u;
+                            q[tail++] = ni;
+                        }
+                    }
+                }
+
+                const int32_t compArea = tail;
+                if (!touchesExterior && !touchesBorder &&
+                    compArea <= 420 &&
+                    (maxXComp - minXComp + 1) <= 48 &&
+                    (maxYComp - minYComp + 1) <= 48) {
+                    for (int32_t k = 0; k < tail; ++k) {
+                        notCavity[q[k]] = 0u;
+                    }
+                }
+            }
+        }
+        // 2. Erode interior cavity by 1.12px (dist2 >= 1.25f) to sever 1~2px touching-bubble dividers
+        //    while preserving narrow white open necks of conjoined bubbles.
         BubbleStatusC edtSt = computeSquaredEdt2d(notCavity, kInputSize, kInputSize, dist2FloodBuf.data(), noCancel);
         if (edtSt != BUBBLE_STATUS_OK) return edtSt;
         uint8_t* eroded = workBufB.data();
         for (size_t i = 0u; i < kPlane256; ++i) {
-            eroded[i] = (!notCavity[i] && dist2FloodBuf.data()[i] >= 2.25f) ? 1u : 0u;
+            eroded[i] = (!notCavity[i] && dist2FloodBuf.data()[i] >= 1.25f) ? 1u : 0u;
         }
 
         // 3. Find nearest eroded interior seed within 22px of tap and run 4-connected flood.
@@ -2164,8 +2461,8 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
         }
 
         if (coreArea >= 16) {
-            // 4. Re-dilate floodCore by 3.5px (dist2 <= 12.25f) to restore own black outline while
-            //    preventing jump across a 1~2px black line into a neighboring bubble's white cavity.
+            // 4. Re-dilate floodCore by 3.20px (dist2 <= 10.24f) for own black outline and 1.70px
+            //    (dist2 <= 2.89f) for white rim while staying strictly behind 1~2px dividing walls.
             edtSt = computeSquaredEdt2d(floodCore, kInputSize, kInputSize, dist2FloodBuf.data(), noCancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
             uint8_t* dilatedCore = workBufB.data();
@@ -2176,12 +2473,12 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
                 }
                 const float d2 = dist2FloodBuf.data()[i];
                 if (luma[i] < 142u) {
-                    // Own black border / internal ink: restore up to 3.5px from floodCore.
-                    dilatedCore[i] = (d2 <= 12.25f) ? 1u : 0u;
+                    // Own black border / internal ink: restore up to 3.20px from floodCore.
+                    dilatedCore[i] = (d2 <= 10.24f) ? 1u : 0u;
                 } else {
-                    // White interior rim: restore up to 2.0px (own eroded 1.5px edge + sharp corners),
-                    // strictly staying behind any 1~2px dividing line (neighbor cavity is >= 2.83..3.0px away).
-                    dilatedCore[i] = (d2 <= 4.0f) ? 1u : 0u;
+                    // White interior rim: restore up to 1.70px (own eroded 1.12px edge + sharp corners),
+                    // strictly staying behind any 1~2px dividing line.
+                    dilatedCore[i] = (d2 <= 2.89f) ? 1u : 0u;
                 }
             }
             // Fill enclosed internal text holes (e.g. bold thick strokes inside bubble) without merging exterior.
@@ -2283,12 +2580,89 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     const float perimF = static_cast<float>(perim);
     const float compactness = (4.0f * kPiF * filledF) / (perimF * perimF);
 
+    const float minFillToBox =
+        (filledArea >= 2400 && meanProb >= 0.70f && preFillSolidity >= 0.76f) ? 0.24f : 0.34f;
+
     if (preFillSolidity < 0.68f ||
         meanProb < 0.62f ||
         highConfRatio < 0.40f ||
-        fillToBox < 0.34f ||
-        compactness < 0.12f) {
+        fillToBox < minFillToBox) {
         return BUBBLE_STATUS_NOT_FOUND;
+    }
+
+    if (compactness < 0.12f) {
+        // R5 spiky-burst shaved-core compactness exemption: shave outer r=3px spikes (effD2 < 9.0f)
+        // including 1px zero-padded outer image border; admit spiky shout bubbles whose solid torso
+        // satisfies shavedArea >= 240 && coreCompactness >= 0.22 while rejecting thin sieve meshes.
+        bool spikyBurstPassed = false;
+        if (filledArea >= 640 && preFillSolidity >= 0.75f && meanProb >= 0.68f) {
+            OwnedPodBuf<uint8_t> extMaskBuf;
+            OwnedPodBuf<uint8_t> shavedBuf;
+            OwnedPodBuf<float> dist2ExtBuf;
+            if (!extMaskBuf.alloc(kPlane256) ||
+                !shavedBuf.alloc(kPlane256) ||
+                !dist2ExtBuf.alloc(kPlane256)) {
+                return BUBBLE_STATUS_OOM;
+            }
+            uint8_t* extMask = extMaskBuf.data();
+            for (size_t i = 0u; i < kPlane256; ++i) {
+                extMask[i] = keepFilled[i] ? 0u : 1u;
+            }
+            const BubbleStatusC edtExtSt =
+                computeSquaredEdt2d(extMask, kInputSize, kInputSize, dist2ExtBuf.data(), noCancel);
+            if (edtExtSt != BUBBLE_STATUS_OK) return edtExtSt;
+
+            uint8_t* shaved = shavedBuf.data();
+            const float* dist2Ext = dist2ExtBuf.data();
+            int32_t shavedArea = 0;
+            for (int32_t y = 0; y < kInputSize; ++y) {
+                const int32_t borderDy = minI32(y + 1, kInputSize - y);
+                const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+                for (int32_t x = 0; x < kInputSize; ++x) {
+                    const size_t idx = rowOff + static_cast<size_t>(x);
+                    if (!keepFilled[idx]) {
+                        shaved[idx] = 0u;
+                        continue;
+                    }
+                    const int32_t borderD = minI32(minI32(x + 1, kInputSize - x), borderDy);
+                    const float borderD2 = static_cast<float>(borderD * borderD);
+                    const float effD2 = (dist2Ext[idx] < borderD2) ? dist2Ext[idx] : borderD2;
+                    if (effD2 >= 9.0f) {
+                        shaved[idx] = 1u;
+                        ++shavedArea;
+                    } else {
+                        shaved[idx] = 0u;
+                    }
+                }
+            }
+
+            if (shavedArea >= 240) {
+                int32_t shavedPerim = 0;
+                for (int32_t y = 0; y < kInputSize; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+                    for (int32_t x = 0; x < kInputSize; ++x) {
+                        const size_t idx = rowOff + static_cast<size_t>(x);
+                        if (!shaved[idx]) continue;
+                        const bool isBoundary =
+                            (x == 0 || x == kInputSize - 1 || y == 0 || y == kInputSize - 1) ||
+                            (!shaved[idx - 1u] || !shaved[idx + 1u] ||
+                             !shaved[idx - kInputSize] || !shaved[idx + kInputSize]);
+                        if (isBoundary) ++shavedPerim;
+                    }
+                }
+                if (shavedPerim > 0) {
+                    const float shavedF = static_cast<float>(shavedArea);
+                    const float shavedPerimF = static_cast<float>(shavedPerim);
+                    const float coreCompactness = (4.0f * kPiF * shavedF) / (shavedPerimF * shavedPerimF);
+                    if (coreCompactness >= 0.22f) {
+                        spikyBurstPassed = true;
+                    }
+                }
+            }
+        }
+        if (!spikyBurstPassed) {
+            return BUBBLE_STATUS_NOT_FOUND;
+        }
     }
 
     if (suppressForeign) {
@@ -2302,7 +2676,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
                     // Strictly zero any neighbor bubble response > 4px away from selected component,
                     // plus any separated white cavity on the far side of a 1~2px black dividing line.
                     if (dist2Keep.data()[i] > 16.0f ||
-                        (luma != nullptr && luma[i] >= 142u && d2Flood[i] > 4.0f)) {
+                        (luma != nullptr && luma[i] >= 142u && d2Flood[i] > 2.89f)) {
                         inOutProb256x256[i] = 0.0f;
                     }
                 }
