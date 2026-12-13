@@ -948,8 +948,8 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
 
     const BubbleStatusC loadSt = bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize);
     CHECK(loadSt == BUBBLE_STATUS_OK, "model load failed: %d", loadSt);
-    CHECK(model.loaded == 1u && model.crc32 == 0x950ad138u,
-          "unexpected CRC32 0x%08x (expected 0x950ad138)", model.crc32);
+    CHECK(model.loaded == 1u && model.crc32 == 0xe28a93e5u,
+          "unexpected CRC32 0x%08x (expected 0xe28a93e5)", model.crc32);
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
     float* inpFromRgba = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
@@ -1997,7 +1997,7 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.crc32 == 0x950ad138u, "1A CRC32 must stay 0x950ad138");
+    CHECK(model.crc32 == 0xe28a93e5u, "1A CRC32 must stay 0xe28a93e5");
     free(mabmBytes);
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
