@@ -167,6 +167,31 @@ BubbleStatusC predictClassicBubbleMask256(
     void* cancelCtx);
 
 /**
+ * Physical-page-clipped variant of `predictClassicBubbleMask256`: marks pixels
+ * outside `[validX0, validX1) x [validY0, validY1)` as `bright = 0` BEFORE
+ * flood-fill / connected-component labeling so e-ink classic fallback never
+ * floods out of a bleed bubble into off-page white padding, and strictly zeroes
+ * all out-of-page pixels in `outProb256x256`.
+ *
+ * Coordinates are safely clamped to `0 <= validX0 <= validX1 <= 256` and
+ * `0 <= validY0 <= validY1 <= 256`; an empty valid range returns
+ * `BUBBLE_STATUS_NOT_FOUND`.
+ */
+BubbleStatusC predictClassicBubbleMask256Clipped(
+    const uint8_t* rgba256,
+    int32_t strideBytes,
+    float tapX256,
+    float tapY256,
+    uint8_t invertLuma,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
+    float* outProb256x256,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx);
+
+/**
  * Isolates the foreground bubble component nearest (tapX256, tapY256) in
  * `inOutProb256x256` (enforcing Stage-3 6-rule anti-sieve quality gates and
  * zeroing unrelated distant bubbles when `suppressForeign != 0`) and writes
@@ -204,6 +229,32 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
     float probThreshold,
     int32_t marginPx,
     uint8_t suppressForeign,
+    BubbleMaskBoundsC* outBounds);
+
+/**
+ * Physical-page-clipped variant of `extractTightBubbleBoundsWithBarrier256`:
+ * hard-zeroes `inOutProb256x256` outside `[validX0, validX1) x [validY0, validY1)`
+ * BEFORE binarization, Stage-3 black-line barrier flooding, and 6-rule quality
+ * gating, clamps `outBounds` strictly within the valid rect, and guarantees
+ * `inOutProb256x256` remains strictly `0.0f` outside the valid rect.
+ *
+ * Returns `BUBBLE_STATUS_NOT_FOUND` when the clamped valid range is empty.
+ */
+BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
+    float* inOutProb256x256,
+    const uint8_t* guideRgba256,
+    int32_t guideStrideBytes,
+    uint8_t invertLuma,
+    uint8_t isDarkBubble,
+    float tapX256,
+    float tapY256,
+    float probThreshold,
+    int32_t marginPx,
+    uint8_t suppressForeign,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
     BubbleMaskBoundsC* outBounds);
 
 /**
@@ -319,6 +370,40 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     int32_t einkBorderRadiusPx,
     uint8_t einkMode,
     uint8_t isDarkBubble,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx);
+
+/**
+ * Physical-page-clipped variant of `applyGuidedStickerCutoutRgba`: restricts
+ * Guided Filter and Stage-4 alpha refinement to `[validX0, validX1) x [validY0, validY1)`
+ * so off-page white padding NEVER bleeds back into the foreground silhouette while
+ * still allowing contour drop-shadow / e-ink moat rendering in the outer padding.
+ */
+BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
+    const uint8_t* guideUncoloredRgba,
+    int32_t guideStrideBytes,
+    uint8_t* inOutForegroundRgba,
+    int32_t fgStrideBytes,
+    uint8_t* outShadowRgbaOrNull,
+    int32_t shadowStrideBytes,
+    int32_t width,
+    int32_t height,
+    const float* mask256x256,
+    float maskLeft,
+    float maskTop,
+    float maskRight,
+    float maskBottom,
+    int32_t guardMarginPx,
+    int32_t shadowOffsetY,
+    int32_t shadowBlurRadius,
+    int32_t einkMoatRadiusPx,
+    int32_t einkBorderRadiusPx,
+    uint8_t einkMode,
+    uint8_t isDarkBubble,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
     BubbleCancelFn cancelFn,
     void* cancelCtx);
 

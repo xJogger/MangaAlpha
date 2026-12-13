@@ -510,4 +510,80 @@ class BubbleGeometryTest {
             BubbleGeometry.computeExpandedRoiOnWallHit(rightEdgeRoi, 40, 40, 256, 200, effW, effH),
         )
     }
+
+    @Test
+    fun computeLocalSearchRoiUses480MaxRadiusAnd050RatioDefaultsWithEdgeClamping() {
+        // 1. Standard 1200x1800 page: 0.50 * 1200 = 600 -> clamped to maxRadius = 480 => 960x960 ROI.
+        val largePageRoi = BubbleGeometry.computeLocalSearchRoi(
+            tapEffectiveX = 600f,
+            tapEffectiveY = 900f,
+            effectiveW = 1200,
+            effectiveH = 1800,
+            bitmapW = 1200,
+            bitmapH = 1800,
+        )
+        assertNotNull(largePageRoi)
+        assertEquals(960, largePageRoi!!.width())
+        assertEquals(960, largePageRoi.height())
+        assertEquals(Rect(120, 420, 1080, 1380), largePageRoi)
+
+        // 2. Medium 800x1200 page: 0.50 * 800 = 400 (within 240..480) => 800x800 ROI (was 720x720 at 0.45).
+        val mediumPageRoi = BubbleGeometry.computeLocalSearchRoi(
+            tapEffectiveX = 400f,
+            tapEffectiveY = 600f,
+            effectiveW = 800,
+            effectiveH = 1200,
+            bitmapW = 800,
+            bitmapH = 1200,
+        )
+        assertNotNull(mediumPageRoi)
+        assertEquals(800, mediumPageRoi!!.width())
+        assertEquals(800, mediumPageRoi.height())
+        assertEquals(Rect(0, 200, 800, 1000), mediumPageRoi)
+
+        // 3. Edge tap near top-left clamps to (0, 0) without truncating 960x960 window span.
+        val edgeRoi = BubbleGeometry.computeLocalSearchRoi(
+            tapEffectiveX = 40f,
+            tapEffectiveY = 80f,
+            effectiveW = 1200,
+            effectiveH = 1800,
+            bitmapW = 1200,
+            bitmapH = 1800,
+        )
+        assertEquals(Rect(0, 0, 960, 960), edgeRoi)
+    }
+
+    @Test
+    fun computeValidMaskBounds256ClipsOutOfPageBleedMarginsAccurately() {
+        val effW = 1000
+        val effH = 1500
+
+        // 1. Interior ROI -> full [0, 0, 256, 256].
+        assertEquals(
+            Rect(0, 0, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(100f, 200f, 300f, 400f), effW, effH),
+        )
+
+        // 2. Left-bleed ROI extending 50px past left edge (25% of 200px width) -> validX0 = 64.
+        assertEquals(
+            Rect(64, 0, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-50f, 200f, 150f, 400f), effW, effH),
+        )
+
+        // 3. Top-right bleed ROI extending 25px past top and 50px past right -> [0, 32, 192, 256].
+        assertEquals(
+            Rect(0, 32, 192, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(850f, -25f, 1050f, 175f), effW, effH),
+        )
+
+        // 4. Bottom-left bleed ROI extending 25px past left and 50px past bottom -> [32, 0, 256, 192].
+        assertEquals(
+            Rect(32, 0, 256, 192),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-25f, 1350f, 175f, 1550f), effW, effH),
+        )
+
+        // 5. Completely off-page ROI -> empty rect (left == right).
+        val offPage = BubbleGeometry.computeValidMaskBounds256(RectF(-200f, 0f, -10f, 190f), effW, effH)
+        assertTrue("Off-page ROI must yield empty valid rect, got $offPage", offPage.isEmpty)
+    }
 }

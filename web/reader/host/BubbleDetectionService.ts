@@ -865,7 +865,40 @@ function runStickerOnWorker(
     });
 }
 
-function toWorkerDetectorOptions(
+export interface ReferencePageMetrics {
+    referencePageArea: number;
+    physicalEdgeMask: number;
+}
+
+/**
+ * Computes webtoon-safe capped full-page reference area (in work-canvas pixel coordinates)
+ * and 4-bit physical page edge mask (`1=left, 2=right, 4=top, 8=bottom`) for any ROI/band,
+ * aligned 1:1 with Android C++17 Stage-1 gating.
+ */
+export function computeReferencePageMetrics(
+    roiX: number,
+    roiY: number,
+    roiW: number,
+    roiH: number,
+    workW: number,
+    workH: number,
+    fullSrcW: number,
+    fullSrcH: number,
+): ReferencePageMetrics {
+    const effFullW = Math.max(roiW, fullSrcW);
+    const effFullH = Math.min(Math.max(roiH, fullSrcH), Math.max(roiH, effFullW * 2));
+    const scaleWorkX = workW / Math.max(1, roiW);
+    const scaleWorkY = workH / Math.max(1, roiH);
+    const referencePageArea = effFullW * scaleWorkX * (effFullH * scaleWorkY);
+    let physicalEdgeMask = 0;
+    if (roiX <= 2) physicalEdgeMask |= 1;
+    if (roiX + roiW >= fullSrcW - 2) physicalEdgeMask |= 2;
+    if (roiY <= 2) physicalEdgeMask |= 4;
+    if (roiY + roiH >= fullSrcH - 2) physicalEdgeMask |= 8;
+    return { referencePageArea, physicalEdgeMask };
+}
+
+export function toWorkerDetectorOptions(
     options: BubbleDetectionRequestOptions,
     overrides?: Partial<BubbleDetectorOptions>,
 ): BubbleDetectorOptions {
@@ -876,6 +909,8 @@ function toWorkerDetectorOptions(
     if (options.allowSilent !== undefined) result.allowSilent = options.allowSilent;
     if (options.maxCandidates !== undefined) result.maxCandidates = options.maxCandidates;
     if (options.minDim !== undefined) result.minDim = options.minDim;
+    if (options.referencePageArea !== undefined) result.referencePageArea = options.referencePageArea;
+    if (options.physicalEdgeMask !== undefined) result.physicalEdgeMask = options.physicalEdgeMask;
     if (overrides) Object.assign(result, overrides);
     return result;
 }
@@ -943,7 +978,21 @@ async function detectBand(
     const region = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
     if (!region) return [];
     if (meta.isStale()) return [];
-    const workerOptions = toWorkerDetectorOptions(options);
+    const dims = getReadableSourceDims(img);
+    const refMetrics = computeReferencePageMetrics(
+        band.sx,
+        band.sy,
+        band.sw,
+        band.sh,
+        region.width,
+        region.height,
+        dims.width,
+        dims.height,
+    );
+    const workerOptions = toWorkerDetectorOptions(options, {
+        referencePageArea: options.referencePageArea ?? refMetrics.referencePageArea,
+        physicalEdgeMask: options.physicalEdgeMask ?? refMetrics.physicalEdgeMask,
+    });
     try {
         const bubbles = await runOnWorker(
             {
@@ -978,7 +1027,21 @@ async function detectBand(
         // second HTTP request.
         const fallback = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
         if (!fallback || meta.isStale()) return [];
-        const bubbles = detectInMainThread(fallback, workerOptions);
+        const fallbackMetrics = computeReferencePageMetrics(
+            band.sx,
+            band.sy,
+            band.sw,
+            band.sh,
+            fallback.width,
+            fallback.height,
+            dims.width,
+            dims.height,
+        );
+        const fallbackOptions = toWorkerDetectorOptions(options, {
+            referencePageArea: options.referencePageArea ?? fallbackMetrics.referencePageArea,
+            physicalEdgeMask: options.physicalEdgeMask ?? fallbackMetrics.physicalEdgeMask,
+        });
+        const bubbles = detectInMainThread(fallback, fallbackOptions);
         const scaleX = band.sw / fallback.width;
         const scaleY = band.sh / fallback.height;
         return bubbles.map((bubble) => ({
@@ -1226,7 +1289,7 @@ export function computeLocalRegionBounds(
     naturalHeight: number,
     minRadius: number,
     maxRadius: number,
-    ratio = 0.45,
+    ratio = 0.5,
 ): LocalRegionBounds {
     if (!(naturalWidth > 0) || !(naturalHeight > 0)) {
         return { sx: 0, sy: 0, sw: 0, sh: 0 };
@@ -1266,17 +1329,30 @@ export async function detectLocalForImage(
         sourceDims.width,
         sourceDims.height,
         256,
-        384,
+        480,
+        0.5,
     );
     const region = readRegion(sourceImg, sx, sy, sw, sh, 768);
     if (!region || isStale()) return null;
     const localX = (origPoint.x - sx) * region.scale;
     const localY = (origPoint.y - sy) * region.scale;
     const allowFallback = Boolean(options.allowFallback);
+    const refMetrics = computeReferencePageMetrics(
+        sx,
+        sy,
+        sw,
+        sh,
+        region.width,
+        region.height,
+        sourceDims.width,
+        sourceDims.height,
+    );
     const workerOptions = toWorkerDetectorOptions(options, {
         scoreThreshold: Math.min(0.28, options.scoreThreshold ?? 0.28),
-        allowSilent: true,
+        allowSilent: options.allowSilent === true,
         maxCandidates: 8,
+        referencePageArea: options.referencePageArea ?? refMetrics.referencePageArea,
+        physicalEdgeMask: options.physicalEdgeMask ?? refMetrics.physicalEdgeMask,
     });
     let bubble: BubbleCandidate | null = null;
     try {
@@ -1301,11 +1377,28 @@ export async function detectLocalForImage(
         // from the decoded image (no extra HTTP request) before falling back.
         const fallback = readRegion(sourceImg, sx, sy, sw, sh, 768);
         if (!fallback || isStale()) return null;
+        const fallbackMetrics = computeReferencePageMetrics(
+            sx,
+            sy,
+            sw,
+            sh,
+            fallback.width,
+            fallback.height,
+            sourceDims.width,
+            sourceDims.height,
+        );
+        const fallbackOptions = toWorkerDetectorOptions(options, {
+            scoreThreshold: Math.min(0.28, options.scoreThreshold ?? 0.28),
+            allowSilent: options.allowSilent === true,
+            maxCandidates: 8,
+            referencePageArea: options.referencePageArea ?? fallbackMetrics.referencePageArea,
+            physicalEdgeMask: options.physicalEdgeMask ?? fallbackMetrics.physicalEdgeMask,
+        });
         bubble = detectLocalSeed(
             { width: fallback.width, height: fallback.height, rgba: fallback.rgba },
             (origPoint.x - sx) * fallback.scale,
             (origPoint.y - sy) * fallback.scale,
-            { ...workerOptions, workScale: fallback.scale, allowFallback },
+            { ...fallbackOptions, workScale: fallback.scale, allowFallback },
         );
     }
     if (!bubble || isStale()) return null;
@@ -1365,7 +1458,8 @@ export function detectClickCandidateSync(
         sourceDims.width,
         sourceDims.height,
         240,
-        384,
+        480,
+        0.5,
     );
     const region = readRegion(sourceImg, sx, sy, sw, sh, 960);
     if (!region) return null;
@@ -1382,13 +1476,25 @@ export function detectClickCandidateSync(
             pixels[p + 2] = 255 - pixels[p + 2];
         }
     }
+    const refMetrics = computeReferencePageMetrics(
+        sx,
+        sy,
+        sw,
+        sh,
+        region.width,
+        region.height,
+        sourceDims.width,
+        sourceDims.height,
+    );
     const bubbles = detectBubbles(
         { width: region.width, height: region.height, rgba: region.rgba },
         {
             scoreThreshold: 0.36,
-            allowSilent: true,
+            allowSilent: false,
             readingDirection,
             maxCandidates: 32,
+            referencePageArea: refMetrics.referencePageArea,
+            physicalEdgeMask: refMetrics.physicalEdgeMask,
         },
     );
     const scaleX = (sw / region.width) / toOrigX;

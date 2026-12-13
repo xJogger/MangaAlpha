@@ -120,6 +120,70 @@ inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+inline bool clampValidRect(
+    int32_t inX0,
+    int32_t inY0,
+    int32_t inX1,
+    int32_t inY1,
+    int32_t maxW,
+    int32_t maxH,
+    int32_t* outX0,
+    int32_t* outY0,
+    int32_t* outX1,
+    int32_t* outY1) noexcept {
+    const int32_t x0 = clampI32(inX0, 0, maxW);
+    const int32_t y0 = clampI32(inY0, 0, maxH);
+    const int32_t x1 = clampI32(inX1, x0, maxW);
+    const int32_t y1 = clampI32(inY1, y0, maxH);
+    *outX0 = x0;
+    *outY0 = y0;
+    *outX1 = x1;
+    *outY1 = y1;
+    return (x1 > x0) && (y1 > y0);
+}
+
+static void zeroFloatOutsideRect(
+    float* buf,
+    int32_t width,
+    int32_t height,
+    int32_t vx0,
+    int32_t vy0,
+    int32_t vx1,
+    int32_t vy1) noexcept {
+    if (vx0 == 0 && vy0 == 0 && vx1 == width && vy1 == height) return;
+    const size_t w = static_cast<size_t>(width);
+    for (int32_t y = 0; y < height; ++y) {
+        float* row = buf + static_cast<size_t>(y) * w;
+        if (y < vy0 || y >= vy1) {
+            for (int32_t x = 0; x < width; ++x) row[x] = 0.0f;
+        } else {
+            for (int32_t x = 0; x < vx0; ++x) row[x] = 0.0f;
+            for (int32_t x = vx1; x < width; ++x) row[x] = 0.0f;
+        }
+    }
+}
+
+static void zeroU8OutsideRect(
+    uint8_t* buf,
+    int32_t width,
+    int32_t height,
+    int32_t vx0,
+    int32_t vy0,
+    int32_t vx1,
+    int32_t vy1) noexcept {
+    if (vx0 == 0 && vy0 == 0 && vx1 == width && vy1 == height) return;
+    const size_t w = static_cast<size_t>(width);
+    for (int32_t y = 0; y < height; ++y) {
+        uint8_t* row = buf + static_cast<size_t>(y) * w;
+        if (y < vy0 || y >= vy1) {
+            memset(row, 0, w);
+        } else {
+            if (vx0 > 0) memset(row, 0, static_cast<size_t>(vx0));
+            if (vx1 < width) memset(row + static_cast<size_t>(vx1), 0, static_cast<size_t>(width - vx1));
+        }
+    }
+}
+
 inline float clampF(float v, float lo, float hi) noexcept {
     if (!(v >= lo)) return lo;
     if (v > hi) return hi;
@@ -1652,12 +1716,16 @@ BubbleStatusC bubbleMicroUNetForward(
     return BUBBLE_STATUS_OK;
 }
 
-BubbleStatusC predictClassicBubbleMask256(
+BubbleStatusC predictClassicBubbleMask256Clipped(
     const uint8_t* rgba256,
     int32_t strideBytes,
     float tapX256,
     float tapY256,
     uint8_t invertLuma,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
     float* outProb256x256,
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
@@ -1667,12 +1735,18 @@ BubbleStatusC predictClassicBubbleMask256(
     const CancelProbe cancel{cancelFn, cancelCtx, nullptr, 0};
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    if (!isfinite(tapX256) || !isfinite(tapY256)) {
-        tapX256 = 128.0f;
-        tapY256 = 128.0f;
+    int32_t vx0 = 0, vy0 = 0, vx1 = kInputSize, vy1 = kInputSize;
+    if (!clampValidRect(validX0, validY0, validX1, validY1, kInputSize, kInputSize, &vx0, &vy0, &vx1, &vy1)) {
+        for (size_t i = 0u; i < kPlane256; ++i) outProb256x256[i] = 0.0f;
+        return BUBBLE_STATUS_NOT_FOUND;
     }
-    const int32_t tx = clampI32(static_cast<int32_t>(floorf(tapX256 + 0.5f)), 0, 255);
-    const int32_t ty = clampI32(static_cast<int32_t>(floorf(tapY256 + 0.5f)), 0, 255);
+
+    if (!isfinite(tapX256) || !isfinite(tapY256)) {
+        tapX256 = 0.5f * static_cast<float>(vx0 + vx1);
+        tapY256 = 0.5f * static_cast<float>(vy0 + vy1);
+    }
+    const int32_t tx = clampI32(static_cast<int32_t>(floorf(tapX256 + 0.5f)), vx0, vx1 - 1);
+    const int32_t ty = clampI32(static_cast<int32_t>(floorf(tapY256 + 0.5f)), vy0, vy1 - 1);
 
     OwnedPodBuf<uint8_t> lumaBuf;
     OwnedPodBuf<uint8_t> brightBuf;
@@ -1703,13 +1777,15 @@ BubbleStatusC predictClassicBubbleMask256(
     }
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    // Detect inverted dark bubble (black interior with bright/white text) around tap
+    // Detect inverted dark bubble (black interior with bright/white text) inside physical page bounds.
     int32_t darkLocalCount = 0;
     int32_t sampleCount = 0;
     for (int32_t dy = -8; dy <= 8; dy += 2) {
-        const int32_t sy = clampI32(ty + dy, 0, 255);
+        const int32_t sy = ty + dy;
+        if (sy < vy0 || sy >= vy1) continue;
         for (int32_t dx = -8; dx <= 8; dx += 2) {
-            const int32_t sx = clampI32(tx + dx, 0, 255);
+            const int32_t sx = tx + dx;
+            if (sx < vx0 || sx >= vx1) continue;
             if (luma[sy * kInputSize + sx] < 72u) ++darkLocalCount;
             ++sampleCount;
         }
@@ -1721,9 +1797,16 @@ BubbleStatusC predictClassicBubbleMask256(
         }
     }
 
+    // Mark pixels outside [vx0..vx1) x [vy0..vy1) as bright = 0 BEFORE flood-fill so e-ink
+    // classic kernel never leaks out of a bleed bubble into off-page white padding.
     uint8_t* bright = brightBuf.data();
-    for (size_t i = 0u; i < kPlane256; ++i) {
-        bright[i] = (luma[i] >= 172u) ? 1u : 0u;
+    for (int32_t y = 0; y < kInputSize; ++y) {
+        const bool yValid = (y >= vy0 && y < vy1);
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+        for (int32_t x = 0; x < kInputSize; ++x) {
+            const size_t i = rowOff + static_cast<size_t>(x);
+            bright[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 172u) ? 1u : 0u;
+        }
     }
 
     int32_t sx = tx;
@@ -1763,7 +1846,7 @@ BubbleStatusC predictClassicBubbleMask256(
             const int32_t eArea = floodFill4_256(
                 scratchMaskBuf.data(), esx, esy, regionBuf.data(), queueBuf.data(), &eBorders);
             if (eArea >= 48 && eArea <= static_cast<int32_t>(kPlane256 * 62u / 100u) && eBorders < 3) {
-                // Re-dilate eroded core by 3px intersected with original bright mask
+                // Re-dilate eroded core by 3px intersected with original clipped bright mask
                 edtSt = computeSquaredEdt2d(regionBuf.data(), kInputSize, kInputSize, dist2Buf.data(), cancel);
                 if (edtSt != BUBBLE_STATUS_OK) return edtSt;
                 for (size_t i = 0u; i < kPlane256; ++i) {
@@ -1779,13 +1862,13 @@ BubbleStatusC predictClassicBubbleMask256(
 
     if (useCapsuleFallback) {
         if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        // Text-cluster rounded capsule soft envelope fallback
+        // Text-cluster rounded capsule soft envelope fallback strictly bounded within valid rect
         uint8_t* inkSeed = scratchMaskBuf.data();
         memset(inkSeed, 0, kPlane256);
-        const int32_t winX0 = maxI32(4, tx - 96);
-        const int32_t winX1 = minI32(251, tx + 96);
-        const int32_t winY0 = maxI32(4, ty - 96);
-        const int32_t winY1 = minI32(251, ty + 96);
+        const int32_t winX0 = maxI32(maxI32(4, vx0), tx - 96);
+        const int32_t winX1 = minI32(minI32(251, vx1 - 1), tx + 96);
+        const int32_t winY0 = maxI32(maxI32(4, vy0), ty - 96);
+        const int32_t winY1 = minI32(minI32(251, vy1 - 1), ty + 96);
         for (int32_t y = winY0; y <= winY1; ++y) {
             for (int32_t x = winX0; x <= winX1; ++x) {
                 if (luma[y * kInputSize + x] < 138u) {
@@ -1796,24 +1879,29 @@ BubbleStatusC predictClassicBubbleMask256(
         BubbleStatusC edtSt = computeSquaredEdt2d(inkSeed, kInputSize, kInputSize, dist2Buf.data(), cancel);
         if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-        // Dilate strokes by 10px to form contiguous text cluster
-        for (size_t i = 0u; i < kPlane256; ++i) {
-            scratchMaskBuf.data()[i] = (dist2Buf.data()[i] <= 100.0f) ? 1u : 0u;
+        // Dilate strokes by 10px to form contiguous text cluster within valid rect
+        for (int32_t y = 0; y < kInputSize; ++y) {
+            const bool yValid = (y >= vy0 && y < vy1);
+            const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+            for (int32_t x = 0; x < kInputSize; ++x) {
+                const size_t i = rowOff + static_cast<size_t>(x);
+                scratchMaskBuf.data()[i] = (yValid && x >= vx0 && x < vx1 && dist2Buf.data()[i] <= 100.0f) ? 1u : 0u;
+            }
         }
         int32_t csx = tx;
         int32_t csy = ty;
-        float bx0 = static_cast<float>(maxI32(8, tx - 52));
-        float by0 = static_cast<float>(maxI32(8, ty - 60));
-        float bx1 = static_cast<float>(minI32(248, tx + 52));
-        float by1 = static_cast<float>(minI32(248, ty + 60));
+        float bx0 = static_cast<float>(maxI32(maxI32(8, vx0), tx - 52));
+        float by0 = static_cast<float>(maxI32(maxI32(8, vy0), ty - 60));
+        float bx1 = static_cast<float>(minI32(minI32(248, vx1), tx + 52));
+        float by1 = static_cast<float>(minI32(minI32(248, vy1), ty + 60));
         if (findNearestMaskPixel256(scratchMaskBuf.data(), tx, ty, 32, &csx, &csy)) {
             int32_t cBorders = 0;
             const int32_t cArea = floodFill4_256(
                 scratchMaskBuf.data(), csx, csy, regionBuf.data(), queueBuf.data(), &cBorders);
             if (cArea >= 64 && cArea <= static_cast<int32_t>(kPlane256 * 65u / 100u)) {
                 int32_t minX = 255, minY = 255, maxX = 0, maxY = 0;
-                for (int32_t y = 0; y < kInputSize; ++y) {
-                    for (int32_t x = 0; x < kInputSize; ++x) {
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    for (int32_t x = vx0; x < vx1; ++x) {
                         if (regionBuf.data()[y * kInputSize + x]) {
                             if (x < minX) minX = x;
                             if (x > maxX) maxX = x;
@@ -1823,55 +1911,97 @@ BubbleStatusC predictClassicBubbleMask256(
                     }
                 }
                 if (maxX > minX && maxY > minY) {
-                    bx0 = static_cast<float>(maxI32(4, minX - 6));
-                    by0 = static_cast<float>(maxI32(4, minY - 6));
-                    bx1 = static_cast<float>(minI32(252, maxX + 7));
-                    by1 = static_cast<float>(minI32(252, maxY + 7));
+                    bx0 = static_cast<float>(maxI32(maxI32(4, vx0), minX - 6));
+                    by0 = static_cast<float>(maxI32(maxI32(4, vy0), minY - 6));
+                    bx1 = static_cast<float>(minI32(minI32(252, vx1), maxX + 7));
+                    by1 = static_cast<float>(minI32(minI32(252, vy1), maxY + 7));
                 }
             }
         }
         renderRoundedCapsuleMask256(bx0, by0, bx1, by1, outProb256x256);
+        zeroFloatOutsideRect(outProb256x256, kInputSize, kInputSize, vx0, vy0, vx1, vy1);
         return BUBBLE_STATUS_OK;
     }
 
     // Outer-frame hole fill (preserves all dark text strokes inside the speech bubble!)
     fillHoles256(regionBuf.data(), filledBuf.data(), scratchMaskBuf.data(), queueBuf.data());
+    zeroU8OutsideRect(filledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
     int32_t filledArea = 0;
     for (size_t i = 0u; i < kPlane256; ++i) {
         filledArea += filledBuf.data()[i];
     }
     if (filledArea < 32) {
         memcpy(filledBuf.data(), regionBuf.data(), kPlane256);
+        zeroU8OutsideRect(filledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
     }
 
-    // Absorb dark outline via dilate(r=3) intersect dark_ink
+    // Absorb dark outline via dilate(r=3) intersect dark_ink strictly within valid rect
     BubbleStatusC edtSt = computeSquaredEdt2d(filledBuf.data(), kInputSize, kInputSize, dist2Buf.data(), cancel);
     if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
     uint8_t* hard = scratchMaskBuf.data();
-    for (size_t i = 0u; i < kPlane256; ++i) {
-        const bool isDarkInk = (luma[i] < 148u);
-        hard[i] = (filledBuf.data()[i] || (isDarkInk && dist2Buf.data()[i] <= 9.0f)) ? 1u : 0u;
+    for (int32_t y = 0; y < kInputSize; ++y) {
+        const bool yValid = (y >= vy0 && y < vy1);
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+        for (int32_t x = 0; x < kInputSize; ++x) {
+            const size_t i = rowOff + static_cast<size_t>(x);
+            if (!yValid || x < vx0 || x >= vx1) {
+                hard[i] = 0u;
+            } else {
+                const bool isDarkInk = (luma[i] < 148u);
+                hard[i] = (filledBuf.data()[i] || (isDarkInk && dist2Buf.data()[i] <= 9.0f)) ? 1u : 0u;
+            }
+        }
     }
 
-    // Soft 3x3 smoothing pass into [0..1] float probability map
+    // Soft 3x3 smoothing pass inside [vx0..vx1) x [vy0..vy1), strictly 0.0f outside!
     for (int32_t y = 0; y < kInputSize; ++y) {
+        const bool yValid = (y >= vy0 && y < vy1);
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
         for (int32_t x = 0; x < kInputSize; ++x) {
+            if (!yValid || x < vx0 || x >= vx1) {
+                outProb256x256[rowOff + static_cast<size_t>(x)] = 0.0f;
+                continue;
+            }
             int32_t sum = 0;
             for (int32_t dy = -1; dy <= 1; ++dy) {
-                const int32_t sy2 = clampI32(y + dy, 0, 255);
+                const int32_t sy2 = clampI32(y + dy, vy0, vy1 - 1);
                 for (int32_t dx = -1; dx <= 1; ++dx) {
-                    const int32_t sx2 = clampI32(x + dx, 0, 255);
+                    const int32_t sx2 = clampI32(x + dx, vx0, vx1 - 1);
                     sum += hard[sy2 * kInputSize + sx2];
                 }
             }
-            outProb256x256[y * kInputSize + x] = static_cast<float>(sum) * (1.0f / 9.0f);
+            outProb256x256[rowOff + static_cast<size_t>(x)] = static_cast<float>(sum) * (1.0f / 9.0f);
         }
     }
     return BUBBLE_STATUS_OK;
 }
 
-BubbleStatusC extractTightBubbleBoundsWithBarrier256(
+BubbleStatusC predictClassicBubbleMask256(
+    const uint8_t* rgba256,
+    int32_t strideBytes,
+    float tapX256,
+    float tapY256,
+    uint8_t invertLuma,
+    float* outProb256x256,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    return predictClassicBubbleMask256Clipped(
+        rgba256,
+        strideBytes,
+        tapX256,
+        tapY256,
+        invertLuma,
+        0,
+        0,
+        kInputSize,
+        kInputSize,
+        outProb256x256,
+        cancelFn,
+        cancelCtx);
+}
+
+BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     float* inOutProb256x256,
     const uint8_t* guideRgba256,
     int32_t guideStrideBytes,
@@ -1882,6 +2012,10 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
     float probThreshold,
     int32_t marginPx,
     uint8_t suppressForeign,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
     BubbleMaskBoundsC* outBounds) {
     if (!inOutProb256x256 || !outBounds) return BUBBLE_STATUS_INVALID_ARG;
     if (guideRgba256 && guideStrideBytes < kInputSize * 4) return BUBBLE_STATUS_INVALID_ARG;
@@ -1892,9 +2026,21 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
     outBounds->area = 0;
     outBounds->isDarkBubble = 0u;
 
+    int32_t vx0 = 0, vy0 = 0, vx1 = kInputSize, vy1 = kInputSize;
+    if (!clampValidRect(validX0, validY0, validX1, validY1, kInputSize, kInputSize, &vx0, &vy0, &vx1, &vy1)) {
+        for (size_t i = 0u; i < kPlane256; ++i) inOutProb256x256[i] = 0.0f;
+        return BUBBLE_STATUS_NOT_FOUND;
+    }
+
     const float thresh = clampF(probThreshold, 0.05f, 0.95f);
-    const int32_t tx = clampI32(isfinite(tapX256) ? static_cast<int32_t>(floorf(tapX256 + 0.5f)) : 128, 0, 255);
-    const int32_t ty = clampI32(isfinite(tapY256) ? static_cast<int32_t>(floorf(tapY256 + 0.5f)) : 128, 0, 255);
+    const int32_t tx = clampI32(
+        isfinite(tapX256) ? static_cast<int32_t>(floorf(tapX256 + 0.5f)) : (vx0 + vx1) / 2,
+        vx0,
+        vx1 - 1);
+    const int32_t ty = clampI32(
+        isfinite(tapY256) ? static_cast<int32_t>(floorf(tapY256 + 0.5f)) : (vy0 + vy1) / 2,
+        vy0,
+        vy1 - 1);
 
     OwnedPodBuf<uint8_t> binBuf;
     OwnedPodBuf<uint8_t> workBufA;
@@ -1907,15 +2053,26 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
         return BUBBLE_STATUS_OOM;
     }
 
+    // Hard-zero probabilities outside physical page valid bounds BEFORE Stage-3 barrier & 6-rule gates.
     int32_t totalFg = 0;
-    for (size_t i = 0u; i < kPlane256; ++i) {
-        const float p = clampF(inOutProb256x256[i], 0.0f, 1.0f);
-        inOutProb256x256[i] = p;
-        if (p >= thresh) {
-            binBuf.data()[i] = 1u;
-            ++totalFg;
-        } else {
-            binBuf.data()[i] = 0u;
+    for (int32_t y = 0; y < kInputSize; ++y) {
+        const bool yValid = (y >= vy0 && y < vy1);
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+        for (int32_t x = 0; x < kInputSize; ++x) {
+            const size_t i = rowOff + static_cast<size_t>(x);
+            if (!yValid || x < vx0 || x >= vx1) {
+                inOutProb256x256[i] = 0.0f;
+                binBuf.data()[i] = 0u;
+                continue;
+            }
+            const float p = clampF(inOutProb256x256[i], 0.0f, 1.0f);
+            inOutProb256x256[i] = p;
+            if (p >= thresh) {
+                binBuf.data()[i] = 1u;
+                ++totalFg;
+            } else {
+                binBuf.data()[i] = 0u;
+            }
         }
     }
     if (totalFg < 32) {
@@ -2072,6 +2229,9 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
         fillHoles256(workBufB.data(), keepFilledBuf.data(), workBufA.data(), queueBuf.data());
     }
 
+    // Enforce valid physical-page bounds on keepFilled and final output probability map.
+    zeroU8OutsideRect(keepFilledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+
     // 5. Stage-3 6-rule anti-sieve false-positive quality gates:
     //    (1) filledArea >= 320
     //    (2) preFillSolidity = rawPreFillArea / filledArea >= 0.68
@@ -2150,14 +2310,46 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
         }
     }
 
+    zeroFloatOutsideRect(inOutProb256x256, kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+
     const int32_t pad = clampI32(marginPx, 0, 24);
-    outBounds->minX = maxI32(0, minX - pad);
-    outBounds->minY = maxI32(0, minY - pad);
-    outBounds->maxX = minI32(kInputSize, maxX + 1 + pad);
-    outBounds->maxY = minI32(kInputSize, maxY + 1 + pad);
+    outBounds->minX = maxI32(vx0, minX - pad);
+    outBounds->minY = maxI32(vy0, minY - pad);
+    outBounds->maxX = minI32(vx1, maxX + 1 + pad);
+    outBounds->maxY = minI32(vy1, maxY + 1 + pad);
     outBounds->area = filledArea;
     outBounds->isDarkBubble = detectedDarkBubble ? 1u : 0u;
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC extractTightBubbleBoundsWithBarrier256(
+    float* inOutProb256x256,
+    const uint8_t* guideRgba256,
+    int32_t guideStrideBytes,
+    uint8_t invertLuma,
+    uint8_t isDarkBubble,
+    float tapX256,
+    float tapY256,
+    float probThreshold,
+    int32_t marginPx,
+    uint8_t suppressForeign,
+    BubbleMaskBoundsC* outBounds) {
+    return extractTightBubbleBoundsWithBarrier256Clipped(
+        inOutProb256x256,
+        guideRgba256,
+        guideStrideBytes,
+        invertLuma,
+        isDarkBubble,
+        tapX256,
+        tapY256,
+        probThreshold,
+        marginPx,
+        suppressForeign,
+        0,
+        0,
+        kInputSize,
+        kInputSize,
+        outBounds);
 }
 
 BubbleStatusC extractTightBubbleBounds256(
@@ -2635,7 +2827,7 @@ BubbleStatusC applyStickerAlphaPremulRgba(
     return BUBBLE_STATUS_OK;
 }
 
-BubbleStatusC applyGuidedStickerCutoutRgba(
+BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
     const uint8_t* guideUncoloredRgba,
     int32_t guideStrideBytes,
     uint8_t* inOutForegroundRgba,
@@ -2656,6 +2848,10 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     int32_t einkBorderRadiusPx,
     uint8_t einkMode,
     uint8_t isDarkBubble,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
     if (!guideUncoloredRgba || !inOutForegroundRgba || !mask256x256) {
@@ -2676,6 +2872,11 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     if (!isfinite(maskLeft) || !isfinite(maskTop) || !isfinite(maskRight) || !isfinite(maskBottom) ||
         maskRight <= maskLeft || maskBottom <= maskTop) {
         return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    int32_t vx0 = 0, vy0 = 0, vx1 = width, vy1 = height;
+    if (!clampValidRect(validX0, validY0, validX1, validY1, width, height, &vx0, &vy0, &vx1, &vy1)) {
+        return BUBBLE_STATUS_NOT_FOUND;
     }
 
     const CancelProbe cancel{cancelFn, cancelCtx, nullptr, 0};
@@ -2702,6 +2903,7 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     // 1. Extract uncolored BT.709 guide luma and bilinearly resample mask256 into native crop size.
     for (int32_t y = 0; y < height; ++y) {
         if ((y & 31) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+        const bool yValid = (y >= vy0 && y < vy1);
         const uint8_t* gRow = guideUncoloredRgba + static_cast<size_t>(y) * static_cast<size_t>(guideStrideBytes);
         const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(width);
         const float my = maskTop + (static_cast<float>(y) + 0.5f) * invH * spanY - 0.5f;
@@ -2710,6 +2912,10 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
             const size_t idx = rowOff + static_cast<size_t>(x);
             guideLuma01.data()[idx] = premulRgbaToWhiteCompositedLuma(gRow + static_cast<size_t>(x) * 4u) * inv255;
 
+            if (!yValid || x < vx0 || x >= vx1) {
+                probCrop.data()[idx] = 0.0f;
+                continue;
+            }
             const float mx = maskLeft + (static_cast<float>(x) + 0.5f) * invW * spanX - 0.5f;
             if (mx < -0.5f || my < -0.5f || mx > 255.5f || my > 255.5f) {
                 probCrop.data()[idx] = 0.0f;
@@ -2733,17 +2939,58 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
         }
     }
 
-    // 2. Run Fast Guided Filter (r=4, eps=1e-3f) using STRICTLY uncolored guide luma!
-    BubbleStatusC st = guidedFilterSnapMaskToNativeCrop(
-        guideLuma01.data(),
-        probCrop.data(),
-        width,
-        height,
-        4,
-        1.0e-3f,
-        snappedAlpha.data(),
-        cancelFn,
-        cancelCtx);
+    // 2. Run Fast Guided Filter (r=4, eps=1e-3f) using STRICTLY uncolored guide luma inside valid page bounds!
+    const bool isClipped = (vx0 > 0 || vy0 > 0 || vx1 < width || vy1 < height);
+    BubbleStatusC st = BUBBLE_STATUS_OK;
+    if (!isClipped) {
+        st = guidedFilterSnapMaskToNativeCrop(
+            guideLuma01.data(),
+            probCrop.data(),
+            width,
+            height,
+            4,
+            1.0e-3f,
+            snappedAlpha.data(),
+            cancelFn,
+            cancelCtx);
+    } else {
+        memset(snappedAlpha.data(), 0, n);
+        const int32_t subW = vx1 - vx0;
+        const int32_t subH = vy1 - vy0;
+        size_t subN = 0u;
+        if (mulOverflowSize(static_cast<size_t>(subW), static_cast<size_t>(subH), &subN)) {
+            return BUBBLE_STATUS_OOM;
+        }
+        OwnedPodBuf<float> subGuide;
+        OwnedPodBuf<float> subProb;
+        OwnedPodBuf<uint8_t> subAlpha;
+        if (!subGuide.alloc(subN) || !subProb.alloc(subN) || !subAlpha.alloc(subN)) {
+            return BUBBLE_STATUS_OOM;
+        }
+        for (int32_t sy = 0; sy < subH; ++sy) {
+            const size_t srcOff = static_cast<size_t>(vy0 + sy) * static_cast<size_t>(width) + static_cast<size_t>(vx0);
+            const size_t dstOff = static_cast<size_t>(sy) * static_cast<size_t>(subW);
+            memcpy(subGuide.data() + dstOff, guideLuma01.data() + srcOff, static_cast<size_t>(subW) * sizeof(float));
+            memcpy(subProb.data() + dstOff, probCrop.data() + srcOff, static_cast<size_t>(subW) * sizeof(float));
+        }
+        st = guidedFilterSnapMaskToNativeCrop(
+            subGuide.data(),
+            subProb.data(),
+            subW,
+            subH,
+            4,
+            1.0e-3f,
+            subAlpha.data(),
+            cancelFn,
+            cancelCtx);
+        if (st == BUBBLE_STATUS_OK) {
+            for (int32_t sy = 0; sy < subH; ++sy) {
+                const size_t dstOff = static_cast<size_t>(vy0 + sy) * static_cast<size_t>(width) + static_cast<size_t>(vx0);
+                const size_t srcOff = static_cast<size_t>(sy) * static_cast<size_t>(subW);
+                memcpy(snappedAlpha.data() + dstOff, subAlpha.data() + srcOff, static_cast<size_t>(subW));
+            }
+        }
+    }
     if (st != BUBBLE_STATUS_OK) return st;
 
     // 3. Enforce clean transparent guard border so drop shadow / e-ink moat never clips at canvas edge.
@@ -2761,7 +3008,7 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     }
 
     // 4. Stage-4 white-core distance-anchored dark-spike shaving (skipped for dark bubbles)
-    //    + AA-preserving interior hole fill.
+    //    + AA-preserving interior hole fill, then re-clamp off-page alpha to 0.
     st = refineStickerAlphaStage4(
         guideLuma01.data(),
         snappedAlpha.data(),
@@ -2771,6 +3018,7 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
         cancelFn,
         cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
+    zeroU8OutsideRect(snappedAlpha.data(), width, height, vx0, vy0, vx1, vy1);
 
     // 5. Final sticker composition: e-ink pure B&W moat+outline vs color premultiplied alpha + shadow.
     if (einkMode) {
@@ -2809,6 +3057,58 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
         if (st != BUBBLE_STATUS_OK) return st;
     }
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC applyGuidedStickerCutoutRgba(
+    const uint8_t* guideUncoloredRgba,
+    int32_t guideStrideBytes,
+    uint8_t* inOutForegroundRgba,
+    int32_t fgStrideBytes,
+    uint8_t* outShadowRgbaOrNull,
+    int32_t shadowStrideBytes,
+    int32_t width,
+    int32_t height,
+    const float* mask256x256,
+    float maskLeft,
+    float maskTop,
+    float maskRight,
+    float maskBottom,
+    int32_t guardMarginPx,
+    int32_t shadowOffsetY,
+    int32_t shadowBlurRadius,
+    int32_t einkMoatRadiusPx,
+    int32_t einkBorderRadiusPx,
+    uint8_t einkMode,
+    uint8_t isDarkBubble,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    return applyGuidedStickerCutoutRgbaClipped(
+        guideUncoloredRgba,
+        guideStrideBytes,
+        inOutForegroundRgba,
+        fgStrideBytes,
+        outShadowRgbaOrNull,
+        shadowStrideBytes,
+        width,
+        height,
+        mask256x256,
+        maskLeft,
+        maskTop,
+        maskRight,
+        maskBottom,
+        guardMarginPx,
+        shadowOffsetY,
+        shadowBlurRadius,
+        einkMoatRadiusPx,
+        einkBorderRadiusPx,
+        einkMode,
+        isDarkBubble,
+        0,
+        0,
+        width,
+        height,
+        cancelFn,
+        cancelCtx);
 }
 
 }  // extern "C"

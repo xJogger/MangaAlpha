@@ -112,15 +112,15 @@ struct BubbleLocalConfigC {
     int32_t maxWorkingSide;
     /** Minimum half-window radius in source pixels (default 256). */
     int32_t minRadius;
-    /** Maximum half-window radius in source pixels (default 384). */
+    /** Maximum half-window radius in source pixels (default 480). */
     int32_t maxRadius;
-    /** Radius fraction of min(srcWidth, srcHeight) before clamping (default 0.45). */
+    /** Radius fraction of min(srcWidth, srcHeight) before clamping (default 0.50). */
     float radiusRatio;
     /** Score threshold for local pass (<= 0 defaults to 0.28). */
     float scoreThreshold;
     /** BubbleReadingDirectionC (default BUBBLE_DIR_RTL). */
     uint8_t readingDirection;
-    /** Non-zero allows silent bubbles inside local window (default 1). */
+    /** Non-zero allows silent bubbles inside local window (default 0). */
     uint8_t allowSilent;
     /** Non-zero enables fallback local box when no bubble/text cluster hits (default 0). */
     uint8_t allowFallback;
@@ -134,7 +134,7 @@ static inline BubbleDetectConfigC bubbleDetectConfigDefault(void) {
     cfg.maxCandidates = 200;
     cfg.scoreThreshold = 0.0f;
     cfg.readingDirection = BUBBLE_DIR_RTL;
-    cfg.allowSilent = 1;
+    cfg.allowSilent = 0;
     cfg.invertLuma = 0;
     cfg.enableBanding = 1;
     cfg.roiX = 0;
@@ -148,11 +148,11 @@ static inline BubbleLocalConfigC bubbleLocalConfigDefault(void) {
     BubbleLocalConfigC cfg;
     cfg.maxWorkingSide = 768;
     cfg.minRadius = 256;
-    cfg.maxRadius = 384;
-    cfg.radiusRatio = 0.45f;
+    cfg.maxRadius = 480;
+    cfg.radiusRatio = 0.50f;
     cfg.scoreThreshold = 0.28f;
     cfg.readingDirection = BUBBLE_DIR_RTL;
-    cfg.allowSilent = 1;
+    cfg.allowSilent = 0;
     cfg.allowFallback = 0;
     cfg.invertLuma = 0;
     return cfg;

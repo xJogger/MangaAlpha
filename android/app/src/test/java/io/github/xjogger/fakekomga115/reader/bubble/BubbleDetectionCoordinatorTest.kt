@@ -1709,4 +1709,130 @@ class BubbleDetectionCoordinatorTest {
             display.releaseOwner()
         }
     }
+
+    @Test
+    fun bleedBubblePassesPhysicalValidBoundsAcrossPass1WallRetryAndGuidedCutout() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenMaskValidBounds = mutableListOf<Rect>()
+        val seenCutoutValidBounds = mutableListOf<Rect>()
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+
+        BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+            { _, _, _, _, allowModel, _, vx0, vy0, vx1, vy1 ->
+                seenMaskValidBounds.add(Rect(vx0, vy0, vx1, vy1))
+                // On Pass-1, hit right inner wall (maxX=255) to exercise Stage-2 1.42x expanded ROI retry!
+                val passIndex = seenMaskValidBounds.size
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = vx0,
+                    minY = 40,
+                    maxX = if (passIndex == 1) 255 else 210,
+                    maxY = 220,
+                    area = (210 - vx0) * 180,
+                    usedMicroUNet = allowModel,
+                )
+            }
+        BubbleDetectorNative.applyGuidedCutoutWithValidBoundsOverrideForTest =
+            { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, vx0, vy0, vx1, vy1, _ ->
+                seenCutoutValidBounds.add(Rect(vx0, vy0, vx1, vy1))
+                true
+            }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // 1. Left-bleed bubble flush at x=0 on 1000x1500 page: adaptive ROI extends to left < 0.
+            val bleedBubble = BubbleCandidate(0f, 500f, 120f, 160f, 0.92f, BubbleKind.NORMAL_LIGHT)
+            val hit = makeHit(50f, 580f, display)
+            val pass1ExpectedRoi = BubbleGeometry.computeAdaptiveStickerRoi(
+                bubble = bleedBubble,
+                effectiveW = 1000,
+                effectiveH = 1500,
+                tapX = 50f,
+                tapY = 580f,
+            )
+            assertTrue("Expected bleed adaptive ROI to extend past left edge", pass1ExpectedRoi.left < 0f)
+            val expectedPass1Valid = BubbleGeometry.computeValidMaskBounds256(pass1ExpectedRoi, 1000, 1500)
+            assertTrue("Expected validX0 > 0 for left-bleed Pass-1", expectedPass1Valid.left > 0)
+
+            val maskData = coordinator.predictNaturalStickerMask(hit, bleedBubble, BubbleDetectorNative.activeEpoch)
+            assertNotNull(maskData)
+            assertEquals("Expected Pass-1 + single wall-hit retry Pass-2", 2, seenMaskValidBounds.size)
+            assertEquals("Pass-1 must forward exact clipped validBounds256", expectedPass1Valid, seenMaskValidBounds[0])
+
+            val expectedPass2Roi = BubbleGeometry.computeExpandedRoiOnWallHit(
+                roiEffective = pass1ExpectedRoi,
+                minX = expectedPass1Valid.left,
+                minY = 40,
+                maxX = 255,
+                maxY = 220,
+                effectiveW = 1000,
+                effectiveH = 1500,
+            )
+            assertNotNull("Expected right inner-wall expansion on Pass-1", expectedPass2Roi)
+            val expectedPass2Valid = BubbleGeometry.computeValidMaskBounds256(expectedPass2Roi!!, 1000, 1500)
+            assertEquals("Pass-2 expanded retry must recompute and forward exact validBounds256", expectedPass2Valid, seenMaskValidBounds[1])
+
+            // Compose memory sticker for the left-bleed tight rect (left == 0): expandedEffective extends to left < 0,
+            // so applyGuidedStickerCutout must receive validX0 > 0 to clip off-page padding in Guided Filter too!
+            val placement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
+                    rect = maskData!!.tightEffective,
+                    contentRectPx = hit.contentRectPx,
+                    effectiveW = 1000,
+                    effectiveH = 1500,
+                    density = hit.density,
+                ),
+                viewportWidthDp = 540f,
+                viewportHeightDp = 960f,
+                density = hit.density,
+                einkMode = false,
+            )
+            val sticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = placement,
+                jobEpoch = BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(sticker)
+            assertEquals(1, seenCutoutValidBounds.size)
+            assertTrue(
+                "Left-bleed sticker cutout must clip off-page left padding (validX0 > 0), got ${seenCutoutValidBounds[0]}",
+                seenCutoutValidBounds[0].left > 0,
+            )
+            sticker!!.foreground.recycle()
+            sticker.shadow?.recycle()
+
+            // 2. Interior bubble completely inside page -> validBounds256 == [0, 0, 256, 256].
+            seenMaskValidBounds.clear()
+            BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+                { _, _, _, _, allowModel, _, vx0, vy0, vx1, vy1 ->
+                    seenMaskValidBounds.add(Rect(vx0, vy0, vx1, vy1))
+                    BubbleMaskPrediction(
+                        mask256 = fakeMask.copyOf(),
+                        minX = 48,
+                        minY = 48,
+                        maxX = 208,
+                        maxY = 208,
+                        area = 160 * 160,
+                        usedMicroUNet = allowModel,
+                    )
+                }
+            val interiorBubble = BubbleCandidate(400f, 600f, 160f, 140f, 0.9f, BubbleKind.NORMAL_LIGHT)
+            val interiorMask = coordinator.predictNaturalStickerMask(
+                makeHit(480f, 670f, display),
+                interiorBubble,
+                BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(interiorMask)
+            assertEquals(listOf(Rect(0, 0, 256, 256)), seenMaskValidBounds)
+        } finally {
+            display.releaseOwner()
+        }
+    }
 }

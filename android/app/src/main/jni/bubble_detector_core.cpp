@@ -64,6 +64,8 @@ static inline bool isCanceled(BubbleCancelFn fn, void* ctx) {
 
 static inline int32_t minI32(int32_t a, int32_t b) { return a < b ? a : b; }
 static inline int32_t maxI32(int32_t a, int32_t b) { return a > b ? a : b; }
+static inline int64_t minI64(int64_t a, int64_t b) { return a < b ? a : b; }
+static inline int64_t maxI64(int64_t a, int64_t b) { return a > b ? a : b; }
 static inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -861,13 +863,16 @@ static BubbleStatusC labelComponentsRange(
         comps[i].borderTouch = 0;
     }
 
-    // Pass 2: finalize labels and bounding boxes.
+    // Pass 2: finalize labels, bounding boxes, and 4-bit edge-touch mask
+    // (bit0=left x==0, bit1=right x==width-1, bit2=top y==0, bit3=bottom y==height-1).
     for (int32_t y = 0; y < height; ++y) {
         if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) {
             return BUBBLE_STATUS_CANCELED;
         }
         int32_t* row = labels + static_cast<size_t>(y) * w;
-        const uint8_t yEdge = (y == 0 || y == height - 1) ? 1u : 0u;
+        uint8_t yEdgeMask = 0u;
+        if (y == 0) yEdgeMask |= 4u;
+        if (y == height - 1) yEdgeMask |= 8u;
         for (int32_t x = 0; x < width; ++x) {
             const int32_t raw = row[x];
             if (raw == 0) {
@@ -882,9 +887,9 @@ static BubbleStatusC labelComponentsRange(
             if (x > c.w) c.w = x;
             if (y < c.y) c.y = y;
             if (y > c.h) c.h = y;
-            if (yEdge != 0u || x == 0 || x == width - 1) {
-                c.borderTouch = 1u;
-            }
+            if (x == 0) c.borderTouch |= 1u;
+            if (x == width - 1) c.borderTouch |= 2u;
+            if (yEdgeMask != 0u) c.borderTouch |= yEdgeMask;
         }
     }
 
@@ -994,30 +999,27 @@ static BubbleStatusC closeMaskInPlace(
             }
         }
 
-        // Erode: border pixels always become 0, matching BubbleDetectorCore.ts erode().
-        if (width < 3 || height < 3) {
-            memset(mask, 0, total);
-            continue;
-        }
-        // Erode Pass 1: horizontal 1x3 (mask -> scratch).
+        // Erode Pass 1: horizontal 1x3 with clamp-to-edge replication (1B: preserves 1px border ink).
         for (int32_t y = 0; y < height; ++y) {
             if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
             const uint8_t* sRow = mask + static_cast<size_t>(y) * w;
             uint8_t* dRow = scratch + static_cast<size_t>(y) * w;
-            dRow[0] = 0u;
-            for (int32_t x = 1; x + 1 < width; ++x) {
-                dRow[x] = static_cast<uint8_t>(sRow[x - 1] & sRow[x] & sRow[x + 1]);
+            if (width == 1) {
+                dRow[0] = sRow[0];
+            } else {
+                dRow[0] = static_cast<uint8_t>(sRow[0] & sRow[1]);
+                for (int32_t x = 1; x + 1 < width; ++x) {
+                    dRow[x] = static_cast<uint8_t>(sRow[x - 1] & sRow[x] & sRow[x + 1]);
+                }
+                dRow[width - 1] = static_cast<uint8_t>(sRow[width - 2] & sRow[width - 1]);
             }
-            dRow[width - 1] = 0u;
         }
-        // Erode Pass 2: vertical 3x1 (scratch -> mask).
-        memset(mask, 0, w);
-        memset(mask + static_cast<size_t>(height - 1) * w, 0, w);
-        for (int32_t y = 1; y + 1 < height; ++y) {
+        // Erode Pass 2: vertical 3x1 with clamp-to-edge replication (scratch -> mask).
+        for (int32_t y = 0; y < height; ++y) {
             if ((y & 63) == 0 && isCanceled(cancelFn, cancelCtx)) return BUBBLE_STATUS_CANCELED;
-            const uint8_t* r0 = scratch + static_cast<size_t>(y - 1) * w;
+            const uint8_t* r0 = scratch + static_cast<size_t>(y > 0 ? y - 1 : 0) * w;
             const uint8_t* r1 = scratch + static_cast<size_t>(y) * w;
-            const uint8_t* r2 = scratch + static_cast<size_t>(y + 1) * w;
+            const uint8_t* r2 = scratch + static_cast<size_t>(y + 1 < height ? y + 1 : height - 1) * w;
             uint8_t* dRow = mask + static_cast<size_t>(y) * w;
             for (int32_t x = 0; x < width; ++x) {
                 dRow[x] = static_cast<uint8_t>(r0[x] & r1[x] & r2[x]);
@@ -1283,12 +1285,11 @@ static TextEvidence collectTextEvidence(
     return {static_cast<int32_t>(scratchInside.size()), rows, density, score};
 }
 
-static double computeShapeScore(const Component& c, int32_t width, int32_t height) {
+static double computeShapeScore(const Component& c, double pageArea) {
     constexpr double kLog5 = 1.6094379124341003746;
     const double aspect = static_cast<double>(c.w) / static_cast<double>(maxI32(1, c.h));
     const double aspectScore = clampD(1.0 - fabs(log(maxD(0.2, aspect))) / kLog5, 0.0, 1.0);
-    const double areaFraction =
-        static_cast<double>(c.area) / (static_cast<double>(width) * static_cast<double>(height));
+    const double areaFraction = static_cast<double>(c.area) / maxD(1.0, pageArea);
     double areaScore = 1.0;
     if (areaFraction < 0.002) {
         areaScore = clampD(areaFraction / 0.002, 0.0, 1.0);
@@ -1429,6 +1430,8 @@ static BubbleStatusC detectWhiteBubbles(
     size_t strokeCount,
     double scoreThreshold,
     bool allowSilent,
+    double refPageAreaIn,
+    uint8_t physEdgeMask,
     int32_t* labelsBuf,
     PodList<BubbleCandidateC>& outCandidates,
     BubbleCancelFn cancelFn,
@@ -1438,7 +1441,8 @@ static BubbleStatusC detectWhiteBubbles(
         barrier, width, height, 0u, 0u, false, labelsBuf, true, nonInkComponents, cancelFn, cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
 
-    const double pageArea = static_cast<double>(width) * static_cast<double>(height);
+    const double roiArea = static_cast<double>(width) * static_cast<double>(height);
+    const double pageArea = maxD(roiArea, refPageAreaIn);
     PodList<WhiteCandidate> provisional;
     PodList<StrokeBox> scratchInside;
     PodList<double> scratchHeights;
@@ -1448,24 +1452,42 @@ static BubbleStatusC detectWhiteBubbles(
             return BUBBLE_STATUS_CANCELED;
         }
         const Component& c = nonInkComponents[i];
-        if (c.borderTouch != 0u) continue;
+        const uint8_t bt = c.borderTouch;
         const double areaFraction = static_cast<double>(c.area) / pageArea;
         if (areaFraction < 0.0002 || areaFraction > 0.35) continue;
         if (c.w < 12 || c.h < 12) continue;
         const double aspect = static_cast<double>(c.w) / static_cast<double>(c.h);
         if (aspect < 0.2 || aspect > 5.0) continue;
 
+        if (bt != 0u) {
+            // 5-rule safety gate for border-touching bleed/ROI-sliced bubbles (1A / 1C):
+            // 1) Forbid spanning opposite left+right or top+bottom borders.
+            if ((bt & 3u) == 3u || (bt & 12u) == 12u) continue;
+            // 2) Single-edge span caps and tighter area cap (<= 16% reference page area).
+            if ((bt & 3u) != 0u && static_cast<double>(c.h) > 0.62 * static_cast<double>(height)) continue;
+            if ((bt & 12u) != 0u && static_cast<double>(c.w) > 0.62 * static_cast<double>(width)) continue;
+            if (areaFraction > 0.16) continue;
+            // 3) Solidity gate eliminating L-shaped page-corner margins.
+            const double solidity =
+                static_cast<double>(c.area) / maxD(1.0, static_cast<double>(c.w) * static_cast<double>(c.h));
+            const bool cornerTouch = ((bt & 3u) != 0u) && ((bt & 12u) != 0u);
+            if (solidity < (cornerTouch ? 0.52 : 0.42)) continue;
+        }
+
+        // 4) Higher interior black-outline closure required for border-touching candidates.
         const double borderClosure = componentBoundaryClosure(labelsBuf, c, barrier, width, height);
-        if (borderClosure < 0.42) continue;
+        if (borderClosure < (bt != 0u ? 0.72 : 0.42)) continue;
 
         const TextEvidence text = collectTextEvidence(
             c, sortedStrokes, strokeCount, width, height, scratchInside, scratchHeights);
         const InteriorStats stats = computeInteriorStats(labelsBuf, c, gray, rawGray, width, scratchInside);
         // Stage-1 white-paper luminance gate (1:1 with Web TS & §6.11): reject gray collars/faces/tones.
         if (stats.mean < 196.0 || stats.rawNonInkMean < 170.0) continue;
-        const double shape = computeShapeScore(c, width, height);
+        const double shape = computeShapeScore(c, pageArea);
         const double uniformity = clampD(1.0 - stats.stdDev / 48.0, 0.0, 1.0);
-        const bool silent = allowSilent &&
+        // 5) Border-touching candidates must carry detached dialogue strokes (never silent).
+        const bool silent = (bt == 0u) &&
+                            allowSilent &&
                             text.score < 0.25 &&
                             areaFraction >= 0.002 &&
                             areaFraction <= 0.08 &&
@@ -1525,10 +1547,10 @@ static BubbleStatusC detectWhiteBubbles(
         if (childCount >= 1 && areaFraction > 0.15) continue;
         if (areaFraction > 0.3) continue;
         const bool nearEdge =
-            static_cast<double>(c.x) < static_cast<double>(width) * 0.08 ||
-            static_cast<double>(c.y) < static_cast<double>(height) * 0.08 ||
-            static_cast<double>(c.x + c.w) > static_cast<double>(width) * 0.92 ||
-            static_cast<double>(c.y + c.h) > static_cast<double>(height) * 0.92;
+            (((physEdgeMask & 1u) != 0u) && static_cast<double>(c.x) < static_cast<double>(width) * 0.08) ||
+            (((physEdgeMask & 4u) != 0u) && static_cast<double>(c.y) < static_cast<double>(height) * 0.08) ||
+            (((physEdgeMask & 2u) != 0u) && static_cast<double>(c.x + c.w) > static_cast<double>(width) * 0.92) ||
+            (((physEdgeMask & 8u) != 0u) && static_cast<double>(c.y + c.h) > static_cast<double>(height) * 0.92);
         if (nearEdge && areaFraction > 0.18) continue;
 
         if (!outCandidates.push(provisional[i].cand)) return BUBBLE_STATUS_OOM;
@@ -1697,7 +1719,7 @@ static BubbleStatusC detectDarkBubbles(
         if (surround < 0.4) continue;
 
         const double score = 0.45 * holeScore +
-                             0.25 * computeShapeScore(c, width, height) +
+                             0.25 * computeShapeScore(c, pageArea) +
                              0.15 * surround +
                              0.15 * clampD(static_cast<double>(holeCount) / 4.0, 0.0, 1.0);
         if (score < scoreThreshold) continue;
@@ -1769,6 +1791,8 @@ static BubbleStatusC detectRegionCore(
     int32_t roiY,
     int32_t roiW,
     int32_t roiH,
+    int32_t fullSrcW,
+    int32_t fullSrcH,
     int32_t maxWorkingSide,
     float scoreThresholdOverride,
     bool allowSilent,
@@ -1877,9 +1901,30 @@ static BubbleStatusC detectRegionCore(
                                      ? static_cast<double>(scoreThresholdOverride)
                                      : 0.50;
 
+    // Long-strip-safe full-page reference working area (caps effective height to 2 * effFullW so
+    // ultra-tall webtoons never inflate areaFraction denominator and kill small bubbles).
+    const int64_t effFullW64 = static_cast<int64_t>(maxI32(roiW, fullSrcW));
+    const int64_t rawFullH64 = static_cast<int64_t>(maxI32(roiH, fullSrcH));
+    const int64_t capFullH64 = maxI64(static_cast<int64_t>(roiH), effFullW64 * 2ll);
+    const int64_t effFullH64 = minI64(rawFullH64, capFullH64);
+    const double scaleWorkX = static_cast<double>(outWorkW) / static_cast<double>(maxI32(1, roiW));
+    const double scaleWorkY = static_cast<double>(outWorkH) / static_cast<double>(maxI32(1, roiH));
+    const double fullRefWorkArea =
+        (static_cast<double>(effFullW64) * scaleWorkX) * (static_cast<double>(effFullH64) * scaleWorkY);
+    uint8_t physEdgeMask = 0u;
+    if (roiX <= 2) physEdgeMask |= 1u;
+    if (static_cast<int64_t>(roiX) + static_cast<int64_t>(roiW) >= static_cast<int64_t>(fullSrcW) - 2ll) {
+        physEdgeMask |= 2u;
+    }
+    if (roiY <= 2) physEdgeMask |= 4u;
+    if (static_cast<int64_t>(roiY) + static_cast<int64_t>(roiH) >= static_cast<int64_t>(fullSrcH) - 2ll) {
+        physEdgeMask |= 8u;
+    }
+
     BubbleStatusC st = detectWhiteBubbles(
         blurred.data(), rawGrayBuf.data(), outWorkW, outWorkH, barrier.data(),
         strokes.data(), strokes.size(), whiteThreshold, allowSilent,
+        fullRefWorkArea, physEdgeMask,
         labelsBuf.data(), outWorkBubbles, cancelFn, cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
 
@@ -2003,7 +2048,7 @@ BubbleRegionC computeLocalBubbleBounds(
 
     const int32_t safeMinR = minRadius > 0 ? minRadius : 256;
     const int32_t safeMaxR = maxRadius >= safeMinR ? maxRadius : safeMinR;
-    const double safeRatio = (isfinite(ratio) && ratio > 0.0f) ? static_cast<double>(ratio) : 0.45;
+    const double safeRatio = (isfinite(ratio) && ratio > 0.0f) ? static_cast<double>(ratio) : 0.50;
     const int32_t minDim = minI32(width, height);
     const int32_t radius = maxI32(
         safeMinR, minI32(safeMaxR, roundToI32(safeRatio * static_cast<double>(minDim))));
@@ -2218,6 +2263,7 @@ BubbleStatusC detectBubblesRgba(
         BubbleStatusC st = detectRegionCore(
             rgba, stride,
             bands[b].sx, bands[b].sy, bands[b].sw, bands[b].sh,
+            srcWidth, srcHeight,
             cfg.maxWorkingSide, cfg.scoreThreshold,
             cfg.allowSilent != 0u, cfg.invertLuma != 0u,
             cfg.readingDirection, maxCand,
@@ -2303,6 +2349,7 @@ BubbleStatusC detectLocalBubbleRgba(
     BubbleStatusC st = detectRegionCore(
         rgba, static_cast<size_t>(srcStrideBytes),
         region.sx, region.sy, region.sw, region.sh,
+        srcWidth, srcHeight,
         cfg.maxWorkingSide, localThreshold,
         cfg.allowSilent != 0u, cfg.invertLuma != 0u,
         cfg.readingDirection, 64,

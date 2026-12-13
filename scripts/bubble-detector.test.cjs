@@ -3152,3 +3152,565 @@ test('3B-P2-5: anisotropic display/original coordinate scaling, real unfiltered 
     globalThis.getComputedStyle = originalGetComputedStyle;
   }
 });
+
+test('v4.4.1 Stage-1 border 4-in-1: left bleed bubble, x=0 1px frame, FastROI clipped narrow bubble, and >22% local / <12% page bubble', async () => {
+  const { detectBubbles } = await corePromise;
+  const { computeReferencePageMetrics } = await servicePromise;
+
+  // 1a. Left page-edge open bleed bubble (touches x=0 with no left outline, closed black top/right/bottom).
+  {
+    const w = 600;
+    const h = 800;
+    const rgba = createImage(w, h, 180);
+    // White bleed interior [0..150) x [220..380)
+    fillRect(rgba, w, h, 0, 220, 150, 160, 250);
+    // Black outline on top, bottom, right ONLY (left edge x=0 stays completely open).
+    fillRect(rgba, w, h, 0, 215, 155, 6, 12);
+    fillRect(rgba, w, h, 0, 380, 155, 6, 12);
+    fillRect(rgba, w, h, 150, 215, 6, 171, 12);
+    drawText(rgba, w, h, 78, 300, 4, 3, 12);
+
+    const bubbles = detectBubbles({ width: w, height: h, rgba }, { readingDirection: 'rtl' });
+    assert.equal(bubbles.length, 1, `left bleed bubble must be detected, got ${JSON.stringify(bubbles)}`);
+    assert.equal(bubbles[0].kind, 'white');
+    assert.equal(bubbles[0].rect.x, 0, 'bleed bubble rect must reach physical left edge x=0');
+    assert.ok(bubbles[0].rect.w >= 130 && bubbles[0].rect.h >= 140, JSON.stringify(bubbles[0].rect));
+  }
+
+  // 1b. x=0 strictly 1px black frame against pure white paper (replicate-border erode must preserve x=0 barrier).
+  {
+    const w = 600;
+    const h = 800;
+    const rgba = createImage(w, h, 248);
+    // Bubble [0..160) x [240..380) with 1px black left border at x=0 and 5px top/right/bottom borders.
+    fillRect(rgba, w, h, 0, 240, 1, 140, 10);
+    fillRect(rgba, w, h, 0, 236, 160, 5, 10);
+    fillRect(rgba, w, h, 0, 379, 160, 5, 10);
+    fillRect(rgba, w, h, 156, 236, 5, 148, 10);
+    drawText(rgba, w, h, 80, 310, 4, 3, 10);
+
+    const bubbles = detectBubbles({ width: w, height: h, rgba }, { readingDirection: 'rtl' });
+    assert.equal(bubbles.length, 1, `x=0 1px-framed bubble must survive replicate-border erode, got ${JSON.stringify(bubbles)}`);
+    assert.ok(bubbles[0].rect.x <= 4 && bubbles[0].rect.w <= 170, `must not leak into page margin: ${JSON.stringify(bubbles[0].rect)}`);
+  }
+
+  // 1c. FastROI locally bisected tall/narrow bubble (clipped at bottom of 480x480 ROI, non-physical bottom edge).
+  {
+    const fullW = 800;
+    const fullH = 1200;
+    const fullRgba = createImage(fullW, fullH, 175);
+    // Narrow bubble [300..420) x [220..640): 480x480 ROI at (120, 0) clips its bottom at y=480 (clipped h=260 <= 0.62*480).
+    fillRect(fullRgba, fullW, fullH, 300, 220, 120, 420, 250);
+    outlineRect(fullRgba, fullW, fullH, 295, 215, 130, 430, 5, 10);
+    drawText(fullRgba, fullW, fullH, 360, 345, 3, 4, 10);
+
+    const roiBounds = { sx: 120, sy: 0, sw: 480, sh: 480 };
+    const roiImg = cropImage({ width: fullW, height: fullH, rgba: fullRgba }, roiBounds);
+    const ref = computeReferencePageMetrics(
+      roiBounds.sx,
+      roiBounds.sy,
+      roiBounds.sw,
+      roiBounds.sh,
+      roiImg.width,
+      roiImg.height,
+      fullW,
+      fullH,
+    );
+    assert.equal(ref.physicalEdgeMask, 4, 'ROI touches top physical border only');
+    assert.equal(ref.referencePageArea, fullW * fullH);
+
+    const bubbles = detectBubbles(roiImg, { readingDirection: 'rtl', ...ref });
+    assert.equal(bubbles.length, 1, `FastROI clipped narrow bubble must be admitted, got ${JSON.stringify(bubbles)}`);
+    assert.ok(bubbles[0].rect.y + bubbles[0].rect.h >= 475, `expected clipped bottom touch: ${JSON.stringify(bubbles[0].rect)}`);
+  }
+
+  // 1d. Medium-large bubble >22% of local ROI area & near ROI border, yet <12% of full page area.
+  {
+    const fullW = 800;
+    const fullH = 1200;
+    const roiW = 480;
+    const roiH = 480;
+    const roiRgba = createImage(roiW, roiH, 175);
+    // 260x240 white bubble (~56,000px => ~24.3% of 480x480 ROI, ~5.8% of 800x1200 page) positioned near ROI left/top edge.
+    fillRect(roiRgba, roiW, roiH, 16, 16, 260, 240, 250);
+    outlineRect(roiRgba, roiW, roiH, 11, 11, 270, 250, 5, 10);
+    drawText(roiRgba, roiW, roiH, 146, 136, 5, 4, 10);
+
+    // Without referencePageArea / physicalEdgeMask, nearEdge && areaFraction > 0.18 rejects it.
+    assert.deepEqual(
+      detectBubbles({ width: roiW, height: roiH, rgba: roiRgba }),
+      [],
+      'without referencePageArea/physicalEdgeMask, >22% ROI near-edge bubble would be dropped',
+    );
+
+    const ref = computeReferencePageMetrics(160, 360, roiW, roiH, roiW, roiH, fullW, fullH);
+    assert.equal(ref.physicalEdgeMask, 0, 'interior ROI touches zero physical page edges');
+    assert.equal(ref.referencePageArea, fullW * fullH);
+    const bubbles = detectBubbles({ width: roiW, height: roiH, rgba: roiRgba }, ref);
+    assert.equal(bubbles.length, 1, `medium-large bubble (<12% full page) must pass with referencePageMetrics: ${JSON.stringify(bubbles)}`);
+    const localFraction = (bubbles[0].rect.w * bubbles[0].rect.h) / (roiW * roiH);
+    const pageFraction = (bubbles[0].rect.w * bubbles[0].rect.h) / ref.referencePageArea;
+    assert.ok(localFraction > 0.22, `expected >22% ROI fraction, got ${localFraction}`);
+    assert.ok(pageFraction < 0.12, `expected <12% full-page fraction, got ${pageFraction}`);
+  }
+});
+
+test('v4.4.1 webtoon 800x12000 referencePageArea cap protects small bubbles from min-area rejection', async () => {
+  const { detectBubbles } = await corePromise;
+  const { computeReferencePageMetrics } = await servicePromise;
+
+  const fullW = 800;
+  const fullH = 12000;
+  const roiW = 800;
+  const roiH = 960;
+
+  // Verify webtoon reference height caps at effFullW * 2 = 1600 (NOT 12000) in both 1:1 and scaled work coordinates.
+  const ref1x = computeReferencePageMetrics(0, 4800, roiW, roiH, roiW, roiH, fullW, fullH);
+  assert.equal(ref1x.referencePageArea, 800 * 1600, '800x12000 webtoon referencePageArea must cap at 800*(800*2)');
+  assert.equal(ref1x.physicalEdgeMask, 3, 'middle webtoon band touches left+right physical edges only');
+
+  const refScaled = computeReferencePageMetrics(0, 4800, roiW, roiH, 640, 768, fullW, fullH);
+  assert.equal(refScaled.referencePageArea, 640 * 1280, 'scaled work canvas must scale referencePageArea by scaleWorkX*scaleWorkY');
+
+  // Small bubble (outer 74x34 exceeds maxStrokeWidth=64 barrier threshold; interior 66x26 = 1716px):
+  // 1716/9,600,000 = 0.000179 < 0.0002 (killed if uncapped), vs 1716/1,280,000 = 0.00134 >= 0.0002 (preserved by cap!).
+  const rgba = createImage(roiW, roiH, 180);
+  fillRect(rgba, roiW, roiH, 360, 420, 74, 34, 10);
+  fillRect(rgba, roiW, roiH, 364, 424, 66, 26, 250);
+  // Four detached interior text strokes inside the small webtoon bubble.
+  fillRect(rgba, roiW, roiH, 374, 430, 6, 14, 10);
+  fillRect(rgba, roiW, roiH, 388, 430, 6, 14, 10);
+  fillRect(rgba, roiW, roiH, 402, 430, 6, 14, 10);
+  fillRect(rgba, roiW, roiH, 416, 430, 6, 14, 10);
+
+  const detected = detectBubbles({ width: roiW, height: roiH, rgba }, ref1x);
+  assert.equal(detected.length, 1, `capped webtoon referencePageArea must keep small bubble alive, got ${JSON.stringify(detected)}`);
+
+  // Non-tautological check: passing uncapped 800*12000 kills this exact small bubble.
+  const uncapped = detectBubbles(
+    { width: roiW, height: roiH, rgba },
+    { referencePageArea: fullW * fullH, physicalEdgeMask: 3 },
+  );
+  assert.deepEqual(uncapped, [], 'uncapped 800x12000 area would wrongly drop the small webtoon bubble');
+});
+
+test('v4.4.1 pure-white L-shaped page margins and bottom-edge page numbers produce 0 false positives', async () => {
+  const { detectBubbles } = await corePromise;
+
+  const w = 600;
+  const h = 800;
+  const rgba = createImage(w, h, 250);
+
+  // Inner manga panel with dark-gray art, leaving white outer margins on all 4 sides.
+  fillRect(rgba, w, h, 44, 50, 512, 680, 130);
+  outlineRect(rgba, w, h, 44, 50, 512, 680, 5, 10);
+  // Extra corner dividers turning top-left & bottom-right page margins into isolated L-shaped white pockets
+  // touching 2 adjacent borders (cornerTouch=true, low solidity < 0.52) with decoy text strokes inside.
+  fillRect(rgba, w, h, 220, 0, 5, 50, 10);
+  fillRect(rgba, w, h, 0, 260, 44, 5, 10);
+  // Bottom margin page number ("18") centered under panel.
+  fillRect(rgba, w, h, 286, 756, 6, 16, 10);
+  fillRect(rgba, w, h, 298, 756, 10, 16, 10);
+  fillRect(rgba, w, h, 314, 756, 8, 16, 10);
+  // Decoy strokes in the top-left L-corner margin.
+  fillRect(rgba, w, h, 14, 18, 6, 12, 10);
+  fillRect(rgba, w, h, 26, 18, 6, 12, 10);
+
+  const bubbles = detectBubbles({ width: w, height: h, rgba }, { readingDirection: 'rtl' });
+  assert.deepEqual(bubbles, [], `page margins and bottom page numbers must yield 0 bubbles, got ${JSON.stringify(bubbles)}`);
+});
+
+test('v4.4.1 toWorkerDetectorOptions explicitly forwards referencePageArea & physicalEdgeMask and Worker tasks receive them', async () => {
+  const {
+    toWorkerDetectorOptions,
+    detectForImage,
+    detectLocalForImage,
+    clearBubbleDetectionCache,
+  } = await servicePromise;
+
+  const forwarded = toWorkerDetectorOptions({
+    scoreThreshold: 0.35,
+    allowSilent: false,
+    maxCandidates: 24,
+    minDim: 16,
+    referencePageArea: 960000,
+    physicalEdgeMask: 5,
+    priority: 'high',
+    longSide: 1280,
+  });
+  assert.equal(forwarded.referencePageArea, 960000);
+  assert.equal(forwarded.physicalEdgeMask, 5);
+  assert.equal(forwarded.allowSilent, false);
+  assert.equal('priority' in forwarded, false, 'request-only fields must not leak into worker options');
+
+  const overridden = toWorkerDetectorOptions(
+    { referencePageArea: 100, physicalEdgeMask: 1 },
+    { referencePageArea: 200, physicalEdgeMask: 15 },
+  );
+  assert.equal(overridden.referencePageArea, 200);
+  assert.equal(overridden.physicalEdgeMask, 15);
+
+  // Verify detectBand (via detectForImage) and detectLocalForImage post referencePageArea & physicalEdgeMask to Worker.
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalWorker = globalThis.Worker;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  const postedMessages = [];
+
+  class InspectWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      postedMessages.push(msg);
+      queueMicrotask(() => {
+        this.onmessage?.({ data: { id: msg.id, bubbles: [] } });
+      });
+    }
+    terminate() {}
+  }
+
+  globalThis.Worker = InspectWorker;
+  globalThis.document = {
+    createElement() {
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return {
+            fillStyle: '',
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            fillRect() {},
+            drawImage() {},
+            getImageData(_x, _y, w, h) {
+              return { data: new Uint8ClampedArray(w * h * 4) };
+            },
+          };
+        },
+      };
+    },
+  };
+  globalThis.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+
+  try {
+    clearBubbleDetectionCache();
+    const tallImg = {
+      complete: true,
+      naturalWidth: 800,
+      naturalHeight: 4000,
+      src: 'blob:tall-webtoon',
+      currentSrc: 'blob:tall-webtoon',
+      dataset: { readerPageSrc: '/pages/tall' },
+      getAttribute: (name) => (name === 'src' ? 'blob:tall-webtoon' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 4000 }),
+    };
+
+    await detectForImage(tallImg, { priority: 'high', longSide: 2048 });
+    assert.ok(postedMessages.length >= 2, 'tall page must post multiple band tasks');
+    assert.equal(postedMessages[0].options.physicalEdgeMask, 7, 'top webtoon band touches L+R+T (7)');
+    assert.ok(
+      Number.isFinite(postedMessages[0].options.referencePageArea) &&
+        postedMessages[0].options.referencePageArea > 0,
+      'band task must include referencePageArea',
+    );
+    const lastBandMsg = postedMessages[postedMessages.length - 1];
+    assert.equal(lastBandMsg.options.physicalEdgeMask, 11, 'bottom webtoon band touches L+R+B (11)');
+
+    const beforeLocal = postedMessages.length;
+    await detectLocalForImage(tallImg, 400, 2000, { priority: 'high' });
+    assert.equal(postedMessages.length, beforeLocal + 1);
+    const localMsg = postedMessages[beforeLocal];
+    assert.equal(localMsg.options.allowSilent, false, 'detectLocalForImage must default allowSilent to false');
+    assert.equal(localMsg.options.physicalEdgeMask, 3, 'middle full-width local window touches L+R (3)');
+    assert.ok(
+      Number.isFinite(localMsg.options.referencePageArea) && localMsg.options.referencePageArea > 0,
+      'detectLocalForImage must forward capped referencePageArea',
+    );
+  } finally {
+    clearBubbleDetectionCache();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.Worker = originalWorker;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+  }
+});
+
+test('v4.4.1 default allowSilent=false rejects 0-stroke hollow geometric circle while single centered symbol passes', async () => {
+  const { detectBubbles, detectLocalSeed } = await corePromise;
+
+  // 1. 0-stroke hollow geometric circle (bright white interior, clean black ring, ZERO internal strokes).
+  const w = 400;
+  const h = 320;
+  const hollowCircle = createImage(w, h, 248);
+  ellipse(hollowCircle, w, h, 200, 160, 56, 56, 10, 5);
+
+  assert.deepEqual(
+    detectBubbles({ width: w, height: h, rgba: hollowCircle }),
+    [],
+    'default allowSilent=false must reject 0-stroke hollow geometric circle',
+  );
+  assert.equal(
+    detectLocalSeed({ width: w, height: h, rgba: hollowCircle }, 200, 160),
+    null,
+    'detectLocalSeed must NOT hardcode allowSilent=true and must reject 0-stroke hollow circle by default',
+  );
+  // Explicit allowSilent=true still opts in when caller requests it.
+  const explicitSilent = detectBubbles({ width: w, height: h, rgba: hollowCircle }, { allowSilent: true });
+  assert.equal(explicitSilent.length, 1, 'explicit allowSilent=true should still admit silent circle');
+
+  // 2. Bright white bubble with a single centered detached symbol (`ー`) passes under default options.
+  const singleSymbol = createImage(w, h, 248);
+  ellipse(singleSymbol, w, h, 200, 160, 68, 54, 10, 5);
+  fillRect(singleSymbol, w, h, 193, 158, 14, 4, 10);
+
+  const detected = detectBubbles({ width: w, height: h, rgba: singleSymbol });
+  assert.equal(detected.length, 1, 'single centered symbol bubble must pass with default options');
+  assert.equal(detected[0].kind, 'white');
+  const localHit = detectLocalSeed({ width: w, height: h, rgba: singleSymbol }, 200, 160);
+  assert.ok(localHit, 'detectLocalSeed must detect single centered symbol bubble with default options');
+});
+
+test('v4.4.1 NaturalBubbleStickerEngine hard-zeros out-of-page white padding before Stage-3 (neural & classic fallback)', async () => {
+  const {
+    computeNaturalStickerRoi,
+    computeModelValidPageBounds,
+    renderNaturalBubbleSticker,
+  } = await stickerPromise;
+
+  const pageW = 600;
+  const pageH = 800;
+  const pageRgba = createImage(pageW, pageH, 175);
+  // Left-edge open bleed white bubble [0..150) x [240..390) with black top/right/bottom border and text.
+  fillRect(pageRgba, pageW, pageH, 0, 240, 150, 150, 250);
+  fillRect(pageRgba, pageW, pageH, 0, 235, 155, 6, 12);
+  fillRect(pageRgba, pageW, pageH, 0, 390, 155, 6, 12);
+  fillRect(pageRgba, pageW, pageH, 150, 235, 6, 161, 12);
+  drawText(pageRgba, pageW, pageH, 76, 315, 4, 3, 12);
+
+  const roi = computeNaturalStickerRoi(
+    { x: 0, y: 240, w: 150, h: 150 },
+    pageW,
+    pageH,
+    { x: 76, y: 315 },
+  );
+  assert.ok(roi.roiX < 0 && roi.hdX === 0, `expected left out-of-page ROI padding, got ${JSON.stringify(roi)}`);
+  const validBounds = computeModelValidPageBounds(roi, 256);
+  assert.ok(validBounds.validX0 >= 20, `expected significant left padding column count, got ${JSON.stringify(validBounds)}`);
+
+  // Synthesize 256x256 modelRgba with pure white (#ffffff) out-of-page padding for x < 0.
+  const modelRgba = new Uint8ClampedArray(256 * 256 * 4);
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < 256; x += 1) {
+      const sx = Math.floor(roi.roiX + ((x + 0.5) / 256) * roi.roiSpan);
+      const sy = Math.floor(roi.roiY + ((y + 0.5) / 256) * roi.roiSpan);
+      const dp = (y * 256 + x) * 4;
+      if (sx >= 0 && sy >= 0 && sx < pageW && sy < pageH) {
+        const sp = (sy * pageW + sx) * 4;
+        modelRgba[dp] = pageRgba[sp];
+        modelRgba[dp + 1] = pageRgba[sp + 1];
+        modelRgba[dp + 2] = pageRgba[sp + 2];
+        modelRgba[dp + 3] = 255;
+      } else {
+        modelRgba[dp] = 255;
+        modelRgba[dp + 1] = 255;
+        modelRgba[dp + 2] = 255;
+        modelRgba[dp + 3] = 255;
+      }
+    }
+  }
+  const hdCrop = cropImage({ width: pageW, height: pageH, rgba: pageRgba }, {
+    sx: roi.hdX,
+    sy: roi.hdY,
+    sw: roi.hdW,
+    sh: roi.hdH,
+  });
+
+  // Path A: Neural / cachedProb256 that spills 0.95 into the entire left out-of-page white strip.
+  const leakingProb = new Float32Array(256 * 256);
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < 256; x += 1) {
+      if (x < validBounds.validX0) {
+        // Out-of-page white padding spill across full column height!
+        leakingProb[y * 256 + x] = 0.95;
+      } else {
+        const sx = roi.roiX + ((x + 0.5) / 256) * roi.roiSpan;
+        const sy = roi.roiY + ((y + 0.5) / 256) * roi.roiSpan;
+        if (sx >= 0 && sx <= 154 && sy >= 236 && sy <= 394) {
+          leakingProb[y * 256 + x] = 0.95;
+        }
+      }
+    }
+  }
+  const neuralOut = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      cachedProb256: leakingProb,
+      cachedUsedNeural: true,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.ok(neuralOut, 'bleed bubble with pre-Stage-3 out-of-page zeroing must pass Stage-3');
+  let neuralOutOfPageNonZero = 0;
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < validBounds.validX0; x += 1) {
+      if (neuralOut.prob256[y * 256 + x] !== 0) neuralOutOfPageNonZero += 1;
+    }
+  }
+  assert.equal(neuralOutOfPageNonZero, 0, 'all out-of-page prob256 pixels must be strictly zeroed before Stage-3');
+  assert.ok(neuralOut.tightNaturalRect.x >= 0 && neuralOut.tightNaturalRect.w <= 165, JSON.stringify(neuralOut.tightNaturalRect));
+
+  // Path B: Classic fallback (`model = null`) on open bleed bubble facing out-of-page white padding.
+  const classicOut = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.ok(classicOut, 'classic fallback must render left-edge bleed bubble without leaking into white padding');
+  assert.equal(classicOut.usedNeuralModel, false);
+  let classicOutOfPageNonZero = 0;
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < validBounds.validX0; x += 1) {
+      if (classicOut.prob256[y * 256 + x] !== 0) classicOutOfPageNonZero += 1;
+    }
+  }
+  assert.equal(classicOutOfPageNonZero, 0, 'classic fallback must never spill mask into out-of-page white padding');
+  assert.ok(
+    classicOut.tightNaturalRect.x >= 0 && classicOut.tightNaturalRect.w <= 170,
+    `classic fallback tightNaturalRect must stay within physical bleed bubble: ${JSON.stringify(classicOut.tightNaturalRect)}`,
+  );
+});
+
+test('v4.4.1 ReaderBubbleMagnifier committedToken zero-flash gating & Stage-3 stepping auto-skip / lastValidIndex hold', () => {
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  const extractFn = (name) => {
+    const fnStart = magnifierSrc.indexOf(`export function ${name}`);
+    assert.ok(fnStart >= 0, `ReaderBubbleMagnifier.tsx must export ${name}`);
+    const braceStart = magnifierSrc.indexOf('{', magnifierSrc.indexOf(')', fnStart));
+    assert.ok(braceStart >= 0, `${name} body opening brace not found`);
+    let depth = 0;
+    let fnEnd = -1;
+    for (let i = braceStart; i < magnifierSrc.length; i += 1) {
+      if (magnifierSrc[i] === '{') depth += 1;
+      else if (magnifierSrc[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          fnEnd = i + 1;
+          break;
+        }
+      }
+    }
+    assert.ok(fnEnd > braceStart, `${name} closing brace not found`);
+    const rawTs = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+    return typeof moduleApi.stripTypeScriptTypes === 'function' ? moduleApi.stripTypeScriptTypes(rawTs) : rawTs;
+  };
+
+  const visJs = extractFn('isNaturalStickerSessionVisible');
+  const nextJs = extractFn('findNextUnrejectedBubbleIndex');
+  const rejectJs = extractFn('resolveStage3RejectionAction');
+  const {
+    isNaturalStickerSessionVisible,
+    findNextUnrejectedBubbleIndex,
+    resolveStage3RejectionAction,
+  } = new Function(
+    `${visJs}\n${nextJs}\n${rejectJs}\nreturn { isNaturalStickerSessionVisible, findNextUnrejectedBubbleIndex, resolveStage3RejectionAction };`,
+  )();
+
+  // 1. Session-level committedToken zero-flash gating:
+  //    - Uncommitted first click in natural_sticker -> hidden (opacity: 0, pointerEvents: 'none').
+  assert.equal(isNaturalStickerSessionVisible(true, 'page-1', ''), false);
+  assert.equal(isNaturalStickerSessionVisible(true, 'page-2', 'page-1'), false);
+  //    - Committed first sticker -> visible, and stays visible across same-page stepping.
+  assert.equal(isNaturalStickerSessionVisible(true, 'page-1', 'page-1'), true);
+  //    - Classic card mode -> always visible immediately.
+  assert.equal(isNaturalStickerSessionVisible(false, 'page-1', ''), true);
+
+  // 2. Initial click Stage-3 null rejection -> silent close (zero flash because session was uncommitted).
+  assert.deepEqual(
+    resolveStage3RejectionAction({
+      currentIndex: 0,
+      totalBubbles: 3,
+      stepDir: 0,
+      lastValidIndex: -1,
+      sessionCommitted: false,
+      rejectedIndices: new Set(),
+    }),
+    { action: 'close' },
+  );
+
+  // 3. Forward step hitting Stage-3 fake index 1 in [0(valid), 1(fake), 2(valid)] -> auto-skip to 2.
+  const stepOverFake = resolveStage3RejectionAction({
+    currentIndex: 1,
+    totalBubbles: 3,
+    stepDir: 1,
+    lastValidIndex: 0,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(stepOverFake, { action: 'step', nextIndex: 2, nextRejected: [1] });
+
+  // 4. All remaining candidates in direction are fake ([0(valid), 1(fake), 2(fake)]):
+  //    hits 1 -> tries 2 -> hits 2 -> settles calmly back at lastValidIndex=0 (MUST NOT close!).
+  const stepTo2 = resolveStage3RejectionAction({
+    currentIndex: 1,
+    totalBubbles: 3,
+    stepDir: 1,
+    lastValidIndex: 0,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(stepTo2, { action: 'step', nextIndex: 2, nextRejected: [1] });
+  const holdAtAnchor = resolveStage3RejectionAction({
+    currentIndex: 2,
+    totalBubbles: 3,
+    stepDir: 1,
+    lastValidIndex: 0,
+    sessionCommitted: true,
+    rejectedIndices: new Set(stepTo2.nextRejected),
+  });
+  assert.deepEqual(holdAtAnchor, { action: 'stay', index: 0, nextRejected: [1, 2] });
+  assert.equal(
+    findNextUnrejectedBubbleIndex(0, 1, 3, new Set(holdAtAnchor.nextRejected)),
+    null,
+    'once all sibling candidates are rejected, further stepping stays put without wasted work',
+  );
+
+  // 5. Backward step (stepDir = -1) hitting fake index 0 in [0(fake), 1(valid), 2(valid)] wraps cleanly to 2.
+  const backwardSkip = resolveStage3RejectionAction({
+    currentIndex: 0,
+    totalBubbles: 3,
+    stepDir: -1,
+    lastValidIndex: 1,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(backwardSkip, { action: 'step', nextIndex: 2, nextRejected: [0] });
+
+  // 6. Verify source-level zero-flash wiring & 1A timer protection in ReaderBubbleMagnifier.tsx.
+  assert.match(magnifierSrc, /const\s+\[committedToken,\s*setCommittedToken\]\s*=\s*useState<string>\(\s*''\s*\)/);
+  assert.match(magnifierSrc, /opacity:\s*isStickerSessionCommitted\s*\?\s*1\s*:\s*0/);
+  assert.match(magnifierSrc, /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/);
+  assert.match(magnifierSrc, /opacity:\s*isStickerSessionCommitted\s*\?\s*0\.92\s*:\s*0/);
+});

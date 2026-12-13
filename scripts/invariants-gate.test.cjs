@@ -598,6 +598,97 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /const\s+nextPopup\s*=\s*resolveLazyStepPopupState\s*\([\s\S]{0,800}?if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/,
     'ReaderBubbleMagnifier stepBubble lazy scan must verify open/matching session with no pending single-click close before clearing timer (3B-P2-1)'
   );
+  // v4.4.1 Track B-Web gates: no hardcoded allowSilent: true regressions, full-page ref forwarding,
+  // pre-Stage-3 out-of-page zeroing, and session-level committedToken zero-flash + Stage-3 auto-skip.
+  const coreSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'BubbleDetectorCore.ts'), 'utf8'));
+  const serviceCodeOnly = stripCLikeComments(service);
+  assert.equal(
+    /\ballowSilent\s*:\s*true\b/.test(coreSrc),
+    false,
+    'BubbleDetectorCore.ts must not hardcode allowSilent: true (default allowSilent=false clears 0-stroke hollow circles)'
+  );
+  assert.equal(
+    /\ballowSilent\s*:\s*true\b/.test(serviceCodeOnly),
+    false,
+    'BubbleDetectionService.ts must not hardcode allowSilent: true in detectLocalForImage or detectClickCandidateSync'
+  );
+  assert.match(
+    coreSrc,
+    /const\s+allowSilent\s*=\s*options\.allowSilent\s*===\s*true\b/,
+    'BubbleDetectorCore.ts detectWhiteBubbles must default allowSilent to false (options.allowSilent === true)'
+  );
+  assert.match(
+    coreSrc,
+    /const\s+bt\s*=\s*component\.borderMask\b[\s\S]{0,450}?\(bt\s*&\s*3\)\s*===\s*3\s*\|\|\s*\(bt\s*&\s*12\)\s*===\s*12/,
+    'BubbleDetectorCore.ts must enforce 4-bit borderMask 5-gate admission (1:1 with C++17)'
+  );
+  const toWorkerIdx = serviceCodeOnly.indexOf('export function toWorkerDetectorOptions(');
+  assert.ok(toWorkerIdx >= 0, 'BubbleDetectionService.ts must export toWorkerDetectorOptions');
+  const toWorkerBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', toWorkerIdx));
+  assert.ok(toWorkerBlock, 'toWorkerDetectorOptions must have balanced braces');
+  assert.match(
+    toWorkerBlock,
+    /options\.referencePageArea\s*!==\s*undefined/,
+    'toWorkerDetectorOptions must explicitly forward referencePageArea'
+  );
+  assert.match(
+    toWorkerBlock,
+    /options\.physicalEdgeMask\s*!==\s*undefined/,
+    'toWorkerDetectorOptions must explicitly forward physicalEdgeMask'
+  );
+  const refMetricCalls = serviceCodeOnly.match(/\bcomputeReferencePageMetrics\s*\(/g) || [];
+  assert.ok(
+    refMetricCalls.length >= 4,
+    `BubbleDetectionService must call computeReferencePageMetrics across detectBand (+fallback), detectLocalForImage (+fallback), and detectClickCandidateSync (found ${refMetricCalls.length})`
+  );
+  const stickerEngineSrc = stripCLikeComments(
+    fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8')
+  );
+  const renderStickerIdx = stickerEngineSrc.indexOf('export function renderNaturalBubbleSticker(');
+  assert.ok(renderStickerIdx >= 0, 'NaturalBubbleStickerEngine must export renderNaturalBubbleSticker');
+  const renderStickerBody = extractBalancedBlockFrom(
+    stickerEngineSrc,
+    stickerEngineSrc.indexOf('{', renderStickerIdx)
+  );
+  assert.ok(renderStickerBody, 'renderNaturalBubbleSticker must have balanced braces');
+  const zeroOutIdx = renderStickerBody.indexOf('zeroOutOfPageProb256(');
+  const stage3CallIdx = renderStickerBody.indexOf('isolateAndGateBubbleMask256(');
+  assert.ok(
+    zeroOutIdx > 0 && stage3CallIdx > zeroOutIdx,
+    'renderNaturalBubbleSticker must zero out-of-page white-padded prob256 BEFORE isolateAndGateBubbleMask256'
+  );
+  assert.match(
+    renderStickerBody,
+    /computeClassicBubbleFallbackMask\s*\([\s\S]{0,240}?validBounds\s*,?\s*\)/,
+    'renderNaturalBubbleSticker must pass validBounds into computeClassicBubbleFallbackMask'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /const\s+\[committedToken,\s*setCommittedToken\]\s*=\s*useState<string>\(\s*''\s*\)/,
+    'ReaderBubbleMagnifier must gate first-click natural sticker visibility with session-level committedToken'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /isNaturalStickerSessionVisible\s*\(/,
+    'ReaderBubbleMagnifier must derive session visibility via isNaturalStickerSessionVisible'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /resolveStage3RejectionAction\s*\(/,
+    'ReaderBubbleMagnifier must route Stage-3 stepping rejections through resolveStage3RejectionAction'
+  );
+  const rejectionFnIdx = magnifierSrcForGate.indexOf('const handleStage3NullRejection =');
+  assert.ok(rejectionFnIdx >= 0, 'ReaderBubbleMagnifier must define handleStage3NullRejection');
+  const rejectionFnBody = extractBalancedBlockFrom(
+    magnifierSrcForGate,
+    magnifierSrcForGate.indexOf('{', rejectionFnIdx)
+  );
+  assert.ok(rejectionFnBody, 'handleStage3NullRejection must have balanced braces');
+  assert.equal(
+    rejectionFnBody.includes('clearSingleClickCloseTimer('),
+    false,
+    'handleStage3NullRejection must never cancel a pending 1A 220ms single-click close timer'
+  );
   const unetSrc = fs.readFileSync(path.join(hostDir, 'BubbleMicroUnetCore.ts'), 'utf8');
   assert.match(
     unetSrc,

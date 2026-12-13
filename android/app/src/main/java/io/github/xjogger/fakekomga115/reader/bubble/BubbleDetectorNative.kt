@@ -114,6 +114,22 @@ internal object BubbleDetectorNative {
     )? = null
 
     @Volatile
+    internal var predictMaskWithValidBoundsOverrideForTest: (
+        (
+            roiBitmap256: Bitmap,
+            tapX256: Float,
+            tapY256: Float,
+            invertLuma: Boolean,
+            allowModel: Boolean,
+            jobEpoch: Int,
+            validX0: Int,
+            validY0: Int,
+            validX1: Int,
+            validY1: Int,
+        ) -> BubbleMaskPrediction?
+    )? = null
+
+    @Volatile
     internal var applyGuidedCutoutOverrideForTest: (
         (
             guideUncoloredBitmap: Bitmap,
@@ -131,6 +147,32 @@ internal object BubbleDetectorNative {
             einkBorderRadiusPx: Int,
             einkMode: Boolean,
             isDarkBubble: Boolean,
+            jobEpoch: Int,
+        ) -> Boolean
+    )? = null
+
+    @Volatile
+    internal var applyGuidedCutoutWithValidBoundsOverrideForTest: (
+        (
+            guideUncoloredBitmap: Bitmap,
+            foregroundBitmap: Bitmap,
+            shadowBitmapOrNull: Bitmap?,
+            mask256: FloatArray,
+            maskLeft: Float,
+            maskTop: Float,
+            maskRight: Float,
+            maskBottom: Float,
+            guardMarginPx: Int,
+            shadowOffsetY: Int,
+            shadowBlurRadius: Int,
+            einkMoatRadiusPx: Int,
+            einkBorderRadiusPx: Int,
+            einkMode: Boolean,
+            isDarkBubble: Boolean,
+            validX0: Int,
+            validY0: Int,
+            validX1: Int,
+            validY1: Int,
             jobEpoch: Int,
         ) -> Boolean
     )? = null
@@ -332,16 +374,29 @@ internal object BubbleDetectorNative {
         invertLuma: Boolean = false,
         allowModel: Boolean = true,
         jobEpoch: Int = activeEpoch,
+        validX0: Int = 0,
+        validY0: Int = 0,
+        validX1: Int = MASK_SIDE,
+        validY1: Int = MASK_SIDE,
     ): BubbleMaskPrediction? {
         if (roiBitmap256.isRecycled || roiBitmap256.width != MASK_SIDE || roiBitmap256.height != MASK_SIDE) {
             return null
         }
         if (isEpochCancelled(jobEpoch)) return null
 
+        val vx0 = validX0.coerceIn(0, MASK_SIDE)
+        val vy0 = validY0.coerceIn(0, MASK_SIDE)
+        val vx1 = validX1.coerceIn(vx0, MASK_SIDE)
+        val vy1 = validY1.coerceIn(vy0, MASK_SIDE)
+
+        predictMaskWithValidBoundsOverrideForTest?.let { override ->
+            return override(roiBitmap256, tapX256, tapY256, invertLuma, allowModel, jobEpoch, vx0, vy0, vx1, vy1)
+        }
         predictMaskOverrideForTest?.let { override ->
             return override(roiBitmap256, tapX256, tapY256, invertLuma, allowModel, jobEpoch)
         }
 
+        if (vx1 <= vx0 || vy1 <= vy0) return null
         if (!isNativeAvailable) return null
         if (!isCompatibleBitmap(roiBitmap256)) return null
 
@@ -354,6 +409,10 @@ internal object BubbleDetectorNative {
                 tapY256 = tapY256,
                 invertLuma = invertLuma,
                 allowModel = allowModel,
+                validX0 = vx0,
+                validY0 = vy0,
+                validX1 = vx1,
+                validY1 = vy1,
                 epochDirectBuf = epochDirectBuf,
                 jobEpoch = jobEpoch,
                 outMask256 = outMask,
@@ -401,11 +460,44 @@ internal object BubbleDetectorNative {
         einkMode: Boolean = false,
         isDarkBubble: Boolean = false,
         jobEpoch: Int = activeEpoch,
+        validX0: Int = 0,
+        validY0: Int = 0,
+        validX1: Int = foregroundBitmap.width,
+        validY1: Int = foregroundBitmap.height,
     ): Boolean {
         if (guideUncoloredBitmap.isRecycled || foregroundBitmap.isRecycled) return false
         if (mask256.size < MASK_PIXELS) return false
         if (isEpochCancelled(jobEpoch)) return false
 
+        val vx0 = validX0.coerceIn(0, foregroundBitmap.width)
+        val vy0 = validY0.coerceIn(0, foregroundBitmap.height)
+        val vx1 = validX1.coerceIn(vx0, foregroundBitmap.width)
+        val vy1 = validY1.coerceIn(vy0, foregroundBitmap.height)
+
+        applyGuidedCutoutWithValidBoundsOverrideForTest?.let { override ->
+            return override(
+                guideUncoloredBitmap,
+                foregroundBitmap,
+                shadowBitmapOrNull,
+                mask256,
+                maskLeft,
+                maskTop,
+                maskRight,
+                maskBottom,
+                guardMarginPx,
+                shadowOffsetY,
+                shadowBlurRadius,
+                einkMoatRadiusPx,
+                einkBorderRadiusPx,
+                einkMode,
+                isDarkBubble,
+                vx0,
+                vy0,
+                vx1,
+                vy1,
+                jobEpoch,
+            )
+        }
         applyGuidedCutoutOverrideForTest?.let { override ->
             return override(
                 guideUncoloredBitmap,
@@ -427,6 +519,7 @@ internal object BubbleDetectorNative {
             )
         }
 
+        if (vx1 <= vx0 || vy1 <= vy0) return false
         if (!isNativeAvailable) return false
         if (!isCompatibleBitmap(guideUncoloredBitmap) || !isCompatibleBitmap(foregroundBitmap)) return false
         if (!einkMode && shadowBitmapOrNull != null && !isCompatibleBitmap(shadowBitmapOrNull)) return false
@@ -448,6 +541,10 @@ internal object BubbleDetectorNative {
                 einkBorderRadiusPx = einkBorderRadiusPx,
                 einkMode = einkMode,
                 isDarkBubble = isDarkBubble,
+                validX0 = vx0,
+                validY0 = vy0,
+                validX1 = vx1,
+                validY1 = vy1,
                 epochDirectBuf = epochDirectBuf,
                 jobEpoch = jobEpoch,
             )
@@ -483,7 +580,9 @@ internal object BubbleDetectorNative {
         detectLocalOverrideForTest = null
         isMicroUNetLoadedOverrideForTest = null
         predictMaskOverrideForTest = null
+        predictMaskWithValidBoundsOverrideForTest = null
         applyGuidedCutoutOverrideForTest = null
+        applyGuidedCutoutWithValidBoundsOverrideForTest = null
         releaseMicroUNetArenaOverrideForTest = null
         modelLoadAttempted.set(false)
     }
@@ -562,6 +661,10 @@ internal object BubbleDetectorNative {
         tapY256: Float,
         invertLuma: Boolean,
         allowModel: Boolean,
+        validX0: Int,
+        validY0: Int,
+        validX1: Int,
+        validY1: Int,
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
         outMask256: FloatArray,
@@ -584,6 +687,10 @@ internal object BubbleDetectorNative {
         einkBorderRadiusPx: Int,
         einkMode: Boolean,
         isDarkBubble: Boolean,
+        validX0: Int,
+        validY0: Int,
+        validX1: Int,
+        validY1: Int,
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
     ): Boolean

@@ -506,6 +506,92 @@ export function resolveLazyStepPopupState(
     };
 }
 
+/**
+ * Pure session-level zero-flash visibility gate for `NATURAL_STICKER` mode:
+ * keeps backdrop, source highlight, and bottom capsule hidden (`opacity: 0, pointerEvents: 'none'`)
+ * until the session's first sticker passes Stage-3 (`committedToken === popupToken`),
+ * while keeping them continuously visible across same-page `◀ / ▶` stepping.
+ */
+export function isNaturalStickerSessionVisible(
+    isNaturalSticker: boolean,
+    popupToken: string | null | undefined,
+    committedToken: string,
+): boolean {
+    if (!isNaturalSticker) return true;
+    return Boolean(popupToken) && committedToken === popupToken;
+}
+
+/**
+ * Finds the next candidate index along `dir` (`1` or `-1`) skipping indices
+ * already rejected by Stage-3 in the current page session.
+ */
+export function findNextUnrejectedBubbleIndex(
+    currentIndex: number,
+    dir: -1 | 1,
+    total: number,
+    rejectedIndices: ReadonlySet<number>,
+): number | null {
+    if (total <= 1) return null;
+    const stepDir = dir > 0 ? 1 : -1;
+    for (let step = 1; step < total; step += 1) {
+        const candidate = (((currentIndex + step * stepDir) % total) + total) % total;
+        if (!rejectedIndices.has(candidate)) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
+export interface Stage3RejectionContext {
+    currentIndex: number;
+    totalBubbles: number;
+    stepDir: -1 | 0 | 1;
+    lastValidIndex: number;
+    sessionCommitted: boolean;
+    rejectedIndices: ReadonlySet<number>;
+}
+
+export type Stage3RejectionAction =
+    | { action: 'close' }
+    | { action: 'step'; nextIndex: number; nextRejected: number[] }
+    | { action: 'stay'; index: number; nextRejected: number[] };
+
+/**
+ * Pure decision helper (aligned with Android) when Worker Stage-3 returns `null`:
+ * - Initial click (`stepDir === 0`) or uncommitted session without valid anchor -> silent `close`.
+ * - Active stepping (`stepDir !== 0`) on a committed session -> record rejected index and
+ *   auto-skip along the same direction to the next unrejected candidate; if none remain,
+ *   stay calmly on `lastValidIndex` without forcefully closing the popup.
+ */
+export function resolveStage3RejectionAction(ctx: Stage3RejectionContext): Stage3RejectionAction {
+    const hasValidAnchor = ctx.lastValidIndex >= 0 && ctx.lastValidIndex < ctx.totalBubbles;
+    if (ctx.stepDir === 0 || (!ctx.sessionCommitted && !hasValidAnchor)) {
+        return { action: 'close' };
+    }
+    const nextRejectedSet = new Set<number>(ctx.rejectedIndices);
+    if (ctx.currentIndex >= 0 && ctx.currentIndex < ctx.totalBubbles) {
+        nextRejectedSet.add(ctx.currentIndex);
+    }
+    const nextRejected = Array.from(nextRejectedSet).sort((a, b) => a - b);
+    const dir: -1 | 1 = ctx.stepDir > 0 ? 1 : -1;
+    if (ctx.totalBubbles > 1) {
+        for (let step = 1; step < ctx.totalBubbles; step += 1) {
+            const candidate =
+                (((ctx.currentIndex + step * dir) % ctx.totalBubbles) + ctx.totalBubbles) % ctx.totalBubbles;
+            if (candidate === ctx.lastValidIndex) {
+                break;
+            }
+            if (!nextRejectedSet.has(candidate)) {
+                return { action: 'step', nextIndex: candidate, nextRejected };
+            }
+        }
+    }
+    if (hasValidAnchor && !nextRejectedSet.has(ctx.lastValidIndex)) {
+        return { action: 'stay', index: ctx.lastValidIndex, nextRejected };
+    }
+    return { action: 'close' };
+}
+
 function queryPrefersReducedMotion(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -548,6 +634,7 @@ export const ReaderBubbleMagnifier = ({
     const [hovered, setHovered] = useState<OutlineEntry | null>(null);
     const [layoutTick, setLayoutTick] = useState(0);
     const [stickerMetrics, setStickerMetrics] = useState<StickerMetrics | null>(null);
+    const [committedToken, setCommittedToken] = useState<string>('');
     const [stickerZoomOverride, setStickerZoomOverride] = useState<BubbleMagnifierZoom | null>(null);
     const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(queryPrefersReducedMotion);
 
@@ -562,12 +649,21 @@ export const ReaderBubbleMagnifier = ({
     const localReqSeqRef = useRef(0);
     const stickerReqSeqRef = useRef(0);
     const singleClickCloseTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    const committedTokenRef = useRef<string>('');
+    const stepDirRef = useRef<-1 | 0 | 1>(0);
+    const lastValidIndexRef = useRef<number>(-1);
+    const rejectedIndicesRef = useRef<{
+        token: string;
+        bubbles: BubbleCandidate[] | null;
+        indices: Set<number>;
+    }>({ token: '', bubbles: null, indices: new Set<number>() });
 
     popupRef.current = popup;
     settingsRef.current = settings;
     directionRef.current = readingDirection.value;
     openRef.current = !!popup;
     overlayVisibleRef.current = isOverlayVisible;
+    committedTokenRef.current = committedToken;
 
     const clearSingleClickCloseTimer = useCallback(() => {
         if (singleClickCloseTimerRef.current !== undefined) {
@@ -576,15 +672,40 @@ export const ReaderBubbleMagnifier = ({
         }
     }, []);
 
+    const getRejectedIndicesForToken = useCallback(
+        (token: string, bubbles: BubbleCandidate[]): Set<number> => {
+            const current = rejectedIndicesRef.current;
+            if (current.token === token && current.bubbles === bubbles) {
+                return current.indices;
+            }
+            const fresh = new Set<number>();
+            rejectedIndicesRef.current = { token, bubbles, indices: fresh };
+            return fresh;
+        },
+        [],
+    );
+
+    const resetSessionSteppingState = useCallback(
+        (token = '', bubbles: BubbleCandidate[] | null = null) => {
+            committedTokenRef.current = '';
+            stepDirRef.current = 0;
+            lastValidIndexRef.current = -1;
+            rejectedIndicesRef.current = { token, bubbles, indices: new Set<number>() };
+            setCommittedToken('');
+        },
+        [],
+    );
+
     const close = useCallback(() => {
         localReqSeqRef.current += 1;
         stickerReqSeqRef.current += 1;
         clearSingleClickCloseTimer();
+        resetSessionSteppingState();
         setPopup(null);
         setHovered(null);
         setStickerMetrics(null);
         setStickerZoomOverride(null);
-    }, [clearSingleClickCloseTimer]);
+    }, [clearSingleClickCloseTimer, resetSessionSteppingState]);
 
     const bumpLayout = useCallback(() => setLayoutTick((tick) => tick + 1), []);
 
@@ -617,6 +738,7 @@ export const ReaderBubbleMagnifier = ({
         (delta: number) => {
             const current = popupRef.current;
             if (!current || current.localOnly) return;
+            const dir: -1 | 1 = delta > 0 ? 1 : -1;
             if (!current.fullPageRefined && current.bubbles.length <= 1) {
                 // Lazy full-page scan on first keyboard/arrow bubble navigation in natural_sticker mode.
                 const snapshot = current;
@@ -642,6 +764,19 @@ export const ReaderBubbleMagnifier = ({
                         if (!nextPopup) return;
                         clearSingleClickCloseTimer();
                         setStickerZoomOverride(null);
+                        stepDirRef.current = dir;
+                        rejectedIndicesRef.current = {
+                            token: nextPopup.token,
+                            bubbles: nextPopup.bubbles,
+                            indices: new Set<number>(),
+                        };
+                        if (committedTokenRef.current === nextPopup.token) {
+                            lastValidIndexRef.current = moveBubbleSelection(
+                                nextPopup.index,
+                                -delta,
+                                nextPopup.bubbles.length,
+                            );
+                        }
                         setPopup(
                             (latest) =>
                                 resolveLazyStepPopupState(
@@ -662,12 +797,62 @@ export const ReaderBubbleMagnifier = ({
                     .catch(() => {});
                 return;
             }
-            setBubbleIndex(moveBubbleSelection(current.index, delta, current.bubbles.length));
+            const rejected = getRejectedIndicesForToken(current.token, current.bubbles);
+            const nextIndex = findNextUnrejectedBubbleIndex(
+                current.index,
+                dir,
+                current.bubbles.length,
+                rejected,
+            );
+            if (nextIndex !== null) {
+                stepDirRef.current = dir;
+                setBubbleIndex(nextIndex);
+            } else {
+                stepDirRef.current = 0;
+            }
             if (!current.fullPageRefined) {
                 refineWithFullPage(current);
             }
         },
-        [clearSingleClickCloseTimer, refineWithFullPage, setBubbleIndex],
+        [clearSingleClickCloseTimer, getRejectedIndicesForToken, refineWithFullPage, setBubbleIndex],
+    );
+
+    const handleStage3NullRejection = useCallback(
+        (activePopup: OpenPopup): boolean => {
+            const rejected = getRejectedIndicesForToken(activePopup.token, activePopup.bubbles);
+            const decision = resolveStage3RejectionAction({
+                currentIndex: activePopup.index,
+                totalBubbles: activePopup.bubbles.length,
+                stepDir: stepDirRef.current,
+                lastValidIndex: lastValidIndexRef.current,
+                sessionCommitted: committedTokenRef.current === activePopup.token,
+                rejectedIndices: rejected,
+            });
+            if (decision.action === 'close') {
+                return false;
+            }
+            rejectedIndicesRef.current = {
+                token: activePopup.token,
+                bubbles: activePopup.bubbles,
+                indices: new Set<number>(decision.nextRejected),
+            };
+            if (decision.action === 'stay') {
+                stepDirRef.current = 0;
+                setPopup((current) =>
+                    current && current.token === activePopup.token && current.bubbles === activePopup.bubbles
+                        ? { ...current, index: decision.index, openedByHover: false }
+                        : current,
+                );
+                return true;
+            }
+            setPopup((current) =>
+                current && current.token === activePopup.token && current.bubbles === activePopup.bubbles
+                    ? { ...current, index: decision.nextIndex, openedByHover: false }
+                    : current,
+            );
+            return true;
+        },
+        [getRejectedIndicesForToken],
     );
 
     const openFromClick = useCallback(
@@ -702,6 +887,7 @@ export const ReaderBubbleMagnifier = ({
                 openedByHover: false,
                 fullPageRefined: alreadyCachedFull,
             };
+            resetSessionSteppingState(next.token, next.bubbles);
             setPopup(next);
             // Natural sticker mode skips default concurrent full-page scanning on open;
             // full-page scan runs lazily only if the user presses prev/next arrow navigation.
@@ -710,7 +896,7 @@ export const ReaderBubbleMagnifier = ({
             }
             return true;
         },
-        [clearSingleClickCloseTimer, refineWithFullPage],
+        [clearSingleClickCloseTimer, refineWithFullPage, resetSessionSteppingState],
     );
 
     const openLocalAt = useCallback(async (clientX: number, clientY: number) => {
@@ -747,16 +933,18 @@ export const ReaderBubbleMagnifier = ({
         }
         clearSingleClickCloseTimer();
         setStickerZoomOverride(null);
+        const nextBubbles = [bubble];
+        resetSessionSteppingState(startToken, nextBubbles);
         setPopup({
             img,
-            bubbles: [bubble],
+            bubbles: nextBubbles,
             index: 0,
             token: startToken,
             point,
             localOnly: true,
             openedByHover: false,
         });
-    }, [clearSingleClickCloseTimer]);
+    }, [clearSingleClickCloseTimer, resetSessionSteppingState]);
 
     const toggleAtViewportCenter = useCallback(() => {
         if (openRef.current) {
@@ -835,6 +1023,9 @@ export const ReaderBubbleMagnifier = ({
             localReqSeqRef.current += 1;
             stickerReqSeqRef.current += 1;
             clearSingleClickCloseTimer();
+            committedTokenRef.current = '';
+            stepDirRef.current = 0;
+            lastValidIndexRef.current = -1;
             setBubbleMagnifierEnabled(false);
             cancelBubbleDetection();
         },
@@ -1150,6 +1341,10 @@ export const ReaderBubbleMagnifier = ({
                     localReqSeqRef.current += 1;
                     clearSingleClickCloseTimer();
                     setStickerZoomOverride(null);
+                    stepDirRef.current = 0;
+                    if (committedTokenRef.current !== next.token) {
+                        resetSessionSteppingState(next.token, next.bubbles);
+                    }
                     popupRef.current = next;
                     setPopup(next);
                 },
@@ -1242,6 +1437,7 @@ export const ReaderBubbleMagnifier = ({
         clearSingleClickCloseTimer,
         close,
         refineWithFullPage,
+        resetSessionSteppingState,
         scrollElementRef,
         settings.enabled,
         settings.hoverToZoom,
@@ -1281,11 +1477,17 @@ export const ReaderBubbleMagnifier = ({
         return () => document.removeEventListener('keydown', handleKey, true);
     }, [close, hotkeys, popup, stepBubble]);
 
+    const isStickerSessionCommitted = isNaturalStickerSessionVisible(
+        isNaturalSticker,
+        popup?.token,
+        committedToken,
+    );
+
     useEffect(() => {
-        if (!popup) return;
+        if (!popup || !isStickerSessionCommitted) return;
         const frame = requestAnimationFrame(() => cardRef.current?.focus());
         return () => cancelAnimationFrame(frame);
-    }, [popup]);
+    }, [isStickerSessionCommitted, popup]);
 
     const bubble = popup?.bubbles[popup.index];
     const activeStickerKey = popup && bubble ? `${popup.token}:${popup.index}` : '';
@@ -1529,7 +1731,7 @@ export const ReaderBubbleMagnifier = ({
         }).then((result) => {
             if (cancelled || reqSeq !== stickerReqSeqRef.current) return;
             if (!result) {
-                // Stage-3 anti-sieve rejected non-bubble click: close silently (never fallback to rectangle).
+                if (handleStage3NullRejection(popup)) return;
                 close();
                 return;
             }
@@ -1552,6 +1754,10 @@ export const ReaderBubbleMagnifier = ({
             activeCanvas.style.imageRendering = computed.imageRendering || '';
             activeCanvas.dataset.readerBubbleStickerReady = 'true';
             activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
+            committedTokenRef.current = popup.token;
+            lastValidIndexRef.current = popup.index;
+            stepDirRef.current = 0;
+            setCommittedToken(popup.token);
             setStickerMetrics({
                 key: stickerKey,
                 width: result.width,
@@ -1580,6 +1786,7 @@ export const ReaderBubbleMagnifier = ({
         contentScale,
         crop,
         customFilter.value,
+        handleStage3NullRejection,
         isNaturalSticker,
         popup,
         prefersReducedMotion,
@@ -1692,15 +1899,23 @@ export const ReaderBubbleMagnifier = ({
             {showPopup && popup && bubble && scaleResult && stickerCanvasCss && activePlacement && sourceRect && (
                 <Box
                     data-reader-bubble-backdrop="true"
+                    data-reader-bubble-committed={isStickerSessionCommitted ? 'true' : 'false'}
                     onClick={handleBackdropClick}
                     sx={{
                         position: 'fixed',
                         inset: 0,
                         zIndex,
                         background: isNaturalSticker ? 'rgba(0, 0, 0, 0.16)' : 'rgba(0, 0, 0, 0.32)',
-                        '@media (prefers-reduced-motion: no-preference)': {
-                            animation: 'reader-bubble-fade 120ms ease-out',
-                        },
+                        opacity: isStickerSessionCommitted ? 1 : 0,
+                        visibility: isStickerSessionCommitted ? 'visible' : 'hidden',
+                        pointerEvents: isStickerSessionCommitted ? 'auto' : 'none',
+                        ...(isStickerSessionCommitted
+                            ? {
+                                  '@media (prefers-reduced-motion: no-preference)': {
+                                      animation: 'reader-bubble-fade 120ms ease-out',
+                                  },
+                              }
+                            : {}),
                         '@keyframes reader-bubble-fade': {
                             from: { opacity: 0 },
                             to: { opacity: 1 },
@@ -1718,7 +1933,8 @@ export const ReaderBubbleMagnifier = ({
                             border: isNaturalSticker ? '1px solid' : '2px solid',
                             borderColor: 'primary.main',
                             borderRadius: '12px',
-                            opacity: isNaturalSticker ? 0.28 : 1,
+                            opacity: isStickerSessionCommitted ? (isNaturalSticker ? 0.28 : 1) : 0,
+                            visibility: isStickerSessionCommitted ? 'visible' : 'hidden',
                             pointerEvents: 'none',
                             boxSizing: 'border-box',
                         }}
@@ -1758,10 +1974,17 @@ export const ReaderBubbleMagnifier = ({
                                 boxShadow: 'none',
                                 outline: 'none',
                                 overflow: 'visible',
-                                '@media (prefers-reduced-motion: no-preference)': {
-                                    animation:
-                                        'reader-bubble-sticker-grow 180ms cubic-bezier(0.22, 1.18, 0.36, 1)',
-                                },
+                                opacity: isStickerSessionCommitted ? 1 : 0,
+                                visibility: isStickerSessionCommitted ? 'visible' : 'hidden',
+                                pointerEvents: isStickerSessionCommitted ? 'auto' : 'none',
+                                ...(isStickerSessionCommitted
+                                    ? {
+                                          '@media (prefers-reduced-motion: no-preference)': {
+                                              animation:
+                                                  'reader-bubble-sticker-grow 180ms cubic-bezier(0.22, 1.18, 0.36, 1)',
+                                          },
+                                      }
+                                    : {}),
                                 '@media (prefers-reduced-motion: reduce)': {
                                     animation: 'none',
                                     transition: 'none',
@@ -1827,7 +2050,8 @@ export const ReaderBubbleMagnifier = ({
                                     justifyContent: 'space-between',
                                     alignItems: 'center',
                                     gap: 0.5,
-                                    opacity: 0.92,
+                                    opacity: isStickerSessionCommitted ? 0.92 : 0,
+                                    pointerEvents: isStickerSessionCommitted ? 'auto' : 'none',
                                 }}
                             >
                                 <Stack direction="row" sx={{ alignItems: 'center', gap: 0.25 }}>

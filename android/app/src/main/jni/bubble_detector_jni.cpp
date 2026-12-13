@@ -274,6 +274,10 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
     jfloat tapY256,
     jboolean invertLuma,
     jboolean allowModel,
+    jint validX0,
+    jint validY0,
+    jint validX1,
+    jint validY1,
     jobject epochDirectBuf,
     jint jobEpoch,
     jfloatArray outMask256,
@@ -281,6 +285,14 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
     // Returns: 1 = MicroUNet v2 succeeded, 2 = classic CV fallback succeeded, 0 = rejected/cancelled/failed.
     if (!env || !roiBitmap256 || !outMask256 || !outBounds6) return 0;
     if (env->GetArrayLength(outMask256) < kMaskPixels256 || env->GetArrayLength(outBounds6) < 6) {
+        return 0;
+    }
+
+    const int32_t vx0 = (validX0 < 0) ? 0 : (validX0 > 256 ? 256 : static_cast<int32_t>(validX0));
+    const int32_t vy0 = (validY0 < 0) ? 0 : (validY0 > 256 ? 256 : static_cast<int32_t>(validY0));
+    const int32_t vx1 = (validX1 < vx0) ? vx0 : (validX1 > 256 ? 256 : static_cast<int32_t>(validX1));
+    const int32_t vy1 = (validY1 < vy0) ? vy0 : (validY1 > 256 ? 256 : static_cast<int32_t>(validY1));
+    if (vx1 <= vx0 || vy1 <= vy0) {
         return 0;
     }
 
@@ -381,18 +393,35 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
         }
     }
 
+    if (modeUsed == 1 && (vx0 > 0 || vy0 > 0 || vx1 < 256 || vy1 < 256)) {
+        // Hard-zero U-Net probability outside physical page valid bounds BEFORE Stage-3.
+        for (int32_t y = 0; y < 256; ++y) {
+            float* row = probOut + static_cast<size_t>(y) * 256u;
+            if (y < vy0 || y >= vy1) {
+                for (int32_t x = 0; x < 256; ++x) row[x] = 0.0f;
+            } else {
+                for (int32_t x = 0; x < vx0; ++x) row[x] = 0.0f;
+                for (int32_t x = vx1; x < 256; ++x) row[x] = 0.0f;
+            }
+        }
+    }
+
     if (modeUsed == 0) {
         if (cancelToken.cancelled() || st == BUBBLE_STATUS_CANCELED) {
             free(guideRgba);
             free(probOut);
             return 0;
         }
-        st = predictClassicBubbleMask256(
+        st = predictClassicBubbleMask256Clipped(
             guideRgba,
             kPackedStride,
             tapX256,
             tapY256,
             inv,
+            vx0,
+            vy0,
+            vx1,
+            vy1,
             probOut,
             cancelFn,
             cancelToken.context());
@@ -408,7 +437,7 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
     }
 
     BubbleMaskBoundsC bounds{};
-    const BubbleStatusC boundsSt = extractTightBubbleBoundsWithBarrier256(
+    const BubbleStatusC boundsSt = extractTightBubbleBoundsWithBarrier256Clipped(
         probOut,
         guideRgba,
         kPackedStride,
@@ -419,6 +448,10 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
         0.45f,
         3,
         1u,
+        vx0,
+        vy0,
+        vx1,
+        vy1,
         &bounds);
     free(guideRgba);
     if (boundsSt != BUBBLE_STATUS_OK) {
@@ -466,6 +499,10 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_applyGuid
     jint einkBorderRadiusPx,
     jboolean einkMode,
     jboolean isDarkBubble,
+    jint validX0,
+    jint validY0,
+    jint validX1,
+    jint validY1,
     jobject epochDirectBuf,
     jint jobEpoch) {
     if (!env || !guideUncoloredBitmap || !foregroundBitmap || !mask256) {
@@ -506,7 +543,7 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_applyGuid
     const BubbleCancelFn cancelFn =
         cancelToken.enabled() ? &manga_jni::EpochCancelToken::isCancelled : nullptr;
 
-    const BubbleStatusC st = applyGuidedStickerCutoutRgba(
+    const BubbleStatusC st = applyGuidedStickerCutoutRgbaClipped(
         guideLocked.constPixels(),
         guideLocked.stride(),
         fgLocked.pixels(),
@@ -527,6 +564,10 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_applyGuid
         static_cast<int32_t>(einkBorderRadiusPx),
         (einkMode == JNI_TRUE) ? 1u : 0u,
         (isDarkBubble == JNI_TRUE) ? 1u : 0u,
+        static_cast<int32_t>(validX0),
+        static_cast<int32_t>(validY0),
+        static_cast<int32_t>(validX1),
+        static_cast<int32_t>(validY1),
         cancelFn,
         cancelToken.context());
 

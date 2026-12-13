@@ -1942,6 +1942,454 @@ static bool testStage1SingleSymbolLowRamExclamationAndGrayCollar() {
     return true;
 }
 
+// 29. (1A) Left-edge open bleed half-ellipse bubble + strict off-page mask zeroing (U-Net + Classic + Guided)
+static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
+    // Part A: Stage-1 full-page & local detection on left-bleed half-ellipse open at x=0.
+    TestImage page;
+    CHECK(page.init(600, 800, 248), "1A page init failed");
+    page.ellipse(0, 360, 140, 110, 10, 6);
+    page.drawText(62, 360, 3, 3, 10, 12, 14, 7, 8);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(page.rgba, page.width, page.height, page.stride,
+                            600.0f, 800.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1A detectBubblesRgba failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1A expected 1 left-bleed white bubble, got count=%d", count);
+    CHECK(out[0].x <= 2.0f && out[0].w >= 110.0f && out[0].w <= 155.0f,
+          "1A bleed bubble x/w unexpected: (%.1f, %.1f, %.1f, %.1f)",
+          out[0].x, out[0].y, out[0].w, out[0].h);
+
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC localCand{};
+    CHECK(detectLocalBubbleRgba(page.rgba, page.width, page.height, page.stride,
+                                600.0f, 800.0f, 62.0f, 360.0f, &localCfg, &localCand,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1A detectLocalBubbleRgba failed");
+    CHECK(localCand.x <= 2.0f && localCand.w >= 110.0f,
+          "1A local bleed bubble unexpected: (%.1f, %.1f, %.1f, %.1f)",
+          localCand.x, localCand.y, localCand.w, localCand.h);
+
+    // Part B & C: 256x256 ROI where x=[0..63] is off-page pure white padding and x=[64..255] is the page.
+    constexpr int32_t kValidX0 = 64;
+    TestImage roi;
+    CHECK(roi.init(256, 256, 255), "1A roi init failed");
+    // Draw a distinct gray background on the physical page outside the bleed bubble so the bubble is well-defined.
+    roi.fillRect(kValidX0, 0, 256 - kValidX0, 256, 175);
+    // Half-ellipse bleed bubble open along x = kValidX0 (left half x < 64 stays pure white 255 off-page padding!).
+    roi.ellipse(kValidX0, 128, 96, 84, 252, 0);
+    roi.ellipse(kValidX0, 128, 96, 84, 12, 4);
+    roi.fillRect(0, 0, kValidX0, 256, 255);  // Pure white off-page padding on x < 64
+    roi.drawText(106, 128, 3, 3, 12, 8, 10, 5, 5);
+
+    // Part B: U-Net forward path + Stage-3 clipped extraction + Stage-4 clipped Guided Filter cutout.
+    static const char* kMabmPaths[] = {
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v2.mabm",
+    };
+    size_t mabmSize = 0u;
+    uint8_t* mabmBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
+    CHECK(mabmBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "1A load .mabm failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
+    CHECK(model.crc32 == 0x950ad138u, "1A CRC32 must stay 0x950ad138");
+    free(mabmBytes);
+
+    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    float* unetProb = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(inp != nullptr && unetProb != nullptr, "1A alloc failed");
+    CHECK(bubbleBuildMicroUNetInputRgba256(roi.rgba, roi.stride, 106.0f, 128.0f, 0u, inp) == BUBBLE_STATUS_OK,
+          "1A build input failed");
+    CHECK(bubbleMicroUNetForward(&model, nullptr, inp, unetProb, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "1A U-Net forward failed");
+    free(inp);
+    bubbleMicroUNetModelFree(&model);
+
+    // Explicitly inject synthetic off-page bleed in x < 64 to prove Stage-3 pre-clipping hard-zeroes it.
+    for (int32_t y = 52; y <= 204; ++y) {
+        for (int32_t x = 16; x < kValidX0; ++x) {
+            unetProb[y * 256 + x] = 0.94f;
+        }
+    }
+    BubbleMaskBoundsC unetBounds{};
+    const BubbleStatusC unetSt = extractTightBubbleBoundsWithBarrier256Clipped(
+        unetProb, roi.rgba, roi.stride, 0u, 2u,
+        106.0f, 128.0f, 0.45f, 3, 1u,
+        kValidX0, 0, 256, 256, &unetBounds);
+    CHECK(unetSt == BUBBLE_STATUS_OK, "1A U-Net Stage-3 clipped extraction failed: %d", unetSt);
+    CHECK(unetBounds.minX >= kValidX0 && unetBounds.maxX <= 172,
+          "1A U-Net bounds out of physical page: [%d..%d]", unetBounds.minX, unetBounds.maxX);
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < kValidX0; ++x) {
+            CHECK(unetProb[y * 256 + x] == 0.0f,
+                  "1A U-Net off-page mask leaked at (%d,%d): %.4f", x, y, unetProb[y * 256 + x]);
+        }
+    }
+
+    // Verify Stage-4 Guided Filter clipped cutout never bleeds off-page white padding into foreground alpha.
+    TestImage fgCutout;
+    TestImage shadowCutout;
+    CHECK(fgCutout.init(256, 256, 240) && shadowCutout.init(256, 256, 0), "1A cutout init failed");
+    memcpy(fgCutout.rgba, roi.rgba, static_cast<size_t>(roi.stride) * 256u);
+    CHECK(applyGuidedStickerCutoutRgbaClipped(
+              roi.rgba, roi.stride,
+              fgCutout.rgba, fgCutout.stride,
+              shadowCutout.rgba, shadowCutout.stride,
+              256, 256,
+              unetProb,
+              0.0f, 0.0f, 256.0f, 256.0f,
+              8, 5, 4, 4, 2,
+              0u, unetBounds.isDarkBubble,
+              kValidX0, 0, 256, 256,
+              nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1A applyGuidedStickerCutoutRgbaClipped failed");
+    for (int32_t y = 0; y < 256; ++y) {
+        const uint8_t* row = fgCutout.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgCutout.stride);
+        for (int32_t x = 0; x < kValidX0; ++x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+            CHECK(px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 0u,
+                  "1A Guided cutout bled into off-page white padding at (%d,%d): (%u,%u,%u,%u)",
+                  x, y, px[0], px[1], px[2], px[3]);
+        }
+    }
+    CHECK(fgCutout.rgba[128 * fgCutout.stride + 106 * 4 + 3] == 255u,
+          "1A bubble interior must stay opaque after clipped cutout");
+    free(unetProb);
+
+    // Part C: E-Ink classic flood kernel must NOT flood into x < 64 off-page white padding.
+    float classicProb[256 * 256];
+    CHECK(predictClassicBubbleMask256Clipped(
+              roi.rgba, roi.stride, 106.0f, 128.0f, 0u,
+              kValidX0, 0, 256, 256,
+              classicProb, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1A classic clipped mask failed");
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < kValidX0; ++x) {
+            CHECK(classicProb[y * 256 + x] == 0.0f,
+                  "1A classic flood leaked into off-page padding at (%d,%d): %.4f",
+                  x, y, classicProb[y * 256 + x]);
+        }
+    }
+    CHECK(classicProb[128 * 256 + 106] > 0.8f,
+          "1A classic bleed bubble interior must be foreground, got %.3f", classicProb[128 * 256 + 106]);
+
+    BubbleMaskBoundsC classicBounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256Clipped(
+              classicProb, roi.rgba, roi.stride, 0u, 2u,
+              106.0f, 128.0f, 0.45f, 3, 1u,
+              kValidX0, 0, 256, 256, &classicBounds) == BUBBLE_STATUS_OK,
+          "1A classic Stage-3 clipped extraction failed");
+    CHECK(classicBounds.minX >= kValidX0 && classicBounds.maxX <= 172,
+          "1A classic bounds out of physical page: [%d..%d]", classicBounds.minX, classicBounds.maxX);
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < kValidX0; ++x) {
+            CHECK(classicProb[y * 256 + x] == 0.0f,
+                  "1A classic post-Stage-3 off-page mask non-zero at (%d,%d): %.4f",
+                  x, y, classicProb[y * 256 + x]);
+        }
+    }
+
+    // Empty / inverted valid rect must safely return BUBBLE_STATUS_NOT_FOUND.
+    CHECK(predictClassicBubbleMask256Clipped(
+              roi.rgba, roi.stride, 106.0f, 128.0f, 0u,
+              128, 0, 128, 256, classicProb, nullptr, nullptr) == BUBBLE_STATUS_NOT_FOUND,
+          "1A empty valid rect in classic kernel must return NOT_FOUND");
+    CHECK(extractTightBubbleBoundsWithBarrier256Clipped(
+              classicProb, roi.rgba, roi.stride, 0u, 2u,
+              106.0f, 128.0f, 0.45f, 3, 1u,
+              200, 0, 100, 256, &classicBounds) == BUBBLE_STATUS_NOT_FOUND,
+          "1A inverted valid rect in Stage-3 must return NOT_FOUND");
+    return true;
+}
+
+// 30. (1B) 1px black-bordered bubble flush at x=0 survives closeMaskInPlace clamp-to-edge erode
+static bool test1BOnePxFlushBorderAtX0SurvivesClosing() {
+    TestImage img;
+    CHECK(img.init(400, 320, 248), "1B init failed");
+    // Rectangular bubble flush with x=0 where the left wall is strictly 1px thick at x=0.
+    // Under the old zero-out erode bug, wiping x=0 opened the interior directly into the white background!
+    img.fillRect(0, 80, 160, 5, 10);    // top wall
+    img.fillRect(0, 220, 160, 5, 10);   // bottom wall
+    img.fillRect(155, 80, 5, 145, 10);  // right wall
+    img.fillRect(0, 80, 1, 145, 10);    // 1px left wall right on x=0
+    img.drawText(82, 152, 4, 3, 10, 12, 14, 6, 7);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(img.rgba, img.width, img.height, img.stride,
+                            400.0f, 320.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1B detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1B 1px border at x=0 must yield 1 white bubble, got count=%d", count);
+    const float overlap = rectIou(out[0].x, out[0].y, out[0].w, out[0].h, 1.0f, 85.0f, 154.0f, 135.0f);
+    CHECK(overlap > 0.75f, "1B IoU too low: %.3f rect=(%.1f,%.1f,%.1f,%.1f)",
+          overlap, out[0].x, out[0].y, out[0].w, out[0].h);
+    return true;
+}
+
+// 31. (1C) Tall narrow bubble waist-cut by FastROI local window is cleanly detected
+static bool test1CFastRoiSlicedTallNarrowBubble() {
+    TestImage page;
+    CHECK(page.init(1200, 1800, 248), "1C init failed");
+    // Tall narrow manga bubble (184 x 1120 -> aspect ~0.23 inside 960x960 FastROI) with detached dialogue strokes.
+    page.outlineRect(400, 240, 184, 1120, 8, 10);
+    for (int32_t row = 0; row < 14; ++row) {
+        page.fillRect(444, 290 + row * 72, 24, 38, 10);
+        page.fillRect(508, 290 + row * 72, 24, 38, 10);
+    }
+
+    // Simulate FastROI window centered on tap (492, 500): slices the tall bubble cleanly at ROI bottom edge.
+    const BubbleRegionC roi = computeLocalBubbleBounds(492.0f, 500.0f, 1200, 1800, 240, 480, 0.50f);
+    CHECK(roi.sw == 960 && roi.sh == 960, "1C expected 960x960 FastROI, got %dx%d", roi.sw, roi.sh);
+    CHECK(roi.sy + roi.sh < 1360, "1C FastROI must waist-cut the tall bubble at bottom edge");
+
+    BubbleDetectConfigC fastRoiCfg = bubbleDetectConfigDefault();
+    fastRoiCfg.maxWorkingSide = 768;
+    fastRoiCfg.roiX = roi.sx;
+    fastRoiCfg.roiY = roi.sy;
+    fastRoiCfg.roiW = roi.sw;
+    fastRoiCfg.roiH = roi.sh;
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(page.rgba, page.width, page.height, page.stride,
+                            1200.0f, 1800.0f, &fastRoiCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1C FastROI detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1C expected 1 waist-cut tall bubble in FastROI, got count=%d", count);
+    CHECK(out[0].x <= 425.0f && (out[0].x + out[0].w) >= 560.0f &&
+              out[0].y <= 265.0f && (out[0].y + out[0].h) >= 940.0f,
+          "1C FastROI bubble bounds unexpected: (%.1f,%.1f,%.1f,%.1f)",
+          out[0].x, out[0].y, out[0].w, out[0].h);
+
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC localOut{};
+    CHECK(detectLocalBubbleRgba(page.rgba, page.width, page.height, page.stride,
+                                1200.0f, 1800.0f, 492.0f, 500.0f, &localCfg, &localOut,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1C detectLocalBubbleRgba failed");
+    CHECK(492.0f >= localOut.x && 492.0f <= localOut.x + localOut.w &&
+              500.0f >= localOut.y && 500.0f <= localOut.y + localOut.h,
+          "1C local bubble must cover tap (492,500), got (%.1f,%.1f,%.1f,%.1f)",
+          localOut.x, localOut.y, localOut.w, localOut.h);
+    return true;
+}
+
+// 32. (1D) Edge medium-large bubble (>22% local ROI, <12% full page) + 800x12000 long-strip small bubble
+static bool test1DEdgeMediumLargeBubbleAndLongStripSmallBubbleCap() {
+    // Part A: Edge-adjacent medium-large bubble occupying ~32% of 960x960 local ROI (>22%) but ~7.8% (<12%) of 1600x2400 page.
+    TestImage page;
+    CHECK(page.init(1600, 2400, 248), "1D page init failed");
+    page.outlineRect(24, 400, 424, 720, 10, 10);
+    page.drawText(236, 760, 5, 6, 10, 28, 34, 18, 22);
+
+    BubbleDetectConfigC roiCfg = bubbleDetectConfigDefault();
+    roiCfg.maxWorkingSide = 768;
+    roiCfg.roiX = 0;
+    roiCfg.roiY = 280;
+    roiCfg.roiW = 960;
+    roiCfg.roiH = 960;
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(page.rgba, page.width, page.height, page.stride,
+                            1600.0f, 2400.0f, &roiCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1D FastROI detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1D edge medium-large bubble (>22%% ROI, <12%% full page) must be detected, got count=%d", count);
+    const float overlap = rectIou(out[0].x, out[0].y, out[0].w, out[0].h, 34.0f, 410.0f, 404.0f, 700.0f);
+    CHECK(overlap > 0.75f, "1D FastROI IoU too low: %.3f rect=(%.1f,%.1f,%.1f,%.1f)",
+          overlap, out[0].x, out[0].y, out[0].w, out[0].h);
+
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC localCand{};
+    CHECK(detectLocalBubbleRgba(page.rgba, page.width, page.height, page.stride,
+                                1600.0f, 2400.0f, 236.0f, 760.0f, &localCfg, &localCand,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1D detectLocalBubbleRgba failed");
+    CHECK(rectIou(localCand.x, localCand.y, localCand.w, localCand.h, 34.0f, 410.0f, 404.0f, 700.0f) > 0.75f,
+          "1D local IoU too low: (%.1f,%.1f,%.1f,%.1f)",
+          localCand.x, localCand.y, localCand.w, localCand.h);
+
+    // Part B: 800x12000 ultra-tall webtoon strip with a small bubble (~1650 px interior area:
+    // < 0.0002 * 800 * 12000 = 1920 px so uncapped fullSrcW*fullSrcH WOULD kill it, while
+    // outer width 76px > maxStrokeWidth(61px) ensures barrier classification and strip-capped
+    // 800 * 1600 = 1,280,000 keeps areaFraction ~ 0.0013 >= 0.0002!).
+    TestImage strip;
+    CHECK(strip.init(800, 12000, 248), "1D 800x12000 strip init failed");
+    strip.ellipse(400, 6000, 38, 18, 10, 3);
+    strip.fillRect(380, 5994, 7, 12, 10);
+    strip.fillRect(396, 5994, 7, 12, 10);
+    strip.fillRect(412, 5994, 7, 12, 10);
+
+    BubbleLocalConfigC stripLocalCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC stripLocal{};
+    CHECK(detectLocalBubbleRgba(strip.rgba, strip.width, strip.height, strip.stride,
+                                800.0f, 12000.0f, 400.0f, 6000.0f, &stripLocalCfg, &stripLocal,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1D 800x12000 local small bubble must NOT be killed by uncapped reference area");
+    CHECK(rectIou(stripLocal.x, stripLocal.y, stripLocal.w, stripLocal.h, 362.0f, 5982.0f, 76.0f, 36.0f) > 0.55f,
+          "1D 800x12000 local small bubble rect mismatch: (%.1f,%.1f,%.1f,%.1f)",
+          stripLocal.x, stripLocal.y, stripLocal.w, stripLocal.h);
+
+    BubbleDetectConfigC stripRoiCfg = bubbleDetectConfigDefault();
+    stripRoiCfg.maxWorkingSide = 768;
+    stripRoiCfg.roiX = 0;
+    stripRoiCfg.roiY = 5600;
+    stripRoiCfg.roiW = 800;
+    stripRoiCfg.roiH = 800;
+    count = 0;
+    CHECK(detectBubblesRgba(strip.rgba, strip.width, strip.height, strip.stride,
+                            800.0f, 12000.0f, &stripRoiCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1D 800x12000 FastROI detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1D 800x12000 FastROI small bubble must survive strip-capped ref area, got count=%d", count);
+    return true;
+}
+
+// 33. (1E) 60px white page margins + L-shaped corner margin + bottom page number "41" yield strictly 0 false positives
+static bool test1EWhitePageMarginsAndBottomPageNumberZeroFalsePositives() {
+    auto drawPageNumber41 = [](TestImage& img, int32_t cx, int32_t cy) {
+        // Digit '4'
+        img.fillRect(cx - 16, cy - 10, 3, 12, 10);
+        img.fillRect(cx - 16, cy, 12, 3, 10);
+        img.fillRect(cx - 7, cy - 10, 3, 20, 10);
+        // Digit '1'
+        img.fillRect(cx + 6, cy - 10, 3, 20, 10);
+    };
+
+    // Case A: Full 60px pure white margin on all 4 sides around a panel + bottom page number "41".
+    TestImage fullMargin;
+    CHECK(fullMargin.init(800, 1200, 252), "1E fullMargin init failed");
+    fullMargin.fillRect(60, 60, 680, 1080, 155);
+    fullMargin.outlineRect(60, 60, 680, 1080, 6, 10);
+    drawPageNumber41(fullMargin, 400, 1170);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(fullMargin.rgba, fullMargin.width, fullMargin.height, fullMargin.stride,
+                            800.0f, 1200.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1E fullMargin detect failed");
+    CHECK(count == 0, "1E 4-side 60px white margin + page number '41' must yield 0 bubbles, got %d", count);
+
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC localOut{};
+    CHECK(detectLocalBubbleRgba(fullMargin.rgba, fullMargin.width, fullMargin.height, fullMargin.stride,
+                                800.0f, 1200.0f, 400.0f, 1170.0f, &localCfg, &localOut,
+                                nullptr, nullptr) == BUBBLE_STATUS_NOT_FOUND,
+          "1E local tap on bottom margin page number '41' must return NOT_FOUND");
+
+    // Case B: Isolated L-shaped 60px pure white corner margin (left + bottom only, bt = 1|8) + page number "41".
+    TestImage lMargin;
+    CHECK(lMargin.init(800, 1200, 252), "1E lMargin init failed");
+    lMargin.fillRect(60, 0, 740, 1140, 150);
+    lMargin.outlineRect(60, 0, 740, 1140, 6, 10);
+    lMargin.fillRect(0, 0, 60, 420, 15);        // Bleed block sealing top of left margin
+    lMargin.fillRect(540, 1140, 260, 60, 15);   // Bleed block sealing right of bottom margin
+    drawPageNumber41(lMargin, 300, 1170);
+
+    count = 0;
+    CHECK(detectBubblesRgba(lMargin.rgba, lMargin.width, lMargin.height, lMargin.stride,
+                            800.0f, 1200.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "1E lMargin detect failed");
+    CHECK(count == 0, "1E L-shaped 60px corner margin + page number '41' must yield 0 bubbles, got %d", count);
+    CHECK(detectLocalBubbleRgba(lMargin.rgba, lMargin.width, lMargin.height, lMargin.stride,
+                                800.0f, 1200.0f, 300.0f, 1170.0f, &localCfg, &localOut,
+                                nullptr, nullptr) == BUBBLE_STATUS_NOT_FOUND,
+          "1E local tap on L-shaped corner margin page number '41' must return NOT_FOUND");
+    return true;
+}
+
+// 34. Default allowSilent=0 rejects 0-stroke hollow circle while preserving centered single-symbol (?/!) bubbles
+static bool testDefaultAllowSilentZeroRejectsHollowCircleKeepsSingleSymbol() {
+    const BubbleDetectConfigC defDetect = bubbleDetectConfigDefault();
+    const BubbleLocalConfigC defLocal = bubbleLocalConfigDefault();
+    CHECK(defDetect.allowSilent == 0u, "bubbleDetectConfigDefault().allowSilent must default to 0");
+    CHECK(defLocal.allowSilent == 0u, "bubbleLocalConfigDefault().allowSilent must default to 0");
+    CHECK(defLocal.maxRadius == 480, "bubbleLocalConfigDefault().maxRadius must default to 480, got %d", defLocal.maxRadius);
+    CHECK(fabsf(defLocal.radiusRatio - 0.50f) < 1e-5f,
+          "bubbleLocalConfigDefault().radiusRatio must default to 0.50, got %.3f", defLocal.radiusRatio);
+
+    // 1) 0-stroke pure hollow geometric circle (thin pen outline, areaFraction ~ 0.055 inside [0.002, 0.08], stdDev < 14) ->
+    //    rejected under default allowSilent=0 (both full & local), accepted only if allowSilent=1.
+    TestImage hollow;
+    CHECK(hollow.init(600, 480, 248), "hollow init failed");
+    hollow.ellipse(300, 240, 74, 74, 10, 3);
+
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(hollow.rgba, hollow.width, hollow.height, hollow.stride,
+                            600.0f, 480.0f, &defDetect, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "hollow full detect failed");
+    CHECK(count == 0, "0-stroke hollow circle must be rejected under default allowSilent=0, got %d", count);
+
+    BubbleCandidateC localOut{};
+    CHECK(detectLocalBubbleRgba(hollow.rgba, hollow.width, hollow.height, hollow.stride,
+                                600.0f, 480.0f, 300.0f, 240.0f, &defLocal, &localOut,
+                                nullptr, nullptr) == BUBBLE_STATUS_NOT_FOUND,
+          "0-stroke hollow circle local detect must return NOT_FOUND under default allowSilent=0");
+
+    // Sanity check: explicit allowSilent=1 still allows opt-in silent bubbles.
+    BubbleDetectConfigC optInSilent = defDetect;
+    optInSilent.allowSilent = 1;
+    count = 0;
+    CHECK(detectBubblesRgba(hollow.rgba, hollow.width, hollow.height, hollow.stride,
+                            600.0f, 480.0f, &optInSilent, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "opt-in allowSilent=1 detect failed");
+    CHECK(count == 1, "explicit allowSilent=1 sanity check expected 1 bubble, got %d", count);
+
+    // 2) Single centered detached stroke bubble (e.g., single-glyph symbol) still detected under default allowSilent=0.
+    TestImage singleGlyph;
+    CHECK(singleGlyph.init(400, 320, 248), "singleGlyph init failed");
+    singleGlyph.ellipse(200, 160, 72, 60, 10, 5);
+    singleGlyph.fillRect(196, 151, 8, 18, 10);  // Strictly 1 centered detached stroke (<= maxStrokeHeight=22)
+    count = 0;
+    CHECK(detectBubblesRgba(singleGlyph.rgba, singleGlyph.width, singleGlyph.height, singleGlyph.stride,
+                            400.0f, 320.0f, &defDetect, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "singleGlyph detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "1 centered detached stroke bubble must be detected under default allowSilent=0, got %d", count);
+
+    // 3) Classic '?' and '!' bubbles detected cleanly under default allowSilent=0 (full & local).
+    TestImage qMark;
+    CHECK(qMark.init(600, 480, 248), "qMark init failed");
+    qMark.ellipse(300, 240, 88, 76, 10, 5);
+    // '?' top hook (1 connected stroke, h=24 <= maxStrokeHeight=34) + bottom dot
+    qMark.fillRect(290, 220, 20, 5, 10);
+    qMark.fillRect(305, 225, 5, 9, 10);
+    qMark.fillRect(297, 231, 13, 5, 10);
+    qMark.fillRect(297, 236, 5, 8, 10);
+    qMark.fillRect(297, 250, 6, 6, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(qMark.rgba, qMark.width, qMark.height, qMark.stride,
+                            600.0f, 480.0f, &defDetect, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "qMark detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "'?' bubble must be detected under default allowSilent=0, got %d", count);
+    CHECK(detectLocalBubbleRgba(qMark.rgba, qMark.width, qMark.height, qMark.stride,
+                                600.0f, 480.0f, 300.0f, 240.0f, &defLocal, &localOut,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "'?' bubble local detect must succeed under default allowSilent=0");
+
+    TestImage exclMark;
+    CHECK(exclMark.init(600, 480, 248), "exclMark init failed");
+    exclMark.ellipse(300, 240, 88, 76, 10, 5);
+    exclMark.fillRect(297, 220, 6, 24, 10);
+    exclMark.fillRect(297, 250, 6, 6, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(exclMark.rgba, exclMark.width, exclMark.height, exclMark.stride,
+                            600.0f, 480.0f, &defDetect, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "exclMark detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "'!' bubble must be detected under default allowSilent=0, got %d", count);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -1983,6 +2431,12 @@ int main() {
     runTest("stage4_dark_bubble_bold_white_text_preserves_outer_rim", testStage4DarkBubbleBoldWhiteTextPreservesOuterRim);
     runTest("stage3_gray_halftone_thought_bubble_tolerance", testStage3GrayHalftoneThoughtBubbleTolerance);
     runTest("stage1_single_symbol_low_ram_exclamation_and_gray_collar", testStage1SingleSymbolLowRamExclamationAndGrayCollar);
+    runTest("1a_left_bleed_bubble_and_off_page_mask_zeroing", test1ALeftBleedBubbleAndOffPageMaskZeroing);
+    runTest("1b_one_px_flush_border_at_x0_survives_closing", test1BOnePxFlushBorderAtX0SurvivesClosing);
+    runTest("1c_fast_roi_sliced_tall_narrow_bubble", test1CFastRoiSlicedTallNarrowBubble);
+    runTest("1d_edge_medium_large_bubble_and_long_strip_small_bubble_cap", test1DEdgeMediumLargeBubbleAndLongStripSmallBubbleCap);
+    runTest("1e_white_page_margins_and_bottom_page_number_zero_fp", test1EWhitePageMarginsAndBottomPageNumberZeroFalsePositives);
+    runTest("default_allow_silent_zero_rejects_hollow_keeps_single_symbol", testDefaultAllowSilentZeroRejectsHollowCircleKeepsSingleSymbol);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

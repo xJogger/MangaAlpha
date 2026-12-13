@@ -60,6 +60,8 @@ export interface BubbleDetectorOptions {
     readingDirection?: BubbleReadingDirection;
     maxCandidates?: number;
     minDim?: number;
+    referencePageArea?: number;
+    physicalEdgeMask?: number;
 }
 
 export interface BubbleDetectorResult {

@@ -1020,6 +1020,13 @@ export function buildRoundedCapsuleMask(
  * Used for 0ms instant fallback when `.mabm` weights have not finished loading,
  * failed integrity checks, or when tapping non-standard frameless regions.
  */
+export interface ClassicFallbackValidBounds {
+    validX0: number;
+    validY0: number;
+    validX1: number;
+    validY1: number;
+}
+
 export function computeClassicBubbleFallbackMask(
     rgba: Uint8ClampedArray | Uint8Array,
     width: number,
@@ -1027,10 +1034,28 @@ export function computeClassicBubbleFallbackMask(
     tapX: number,
     tapY: number,
     hintKind?: 'white' | 'dark' | 'local',
+    validBounds?: ClassicFallbackValidBounds,
 ): Float32Array {
     const n = width * height;
-    if (width < 4 || height < 4 || rgba.length < n * 4) {
-        return buildRoundedCapsuleMask(Math.max(1, width), Math.max(1, height));
+    const vx0 = validBounds ? Math.max(0, Math.min(width, Math.floor(validBounds.validX0))) : 0;
+    const vy0 = validBounds ? Math.max(0, Math.min(height, Math.floor(validBounds.validY0))) : 0;
+    const vx1 = validBounds ? Math.max(vx0, Math.min(width, Math.floor(validBounds.validX1))) : width;
+    const vy1 = validBounds ? Math.max(vy0, Math.min(height, Math.floor(validBounds.validY1))) : height;
+    const maskOutOfPage = (buf: Float32Array): Float32Array => {
+        if (vx0 <= 0 && vy0 <= 0 && vx1 >= width && vy1 >= height) return buf;
+        for (let y = 0; y < height; y += 1) {
+            const row = y * width;
+            if (y < vy0 || y >= vy1) {
+                buf.fill(0, row, row + width);
+                continue;
+            }
+            if (vx0 > 0) buf.fill(0, row, row + vx0);
+            if (vx1 < width) buf.fill(0, row + vx1, row + width);
+        }
+        return buf;
+    };
+    if (width < 4 || height < 4 || rgba.length < n * 4 || vx1 <= vx0 || vy1 <= vy0) {
+        return maskOutOfPage(buildRoundedCapsuleMask(Math.max(1, width), Math.max(1, height)));
     }
 
     const gray = new Uint8Array(n);
@@ -1048,18 +1073,19 @@ export function computeClassicBubbleFallbackMask(
         gray[i] = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
     }
 
-    const sxInit = Math.max(0, Math.min(width - 1, Math.round(tapX)));
-    const syInit = Math.max(0, Math.min(height - 1, Math.round(tapY)));
+    const sxInit = Math.max(vx0, Math.min(vx1 - 1, Math.round(tapX)));
+    const syInit = Math.max(vy0, Math.min(vy1 - 1, Math.round(tapY)));
 
     // Infer dark vs light bubble if hint is absent/local by sampling a 15x15 neighborhood
+    // restricted strictly inside physical page bounds.
     let darkBubble = hintKind === 'dark';
     if (hintKind !== 'white' && hintKind !== 'dark') {
         let darkCount = 0;
         let brightCount = 0;
         const rad = 7;
-        for (let y = Math.max(0, syInit - rad); y <= Math.min(height - 1, syInit + rad); y += 1) {
+        for (let y = Math.max(vy0, syInit - rad); y <= Math.min(vy1 - 1, syInit + rad); y += 1) {
             const row = y * width;
-            for (let x = Math.max(0, sxInit - rad); x <= Math.min(width - 1, sxInit + rad); x += 1) {
+            for (let x = Math.max(vx0, sxInit - rad); x <= Math.min(vx1 - 1, sxInit + rad); x += 1) {
                 const g = gray[row + x];
                 if (g <= 68) darkCount += 1;
                 else if (g >= 180) brightCount += 1;
@@ -1068,14 +1094,22 @@ export function computeClassicBubbleFallbackMask(
         darkBubble = darkCount > brightCount * 1.4 && darkCount >= 40;
     }
 
+    // Hard-block out-of-page white padding BEFORE erosion and flood-fill so bleed bubbles
+    // opening onto a physical page edge can never leak into synthetic white padding.
     const interior = new Uint8Array(n);
     if (darkBubble) {
-        for (let i = 0; i < n; i += 1) {
-            interior[i] = gray[i] <= 76 ? 1 : 0;
+        for (let y = vy0; y < vy1; y += 1) {
+            const row = y * width;
+            for (let x = vx0; x < vx1; x += 1) {
+                interior[row + x] = gray[row + x] <= 76 ? 1 : 0;
+            }
         }
     } else {
-        for (let i = 0; i < n; i += 1) {
-            interior[i] = gray[i] >= 175 ? 1 : 0;
+        for (let y = vy0; y < vy1; y += 1) {
+            const row = y * width;
+            for (let x = vx0; x < vx1; x += 1) {
+                interior[row + x] = gray[row + x] >= 175 ? 1 : 0;
+            }
         }
     }
 
@@ -1124,7 +1158,7 @@ export function computeClassicBubbleFallbackMask(
         seedIdx = findSeed(interior);
     }
     if (seedIdx < 0) {
-        return buildRoundedCapsuleMask(width, height, tapX, tapY);
+        return maskOutOfPage(buildRoundedCapsuleMask(width, height, tapX, tapY));
     }
 
     // BFS connected component from seed
@@ -1238,14 +1272,15 @@ export function computeClassicBubbleFallbackMask(
     const fillRatio = area / n;
     // Leakage or tiny-fragment guard -> fall back cleanly to rounded capsule.
     if (edgeCount >= 3 || fillRatio < 0.03 || fillRatio > 0.9) {
-        return buildRoundedCapsuleMask(width, height, tapX, tapY);
+        return maskOutOfPage(buildRoundedCapsuleMask(width, height, tapX, tapY));
     }
 
-    // Absorb 2px dark outline around white bubbles (or 2px bright rim around dark bubbles).
+    // Absorb 2px dark outline around white bubbles (or 2px bright rim around dark bubbles),
+    // strictly bounded within the physical page window.
     const out = new Float32Array(n);
-    for (let y = 0; y < height; y += 1) {
+    for (let y = vy0; y < vy1; y += 1) {
         const row = y * width;
-        for (let x = 0; x < width; x += 1) {
+        for (let x = vx0; x < vx1; x += 1) {
             const idx = row + x;
             if (filled[idx]) {
                 out[idx] = 1;
@@ -1256,11 +1291,11 @@ export function computeClassicBubbleFallbackMask(
             let near = false;
             for (let dy = -2; dy <= 2 && !near; dy += 1) {
                 const yy = y + dy;
-                if (yy < 0 || yy >= height) continue;
+                if (yy < vy0 || yy >= vy1) continue;
                 const rOff = yy * width;
                 for (let dx = -2; dx <= 2; dx += 1) {
                     const xx = x + dx;
-                    if (xx < 0 || xx >= width) continue;
+                    if (xx < vx0 || xx >= vx1) continue;
                     if (dx * dx + dy * dy <= 5 && filled[rOff + xx]) {
                         near = true;
                         break;
@@ -1276,5 +1311,5 @@ export function computeClassicBubbleFallbackMask(
     out[width - 1] = 0;
     out[(height - 1) * width] = 0;
     out[n - 1] = 0;
-    return out;
+    return maskOutOfPage(out);
 }

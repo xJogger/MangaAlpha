@@ -280,7 +280,9 @@ internal class BubbleDetectionCoordinator(
         !einkMode && !budget.localOnly && budget.tier == BubbleBudgetTier.STANDARD
 
     internal fun canUseNativeStickerPipeline(): Boolean =
-        BubbleDetectorNative.isNativeAvailable || BubbleDetectorNative.predictMaskOverrideForTest != null
+        BubbleDetectorNative.isNativeAvailable ||
+            BubbleDetectorNative.predictMaskOverrideForTest != null ||
+            BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest != null
 
     /**
      * Lazily loads `bubble_micro_unet_v2.mabm` on `standard` non-low-RAM builds once.
@@ -919,6 +921,11 @@ internal class BubbleDetectionCoordinator(
                         .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
                     val tapY256 = ((seedY - roiRect.top) * BubbleDetectorNative.MASK_SIDE / roiRect.height())
                         .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
+                    val validBounds = BubbleGeometry.computeValidMaskBounds256(
+                        roiRect = roiRect,
+                        effectiveW = effW,
+                        effectiveH = effH,
+                    )
                     BubbleDetectorNative.predictBubbleMask256(
                         roiBitmap256 = roi256,
                         tapX256 = tapX256,
@@ -926,6 +933,10 @@ internal class BubbleDetectionCoordinator(
                         invertLuma = hit.invertLuma,
                         allowModel = shouldUseMicroUNet(),
                         jobEpoch = jobEpoch,
+                        validX0 = validBounds.left,
+                        validY0 = validBounds.top,
+                        validX1 = validBounds.right,
+                        validY1 = validBounds.bottom,
                     )
                 } finally {
                     if (!roi256.isRecycled) roi256.recycle()
@@ -1020,6 +1031,8 @@ internal class BubbleDetectionCoordinator(
                     guideUncolored = guideUncolored,
                     maskData = maskData,
                     expandedEffective = expandedEffective,
+                    effectiveW = hit.slotKey.effectiveW,
+                    effectiveH = hit.slotKey.effectiveH,
                     placement = placement,
                     jobEpoch = jobEpoch,
                 )
@@ -1057,6 +1070,8 @@ internal class BubbleDetectionCoordinator(
                     guideUncolored = guideUncolored,
                     maskData = maskData,
                     expandedEffective = expandedEffective,
+                    effectiveW = hit.slotKey.effectiveW,
+                    effectiveH = hit.slotKey.effectiveH,
                     placement = placement,
                     jobEpoch = jobEpoch,
                 )
@@ -1173,6 +1188,8 @@ internal class BubbleDetectionCoordinator(
         guideUncolored: Bitmap,
         maskData: NaturalStickerMaskData,
         expandedEffective: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
         placement: InPlaceStickerPlacement,
         jobEpoch: Int,
     ): NaturalStickerBitmaps? {
@@ -1209,6 +1226,14 @@ internal class BubbleDetectionCoordinator(
             val einkMoatRadiusPx = max(2, (3.5f * placement.density).roundToInt().coerceAtMost(max(2, padPx / 2)))
             val einkBorderRadiusPx = max(1, (2f * placement.density).roundToInt().coerceAtMost(max(1, padPx / 3)))
 
+            val validCanvasRect = BubbleGeometry.computeValidRectInCanvas(
+                canvasRectEffective = expandedEffective,
+                effectiveW = effectiveW,
+                effectiveH = effectiveH,
+                canvasW = foreground.width,
+                canvasH = foreground.height,
+            )
+
             // 3. Guided Filter alpha cutout SECOND using strictly UNCOLORED guideUncolored bitmap!
             val ok = BubbleDetectorNative.applyGuidedStickerCutout(
                 guideUncoloredBitmap = guideUncolored,
@@ -1227,6 +1252,10 @@ internal class BubbleDetectionCoordinator(
                 einkMode = einkMode,
                 isDarkBubble = maskData.isDarkBubble,
                 jobEpoch = jobEpoch,
+                validX0 = validCanvasRect.left,
+                validY0 = validCanvasRect.top,
+                validX1 = validCanvasRect.right,
+                validY1 = validCanvasRect.bottom,
             )
             if (!ok || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                 if (!foreground.isRecycled) foreground.recycle()

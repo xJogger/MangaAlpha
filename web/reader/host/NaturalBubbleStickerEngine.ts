@@ -1394,6 +1394,61 @@ function sampleProb256Bilinear(prob256: Float32Array, mx: number, my: number): n
     return top * (1 - wy) + bot * wy;
 }
 
+export interface ModelValidPageBounds {
+    validX0: number;
+    validY0: number;
+    validX1: number;
+    validY1: number;
+}
+
+/**
+ * Computes the valid in-page pixel rectangle `[validX0..validX1) x [validY0..validY1)`
+ * inside the `256x256` model canvas from the square ROI origin/span and the clipped
+ * physical HD page crop (`hdX, hdY, hdW, hdH`).
+ */
+export function computeModelValidPageBounds(
+    roi: NaturalStickerRoi,
+    size = MABM_INPUT_SIZE,
+): ModelValidPageBounds {
+    const safeSpan = Math.max(1e-6, roi.roiSpan);
+    let validX0 = clamp(Math.floor(((roi.hdX - roi.roiX) / safeSpan) * size + 0.5), 0, size);
+    let validY0 = clamp(Math.floor(((roi.hdY - roi.roiY) / safeSpan) * size + 0.5), 0, size);
+    let validX1 = clamp(Math.floor(((roi.hdX + roi.hdW - roi.roiX) / safeSpan) * size + 0.5), validX0, size);
+    let validY1 = clamp(Math.floor(((roi.hdY + roi.hdH - roi.roiY) / safeSpan) * size + 0.5), validY0, size);
+    if (roi.hdW > 0 && validX1 <= validX0) {
+        if (validX0 < size) validX1 = validX0 + 1;
+        else validX0 = Math.max(0, size - 1);
+    }
+    if (roi.hdH > 0 && validY1 <= validY0) {
+        if (validY0 < size) validY1 = validY0 + 1;
+        else validY0 = Math.max(0, size - 1);
+    }
+    return { validX0, validY0, validX1, validY1 };
+}
+
+/**
+ * Hard-zeros every pixel outside `[validX0..validX1) x [validY0..validY1)` in a
+ * `256x256` probability buffer so out-of-page white padding never leaks into Stage-3
+ * gating or final sticker alpha.
+ */
+export function zeroOutOfPageProb256(
+    prob256: Float32Array,
+    bounds: ModelValidPageBounds,
+    size = MABM_INPUT_SIZE,
+): void {
+    const { validX0, validY0, validX1, validY1 } = bounds;
+    if (validX0 <= 0 && validY0 <= 0 && validX1 >= size && validY1 >= size) return;
+    for (let y = 0; y < size; y += 1) {
+        const row = y * size;
+        if (y < validY0 || y >= validY1) {
+            prob256.fill(0, row, row + size);
+            continue;
+        }
+        if (validX0 > 0) prob256.fill(0, row, row + validX0);
+        if (validX1 < size) prob256.fill(0, row + validX1, row + size);
+    }
+}
+
 /**
  * Full worker-side natural bubble sticker synthesis pipeline (v2).
  *
@@ -1406,12 +1461,22 @@ export function renderNaturalBubbleSticker(
 ): NaturalStickerRenderOutput | null {
     const { roi, hdRgba, hdPixelWidth, hdPixelHeight, modelRgba } = input;
     const size = MABM_INPUT_SIZE;
+    if (!(roi.hdW > 0) || !(roi.hdH > 0) || hdPixelWidth <= 0 || hdPixelHeight <= 0) {
+        return null;
+    }
+
+    const validBounds = computeModelValidPageBounds(roi, size);
+    const hasOutOfPagePadding =
+        validBounds.validX0 > 0 ||
+        validBounds.validY0 > 0 ||
+        validBounds.validX1 < size ||
+        validBounds.validY1 < size;
 
     let prob256: Float32Array;
     let usedNeuralModel = false;
 
     if (input.cachedProb256 && input.cachedProb256.length === size * size && hasOnlyFiniteValues(input.cachedProb256)) {
-        prob256 = input.cachedProb256;
+        prob256 = hasOutOfPagePadding ? new Float32Array(input.cachedProb256) : input.cachedProb256;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else {
         let neuralProb: Float32Array | null = null;
@@ -1434,9 +1499,16 @@ export function renderNaturalBubbleSticker(
                 roi.tapModelX,
                 roi.tapModelY,
                 input.bubbleKind,
+                validBounds,
             );
             usedNeuralModel = false;
         }
+    }
+
+    // Hard-zero out-of-page white-padded pixels BEFORE Stage-3 so bleed bubbles opening
+    // onto a physical page border never spill into out-of-page padding or distort Stage-3 metrics.
+    if (hasOutOfPagePadding) {
+        zeroOutOfPageProb256(prob256, validBounds, size);
     }
 
     // Stage-3: Black-line barrier neck cut + neighbor hard zeroing (Rev44-P1-3) + 6-metric gate.
@@ -1498,6 +1570,18 @@ export function renderNaturalBubbleSticker(
     } else {
         // Strict Stage-3 rejection: silence fake popup completely!
         return null;
+    }
+
+    // Guarantee out-of-page region stays strictly 0 in active probability & bounds prior to HD alpha generation.
+    if (hasOutOfPagePadding) {
+        zeroOutOfPageProb256(activeProb256, validBounds, size);
+        if (validBounds.validX1 > validBounds.validX0 && validBounds.validY1 > validBounds.validY0) {
+            const clampedMinX = clamp(bounds256.minX, validBounds.validX0, validBounds.validX1 - 1);
+            const clampedMaxX = clamp(bounds256.maxX, clampedMinX, validBounds.validX1 - 1);
+            const clampedMinY = clamp(bounds256.minY, validBounds.validY0, validBounds.validY1 - 1);
+            const clampedMaxY = clamp(bounds256.maxY, clampedMinY, validBounds.validY1 - 1);
+            bounds256 = { minX: clampedMinX, minY: clampedMinY, maxX: clampedMaxX, maxY: clampedMaxY };
+        }
     }
 
     // 1. Tight valid bounding box `R_tight` in natural page and HD pixel coordinates.

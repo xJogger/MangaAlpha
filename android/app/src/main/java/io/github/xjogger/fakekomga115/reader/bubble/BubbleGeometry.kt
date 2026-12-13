@@ -681,6 +681,57 @@ internal object BubbleGeometry {
     }
 
     /**
+     * Computes the physical page's valid pixel bounds `[left, right) x [top, bottom)` inside a
+     * rendered canvas of size `canvasW x canvasH` covering [canvasRectEffective] in effective page
+     * coordinates `[0, effectiveW] x [0, effectiveH]`.
+     *
+     * When [canvasRectEffective] lies completely inside the physical page, returns
+     * `Rect(0, 0, canvasW, canvasH)`. Out-of-page padded margins are excluded so neither Stage-3
+     * U-Net/classic kernels nor Stage-4 Guided Filter bleed off-page white padding back in.
+     */
+    fun computeValidRectInCanvas(
+        canvasRectEffective: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+        canvasW: Int,
+        canvasH: Int,
+    ): Rect {
+        val rw = canvasRectEffective.width()
+        val rh = canvasRectEffective.height()
+        if (effectiveW <= 0 || effectiveH <= 0 || canvasW <= 0 || canvasH <= 0 ||
+            !rw.isFinite() || !rh.isFinite() || rw <= 0f || rh <= 0f
+        ) {
+            return Rect(0, 0, 0, 0)
+        }
+        val validX0 = floor(((0f - canvasRectEffective.left) / rw) * canvasW.toFloat()).toInt().coerceIn(0, canvasW)
+        val validY0 = floor(((0f - canvasRectEffective.top) / rh) * canvasH.toFloat()).toInt().coerceIn(0, canvasH)
+        val validX1 = ceil(((effectiveW.toFloat() - canvasRectEffective.left) / rw) * canvasW.toFloat())
+            .toInt()
+            .coerceIn(validX0, canvasW)
+        val validY1 = ceil(((effectiveH.toFloat() - canvasRectEffective.top) / rh) * canvasH.toFloat())
+            .toInt()
+            .coerceIn(validY0, canvasH)
+        return Rect(validX0, validY0, validX1, validY1)
+    }
+
+    /**
+     * Computes the physical page's valid pixel bounds `[left, right) x [top, bottom)` in the
+     * `256 x 256` adaptive ROI mask space (`[0, 0, 256, 256]` when [roiRect] does not exceed
+     * `[0, effectiveW] x [0, effectiveH]`).
+     */
+    fun computeValidMaskBounds256(
+        roiRect: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+    ): Rect = computeValidRectInCanvas(
+        canvasRectEffective = roiRect,
+        effectiveW = effectiveW,
+        effectiveH = effectiveH,
+        canvasW = BubbleDetectorNative.MASK_SIDE,
+        canvasH = BubbleDetectorNative.MASK_SIDE,
+    )
+
+    /**
      * Computes an edge-clamped local search ROI in bitmap pixel coordinates without truncating
      * the window width near page edges (mirrors `computeLocalBubbleBounds` in C++ / web).
      */
@@ -692,8 +743,8 @@ internal object BubbleGeometry {
         bitmapW: Int,
         bitmapH: Int,
         minRadius: Int = 240,
-        maxRadius: Int = 384,
-        ratio: Float = 0.45f,
+        maxRadius: Int = 480,
+        ratio: Float = 0.50f,
     ): Rect? {
         if (effectiveW <= 0 || effectiveH <= 0 || bitmapW <= 0 || bitmapH <= 0) return null
         val bx = (tapEffectiveX * bitmapW / effectiveW).coerceIn(0f, bitmapW.toFloat())

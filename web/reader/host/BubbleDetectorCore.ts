@@ -30,6 +30,8 @@ interface Component {
     w: number;
     h: number;
     borderTouch: boolean;
+    /** 4-bit edge touch mask: 1=left (x===0), 2=right (x===w-1), 4=top (y===0), 8=bottom (y===h-1). */
+    borderMask: number;
 }
 
 interface LabelResult {
@@ -243,7 +245,7 @@ function labelComponents(
         let minY = height;
         let maxX = 0;
         let maxY = 0;
-        let borderTouch = false;
+        let borderMask = 0;
         while (top > 0) {
             const index = stack[--top];
             const x = index % width;
@@ -253,7 +255,10 @@ function labelComponents(
             if (x > maxX) maxX = x;
             if (y < minY) minY = y;
             if (y > maxY) maxY = y;
-            if (x === 0 || y === 0 || x === width - 1 || y === height - 1) borderTouch = true;
+            if (x === 0) borderMask |= 1;
+            if (x === width - 1) borderMask |= 2;
+            if (y === 0) borderMask |= 4;
+            if (y === height - 1) borderMask |= 8;
             for (const [dx, dy] of neighbors) {
                 const nx = x + dx;
                 const ny = y + dy;
@@ -271,7 +276,8 @@ function labelComponents(
             y: minY,
             w: maxX - minX + 1,
             h: maxY - minY + 1,
-            borderTouch,
+            borderTouch: borderMask !== 0,
+            borderMask,
         });
     }
     return { labels, components };
@@ -298,26 +304,29 @@ function dilate(mask: Uint8Array, width: number, height: number): Uint8Array {
 }
 
 function erode(mask: Uint8Array, width: number, height: number): Uint8Array {
+    // Replicate-border clamped separable 3x3 erosion (1:1 with C++17 closeMaskInPlace):
+    // preserves 1px borders touching image edges instead of wiping them out with zero-padding.
+    const scratch = new Uint8Array(mask.length);
+    for (let y = 0; y < height; y += 1) {
+        const row = y * width;
+        if (width === 1) {
+            scratch[row] = mask[row];
+        } else {
+            scratch[row] = mask[row] & mask[row + 1];
+            for (let x = 1; x + 1 < width; x += 1) {
+                scratch[row + x] = mask[row + x - 1] & mask[row + x] & mask[row + x + 1];
+            }
+            scratch[row + width - 1] = mask[row + width - 2] & mask[row + width - 1];
+        }
+    }
     const target = new Uint8Array(mask.length);
     for (let y = 0; y < height; y += 1) {
+        const r0 = (y > 0 ? y - 1 : 0) * width;
+        const r1 = y * width;
+        const r2 = (y + 1 < height ? y + 1 : height - 1) * width;
+        const dRow = y * width;
         for (let x = 0; x < width; x += 1) {
-            const index = y * width + x;
-            let all = true;
-            for (let dy = -1; dy <= 1 && all; dy += 1) {
-                const ny = y + dy;
-                if (ny < 0 || ny >= height) {
-                    all = false;
-                    break;
-                }
-                for (let dx = -1; dx <= 1; dx += 1) {
-                    const nx = x + dx;
-                    if (nx < 0 || nx >= width || mask[ny * width + nx] === 0) {
-                        all = false;
-                        break;
-                    }
-                }
-            }
-            if (all) target[index] = 1;
+            target[dRow + x] = scratch[r0 + x] & scratch[r1 + x] & scratch[r2 + x];
         }
     }
     return target;
@@ -614,10 +623,10 @@ function collectTextEvidence(
     return { count: inside.length, rows, density, score, hasCenteredDetachedStroke };
 }
 
-function shapeScore(component: Component, width: number, height: number): number {
+function shapeScore(component: Component, pageArea: number): number {
     const aspect = component.w / Math.max(1, component.h);
     const aspectScore = clamp(1 - Math.abs(Math.log(Math.max(0.2, aspect))) / Math.log(5), 0, 1);
-    const areaFraction = component.area / (width * height);
+    const areaFraction = component.area / Math.max(1, pageArea);
     const areaScore =
         areaFraction >= 0.002 && areaFraction <= 0.18
             ? 1
@@ -656,28 +665,54 @@ function detectWhiteBubbles(
     const nonInk = new Uint8Array(gray.length);
     for (let i = 0; i < nonInk.length; i += 1) nonInk[i] = barrier[i] === 0 ? 1 : 0;
     const labeled = labelComponents(nonInk, width, height, false);
-    const pageArea = width * height;
+    const roiArea = width * height;
+    const pageArea = Math.max(
+        roiArea,
+        typeof options.referencePageArea === 'number' && Number.isFinite(options.referencePageArea)
+            ? options.referencePageArea
+            : roiArea,
+    );
+    const physEdgeMask =
+        typeof options.physicalEdgeMask === 'number' && Number.isFinite(options.physicalEdgeMask)
+            ? options.physicalEdgeMask
+            : 15;
     const scoreThreshold = options.scoreThreshold ?? 0.45;
-    const allowSilent = options.allowSilent !== false;
+    const allowSilent = options.allowSilent === true;
     const candidates: BubbleCandidate[] = [];
     const candidateByComponent = new Map<number, Component>();
 
     for (const component of labeled.components) {
-        if (component.borderTouch) continue;
+        const bt = component.borderMask;
         const areaFraction = component.area / pageArea;
+        if (bt !== 0) {
+            // 5-gate safe admission for border-touching bubbles (1:1 with C++17):
+            // 1. Reject full-width (L+R) or full-height (T+B) spanning strips/margins.
+            if ((bt & 3) === 3 || (bt & 12) === 12) continue;
+            // 2. Single-side span ceiling & area fraction cap.
+            if ((bt & 3) !== 0 && component.h > 0.62 * height) continue;
+            if ((bt & 12) !== 0 && component.w > 0.62 * width) continue;
+            if (areaFraction > 0.16) continue;
+            // 3. Solidity gate excluding L-shaped page-corner margins.
+            const solidity = component.area / Math.max(1, component.w * component.h);
+            const cornerTouch = (bt & 3) !== 0 && (bt & 12) !== 0;
+            if (solidity < (cornerTouch ? 0.52 : 0.42)) continue;
+        }
         if (areaFraction < 0.0002 || areaFraction > 0.35) continue;
         if (component.w < 12 || component.h < 12) continue;
         const aspect = component.w / component.h;
         if (aspect < 0.2 || aspect > 5) continue;
         const borderClosure = componentBoundaryClosure(labeled.labels, component, barrier, width, height);
-        if (borderClosure < 0.42) continue;
+        // 4. Higher interior ink-frame closure required for border-touching bubbles.
+        if (borderClosure < (bt !== 0 ? 0.72 : 0.42)) continue;
         const stats = interiorStats(labeled.labels, component, gray, rawGray, ink, width, height);
         // Stage-1 white-paper luminance gate (1:1 with C++17): reject gray faces/clothes/backgrounds.
         if (stats.mean < 196.0 || stats.rawMean < 170.0) continue;
         const text = collectTextEvidence(component, strokes, labeled.labels, barrier, gray, width, height);
-        const shape = shapeScore(component, width, height);
+        const shape = shapeScore(component, pageArea);
         const uniformity = clamp(1 - stats.std / 48, 0, 1);
+        // 5. Border-touching components must carry real detached text strokes (never silent).
         const silent =
+            bt === 0 &&
             allowSilent &&
             text.score < 0.25 &&
             areaFraction >= 0.002 &&
@@ -692,7 +727,7 @@ function detectWhiteBubbles(
             text.hasCenteredDetachedStroke &&
             stats.mean >= 210 &&
             stats.rawMean >= 195 &&
-            borderClosure >= 0.65;
+            borderClosure >= (bt !== 0 ? 0.72 : 0.65);
         if (!silent && !singleGlyphBrightBubble && (text.count < 2 || text.score < 0.12)) continue;
         if (stats.std > 34 && text.score < 0.5) continue;
         const score =
@@ -726,10 +761,10 @@ function detectWhiteBubbles(
         if (childCount >= 1 && areaFraction > 0.15) continue;
         if (areaFraction > 0.3) continue;
         const nearEdge =
-            component.x < width * 0.08 ||
-            component.y < height * 0.08 ||
-            component.x + component.w > width * 0.92 ||
-            component.y + component.h > height * 0.92;
+            ((physEdgeMask & 1) !== 0 && component.x < width * 0.08) ||
+            ((physEdgeMask & 4) !== 0 && component.y < height * 0.08) ||
+            ((physEdgeMask & 2) !== 0 && component.x + component.w > width * 0.92) ||
+            ((physEdgeMask & 8) !== 0 && component.y + component.h > height * 0.92);
         if (nearEdge && areaFraction > 0.18) continue;
         const index = candidates.findIndex(
             (candidate) =>
@@ -830,7 +865,7 @@ function detectDarkBubbles(
         if (surround < 0.4) continue;
         const score =
             0.45 * holeScore +
-            0.25 * shapeScore(component, width, height) +
+            0.25 * shapeScore(component, pageArea) +
             0.15 * surround +
             0.15 * clamp(holes.length / 4, 0, 1);
         if (score < scoreThreshold) continue;
@@ -991,7 +1026,7 @@ export function detectLocalSeed(
     const bubbles = detectBubbles(input, {
         ...options,
         scoreThreshold: Math.min(0.28, options.scoreThreshold ?? 0.28),
-        allowSilent: true,
+        allowSilent: options.allowSilent === true,
         maxCandidates: 64,
     });
     let best: BubbleCandidate | null = null;
