@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-MangaAlpha v4.4.1 — BubbleMicroUNet v2 (Full-Resolution Residual Skip) Trainer
-& Bit-Exact .mabm v2 / Golden Exporter for Natural In-Place Speech Bubble Sticker Zoom.
+MangaAlpha v4.4.2 — BubbleMicroUNet v2.2 (Hybrid Cavity-Aware Tap Prior + Dilated Bottleneck
+d=(2,4) + Dual-Tap Consistency + MS92 Open-Neck Merging) Trainer & Bit-Exact .mabm v2 Exporter.
 
-Upgrades over v1 (215,772 B -> 221,508 B exact):
-  1. Full-resolution 256x256 `enc0` skip branch (Conv3x3(4->16) + DSResBlock(16)),
-     dilated bottleneck `DSResBlock(128, d=2)`, and dual full-res `DSResBlock(24)` refine
-     (33 conv ops, 106,512 FP16 weights + 2,105 FP32 biases + 64 B header = 221,508 B).
-  2. Dual-scale isotropic tap heatmap: 0.60 * G(sigma=10) + 0.40 * G(sigma=30).
-  3. 18% hard-negative illustration clicks (GT = all zeros): dynamically resolves MS92
-     character categories (`face=3`, `body=4`) & background/SFX outside 15px dilated
-     `balloon|text` exclusion zones.
-  4. Thin-shell neighbor-excluding & external-black-mass-excluding GT + `inter_barrier`
-     (+6.0 BCE penalty), eroded-interior-only dark thought-bubble inversion, 30% right-angle
-     narration boxes / wedge corners / 25% pure-black backdrops, and wide scale/offset jitter.
-  5. Multi-task loss (0.45 BCE + 0.35 SoftDice + 0.10 aux 3x3 BoundaryBCE + 0.10 NegPeakPenalty)
-     with hard validation metrics (pos mIoU, 3x3 Boundary F1, neg mean max_prob) and expanded
-     24-row inspection gallery (`val_cutout_gallery.png`) including 4 character negative rows.
+Locked binary layout (zero size inflation: exact 221,508 B, v2/arch2):
+  1. Full-resolution 256x256 `enc0` skip branch, dilated bottleneck `DSResBlock(128, d=2)` +
+     `DSResBlock(128, d=4)` (expanded receptive field for multi-chamber conjoined bubbles),
+     and dual full-res `DSResBlock(24)` refine (33 conv ops, 106,512 FP16 W + 2,105 FP32 B).
+  2. Channel-4 Hybrid Cavity-Aware Tap Prior (`compute_hybrid_cavity_tap_map_256`):
+     `luma >= 192` + 1px 4-neighbor `whiteCore` pre-erosion (seals 45-deg antialiased black borders)
+     + 4-connected BFS with leak/dark-bubble guards + 5x5 dilation `cavHint` + centroid pull (0.45):
+     `0.28*G(tap, sigma=14) + 0.42*G(eff, sigma=56) + 0.30*cavHint`.
+  3. MS92 open white-neck sibling merging (up to 3 hops, contact>=12 & white>=0.68, black-wall-safe)
+     + 22% procedural `conjoined_chain` (2-4 chambers, 55% tight 1-2px black-line neighbor)
+     + 20% `short_round_exclamation` + 18% hard negatives (incl. 28% OOD geometric emblems).
+  4. 55% positive dual extreme-tap consistency loss:
+     `0.5*(L_a + L_b) + 0.25*SoftDice(P_a, P_b) + 0.10*L1(P_a, P_b)`.
+  5. Hard exit gates: pos_mIoU >= 0.942, tap_consistency_iou >= 0.90, neg_mean_max_prob < 0.065,
+     neg_ood_stage3_fp_rate <= 0.5% (with R5 spiky-burst shaved-core Stage-3 gate parity).
 
 Academic dataset attributions (zero dataset redistribution; only trained weights are distributed):
   - Manga109-s: Aizawa-Yamasaki-Matsui Lab, The University of Tokyo (commercial 87-book subset).
@@ -87,28 +88,146 @@ MABM_WEIGHT_COUNT = 106512
 MABM_BIAS_COUNT = 2105
 MABM_FILE_BYTES = 64 + MABM_WEIGHT_COUNT * 2 + MABM_BIAS_COUNT * 4  # 221,508 exact
 
-# Dual-scale isotropic tap heatmap constants
-TAP_SIGMA_NEAR = 10.0
-TAP_SIGMA_FAR = 30.0
-TAP_WEIGHT_NEAR = 0.60
-TAP_WEIGHT_FAR = 0.40
+# v2.2 Hybrid cavity-aware tap prior constants (bit-exact across Python / C++17 / TypeScript)
+TAP_SIGMA_NEAR = 14.0
+TAP_SIGMA_FAR = 56.0
+TAP_WEIGHT_NEAR = 0.28
+TAP_WEIGHT_FAR = 0.42
+TAP_WEIGHT_CAV = 0.30
+CAV_PULL_ALPHA = 0.45
+CAV_WHITE_LUMA_MIN = 192
+BOT_DILATION_1 = 2
+BOT_DILATION_2 = 4
 
 EPOCHS = int(os.environ.get("MA_EPOCHS", "32"))
 SAMPLES_PER_EPOCH = int(os.environ.get("MA_SAMPLES_PER_EPOCH", "26000"))
 NEG_SAMPLE_RATIO = float(os.environ.get("MA_NEG_SAMPLE_RATIO", "0.18"))
 OOD_EMBLEM_RATIO_OF_NEG = float(os.environ.get("MA_OOD_EMBLEM_RATIO_OF_NEG", "0.28"))
-PROCEDURAL_RATIO_OF_POS = 0.15
+PROCEDURAL_RATIO_OF_POS = 0.20
+DUAL_TAP_PAIR_RATIO = 0.55
 ZH_SCANLATION_RATIO = 0.42
 NEG_EXCLUSION_MARGIN_PX = 36
 LR = float(os.environ.get("MA_LR", "2.6e-3"))
 
+_GRID_Y_256, _GRID_X_256 = np.meshgrid(
+    np.arange(OUT_SIZE, dtype=np.float32),
+    np.arange(OUT_SIZE, dtype=np.float32),
+    indexing="ij",
+)
+_KERNEL_5X5_ONES = np.ones((5, 5), dtype=np.uint8)
 
-def compute_dual_scale_tap_map(grid_x: np.ndarray, grid_y: np.ndarray, tx: float, ty: float) -> np.ndarray:
-    """Dual-scale isotropic tap heatmap: 0.60*G(sigma=10) + 0.40*G(sigma=30)."""
-    d2 = (grid_x - np.float32(tx)) ** 2 + (grid_y - np.float32(ty)) ** 2
-    g_near = np.exp(-d2 / np.float32(2.0 * TAP_SIGMA_NEAR * TAP_SIGMA_NEAR))
-    g_far = np.exp(-d2 / np.float32(2.0 * TAP_SIGMA_FAR * TAP_SIGMA_FAR))
-    return (np.float32(TAP_WEIGHT_NEAR) * g_near + np.float32(TAP_WEIGHT_FAR) * g_far).astype(np.float32)
+
+def compute_hybrid_cavity_tap_map_256(
+    rgb_256: np.ndarray,
+    tx: float,
+    ty: float,
+    grid_x: Optional[np.ndarray] = None,
+    grid_y: Optional[np.ndarray] = None,
+    invert_luma: bool = False,
+    return_debug: bool = False,
+) -> Any:
+    """
+    Bit-exact v2.2 Channel-4 Hybrid Cavity-Aware Tap Prior (matches C++17 & TS 0 LSB):
+      1. Integer BT.709-like luma: (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
+      2. 1px 4-neighbor pre-erosion on interior [1..254] -> whiteCore (border ring preserves white[]).
+      3. Seed at floor(tap + 0.5) or strictly nearest whiteCore in [-12..+12] (row-major tie-break).
+      4. 4-connected BFS on whiteCore -> validCavity iff 48 <= area <= 44000 && !spansLR && !spansTB.
+      5. Valid cavity: mean=(sum/area in f64 -> f32), eff=0.55*tap + 0.45*mean, cavHint=5x5 dilate.
+      6. chT = 0.28*exp(-d2Tap/(2*196)) + 0.42*exp(-d2Eff/(2*3136)) + (cavHint ? 0.30 : 0.0).
+    """
+    gx = _GRID_X_256 if grid_x is None else grid_x
+    gy = _GRID_Y_256 if grid_y is None else grid_y
+
+    r = rgb_256[:, :, 0].astype(np.int32)
+    g = rgb_256[:, :, 1].astype(np.int32)
+    b = rgb_256[:, :, 2].astype(np.int32)
+    if invert_luma:
+        r = 255 - r
+        g = 255 - g
+        b = 255 - b
+    luma = (54 * r + 183 * g + 19 * b + 128) >> 8
+    white = (luma >= CAV_WHITE_LUMA_MIN).astype(np.uint8)
+
+    white_core = white.copy()
+    white_core[1:255, 1:255] = (
+        white[1:255, 1:255]
+        & white[1:255, 0:254]
+        & white[1:255, 2:256]
+        & white[0:254, 1:255]
+        & white[2:256, 1:255]
+    )
+
+    tx_f = np.float32(tx)
+    ty_f = np.float32(ty)
+    itx = max(0, min(255, int(math.floor(float(tx_f) + 0.5))))
+    ity = max(0, min(255, int(math.floor(float(ty_f) + 0.5))))
+
+    found = False
+    sx, sy = itx, ity
+    if white_core[ity, itx] == 1:
+        found = True
+    else:
+        y0s, y1s = max(0, ity - 12), min(255, ity + 12) + 1
+        x0s, x1s = max(0, itx - 12), min(255, itx + 12) + 1
+        sub = white_core[y0s:y1s, x0s:x1s]
+        pys, pxs = np.where(sub > 0)
+        if len(pxs) > 0:
+            dx_s = (pxs + x0s) - itx
+            dy_s = (pys + y0s) - ity
+            d2_s = dx_s * dx_s + dy_s * dy_s
+            best_i = int(np.argmin(d2_s))
+            sx = int(pxs[best_i] + x0s)
+            sy = int(pys[best_i] + y0s)
+            found = True
+
+    valid_cavity = False
+    cx_eff = tx_f
+    cy_eff = ty_f
+    cav_hint: Optional[np.ndarray] = None
+
+    if found:
+        _, labels = cv2.connectedComponents(white_core, connectivity=4)
+        lbl = int(labels[sy, sx])
+        if lbl > 0:
+            comp_core = (labels == lbl).astype(np.uint8)
+            ys, xs = np.where(comp_core > 0)
+            area_core = int(len(xs))
+            if 48 <= area_core <= 44000:
+                min_x, max_x = int(xs.min()), int(xs.max())
+                min_y, max_y = int(ys.min()), int(ys.max())
+                spans_lr = (min_x <= 1 and max_x >= 254)
+                spans_tb = (min_y <= 1 and max_y >= 254)
+                if not spans_lr and not spans_tb:
+                    valid_cavity = True
+                    sum_x = int(xs.sum())
+                    sum_y = int(ys.sum())
+                    mean_x = np.float32(float(sum_x) / float(area_core))
+                    mean_y = np.float32(float(sum_y) / float(area_core))
+                    cx_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * tx_f + np.float32(CAV_PULL_ALPHA) * mean_x)
+                    cy_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * ty_f + np.float32(CAV_PULL_ALPHA) * mean_y)
+                    cav_hint = cv2.dilate(
+                        comp_core,
+                        _KERNEL_5X5_ONES,
+                        borderType=cv2.BORDER_CONSTANT,
+                        borderValue=0,
+                    )
+
+    dx_t = gx - tx_f
+    dy_t = gy - ty_f
+    d2_tap = dx_t * dx_t + dy_t * dy_t
+    dx_e = gx - cx_eff
+    dy_e = gy - cy_eff
+    d2_eff = dx_e * dx_e + dy_e * dy_e
+
+    g_near = np.exp((-d2_tap) / np.float32(2.0 * 196.0)).astype(np.float32)
+    g_far = np.exp((-d2_eff) / np.float32(2.0 * 3136.0)).astype(np.float32)
+    out = (np.float32(TAP_WEIGHT_NEAR) * g_near + np.float32(TAP_WEIGHT_FAR) * g_far).astype(np.float32)
+    if cav_hint is not None:
+        out = (out + np.where(cav_hint > 0, np.float32(TAP_WEIGHT_CAV), np.float32(0.0))).astype(np.float32)
+
+    if return_debug:
+        return out, valid_cavity, (cav_hint if cav_hint is not None else np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)), float(cx_eff), float(cy_eff)
+    return out
 
 
 @functools.lru_cache(maxsize=256)
@@ -221,10 +340,10 @@ class BubbleMicroUNetV2(nn.Module):
         self.down3 = DSConvBlock(48, 96, stride=2)
         self.enc3_res = DSResBlock(96, dilation=1)
 
-        # 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=1) -> DSResBlock(128, d=2)
+        # 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=2) -> DSResBlock(128, d=4)
         self.down4 = DSConvBlock(96, 128, stride=2)
-        self.bot1_res = DSResBlock(128, dilation=1)
-        self.bot2_res = DSResBlock(128, dilation=2)
+        self.bot1_res = DSResBlock(128, dilation=BOT_DILATION_1)
+        self.bot2_res = DSResBlock(128, dilation=BOT_DILATION_2)
 
         # 6..8. Decoder stages
         self.dec3 = DSConvBlock(128 + 96, 96, stride=1)  # 224 -> 96 @ 32
@@ -982,6 +1101,9 @@ def prepare_manga109_and_ms92(
                     "balloon_seg": b["segmentation"],
                     "text_segs": rel_texts,
                     "other_balloon_segs": other_balloons,
+                    "balloon_idx": bi_idx,
+                    "page_balloons": b_list,
+                    "page_texts": t_list,
                 })
 
     stats["train_balloons"] = len(train_samples)
@@ -1065,10 +1187,155 @@ def prepare_manga109_and_ms92(
     return train_samples, val_samples, train_pages, val_pages, stats
 
 
+def merge_ms92_open_neck_siblings(
+    rgb: np.ndarray,
+    inst_mask: np.ndarray,
+    item: dict,
+    h_img: int,
+    w_img: int,
+    max_hops: int = 3,
+    min_contact_px: int = 12,
+    min_white_ratio: float = 0.68,
+    white_luma_min: int = CAV_WHITE_LUMA_MIN,
+) -> Tuple[np.ndarray, set[int], List[Any], List[Any]]:
+    """
+    Merge MS92 sister balloon chambers connected by an open white neck (up to 3 hops):
+      - Inspects both the strict 1..2px gap (`between = (dil5(cur) & dil5(cand)) & ~(cur | cand)`)
+        and direct boundary touch (`direct = (dil3(cur) & cand) | (dil3(cand) & cur)`).
+      - Requires total contact >= 12 px AND gray >= 192 ratio >= 0.68; if `between` has >= 4 px,
+        `between` itself must ALSO have gray >= 192 ratio >= 0.68 so a 1..2px black border line
+        between two independent bubbles is NEVER merged.
+      - Removes merged siblings from `other_balloon_segs` (eliminating false +6.0 barrier penalty)
+        and gathers all relevant texts and non-merged neighbor balloon segmentations.
+    """
+    page_balloons = item.get("page_balloons")
+    page_texts = item.get("page_texts")
+    bi_idx = item.get("balloon_idx")
+    if not page_balloons or bi_idx is None or len(page_balloons) <= 1:
+        return inst_mask, ({int(bi_idx)} if bi_idx is not None else set()), list(item.get("text_segs", [])), list(item.get("other_balloon_segs", []))
+
+    merged_indices: set[int] = {int(bi_idx)}
+    cur_mask = inst_mask.copy()
+    cur_bbox = list(page_balloons[bi_idx]["bbox"])  # [x, y, w, h]
+    cx0, cy0, cw, ch = cur_bbox
+    cx1, cy1 = cx0 + cw, cy0 + ch
+    max_span_lim = 0.85 * float(max(w_img, h_img))
+    max_area_lim = 0.35 * float(w_img * h_img)
+    cur_area = int(cur_mask.sum())
+
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    k5 = np.ones((5, 5), dtype=np.uint8)
+    decoded_cache: Dict[int, np.ndarray] = {}
+    frontier_bboxes: List[Tuple[float, float, float, float]] = [(cx0, cy0, cx1, cy1)]
+
+    for _hop in range(max_hops):
+        next_frontier: List[Tuple[float, float, float, float]] = []
+        for oj, ob in enumerate(page_balloons):
+            if oj in merged_indices:
+                continue
+            obx, oby, obw, obh = ob["bbox"]
+            obx1, oby1 = obx + obw, oby + obh
+            near = False
+            for fx0, fy0, fx1, fy1 in frontier_bboxes:
+                if obx <= fx1 + 10.0 and obx1 >= fx0 - 10.0 and oby <= fy1 + 10.0 and oby1 >= fy0 - 10.0:
+                    near = True
+                    break
+            if not near:
+                continue
+
+            nx0, ny0 = min(cx0, obx), min(cy0, oby)
+            nx1, ny1 = max(cx1, obx1), max(cy1, oby1)
+            if (nx1 - nx0) > max_span_lim or (ny1 - ny0) > max_span_lim:
+                continue
+
+            rx0 = max(0, int(math.floor(max(cx0, obx))) - 6)
+            ry0 = max(0, int(math.floor(max(cy0, oby))) - 6)
+            rx1 = min(w_img, int(math.ceil(min(cx1, obx1))) + 6)
+            ry1 = min(h_img, int(math.ceil(min(cy1, oby1))) + 6)
+            if rx1 <= rx0 or ry1 <= ry0:
+                continue
+
+            om = decoded_cache.get(oj)
+            if om is None:
+                om = decode_coco_rle(ob["segmentation"], h_img, w_img)
+                if om.shape != (h_img, w_img):
+                    om = cv2.resize(om, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+                decoded_cache[oj] = om
+
+            cur_sub = cur_mask[ry0:ry1, rx0:rx1]
+            om_sub = om[ry0:ry1, rx0:rx1]
+            if not cur_sub.any() or not om_sub.any():
+                continue
+
+            d_cur3 = cv2.dilate(cur_sub, k3)
+            d_om3 = cv2.dilate(om_sub, k3)
+            d_cur5 = cv2.dilate(cur_sub, k5)
+            d_om5 = cv2.dilate(om_sub, k5)
+            between = (d_cur5 & d_om5) & (1 - (cur_sub | om_sub))
+            direct_touch = (d_cur3 & om_sub) | (d_om3 & cur_sub)
+            contact = (between | direct_touch).astype(np.uint8)
+            contact_px = int(contact.sum())
+            if contact_px < min_contact_px:
+                continue
+
+            sub_rgb = rgb[ry0:ry1, rx0:rx1]
+            sub_gray = (
+                (54 * sub_rgb[:, :, 0].astype(np.int32)
+                 + 183 * sub_rgb[:, :, 1].astype(np.int32)
+                 + 19 * sub_rgb[:, :, 2].astype(np.int32) + 128) >> 8
+            )
+            white_contact_ratio = float((sub_gray[contact > 0] >= white_luma_min).mean())
+            if white_contact_ratio < min_white_ratio:
+                continue
+
+            between_px = int(between.sum())
+            if between_px >= 4:
+                between_white_ratio = float((sub_gray[between > 0] >= white_luma_min).mean())
+                if between_white_ratio < min_white_ratio:
+                    continue
+
+            om_area = int(om.sum())
+            if cur_area + om_area > max_area_lim:
+                continue
+
+            merged_indices.add(oj)
+            cur_mask |= om
+            if between_px > 0:
+                white_bridge = ((between > 0) & (sub_gray >= white_luma_min)).astype(np.uint8)
+                cur_mask[ry0:ry1, rx0:rx1] |= white_bridge
+            cur_area = int(cur_mask.sum())
+            cx0, cy0, cx1, cy1 = nx0, ny0, nx1, ny1
+            next_frontier.append((obx, oby, obx1, oby1))
+
+        if not next_frontier:
+            break
+        frontier_bboxes = next_frontier
+
+    if len(merged_indices) == 1:
+        return cur_mask, merged_indices, list(item.get("text_segs", [])), list(item.get("other_balloon_segs", []))
+
+    pad_nb = 18.0
+    nx0, ny0, nx1, ny1 = cx0 - pad_nb, cy0 - pad_nb, cx1 + pad_nb, cy1 + pad_nb
+    rel_texts = [
+        t["segmentation"]
+        for t in (page_texts or [])
+        if t["bbox"][0] < cx1 and (t["bbox"][0] + t["bbox"][2]) > cx0
+        and t["bbox"][1] < cy1 and (t["bbox"][1] + t["bbox"][3]) > cy0
+    ]
+    non_merged_others = [
+        ob["segmentation"]
+        for oj, ob in enumerate(page_balloons)
+        if oj not in merged_indices
+        and ob["bbox"][0] < nx1 and (ob["bbox"][0] + ob["bbox"][2]) > nx0
+        and ob["bbox"][1] < ny1 and (ob["bbox"][1] + ob["bbox"][3]) > ny0
+    ]
+    return cur_mask, merged_indices, rel_texts, non_merged_others
+
+
 # ------------------------------------------------------------------------------
 # 5. Procedural Extreme & Structured Bubble Synthesizer (20% of Positives)
-#    Includes 30% right-angle narration boxes, wedge corners, 25% pure-black bg,
-#    touching sibling pairs with explicit inter_barrier, spiky bursts & thin tails.
+#    Includes 22% conjoined_chain (2-4 chambers + 55% 1-2px black-line neighbor),
+#    20% short_round_exclamation, right-angle narration, wedge corners & spiky bursts.
 # ------------------------------------------------------------------------------
 
 def synthesize_procedural_extreme_sample(
@@ -1122,23 +1389,26 @@ def synthesize_procedural_extreme_sample(
             grad = np.clip(c1 * (1 - t) + c2 * t, 0, 255).astype(np.uint8)
             rgb = np.repeat(grad, out_size, axis=1).copy()
 
-    # 24% paired short_round_exclamation contrast positives (anti-suppression for 「！？」「……」「♡」 round bubbles),
-    # plus 76% proportionally scaled rect_narration / wedge_corner / touching_pair / spiky_burst / thin_tail / open_cloud.
+    # 22% conjoined_chain (2-4 open-neck chambers, 55% tight 1-2px black-line distractor neighbor),
+    # 20% paired short_round_exclamation contrast positives, plus rect_narration / wedge_corner /
+    # touching_pair / spiky_burst / thin_tail / open_cloud.
     if force_style is not None:
         style = force_style
     else:
         r_st = rng.random()
-        if r_st < 0.24:
+        if r_st < 0.22:
+            style = "conjoined_chain"
+        elif r_st < 0.42:
             style = "short_round_exclamation"
-        elif r_st < 0.468:
+        elif r_st < 0.58:
             style = "rect_narration"
-        elif r_st < 0.5896:
+        elif r_st < 0.68:
             style = "wedge_corner"
-        elif r_st < 0.7264:
+        elif r_st < 0.80:
             style = "touching_pair"
-        elif r_st < 0.8328:
+        elif r_st < 0.89:
             style = "spiky_burst"
-        elif r_st < 0.924:
+        elif r_st < 0.95:
             style = "thin_tail"
         else:
             style = "open_cloud"
@@ -1162,7 +1432,119 @@ def synthesize_procedural_extreme_sample(
     fill_col = (rng.randint(242, 255),) * 3
     thick = rng.randint(2, 4)
 
-    if style == "short_round_exclamation":
+    if style == "conjoined_chain":
+        # 2..4 open-white-neck conjoined chambers (L-shape, diagonal stair, horizontal/vertical chain)
+        # with 55% chance of an adjacent independent distractor bubble separated by a crisp 1-2px black wall!
+        n_chambers = rng.randint(2, 4)
+        layout = rng.choice(["l_shape", "stair_diag", "horiz", "vert"])
+        chambers: List[Tuple[int, int, int, int]] = []
+        cur_rx = rng.uniform(28.0, 46.0) if n_chambers >= 3 else rng.uniform(36.0, 56.0)
+        cur_ry = rng.uniform(32.0, 52.0) if n_chambers >= 3 else rng.uniform(40.0, 62.0)
+        pts_raw: List[Tuple[float, float, float, float]] = [(0.0, 0.0, cur_rx, cur_ry)]
+        px_c, py_c = 0.0, 0.0
+        dir_x = rng.choice([-1.0, 1.0])
+        dir_y = rng.choice([-1.0, 1.0])
+        for ci in range(1, n_chambers):
+            nrx = rng.uniform(24.0, 44.0) if n_chambers >= 3 else rng.uniform(32.0, 54.0)
+            nry = rng.uniform(28.0, 48.0) if n_chambers >= 3 else rng.uniform(36.0, 58.0)
+            if layout == "horiz":
+                step_x = dir_x * (cur_rx + nrx) * rng.uniform(0.58, 0.76)
+                step_y = rng.uniform(-16.0, 16.0)
+            elif layout == "vert":
+                step_x = rng.uniform(-16.0, 16.0)
+                step_y = dir_y * (cur_ry + nry) * rng.uniform(0.58, 0.76)
+            elif layout == "l_shape":
+                if ci == 1:
+                    step_x = dir_x * (cur_rx + nrx) * rng.uniform(0.56, 0.74)
+                    step_y = rng.uniform(-10.0, 10.0)
+                elif ci == 2:
+                    step_x = rng.uniform(-12.0, 12.0)
+                    step_y = dir_y * (cur_ry + nry) * rng.uniform(0.56, 0.74)
+                else:
+                    step_x = dir_x * (cur_rx + nrx) * rng.uniform(0.54, 0.72)
+                    step_y = rng.uniform(-12.0, 12.0)
+            else:  # stair_diag
+                step_x = dir_x * (cur_rx + nrx) * rng.uniform(0.46, 0.64)
+                step_y = dir_y * (cur_ry + nry) * rng.uniform(0.46, 0.64)
+            px_c += step_x
+            py_c += step_y
+            pts_raw.append((px_c, py_c, nrx, nry))
+            cur_rx, cur_ry = nrx, nry
+
+        min_x = min(p[0] - p[2] for p in pts_raw)
+        max_x = max(p[0] + p[2] for p in pts_raw)
+        min_y = min(p[1] - p[3] for p in pts_raw)
+        max_y = max(p[1] + p[3] for p in pts_raw)
+        span_x = max(1.0, max_x - min_x)
+        span_y = max(1.0, max_y - min_y)
+        max_allow = rng.uniform(168.0, 212.0)
+        sc = min(1.0, max_allow / max(span_x, span_y))
+        mid_x = 0.5 * (min_x + max_x)
+        mid_y = 0.5 * (min_y + max_y)
+        off_x = out_size * 0.5 + rng.uniform(-14.0, 14.0)
+        off_y = out_size * 0.5 + rng.uniform(-14.0, 14.0)
+        for p0x, p0y, prx, pry in pts_raw:
+            icx = int(round(np.clip((p0x - mid_x) * sc + off_x, 22.0, out_size - 23.0)))
+            icy = int(round(np.clip((p0y - mid_y) * sc + off_y, 22.0, out_size - 23.0)))
+            irx = max(16, int(round(prx * sc)))
+            iry = max(16, int(round(pry * sc)))
+            chambers.append((icx, icy, irx, iry))
+            cv2.ellipse(gt, (icx, icy), (irx, iry), 0, 0, 360, 1, -1)
+
+        for ci in range(len(chambers) - 1):
+            c1x, c1y, c1rx, c1ry = chambers[ci]
+            c2x, c2y, c2rx, c2ry = chambers[ci + 1]
+            neck_t = max(10, int(round(min(c1rx, c1ry, c2rx, c2ry) * rng.uniform(0.45, 0.72))))
+            cv2.line(gt, (c1x, c1y), (c2x, c2y), 1, neck_t)
+
+        if rng.random() < 0.45:
+            tcx, tcy, trx, try_ = rng.choice([chambers[0], chambers[-1]])
+            ang = rng.uniform(0, 2 * math.pi)
+            b1 = (int(tcx + math.cos(ang - 0.16) * trx * 0.80), int(tcy + math.sin(ang - 0.16) * try_ * 0.80))
+            b2 = (int(tcx + math.cos(ang + 0.16) * trx * 0.80), int(tcy + math.sin(ang + 0.16) * try_ * 0.80))
+            tip = (
+                int(np.clip(tcx + math.cos(ang) * (trx + rng.uniform(14.0, 28.0)), 4, out_size - 5)),
+                int(np.clip(tcy + math.sin(ang) * (try_ + rng.uniform(14.0, 28.0)), 4, out_size - 5)),
+            )
+            cv2.fillPoly(gt, [np.array([b1, b2, tip], dtype=np.int32)], 1)
+
+        neighbor_chamber: Optional[Tuple[int, int, int, int]] = None
+        if rng.random() < 0.55:
+            anchor = rng.choice(chambers)
+            acx, acy, arx, ary = anchor
+            nb_ang = rng.choice([math.pi * 0.25, math.pi * 0.75, -math.pi * 0.25, -math.pi * 0.75, 0.0, math.pi, math.pi * 0.5, -math.pi * 0.5]) + rng.uniform(-0.18, 0.18)
+            nb_rx = max(20, int(round(arx * rng.uniform(0.85, 1.15))))
+            nb_ry = max(22, int(round(ary * rng.uniform(0.85, 1.15))))
+            nb_cx = int(round(acx + math.cos(nb_ang) * (arx + nb_rx) * rng.uniform(0.82, 0.96)))
+            nb_cy = int(round(acy + math.sin(nb_ang) * (ary + nb_ry) * rng.uniform(0.82, 0.96)))
+            nb_mask_tmp = np.zeros((out_size, out_size), dtype=np.uint8)
+            cv2.ellipse(nb_mask_tmp, (nb_cx, nb_cy), (nb_rx, nb_ry), 0, 0, 360, 1, -1)
+            if int((nb_mask_tmp & (1 - gt)).sum()) >= 500:
+                nb_thick = rng.choice([1, 2])
+                rgb[nb_mask_tmp > 0] = fill_col
+                cv2.ellipse(rgb, (nb_cx, nb_cy), (nb_rx, nb_ry), 0, 0, 360, border_col, nb_thick, cv2.LINE_AA)
+                other_mask = (nb_mask_tmp & (1 - gt)).astype(np.uint8)
+                neighbor_chamber = (nb_cx, nb_cy, nb_rx, nb_ry)
+
+        chain_thick = rng.choice([2, 2, 3])
+        rgb[gt > 0] = fill_col
+        cnts, _ = cv2.findContours(gt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(rgb, cnts, -1, border_col, chain_thick, cv2.LINE_AA)
+        cv2.drawContours(gt, cnts, -1, 1, max(2, chain_thick))
+        other_mask &= (1 - gt)
+
+        if neighbor_chamber is not None and other_mask.sum() >= 500:
+            rgb, _ = render_chinese_scanlation_in_crop(rgb, other_mask, np.zeros_like(other_mask), sc_fonts, tc_fonts, rng)
+
+        text_mask = np.zeros((out_size, out_size), dtype=np.uint8)
+        for icx, icy, irx, iry in chambers:
+            lobe_mask = np.zeros((out_size, out_size), dtype=np.uint8)
+            cv2.ellipse(lobe_mask, (icx, icy), (max(10, irx - 2), max(10, iry - 2)), 0, 0, 360, 1, -1)
+            lobe_mask &= gt
+            if lobe_mask.sum() >= 300:
+                rgb, lobe_txt = render_chinese_scanlation_in_crop(rgb, lobe_mask, np.zeros_like(lobe_mask), sc_fonts, tc_fonts, rng)
+                text_mask |= lobe_txt
+    elif style == "short_round_exclamation":
         # Paired contrast positive: aspect 0.85..1.15 round/near-round white bubble (60% short sharp tail, 40% tailless)
         # with centered 1..3 char short exclamation/punctuation so OOD emblem training never suppresses round bubbles.
         base_r = rng.uniform(36.0, 78.0)
@@ -1268,7 +1650,9 @@ def synthesize_procedural_extreme_sample(
                 cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, seg_start, seg_start + 62, border_col, thick)
         cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, max(2, thick))
 
-    if style == "short_round_exclamation":
+    if style == "conjoined_chain":
+        pass  # Per-chamber dialogue text already rendered above
+    elif style == "short_round_exclamation":
         rgb, text_mask = render_short_exclamation_in_crop(rgb, gt, sc_fonts, tc_fonts, rng)
         if not text_mask.any():
             rgb, text_mask = render_chinese_scanlation_in_crop(rgb, gt, np.zeros_like(gt), sc_fonts, tc_fonts, rng)
@@ -1584,6 +1968,69 @@ def synthesize_ood_emblem_negative_256(
 # 6. Training & Validation Datasets (Positive + 18% Hard Negative Mix)
 # ------------------------------------------------------------------------------
 
+def sample_two_extreme_taps(
+    crop_gt: np.ndarray,
+    tap_text_mask: np.ndarray,
+    rng: random.Random,
+    out_size: int = OUT_SIZE,
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """
+    Sample two opposite extreme tap coordinates inside `crop_gt` via 2-pass farthest-point sampling:
+      - Ensures multi-chamber / elongated bubbles receive clicks in opposite chambers (e.g. Chamber 1 vs Chamber 3),
+        preferring text-stroke pixels near each extreme when available.
+    """
+    eroded_fg = cv2.erode(crop_gt, np.ones((5, 5), np.uint8))
+    fg_mask = eroded_fg if int(eroded_fg.sum()) >= 32 else crop_gt
+    ys, xs = np.where(fg_mask > 0)
+    if len(xs) < 2:
+        c = out_size * 0.5
+        return (c, c), (c, c)
+
+    # Subsample up to 256 foreground points for <0.05ms 2-pass farthest-point search
+    step = max(1, len(xs) // 256)
+    pts_x = xs[::step].astype(np.float32)
+    pts_y = ys[::step].astype(np.float32)
+    n_pts = len(pts_x)
+    if n_pts < 2:
+        return (float(xs[0]), float(ys[0])), (float(xs[-1]), float(ys[-1]))
+
+    # Pass 1: farthest from random anchor (or centroid) -> extreme A
+    anc = rng.randint(0, n_pts - 1)
+    d2_0 = (pts_x - pts_x[anc]) ** 2 + (pts_y - pts_y[anc]) ** 2
+    k_top = max(1, int(n_pts * 0.14))
+    top_a = np.argpartition(d2_0, -k_top)[-k_top:]
+    idx_a = int(top_a[rng.randint(0, len(top_a) - 1)])
+    ax, ay = float(pts_x[idx_a]), float(pts_y[idx_a])
+
+    # Pass 2: farthest from extreme A -> extreme B
+    d2_a = (pts_x - ax) ** 2 + (pts_y - ay) ** 2
+    top_b = np.argpartition(d2_a, -k_top)[-k_top:]
+    idx_b = int(top_b[rng.randint(0, len(top_b) - 1)])
+    bx, by = float(pts_x[idx_b]), float(pts_y[idx_b])
+
+    # Snap optionally toward nearby text strokes within 22px (60% chance) so taps mirror realistic reading clicks
+    if tap_text_mask.any() and rng.random() < 0.60:
+        tys, txs = np.where((tap_text_mask > 0) & (fg_mask > 0))
+        if len(txs) > 0:
+            t_step = max(1, len(txs) // 128)
+            txs_f = txs[::t_step].astype(np.float32)
+            tys_f = tys[::t_step].astype(np.float32)
+            da = (txs_f - ax) ** 2 + (tys_f - ay) ** 2
+            ia = int(np.argmin(da))
+            if float(da[ia]) <= 22.0 * 22.0:
+                ax, ay = float(txs_f[ia]), float(tys_f[ia])
+            db = (txs_f - bx) ** 2 + (tys_f - by) ** 2
+            ib = int(np.argmin(db))
+            if float(db[ib]) <= 22.0 * 22.0:
+                bx, by = float(txs_f[ib]), float(tys_f[ib])
+
+    ax = float(np.clip(ax, 4.0, out_size - 5.0))
+    ay = float(np.clip(ay, 4.0, out_size - 5.0))
+    bx = float(np.clip(bx, 4.0, out_size - 5.0))
+    by = float(np.clip(by, 4.0, out_size - 5.0))
+    return (ax, ay), (bx, by)
+
+
 class MangaBubbleV2Dataset(Dataset):
     def __init__(
         self,
@@ -1598,6 +2045,8 @@ class MangaBubbleV2Dataset(Dataset):
         neg_ratio: float = NEG_SAMPLE_RATIO,
         only_neg: bool = False,
         only_ood_neg: bool = False,
+        dual_tap_pair_ratio: float = 0.0,
+        return_tap_xy: bool = False,
         out_size: int = OUT_SIZE,
     ):
         self.samples = samples
@@ -1608,6 +2057,8 @@ class MangaBubbleV2Dataset(Dataset):
         self.only_neg = only_neg or only_ood_neg
         self.only_ood_neg = only_ood_neg
         self.neg_ratio = 1.0 if self.only_neg else (neg_ratio if is_train else 0.0)
+        self.dual_tap_pair_ratio = 0.0 if self.only_neg else float(dual_tap_pair_ratio)
+        self.return_tap_xy = bool(return_tap_xy)
         self.epoch_length = epoch_length if epoch_length is not None else (300 if only_ood_neg else (len(pages) if self.only_neg else len(samples)))
         self.force_zh_prob = force_zh_prob
         self.force_hard_prob = force_hard_prob
@@ -1733,22 +2184,34 @@ class MangaBubbleV2Dataset(Dataset):
         if inst_mask.shape != (h_img, w_img):
             inst_mask = cv2.resize(inst_mask, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
 
-        bx, by, bbw, bbh = item["bbox"]
-        sx_b0 = max(0, int(math.floor(bx)) - 4)
-        sy_b0 = max(0, int(math.floor(by)) - 4)
-        sx_b1 = min(w_img, int(math.ceil(bx + bbw)) + 4)
-        sy_b1 = min(h_img, int(math.ceil(by + bbh)) + 4)
-        sub_m = inst_mask[sy_b0:sy_b1, sx_b0:sx_b1]
-        ys, xs = np.where(sub_m > 0)
-        if len(xs) < 16:
+        # v2.2: Merge MS92 open white-neck sister chambers (up to 3 hops; black-wall-safe)
+        inst_mask, merged_indices, rel_text_segs, non_merged_other_segs = merge_ms92_open_neck_siblings(
+            rgb, inst_mask, item, h_img, w_img
+        )
+
+        if len(merged_indices) > 1:
             ys, xs = np.where(inst_mask > 0)
             if len(xs) < 16:
                 return synthesize_procedural_extreme_sample(self.sc_fonts, self.tc_fonts, rng, self.out_size)
             x0, x1 = int(xs.min()), int(xs.max()) + 1
             y0, y1 = int(ys.min()), int(ys.max()) + 1
         else:
-            x0, x1 = sx_b0 + int(xs.min()), sx_b0 + int(xs.max()) + 1
-            y0, y1 = sy_b0 + int(ys.min()), sy_b0 + int(ys.max()) + 1
+            bx, by, bbw, bbh = item["bbox"]
+            sx_b0 = max(0, int(math.floor(bx)) - 4)
+            sy_b0 = max(0, int(math.floor(by)) - 4)
+            sx_b1 = min(w_img, int(math.ceil(bx + bbw)) + 4)
+            sy_b1 = min(h_img, int(math.ceil(by + bbh)) + 4)
+            sub_m = inst_mask[sy_b0:sy_b1, sx_b0:sx_b1]
+            ys, xs = np.where(sub_m > 0)
+            if len(xs) < 16:
+                ys, xs = np.where(inst_mask > 0)
+                if len(xs) < 16:
+                    return synthesize_procedural_extreme_sample(self.sc_fonts, self.tc_fonts, rng, self.out_size)
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+            else:
+                x0, x1 = sx_b0 + int(xs.min()), sx_b0 + int(xs.max()) + 1
+                y0, y1 = sy_b0 + int(ys.min()), sy_b0 + int(ys.max()) + 1
         bw, bh = max(8, x1 - x0), max(8, y1 - y0)
 
         # 1. Adaptive framing jitter tuned to Stage-1/Stage-2 runtime crop distribution ([1.15, 2.35], +-0.25)
@@ -1767,7 +2230,7 @@ class MangaBubbleV2Dataset(Dataset):
         sub_inst = inst_mask[gy0:gy1, gx0:gx1]
 
         sub_other = np.zeros((gy1 - gy0, gx1 - gx0), dtype=np.uint8)
-        for oseg in item.get("other_balloon_segs", []):
+        for oseg in non_merged_other_segs:
             om = decode_coco_rle(oseg, h_img, w_img)
             if om.shape == (h_img, w_img):
                 sub_other |= om[gy0:gy1, gx0:gx1]
@@ -1791,7 +2254,7 @@ class MangaBubbleV2Dataset(Dataset):
         sub_barrier = (((dil_own & dil_other) | (dil_own & thick_dark_mass)) & (1 - sub_sticker_gt)).astype(np.uint8)
 
         sub_txt = np.zeros((gy1 - gy0, gx1 - gx0), dtype=np.uint8)
-        for tseg in item.get("text_segs", []):
+        for tseg in rel_text_segs:
             tm = decode_coco_rle(tseg, h_img, w_img)
             if tm.shape == (h_img, w_img):
                 sub_txt |= tm[gy0:gy1, gx0:gx1]
@@ -1885,11 +2348,18 @@ class MangaBubbleV2Dataset(Dataset):
 
     def get_sample_components(self, idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, bool]:
         """Returns (rgb, gt, inter_barrier, tx, ty, is_neg)."""
+        crop_rgb, crop_gt, crop_bar, tx, ty, _tx2, _ty2, _has_pair, is_neg = self._get_sample_with_optional_pair(idx, allow_pair=False)
+        return crop_rgb, crop_gt, crop_bar, tx, ty, is_neg
+
+    def _get_sample_with_optional_pair(
+        self, idx: int, allow_pair: bool
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, bool, bool]:
+        """Returns (rgb, gt, inter_barrier, tx, ty, tx2, ty2, has_pair, is_neg)."""
         rng = random if self.is_train else random.Random(SEED * 1009 + idx)
 
         if self.only_neg or (self.neg_ratio > 0.0 and (self.pages or self.only_ood_neg) and rng.random() < self.neg_ratio):
             rgb, zero_gt, zero_bar, tx, ty = self._build_hard_negative_crop(idx, rng)
-            return rgb, zero_gt, zero_bar, tx, ty, True
+            return rgb, zero_gt, zero_bar, tx, ty, tx, ty, False, True
 
         if self.is_train and rng.random() < PROCEDURAL_RATIO_OF_POS:
             crop_rgb, crop_gt, tap_text_mask, crop_bar = synthesize_procedural_extreme_sample(
@@ -1898,6 +2368,10 @@ class MangaBubbleV2Dataset(Dataset):
         else:
             item = self.samples[rng.randint(0, len(self.samples) - 1)] if self.is_train else self.samples[idx % len(self.samples)]
             crop_rgb, crop_gt, tap_text_mask, crop_bar = self._build_real_crop(item, rng)
+
+        if allow_pair and self.dual_tap_pair_ratio > 0.0 and rng.random() < self.dual_tap_pair_ratio:
+            (tx, ty), (tx2, ty2) = sample_two_extreme_taps(crop_gt, tap_text_mask, rng, self.out_size)
+            return crop_rgb, crop_gt, crop_bar, tx, ty, tx2, ty2, True, False
 
         eroded_fg = cv2.erode(crop_gt, np.ones((5, 5), np.uint8))
         fg_mask = eroded_fg if eroded_fg.any() else crop_gt
@@ -1918,17 +2392,48 @@ class MangaBubbleV2Dataset(Dataset):
             else:
                 tx, ty = self.out_size * 0.5, self.out_size * 0.5
 
-        return crop_rgb, crop_gt, crop_bar, tx, ty, False
+        return crop_rgb, crop_gt, crop_bar, tx, ty, tx, ty, False, False
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        crop_rgb, crop_gt, crop_bar, tx, ty, is_neg = self.get_sample_components(idx)
-        tap_map = compute_dual_scale_tap_map(self.grid_x, self.grid_y, tx, ty)
-        inp = np.zeros((4, self.out_size, self.out_size), dtype=np.float32)
-        inp[0:3] = crop_rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
+    def __getitem__(self, idx: int) -> Any:
+        want_pair = (self.dual_tap_pair_ratio > 0.0)
+        crop_rgb, crop_gt, crop_bar, tx, ty, tx2, ty2, has_pair, is_neg = self._get_sample_with_optional_pair(
+            idx, allow_pair=want_pair
+        )
+        rgb_chw = crop_rgb.transpose(2, 0, 1).astype(np.float32) * np.float32(1.0 / 255.0)
+        tap_map = compute_hybrid_cavity_tap_map_256(crop_rgb, tx, ty, self.grid_x, self.grid_y)
+        inp = np.empty((4, self.out_size, self.out_size), dtype=np.float32)
+        inp[0:3] = rgb_chw
         inp[3] = tap_map
         target = crop_gt[None, :, :].astype(np.float32)
         barrier = crop_bar[None, :, :].astype(np.float32)
         neg_flag = np.float32(1.0 if is_neg else 0.0)
+
+        if want_pair:
+            if has_pair:
+                tap_map_b = compute_hybrid_cavity_tap_map_256(crop_rgb, tx2, ty2, self.grid_x, self.grid_y)
+                inp_b = np.empty((4, self.out_size, self.out_size), dtype=np.float32)
+                inp_b[0:3] = rgb_chw
+                inp_b[3] = tap_map_b
+            else:
+                inp_b = inp
+            return (
+                torch.from_numpy(inp),
+                torch.from_numpy(inp_b),
+                torch.tensor(1.0 if has_pair else 0.0, dtype=torch.float32),
+                torch.from_numpy(target),
+                torch.from_numpy(barrier),
+                torch.tensor(neg_flag, dtype=torch.float32),
+            )
+
+        if self.return_tap_xy:
+            return (
+                torch.from_numpy(inp),
+                torch.from_numpy(target),
+                torch.from_numpy(barrier),
+                torch.tensor(neg_flag, dtype=torch.float32),
+                torch.tensor([tx, ty], dtype=torch.float32),
+            )
+
         return (
             torch.from_numpy(inp),
             torch.from_numpy(target),
@@ -1937,9 +2442,126 @@ class MangaBubbleV2Dataset(Dataset):
         )
 
 
+class TapConsistencyValDataset(Dataset):
+    """
+    200-sample deterministic validation benchmark for extreme opposite-end tap invariance:
+      - First 100 samples: real Manga109/MS92 val balloons prioritized by large span / multi-chamber merges.
+      - Next 100 samples: synthetic 2-4 chamber `conjoined_chain` bubbles (55% with 1-2px touching distractor).
+    """
+    def __init__(
+        self,
+        val_samples: List[dict],
+        sc_fonts: List[Path],
+        tc_fonts: List[Path],
+        n_real: int = 100,
+        n_synth: int = 100,
+        out_size: int = OUT_SIZE,
+    ):
+        self.sc_fonts = sc_fonts
+        self.tc_fonts = tc_fonts
+        self.out_size = out_size
+        # Prioritize larger / multi-chamber candidate balloons from val_samples
+        ranked = sorted(
+            val_samples,
+            key=lambda it: (max(float(it["bbox"][2]), float(it["bbox"][3])) * (1.3 if len(it.get("other_balloon_segs", [])) > 0 else 1.0)),
+            reverse=True,
+        )
+        # Stride across top 40% large/adjacent balloons for diverse book coverage
+        top_pool = ranked[: max(n_real, min(len(ranked), n_real * 4))]
+        stride = max(1, len(top_pool) // max(1, n_real))
+        self.real_items = top_pool[::stride][:n_real] if top_pool else []
+        self.n_real = len(self.real_items)
+        self.n_synth = n_synth
+        self.helper_ds = MangaBubbleV2Dataset(
+            self.real_items, [], sc_fonts, tc_fonts, is_train=False, force_zh_prob=0.35, force_hard_prob=0.20, neg_ratio=0.0, out_size=out_size
+        )
+
+    def __len__(self) -> int:
+        return self.n_real + self.n_synth
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rng = random.Random(SEED * 3001 + idx)
+        if idx < self.n_real:
+            crop_rgb, crop_gt, tap_text_mask, _crop_bar = self.helper_ds._build_real_crop(self.real_items[idx], rng)
+        else:
+            crop_rgb, crop_gt, tap_text_mask, _crop_bar = synthesize_procedural_extreme_sample(
+                self.sc_fonts, self.tc_fonts, rng, self.out_size, force_style="conjoined_chain"
+            )
+        (tx_a, ty_a), (tx_b, ty_b) = sample_two_extreme_taps(crop_gt, tap_text_mask, rng, self.out_size)
+        rgb_chw = crop_rgb.transpose(2, 0, 1).astype(np.float32) * np.float32(1.0 / 255.0)
+        tap_a = compute_hybrid_cavity_tap_map_256(crop_rgb, tx_a, ty_a, _GRID_X_256, _GRID_Y_256)
+        tap_b = compute_hybrid_cavity_tap_map_256(crop_rgb, tx_b, ty_b, _GRID_X_256, _GRID_Y_256)
+        inp_a = np.empty((4, self.out_size, self.out_size), dtype=np.float32)
+        inp_a[0:3] = rgb_chw
+        inp_a[3] = tap_a
+        inp_b = np.empty((4, self.out_size, self.out_size), dtype=np.float32)
+        inp_b[0:3] = rgb_chw
+        inp_b[3] = tap_b
+        return (
+            torch.from_numpy(inp_a),
+            torch.from_numpy(inp_b),
+            torch.from_numpy(crop_gt[None, :, :].astype(np.float32)),
+        )
+
+
 # ------------------------------------------------------------------------------
 # 7. Multi-Task v2 Loss + Classic Flood Baseline + Fast Guided Filter
 # ------------------------------------------------------------------------------
+
+def bubble_v2_multitask_loss_per_sample(
+    logits: torch.Tensor,
+    aux_boundary_logits: torch.Tensor,
+    targets: torch.Tensor,
+    inter_barrier: torch.Tensor,
+    is_neg: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Returns (per_sample_main_loss [B], per_sample_neg_peak [B], probs [B,1,H,W]):
+      - Main loss per sample: 0.35 * weighted_BCE + pos_mask * (0.35 * SoftDice + 0.16 * MainBoundaryDice + 0.04 * AuxDice) + 0.04 * AuxBCE
+      - Smooth negative peak error per sample: 0.6 * max^2 + 0.4 * top32_mean^2
+    """
+    with torch.no_grad():
+        dil = F.max_pool2d(targets, kernel_size=3, stride=1, padding=1)
+        ero = -F.max_pool2d(-targets, kernel_size=3, stride=1, padding=1)
+        boundary_3x3 = (dil - ero).clamp(0.0, 1.0)
+        neg_4d = is_neg.view(-1, 1, 1, 1)
+        weights = 1.0 + 3.0 * boundary_3x3 + 6.0 * inter_barrier + 0.8 * neg_4d
+
+    bce_map = F.binary_cross_entropy_with_logits(logits, targets, weight=weights, reduction="none")
+    bce_per = bce_map.mean(dim=(1, 2, 3))
+    probs = torch.sigmoid(logits)
+
+    pos_mask = 1.0 - is_neg
+    inter = (probs * targets).sum(dim=(1, 2, 3))
+    denom = probs.sum(dim=(1, 2, 3)) + targets.sum(dim=(1, 2, 3)) + 1.0
+    dice_per = 1.0 - (2.0 * inter + 1.0) / denom
+
+    pred_bd = (F.max_pool2d(probs, 3, 1, 1) - (-F.max_pool2d(-probs, 3, 1, 1))).clamp(0.0, 1.0)
+    mb_inter = (pred_bd * boundary_3x3).sum(dim=(1, 2, 3))
+    mb_denom = pred_bd.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
+    mb_dice_per = 1.0 - (2.0 * mb_inter + 1.0) / mb_denom
+
+    aux_w = 1.0 + 9.0 * boundary_3x3
+    aux_bce_per = F.binary_cross_entropy_with_logits(
+        aux_boundary_logits, boundary_3x3, weight=aux_w, reduction="none"
+    ).mean(dim=(1, 2, 3))
+    aux_probs = torch.sigmoid(aux_boundary_logits)
+    ab_inter = (aux_probs * boundary_3x3).sum(dim=(1, 2, 3))
+    ab_denom = aux_probs.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
+    aux_dice_per = 1.0 - (2.0 * ab_inter + 1.0) / ab_denom
+
+    main_per = (
+        0.35 * bce_per
+        + pos_mask * (0.35 * dice_per + 0.16 * mb_dice_per + 0.04 * aux_dice_per)
+        + 0.04 * aux_bce_per
+    )
+
+    flat_probs = probs.flatten(1)
+    peak_max = flat_probs.amax(dim=1)
+    top32_mean = flat_probs.topk(32, dim=1).values.mean(dim=1)
+    neg_err_per = 0.6 * (peak_max ** 2) + 0.4 * (top32_mean ** 2)
+    return main_per, neg_err_per, probs
+
 
 def bubble_v2_multitask_loss(
     logits: torch.Tensor,
@@ -1947,62 +2569,58 @@ def bubble_v2_multitask_loss(
     targets: torch.Tensor,
     inter_barrier: torch.Tensor,
     is_neg: torch.Tensor,
-    neg_peak_weight: float = 0.06,
+    neg_peak_weight: float = 0.085,
+) -> torch.Tensor:
+    main_per, neg_err_per, _ = bubble_v2_multitask_loss_per_sample(
+        logits, aux_boundary_logits, targets, inter_barrier, is_neg
+    )
+    neg_count = is_neg.sum()
+    neg_peak_penalty = (is_neg * neg_err_per).sum() / neg_count.clamp_min(1.0) if neg_count > 0 else neg_err_per.mean() * 0.0
+    return main_per.mean() + float(neg_peak_weight) * neg_peak_penalty
+
+
+def bubble_v2_dual_view_loss(
+    logits_a: torch.Tensor,
+    aux_a: torch.Tensor,
+    logits_b_pair: Optional[torch.Tensor],
+    aux_b_pair: Optional[torch.Tensor],
+    pair_idx: torch.Tensor,
+    targets: torch.Tensor,
+    inter_barrier: torch.Tensor,
+    is_neg: torch.Tensor,
+    neg_peak_weight: float = 0.085,
 ) -> torch.Tensor:
     """
-    0.35 * weighted_BCE + 0.35 * SoftDice + 0.16 * MainBoundaryDice + 0.08 * AuxBoundaryLoss + neg_peak_weight * SmoothNegPeakPenalty
-    Directly optimizes differentiable 3x3 morphological boundary F1 on main probs while enforcing barrier & negative rejection.
+    v2.2 Dual-View Extreme-Tap Consistency Loss:
+      - Unpaired samples: L_a
+      - Paired positive samples (55% of positives):
+        0.5 * (L_a + L_b) + 0.25 * SoftDice(P_a, P_b) + 0.10 * L1(P_a, P_b)
+      - Plus batch-wide smooth negative peak penalty on negative samples.
     """
-    with torch.no_grad():
-        dil = F.max_pool2d(targets, kernel_size=3, stride=1, padding=1)
-        ero = -F.max_pool2d(-targets, kernel_size=3, stride=1, padding=1)
-        boundary_3x3 = (dil - ero).clamp(0.0, 1.0)
-        neg_4d = is_neg.view(-1, 1, 1, 1)
-        weights = 1.0 + 3.0 * boundary_3x3 + 6.0 * inter_barrier + 0.6 * neg_4d
-
-    bce = F.binary_cross_entropy_with_logits(logits, targets, weight=weights)
-    probs = torch.sigmoid(logits)
-
-    # SoftDice computed over positive samples so all-zero negatives don't dilute Dice gradients
-    pos_mask = 1.0 - is_neg
-    inter = (probs * targets).sum(dim=(1, 2, 3))
-    denom = probs.sum(dim=(1, 2, 3)) + targets.sum(dim=(1, 2, 3)) + 1.0
-    dice_per = 1.0 - (2.0 * inter + 1.0) / denom
-    pos_count = pos_mask.sum()
-    soft_dice = (dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else dice_per.mean() * 0.0
-
-    # Differentiable 3x3 morphological boundary SoftDice directly on main probs (direct surrogate of val 3x3 bF1!)
-    pred_bd = (F.max_pool2d(probs, 3, 1, 1) - (-F.max_pool2d(-probs, 3, 1, 1))).clamp(0.0, 1.0)
-    mb_inter = (pred_bd * boundary_3x3).sum(dim=(1, 2, 3))
-    mb_denom = pred_bd.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
-    mb_dice_per = 1.0 - (2.0 * mb_inter + 1.0) / mb_denom
-    main_boundary_dice = (mb_dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else mb_dice_per.mean() * 0.0
-
-    # Auxiliary 3x3 boundary head (pos-weighted BCE + SoftDice so 2% positive contour ring carries strong gradient)
-    aux_w = 1.0 + 9.0 * boundary_3x3
-    aux_bce = F.binary_cross_entropy_with_logits(aux_boundary_logits, boundary_3x3, weight=aux_w)
-    aux_probs = torch.sigmoid(aux_boundary_logits)
-    ab_inter = (aux_probs * boundary_3x3).sum(dim=(1, 2, 3))
-    ab_denom = aux_probs.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
-    ab_dice_per = 1.0 - (2.0 * ab_inter + 1.0) / ab_denom
-    aux_dice = (ab_dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else ab_dice_per.mean() * 0.0
-    aux_boundary_loss = 0.5 * aux_bce + 0.5 * aux_dice
-
-    # Smooth negative peak probability penalty (60% hard max + 40% top-32 mean)
-    flat_probs = probs.flatten(1)
-    peak_max = flat_probs.amax(dim=1)
-    top32_mean = flat_probs.topk(32, dim=1).values.mean(dim=1)
-    neg_err = 0.6 * (peak_max ** 2) + 0.4 * (top32_mean ** 2)
-    neg_count = is_neg.sum()
-    neg_peak_penalty = (is_neg * neg_err).sum() / neg_count.clamp_min(1.0) if neg_count > 0 else neg_err.mean() * 0.0
-
-    return (
-        0.35 * bce
-        + 0.35 * soft_dice
-        + 0.16 * main_boundary_dice
-        + 0.08 * aux_boundary_loss
-        + float(neg_peak_weight) * neg_peak_penalty
+    main_a, neg_err_a, probs_a = bubble_v2_multitask_loss_per_sample(
+        logits_a, aux_a, targets, inter_barrier, is_neg
     )
+    combined = main_a.float().clone()
+    if logits_b_pair is not None and aux_b_pair is not None and pair_idx.numel() > 0:
+        main_b, _neg_b, probs_b = bubble_v2_multitask_loss_per_sample(
+            logits_b_pair,
+            aux_b_pair,
+            targets[pair_idx],
+            inter_barrier[pair_idx],
+            is_neg[pair_idx],
+        )
+        pa = probs_a[pair_idx].float()
+        pb = probs_b.float()
+        inter_ab = (pa * pb).sum(dim=(1, 2, 3))
+        denom_ab = pa.sum(dim=(1, 2, 3)) + pb.sum(dim=(1, 2, 3)) + 1.0
+        cons_dice = 1.0 - (2.0 * inter_ab + 1.0) / denom_ab
+        cons_l1 = (pa - pb).abs().mean(dim=(1, 2, 3))
+        pair_loss = 0.5 * (main_a[pair_idx].float() + main_b.float()) + 0.25 * cons_dice + 0.10 * cons_l1
+        combined[pair_idx] = pair_loss
+
+    neg_count = is_neg.sum().float()
+    neg_peak_penalty = (is_neg.float() * neg_err_a.float()).sum() / neg_count.clamp_min(1.0) if neg_count > 0 else neg_err_a.float().mean() * 0.0
+    return combined.mean() + float(neg_peak_weight) * neg_peak_penalty
 
 
 def classic_flood_baseline(rgb: np.ndarray, tx: float, ty: float) -> np.ndarray:
@@ -2188,8 +2806,8 @@ def run_mabm_v2_disk_reference_forward(mabm_path: Path, inp_4x256x256: np.ndarra
     s2 = ds_res(ds_conv(s1, 24, 48, stride=2), 48, dilation=1)
     # 4. enc3 (32)
     s3 = ds_res(ds_conv(s2, 48, 96, stride=2), 96, dilation=1)
-    # 5. bot (16)
-    b = ds_res(ds_res(ds_conv(s3, 96, 128, stride=2), 128, dilation=1), 128, dilation=2)
+    # 5. bot (16): dilation=(2, 4)
+    b = ds_res(ds_res(ds_conv(s3, 96, 128, stride=2), 128, dilation=BOT_DILATION_1), 128, dilation=BOT_DILATION_2)
     # 6..8. decoder
     u3 = ds_conv(np.concatenate([ref_bilinear_up2x(b), s3], axis=0), 224, 96, stride=1)
     u2 = ds_conv(np.concatenate([ref_bilinear_up2x(u3), s2], axis=0), 144, 48, stride=1)
@@ -2208,9 +2826,10 @@ def run_mabm_v2_disk_reference_forward(mabm_path: Path, inp_4x256x256: np.ndarra
 
 def build_analytic_golden_input_v2() -> np.ndarray:
     """
-    Pure analytic 256x256x4 v2 fixture (ZERO OpenCV antialiasing dependency!)
-    with dual-scale tap heatmap (0.60*G(sigma=10) + 0.40*G(sigma=30)) so Python / C++17 / TS
-    reconstruct the exact same input tensor bit-for-bit.
+    Pure analytic 256x256x4 v2.2 fixture (ZERO OpenCV antialiasing dependency!)
+    with hybrid cavity-aware tap prior (`compute_hybrid_cavity_tap_map_256`: luma>=192,
+    1px whiteCore pre-erosion, 4-conn BFS, 5x5 dilation cavHint, centroid pull 0.45)
+    so Python / C++17 / TS reconstruct the exact same input tensor bit-for-bit.
     """
     yy, xx = np.meshgrid(np.arange(256, dtype=np.float32), np.arange(256, dtype=np.float32), indexing="ij")
     canvas = np.full((256, 256, 3), 255, dtype=np.uint8)
@@ -2223,9 +2842,9 @@ def build_analytic_golden_input_v2() -> np.ndarray:
         & (((yy.astype(np.int32) - 74) % 14) < 10)
     )
     canvas[strokes] = (20, 20, 20)
-    tap = compute_dual_scale_tap_map(xx, yy, 128.0, 124.0)
+    tap = compute_hybrid_cavity_tap_map_256(canvas, 128.0, 124.0, xx, yy)
     inp = np.zeros((4, 256, 256), dtype=np.float32)
-    inp[0:3] = canvas.transpose(2, 0, 1).astype(np.float32) / 255.0
+    inp[0:3] = canvas.transpose(2, 0, 1).astype(np.float32) * np.float32(1.0 / 255.0)
     inp[3] = tap
     return inp
 
@@ -2329,10 +2948,11 @@ def export_mabm_v2_and_golden(model: BubbleMicroUNetV2, out_mabm: Path, out_gold
         "biasCount": MABM_BIAS_COUNT,
         "crc32Hex": f"{crc:08x}",
         "upsampleRule": "src = clamp((dst + 0.5) * 0.5 - 0.5, 0, H - 1)",
-        "tapRule": "0.60 * exp(-d^2/(2*10^2)) + 0.40 * exp(-d^2/(2*30^2))",
+        "botDilations": [BOT_DILATION_1, BOT_DILATION_2],
+        "tapRule": "0.28*exp(-d2Tap/(2*14^2)) + 0.42*exp(-d2Eff/(2*56^2)) + 0.30*cavHint(luma>=192,1pxErode,5x5Dilate,pull=0.45)",
         "fp16ReloadMaxAbsDriftVsFp32": round(max_fp16_drift, 6),
         "fixture": {
-            "kind": "analytic_oval_strokes_v2",
+            "kind": "analytic_oval_strokes_v2_2",
             "inputSize": 256,
             "ellipseCenter": [128, 124],
             "ellipseAxes": [72, 92],
@@ -2347,6 +2967,9 @@ def export_mabm_v2_and_golden(model: BubbleMicroUNetV2, out_mabm: Path, out_gold
             "sigmaFar": TAP_SIGMA_FAR,
             "weightNear": TAP_WEIGHT_NEAR,
             "weightFar": TAP_WEIGHT_FAR,
+            "weightCav": TAP_WEIGHT_CAV,
+            "cavPullAlpha": CAV_PULL_ALPHA,
+            "cavWhiteLumaMin": CAV_WHITE_LUMA_MIN,
             "expectedGrid16x16U8": grid16,
             "expectedForegroundArea": int((prob_disk_ref >= 0.5).sum()),
         },
@@ -2368,16 +2991,19 @@ def export_mabm_v2_and_golden(model: BubbleMicroUNetV2, out_mabm: Path, out_gold
 
 
 def run_preflight_architecture_selftest(device: torch.device) -> None:
-    """2-second preflight check before downloading 3.3 GB datasets: verifies exact 221,508 B export & reload parity."""
-    print("==> [PREFLIGHT] Verifying BubbleMicroUNetV2 33-op topology & 221,508 B export/reload...", flush=True)
+    """2-second preflight check before downloading 3.3 GB datasets: verifies v2.2 topology, 221,508 B export, anti-leakage ch4 & R5 Stage-3."""
+    print("==> [PREFLIGHT] Verifying BubbleMicroUNetV2.2 33-op (bot d=2,4) & 221,508 B export/reload...", flush=True)
     m = BubbleMicroUNetV2().to(device)
     x = torch.randn(2, 4, 256, 256, device=device)
+    xb = torch.randn(1, 4, 256, 256, device=device)
     logits, aux = m(x, return_aux=True)
+    logits_b, aux_b = m(xb, return_aux=True)
     assert logits.shape == (2, 1, 256, 256) and aux.shape == (2, 1, 256, 256)
     tgt = (torch.rand(2, 1, 256, 256, device=device) > 0.5).float()
     bar = (torch.rand(2, 1, 256, 256, device=device) > 0.9).float()
     neg = torch.tensor([0.0, 1.0], device=device)
-    loss = bubble_v2_multitask_loss(logits, aux, tgt, bar, neg)
+    pair_idx = torch.tensor([0], dtype=torch.long, device=device)
+    loss = bubble_v2_dual_view_loss(logits, aux, logits_b, aux_b, pair_idx, tgt, bar, neg)
     loss.backward()
     tmp_m = TMP_DIR / "_preflight_test.mabm"
     tmp_g = TMP_DIR / "_preflight_test.json"
@@ -2386,7 +3012,46 @@ def run_preflight_architecture_selftest(device: torch.device) -> None:
     tmp_g.unlink(missing_ok=True)
     assert info["fp16_max_abs_drift"] < 0.02, f"Unexpected FP16 preflight drift: {info}"
 
-    # Verify OOD emblem synthesizer (N1/N2/N3), Stage-3 6-gate checker & evaluate_neg_ood_loader before 3.3 GB download
+    # Verify Channel-4 Patch #2: 45-deg diagonal tight pair separated by 2px antialiased black line MUST NOT leak cavHint!
+    diag_rgb = np.full((OUT_SIZE, OUT_SIZE, 3), 230, dtype=np.uint8)
+    b1_m = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
+    b2_m = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
+    cv2.ellipse(b1_m, (158, 98), (52, 52), 0, 0, 360, 1, -1)
+    cv2.ellipse(b2_m, (98, 158), (52, 52), 0, 0, 360, 1, -1)
+    diag_rgb[b2_m > 0] = (255, 255, 255)
+    cv2.ellipse(diag_rgb, (98, 158), (52, 52), 0, 0, 360, (10, 10, 10), 2, cv2.LINE_AA)
+    diag_rgb[b1_m > 0] = (255, 255, 255)
+    cv2.ellipse(diag_rgb, (158, 98), (52, 52), 0, 0, 360, (10, 10, 10), 2, cv2.LINE_AA)
+    _ch4, valid_c, cav_h, _ce_x, _ce_y = compute_hybrid_cavity_tap_map_256(diag_rgb, 158.0, 98.0, return_debug=True)
+    assert valid_c is True, "Primary bubble cavity should be valid"
+    # Check deep interior of second bubble (bottom-left) has ZERO cavHint leakage!
+    b2_inner = cv2.erode(b2_m & (1 - b1_m), np.ones((9, 9), dtype=np.uint8))
+    leak_px = int((cav_h & b2_inner).sum())
+    assert leak_px == 0, f"Channel-4 cavHint leaked {leak_px} px across 2px 45-deg black wall!"
+
+    # Verify merge_ms92_open_neck_siblings: merges open white neck, NEVER merges across 2px black border!
+    m_open = np.full((256, 256, 3), 255, dtype=np.uint8)
+    m_a = np.zeros((256, 256), dtype=np.uint8)
+    m_b = np.zeros((256, 256), dtype=np.uint8)
+    m_c = np.zeros((256, 256), dtype=np.uint8)
+    m_a[60:140, 40:110] = 1
+    m_b[60:140, 111:180] = 1  # open white neck touching m_a
+    m_c[60:140, 182:240] = 1  # separated by 2px black wall at x=180..181
+    m_open[:, 180:182] = (10, 10, 10)
+    def _to_poly_seg(mask_bin: np.ndarray) -> List[List[float]]:
+        cnts, _ = cv2.findContours(mask_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        return [cnts[0].reshape(-1).astype(float).tolist()]
+    fake_balloons = [
+        {"bbox": [40.0, 60.0, 70.0, 80.0], "segmentation": _to_poly_seg(m_a)},
+        {"bbox": [111.0, 60.0, 69.0, 80.0], "segmentation": _to_poly_seg(m_b)},
+        {"bbox": [182.0, 60.0, 58.0, 80.0], "segmentation": _to_poly_seg(m_c)},
+    ]
+    fake_item = {"balloon_idx": 0, "page_balloons": fake_balloons, "page_texts": [], "text_segs": [], "other_balloon_segs": []}
+    merged_m, merged_ids, _rt, _ro = merge_ms92_open_neck_siblings(m_open, m_a, fake_item, 256, 256)
+    assert merged_ids == {0, 1}, f"Expected open-neck merge {{0, 1}} excluding black-wall 2, got {merged_ids}"
+    assert len(_ro) == 1, f"Expected non-merged neighbor [2] kept as barrier, got {len(_ro)}"
+
+    # Verify OOD emblem synthesizer (N1/N2/N3), R5 Stage-3 6-gate checker & evaluate_neg_ood_loader before 3.3 GB download
     pf_rng = random.Random(SEED + 77)
     for fam in ("typhoon_smiley", "clock_gauge", "eye_or_collar"):
         img_e, tx_e, ty_e = synthesize_ood_emblem_negative_256(pf_rng, OUT_SIZE, force_family=fam, apply_domain_aug=True)
@@ -2399,11 +3064,22 @@ def run_preflight_architecture_selftest(device: torch.device) -> None:
     d2 = (xx - 128.0) ** 2 + (yy - 128.0) ** 2
     ring = ((d2 <= 42.0 ** 2) & (d2 >= 36.0 ** 2)).astype(np.float32) * 0.92
     assert passes_stage3_six_gates(ring, 128.0, 89.0) is False
-    pf_ood_ds = MangaBubbleV2Dataset([], [], [], [], is_train=False, epoch_length=4, only_ood_neg=True)
+
+    # Verify R5 spiky burst exemption: 24-spike burst passes, while thin sieve mesh fails!
+    burst_bin = np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.uint8)
+    pts_b = []
+    for si in range(48):
+        ang = (si / 48.0) * 2.0 * math.pi
+        rad = 78.0 if (si % 2 == 0) else 36.0
+        pts_b.append([int(round(128.0 + math.cos(ang) * rad)), int(round(128.0 + math.sin(ang) * rad))])
+    cv2.fillPoly(burst_bin, [np.array(pts_b, dtype=np.int32)], 1)
+    assert passes_stage3_six_gates(burst_bin.astype(np.float32) * 0.92, 128.0, 128.0) is True, "R5 spiky burst should pass!"
+
+    pf_ood_ds = MangaBubbleV2Dataset([], [], [], [], is_train=False, epoch_length=4, only_ood_neg=True, return_tap_xy=True)
     pf_ood_loader = DataLoader(pf_ood_ds, batch_size=4, shuffle=False, num_workers=0)
     pf_ood_max, pf_ood_fp05, pf_ood_s3 = evaluate_neg_ood_loader(m, pf_ood_loader, device)
     assert 0.0 <= pf_ood_max <= 1.0 and 0.0 <= pf_ood_fp05 <= 1.0 and 0.0 <= pf_ood_s3 <= 1.0
-    print(f"    [OK] Preflight passed! exact {MABM_FILE_BYTES:,} B, drift={info['fp16_max_abs_drift']:.6f}, OOD+Stage3 verified", flush=True)
+    print(f"    [OK] Preflight passed! exact {MABM_FILE_BYTES:,} B, drift={info['fp16_max_abs_drift']:.6f}, 45-deg anti-leak + MS92 merge + R5 burst verified", flush=True)
 
 
 # ------------------------------------------------------------------------------
@@ -2447,8 +3123,8 @@ def recalibrate_bn_stats(model: nn.Module, loader: DataLoader, device: torch.dev
             m.momentum = None  # exact cumulative average
     model.train()
     seen = 0
-    for inp, _tgt, _bar, _neg in loader:
-        inp = inp.to(device, non_blocking=True)
+    for batch in loader:
+        inp = batch[0].to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
             _ = model(inp)
         seen += 1
@@ -2477,23 +3153,24 @@ def evaluate_neg_loader(model: nn.Module, loader: DataLoader, device: torch.devi
 
 def passes_stage3_six_gates(prob_256: np.ndarray, tx: float, ty: float) -> bool:
     """
-    Exact Python twin of C++17 (`extractTightBubbleBoundsWithBarrier256`) and Web TS Stage-3 six-gate check:
+    Exact Python twin of C++17 (`extractTightBubbleBoundsWithBarrier256`) and Web TS Stage-3 six-gate check (v4.4.2 R5):
       - prob >= 0.5, find nearest foreground pixel within 22px of (tx, ty)
       - 4-connected component -> fillHoles (4-connected exterior flood)
       - Gate 1: filledArea >= 320
       - Gate 2: preFillSolidity = rawPreFillArea / filledArea >= 0.68
       - Gate 3: meanProb >= 0.62
       - Gate 4: highConfRatio (prob >= 0.75) >= 0.40
-      - Gate 5: fillToBox = filledArea / (boxW * boxH) >= 0.34
-      - Gate 6: compactness = 4 * pi * filledArea / (perim * perim) >= 0.12 (boundary pixel count)
+      - Gate 5: fillToBox >= minFillToBox (0.24 if filledArea>=2400 && meanProb>=0.70 && preFillSolidity>=0.76 else 0.34)
+      - Gate 6: compactness >= 0.12 OR spiky-burst r=3 shaved core exemption
+                (filledArea>=640 && preFillSolidity>=0.75 && meanProb>=0.68 && shavedArea>=240 && coreCompactness>=0.22)
     """
     h, w = prob_256.shape
     bin50 = (prob_256 >= 0.5).astype(np.uint8)
     if not bin50.any():
         return False
 
-    itx = int(np.clip(round(tx), 0, w - 1))
-    ity = int(np.clip(round(ty), 0, h - 1))
+    itx = max(0, min(w - 1, int(math.floor(float(tx) + 0.5))))
+    ity = max(0, min(h - 1, int(math.floor(float(ty) + 0.5))))
     y0 = max(0, ity - 22)
     y1 = min(h, ity + 23)
     x0 = max(0, itx - 22)
@@ -2520,7 +3197,6 @@ def passes_stage3_six_gates(prob_256: np.ndarray, tx: float, ty: float) -> bool:
     if raw_pre_fill_area < 320:
         return False
 
-    # 4-connected hole fill via exterior flood on padded background
     inv = (1 - comp).astype(np.uint8)
     pad_inv = np.pad(inv, ((1, 1), (1, 1)), mode="constant", constant_values=1)
     _, ext_labels = cv2.connectedComponents(pad_inv, connectivity=4)
@@ -2534,17 +3210,19 @@ def passes_stage3_six_gates(prob_256: np.ndarray, tx: float, ty: float) -> bool:
     box_w = int(xs.max() - xs.min() + 1)
     box_h = int(ys.max() - ys.min() + 1)
 
-    # Boundary pixel count matching C++17 `isBoundary`
-    up = np.zeros_like(filled)
-    up[1:, :] = filled[:-1, :]
-    dn = np.zeros_like(filled)
-    dn[:-1, :] = filled[1:, :]
-    lf = np.zeros_like(filled)
-    lf[:, 1:] = filled[:, :-1]
-    rt = np.zeros_like(filled)
-    rt[:, :-1] = filled[:, 1:]
-    interior = filled & up & dn & lf & rt
-    perim = int((filled - interior).sum())
+    def _boundary_perim(mask_bin: np.ndarray) -> int:
+        up = np.zeros_like(mask_bin)
+        up[1:, :] = mask_bin[:-1, :]
+        dn = np.zeros_like(mask_bin)
+        dn[:-1, :] = mask_bin[1:, :]
+        lf = np.zeros_like(mask_bin)
+        lf[:, 1:] = mask_bin[:, :-1]
+        rt = np.zeros_like(mask_bin)
+        rt[:, :-1] = mask_bin[:, 1:]
+        interior = mask_bin & up & dn & lf & rt
+        return int((mask_bin - interior).sum())
+
+    perim = _boundary_perim(filled)
     if perim <= 0:
         return False
 
@@ -2555,13 +3233,30 @@ def passes_stage3_six_gates(prob_256: np.ndarray, tx: float, ty: float) -> bool:
     fill_to_box = float(filled_area) / float(max(1, box_w * box_h))
     compactness = (4.0 * math.pi * float(filled_area)) / float(perim * perim)
 
-    return (
-        pre_fill_solidity >= 0.68
-        and mean_prob >= 0.62
-        and high_conf_ratio >= 0.40
-        and fill_to_box >= 0.34
-        and compactness >= 0.12
-    )
+    if pre_fill_solidity < 0.68 or mean_prob < 0.62 or high_conf_ratio < 0.40:
+        return False
+
+    min_fill_to_box = 0.24 if (filled_area >= 2400 and mean_prob >= 0.70 and pre_fill_solidity >= 0.76) else 0.34
+    if fill_to_box < min_fill_to_box:
+        return False
+
+    if compactness >= 0.12:
+        return True
+
+    # R5 spiky-burst r=3 (dist2Ext >= 9.0) shaved-core compactness exemption
+    if filled_area >= 640 and pre_fill_solidity >= 0.75 and mean_prob >= 0.68:
+        pad_f = np.pad(filled, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+        dist_ext = cv2.distanceTransform(pad_f, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+        # Exact integer squared distance >= 9.0 corresponds to Euclidean distance >= 3.0 (next lower is sqrt(8)=2.8284)
+        shaved = ((filled > 0) & (dist_ext >= 2.95)).astype(np.uint8)
+        shaved_area = int(shaved.sum())
+        if shaved_area >= 240:
+            shaved_perim = _boundary_perim(shaved)
+            if shaved_perim > 0:
+                core_compactness = (4.0 * math.pi * float(shaved_area)) / float(shaved_perim * shaved_perim)
+                if core_compactness >= 0.22:
+                    return True
+    return False
 
 
 @torch.no_grad()
@@ -2570,7 +3265,9 @@ def evaluate_neg_ood_loader(model: nn.Module, loader: DataLoader, device: torch.
     model.eval()
     max_probs: List[float] = []
     stage3_fps: List[float] = []
-    for inp, _tgt, _bar, _neg in loader:
+    for batch in loader:
+        inp = batch[0]
+        tap_xy = batch[4].numpy() if len(batch) >= 5 else None
         tap_maps = inp[:, 3].numpy()
         inp_dev = inp.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
@@ -2579,12 +3276,43 @@ def evaluate_neg_ood_loader(model: nn.Module, loader: DataLoader, device: torch.
         for bi in range(probs.shape[0]):
             p256 = probs[bi]
             max_probs.append(float(p256.max()))
-            flat_idx = int(np.argmax(tap_maps[bi]))
-            ty, tx = divmod(flat_idx, p256.shape[1])
-            stage3_fps.append(1.0 if passes_stage3_six_gates(p256, float(tx), float(ty)) else 0.0)
+            if tap_xy is not None:
+                tx, ty = float(tap_xy[bi, 0]), float(tap_xy[bi, 1])
+            else:
+                flat_idx = int(np.argmax(tap_maps[bi]))
+                ty_i, tx_i = divmod(flat_idx, p256.shape[1])
+                tx, ty = float(tx_i), float(ty_i)
+            stage3_fps.append(1.0 if passes_stage3_six_gates(p256, tx, ty) else 0.0)
     arr = np.array(max_probs, dtype=np.float32)
     s3_arr = np.array(stage3_fps, dtype=np.float32)
     return float(arr.mean()), float((arr >= 0.5).mean()), float(s3_arr.mean())
+
+
+@torch.no_grad()
+def evaluate_tap_consistency_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float]:
+    """Returns (mean_extreme_tap_pair_iou, mean_vs_gt_iou) across 200 multi-chamber / large-span bubbles."""
+    model.eval()
+    pair_ious: List[float] = []
+    gt_ious: List[float] = []
+    for inp_a, inp_b, tgt in loader:
+        inp_a = inp_a.to(device, non_blocking=True)
+        inp_b = inp_b.to(device, non_blocking=True)
+        tgt = tgt.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            la = model(inp_a)
+            lb = model(inp_b)
+        pa = (torch.sigmoid(la) >= 0.5).float()
+        pb = (torch.sigmoid(lb) >= 0.5).float()
+        inter_ab = (pa * pb).sum(dim=(1, 2, 3))
+        union_ab = ((pa + pb) > 0.5).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
+        pair_ious.extend((inter_ab / union_ab).cpu().tolist())
+
+        inter_a = (pa * tgt).sum(dim=(1, 2, 3))
+        union_a = ((pa + tgt) > 0.5).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
+        inter_b = (pb * tgt).sum(dim=(1, 2, 3))
+        union_b = ((pb + tgt) > 0.5).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
+        gt_ious.extend((0.5 * (inter_a / union_a + inter_b / union_b)).cpu().tolist())
+    return float(np.mean(pair_ious)), float(np.mean(gt_ious))
 
 
 def make_checkerboard(h: int, w: int, cell: int = 12) -> np.ndarray:
@@ -2633,6 +3361,14 @@ def generate_val_cutout_gallery_v2(
         rows.append((f"ZH-Scan-{i+1:02d}", rgb, gt, tx, ty, is_neg))
 
     synth_rng = random.Random(SEED + 2026)
+    # 2 paired tap-invariance rows on the SAME conjoined multi-chamber bubble
+    conj_rgb, conj_gt, conj_txt, _conj_bar = synthesize_procedural_extreme_sample(
+        sc_fonts, tc_fonts, synth_rng, OUT_SIZE, force_style="conjoined_chain", force_bg="halftone"
+    )
+    (c_txa, c_tya), (c_txb, c_tyb) = sample_two_extreme_taps(conj_gt, conj_txt, synth_rng, OUT_SIZE)
+    rows.append(("Synth-Conj-TapA", conj_rgb, conj_gt, c_txa, c_tya, False))
+    rows.append(("Synth-Conj-TapB", conj_rgb, conj_gt, c_txb, c_tyb, False))
+
     for tag, st, bg in (
         ("Synth-Rect", "rect_narration", "halftone"),
         ("Synth-Touch", "touching_pair", "speedlines"),
@@ -2681,9 +3417,9 @@ def generate_val_cutout_gallery_v2(
     neg_peaks: List[float] = []
 
     for r_idx, (tag, rgb, gt, tx, ty, is_neg) in enumerate(rows):
-        tap_map = compute_dual_scale_tap_map(xx, yy, tx, ty)
+        tap_map = compute_hybrid_cavity_tap_map_256(rgb, tx, ty, xx, yy)
         inp = np.zeros((4, OUT_SIZE, OUT_SIZE), dtype=np.float32)
-        inp[0:3] = rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
+        inp[0:3] = rgb.transpose(2, 0, 1).astype(np.float32) * np.float32(1.0 / 255.0)
         inp[3] = tap_map
 
         prob = run_mabm_v2_disk_reference_forward(mabm_path, inp)
@@ -2755,10 +3491,10 @@ def resolve_batch_size(device: torch.device) -> int:
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
         if vram_gb >= 35.0:
-            return 128
+            return 96  # A100 40GB sweet spot for dual-view 256x256 consistency training
         if vram_gb >= 20.0:
-            return 96  # NVIDIA L4 24 GB VRAM sweet spot for full-res 256x256 enc0 + refine256
-        return 64      # Safe for T4 16 GB VRAM
+            return 64  # NVIDIA L4 24GB safe budget for dual-view (~1.45x activations)
+        return 48      # Safe for T4 16GB VRAM
     return 32
 
 
@@ -2841,22 +3577,18 @@ def run_local_selftest_only() -> int:
             sys_fonts, sys_fonts, rng, OUT_SIZE, force_style="short_round_exclamation", force_bg="halftone"
         )
         assert rgb_s.shape == (OUT_SIZE, OUT_SIZE, 3) and gt_s.sum() > 2000
+        rgb_c, gt_c, txt_c, bar_c = synthesize_procedural_extreme_sample(
+            sys_fonts, sys_fonts, rng, OUT_SIZE, force_style="conjoined_chain", force_bg="halftone"
+        )
+        assert rgb_c.shape == (OUT_SIZE, OUT_SIZE, 3) and gt_c.sum() > 2000
+        (ta_x, ta_y), (tb_x, tb_y) = sample_two_extreme_taps(gt_c, txt_c, rng, OUT_SIZE)
+        assert math.hypot(ta_x - tb_x, ta_y - tb_y) > 20.0, "Extreme taps should separate across conjoined chain"
 
-    # Verify Stage-3 6-gate accepts solid centered disc and rejects sparse / empty maps
-    yy, xx = np.mgrid[0:OUT_SIZE, 0:OUT_SIZE]
-    disc = (((xx - 128.0) ** 2 + (yy - 128.0) ** 2) <= 42.0 ** 2).astype(np.float32) * 0.92
-    assert passes_stage3_six_gates(disc, 128.0, 128.0) is True
-    assert passes_stage3_six_gates(np.zeros((OUT_SIZE, OUT_SIZE), dtype=np.float32), 128.0, 128.0) is False
-    # Thin ring with huge hole fails preFillSolidity (<0.68)
-    d2 = (xx - 128.0) ** 2 + (yy - 128.0) ** 2
-    ring = ((d2 <= 42.0 ** 2) & (d2 >= 36.0 ** 2)).astype(np.float32) * 0.92
-    assert passes_stage3_six_gates(ring, 128.0, 89.0) is False
-
-    # Verify dataset only_ood_neg mode yields deterministic 300-sample OOD batches
-    ood_ds = MangaBubbleV2Dataset([], [], sys_fonts, sys_fonts, is_train=False, epoch_length=8, only_ood_neg=True)
-    inp0, tgt0, bar0, neg0 = ood_ds[0]
-    assert inp0.shape == (4, OUT_SIZE, OUT_SIZE) and float(tgt0.sum()) == 0.0 and float(neg0.item()) == 1.0
-    print("[OK] Local selftest passed (preflight + N1/N2/N3 OOD emblems + short_round_exclamation + Stage-3 6-gate)!", flush=True)
+    # Verify dataset only_ood_neg mode yields deterministic 300-sample OOD batches with exact tap_xy
+    ood_ds = MangaBubbleV2Dataset([], [], sys_fonts, sys_fonts, is_train=False, epoch_length=8, only_ood_neg=True, return_tap_xy=True)
+    inp0, tgt0, bar0, neg0, xy0 = ood_ds[0]
+    assert inp0.shape == (4, OUT_SIZE, OUT_SIZE) and float(tgt0.sum()) == 0.0 and float(neg0.item()) == 1.0 and xy0.shape == (2,)
+    print("[OK] Local selftest passed (v2.2 preflight + 45-deg anti-leak + MS92 open-neck + conjoined_chain + R5 Stage-3)!", flush=True)
     return 0
 
 
@@ -2891,6 +3623,7 @@ def main() -> int:
     train_ds = MangaBubbleV2Dataset(
         train_samples, train_pages, sc_fonts, tc_fonts,
         is_train=True, epoch_length=SAMPLES_PER_EPOCH, neg_ratio=NEG_SAMPLE_RATIO,
+        dual_tap_pair_ratio=DUAL_TAP_PAIR_RATIO,
     )
     val_jp_ds = MangaBubbleV2Dataset(
         val_samples, val_pages, sc_fonts, tc_fonts,
@@ -2910,7 +3643,10 @@ def main() -> int:
     )
     val_neg_ood_ds = MangaBubbleV2Dataset(
         val_samples, val_pages, sc_fonts, tc_fonts,
-        is_train=False, epoch_length=300, only_neg=True, only_ood_neg=True,
+        is_train=False, epoch_length=300, only_neg=True, only_ood_neg=True, return_tap_xy=True,
+    )
+    val_tap_cons_ds = TapConsistencyValDataset(
+        val_samples, sc_fonts, tc_fonts, n_real=100, n_synth=100, out_size=OUT_SIZE,
     )
 
     cv2.setNumThreads(1)
@@ -2927,6 +3663,7 @@ def main() -> int:
     val_hard_loader = DataLoader(val_hard_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
     val_neg_loader = DataLoader(val_neg_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
     val_neg_ood_loader = DataLoader(val_neg_ood_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_tap_cons_loader = DataLoader(val_tap_cons_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
 
     base_model = BubbleMicroUNetV2().to(device)
     init_source = maybe_load_init_weights(base_model, device)
@@ -2954,23 +3691,37 @@ def main() -> int:
     history: List[dict] = []
     global_step = 0
 
-    print(f"==> [TRAIN] Starting {EPOCHS} epochs x {SAMPLES_PER_EPOCH:,} samples (batch={batch_size}, lr={LR}, neg={NEG_SAMPLE_RATIO:.0%})...", flush=True)
+    print(
+        f"==> [TRAIN] Starting v2.2 clean from-scratch {EPOCHS} epochs x {SAMPLES_PER_EPOCH:,} samples "
+        f"(batch={batch_size}, lr={LR}, neg={NEG_SAMPLE_RATIO:.0%}, dual_tap={DUAL_TAP_PAIR_RATIO:.0%}, bot_d=({BOT_DILATION_1},{BOT_DILATION_2}))...",
+        flush=True,
+    )
     for epoch in range(1, EPOCHS + 1):
         t_ep = time.time()
         model.train()
         running_loss = 0.0
         steps = 0
-        # Curriculum negative peak ramp: 0.01 (ep1) -> 0.06 (ep4..32) so positive bubble shapes form first without JP recall collapse
-        neg_peak_w = 0.06 * min(1.0, max(0.16, (epoch - 1) / 3.0))
-        for inp, tgt, bar, neg_flag in train_loader:
-            inp = inp.to(device, non_blocking=True)
+        # Curriculum negative peak ramp: 0.015 (ep1) -> 0.085 (ep5..32)
+        neg_peak_w = 0.085 * min(1.0, max(0.18, (epoch - 1) / 4.0))
+        for inp_a, inp_b, has_pair, tgt, bar, neg_flag in train_loader:
+            inp_a = inp_a.to(device, non_blocking=True)
             tgt = tgt.to(device, non_blocking=True)
             bar = bar.to(device, non_blocking=True)
             neg_flag = neg_flag.to(device, non_blocking=True)
+            pair_idx = torch.nonzero(has_pair > 0.5, as_tuple=False).squeeze(1)
+            inp_b_pair = inp_b[pair_idx].to(device, non_blocking=True) if pair_idx.numel() > 0 else None
+            pair_idx_dev = pair_idx.to(device, non_blocking=True)
+
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                logits, aux_logits = model(inp, return_aux=True)
-                loss = bubble_v2_multitask_loss(logits, aux_logits, tgt, bar, neg_flag, neg_peak_weight=neg_peak_w)
+                logits_a, aux_a = model(inp_a, return_aux=True)
+                if inp_b_pair is not None:
+                    logits_b, aux_b = model(inp_b_pair, return_aux=True)
+                else:
+                    logits_b, aux_b = None, None
+                loss = bubble_v2_dual_view_loss(
+                    logits_a, aux_a, logits_b, aux_b, pair_idx_dev, tgt, bar, neg_flag, neg_peak_weight=neg_peak_w
+                )
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -3001,14 +3752,16 @@ def main() -> int:
             hd_iou, hd_bf1, hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
             neg_mean_max, neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
             neg_ood_max, neg_ood_fp05, neg_ood_s3_fp = evaluate_neg_ood_loader(ema_model, val_neg_ood_loader, device)
+            tap_cons_iou, tap_cons_gt_iou = evaluate_tap_consistency_loader(ema_model, val_tap_cons_loader, device)
 
             pos_miou = 0.45 * jp_iou + 0.40 * zh_iou + 0.15 * hd_iou
             pos_bf1 = 0.45 * jp_bf1 + 0.40 * zh_bf1 + 0.15 * hd_bf1
             score = (
-                0.42 * pos_miou
-                + 0.32 * pos_bf1
-                + 0.14 * (1.0 - min(1.0, neg_mean_max))
-                + 0.12 * (1.0 - min(1.0, 0.5 * neg_ood_max + 0.5 * neg_ood_s3_fp))
+                0.36 * pos_miou
+                + 0.24 * pos_bf1
+                + 0.16 * tap_cons_iou
+                + 0.13 * (1.0 - min(1.0, neg_mean_max))
+                + 0.11 * (1.0 - min(1.0, 0.5 * neg_ood_max + 0.5 * neg_ood_s3_fp))
             )
             rec = {
                 "epoch": epoch,
@@ -3025,6 +3778,8 @@ def main() -> int:
                 "val_hard_empty_rate": round(hd_empty, 4),
                 "val_pos_miou": round(pos_miou, 4),
                 "val_pos_bf1": round(pos_bf1, 4),
+                "val_tap_consistency_iou": round(tap_cons_iou, 4),
+                "val_tap_consistency_gt_iou": round(tap_cons_gt_iou, 4),
                 "val_neg_mean_max_prob": round(neg_mean_max, 4),
                 "val_neg_fp_rate_05": round(neg_fp05, 4),
                 "val_neg_ood_mean_max_prob": round(neg_ood_max, 4),
@@ -3037,7 +3792,7 @@ def main() -> int:
             print(
                 f"  Epoch {epoch:02d}/{EPOCHS} ({ep_sec:.1f}s) loss={avg_loss:.4f} | "
                 f"pos_mIoU={pos_miou:.4f} (JP={jp_iou:.4f}/e={jp_empty:.3f} ZH={zh_iou:.4f}/e={zh_empty:.3f} Hard={hd_iou:.4f}) "
-                f"bF1={pos_bf1:.4f} neg_max={neg_mean_max:.4f} ood_max={neg_ood_max:.4f} ood_s3_fp={neg_ood_s3_fp:.4f} Score={score:.4f}",
+                f"bF1={pos_bf1:.4f} tapCons={tap_cons_iou:.4f} neg_max={neg_mean_max:.4f} ood_max={neg_ood_max:.4f} ood_s3_fp={neg_ood_s3_fp:.4f} Score={score:.4f}",
                 flush=True,
             )
             if score > best_score:
@@ -3057,17 +3812,19 @@ def main() -> int:
     r_hd_iou, r_hd_bf1, r_hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
     r_neg_max, r_neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
     r_ood_max, r_ood_fp05, r_ood_s3_fp = evaluate_neg_ood_loader(ema_model, val_neg_ood_loader, device)
+    r_tap_cons, r_tap_cons_gt = evaluate_tap_consistency_loader(ema_model, val_tap_cons_loader, device)
     r_pos_miou = 0.45 * r_jp_iou + 0.40 * r_zh_iou + 0.15 * r_hd_iou
     r_pos_bf1 = 0.45 * r_jp_bf1 + 0.40 * r_zh_bf1 + 0.15 * r_hd_bf1
     r_score = (
-        0.42 * r_pos_miou
-        + 0.32 * r_pos_bf1
-        + 0.14 * (1.0 - min(1.0, r_neg_max))
-        + 0.12 * (1.0 - min(1.0, 0.5 * r_ood_max + 0.5 * r_ood_s3_fp))
+        0.36 * r_pos_miou
+        + 0.24 * r_pos_bf1
+        + 0.16 * r_tap_cons
+        + 0.13 * (1.0 - min(1.0, r_neg_max))
+        + 0.11 * (1.0 - min(1.0, 0.5 * r_ood_max + 0.5 * r_ood_s3_fp))
     )
     print(
         f"    [BN-RECAL] pos_mIoU={r_pos_miou:.4f} (JP={r_jp_iou:.4f}/e={r_jp_empty:.3f} ZH={r_zh_iou:.4f}/e={r_zh_empty:.3f} Hard={r_hd_iou:.4f}) "
-        f"bF1={r_pos_bf1:.4f} neg_max={r_neg_max:.4f} ood_max={r_ood_max:.4f} ood_s3_fp={r_ood_s3_fp:.4f} Score={r_score:.4f} (pre-recal={best_score:.4f})",
+        f"bF1={r_pos_bf1:.4f} tapCons={r_tap_cons:.4f} neg_max={r_neg_max:.4f} ood_max={r_ood_max:.4f} ood_s3_fp={r_ood_s3_fp:.4f} Score={r_score:.4f} (pre-recal={best_score:.4f})",
         flush=True,
     )
     if r_score >= best_score:
@@ -3086,6 +3843,8 @@ def main() -> int:
             "val_hard_empty_rate": round(r_hd_empty, 4),
             "val_pos_miou": round(r_pos_miou, 4),
             "val_pos_bf1": round(r_pos_bf1, 4),
+            "val_tap_consistency_iou": round(r_tap_cons, 4),
+            "val_tap_consistency_gt_iou": round(r_tap_cons_gt, 4),
             "val_neg_mean_max_prob": round(r_neg_max, 4),
             "val_neg_fp_rate_05": round(r_neg_fp05, 4),
             "val_neg_ood_mean_max_prob": round(r_ood_max, 4),
@@ -3110,12 +3869,12 @@ def main() -> int:
 
     gate_check = {
         "fp16_max_abs_drift_lt_0015": bool(export_info.get("fp16_max_abs_drift", 1.0) < 0.015),
-        "pos_miou_ge_0938": bool(best_metrics_rec.get("val_pos_miou", 0.0) >= 0.938),
+        "pos_miou_ge_0942": bool(best_metrics_rec.get("val_pos_miou", 0.0) >= 0.942),
         "jp_empty_rate_le_0010": bool(best_metrics_rec.get("val_jp_empty_rate", 1.0) <= 0.010),
         "zh_empty_rate_eq_0": bool(best_metrics_rec.get("val_zh_empty_rate", 1.0) == 0.0),
-        "neg_mean_max_prob_lt_0068": bool(best_metrics_rec.get("val_neg_mean_max_prob", 1.0) < 0.068),
-        "neg_ood_mean_max_prob_lt_012": bool(best_metrics_rec.get("val_neg_ood_mean_max_prob", 1.0) < 0.12),
-        "neg_ood_stage3_fp_rate_le_001": bool(best_metrics_rec.get("val_neg_ood_stage3_fp_rate", 1.0) <= 0.01),
+        "tap_consistency_iou_ge_090": bool(best_metrics_rec.get("val_tap_consistency_iou", 0.0) >= 0.90),
+        "neg_mean_max_prob_lt_0065": bool(best_metrics_rec.get("val_neg_mean_max_prob", 1.0) < 0.065),
+        "neg_ood_stage3_fp_rate_le_0005": bool(best_metrics_rec.get("val_neg_ood_stage3_fp_rate", 1.0) <= 0.005),
     }
 
     metrics = {

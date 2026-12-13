@@ -336,6 +336,20 @@ def check_zero_local_hf_leak(secret_value: str) -> None:
     print("[SECURITY] Verified zero HF token value leakage under ~/.config/colab-cli/", flush=True)
 
 
+def parse_gpu_order(spec: str) -> List[Tuple[str, bool]]:
+    shapes: List[Tuple[str, bool]] = []
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low.endswith("-highmem"):
+            shapes.append((tok[:-8].upper(), True))
+        else:
+            shapes.append((tok.upper(), False))
+    return shapes or list(GPU_SHAPES)
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
     def _sig_handler(signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt(f"Received signal {signum}")
@@ -353,8 +367,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Train script not found: {train_script_path}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print("==> [1/6] Checking Colab Pro multi-account usage (0 cost)...", flush=True)
-    rc, out, err = run_cmd([COLAB_BIN, "acct", "usage"], timeout=60)
+    accounts = [a.strip() for a in args.accounts.split(",") if a.strip()] or ["default"]
+    single_isolated_acct = accounts[0] if len(accounts) == 1 and accounts[0] != "default" else None
+
+    print("==> [1/6] Checking Colab Pro usage (0 cost)...", flush=True)
+    if single_isolated_acct is not None:
+        usage_argv = [COLAB_BIN, "--acct", single_isolated_acct, "usage"]
+    else:
+        usage_argv = [COLAB_BIN, "acct", "usage"]
+    rc, out, err = run_cmd(usage_argv, timeout=60)
     print(out.strip(), flush=True)
     if err.strip():
         print(err.strip(), flush=True)
@@ -366,9 +387,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     try:
         print("==> [2/6] Provisioning Colab GPU runtime...", flush=True)
-        accounts = [a.strip() for a in args.accounts.split(",") if a.strip()] or ["default"]
-        # Prefer L4 across all accounts first (cost-optimal), before falling back to A100 / T4
-        fallback_chain = [(a, gpu, hm) for (gpu, hm) in GPU_SHAPES for a in accounts]
+        gpu_shapes = parse_gpu_order(args.gpu_order)
+        fallback_chain = [(a, gpu, hm) for (gpu, hm) in gpu_shapes for a in accounts]
         for acct, gpu, high_mem in fallback_chain:
             cmd = [COLAB_BIN, "--acct", acct, "new", "-s", args.session_name, "--gpu", gpu]
             if high_mem:
@@ -512,8 +532,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 timeout=60,
             )
             print(f"    [VERIFY sessions ({winner_acct})]: {(sess_out or sess_err).strip()}", flush=True)
+            verify_usage_argv = (
+                [COLAB_BIN, "--acct", winner_acct, "usage"]
+                if single_isolated_acct is not None
+                else [COLAB_BIN, "acct", "usage"]
+            )
             _, usage_out, usage_err = run_colab_with_retry(
-                [COLAB_BIN, "acct", "usage"],
+                verify_usage_argv,
                 "verify usage",
                 max_attempts=3,
                 timeout=60,
@@ -530,6 +555,7 @@ def main() -> int:
     parser.add_argument("--train-script", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--accounts", default=os.environ.get("COLAB_ACCOUNTS", "default"), help="Comma-separated colab account aliases")
+    parser.add_argument("--gpu-order", default="L4,A100,T4-highmem,T4", help="Comma-separated GPU fallback order (e.g. A100,L4,T4-highmem,T4)")
     parser.add_argument("--session-name", default=SESSION_NAME)
     parser.add_argument("--max-wall-sec", type=int, default=8400, help="Hard wall timeout in seconds (default 140m)")
     args = parser.parse_args()
