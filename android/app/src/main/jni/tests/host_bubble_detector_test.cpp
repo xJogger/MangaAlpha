@@ -945,8 +945,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
           "failed to parse expectedGrid8x8U8");
 
     const bool isV22Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v2_2\"") != nullptr);
-    const bool isLegacyV2Golden = !isV22Golden && (strstr(goldenJson, "\"analytic_oval_strokes_v2\"") != nullptr);
-    CHECK(isV22Golden || isLegacyV2Golden, "unexpected golden fixture kind in manga-bubble-mask-golden.json");
+    CHECK(isV22Golden, "expected analytic_oval_strokes_v2_2 golden fixture in manga-bubble-mask-golden.json");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
@@ -980,10 +979,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
               "non-finite or out-of-range forward output at %zu: %.6f", i, prob[i]);
     }
 
-    if (isLegacyV2Golden) {
-        printf("  [GOLDEN] [DEFERRED-UNTIL-V2.2-WEIGHTS] Legacy v2 weights loaded & bot(d=2,4) forward finite (time=%.2f ms); awaiting analytic_oval_strokes_v2_2 weights.\n",
-               dtMs);
-    } else {
+    {
         int32_t maxAbsDiff = 0;
         int32_t inter16 = 0;
         int32_t union16 = 0;
@@ -2058,7 +2054,7 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.crc32 == 0xe28a93e5u, "1A CRC32 must stay 0xe28a93e5");
+    CHECK(model.crc32 == 0x54de9df5u, "v2.2 CRC32 must stay 0x54de9df5");
     free(mabmBytes);
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));

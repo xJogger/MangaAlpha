@@ -1124,41 +1124,35 @@ test('BubbleMicroUNet v2 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
     assert.ok(prob[i] >= 0 && prob[i] <= 1, `probability out of [0, 1] at ${i}: ${prob[i]}`);
   }
 
-  // Transitional guard until Wave 3 lands v2.2 weights (fixture.kind === 'analytic_oval_strokes_v2_2'):
-  // - v2 (legacy weights): verify clean disk reload + finite forward + 8x8 Guided Filter <= 1 LSB.
-  // - v2_2 (new weights): enforce strict 16x16 grid <= 1 LSB, binary IoU >= 0.999, and fgArea drift <= 4.
-  if (f.kind === 'analytic_oval_strokes_v2_2') {
-    let maxAbsErr = 0;
-    let inter = 0;
-    let union = 0;
-    let fgArea = 0;
-    for (let i = 0; i < hw; i += 1) {
-      if (prob[i] >= 0.5) fgArea += 1;
-    }
-    for (let gy = 0; gy < 16; gy += 1) {
-      for (let gx = 0; gx < 16; gx += 1) {
-        const y = 8 + gy * 16;
-        const x = 8 + gx * 16;
-        const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
-        const exp = f.expectedGrid16x16U8[gy][gx];
-        const diff = Math.abs(got - exp);
-        if (diff > maxAbsErr) maxAbsErr = diff;
-        const gb = got >= 128 ? 1 : 0;
-        const eb = exp >= 128 ? 1 : 0;
-        if (gb && eb) inter += 1;
-        if (gb || eb) union += 1;
-      }
-    }
-    const binaryIoU = union > 0 ? inter / union : 0;
-    assert.ok(maxAbsErr <= 1, `16x16 grid max abs error ${maxAbsErr} LSB > 1 LSB`);
-    assert.ok(binaryIoU >= 0.999, `16x16 binary IoU ${binaryIoU} < 0.999`);
-    assert.ok(
-      Math.abs(fgArea - f.expectedForegroundArea) <= 4,
-      `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
-    );
-  } else {
-    assert.equal(f.kind, 'analytic_oval_strokes_v2', `unexpected golden fixture kind: ${f.kind}`);
+  assert.equal(f.kind, 'analytic_oval_strokes_v2_2', `expected v2.2 golden fixture kind, got: ${f.kind}`);
+  let maxAbsErr = 0;
+  let inter = 0;
+  let union = 0;
+  let fgArea = 0;
+  for (let i = 0; i < hw; i += 1) {
+    if (prob[i] >= 0.5) fgArea += 1;
   }
+  for (let gy = 0; gy < 16; gy += 1) {
+    for (let gx = 0; gx < 16; gx += 1) {
+      const y = 8 + gy * 16;
+      const x = 8 + gx * 16;
+      const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
+      const exp = f.expectedGrid16x16U8[gy][gx];
+      const diff = Math.abs(got - exp);
+      if (diff > maxAbsErr) maxAbsErr = diff;
+      const gb = got >= 128 ? 1 : 0;
+      const eb = exp >= 128 ? 1 : 0;
+      if (gb && eb) inter += 1;
+      if (gb || eb) union += 1;
+    }
+  }
+  const binaryIoU = union > 0 ? inter / union : 0;
+  assert.ok(maxAbsErr <= 1, `16x16 grid max abs error ${maxAbsErr} LSB > 1 LSB`);
+  assert.ok(binaryIoU >= 0.999, `16x16 binary IoU ${binaryIoU} < 0.999`);
+  assert.ok(
+    Math.abs(fgArea - f.expectedForegroundArea) <= 4,
+    `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
+  );
 
   // Fast Guided Filter 64x64 golden check.
   const gf = golden.guidedFilterFixture;
