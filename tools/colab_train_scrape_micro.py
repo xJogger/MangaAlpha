@@ -1320,7 +1320,8 @@ class LinearChainCRF(nn.Module):
             alpha = torch.where(m, next_alpha, alpha)
         alpha = alpha + self.end_trans.unsqueeze(0)
         log_z = torch.logsumexp(alpha, dim=1)
-        return (log_z - score).mean()
+        lengths = mask.float().sum(dim=1).clamp_min(1.0)
+        return ((log_z - score) / lengths).mean()
 
     @torch.no_grad()
     def viterbi_decode(self, emissions: np.ndarray) -> List[int]:
@@ -2394,44 +2395,54 @@ def train_head_a(
         ds, batch_size=None, num_workers=num_workers, prefetch_factor=4 if num_workers > 0 else None
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(
-        opt, max_lr=4e-3, total_steps=total_batches, pct_start=0.08, anneal_strategy="cos"
+        opt, max_lr=2.5e-3, total_steps=total_batches, pct_start=0.05, anneal_strategy="cos"
     )
-    use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     model.train()
     running_loss = 0.0
+    running_steps = 0
+    best_window_loss = float("inf")
+    best_state = None
     log_every = max(1, total_batches // 20)
     print(
-        f"[head_a] Training C={channels} for {n_samples:,} samples ({total_batches:,} batches of {batch_size}) on {device}...",
+        f"[head_a] Training C={channels} (fp32, per-token CRF) for {n_samples:,} samples ({total_batches:,} batches of {batch_size}) on {device}...",
         flush=True,
     )
     for step, batch in enumerate(loader, 1):
         ci, ui, bli, bri, sf, y, mask = [t.to(device, non_blocking=True) for t in batch]
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
-            em = model.forward_emissions(ci, ui, bli, bri, sf)
-        # CRF loss in fp32 for numerical stability
-        loss = model.crf.neg_log_likelihood(em.float(), y, mask)
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        scaler.step(opt)
-        scaler.update()
+        em = model.forward_emissions(ci, ui, bli, bri, sf)
+        loss = model.crf.neg_log_likelihood(em, y, mask)
+        if not torch.isfinite(loss):
+            print(f"[head_a C={channels}] WARN: non-finite loss at step {step}, skipping", flush=True)
+            continue
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
         sched.step()
         running_loss += float(loss.item())
+        running_steps += 1
         if step % log_every == 0 or step == total_batches:
             elapsed = time.time() - t0
             sps = (step * batch_size) / max(1e-3, elapsed)
+            avg_loss = running_loss / max(1, running_steps)
             print(
                 f"[head_a C={channels}] step {step}/{total_batches} "
-                f"loss={running_loss / min(step, log_every):.4f} "
+                f"loss={avg_loss:.5f} "
                 f"rate={sps:,.0f} samp/s elapsed={elapsed:.1f}s",
                 flush=True,
             )
+            if math.isfinite(avg_loss) and avg_loss < best_window_loss:
+                best_window_loss = avg_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             running_loss = 0.0
+            running_steps = 0
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"[head_a C={channels}] Restored best checkpoint (window_loss={best_window_loss:.5f})", flush=True)
 
     metrics = evaluate_head_a(model, synth, vocab_map, device, n_samples=2000)
     metrics["train_seconds"] = round(time.time() - t0, 2)
@@ -2480,6 +2491,7 @@ def train_head_b(
             logits = model(xb)
             loss = F.binary_cross_entropy_with_logits(logits, yb)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             sched.step()
             ep_loss += float(loss.item()) * len(idx)
