@@ -354,6 +354,59 @@ class AndroidInvariantsGateTest {
             sampleCancelGenIdx >= 0 && firstMutexLockIdx > sampleCancelGenIdx,
         )
 
+        // 5c. Track B3F-P2-2 JNI physical-page *Clipped & pre-Stage-3 out-of-page zeroing gate:
+        val unetForwardIdx = predictBody.indexOf("bubbleMicroUNetForward(")
+        val classicClippedIdx = predictBody.indexOf("predictClassicBubbleMask256Clipped(")
+        val stage3ClippedIdx = predictBody.indexOf("extractTightBubbleBoundsWithBarrier256Clipped(")
+        assertTrue(
+            "predictBubbleMask256Native must call predictClassicBubbleMask256Clipped(",
+            classicClippedIdx >= 0,
+        )
+        assertFalse(
+            "predictBubbleMask256Native must not call unclipped predictClassicBubbleMask256(",
+            predictBody.contains("predictClassicBubbleMask256("),
+        )
+        assertTrue(
+            "predictBubbleMask256Native must call extractTightBubbleBoundsWithBarrier256Clipped(",
+            stage3ClippedIdx >= 0,
+        )
+        assertFalse(
+            "predictBubbleMask256Native must not call unclipped extractTightBubbleBoundsWithBarrier256(",
+            predictBody.contains("extractTightBubbleBoundsWithBarrier256("),
+        )
+        assertFalse(
+            "predictBubbleMask256Native must not call unclipped extractTightBubbleBounds256(",
+            predictBody.contains("extractTightBubbleBounds256("),
+        )
+        val zeroOutOfPageMatch = Regex(
+            """modeUsed\s*==\s*1\s*&&\s*\(\s*vx0\s*>\s*0\s*\|\|\s*vy0\s*>\s*0\s*\|\|\s*vx1\s*<\s*256\s*\|\|\s*vy1\s*<\s*256\s*\)[\s\S]{0,600}?probOut[\s\S]{0,400}?y\s*<\s*vy0\s*\|\|\s*y\s*>=\s*vy1[\s\S]{0,300}?x\s*<\s*vx0[\s\S]{0,200}?x\s*=\s*vx1[\s\S]{0,120}?=\s*0\.0f""",
+        ).find(predictBody)
+        assertNotNull(
+            "predictBubbleMask256Native must zero out-of-page probOut pixels outside [vx0..vx1) x [vy0..vy1)",
+            zeroOutOfPageMatch,
+        )
+        assertTrue(
+            "Out-of-page probability zeroing must execute after bubbleMicroUNetForward( and strictly BEFORE extractTightBubbleBoundsWithBarrier256Clipped(",
+            unetForwardIdx >= 0 &&
+                zeroOutOfPageMatch!!.range.first > unetForwardIdx &&
+                zeroOutOfPageMatch.range.last < stage3ClippedIdx,
+        )
+
+        val nextExternAfterCutout = jniCode.indexOf("extern \"C\"", cutoutFnStart)
+        val cutoutBody = if (nextExternAfterCutout > cutoutFnStart) {
+            jniCode.substring(cutoutFnStart, nextExternAfterCutout)
+        } else {
+            jniCode.substring(cutoutFnStart)
+        }
+        assertTrue(
+            "applyGuidedStickerCutoutNative must call applyGuidedStickerCutoutRgbaClipped(",
+            cutoutBody.contains("applyGuidedStickerCutoutRgbaClipped("),
+        )
+        assertFalse(
+            "applyGuidedStickerCutoutNative must not call unclipped applyGuidedStickerCutoutRgba(",
+            cutoutBody.contains("applyGuidedStickerCutoutRgba("),
+        )
+
         val activityFile = File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt")
         assertTrue(activityFile.isFile)
         val activityCode = stripCLikeComments(activityFile.readText(Charsets.UTF_8))

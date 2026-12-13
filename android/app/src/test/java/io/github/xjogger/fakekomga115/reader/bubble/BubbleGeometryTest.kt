@@ -586,4 +586,91 @@ class BubbleGeometryTest {
         val offPage = BubbleGeometry.computeValidMaskBounds256(RectF(-200f, 0f, -10f, 190f), effW, effH)
         assertTrue("Off-page ROI must yield empty valid rect, got $offPage", offPage.isEmpty)
     }
+
+    @Test
+    fun computeValidRectInCanvasMatchesWebHalfUpRoundingAndMin1PxOverlapFloor() {
+        val effW = 1000
+        val effH = 1500
+
+        // 1. Fractional left/top bleed: < 0.5 rounds down, >= 0.5 rounds up (`floor(v + 0.5)` 1:1 with Web).
+        assertEquals(
+            Rect(0, 0, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-0.25f, -0.49f, 255.75f, 255.51f), effW, effH),
+        )
+        assertEquals(
+            Rect(1, 1, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-0.5f, -0.5f, 255.5f, 255.5f), effW, effH),
+        )
+        // 10 / 200 * 256 = 12.8 -> floor(12.8 + 0.5) = 13 (old floor gave 12).
+        assertEquals(
+            Rect(13, 13, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-10f, -10f, 190f, 190f), effW, effH),
+        )
+
+        // 2. Fractional right/bottom bleed: symmetric `floor(v + 0.5)` instead of `ceil` (no 1px off-page white leak).
+        // 190 / 200 * 256 = 243.2 -> floor(243.2 + 0.5) = 243 (old ceil gave 244).
+        assertEquals(
+            Rect(0, 0, 243, 243),
+            BubbleGeometry.computeValidMaskBounds256(RectF(810f, 1310f, 1010f, 1510f), effW, effH),
+        )
+        // 255.25 -> 255, 255.5 -> 256.
+        assertEquals(
+            Rect(0, 0, 255, 255),
+            BubbleGeometry.computeValidMaskBounds256(RectF(744.75f, 1244.75f, 1000.75f, 1500.75f), effW, effH),
+        )
+        assertEquals(
+            Rect(0, 0, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(744.5f, 1244.5f, 1000.5f, 1500.5f), effW, effH),
+        )
+
+        // 3. Arbitrary non-square Guided Filter canvas with IEEE-754 double precision parity with JS.
+        assertEquals(
+            Rect(78, 0, 300, 90),
+            BubbleGeometry.computeValidRectInCanvas(
+                canvasRectEffective = RectF(-7.5f, 1410.5f, 21.5f, 1590.5f),
+                effectiveW = effW,
+                effectiveH = effH,
+                canvasW = 300,
+                canvasH = 180,
+            ),
+        )
+        assertEquals(
+            Rect(8, 0, 29, 29),
+            BubbleGeometry.computeValidRectInCanvas(
+                canvasRectEffective = RectF(-7.5f, 0f, 21.5f, 29f),
+                effectiveW = effW,
+                effectiveH = effH,
+                canvasW = 29,
+                canvasH = 29,
+            ),
+        )
+
+        // 4. Tiny positive overlap (< 0.5 canvas px) preserves minimum 1px valid span clamped to [0, size].
+        assertEquals(
+            Rect(255, 0, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-199.9f, 100f, 0.1f, 300f), effW, effH),
+        )
+        assertEquals(
+            Rect(0, 0, 1, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(999.9f, 100f, 1199.9f, 300f), effW, effH),
+        )
+        assertEquals(
+            Rect(0, 255, 256, 256),
+            BubbleGeometry.computeValidMaskBounds256(RectF(100f, -199.9f, 300f, 0.1f), effW, effH),
+        )
+        assertEquals(
+            Rect(0, 0, 256, 1),
+            BubbleGeometry.computeValidMaskBounds256(RectF(100f, 1499.9f, 300f, 1699.9f), effW, effH),
+        )
+        assertEquals(
+            Rect(128, 128, 129, 129),
+            BubbleGeometry.computeValidMaskBounds256(RectF(-1000f, -1000f, 1000f, 1000f), 1, 1),
+        )
+
+        // 5. Boundary-touching zero-overlap ROIs return empty rect.
+        assertTrue(BubbleGeometry.computeValidMaskBounds256(RectF(-200f, 0f, 0f, 200f), effW, effH).isEmpty)
+        assertTrue(BubbleGeometry.computeValidMaskBounds256(RectF(1000f, 0f, 1200f, 200f), effW, effH).isEmpty)
+        assertTrue(BubbleGeometry.computeValidMaskBounds256(RectF(100f, -200f, 300f, 0f), effW, effH).isEmpty)
+        assertTrue(BubbleGeometry.computeValidMaskBounds256(RectF(100f, 1500f, 300f, 1700f), effW, effH).isEmpty)
+    }
 }

@@ -1420,6 +1420,32 @@ static DetachedStrokeStats countDetachedTextStrokes(
     return out;
 }
 
+// Stage-1 white-bubble text & single-centered-symbol admission gate (1:1 with Web TS):
+// bright white bubbles with 1 strictly detached centered glyph (e.g. ♡ / ー / 一) require
+// borderClosure >= 0.65 when non-border-touching (>= 0.72 when border-touching) and bypass
+// both `detachedTotal < 2` and `textScore < 0.12`.
+static inline bool passesWhiteBubbleTextGate(
+    uint8_t borderTouch,
+    bool silent,
+    int32_t detachedTotal,
+    int32_t detachedCentered,
+    double textScore,
+    double meanLuma,
+    double rawNonInkMean,
+    double borderClosure) {
+    if (silent) return true;
+    const bool allowSingleCenteredSymbol =
+        detachedTotal == 1 &&
+        detachedCentered >= 1 &&
+        meanLuma >= 210.0 &&
+        rawNonInkMean >= 195.0 &&
+        borderClosure >= (borderTouch != 0u ? 0.72 : 0.65);
+    if (!allowSingleCenteredSymbol && (detachedTotal < 2 || !(textScore >= 0.12))) {
+        return false;
+    }
+    return true;
+}
+
 static BubbleStatusC detectWhiteBubbles(
     const uint8_t* gray,
     const uint8_t* rawGray,
@@ -1495,17 +1521,18 @@ static BubbleStatusC detectWhiteBubbles(
                             aspect <= 2.5 &&
                             stats.stdDev < 14.0 &&
                             borderClosure > 0.8;
-        if (!silent && text.score < 0.12) continue;
         if (!silent) {
             const DetachedStrokeStats detached = countDetachedTextStrokes(
                 c, scratchInside, labelsBuf, barrier, gray, width, height);
-            const bool allowSingleCenteredSymbol =
-                detached.total == 1 &&
-                detached.centered >= 1 &&
-                stats.mean >= 210.0 &&
-                stats.rawNonInkMean >= 195.0 &&
-                borderClosure >= 0.72;
-            if (detached.total < 2 && !allowSingleCenteredSymbol) {
+            if (!passesWhiteBubbleTextGate(
+                    bt,
+                    false,
+                    detached.total,
+                    detached.centered,
+                    text.score,
+                    stats.mean,
+                    stats.rawNonInkMean,
+                    borderClosure)) {
                 continue;
             }
         }
@@ -2507,6 +2534,28 @@ BubbleStatusC detectLocalBubbleRgba(
 
     *outCandidate = chosen;
     return BUBBLE_STATUS_OK;
+}
+
+uint8_t bubbleStage1PassesWhiteTextGate(
+    uint8_t borderTouch,
+    uint8_t silent,
+    int32_t detachedTotal,
+    int32_t detachedCentered,
+    double textScore,
+    double meanLuma,
+    double rawNonInkMean,
+    double borderClosure) {
+    return passesWhiteBubbleTextGate(
+               borderTouch,
+               silent != 0u,
+               detachedTotal,
+               detachedCentered,
+               textScore,
+               meanLuma,
+               rawNonInkMean,
+               borderClosure)
+               ? 1u
+               : 0u;
 }
 
 }  // extern "C"

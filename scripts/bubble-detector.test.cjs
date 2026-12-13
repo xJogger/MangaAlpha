@@ -901,7 +901,7 @@ async function loadResolveRefinedPopupState() {
 
   assert.match(
     magnifierSrc,
-    /refineWithFullPage[\s\S]{0,450}?setPopup\(\(current\)\s*=>\s*resolveRefinedPopupState\(current,\s*initial,\s*bubbles,\s*24\)\)/,
+    /refineWithFullPage[\s\S]{0,600}?setPopup\(\(current\)\s*=>[\s\S]{0,120}?resolveRefinedPopupState\(current,\s*initial,\s*bubbles,\s*24\)/,
     'refineWithFullPage must delegate popup merge to resolveRefinedPopupState',
   );
 
@@ -3713,4 +3713,342 @@ test('v4.4.1 ReaderBubbleMagnifier committedToken zero-flash gating & Stage-3 st
   assert.match(magnifierSrc, /opacity:\s*isStickerSessionCommitted\s*\?\s*1\s*:\s*0/);
   assert.match(magnifierSrc, /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/);
   assert.match(magnifierSrc, /opacity:\s*isStickerSessionCommitted\s*\?\s*0\.92\s*:\s*0/);
+});
+
+test('v4.4.1 refineWithFullPage remaps lastValidIndexRef via lastValidBubbleRef so post-refine Stage-3 null stays on original valid bubble without closing', async () => {
+  const { findBubbleAt } = await geometryPromise;
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  const extractFn = (name) => {
+    const fnStart = magnifierSrc.indexOf(`export function ${name}`);
+    assert.ok(fnStart >= 0, `ReaderBubbleMagnifier.tsx must export ${name}`);
+    const braceStart = magnifierSrc.indexOf('{', magnifierSrc.indexOf(')', fnStart));
+    assert.ok(braceStart >= 0, `${name} body opening brace not found`);
+    let depth = 0;
+    let fnEnd = -1;
+    for (let i = braceStart; i < magnifierSrc.length; i += 1) {
+      if (magnifierSrc[i] === '{') depth += 1;
+      else if (magnifierSrc[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          fnEnd = i + 1;
+          break;
+        }
+      }
+    }
+    assert.ok(fnEnd > braceStart, `${name} closing brace not found`);
+    const rawTs = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+    return typeof moduleApi.stripTypeScriptTypes === 'function' ? moduleApi.stripTypeScriptTypes(rawTs) : rawTs;
+  };
+
+  const refineJs = extractFn('resolveRefinedPopupState');
+  const remapJs = extractFn('remapLastValidBubbleIndex');
+  const rejectJs = extractFn('resolveStage3RejectionAction');
+  const { resolveRefinedPopupState, remapLastValidBubbleIndex, resolveStage3RejectionAction } = new Function(
+    'findBubbleAt',
+    `${refineJs}\n${remapJs}\n${rejectJs}\nreturn { resolveRefinedPopupState, remapLastValidBubbleIndex, resolveStage3RejectionAction };`,
+  )(findBubbleAt);
+
+  // 1. Reordered/expanded full-page list: validOrig moves from sync index 0 -> full-page index 2.
+  const validOrig = { rect: { x: 420, y: 120, w: 120, h: 90 }, kind: 'white', score: 0.91, textDensity: 0.14 };
+  const fakeStepped = { rect: { x: 140, y: 260, w: 110, h: 85 }, kind: 'white', score: 0.62, textDensity: 0.08 };
+  const initialPopup = {
+    bubbles: [validOrig, fakeStepped],
+    index: 0,
+    token: 'classic-cv@1|page-refine|800x1200|/pages/1',
+    point: { x: 480, y: 165 },
+    localOnly: false,
+  };
+  const lastValidBubble = validOrig;
+  const steppedPopup = { ...initialPopup, index: 1 };
+
+  const fakeHead0 = { rect: { x: 640, y: 40, w: 90, h: 70 }, kind: 'white', score: 0.55, textDensity: 0.06 };
+  const fakeHead1 = { rect: { x: 520, y: 540, w: 95, h: 75 }, kind: 'white', score: 0.52, textDensity: 0.06 };
+  const validOrigRefined = { rect: { x: 418, y: 122, w: 124, h: 88 }, kind: 'white', score: 0.93, textDensity: 0.15 };
+  const fakeSteppedRefined = { rect: { x: 142, y: 258, w: 108, h: 86 }, kind: 'white', score: 0.61, textDensity: 0.08 };
+  const fullBubbles = [fakeHead0, fakeHead1, validOrigRefined, fakeSteppedRefined];
+
+  const refinedPopup = resolveRefinedPopupState(steppedPopup, initialPopup, fullBubbles, 24);
+  assert.equal(refinedPopup.bubbles, fullBubbles);
+  assert.equal(refinedPopup.index, 3, 'refined popup stays on stepped candidate at its new full-page index');
+
+  const remappedAnchor = remapLastValidBubbleIndex(refinedPopup.bubbles, lastValidBubble, 24);
+  assert.equal(remappedAnchor, 2, 'lastValidIndex must remap from stale sync index 0 to full-page index 2');
+
+  // Step through Stage-3 null rejections on indices 3 -> 0 -> 1 -> MUST stay calmly on index 2 (validOrigRefined), never close!
+  const d1 = resolveStage3RejectionAction({
+    currentIndex: 3,
+    totalBubbles: fullBubbles.length,
+    stepDir: 1,
+    lastValidIndex: remappedAnchor,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(d1, { action: 'step', nextIndex: 0, nextRejected: [3] });
+
+  const d2 = resolveStage3RejectionAction({
+    currentIndex: 0,
+    totalBubbles: fullBubbles.length,
+    stepDir: 1,
+    lastValidIndex: remappedAnchor,
+    sessionCommitted: true,
+    rejectedIndices: new Set(d1.nextRejected),
+  });
+  assert.deepEqual(d2, { action: 'step', nextIndex: 1, nextRejected: [0, 3] });
+
+  const d3 = resolveStage3RejectionAction({
+    currentIndex: 1,
+    totalBubbles: fullBubbles.length,
+    stepDir: 1,
+    lastValidIndex: remappedAnchor,
+    sessionCommitted: true,
+    rejectedIndices: new Set(d2.nextRejected),
+  });
+  assert.deepEqual(
+    d3,
+    { action: 'stay', index: 2, nextRejected: [0, 1, 3] },
+    'post-refine Stage-3 null exhaustion must stay calmly on remapped original valid bubble (index 2) without closing',
+  );
+
+  // Non-tautological contrast: without remapping (stale lastValidIndex=0), d1 would wrongly snap to fakeHead0 (index 0)!
+  const unremapped = resolveStage3RejectionAction({
+    currentIndex: 3,
+    totalBubbles: fullBubbles.length,
+    stepDir: 1,
+    lastValidIndex: 0,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(unremapped, { action: 'stay', index: 0, nextRejected: [3] });
+
+  // 2. Shrunk full-page list: stale lastValidIndex=2 would be out-of-bounds for a 2-item refined list and falsely close!
+  const shrunkFullBubbles = [fakeSteppedRefined, validOrigRefined];
+  const shrunkRemapped = remapLastValidBubbleIndex(shrunkFullBubbles, lastValidBubble, 24);
+  assert.equal(shrunkRemapped, 1, 'shrunk full-page list must remap validOrig from stale index 2 to index 1');
+  const shrunkDecision = resolveStage3RejectionAction({
+    currentIndex: 0,
+    totalBubbles: shrunkFullBubbles.length,
+    stepDir: 1,
+    lastValidIndex: shrunkRemapped,
+    sessionCommitted: true,
+    rejectedIndices: new Set(),
+  });
+  assert.deepEqual(
+    shrunkDecision,
+    { action: 'stay', index: 1, nextRejected: [0] },
+    'remapped anchor in shrunk full-page list must stay on validOrigRefined instead of calling close()',
+  );
+
+  // 3. Missing anchor returns -1 cleanly (never retains stale numeric index).
+  assert.equal(remapLastValidBubbleIndex([fakeHead0, fakeHead1], lastValidBubble, 24), -1);
+
+  // 4. Verify live component wiring in ReaderBubbleMagnifier.tsx (1A 220ms timer contract intact).
+  assert.match(magnifierSrc, /const\s+lastValidBubbleRef\s*=\s*useRef<BubbleCandidate\s*\|\s*null>\(\s*null\s*\)/);
+  assert.match(
+    magnifierSrc,
+    /refineWithFullPage[\s\S]{0,650}?syncLastValidAnchorToList\(\s*refined\.token,\s*refined\.bubbles\s*\)/,
+    'refineWithFullPage must remap lastValidIndexRef when bubbles list is replaced',
+  );
+  const rejectionStart = magnifierSrc.indexOf('const handleStage3NullRejection =');
+  assert.ok(rejectionStart >= 0);
+  const rejectionSlice = magnifierSrc.slice(rejectionStart, rejectionStart + 900);
+  assert.match(
+    rejectionSlice,
+    /syncLastValidAnchorToList\(\s*activePopup\.token,\s*activePopup\.bubbles\s*\)/,
+    'handleStage3NullRejection entry must defensively remap lastValidIndexRef if bubbles list changed',
+  );
+  assert.equal(
+    rejectionSlice.includes('clearSingleClickCloseTimer('),
+    false,
+    'handleStage3NullRejection must never cancel a pending 1A 220ms single-click close timer',
+  );
+});
+
+test('v4.4.1 detectClickCandidateSync computes and forwards referencePageArea & physicalEdgeMask for >22% local / <12% page edge bubbles', async () => {
+  const { detectBubbles } = await corePromise;
+  const {
+    clearBubbleDetectionCache,
+    computeLocalRegionBounds,
+    detectClickCandidateSync,
+  } = await servicePromise;
+
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+
+  function installCanvasMock(pagesByImg) {
+    globalThis.document = {
+      createElement(tag) {
+        assert.equal(tag, 'canvas');
+        let canvasW = 0;
+        let canvasH = 0;
+        let buffer = new Uint8ClampedArray(0);
+        return {
+          get width() {
+            return canvasW;
+          },
+          set width(v) {
+            canvasW = v;
+            buffer = new Uint8ClampedArray(canvasW * canvasH * 4);
+          },
+          get height() {
+            return canvasH;
+          },
+          set height(v) {
+            canvasH = v;
+            buffer = new Uint8ClampedArray(canvasW * canvasH * 4);
+          },
+          getContext() {
+            return {
+              fillStyle: '#ffffff',
+              imageSmoothingEnabled: true,
+              imageSmoothingQuality: 'high',
+              fillRect(rx, ry, rw, rh) {
+                for (let y = Math.max(0, ry); y < Math.min(canvasH, ry + rh); y += 1) {
+                  for (let x = Math.max(0, rx); x < Math.min(canvasW, rx + rw); x += 1) {
+                    const p = (y * canvasW + x) * 4;
+                    buffer[p] = 255;
+                    buffer[p + 1] = 255;
+                    buffer[p + 2] = 255;
+                    buffer[p + 3] = 255;
+                  }
+                }
+              },
+              drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
+                const src = pagesByImg.get(img);
+                assert.ok(src, 'unexpected img passed to canvas.drawImage');
+                for (let y = 0; y < dh; y += 1) {
+                  const srcY = Math.min(src.height - 1, Math.max(0, Math.floor(sy + ((y + 0.5) * sh) / dh)));
+                  for (let x = 0; x < dw; x += 1) {
+                    const srcX = Math.min(src.width - 1, Math.max(0, Math.floor(sx + ((x + 0.5) * sw) / dw)));
+                    const sp = (srcY * src.width + srcX) * 4;
+                    const dp = ((dy + y) * canvasW + (dx + x)) * 4;
+                    buffer[dp] = src.rgba[sp];
+                    buffer[dp + 1] = src.rgba[sp + 1];
+                    buffer[dp + 2] = src.rgba[sp + 2];
+                    buffer[dp + 3] = src.rgba[sp + 3];
+                  }
+                }
+              },
+              getImageData(_x, _y, w, h) {
+                assert.equal(w, canvasW);
+                assert.equal(h, canvasH);
+                return { data: new Uint8ClampedArray(buffer) };
+              },
+            };
+          },
+        };
+      },
+    };
+    globalThis.window = {
+      innerWidth: 1600,
+      innerHeight: 2000,
+      getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+    };
+    globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  }
+
+  function makePageImg(label, width, height) {
+    return {
+      complete: true,
+      naturalWidth: width,
+      naturalHeight: height,
+      src: `blob:${label}`,
+      currentSrc: `blob:${label}`,
+      dataset: { readerPageSrc: `/pages/${label}` },
+      getAttribute: (name) => (name === 'src' ? `blob:${label}` : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width, height }),
+    };
+  }
+
+  try {
+    clearBubbleDetectionCache();
+    const pagesByImg = new Map();
+    installCanvasMock(pagesByImg);
+
+    // 1. Physical-edge bubble: >22% of the 960x960 local sync window, yet <12% of the 1200x1800 full page.
+    {
+      const fullW = 1200;
+      const fullH = 1800;
+      const rgba = createImage(fullW, fullH, 175);
+      // 480x460 bubble positioned near physical left edge (x=12): ~23.96% of 960x960 ROI, ~10.22% of 1200x1800 page.
+      fillRect(rgba, fullW, fullH, 12, 670, 480, 460, 250);
+      outlineRect(rgba, fullW, fullH, 6, 664, 492, 472, 6, 10);
+      drawText(rgba, fullW, fullH, 252, 900, 10, 8, 10);
+
+      const pageImg = makePageImg('sync-edge-ref-area', fullW, fullH);
+      pagesByImg.set(pageImg, { width: fullW, height: fullH, rgba });
+
+      const clickX = 252;
+      const clickY = 900;
+      const roi = computeLocalRegionBounds(clickX, clickY, fullW, fullH, 240, 480, 0.5);
+      assert.deepEqual(roi, { sx: 0, sy: 420, sw: 960, sh: 960 });
+
+      // Non-tautological check: running detectBubbles on the exact same 960x960 crop WITHOUT referencePageArea
+      // rejects this bubble because nearEdge && localAreaFraction (~24%) > 18%.
+      const localCrop = cropImage({ width: fullW, height: fullH, rgba }, roi);
+      assert.deepEqual(
+        detectBubbles(localCrop, { scoreThreshold: 0.36, allowSilent: false, readingDirection: 'rtl', maxCandidates: 32 }),
+        [],
+        'without referencePageArea, >22% local near-edge bubble must be rejected',
+      );
+
+      // detectClickCandidateSync computes & forwards referencePageArea + physicalEdgeMask so the bubble IS detected.
+      const hit = detectClickCandidateSync(pageImg, clickX, clickY, 'rtl');
+      assert.ok(hit && hit.bubbles.length >= 1, 'detectClickCandidateSync must detect >22% local / <12% full-page edge bubble');
+      const rect = hit.bubbles[hit.index].rect;
+      const expected = { x: 12, y: 670, w: 480, h: 460 };
+      assert.ok(iou(rect, expected) > 0.85, `sync edge bubble rect mismatch: ${JSON.stringify(rect)}`);
+      const localFraction = (rect.w * rect.h) / (roi.sw * roi.sh);
+      const pageFraction = (rect.w * rect.h) / (fullW * fullH);
+      assert.ok(localFraction > 0.22, `expected >22% local ROI area fraction, got ${localFraction}`);
+      assert.ok(pageFraction < 0.12, `expected <12% full-page area fraction, got ${pageFraction}`);
+    }
+
+    // 2. Non-physical interior ROI edge: 660x640 bubble (~21.55% of 1400x1400 page) sitting 22px inside the
+    //    ROI left border (non-physical edge -> physicalEdgeMask=0). Fails if physicalEdgeMask defaults to 15!
+    {
+      const fullW = 1400;
+      const fullH = 1400;
+      const rgba = createImage(fullW, fullH, 175);
+      fillRect(rgba, fullW, fullH, 242, 380, 660, 640, 250);
+      outlineRect(rgba, fullW, fullH, 236, 374, 672, 652, 6, 10);
+      drawText(rgba, fullW, fullH, 572, 700, 14, 10, 10);
+
+      const pageImg = makePageImg('sync-interior-phys-mask', fullW, fullH);
+      pagesByImg.set(pageImg, { width: fullW, height: fullH, rgba });
+
+      const clickX = 700;
+      const clickY = 700;
+      const roi = computeLocalRegionBounds(clickX, clickY, fullW, fullH, 240, 480, 0.5);
+      assert.deepEqual(roi, { sx: 220, sy: 220, sw: 960, sh: 960 });
+
+      // Non-tautological check: WITH referencePageArea but WITHOUT physicalEdgeMask (defaults to 15),
+      // nearEdge triggers on the non-physical ROI left border (22 < 960*0.08) and drops the >18% bubble!
+      const localCrop = cropImage({ width: fullW, height: fullH, rgba }, roi);
+      assert.deepEqual(
+        detectBubbles(localCrop, {
+          scoreThreshold: 0.36,
+          allowSilent: false,
+          readingDirection: 'rtl',
+          maxCandidates: 32,
+          referencePageArea: fullW * fullH,
+        }),
+        [],
+        'default physicalEdgeMask=15 would wrongly treat interior ROI border as physical edge and reject bubble',
+      );
+
+      // detectClickCandidateSync forwards physicalEdgeMask=0 so the interior bubble is cleanly detected!
+      const hit = detectClickCandidateSync(pageImg, clickX, clickY, 'rtl');
+      assert.ok(hit && hit.bubbles.length >= 1, 'detectClickCandidateSync must forward physicalEdgeMask=0 for interior ROI');
+      const rect = hit.bubbles[hit.index].rect;
+      const expected = { x: 242, y: 380, w: 660, h: 640 };
+      assert.ok(iou(rect, expected) > 0.85, `sync interior bubble rect mismatch: ${JSON.stringify(rect)}`);
+    }
+  } finally {
+    clearBubbleDetectionCache();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+  }
 });

@@ -696,21 +696,45 @@ internal object BubbleGeometry {
         canvasW: Int,
         canvasH: Int,
     ): Rect {
-        val rw = canvasRectEffective.width()
-        val rh = canvasRectEffective.height()
+        val leftD = canvasRectEffective.left.toDouble()
+        val topD = canvasRectEffective.top.toDouble()
+        val rightD = canvasRectEffective.right.toDouble()
+        val bottomD = canvasRectEffective.bottom.toDouble()
+        val rwD = rightD - leftD
+        val rhD = bottomD - topD
         if (effectiveW <= 0 || effectiveH <= 0 || canvasW <= 0 || canvasH <= 0 ||
-            !rw.isFinite() || !rh.isFinite() || rw <= 0f || rh <= 0f
+            !leftD.isFinite() || !topD.isFinite() || !rightD.isFinite() || !bottomD.isFinite() ||
+            !rwD.isFinite() || !rhD.isFinite() || rwD <= 0.0 || rhD <= 0.0
         ) {
             return Rect(0, 0, 0, 0)
         }
-        val validX0 = floor(((0f - canvasRectEffective.left) / rw) * canvasW.toFloat()).toInt().coerceIn(0, canvasW)
-        val validY0 = floor(((0f - canvasRectEffective.top) / rh) * canvasH.toFloat()).toInt().coerceIn(0, canvasH)
-        val validX1 = ceil(((effectiveW.toFloat() - canvasRectEffective.left) / rw) * canvasW.toFloat())
+        val pageLeft = max(0.0, leftD)
+        val pageTop = max(0.0, topD)
+        val pageRight = min(effectiveW.toDouble(), rightD)
+        val pageBottom = min(effectiveH.toDouble(), bottomD)
+        if (pageRight <= pageLeft || pageBottom <= pageTop) {
+            return Rect(0, 0, 0, 0)
+        }
+        // Mirror Web `computeModelValidPageBounds` 1:1: `floor(v + 0.5)` half-up rounding,
+        // `[0, size]` clamping, and a minimum 1px valid span whenever page and canvas overlap.
+        var validX0 = floor(((pageLeft - leftD) / rwD) * canvasW.toDouble() + 0.5)
+            .toInt()
+            .coerceIn(0, canvasW)
+        var validY0 = floor(((pageTop - topD) / rhD) * canvasH.toDouble() + 0.5)
+            .toInt()
+            .coerceIn(0, canvasH)
+        var validX1 = floor(((pageRight - leftD) / rwD) * canvasW.toDouble() + 0.5)
             .toInt()
             .coerceIn(validX0, canvasW)
-        val validY1 = ceil(((effectiveH.toFloat() - canvasRectEffective.top) / rh) * canvasH.toFloat())
+        var validY1 = floor(((pageBottom - topD) / rhD) * canvasH.toDouble() + 0.5)
             .toInt()
             .coerceIn(validY0, canvasH)
+        if (validX1 <= validX0) {
+            if (validX0 < canvasW) validX1 = validX0 + 1 else validX0 = max(0, canvasW - 1)
+        }
+        if (validY1 <= validY0) {
+            if (validY0 < canvasH) validY1 = validY0 + 1 else validY0 = max(0, canvasH - 1)
+        }
         return Rect(validX0, validY0, validX1, validY1)
     }
 

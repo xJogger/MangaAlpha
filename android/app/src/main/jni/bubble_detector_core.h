@@ -238,6 +238,26 @@ BubbleStatusC detectLocalBubbleRgba(
     BubbleCancelFn cancelFn,
     void* cancelCtx);
 
+/**
+ * Evaluates the Stage-1 white-bubble text & single-centered-symbol admission gate
+ * (1:1 parity with Web `BubbleDetectorCore.ts` `detectWhiteBubbles`):
+ *   - `silent != 0` passes unconditionally;
+ *   - Otherwise a bright white enclosed bubble with a single strictly detached
+ *     centered glyph (`meanLuma >= 210.0`, `rawNonInkMean >= 195.0`,
+ *     `borderClosure >= (borderTouch != 0 ? 0.72 : 0.65)`) is admitted BEFORE
+ *     checking `detachedTotal < 2 || textScore < 0.12`.
+ * Exposed for direct host verification of boundary closure and ordering parity.
+ */
+uint8_t bubbleStage1PassesWhiteTextGate(
+    uint8_t borderTouch,
+    uint8_t silent,
+    int32_t detachedTotal,
+    int32_t detachedCentered,
+    double textScore,
+    double meanLuma,
+    double rawNonInkMean,
+    double borderClosure);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

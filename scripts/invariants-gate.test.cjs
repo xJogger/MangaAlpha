@@ -636,10 +636,10 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /options\.physicalEdgeMask\s*!==\s*undefined/,
     'toWorkerDetectorOptions must explicitly forward physicalEdgeMask'
   );
-  const refMetricCalls = serviceCodeOnly.match(/\bcomputeReferencePageMetrics\s*\(/g) || [];
+  const refMetricCalls = serviceCodeOnly.match(/=\s*computeReferencePageMetrics\s*\(/g) || [];
   assert.ok(
-    refMetricCalls.length >= 4,
-    `BubbleDetectionService must call computeReferencePageMetrics across detectBand (+fallback), detectLocalForImage (+fallback), and detectClickCandidateSync (found ${refMetricCalls.length})`
+    refMetricCalls.length >= 5,
+    `BubbleDetectionService must call computeReferencePageMetrics across detectBand (+fallback), detectLocalForImage (+fallback), and detectClickCandidateSync (excluding definition, found ${refMetricCalls.length})`
   );
   const stickerEngineSrc = stripCLikeComments(
     fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8')
@@ -662,28 +662,100 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /computeClassicBubbleFallbackMask\s*\([\s\S]{0,240}?validBounds\s*,?\s*\)/,
     'renderNaturalBubbleSticker must pass validBounds into computeClassicBubbleFallbackMask'
   );
+  const magnifierCodeOnly = stripCLikeComments(magnifierSrcForGate);
+  const magnifierComponentIdx = magnifierCodeOnly.indexOf('export const ReaderBubbleMagnifier =');
+  assert.ok(magnifierComponentIdx >= 0, 'ReaderBubbleMagnifier.tsx must export ReaderBubbleMagnifier component');
+  const magnifierComponentBody = magnifierCodeOnly.slice(magnifierComponentIdx);
+  assert.equal(
+    /\bexport\s+function\s+(?:isNaturalStickerSessionVisible|resolveStage3RejectionAction|remapLastValidBubbleIndex)\b/.test(
+      magnifierComponentBody
+    ),
+    false,
+    'ReaderBubbleMagnifier component body slice must exclude helper export function definitions'
+  );
   assert.match(
-    magnifierSrcForGate,
+    magnifierComponentBody,
     /const\s+\[committedToken,\s*setCommittedToken\]\s*=\s*useState<string>\(\s*''\s*\)/,
     'ReaderBubbleMagnifier must gate first-click natural sticker visibility with session-level committedToken'
   );
   assert.match(
-    magnifierSrcForGate,
-    /isNaturalStickerSessionVisible\s*\(/,
-    'ReaderBubbleMagnifier must derive session visibility via isNaturalStickerSessionVisible'
+    magnifierComponentBody,
+    /const\s+isStickerSessionCommitted\s*=\s*isNaturalStickerSessionVisible\s*\(/,
+    'ReaderBubbleMagnifier component body must invoke isNaturalStickerSessionVisible() to derive isStickerSessionCommitted'
   );
   assert.match(
-    magnifierSrcForGate,
-    /resolveStage3RejectionAction\s*\(/,
-    'ReaderBubbleMagnifier must route Stage-3 stepping rejections through resolveStage3RejectionAction'
+    magnifierComponentBody,
+    /=\s*resolveStage3RejectionAction\s*\(/,
+    'ReaderBubbleMagnifier component body must invoke resolveStage3RejectionAction() for Stage-3 stepping rejections'
   );
-  const rejectionFnIdx = magnifierSrcForGate.indexOf('const handleStage3NullRejection =');
+  assert.match(
+    magnifierComponentBody,
+    /const\s+lastValidBubbleRef\s*=\s*useRef<BubbleCandidate\s*\|\s*null>\(\s*null\s*\)/,
+    'ReaderBubbleMagnifier component body must retain lastValidBubbleRef alongside lastValidIndexRef'
+  );
+  assert.match(
+    magnifierComponentBody,
+    /=\s*remapLastValidBubbleIndex\s*\(/,
+    'ReaderBubbleMagnifier component body must remap lastValidIndexRef via remapLastValidBubbleIndex() on list swap'
+  );
+  const backdropIdx = magnifierComponentBody.indexOf('data-reader-bubble-backdrop="true"');
+  assert.ok(backdropIdx >= 0, 'ReaderBubbleMagnifier must render data-reader-bubble-backdrop="true"');
+  const backdropSxIdx = magnifierComponentBody.indexOf('sx={{', backdropIdx);
+  const backdropSx = extractBalancedBlockFrom(magnifierComponentBody, backdropSxIdx + 4);
+  assert.ok(backdropSx, 'ReaderBubbleMagnifier backdrop sx block must have balanced braces');
+  assert.match(
+    backdropSx,
+    /opacity:\s*isStickerSessionCommitted\s*\?\s*1\s*:\s*0/,
+    'ReaderBubbleMagnifier backdrop sx must bind opacity to isStickerSessionCommitted'
+  );
+  assert.match(
+    backdropSx,
+    /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/,
+    'ReaderBubbleMagnifier backdrop sx must bind pointerEvents to isStickerSessionCommitted'
+  );
+  const sourceBoxIdx = magnifierComponentBody.indexOf('data-reader-bubble-source="true"');
+  assert.ok(sourceBoxIdx >= 0, 'ReaderBubbleMagnifier must render data-reader-bubble-source="true"');
+  const sourceBoxSxIdx = magnifierComponentBody.indexOf('sx={{', sourceBoxIdx);
+  const sourceBoxSx = extractBalancedBlockFrom(magnifierComponentBody, sourceBoxSxIdx + 4);
+  assert.ok(sourceBoxSx, 'ReaderBubbleMagnifier source highlight sx block must have balanced braces');
+  assert.match(
+    sourceBoxSx,
+    /opacity:\s*isStickerSessionCommitted\s*\?/,
+    'ReaderBubbleMagnifier source highlight sx must bind opacity to isStickerSessionCommitted'
+  );
+  const capsuleRadiusIdx = magnifierComponentBody.indexOf("borderRadius: '999px'");
+  assert.ok(capsuleRadiusIdx >= 0, 'ReaderBubbleMagnifier must render natural sticker bottom capsule bar');
+  const capsuleSxIdx = magnifierComponentBody.lastIndexOf('sx={{', capsuleRadiusIdx);
+  assert.ok(capsuleSxIdx >= 0 && capsuleSxIdx < capsuleRadiusIdx, 'ReaderBubbleMagnifier capsule sx must wrap borderRadius: 999px');
+  const capsuleSx = extractBalancedBlockFrom(magnifierComponentBody, capsuleSxIdx + 4);
+  assert.ok(capsuleSx, 'ReaderBubbleMagnifier bottom capsule sx block must have balanced braces');
+  assert.match(
+    capsuleSx,
+    /opacity:\s*isStickerSessionCommitted\s*\?\s*0\.92\s*:\s*0/,
+    'ReaderBubbleMagnifier bottom capsule sx must bind opacity to isStickerSessionCommitted'
+  );
+  assert.match(
+    capsuleSx,
+    /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/,
+    'ReaderBubbleMagnifier bottom capsule sx must bind pointerEvents to isStickerSessionCommitted'
+  );
+  const rejectionFnIdx = magnifierComponentBody.indexOf('const handleStage3NullRejection =');
   assert.ok(rejectionFnIdx >= 0, 'ReaderBubbleMagnifier must define handleStage3NullRejection');
   const rejectionFnBody = extractBalancedBlockFrom(
-    magnifierSrcForGate,
-    magnifierSrcForGate.indexOf('{', rejectionFnIdx)
+    magnifierComponentBody,
+    magnifierComponentBody.indexOf('{', rejectionFnIdx)
   );
   assert.ok(rejectionFnBody, 'handleStage3NullRejection must have balanced braces');
+  assert.match(
+    rejectionFnBody,
+    /syncLastValidAnchorToList\s*\(/,
+    'handleStage3NullRejection must defensively remap lastValidIndexRef when bubbles list changed'
+  );
+  assert.match(
+    rejectionFnBody,
+    /=\s*resolveStage3RejectionAction\s*\(/,
+    'handleStage3NullRejection must invoke resolveStage3RejectionAction()'
+  );
   assert.equal(
     rejectionFnBody.includes('clearSingleClickCloseTimer('),
     false,

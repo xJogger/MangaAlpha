@@ -592,6 +592,29 @@ export function resolveStage3RejectionAction(ctx: Stage3RejectionContext): Stage
     return { action: 'close' };
 }
 
+/**
+ * Remaps the last committed valid bubble anchor into a replaced `bubbles` list
+ * (e.g. when `refineWithFullPage` swaps local sync candidates for full-page scan
+ * results, or at `handleStage3NullRejection` entry after a list change).
+ * Prefers exact object identity, then relocates via `findBubbleAt` using the
+ * anchor rect center so post-refine Stage-3 `null` stays on the original valid
+ * bubble instead of landing on a stale index or falsely calling `close()`.
+ */
+export function remapLastValidBubbleIndex(
+    bubbles: BubbleCandidate[],
+    lastValidBubble: Pick<BubbleCandidate, 'rect'> | null | undefined,
+    toleranceNatural = 24,
+): number {
+    if (!lastValidBubble || bubbles.length === 0) return -1;
+    const exactIndex = bubbles.indexOf(lastValidBubble as BubbleCandidate);
+    if (exactIndex >= 0) return exactIndex;
+    const centerX = lastValidBubble.rect.x + lastValidBubble.rect.w / 2;
+    const centerY = lastValidBubble.rect.y + lastValidBubble.rect.h / 2;
+    if (!Number.isFinite(centerX) || !Number.isFinite(centerY)) return -1;
+    const hit = findBubbleAt(bubbles, centerX, centerY, toleranceNatural);
+    return hit ? bubbles.indexOf(hit) : -1;
+}
+
 function queryPrefersReducedMotion(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -652,6 +675,8 @@ export const ReaderBubbleMagnifier = ({
     const committedTokenRef = useRef<string>('');
     const stepDirRef = useRef<-1 | 0 | 1>(0);
     const lastValidIndexRef = useRef<number>(-1);
+    const lastValidBubbleRef = useRef<BubbleCandidate | null>(null);
+    const lastValidBubblesRef = useRef<BubbleCandidate[] | null>(null);
     const rejectedIndicesRef = useRef<{
         token: string;
         bubbles: BubbleCandidate[] | null;
@@ -690,6 +715,8 @@ export const ReaderBubbleMagnifier = ({
             committedTokenRef.current = '';
             stepDirRef.current = 0;
             lastValidIndexRef.current = -1;
+            lastValidBubbleRef.current = null;
+            lastValidBubblesRef.current = null;
             rejectedIndicesRef.current = { token, bubbles, indices: new Set<number>() };
             setCommittedToken('');
         },
@@ -722,17 +749,39 @@ export const ReaderBubbleMagnifier = ({
         [clearSingleClickCloseTimer],
     );
 
-    const refineWithFullPage = useCallback((initial: OpenPopup) => {
-        detectForImage(initial.img, {
-            priority: 'high',
-            readingDirection: getBubbleReadingDirection(directionRef.current),
-        })
-            .then((bubbles) => {
-                if (bubbles.length === 0) return;
-                setPopup((current) => resolveRefinedPopupState(current, initial, bubbles, 24));
-            })
-            .catch(() => {});
+    const syncLastValidAnchorToList = useCallback((token: string, bubbles: BubbleCandidate[]) => {
+        if (committedTokenRef.current !== token) return;
+        const anchorBubble = lastValidBubbleRef.current;
+        if (!anchorBubble) return;
+        if (lastValidBubblesRef.current === bubbles) return;
+        const remapped = remapLastValidBubbleIndex(bubbles, anchorBubble, 24);
+        lastValidIndexRef.current = remapped;
+        lastValidBubblesRef.current = bubbles;
+        if (remapped >= 0 && remapped < bubbles.length) {
+            lastValidBubbleRef.current = bubbles[remapped];
+        }
     }, []);
+
+    const refineWithFullPage = useCallback(
+        (initial: OpenPopup) => {
+            detectForImage(initial.img, {
+                priority: 'high',
+                readingDirection: getBubbleReadingDirection(directionRef.current),
+            })
+                .then((bubbles) => {
+                    if (bubbles.length === 0) return;
+                    setPopup((current) => {
+                        const refined = resolveRefinedPopupState(current, initial, bubbles, 24);
+                        if (refined && current && refined !== current && refined.bubbles !== current.bubbles) {
+                            syncLastValidAnchorToList(refined.token, refined.bubbles);
+                        }
+                        return refined;
+                    });
+                })
+                .catch(() => {});
+        },
+        [syncLastValidAnchorToList],
+    );
 
     const stepBubble = useCallback(
         (delta: number) => {
@@ -771,11 +820,20 @@ export const ReaderBubbleMagnifier = ({
                             indices: new Set<number>(),
                         };
                         if (committedTokenRef.current === nextPopup.token) {
-                            lastValidIndexRef.current = moveBubbleSelection(
+                            const fallbackAnchor = moveBubbleSelection(
                                 nextPopup.index,
                                 -delta,
                                 nextPopup.bubbles.length,
                             );
+                            const remappedAnchor = remapLastValidBubbleIndex(
+                                nextPopup.bubbles,
+                                lastValidBubbleRef.current,
+                                24,
+                            );
+                            const anchorIndex = remappedAnchor >= 0 ? remappedAnchor : fallbackAnchor;
+                            lastValidIndexRef.current = anchorIndex;
+                            lastValidBubbleRef.current = nextPopup.bubbles[anchorIndex] ?? lastValidBubbleRef.current;
+                            lastValidBubblesRef.current = nextPopup.bubbles;
                         }
                         setPopup(
                             (latest) =>
@@ -819,6 +877,7 @@ export const ReaderBubbleMagnifier = ({
 
     const handleStage3NullRejection = useCallback(
         (activePopup: OpenPopup): boolean => {
+            syncLastValidAnchorToList(activePopup.token, activePopup.bubbles);
             const rejected = getRejectedIndicesForToken(activePopup.token, activePopup.bubbles);
             const decision = resolveStage3RejectionAction({
                 currentIndex: activePopup.index,
@@ -852,7 +911,7 @@ export const ReaderBubbleMagnifier = ({
             );
             return true;
         },
-        [getRejectedIndicesForToken],
+        [getRejectedIndicesForToken, syncLastValidAnchorToList],
     );
 
     const openFromClick = useCallback(
@@ -1026,6 +1085,8 @@ export const ReaderBubbleMagnifier = ({
             committedTokenRef.current = '';
             stepDirRef.current = 0;
             lastValidIndexRef.current = -1;
+            lastValidBubbleRef.current = null;
+            lastValidBubblesRef.current = null;
             setBubbleMagnifierEnabled(false);
             cancelBubbleDetection();
         },
@@ -1756,6 +1817,8 @@ export const ReaderBubbleMagnifier = ({
             activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
             committedTokenRef.current = popup.token;
             lastValidIndexRef.current = popup.index;
+            lastValidBubbleRef.current = popup.bubbles[popup.index] ?? bubble;
+            lastValidBubblesRef.current = popup.bubbles;
             stepDirRef.current = 0;
             setCommittedToken(popup.token);
             setStickerMetrics({

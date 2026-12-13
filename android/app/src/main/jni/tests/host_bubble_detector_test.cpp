@@ -2390,6 +2390,92 @@ static bool testDefaultAllowSilentZeroRejectsHollowCircleKeepsSingleSymbol() {
     return true;
 }
 
+// 35. Stage-1 single-centered-symbol 1:1 parity with Web:
+//     non-border-touching allows 0.65 <= borderClosure < 0.72 (and bypasses text.score < 0.12),
+//     while border-touching gaps strictly still require borderClosure >= 0.72.
+static bool testStage1SingleCenteredSymbolClosureAndScoreOrderParity() {
+    // 1) Direct Stage-1 gate assertions: non-border-touching (bt == 0) single centered symbol
+    //    with 0.65 <= borderClosure < 0.72 MUST pass regardless of textScore < 0.12 vs >= 0.12.
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.22, 240.0, 232.0, 0.65) == 1u,
+          "bt=0 single centered symbol at exact borderClosure=0.65 must be admitted");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.22, 240.0, 232.0, 0.68) == 1u,
+          "bt=0 single centered symbol at borderClosure=0.68 (< 0.72) must be admitted");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.08, 240.0, 232.0, 0.68) == 1u,
+          "bt=0 single centered symbol at borderClosure=0.68 with textScore=0.08 < 0.12 must bypass score gate (Web 1:1)");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.08, 240.0, 232.0, 0.719) == 1u,
+          "bt=0 single centered symbol at borderClosure=0.719 with textScore < 0.12 must be admitted");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.22, 240.0, 232.0, 0.649) == 0u,
+          "bt=0 single centered symbol below borderClosure=0.65 must be rejected");
+
+    // 2) Border-touching (bt != 0) gaps MUST still require borderClosure >= 0.72.
+    const uint8_t edgeMasks[4] = {1u, 2u, 4u, 8u};
+    for (int i = 0; i < 4; ++i) {
+        CHECK(bubbleStage1PassesWhiteTextGate(edgeMasks[i], 0u, 1, 1, 0.22, 240.0, 232.0, 0.68) == 0u,
+              "bt=%u single centered symbol at borderClosure=0.68 must be rejected (< 0.72)", edgeMasks[i]);
+        CHECK(bubbleStage1PassesWhiteTextGate(edgeMasks[i], 0u, 1, 1, 0.22, 240.0, 232.0, 0.719) == 0u,
+              "bt=%u single centered symbol at borderClosure=0.719 must be rejected (< 0.72)", edgeMasks[i]);
+        CHECK(bubbleStage1PassesWhiteTextGate(edgeMasks[i], 0u, 1, 1, 0.08, 240.0, 232.0, 0.72) == 1u,
+              "bt=%u single centered symbol at borderClosure=0.72 must be admitted", edgeMasks[i]);
+    }
+
+    // 3) Negative guardrails: multi-stroke with low score, off-center single stroke, or dim interior.
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 2, 1, 0.11, 240.0, 232.0, 0.95) == 0u,
+          "multi-stroke bubble with textScore=0.11 < 0.12 and silent=0 must be rejected");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 2, 1, 0.12, 240.0, 232.0, 0.95) == 1u,
+          "multi-stroke bubble with textScore=0.12 must be admitted");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 0, 0.25, 240.0, 232.0, 0.95) == 0u,
+          "single off-center stroke must be rejected");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.25, 209.0, 232.0, 0.95) == 0u,
+          "single centered stroke with meanLuma=209 < 210 must be rejected");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 0u, 1, 1, 0.25, 240.0, 194.0, 0.95) == 0u,
+          "single centered stroke with rawNonInkMean=194 < 195 must be rejected");
+    CHECK(bubbleStage1PassesWhiteTextGate(0u, 1u, 0, 0, 0.0, 200.0, 180.0, 0.85) == 1u,
+          "explicit silent=1 must still bypass text gate");
+
+    // 4) End-to-end detectBubblesRgba verification of Web 1:1 text.score < 0.12 bypass:
+    //    Tall narrow bright white bubble (interior ~108x348, area ~30,000, candidateAspect ~0.31)
+    //    with a single centered thin horizontal dash (10x3, textAspect ~3.33 -> textAspectScore == 0,
+    //    density ~0.001 -> text.score ~0.118 < 0.12!). Must be detected under default allowSilent=0.
+    TestImage tallDash;
+    CHECK(tallDash.init(700, 700, 248), "tallDash init failed");
+    tallDash.ellipse(350, 350, 60, 180, 10, 5);
+    tallDash.fillRect(345, 349, 10, 3, 10);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(tallDash.rgba, tallDash.width, tallDash.height, tallDash.stride,
+                            700.0f, 700.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "tallDash detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "tall narrow single-centered-dash bubble (text.score < 0.12) must be detected (Web 1:1), got count=%d",
+          count);
+
+    // 5) End-to-end border-touching left-bleed single-centered-symbol bubble vs broken border-touching gap:
+    TestImage bleedSingle;
+    CHECK(bleedSingle.init(600, 480, 248), "bleedSingle init failed");
+    // Left-bleed oval sliced at x=0 with intact black outline on top/right/bottom and 1 centered glyph.
+    bleedSingle.ellipse(24, 240, 96, 86, 10, 6);
+    bleedSingle.fillRect(52, 231, 10, 18, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(bleedSingle.rgba, bleedSingle.width, bleedSingle.height, bleedSingle.stride,
+                            600.0f, 480.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "bleedSingle detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "intact left-bleed single-centered-symbol bubble must be detected, got count=%d", count);
+
+    // Open a wide gap in the right outline so the border-touching bubble leaks into the page margin -> rejected!
+    bleedSingle.fillRect(108, 200, 24, 80, 248);
+    count = 0;
+    CHECK(detectBubblesRgba(bleedSingle.rgba, bleedSingle.width, bleedSingle.height, bleedSingle.stride,
+                            600.0f, 480.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "bleedSingle broken-gap detect failed");
+    CHECK(count == 0,
+          "border-touching single-symbol region with broken outline gap must be rejected, got count=%d", count);
+
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -2437,6 +2523,7 @@ int main() {
     runTest("1d_edge_medium_large_bubble_and_long_strip_small_bubble_cap", test1DEdgeMediumLargeBubbleAndLongStripSmallBubbleCap);
     runTest("1e_white_page_margins_and_bottom_page_number_zero_fp", test1EWhitePageMarginsAndBottomPageNumberZeroFalsePositives);
     runTest("default_allow_silent_zero_rejects_hollow_keeps_single_symbol", testDefaultAllowSilentZeroRejectsHollowCircleKeepsSingleSymbol);
+    runTest("stage1_single_centered_symbol_closure_and_score_order_parity", testStage1SingleCenteredSymbolClosureAndScoreOrderParity);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;
