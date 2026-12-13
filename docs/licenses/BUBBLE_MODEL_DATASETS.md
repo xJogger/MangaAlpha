@@ -2,11 +2,11 @@
 
 MangaAlpha's built-in **Natural In-Place Speech Bubble Sticker Zoom** feature ships an independently trained, compact neural segmentation weight file:
 
-- **Model artifact**: `web/reader/public/models/bubble_micro_unet_v1.mabm` (and standard Android edition asset)
-- **Architecture**: `BubbleMicroUNet v1` (14-stage depthwise-separable U-Net, `256×256×4` input)
-- **Artifact footprint**: `215,772` bytes (`210.7 KiB`, FP16 weights + FP32 biases, IEEE CRC32 `0x3eb94a10`)
+- **Model artifact**: `web/reader/public/models/bubble_micro_unet_v2.mabm` (and standard Android edition asset)
+- **Architecture**: `BubbleMicroUNet v2` (10-stage / 33-conv depthwise-separable residual U-Net with `d=2` dilated bottleneck & full-res `256×256` refinement, `256×256×4` input with dual-scale tap heatmap)
+- **Artifact footprint**: `221,508` bytes (`216.3 KiB`, FP16 weights + FP32 biases, IEEE CRC32 `0x950ad138`)
 
-> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained `210.7 KiB` neural network parameter file (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
+> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained `216.3 KiB` neural network parameter file (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
 
 ---
 

@@ -10,9 +10,10 @@
 #define MANGAALPHA_BUBBLE_MICRO_UNET_CORE_H_
 
 // 100% pure C++17 zero-STL, zero-exception, zero-RTTI, zero-JNI/Android
-// BubbleMicroUNet v1 inference core, Fast Guided Filter, contour drop-shadow,
-// e-ink pure B&W moat/outline sticker composer, and upgraded classic CV
-// zero-weight fallback mask kernel.
+// BubbleMicroUNet v2 inference core, Stage-3 barrier neck-cut & anti-sieve gate,
+// Fast Guided Filter, Stage-4 white-core shave & AA-preserving hole fill,
+// contour drop-shadow, e-ink pure B&W moat/outline sticker composer, and
+// upgraded classic CV zero-weight fallback mask kernel.
 
 #include "bubble_detector_core.h"
 
@@ -23,14 +24,17 @@
 extern "C" {
 #endif
 
-static const size_t BUBBLE_MABM_FILE_BYTES = 215772u;
+static const size_t BUBBLE_MABM_FILE_BYTES = 221508u;
 static const size_t BUBBLE_MABM_HEADER_BYTES = 64u;
-static const uint32_t BUBBLE_MABM_VERSION = 1u;
-static const uint32_t BUBBLE_MABM_ARCH_ID = 1u;
+static const uint32_t BUBBLE_MABM_VERSION = 2u;
+static const uint32_t BUBBLE_MABM_ARCH_ID = 2u;
 static const uint32_t BUBBLE_MABM_INPUT_SIZE = 256u;
-static const uint32_t BUBBLE_MABM_WEIGHT_COUNT = 103924u;
-static const uint32_t BUBBLE_MABM_BIAS_COUNT = 1965u;
-static const float BUBBLE_MABM_TAP_SIGMA = 28.0f;
+static const uint32_t BUBBLE_MABM_WEIGHT_COUNT = 106512u;
+static const uint32_t BUBBLE_MABM_BIAS_COUNT = 2105u;
+static const float BUBBLE_MABM_TAP_SIGMA_NEAR = 10.0f;
+static const float BUBBLE_MABM_TAP_SIGMA_FAR = 30.0f;
+static const float BUBBLE_MABM_TAP_WEIGHT_NEAR = 0.60f;
+static const float BUBBLE_MABM_TAP_WEIGHT_FAR = 0.40f;
 
 struct BubbleMicroUNetModelC {
     float* weights;  // length BUBBLE_MABM_WEIGHT_COUNT when loaded
@@ -40,11 +44,11 @@ struct BubbleMicroUNetModelC {
 };
 
 struct BubbleMicroUNetArenaC {
-    float* bufSkip;   // 1,048,576 floats (shared s1+s2+s3, reused for refine 16@256)
-    float* workA;     // 393,216 floats
-    float* workB;     // 393,216 floats
-    float* upPlane;   // 65,536 floats (single 256x256 upsampled channel)
-    float* dwPlane;   // 65,536 floats (single 256x256 depthwise channel)
+    float* bufSkip;   // 1,736,704 floats (s0+s1+s2+s3, reused for refine_res1 24@256)
+    float* workA;     // 1,572,864 floats (24@256 max)
+    float* workB;     //   393,216 floats (24@128 max)
+    float* upPlane;   //    65,536 floats (single 256x256 upsampled channel)
+    float* dwPlane;   //    65,536 floats (single 256x256 depthwise channel)
     uint8_t allocated;
 };
 
@@ -54,6 +58,7 @@ struct BubbleMaskBoundsC {
     int32_t maxX;  // exclusive, <= 256
     int32_t maxY;  // exclusive, <= 256
     int32_t area;
+    uint8_t isDarkBubble;  // 1 if Stage-3 classified bubble as dark/deep-gray, 0 otherwise
 };
 
 /** Standard IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320). */
@@ -69,9 +74,9 @@ void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model);
 void bubbleMicroUNetModelFree(BubbleMicroUNetModelC* model);
 
 /**
- * Validates .mabm v1 binary (exact length 215,772 B, magic "MABM", version 1,
- * arch 1, inputSize 256, weightCount 103,924, biasCount 1,965, CRC32 over
- * bytes[64..215771], finite FP16/FP32 values) and unpacks weights/biases into
+ * Validates .mabm v2 binary (exact length 221,508 B, magic "MABM", version 2,
+ * arch 2, inputSize 256, weightCount 106,512, biasCount 2,105, CRC32 over
+ * bytes[64..221507], finite FP16/FP32 values) and unpacks weights/biases into
  * `model`. On any validation/allocation failure, leaves `model` cleanly unloaded
  * and returns a negative BubbleStatusC.
  */
@@ -92,7 +97,8 @@ BubbleStatusC bubbleMicroUNetArenaEnsure(BubbleMicroUNetArenaC* arena);
 /**
  * Builds the [4, 256, 256] planar CHW float32 input tensor from a 256x256
  * premultiplied RGBA_8888 ROI crop (unpremultiplied onto white paper) plus
- * Gaussian tap channel exp(-((x-tx)^2+(y-ty)^2)/(2*28^2)).
+ * dual-scale Gaussian tap channel:
+ *   0.60 * exp(-d^2 / (2 * 10^2)) + 0.40 * exp(-d^2 / (2 * 30^2)).
  */
 BubbleStatusC bubbleBuildMicroUNetInputRgba256(
     const uint8_t* rgba256,
@@ -103,7 +109,27 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
     float* outInput4x256x256);
 
 /**
- * Runs the exact 14-stage BubbleMicroUNet forward pass:
+ * Runs a single BubbleMicroUNet v2 DSResBlock(ch, dilation):
+ *   y = SiLU(DWConv3x3(x, stride=1, pad=dilation, dilation=dilation))
+ *   h = PWConv1x1_Linear(y)
+ *   out = SiLU(x + h)
+ * Exposed for direct host verification of dilated zero-padding boundary semantics.
+ */
+BubbleStatusC bubbleMicroUNetRunDSResBlock(
+    const float* x,
+    int32_t ch,
+    int32_t h,
+    int32_t w,
+    int32_t dilation,
+    const float* dwW,
+    const float* dwB,
+    const float* pwW,
+    const float* pwB,
+    float* dwPlaneScratch,
+    float* out);
+
+/**
+ * Runs the exact 10-stage / 33-conv BubbleMicroUNet v2 forward pass:
  *   input4x256x256: [4, 256, 256] float32 in [0, 1]
  *   outProb256x256: [256, 256] float32 probability in [0, 1]
  *
@@ -142,8 +168,9 @@ BubbleStatusC predictClassicBubbleMask256(
 
 /**
  * Isolates the foreground bubble component nearest (tapX256, tapY256) in
- * `inOutProb256x256` (zeroing unrelated distant bubbles inside the same ROI
- * when `suppressForeign != 0`) and writes tight bounds [minX, maxX) x [minY, maxY).
+ * `inOutProb256x256` (enforcing Stage-3 6-rule anti-sieve quality gates and
+ * zeroing unrelated distant bubbles when `suppressForeign != 0`) and writes
+ * tight bounds [minX, maxX) x [minY, maxY).
  */
 BubbleStatusC extractTightBubbleBounds256(
     float* inOutProb256x256,
@@ -153,6 +180,47 @@ BubbleStatusC extractTightBubbleBounds256(
     int32_t marginPx,
     uint8_t suppressForeign,
     BubbleMaskBoundsC* outBounds);
+
+/**
+ * Stage-3 barrier-aware tight bubble isolation (2A black-line neck cutoff for
+ * touching neighbor bubbles while preserving white-merged twin bubbles) +
+ * 6-rule anti-sieve false-positive quality gating.
+ *
+ * - `guideRgba256`: optional 256x256 premultiplied RGBA guide pixels (stride >= 1024).
+ * - `isDarkBubble`: 0 = light bubble (enable luma < 142 barrier neck-cut),
+ *   1 = dark bubble (bypass light barrier), 2 = auto-detect from `guideRgba256`.
+ * - Returns BUBBLE_STATUS_NOT_FOUND if any of the 6 quality gates fails:
+ *   preFillSolidity >= 0.68, filledArea >= 320, meanProb >= 0.62,
+ *   highConfRatio(>= 0.75) >= 0.40, fillToBox >= 0.34, compactness >= 0.12.
+ */
+BubbleStatusC extractTightBubbleBoundsWithBarrier256(
+    float* inOutProb256x256,
+    const uint8_t* guideRgba256,
+    int32_t guideStrideBytes,
+    uint8_t invertLuma,
+    uint8_t isDarkBubble,
+    float tapX256,
+    float tapY256,
+    float probThreshold,
+    int32_t marginPx,
+    uint8_t suppressForeign,
+    BubbleMaskBoundsC* outBounds);
+
+/**
+ * Stage-4 post-guided-filter alpha refinement:
+ *   1. White-core distance-anchored shaving of external dark hair/sofa/panel spikes
+ *      (strictly bypassed when `isDarkBubble != 0` so bold white text inside dark
+ *      thought bubbles never shaves the dark outer rim).
+ *   2. Exterior-flood interior hole fill strictly preserving outer 180..254 AA pixels.
+ */
+BubbleStatusC refineStickerAlphaStage4(
+    const float* guideLuma01,
+    uint8_t* inOutAlphaU8,
+    int32_t width,
+    int32_t height,
+    uint8_t isDarkBubble,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx);
 
 /**
  * Fast O(1)-per-pixel separable clamp-to-edge Guided Filter matching
@@ -250,6 +318,7 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
     int32_t einkMoatRadiusPx,
     int32_t einkBorderRadiusPx,
     uint8_t einkMode,
+    uint8_t isDarkBubble,
     BubbleCancelFn cancelFn,
     void* cancelCtx);
 

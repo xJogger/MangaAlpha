@@ -61,8 +61,10 @@ import kotlin.math.roundToInt
  *      (`dampingRatio = 0.82f, stiffness = 680f`, ~180ms settle) to the minimal-shift safe center.
  *    - E-ink (`einkMode == true`) renders at `0ms` with zero animation, `shadowBitmap == null`,
  *      zero translucency, and pure `#FFFFFF` moat + `#000000` contour.
- * 3. **Gestures**: tap another bubble -> 1-step direct switch; double-tap sticker -> `1.95x <-> 2.5x`;
- *    tap sticker/blank or press Back -> dismiss and consume input (never triggers accidental page turn).
+ * 3. **1A Deterministic Gestures**: any single tap on backdrop or sticker (or Back) unconditionally
+ *    dismisses and consumes input (never triggers accidental page turn); double-tap sticker toggles
+ *    `1.95x <-> 2.5x`; backdrop forwards optional [onBackdropLongPress] (wired only in
+ *    `LONG_PRESS_BUBBLE` mode) for 1-step direct switch when long-pressing another genuine bubble.
  */
 @Composable
 internal fun NaturalBubbleStickerOverlay(
@@ -75,6 +77,7 @@ internal fun NaturalBubbleStickerOverlay(
     agslImageModifier: Modifier = Modifier,
     rgbaOverlay: (@Composable () -> Unit)? = null,
     applyMaskedRgbaOnAgsl: Boolean = false,
+    onBackdropLongPress: ((Offset) -> Unit)? = null,
 ) {
     BackHandler(enabled = state != null, onBack = onDismiss)
     if (state == null) return
@@ -150,8 +153,11 @@ internal fun NaturalBubbleStickerOverlay(
             .fillMaxSize()
             .testTag("natural_bubble_sticker_backdrop")
             .background(if (einkMode) Color.Transparent else Color.Black.copy(alpha = 0.16f))
-            .pointerInput(state.sessionId) {
-                detectTapGestures(onTap = onBackdropTap)
+            .pointerInput(state.sessionId, onBackdropLongPress != null) {
+                detectTapGestures(
+                    onTap = onBackdropTap,
+                    onLongPress = onBackdropLongPress,
+                )
             },
     ) {
         Box(

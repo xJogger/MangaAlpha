@@ -795,10 +795,13 @@ test('Pro-Test-3: pagehide prefers navigator.sendBeacon to /read-progress/beacon
   assert.equal(payload.completed, false);
   assert.match(payload.writerId, /^[a-f0-9]{32}$/);
   assert.ok(Number.isSafeInteger(payload.sequence) && payload.sequence >= 1);
-  assert.equal(
-    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader'),
-    undefined,
-    'accepted sendBeacon while online must clear localStorage pending progress to prevent stale replays',
+  const queuedAfterBeacon = JSON.parse(
+    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || '{}',
+  );
+  assert.equal(queuedAfterBeacon.B1?.page, 5);
+  assert.ok(
+    Number(queuedAfterBeacon.B1?.beaconQueuedAt) > 0,
+    'accepted sendBeacon stamps beaconQueuedAt instead of deleting localStorage draft immediately (Road-2 / Rev44-P1-4)',
   );
 
   // 2. When sendBeacon returns false, pagehide falls back cleanly to keepalive fetch PATCH.
@@ -843,16 +846,19 @@ test('Pro-Test-3 offline guard: navigator.onLine === false still sends beacon fo
   const retained = JSON.parse(retainedRaw);
   assert.equal(retained.B1.page, 5);
 
-  // 2. Online (navigator.onLine === true): sendBeacon clears localStorage pending record.
+  // 2. Online (navigator.onLine === true): sendBeacon retains draft with updated page & beaconQueuedAt grace marker.
   nav.onLine = true;
   harness.bridge.recordViewportPage(7, 6, false);
   harness.window.dispatchEvent(new Event('pagehide'));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(beacons.length, 2);
-  assert.equal(
-    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader'),
-    undefined,
-    'online sendBeacon must clear localStorage pending progress',
+  const onlineQueued = JSON.parse(
+    harness.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || '{}',
+  );
+  assert.equal(onlineQueued.B1?.page, 7);
+  assert.ok(
+    Number(onlineQueued.B1?.beaconQueuedAt) > 0,
+    'online sendBeacon stamps beaconQueuedAt so failed 502/409 beacon never drops the last page',
   );
 });
 
@@ -1461,4 +1467,103 @@ test('built reader integrates EPUBUnsupportedCard and reactive per-chapter readi
   const settingsHook = fs.readFileSync(path.join(readerBuild, 'src/features/reader/hooks/useReaderSetSettingsState.ts'), 'utf8');
   assert.match(settingsHook, /KomgaHostBridge\.subscribeChapterDirection/);
   assert.match(settingsHook, /KomgaHostBridge\.resolveEffectiveReadingDirection/);
+});
+
+test('KomgaHostBridge P1-1: records serverBaselineUpdatedAt and serverClockOffsetMs, survives +60s NAS skew, and sends baseline header on replay', async () => {
+  const browserNow = Date.now();
+  const nasNow = browserNow + 60_000;
+  const initialBaseline = new Date(nasNow - 5_000).toISOString();
+  const afterOnlineWrite = new Date(nasNow).toISOString();
+  const nasDateHeader = new Date(nasNow).toUTCString();
+  let failPatches = false;
+  const hHeaders = { 'X-FK115-User-Id': 'reader', Date: nasDateHeader };
+
+  const h = readerNavHarness({
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === '/api/v1/series/S1') return Response.json({ id: 'S1', name: 'Skew Series', booksCount: 1 }, { headers: hHeaders });
+      if (url === '/api/v1/books/B1') {
+        return Response.json({
+          id: 'B1',
+          seriesId: 'S1',
+          name: 'Vol 1.cbz',
+          readerSourceOrder: 1,
+          media: { pagesCount: 30 },
+          readProgress: { page: 5, completed: false, lastModified: initialBaseline },
+        }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B1/pages') {
+        return Response.json(Array.from({ length: 30 }, (_, i) => ({ number: i + 1 })), { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B1/read-progress' && init?.method === 'PATCH') {
+        if (failPatches) return new Response(null, { status: 503 });
+        return new Response(null, {
+          status: 204,
+          headers: { ...hHeaders, 'X-FK115-Progress-Updated-At': afterOnlineWrite },
+        });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  await h.bridge.prepareEntry('S1', 'B1', 5, false);
+  const chId = Array.from(h.bridge.chaptersById.keys())[0];
+
+  // 1. Online page 10 write succeeds -> updates bookServerBaselines to afterOnlineWrite!
+  h.bridge.recordViewportPage(chId, 9, false);
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 2. Network drops; user turns to page 11 -> localStorage draft captures serverBaselineUpdatedAt=afterOnlineWrite and serverClockOffsetMs (~+60s).
+  failPatches = true;
+  h.bridge.recordViewportPage(chId, 10, false);
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const storageKey = 'fk115_reader_pending_progress_v1:reader';
+  const savedDraft = JSON.parse(h.localStorageStore.get(storageKey)).B1;
+  assert.equal(savedDraft.page, 11);
+  assert.equal(savedDraft.serverBaselineUpdatedAt, afterOnlineWrite);
+  assert.ok(savedDraft.serverClockOffsetMs > 50_000 && savedDraft.serverClockOffsetMs < 70_000,
+    `expected ~+60s serverClockOffsetMs, got ${savedDraft.serverClockOffsetMs}`);
+
+  // 3. Reconciling against server still at page 10 / afterOnlineWrite MUST preserve draft despite +60s skew!
+  const kept = h.bridge.reconcileLocalPendingProgressWithBook({
+    id: 'B1',
+    seriesId: 'S1',
+    name: 'Vol 1.cbz',
+    number: 1,
+    readProgress: { page: 10, completed: false, lastModified: afterOnlineWrite },
+  });
+  assert.ok(kept && kept.page === 11, 'local draft at page 11 must survive +60s NAS clock skew');
+
+  // 4. Replay sends X-FK115-Progress-Baseline-Updated-At header!
+  failPatches = false;
+  h.fetchRequests.length = 0;
+  const replayBridge = readerNavHarness({
+    fetch: async (url, init) => {
+      if (url === '/api/v1/books/B1/read-progress' && init?.method === 'PATCH') {
+        return new Response(null, { status: 204, headers: hHeaders });
+      }
+      return new Response(null, { status: 200, headers: hHeaders });
+    },
+  });
+  replayBridge.localStorageStore.set(storageKey, h.localStorageStore.get(storageKey));
+  replayBridge.bridge.currentUserId = 'reader';
+  await replayBridge.bridge.replayStoredProgress();
+  const replayReq = replayBridge.fetchRequests.find((r) => r.url === '/api/v1/books/B1/read-progress');
+  assert.ok(replayReq, 'expected replay PATCH request');
+  assert.equal(replayReq.init.headers.get('X-FK115-Progress-Baseline-Updated-At'), afterOnlineWrite);
+  assert.ok(replayReq.init.headers.get('X-FK115-Progress-Client-Updated-At'));
+
+  // 5. Another device advances to page 22 at afterOnlineWrite + 5s -> reconcile discards stale draft!
+  const discarded = h.bridge.reconcileLocalPendingProgressWithBook({
+    id: 'B1',
+    seriesId: 'S1',
+    name: 'Vol 1.cbz',
+    number: 1,
+    readProgress: { page: 22, completed: false, lastModified: new Date(nasNow + 5_000).toISOString() },
+  });
+  assert.equal(discarded, null, 'stale draft must yield when another device advances > baseline + 1s');
 });

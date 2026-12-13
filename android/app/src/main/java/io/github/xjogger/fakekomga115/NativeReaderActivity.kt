@@ -2,6 +2,7 @@ package io.github.xjogger.fakekomga115
 
 import android.Manifest
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -528,7 +529,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     onStepPrevious = { stepBubbleAndAlign(-1) },
                     onStepNext = { stepBubbleAndAlign(1) },
                     onToggleZoom = { bubbleController?.toggleZoomMode() },
-                    onBackdropTap = { offset -> handleBubbleBackdropTap(offset.x, offset.y, inViewerSpace = false) },
+                    onBackdropTap = { dismissBubblePopup() },
                     imageModifier = bubbleImageModifier,
                     rgbaOverlay = bubbleRgbaOverlay,
                     onOpenPageMenu = bubbleOpenPageMenu,
@@ -538,10 +539,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     state = bubblePopupState,
                     onDismiss = { dismissBubblePopup() },
                     onToggleZoom = { bubbleController?.toggleZoomMode() },
-                    onBackdropTap = { offset -> handleBubbleBackdropTap(offset.x, offset.y, inViewerSpace = false) },
+                    onBackdropTap = { dismissBubblePopup() },
                     agslImageModifier = bubbleImageModifier,
                     rgbaOverlay = bubbleRgbaOverlay,
                     applyMaskedRgbaOnAgsl = activeAgslActive && bubbleRgbaOverlay != null,
+                    onBackdropLongPress = if (snapshot?.bubbleConfig?.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE) {
+                        { offset -> handleBubbleBackdropLongPress(offset.x, offset.y) }
+                    } else {
+                        null
+                    },
                 )
             }
             // 4. Negative custom-brightness dim overlay ABOVE bubble popup card for eye protection.
@@ -1191,7 +1197,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val bubbleCtrl = bubbleController
         val bubbleCfg = snapshot.bubbleConfig
         if (bubbleCtrl != null && bubbleCtrl.isOpen) {
-            handleBubbleBackdropTap(x * current.view.width, y * current.view.height, inViewerSpace = true)
+            dismissBubblePopup()
             return
         }
         if (bubbleCtrl != null &&
@@ -1777,52 +1783,25 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         refreshSettings()
     }
 
-    private fun handleBubbleBackdropTap(x: Float, y: Float, inViewerSpace: Boolean) {
+    private fun handleBubbleBackdropLongPress(x: Float, y: Float) {
         val bubbleCtrl = bubbleController ?: return
         if (!bubbleCtrl.isOpen) return
-        val snapshot = config ?: run {
-            dismissBubblePopup()
+        val snapshot = config ?: return
+        if (!snapshot.bubbleConfig.enabled ||
+            snapshot.bubbleConfig.triggerMode != BubbleTriggerMode.LONG_PRESS_BUBBLE
+        ) {
             return
         }
-        val current = viewer ?: run {
-            dismissBubblePopup()
-            return
-        }
-        val currentBook = book ?: run {
-            dismissBubblePopup()
-            return
-        }
-        val viewerPt = if (inViewerSpace) {
-            android.graphics.PointF(x, y)
-        } else {
-            ancestorToChildPoint(current.view, root, x, y)
-        }
-        if (viewerPt == null) {
-            dismissBubblePopup()
-            return
-        }
-        val pageHit = current.hitTestBubblePage(viewerPt.x, viewerPt.y)
-        if (pageHit == null) {
-            dismissBubblePopup()
-            return
-        }
+        val current = viewer ?: return
+        val currentBook = book ?: return
+        val viewerPt = ancestorToChildPoint(current.view, root, x, y) ?: return
+        val pageHit = current.hitTestBubblePage(viewerPt.x, viewerPt.y) ?: return
         bubbleGestureJob?.cancel()
         bubbleGestureJob = readerScope.launch {
-            val tapHit = buildBubbleTapHit(current, currentBook, pageHit)
-            if (tapHit == null) {
-                dismissBubblePopup()
-                return@launch
-            }
-            bubbleCtrl.onSingleTap(
-                hit = tapHit,
-                config = snapshot.bubbleConfig,
-                hudVisible = false,
-            )
-            if (bubbleCtrl.isOpen) {
+            val tapHit = buildBubbleTapHit(current, currentBook, pageHit) ?: return@launch
+            val consumed = bubbleCtrl.onLongPress(tapHit, snapshot.bubbleConfig)
+            if (consumed && bubbleCtrl.isOpen) {
                 alignActiveBubbleToViewport(current)
-            } else {
-                lastLongPressTargetForBubble = null
-                releaseFallbackBubbleBitmap()
             }
         }
     }
@@ -2483,6 +2462,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         super.finish()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            BubbleDetectorNative.releaseMicroUNetArena()
+        }
+    }
+
     override fun onDestroy() {
         pendingGallerySave = null
         pendingEpubDownloadsSave = null
@@ -2494,6 +2481,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleController = null
         bubbleCoordinator = null
         releaseFallbackBubbleBitmap()
+        BubbleDetectorNative.releaseMicroUNetArena()
         if (::viewport.isInitialized) removeViewer()
         readerScope.cancel()
         if (::store.isInitialized) ReaderWrites.scope.launch(Dispatchers.IO) { store.close() }

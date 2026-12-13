@@ -36,6 +36,9 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 		s.archiveErrorForBook(w, book.ID, err)
 		return
 	}
+	if s.kobo != nil {
+		s.kobo.ClearBookCooldown(book.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"bookId":    book.ID,

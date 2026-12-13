@@ -7,6 +7,7 @@ import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.ColorPipelineMode
 import io.github.xjogger.fakekomga115.NativeReaderActivity
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectorNative
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.model.MangaFilterPresetId
 import io.github.xjogger.fakekomga115.reader.model.NativeReaderSettings
@@ -316,10 +317,14 @@ class AndroidInvariantsGateTest {
             assertFalse("$coreName must forbid vfmaq_f32 for ARMv7 Cortex-A9 safety", codeOnly.contains("vfmaq_f32"))
         }
 
-        // 5. E-ink flavor & shared main assets MUST contain zero .mabm weights; standard flavor owns the 215,772 B .mabm.
-        val standardMabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
-        assertTrue("standard flavor must bundle bubble_micro_unet_v1.mabm", standardMabm.isFile)
-        assertEquals(215_772L, standardMabm.length())
+        // 5. E-ink flavor & shared main assets MUST contain zero .mabm weights; standard flavor owns the 221,508 B v2 .mabm.
+        assertEquals("bubble_micro_unet_v2.mabm", BubbleDetectorNative.MICRO_UNET_ASSET_NAME)
+        assertEquals(221_508, BubbleDetectorNative.MICRO_UNET_EXPECTED_BYTES)
+        val standardMabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v2.mabm")
+        assertTrue("standard flavor must bundle bubble_micro_unet_v2.mabm", standardMabm.isFile)
+        assertEquals(221_508L, standardMabm.length())
+        val legacyV1Mabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
+        assertFalse("legacy bubble_micro_unet_v1.mabm must be removed", legacyV1Mabm.exists())
         for (forbiddenDirRel in listOf("app/src/eink/assets", "app/src/main/assets")) {
             val dir = File(androidRoot, forbiddenDirRel)
             val mabmFiles = if (dir.isDirectory) {
@@ -329,6 +334,47 @@ class AndroidInvariantsGateTest {
             }
             assertTrue("$forbiddenDirRel must not contain any .mabm weight files, found: $mabmFiles", mabmFiles.isEmpty())
         }
+
+        // 5b. Rev44-P2-4 / 3A-P2-2 / 3A-P2-3 JNI arena lifecycle release & pre-lock cancelGen sampling gate:
+        val jniFile = File(androidRoot, "app/src/main/jni/bubble_detector_jni.cpp")
+        assertTrue(jniFile.isFile)
+        val jniCode = stripCLikeComments(jniFile.readText(Charsets.UTF_8))
+        assertTrue(
+            "bubble_detector_jni.cpp must export releaseMicroUNetArenaNative",
+            jniCode.contains("releaseMicroUNetArenaNative") && jniCode.contains("bubbleMicroUNetArenaFree"),
+        )
+        val predictFnStart = jniCode.indexOf("predictBubbleMask256Native(")
+        val cutoutFnStart = jniCode.indexOf("applyGuidedStickerCutoutNative(")
+        assertTrue("Missing predictBubbleMask256Native in bubble_detector_jni.cpp", predictFnStart >= 0 && cutoutFnStart > predictFnStart)
+        val predictBody = jniCode.substring(predictFnStart, cutoutFnStart)
+        val sampleCancelGenIdx = predictBody.indexOf("expectedCancelGen = __atomic_load_n(&gMicroUNetCancelGen, __ATOMIC_ACQUIRE)")
+        val firstMutexLockIdx = predictBody.indexOf("pthread_mutex_lock(&gMicroUNetMutex)")
+        assertTrue(
+            "predictBubbleMask256Native must sample expectedCancelGen with __ATOMIC_ACQUIRE strictly BEFORE acquiring gMicroUNetMutex (3A-P2-2)",
+            sampleCancelGenIdx >= 0 && firstMutexLockIdx > sampleCancelGenIdx,
+        )
+
+        val activityFile = File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt")
+        assertTrue(activityFile.isFile)
+        val activityCode = stripCLikeComments(activityFile.readText(Charsets.UTF_8))
+        assertTrue(
+            "NativeReaderActivity must call releaseMicroUNetArena() onTrimMemory and onDestroy",
+            activityCode.contains("TRIM_MEMORY_RUNNING_LOW") &&
+                activityCode.contains("BubbleDetectorNative.releaseMicroUNetArena()"),
+        )
+
+        val coordFile = File(
+            androidRoot,
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt",
+        )
+        assertTrue(coordFile.isFile)
+        val coordCode = stripCLikeComments(coordFile.readText(Charsets.UTF_8))
+        val onPageChangedMatch = Regex("""fun\s+onPageChanged\s*\(\s*\)\s*\{([^}]*)\}""").find(coordCode)
+        assertNotNull("BubbleDetectionCoordinator.kt must define onPageChanged()", onPageChangedMatch)
+        assertTrue(
+            "onPageChanged() must synchronously release JNI MicroUNet arena (3A-P2-3 / §6.11)",
+            onPageChangedMatch!!.groupValues[1].contains("BubbleDetectorNative.releaseMicroUNetArena()"),
+        )
 
         // 6. NaturalBubbleStickerOverlay dual-layer anti-halo gate: shadowBitmap Image MUST NOT attach agslImageModifier!
         val stickerOverlayFile = File(

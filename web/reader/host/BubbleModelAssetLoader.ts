@@ -9,18 +9,18 @@
 import { MABM_EXPECTED_BYTES, validateMabmBuffer } from './BubbleMicroUnetCore.ts';
 
 /**
- * Controlled same-origin static model asset loader for BubbleMicroUNet v1.
+ * Controlled same-origin static model asset loader for BubbleMicroUNet v2.
  *
  * Security & invariant boundary (§6.9):
- * - ONLY loads the compile-time constant `'./models/bubble_micro_unet_v1.mabm'`.
+ * - ONLY loads the compile-time constant `'./models/bubble_micro_unet_v2.mabm'`.
  * - Accepts NO dynamic URL parameters and NEVER accesses comic pages or `/api/`.
  * - Process-wide singleton: at most 1 network fetch per browser session, with
- *   exact 215,772-byte length + header + IEEE CRC32 integrity verification.
+ *   exact 221,508-byte length + header + IEEE CRC32 + finite weight verification.
  * - Fails safely to `null` (so callers transparently fall back to the 0ms
  *   classic mask kernel) without throwing unhandled rejections.
  */
 
-export const BUBBLE_MODEL_ASSET_URL = './models/bubble_micro_unet_v1.mabm';
+export const BUBBLE_MODEL_ASSET_URL = './models/bubble_micro_unet_v2.mabm';
 
 let cachedBytes: Uint8Array | null = null;
 let loadAttempted = false;
@@ -42,7 +42,7 @@ function resolveSameOriginModelUrl(): string | null {
     try {
         const resolved = new URL(BUBBLE_MODEL_ASSET_URL, `${origin}${readerRootPath}`);
         if (resolved.origin !== origin) return null;
-        if (!resolved.pathname.endsWith('/models/bubble_micro_unet_v1.mabm')) return null;
+        if (!resolved.pathname.endsWith('/models/bubble_micro_unet_v2.mabm')) return null;
         return resolved.toString();
     } catch {
         return null;

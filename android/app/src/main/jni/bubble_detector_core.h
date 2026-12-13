@@ -122,7 +122,7 @@ struct BubbleLocalConfigC {
     uint8_t readingDirection;
     /** Non-zero allows silent bubbles inside local window (default 1). */
     uint8_t allowSilent;
-    /** Non-zero enables fallback local box when no bubble/text cluster hits (default 1). */
+    /** Non-zero enables fallback local box when no bubble/text cluster hits (default 0). */
     uint8_t allowFallback;
     /** Non-zero inverts grayscale polarity (255 - luma) during fused sampling. */
     uint8_t invertLuma;
@@ -153,7 +153,7 @@ static inline BubbleLocalConfigC bubbleLocalConfigDefault(void) {
     cfg.scoreThreshold = 0.28f;
     cfg.readingDirection = BUBBLE_DIR_RTL;
     cfg.allowSilent = 1;
-    cfg.allowFallback = 1;
+    cfg.allowFallback = 0;
     cfg.invertLuma = 0;
     return cfg;
 }

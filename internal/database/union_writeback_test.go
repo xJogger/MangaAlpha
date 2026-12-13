@@ -1123,3 +1123,817 @@ func TestCollectionAndReadListRejectHiddenUnionMemberForNonAdmin(t *testing.T) {
 		})
 	}
 }
+
+func TestUnionWritebackManualAgentUnmatchedNSFWAndDirtyFieldCleanup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manual_and_agent_nsfw_sync_and_dirty_reset", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-nsfw-dirty.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_a", "RootA/Work", "b_a1", "Vol 01.cbz", 1024)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_b", "RootB/Work", "b_b1", "Vol 01.cbz", 2048)
+
+		oldBgmID := int64(11111)
+		oldAge := 12
+		// Seed stale auto-matched metadata on both physical series.
+		// s_a also locks Publisher; s_b locks NSFW=false.
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:         "s_a",
+			BgmSubjectID:     &oldBgmID,
+			ScrapeStatus:     ScrapeStatusMatched,
+			ScrapeConfidence: 0.7,
+			MatchOrigin:      "auto",
+			CoverSource:      CoverSourceAuto,
+			Title:            "自动误匹配旧标题A",
+			TitleSort:        "old-title-a",
+			Summary:          "自动误匹配旧简介A",
+			Publisher:        "物理A独立锁定社",
+			PublisherLock:    true,
+			AgeRating:        &oldAge,
+			Genres:           []string{"旧类型"},
+			Tags:             []string{"旧标签"},
+			Authors:          []Author{{Name: "旧作者", Role: "writer"}},
+			IsNSFW:           false,
+			NSFWLock:         false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET title_source_projection='bangumi' || char(10) || '自动误匹配旧标题A' WHERE series_id='s_a'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:         "s_b",
+			BgmSubjectID:     &oldBgmID,
+			ScrapeStatus:     ScrapeStatusMatched,
+			ScrapeConfidence: 0.7,
+			MatchOrigin:      "auto",
+			CoverSource:      CoverSourceAuto,
+			Title:            "自动误匹配旧标题B",
+			Summary:          "自动误匹配旧简介B",
+			Publisher:        "旧出版社B",
+			AgeRating:        &oldAge,
+			Genres:           []string{"旧类型B"},
+			Tags:             []string{"旧标签B"},
+			Authors:          []Author{{Name: "旧作者B", Role: "writer"}},
+			IsNSFW:           false,
+			NSFWLock:         true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionNSFW", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		uSeriesList, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		uSeries := uSeriesList[0]
+
+		// Manually bind union series to an R18 entry with nsfw_lock=0 and sparse fields.
+		r18BgmID := int64(88888)
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:         uSeries.ID,
+			BgmSubjectID:     &r18BgmID,
+			ScrapeStatus:     ScrapeStatusMatched,
+			ScrapeConfidence: 1.0,
+			MatchOrigin:      "manual",
+			CoverSource:      CoverSourceAuto,
+			Title:            "R18手工新标题",
+			IsNSFW:           true,
+			NSFWLock:         false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify s_a: NSFW synced despite nsfw_lock=0, stale unlocked fields cleared, locked Publisher preserved.
+		nsfwAdminCtx := WithUserScope(ctx, UserScope{UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		sA, err := store.SeriesByID(nsfwAdminCtx, "s_a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smA, err := store.SeriesMetadataByID(nsfwAdminCtx, sA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smA.MatchOrigin != "manual" || smA.BgmSubjectID == nil || *smA.BgmSubjectID != r18BgmID {
+			t.Fatalf("s_a manual match not written back: %+v", smA)
+		}
+		if !smA.IsNSFW || smA.NSFWLock {
+			t.Fatalf("s_a expected IsNSFW=true NSFWLock=false, got IsNSFW=%v NSFWLock=%v", smA.IsNSFW, smA.NSFWLock)
+		}
+		if smA.Title != "R18手工新标题" || smA.Summary != "" || smA.AgeRating != nil ||
+			len(smA.Genres) != 0 || len(smA.Tags) != 0 || len(smA.Authors) != 0 {
+			t.Fatalf("s_a stale dirty fields were not cleared: %+v", smA)
+		}
+		if !smA.PublisherLock || smA.Publisher != "物理A独立锁定社" {
+			t.Fatalf("s_a independent PublisherLock was not preserved: %+v", smA)
+		}
+		var projA string
+		if err := store.DB().QueryRowContext(ctx, `SELECT title_source_projection FROM series_metadata WHERE series_id='s_a'`).Scan(&projA); err != nil {
+			t.Fatal(err)
+		}
+		if projA != "" {
+			t.Fatalf("s_a title_source_projection = %q, want empty", projA)
+		}
+		var genreCnt, tagCnt, authorCnt int
+		_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series_genres WHERE series_id='s_a'`).Scan(&genreCnt)
+		_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series_tags WHERE series_id='s_a'`).Scan(&tagCnt)
+		_ = store.DB().QueryRowContext(ctx, `SELECT count(*) FROM series_authors WHERE series_id='s_a'`).Scan(&authorCnt)
+		if genreCnt != 0 || tagCnt != 0 || authorCnt != 0 {
+			t.Fatalf("s_a taxonomy rows not cleared: genres=%d tags=%d authors=%d", genreCnt, tagCnt, authorCnt)
+		}
+
+		// Restricted user with allow_nsfw=0 must NOT see s_a!
+		sfwUser, err := store.CreateUser(ctx, CreateUserInput{
+			Username: "sfw_child", Password: "TestPassword!2026", AllLibraries: true, AllowNSFW: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sfwCtx := WithUserScope(ctx, sfwUser.Scope())
+		visibleToSFW, _, err := store.SeriesPage(sfwCtx, SeriesQuery{LibraryIDs: []string{"lib_a"}, Size: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(visibleToSFW) != 0 {
+			t.Fatalf("R18 series leaked to allow_nsfw=0 user after writeback: %+v", visibleToSFW)
+		}
+
+		// Verify s_b: independent NSFWLock=true (IsNSFW=false) preserved while stale unlocked fields cleared.
+		sB, err := store.SeriesByID(nsfwAdminCtx, "s_b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smB, err := store.SeriesMetadataByID(nsfwAdminCtx, sB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !smB.NSFWLock || smB.IsNSFW {
+			t.Fatalf("s_b independent NSFWLock was overwritten: IsNSFW=%v NSFWLock=%v", smB.IsNSFW, smB.NSFWLock)
+		}
+		if smB.Summary != "" || smB.Publisher != "" || smB.AgeRating != nil || len(smB.Tags) != 0 {
+			t.Fatalf("s_b stale unlocked fields were not cleared: %+v", smB)
+		}
+	})
+
+	t.Run("agent_ext_rebind_syncs_nsfw_and_clears_stale_fields", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-agent-nsfw.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		if err := store.UpsertLibrary(ctx, Library{
+			ID: "lib_a", Name: "Lib A", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_a", "RootA/AgentWork", "b_a1", "Vol 01.cbz", 1024)
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     "s_a",
+			ExtSourceID:  "src_old",
+			ExtEntryID:   "entry_old",
+			ScrapeStatus: ScrapeStatusMatched,
+			MatchOrigin:  "auto",
+			Summary:      "旧自动简介",
+			Tags:         []string{"旧标签"},
+			IsNSFW:       false,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionAgent", true, []string{"lib_a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		uSeriesList, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     uSeriesList[0].ID,
+			ExtSourceID:  "src_new",
+			ExtEntryID:   "entry_r18",
+			ScrapeStatus: ScrapeStatusMatched,
+			MatchOrigin:  "agent",
+			Title:        "Agent R18",
+			IsNSFW:       true,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		nsfwCtx := WithUserScope(ctx, UserScope{UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		sA, err := store.SeriesByID(nsfwCtx, "s_a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smA, err := store.SeriesMetadataByID(nsfwCtx, sA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smA.MatchOrigin != "agent" || smA.ExtSourceID != "src_new" || smA.ExtEntryID != "entry_r18" ||
+			!smA.IsNSFW || smA.Summary != "" || len(smA.Tags) != 0 {
+			t.Fatalf("s_a agent writeback mismatch: %+v", smA)
+		}
+	})
+
+	t.Run("manual_unmatched_clears_binding_covers_and_dirty_fields", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-unmatched.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_auto_cov", "RootA/DirName", "b_a1", "Vol 01.cbz", 1024)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_locked_cov", "RootB/DirName", "b_b1", "Vol 01.cbz", 2048)
+
+		oldBgmID := int64(33333)
+		oldAge := 18
+		for _, tc := range []struct {
+			id          string
+			coverSource string
+			summaryLock bool
+			summary     string
+		}{
+			{id: "s_auto_cov", coverSource: CoverSourceAuto, summaryLock: false, summary: "误匹配简介"},
+			{id: "s_locked_cov", coverSource: CoverSourceBangumi, summaryLock: true, summary: "保留锁定简介"},
+		} {
+			if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+				SeriesID:         tc.id,
+				BgmSubjectID:     &oldBgmID,
+				ExtSourceID:      "ext-old",
+				ExtEntryID:       "entry-old",
+				BgmCoverURL:      "https://example.invalid/bgm.jpg",
+				BgmCoverPath:     "bgm.jpg",
+				ExtCoverURL:      "https://example.invalid/ext.jpg",
+				ExtCoverPath:     "ext.jpg",
+				ScrapeStatus:     ScrapeStatusMatched,
+				ScrapeConfidence: 0.85,
+				MatchOrigin:      "auto",
+				CoverSource:      tc.coverSource,
+				Title:            "误匹配标题",
+				Summary:          tc.summary,
+				SummaryLock:      tc.summaryLock,
+				Publisher:        "误匹配出版社",
+				AgeRating:        &oldAge,
+				Tags:             []string{"误标签"},
+				IsNSFW:           true,
+				NSFWLock:         false,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET title_source_projection='bangumi' || char(10) || '误匹配标题' WHERE series_id IN ('s_auto_cov','s_locked_cov')`); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionUnmatch", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsfwCtx := WithUserScope(ctx, UserScope{UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(nsfwCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		// Mark union series as manual_unmatched.
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     uSeriesList[0].ID,
+			MatchOrigin:  "manual_unmatched",
+			ScrapeStatus: ScrapeStatusUnmatched,
+			IsNSFW:       false,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// s_auto_cov: bindings, auto covers, dirty fields, and projection cleared;
+		// unlocked src.IsNSFW=false MUST NOT downgrade existing physical IsNSFW=true (P2-1 monotonic guard).
+		sAuto, err := store.SeriesByID(nsfwCtx, "s_auto_cov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smAuto, err := store.SeriesMetadataByID(nsfwCtx, sAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smAuto.MatchOrigin != "manual_unmatched" || smAuto.ScrapeStatus != ScrapeStatusUnmatched ||
+			smAuto.BgmSubjectID != nil || smAuto.ExtSourceID != "" || smAuto.ExtEntryID != "" ||
+			smAuto.BgmCoverURL != "" || smAuto.BgmCoverPath != "" || smAuto.ExtCoverURL != "" || smAuto.ExtCoverPath != "" ||
+			!smAuto.IsNSFW || smAuto.NSFWLock || smAuto.Summary != "" || smAuto.Publisher != "" || smAuto.AgeRating != nil ||
+			len(smAuto.Tags) != 0 || smAuto.Title != "DirName" {
+			t.Fatalf("s_auto_cov manual_unmatched writeback mismatch: %+v", smAuto)
+		}
+		var projAuto string
+		if err := store.DB().QueryRowContext(ctx, `SELECT title_source_projection FROM series_metadata WHERE series_id='s_auto_cov'`).Scan(&projAuto); err != nil {
+			t.Fatal(err)
+		}
+		if projAuto != "" {
+			t.Fatalf("s_auto_cov title_source_projection = %q, want empty", projAuto)
+		}
+
+		// s_locked_cov: bindings & unlocked fields cleared, but explicit CoverSource & locked Summary preserved.
+		sLocked, err := store.SeriesByID(nsfwCtx, "s_locked_cov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smLocked, err := store.SeriesMetadataByID(nsfwCtx, sLocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smLocked.MatchOrigin != "manual_unmatched" || smLocked.ScrapeStatus != ScrapeStatusUnmatched ||
+			smLocked.BgmSubjectID != nil || smLocked.ExtSourceID != "" || smLocked.ExtEntryID != "" ||
+			smLocked.Publisher != "" || len(smLocked.Tags) != 0 {
+			t.Fatalf("s_locked_cov unmatched clearing mismatch: %+v", smLocked)
+		}
+		if smLocked.CoverSource != CoverSourceBangumi || smLocked.BgmCoverURL != "https://example.invalid/bgm.jpg" || smLocked.BgmCoverPath != "bgm.jpg" {
+			t.Fatalf("s_locked_cov explicit cover was erroneously cleared: %+v", smLocked)
+		}
+		if !smLocked.SummaryLock || smLocked.Summary != "保留锁定简介" {
+			t.Fatalf("s_locked_cov locked summary was erroneously cleared: %+v", smLocked)
+		}
+	})
+
+	t.Run("unlocked_nsfw_writeback_is_monotonic_and_locked_downgrade_applies", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-nsfw-monotonic.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_mono", "RootA/PathR18", "b_mono", "Vol 01.cbz", 1024)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_lock", "RootB/ExplicitSFW", "b_lock", "Vol 01.cbz", 1024)
+
+		// Both physical series are flagged is_nsfw=1 (unlocked, e.g. path keyword detection).
+		for _, sid := range []string{"s_mono", "s_lock"} {
+			if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+				SeriesID:    sid,
+				MatchOrigin: "auto",
+				IsNSFW:      true,
+				NSFWLock:    false,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionMonotonic", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsfwCtx := WithUserScope(ctx, UserScope{UserID: "admin", IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(nsfwCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 2 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		var uMono, uLock Series
+		for _, s := range uSeriesList {
+			if s.Name == "PathR18" {
+				uMono = s
+			} else if s.Name == "ExplicitSFW" {
+				uLock = s
+			}
+		}
+		newBgmA := int64(55001)
+		// Unlocked IsNSFW=false on union MUST NOT clear physical IsNSFW=true!
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     uMono.ID,
+			BgmSubjectID: &newBgmA,
+			ScrapeStatus: ScrapeStatusMatched,
+			MatchOrigin:  "manual",
+			Title:        "手工匹配未锁NSFW",
+			IsNSFW:       false,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		newBgmB := int64(55002)
+		// Explicitly locked NSFWLock=true + IsNSFW=false on union MUST apply!
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     uLock.ID,
+			BgmSubjectID: &newBgmB,
+			ScrapeStatus: ScrapeStatusMatched,
+			MatchOrigin:  "manual",
+			Title:        "手工锁定非NSFW",
+			IsNSFW:       false,
+			NSFWLock:     true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		sMono, err := store.SeriesByID(nsfwCtx, "s_mono")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smMono, err := store.SeriesMetadataByID(nsfwCtx, sMono)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smMono.MatchOrigin != "manual" || !smMono.IsNSFW || smMono.NSFWLock {
+			t.Fatalf("s_mono unlocked union IsNSFW=false must NOT downgrade physical IsNSFW=true: %+v", smMono)
+		}
+
+		sLock, err := store.SeriesByID(nsfwCtx, "s_lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smLock, err := store.SeriesMetadataByID(nsfwCtx, sLock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smLock.MatchOrigin != "manual" || smLock.IsNSFW || !smLock.NSFWLock {
+			t.Fatalf("s_lock locked union NSFWLock=true IsNSFW=false must apply: %+v", smLock)
+		}
+	})
+}
+
+func TestUnionWritebackCollectionReadListUserLibraryIsolationAndDeterministicOrder(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-col-rl-perm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, id := range []string{"lib_other", "lib_top", "lib_low"} {
+		if err := store.UpsertLibrary(ctx, Library{
+			ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_other", "s_pre", "Other/Pre", "b_pre", "Pre.cbz", 100)
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_other", "s_post", "Other/Post", "b_post", "Post.cbz", 100)
+	// Deliberately give top-priority layer a lexicographically LARGER ID than lower layer to verify layer priority ordering.
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_top", "s_z_top", "Top/Shared", "b_z_top", "Vol 01.cbz", 2048)
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_low", "s_a_low", "Low/Shared", "b_a_low", "Vol 01.cbz", 1024)
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionPerm", true, []string{"lib_top", "lib_low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeriesList, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+	if err != nil || len(uSeriesList) != 1 {
+		t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+	}
+	uBooks, _, err := store.BooksPage(ctx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+	if err != nil || len(uBooks) != 1 {
+		t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+	}
+	uSeries, uBook := uSeriesList[0], uBooks[0]
+
+	userPartial, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "restricted_top_only",
+		Password:          "TestPassword!2026",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib_other", unionLib.ID, "lib_top"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userUnionOnly, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "restricted_union_only",
+		Password:          "TestPassword!2026",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib_other", unionLib.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userRevoked, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "restricted_revoked",
+		Password:          "TestPassword!2026",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib_other", unionLib.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+	partialCtx := WithUserScope(ctx, userPartial.Scope())
+	unionOnlyCtx := WithUserScope(ctx, userUnionOnly.Scope())
+	revokedCtx := WithUserScope(ctx, userRevoked.Scope())
+
+	adminCol, err := store.CreateCollection(adminCtx, "AdminCol", true, []string{"s_pre", uSeries.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminRL, err := store.CreateReadList(adminCtx, "AdminRL", "", true, []string{"b_pre", uBook.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialCol, err := store.CreateCollection(partialCtx, "PartialCol", true, []string{"s_pre", uSeries.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialRL, err := store.CreateReadList(partialCtx, "PartialRL", "", true, []string{"b_pre", uBook.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionOnlyCol, err := store.CreateCollection(unionOnlyCtx, "UnionOnlyCol", true, []string{"s_pre", uSeries.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionOnlyRL, err := store.CreateReadList(unionOnlyCtx, "UnionOnlyRL", "", true, []string{"b_pre", uBook.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedCol, err := store.CreateCollection(revokedCtx, "RevokedCol", true, []string{"s_pre", uSeries.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revokedRL, err := store.CreateReadList(revokedCtx, "RevokedRL", "", true, []string{"b_pre", uBook.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Revoke userRevoked's access to unionLib BEFORE dissolution (neither physical nor union access).
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM user_library_access WHERE user_id=? AND library_id=?`, userRevoked.ID, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dissolve union library -> writeback must enforce per-owner library permissions & compact 0..N-1 positions.
+	if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	queryColPositions := func(colID string) ([]string, []int) {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx,
+			`SELECT series_id, position FROM collection_series WHERE collection_id=? ORDER BY position ASC, series_id ASC`, colID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		var pos []int
+		for rows.Next() {
+			var id string
+			var p int
+			if err := rows.Scan(&id, &p); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+			pos = append(pos, p)
+		}
+		return ids, pos
+	}
+	queryRLPositions := func(rlID string) ([]string, []int) {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx,
+			`SELECT book_id, position FROM readlist_books WHERE readlist_id=? ORDER BY position ASC, book_id ASC`, rlID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		var pos []int
+		for rows.Next() {
+			var id string
+			var p int
+			if err := rows.Scan(&id, &p); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+			pos = append(pos, p)
+		}
+		return ids, pos
+	}
+
+	// 1. Admin gets both physical copies in union layer priority order (lib_top before lib_low), positions 0..3.
+	gotAdminCol, err := store.CollectionByID(adminCtx, adminCol.ID)
+	if err != nil || gotAdminCol.Filtered || !slices.Equal(gotAdminCol.SeriesIDs, []string{"s_pre", "s_z_top", "s_a_low", "s_post"}) {
+		t.Fatalf("admin collection = %+v err=%v", gotAdminCol, err)
+	}
+	if ids, pos := queryColPositions(adminCol.ID); !slices.Equal(ids, []string{"s_pre", "s_z_top", "s_a_low", "s_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("admin collection raw rows ids=%v pos=%v", ids, pos)
+	}
+	gotAdminRL, err := store.ReadListByID(adminCtx, adminRL.ID)
+	if err != nil || gotAdminRL.Filtered || !slices.Equal(gotAdminRL.BookIDs, []string{"b_pre", "b_z_top", "b_a_low", "b_post"}) {
+		t.Fatalf("admin readlist = %+v err=%v", gotAdminRL, err)
+	}
+	if ids, pos := queryRLPositions(adminRL.ID); !slices.Equal(ids, []string{"b_pre", "b_z_top", "b_a_low", "b_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("admin readlist raw rows ids=%v pos=%v", ids, pos)
+	}
+
+	// 2. Partial user gets ONLY authorized lib_top copy (no unauthorized lib_low row, Filtered=false), positions 0..2.
+	gotPartialCol, err := store.CollectionByID(partialCtx, partialCol.ID)
+	if err != nil || gotPartialCol.Filtered || !slices.Equal(gotPartialCol.SeriesIDs, []string{"s_pre", "s_z_top", "s_post"}) {
+		t.Fatalf("partial collection = %+v err=%v", gotPartialCol, err)
+	}
+	if ids, pos := queryColPositions(partialCol.ID); !slices.Equal(ids, []string{"s_pre", "s_z_top", "s_post"}) || !slices.Equal(pos, []int{0, 1, 2}) {
+		t.Fatalf("partial collection raw rows ids=%v pos=%v", ids, pos)
+	}
+	gotPartialRL, err := store.ReadListByID(partialCtx, partialRL.ID)
+	if err != nil || gotPartialRL.Filtered || !slices.Equal(gotPartialRL.BookIDs, []string{"b_pre", "b_z_top", "b_post"}) {
+		t.Fatalf("partial readlist = %+v err=%v", gotPartialRL, err)
+	}
+	if ids, pos := queryRLPositions(partialRL.ID); !slices.Equal(ids, []string{"b_pre", "b_z_top", "b_post"}) || !slices.Equal(pos, []int{0, 1, 2}) {
+		t.Fatalf("partial readlist raw rows ids=%v pos=%v", ids, pos)
+	}
+
+	// 3. Union-only user (P1-2 lossless contract): had access to unionLib but no direct
+	//    grants on hidden physical member libraries. Dissolution MUST write back to physical
+	//    sources losslessly; read paths hide them until admin grants physical library access.
+	gotUnionOnlyCol, err := store.CollectionByID(unionOnlyCtx, unionOnlyCol.ID)
+	if err != nil || !gotUnionOnlyCol.Filtered || !slices.Equal(gotUnionOnlyCol.SeriesIDs, []string{"s_pre", "s_post"}) {
+		t.Fatalf("union-only collection before physical grant = %+v err=%v", gotUnionOnlyCol, err)
+	}
+	if ids, pos := queryColPositions(unionOnlyCol.ID); !slices.Equal(ids, []string{"s_pre", "s_z_top", "s_a_low", "s_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("union-only collection raw rows lost on dissolve: ids=%v pos=%v", ids, pos)
+	}
+	gotUnionOnlyRL, err := store.ReadListByID(unionOnlyCtx, unionOnlyRL.ID)
+	if err != nil || !gotUnionOnlyRL.Filtered || !slices.Equal(gotUnionOnlyRL.BookIDs, []string{"b_pre", "b_post"}) {
+		t.Fatalf("union-only readlist before physical grant = %+v err=%v", gotUnionOnlyRL, err)
+	}
+	if ids, pos := queryRLPositions(unionOnlyRL.ID); !slices.Equal(ids, []string{"b_pre", "b_z_top", "b_a_low", "b_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("union-only readlist raw rows lost on dissolve: ids=%v pos=%v", ids, pos)
+	}
+	// Once admin grants lib_top to userUnionOnly, the written-back series & book immediately reappear!
+	unionOnlyGrantedCtx := WithUserScope(ctx, UserScope{
+		UserID:            userUnionOnly.ID,
+		AllowedLibraryIDs: []string{"lib_other", "lib_top"},
+	})
+	restoredUnionOnlyCol, err := store.CollectionByID(unionOnlyGrantedCtx, unionOnlyCol.ID)
+	if err != nil || !slices.Equal(restoredUnionOnlyCol.SeriesIDs, []string{"s_pre", "s_z_top", "s_post"}) {
+		t.Fatalf("union-only collection after granting lib_top = %+v err=%v", restoredUnionOnlyCol, err)
+	}
+	restoredUnionOnlyRL, err := store.ReadListByID(unionOnlyGrantedCtx, unionOnlyRL.ID)
+	if err != nil || !slices.Equal(restoredUnionOnlyRL.BookIDs, []string{"b_pre", "b_z_top", "b_post"}) {
+		t.Fatalf("union-only readlist after granting lib_top = %+v err=%v", restoredUnionOnlyRL, err)
+	}
+
+	// 3b. User with NEITHER physical source permission NOR union library permission skips writeback.
+	revokedReadCtx := WithUserScope(ctx, UserScope{
+		UserID:            userRevoked.ID,
+		AllowedLibraryIDs: []string{"lib_other"},
+	})
+	gotRevokedCol, err := store.CollectionByID(revokedReadCtx, revokedCol.ID)
+	if err != nil || gotRevokedCol.Filtered || !slices.Equal(gotRevokedCol.SeriesIDs, []string{"s_pre", "s_post"}) {
+		t.Fatalf("revoked collection = %+v err=%v", gotRevokedCol, err)
+	}
+	if ids, pos := queryColPositions(revokedCol.ID); !slices.Equal(ids, []string{"s_pre", "s_post"}) || len(pos) != 2 || pos[0] >= pos[1] {
+		t.Fatalf("revoked collection raw rows ids=%v pos=%v", ids, pos)
+	}
+	gotRevokedRL, err := store.ReadListByID(revokedReadCtx, revokedRL.ID)
+	if err != nil || gotRevokedRL.Filtered || !slices.Equal(gotRevokedRL.BookIDs, []string{"b_pre", "b_post"}) {
+		t.Fatalf("revoked readlist = %+v err=%v", gotRevokedRL, err)
+	}
+	if ids, pos := queryRLPositions(revokedRL.ID); !slices.Equal(ids, []string{"b_pre", "b_post"}) || len(pos) != 2 || pos[0] >= pos[1] {
+		t.Fatalf("revoked readlist raw rows ids=%v pos=%v", ids, pos)
+	}
+
+	// 4. Verify collections.go deterministic secondary tie-break (series_id ASC / book_id ASC) when positions tie.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE collection_series SET position=5 WHERE collection_id=? AND series_id IN ('s_z_top','s_a_low')`, adminCol.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE readlist_books SET position=5 WHERE readlist_id=? AND book_id IN ('b_z_top','b_a_low')`, adminRL.ID); err != nil {
+		t.Fatal(err)
+	}
+	tieCol, err := store.CollectionByID(adminCtx, adminCol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxA := slices.Index(tieCol.SeriesIDs, "s_a_low")
+	idxZ := slices.Index(tieCol.SeriesIDs, "s_z_top")
+	if idxA < 0 || idxZ < 0 || idxA > idxZ {
+		t.Fatalf("expected deterministic tie-break s_a_low before s_z_top, got %v", tieCol.SeriesIDs)
+	}
+	tieRL, err := store.ReadListByID(adminCtx, adminRL.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxBA := slices.Index(tieRL.BookIDs, "b_a_low")
+	idxBZ := slices.Index(tieRL.BookIDs, "b_z_top")
+	if idxBA < 0 || idxBZ < 0 || idxBA > idxBZ {
+		t.Fatalf("expected deterministic tie-break b_a_low before b_z_top, got %v", tieRL.BookIDs)
+	}
+
+	// 5. Departing layer writeback (UpdateUnionLibrary removes lib_top while union survives on lib_low):
+	//    admin gets s_z_top/b_z_top right after surviving union item with compact 0..3 positions,
+	//    while restricted user without lib_top access stays Filtered=false with 0..2 positions.
+	unionLib2, _, err := store.CreateUnionLibrary(ctx, "UnionDepart", true, []string{"lib_top", "lib_low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeries2List, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib2.ID}, Size: 10})
+	if err != nil || len(uSeries2List) != 1 {
+		t.Fatalf("union2 series: len=%d err=%v", len(uSeries2List), err)
+	}
+	uBooks2, _, err := store.BooksPage(ctx, BookQuery{SeriesID: uSeries2List[0].ID, Unpaged: true})
+	if err != nil || len(uBooks2) != 1 {
+		t.Fatalf("union2 books: len=%d err=%v", len(uBooks2), err)
+	}
+	uSeries2, uBook2 := uSeries2List[0], uBooks2[0]
+
+	userNoTop, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "restricted_no_top",
+		Password:          "TestPassword!2026",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib_other", unionLib2.ID, "lib_low"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noTopCtx := WithUserScope(ctx, userNoTop.Scope())
+
+	depAdminCol, err := store.CreateCollection(adminCtx, "DepAdminCol", true, []string{"s_pre", uSeries2.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depAdminRL, err := store.CreateReadList(adminCtx, "DepAdminRL", "", true, []string{"b_pre", uBook2.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depNoTopCol, err := store.CreateCollection(noTopCtx, "DepNoTopCol", true, []string{"s_pre", uSeries2.ID, "s_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depNoTopRL, err := store.CreateReadList(noTopCtx, "DepNoTopRL", "", true, []string{"b_pre", uBook2.ID, "b_post"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib2.ID, nil, nil, []string{"lib_low"}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotDepAdminCol, err := store.CollectionByID(adminCtx, depAdminCol.ID)
+	if err != nil || gotDepAdminCol.Filtered || !slices.Equal(gotDepAdminCol.SeriesIDs, []string{"s_pre", uSeries2.ID, "s_z_top", "s_post"}) {
+		t.Fatalf("departing admin collection = %+v err=%v", gotDepAdminCol, err)
+	}
+	if ids, pos := queryColPositions(depAdminCol.ID); !slices.Equal(ids, []string{"s_pre", uSeries2.ID, "s_z_top", "s_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("departing admin collection raw rows ids=%v pos=%v", ids, pos)
+	}
+	gotDepAdminRL, err := store.ReadListByID(adminCtx, depAdminRL.ID)
+	if err != nil || gotDepAdminRL.Filtered || !slices.Equal(gotDepAdminRL.BookIDs, []string{"b_pre", uBook2.ID, "b_z_top", "b_post"}) {
+		t.Fatalf("departing admin readlist = %+v err=%v", gotDepAdminRL, err)
+	}
+	if ids, pos := queryRLPositions(depAdminRL.ID); !slices.Equal(ids, []string{"b_pre", uBook2.ID, "b_z_top", "b_post"}) || !slices.Equal(pos, []int{0, 1, 2, 3}) {
+		t.Fatalf("departing admin readlist raw rows ids=%v pos=%v", ids, pos)
+	}
+
+	gotDepNoTopCol, err := store.CollectionByID(noTopCtx, depNoTopCol.ID)
+	if err != nil || gotDepNoTopCol.Filtered || !slices.Equal(gotDepNoTopCol.SeriesIDs, []string{"s_pre", uSeries2.ID, "s_post"}) {
+		t.Fatalf("departing no-top collection = %+v err=%v", gotDepNoTopCol, err)
+	}
+	if ids, pos := queryColPositions(depNoTopCol.ID); !slices.Equal(ids, []string{"s_pre", uSeries2.ID, "s_post"}) || !slices.Equal(pos, []int{0, 1, 2}) {
+		t.Fatalf("departing no-top collection raw rows ids=%v pos=%v", ids, pos)
+	}
+	gotDepNoTopRL, err := store.ReadListByID(noTopCtx, depNoTopRL.ID)
+	if err != nil || gotDepNoTopRL.Filtered || !slices.Equal(gotDepNoTopRL.BookIDs, []string{"b_pre", uBook2.ID, "b_post"}) {
+		t.Fatalf("departing no-top readlist = %+v err=%v", gotDepNoTopRL, err)
+	}
+	if ids, pos := queryRLPositions(depNoTopRL.ID); !slices.Equal(ids, []string{"b_pre", uBook2.ID, "b_post"}) || !slices.Equal(pos, []int{0, 1, 2}) {
+		t.Fatalf("departing no-top readlist raw rows ids=%v pos=%v", ids, pos)
+	}
+}

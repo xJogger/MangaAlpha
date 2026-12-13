@@ -221,7 +221,11 @@ class BubbleDetectionCoordinatorTest {
                 },
             )
             val controller = BubbleSessionController(coordinator, scope)
-            val config = ReaderBubbleConfig(enabled = true, triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED)
+            val config = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
+            )
 
             // Blank area tap misses -> passes through (false).
             assertFalse(controller.onSingleTap(makeHit(50f, 1400f, display), config, hudVisible = false))
@@ -254,7 +258,7 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
-    fun openPopupSwitchesDirectlyToAnotherBubbleAndConsumesBlankTapToClose() = runBlocking {
+    fun openPopupDismissesDeterministicallyOnAnySingleTapInBothStylesAndAllowsLongPressDirectSwitch() = runBlocking {
         val provider = FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA, bubbleB, bubbleC) })
         val display = makeDisplayBitmap()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -267,20 +271,47 @@ class BubbleDetectionCoordinatorTest {
                 ioDispatcher = Dispatchers.Unconfined,
             )
             val controller = BubbleSessionController(coordinator, scope)
-            val config = ReaderBubbleConfig(enabled = true, triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED)
 
-            assertTrue(controller.onSingleTap(makeHit(150f, 150f, display), config, hudVisible = false))
+            // 1. NATURAL_STICKER mode: tapping ANOTHER bubble OR blank space while open unconditionally dismisses and consumes tap!
+            val stickerTapConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+            assertTrue(controller.onSingleTap(makeHit(150f, 150f, display), stickerTapConfig, hudVisible = false))
             controller.awaitPendingJobsForTest()
-            assertEquals(0, controller.popupState.value?.currentIndex)
+            assertEquals(bubbleA, controller.popupState.value?.currentBubble)
 
-            // Tap another bubble while popup is open -> one-step seamless switch!
-            assertTrue(controller.onSingleTap(makeHit(700f, 200f, display), config, hudVisible = false))
+            // Single tap directly on bubbleB while open MUST dismiss (1A deterministic dismiss, never switch!).
+            assertTrue(controller.onSingleTap(makeHit(700f, 200f, display), stickerTapConfig, hudVisible = false))
+            assertNull("1A: single tap on another bubble while sticker is open must dismiss", controller.popupState.value)
+
+            // Re-open and tap blank space -> dismiss & return true (no accidental page turn).
+            assertTrue(controller.onSingleTap(makeHit(150f, 150f, display), stickerTapConfig, hudVisible = false))
             assertNotNull(controller.popupState.value)
-            assertEquals(1, controller.popupState.value?.currentIndex)
-            assertEquals(bubbleB, controller.popupState.value?.currentBubble)
+            assertTrue(controller.onSingleTap(makeHit(20f, 1450f, display), stickerTapConfig, hudVisible = false))
+            assertNull(controller.popupState.value)
 
-            // Tap blank space while popup is open -> closes popup AND returns true (consumes tap, no accidental page turn!).
-            assertTrue(controller.onSingleTap(makeHit(20f, 1450f, display), config, hudVisible = false))
+            // 2. CLASSIC_CARD mode: tapping outside card (even on another bubble) also unconditionally dismisses!
+            val classicTapConfig = stickerTapConfig.copy(displayStyle = BubbleDisplayStyle.CLASSIC_CARD)
+            assertTrue(controller.onSingleTap(makeHit(150f, 150f, display), classicTapConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertEquals(bubbleA, controller.popupState.value?.currentBubble)
+            assertTrue(controller.onSingleTap(makeHit(700f, 200f, display), classicTapConfig, hudVisible = false))
+            assertNull("1A: single tap outside classic card must dismiss unconditionally", controller.popupState.value)
+
+            // 3. LONG_PRESS_BUBBLE mode: long-pressing another genuine bubble while open allows 1-step direct switch!
+            val longPressSticker = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+            assertTrue(controller.onLongPress(makeHit(150f, 150f, display), longPressSticker))
+            assertEquals(bubbleA, controller.popupState.value?.currentBubble)
+            assertTrue(controller.onLongPress(makeHit(700f, 200f, display), longPressSticker))
+            assertEquals(bubbleB, controller.popupState.value?.currentBubble)
+            // Single tap still unconditionally dismisses!
+            assertTrue(controller.onSingleTap(makeHit(150f, 150f, display), longPressSticker, hudVisible = false))
             assertNull(controller.popupState.value)
         } finally {
             scope.cancel()
@@ -509,7 +540,9 @@ class BubbleDetectionCoordinatorTest {
             assertFalse(oomCtrl.onSingleTap(makeHit(180f, 160f, display), config, hudVisible = false))
             assertEquals(callsBefore, oomProvider.pageCalls.get())
 
-            // Case 3: Runtime LinkageError during refinement trips circuit breaker and auto-closes open popup.
+            // Case 3: Runtime LinkageError during refinement trips circuit breaker, releases UNet arena, and auto-closes open popup.
+            val arenaReleases = AtomicInteger(0)
+            BubbleDetectorNative.releaseMicroUNetArenaOverrideForTest = { arenaReleases.incrementAndGet() }
             val linkToasts = mutableListOf<String>()
             val linkProvider = FakeProvider(
                 onDetectPage = { roi, _ ->
@@ -525,11 +558,13 @@ class BubbleDetectionCoordinatorTest {
                 onCircuitBreakerTripped = { linkToasts.add(it) },
             )
             val linkCtrl = BubbleSessionController(linkCoord, scope)
-            linkCtrl.onSingleTap(makeHit(180f, 160f, display), config, hudVisible = false)
+            val classicConfig = config.copy(displayStyle = BubbleDisplayStyle.CLASSIC_CARD)
+            linkCtrl.onSingleTap(makeHit(180f, 160f, display), classicConfig, hudVisible = false)
             linkCtrl.awaitPendingJobsForTest()
             assertTrue(linkCtrl.isCircuitBroken)
             assertNull(linkCtrl.popupState.value)
             assertEquals(1, linkToasts.size)
+            assertTrue("tripCircuitBreaker must call BubbleDetectorNative.releaseMicroUNetArena()", arenaReleases.get() >= 1)
         } finally {
             scope.cancel()
             display.releaseOwner()
@@ -842,16 +877,20 @@ class BubbleDetectionCoordinatorTest {
                 ioDispatcher = Dispatchers.Default,
             )
             val controller = BubbleSessionController(coordinator, scope)
-            val config = ReaderBubbleConfig(enabled = true, triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED)
+            val config = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
+                displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
+            )
 
             // Open popup on page 1 -> spawns background refineJob.
-            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue(controller.onLongPress(makeHit(180f, 160f, display1, pageNumber = 1), config))
             assertTrue("Expected page 1 refineJob to enter detectFullPage", refineStarted.await(5, TimeUnit.SECONDS))
             val page1RefineEpoch = refineEpochRef.get()
             assertTrue(page1RefineEpoch > 0)
 
-            // While page 1 refineJob is still in flight, tap sibling page 2 (cache miss).
-            assertTrue(controller.onSingleTap(makeHit(500f, 380f, display2, pageNumber = 2), config, hudVisible = false))
+            // While page 1 refineJob is still in flight, long-press sibling page 2 (cache miss).
+            assertTrue(controller.onLongPress(makeHit(500f, 380f, display2, pageNumber = 2), config))
             val siblingEpoch = siblingFastRoiEpochRef.get()
             assertTrue(
                 "Sibling cache-miss fast ROI must bump activeEpoch past page 1 refineEpoch ($page1RefineEpoch -> $siblingEpoch)",
@@ -904,7 +943,7 @@ class BubbleDetectionCoordinatorTest {
                 usedMicroUNet = allowModel,
             )
         }
-        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { guide, fg, shadow, _, _, _, _, _, _, _, _, _, _, _, _ ->
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { guide, fg, shadow, _, _, _, _, _, _, _, _, _, _, _, _, _ ->
             // Verify guide stays strictly UNCOLORED (WHITE) while fg already had LUT + RGBA tint applied!
             seenGuideUncolored.set(guide.getPixel(0, 0) == Color.WHITE)
             seenForegroundColorizedBeforeCutout.set(
@@ -1124,26 +1163,26 @@ class BubbleDetectionCoordinatorTest {
             val controller = BubbleSessionController(coordinator, scope)
             val config = ReaderBubbleConfig(
                 enabled = true,
-                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                triggerMode = BubbleTriggerMode.LONG_PRESS_BUBBLE,
                 displayStyle = BubbleDisplayStyle.CLASSIC_CARD,
             )
 
             // Warm page 2 into coordinator's LRU pageCache, then close popup.
             val hitPage2 = makeHit(500f, 380f, display2, pageNumber = 2)
-            assertTrue(controller.onSingleTap(hitPage2, config, hudVisible = false))
+            assertTrue(controller.onLongPress(hitPage2, config))
             controller.awaitPendingJobsForTest()
             assertNotNull("Expected page 2 bubbles cached after full-page refine", coordinator.getCachedBubbles(hitPage2.slotKey))
             controller.dismiss()
 
             // Open popup on uncached page 1 -> spawns background refineJob blocked inside detectFullPage.
-            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue(controller.onLongPress(makeHit(180f, 160f, display1, pageNumber = 1), config))
             assertTrue("Expected page 1 refineJob to enter detectFullPage", page1RefineStarted.await(5, TimeUnit.SECONDS))
             val page1RefineEpoch = page1RefineEpochRef.get()
             assertTrue(page1RefineEpoch > 0)
 
-            // Tap ALREADY-CACHED sibling page 2 while page 1 refineJob is in flight:
+            // Long-press ALREADY-CACHED sibling page 2 while page 1 refineJob is in flight:
             // openPopup must unconditionally bump activeEpoch so page 1's C++ scan cancels immediately!
-            assertTrue(controller.onSingleTap(hitPage2, config, hudVisible = false))
+            assertTrue(controller.onLongPress(hitPage2, config))
             val epochAfterCachedSibling = BubbleDetectorNative.activeEpoch
             assertTrue(
                 "Cached sibling page tap must bump activeEpoch past page 1 refineEpoch ($page1RefineEpoch -> $epochAfterCachedSibling)",
@@ -1172,7 +1211,7 @@ class BubbleDetectionCoordinatorTest {
             )
             val lowRamCtrl = BubbleSessionController(lowRamCoord, scope)
             val epochBeforeLocalOnly = BubbleDetectorNative.activeEpoch
-            assertTrue(lowRamCtrl.onSingleTap(makeHit(180f, 160f, display1, pageNumber = 1), config, hudVisible = false))
+            assertTrue(lowRamCtrl.onLongPress(makeHit(180f, 160f, display1, pageNumber = 1), config))
             assertTrue(
                 "localOnly openPopup must advance activeEpoch ($epochBeforeLocalOnly -> ${BubbleDetectorNative.activeEpoch})",
                 BubbleDetectorNative.activeEpoch > epochBeforeLocalOnly,
@@ -1300,6 +1339,372 @@ class BubbleDetectionCoordinatorTest {
             assertTrue(BubbleDetectorNative.isEpochCancelled(epochAfterZoomToggle))
         } finally {
             releaseRefine.countDown()
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun naturalStickerDisablesBackgroundFullPageRefineAndLazilyRunsOnceOnStepBubble() = runBlocking {
+        val fullPageCalls = AtomicInteger(0)
+        val provider = FakeProvider(
+            onDetectPage = { roi, _ ->
+                if (roi != null) {
+                    listOf(bubbleA)
+                } else {
+                    fullPageCalls.incrementAndGet()
+                    listOf(bubbleA, bubbleB, bubbleC)
+                }
+            },
+        )
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // Opening in NATURAL_STICKER mode must NOT launch background full-page refinement!
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertEquals("NATURAL_STICKER openPopup must not auto-run full-page refine", 0, fullPageCalls.get())
+            assertEquals(1, controller.popupState.value!!.bubbles.size)
+            assertFalse(controller.popupState.value!!.isRefining)
+
+            // Explicit stepBubble triggers lazy full-page scan ONCE and advances to bubbleB!
+            assertTrue(controller.stepBubble(1))
+            controller.awaitPendingJobsForTest()
+            assertEquals("Explicit stepBubble must lazily run full-page scan once", 1, fullPageCalls.get())
+            assertEquals(3, controller.popupState.value!!.bubbles.size)
+            assertEquals(bubbleB, controller.popupState.value!!.currentBubble)
+
+            // Subsequent stepBubble reuses full-page list with zero extra scans!
+            assertTrue(controller.stepBubble(1))
+            controller.awaitPendingJobsForTest()
+            assertEquals(1, fullPageCalls.get())
+            assertEquals(bubbleC, controller.popupState.value!!.currentBubble)
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun naturalStickerNativeNeverEmitsFirstFrameRectFlashAndAbortsSilentlyOnStage3NotFound() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val openCachedCalls = AtomicInteger(0)
+        val maskReturnNull = AtomicBoolean(false)
+
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            if (maskReturnNull.get()) {
+                null
+            } else {
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 48,
+                    minY = 48,
+                    maxX = 208,
+                    maxY = 208,
+                    area = 160 * 160,
+                    usedMicroUNet = allowModel,
+                )
+            }
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        val provider = FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) })
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ ->
+                    openCachedCalls.incrementAndGet()
+                    ByteArrayInputStream(byteArrayOf(0x42))
+                },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+                decodeRegionCrop = { _, _, _, _, w, h ->
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+                },
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // Record every single non-null popupState emission!
+            val observedStates = mutableListOf<BubblePopupState>()
+            val collectorJob = scope.launch {
+                controller.popupState.collect { st ->
+                    if (st != null) observedStates.add(st)
+                }
+            }
+
+            // 1. Genuine bubble: FIRST non-null popupState already carries die-cut foreground & shadow (ZERO null-foreground rect flash!).
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertTrue("Expected at least 1 emitted sticker state", observedStates.isNotEmpty())
+            for (st in observedStates) {
+                assertNotNull(
+                    "NATURAL_STICKER with native pipeline must NEVER emit stickerForegroundBitmap == null rectangular flash!",
+                    st.stickerForegroundBitmap,
+                )
+            }
+            assertTrue(controller.popupState.value!!.isHighResCrop)
+            controller.dismiss()
+
+            // 2. Stage-3 NOT_FOUND (predictMask returns null): silently aborts, NEVER opens popup, NEVER calls upgradeClassicHdCrop!
+            observedStates.clear()
+            openCachedCalls.set(0)
+            maskReturnNull.set(true)
+            assertFalse(
+                "Stage-3 NOT_FOUND must silently abort without opening popup",
+                controller.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false),
+            )
+            controller.awaitPendingJobsForTest()
+            assertNull(controller.popupState.value)
+            assertTrue("No popupState may ever be emitted when Stage-3 returns NOT_FOUND", observedStates.isEmpty())
+            assertEquals("Stage-3 NOT_FOUND must NEVER fall back to openCachedOnly / upgradeClassicHdCrop", 0, openCachedCalls.get())
+
+            collectorJob.cancel()
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun stage2InnerWallHitRetriesMaskInferenceStrictlyAtMostOnce() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val predictCalls = AtomicInteger(0)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        // Even if Pass-2 still reports maxX=255, coordinator MUST strictly cap retry count at 1 (total 2 calls).
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            predictCalls.incrementAndGet()
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 40,
+                minY = 40,
+                maxX = 255,
+                maxY = 220,
+                area = 215 * 180,
+                usedMicroUNet = allowModel,
+            )
+        }
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val centeredBubble = BubbleCandidate(350f, 500f, 160f, 140f, 0.9f, BubbleKind.NORMAL_LIGHT)
+            val hit = makeHit(430f, 570f, display)
+            val maskData = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
+            assertNotNull(maskData)
+            assertEquals("Wall hit must retry strictly ONCE (total 2 inference calls)", 2, predictCalls.get())
+            val pass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(centeredBubble, 1000, 1500, tapX = 430f, tapY = 570f)
+            assertTrue(
+                "Final ROI must be expanded 1.42x over Pass-1 ROI (${pass1Roi.width()} -> ${maskData!!.roiEffective.width()})",
+                maskData.roiEffective.width() > pass1Roi.width() * 1.35f,
+            )
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun stepBubbleSkipsStage3RejectedTargetsClearsRefiningAndKeepsValidBubbleOnAllReject() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        val rejectBubbleB = AtomicBoolean(true)
+        val rejectBubbleC = AtomicBoolean(false)
+
+        // Distinguish bubbles by their distinct centers in ROI rendering via tapX/Y or call order:
+        // bubbleA center=(200, 180), bubbleB center=(710, 210), bubbleC center=(430, 900).
+        // Encode bubble identity into display pixel color at each bubble's center!
+        display.withBitmap { bmp ->
+            val sx = bmp.width / 1000f
+            val sy = bmp.height / 1500f
+            // Paint distinct solid patches around each bubble center in display bitmap:
+            // bubbleA -> WHITE, bubbleB -> RED (rejected), bubbleC -> BLUE (conditionally rejected).
+            for (y in 0 until bmp.height) {
+                for (x in 0 until bmp.width) {
+                    val effX = x / sx
+                    val effY = y / sy
+                    when {
+                        bubbleB.contains(effX, effY) -> bmp.setPixel(x, y, Color.RED)
+                        bubbleC.contains(effX, effY) -> bmp.setPixel(x, y, Color.BLUE)
+                    }
+                }
+            }
+        }
+
+        BubbleDetectorNative.predictMaskOverrideForTest = { roiBmp, tapX, tapY, _, allowModel, _ ->
+            val px = roiBmp.getPixel(tapX.toInt().coerceIn(0, 255), tapY.toInt().coerceIn(0, 255))
+            when {
+                px == Color.RED && rejectBubbleB.get() -> null
+                px == Color.BLUE && rejectBubbleC.get() -> null
+                else -> BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 48,
+                    minY = 48,
+                    maxX = 208,
+                    maxY = 208,
+                    area = 160 * 160,
+                    usedMicroUNet = allowModel,
+                )
+            }
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        val fullPageCalls = AtomicInteger(0)
+        val provider = FakeProvider(
+            onDetectPage = { roi, _ ->
+                if (roi != null) {
+                    listOf(bubbleA)
+                } else {
+                    fullPageCalls.incrementAndGet()
+                    listOf(bubbleA, bubbleB, bubbleC)
+                }
+            },
+        )
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // 1. Open on bubbleA (local-only until first step).
+            assertTrue(controller.onSingleTap(makeHit(200f, 180f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertEquals(bubbleA, controller.popupState.value?.currentBubble)
+            assertFalse(controller.popupState.value!!.isRefining)
+
+            // 2. Step +1 triggers lazy full-page scan -> bubbleB is Stage-3 rejected -> must commit fullBubbles,
+            //    set isRefining = false, and skip straight to valid bubbleC!
+            assertTrue(controller.stepBubble(1))
+            controller.awaitPendingJobsForTest()
+            val afterSkip = controller.popupState.value
+            assertNotNull(afterSkip)
+            assertEquals(1, fullPageCalls.get())
+            assertFalse("isRefining must settle to false after skipping rejected bubble", afterSkip!!.isRefining)
+            assertEquals("fullBubbles must be committed even when intermediate target was rejected", 3, afterSkip.bubbles.size)
+            assertEquals("Must skip rejected bubbleB and land on bubbleC", bubbleC, afterSkip.currentBubble)
+            assertEquals(2, afterSkip.currentIndex)
+
+            // 3. Stepping backward (-1) on already-loaded full-page list must also skip bubbleB back to bubbleA!
+            assertTrue(controller.stepBubble(-1))
+            controller.awaitPendingJobsForTest()
+            val afterBackSkip = controller.popupState.value!!
+            assertFalse(afterBackSkip.isRefining)
+            assertEquals(bubbleA, afterBackSkip.currentBubble)
+            assertEquals(0, afterBackSkip.currentIndex)
+
+            // 4. All-remaining-rejected case: reopen fresh coordinator where BOTH bubbleB and bubbleC are rejected.
+            controller.dismiss()
+            coordinator.clearCache()
+            rejectBubbleC.set(true)
+            assertTrue(controller.onSingleTap(makeHit(200f, 180f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            val originalSticker = controller.popupState.value?.stickerForegroundBitmap
+            assertNotNull(originalSticker)
+
+            assertTrue(controller.stepBubble(1))
+            controller.awaitPendingJobsForTest()
+            val allRejectedState = controller.popupState.value
+            assertNotNull(allRejectedState)
+            assertFalse("isRefining must NEVER stick at true when all step targets are rejected", allRejectedState!!.isRefining)
+            assertEquals("fullBubbles must still be committed", 3, allRejectedState.bubbles.size)
+            assertEquals("Must retain original valid bubbleA when no remaining targets pass Stage-3", bubbleA, allRejectedState.currentBubble)
+            assertEquals(0, allRejectedState.currentIndex)
+            assertSame("Original valid sticker bitmap must remain displayed", originalSticker, allRejectedState.stickerForegroundBitmap)
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun onPageChangedReleasesMicroUNetArenaAndDarkBubbleFlagPlumbsToStage4Cutout() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val arenaReleases = AtomicInteger(0)
+        val seenDarkFlag = AtomicReference<Boolean?>(null)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+
+        BubbleDetectorNative.releaseMicroUNetArenaOverrideForTest = { arenaReleases.incrementAndGet() }
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 48,
+                minY = 48,
+                maxX = 208,
+                maxY = 208,
+                area = 160 * 160,
+                usedMicroUNet = allowModel,
+                isDarkBubble = true,
+            )
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, isDark, _ ->
+            seenDarkFlag.set(isDark)
+            true
+        }
+
+        val provider = FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) })
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertEquals("Stage-3 isDarkBubble=true must be plumbed to Stage-4 cutout", true, seenDarkFlag.get())
+            assertNotNull(controller.popupState.value)
+
+            val releasesBefore = arenaReleases.get()
+            controller.onPageChanged()
+            assertNull("onPageChanged must dismiss active sticker popup", controller.popupState.value)
+            assertEquals(
+                "onPageChanged must synchronously release 15.3 MB MicroUNet JNI arena",
+                releasesBefore + 1,
+                arenaReleases.get(),
+            )
+        } finally {
             scope.cancel()
             display.releaseOwner()
         }

@@ -20,6 +20,8 @@ type Job struct {
 	Key CacheKey
 	// Convert invokes waitPage before reading and processing each source page.
 	Convert func(ctx context.Context, out io.Writer, waitPage func(context.Context) error) error
+	// OnResult is optionally invoked after Convert and Cache.Write finish.
+	OnResult func(err error)
 }
 
 type QueueStatus struct {
@@ -209,6 +211,9 @@ func (q *Queue) run() {
 				return q.waitPage(ctx, task)
 			})
 		})
+		if task.job.OnResult != nil {
+			task.job.OnResult(err)
+		}
 		q.mu.Lock()
 		q.active, task.path, task.err = nil, path, err
 		if err != nil {

@@ -4,11 +4,68 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
+
+const (
+	errReasonGitHubRateLimited = "GitHub 接口匿名限流，请稍后重试或更换代理节点"
+	errReasonUpstreamGateway   = "代理或远端网关返回错误"
+)
+
+type githubHTTPStatusError struct {
+	statusCode  int
+	rateLimited bool
+	stage       string
+}
+
+func newGitHubHTTPStatusError(stage string, resp *http.Response, body []byte) error {
+	if resp == nil {
+		return errors.New("empty HTTP response")
+	}
+	rateLimited := resp.StatusCode == http.StatusTooManyRequests
+	if resp.StatusCode == http.StatusForbidden {
+		if strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+			rateLimited = true
+		} else if len(body) > 0 {
+			lowerBody := strings.ToLower(string(body))
+			if strings.Contains(lowerBody, "rate limit") || strings.Contains(lowerBody, "abuse detection") {
+				rateLimited = true
+			}
+		}
+	}
+	return &githubHTTPStatusError{
+		statusCode:  resp.StatusCode,
+		rateLimited: rateLimited,
+		stage:       stage,
+	}
+}
+
+func (e *githubHTTPStatusError) Error() string {
+	if e.stage != "" {
+		return fmt.Sprintf("%s returned HTTP %d", e.stage, e.statusCode)
+	}
+	return fmt.Sprintf("GitHub release check returned HTTP %d", e.statusCode)
+}
+
+func (e *githubHTTPStatusError) DiagnosticCode() string {
+	switch e.statusCode {
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		return "RATE_LIMITED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return "UPSTREAM_GATEWAY_ERROR"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusUnauthorized:
+		return "AUTH_FAILED"
+	default:
+		return "HTTP_ERROR"
+	}
+}
 
 // UpdateError reports a fixed operation description and an allowlisted reason.
 // Do not pass external values such as paths, URLs, or subprocess output as the operation.
@@ -44,7 +101,41 @@ func updateErrorReason(err error) string {
 		return "操作已取消"
 	case errors.Is(err, errUpdateChecksumMismatch):
 		return "SHA-256 校验不匹配"
+	case errors.Is(err, errReleaseAssetPending):
+		return "新版本安装包仍在构建发布中，请稍后重试"
+	case errors.Is(err, errInvalidReleaseTag):
+		return "远端返回了非正式发布版本标签"
 	}
+
+	var statusErr *githubHTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.statusCode {
+		case http.StatusForbidden, http.StatusTooManyRequests:
+			return errReasonGitHubRateLimited
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return errReasonUpstreamGateway
+		case http.StatusNotFound:
+			return "所需资源不存在"
+		case http.StatusUnauthorized:
+			return "远端拒绝访问"
+		}
+	}
+
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(lower, "http 403"),
+			strings.Contains(lower, "http 429"),
+			strings.Contains(lower, "x-ratelimit-remaining: 0"),
+			strings.Contains(lower, "rate limit"):
+			return errReasonGitHubRateLimited
+		case strings.Contains(lower, "http 502"),
+			strings.Contains(lower, "http 503"),
+			strings.Contains(lower, "http 504"):
+			return errReasonUpstreamGateway
+		}
+	}
+
 	switch diagnostics.ClassifyError(err) {
 	case "TIMEOUT":
 		return "操作超时"
@@ -59,7 +150,7 @@ func updateErrorReason(err error) string {
 	case "NOT_FOUND":
 		return "所需资源不存在"
 	case "RATE_LIMITED":
-		return "远端限制了请求频率"
+		return errReasonGitHubRateLimited
 	default:
 		return "操作未完成"
 	}

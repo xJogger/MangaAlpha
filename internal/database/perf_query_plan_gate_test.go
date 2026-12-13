@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -831,7 +832,7 @@ func perfPlanChecks(name string) []perfPlanCheck {
 		}
 	case "save-book-read-progress":
 		return []perfPlanCheck{
-			{"SELECT b.series_id,COALESCE(z.page_count,0) FROM books b", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+			{"SELECT b.series_id,COALESCE(z.page_count,0),COALESCE(p.completed,0)", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
 		}
 	case "fts", "fts-offset", "category":
 		return []perfPlanCheck{{"WITH _cand(series_id)", []string{"MATERIALIZE _cand", "SCAN f VIRTUAL TABLE INDEX", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}}}
@@ -1357,24 +1358,176 @@ FROM books`); err != nil {
 	}
 }
 
+var (
+	zipIndexesRefRe     = regexp.MustCompile(`(?i)\b(DELETE\s+FROM|FROM|JOIN)\s+zip_indexes(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?`)
+	zipIndexesIndexedRe = regexp.MustCompile(`(?i)^\s+INDEXED\s+BY\s+idx_zip_indexes_summary\b`)
+)
+
+// foldConstStringExpr recursively folds constant string literal expressions
+// including parenthesized expressions and token.ADD concatenations.
+func foldConstStringExpr(expr ast.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", false
+		}
+		v, err := strconv.Unquote(e.Value)
+		if err != nil {
+			return "", false
+		}
+		return v, true
+	case *ast.ParenExpr:
+		return foldConstStringExpr(e.X)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", false
+		}
+		left, okL := foldConstStringExpr(e.X)
+		if !okL {
+			return "", false
+		}
+		right, okR := foldConstStringExpr(e.Y)
+		if !okR {
+			return "", false
+		}
+		return left + right, true
+	default:
+		return "", false
+	}
+}
+
+func flattenAddOperands(expr ast.Expr, out *[]ast.Expr) {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		flattenAddOperands(e.X, out)
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			flattenAddOperands(e.X, out)
+			flattenAddOperands(e.Y, out)
+			return
+		}
+		*out = append(*out, e)
+	default:
+		*out = append(*out, expr)
+	}
+}
+
+func scanZipIndexesCoveringViolations(
+	fset *token.FileSet,
+	rel string,
+	file *ast.File,
+	allowedFuncQuota map[string]int,
+	usedQuota map[string]int,
+) []string {
+	var violations []string
+	checkString := func(funcName string, pos token.Pos, val string) {
+		if !strings.Contains(strings.ToLower(val), "zip_indexes") {
+			return
+		}
+		normalized := strings.Join(strings.Fields(val), " ")
+		matches := zipIndexesRefRe.FindAllStringSubmatchIndex(normalized, -1)
+		if len(matches) == 0 {
+			return
+		}
+		p := fset.Position(pos)
+		for _, m := range matches {
+			kw := strings.ToUpper(strings.Join(strings.Fields(normalized[m[2]:m[3]]), " "))
+			if kw == "DELETE FROM" {
+				continue
+			}
+			tailStart := m[1]
+			if m[4] >= 0 && strings.EqualFold(normalized[m[4]:m[5]], "INDEXED") {
+				tailStart = m[4] - 1
+			}
+			tail := normalized[tailStart:]
+			if zipIndexesIndexedRe.MatchString(tail) {
+				continue
+			}
+			usedQuota[funcName]++
+			quota := allowedFuncQuota[funcName]
+			if usedQuota[funcName] <= quota {
+				continue
+			}
+			violations = append(violations, fmt.Sprintf(
+				"%s:%d (%s): missing INDEXED BY idx_zip_indexes_summary (count %d > quota %d) in %q",
+				rel, p.Line, funcName, usedQuota[funcName], quota, normalized,
+			))
+		}
+	}
+
+	var inspectNode func(funcName string, node ast.Node)
+	inspectNode = func(funcName string, node ast.Node) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch e := n.(type) {
+			case *ast.BinaryExpr:
+				if e.Op != token.ADD {
+					return true
+				}
+				if folded, ok := foldConstStringExpr(e); ok {
+					checkString(funcName, e.Pos(), folded)
+					return false
+				}
+				var operands []ast.Expr
+				flattenAddOperands(e, &operands)
+				var runBuf strings.Builder
+				var runPos token.Pos
+				flushRun := func() {
+					if runBuf.Len() > 0 {
+						checkString(funcName, runPos, runBuf.String())
+						runBuf.Reset()
+						runPos = token.NoPos
+					}
+				}
+				for _, op := range operands {
+					if folded, ok := foldConstStringExpr(op); ok {
+						if runPos == token.NoPos {
+							runPos = op.Pos()
+						}
+						runBuf.WriteString(folded)
+					} else {
+						flushRun()
+						inspectNode(funcName, op)
+					}
+				}
+				flushRun()
+				return false
+			case *ast.BasicLit:
+				if folded, ok := foldConstStringExpr(e); ok {
+					checkString(funcName, e.Pos(), folded)
+				}
+				return false
+			}
+			return true
+		})
+	}
+
+	for _, decl := range file.Decls {
+		funcName := "<package>"
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil {
+			funcName = fn.Name.Name
+		}
+		inspectNode(funcName, decl)
+	}
+	return violations
+}
+
 func TestInvariantZipIndexesCoveringIndexStaticGate(t *testing.T) {
 	t.Parallel()
 	internalRoot := filepath.Clean(filepath.Join("..", "..", "internal"))
-	refRe := regexp.MustCompile(`(?i)\b(DELETE\s+FROM|FROM|JOIN)\s+zip_indexes(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?`)
-	indexedRe := regexp.MustCompile(`(?i)^\s+INDEXED\s+BY\s+idx_zip_indexes_summary\b`)
 
-	// Explicit allowlist: ONLY queries that read index_json (not in covering index)
-	// or the one-time startup migration COUNT(*) backfill.
-	allowedFunc := map[string]bool{
-		"ArchiveIndexRaw":           true,
-		"ArchiveIndexRawForVersion": true,
-		"insertUnionZipIndexesTx":   true,
-		"ensureStatsRollupTables":   true,
+	// Exact per-function allowlist quotas: ONLY queries that read index_json
+	// (not in covering index) or the one-time startup migration COUNT(*) backfill.
+	allowedFuncQuota := map[string]int{
+		"ArchiveIndexRaw":           1,
+		"ArchiveIndexRawForVersion": 1,
+		"insertUnionZipIndexesTx":   1,
+		"ensureStatsRollupTables":   1,
 	}
 	allowedRelPath := map[string]bool{
 		"perfbench/catalog_sql.go": true,
 	}
 
+	usedQuota := make(map[string]int)
 	var violations []string
 	var scanned int
 	err := filepath.WalkDir(internalRoot, func(path string, d fs.DirEntry, err error) error {
@@ -1398,53 +1551,7 @@ func TestInvariantZipIndexesCoveringIndexStaticGate(t *testing.T) {
 			return fmt.Errorf("parse %s: %w", rel, err)
 		}
 		scanned++
-
-		checkLit := func(funcName string, lit *ast.BasicLit) {
-			if lit.Kind != token.STRING {
-				return
-			}
-			val, err := strconv.Unquote(lit.Value)
-			if err != nil || !strings.Contains(strings.ToLower(val), "zip_indexes") {
-				return
-			}
-			normalized := strings.Join(strings.Fields(val), " ")
-			matches := refRe.FindAllStringSubmatchIndex(normalized, -1)
-			if len(matches) == 0 {
-				return
-			}
-			pos := fset.Position(lit.Pos())
-			for _, m := range matches {
-				kw := strings.ToUpper(strings.Join(strings.Fields(normalized[m[2]:m[3]]), " "))
-				if kw == "DELETE FROM" {
-					continue
-				}
-				tailStart := m[1]
-				if m[4] >= 0 && strings.EqualFold(normalized[m[4]:m[5]], "INDEXED") {
-					tailStart = m[4] - 1
-				}
-				tail := normalized[tailStart:]
-				if indexedRe.MatchString(tail) {
-					continue
-				}
-				if allowedFunc[funcName] {
-					continue
-				}
-				violations = append(violations, fmt.Sprintf("%s:%d (%s): missing INDEXED BY idx_zip_indexes_summary in %q", rel, pos.Line, funcName, normalized))
-			}
-		}
-
-		for _, decl := range file.Decls {
-			funcName := "<package>"
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil {
-				funcName = fn.Name.Name
-			}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				if lit, ok := n.(*ast.BasicLit); ok {
-					checkLit(funcName, lit)
-				}
-				return true
-			})
-		}
+		violations = append(violations, scanZipIndexesCoveringViolations(fset, rel, file, allowedFuncQuota, usedQuota)...)
 		return nil
 	})
 	if err != nil {
@@ -1456,4 +1563,55 @@ func TestInvariantZipIndexesCoveringIndexStaticGate(t *testing.T) {
 	if len(violations) > 0 {
 		t.Fatalf("zip_indexes queries missing INDEXED BY idx_zip_indexes_summary:\n%s", strings.Join(violations, "\n"))
 	}
+	var quotaMismatches []string
+	for fn, quota := range allowedFuncQuota {
+		if got := usedQuota[fn]; got != quota {
+			quotaMismatches = append(quotaMismatches, fmt.Sprintf("%s: observed %d unindexed zip_indexes queries, expected exact quota %d", fn, got, quota))
+		}
+	}
+	slices.Sort(quotaMismatches)
+	if len(quotaMismatches) > 0 {
+		t.Fatalf("zip_indexes allowlist quota mismatch:\n%s", strings.Join(quotaMismatches, "\n"))
+	}
+
+	t.Run("synthetic_concat_and_quota_enforcement", func(t *testing.T) {
+		const syntheticSrc = `package synthetic
+
+func concatBypass(cols string) (string, string, string, string) {
+	q1 := "SELECT book_id FROM " + "zip_indexes WHERE book_id=?"
+	q2 := "SELECT " + cols + (" FROM " + "zip_indexes WHERE book_id=?")
+	q3 := "SELECT book_id FROM " + "zip_indexes" + " INDEXED BY idx_zip_indexes_summary WHERE book_id=?"
+	q4 := "DELETE FROM " + "zip_indexes WHERE book_id=?"
+	return q1, q2, q3, q4
+}
+
+func ArchiveIndexRaw() (string, string) {
+	okFirst := "SELECT index_json FROM zip_indexes WHERE book_id=?"
+	extraBypass := "SELECT page_count " + "FROM " + "zip_indexes WHERE book_id=?"
+	return okFirst, extraBypass
+}
+`
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "synthetic.go", syntheticSrc, 0)
+		if err != nil {
+			t.Fatalf("parse synthetic source: %v", err)
+		}
+		synQuota := map[string]int{"ArchiveIndexRaw": 1}
+		synUsed := make(map[string]int)
+		synViolations := scanZipIndexesCoveringViolations(fset, "synthetic.go", file, synQuota, synUsed)
+
+		if len(synViolations) != 3 {
+			t.Fatalf("expected exactly 3 violations (q1, q2, extraBypass), got %d:\n%s", len(synViolations), strings.Join(synViolations, "\n"))
+		}
+		if synUsed["concatBypass"] != 2 {
+			t.Fatalf("concatBypass unindexed count = %d, want 2 (q3 indexed and q4 DELETE must be ignored)", synUsed["concatBypass"])
+		}
+		if synUsed["ArchiveIndexRaw"] != 2 {
+			t.Fatalf("ArchiveIndexRaw unindexed count = %d, want 2 (1 allowed + 1 over-quota)", synUsed["ArchiveIndexRaw"])
+		}
+		joined := strings.Join(synViolations, "\n")
+		if !strings.Contains(joined, "(ArchiveIndexRaw): missing INDEXED BY idx_zip_indexes_summary (count 2 > quota 1)") {
+			t.Fatalf("expected ArchiveIndexRaw over-quota violation, got:\n%s", joined)
+		}
+	})
 }

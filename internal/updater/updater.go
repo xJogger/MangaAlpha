@@ -27,6 +27,11 @@ import (
 
 const (
 	DefaultLatestReleaseURL       = "https://api.github.com/repos/xJogger/MangaAlpha/releases/latest"
+	DefaultReleaseHTMLFallbackURL = "https://github.com/xJogger/MangaAlpha/releases/latest"
+	DefaultReleaseDownloadBaseURL = "https://github.com/xJogger/MangaAlpha/releases/download"
+	DefaultReleaseTagBaseURL      = "https://github.com/xJogger/MangaAlpha/releases/tag"
+	releaseTagPathPrefix          = "/xjogger/mangaalpha/releases/tag/"
+	fallbackReleaseNotesNotice    = "已通过免限流回退通道获取最新版本信息，完整更新日志请点击上方链接前往 GitHub Release 查看。"
 	SettingUpdateCheckEnabled     = "update_check_enabled"
 	SettingUpdateDismissedVersion = "update_dismissed_version"
 	SettingUpdateCacheJSON        = "update_check_cache_json"
@@ -45,6 +50,7 @@ const (
 	StagingDirPrefix = ".mangaalpha-update-"
 
 	maxSelfUpdateArchiveBytes = 256 << 20 // 256 MiB
+	maxFallbackChecksumsBytes = 64 << 10  // 64 KiB
 	backupExtraBufferBytes    = 64 << 20  // 64 MiB
 )
 
@@ -54,6 +60,8 @@ var (
 	ErrNoUpdateAvailable      = errors.New("no newer release available")
 	ErrVersionRequired        = errors.New("请明确指定要升级到的版本")
 	errUpdateChecksumMismatch = errors.New("SHA-256 校验不匹配")
+	errReleaseAssetPending    = errors.New("release asset is not yet published in SHA256SUMS")
+	errInvalidReleaseTag      = errors.New("release tag is not an official release version")
 	ErrVersionMismatch        = errors.New("requested version does not match latest checked release")
 	ErrInsufficientDiskSpace  = errors.New("insufficient disk space for database backup")
 )
@@ -142,20 +150,22 @@ type cachedRelease struct {
 }
 
 type Service struct {
-	store              *database.Store
-	logger             *slog.Logger
-	dataDir            string
-	releaseAPIURL      string
-	currentVersion     string
-	goos               string
-	goarch             string
-	inDocker           bool
-	nowFunc            func() time.Time
-	envProbe           *EnvProbe
-	allowLoopbackTest  bool
-	verifyBinaryFn     func(ctx context.Context, binPath, expectedVersion string) error
-	freeSpaceFn        func(dir string) (int64, error)
-	restartNotifyDelay time.Duration
+	store                  *database.Store
+	logger                 *slog.Logger
+	dataDir                string
+	releaseAPIURL          string
+	releaseHTMLFallbackURL string
+	releaseDownloadBaseURL string
+	currentVersion         string
+	goos                   string
+	goarch                 string
+	inDocker               bool
+	nowFunc                func() time.Time
+	envProbe               *EnvProbe
+	allowLoopbackTest      bool
+	verifyBinaryFn         func(ctx context.Context, binPath, expectedVersion string) error
+	freeSpaceFn            func(dir string) (int64, error)
+	restartNotifyDelay     time.Duration
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -167,6 +177,7 @@ type Service struct {
 	checking           bool
 	lastError          string
 	cached             cachedRelease
+	evictedCached      cachedRelease
 	applyActive        bool
 	selfUpdateState    string
 	selfUpdateTarget   string
@@ -286,6 +297,10 @@ func (s *Service) SetCurrentVersion(v string) {
 	}
 	s.mu.Lock()
 	s.currentVersion = v
+	if s.cached.LatestVersion == "" && s.evictedCached.LatestVersion != "" && !isStaleCachedRelease(s.evictedCached, v) {
+		s.cached = s.evictedCached
+		s.evictedCached = cachedRelease{}
+	}
 	s.mu.Unlock()
 }
 
@@ -315,6 +330,24 @@ func (s *Service) dismissedVersion(ctx context.Context) string {
 	return strings.TrimSpace(raw)
 }
 
+func isStaleCachedRelease(c cachedRelease, currentVersion string) bool {
+	return c.LatestVersion != "" && CompareVersions(c.LatestVersion, currentVersion) < 0
+}
+
+func (s *Service) clearCachedSetting(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clearCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.store.SetSetting(clearCtx, SettingUpdateCacheJSON, ""); err != nil && s.logger != nil {
+		s.logger.Debug("updater failed to clear stale cache setting", "error", err)
+	}
+}
+
 func (s *Service) loadCached(ctx context.Context) {
 	if s.store == nil {
 		return
@@ -324,11 +357,21 @@ func (s *Service) loadCached(ctx context.Context) {
 		return
 	}
 	var c cachedRelease
-	if json.Unmarshal([]byte(raw), &c) == nil {
-		s.mu.Lock()
-		s.cached = c
-		s.mu.Unlock()
+	if json.Unmarshal([]byte(raw), &c) != nil {
+		return
 	}
+	s.mu.Lock()
+	cur := s.currentVersion
+	if isStaleCachedRelease(c, cur) {
+		s.cached = cachedRelease{}
+		s.evictedCached = c
+		s.mu.Unlock()
+		s.clearCachedSetting(ctx)
+		return
+	}
+	s.cached = c
+	s.evictedCached = cachedRelease{}
+	s.mu.Unlock()
 }
 
 func (s *Service) saveCached(ctx context.Context, c cachedRelease) {
@@ -367,8 +410,13 @@ func (s *Service) maybeAutoCheck() {
 		return
 	}
 	s.mu.RLock()
-	checkedAt := s.cached.CheckedAt
+	cur := s.currentVersion
+	c := s.cached
 	s.mu.RUnlock()
+	if isStaleCachedRelease(c, cur) {
+		c = cachedRelease{}
+	}
+	checkedAt := c.CheckedAt
 	if checkedAt != "" {
 		if t, err := time.Parse(time.RFC3339, checkedAt); err == nil {
 			if s.nowFunc().Sub(t) < DefaultCheckInterval {
@@ -441,6 +489,10 @@ func (s *Service) Status(ctx context.Context) Status {
 	suErr := s.selfUpdateError
 	suBackup := s.selfUpdateBackup
 	s.mu.RUnlock()
+
+	if isStaleCachedRelease(c, cur) {
+		c = cachedRelease{}
+	}
 
 	autoEnabled := s.autoCheckEnabled(ctx)
 	dismissedVer := s.dismissedVersion(ctx)
@@ -609,6 +661,173 @@ type githubReleaseDTO struct {
 	} `json:"assets"`
 }
 
+func (s *Service) fallbackEndpointsLocked(apiURL string) (htmlURL, downloadBaseURL string, ok bool) {
+	if fb := strings.TrimSpace(s.releaseHTMLFallbackURL); fb != "" {
+		dlBase := strings.TrimRight(strings.TrimSpace(s.releaseDownloadBaseURL), "/")
+		if dlBase == "" {
+			dlBase = DefaultReleaseDownloadBaseURL
+		}
+		return fb, dlBase, true
+	}
+	if apiURL == DefaultLatestReleaseURL {
+		dlBase := strings.TrimRight(strings.TrimSpace(s.releaseDownloadBaseURL), "/")
+		if dlBase == "" {
+			dlBase = DefaultReleaseDownloadBaseURL
+		}
+		return DefaultReleaseHTMLFallbackURL, dlBase, true
+	}
+	return "", "", false
+}
+
+func extractReleaseTagFromPath(p string) (string, bool) {
+	lower := strings.ToLower(p)
+	if !strings.HasPrefix(lower, releaseTagPathPrefix) {
+		return "", false
+	}
+	tag := strings.TrimSpace(p[len(releaseTagPathPrefix):])
+	if tag == "" || strings.Contains(tag, "/") {
+		return "", false
+	}
+	return tag, true
+}
+
+func (s *Service) checkViaGitHubWebRedirect(
+	ctx context.Context,
+	client *http.Client,
+	goos, goarch string,
+	fallbackHTMLURL, downloadBaseURL string,
+	allowLoopback bool,
+) (cachedRelease, error) {
+	if err := isAllowedUpdateURL(fallbackHTMLURL, allowLoopback); err != nil {
+		return cachedRelease{}, err
+	}
+	if err := isAllowedUpdateURL(downloadBaseURL, allowLoopback); err != nil {
+		return cachedRelease{}, err
+	}
+
+	redirectClient := *client
+	redirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if err := isAllowedUpdateURL(req.URL.String(), allowLoopback); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if strings.HasPrefix(strings.ToLower(req.URL.Path), releaseTagPathPrefix) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 {
+			orig := via[0].URL
+			if !strings.EqualFold(orig.Scheme, req.URL.Scheme) || !strings.EqualFold(orig.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+			}
+		}
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fallbackHTMLURL, nil)
+	if err != nil {
+		return cachedRelease{}, err
+	}
+	req.Header.Set("User-Agent", updateUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+
+	resp, err := redirectClient.Do(req)
+	if err != nil {
+		return cachedRelease{}, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+
+	var tag string
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc == "" {
+			return cachedRelease{}, fmt.Errorf("%w: missing redirect location", errInvalidReleaseTag)
+		}
+		targetURL, parseErr := resp.Request.URL.Parse(loc)
+		if parseErr != nil {
+			return cachedRelease{}, fmt.Errorf("%w: invalid redirect location", errInvalidReleaseTag)
+		}
+		if err := isAllowedUpdateURL(targetURL.String(), allowLoopback); err != nil {
+			return cachedRelease{}, fmt.Errorf("redirect blocked: %w", err)
+		}
+		var ok bool
+		tag, ok = extractReleaseTagFromPath(targetURL.Path)
+		if !ok {
+			return cachedRelease{}, fmt.Errorf("%w: unexpected redirect path", errInvalidReleaseTag)
+		}
+	case http.StatusOK:
+		var ok bool
+		tag, ok = extractReleaseTagFromPath(resp.Request.URL.Path)
+		if !ok {
+			return cachedRelease{}, fmt.Errorf("%w: release redirect did not resolve to tag path", errInvalidReleaseTag)
+		}
+	default:
+		return cachedRelease{}, newGitHubHTTPStatusError("GitHub release web fallback", resp, nil)
+	}
+
+	if !buildinfo.IsOfficialReleaseVersion(tag) {
+		return cachedRelease{}, fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
+	}
+
+	dlBase := strings.TrimRight(downloadBaseURL, "/")
+	checksumsURL := dlBase + "/" + url.PathEscape(tag) + "/SHA256SUMS"
+	if err := isAllowedUpdateURL(checksumsURL, allowLoopback); err != nil {
+		return cachedRelease{}, err
+	}
+
+	sumReq, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+	if err != nil {
+		return cachedRelease{}, err
+	}
+	sumReq.Header.Set("User-Agent", updateUserAgent)
+	sumResp, err := client.Do(sumReq)
+	if err != nil {
+		return cachedRelease{}, err
+	}
+	sumBody, sumReadErr := io.ReadAll(io.LimitReader(sumResp.Body, maxFallbackChecksumsBytes))
+	sumResp.Body.Close()
+	if sumReadErr != nil {
+		return cachedRelease{}, sumReadErr
+	}
+	if sumResp.StatusCode == http.StatusNotFound {
+		return cachedRelease{}, fmt.Errorf("%w: SHA256SUMS returned HTTP 404", errReleaseAssetPending)
+	}
+	if sumResp.StatusCode != http.StatusOK {
+		return cachedRelease{}, newGitHubHTTPStatusError("GitHub SHA256SUMS fallback", sumResp, sumBody)
+	}
+
+	wantAsset := expectedAssetFilename(tag, goos, goarch)
+	if _, err := parseSHA256SUMS(sumBody, wantAsset); err != nil {
+		return cachedRelease{}, fmt.Errorf("%w: %v", errReleaseAssetPending, err)
+	}
+
+	assetName := ""
+	assetURL := ""
+	if wantAsset != "" {
+		assetName = wantAsset
+		assetURL = dlBase + "/" + url.PathEscape(tag) + "/" + url.PathEscape(wantAsset)
+		if err := isAllowedUpdateURL(assetURL, allowLoopback); err != nil {
+			return cachedRelease{}, err
+		}
+	}
+
+	return cachedRelease{
+		LatestVersion: tag,
+		ReleaseURL:    DefaultReleaseTagBaseURL + "/" + url.PathEscape(tag),
+		ReleaseNotes:  fallbackReleaseNotesNotice,
+		AssetName:     assetName,
+		AssetURL:      assetURL,
+		AssetSize:     0,
+		ChecksumsURL:  checksumsURL,
+		CheckedAt:     s.nowFunc().UTC().Format(time.RFC3339),
+	}, nil
+}
+
 func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	s.mu.Lock()
 	if s.checking {
@@ -620,6 +839,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	goos, goarch := s.goos, s.goarch
 	apiURL := s.releaseAPIURL
 	allowLoopback := s.allowLoopbackTest
+	fallbackHTMLURL, fallbackDLBase, canFallback := s.fallbackEndpointsLocked(apiURL)
 	s.mu.Unlock()
 
 	defer func() {
@@ -655,9 +875,30 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 		return s.Status(ctx), readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("GitHub release check returned HTTP %d", resp.StatusCode)
-		s.recordError(err)
-		return s.Status(ctx), err
+		statusErr := newGitHubHTTPStatusError("GitHub release check", resp, body)
+		if canFallback && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) {
+			fallbackCache, fbErr := s.checkViaGitHubWebRedirect(ctx, client, goos, goarch, fallbackHTMLURL, fallbackDLBase, allowLoopback)
+			if fbErr == nil {
+				s.mu.Lock()
+				s.cached = fallbackCache
+				s.evictedCached = cachedRelease{}
+				s.lastError = ""
+				s.mu.Unlock()
+				s.saveCached(ctx, fallbackCache)
+				diagnostics.Default().Record(diagnostics.Event{
+					Level:     diagnostics.LevelInfo,
+					Component: "updater",
+					Stage:     "update_check",
+					Action:    "fallback_ok",
+					Detail:    fmt.Sprintf("resolved %s via GitHub web redirect fallback after API HTTP %d", fallbackCache.LatestVersion, resp.StatusCode),
+				})
+				return s.Status(ctx), nil
+			}
+			s.recordError(fbErr)
+			return s.Status(ctx), fbErr
+		}
+		s.recordError(statusErr)
+		return s.Status(ctx), statusErr
 	}
 	var dto githubReleaseDTO
 	if err := json.Unmarshal(body, &dto); err != nil {
@@ -689,6 +930,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	}
 	s.mu.Lock()
 	s.cached = c
+	s.evictedCached = cachedRelease{}
 	s.lastError = ""
 	s.mu.Unlock()
 	s.saveCached(ctx, c)
@@ -931,7 +1173,11 @@ func (s *Service) runSelfUpdate(
 		return
 	}
 
-	s.setSelfUpdateProgress(SelfUpdateStateVerifying, "正在核验安装包 SHA-256 与目录结构…", rel.AssetSize, rel.AssetSize)
+	verifyDone, verifyTotal := rel.AssetSize, rel.AssetSize
+	if verifyTotal <= 0 {
+		verifyDone, verifyTotal = -1, -1
+	}
+	s.setSelfUpdateProgress(SelfUpdateStateVerifying, "正在核验安装包 SHA-256 与目录结构…", verifyDone, verifyTotal)
 	if actualHex, err := sha256File(archivePath); err != nil {
 		failWithCleanup(UpdateError("读取更新包以校验 SHA-256 失败", err))
 		return
@@ -1061,7 +1307,7 @@ func (s *Service) downloadReleaseArchive(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载更新包返回 HTTP %d", resp.StatusCode)
+		return newGitHubHTTPStatusError("下载更新包", resp, nil)
 	}
 	if resp.ContentLength > maxSelfUpdateArchiveBytes {
 		return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", resp.ContentLength, maxSelfUpdateArchiveBytes)
@@ -1284,9 +1530,14 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL,
 		return "", readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("SHA256SUMS HTTP %d", resp.StatusCode)
+		return "", newGitHubHTTPStatusError("SHA256SUMS", resp, raw)
 	}
+	return parseSHA256SUMS(raw, assetName)
+}
+
+func parseSHA256SUMS(raw []byte, assetName string) (string, error) {
 	var matched string
+	var validEntries int
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 2 {
@@ -1294,12 +1545,22 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL,
 		}
 		hash := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
-		if name == assetName && isValidSHA256Hex(hash) {
+		if !isValidSHA256Hex(hash) {
+			continue
+		}
+		validEntries++
+		if assetName != "" && name == assetName {
 			if matched != "" && matched != hash {
 				return "", fmt.Errorf("conflicting SHA256SUMS entries for %s", assetName)
 			}
 			matched = hash
 		}
+	}
+	if assetName == "" {
+		if validEntries == 0 {
+			return "", errors.New("SHA256SUMS has no valid entries")
+		}
+		return "", nil
 	}
 	if matched != "" {
 		return matched, nil

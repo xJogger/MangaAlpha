@@ -32,8 +32,11 @@ import {
     detectLocalForImage,
     getBubbleDetectorSourceToken,
     getBubbleReadingDirection,
+    getCachedBubbles,
     preloadBubbleModelAsset,
     renderNaturalStickerForImage,
+    setBubbleMagnifierEnabled,
+    warmUnfilteredImage,
 } from '@/host/BubbleDetectionService.ts';
 import {
     choosePopupPlacement,
@@ -42,7 +45,6 @@ import {
     computeCropRect,
     computeImageContentRect,
     computePopupScale,
-    cycleStickerZoom,
     findBubbleAt,
     moveBubbleSelection,
     naturalRectToClient,
@@ -69,6 +71,7 @@ export interface OpenPopup {
     point: { x: number; y: number };
     localOnly: boolean;
     openedByHover?: boolean;
+    fullPageRefined?: boolean;
 }
 
 export interface LocalPopupCommitCheck {
@@ -449,7 +452,58 @@ export function resolveRefinedPopupState(
     // replacing it with an unrelated list.
     if (!hit) return current;
     const index = fullBubbles.indexOf(hit);
-    return { ...current, bubbles: fullBubbles, index: index >= 0 ? index : current.index, localOnly: false };
+    return {
+        ...current,
+        bubbles: fullBubbles,
+        index: index >= 0 ? index : current.index,
+        localOnly: false,
+        fullPageRefined: true,
+    };
+}
+
+export interface LazyStepCommitCheck {
+    isOpen: boolean;
+    stepSessionSeq: number;
+    currentSessionSeq: number;
+    hasPendingSingleClickClose: boolean;
+    latestPopup: OpenPopup | null;
+    snapshot: Pick<OpenPopup, 'token' | 'index' | 'point'>;
+    fullBubbles: BubbleCandidate[];
+    toleranceNatural?: number;
+}
+
+/**
+ * Pure guard (`3B-P2-1`) ensuring a late lazy full-page scan inside `stepBubble`
+ * only commits (and clears zoom/close state) while the exact same popup session
+ * is still open with NO pending 1A single-click close intent.
+ */
+export function resolveLazyStepPopupState(
+    check: LazyStepCommitCheck,
+    delta: number,
+): OpenPopup | null {
+    if (
+        !check.isOpen ||
+        check.stepSessionSeq !== check.currentSessionSeq ||
+        check.hasPendingSingleClickClose ||
+        check.fullBubbles.length === 0
+    ) {
+        return null;
+    }
+    const refined = resolveRefinedPopupState(
+        check.latestPopup,
+        check.snapshot,
+        check.fullBubbles,
+        check.toleranceNatural ?? 24,
+    );
+    if (!refined || refined === check.latestPopup || refined.bubbles.length === 0) {
+        return null;
+    }
+    return {
+        ...refined,
+        index: moveBubbleSelection(refined.index, delta, refined.bubbles.length),
+        openedByHover: false,
+        fullPageRefined: true,
+    };
 }
 
 function queryPrefersReducedMotion(): boolean {
@@ -559,6 +613,63 @@ export const ReaderBubbleMagnifier = ({
             .catch(() => {});
     }, []);
 
+    const stepBubble = useCallback(
+        (delta: number) => {
+            const current = popupRef.current;
+            if (!current || current.localOnly) return;
+            if (!current.fullPageRefined && current.bubbles.length <= 1) {
+                // Lazy full-page scan on first keyboard/arrow bubble navigation in natural_sticker mode.
+                const snapshot = current;
+                const stepSessionSeq = localReqSeqRef.current;
+                detectForImage(snapshot.img, {
+                    priority: 'high',
+                    readingDirection: getBubbleReadingDirection(directionRef.current),
+                })
+                    .then((bubbles) => {
+                        const nextPopup = resolveLazyStepPopupState(
+                            {
+                                isOpen: openRef.current,
+                                stepSessionSeq,
+                                currentSessionSeq: localReqSeqRef.current,
+                                hasPendingSingleClickClose: singleClickCloseTimerRef.current !== undefined,
+                                latestPopup: popupRef.current,
+                                snapshot,
+                                fullBubbles: bubbles,
+                                toleranceNatural: 24,
+                            },
+                            delta,
+                        );
+                        if (!nextPopup) return;
+                        clearSingleClickCloseTimer();
+                        setStickerZoomOverride(null);
+                        setPopup(
+                            (latest) =>
+                                resolveLazyStepPopupState(
+                                    {
+                                        isOpen: openRef.current,
+                                        stepSessionSeq,
+                                        currentSessionSeq: localReqSeqRef.current,
+                                        hasPendingSingleClickClose: singleClickCloseTimerRef.current !== undefined,
+                                        latestPopup: latest,
+                                        snapshot,
+                                        fullBubbles: bubbles,
+                                        toleranceNatural: 24,
+                                    },
+                                    delta,
+                                ) ?? latest,
+                        );
+                    })
+                    .catch(() => {});
+                return;
+            }
+            setBubbleIndex(moveBubbleSelection(current.index, delta, current.bubbles.length));
+            if (!current.fullPageRefined) {
+                refineWithFullPage(current);
+            }
+        },
+        [clearSingleClickCloseTimer, refineWithFullPage, setBubbleIndex],
+    );
+
     const openFromClick = useCallback(
         (event: MouseEvent): boolean => {
             if (!settingsRef.current.enabled || openRef.current || overlayVisibleRef.current) return false;
@@ -570,6 +681,7 @@ export const ReaderBubbleMagnifier = ({
             if (!img) return false;
             const point = clientToNatural(img, event.clientX, event.clientY);
             if (!point) return false;
+            const alreadyCachedFull = Boolean(getCachedBubbles(img));
             const candidate = detectClickCandidateSync(
                 img,
                 event.clientX,
@@ -588,9 +700,14 @@ export const ReaderBubbleMagnifier = ({
                 point,
                 localOnly: false,
                 openedByHover: false,
+                fullPageRefined: alreadyCachedFull,
             };
             setPopup(next);
-            refineWithFullPage(next);
+            // Natural sticker mode skips default concurrent full-page scanning on open;
+            // full-page scan runs lazily only if the user presses prev/next arrow navigation.
+            if (settingsRef.current.displayStyle !== 'natural_sticker') {
+                refineWithFullPage(next);
+            }
             return true;
         },
         [clearSingleClickCloseTimer, refineWithFullPage],
@@ -611,6 +728,7 @@ export const ReaderBubbleMagnifier = ({
         const bubble = await detectLocalForImage(img, clientX, clientY, {
             priority: 'high',
             readingDirection: getBubbleReadingDirection(directionRef.current),
+            allowFallback: true,
         });
         if (
             !bubble ||
@@ -668,6 +786,7 @@ export const ReaderBubbleMagnifier = ({
     }, []);
 
     useEffect(() => {
+        setBubbleMagnifierEnabled(settings.enabled);
         if (!settings.enabled) {
             close();
             setOutlines([]);
@@ -680,6 +799,33 @@ export const ReaderBubbleMagnifier = ({
         }
     }, [close, settings.displayStyle, settings.enabled]);
 
+    // Warm offscreen decode of in-memory unfiltered page blob URLs when baked filters (`overrideSrc`) are active.
+    useEffect(() => {
+        if (!settings.enabled) return () => {};
+        const element = scrollElementRef.current;
+        if (!element) return () => {};
+        const warmVisible = () => {
+            const images = Array.from(element.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'));
+            for (const img of images) {
+                if (isVisibleImage(img)) warmUnfilteredImage(img);
+            }
+        };
+        warmVisible();
+        const handleLoad = (event: Event) => {
+            const target = event.target;
+            if (target instanceof HTMLImageElement && target.dataset.readerPageImage === 'true') {
+                warmUnfilteredImage(target);
+            }
+        };
+        element.addEventListener('load', handleLoad, true);
+        const observer = new MutationObserver(warmVisible);
+        observer.observe(element, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+        return () => {
+            element.removeEventListener('load', handleLoad, true);
+            observer.disconnect();
+        };
+    }, [scrollElementRef, settings.enabled, currentPageIndex, currentChapter?.id, customFilter.value]);
+
     useEffect(() => {
         setStickerZoomOverride(null);
     }, [settings.zoom, settings.displayStyle]);
@@ -689,6 +835,7 @@ export const ReaderBubbleMagnifier = ({
             localReqSeqRef.current += 1;
             stickerReqSeqRef.current += 1;
             clearSingleClickCloseTimer();
+            setBubbleMagnifierEnabled(false);
             cancelBubbleDetection();
         },
         [clearSingleClickCloseTimer],
@@ -1007,7 +1154,11 @@ export const ReaderBubbleMagnifier = ({
                     setPopup(next);
                 },
                 close,
-                refineWithFullPage,
+                refineWithFullPage: (next) => {
+                    if (settingsRef.current.displayStyle !== 'natural_sticker') {
+                        refineWithFullPage(next);
+                    }
+                },
                 getActiveSourceRect: (currentPopup) => {
                     const activeBubble = currentPopup.bubbles[currentPopup.index];
                     return activeBubble ? naturalRectToClient(currentPopup.img, activeBubble.rect) : null;
@@ -1124,11 +1275,11 @@ export const ReaderBubbleMagnifier = ({
             if (delta === 0) return;
             event.preventDefault();
             event.stopPropagation();
-            setBubbleIndex(moveBubbleSelection(popup.index, delta, popup.bubbles.length));
+            stepBubble(delta);
         };
         document.addEventListener('keydown', handleKey, true);
         return () => document.removeEventListener('keydown', handleKey, true);
-    }, [close, hotkeys, popup, setBubbleIndex]);
+    }, [close, hotkeys, popup, stepBubble]);
 
     useEffect(() => {
         if (!popup) return;
@@ -1347,15 +1498,20 @@ export const ReaderBubbleMagnifier = ({
         const targetPixelScale = Math.max(0.5, scaleResult.scale * contentScale * dpr);
         const computed = window.getComputedStyle(popup.img);
         const imgFilter = computed.filter && computed.filter !== 'none' ? computed.filter : '';
-        const hasInvertFilter = imgFilter.includes('invert(');
+        const hasInvertFilter =
+            Boolean(customFilter.value.invert) ||
+            popup.img.dataset.readerHasInvert === 'true' ||
+            imgFilter.includes('invert(');
         const shadowEnabled = !prefersReducedMotion && !hasInvertFilter;
         const stickerKey = `${popup.token}:${popup.index}`;
+        const allowManualFallback = Boolean(popup.localOnly && bubble.score <= 0.25);
 
         void renderNaturalStickerForImage(popup.img, {
             bubbleRect: bubble.rect,
             tapPoint: popup.point,
             bubbleKind: bubble.kind,
             targetPixelScale,
+            colorFilter: customFilter.value,
             rgbaTint: rgbaFilter.enabled
                 ? {
                       enabled: true,
@@ -1368,11 +1524,17 @@ export const ReaderBubbleMagnifier = ({
                 : null,
             shadowEnabled,
             devicePixelRatio: dpr,
+            allowManualFallback,
             signal: controller.signal,
         }).then((result) => {
             if (cancelled || reqSeq !== stickerReqSeqRef.current) return;
+            if (!result) {
+                // Stage-3 anti-sieve rejected non-bubble click: close silently (never fallback to rectangle).
+                close();
+                return;
+            }
             const activeCanvas = canvasRef.current;
-            if (!activeCanvas || !result) return;
+            if (!activeCanvas) return;
             const context = activeCanvas.getContext('2d', { alpha: true });
             if (!context) return;
             activeCanvas.width = result.width;
@@ -1384,7 +1546,9 @@ export const ReaderBubbleMagnifier = ({
                 result.height,
             );
             context.putImageData(imageData, 0, 0);
-            activeCanvas.style.filter = imgFilter;
+            // Color filters were applied strictly to foreground pixels in the Worker (`Rev44-P1-2`),
+            // so the canvas itself keeps no CSS filter (independent shadow layer is never inverted).
+            activeCanvas.style.filter = '';
             activeCanvas.style.imageRendering = computed.imageRendering || '';
             activeCanvas.dataset.readerBubbleStickerReady = 'true';
             activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
@@ -1412,8 +1576,10 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [
         bubble,
+        close,
         contentScale,
         crop,
+        customFilter.value,
         isNaturalSticker,
         popup,
         prefersReducedMotion,
@@ -1440,73 +1606,15 @@ export const ReaderBubbleMagnifier = ({
         };
     }, [bumpLayout, popup, scrollElementRef]);
 
-    const trySwitchToBubbleAt = useCallback(
-        (clientX: number, clientY: number): 'switched' | 'same' | 'none' => {
-            if (!popup) return 'none';
-            const point = clientToNatural(popup.img, clientX, clientY);
-            if (point) {
-                const hit = findBubbleAt(popup.bubbles, point.x, point.y, 24);
-                if (hit && hit !== bubble) {
-                    setBubbleIndex(popup.bubbles.indexOf(hit));
-                    return 'switched';
-                }
-                if (hit === bubble) {
-                    return 'same';
-                }
-            }
-            if (typeof document !== 'undefined') {
-                const images = Array.from(
-                    document.querySelectorAll<HTMLImageElement>('img[data-reader-page-image="true"]'),
-                );
-                for (const img of images) {
-                    if (img === popup.img || !isVisibleImage(img)) continue;
-                    const siblingPoint = clientToNatural(img, clientX, clientY);
-                    if (!siblingPoint) continue;
-                    const candidate = detectClickCandidateSync(
-                        img,
-                        clientX,
-                        clientY,
-                        getBubbleReadingDirection(directionRef.current),
-                    );
-                    if (!candidate) continue;
-                    const hit = findBubbleAt(candidate.bubbles, siblingPoint.x, siblingPoint.y, 24);
-                    if (!hit) continue;
-                    const index = candidate.bubbles.indexOf(hit);
-                    localReqSeqRef.current += 1;
-                    clearSingleClickCloseTimer();
-                    setStickerZoomOverride(null);
-                    const next: OpenPopup = {
-                        img,
-                        bubbles: candidate.bubbles,
-                        index: index >= 0 ? index : candidate.index,
-                        token: getBubbleDetectorSourceToken(img),
-                        point: siblingPoint,
-                        localOnly: false,
-                        openedByHover: false,
-                    };
-                    setPopup(next);
-                    refineWithFullPage(next);
-                    return 'switched';
-                }
-            }
-            return 'none';
-        },
-        [bubble, clearSingleClickCloseTimer, popup, refineWithFullPage, setBubbleIndex],
-    );
-
-    const handleBackdropClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    // 1A deterministic single-click close: backdrop always closes directly (no silent bubble switching).
+    const handleBackdropClick = () => {
         if (!popup) return;
-        const outcome = trySwitchToBubbleAt(event.clientX, event.clientY);
-        if (outcome === 'switched') return;
         close();
     };
 
     const handleStickerCanvasClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
         event.stopPropagation();
         if (!popup) return;
-        // If clicking a sibling bubble overlapped by the sticker's transparent margin, switch in 1 step.
-        const outcome = trySwitchToBubbleAt(event.clientX, event.clientY);
-        if (outcome === 'switched') return;
         if (event.detail >= 2) {
             clearSingleClickCloseTimer();
             return;
@@ -1521,7 +1629,10 @@ export const ReaderBubbleMagnifier = ({
     const handleStickerCanvasDoubleClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
         event.stopPropagation();
         clearSingleClickCloseTimer();
-        setStickerZoomOverride((previous) => cycleStickerZoom(previous ?? settingsRef.current.zoom));
+        setStickerZoomOverride((previous) => {
+            const current = previous ?? settingsRef.current.zoom;
+            return current === '2.5' ? 'auto' : '2.5';
+        });
     };
 
     const activePlacement = isNaturalSticker ? stickerPlacement : classicPlacement;
@@ -1622,7 +1733,6 @@ export const ReaderBubbleMagnifier = ({
                             aria-modal="true"
                             aria-label="气泡放大"
                             tabIndex={-1}
-                            onClick={(event) => event.stopPropagation()}
                             style={
                                 {
                                     '--sticker-dx': `${stickerPlacement.originDx.toFixed(1)}px`,
@@ -1727,7 +1837,7 @@ export const ReaderBubbleMagnifier = ({
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
-                                            setBubbleIndex(moveBubbleSelection(popup.index, -1, popup.bubbles.length));
+                                            stepBubble(-1);
                                         }}
                                     >
                                         <ChevronLeftIcon fontSize="small" />
@@ -1741,7 +1851,7 @@ export const ReaderBubbleMagnifier = ({
                                         disabled={popup.localOnly}
                                         onClick={(event) => {
                                             event.stopPropagation();
-                                            setBubbleIndex(moveBubbleSelection(popup.index, 1, popup.bubbles.length));
+                                            stepBubble(1);
                                         }}
                                     >
                                         <ChevronRightIcon fontSize="small" />

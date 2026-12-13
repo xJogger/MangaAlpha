@@ -7,10 +7,10 @@
  */
 
 /**
- * Bit-exact pure-TypeScript BubbleMicroUNet v1 (.mabm) parser, 14-stage
- * inference engine, Fast Guided Filter (1px ink snapping), and upgraded
- * zero-weight classic connected-component + narrow-neck / rounded-capsule
- * fallback mask kernel.
+ * Bit-exact pure-TypeScript BubbleMicroUNet v2 (.mabm) parser, 10-stage /
+ * 33-conv full-resolution residual U-Net inference engine, Fast Guided Filter
+ * (1px ink snapping), and upgraded zero-weight classic connected-component +
+ * narrow-neck / rounded-capsule fallback mask kernel.
  *
  * Intentionally free of DOM/React imports, network calls, and TypeScript
  * enums so the exact same implementation executes in the Web Worker and under
@@ -18,14 +18,50 @@
  */
 
 export const MABM_MAGIC = 'MABM';
-export const MABM_VERSION = 1;
-export const MABM_ARCH = 1;
+export const MABM_VERSION = 2;
+export const MABM_ARCH = 2;
 export const MABM_INPUT_SIZE = 256;
-export const MABM_WEIGHT_COUNT = 103924;
-export const MABM_BIAS_COUNT = 1965;
+export const MABM_WEIGHT_COUNT = 106512;
+export const MABM_BIAS_COUNT = 2105;
 export const MABM_HEADER_BYTES = 64;
-export const MABM_EXPECTED_BYTES = 215772;
-export const BUBBLE_UNET_TAP_SIGMA = 28.0;
+export const MABM_EXPECTED_BYTES = 221508;
+export const BUBBLE_UNET_TAP_SIGMA_NEAR = 10.0;
+export const BUBBLE_UNET_TAP_SIGMA_FAR = 30.0;
+export const BUBBLE_UNET_TAP_WEIGHT_NEAR = 0.6;
+export const BUBBLE_UNET_TAP_WEIGHT_FAR = 0.4;
+export const ACTIVATION_CLAMP_LIMIT = 80.0;
+
+/** Clamped SiLU (`[-80, 80]`) matching Python/C++17 numerical stability (`Rev44-P2-5`). */
+export function siluClamped(v: number): number {
+    if (!Number.isFinite(v)) return Number.NaN;
+    const c =
+        v < -ACTIVATION_CLAMP_LIMIT
+            ? -ACTIVATION_CLAMP_LIMIT
+            : v > ACTIVATION_CLAMP_LIMIT
+              ? ACTIVATION_CLAMP_LIMIT
+              : v;
+    return c / (1 + Math.exp(-c));
+}
+
+/** Clamped Sigmoid (`[-80, 80]`) matching Python/C++17 numerical stability (`Rev44-P2-5`). */
+export function sigmoidClamped(v: number): number {
+    if (!Number.isFinite(v)) return Number.NaN;
+    const c =
+        v < -ACTIVATION_CLAMP_LIMIT
+            ? -ACTIVATION_CLAMP_LIMIT
+            : v > ACTIVATION_CLAMP_LIMIT
+              ? ACTIVATION_CLAMP_LIMIT
+              : v;
+    return 1 / (1 + Math.exp(-c));
+}
+
+/** Returns true iff every entry in the float buffer is finite (neither NaN nor +/-Infinity). */
+export function hasOnlyFiniteValues(buf: Float32Array): boolean {
+    for (let i = 0; i < buf.length; i += 1) {
+        if (!Number.isFinite(buf[i])) return false;
+    }
+    return true;
+}
 
 export interface MabmHeader {
     version: number;
@@ -89,8 +125,9 @@ function toUint8View(input: ArrayBuffer | Uint8Array | null | undefined): Uint8A
 }
 
 /**
- * Validates `.mabm` v1 binary header, exact 215,772-byte length, and payload
- * IEEE CRC32. Never throws on malformed or truncated data.
+ * Validates `.mabm` v2 binary header, exact 221,508-byte length, payload
+ * IEEE CRC32, and finite weight/bias invariant (`Rev44-P2-5`).
+ * Never throws on malformed or truncated data.
  */
 export function validateMabmBuffer(input: ArrayBuffer | Uint8Array | null | undefined): MabmHeader | null {
     const bytes = toUint8View(input);
@@ -124,11 +161,25 @@ export function validateMabmBuffer(input: ArrayBuffer | Uint8Array | null | unde
     if (payload.byteLength !== expectedPayloadBytes) return null;
     const actualCrc = computeCrc32(payload);
     if (actualCrc !== crc32) return null;
+
+    // Rev44-P2-5: Reject any NaN / +/-Infinity FP16 weight or FP32 bias even if CRC matches.
+    let offset = MABM_HEADER_BYTES;
+    for (let i = 0; i < weightCount; i += 1, offset += 2) {
+        if ((view.getUint16(offset, true) & 0x7c00) === 0x7c00) {
+            return null;
+        }
+    }
+    for (let i = 0; i < biasCount; i += 1, offset += 4) {
+        if (!Number.isFinite(view.getFloat32(offset, true))) {
+            return null;
+        }
+    }
     return { version, arch, inputSize, weightCount, biasCount, crc32 };
 }
 
 /**
- * Parses and unpacks a `.mabm` v1 model once into Float32Arrays.
+ * Parses and unpacks a `.mabm` v2 model once into Float32Arrays.
+ * Rejects any non-finite (`NaN`/`Infinity`) decoded weight or bias (`Rev44-P2-5`).
  * Returns `null` safely on any validation or corruption error.
  */
 export function parseMabmModel(input: ArrayBuffer | Uint8Array | null | undefined): MabmModel | null {
@@ -140,11 +191,15 @@ export function parseMabmModel(input: ArrayBuffer | Uint8Array | null | undefine
         const weights = new Float32Array(header.weightCount);
         let offset = MABM_HEADER_BYTES;
         for (let i = 0; i < header.weightCount; i += 1, offset += 2) {
-            weights[i] = unpackFp16ToFloat32(view.getUint16(offset, true));
+            const w = unpackFp16ToFloat32(view.getUint16(offset, true));
+            if (!Number.isFinite(w)) return null;
+            weights[i] = w;
         }
         const biases = new Float32Array(header.biasCount);
         for (let i = 0; i < header.biasCount; i += 1, offset += 4) {
-            biases[i] = view.getFloat32(offset, true);
+            const b = view.getFloat32(offset, true);
+            if (!Number.isFinite(b)) return null;
+            biases[i] = b;
         }
         return { header, weights, biases };
     } catch {
@@ -152,21 +207,32 @@ export function parseMabmModel(input: ArrayBuffer | Uint8Array | null | undefine
     }
 }
 
+export const parseMabmBuffer = parseMabmModel;
+
 /**
  * Builds the 4-channel CHW input tensor `[4, 256, 256]` from a 256x256 RGBA buffer
  * and a tap coordinate `(tapX, tapY)` in `[0, 255]`.
+ *
+ * - Semi-transparent RGBA pixels (`alpha < 255`) are pre-composited onto white
+ *   paper `(255, 255, 255)` to match C++17 (`Rev44-P2-5`).
+ * - Channel 3 uses the locked v2 dual-scale isotropic tap heatmap:
+ *   `0.60 * exp(-d^2 / (2 * 10^2)) + 0.40 * exp(-d^2 / (2 * 30^2))`.
  */
 export function buildBubbleUnetInputFromRgba(
     rgba256: Uint8ClampedArray | Uint8Array,
     tapX: number,
     tapY: number,
-    sigma = BUBBLE_UNET_TAP_SIGMA,
+    sigmaNear = BUBBLE_UNET_TAP_SIGMA_NEAR,
+    sigmaFar = BUBBLE_UNET_TAP_SIGMA_FAR,
+    weightNear = BUBBLE_UNET_TAP_WEIGHT_NEAR,
+    weightFar = BUBBLE_UNET_TAP_WEIGHT_FAR,
 ): Float32Array {
     const size = MABM_INPUT_SIZE;
     const hw = size * size;
     const out = new Float32Array(4 * hw);
     const inv255 = 1 / 255;
-    const invTwoSigmaSq = 1 / (2 * sigma * sigma);
+    const invTwoNearSq = 1 / (2 * sigmaNear * sigmaNear);
+    const invTwoFarSq = 1 / (2 * sigmaFar * sigmaFar);
     const planeR = 0;
     const planeG = hw;
     const planeB = 2 * hw;
@@ -179,11 +245,23 @@ export function buildBubbleUnetInputFromRgba(
         for (let x = 0; x < size; x += 1) {
             const idx = row + x;
             const p = idx * 4;
-            out[planeR + idx] = rgba256[p] * inv255;
-            out[planeG + idx] = rgba256[p + 1] * inv255;
-            out[planeB + idx] = rgba256[p + 2] * inv255;
+            const a = rgba256[p + 3];
+            if (a === 255) {
+                out[planeR + idx] = rgba256[p] * inv255;
+                out[planeG + idx] = rgba256[p + 1] * inv255;
+                out[planeB + idx] = rgba256[p + 2] * inv255;
+            } else {
+                const a01 = a * inv255;
+                const invA = 1 - a01;
+                out[planeR + idx] = rgba256[p] * inv255 * a01 + invA;
+                out[planeG + idx] = rgba256[p + 1] * inv255 * a01 + invA;
+                out[planeB + idx] = rgba256[p + 2] * inv255 * a01 + invA;
+            }
             const dx = x - tapX;
-            out[planeT + idx] = Math.exp(-(dx * dx + dy2) * invTwoSigmaSq);
+            const d2 = dx * dx + dy2;
+            out[planeT + idx] =
+                weightNear * Math.exp(-d2 * invTwoNearSq) +
+                weightFar * Math.exp(-d2 * invTwoFarSq);
         }
     }
     return out;
@@ -357,8 +435,7 @@ function conv3x3Silu(
             }
         }
         for (let i = 0; i < outHW; i += 1) {
-            const v = out[outBase + i];
-            out[outBase + i] = v / (1 + Math.exp(-v));
+            out[outBase + i] = siluClamped(out[outBase + i]);
         }
     }
     return out;
@@ -370,18 +447,103 @@ function dwConv3x3Silu(
     inH: number,
     inW: number,
     stride: number,
+    dilation: number,
     weights: Float32Array,
     wOff: number,
     biases: Float32Array,
     bOff: number,
 ): Float32Array {
-    const outH = Math.floor((inH + 2 - 3) / stride) + 1;
-    const outW = Math.floor((inW + 2 - 3) / stride) + 1;
+    const pad = dilation;
+    const kSpan = 2 * dilation + 1;
+    const outH = Math.floor((inH + 2 * pad - kSpan) / stride) + 1;
+    const outW = Math.floor((inW + 2 * pad - kSpan) / stride) + 1;
     const inHW = inH * inW;
     const outHW = outH * outW;
     const out = new Float32Array(channels * outHW);
-    const oxEnd = Math.min(outW, Math.floor((inW - 2) / stride) + 1);
 
+    if (dilation === 1) {
+        const oxEnd = Math.min(outW, Math.floor((inW - 2) / stride) + 1);
+        for (let c = 0; c < channels; c += 1) {
+            const kBase = wOff + c * 9;
+            const k0 = weights[kBase];
+            const k1 = weights[kBase + 1];
+            const k2 = weights[kBase + 2];
+            const k3 = weights[kBase + 3];
+            const k4 = weights[kBase + 4];
+            const k5 = weights[kBase + 5];
+            const k6 = weights[kBase + 6];
+            const k7 = weights[kBase + 7];
+            const k8 = weights[kBase + 8];
+            const bias = biases[bOff + c];
+            const srcBase = c * inHW;
+            const outBase = c * outHW;
+
+            for (let oy = 0; oy < outH; oy += 1) {
+                const iy = oy * stride;
+                const outRow = outBase + oy * outW;
+                const hasTop = iy > 0;
+                const hasBot = iy + 1 < inH;
+                const rTop = srcBase + (iy - 1) * inW;
+                const rMid = srcBase + iy * inW;
+                const rBot = srcBase + (iy + 1) * inW;
+
+                if (hasTop && hasBot) {
+                    {
+                        let s = bias + src[rTop] * k1 + src[rMid] * k4 + src[rBot] * k7;
+                        if (inW > 1) {
+                            s += src[rTop + 1] * k2 + src[rMid + 1] * k5 + src[rBot + 1] * k8;
+                        }
+                        out[outRow] = siluClamped(s);
+                    }
+                    for (let ox = 1; ox < oxEnd; ox += 1) {
+                        const ix = ox * stride;
+                        const s =
+                            bias +
+                            src[rTop + ix - 1] * k0 + src[rTop + ix] * k1 + src[rTop + ix + 1] * k2 +
+                            src[rMid + ix - 1] * k3 + src[rMid + ix] * k4 + src[rMid + ix + 1] * k5 +
+                            src[rBot + ix - 1] * k6 + src[rBot + ix] * k7 + src[rBot + ix + 1] * k8;
+                        out[outRow + ox] = siluClamped(s);
+                    }
+                    for (let ox = Math.max(1, oxEnd); ox < outW; ox += 1) {
+                        const ix = ox * stride;
+                        let s = bias;
+                        if (ix - 1 >= 0) {
+                            s += src[rTop + ix - 1] * k0 + src[rMid + ix - 1] * k3 + src[rBot + ix - 1] * k6;
+                        }
+                        if (ix < inW) {
+                            s += src[rTop + ix] * k1 + src[rMid + ix] * k4 + src[rBot + ix] * k7;
+                        }
+                        if (ix + 1 < inW) {
+                            s += src[rTop + ix + 1] * k2 + src[rMid + ix + 1] * k5 + src[rBot + ix + 1] * k8;
+                        }
+                        out[outRow + ox] = siluClamped(s);
+                    }
+                } else {
+                    for (let ox = 0; ox < outW; ox += 1) {
+                        const ix = ox * stride;
+                        let s = bias;
+                        if (hasTop) {
+                            if (ix > 0) s += src[rTop + ix - 1] * k0;
+                            if (ix < inW) s += src[rTop + ix] * k1;
+                            if (ix + 1 < inW) s += src[rTop + ix + 1] * k2;
+                        }
+                        if (ix > 0) s += src[rMid + ix - 1] * k3;
+                        if (ix < inW) s += src[rMid + ix] * k4;
+                        if (ix + 1 < inW) s += src[rMid + ix + 1] * k5;
+                        if (hasBot) {
+                            if (ix > 0) s += src[rBot + ix - 1] * k6;
+                            if (ix < inW) s += src[rBot + ix] * k7;
+                            if (ix + 1 < inW) s += src[rBot + ix + 1] * k8;
+                        }
+                        out[outRow + ox] = siluClamped(s);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // Dilated depthwise 3x3 (padding = dilation, out-of-bounds zero-padded).
     for (let c = 0; c < channels; c += 1) {
         const kBase = wOff + c * 9;
         const k0 = weights[kBase];
@@ -399,63 +561,36 @@ function dwConv3x3Silu(
 
         for (let oy = 0; oy < outH; oy += 1) {
             const iy = oy * stride;
-            const outRow = outBase + oy * outW;
-            const hasTop = iy > 0;
-            const hasBot = iy + 1 < inH;
-            const rTop = srcBase + (iy - 1) * inW;
+            const yTop = iy - dilation;
+            const yBot = iy + dilation;
+            const hasTop = yTop >= 0 && yTop < inH;
+            const hasBot = yBot >= 0 && yBot < inH;
+            const rTop = srcBase + yTop * inW;
             const rMid = srcBase + iy * inW;
-            const rBot = srcBase + (iy + 1) * inW;
+            const rBot = srcBase + yBot * inW;
+            const outRow = outBase + oy * outW;
 
-            if (hasTop && hasBot) {
-                {
-                    let s = bias + src[rTop] * k1 + src[rMid] * k4 + src[rBot] * k7;
-                    if (inW > 1) {
-                        s += src[rTop + 1] * k2 + src[rMid + 1] * k5 + src[rBot + 1] * k8;
-                    }
-                    out[outRow] = s / (1 + Math.exp(-s));
+            for (let ox = 0; ox < outW; ox += 1) {
+                const ix = ox * stride;
+                const xL = ix - dilation;
+                const xR = ix + dilation;
+                const hasL = xL >= 0 && xL < inW;
+                const hasR = xR >= 0 && xR < inW;
+                let s = bias;
+                if (hasTop) {
+                    if (hasL) s += src[rTop + xL] * k0;
+                    s += src[rTop + ix] * k1;
+                    if (hasR) s += src[rTop + xR] * k2;
                 }
-                for (let ox = 1; ox < oxEnd; ox += 1) {
-                    const ix = ox * stride;
-                    const s =
-                        bias +
-                        src[rTop + ix - 1] * k0 + src[rTop + ix] * k1 + src[rTop + ix + 1] * k2 +
-                        src[rMid + ix - 1] * k3 + src[rMid + ix] * k4 + src[rMid + ix + 1] * k5 +
-                        src[rBot + ix - 1] * k6 + src[rBot + ix] * k7 + src[rBot + ix + 1] * k8;
-                    out[outRow + ox] = s / (1 + Math.exp(-s));
+                if (hasL) s += src[rMid + xL] * k3;
+                s += src[rMid + ix] * k4;
+                if (hasR) s += src[rMid + xR] * k5;
+                if (hasBot) {
+                    if (hasL) s += src[rBot + xL] * k6;
+                    s += src[rBot + ix] * k7;
+                    if (hasR) s += src[rBot + xR] * k8;
                 }
-                for (let ox = Math.max(1, oxEnd); ox < outW; ox += 1) {
-                    const ix = ox * stride;
-                    let s = bias;
-                    if (ix - 1 >= 0) {
-                        s += src[rTop + ix - 1] * k0 + src[rMid + ix - 1] * k3 + src[rBot + ix - 1] * k6;
-                    }
-                    if (ix < inW) {
-                        s += src[rTop + ix] * k1 + src[rMid + ix] * k4 + src[rBot + ix] * k7;
-                    }
-                    if (ix + 1 < inW) {
-                        s += src[rTop + ix + 1] * k2 + src[rMid + ix + 1] * k5 + src[rBot + ix + 1] * k8;
-                    }
-                    out[outRow + ox] = s / (1 + Math.exp(-s));
-                }
-            } else {
-                for (let ox = 0; ox < outW; ox += 1) {
-                    const ix = ox * stride;
-                    let s = bias;
-                    if (hasTop) {
-                        if (ix > 0) s += src[rTop + ix - 1] * k0;
-                        if (ix < inW) s += src[rTop + ix] * k1;
-                        if (ix + 1 < inW) s += src[rTop + ix + 1] * k2;
-                    }
-                    if (ix > 0) s += src[rMid + ix - 1] * k3;
-                    if (ix < inW) s += src[rMid + ix] * k4;
-                    if (ix + 1 < inW) s += src[rMid + ix + 1] * k5;
-                    if (hasBot) {
-                        if (ix > 0) s += src[rBot + ix - 1] * k6;
-                        if (ix < inW) s += src[rBot + ix] * k7;
-                        if (ix + 1 < inW) s += src[rBot + ix + 1] * k8;
-                    }
-                    out[outRow + ox] = s / (1 + Math.exp(-s));
-                }
+                out[outRow + ox] = siluClamped(s);
             }
         }
     }
@@ -472,7 +607,8 @@ function pwConv1x1(
     wOff: number,
     biases: Float32Array,
     bOff: number,
-    act: 'silu' | 'sigmoid',
+    act: 'silu' | 'sigmoid' | 'none',
+    residualAdd?: Float32Array,
 ): Float32Array {
     const hw = h * w;
     const out = new Float32Array(outC * hw);
@@ -508,14 +644,25 @@ function pwConv1x1(
             }
         }
 
-        if (act === 'silu') {
-            for (let i = 0; i < hw; i += 1) {
-                const v = out[outBase + i];
-                out[outBase + i] = v / (1 + Math.exp(-v));
+        if (residualAdd) {
+            if (act === 'silu') {
+                for (let i = 0; i < hw; i += 1) {
+                    const idx = outBase + i;
+                    out[idx] = siluClamped(residualAdd[idx] + out[idx]);
+                }
+            } else {
+                for (let i = 0; i < hw; i += 1) {
+                    const idx = outBase + i;
+                    out[idx] = residualAdd[idx] + out[idx];
+                }
             }
-        } else {
+        } else if (act === 'silu') {
             for (let i = 0; i < hw; i += 1) {
-                out[outBase + i] = 1 / (1 + Math.exp(-out[outBase + i]));
+                out[outBase + i] = siluClamped(out[outBase + i]);
+            }
+        } else if (act === 'sigmoid') {
+            for (let i = 0; i < hw; i += 1) {
+                out[outBase + i] = sigmoidClamped(out[outBase + i]);
             }
         }
     }
@@ -539,9 +686,30 @@ function concatUpAndSkip(
     return combined;
 }
 
+function concatUpAndTwoSkips(
+    upSrc: Float32Array,
+    upC: number,
+    upH: number,
+    upW: number,
+    skipA: Float32Array,
+    skipAC: number,
+    skipB: Float32Array,
+    skipBC: number,
+): Float32Array {
+    const outH = upH * 2;
+    const outW = upW * 2;
+    const outHW = outH * outW;
+    const combined = new Float32Array((upC + skipAC + skipBC) * outHW);
+    bilinearUpsample2x(upSrc, upC, upH, upW, combined, 0);
+    combined.set(skipA, upC * outHW);
+    combined.set(skipB, (upC + skipAC) * outHW);
+    return combined;
+}
+
 /**
- * Runs the exact 14-stage BubbleMicroUNet forward pass from disk-unpacked
- * `.mabm` weights and biases.
+ * Runs the exact 10-stage / 33-conv BubbleMicroUNet v2 forward pass from
+ * disk-unpacked `.mabm` v2 weights and biases (bit-exact with Python
+ * `run_mabm_v2_disk_reference_forward` and C++17).
  *
  * Input: planar Float32Array `[4, 256, 256]` in `[0, 1]`.
  * Output: Float32Array `[256 * 256]` sigmoid probabilities in `[0, 1]`.
@@ -554,7 +722,7 @@ export function runBubbleMicroUnetForward(
     let wi = 0;
     let bi = 0;
 
-    const dsBlock = (
+    const dsConv = (
         x: Float32Array,
         inC: number,
         outC: number,
@@ -566,7 +734,7 @@ export function runBubbleMicroUnetForward(
         const dwBOff = bi;
         wi += inC * 9;
         bi += inC;
-        const y = dwConv3x3Silu(x, inC, h, w, stride, weights, dwWOff, biases, dwBOff);
+        const y = dwConv3x3Silu(x, inC, h, w, stride, 1, weights, dwWOff, biases, dwBOff);
 
         const outH = stride === 2 ? Math.floor((h + 2 - 3) / 2) + 1 : h;
         const outW = stride === 2 ? Math.floor((w + 2 - 3) / 2) + 1 : w;
@@ -577,47 +745,75 @@ export function runBubbleMicroUnetForward(
         return pwConv1x1(y, inC, outC, outH, outW, weights, pwWOff, biases, pwBOff, 'silu');
     };
 
-    // Stage 1: stem Conv3x3(4 -> 24, stride=2) -> 24@128
-    const stemWOff = wi;
-    const stemBOff = bi;
-    wi += 24 * 4 * 9;
+    const dsRes = (
+        x: Float32Array,
+        ch: number,
+        h: number,
+        w: number,
+        dilation = 1,
+    ): Float32Array => {
+        const dwWOff = wi;
+        const dwBOff = bi;
+        wi += ch * 9;
+        bi += ch;
+        const y = dwConv3x3Silu(x, ch, h, w, 1, dilation, weights, dwWOff, biases, dwBOff);
+
+        const pwWOff = wi;
+        const pwBOff = bi;
+        wi += ch * ch;
+        bi += ch;
+        // Exact residual activation order: SiLU(x + PWConv1x1_Linear(y)).
+        return pwConv1x1(y, ch, ch, h, w, weights, pwWOff, biases, pwBOff, 'silu', x);
+    };
+
+    // 1. enc0 (256): Conv3x3(4->16, s=1, p=1) + SiLU -> DSResBlock(16, d=1) => s0 (16@256)
+    const enc0WOff = wi;
+    const enc0BOff = bi;
+    wi += 16 * 4 * 9;
+    bi += 16;
+    const e0 = conv3x3Silu(input4x256x256, 4, 16, 256, 256, 1, weights, enc0WOff, biases, enc0BOff);
+    const s0 = dsRes(e0, 16, 256, 256, 1);
+
+    // 2. enc1 (128): DSConv(16->24, s=2) -> DSResBlock(24, d=1) => s1 (24@128)
+    const s1 = dsRes(dsConv(s0, 16, 24, 256, 256, 2), 24, 128, 128, 1);
+
+    // 3. enc2 (64): DSConv(24->48, s=2) -> DSResBlock(48, d=1) => s2 (48@64)
+    const s2 = dsRes(dsConv(s1, 24, 48, 128, 128, 2), 48, 64, 64, 1);
+
+    // 4. enc3 (32): DSConv(48->96, s=2) -> DSResBlock(96, d=1) => s3 (96@32)
+    const s3 = dsRes(dsConv(s2, 48, 96, 64, 64, 2), 96, 32, 32, 1);
+
+    // 5. bot (16): DSConv(96->128, s=2) -> DSResBlock(128, d=1) -> DSResBlock(128, d=2) => b (128@16)
+    const d4 = dsConv(s3, 96, 128, 32, 32, 2);
+    const b1 = dsRes(d4, 128, 16, 16, 1);
+    const b = dsRes(b1, 128, 16, 16, 2);
+
+    // 6. dec3 (32): DSConv(cat(up2x(b), s3)[224] -> 96, s=1) => u3 (96@32)
+    const u3 = dsConv(concatUpAndSkip(b, 128, 16, 16, s3, 96), 224, 96, 32, 32, 1);
+
+    // 7. dec2 (64): DSConv(cat(up2x(u3), s2)[144] -> 48, s=1) => u2 (48@64)
+    const u2 = dsConv(concatUpAndSkip(u3, 96, 32, 32, s2, 48), 144, 48, 64, 64, 1);
+
+    // 8. dec1 (128): DSConv(cat(up2x(u2), s1)[72] -> 24, s=1) => u1 (24@128)
+    const u1 = dsConv(concatUpAndSkip(u2, 48, 64, 64, s1, 24), 72, 24, 128, 128, 1);
+
+    // 9. refine256 (256): PWConv1x1(cat(up2x(u1)[24], s0[16], raw_x[4])[44] -> 24) + SiLU
+    //    -> DSResBlock(24, d=1) -> DSResBlock(24, d=1) => feat256 (24@256)
+    const refineCat = concatUpAndTwoSkips(u1, 24, 128, 128, s0, 16, input4x256x256, 4);
+    const refProjWOff = wi;
+    const refProjBOff = bi;
+    wi += 24 * 44;
     bi += 24;
-    const x0 = conv3x3Silu(input4x256x256, 4, 24, 256, 256, 2, weights, stemWOff, biases, stemBOff);
+    const r0 = pwConv1x1(refineCat, 44, 24, 256, 256, weights, refProjWOff, biases, refProjBOff, 'silu');
+    const r1 = dsRes(r0, 24, 256, 256, 1);
+    const feat256 = dsRes(r1, 24, 256, 256, 1);
 
-    // Stage 2: enc1 (24 -> 24, s=1) -> s1: 24@128
-    const s1 = dsBlock(x0, 24, 24, 128, 128, 1);
-
-    // Stage 3 & 4: down2 (24 -> 48, s=2) -> enc2 (48 -> 48, s=1) -> s2: 48@64
-    const d2 = dsBlock(s1, 24, 48, 128, 128, 2);
-    const s2 = dsBlock(d2, 48, 48, 64, 64, 1);
-
-    // Stage 5 & 6: down3 (48 -> 96, s=2) -> enc3 (96 -> 96, s=1) -> s3: 96@32
-    const d3 = dsBlock(s2, 48, 96, 64, 64, 2);
-    const s3 = dsBlock(d3, 96, 96, 32, 32, 1);
-
-    // Stage 7, 8 & 9: down4 (96 -> 128, s=2) -> bot1 (128 -> 128) -> bot2 (128 -> 128) -> b: 128@16
-    const d4 = dsBlock(s3, 96, 128, 32, 32, 2);
-    const b1 = dsBlock(d4, 128, 128, 16, 16, 1);
-    const b = dsBlock(b1, 128, 128, 16, 16, 1);
-
-    // Stage 10: dec3 (cat(up2x(b), s3) = 224 -> 96) -> u3: 96@32
-    const u3 = dsBlock(concatUpAndSkip(b, 128, 16, 16, s3, 96), 224, 96, 32, 32, 1);
-
-    // Stage 11: dec2 (cat(up2x(u3), s2) = 144 -> 48) -> u2: 48@64
-    const u2 = dsBlock(concatUpAndSkip(u3, 96, 32, 32, s2, 48), 144, 48, 64, 64, 1);
-
-    // Stage 12: dec1 (cat(up2x(u2), s1) = 72 -> 24) -> u1: 24@128
-    const u1 = dsBlock(concatUpAndSkip(u2, 48, 64, 64, s1, 24), 72, 24, 128, 128, 1);
-
-    // Stage 13: refine (cat(up2x(u1), input) = 28 -> 16) -> 16@256
-    const ref = dsBlock(concatUpAndSkip(u1, 24, 128, 128, input4x256x256, 4), 28, 16, 256, 256, 1);
-
-    // Stage 14: head Conv1x1(16 -> 1) + Sigmoid -> 1@256
+    // 10. head (256): Conv1x1(24 -> 1) + Sigmoid => outProb (1@256)
     const headWOff = wi;
     const headBOff = bi;
-    wi += 16;
+    wi += 24;
     bi += 1;
-    return pwConv1x1(ref, 16, 1, 256, 256, weights, headWOff, biases, headBOff, 'sigmoid');
+    return pwConv1x1(feat256, 24, 1, 256, 256, weights, headWOff, biases, headBOff, 'sigmoid');
 }
 
 function separableClampBoxFilter(
@@ -839,7 +1035,17 @@ export function computeClassicBubbleFallbackMask(
 
     const gray = new Uint8Array(n);
     for (let i = 0, p = 0; i < n; i += 1, p += 4) {
-        gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+        const a = rgba[p + 3] ?? 255;
+        let r = rgba[p];
+        let g = rgba[p + 1];
+        let b = rgba[p + 2];
+        if (a < 255) {
+            const invA = 255 - a;
+            r = (r * a + 255 * invA) / 255;
+            g = (g * a + 255 * invA) / 255;
+            b = (b * a + 255 * invA) / 255;
+        }
+        gray[i] = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
     }
 
     const sxInit = Math.max(0, Math.min(width - 1, Math.round(tapX)));

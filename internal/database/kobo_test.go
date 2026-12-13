@@ -341,3 +341,205 @@ INSERT INTO series_metadata(series_id,title,authors_json,summary,language,update
 		t.Fatalf("unexpected last chunked series meta: %+v", mLast)
 	}
 }
+
+func TestListKoboSyncedBooksOrderedForDeviceAndDisplayTitle(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-ordered.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := t.Context()
+	owner, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kobo-order-owner", Password: t.Name() + "-fixture", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := WithUserScope(ctx, owner.Scope())
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib1", RootCID: "lib1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Create 3 series where alphabetical ID order (s-a < s-b < s-c) differs from collection position order!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s-a','lib1','s-a','Series A','Series A',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('s-b','lib1','s-b','Series B','Series B',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('s-c','lib1','s-c','OneShot Name','OneShot Name',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b-a1','s-a','lib1','a1.cbz','','Vol 1.cbz',100,'',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b-a2','s-a','lib1','a2.cbz','','Vol 2.cbz',100,'',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b-b1','s-b','lib1','b1.cbz','','Vol 1.cbz',100,'',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b-b2','s-b','lib1','b2.cbz','','Vol 2.cbz',100,'',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('b-c1','s-c','lib1','c1.cbz','','OneShot Name',100,'',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan');
+INSERT INTO series_metadata(series_id,title,updated_at) VALUES
+('s-a','Alpha Series','2026-01-01T00:00:00Z');
+INSERT INTO book_metadata(book_id,title,updated_at) VALUES
+('b-a1','Chapter One','2026-01-01T00:00:00Z');`); err != nil {
+		t.Fatal(err)
+	}
+
+	device, err := store.CreateKoboDevice(ownerCtx, "Libra", "order-digest", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	// Collection puts s-b at position 0, s-a at position 1!
+	col, err := store.CreateCollection(ownerCtx, "ColOrder", true, []string{"s-b", "s-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateCollection(ownerCtx, col.ID, nil, nil, nil, &on); err != nil {
+		t.Fatal(err)
+	}
+	// Readlist puts b-a2 at position 0, b-c1 at position 1 (note b-a2 is ALSO in collection -> must appear once at readlist position 0!).
+	rl, err := store.CreateReadList(ownerCtx, "ReadOrder", "", true, []string{"b-a2", "b-c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateReadList(ownerCtx, rl.ID, nil, nil, nil, nil, &on); err != nil {
+		t.Fatal(err)
+	}
+
+	ordered, err := store.ListKoboSyncedBooksOrderedForDevice(ownerCtx, device.ID)
+	if err != nil {
+		t.Fatalf("ListKoboSyncedBooksOrderedForDevice: %v", err)
+	}
+	gotIDs := make([]string, 0, len(ordered))
+	for _, b := range ordered {
+		gotIDs = append(gotIDs, b.ID)
+	}
+	wantIDs := []string{"b-a2", "b-c1", "b-b1", "b-b2", "b-a1"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ordered Kobo books = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Verify KoboBookDisplayTitleByID metadata priority and deduplication.
+	t1, err := store.KoboBookDisplayTitleByID(ctx, "b-a1")
+	if err != nil {
+		t.Fatalf("KoboBookDisplayTitleByID(b-a1): %v", err)
+	}
+	if t1.BookTitle != "Chapter One" || t1.SeriesTitle != "Alpha Series" || t1.DisplayTitle != "Alpha Series · Chapter One" {
+		t.Fatalf("b-a1 display title = %+v", t1)
+	}
+	t2, err := store.KoboBookDisplayTitleByID(ctx, "b-b1")
+	if err != nil {
+		t.Fatalf("KoboBookDisplayTitleByID(b-b1): %v", err)
+	}
+	if t2.BookTitle != "Vol 1.cbz" || t2.SeriesTitle != "Series B" || t2.DisplayTitle != "Series B · Vol 1.cbz" {
+		t.Fatalf("b-b1 display title = %+v", t2)
+	}
+	t3, err := store.KoboBookDisplayTitleByID(ctx, "b-c1")
+	if err != nil {
+		t.Fatalf("KoboBookDisplayTitleByID(b-c1): %v", err)
+	}
+	if t3.DisplayTitle != "OneShot Name" {
+		t.Fatalf("b-c1 duplicate series/book title must not repeat: %+v", t3)
+	}
+
+	// Verify LatestArchivePasswordUpdatedAt returns zero when empty and non-zero after binding.
+	tsEmpty, err := store.LatestArchivePasswordUpdatedAt(ctx)
+	if err != nil || !tsEmpty.IsZero() {
+		t.Fatalf("LatestArchivePasswordUpdatedAt(empty) = (%v, %v), want zero", tsEmpty, err)
+	}
+	if err := store.SaveArchivePasswordBinding(ctx, Book{ID: "b-a1", SeriesID: "s-a", LibraryID: "lib1"}, "pw-123"); err != nil {
+		t.Fatal(err)
+	}
+	tsAfter, err := store.LatestArchivePasswordUpdatedAt(ctx)
+	if err != nil || tsAfter.IsZero() {
+		t.Fatalf("LatestArchivePasswordUpdatedAt(bound) = (%v, %v), want non-zero", tsAfter, err)
+	}
+}
+
+func TestListKoboSyncedBooksOrderedMultiListNoInterleaveOrCrossPair(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-ordered-multilist.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := t.Context()
+	owner, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kobo-multi-owner", Password: t.Name() + "-fixture", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := WithUserScope(ctx, owner.Scope())
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib1", RootCID: "lib1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s-rl','lib1','s-rl','RL Series','RL Series',4,?,?,'scan'),
+('s-c1','lib1','s-c1','Col1 Only','Col1 Only',2,?,?,'scan'),
+('s-cs','lib1','s-cs','Col Shared','Col Shared',1,?,?,'scan'),
+('s-c2','lib1','s-c2','Col2 Only','Col2 Only',2,?,?,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b-r1a','s-rl','lib1','r1a.cbz','','r1a.cbz',100,'',1,?,?,'scan'),
+('b-r1b','s-rl','lib1','r1b.cbz','','r1b.cbz',100,'',2,?,?,'scan'),
+('b-rsh','s-rl','lib1','rsh.cbz','','rsh.cbz',100,'',3,?,?,'scan'),
+('b-r2b','s-rl','lib1','r2b.cbz','','r2b.cbz',100,'',4,?,?,'scan'),
+('b-c1a','s-c1','lib1','c1a.cbz','','c1a.cbz',100,'',1,?,?,'scan'),
+('b-c1b','s-c1','lib1','c1b.cbz','','c1b.cbz',100,'',2,?,?,'scan'),
+('b-csh','s-cs','lib1','csh.cbz','','csh.cbz',100,'',1,?,?,'scan'),
+('b-c2a','s-c2','lib1','c2a.cbz','','c2a.cbz',100,'',1,?,?,'scan'),
+('b-c2b','s-c2','lib1','c2b.cbz','','c2b.cbz',100,'',2,?,?,'scan');`,
+		now, now, now, now, now, now, now, now,
+		now, now, now, now, now, now, now, now, now, now, now, now, now, now, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	device, err := store.CreateKoboDevice(ownerCtx, "LibraMulti", "multi-digest", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Insert explicit deterministic IDs for two readlists and two collections:
+	// rl_1 = [b-r1a@0, b-r1b@1, b-rsh@2]
+	// rl_2 = [b-rsh@0, b-r2b@1]
+	// Under old MIN(list_pos)/MIN(list_id), b-rsh got cross-paired to (rl_1, pos=0) and rl_1/rl_2 interleaved.
+	// With ROW_NUMBER() OVER (PARTITION BY id ORDER BY priority_rank, list_id, list_pos, id),
+	// rl_1 finishes completely [b-r1a, b-r1b, b-rsh], then rl_2 [b-r2b]!
+	//
+	// col_1 = [s-c1@0, s-cs@1]
+	// col_2 = [s-cs@0, s-c2@1]
+	// col_1 finishes completely [b-c1a, b-c1b, b-csh], then col_2 [b-c2a, b-c2b]!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO readlists(id,user_id,name,summary,ordered,kobo_sync,created_at,updated_at) VALUES
+('rl_1',?,'RL 1','',1,1,?,?),
+('rl_2',?,'RL 2','',1,1,?,?);
+INSERT INTO readlist_books(readlist_id,book_id,position) VALUES
+('rl_1','b-r1a',0),('rl_1','b-r1b',1),('rl_1','b-rsh',2),
+('rl_2','b-rsh',0),('rl_2','b-r2b',1);
+INSERT INTO collections(id,user_id,name,ordered,kobo_sync,created_at,updated_at) VALUES
+('col_1',?,'Col 1',1,1,?,?),
+('col_2',?,'Col 2',1,1,?,?);
+INSERT INTO collection_series(collection_id,series_id,position) VALUES
+('col_1','s-c1',0),('col_1','s-cs',1),
+('col_2','s-cs',0),('col_2','s-c2',1);`,
+		owner.ID, now, now, owner.ID, now, now,
+		owner.ID, now, now, owner.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ordered, err := store.ListKoboSyncedBooksOrderedForDevice(ownerCtx, device.ID)
+	if err != nil {
+		t.Fatalf("ListKoboSyncedBooksOrderedForDevice: %v", err)
+	}
+	gotIDs := make([]string, 0, len(ordered))
+	for _, b := range ordered {
+		gotIDs = append(gotIDs, b.ID)
+	}
+	wantIDs := []string{
+		"b-r1a", "b-r1b", "b-rsh", // rl_1 complete (b-rsh stays at pos=2, not cross-paired to pos=0)
+		"b-r2b",                   // rl_2 remaining (no pos=0,0,1,1 interleaving)
+		"b-c1a", "b-c1b", "b-csh", // col_1 complete (s-cs stays at pos=1, not cross-paired to pos=0)
+		"b-c2a", "b-c2b", // col_2 remaining
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ordered multi-list Kobo books = %v, want %v", gotIDs, wantIDs)
+	}
+}

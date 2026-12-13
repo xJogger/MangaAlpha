@@ -1417,6 +1417,24 @@
     </form>`;
   }
 
+  function koboOfflinePatchGuideHTML() {
+    return `<div class="kobo-offline-patch-guide" id="kobo-offline-patch-card">
+      <div class="kobo-offline-patch-head">
+        <strong>Kobo 离线检测补丁（可选进阶）</strong>
+        <span class="badge">进阶教程</span>
+      </div>
+      <p class="kobo-muted" style="margin:6px 0 8px">
+        如需屏蔽 Kobo 官方固件的联网检测并仅使用自建 MangaAlpha 同步，可按对应固件版本应用社区离线补丁。
+      </p>
+      <p class="kobo-warning" style="margin:0 0 10px">
+        <strong>风险警示：</strong>应用固件补丁前请务必核对设备精确固件版本号，并提前完整备份原机配置与数据库，避免不匹配补丁导致同步异常或重置。
+      </p>
+      <div class="kobo-actions">
+        <a class="btn btn-sm btn-primary" id="kobo-offline-patch-link" href="https://malpha.cc/manual/account/kobo-offline-patch" target="_blank" rel="noopener noreferrer">查看官网详细教程 ↗</a>
+      </div>
+    </div>`;
+  }
+
   function koboDevicePayload(elements) {
     const payload = {};
     for (const key of ['name', 'modelId', 'readingDirection', 'spreadMode']) payload[key] = elements[key].value.trim();
@@ -1459,7 +1477,7 @@
         </div>`).join('')}
         ${devices.length ? '' : '<p class="kobo-muted">尚未配置 Kobo 同步设备，展开下方「新增 Kobo 设备」可生成专属同步地址。</p>'}
         ${koboBaseUrl ? `<p class="kobo-muted">同步服务器 ${esc(koboBaseUrl)}</p>` : ''}
-        <details><summary>新增 Kobo 设备</summary>${koboDeviceFormHTML(models)}</details>`;
+        <details><summary>新增 Kobo 设备</summary>${koboDeviceFormHTML(models)}${koboOfflinePatchGuideHTML()}</details>`;
       deviceList.querySelector('#kobo-copy-endpoint')?.addEventListener('click', () => copy(`api_endpoint=${syncURL}`));
       for (const form of deviceList.querySelectorAll('[data-kobo-device-form]')) {
         const id = form.closest('[data-kobo-device]')?.dataset.koboDevice;
@@ -2127,21 +2145,6 @@
           <div id="kobo" class="account-kobo">
             <h4>Kobo 无线书库同步设备</h4>
             <div data-kobo-devices>正在加载 Kobo 设备…</div>
-            <div class="kobo-offline-patch-guide" id="kobo-offline-patch-card">
-              <div class="kobo-offline-patch-head">
-                <strong>Kobo 离线检测补丁（可选进阶）</strong>
-                <span class="badge">进阶教程</span>
-              </div>
-              <p class="kobo-muted" style="margin:6px 0 8px">
-                如需屏蔽 Kobo 官方固件的联网检测并仅使用自建 MangaAlpha 同步，可按对应固件版本应用社区离线补丁。
-              </p>
-              <p class="kobo-warning" style="margin:0 0 10px">
-                <strong>风险警示：</strong>应用固件补丁前请务必核对设备精确固件版本号，并提前完整备份原机配置与数据库，避免不匹配补丁导致同步异常或重置。
-              </p>
-              <div class="kobo-actions">
-                <a class="btn btn-sm btn-primary" id="kobo-offline-patch-link" href="https://malpha.cc/manual/account/kobo-offline-patch" target="_blank" rel="noopener noreferrer">查看官网详细教程 ↗</a>
-              </div>
-            </div>
           </div>
         </section>
       `;

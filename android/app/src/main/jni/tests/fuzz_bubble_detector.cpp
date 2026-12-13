@@ -138,6 +138,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             width = static_cast<int32_t>(kMaxFuzzPixels / height);
             if (width < 1) width = 1;
         }
+
     }
 
     BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
@@ -253,6 +254,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 px[3] = a;
             }
         }
+
     }
 
     CancelBudget budget{(cancelMode & 0x03u) == 0u ? static_cast<int32_t>(cancelMode >> 2) : -1};
@@ -281,6 +283,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 assertValidCandidate(outCandidates[i]);
             }
         }
+
     }
 
     // 5. Local tap detection.
@@ -293,7 +296,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         assertValidCandidate(localCandidate);
     }
 
-    // 6. Fuzz .mabm v1 binary loader (raw fuzz stream + synthesized header edge cases).
+    // 6. Fuzz .mabm v2 binary loader (raw fuzz stream + synthesized header edge cases).
     {
         BubbleMicroUNetModelC model;
         bubbleMicroUNetModelInit(&model);
@@ -301,7 +304,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         bubbleMicroUNetModelFree(&model);
 
         if ((flags & 0x03u) == 0u) {
-            // Exercise header parsing with corrupted/fuzzed header + exact length 215,772.
+            // Exercise header parsing with corrupted/fuzzed header + exact length 221,508.
             std::vector<uint8_t> synth(BUBBLE_MABM_FILE_BYTES, 0u);
             const size_t copyLen = size < synth.size() ? size : synth.size();
             std::memcpy(synth.data(), data, copyLen);
@@ -314,6 +317,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             (void)bubbleMicroUNetModelLoad(&model, synth.data(), synth.size());
             bubbleMicroUNetModelFree(&model);
         }
+
     }
 
     // 7. Fuzz Fast Guided Filter, contour drop shadow, premul alpha cutout, and e-ink pure B&W moat composer.
@@ -347,6 +351,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             guide.data(), prob.data(), gfW, gfH, gfR, gfEps, snapped.data(), gfCancelFn, &gfBudget);
         if (gfSt == BUBBLE_STATUS_OK && gfW >= 4 && gfH >= 4) {
             const int32_t sStride = gfW * 4;
+            const uint8_t fuzzDark = (flags >> 6) & 1u;
+            (void)refineStickerAlphaStage4(guide.data(), snapped.data(), gfW, gfH, fuzzDark, nullptr, nullptr);
+
             std::vector<uint8_t> shadowOut(static_cast<size_t>(sStride) * static_cast<size_t>(gfH), 0xCCu);
             (void)generateStickerShadowRgba(
                 snapped.data(), gfW, gfH, 4, 3, 0.40f, shadowOut.data(), sStride, nullptr, nullptr);
@@ -379,6 +386,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
             }
         }
+    }
+
+    // 8. Fuzz Stage-3 extractTightBubbleBoundsWithBarrier256 on synthetic 256x256 input.
+    if ((flags & 0x07u) == 0u) {
+        std::vector<float> prob256(256u * 256u, 0.0f);
+        std::vector<uint8_t> rgba256(256u * 256u * 4u, 255u);
+        for (size_t i = 0u; i < 256u * 256u; ++i) {
+            const uint8_t b0 = payloadLen > 0 ? payload[i % payloadLen] : 200u;
+            const uint8_t b1 = payloadLen > 0 ? payload[(i * 5u + 3u) % payloadLen] : 180u;
+            prob256[i] = static_cast<float>(b0) / 255.0f;
+            rgba256[i * 4u + 0u] = b1;
+            rgba256[i * 4u + 1u] = b1;
+            rgba256[i * 4u + 2u] = b1;
+            rgba256[i * 4u + 3u] = 255u;
+        }
+        BubbleMaskBoundsC bnd{};
+        (void)extractTightBubbleBoundsWithBarrier256(
+            prob256.data(), rgba256.data(), 256 * 4, cfg.invertLuma, 2u,
+            tapX, tapY, 0.45f, 3, 1u, &bnd);
     }
 
     return 0;

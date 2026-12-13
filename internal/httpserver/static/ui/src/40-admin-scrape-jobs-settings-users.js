@@ -1154,7 +1154,7 @@
       <div class="card" id="job-sec-kobo" data-job-section="kobo">
         <h3>Kobo 书库转换</h3>
         ${koboQueue ? `<dl class="kobo-actions">
-          <div><dt>正在转换</dt><dd>${esc(koboQueue.activeJob?.bookId || '空闲')}</dd></div>
+          <div><dt>正在转换</dt><dd>${esc(koboQueue.activeJob?.displayTitle || koboQueue.activeJob?.bookTitle || koboQueue.activeJob?.bookId || '空闲')}</dd></div>
           <div><dt>排队</dt><dd>${koboQueue.queuedCount}</dd></div>
           <div><dt>QPS</dt><dd>${koboQueue.qps}</dd></div>
         </dl>` : '<div class="empty-box">暂无 Kobo 转换任务。</div>'}
@@ -1904,7 +1904,7 @@
             : (upd.latestVersion ? `<span class="badge badge-success">已是最新版本 (${esc(upd.latestVersion)})</span>` : `<span class="badge">尚未检查</span>`)}
           ${upd.checkedAt ? `<span style="font-size:12px;color:var(--text-muted)">最近检查：${fmtTime(upd.checkedAt)}</span>` : ''}
         </div>
-        ${upd.lastError ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理）</div>` : ''}
+        ${upd.lastError ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理；若刚在『元数据刮削』页填写了代理，请确认已点击『保存刮削设置』而不仅是『测试代理』）</div>` : ''}
         ${!isAndroidUA && !upd.selfUpdateSupported && upd.selfUpdateReason ? `<div class="update-notice" id="upd-self-update-reason">${esc(upd.selfUpdateReason)}</div>` : ''}
         ${upd.inDocker && upd.dockerCommand ? `
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">

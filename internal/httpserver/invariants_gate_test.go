@@ -257,13 +257,70 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 		t.Fatalf("expected non-empty modular JS files in %s", uiSrcDir)
 	}
 
-	// 3. kobo_sync.go must never invoke conversion or auto-preconversion entry points
-	// (no implicit unpacking or preheating during read-only library/sync).
-	koboSyncPath := filepath.Join(repoRoot, "internal", "httpserver", "kobo_sync.go")
-	koboSyncRaw, err := os.ReadFile(koboSyncPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", koboSyncPath, err)
+	// 3. Kobo read-only endpoints (kobo_sync.go, koboMetadata, koboGetState, koboThumbnail,
+	//    and the HEAD branch of koboDownload) must never invoke conversion, auto-preconversion,
+	//    or implicit archive-unpacking entry points (Rev44-P2-6).
+	forbiddenKoboReadOnlyCalls := []string{
+		"EnqueueComics",
+		"EnqueueSyncedBooks",
+		"EnqueueSyncedWindow",
+		"EnqueueSyncedWindowForUser",
+		"EnqueueSyncedWindowForDevice",
+		"TriggerSyncedWindow",
+		"TriggerSyncedWindowForUser",
+		"TriggerSyncedWindowForDevice",
+		"triggerKoboAutoPreconvert",
+		"triggerKoboAutoPreconvertForUser",
+		"triggerKoboAutoPreconvertForDevice",
+		"EnsureComic",
+		"VisitConversionPages",
+		"ListPages",
+		"GetPage",
 	}
+	forbiddenKoboCallSet := make(map[string]struct{}, len(forbiddenKoboReadOnlyCalls))
+	for _, name := range forbiddenKoboReadOnlyCalls {
+		forbiddenKoboCallSet[name] = struct{}{}
+	}
+	checkNoForbiddenKoboASTCalls := func(fileLabel, scopeLabel string, node ast.Node) {
+		t.Helper()
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.SelectorExpr:
+				if _, banned := forbiddenKoboCallSet[x.Sel.Name]; banned {
+					t.Fatalf("%s (%s) must not reference forbidden conversion/unpack symbol %q (§5.1/§5.4)", fileLabel, scopeLabel, x.Sel.Name)
+				}
+			case *ast.Ident:
+				if _, banned := forbiddenKoboCallSet[x.Name]; banned {
+					t.Fatalf("%s (%s) must not reference forbidden conversion/unpack symbol %q (§5.1/§5.4)", fileLabel, scopeLabel, x.Name)
+				}
+			}
+			return true
+		})
+	}
+	parseGoAST := func(relPath string) (*token.FileSet, *ast.File, []byte) {
+		t.Helper()
+		full := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", full, err)
+		}
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, full, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", full, err)
+		}
+		return fset, fileAST, raw
+	}
+	findFuncDecl := func(fileAST *ast.File, funcName string) *ast.FuncDecl {
+		for _, decl := range fileAST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Name.Name == funcName && fn.Body != nil {
+				return fn
+			}
+		}
+		return nil
+	}
+
+	_, koboSyncAST, koboSyncRaw := parseGoAST("internal/httpserver/kobo_sync.go")
 	koboSyncSrc := string(koboSyncRaw)
 	for _, forbidden := range []string{
 		"EnqueueComics",
@@ -271,22 +328,77 @@ func TestInvariantSourceChokePoints(t *testing.T) {
 		"EnqueueSyncedWindow",
 		"TriggerSyncedWindow",
 		"triggerKoboAutoPreconvert",
+		"EnsureComic",
+		"VisitConversionPages",
 	} {
 		if strings.Contains(koboSyncSrc, forbidden) {
 			t.Fatalf("kobo_sync.go must not reference %s during read-only library/sync", forbidden)
 		}
 	}
-
-	// 3b. kobo.go must delegate ComicCacheKey to internal/kobo (single source of truth)
-	// and register 404 static paths, Reading Services stubs, and OIDC stubs before koboFallbackOK.
-	koboPath := filepath.Join(repoRoot, "internal", "httpserver", "kobo.go")
-	koboRaw, err := os.ReadFile(koboPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", koboPath, err)
+	if fn := findFuncDecl(koboSyncAST, "koboSync"); fn == nil {
+		t.Fatalf("kobo_sync.go: koboSync handler not found")
+	} else {
+		checkNoForbiddenKoboASTCalls("internal/httpserver/kobo_sync.go", "koboSync", fn.Body)
 	}
+
+	// 3b. kobo.go must delegate ComicCacheKey to internal/kobo (single source of truth),
+	// register 404 static paths, Reading Services stubs, and OIDC stubs before koboFallbackOK,
+	// and keep all read-only Kobo handlers (koboMetadata, koboThumbnail, koboDownload HEAD branch)
+	// plus kobo_state.go:koboGetState free of background preconversion / implicit unpack calls.
+	koboFset, koboAST, koboRaw := parseGoAST("internal/httpserver/kobo.go")
 	koboSrc := string(koboRaw)
 	if strings.Contains(koboSrc, "func koboComicCacheKey(") {
 		t.Fatalf("kobo.go must use kobo.ComicCacheKey instead of duplicating koboComicCacheKey")
+	}
+	for _, roName := range []string{"koboMetadata", "koboThumbnail"} {
+		fn := findFuncDecl(koboAST, roName)
+		if fn == nil {
+			t.Fatalf("internal/httpserver/kobo.go: %s handler not found", roName)
+		}
+		checkNoForbiddenKoboASTCalls("internal/httpserver/kobo.go", roName, fn.Body)
+	}
+	_, koboStateAST, _ := parseGoAST("internal/httpserver/kobo_state.go")
+	if fn := findFuncDecl(koboStateAST, "koboGetState"); fn == nil {
+		t.Fatalf("internal/httpserver/kobo_state.go: koboGetState handler not found")
+	} else {
+		checkNoForbiddenKoboASTCalls("internal/httpserver/kobo_state.go", "koboGetState", fn.Body)
+	}
+	koboDownloadFn := findFuncDecl(koboAST, "koboDownload")
+	if koboDownloadFn == nil {
+		t.Fatalf("internal/httpserver/kobo.go: koboDownload handler not found")
+	}
+	var headIfStmt *ast.IfStmt
+	var ensureComicPos token.Pos
+	ast.Inspect(koboDownloadFn.Body, func(n ast.Node) bool {
+		if ifStmt, ok := n.(*ast.IfStmt); ok && headIfStmt == nil {
+			if bin, ok := ifStmt.Cond.(*ast.BinaryExpr); ok && bin.Op == token.EQL {
+				condStart := koboFset.Position(ifStmt.Cond.Pos()).Offset
+				condEnd := koboFset.Position(ifStmt.Cond.End()).Offset
+				if condStart >= 0 && condEnd > condStart && condEnd <= len(koboRaw) {
+					condText := strings.ReplaceAll(string(koboRaw[condStart:condEnd]), " ", "")
+					if condText == "r.Method==http.MethodHead" || condText == "http.MethodHead==r.Method" {
+						headIfStmt = ifStmt
+					}
+				}
+			}
+		}
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "EnsureComic" && !ensureComicPos.IsValid() {
+			ensureComicPos = sel.Pos()
+		}
+		return true
+	})
+	if headIfStmt == nil {
+		t.Fatalf("internal/httpserver/kobo.go: koboDownload missing r.Method == http.MethodHead read-only guard")
+	}
+	checkNoForbiddenKoboASTCalls("internal/httpserver/kobo.go", "koboDownload[HEAD]", headIfStmt.Body)
+	if len(headIfStmt.Body.List) == 0 {
+		t.Fatalf("internal/httpserver/kobo.go: koboDownload HEAD branch must not be empty")
+	}
+	if _, endsWithReturn := headIfStmt.Body.List[len(headIfStmt.Body.List)-1].(*ast.ReturnStmt); !endsWithReturn {
+		t.Fatalf("internal/httpserver/kobo.go: koboDownload HEAD branch must unconditionally return before comic conversion")
+	}
+	if !ensureComicPos.IsValid() || headIfStmt.End() >= ensureComicPos {
+		t.Fatalf("internal/httpserver/kobo.go: koboDownload HEAD branch must execute and return before EnsureComic")
 	}
 	fallbackIdx := strings.Index(koboSrc, `r.HandleFunc("/*", s.koboFallbackOK)`)
 	if fallbackIdx < 0 {

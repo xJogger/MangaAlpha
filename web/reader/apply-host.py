@@ -62,8 +62,8 @@ def main() -> None:
     target_models_dir = root / "public" / "models"
     target_models_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
-        host_dir / "public" / "models" / "bubble_micro_unet_v1.mabm",
-        target_models_dir / "bubble_micro_unet_v1.mabm",
+        host_dir / "public" / "models" / "bubble_micro_unet_v2.mabm",
+        target_models_dir / "bubble_micro_unet_v2.mabm",
     )
 
     # 2. Relax Node engine constraint & simplify build script in package.json
@@ -3034,6 +3034,7 @@ import { hasActiveAdvancedFilter, sanitizeMangaFilter, shouldBypassBakedFilterFo
         """    const { src } = props;
     const resolvedSrc = useReaderPageURL(src);
     const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
+    const bubbleEnabled = useReaderSettingsStore((state) => Boolean(state.bubbleMagnifier?.value?.enabled));
     const { src: autoCroppedSrc, pending: autoCropPending } = useReaderAutoCropState(
         resolvedSrc,
         Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
@@ -3689,7 +3690,11 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
         "            src={baseSrc}",
         """            src={baseSrc}
             dataPageIndex={pageIndex}
-            dataPageSrc={src}""",
+            dataPageSrc={src}
+            dataHasInvert={Boolean(customFilter.invert)}
+            dataHasAdvancedFilter={advancedFilterEnabled}
+            dataBubbleEnabled={bubbleEnabled}
+            dataCustomFilter={customFilter}""",
     )
     replace_exact(
         reader_page,
@@ -3698,8 +3703,20 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
                 WebkitTouchCallout: 'none',""",
     )
 
-    # 14f. Page <img> identity attributes used by hit-testing/caching.
+    # 14f. Page <img> identity attributes & Rev44-P1-2 unfiltered blob registry used by hit-testing/caching/cutout.
     spinner_img = root / "src" / "base" / "components" / "SpinnerImage.tsx"
+    replace_exact(
+        spinner_img,
+        "import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';",
+        """import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
+import {
+    clearUnfilteredPageSource,
+    isBubbleMagnifierEnabled,
+    registerUnfilteredPageSource,
+    subscribeBubbleMagnifierEnabled,
+} from '@/host/BubbleDetectionService.ts';
+import type { ReaderCustomFilterLike } from '@/host/ReaderFilterTypes.ts';""",
+    )
     replace_exact(
         spinner_img,
         """    overrideSrc?: string;
@@ -3707,7 +3724,11 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
         """    overrideSrc?: string;
     onSourceDimensions?: (src: string, width: number, height: number) => void;
     dataPageIndex?: number;
-    dataPageSrc?: string;""",
+    dataPageSrc?: string;
+    dataHasInvert?: boolean;
+    dataHasAdvancedFilter?: boolean;
+    dataBubbleEnabled?: boolean;
+    dataCustomFilter?: ReaderCustomFilterLike;""",
     )
     replace_exact(
         spinner_img,
@@ -3718,7 +3739,217 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
         onSourceDimensions,
         dataPageIndex,
         dataPageSrc,
+        dataHasInvert,
+        dataHasAdvancedFilter,
+        dataBubbleEnabled,
+        dataCustomFilter,
     } = props;""",
+    )
+    replace_exact(
+        spinner_img,
+        "    const loadingIndicatorRef = useRef<HTMLDivElement | null>(null);",
+        """    const loadingIndicatorRef = useRef<HTMLDivElement | null>(null);
+    const imgNodeRef = useRef<HTMLImageElement | null>(null);
+    const unfilteredDimsRef = useRef<{ url: string; width: number; height: number } | null>(null);
+    const unfilteredBitmapRef = useRef<{ url: string; bitmap: ImageBitmap } | null>(null);
+    const latestImageSourceUrlRef = useRef<string | undefined>(undefined);
+    const [bubbleEnabledViaBus, setBubbleEnabledViaBus] = useState<boolean>(() => isBubbleMagnifierEnabled());
+    const bubbleEnabled = Boolean(dataBubbleEnabled ?? bubbleEnabledViaBus);
+    const bubbleEnabledRef = useRef<boolean>(bubbleEnabled);
+    bubbleEnabledRef.current = bubbleEnabled;
+
+    const releaseUnfilteredBitmap = useCallback(() => {
+        const current = unfilteredBitmapRef.current;
+        unfilteredBitmapRef.current = null;
+        if (current) {
+            try {
+                current.bitmap.close();
+            } catch {
+                // Ignore already-closed bitmap.
+            }
+        }
+    }, []);
+
+    const setImgNode = useCallback(
+        (node: HTMLImageElement | null) => {
+            const prev = imgNodeRef.current;
+            if (prev && prev !== node) {
+                clearUnfilteredPageSource(prev);
+            }
+            imgNodeRef.current = node;
+            if (typeof ref === 'function') {
+                ref(node);
+            } else if (ref && typeof ref === 'object') {
+                (ref as { current: HTMLImageElement | HTMLDivElement | null }).current = node;
+            }
+        },
+        [ref],
+    );""",
+    )
+    replace_exact(
+        spinner_img,
+        """    return (
+        <>""",
+        """    latestImageSourceUrlRef.current = imageSourceUrl;
+
+    useEffect(() => {
+        if (!dataPageSrc) return () => {};
+        return subscribeBubbleMagnifierEnabled((enabled) => {
+            setBubbleEnabledViaBus(enabled);
+            if (!enabled) {
+                bubbleEnabledRef.current = false;
+                releaseUnfilteredBitmap();
+                if (imgNodeRef.current) {
+                    clearUnfilteredPageSource(imgNodeRef.current);
+                }
+            }
+        });
+    }, [dataPageSrc, releaseUnfilteredBitmap]);
+
+    const publishUnfilteredMeta = useCallback(
+        (node: HTMLImageElement | null) => {
+            if (!node || !bubbleEnabled || !dataPageSrc || !imageSourceUrl) {
+                if (node) clearUnfilteredPageSource(node);
+                return;
+            }
+            const dims =
+                unfilteredDimsRef.current?.url === imageSourceUrl
+                    ? unfilteredDimsRef.current
+                    : { url: imageSourceUrl, width: node.naturalWidth || 0, height: node.naturalHeight || 0 };
+            const bitmap =
+                unfilteredBitmapRef.current?.url === imageSourceUrl ? unfilteredBitmapRef.current.bitmap : null;
+            registerUnfilteredPageSource(node, {
+                unfilteredSrc: imageSourceUrl,
+                unfilteredBitmap: bitmap,
+                naturalWidth: dims.width,
+                naturalHeight: dims.height,
+                hasBakedOverride: Boolean(overrideSrc),
+                hasInvert: Boolean(dataHasInvert),
+                customFilter: dataCustomFilter ?? null,
+            });
+        },
+        [bubbleEnabled, dataCustomFilter, dataHasInvert, dataPageSrc, imageSourceUrl, overrideSrc],
+    );
+
+    const captureUnfilteredBitmap = useCallback(
+        (target: HTMLImageElement) => {
+            if (
+                !bubbleEnabled ||
+                !bubbleEnabledRef.current ||
+                !dataPageSrc ||
+                !dataHasAdvancedFilter ||
+                overrideSrc ||
+                !imageSourceUrl ||
+                !target.complete ||
+                !(target.naturalWidth > 0) ||
+                !(target.naturalHeight > 0) ||
+                typeof createImageBitmap !== 'function'
+            ) {
+                return;
+            }
+            if (unfilteredBitmapRef.current?.url === imageSourceUrl) return;
+            const urlAtStart = imageSourceUrl;
+            void createImageBitmap(target)
+                .then((bmp) => {
+                    if (
+                        !bubbleEnabledRef.current ||
+                        imgNodeRef.current !== target ||
+                        latestImageSourceUrlRef.current !== urlAtStart
+                    ) {
+                        try {
+                            bmp.close();
+                        } catch {
+                            // Ignore close errors.
+                        }
+                        return;
+                    }
+                    releaseUnfilteredBitmap();
+                    unfilteredBitmapRef.current = { url: urlAtStart, bitmap: bmp };
+                    publishUnfilteredMeta(target);
+                })
+                .catch(() => {});
+        },
+        [
+            bubbleEnabled,
+            dataHasAdvancedFilter,
+            dataPageSrc,
+            imageSourceUrl,
+            overrideSrc,
+            publishUnfilteredMeta,
+            releaseUnfilteredBitmap,
+        ],
+    );
+
+    useEffect(() => {
+        if (!bubbleEnabled || !dataHasAdvancedFilter || !dataPageSrc || !imageSourceUrl) {
+            releaseUnfilteredBitmap();
+        } else if (unfilteredBitmapRef.current && unfilteredBitmapRef.current.url !== imageSourceUrl) {
+            releaseUnfilteredBitmap();
+        }
+        const node = imgNodeRef.current;
+        if (!bubbleEnabled) {
+            if (node) clearUnfilteredPageSource(node);
+            return () => {
+                if (node) clearUnfilteredPageSource(node);
+            };
+        }
+        if (node && dataHasAdvancedFilter && !overrideSrc && node.complete && node.naturalWidth > 0) {
+            captureUnfilteredBitmap(node);
+        }
+        publishUnfilteredMeta(node);
+        return () => {
+            if (node) clearUnfilteredPageSource(node);
+        };
+    }, [
+        bubbleEnabled,
+        captureUnfilteredBitmap,
+        dataHasAdvancedFilter,
+        dataPageSrc,
+        imageSourceUrl,
+        overrideSrc,
+        publishUnfilteredMeta,
+        releaseUnfilteredBitmap,
+    ]);
+
+    useEffect(() => () => releaseUnfilteredBitmap(), [releaseUnfilteredBitmap]);
+
+    return (
+        <>""",
+    )
+    replace_exact(
+        spinner_img,
+        """                    ref={ref}
+                    crossOrigin={disableCors ? undefined : 'anonymous'}
+                    src={overrideSrc ?? imageSourceUrl}
+                    onLoad={(event) => {
+                        if (!overrideSrc && imageSourceUrl && event.currentTarget.naturalWidth > 0) {
+                            onSourceDimensions?.(
+                                src,
+                                event.currentTarget.naturalWidth,
+                                event.currentTarget.naturalHeight,
+                            );
+                        }
+                    }}""",
+        """                    ref={setImgNode}
+                    crossOrigin={disableCors ? undefined : 'anonymous'}
+                    src={overrideSrc ?? imageSourceUrl}
+                    onLoad={(event) => {
+                        const target = event.currentTarget;
+                        if (!overrideSrc && imageSourceUrl && target.naturalWidth > 0) {
+                            unfilteredDimsRef.current = {
+                                url: imageSourceUrl,
+                                width: target.naturalWidth,
+                                height: target.naturalHeight,
+                            };
+                            onSourceDimensions?.(
+                                src,
+                                target.naturalWidth,
+                                target.naturalHeight,
+                            );
+                            captureUnfilteredBitmap(target);
+                        }
+                        publishUnfilteredMeta(target);
+                    }}""",
     )
     replace_exact(
         spinner_img,
@@ -3727,6 +3958,7 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
         """                    data-reader-page-image={dataPageSrc ? 'true' : undefined}
                     data-reader-page-index={dataPageIndex}
                     data-reader-page-src={dataPageSrc}
+                    data-reader-has-invert={dataPageSrc ? (dataHasInvert ? 'true' : 'false') : undefined}
                     alt={alt}
                     draggable={false}""",
     )

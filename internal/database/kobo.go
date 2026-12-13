@@ -500,40 +500,94 @@ revision=excluded.revision,is_removed=excluded.is_removed,updated_at=excluded.up
 // A scoped caller can query only its own user. Background callers pass the
 // device owner's ID explicitly. No archive is opened.
 func (s *Store) ListKoboSyncedBooksByUser(ctx context.Context, userID string) ([]Book, error) {
-	return s.listKoboSyncedBooks(ctx, userID, "", "")
+	return s.listKoboSyncedBooks(ctx, userID, "", "", false)
 }
 
 func (s *Store) ListKoboSyncedBooksForDevice(ctx context.Context, deviceID string) ([]Book, error) {
 	if deviceID == "" {
 		return nil, sql.ErrNoRows
 	}
-	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "")
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", false)
 }
 
-func (s *Store) listKoboSyncedBooks(ctx context.Context, userID, deviceID, bookID string) ([]Book, error) {
+// ListKoboSyncedBooksOrderedForDevice returns synced books for a device ordered by
+// user curation priority: readlists first (priority_rank=0, r.id ASC, rb.position ASC), then
+// collections (priority_rank=1, c.id ASC, cs.position ASC, b.effective_number_sort ASC, b.id ASC).
+// Each book is bound to its single highest-priority (priority_rank, list_id, list_pos)
+// tuple via ROW_NUMBER() so multiple lists never interleave or cross-pair list_id/list_pos.
+// No archive bytes are read.
+func (s *Store) ListKoboSyncedBooksOrderedForDevice(ctx context.Context, deviceID string) ([]Book, error) {
+	if deviceID == "" {
+		return nil, sql.ErrNoRows
+	}
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", true)
+}
+
+func (s *Store) listKoboSyncedBooks(ctx context.Context, userID, deviceID, bookID string, ordered bool) ([]Book, error) {
 	scope, scoped := UserScopeFromContext(ctx)
 	if scoped && scope.UserID != userID {
 		return nil, sql.ErrNoRows
 	}
-	query := `WITH opted_books AS (
+	var query string
+	var args []any
+	if ordered {
+		query = `WITH opted_raw AS (
+SELECT rb.book_id AS id, 0 AS priority_rank, r.id AS list_id, rb.position AS list_pos
+FROM readlists r JOIN readlist_books rb ON rb.readlist_id=r.id
+WHERE r.user_id=? AND r.kobo_sync=1`
+		args = append(args, userID)
+		if bookID != "" {
+			query += ` AND rb.book_id=?`
+			args = append(args, bookID)
+		}
+		query += `
+UNION ALL
+SELECT b.id AS id, 1 AS priority_rank, c.id AS list_id, cs.position AS list_pos
+FROM collections c JOIN collection_series cs ON cs.collection_id=c.id
+JOIN books b ON b.series_id=cs.series_id
+WHERE c.user_id=? AND c.kobo_sync=1`
+		args = append(args, userID)
+		if bookID != "" {
+			query += ` AND b.id=?`
+			args = append(args, bookID)
+		}
+		query += `
+),
+opted_ranked AS (
+SELECT id, priority_rank, list_id, list_pos,
+  ROW_NUMBER() OVER (
+    PARTITION BY id
+    ORDER BY priority_rank ASC, list_id ASC, list_pos ASC, id ASC
+  ) AS rn
+FROM opted_raw
+),
+opted_books AS (
+SELECT id, priority_rank, list_id, list_pos
+FROM opted_ranked
+WHERE rn=1
+)`
+	} else {
+		query = `WITH opted_books AS (
 SELECT b.id FROM collections c JOIN collection_series cs ON cs.collection_id=c.id
 JOIN books b ON b.series_id=cs.series_id WHERE c.user_id=? AND c.kobo_sync=1`
-	args := []any{userID}
-	if bookID != "" {
-		query += ` AND b.id=?`
-		args = append(args, bookID)
-	}
-	query += `
+		args = append(args, userID)
+		if bookID != "" {
+			query += ` AND b.id=?`
+			args = append(args, bookID)
+		}
+		query += `
 UNION
 SELECT rb.book_id FROM readlists r JOIN readlist_books rb ON rb.readlist_id=r.id
 WHERE r.user_id=? AND r.kobo_sync=1`
-	args = append(args, userID)
-	if bookID != "" {
-		query += ` AND rb.book_id=?`
-		args = append(args, bookID)
+		args = append(args, userID)
+		if bookID != "" {
+			query += ` AND rb.book_id=?`
+			args = append(args, bookID)
+		}
+		query += `
+)`
 	}
 	query += `
-)
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
 b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,COALESCE(z.page_count,0),
 b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
@@ -557,7 +611,16 @@ AND (d.unread_only=0 OR NOT EXISTS (
   SELECT 1 FROM book_read_progress p WHERE p.user_id=u.id AND p.book_id=b.id AND p.completed=1)))`
 		args = append(args, deviceID)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY b.id`, args...)
+	orderClause := ` ORDER BY b.id`
+	if ordered {
+		orderClause = ` ORDER BY o.priority_rank ASC,
+  o.list_id ASC,
+  o.list_pos ASC,
+  b.effective_number_sort ASC,
+  b.name COLLATE NOCASE ASC,
+  b.id ASC`
+	}
+	rows, err := s.db.QueryContext(ctx, query+orderClause, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -579,7 +642,7 @@ func (s *Store) KoboSyncedBookForDevice(ctx context.Context, deviceID, bookID st
 	if deviceID == "" || bookID == "" {
 		return Book{}, sql.ErrNoRows
 	}
-	books, err := s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, bookID)
+	books, err := s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, bookID, false)
 	if err != nil {
 		return Book{}, err
 	}
@@ -587,6 +650,78 @@ func (s *Store) KoboSyncedBookForDevice(ctx context.Context, deviceID, bookID st
 		return Book{}, sql.ErrNoRows
 	}
 	return books[0], nil
+}
+
+// KoboBookDisplayTitle holds lightweight human-readable titles for Kobo queue display.
+type KoboBookDisplayTitle struct {
+	BookTitle    string
+	SeriesTitle  string
+	DisplayTitle string
+}
+
+// KoboBookDisplayTitleByID resolves a single book's display title and series title
+// via primary-key lookups without touching zip_indexes or archive bytes.
+func (s *Store) KoboBookDisplayTitleByID(ctx context.Context, bookID string) (KoboBookDisplayTitle, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return KoboBookDisplayTitle{}, sql.ErrNoRows
+	}
+	var bookName, bookMetaTitle, seriesName, seriesMetaTitle string
+	err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE(b.name,''), COALESCE(bm.title,''), COALESCE(s.name,''), COALESCE(sm.title,'')
+FROM books b
+LEFT JOIN book_metadata bm ON bm.book_id=b.id
+LEFT JOIN series s ON s.id=b.series_id
+LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+WHERE b.id=?`, bookID).Scan(&bookName, &bookMetaTitle, &seriesName, &seriesMetaTitle)
+	if err != nil {
+		return KoboBookDisplayTitle{}, err
+	}
+	bookTitle := strings.TrimSpace(bookMetaTitle)
+	if bookTitle == "" {
+		bookTitle = strings.TrimSpace(bookName)
+	}
+	seriesTitle := strings.TrimSpace(seriesMetaTitle)
+	if seriesTitle == "" {
+		seriesTitle = strings.TrimSpace(seriesName)
+	}
+	displayTitle := bookTitle
+	switch {
+	case seriesTitle != "" && bookTitle != "":
+		if strings.EqualFold(seriesTitle, bookTitle) {
+			displayTitle = bookTitle
+		} else {
+			displayTitle = seriesTitle + " · " + bookTitle
+		}
+	case seriesTitle != "":
+		displayTitle = seriesTitle
+	}
+	return KoboBookDisplayTitle{
+		BookTitle:    bookTitle,
+		SeriesTitle:  seriesTitle,
+		DisplayTitle: displayTitle,
+	}, nil
+}
+
+// LatestArchivePasswordUpdatedAt returns the latest archive_passwords.updated_at
+// timestamp via idx_archive_passwords_updated (O(1) index seek), or zero time if empty.
+func (s *Store) LatestArchivePasswordUpdatedAt(ctx context.Context) (time.Time, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM archive_passwords ORDER BY updated_at DESC LIMIT 1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	if parseErr != nil {
+		parsed, parseErr = time.Parse(time.RFC3339, strings.TrimSpace(raw))
+		if parseErr != nil {
+			return time.Time{}, nil
+		}
+	}
+	return parsed.UTC(), nil
 }
 
 // KoboSeriesMeta holds series-level display metadata surfaced to Kobo clients

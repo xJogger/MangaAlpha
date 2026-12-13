@@ -14,6 +14,7 @@ import {
     type NaturalStickerRoi,
     type StickerRgbaTint,
 } from './NaturalBubbleStickerEngine.ts';
+import type { ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
 
 /**
  * Worker entry point.
@@ -32,7 +33,7 @@ export interface BubbleWorkerDetectRequest {
     height: number;
     rgbaBuffer: ArrayBuffer;
     options?: BubbleDetectorOptions;
-    seed?: { x: number; y: number };
+    seed?: { x: number; y: number; workScale?: number; allowFallback?: boolean };
 }
 
 export interface BubbleWorkerInitModelRequest {
@@ -50,12 +51,15 @@ export interface BubbleWorkerRenderStickerRequest {
     hdPixelHeight: number;
     roi: NaturalStickerRoi;
     bubbleKind?: BubbleKind;
+    colorFilter?: ReaderCustomFilterLike | null;
     rgbaTint?: StickerRgbaTint | null;
     shadowEnabled?: boolean;
     shadowBlurRadius?: number;
     shadowOffsetY?: number;
     shadowOpacity?: number;
     devicePixelRatio?: number;
+    allowExpand?: boolean;
+    allowManualFallback?: boolean;
 }
 
 export type BubbleWorkerRequest =
@@ -85,6 +89,16 @@ export interface BubbleWorkerStickerSuccess {
     };
 }
 
+export interface BubbleWorkerStickerRejected {
+    id: number;
+    rejected: true;
+}
+
+export interface BubbleWorkerStickerExpand {
+    id: number;
+    expandRoi: NaturalStickerRoi;
+}
+
 export interface BubbleWorkerFailure {
     id: number;
     error: string;
@@ -93,7 +107,12 @@ export interface BubbleWorkerFailure {
 interface WorkerScope {
     onmessage: ((event: MessageEvent<BubbleWorkerRequest>) => void) | null;
     postMessage: (
-        message: BubbleWorkerSuccess | BubbleWorkerStickerSuccess | BubbleWorkerFailure,
+        message:
+            | BubbleWorkerSuccess
+            | BubbleWorkerStickerSuccess
+            | BubbleWorkerStickerRejected
+            | BubbleWorkerStickerExpand
+            | BubbleWorkerFailure,
         transfer?: Transferable[],
     ) => void;
 }
@@ -166,6 +185,7 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
                     hdPixelHeight: Math.max(1, Math.floor(request.hdPixelHeight)),
                     roi: request.roi,
                     bubbleKind: request.bubbleKind,
+                    colorFilter: request.colorFilter,
                     rgbaTint: request.rgbaTint,
                     shadowEnabled: request.shadowEnabled,
                     shadowBlurRadius: request.shadowBlurRadius,
@@ -174,9 +194,19 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
                     devicePixelRatio: request.devicePixelRatio,
                     cachedProb256: cached?.prob256 ?? null,
                     cachedUsedNeural: cached?.usedNeuralModel ?? false,
+                    allowExpand: request.allowExpand,
+                    allowManualFallback: request.allowManualFallback,
                 },
                 loadedModel,
             );
+            if (!rendered) {
+                workerScope.postMessage({ id: request.id, rejected: true });
+                return;
+            }
+            if (rendered.expandRoi) {
+                workerScope.postMessage({ id: request.id, expandRoi: rendered.expandRoi });
+                return;
+            }
             putCachedProb(request.cacheKey, rendered.prob256, rendered.usedNeuralModel);
             const { rgbaBuffer } = rendered;
             workerScope.postMessage(
@@ -228,7 +258,11 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
                 { width, height, rgba },
                 request.seed.x,
                 request.seed.y,
-                options,
+                {
+                    ...options,
+                    workScale: request.seed.workScale,
+                    allowFallback: request.seed.allowFallback,
+                },
             );
             workerScope.postMessage({
                 id: request.id,

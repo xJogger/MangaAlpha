@@ -442,4 +442,72 @@ class BubbleGeometryTest {
         assertEquals(140f, roi.centerX(), 1e-3f)
         assertEquals(260f, roi.centerY(), 1e-3f)
     }
+
+    @Test
+    fun stage2OversizedCandidateCapsRoiSpanAndRecentersTowardTapWith082Weight() {
+        // Page 1000x1500 -> pageMinSide=1000, 0.46*minSide=460, 0.56*minSide=560, 18% pageArea=270_000.
+        // 1. Long side > 0.46 * pageMinSide (520 > 460) triggers cap & 0.82 tap recenter.
+        val giantBySide = BubbleCandidate(100f, 100f, 520f, 300f, 0.9f, BubbleKind.NORMAL_LIGHT)
+        val roiSide = BubbleGeometry.computeAdaptiveStickerRoi(
+            bubble = giantBySide,
+            effectiveW = 1000,
+            effectiveH = 1500,
+            tapX = 180f,
+            tapY = 200f,
+        )
+        assertEquals(560f, roiSide.width(), 1e-3f)
+        assertEquals(560f, roiSide.height(), 1e-3f)
+        assertEquals(giantBySide.centerX * 0.18f + 180f * 0.82f, roiSide.centerX(), 1e-2f)
+        assertEquals(giantBySide.centerY * 0.18f + 200f * 0.82f, roiSide.centerY(), 1e-2f)
+
+        // 2. Area > 18% pageArea (450x650 = 292_500 > 270_000) also triggers cap & 0.82 recenter.
+        val giantByArea = BubbleCandidate(200f, 200f, 450f, 650f, 0.85f, BubbleKind.NORMAL_LIGHT)
+        val roiArea = BubbleGeometry.computeAdaptiveStickerRoi(
+            bubble = giantByArea,
+            effectiveW = 1000,
+            effectiveH = 1500,
+            tapX = 280f,
+            tapY = 310f,
+        )
+        assertEquals(560f, roiArea.width(), 1e-3f)
+        assertEquals(giantByArea.centerX * 0.18f + 280f * 0.82f, roiArea.centerX(), 1e-2f)
+        assertEquals(giantByArea.centerY * 0.18f + 310f * 0.82f, roiArea.centerY(), 1e-2f)
+    }
+
+    @Test
+    fun stage2WallHitExpands142xAndShifts16PercentOnlyOnNonPhysicalPageEdges() {
+        val effW = 1000
+        val effH = 1500
+        val innerRoi = RectF(300f, 400f, 500f, 600f)  // span=200, well inside page
+
+        // 1. Clean interior mask (no wall hit) -> null (no retry).
+        assertNull(
+            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 20, 20, 230, 230, effW, effH),
+        )
+
+        // 2. Right inner wall hit (maxX >= 253) -> shifts +16% (+32px) right & expands 1.42x (span=284).
+        val expandedRight = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 40, 40, 255, 220, effW, effH)
+        assertNotNull(expandedRight)
+        assertEquals(200f * 1.42f, expandedRight!!.width(), 1e-2f)
+        assertEquals(200f * 1.42f, expandedRight.height(), 1e-2f)
+        assertEquals(400f + 0.16f * 200f, expandedRight.centerX(), 1e-2f)
+        assertEquals(500f, expandedRight.centerY(), 1e-2f)
+
+        // 3. Top-left inner wall hit -> shifts -16% in both X and Y & expands 1.42x.
+        val expandedTopLeft = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 2, 1, 210, 210, effW, effH)
+        assertNotNull(expandedTopLeft)
+        assertEquals(400f - 0.16f * 200f, expandedTopLeft!!.centerX(), 1e-2f)
+        assertEquals(500f - 0.16f * 200f, expandedTopLeft.centerY(), 1e-2f)
+        assertEquals(200f * 1.42f, expandedTopLeft.width(), 1e-2f)
+
+        // 4. Touching REAL physical left/top page edge (roi.left <= pageEdgeEps) -> null (no pointless retry!).
+        val leftEdgeRoi = RectF(0f, 500f, 200f, 700f)
+        assertNull(
+            BubbleGeometry.computeExpandedRoiOnWallHit(leftEdgeRoi, 0, 40, 200, 200, effW, effH),
+        )
+        val rightEdgeRoi = RectF(800f, 500f, 1005f, 705f)
+        assertNull(
+            BubbleGeometry.computeExpandedRoiOnWallHit(rightEdgeRoi, 40, 40, 256, 200, effW, effH),
+        )
+    }
 }

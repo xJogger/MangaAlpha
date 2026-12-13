@@ -413,15 +413,15 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
 
   // Static model asset packaging + size verification gates
   assert.equal(
-    applyHost.includes('bubble_micro_unet_v1.mabm'),
+    applyHost.includes('bubble_micro_unet_v2.mabm'),
     true,
-    'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v1.mabm into public/models/'
+    'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v2.mabm into public/models/'
   );
   const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
   assert.match(
     buildReaderSh,
-    /bubble_micro_unet_v1\.mabm[\s\S]{0,400}?215772/,
-    'scripts/build-reader.sh must verify bubble_micro_unet_v1.mabm exists with exact 215772 bytes'
+    /bubble_micro_unet_v2\.mabm[\s\S]{0,400}?221508/,
+    'scripts/build-reader.sh must verify bubble_micro_unet_v2.mabm exists with exact 221508 bytes'
   );
 
   for (const name of bubbleModules) {
@@ -442,11 +442,11 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     );
 
     if (name === 'BubbleModelAssetLoader.ts') {
-      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v1.mabm' only.
+      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v2.mabm' only.
       assert.match(
         codeOnly,
-        /BUBBLE_MODEL_ASSET_URL\s*=\s*['"]\.\/models\/bubble_micro_unet_v1\.mabm['"]/,
-        'BubbleModelAssetLoader.ts must lock static constant BUBBLE_MODEL_ASSET_URL to ./models/bubble_micro_unet_v1.mabm'
+        /BUBBLE_MODEL_ASSET_URL\s*=\s*['"]\.\/models\/bubble_micro_unet_v2\.mabm['"]/,
+        'BubbleModelAssetLoader.ts must lock static constant BUBBLE_MODEL_ASSET_URL to ./models/bubble_micro_unet_v2.mabm'
       );
       assert.match(
         codeOnly,
@@ -511,8 +511,104 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'BubbleDetectorWorker must transfer pre-composited sticker RGBA buffer via [rgbaBuffer]'
   );
 
-  // Rev-P2-5 & Pro-Test-3 & academic dataset acknowledgements gates
+  // 1A deterministic close, Rev44-P1-2 overrideSrc decoupling, Rev44-P2-5 numerical hardening, Rev-P2-5 & Pro-Test-3 gates
   const magnifierSrcForGate = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  assert.equal(
+    magnifierSrcForGate.includes('trySwitchToBubbleAt'),
+    false,
+    'ReaderBubbleMagnifier must remove trySwitchToBubbleAt for 1A deterministic single-click close'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /const\s+handleBackdropClick\s*=\s*\(\s*\)\s*=>\s*\{\s*if\s*\(!popup\)\s*return;\s*close\(\);\s*\};/,
+    'ReaderBubbleMagnifier handleBackdropClick must unconditionally call close() (1A)'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /dataset\.readerHasInvert\s*===\s*['"]true['"]/,
+    'ReaderBubbleMagnifier must detect baked invert filter via data-reader-has-invert (Rev44-P1-2)'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /activeCanvas\.style\.filter\s*=\s*['"]['"]/,
+    'ReaderBubbleMagnifier must keep natural sticker canvas CSS filter empty so shadow is never inverted (Rev44-P1-2)'
+  );
+  assert.match(
+    service,
+    /__mangaalphaUnfilteredPageSources/,
+    'BubbleDetectionService must maintain the shared WeakMap registry for unfiltered page sources (Rev44-P1-2)'
+  );
+  assert.match(
+    service,
+    /MAX_UNFILTERED_DECODE_CACHE\s*=\s*8\b/,
+    'BubbleDetectionService must cap offscreen unfiltered decode LRU via MAX_UNFILTERED_DECODE_CACHE = 8 (§6.9 / 3B-P2-6)'
+  );
+  assert.match(
+    service,
+    /while\s*\(\s*unfilteredDecodeCache\.size\s*>\s*MAX_UNFILTERED_DECODE_CACHE\s*\)/,
+    'BubbleDetectionService must evict oldest entries when unfilteredDecodeCache exceeds MAX_UNFILTERED_DECODE_CACHE'
+  );
+  assert.match(
+    service,
+    /export\s+function\s+setBubbleMagnifierEnabled\s*\([\s\S]{0,400}?unfilteredDecodeCache\.clear\s*\(\s*\)/,
+    'BubbleDetectionService.setBubbleMagnifierEnabled(false) must clear unfilteredDecodeCache and notify listeners (3B-P1-1)'
+  );
+  assert.match(
+    applyHost,
+    /data-reader-has-invert/,
+    'apply-host.py SpinnerImage patch must expose data-reader-has-invert attribute (Rev44-P1-2)'
+  );
+  assert.match(
+    applyHost,
+    /registerUnfilteredPageSource\s*\(/,
+    'apply-host.py SpinnerImage patch must register in-memory unfiltered blob URLs (Rev44-P1-2)'
+  );
+  assert.match(
+    applyHost,
+    /const\s+bubbleEnabled\s*=\s*useReaderSettingsStore\(\s*\(state\)\s*=>\s*Boolean\(\s*state\.bubbleMagnifier\?\.value\?\.enabled\s*\)\s*\)/,
+    'apply-host.py ReaderPage patch must read bubbleSettings.enabled from ReaderSettingsStore (3B-P1-1)'
+  );
+  assert.match(
+    applyHost,
+    /dataBubbleEnabled=\{bubbleEnabled\}/,
+    'apply-host.py ReaderPage patch must pass dataBubbleEnabled={bubbleEnabled} to SpinnerImage (3B-P1-1)'
+  );
+  assert.match(
+    applyHost,
+    /const\s+releaseUnfilteredBitmap\s*=\s*useCallback\s*\([\s\S]{0,300}?current\.bitmap\.close\s*\(\s*\)/,
+    'apply-host.py SpinnerImage patch must release captured ImageBitmap via releaseUnfilteredBitmap (.close()) (3B-P1-1 / 3B-P2-6)'
+  );
+  assert.match(
+    applyHost,
+    /const\s+captureUnfilteredBitmap\s*=\s*useCallback\s*\([\s\S]{0,350}?!bubbleEnabled\s*\|\|\s*!bubbleEnabledRef\.current[\s\S]{0,900}?if\s*\(\s*!bubbleEnabledRef\.current[\s\S]{0,250}?bmp\.close\s*\(\s*\)/,
+    'apply-host.py SpinnerImage captureUnfilteredBitmap must gate ImageBitmap capture on bubbleSettings.enabled and .close() late bitmaps after disable (3B-P1-1)'
+  );
+  assert.match(
+    applyHost,
+    /subscribeBubbleMagnifierEnabled\s*\(\s*\(enabled\)\s*=>\s*\{[\s\S]{0,300}?if\s*\(\s*!enabled\s*\)\s*\{[\s\S]{0,250}?releaseUnfilteredBitmap\s*\(\s*\)/,
+    'apply-host.py SpinnerImage must subscribe to bubbleSettings.enabled disable broadcasts and immediately call releaseUnfilteredBitmap() (3B-P1-1)'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /setBubbleMagnifierEnabled\s*\(\s*settings\.enabled\s*\)/,
+    'ReaderBubbleMagnifier must broadcast settings.enabled to SpinnerImage via setBubbleMagnifierEnabled (3B-P1-1)'
+  );
+  assert.match(
+    magnifierSrcForGate,
+    /const\s+nextPopup\s*=\s*resolveLazyStepPopupState\s*\([\s\S]{0,800}?if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/,
+    'ReaderBubbleMagnifier stepBubble lazy scan must verify open/matching session with no pending single-click close before clearing timer (3B-P2-1)'
+  );
+  const unetSrc = fs.readFileSync(path.join(hostDir, 'BubbleMicroUnetCore.ts'), 'utf8');
+  assert.match(
+    unetSrc,
+    /MABM_EXPECTED_BYTES\s*=\s*221508/,
+    'BubbleMicroUnetCore must pin MABM_EXPECTED_BYTES to 221508 (v2)'
+  );
+  assert.match(
+    unetSrc,
+    /Number\.isFinite\s*\(/,
+    'BubbleMicroUnetCore must reject non-finite weights/biases and outputs (Rev44-P2-5)'
+  );
   assert.match(
     magnifierSrcForGate,
     /\blocalReqSeqRef\b/,
@@ -545,15 +641,89 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /\/read-progress\/beacon\?u=/,
     'KomgaHostBridge beacon URL must target /read-progress/beacon?u=<uid>'
   );
+  const trySendBeaconIdx = bridgeSrc.indexOf('private trySendProgressBeacon(');
+  const flushAllIdx = bridgeSrc.indexOf('public flushAllProgress(', trySendBeaconIdx);
+  assert.ok(trySendBeaconIdx >= 0 && flushAllIdx > trySendBeaconIdx, 'KomgaHostBridge must define trySendProgressBeacon');
+  const trySendBeaconBody = bridgeSrc.slice(trySendBeaconIdx, flushAllIdx);
+  assert.match(
+    trySendBeaconBody,
+    /markLocalPendingProgressBeaconQueued\s*\(/,
+    'trySendProgressBeacon must mark localStorage draft with beaconQueuedAt instead of deleting it immediately (Road-2 / Rev44-P1-4)'
+  );
+  assert.equal(
+    trySendBeaconBody.includes('removeLocalPendingProgress('),
+    false,
+    'trySendProgressBeacon must NOT delete localStorage draft immediately when sendBeacon returns true'
+  );
+  assert.match(
+    trySendBeaconBody,
+    /clearLegacySessionPendingProgress\s*\(/,
+    'trySendProgressBeacon must continue cleaning legacy sessionStorage pending progress'
+  );
   assert.match(
     bridgeSrc,
-    /if\s*\(\s*queued\s*&&\s*\(\s*typeof\s+navigator\s*===\s*['"]undefined['"]\s*\|\|\s*navigator\.onLine\s*!==\s*false\s*\)\s*\)/,
-    'trySendProgressBeacon must only clear localStorage pending progress when navigator.onLine !== false'
+    /beaconQueuedAt:\s*now/,
+    'KomgaHostBridge must stamp beaconQueuedAt on queued beacon drafts'
+  );
+  assert.match(
+    bridgeSrc,
+    /X-FK115-Progress-Baseline-Updated-At/,
+    'KomgaHostBridge must send X-FK115-Progress-Baseline-Updated-At when replaying stored progress with a server baseline'
+  );
+  assert.match(
+    bridgeSrc,
+    /X-FK115-Progress-Client-Updated-At/,
+    'KomgaHostBridge must send X-FK115-Progress-Client-Updated-At when replaying stored progress'
+  );
+  assert.match(
+    bridgeSrc,
+    /reconcileLocalPendingProgressWithBook\s*\(/,
+    'KomgaHostBridge must reconcile localStorage pending progress against server book.readProgress'
+  );
+  assert.match(
+    bridgeSrc,
+    /rp\?\.lastModified\s*\|\|\s*rp\?\.readDate/,
+    'KomgaHostBridge reconciliation must parse server lastModified || readDate timestamp'
   );
   assert.match(
     bridgeSrc,
     /if\s*\(\s*this\.trySendProgressBeacon\s*\(\s*bookId\s*,\s*latest\s*\)\s*\)\s*\{[\s\S]{0,600}?superseded\.entry\.sequence\s*<\s*latest\.sequence[\s\S]{0,200}?superseded\.controller\.abort\s*\(\s*\)[\s\S]{0,200}?this\.notifyProgressDrained\s*\(\s*write\s*\)/,
     'flushAllProgress beacon handoff must clear write.inFlight, abort older superseded PATCH, and notifyProgressDrained'
+  );
+
+  const initUiSrc = fs.readFileSync(
+    path.join(REPO_ROOT, 'internal/httpserver/static/ui/src/90-cover-loader-and-init.js'),
+    'utf8'
+  );
+  assert.match(
+    initUiSrc,
+    /PENDING_BEACON_BADGE_GRACE_MS\s*=\s*1500/,
+    '90-cover-loader-and-init.js must suppress _pendingSync badge during 1500ms beaconQueuedAt grace window'
+  );
+  assert.match(
+    initUiSrc,
+    /PENDING_SERVER_BASELINE_TOLERANCE_MS\s*=\s*1000/,
+    '90-cover-loader-and-init.js must prioritize server baseline CAS comparison (+1000ms) under clock skew'
+  );
+  assert.match(
+    initUiSrc,
+    /PENDING_SERVER_NEWER_TOLERANCE_MS\s*=\s*2000/,
+    '90-cover-loader-and-init.js must discard stale local pending when server timestamp > updatedAt + 2000'
+  );
+  assert.match(
+    initUiSrc,
+    /X-FK115-Progress-Baseline-Updated-At/,
+    'replayPendingProgressQueue must attach X-FK115-Progress-Baseline-Updated-At when baseline exists'
+  );
+  assert.match(
+    initUiSrc,
+    /X-FK115-Progress-Client-Updated-At/,
+    'replayPendingProgressQueue must attach X-FK115-Progress-Client-Updated-At header'
+  );
+  assert.match(
+    initUiSrc,
+    /function\s+mergePendingBookProgress[\s\S]{0,600}?removePendingIfUnchanged\s*\(/,
+    'mergePendingBookProgress must silently clear matched or superseded pending progress from localStorage'
   );
 
   const invariantsLedger = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
@@ -566,6 +736,16 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   assert.match(invariantsLedger, /\bNaturalBubbleStickerOverlay\b/);
   assert.match(invariantsLedger, /\bAndroidInvariantsGateTest\b/);
   assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
+  assert.match(
+    invariantsLedger,
+    /###\s+6\.9[\s\S]*?bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
+    'docs/INVARIANTS.md §6.9 must document bubbleSettings.enabled ImageBitmap gating, releaseUnfilteredBitmap (.close()), and MAX_UNFILTERED_DECODE_CACHE = 8 (3B-P2-6)'
+  );
+  assert.match(
+    invariantsLedger,
+    /###\s+6\.11[\s\S]*?gMicroUNetCancelGen[\s\S]*?onPageChanged[\s\S]*?onDestroy[\s\S]*?onTrimMemory[\s\S]*?tripCircuitBreaker/,
+    'docs/INVARIANTS.md §6.11 must document gMicroUNetCancelGen lock-before-sampling order and onPageChanged/onDestroy/onTrimMemory/tripCircuitBreaker release points (3B-P2-6)'
+  );
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
   assert.equal(

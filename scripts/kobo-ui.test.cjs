@@ -37,9 +37,7 @@ test('Kobo send is linked from account settings and uses its navigation highligh
   assert.match(devicesCard, /我的设备与连接/);
   assert.match(devicesCard, sendLink);
   assert.match(devicesCard, /<div id="kobo" class="account-kobo">/);
-  assert.match(devicesCard, /id="kobo-offline-patch-card"/);
-  assert.match(devicesCard, /Kobo 离线检测补丁（可选进阶）/);
-  assert.match(devicesCard, /https:\/\/malpha\.cc\/manual\/account\/kobo-offline-patch/);
+  assert.doesNotMatch(devicesCard, /id="kobo-offline-patch-card"/);
   assert.doesNotMatch(devicesCard, /id="kobo-wizard"/);
 
   const panel = {};
@@ -125,6 +123,13 @@ test('new Kobo device form starts collapsed for empty and populated device lists
     const counts = [];
     await renderKoboDevices({ querySelector: (selector) => expected[selector] }, () => true, (count) => counts.push(count));
     assert.match(deviceList.innerHTML, /<details><summary>新增 Kobo 设备<\/summary><form class="kobo-form"/);
+    const addDetailsMatch = deviceList.innerHTML.match(/<details><summary>新增 Kobo 设备<\/summary>([\s\S]*?)<\/details>/);
+    assert.ok(addDetailsMatch, 'renderKoboDevices must render collapsed add-device <details>');
+    assert.match(addDetailsMatch[1], /id="kobo-offline-patch-card"/);
+    assert.match(addDetailsMatch[1], /Kobo 离线检测补丁（可选进阶）/);
+    assert.match(addDetailsMatch[1], /https:\/\/malpha\.cc\/manual\/account\/kobo-offline-patch/);
+    const outsideAddDetails = deviceList.innerHTML.replace(addDetailsMatch[0], '');
+    assert.doesNotMatch(outsideAddDetails, /id="kobo-offline-patch-card"/, '#kobo-offline-patch-card must NOT appear outside add-device <details>');
     assert.doesNotMatch(deviceList.innerHTML, /<details[^>]*\bopen\b/);
     assert.equal(deviceList.innerHTML.includes('尚未配置 Kobo 同步设备'), devices.length === 0);
     assert.deepEqual(counts, [devices.length]);

@@ -45,11 +45,19 @@ interface StrokeBox {
     area: number;
 }
 
+export interface LocalSeedOptions extends BubbleDetectorOptions {
+    /** Working-space scale factor (min(workW/roiW, workH/roiH)), defaults to 1. */
+    workScale?: number;
+    /** Explicit manual local loupe fallback (true only for user long-press/right-click/hotkey). */
+    allowFallback?: boolean;
+}
+
 interface TextEvidence {
     count: number;
     rows: number;
     density: number;
     score: number;
+    hasCenteredDetachedStroke: boolean;
 }
 
 const WHITE_PAPER = 255;
@@ -339,7 +347,7 @@ function classifyInk(
 
     for (const component of inkLabels.components) {
         const isStroke =
-            component.area >= 6 &&
+            component.area >= 4 &&
             component.area <= maxStrokeArea &&
             component.w <= maxStrokeWidth &&
             component.h <= maxStrokeHeight;
@@ -410,12 +418,18 @@ function interiorStats(
     labels: Int32Array,
     component: Component,
     gray: Uint8Array,
+    rawGray: Uint8Array,
+    ink: Uint8Array,
     width: number,
     height: number,
-): { mean: number; std: number } {
+): { mean: number; rawMean: number; std: number } {
     let sum = 0;
     let sumSq = 0;
+    let rawAllSum = 0;
     let count = 0;
+    let paperSum = 0;
+    let rawPaperSum = 0;
+    let paperCount = 0;
     const x0 = component.x;
     const x1 = component.x + component.w;
     const y0 = component.y;
@@ -427,12 +441,20 @@ function interiorStats(
             const value = gray[index];
             sum += value;
             sumSq += value * value;
+            rawAllSum += rawGray[index];
             count += 1;
+            if (ink[index] === 0) {
+                paperSum += value;
+                rawPaperSum += rawGray[index];
+                paperCount += 1;
+            }
         }
     }
-    if (count === 0) return { mean: 0, std: 255 };
-    const mean = sum / count;
-    return { mean, std: Math.sqrt(Math.max(0, sumSq / count - mean * mean)) };
+    if (count === 0) return { mean: 0, rawMean: 0, std: 255 };
+    const allMean = sum / count;
+    const mean = paperCount > 0 ? paperSum / paperCount : allMean;
+    const rawMean = paperCount > 0 ? rawPaperSum / paperCount : rawAllSum / count;
+    return { mean, rawMean, std: Math.sqrt(Math.max(0, sumSq / count - allMean * allMean)) };
 }
 
 function isTextSizedStroke(
@@ -441,7 +463,7 @@ function isTextSizedStroke(
     maxWidth: number,
     maxHeight: number,
 ): boolean {
-    if (stroke.w < 1 || stroke.h < 3) return false;
+    if (stroke.w < 1 || stroke.h < 2 || stroke.area < 4) return false;
     if (stroke.h > maxHeight || stroke.w > maxWidth) return false;
     const aspect = stroke.w / stroke.h;
     if (aspect < 0.12 || aspect > 6) return false;
@@ -452,6 +474,9 @@ function isTextSizedStroke(
 function collectTextEvidence(
     candidate: Component,
     strokes: StrokeBox[],
+    labels: Int32Array,
+    barrier: Uint8Array,
+    gray: Uint8Array,
     width: number,
     height: number,
 ): TextEvidence {
@@ -460,24 +485,95 @@ function collectTextEvidence(
     const maxStrokeWidth = Math.max(8, Math.round(0.22 * minDim));
     const inside: StrokeBox[] = [];
     let textArea = 0;
+    let hasCenteredDetachedStroke = false;
+    const ccx = candidate.x + candidate.w / 2;
+    const ccy = candidate.y + candidate.h / 2;
+
     for (const stroke of strokes) {
         const cx = stroke.x + stroke.w / 2;
         const cy = stroke.y + stroke.h / 2;
         if (
-            cx <= candidate.x + 1 ||
-            cx >= candidate.x + candidate.w - 1 ||
-            cy <= candidate.y + 1 ||
-            cy >= candidate.y + candidate.h - 1
+            stroke.x <= candidate.x + 1 ||
+            stroke.x + stroke.w >= candidate.x + candidate.w - 1 ||
+            stroke.y <= candidate.y + 1 ||
+            stroke.y + stroke.h >= candidate.y + candidate.h - 1
         ) {
             continue;
         }
         if (!isTextSizedStroke(stroke, minDim, maxStrokeWidth, maxStrokeHeight)) continue;
         if (stroke.w > candidate.w * 0.72 && stroke.h > candidate.h * 0.72) continue;
+        // Stage-1 (1:1 with C++17 countDetachedTextStrokes): verify the stroke sits inside the
+        // candidate cavity and its ink pixels (or entire bbox if faint) never touch the outer barrier.
+        const sx0 = Math.max(0, stroke.x);
+        const sy0 = Math.max(0, stroke.y);
+        const sx1 = Math.min(width, stroke.x + stroke.w);
+        const sy1 = Math.min(height, stroke.y + stroke.h);
+        if (sx1 <= sx0 || sy1 <= sy0) continue;
+
+        let insideCompPx = 0;
+        let totalBoxPx = 0;
+        let darkInkPx = 0;
+        let attached = false;
+
+        for (let py = sy0; py < sy1 && !attached; py += 1) {
+            const rowBase = py * width;
+            for (let px = sx0; px < sx1; px += 1) {
+                const idx = rowBase + px;
+                totalBoxPx += 1;
+                if (labels[idx] === candidate.id) insideCompPx += 1;
+                if (gray[idx] < 180) {
+                    darkInkPx += 1;
+                    if (barrier[idx] !== 0) {
+                        attached = true;
+                        break;
+                    }
+                    const ny0 = py > 0 ? py - 1 : py;
+                    const ny1 = py + 1 < height ? py + 1 : py;
+                    const nx0 = px > 0 ? px - 1 : px;
+                    const nx1 = px + 1 < width ? px + 1 : px;
+                    for (let ny = ny0; ny <= ny1 && !attached; ny += 1) {
+                        const nRow = ny * width;
+                        for (let nx = nx0; nx <= nx1; nx += 1) {
+                            if (barrier[nRow + nx] !== 0) {
+                                attached = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (attached) break;
+                }
+            }
+        }
+        if (!attached && darkInkPx === 0) {
+            for (let py = sy0; py < sy1 && !attached; py += 1) {
+                const ny0 = py > 0 ? py - 1 : py;
+                const ny1 = py + 1 < height ? py + 1 : py;
+                for (let px = sx0; px < sx1 && !attached; px += 1) {
+                    const nx0 = px > 0 ? px - 1 : px;
+                    const nx1 = px + 1 < width ? px + 1 : px;
+                    for (let ny = ny0; ny <= ny1 && !attached; ny += 1) {
+                        const nRow = ny * width;
+                        for (let nx = nx0; nx <= nx1; nx += 1) {
+                            if (barrier[nRow + nx] !== 0) {
+                                attached = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (attached || insideCompPx === 0 || insideCompPx * 2 < totalBoxPx) {
+            continue;
+        }
         inside.push(stroke);
         textArea += stroke.area;
+        if (Math.abs(cx - ccx) <= candidate.w * 0.3 && Math.abs(cy - ccy) <= candidate.h * 0.3) {
+            hasCenteredDetachedStroke = true;
+        }
     }
     if (inside.length === 0) {
-        return { count: 0, rows: 0, density: 0, score: 0 };
+        return { count: 0, rows: 0, density: 0, score: 0, hasCenteredDetachedStroke: false };
     }
     inside.sort((a, b) => a.y + a.h / 2 - (b.y + b.h / 2));
     const rowTolerance = Math.max(2, 0.6 * median(inside.map((stroke) => stroke.h)));
@@ -515,7 +611,7 @@ function collectTextEvidence(
         1,
     );
     const score = 0.35 * densityScore + 0.25 * rowScore + 0.2 * countScore + 0.2 * textAspectScore;
-    return { count: inside.length, rows, density, score };
+    return { count: inside.length, rows, density, score, hasCenteredDetachedStroke };
 }
 
 function shapeScore(component: Component, width: number, height: number): number {
@@ -549,6 +645,8 @@ function containsCandidate(parent: Component, child: Component): boolean {
 
 function detectWhiteBubbles(
     gray: Uint8Array,
+    rawGray: Uint8Array,
+    ink: Uint8Array,
     width: number,
     height: number,
     barrier: Uint8Array,
@@ -573,8 +671,10 @@ function detectWhiteBubbles(
         if (aspect < 0.2 || aspect > 5) continue;
         const borderClosure = componentBoundaryClosure(labeled.labels, component, barrier, width, height);
         if (borderClosure < 0.42) continue;
-        const text = collectTextEvidence(component, strokes, width, height);
-        const stats = interiorStats(labeled.labels, component, gray, width, height);
+        const stats = interiorStats(labeled.labels, component, gray, rawGray, ink, width, height);
+        // Stage-1 white-paper luminance gate (1:1 with C++17): reject gray faces/clothes/backgrounds.
+        if (stats.mean < 196.0 || stats.rawMean < 170.0) continue;
+        const text = collectTextEvidence(component, strokes, labeled.labels, barrier, gray, width, height);
         const shape = shapeScore(component, width, height);
         const uniformity = clamp(1 - stats.std / 48, 0, 1);
         const silent =
@@ -586,7 +686,14 @@ function detectWhiteBubbles(
             aspect <= 2.5 &&
             stats.std < 14 &&
             borderClosure > 0.8;
-        if (!silent && text.score < 0.12) continue;
+        // Stage-1 bright white enclosed bubble: allow a single strictly detached centered glyph (e.g. ♡ / ー / 一).
+        const singleGlyphBrightBubble =
+            text.count === 1 &&
+            text.hasCenteredDetachedStroke &&
+            stats.mean >= 210 &&
+            stats.rawMean >= 195 &&
+            borderClosure >= 0.65;
+        if (!silent && !singleGlyphBrightBubble && (text.count < 2 || text.score < 0.12)) continue;
         if (stats.std > 34 && text.score < 0.5) continue;
         const score =
             0.35 * text.score +
@@ -667,30 +774,46 @@ function detectDarkBubbles(
     for (const component of labeled.components) {
         if (component.borderTouch) continue;
         const areaFraction = component.area / pageArea;
-        if (areaFraction < 0.0015 || areaFraction > 0.22) continue;
-        if (component.w < 16 || component.h < 12) continue;
+        // Stage-1 dark bubble gates (1:1 with C++17): >= 0.45% page area, short side >= 26px.
+        if (areaFraction < 0.0045 || areaFraction > 0.22) continue;
+        if (component.w < 26 || component.h < 26) continue;
         const aspect = component.w / component.h;
         if (aspect < 0.25 || aspect > 4) continue;
         const solidity = component.area / Math.max(1, component.w * component.h);
         if (solidity < 0.45) continue;
         const minDim = Math.min(width, height);
+        const padX = component.w * 0.1;
+        const padY = component.h * 0.1;
+        const innerMinX = component.x + padX;
+        const innerMaxX = component.x + component.w - padX;
+        const innerMinY = component.y + padY;
+        const innerMaxY = component.y + component.h - padY;
         const holes: number[] = [];
         for (const hole of brightLabeled.components) {
             if (hole.borderTouch || hole.area < 3) continue;
-            const cx = hole.x + hole.w / 2;
-            const cy = hole.y + hole.h / 2;
+            // Require the entire bright-hole bounding box within >= 10% inset from all 4 edges (1:1 with C++17).
             if (
-                cx <= component.x ||
-                cx >= component.x + component.w ||
-                cy <= component.y ||
-                cy >= component.y + component.h
+                hole.x < innerMinX ||
+                hole.x + hole.w > innerMaxX ||
+                hole.y < innerMinY ||
+                hole.y + hole.h > innerMaxY
             ) {
                 continue;
             }
             const score = brightHoleTextScore(hole, component, minDim);
-            if (score > 0) holes.push(score);
+            if (score <= 0) continue;
+            // Require at least 3 of 4 outer 2px cross samples around the bright glyph to sit on dark fill (< 112).
+            const hcx = clamp(Math.floor(hole.x + hole.w / 2), 0, width - 1);
+            const hcy = clamp(Math.floor(hole.y + hole.h / 2), 0, height - 1);
+            let darkCross = 0;
+            if (hole.y - 2 >= 0 && gray[(hole.y - 2) * width + hcx] < 112) darkCross += 1;
+            if (hole.y + hole.h + 1 < height && gray[(hole.y + hole.h + 1) * width + hcx] < 112) darkCross += 1;
+            if (hole.x - 2 >= 0 && gray[hcy * width + (hole.x - 2)] < 112) darkCross += 1;
+            if (hole.x + hole.w + 1 < width && gray[hcy * width + (hole.x + hole.w + 1)] < 112) darkCross += 1;
+            if (darkCross < 3) continue;
+            holes.push(score);
         }
-        if (holes.length < 2) continue;
+        if (holes.length < 3) continue;
         const holeScore = clamp(holes.reduce((sum, value) => sum + value, 0) / Math.max(2, holes.length), 0, 1);
         let surroundBright = 0;
         let surroundCount = 0;
@@ -797,7 +920,8 @@ export function detectBubbles(
     if (!Number.isFinite(width) || !Number.isFinite(height) || input.rgba.length < width * height * 4) {
         return [];
     }
-    const gray = rgbaToGray({ width, height, rgba: input.rgba });
+    const rawGray = rgbaToGray({ width, height, rgba: input.rgba });
+    const gray = new Uint8Array(rawGray);
     contrastStretch(gray);
     const blurred = boxBlur3(gray, width, height);
     const { ink, dark } = buildInkMasks(blurred, width, height);
@@ -809,7 +933,7 @@ export function detectBubbles(
         height,
         Math.min(width, height) >= 1400 ? 2 : 1,
     );
-    const white = detectWhiteBubbles(blurred, width, height, closedBarrier, strokes, options);
+    const white = detectWhiteBubbles(blurred, rawGray, ink, width, height, closedBarrier, strokes, options);
     const darkBubbles = detectDarkBubbles(blurred, width, height, dark, {
         ...options,
         scoreThreshold: options.scoreThreshold ?? 0.5,
@@ -820,16 +944,27 @@ export function detectBubbles(
     return sorted.slice(0, maxCandidates);
 }
 
-function collectStrokeBoxes(input: BubbleDetectorInput): StrokeBox[] {
+function analyzeLocalStrokes(input: BubbleDetectorInput): {
+    rawGray: Uint8Array;
+    ink: Uint8Array;
+    strokes: StrokeBox[];
+} {
     const width = Math.max(1, Math.floor(input.width));
     const height = Math.max(1, Math.floor(input.height));
-    if (input.rgba.length < width * height * 4) return [];
-    const gray = rgbaToGray({ width, height, rgba: input.rgba });
-    contrastStretch(gray);
-    const blurred = boxBlur3(gray, width, height);
+    if (input.rgba.length < width * height * 4) {
+        return { rawGray: new Uint8Array(0), ink: new Uint8Array(0), strokes: [] };
+    }
+    const rawGray = rgbaToGray({ width, height, rgba: input.rgba });
+    const stretched = new Uint8Array(rawGray);
+    contrastStretch(stretched);
+    const blurred = boxBlur3(stretched, width, height);
     const { ink } = buildInkMasks(blurred, width, height);
     const inkLabels = labelComponents(ink, width, height, true);
-    return classifyInk(inkLabels, width, height, blurred).strokes;
+    return {
+        rawGray,
+        ink,
+        strokes: classifyInk(inkLabels, width, height, blurred).strokes,
+    };
 }
 
 function fallbackLocalBox(width: number, height: number, pointX: number, pointY: number): BubbleRect {
@@ -848,7 +983,7 @@ export function detectLocalSeed(
     input: BubbleDetectorInput,
     pointX: number,
     pointY: number,
-    options: BubbleDetectorOptions = {},
+    options: LocalSeedOptions = {},
 ): BubbleCandidate | null {
     const width = Math.max(1, Math.floor(input.width));
     const height = Math.max(1, Math.floor(input.height));
@@ -874,20 +1009,36 @@ export function detectLocalSeed(
     }
     if (best) return { ...best, kind: 'local' };
 
-    const strokes = collectStrokeBoxes(input).filter((stroke) => {
-        const minDim = Math.min(width, height);
-        if (!isTextSizedStroke(stroke, minDim, Math.max(8, 0.22 * minDim), Math.max(4, 0.08 * minDim))) {
+    // Stage-1 Tier-2 (1:1 with C++17 detectLocalBubbleRgba): tightened search radius,
+    // >= 4 text-sized strokes, raw paper luminance mean >= 204, and ink ratio <= 0.34.
+    const minWorkScale =
+        typeof options.workScale === 'number' && Number.isFinite(options.workScale) && options.workScale > 0
+            ? options.workScale
+            : 1;
+    const clusterRadius = Math.max(36, 84 * minWorkScale);
+    const { rawGray, ink, strokes: allStrokes } = analyzeLocalStrokes(input);
+    const minDim = Math.min(width, height);
+    const maxStrokeW = Math.max(8, 0.22 * minDim);
+    const maxStrokeH = Math.max(4, 0.08 * minDim);
+    const strokes = allStrokes.filter((stroke) => {
+        if (!isTextSizedStroke(stroke, minDim, maxStrokeW, maxStrokeH)) {
             return false;
         }
         const cx = stroke.x + stroke.w / 2;
         const cy = stroke.y + stroke.h / 2;
-        return Math.hypot(cx - pointX, cy - pointY) <= 180;
+        return Math.hypot(cx - pointX, cy - pointY) <= clusterRadius;
     });
-    if (strokes.length > 0) {
-        const left = Math.min(...strokes.map((stroke) => stroke.x));
-        const top = Math.min(...strokes.map((stroke) => stroke.y));
-        const right = Math.max(...strokes.map((stroke) => stroke.x + stroke.w));
-        const bottom = Math.max(...strokes.map((stroke) => stroke.y + stroke.h));
+    if (strokes.length >= 4) {
+        let left = width;
+        let top = height;
+        let right = 0;
+        let bottom = 0;
+        for (const stroke of strokes) {
+            if (stroke.x < left) left = stroke.x;
+            if (stroke.y < top) top = stroke.y;
+            if (stroke.x + stroke.w > right) right = stroke.x + stroke.w;
+            if (stroke.y + stroke.h > bottom) bottom = stroke.y + stroke.h;
+        }
         const pad = Math.max(8, Math.round(0.18 * Math.max(right - left, bottom - top)));
         const rect = {
             x: clamp(left - pad, 0, width),
@@ -895,15 +1046,45 @@ export function detectLocalSeed(
             w: 0,
             h: 0,
         };
-        rect.w = clamp(right + pad - rect.x, 24, width - rect.x);
-        rect.h = clamp(bottom + pad - rect.y, 24, height - rect.y);
-        return { rect, kind: 'local', score: 0.34, textDensity: 0.05 };
+        rect.w = clamp(right + pad - rect.x, Math.min(24, width - rect.x), width - rect.x);
+        rect.h = clamp(bottom + pad - rect.y, Math.min(24, height - rect.y), height - rect.y);
+
+        const rx0 = clamp(Math.floor(rect.x), 0, width);
+        const ry0 = clamp(Math.floor(rect.y), 0, height);
+        const rx1 = clamp(Math.ceil(rect.x + rect.w), rx0, width);
+        const ry1 = clamp(Math.ceil(rect.y + rect.h), ry0, height);
+        let totalPixels = 0;
+        let inkPixels = 0;
+        let paperSum = 0;
+        let paperCount = 0;
+        for (let y = ry0; y < ry1; y += 1) {
+            const row = y * width;
+            for (let x = rx0; x < rx1; x += 1) {
+                const idx = row + x;
+                totalPixels += 1;
+                if (ink[idx] === 1) {
+                    inkPixels += 1;
+                } else {
+                    paperSum += rawGray[idx];
+                    paperCount += 1;
+                }
+            }
+        }
+        const inkRatio = totalPixels > 0 ? inkPixels / totalPixels : 1;
+        const paperMean = paperCount > 0 ? paperSum / paperCount : 0;
+        if (paperMean >= 204 && inkRatio <= 0.34) {
+            return { rect, kind: 'local', score: 0.34, textDensity: clamp(inkRatio, 0, 1) };
+        }
     }
 
-    return {
-        rect: fallbackLocalBox(width, height, pointX, pointY),
-        kind: 'local',
-        score: 0.2,
-        textDensity: 0,
-    };
+    if (options.allowFallback === true) {
+        return {
+            rect: fallbackLocalBox(width, height, pointX, pointY),
+            kind: 'local',
+            score: 0.2,
+            textDensity: 0,
+        };
+    }
+
+    return null;
 }

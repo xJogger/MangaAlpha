@@ -127,6 +127,7 @@ interface KomgaBookDTO {
         page?: number | null;
         completed?: boolean;
         readDate?: string | null;
+        lastModified?: string | null;
     } | null;
     epubLayout?: string;
     epubModeOverride?: string;
@@ -173,6 +174,8 @@ const LEGACY_SERIES_META_PREFIX = 'fk115_reader_series_meta_v2:';
 const PENDING_META_KEY = 'fk115_reader_pending_meta_v1';
 const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
 const MAX_LOCAL_PENDING_PROGRESS = 50;
+const PENDING_SERVER_BASELINE_TOLERANCE_MS = 1000;
+const PENDING_SERVER_NEWER_TOLERANCE_MS = 2000;
 const PROGRESS_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
 const READER_ENTRY_ORIGIN_KEY = 'fk115_reader_entry_origin_v1';
 const WEB_READER_RETURN_KEY = 'fk115_web_reader_return_v1';
@@ -199,6 +202,9 @@ interface ProgressEntry {
     sequence: number;
     writerId?: string;
     updatedAt?: number;
+    serverBaselineUpdatedAt?: string;
+    serverClockOffsetMs?: number;
+    isReplay?: boolean;
     payload: { page: number; completed: boolean } | null;
 }
 
@@ -211,6 +217,9 @@ interface LocalPendingProgressRecord {
     writerId: string;
     sequence: number;
     updatedAt: number;
+    serverBaselineUpdatedAt?: string;
+    serverClockOffsetMs?: number;
+    beaconQueuedAt?: number;
     deleted?: boolean;
 }
 
@@ -246,6 +255,51 @@ function isValidLocalPendingRecord(raw: unknown): raw is LocalPendingProgressRec
     if (typeof rec.completed !== 'boolean') return false;
     if (rec.deleted) return rec.page === 0;
     return Number.isSafeInteger(rec.page) && Number(rec.page) > 0;
+}
+
+function parseOptionalTimestampMs(raw?: string | null): number {
+    if (typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : 0;
+}
+
+function parseServerProgressTimeMs(
+    rp?: { lastModified?: string | null; readDate?: string | null } | null,
+): number {
+    const raw = rp?.lastModified || rp?.readDate || '';
+    return parseOptionalTimestampMs(raw);
+}
+
+function serverProgressMatchesLocalPending(
+    rp: KomgaBookDTO['readProgress'],
+    pending: LocalPendingProgressRecord,
+): boolean {
+    if (pending.deleted) {
+        return !rp || (!rp.completed && !(Number(rp.page) > 0));
+    }
+    return Boolean(rp && Number(rp.page || 0) === pending.page && Boolean(rp.completed) === pending.completed);
+}
+
+function isServerProgressNewerThanLocalPending(
+    rp: KomgaBookDTO['readProgress'],
+    pending: LocalPendingProgressRecord,
+): boolean {
+    const serverMs = parseServerProgressTimeMs(rp);
+    if (!(serverMs > 0)) return false;
+    const baselineMs = parseOptionalTimestampMs(pending.serverBaselineUpdatedAt);
+    if (baselineMs > 0) {
+        return serverMs > baselineMs + PENDING_SERVER_BASELINE_TOLERANCE_MS;
+    }
+    const pendingMs = Number(pending.updatedAt || 0);
+    if (!(pendingMs > 0)) return false;
+    const clockOffsetMs =
+        typeof pending.serverClockOffsetMs === 'number' && Number.isFinite(pending.serverClockOffsetMs)
+            ? pending.serverClockOffsetMs
+            : 0;
+    const adjustedUpdatedAt = pendingMs + clockOffsetMs;
+    return serverMs > adjustedUpdatedAt + PENDING_SERVER_NEWER_TOLERANCE_MS;
 }
 
 function changedMetaKeys(previous: ReaderMeta, next: ReaderMeta): string[] {
@@ -383,8 +437,14 @@ async function komgaResponse(path: string, init?: RequestInit, expectedUser?: Pr
     return resp;
 }
 
-async function komgaFetch<T>(path: string, init?: RequestInit, expectedUser?: Promise<string>): Promise<T> {
+async function komgaFetch<T>(
+    path: string,
+    init?: RequestInit,
+    expectedUser?: Promise<string>,
+    onResponse?: (resp: Response) => void,
+): Promise<T> {
     const response = await komgaResponse(path, init, expectedUser);
+    onResponse?.(response);
     return response.status === 204 ? undefined as T : await response.json() as T;
 }
 
@@ -414,6 +474,10 @@ class KomgaBridgeImpl {
     private progressReplay?: Promise<void>;
 
     private replayedBooks = new Set<string>();
+
+    private bookServerBaselines = new Map<string, string>();
+
+    private serverClockOffsetMs: number | null = null;
 
     private entryPages = new Map<string, Promise<BookPagesResult>>();
 
@@ -1666,9 +1730,12 @@ class KomgaBridgeImpl {
         const bookPath = `/api/v1/books/${encodeURIComponent(bookId)}`;
         const seriesRequest = komgaFetch<KomgaSeriesDTO>(seriesPath, undefined, user);
         const bookRequest = komgaResponse(bookPath, undefined, user).then(async (resp) => {
+            this.observeResponseClock(resp);
             const headerDir = normalizeReadingDirectionHint(resp.headers.get('X-FK115-Reading-Direction'));
             const dto = await resp.json() as KomgaBookDTO;
             this.recordBookReadingDirectionHint(dto.id || bookId, dto.readingDirectionHint || headerDir);
+            this.recordBookServerBaseline(dto);
+            this.reconcileLocalPendingProgressWithBook(dto);
             return dto;
         });
         const pages = this.fetchBookPages(bookId, undefined, user);
@@ -1689,7 +1756,7 @@ class KomgaBridgeImpl {
         }
         await this.progressReplay;
         const resolvedBook = this.replayedBooks.has(initialBook.id)
-            ? await komgaFetch<KomgaBookDTO>(bookPath, { headers: this.userBoundHeaders() })
+            ? await komgaFetch<KomgaBookDTO>(bookPath, { headers: this.userBoundHeaders() }, undefined, (resp) => this.observeResponseClock(resp))
             : initialBook;
         const mangaId = this.getOrCreateMangaId(seriesId);
         const order = Math.max(1, resolvedBook.readerSourceOrder ?? 1);
@@ -1728,7 +1795,7 @@ class KomgaBridgeImpl {
         }
         const bookPath = `/api/v1/books/${encodeURIComponent(initialBook.id)}`;
         const neighbor = (direction: 'previous' | 'next') =>
-            komgaFetch<KomgaBookDTO>(`${bookPath}/${direction}`, undefined, user).catch(() => undefined);
+            komgaFetch<KomgaBookDTO>(`${bookPath}/${direction}`, undefined, user, (resp) => this.observeResponseClock(resp)).catch(() => undefined);
         const [rawPrevious, rawNext] = await Promise.all([neighbor('previous'), neighbor('next')]);
         if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
             return;
@@ -1743,7 +1810,7 @@ class KomgaBridgeImpl {
             try {
                 return await komgaFetch<KomgaBookDTO>(`/api/v1/books/${encodeURIComponent(book.id)}`, {
                     headers: this.userBoundHeaders(),
-                });
+                }, undefined, (resp) => this.observeResponseClock(resp));
             } catch {
                 return book;
             }
@@ -1871,6 +1938,8 @@ class KomgaBridgeImpl {
                 const { content = [] } = await komgaFetch<{ content?: KomgaBookDTO[] }>(
                     `/api/v1/series/${encodeURIComponent(current.seriesId)}/books?unpaged=true&sort=metadata.numberSort,asc`,
                     { headers: this.userBoundHeaders() },
+                    undefined,
+                    (resp) => this.observeResponseClock(resp),
                 );
                 const latest = this.bundles.get(mangaId);
                 if (this.identityMismatch || !latest || !content.length) return latest;
@@ -1900,8 +1969,8 @@ class KomgaBridgeImpl {
         const path = `/api/v1/series/${encodeURIComponent(seriesId)}`;
         const headers = this.userBoundHeaders();
         const [series, { content = [] }] = await Promise.all([
-            komgaFetch<KomgaSeriesDTO>(path, { headers }),
-            komgaFetch<{ content?: KomgaBookDTO[] }>(`${path}/books?unpaged=true&sort=metadata.numberSort,asc`, { headers }),
+            komgaFetch<KomgaSeriesDTO>(path, { headers }, undefined, (resp) => this.observeResponseClock(resp)),
+            komgaFetch<{ content?: KomgaBookDTO[] }>(`${path}/books?unpaged=true&sort=metadata.numberSort,asc`, { headers }, undefined, (resp) => this.observeResponseClock(resp)),
         ]);
         return this.buildSeriesBundle(series, content);
     }
@@ -1917,6 +1986,7 @@ class KomgaBridgeImpl {
             const resolvedHint = this.bookReadingDirectionHints.get(b.id) || normalizeReadingDirectionHint(b.readingDirectionHint);
             const resolvedLayout = normalizeEPUBLayout(b.epubLayout);
             const resolvedDownloadUrl = typeof b.fileDownloadUrl === 'string' ? b.fileDownloadUrl.trim() : '';
+            const pendingLocal = this.reconcileLocalPendingProgressWithBook(b);
             if (existing) {
                 existing.chapterNumber = firstOrder + idx;
                 if (resolvedLayout && (existing.epubLayout === '' || existing.epubLayout === 'unknown')) {
@@ -1938,8 +2008,17 @@ class KomgaBridgeImpl {
                 this.bookKeyToChapterId.set(bookKey, chapterId);
             }
             const rp = b.readProgress;
-            const isRead = Boolean(rp?.completed);
-            const lastPageRead = rp?.page && rp.page > 0 ? Math.max(0, rp.page - 1) : 0;
+            let isRead = Boolean(rp?.completed);
+            let lastPageRead = rp?.page && rp.page > 0 ? Math.max(0, rp.page - 1) : 0;
+            if (pendingLocal) {
+                if (pendingLocal.deleted) {
+                    isRead = false;
+                    lastPageRead = 0;
+                } else {
+                    isRead = Boolean(pendingLocal.completed);
+                    lastPageRead = pendingLocal.page > 0 ? Math.max(0, pendingLocal.page - 1) : 0;
+                }
+            }
             const modifiedMs = b.fileLastModified ? Date.parse(b.fileLastModified) : Date.now();
             const rec: ChapterRecord = {
                 chapterId,
@@ -2137,6 +2216,74 @@ class KomgaBridgeImpl {
         }
     }
 
+    private observeResponseClock(resp: Response): void {
+        const rawUpdatedAt = resp.headers?.get('X-FK115-Progress-Updated-At');
+        const rawDate = resp.headers?.get('Date');
+        const serverMs = parseOptionalTimestampMs(rawUpdatedAt) || parseOptionalTimestampMs(rawDate);
+        if (serverMs > 0) {
+            this.serverClockOffsetMs = Math.round(serverMs - Date.now());
+        }
+    }
+
+    private updateBookServerBaseline(bookId: string, rawTimestamp?: string | null): void {
+        if (!bookId || typeof rawTimestamp !== 'string') return;
+        const trimmed = rawTimestamp.trim();
+        const nextMs = parseOptionalTimestampMs(trimmed);
+        if (!(nextMs > 0)) return;
+        const existingMs = parseOptionalTimestampMs(this.bookServerBaselines.get(bookId));
+        if (!(existingMs > 0) || nextMs >= existingMs) {
+            this.bookServerBaselines.set(bookId, trimmed);
+        }
+    }
+
+    private recordBookServerBaseline(book: KomgaBookDTO): void {
+        if (!book?.id || !book.readProgress) return;
+        const raw = book.readProgress.lastModified || book.readProgress.readDate || '';
+        this.updateBookServerBaseline(book.id, raw);
+    }
+
+    private advanceBookServerBaselineFromResponse(bookId: string, resp: Response, isReplay: boolean): void {
+        const headerUpdatedAt = resp.headers?.get('X-FK115-Progress-Updated-At');
+        if (parseOptionalTimestampMs(headerUpdatedAt) > 0) {
+            this.updateBookServerBaseline(bookId, headerUpdatedAt);
+            return;
+        }
+        if (isReplay) return;
+        const dateMs = parseOptionalTimestampMs(resp.headers?.get('Date'));
+        if (dateMs > 0) {
+            this.updateBookServerBaseline(bookId, new Date(dateMs).toISOString());
+            return;
+        }
+        if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) {
+            this.updateBookServerBaseline(bookId, new Date(Date.now() + this.serverClockOffsetMs).toISOString());
+        }
+    }
+
+    private resolvePendingServerMetadata(
+        bookId: string,
+        entry?: ProgressEntry,
+        existing?: LocalPendingProgressRecord,
+    ): { serverBaselineUpdatedAt?: string; serverClockOffsetMs?: number } {
+        const rawBaseline =
+            entry?.serverBaselineUpdatedAt ||
+            this.bookServerBaselines.get(bookId) ||
+            existing?.serverBaselineUpdatedAt ||
+            '';
+        const serverBaselineUpdatedAt = parseOptionalTimestampMs(rawBaseline) > 0 ? rawBaseline.trim() : undefined;
+        let serverClockOffsetMs: number | undefined;
+        if (typeof entry?.serverClockOffsetMs === 'number' && Number.isFinite(entry.serverClockOffsetMs)) {
+            serverClockOffsetMs = Math.round(entry.serverClockOffsetMs);
+        } else if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) {
+            serverClockOffsetMs = Math.round(this.serverClockOffsetMs);
+        } else if (typeof existing?.serverClockOffsetMs === 'number' && Number.isFinite(existing.serverClockOffsetMs)) {
+            serverClockOffsetMs = Math.round(existing.serverClockOffsetMs);
+        }
+        return {
+            ...(serverBaselineUpdatedAt ? { serverBaselineUpdatedAt } : {}),
+            ...(serverClockOffsetMs !== undefined ? { serverClockOffsetMs } : {}),
+        };
+    }
+
     private saveLocalPendingProgress(bookId: string, entry: ProgressEntry): void {
         if (this.incognito || this.identityMismatch || !this.currentUserId) return;
         const writerId = (entry.writerId || this.getProgressWriterId()).toLowerCase();
@@ -2149,7 +2296,8 @@ class KomgaBridgeImpl {
         }
         const seriesId = chapter?.seriesId || (bookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
         const totalPages = chapter?.pageCount || existing?.totalPages || 0;
-        const updatedAt = entry.updatedAt || Date.now();
+        const updatedAt = entry.isReplay && Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : Date.now();
+        const serverMeta = this.resolvePendingServerMetadata(bookId, entry, existing);
         map[bookId] = {
             bookId,
             seriesId,
@@ -2159,9 +2307,81 @@ class KomgaBridgeImpl {
             writerId,
             sequence: entry.sequence,
             updatedAt,
+            ...serverMeta,
             ...(entry.payload === null ? { deleted: true } : {}),
         };
         this.writeLocalPendingProgressMap(map, this.currentUserId);
+    }
+
+    private markLocalPendingProgressBeaconQueued(bookId: string, entry: ProgressEntry, writerId: string): void {
+        if (this.incognito || this.identityMismatch || !this.currentUserId) return;
+        const normalizedWriter = writerId.toLowerCase();
+        if (!/^[a-f0-9]{32}$/.test(normalizedWriter)) return;
+        const map = this.readLocalPendingProgressMap(this.currentUserId);
+        const existing = map[bookId];
+        if (existing && existing.writerId.toLowerCase() === normalizedWriter && existing.sequence > entry.sequence) {
+            return;
+        }
+        const now = Date.now();
+        const serverMeta = this.resolvePendingServerMetadata(bookId, entry, existing);
+        if (existing && existing.writerId.toLowerCase() === normalizedWriter) {
+            map[bookId] = {
+                ...existing,
+                ...serverMeta,
+                updatedAt: Number(existing.updatedAt) > 0 ? existing.updatedAt : now,
+                beaconQueuedAt: now,
+            };
+            this.writeLocalPendingProgressMap(map, this.currentUserId);
+            return;
+        }
+        const chapter = this.findChapterByBookId(bookId);
+        const seriesId = chapter?.seriesId || (bookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
+        const totalPages = chapter?.pageCount || existing?.totalPages || 0;
+        map[bookId] = {
+            bookId,
+            seriesId,
+            page: entry.payload ? entry.payload.page : 0,
+            totalPages,
+            completed: entry.payload ? Boolean(entry.payload.completed) : false,
+            writerId: normalizedWriter,
+            sequence: entry.sequence,
+            updatedAt: now,
+            ...serverMeta,
+            beaconQueuedAt: now,
+            ...(entry.payload === null ? { deleted: true } : {}),
+        };
+        this.writeLocalPendingProgressMap(map, this.currentUserId);
+    }
+
+    private reconcileLocalPendingProgressWithBook(book: KomgaBookDTO): LocalPendingProgressRecord | null {
+        if (!book?.id) return null;
+        this.recordBookServerBaseline(book);
+        if (this.incognito || !this.currentUserId) return null;
+        const map = this.readLocalPendingProgressMap(this.currentUserId);
+        const pending = map[book.id];
+        if (!pending) return null;
+        if (
+            serverProgressMatchesLocalPending(book.readProgress, pending) ||
+            isServerProgressNewerThanLocalPending(book.readProgress, pending)
+        ) {
+            this.removeLocalPendingProgress(book.id, pending.writerId, pending.sequence);
+            const write = this.progressWrites.get(book.id);
+            if (
+                write &&
+                !write.inFlight &&
+                write.pending &&
+                (write.pending.writerId || '').toLowerCase() === pending.writerId.toLowerCase() &&
+                write.pending.sequence <= pending.sequence
+            ) {
+                clearTimeout(write.timer);
+                write.pending = undefined;
+                write.ready = false;
+                this.progressWrites.delete(book.id);
+                this.notifyProgressDrained(write);
+            }
+            return null;
+        }
+        return pending;
     }
 
     private removeLocalPendingProgress(bookId: string, writerId: string, sequence: number): void {
@@ -2234,6 +2454,11 @@ class KomgaBridgeImpl {
                 sequence: rec.sequence,
                 writerId: rec.writerId,
                 updatedAt: rec.updatedAt,
+                ...(rec.serverBaselineUpdatedAt ? { serverBaselineUpdatedAt: rec.serverBaselineUpdatedAt } : {}),
+                ...(typeof rec.serverClockOffsetMs === 'number' && Number.isFinite(rec.serverClockOffsetMs)
+                    ? { serverClockOffsetMs: rec.serverClockOffsetMs }
+                    : {}),
+                isReplay: true,
                 payload: rec.deleted ? null : { page: rec.page, completed: rec.completed },
             };
             if (rec.writerId === this.progressWriter) {
@@ -2263,10 +2488,15 @@ class KomgaBridgeImpl {
         } catch {
             // Keep ordering writes within the current document.
         }
+        const baseline = this.bookServerBaselines.get(bookId);
         write.pending = {
             sequence: this.progressSequence,
             writerId,
             updatedAt: Date.now(),
+            ...(baseline ? { serverBaselineUpdatedAt: baseline } : {}),
+            ...(this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)
+                ? { serverClockOffsetMs: this.serverClockOffsetMs }
+                : {}),
             payload,
         };
         clearTimeout(write.timer);
@@ -2311,16 +2541,27 @@ class KomgaBridgeImpl {
 
         try {
             const detachAbortSignal = unloading || this.isUnloading;
-            await komgaFetch(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
+            const headers: Record<string, string> = {
+                ...this.userBoundHeaders(),
+                'X-FK115-Progress-Order': `${writerId}:${entry.sequence}`,
+            };
+            if (entry.isReplay) {
+                if (parseOptionalTimestampMs(entry.serverBaselineUpdatedAt) > 0) {
+                    headers['X-FK115-Progress-Baseline-Updated-At'] = String(entry.serverBaselineUpdatedAt).trim();
+                }
+                if (entry.updatedAt && entry.updatedAt > 0) {
+                    headers['X-FK115-Progress-Client-Updated-At'] = new Date(entry.updatedAt).toISOString();
+                }
+            }
+            const resp = await komgaResponse(`/api/v1/books/${encodeURIComponent(bookId)}/read-progress`, {
                 method: payload === null ? 'DELETE' : 'PATCH',
-                headers: {
-                    ...this.userBoundHeaders(),
-                    'X-FK115-Progress-Order': `${writerId}:${entry.sequence}`,
-                },
+                headers,
                 body: payload === null ? undefined : JSON.stringify(payload),
                 keepalive: true,
                 signal: detachAbortSignal ? undefined : controller.signal,
             });
+            this.observeResponseClock(resp);
+            this.advanceBookServerBaselineFromResponse(bookId, resp, Boolean(entry.isReplay));
             this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
             this.clearLegacySessionPendingProgress(bookId);
         } catch (err) {
@@ -2374,8 +2615,8 @@ class KomgaBridgeImpl {
         });
         try {
             const queued = navigator.sendBeacon(beaconUrl, new Blob([body], { type: 'application/json' }));
-            if (queued && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-                this.removeLocalPendingProgress(bookId, writerId, entry.sequence);
+            if (queued) {
+                this.markLocalPendingProgressBeaconQueued(bookId, entry, writerId);
                 this.clearLegacySessionPendingProgress(bookId);
             }
             return queued;

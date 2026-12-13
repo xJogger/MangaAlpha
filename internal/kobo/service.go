@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +21,14 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
 const (
 	SettingAutoPreconvertEnabled = "kobo_auto_preconvert_enabled"
 	AutoPreconvertWindowSize     = 10
+	failedCooldownDuration       = time.Hour
+	maxFailedCooldownEntries     = 2048
 )
 
 // Has reports whether a cached KePub artifact currently exists on disk without
@@ -52,6 +58,11 @@ type Service struct {
 	bgCancel context.CancelFunc
 	bgClosed bool
 	bgWg     sync.WaitGroup
+
+	cooldownMu         sync.Mutex
+	failedCooldown     map[CacheKey]time.Time
+	failedPasswordKeys map[CacheKey]struct{}
+	nowFunc            func() time.Time
 }
 
 func NewService(ctx context.Context, dataDir string, store *database.Store, archives *archive.Service) (*Service, error) {
@@ -72,7 +83,194 @@ func NewService(ctx context.Context, dataDir string, store *database.Store, arch
 	return &Service{
 		store: store, archive: archives, Cache: cache, Queue: queue, UploadsDir: uploads,
 		bgCtx: bgCtx, bgCancel: bgCancel,
+		failedCooldown:     make(map[CacheKey]time.Time),
+		failedPasswordKeys: make(map[CacheKey]struct{}),
 	}, nil
+}
+
+func (s *Service) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func classifyPreconvertHardError(err error) (hard bool, passwordErr bool) {
+	if err == nil {
+		return false, false
+	}
+	// Never enter cooldown for transient cancellations, timeouts, queue shutdown, or transport failures.
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrQueueClosed) ||
+		errors.Is(err, ErrCacheCleared) ||
+		errors.Is(err, archive.ErrRangeNotSupported) ||
+		errors.Is(err, webdav.ErrRangeNotSupported) ||
+		errors.Is(err, webdav.ErrAuthFailed) ||
+		errors.Is(err, webdav.ErrNotFound) {
+		return false, false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false, false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return false, false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return false, false
+	}
+	if errors.Is(err, archive.ErrArchivePasswordRequired) ||
+		errors.Is(err, archive.ErrArchivePasswordInvalid) ||
+		errors.Is(err, archive.ErrEncryptedRAR) ||
+		errors.Is(err, archive.ErrEncryptedPDF) {
+		return true, true
+	}
+	if errors.Is(err, ErrCacheTooLarge) ||
+		errors.Is(err, archive.ErrPageTooLarge) ||
+		errors.Is(err, archive.ErrInvalidZIP) ||
+		errors.Is(err, archive.ErrUnsupportedZIP) ||
+		errors.Is(err, archive.ErrInvalidRAR) ||
+		errors.Is(err, archive.ErrSolidRAR) ||
+		errors.Is(err, archive.ErrMultiVolumeRAR) ||
+		errors.Is(err, archive.ErrUnsupportedRAR) ||
+		errors.Is(err, archive.ErrInvalidPDF) ||
+		errors.Is(err, archive.ErrInvalidEPUB) ||
+		errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+		errors.Is(err, archive.ErrEPUBReflowUnsupported) ||
+		errors.Is(err, archive.ErrUnsupportedArchive) ||
+		errors.Is(err, image.ErrFormat) ||
+		errors.Is(err, ErrComicHasNoPages) {
+		return true, false
+	}
+	return false, false
+}
+
+func (s *Service) recordFailedCooldown(key CacheKey, passwordErr bool) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	s.cooldownMu.Lock()
+	defer s.cooldownMu.Unlock()
+	if s.failedCooldown == nil {
+		s.failedCooldown = make(map[CacheKey]time.Time)
+	}
+	if _, exists := s.failedCooldown[key]; !exists && len(s.failedCooldown) >= maxFailedCooldownEntries {
+		for k, until := range s.failedCooldown {
+			if !until.After(now) {
+				delete(s.failedCooldown, k)
+				delete(s.failedPasswordKeys, k)
+			}
+		}
+		for len(s.failedCooldown) >= maxFailedCooldownEntries {
+			var oldestKey CacheKey
+			var oldestUntil time.Time
+			first := true
+			for k, until := range s.failedCooldown {
+				if first || until.Before(oldestUntil) || (until.Equal(oldestUntil) &&
+					(k.BookID < oldestKey.BookID || (k.BookID == oldestKey.BookID && k.ProfileHash < oldestKey.ProfileHash))) {
+					oldestKey = k
+					oldestUntil = until
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(s.failedCooldown, oldestKey)
+			delete(s.failedPasswordKeys, oldestKey)
+		}
+	}
+	s.failedCooldown[key] = now.Add(failedCooldownDuration)
+	if passwordErr {
+		if s.failedPasswordKeys == nil {
+			s.failedPasswordKeys = make(map[CacheKey]struct{})
+		}
+		s.failedPasswordKeys[key] = struct{}{}
+	} else {
+		delete(s.failedPasswordKeys, key)
+	}
+}
+
+// ClearCooldown removes a specific CacheKey from the background failure cooldown table.
+func (s *Service) ClearCooldown(key CacheKey) {
+	if s == nil {
+		return
+	}
+	s.cooldownMu.Lock()
+	delete(s.failedCooldown, key)
+	delete(s.failedPasswordKeys, key)
+	s.cooldownMu.Unlock()
+}
+
+// ClearBookCooldown removes all cooldown entries associated with bookID.
+func (s *Service) ClearBookCooldown(bookID string) {
+	if s == nil || bookID == "" {
+		return
+	}
+	s.cooldownMu.Lock()
+	for k := range s.failedCooldown {
+		if k.BookID == bookID {
+			delete(s.failedCooldown, k)
+			delete(s.failedPasswordKeys, k)
+		}
+	}
+	s.cooldownMu.Unlock()
+}
+
+func (s *Service) pruneAndInvalidateCooldowns(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	s.cooldownMu.Lock()
+	for k, until := range s.failedCooldown {
+		if !until.After(now) {
+			delete(s.failedCooldown, k)
+			delete(s.failedPasswordKeys, k)
+		}
+	}
+	hasPasswordCooldowns := len(s.failedPasswordKeys) > 0
+	s.cooldownMu.Unlock()
+
+	if !hasPasswordCooldowns || s.store == nil {
+		return
+	}
+	latestPwAt, err := s.store.LatestArchivePasswordUpdatedAt(ctx)
+	if err != nil || latestPwAt.IsZero() {
+		return
+	}
+	s.cooldownMu.Lock()
+	for k := range s.failedPasswordKeys {
+		until, ok := s.failedCooldown[k]
+		if !ok || latestPwAt.After(until.Add(-failedCooldownDuration)) {
+			delete(s.failedCooldown, k)
+			delete(s.failedPasswordKeys, k)
+		}
+	}
+	s.cooldownMu.Unlock()
+}
+
+func (s *Service) isInFailedCooldown(key CacheKey) bool {
+	if s == nil {
+		return false
+	}
+	now := s.now()
+	s.cooldownMu.Lock()
+	defer s.cooldownMu.Unlock()
+	until, ok := s.failedCooldown[key]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(s.failedCooldown, key)
+		delete(s.failedPasswordKeys, key)
+		return false
+	}
+	return true
 }
 
 func (s *Service) Stop() {
@@ -440,25 +638,12 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 	if _, err := ResolveModel(device); err != nil {
 		return 0
 	}
-	books, err := s.store.ListKoboSyncedBooksForDevice(userCtx, device.ID)
+	books, err := s.store.ListKoboSyncedBooksOrderedForDevice(userCtx, device.ID)
 	if err != nil || len(books) == 0 {
 		return 0
 	}
-	slices.SortFunc(books, func(a, b database.Book) int {
-		if c := strings.Compare(a.SeriesID, b.SeriesID); c != 0 {
-			return c
-		}
-		if a.NumberSort < b.NumberSort {
-			return -1
-		}
-		if a.NumberSort > b.NumberSort {
-			return 1
-		}
-		if c := strings.Compare(a.Name, b.Name); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+
+	s.pruneAndInvalidateCooldowns(userCtx)
 
 	bookIDs := make([]string, 0, len(books))
 	for _, b := range books {
@@ -485,6 +670,10 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 		if archive.IsEPUB(b.Name) {
 			continue
 		}
+		key := ComicCacheKey(b, device)
+		if s.isInFailedCooldown(key) {
+			continue
+		}
 		if windowCount >= AutoPreconvertWindowSize {
 			break
 		}
@@ -494,7 +683,7 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 		}
 		windowCount++
 		totalBytes += size
-		if s.Cache.Has(ComicCacheKey(b, device)) {
+		if s.Cache.Has(key) {
 			continue
 		}
 		selected = append(selected, b)
@@ -533,6 +722,9 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		if archive.IsEPUB(book.Name) {
 			continue
 		}
+		if explicit {
+			s.ClearBookCooldown(book.ID)
+		}
 		if err := s.Queue.Enqueue(s.comicJob(ctx, device, book, explicit)); err != nil {
 			return count, err
 		}
@@ -562,66 +754,83 @@ func (s *Service) EnsureComic(ctx context.Context, deviceID, bookID string) (str
 		// new download should advance at the archive provider's normal rate.
 		return convert(ctx, out, context.Context.Err)
 	}
-	return s.Queue.EnsureNow(ctx, job)
+	path, err := s.Queue.EnsureNow(ctx, job)
+	if err == nil {
+		s.ClearCooldown(job.Key)
+	}
+	return path, err
 }
 
 func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book database.Book, explicit bool) Job {
 	key := ComicCacheKey(book, device)
 	scope, _ := database.UserScopeFromContext(ctx)
-	return Job{Key: key, Convert: func(ctx context.Context, out io.Writer, wait func(context.Context) error) error {
-		ctx = database.WithUserScope(ctx, scope)
-		ctx, currentDevice, err := s.deviceContext(ctx, device.ID)
-		if err != nil {
-			return err
-		}
-		var currentBook database.Book
-		if explicit {
-			currentBook, err = s.store.BookByID(ctx, book.ID)
-		} else {
-			currentBook, err = s.store.KoboSyncedBookForDevice(ctx, device.ID, book.ID)
-		}
-		if err != nil {
-			return err
-		}
-		if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(currentBook.LibraryID) {
-			return sql.ErrNoRows
-		}
-		if ComicCacheKey(currentBook, currentDevice) != key {
-			return errors.New("Kobo book or conversion profile changed")
-		}
-		model, err := ResolveModel(currentDevice)
-		if err != nil {
-			return err
-		}
-		source := func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
-			return s.archive.VisitConversionPages(ctx, currentBook, max(model.Width, model.Height), beforePage, visit)
-		}
-		var modified time.Time
-		if currentBook.FileModifiedAt != nil {
-			modified = *currentBook.FileModifiedAt
-		}
-		var author, language string
-		if currentBook.SeriesID != "" {
-			if metas, metaErr := s.store.KoboSeriesMetaByIDs(ctx, []string{currentBook.SeriesID}); metaErr == nil {
-				if sm, ok := metas[currentBook.SeriesID]; ok {
-					author = strings.Join(normalizeKoboAuthors(sm.Authors), ", ")
-					language = strings.TrimSpace(sm.Language)
-				}
-			} else if ctx.Err() != nil {
-				return ctx.Err()
+	return Job{
+		Key: key,
+		OnResult: func(err error) {
+			if err == nil {
+				s.ClearCooldown(key)
+				return
 			}
-		}
-		return convertComicToKepub(ctx, out, ComicMeta{
-			ID:       currentBook.ID,
-			Title:    comicTitle(currentBook),
-			Author:   author,
-			Language: language,
-			Modified: modified,
-		}, currentDevice, source, wait,
-			func(pages []int) error {
-				return s.store.SaveKoboComicPageMap(ctx, key.filename(), currentBook.ID, pages)
-			})
-	}}
+			if !explicit {
+				if hard, pwErr := classifyPreconvertHardError(err); hard {
+					s.recordFailedCooldown(key, pwErr)
+				}
+			}
+		},
+		Convert: func(ctx context.Context, out io.Writer, wait func(context.Context) error) error {
+			ctx = database.WithUserScope(ctx, scope)
+			ctx, currentDevice, err := s.deviceContext(ctx, device.ID)
+			if err != nil {
+				return err
+			}
+			var currentBook database.Book
+			if explicit {
+				currentBook, err = s.store.BookByID(ctx, book.ID)
+			} else {
+				currentBook, err = s.store.KoboSyncedBookForDevice(ctx, device.ID, book.ID)
+			}
+			if err != nil {
+				return err
+			}
+			if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(currentBook.LibraryID) {
+				return sql.ErrNoRows
+			}
+			if ComicCacheKey(currentBook, currentDevice) != key {
+				return errors.New("Kobo book or conversion profile changed")
+			}
+			model, err := ResolveModel(currentDevice)
+			if err != nil {
+				return err
+			}
+			source := func(ctx context.Context, beforePage func(context.Context) error, visit func(archive.ConversionPage) error) error {
+				return s.archive.VisitConversionPages(ctx, currentBook, max(model.Width, model.Height), beforePage, visit)
+			}
+			var modified time.Time
+			if currentBook.FileModifiedAt != nil {
+				modified = *currentBook.FileModifiedAt
+			}
+			var author, language string
+			if currentBook.SeriesID != "" {
+				if metas, metaErr := s.store.KoboSeriesMetaByIDs(ctx, []string{currentBook.SeriesID}); metaErr == nil {
+					if sm, ok := metas[currentBook.SeriesID]; ok {
+						author = strings.Join(normalizeKoboAuthors(sm.Authors), ", ")
+						language = strings.TrimSpace(sm.Language)
+					}
+				} else if ctx.Err() != nil {
+					return ctx.Err()
+				}
+			}
+			return convertComicToKepub(ctx, out, ComicMeta{
+				ID:       currentBook.ID,
+				Title:    comicTitle(currentBook),
+				Author:   author,
+				Language: language,
+				Modified: modified,
+			}, currentDevice, source, wait,
+				func(pages []int) error {
+					return s.store.SaveKoboComicPageMap(ctx, key.filename(), currentBook.ID, pages)
+				})
+		}}
 }
 
 type SyncPlan struct {

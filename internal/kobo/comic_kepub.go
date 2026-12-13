@@ -24,6 +24,9 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+// ErrComicHasNoPages is returned when a comic archive yields zero convertible pages.
+var ErrComicHasNoPages = errors.New("comic has no pages")
+
 const (
 	comicPageMapEntry = "META-INF/mangaalpha-pages.json"
 	epubMimetype      = "application/epub+zip"
@@ -136,7 +139,7 @@ func convertComicToKepub(ctx context.Context, dst io.Writer, meta ComicMeta, dev
 		return err
 	}
 	if len(pageMap) == 0 {
-		return errors.New("comic has no pages")
+		return ErrComicHasNoPages
 	}
 	if len(pageMap) != sourcePage {
 		data, err := json.Marshal(pageMap)

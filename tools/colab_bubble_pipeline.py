@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-MangaAlpha v4.4.0 — Managed Google Colab Pro GPU Training Pipeline
+MangaAlpha v4.4.1 — Managed Google Colab Pro GPU Training Pipeline (BubbleMicroUNet v2)
 (5 Architectural Guardrails Enforced):
   1. Zero-secret CLI/history hygiene: uploads HF token via `colab upload` to `/content/.hf_token`
      (read-and-unlink by trainer); NEVER passes `--env HF_TOKEN=...`.
   2. Resilient detached execution: explicit `colab new` + cloud OS subprocess (`Popen` + `/content/train.log`
-     + `/content/train.rc`) + `--timeout 0` incremental tail with up to 8 auto-reconnects on proxy drop.
+     + `/content/train.rc`) + `--timeout 0` incremental tail with up to 10 auto-reconnects on proxy drop.
   3. Zero compute-unit leak: `try ... finally` + `SIGTERM`/`SIGINT` trap always runs `colab stop`
      (up to 4 exponential retries) and verifies `sessions` empty + `Usage rate: 0.00/hr`.
   4. Multi-account GPU fallback chain: iterates `--accounts` over L4 -> A100 -> T4 --high-mem -> T4,
      locking the winning account for all subsequent operations.
-  5. Complete artifact verification: exact 215,772-byte `.mabm`, magic "MABM", CRC32 parity with
-     golden JSON, metrics redlines check, PNG decode verification, and zero local `hf_` history scan.
+  5. Complete v2 artifact verification: exact 221,508-byte `.mabm` (v2/arch2, 106,512 W / 2,105 B),
+     magic "MABM", CRC32 parity with golden JSON, metrics redlines check, PNG decode verification,
+     and zero local `hf_` history scan.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 COLAB_BIN = shutil.which("colab") or str(Path.home() / ".local" / "bin" / "colab")
-SESSION_NAME = "ma-bubble-v44"
+SESSION_NAME = "ma-bubble-v441"
 REMOTE_WORK_DIR = "/content/bubble_train_out"
 REMOTE_SCRIPT = "/content/train_bubble_micro_unet.py"
 REMOTE_HF_TOKEN = "/content/.hf_token"
@@ -40,8 +41,15 @@ REMOTE_LOG = "/content/train.log"
 REMOTE_PID = "/content/train.pid"
 REMOTE_RC = "/content/train.rc"
 
+MABM_FILENAME = "bubble_micro_unet_v2.mabm"
+MABM_FILE_BYTES = 221508
+MABM_VERSION = 2
+MABM_ARCH_ID = 2
+MABM_WEIGHT_COUNT = 106512
+MABM_BIAS_COUNT = 2105
+
 EXPECTED_ARTIFACTS = (
-    "bubble_micro_unet_v1.mabm",
+    MABM_FILENAME,
     "manga-bubble-mask-golden.json",
     "train_metrics.json",
     "val_cutout_gallery.png",
@@ -101,6 +109,32 @@ def run_cmd(
     return rc, "".join(lines), ""
 
 
+def run_colab_with_retry(
+    argv: List[str],
+    desc: str,
+    *,
+    max_attempts: int = 6,
+    timeout: int = 180,
+) -> Tuple[int, str, str]:
+    """Retry transient Colab proxy/TLS/EOF errors with exponential backoff."""
+    last_rc, last_out, last_err = 1, "", ""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            rc, out, err = run_cmd(argv, timeout=timeout)
+            last_rc, last_out, last_err = rc, out, err
+            if rc == 0:
+                return rc, out, err
+        except subprocess.TimeoutExpired as exc:
+            last_rc, last_out, last_err = 124, "", f"TimeoutExpired({exc.timeout}s)"
+        if attempt < max_attempts:
+            wait_s = min(30, 3 * (2 ** (attempt - 1)))
+            snippet = (last_err or last_out).strip().splitlines()
+            short_msg = snippet[-1][:180] if snippet else f"rc={last_rc}"
+            print(f"    [RETRY {attempt}/{max_attempts - 1}] {desc} failed ({short_msg}); retrying in {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+    return last_rc, last_out, last_err
+
+
 def build_remote_launcher_code(start_new: bool, start_offset: int, max_stream_sec: int) -> str:
     """
     Short Python code executed in the Colab Jupyter kernel via stdin.
@@ -126,7 +160,7 @@ def pid_alive(pid: int) -> bool:
     except OSError:
         return False
 
-if START_NEW:
+if START_NEW or (not PID_PATH.is_file() and not RC_PATH.is_file()):
     for p in (LOG_PATH, PID_PATH, RC_PATH):
         p.unlink(missing_ok=True)
     wrapper = (
@@ -165,7 +199,6 @@ while True:
             last_hb = time.time()
 
     if RC_PATH.is_file():
-        # Drain any trailing bytes written right before rc rename
         if LOG_PATH.is_file():
             sz = LOG_PATH.stat().st_size
             if sz > offset:
@@ -222,18 +255,29 @@ def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
         if not p.is_file() or p.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty artifact: {p}")
 
-    mabm_path = out_dir / "bubble_micro_unet_v1.mabm"
+    mabm_path = out_dir / MABM_FILENAME
     raw = mabm_path.read_bytes()
-    if len(raw) != 215772:
-        raise RuntimeError(f"Invalid .mabm size: {len(raw)} != 215772")
+    if len(raw) != MABM_FILE_BYTES:
+        raise RuntimeError(f"Invalid .mabm v2 size: {len(raw)} != {MABM_FILE_BYTES}")
     magic, ver, arch, inp_sz, w_cnt, b_cnt, crc = struct.unpack("<4sIIIIII", raw[:28])
-    if magic != b"MABM" or ver != 1 or arch != 1 or inp_sz != 256 or w_cnt != 103924 or b_cnt != 1965:
-        raise RuntimeError(f"Invalid .mabm header: magic={magic!r} ver={ver} arch={arch} inp={inp_sz} w={w_cnt} b={b_cnt}")
+    if (
+        magic != b"MABM"
+        or ver != MABM_VERSION
+        or arch != MABM_ARCH_ID
+        or inp_sz != 256
+        or w_cnt != MABM_WEIGHT_COUNT
+        or b_cnt != MABM_BIAS_COUNT
+    ):
+        raise RuntimeError(
+            f"Invalid .mabm v2 header: magic={magic!r} ver={ver} arch={arch} inp={inp_sz} w={w_cnt} b={b_cnt}"
+        )
     actual_crc = zlib.crc32(raw[64:]) & 0xFFFFFFFF
     if actual_crc != crc:
         raise RuntimeError(f".mabm CRC32 mismatch: 0x{actual_crc:08x} != 0x{crc:08x}")
 
     golden = json.loads((out_dir / "manga-bubble-mask-golden.json").read_text(encoding="utf-8"))
+    if golden.get("schemaVersion") != 2 or golden.get("modelBytes") != MABM_FILE_BYTES:
+        raise RuntimeError(f"Golden JSON schemaVersion/modelBytes mismatch: {golden.get('schemaVersion')}/{golden.get('modelBytes')}")
     if golden.get("crc32Hex", "").lower() != f"{crc:08x}":
         raise RuntimeError(f"Golden crc32Hex mismatch: {golden.get('crc32Hex')} != {crc:08x}")
     grid16 = golden.get("fixture", {}).get("expectedGrid16x16U8")
@@ -258,10 +302,15 @@ def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
         gw, gh = im2.size
 
     return {
+        "mabm_file": MABM_FILENAME,
         "mabm_bytes": len(raw),
+        "version": ver,
+        "arch": arch,
         "crc32Hex": f"{crc:08x}",
         "fp16_drift": golden.get("fp16ReloadMaxAbsDriftVsFp32"),
         "best_weighted_score": metrics.get("best_weighted_score"),
+        "best_epoch_metrics": metrics.get("best_epoch_metrics"),
+        "gate_check": metrics.get("gate_check"),
         "gallery_stats": metrics.get("gallery_stats"),
         "gallery_dimensions": [gw, gh],
         "verified_sc_fonts": metrics.get("verified_sc_fonts"),
@@ -302,14 +351,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
         raise RuntimeError(f"Train script not found: {train_script_path}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Pre-flight usage check (0 compute units)
     print("==> [1/6] Checking Colab Pro multi-account usage (0 cost)...", flush=True)
     rc, out, err = run_cmd([COLAB_BIN, "acct", "usage"], timeout=60)
     print(out.strip(), flush=True)
     if err.strip():
         print(err.strip(), flush=True)
 
-    # 2. Provision GPU runtime via fallback chain
     winner_acct: Optional[str] = None
     winner_gpu: Optional[str] = None
     session_created = False
@@ -318,13 +365,24 @@ def run_pipeline(args: argparse.Namespace) -> int:
     try:
         print("==> [2/6] Provisioning Colab GPU runtime...", flush=True)
         accounts = [a.strip() for a in args.accounts.split(",") if a.strip()] or ["default"]
-        fallback_chain = [(a, gpu, hm) for a in accounts for (gpu, hm) in GPU_SHAPES]
+        # Prefer L4 across all accounts first (cost-optimal), before falling back to A100 / T4
+        fallback_chain = [(a, gpu, hm) for (gpu, hm) in GPU_SHAPES for a in accounts]
         for acct, gpu, high_mem in fallback_chain:
             cmd = [COLAB_BIN, "--acct", acct, "new", "-s", args.session_name, "--gpu", gpu]
             if high_mem:
                 cmd.append("--high-mem")
             print(f"    Trying acct={acct} gpu={gpu} high_mem={high_mem}...", flush=True)
-            rc, out, err = run_cmd(cmd, timeout=120)
+            try:
+                rc, out, err = run_cmd(cmd, timeout=180)
+            except subprocess.TimeoutExpired:
+                print(f"    [TIMEOUT] acct={acct} gpu={gpu} timed out after 180s; cleaning any partial session...", flush=True)
+                run_colab_with_retry(
+                    [COLAB_BIN, "--acct", acct, "stop", "-s", args.session_name],
+                    f"cleanup timed-out {acct}/{args.session_name}",
+                    max_attempts=2,
+                    timeout=60,
+                )
+                continue
             if rc == 0:
                 winner_acct = acct
                 winner_gpu = f"{gpu}{'-highmem' if high_mem else ''}"
@@ -338,39 +396,42 @@ def run_pipeline(args: argparse.Namespace) -> int:
         if not session_created or winner_acct is None:
             raise RuntimeError("Failed to provision any Colab GPU across fallback chain")
 
-        # 3. Upload HF token (file channel, read-and-unlink) & training script (NEVER use --env!)
-        print("==> [3/6] Uploading ephemeral HF token (read-and-unlink) and training script...", flush=True)
+        print("==> [3/6] Uploading ephemeral HF token (read-and-unlink) and v2 training script...", flush=True)
         for local_f, remote_f, desc in (
             (str(hf_token_path), REMOTE_HF_TOKEN, "ephemeral HF token"),
-            (str(train_script_path), REMOTE_SCRIPT, "training script"),
+            (str(train_script_path), REMOTE_SCRIPT, "v2 training script"),
         ):
-            rc, out, err = run_cmd(
+            rc, out, err = run_colab_with_retry(
                 [COLAB_BIN, "--acct", winner_acct, "upload", "-s", args.session_name, local_f, remote_f],
+                f"upload {desc}",
+                max_attempts=6,
                 timeout=120,
             )
             if rc != 0:
                 raise RuntimeError(f"Failed uploading {desc}: rc={rc} {(err or out).strip()}")
             print(f"    [OK] Uploaded {desc} -> {remote_f}", flush=True)
 
-        # 4. Launch detached trainer & tail with --timeout 0 + up to 8 auto-reconnects
-        print(f"==> [4/6] Starting detached training (hard wall cap {args.max_wall_sec}s, up to 8 reconnects)...", flush=True)
+        print(f"==> [4/6] Starting detached v2 training (hard wall cap {args.max_wall_sec}s, up to 15 reconnects)...", flush=True)
         offset = 0
         remote_rc: Optional[int] = None
-        for attempt in range(0, 9):
+        remote_started = False
+        for attempt in range(0, 16):
             elapsed = time.time() - t_pipeline
             remaining = int(args.max_wall_sec - elapsed)
             if remaining <= 30:
                 raise TimeoutError(f"Exceeded hard wall cap ({args.max_wall_sec}s)")
-            start_new = (attempt == 0)
+            start_new = (not remote_started)
             code = build_remote_launcher_code(start_new=start_new, start_offset=offset, max_stream_sec=remaining)
             if attempt > 0:
-                print(f"[RECONNECT {attempt}/8] Reattaching to '{args.session_name}' from log offset={offset}...", flush=True)
+                print(f"[RECONNECT {attempt}/15] Reattaching to '{args.session_name}' (remote_started={remote_started}, offset={offset})...", flush=True)
             rc, streamed, _ = run_cmd(
                 [COLAB_BIN, "--acct", winner_acct, "exec", "-s", args.session_name, "--timeout", "0"],
                 stdin_text=code,
                 timeout=remaining + 60,
                 stream=True,
             )
+            if "[REMOTE] Detached trainer supervisor started" in streamed or "__MA_HEARTBEAT__" in streamed or "__MA_REMOTE_DONE__" in streamed:
+                remote_started = True
             offset, marker_rc = parse_stream_markers(streamed, offset)
             if marker_rc is not None:
                 remote_rc = marker_rc
@@ -379,60 +440,82 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 raise RuntimeError("Remote detached trainer process died without writing exit code")
             if "__MA_TIMEOUT__" in streamed:
                 raise TimeoutError(f"Remote trainer exceeded hard wall cap ({args.max_wall_sec}s)")
-            if attempt < 8:
-                print(f"[WARN] colab exec dropped (rc={rc}) before completion; retrying in 3s...", flush=True)
-                time.sleep(3)
+            if attempt < 15:
+                print(f"[WARN] colab exec dropped (rc={rc}) before completion; retrying in 5s...", flush=True)
+                time.sleep(5)
 
         if remote_rc is None:
             raise RuntimeError("Exhausted reconnect attempts without obtaining remote trainer exit code")
         if remote_rc != 0:
-            # Pull remote train.log for debugging before exiting
-            run_cmd([COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, REMOTE_LOG, str(out_dir / "colab_train.log")], timeout=120)
+            run_colab_with_retry(
+                [COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, REMOTE_LOG, str(out_dir / "colab_train.log")],
+                "download failure log",
+                max_attempts=4,
+                timeout=120,
+            )
             raise RuntimeError(f"Remote training script failed with exit code {remote_rc}")
 
-        # 5. Download all 4 artifacts + train.log
-        print("==> [5/6] Downloading 4 artifacts + training log from Colab...", flush=True)
+        print("==> [5/6] Downloading 4 v2 artifacts + training log from Colab (8x retry hardened)...", flush=True)
         for fname in EXPECTED_ARTIFACTS:
             remote_p = f"{REMOTE_WORK_DIR}/{fname}"
             local_p = out_dir / fname
-            rc, out, err = run_cmd(
+            rc, out, err = run_colab_with_retry(
                 [COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, remote_p, str(local_p)],
+                f"download {fname}",
+                max_attempts=8,
                 timeout=180,
             )
-            if rc != 0:
-                raise RuntimeError(f"Failed downloading {remote_p}: rc={rc} {(err or out).strip()}")
+            if rc != 0 or not local_p.is_file() or local_p.stat().st_size == 0:
+                raise RuntimeError(f"Failed downloading {remote_p} after retries: rc={rc} {(err or out).strip()}")
             print(f"    [OK] Downloaded {fname} ({local_p.stat().st_size:,} B)", flush=True)
 
-        run_cmd([COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, REMOTE_LOG, str(out_dir / "colab_train.log")], timeout=120)
+        run_colab_with_retry(
+            [COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, REMOTE_LOG, str(out_dir / "colab_train.log")],
+            "download colab_train.log",
+            max_attempts=4,
+            timeout=120,
+        )
 
         summary = verify_artifacts(out_dir)
         summary["winner_account"] = winner_acct
         summary["winner_gpu"] = winner_gpu
         summary["total_wall_sec"] = round(time.time() - t_pipeline, 1)
         (out_dir / "pipeline_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"==> [VERIFIED] Artifacts verified: {json.dumps(summary, ensure_ascii=False)}", flush=True)
+        print(f"==> [VERIFIED] v2 artifacts verified: {json.dumps(summary, ensure_ascii=False)}", flush=True)
         return 0
     finally:
-        # 6. Mandatory zero-leak teardown & double verification
         if session_created and winner_acct is not None:
             print(f"==> [6/6] Mandatory teardown: stopping '{args.session_name}' on acct={winner_acct}...", flush=True)
-            stopped = False
-            for attempt in range(1, 5):
-                rc, out, err = run_cmd([COLAB_BIN, "--acct", winner_acct, "stop", "-s", args.session_name], timeout=90)
-                print(f"    stop attempt {attempt}/4: rc={rc} {(out or err).strip()}", flush=True)
-                if rc == 0:
-                    stopped = True
-                    break
-                time.sleep(2 ** attempt)
-            if not stopped:
-                # Fallback: stop all sessions on that account
-                rc2, out2, err2 = run_cmd([COLAB_BIN, "--acct", winner_acct, "stop", "--all"], timeout=90)
+            rc, out, err = run_colab_with_retry(
+                [COLAB_BIN, "--acct", winner_acct, "stop", "-s", args.session_name],
+                f"stop {args.session_name}",
+                max_attempts=6,
+                timeout=90,
+            )
+            print(f"    stop result: rc={rc} {(out or err).strip()}", flush=True)
+            if rc != 0:
+                rc2, out2, err2 = run_colab_with_retry(
+                    [COLAB_BIN, "--acct", winner_acct, "stop", "--all"],
+                    "stop --all fallback",
+                    max_attempts=4,
+                    timeout=90,
+                )
                 print(f"    stop --all fallback: rc={rc2} {(out2 or err2).strip()}", flush=True)
 
             time.sleep(2)
-            _, sess_out, sess_err = run_cmd([COLAB_BIN, "--acct", winner_acct, "sessions"], timeout=60)
+            _, sess_out, sess_err = run_colab_with_retry(
+                [COLAB_BIN, "--acct", winner_acct, "sessions"],
+                "verify sessions",
+                max_attempts=3,
+                timeout=60,
+            )
             print(f"    [VERIFY sessions ({winner_acct})]: {(sess_out or sess_err).strip()}", flush=True)
-            _, usage_out, usage_err = run_cmd([COLAB_BIN, "acct", "usage"], timeout=60)
+            _, usage_out, usage_err = run_colab_with_retry(
+                [COLAB_BIN, "acct", "usage"],
+                "verify usage",
+                max_attempts=3,
+                timeout=60,
+            )
             print(f"    [VERIFY usage]:\n{(usage_out or usage_err).strip()}", flush=True)
             if args.session_name in sess_out:
                 print(f"[CRITICAL] Session '{args.session_name}' still present after stop!", flush=True)
@@ -440,13 +523,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run MangaAlpha BubbleMicroUNet training on Google Colab Pro")
+    parser = argparse.ArgumentParser(description="Run MangaAlpha BubbleMicroUNet v2 training on Google Colab Pro")
     parser.add_argument("--hf-token-file", required=True)
     parser.add_argument("--train-script", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--accounts", default=os.environ.get("COLAB_ACCOUNTS", "default"), help="Comma-separated colab account aliases")
     parser.add_argument("--session-name", default=SESSION_NAME)
-    parser.add_argument("--max-wall-sec", type=int, default=3300, help="Hard wall timeout in seconds (default 55m)")
+    parser.add_argument("--max-wall-sec", type=int, default=7200, help="Hard wall timeout in seconds (default 120m)")
     args = parser.parse_args()
     return run_pipeline(args)
 

@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 """
-MangaAlpha v4.4.0 — Kaggle GPU T4 x2 Training & .mabm / Golden Exporter
-for BubbleMicroUNet (Natural In-Place Speech Bubble Sticker Zoom).
+MangaAlpha v4.4.1 — BubbleMicroUNet v2 (Full-Resolution Residual Skip) Trainer
+& Bit-Exact .mabm v2 / Golden Exporter for Natural In-Place Speech Bubble Sticker Zoom.
 
-Self-contained training pipeline enforcing all 4 MangaAlpha v4.4.0 architectural redlines:
-  1. MS92 cumulative `images` pollution guard + strict commercial 87-book allowlist
-     derived from `Manga109s_released_2023_12_07.zip` (`img["file_name"].startswith(f"{book}/")`).
-  2. Exact MS92 categories (`5 = balloon`, `2 = text`) + 55% synthetic Chinese scanlation
-     domain adaptation (white-out `text`, embed 50% vertical / 50% horizontal SC 70% / TC 30%
-     using anti-tofu-verified SIL OFL fonts, 70% tap seed on rendered text pixels) + artist
-     line-break erasure (45%) + color tint & translucent gutter bars (40%) + JPEG artifacts
-     + 20% procedural extreme bubbles (spiky bursts, thin tails, double-linked balloons).
-  3. Bit-exact FP16->FP32 disk-reload golden verification: reloads `bubble_micro_unet_v1.mabm`
-     (215,772 bytes, magic "MABM", CRC32) from disk and runs the exact 4-operator reference
-     forward with `src = clamp((dst + 0.5) * 0.5 - 0.5, 0, H - 1)` on an analytic 256x256
-     fixture so Python / C++17 / TypeScript match within <= 1 LSB and IoU >= 0.999.
-  4. Visual inspection gallery (`val_cutout_gallery.png`) showing 12 hard JP + 8 ZH/color
-     4-column triplets (Input+Tap / Classic Flood Baseline / UNet Prob / Guided-Filter Cutout).
+Upgrades over v1 (215,772 B -> 221,508 B exact):
+  1. Full-resolution 256x256 `enc0` skip branch (Conv3x3(4->16) + DSResBlock(16)),
+     dilated bottleneck `DSResBlock(128, d=2)`, and dual full-res `DSResBlock(24)` refine
+     (33 conv ops, 106,512 FP16 weights + 2,105 FP32 biases + 64 B header = 221,508 B).
+  2. Dual-scale isotropic tap heatmap: 0.60 * G(sigma=10) + 0.40 * G(sigma=30).
+  3. 18% hard-negative illustration clicks (GT = all zeros): dynamically resolves MS92
+     character categories (`face=3`, `body=4`) & background/SFX outside 15px dilated
+     `balloon|text` exclusion zones.
+  4. Thin-shell neighbor-excluding & external-black-mass-excluding GT + `inter_barrier`
+     (+6.0 BCE penalty), eroded-interior-only dark thought-bubble inversion, 30% right-angle
+     narration boxes / wedge corners / 25% pure-black backdrops, and wide scale/offset jitter.
+  5. Multi-task loss (0.45 BCE + 0.35 SoftDice + 0.10 aux 3x3 BoundaryBCE + 0.10 NegPeakPenalty)
+     with hard validation metrics (pos mIoU, 3x3 Boundary F1, neg mean max_prob) and expanded
+     24-row inspection gallery (`val_cutout_gallery.png`) including 4 character negative rows.
 
-Academic dataset attributions:
+Academic dataset attributions (zero dataset redistribution; only trained weights are distributed):
   - Manga109-s: Aizawa-Yamasaki-Matsui Lab, The University of Tokyo (commercial 87-book subset).
-  - MS92/MangaSegmentation: Copyrighted by Minshan Xie et al., CVPR 2025.
+  - MS92/MangaSegmentation: "Copyrighted by Minshan Xie", CVPR 2025.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 # ------------------------------------------------------------------------------
-# 0. Runtime Paths, Determinism & Secret Loading (NEVER print tokens!)
+# 0. Runtime Paths, Locked v2 Constants & Secret Loading (NEVER print tokens!)
 # ------------------------------------------------------------------------------
 
 SEED = 42
@@ -68,23 +68,46 @@ torch.backends.cudnn.benchmark = True
 
 if Path("/kaggle/working").exists():
     WORK_DIR = Path("/kaggle/working")
-    TMP_DIR = Path("/tmp/mangaalpha_bubble_train")
+    TMP_DIR = Path("/tmp/mangaalpha_bubble_train_v2")
 elif Path("/content").exists():
     WORK_DIR = Path("/content/bubble_train_out")
-    TMP_DIR = Path("/content/tmp_ma_bubble")
+    TMP_DIR = Path("/content/tmp_ma_bubble_v2")
 else:
     WORK_DIR = Path("./bubble_train_out")
-    TMP_DIR = Path("/tmp/mangaalpha_bubble_train")
+    TMP_DIR = Path("/tmp/mangaalpha_bubble_train_v2")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-EPOCHS = int(os.environ.get("MA_EPOCHS", "24"))
-SAMPLES_PER_EPOCH = int(os.environ.get("MA_SAMPLES_PER_EPOCH", "24000"))
-PROCEDURAL_RATIO = 0.20
-BATCH_SIZE = int(os.environ.get("MA_BATCH_SIZE", "128"))
-LR = float(os.environ.get("MA_LR", "2.4e-3"))
+# Locked BubbleMicroUNet v2 binary contract
+MABM_FILENAME = "bubble_micro_unet_v2.mabm"
+MABM_VERSION = 2
+MABM_ARCH_ID = 2
 OUT_SIZE = 256
-TAP_SIGMA = 28.0
+MABM_WEIGHT_COUNT = 106512
+MABM_BIAS_COUNT = 2105
+MABM_FILE_BYTES = 64 + MABM_WEIGHT_COUNT * 2 + MABM_BIAS_COUNT * 4  # 221,508 exact
+
+# Dual-scale isotropic tap heatmap constants
+TAP_SIGMA_NEAR = 10.0
+TAP_SIGMA_FAR = 30.0
+TAP_WEIGHT_NEAR = 0.60
+TAP_WEIGHT_FAR = 0.40
+
+EPOCHS = int(os.environ.get("MA_EPOCHS", "32"))
+SAMPLES_PER_EPOCH = int(os.environ.get("MA_SAMPLES_PER_EPOCH", "26000"))
+NEG_SAMPLE_RATIO = 0.15
+PROCEDURAL_RATIO_OF_POS = 0.15
+ZH_SCANLATION_RATIO = 0.42
+NEG_EXCLUSION_MARGIN_PX = 36
+LR = float(os.environ.get("MA_LR", "2.6e-3"))
+
+
+def compute_dual_scale_tap_map(grid_x: np.ndarray, grid_y: np.ndarray, tx: float, ty: float) -> np.ndarray:
+    """Dual-scale isotropic tap heatmap: 0.60*G(sigma=10) + 0.40*G(sigma=30)."""
+    d2 = (grid_x - np.float32(tx)) ** 2 + (grid_y - np.float32(ty)) ** 2
+    g_near = np.exp(-d2 / np.float32(2.0 * TAP_SIGMA_NEAR * TAP_SIGMA_NEAR))
+    g_far = np.exp(-d2 / np.float32(2.0 * TAP_SIGMA_FAR * TAP_SIGMA_FAR))
+    return (np.float32(TAP_WEIGHT_NEAR) * g_near + np.float32(TAP_WEIGHT_FAR) * g_far).astype(np.float32)
 
 
 @functools.lru_cache(maxsize=256)
@@ -128,15 +151,16 @@ def load_hf_token() -> str:
             return sec
     except Exception:
         pass
-    raise RuntimeError("HF credential not found in /kaggle/input/*/hf_token.txt, HF_TOKEN, or Kaggle Secrets")
+    raise RuntimeError("HF credential not found in /content/.hf_token, /kaggle/input/*/hf_token.txt, HF_TOKEN, or Kaggle Secrets")
 
 
 # ------------------------------------------------------------------------------
-# 1. Exact 14-Stage BubbleMicroUNet (103,924 FP16 weights + 1,965 FP32 biases = 215,772 B)
+# 1. Exact 10-Stage / 33-Conv BubbleMicroUNet v2
+#    (106,512 FP16 weights + 2,105 FP32 biases + 64 B header = 221,508 B exact)
 # ------------------------------------------------------------------------------
 
 class DSConvBlock(nn.Module):
-    """Depthwise 3x3 + Pointwise 1x1 with BN + SiLU (BN folded into Conv at export)."""
+    """Depthwise 3x3 + BN + SiLU -> Pointwise 1x1 + BN + SiLU (BN folded at export)."""
     def __init__(self, in_ch: int, out_ch: int, stride: int = 1):
         super().__init__()
         self.dw = nn.Conv2d(in_ch, in_ch, 3, stride=stride, padding=1, groups=in_ch, bias=False)
@@ -146,47 +170,96 @@ class DSConvBlock(nn.Module):
         self.act = nn.SiLU(inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.act(self.dw_bn(self.dw(x)))
-        return self.act(self.pw_bn(self.pw(x)))
+        y = self.act(self.dw_bn(self.dw(x)))
+        return self.act(self.pw_bn(self.pw(y)))
 
 
-class BubbleMicroUNet(nn.Module):
+class DSResBlock(nn.Module):
     """
-    Input : [B, 4, 256, 256] float32 in [0, 1] -> (R, G, B, TapGaussian_sigma28)
-    Output: [B, 1, 256, 256] logits (apply sigmoid at inference)
+    Depthwise 3x3(dilation=d, padding=d) + BN + SiLU -> Pointwise 1x1 + BN (LINEAR) -> SiLU(x + h).
+    Exact residual activation order locked across Python / C++17 / TypeScript.
+    """
+    def __init__(self, ch: int, dilation: int = 1):
+        super().__init__()
+        self.dilation = dilation
+        self.dw = nn.Conv2d(ch, ch, 3, stride=1, padding=dilation, dilation=dilation, groups=ch, bias=False)
+        self.dw_bn = nn.BatchNorm2d(ch)
+        self.pw = nn.Conv2d(ch, ch, 1, stride=1, padding=0, bias=False)
+        self.pw_bn = nn.BatchNorm2d(ch)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.act(self.dw_bn(self.dw(x)))
+        h = self.pw_bn(self.pw(y))
+        return F.silu(x + h)
+
+
+class BubbleMicroUNetV2(nn.Module):
+    """
+    Input : [B, 4, 256, 256] float32 in [0, 1] -> (R, G, B, DualScaleTapMap)
+    Output: logits [B, 1, 256, 256] (and optional aux_boundary_logits [B, 1, 256, 256] during training)
     """
     def __init__(self):
         super().__init__()
-        self.stem_conv = nn.Conv2d(4, 24, 3, stride=2, padding=1, bias=False)  # -> 24@128
-        self.stem_bn = nn.BatchNorm2d(24)
         self.act = nn.SiLU(inplace=True)
 
-        self.enc1 = DSConvBlock(24, 24, stride=1)    # skip1: 24@128
-        self.down2 = DSConvBlock(24, 48, stride=2)   # -> 48@64
-        self.enc2 = DSConvBlock(48, 48, stride=1)    # skip2: 48@64
-        self.down3 = DSConvBlock(48, 96, stride=2)   # -> 96@32
-        self.enc3 = DSConvBlock(96, 96, stride=1)    # skip3: 96@32
-        self.down4 = DSConvBlock(96, 128, stride=2)  # -> 128@16
-        self.bot1 = DSConvBlock(128, 128, stride=1)  # -> 128@16
-        self.bot2 = DSConvBlock(128, 128, stride=1)  # -> 128@16
+        # 1. enc0 (256x256): Conv3x3(4->16, s=1) + SiLU -> DSResBlock(16)
+        self.enc0_conv = nn.Conv2d(4, 16, 3, stride=1, padding=1, bias=False)
+        self.enc0_bn = nn.BatchNorm2d(16)
+        self.enc0_res = DSResBlock(16, dilation=1)
 
-        self.dec3 = DSConvBlock(128 + 96, 96, stride=1)  # -> 96@32
-        self.dec2 = DSConvBlock(96 + 48, 48, stride=1)   # -> 48@64
-        self.dec1 = DSConvBlock(48 + 24, 24, stride=1)   # -> 24@128
-        self.refine = DSConvBlock(24 + 4, 16, stride=1)  # concat(up(24), raw_x(4)) -> 16@256
-        self.head = nn.Conv2d(16, 1, 1, stride=1, padding=0, bias=True)  # -> 1@256
+        # 2. enc1 (128x128): DSConv(16->24, s=2) -> DSResBlock(24)
+        self.down1 = DSConvBlock(16, 24, stride=2)
+        self.enc1_res = DSResBlock(24, dilation=1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        s1 = self.enc1(self.act(self.stem_bn(self.stem_conv(x))))
-        s2 = self.enc2(self.down2(s1))
-        s3 = self.enc3(self.down3(s2))
-        b = self.bot2(self.bot1(self.down4(s3)))
+        # 3. enc2 (64x64): DSConv(24->48, s=2) -> DSResBlock(48)
+        self.down2 = DSConvBlock(24, 48, stride=2)
+        self.enc2_res = DSResBlock(48, dilation=1)
+
+        # 4. enc3 (32x32): DSConv(48->96, s=2) -> DSResBlock(96)
+        self.down3 = DSConvBlock(48, 96, stride=2)
+        self.enc3_res = DSResBlock(96, dilation=1)
+
+        # 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=1) -> DSResBlock(128, d=2)
+        self.down4 = DSConvBlock(96, 128, stride=2)
+        self.bot1_res = DSResBlock(128, dilation=1)
+        self.bot2_res = DSResBlock(128, dilation=2)
+
+        # 6..8. Decoder stages
+        self.dec3 = DSConvBlock(128 + 96, 96, stride=1)  # 224 -> 96 @ 32
+        self.dec2 = DSConvBlock(96 + 48, 48, stride=1)   # 144 -> 48 @ 64
+        self.dec1 = DSConvBlock(48 + 24, 24, stride=1)   # 72 -> 24 @ 128
+
+        # 9. refine256 (256x256): PWConv1x1(44->24) + SiLU -> DSResBlock(24) -> DSResBlock(24)
+        self.refine_proj = nn.Conv2d(24 + 16 + 4, 24, 1, stride=1, padding=0, bias=False)
+        self.refine_proj_bn = nn.BatchNorm2d(24)
+        self.refine_res1 = DSResBlock(24, dilation=1)
+        self.refine_res2 = DSResBlock(24, dilation=1)
+
+        # 10. head (256x256): Conv1x1(24->1, bias=True)
+        self.head = nn.Conv2d(24, 1, 1, stride=1, padding=0, bias=True)
+
+        # Training-only auxiliary 3x3 boundary head (explicitly discarded on .mabm export)
+        self.aux_boundary_head = nn.Conv2d(24, 1, 1, stride=1, padding=0, bias=True)
+
+    def forward(self, x: torch.Tensor, return_aux: bool = False) -> Any:
+        s0 = self.enc0_res(self.act(self.enc0_bn(self.enc0_conv(x))))
+        s1 = self.enc1_res(self.down1(s0))
+        s2 = self.enc2_res(self.down2(s1))
+        s3 = self.enc3_res(self.down3(s2))
+        b = self.bot2_res(self.bot1_res(self.down4(s3)))
 
         u3 = self.dec3(torch.cat([F.interpolate(b, scale_factor=2.0, mode="bilinear", align_corners=False), s3], dim=1))
         u2 = self.dec2(torch.cat([F.interpolate(u3, scale_factor=2.0, mode="bilinear", align_corners=False), s2], dim=1))
         u1 = self.dec1(torch.cat([F.interpolate(u2, scale_factor=2.0, mode="bilinear", align_corners=False), s1], dim=1))
         up0 = F.interpolate(u1, scale_factor=2.0, mode="bilinear", align_corners=False)
-        return self.head(self.refine(torch.cat([up0, x], dim=1)))
+
+        r = self.act(self.refine_proj_bn(self.refine_proj(torch.cat([up0, s0, x], dim=1))))
+        feat256 = self.refine_res2(self.refine_res1(r))
+        logits = self.head(feat256)
+        if return_aux:
+            return logits, self.aux_boundary_head(feat256)
+        return logits
 
 
 # ------------------------------------------------------------------------------
@@ -228,7 +301,6 @@ def decode_coco_rle(seg: Any, height: int, width: int) -> np.ndarray:
         if coco_mask is not None:
             rle = {"size": [h, w], "counts": counts.encode("ascii") if isinstance(counts, str) else counts}
             return coco_mask.decode(rle).astype(np.uint8)
-        # Fallback pure-Python LEB128 COCO compressed RLE decoder
         s = counts.encode("ascii") if isinstance(counts, str) else counts
         cnts: List[int] = []
         p = 0
@@ -268,7 +340,7 @@ def download_url(url: str, dest: Path, headers: Optional[Dict[str, str]] = None,
     for attempt in range(1, 9):
         existing = part.stat().st_size if part.is_file() else 0
         hdrs = dict(headers or {})
-        hdrs.setdefault("User-Agent", "MangaAlpha-Trainer/1.0")
+        hdrs.setdefault("User-Agent", "MangaAlpha-Trainer/2.0")
         if existing > 0:
             hdrs["Range"] = f"bytes={existing}-"
         req = urllib.request.Request(url, headers=hdrs)
@@ -374,7 +446,6 @@ def prepare_verified_chinese_fonts() -> Tuple[List[Path], List[Path]]:
             except Exception:
                 dest.unlink(missing_ok=True)
 
-    # Also probe system CJK fonts (and install fonts-noto-cjk if needed)
     def scan_system_fonts() -> List[Path]:
         found: List[Path] = []
         for root in (Path("/usr/share/fonts"), Path("/usr/local/share/fonts")):
@@ -441,6 +512,7 @@ SC_DIALOGUES = [
     "没错，从一开始这就是个陷阱。", "哈哈哈哈！真是太有趣了！！",
     "如果现在放弃，之前的一切就全白费了。", "嘘——小声点，别被发现了。",
     "嗯？你说刚才那个人是……", "绝对不能让他逃掉！", "加油啊！就差最后一步了！",
+    "就在那个下雪的夜晚，一切悄然改变。", "三天后的黎明，列车准时驶离站台。",
 ]
 
 TC_DIALOGUES = [
@@ -455,6 +527,7 @@ TC_DIALOGUES = [
     "好厲害……這就是傳說中的力量嗎！", "夠了！我受夠了你的藉口！",
     "沒錯，從一開始這就是個陷阱。", "如果現在放棄，之前的一切就全白費了。",
     "絕對不能讓他逃掉！", "加油啊！就差最後一步了！",
+    "就在那個下雪的夜晚，一切悄然改變。", "三天後的黎明，列車準時駛離月台。",
 ]
 
 VERT_PUNCT_MAP = str.maketrans({"—": "｜", "…": "︙", "「": "﹁", "」": "﹂", "（": "︵", "）": "︶"})
@@ -468,20 +541,14 @@ def render_chinese_scanlation_in_crop(
     tc_fonts: List[Path],
     rng: random.Random,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    White-out original Japanese text inside balloon and embed 50% vertical / 50% horizontal
-    Simplified (70%) / Traditional (30%) Chinese manga dialogue.
-    Returns (augmented_rgb, rendered_text_mask_u8_0_or_1).
-    """
+    """White-out original Japanese text inside balloon and embed vertical/horizontal SC/TC text."""
     h, w = crop_balloon_bin.shape
     eroded_inner = cv2.erode(crop_balloon_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     if eroded_inner.sum() < 120:
         eroded_inner = crop_balloon_bin
 
-    # 1. White-out original text (cat=2) dilated by 3px inside the eroded balloon interior
     erase_mask = crop_orig_text_bin
     if erase_mask.sum() < 16:
-        # Fallback if a specific balloon lacked cat=2 text annotations: detect interior dark ink
         gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
         erase_mask = ((gray < 155) & (eroded_inner > 0)).astype(np.uint8)
     erase_dil = cv2.dilate(erase_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
@@ -498,18 +565,16 @@ def render_chinese_scanlation_in_crop(
     if erase_dil.any():
         out[erase_dil > 0] = fill_col
 
-    # Determine interior safe box from eroded_inner
     ys, xs = np.where(eroded_inner > 0)
     if len(xs) < 60:
         return out, np.zeros((h, w), dtype=np.uint8)
     x0, x1 = int(xs.min()), int(xs.max())
     y0, y1 = int(ys.min()), int(ys.max())
-    # Inset toward center 12% so glyphs fit naturally inside oval/irregular interiors
     bw, bh = max(12, x1 - x0), max(12, y1 - y0)
-    ix0 = x0 + int(bw * 0.12)
-    ix1 = x1 - int(bw * 0.12)
-    iy0 = y0 + int(bh * 0.10)
-    iy1 = y1 - int(bh * 0.10)
+    ix0 = x0 + int(bw * 0.10)
+    ix1 = x1 - int(bw * 0.10)
+    iy0 = y0 + int(bh * 0.08)
+    iy1 = y1 - int(bh * 0.08)
     if ix1 - ix0 < 14 or iy1 - iy0 < 14:
         ix0, ix1, iy0, iy1 = x0, x1, y0, y1
 
@@ -521,7 +586,6 @@ def render_chinese_scanlation_in_crop(
     if rng.random() < 0.35:
         phrase = phrase + rng.choice(text_pool)[: rng.randint(4, 10)]
 
-    # Decide vertical (50%) vs horizontal (50%)
     vertical = rng.random() < 0.50
     min_dim = min(ix1 - ix0, iy1 - iy0)
     raw_px = int(max(12, min(32, min_dim * rng.uniform(0.18, 0.34))))
@@ -531,7 +595,6 @@ def render_chinese_scanlation_in_crop(
     except Exception:
         return out, np.zeros((h, w), dtype=np.uint8)
 
-    # Determine dark text vs light text if bubble interior is dark
     interior_luma = float(np.mean(fill_col))
     is_dark_bg = interior_luma < 110.0
     text_color = (248, 248, 248) if is_dark_bg else (rng.randint(5, 32),) * 3
@@ -550,7 +613,6 @@ def render_chinese_scanlation_in_crop(
 
     if vertical:
         phrase_v = phrase.translate(VERT_PUNCT_MAP)
-        # Right-to-left vertical columns centered horizontally
         cols: List[str] = []
         max_rows = max(2, (iy1 - iy0) // step_y)
         idx = 0
@@ -566,7 +628,6 @@ def render_chinese_scanlation_in_crop(
             cy_start = (iy0 + iy1) // 2 - col_h // 2
             for r_idx, ch in enumerate(col_str):
                 cy = cy_start + r_idx * step_y
-                # Only place glyph if center falls strictly inside eroded_inner
                 gx = min(max(cx + font_px // 2, 0), w - 1)
                 gy = min(max(cy + font_px // 2, 0), h - 1)
                 if eroded_inner[gy, gx] > 0:
@@ -599,7 +660,6 @@ def render_chinese_scanlation_in_crop(
     if drawn_chars == 0:
         return out, np.zeros((h, w), dtype=np.uint8)
 
-    # Clip any protruding glyph fringe strictly inside eroded_inner so outline stays clean
     rendered = np.array(pil_img, dtype=np.uint8)
     mask_u8 = (np.array(text_mask_img, dtype=np.uint8) > 64).astype(np.uint8) & eroded_inner
     out = np.where(eroded_inner[:, :, None] > 0, rendered, out)
@@ -607,10 +667,13 @@ def render_chinese_scanlation_in_crop(
 
 
 # ------------------------------------------------------------------------------
-# 4. Data Prep: Redline #1 (87 Commercial Books + MS92 Polluted-Images Filter)
+# 4. Data Prep: Redline #1 (87 Commercial Books + Polluted-Images Filter)
+#    + Collect Neighbor Balloons & Character (face=3, body=4) Masks for v2!
 # ------------------------------------------------------------------------------
 
-def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Dict[str, Any]]:
+def prepare_manga109_and_ms92(
+    hf_token: str,
+) -> Tuple[List[dict], List[dict], List[dict], List[dict], Dict[str, Any]]:
     data_root = TMP_DIR / "data"
     img_root = data_root / "images"
     json_root = data_root / "ms92_jsons"
@@ -623,13 +686,10 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
     download_url(m109_url, zip_path, headers=hf_hdr, min_bytes=3_000_000_000)
     print(f"    Downloaded zip in {time.time() - t0:.1f}s ({zip_path.stat().st_size:,} B)", flush=True)
 
-    # Extract ONLY allowed commercial 87 books from zip
     allowed_books: set[str] = set()
     extracted_images = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
-        members = zf.namelist()
-        for name in members:
-            # Expected: Manga109s_released_2023_12_07/images/<BookName>/<page>.jpg
+        for name in zf.namelist():
             parts = name.split("/")
             if len(parts) == 4 and parts[1] == "images" and parts[3].lower().endswith((".jpg", ".jpeg", ".png")):
                 book = parts[2]
@@ -640,14 +700,10 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
                     with zf.open(name) as src, open(out_file, "wb") as dst:
                         shutil.copyfileobj(src, dst, length=1024 * 1024)
                 extracted_images += 1
-    # Delete 3.3 GB zip immediately to keep /tmp lean
     zip_path.unlink(missing_ok=True)
     sorted_books = sorted(allowed_books)
     print(f"    Extracted {extracted_images} pages across {len(sorted_books)} commercial books (zip removed).", flush=True)
-    if len(sorted_books) != 87:
-        print(f"[WARN] Expected 87 commercial books, found {len(sorted_books)}", flush=True)
 
-    # Download ONLY the 87 matching MS92/MangaSegmentation JSON files in parallel
     print(f"==> [DATA] Downloading {len(sorted_books)} matching MS92/MangaSegmentation JSONs...", flush=True)
     t1 = time.time()
 
@@ -669,7 +725,6 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
                 json_paths[book] = p
     print(f"    Downloaded {len(json_paths)} JSONs in {time.time() - t1:.1f}s.", flush=True)
 
-    # Book-level train/val split (deterministic seed 42): 80 train, 7 val
     rng = random.Random(SEED)
     book_list = sorted(json_paths.keys())
     rng.shuffle(book_list)
@@ -678,6 +733,8 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
 
     train_samples: List[dict] = []
     val_samples: List[dict] = []
+    train_pages: List[dict] = []
+    val_pages: List[dict] = []
     stats = {
         "allowed_books_count": len(sorted_books),
         "ms92_matched_books": len(json_paths),
@@ -688,17 +745,34 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
         "kept_pages": 0,
         "train_balloons": 0,
         "val_balloons": 0,
+        "train_pages_for_neg": 0,
+        "val_pages_for_neg": 0,
+        "resolved_ms92_categories": {},
     }
 
     for book in sorted(json_paths.keys()):
         raw = json.loads(json_paths[book].read_text(encoding="utf-8"))
-        # Verify categories dynamically
-        cat_by_name = {c.get("name", "").lower(): int(c["id"]) for c in raw.get("categories", [])}
+        # Dynamically resolve MS92 categories (real schema: 1=frame, 2=text, 3=face, 4=body, 5=balloon, 6=onomatopoeia)
+        cat_by_name = {str(c.get("name", "")).lower(): int(c["id"]) for c in raw.get("categories", [])}
         balloon_cat = cat_by_name.get("balloon", 5)
         text_cat = cat_by_name.get("text", 2)
+        face_cat = cat_by_name.get("face", 3)
+        body_cat = cat_by_name.get("body", 4)
+        char_cats = {
+            int(c["id"])
+            for c in raw.get("categories", [])
+            if str(c.get("supercategory", "")).lower() == "character"
+            or str(c.get("name", "")).lower() in ("character", "face", "body")
+        }
+        if not char_cats:
+            char_cats = {face_cat, body_cat}
         assert balloon_cat == 5 and text_cat == 2, f"Unexpected MS92 categories in {book}: {cat_by_name}"
+        if not stats["resolved_ms92_categories"]:
+            stats["resolved_ms92_categories"] = {
+                "cat_by_name": cat_by_name,
+                "char_cats": sorted(char_cats),
+            }
 
-        # REDLINE #1: strictly filter images belonging to THIS book only!
         valid_images: Dict[int, dict] = {}
         for img in raw.get("images", []):
             stats["total_json_images_raw"] += 1
@@ -719,42 +793,75 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
 
         balloons_by_img: Dict[int, List[dict]] = {}
         texts_by_img: Dict[int, List[dict]] = {}
+        chars_by_img: Dict[int, List[dict]] = {}
         for ann in raw.get("annotations", []):
             img_id = int(ann.get("image_id", -1))
             if img_id not in valid_images:
                 continue
             cid = int(ann.get("category_id", -1))
+            bbox = ann.get("bbox") or [0, 0, 0, 0]
             if cid == balloon_cat:
-                bbox = ann.get("bbox") or [0, 0, 0, 0]
                 if bbox[2] >= 16 and bbox[3] >= 16 and float(ann.get("area", bbox[2] * bbox[3])) >= 280:
                     balloons_by_img.setdefault(img_id, []).append({
                         "bbox": [float(v) for v in bbox],
                         "segmentation": ann["segmentation"],
                     })
             elif cid == text_cat:
-                bbox = ann.get("bbox") or [0, 0, 0, 0]
                 if bbox[2] >= 4 and bbox[3] >= 4:
                     texts_by_img.setdefault(img_id, []).append({
                         "bbox": [float(v) for v in bbox],
                         "segmentation": ann["segmentation"],
                     })
+            elif cid in char_cats:
+                if bbox[2] >= 20 and bbox[3] >= 20 and float(ann.get("area", bbox[2] * bbox[3])) >= 400:
+                    chars_by_img.setdefault(img_id, []).append({
+                        "bbox": [float(v) for v in bbox],
+                        "segmentation": ann["segmentation"],
+                    })
 
         target_list = val_samples if book in val_books else train_samples
-        for img_id, b_list in balloons_by_img.items():
+        target_pages = val_pages if book in val_books else train_pages
+
+        for img_id, meta in valid_images.items():
+            b_list = balloons_by_img.get(img_id, [])
+            t_list = texts_by_img.get(img_id, [])
+            c_list = chars_by_img.get(img_id, [])
+
+            # Register page for hard-negative illustration sampling using fast bbox arrays (0 RLE decode cost!)
+            if b_list or c_list:
+                target_pages.append({
+                    "image_path": meta["path"],
+                    "book": book,
+                    "file_name": meta["file_name"],
+                    "width": meta["width"],
+                    "height": meta["height"],
+                    "balloon_bboxes": [b["bbox"] for b in b_list],
+                    "text_bboxes": [t["bbox"] for t in t_list],
+                    "char_bboxes": [c["bbox"] for c in c_list],
+                })
+
             if not b_list:
                 continue
             stats["kept_pages"] += 1
-            meta = valid_images[img_id]
-            t_list = texts_by_img.get(img_id, [])
-            for b in b_list:
+
+            for bi_idx, b in enumerate(b_list):
                 bx, by, bw, bh = b["bbox"]
                 bx2, by2 = bx + bw, by + bh
-                # Attach overlapping text RLEs for zero-cost white-out during training
+                # Tight 18px neighborhood box: only directly touching/adjacent sibling balloons can hit 5px dil_own
+                pad_nb = 18.0
+                nx0, ny0, nx1, ny1 = bx - pad_nb, by - pad_nb, bx2 + pad_nb, by2 + pad_nb
                 rel_texts = [
                     t["segmentation"]
                     for t in t_list
                     if t["bbox"][0] < bx2 and (t["bbox"][0] + t["bbox"][2]) > bx
                     and t["bbox"][1] < by2 and (t["bbox"][1] + t["bbox"][3]) > by
+                ]
+                other_balloons = [
+                    ob["segmentation"]
+                    for oj, ob in enumerate(b_list)
+                    if oj != bi_idx
+                    and ob["bbox"][0] < nx1 and (ob["bbox"][0] + ob["bbox"][2]) > nx0
+                    and ob["bbox"][1] < ny1 and (ob["bbox"][1] + ob["bbox"][3]) > ny0
                 ]
                 target_list.append({
                     "image_path": meta["path"],
@@ -765,20 +872,94 @@ def prepare_manga109_and_ms92(hf_token: str) -> Tuple[List[dict], List[dict], Di
                     "bbox": b["bbox"],
                     "balloon_seg": b["segmentation"],
                     "text_segs": rel_texts,
+                    "other_balloon_segs": other_balloons,
                 })
 
     stats["train_balloons"] = len(train_samples)
     stats["val_balloons"] = len(val_samples)
+    stats["train_pages_for_neg"] = len(train_pages)
+    stats["val_pages_for_neg"] = len(val_pages)
+
+    # Sub-second bbox-based hard-negative candidate precomputation (zero RLE decodes! 36px clean exclusion margin!)
+    t_neg = time.time()
+    all_pages = train_pages + val_pages
+    pad2 = max(8, NEG_EXCLUSION_MARGIN_PX // 2)
+
+    def _precompute_one_page_neg(page: dict) -> None:
+        h_img, w_img = int(page["height"]), int(page["width"])
+        h2, w2 = max(2, h_img // 2), max(2, w_img // 2)
+        forb2 = np.zeros((h2, w2), dtype=np.uint8)
+        for bb in page.get("balloon_bboxes", []):
+            x0 = max(0, int(bb[0] * 0.5) - pad2)
+            y0 = max(0, int(bb[1] * 0.5) - pad2)
+            x1 = min(w2, int(math.ceil((bb[0] + bb[2]) * 0.5)) + pad2)
+            y1 = min(h2, int(math.ceil((bb[1] + bb[3]) * 0.5)) + pad2)
+            if x1 > x0 and y1 > y0:
+                forb2[y0:y1, x0:x1] = 1
+        for bb in page.get("text_bboxes", []):
+            x0 = max(0, int(bb[0] * 0.5) - pad2)
+            y0 = max(0, int(bb[1] * 0.5) - pad2)
+            x1 = min(w2, int(math.ceil((bb[0] + bb[2]) * 0.5)) + pad2)
+            y1 = min(h2, int(math.ceil((bb[1] + bb[3]) * 0.5)) + pad2)
+            if x1 > x0 and y1 > y0:
+                forb2[y0:y1, x0:x1] = 1
+
+        char_pts = np.empty((0, 2), dtype=np.int16)
+        char_bboxes = page.get("char_bboxes", [])
+        if char_bboxes:
+            char2 = np.zeros((h2, w2), dtype=np.uint8)
+            for bb in char_bboxes:
+                # 12% inward inset keeps clicks firmly on character face/torso rather than outer bbox corners
+                ix = bb[2] * 0.12
+                iy = bb[3] * 0.12
+                x0 = max(0, int((bb[0] + ix) * 0.5))
+                y0 = max(0, int((bb[1] + iy) * 0.5))
+                x1 = min(w2, int(math.ceil((bb[0] + bb[2] - ix) * 0.5)))
+                y1 = min(h2, int(math.ceil((bb[1] + bb[3] - iy) * 0.5)))
+                if x1 > x0 and y1 > y0:
+                    char2[y0:y1, x0:x1] = 1
+            ys, xs = np.where((char2 > 0) & (forb2 == 0))
+            if len(xs) >= 16:
+                step = max(1, len(xs) // 1024)
+                char_pts = np.stack([xs[::step] * 2, ys[::step] * 2], axis=1).astype(np.int16)
+
+        safe_bg = (forb2 == 0)
+        m2 = min(12, h2 // 4, w2 // 4)
+        if m2 > 0:
+            safe_bg[:m2, :] = False
+            safe_bg[-m2:, :] = False
+            safe_bg[:, :m2] = False
+            safe_bg[:, -m2:] = False
+        bys, bxs = np.where(safe_bg)
+        if len(bxs) >= 16:
+            step = max(1, len(bxs) // 1024)
+            bg_pts = np.stack([bxs[::step] * 2, bys[::step] * 2], axis=1).astype(np.int16)
+        else:
+            bg_pts = np.array([[w_img // 2, h_img // 2]], dtype=np.int16)
+
+        page["char_pts"] = char_pts
+        page["bg_pts"] = bg_pts
+        page.pop("balloon_bboxes", None)
+        page.pop("text_bboxes", None)
+        page.pop("char_bboxes", None)
+
+    for page in all_pages:
+        _precompute_one_page_neg(page)
     print(
         f"==> [DATA] Ready! train_balloons={len(train_samples):,}, val_balloons={len(val_samples):,}, "
+        f"train_pages={len(train_pages):,}, val_pages={len(val_pages):,}, "
+        f"neg_precompute={time.time() - t_neg:.2f}s (margin={NEG_EXCLUSION_MARGIN_PX}px), "
+        f"char_cats={stats['resolved_ms92_categories'].get('char_cats')}, "
         f"polluted_images_filtered={stats['filtered_out_polluted_images']:,}",
         flush=True,
     )
-    return train_samples, val_samples, stats
+    return train_samples, val_samples, train_pages, val_pages, stats
 
 
 # ------------------------------------------------------------------------------
-# 5. Procedural Extreme Bubble Synthesizer (20% Training Mix)
+# 5. Procedural Extreme & Structured Bubble Synthesizer (20% of Positives)
+#    Includes 30% right-angle narration boxes, wedge corners, 25% pure-black bg,
+#    touching sibling pairs with explicit inter_barrier, spiky bursts & thin tails.
 # ------------------------------------------------------------------------------
 
 def synthesize_procedural_extreme_sample(
@@ -786,35 +967,72 @@ def synthesize_procedural_extreme_sample(
     tc_fonts: List[Path],
     rng: random.Random,
     out_size: int = 256,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    force_style: Optional[str] = None,
+    force_bg: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Generate extreme spiky starburst bubbles, razor-thin speech tails, double-linked
-    touching balloons, and borderless floating text balloons with Chinese/Japanese strokes.
-    Returns (rgb_256, gt_mask_256_u8, tap_candidates_mask_u8).
+    Returns (rgb_256, gt_mask_256_u8, tap_candidates_mask_u8, inter_barrier_256_u8).
     """
-    # Background: manga screentone / speedlines / colored panel gradient
-    bg_type = rng.choice(["white", "halftone", "speedlines", "color_panel"])
-    rgb = np.full((out_size, out_size, 3), rng.randint(215, 255), dtype=np.uint8)
-    if bg_type == "halftone":
-        yy, xx = np.mgrid[0:out_size, 0:out_size]
-        step = rng.choice([4, 5, 6])
-        dots = ((xx % step < 2) & (yy % step < 2)).astype(np.uint8)
-        rgb[dots > 0] = rng.randint(60, 140)
-    elif bg_type == "speedlines":
-        for _ in range(rng.randint(25, 60)):
-            x0, y0 = rng.randint(-40, out_size + 40), rng.randint(-40, out_size + 40)
-            ang = rng.uniform(0, 2 * math.pi)
-            x1, y1 = int(x0 + math.cos(ang) * 320), int(y0 + math.sin(ang) * 320)
-            cv2.line(rgb, (x0, y0), (x1, y1), (rng.randint(15, 90),) * 3, rng.randint(1, 3))
-    elif bg_type == "color_panel":
-        c1 = np.array([rng.randint(90, 230), rng.randint(90, 230), rng.randint(90, 230)], dtype=np.float32)
-        c2 = np.array([rng.randint(60, 220), rng.randint(60, 220), rng.randint(60, 220)], dtype=np.float32)
-        t = np.linspace(0, 1, out_size, dtype=np.float32)[:, None, None]
-        grad = np.clip(c1 * (1 - t) + c2 * t, 0, 255).astype(np.uint8)
-        rgb = np.repeat(grad, out_size, axis=1).copy()
+    # Background mix: 25% pure black surrounding white bubble, plus halftone/speedlines/color/white
+    if force_bg is not None:
+        bg_type = force_bg
+    else:
+        r_bg = rng.random()
+        if r_bg < 0.25:
+            bg_type = "pure_black"
+        elif r_bg < 0.48:
+            bg_type = "halftone"
+        elif r_bg < 0.68:
+            bg_type = "speedlines"
+        elif r_bg < 0.85:
+            bg_type = "color_panel"
+        else:
+            bg_type = "white"
 
-    style = rng.choice(["spiky_burst", "thin_tail", "touching_pair", "open_cloud"])
+    external_dark_mass = np.zeros((out_size, out_size), dtype=np.uint8)
+    if bg_type == "pure_black":
+        rgb = np.full((out_size, out_size, 3), rng.randint(4, 24), dtype=np.uint8)
+        external_dark_mass[:] = 1
+    else:
+        rgb = np.full((out_size, out_size, 3), rng.randint(215, 255), dtype=np.uint8)
+        if bg_type == "halftone":
+            yy, xx = np.mgrid[0:out_size, 0:out_size]
+            step = rng.choice([4, 5, 6])
+            dots = ((xx % step < 2) & (yy % step < 2)).astype(np.uint8)
+            rgb[dots > 0] = rng.randint(55, 135)
+        elif bg_type == "speedlines":
+            for _ in range(rng.randint(25, 60)):
+                x0, y0 = rng.randint(-40, out_size + 40), rng.randint(-40, out_size + 40)
+                ang = rng.uniform(0, 2 * math.pi)
+                x1, y1 = int(x0 + math.cos(ang) * 320), int(y0 + math.sin(ang) * 320)
+                cv2.line(rgb, (x0, y0), (x1, y1), (rng.randint(15, 90),) * 3, rng.randint(1, 3))
+        elif bg_type == "color_panel":
+            c1 = np.array([rng.randint(90, 230), rng.randint(90, 230), rng.randint(90, 230)], dtype=np.float32)
+            c2 = np.array([rng.randint(60, 220), rng.randint(60, 220), rng.randint(60, 220)], dtype=np.float32)
+            t = np.linspace(0, 1, out_size, dtype=np.float32)[:, None, None]
+            grad = np.clip(c1 * (1 - t) + c2 * t, 0, 255).astype(np.uint8)
+            rgb = np.repeat(grad, out_size, axis=1).copy()
+
+    # 30% right-angle/double-line rectangular narration boxes, plus wedge_corner, touching_pair, spiky, thin_tail, open_cloud
+    if force_style is not None:
+        style = force_style
+    else:
+        r_st = rng.random()
+        if r_st < 0.30:
+            style = "rect_narration"
+        elif r_st < 0.46:
+            style = "wedge_corner"
+        elif r_st < 0.64:
+            style = "touching_pair"
+        elif r_st < 0.78:
+            style = "spiky_burst"
+        elif r_st < 0.90:
+            style = "thin_tail"
+        else:
+            style = "open_cloud"
+
     gt = np.zeros((out_size, out_size), dtype=np.uint8)
+    other_mask = np.zeros((out_size, out_size), dtype=np.uint8)
 
     def draw_spiky_poly(cx: float, cy: float, rx: float, ry: float, spikes: int) -> np.ndarray:
         pts = []
@@ -832,12 +1050,52 @@ def synthesize_procedural_extreme_sample(
     fill_col = (rng.randint(242, 255),) * 3
     thick = rng.randint(2, 4)
 
-    if style == "spiky_burst":
+    if style == "rect_narration":
+        # Crisp 90-degree single-line or double-line rectangular narration box
+        w_box = int(rng.uniform(76, 168))
+        h_box = int(rng.uniform(86, 184))
+        x0 = max(14, min(out_size - w_box - 14, int(cx - w_box * 0.5)))
+        y0 = max(14, min(out_size - h_box - 14, int(cy - h_box * 0.5)))
+        x1, y1 = x0 + w_box, y0 + h_box
+        cv2.rectangle(rgb, (x0, y0), (x1, y1), fill_col, -1)
+        cv2.rectangle(rgb, (x0, y0), (x1, y1), border_col, thick)
+        if rng.random() < 0.45:
+            # Double-line narration frame
+            inset = thick + rng.randint(3, 5)
+            if x1 - x0 > inset * 2 + 24 and y1 - y0 > inset * 2 + 24:
+                cv2.rectangle(rgb, (x0 + inset, y0 + inset), (x1 - inset, y1 - inset), border_col, max(1, thick - 1))
+        # Exact crisp 90-degree mask (include own thin border only)
+        pad_b = max(1, thick // 2)
+        cv2.rectangle(gt, (max(0, x0 - pad_b), max(0, y0 - pad_b)), (min(out_size - 1, x1 + pad_b), min(out_size - 1, y1 + pad_b)), 1, -1)
+    elif style == "wedge_corner":
+        # Bubble tucked tightly into a sharp panel-frame corner with thick black gutter/frame outside
+        corner = rng.choice(["tl", "tr", "bl", "br"])
+        fx0, fy0 = rng.randint(26, 48), rng.randint(26, 48)
+        fx1, fy1 = out_size - rng.randint(26, 48), out_size - rng.randint(26, 48)
+        # White paper outside panel + thick black panel border
+        panel_inner = np.zeros((out_size, out_size), dtype=np.uint8)
+        panel_inner[fy0:fy1, fx0:fx1] = 1
+        rgb[panel_inner == 0] = rng.randint(242, 255)
+        frame_t = rng.randint(3, 6)
+        cv2.rectangle(rgb, (fx0, fy0), (fx1, fy1), (rng.randint(0, 22),) * 3, frame_t)
+        # Draw a clipped oval wedged strictly into the chosen corner of the panel
+        bx = fx0 + int(rx * 0.72) if "l" in corner else fx1 - int(rx * 0.72)
+        by = fy0 + int(ry * 0.72) if "t" in corner else fy1 - int(ry * 0.72)
+        raw_b = np.zeros((out_size, out_size), dtype=np.uint8)
+        cv2.ellipse(raw_b, (bx, by), (int(rx * 0.95), int(ry * 0.95)), 0, 0, 360, 1, -1)
+        gt = (raw_b & panel_inner).astype(np.uint8)
+        rgb[gt > 0] = fill_col
+        cnts, _ = cv2.findContours(gt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(rgb, cnts, -1, border_col, thick)
+        cv2.drawContours(gt, cnts, -1, 1, max(2, thick))
+        # Mark thick panel border just outside wedge as external barrier
+        cv2.rectangle(external_dark_mass, (fx0, fy0), (fx1, fy1), 1, frame_t + 2)
+    elif style == "spiky_burst":
         poly = draw_spiky_poly(cx, cy, rx, ry, rng.randint(10, 18))
         cv2.fillPoly(rgb, [poly], fill_col)
         cv2.polylines(rgb, [poly], True, border_col, thick)
         cv2.fillPoly(gt, [poly], 1)
-        cv2.polylines(gt, [poly], True, 1, thick + 1)
+        cv2.polylines(gt, [poly], True, 1, max(2, thick))
     elif style == "thin_tail":
         cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, fill_col, -1)
         cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, -1)
@@ -849,55 +1107,68 @@ def synthesize_procedural_extreme_sample(
         tri = np.array([base1, base2, tip], dtype=np.int32)
         cv2.fillPoly(rgb, [tri], fill_col)
         cv2.fillPoly(gt, [tri], 1)
-        # Draw merged outline using contour of gt
         cnts, _ = cv2.findContours(gt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         cv2.drawContours(rgb, cnts, -1, border_col, thick)
-        cv2.drawContours(gt, cnts, -1, 1, thick + 1)
+        cv2.drawContours(gt, cnts, -1, 1, max(2, thick))
     elif style == "touching_pair":
-        # Two adjacent bubbles; ONLY primary belongs to GT!
-        off = rng.choice([-1, 1]) * (rx * 1.45)
+        # Two adjacent bubbles separated by crisp 1-2px shared black border; ONLY primary belongs to GT!
+        off = rng.choice([-1, 1]) * (rx * rng.uniform(1.32, 1.55))
         cx2 = cx + off
         cy2 = cy + rng.uniform(-18, 18)
-        cv2.ellipse(rgb, (int(cx2), int(cy2)), (int(rx * 0.85), int(ry * 0.85)), 0, 0, 360, fill_col, -1)
-        cv2.ellipse(rgb, (int(cx2), int(cy2)), (int(rx * 0.85), int(ry * 0.85)), 0, 0, 360, border_col, thick)
+        rx2, ry2 = int(rx * 0.85), int(ry * 0.85)
+        cv2.ellipse(rgb, (int(cx2), int(cy2)), (rx2, ry2), 0, 0, 360, fill_col, -1)
+        cv2.ellipse(rgb, (int(cx2), int(cy2)), (rx2, ry2), 0, 0, 360, border_col, thick)
+        cv2.ellipse(other_mask, (int(cx2), int(cy2)), (rx2, ry2), 0, 0, 360, 1, -1)
         cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, fill_col, -1)
         cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, border_col, thick)
         cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, -1)
-        cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, thick + 1)
+        cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, max(2, thick))
+        other_mask &= (1 - gt)
     else:
-        # Open cloud / semi-broken oval
         cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, fill_col, -1)
         cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, -1)
         for seg_start in range(0, 360, 90):
             if rng.random() < 0.72:
                 cv2.ellipse(rgb, (int(cx), int(cy)), (int(rx), int(ry)), 0, seg_start, seg_start + 62, border_col, thick)
-        cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, thick + 1)
+        cv2.ellipse(gt, (int(cx), int(cy)), (int(rx), int(ry)), 0, 0, 360, 1, max(2, thick))
 
     rgb, text_mask = render_chinese_scanlation_in_crop(rgb, gt, np.zeros_like(gt), sc_fonts, tc_fonts, rng)
-    return rgb, gt, text_mask
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    dil_own = cv2.dilate(gt, k5)
+    dil_other = cv2.dilate(other_mask, k5) if other_mask.any() else other_mask
+    ext_mass = external_dark_mass & (1 - gt)
+    inter_barrier = (((dil_own & dil_other) | (dil_own & ext_mass)) & (1 - gt)).astype(np.uint8)
+    return rgb, gt, text_mask, inter_barrier
 
 
 # ------------------------------------------------------------------------------
-# 6. Training & Validation Datasets (55% Chinese Scanlation + Hard Cases)
+# 6. Training & Validation Datasets (Positive + 18% Hard Negative Mix)
 # ------------------------------------------------------------------------------
 
-class MangaBubbleInstanceDataset(Dataset):
+class MangaBubbleV2Dataset(Dataset):
     def __init__(
         self,
         samples: List[dict],
+        pages: List[dict],
         sc_fonts: List[Path],
         tc_fonts: List[Path],
         is_train: bool = True,
         epoch_length: Optional[int] = None,
         force_zh_prob: Optional[float] = None,
         force_hard_prob: Optional[float] = None,
+        neg_ratio: float = NEG_SAMPLE_RATIO,
+        only_neg: bool = False,
         out_size: int = OUT_SIZE,
     ):
         self.samples = samples
+        self.pages = pages
         self.sc_fonts = sc_fonts
         self.tc_fonts = tc_fonts
         self.is_train = is_train
-        self.epoch_length = epoch_length if epoch_length is not None else len(samples)
+        self.only_neg = only_neg
+        self.neg_ratio = 1.0 if only_neg else (neg_ratio if is_train else 0.0)
+        self.epoch_length = epoch_length if epoch_length is not None else (len(pages) if only_neg else len(samples))
         self.force_zh_prob = force_zh_prob
         self.force_hard_prob = force_hard_prob
         self.out_size = out_size
@@ -909,7 +1180,7 @@ class MangaBubbleInstanceDataset(Dataset):
         self.grid_x = xx
         self.grid_y = yy
         self._page_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
-        self._page_cache_max = 192
+        self._page_cache_max = 128
 
     def _read_page_rgb(self, path: str) -> np.ndarray:
         cached = self._page_cache.get(path)
@@ -928,7 +1199,85 @@ class MangaBubbleInstanceDataset(Dataset):
     def __len__(self) -> int:
         return self.epoch_length
 
-    def _build_real_crop(self, item: dict, rng: random.Random) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _build_hard_negative_crop(self, idx: int, rng: random.Random) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+        """
+        Sample a hard-negative non-bubble illustration click (GT = all zeros):
+        - Uses precomputed safe coordinates outside 15px dilated `balloon | text` exclusion zone (0ms RLE cost).
+        - 70% targeted onto MS92 character (`face` + `body`) masks; 30% onto background/screentone.
+        - 18% of train negatives inject clean-white non-bubble distractors (empty white shirt/panel gutter/geometric box)
+          so the network cannot shortcut "clean white = bubble, real scanned JP = negative".
+        """
+        page = self.pages[rng.randint(0, len(self.pages) - 1)] if self.is_train else self.pages[idx % len(self.pages)]
+        rgb = self._read_page_rgb(page["image_path"])
+        h_img, w_img = rgb.shape[:2]
+
+        char_pts = page["char_pts"]
+        bg_pts = page["bg_pts"]
+        if len(char_pts) > 0 and rng.random() < 0.70:
+            pick = rng.randint(0, len(char_pts) - 1)
+            px, py = int(char_pts[pick, 0]), int(char_pts[pick, 1])
+        else:
+            pick = rng.randint(0, len(bg_pts) - 1)
+            px, py = int(bg_pts[pick, 0]), int(bg_pts[pick, 1])
+        min_side = float(min(w_img, h_img))
+        span = max(64, int(round(rng.uniform(min_side / 6.0, min_side * 0.55))))
+        # Place tap near center with realistic jitter inside [0.22, 0.78] of crop
+        cx = px + rng.uniform(-0.24, 0.24) * span
+        cy = py + rng.uniform(-0.24, 0.24) * span
+        rx0 = int(round(cx - span * 0.5))
+        ry0 = int(round(cy - span * 0.5))
+        rx1, ry1 = rx0 + span, ry0 + span
+
+        crop_rgb = np.full((span, span, 3), 255, dtype=np.uint8)
+        sx0, sy0 = max(0, rx0), max(0, ry0)
+        sx1, sy1 = min(w_img, rx1), min(h_img, ry1)
+        if sx1 > sx0 and sy1 > sy0:
+            crop_rgb[sy0 - ry0:sy1 - ry0, sx0 - rx0:sx1 - rx0] = rgb[sy0:sy1, sx0:sx1]
+
+        crop_rgb = cv2.resize(crop_rgb, (self.out_size, self.out_size), interpolation=cv2.INTER_AREA)
+        tx = float(np.clip((px - rx0) * (self.out_size / float(span)), 8.0, self.out_size - 9.0))
+        ty = float(np.clip((py - ry0) * (self.out_size / float(span)), 8.0, self.out_size - 9.0))
+
+        if self.is_train:
+            # 18% clean-white non-bubble distractor (breaks domain shortcut vs whited-out ZH scanlations)
+            if rng.random() < 0.18:
+                itx, ity = int(round(tx)), int(round(ty))
+                if rng.random() < 0.5:
+                    # Bright clean-white background/gutter strip with panel frame edge (NO speech text!)
+                    bw_d, bh_d = rng.randint(50, 140), rng.randint(50, 140)
+                    x0d = max(0, itx - bw_d // 2)
+                    y0d = max(0, ity - bh_d // 2)
+                    x1d = min(self.out_size, x0d + bw_d)
+                    y1d = min(self.out_size, y0d + bh_d)
+                    crop_rgb[y0d:y1d, x0d:x1d] = rng.randint(245, 255)
+                    # Draw subtle comic hatching/linework across it so it's clearly illustration/background
+                    for _ in range(rng.randint(3, 8)):
+                        lx0 = rng.randint(x0d, max(x0d, x1d - 1))
+                        ly0 = rng.randint(y0d, max(y0d, y1d - 1))
+                        lx1 = rng.randint(0, self.out_size - 1)
+                        ly1 = rng.randint(0, self.out_size - 1)
+                        cv2.line(crop_rgb, (lx0, ly0), (lx1, ly1), (rng.randint(30, 110),) * 3, rng.randint(1, 2))
+                else:
+                    # Lift bright highlights gently like clean digital manga pages
+                    crop_rgb = np.clip((crop_rgb.astype(np.float32) - 10.0) * 1.08 + 14.0, 0, 255).astype(np.uint8)
+            if rng.random() < 0.35:
+                tint = np.array([rng.randint(215, 255), rng.randint(210, 255), rng.randint(195, 250)], dtype=np.float32)
+                crop_rgb = np.clip(crop_rgb.astype(np.float32) * (tint / 255.0), 0, 255).astype(np.uint8)
+            if rng.random() < 0.40:
+                q = rng.randint(40, 78)
+                ok, enc = cv2.imencode(".jpg", cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), q])
+                if ok:
+                    dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+                    if dec is not None:
+                        crop_rgb = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
+            if rng.random() < 0.30:
+                crop_rgb = np.fliplr(crop_rgb).copy()
+                tx = float(self.out_size - 1) - tx
+
+        zero = np.zeros((self.out_size, self.out_size), dtype=np.uint8)
+        return crop_rgb, zero, zero, tx, ty
+
+    def _build_real_crop(self, item: dict, rng: random.Random) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         rgb = self._read_page_rgb(item["image_path"])
         h_img, w_img = rgb.shape[:2]
 
@@ -937,7 +1286,6 @@ class MangaBubbleInstanceDataset(Dataset):
             inst_mask = cv2.resize(inst_mask, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
 
         bx, by, bbw, bbh = item["bbox"]
-        # Use local bbox slice to find exact tight mask bounds instead of scanning full 1654x1170 array
         sx_b0 = max(0, int(math.floor(bx)) - 4)
         sy_b0 = max(0, int(math.floor(by)) - 4)
         sx_b1 = min(w_img, int(math.ceil(bx + bbw)) + 4)
@@ -955,17 +1303,45 @@ class MangaBubbleInstanceDataset(Dataset):
             y0, y1 = sy_b0 + int(ys.min()), sy_b0 + int(ys.max()) + 1
         bw, bh = max(8, x1 - x0), max(8, y1 - y0)
 
-        # 1. Include bubble's own 3px black outline & speech tail into GT sticker mask (local window only!)
-        pad_gt = 8
+        # 1. Adaptive framing jitter tuned to Stage-1/Stage-2 runtime crop distribution ([1.15, 2.35], +-0.25)
+        scale_mul = rng.uniform(1.15, 2.35) if self.is_train else 1.48
+        span = max(32, int(max(bw, bh) * scale_mul))
+        cx = (x0 + x1) * 0.5 + (rng.uniform(-0.25, 0.25) * bw if self.is_train else 0.0)
+        cy = (y0 + y1) * 0.5 + (rng.uniform(-0.25, 0.25) * bh if self.is_train else 0.0)
+        rx0, ry0 = int(round(cx - span * 0.5)), int(round(cy - span * 0.5))
+        rx1, ry1 = rx0 + span, ry0 + span
+
+        # 2. v2 Thin-shell GT tightly bounded around target balloon (+-16px; 9x faster morph than full crop!)
+        pad_gt = 16
         gx0, gy0 = max(0, x0 - pad_gt), max(0, y0 - pad_gt)
         gx1, gy1 = min(w_img, x1 + pad_gt), min(h_img, y1 + pad_gt)
         sub_gray = cv2.cvtColor(rgb[gy0:gy1, gx0:gx1], cv2.COLOR_RGB2GRAY)
         sub_inst = inst_mask[gy0:gy1, gx0:gx1]
-        dark_ink = (sub_gray < 148).astype(np.uint8)
-        dilated = cv2.dilate(sub_inst, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        sub_sticker_gt = np.clip(sub_inst | (dilated & dark_ink), 0, 1).astype(np.uint8)
 
-        # Decode overlapping text masks inside the local window ONLY (no full-page allocation!)
+        sub_other = np.zeros((gy1 - gy0, gx1 - gx0), dtype=np.uint8)
+        for oseg in item.get("other_balloon_segs", []):
+            om = decode_coco_rle(oseg, h_img, w_img)
+            if om.shape == (h_img, w_img):
+                sub_other |= om[gy0:gy1, gx0:gx1]
+        sub_other &= (1 - sub_inst)
+
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        ext_dark = ((sub_gray < 145) & (sub_inst == 0)).astype(np.uint8)
+        thick_dark_mass = cv2.dilate(cv2.erode(ext_dark, k5), k3)
+
+        dark_ink = (sub_gray < 148).astype(np.uint8)
+        dil7 = cv2.dilate(sub_inst, k7)
+        dil3 = cv2.dilate(sub_inst, k3)
+        # Snap cleanly to outer edge of own black border (k7) on clear sides; tighten to 1px (k3) along thick dark hair; exclude sibling balloons
+        own_rim = (((dil7 & (1 - thick_dark_mass)) | dil3) & dark_ink & (1 - sub_other)).astype(np.uint8)
+        sub_sticker_gt = np.clip(sub_inst | own_rim, 0, 1).astype(np.uint8)
+
+        dil_own = cv2.dilate(sub_sticker_gt, k5)
+        dil_other = cv2.dilate(sub_other, k5) if sub_other.any() else sub_other
+        sub_barrier = (((dil_own & dil_other) | (dil_own & thick_dark_mass)) & (1 - sub_sticker_gt)).astype(np.uint8)
+
         sub_txt = np.zeros((gy1 - gy0, gx1 - gx0), dtype=np.uint8)
         for tseg in item.get("text_segs", []):
             tm = decode_coco_rle(tseg, h_img, w_img)
@@ -973,34 +1349,30 @@ class MangaBubbleInstanceDataset(Dataset):
                 sub_txt |= tm[gy0:gy1, gx0:gx1]
         sub_txt &= sub_inst
 
-        # 2. Adaptive framing jitter
-        scale_mul = rng.uniform(1.26, 2.12) if self.is_train else 1.48
-        span = max(32, int(max(bw, bh) * scale_mul))
-        cx = (x0 + x1) * 0.5 + (rng.uniform(-0.18, 0.18) * bw if self.is_train else 0.0)
-        cy = (y0 + y1) * 0.5 + (rng.uniform(-0.18, 0.18) * bh if self.is_train else 0.0)
-        rx0, ry0 = int(round(cx - span * 0.5)), int(round(cy - span * 0.5))
-        rx1, ry1 = rx0 + span, ry0 + span
-
         crop_rgb = np.full((span, span, 3), 255, dtype=np.uint8)
         crop_gt = np.zeros((span, span), dtype=np.uint8)
         crop_txt = np.zeros((span, span), dtype=np.uint8)
+        crop_bar = np.zeros((span, span), dtype=np.uint8)
+
         sx0, sy0 = max(0, rx0), max(0, ry0)
         sx1, sy1 = min(w_img, rx1), min(h_img, ry1)
         if sx1 > sx0 and sy1 > sy0:
             crop_rgb[sy0 - ry0:sy1 - ry0, sx0 - rx0:sx1 - rx0] = rgb[sy0:sy1, sx0:sx1]
-        # Copy local GT & text slices directly into crop without full-page arrays
         ix0, iy0 = max(gx0, rx0), max(gy0, ry0)
         ix1, iy1 = min(gx1, rx1), min(gy1, ry1)
         if ix1 > ix0 and iy1 > iy0:
             crop_gt[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = sub_sticker_gt[iy0 - gy0:iy1 - gy0, ix0 - gx0:ix1 - gx0]
             crop_txt[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = sub_txt[iy0 - gy0:iy1 - gy0, ix0 - gx0:ix1 - gx0]
+            crop_bar[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = sub_barrier[iy0 - gy0:iy1 - gy0, ix0 - gx0:ix1 - gx0]
 
         crop_rgb = cv2.resize(crop_rgb, (self.out_size, self.out_size), interpolation=cv2.INTER_AREA)
         crop_gt = (cv2.resize(crop_gt.astype(np.float32), (self.out_size, self.out_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
         crop_txt = (cv2.resize(crop_txt.astype(np.float32), (self.out_size, self.out_size), interpolation=cv2.INTER_LINEAR) >= 0.35).astype(np.uint8)
+        crop_bar = (cv2.resize(crop_bar.astype(np.float32), (self.out_size, self.out_size), interpolation=cv2.INTER_LINEAR) >= 0.25).astype(np.uint8)
+        crop_bar &= (1 - crop_gt)
 
-        # 3. Redline #2: 55% Chinese scanlation white-out & vertical/horizontal SC/TC re-typesetting
-        zh_prob = self.force_zh_prob if self.force_zh_prob is not None else (0.55 if self.is_train else 0.0)
+        # 3. Balanced Chinese scanlation white-out & vertical/horizontal SC/TC re-typesetting (keeps >=42% real JP positives)
+        zh_prob = self.force_zh_prob if self.force_zh_prob is not None else (ZH_SCANLATION_RATIO if self.is_train else 0.0)
         if rng.random() < zh_prob:
             crop_rgb, rendered_zh_mask = render_chinese_scanlation_in_crop(
                 crop_rgb, crop_gt, crop_txt, self.sc_fonts, self.tc_fonts, rng
@@ -1040,9 +1412,11 @@ class MangaBubbleInstanceDataset(Dataset):
                     region = crop_rgb[bar_y:bar_y + bar_h].astype(np.float32)
                     crop_rgb[bar_y:bar_y + bar_h] = np.clip(region * (1.0 - alpha_b) + bar_col * alpha_b, 0, 255).astype(np.uint8)
 
-            # 4c. Inverted dark thought-bubble (15% train only)
+            # 4c. v2 FIX: Inverted dark thought-bubble ONLY inside eroded interior (keeps white page outside white!)
             if self.is_train and rng.random() < 0.15:
-                crop_rgb = 255 - crop_rgb
+                inner_inv = cv2.erode(crop_gt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+                if inner_inv.any():
+                    crop_rgb = np.where(inner_inv[:, :, None] > 0, (255 - crop_rgb), crop_rgb)
 
             # 4d. JPEG Q40..Q75 compression artifacts (40% train)
             if self.is_train and rng.random() < 0.40:
@@ -1053,25 +1427,30 @@ class MangaBubbleInstanceDataset(Dataset):
                     if dec is not None:
                         crop_rgb = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
 
-            # Horizontal flip (train only — keep Chinese strokes readable on eval; flip only 25% on train)
             if self.is_train and rng.random() < 0.25:
                 crop_rgb = np.fliplr(crop_rgb).copy()
                 crop_gt = np.fliplr(crop_gt).copy()
                 tap_text_mask = np.fliplr(tap_text_mask).copy()
+                crop_bar = np.fliplr(crop_bar).copy()
 
-        return crop_rgb, crop_gt, tap_text_mask
+        return crop_rgb, crop_gt, tap_text_mask, crop_bar
 
-    def get_sample_components(self, idx: int) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    def get_sample_components(self, idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, bool]:
+        """Returns (rgb, gt, inter_barrier, tx, ty, is_neg)."""
         rng = random if self.is_train else random.Random(SEED * 1009 + idx)
-        if self.is_train and rng.random() < PROCEDURAL_RATIO:
-            crop_rgb, crop_gt, tap_text_mask = synthesize_procedural_extreme_sample(
+
+        if self.only_neg or (self.neg_ratio > 0.0 and self.pages and rng.random() < self.neg_ratio):
+            rgb, zero_gt, zero_bar, tx, ty = self._build_hard_negative_crop(idx, rng)
+            return rgb, zero_gt, zero_bar, tx, ty, True
+
+        if self.is_train and rng.random() < PROCEDURAL_RATIO_OF_POS:
+            crop_rgb, crop_gt, tap_text_mask, crop_bar = synthesize_procedural_extreme_sample(
                 self.sc_fonts, self.tc_fonts, rng, self.out_size
             )
         else:
             item = self.samples[rng.randint(0, len(self.samples) - 1)] if self.is_train else self.samples[idx % len(self.samples)]
-            crop_rgb, crop_gt, tap_text_mask = self._build_real_crop(item, rng)
+            crop_rgb, crop_gt, tap_text_mask, crop_bar = self._build_real_crop(item, rng)
 
-        # Redline #2: 70% tap seed directly on rendered/original text stroke pixels!
         eroded_fg = cv2.erode(crop_gt, np.ones((5, 5), np.uint8))
         fg_mask = eroded_fg if eroded_fg.any() else crop_gt
         text_inside = (tap_text_mask > 0) & (fg_mask > 0)
@@ -1091,44 +1470,98 @@ class MangaBubbleInstanceDataset(Dataset):
             else:
                 tx, ty = self.out_size * 0.5, self.out_size * 0.5
 
-        return crop_rgb, crop_gt, tx, ty
+        return crop_rgb, crop_gt, crop_bar, tx, ty, False
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        crop_rgb, crop_gt, tx, ty = self.get_sample_components(idx)
-        tap_map = np.exp(-((self.grid_x - tx) ** 2 + (self.grid_y - ty) ** 2) / (2.0 * TAP_SIGMA * TAP_SIGMA))
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        crop_rgb, crop_gt, crop_bar, tx, ty, is_neg = self.get_sample_components(idx)
+        tap_map = compute_dual_scale_tap_map(self.grid_x, self.grid_y, tx, ty)
         inp = np.zeros((4, self.out_size, self.out_size), dtype=np.float32)
         inp[0:3] = crop_rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
         inp[3] = tap_map
         target = crop_gt[None, :, :].astype(np.float32)
-        return torch.from_numpy(inp), torch.from_numpy(target)
+        barrier = crop_bar[None, :, :].astype(np.float32)
+        neg_flag = np.float32(1.0 if is_neg else 0.0)
+        return (
+            torch.from_numpy(inp),
+            torch.from_numpy(target),
+            torch.from_numpy(barrier),
+            torch.tensor(neg_flag, dtype=torch.float32),
+        )
 
 
 # ------------------------------------------------------------------------------
-# 7. Boundary-Aware Dice + BCE Loss & Classic Flood Baseline + Fast Guided Filter
+# 7. Multi-Task v2 Loss + Classic Flood Baseline + Fast Guided Filter
 # ------------------------------------------------------------------------------
 
-def bubble_segmentation_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+def bubble_v2_multitask_loss(
+    logits: torch.Tensor,
+    aux_boundary_logits: torch.Tensor,
+    targets: torch.Tensor,
+    inter_barrier: torch.Tensor,
+    is_neg: torch.Tensor,
+    neg_peak_weight: float = 0.06,
+) -> torch.Tensor:
+    """
+    0.35 * weighted_BCE + 0.35 * SoftDice + 0.16 * MainBoundaryDice + 0.08 * AuxBoundaryLoss + neg_peak_weight * SmoothNegPeakPenalty
+    Directly optimizes differentiable 3x3 morphological boundary F1 on main probs while enforcing barrier & negative rejection.
+    """
     with torch.no_grad():
-        dil = F.max_pool2d(targets, kernel_size=5, stride=1, padding=2)
-        ero = -F.max_pool2d(-targets, kernel_size=5, stride=1, padding=2)
-        boundary = (dil - ero).clamp(0.0, 1.0)
-        weights = 1.0 + 2.5 * boundary
+        dil = F.max_pool2d(targets, kernel_size=3, stride=1, padding=1)
+        ero = -F.max_pool2d(-targets, kernel_size=3, stride=1, padding=1)
+        boundary_3x3 = (dil - ero).clamp(0.0, 1.0)
+        neg_4d = is_neg.view(-1, 1, 1, 1)
+        weights = 1.0 + 3.0 * boundary_3x3 + 6.0 * inter_barrier + 0.6 * neg_4d
 
     bce = F.binary_cross_entropy_with_logits(logits, targets, weight=weights)
     probs = torch.sigmoid(logits)
+
+    # SoftDice computed over positive samples so all-zero negatives don't dilute Dice gradients
+    pos_mask = 1.0 - is_neg
     inter = (probs * targets).sum(dim=(1, 2, 3))
     denom = probs.sum(dim=(1, 2, 3)) + targets.sum(dim=(1, 2, 3)) + 1.0
-    dice = 1.0 - (2.0 * inter + 1.0) / denom
-    return 0.55 * bce + 0.45 * dice.mean()
+    dice_per = 1.0 - (2.0 * inter + 1.0) / denom
+    pos_count = pos_mask.sum()
+    soft_dice = (dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else dice_per.mean() * 0.0
+
+    # Differentiable 3x3 morphological boundary SoftDice directly on main probs (direct surrogate of val 3x3 bF1!)
+    pred_bd = (F.max_pool2d(probs, 3, 1, 1) - (-F.max_pool2d(-probs, 3, 1, 1))).clamp(0.0, 1.0)
+    mb_inter = (pred_bd * boundary_3x3).sum(dim=(1, 2, 3))
+    mb_denom = pred_bd.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
+    mb_dice_per = 1.0 - (2.0 * mb_inter + 1.0) / mb_denom
+    main_boundary_dice = (mb_dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else mb_dice_per.mean() * 0.0
+
+    # Auxiliary 3x3 boundary head (pos-weighted BCE + SoftDice so 2% positive contour ring carries strong gradient)
+    aux_w = 1.0 + 9.0 * boundary_3x3
+    aux_bce = F.binary_cross_entropy_with_logits(aux_boundary_logits, boundary_3x3, weight=aux_w)
+    aux_probs = torch.sigmoid(aux_boundary_logits)
+    ab_inter = (aux_probs * boundary_3x3).sum(dim=(1, 2, 3))
+    ab_denom = aux_probs.sum(dim=(1, 2, 3)) + boundary_3x3.sum(dim=(1, 2, 3)) + 1.0
+    ab_dice_per = 1.0 - (2.0 * ab_inter + 1.0) / ab_denom
+    aux_dice = (ab_dice_per * pos_mask).sum() / pos_count.clamp_min(1.0) if pos_count > 0 else ab_dice_per.mean() * 0.0
+    aux_boundary_loss = 0.5 * aux_bce + 0.5 * aux_dice
+
+    # Smooth negative peak probability penalty (60% hard max + 40% top-32 mean)
+    flat_probs = probs.flatten(1)
+    peak_max = flat_probs.amax(dim=1)
+    top32_mean = flat_probs.topk(32, dim=1).values.mean(dim=1)
+    neg_err = 0.6 * (peak_max ** 2) + 0.4 * (top32_mean ** 2)
+    neg_count = is_neg.sum()
+    neg_peak_penalty = (is_neg * neg_err).sum() / neg_count.clamp_min(1.0) if neg_count > 0 else neg_err.mean() * 0.0
+
+    return (
+        0.35 * bce
+        + 0.35 * soft_dice
+        + 0.16 * main_boundary_dice
+        + 0.08 * aux_boundary_loss
+        + float(neg_peak_weight) * neg_peak_penalty
+    )
 
 
 def classic_flood_baseline(rgb: np.ndarray, tx: float, ty: float) -> np.ndarray:
-    """Traditional Sauvola/threshold flood-fill baseline for comparison in gallery & metrics."""
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape
     bright = (gray >= 175).astype(np.uint8)
     sx, sy = int(np.clip(round(tx), 0, w - 1)), int(np.clip(round(ty), 0, h - 1))
-    # Search nearest bright pixel within 12px if tap landed directly on dark text stroke
     if bright[sy, sx] == 0:
         found = False
         for rad in range(1, 13):
@@ -1145,25 +1578,21 @@ def classic_flood_baseline(rgb: np.ndarray, tx: float, ty: float) -> np.ndarray:
     mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
     cv2.floodFill(ff, mask, (sx, sy), 2)
     region = (ff == 2).astype(np.uint8)
-    # Fill internal holes (text strokes)
     inv = (1 - region).astype(np.uint8)
     m2 = np.zeros((h + 2, w + 2), dtype=np.uint8)
     cv2.floodFill(inv, m2, (0, 0), 2)
     filled = np.where(inv == 2, 0, 1).astype(np.uint8)
-    # Absorb 2px black border
     dil = cv2.dilate(filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     return np.clip(filled | (dil & (gray < 145).astype(np.uint8)), 0, 1).astype(np.uint8)
 
 
 def fast_guided_filter_ref(guide_luma01: np.ndarray, prob: np.ndarray, r: int = 4, eps: float = 1e-3) -> np.ndarray:
-    """Bit-exact float32 reference matching C++17 `guidedFilterSnapMaskToNativeCrop`."""
-    h, w = guide_luma01.shape
+    """Bit-exact float32 reference matching C++17 & TS BT.709 guided filter."""
     g = guide_luma01.astype(np.float32)
     p = prob.astype(np.float32)
 
     def box2d(src: np.ndarray) -> np.ndarray:
         inv = np.float32(1.0 / (2 * r + 1))
-        # Clamp-to-edge padded separable box filter
         pad_x = np.pad(src, ((0, 0), (r, r)), mode="edge")
         cs_x = np.cumsum(np.pad(pad_x, ((0, 0), (1, 0)), mode="constant"), axis=1, dtype=np.float64)
         tmp = ((cs_x[:, 2 * r + 1:] - cs_x[:, :-2 * r - 1]) * float(inv)).astype(np.float32)
@@ -1187,7 +1616,7 @@ def fast_guided_filter_ref(guide_luma01: np.ndarray, prob: np.ndarray, r: int = 
 
 
 # ------------------------------------------------------------------------------
-# 8. Exact .mabm Export + Disk Reload + 4-Operator Bit-Exact Reference Forward
+# 8. Exact .mabm v2 Export + Disk Reload + Bit-Exact Reference Forward
 # ------------------------------------------------------------------------------
 
 def fold_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> Tuple[np.ndarray, np.ndarray]:
@@ -1203,16 +1632,19 @@ def fold_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> Tuple[np.ndarray, np.nd
 
 
 def unpack_fp16_u16_array(u16: np.ndarray) -> np.ndarray:
-    """IEEE-754 float16 -> float32 identical to C++17 `unpackFp16` and TS `unpackFp16ToFloat32`."""
     return u16.view(np.float16).astype(np.float32)
 
 
-def load_mabm_from_disk(path: Path) -> Tuple[np.ndarray, np.ndarray, int]:
+def load_mabm_v2_from_disk(path: Path) -> Tuple[np.ndarray, np.ndarray, int]:
     raw = path.read_bytes()
-    assert len(raw) == 215772, f"Invalid .mabm size: {len(raw)}"
+    assert len(raw) == MABM_FILE_BYTES, f"Invalid .mabm v2 size: {len(raw)} != {MABM_FILE_BYTES}"
     magic, ver, arch, inp_sz, w_cnt, b_cnt, crc = struct.unpack("<4sIIIIII", raw[:28])
-    assert magic == b"MABM" and ver == 1 and arch == 1 and inp_sz == 256
-    assert w_cnt == 103924 and b_cnt == 1965
+    assert magic == b"MABM" and ver == MABM_VERSION and arch == MABM_ARCH_ID and inp_sz == OUT_SIZE, (
+        f"Invalid .mabm v2 header: magic={magic!r} ver={ver} arch={arch} inp={inp_sz}"
+    )
+    assert w_cnt == MABM_WEIGHT_COUNT and b_cnt == MABM_BIAS_COUNT, (
+        f"Unexpected v2 counts: w={w_cnt} b={b_cnt}"
+    )
     payload = raw[64:]
     actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
     assert actual_crc == crc, f"CRC mismatch: 0x{actual_crc:08x} != 0x{crc:08x}"
@@ -1223,11 +1655,7 @@ def load_mabm_from_disk(path: Path) -> Tuple[np.ndarray, np.ndarray, int]:
 
 
 def ref_bilinear_up2x(x: np.ndarray) -> np.ndarray:
-    """
-    Exact 2x bilinear upsampling locked by Redline #3:
-      src = clamp((dst + 0.5) * 0.5 - 0.5, 0, H - 1)
-    Input/Output shape: [C, H, W] -> [C, 2H, 2W] float32.
-    """
+    """Exact 2x bilinear upsampling: src = clamp((dst + 0.5) * 0.5 - 0.5, 0, H - 1)."""
     c, h, w = x.shape
     oh, ow = h * 2, w * 2
     sy = np.clip((np.arange(oh, dtype=np.float32) + 0.5) * 0.5 - 0.5, 0.0, float(h - 1))
@@ -1247,24 +1675,37 @@ def ref_bilinear_up2x(x: np.ndarray) -> np.ndarray:
     return out
 
 
-def ref_conv2d(x: np.ndarray, w: np.ndarray, b: np.ndarray, stride: int, pad: int, groups: int, act: str) -> np.ndarray:
+def ref_silu(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(x, -80.0, 80.0)
+    return (xc / (1.0 + np.exp(-xc))).astype(np.float32)
+
+
+def ref_conv2d(
+    x: np.ndarray,
+    w: np.ndarray,
+    b: np.ndarray,
+    stride: int,
+    pad: int,
+    groups: int,
+    act: str,
+    dilation: int = 1,
+) -> np.ndarray:
     xt = torch.from_numpy(x[None].astype(np.float32))
     wt = torch.from_numpy(w.astype(np.float32))
     bt = torch.from_numpy(b.astype(np.float32))
-    yt = F.conv2d(xt, wt, bt, stride=stride, padding=pad, groups=groups)
+    yt = F.conv2d(xt, wt, bt, stride=stride, padding=pad, dilation=dilation, groups=groups)
+    arr = yt[0].numpy().astype(np.float32)
     if act == "silu":
-        yt = yt / (1.0 + torch.exp(-yt))
-    elif act == "sigmoid":
-        yt = 1.0 / (1.0 + torch.exp(-yt))
-    return yt[0].numpy().astype(np.float32)
+        return ref_silu(arr)
+    if act == "sigmoid":
+        xc = np.clip(arr, -80.0, 80.0)
+        return (1.0 / (1.0 + np.exp(-xc))).astype(np.float32)
+    return arr
 
 
-def run_mabm_disk_reference_forward(mabm_path: Path, inp_4x256x256: np.ndarray) -> np.ndarray:
-    """
-    Replays the exact 14-stage BubbleMicroUNet from unpacked FP16->FP32 .mabm disk weights
-    using the locked 4 operators (Conv3x3, DWConv3x3, Conv1x1, ref_bilinear_up2x).
-    """
-    weights, biases, _ = load_mabm_from_disk(mabm_path)
+def run_mabm_v2_disk_reference_forward(mabm_path: Path, inp_4x256x256: np.ndarray) -> np.ndarray:
+    """Replays exact 10-stage / 33-conv BubbleMicroUNet v2 strictly from disk-reloaded FP16->FP32 .mabm."""
+    weights, biases, _ = load_mabm_v2_from_disk(mabm_path)
     wi = 0
     bi = 0
 
@@ -1277,79 +1718,112 @@ def run_mabm_disk_reference_forward(mabm_path: Path, inp_4x256x256: np.ndarray) 
         bi += b_len
         return w, b
 
-    def ds_block(x: np.ndarray, in_c: int, out_c: int, stride: int) -> np.ndarray:
+    def ds_conv(x: np.ndarray, in_c: int, out_c: int, stride: int) -> np.ndarray:
         dw_w, dw_b = take((in_c, 1, 3, 3), in_c)
         pw_w, pw_b = take((out_c, in_c, 1, 1), out_c)
         y = ref_conv2d(x, dw_w, dw_b, stride=stride, pad=1, groups=in_c, act="silu")
         return ref_conv2d(y, pw_w, pw_b, stride=1, pad=0, groups=1, act="silu")
 
-    sw, sb = take((24, 4, 3, 3), 24)
-    x0 = ref_conv2d(inp_4x256x256, sw, sb, stride=2, pad=1, groups=1, act="silu")
-    s1 = ds_block(x0, 24, 24, 1)
-    s2 = ds_block(ds_block(s1, 24, 48, 2), 48, 48, 1)
-    s3 = ds_block(ds_block(s2, 48, 96, 2), 96, 96, 1)
-    b = ds_block(ds_block(ds_block(s3, 96, 128, 2), 128, 128, 1), 128, 128, 1)
+    def ds_res(x: np.ndarray, ch: int, dilation: int = 1) -> np.ndarray:
+        dw_w, dw_b = take((ch, 1, 3, 3), ch)
+        pw_w, pw_b = take((ch, ch, 1, 1), ch)
+        y = ref_conv2d(x, dw_w, dw_b, stride=1, pad=dilation, dilation=dilation, groups=ch, act="silu")
+        h = ref_conv2d(y, pw_w, pw_b, stride=1, pad=0, groups=1, act="none")
+        return ref_silu(x + h)
 
-    u3 = ds_block(np.concatenate([ref_bilinear_up2x(b), s3], axis=0), 128 + 96, 96, 1)
-    u2 = ds_block(np.concatenate([ref_bilinear_up2x(u3), s2], axis=0), 96 + 48, 48, 1)
-    u1 = ds_block(np.concatenate([ref_bilinear_up2x(u2), s1], axis=0), 48 + 24, 24, 1)
+    # 1. enc0 (256)
+    e0w, e0b = take((16, 4, 3, 3), 16)
+    s0 = ds_res(ref_conv2d(inp_4x256x256, e0w, e0b, stride=1, pad=1, groups=1, act="silu"), 16, dilation=1)
+    # 2. enc1 (128)
+    s1 = ds_res(ds_conv(s0, 16, 24, stride=2), 24, dilation=1)
+    # 3. enc2 (64)
+    s2 = ds_res(ds_conv(s1, 24, 48, stride=2), 48, dilation=1)
+    # 4. enc3 (32)
+    s3 = ds_res(ds_conv(s2, 48, 96, stride=2), 96, dilation=1)
+    # 5. bot (16)
+    b = ds_res(ds_res(ds_conv(s3, 96, 128, stride=2), 128, dilation=1), 128, dilation=2)
+    # 6..8. decoder
+    u3 = ds_conv(np.concatenate([ref_bilinear_up2x(b), s3], axis=0), 224, 96, stride=1)
+    u2 = ds_conv(np.concatenate([ref_bilinear_up2x(u3), s2], axis=0), 144, 48, stride=1)
+    u1 = ds_conv(np.concatenate([ref_bilinear_up2x(u2), s1], axis=0), 72, 24, stride=1)
+    # 9. refine256
     up0 = ref_bilinear_up2x(u1)
-    ref_out = ds_block(np.concatenate([up0, inp_4x256x256], axis=0), 24 + 4, 16, 1)
-    hw, hb = take((1, 16, 1, 1), 1)
-    prob = ref_conv2d(ref_out, hw, hb, stride=1, pad=0, groups=1, act="sigmoid")
+    rpw, rpb = take((24, 44, 1, 1), 24)
+    r = ref_conv2d(np.concatenate([up0, s0, inp_4x256x256], axis=0), rpw, rpb, stride=1, pad=0, groups=1, act="silu")
+    feat256 = ds_res(ds_res(r, 24, dilation=1), 24, dilation=1)
+    # 10. head
+    hw, hb = take((1, 24, 1, 1), 1)
+    prob = ref_conv2d(feat256, hw, hb, stride=1, pad=0, groups=1, act="sigmoid")
     assert wi == len(weights) and bi == len(biases), f"Cursor mismatch: {wi}/{len(weights)}, {bi}/{len(biases)}"
     return prob[0]
 
 
-def build_analytic_golden_input() -> np.ndarray:
+def build_analytic_golden_input_v2() -> np.ndarray:
     """
-    Pure analytic 256x256x4 fixture (ZERO OpenCV antialiasing dependency!)
-    so C++17, TypeScript, and Python reconstruct the exact same input tensor bit-for-bit:
-      - Background RGB = 255
-      - Analytic oval outline: center=(128, 124), rx=72, ry=92; pixel is black (0,0,0)
-        where 0.94 <= ((x-128)/72)^2 + ((y-124)/92)^2 <= 1.06
-      - Analytic vertical speech strokes inside bubble: dark gray (20,20,20) for two columns
-        (106 <= x <= 114 or 138 <= x <= 146) and (74 <= y <= 172) and ((y - 74) % 14 < 10)
-      - Tap Gaussian channel: exp(-((x - 128)^2 + (y - 124)^2) / (2 * 28^2))
+    Pure analytic 256x256x4 v2 fixture (ZERO OpenCV antialiasing dependency!)
+    with dual-scale tap heatmap (0.60*G(sigma=10) + 0.40*G(sigma=30)) so Python / C++17 / TS
+    reconstruct the exact same input tensor bit-for-bit.
     """
     yy, xx = np.meshgrid(np.arange(256, dtype=np.float32), np.arange(256, dtype=np.float32), indexing="ij")
     canvas = np.full((256, 256, 3), 255, dtype=np.uint8)
     dist2 = ((xx - 128.0) / 72.0) ** 2 + ((yy - 124.0) / 92.0) ** 2
     ring = (dist2 >= 0.94) & (dist2 <= 1.06)
     canvas[ring] = (0, 0, 0)
-    strokes = (((xx >= 106) & (xx <= 114)) | ((xx >= 138) & (xx <= 146))) & (yy >= 74) & (yy <= 172) & (((yy.astype(np.int32) - 74) % 14) < 10)
+    strokes = (
+        (((xx >= 106) & (xx <= 114)) | ((xx >= 138) & (xx <= 146)))
+        & (yy >= 74) & (yy <= 172)
+        & (((yy.astype(np.int32) - 74) % 14) < 10)
+    )
     canvas[strokes] = (20, 20, 20)
-    tap = np.exp(-((xx - 128.0) ** 2 + (yy - 124.0) ** 2) / (2.0 * 28.0 * 28.0)).astype(np.float32)
+    tap = compute_dual_scale_tap_map(xx, yy, 128.0, 124.0)
     inp = np.zeros((4, 256, 256), dtype=np.float32)
     inp[0:3] = canvas.transpose(2, 0, 1).astype(np.float32) / 255.0
     inp[3] = tap
     return inp
 
 
-def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: Path) -> Dict[str, Any]:
+def export_mabm_v2_and_golden(model: BubbleMicroUNetV2, out_mabm: Path, out_golden: Path) -> Dict[str, Any]:
     raw = model.module if hasattr(model, "module") else model
     raw.eval()
 
     w_list: List[np.ndarray] = []
     b_list: List[np.ndarray] = []
 
-    sw, sb = fold_conv_bn(raw.stem_conv, raw.stem_bn)
-    w_list.append(sw.astype(np.float16).ravel())
-    b_list.append(sb.astype(np.float32).ravel())
+    def emit_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> None:
+        wf, bf = fold_conv_bn(conv, bn)
+        w_list.append(wf.astype(np.float16).ravel())
+        b_list.append(bf.astype(np.float32).ravel())
 
-    blocks = [
-        raw.enc1, raw.down2, raw.enc2, raw.down3, raw.enc3,
-        raw.down4, raw.bot1, raw.bot2,
-        raw.dec3, raw.dec2, raw.dec1, raw.refine,
-    ]
-    for blk in blocks:
-        dw_w, dw_b = fold_conv_bn(blk.dw, blk.dw_bn)
-        pw_w, pw_b = fold_conv_bn(blk.pw, blk.pw_bn)
-        w_list.append(dw_w.astype(np.float16).ravel())
-        b_list.append(dw_b.astype(np.float32).ravel())
-        w_list.append(pw_w.astype(np.float16).ravel())
-        b_list.append(pw_b.astype(np.float32).ravel())
+    def emit_ds(blk: nn.Module) -> None:
+        emit_conv_bn(blk.dw, blk.dw_bn)
+        emit_conv_bn(blk.pw, blk.pw_bn)
 
+    # Exact sequential order matching run_mabm_v2_disk_reference_forward / C++17 / TS:
+    # 1. enc0
+    emit_conv_bn(raw.enc0_conv, raw.enc0_bn)
+    emit_ds(raw.enc0_res)
+    # 2. enc1
+    emit_ds(raw.down1)
+    emit_ds(raw.enc1_res)
+    # 3. enc2
+    emit_ds(raw.down2)
+    emit_ds(raw.enc2_res)
+    # 4. enc3
+    emit_ds(raw.down3)
+    emit_ds(raw.enc3_res)
+    # 5. bot
+    emit_ds(raw.down4)
+    emit_ds(raw.bot1_res)
+    emit_ds(raw.bot2_res)
+    # 6..8. decoder
+    emit_ds(raw.dec3)
+    emit_ds(raw.dec2)
+    emit_ds(raw.dec1)
+    # 9. refine256
+    emit_conv_bn(raw.refine_proj, raw.refine_proj_bn)
+    emit_ds(raw.refine_res1)
+    emit_ds(raw.refine_res2)
+    # 10. head (aux_boundary_head intentionally omitted!)
     hw = raw.head.weight.detach().cpu().float().numpy().astype(np.float16).ravel()
     hb = raw.head.bias.detach().cpu().float().numpy().astype(np.float32).ravel()
     w_list.append(hw)
@@ -1357,22 +1831,30 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
 
     all_w_fp16 = np.concatenate(w_list)
     all_b_fp32 = np.concatenate(b_list)
-    assert all_w_fp16.size == 103924, f"Unexpected weight count: {all_w_fp16.size}"
-    assert all_b_fp32.size == 1965, f"Unexpected bias count: {all_b_fp32.size}"
+    assert all_w_fp16.size == MABM_WEIGHT_COUNT, f"Unexpected weight count: {all_w_fp16.size} != {MABM_WEIGHT_COUNT}"
+    assert all_b_fp32.size == MABM_BIAS_COUNT, f"Unexpected bias count: {all_b_fp32.size} != {MABM_BIAS_COUNT}"
 
     payload = all_w_fp16.astype("<f2").tobytes() + all_b_fp32.astype("<f4").tobytes()
     crc = zlib.crc32(payload) & 0xFFFFFFFF
-    header = struct.pack("<4sIIIIII36x", b"MABM", 1, 1, 256, all_w_fp16.size, all_b_fp32.size, crc)
+    header = struct.pack(
+        "<4sIIIIII36x",
+        b"MABM",
+        MABM_VERSION,
+        MABM_ARCH_ID,
+        OUT_SIZE,
+        all_w_fp16.size,
+        all_b_fp32.size,
+        crc,
+    )
     assert len(header) == 64
     out_mabm.write_bytes(header + payload)
-    assert out_mabm.stat().st_size == 215772
-    print(f"[OK] Wrote {out_mabm} ({out_mabm.stat().st_size:,} bytes, CRC32=0x{crc:08x})", flush=True)
+    assert out_mabm.stat().st_size == MABM_FILE_BYTES, f"Size mismatch: {out_mabm.stat().st_size} != {MABM_FILE_BYTES}"
+    print(f"[OK] Wrote {out_mabm} ({out_mabm.stat().st_size:,} bytes, v{MABM_VERSION}/arch{MABM_ARCH_ID}, CRC32=0x{crc:08x})", flush=True)
 
-    # REDLINE #3: Reload FP16->FP32 strictly from disk .mabm and run exact 4-op reference forward!
-    analytic_inp = build_analytic_golden_input()
-    prob_disk_ref = run_mabm_disk_reference_forward(out_mabm, analytic_inp)
+    # Disk-reload bit-exact reference forward
+    analytic_inp = build_analytic_golden_input_v2()
+    prob_disk_ref = run_mabm_v2_disk_reference_forward(out_mabm, analytic_inp)
 
-    # Cross-check PyTorch FP32 forward vs disk FP16-reloaded forward drift
     with torch.no_grad():
         dev = next(raw.parameters()).device
         prob_pt = torch.sigmoid(raw(torch.from_numpy(analytic_inp[None]).to(dev)))[0, 0].cpu().numpy()
@@ -1382,7 +1864,6 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
 
     grid16 = np.floor(prob_disk_ref[8::16, 8::16] * 255.0 + 0.5).astype(int).tolist()
 
-    # Also export a deterministic 64x64 Fast Guided Filter golden checkpoint
     gy, gx = np.meshgrid(np.arange(64, dtype=np.float32), np.arange(64, dtype=np.float32), indexing="ij")
     gf_dist2 = ((gx - 32.0) / 18.0) ** 2 + ((gy - 32.0) / 22.0) ** 2
     gf_guide = np.where((gf_dist2 >= 0.85) & (gf_dist2 <= 1.15), 0.05, 0.96).astype(np.float32)
@@ -1391,14 +1872,19 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
     gf_grid8 = gf_out[4::8, 4::8].astype(int).tolist()
 
     golden = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "modelFile": out_mabm.name,
-        "modelBytes": 215772,
+        "modelBytes": MABM_FILE_BYTES,
+        "version": MABM_VERSION,
+        "arch": MABM_ARCH_ID,
+        "weightCount": MABM_WEIGHT_COUNT,
+        "biasCount": MABM_BIAS_COUNT,
         "crc32Hex": f"{crc:08x}",
         "upsampleRule": "src = clamp((dst + 0.5) * 0.5 - 0.5, 0, H - 1)",
+        "tapRule": "0.60 * exp(-d^2/(2*10^2)) + 0.40 * exp(-d^2/(2*30^2))",
         "fp16ReloadMaxAbsDriftVsFp32": round(max_fp16_drift, 6),
         "fixture": {
-            "kind": "analytic_oval_strokes_v1",
+            "kind": "analytic_oval_strokes_v2",
             "inputSize": 256,
             "ellipseCenter": [128, 124],
             "ellipseAxes": [72, 92],
@@ -1409,7 +1895,10 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
             "strokeDashOn": 10,
             "strokeValue": 20,
             "tapSeed": [128.0, 124.0],
-            "sigma": 28.0,
+            "sigmaNear": TAP_SIGMA_NEAR,
+            "sigmaFar": TAP_SIGMA_FAR,
+            "weightNear": TAP_WEIGHT_NEAR,
+            "weightFar": TAP_WEIGHT_FAR,
             "expectedGrid16x16U8": grid16,
             "expectedForegroundArea": int((prob_disk_ref >= 0.5).sum()),
         },
@@ -1421,7 +1910,7 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
         },
     }
     out_golden.write_text(json.dumps(golden, indent=2) + "\n", encoding="utf-8")
-    print(f"[OK] Wrote bit-exact FP16-reloaded golden vector {out_golden}", flush=True)
+    print(f"[OK] Wrote bit-exact FP16-reloaded v2 golden vector {out_golden}", flush=True)
     return {
         "crc32Hex": f"{crc:08x}",
         "fp16_max_abs_drift": max_fp16_drift,
@@ -1430,31 +1919,94 @@ def export_mabm_and_golden(model: BubbleMicroUNet, out_mabm: Path, out_golden: P
     }
 
 
+def run_preflight_architecture_selftest(device: torch.device) -> None:
+    """2-second preflight check before downloading 3.3 GB datasets: verifies exact 221,508 B export & reload parity."""
+    print("==> [PREFLIGHT] Verifying BubbleMicroUNetV2 33-op topology & 221,508 B export/reload...", flush=True)
+    m = BubbleMicroUNetV2().to(device)
+    x = torch.randn(2, 4, 256, 256, device=device)
+    logits, aux = m(x, return_aux=True)
+    assert logits.shape == (2, 1, 256, 256) and aux.shape == (2, 1, 256, 256)
+    tgt = (torch.rand(2, 1, 256, 256, device=device) > 0.5).float()
+    bar = (torch.rand(2, 1, 256, 256, device=device) > 0.9).float()
+    neg = torch.tensor([0.0, 1.0], device=device)
+    loss = bubble_v2_multitask_loss(logits, aux, tgt, bar, neg)
+    loss.backward()
+    tmp_m = TMP_DIR / "_preflight_test.mabm"
+    tmp_g = TMP_DIR / "_preflight_test.json"
+    info = export_mabm_v2_and_golden(m, tmp_m, tmp_g)
+    tmp_m.unlink(missing_ok=True)
+    tmp_g.unlink(missing_ok=True)
+    assert info["fp16_max_abs_drift"] < 0.02, f"Unexpected FP16 preflight drift: {info}"
+    print(f"    [OK] Preflight passed! exact {MABM_FILE_BYTES:,} B, drift={info['fp16_max_abs_drift']:.6f}", flush=True)
+
+
 # ------------------------------------------------------------------------------
-# 9. Evaluation & Redline #4 Visual Inspection Gallery (12 JP + 8 ZH/Color)
+# 9. Evaluation (Pos mIoU + 3x3 Boundary F1 + Hard-Neg Peak Prob) & 24-Row Gallery
 # ------------------------------------------------------------------------------
 
 @torch.no_grad()
-def evaluate_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float]:
+def evaluate_pos_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float, float]:
+    """Returns (mean_iou, mean_3x3_bf1, empty_collapse_rate)."""
     model.eval()
     ious: List[float] = []
     bf1s: List[float] = []
-    for inp, tgt in loader:
+    empties: List[float] = []
+    for inp, tgt, _bar, _neg in loader:
         inp = inp.to(device, non_blocking=True)
         tgt = tgt.to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
             logits = model(inp)
         probs = (torch.sigmoid(logits) >= 0.5).float()
+        pred_area = probs.sum(dim=(1, 2, 3))
+        empties.extend((pred_area < 32.0).float().cpu().tolist())
         inter = (probs * tgt).sum(dim=(1, 2, 3))
         union = ((probs + tgt) > 0.5).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
         ious.extend((inter / union).cpu().tolist())
-        # Boundary F1 within 3x3 morphological ring
         p_dil = F.max_pool2d(probs, 3, 1, 1) - (-F.max_pool2d(-probs, 3, 1, 1))
         t_dil = F.max_pool2d(tgt, 3, 1, 1) - (-F.max_pool2d(-tgt, 3, 1, 1))
         b_inter = (p_dil * t_dil).sum(dim=(1, 2, 3))
         b_den = p_dil.sum(dim=(1, 2, 3)) + t_dil.sum(dim=(1, 2, 3)) + 1e-6
         bf1s.extend((2.0 * b_inter / b_den).cpu().tolist())
-    return float(np.mean(ious)), float(np.mean(bf1s))
+    return float(np.mean(ious)), float(np.mean(bf1s)), float(np.mean(empties))
+
+
+@torch.no_grad()
+def recalibrate_bn_stats(model: nn.Module, loader: DataLoader, device: torch.device, max_batches: int = 40) -> None:
+    """Recompute exact BatchNorm running_mean/running_var for EMA weights before export."""
+    momenta: Dict[nn.Module, Optional[float]] = {}
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.reset_running_stats()
+            momenta[m] = m.momentum
+            m.momentum = None  # exact cumulative average
+    model.train()
+    seen = 0
+    for inp, _tgt, _bar, _neg in loader:
+        inp = inp.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            _ = model(inp)
+        seen += 1
+        if seen >= max_batches:
+            break
+    for m, mom in momenta.items():
+        m.momentum = mom
+    model.eval()
+
+
+@torch.no_grad()
+def evaluate_neg_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float]:
+    """Returns (mean_max_prob_neg, fp_rate_at_0.5)."""
+    model.eval()
+    max_probs: List[float] = []
+    for inp, _tgt, _bar, _neg in loader:
+        inp = inp.to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            logits = model(inp)
+        probs = torch.sigmoid(logits)
+        peaks = probs.amax(dim=(1, 2, 3))
+        max_probs.extend(peaks.cpu().tolist())
+    arr = np.array(max_probs, dtype=np.float32)
+    return float(arr.mean()), float((arr >= 0.5).mean())
 
 
 def make_checkerboard(h: int, w: int, cell: int = 12) -> np.ndarray:
@@ -1472,32 +2024,59 @@ def composite_on_checker(rgb: np.ndarray, alpha_u8: np.ndarray) -> np.ndarray:
     return np.clip(rgb.astype(np.float32) * a + bg * (1.0 - a), 0, 255).astype(np.uint8)
 
 
-def generate_val_cutout_gallery(
+def generate_val_cutout_gallery_v2(
     mabm_path: Path,
-    val_jp_ds: MangaBubbleInstanceDataset,
-    val_zh_ds: MangaBubbleInstanceDataset,
-    val_hard_ds: MangaBubbleInstanceDataset,
+    val_jp_ds: MangaBubbleV2Dataset,
+    val_zh_ds: MangaBubbleV2Dataset,
+    val_hard_ds: MangaBubbleV2Dataset,
+    val_neg_ds: MangaBubbleV2Dataset,
+    sc_fonts: List[Path],
+    tc_fonts: List[Path],
     out_png: Path,
 ) -> Dict[str, float]:
     """
-    Generate Redline #4 visual inspection gallery using ACTUAL disk-reloaded .mabm weights!
-    Contains 12 JP hard validation cases + 8 ZH/Color scanlation validation cases (20 rows x 4 cols).
+    24-row visual inspection gallery using ACTUAL disk-reloaded bubble_micro_unet_v2.mabm weights:
+      - 6 real JP val balloons
+      - 4 hard JP/dark-hair/gap/color balloons
+      - 6 ZH scanlation val balloons
+      - 4 synthetic targeted stress rows (rect narration, touching pair, black bg, wedge corner)
+      - 4 hard negative character face/hair/clothes rejection rows
     """
-    rows_spec: List[Tuple[str, MangaBubbleInstanceDataset, int]] = []
-    # Pick 8 diverse JP + 4 JP hard-gap/color = 12 JP/Hard cases, plus 8 ZH/Color cases
-    for i in range(8):
-        rows_spec.append((f"JP-{i+1:02d}", val_jp_ds, i * 37 + 3))
+    rows: List[Tuple[str, np.ndarray, np.ndarray, float, float, bool]] = []
+    for i in range(6):
+        rgb, gt, _bar, tx, ty, is_neg = val_jp_ds.get_sample_components(i * 37 + 3)
+        rows.append((f"JP-{i+1:02d}", rgb, gt, tx, ty, is_neg))
     for i in range(4):
-        rows_spec.append((f"JP-Hard-{i+1:02d}", val_hard_ds, i * 41 + 11))
-    for i in range(8):
-        rows_spec.append((f"ZH-Scan-{i+1:02d}", val_zh_ds, i * 29 + 5))
+        rgb, gt, _bar, tx, ty, is_neg = val_hard_ds.get_sample_components(i * 41 + 11)
+        rows.append((f"JP-Hard-{i+1:02d}", rgb, gt, tx, ty, is_neg))
+    for i in range(6):
+        rgb, gt, _bar, tx, ty, is_neg = val_zh_ds.get_sample_components(i * 29 + 5)
+        rows.append((f"ZH-Scan-{i+1:02d}", rgb, gt, tx, ty, is_neg))
+
+    synth_rng = random.Random(SEED + 2026)
+    for tag, st, bg in (
+        ("Synth-Rect", "rect_narration", "halftone"),
+        ("Synth-Touch", "touching_pair", "speedlines"),
+        ("Synth-BlackBg", "thin_tail", "pure_black"),
+        ("Synth-Wedge", "wedge_corner", "halftone"),
+    ):
+        rgb, gt, txt, _bar = synthesize_procedural_extreme_sample(sc_fonts, tc_fonts, synth_rng, OUT_SIZE, force_style=st, force_bg=bg)
+        ys, xs = np.where((txt > 0) & (gt > 0))
+        if len(xs) == 0:
+            ys, xs = np.where(gt > 0)
+        tx, ty = float(xs.mean()) if len(xs) else 128.0, float(ys.mean()) if len(ys) else 128.0
+        rows.append((tag, rgb, gt, tx, ty, False))
+
+    for i in range(4):
+        rgb, gt, _bar, tx, ty, is_neg = val_neg_ds.get_sample_components(i * 17 + 2)
+        rows.append((f"NEG-Char-{i+1:02d}", rgb, gt, tx, ty, True))
 
     yy, xx = np.meshgrid(np.arange(OUT_SIZE, dtype=np.float32), np.arange(OUT_SIZE, dtype=np.float32), indexing="ij")
     tile_sz = 224
     pad = 8
     header_h = 34
     cols = 4
-    n_rows = len(rows_spec)
+    n_rows = len(rows)
     grid_w = cols * tile_sz + (cols + 1) * pad
     grid_h = header_h + n_rows * (tile_sz + 24 + pad) + pad
     canvas = np.full((grid_h, grid_w, 3), 248, dtype=np.uint8)
@@ -1505,7 +2084,7 @@ def generate_val_cutout_gallery(
     col_titles = [
         "1. Input Crop + Tap (Red +)",
         "2. Classic Flood Baseline",
-        "3. BubbleMicroUNet (.mabm)",
+        "3. BubbleMicroUNet v2 (.mabm)",
         "4. Guided-Filter Cutout",
     ]
     for ci, title in enumerate(col_titles):
@@ -1514,40 +2093,44 @@ def generate_val_cutout_gallery(
 
     classic_ious: List[float] = []
     unet_ious: List[float] = []
+    neg_peaks: List[float] = []
 
-    for r_idx, (tag, ds, sample_idx) in enumerate(rows_spec):
-        rgb, gt, tx, ty = ds.get_sample_components(sample_idx)
-        tap_map = np.exp(-((xx - tx) ** 2 + (yy - ty) ** 2) / (2.0 * TAP_SIGMA * TAP_SIGMA)).astype(np.float32)
+    for r_idx, (tag, rgb, gt, tx, ty, is_neg) in enumerate(rows):
+        tap_map = compute_dual_scale_tap_map(xx, yy, tx, ty)
         inp = np.zeros((4, OUT_SIZE, OUT_SIZE), dtype=np.float32)
         inp[0:3] = rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
         inp[3] = tap_map
 
-        prob = run_mabm_disk_reference_forward(mabm_path, inp)
-        guide = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        prob = run_mabm_v2_disk_reference_forward(mabm_path, inp)
+        # BT.709 guide luma matching v2 C++ & TS
+        guide = (0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]).astype(np.float32) / 255.0
         snapped_u8 = fast_guided_filter_ref(guide, prob, r=4, eps=1e-3)
         classic_bin = classic_flood_baseline(rgb, tx, ty)
 
-        pred_bin = (snapped_u8 >= 128).astype(np.uint8)
-        u_iou = float((pred_bin & gt).sum()) / float(max(1, (pred_bin | gt).sum()))
-        c_iou = float((classic_bin & gt).sum()) / float(max(1, (classic_bin | gt).sum()))
-        unet_ious.append(u_iou)
-        classic_ious.append(c_iou)
-
-        # Col 1: Input + Tap cross
         c1 = rgb.copy()
         itx, ity = int(round(tx)), int(round(ty))
         cv2.drawMarker(c1, (itx, ity), (235, 30, 30), cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
-        # Col 2: Classic flood on checkerboard
         c2 = composite_on_checker(rgb, classic_bin * 255)
-        # Col 3: UNet soft probability heatmap
         heat = cv2.applyColorMap(np.clip(prob * 255.0, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
         c3 = cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)
-        # Col 4: Final Guided Filter die-cut sticker on checkerboard
         c4 = composite_on_checker(rgb, snapped_u8)
 
+        if is_neg:
+            pk = float(prob.max())
+            neg_peaks.append(pk)
+            label_txt = f"{tag} | NEG REJECT max_prob={pk:.4f} (cutout_px={(snapped_u8 >= 128).sum()})"
+            label_col = (20, 120, 40) if pk < 0.25 else (195, 30, 30)
+        else:
+            pred_bin = (snapped_u8 >= 128).astype(np.uint8)
+            u_iou = float((pred_bin & gt).sum()) / float(max(1, (pred_bin | gt).sum()))
+            c_iou = float((classic_bin & gt).sum()) / float(max(1, (classic_bin | gt).sum()))
+            unet_ious.append(u_iou)
+            classic_ious.append(c_iou)
+            label_txt = f"{tag} | Classic IoU={c_iou:.3f} -> UNet-v2+GF IoU={u_iou:.3f}"
+            label_col = (20, 20, 24)
+
         y_top = header_h + r_idx * (tile_sz + 24 + pad)
-        label_txt = f"{tag} | Classic IoU={c_iou:.3f} -> UNet+GF IoU={u_iou:.3f}"
-        cv2.putText(canvas, label_txt, (pad + 2, y_top + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (20, 20, 24), 1, cv2.LINE_AA)
+        cv2.putText(canvas, label_txt, (pad + 2, y_top + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.48, label_col, 1, cv2.LINE_AA)
         for ci, img_tile in enumerate((c1, c2, c3, c4)):
             x_left = pad + ci * (tile_sz + pad)
             resized = cv2.resize(img_tile, (tile_sz, tile_sz), interpolation=cv2.INTER_AREA)
@@ -1556,18 +2139,21 @@ def generate_val_cutout_gallery(
 
     cv2.imwrite(str(out_png), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
     print(
-        f"[OK] Saved inspection gallery {out_png} ({out_png.stat().st_size:,} B) | "
-        f"gallery Classic mIoU={np.mean(classic_ious):.4f} vs UNet+GF mIoU={np.mean(unet_ious):.4f}",
+        f"[OK] Saved 24-row v2 inspection gallery {out_png} ({out_png.stat().st_size:,} B) | "
+        f"pos Classic={np.mean(classic_ious):.4f} -> UNet-v2+GF={np.mean(unet_ious):.4f} | "
+        f"neg gallery mean_max_prob={np.mean(neg_peaks):.4f}",
         flush=True,
     )
     return {
         "gallery_classic_miou": round(float(np.mean(classic_ious)), 4),
         "gallery_unet_gf_miou": round(float(np.mean(unet_ious)), 4),
+        "gallery_neg_mean_max_prob": round(float(np.mean(neg_peaks)), 4),
+        "gallery_rows": n_rows,
     }
 
 
 # ------------------------------------------------------------------------------
-# 10. Main Training Orchestrator (Dual T4 DataParallel + AMP + EMA)
+# 10. Main Training Orchestrator (L4/A100/T4 Auto-Batch + AMP + Warmup + EMA)
 # ------------------------------------------------------------------------------
 
 def seed_worker(worker_id: int) -> None:
@@ -1577,150 +2163,264 @@ def seed_worker(worker_id: int) -> None:
     np.random.seed(wseed)
 
 
+def resolve_batch_size(device: torch.device) -> int:
+    env_bs = os.environ.get("MA_BATCH_SIZE", "").strip()
+    if env_bs:
+        return int(env_bs)
+    if device.type == "cuda":
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if vram_gb >= 35.0:
+            return 128
+        if vram_gb >= 20.0:
+            return 96  # NVIDIA L4 24 GB VRAM sweet spot for full-res 256x256 enc0 + refine256
+        return 64      # Safe for T4 16 GB VRAM
+    return 32
+
+
 def main() -> int:
     t_all = time.time()
     n_gpu = torch.cuda.device_count()
     device = torch.device("cuda" if n_gpu > 0 else "cpu")
-    print(f"==> [INIT] PyTorch {torch.__version__}, GPUs={n_gpu}, device={device}", flush=True)
+    batch_size = resolve_batch_size(device)
+    print(f"==> [INIT] BubbleMicroUNet v2 Trainer | PyTorch {torch.__version__}, GPUs={n_gpu}, device={device}, batch={batch_size}", flush=True)
     for gi in range(n_gpu):
-        print(f"    GPU[{gi}]: {torch.cuda.get_device_name(gi)}", flush=True)
+        props = torch.cuda.get_device_properties(gi)
+        print(f"    GPU[{gi}]: {props.name} ({props.total_memory / (1024**3):.1f} GiB VRAM)", flush=True)
+
+    # 2-second preflight check BEFORE spending time downloading datasets
+    run_preflight_architecture_selftest(device)
 
     hf_token = load_hf_token()
     sc_fonts, tc_fonts = prepare_verified_chinese_fonts()
-    train_samples, val_samples, data_stats = prepare_manga109_and_ms92(hf_token)
+    train_samples, val_samples, train_pages, val_pages, data_stats = prepare_manga109_and_ms92(hf_token)
 
-    train_ds = MangaBubbleInstanceDataset(
-        train_samples, sc_fonts, tc_fonts, is_train=True, epoch_length=SAMPLES_PER_EPOCH
+    train_ds = MangaBubbleV2Dataset(
+        train_samples, train_pages, sc_fonts, tc_fonts,
+        is_train=True, epoch_length=SAMPLES_PER_EPOCH, neg_ratio=NEG_SAMPLE_RATIO,
     )
-    val_jp_ds = MangaBubbleInstanceDataset(
-        val_samples, sc_fonts, tc_fonts, is_train=False, epoch_length=min(800, len(val_samples)), force_zh_prob=0.0, force_hard_prob=0.0
+    val_jp_ds = MangaBubbleV2Dataset(
+        val_samples, val_pages, sc_fonts, tc_fonts,
+        is_train=False, epoch_length=min(800, len(val_samples)), force_zh_prob=0.0, force_hard_prob=0.0, neg_ratio=0.0,
     )
-    val_zh_ds = MangaBubbleInstanceDataset(
-        val_samples, sc_fonts, tc_fonts, is_train=False, epoch_length=min(800, len(val_samples)), force_zh_prob=1.0, force_hard_prob=0.35
+    val_zh_ds = MangaBubbleV2Dataset(
+        val_samples, val_pages, sc_fonts, tc_fonts,
+        is_train=False, epoch_length=min(800, len(val_samples)), force_zh_prob=1.0, force_hard_prob=0.35, neg_ratio=0.0,
     )
-    val_hard_ds = MangaBubbleInstanceDataset(
-        val_samples, sc_fonts, tc_fonts, is_train=False, epoch_length=min(600, len(val_samples)), force_zh_prob=0.5, force_hard_prob=0.90
+    val_hard_ds = MangaBubbleV2Dataset(
+        val_samples, val_pages, sc_fonts, tc_fonts,
+        is_train=False, epoch_length=min(600, len(val_samples)), force_zh_prob=0.5, force_hard_prob=0.90, neg_ratio=0.0,
+    )
+    val_neg_ds = MangaBubbleV2Dataset(
+        val_samples, val_pages, sc_fonts, tc_fonts,
+        is_train=False, epoch_length=min(500, max(200, len(val_pages) * 2)), only_neg=True,
     )
 
     cv2.setNumThreads(1)
-    num_workers = int(os.environ.get("MA_NUM_WORKERS", str(min(8, os.cpu_count() or 4))))
+    num_workers = int(os.environ.get("MA_NUM_WORKERS", str(min(10, os.cpu_count() or 4))))
+    loader_kw: Dict[str, Any] = {"prefetch_factor": 4} if num_workers > 0 else {}
     train_loader = DataLoader(
-        train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=num_workers,
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
         pin_memory=(device.type == "cuda"), drop_last=True, persistent_workers=(num_workers > 0),
-        worker_init_fn=seed_worker,
+        worker_init_fn=seed_worker, **loader_kw,
     )
-    val_jp_loader = DataLoader(val_jp_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
-    val_zh_loader = DataLoader(val_zh_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
-    val_hard_loader = DataLoader(val_hard_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_workers = min(4, num_workers)
+    val_jp_loader = DataLoader(val_jp_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_zh_loader = DataLoader(val_zh_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_hard_loader = DataLoader(val_hard_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
+    val_neg_loader = DataLoader(val_neg_ds, batch_size=batch_size, shuffle=False, num_workers=val_workers, pin_memory=(device.type == "cuda"), worker_init_fn=seed_worker)
 
-    base_model = BubbleMicroUNet().to(device)
+    base_model = BubbleMicroUNetV2().to(device)
     ema_model = copy.deepcopy(base_model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
 
     model: nn.Module = nn.DataParallel(base_model) if n_gpu > 1 else base_model
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=LR * 0.02)
+    total_steps = EPOCHS * len(train_loader)
+    warmup_steps = max(1, len(train_loader))  # 1-epoch linear warmup for 33-op residual U-Net
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_score = -1.0
     best_state: Optional[dict] = None
+    best_metrics_rec: Dict[str, Any] = {}
     history: List[dict] = []
+    global_step = 0
 
-    print(f"==> [TRAIN] Starting {EPOCHS} epochs x {SAMPLES_PER_EPOCH:,} samples (batch={BATCH_SIZE}, lr={LR})...", flush=True)
+    print(f"==> [TRAIN] Starting {EPOCHS} epochs x {SAMPLES_PER_EPOCH:,} samples (batch={batch_size}, lr={LR}, neg={NEG_SAMPLE_RATIO:.0%})...", flush=True)
     for epoch in range(1, EPOCHS + 1):
         t_ep = time.time()
         model.train()
         running_loss = 0.0
         steps = 0
-        for inp, tgt in train_loader:
+        # Curriculum negative peak ramp: 0.01 (ep1) -> 0.06 (ep4..32) so positive bubble shapes form first without JP recall collapse
+        neg_peak_w = 0.06 * min(1.0, max(0.16, (epoch - 1) / 3.0))
+        for inp, tgt, bar, neg_flag in train_loader:
             inp = inp.to(device, non_blocking=True)
             tgt = tgt.to(device, non_blocking=True)
+            bar = bar.to(device, non_blocking=True)
+            neg_flag = neg_flag.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                logits = model(inp)
-                loss = bubble_segmentation_loss(logits, tgt)
+                logits, aux_logits = model(inp, return_aux=True)
+                loss = bubble_v2_multitask_loss(logits, aux_logits, tgt, bar, neg_flag, neg_peak_weight=neg_peak_w)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             scaler.step(optimizer)
             scaler.update()
+            scheduler.step()
 
-            # EMA weight update (decay ramps from 0.96 -> 0.995)
-            decay = min(0.995, (1.0 + steps + (epoch - 1) * len(train_loader)) / (10.0 + steps + (epoch - 1) * len(train_loader)))
+            global_step += 1
+            decay = min(0.995, (1.0 + global_step) / (10.0 + global_step))
             with torch.no_grad():
                 for ema_p, cur_p in zip(ema_model.parameters(), base_model.parameters()):
                     ema_p.mul_(decay).add_(cur_p, alpha=1.0 - decay)
                 for ema_b, cur_b in zip(ema_model.buffers(), base_model.buffers()):
-                    ema_b.copy_(cur_b)
+                    if ema_b.is_floating_point():
+                        ema_b.mul_(decay).add_(cur_b, alpha=1.0 - decay)
+                    else:
+                        ema_b.copy_(cur_b)
 
             running_loss += float(loss.item())
             steps += 1
 
-        scheduler.step()
         avg_loss = running_loss / max(1, steps)
         ep_sec = time.time() - t_ep
 
         if epoch % 2 == 0 or epoch == EPOCHS or epoch == 1:
-            jp_iou, jp_bf1 = evaluate_loader(ema_model, val_jp_loader, device)
-            zh_iou, zh_bf1 = evaluate_loader(ema_model, val_zh_loader, device)
-            hd_iou, hd_bf1 = evaluate_loader(ema_model, val_hard_loader, device)
-            score = 0.40 * jp_iou + 0.40 * zh_iou + 0.20 * hd_iou
+            jp_iou, jp_bf1, jp_empty = evaluate_pos_loader(ema_model, val_jp_loader, device)
+            zh_iou, zh_bf1, zh_empty = evaluate_pos_loader(ema_model, val_zh_loader, device)
+            hd_iou, hd_bf1, hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
+            neg_mean_max, neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
+
+            pos_miou = 0.45 * jp_iou + 0.40 * zh_iou + 0.15 * hd_iou
+            pos_bf1 = 0.45 * jp_bf1 + 0.40 * zh_bf1 + 0.15 * hd_bf1
+            score = 0.45 * pos_miou + 0.35 * pos_bf1 + 0.20 * (1.0 - min(1.0, neg_mean_max))
             rec = {
                 "epoch": epoch,
                 "train_loss": round(avg_loss, 5),
                 "lr": round(optimizer.param_groups[0]["lr"], 6),
                 "val_jp_miou": round(jp_iou, 4),
                 "val_jp_bf1": round(jp_bf1, 4),
+                "val_jp_empty_rate": round(jp_empty, 4),
                 "val_zh_miou": round(zh_iou, 4),
                 "val_zh_bf1": round(zh_bf1, 4),
+                "val_zh_empty_rate": round(zh_empty, 4),
                 "val_hard_miou": round(hd_iou, 4),
                 "val_hard_bf1": round(hd_bf1, 4),
+                "val_hard_empty_rate": round(hd_empty, 4),
+                "val_pos_miou": round(pos_miou, 4),
+                "val_pos_bf1": round(pos_bf1, 4),
+                "val_neg_mean_max_prob": round(neg_mean_max, 4),
+                "val_neg_fp_rate_05": round(neg_fp05, 4),
                 "weighted_score": round(score, 4),
                 "epoch_sec": round(ep_sec, 1),
             }
             history.append(rec)
             print(
                 f"  Epoch {epoch:02d}/{EPOCHS} ({ep_sec:.1f}s) loss={avg_loss:.4f} | "
-                f"JP={jp_iou:.4f} ZH={zh_iou:.4f} Hard={hd_iou:.4f} Score={score:.4f}",
+                f"pos_mIoU={pos_miou:.4f} (JP={jp_iou:.4f}/e={jp_empty:.3f} ZH={zh_iou:.4f} Hard={hd_iou:.4f}) "
+                f"bF1={pos_bf1:.4f} neg_max={neg_mean_max:.4f} (FP@0.5={neg_fp05:.3f}) Score={score:.4f}",
                 flush=True,
             )
             if score > best_score:
                 best_score = score
+                best_metrics_rec = dict(rec)
                 best_state = copy.deepcopy(ema_model.state_dict())
-                torch.save(best_state, WORK_DIR / "best_ema.pt")
+                torch.save(best_state, WORK_DIR / "best_ema_v2.pt")
         else:
             print(f"  Epoch {epoch:02d}/{EPOCHS} ({ep_sec:.1f}s) loss={avg_loss:.4f}", flush=True)
 
     assert best_state is not None
     ema_model.load_state_dict(best_state)
+    print("==> [BN-RECAL] Recalibrating exact EMA BatchNorm stats over 40 train batches...", flush=True)
+    recalibrate_bn_stats(ema_model, train_loader, device, max_batches=40)
+    r_jp_iou, r_jp_bf1, r_jp_empty = evaluate_pos_loader(ema_model, val_jp_loader, device)
+    r_zh_iou, r_zh_bf1, r_zh_empty = evaluate_pos_loader(ema_model, val_zh_loader, device)
+    r_hd_iou, r_hd_bf1, r_hd_empty = evaluate_pos_loader(ema_model, val_hard_loader, device)
+    r_neg_max, r_neg_fp05 = evaluate_neg_loader(ema_model, val_neg_loader, device)
+    r_pos_miou = 0.45 * r_jp_iou + 0.40 * r_zh_iou + 0.15 * r_hd_iou
+    r_pos_bf1 = 0.45 * r_jp_bf1 + 0.40 * r_zh_bf1 + 0.15 * r_hd_bf1
+    r_score = 0.45 * r_pos_miou + 0.35 * r_pos_bf1 + 0.20 * (1.0 - min(1.0, r_neg_max))
+    print(
+        f"    [BN-RECAL] pos_mIoU={r_pos_miou:.4f} (JP={r_jp_iou:.4f}/e={r_jp_empty:.3f} ZH={r_zh_iou:.4f} Hard={r_hd_iou:.4f}) "
+        f"bF1={r_pos_bf1:.4f} neg_max={r_neg_max:.4f} (FP@0.5={r_neg_fp05:.3f}) Score={r_score:.4f} (pre-recal={best_score:.4f})",
+        flush=True,
+    )
+    if r_score >= best_score:
+        best_score = r_score
+        best_metrics_rec = {
+            **best_metrics_rec,
+            "bn_recalibrated": True,
+            "val_jp_miou": round(r_jp_iou, 4),
+            "val_jp_bf1": round(r_jp_bf1, 4),
+            "val_jp_empty_rate": round(r_jp_empty, 4),
+            "val_zh_miou": round(r_zh_iou, 4),
+            "val_zh_bf1": round(r_zh_bf1, 4),
+            "val_zh_empty_rate": round(r_zh_empty, 4),
+            "val_hard_miou": round(r_hd_iou, 4),
+            "val_hard_bf1": round(r_hd_bf1, 4),
+            "val_hard_empty_rate": round(r_hd_empty, 4),
+            "val_pos_miou": round(r_pos_miou, 4),
+            "val_pos_bf1": round(r_pos_bf1, 4),
+            "val_neg_mean_max_prob": round(r_neg_max, 4),
+            "val_neg_fp_rate_05": round(r_neg_fp05, 4),
+            "weighted_score": round(r_score, 4),
+        }
+    else:
+        ema_model.load_state_dict(best_state)
     ema_model.eval()
 
-    out_mabm = WORK_DIR / "bubble_micro_unet_v1.mabm"
+    out_mabm = WORK_DIR / MABM_FILENAME
     out_golden = WORK_DIR / "manga-bubble-mask-golden.json"
     out_gallery = WORK_DIR / "val_cutout_gallery.png"
     out_metrics = WORK_DIR / "train_metrics.json"
 
-    export_info = export_mabm_and_golden(ema_model, out_mabm, out_golden)
-    gallery_stats = generate_val_cutout_gallery(out_mabm, val_jp_ds, val_zh_ds, val_hard_ds, out_gallery)
+    export_info = export_mabm_v2_and_golden(ema_model, out_mabm, out_golden)
+    gallery_stats = generate_val_cutout_gallery_v2(
+        out_mabm, val_jp_ds, val_zh_ds, val_hard_ds, val_neg_ds, sc_fonts, tc_fonts, out_gallery
+    )
+
+    gate_check = {
+        "pos_miou_ge_0945": bool(best_metrics_rec.get("val_pos_miou", 0.0) >= 0.945),
+        "pos_bf1_ge_078": bool(best_metrics_rec.get("val_pos_bf1", 0.0) >= 0.78),
+        "neg_mean_max_prob_lt_008": bool(best_metrics_rec.get("val_neg_mean_max_prob", 1.0) < 0.08),
+    }
 
     metrics = {
+        "model_version": MABM_VERSION,
+        "arch_id": MABM_ARCH_ID,
+        "mabm_bytes": MABM_FILE_BYTES,
         "completed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_elapsed_sec": round(time.time() - t_all, 1),
         "gpus": [torch.cuda.get_device_name(i) for i in range(n_gpu)],
         "epochs": EPOCHS,
         "samples_per_epoch": SAMPLES_PER_EPOCH,
-        "batch_size": BATCH_SIZE,
+        "batch_size": batch_size,
+        "neg_sample_ratio": NEG_SAMPLE_RATIO,
         "verified_sc_fonts": [p.name for p in sc_fonts],
         "verified_tc_fonts": [p.name for p in tc_fonts],
         "data_stats": data_stats,
         "best_weighted_score": round(best_score, 4),
+        "best_epoch_metrics": best_metrics_rec,
+        "gate_check": gate_check,
         "export_info": export_info,
         "gallery_stats": gallery_stats,
         "history": history,
     }
     out_metrics.write_text(json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"==> [DONE] Total time {metrics['total_elapsed_sec']}s, best_score={best_score:.4f}", flush=True)
+    print(
+        f"==> [DONE] Total time {metrics['total_elapsed_sec']}s | best={best_metrics_rec} | gates={gate_check}",
+        flush=True,
+    )
     return 0
 
 

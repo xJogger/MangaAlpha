@@ -1051,8 +1051,12 @@ test('resolveRefinedPopupState ignores late pointA refinement after reopening sa
   );
 });
 
-test('BubbleMicroUNet v1 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=0.999) and 8x8 Fast Guided Filter (<=1 LSB)', async () => {
+test('BubbleMicroUNet v2 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=0.999) and 8x8 Fast Guided Filter (<=1 LSB)', async () => {
   const {
+    MABM_VERSION,
+    MABM_ARCH,
+    MABM_WEIGHT_COUNT,
+    MABM_BIAS_COUNT,
     MABM_EXPECTED_BYTES,
     parseMabmModel,
     runBubbleMicroUnetForward,
@@ -1060,19 +1064,25 @@ test('BubbleMicroUNet v1 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
   } = await unetPromise;
 
   const goldenPath = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
-  const mabmPath = path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm');
+  const mabmPath = path.join(repo, 'web/reader/public/models/bubble_micro_unet_v2.mabm');
   const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
   const raw = fs.readFileSync(mabmPath);
+  assert.equal(golden.schemaVersion, 2);
   assert.equal(raw.byteLength, MABM_EXPECTED_BYTES);
+  assert.equal(raw.byteLength, 221508);
   assert.equal(raw.byteLength, golden.modelBytes);
 
   const model = parseMabmModel(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-  assert.ok(model, 'valid .mabm must parse cleanly');
+  assert.ok(model, 'valid v2 .mabm must parse cleanly');
+  assert.equal(model.header.version, MABM_VERSION);
+  assert.equal(model.header.arch, MABM_ARCH);
   assert.equal(model.header.crc32.toString(16).padStart(8, '0'), golden.crc32Hex);
-  assert.equal(model.weights.length, 103924);
-  assert.equal(model.biases.length, 1965);
+  assert.equal(model.weights.length, MABM_WEIGHT_COUNT);
+  assert.equal(model.biases.length, MABM_BIAS_COUNT);
+  assert.equal(model.weights.length, 106512);
+  assert.equal(model.biases.length, 2105);
 
-  // Reconstruct exact analytic 256x256x4 fixture from golden JSON.
+  // Reconstruct exact analytic 256x256x4 fixture from v2 golden JSON (dual-scale tap heatmap).
   const f = golden.fixture;
   const size = f.inputSize;
   const hw = size * size;
@@ -1082,7 +1092,12 @@ test('BubbleMicroUNet v1 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
   const [dMin, dMax] = f.ringDist2Range;
   const [sy0, sy1] = f.strokeYRange;
   const [tx, ty] = f.tapSeed;
-  const invTwoSigmaSq = 1 / (2 * f.sigma * f.sigma);
+  const sigmaNear = f.sigmaNear ?? 10.0;
+  const sigmaFar = f.sigmaFar ?? 30.0;
+  const weightNear = f.weightNear ?? 0.6;
+  const weightFar = f.weightFar ?? 0.4;
+  const invTwoSigmaNearSq = 1 / (2 * sigmaNear * sigmaNear);
+  const invTwoSigmaFarSq = 1 / (2 * sigmaFar * sigmaFar);
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -1098,10 +1113,13 @@ test('BubbleMicroUNet v1 (.mabm) matches golden 16x16 U-Net mask (<=1 LSB, IoU>=
         }
       }
       const v = rgb / 255.0;
+      const tapD2 = (x - tx) ** 2 + (y - ty) ** 2;
       inp[idx] = v;
       inp[hw + idx] = v;
       inp[2 * hw + idx] = v;
-      inp[3 * hw + idx] = Math.exp(-((x - tx) ** 2 + (y - ty) ** 2) * invTwoSigmaSq);
+      inp[3 * hw + idx] =
+        weightNear * Math.exp(-tapD2 * invTwoSigmaNearSq) +
+        weightFar * Math.exp(-tapD2 * invTwoSigmaFarSq);
     }
   }
 
@@ -1166,7 +1184,7 @@ test('malformed .mabm payloads safely reject without throwing and fall back clea
   const { MABM_EXPECTED_BYTES, validateMabmBuffer, parseMabmModel } = await unetPromise;
   const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
 
-  const raw = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm'));
+  const raw = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v2.mabm'));
   const validCopy = new Uint8Array(raw.byteLength);
   validCopy.set(raw);
 
@@ -1357,18 +1375,18 @@ test('Rev-P2-5: openLocalAt stale sequence and state changes reject ghost popups
   );
 });
 
-test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v1.mabm once and safely fails on bad payloads', async () => {
+test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm once and safely fails on bad payloads', async () => {
   const {
     BUBBLE_MODEL_ASSET_URL,
     getLoadedBubbleModelBytes,
     loadBubbleModelAsset,
     resetBubbleModelAssetLoaderForTests,
   } = await loaderPromise;
-  assert.equal(BUBBLE_MODEL_ASSET_URL, './models/bubble_micro_unet_v1.mabm');
+  assert.equal(BUBBLE_MODEL_ASSET_URL, './models/bubble_micro_unet_v2.mabm');
 
   const originalWindow = globalThis.window;
   const originalFetch = globalThis.fetch;
-  const validBuf = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v1.mabm'));
+  const validBuf = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v2.mabm'));
 
   try {
     resetBubbleModelAssetLoaderForTests();
@@ -1389,9 +1407,9 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v1.mabm onc
     const [a, b] = await Promise.all([loadBubbleModelAsset(), loadBubbleModelAsset()]);
     const c = await loadBubbleModelAsset();
     assert.equal(fetchCount, 1, 'singleton loader must fetch static model at most once');
-    assert.equal(lastUrl, 'https://reader.example/reader/models/bubble_micro_unet_v1.mabm');
+    assert.equal(lastUrl, 'https://reader.example/reader/models/bubble_micro_unet_v2.mabm');
     assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
-    assert.equal(a.byteLength, 215772);
+    assert.equal(a.byteLength, 221508);
 
     // Corrupt payload fails safely to null without throwing.
     resetBubbleModelAssetLoaderForTests();
@@ -1734,5 +1752,1403 @@ test('hoverToZoom: visualViewport.scale > 1.01 suppresses both handleHoverMove a
     assert.equal(hRace.getPopup(), null, 'pointermove during zoom must clear already-scheduled openTimer');
   } finally {
     globalThis.window = originalWindow;
+  }
+});
+
+test('Rev44-P2-5: rejects NaN/Infinity weights & biases, clamps SiLU/Sigmoid, pre-composites alpha over white, and uses BT.709', async () => {
+  const {
+    MABM_HEADER_BYTES,
+    MABM_WEIGHT_COUNT,
+    computeCrc32,
+    parseMabmBuffer,
+    validateMabmBuffer,
+    siluClamped,
+    sigmoidClamped,
+    buildBubbleUnetInputFromRgba,
+  } = await unetPromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
+
+  const raw = fs.readFileSync(path.join(repo, 'web/reader/public/models/bubble_micro_unet_v2.mabm'));
+
+  const patchAndReSign = (mutate) => {
+    const buf = new Uint8Array(raw.byteLength);
+    buf.set(raw);
+    const view = new DataView(buf.buffer);
+    mutate(view);
+    const newCrc = computeCrc32(buf.subarray(MABM_HEADER_BYTES));
+    view.setUint32(36, newCrc, true);
+    return buf;
+  };
+
+  // 1. FP16 NaN (0x7e00) & +Infinity (0x7c00) in weight section must fail even with valid CRC32.
+  const nanWeight = patchAndReSign((v) => v.setUint16(MABM_HEADER_BYTES + 20, 0x7e00, true));
+  const infWeight = patchAndReSign((v) => v.setUint16(MABM_HEADER_BYTES + 40, 0x7c00, true));
+  assert.equal(validateMabmBuffer(nanWeight), null, 'FP16 NaN weight must be rejected');
+  assert.equal(parseMabmBuffer(nanWeight), null, 'parseMabmBuffer must reject FP16 NaN weight');
+  assert.equal(validateMabmBuffer(infWeight), null, 'FP16 Infinity weight must be rejected');
+  assert.equal(parseMabmBuffer(infWeight), null, 'parseMabmBuffer must reject FP16 Infinity weight');
+
+  // 2. FP32 NaN & -Infinity in bias section must fail even with valid CRC32.
+  const biasOffset = MABM_HEADER_BYTES + MABM_WEIGHT_COUNT * 2;
+  const nanBias = patchAndReSign((v) => v.setFloat32(biasOffset + 8, Number.NaN, true));
+  const infBias = patchAndReSign((v) => v.setFloat32(biasOffset + 12, Number.NEGATIVE_INFINITY, true));
+  assert.equal(validateMabmBuffer(nanBias), null, 'FP32 NaN bias must be rejected');
+  assert.equal(parseMabmBuffer(nanBias), null, 'parseMabmBuffer must reject FP32 NaN bias');
+  assert.equal(validateMabmBuffer(infBias), null, 'FP32 -Infinity bias must be rejected');
+  assert.equal(parseMabmBuffer(infBias), null, 'parseMabmBuffer must reject FP32 -Infinity bias');
+
+  // 3. SiLU / Sigmoid clamping [-80, 80] prevents overflow/NaN.
+  assert.ok(Number.isFinite(siluClamped(1000)) && Math.abs(siluClamped(1000) - 80) < 1e-4);
+  assert.ok(Number.isFinite(siluClamped(-1000)) && Math.abs(siluClamped(-1000)) < 1e-4);
+  assert.ok(Number.isFinite(sigmoidClamped(1000)) && sigmoidClamped(1000) <= 1 && sigmoidClamped(1000) > 0.9999);
+  assert.ok(Number.isFinite(sigmoidClamped(-1000)) && sigmoidClamped(-1000) >= 0 && sigmoidClamped(-1000) < 1e-4);
+
+  // 4. Non-finite forward output automatically falls back to classic kernel (`usedNeuralModel === false`).
+  const poisonedModel = parseMabmBuffer(new Uint8Array(raw));
+  assert.ok(poisonedModel);
+  poisonedModel.biases[0] = Number.NaN;
+  const img = bubbleImage();
+  const roi = computeNaturalStickerRoi({ x: 100, y: 85, w: 200, h: 150 }, img.width, img.height, {
+    x: 200,
+    y: 160,
+  });
+  const modelRgba = new Uint8ClampedArray(256 * 256 * 4);
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < 256; x += 1) {
+      const sx = Math.floor(roi.roiX + (x / 256) * roi.roiSpan);
+      const sy = Math.floor(roi.roiY + (y / 256) * roi.roiSpan);
+      const dstP = (y * 256 + x) * 4;
+      if (sx >= 0 && sy >= 0 && sx < img.width && sy < img.height) {
+        const srcP = (sy * img.width + sx) * 4;
+        modelRgba[dstP] = img.rgba[srcP];
+        modelRgba[dstP + 1] = img.rgba[srcP + 1];
+        modelRgba[dstP + 2] = img.rgba[srcP + 2];
+        modelRgba[dstP + 3] = 255;
+      } else {
+        modelRgba[dstP] = 255;
+        modelRgba[dstP + 1] = 255;
+        modelRgba[dstP + 2] = 255;
+        modelRgba[dstP + 3] = 255;
+      }
+    }
+  }
+  const hdCrop = cropImage(img, { sx: roi.hdX, sy: roi.hdY, sw: roi.hdW, sh: roi.hdH });
+  const fallbackRendered = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    },
+    poisonedModel,
+  );
+  assert.ok(fallbackRendered, 'classic fallback must still render valid bubble');
+  assert.equal(fallbackRendered.usedNeuralModel, false, 'non-finite neural output must fall back to classic kernel');
+
+  // 5. Alpha white-paper pre-compositing & dual-scale tap heatmap in buildBubbleUnetInputFromRgba.
+  const semiRgba = new Uint8ClampedArray(256 * 256 * 4);
+  semiRgba.fill(255);
+  // Pixel (0,0): black with alpha=0 -> fully white (1.0)
+  semiRgba[0] = 0;
+  semiRgba[1] = 0;
+  semiRgba[2] = 0;
+  semiRgba[3] = 0;
+  // Pixel (1,0): pure black with alpha=128 -> ~0.498 over white paper
+  semiRgba[4] = 0;
+  semiRgba[5] = 0;
+  semiRgba[6] = 0;
+  semiRgba[7] = 128;
+  const tensor = buildBubbleUnetInputFromRgba(semiRgba, 128, 128);
+  const hw = 256 * 256;
+  assert.ok(Math.abs(tensor[0] - 1.0) < 1e-4, `alpha=0 pixel must composite to white 1.0, got ${tensor[0]}`);
+  assert.ok(Math.abs(tensor[1] - 127 / 255) < 0.01, `alpha=128 black pixel must composite to ~0.498, got ${tensor[1]}`);
+  // Dual-scale tap at distance d=20: 0.60*exp(-400/200) + 0.40*exp(-400/1800)
+  const expectedTap20 = 0.6 * Math.exp(-400 / 200) + 0.4 * Math.exp(-400 / 1800);
+  const actualTap20 = tensor[3 * hw + 128 * 256 + 148];
+  assert.ok(
+    Math.abs(actualTap20 - expectedTap20) < 1e-5,
+    `dual-scale tap at d=20 mismatch: got ${actualTap20}, expected ${expectedTap20}`,
+  );
+
+  // 6. BT.709 guide luma coefficients in NaturalBubbleStickerEngine.ts.
+  const engineSrc = fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8');
+  assert.match(engineSrc, /0\.2126\s*\*\s*r\s*\+\s*0\.7152\s*\*\s*g\s*\+\s*0\.0722\s*\*\s*b/);
+});
+
+test('2A & Rev44-P1-3: black-line barrier cuts and hard-zeros touching neighbor bubble while preserving open-white conjoined bubbles and expanding inner-wall ROI', async () => {
+  const {
+    computeNaturalStickerRoi,
+    detectInnerWallHit,
+    computeExpandedNaturalStickerRoi,
+    isolateAndGateBubbleMask256,
+  } = await stickerPromise;
+
+  const size = 256;
+  const buildDoubleBubbleRgba = (openWhitePassage) => {
+    const rgba = createImage(size, size, 248);
+    // Left bubble centered at (86, 128) rx=42, ry=46; right bubble centered at (170, 128) rx=42, ry=46.
+    ellipse(rgba, size, size, 86, 128, 42, 46, 15, 4);
+    ellipse(rgba, size, size, 170, 128, 42, 46, 15, 4);
+    if (openWhitePassage) {
+      // Open white neck connecting both chambers with zero dark barrier.
+      fillRect(rgba, size, size, 120, 114, 16, 28, 250);
+    } else {
+      // Explicit black dividing ink wall between the two touching bubbles.
+      fillRect(rgba, size, size, 126, 90, 5, 76, 15);
+    }
+    return rgba;
+  };
+
+  const buildDoubleProb = (includeBridge) => {
+    const prob = new Float32Array(size * size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dL = ((x - 86) / 42) ** 2 + ((y - 128) / 46) ** 2;
+        const dR = ((x - 170) / 42) ** 2 + ((y - 128) / 46) ** 2;
+        const inBridge = includeBridge && x >= 118 && x <= 138 && y >= 114 && y <= 142;
+        if (dL <= 1 || dR <= 1 || inBridge) {
+          prob[y * size + x] = 0.94;
+        }
+      }
+    }
+    return prob;
+  };
+
+  // Case 1: Touching double bubbles separated by dark ink barrier -> neighbor strictly zeroed (Rev44-P1-3).
+  const separatedRgba = buildDoubleBubbleRgba(false);
+  const separatedRes = isolateAndGateBubbleMask256(buildDoubleProb(true), separatedRgba, 86, 128, 'white');
+  assert.equal(separatedRes.accepted, true, 'target left bubble must pass Stage-3 gate');
+  assert.ok(separatedRes.cleanedProb256[128 * size + 86] > 0.9, 'target left chamber must remain high');
+  assert.equal(
+    separatedRes.cleanedProb256[128 * size + 170],
+    0,
+    'neighbor bubble >4px across black line must be hard-zeroed to 0 (Rev44-P1-3)',
+  );
+  assert.equal(
+    separatedRes.cleanedProb256[128 * size + 150],
+    0,
+    'neighbor inner side >4px beyond black barrier must be hard-zeroed',
+  );
+
+  // Case 2: Open-white conjoined double bubble -> both chambers preserved cleanly.
+  const conjoinedRgba = buildDoubleBubbleRgba(true);
+  const conjoinedRes = isolateAndGateBubbleMask256(buildDoubleProb(true), conjoinedRgba, 86, 128, 'white');
+  assert.equal(conjoinedRes.accepted, true, 'conjoined white bubble must pass Stage-3 gate');
+  assert.ok(conjoinedRes.cleanedProb256[128 * size + 86] > 0.9, 'left conjoined chamber must remain high');
+  assert.ok(conjoinedRes.cleanedProb256[128 * size + 170] > 0.9, 'right conjoined chamber must be preserved');
+
+  // Case 3: Stage-2 giant candidate ROI clamping/re-centering & inner-wall 1.42x auto-expand.
+  const giantRoi = computeNaturalStickerRoi(
+    { x: 100, y: 100, w: 600, h: 700 },
+    1000,
+    1400,
+    { x: 250, y: 300 },
+  );
+  assert.ok(giantRoi.roiSpan <= Math.ceil(0.56 * 1000) + 1, `giant candidate roiSpan must cap at 0.56*minSide, got ${giantRoi.roiSpan}`);
+  const giantCenterX = giantRoi.roiX + giantRoi.roiSpan / 2;
+  assert.ok(Math.abs(giantCenterX - 250) < 60, 'giant candidate ROI center must pull 82% toward tap');
+
+  const smallRoi = computeNaturalStickerRoi({ x: 300, y: 400, w: 120, h: 120 }, 1000, 1400, { x: 360, y: 460 });
+  const hitRight = detectInnerWallHit({ minX: 40, minY: 40, maxX: 254, maxY: 200 }, smallRoi, 1000, 1400);
+  assert.equal(hitRight.hit, true);
+  assert.equal(hitRight.right, true);
+  const expanded = computeExpandedNaturalStickerRoi(smallRoi, hitRight, 1000, 1400);
+  assert.ok(expanded.roiSpan > smallRoi.roiSpan * 1.35, 'expanded ROI must grow ~1.42x');
+  assert.ok(
+    expanded.roiX + expanded.roiSpan / 2 > smallRoi.roiX + smallRoi.roiSpan / 2,
+    'expanded ROI center must shift toward hit right wall',
+  );
+
+  // Touching the true physical page border must NOT trigger inner-wall expand.
+  const borderRoi = computeNaturalStickerRoi({ x: 0, y: 400, w: 120, h: 120 }, 1000, 1400, { x: 40, y: 460 });
+  const physicalLeftHit = detectInnerWallHit({ minX: 1, minY: 40, maxX: 180, maxY: 200 }, borderRoi, 1000, 1400);
+  assert.equal(physicalLeftHit.left, false, 'physical left page border must not count as inner wall');
+});
+
+test('Stage-1 & Stage-3 anti-sieve gating rejects fake artwork bubbles and returns null without rectangular fallback', async () => {
+  const { detectBubbles, detectLocalSeed } = await corePromise;
+  const { isolateAndGateBubbleMask256, renderNaturalBubbleSticker, computeNaturalStickerRoi } = await stickerPromise;
+
+  // Stage-1a: Gray shaded panel interior (mean < 196) enclosed in black border must be rejected.
+  const grayArtwork = createImage(400, 320, 140);
+  ellipse(grayArtwork, 400, 320, 200, 160, 100, 75, 10, 6);
+  drawText(grayArtwork, 400, 320, 200, 160, 4, 3, 15);
+  assert.deepEqual(detectBubbles({ width: 400, height: 320, rgba: grayArtwork }), []);
+
+  // Stage-1b: Tiny dark smudge (< 0.45% area / < 3 holes) must be rejected.
+  const tinyDark = createImage(400, 320, 245);
+  ellipse(tinyDark, 400, 320, 200, 160, 10, 10, 10);
+  fillRect(tinyDark, 400, 320, 198, 158, 4, 4, 245);
+  assert.deepEqual(detectBubbles({ width: 400, height: 320, rgba: tinyDark }), []);
+
+  // Stage-1c: Local Tier-2 on dense dark artwork without allowFallback must return null.
+  const denseDark = createImage(400, 320, 120);
+  fillRect(denseDark, 400, 320, 180, 140, 10, 10, 10);
+  assert.equal(detectLocalSeed({ width: 400, height: 320, rgba: denseDark }, 200, 160), null);
+
+  // Stage-3: Sieve-like / hollow prob256 (low preFillSolidity < 0.68) must be rejected and render null.
+  const size = 256;
+  const whiteRgba = createImage(size, size, 248);
+  const sieveProb = new Float32Array(size * size);
+  for (let y = 60; y < 196; y += 1) {
+    for (let x = 60; x < 196; x += 1) {
+      const d = Math.hypot(x - 128, y - 128);
+      // Thin ring around hollow interior -> preFillSolidity << 0.68
+      if (d >= 46 && d <= 56) {
+        sieveProb[y * size + x] = 0.92;
+      }
+    }
+  }
+  const sieveGate = isolateAndGateBubbleMask256(sieveProb, whiteRgba, 128, 76, 'white');
+  assert.equal(sieveGate.accepted, false, 'sieve-like hollow mask must fail Stage-3 gate');
+  assert.equal(sieveGate.rejectReason, 'preFillSolidity');
+
+  const roi = computeNaturalStickerRoi({ x: 60, y: 60, w: 136, h: 136 }, size, size, { x: 128, y: 76 });
+  const rejectedSticker = renderNaturalBubbleSticker(
+    {
+      modelRgba: whiteRgba,
+      hdRgba: whiteRgba,
+      hdPixelWidth: size,
+      hdPixelHeight: size,
+      roi,
+      bubbleKind: 'white',
+      cachedProb256: sieveProb,
+      cachedUsedNeural: true,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.equal(rejectedSticker, null, 'Stage-3 rejection must return null (never fallback to rectangle)');
+});
+
+test('Stage-4: white-core distance shaves external dark spikes and closes interior holes while preserving outer 180..254 AA edge', async () => {
+  const { shaveExternalDarkSpikes, closeInteriorHolesPreservingAA } = await stickerPromise;
+
+  // 1. White-core external dark-spike shaving.
+  const w = 120;
+  const h = 120;
+  const alpha = new Uint8Array(w * h);
+  const guide = new Float32Array(w * h);
+  guide.fill(0.95);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const idx = y * w + x;
+      const d = Math.hypot(x - 60, y - 60);
+      if (d <= 22) {
+        alpha[idx] = 255;
+        guide[idx] = 0.95; // white bubble core
+      } else if (d <= 25) {
+        alpha[idx] = 240;
+        guide[idx] = 0.1; // real 3px black ink rim (within maxRimPx ~4.5px)
+      }
+    }
+  }
+  // Attach an external dark hair spike extending 24px to the right of the white core (x=82..106).
+  for (let y = 57; y <= 63; y += 1) {
+    for (let x = 82; x <= 106; x += 1) {
+      alpha[y * w + x] = 235;
+      guide[y * w + x] = 0.12;
+    }
+  }
+  shaveExternalDarkSpikes(alpha, guide, w, h);
+  assert.ok(alpha[60 * w + 84] >= 200, 'real ink border within maxRimPx must stay intact');
+  assert.equal(alpha[60 * w + 102], 0, 'far external dark hair spike beyond maxRimPx+2px must be shaved to 0');
+
+  // 2. Outer-AA-preserving interior hole closing.
+  const cw = 40;
+  const ch = 40;
+  const holeAlpha = new Uint8Array(cw * ch);
+  // Square bubble [8..31] x [8..31]:
+  // - outer 1px AA ring at border (x=8/31 or y=8/31): alpha = 205 (adjacent to 0 exterior!)
+  // - solid interior [9..30] x [9..30]: alpha = 255
+  // - burned-through dark text hole [17..22] x [17..22]: alpha = 40 (completely enclosed)
+  for (let y = 8; y <= 31; y += 1) {
+    for (let x = 8; x <= 31; x += 1) {
+      const isOuterRing = x === 8 || x === 31 || y === 8 || y === 31;
+      const isInnerHole = x >= 17 && x <= 22 && y >= 17 && y <= 22;
+      holeAlpha[y * cw + x] = isOuterRing ? 205 : isInnerHole ? 40 : 255;
+    }
+  }
+  closeInteriorHolesPreservingAA(holeAlpha, cw, ch);
+  assert.equal(holeAlpha[20 * cw + 20], 255, 'interior dark-text burn-through hole must close to 255');
+  assert.equal(holeAlpha[8 * cw + 20], 205, 'outer 180..254 anti-aliased edge touching exterior must remain untouched');
+  assert.equal(holeAlpha[20 * cw + 8], 205, 'left outer anti-aliased edge must remain untouched');
+  assert.equal(holeAlpha[0], 0, 'exterior must remain 0');
+});
+
+test('1A deterministic single-click close removes trySwitchToBubbleAt and disables default full-page scan on sticker open', () => {
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  assert.equal(
+    magnifierSrc.includes('trySwitchToBubbleAt'),
+    false,
+    'ReaderBubbleMagnifier.tsx must remove trySwitchToBubbleAt for 1A deterministic close',
+  );
+  assert.match(
+    magnifierSrc,
+    /const\s+handleBackdropClick\s*=\s*\(\s*\)\s*=>\s*\{\s*if\s*\(!popup\)\s*return;\s*close\(\);\s*\};/,
+    'handleBackdropClick must unconditionally call close()',
+  );
+  assert.match(
+    magnifierSrc,
+    /if\s*\(\s*settingsRef\.current\.displayStyle\s*!==\s*'natural_sticker'\s*\)\s*\{\s*refineWithFullPage\(next\);\s*\}/,
+    'openFromClick must skip default background full-page scan in natural_sticker mode',
+  );
+  assert.match(
+    magnifierSrc,
+    /if\s*\(!result\)\s*\{[\s\S]{0,160}?close\(\);\s*return;\s*\}/,
+    'Stage-3 null rejection in NATURAL_STICKER mode must silently close without rectangular fallback',
+  );
+});
+
+test('Rev44-P1-2: overrideSrc unfiltered page registry decouples source token and applies foreground-only filter without white shadow halo', async () => {
+  const {
+    registerUnfilteredPageSource,
+    getUnfilteredPageSource,
+    clearUnfilteredPageSource,
+    getBubbleDetectorSourceToken,
+  } = await servicePromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
+
+  const mockImg = {
+    src: 'blob:baked-levels-invert-1',
+    currentSrc: 'blob:baked-levels-invert-1',
+    naturalWidth: 800,
+    naturalHeight: 1200,
+    dataset: { readerPageSrc: '/pages/1', readerHasInvert: 'true' },
+    getAttribute(name) {
+      return name === 'src' ? this.src : null;
+    },
+  };
+
+  registerUnfilteredPageSource(mockImg, {
+    unfilteredSrc: 'blob:unfiltered-orig-1',
+    naturalWidth: 1600,
+    naturalHeight: 2400,
+    hasBakedOverride: true,
+    hasInvert: true,
+  });
+  const meta = getUnfilteredPageSource(mockImg);
+  assert.ok(meta && meta.unfilteredSrc === 'blob:unfiltered-orig-1' && meta.hasBakedOverride === true);
+  const tokenA = getBubbleDetectorSourceToken(mockImg);
+  assert.match(tokenA, /\|unfiltered:blob:unfiltered-orig-1$/);
+
+  mockImg.src = 'blob:baked-levels-invert-2';
+  const tokenB = getBubbleDetectorSourceToken(mockImg);
+  assert.notEqual(tokenA, tokenB, 'source token must invalidate when baked overrideSrc changes');
+  clearUnfilteredPageSource(mockImg);
+  assert.equal(getUnfilteredPageSource(mockImg), null);
+
+  // Foreground-only Levels + Invert on unfiltered bubble with shadowEnabled=false:
+  // white paper -> dark (< 25), black text -> bright (> 230), 4 corners transparent, zero white halo outside foreground.
+  const img = bubbleImage();
+  const roi = computeNaturalStickerRoi({ x: 100, y: 85, w: 200, h: 150 }, img.width, img.height, {
+    x: 200,
+    y: 160,
+  });
+  const modelRgba = new Uint8ClampedArray(256 * 256 * 4);
+  for (let y = 0; y < 256; y += 1) {
+    for (let x = 0; x < 256; x += 1) {
+      const sx = Math.floor(roi.roiX + (x / 256) * roi.roiSpan);
+      const sy = Math.floor(roi.roiY + (y / 256) * roi.roiSpan);
+      const dstP = (y * 256 + x) * 4;
+      if (sx >= 0 && sy >= 0 && sx < img.width && sy < img.height) {
+        const srcP = (sy * img.width + sx) * 4;
+        modelRgba[dstP] = img.rgba[srcP];
+        modelRgba[dstP + 1] = img.rgba[srcP + 1];
+        modelRgba[dstP + 2] = img.rgba[srcP + 2];
+        modelRgba[dstP + 3] = 255;
+      } else {
+        modelRgba[dstP] = 255;
+        modelRgba[dstP + 1] = 255;
+        modelRgba[dstP + 2] = 255;
+        modelRgba[dstP + 3] = 255;
+      }
+    }
+  }
+  const hdCrop = cropImage(img, { sx: roi.hdX, sy: roi.hdY, sw: roi.hdW, sh: roi.hdH });
+  const invertedOut = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      colorFilter: {
+        invert: true,
+        mangaFilter: { level: { enabled: true, blackPoint: 15, whitePoint: 240, gamma: 1.0 } },
+      },
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.ok(invertedOut, 'inverted foreground-only sticker must render');
+  const outPx = new Uint8ClampedArray(invertedOut.rgbaBuffer);
+  const { width: iw, height: ih } = invertedOut;
+  // 4 corners transparent
+  assert.equal(outPx[3], 0);
+  assert.equal(outPx[(iw - 1) * 4 + 3], 0);
+  assert.equal(outPx[((ih - 1) * iw) * 4 + 3], 0);
+  assert.equal(outPx[(iw * ih - 1) * 4 + 3], 0);
+
+  let darkPaperCount = 0;
+  let brightTextCount = 0;
+  let exteriorMarginAlphaCount = 0;
+  for (let y = 0; y < ih; y += 1) {
+    for (let x = 0; x < iw; x += 1) {
+      const i = y * iw + x;
+      const r = outPx[i * 4];
+      const g = outPx[i * 4 + 1];
+      const b = outPx[i * 4 + 2];
+      const a = outPx[i * 4 + 3];
+      const inMargin =
+        x < invertedOut.padLeft ||
+        x >= invertedOut.padLeft + invertedOut.tightWidth ||
+        y < invertedOut.padTop ||
+        y >= invertedOut.padTop + invertedOut.tightHeight;
+      if (inMargin && a > 0) {
+        exteriorMarginAlphaCount += 1;
+      }
+      if (a === 255) {
+        if (r < 25 && g < 25 && b < 25) darkPaperCount += 1;
+        if (r > 220 && g > 220 && b > 220) brightTextCount += 1;
+      }
+    }
+  }
+  assert.ok(darkPaperCount > 500, `inverted white bubble paper must turn dark, got ${darkPaperCount}`);
+  assert.ok(brightTextCount > 100, `inverted dark bubble text must turn bright, got ${brightTextCount}`);
+  assert.equal(exteriorMarginAlphaCount, 0, 'inverted sticker with shadowEnabled=false must have zero exterior halo pixels');
+
+  // Non-inverted foreground-only sepia filter with shadowEnabled=true: shadow pixels stay pure black (0,0,0), never tinted.
+  const sepiaWithShadow = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi,
+      bubbleKind: 'white',
+      colorFilter: { sepia: true },
+      shadowEnabled: true,
+      devicePixelRatio: 1,
+    },
+    null,
+  );
+  assert.ok(sepiaWithShadow);
+  const sPx = new Uint8ClampedArray(sepiaWithShadow.rgbaBuffer);
+  let pureBlackShadowPixels = 0;
+  let tintedShadowPixels = 0;
+  for (let y = sepiaWithShadow.padTop + sepiaWithShadow.tightHeight; y < sepiaWithShadow.height; y += 1) {
+    for (let x = 0; x < sepiaWithShadow.width; x += 1) {
+      const p = (y * sepiaWithShadow.width + x) * 4;
+      if (sPx[p + 3] > 0) {
+        if (sPx[p] === 0 && sPx[p + 1] === 0 && sPx[p + 2] === 0) pureBlackShadowPixels += 1;
+        else tintedShadowPixels += 1;
+      }
+    }
+  }
+  assert.ok(pureBlackShadowPixels > 20, 'non-inverted sticker must still render soft black contour shadow');
+  assert.equal(tintedShadowPixels, 0, 'foreground-only sepia filter must never tint the independent shadow layer');
+});
+
+test('3B-P1-1: bubbleSettings.enabled gates SpinnerImage ImageBitmap capture, clears LRU decode cache on disable, and caps LRU at MAX_UNFILTERED_DECODE_CACHE', async () => {
+  const {
+    MAX_UNFILTERED_DECODE_CACHE,
+    isBubbleMagnifierEnabled,
+    setBubbleMagnifierEnabled,
+    subscribeBubbleMagnifierEnabled,
+    registerUnfilteredPageSource,
+    getUnfilteredPageSource,
+    clearUnfilteredPageSource,
+    warmUnfilteredImage,
+    getUnfilteredDecodeCacheSizeForTests,
+    clearBubbleDetectionCache,
+  } = await servicePromise;
+
+  assert.equal(MAX_UNFILTERED_DECODE_CACHE, 8, 'MAX_UNFILTERED_DECODE_CACHE must be pinned to 8');
+  assert.equal(isBubbleMagnifierEnabled(), false, 'bubble magnifier must default to disabled');
+
+  const originalImage = globalThis.Image;
+  const originalCreateImageBitmap = globalThis.createImageBitmap;
+  const events = [];
+  let createdBitmaps = 0;
+  let closedBitmaps = 0;
+  let pendingResolve = null;
+
+  class MockOffscreenImage {
+    constructor() {
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.onload = null;
+      this.onerror = null;
+    }
+    set src(val) {
+      this._src = val;
+      this.complete = true;
+      this.naturalWidth = 800;
+      this.naturalHeight = 1200;
+      if (typeof this.onload === 'function') this.onload();
+    }
+    get src() {
+      return this._src;
+    }
+  }
+
+  try {
+    globalThis.Image = MockOffscreenImage;
+    globalThis.createImageBitmap = () => {
+      createdBitmaps += 1;
+      const bmp = {
+        width: 800,
+        height: 1200,
+        closed: false,
+        close() {
+          if (!this.closed) {
+            this.closed = true;
+            closedBitmaps += 1;
+          }
+        },
+      };
+      return new Promise((resolve) => {
+        pendingResolve = () => resolve(bmp);
+      });
+    };
+
+    // Simulate SpinnerImage's gated capture/release lifecycle driven by bubbleSettings.enabled.
+    const imgNode = {
+      src: 'blob:orig-page-1',
+      currentSrc: 'blob:orig-page-1',
+      complete: true,
+      naturalWidth: 800,
+      naturalHeight: 1200,
+      getAttribute: (name) => (name === 'src' ? imgNode.src : null),
+    };
+    let heldBitmap = null;
+    let enabledRef = isBubbleMagnifierEnabled();
+    const release = () => {
+      const current = heldBitmap;
+      heldBitmap = null;
+      if (current) current.close();
+    };
+    const capture = (hasAdvancedFilter, overrideSrc) => {
+      if (!enabledRef || !hasAdvancedFilter || overrideSrc) return;
+      void globalThis.createImageBitmap(imgNode).then((bmp) => {
+        if (!enabledRef) {
+          bmp.close();
+          return;
+        }
+        release();
+        heldBitmap = bmp;
+        registerUnfilteredPageSource(imgNode, {
+          unfilteredSrc: imgNode.src,
+          unfilteredBitmap: bmp,
+          naturalWidth: imgNode.naturalWidth,
+          naturalHeight: imgNode.naturalHeight,
+          hasBakedOverride: false,
+          hasInvert: false,
+        });
+      });
+    };
+
+    const unsub = subscribeBubbleMagnifierEnabled((enabled) => {
+      events.push(enabled);
+      enabledRef = enabled;
+      if (!enabled) {
+        release();
+        clearUnfilteredPageSource(imgNode);
+      }
+    });
+
+    try {
+      // 1. Default disabled state (even with advanced baked filter active): ZERO ImageBitmap capture!
+      capture(true, undefined);
+      assert.equal(createdBitmaps, 0, 'disabled state must never call createImageBitmap');
+      assert.equal(getUnfilteredPageSource(imgNode), null, 'disabled state must not register unfiltered entry');
+
+      // 2. Enable -> capture succeeds and registers ImageBitmap.
+      setBubbleMagnifierEnabled(true);
+      assert.equal(isBubbleMagnifierEnabled(), true);
+      capture(true, undefined);
+      assert.equal(createdBitmaps, 1);
+      pendingResolve();
+      await Promise.resolve();
+      assert.ok(getUnfilteredPageSource(imgNode)?.unfilteredBitmap, 'enabled state should capture ImageBitmap');
+
+      // 3. Populate > MAX_UNFILTERED_DECODE_CACHE blob URLs and verify LRU eviction cap (= 8).
+      for (let i = 0; i < 12; i += 1) {
+        const pageImg = {
+          src: `blob:baked-${i}`,
+          currentSrc: `blob:baked-${i}`,
+          naturalWidth: 400,
+          naturalHeight: 600,
+          getAttribute: (name) => (name === 'src' ? `blob:baked-${i}` : null),
+        };
+        registerUnfilteredPageSource(pageImg, {
+          unfilteredSrc: `blob:orig-${i}`,
+          unfilteredBitmap: null,
+          naturalWidth: 800,
+          naturalHeight: 1200,
+          hasBakedOverride: true,
+          hasInvert: true,
+        });
+        warmUnfilteredImage(pageImg);
+      }
+      assert.equal(
+        getUnfilteredDecodeCacheSizeForTests(),
+        MAX_UNFILTERED_DECODE_CACHE,
+        'offscreen unfiltered decode cache must enforce MAX_UNFILTERED_DECODE_CACHE = 8 LRU bound',
+      );
+
+      // 4. Disable -> immediately closes held ImageBitmap, clears WeakMap entry, and empties decode LRU.
+      setBubbleMagnifierEnabled(false);
+      assert.equal(isBubbleMagnifierEnabled(), false);
+      assert.equal(closedBitmaps, 1, 'disabling bubble magnifier must immediately .close() captured ImageBitmap');
+      assert.equal(getUnfilteredPageSource(imgNode), null, 'disabling must clear unfiltered WeakMap entry');
+      assert.equal(getUnfilteredDecodeCacheSizeForTests(), 0, 'disabling must clear unfilteredDecodeCache');
+      assert.deepEqual(events, [true, false]);
+
+      // 5. In-flight createImageBitmap resolving AFTER disable must immediately .close() without registering.
+      setBubbleMagnifierEnabled(true);
+      capture(true, undefined);
+      assert.equal(createdBitmaps, 2);
+      setBubbleMagnifierEnabled(false);
+      pendingResolve();
+      await Promise.resolve();
+      assert.equal(closedBitmaps, 2, 'late createImageBitmap resolving after disable must be immediately .close()d');
+      assert.equal(getUnfilteredPageSource(imgNode), null);
+    } finally {
+      unsub();
+    }
+  } finally {
+    setBubbleMagnifierEnabled(false);
+    clearBubbleDetectionCache();
+    globalThis.Image = originalImage;
+    globalThis.createImageBitmap = originalCreateImageBitmap;
+  }
+});
+
+test('3B-P2-1: stepBubble lazy scan never clears 1A single-click close timer or commits after close/session mismatch', async () => {
+  const { findBubbleAt, moveBubbleSelection } = await geometryPromise;
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+
+  const extractExportedFn = (name) => {
+    const fnStart = magnifierSrc.indexOf(`export function ${name}`);
+    assert.ok(fnStart >= 0, `ReaderBubbleMagnifier.tsx must export ${name}`);
+    const sigEnd = magnifierSrc.indexOf('): OpenPopup | null {', fnStart);
+    assert.ok(sigEnd >= 0, `${name} return signature not found`);
+    const braceStart = magnifierSrc.indexOf('{', sigEnd);
+    let depth = 0;
+    let fnEnd = -1;
+    for (let i = braceStart; i < magnifierSrc.length; i += 1) {
+      if (magnifierSrc[i] === '{') depth += 1;
+      else if (magnifierSrc[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          fnEnd = i + 1;
+          break;
+        }
+      }
+    }
+    assert.ok(fnEnd > braceStart, `${name} closing brace not found`);
+    const rawTs = magnifierSrc.slice(fnStart, fnEnd).replace(/^export\s+/, '');
+    return typeof moduleApi.stripTypeScriptTypes === 'function' ? moduleApi.stripTypeScriptTypes(rawTs) : rawTs;
+  };
+
+  const resolveRefinedJs = extractExportedFn('resolveRefinedPopupState');
+  const resolveLazyStepJs = extractExportedFn('resolveLazyStepPopupState');
+  const resolveLazyStepPopupState = new Function(
+    'findBubbleAt',
+    'moveBubbleSelection',
+    `${resolveRefinedJs}\n${resolveLazyStepJs}\nreturn resolveLazyStepPopupState;`,
+  )(findBubbleAt, moveBubbleSelection);
+
+  const bubbleA = { rect: { x: 400, y: 80, w: 120, h: 90 }, kind: 'white', score: 0.9, textDensity: 0.12 };
+  const bubbleB = { rect: { x: 100, y: 120, w: 130, h: 95 }, kind: 'white', score: 0.88, textDensity: 0.11 };
+  const token = 'classic-cv@1|page1|800x1200|/pages/1';
+  const snapshot = {
+    img: {},
+    bubbles: [bubbleA],
+    index: 0,
+    token,
+    point: { x: 450, y: 120 },
+    localOnly: false,
+    openedByHover: false,
+    fullPageRefined: false,
+  };
+  const fullBubbles = [bubbleA, bubbleB];
+
+  // 1. User single-clicked sticker within 220ms after pressing ArrowRight -> pending close timer MUST NOT be cancelled.
+  assert.equal(
+    resolveLazyStepPopupState(
+      {
+        isOpen: true,
+        stepSessionSeq: 5,
+        currentSessionSeq: 5,
+        hasPendingSingleClickClose: true,
+        latestPopup: snapshot,
+        snapshot,
+        fullBubbles,
+      },
+      1,
+    ),
+    null,
+    'pending 1A single-click close timer must block late lazy stepBubble commit',
+  );
+
+  // 2. Popup closed before lazy scan resolved -> rejected.
+  assert.equal(
+    resolveLazyStepPopupState(
+      {
+        isOpen: false,
+        stepSessionSeq: 5,
+        currentSessionSeq: 5,
+        hasPendingSingleClickClose: false,
+        latestPopup: null,
+        snapshot,
+        fullBubbles,
+      },
+      1,
+    ),
+    null,
+    'closed popup must reject late lazy stepBubble commit',
+  );
+
+  // 3. Popup closed and re-opened on the exact same bubble (session seq advanced) -> rejected.
+  assert.equal(
+    resolveLazyStepPopupState(
+      {
+        isOpen: true,
+        stepSessionSeq: 5,
+        currentSessionSeq: 7,
+        hasPendingSingleClickClose: false,
+        latestPopup: snapshot,
+        snapshot,
+        fullBubbles,
+      },
+      1,
+    ),
+    null,
+    'mismatched session seq must reject late lazy stepBubble commit',
+  );
+
+  // 4. Live matching open session with no pending close -> advances to sibling bubble cleanly.
+  const stepped = resolveLazyStepPopupState(
+    {
+      isOpen: true,
+      stepSessionSeq: 5,
+      currentSessionSeq: 5,
+      hasPendingSingleClickClose: false,
+      latestPopup: snapshot,
+      snapshot,
+      fullBubbles,
+    },
+    1,
+  );
+  assert.ok(stepped, 'active matching session should step cleanly');
+  assert.equal(stepped.index, 1);
+  assert.equal(stepped.fullPageRefined, true);
+});
+
+test('3B-P2-2 & 3B-P2-3: Web Stage-1 / Stage-3 / Stage-4 align 1:1 with Android C++17', async () => {
+  const { detectBubbles } = await corePromise;
+  const {
+    isolateAndGateBubbleMask256,
+    shaveExternalDarkSpikes,
+    renderNaturalBubbleSticker,
+    computeNaturalStickerRoi,
+  } = await stickerPromise;
+
+  const size = 256;
+
+  // 1. Stage-3 1px shared black line divider: neighbor's very first white pixel (x=128) must be hard-zeroed to 0!
+  const sharedLineRgba = createImage(size, size, 248);
+  // Left bubble [64..126] x [80..176], shared 1px black line at x=127, right bubble [128..190] x [80..176].
+  fillRect(sharedLineRgba, size, size, 63, 79, 129, 2, 15);
+  fillRect(sharedLineRgba, size, size, 63, 176, 129, 2, 15);
+  fillRect(sharedLineRgba, size, size, 62, 79, 2, 99, 15);
+  fillRect(sharedLineRgba, size, size, 191, 79, 2, 99, 15);
+  // Strictly 1px black dividing wall at x=127!
+  fillRect(sharedLineRgba, size, size, 127, 80, 1, 96, 15);
+
+  const sharedProb = new Float32Array(size * size);
+  for (let y = 79; y <= 177; y += 1) {
+    for (let x = 62; x <= 192; x += 1) {
+      sharedProb[y * size + x] = 0.94;
+    }
+  }
+  const sharedRes = isolateAndGateBubbleMask256(sharedProb, sharedLineRgba, 96, 128, 'white');
+  assert.equal(sharedRes.accepted, true, 'left bubble with 1px shared divider must pass Stage-3');
+  assert.ok(sharedRes.cleanedProb256[128 * size + 126] > 0.9, 'own eroded white rim (x=126) must be preserved');
+  assert.ok(sharedRes.cleanedProb256[128 * size + 127] > 0.9, 'shared 1px black border (x=127) must be preserved');
+  assert.equal(
+    sharedRes.cleanedProb256[128 * size + 128],
+    0,
+    '1px neighbor white pixel (x=128) immediately across a 1px black line must be hard-zeroed to 0 (3B-P2-2)',
+  );
+  assert.equal(sharedRes.cleanedProb256[128 * size + 160], 0, 'neighbor interior must be hard-zeroed');
+
+  // 2. Stage-3 dark / gray-screentone classification on tap-connected component (>=55% luma<142 OR meanLuma<120)
+  //    and explicit Stage-4 isDarkBubble skip + light-bubble whiteCore >= 32 && >= 0.28 * fg guard.
+  const grayToneRgba = createImage(size, size, 248); // bright background outside bubble
+  fillRect(grayToneRgba, size, size, 78, 78, 100, 100, 128); // gray-tone interior: luma=128 < 142 (100% darkRatio >= 55%)
+  const grayToneProb = new Float32Array(size * size);
+  for (let y = 78; y < 178; y += 1) {
+    for (let x = 78; x < 178; x += 1) {
+      grayToneProb[y * size + x] = 0.92;
+    }
+  }
+  const grayToneRes = isolateAndGateBubbleMask256(grayToneProb, grayToneRgba, 128, 128);
+  assert.equal(grayToneRes.accepted, true, 'gray-screentone bubble must pass Stage-3');
+  assert.equal(grayToneRes.isDarkBubble, true, 'tap component with >=55% luma<142 must classify as dark bubble');
+
+  // Mean luminance < 120 case (e.g., 50% luma=20 + 50% luma=200 => darkRatio=50% < 55%, but meanLuma=110 < 120).
+  const meanDarkRgba = createImage(size, size, 248);
+  for (let y = 78; y < 178; y += 1) {
+    for (let x = 78; x < 178; x += 1) {
+      const v = (x + y) % 2 === 0 ? 20 : 200;
+      const p = (y * size + x) * 4;
+      meanDarkRgba[p] = v;
+      meanDarkRgba[p + 1] = v;
+      meanDarkRgba[p + 2] = v;
+    }
+  }
+  const meanDarkRes = isolateAndGateBubbleMask256(grayToneProb, meanDarkRgba, 128, 128);
+  assert.equal(meanDarkRes.accepted, true);
+  assert.equal(meanDarkRes.isDarkBubble, true, 'tap component with meanLuma < 120 must classify as dark bubble');
+
+  // Stage-4 explicit isDarkBubble skip & 28% white-core protection.
+  const sw = 80;
+  const sh = 80;
+  const darkAlpha = new Uint8Array(sw * sh);
+  const darkGuide = new Float32Array(sw * sh);
+  darkGuide.fill(0.1);
+  for (let y = 10; y < 70; y += 1) {
+    for (let x = 10; x < 70; x += 1) {
+      darkAlpha[y * sw + x] = 240;
+      // Add a small bright text cluster (40 pixels >= 32, but 40/3600 = 1.1% < 28%).
+      if (x >= 35 && x < 43 && y >= 35 && y < 40) {
+        darkGuide[y * sw + x] = 0.95;
+      }
+    }
+  }
+  const darkAlphaCopy = new Uint8Array(darkAlpha);
+  shaveExternalDarkSpikes(darkAlpha, darkGuide, sw, sh, true);
+  assert.deepEqual(darkAlpha, darkAlphaCopy, 'explicit isDarkBubble=true must skip Stage-4 shaving completely');
+  // Even with isDarkBubble=false, whiteCore (40) < 0.28 * fg (3600) must protect dark fill from shaving.
+  shaveExternalDarkSpikes(darkAlpha, darkGuide, sw, sh, false);
+  assert.deepEqual(darkAlpha, darkAlphaCopy, 'whiteCore < 0.28 * fg guard must protect predominantly dark bubbles');
+
+  // 3. Stage-3 fine halftone screentone thought bubble fallback vs strict no-seed rejection.
+  // Checkerboard of 1px luma=115 and 1px luma=240: darkRatio=50% (<55%), meanLuma=177.5 (>=120) -> light bubble,
+  // yet 1.5px erosion wipes out 100% of the cavity (`cavityArea === 0 < 16`).
+  const halftoneRgba = createImage(size, size, 248);
+  for (let y = 78; y < 178; y += 1) {
+    for (let x = 78; x < 178; x += 1) {
+      const v = (x + y) % 2 === 0 ? 115 : 240;
+      const p = (y * size + x) * 4;
+      halftoneRgba[p] = v;
+      halftoneRgba[p + 1] = v;
+      halftoneRgba[p + 2] = v;
+    }
+  }
+  // High-confidence (>= 0.72) & area >= 320 -> gracefully degrades to tap-connected component and succeeds.
+  const halftoneHighProb = new Float32Array(size * size);
+  for (let y = 78; y < 178; y += 1) {
+    for (let x = 78; x < 178; x += 1) halftoneHighProb[y * size + x] = 0.86;
+  }
+  const halftoneOk = isolateAndGateBubbleMask256(halftoneHighProb, halftoneRgba, 128, 128, 'white');
+  assert.equal(halftoneOk.accepted, true, 'fine halftone thought bubble with area>=320 && meanProb>=0.72 must degrade safely');
+
+  // Low-confidence (< 0.72) with cavityArea < 16 -> strictly rejected (never blindly falls back to raw mask!).
+  const halftoneWeakProb = new Float32Array(size * size);
+  for (let y = 78; y < 178; y += 1) {
+    for (let x = 78; x < 178; x += 1) halftoneWeakProb[y * size + x] = 0.66;
+  }
+  const halftoneWeak = isolateAndGateBubbleMask256(halftoneWeakProb, halftoneRgba, 128, 128, 'white');
+  assert.equal(halftoneWeak.accepted, false, 'weak no-cavity mask (meanProb < 0.72) must be rejected');
+  assert.equal(halftoneWeak.rejectReason, 'no-seed-near-tap');
+  const roiHalftone = computeNaturalStickerRoi({ x: 78, y: 78, w: 100, h: 100 }, size, size, { x: 128, y: 128 });
+  assert.equal(
+    renderNaturalBubbleSticker(
+      {
+        modelRgba: halftoneRgba,
+        hdRgba: halftoneRgba,
+        hdPixelWidth: size,
+        hdPixelHeight: size,
+        roi: roiHalftone,
+        bubbleKind: 'white',
+        cachedProb256: halftoneWeakProb,
+        cachedUsedNeural: true,
+        shadowEnabled: false,
+      },
+      null,
+    ),
+    null,
+    'weak no-seed rejection must return null',
+  );
+
+  // 4. Stage-1 BubbleDetectorCore: bright white enclosed bubble with 1 centered detached stroke (ー / small 2x2)
+  //    passes even with allowSilent=false, while border-attached stroke or gray oval is rejected.
+  const singleDashRgba = createImage(400, 320, 248);
+  ellipse(singleDashRgba, 400, 320, 200, 160, 72, 58, 12, 5);
+  // Single centered horizontal dash `ー` (w=12, h=2, area=24 — h=2 exercises low-scale small stroke acceptance!).
+  fillRect(singleDashRgba, 400, 320, 194, 159, 12, 2, 12);
+  const singleDashBubbles = detectBubbles(
+    { width: 400, height: 320, rgba: singleDashRgba },
+    { allowSilent: false, readingDirection: 'rtl' },
+  );
+  assert.equal(singleDashBubbles.length, 1, 'bright white enclosed bubble with 1 centered detached ー (h=2) must be detected');
+  assert.equal(singleDashBubbles[0].kind, 'white');
+
+  // Same single dash inside a dim gray oval (paper=180 < 195) must be rejected when allowSilent=false.
+  const graySingleDash = createImage(400, 320, 248);
+  ellipse(graySingleDash, 400, 320, 200, 160, 72, 58, 180, 0);
+  ellipse(graySingleDash, 400, 320, 200, 160, 72, 58, 12, 5);
+  fillRect(graySingleDash, 400, 320, 194, 159, 12, 2, 12);
+  assert.deepEqual(
+    detectBubbles({ width: 400, height: 320, rgba: graySingleDash }, { allowSilent: false }),
+    [],
+    'gray oval with single stroke (rawNonInkMean < 195) must be rejected',
+  );
+
+  // Low-scale small 2x2 stroke (area=4, h=2) centered inside bright white enclosed bubble.
+  const smallStrokeRgba = createImage(400, 320, 248);
+  ellipse(smallStrokeRgba, 400, 320, 200, 160, 60, 50, 12, 5);
+  fillRect(smallStrokeRgba, 400, 320, 199, 159, 2, 2, 12);
+  const smallStrokeBubbles = detectBubbles(
+    { width: 400, height: 320, rgba: smallStrokeRgba },
+    { allowSilent: false },
+  );
+  assert.equal(smallStrokeBubbles.length, 1, 'bright white enclosed bubble with 2x2 (area=4, h=2) centered stroke must be detected');
+
+  // 5. Stage-1 BubbleDetectorCore: dark bubble 10% inset must check ENTIRE bright-hole bbox (1:1 with C++17).
+  // Dark ellipse centered at (200, 160), rx=90, ry=65 => bbox [110..290] x [95..225] (w=181, h=131),
+  // 10% inset => innerMinX=128.1, innerMaxX=271.9, innerMinY=108.1, innerMaxY=211.9.
+  const edgeHoleDarkRgba = createImage(400, 320, 245);
+  ellipse(edgeHoleDarkRgba, 400, 320, 200, 160, 90, 65, 12);
+  // Place 3 bright holes whose CENTERS (cx=133 > 128.1) are inside the 10% inset,
+  // EXCEPT their left edges (x=123 < 128.1) cross OUTSIDE the 10% inset!
+  fillRect(edgeHoleDarkRgba, 400, 320, 123, 130, 20, 12, 245);
+  fillRect(edgeHoleDarkRgba, 400, 320, 123, 152, 20, 12, 245);
+  fillRect(edgeHoleDarkRgba, 400, 320, 123, 174, 20, 12, 245);
+  assert.deepEqual(
+    detectBubbles({ width: 400, height: 320, rgba: edgeHoleDarkRgba }),
+    [],
+    'dark bubble whose bright holes extend past the 10% bbox inset must be rejected (1:1 with C++17)',
+  );
+
+  // Moving the same 3 bright holes strictly inside [142..162] (wholly inside 10% inset [128.1..271.9]) -> detected!
+  const insetHoleDarkRgba = createImage(400, 320, 245);
+  ellipse(insetHoleDarkRgba, 400, 320, 200, 160, 90, 65, 12);
+  fillRect(insetHoleDarkRgba, 400, 320, 142, 130, 20, 12, 245);
+  fillRect(insetHoleDarkRgba, 400, 320, 142, 152, 20, 12, 245);
+  fillRect(insetHoleDarkRgba, 400, 320, 142, 174, 20, 12, 245);
+  const insetDarkBubbles = detectBubbles({ width: 400, height: 320, rgba: insetHoleDarkRgba });
+  assert.equal(insetDarkBubbles.length, 1);
+  assert.equal(insetDarkBubbles[0].kind, 'dark');
+});
+
+test('3B-P2-5: anisotropic display/original coordinate scaling, real unfiltered channel hit, and non-tautological contour-adjacent halo check', async () => {
+  const {
+    scaleRectBetweenSpaces,
+    registerUnfilteredPageSource,
+    clearUnfilteredPageSource,
+    detectClickCandidateSync,
+    detectForImage,
+    detectLocalForImage,
+    renderNaturalStickerForImage,
+    clearBubbleDetectionCache,
+  } = await servicePromise;
+  const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
+
+  // 1. Direct anisotropic bidirectional coordinate mapping unit test (`toOrigX !== toOrigY`).
+  const dispRectIn = { x: 100, y: 80, w: 200, h: 150 };
+  const toOrigX = 2.0; // 800 / 400
+  const toOrigY = 1.5; // 480 / 320
+  const origRectMapped = scaleRectBetweenSpaces(dispRectIn, toOrigX, toOrigY);
+  assert.deepEqual(origRectMapped, { x: 200, y: 120, w: 400, h: 225 });
+  const roundTripDisp = scaleRectBetweenSpaces(origRectMapped, 1 / toOrigX, 1 / toOrigY);
+  assert.ok(Math.abs(roundTripDisp.x - dispRectIn.x) < 1e-6);
+  assert.ok(Math.abs(roundTripDisp.y - dispRectIn.y) < 1e-6);
+  assert.ok(Math.abs(roundTripDisp.w - dispRectIn.w) < 1e-6);
+  assert.ok(Math.abs(roundTripDisp.h - dispRectIn.h) < 1e-6);
+
+  // 2. End-to-end BubbleDetectionService test with DIFFERENT pixel content in baked display <img> (400x320)
+  //    vs unfiltered original ImageBitmap (800x480, anisotropic 2.0x width x 1.5x height):
+  //    - Baked display <img> is solid purple poison (180, 30, 190) with ZERO bubbles.
+  //    - Unfiltered original ImageBitmap has a real white/warm-cream (250, 240, 200) speech bubble at
+  //      orig (200, 120, 400, 225) [center (400, 232.5)] -> display (100, 80, 200, 150) [center (200, 155)].
+  const origW = 800;
+  const origH = 480;
+  const origRgba = new Uint8ClampedArray(origW * origH * 4);
+  for (let i = 0; i < origW * origH; i += 1) {
+    origRgba[i * 4] = 170;
+    origRgba[i * 4 + 1] = 170;
+    origRgba[i * 4 + 2] = 170;
+    origRgba[i * 4 + 3] = 255;
+  }
+  // Fill bubble interior with distinctive warm cream (250, 240, 200), black outline (10, 10, 10), dark text.
+  for (let y = 0; y < origH; y += 1) {
+    for (let x = 0; x < origW; x += 1) {
+      const outer = ((x - 400) / 190) ** 2 + ((y - 232) / 108) ** 2;
+      const inner = ((x - 400) / 178) ** 2 + ((y - 232) / 96) ** 2;
+      const p = (y * origW + x) * 4;
+      if (outer <= 1 && inner >= 1) {
+        origRgba[p] = 10;
+        origRgba[p + 1] = 10;
+        origRgba[p + 2] = 10;
+      } else if (inner < 1) {
+        origRgba[p] = 250;
+        origRgba[p + 1] = 240;
+        origRgba[p + 2] = 200;
+      }
+    }
+  }
+  drawText(origRgba, origW, origH, 400, 232, 5, 3, 10);
+
+  const dispW = 400;
+  const dispH = 320;
+  const bakedPoisonRgba = new Uint8ClampedArray(dispW * dispH * 4);
+  for (let i = 0; i < dispW * dispH; i += 1) {
+    bakedPoisonRgba[i * 4] = 180;
+    bakedPoisonRgba[i * 4 + 1] = 30;
+    bakedPoisonRgba[i * 4 + 2] = 190;
+    bakedPoisonRgba[i * 4 + 3] = 255;
+  }
+
+  const origBitmap = {
+    label: 'unfiltered-orig-bitmap',
+    width: origW,
+    height: origH,
+    __rgba: origRgba,
+    close() {},
+  };
+  const bakedImg = {
+    label: 'baked-display-img',
+    complete: true,
+    naturalWidth: dispW,
+    naturalHeight: dispH,
+    src: 'blob:baked-override-aniso',
+    currentSrc: 'blob:baked-override-aniso',
+    dataset: { readerPageSrc: '/pages/aniso-1', readerHasInvert: 'true' },
+    getAttribute: (name) => (name === 'src' ? 'blob:baked-override-aniso' : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: dispW, height: dispH, right: dispW, bottom: dispH }),
+    __rgba: bakedPoisonRgba,
+  };
+
+  const drawnSources = [];
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalWorker = globalThis.Worker;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+
+  // Pixel-accurate mock 2D canvas sampler so drawImage reads real pixels from whichever source object was passed!
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      const state = { width: 0, height: 0, buf: null };
+      const canvas = {
+        get width() {
+          return state.width;
+        },
+        set width(v) {
+          state.width = v;
+          state.buf = state.width > 0 && state.height > 0 ? new Uint8ClampedArray(state.width * state.height * 4) : null;
+        },
+        get height() {
+          return state.height;
+        },
+        set height(v) {
+          state.height = v;
+          state.buf = state.width > 0 && state.height > 0 ? new Uint8ClampedArray(state.width * state.height * 4) : null;
+        },
+        getContext() {
+          return {
+            fillStyle: '#ffffff',
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            fillRect(x, y, w, h) {
+              if (!state.buf) return;
+              const v = this.fillStyle === '#ffffff' ? 255 : 0;
+              for (let yy = Math.max(0, y); yy < Math.min(state.height, y + h); yy += 1) {
+                for (let xx = Math.max(0, x); xx < Math.min(state.width, x + w); xx += 1) {
+                  const p = (yy * state.width + xx) * 4;
+                  state.buf[p] = v;
+                  state.buf[p + 1] = v;
+                  state.buf[p + 2] = v;
+                  state.buf[p + 3] = 255;
+                }
+              }
+            },
+            drawImage(srcObj, sx, sy, sw, sh, dx, dy, dw, dh) {
+              drawnSources.push(srcObj.label);
+              const srcRgba = srcObj.__rgba;
+              const srcW = srcObj.naturalWidth ?? srcObj.width;
+              const srcH = srcObj.naturalHeight ?? srcObj.height;
+              if (!srcRgba || !state.buf) return;
+              const dx0 = Math.max(0, Math.floor(dx));
+              const dy0 = Math.max(0, Math.floor(dy));
+              const dx1 = Math.min(state.width, Math.ceil(dx + dw));
+              const dy1 = Math.min(state.height, Math.ceil(dy + dh));
+              for (let y = dy0; y < dy1; y += 1) {
+                const srcY = Math.max(0, Math.min(srcH - 1, Math.floor(sy + ((y - dy + 0.5) / Math.max(1e-6, dh)) * sh)));
+                for (let x = dx0; x < dx1; x += 1) {
+                  const srcX = Math.max(0, Math.min(srcW - 1, Math.floor(sx + ((x - dx + 0.5) / Math.max(1e-6, dw)) * sw)));
+                  const sp = (srcY * srcW + srcX) * 4;
+                  const dp = (y * state.width + x) * 4;
+                  state.buf[dp] = srcRgba[sp];
+                  state.buf[dp + 1] = srcRgba[sp + 1];
+                  state.buf[dp + 2] = srcRgba[sp + 2];
+                  state.buf[dp + 3] = srcRgba[sp + 3];
+                }
+              }
+            },
+            getImageData(_x, _y, w, h) {
+              return { data: state.buf ? new Uint8ClampedArray(state.buf) : new Uint8ClampedArray(w * h * 4) };
+            },
+          };
+        },
+      };
+      return canvas;
+    },
+  };
+  globalThis.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+  // Disable Worker so BubbleDetectionService runs real synchronous fallback on the exact sampled pixels!
+  globalThis.Worker = undefined;
+
+  // Non-tautological contour-adjacent exterior halo measurer:
+  // BFS outward from opaque foreground (`alpha >= 128`) across the entire sticker canvas and
+  // inspect exterior ring `d in [4, 10]` (strictly outside the 1~3px Guided Filter AA edge and
+  // inside the sticker region around the contour, NOT the tautological outermost 2px padding).
+  const measureExteriorContourHalo = (rgba, w, h) => {
+    const n = w * h;
+    const dist = new Int16Array(n);
+    dist.fill(-1);
+    const queue = new Int32Array(n);
+    let head = 0;
+    let tail = 0;
+    let fgPixels = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (rgba[i * 4 + 3] >= 128) {
+        dist[i] = 0;
+        queue[tail++] = i;
+        fgPixels += 1;
+      }
+    }
+    while (head < tail) {
+      const idx = queue[head++];
+      const nextD = dist[idx] + 1;
+      if (nextD > 10) continue;
+      const x = idx % w;
+      const y = (idx - x) / w;
+      if (x > 0 && dist[idx - 1] < 0) {
+        dist[idx - 1] = nextD;
+        queue[tail++] = idx - 1;
+      }
+      if (x + 1 < w && dist[idx + 1] < 0) {
+        dist[idx + 1] = nextD;
+        queue[tail++] = idx + 1;
+      }
+      if (y > 0 && dist[idx - w] < 0) {
+        dist[idx - w] = nextD;
+        queue[tail++] = idx - w;
+      }
+      if (y + 1 < h && dist[idx + w] < 0) {
+        dist[idx + w] = nextD;
+        queue[tail++] = idx + w;
+      }
+    }
+    let bandCount = 0;
+    let haloAlphaPixels = 0;
+    let pureShadowPixels = 0;
+    for (let i = 0; i < n; i += 1) {
+      const d = dist[i];
+      const a = rgba[i * 4 + 3];
+      if (d >= 2 && d <= 10 && a > 0 && rgba[i * 4] === 0 && rgba[i * 4 + 1] === 0 && rgba[i * 4 + 2] === 0) {
+        pureShadowPixels += 1;
+      }
+      if (d >= 4 && d <= 10) {
+        bandCount += 1;
+        if (a > 0) haloAlphaPixels += 1;
+      }
+    }
+    return { fgPixels, bandCount, haloAlphaPixels, pureShadowPixels };
+  };
+
+  try {
+    clearBubbleDetectionCache();
+    registerUnfilteredPageSource(bakedImg, {
+      unfilteredSrc: 'blob:unfiltered-orig-aniso',
+      unfilteredBitmap: origBitmap,
+      naturalWidth: origW,
+      naturalHeight: origH,
+      hasBakedOverride: true,
+      hasInvert: true,
+    });
+
+    // 2a. Synchronous click hit-test hits unfiltered original and maps rect back to 400x320 display space.
+    const syncHit = detectClickCandidateSync(bakedImg, 200, 155, 'rtl');
+    assert.ok(syncHit && syncHit.bubbles.length >= 1, 'sync hit-test must find bubble via unfiltered original');
+    const syncRect = syncHit.bubbles[syncHit.index].rect;
+    assert.ok(
+      iou(syncRect, { x: 105, y: 83, w: 190, h: 144 }) > 0.72,
+      `sync rect must map back to 400x320 display space, got ${JSON.stringify(syncRect)}`,
+    );
+
+    // 2b. Full-page & local detection also map accurately back to 400x320 display space.
+    const fullBubbles = await detectForImage(bakedImg, { priority: 'high', longSide: 1000 });
+    assert.equal(fullBubbles.length, 1);
+    assert.ok(
+      iou(fullBubbles[0].rect, { x: 105, y: 83, w: 190, h: 144 }) > 0.72,
+      `full-page rect must map back to display space, got ${JSON.stringify(fullBubbles[0].rect)}`,
+    );
+
+    const localBubble = await detectLocalForImage(bakedImg, 200, 155, { priority: 'high' });
+    assert.ok(localBubble);
+    assert.ok(
+      iou(localBubble.rect, { x: 105, y: 83, w: 190, h: 144 }) > 0.72,
+      `local rect must map back to display space, got ${JSON.stringify(localBubble.rect)}`,
+    );
+
+    // 2c. Natural sticker cutout hits unfiltered original, maps tightNaturalRect back to 400x320 display space,
+    //     and renders foreground pixels from unfiltered warm-cream (250,240,200) + Levels + Invert!
+    const sticker = await renderNaturalStickerForImage(bakedImg, {
+      bubbleRect: fullBubbles[0].rect,
+      tapPoint: { x: 200, y: 155 },
+      bubbleKind: 'white',
+      targetPixelScale: 1.0,
+      colorFilter: {
+        invert: true,
+        mangaFilter: { level: { enabled: true, black: 6, white: 94, center: 50, minimum: 0, maximum: 100 } },
+      },
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.ok(sticker, 'sticker must render via unfiltered original channel');
+
+    // Verify drawImage NEVER touched baked display pixels!
+    assert.ok(drawnSources.length > 0);
+    assert.equal(
+      drawnSources.includes('baked-display-img'),
+      false,
+      `Rev44-P1-2 must NEVER read baked display pixels when unfiltered original is registered, saw ${drawnSources}`,
+    );
+
+    // Verify tightNaturalRect is mapped back to 400x320 display space (NOT 800x480 original space!).
+    assert.ok(
+      sticker.tightNaturalRect.x < 160 &&
+        sticker.tightNaturalRect.x + sticker.tightNaturalRect.w <= dispW + 1 &&
+        sticker.tightNaturalRect.y < 130 &&
+        sticker.tightNaturalRect.y + sticker.tightNaturalRect.h <= dispH + 1,
+      `tightNaturalRect must be in 400x320 display space, got ${JSON.stringify(sticker.tightNaturalRect)}`,
+    );
+    assert.ok(
+      iou(sticker.tightNaturalRect, { x: 105, y: 83, w: 190, h: 144 }) > 0.65,
+      `tightNaturalRect anisotropic IoU too low: ${JSON.stringify(sticker.tightNaturalRect)}`,
+    );
+
+    // Verify foreground pixels truly originated from unfiltered warm-cream (250,240,200) after Levels+Invert:
+    // inverted cream -> dark blue-tinted (r < 20, b > r + 15), black ink -> bright (> 220), zero baked purple/green!
+    const px = new Uint8ClampedArray(sticker.rgbaBuffer);
+    let invertedCreamPixels = 0;
+    let brightInkPixels = 0;
+    let bakedPoisonPixels = 0;
+    for (let i = 0; i < sticker.width * sticker.height; i += 1) {
+      const r = px[i * 4];
+      const g = px[i * 4 + 1];
+      const b = px[i * 4 + 2];
+      const a = px[i * 4 + 3];
+      if (a < 220) continue;
+      if (r < 25 && g < 35 && b > r + 15) invertedCreamPixels += 1;
+      if (r > 220 && g > 220 && b > 220) brightInkPixels += 1;
+      if ((r > 150 && g < 60 && b > 160) || (r < 100 && g > 190 && b < 100)) bakedPoisonPixels += 1;
+    }
+    assert.ok(
+      invertedCreamPixels > 500,
+      `foreground paper must come from unfiltered warm-cream + Levels + Invert, got ${invertedCreamPixels}`,
+    );
+    assert.ok(brightInkPixels > 100, `foreground ink must invert to bright, got ${brightInkPixels}`);
+    assert.equal(bakedPoisonPixels, 0, 'sticker foreground must never contain baked display pixels');
+
+    // 3. Non-tautological contour-adjacent exterior halo verification (`d in [4, 10]` outside foreground).
+    const invertedHalo = measureExteriorContourHalo(px, sticker.width, sticker.height);
+    assert.ok(invertedHalo.fgPixels > 500 && invertedHalo.bandCount > 100, JSON.stringify(invertedHalo));
+    assert.equal(
+      invertedHalo.pureShadowPixels,
+      0,
+      `inverted sticker must have ZERO contour-adjacent shadow pixels in d=[2..10], got ${JSON.stringify(invertedHalo)}`,
+    );
+    assert.equal(
+      invertedHalo.haloAlphaPixels,
+      0,
+      `inverted sticker must have ZERO contour-adjacent exterior halo pixels in d=[4..10], got ${JSON.stringify(invertedHalo)}`,
+    );
+
+    // Sanity check proving `measureExteriorContourHalo` is genuinely discriminating (non-tautological):
+    // rendering the exact same bubble WITH shadowEnabled=true MUST report > 100 exterior shadow pixels in d=[3..8].
+    const imgBase = bubbleImage();
+    const roiBase = computeNaturalStickerRoi({ x: 100, y: 85, w: 200, h: 150 }, imgBase.width, imgBase.height, {
+      x: 200,
+      y: 160,
+    });
+    const modelBase = new Uint8ClampedArray(256 * 256 * 4);
+    modelBase.fill(255);
+    for (let y = 0; y < 256; y += 1) {
+      for (let x = 0; x < 256; x += 1) {
+        const sx = Math.floor(roiBase.roiX + (x / 256) * roiBase.roiSpan);
+        const sy = Math.floor(roiBase.roiY + (y / 256) * roiBase.roiSpan);
+        if (sx >= 0 && sy >= 0 && sx < imgBase.width && sy < imgBase.height) {
+          const sp = (sy * imgBase.width + sx) * 4;
+          const dp = (y * 256 + x) * 4;
+          modelBase[dp] = imgBase.rgba[sp];
+          modelBase[dp + 1] = imgBase.rgba[sp + 1];
+          modelBase[dp + 2] = imgBase.rgba[sp + 2];
+          modelBase[dp + 3] = 255;
+        }
+      }
+    }
+    const hdBase = cropImage(imgBase, { sx: roiBase.hdX, sy: roiBase.hdY, sw: roiBase.hdW, sh: roiBase.hdH });
+    const shadowed = renderNaturalBubbleSticker(
+      {
+        modelRgba: modelBase,
+        hdRgba: hdBase.rgba,
+        hdPixelWidth: hdBase.width,
+        hdPixelHeight: hdBase.height,
+        roi: roiBase,
+        bubbleKind: 'white',
+        shadowEnabled: true,
+        devicePixelRatio: 1,
+      },
+      null,
+    );
+    assert.ok(shadowed);
+    const shadowedHalo = measureExteriorContourHalo(
+      new Uint8ClampedArray(shadowed.rgbaBuffer),
+      shadowed.width,
+      shadowed.height,
+    );
+    assert.ok(
+      shadowedHalo.haloAlphaPixels > 500 && shadowedHalo.pureShadowPixels > 500,
+      `contour-adjacent halo checker must detect active shadows (non-tautological), got ${JSON.stringify(shadowedHalo)}`,
+    );
+  } finally {
+    clearUnfilteredPageSource(bakedImg);
+    clearBubbleDetectionCache();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.Worker = originalWorker;
+    globalThis.getComputedStyle = originalGetComputedStyle;
   }
 });

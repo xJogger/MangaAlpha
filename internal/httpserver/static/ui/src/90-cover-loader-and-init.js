@@ -1200,6 +1200,9 @@
   const PENDING_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
   const PENDING_MAX = 50;
   const PENDING_GRACE_MS = 500;
+  const PENDING_BEACON_BADGE_GRACE_MS = 1500;
+  const PENDING_SERVER_BASELINE_TOLERANCE_MS = 1000;
+  const PENDING_SERVER_NEWER_TOLERANCE_MS = 2000;
   const pendingInFlight = new Map();
   let pendingGraceTimer = null;
 
@@ -1306,13 +1309,59 @@
     return Boolean(rp && Number(rp.page || 0) === p.page && Boolean(rp.completed) === p.completed);
   }
 
+  function parsePendingTimestampMs(raw) {
+    if (typeof raw !== 'string') return 0;
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function serverProgressTimestampMs(rp) {
+    if (!rp || typeof rp !== 'object') return 0;
+    const raw = rp.lastModified || rp.readDate || '';
+    return parsePendingTimestampMs(raw);
+  }
+
+  function isServerProgressNewerThanPending(rp, p) {
+    if (!p || !rp) return false;
+    const serverMs = serverProgressTimestampMs(rp);
+    if (!(serverMs > 0)) return false;
+    const baselineMs = parsePendingTimestampMs(p.serverBaselineUpdatedAt);
+    if (baselineMs > 0) {
+      return serverMs > baselineMs + PENDING_SERVER_BASELINE_TOLERANCE_MS;
+    }
+    const pendingMs = Number(p.updatedAt || 0);
+    if (!(pendingMs > 0)) return false;
+    const clockOffsetMs = typeof p.serverClockOffsetMs === 'number' && Number.isFinite(p.serverClockOffsetMs)
+      ? p.serverClockOffsetMs : 0;
+    const adjustedUpdatedAt = pendingMs + clockOffsetMs;
+    return serverMs > adjustedUpdatedAt + PENDING_SERVER_NEWER_TOLERANCE_MS;
+  }
+
+  function isPendingInBeaconGrace(p, now = Date.now()) {
+    if (!p) return false;
+    const queuedAt = Number(p.beaconQueuedAt || 0);
+    return queuedAt > 0 && now - queuedAt >= 0 && now - queuedAt < PENDING_BEACON_BADGE_GRACE_MS;
+  }
+
   function mergePendingBookProgress(book, uid = currentUserId()) {
     if (!book?.id) return book;
-    const p = readPendingProgressMap(uid)[String(book.id)];
-    if (!p || serverProgressMatchesPending(book.readProgress, p)) return book;
-    if (p.deleted) return { ...book, readProgress: null, _pendingSync: true };
+    const bookId = String(book.id);
+    const p = readPendingProgressMap(uid)[bookId];
+    if (!p) return book;
+    if (serverProgressMatchesPending(book.readProgress, p) || isServerProgressNewerThanPending(book.readProgress, p)) {
+      removePendingIfUnchanged(uid, bookId, p.writerId, p.sequence);
+      return book;
+    }
+    const suppressPendingBadge = isPendingInBeaconGrace(p);
+    if (p.deleted) {
+      return suppressPendingBadge
+        ? { ...book, readProgress: null, _pendingMerged: true }
+        : { ...book, readProgress: null, _pendingSync: true, _pendingMerged: true };
+    }
     const totalPages = Number(book.media?.pagesCount || p.totalPages || 0);
-    return {
+    const merged = {
       ...book,
       ...(totalPages > 0 && !book.media?.pagesCount ? { media: { ...(book.media || {}), pagesCount: totalPages } } : {}),
       readProgress: {
@@ -1321,8 +1370,10 @@
         completed: p.completed,
         readDate: new Date(Number(p.updatedAt) || Date.now()).toISOString(),
       },
-      _pendingSync: true,
+      _pendingMerged: true,
     };
+    if (!suppressPendingBadge) merged._pendingSync = true;
+    return merged;
   }
 
   function pendingSeriesCardOverlay(s, uid = currentUserId()) {
@@ -1343,11 +1394,11 @@
         unread = Math.max(0, total - read);
       }
     }
-    return { unread, read, hasPending: true };
+    return { unread, read, hasPending: list.some((r) => !isPendingInBeaconGrace(r)) };
   }
 
   function mergePendingSeriesDetailTarget(seriesID, books, rawBooks, startTarget, readBooksCount, booksTotal, hasMoreBooks) {
-    if (!Array.isArray(books) || !books.some((b) => b?._pendingSync)) return { startTarget, readBooksCount };
+    if (!Array.isArray(books) || !books.some((b) => b?._pendingSync || b?._pendingMerged)) return { startTarget, readBooksCount };
     const pMap = readPendingProgressMap(currentUserId());
     let delta = 0;
     for (let i = 0; i < books.length; i += 1) {
@@ -1358,7 +1409,7 @@
     const nextRead = !hasMoreBooks
       ? books.filter((b) => b?.readProgress?.completed).length
       : Math.max(0, Math.min(Number(booksTotal || books.length), Number(readBooksCount || 0) + delta));
-    const pendingBooks = books.filter((b) => b?._pendingSync && pMap[String(b.id)])
+    const pendingBooks = books.filter((b) => (b?._pendingSync || b?._pendingMerged) && pMap[String(b.id)])
       .sort((a, b) => (Number(pMap[String(b.id)].updatedAt || 0) - Number(pMap[String(a.id)].updatedAt || 0)) || (pMap[String(b.id)].sequence - pMap[String(a.id)].sequence));
     if (!pendingBooks.length) return { startTarget, readBooksCount: nextRead };
     const latest = pendingBooks[0];
@@ -1385,11 +1436,12 @@
   function syncPendingProgressBadgesInDom(uid = currentUserId()) {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
     const pMap = uid ? readPendingProgressMap(uid) : {};
-    const pSeries = new Set(Object.values(pMap).map((r) => r?.seriesId).filter(Boolean));
+    const now = Date.now();
+    const pSeries = new Set(Object.values(pMap).filter((r) => r && !isPendingInBeaconGrace(r, now)).map((r) => r.seriesId).filter(Boolean));
     const drop = (el) => (el.parentNode?.removeChild ? el.parentNode.removeChild(el) : el.remove?.());
     document.querySelectorAll('[data-pending-sync-book]').forEach((el) => {
       const bid = el.getAttribute?.('data-pending-sync-book');
-      if (!bid || !pMap[bid]) drop(el);
+      if (!bid || !pMap[bid] || isPendingInBeaconGrace(pMap[bid], now)) drop(el);
     });
     document.querySelectorAll('[data-pending-sync-series]').forEach((el) => {
       const sid = el.getAttribute?.('data-pending-sync-series');
@@ -1444,9 +1496,12 @@
     const now = Date.now();
     let minDelay = 0;
     const ready = recs.filter((r) => {
-      const age = Number(r.updatedAt) > 0 ? now - Number(r.updatedAt) : PENDING_GRACE_MS;
-      if (!immediate && age >= 0 && age < PENDING_GRACE_MS) {
-        const w = PENDING_GRACE_MS - age;
+      const hasBeacon = Number(r.beaconQueuedAt) > 0;
+      const graceMs = hasBeacon ? PENDING_BEACON_BADGE_GRACE_MS : PENDING_GRACE_MS;
+      const refTime = hasBeacon ? Number(r.beaconQueuedAt) : Number(r.updatedAt);
+      const age = refTime > 0 ? now - refTime : graceMs;
+      if (!immediate && age >= 0 && age < graceMs) {
+        const w = graceMs - age;
         if (!minDelay || w < minDelay) minDelay = w;
         return false;
       }
@@ -1470,6 +1525,12 @@
       }
       const job = (async () => {
         const headers = { 'X-FK115-User-Id': uid, 'X-FK115-Progress-Order': `${r.writerId}:${r.sequence}` };
+        if (parsePendingTimestampMs(r.serverBaselineUpdatedAt) > 0) {
+          headers['X-FK115-Progress-Baseline-Updated-At'] = String(r.serverBaselineUpdatedAt).trim();
+        }
+        if (Number(r.updatedAt) > 0) {
+          headers['X-FK115-Progress-Client-Updated-At'] = new Date(Number(r.updatedAt)).toISOString();
+        }
         try {
           await api(`/api/v1/books/${encodeURIComponent(r.bookId)}/read-progress`, r.deleted
             ? { method: 'DELETE', headers }

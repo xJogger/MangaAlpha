@@ -183,6 +183,7 @@ internal data class NaturalStickerMaskData(
     val roiEffective: RectF,
     val tightEffective: RectF,
     val usedMicroUNet: Boolean,
+    val isDarkBubble: Boolean = false,
 )
 
 /**
@@ -282,7 +283,7 @@ internal class BubbleDetectionCoordinator(
         BubbleDetectorNative.isNativeAvailable || BubbleDetectorNative.predictMaskOverrideForTest != null
 
     /**
-     * Lazily loads `bubble_micro_unet_v1.mabm` on `standard` non-low-RAM builds once.
+     * Lazily loads `bubble_micro_unet_v2.mabm` on `standard` non-low-RAM builds once.
      * Strictly no-op on `eink` edition and `LOW_RAM_LOCAL_ONLY` tier (0ms classic CV fallback).
      */
     suspend fun ensureMicroUNetLoadedIfEligible(): Boolean {
@@ -324,6 +325,7 @@ internal class BubbleDetectionCoordinator(
     internal fun tripCircuitBreaker(reason: Throwable? = null) {
         circuitBroken.set(true)
         BubbleDetectorNative.bumpEpoch()
+        BubbleDetectorNative.releaseMicroUNetArena()
         geometryCache.evictAll()
         if (circuitNotified.compareAndSet(false, true)) {
             val message = when (reason) {
@@ -894,34 +896,73 @@ internal class BubbleDetectionCoordinator(
         if (effW <= 0 || effH <= 0) return null
 
         return withContext(workerDispatcher) {
-            val roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(bubble, effW, effH)
-            val roi256 = renderUncoloredEffectiveRegionFromMemory(
-                hit = hit,
-                effectiveRect = roiEffective,
-                outW = BubbleDetectorNative.MASK_SIDE,
-                outH = BubbleDetectorNative.MASK_SIDE,
-            ) ?: return@withContext null
+            val seedX = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveX else bubble.centerX
+            val seedY = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveY else bubble.centerY
+            var roiEffective = BubbleGeometry.computeAdaptiveStickerRoi(
+                bubble = bubble,
+                effectiveW = effW,
+                effectiveH = effH,
+                tapX = seedX,
+                tapY = seedY,
+            )
+
+            fun runMaskPass(roiRect: RectF): BubbleMaskPrediction? {
+                val roi256 = renderUncoloredEffectiveRegionFromMemory(
+                    hit = hit,
+                    effectiveRect = roiRect,
+                    outW = BubbleDetectorNative.MASK_SIDE,
+                    outH = BubbleDetectorNative.MASK_SIDE,
+                ) ?: return null
+                return try {
+                    if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
+                    val tapX256 = ((seedX - roiRect.left) * BubbleDetectorNative.MASK_SIDE / roiRect.width())
+                        .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
+                    val tapY256 = ((seedY - roiRect.top) * BubbleDetectorNative.MASK_SIDE / roiRect.height())
+                        .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
+                    BubbleDetectorNative.predictBubbleMask256(
+                        roiBitmap256 = roi256,
+                        tapX256 = tapX256,
+                        tapY256 = tapY256,
+                        invertLuma = hit.invertLuma,
+                        allowModel = shouldUseMicroUNet(),
+                        jobEpoch = jobEpoch,
+                    )
+                } finally {
+                    if (!roi256.isRecycled) roi256.recycle()
+                }
+            }
 
             try {
-                if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return@withContext null
-                val seedX = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveX else bubble.centerX
-                val seedY = if (bubble.contains(hit.effectiveX, hit.effectiveY)) hit.effectiveY else bubble.centerY
-                val tapX256 = ((seedX - roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiEffective.width())
-                    .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
-                val tapY256 = ((seedY - roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiEffective.height())
-                    .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
-
-                val pred = BubbleDetectorNative.predictBubbleMask256(
-                    roiBitmap256 = roi256,
-                    tapX256 = tapX256,
-                    tapY256 = tapY256,
-                    invertLuma = hit.invertLuma,
-                    allowModel = shouldUseMicroUNet(),
-                    jobEpoch = jobEpoch,
-                ) ?: return@withContext null
-
+                var pred = runMaskPass(roiEffective) ?: return@withContext null
                 if (pred.area < 24 || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
                     return@withContext null
+                }
+
+                // Stage-2 (2A): If Pass-1 mask hits a non-physical-edge inner wall, shift 16% toward
+                // the hit wall(s) and expand 1.42x, retrying model inference STRICTLY AT MOST ONCE.
+                val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
+                    roiEffective = roiEffective,
+                    minX = pred.minX,
+                    minY = pred.minY,
+                    maxX = pred.maxX,
+                    maxY = pred.maxY,
+                    effectiveW = effW,
+                    effectiveH = effH,
+                )
+                if (expandedRoi != null && !isCircuitBroken && !BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                    val retryPred = runMaskPass(expandedRoi)
+                    if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                        return@withContext null
+                    }
+                    if (retryPred == null ||
+                        retryPred.area < 24 ||
+                        retryPred.maxX <= retryPred.minX ||
+                        retryPred.maxY <= retryPred.minY
+                    ) {
+                        return@withContext null
+                    }
+                    roiEffective = expandedRoi
+                    pred = retryPred
                 }
 
                 val scaleX = roiEffective.width() / BubbleDetectorNative.MASK_SIDE.toFloat()
@@ -936,6 +977,7 @@ internal class BubbleDetectionCoordinator(
                     roiEffective = roiEffective,
                     tightEffective = RectF(tightLeft, tightTop, tightRight, tightBottom),
                     usedMicroUNet = pred.usedMicroUNet,
+                    isDarkBubble = pred.isDarkBubble || bubble.kind == BubbleKind.INVERTED_DARK,
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -947,8 +989,6 @@ internal class BubbleDetectionCoordinator(
                 null
             } catch (_: Exception) {
                 null
-            } finally {
-                if (!roi256.isRecycled) roi256.recycle()
             }
         }
     }
@@ -1185,6 +1225,7 @@ internal class BubbleDetectionCoordinator(
                 einkMoatRadiusPx = einkMoatRadiusPx,
                 einkBorderRadiusPx = einkBorderRadiusPx,
                 einkMode = einkMode,
+                isDarkBubble = maskData.isDarkBubble,
                 jobEpoch = jobEpoch,
             )
             if (!ok || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
@@ -1252,6 +1293,8 @@ internal class BubbleSessionController(
         val hit: BubbleTapHit,
         val tapX: Float,
         val tapY: Float,
+        val hasFullPageList: Boolean,
+        val activeMaskData: NaturalStickerMaskData? = null,
     )
 
     private val sessionCounter = AtomicLong(0L)
@@ -1310,73 +1353,10 @@ internal class BubbleSessionController(
         }
 
         val current = _popupState.value
-        val toleranceEffectivePx = BubbleGeometry.toleranceDpToEffectivePx(
-            toleranceDp = BubbleGeometry.TAP_BORDER_TOLERANCE_DP,
-            contentRectPx = hit.contentRectPx,
-            effectiveW = hit.slotKey.effectiveW,
-            effectiveH = hit.slotKey.effectiveH,
-            density = hit.density,
-        )
-
-        // Popup already open: tap another bubble -> seamless one-step switch;
-        // tap blank or same bubble -> close AND consume tap (prevent accidental page turn).
+        // 1A deterministic single-tap dismiss: whenever a popup/sticker is open (both
+        // NATURAL_STICKER and CLASSIC_CARD), ANY single tap unconditionally dismisses and
+        // consumes the tap (never switches to another bubble on single tap or flips the page).
         if (current != null) {
-            if (hit.slotKey == current.slotKey) {
-                val tapped = BubbleGeometry.findBubbleAt(
-                    bubbles = current.bubbles,
-                    px = hit.effectiveX,
-                    py = hit.effectiveY,
-                    tolerancePx = toleranceEffectivePx,
-                )
-                if (tapped != null) {
-                    val idx = current.bubbles.indexOf(tapped)
-                    if (idx >= 0 && idx != current.currentIndex) {
-                        switchBubbleInOpenSession(hit, current, idx)
-                        return true
-                    }
-                }
-                dismiss()
-                return true
-            }
-
-            // Rev-P2-4 #2: Double-page / continuous mode sibling page tap cache-miss branch MUST
-            // cancel any in-flight previous-page refineJob and bump activeEpoch BEFORE calling
-            // detectFastRoi so the old full-page scan aborts cooperatively in < 1ms.
-            val cachedSibling = coordinator.getCachedBubbles(hit.slotKey)
-            val siblingBubbles = if (cachedSibling != null) {
-                cachedSibling
-            } else {
-                refineJob?.cancel()
-                refineJob = null
-                val siblingEpoch = BubbleDetectorNative.bumpEpoch()
-                coordinator.detectFastRoi(hit, siblingEpoch)
-            }
-            if (coordinator.isCircuitBroken) {
-                dismiss()
-                return true
-            }
-            if (!siblingBubbles.isNullOrEmpty()) {
-                val tapped = BubbleGeometry.findBubbleAt(
-                    bubbles = siblingBubbles,
-                    px = hit.effectiveX,
-                    py = hit.effectiveY,
-                    tolerancePx = toleranceEffectivePx,
-                )
-                if (tapped != null) {
-                    val idx = siblingBubbles.indexOf(tapped).coerceAtLeast(0)
-                    val fromCache = cachedSibling != null
-                    openPopup(
-                        hit = hit,
-                        bubbles = siblingBubbles,
-                        index = idx,
-                        triggerMode = config.triggerMode,
-                        displayStyle = config.displayStyle,
-                        zoom = current.activeZoom,
-                        needsFullPageRefinement = !fromCache && coordinator.budget.allowFullPageRefinement,
-                    )
-                    return true
-                }
-            }
             dismiss()
             return true
         }
@@ -1385,6 +1365,14 @@ internal class BubbleSessionController(
         if (config.triggerMode != BubbleTriggerMode.TAP_WHEN_ENABLED) {
             return false
         }
+
+        val toleranceEffectivePx = BubbleGeometry.toleranceDpToEffectivePx(
+            toleranceDp = BubbleGeometry.TAP_BORDER_TOLERANCE_DP,
+            contentRectPx = hit.contentRectPx,
+            effectiveW = hit.slotKey.effectiveW,
+            effectiveH = hit.slotKey.effectiveH,
+            density = hit.density,
+        )
 
         val cached = coordinator.getCachedBubbles(hit.slotKey)
         if (cached != null) {
@@ -1478,6 +1466,14 @@ internal class BubbleSessionController(
             }
         }
 
+        // If long-pressing on a sibling page while an earlier page's refineJob is in flight,
+        // cancel it before bumping activeEpoch and scanning the new page.
+        val openPopup = _popupState.value
+        if (openPopup != null && openPopup.slotKey != hit.slotKey) {
+            refineJob?.cancel()
+            refineJob = null
+        }
+
         val jobEpoch = BubbleDetectorNative.bumpEpoch()
         val roiBubbles = coordinator.detectFastRoi(hit, jobEpoch)
         if (coordinator.isCircuitBroken) return false
@@ -1538,26 +1534,66 @@ internal class BubbleSessionController(
      * Strictly clamps at index `0` and `bubbles.lastIndex` so volume keys NEVER cross pages
      * while the magnifier popup is open.
      *
+     * In [BubbleDisplayStyle.NATURAL_STICKER] mode (where background full-page refinement is
+     * disabled on open), lazily runs ONE full-page scan on demand when stepping from local-only
+     * candidates.
+     *
      * Returns `true` if the popup is open (key/action consumed), `false` if closed.
      */
     fun stepBubble(delta: Int): Boolean {
         val current = _popupState.value ?: return false
-        if (current.localOnly || current.bubbles.size <= 1 || delta == 0) {
+        if (current.localOnly || delta == 0) {
+            return true
+        }
+        val ctx = activeContext
+        if (ctx != null &&
+            !ctx.hasFullPageList &&
+            coordinator.budget.allowFullPageRefinement &&
+            refineJob?.isActive != true
+        ) {
+            val cached = coordinator.getCachedBubbles(ctx.hit.slotKey)
+            if (!cached.isNullOrEmpty()) {
+                val epoch = BubbleDetectorNative.bumpEpoch()
+                applyFullPageBubbles(
+                    sessionId = current.sessionId,
+                    hit = ctx.hit,
+                    fullBubbles = cached,
+                    initialIndex = current.currentIndex,
+                    pendingStepDelta = delta,
+                    jobEpoch = epoch,
+                )
+                return true
+            }
+            val lazyEpoch = BubbleDetectorNative.bumpEpoch()
+            _popupState.value = current.copy(isRefining = true)
+            refineJob = scope.launch {
+                runFullPageRefinement(
+                    sessionId = current.sessionId,
+                    hit = ctx.hit,
+                    initialIndex = current.currentIndex,
+                    sessionEpoch = lazyEpoch,
+                    pendingStepDelta = delta,
+                )
+            }
+            return true
+        }
+        if (current.bubbles.size <= 1) {
             return true
         }
         val target = (current.currentIndex + delta).coerceIn(0, current.bubbles.lastIndex)
         if (target == current.currentIndex) {
             return true
         }
-        return selectBubble(target)
+        val stepDirection = if (delta > 0) 1 else -1
+        return selectBubble(target, stepDirection = stepDirection)
     }
 
-    fun selectBubble(index: Int): Boolean {
+    fun selectBubble(index: Int, stepDirection: Int = 0): Boolean {
         val current = _popupState.value ?: return false
         val ctx = activeContext ?: return false
         if (index !in current.bubbles.indices) return false
         if (index == current.currentIndex) return true
-        switchBubbleInOpenSession(ctx.hit, current, index)
+        switchBubbleInOpenSession(ctx.hit, current, index, stepDirection = stepDirection)
         return true
     }
 
@@ -1568,7 +1604,53 @@ internal class BubbleSessionController(
         val current = _popupState.value ?: return
         val ctx = activeContext ?: return
         val nextZoom = if (current.isAutoZoom) FIXED_TOGGLE_ZOOM else ReaderBubbleConfig.AUTO_ZOOM
-        updatePopupGeometryAndCrop(
+        val nextEpoch = if (current.isRefining) {
+            BubbleDetectorNative.activeEpoch
+        } else {
+            BubbleDetectorNative.bumpEpoch()
+        }
+        if (current.displayStyle == BubbleDisplayStyle.NATURAL_STICKER &&
+            coordinator.canUseNativeStickerPipeline() &&
+            ctx.activeMaskData != null
+        ) {
+            val hit = ctx.hit
+            val bubble = current.currentBubble
+            val maskData = ctx.activeMaskData
+            val density = hit.density.takeIf { it.isFinite() && it > 0f } ?: 1f
+            val viewportWidthDp = max(1f, hit.viewportWidthPx / density)
+            val viewportHeightDp = max(1f, hit.viewportHeightPx / density)
+            val insetsDp = BubblePopupInsets.fromPx(hit.safeInsetsPx, density)
+            val nextPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = current.sourceRectDp,
+                viewportWidthDp = viewportWidthDp,
+                viewportHeightDp = viewportHeightDp,
+                insetsDp = insetsDp,
+                zoom = nextZoom,
+                density = density,
+                einkMode = coordinator.einkMode,
+            )
+            // Keep existing die-cut foreground & shadow while re-rendering at new zoom scale
+            // so double-tap zoom never flashes a rectangular frame.
+            _popupState.value = current.copy(
+                activeZoom = nextZoom,
+                stickerPlacement = nextPlacement,
+                isHighResCrop = false,
+            )
+            cropJob?.cancel()
+            cropJob = scope.launch {
+                recomposeStickerForMask(
+                    sessionId = current.sessionId,
+                    hit = hit,
+                    bubble = bubble,
+                    zoom = nextZoom,
+                    maskData = maskData,
+                    placement = nextPlacement,
+                    jobEpoch = nextEpoch,
+                )
+            }
+            return
+        }
+        updateClassicOrFallbackPopupGeometryAndCrop(
             sessionId = current.sessionId,
             hit = ctx.hit,
             bubbles = current.bubbles,
@@ -1578,11 +1660,7 @@ internal class BubbleSessionController(
             displayStyle = current.displayStyle,
             zoom = nextZoom,
             isRefining = current.isRefining,
-            jobEpoch = if (current.isRefining) {
-                BubbleDetectorNative.activeEpoch
-            } else {
-                BubbleDetectorNative.bumpEpoch()
-            },
+            jobEpoch = nextEpoch,
         )
     }
 
@@ -1599,6 +1677,7 @@ internal class BubbleSessionController(
 
     fun onPageChanged() {
         dismiss()
+        BubbleDetectorNative.releaseMicroUNetArena()
     }
 
     fun onZoomChanged(zoomRatio: Float) {
@@ -1614,22 +1693,43 @@ internal class BubbleSessionController(
             val live = _popupState.value
             val ctx = activeContext
             if (live != null && ctx != null && live.displayStyle != config.displayStyle) {
-                updatePopupGeometryAndCrop(
-                    sessionId = live.sessionId,
-                    hit = ctx.hit,
-                    bubbles = live.bubbles,
-                    index = live.currentIndex,
-                    localOnly = live.localOnly,
-                    triggerMode = config.triggerMode,
-                    displayStyle = config.displayStyle,
-                    zoom = live.activeZoom,
-                    isRefining = live.isRefining,
-                    jobEpoch = if (live.isRefining) {
-                        BubbleDetectorNative.activeEpoch
-                    } else {
-                        BubbleDetectorNative.bumpEpoch()
-                    },
-                )
+                val nextEpoch = if (live.isRefining) {
+                    BubbleDetectorNative.activeEpoch
+                } else {
+                    BubbleDetectorNative.bumpEpoch()
+                }
+                if (config.displayStyle == BubbleDisplayStyle.NATURAL_STICKER &&
+                    coordinator.canUseNativeStickerPipeline()
+                ) {
+                    cropJob?.cancel()
+                    cropJob = scope.launch {
+                        computeAndApplyNativeStickerInSession(
+                            sessionId = live.sessionId,
+                            hit = ctx.hit,
+                            bubbles = live.bubbles,
+                            index = live.currentIndex,
+                            localOnly = live.localOnly,
+                            triggerMode = config.triggerMode,
+                            zoom = live.activeZoom,
+                            isRefining = live.isRefining,
+                            hasFullPageList = ctx.hasFullPageList,
+                            jobEpoch = nextEpoch,
+                        )
+                    }
+                } else {
+                    updateClassicOrFallbackPopupGeometryAndCrop(
+                        sessionId = live.sessionId,
+                        hit = ctx.hit,
+                        bubbles = live.bubbles,
+                        index = live.currentIndex,
+                        localOnly = live.localOnly,
+                        triggerMode = config.triggerMode,
+                        displayStyle = config.displayStyle,
+                        zoom = live.activeZoom,
+                        isRefining = live.isRefining,
+                        jobEpoch = nextEpoch,
+                    )
+                }
             }
         }
     }
@@ -1644,154 +1744,26 @@ internal class BubbleSessionController(
         cropJob?.join()
     }
 
-    private fun openPopup(
+    private data class PopupLayoutGeometry(
+        val density: Float,
+        val viewportWidthDp: Float,
+        val viewportHeightDp: Float,
+        val insetsDp: BubblePopupInsets,
+        val scaleResult: BubblePopupScaleResult,
+        val sourceRectDp: RectF,
+        val placementResult: BubblePopupPlacementResult,
+    )
+
+    private fun computePopupLayoutGeometry(
         hit: BubbleTapHit,
-        bubbles: List<BubbleCandidate>,
-        index: Int,
-        triggerMode: BubbleTriggerMode,
-        displayStyle: BubbleDisplayStyle,
+        bubble: BubbleCandidate,
         zoom: Float,
-        needsFullPageRefinement: Boolean,
-    ): Boolean {
-        if (bubbles.isEmpty() || index !in bubbles.indices) return false
-        val sessionId = sessionCounter.incrementAndGet()
-        refineJob?.cancel()
-        cropJob?.cancel()
-        activeContext = ActivePopupContext(
-            sessionId = sessionId,
-            hit = hit,
-            tapX = hit.effectiveX,
-            tapY = hit.effectiveY,
-        )
-        val localOnly = coordinator.budget.localOnly
-        // Always bump epoch ONCE before launching cropJob and optional refineJob so both share
-        // one epoch while immediately preempting any cancelled prior page/sticker C++ work,
-        // even when hitting a cached sibling page or running in localOnly tier.
-        val sessionEpoch = BubbleDetectorNative.bumpEpoch()
-        val ok = updatePopupGeometryAndCrop(
-            sessionId = sessionId,
-            hit = hit,
-            bubbles = bubbles,
-            index = index,
-            localOnly = localOnly,
-            triggerMode = triggerMode,
-            displayStyle = displayStyle,
-            zoom = zoom,
-            isRefining = needsFullPageRefinement && !localOnly,
-            jobEpoch = sessionEpoch,
-        )
-        if (!ok) return false
-
-        if (needsFullPageRefinement && !localOnly) {
-            refineJob = scope.launch {
-                val fullBubbles = coordinator.detectFullPage(hit, sessionEpoch)
-                if (coordinator.isCircuitBroken) {
-                    if (_popupState.value?.sessionId == sessionId) dismiss()
-                    return@launch
-                }
-                val live = _popupState.value ?: return@launch
-                if (live.sessionId != sessionId || live.slotKey != hit.slotKey) return@launch
-                if (fullBubbles.isNullOrEmpty()) {
-                    _popupState.value = live.copy(isRefining = false)
-                    return@launch
-                }
-                val tolerancePx = BubbleGeometry.toleranceDpToEffectivePx(
-                    toleranceDp = BubbleGeometry.TAP_BORDER_TOLERANCE_DP,
-                    contentRectPx = hit.contentRectPx,
-                    effectiveW = hit.slotKey.effectiveW,
-                    effectiveH = hit.slotKey.effectiveH,
-                    density = hit.density,
-                )
-                val anchorX = live.currentBubble.centerX
-                val anchorY = live.currentBubble.centerY
-                val matched = if (live.currentIndex == index) {
-                    BubbleGeometry.findBubbleAt(fullBubbles, hit.effectiveX, hit.effectiveY, tolerancePx)
-                        ?: BubbleGeometry.findBubbleAt(fullBubbles, anchorX, anchorY, tolerancePx)
-                } else {
-                    BubbleGeometry.findBubbleAt(fullBubbles, anchorX, anchorY, tolerancePx)
-                        ?: BubbleGeometry.findBubbleAt(fullBubbles, hit.effectiveX, hit.effectiveY, tolerancePx)
-                }
-                if (matched == null) {
-                    _popupState.value = live.copy(isRefining = false)
-                    return@launch
-                }
-                val newIndex = fullBubbles.indexOf(matched).coerceAtLeast(0)
-                // Rev-P2-4 #1: When refined bubble geometry/merged box changed (`matched != live.currentBubble`),
-                // synchronously refresh geometry, HD crop, and natural sticker mask so a late cropJob
-                // does not drop its HD bitmap or leave the popup stuck on the old low-res small box!
-                if (matched != live.currentBubble) {
-                    updatePopupGeometryAndCrop(
-                        sessionId = live.sessionId,
-                        hit = activeContext?.hit ?: hit,
-                        bubbles = fullBubbles,
-                        index = newIndex,
-                        localOnly = live.localOnly,
-                        triggerMode = live.triggerMode,
-                        displayStyle = live.displayStyle,
-                        zoom = live.activeZoom,
-                        isRefining = false,
-                        jobEpoch = sessionEpoch,
-                    )
-                } else {
-                    _popupState.value = live.copy(
-                        bubbles = fullBubbles,
-                        currentIndex = newIndex,
-                        isRefining = false,
-                    )
-                }
-            }
-        }
-        return true
-    }
-
-    private fun switchBubbleInOpenSession(
-        hit: BubbleTapHit,
-        current: BubblePopupState,
-        newIndex: Int,
-    ) {
-        cropJob?.cancel()
-        activeContext = ActivePopupContext(
-            sessionId = current.sessionId,
-            hit = hit,
-            tapX = hit.effectiveX,
-            tapY = hit.effectiveY,
-        )
-        updatePopupGeometryAndCrop(
-            sessionId = current.sessionId,
-            hit = hit,
-            bubbles = current.bubbles,
-            index = newIndex,
-            localOnly = current.localOnly,
-            triggerMode = current.triggerMode,
-            displayStyle = current.displayStyle,
-            zoom = current.activeZoom,
-            isRefining = current.isRefining,
-            jobEpoch = if (current.isRefining) {
-                BubbleDetectorNative.activeEpoch
-            } else {
-                BubbleDetectorNative.bumpEpoch()
-            },
-        )
-    }
-
-    private fun updatePopupGeometryAndCrop(
-        sessionId: Long,
-        hit: BubbleTapHit,
-        bubbles: List<BubbleCandidate>,
-        index: Int,
-        localOnly: Boolean,
-        triggerMode: BubbleTriggerMode,
-        displayStyle: BubbleDisplayStyle,
-        zoom: Float,
-        isRefining: Boolean,
-        jobEpoch: Int,
-    ): Boolean {
-        val bubble = bubbles.getOrNull(index) ?: return false
+    ): PopupLayoutGeometry? {
         val cropRect = BubbleGeometry.computeBubbleCropRect(
             bubble = bubble,
             effectiveW = hit.slotKey.effectiveW,
             effectiveH = hit.slotKey.effectiveH,
-        ) ?: return false
+        ) ?: return null
 
         val density = hit.density.takeIf { it.isFinite() && it > 0f } ?: 1f
         val viewportWidthDp = max(1f, hit.viewportWidthPx / density)
@@ -1834,21 +1806,664 @@ internal class BubbleSessionController(
             insetsDp = insetsDp,
         )
 
+        return PopupLayoutGeometry(
+            density = density,
+            viewportWidthDp = viewportWidthDp,
+            viewportHeightDp = viewportHeightDp,
+            insetsDp = insetsDp,
+            scaleResult = scaleResult,
+            sourceRectDp = sourceRectDp,
+            placementResult = placementResult,
+        )
+    }
+
+    private suspend fun openPopup(
+        hit: BubbleTapHit,
+        bubbles: List<BubbleCandidate>,
+        index: Int,
+        triggerMode: BubbleTriggerMode,
+        displayStyle: BubbleDisplayStyle,
+        zoom: Float,
+        needsFullPageRefinement: Boolean,
+    ): Boolean {
+        val bubble = bubbles.getOrNull(index) ?: return false
+        val localOnly = coordinator.budget.localOnly
+        val useNaturalStickerNative =
+            displayStyle == BubbleDisplayStyle.NATURAL_STICKER && coordinator.canUseNativeStickerPipeline()
+
+        if (useNaturalStickerNative) {
+            // Road-5 / Bubble-A1 zero-flash open: run ~10ms mask + memory die-cut cutout BEFORE
+            // pushing `_popupState` so a rectangular `stickerForegroundBitmap == null` frame is
+            // NEVER flashed on screen, and Stage-3 `NOT_FOUND` rejects silently without ever
+            // falling back to a rectangular box!
+            val geom = computePopupLayoutGeometry(hit, bubble, zoom) ?: return false
+            val sessionId = sessionCounter.incrementAndGet()
+            val sessionEpoch = BubbleDetectorNative.bumpEpoch()
+
+            val maskData = coordinator.predictNaturalStickerMask(hit, bubble, sessionEpoch)
+            if (coordinator.isCircuitBroken) {
+                dismiss()
+                return false
+            }
+            if (sessionCounter.get() != sessionId || maskData == null) {
+                return false
+            }
+
+            val tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
+                rect = maskData.tightEffective,
+                contentRectPx = hit.contentRectPx,
+                effectiveW = hit.slotKey.effectiveW,
+                effectiveH = hit.slotKey.effectiveH,
+                density = geom.density,
+            )
+            val effectiveTightRectDp = if (tightRectDp.width() > 0f && tightRectDp.height() > 0f) {
+                tightRectDp
+            } else {
+                geom.sourceRectDp
+            }
+            val refinedPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = effectiveTightRectDp,
+                viewportWidthDp = geom.viewportWidthDp,
+                viewportHeightDp = geom.viewportHeightDp,
+                insetsDp = geom.insetsDp,
+                zoom = zoom,
+                density = geom.density,
+                einkMode = coordinator.einkMode,
+            )
+
+            val memSticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = refinedPlacement,
+                jobEpoch = sessionEpoch,
+            )
+            if (coordinator.isCircuitBroken) {
+                recycleSticker(memSticker)
+                dismiss()
+                return false
+            }
+            if (sessionCounter.get() != sessionId || memSticker == null) {
+                recycleSticker(memSticker)
+                return false
+            }
+
+            refineJob?.cancel()
+            refineJob = null
+            cropJob?.cancel()
+            cropJob = null
+
+            activeContext = ActivePopupContext(
+                sessionId = sessionId,
+                hit = hit,
+                tapX = hit.effectiveX,
+                tapY = hit.effectiveY,
+                hasFullPageList = !needsFullPageRefinement,
+                activeMaskData = maskData,
+            )
+            _popupState.value = BubblePopupState(
+                sessionId = sessionId,
+                slotKey = hit.slotKey,
+                bubbles = bubbles,
+                currentIndex = index,
+                localOnly = localOnly,
+                triggerMode = triggerMode,
+                activeZoom = zoom,
+                sourceRectDp = effectiveTightRectDp,
+                scaleResult = geom.scaleResult,
+                placementResult = geom.placementResult,
+                cropBitmap = memSticker.foreground,
+                isRefining = false,
+                isHighResCrop = false,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+                stickerPlacement = refinedPlacement,
+                stickerForegroundBitmap = memSticker.foreground,
+                stickerShadowBitmap = memSticker.shadow,
+            )
+
+            if (coordinator.budget.allowHighResDecodeRegion) {
+                cropJob = scope.launch {
+                    upgradeNaturalStickerHd(
+                        sessionId = sessionId,
+                        hit = hit,
+                        bubble = bubble,
+                        zoom = zoom,
+                        maskData = maskData,
+                        placement = refinedPlacement,
+                        jobEpoch = sessionEpoch,
+                    )
+                }
+            }
+            return true
+        }
+
+        val sessionId = sessionCounter.incrementAndGet()
+        refineJob?.cancel()
+        refineJob = null
+        cropJob?.cancel()
+        cropJob = null
+        activeContext = ActivePopupContext(
+            sessionId = sessionId,
+            hit = hit,
+            tapX = hit.effectiveX,
+            tapY = hit.effectiveY,
+            hasFullPageList = !needsFullPageRefinement,
+            activeMaskData = null,
+        )
+        // Task 2.2: Disable default background full-page `refineJob` in NATURAL_STICKER mode
+        // (only lazily runs once on explicit `stepBubble`). CLASSIC_CARD retains auto-refinement.
+        val shouldAutoRefine =
+            needsFullPageRefinement && !localOnly && displayStyle != BubbleDisplayStyle.NATURAL_STICKER
+        val sessionEpoch = BubbleDetectorNative.bumpEpoch()
+        val ok = updateClassicOrFallbackPopupGeometryAndCrop(
+            sessionId = sessionId,
+            hit = hit,
+            bubbles = bubbles,
+            index = index,
+            localOnly = localOnly,
+            triggerMode = triggerMode,
+            displayStyle = displayStyle,
+            zoom = zoom,
+            isRefining = shouldAutoRefine,
+            jobEpoch = sessionEpoch,
+        )
+        if (!ok) return false
+
+        if (shouldAutoRefine) {
+            refineJob = scope.launch {
+                runFullPageRefinement(
+                    sessionId = sessionId,
+                    hit = hit,
+                    initialIndex = index,
+                    sessionEpoch = sessionEpoch,
+                    pendingStepDelta = 0,
+                )
+            }
+        }
+        return true
+    }
+
+    private suspend fun runFullPageRefinement(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        initialIndex: Int,
+        sessionEpoch: Int,
+        pendingStepDelta: Int,
+    ) {
+        val fullBubbles = coordinator.detectFullPage(hit, sessionEpoch)
+        if (coordinator.isCircuitBroken) {
+            if (_popupState.value?.sessionId == sessionId) dismiss()
+            return
+        }
+        val live = _popupState.value ?: return
+        if (live.sessionId != sessionId || live.slotKey != hit.slotKey) return
+        activeContext = activeContext?.takeIf { it.sessionId == sessionId }?.copy(hasFullPageList = true)
+        if (fullBubbles.isNullOrEmpty()) {
+            val settled = live.copy(isRefining = false)
+            _popupState.value = settled
+            if (pendingStepDelta != 0 && live.bubbles.size > 1) {
+                val target = (live.currentIndex + pendingStepDelta).coerceIn(0, live.bubbles.lastIndex)
+                if (target != live.currentIndex) {
+                    switchBubbleInOpenSession(
+                        hit = hit,
+                        current = settled,
+                        newIndex = target,
+                        stepDirection = if (pendingStepDelta > 0) 1 else -1,
+                    )
+                }
+            }
+            return
+        }
+        applyFullPageBubbles(
+            sessionId = sessionId,
+            hit = hit,
+            fullBubbles = fullBubbles,
+            initialIndex = initialIndex,
+            pendingStepDelta = pendingStepDelta,
+            jobEpoch = sessionEpoch,
+        )
+    }
+
+    private fun applyFullPageBubbles(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        fullBubbles: List<BubbleCandidate>,
+        initialIndex: Int,
+        pendingStepDelta: Int,
+        jobEpoch: Int,
+    ) {
+        val live = _popupState.value ?: return
+        if (live.sessionId != sessionId || live.slotKey != hit.slotKey) return
+        activeContext = activeContext?.takeIf { it.sessionId == sessionId }?.copy(hasFullPageList = true)
+
+        val tolerancePx = BubbleGeometry.toleranceDpToEffectivePx(
+            toleranceDp = BubbleGeometry.TAP_BORDER_TOLERANCE_DP,
+            contentRectPx = hit.contentRectPx,
+            effectiveW = hit.slotKey.effectiveW,
+            effectiveH = hit.slotKey.effectiveH,
+            density = hit.density,
+        )
+        val anchorX = live.currentBubble.centerX
+        val anchorY = live.currentBubble.centerY
+        val matched = if (live.currentIndex == initialIndex) {
+            BubbleGeometry.findBubbleAt(fullBubbles, hit.effectiveX, hit.effectiveY, tolerancePx)
+                ?: BubbleGeometry.findBubbleAt(fullBubbles, anchorX, anchorY, tolerancePx)
+        } else {
+            BubbleGeometry.findBubbleAt(fullBubbles, anchorX, anchorY, tolerancePx)
+                ?: BubbleGeometry.findBubbleAt(fullBubbles, hit.effectiveX, hit.effectiveY, tolerancePx)
+        }
+        if (matched == null) {
+            _popupState.value = live.copy(isRefining = false)
+            return
+        }
+        val anchorIndex = fullBubbles.indexOf(matched).coerceAtLeast(0)
+        val targetIndex = if (pendingStepDelta != 0) {
+            (anchorIndex + pendingStepDelta).coerceIn(0, fullBubbles.lastIndex)
+        } else {
+            anchorIndex
+        }
+        val targetBubble = fullBubbles[targetIndex]
+        val stepDirection = when {
+            pendingStepDelta > 0 && targetIndex > anchorIndex -> 1
+            pendingStepDelta < 0 && targetIndex < anchorIndex -> -1
+            else -> 0
+        }
+
+        if (live.displayStyle == BubbleDisplayStyle.NATURAL_STICKER && coordinator.canUseNativeStickerPipeline()) {
+            // 3A-P2-1: Always commit `bubbles = fullBubbles` and `isRefining = false` immediately
+            // before computing the stepped sticker so Stage-3 rejection (`maskData == null`) can
+            // NEVER drop `fullBubbles` or leave `isRefining` stuck at `true`.
+            val settled = live.copy(
+                bubbles = fullBubbles,
+                currentIndex = anchorIndex,
+                isRefining = false,
+            )
+            _popupState.value = settled
+            if (targetBubble != live.currentBubble || targetIndex != anchorIndex) {
+                cropJob?.cancel()
+                cropJob = scope.launch {
+                    computeAndApplyNativeStickerInSession(
+                        sessionId = settled.sessionId,
+                        hit = activeContext?.hit ?: hit,
+                        bubbles = fullBubbles,
+                        index = targetIndex,
+                        localOnly = settled.localOnly,
+                        triggerMode = settled.triggerMode,
+                        zoom = settled.activeZoom,
+                        isRefining = false,
+                        hasFullPageList = true,
+                        jobEpoch = jobEpoch,
+                        stepDirection = stepDirection,
+                        fallbackIndex = anchorIndex,
+                    )
+                }
+            }
+            return
+        }
+
+        // Rev-P2-4 #1: When refined bubble geometry/merged box changed (`targetBubble != live.currentBubble`),
+        // synchronously refresh geometry and HD crop so a late cropJob does not drop its HD bitmap.
+        if (targetBubble != live.currentBubble) {
+            updateClassicOrFallbackPopupGeometryAndCrop(
+                sessionId = live.sessionId,
+                hit = activeContext?.hit ?: hit,
+                bubbles = fullBubbles,
+                index = targetIndex,
+                localOnly = live.localOnly,
+                triggerMode = live.triggerMode,
+                displayStyle = live.displayStyle,
+                zoom = live.activeZoom,
+                isRefining = false,
+                jobEpoch = jobEpoch,
+            )
+        } else {
+            _popupState.value = live.copy(
+                bubbles = fullBubbles,
+                currentIndex = targetIndex,
+                isRefining = false,
+            )
+        }
+    }
+
+    private fun switchBubbleInOpenSession(
+        hit: BubbleTapHit,
+        current: BubblePopupState,
+        newIndex: Int,
+        stepDirection: Int = 0,
+    ) {
+        val nextEpoch = if (current.isRefining) {
+            BubbleDetectorNative.activeEpoch
+        } else {
+            BubbleDetectorNative.bumpEpoch()
+        }
+        val prevHasFull = activeContext?.takeIf { it.sessionId == current.sessionId }?.hasFullPageList ?: false
+        if (current.displayStyle == BubbleDisplayStyle.NATURAL_STICKER && coordinator.canUseNativeStickerPipeline()) {
+            cropJob?.cancel()
+            cropJob = scope.launch {
+                computeAndApplyNativeStickerInSession(
+                    sessionId = current.sessionId,
+                    hit = hit,
+                    bubbles = current.bubbles,
+                    index = newIndex,
+                    localOnly = current.localOnly,
+                    triggerMode = current.triggerMode,
+                    zoom = current.activeZoom,
+                    isRefining = current.isRefining,
+                    hasFullPageList = prevHasFull,
+                    jobEpoch = nextEpoch,
+                    stepDirection = stepDirection,
+                    fallbackIndex = current.currentIndex,
+                )
+            }
+            return
+        }
+        cropJob?.cancel()
+        activeContext = ActivePopupContext(
+            sessionId = current.sessionId,
+            hit = hit,
+            tapX = hit.effectiveX,
+            tapY = hit.effectiveY,
+            hasFullPageList = prevHasFull,
+            activeMaskData = null,
+        )
+        updateClassicOrFallbackPopupGeometryAndCrop(
+            sessionId = current.sessionId,
+            hit = hit,
+            bubbles = current.bubbles,
+            index = newIndex,
+            localOnly = current.localOnly,
+            triggerMode = current.triggerMode,
+            displayStyle = current.displayStyle,
+            zoom = current.activeZoom,
+            isRefining = current.isRefining,
+            jobEpoch = nextEpoch,
+        )
+    }
+
+    private suspend fun computeAndApplyNativeStickerInSession(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        bubbles: List<BubbleCandidate>,
+        index: Int,
+        localOnly: Boolean,
+        triggerMode: BubbleTriggerMode,
+        zoom: Float,
+        isRefining: Boolean,
+        hasFullPageList: Boolean,
+        jobEpoch: Int,
+        stepDirection: Int = 0,
+        fallbackIndex: Int? = null,
+    ) {
+        if (bubbles.isEmpty()) return
+        val dir = when {
+            stepDirection > 0 -> 1
+            stepDirection < 0 -> -1
+            else -> 0
+        }
+        var candidateIndex = index
+        while (candidateIndex in bubbles.indices) {
+            if (_popupState.value?.sessionId != sessionId || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                return
+            }
+            val bubble = bubbles[candidateIndex]
+            val geom = computePopupLayoutGeometry(hit, bubble, zoom)
+            if (geom == null) {
+                if (dir != 0) {
+                    candidateIndex += dir
+                    continue
+                }
+                break
+            }
+            val maskData = coordinator.predictNaturalStickerMask(hit, bubble, jobEpoch)
+            if (coordinator.isCircuitBroken) {
+                if (_popupState.value?.sessionId == sessionId) dismiss()
+                return
+            }
+            if (_popupState.value?.sessionId != sessionId || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                return
+            }
+            if (maskData == null) {
+                if (dir != 0) {
+                    candidateIndex += dir
+                    continue
+                }
+                break
+            }
+
+            val tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
+                rect = maskData.tightEffective,
+                contentRectPx = hit.contentRectPx,
+                effectiveW = hit.slotKey.effectiveW,
+                effectiveH = hit.slotKey.effectiveH,
+                density = geom.density,
+            )
+            val effectiveTightRectDp = if (tightRectDp.width() > 0f && tightRectDp.height() > 0f) {
+                tightRectDp
+            } else {
+                geom.sourceRectDp
+            }
+            val refinedPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = effectiveTightRectDp,
+                viewportWidthDp = geom.viewportWidthDp,
+                viewportHeightDp = geom.viewportHeightDp,
+                insetsDp = geom.insetsDp,
+                zoom = zoom,
+                density = geom.density,
+                einkMode = coordinator.einkMode,
+            )
+
+            val memSticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = refinedPlacement,
+                jobEpoch = jobEpoch,
+            )
+            if (coordinator.isCircuitBroken) {
+                recycleSticker(memSticker)
+                if (_popupState.value?.sessionId == sessionId) dismiss()
+                return
+            }
+            val live = _popupState.value
+            if (live == null || live.sessionId != sessionId || live.slotKey != hit.slotKey) {
+                recycleSticker(memSticker)
+                return
+            }
+            if (memSticker == null) {
+                if (dir != 0) {
+                    candidateIndex += dir
+                    continue
+                }
+                break
+            }
+
+            activeContext = ActivePopupContext(
+                sessionId = sessionId,
+                hit = hit,
+                tapX = hit.effectiveX,
+                tapY = hit.effectiveY,
+                hasFullPageList = hasFullPageList,
+                activeMaskData = maskData,
+            )
+            _popupState.value = BubblePopupState(
+                sessionId = sessionId,
+                slotKey = hit.slotKey,
+                bubbles = bubbles,
+                currentIndex = candidateIndex,
+                localOnly = localOnly,
+                triggerMode = triggerMode,
+                activeZoom = zoom,
+                sourceRectDp = effectiveTightRectDp,
+                scaleResult = geom.scaleResult,
+                placementResult = geom.placementResult,
+                cropBitmap = memSticker.foreground,
+                isRefining = if (!isRefining) false else live.isRefining,
+                isHighResCrop = false,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+                stickerPlacement = refinedPlacement,
+                stickerForegroundBitmap = memSticker.foreground,
+                stickerShadowBitmap = memSticker.shadow,
+            )
+
+            if (coordinator.budget.allowHighResDecodeRegion) {
+                upgradeNaturalStickerHd(
+                    sessionId = sessionId,
+                    hit = hit,
+                    bubble = bubble,
+                    zoom = zoom,
+                    maskData = maskData,
+                    placement = refinedPlacement,
+                    jobEpoch = jobEpoch,
+                )
+            }
+            return
+        }
+
+        // 3A-P2-1: No valid bubble found in stepping direction — preserve the active valid bubble
+        // while ensuring `bubbles = fullBubbles` and `isRefining = false` are never lost or stuck.
+        val live = _popupState.value ?: return
+        if (live.sessionId != sessionId || live.slotKey != hit.slotKey) return
+        if (hasFullPageList) {
+            activeContext = activeContext?.takeIf { it.sessionId == sessionId }?.copy(hasFullPageList = true)
+        }
+        val safeFallbackIndex = (fallbackIndex ?: live.currentIndex).coerceIn(0, bubbles.lastIndex)
+        val settledRefining = if (!isRefining) false else live.isRefining
+        if (live.bubbles != bubbles || live.currentIndex != safeFallbackIndex || live.isRefining != settledRefining) {
+            _popupState.value = live.copy(
+                bubbles = bubbles,
+                currentIndex = safeFallbackIndex,
+                isRefining = settledRefining,
+            )
+        }
+    }
+
+    private suspend fun recomposeStickerForMask(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        bubble: BubbleCandidate,
+        zoom: Float,
+        maskData: NaturalStickerMaskData,
+        placement: InPlaceStickerPlacement,
+        jobEpoch: Int,
+    ) {
+        val memSticker = coordinator.composeNaturalStickerFromMemory(
+            hit = hit,
+            maskData = maskData,
+            placement = placement,
+            jobEpoch = jobEpoch,
+        )
+        if (coordinator.isCircuitBroken) {
+            recycleSticker(memSticker)
+            if (_popupState.value?.sessionId == sessionId) dismiss()
+            return
+        }
+        if (memSticker != null) {
+            val live = _popupState.value
+            if (live == null ||
+                live.sessionId != sessionId ||
+                live.slotKey != hit.slotKey ||
+                live.currentBubble != bubble ||
+                live.activeZoom != zoom ||
+                live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
+            ) {
+                recycleSticker(memSticker)
+                return
+            }
+            _popupState.value = live.copy(
+                stickerPlacement = placement,
+                stickerForegroundBitmap = memSticker.foreground,
+                stickerShadowBitmap = memSticker.shadow,
+                cropBitmap = memSticker.foreground,
+            )
+        }
+        if (coordinator.budget.allowHighResDecodeRegion) {
+            upgradeNaturalStickerHd(
+                sessionId = sessionId,
+                hit = hit,
+                bubble = bubble,
+                zoom = zoom,
+                maskData = maskData,
+                placement = placement,
+                jobEpoch = jobEpoch,
+            )
+        }
+    }
+
+    private suspend fun upgradeNaturalStickerHd(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        bubble: BubbleCandidate,
+        zoom: Float,
+        maskData: NaturalStickerMaskData,
+        placement: InPlaceStickerPlacement,
+        jobEpoch: Int,
+    ) {
+        val hdSticker = coordinator.composeNaturalStickerFromCachedDisk(
+            hit = hit,
+            maskData = maskData,
+            placement = placement,
+            jobEpoch = jobEpoch,
+        )
+        if (coordinator.isCircuitBroken) {
+            recycleSticker(hdSticker)
+            if (_popupState.value?.sessionId == sessionId) dismiss()
+            return
+        }
+        if (hdSticker == null) return
+        val live = _popupState.value
+        if (live == null ||
+            live.sessionId != sessionId ||
+            live.slotKey != hit.slotKey ||
+            live.currentBubble != bubble ||
+            live.activeZoom != zoom ||
+            live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
+        ) {
+            recycleSticker(hdSticker)
+            return
+        }
+        _popupState.value = live.copy(
+            stickerPlacement = placement,
+            stickerForegroundBitmap = hdSticker.foreground,
+            stickerShadowBitmap = hdSticker.shadow,
+            cropBitmap = hdSticker.foreground,
+            isHighResCrop = true,
+        )
+    }
+
+    private fun recycleSticker(sticker: NaturalStickerBitmaps?) {
+        if (sticker == null) return
+        if (!sticker.foreground.isRecycled) sticker.foreground.recycle()
+        if (sticker.shadow != null && !sticker.shadow.isRecycled) sticker.shadow.recycle()
+    }
+
+    private fun updateClassicOrFallbackPopupGeometryAndCrop(
+        sessionId: Long,
+        hit: BubbleTapHit,
+        bubbles: List<BubbleCandidate>,
+        index: Int,
+        localOnly: Boolean,
+        triggerMode: BubbleTriggerMode,
+        displayStyle: BubbleDisplayStyle,
+        zoom: Float,
+        isRefining: Boolean,
+        jobEpoch: Int,
+    ): Boolean {
+        val bubble = bubbles.getOrNull(index) ?: return false
+        val geom = computePopupLayoutGeometry(hit, bubble, zoom) ?: return false
+
         val initialStickerPlacement = if (displayStyle == BubbleDisplayStyle.NATURAL_STICKER) {
             BubbleGeometry.computeInPlaceStickerPlacement(
-                tightRectDp = sourceRectDp,
-                viewportWidthDp = viewportWidthDp,
-                viewportHeightDp = viewportHeightDp,
-                insetsDp = insetsDp,
+                tightRectDp = geom.sourceRectDp,
+                viewportWidthDp = geom.viewportWidthDp,
+                viewportHeightDp = geom.viewportHeightDp,
+                insetsDp = geom.insetsDp,
                 zoom = zoom,
-                density = density,
+                density = geom.density,
                 einkMode = coordinator.einkMode,
             )
         } else {
             null
         }
 
-        val fastMemoryCrop = coordinator.cropFromDisplayBitmap(hit, bubble, scaleResult)
+        val fastMemoryCrop = coordinator.cropFromDisplayBitmap(hit, bubble, geom.scaleResult)
         if (coordinator.isCircuitBroken) {
             dismiss()
             return false
@@ -1862,9 +2477,9 @@ internal class BubbleSessionController(
             localOnly = localOnly,
             triggerMode = triggerMode,
             activeZoom = zoom,
-            sourceRectDp = sourceRectDp,
-            scaleResult = scaleResult,
-            placementResult = placementResult,
+            sourceRectDp = geom.sourceRectDp,
+            scaleResult = geom.scaleResult,
+            placementResult = geom.placementResult,
             cropBitmap = fastMemoryCrop,
             isRefining = isRefining,
             isHighResCrop = false,
@@ -1874,119 +2489,10 @@ internal class BubbleSessionController(
             stickerShadowBitmap = null,
         )
 
-        val useNaturalStickerNative =
-            displayStyle == BubbleDisplayStyle.NATURAL_STICKER && coordinator.canUseNativeStickerPipeline()
-
-        if (useNaturalStickerNative) {
+        if (coordinator.budget.allowHighResDecodeRegion) {
             cropJob?.cancel()
             cropJob = scope.launch {
-                val maskData = coordinator.predictNaturalStickerMask(hit, bubble, jobEpoch)
-                if (coordinator.isCircuitBroken) {
-                    if (_popupState.value?.sessionId == sessionId) dismiss()
-                    return@launch
-                }
-                if (maskData == null) {
-                    // Fallback cleanly to HD rectangular crop if native mask prediction yielded nothing.
-                    if (coordinator.budget.allowHighResDecodeRegion) {
-                        upgradeClassicHdCrop(sessionId, hit, bubble, zoom, scaleResult)
-                    }
-                    return@launch
-                }
-
-                val tightRectDp = BubbleGeometry.effectiveRectToViewportDp(
-                    rect = maskData.tightEffective,
-                    contentRectPx = hit.contentRectPx,
-                    effectiveW = hit.slotKey.effectiveW,
-                    effectiveH = hit.slotKey.effectiveH,
-                    density = density,
-                )
-                val refinedPlacement = BubbleGeometry.computeInPlaceStickerPlacement(
-                    tightRectDp = if (tightRectDp.width() > 0f && tightRectDp.height() > 0f) tightRectDp else sourceRectDp,
-                    viewportWidthDp = viewportWidthDp,
-                    viewportHeightDp = viewportHeightDp,
-                    insetsDp = insetsDp,
-                    zoom = zoom,
-                    density = density,
-                    einkMode = coordinator.einkMode,
-                )
-
-                val memSticker = coordinator.composeNaturalStickerFromMemory(
-                    hit = hit,
-                    maskData = maskData,
-                    placement = refinedPlacement,
-                    jobEpoch = jobEpoch,
-                )
-                if (coordinator.isCircuitBroken) {
-                    memSticker?.let {
-                        if (!it.foreground.isRecycled) it.foreground.recycle()
-                        if (it.shadow != null && !it.shadow.isRecycled) it.shadow.recycle()
-                    }
-                    if (_popupState.value?.sessionId == sessionId) dismiss()
-                    return@launch
-                }
-                if (memSticker != null) {
-                    val live = _popupState.value
-                    if (live == null ||
-                        live.sessionId != sessionId ||
-                        live.slotKey != hit.slotKey ||
-                        live.currentBubble != bubble ||
-                        live.activeZoom != zoom ||
-                        live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
-                    ) {
-                        if (!memSticker.foreground.isRecycled) memSticker.foreground.recycle()
-                        if (memSticker.shadow != null && !memSticker.shadow.isRecycled) memSticker.shadow.recycle()
-                        return@launch
-                    }
-                    _popupState.value = live.copy(
-                        stickerPlacement = refinedPlacement,
-                        stickerForegroundBitmap = memSticker.foreground,
-                        stickerShadowBitmap = memSticker.shadow,
-                        cropBitmap = memSticker.foreground,
-                    )
-                }
-
-                if (coordinator.budget.allowHighResDecodeRegion) {
-                    val hdSticker = coordinator.composeNaturalStickerFromCachedDisk(
-                        hit = hit,
-                        maskData = maskData,
-                        placement = refinedPlacement,
-                        jobEpoch = jobEpoch,
-                    )
-                    if (coordinator.isCircuitBroken) {
-                        hdSticker?.let {
-                            if (!it.foreground.isRecycled) it.foreground.recycle()
-                            if (it.shadow != null && !it.shadow.isRecycled) it.shadow.recycle()
-                        }
-                        if (_popupState.value?.sessionId == sessionId) dismiss()
-                        return@launch
-                    }
-                    if (hdSticker != null) {
-                        val live = _popupState.value
-                        if (live == null ||
-                            live.sessionId != sessionId ||
-                            live.slotKey != hit.slotKey ||
-                            live.currentBubble != bubble ||
-                            live.activeZoom != zoom ||
-                            live.displayStyle != BubbleDisplayStyle.NATURAL_STICKER
-                        ) {
-                            if (!hdSticker.foreground.isRecycled) hdSticker.foreground.recycle()
-                            if (hdSticker.shadow != null && !hdSticker.shadow.isRecycled) hdSticker.shadow.recycle()
-                            return@launch
-                        }
-                        _popupState.value = live.copy(
-                            stickerPlacement = refinedPlacement,
-                            stickerForegroundBitmap = hdSticker.foreground,
-                            stickerShadowBitmap = hdSticker.shadow,
-                            cropBitmap = hdSticker.foreground,
-                            isHighResCrop = true,
-                        )
-                    }
-                }
-            }
-        } else if (coordinator.budget.allowHighResDecodeRegion) {
-            cropJob?.cancel()
-            cropJob = scope.launch {
-                upgradeClassicHdCrop(sessionId, hit, bubble, zoom, scaleResult)
+                upgradeClassicHdCrop(sessionId, hit, bubble, zoom, geom.scaleResult)
             }
         }
         return true

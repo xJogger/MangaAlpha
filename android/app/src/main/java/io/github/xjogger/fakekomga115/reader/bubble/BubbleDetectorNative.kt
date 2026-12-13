@@ -24,11 +24,12 @@ internal data class BubbleMaskPrediction(
     val maxY: Int,
     val area: Int,
     val usedMicroUNet: Boolean,
+    val isDarkBubble: Boolean = false,
 )
 
 /**
  * Safe JNI bridge to `libmangaresample.so` for native C++17 speech-bubble detection,
- * BubbleMicroUNet v1 mask inference, Fast Guided Filter cutout, contour shadow, and
+ * BubbleMicroUNet v2 mask inference, Fast Guided Filter cutout, contour shadow, and
  * e-ink pure B&W moat composition.
  *
  * - Lazy-loads `mangaresample` with `UnsatisfiedLinkError` / `LinkageError` protection so
@@ -38,8 +39,8 @@ internal data class BubbleMaskPrediction(
  */
 internal object BubbleDetectorNative {
     private const val FLOATS_PER_BUBBLE = 6
-    const val MICRO_UNET_ASSET_NAME = "bubble_micro_unet_v1.mabm"
-    const val MICRO_UNET_EXPECTED_BYTES = 215_772
+    const val MICRO_UNET_ASSET_NAME = "bubble_micro_unet_v2.mabm"
+    const val MICRO_UNET_EXPECTED_BYTES = 221_508
     const val MASK_SIDE = 256
     const val MASK_PIXELS = MASK_SIDE * MASK_SIDE
 
@@ -129,9 +130,13 @@ internal object BubbleDetectorNative {
             einkMoatRadiusPx: Int,
             einkBorderRadiusPx: Int,
             einkMode: Boolean,
+            isDarkBubble: Boolean,
             jobEpoch: Int,
         ) -> Boolean
     )? = null
+
+    @Volatile
+    internal var releaseMicroUNetArenaOverrideForTest: (() -> Unit)? = null
 
     val isNativeAvailable: Boolean
         get() = nativeAvailableOverrideForTest ?: nativeLoaded
@@ -277,7 +282,7 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Loads and validates `bubble_micro_unet_v1.mabm` into the native process-wide singleton.
+     * Loads and validates `bubble_micro_unet_v2.mabm` into the native process-wide singleton.
      * Silently returns `false` on `eink` builds (where the asset is intentionally excluded) or
      * when native libraries are unavailable.
      */
@@ -294,7 +299,7 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Lazy single-attempt loader reading `assets/bubble_micro_unet_v1.mabm` on `standard` builds.
+     * Lazy single-attempt loader reading `assets/bubble_micro_unet_v2.mabm` on `standard` builds.
      * Safely ignores `FileNotFoundException` on `eink` variants so fallback stays 0ms and silent.
      */
     fun ensureMicroUNetLoadedFromAssets(context: Context): Boolean {
@@ -341,7 +346,7 @@ internal object BubbleDetectorNative {
         if (!isCompatibleBitmap(roiBitmap256)) return null
 
         val outMask = FloatArray(MASK_PIXELS)
-        val outBounds = IntArray(5)
+        val outBounds = IntArray(6)
         val mode = try {
             predictBubbleMask256Native(
                 roiBitmap256 = roiBitmap256,
@@ -352,7 +357,7 @@ internal object BubbleDetectorNative {
                 epochDirectBuf = epochDirectBuf,
                 jobEpoch = jobEpoch,
                 outMask256 = outMask,
-                outBounds5 = outBounds,
+                outBounds6 = outBounds,
             )
         } catch (_: UnsatisfiedLinkError) {
             return null
@@ -369,6 +374,7 @@ internal object BubbleDetectorNative {
             maxY = outBounds[3],
             area = outBounds[4],
             usedMicroUNet = (mode == 1),
+            isDarkBubble = (outBounds[5] != 0),
         )
     }
 
@@ -393,6 +399,7 @@ internal object BubbleDetectorNative {
         einkMoatRadiusPx: Int = 4,
         einkBorderRadiusPx: Int = 2,
         einkMode: Boolean = false,
+        isDarkBubble: Boolean = false,
         jobEpoch: Int = activeEpoch,
     ): Boolean {
         if (guideUncoloredBitmap.isRecycled || foregroundBitmap.isRecycled) return false
@@ -415,6 +422,7 @@ internal object BubbleDetectorNative {
                 einkMoatRadiusPx,
                 einkBorderRadiusPx,
                 einkMode,
+                isDarkBubble,
                 jobEpoch,
             )
         }
@@ -439,6 +447,7 @@ internal object BubbleDetectorNative {
                 einkMoatRadiusPx = einkMoatRadiusPx,
                 einkBorderRadiusPx = einkBorderRadiusPx,
                 einkMode = einkMode,
+                isDarkBubble = isDarkBubble,
                 epochDirectBuf = epochDirectBuf,
                 jobEpoch = jobEpoch,
             )
@@ -449,6 +458,25 @@ internal object BubbleDetectorNative {
         }
     }
 
+    /**
+     * Atomically cancels any in-flight MicroUNet forward pass and releases the reusable native
+     * inference arena heap back to `0 B` (Rev44-P2-4 lifecycle / trim-memory / circuit-breaker hook).
+     */
+    fun releaseMicroUNetArena() {
+        releaseMicroUNetArenaOverrideForTest?.let { override ->
+            override()
+            return
+        }
+        if (!isNativeAvailable) return
+        try {
+            releaseMicroUNetArenaNative()
+        } catch (_: UnsatisfiedLinkError) {
+            // Ignore when native library is unavailable.
+        } catch (_: LinkageError) {
+            // Ignore when native library is unavailable.
+        }
+    }
+
     internal fun resetTestOverrides() {
         nativeAvailableOverrideForTest = null
         detectPageOverrideForTest = null
@@ -456,6 +484,7 @@ internal object BubbleDetectorNative {
         isMicroUNetLoadedOverrideForTest = null
         predictMaskOverrideForTest = null
         applyGuidedCutoutOverrideForTest = null
+        releaseMicroUNetArenaOverrideForTest = null
         modelLoadAttempted.set(false)
     }
 
@@ -525,6 +554,8 @@ internal object BubbleDetectorNative {
 
     private external fun isMicroUNetLoadedNative(): Boolean
 
+    private external fun releaseMicroUNetArenaNative()
+
     private external fun predictBubbleMask256Native(
         roiBitmap256: Bitmap,
         tapX256: Float,
@@ -534,7 +565,7 @@ internal object BubbleDetectorNative {
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
         outMask256: FloatArray,
-        outBounds5: IntArray,
+        outBounds6: IntArray,
     ): Int
 
     private external fun applyGuidedStickerCutoutNative(
@@ -552,6 +583,7 @@ internal object BubbleDetectorNative {
         einkMoatRadiusPx: Int,
         einkBorderRadiusPx: Int,
         einkMode: Boolean,
+        isDarkBubble: Boolean,
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
     ): Boolean

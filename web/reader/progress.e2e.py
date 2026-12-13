@@ -2537,7 +2537,7 @@ def bubble_magnifier_interactions_and_modes(fixture):
             def record_page_request(request):
                 if f"/api/v1/books/{book['id']}/pages/" in request.url:
                     page_requests.append(request.url)
-                if "bubble_micro_unet_v1.mabm" in request.url:
+                if "bubble_micro_unet_v2.mabm" in request.url:
                     model_requests.append(request.url)
 
             page.on("request", record_page_request)
@@ -2553,7 +2553,6 @@ def bubble_magnifier_interactions_and_modes(fixture):
             page.locator('[data-reader-bubble-source="true"]').wait_for(
                 state="visible", timeout=10000
             )
-            _bub_wait_counter(page, "1 / 2")
             assert page.locator(
                 'img[data-reader-page-image="true"][alt="Page #1"]'
             ).is_visible(), "bubble click unexpectedly flipped the reader page"
@@ -2631,7 +2630,7 @@ def bubble_magnifier_interactions_and_modes(fixture):
             page.keyboard.press("Escape")
             _bub_wait_popup_closed(page)
 
-            # --- Backdrop direct switch + blank close (back in natural_sticker mode). ---
+            # --- 1A deterministic single-click close: backdrop (even over sibling bubble) & sticker click both close 100%. ---
             fixture.settings(
                 {
                     setting_key: json.dumps(
@@ -2648,23 +2647,58 @@ def bubble_magnifier_interactions_and_modes(fixture):
             goto_page("Page #1")
             click_point("Page #1", 215, 415)
             _bub_wait_popup(page)
-            _bub_wait_counter(page, "2 / 2")
-            click_point("Page #1", 380, 205)
-            _bub_wait_counter(page, "1 / 2")
+            _bub_canvas_sample(page)
+            # Clicking backdrop over sibling bubble (380, 205) must close deterministically (1A), never switch silently.
+            sibling_client = _bubble_client_point(page, "Page #1", 380, 205)
             popup_box = _bub_popup(page).bounding_box()
             viewport = page.viewport_size
+            backdrop_candidates = [
+                (sibling_client["x"], sibling_client["y"]),
+                (16, 16),
+                (viewport["width"] - 16, 16),
+            ]
+            close_x, close_y = backdrop_candidates[-1]
+            if popup_box:
+                for x, y in backdrop_candidates:
+                    if not (
+                        popup_box["x"] <= x <= popup_box["x"] + popup_box["width"]
+                        and popup_box["y"] <= y <= popup_box["y"] + popup_box["height"]
+                    ):
+                        close_x, close_y = x, y
+                        break
+            page.mouse.click(close_x, close_y)
+            _bub_wait_popup_closed(page)
+            assert page.locator(
+                'img[data-reader-page-image="true"][alt="Page #1"]'
+            ).is_visible(), "closing the popup via backdrop flipped the reader page"
+
+            # Re-open sticker and click directly on the sticker canvas -> must close 100% after 220ms click window.
+            click_point("Page #1", 380, 205)
+            _bub_wait_popup(page)
+            _bub_canvas_sample(page)
+            page.locator('canvas[data-reader-bubble-sticker-canvas="true"]').click()
+            _bub_wait_popup_closed(page)
+            assert page.locator(
+                'img[data-reader-page-image="true"][alt="Page #1"]'
+            ).is_visible(), "closing the popup via sticker click flipped the reader page"
+
+            # Re-open sticker and click blank backdrop -> must close 100%.
+            click_point("Page #1", 380, 205)
+            _bub_wait_popup(page)
+            _bub_canvas_sample(page)
             blank_client = _bubble_client_point(page, "Page #1", *blank_point)
-            candidates = [
+            popup_box = _bub_popup(page).bounding_box()
+            blank_candidates = [
                 (blank_client["x"], blank_client["y"]),
                 (16, 16),
                 (viewport["width"] - 16, 16),
             ]
-            close_x, close_y = candidates[-1]
+            close_x, close_y = blank_candidates[-1]
             if popup_box:
-                for x, y in candidates:
+                for x, y in blank_candidates:
                     if not (
-                        popup_box["x"] <= x <= popup_box["x"] + popup_box["width"]
-                        and popup_box["y"] <= y <= popup_box["y"] + popup_box["height"]
+                        popup_box["x"] - 24 <= x <= popup_box["x"] + popup_box["width"] + 24
+                        and popup_box["y"] - 24 <= y <= popup_box["y"] + popup_box["height"] + 24
                     ):
                         close_x, close_y = x, y
                         break
@@ -2725,6 +2759,10 @@ def bubble_magnifier_interactions_and_modes(fixture):
 
             click_point("Page #1", 380, 205)
             _bub_wait_popup(page)
+            # Under 1A deterministic close, clicking Page #2 while Page #1 popup is open closes first;
+            # second click opens Page #2's bubble cleanly.
+            click_point("Page #2", 310, 245)
+            _bub_wait_popup_closed(page)
             click_point("Page #2", 310, 245)
             _bub_wait_popup(page)
             page2_box = page.locator(
@@ -2885,6 +2923,433 @@ def bubble_magnifier_interactions_and_modes(fixture):
             fixture.settings({setting_key: None}, key=paged_key)
 
 
+def bubble_magnifier_baked_levels_invert_override_src(fixture):
+    """Rev44-P1-2 E2E: baked Levels+Invert (`overrideSrc`) decouples bubble cutout from baked pixels with zero white halo."""
+    (book,) = fixture.books("Bubbles")
+    bubbles_key = f"webui.reader.series.{fixture.series['Bubbles']}"
+    bubble_setting_key = "webUI_bubbleMagnifier"
+    filter_setting_key = "webUI_customFilter"
+
+    try:
+        fixture.settings({
+            "webUI_readingMode": "0",
+            "webUI_readingDirection": "1",
+            "webUI_pageScaleMode": None,
+            "webUI_shouldUseAutoWebtoonMode": "false",
+        })
+        fixture.settings(
+            {
+                bubble_setting_key: json.dumps(
+                    {
+                        "enabled": True,
+                        "showOutlines": False,
+                        "zoom": "2",
+                        "displayStyle": "natural_sticker",
+                    }
+                ),
+                filter_setting_key: json.dumps(
+                    {
+                        "brightness": {"value": 100, "enabled": False},
+                        "contrast": {"value": 100, "enabled": False},
+                        "saturate": {"value": 100, "enabled": False},
+                        "hue": {"value": 0, "enabled": False},
+                        "rgba": {
+                            "value": {
+                                "red": 0,
+                                "green": 0,
+                                "blue": 0,
+                                "alpha": 0,
+                                "blendMode": "normal",
+                            },
+                            "enabled": False,
+                        },
+                        "sepia": False,
+                        "grayscale": False,
+                        "invert": True,
+                        "mangaFilter": {
+                            "level": {
+                                "enabled": True,
+                                "black": 6,
+                                "white": 94,
+                                "center": 50,
+                                "minimum": 0,
+                                "maximum": 100,
+                            },
+                        },
+                    }
+                ),
+            },
+            key=bubbles_key,
+        )
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+
+        with reader_page(fixture) as page:
+            page_requests = []
+            model_requests = []
+
+            def record_req(request):
+                if f"/api/v1/books/{book['id']}/pages/" in request.url:
+                    page_requests.append(request.url)
+                if "bubble_micro_unet_v2.mabm" in request.url:
+                    model_requests.append(request.url)
+
+            page.on("request", record_req)
+            page.goto(fixture.entry("Bubbles", book), wait_until="domcontentloaded")
+            page.locator('img[data-reader-page-image="true"][alt="Page #1"]').wait_for(
+                state="visible", timeout=20000
+            )
+            # Wait until baked overrideSrc AND unfiltered WeakMap registry entry (bitmap or blob) are both active.
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
+                    if (!img || !img.complete || !(img.naturalWidth > 0)) return false;
+                    if (img.dataset.readerHasInvert !== 'true') return false;
+                    if (!(img.src || '').startsWith('blob:')) return false;
+                    const reg = window.__mangaalphaUnfilteredPageSources;
+                    const meta = reg && typeof reg.get === 'function' ? reg.get(img) : null;
+                    return Boolean(
+                        meta &&
+                        meta.hasBakedOverride &&
+                        (
+                            (meta.unfilteredBitmap && meta.unfilteredBitmap.width > 0) ||
+                            (meta.unfilteredSrc && meta.unfilteredSrc.startsWith('blob:'))
+                        )
+                    );
+                }""",
+                timeout=20000,
+            )
+            page.wait_for_timeout(300)
+            req_before = len(page_requests)
+
+            # Instrument the unfiltered WeakMap registry before click so we verify real runtime hits (3B-P2-5).
+            page.evaluate(
+                """() => {
+                    const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
+                    const reg = window.__mangaalphaUnfilteredPageSources;
+                    window.__e2eUnfilteredSpy = { hits: 0, usedBitmap: false, usedBlob: false, srcDiffers: false };
+                    if (reg && typeof reg.get === 'function' && img) {
+                        const origGet = reg.get.bind(reg);
+                        reg.get = (target) => {
+                            const meta = origGet(target);
+                            if (target === img && meta && meta.hasBakedOverride) {
+                                window.__e2eUnfilteredSpy.hits += 1;
+                                if (meta.unfilteredBitmap && meta.unfilteredBitmap.width > 0) {
+                                    window.__e2eUnfilteredSpy.usedBitmap = true;
+                                }
+                                if (meta.unfilteredSrc && meta.unfilteredSrc.startsWith('blob:')) {
+                                    window.__e2eUnfilteredSpy.usedBlob = true;
+                                }
+                                if (meta.unfilteredSrc && meta.unfilteredSrc !== img.src) {
+                                    window.__e2eUnfilteredSpy.srcDiffers = true;
+                                }
+                            }
+                            return meta;
+                        };
+                        window.__e2eRestoreUnfilteredSpy = () => { reg.get = origGet; };
+                    }
+                }"""
+            )
+
+            pt = _bubble_client_point(page, "Page #1", 380, 205)
+            page.mouse.click(pt["x"], pt["y"])
+            popup_el = _bub_wait_popup(page)
+            assert popup_el.get_attribute("data-reader-bubble-style") == "natural_sticker"
+            sample = _bub_canvas_sample(page)
+
+            unfiltered_spy = page.evaluate(
+                """() => {
+                    const res = window.__e2eUnfilteredSpy || null;
+                    if (typeof window.__e2eRestoreUnfilteredSpy === 'function') {
+                        window.__e2eRestoreUnfilteredSpy();
+                    }
+                    return res;
+                }"""
+            )
+            assert unfiltered_spy and unfiltered_spy["hits"] > 0, (
+                f"bubble cutout did not read unfiltered WeakMap registry: {unfiltered_spy!r}"
+            )
+            assert unfiltered_spy["usedBitmap"] or unfiltered_spy["usedBlob"], (
+                f"unfiltered registry hit had neither bitmap nor blob source: {unfiltered_spy!r}"
+            )
+            assert unfiltered_spy["srcDiffers"], (
+                f"unfilteredSrc must differ from baked overrideSrc img.src: {unfiltered_spy!r}"
+            )
+
+            assert len(page_requests) == req_before, (
+                f"baked filter bubble cutout issued extra page fetches: {page_requests[req_before:]}"
+            )
+            assert sample["corners"] == [0, 0, 0, 0], f"corners must stay transparent: {sample['corners']}"
+            assert sample["centerMaxAlpha"] > 200, f"center must stay opaque: {sample['centerMaxAlpha']}"
+            assert sample["darkBackdrop"] > 50, (
+                f"inverted white bubble paper must render dark: {sample}"
+            )
+            assert sample["brightText"] > 20, (
+                f"inverted dark bubble ink must render bright: {sample}"
+            )
+            assert sample["filter"] in ("", "none"), (
+                f"natural sticker canvas must not carry CSS filter under invert (would create white halo): {sample['filter']!r}"
+            )
+
+            # Verify single-pass Levels+Invert on unfiltered original (deep-red first stroke -> cyan, NOT red)
+            # AND non-tautological contour-adjacent exterior neighborhood zero shadow/white halo (3B-P2-5).
+            contour_probe = page.locator('canvas[data-reader-bubble-sticker-canvas="true"]').evaluate(
+                """(canvas) => {
+                    const ctx = canvas.getContext('2d');
+                    const w = canvas.width;
+                    const h = canvas.height;
+                    const data = ctx.getImageData(0, 0, w, h).data;
+                    const n = w * h;
+                    const dist = new Int16Array(n);
+                    dist.fill(-1);
+                    const queue = new Int32Array(n);
+                    let head = 0;
+                    let tail = 0;
+                    let fgPixels = 0;
+                    let cyanInvertedRedStrip = 0;
+                    let uninvertedRedPixels = 0;
+                    for (let i = 0; i < n; i += 1) {
+                        const r = data[i * 4];
+                        const g = data[i * 4 + 1];
+                        const b = data[i * 4 + 2];
+                        const a = data[i * 4 + 3];
+                        if (a >= 128) {
+                            dist[i] = 0;
+                            queue[tail++] = i;
+                            fgPixels += 1;
+                            if (g > 200 && b > 200 && g - r > 60) cyanInvertedRedStrip += 1;
+                            if (r > 120 && g < 60 && b < 60) uninvertedRedPixels += 1;
+                        }
+                    }
+                    while (head < tail) {
+                        const idx = queue[head++];
+                        const nextD = dist[idx] + 1;
+                        if (nextD > 10) continue;
+                        const x = idx % w;
+                        const y = (idx - x) / w;
+                        if (x > 0 && dist[idx - 1] < 0) { dist[idx - 1] = nextD; queue[tail++] = idx - 1; }
+                        if (x + 1 < w && dist[idx + 1] < 0) { dist[idx + 1] = nextD; queue[tail++] = idx + 1; }
+                        if (y > 0 && dist[idx - w] < 0) { dist[idx - w] = nextD; queue[tail++] = idx - w; }
+                        if (y + 1 < h && dist[idx + w] < 0) { dist[idx + w] = nextD; queue[tail++] = idx + w; }
+                    }
+                    let bandCount = 0;
+                    let haloAlphaPixels = 0;
+                    let pureShadowPixels = 0;
+                    for (let i = 0; i < n; i += 1) {
+                        const d = dist[i];
+                        const r = data[i * 4];
+                        const g = data[i * 4 + 1];
+                        const b = data[i * 4 + 2];
+                        const a = data[i * 4 + 3];
+                        if (d >= 2 && d <= 10 && a > 0 && r === 0 && g === 0 && b === 0) {
+                            pureShadowPixels += 1;
+                        }
+                        if (d >= 4 && d <= 10) {
+                            bandCount += 1;
+                            if (a > 0) haloAlphaPixels += 1;
+                        }
+                    }
+                    return {
+                        fgPixels,
+                        bandCount,
+                        haloAlphaPixels,
+                        pureShadowPixels,
+                        cyanInvertedRedStrip,
+                        uninvertedRedPixels,
+                    };
+                }"""
+            )
+            assert contour_probe["fgPixels"] > 200 and contour_probe["bandCount"] > 100, (
+                f"contour halo probe did not cover foreground & exterior band: {contour_probe!r}"
+            )
+            assert contour_probe["cyanInvertedRedStrip"] > 20 and contour_probe["uninvertedRedPixels"] == 0, (
+                f"expected single-pass Levels+Invert on unfiltered original (red strip -> cyan), got {contour_probe!r}"
+            )
+            assert contour_probe["pureShadowPixels"] == 0, (
+                f"expected zero contour-adjacent shadow pixels under invert, got {contour_probe!r}"
+            )
+            assert contour_probe["haloAlphaPixels"] / contour_probe["bandCount"] < 0.05, (
+                f"expected near-zero exterior halo pixels in contour band d=[4..10], got {contour_probe!r}"
+            )
+
+            page.keyboard.press("Escape")
+            _bub_wait_popup_closed(page)
+            page.wait_for_timeout(150)
+
+            # Verify 3B-P1-1 live in browser: disabling bubble magnifier immediately clears unfiltered ImageBitmap/registry,
+            # and re-enabling restores the in-memory blob source cleanly with zero extra page fetches.
+            quick_on = page.get_by_role("button", name="气泡放大已开启", exact=True)
+            if quick_on.count() == 0 or not quick_on.first.is_visible():
+                page.keyboard.press("m")
+            quick_on.wait_for(state="visible", timeout=10000)
+            quick_on.click()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
+                    const reg = window.__mangaalphaUnfilteredPageSources;
+                    return Boolean(img && (!reg || !reg.get(img)));
+                }""",
+                timeout=10000,
+            )
+            page.get_by_role("button", name="开启气泡放大", exact=True).click()
+            page.wait_for_function(
+                """() => {
+                    const img = document.querySelector('img[data-reader-page-image="true"][alt="Page #1"]');
+                    const reg = window.__mangaalphaUnfilteredPageSources;
+                    const meta = img && reg ? reg.get(img) : null;
+                    return Boolean(meta && meta.hasBakedOverride && meta.unfilteredSrc && meta.unfilteredSrc !== img.src);
+                }""",
+                timeout=10000,
+            )
+            _bub_close_overlay(page)
+            assert len(page_requests) == req_before, (
+                f"toggling bubble magnifier issued extra page fetches: {page_requests[req_before:]}"
+            )
+            page.remove_listener("request", record_req)
+            print("PASS baked Levels+Invert overrideSrc decouples unfiltered HD bubble cutout with zero white halo")
+    finally:
+        fixture.settings(
+            {bubble_setting_key: None, filter_setting_key: None},
+            key=bubbles_key,
+        )
+
+
+def beacon_502_replay_and_cross_device_yield(fixture):
+    """Road-2 / Rev44-P1-4 E2E: Beacon 502 keeps draft & replays on return; newer cross-device progress yields silently."""
+    (book,) = fixture.books("Direct")
+    progress_path = fixture.progress(book)
+    fixture.settings({"webUI_readingMode": "0", "webUI_readingDirection": "0"})
+    fixture.call("PATCH", progress_path, {"page": 1, "completed": False})
+
+    with reader_page(fixture) as page:
+        # Part A: Beacon 502 preserves localStorage draft (beaconQueuedAt stamped) and replays cleanly on return.
+        beacon_502_hits = []
+        progress_re = re.compile(re.escape(progress_path))
+
+        def fail_progress_502(route):
+            req = route.request
+            if req.method == "POST" and "/beacon" in req.url:
+                beacon_502_hits.append(req.url)
+                route.fulfill(status=502, content_type="text/plain", body="Bad Gateway")
+                return
+            if req.method == "PATCH":
+                route.fulfill(status=502, content_type="text/plain", body="Bad Gateway")
+                return
+            route.continue_()
+
+        try:
+            page.goto(fixture.entry("Direct", book))
+            expect_page(page, 1)
+            fixture.context.route(progress_re, fail_progress_502)
+
+            turn_to(page, 1, 5)
+            with page.expect_response(
+                lambda resp: (
+                    urlsplit(resp.url).path == f"{progress_path}/beacon"
+                    and resp.request.method == "POST"
+                    and resp.status == 502
+                )
+            ) as beacon_resp:
+                page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+            assert beacon_resp.value.status == 502
+            assert len(beacon_502_hits) >= 1, "expected pagehide sendBeacon POST to hit 502 route"
+            page.evaluate("() => window.location.assign('/health')")
+            page.wait_for_url("**/health")
+            page.wait_for_timeout(150)
+
+            fixture.assert_saved(book, 1)
+            draft_after_502 = page.evaluate(
+                """(bookId) => {
+                    for (const key of Object.keys(localStorage)) {
+                        if (!key.startsWith('fk115_reader_pending_progress_v1:')) continue;
+                        try {
+                            const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+                            if (parsed && parsed[bookId]) return parsed[bookId];
+                        } catch {}
+                    }
+                    return null;
+                }""",
+                book["id"],
+            )
+            assert draft_after_502 is not None and draft_after_502.get("page") == 5, (
+                f"Beacon 502 must preserve localStorage draft for page 5, got {draft_after_502!r}"
+            )
+            assert (draft_after_502.get("beaconQueuedAt") or 0) > 0, (
+                f"Beacon 502 draft must stamp beaconQueuedAt, got {draft_after_502!r}"
+            )
+
+            # Unroute 502 and return to reader -> pending draft replays and persists page 5!
+            fixture.context.unroute(progress_re, fail_progress_502)
+            page.goto(fixture.entry("Direct", book))
+            expect_page(page, 5)
+            deadline = time.monotonic() + 8
+            while fixture.call("GET", progress_path)["page"] != 5:
+                assert time.monotonic() < deadline, "preserved Beacon 502 draft did not replay page 5 to server"
+                page.wait_for_timeout(80)
+            fixture.assert_saved(book, 5)
+            page.wait_for_function(
+                """(bookId) => {
+                    for (const key of Object.keys(localStorage)) {
+                        if (!key.startsWith('fk115_reader_pending_progress_v1:')) continue;
+                        try {
+                            const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+                            if (parsed && parsed[bookId]) return false;
+                        } catch {}
+                    }
+                    return true;
+                }""",
+                arg=book["id"],
+                timeout=5000,
+            )
+
+            # Part B: Cross-device newer progress (page 10) causes older local draft (page 6) to yield silently with zero rollback.
+            fixture.context.route(progress_re, fail_progress_502)
+            turn_to(page, 5, 6)
+            with page.expect_response(
+                lambda resp: (
+                    urlsplit(resp.url).path == f"{progress_path}/beacon"
+                    and resp.request.method == "POST"
+                    and resp.status == 502
+                )
+            ):
+                page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+            page.evaluate("() => window.location.assign('/health')")
+            page.wait_for_url("**/health")
+            page.wait_for_timeout(150)
+            fixture.context.unroute(progress_re, fail_progress_502)
+
+            fixture.assert_saved(book, 5)
+            # Wait > 2s so the second device's server timestamp clearly exceeds PENDING_SERVER_NEWER_TOLERANCE_MS (2000ms).
+            page.wait_for_timeout(2400)
+            fixture.call("PATCH", progress_path, {"page": 10, "completed": False})
+            fixture.assert_saved(book, 10)
+
+            # Re-open on Device 1: stale page-6 draft must yield silently to server page 10 with zero rollback.
+            page.goto(fixture.entry("Direct", book))
+            expect_page(page, 10)
+            page.wait_for_timeout(600)
+            fixture.assert_saved(book, 10)
+            page.wait_for_function(
+                """(bookId) => {
+                    for (const key of Object.keys(localStorage)) {
+                        if (!key.startsWith('fk115_reader_pending_progress_v1:')) continue;
+                        try {
+                            const parsed = JSON.parse(localStorage.getItem(key) || '{}');
+                            if (parsed && parsed[bookId]) return false;
+                        } catch {}
+                    }
+                    return true;
+                }""",
+                arg=book["id"],
+                timeout=5000,
+            )
+        finally:
+            try:
+                fixture.context.unroute(progress_re, fail_progress_502)
+            except PlaywrightError:
+                pass
+    print("PASS Beacon 502 retains & replays draft, and cross-device newer server progress causes stale draft to yield silently")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2946,6 +3411,8 @@ def main():
             load_status_polling_pause_and_concurrency_cap(fixture)
             legacy_chromium115_compat(fixture)
             bubble_magnifier_interactions_and_modes(fixture)
+            bubble_magnifier_baked_levels_invert_override_src(fixture)
+            beacon_502_replay_and_cross_device_yield(fixture)
             context.close()
             browser.close()
 

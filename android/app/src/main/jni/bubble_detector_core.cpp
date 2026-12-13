@@ -346,7 +346,13 @@ struct TextEvidence {
 
 struct InteriorStats {
     double mean;
+    double rawNonInkMean;
     double stdDev;
+};
+
+struct DetachedStrokeStats {
+    int32_t total;
+    int32_t centered;
 };
 
 struct WhiteCandidate {
@@ -905,6 +911,7 @@ static BubbleStatusC classifyInkInPlace(
     }
 
     const int32_t minDim = minI32(width, height);
+    const int32_t minStrokeArea = (maxI32(width, height) <= 320) ? 4 : 6;
     const int32_t maxStrokeArea = maxI32(
         2600, roundToI32(0.0012 * static_cast<double>(width) * static_cast<double>(height)));
     const int32_t maxStrokeWidth = maxI32(24, roundToI32(0.08 * static_cast<double>(width)));
@@ -915,7 +922,7 @@ static BubbleStatusC classifyInkInPlace(
             return BUBBLE_STATUS_CANCELED;
         }
         const Component& c = inkComponents[i];
-        if (c.area >= 6 && c.area <= maxStrokeArea && c.w <= maxStrokeWidth && c.h <= maxStrokeHeight) {
+        if (c.area >= minStrokeArea && c.area <= maxStrokeArea && c.w <= maxStrokeWidth && c.h <= maxStrokeHeight) {
             strokeFlags[static_cast<size_t>(c.id)] = 1u;
             StrokeBox box;
             box.x = c.x;
@@ -1094,15 +1101,23 @@ static InteriorStats computeInteriorStats(
     const int32_t* labels,
     const Component& c,
     const uint8_t* gray,
-    int32_t width) {
+    const uint8_t* rawGray,
+    int32_t width,
+    const PodList<StrokeBox>& insideStrokes) {
     double sum = 0.0;
     double sumSq = 0.0;
+    double rawSum = 0.0;
     int32_t count = 0;
+    double paperSum = 0.0;
+    double rawPaperSum = 0.0;
+    int32_t paperCount = 0;
     const int32_t x0 = c.x;
     const int32_t x1 = c.x + c.w;
     const int32_t y0 = c.y;
     const int32_t y1 = c.y + c.h;
     const size_t w = static_cast<size_t>(width);
+    const StrokeBox* strokes = insideStrokes.data();
+    const size_t strokeLen = insideStrokes.size();
 
     for (int32_t y = y0; y < y1; y += 2) {
         const size_t rowBase = static_cast<size_t>(y) * w;
@@ -1110,28 +1125,51 @@ static InteriorStats computeInteriorStats(
             const size_t idx = rowBase + static_cast<size_t>(x);
             if (labels[idx] != c.id) continue;
             const double val = static_cast<double>(gray[idx]);
+            const double rawVal = rawGray != nullptr ? static_cast<double>(rawGray[idx]) : val;
             sum += val;
             sumSq += val * val;
+            rawSum += rawVal;
             count += 1;
+
+            bool inStroke = false;
+            for (size_t s = 0; s < strokeLen; ++s) {
+                const StrokeBox& sb = strokes[s];
+                if (x >= sb.x - 1 && x < sb.x + sb.w + 1 &&
+                    y >= sb.y - 1 && y < sb.y + sb.h + 1) {
+                    inStroke = true;
+                    break;
+                }
+            }
+            if (!inStroke) {
+                paperSum += val;
+                rawPaperSum += rawVal;
+                paperCount += 1;
+            }
         }
     }
-    if (count == 0) return {0.0, 255.0};
-    const double mean = sum / static_cast<double>(count);
-    const double var = sumSq / static_cast<double>(count) - mean * mean;
-    return {mean, sqrt(var > 0.0 ? var : 0.0)};
+    if (count == 0) return {0.0, 0.0, 255.0};
+    const double allMean = sum / static_cast<double>(count);
+    const double allRawMean = rawSum / static_cast<double>(count);
+    const double var = sumSq / static_cast<double>(count) - allMean * allMean;
+    const bool usePaper = (paperCount > 0 && paperCount * 2 >= count);
+    const double paperMean = usePaper ? (paperSum / static_cast<double>(paperCount)) : allMean;
+    const double rawNonInkMean = usePaper ? (rawPaperSum / static_cast<double>(paperCount)) : allRawMean;
+    return {paperMean, rawNonInkMean, sqrt(var > 0.0 ? var : 0.0)};
 }
 
 static bool isTextSizedStroke(
     const StrokeBox& stroke,
     int32_t minDim,
+    int32_t maxDim,
     double maxWidth,
     double maxHeight) {
-    if (stroke.w < 1 || stroke.h < 3) return false;
+    const int32_t minStrokeH = (maxDim <= 320) ? 2 : 3;
+    if (stroke.w < 1 || stroke.h < minStrokeH) return false;
     if (static_cast<double>(stroke.h) > maxHeight || static_cast<double>(stroke.w) > maxWidth) {
         return false;
     }
     const double aspect = static_cast<double>(stroke.w) / static_cast<double>(stroke.h);
-    if (aspect < 0.12 || aspect > 6.0) return false;
+    if (aspect < 0.10 || aspect > 8.0) return false;
     const double maxArea = maxD(2600.0, 0.002 * static_cast<double>(minDim) * static_cast<double>(minDim));
     if (static_cast<double>(stroke.area) > maxArea) return false;
     return true;
@@ -1164,6 +1202,7 @@ static TextEvidence collectTextEvidence(
     PodList<StrokeBox>& scratchInside,
     PodList<double>& scratchHeights) {
     const int32_t minDim = minI32(width, height);
+    const int32_t maxDim = maxI32(width, height);
     const double maxStrokeHeight = static_cast<double>(maxI32(4, roundToI32(0.08 * static_cast<double>(minDim))));
     const double maxStrokeWidth = static_cast<double>(maxI32(8, roundToI32(0.22 * static_cast<double>(minDim))));
 
@@ -1182,7 +1221,7 @@ static TextEvidence collectTextEvidence(
         if (cy >= maxCy) break;
         const double cx = static_cast<double>(stroke.x) + static_cast<double>(stroke.w) * 0.5;
         if (cx <= minCx || cx >= maxCx) continue;
-        if (!isTextSizedStroke(stroke, minDim, maxStrokeWidth, maxStrokeHeight)) continue;
+        if (!isTextSizedStroke(stroke, minDim, maxDim, maxStrokeWidth, maxStrokeHeight)) continue;
         if (static_cast<double>(stroke.w) > static_cast<double>(candidate.w) * 0.72 &&
             static_cast<double>(stroke.h) > static_cast<double>(candidate.h) * 0.72) {
             continue;
@@ -1275,8 +1314,114 @@ static bool containsCandidate(const Component& parent, const Component& child) {
            child.area < parent.area;
 }
 
+// Counts independent text-sized strokes truly inside component `c` that do NOT
+// touch or adjoin the outer `barrier` (eliminates collar stripes, eyelashes & screen-tone edges),
+// and tracks how many sit cleanly inside the central safe box (for single-symbol bubbles like ♡ / ー / 一).
+static DetachedStrokeStats countDetachedTextStrokes(
+    const Component& c,
+    const PodList<StrokeBox>& insideStrokes,
+    const int32_t* labelsBuf,
+    const uint8_t* barrier,
+    const uint8_t* gray,
+    int32_t width,
+    int32_t height) {
+    DetachedStrokeStats out = {0, 0};
+    const size_t w = static_cast<size_t>(width);
+    const double insetX = maxD(2.0, 0.10 * static_cast<double>(c.w));
+    const double insetY = maxD(2.0, 0.10 * static_cast<double>(c.h));
+    const double safeMinX = static_cast<double>(c.x) + insetX;
+    const double safeMaxX = static_cast<double>(c.x + c.w) - insetX;
+    const double safeMinY = static_cast<double>(c.y) + insetY;
+    const double safeMaxY = static_cast<double>(c.y + c.h) - insetY;
+    const double centerMinX = static_cast<double>(c.x) + 0.18 * static_cast<double>(c.w);
+    const double centerMaxX = static_cast<double>(c.x + c.w) - 0.18 * static_cast<double>(c.w);
+    const double centerMinY = static_cast<double>(c.y) + 0.18 * static_cast<double>(c.h);
+    const double centerMaxY = static_cast<double>(c.y + c.h) - 0.18 * static_cast<double>(c.h);
+
+    for (size_t i = 0; i < insideStrokes.size(); ++i) {
+        const StrokeBox& s = insideStrokes[i];
+        const int32_t sx0 = maxI32(0, s.x);
+        const int32_t sy0 = maxI32(0, s.y);
+        const int32_t sx1 = minI32(width, s.x + s.w);
+        const int32_t sy1 = minI32(height, s.y + s.h);
+        if (sx1 <= sx0 || sy1 <= sy0) continue;
+
+        int32_t insideCompPx = 0;
+        int32_t totalBoxPx = 0;
+        int32_t darkInkPx = 0;
+        bool attached = false;
+
+        for (int32_t py = sy0; py < sy1 && !attached; ++py) {
+            const size_t rowBase = static_cast<size_t>(py) * w;
+            for (int32_t px = sx0; px < sx1; ++px) {
+                const size_t idx = rowBase + static_cast<size_t>(px);
+                ++totalBoxPx;
+                if (labelsBuf[idx] == c.id) ++insideCompPx;
+                if (gray[idx] < 180u) {
+                    ++darkInkPx;
+                    if (barrier[idx] != 0u) {
+                        attached = true;
+                        break;
+                    }
+                    const int32_t ny0 = py > 0 ? py - 1 : py;
+                    const int32_t ny1 = py + 1 < height ? py + 1 : py;
+                    const int32_t nx0 = px > 0 ? px - 1 : px;
+                    const int32_t nx1 = px + 1 < width ? px + 1 : px;
+                    for (int32_t ny = ny0; ny <= ny1 && !attached; ++ny) {
+                        const size_t nRow = static_cast<size_t>(ny) * w;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            if (barrier[nRow + static_cast<size_t>(nx)] != 0u) {
+                                attached = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (attached) break;
+                }
+            }
+        }
+
+        if (!attached && darkInkPx == 0) {
+            // Faint thin stroke after 3x3 blur: check entire stroke box 8-neighborhood against barrier.
+            for (int32_t py = sy0; py < sy1 && !attached; ++py) {
+                const int32_t ny0 = py > 0 ? py - 1 : py;
+                const int32_t ny1 = py + 1 < height ? py + 1 : py;
+                for (int32_t px = sx0; px < sx1 && !attached; ++px) {
+                    const int32_t nx0 = px > 0 ? px - 1 : px;
+                    const int32_t nx1 = px + 1 < width ? px + 1 : px;
+                    for (int32_t ny = ny0; ny <= ny1 && !attached; ++ny) {
+                        const size_t nRow = static_cast<size_t>(ny) * w;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            if (barrier[nRow + static_cast<size_t>(nx)] != 0u) {
+                                attached = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!attached && insideCompPx > 0 && insideCompPx * 2 >= totalBoxPx) {
+            ++out.total;
+            const double scx = static_cast<double>(s.x) + static_cast<double>(s.w) * 0.5;
+            const double scy = static_cast<double>(s.y) + static_cast<double>(s.h) * 0.5;
+            if (static_cast<double>(s.x) >= safeMinX &&
+                static_cast<double>(s.x + s.w) <= safeMaxX &&
+                static_cast<double>(s.y) >= safeMinY &&
+                static_cast<double>(s.y + s.h) <= safeMaxY &&
+                scx >= centerMinX && scx <= centerMaxX &&
+                scy >= centerMinY && scy <= centerMaxY) {
+                ++out.centered;
+            }
+        }
+    }
+    return out;
+}
+
 static BubbleStatusC detectWhiteBubbles(
     const uint8_t* gray,
+    const uint8_t* rawGray,
     int32_t width,
     int32_t height,
     const uint8_t* barrier,
@@ -1315,7 +1460,9 @@ static BubbleStatusC detectWhiteBubbles(
 
         const TextEvidence text = collectTextEvidence(
             c, sortedStrokes, strokeCount, width, height, scratchInside, scratchHeights);
-        const InteriorStats stats = computeInteriorStats(labelsBuf, c, gray, width);
+        const InteriorStats stats = computeInteriorStats(labelsBuf, c, gray, rawGray, width, scratchInside);
+        // Stage-1 white-paper luminance gate (1:1 with Web TS & §6.11): reject gray collars/faces/tones.
+        if (stats.mean < 196.0 || stats.rawNonInkMean < 170.0) continue;
         const double shape = computeShapeScore(c, width, height);
         const double uniformity = clampD(1.0 - stats.stdDev / 48.0, 0.0, 1.0);
         const bool silent = allowSilent &&
@@ -1327,6 +1474,19 @@ static BubbleStatusC detectWhiteBubbles(
                             stats.stdDev < 14.0 &&
                             borderClosure > 0.8;
         if (!silent && text.score < 0.12) continue;
+        if (!silent) {
+            const DetachedStrokeStats detached = countDetachedTextStrokes(
+                c, scratchInside, labelsBuf, barrier, gray, width, height);
+            const bool allowSingleCenteredSymbol =
+                detached.total == 1 &&
+                detached.centered >= 1 &&
+                stats.mean >= 210.0 &&
+                stats.rawNonInkMean >= 195.0 &&
+                borderClosure >= 0.72;
+            if (detached.total < 2 && !allowSingleCenteredSymbol) {
+                continue;
+            }
+        }
         if (stats.stdDev > 34.0 && text.score < 0.5) continue;
 
         const double score = 0.35 * text.score +
@@ -1430,8 +1590,8 @@ static BubbleStatusC detectDarkBubbles(
         const Component& c = darkComponents[i];
         if (c.borderTouch != 0u) continue;
         const double areaFraction = static_cast<double>(c.area) / pageArea;
-        if (areaFraction < 0.0015 || areaFraction > 0.22) continue;
-        if (c.w < 16 || c.h < 12) continue;
+        if (areaFraction < 0.0045 || areaFraction > 0.22) continue;
+        if (minI32(c.w, c.h) < 26) continue;
         const double aspect = static_cast<double>(c.w) / static_cast<double>(c.h);
         if (aspect < 0.25 || aspect > 4.0) continue;
         const double solidity =
@@ -1478,20 +1638,43 @@ static BubbleStatusC detectDarkBubbles(
         const double maxX = static_cast<double>(c.x + c.w);
         const double minY = static_cast<double>(c.y);
         const double maxY = static_cast<double>(c.y + c.h);
+        const double insetX = 0.10 * static_cast<double>(c.w);
+        const double insetY = 0.10 * static_cast<double>(c.h);
+        const double innerMinX = minX + insetX;
+        const double innerMaxX = maxX - insetX;
+        const double innerMinY = minY + insetY;
+        const double innerMaxY = maxY - insetY;
         size_t hIdx = lowerBoundCompCy(brightHoles.data(), brightHoles.size(), minY);
         for (; hIdx < brightHoles.size(); ++hIdx) {
             const Component& hole = brightHoles[hIdx];
             const double cy = componentCenterY(hole);
             if (cy >= maxY) break;
-            const double cx = static_cast<double>(hole.x) + static_cast<double>(hole.w) * 0.5;
-            if (cx <= minX || cx >= maxX) continue;
+            if (static_cast<double>(hole.x) < innerMinX ||
+                static_cast<double>(hole.x + hole.w) > innerMaxX ||
+                static_cast<double>(hole.y) < innerMinY ||
+                static_cast<double>(hole.y + hole.h) > innerMaxY) {
+                continue;
+            }
+            const int32_t hcx = hole.x + hole.w / 2;
+            const int32_t hcy = hole.y + hole.h / 2;
+            const int32_t probeX[4] = {hole.x - 2, hole.x + hole.w + 1, hcx, hcx};
+            const int32_t probeY[4] = {hcy, hcy, hole.y - 2, hole.y + hole.h + 1};
+            int32_t darkCrossHits = 0;
+            for (int32_t p = 0; p < 4; ++p) {
+                if (probeX[p] >= 0 && probeX[p] < width &&
+                    probeY[p] >= 0 && probeY[p] < height &&
+                    gray[static_cast<size_t>(probeY[p]) * w + static_cast<size_t>(probeX[p])] < 112u) {
+                    ++darkCrossHits;
+                }
+            }
+            if (darkCrossHits < 3) continue;
             const double hs = brightHoleTextScore(hole, c, minDim);
             if (hs > 0.0) {
                 holeScoreSum += hs;
                 holeCount += 1;
             }
         }
-        if (holeCount < 2) continue;
+        if (holeCount < 3) continue;
         const double holeScore = clampD(holeScoreSum / static_cast<double>(maxI32(2, holeCount)), 0.0, 1.0);
 
         int32_t surroundBright = 0;
@@ -1594,12 +1777,14 @@ static BubbleStatusC detectRegionCore(
     int32_t maxCandidates,
     PodList<BubbleCandidateC>& outWorkBubbles,
     PodList<StrokeBox>* outWorkStrokes,
+    OwnedBuf<uint8_t>* outWorkRawGray,
     int32_t& outWorkW,
     int32_t& outWorkH,
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
     outWorkBubbles.clear();
     if (outWorkStrokes != nullptr) outWorkStrokes->clear();
+    if (outWorkRawGray != nullptr) outWorkRawGray->reset();
 
     computeWorkingDimensions(roiW, roiH, maxWorkingSide, outWorkW, outWorkH);
     if (outWorkW <= 0 || outWorkH <= 0) return BUBBLE_STATUS_OK;
@@ -1616,8 +1801,10 @@ static BubbleStatusC detectRegionCore(
     }
     const size_t pixels = static_cast<size_t>(pixels64);
 
-    // Stage 1-3: Fused RGBA -> Gray8, contrast stretch, 3x3 box blur.
+    // Stage 1-3: Fused RGBA -> Gray8, preserve raw unstretched gray for Stage-1 white-paper gate,
+    // contrast stretch, 3x3 box blur.
     OwnedBuf<uint8_t> blurred;
+    OwnedBuf<uint8_t> rawGrayBuf;
     {
         OwnedBuf<uint8_t> gray;
         if (!gray.allocate(pixels)) return BUBBLE_STATUS_OOM;
@@ -1625,6 +1812,9 @@ static BubbleStatusC detectRegionCore(
             rgba, srcStrideBytes, roiX, roiY, roiW, roiH, outWorkW, outWorkH,
             invertLuma, gray.data(), cancelFn, cancelCtx);
         if (st != BUBBLE_STATUS_OK) return st;
+
+        if (!rawGrayBuf.allocate(pixels)) return BUBBLE_STATUS_OOM;
+        memcpy(rawGrayBuf.data(), gray.data(), pixels);
 
         st = contrastStretchInPlace(gray.data(), outWorkW, outWorkH, cancelFn, cancelCtx);
         if (st != BUBBLE_STATUS_OK) return st;
@@ -1688,13 +1878,18 @@ static BubbleStatusC detectRegionCore(
                                      : 0.50;
 
     BubbleStatusC st = detectWhiteBubbles(
-        blurred.data(), outWorkW, outWorkH, barrier.data(),
+        blurred.data(), rawGrayBuf.data(), outWorkW, outWorkH, barrier.data(),
         strokes.data(), strokes.size(), whiteThreshold, allowSilent,
         labelsBuf.data(), outWorkBubbles, cancelFn, cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
 
-    // Free barrier before dark channel to keep peak memory strictly bounded.
+    // Free barrier (and rawGray when caller does not need it) before dark channel to keep peak memory bounded.
     barrier.reset();
+    if (outWorkRawGray != nullptr) {
+        *outWorkRawGray = static_cast<OwnedBuf<uint8_t>&&>(rawGrayBuf);
+    } else {
+        rawGrayBuf.reset();
+    }
     if (outWorkStrokes == nullptr) {
         strokes.reset();
     }
@@ -2026,7 +2221,7 @@ BubbleStatusC detectBubblesRgba(
             cfg.maxWorkingSide, cfg.scoreThreshold,
             cfg.allowSilent != 0u, cfg.invertLuma != 0u,
             cfg.readingDirection, maxCand,
-            bandBubbles, nullptr, workW, workH,
+            bandBubbles, nullptr, nullptr, workW, workH,
             cancelFn, cancelCtx);
         if (st != BUBBLE_STATUS_OK) return st;
 
@@ -2102,6 +2297,7 @@ BubbleStatusC detectLocalBubbleRgba(
 
     PodList<BubbleCandidateC> workBubbles;
     PodList<StrokeBox> workStrokes;
+    OwnedBuf<uint8_t> workRawGray;
     int32_t workW = 0;
     int32_t workH = 0;
     BubbleStatusC st = detectRegionCore(
@@ -2110,7 +2306,7 @@ BubbleStatusC detectLocalBubbleRgba(
         cfg.maxWorkingSide, localThreshold,
         cfg.allowSilent != 0u, cfg.invertLuma != 0u,
         cfg.readingDirection, 64,
-        workBubbles, &workStrokes, workW, workH,
+        workBubbles, &workStrokes, &workRawGray, workW, workH,
         cancelFn, cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
 
@@ -2159,11 +2355,13 @@ BubbleStatusC detectLocalBubbleRgba(
     }
 
     // Tier 2: Floating text stroke cluster around tap point (reusing strokes from Tier 1).
+    // Tightened radius + stroke count + unstretched white-paper brightness & ink-ratio gate.
     if (!found) {
         const int32_t minDim = minI32(workW, workH);
+        const int32_t maxDim = maxI32(workW, workH);
         const double maxStrokeW = maxD(8.0, 0.22 * static_cast<double>(minDim));
         const double maxStrokeH = maxD(4.0, 0.08 * static_cast<double>(minDim));
-        const float clusterRadius = maxF(60.0f, 180.0f * minWorkScale);
+        const float clusterRadius = maxF(36.0f, 84.0f * minWorkScale);
 
         int32_t left = workW;
         int32_t top = workH;
@@ -2173,7 +2371,7 @@ BubbleStatusC detectLocalBubbleRgba(
 
         for (size_t i = 0; i < workStrokes.size(); ++i) {
             const StrokeBox& s = workStrokes[i];
-            if (!isTextSizedStroke(s, minDim, maxStrokeW, maxStrokeH)) continue;
+            if (!isTextSizedStroke(s, minDim, maxDim, maxStrokeW, maxStrokeH)) continue;
             const float cx = static_cast<float>(s.x) + static_cast<float>(s.w) * 0.5f;
             const float cy = static_cast<float>(s.y) + static_cast<float>(s.h) * 0.5f;
             if (hypotf(cx - pointX, cy - pointY) <= clusterRadius) {
@@ -2185,7 +2383,7 @@ BubbleStatusC detectLocalBubbleRgba(
             }
         }
 
-        if (matchedStrokes > 0) {
+        if (matchedStrokes >= 4 && !workRawGray.empty()) {
             const int32_t span = maxI32(right - left, bottom - top);
             const int32_t pad = maxI32(8, roundToI32(0.18 * static_cast<double>(span)));
             const float rx = clampF(static_cast<float>(left - pad), 0.0f, static_cast<float>(workW));
@@ -2194,13 +2392,45 @@ BubbleStatusC detectLocalBubbleRgba(
             const float maxH = maxF(1.0f, static_cast<float>(workH) - ry);
             const float rw = clampF(static_cast<float>(right + pad) - rx, minF(24.0f, maxW), maxW);
             const float rh = clampF(static_cast<float>(bottom + pad) - ry, minF(24.0f, maxH), maxH);
-            chosen.x = rx;
-            chosen.y = ry;
-            chosen.w = rw;
-            chosen.h = rh;
-            chosen.score = 0.34f;
-            chosen.kind = BUBBLE_KIND_LOCAL;
-            found = true;
+
+            const int32_t bx0 = clampI32(static_cast<int32_t>(floorf(rx)), 0, workW - 1);
+            const int32_t by0 = clampI32(static_cast<int32_t>(floorf(ry)), 0, workH - 1);
+            const int32_t bx1 = clampI32(static_cast<int32_t>(ceilf(rx + rw)), bx0 + 1, workW);
+            const int32_t by1 = clampI32(static_cast<int32_t>(ceilf(ry + rh)), by0 + 1, workH);
+
+            int64_t totalPx = 0;
+            int64_t inkPx = 0;
+            int64_t paperPx = 0;
+            int64_t paperSum = 0;
+            const uint8_t* rawGray = workRawGray.data();
+            const size_t ww = static_cast<size_t>(workW);
+            for (int32_t yy = by0; yy < by1; ++yy) {
+                const uint8_t* row = rawGray + static_cast<size_t>(yy) * ww;
+                for (int32_t xx = bx0; xx < bx1; ++xx) {
+                    const uint8_t v = row[xx];
+                    ++totalPx;
+                    if (v < 140u) {
+                        ++inkPx;
+                    } else {
+                        ++paperPx;
+                        paperSum += static_cast<int64_t>(v);
+                    }
+                }
+            }
+            const double paperMean =
+                paperPx > 0 ? static_cast<double>(paperSum) / static_cast<double>(paperPx) : 0.0;
+            const double inkRatio =
+                totalPx > 0 ? static_cast<double>(inkPx) / static_cast<double>(totalPx) : 1.0;
+
+            if (paperMean >= 204.0 && inkRatio <= 0.34) {
+                chosen.x = rx;
+                chosen.y = ry;
+                chosen.w = rw;
+                chosen.h = rh;
+                chosen.score = 0.34f;
+                chosen.kind = BUBBLE_KIND_LOCAL;
+                found = true;
+            }
         }
     }
 

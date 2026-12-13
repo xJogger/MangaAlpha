@@ -199,7 +199,7 @@ JOIN series s ON s.id=cs.series_id
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
 WHERE cs.collection_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY cs.collection_id ASC, cs.position ASC`
+ORDER BY cs.collection_id ASC, cs.position ASC, cs.series_id ASC`
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
@@ -345,7 +345,7 @@ JOIN series s ON s.id=cs.series_id
 JOIN libraries l ON l.id=s.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
 WHERE cs.collection_id=?
-ORDER BY cs.position ASC`, collectionID)
+ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	if err != nil {
 		return err
 	}
@@ -541,7 +541,7 @@ WHERE cs.collection_id=? AND s.library_id IN ` + Placeholders(len(enabledLibs))
 	if !s.ShowNSFW(ctx) {
 		query += ` AND s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`
 	}
-	query += ` ORDER BY cs.position ASC LIMIT 1`
+	query += ` ORDER BY cs.position ASC, cs.series_id ASC LIMIT 1`
 	var sid string
 	err = s.db.QueryRowContext(ctx, query, args...).Scan(&sid)
 	return sid, err
@@ -723,7 +723,7 @@ JOIN books b ON b.id=rb.book_id
 JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
 WHERE rb.readlist_id IN ` + Placeholders(len(chunk)) + `
-ORDER BY rb.readlist_id ASC, rb.position ASC`
+ORDER BY rb.readlist_id ASC, rb.position ASC, rb.book_id ASC`
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
@@ -1012,7 +1012,7 @@ JOIN books b ON b.id=rb.book_id
 JOIN libraries l ON l.id=b.library_id
 LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
 WHERE rb.readlist_id=?
-ORDER BY rb.position ASC`, readListID)
+ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	if err != nil {
 		return err
 	}
@@ -1148,9 +1148,9 @@ func (s *Store) ReadListBooksPage(
 		sortVal := strings.ToLower(strings.TrimSpace(q.Sort))
 		switch {
 		case strings.HasPrefix(sortVal, "lastmodifieddate"):
-			order = `COALESCE(b.file_modified_at,b.updated_at) ` + sortDirection(sortVal) + `, rb.position ASC`
+			order = `COALESCE(b.file_modified_at,b.updated_at) ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
 		case strings.HasPrefix(sortVal, "createddate"):
-			order = `COALESCE(b.file_created_at,b.created_at) ` + sortDirection(sortVal) + `, rb.position ASC`
+			order = `COALESCE(b.file_created_at,b.created_at) ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
 		case strings.HasPrefix(sortVal, "metadata.title"):
 			order = `b.name COLLATE NOCASE ` + sortDirection(sortVal) + `, b.id ASC`
 		}
@@ -1221,7 +1221,7 @@ WHERE rb.readlist_id=? AND b.library_id IN ` + Placeholders(len(enabledLibs))
 	if !s.ShowNSFW(ctx) {
 		query += ` AND b.series_id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`
 	}
-	query += ` ORDER BY rb.position ASC LIMIT 1`
+	query += ` ORDER BY rb.position ASC, rb.book_id ASC LIMIT 1`
 	var sid string
 	err = s.db.QueryRowContext(ctx, query, args...).Scan(&sid)
 	return sid, err

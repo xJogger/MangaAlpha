@@ -748,3 +748,388 @@ func TestUpdateStatusOmitsSensitiveErrorDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleCachedReleaseVersionInversionCleared(t *testing.T) {
+	ctx := context.Background()
+	store, err := database.Open(filepath.Join(t.TempDir(), "stale-cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	stalePayload, err := json.Marshal(cachedRelease{
+		LatestVersion: "v4.0.0",
+		ReleaseURL:    "https://github.com/xJogger/MangaAlpha/releases/tag/v4.0.0",
+		ReleaseNotes:  "old v4.0.0 changelog",
+		PublishedAt:   "2026-01-01T00:00:00Z",
+		AssetName:     "mangaalpha_v4.0.0_linux_amd64.tar.gz",
+		AssetURL:      "https://github.com/xJogger/MangaAlpha/releases/download/v4.0.0/mangaalpha_v4.0.0_linux_amd64.tar.gz",
+		AssetSize:     12345,
+		ChecksumsURL:  "https://github.com/xJogger/MangaAlpha/releases/download/v4.0.0/SHA256SUMS",
+		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(ctx, SettingUpdateCacheJSON, string(stalePayload)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. NewService / loadCached with currentVersion > cached LatestVersion clears both view and DB setting.
+	svc := NewService(store, nil)
+	defer svc.Close()
+	svc.SetCurrentVersion("v4.1.0")
+	// Re-persist stale cache and explicitly exercise loadCached under v4.1.0.
+	if err := store.SetSetting(ctx, SettingUpdateCacheJSON, string(stalePayload)); err != nil {
+		t.Fatal(err)
+	}
+	svc.loadCached(ctx)
+
+	st := svc.Status(ctx)
+	if st.LatestVersion != "" || st.ReleaseURL != "" || st.ReleaseNotes != "" ||
+		st.AssetName != "" || st.AssetURL != "" || st.ChecksumsURL != "" || st.CheckedAt != "" ||
+		st.HasUpdate {
+		t.Fatalf("expected stale cache cleared in Status, got %+v", st)
+	}
+	rawSetting, err := store.GetSetting(ctx, SettingUpdateCacheJSON)
+	if err != nil {
+		t.Fatalf("GetSetting: %v", err)
+	}
+	if strings.TrimSpace(rawSetting) != "" {
+		t.Fatalf("expected SettingUpdateCacheJSON cleared in DB, got %q", rawSetting)
+	}
+
+	// 2. Status() also clears an in-memory inverted cache even without calling loadCached again.
+	svc.mu.Lock()
+	svc.cached = cachedRelease{
+		LatestVersion: "v4.0.9",
+		ReleaseURL:    "https://github.com/xJogger/MangaAlpha/releases/tag/v4.0.9",
+		ReleaseNotes:  "older notes",
+		AssetName:     "a.tar.gz",
+		AssetURL:      "https://github.com/xJogger/MangaAlpha/releases/download/v4.0.9/a.tar.gz",
+		ChecksumsURL:  "https://github.com/xJogger/MangaAlpha/releases/download/v4.0.9/SHA256SUMS",
+		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	svc.mu.Unlock()
+	st2 := svc.Status(ctx)
+	if st2.LatestVersion != "" || st2.ReleaseNotes != "" || st2.CheckedAt != "" {
+		t.Fatalf("expected in-memory stale cache masked by Status(), got %+v", st2)
+	}
+
+	// 3. Equal version (v4.1.0 == v4.1.0) is NOT stale and remains visible.
+	svc.mu.Lock()
+	svc.cached.LatestVersion = "v4.1.0"
+	svc.mu.Unlock()
+	stEq := svc.Status(ctx)
+	if stEq.LatestVersion != "v4.1.0" || stEq.HasUpdate {
+		t.Fatalf("expected equal version kept as latest, got %+v", stEq)
+	}
+
+	// 4. Uncomparable dev version must not treat cached release as inverted.
+	svc.SetCurrentVersion("dev")
+	svc.mu.Lock()
+	svc.cached.LatestVersion = "v4.0.0"
+	svc.mu.Unlock()
+	stDev := svc.Status(ctx)
+	if stDev.LatestVersion != "v4.0.0" {
+		t.Fatalf("expected uncomparable dev currentVersion to preserve cached release, got %+v", stDev)
+	}
+}
+
+func TestCheckNowRateLimitFallbackWebRedirectAndVerifyDownload(t *testing.T) {
+	ctx := context.Background()
+	for _, apiStatus := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprintf("api_http_%d", apiStatus), func(t *testing.T) {
+			store, err := database.Open(filepath.Join(t.TempDir(), fmt.Sprintf("fallback-%d.db", apiStatus)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			const targetTag = "v4.5.0"
+			assetName := expectedAssetFilename(targetTag, "linux", "amd64")
+			assetBody := []byte("fake-tar-gz-payload-from-fallback-v4.5.0")
+			sum := sha256.Sum256(assetBody)
+			sumHex := hex.EncodeToString(sum[:])
+
+			var webHits, sumHits int
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/releases/latest":
+					if apiStatus == http.StatusForbidden {
+						w.Header().Set("X-RateLimit-Remaining", "0")
+					}
+					w.WriteHeader(apiStatus)
+					_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+				case "/web/releases/latest":
+					webHits++
+					http.Redirect(w, r, "/xJogger/MangaAlpha/releases/tag/"+targetTag, http.StatusFound)
+				case "/xJogger/MangaAlpha/releases/tag/" + targetTag:
+					t.Errorf("fallback should stop at 302 Location without fetching release HTML page")
+					w.WriteHeader(http.StatusOK)
+				case "/dl/" + targetTag + "/SHA256SUMS":
+					sumHits++
+					fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
+				case "/dl/" + targetTag + "/" + assetName:
+					_, _ = w.Write(assetBody)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+
+			svc := NewService(store, nil)
+			defer svc.Close()
+			svc.SetCurrentVersion("v4.4.0")
+			svc.releaseAPIURL = ts.URL + "/api/releases/latest"
+			svc.releaseHTMLFallbackURL = ts.URL + "/web/releases/latest"
+			svc.releaseDownloadBaseURL = ts.URL + "/dl"
+			svc.goos = "linux"
+			svc.goarch = "amd64"
+			svc.inDocker = false
+			svc.allowLoopbackTest = true
+
+			st, err := svc.CheckNow(ctx)
+			if err != nil {
+				t.Fatalf("CheckNow fallback failed: %v", err)
+			}
+			if webHits != 1 || sumHits != 1 {
+				t.Fatalf("expected 1 web redirect hit and 1 SHA256SUMS hit, got web=%d sum=%d", webHits, sumHits)
+			}
+			if !st.HasUpdate || st.LatestVersion != targetTag || st.LastError != "" {
+				t.Fatalf("unexpected fallback status: %+v", st)
+			}
+			if st.ReleaseURL != DefaultReleaseTagBaseURL+"/"+targetTag {
+				t.Fatalf("ReleaseURL = %q, want %q", st.ReleaseURL, DefaultReleaseTagBaseURL+"/"+targetTag)
+			}
+			if st.AssetName != assetName || st.AssetURL != ts.URL+"/dl/"+targetTag+"/"+assetName || st.ChecksumsURL != ts.URL+"/dl/"+targetTag+"/SHA256SUMS" {
+				t.Fatalf("unexpected fallback asset URLs: %+v", st)
+			}
+			if st.AssetSize != 0 {
+				t.Fatalf("expected AssetSize=0 for fallback, got %d", st.AssetSize)
+			}
+			if !strings.Contains(st.ReleaseNotes, "回退通道") {
+				t.Fatalf("expected degraded release notes hint, got %q", st.ReleaseNotes)
+			}
+
+			// Verify DownloadVerifiedAsset supports AssetSize == 0 with full streaming SHA-256 check.
+			dlPath, err := svc.DownloadVerifiedAsset(ctx, t.TempDir(), nil)
+			if err != nil {
+				t.Fatalf("DownloadVerifiedAsset with AssetSize==0: %v", err)
+			}
+			got, err := os.ReadFile(dlPath)
+			if err != nil || string(got) != string(assetBody) {
+				t.Fatalf("downloaded payload mismatch: err=%v len=%d", err, len(got))
+			}
+		})
+	}
+}
+
+func TestCheckNowFallbackRejectsPendingAssetsAndNonOfficialTags(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("missing_platform_asset_in_sha256sums", func(t *testing.T) {
+		store, err := database.Open(filepath.Join(t.TempDir(), "pending-asset.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/releases/latest":
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.WriteHeader(http.StatusForbidden)
+			case "/web/releases/latest":
+				http.Redirect(w, r, "/xJogger/MangaAlpha/releases/tag/v4.5.0", http.StatusFound)
+			case "/dl/v4.5.0/SHA256SUMS":
+				// Only darwin asset published so far; linux/amd64 still building in CI.
+				fmt.Fprintf(w, "%s  mangaalpha_v4.5.0_darwin_arm64.tar.gz\n", strings.Repeat("a", 64))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		svc := NewService(store, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.4.0")
+		svc.releaseAPIURL = ts.URL + "/api/releases/latest"
+		svc.releaseHTMLFallbackURL = ts.URL + "/web/releases/latest"
+		svc.releaseDownloadBaseURL = ts.URL + "/dl"
+		svc.goos = "linux"
+		svc.goarch = "amd64"
+		svc.allowLoopbackTest = true
+
+		st, err := svc.CheckNow(ctx)
+		if !errors.Is(err, errReleaseAssetPending) {
+			t.Fatalf("expected errReleaseAssetPending, got %v", err)
+		}
+		if st.LatestVersion != "" || st.AssetURL != "" {
+			t.Fatalf("expected cache not polluted on pending asset, got %+v", st)
+		}
+		if !strings.Contains(st.LastError, "构建") {
+			t.Fatalf("expected clear pending-build error message, got %q", st.LastError)
+		}
+	})
+
+	t.Run("sha256sums_404_while_ci_building", func(t *testing.T) {
+		store, err := database.Open(filepath.Join(t.TempDir(), "pending-404.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/releases/latest":
+				w.WriteHeader(http.StatusTooManyRequests)
+			case "/web/releases/latest":
+				http.Redirect(w, r, "/xJogger/MangaAlpha/releases/tag/v4.5.0", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		svc := NewService(store, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.4.0")
+		svc.releaseAPIURL = ts.URL + "/api/releases/latest"
+		svc.releaseHTMLFallbackURL = ts.URL + "/web/releases/latest"
+		svc.releaseDownloadBaseURL = ts.URL + "/dl"
+		svc.goos = "linux"
+		svc.goarch = "amd64"
+		svc.allowLoopbackTest = true
+
+		st, err := svc.CheckNow(ctx)
+		if !errors.Is(err, errReleaseAssetPending) {
+			t.Fatalf("expected errReleaseAssetPending on 404 SHA256SUMS, got %v", err)
+		}
+		if st.LatestVersion != "" {
+			t.Fatalf("expected cache not polluted, got %+v", st)
+		}
+	})
+
+	badRedirects := []struct {
+		name     string
+		location string
+		wantErr  error
+	}{
+		{name: "prerelease_tag", location: "/xJogger/MangaAlpha/releases/tag/v4.5.0-rc.1", wantErr: errInvalidReleaseTag},
+		{name: "draft_tag", location: "/xJogger/MangaAlpha/releases/tag/untagged-abcdef", wantErr: errInvalidReleaseTag},
+		{name: "nested_path", location: "/xJogger/MangaAlpha/releases/tag/v4.5.0/evil", wantErr: errInvalidReleaseTag},
+		{name: "releases_index", location: "/xJogger/MangaAlpha/releases", wantErr: errInvalidReleaseTag},
+		{name: "untrusted_host", location: "https://evil.example.com/xJogger/MangaAlpha/releases/tag/v4.5.0", wantErr: nil},
+	}
+	for _, tc := range badRedirects {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/releases/latest":
+					w.WriteHeader(http.StatusForbidden)
+				case "/web/releases/latest":
+					http.Redirect(w, r, tc.location, http.StatusFound)
+				default:
+					w.WriteHeader(http.StatusOK)
+				}
+			}))
+			defer ts.Close()
+
+			svc := NewService(nil, nil)
+			defer svc.Close()
+			svc.SetCurrentVersion("v4.4.0")
+			svc.releaseAPIURL = ts.URL + "/api/releases/latest"
+			svc.releaseHTMLFallbackURL = ts.URL + "/web/releases/latest"
+			svc.releaseDownloadBaseURL = ts.URL + "/dl"
+			svc.goos = "linux"
+			svc.goarch = "amd64"
+			svc.allowLoopbackTest = true
+
+			st, err := svc.CheckNow(ctx)
+			if err == nil {
+				t.Fatalf("expected redirect %q to be rejected", tc.location)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err=%v, want %v", err, tc.wantErr)
+			}
+			if st.LatestVersion != "" {
+				t.Fatalf("expected empty LatestVersion on rejected redirect, got %+v", st)
+			}
+		})
+	}
+}
+
+func TestUpdaterHTTPStatusErrorClassification(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		statusCode int
+		headers    map[string]string
+		body       string
+		wantSubstr string
+	}{
+		{
+			name:       "403_ratelimit_header",
+			statusCode: http.StatusForbidden,
+			headers:    map[string]string{"X-RateLimit-Remaining": "0"},
+			body:       `{"message":"API rate limit exceeded"}`,
+			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
+		},
+		{
+			name:       "403_generic",
+			statusCode: http.StatusForbidden,
+			body:       `forbidden`,
+			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
+		},
+		{
+			name:       "429_too_many_requests",
+			statusCode: http.StatusTooManyRequests,
+			body:       `too many requests`,
+			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
+		},
+		{
+			name:       "502_bad_gateway",
+			statusCode: http.StatusBadGateway,
+			wantSubstr: "代理或远端网关返回错误",
+		},
+		{
+			name:       "503_service_unavailable",
+			statusCode: http.StatusServiceUnavailable,
+			wantSubstr: "代理或远端网关返回错误",
+		},
+		{
+			name:       "504_gateway_timeout",
+			statusCode: http.StatusGatewayTimeout,
+			wantSubstr: "代理或远端网关返回错误",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer ts.Close()
+
+			svc := NewService(nil, nil)
+			defer svc.Close()
+			svc.releaseAPIURL = ts.URL + "/releases/latest"
+			svc.allowLoopbackTest = true
+			// Note: releaseHTMLFallbackURL intentionally unset so CheckNow surfaces primary status classification.
+
+			st, err := svc.CheckNow(ctx)
+			if err == nil {
+				t.Fatalf("expected HTTP %d error", tc.statusCode)
+			}
+			if !strings.Contains(st.LastError, tc.wantSubstr) {
+				t.Fatalf("LastError = %q, want substring %q", st.LastError, tc.wantSubstr)
+			}
+		})
+	}
+}

@@ -681,11 +681,9 @@ test('v4.2 #7 & #8: /account#kobo replaces kobopatch wizard with official tutori
   assert.doesNotMatch(accountSlice, /id="kobo-wizard"/);
   assert.doesNotMatch(accountSlice, /id="kobo-patch-result"/);
   assert.doesNotMatch(appSource, /\/admin\/api\/me\/kobo\/kobopatch/);
-  assert.match(accountSlice, /id="kobo-offline-patch-card"/);
-  assert.match(accountSlice, /Kobo 离线检测补丁（可选进阶）/);
-  assert.match(accountSlice, /https:\/\/malpha\.cc\/manual\/account\/kobo-offline-patch/);
+  assert.doesNotMatch(accountSlice, /id="kobo-offline-patch-card"/, '#kobo-offline-patch-card must no longer be rendered bare outside renderKoboDevices <details>');
 
-  // Verify renderKoboDevices works cleanly without #kobo-wizard
+  // Verify renderKoboDevices works cleanly without #kobo-wizard and collapses #kobo-offline-patch-card inside add-device <details>
   const koboSlice = extractSlice('  function koboDeviceFormHTML(', '  function koboListControls(');
   const deviceList = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
   const ctx = vm.createContext({
@@ -703,6 +701,16 @@ test('v4.2 #7 & #8: /account#kobo replaces kobopatch wizard with official tutori
   );
   assert.deepEqual(counts, [1]);
   assert.match(deviceList.innerHTML, /Libra 2/);
+  const detailsMatch = deviceList.innerHTML.match(/<details><summary>新增 Kobo 设备<\/summary>([\s\S]*?)<\/details>/);
+  assert.ok(detailsMatch, 'renderKoboDevices must render collapsed add-device <details>');
+  assert.match(detailsMatch[1], /id="kobo-offline-patch-card"/);
+  assert.match(detailsMatch[1], /Kobo 离线检测补丁（可选进阶）/);
+  assert.match(detailsMatch[1], /https:\/\/malpha\.cc\/manual\/account\/kobo-offline-patch/);
+  assert.doesNotMatch(
+    deviceList.innerHTML.replace(detailsMatch[0], ''),
+    /id="kobo-offline-patch-card"/,
+    '#kobo-offline-patch-card must only exist inside the add-device <details>'
+  );
 
   // Verify aspect-ratio fallback uses fixed height: 168px for .org-header-cover (NOT padding-top: 150%)
   const arFallbackIdx = cssSource.indexOf('@supports not (aspect-ratio: 1 / 1)');
@@ -1113,4 +1121,234 @@ test('v4.3 W1-B1 P2-4: app.css keeps overflow-x: clip on .app-root without overf
     /@supports\s+not\s*\(\s*overflow-x:\s*clip\s*\)\s*\{\s*body\s*\{[^}]*overflow-x:\s*hidden\s*;[^}]*\}\s*\}/,
     'app.css must protect Chromium 80-89 against horizontal overflow via @supports not (overflow-x: clip) { body { overflow-x: hidden; } }'
   );
+});
+
+test('v4.4.1 Road-2 / Rev44-P1-4: shelf pending progress 3-state reconciliation, beacon grace suppression, and X-FK115-Progress-Client-Updated-At header', async () => {
+  const slice = extractSlice('  const PENDING_PROGRESS_PREFIX =', '  function patchSeriesCardProgress(');
+  const localMap = new Map();
+  const apiCalls = [];
+  const storageKey = 'fk115_reader_pending_progress_v1:u1';
+  const writerId = 'a'.repeat(32);
+
+  const ctx = vm.createContext({
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    JSON,
+    Math,
+    encodeURIComponent,
+    decodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    navigator: { onLine: true },
+    document: { querySelectorAll: () => [] },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => { localMap.set(k, String(v)); },
+      removeItem: (k) => { localMap.delete(k); },
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return {};
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  vm.runInContext(slice, ctx);
+
+  const now = Date.now();
+
+  // State 1: server already matches pending (beacon succeeded) -> silently clear localStorage!
+  localMap.set(storageKey, JSON.stringify({
+    b_match: {
+      bookId: 'b_match', seriesId: 's1', page: 12, totalPages: 30, completed: false,
+      writerId, sequence: 3, updatedAt: now - 500, beaconQueuedAt: now - 400,
+    },
+  }));
+  const matchedBook = ctx.mergePendingBookProgress({
+    id: 'b_match', seriesId: 's1', readProgress: { page: 12, completed: false, lastModified: new Date(now - 300).toISOString() },
+  });
+  assert.equal(matchedBook.readProgress.page, 12);
+  assert.equal(Boolean(matchedBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'matching server progress must silently remove localStorage draft');
+
+  // State 2: cross-device progress is newer (> pending.updatedAt + 2000ms) -> silently yield & discard stale draft!
+  localMap.set(storageKey, JSON.stringify({
+    b_newer: {
+      bookId: 'b_newer', seriesId: 's2', page: 8, totalPages: 40, completed: false,
+      writerId, sequence: 4, updatedAt: now - 10_000, beaconQueuedAt: now - 10_000,
+    },
+  }));
+  const newerServerBook = ctx.mergePendingBookProgress({
+    id: 'b_newer', seriesId: 's2',
+    readProgress: { page: 25, completed: false, lastModified: new Date(now - 2_000).toISOString() },
+  });
+  assert.equal(newerServerBook.readProgress.page, 25, 'stale local draft must NEVER overwrite newer cross-device page');
+  assert.equal(Boolean(newerServerBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'newer cross-device server progress must silently discard stale local draft');
+
+  // Replaying now must issue ZERO PATCHes because stale draft was discarded.
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 0, 'discarded stale draft must NOT replay PATCH');
+
+  // State 3a: fresh beaconQueuedAt (< 1500ms) suppresses _pendingSync badge while showing latest page.
+  localMap.set(storageKey, JSON.stringify({
+    b_grace: {
+      bookId: 'b_grace', seriesId: 's3', page: 15, totalPages: 30, completed: false,
+      writerId, sequence: 5, updatedAt: now - 200, beaconQueuedAt: now - 200,
+    },
+  }));
+  const graceBook = ctx.mergePendingBookProgress({
+    id: 'b_grace', seriesId: 's3', readProgress: { page: 4, completed: false, lastModified: new Date(now - 5000).toISOString() },
+  });
+  assert.equal(graceBook.readProgress.page, 15, 'UI still reflects latest local page during beacon grace window');
+  assert.equal(Boolean(graceBook._pendingSync), false, 'fresh beaconQueuedAt (<1500ms) must suppress _pendingSync yellow badge');
+  const graceOverlay = ctx.pendingSeriesCardOverlay({ id: 's3', booksCount: 1, booksReadCount: 0, booksUnreadCount: 1 });
+  assert.equal(graceOverlay.hasPending, false, 'series card overlay must suppress 待同步 badge during beacon grace window');
+
+  // State 3b: expired beaconQueuedAt (>= 1500ms) shows _pendingSync badge and replays with X-FK115-Progress-Client-Updated-At!
+  const draftTs = now - 5_000;
+  localMap.set(storageKey, JSON.stringify({
+    b_replay: {
+      bookId: 'b_replay', seriesId: 's4', page: 18, totalPages: 30, completed: false,
+      writerId, sequence: 6, updatedAt: draftTs, beaconQueuedAt: draftTs,
+    },
+  }));
+  const expiredGraceBook = ctx.mergePendingBookProgress({
+    id: 'b_replay', seriesId: 's4', readProgress: { page: 4, completed: false, lastModified: new Date(now - 10_000).toISOString() },
+  });
+  assert.equal(expiredGraceBook.readProgress.page, 18);
+  assert.equal(expiredGraceBook._pendingSync, true, 'after 1500ms beacon grace expires, _pendingSync badge must appear');
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/v1/books/b_replay/read-progress');
+  assert.equal(apiCalls[0].opts.method, 'PATCH');
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(draftTs).toISOString(),
+    'replayPendingProgressQueue must send X-FK115-Progress-Client-Updated-At header'
+  );
+  assert.equal(localMap.has(storageKey), false, 'successful replay clears localStorage');
+});
+
+test('v4.4.1 P1-1: +60s NAS clock skew preserves same-device/baseline drafts, uses serverClockOffsetMs fallback, and yields to newer cross-device updates', async () => {
+  const slice = extractSlice('  const PENDING_PROGRESS_PREFIX =', '  function patchSeriesCardProgress(');
+  const localMap = new Map();
+  const apiCalls = [];
+  const storageKey = 'fk115_reader_pending_progress_v1:u1';
+  const writerId = 'a'.repeat(32);
+
+  const ctx = vm.createContext({
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    JSON,
+    Math,
+    encodeURIComponent,
+    decodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    navigator: { onLine: true },
+    document: { querySelectorAll: () => [] },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => { localMap.set(k, String(v)); },
+      removeItem: (k) => { localMap.delete(k); },
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return {};
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  vm.runInContext(slice, ctx);
+
+  const browserNow = Date.now();
+  const nasNow = browserNow + 60_000; // NAS clock is +60s faster than browser!
+  const baselineIso = new Date(nasNow - 1_000).toISOString();
+
+  // Case 1: With serverBaselineUpdatedAt, server still at baselineIso (page 10) while local draft is page 11
+  //         recorded at browserNow (60s behind NAS clock!). Must NOT discard draft, and replay must carry baseline header!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_base: {
+      bookId: 'b_skew_base', seriesId: 's1', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 11, updatedAt: browserNow - 3_000,
+      serverBaselineUpdatedAt: baselineIso,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const mergedBase = ctx.mergePendingBookProgress({
+    id: 'b_skew_base', seriesId: 's1',
+    readProgress: { page: 10, completed: false, lastModified: baselineIso },
+  });
+  assert.equal(mergedBase.readProgress.page, 11, '+60s NAS skew must NOT drop local draft when server == baseline');
+  assert.equal(mergedBase._pendingSync, true);
+  assert.equal(localMap.has(storageKey), true);
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Baseline-Updated-At'],
+    baselineIso,
+    'replayPendingProgressQueue must send X-FK115-Progress-Baseline-Updated-At header'
+  );
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(browserNow - 3_000).toISOString(),
+  );
+  apiCalls.length = 0;
+
+  // Case 2: Another device advances server to page 22 at baseline + 5s -> MUST yield & silently discard stale draft!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_yield: {
+      bookId: 'b_skew_yield', seriesId: 's1', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 12, updatedAt: browserNow - 3_000,
+      serverBaselineUpdatedAt: baselineIso,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const yieldedBook = ctx.mergePendingBookProgress({
+    id: 'b_skew_yield', seriesId: 's1',
+    readProgress: { page: 22, completed: false, lastModified: new Date(nasNow + 4_000).toISOString() },
+  });
+  assert.equal(yieldedBook.readProgress.page, 22, 'newer cross-device server progress (> baseline + 1s) must win');
+  assert.equal(Boolean(yieldedBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'stale draft must be discarded after cross-device advance');
+
+  // Case 3: Legacy draft WITHOUT serverBaselineUpdatedAt, but WITH serverClockOffsetMs=+60000:
+  //         adjustedUpdatedAt = (browserNow - 2000) + 60000 = nasNow - 2000;
+  //         server at nasNow - 3000 (page 10) is older -> draft page 11 preserved!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_offset: {
+      bookId: 'b_skew_offset', seriesId: 's2', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 13, updatedAt: browserNow - 2_000,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const keptByOffset = ctx.mergePendingBookProgress({
+    id: 'b_skew_offset', seriesId: 's2',
+    readProgress: { page: 10, completed: false, lastModified: new Date(nasNow - 3_000).toISOString() },
+  });
+  assert.equal(keptByOffset.readProgress.page, 11, 'serverClockOffsetMs fallback must protect draft under +60s NAS skew');
+  assert.equal(localMap.has(storageKey), true);
+
+  // Case 4: Same offset-only draft when another device advances to nasNow + 5000 (> adjustedUpdatedAt + 2000) -> yields!
+  const yieldedByOffset = ctx.mergePendingBookProgress({
+    id: 'b_skew_offset', seriesId: 's2',
+    readProgress: { page: 25, completed: false, lastModified: new Date(nasNow + 5_000).toISOString() },
+  });
+  assert.equal(yieldedByOffset.readProgress.page, 25, 'newer cross-device progress must still win under offset fallback');
+  assert.equal(localMap.has(storageKey), false);
 });

@@ -471,24 +471,51 @@ AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=d.user_id AND
 	return out, nil
 }
 
+// BookReadProgressWriteResult describes the committed completion state and
+// server timestamp of a single UpdateBookReadProgressWithResult write.
+type BookReadProgressWriteResult struct {
+	Completed      bool
+	NewlyCompleted bool
+	UpdatedAt      time.Time
+}
+
 func (s *Store) UpdateBookReadProgress(
 	ctx context.Context,
 	book Book,
 	completed *bool,
 	page *int,
 ) error {
+	_, err := s.UpdateBookReadProgressWithResult(ctx, book, completed, page)
+	return err
+}
+
+// UpdateBookReadProgressWithResult persists reading progress and returns the
+// final completion status, whether the book newly transitioned to completed,
+// and the server updated_at timestamp — avoiding extra BookReadCompleted reads.
+func (s *Store) UpdateBookReadProgressWithResult(
+	ctx context.Context,
+	book Book,
+	completed *bool,
+	page *int,
+) (BookReadProgressWriteResult, error) {
 	userID := UserIDFromContext(ctx)
-	now := nowText()
-	return s.writeBookProgress(ctx, "update book read progress", func(tx *sql.Tx) error {
+	var result BookReadProgressWriteResult
+	err := s.writeBookProgress(ctx, "update book read progress", func(tx *sql.Tx) error {
+		nowTime := time.Now().UTC()
+		now := nowTime.Format(time.RFC3339Nano)
 		if err := acceptBookProgressWrite(ctx, tx, userID, book.ID, now); err != nil {
 			return err
 		}
-		// Use only persisted index metadata and read it in the progress write transaction.
+		// Use only persisted index metadata and prior completion state in one PK lookup.
 		var pageCount int
 		var seriesID string
+		var prevCompletedInt int
 		if err := tx.QueryRowContext(ctx, `
-SELECT b.series_id,COALESCE(z.page_count,0) FROM books b LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
-WHERE b.id=?`, book.ID).Scan(&seriesID, &pageCount); err != nil {
+SELECT b.series_id,COALESCE(z.page_count,0),COALESCE(p.completed,0)
+FROM books b
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+LEFT JOIN book_read_progress p ON p.user_id=? AND p.book_id=b.id
+WHERE b.id=?`, userID, book.ID).Scan(&seriesID, &pageCount, &prevCompletedInt); err != nil {
 			return err
 		}
 		var pageValue any
@@ -551,8 +578,17 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 			userID, book.ID, book.ID); err != nil {
 			return err
 		}
+		result = BookReadProgressWriteResult{
+			Completed:      completedValue,
+			NewlyCompleted: prevCompletedInt == 0 && completedValue,
+			UpdatedAt:      nowTime,
+		}
 		return nil
 	})
+	if err != nil {
+		return BookReadProgressWriteResult{}, err
+	}
+	return result, nil
 }
 
 func (s *Store) DeleteBookReadProgress(ctx context.Context, bookID string) error {
@@ -595,6 +631,13 @@ func (s *Store) writeBookProgress(ctx context.Context, operation string, write f
 }
 
 type bookProgressOrderKey struct{}
+type bookProgressClientUpdatedAtKey struct{}
+type bookProgressBaselineUpdatedAtKey struct{}
+
+const (
+	bookProgressClientClockSkewTolerance = 2 * time.Second
+	bookProgressBaselineTolerance        = 1 * time.Second
+)
 
 type bookProgressOrder struct {
 	writer   string
@@ -608,9 +651,143 @@ func WithBookProgressOrder(ctx context.Context, writer string, sequence int64) c
 	return context.WithValue(ctx, bookProgressOrderKey{}, bookProgressOrder{writer, sequence})
 }
 
+// WithBookProgressClientUpdatedAt attaches a client draft timestamp for replayed
+// progress writes so newer cross-device updates are never rolled back.
+func WithBookProgressClientUpdatedAt(ctx context.Context, clientUpdatedAt time.Time) context.Context {
+	if clientUpdatedAt.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, bookProgressClientUpdatedAtKey{}, clientUpdatedAt.UTC())
+}
+
+// WithBookProgressBaselineUpdatedAt attaches the last server-side updated_at
+// timestamp observed by the client for this book so cross-device CAS comparisons
+// use purely server-clock timestamps without clock-skew false rejections.
+func WithBookProgressBaselineUpdatedAt(ctx context.Context, baselineUpdatedAt time.Time) context.Context {
+	if baselineUpdatedAt.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, bookProgressBaselineUpdatedAtKey{}, baselineUpdatedAt.UTC())
+}
+
+func parseProgressTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed.UTC(), true
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return parsed.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func currentBookProgressUpdatedAtTx(ctx context.Context, tx *sql.Tx, userID, bookID string) (time.Time, bool, error) {
+	var existingUpdatedAt sql.NullString
+	err := tx.QueryRowContext(ctx, `
+SELECT updated_at FROM book_read_progress WHERE user_id=? AND book_id=?`, userID, bookID).Scan(&existingUpdatedAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, err
+	}
+	if err == nil && existingUpdatedAt.Valid {
+		if serverUpdatedAt, ok := parseProgressTimestamp(existingUpdatedAt.String); ok {
+			return serverUpdatedAt, true, nil
+		}
+		return time.Time{}, false, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		var deletedAt sql.NullString
+		tErr := tx.QueryRowContext(ctx, `
+SELECT deleted_at FROM book_read_progress_tombstones WHERE user_id=? AND book_id=?`, userID, bookID).Scan(&deletedAt)
+		if tErr != nil && !errors.Is(tErr, sql.ErrNoRows) {
+			return time.Time{}, false, tErr
+		}
+		if tErr == nil && deletedAt.Valid {
+			if tombstoneTime, ok := parseProgressTimestamp(deletedAt.String); ok {
+				return tombstoneTime, true, nil
+			}
+		}
+	}
+	return time.Time{}, false, nil
+}
+
+// lastBookProgressWriterTx returns the most recent writer_id recorded in
+// book_progress_write_order for (userID, bookID) using parsed RFC3339 timestamps
+// (avoiding RFC3339Nano variable-precision string-order quirks).
+func lastBookProgressWriterTx(ctx context.Context, tx *sql.Tx, userID, bookID string) (string, time.Time, bool, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT writer_id, updated_at FROM book_progress_write_order WHERE user_id=? AND book_id=?`, userID, bookID)
+	if err != nil {
+		return "", time.Time{}, false, err
+	}
+	defer rows.Close()
+	var latestWriter string
+	var latestTime time.Time
+	ambiguous := false
+	for rows.Next() {
+		var writer, rawTS string
+		if err := rows.Scan(&writer, &rawTS); err != nil {
+			return "", time.Time{}, false, err
+		}
+		ts, ok := parseProgressTimestamp(rawTS)
+		if !ok {
+			continue
+		}
+		if latestWriter == "" || ts.After(latestTime) {
+			latestWriter = writer
+			latestTime = ts
+			ambiguous = false
+		} else if ts.Equal(latestTime) && writer != latestWriter {
+			ambiguous = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", time.Time{}, false, err
+	}
+	return latestWriter, latestTime, ambiguous, nil
+}
+
 func acceptBookProgressWrite(ctx context.Context, tx *sql.Tx, userID, bookID, now string) error {
-	order, ok := ctx.Value(bookProgressOrderKey{}).(bookProgressOrder)
-	if !ok {
+	order, hasOrder := ctx.Value(bookProgressOrderKey{}).(bookProgressOrder)
+	baselineUpdatedAt, hasBaseline := ctx.Value(bookProgressBaselineUpdatedAtKey{}).(time.Time)
+	hasBaseline = hasBaseline && !baselineUpdatedAt.IsZero()
+	clientUpdatedAt, hasClientUpdatedAt := ctx.Value(bookProgressClientUpdatedAtKey{}).(time.Time)
+	hasClientUpdatedAt = hasClientUpdatedAt && !clientUpdatedAt.IsZero()
+
+	if hasBaseline || hasClientUpdatedAt {
+		serverUpdatedAt, hasServerTime, err := currentBookProgressUpdatedAtTx(ctx, tx, userID, bookID)
+		if err != nil {
+			return err
+		}
+		if hasServerTime {
+			sameDevice := false
+			if hasOrder && order.writer != "" {
+				lastWriter, lastWriterTime, ambiguous, err := lastBookProgressWriterTx(ctx, tx, userID, bookID)
+				if err != nil {
+					return err
+				}
+				// Pass through only when this exact writer produced the latest server
+				// progress (no unordered writer like Kobo/OPDS wrote afterward).
+				if !ambiguous && lastWriter == order.writer && !serverUpdatedAt.After(lastWriterTime) {
+					sameDevice = true
+				}
+			}
+			if !sameDevice {
+				if hasBaseline {
+					if serverUpdatedAt.After(baselineUpdatedAt.UTC().Add(bookProgressBaselineTolerance)) {
+						return ErrStaleBookProgressWrite
+					}
+				} else if hasClientUpdatedAt {
+					if serverUpdatedAt.After(clientUpdatedAt.UTC().Add(bookProgressClientClockSkewTolerance)) {
+						return ErrStaleBookProgressWrite
+					}
+				}
+			}
+		}
+	}
+	if !hasOrder {
 		return nil
 	}
 	result, err := tx.ExecContext(ctx, `

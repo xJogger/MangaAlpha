@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -148,15 +149,48 @@ func TestBeaconReadProgressTripleLocks(t *testing.T) {
 		t.Fatalf("after beacon seq=6: progress=%+v found=%v err=%v, want page=10 completed=true", got, found, err)
 	}
 
-	// 5. Invalid writerId/sequence and oversized body (> 16 KiB) are rejected.
-	badOrder := sendBeacon(
-		"/api/v1/books/book-b/read-progress/beacon?u="+database.PrimaryAdminUserID,
-		"application/json",
-		`{"page":4,"writerId":"not-32-hex","sequence":7}`,
-		map[string]string{"Origin": "http://shelf.example.test"},
-	)
-	if badOrder.Code != http.StatusBadRequest {
-		t.Fatalf("invalid writerId beacon = %d %s, want 400", badOrder.Code, badOrder.Body.String())
+	// 5. Lock 3 mandatory enforcement (Rev44-P2-3): missing/invalid writerId or sequence and oversized body (> 16 KiB) are rejected.
+	for name, tc := range map[string]struct {
+		body    string
+		headers map[string]string
+	}{
+		"invalid writerId": {
+			body:    `{"page":4,"writerId":"not-32-hex","sequence":7}`,
+			headers: map[string]string{"Origin": "http://shelf.example.test"},
+		},
+		"uppercase writerId": {
+			body:    `{"page":4,"writerId":"` + strings.Repeat("A", 32) + `","sequence":7}`,
+			headers: map[string]string{"Origin": "http://shelf.example.test"},
+		},
+		"missing both even with header": {
+			body: `{"page":4,"completed":false}`,
+			headers: map[string]string{
+				"Origin":                 "http://shelf.example.test",
+				"X-FK115-Progress-Order": writerA + ":99",
+			},
+		},
+		"missing sequence": {
+			body:    `{"page":4,"writerId":"` + writerA + `"}`,
+			headers: map[string]string{"Origin": "http://shelf.example.test"},
+		},
+		"zero sequence": {
+			body:    `{"page":4,"writerId":"` + writerA + `","sequence":0}`,
+			headers: map[string]string{"Origin": "http://shelf.example.test"},
+		},
+		"negative sequence": {
+			body:    `{"page":4,"writerId":"` + writerA + `","sequence":-1}`,
+			headers: map[string]string{"Origin": "http://shelf.example.test"},
+		},
+	} {
+		rec := sendBeacon(
+			"/api/v1/books/book-b/read-progress/beacon?u="+database.PrimaryAdminUserID,
+			"application/json",
+			tc.body,
+			tc.headers,
+		)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PROGRESS") {
+			t.Fatalf("%s: status = %d %s, want 400 INVALID_PROGRESS", name, rec.Code, rec.Body.String())
+		}
 	}
 	oversized := sendBeacon(
 		"/api/v1/books/book-b/read-progress/beacon?u="+database.PrimaryAdminUserID,
@@ -179,5 +213,194 @@ func TestBeaconReadProgressTripleLocks(t *testing.T) {
 	f.handler.ServeHTTP(unauthRec, unauthReq)
 	if unauthRec.Code != http.StatusNotFound {
 		t.Fatalf("unauthorized library beacon = %d %s, want 404", unauthRec.Code, unauthRec.Body.String())
+	}
+}
+
+func TestProgressClientUpdatedAtPreventsCrossDeviceRollback(t *testing.T) {
+	t.Parallel()
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "lib-ts", "Timestamp Lib", true)
+	f.book(t, "lib-ts", "ser-ts", "book-ts", false)
+
+	ownerCtx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: database.PrimaryAdminUserID, Username: "owner", IsAdmin: true, AllLibraries: true,
+	})
+
+	// Device B (mobile/Kobo) advances to page 18 at T0.
+	serverTime := time.Now().UTC().Truncate(time.Second)
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,read_date,updated_at)
+VALUES(?,'book-ts','ser-ts',0,18,?,?)`,
+		database.PrimaryAdminUserID, serverTime.Format(time.RFC3339Nano), serverTime.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(method, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/books/book-ts/read-progress", strings.NewReader(body))
+		req.SetBasicAuth("owner", v33TestPassword)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	writerB := strings.Repeat("b", 32)
+
+	// 1. Stale draft replay (10s older than server) returns idempotent 204 WITHOUT overwriting page=18.
+	staleRec := doReq(http.MethodPatch, `{"page":5,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order":             writerB + ":1",
+		"X-FK115-Progress-Client-Updated-At": serverTime.Add(-10 * time.Second).Format(time.RFC3339Nano),
+	})
+	if staleRec.Code != http.StatusNoContent {
+		t.Fatalf("stale PATCH status = %d %s, want 204", staleRec.Code, staleRec.Body.String())
+	}
+	got, found, err := f.store.BookReadProgress(ownerCtx, "book-ts")
+	if err != nil || !found || got.Page == nil || *got.Page != 18 {
+		t.Fatalf("stale PATCH rolled back DB progress: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 2. Stale DELETE replay also returns idempotent 204 WITHOUT deleting page=18.
+	staleDel := doReq(http.MethodDelete, "", map[string]string{
+		"X-FK115-Progress-Order":             writerB + ":2",
+		"X-FK115-Progress-Client-Updated-At": serverTime.Add(-10 * time.Second).Format(time.RFC3339),
+	})
+	if staleDel.Code != http.StatusNoContent {
+		t.Fatalf("stale DELETE status = %d %s, want 204", staleDel.Code, staleDel.Body.String())
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-ts")
+	if err != nil || !found || got.Page == nil || *got.Page != 18 {
+		t.Fatalf("stale DELETE wiped DB progress: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 3. Invalid X-FK115-Progress-Client-Updated-At returns 400 INVALID_PROGRESS.
+	badTs := doReq(http.MethodPatch, `{"page":6,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Client-Updated-At": "not-a-timestamp",
+	})
+	if badTs.Code != http.StatusBadRequest || !strings.Contains(badTs.Body.String(), "INVALID_PROGRESS") {
+		t.Fatalf("invalid timestamp header = %d %s, want 400 INVALID_PROGRESS", badTs.Code, badTs.Body.String())
+	}
+
+	// 4. Fresh client timestamp updates progress cleanly.
+	freshRec := doReq(http.MethodPatch, `{"page":25,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order":             writerB + ":3",
+		"X-FK115-Progress-Client-Updated-At": serverTime.Add(5 * time.Second).Format(time.RFC3339Nano),
+	})
+	if freshRec.Code != http.StatusNoContent {
+		t.Fatalf("fresh PATCH status = %d %s, want 204", freshRec.Code, freshRec.Body.String())
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-ts")
+	if err != nil || !found || got.Page == nil || *got.Page != 25 {
+		t.Fatalf("fresh PATCH did not update progress: %+v found=%v err=%v", got, found, err)
+	}
+}
+
+func TestProgressNASClockSkew60sSameDeviceAndBaselineHeader(t *testing.T) {
+	t.Parallel()
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "lib-skew", "Skew Lib", true)
+	f.book(t, "lib-skew", "ser-skew", "book-skew", false)
+
+	ownerCtx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: database.PrimaryAdminUserID, Username: "owner", IsAdmin: true, AllLibraries: true,
+	})
+	doReq := func(method, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/books/book-skew/read-progress", strings.NewReader(body))
+		req.SetBasicAuth("owner", v33TestPassword)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	writerA := strings.Repeat("a", 32)
+	writerB := strings.Repeat("b", 32)
+
+	// 1. Device A writes page 10 online; server returns X-FK115-Progress-Updated-At baseline.
+	r1 := doReq(http.MethodPatch, `{"page":10,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order": writerA + ":10",
+	})
+	if r1.Code != http.StatusNoContent {
+		t.Fatalf("device A online page 10 = %d %s, want 204", r1.Code, r1.Body.String())
+	}
+	serverBaselineStr := strings.TrimSpace(r1.Header().Get("X-FK115-Progress-Updated-At"))
+	serverBaseline, err := time.Parse(time.RFC3339Nano, serverBaselineStr)
+	if err != nil {
+		t.Fatalf("missing/invalid X-FK115-Progress-Updated-At header %q: %v", serverBaselineStr, err)
+	}
+
+	// 2. NAS clock is +60s ahead of browser: Device A replays offline page 11 draft with
+	//    Client-Updated-At 59s behind server time -> same writerId passes through without drop!
+	r2 := doReq(http.MethodPatch, `{"page":11,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order":               writerA + ":11",
+		"X-FK115-Progress-Client-Updated-At":   serverBaseline.Add(-59 * time.Second).Format(time.RFC3339Nano),
+		"X-FK115-Progress-Baseline-Updated-At": serverBaselineStr,
+	})
+	if r2.Code != http.StatusNoContent {
+		t.Fatalf("same-device skew replay = %d %s, want 204", r2.Code, r2.Body.String())
+	}
+	got, found, err := f.store.BookReadProgress(ownerCtx, "book-skew")
+	if err != nil || !found || got.Page == nil || *got.Page != 11 {
+		t.Fatalf("same-device +60s skew draft was dropped: %+v found=%v err=%v", got, found, err)
+	}
+	baselineAfter11 := strings.TrimSpace(r2.Header().Get("X-FK115-Progress-Updated-At"))
+	if baselineAfter11 == "" {
+		t.Fatal("expected updated X-FK115-Progress-Updated-At header after page 11")
+	}
+
+	// 3. Different device (Device B) with matching server baseline succeeds despite -60s client clock skew.
+	r3 := doReq(http.MethodPatch, `{"page":15,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order":               writerB + ":1",
+		"X-FK115-Progress-Client-Updated-At":   serverBaseline.Add(-60 * time.Second).Format(time.RFC3339Nano),
+		"X-FK115-Progress-Baseline-Updated-At": baselineAfter11,
+	})
+	if r3.Code != http.StatusNoContent {
+		t.Fatalf("device B baseline CAS under skew = %d %s, want 204", r3.Code, r3.Body.String())
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-skew")
+	if err != nil || !found || got.Page == nil || *got.Page != 15 {
+		t.Fatalf("device B baseline CAS write failed: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 4. Advance Device B timestamp +5s on server; Device A replays stale offline draft (page 12, old baseline)
+	//    -> idempotent 204 and DB MUST stay at page 15 (no rollback)!
+	futureTS := time.Now().UTC().Add(5 * time.Second).Format(time.RFC3339Nano)
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+UPDATE book_read_progress SET updated_at=? WHERE user_id=? AND book_id='book-skew'`, futureTS, database.PrimaryAdminUserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+UPDATE book_progress_write_order SET updated_at=? WHERE user_id=? AND book_id='book-skew' AND writer_id=?`, futureTS, database.PrimaryAdminUserID, writerB); err != nil {
+		t.Fatal(err)
+	}
+	rStale := doReq(http.MethodPatch, `{"page":12,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Order":               writerA + ":12",
+		"X-FK115-Progress-Client-Updated-At":   serverBaseline.Add(-58 * time.Second).Format(time.RFC3339Nano),
+		"X-FK115-Progress-Baseline-Updated-At": baselineAfter11,
+	})
+	if rStale.Code != http.StatusNoContent {
+		t.Fatalf("stale cross-device replay status = %d %s, want 204", rStale.Code, rStale.Body.String())
+	}
+	if hdr := rStale.Header().Get("X-FK115-Progress-Updated-At"); hdr != "" {
+		t.Fatalf("stale rejected replay must not emit X-FK115-Progress-Updated-At, got %q", hdr)
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-skew")
+	if err != nil || !found || got.Page == nil || *got.Page != 15 {
+		t.Fatalf("stale device A draft rolled back device B page 15: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 5. Malformed X-FK115-Progress-Baseline-Updated-At returns 400 INVALID_PROGRESS.
+	badBaseline := doReq(http.MethodPatch, `{"page":16,"completed":false}`, map[string]string{
+		"X-FK115-Progress-Baseline-Updated-At": "not-a-timestamp",
+	})
+	if badBaseline.Code != http.StatusBadRequest || !strings.Contains(badBaseline.Body.String(), "INVALID_PROGRESS") {
+		t.Fatalf("malformed baseline header = %d %s, want 400 INVALID_PROGRESS", badBaseline.Code, badBaseline.Body.String())
 	}
 }

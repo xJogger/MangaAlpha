@@ -869,7 +869,8 @@ static void buildAnalyticGoldenInput256(float* inp4x256x256) {
     float* chB = inp4x256x256 + 2u * kPlane;
     float* chT = inp4x256x256 + 3u * kPlane;
     const float inv255 = 1.0f / 255.0f;
-    const float inv2Sigma2 = -1.0f / (2.0f * 28.0f * 28.0f);
+    const float inv2SigmaNear2 = -1.0f / (2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR);
+    const float inv2SigmaFar2 = -1.0f / (2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR);
 
     for (int32_t y = 0; y < 256; ++y) {
         const float yf = static_cast<float>(y);
@@ -893,17 +894,19 @@ static void buildAnalyticGoldenInput256(float* inp4x256x256) {
             chG[idx] = fv;
             chB[idx] = fv;
             const float dxTap = xf - 128.0f;
-            chT[idx] = expf((dxTap * dxTap + dyTap * dyTap) * inv2Sigma2);
+            const float d2Tap = dxTap * dxTap + dyTap * dyTap;
+            chT[idx] = BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(d2Tap * inv2SigmaNear2) +
+                       BUBBLE_MABM_TAP_WEIGHT_FAR * expf(d2Tap * inv2SigmaFar2);
         }
     }
 }
 
-// 16. BubbleMicroUNet .mabm v1 golden parity (<= 1 LSB, IoU >= 0.999) + Guided Filter golden parity
+// 16. BubbleMicroUNet .mabm v2 golden parity (<= 1 LSB, IoU >= 0.999) + Guided Filter golden parity
 static bool testMicroUNetAndGuidedFilterGoldenParity() {
     static const char* kMabmPaths[] = {
-        "android/app/src/standard/assets/bubble_micro_unet_v1.mabm",
-        "app/src/standard/assets/bubble_micro_unet_v1.mabm",
-        "../app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v2.mabm",
     };
     static const char* kGoldenPaths[] = {
         "tests/fixtures/manga-bubble-mask-golden.json",
@@ -913,7 +916,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
 
     size_t mabmSize = 0u;
     uint8_t* mabmBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
-    CHECK(mabmBytes != nullptr, "unable to locate bubble_micro_unet_v1.mabm");
+    CHECK(mabmBytes != nullptr, "unable to locate bubble_micro_unet_v2.mabm");
     CHECK(mabmSize == BUBBLE_MABM_FILE_BYTES, "unexpected .mabm size %zu", mabmSize);
 
     size_t goldenSize = 0u;
@@ -921,9 +924,16 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(goldenBytes != nullptr, "unable to locate tests/fixtures/manga-bubble-mask-golden.json");
     const char* goldenJson = reinterpret_cast<const char*>(goldenBytes);
 
+    int32_t schemaVersion = 0;
+    int32_t modelBytesJson = 0;
     uint8_t expectedGrid16[256];
     uint8_t expectedGf8[64];
     int32_t expectedFgArea = 0;
+    CHECK(parseJsonIntAfterKey(goldenJson, "\"schemaVersion\"", &schemaVersion) && schemaVersion == 2,
+          "expected schemaVersion == 2, got %d", schemaVersion);
+    CHECK(parseJsonIntAfterKey(goldenJson, "\"modelBytes\"", &modelBytesJson) &&
+              modelBytesJson == static_cast<int32_t>(BUBBLE_MABM_FILE_BYTES),
+          "expected modelBytes == %zu, got %d", BUBBLE_MABM_FILE_BYTES, modelBytesJson);
     CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid16x16U8\"", 16, 16, expectedGrid16),
           "failed to parse expectedGrid16x16U8");
     CHECK(parseJsonIntAfterKey(goldenJson, "\"expectedForegroundArea\"", &expectedFgArea),
@@ -938,14 +948,34 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
 
     const BubbleStatusC loadSt = bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize);
     CHECK(loadSt == BUBBLE_STATUS_OK, "model load failed: %d", loadSt);
-    CHECK(model.loaded == 1u && model.crc32 == 0x3eb94a10u,
-          "unexpected CRC32 0x%08x (expected 0x3eb94a10)", model.crc32);
+    CHECK(model.loaded == 1u && model.crc32 == 0x950ad138u,
+          "unexpected CRC32 0x%08x (expected 0x950ad138)", model.crc32);
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    float* inpFromRgba = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
     float* prob = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    CHECK(inp != nullptr && prob != nullptr, "alloc failed");
+    CHECK(inp != nullptr && inpFromRgba != nullptr && prob != nullptr, "alloc failed");
 
     buildAnalyticGoldenInput256(inp);
+
+    // Also verify bubbleBuildMicroUNetInputRgba256 produces the exact same dual-scale tap tensor.
+    TestImage rgbaGolden;
+    CHECK(rgbaGolden.init(256, 256, 255), "rgbaGolden init failed");
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const uint8_t v = static_cast<uint8_t>(floorf(inp[y * 256 + x] * 255.0f + 0.5f));
+            rgbaGolden.setPixel(x, y, v, v, v, 255u);
+        }
+    }
+    CHECK(bubbleBuildMicroUNetInputRgba256(rgbaGolden.rgba, rgbaGolden.stride, 128.0f, 124.0f, 0u, inpFromRgba) ==
+              BUBBLE_STATUS_OK,
+          "bubbleBuildMicroUNetInputRgba256 failed");
+    float maxInputDiff = 0.0f;
+    for (size_t i = 0u; i < 4u * 256u * 256u; ++i) {
+        const float d = fabsf(inp[i] - inpFromRgba[i]);
+        if (d > maxInputDiff) maxInputDiff = d;
+    }
+    CHECK(maxInputDiff < 1e-5f, "dual-scale input tensor mismatch: %.7f", maxInputDiff);
 
     const double t0 = nowMs();
     const BubbleStatusC fwdSt = bubbleMicroUNetForward(
@@ -978,12 +1008,12 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     const int32_t areaDelta = abs(fgArea - expectedFgArea);
     const double areaRatio = 1.0 - static_cast<double>(areaDelta) / static_cast<double>(expectedFgArea);
 
-    printf("  [GOLDEN] BubbleMicroUNet: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
+    printf("  [GOLDEN] BubbleMicroUNet v2: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
            maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
 
-    CHECK(maxAbsDiff <= 1, "BubbleMicroUNet maxAbsDiff=%d > 1 LSB", maxAbsDiff);
-    CHECK(gridIou >= 0.999, "BubbleMicroUNet binary IoU=%.6f < 0.999", gridIou);
-    CHECK(areaRatio >= 0.999, "BubbleMicroUNet fgArea mismatch: got %d vs expected %d", fgArea, expectedFgArea);
+    CHECK(maxAbsDiff <= 1, "BubbleMicroUNet v2 maxAbsDiff=%d > 1 LSB", maxAbsDiff);
+    CHECK(gridIou >= 0.999, "BubbleMicroUNet v2 binary IoU=%.6f < 0.999", gridIou);
+    CHECK(areaRatio >= 0.999, "BubbleMicroUNet v2 fgArea mismatch: got %d vs expected %d", fgArea, expectedFgArea);
 
     // Fast Guided Filter golden fixture (64x64, r=4, eps=1e-3 -> 8x8 checkpoints)
     float gfGuide[64 * 64];
@@ -1019,6 +1049,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(gfMaxErr <= 1, "GuidedFilter maxAbsErr=%d > 1 LSB", gfMaxErr);
 
     free(inp);
+    free(inpFromRgba);
     free(prob);
     free(mabmBytes);
     free(goldenBytes);
@@ -1040,9 +1071,9 @@ static bool testMabmSafetyValidationAndEpochCancel() {
     CHECK(bubbleUnpackFp16ToFloat(0x7BFFu) == 65504.0f, "max finite failed");
 
     static const char* kMabmPaths[] = {
-        "android/app/src/standard/assets/bubble_micro_unet_v1.mabm",
-        "app/src/standard/assets/bubble_micro_unet_v1.mabm",
-        "../app/src/standard/assets/bubble_micro_unet_v1.mabm",
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v2.mabm",
     };
     size_t mabmSize = 0u;
     uint8_t* validBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
@@ -1150,7 +1181,7 @@ static bool testClassicFallbackShadowAndEinkSticker() {
         prob256,
         0.0f, 0.0f, 256.0f, 256.0f,
         10, 8, 6, 4, 2,
-        0u, nullptr, nullptr);
+        0u, 0u, nullptr, nullptr);
     CHECK(st == BUBBLE_STATUS_OK, "color cutout+shadow failed: %d", st);
 
     // Outer guard margin must be strictly alpha == 0 (for AGSL pm.a <= 1e-4 early exit!)
@@ -1179,7 +1210,7 @@ static bool testClassicFallbackShadowAndEinkSticker() {
         prob256,
         0.0f, 0.0f, 256.0f, 256.0f,
         10, 0, 0, 4, 2,
-        1u, nullptr, nullptr);
+        1u, 0u, nullptr, nullptr);
     CHECK(st == BUBBLE_STATUS_OK, "eink cutout failed: %d", st);
 
     int32_t pureWhiteCount = 0;
@@ -1203,6 +1234,711 @@ static bool testClassicFallbackShadowAndEinkSticker() {
     CHECK(pureWhiteCount > 1000 && pureBlackCount > 200 && transparentCount > 1000,
           "e-ink sticker missing white/black/transparent regions: W=%d B=%d T=%d",
           pureWhiteCount, pureBlackCount, transparentCount);
+    return true;
+}
+
+static float refSilu(float x) {
+    if (x < -80.0f) x = -80.0f;
+    if (x > 80.0f) x = 80.0f;
+    return x / (1.0f + expf(-x));
+}
+
+// 19. DSResBlock(dilation=2) exact zero-padding boundary & residual SiLU(x + h) parity
+static bool testDSResBlockDilation2Boundary() {
+    constexpr int32_t C = 2;
+    constexpr int32_t H = 8;
+    constexpr int32_t W = 8;
+    constexpr size_t P = static_cast<size_t>(H) * static_cast<size_t>(W);
+
+    float inp[C * H * W];
+    for (int32_t c = 0; c < C; ++c) {
+        for (int32_t y = 0; y < H; ++y) {
+            for (int32_t x = 0; x < W; ++x) {
+                inp[c * P + y * W + x] = 0.1f * static_cast<float>((c + 1) * (y + 1) + x) - 0.5f;
+            }
+        }
+    }
+
+    float dwW[C * 9];
+    for (int32_t i = 0; i < C * 9; ++i) {
+        dwW[i] = 0.08f * static_cast<float>((i % 5) - 2);
+    }
+    const float dwB[C] = {0.15f, -0.10f};
+    const float pwW[C * C] = {0.6f, -0.25f, 0.35f, 0.5f};
+    const float pwB[C] = {0.05f, -0.08f};
+
+    float actual[C * H * W];
+    float dwScratch[H * W];
+    const BubbleStatusC st = bubbleMicroUNetRunDSResBlock(
+        inp, C, H, W, 2, dwW, dwB, pwW, pwB, dwScratch, actual);
+    CHECK(st == BUBBLE_STATUS_OK, "bubbleMicroUNetRunDSResBlock failed: %d", st);
+
+    // Exact naive reference with dilation=2 zero padding: iy = y + (ky - 1) * 2, ix = x + (kx - 1) * 2
+    float dwRef[C * H * W];
+    for (int32_t c = 0; c < C; ++c) {
+        const float* kw = dwW + c * 9;
+        for (int32_t y = 0; y < H; ++y) {
+            for (int32_t x = 0; x < W; ++x) {
+                float acc = dwB[c];
+                for (int32_t ky = 0; ky < 3; ++ky) {
+                    const int32_t iy = y + (ky - 1) * 2;
+                    if (iy < 0 || iy >= H) continue;
+                    for (int32_t kx = 0; kx < 3; ++kx) {
+                        const int32_t ix = x + (kx - 1) * 2;
+                        if (ix < 0 || ix >= W) continue;
+                        acc += inp[c * P + iy * W + ix] * kw[ky * 3 + kx];
+                    }
+                }
+                dwRef[c * P + y * W + x] = refSilu(acc);
+            }
+        }
+    }
+
+    float maxErr = 0.0f;
+    for (int32_t oc = 0; oc < C; ++oc) {
+        for (int32_t y = 0; y < H; ++y) {
+            for (int32_t x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(oc) * P + static_cast<size_t>(y) * W + static_cast<size_t>(x);
+                float h = pwB[oc];
+                for (int32_t ic = 0; ic < C; ++ic) {
+                    h += pwW[oc * C + ic] * dwRef[ic * P + y * W + x];
+                }
+                const float expected = refSilu(inp[idx] + h);
+                const float err = fabsf(actual[idx] - expected);
+                if (err > maxErr) maxErr = err;
+            }
+        }
+    }
+    CHECK(maxErr < 1e-5f, "DSResBlock(d=2) maxErr=%.7f >= 1e-5", maxErr);
+    return true;
+}
+
+// 20. Stage-3 black-line barrier neck cut (1px & 2px) vs white-merged conjoined twin bubble
+static bool testStage3BarrierNeckCutVsTwinMergedBubble() {
+    // Case A: Two touching white oval bubbles separated by a 1px (then 2px) black dividing wall at x=128.
+    for (int32_t wallPx = 1; wallPx <= 2; ++wallPx) {
+        TestImage twin;
+        CHECK(twin.init(256, 256, 200), "twin init failed");
+        twin.ellipse(88, 128, 42, 56, 250, 0);
+        twin.ellipse(168, 128, 42, 56, 250, 0);
+        twin.ellipse(88, 128, 42, 56, 12, 3);
+        twin.ellipse(168, 128, 42, 56, 12, 3);
+        twin.fillRect(128, 70, wallPx, 116, 10);
+
+        float prob[256 * 256];
+        for (int32_t y = 0; y < 256; ++y) {
+            for (int32_t x = 0; x < 256; ++x) {
+                const float dlx = (static_cast<float>(x) - 88.0f) / 42.0f;
+                const float drx = (static_cast<float>(x) - 168.0f) / 42.0f;
+                const float dy = (static_cast<float>(y) - 128.0f) / 56.0f;
+                const bool inL = (dlx * dlx + dy * dy) <= 1.0f;
+                const bool inR = (drx * drx + dy * dy) <= 1.0f;
+                prob[y * 256 + x] = (inL || inR) ? 0.95f : 0.02f;
+            }
+        }
+
+        BubbleMaskBoundsC bounds{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrier256(
+            prob, twin.rgba, twin.stride, 0u, 2u,
+            88.0f, 128.0f, 0.45f, 3, 1u, &bounds);
+        CHECK(st == BUBBLE_STATUS_OK, "wallPx=%d status=%d", wallPx, st);
+        CHECK(bounds.maxX <= 136, "wallPx=%d swallowed neighbor bubble: maxX=%d", wallPx, bounds.maxX);
+        CHECK(prob[128 * 256 + 168] == 0.0f,
+              "wallPx=%d neighbor bubble center must be strictly zeroed, got %.3f",
+              wallPx, prob[128 * 256 + 168]);
+        CHECK(prob[128 * 256 + 88] >= 0.90f,
+              "wallPx=%d tapped bubble center must remain intact, got %.3f",
+              wallPx, prob[128 * 256 + 88]);
+    }
+
+    // Case B: Conjoined twin bubble connected by an open white neck (no black wall between lobes).
+    TestImage merged;
+    CHECK(merged.init(256, 256, 180), "merged init failed");
+    merged.ellipse(88, 128, 42, 54, 12, 0);
+    merged.ellipse(168, 128, 42, 54, 12, 0);
+    merged.fillRect(110, 108, 36, 40, 12);
+    merged.ellipse(88, 128, 38, 50, 252, 0);
+    merged.ellipse(168, 128, 38, 50, 252, 0);
+    merged.fillRect(108, 112, 40, 32, 252);
+
+    float probMerged[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dlx = (static_cast<float>(x) - 88.0f) / 42.0f;
+            const float drx = (static_cast<float>(x) - 168.0f) / 42.0f;
+            const float dy = (static_cast<float>(y) - 128.0f) / 54.0f;
+            const bool inL = (dlx * dlx + dy * dy) <= 1.0f;
+            const bool inR = (drx * drx + dy * dy) <= 1.0f;
+            const bool inNeck = (x >= 108 && x <= 148 && y >= 108 && y <= 148);
+            probMerged[y * 256 + x] = (inL || inR || inNeck) ? 0.95f : 0.02f;
+        }
+    }
+    BubbleMaskBoundsC mergedBounds{};
+    const BubbleStatusC mergedSt = extractTightBubbleBoundsWithBarrier256(
+        probMerged, merged.rgba, merged.stride, 0u, 2u,
+        88.0f, 128.0f, 0.45f, 3, 1u, &mergedBounds);
+    CHECK(mergedSt == BUBBLE_STATUS_OK, "conjoined twin status=%d", mergedSt);
+    CHECK(mergedBounds.minX <= 55 && mergedBounds.maxX >= 200,
+          "conjoined twin must keep both lobes: minX=%d maxX=%d",
+          mergedBounds.minX, mergedBounds.maxX);
+    CHECK(probMerged[128 * 256 + 168] >= 0.90f,
+          "conjoined right lobe must stay preserved, got %.3f", probMerged[128 * 256 + 168]);
+    return true;
+}
+
+// 21. Stage-3 anti-sieve & low-quality false positive gates return BUBBLE_STATUS_NOT_FOUND
+static bool testStage3SieveAndQualityGates() {
+    float prob[256 * 256];
+    BubbleMaskBoundsC bounds{};
+
+    // 1) Hollow sieve / ring with preFillSolidity < 0.68
+    memset(prob, 0, sizeof(prob));
+    for (int32_t y = 60; y < 196; ++y) {
+        for (int32_t x = 60; x < 196; ++x) {
+            const bool border = (x < 68 || x >= 188 || y < 68 || y >= 188);
+            prob[y * 256 + x] = border ? 0.95f : 0.05f;
+        }
+    }
+    CHECK(extractTightBubbleBounds256(prob, 64.0f, 128.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_NOT_FOUND,
+          "hollow ring (low preFillSolidity) must be rejected");
+
+    // 2) Tiny area < 320
+    memset(prob, 0, sizeof(prob));
+    for (int32_t y = 120; y < 136; ++y) {
+        for (int32_t x = 120; x < 136; ++x) {
+            prob[y * 256 + x] = 0.95f;
+        }
+    }
+    CHECK(extractTightBubbleBounds256(prob, 128.0f, 128.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_NOT_FOUND,
+          "tiny 16x16 blob (< 320 px) must be rejected");
+
+    // 3) Low mean probability (< 0.62)
+    memset(prob, 0, sizeof(prob));
+    for (int32_t y = 88; y < 168; ++y) {
+        for (int32_t x = 88; x < 168; ++x) {
+            prob[y * 256 + x] = 0.55f;
+        }
+    }
+    CHECK(extractTightBubbleBounds256(prob, 128.0f, 128.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_NOT_FOUND,
+          "low meanProb (0.55 < 0.62) must be rejected");
+
+    // 4) Low highConfRatio (>= 0.75 ratio < 0.40)
+    memset(prob, 0, sizeof(prob));
+    for (int32_t y = 88; y < 168; ++y) {
+        for (int32_t x = 88; x < 168; ++x) {
+            prob[y * 256 + x] = 0.68f;
+        }
+    }
+    CHECK(extractTightBubbleBounds256(prob, 128.0f, 128.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_NOT_FOUND,
+          "low highConfRatio (0.0 < 0.40) must be rejected");
+
+    // 5) Low fillToBox (< 0.34) — thin diagonal ribbon
+    memset(prob, 0, sizeof(prob));
+    for (int32_t i = 40; i < 200; ++i) {
+        for (int32_t d = -4; d <= 4; ++d) {
+            prob[(i + d) * 256 + i] = 0.95f;
+        }
+    }
+    CHECK(extractTightBubbleBounds256(prob, 120.0f, 120.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_NOT_FOUND,
+          "thin diagonal ribbon (low fillToBox / compactness) must be rejected");
+
+    return true;
+}
+
+// 22. Stage-4 white-core distance-anchored dark-spike shave (preserving dark thought bubbles)
+static bool testStage4WhiteCoreShaveDarkSpikes() {
+    constexpr int32_t W = 160;
+    constexpr int32_t H = 160;
+    TestImage guide;
+    CHECK(guide.init(W, H, 220), "guide init failed");
+    guide.ellipse(72, 80, 36, 30, 250, 0);
+    guide.ellipse(72, 80, 36, 30, 12, 3);
+    guide.fillRect(106, 72, 38, 16, 10);  // External black hair spike
+
+    float guideLuma[W * H];
+    uint8_t alpha[W * H];
+    memset(alpha, 0, sizeof(alpha));
+    for (int32_t y = 0; y < H; ++y) {
+        const uint8_t* row = guide.rgba + static_cast<size_t>(y) * static_cast<size_t>(guide.stride);
+        for (int32_t x = 0; x < W; ++x) {
+            guideLuma[y * W + x] = static_cast<float>(row[x * 4]) / 255.0f;
+            const float dx = (static_cast<float>(x) - 72.0f) / 37.0f;
+            const float dy = (static_cast<float>(y) - 80.0f) / 31.0f;
+            const bool inOval = (dx * dx + dy * dy) <= 1.0f;
+            const bool inSpike = (x >= 106 && x < 144 && y >= 72 && y < 88);
+            if (inOval || inSpike) alpha[y * W + x] = 255u;
+        }
+    }
+
+    CHECK(refineStickerAlphaStage4(guideLuma, alpha, W, H, 0u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "refineStickerAlphaStage4 failed");
+    CHECK(alpha[80 * W + 72] == 255u, "white core center must remain opaque");
+    CHECK(alpha[80 * W + 108] > 180u, "own close black outline must remain intact, got %u", alpha[80 * W + 108]);
+    CHECK(alpha[80 * W + 135] == 0u,
+          "distant external black hair spike must be shaved to 0, got %u", alpha[80 * W + 135]);
+
+    // Dark inverted thought bubble must NOT have its dark interior/rim shaved away
+    TestImage darkGuide;
+    CHECK(darkGuide.init(W, H, 240), "darkGuide init failed");
+    darkGuide.ellipse(80, 80, 44, 34, 15, 0);
+    darkGuide.drawText(80, 80, 2, 2, 245, 6, 8, 6, 6);
+    float darkGuideLuma[W * H];
+    uint8_t darkAlpha[W * H];
+    memset(darkAlpha, 0, sizeof(darkAlpha));
+    for (int32_t y = 0; y < H; ++y) {
+        const uint8_t* row = darkGuide.rgba + static_cast<size_t>(y) * static_cast<size_t>(darkGuide.stride);
+        for (int32_t x = 0; x < W; ++x) {
+            darkGuideLuma[y * W + x] = static_cast<float>(row[x * 4]) / 255.0f;
+            const float dx = (static_cast<float>(x) - 80.0f) / 44.0f;
+            const float dy = (static_cast<float>(y) - 80.0f) / 34.0f;
+            if (dx * dx + dy * dy <= 1.0f) darkAlpha[y * W + x] = 255u;
+        }
+    }
+    CHECK(refineStickerAlphaStage4(darkGuideLuma, darkAlpha, W, H, 1u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "dark bubble Stage-4 failed");
+    CHECK(darkAlpha[80 * W + 42] == 255u,
+          "dark thought bubble rim must NOT be shaved away, got %u", darkAlpha[80 * W + 42]);
+    return true;
+}
+
+// 23. Stage-4 AA-preserving interior hole fill: internal holes -> 255, outer 180..254 AA ring untouched!
+static bool testStage4AaPreservingHoleFill() {
+    constexpr int32_t W = 128;
+    constexpr int32_t H = 128;
+    float whiteGuideLuma[W * H];
+    for (int32_t i = 0; i < W * H; ++i) whiteGuideLuma[i] = 0.98f;
+
+    uint8_t alpha[W * H];
+    uint8_t origAlpha[W * H];
+    memset(alpha, 0, sizeof(alpha));
+    for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+            const float dx = static_cast<float>(x - 64);
+            const float dy = static_cast<float>(y - 64);
+            const float r = sqrtf(dx * dx + dy * dy);
+            if (r <= 38.0f) {
+                alpha[y * W + x] = 255u;
+            } else if (r <= 39.2f) {
+                alpha[y * W + x] = 220u;
+            } else if (r <= 40.4f) {
+                alpha[y * W + x] = 188u;
+            }
+        }
+    }
+    for (int32_t y = 58; y <= 66; ++y) {
+        for (int32_t x = 58; x <= 66; ++x) {
+            alpha[y * W + x] = 0u;
+        }
+    }
+    for (int32_t y = 48; y <= 52; ++y) {
+        for (int32_t x = 70; x <= 74; ++x) {
+            alpha[y * W + x] = 110u;
+        }
+    }
+    memcpy(origAlpha, alpha, sizeof(alpha));
+
+    CHECK(refineStickerAlphaStage4(whiteGuideLuma, alpha, W, H, 0u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "AA hole fill failed");
+
+    for (int32_t y = 58; y <= 66; ++y) {
+        for (int32_t x = 58; x <= 66; ++x) {
+            CHECK(alpha[y * W + x] == 255u, "interior 0-hole at (%d,%d) not filled: %u", x, y, alpha[y * W + x]);
+        }
+    }
+    for (int32_t y = 48; y <= 52; ++y) {
+        for (int32_t x = 70; x <= 74; ++x) {
+            CHECK(alpha[y * W + x] == 255u, "interior 110-hole at (%d,%d) not filled: %u", x, y, alpha[y * W + x]);
+        }
+    }
+
+    int32_t preservedAaCount = 0;
+    for (int32_t y = 1; y < H - 1; ++y) {
+        for (int32_t x = 1; x < W - 1; ++x) {
+            const int32_t idx = y * W + x;
+            if (origAlpha[idx] >= 180u && origAlpha[idx] < 255u) {
+                const bool touchesExt =
+                    origAlpha[idx - 1] < 180u || origAlpha[idx + 1] < 180u ||
+                    origAlpha[idx - W] < 180u || origAlpha[idx + W] < 180u;
+                if (touchesExt) {
+                    CHECK(alpha[idx] == origAlpha[idx],
+                          "outer AA pixel at (%d,%d) was corrupted: orig=%u now=%u",
+                          x, y, origAlpha[idx], alpha[idx]);
+                    ++preservedAaCount;
+                }
+            }
+        }
+    }
+    CHECK(preservedAaCount > 100, "expected > 100 outer AA pixels preserved, got %d", preservedAaCount);
+    CHECK(alpha[0] == 0u && alpha[(H - 1) * W + (W - 1)] == 0u, "exterior corners must stay 0");
+    return true;
+}
+
+// 24. Arena repeated init -> forward -> free lifecycle (zero leaks, deterministic re-alloc)
+static bool testArenaRepeatedInitForwardFreeZeroLeaks() {
+    static const char* kMabmPaths[] = {
+        "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "app/src/standard/assets/bubble_micro_unet_v2.mabm",
+        "../app/src/standard/assets/bubble_micro_unet_v2.mabm",
+    };
+    size_t mabmSize = 0u;
+    uint8_t* mabmBytes = readFileBytes(kMabmPaths, 3, &mabmSize);
+    CHECK(mabmBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "load v2 .mabm failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "model load failed");
+
+    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    float* prob0 = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    float* probCur = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(inp != nullptr && prob0 != nullptr && probCur != nullptr, "alloc failed");
+    buildAnalyticGoldenInput256(inp);
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    for (int round = 0; round < 4; ++round) {
+        CHECK(bubbleMicroUNetArenaEnsure(&arena) == BUBBLE_STATUS_OK, "round %d arenaEnsure failed", round);
+        CHECK(arena.allocated == 1u && arena.bufSkip != nullptr && arena.workA != nullptr && arena.workB != nullptr,
+              "round %d arena pointers invalid", round);
+        float* dst = (round == 0) ? prob0 : probCur;
+        CHECK(bubbleMicroUNetForward(&model, &arena, inp, dst, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "round %d forward failed", round);
+        if (round > 0) {
+            CHECK(memcmp(prob0, probCur, 256u * 256u * sizeof(float)) == 0,
+                  "round %d output drifted after arena free/realloc", round);
+        }
+        bubbleMicroUNetArenaFree(&arena);
+        CHECK(arena.allocated == 0u && arena.bufSkip == nullptr && arena.workA == nullptr && arena.workB == nullptr,
+              "round %d arenaFree did not reset heap state to 0", round);
+    }
+
+    free(inp);
+    free(prob0);
+    free(probCur);
+    free(mabmBytes);
+    bubbleMicroUNetModelFree(&model);
+    return true;
+}
+
+// 25. Stage-1 illustration false-positive rejections (gray uniform, polka-dot bow, Tier-2 gray paper)
+static bool testStage1FalsePositiveRejections() {
+    // 1) Gray halftone uniform inside dark outline (mean = 165 < 196) -> rejected by detectWhiteBubbles
+    TestImage grayUniform;
+    CHECK(grayUniform.init(400, 320, 245), "grayUniform init failed");
+    grayUniform.ellipse(200, 160, 95, 70, 165, 0);
+    grayUniform.ellipse(200, 160, 95, 70, 10, 6);
+    grayUniform.drawText(200, 160, 3, 2, 10);
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(grayUniform.rgba, grayUniform.width, grayUniform.height, grayUniform.stride,
+                            400.0f, 320.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "grayUniform detect failed");
+    CHECK(count == 0, "gray halftone uniform (mean<196) must yield 0 bubbles, got %d", count);
+
+    // 2) Dark polka-dot hair bow with bright dots near edges (fails >= 10% inset / >= 3 dark cross) -> rejected
+    TestImage polkaBow;
+    CHECK(polkaBow.init(400, 320, 245), "polkaBow init failed");
+    polkaBow.fillRect(160, 130, 80, 60, 12);
+    polkaBow.fillRect(162, 132, 10, 10, 245);
+    polkaBow.fillRect(228, 132, 10, 10, 245);
+    polkaBow.fillRect(162, 178, 10, 10, 245);
+    count = 0;
+    CHECK(detectBubblesRgba(polkaBow.rgba, polkaBow.width, polkaBow.height, polkaBow.stride,
+                            400.0f, 320.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "polkaBow detect failed");
+    CHECK(count == 0, "edge polka-dot dark bow must yield 0 bubbles, got %d", count);
+
+    // 3) Tier-2 local seed on gray illustration background (paperMean = 175 < 204) -> NOT_FOUND
+    TestImage grayArt;
+    CHECK(grayArt.init(400, 320, 175), "grayArt init failed");
+    grayArt.drawText(180, 150, 5, 2, 10);
+    BubbleLocalConfigC localCfg = bubbleLocalConfigDefault();
+    BubbleCandidateC localOut{};
+    CHECK(detectLocalBubbleRgba(grayArt.rgba, grayArt.width, grayArt.height, grayArt.stride,
+                                400.0f, 320.0f, 180.0f, 150.0f, &localCfg, &localOut, nullptr, nullptr) ==
+              BUBBLE_STATUS_NOT_FOUND,
+          "Tier-2 local seed on gray art (paperMean<204) must return NOT_FOUND");
+    return true;
+}
+
+// 26. Stage-3 -> Stage-4 explicit isDarkBubble plumbing protects dark thought bubbles with large bold white text (> 28% area)
+static bool testStage4DarkBubbleBoldWhiteTextPreservesOuterRim() {
+    // Build a 256x256 dark thought bubble (luma=16, rx=76, ry=64) whose center contains large bold white text
+    // occupying ~38% (> 28%) of foreground area, leaving a wide dark rim (> 20px away from white strokes).
+    TestImage darkBold;
+    CHECK(darkBold.init(256, 256, 242), "darkBold init failed");
+    darkBold.ellipse(128, 128, 76, 64, 16, 0);
+    // Two big bold white character blocks centered inside: ~56x54 area with gaps -> ~38% bright pixels.
+    darkBold.fillRect(88, 92, 34, 72, 248);
+    darkBold.fillRect(134, 92, 34, 72, 248);
+
+    float prob[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 76.0f;
+            const float dy = (static_cast<float>(y) - 128.0f) / 64.0f;
+            prob[y * 256 + x] = (dx * dx + dy * dy <= 1.0f) ? 0.95f : 0.02f;
+        }
+    }
+
+    // 1. Stage-3 auto-detect must classify this dark bubble as isDarkBubble == 1!
+    BubbleMaskBoundsC bounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256(
+              prob, darkBold.rgba, darkBold.stride, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, &bounds) == BUBBLE_STATUS_OK,
+          "Stage-3 dark bubble with bold white text must succeed");
+    CHECK(bounds.isDarkBubble == 1u,
+          "Stage-3 must report isDarkBubble==1 for dark thought bubble with ~38%% bold white text");
+
+    // 2. End-to-end Stage-4 applyGuidedStickerCutoutRgba with explicit isDarkBubble == 1 preserves dark outer rim.
+    TestImage fgOut;
+    TestImage shadowOut;
+    CHECK(fgOut.init(256, 256, 0) && shadowOut.init(256, 256, 0), "fg/shadow init failed");
+    memcpy(fgOut.rgba, darkBold.rgba, static_cast<size_t>(darkBold.stride) * 256u);
+    CHECK(applyGuidedStickerCutoutRgba(
+              darkBold.rgba, darkBold.stride,
+              fgOut.rgba, fgOut.stride,
+              shadowOut.rgba, shadowOut.stride,
+              256, 256,
+              prob,
+              0.0f, 0.0f, 256.0f, 256.0f,
+              8, 5, 4, 4, 2,
+              0u, bounds.isDarkBubble, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "Stage-4 applyGuidedStickerCutoutRgba failed on dark bold-text bubble");
+
+    // Outer dark rim pixels at (60, 128) and (196, 128) are 28px away from the bold white text —
+    // far beyond maxRimPx (4.5..8.5px), so they MUST stay fully opaque when isDarkBubble == 1!
+    const uint8_t leftRimA = fgOut.rgba[128 * fgOut.stride + 60 * 4 + 3];
+    const uint8_t rightRimA = fgOut.rgba[128 * fgOut.stride + 196 * 4 + 3];
+    CHECK(leftRimA == 255u && rightRimA == 255u,
+          "dark thought bubble outer rim must remain intact with isDarkBubble=1 (leftA=%u rightA=%u)",
+          leftRimA, rightRimA);
+
+    // 3. Direct contrast check: without explicit isDarkBubble=1 (passing 0), white-core > 28% WOULD shave the rim.
+    float guideLuma[256 * 256];
+    uint8_t alphaDark[256 * 256];
+    uint8_t alphaLightBug[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        const uint8_t* row = darkBold.rgba + static_cast<size_t>(y) * static_cast<size_t>(darkBold.stride);
+        for (int32_t x = 0; x < 256; ++x) {
+            const int32_t idx = y * 256 + x;
+            guideLuma[idx] = static_cast<float>(row[x * 4]) / 255.0f;
+            const uint8_t a = (prob[idx] >= 0.5f) ? 255u : 0u;
+            alphaDark[idx] = a;
+            alphaLightBug[idx] = a;
+        }
+    }
+    CHECK(refineStickerAlphaStage4(guideLuma, alphaDark, 256, 256, 1u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "refineStickerAlphaStage4(isDarkBubble=1) failed");
+    CHECK(refineStickerAlphaStage4(guideLuma, alphaLightBug, 256, 256, 0u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "refineStickerAlphaStage4(isDarkBubble=0) failed");
+    CHECK(alphaDark[128 * 256 + 60] == 255u,
+          "isDarkBubble=1 must strictly preserve dark rim at (60,128), got %u", alphaDark[128 * 256 + 60]);
+    CHECK(alphaLightBug[128 * 256 + 60] == 0u,
+          "sanity check: test fixture has >28%% white core so light path shaves (60,128), got %u",
+          alphaLightBug[128 * 256 + 60]);
+    return true;
+}
+
+// 27. Stage-3 gray halftone screen-tone thought bubble tolerance & Web-aligned dark threshold (>=55% <142 or mean<120)
+static bool testStage3GrayHalftoneThoughtBubbleTolerance() {
+    // Case A: Checkerboard gray halftone thought bubble (48% dark dots luma=110 + 52% bright paper luma=245 at 2px pitch).
+    // darkPx/compPx < 55% and meanLuma ~ 180 >= 120 -> enters light barrier path, where 1.5px erosion shatters
+    // cavityArea to 0 (< 16), yet rawPreFillArea >= 320 and meanProb = 0.90 >= 0.72 -> smoothly degrades to tap component!
+    TestImage halftone;
+    CHECK(halftone.init(256, 256, 240), "halftone init failed");
+    for (int32_t y = 58; y <= 198; ++y) {
+        const float dy = (static_cast<float>(y) - 128.0f) / 70.0f;
+        for (int32_t x = 48; x <= 208; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 80.0f;
+            if (dx * dx + dy * dy <= 1.0f) {
+                // 2px checkerboard where (x+y)%2 == 0 is white (245) and odd is dark halftone dot (110).
+                // Slightly bias bright (~52%) via periodic spacing so dark ratio stays < 55%.
+                const bool isDot = (((x + y) & 1) == 1) && !((x % 6 == 0) && (y % 6 == 1));
+                const uint8_t v = isDot ? 110u : 245u;
+                halftone.setPixel(x, y, v, v, v, 255u);
+            }
+        }
+    }
+    halftone.ellipse(128, 128, 80, 70, 15, 3);
+
+    float probHi[256 * 256];
+    float probLo[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 80.0f;
+            const float dy = (static_cast<float>(y) - 128.0f) / 70.0f;
+            const bool inside = (dx * dx + dy * dy <= 1.0f);
+            probHi[y * 256 + x] = inside ? 0.90f : 0.02f;
+            probLo[y * 256 + x] = inside ? 0.65f : 0.02f;
+        }
+    }
+
+    BubbleMaskBoundsC htBounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256(
+              probHi, halftone.rgba, halftone.stride, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, &htBounds) == BUBBLE_STATUS_OK,
+          "high-confidence gray halftone thought bubble must degrade smoothly instead of NOT_FOUND");
+    CHECK(htBounds.area >= 12000 && htBounds.minX <= 54 && htBounds.maxX >= 202,
+          "halftone fallback bounds look clipped: area=%d [%d..%d]", htBounds.area, htBounds.minX, htBounds.maxX);
+
+    // Case B: Low-confidence halftone (meanProb=0.65 < 0.72) must still be rejected!
+    BubbleMaskBoundsC loBounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256(
+              probLo, halftone.rgba, halftone.stride, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, &loBounds) == BUBBLE_STATUS_NOT_FOUND,
+          "low-confidence (meanProb=0.65 < 0.72) shattered halftone must stay rejected");
+
+    // Case C: Deep-gray bubble (58% luma=110 + 42% luma=230 -> meanLuma=160 >= 120, darkRatio=58% >= 55%)
+    // must classify as dark bubble (isDarkBubble == 1), aligned with Web TS >= 55% threshold.
+    TestImage deepGray;
+    CHECK(deepGray.init(256, 256, 245), "deepGray init failed");
+    deepGray.ellipse(128, 128, 70, 60, 110, 0);
+    deepGray.fillRect(92, 92, 72, 72, 230);  // ~39% bright patch -> ~61% dark (< 142)
+    float probDark[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 70.0f;
+            const float dy = (static_cast<float>(y) - 128.0f) / 60.0f;
+            probDark[y * 256 + x] = (dx * dx + dy * dy <= 1.0f) ? 0.92f : 0.02f;
+        }
+    }
+    BubbleMaskBoundsC dgBounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256(
+              probDark, deepGray.rgba, deepGray.stride, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, &dgBounds) == BUBBLE_STATUS_OK,
+          "deep-gray thought bubble (>=55%% luma<142) must succeed");
+    CHECK(dgBounds.isDarkBubble == 1u, "deep-gray thought bubble (>=55%% luma<142) must set isDarkBubble=1");
+
+    // Case D: Mean-luma < 120 dark bubble (50% luma=15 + 50% luma=200 -> darkRatio=50% < 55%, meanLuma=107.5 < 120)
+    // must ALSO classify as dark bubble (isDarkBubble == 1).
+    TestImage meanDark;
+    CHECK(meanDark.init(256, 256, 245), "meanDark init failed");
+    meanDark.ellipse(128, 128, 70, 60, 15, 0);
+    meanDark.fillRect(128, 68, 70, 120, 200);
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = (static_cast<float>(x) - 128.0f) / 70.0f;
+            const float dy = (static_cast<float>(y) - 128.0f) / 60.0f;
+            probDark[y * 256 + x] = (dx * dx + dy * dy <= 1.0f) ? 0.92f : 0.02f;
+        }
+    }
+    BubbleMaskBoundsC mdBounds{};
+    CHECK(extractTightBubbleBoundsWithBarrier256(
+              probDark, meanDark.rgba, meanDark.stride, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, &mdBounds) == BUBBLE_STATUS_OK,
+          "meanLuma<120 bubble must succeed");
+    CHECK(mdBounds.isDarkBubble == 1u, "meanLuma<120 bubble must set isDarkBubble=1");
+    return true;
+}
+
+// 28. Stage-1 single-symbol bubbles (♡ / ー), LOW_RAM 256px '!' tolerance, and rawNonInkMean>=170 gray collar rejection
+static bool testStage1SingleSymbolLowRamExclamationAndGrayCollar() {
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    cfg.allowSilent = 0;  // Strictly test single-symbol text acceptance (not silent-bubble shortcut).
+    BubbleCandidateC out[8];
+    int32_t count = 0;
+
+    // 1) Bright white closed bubble containing a single centered connected heart symbol ♡
+    TestImage heartImg;
+    CHECK(heartImg.init(400, 320, 248), "heartImg init failed");
+    heartImg.ellipse(200, 160, 75, 62, 10, 5);
+    // Draw a single 8-connected stylized heart ♡ (~20x18) dead-center at (200, 160)
+    heartImg.fillRect(191, 152, 8, 7, 10);
+    heartImg.fillRect(201, 152, 8, 7, 10);
+    heartImg.fillRect(193, 157, 14, 5, 10);
+    heartImg.fillRect(196, 162, 8, 4, 10);
+    heartImg.fillRect(198, 166, 4, 3, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(heartImg.rgba, heartImg.width, heartImg.height, heartImg.stride,
+                            400.0f, 320.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "heart detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "single-symbol ♡ bright white bubble must be detected, got count=%d", count);
+
+    // 2) Bright white closed bubble containing a single centered horizontal dash ー
+    TestImage dashImg;
+    CHECK(dashImg.init(400, 320, 248), "dashImg init failed");
+    dashImg.ellipse(200, 160, 72, 58, 10, 5);
+    dashImg.fillRect(186, 158, 28, 4, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(dashImg.rgba, dashImg.width, dashImg.height, dashImg.stride,
+                            400.0f, 320.0f, &cfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "dash detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "single-symbol ー bright white bubble must be detected, got count=%d", count);
+
+    // 3) LOW_RAM 256px working scale exclamation bubble '!' where the dot shrinks to ~2x2 (area=4, h=2)
+    TestImage exclImg;
+    CHECK(exclImg.init(768, 768, 248), "exclImg init failed");
+    exclImg.ellipse(384, 384, 96, 128, 10, 12);
+    // Stem: 12x48 -> at 256px (1/3 scale) becomes ~4x16; Dot: 6x6 -> at 256px becomes ~2x2 (area=4, h=2)!
+    exclImg.fillRect(378, 332, 12, 48, 10);
+    exclImg.fillRect(381, 396, 6, 6, 10);
+
+    BubbleDetectConfigC lowRamCfg = bubbleDetectConfigDefault();
+    lowRamCfg.maxWorkingSide = 256;
+    lowRamCfg.allowSilent = 0;
+    count = 0;
+    CHECK(detectBubblesRgba(exclImg.rgba, exclImg.width, exclImg.height, exclImg.stride,
+                            768.0f, 768.0f, &lowRamCfg, out, 8, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "low-ram ! full detect failed");
+    CHECK(count == 1 && out[0].kind == BUBBLE_KIND_WHITE,
+          "LOW_RAM 256px '!' bubble must be detected, got count=%d", count);
+
+    BubbleLocalConfigC lowRamLocalCfg = bubbleLocalConfigDefault();
+    lowRamLocalCfg.maxWorkingSide = 256;
+    lowRamLocalCfg.allowSilent = 0;
+    BubbleCandidateC localExcl{};
+    CHECK(detectLocalBubbleRgba(exclImg.rgba, exclImg.width, exclImg.height, exclImg.stride,
+                                768.0f, 768.0f, 384.0f, 384.0f, &lowRamLocalCfg, &localExcl,
+                                nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "LOW_RAM 256px local '!' bubble must be detected");
+
+    // 4) Low-contrast gray collar (raw luma = 158 < 170 on a 162 gray page so contrastStretch lifts
+    //    stretched luma to ~250 >= 196!) MUST still be rejected by rawNonInkMean >= 170.0!
+    TestImage lowContrastGrayCollar;
+    CHECK(lowContrastGrayCollar.init(400, 320, 162), "lowContrastGrayCollar init failed");
+    lowContrastGrayCollar.ellipse(200, 160, 88, 66, 158, 0);
+    lowContrastGrayCollar.ellipse(200, 160, 88, 66, 10, 6);
+    lowContrastGrayCollar.drawText(200, 160, 3, 2, 10);
+    count = 0;
+    BubbleDetectConfigC fullCfg = bubbleDetectConfigDefault();
+    CHECK(detectBubblesRgba(lowContrastGrayCollar.rgba, lowContrastGrayCollar.width, lowContrastGrayCollar.height,
+                            lowContrastGrayCollar.stride, 400.0f, 320.0f, &fullCfg, out, 8, &count,
+                            nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "lowContrastGrayCollar detect failed");
+    CHECK(count == 0,
+          "low-contrast gray collar (rawMean=158 < 170 even after contrast stretch) must be rejected, got %d",
+          count);
+
+    // 5) Mid-gray collar (raw luma = 182 < 195) with 1 centered crease stroke MUST NOT qualify for single-symbol pass!
+    TestImage grayCollarSingle;
+    CHECK(grayCollarSingle.init(400, 320, 248), "grayCollarSingle init failed");
+    grayCollarSingle.ellipse(200, 160, 75, 62, 182, 0);
+    grayCollarSingle.ellipse(200, 160, 75, 62, 10, 5);
+    grayCollarSingle.fillRect(192, 152, 16, 16, 10);
+    count = 0;
+    CHECK(detectBubblesRgba(grayCollarSingle.rgba, grayCollarSingle.width, grayCollarSingle.height,
+                            grayCollarSingle.stride, 400.0f, 320.0f, &cfg, out, 8, &count,
+                            nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "grayCollarSingle detect failed");
+    CHECK(count == 0,
+          "mid-gray collar (rawMean=182 < 195) with 1 stroke must be rejected, got %d", count);
+
+    // 6) White collar with 1 border-attached collar fold stroke MUST be rejected!
+    TestImage attachedFold;
+    CHECK(attachedFold.init(400, 320, 248), "attachedFold init failed");
+    attachedFold.ellipse(200, 160, 75, 62, 10, 5);
+    attachedFold.fillRect(128, 156, 18, 8, 10);  // Directly attached to left rim
+    count = 0;
+    CHECK(detectBubblesRgba(attachedFold.rgba, attachedFold.width, attachedFold.height,
+                            attachedFold.stride, 400.0f, 320.0f, &cfg, out, 8, &count,
+                            nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "attachedFold detect failed");
+    CHECK(count == 0, "border-attached collar fold must be rejected, got %d", count);
+
     return true;
 }
 
@@ -1237,6 +1973,16 @@ int main() {
     runTest("micro_unet_and_guided_filter_golden_parity", testMicroUNetAndGuidedFilterGoldenParity);
     runTest("mabm_safety_validation_and_epoch_cancel", testMabmSafetyValidationAndEpochCancel);
     runTest("classic_fallback_shadow_and_eink_sticker", testClassicFallbackShadowAndEinkSticker);
+    runTest("ds_res_block_dilation2_boundary", testDSResBlockDilation2Boundary);
+    runTest("stage3_barrier_neck_cut_vs_twin_merged_bubble", testStage3BarrierNeckCutVsTwinMergedBubble);
+    runTest("stage3_sieve_and_quality_gates", testStage3SieveAndQualityGates);
+    runTest("stage4_white_core_shave_dark_spikes", testStage4WhiteCoreShaveDarkSpikes);
+    runTest("stage4_aa_preserving_hole_fill", testStage4AaPreservingHoleFill);
+    runTest("arena_repeated_init_forward_free_zero_leaks", testArenaRepeatedInitForwardFreeZeroLeaks);
+    runTest("stage1_false_positive_rejections", testStage1FalsePositiveRejections);
+    runTest("stage4_dark_bubble_bold_white_text_preserves_outer_rim", testStage4DarkBubbleBoldWhiteTextPreservesOuterRim);
+    runTest("stage3_gray_halftone_thought_bubble_tolerance", testStage3GrayHalftoneThoughtBubbleTolerance);
+    runTest("stage1_single_symbol_low_ram_exclamation_and_gray_collar", testStage1SingleSymbolLowRamExclamationAndGrayCollar);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

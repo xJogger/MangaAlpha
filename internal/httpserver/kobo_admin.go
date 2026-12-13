@@ -347,7 +347,7 @@ func normalizeKoboSetting(key, value string) (string, bool) {
 	}
 }
 
-func (s *Server) koboQueueStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) koboQueueStatus(w http.ResponseWriter, r *http.Request) {
 	if s.kobo == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -355,7 +355,15 @@ func (s *Server) koboQueueStatus(w http.ResponseWriter, _ *http.Request) {
 	status := s.kobo.Queue.Status()
 	var active any
 	if status.ActiveJob != nil {
-		active = map[string]string{"bookId": status.ActiveJob.BookID}
+		activeMap := map[string]string{"bookId": status.ActiveJob.BookID}
+		if status.ActiveJob.BookID != "" && s.store != nil {
+			if titles, err := s.store.KoboBookDisplayTitleByID(r.Context(), status.ActiveJob.BookID); err == nil {
+				activeMap["bookTitle"] = titles.BookTitle
+				activeMap["seriesTitle"] = titles.SeriesTitle
+				activeMap["displayTitle"] = titles.DisplayTitle
+			}
+		}
+		active = activeMap
 	}
 	writeJSON(w, 200, map[string]any{"koboQueue": map[string]any{
 		"activeJob": active, "queuedCount": len(status.QueuedJobs), "qps": status.QPS,
