@@ -1010,7 +1010,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
 
         CHECK(maxAbsDiff <= 1, "BubbleMicroUNet v2.2 maxAbsDiff=%d > 1 LSB", maxAbsDiff);
         CHECK(gridIou >= 0.999, "BubbleMicroUNet v2.2 binary IoU=%.6f < 0.999", gridIou);
-        CHECK(areaRatio >= 0.999, "BubbleMicroUNet v2.2 fgArea mismatch: got %d vs expected %d", fgArea, expectedFgArea);
+        CHECK(areaDelta <= 4, "BubbleMicroUNet v2.2 fgArea drift=%d > 4 (got %d vs expected %d)", areaDelta, fgArea, expectedFgArea);
     }
 
     // Fast Guided Filter golden fixture (64x64, r=4, eps=1e-3 -> 8x8 checkpoints)
