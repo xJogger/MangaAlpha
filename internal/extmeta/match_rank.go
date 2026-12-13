@@ -304,6 +304,7 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 			if !ok {
 				continue
 			}
+			rawIssue, hasRawIssue := bangumi.ExtractMagazineIssue(raw)
 			for _, pc := range mp.parodyParens {
 				pk := cjk.ExactTitleKey(pc)
 				if pk != "" && slices.Contains(plan.primaryCoreKeys, pk) {
@@ -320,6 +321,15 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 			injectMicroTitles := func(vals []string) {
 				for _, t := range vals {
 					for _, part := range splitGalleryBilingualParts(t) {
+						// Magazine issue guard: when the raw filename carries a specific
+						// magazine issue (e.g. "COMIC BAVEL 2020年7月号"), never inject a
+						// bare issueless magazine title ("COMIC BAVEL") into recall queries
+						// or primaryCoreKeys, which would pull hundreds of wrong-issue entries.
+						if hasRawIssue {
+							if tIssue, ok := bangumi.ExtractMagazineIssue(part); !ok || tIssue != rawIssue {
+								part = strings.TrimSpace(part) + " " + rawIssue.Key()
+							}
+						}
 						pk := cjk.ExactTitleKey(part)
 						if pk == "" {
 							continue

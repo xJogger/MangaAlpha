@@ -353,4 +353,18 @@ func TestBuildSidecarSearchPlanWithMicroEngineEnrichment(t *testing.T) {
 			t.Errorf("openMeta parenContext missing 原创世界: raw=%v keys=%v", plan.parenContextRaw, plan.parenContextKeys)
 		}
 	})
+
+	t.Run("magazine issue raw filename never injects bare issueless magazine title into gallery plan", func(t *testing.T) {
+		raw := "COMIC BAVEL 2020年7月号 [中国翻訳] [無修正] [DL版]"
+		plan := buildSidecarSearchPlan([]string{raw}, nil, true, []string{raw})
+		bareKey := cjk.ExactTitleKey("COMIC BAVEL")
+		if slices.Contains(plan.primaryCoreKeys, bareKey) {
+			t.Fatalf("bare issueless magazine title %q leaked into primaryCoreKeys: %v", bareKey, plan.primaryCoreKeys)
+		}
+		for _, q := range plan.orderedQueries {
+			if cjk.ExactTitleKey(q) == bareKey {
+				t.Fatalf("bare issueless magazine title %q leaked into orderedQueries: %+v", bareKey, plan.orderedQueries)
+			}
+		}
+	})
 }

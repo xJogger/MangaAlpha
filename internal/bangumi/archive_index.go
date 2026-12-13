@@ -1051,7 +1051,25 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 		return
 	}
 
-	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, ""))
+	// Drain any active background companion FTS builder before opening a read-write
+	// connection to bangumi-archive.db so in-place schema upgrades never hit SQLITE_BUSY.
+	a.mu.Lock()
+	a.ftsBuildGen++
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
+	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
+	oldFTS := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
+	a.mu.Unlock()
+	a.closeDetachedFTS(oldFTS)
+
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)
