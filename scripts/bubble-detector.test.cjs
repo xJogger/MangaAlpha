@@ -6492,6 +6492,13 @@ test('v4.5.0 Wave v4-2B: 384x384 input falling back to classic 256x256 (unloaded
   view.setUint16(48, 4, true);
   view.setUint16(50, 1, true);
   view.setUint32(52, spec.scaleCount, true);
+  // Zero-scale W8A32 payload must be strictly rejected by C++/WASM loader!
+  view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
+  assert.equal(wasmFresh.loadModel(v4Buf).loaded, false, 'W8A32 model with zero scales must be rejected');
+  // Populate positive FP16 scales (0x3C00 = 1.0f) and recompute CRC32.
+  for (let i = 0; i < spec.scaleCount; i += 1) {
+    view.setUint16(MABM_HEADER_BYTES + i * 2, 0x3c00, true);
+  }
   view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
   assert.deepEqual(wasmFresh.loadModel(v4Buf), {
     loaded: true,
@@ -6645,6 +6652,9 @@ test('v4.5.0 Wave v4-2BF P0: BubbleDetectionService samples 384x384 ROI (589,824
   view.setUint16(48, 4, true);
   view.setUint16(50, 1, true);
   view.setUint32(52, spec.scaleCount, true);
+  for (let i = 0; i < spec.scaleCount; i += 1) {
+    view.setUint16(MABM_HEADER_BYTES + i * 2, 0x3c00, true);
+  }
   view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
 
   const page = bubbleImage();
@@ -6933,6 +6943,9 @@ test('v4.5.0 Wave v4-2BF Nit: renderManualRoundedCapsuleSticker preserves probNe
   view.setUint16(48, 4, true);
   view.setUint16(50, 1, true);
   view.setUint32(52, spec.scaleCount, true);
+  for (let i = 0; i < spec.scaleCount; i += 1) {
+    view.setUint16(MABM_HEADER_BYTES + i * 2, 0x3c00, true);
+  }
   view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
   assert.equal(wasmFresh.loadModel(v4Buf).loaded, true);
 

@@ -166,6 +166,9 @@ inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 inline int32_t roundHalfUp(float x) noexcept {
+    if (!isfinite(x)) return 0;
+    if (x <= -2147483520.0f) return INT32_MIN;
+    if (x >= 2147483520.0f) return INT32_MAX;
     return static_cast<int32_t>(floorf(x + 0.5f));
 }
 
@@ -3028,7 +3031,7 @@ BubbleStatusC bubbleMicroUNetModelLoad(
             for (uint32_t oc = 0u; oc < ocCount; ++oc) {
                 const float sc = bubbleUnpackFp16ToFloat(readU16LE(sSrc + sIdx * 2u));
                 ++sIdx;
-                if (!isfinite(sc) || sc < 0.0f) {
+                if (!isfinite(sc) || !(sc > 0.0f)) {
                     free(weights);
                     free(biases);
                     bubbleMicroUNetModelFree(model);
@@ -3172,9 +3175,13 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
         return BUBBLE_STATUS_INVALID_ARG;
     }
     const float halfS = 0.5f * static_cast<float>(size);
+    const float maxCoord = static_cast<float>(size - 1);
     if (!isfinite(tapX) || !isfinite(tapY)) {
         tapX = halfS;
         tapY = halfS;
+    } else {
+        tapX = clampF(tapX, 0.0f, maxCoord);
+        tapY = clampF(tapY, 0.0f, maxCoord);
     }
 
     const size_t w = static_cast<size_t>(size);
@@ -3216,8 +3223,8 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
     uint8_t* lumaU8 = (inChannels == 5) ? lumaU8Buf.data() : nullptr;
 
     // 1. Composite premultiplied RGBA onto white paper, apply optional invertLuma, emit planar RGB [0..1].
-    // 2. Integer luma = (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
-    //    For inChannels == 5, emit exact BT.709 uint8 luma (already inverted if invertLuma != 0) for ch4.
+    // 2. Integer BT.709 luma = (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
+    //    For inChannels == 5, reuse the exact same fixed-point uint8 luma (already inverted if invertLuma != 0) for ch4.
     for (int32_t y = 0; y < size; ++y) {
         const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
         const size_t rowOff = static_cast<size_t>(y) * w;
@@ -3247,15 +3254,14 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
             chR[idx] = static_cast<float>(r) * inv255;
             chG[idx] = static_cast<float>(g) * inv255;
             chB[idx] = static_cast<float>(b) * inv255;
-            if (white) {
+            if (white || lumaU8) {
                 const int32_t luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
-                white[idx] = (luma >= static_cast<int32_t>(BUBBLE_MABM_CAV_WHITE_LUMA_MIN)) ? 1u : 0u;
-            }
-            if (lumaU8) {
-                const float l709 = 0.2126f * static_cast<float>(r) +
-                                   0.7152f * static_cast<float>(g) +
-                                   0.0722f * static_cast<float>(b);
-                lumaU8[idx] = roundClampU8(l709);
+                if (white) {
+                    white[idx] = (luma >= static_cast<int32_t>(BUBBLE_MABM_CAV_WHITE_LUMA_MIN)) ? 1u : 0u;
+                }
+                if (lumaU8) {
+                    lumaU8[idx] = static_cast<uint8_t>(luma);
+                }
             }
         }
     }
@@ -3885,6 +3891,8 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         tapX256 = 0.5f * static_cast<float>(vx0 + vx1);
         tapY256 = 0.5f * static_cast<float>(vy0 + vy1);
     }
+    tapX256 = clampF(tapX256, static_cast<float>(vx0), static_cast<float>(vx1 - 1));
+    tapY256 = clampF(tapY256, static_cast<float>(vy0), static_cast<float>(vy1 - 1));
     const int32_t tx = clampI32(roundHalfUp(tapX256), vx0, vx1 - 1);
     const int32_t ty = clampI32(roundHalfUp(tapY256), vy0, vy1 - 1);
 
@@ -4169,14 +4177,20 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     }
 
     const float thresh = clampF(probThreshold, 0.05f, 0.95f);
-    const float tapXEff = isfinite(tapX) ? tapX : 0.5f * static_cast<float>(vx0 + vx1);
-    const float tapYEff = isfinite(tapY) ? tapY : 0.5f * static_cast<float>(vy0 + vy1);
+    const float tapXEff = clampF(
+        isfinite(tapX) ? tapX : 0.5f * static_cast<float>(vx0 + vx1),
+        static_cast<float>(vx0),
+        static_cast<float>(vx1 - 1));
+    const float tapYEff = clampF(
+        isfinite(tapY) ? tapY : 0.5f * static_cast<float>(vy0 + vy1),
+        static_cast<float>(vy0),
+        static_cast<float>(vy1 - 1));
     const int32_t tx = clampI32(
-        isfinite(tapX) ? roundHalfUp(tapX) : (vx0 + vx1) / 2,
+        isfinite(tapX) ? roundHalfUp(tapXEff) : (vx0 + vx1) / 2,
         vx0,
         vx1 - 1);
     const int32_t ty = clampI32(
-        isfinite(tapY) ? roundHalfUp(tapY) : (vy0 + vy1) / 2,
+        isfinite(tapY) ? roundHalfUp(tapYEff) : (vy0 + vy1) / 2,
         vy0,
         vy1 - 1);
 

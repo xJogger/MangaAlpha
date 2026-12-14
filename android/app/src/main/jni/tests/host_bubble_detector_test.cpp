@@ -4058,12 +4058,46 @@ static bool testV450Arch4ParamCountsW8A32AndMalformedHeaders() {
     writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
     CHECK(expectReject(raw, rawSize, "negative W8A32 scale"), "negative W8A32 scale accepted");
 
-    // 4h. NaN FP16 scale (0x7E00) with valid recomputed CRC32
+    // 4h. NaN FP16 scale (0x7E00), +Inf (0x7C00), and zero scales (+0.0f = 0x0000, -0.0f = 0x8000) with valid CRC32
     writeLe16Host(raw + 64, 0x7E00u);
     writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
     CHECK(expectReject(raw, rawSize, "NaN W8A32 scale"), "NaN W8A32 scale accepted");
+
+    writeLe16Host(raw + 64, 0x7C00u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "+Inf W8A32 scale"), "+Inf W8A32 scale accepted");
+
+    writeLe16Host(raw + 64, 0x0000u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "+0.0f W8A32 scale at idx 0"), "+0.0f W8A32 scale at idx 0 accepted");
+
+    writeLe16Host(raw + 64, 0x8000u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "-0.0f W8A32 scale at idx 0"), "-0.0f W8A32 scale at idx 0 accepted");
+
     raw[64] = origS0;
     raw[65] = origS1;
+    // Also verify zero scale at an interior channel index (idx=42) is strictly rejected.
+    const size_t midScaleOff = 64u + 42u * 2u;
+    const uint8_t origMid0 = raw[midScaleOff];
+    const uint8_t origMid1 = raw[midScaleOff + 1u];
+    writeLe16Host(raw + midScaleOff, 0x0000u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "+0.0f W8A32 scale at interior idx 42"),
+          "+0.0f W8A32 scale at interior idx 42 accepted");
+
+    // Smallest positive FP16 subnormal (0x0001 > 0.0f) must still load cleanly.
+    writeLe16Host(raw + midScaleOff, 0x0001u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    {
+        BubbleMicroUNetModelC subMod;
+        bubbleMicroUNetModelInit(&subMod);
+        CHECK(bubbleMicroUNetModelLoad(&subMod, raw, rawSize) == BUBBLE_STATUS_OK && subMod.loaded == 1u,
+              "positive subnormal W8A32 scale (0x0001) should be accepted");
+        bubbleMicroUNetModelFree(&subMod);
+    }
+    raw[midScaleOff] = origMid0;
+    raw[midScaleOff + 1u] = origMid1;
     writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
     free(raw);
 
@@ -4443,6 +4477,365 @@ static bool testV450Stage3ProbNeckWall45DegTouchingPairZeroLeakCut() {
     return true;
 }
 
+// 53. (v4.5.0 Wave v4-2AF P1) Extreme finite (1e20f, -1e20f, 3.4e38f) and NaN/Inf tap coords:
+//     zero float-cast-overflow UB, zero +Inf distance overflow, valid finite & 0-LSB deterministic outputs.
+static bool testV450ExtremeTapCoordsZeroUbAndDeterminism() {
+    // Part A: bubbleBuildMicroUNetInputRgbaV4 (S=256 and S=384, inChannels=5)
+    static const int32_t kInputSizes[2] = {256, 384};
+    for (int si = 0; si < 2; ++si) {
+        const int32_t S = kInputSizes[si];
+        const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+        const size_t totalF = 5u * N;
+        TestImage img;
+        CHECK(img.init(S, S, 235), "extreme tap img init S=%d failed", S);
+        img.ellipse(S / 2, S / 2, S / 4, S / 5, 14, 0);
+        img.ellipse(S / 2, S / 2, S / 4 - 4, S / 5 - 4, 250, 0);
+        img.drawText(S / 2, S / 2, 3, 3, 12, 16);
+
+        float* refMaxMin = static_cast<float*>(malloc(totalF * sizeof(float)));
+        float* refMinMax = static_cast<float*>(malloc(totalF * sizeof(float)));
+        float* refCenter = static_cast<float*>(malloc(totalF * sizeof(float)));
+        float* cur = static_cast<float*>(malloc(totalF * sizeof(float)));
+        CHECK(refMaxMin && refMinMax && refCenter && cur, "extreme tap input alloc failed");
+
+        const float maxC = static_cast<float>(S - 1);
+        const float halfC = 0.5f * static_cast<float>(S);
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, S, 5, maxC, 0.0f, 0u, refMaxMin) == BUBBLE_STATUS_OK,
+              "S=%d refMaxMin failed", S);
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, S, 5, 0.0f, maxC, 0u, refMinMax) == BUBBLE_STATUS_OK,
+              "S=%d refMinMax failed", S);
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, S, 5, halfC, halfC, 0u, refCenter) == BUBBLE_STATUS_OK,
+              "S=%d refCenter failed", S);
+
+        struct TapCase {
+            const char* label;
+            float tx;
+            float ty;
+            const float* expected;
+        };
+        const TapCase cases[] = {
+            {"+1e20/-1e20", 1.0e20f, -1.0e20f, refMaxMin},
+            {"-1e20/+1e20", -1.0e20f, 1.0e20f, refMinMax},
+            {"+3.4e38/-3.4e38", 3.4e38f, -3.4e38f, refMaxMin},
+            {"NaN/NaN", static_cast<float>(NAN), static_cast<float>(NAN), refCenter},
+            {"NaN/finite", static_cast<float>(NAN), 64.0f, refCenter},
+            {"+Inf/-Inf", static_cast<float>(INFINITY), -static_cast<float>(INFINITY), refCenter},
+            {"-Inf/finite", -static_cast<float>(INFINITY), 64.0f, refCenter},
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                      img.rgba, img.stride, S, 5, cases[ci].tx, cases[ci].ty, 0u, cur) == BUBBLE_STATUS_OK,
+                  "S=%d input V4 %s failed", S, cases[ci].label);
+            for (size_t i = 0u; i < totalF; ++i) {
+                CHECK(isfinite(cur[i]), "S=%d input V4 %s non-finite at [%zu]", S, cases[ci].label, i);
+            }
+            for (size_t i = 0u; i < N; ++i) {
+                const float g = cur[4u * N + i];
+                CHECK(g > 0.0f && g <= 1.0f, "S=%d input V4 %s ch4[%zu]=%f out of (0,1]", S, cases[ci].label, i, g);
+            }
+            CHECK(memcmp(cur, cases[ci].expected, totalF * sizeof(float)) == 0,
+                  "S=%d input V4 %s must be 0-LSB identical to clamped/center reference", S, cases[ci].label);
+        }
+
+        free(refMaxMin);
+        free(refMinMax);
+        free(refCenter);
+        free(cur);
+    }
+
+    // Part B: extractTightBubbleBoundsWithBarrierV4 (with probOwnRim + probNeckWall + clipped valid rect)
+    {
+        const int32_t S = 256;
+        const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+        const int32_t vx0 = 16, vy0 = 20, vx1 = 240, vy1 = 236;
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "stage3 extreme guide init failed");
+        // Bubble 1 near top-right corner of valid rect (around (212, 48), touching (239, 20))
+        guide.ellipse(212, 48, 34, 34, 12, 0);
+        guide.ellipse(212, 48, 30, 30, 250, 0);
+        // Bubble 2 at center of valid rect (128, 128)
+        guide.ellipse(128, 128, 42, 36, 12, 0);
+        guide.ellipse(128, 128, 38, 32, 250, 0);
+
+        float* probSrc = static_cast<float*>(malloc(N * sizeof(float)));
+        float* rimSrc = static_cast<float*>(malloc(N * sizeof(float)));
+        float* neckSrc = static_cast<float*>(calloc(N, sizeof(float)));
+        float* outProbRef = static_cast<float*>(malloc(N * sizeof(float)));
+        float* outRimRef = static_cast<float*>(malloc(N * sizeof(float)));
+        float* outProbCur = static_cast<float*>(malloc(N * sizeof(float)));
+        float* outRimCur = static_cast<float*>(malloc(N * sizeof(float)));
+        CHECK(probSrc && rimSrc && neckSrc && outProbRef && outRimRef && outProbCur && outRimCur,
+              "stage3 extreme alloc failed");
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float d1 = static_cast<float>((x - 212) * (x - 212) + (y - 48) * (y - 48));
+                const float d2x = (static_cast<float>(x) - 128.0f) / 42.0f;
+                const float d2y = (static_cast<float>(y) - 128.0f) / 36.0f;
+                const bool inB = (d1 <= 34.0f * 34.0f) || ((d2x * d2x + d2y * d2y) <= 1.0f);
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                probSrc[i] = inB ? 0.94f : 0.02f;
+                rimSrc[i] = inB ? 0.72f : 0.02f;
+                // Place a neckWall patch right around (239, 20) & (128, 128) to exercise r<=3px distance math
+                if ((x >= 234 && y <= 26) || (x >= 125 && x <= 131 && y >= 125 && y <= 131)) {
+                    neckSrc[i] = 0.85f;
+                }
+            }
+        }
+
+        // Reference for clamped corner (vx1-1=239, vy0=20)
+        BubbleMaskBoundsC bRefCorner{};
+        const BubbleStatusC stRefCorner = extractTightBubbleBoundsWithBarrierV4(
+            probSrc, rimSrc, neckSrc, guide.rgba, guide.stride, S, 0u, 2u,
+            static_cast<float>(vx1 - 1), static_cast<float>(vy0),
+            0.45f, 3, 1u, vx0, vy0, vx1, vy1, outProbRef, outRimRef, &bRefCorner);
+        CHECK(stRefCorner == BUBBLE_STATUS_OK && bRefCorner.area > 0,
+              "stage3 ref corner failed: st=%d area=%d", stRefCorner, bRefCorner.area);
+
+        const float extremePairs[2][2] = {
+            {1.0e20f, -1.0e20f},
+            {3.4e38f, -3.4e38f},
+        };
+        for (int pi = 0; pi < 2; ++pi) {
+            BubbleMaskBoundsC bCur{};
+            const BubbleStatusC stCur = extractTightBubbleBoundsWithBarrierV4(
+                probSrc, rimSrc, neckSrc, guide.rgba, guide.stride, S, 0u, 2u,
+                extremePairs[pi][0], extremePairs[pi][1],
+                0.45f, 3, 1u, vx0, vy0, vx1, vy1, outProbCur, outRimCur, &bCur);
+            CHECK(stCur == stRefCorner, "stage3 extreme[%d] status mismatch: %d vs %d", pi, stCur, stRefCorner);
+            CHECK(memcmp(&bCur, &bRefCorner, sizeof(bCur)) == 0, "stage3 extreme[%d] bounds mismatch", pi);
+            CHECK(memcmp(outProbCur, outProbRef, N * sizeof(float)) == 0,
+                  "stage3 extreme[%d] outProb must be 0-LSB identical to clamped corner", pi);
+            CHECK(memcmp(outRimCur, outRimRef, N * sizeof(float)) == 0,
+                  "stage3 extreme[%d] outRim must be 0-LSB identical to clamped corner", pi);
+            for (size_t i = 0u; i < N; ++i) {
+                CHECK(isfinite(outProbCur[i]) && outProbCur[i] >= 0.0f && outProbCur[i] <= 1.0f,
+                      "stage3 extreme[%d] outProb[%zu] invalid", pi, i);
+            }
+        }
+
+        // Reference for non-finite NaN / Inf fallback -> center of valid rect (128, 128)
+        BubbleMaskBoundsC bRefCenter{};
+        const BubbleStatusC stRefCenter = extractTightBubbleBoundsWithBarrierV4(
+            probSrc, rimSrc, neckSrc, guide.rgba, guide.stride, S, 0u, 2u,
+            0.5f * static_cast<float>(vx0 + vx1), 0.5f * static_cast<float>(vy0 + vy1),
+            0.45f, 3, 1u, vx0, vy0, vx1, vy1, outProbRef, outRimRef, &bRefCenter);
+        CHECK(stRefCenter == BUBBLE_STATUS_OK && bRefCenter.area > 0,
+              "stage3 ref center failed: st=%d area=%d", stRefCenter, bRefCenter.area);
+
+        const float nonFinitePairs[3][2] = {
+            {static_cast<float>(NAN), static_cast<float>(NAN)},
+            {static_cast<float>(INFINITY), -static_cast<float>(INFINITY)},
+            {-static_cast<float>(INFINITY), static_cast<float>(NAN)},
+        };
+        for (int pi = 0; pi < 3; ++pi) {
+            BubbleMaskBoundsC bCur{};
+            const BubbleStatusC stCur = extractTightBubbleBoundsWithBarrierV4(
+                probSrc, rimSrc, neckSrc, guide.rgba, guide.stride, S, 0u, 2u,
+                nonFinitePairs[pi][0], nonFinitePairs[pi][1],
+                0.45f, 3, 1u, vx0, vy0, vx1, vy1, outProbCur, outRimCur, &bCur);
+            CHECK(stCur == stRefCenter, "stage3 nonFinite[%d] status mismatch: %d vs %d", pi, stCur, stRefCenter);
+            CHECK(memcmp(&bCur, &bRefCenter, sizeof(bCur)) == 0, "stage3 nonFinite[%d] bounds mismatch", pi);
+            CHECK(memcmp(outProbCur, outProbRef, N * sizeof(float)) == 0,
+                  "stage3 nonFinite[%d] outProb must be 0-LSB identical to center fallback", pi);
+            CHECK(memcmp(outRimCur, outRimRef, N * sizeof(float)) == 0,
+                  "stage3 nonFinite[%d] outRim must be 0-LSB identical to center fallback", pi);
+        }
+
+        // Also test opposite extreme (-1e20f, +1e20f) where no bubble sits -> cleanly NOT_FOUND / finite without UB
+        BubbleMaskBoundsC bOpp{};
+        const BubbleStatusC stOpp = extractTightBubbleBoundsWithBarrierV4(
+            probSrc, rimSrc, neckSrc, guide.rgba, guide.stride, S, 0u, 2u,
+            -1.0e20f, 1.0e20f,
+            0.45f, 3, 1u, vx0, vy0, vx1, vy1, outProbCur, outRimCur, &bOpp);
+        CHECK(stOpp == BUBBLE_STATUS_OK || stOpp == BUBBLE_STATUS_NOT_FOUND,
+              "stage3 (-1e20,+1e20) unexpected status=%d", stOpp);
+
+        free(probSrc);
+        free(rimSrc);
+        free(neckSrc);
+        free(outProbRef);
+        free(outRimRef);
+        free(outProbCur);
+        free(outRimCur);
+    }
+
+    // Part C: predictClassicBubbleMask256Clipped
+    {
+        const int32_t S = 256;
+        const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+        const int32_t vx0 = 16, vy0 = 20, vx1 = 240, vy1 = 236;
+        TestImage img;
+        CHECK(img.init(S, S, 180), "classic extreme img init failed");
+        img.ellipse(128, 128, 52, 44, 12, 0);
+        img.ellipse(128, 128, 48, 40, 250, 0);
+        img.drawText(128, 128, 3, 2, 10, 14);
+
+        float* refMaxMin = static_cast<float*>(malloc(N * sizeof(float)));
+        float* refMinMax = static_cast<float*>(malloc(N * sizeof(float)));
+        float* refCenter = static_cast<float*>(malloc(N * sizeof(float)));
+        float* cur = static_cast<float*>(malloc(N * sizeof(float)));
+        CHECK(refMaxMin && refMinMax && refCenter && cur, "classic extreme alloc failed");
+
+        CHECK(predictClassicBubbleMask256Clipped(
+                  img.rgba, img.stride, static_cast<float>(vx1 - 1), static_cast<float>(vy0),
+                  0u, vx0, vy0, vx1, vy1, refMaxMin, nullptr, nullptr) == BUBBLE_STATUS_OK,
+              "classic refMaxMin failed");
+        CHECK(predictClassicBubbleMask256Clipped(
+                  img.rgba, img.stride, static_cast<float>(vx0), static_cast<float>(vy1 - 1),
+                  0u, vx0, vy0, vx1, vy1, refMinMax, nullptr, nullptr) == BUBBLE_STATUS_OK,
+              "classic refMinMax failed");
+        CHECK(predictClassicBubbleMask256Clipped(
+                  img.rgba, img.stride, 0.5f * static_cast<float>(vx0 + vx1), 0.5f * static_cast<float>(vy0 + vy1),
+                  0u, vx0, vy0, vx1, vy1, refCenter, nullptr, nullptr) == BUBBLE_STATUS_OK,
+              "classic refCenter failed");
+
+        struct ClassicCase {
+            const char* label;
+            float tx;
+            float ty;
+            const float* expected;
+        };
+        const ClassicCase cases[] = {
+            {"+1e20/-1e20", 1.0e20f, -1.0e20f, refMaxMin},
+            {"-1e20/+1e20", -1.0e20f, 1.0e20f, refMinMax},
+            {"+3.4e38/-3.4e38", 3.4e38f, -3.4e38f, refMaxMin},
+            {"NaN/NaN", static_cast<float>(NAN), static_cast<float>(NAN), refCenter},
+            {"+Inf/-Inf", static_cast<float>(INFINITY), -static_cast<float>(INFINITY), refCenter},
+            {"NaN/finite", static_cast<float>(NAN), 100.0f, refCenter},
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            CHECK(predictClassicBubbleMask256Clipped(
+                      img.rgba, img.stride, cases[ci].tx, cases[ci].ty,
+                      0u, vx0, vy0, vx1, vy1, cur, nullptr, nullptr) == BUBBLE_STATUS_OK,
+                  "classic %s failed", cases[ci].label);
+            for (int32_t y = 0; y < S; ++y) {
+                for (int32_t x = 0; x < S; ++x) {
+                    const float v = cur[static_cast<size_t>(y) * S + static_cast<size_t>(x)];
+                    CHECK(isfinite(v) && v >= 0.0f && v <= 1.0f,
+                          "classic %s invalid prob[%d,%d]=%f", cases[ci].label, x, y, v);
+                    if (x < vx0 || x >= vx1 || y < vy0 || y >= vy1) {
+                        CHECK(v == 0.0f, "classic %s leaked outside valid rect at (%d,%d)", cases[ci].label, x, y);
+                    }
+                }
+            }
+            CHECK(memcmp(cur, cases[ci].expected, N * sizeof(float)) == 0,
+                  "classic %s must be 0-LSB identical to clamped/center reference", cases[ci].label);
+        }
+
+        free(refMaxMin);
+        free(refMinMax);
+        free(refCenter);
+        free(cur);
+    }
+    return true;
+}
+
+// 54. (v4.5.0 Wave v4-2AF P2) Non-grayscale color pixels ch4 fixed-point luma ((54*R+183*G+19*B+128)>>8) 0-LSB parity
+static bool testV450Ch4ColorFixedPointLumaZeroLsbParity() {
+    const int32_t S = 256;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+
+    TestImage colorImg;
+    CHECK(colorImg.init(S, S, 240, 12), "colorImg init failed");
+
+    // Populate diverse non-grayscale color tiles including RGB=(200,0,0) (int luma=42 vs float round=43),
+    // warm/yellowed paper, saturated manga color blocks, and premultiplied semi-transparent pixels.
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            uint8_t r = 245u, g = 234u, b = 195u, a = 255u;
+            if (x >= 40 && x < 110 && y >= 40 && y < 216) {
+                // Pure red (200, 0, 0): fixed-point=(54*200+128)>>8 = 42, float=round(42.52)=43!
+                r = 200u;
+                g = 0u;
+                b = 0u;
+            } else if (x >= 110 && x < 180 && y >= 40 && y < 128) {
+                // Mixed color gradient tile hitting many 1-LSB float-vs-fixed rounding boundaries
+                r = static_cast<uint8_t>((x * 7 + y * 3) & 255);
+                g = static_cast<uint8_t>((x * 5 + y * 11) & 255);
+                b = static_cast<uint8_t>((x * 13 + y * 2) & 255);
+            } else if (x >= 180 && x < 236 && y >= 128 && y < 220) {
+                // Premultiplied semi-transparent tint (r, g, b <= a)
+                a = 180u;
+                r = 160u;
+                g = 20u;
+                b = 10u;
+            }
+            colorImg.setPixel(x, y, r, g, b, a);
+        }
+    }
+
+    float* in5 = static_cast<float*>(malloc(5u * N * sizeof(float)));
+    uint8_t* lumaFixed = static_cast<uint8_t*>(malloc(N));
+    uint8_t* lumaFloat = static_cast<uint8_t*>(malloc(N));
+    uint8_t* dilBuf = static_cast<uint8_t*>(malloc(N));
+    uint8_t* closedBuf = static_cast<uint8_t*>(malloc(N));
+    float* ch4Fixed = static_cast<float*>(malloc(N * sizeof(float)));
+    float* ch4Float = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(in5 && lumaFixed && lumaFloat && dilBuf && closedBuf && ch4Fixed && ch4Float,
+          "ch4 color parity alloc failed");
+
+    for (uint8_t inv = 0u; inv <= 1u; ++inv) {
+        int32_t lumaDiffPixels = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* row = colorImg.rgba + static_cast<size_t>(y) * static_cast<size_t>(colorImg.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+                const uint8_t a = px[3];
+                int32_t r = 255, g = 255, b = 255;
+                if (a == 255u) {
+                    r = px[0];
+                    g = px[1];
+                    b = px[2];
+                } else if (a > 0u) {
+                    const int32_t invA = 255 - static_cast<int32_t>(a);
+                    r = (static_cast<int32_t>(px[0]) + invA) < 255 ? (static_cast<int32_t>(px[0]) + invA) : 255;
+                    g = (static_cast<int32_t>(px[1]) + invA) < 255 ? (static_cast<int32_t>(px[1]) + invA) : 255;
+                    b = (static_cast<int32_t>(px[2]) + invA) < 255 ? (static_cast<int32_t>(px[2]) + invA) : 255;
+                }
+                if (inv) {
+                    r = 255 - r;
+                    g = 255 - g;
+                    b = 255 - b;
+                }
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const uint8_t lf = static_cast<uint8_t>((54 * r + 183 * g + 19 * b + 128) >> 8);
+                const float l709 = 0.2126f * static_cast<float>(r) +
+                                   0.7152f * static_cast<float>(g) +
+                                   0.0722f * static_cast<float>(b);
+                const uint8_t lfl = static_cast<uint8_t>(floorf(l709 + 0.5f));
+                lumaFixed[idx] = lf;
+                lumaFloat[idx] = lfl;
+                if (lf != lfl) ++lumaDiffPixels;
+            }
+        }
+        // Verify test image meaningfully distinguishes fixed-point from legacy float BT.709!
+        CHECK(lumaDiffPixels > 10000, "inv=%u expected >10000 1-LSB color pixels, got %d", inv, lumaDiffPixels);
+
+        CHECK(bubbleBuildMicroUNetInputRgbaV4(
+                  colorImg.rgba, colorImg.stride, S, 5, 128.0f, 128.0f, inv, in5) == BUBBLE_STATUS_OK,
+              "inv=%u bubbleBuildMicroUNetInputRgbaV4 failed", inv);
+        bubbleComputeCornerSafeGeodesicCh4(lumaFixed, dilBuf, closedBuf, ch4Fixed, static_cast<uint32_t>(S), 128, 128);
+        bubbleComputeCornerSafeGeodesicCh4(lumaFloat, dilBuf, closedBuf, ch4Float, static_cast<uint32_t>(S), 128, 128);
+
+        CHECK(memcmp(in5 + 4u * N, ch4Fixed, N * sizeof(float)) == 0,
+              "inv=%u bubbleBuildMicroUNetInputRgbaV4 ch4 must be 0-LSB identical to fixed-point ((54*R+183*G+19*B+128)>>8)",
+              inv);
+        CHECK(memcmp(ch4Fixed, ch4Float, N * sizeof(float)) != 0,
+              "inv=%u color test image must measurably diverge between fixed-point and legacy float BT.709 ch4",
+              inv);
+    }
+
+    free(in5);
+    free(lumaFixed);
+    free(lumaFloat);
+    free(dilBuf);
+    free(closedBuf);
+    free(ch4Fixed);
+    free(ch4Float);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -4508,6 +4901,8 @@ int main() {
     runTest("v450_arch4_w8a32_and_tinymhsa_forward_zero_lsb_determinism", testV450Arch4W8A32AndTinyMhsaForwardZeroLsbDeterminism);
     runTest("v450_ch4_corner_safe_geodesic_diagonal_wall_blocking", testV450Ch4CornerSafeGeodesicDiagonalWallBlocking);
     runTest("v450_stage3_prob_neck_wall_45deg_touching_pair_zero_leak_cut", testV450Stage3ProbNeckWall45DegTouchingPairZeroLeakCut);
+    runTest("v450_extreme_tap_coords_zero_ub_and_determinism", testV450ExtremeTapCoordsZeroUbAndDeterminism);
+    runTest("v450_ch4_color_fixed_point_luma_zero_lsb_parity", testV450Ch4ColorFixedPointLumaZeroLsbParity);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;
