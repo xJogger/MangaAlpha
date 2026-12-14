@@ -111,7 +111,7 @@
 
 ### 方式一：Windows 下载即用
 
-1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.4.2_windows_amd64.zip`）并解压。
+1. 从 [Releases](https://github.com/xJogger/MangaAlpha/releases/latest) 下载 `_windows_amd64.zip` 压缩包（例如 `mangaalpha_v4.4.3_windows_amd64.zip`）并解压。
 2. 双击运行 `mangaalpha.exe`（无控制台黑窗，自动常驻系统托盘）后，默认浏览器会自动打开 `http://127.0.0.1:25600/` 并引导完成首次管理员用户名与密码设置；点击托盘小鱼图标可随时打开书架，右键菜单可打开管理后台、数据目录、运行日志（`mangaalpha.log`）或安全退出服务。如需以无托盘命令行/Windows 服务模式运行，可附加 `--no-tray` 参数。
 3. **数据目录策略（v3.7.0+）**：未显式传入 `--data-dir` / `FK115_DATA_DIR` 时，全新安装默认优先在 `mangaalpha.exe` 同目录创建并使用 `data` 文件夹（避免长期占用 C 盘空间）；若安装目录无读写权限（如 `C:\Program Files\`）则自动回退至 `%LOCALAPPDATA%\fake-komga-115\data`。从旧版原地升级且 C 盘已有主库 `fake-komga-115.db` 时会自动沿用旧目录，零数据丢失；如需迁出 C 盘，右键托盘退出程序后将旧数据目录整体复制到 `mangaalpha.exe` 同目录并命名为 `data` 即可自动切换。
 
@@ -136,7 +136,7 @@ docker run -d \
   -v mangaalpha-data:/data \
   -v /share/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  xjogger/mangaalpha:v4.4.2
+  xjogger/mangaalpha:v4.4.3
 ```
 
 > 镜像说明：主镜像仓库为 `xjogger/mangaalpha`（自 `v3.8.0` 起由发版流水线双仓自动构建同步）；旧镜像地址 `blacktal/fake-komga-115` 继续同步推送完全一致的多架构镜像，已有部署无需迁移。
@@ -254,7 +254,7 @@ systemctl --user start fake-komga-115
 - **PDF 阅读**由 [go-pdfium](https://github.com/klippa-app/go-pdfium)、[wazero](https://github.com/tetratelabs/wazero) 和 [PDFium](https://pdfium.googlesource.com/pdfium/) 提供支持。发行版包含[许可与声明](docs/licenses/pdf/)。
 - **[霞鹜文楷 (LXGW WenKai)](https://github.com/lxgw/LxgwWenKai)**（SIL OFL 1.1）：大版本代号展示所用中文字形子集取材自霞鹜文楷开源字体。
 - **[OpenCC](https://github.com/BYVoid/OpenCC)**（Apache-2.0）：繁简与日文异体字搜索折叠字表（`internal/cjk/table_data.go`）基于 OpenCC 开放词典生成。
-- **原位异形气泡贴纸模型学术数据集致谢**：内置轻量级气泡分割模型 `BubbleMicroUNet v2.2`（`216.3 KiB` 独立训练权重，绝不二次分发任何数据集图像）训练期间参考并致谢东京大学 Aizawa-Yamasaki-Matsui Lab 的 **`Manga109-s`** 数据集以及 **`MS92 / MangaSegmentation`**（`"Copyrighted by Minshan Xie"`，Minshan Xie et al., CVPR 2025）。[完整引用与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)
+- **原位异形气泡贴纸模型学术数据集致谢**：内置轻量级气泡分割模型 `BubbleMicroUNet v3`（`1.03 MiB` 独立训练双头权重，绝不二次分发任何数据集图像）训练期间参考并致谢东京大学 Aizawa-Yamasaki-Matsui Lab 的 **`Manga109-s`** 数据集以及 **`MS92 / MangaSegmentation`**（`"Copyrighted by Minshan Xie"`，Minshan Xie et al., CVPR 2025）。[完整引用与声明](docs/licenses/BUBBLE_MODEL_DATASETS.md)
 
 <p align="center">
   <img src="docs/images/mangaalpha-stamp.png" alt="MangaAlpha 的 Café Alpha 风格线稿小鱼印章" width="96">
