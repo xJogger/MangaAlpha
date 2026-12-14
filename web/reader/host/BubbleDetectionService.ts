@@ -124,6 +124,17 @@ export function tripBubbleSessionCircuitBreaker(reason = 'runtime-fault'): void 
     if (sessionCircuitBroken) return;
     sessionCircuitBroken = true;
     sessionCircuitReason = reason;
+    if (mainThreadWasm) {
+        try {
+            mainThreadWasm.freeArena();
+            mainThreadWasm.freeModel();
+        } catch {
+            // Ignore WASM teardown failures while tripping circuit breaker.
+        }
+    }
+    mainThreadWasm = null;
+    mainThreadWasmInitPromise = null;
+    setBubbleMagnifierEnabled(false);
     cancelBubbleDetection();
 }
 
@@ -155,6 +166,11 @@ export function setMainThreadWasmForTests(wasm: BubbleCoreWasm | null): void {
     mainThreadWasmInitPromise = null;
 }
 
+/** Test-only helper to inspect whether the main-thread WASM instance has been released. */
+export function getMainThreadWasmForTests(): BubbleCoreWasm | null {
+    return mainThreadWasm;
+}
+
 function ensureMainThreadWasm(): Promise<BubbleCoreWasm | null> {
     if (!canUseBubbleMagnifier()) return Promise.resolve(null);
     if (mainThreadWasm) return Promise.resolve(mainThreadWasm);
@@ -169,6 +185,15 @@ function ensureMainThreadWasm(): Promise<BubbleCoreWasm | null> {
                 return null;
             }
             const instance = await instantiateBubbleCoreWasmFromBytes(bytes);
+            if (!canUseBubbleMagnifier()) {
+                try {
+                    instance.freeArena();
+                    instance.freeModel();
+                } catch {
+                    // Ignore teardown failures after mid-flight circuit breaker trip.
+                }
+                return null;
+            }
             mainThreadWasm = instance;
             return instance;
         } catch {
@@ -207,11 +232,12 @@ export function isBubbleMagnifierEnabled(): boolean {
  */
 export function setBubbleMagnifierEnabled(enabled: boolean): void {
     const next = Boolean(enabled) && canUseBubbleMagnifier();
-    if (next === bubbleMagnifierEnabledState) return;
+    const changed = next !== bubbleMagnifierEnabledState;
     bubbleMagnifierEnabledState = next;
     if (!next) {
         unfilteredDecodeCache.clear();
     }
+    if (!changed && (next || !sessionCircuitBroken)) return;
     for (const listener of Array.from(bubbleEnabledListeners)) {
         try {
             listener(next);
@@ -588,6 +614,8 @@ const builtinDetector: BubbleDetector = {
             roiH: options?.roiH,
             scoreThreshold: options?.scoreThreshold,
             maxCandidates: options?.maxCandidates,
+            referencePageArea: options?.referencePageArea,
+            physicalEdgeMask: options?.physicalEdgeMask,
         });
     },
 };
@@ -1144,6 +1172,14 @@ function readRegion(
     }
 }
 
+function uninvertRgbaInPlace(rgba: Uint8ClampedArray): void {
+    for (let p = 0; p < rgba.length; p += 4) {
+        rgba[p] = 255 - rgba[p];
+        rgba[p + 1] = 255 - rgba[p + 1];
+        rgba[p + 2] = 255 - rgba[p + 2];
+    }
+}
+
 function detectWithMainThreadWasm(region: RgbaRegion, options: BubbleDetectorOptions): BubbleCandidate[] {
     if (!mainThreadWasm || !canUseBubbleMagnifier()) return [];
     try {
@@ -1159,6 +1195,8 @@ function detectWithMainThreadWasm(region: RgbaRegion, options: BubbleDetectorOpt
             roiH: options.roiH,
             scoreThreshold: options.scoreThreshold,
             maxCandidates: options.maxCandidates,
+            referencePageArea: options.referencePageArea,
+            physicalEdgeMask: options.physicalEdgeMask,
         });
     } catch (error) {
         if (isWasmOomError(error)) {
@@ -1561,11 +1599,17 @@ export async function detectLocalForImage(
     if (isStale()) return null;
     const dispPoint = clientToNatural(img, clientX, clientY);
     if (!dispPoint) return null;
-    const [{ sourceImg }, wasmBytes] = await Promise.all([
+    const [{ sourceImg, isUnfilteredOverride }, wasmBytes] = await Promise.all([
         resolveUnfilteredImage(img),
         resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
     if (isStale()) return null;
+    const meta = getUnfilteredPageSource(img);
+    const needsUninvert = Boolean(
+        !isUnfilteredOverride &&
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
     const sourceDims = getReadableSourceDims(sourceImg);
     const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
     const toOrigY = sourceDims.height / Math.max(1, img.naturalHeight);
@@ -1581,6 +1625,9 @@ export async function detectLocalForImage(
     );
     const region = readRegion(sourceImg, sx, sy, sw, sh, 768);
     if (!region || isStale()) return null;
+    if (needsUninvert) {
+        uninvertRgbaInPlace(region.rgba);
+    }
     const localX = (origPoint.x - sx) * region.scale;
     const localY = (origPoint.y - sy) * region.scale;
     const allowFallback = Boolean(options.allowFallback);
@@ -1628,6 +1675,19 @@ export async function detectLocalForImage(
         if (isStale() || !mainThreadWasm) return null;
         const fallback = readRegion(sourceImg, sx, sy, sw, sh, 768);
         if (!fallback || isStale()) return null;
+        if (needsUninvert) {
+            uninvertRgbaInPlace(fallback.rgba);
+        }
+        const fallbackMetrics = computeReferencePageMetrics(
+            sx,
+            sy,
+            sw,
+            sh,
+            fallback.width,
+            fallback.height,
+            sourceDims.width,
+            sourceDims.height,
+        );
         try {
             bubble = mainThreadWasm.detectLocalSeedRgba(
                 fallback.rgba,
@@ -1635,7 +1695,14 @@ export async function detectLocalForImage(
                 fallback.height,
                 (origPoint.x - sx) * fallback.scale,
                 (origPoint.y - sy) * fallback.scale,
-                { allowFallback },
+                {
+                    allowFallback,
+                    scoreThreshold: workerOptions.scoreThreshold,
+                    allowSilent: workerOptions.allowSilent === true,
+                    invertLuma: workerOptions.invertLuma === true,
+                    referencePageArea: options.referencePageArea ?? fallbackMetrics.referencePageArea,
+                    physicalEdgeMask: options.physicalEdgeMask ?? fallbackMetrics.physicalEdgeMask,
+                },
             );
         } catch (err) {
             if (isWasmOomError(err)) {
@@ -1771,13 +1838,19 @@ export function detectClickCandidateSync(
             (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
     );
     if (needsUninvert) {
-        const pixels = bandRegion.rgba;
-        for (let p = 0; p < pixels.length; p += 4) {
-            pixels[p] = 255 - pixels[p];
-            pixels[p + 1] = 255 - pixels[p + 1];
-            pixels[p + 2] = 255 - pixels[p + 2];
-        }
+        uninvertRgbaInPlace(bandRegion.rgba);
     }
+
+    const bandRefMetrics = computeReferencePageMetrics(
+        0,
+        bandY,
+        bandW,
+        bandH,
+        bandRegion.width,
+        bandRegion.height,
+        sourceDims.width,
+        sourceDims.height,
+    );
 
     const roiX = Math.max(0, Math.min(bandRegion.width - 1, Math.floor((sx / Math.max(1, bandW)) * bandRegion.width)));
     const roiY = Math.max(
@@ -1811,6 +1884,8 @@ export function detectClickCandidateSync(
             roiH,
             scoreThreshold: 0.36,
             maxCandidates: 32,
+            referencePageArea: bandRefMetrics.referencePageArea,
+            physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
         });
     } catch (error) {
         if (isWasmOomError(error)) {
@@ -1846,7 +1921,11 @@ export function detectClickCandidateSync(
                 bandRegion.height,
                 tapBandX,
                 tapBandY,
-                { allowFallback: false },
+                {
+                    allowFallback: false,
+                    referencePageArea: bandRefMetrics.referencePageArea,
+                    physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
+                },
             );
             if (seed) {
                 const scaleX = bandW / Math.max(1, bandRegion.width);
@@ -2101,7 +2180,7 @@ export async function renderNaturalStickerForImage(
     const effectiveColorFilter =
         meta?.hasBakedOverride && !isUnfilteredOverride ? null : (options.colorFilter ?? null);
 
-    const activeModelSize = getLoadedBubbleModelHeader()?.inputSize ?? MABM_INPUT_SIZE;
+    const activeModelSize = modelBytes ? (getLoadedBubbleModelHeader()?.inputSize ?? MABM_INPUT_SIZE) : MABM_INPUT_SIZE;
     const sourceDims = getReadableSourceDims(sourceImg);
     const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
     const toOrigY = sourceDims.height / Math.max(1, img.naturalHeight);
@@ -2173,6 +2252,16 @@ export async function renderNaturalStickerForImage(
             const fallbackModel = readSquareModelRoi(sourceImg, roi, MABM_INPUT_SIZE);
             const fallbackHd = readHdStickerRegion(sourceImg, roi, targetPixelScale);
             if (!fallbackModel || !fallbackHd || isStale()) return null;
+            const fallbackScale = MABM_INPUT_SIZE / gridSize;
+            const fallbackRoi: NaturalStickerRoi =
+                gridSize === MABM_INPUT_SIZE
+                    ? { ...roi, modelSize: MABM_INPUT_SIZE }
+                    : {
+                          ...roi,
+                          modelSize: MABM_INPUT_SIZE,
+                          tapModelX: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelX * fallbackScale)),
+                          tapModelY: Math.max(0, Math.min(MABM_INPUT_SIZE - 1, roi.tapModelY * fallbackScale)),
+                      };
             try {
                 const rendered = renderNaturalBubbleSticker(
                     {
@@ -2180,7 +2269,7 @@ export async function renderNaturalStickerForImage(
                         hdRgba: fallbackHd.rgba,
                         hdPixelWidth: fallbackHd.width,
                         hdPixelHeight: fallbackHd.height,
-                        roi: { ...roi, modelSize: MABM_INPUT_SIZE },
+                        roi: fallbackRoi,
                         bubbleKind: options.bubbleKind,
                         colorFilter: effectiveColorFilter,
                         rgbaTint: options.rgbaTint,

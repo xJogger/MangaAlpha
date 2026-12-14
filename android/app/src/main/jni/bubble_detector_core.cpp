@@ -1929,6 +1929,9 @@ static BubbleStatusC detectRegionCore(
     int32_t roiH,
     int32_t fullSrcW,
     int32_t fullSrcH,
+    float externalRefPageArea,
+    bool hasExternalPhysEdgeMask,
+    uint8_t externalPhysEdgeMask,
     int32_t maxWorkingSide,
     float scoreThresholdOverride,
     bool allowSilent,
@@ -2045,8 +2048,15 @@ static BubbleStatusC detectRegionCore(
     const int64_t effFullH64 = minI64(rawFullH64, capFullH64);
     const double scaleWorkX = static_cast<double>(outWorkW) / static_cast<double>(maxI32(1, roiW));
     const double scaleWorkY = static_cast<double>(outWorkH) / static_cast<double>(maxI32(1, roiH));
-    const double fullRefWorkArea =
+    double fullRefWorkArea =
         (static_cast<double>(effFullW64) * scaleWorkX) * (static_cast<double>(effFullH64) * scaleWorkY);
+    if (isfinite(externalRefPageArea) && externalRefPageArea > 0.0f) {
+        const double scaledExtRefArea =
+            static_cast<double>(externalRefPageArea) * scaleWorkX * scaleWorkY;
+        if (isfinite(scaledExtRefArea) && scaledExtRefArea > 0.0) {
+            fullRefWorkArea = scaledExtRefArea;
+        }
+    }
     uint8_t physEdgeMask = 0u;
     if (roiX <= 2) physEdgeMask |= 1u;
     if (static_cast<int64_t>(roiX) + static_cast<int64_t>(roiW) >= static_cast<int64_t>(fullSrcW) - 2ll) {
@@ -2055,6 +2065,9 @@ static BubbleStatusC detectRegionCore(
     if (roiY <= 2) physEdgeMask |= 4u;
     if (static_cast<int64_t>(roiY) + static_cast<int64_t>(roiH) >= static_cast<int64_t>(fullSrcH) - 2ll) {
         physEdgeMask |= 8u;
+    }
+    if (hasExternalPhysEdgeMask) {
+        physEdgeMask = static_cast<uint8_t>(physEdgeMask & (externalPhysEdgeMask & 0x0Fu));
     }
 
     BubbleStatusC st = detectWhiteBubbles(
@@ -2400,6 +2413,7 @@ BubbleStatusC detectBubblesRgba(
             rgba, stride,
             bands[b].sx, bands[b].sy, bands[b].sw, bands[b].sh,
             srcWidth, srcHeight,
+            cfg.refPageArea, cfg.hasPhysEdgeMask != 0u, cfg.physEdgeMask,
             cfg.maxWorkingSide, cfg.scoreThreshold,
             cfg.allowSilent != 0u, cfg.invertLuma != 0u,
             cfg.readingDirection, maxCand,
@@ -2486,6 +2500,7 @@ BubbleStatusC detectLocalBubbleRgba(
         rgba, static_cast<size_t>(srcStrideBytes),
         region.sx, region.sy, region.sw, region.sh,
         srcWidth, srcHeight,
+        cfg.refPageArea, cfg.hasPhysEdgeMask != 0u, cfg.physEdgeMask,
         cfg.maxWorkingSide, localThreshold,
         cfg.allowSilent != 0u, cfg.invertLuma != 0u,
         cfg.readingDirection, 64,

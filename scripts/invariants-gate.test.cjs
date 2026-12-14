@@ -439,6 +439,13 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     true,
     'scripts/build-bubble-wasm.sh must exist'
   );
+  // Nit-2: Android.mk must exclude bubble_wasm_exports.cpp (WASM export glue is Web-only).
+  const androidMk = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Android.mk'), 'utf8');
+  assert.equal(
+    androidMk.includes('bubble_wasm_exports.cpp'),
+    false,
+    'android/app/src/main/jni/Android.mk must never include bubble_wasm_exports.cpp'
+  );
   const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
   assert.match(
     buildReaderSh,
@@ -490,6 +497,16 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         /export\s+function\s+loadBubbleWasmAsset\s*\(\s*\)/,
         'BubbleModelAssetLoader.loadBubbleWasmAsset must accept zero dynamic URL parameters'
       );
+      assert.equal(
+        codeOnly.includes('force-cache'),
+        false,
+        'BubbleModelAssetLoader.ts must use cache: "default" instead of force-cache so ETag upgrades propagate'
+      );
+      assert.match(
+        codeOnly,
+        /cache:\s*['"]default['"]/,
+        'BubbleModelAssetLoader.ts must pass cache: "default" on /reader/models/* fetches'
+      );
       const loaderForbidden = [
         'XMLHttpRequest',
         'requestManager.requestImage',
@@ -522,6 +539,21 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         codeOnly,
         /class\s+WasmOomError\s+extends\s+Error/,
         'BubbleCoreWasm.ts must expose WasmOomError for OOM circuit breaking'
+      );
+      assert.equal(
+        codeOnly.includes('force-cache'),
+        false,
+        'BubbleCoreWasm.ts must use cache: "default" instead of force-cache so ETag upgrades propagate'
+      );
+      assert.match(
+        codeOnly,
+        /cache:\s*['"]default['"]/,
+        'BubbleCoreWasm.ts must pass cache: "default" on /models/bubble_core.wasm fetch'
+      );
+      assert.match(
+        codeOnly,
+        /ma_detect_bubbles_rgba_with_context[\s\S]{0,600}?ma_detect_local_seed_rgba_ex/,
+        'BubbleCoreWasm.ts must bind context-aware WASM detection exports for referencePageArea & physicalEdgeMask'
       );
       const wasmForbidden = [
         'XMLHttpRequest',
@@ -736,6 +768,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'shaveExternalDarkSpikes',
     'closeInteriorHolesPreservingAA',
     'floodFill4',
+    'unpremultiplyInPlace',
   ]) {
     assert.equal(
       stickerEngineSrc.includes(retiredFn),
@@ -789,7 +822,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   assert.match(
     typesCodeOnly,
     /0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,\s*1,\s*5,\s*1,\s*96,\s*0,\s*1,\s*123,\s*3,\s*2,\s*1,\s*0,\s*10,\s*10,\s*1,\s*8,\s*0,\s*65,\s*0,\s*253,\s*15,\s*253,\s*98,\s*11/,
-    'BubbleDetectorTypes.ts must embed the exact 21-byte WASM SIMD128 probe'
+    'BubbleDetectorTypes.ts must embed the exact 31-byte standard wasm-feature-detect WASM SIMD128 probe'
   );
   assert.match(
     typesCodeOnly,
@@ -810,8 +843,13 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     applyHost,
-    /isBubbleZoomHardwareSupported\s*\(\s*\)\s*&&\s*Boolean\(\s*dataBubbleEnabled/,
-    'apply-host.py SpinnerImage must also gate bubbleEnabled with isBubbleZoomHardwareSupported()'
+    /canUseBubbleMagnifier\s*\(\s*\)\s*&&\s*!bubbleBusForcedOff\s*&&\s*Boolean\(\s*dataBubbleEnabled/,
+    'apply-host.py SpinnerImage must gate bubbleEnabled dynamically with canUseBubbleMagnifier() and bus disable override'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /export\s+function\s+tripBubbleSessionCircuitBreaker[\s\S]{0,500}?freeArena\s*\(\s*\)[\s\S]{0,120}?freeModel\s*\(\s*\)[\s\S]{0,200}?mainThreadWasm\s*=\s*null[\s\S]{0,120}?setBubbleMagnifierEnabled\s*\(\s*false\s*\)/,
+    'tripBubbleSessionCircuitBreaker must release mainThreadWasm and broadcast setBubbleMagnifierEnabled(false)'
   );
   const magnifierCodeOnly = stripCLikeComments(magnifierSrcForGate);
   const magnifierComponentIdx = magnifierCodeOnly.indexOf('export const ReaderBubbleMagnifier =');

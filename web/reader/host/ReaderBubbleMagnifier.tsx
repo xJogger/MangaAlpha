@@ -671,7 +671,22 @@ export function resolveDisplayedNaturalStickerState(params: {
         };
     }
     const activeKey = targetBubble ? `${popup.token}:${popup.index}` : '';
-    if (stickerMetrics && stickerMetrics.token === popup.token && stickerMetrics.key === activeKey) {
+    const matchesTargetBubble = Boolean(
+        stickerMetrics &&
+            targetBubble &&
+            (stickerMetrics.bubble === targetBubble ||
+                (stickerMetrics.bubble.kind === targetBubble.kind &&
+                    stickerMetrics.bubble.rect.x === targetBubble.rect.x &&
+                    stickerMetrics.bubble.rect.y === targetBubble.rect.y &&
+                    stickerMetrics.bubble.rect.w === targetBubble.rect.w &&
+                    stickerMetrics.bubble.rect.h === targetBubble.rect.h)),
+    );
+    if (
+        stickerMetrics &&
+        stickerMetrics.token === popup.token &&
+        stickerMetrics.key === activeKey &&
+        matchesTargetBubble
+    ) {
         return {
             displayIndex: popup.index,
             displayBubble: targetBubble,

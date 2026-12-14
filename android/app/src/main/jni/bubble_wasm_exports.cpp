@@ -242,15 +242,6 @@ inline uint8_t compositeStraightOverWhiteU8(uint8_t c, uint8_t a) noexcept {
         (static_cast<uint32_t>(c) * static_cast<uint32_t>(a) + 255u * invA + 127u) / 255u);
 }
 
-inline uint8_t unpremultiplyChannelU8(uint8_t cPremul, uint8_t alpha) noexcept {
-    if (alpha == 0u) return 0u;
-    if (alpha == 255u) return cPremul;
-    const uint32_t v =
-        (static_cast<uint32_t>(cPremul) * 255u + (static_cast<uint32_t>(alpha) >> 1)) /
-        static_cast<uint32_t>(alpha);
-    return v > 255u ? 255u : static_cast<uint8_t>(v);
-}
-
 inline uint8_t compositeOverChannelU8(uint8_t fgPremul, uint8_t fgAlpha, uint8_t bgPremul) noexcept {
     if (fgAlpha == 255u) return fgPremul;
     if (fgAlpha == 0u) return bgPremul;
@@ -607,8 +598,7 @@ int32_t ma_detect_bubbles_rgba(
     return static_cast<int32_t>(st);
 }
 
-MA_WASM_EXPORT("ma_detect_bubbles_rgba_ex")
-int32_t ma_detect_bubbles_rgba_ex(
+static int32_t detectBubblesRgbaExImpl(
     const uint8_t* rgbaPtr,
     int32_t w,
     int32_t h,
@@ -625,6 +615,8 @@ int32_t ma_detect_bubbles_rgba_ex(
     int32_t roiW,
     int32_t roiH,
     float scoreThreshold,
+    float refPageArea,
+    int32_t physEdgeMask,
     int32_t maxOut,
     float* outRects6Ptr,
     int32_t* outCountPtr) {
@@ -662,6 +654,13 @@ int32_t ma_detect_bubbles_rgba_ex(
     cfg.roiY = roiY;
     cfg.roiW = roiW;
     cfg.roiH = roiH;
+    if (__builtin_isfinite(refPageArea) && refPageArea > 0.0f) {
+        cfg.refPageArea = refPageArea;
+    }
+    if (physEdgeMask >= 0) {
+        cfg.hasPhysEdgeMask = 1u;
+        cfg.physEdgeMask = static_cast<uint8_t>(physEdgeMask & 0x0F);
+    }
 
     int32_t outCount = 0;
     const BubbleStatusC st = detectBubblesRgba(
@@ -686,14 +685,76 @@ int32_t ma_detect_bubbles_rgba_ex(
     return static_cast<int32_t>(st);
 }
 
-MA_WASM_EXPORT("ma_detect_local_seed_rgba")
-int32_t ma_detect_local_seed_rgba(
+MA_WASM_EXPORT("ma_detect_bubbles_rgba_ex")
+int32_t ma_detect_bubbles_rgba_ex(
+    const uint8_t* rgbaPtr,
+    int32_t w,
+    int32_t h,
+    int32_t stride,
+    float logicalW,
+    float logicalH,
+    int32_t maxWorkingSide,
+    int32_t readingDirection,
+    uint32_t allowSilent,
+    uint32_t invertLuma,
+    uint32_t enableBanding,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiW,
+    int32_t roiH,
+    float scoreThreshold,
+    int32_t maxOut,
+    float* outRects6Ptr,
+    int32_t* outCountPtr) {
+    return detectBubblesRgbaExImpl(
+        rgbaPtr, w, h, stride, logicalW, logicalH, maxWorkingSide,
+        readingDirection, allowSilent, invertLuma, enableBanding,
+        roiX, roiY, roiW, roiH, scoreThreshold,
+        0.0f, -1, maxOut, outRects6Ptr, outCountPtr);
+}
+
+MA_WASM_EXPORT("ma_detect_bubbles_rgba_with_context")
+int32_t ma_detect_bubbles_rgba_with_context(
+    const uint8_t* rgbaPtr,
+    int32_t w,
+    int32_t h,
+    int32_t stride,
+    float logicalW,
+    float logicalH,
+    int32_t maxWorkingSide,
+    int32_t readingDirection,
+    uint32_t allowSilent,
+    uint32_t invertLuma,
+    uint32_t enableBanding,
+    int32_t roiX,
+    int32_t roiY,
+    int32_t roiW,
+    int32_t roiH,
+    float scoreThreshold,
+    float refPageArea,
+    int32_t physEdgeMask,
+    int32_t maxOut,
+    float* outRects6Ptr,
+    int32_t* outCountPtr) {
+    return detectBubblesRgbaExImpl(
+        rgbaPtr, w, h, stride, logicalW, logicalH, maxWorkingSide,
+        readingDirection, allowSilent, invertLuma, enableBanding,
+        roiX, roiY, roiW, roiH, scoreThreshold,
+        refPageArea, physEdgeMask, maxOut, outRects6Ptr, outCountPtr);
+}
+
+static int32_t detectLocalSeedRgbaImpl(
     const uint8_t* rgbaPtr,
     int32_t w,
     int32_t h,
     int32_t stride,
     float tapX,
     float tapY,
+    float scoreThreshold,
+    uint32_t allowSilent,
+    uint32_t invertLuma,
+    float refPageArea,
+    int32_t physEdgeMask,
     float* outRect5Ptr) {
     if (!validateRgbaSurfaceW(rgbaPtr, w, h, stride) ||
         !validateLinearRangeW(outRect5Ptr, 5ULL, sizeof(float)) ||
@@ -708,6 +769,18 @@ int32_t ma_detect_local_seed_rgba(
     }
 
     BubbleLocalConfigC cfg = bubbleLocalConfigDefault();
+    if (__builtin_isfinite(scoreThreshold) && scoreThreshold > 0.0f) {
+        cfg.scoreThreshold = scoreThreshold;
+    }
+    cfg.allowSilent = allowSilent ? 1u : 0u;
+    cfg.invertLuma = invertLuma ? 1u : 0u;
+    if (__builtin_isfinite(refPageArea) && refPageArea > 0.0f) {
+        cfg.refPageArea = refPageArea;
+    }
+    if (physEdgeMask >= 0) {
+        cfg.hasPhysEdgeMask = 1u;
+        cfg.physEdgeMask = static_cast<uint8_t>(physEdgeMask & 0x0F);
+    }
     BubbleCandidateC cand{};
     const BubbleStatusC st = detectLocalBubbleRgba(
         rgbaView.ptr, w, h, rgbaView.stride,
@@ -721,6 +794,39 @@ int32_t ma_detect_local_seed_rgba(
         outRect5Ptr[4] = cand.score;
     }
     return static_cast<int32_t>(st);
+}
+
+MA_WASM_EXPORT("ma_detect_local_seed_rgba")
+int32_t ma_detect_local_seed_rgba(
+    const uint8_t* rgbaPtr,
+    int32_t w,
+    int32_t h,
+    int32_t stride,
+    float tapX,
+    float tapY,
+    float* outRect5Ptr) {
+    return detectLocalSeedRgbaImpl(
+        rgbaPtr, w, h, stride, tapX, tapY,
+        0.0f, 0u, 0u, 0.0f, -1, outRect5Ptr);
+}
+
+MA_WASM_EXPORT("ma_detect_local_seed_rgba_ex")
+int32_t ma_detect_local_seed_rgba_ex(
+    const uint8_t* rgbaPtr,
+    int32_t w,
+    int32_t h,
+    int32_t stride,
+    float tapX,
+    float tapY,
+    float scoreThreshold,
+    uint32_t allowSilent,
+    uint32_t invertLuma,
+    float refPageArea,
+    int32_t physEdgeMask,
+    float* outRect5Ptr) {
+    return detectLocalSeedRgbaImpl(
+        rgbaPtr, w, h, stride, tapX, tapY,
+        scoreThreshold, allowSilent, invertLuma, refPageArea, physEdgeMask, outRect5Ptr);
 }
 
 MA_WASM_EXPORT("ma_unet_model_load")
@@ -1076,40 +1182,50 @@ int32_t ma_unet_apply_guided_cutout_dual_clipped(
         nullptr, nullptr);
 
     if (st == BUBBLE_STATUS_OK) {
-        // Composite optional premultiplied shadow under premultiplied foreground, then
-        // unpremultiply back to Straight RGBA for HTML5 Canvas ImageData / putImageData.
+        // Composite straight-alpha foreground directly from unmodified `guideBuf` RGB over
+        // optional pure-black contour shadow for HTML5 Canvas `ImageData` / `putImageData`,
+        // avoiding any 8-bit premultiplied round-trip quantization drift on low-alpha AA fringes.
         for (int32_t y = 0; y < cropH; ++y) {
             uint8_t* dstRow = outRgbaPtr + static_cast<size_t>(y) * static_cast<size_t>(outStride);
+            const uint8_t* gRow = guideBuf + static_cast<size_t>(y) * cropStride;
             const uint8_t* fgRow = fgBuf + static_cast<size_t>(y) * cropStride;
             const uint8_t* shRow = shadowBuf ? (shadowBuf + static_cast<size_t>(y) * cropStride) : nullptr;
             for (int32_t x = 0; x < cropW; ++x) {
                 const size_t o = static_cast<size_t>(x) * 4u;
-                uint8_t pmR = fgRow[o + 0];
-                uint8_t pmG = fgRow[o + 1];
-                uint8_t pmB = fgRow[o + 2];
-                uint8_t outA = fgRow[o + 3];
-                if (shRow) {
-                    const uint8_t fa = outA;
-                    pmR = compositeOverChannelU8(pmR, fa, shRow[o + 0]);
-                    pmG = compositeOverChannelU8(pmG, fa, shRow[o + 1]);
-                    pmB = compositeOverChannelU8(pmB, fa, shRow[o + 2]);
-                    outA = compositeOverChannelU8(fa, fa, shRow[o + 3]);
-                }
+                const uint8_t fa = fgRow[o + 3];
+                const uint8_t outA = shRow ? compositeOverChannelU8(fa, fa, shRow[o + 3]) : fa;
                 if (outA == 0u) {
                     dstRow[o + 0] = 0u;
                     dstRow[o + 1] = 0u;
                     dstRow[o + 2] = 0u;
                     dstRow[o + 3] = 0u;
-                } else if (outA == 255u) {
-                    dstRow[o + 0] = pmR;
-                    dstRow[o + 1] = pmG;
-                    dstRow[o + 2] = pmB;
-                    dstRow[o + 3] = 255u;
-                } else {
-                    dstRow[o + 0] = unpremultiplyChannelU8(pmR, outA);
-                    dstRow[o + 1] = unpremultiplyChannelU8(pmG, outA);
-                    dstRow[o + 2] = unpremultiplyChannelU8(pmB, outA);
+                } else if (fa == 0u) {
+                    dstRow[o + 0] = 0u;
+                    dstRow[o + 1] = 0u;
+                    dstRow[o + 2] = 0u;
                     dstRow[o + 3] = outA;
+                } else {
+                    const uint8_t origR = invertLuma ? static_cast<uint8_t>(255u - gRow[o + 0]) : gRow[o + 0];
+                    const uint8_t origG = invertLuma ? static_cast<uint8_t>(255u - gRow[o + 1]) : gRow[o + 1];
+                    const uint8_t origB = invertLuma ? static_cast<uint8_t>(255u - gRow[o + 2]) : gRow[o + 2];
+                    if (fa >= outA) {
+                        dstRow[o + 0] = origR;
+                        dstRow[o + 1] = origG;
+                        dstRow[o + 2] = origB;
+                        dstRow[o + 3] = outA;
+                    } else {
+                        const uint32_t halfA = static_cast<uint32_t>(outA) >> 1;
+                        dstRow[o + 0] = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(origR) * static_cast<uint32_t>(fa) + halfA) /
+                            static_cast<uint32_t>(outA));
+                        dstRow[o + 1] = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(origG) * static_cast<uint32_t>(fa) + halfA) /
+                            static_cast<uint32_t>(outA));
+                        dstRow[o + 2] = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(origB) * static_cast<uint32_t>(fa) + halfA) /
+                            static_cast<uint32_t>(outA));
+                        dstRow[o + 3] = outA;
+                    }
                 }
             }
         }

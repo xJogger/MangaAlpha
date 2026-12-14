@@ -3713,9 +3713,9 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
         "import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';",
         """import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
 import {
+    canUseBubbleMagnifier,
     clearUnfilteredPageSource,
     isBubbleMagnifierEnabled,
-    isBubbleZoomHardwareSupported,
     registerUnfilteredPageSource,
     subscribeBubbleMagnifierEnabled,
 } from '@/host/BubbleDetectionService.ts';
@@ -3758,7 +3758,11 @@ import type { ReaderCustomFilterLike } from '@/host/ReaderFilterTypes.ts';""",
     const unfilteredBitmapRef = useRef<{ url: string; bitmap: ImageBitmap } | null>(null);
     const latestImageSourceUrlRef = useRef<string | undefined>(undefined);
     const [bubbleEnabledViaBus, setBubbleEnabledViaBus] = useState<boolean>(() => isBubbleMagnifierEnabled());
-    const bubbleEnabled = isBubbleZoomHardwareSupported() && Boolean(dataBubbleEnabled ?? bubbleEnabledViaBus);
+    const [bubbleBusForcedOff, setBubbleBusForcedOff] = useState<boolean>(() => !canUseBubbleMagnifier());
+    const bubbleEnabled =
+        canUseBubbleMagnifier() &&
+        !bubbleBusForcedOff &&
+        Boolean(dataBubbleEnabled ?? bubbleEnabledViaBus);
     const bubbleEnabledRef = useRef<boolean>(bubbleEnabled);
     bubbleEnabledRef.current = bubbleEnabled;
 
@@ -3800,6 +3804,7 @@ import type { ReaderCustomFilterLike } from '@/host/ReaderFilterTypes.ts';""",
         if (!dataPageSrc) return () => {};
         return subscribeBubbleMagnifierEnabled((enabled) => {
             setBubbleEnabledViaBus(enabled);
+            setBubbleBusForcedOff(!enabled);
             if (!enabled) {
                 bubbleEnabledRef.current = false;
                 releaseUnfilteredBitmap();

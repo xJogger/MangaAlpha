@@ -105,7 +105,7 @@ export const BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE =
     '当前浏览器或设备硬件不支持气泡放大（需现代浏览器 WebAssembly SIMD 支持）';
 
 /**
- * Standard 21-byte synchronous WebAssembly 128-bit SIMD probe (`v128.const` + `i8x16.swizzle`).
+ * Standard 31-byte synchronous `wasm-feature-detect` WebAssembly 128-bit SIMD probe.
  * Validated in < 0.05ms with zero allocation or network access.
  */
 export const WASM_SIMD128_PROBE_BYTES = new Uint8Array([

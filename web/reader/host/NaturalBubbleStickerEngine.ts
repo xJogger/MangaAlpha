@@ -39,7 +39,7 @@ import {
  *   and `R6` anchored inner-wall expansion (`1.60x` anchored at `±0.14*oldSpan`,
  *   dual-wall `1.72x` + `40%` center pull, up to 2 hops).
  * - Thin foreground-only Web color-filter / RGBA tint parity (`Rev44-P1-2`) and
- *   premultiplied-to-straight RGBA conversion for Canvas `ImageData`.
+ *   bilinear fallback downsampling when a `320x320` ROI falls back to the classic `256x256` kernel.
  */
 
 export interface StickerRgbaTint {
@@ -599,24 +599,62 @@ function zeroFourCorners(rgba: Uint8ClampedArray, width: number, height: number)
     zeroAt(width * height - 1);
 }
 
-/** Converts premultiplied RGBA from C++17 WASM into straight-alpha RGBA for Canvas `ImageData`. */
-function unpremultiplyInPlace(rgba: Uint8ClampedArray, width: number, height: number): void {
-    const n = width * height;
-    for (let i = 0; i < n; i += 1) {
-        const p = i * 4;
-        const a = rgba[p + 3];
-        if (a === 0) {
-            rgba[p] = 0;
-            rgba[p + 1] = 0;
-            rgba[p + 2] = 0;
-        } else if (a < 255) {
-            const inv = 255 / a;
-            rgba[p] = Math.min(255, Math.round(rgba[p] * inv));
-            rgba[p + 1] = Math.min(255, Math.round(rgba[p + 1] * inv));
-            rgba[p + 2] = Math.min(255, Math.round(rgba[p + 2] * inv));
+/**
+ * Bilinear pixel-center downsampler used when a `320x320` (`arch=3`) model ROI falls
+ * back to the classic `256x256` WASM kernel, preventing stride-mismatch skewing.
+ */
+export function downsampleSquareRgba(
+    src: Uint8ClampedArray | Uint8Array,
+    srcSize: number,
+    dstSize: number,
+): Uint8ClampedArray {
+    const out = new Uint8ClampedArray(dstSize * dstSize * 4);
+    if (srcSize <= 0 || dstSize <= 0 || src.byteLength < srcSize * srcSize * 4) {
+        return out;
+    }
+    if (srcSize === dstSize) {
+        out.set(src.subarray(0, dstSize * dstSize * 4));
+        return out;
+    }
+    const maxSrc = srcSize - 1;
+    const scale = srcSize / dstSize;
+    for (let dy = 0; dy < dstSize; dy += 1) {
+        const sy = clamp((dy + 0.5) * scale - 0.5, 0, maxSrc);
+        const y0 = Math.floor(sy);
+        const y1 = y0 < maxSrc ? y0 + 1 : maxSrc;
+        const fy = sy - y0;
+        const wy0 = 1 - fy;
+        const row0 = y0 * srcSize;
+        const row1 = y1 * srcSize;
+        const dstRow = dy * dstSize;
+        for (let dx = 0; dx < dstSize; dx += 1) {
+            const sx = clamp((dx + 0.5) * scale - 0.5, 0, maxSrc);
+            const x0 = Math.floor(sx);
+            const x1 = x0 < maxSrc ? x0 + 1 : maxSrc;
+            const fx = sx - x0;
+            const wx0 = 1 - fx;
+            const w00 = wx0 * wy0;
+            const w10 = fx * wy0;
+            const w01 = wx0 * fy;
+            const w11 = fx * fy;
+            const p00 = (row0 + x0) * 4;
+            const p10 = (row0 + x1) * 4;
+            const p01 = (row1 + x0) * 4;
+            const p11 = (row1 + x1) * 4;
+            const dp = (dstRow + dx) * 4;
+            out[dp] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11);
+            out[dp + 1] = Math.round(
+                src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11,
+            );
+            out[dp + 2] = Math.round(
+                src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11,
+            );
+            out[dp + 3] = Math.round(
+                src[p00 + 3] * w00 + src[p10 + 3] * w10 + src[p01 + 3] * w01 + src[p11 + 3] * w11,
+            );
         }
     }
-    zeroFourCorners(rgba, width, height);
+    return out;
 }
 
 function copyCropWindowStraight(
@@ -772,15 +810,41 @@ export function renderNaturalBubbleSticker(
         return null;
     }
 
-    const loadedGrid = wasm.modelInputSize();
-    const hasUsableNeuralModel =
-        (loadedGrid === 256 || loadedGrid === 320) && modelRgba.byteLength >= loadedGrid * loadedGrid * 4;
-    let gridSize = hasUsableNeuralModel ? loadedGrid : MABM_INPUT_SIZE;
-    if (modelRgba.byteLength < gridSize * gridSize * 4) {
+    const inputGridSize =
+        roi.modelSize === 320 || (roi.modelSize === undefined && modelRgba.byteLength === 320 * 320 * 4)
+            ? 320
+            : MABM_INPUT_SIZE;
+    if (modelRgba.byteLength < inputGridSize * inputGridSize * 4) {
         return null;
     }
 
-    const validBounds = computeModelValidPageBounds(roi, gridSize);
+    const loadedGrid = wasm.modelInputSize();
+    const hasUsableNeuralModel =
+        (loadedGrid === 256 || loadedGrid === 320) && loadedGrid === inputGridSize;
+
+    let gridSize = inputGridSize;
+    let activeModelRgba: Uint8ClampedArray | Uint8Array = modelRgba;
+    let activeTapX = roi.tapModelX;
+    let activeTapY = roi.tapModelY;
+    let activeRoi: NaturalStickerRoi = roi;
+
+    const switchToClassic256Grid = (): ModelValidPageBounds => {
+        if (gridSize !== MABM_INPUT_SIZE) {
+            const scale = MABM_INPUT_SIZE / gridSize;
+            activeModelRgba = downsampleSquareRgba(modelRgba, gridSize, MABM_INPUT_SIZE);
+            activeTapX = clamp(roi.tapModelX * scale, 0, MABM_INPUT_SIZE - 1);
+            activeTapY = clamp(roi.tapModelY * scale, 0, MABM_INPUT_SIZE - 1);
+            gridSize = MABM_INPUT_SIZE;
+            activeRoi = {
+                ...roi,
+                modelSize: MABM_INPUT_SIZE,
+                tapModelX: activeTapX,
+                tapModelY: activeTapY,
+            };
+        }
+        return computeModelValidPageBounds(activeRoi, MABM_INPUT_SIZE);
+    };
+
     let probSticker: Float32Array;
     let probRim: Float32Array | null = null;
     let usedNeuralModel = false;
@@ -799,49 +863,65 @@ export function renderNaturalBubbleSticker(
                 ? input.cachedProbRim
                 : null;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
+    } else if (
+        !hasUsableNeuralModel &&
+        input.cachedProbSticker &&
+        input.cachedGridSize === MABM_INPUT_SIZE &&
+        input.cachedProbSticker.length === MABM_INPUT_SIZE * MABM_INPUT_SIZE &&
+        hasOnlyFiniteValues(input.cachedProbSticker)
+    ) {
+        switchToClassic256Grid();
+        probSticker = input.cachedProbSticker;
+        probRim =
+            input.cachedProbRim &&
+            input.cachedProbRim.length === MABM_INPUT_SIZE * MABM_INPUT_SIZE &&
+            hasOnlyFiniteValues(input.cachedProbRim)
+                ? input.cachedProbRim
+                : null;
+        usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (hasUsableNeuralModel) {
-        const tensor = wasm.buildMicroUNetInputRgba(modelRgba, gridSize, roi.tapModelX, roi.tapModelY, false);
+        const tensor = wasm.buildMicroUNetInputRgba(activeModelRgba, gridSize, activeTapX, activeTapY, false);
         const dual = wasm.forwardDual(tensor);
         if (hasOnlyFiniteValues(dual.sticker) && (!dual.ownRim || hasOnlyFiniteValues(dual.ownRim))) {
             probSticker = dual.sticker;
             probRim = dual.ownRim;
             usedNeuralModel = true;
         } else {
-            gridSize = MABM_INPUT_SIZE;
+            const classicValid = switchToClassic256Grid();
             probSticker = wasm.classicFallbackMaskClipped(
-                modelRgba,
-                roi.tapModelX,
-                roi.tapModelY,
-                computeModelValidPageBounds(roi, MABM_INPUT_SIZE),
+                activeModelRgba,
+                activeTapX,
+                activeTapY,
+                classicValid,
                 false,
             );
             probRim = null;
             usedNeuralModel = false;
         }
     } else {
-        gridSize = MABM_INPUT_SIZE;
+        const classicValid = switchToClassic256Grid();
         probSticker = wasm.classicFallbackMaskClipped(
-            modelRgba,
-            roi.tapModelX,
-            roi.tapModelY,
-            validBounds,
+            activeModelRgba,
+            activeTapX,
+            activeTapY,
+            classicValid,
             false,
         );
         probRim = null;
         usedNeuralModel = false;
     }
 
-    const stage3Valid = computeModelValidPageBounds(roi, gridSize);
+    const stage3Valid = computeModelValidPageBounds(activeRoi, gridSize);
     const stage3Margin = Math.max(2, Math.round((3 * gridSize) / 256));
     const stage3 = wasm.extractTightBubbleBoundsClipped({
         probSticker,
         probRim,
-        guideRgba: modelRgba,
+        guideRgba: activeModelRgba,
         size: gridSize,
         invertLuma: false,
         isDarkBubble: input.bubbleKind === 'dark' ? 1 : 2,
-        tapX: roi.tapModelX,
-        tapY: roi.tapModelY,
+        tapX: activeTapX,
+        tapY: activeTapY,
         probThreshold: 0.45,
         marginPx: stage3Margin,
         suppressForeign: true,
@@ -858,7 +938,14 @@ export function renderNaturalBubbleSticker(
 
     if (!stage3Accepted || !stage3) {
         if (input.allowManualFallback === true) {
-            return renderManualRoundedCapsuleSticker(input, gridSize, stage3Valid, usedNeuralModel, probSticker, probRim);
+            return renderManualRoundedCapsuleSticker(
+                activeRoi === roi ? input : { ...input, roi: activeRoi },
+                gridSize,
+                stage3Valid,
+                usedNeuralModel,
+                probSticker,
+                probRim,
+            );
         }
         return null;
     }
@@ -868,17 +955,17 @@ export function renderNaturalBubbleSticker(
         const bubbleCenter =
             input.bubbleCenter !== undefined
                 ? input.bubbleCenter
-                : typeof roi.bubbleCenterX === 'number' &&
-                    Number.isFinite(roi.bubbleCenterX) &&
-                    typeof roi.bubbleCenterY === 'number' &&
-                    Number.isFinite(roi.bubbleCenterY)
-                  ? { x: roi.bubbleCenterX, y: roi.bubbleCenterY }
+                : typeof activeRoi.bubbleCenterX === 'number' &&
+                    Number.isFinite(activeRoi.bubbleCenterX) &&
+                    typeof activeRoi.bubbleCenterY === 'number' &&
+                    Number.isFinite(activeRoi.bubbleCenterY)
+                  ? { x: activeRoi.bubbleCenterX, y: activeRoi.bubbleCenterY }
                   : null;
         const expandRoi = computeExpandedNaturalStickerRoi(
-            roi,
+            activeRoi,
             stage3,
-            roi.pageWidth,
-            roi.pageHeight,
+            activeRoi.pageWidth,
+            activeRoi.pageHeight,
             bubbleCenter,
             gridSize,
         );
@@ -965,12 +1052,11 @@ export function renderNaturalBubbleSticker(
 
     let outRgba: Uint8ClampedArray;
     if (!useColorFilter && !useTint) {
-        // Fast path: single C++17 WASM Stage-4 + drop-shadow pass, then unpremultiply for ImageData.
+        // Fast path: single C++17 WASM Stage-4 + drop-shadow pass (returns straight-alpha RGBA with 4 cleared corners).
         outRgba = wasm.applyGuidedStickerCutoutDualClipped({
             ...baseCutoutParams,
             dropShadow: shadowEnabled,
         });
-        unpremultiplyInPlace(outRgba, cropW, cropH);
     } else {
         // Rev44-P1-2: Compute uncolored Stage-4 foreground alpha (and optional C++ shadow alpha)
         // in WASM, then apply colorFilter / rgbaTint strictly to foreground pixels (never shadow).

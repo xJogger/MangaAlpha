@@ -380,6 +380,11 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
         if (request.seed) {
             const seed = wasm.detectLocalSeedRgba(rgba, width, height, request.seed.x, request.seed.y, {
                 allowFallback: request.seed.allowFallback === true,
+                scoreThreshold: options.scoreThreshold,
+                allowSilent: options.allowSilent === true,
+                invertLuma: options.invertLuma === true,
+                referencePageArea: options.referencePageArea,
+                physicalEdgeMask: options.physicalEdgeMask,
             });
             workerScope.postMessage({
                 id: request.id,
@@ -399,6 +404,8 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
             roiH: options.roiH,
             scoreThreshold: options.scoreThreshold,
             maxCandidates: options.maxCandidates,
+            referencePageArea: options.referencePageArea,
+            physicalEdgeMask: options.physicalEdgeMask,
         });
         workerScope.postMessage({
             id: request.id,

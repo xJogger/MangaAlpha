@@ -44,8 +44,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
 
 /**
  * Architectural invariants & contract gate suite for Android v4.3.0 manga filter
@@ -317,12 +320,23 @@ class AndroidInvariantsGateTest {
             assertFalse("$coreName must forbid vfmaq_f32 for ARMv7 Cortex-A9 safety", codeOnly.contains("vfmaq_f32"))
         }
 
-        // 5. E-ink flavor & shared main assets MUST contain zero .mabm weights; standard flavor owns the 221,508 B v2 .mabm.
+        // 5. E-ink flavor & shared main assets MUST contain zero .mabm weights; standard flavor owns a valid arch=2/3 .mabm.
         assertEquals("bubble_micro_unet_v2.mabm", BubbleDetectorNative.MICRO_UNET_ASSET_NAME)
-        assertEquals(221_508, BubbleDetectorNative.MICRO_UNET_EXPECTED_BYTES)
+        assertEquals(64, BubbleDetectorNative.MICRO_UNET_MIN_BYTES)
+        assertTrue(
+            "MICRO_UNET_MAX_BYTES must accommodate both arch=2 and arch=3 models",
+            BubbleDetectorNative.MICRO_UNET_MAX_BYTES >= 221_508,
+        )
         val standardMabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v2.mabm")
         assertTrue("standard flavor must bundle bubble_micro_unet_v2.mabm", standardMabm.isFile)
-        assertEquals(221_508L, standardMabm.length())
+        val mabmBytes = standardMabm.readBytes()
+        assertTrue(
+            "standard .mabm size ${mabmBytes.size} out of bounds [${BubbleDetectorNative.MICRO_UNET_MIN_BYTES}, ${BubbleDetectorNative.MICRO_UNET_MAX_BYTES}]",
+            mabmBytes.size in BubbleDetectorNative.MICRO_UNET_MIN_BYTES..BubbleDetectorNative.MICRO_UNET_MAX_BYTES,
+        )
+        validateMabmAssetHeaderAndCrc(mabmBytes, standardMabm.name)
+        // Exercise the dynamic arch=3 (320x320, dual-head) header + CRC32 validator branch directly.
+        validateMabmAssetHeaderAndCrc(buildSyntheticArch3Mabm(inputSize = 320, nBot = 4, outChannels = 2), "synthetic_arch3_320")
         val legacyV1Mabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
         assertFalse("legacy bubble_micro_unet_v1.mabm must be removed", legacyV1Mabm.exists())
         for (forbiddenDirRel in listOf("app/src/eink/assets", "app/src/main/assets")) {
@@ -618,6 +632,142 @@ class AndroidInvariantsGateTest {
             activityKt.contains("dispatchBubbleBackdropLongPress(") &&
                 activityKt.contains("resolveBubbleUnavailableReason("),
         )
+    }
+
+    private fun validateMabmAssetHeaderAndCrc(bytes: ByteArray, label: String) {
+        assertTrue("$label must be at least 64 bytes", bytes.size >= 64)
+        assertEquals("$label magic[0] must be 'M'", 'M'.code.toByte(), bytes[0])
+        assertEquals("$label magic[1] must be 'A'", 'A'.code.toByte(), bytes[1])
+        assertEquals("$label magic[2] must be 'B'", 'B'.code.toByte(), bytes[2])
+        assertEquals("$label magic[3] must be 'M'", 'M'.code.toByte(), bytes[3])
+
+        val header = ByteBuffer.wrap(bytes, 0, 64).order(ByteOrder.LITTLE_ENDIAN)
+        val version = header.getInt(4).toLong() and 0xFFFF_FFFFL
+        val archId = header.getInt(8).toLong() and 0xFFFF_FFFFL
+        val inputSize = header.getInt(12).toLong() and 0xFFFF_FFFFL
+        val weightCount = header.getInt(16).toLong() and 0xFFFF_FFFFL
+        val biasCount = header.getInt(20).toLong() and 0xFFFF_FFFFL
+        val headerCrc32 = header.getInt(24).toLong() and 0xFFFF_FFFFL
+
+        assertEquals("$label must use MABM version 2", 2L, version)
+
+        val crc = CRC32().apply { update(bytes, 64, bytes.size - 64) }.value
+        assertEquals("$label payload CRC32 mismatch", headerCrc32, crc)
+
+        when (archId) {
+            2L -> {
+                assertEquals("$label arch=2 inputSize must be 256", 256L, inputSize)
+                assertEquals("$label arch=2 weightCount mismatch", 106_512L, weightCount)
+                assertEquals("$label arch=2 biasCount mismatch", 2_105L, biasCount)
+                assertEquals("$label arch=2 exact file length must be 221,508 B", 221_508L, bytes.size.toLong())
+            }
+            3L -> {
+                assertTrue(
+                    "$label arch=3 inputSize must be 256 or 320, got $inputSize",
+                    inputSize == 256L || inputSize == 320L,
+                )
+                val c0 = header.getShort(28).toInt() and 0xFFFF
+                val c1 = header.getShort(30).toInt() and 0xFFFF
+                val c2 = header.getShort(32).toInt() and 0xFFFF
+                val c3 = header.getShort(34).toInt() and 0xFFFF
+                val cb = header.getShort(36).toInt() and 0xFFFF
+                val nBot = header.getShort(38).toInt() and 0xFFFF
+                val cr = header.getShort(40).toInt() and 0xFFFF
+                val outChannels = header.getShort(42).toInt() and 0xFFFF
+                for (i in 44 until 64) {
+                    assertEquals("$label arch=3 reserved header byte[$i] must be 0", 0.toByte(), bytes[i])
+                }
+                for (ch in listOf(c0, c1, c2, c3, cb, cr)) {
+                    assertTrue("$label arch=3 invalid channel width $ch", ch in 2..1024 && (ch and 1) == 0)
+                }
+                assertTrue("$label arch=3 nBot must be 3 or 4, got $nBot", nBot == 3 || nBot == 4)
+                assertTrue("$label arch=3 outChannels must be 1 or 2, got $outChannels", outChannels == 1 || outChannels == 2)
+
+                val (expectedW, expectedB, expectedBytes) = computeArch3MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels)
+                assertEquals("$label arch=3 weightCount mismatch", expectedW, weightCount)
+                assertEquals("$label arch=3 biasCount mismatch", expectedB, biasCount)
+                assertEquals("$label arch=3 dynamic byte length mismatch", expectedBytes, bytes.size.toLong())
+            }
+            else -> error("$label unsupported MABM archId=$archId (expected 2 or 3)")
+        }
+    }
+
+    private fun computeArch3MabmSpec(
+        c0: Int,
+        c1: Int,
+        c2: Int,
+        c3: Int,
+        cb: Int,
+        nBot: Int,
+        cr: Int,
+        outChannels: Int,
+    ): Triple<Long, Long, Long> {
+        var w = 4L * c0 * 9L
+        var b = c0.toLong()
+        fun dsConv(ic: Int, oc: Int) {
+            w += ic.toLong() * (9L + oc.toLong())
+            b += ic.toLong() + oc.toLong()
+        }
+        fun dsRes(ch: Int) {
+            w += ch.toLong() * (9L + ch.toLong())
+            b += 2L * ch.toLong()
+        }
+        dsRes(c0)
+        dsConv(c0, c1)
+        dsRes(c1)
+        dsConv(c1, c2)
+        dsRes(c2)
+        dsConv(c2, c3)
+        dsRes(c3)
+        dsConv(c3, cb)
+        repeat(nBot) { dsRes(cb) }
+        dsConv(cb + c3, c3)
+        dsConv(c3 + c2, c2)
+        dsConv(c2 + c1, c1)
+        w += (c1 + c0 + 4).toLong() * cr.toLong()
+        b += cr.toLong()
+        dsRes(cr)
+        dsRes(cr)
+        w += cr.toLong() * outChannels.toLong()
+        b += outChannels.toLong()
+        val fileBytes = 64L + w * 2L + b * 4L
+        return Triple(w, b, fileBytes)
+    }
+
+    private fun buildSyntheticArch3Mabm(
+        inputSize: Int,
+        c0: Int = 16,
+        c1: Int = 24,
+        c2: Int = 48,
+        c3: Int = 96,
+        cb: Int = 128,
+        nBot: Int = 3,
+        cr: Int = 24,
+        outChannels: Int = 2,
+    ): ByteArray {
+        val (w, b, totalBytes) = computeArch3MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels)
+        val out = ByteArray(totalBytes.toInt())
+        out[0] = 'M'.code.toByte()
+        out[1] = 'A'.code.toByte()
+        out[2] = 'B'.code.toByte()
+        out[3] = 'M'.code.toByte()
+        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(4, 2)
+        buf.putInt(8, 3)
+        buf.putInt(12, inputSize)
+        buf.putInt(16, w.toInt())
+        buf.putInt(20, b.toInt())
+        buf.putShort(28, c0.toShort())
+        buf.putShort(30, c1.toShort())
+        buf.putShort(32, c2.toShort())
+        buf.putShort(34, c3.toShort())
+        buf.putShort(36, cb.toShort())
+        buf.putShort(38, nBot.toShort())
+        buf.putShort(40, cr.toShort())
+        buf.putShort(42, outChannels.toShort())
+        val crc = CRC32().apply { update(out, 64, out.size - 64) }.value
+        buf.putInt(24, crc.toInt())
+        return out
     }
 
     private fun stripCLikeComments(src: String): String = src

@@ -102,6 +102,12 @@ struct BubbleDetectConfigC {
     int32_t roiY;
     int32_t roiW;
     int32_t roiH;
+    /** Optional external reference page area in source pixel space (> 0 overrides computed ref area). */
+    float refPageArea;
+    /** Non-zero activates physEdgeMask override (0..0x0F bitmask of physical page borders on source). */
+    uint8_t hasPhysEdgeMask;
+    /** Optional external physical page-edge bitmask (bit0=L, bit1=R, bit2=T, bit3=B). */
+    uint8_t physEdgeMask;
 };
 
 /**
@@ -126,6 +132,12 @@ struct BubbleLocalConfigC {
     uint8_t allowFallback;
     /** Non-zero inverts grayscale polarity (255 - luma) during fused sampling. */
     uint8_t invertLuma;
+    /** Optional external reference page area in source pixel space (> 0 overrides computed ref area). */
+    float refPageArea;
+    /** Non-zero activates physEdgeMask override (0..0x0F bitmask of physical page borders on source). */
+    uint8_t hasPhysEdgeMask;
+    /** Optional external physical page-edge bitmask (bit0=L, bit1=R, bit2=T, bit3=B). */
+    uint8_t physEdgeMask;
 };
 
 static inline BubbleDetectConfigC bubbleDetectConfigDefault(void) {
@@ -141,6 +153,9 @@ static inline BubbleDetectConfigC bubbleDetectConfigDefault(void) {
     cfg.roiY = 0;
     cfg.roiW = 0;
     cfg.roiH = 0;
+    cfg.refPageArea = 0.0f;
+    cfg.hasPhysEdgeMask = 0u;
+    cfg.physEdgeMask = 0u;
     return cfg;
 }
 
@@ -155,6 +170,9 @@ static inline BubbleLocalConfigC bubbleLocalConfigDefault(void) {
     cfg.allowSilent = 0;
     cfg.allowFallback = 0;
     cfg.invertLuma = 0;
+    cfg.refPageArea = 0.0f;
+    cfg.hasPhysEdgeMask = 0u;
+    cfg.physEdgeMask = 0u;
     return cfg;
 }
 

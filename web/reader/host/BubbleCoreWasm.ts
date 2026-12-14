@@ -99,6 +99,29 @@ export interface BubbleWasmExports {
         outRects6Ptr: number,
         outCountPtr: number,
     ): number;
+    ma_detect_bubbles_rgba_with_context(
+        rgbaPtr: number,
+        w: number,
+        h: number,
+        stride: number,
+        logicalW: number,
+        logicalH: number,
+        maxWorkingSide: number,
+        readingDirection: number,
+        allowSilent: number,
+        invertLuma: number,
+        enableBanding: number,
+        roiX: number,
+        roiY: number,
+        roiW: number,
+        roiH: number,
+        scoreThreshold: number,
+        refPageArea: number,
+        physEdgeMask: number,
+        maxOut: number,
+        outRects6Ptr: number,
+        outCountPtr: number,
+    ): number;
     ma_detect_local_seed_rgba(
         rgbaPtr: number,
         w: number,
@@ -106,6 +129,20 @@ export interface BubbleWasmExports {
         stride: number,
         tapX: number,
         tapY: number,
+        outRect5Ptr: number,
+    ): number;
+    ma_detect_local_seed_rgba_ex(
+        rgbaPtr: number,
+        w: number,
+        h: number,
+        stride: number,
+        tapX: number,
+        tapY: number,
+        scoreThreshold: number,
+        allowSilent: number,
+        invertLuma: number,
+        refPageArea: number,
+        physEdgeMask: number,
         outRect5Ptr: number,
     ): number;
     ma_unet_model_load(dataPtr: number, sizeBytes: number): number;
@@ -229,10 +266,17 @@ export interface WasmDetectBubblesOptions {
     roiH?: number;
     scoreThreshold?: number;
     maxCandidates?: number;
+    referencePageArea?: number;
+    physicalEdgeMask?: number;
 }
 
 export interface WasmDetectLocalSeedOptions {
     allowFallback?: boolean;
+    scoreThreshold?: number;
+    allowSilent?: boolean;
+    invertLuma?: boolean;
+    referencePageArea?: number;
+    physicalEdgeMask?: number;
 }
 
 export interface WasmModelInfo {
@@ -355,7 +399,9 @@ function assertWasmExports(raw: WebAssembly.Exports): BubbleWasmExports {
         'ma_wasm_heap_used_bytes',
         'ma_detect_bubbles_rgba',
         'ma_detect_bubbles_rgba_ex',
+        'ma_detect_bubbles_rgba_with_context',
         'ma_detect_local_seed_rgba',
+        'ma_detect_local_seed_rgba_ex',
         'ma_unet_model_load',
         'ma_unet_model_free',
         'ma_unet_model_input_size',
@@ -571,11 +617,23 @@ export class BubbleCoreWasm {
             typeof options.scoreThreshold === 'number' && Number.isFinite(options.scoreThreshold)
                 ? options.scoreThreshold
                 : 0;
+        const refPageArea =
+            typeof options.referencePageArea === 'number' &&
+            Number.isFinite(options.referencePageArea) &&
+            options.referencePageArea > 0
+                ? options.referencePageArea
+                : 0;
+        const physEdgeMask =
+            typeof options.physicalEdgeMask === 'number' &&
+            Number.isFinite(options.physicalEdgeMask) &&
+            options.physicalEdgeMask >= 0
+                ? Math.floor(options.physicalEdgeMask) & 0x0f
+                : -1;
 
         return this.withAlloc([rgbaBytes, maxOut * 6 * 4, 4], ([rgbaPtr, outRectsPtr, outCountPtr]) => {
             this.writeU8(rgbaPtr, rgba, rgbaBytes);
             const status = this.checkStatus(
-                this.exports.ma_detect_bubbles_rgba_ex(
+                this.exports.ma_detect_bubbles_rgba_with_context(
                     rgbaPtr,
                     w,
                     h,
@@ -592,11 +650,13 @@ export class BubbleCoreWasm {
                     roiW,
                     roiH,
                     scoreThreshold,
+                    refPageArea,
+                    physEdgeMask,
                     maxOut,
                     outRectsPtr,
                     outCountPtr,
                 ),
-                'ma_detect_bubbles_rgba_ex',
+                'ma_detect_bubbles_rgba_with_context',
             );
             if (status !== BUBBLE_STATUS_OK) return [];
 
@@ -639,11 +699,45 @@ export class BubbleCoreWasm {
         const rgbaBytes = w * h * 4;
         if (rgba.byteLength < rgbaBytes) return null;
 
+        const scoreThreshold =
+            typeof options.scoreThreshold === 'number' &&
+            Number.isFinite(options.scoreThreshold) &&
+            options.scoreThreshold > 0
+                ? options.scoreThreshold
+                : 0;
+        const allowSilent = options.allowSilent === true ? 1 : 0;
+        const invertLuma = options.invertLuma === true ? 1 : 0;
+        const refPageArea =
+            typeof options.referencePageArea === 'number' &&
+            Number.isFinite(options.referencePageArea) &&
+            options.referencePageArea > 0
+                ? options.referencePageArea
+                : 0;
+        const physEdgeMask =
+            typeof options.physicalEdgeMask === 'number' &&
+            Number.isFinite(options.physicalEdgeMask) &&
+            options.physicalEdgeMask >= 0
+                ? Math.floor(options.physicalEdgeMask) & 0x0f
+                : -1;
+
         const statusAndCand = this.withAlloc([rgbaBytes, 5 * 4], ([rgbaPtr, outRect5Ptr]) => {
             this.writeU8(rgbaPtr, rgba, rgbaBytes);
             const status = this.checkStatus(
-                this.exports.ma_detect_local_seed_rgba(rgbaPtr, w, h, w * 4, tapX, tapY, outRect5Ptr),
-                'ma_detect_local_seed_rgba',
+                this.exports.ma_detect_local_seed_rgba_ex(
+                    rgbaPtr,
+                    w,
+                    h,
+                    w * 4,
+                    tapX,
+                    tapY,
+                    scoreThreshold,
+                    allowSilent,
+                    invertLuma,
+                    refPageArea,
+                    physEdgeMask,
+                    outRect5Ptr,
+                ),
+                'ma_detect_local_seed_rgba_ex',
             );
             if (status !== BUBBLE_STATUS_OK) {
                 return { status, candidate: null as BubbleCandidate | null };
@@ -859,9 +953,9 @@ export class BubbleCoreWasm {
     /**
      * Executes C++17 Stage-4 (Fast Guided Filter r=4, Guardrail B-1 selective r=1 sharp rescue,
      * Guardrail B-2 equal-luma fgFloor, R10 dynamic spike shaving, AA-preserving hole fill,
-     * premultiplied foreground alpha, and optional 3-pass O(1) contour drop-shadow compositing).
+     * and optional 3-pass O(1) contour drop-shadow compositing into straight-alpha output).
      *
-     * Returns premultiplied RGBA bytes (`cropW * cropH * 4`).
+     * Returns straight-alpha RGBA bytes (`cropW * cropH * 4`) with all 4 corners cleared.
      */
     public applyGuidedStickerCutoutDualClipped(params: WasmGuidedCutoutDualParams): Uint8ClampedArray {
         const srcW = Math.floor(params.srcW);
@@ -1056,7 +1150,7 @@ export async function loadBubbleCoreWasmFromUrl(wasmUrl: string): Promise<Bubble
     const response = await fetch(wasmUrl, {
         method: 'GET',
         credentials: 'same-origin',
-        cache: 'force-cache',
+        cache: 'default',
     });
     return instantiateBubbleCoreWasmFromResponse(response);
 }

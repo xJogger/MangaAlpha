@@ -129,7 +129,7 @@ export function loadBubbleModelAsset(): Promise<Uint8Array | null> {
             const response = await fetch(targetUrl, {
                 method: 'GET',
                 credentials: 'same-origin',
-                cache: 'force-cache',
+                cache: 'default',
             });
             if (!response.ok) return null;
             const buffer = await response.arrayBuffer();
@@ -172,7 +172,7 @@ export function loadBubbleWasmAsset(): Promise<Uint8Array | null> {
             const response = await fetch(targetUrl, {
                 method: 'GET',
                 credentials: 'same-origin',
-                cache: 'force-cache',
+                cache: 'default',
             });
             if (!response.ok) return null;
             const buffer = await response.arrayBuffer();
