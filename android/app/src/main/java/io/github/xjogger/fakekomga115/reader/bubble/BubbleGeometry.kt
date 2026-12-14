@@ -507,15 +507,15 @@ internal object BubbleGeometry {
     }
 
     /**
-     * Stage-2 (R3) inner-wall hit expansion: when Pass-1's 256x256 mask touches any inner wall
-     * (`minX <= 6`, `minY <= 6`, `maxX >= 249`, or `maxY >= 249`) that is NOT flush with a real
-     * physical page edge:
-     * - Single-wall hit on an axis: shifts `18%` (`0.18 * oldSpan`) toward the hit wall and
-     *   expands `1.46x`.
+     * Stage-2 (R6) anchored inner-wall hit expansion: when a mask on grid `[0, modelSize)` touches
+     * any inner wall (`minX <= wallMargin`, `maxX >= modelSize - 1 - wallMargin`, etc., where
+     * `wallMargin = floor(6 * modelSize / 256 + 0.5)`) that is NOT flush with a real physical page edge:
+     * - Single-wall hit on an axis: anchors the non-hit mask edge at `maskEdge ± 0.14 * oldSpan`
+     *   and expands `1.60x` (when neither axis is dual-wall).
      * - Opposite dual-wall hit on the same axis (`(hitLeft && hitRight)` or `(hitTop && hitBottom)`):
-     *   expands `1.65x` and pulls that axis's center `40%` toward [bubbleCenterX]/[bubbleCenterY]
+     *   expands `1.72x` and pulls that axis's center `40%` toward [bubbleCenterX]/[bubbleCenterY]
      *   (`0.60 * roiCenter + 0.40 * bubbleCenter`, preserving `roiCenter` if not supplied); any
-     *   other axis with a single-wall hit still shifts `0.18 * oldSpan`.
+     *   other axis with a single-wall hit still anchors its non-hit mask edge at `± 0.14 * oldSpan`.
      *
      * Returns `null` when no non-physical-edge wall was hit or no meaningful expansion/recenter is possible.
      */
@@ -529,25 +529,35 @@ internal object BubbleGeometry {
         effectiveH: Int,
         bubbleCenterX: Float = Float.NaN,
         bubbleCenterY: Float = Float.NaN,
+        modelSize: Int = BubbleDetectorNative.MASK_SIDE,
     ): RectF? {
         if (effectiveW <= 0 || effectiveH <= 0) return null
         val oldSpan = max(roiEffective.width(), roiEffective.height())
         if (!oldSpan.isFinite() || oldSpan <= 0f) return null
 
+        val safeModelSize = if (modelSize > 0) modelSize else BubbleDetectorNative.MASK_SIDE
+        val wallMargin = floor(6.0 * safeModelSize / 256.0 + 0.5).toInt()
         val effWf = effectiveW.toFloat()
         val effHf = effectiveH.toFloat()
         val pageEdgeEps = max(4f, 0.015f * min(effectiveW, effectiveH).toFloat())
-        val hitLeft = minX <= 6 && roiEffective.left > pageEdgeEps
-        val hitRight = maxX >= 249 && roiEffective.right < effWf - pageEdgeEps
-        val hitTop = minY <= 6 && roiEffective.top > pageEdgeEps
-        val hitBottom = maxY >= 249 && roiEffective.bottom < effHf - pageEdgeEps
+        val hitLeft = minX <= wallMargin && roiEffective.left > pageEdgeEps
+        val hitRight = maxX >= safeModelSize - 1 - wallMargin && roiEffective.right < effWf - pageEdgeEps
+        val hitTop = minY <= wallMargin && roiEffective.top > pageEdgeEps
+        val hitBottom = maxY >= safeModelSize - 1 - wallMargin && roiEffective.bottom < effHf - pageEdgeEps
 
         if (!hitLeft && !hitRight && !hitTop && !hitBottom) return null
 
         val dualX = hitLeft && hitRight
         val dualY = hitTop && hitBottom
+        val expandMul = if (dualX || dualY) 1.72f else 1.60f
+        val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
+        val newSpan = (oldSpan * expandMul).coerceIn(oldSpan, maxPageSpan)
+        val half = newSpan * 0.5f
+
         val roiCx = roiEffective.centerX()
         val roiCy = roiEffective.centerY()
+        val scaleX = roiEffective.width() / safeModelSize.toFloat()
+        val scaleY = roiEffective.height() / safeModelSize.toFloat()
 
         val targetCx = when {
             dualX -> if (bubbleCenterX.isFinite()) {
@@ -555,8 +565,14 @@ internal object BubbleGeometry {
             } else {
                 roiCx
             }
-            hitLeft -> roiCx - 0.18f * oldSpan
-            hitRight -> roiCx + 0.18f * oldSpan
+            hitLeft -> {
+                val maskRightEff = roiEffective.left + maxX * scaleX
+                (maskRightEff + 0.14f * oldSpan) - half
+            }
+            hitRight -> {
+                val maskLeftEff = roiEffective.left + minX * scaleX
+                (maskLeftEff - 0.14f * oldSpan) + half
+            }
             else -> roiCx
         }
         val targetCy = when {
@@ -565,21 +581,23 @@ internal object BubbleGeometry {
             } else {
                 roiCy
             }
-            hitTop -> roiCy - 0.18f * oldSpan
-            hitBottom -> roiCy + 0.18f * oldSpan
+            hitTop -> {
+                val maskBottomEff = roiEffective.top + maxY * scaleY
+                (maskBottomEff + 0.14f * oldSpan) - half
+            }
+            hitBottom -> {
+                val maskTopEff = roiEffective.top + minY * scaleY
+                (maskTopEff - 0.14f * oldSpan) + half
+            }
             else -> roiCy
         }
 
-        val expandMul = if (dualX || dualY) 1.65f else 1.46f
-        val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
-        val newSpan = (oldSpan * expandMul).coerceIn(oldSpan, maxPageSpan)
         val newCx = targetCx.coerceIn(0f, effWf)
         val newCy = targetCy.coerceIn(0f, effHf)
         if (newSpan <= oldSpan + 1f && abs(newCx - roiCx) < 1e-3f && abs(newCy - roiCy) < 1e-3f) {
             return null
         }
 
-        val half = newSpan * 0.5f
         return RectF(newCx - half, newCy - half, newCx + half, newCy + half)
     }
 
@@ -824,19 +842,37 @@ internal object BubbleGeometry {
 
     /**
      * Computes the physical page's valid pixel bounds `[left, right) x [top, bottom)` in the
-     * `256 x 256` adaptive ROI mask space (`[0, 0, 256, 256]` when [roiRect] does not exceed
-     * `[0, effectiveW] x [0, effectiveH]`).
+     * `modelSize x modelSize` adaptive ROI mask space (`[0, 0, modelSize, modelSize]` when [roiRect]
+     * does not exceed `[0, effectiveW] x [0, effectiveH]`).
+     */
+    fun computeValidMaskBounds(
+        roiRect: RectF,
+        effectiveW: Int,
+        effectiveH: Int,
+        modelSize: Int = BubbleDetectorNative.MASK_SIDE,
+    ): Rect {
+        val side = if (modelSize > 0) modelSize else BubbleDetectorNative.MASK_SIDE
+        return computeValidRectInCanvas(
+            canvasRectEffective = roiRect,
+            effectiveW = effectiveW,
+            effectiveH = effectiveH,
+            canvasW = side,
+            canvasH = side,
+        )
+    }
+
+    /**
+     * Backward-compatible 256x256 wrapper delegating to [computeValidMaskBounds].
      */
     fun computeValidMaskBounds256(
         roiRect: RectF,
         effectiveW: Int,
         effectiveH: Int,
-    ): Rect = computeValidRectInCanvas(
-        canvasRectEffective = roiRect,
+    ): Rect = computeValidMaskBounds(
+        roiRect = roiRect,
         effectiveW = effectiveW,
         effectiveH = effectiveH,
-        canvasW = BubbleDetectorNative.MASK_SIDE,
-        canvasH = BubbleDetectorNative.MASK_SIDE,
+        modelSize = BubbleDetectorNative.MASK_SIDE,
     )
 
     /**

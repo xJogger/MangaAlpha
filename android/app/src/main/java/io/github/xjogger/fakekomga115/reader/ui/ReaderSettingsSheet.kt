@@ -173,6 +173,7 @@ internal fun ReaderSettingsSheet(
     onBubbleConfigChange: ((ReaderBubbleConfig) -> Unit)? = null,
     onClearSeriesBubbleConfig: (() -> Unit)? = null,
     hasBubbleOverride: Boolean = false,
+    bubbleUnavailableReason: String? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
     val colorPreview = selectedTab == ReaderColorTab
@@ -205,6 +206,7 @@ internal fun ReaderSettingsSheet(
                     onBubbleConfigChange = onBubbleConfigChange,
                     onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
                     hasBubbleOverride = hasBubbleOverride,
+                    bubbleUnavailableReason = bubbleUnavailableReason,
                 )
             }
             ReaderColorTab -> {
@@ -543,6 +545,7 @@ private fun SettingBlocks.generalSettingsPage(
     onBubbleConfigChange: ((ReaderBubbleConfig) -> Unit)? = null,
     onClearSeriesBubbleConfig: (() -> Unit)? = null,
     hasBubbleOverride: Boolean = false,
+    bubbleUnavailableReason: String? = null,
 ) {
     if (!einkMode) choices("背景颜色", "background", config.background, ReaderBackground.entries, { it.label }, controls)
     choices("缩放采样", "downsampleFilter", config.downsampleFilter, DownsampleFilter.entries, { it.label }, controls)
@@ -574,6 +577,7 @@ private fun SettingBlocks.generalSettingsPage(
         onBubbleConfigChange = onBubbleConfigChange,
         onClearSeriesBubbleConfig = onClearSeriesBubbleConfig,
         hasBubbleOverride = hasBubbleOverride,
+        bubbleUnavailableReason = bubbleUnavailableReason,
     )
     toggle(if (einkMode) "自定义全刷间隔" else "墨水屏刷新消残影", "flashOnPageChange", config.flashOnPageChange, controls)
     if (config.flashOnPageChange) {
@@ -619,34 +623,50 @@ private fun SettingBlocks.bubbleSettingsBlocks(
     onBubbleConfigChange: ((ReaderBubbleConfig) -> Unit)?,
     onClearSeriesBubbleConfig: (() -> Unit)?,
     hasBubbleOverride: Boolean,
+    bubbleUnavailableReason: String? = null,
 ) {
     val safeBubble = bubbleConfig.sanitize()
+    val unavailable = bubbleUnavailableReason != null
+    val effectiveChecked = !unavailable && safeBubble.enabled
     val update: (ReaderBubbleConfig) -> Unit = { next ->
         onBubbleConfigChange?.invoke(next.sanitize())
     }
     add {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = if (unavailable) Modifier.alpha(0.45f) else Modifier,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 Modifier.weight(1f)
                     .heightIn(min = if (einkMode) 36.dp else 48.dp)
                     .toggleable(
-                        value = safeBubble.enabled,
+                        value = effectiveChecked,
+                        enabled = !unavailable,
                         role = Role.Switch,
                         onValueChange = { update(safeBubble.copy(enabled = it)) },
                     ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("气泡点击放大", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                SettingSwitch(safeBubble.enabled)
+                Column(Modifier.weight(1f)) {
+                    Text("气泡点击放大", style = MaterialTheme.typography.bodyMedium)
+                    if (bubbleUnavailableReason != null) {
+                        Text(
+                            bubbleUnavailableReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                SettingSwitch(effectiveChecked, enabled = !unavailable)
             }
-            if (controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
+            if (!unavailable && controls.perSeries && hasBubbleOverride && onClearSeriesBubbleConfig != null) {
                 if (einkMode) EinkButton("沿用全局", onClick = onClearSeriesBubbleConfig)
                 else ReaderTextButton(onClick = onClearSeriesBubbleConfig) { Text("沿用全局") }
             }
         }
     }
-    if (!safeBubble.enabled) return
+    if (unavailable || !safeBubble.enabled) return
     if (einkMode) {
         add { Text("气泡展示样式", style = MaterialTheme.typography.titleSmall) }
         BubbleDisplayStyle.entries.chunked(2).forEach { row ->

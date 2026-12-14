@@ -25,6 +25,8 @@ internal data class BubbleMaskPrediction(
     val area: Int,
     val usedMicroUNet: Boolean,
     val isDarkBubble: Boolean = false,
+    val rimMask: FloatArray? = null,
+    val gridSize: Int = BubbleDetectorNative.MASK_SIDE,
 )
 
 /**
@@ -41,7 +43,10 @@ internal object BubbleDetectorNative {
     private const val FLOATS_PER_BUBBLE = 6
     const val MICRO_UNET_ASSET_NAME = "bubble_micro_unet_v2.mabm"
     const val MICRO_UNET_EXPECTED_BYTES = 221_508
+    const val MICRO_UNET_MIN_BYTES = 64
+    const val MICRO_UNET_MAX_BYTES = 16 * 1024 * 1024
     const val MASK_SIDE = 256
+    const val MASK_SIDE_320 = 320
     const val MASK_PIXELS = MASK_SIDE * MASK_SIDE
 
     private val modelLoadAttempted = AtomicBoolean(false)
@@ -100,6 +105,12 @@ internal object BubbleDetectorNative {
 
     @Volatile
     internal var isMicroUNetLoadedOverrideForTest: Boolean? = null
+
+    @Volatile
+    internal var microUNetInputSizeOverrideForTest: Int? = null
+
+    @Volatile
+    internal var microUNetOutChannelsOverrideForTest: Int? = null
 
     @Volatile
     internal var predictMaskOverrideForTest: (
@@ -178,6 +189,34 @@ internal object BubbleDetectorNative {
     )? = null
 
     @Volatile
+    internal var applyGuidedCutoutDualOverrideForTest: (
+        (
+            guideUncoloredBitmap: Bitmap,
+            foregroundBitmap: Bitmap,
+            shadowBitmapOrNull: Bitmap?,
+            maskGrid: FloatArray,
+            rimMaskOrNull: FloatArray?,
+            gridSize: Int,
+            maskLeft: Float,
+            maskTop: Float,
+            maskRight: Float,
+            maskBottom: Float,
+            guardMarginPx: Int,
+            shadowOffsetY: Int,
+            shadowBlurRadius: Int,
+            einkMoatRadiusPx: Int,
+            einkBorderRadiusPx: Int,
+            einkMode: Boolean,
+            isDarkBubble: Boolean,
+            validX0: Int,
+            validY0: Int,
+            validX1: Int,
+            validY1: Int,
+            jobEpoch: Int,
+        ) -> Boolean
+    )? = null
+
+    @Volatile
     internal var releaseMicroUNetArenaOverrideForTest: (() -> Unit)? = null
 
     val isNativeAvailable: Boolean
@@ -193,6 +232,34 @@ internal object BubbleDetectorNative {
                 false
             } catch (_: LinkageError) {
                 false
+            }
+        }
+
+    /** Returns the loaded model's spatial side (`256` or `320`), or `0` when no model is loaded. */
+    val microUNetInputSize: Int
+        get() {
+            microUNetInputSizeOverrideForTest?.let { return it }
+            if (!isNativeAvailable) return 0
+            return try {
+                getMicroUNetInputSizeNative()
+            } catch (_: UnsatisfiedLinkError) {
+                0
+            } catch (_: LinkageError) {
+                0
+            }
+        }
+
+    /** Returns the loaded model's output head count (`1` or `2`), or `0` when no model is loaded. */
+    val microUNetOutChannels: Int
+        get() {
+            microUNetOutChannelsOverrideForTest?.let { return it }
+            if (!isNativeAvailable) return 0
+            return try {
+                getMicroUNetOutChannelsNative()
+            } catch (_: UnsatisfiedLinkError) {
+                0
+            } catch (_: LinkageError) {
+                0
             }
         }
 
@@ -324,12 +391,13 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Loads and validates `bubble_micro_unet_v2.mabm` into the native process-wide singleton.
+     * Loads and validates a dynamic `.mabm` (`arch=2` or `arch=3`, `256x256` or `320x320`,
+     * single-head or dual-head) into the native process-wide singleton.
      * Silently returns `false` on `eink` builds (where the asset is intentionally excluded) or
      * when native libraries are unavailable.
      */
     fun loadMicroUNetBytes(modelBytes: ByteArray): Boolean {
-        if (modelBytes.size != MICRO_UNET_EXPECTED_BYTES) return false
+        if (modelBytes.size < MICRO_UNET_MIN_BYTES || modelBytes.size > MICRO_UNET_MAX_BYTES) return false
         if (!isNativeAvailable) return false
         return try {
             loadMicroUNetNative(modelBytes)
@@ -364,49 +432,54 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Runs 256x256 bubble mask prediction via BubbleMicroUNet (when `allowModel == true` and
-     * loaded) or the upgraded classic CV zero-weight fallback kernel.
+     * Runs dynamic `S x S` (`S in {256, 320}`) bubble mask prediction via BubbleMicroUNet v2/v3
+     * (including optional dual-head `rimMask` when `arch=3` & `outChannels == 2`) or the classic
+     * CV zero-weight fallback kernel (256x256).
      */
-    fun predictBubbleMask256(
-        roiBitmap256: Bitmap,
-        tapX256: Float,
-        tapY256: Float,
+    fun predictBubbleMask(
+        roiBitmap: Bitmap,
+        tapX: Float,
+        tapY: Float,
         invertLuma: Boolean = false,
         allowModel: Boolean = true,
         jobEpoch: Int = activeEpoch,
         validX0: Int = 0,
         validY0: Int = 0,
-        validX1: Int = MASK_SIDE,
-        validY1: Int = MASK_SIDE,
+        validX1: Int = roiBitmap.width,
+        validY1: Int = roiBitmap.height,
     ): BubbleMaskPrediction? {
-        if (roiBitmap256.isRecycled || roiBitmap256.width != MASK_SIDE || roiBitmap256.height != MASK_SIDE) {
+        if (roiBitmap.isRecycled) return null
+        val gridSize = roiBitmap.width
+        if (gridSize != roiBitmap.height || (gridSize != MASK_SIDE && gridSize != MASK_SIDE_320)) {
             return null
         }
         if (isEpochCancelled(jobEpoch)) return null
 
-        val vx0 = validX0.coerceIn(0, MASK_SIDE)
-        val vy0 = validY0.coerceIn(0, MASK_SIDE)
-        val vx1 = validX1.coerceIn(vx0, MASK_SIDE)
-        val vy1 = validY1.coerceIn(vy0, MASK_SIDE)
+        val vx0 = validX0.coerceIn(0, gridSize)
+        val vy0 = validY0.coerceIn(0, gridSize)
+        val vx1 = validX1.coerceIn(vx0, gridSize)
+        val vy1 = validY1.coerceIn(vy0, gridSize)
 
         predictMaskWithValidBoundsOverrideForTest?.let { override ->
-            return override(roiBitmap256, tapX256, tapY256, invertLuma, allowModel, jobEpoch, vx0, vy0, vx1, vy1)
+            return override(roiBitmap, tapX, tapY, invertLuma, allowModel, jobEpoch, vx0, vy0, vx1, vy1)
         }
         predictMaskOverrideForTest?.let { override ->
-            return override(roiBitmap256, tapX256, tapY256, invertLuma, allowModel, jobEpoch)
+            return override(roiBitmap, tapX, tapY, invertLuma, allowModel, jobEpoch)
         }
 
         if (vx1 <= vx0 || vy1 <= vy0) return null
         if (!isNativeAvailable) return null
-        if (!isCompatibleBitmap(roiBitmap256)) return null
+        if (!isCompatibleBitmap(roiBitmap)) return null
 
-        val outMask = FloatArray(MASK_PIXELS)
-        val outBounds = IntArray(6)
+        val maskPixels = gridSize * gridSize
+        val outMask = FloatArray(maskPixels)
+        val outRimMask = if (allowModel && microUNetOutChannels == 2) FloatArray(maskPixels) else null
+        val outBounds = IntArray(7)
         val mode = try {
-            predictBubbleMask256Native(
-                roiBitmap256 = roiBitmap256,
-                tapX256 = tapX256,
-                tapY256 = tapY256,
+            predictBubbleMaskNative(
+                roiBitmap = roiBitmap,
+                tapX = tapX,
+                tapY = tapY,
                 invertLuma = invertLuma,
                 allowModel = allowModel,
                 validX0 = vx0,
@@ -415,8 +488,9 @@ internal object BubbleDetectorNative {
                 validY1 = vy1,
                 epochDirectBuf = epochDirectBuf,
                 jobEpoch = jobEpoch,
-                outMask256 = outMask,
-                outBounds6 = outBounds,
+                outMask = outMask,
+                outRimMaskOrNull = outRimMask,
+                outBounds7 = outBounds,
             )
         } catch (_: UnsatisfiedLinkError) {
             return null
@@ -434,14 +508,49 @@ internal object BubbleDetectorNative {
             area = outBounds[4],
             usedMicroUNet = (mode == 1),
             isDarkBubble = (outBounds[5] != 0),
+            rimMask = if (outBounds[6] != 0) outRimMask else null,
+            gridSize = gridSize,
         )
     }
 
     /**
-     * Runs Fast Guided Filter (`r=4, eps=1e-3`) strictly using [guideUncoloredBitmap] as guide,
-     * writes snapped premultiplied alpha into [foregroundBitmap] (guaranteed `alpha == 0` outside
-     * bubble silhouette), and generates either [shadowBitmapOrNull] (color screen, 3-pass separable
-     * box shadow) or pure B&W `#FFFFFF` moat + `#000000` outline (`einkMode == true`).
+     * Backward-compatible 256x256 wrapper delegating to [predictBubbleMask].
+     */
+    fun predictBubbleMask256(
+        roiBitmap256: Bitmap,
+        tapX256: Float,
+        tapY256: Float,
+        invertLuma: Boolean = false,
+        allowModel: Boolean = true,
+        jobEpoch: Int = activeEpoch,
+        validX0: Int = 0,
+        validY0: Int = 0,
+        validX1: Int = MASK_SIDE,
+        validY1: Int = MASK_SIDE,
+    ): BubbleMaskPrediction? {
+        if (roiBitmap256.isRecycled || roiBitmap256.width != MASK_SIDE || roiBitmap256.height != MASK_SIDE) {
+            return null
+        }
+        return predictBubbleMask(
+            roiBitmap = roiBitmap256,
+            tapX = tapX256,
+            tapY = tapY256,
+            invertLuma = invertLuma,
+            allowModel = allowModel,
+            jobEpoch = jobEpoch,
+            validX0 = validX0,
+            validY0 = validY0,
+            validX1 = validX1,
+            validY1 = validY1,
+        )
+    }
+
+    /**
+     * Runs Fast Guided Filter (`r=4, eps=1e-3`, plus Guardrail B-1/B-2 dual-head selective `r=1`
+     * & equal-luma `fgFloor` and R10 dynamic spike shaving) strictly using [guideUncoloredBitmap]
+     * as guide, writes snapped premultiplied alpha into [foregroundBitmap] (guaranteed `alpha == 0`
+     * outside bubble silhouette), and generates either [shadowBitmapOrNull] (color screen, 3-pass
+     * separable box shadow) or pure B&W `#FFFFFF` moat + `#000000` outline (`einkMode == true`).
      */
     fun applyGuidedStickerCutout(
         guideUncoloredBitmap: Bitmap,
@@ -464,16 +573,47 @@ internal object BubbleDetectorNative {
         validY0: Int = 0,
         validX1: Int = foregroundBitmap.width,
         validY1: Int = foregroundBitmap.height,
+        rimMask: FloatArray? = null,
+        gridSize: Int = MASK_SIDE,
     ): Boolean {
         if (guideUncoloredBitmap.isRecycled || foregroundBitmap.isRecycled) return false
-        if (mask256.size < MASK_PIXELS) return false
+        if (gridSize != MASK_SIDE && gridSize != MASK_SIDE_320) return false
+        val maskPixels = gridSize * gridSize
+        if (mask256.size < maskPixels) return false
         if (isEpochCancelled(jobEpoch)) return false
 
+        val safeRimMask = rimMask?.takeIf { it.size >= maskPixels }
         val vx0 = validX0.coerceIn(0, foregroundBitmap.width)
         val vy0 = validY0.coerceIn(0, foregroundBitmap.height)
         val vx1 = validX1.coerceIn(vx0, foregroundBitmap.width)
         val vy1 = validY1.coerceIn(vy0, foregroundBitmap.height)
 
+        applyGuidedCutoutDualOverrideForTest?.let { override ->
+            return override(
+                guideUncoloredBitmap,
+                foregroundBitmap,
+                shadowBitmapOrNull,
+                mask256,
+                safeRimMask,
+                gridSize,
+                maskLeft,
+                maskTop,
+                maskRight,
+                maskBottom,
+                guardMarginPx,
+                shadowOffsetY,
+                shadowBlurRadius,
+                einkMoatRadiusPx,
+                einkBorderRadiusPx,
+                einkMode,
+                isDarkBubble,
+                vx0,
+                vy0,
+                vx1,
+                vy1,
+                jobEpoch,
+            )
+        }
         applyGuidedCutoutWithValidBoundsOverrideForTest?.let { override ->
             return override(
                 guideUncoloredBitmap,
@@ -529,7 +669,9 @@ internal object BubbleDetectorNative {
                 guideUncoloredBitmap = guideUncoloredBitmap,
                 foregroundBitmap = foregroundBitmap,
                 shadowBitmapOrNull = if (einkMode) null else shadowBitmapOrNull,
-                mask256 = mask256,
+                maskGrid = mask256,
+                rimMaskOrNull = safeRimMask,
+                gridSize = gridSize,
                 maskLeft = maskLeft,
                 maskTop = maskTop,
                 maskRight = maskRight,
@@ -579,10 +721,13 @@ internal object BubbleDetectorNative {
         detectPageOverrideForTest = null
         detectLocalOverrideForTest = null
         isMicroUNetLoadedOverrideForTest = null
+        microUNetInputSizeOverrideForTest = null
+        microUNetOutChannelsOverrideForTest = null
         predictMaskOverrideForTest = null
         predictMaskWithValidBoundsOverrideForTest = null
         applyGuidedCutoutOverrideForTest = null
         applyGuidedCutoutWithValidBoundsOverrideForTest = null
+        applyGuidedCutoutDualOverrideForTest = null
         releaseMicroUNetArenaOverrideForTest = null
         modelLoadAttempted.set(false)
     }
@@ -653,12 +798,16 @@ internal object BubbleDetectorNative {
 
     private external fun isMicroUNetLoadedNative(): Boolean
 
+    private external fun getMicroUNetInputSizeNative(): Int
+
+    private external fun getMicroUNetOutChannelsNative(): Int
+
     private external fun releaseMicroUNetArenaNative()
 
-    private external fun predictBubbleMask256Native(
-        roiBitmap256: Bitmap,
-        tapX256: Float,
-        tapY256: Float,
+    private external fun predictBubbleMaskNative(
+        roiBitmap: Bitmap,
+        tapX: Float,
+        tapY: Float,
         invertLuma: Boolean,
         allowModel: Boolean,
         validX0: Int,
@@ -667,15 +816,18 @@ internal object BubbleDetectorNative {
         validY1: Int,
         epochDirectBuf: ByteBuffer,
         jobEpoch: Int,
-        outMask256: FloatArray,
-        outBounds6: IntArray,
+        outMask: FloatArray,
+        outRimMaskOrNull: FloatArray?,
+        outBounds7: IntArray,
     ): Int
 
     private external fun applyGuidedStickerCutoutNative(
         guideUncoloredBitmap: Bitmap,
         foregroundBitmap: Bitmap,
         shadowBitmapOrNull: Bitmap?,
-        mask256: FloatArray,
+        maskGrid: FloatArray,
+        rimMaskOrNull: FloatArray?,
+        gridSize: Int,
         maskLeft: Float,
         maskTop: Float,
         maskRight: Float,

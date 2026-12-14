@@ -587,14 +587,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                             )
                         }
                     }
+                    val bubbleUnavailableReason = resolveBubbleUnavailableReason(
+                        einkMode = einkMode,
+                        tier = bubbleCoordinator?.budget?.tier,
+                    )
                     ReaderBottomBar(
                         crop, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION },
                         ::toggleCrop, {
                             selectedTab = 0
                             sheet = Sheet.SETTINGS
                         },
-                        bubbleEnabled = snapshot?.bubbleConfig?.enabled == true,
-                        onToggleBubble = ::toggleBubbleMagnifier,
+                        bubbleEnabled = bubbleUnavailableReason == null && snapshot?.bubbleConfig?.enabled == true,
+                        onToggleBubble = if (bubbleUnavailableReason != null) null else ::toggleBubbleMagnifier,
                     )
                 }
             }
@@ -693,6 +697,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     onBubbleConfigChange = { updated -> updateBubbleConfig(updated, perSeries) },
                     onClearSeriesBubbleConfig = ::clearSeriesBubbleConfig,
                     hasBubbleOverride = preferences.hasOverride("bubbleConfig"),
+                    bubbleUnavailableReason = resolveBubbleUnavailableReason(
+                        einkMode = einkMode,
+                        tier = bubbleCoordinator?.budget?.tier,
+                    ),
                 )
                 null -> Unit
             }
@@ -1759,6 +1767,14 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun toggleBubbleMagnifier() {
         val snapshot = config ?: return
         if (closing || !api.session.current()) return
+        val unavailableReason = resolveBubbleUnavailableReason(
+            einkMode = einkMode,
+            tier = bubbleCoordinator?.budget?.tier,
+        )
+        if (unavailableReason != null) {
+            toast(unavailableReason)
+            return
+        }
         val nextEnabled = !snapshot.bubbleConfig.enabled
         if (nextEnabled && bubbleCoordinator?.isCircuitBroken == true) {
             bubbleCoordinator?.notifyCircuitBrokenIfNeeded()
@@ -1786,23 +1802,38 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun handleBubbleBackdropLongPress(x: Float, y: Float) {
         val bubbleCtrl = bubbleController ?: return
         if (!bubbleCtrl.isOpen) return
-        val snapshot = config ?: return
-        if (!snapshot.bubbleConfig.enabled ||
+        val snapshot = config
+        if (snapshot == null ||
+            !snapshot.bubbleConfig.enabled ||
             snapshot.bubbleConfig.triggerMode != BubbleTriggerMode.LONG_PRESS_BUBBLE
         ) {
+            dismissBubblePopup()
             return
         }
-        val current = viewer ?: return
-        val currentBook = book ?: return
-        val viewerPt = ancestorToChildPoint(current.view, root, x, y) ?: return
-        val pageHit = current.hitTestBubblePage(viewerPt.x, viewerPt.y) ?: return
+        val current = viewer
+        val currentBook = book
+        if (current == null || currentBook == null) {
+            dismissBubblePopup()
+            return
+        }
+        val viewerPt = ancestorToChildPoint(current.view, root, x, y)
+        val pageHit = viewerPt?.let { current.hitTestBubblePage(it.x, it.y) }
+        if (pageHit == null) {
+            // Rev441-P1-4: Long-pressing off-page black margin closes the active bubble popup cleanly
+            // without disrupting unrelated reading state.
+            dismissBubblePopup()
+            return
+        }
         bubbleGestureJob?.cancel()
         bubbleGestureJob = readerScope.launch {
-            val tapHit = buildBubbleTapHit(current, currentBook, pageHit) ?: return@launch
-            val consumed = bubbleCtrl.onLongPress(tapHit, snapshot.bubbleConfig)
-            if (consumed && bubbleCtrl.isOpen) {
-                alignActiveBubbleToViewport(current)
-            }
+            dispatchBubbleBackdropLongPress(
+                hasPageHit = true,
+                buildTapHit = { buildBubbleTapHit(current, currentBook, pageHit) },
+                onLongPress = { tapHit -> bubbleCtrl.onLongPress(tapHit, snapshot.bubbleConfig) },
+                isStillOpen = { bubbleCtrl.isOpen },
+                onSwitched = { alignActiveBubbleToViewport(current) },
+                onDismiss = { dismissBubblePopup() },
+            )
         }
     }
 
@@ -2664,6 +2695,47 @@ internal fun applyRgbaPaperTintToBitmap(bitmap: Bitmap, config: ReaderConfigSnap
         }
     }
     AndroidCanvas(bitmap).drawRect(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat(), paint)
+}
+
+internal fun resolveBubbleUnavailableReason(
+    einkMode: Boolean,
+    tier: BubbleBudgetTier?,
+): String? = if (!einkMode && tier == BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM) {
+    BubbleDetectionCoordinator.MSG_INSUFFICIENT_RAM_STANDARD
+} else {
+    null
+}
+
+internal enum class BackdropLongPressAction {
+    SWITCHED,
+    DISMISSED,
+}
+
+internal suspend fun dispatchBubbleBackdropLongPress(
+    hasPageHit: Boolean,
+    buildTapHit: suspend () -> BubbleTapHit?,
+    onLongPress: suspend (BubbleTapHit) -> Boolean,
+    isStillOpen: () -> Boolean,
+    onSwitched: () -> Unit,
+    onDismiss: () -> Unit,
+): BackdropLongPressAction {
+    if (!hasPageHit) {
+        onDismiss()
+        return BackdropLongPressAction.DISMISSED
+    }
+    val tapHit = buildTapHit()
+    if (tapHit == null) {
+        onDismiss()
+        return BackdropLongPressAction.DISMISSED
+    }
+    val consumed = onLongPress(tapHit)
+    return if (consumed && isStillOpen()) {
+        onSwitched()
+        BackdropLongPressAction.SWITCHED
+    } else {
+        onDismiss()
+        BackdropLongPressAction.DISMISSED
+    }
 }
 
 internal fun parseSavedProgress(raw: String): List<ProgressUpdate> {

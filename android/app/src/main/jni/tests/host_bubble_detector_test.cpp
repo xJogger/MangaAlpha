@@ -3060,6 +3060,668 @@ static bool testV442R1InnerRoiVsPhysicalEdgeSplit() {
     return true;
 }
 
+static void writeLe16Host(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+static void writeLe32Host(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+static uint16_t f32ToF16Host(float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+static bool buildSyntheticArch3Mabm(
+    uint16_t inputSize,
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint8_t** outBuf,
+    size_t* outSize) {
+    uint32_t wCount = 0u;
+    uint32_t bCount = 0u;
+    size_t totalBytes = 0u;
+    if (bubbleComputeArch3ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                      &wCount, &bCount, &totalBytes) != BUBBLE_STATUS_OK) {
+        return false;
+    }
+    uint8_t* buf = static_cast<uint8_t*>(calloc(totalBytes, 1u));
+    if (!buf) return false;
+
+    buf[0] = 'M';
+    buf[1] = 'A';
+    buf[2] = 'B';
+    buf[3] = 'M';
+    writeLe32Host(buf + 4, 2u);
+    writeLe32Host(buf + 8, 3u);
+    writeLe32Host(buf + 12, inputSize);
+    writeLe32Host(buf + 16, wCount);
+    writeLe32Host(buf + 20, bCount);
+    writeLe16Host(buf + 28, c0);
+    writeLe16Host(buf + 30, c1);
+    writeLe16Host(buf + 32, c2);
+    writeLe16Host(buf + 34, c3);
+    writeLe16Host(buf + 36, cb);
+    writeLe16Host(buf + 38, nBot);
+    writeLe16Host(buf + 40, cr);
+    writeLe16Host(buf + 42, outChannels);
+    // bytes[44..63] stay strictly 0 from calloc.
+
+    uint32_t rng = 0x13579BDFu ^ (static_cast<uint32_t>(c0) << 8) ^ static_cast<uint32_t>(inputSize);
+    uint8_t* wPtr = buf + 64u;
+    for (uint32_t i = 0u; i < wCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float val = (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f - 0.5f) * 0.08f;
+        writeLe16Host(wPtr + static_cast<size_t>(i) * 2u, f32ToF16Host(val));
+    }
+    uint8_t* bPtr = wPtr + static_cast<size_t>(wCount) * 2u;
+    for (uint32_t i = 0u; i < bCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float val = (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f - 0.5f) * 0.12f;
+        uint32_t bits = 0u;
+        memcpy(&bits, &val, sizeof(bits));
+        writeLe32Host(bPtr + static_cast<size_t>(i) * 4u, bits);
+    }
+    const uint32_t crc = bubbleComputeCrc32(buf + 64u, totalBytes - 64u);
+    writeLe32Host(buf + 24, crc);
+    *outBuf = buf;
+    *outSize = totalBytes;
+    return true;
+}
+
+// 41. (v4.4.3) Dynamic arch=3 header loading (Track-A/B/C exact param counts + strict rejection of non-zero reserved/bad CRC/NaN)
+static bool testV443Arch3DynamicHeaderLoadValidation() {
+    // Track-A: S=256, (24,32,64,112,160), nBot=3, cr=32, outCh=2 => exact 186,608 W / 2,962 B / 385,128 B
+    uint32_t wA = 0u, bA = 0u;
+    size_t bytesA = 0u;
+    CHECK(bubbleComputeArch3ParamCounts(24, 32, 64, 112, 160, 3, 32, 2, &wA, &bA, &bytesA) == BUBBLE_STATUS_OK,
+          "Track-A param count failed");
+    CHECK(wA == 186608u && bA == 2962u && bytesA == 385128u,
+          "Track-A param count mismatch: W=%u B=%u bytes=%zu", wA, bA, bytesA);
+
+    uint8_t* bufA = nullptr;
+    size_t szA = 0u;
+    CHECK(buildSyntheticArch3Mabm(256, 24, 32, 64, 112, 160, 3, 32, 2, &bufA, &szA), "build Track-A failed");
+    CHECK(szA == 385128u, "Track-A size expected 385128 got %zu", szA);
+
+    BubbleMicroUNetModelC modA;
+    bubbleMicroUNetModelInit(&modA);
+    CHECK(bubbleMicroUNetModelLoad(&modA, bufA, szA) == BUBBLE_STATUS_OK, "Track-A load failed");
+    CHECK(modA.loaded == 1u && modA.archId == 3u && modA.inputSize == 256 && modA.outChannels == 2 &&
+          modA.nBot == 3 && modA.botDilations[0] == 2u && modA.botDilations[1] == 4u && modA.botDilations[2] == 6u &&
+          modA.refineDilation2 == 2u && modA.weightCount == 186608u && modA.biasCount == 2962u,
+          "Track-A parsed header fields unexpected");
+    bubbleMicroUNetModelFree(&modA);
+
+    // Reject non-zero reserved byte anywhere in [44..63]
+    for (int32_t r = 44; r < 64; ++r) {
+        bufA[r] = 1u;
+        bubbleMicroUNetModelInit(&modA);
+        CHECK(bubbleMicroUNetModelLoad(&modA, bufA, szA) == BUBBLE_STATUS_INVALID_ARG,
+              "Non-zero reserved byte at offset %d must be rejected", r);
+        bubbleMicroUNetModelFree(&modA);
+        bufA[r] = 0u;
+    }
+
+    // Reject corrupted CRC32
+    bufA[24] ^= 0x01u;
+    bubbleMicroUNetModelInit(&modA);
+    CHECK(bubbleMicroUNetModelLoad(&modA, bufA, szA) == BUBBLE_STATUS_INVALID_ARG,
+          "Corrupted CRC32 must be rejected");
+    bubbleMicroUNetModelFree(&modA);
+    bufA[24] ^= 0x01u;
+
+    // Reject NaN fp16 weight even with valid recomputed CRC32
+    const uint8_t origW0 = bufA[64], origW1 = bufA[65];
+    writeLe16Host(bufA + 64, 0x7E00u);  // fp16 NaN
+    writeLe32Host(bufA + 24, bubbleComputeCrc32(bufA + 64, szA - 64u));
+    bubbleMicroUNetModelInit(&modA);
+    CHECK(bubbleMicroUNetModelLoad(&modA, bufA, szA) == BUBBLE_STATUS_INVALID_ARG,
+          "fp16 NaN weight must be rejected");
+    bubbleMicroUNetModelFree(&modA);
+    bufA[64] = origW0;
+    bufA[65] = origW1;
+    writeLe32Host(bufA + 24, bubbleComputeCrc32(bufA + 64, szA - 64u));
+    free(bufA);
+
+    // Track-B: S=320, (32,48,96,176,256), nBot=3, cr=40, outCh=2 (~1 MiB class)
+    uint8_t* bufB = nullptr;
+    size_t szB = 0u;
+    CHECK(buildSyntheticArch3Mabm(256, 32, 48, 96, 176, 256, 3, 40, 2, &bufB, &szB), "build Track-B failed");
+    BubbleMicroUNetModelC modB;
+    bubbleMicroUNetModelInit(&modB);
+    CHECK(bubbleMicroUNetModelLoad(&modB, bufB, szB) == BUBBLE_STATUS_OK, "Track-B load failed");
+    CHECK(modB.inputSize == 256 && modB.cb == 256 && modB.outChannels == 2, "Track-B metadata mismatch");
+    bubbleMicroUNetModelFree(&modB);
+    free(bufB);
+
+    // Track-C: S=320, (32,48,96,176,256), nBot=4 ({1,2,4,6}), cr=40, outCh=2 (~1.06 MiB)
+    uint8_t* bufC = nullptr;
+    size_t szC = 0u;
+    CHECK(buildSyntheticArch3Mabm(320, 32, 48, 96, 176, 256, 4, 40, 2, &bufC, &szC), "build Track-C failed");
+    BubbleMicroUNetModelC modC;
+    bubbleMicroUNetModelInit(&modC);
+    CHECK(bubbleMicroUNetModelLoad(&modC, bufC, szC) == BUBBLE_STATUS_OK, "Track-C load failed");
+    CHECK(modC.inputSize == 320 && modC.nBot == 4 &&
+          modC.botDilations[0] == 1u && modC.botDilations[1] == 2u &&
+          modC.botDilations[2] == 4u && modC.botDilations[3] == 6u &&
+          modC.outChannels == 2,
+          "Track-C metadata mismatch");
+    bubbleMicroUNetModelFree(&modC);
+    free(bufC);
+
+    // Single-head arch=3 (outChannels == 1) loads and zeroes outProbOwnRimSxS
+    uint8_t* buf1H = nullptr;
+    size_t sz1H = 0u;
+    CHECK(buildSyntheticArch3Mabm(256, 24, 32, 64, 112, 160, 3, 32, 1, &buf1H, &sz1H), "build 1-head failed");
+    BubbleMicroUNetModelC mod1H;
+    bubbleMicroUNetModelInit(&mod1H);
+    CHECK(bubbleMicroUNetModelLoad(&mod1H, buf1H, sz1H) == BUBBLE_STATUS_OK, "1-head load failed");
+    BubbleMicroUNetArenaC arena1H;
+    bubbleMicroUNetArenaInit(&arena1H);
+    float* in4 = static_cast<float*>(calloc(4u * 256u * 256u, sizeof(float)));
+    float* outS = static_cast<float*>(calloc(256u * 256u, sizeof(float)));
+    float* outR = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(in4 && outS && outR, "1-head alloc failed");
+    for (size_t i = 0u; i < 256u * 256u; ++i) outR[i] = 0.77f;
+    CHECK(bubbleMicroUNetForwardDual(&mod1H, &arena1H, in4, outS, outR, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "1-head forward failed");
+    for (size_t i = 0u; i < 256u * 256u; ++i) {
+        CHECK(outR[i] == 0.0f, "1-head model must zero outProbOwnRim at %zu", i);
+    }
+    free(in4);
+    free(outS);
+    free(outR);
+    bubbleMicroUNetArenaFree(&arena1H);
+    bubbleMicroUNetModelFree(&mod1H);
+    free(buf1H);
+    return true;
+}
+
+// 42. (v4.4.3) Multithreaded pthread pool vs single-thread 0-LSB bit-for-bit determinism + Track-A/B/C timing benchmark
+static bool testV443PthreadPoolZeroLsbDeterminismAndBenchmark() {
+    struct TrackSpec {
+        const char* label;
+        uint16_t size;
+        uint16_t c0, c1, c2, c3, cb, nBot, cr, outCh;
+    };
+    const TrackSpec tracks[3] = {
+        {"Track-A (256, ~385KB)", 256, 24, 32, 64, 112, 160, 3, 32, 2},
+        {"Track-B (256, ~1.0MiB)", 256, 32, 48, 96, 176, 256, 3, 40, 2},
+        {"Track-C (320, ~1.06MiB)", 320, 32, 48, 96, 176, 256, 4, 40, 2},
+    };
+
+    for (int t = 0; t < 3; ++t) {
+        const TrackSpec& spec = tracks[t];
+        uint8_t* raw = nullptr;
+        size_t rawSize = 0u;
+        CHECK(buildSyntheticArch3Mabm(spec.size, spec.c0, spec.c1, spec.c2, spec.c3, spec.cb,
+                                      spec.nBot, spec.cr, spec.outCh, &raw, &rawSize),
+              "build %s failed", spec.label);
+
+        BubbleMicroUNetModelC model;
+        bubbleMicroUNetModelInit(&model);
+        CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK, "load %s failed", spec.label);
+        free(raw);
+
+        BubbleMicroUNetArenaC arena;
+        bubbleMicroUNetArenaInit(&arena);
+        CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena %s failed", spec.label);
+
+        const size_t nPix = static_cast<size_t>(spec.size) * static_cast<size_t>(spec.size);
+        float* in4 = static_cast<float*>(malloc(4u * nPix * sizeof(float)));
+        float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        CHECK(in4 && s1 && r1 && s4 && r4, "alloc %s failed", spec.label);
+
+        for (size_t i = 0u; i < 4u * nPix; ++i) {
+            in4[i] = static_cast<float>((i * 37u + 13u) % 251u) / 250.0f;
+        }
+
+        // Single-threaded baseline
+        bubbleMicroUNetSetThreadCount(1);
+        const double t1Start = nowMs();
+        CHECK(bubbleMicroUNetForwardDual(&model, &arena, in4, s1, r1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 1T forward failed", spec.label);
+        const double t1Ms = nowMs() - t1Start;
+
+        // 4-thread sleeping pool
+        bubbleMicroUNetSetThreadCount(4);
+        const double t4Start = nowMs();
+        CHECK(bubbleMicroUNetForwardDual(&model, &arena, in4, s4, r4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s 4T forward failed", spec.label);
+        const double t4Ms = nowMs() - t4Start;
+
+        int32_t diffS = 0;
+        int32_t diffR = 0;
+        for (size_t i = 0u; i < nPix; ++i) {
+            CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f, "%s invalid s1[%zu]=%f", spec.label, i, s1[i]);
+            CHECK(isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f, "%s invalid r1[%zu]=%f", spec.label, i, r1[i]);
+            if (memcmp(&s1[i], &s4[i], sizeof(float)) != 0) ++diffS;
+            if (memcmp(&r1[i], &r4[i], sizeof(float)) != 0) ++diffR;
+        }
+        CHECK(diffS == 0 && diffR == 0,
+              "%s 4T vs 1T must be 0-LSB bit-for-bit identical, got diffS=%d diffR=%d",
+              spec.label, diffS, diffR);
+        printf("    [bench] %s (%zu B): 1T=%.2f ms, 4T=%.2f ms, bit-diff=0 LSB\n",
+               spec.label, rawSize, t1Ms, t4Ms);
+
+        free(in4);
+        free(s1);
+        free(r1);
+        free(s4);
+        free(r4);
+        bubbleMicroUNetArenaFree(&arena);
+        bubbleMicroUNetModelFree(&model);
+    }
+
+    bubbleMicroUNetSetThreadCount(0);
+    return true;
+}
+
+// 43. (v4.4.3 R7) 45-degree narrow diagonal white neck connects in Ch4 & Stage-3 while 1-2px black line wall has 0px leak
+static bool testV443R7DiagonalNeckConnectivityAndZeroBlackLineLeak() {
+    // Part A: Ch4 8-connected diagonal neck (whiteCore steps diagonally corner-to-corner)
+    TestImage neckImg;
+    CHECK(neckImg.init(256, 256, 12), "neckImg init failed");
+    neckImg.fillRect(60, 60, 44, 44, 252);   // Top-left white lobe: [60..103] x [60..103]
+    neckImg.fillRect(108, 108, 44, 44, 252); // Bottom-right white lobe: [108..151] x [108..151]
+    // Build a 45-deg staircase of 3x3 white blocks centered along (103,103) -> (108,108)
+    // After 1px 4-neighbor erosion, each 3x3 block yields a single diagonal whiteCore pixel (k,k)
+    // which is strictly 8-connected (NOT 4-connected!).
+    for (int32_t k = 102; k <= 109; ++k) {
+        neckImg.fillRect(k - 1, k - 1, 3, 3, 252);
+    }
+    float* in4 = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    CHECK(in4 != nullptr, "in4 alloc failed");
+    CHECK(bubbleBuildMicroUNetInputRgba(neckImg.rgba, neckImg.stride, 256, 80.0f, 80.0f, 0u, in4) == BUBBLE_STATUS_OK,
+          "Ch4 diagonal neck failed");
+    const float* ch4 = in4 + 3u * 256u * 256u;
+    // Compare lobe-2 center (130, 130) against a dark background pixel at identical distance from tap (80,80): (30, 130)
+    const float ch4Lobe2 = ch4[130 * 256 + 130];
+    const float ch4BgMirror = ch4[130 * 256 + 30];
+    CHECK(ch4Lobe2 - ch4BgMirror >= 0.25f,
+          "R7 Ch4: 45-deg diagonal narrow neck must connect lobe 2 (lobe2=%.3f vs bgMirror=%.3f)",
+          ch4Lobe2, ch4BgMirror);
+
+    // Part B: Two adjacent 45-deg bubbles separated by a 2px black wall -> 0px leak across wall in Ch4
+    TestImage wallImg;
+    CHECK(wallImg.init(256, 256, 12), "wallImg init failed");
+    wallImg.fillRect(50, 50, 156, 156, 252);
+    for (int32_t y = 50; y < 206; ++y) {
+        for (int32_t x = 50; x < 206; ++x) {
+            const int32_t d = (x + y) - 256;
+            if (d >= -1 && d <= 1) {
+                wallImg.setPixel(x, y, 10, 10, 10, 255);  // 2-3px diagonal black wall
+            }
+        }
+    }
+    CHECK(bubbleBuildMicroUNetInputRgba(wallImg.rgba, wallImg.stride, 256, 86.0f, 86.0f, 0u, in4) == BUBBLE_STATUS_OK,
+          "Ch4 wall build failed");
+    // Pixel (170, 170) is in the OTHER bubble across the diagonal wall; compute pure Gaussian baseline (no cavity)
+    // Notice (86,86) has cavity in upper-left triangle so centroid pulls upper-left; any cavity leak into (170,170)
+    // would jump ch4 by +0.30! Check ch4[170,170] vs nearby dark pixel (170, 220) or theoretical max Gaussian (<0.18).
+    const float ch4AcrossWall = ch4[170 * 256 + 170];
+    CHECK(ch4AcrossWall < 0.20f,
+          "R7 Ch4: diagonal 2px black wall must have 0px cavity leak (got ch4=%.3f at across-wall lobe)",
+          ch4AcrossWall);
+    free(in4);
+
+    // Part C: Stage-3 8-connected diagonal bridge & 0px leak across 2px black wall at S=320
+    TestImage s3Wall;
+    CHECK(s3Wall.init(320, 320, 180), "s3Wall init failed");
+    s3Wall.fillRect(60, 60, 200, 200, 252);
+    s3Wall.outlineRect(58, 58, 204, 204, 3, 12);
+    for (int32_t y = 58; y < 262; ++y) {
+        for (int32_t x = 58; x < 262; ++x) {
+            const int32_t d = (x + y) - 320;
+            if (d >= -1 && d <= 1) {
+                s3Wall.setPixel(x, y, 10, 10, 10, 255);
+            }
+        }
+    }
+    float* prob320 = static_cast<float*>(malloc(320u * 320u * sizeof(float)));
+    CHECK(prob320 != nullptr, "prob320 alloc failed");
+    for (int32_t y = 0; y < 320; ++y) {
+        for (int32_t x = 0; x < 320; ++x) {
+            prob320[y * 320 + x] = (x >= 58 && x < 262 && y >= 58 && y < 262) ? 0.92f : 0.02f;
+        }
+    }
+    BubbleMaskBoundsC bnd320{};
+    CHECK(extractTightBubbleBoundsWithBarrierClipped(
+              prob320, nullptr, s3Wall.rgba, s3Wall.stride, 320, 0u, 2u,
+              110.0f, 110.0f, 0.45f, 3, 1u, 0, 0, 320, 320, prob320, nullptr, &bnd320) == BUBBLE_STATUS_OK,
+          "R7 Stage-3 S=320 wall test failed");
+    CHECK(prob320[110 * 320 + 110] >= 0.85f, "R7 Stage-3 tapped triangle must remain foreground");
+    CHECK(prob320[210 * 320 + 210] == 0.0f, "R7 Stage-3 neighbor across diagonal wall must have 0px leak (got %.3f)",
+          prob320[210 * 320 + 210]);
+    free(prob320);
+    return true;
+}
+
+// 44. (v4.4.3 R8-a) Enclosed kanji ('回') inner square tap escapes to enclosing parent bubble cavity
+static bool testV443R8aEnclosedKanjiParentCavityEscape() {
+    TestImage img;
+    CHECK(img.init(256, 256, 15), "R8a img init failed");
+    // Outer white bubble oval
+    img.ellipse(128, 128, 72, 64, 252, 0);
+    img.ellipse(128, 128, 72, 64, 10, 4);
+    // Draw enclosed kanji '回' centered at (128, 128):
+    // Outer black ring [112..144) x [112..144) (3px thick), inner black box [120..136) x [120..136) (3px thick)
+    // Innermost enclosed white square [123..133) x [123..133) => 10x10 (whiteCore = 8x8 = 64 px <= 1024).
+    img.outlineRect(120, 120, 16, 16, 3, 10);
+
+    float* in4 = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
+    CHECK(in4 != nullptr, "R8a alloc failed");
+    // Tap dead center inside the enclosed inner white square of '回'
+    CHECK(bubbleBuildMicroUNetInputRgba(img.rgba, img.stride, 256, 128.0f, 128.0f, 0u, in4) == BUBBLE_STATUS_OK,
+          "R8a Ch4 build failed");
+    const float* ch4 = in4 + 3u * 256u * 256u;
+
+    // Outer bubble interior at (76, 128) is 52px away from tap (128,128).
+    // Compare against an exterior dark pixel at (76, 30) or symmetric distance (128, 180) vs (28, 128).
+    // At distance 52px: pure Gaussian without cavity is ~0.28*exp(-52^2/392) + 0.42*exp(-52^2/6272) ~= 0.273.
+    // With parent cavity escape, ch4 at (76, 128) gets +0.30 cavity => >= 0.52!
+    const float outerBubbleCh4 = ch4[128 * 256 + 76];
+    const float outerBubbleRightCh4 = ch4[128 * 256 + 180];
+    CHECK(outerBubbleCh4 >= 0.50f && outerBubbleRightCh4 >= 0.50f,
+          "R8-a: tapping inside enclosed '回' must escape to parent bubble cavity (L=%.3f R=%.3f)",
+          outerBubbleCh4, outerBubbleRightCh4);
+    free(in4);
+    return true;
+}
+
+// 45. (v4.4.3 R8-b) Concave L-shaped twin bubble does NOT delete independent small bubble in its concave bay
+static bool testV443R8bConcaveBayTopologyContainment() {
+    TestImage page;
+    CHECK(page.init(1000, 1400, 175), "R8b page init failed");
+    // L-shaped merged bubble: vertical arm [120..300] x [200..820] + horizontal arm [120..760] x [640..820]
+    page.fillRect(114, 194, 192, 632, 12);
+    page.fillRect(114, 634, 652, 192, 12);
+    page.fillRect(122, 202, 176, 616, 252);
+    page.fillRect(122, 642, 636, 176, 252);
+    // Dialogue text inside L-shaped bubble
+    page.drawText(210, 420, 3, 5, 14, 34);
+    page.drawText(520, 730, 5, 3, 14, 34);
+
+    // Independent small bubble sitting strictly inside the concave bay [380..680] x [260..540],
+    // which lies 100% INSIDE the L-shaped bubble's AABB [120..760] x [200..820]!
+    page.ellipse(530, 400, 120, 105, 12, 0);
+    page.ellipse(530, 400, 112, 97, 252, 0);
+    page.drawText(530, 400, 3, 3, 12, 26);
+
+    BubbleDetectConfigC cfg = bubbleDetectConfigDefault();
+    cfg.maxWorkingSide = 960;
+    BubbleCandidateC out[16];
+    int32_t count = 0;
+    CHECK(detectBubblesRgba(page.rgba, page.width, page.height, page.stride,
+                            1000.0f, 1400.0f, &cfg, out, 16, &count, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "R8b detect failed");
+    bool foundL = false;
+    bool foundBaySmall = false;
+    for (int32_t i = 0; i < count; ++i) {
+        const float cx = out[i].x + out[i].w * 0.5f;
+        const float cy = out[i].y + out[i].h * 0.5f;
+        if (out[i].w > 500.0f && out[i].h > 500.0f) foundL = true;
+        if (cx >= 430.0f && cx <= 630.0f && cy >= 300.0f && cy <= 500.0f && out[i].w < 340.0f) {
+            foundBaySmall = true;
+        }
+    }
+    CHECK(foundL && foundBaySmall,
+          "R8-b: 4-ray topology containment must keep BOTH L-shaped bubble and concave-bay small bubble (foundL=%d foundSmall=%d count=%d)",
+          foundL ? 1 : 0, foundBaySmall ? 1 : 0, count);
+    return true;
+}
+
+// 46. (v4.4.3 R9 + Guardrail A) White-bg bubble touching black hair blocks 44px bristle spill; black-bg urchin keeps spikes
+static bool testV443R9GuardrailABlackSurroundVsWhiteBgHair() {
+    // Part A: White manga page background (isBlackSurround == false) with white bubble touching a 36px dark hair strand
+    TestImage whiteBg;
+    CHECK(whiteBg.init(256, 256, 245), "R9 whiteBg init failed");
+    whiteBg.ellipse(128, 128, 46, 46, 12, 0);
+    whiteBg.ellipse(128, 128, 42, 42, 252, 0);
+    // Dark hair strand protruding rightward from bubble edge x=172..216, y=126..130 (4px thick)
+    whiteBg.fillRect(172, 126, 44, 4, 15);
+
+    float probWhite[256 * 256];
+    float rimWhite[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = static_cast<float>(x - 128);
+            const float dy = static_cast<float>(y - 128);
+            const bool inBubble = (dx * dx + dy * dy <= 47.0f * 47.0f);
+            const bool inHair = (x >= 172 && x < 216 && y >= 126 && y < 130);
+            probWhite[y * 256 + x] = (inBubble || inHair) ? 0.85f : 0.02f;
+            // Low rim confidence on foreign black hair strand
+            rimWhite[y * 256 + x] = inBubble ? 0.80f : 0.10f;
+        }
+    }
+    BubbleMaskBoundsC bndWhite{};
+    CHECK(extractTightBubbleBoundsWithBarrierClipped(
+              probWhite, rimWhite, whiteBg.rgba, whiteBg.stride, 256, 0u, 2u,
+              128.0f, 128.0f, 0.45f, 3, 1u, 0, 0, 256, 256, probWhite, rimWhite, &bndWhite) == BUBBLE_STATUS_OK,
+          "R9 Part A white-bg bubble failed");
+    // Hair pixel 30px outside bubble (x=204, y=128) MUST be zeroed because isBlackSurround==false & rim==0.10!
+    CHECK(probWhite[128 * 256 + 204] == 0.0f && bndWhite.maxX <= 190,
+          "Guardrail A: white-bg bubble touching black hair must NOT bleed 44px (prob[204]=%.3f maxX=%d)",
+          probWhite[128 * 256 + 204], bndWhite.maxX);
+
+    // Part B: True black background (isBlackSurround == true) sea-urchin bubble with 2px radiating white bristles
+    // (2px width is eroded out of `eroded`, so survival genuinely requires R9-b `allowBlackBgBristle` + Guardrail A!)
+    // plus a neighbor white bubble 42px away on the right with a 2px bristle pointing toward it to test foreignGuard=5px.
+    TestImage blackBg;
+    CHECK(blackBg.init(256, 256, 12), "R9 blackBg init failed");
+    blackBg.ellipse(104, 128, 36, 36, 252, 0);  // Core bubble center (104,128), r=36 (left edge=68, right edge=140)
+    // Radiating 2px-wide white bristle going LEFT from x=68 down to x=36 (32px outward into pure black background!)
+    blackBg.fillRect(36, 127, 34, 2, 248);
+    // Neighbor white bubble on the RIGHT [182..238] x [96..160], plus a 2px white bristle pointing toward it
+    blackBg.ellipse(210, 128, 28, 32, 252, 0);
+    blackBg.fillRect(140, 127, 44, 2, 248);
+
+    float probBlack[256 * 256];
+    for (int32_t y = 0; y < 256; ++y) {
+        for (int32_t x = 0; x < 256; ++x) {
+            const float dx = static_cast<float>(x - 104);
+            const float dy = static_cast<float>(y - 128);
+            const bool inCore = (dx * dx + dy * dy <= 37.0f * 37.0f);
+            const bool inLeftBristle = (x >= 36 && x <= 70 && y >= 127 && y <= 128);
+            const bool inRightBridge = (x >= 140 && x <= 186 && y >= 127 && y <= 128);
+            const float nx = static_cast<float>(x - 210) / 28.0f;
+            const float ny = static_cast<float>(y - 128) / 32.0f;
+            const bool inNbr = (nx * nx + ny * ny <= 1.0f);
+            probBlack[y * 256 + x] = (inCore || inLeftBristle || inRightBridge || inNbr) ? 0.85f : 0.02f;
+        }
+    }
+    BubbleMaskBoundsC bndBlack{};
+    CHECK(extractTightBubbleBoundsWithBarrierClipped(
+              probBlack, nullptr, blackBg.rgba, blackBg.stride, 256, 0u, 2u,
+              104.0f, 128.0f, 0.45f, 3, 1u, 0, 0, 256, 256, probBlack, nullptr, &bndBlack) == BUBBLE_STATUS_OK,
+          "R9 Part B black-bg urchin failed");
+    // Left radiating 2px bristle tip at (40, 128) (28px outside core) MUST survive via isBlackSurround==true!
+    CHECK(probBlack[128 * 256 + 40] >= 0.70f,
+          "Guardrail A + R9-b: black-bg sea-urchin 2px bristle at x=40 must survive (got %.3f)",
+          probBlack[128 * 256 + 40]);
+    // Right 2px bristle partway out (x=158, well outside foreignGuard=5px from neighbor x=182) survives,
+    // while within 5px of neighbor (x=180) and neighbor interior (210, 128) MUST be strictly zeroed!
+    CHECK(probBlack[128 * 256 + 158] >= 0.70f,
+          "R9-b: right 2px bristle outside foreignGuard must survive (got %.3f)",
+          probBlack[128 * 256 + 158]);
+    CHECK(probBlack[128 * 256 + 180] == 0.0f && probBlack[128 * 256 + 210] == 0.0f,
+          "R9-b foreignGuard: must stop 5px before neighbor white bubble (x180=%.3f x210=%.3f)",
+          probBlack[128 * 256 + 180], probBlack[128 * 256 + 210]);
+    return true;
+}
+
+// 47. (v4.4.3 R10 + R11 + Guardrail B) Dual-head selective r=1 sharp rescue, black-bg fgFloor, & dynamic spike shaving
+static bool testV443R10R11GuardrailBDualHeadStage4() {
+    // Part A: Guardrail B-2 (fgFloor) + R10 (dynamic spike shaving vs foreign black hair blob)
+    const int32_t W = 200;
+    const int32_t H = 200;
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    float* luma = static_cast<float*>(malloc(N * sizeof(float)));
+    float* upP = static_cast<float*>(malloc(N * sizeof(float)));
+    float* upRim = static_cast<float*>(malloc(N * sizeof(float)));
+    uint8_t* alpha = static_cast<uint8_t*>(malloc(N));
+    CHECK(luma && upP && upRim && alpha, "R10/R11 alloc failed");
+
+    for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+            const float dx = static_cast<float>(x - 100);
+            const float dy = static_cast<float>(y - 100);
+            const bool inWhiteCore = (dx * dx + dy * dy <= 42.0f * 42.0f);
+            // Left: own dark rim + dark spike (3px thick) extending 18px out into equal-luma black bg (x in [40..58], y in [99..101])
+            // Note: maxHalfThick = clamp(0.022*200, 7, 16) = 7px; spike is 3px wide surrounded by bright/non-dark?
+            // Put a 2px bright-gray highlight next to spike or thin dark spike on gray panel:
+            // Wait: on pure black background (luma=0.05), d2NonDark measures distance to pixels with luma > 0.35.
+            // So a thin dark rim right outside the white core (within 7px of white core, e.g. x=53..58) has d2NonDark <= 7^2!
+            // And on a light page (luma=0.80), a thin dark spike (width 4px) extending 18px outward has d2NonDark <= 2^2 <= 7^2!
+            // Let's test BOTH:
+            // 1) Top half (y < 100): light background (luma=0.85), sharp 4px dark spike going UP from y=58 to y=42 (16px beyond white core)
+            //    with high upP=0.90 & high upRim=0.85;
+            // 2) Right side (x > 142): thick 30x30 foreign black hair blob (x in [142..172], y in [85..115]) with low upRim=0.10;
+            // 3) Bottom rim (y in [142..146], x in [94..106]): equal-luma black background (luma=0.05) where guided filter alpha
+            //    collapsed to 0, but upP=0.90 & upRim=0.85 & d2NonDark <= 5^2 <= 7^2 -> Guardrail B-2 fgFloor MUST rescue it!
+            const bool inTopSpike = (x >= 98 && x <= 101 && y >= 42 && y <= 60);
+            const bool inRightHair = (x >= 142 && x <= 172 && y >= 85 && y <= 115);
+            const bool inBottomBlackBg = (y >= 142 && x >= 70 && x <= 130);
+            const bool inBottomOwnRim = (y >= 142 && y <= 146 && x >= 94 && x <= 106);
+
+            if (inWhiteCore) {
+                luma[idx] = 0.98f;
+                upP[idx] = 0.95f;
+                upRim[idx] = 0.15f;
+                alpha[idx] = 255u;
+            } else if (inTopSpike) {
+                luma[idx] = 0.08f;
+                upP[idx] = 0.90f;
+                upRim[idx] = 0.85f;
+                alpha[idx] = 240u;
+            } else if (inRightHair) {
+                luma[idx] = 0.06f;
+                upP[idx] = 0.72f;
+                upRim[idx] = 0.10f;
+                alpha[idx] = 240u;
+            } else if (inBottomOwnRim) {
+                luma[idx] = 0.05f;
+                upP[idx] = 0.90f;
+                upRim[idx] = 0.85f;
+                alpha[idx] = 0u;  // Simulates Guided Filter failure on equal-luminance black rim
+            } else if (inBottomBlackBg) {
+                luma[idx] = 0.05f;
+                upP[idx] = 0.05f;
+                upRim[idx] = 0.05f;
+                alpha[idx] = 0u;
+            } else {
+                luma[idx] = 0.85f;
+                upP[idx] = 0.02f;
+                upRim[idx] = 0.02f;
+                alpha[idx] = 0u;
+            }
+        }
+    }
+
+    CHECK(refineStickerAlphaStage4Dual(luma, upP, upRim, alpha, W, H, 0u, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "refineStickerAlphaStage4Dual failed");
+    // 1) Top sharp spike tip (x=100, y=44, 14px beyond white core > maxRimBase=4.5px) MUST survive via R10!
+    CHECK(alpha[44 * W + 100] >= 200u,
+          "R10: high-conf thin dark spike (rim=0.85) must survive dynamic spike shaving (alpha=%u)",
+          alpha[44 * W + 100]);
+    // 2) Thick foreign black hair blob far from white core (x=162, y=100, 20px out, rim=0.10) MUST be shaved to 0!
+    CHECK(alpha[100 * W + 162] == 0u,
+          "R10: thick foreign black hair blob (rim=0.10) must be shaved clean (alpha=%u)",
+          alpha[100 * W + 162]);
+    // 3) Bottom equal-luminance own rim (x=100, y=144, within 3px of white core, rim=0.85) MUST be rescued by fgFloor!
+    CHECK(alpha[144 * W + 100] >= 200u,
+          "Guardrail B-2: equal-luminance own rim must be rescued by fgFloor (alpha=%u)",
+          alpha[144 * W + 100]);
+
+    free(luma);
+    free(upP);
+    free(upRim);
+    free(alpha);
+
+    // Part B: Guardrail B-1 selective r=1 sharp rescue inside applyGuidedStickerCutoutRgbaDualClipped
+    // Compare dual-head cutout vs single-head cutout on a 128x128 crop containing:
+    // - Smooth oval white bubble with normal dark edge (probRim=0.10 -> MUST remain identical r=4 AA!)
+    // - Thin 2px dark spike tip (probSticker=0.85, probRim=0.80 -> r=1 sharp rescue lifts tip alpha!)
+    TestImage guideImg, fgSingle, fgDual;
+    CHECK(guideImg.init(128, 128, 220), "B1 guide init failed");
+    guideImg.ellipse(64, 64, 34, 34, 252, 0);
+    guideImg.ellipse(64, 64, 34, 34, 15, 2);
+    guideImg.fillRect(63, 18, 2, 14, 12);  // Thin 2px sharp dark spike going UP from y=30 to y=18
+
+    CHECK(fgSingle.init(128, 128, 220), "B1 fgSingle init failed");
+    CHECK(fgDual.init(128, 128, 220), "B1 fgDual init failed");
+    memcpy(fgSingle.rgba, guideImg.rgba, static_cast<size_t>(guideImg.stride) * 128u);
+    memcpy(fgDual.rgba, guideImg.rgba, static_cast<size_t>(guideImg.stride) * 128u);
+
+    float* mask256 = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    float* rim256 = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(mask256 && rim256, "B1 mask alloc failed");
+    for (int32_t y = 0; y < 256; ++y) {
+        const int32_t sy = y / 2;
+        for (int32_t x = 0; x < 256; ++x) {
+            const int32_t sx = x / 2;
+            const float dx = static_cast<float>(sx - 64);
+            const float dy = static_cast<float>(sy - 64);
+            const bool inOval = (dx * dx + dy * dy <= 35.0f * 35.0f);
+            const bool inSpike = (sx >= 63 && sx <= 64 && sy >= 18 && sy <= 32);
+            mask256[y * 256 + x] = (inOval || inSpike) ? 0.90f : 0.02f;
+            rim256[y * 256 + x] = inSpike ? 0.85f : 0.10f;
+        }
+    }
+
+    CHECK(applyGuidedStickerCutoutRgbaDualClipped(
+              guideImg.rgba, guideImg.stride, fgSingle.rgba, fgSingle.stride,
+              nullptr, 0, 128, 128, mask256, nullptr, 256,
+              0.0f, 0.0f, 256.0f, 256.0f, 4, 4, 3, 4, 2, 0u, 0u,
+              0, 0, 128, 128, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "B1 single-head cutout failed");
+    CHECK(applyGuidedStickerCutoutRgbaDualClipped(
+              guideImg.rgba, guideImg.stride, fgDual.rgba, fgDual.stride,
+              nullptr, 0, 128, 128, mask256, rim256, 256,
+              0.0f, 0.0f, 256.0f, 256.0f, 4, 4, 3, 4, 2, 0u, 0u,
+              0, 0, 128, 128, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "B1 dual-head cutout failed");
+
+    // 1) Smooth bottom oval edge (y=96..102, x=64, where rim=0.10) must be 100% identical to r=4 smooth AA!
+    for (int32_t y = 94; y <= 104; ++y) {
+        const uint8_t aS = fgSingle.rgba[y * fgSingle.stride + 64 * 4 + 3];
+        const uint8_t aD = fgDual.rgba[y * fgDual.stride + 64 * 4 + 3];
+        CHECK(aS == aD, "Guardrail B-1: smooth oval edge at y=%d must keep r=4 AA (single=%u dual=%u)", y, aS, aD);
+    }
+    // 2) Sharp spike tip (x=63, y=20) with rim=0.85 must have >= single-head alpha and be rescued (> 128)!
+    const uint8_t tipSingle = fgSingle.rgba[20 * fgSingle.stride + 63 * 4 + 3];
+    const uint8_t tipDual = fgDual.rgba[20 * fgDual.stride + 63 * 4 + 3];
+    CHECK(tipDual >= tipSingle && tipDual >= 180u,
+          "Guardrail B-1: dual-head r=1 sharp rescue must preserve thin dark spike tip (single=%u dual=%u)",
+          tipSingle, tipDual);
+
+    free(mask256);
+    free(rim256);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -3113,6 +3775,13 @@ int main() {
     runTest("v442_r5_spiky_burst_24_and_thin_sieve_rejection", testV442R5SpikyBurst24AndThinSieveRejection);
     runTest("v442_r4_hardened_internal_bold_glyph_vs_long_divider", testV442R4HardenedInternalBoldGlyphExemptionVsLongDivider);
     runTest("v442_r1_inner_roi_vs_physical_edge_split", testV442R1InnerRoiVsPhysicalEdgeSplit);
+    runTest("v443_arch3_dynamic_header_load_validation", testV443Arch3DynamicHeaderLoadValidation);
+    runTest("v443_pthread_pool_zero_lsb_determinism_and_benchmark", testV443PthreadPoolZeroLsbDeterminismAndBenchmark);
+    runTest("v443_r7_diagonal_neck_connectivity_and_zero_black_line_leak", testV443R7DiagonalNeckConnectivityAndZeroBlackLineLeak);
+    runTest("v443_r8a_enclosed_kanji_parent_cavity_escape", testV443R8aEnclosedKanjiParentCavityEscape);
+    runTest("v443_r8b_concave_bay_topology_containment", testV443R8bConcaveBayTopologyContainment);
+    runTest("v443_r9_guardrail_a_black_surround_vs_white_bg_hair", testV443R9GuardrailABlackSurroundVsWhiteBgHair);
+    runTest("v443_r10_r11_guardrail_b_dual_head_stage4", testV443R10R11GuardrailBDualHeadStage4);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

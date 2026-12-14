@@ -352,7 +352,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (gfSt == BUBBLE_STATUS_OK && gfW >= 4 && gfH >= 4) {
             const int32_t sStride = gfW * 4;
             const uint8_t fuzzDark = (flags >> 6) & 1u;
-            (void)refineStickerAlphaStage4(guide.data(), snapped.data(), gfW, gfH, fuzzDark, nullptr, nullptr);
+            (void)refineStickerAlphaStage4Dual(
+                guide.data(), prob.data(), (flags & 0x02u) ? prob.data() : nullptr,
+                snapped.data(), gfW, gfH, fuzzDark, nullptr, nullptr);
 
             std::vector<uint8_t> shadowOut(static_cast<size_t>(sStride) * static_cast<size_t>(gfH), 0xCCu);
             (void)generateStickerShadowRgba(
@@ -388,23 +390,48 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    // 8. Fuzz Stage-3 extractTightBubbleBoundsWithBarrier256 on synthetic 256x256 input.
+    // 8. Fuzz dynamic Stage-3 (256 or 320, dual-head) & Stage-4 dual-head cutout on synthetic inputs.
     if ((flags & 0x07u) == 0u) {
-        std::vector<float> prob256(256u * 256u, 0.0f);
-        std::vector<uint8_t> rgba256(256u * 256u * 4u, 255u);
-        for (size_t i = 0u; i < 256u * 256u; ++i) {
+        const int32_t gSize = (flags & 0x08u) ? 320 : 256;
+        const size_t gN = static_cast<size_t>(gSize) * static_cast<size_t>(gSize);
+        std::vector<float> probGrid(gN, 0.0f);
+        std::vector<float> rimGrid(gN, 0.0f);
+        std::vector<uint8_t> rgbaGrid(gN * 4u, 255u);
+        for (size_t i = 0u; i < gN; ++i) {
             const uint8_t b0 = payloadLen > 0 ? payload[i % payloadLen] : 200u;
             const uint8_t b1 = payloadLen > 0 ? payload[(i * 5u + 3u) % payloadLen] : 180u;
-            prob256[i] = static_cast<float>(b0) / 255.0f;
-            rgba256[i * 4u + 0u] = b1;
-            rgba256[i * 4u + 1u] = b1;
-            rgba256[i * 4u + 2u] = b1;
-            rgba256[i * 4u + 3u] = 255u;
+            const uint8_t b2 = payloadLen > 0 ? payload[(i * 7u + 1u) % payloadLen] : 120u;
+            probGrid[i] = static_cast<float>(b0) / 255.0f;
+            rimGrid[i] = static_cast<float>(b2) / 255.0f;
+            rgbaGrid[i * 4u + 0u] = b1;
+            rgbaGrid[i * 4u + 1u] = b1;
+            rgbaGrid[i * 4u + 2u] = b1;
+            rgbaGrid[i * 4u + 3u] = 255u;
         }
+        const bool useRim = (flags & 0x10u) != 0u;
+        const int32_t vx0 = static_cast<int32_t>(cur.u8() % 32u);
+        const int32_t vy0 = static_cast<int32_t>(cur.u8() % 32u);
+        const int32_t vx1 = gSize - static_cast<int32_t>(cur.u8() % 32u);
+        const int32_t vy1 = gSize - static_cast<int32_t>(cur.u8() % 32u);
         BubbleMaskBoundsC bnd{};
-        (void)extractTightBubbleBoundsWithBarrier256(
-            prob256.data(), rgba256.data(), 256 * 4, cfg.invertLuma, 2u,
-            tapX, tapY, 0.45f, 3, 1u, &bnd);
+        (void)extractTightBubbleBoundsWithBarrierClipped(
+            probGrid.data(), useRim ? rimGrid.data() : nullptr,
+            rgbaGrid.data(), gSize * 4, gSize, cfg.invertLuma, 2u,
+            tapX, tapY, 0.45f, 3, 1u, vx0, vy0, vx1, vy1,
+            probGrid.data(), useRim ? rimGrid.data() : nullptr, &bnd);
+
+        const int32_t cropW = 48;
+        const int32_t cropH = 48;
+        std::vector<uint8_t> cropGuide(static_cast<size_t>(cropW * cropH) * 4u, 220u);
+        std::vector<uint8_t> cropFg(static_cast<size_t>(cropW * cropH) * 4u, 220u);
+        std::vector<uint8_t> cropShadow(static_cast<size_t>(cropW * cropH) * 4u, 0u);
+        (void)applyGuidedStickerCutoutRgbaDualClipped(
+            cropGuide.data(), cropW * 4, cropFg.data(), cropW * 4,
+            cropShadow.data(), cropW * 4, cropW, cropH,
+            probGrid.data(), useRim ? rimGrid.data() : nullptr, gSize,
+            0.0f, 0.0f, static_cast<float>(gSize), static_cast<float>(gSize),
+            4, 3, 3, 3, 2, (flags & 0x20u) ? 1u : 0u, (flags & 0x40u) ? 1u : 0u,
+            0, 0, cropW, cropH, nullptr, nullptr);
     }
 
     return 0;

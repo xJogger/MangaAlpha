@@ -8,11 +8,37 @@
 
 #include "bubble_detector_core.h"
 
+#if defined(__wasm__)
+#include <stddef.h>
+#include <stdint.h>
+extern "C" {
+void* malloc(size_t size);
+void* calloc(size_t count, size_t size);
+void* realloc(void* ptr, size_t size);
+void free(void* ptr);
+void* memcpy(void* dst, const void* src, size_t n);
+void* memmove(void* dst, const void* src, size_t n);
+void* memset(void* dst, int c, size_t n);
+double log(double x);
+float hypotf(float x, float y);
+}
+[[maybe_unused]] static inline float sqrtf(float x) noexcept { return __builtin_sqrtf(x); }
+[[maybe_unused]] static inline double sqrt(double x) noexcept { return __builtin_sqrt(x); }
+[[maybe_unused]] static inline float floorf(float x) noexcept { return __builtin_floorf(x); }
+[[maybe_unused]] static inline double floor(double x) noexcept { return __builtin_floor(x); }
+[[maybe_unused]] static inline float ceilf(float x) noexcept { return __builtin_ceilf(x); }
+[[maybe_unused]] static inline double ceil(double x) noexcept { return __builtin_ceil(x); }
+[[maybe_unused]] static inline float fabsf(float x) noexcept { return __builtin_fabsf(x); }
+[[maybe_unused]] static inline double fabs(double x) noexcept { return __builtin_fabs(x); }
+[[maybe_unused]] static inline bool isfinite(float x) noexcept { return __builtin_isfinite(x); }
+[[maybe_unused]] static inline bool isfinite(double x) noexcept { return __builtin_isfinite(x); }
+#else
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 namespace {
 
@@ -1304,15 +1330,73 @@ static double computeShapeScore(const Component& c, double pageArea) {
     return 0.45 * aspectScore + 0.3 * areaScore + 0.15 * solidityScore + 0.1 * sizePrior;
 }
 
-static bool containsCandidate(const Component& parent, const Component& child) {
-    const double cx = static_cast<double>(child.x) + static_cast<double>(child.w) * 0.5;
-    const double cy = static_cast<double>(child.y) + static_cast<double>(child.h) * 0.5;
-    return child.id != parent.id &&
-           cx > static_cast<double>(parent.x) &&
-           cx < static_cast<double>(parent.x + parent.w) &&
-           cy > static_cast<double>(parent.y) &&
-           cy < static_cast<double>(parent.y + parent.h) &&
-           child.area < parent.area;
+// R8-b: 4-way orthogonal pixel-ray topological containment test.
+// Returns true ONLY when rays cast Left, Right, Up, and Down from child's center
+// all strike `labelsBuf == parent.id` inside parent's bounding box, preventing
+// independent small bubbles nestled inside L-shaped / C-shaped merged twin bays
+// from being mistakenly counted as enclosed children.
+static bool containsCandidateTopology(
+    const Component& parent,
+    const Component& child,
+    const int32_t* labelsBuf,
+    int32_t width,
+    int32_t height) {
+    if (child.id == parent.id || child.area >= parent.area) return false;
+    const double cxD = static_cast<double>(child.x) + static_cast<double>(child.w) * 0.5;
+    const double cyD = static_cast<double>(child.y) + static_cast<double>(child.h) * 0.5;
+    if (cxD <= static_cast<double>(parent.x) ||
+        cxD >= static_cast<double>(parent.x + parent.w) ||
+        cyD <= static_cast<double>(parent.y) ||
+        cyD >= static_cast<double>(parent.y + parent.h)) {
+        return false;
+    }
+    if (labelsBuf == nullptr || width <= 0 || height <= 0) return false;
+
+    const int32_t cx = clampI32(static_cast<int32_t>(floor(cxD)), 0, width - 1);
+    const int32_t cy = clampI32(static_cast<int32_t>(floor(cyD)), 0, height - 1);
+    const int32_t px0 = maxI32(0, parent.x);
+    const int32_t px1 = minI32(width - 1, parent.x + parent.w - 1);
+    const int32_t py0 = maxI32(0, parent.y);
+    const int32_t py1 = minI32(height - 1, parent.y + parent.h - 1);
+    const size_t w = static_cast<size_t>(width);
+    const int32_t pid = parent.id;
+    const size_t rowBase = static_cast<size_t>(cy) * w;
+
+    bool hitL = false;
+    for (int32_t x = cx - 1; x >= px0; --x) {
+        if (labelsBuf[rowBase + static_cast<size_t>(x)] == pid) {
+            hitL = true;
+            break;
+        }
+    }
+    if (!hitL) return false;
+
+    bool hitR = false;
+    for (int32_t x = cx + 1; x <= px1; ++x) {
+        if (labelsBuf[rowBase + static_cast<size_t>(x)] == pid) {
+            hitR = true;
+            break;
+        }
+    }
+    if (!hitR) return false;
+
+    bool hitU = false;
+    for (int32_t y = cy - 1; y >= py0; --y) {
+        if (labelsBuf[static_cast<size_t>(y) * w + static_cast<size_t>(cx)] == pid) {
+            hitU = true;
+            break;
+        }
+    }
+    if (!hitU) return false;
+
+    bool hitD = false;
+    for (int32_t y = cy + 1; y <= py1; ++y) {
+        if (labelsBuf[static_cast<size_t>(y) * w + static_cast<size_t>(cx)] == pid) {
+            hitD = true;
+            break;
+        }
+    }
+    return hitD;
 }
 
 // Counts independent text-sized strokes truly inside component `c` that do NOT
@@ -1590,7 +1674,7 @@ static BubbleStatusC detectWhiteBubbles(
         int32_t childCount = 0;
         for (size_t j = 0; j < provisional.size(); ++j) {
             if (i == j) continue;
-            if (containsCandidate(c, provisional[j].comp)) {
+            if (containsCandidateTopology(c, provisional[j].comp, labelsBuf, width, height)) {
                 childCount += 1;
             }
         }

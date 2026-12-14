@@ -7,11 +7,14 @@
  */
 
 // 100% pure C++17 zero-STL, zero-exception, zero-RTTI, zero-JNI/Android
-// implementation of BubbleMicroUNet v2, Stage-3 barrier neck-cut & anti-sieve gate,
-// Fast Guided Filter, Stage-4 white-core shave & AA-preserving hole fill, contour
-// shadow, e-ink pure B&W moat/outline sticker composer, and classic CV fallback kernel.
+// implementation of BubbleMicroUNet v2/v3 (dynamic arch=2 & dual-head arch=3),
+// L1-tiled 1x1 pointwise kernels, ARM NEON / WASM SIMD128 / scalar parity,
+// sleeping Android arm64 pthread pool (0-LSB deterministic), R6..R11 + Guardrail A/B,
+// Fast Guided Filter, contour drop shadow, e-ink pure B&W moat/outline sticker
+// composer, and classic CV fallback kernel.
 //
-// ARMv7 Cortex-A9 safety (§6.12): strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32).
+// ARMv7 Cortex-A9 safety (§6.12): strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32),
+// avoids 64-bit integer divisions and runtime integer divisions in hot loops.
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -19,25 +22,53 @@
 
 #include "bubble_micro_unet_core.h"
 
+#if defined(__wasm__)
+#include <stddef.h>
+#include <stdint.h>
+extern "C" {
+void* malloc(size_t size);
+void* calloc(size_t count, size_t size);
+void* realloc(void* ptr, size_t size);
+void free(void* ptr);
+void* memcpy(void* dst, const void* src, size_t n);
+void* memmove(void* dst, const void* src, size_t n);
+void* memset(void* dst, int c, size_t n);
+float expf(float x);
+}
+[[maybe_unused]] static inline float sqrtf(float x) noexcept { return __builtin_sqrtf(x); }
+[[maybe_unused]] static inline float floorf(float x) noexcept { return __builtin_floorf(x); }
+[[maybe_unused]] static inline float ceilf(float x) noexcept { return __builtin_ceilf(x); }
+[[maybe_unused]] static inline float fabsf(float x) noexcept { return __builtin_fabsf(x); }
+[[maybe_unused]] static inline bool isfinite(float x) noexcept { return __builtin_isfinite(x); }
+#else
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
+#if (defined(__ANDROID__) && defined(__aarch64__)) || defined(BUBBLE_ENABLE_PTHREAD_POOL)
+#define BUBBLE_USE_PTHREAD_POOL 1
+#include <pthread.h>
+#include <unistd.h>
+#else
+#define BUBBLE_USE_PTHREAD_POOL 0
 #endif
 
 namespace {
 
-constexpr int32_t kInputSize = 256;
+constexpr int32_t kInputSize256 = 256;
 constexpr size_t kPlane256 = 256u * 256u;
-// s0(16@256=1,048,576) + s1(24@128=393,216) + s2(48@64=196,608) + s3(96@32=98,304) = 1,736,704 floats
-constexpr size_t kSkipBufFloats =
-    16u * kPlane256 + 24u * 128u * 128u + 48u * 64u * 64u + 96u * 32u * 32u;
-constexpr size_t kWorkABufFloats = 24u * kPlane256;      // 1,572,864 floats (6.0 MiB)
-constexpr size_t kWorkBBufFloats = 24u * 128u * 128u;    //   393,216 floats (1.5 MiB)
+constexpr int32_t kMaxModelInputSize = 512;
+constexpr int32_t kMaxPoolThreads = 4;
+constexpr size_t kPwSpatialTile = 128u;
 constexpr float kPiF = 3.14159265358979323846f;
 constexpr int32_t kMaxGuidedDim = 4096;
 constexpr uint64_t kMaxGuidedPixels = 4194304ULL;
@@ -120,8 +151,22 @@ private:
 
 inline int32_t minI32(int32_t a, int32_t b) noexcept { return a < b ? a : b; }
 inline int32_t maxI32(int32_t a, int32_t b) noexcept { return a > b ? a : b; }
+inline size_t maxSize(size_t a, size_t b) noexcept { return a > b ? a : b; }
 inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+inline int32_t roundHalfUp(float x) noexcept {
+    return static_cast<int32_t>(floorf(x + 0.5f));
+}
+
+inline uint32_t packXY(int32_t x, int32_t y) noexcept {
+    return (static_cast<uint32_t>(y) << 16) | static_cast<uint32_t>(x & 0xFFFF);
+}
+inline int32_t unpackX(uint32_t p) noexcept { return static_cast<int32_t>(p & 0xFFFFu); }
+inline int32_t unpackY(uint32_t p) noexcept { return static_cast<int32_t>(p >> 16); }
+
+inline bool isSupportedModelSize(int32_t s) noexcept {
+    return s == 256 || s == 320;
 }
 
 inline bool clampValidRect(
@@ -239,6 +284,171 @@ struct CancelProbe {
     }
 };
 
+// -----------------------------------------------------------------------------
+// Lightweight Sleeping POSIX pthread Pool (Android arm64 & optional host test)
+// Zero spin-wait: workers park in pthread_cond_wait immediately after each stage.
+// -----------------------------------------------------------------------------
+
+typedef void (*ParallelTaskFn)(void* ctx, int32_t itemIdx, int32_t workerId);
+
+#if BUBBLE_USE_PTHREAD_POOL
+
+static int32_t gRequestedThreadCount = 0;  // 0 = auto, 1 = single-thread, 2..4 = explicit
+
+// Zero-C++-ABI (APP_STL := none safe) static POD sleeping pthread pool:
+// avoids function-local static __cxa_guard_acquire/__cxa_guard_release and __cxa_atexit.
+struct PoolWorkerArg {
+    int32_t tid;
+};
+
+static pthread_mutex_t gPoolDispatchMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gPoolMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gPoolCvWork = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t gPoolCvDone = PTHREAD_COND_INITIALIZER;
+static pthread_t gPoolThreads[kMaxPoolThreads - 1];
+static PoolWorkerArg gPoolWorkerArgs[kMaxPoolThreads - 1];
+static bool gPoolStarted[kMaxPoolThreads - 1] = {};
+static int32_t gPoolHelpersStarted = 0;
+static uint64_t gPoolGeneration = 0u;
+static bool gPoolShutdown = false;
+static ParallelTaskFn gPoolFn = nullptr;
+static void* gPoolCtx = nullptr;
+static int32_t gPoolTotalItems = 0;
+static int32_t gPoolActiveThreads = 1;
+static int32_t gPoolRemainingHelpers = 0;
+static int32_t gPoolNextItem = 0;
+
+static int32_t poolResolveEffectiveThreads() noexcept {
+    const int32_t req = __atomic_load_n(&gRequestedThreadCount, __ATOMIC_RELAXED);
+    if (req == 1) return 1;
+    if (req >= 2) return minI32(kMaxPoolThreads, req);
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores < 1) cores = 2;
+    const int32_t half = static_cast<int32_t>(cores / 2);
+    return clampI32(half, 2, kMaxPoolThreads);
+}
+
+static void poolRunItems(ParallelTaskFn fn, void* ctx, int32_t totalItems, int32_t tid) noexcept {
+    while (true) {
+        const int32_t item = __atomic_fetch_add(&gPoolNextItem, 1, __ATOMIC_ACQ_REL);
+        if (item >= totalItems) break;
+        fn(ctx, item, tid);
+    }
+}
+
+static void* poolWorkerEntry(void* rawArg) noexcept {
+    const int32_t tid = static_cast<PoolWorkerArg*>(rawArg)->tid;
+    uint64_t seenGen = 0u;
+    pthread_mutex_lock(&gPoolMu);
+    while (true) {
+        while (!gPoolShutdown && gPoolGeneration == seenGen) {
+            pthread_cond_wait(&gPoolCvWork, &gPoolMu);
+        }
+        if (gPoolShutdown) {
+            pthread_mutex_unlock(&gPoolMu);
+            return nullptr;
+        }
+        seenGen = gPoolGeneration;
+        if (tid >= gPoolActiveThreads) {
+            continue;
+        }
+        ParallelTaskFn localFn = gPoolFn;
+        void* localCtx = gPoolCtx;
+        const int32_t localTotal = gPoolTotalItems;
+        pthread_mutex_unlock(&gPoolMu);
+
+        poolRunItems(localFn, localCtx, localTotal, tid);
+
+        pthread_mutex_lock(&gPoolMu);
+        --gPoolRemainingHelpers;
+        if (gPoolRemainingHelpers == 0) {
+            pthread_cond_signal(&gPoolCvDone);
+        }
+    }
+}
+
+static void poolEnsureHelpersLocked(int32_t needHelpers) noexcept {
+    while (gPoolHelpersStarted < needHelpers && gPoolHelpersStarted < (kMaxPoolThreads - 1)) {
+        const int32_t idx = gPoolHelpersStarted;
+        gPoolWorkerArgs[idx].tid = idx + 1;
+        if (pthread_create(&gPoolThreads[idx], nullptr, &poolWorkerEntry, &gPoolWorkerArgs[idx]) != 0) {
+            break;
+        }
+        gPoolStarted[idx] = true;
+        ++gPoolHelpersStarted;
+    }
+}
+
+__attribute__((destructor)) static void poolShutdownOnUnload() noexcept {
+    pthread_mutex_lock(&gPoolMu);
+    gPoolShutdown = true;
+    pthread_cond_broadcast(&gPoolCvWork);
+    pthread_mutex_unlock(&gPoolMu);
+    for (int32_t i = 0; i < gPoolHelpersStarted; ++i) {
+        if (gPoolStarted[i]) {
+            pthread_join(gPoolThreads[i], nullptr);
+            gPoolStarted[i] = false;
+        }
+    }
+    gPoolHelpersStarted = 0;
+}
+
+static void parallelFor(int32_t totalItems, ParallelTaskFn fn, void* ctx) noexcept {
+    if (totalItems <= 0 || !fn) return;
+    const int32_t effThreads = poolResolveEffectiveThreads();
+    if (effThreads <= 1 || totalItems <= 1) {
+        for (int32_t i = 0; i < totalItems; ++i) {
+            fn(ctx, i, 0);
+        }
+        return;
+    }
+
+    pthread_mutex_lock(&gPoolDispatchMu);
+    const int32_t nThreads = minI32(effThreads, totalItems);
+    const int32_t needHelpers = nThreads - 1;
+    poolEnsureHelpersLocked(needHelpers);
+
+    const int32_t actualHelpers = minI32(needHelpers, gPoolHelpersStarted);
+    if (actualHelpers <= 0) {
+        pthread_mutex_unlock(&gPoolDispatchMu);
+        for (int32_t i = 0; i < totalItems; ++i) {
+            fn(ctx, i, 0);
+        }
+        return;
+    }
+
+    pthread_mutex_lock(&gPoolMu);
+    gPoolFn = fn;
+    gPoolCtx = ctx;
+    gPoolTotalItems = totalItems;
+    gPoolActiveThreads = actualHelpers + 1;
+    gPoolRemainingHelpers = actualHelpers;
+    __atomic_store_n(&gPoolNextItem, 0, __ATOMIC_RELEASE);
+    ++gPoolGeneration;
+    pthread_cond_broadcast(&gPoolCvWork);
+    pthread_mutex_unlock(&gPoolMu);
+
+    // Caller thread executes as worker 0.
+    poolRunItems(fn, ctx, totalItems, 0);
+
+    pthread_mutex_lock(&gPoolMu);
+    while (gPoolRemainingHelpers > 0) {
+        pthread_cond_wait(&gPoolCvDone, &gPoolMu);
+    }
+    pthread_mutex_unlock(&gPoolMu);
+    pthread_mutex_unlock(&gPoolDispatchMu);
+}
+
+#else
+
+static inline void parallelFor(int32_t totalItems, ParallelTaskFn fn, void* ctx) noexcept {
+    for (int32_t i = 0; i < totalItems; ++i) {
+        fn(ctx, i, 0);
+    }
+}
+
+#endif
+
 inline float siluScalar(float x) noexcept {
     if (!isfinite(x)) return (x > 0.0f) ? 80.0f : 0.0f;
     if (x <= -80.0f) return 0.0f;
@@ -269,6 +479,21 @@ inline void fillPlane(float* dst, size_t n, float val) noexcept {
     for (; i < n; ++i) {
         dst[i] = val;
     }
+#elif defined(__wasm_simd128__)
+    const v128_t vv = wasm_f32x4_splat(val);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        wasm_v128_store(dst + i + 0u, vv);
+        wasm_v128_store(dst + i + 4u, vv);
+        wasm_v128_store(dst + i + 8u, vv);
+        wasm_v128_store(dst + i + 12u, vv);
+    }
+    for (; i + 4u <= n; i += 4u) {
+        wasm_v128_store(dst + i, vv);
+    }
+    for (; i < n; ++i) {
+        dst[i] = val;
+    }
 #else
     for (size_t i = 0u; i < n; ++i) {
         dst[i] = val;
@@ -277,7 +502,7 @@ inline void fillPlane(float* dst, size_t n, float val) noexcept {
 }
 
 // Pointwise multiply-accumulate: dst[i] += weight * src[i]
-// Strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32 for Cortex-A9 safety).
+// Strictly uses mul + add (NEVER FMA for Cortex-A9 & 3-backend 0-1 LSB parity).
 inline void axpyPlane(float* dst, const float* src, size_t n, float weight) noexcept {
     if (weight == 0.0f) return;
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -305,6 +530,31 @@ inline void axpyPlane(float* dst, const float* src, size_t n, float weight) noex
     for (; i < n; ++i) {
         dst[i] += src[i] * weight;
     }
+#elif defined(__wasm_simd128__)
+    const v128_t vw = wasm_f32x4_splat(weight);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        v128_t d0 = wasm_v128_load(dst + i + 0u);
+        v128_t s0 = wasm_v128_load(src + i + 0u);
+        v128_t d1 = wasm_v128_load(dst + i + 4u);
+        v128_t s1 = wasm_v128_load(src + i + 4u);
+        v128_t d2 = wasm_v128_load(dst + i + 8u);
+        v128_t s2 = wasm_v128_load(src + i + 8u);
+        v128_t d3 = wasm_v128_load(dst + i + 12u);
+        v128_t s3 = wasm_v128_load(src + i + 12u);
+        wasm_v128_store(dst + i + 0u, wasm_f32x4_add(d0, wasm_f32x4_mul(s0, vw)));
+        wasm_v128_store(dst + i + 4u, wasm_f32x4_add(d1, wasm_f32x4_mul(s1, vw)));
+        wasm_v128_store(dst + i + 8u, wasm_f32x4_add(d2, wasm_f32x4_mul(s2, vw)));
+        wasm_v128_store(dst + i + 12u, wasm_f32x4_add(d3, wasm_f32x4_mul(s3, vw)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        v128_t d0 = wasm_v128_load(dst + i);
+        v128_t s0 = wasm_v128_load(src + i);
+        wasm_v128_store(dst + i, wasm_f32x4_add(d0, wasm_f32x4_mul(s0, vw)));
+    }
+    for (; i < n; ++i) {
+        dst[i] += src[i] * weight;
+    }
 #else
     for (size_t i = 0u; i < n; ++i) {
         dst[i] += src[i] * weight;
@@ -312,7 +562,72 @@ inline void axpyPlane(float* dst, const float* src, size_t n, float weight) noex
 #endif
 }
 
-// Locked 2x bilinear upsampling formula (Redline #3):
+// 4-output-channel simultaneous L1-tile multiply-accumulate:
+//   acc0[k] += src[k] * w0; ...; acc3[k] += src[k] * w3
+// Reads each input vector `src[k..k+3]` ONCE for 4 output channels (4x DRAM/L3 bandwidth cut).
+inline void axpy4Tile(
+    float* acc0,
+    float* acc1,
+    float* acc2,
+    float* acc3,
+    const float* src,
+    size_t len,
+    float w0,
+    float w1,
+    float w2,
+    float w3) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vw1 = vdupq_n_f32(w1);
+    const float32x4_t vw2 = vdupq_n_f32(w2);
+    const float32x4_t vw3 = vdupq_n_f32(w3);
+    size_t k = 0u;
+    for (; k + 4u <= len; k += 4u) {
+        const float32x4_t vs = vld1q_f32(src + k);
+        vst1q_f32(acc0 + k, vaddq_f32(vld1q_f32(acc0 + k), vmulq_f32(vs, vw0)));
+        vst1q_f32(acc1 + k, vaddq_f32(vld1q_f32(acc1 + k), vmulq_f32(vs, vw1)));
+        vst1q_f32(acc2 + k, vaddq_f32(vld1q_f32(acc2 + k), vmulq_f32(vs, vw2)));
+        vst1q_f32(acc3 + k, vaddq_f32(vld1q_f32(acc3 + k), vmulq_f32(vs, vw3)));
+    }
+    for (; k < len; ++k) {
+        const float s = src[k];
+        acc0[k] += s * w0;
+        acc1[k] += s * w1;
+        acc2[k] += s * w2;
+        acc3[k] += s * w3;
+    }
+#elif defined(__wasm_simd128__)
+    const v128_t vw0 = wasm_f32x4_splat(w0);
+    const v128_t vw1 = wasm_f32x4_splat(w1);
+    const v128_t vw2 = wasm_f32x4_splat(w2);
+    const v128_t vw3 = wasm_f32x4_splat(w3);
+    size_t k = 0u;
+    for (; k + 4u <= len; k += 4u) {
+        const v128_t vs = wasm_v128_load(src + k);
+        wasm_v128_store(acc0 + k, wasm_f32x4_add(wasm_v128_load(acc0 + k), wasm_f32x4_mul(vs, vw0)));
+        wasm_v128_store(acc1 + k, wasm_f32x4_add(wasm_v128_load(acc1 + k), wasm_f32x4_mul(vs, vw1)));
+        wasm_v128_store(acc2 + k, wasm_f32x4_add(wasm_v128_load(acc2 + k), wasm_f32x4_mul(vs, vw2)));
+        wasm_v128_store(acc3 + k, wasm_f32x4_add(wasm_v128_load(acc3 + k), wasm_f32x4_mul(vs, vw3)));
+    }
+    for (; k < len; ++k) {
+        const float s = src[k];
+        acc0[k] += s * w0;
+        acc1[k] += s * w1;
+        acc2[k] += s * w2;
+        acc3[k] += s * w3;
+    }
+#else
+    for (size_t k = 0u; k < len; ++k) {
+        const float s = src[k];
+        acc0[k] += s * w0;
+        acc1[k] += s * w1;
+        acc2[k] += s * w2;
+        acc3[k] += s * w3;
+    }
+#endif
+}
+
+// Locked 2x bilinear upsampling formula:
 //   src = clamp((dst + 0.5f) * 0.5f - 0.5f, 0.0f, float(H - 1))
 static void bilinearUp2xPlane(
     const float* src,
@@ -321,12 +636,13 @@ static void bilinearUp2xPlane(
     float* dst) noexcept {
     const int32_t outH = inH * 2;
     const int32_t outW = inW * 2;
+    if (outW <= 0 || outH <= 0 || outW > kMaxModelInputSize) return;
     const float maxY = static_cast<float>(inH - 1);
     const float maxX = static_cast<float>(inW - 1);
 
-    int32_t x0Tab[256];
-    int32_t x1Tab[256];
-    float wxTab[256];
+    int32_t x0Tab[kMaxModelInputSize];
+    int32_t x1Tab[kMaxModelInputSize];
+    float wxTab[kMaxModelInputSize];
     for (int32_t ox = 0; ox < outW; ++ox) {
         const float sx = clampF((static_cast<float>(ox) + 0.5f) * 0.5f - 0.5f, 0.0f, maxX);
         const int32_t x0 = static_cast<int32_t>(floorf(sx));
@@ -371,32 +687,34 @@ static void dwConv3x3SiluPlane(
     float* dst) noexcept {
     const int32_t outH = (stride == 2) ? (inH / 2) : inH;
     const int32_t outW = (stride == 2) ? (inW / 2) : inW;
+    const int32_t d = dilation > 1 ? dilation : 1;
 
     const float k00 = k3x3[0], k01 = k3x3[1], k02 = k3x3[2];
     const float k10 = k3x3[3], k11 = k3x3[4], k12 = k3x3[5];
     const float k20 = k3x3[6], k21 = k3x3[7], k22 = k3x3[8];
 
-    if (stride == 1 && dilation == 1 && outH >= 3 && outW >= 4) {
-        // Interior rows (1..outH-2) and interior columns (1..outW-2) vectorized with NEON.
+    if (stride == 1 && outH >= 2 * d + 1 && outW >= 2 * d + 4) {
+        // Vectorized stride=1 path supporting ANY dilation >= 1 (d=1, 2, 4, 6).
         for (int32_t y = 0; y < outH; ++y) {
             float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(outW);
-            const bool hasTop = (y > 0);
-            const bool hasBot = (y + 1 < inH);
-            const float* r0 = hasTop ? (src + static_cast<size_t>(y - 1) * static_cast<size_t>(inW)) : nullptr;
+            const bool hasTop = (y - d >= 0);
+            const bool hasBot = (y + d < inH);
+            const float* r0 = hasTop ? (src + static_cast<size_t>(y - d) * static_cast<size_t>(inW)) : nullptr;
             const float* r1 = src + static_cast<size_t>(y) * static_cast<size_t>(inW);
-            const float* r2 = hasBot ? (src + static_cast<size_t>(y + 1) * static_cast<size_t>(inW)) : nullptr;
+            const float* r2 = hasBot ? (src + static_cast<size_t>(y + d) * static_cast<size_t>(inW)) : nullptr;
 
-            // Left border x = 0
-            {
+            // Left border [0 .. d-1]
+            for (int32_t x = 0; x < d; ++x) {
                 float acc = bias;
-                if (hasTop) acc += r0[0] * k01 + r0[1] * k02;
-                acc += r1[0] * k11 + r1[1] * k12;
-                if (hasBot) acc += r2[0] * k21 + r2[1] * k22;
-                outRow[0] = siluScalar(acc);
+                if (hasTop) acc += r0[x] * k01 + r0[x + d] * k02;
+                acc += r1[x] * k11 + r1[x + d] * k12;
+                if (hasBot) acc += r2[x] * k21 + r2[x + d] * k22;
+                outRow[x] = siluScalar(acc);
             }
 
             if (hasTop && hasBot) {
-                int32_t x = 1;
+                int32_t x = d;
+                const int32_t xLimit = outW - d;
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 const float32x4_t vb = vdupq_n_f32(bias);
                 const float32x4_t vk00 = vdupq_n_f32(k00);
@@ -409,17 +727,17 @@ static void dwConv3x3SiluPlane(
                 const float32x4_t vk21 = vdupq_n_f32(k21);
                 const float32x4_t vk22 = vdupq_n_f32(k22);
 
-                for (; x + 4 <= outW - 1; x += 4) {
+                for (; x + 4 <= xLimit; x += 4) {
                     float32x4_t acc = vb;
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x - 1), vk00));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 0), vk01));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 1), vk02));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x - 1), vk10));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 0), vk11));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 1), vk12));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x - 1), vk20));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 0), vk21));
-                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 1), vk22));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x - d), vk00));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x), vk01));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + d), vk02));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x - d), vk10));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x), vk11));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + d), vk12));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x - d), vk20));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x), vk21));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + d), vk22));
                     float tmp[4];
                     vst1q_f32(tmp, acc);
                     outRow[x + 0] = siluScalar(tmp[0]);
@@ -427,40 +745,68 @@ static void dwConv3x3SiluPlane(
                     outRow[x + 2] = siluScalar(tmp[2]);
                     outRow[x + 3] = siluScalar(tmp[3]);
                 }
+#elif defined(__wasm_simd128__)
+                const v128_t vb = wasm_f32x4_splat(bias);
+                const v128_t vk00 = wasm_f32x4_splat(k00);
+                const v128_t vk01 = wasm_f32x4_splat(k01);
+                const v128_t vk02 = wasm_f32x4_splat(k02);
+                const v128_t vk10 = wasm_f32x4_splat(k10);
+                const v128_t vk11 = wasm_f32x4_splat(k11);
+                const v128_t vk12 = wasm_f32x4_splat(k12);
+                const v128_t vk20 = wasm_f32x4_splat(k20);
+                const v128_t vk21 = wasm_f32x4_splat(k21);
+                const v128_t vk22 = wasm_f32x4_splat(k22);
+
+                for (; x + 4 <= xLimit; x += 4) {
+                    v128_t acc = vb;
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x - d), vk00));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x), vk01));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x + d), vk02));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x - d), vk10));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x), vk11));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x + d), vk12));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x - d), vk20));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x), vk21));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x + d), vk22));
+                    float tmp[4];
+                    wasm_v128_store(tmp, acc);
+                    outRow[x + 0] = siluScalar(tmp[0]);
+                    outRow[x + 1] = siluScalar(tmp[1]);
+                    outRow[x + 2] = siluScalar(tmp[2]);
+                    outRow[x + 3] = siluScalar(tmp[3]);
+                }
 #endif
-                for (; x < outW - 1; ++x) {
+                for (; x < xLimit; ++x) {
                     const float acc = bias +
-                                      r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02 +
-                                      r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12 +
-                                      r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
+                                      r0[x - d] * k00 + r0[x] * k01 + r0[x + d] * k02 +
+                                      r1[x - d] * k10 + r1[x] * k11 + r1[x + d] * k12 +
+                                      r2[x - d] * k20 + r2[x] * k21 + r2[x + d] * k22;
                     outRow[x] = siluScalar(acc);
                 }
             } else {
-                for (int32_t x = 1; x < outW - 1; ++x) {
+                for (int32_t x = d; x < outW - d; ++x) {
                     float acc = bias;
-                    if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02;
-                    acc += r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12;
-                    if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
+                    if (hasTop) acc += r0[x - d] * k00 + r0[x] * k01 + r0[x + d] * k02;
+                    acc += r1[x - d] * k10 + r1[x] * k11 + r1[x + d] * k12;
+                    if (hasBot) acc += r2[x - d] * k20 + r2[x] * k21 + r2[x + d] * k22;
                     outRow[x] = siluScalar(acc);
                 }
             }
 
-            // Right border x = outW - 1
-            {
-                const int32_t x = outW - 1;
+            // Right border [outW - d .. outW - 1]
+            for (int32_t x = outW - d; x < outW; ++x) {
                 float acc = bias;
-                if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01;
-                acc += r1[x - 1] * k10 + r1[x] * k11;
-                if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21;
+                if (hasTop) acc += r0[x - d] * k00 + r0[x] * k01;
+                acc += r1[x - d] * k10 + r1[x] * k11;
+                if (hasBot) acc += r2[x - d] * k20 + r2[x] * k21;
                 outRow[x] = siluScalar(acc);
             }
         }
         return;
     }
 
-    // General stride / dilation path (stride == 2, dilation == 2, or tiny dimensions).
+    // General stride / dilation path (stride == 2 or tiny dimensions).
     // Strictly enforces zero padding whenever iy or ix falls outside [0, inH) x [0, inW).
-    const int32_t d = dilation > 1 ? dilation : 1;
     for (int32_t oy = 0; oy < outH; ++oy) {
         const int32_t iyCenter = oy * stride;
         const int32_t iy0 = iyCenter - d;
@@ -502,109 +848,344 @@ static void dwConv3x3SiluPlane(
     }
 }
 
-// Stage 1 enc0_conv: Conv3x3(inC=4 -> outC=16, stride=1, pad=1) + bias + SiLU at 256x256.
-static BubbleStatusC enc0Conv3x3Silu(
-    const float* in4x256,
-    const float* weights,
-    const float* biases,
-    float* out16x256,
-    const CancelProbe& cancel) noexcept {
+// Stage 1 enc0_conv: Conv3x3(inC=4 -> outC, stride=1, pad=1) + bias + SiLU at H x W.
+struct Enc0TaskCtx {
+    const float* in4;
+    const float* weights;
+    const float* biases;
+    float* out;
+    int32_t H;
+    int32_t W;
+    const CancelProbe* cancel;
+};
+
+static void enc0Worker(void* rawCtx, int32_t oc, int32_t /*workerId*/) noexcept {
+    Enc0TaskCtx* c = static_cast<Enc0TaskCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
     constexpr int32_t inC = 4;
-    constexpr int32_t outC = 16;
-    constexpr int32_t H = 256;
-    constexpr int32_t W = 256;
-    constexpr size_t planeN = static_cast<size_t>(H) * static_cast<size_t>(W);
+    const int32_t H = c->H;
+    const int32_t W = c->W;
+    const size_t planeN = static_cast<size_t>(H) * static_cast<size_t>(W);
+    float* dst = c->out + static_cast<size_t>(oc) * planeN;
+    fillPlane(dst, planeN, c->biases[oc]);
 
-    for (int32_t oc = 0; oc < outC; ++oc) {
-        if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        float* dst = out16x256 + static_cast<size_t>(oc) * planeN;
-        fillPlane(dst, planeN, biases[oc]);
+    for (int32_t ic = 0; ic < inC; ++ic) {
+        const float* src = c->in4 + static_cast<size_t>(ic) * planeN;
+        const float* k = c->weights + (static_cast<size_t>(oc) * inC + static_cast<size_t>(ic)) * 9u;
+        const float k00 = k[0], k01 = k[1], k02 = k[2];
+        const float k10 = k[3], k11 = k[4], k12 = k[5];
+        const float k20 = k[6], k21 = k[7], k22 = k[8];
 
-        for (int32_t ic = 0; ic < inC; ++ic) {
-            const float* src = in4x256 + static_cast<size_t>(ic) * planeN;
-            const float* k = weights + (static_cast<size_t>(oc) * inC + static_cast<size_t>(ic)) * 9u;
-            const float k00 = k[0], k01 = k[1], k02 = k[2];
-            const float k10 = k[3], k11 = k[4], k12 = k[5];
-            const float k20 = k[6], k21 = k[7], k22 = k[8];
+        for (int32_t y = 0; y < H; ++y) {
+            const bool hasTop = (y > 0);
+            const bool hasBot = (y + 1 < H);
+            const float* r0 = hasTop ? (src + static_cast<size_t>(y - 1) * static_cast<size_t>(W)) : nullptr;
+            const float* r1 = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+            const float* r2 = hasBot ? (src + static_cast<size_t>(y + 1) * static_cast<size_t>(W)) : nullptr;
+            float* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(W);
 
-            for (int32_t y = 0; y < H; ++y) {
-                const bool hasTop = (y > 0);
-                const bool hasBot = (y + 1 < H);
-                const float* r0 = hasTop ? (src + static_cast<size_t>(y - 1) * W) : nullptr;
-                const float* r1 = src + static_cast<size_t>(y) * W;
-                const float* r2 = hasBot ? (src + static_cast<size_t>(y + 1) * W) : nullptr;
-                float* outRow = dst + static_cast<size_t>(y) * W;
+            // Left border x = 0
+            {
+                float acc = r1[0] * k11 + r1[1] * k12;
+                if (hasTop) acc += r0[0] * k01 + r0[1] * k02;
+                if (hasBot) acc += r2[0] * k21 + r2[1] * k22;
+                outRow[0] += acc;
+            }
 
-                // Left border x = 0
-                {
-                    float acc = r1[0] * k11 + r1[1] * k12;
-                    if (hasTop) acc += r0[0] * k01 + r0[1] * k02;
-                    if (hasBot) acc += r2[0] * k21 + r2[1] * k22;
-                    outRow[0] += acc;
-                }
-
-                if (hasTop && hasBot) {
-                    int32_t x = 1;
+            if (hasTop && hasBot) {
+                int32_t x = 1;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                    const float32x4_t vk00 = vdupq_n_f32(k00);
-                    const float32x4_t vk01 = vdupq_n_f32(k01);
-                    const float32x4_t vk02 = vdupq_n_f32(k02);
-                    const float32x4_t vk10 = vdupq_n_f32(k10);
-                    const float32x4_t vk11 = vdupq_n_f32(k11);
-                    const float32x4_t vk12 = vdupq_n_f32(k12);
-                    const float32x4_t vk20 = vdupq_n_f32(k20);
-                    const float32x4_t vk21 = vdupq_n_f32(k21);
-                    const float32x4_t vk22 = vdupq_n_f32(k22);
-                    for (; x + 4 <= W - 1; x += 4) {
-                        float32x4_t acc = vld1q_f32(outRow + x);
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x - 1), vk00));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 0), vk01));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 1), vk02));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x - 1), vk10));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 0), vk11));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 1), vk12));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x - 1), vk20));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 0), vk21));
-                        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 1), vk22));
-                        vst1q_f32(outRow + x, acc);
-                    }
-#endif
-                    for (; x < W - 1; ++x) {
-                        outRow[x] += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02 +
-                                     r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12 +
-                                     r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
-                    }
-                } else {
-                    for (int32_t x = 1; x < W - 1; ++x) {
-                        float acc = r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12;
-                        if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02;
-                        if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
-                        outRow[x] += acc;
-                    }
+                const float32x4_t vk00 = vdupq_n_f32(k00);
+                const float32x4_t vk01 = vdupq_n_f32(k01);
+                const float32x4_t vk02 = vdupq_n_f32(k02);
+                const float32x4_t vk10 = vdupq_n_f32(k10);
+                const float32x4_t vk11 = vdupq_n_f32(k11);
+                const float32x4_t vk12 = vdupq_n_f32(k12);
+                const float32x4_t vk20 = vdupq_n_f32(k20);
+                const float32x4_t vk21 = vdupq_n_f32(k21);
+                const float32x4_t vk22 = vdupq_n_f32(k22);
+                for (; x + 4 <= W - 1; x += 4) {
+                    float32x4_t acc = vld1q_f32(outRow + x);
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x - 1), vk00));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 0), vk01));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r0 + x + 1), vk02));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x - 1), vk10));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 0), vk11));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r1 + x + 1), vk12));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x - 1), vk20));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 0), vk21));
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(r2 + x + 1), vk22));
+                    vst1q_f32(outRow + x, acc);
                 }
-
-                // Right border x = W - 1
-                {
-                    constexpr int32_t x = W - 1;
-                    float acc = r1[x - 1] * k10 + r1[x] * k11;
-                    if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01;
-                    if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21;
+#elif defined(__wasm_simd128__)
+                const v128_t vk00 = wasm_f32x4_splat(k00);
+                const v128_t vk01 = wasm_f32x4_splat(k01);
+                const v128_t vk02 = wasm_f32x4_splat(k02);
+                const v128_t vk10 = wasm_f32x4_splat(k10);
+                const v128_t vk11 = wasm_f32x4_splat(k11);
+                const v128_t vk12 = wasm_f32x4_splat(k12);
+                const v128_t vk20 = wasm_f32x4_splat(k20);
+                const v128_t vk21 = wasm_f32x4_splat(k21);
+                const v128_t vk22 = wasm_f32x4_splat(k22);
+                for (; x + 4 <= W - 1; x += 4) {
+                    v128_t acc = wasm_v128_load(outRow + x);
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x - 1), vk00));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x + 0), vk01));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r0 + x + 1), vk02));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x - 1), vk10));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x + 0), vk11));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r1 + x + 1), vk12));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x - 1), vk20));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x + 0), vk21));
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(r2 + x + 1), vk22));
+                    wasm_v128_store(outRow + x, acc);
+                }
+#endif
+                for (; x < W - 1; ++x) {
+                    outRow[x] += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02 +
+                                 r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12 +
+                                 r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
+                }
+            } else {
+                for (int32_t x = 1; x < W - 1; ++x) {
+                    float acc = r1[x - 1] * k10 + r1[x] * k11 + r1[x + 1] * k12;
+                    if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01 + r0[x + 1] * k02;
+                    if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21 + r2[x + 1] * k22;
                     outRow[x] += acc;
                 }
             }
-        }
 
-        for (size_t i = 0u; i < planeN; ++i) {
-            dst[i] = siluScalar(dst[i]);
+            // Right border x = W - 1
+            {
+                const int32_t x = W - 1;
+                float acc = r1[x - 1] * k10 + r1[x] * k11;
+                if (hasTop) acc += r0[x - 1] * k00 + r0[x] * k01;
+                if (hasBot) acc += r2[x - 1] * k20 + r2[x] * k21;
+                outRow[x] += acc;
+            }
         }
     }
-    return BUBBLE_STATUS_OK;
+
+    for (size_t i = 0u; i < planeN; ++i) {
+        dst[i] = siluScalar(dst[i]);
+    }
+}
+
+static BubbleStatusC enc0Conv3x3Silu(
+    const float* in4,
+    int32_t outC,
+    int32_t H,
+    int32_t W,
+    const float* weights,
+    const float* biases,
+    float* out,
+    const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    Enc0TaskCtx ctx{in4, weights, biases, out, H, W, &cancel};
+    parallelFor(outC, &enc0Worker, &ctx);
+    return cancel.cancelled() ? BUBBLE_STATUS_CANCELED : BUBBLE_STATUS_OK;
+}
+
+// -----------------------------------------------------------------------------
+// L1-Tiled 1x1 Pointwise Kernel (TILE = 128 pixels x 4-way output channel unroll)
+// Supports single contiguous input OR 3-segment input (refineProj: up0 + s0 + rawX)
+// and modes: 0 = SiLU(h), 1 = SiLU(x + h) residual, 2 = Sigmoid(h).
+// -----------------------------------------------------------------------------
+
+struct PwTiledCtx {
+    const float* inSeg0;
+    int32_t cSeg0;
+    const float* inSeg1;
+    int32_t cSeg1;
+    const float* inSeg2;
+    int32_t cSeg2;
+    const float* residualX;  // non-null when mode == 1
+    int32_t inC;
+    int32_t outC;
+    size_t planeN;
+    const float* pwW;
+    const float* pwB;
+    float* out;
+    int32_t mode;  // 0 = SiLU, 1 = Residual SiLU(x+h), 2 = Sigmoid
+    const CancelProbe* cancel;
+};
+
+static inline const float* pwInputPlaneAt(const PwTiledCtx* c, int32_t ic) noexcept {
+    if (ic < c->cSeg0) {
+        return c->inSeg0 + static_cast<size_t>(ic) * c->planeN;
+    }
+    const int32_t ic1 = ic - c->cSeg0;
+    if (ic1 < c->cSeg1) {
+        return c->inSeg1 + static_cast<size_t>(ic1) * c->planeN;
+    }
+    return c->inSeg2 + static_cast<size_t>(ic1 - c->cSeg1) * c->planeN;
+}
+
+static void pwRunTileRangeForOcGroup(
+    const PwTiledCtx* c,
+    size_t tileStart,
+    size_t tileLen,
+    int32_t ocStart,
+    int32_t ocEnd) noexcept {
+    const int32_t inC = c->inC;
+    const size_t planeN = c->planeN;
+    const float* pwW = c->pwW;
+    const float* pwB = c->pwB;
+    float* out = c->out;
+    const float* resX = c->residualX;
+    const int32_t mode = c->mode;
+
+    alignas(16) float acc0[kPwSpatialTile];
+    alignas(16) float acc1[kPwSpatialTile];
+    alignas(16) float acc2[kPwSpatialTile];
+    alignas(16) float acc3[kPwSpatialTile];
+
+    int32_t oc = ocStart;
+    for (; oc + 4 <= ocEnd; oc += 4) {
+        fillPlane(acc0, tileLen, pwB[oc + 0]);
+        fillPlane(acc1, tileLen, pwB[oc + 1]);
+        fillPlane(acc2, tileLen, pwB[oc + 2]);
+        fillPlane(acc3, tileLen, pwB[oc + 3]);
+
+        const float* wRow0 = pwW + static_cast<size_t>(oc + 0) * static_cast<size_t>(inC);
+        const float* wRow1 = pwW + static_cast<size_t>(oc + 1) * static_cast<size_t>(inC);
+        const float* wRow2 = pwW + static_cast<size_t>(oc + 2) * static_cast<size_t>(inC);
+        const float* wRow3 = pwW + static_cast<size_t>(oc + 3) * static_cast<size_t>(inC);
+
+        for (int32_t ic = 0; ic < inC; ++ic) {
+            const float w0 = wRow0[ic];
+            const float w1 = wRow1[ic];
+            const float w2 = wRow2[ic];
+            const float w3 = wRow3[ic];
+            const float* src = pwInputPlaneAt(c, ic) + tileStart;
+            axpy4Tile(acc0, acc1, acc2, acc3, src, tileLen, w0, w1, w2, w3);
+        }
+
+        float* dst0 = out + static_cast<size_t>(oc + 0) * planeN + tileStart;
+        float* dst1 = out + static_cast<size_t>(oc + 1) * planeN + tileStart;
+        float* dst2 = out + static_cast<size_t>(oc + 2) * planeN + tileStart;
+        float* dst3 = out + static_cast<size_t>(oc + 3) * planeN + tileStart;
+
+        if (mode == 1) {
+            const float* x0 = resX + static_cast<size_t>(oc + 0) * planeN + tileStart;
+            const float* x1 = resX + static_cast<size_t>(oc + 1) * planeN + tileStart;
+            const float* x2 = resX + static_cast<size_t>(oc + 2) * planeN + tileStart;
+            const float* x3 = resX + static_cast<size_t>(oc + 3) * planeN + tileStart;
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst0[k] = siluScalar(x0[k] + acc0[k]);
+                dst1[k] = siluScalar(x1[k] + acc1[k]);
+                dst2[k] = siluScalar(x2[k] + acc2[k]);
+                dst3[k] = siluScalar(x3[k] + acc3[k]);
+            }
+        } else if (mode == 2) {
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst0[k] = sigmoidScalar(acc0[k]);
+                dst1[k] = sigmoidScalar(acc1[k]);
+                dst2[k] = sigmoidScalar(acc2[k]);
+                dst3[k] = sigmoidScalar(acc3[k]);
+            }
+        } else {
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst0[k] = siluScalar(acc0[k]);
+                dst1[k] = siluScalar(acc1[k]);
+                dst2[k] = siluScalar(acc2[k]);
+                dst3[k] = siluScalar(acc3[k]);
+            }
+        }
+    }
+
+    for (; oc < ocEnd; ++oc) {
+        fillPlane(acc0, tileLen, pwB[oc]);
+        const float* wRow = pwW + static_cast<size_t>(oc) * static_cast<size_t>(inC);
+        for (int32_t ic = 0; ic < inC; ++ic) {
+            const float wt = wRow[ic];
+            if (wt != 0.0f) {
+                axpyPlane(acc0, pwInputPlaneAt(c, ic) + tileStart, tileLen, wt);
+            }
+        }
+        float* dst = out + static_cast<size_t>(oc) * planeN + tileStart;
+        if (mode == 1) {
+            const float* xPlane = resX + static_cast<size_t>(oc) * planeN + tileStart;
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst[k] = siluScalar(xPlane[k] + acc0[k]);
+            }
+        } else if (mode == 2) {
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst[k] = sigmoidScalar(acc0[k]);
+            }
+        } else {
+            for (size_t k = 0u; k < tileLen; ++k) {
+                dst[k] = siluScalar(acc0[k]);
+            }
+        }
+    }
+}
+
+static void pwWorkerByTile(void* rawCtx, int32_t tileIdx, int32_t /*workerId*/) noexcept {
+    const PwTiledCtx* c = static_cast<const PwTiledCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t tileStart = static_cast<size_t>(tileIdx) * kPwSpatialTile;
+    if (tileStart >= c->planeN) return;
+    const size_t rem = c->planeN - tileStart;
+    const size_t tileLen = rem < kPwSpatialTile ? rem : kPwSpatialTile;
+    pwRunTileRangeForOcGroup(c, tileStart, tileLen, 0, c->outC);
+}
+
+static void pwWorkerByOcGroup(void* rawCtx, int32_t groupIdx, int32_t /*workerId*/) noexcept {
+    const PwTiledCtx* c = static_cast<const PwTiledCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const int32_t ocStart = groupIdx * 4;
+    if (ocStart >= c->outC) return;
+    const int32_t ocEnd = minI32(c->outC, ocStart + 4);
+    for (size_t tileStart = 0u; tileStart < c->planeN; tileStart += kPwSpatialTile) {
+        const size_t rem = c->planeN - tileStart;
+        const size_t tileLen = rem < kPwSpatialTile ? rem : kPwSpatialTile;
+        pwRunTileRangeForOcGroup(c, tileStart, tileLen, ocStart, ocEnd);
+    }
+}
+
+static BubbleStatusC runPwTiled(const PwTiledCtx& ctx) noexcept {
+    if (ctx.cancel->cancelled()) return BUBBLE_STATUS_CANCELED;
+    const int32_t numTiles = static_cast<int32_t>((ctx.planeN + kPwSpatialTile - 1u) / kPwSpatialTile);
+    if (numTiles >= kMaxPoolThreads || ctx.outC < 8) {
+        parallelFor(numTiles, &pwWorkerByTile, const_cast<PwTiledCtx*>(&ctx));
+    } else {
+        const int32_t numGroups = (ctx.outC + 3) / 4;
+        parallelFor(numGroups, &pwWorkerByOcGroup, const_cast<PwTiledCtx*>(&ctx));
+    }
+    return ctx.cancel->cancelled() ? BUBBLE_STATUS_CANCELED : BUBBLE_STATUS_OK;
 }
 
 // DSResBlock(ch, dilation):
-//   y = SiLU(DWConv3x3(x, s=1, p=dilation, d=dilation))
+//   y = SiLU(DWConv3x3(x, s=1, p=dilation, d=dilation))  -> dwBuf[ch, h, w]
 //   h = PWConv1x1_Linear(y)
 //   out = SiLU(x + h)
+struct DsResDwCtx {
+    const float* x;
+    int32_t h;
+    int32_t w;
+    int32_t dilation;
+    const float* dwW;
+    const float* dwB;
+    float* dwBuf;
+    const CancelProbe* cancel;
+};
+
+static void dsResDwWorker(void* rawCtx, int32_t ic, int32_t /*workerId*/) noexcept {
+    DsResDwCtx* c = static_cast<DsResDwCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t planeN = static_cast<size_t>(c->h) * static_cast<size_t>(c->w);
+    dwConv3x3SiluPlane(
+        c->x + static_cast<size_t>(ic) * planeN,
+        c->h,
+        c->w,
+        1,
+        c->dilation,
+        c->dwW + static_cast<size_t>(ic) * 9u,
+        c->dwB[ic],
+        c->dwBuf + static_cast<size_t>(ic) * planeN);
+}
+
 static BubbleStatusC dsResBlock(
     const float* x,
     int32_t ch,
@@ -615,104 +1196,121 @@ static BubbleStatusC dsResBlock(
     const float* dwB,
     const float* pwW,
     const float* pwB,
-    float* dwPlaneScratch,
+    float* dwBuf,
     float* out,
     const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
     const size_t planeN = static_cast<size_t>(h) * static_cast<size_t>(w);
 
-    for (int32_t oc = 0; oc < ch; ++oc) {
-        fillPlane(out + static_cast<size_t>(oc) * planeN, planeN, pwB[oc]);
-    }
-
-    for (int32_t ic = 0; ic < ch; ++ic) {
-        if ((ic & 3) == 0 && cancel.cancelled()) {
-            return BUBBLE_STATUS_CANCELED;
-        }
-        dwConv3x3SiluPlane(
-            x + static_cast<size_t>(ic) * planeN,
-            h,
-            w,
-            1,
-            dilation,
-            dwW + static_cast<size_t>(ic) * 9u,
-            dwB[ic],
-            dwPlaneScratch);
-
-        for (int32_t oc = 0; oc < ch; ++oc) {
-            const float wt = pwW[static_cast<size_t>(oc) * static_cast<size_t>(ch) + static_cast<size_t>(ic)];
-            axpyPlane(out + static_cast<size_t>(oc) * planeN, dwPlaneScratch, planeN, wt);
-        }
-    }
-
+    DsResDwCtx dwCtx{x, h, w, dilation, dwW, dwB, dwBuf, &cancel};
+    parallelFor(ch, &dsResDwWorker, &dwCtx);
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    for (int32_t oc = 0; oc < ch; ++oc) {
-        if ((oc & 3) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        const float* xPlane = x + static_cast<size_t>(oc) * planeN;
-        float* dstPlane = out + static_cast<size_t>(oc) * planeN;
-        for (size_t i = 0u; i < planeN; ++i) {
-            dstPlane[i] = siluScalar(xPlane[i] + dstPlane[i]);
-        }
-    }
-    return BUBBLE_STATUS_OK;
+    PwTiledCtx pwCtx{
+        dwBuf, ch, nullptr, 0, nullptr, 0,
+        x, ch, ch, planeN, pwW, pwB, out, 1, &cancel
+    };
+    return runPwTiled(pwCtx);
 }
 
-// Stage 9 refine_proj: PWConv1x1(cat(up2x(u1)[24], s0[16], rawX[4])[44] -> 24) + SiLU at 256x256.
+// Stage 9 refine_proj: PWConv1x1(cat(up2x(u1)[cU1], s0[cS0], rawX[4]) -> outC) + SiLU at S x S.
+struct RefineUpCtx {
+    const float* u1;
+    int32_t halfS;
+    float* upBuf;
+    const CancelProbe* cancel;
+};
+
+static void refineUpWorker(void* rawCtx, int32_t ic, int32_t /*workerId*/) noexcept {
+    RefineUpCtx* c = static_cast<RefineUpCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t u1PlaneN = static_cast<size_t>(c->halfS) * static_cast<size_t>(c->halfS);
+    const size_t fullPlaneN = static_cast<size_t>(c->halfS * 2) * static_cast<size_t>(c->halfS * 2);
+    bilinearUp2xPlane(
+        c->u1 + static_cast<size_t>(ic) * u1PlaneN,
+        c->halfS,
+        c->halfS,
+        c->upBuf + static_cast<size_t>(ic) * fullPlaneN);
+}
+
 static BubbleStatusC refineProj1x1Silu(
-    const float* u1_24x128,
-    const float* s0_16x256,
-    const float* rawX_4x256,
+    const float* u1,
+    int32_t cU1,
+    const float* s0,
+    int32_t cS0,
+    const float* rawX,
+    int32_t outC,
+    int32_t S,
     const float* pwW,
     const float* pwB,
-    float* upPlaneScratch,
-    float* out24x256,
+    float* upBufScratch,
+    float* out,
     const CancelProbe& cancel) noexcept {
-    constexpr int32_t cU1 = 24;
-    constexpr int32_t cS0 = 16;
-    constexpr int32_t cRaw = 4;
-    constexpr int32_t inC = cU1 + cS0 + cRaw;  // 44
-    constexpr int32_t outC = 24;
-    constexpr size_t u1PlaneN = 128u * 128u;
-    constexpr size_t planeN = kPlane256;
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
+    const int32_t halfS = S / 2;
+    const size_t planeN = static_cast<size_t>(S) * static_cast<size_t>(S);
 
-    for (int32_t oc = 0; oc < outC; ++oc) {
-        fillPlane(out24x256 + static_cast<size_t>(oc) * planeN, planeN, pwB[oc]);
-    }
-
-    for (int32_t ic = 0; ic < inC; ++ic) {
-        if ((ic & 3) == 0 && cancel.cancelled()) {
-            return BUBBLE_STATUS_CANCELED;
-        }
-        const float* srcPlane = nullptr;
-        if (ic < cU1) {
-            bilinearUp2xPlane(u1_24x128 + static_cast<size_t>(ic) * u1PlaneN, 128, 128, upPlaneScratch);
-            srcPlane = upPlaneScratch;
-        } else if (ic < cU1 + cS0) {
-            srcPlane = s0_16x256 + static_cast<size_t>(ic - cU1) * planeN;
-        } else {
-            srcPlane = rawX_4x256 + static_cast<size_t>(ic - (cU1 + cS0)) * planeN;
-        }
-
-        for (int32_t oc = 0; oc < outC; ++oc) {
-            const float wt = pwW[static_cast<size_t>(oc) * static_cast<size_t>(inC) + static_cast<size_t>(ic)];
-            axpyPlane(out24x256 + static_cast<size_t>(oc) * planeN, srcPlane, planeN, wt);
-        }
-    }
-
+    RefineUpCtx upCtx{u1, halfS, upBufScratch, &cancel};
+    parallelFor(cU1, &refineUpWorker, &upCtx);
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    for (int32_t oc = 0; oc < outC; ++oc) {
-        if ((oc & 3) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        float* plane = out24x256 + static_cast<size_t>(oc) * planeN;
-        for (size_t i = 0u; i < planeN; ++i) {
-            plane[i] = siluScalar(plane[i]);
-        }
-    }
-    return BUBBLE_STATUS_OK;
+    PwTiledCtx pwCtx{
+        upBufScratch, cU1, s0, cS0, rawX, 4,
+        nullptr, cU1 + cS0 + 4, outC, planeN, pwW, pwB, out, 0, &cancel
+    };
+    return runPwTiled(pwCtx);
 }
 
-// Channel-streaming fused DSConv (DWConv3x3 + SiLU + Conv1x1 + SiLU) with
-// optional fused 2x bilinear upsampling + skip concatenation (ZERO concat copy!).
+// DSConvBlock: DWConv3x3(cat(up2x?(inA), inB), s=stride) + SiLU -> L1-tiled PWConv1x1 + SiLU.
+struct DsConvDwCtx {
+    const float* inA;
+    int32_t cA;
+    int32_t aH;
+    int32_t aW;
+    bool upsampleA2x;
+    const float* inB;
+    int32_t inH;
+    int32_t inW;
+    int32_t stride;
+    const float* dwW;
+    const float* dwB;
+    float* upPlaneSlots;
+    size_t upSlotFloats;
+    float* dwBuf;
+    size_t outPlaneN;
+    const CancelProbe* cancel;
+};
+
+static void dsConvDwWorker(void* rawCtx, int32_t ic, int32_t workerId) noexcept {
+    DsConvDwCtx* c = static_cast<DsConvDwCtx*>(rawCtx);
+    if (c->cancel->cancelled()) return;
+    const size_t aPlaneN = static_cast<size_t>(c->aH) * static_cast<size_t>(c->aW);
+    const size_t inPlaneN = static_cast<size_t>(c->inH) * static_cast<size_t>(c->inW);
+    const float* srcPlane = nullptr;
+    if (ic < c->cA) {
+        const float* rawA = c->inA + static_cast<size_t>(ic) * aPlaneN;
+        if (c->upsampleA2x) {
+            float* slot = c->upPlaneSlots + static_cast<size_t>(workerId) * c->upSlotFloats;
+            bilinearUp2xPlane(rawA, c->aH, c->aW, slot);
+            srcPlane = slot;
+        } else {
+            srcPlane = rawA;
+        }
+    } else {
+        srcPlane = c->inB + static_cast<size_t>(ic - c->cA) * inPlaneN;
+    }
+
+    dwConv3x3SiluPlane(
+        srcPlane,
+        c->inH,
+        c->inW,
+        c->stride,
+        1,
+        c->dwW + static_cast<size_t>(ic) * 9u,
+        c->dwB[ic],
+        c->dwBuf + static_cast<size_t>(ic) * c->outPlaneN);
+}
+
 static BubbleStatusC dsConvBlock(
     const float* inA,
     int32_t cA,
@@ -727,66 +1325,31 @@ static BubbleStatusC dsConvBlock(
     const float* dwB,
     const float* pwW,
     const float* pwB,
-    float* upPlaneScratch,
-    float* dwPlaneScratch,
+    float* upPlaneSlots,
+    float* dwBuf,
     float* out,
     const CancelProbe& cancel) noexcept {
+    if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
     const int32_t inC = cA + cB;
     const int32_t inH = upsampleA2x ? (aH * 2) : aH;
     const int32_t inW = upsampleA2x ? (aW * 2) : aW;
     const int32_t outH = (stride == 2) ? (inH / 2) : inH;
     const int32_t outW = (stride == 2) ? (inW / 2) : inW;
-    const size_t aPlaneN = static_cast<size_t>(aH) * static_cast<size_t>(aW);
     const size_t inPlaneN = static_cast<size_t>(inH) * static_cast<size_t>(inW);
     const size_t outPlaneN = static_cast<size_t>(outH) * static_cast<size_t>(outW);
 
-    for (int32_t oc = 0; oc < outC; ++oc) {
-        fillPlane(out + static_cast<size_t>(oc) * outPlaneN, outPlaneN, pwB[oc]);
-    }
-
-    for (int32_t ic = 0; ic < inC; ++ic) {
-        if ((ic & 3) == 0 && cancel.cancelled()) {
-            return BUBBLE_STATUS_CANCELED;
-        }
-        const float* srcPlane = nullptr;
-        if (ic < cA) {
-            const float* rawA = inA + static_cast<size_t>(ic) * aPlaneN;
-            if (upsampleA2x) {
-                bilinearUp2xPlane(rawA, aH, aW, upPlaneScratch);
-                srcPlane = upPlaneScratch;
-            } else {
-                srcPlane = rawA;
-            }
-        } else {
-            srcPlane = inB + static_cast<size_t>(ic - cA) * inPlaneN;
-        }
-
-        dwConv3x3SiluPlane(
-            srcPlane,
-            inH,
-            inW,
-            stride,
-            1,
-            dwW + static_cast<size_t>(ic) * 9u,
-            dwB[ic],
-            dwPlaneScratch);
-
-        for (int32_t oc = 0; oc < outC; ++oc) {
-            const float w = pwW[static_cast<size_t>(oc) * static_cast<size_t>(inC) + static_cast<size_t>(ic)];
-            axpyPlane(out + static_cast<size_t>(oc) * outPlaneN, dwPlaneScratch, outPlaneN, w);
-        }
-    }
-
+    DsConvDwCtx dwCtx{
+        inA, cA, aH, aW, upsampleA2x, inB, inH, inW, stride,
+        dwW, dwB, upPlaneSlots, inPlaneN, dwBuf, outPlaneN, &cancel
+    };
+    parallelFor(inC, &dsConvDwWorker, &dwCtx);
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    for (int32_t oc = 0; oc < outC; ++oc) {
-        if ((oc & 7) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        float* plane = out + static_cast<size_t>(oc) * outPlaneN;
-        for (size_t i = 0u; i < outPlaneN; ++i) {
-            plane[i] = siluScalar(plane[i]);
-        }
-    }
-    return BUBBLE_STATUS_OK;
+    PwTiledCtx pwCtx{
+        dwBuf, inC, nullptr, 0, nullptr, 0,
+        nullptr, inC, outC, outPlaneN, pwW, pwB, out, 0, &cancel
+    };
+    return runPwTiled(pwCtx);
 }
 
 // -----------------------------------------------------------------------------
@@ -811,10 +1374,8 @@ static BubbleStatusC boxFilter2dClampEdge(
     }
 
     const int32_t win = 2 * r + 1;
-    // Match `inv = np.float32(1.0 / (2 * r + 1))` then `* float(inv)` in Python.
     const double inv = static_cast<double>(static_cast<float>(1.0 / static_cast<double>(win)));
 
-    // Pass 1: Horizontal clamp-to-edge box filter (src -> dst).
     const int32_t padW = width + 2 * r;
     for (int32_t y = 0; y < height; ++y) {
         if ((y & 31) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
@@ -833,13 +1394,11 @@ static BubbleStatusC boxFilter2dClampEdge(
         }
     }
 
-    // Pass 2: Vertical clamp-to-edge box filter in-place on dst using 16-column tiles.
     constexpr int32_t kColTile = 16;
     const int32_t padH = height + 2 * r;
     for (int32_t x0 = 0; x0 < width; x0 += kColTile) {
         if ((x0 & 63) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
         const int32_t cols = minI32(kColTile, width - x0);
-        // Copy height x cols strip into contiguous colStripBuf[y * cols + c]
         for (int32_t y = 0; y < height; ++y) {
             const float* row = dst + static_cast<size_t>(y) * static_cast<size_t>(width) + x0;
             memcpy(colStripBuf + static_cast<size_t>(y) * static_cast<size_t>(cols), row,
@@ -937,7 +1496,6 @@ static BubbleStatusC computeSquaredEdt2d(
         return BUBBLE_STATUS_OOM;
     }
 
-    // Pass 1: Along columns
     for (int32_t x = 0; x < width; ++x) {
         if ((x & 63) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
         for (int32_t y = 0; y < height; ++y) {
@@ -951,7 +1509,6 @@ static BubbleStatusC computeSquaredEdt2d(
         }
     }
 
-    // Pass 2: Along rows
     for (int32_t y = 0; y < height; ++y) {
         if ((y & 31) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
         float* row = outDist2 + static_cast<size_t>(y) * static_cast<size_t>(width);
@@ -982,20 +1539,23 @@ inline float premulRgbaToWhiteCompositedLuma(const uint8_t* px) noexcept {
            0.0722f * static_cast<float>(b);
 }
 
-// 4-connected BFS flood fill over 256x256 binary mask from a single seed.
-static int32_t floodFill4_256(
+// Generic 4-connected BFS flood fill over S x S binary mask (packed XY, zero integer division).
+static int32_t floodFill4Sq(
     const uint8_t* mask,
+    int32_t size,
     int32_t seedX,
     int32_t seedY,
     uint8_t* outRegion,
-    int32_t* queueBuf,
+    uint32_t* queueBuf,
     int32_t* outTouchesBorders) noexcept {
-    memset(outRegion, 0, kPlane256);
-    if (seedX < 0 || seedX >= kInputSize || seedY < 0 || seedY >= kInputSize) {
+    const size_t planeN = static_cast<size_t>(size) * static_cast<size_t>(size);
+    memset(outRegion, 0, planeN);
+    if (seedX < 0 || seedX >= size || seedY < 0 || seedY >= size) {
         if (outTouchesBorders) *outTouchesBorders = 0;
         return 0;
     }
-    const int32_t startIdx = seedY * kInputSize + seedX;
+    const size_t w = static_cast<size_t>(size);
+    const size_t startIdx = static_cast<size_t>(seedY) * w + static_cast<size_t>(seedX);
     if (mask[startIdx] == 0u) {
         if (outTouchesBorders) *outTouchesBorders = 0;
         return 0;
@@ -1003,48 +1563,38 @@ static int32_t floodFill4_256(
 
     int32_t head = 0;
     int32_t tail = 0;
-    queueBuf[tail++] = startIdx;
+    queueBuf[tail++] = packXY(seedX, seedY);
     outRegion[startIdx] = 1u;
 
     int32_t area = 0;
     uint8_t edgeMask = 0u;
+    const int32_t last = size - 1;
     while (head < tail) {
-        const int32_t cur = queueBuf[head++];
+        const uint32_t packed = queueBuf[head++];
+        const int32_t cx = unpackX(packed);
+        const int32_t cy = unpackY(packed);
+        const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
         ++area;
-        const int32_t cx = cur & 255;
-        const int32_t cy = cur >> 8;
         if (cx == 0) edgeMask |= 1u;
-        if (cx == 255) edgeMask |= 2u;
+        if (cx == last) edgeMask |= 2u;
         if (cy == 0) edgeMask |= 4u;
-        if (cy == 255) edgeMask |= 8u;
+        if (cy == last) edgeMask |= 8u;
 
-        if (cx > 0) {
-            const int32_t ni = cur - 1;
-            if (mask[ni] && !outRegion[ni]) {
-                outRegion[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cx > 0 && mask[cur - 1u] && !outRegion[cur - 1u]) {
+            outRegion[cur - 1u] = 1u;
+            queueBuf[tail++] = packXY(cx - 1, cy);
         }
-        if (cx < 255) {
-            const int32_t ni = cur + 1;
-            if (mask[ni] && !outRegion[ni]) {
-                outRegion[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cx < last && mask[cur + 1u] && !outRegion[cur + 1u]) {
+            outRegion[cur + 1u] = 1u;
+            queueBuf[tail++] = packXY(cx + 1, cy);
         }
-        if (cy > 0) {
-            const int32_t ni = cur - kInputSize;
-            if (mask[ni] && !outRegion[ni]) {
-                outRegion[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cy > 0 && mask[cur - w] && !outRegion[cur - w]) {
+            outRegion[cur - w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy - 1);
         }
-        if (cy < 255) {
-            const int32_t ni = cur + kInputSize;
-            if (mask[ni] && !outRegion[ni]) {
-                outRegion[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cy < last && mask[cur + w] && !outRegion[cur + w]) {
+            outRegion[cur + w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy + 1);
         }
     }
 
@@ -1059,32 +1609,84 @@ static int32_t floodFill4_256(
     return area;
 }
 
-static bool findNearestMaskPixel256(
+// Generic 8-connected BFS flood fill over S x S binary mask (R7: preserves 45-deg narrow necks).
+static int32_t floodFill8Sq(
     const uint8_t* mask,
+    int32_t size,
+    int32_t seedX,
+    int32_t seedY,
+    uint8_t* outRegion,
+    uint32_t* queueBuf) noexcept {
+    const size_t planeN = static_cast<size_t>(size) * static_cast<size_t>(size);
+    memset(outRegion, 0, planeN);
+    if (seedX < 0 || seedX >= size || seedY < 0 || seedY >= size) {
+        return 0;
+    }
+    const size_t w = static_cast<size_t>(size);
+    const size_t startIdx = static_cast<size_t>(seedY) * w + static_cast<size_t>(seedX);
+    if (mask[startIdx] == 0u) return 0;
+
+    int32_t head = 0;
+    int32_t tail = 0;
+    queueBuf[tail++] = packXY(seedX, seedY);
+    outRegion[startIdx] = 1u;
+    const int32_t last = size - 1;
+    int32_t area = 0;
+
+    while (head < tail) {
+        const uint32_t packed = queueBuf[head++];
+        const int32_t cx = unpackX(packed);
+        const int32_t cy = unpackY(packed);
+        ++area;
+
+        const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+        const int32_t ny1 = cy < last ? cy + 1 : last;
+        const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+        const int32_t nx1 = cx < last ? cx + 1 : last;
+        for (int32_t ny = ny0; ny <= ny1; ++ny) {
+            const size_t rowOff = static_cast<size_t>(ny) * w;
+            for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                const size_t ni = rowOff + static_cast<size_t>(nx);
+                if (mask[ni] && !outRegion[ni]) {
+                    outRegion[ni] = 1u;
+                    queueBuf[tail++] = packXY(nx, ny);
+                }
+            }
+        }
+    }
+    return area;
+}
+
+static bool findNearestMaskPixelSq(
+    const uint8_t* mask,
+    int32_t size,
     int32_t cx,
     int32_t cy,
     int32_t maxRadius,
     int32_t* outX,
     int32_t* outY) noexcept {
-    cx = clampI32(cx, 0, 255);
-    cy = clampI32(cy, 0, 255);
-    if (mask[cy * kInputSize + cx]) {
+    const int32_t last = size - 1;
+    cx = clampI32(cx, 0, last);
+    cy = clampI32(cy, 0, last);
+    const size_t w = static_cast<size_t>(size);
+    if (mask[static_cast<size_t>(cy) * w + static_cast<size_t>(cx)]) {
         *outX = cx;
         *outY = cy;
         return true;
     }
     for (int32_t rad = 1; rad <= maxRadius; ++rad) {
         const int32_t y0 = maxI32(0, cy - rad);
-        const int32_t y1 = minI32(255, cy + rad);
+        const int32_t y1 = minI32(last, cy + rad);
         const int32_t x0 = maxI32(0, cx - rad);
-        const int32_t x1 = minI32(255, cx + rad);
+        const int32_t x1 = minI32(last, cx + rad);
         int32_t bestD2 = INT32_MAX;
         int32_t bx = -1;
         int32_t by = -1;
         for (int32_t y = y0; y <= y1; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * w;
             for (int32_t x = x0; x <= x1; ++x) {
                 if (y != y0 && y != y1 && x != x0 && x != x1) continue;
-                if (mask[y * kInputSize + x]) {
+                if (mask[rowOff + static_cast<size_t>(x)]) {
                     const int32_t dx = x - cx;
                     const int32_t dy = y - cy;
                     const int32_t d2 = dx * dx + dy * dy;
@@ -1106,67 +1708,60 @@ static bool findNearestMaskPixel256(
 }
 
 // Fill internal holes (dark text strokes inside speech bubble) by flooding exterior from all 4 borders.
-static void fillHoles256(
+static void fillHolesSq(
     const uint8_t* region,
+    int32_t size,
     uint8_t* outFilled,
     uint8_t* exteriorVisited,
-    int32_t* queueBuf) noexcept {
-    memset(exteriorVisited, 0, kPlane256);
+    uint32_t* queueBuf) noexcept {
+    const size_t w = static_cast<size_t>(size);
+    const size_t planeN = w * w;
+    memset(exteriorVisited, 0, planeN);
     int32_t head = 0;
     int32_t tail = 0;
+    const int32_t last = size - 1;
 
     auto pushBorder = [&](int32_t x, int32_t y) noexcept {
-        const int32_t idx = y * kInputSize + x;
+        const size_t idx = static_cast<size_t>(y) * w + static_cast<size_t>(x);
         if (!region[idx] && !exteriorVisited[idx]) {
             exteriorVisited[idx] = 1u;
-            queueBuf[tail++] = idx;
+            queueBuf[tail++] = packXY(x, y);
         }
     };
 
-    for (int32_t x = 0; x < kInputSize; ++x) {
+    for (int32_t x = 0; x < size; ++x) {
         pushBorder(x, 0);
-        pushBorder(x, kInputSize - 1);
+        pushBorder(x, last);
     }
-    for (int32_t y = 1; y < kInputSize - 1; ++y) {
+    for (int32_t y = 1; y < last; ++y) {
         pushBorder(0, y);
-        pushBorder(kInputSize - 1, y);
+        pushBorder(last, y);
     }
 
     while (head < tail) {
-        const int32_t cur = queueBuf[head++];
-        const int32_t cx = cur & 255;
-        const int32_t cy = cur >> 8;
-        if (cx > 0) {
-            const int32_t ni = cur - 1;
-            if (!region[ni] && !exteriorVisited[ni]) {
-                exteriorVisited[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        const uint32_t packed = queueBuf[head++];
+        const int32_t cx = unpackX(packed);
+        const int32_t cy = unpackY(packed);
+        const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+        if (cx > 0 && !region[cur - 1u] && !exteriorVisited[cur - 1u]) {
+            exteriorVisited[cur - 1u] = 1u;
+            queueBuf[tail++] = packXY(cx - 1, cy);
         }
-        if (cx < 255) {
-            const int32_t ni = cur + 1;
-            if (!region[ni] && !exteriorVisited[ni]) {
-                exteriorVisited[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cx < last && !region[cur + 1u] && !exteriorVisited[cur + 1u]) {
+            exteriorVisited[cur + 1u] = 1u;
+            queueBuf[tail++] = packXY(cx + 1, cy);
         }
-        if (cy > 0) {
-            const int32_t ni = cur - kInputSize;
-            if (!region[ni] && !exteriorVisited[ni]) {
-                exteriorVisited[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cy > 0 && !region[cur - w] && !exteriorVisited[cur - w]) {
+            exteriorVisited[cur - w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy - 1);
         }
-        if (cy < 255) {
-            const int32_t ni = cur + kInputSize;
-            if (!region[ni] && !exteriorVisited[ni]) {
-                exteriorVisited[ni] = 1u;
-                queueBuf[tail++] = ni;
-            }
+        if (cy < last && !region[cur + w] && !exteriorVisited[cur + w]) {
+            exteriorVisited[cur + w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy + 1);
         }
     }
 
-    for (size_t i = 0u; i < kPlane256; ++i) {
+    for (size_t i = 0u; i < planeN; ++i) {
         outFilled[i] = exteriorVisited[i] ? 0u : 1u;
     }
 }
@@ -1188,17 +1783,16 @@ static void renderRoundedCapsuleMask256(
     const float innerW = (halfW - cornerR) > 0.0f ? (halfW - cornerR) : 0.0f;
     const float innerH = (halfH - cornerR) > 0.0f ? (halfH - cornerR) : 0.0f;
 
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < kInputSize256; ++y) {
         const float dy = fabsf(static_cast<float>(y) - cy) - innerH;
         const float qy = dy > 0.0f ? dy : 0.0f;
-        float* row = outProb256 + static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        float* row = outProb256 + static_cast<size_t>(y) * kInputSize256;
+        for (int32_t x = 0; x < kInputSize256; ++x) {
             const float dx = fabsf(static_cast<float>(x) - cx) - innerW;
             const float qx = dx > 0.0f ? dx : 0.0f;
             const float outside = sqrtf(qx * qx + qy * qy);
             const float inside = (dx > dy ? dx : dy);
             const float signedDist = outside + (inside < 0.0f ? inside : 0.0f) - cornerR;
-            // Smooth 4px soft ramp across boundary
             row[x] = clampF(0.5f - signedDist * 0.25f, 0.0f, 1.0f);
         }
     }
@@ -1223,7 +1817,6 @@ static BubbleStatusC boxBlur3PassZeroPad(
     }
 
     for (int32_t pass = 0; pass < 3; ++pass) {
-        // Horizontal
         for (int32_t y = 0; y < height; ++y) {
             if ((y & 31) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
             float* row = data + static_cast<size_t>(y) * static_cast<size_t>(width);
@@ -1241,7 +1834,6 @@ static BubbleStatusC boxBlur3PassZeroPad(
                 if (addIdx < width) sum += static_cast<double>(lineBuf.data()[addIdx]);
             }
         }
-        // Vertical
         for (int32_t x = 0; x < width; ++x) {
             if ((x & 63) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
             for (int32_t y = 0; y < height; ++y) {
@@ -1262,6 +1854,116 @@ static BubbleStatusC boxBlur3PassZeroPad(
             }
         }
     }
+    return BUBBLE_STATUS_OK;
+}
+
+static bool computeArenaRequirements(
+    uint32_t inputSize,
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t cr,
+    size_t* outSkip,
+    size_t* outWorkA,
+    size_t* outWorkB,
+    size_t* outUp,
+    size_t* outDw) noexcept {
+    if (!isSupportedModelSize(static_cast<int32_t>(inputSize))) return false;
+    const size_t s0 = static_cast<size_t>(inputSize);
+    const size_t s1 = s0 >> 1;
+    const size_t s2 = s0 >> 2;
+    const size_t s3 = s0 >> 3;
+    const size_t s4 = s0 >> 4;
+    const size_t p0 = s0 * s0;
+    const size_t p1 = s1 * s1;
+    const size_t p2 = s2 * s2;
+    const size_t p3 = s3 * s3;
+    const size_t p4 = s4 * s4;
+
+    const size_t skipEnc =
+        static_cast<size_t>(c0) * p0 +
+        static_cast<size_t>(c1) * p1 +
+        static_cast<size_t>(c2) * p2 +
+        static_cast<size_t>(c3) * p3;
+    const size_t needSkip = maxSize(skipEnc, static_cast<size_t>(cr) * p0);
+
+    size_t needWorkA = static_cast<size_t>(c0) * p0;
+    needWorkA = maxSize(needWorkA, static_cast<size_t>(c1) * p1);
+    needWorkA = maxSize(needWorkA, static_cast<size_t>(c2) * p2);
+    needWorkA = maxSize(needWorkA, static_cast<size_t>(c3) * p3);
+    needWorkA = maxSize(needWorkA, static_cast<size_t>(cb) * p4);
+    needWorkA = maxSize(needWorkA, static_cast<size_t>(cr) * p0);
+
+    size_t needWorkB = static_cast<size_t>(c1) * p1;
+    needWorkB = maxSize(needWorkB, static_cast<size_t>(c3) * p3);
+    needWorkB = maxSize(needWorkB, static_cast<size_t>(cb) * p4);
+
+    // upPlane needs >= p0 (note: 4 * (S/2)*(S/2) == S*S == p0, so 4 threads fit inside p0!).
+    const size_t needUp = maxSize(p0, static_cast<size_t>(kMaxPoolThreads) * p1);
+
+    // dwPlane stores intermediate depthwise planes or upsampled u1 for refineProj.
+    size_t needDw = static_cast<size_t>(c0) * p0;
+    needDw = maxSize(needDw, static_cast<size_t>(c1) * p0);
+    needDw = maxSize(needDw, static_cast<size_t>(cr) * p0);
+    needDw = maxSize(needDw, static_cast<size_t>(c2 + c1) * p1);
+    needDw = maxSize(needDw, static_cast<size_t>(c3 + c2) * p2);
+    needDw = maxSize(needDw, static_cast<size_t>(cb + c3) * p3);
+    needDw = maxSize(needDw, static_cast<size_t>(cb) * p4);
+
+    *outSkip = needSkip;
+    *outWorkA = needWorkA;
+    *outWorkB = needWorkB;
+    *outUp = needUp;
+    *outDw = needDw;
+    return true;
+}
+
+static BubbleStatusC arenaEnsureCapacities(
+    BubbleMicroUNetArenaC* arena,
+    size_t needSkip,
+    size_t needWorkA,
+    size_t needWorkB,
+    size_t needUp,
+    size_t needDw) noexcept {
+    if (!arena) return BUBBLE_STATUS_INVALID_ARG;
+    if (arena->allocated &&
+        arena->bufSkip && arena->workA && arena->workB && arena->upPlane && arena->dwPlane &&
+        arena->skipCap >= needSkip &&
+        arena->workACap >= needWorkA &&
+        arena->workBCap >= needWorkB &&
+        arena->upCap >= needUp &&
+        arena->dwCap >= needDw) {
+        return BUBBLE_STATUS_OK;
+    }
+    bubbleMicroUNetArenaFree(arena);
+
+    size_t skipBytes = 0u, workABytes = 0u, workBBytes = 0u, upBytes = 0u, dwBytes = 0u;
+    if (mulOverflowSize(needSkip, sizeof(float), &skipBytes) ||
+        mulOverflowSize(needWorkA, sizeof(float), &workABytes) ||
+        mulOverflowSize(needWorkB, sizeof(float), &workBBytes) ||
+        mulOverflowSize(needUp, sizeof(float), &upBytes) ||
+        mulOverflowSize(needDw, sizeof(float), &dwBytes)) {
+        return BUBBLE_STATUS_OOM;
+    }
+
+    arena->bufSkip = static_cast<float*>(malloc(skipBytes));
+    arena->workA = static_cast<float*>(malloc(workABytes));
+    arena->workB = static_cast<float*>(malloc(workBBytes));
+    arena->upPlane = static_cast<float*>(malloc(upBytes));
+    arena->dwPlane = static_cast<float*>(malloc(dwBytes));
+    if (!arena->bufSkip || !arena->workA || !arena->workB ||
+        !arena->upPlane || !arena->dwPlane) {
+        bubbleMicroUNetArenaFree(arena);
+        return BUBBLE_STATUS_OOM;
+    }
+    arena->skipCap = needSkip;
+    arena->workACap = needWorkA;
+    arena->workBCap = needWorkB;
+    arena->upCap = needUp;
+    arena->dwCap = needDw;
+    arena->allocated = 1u;
     return BUBBLE_STATUS_OK;
 }
 
@@ -1292,8 +1994,7 @@ float bubbleUnpackFp16ToFloat(uint16_t bits) {
         if (mant == 0u) {
             outBits = sign << 31;
         } else {
-            // Subnormal half -> normalized float32
-            uint32_t e = 113u;  // 127 - 14
+            uint32_t e = 113u;
             while ((mant & 0x400u) == 0u) {
                 mant <<= 1;
                 --e;
@@ -1312,34 +2013,104 @@ float bubbleUnpackFp16ToFloat(uint16_t bits) {
     return result;
 }
 
+BubbleStatusC bubbleComputeArch3ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    size_t* outFileBytes) {
+    const uint16_t chs[6] = {c0, c1, c2, c3, cb, cr};
+    for (int i = 0; i < 6; ++i) {
+        if (chs[i] == 0u || (chs[i] & 1u) != 0u || chs[i] > 1024u) {
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+    }
+    if (nBot != 3u && nBot != 4u) return BUBBLE_STATUS_INVALID_ARG;
+    if (outChannels != 1u && outChannels != 2u) return BUBBLE_STATUS_INVALID_ARG;
+
+    auto dsConvWB = [](uint64_t ic, uint64_t oc, uint64_t& w, uint64_t& b) noexcept {
+        w += ic * (9u + oc);
+        b += ic + oc;
+    };
+    auto dsResWB = [](uint64_t ch, uint64_t& w, uint64_t& b) noexcept {
+        w += ch * (9u + ch);
+        b += 2u * ch;
+    };
+
+    uint64_t w = 4u * static_cast<uint64_t>(c0) * 9u;
+    uint64_t b = static_cast<uint64_t>(c0);
+    dsResWB(c0, w, b);
+
+    dsConvWB(c0, c1, w, b);
+    dsResWB(c1, w, b);
+    dsConvWB(c1, c2, w, b);
+    dsResWB(c2, w, b);
+    dsConvWB(c2, c3, w, b);
+    dsResWB(c3, w, b);
+
+    dsConvWB(c3, cb, w, b);
+    for (uint16_t k = 0u; k < nBot; ++k) {
+        dsResWB(cb, w, b);
+    }
+
+    dsConvWB(static_cast<uint64_t>(cb) + c3, c3, w, b);
+    dsConvWB(static_cast<uint64_t>(c3) + c2, c2, w, b);
+    dsConvWB(static_cast<uint64_t>(c2) + c1, c1, w, b);
+
+    w += (static_cast<uint64_t>(c1) + c0 + 4u) * static_cast<uint64_t>(cr);
+    b += static_cast<uint64_t>(cr);
+    dsResWB(cr, w, b);
+    dsResWB(cr, w, b);
+
+    w += static_cast<uint64_t>(cr) * static_cast<uint64_t>(outChannels);
+    b += static_cast<uint64_t>(outChannels);
+
+    const uint64_t fileBytes = 64u + w * 2u + b * 4u;
+    if (w > 0xFFFFFFFFu || b > 0xFFFFFFFFu || fileBytes > static_cast<uint64_t>(SIZE_MAX)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (outWeightCount) *outWeightCount = static_cast<uint32_t>(w);
+    if (outBiasCount) *outBiasCount = static_cast<uint32_t>(b);
+    if (outFileBytes) *outFileBytes = static_cast<size_t>(fileBytes);
+    return BUBBLE_STATUS_OK;
+}
+
+void bubbleMicroUNetSetThreadCount(int32_t numThreads) {
+#if BUBBLE_USE_PTHREAD_POOL
+    const int32_t clamped = (numThreads <= 0) ? 0 : clampI32(numThreads, 1, kMaxPoolThreads);
+    __atomic_store_n(&gRequestedThreadCount, clamped, __ATOMIC_RELAXED);
+#else
+    (void)numThreads;
+#endif
+}
+
 void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model) {
     if (!model) return;
-    model->weights = nullptr;
-    model->biases = nullptr;
-    model->crc32 = 0u;
-    model->loaded = 0u;
+    memset(model, 0, sizeof(*model));
 }
 
 void bubbleMicroUNetModelFree(BubbleMicroUNetModelC* model) {
     if (!model) return;
     free(model->weights);
     free(model->biases);
-    model->weights = nullptr;
-    model->biases = nullptr;
-    model->crc32 = 0u;
-    model->loaded = 0u;
+    memset(model, 0, sizeof(*model));
 }
 
 BubbleStatusC bubbleMicroUNetModelLoad(
     BubbleMicroUNetModelC* model,
     const uint8_t* data,
     size_t sizeBytes) {
-    if (!model || !data || sizeBytes != BUBBLE_MABM_FILE_BYTES) {
+    if (!model || !data || sizeBytes < BUBBLE_MABM_HEADER_BYTES) {
         if (model) bubbleMicroUNetModelFree(model);
         return BUBBLE_STATUS_INVALID_ARG;
     }
 
-    // Validate 64-byte header (<4sIIIIII36x)
     if (data[0] != 'M' || data[1] != 'A' || data[2] != 'B' || data[3] != 'M') {
         bubbleMicroUNetModelFree(model);
         return BUBBLE_STATUS_INVALID_ARG;
@@ -1351,11 +2122,81 @@ BubbleStatusC bubbleMicroUNetModelLoad(
     const uint32_t biasCount = readU32LE(data + 20);
     const uint32_t expectedCrc = readU32LE(data + 24);
 
-    if (version != BUBBLE_MABM_VERSION ||
-        archId != BUBBLE_MABM_ARCH_ID ||
-        inputSize != BUBBLE_MABM_INPUT_SIZE ||
-        weightCount != BUBBLE_MABM_WEIGHT_COUNT ||
-        biasCount != BUBBLE_MABM_BIAS_COUNT) {
+    if (version != BUBBLE_MABM_VERSION) {
+        bubbleMicroUNetModelFree(model);
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    uint16_t c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u, cb = 0u, nBot = 0u, cr = 0u, outChannels = 0u;
+    uint8_t botDilations[4] = {0u, 0u, 0u, 0u};
+    uint8_t refineDilation2 = 1u;
+    size_t expectedFileBytes = 0u;
+
+    if (archId == BUBBLE_MABM_ARCH_ID) {
+        if (inputSize != BUBBLE_MABM_INPUT_SIZE ||
+            weightCount != BUBBLE_MABM_WEIGHT_COUNT ||
+            biasCount != BUBBLE_MABM_BIAS_COUNT ||
+            sizeBytes != BUBBLE_MABM_FILE_BYTES) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        c0 = 16u;
+        c1 = 24u;
+        c2 = 48u;
+        c3 = 96u;
+        cb = 128u;
+        nBot = 2u;
+        cr = 24u;
+        outChannels = 1u;
+        botDilations[0] = 2u;
+        botDilations[1] = 4u;
+        refineDilation2 = 1u;
+        expectedFileBytes = BUBBLE_MABM_FILE_BYTES;
+    } else if (archId == BUBBLE_MABM_ARCH_V3_ID) {
+        if (!isSupportedModelSize(static_cast<int32_t>(inputSize)) || (inputSize & 15u) != 0u) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        c0 = readU16LE(data + 28);
+        c1 = readU16LE(data + 30);
+        c2 = readU16LE(data + 32);
+        c3 = readU16LE(data + 34);
+        cb = readU16LE(data + 36);
+        nBot = readU16LE(data + 38);
+        cr = readU16LE(data + 40);
+        outChannels = readU16LE(data + 42);
+
+        // Reserved bytes [44..63] MUST be strictly all zero.
+        for (size_t i = 44u; i < BUBBLE_MABM_HEADER_BYTES; ++i) {
+            if (data[i] != 0u) {
+                bubbleMicroUNetModelFree(model);
+                return BUBBLE_STATUS_INVALID_ARG;
+            }
+        }
+
+        uint32_t expW = 0u;
+        uint32_t expB = 0u;
+        if (bubbleComputeArch3ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                          &expW, &expB, &expectedFileBytes) != BUBBLE_STATUS_OK) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        if (weightCount != expW || biasCount != expB || sizeBytes != expectedFileBytes) {
+            bubbleMicroUNetModelFree(model);
+            return BUBBLE_STATUS_INVALID_ARG;
+        }
+        if (nBot == 3u) {
+            botDilations[0] = 2u;
+            botDilations[1] = 4u;
+            botDilations[2] = 6u;
+        } else {
+            botDilations[0] = 1u;
+            botDilations[1] = 2u;
+            botDilations[2] = 4u;
+            botDilations[3] = 6u;
+        }
+        refineDilation2 = 2u;
+    } else {
         bubbleMicroUNetModelFree(model);
         return BUBBLE_STATUS_INVALID_ARG;
     }
@@ -1413,18 +2254,30 @@ BubbleStatusC bubbleMicroUNetModelLoad(
     model->weights = weights;
     model->biases = biases;
     model->crc32 = actualCrc;
+    model->archId = archId;
+    model->inputSize = inputSize;
+    model->c0 = c0;
+    model->c1 = c1;
+    model->c2 = c2;
+    model->c3 = c3;
+    model->cb = cb;
+    model->nBot = nBot;
+    model->cr = cr;
+    model->outChannels = outChannels;
+    model->weightCount = weightCount;
+    model->biasCount = biasCount;
+    model->botDilations[0] = botDilations[0];
+    model->botDilations[1] = botDilations[1];
+    model->botDilations[2] = botDilations[2];
+    model->botDilations[3] = botDilations[3];
+    model->refineDilation2 = refineDilation2;
     model->loaded = 1u;
     return BUBBLE_STATUS_OK;
 }
 
 void bubbleMicroUNetArenaInit(BubbleMicroUNetArenaC* arena) {
     if (!arena) return;
-    arena->bufSkip = nullptr;
-    arena->workA = nullptr;
-    arena->workB = nullptr;
-    arena->upPlane = nullptr;
-    arena->dwPlane = nullptr;
-    arena->allocated = 0u;
+    memset(arena, 0, sizeof(*arena));
 }
 
 void bubbleMicroUNetArenaFree(BubbleMicroUNetArenaC* arena) {
@@ -1434,88 +2287,82 @@ void bubbleMicroUNetArenaFree(BubbleMicroUNetArenaC* arena) {
     free(arena->workB);
     free(arena->upPlane);
     free(arena->dwPlane);
-    arena->bufSkip = nullptr;
-    arena->workA = nullptr;
-    arena->workB = nullptr;
-    arena->upPlane = nullptr;
-    arena->dwPlane = nullptr;
-    arena->allocated = 0u;
+    memset(arena, 0, sizeof(*arena));
 }
 
 BubbleStatusC bubbleMicroUNetArenaEnsure(BubbleMicroUNetArenaC* arena) {
-    if (!arena) return BUBBLE_STATUS_INVALID_ARG;
-    if (arena->allocated && arena->bufSkip && arena->workA && arena->workB &&
-        arena->upPlane && arena->dwPlane) {
-        return BUBBLE_STATUS_OK;
-    }
-    bubbleMicroUNetArenaFree(arena);
-
-    size_t skipBytes = 0u, workABytes = 0u, workBBytes = 0u, planeBytes = 0u;
-    if (mulOverflowSize(kSkipBufFloats, sizeof(float), &skipBytes) ||
-        mulOverflowSize(kWorkABufFloats, sizeof(float), &workABytes) ||
-        mulOverflowSize(kWorkBBufFloats, sizeof(float), &workBBytes) ||
-        mulOverflowSize(kPlane256, sizeof(float), &planeBytes)) {
-        return BUBBLE_STATUS_OOM;
-    }
-
-    arena->bufSkip = static_cast<float*>(malloc(skipBytes));
-    arena->workA = static_cast<float*>(malloc(workABytes));
-    arena->workB = static_cast<float*>(malloc(workBBytes));
-    arena->upPlane = static_cast<float*>(malloc(planeBytes));
-    arena->dwPlane = static_cast<float*>(malloc(planeBytes));
-    if (!arena->bufSkip || !arena->workA || !arena->workB ||
-        !arena->upPlane || !arena->dwPlane) {
-        bubbleMicroUNetArenaFree(arena);
-        return BUBBLE_STATUS_OOM;
-    }
-    arena->allocated = 1u;
-    return BUBBLE_STATUS_OK;
-}
-
-BubbleStatusC bubbleBuildMicroUNetInputRgba256(
-    const uint8_t* rgba256,
-    int32_t strideBytes,
-    float tapX256,
-    float tapY256,
-    uint8_t invertLuma,
-    float* outInput4x256x256) {
-    if (!rgba256 || !outInput4x256x256 || strideBytes < kInputSize * 4) {
+    size_t needSkip = 0u, needWorkA = 0u, needWorkB = 0u, needUp = 0u, needDw = 0u;
+    if (!computeArenaRequirements(256u, 16u, 24u, 48u, 96u, 128u, 24u,
+                                  &needSkip, &needWorkA, &needWorkB, &needUp, &needDw)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
-    if (!isfinite(tapX256) || !isfinite(tapY256)) {
-        tapX256 = 128.0f;
-        tapY256 = 128.0f;
+    return arenaEnsureCapacities(arena, needSkip, needWorkA, needWorkB, needUp, needDw);
+}
+
+BubbleStatusC bubbleMicroUNetArenaEnsureForModel(
+    BubbleMicroUNetArenaC* arena,
+    const BubbleMicroUNetModelC* model) {
+    if (!arena || !model || !model->loaded) return BUBBLE_STATUS_INVALID_ARG;
+    size_t needSkip = 0u, needWorkA = 0u, needWorkB = 0u, needUp = 0u, needDw = 0u;
+    if (!computeArenaRequirements(model->inputSize, model->c0, model->c1, model->c2,
+                                  model->c3, model->cb, model->cr,
+                                  &needSkip, &needWorkA, &needWorkB, &needUp, &needDw)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    return arenaEnsureCapacities(arena, needSkip, needWorkA, needWorkB, needUp, needDw);
+}
+
+BubbleStatusC bubbleBuildMicroUNetInputRgba(
+    const uint8_t* rgba,
+    int32_t strideBytes,
+    int32_t size,
+    float tapX,
+    float tapY,
+    uint8_t invertLuma,
+    float* outInput4xSxS) {
+    if (!rgba || !outInput4xSxS || !isSupportedModelSize(size) || strideBytes < size * 4) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    const float halfS = 0.5f * static_cast<float>(size);
+    if (!isfinite(tapX) || !isfinite(tapY)) {
+        tapX = halfS;
+        tapY = halfS;
     }
 
-    float* chR = outInput4x256x256 + 0u * kPlane256;
-    float* chG = outInput4x256x256 + 1u * kPlane256;
-    float* chB = outInput4x256x256 + 2u * kPlane256;
-    float* chT = outInput4x256x256 + 3u * kPlane256;
+    const size_t w = static_cast<size_t>(size);
+    const size_t planeN = w * w;
+    const float sRatio = static_cast<float>(size) * (1.0f / 256.0f);
+    const float sRatio2 = sRatio * sRatio;
+    const int32_t last = size - 1;
+
+    float* chR = outInput4xSxS + 0u * planeN;
+    float* chG = outInput4xSxS + 1u * planeN;
+    float* chB = outInput4xSxS + 2u * planeN;
+    float* chT = outInput4xSxS + 3u * planeN;
 
     const float inv255 = 1.0f / 255.0f;
 
-    // Temporary cavity buffers via OwnedPodBuf; on OOM safely degrade to validCavity = false.
     OwnedPodBuf<uint8_t> whiteBuf;
     OwnedPodBuf<uint8_t> whiteCoreBuf;
     OwnedPodBuf<uint8_t> compCoreBuf;
     OwnedPodBuf<uint8_t> cavHintBuf;
-    OwnedPodBuf<int32_t> queueBuf;
+    OwnedPodBuf<uint32_t> queueBuf;
     const bool hasCavityBufs =
-        whiteBuf.alloc(kPlane256) &&
-        whiteCoreBuf.alloc(kPlane256) &&
-        compCoreBuf.allocZeroed(kPlane256) &&
-        cavHintBuf.alloc(kPlane256) &&
-        queueBuf.alloc(kPlane256);
+        whiteBuf.alloc(planeN) &&
+        whiteCoreBuf.alloc(planeN) &&
+        compCoreBuf.allocZeroed(planeN) &&
+        cavHintBuf.alloc(planeN) &&
+        queueBuf.alloc(planeN);
 
     uint8_t* white = hasCavityBufs ? whiteBuf.data() : nullptr;
 
-    // 1. Composite onto white paper, apply optional invertLuma, emit planar RGB [0..1].
-    // 2. Compute integer luma = (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
-    for (int32_t y = 0; y < kInputSize; ++y) {
-        const uint8_t* row = rgba256 + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+    // 1. Composite premultiplied RGBA onto white paper, apply optional invertLuma, emit planar RGB [0..1].
+    // 2. Integer luma = (54*r + 183*g + 19*b + 128) >> 8, white = (luma >= 192).
+    for (int32_t y = 0; y < size; ++y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+        const size_t rowOff = static_cast<size_t>(y) * w;
 
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        for (int32_t x = 0; x < size; ++x) {
             const uint8_t* px = row + static_cast<size_t>(x) * 4u;
             const uint8_t a = px[3];
             int32_t r = 255;
@@ -1548,48 +2395,55 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
     }
 
     bool validCavity = false;
-    float cxEff = tapX256;
-    float cyEff = tapY256;
+    float cxEff = tapX;
+    float cyEff = tapY;
     uint8_t* cavHint = nullptr;
 
+    const int32_t seedR = roundHalfUp(12.0f * sRatio);
+    const int32_t minValidArea = roundHalfUp(48.0f * sRatio2);
+    const int32_t maxValidArea = roundHalfUp(44000.0f * sRatio2);
+    const int32_t maxEnclosedArea = roundHalfUp(1024.0f * sRatio2);
+    const int32_t maxEnclosedDim = roundHalfUp(56.0f * sRatio);
+    const int32_t minParentArea = roundHalfUp(96.0f * sRatio2);
+    const int32_t escapePad = roundHalfUp(5.0f * sRatio);
+    const int32_t dilR = roundHalfUp(2.0f * sRatio);
+
     if (hasCavityBufs) {
-        // 3. 1px 4-neighbor pre-erosion on interior [1..254] to seal 45-deg AA gray seams;
+        // 3. 1px 4-neighbor pre-erosion on interior [1..S-2] to seal 45-deg AA black-line seams;
         //    outer 1px border ring preserves white[].
         uint8_t* whiteCore = whiteCoreBuf.data();
-        memcpy(whiteCore, white, kInputSize);
-        memcpy(whiteCore + static_cast<size_t>(kInputSize - 1) * kInputSize,
-               white + static_cast<size_t>(kInputSize - 1) * kInputSize,
-               kInputSize);
-        for (int32_t y = 1; y < kInputSize - 1; ++y) {
-            const size_t rowOff = static_cast<size_t>(y) * kInputSize;
+        memcpy(whiteCore, white, w);
+        memcpy(whiteCore + static_cast<size_t>(last) * w, white + static_cast<size_t>(last) * w, w);
+        for (int32_t y = 1; y < last; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * w;
             whiteCore[rowOff] = white[rowOff];
-            whiteCore[rowOff + (kInputSize - 1)] = white[rowOff + (kInputSize - 1)];
-            for (int32_t x = 1; x < kInputSize - 1; ++x) {
+            whiteCore[rowOff + static_cast<size_t>(last)] = white[rowOff + static_cast<size_t>(last)];
+            for (int32_t x = 1; x < last; ++x) {
                 const size_t idx = rowOff + static_cast<size_t>(x);
                 whiteCore[idx] =
                     (white[idx] && white[idx - 1u] && white[idx + 1u] &&
-                     white[idx - kInputSize] && white[idx + kInputSize])
+                     white[idx - w] && white[idx + w])
                         ? 1u
                         : 0u;
             }
         }
 
-        // 4. Seed localization (strictly smallest d2 in row-major [-12..+12]) & 4-connected BFS.
-        const int32_t itx = clampI32(static_cast<int32_t>(floorf(tapX256 + 0.5f)), 0, 255);
-        const int32_t ity = clampI32(static_cast<int32_t>(floorf(tapY256 + 0.5f)), 0, 255);
+        // 4. Seed localization (strictly smallest d2 in row-major [-seedR..+seedR]).
+        const int32_t itx = clampI32(roundHalfUp(tapX), 0, last);
+        const int32_t ity = clampI32(roundHalfUp(tapY), 0, last);
         bool found = false;
         int32_t sx = itx;
         int32_t sy = ity;
-        if (whiteCore[ity * kInputSize + itx] == 1u) {
+        if (whiteCore[static_cast<size_t>(ity) * w + static_cast<size_t>(itx)] == 1u) {
             found = true;
         } else {
-            const int32_t py0 = maxI32(0, ity - 12);
-            const int32_t py1 = minI32(255, ity + 12);
-            const int32_t px0 = maxI32(0, itx - 12);
-            const int32_t px1 = minI32(255, itx + 12);
+            const int32_t py0 = maxI32(0, ity - seedR);
+            const int32_t py1 = minI32(last, ity + seedR);
+            const int32_t px0 = maxI32(0, itx - seedR);
+            const int32_t px1 = minI32(last, itx + seedR);
             int32_t bestD2 = INT32_MAX;
             for (int32_t py = py0; py <= py1; ++py) {
-                const size_t rowOff = static_cast<size_t>(py) * kInputSize;
+                const size_t rowOff = static_cast<size_t>(py) * w;
                 const int32_t dy = py - ity;
                 const int32_t dy2 = dy * dy;
                 for (int32_t px = px0; px <= px1; ++px) {
@@ -1609,83 +2463,134 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
 
         if (found) {
             uint8_t* compCore = compCoreBuf.data();
-            int32_t* q = queueBuf.data();
-            int32_t head = 0;
-            int32_t tail = 0;
-            const int32_t startIdx = sy * kInputSize + sx;
-            compCore[startIdx] = 1u;
-            q[tail++] = startIdx;
+            uint32_t* q = queueBuf.data();
 
+            auto runBfs8Stats = [&](int32_t seedX, int32_t seedY, uint8_t* markBuf,
+                                    int32_t* outArea, int32_t* outMinX, int32_t* outMaxX,
+                                    int32_t* outMinY, int32_t* outMaxY,
+                                    int64_t* outSumX, int64_t* outSumY) noexcept {
+                int32_t head = 0;
+                int32_t tail = 0;
+                const size_t sIdx = static_cast<size_t>(seedY) * w + static_cast<size_t>(seedX);
+                markBuf[sIdx] = 1u;
+                q[tail++] = packXY(seedX, seedY);
+
+                int32_t area = 0;
+                int32_t bMinX = last, bMaxX = 0, bMinY = last, bMaxY = 0;
+                int64_t sX = 0, sY = 0;
+                while (head < tail) {
+                    const uint32_t packed = q[head++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    ++area;
+                    if (cx < bMinX) bMinX = cx;
+                    if (cx > bMaxX) bMaxX = cx;
+                    if (cy < bMinY) bMinY = cy;
+                    if (cy > bMaxY) bMaxY = cy;
+                    sX += static_cast<int64_t>(cx);
+                    sY += static_cast<int64_t>(cy);
+
+                    const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+                    const int32_t ny1 = cy < last ? cy + 1 : last;
+                    const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+                    const int32_t nx1 = cx < last ? cx + 1 : last;
+                    for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                        const size_t rowOff = static_cast<size_t>(ny) * w;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            const size_t ni = rowOff + static_cast<size_t>(nx);
+                            if (whiteCore[ni] && !markBuf[ni]) {
+                                markBuf[ni] = 1u;
+                                q[tail++] = packXY(nx, ny);
+                            }
+                        }
+                    }
+                }
+                *outArea = area;
+                *outMinX = bMinX;
+                *outMaxX = bMaxX;
+                *outMinY = bMinY;
+                *outMaxY = bMaxY;
+                *outSumX = sX;
+                *outSumY = sY;
+            };
+
+            // R7: 8-connected cavity tracing on 1px 4-neighbor pre-eroded whiteCore.
             int32_t areaCore = 0;
-            int32_t minX = 255;
-            int32_t maxX = 0;
-            int32_t minY = 255;
-            int32_t maxY = 0;
-            int64_t sumX = 0;
-            int64_t sumY = 0;
+            int32_t minX = last, maxX = 0, minY = last, maxY = 0;
+            int64_t sumX = 0, sumY = 0;
+            runBfs8Stats(sx, sy, compCore, &areaCore, &minX, &maxX, &minY, &maxY, &sumX, &sumY);
 
-            while (head < tail) {
-                const int32_t cur = q[head++];
-                const int32_t cx = cur & 255;
-                const int32_t cy = cur >> 8;
-                ++areaCore;
-                if (cx < minX) minX = cx;
-                if (cx > maxX) maxX = cx;
-                if (cy < minY) minY = cy;
-                if (cy > maxY) maxY = cy;
-                sumX += static_cast<int64_t>(cx);
-                sumY += static_cast<int64_t>(cy);
+            // R8-a: Enclosed-kanji parent-cavity escape (回/国/园/因/固/四/口/日/目).
+            const int32_t boxW = maxX - minX + 1;
+            const int32_t boxH = maxY - minY + 1;
+            if (areaCore >= 1 && areaCore <= maxEnclosedArea &&
+                boxW <= maxEnclosedDim && boxH <= maxEnclosedDim) {
+                OwnedPodBuf<uint8_t> seenBuf;
+                if (seenBuf.alloc(planeN)) {
+                    uint8_t* seen = seenBuf.data();
+                    memcpy(seen, compCore, planeN);
+                    const int32_t wx0 = maxI32(0, minX - escapePad);
+                    const int32_t wx1 = minI32(last, maxX + escapePad);
+                    const int32_t wy0 = maxI32(0, minY - escapePad);
+                    const int32_t wy1 = minI32(last, maxY + escapePad);
 
-                if (cx > 0) {
-                    const int32_t ni = cur - 1;
-                    if (whiteCore[ni] && !compCore[ni]) {
-                        compCore[ni] = 1u;
-                        q[tail++] = ni;
+                    int32_t bestParentArea = 0;
+                    int32_t bestParentSx = -1;
+                    int32_t bestParentSy = -1;
+                    for (int32_t py = wy0; py <= wy1; ++py) {
+                        const size_t rowOff = static_cast<size_t>(py) * w;
+                        for (int32_t px = wx0; px <= wx1; ++px) {
+                            const size_t idx = rowOff + static_cast<size_t>(px);
+                            if (!whiteCore[idx] || seen[idx]) continue;
+                            int32_t pArea = 0;
+                            int32_t pMinX = last, pMaxX = 0, pMinY = last, pMaxY = 0;
+                            int64_t pSumX = 0, pSumY = 0;
+                            runBfs8Stats(px, py, seen, &pArea, &pMinX, &pMaxX, &pMinY, &pMaxY, &pSumX, &pSumY);
+                            if (pArea <= areaCore * 2) continue;
+                            if (pArea < minParentArea || pArea > maxValidArea) continue;
+                            const bool pSpansLR = (pMinX <= 1 && pMaxX >= size - 2);
+                            const bool pSpansTB = (pMinY <= 1 && pMaxY >= size - 2);
+                            if (pSpansLR || pSpansTB) continue;
+                            const int32_t sides =
+                                (pMinX < minX ? 1 : 0) +
+                                (pMaxX > maxX ? 1 : 0) +
+                                (pMinY < minY ? 1 : 0) +
+                                (pMaxY > maxY ? 1 : 0);
+                            if (sides >= 3 && pArea > bestParentArea) {
+                                bestParentArea = pArea;
+                                bestParentSx = px;
+                                bestParentSy = py;
+                            }
+                        }
                     }
-                }
-                if (cx < 255) {
-                    const int32_t ni = cur + 1;
-                    if (whiteCore[ni] && !compCore[ni]) {
-                        compCore[ni] = 1u;
-                        q[tail++] = ni;
-                    }
-                }
-                if (cy > 0) {
-                    const int32_t ni = cur - kInputSize;
-                    if (whiteCore[ni] && !compCore[ni]) {
-                        compCore[ni] = 1u;
-                        q[tail++] = ni;
-                    }
-                }
-                if (cy < 255) {
-                    const int32_t ni = cur + kInputSize;
-                    if (whiteCore[ni] && !compCore[ni]) {
-                        compCore[ni] = 1u;
-                        q[tail++] = ni;
+
+                    if (bestParentArea > 0 && bestParentSx >= 0) {
+                        memset(compCore, 0, planeN);
+                        runBfs8Stats(bestParentSx, bestParentSy, compCore,
+                                     &areaCore, &minX, &maxX, &minY, &maxY, &sumX, &sumY);
                     }
                 }
             }
 
             // 5. Broken-outline leak guard & dark-bubble guard.
-            const bool spansLR = (minX <= 1 && maxX >= 254);
-            const bool spansTB = (minY <= 1 && maxY >= 254);
-            if (areaCore >= 48 && areaCore <= 44000 && !spansLR && !spansTB) {
+            const bool spansLR = (minX <= 1 && maxX >= size - 2);
+            const bool spansTB = (minY <= 1 && maxY >= size - 2);
+            if (areaCore >= minValidArea && areaCore <= maxValidArea && !spansLR && !spansTB) {
                 validCavity = true;
                 // Must use double FP division (forbids 64-bit soft integer div __aeabi_ldivmod on ARMv7).
                 const float meanX = static_cast<float>(static_cast<double>(sumX) / static_cast<double>(areaCore));
                 const float meanY = static_cast<float>(static_cast<double>(sumY) / static_cast<double>(areaCore));
-                cxEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapX256 + BUBBLE_MABM_CAV_PULL_ALPHA * meanX;
-                cyEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapY256 + BUBBLE_MABM_CAV_PULL_ALPHA * meanY;
+                cxEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapX + BUBBLE_MABM_CAV_PULL_ALPHA * meanX;
+                cyEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapY + BUBBLE_MABM_CAV_PULL_ALPHA * meanY;
 
-                // Separable 5x5 square dilation (radius 2) of compCore -> cavHint.
-                // Reuse whiteBuf as horizontal 1D OR intermediate (white[] no longer needed).
+                // Separable square dilation of radius dilR (256->2 [5x5], 320->3 [7x7]).
                 uint8_t* tmpH = whiteBuf.data();
-                for (int32_t y = 0; y < kInputSize; ++y) {
-                    const uint8_t* srcRow = compCore + static_cast<size_t>(y) * kInputSize;
-                    uint8_t* dstRow = tmpH + static_cast<size_t>(y) * kInputSize;
-                    for (int32_t x = 0; x < kInputSize; ++x) {
-                        const int32_t x0 = maxI32(0, x - 2);
-                        const int32_t x1 = minI32(255, x + 2);
+                for (int32_t y = 0; y < size; ++y) {
+                    const uint8_t* srcRow = compCore + static_cast<size_t>(y) * w;
+                    uint8_t* dstRow = tmpH + static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        const int32_t x0 = maxI32(0, x - dilR);
+                        const int32_t x1 = minI32(last, x + dilR);
                         uint8_t hit = 0u;
                         for (int32_t kx = x0; kx <= x1; ++kx) {
                             if (srcRow[kx]) {
@@ -1697,14 +2602,14 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
                     }
                 }
                 cavHint = cavHintBuf.data();
-                for (int32_t y = 0; y < kInputSize; ++y) {
-                    const int32_t y0 = maxI32(0, y - 2);
-                    const int32_t y1 = minI32(255, y + 2);
-                    uint8_t* dstRow = cavHint + static_cast<size_t>(y) * kInputSize;
-                    for (int32_t x = 0; x < kInputSize; ++x) {
+                for (int32_t y = 0; y < size; ++y) {
+                    const int32_t y0 = maxI32(0, y - dilR);
+                    const int32_t y1 = minI32(last, y + dilR);
+                    uint8_t* dstRow = cavHint + static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
                         uint8_t hit = 0u;
                         for (int32_t ky = y0; ky <= y1; ++ky) {
-                            if (tmpH[static_cast<size_t>(ky) * kInputSize + static_cast<size_t>(x)]) {
+                            if (tmpH[static_cast<size_t>(ky) * w + static_cast<size_t>(x)]) {
                                 hit = 1u;
                                 break;
                             }
@@ -1716,19 +2621,21 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
         }
     }
 
-    // 6. Synthesize Channel-4 in pure float32 (exact match to Python & Web TS).
-    const float denomNear = 2.0f * BUBBLE_MABM_TAP_SIGMA_NEAR * BUBBLE_MABM_TAP_SIGMA_NEAR;
-    const float denomFar = 2.0f * BUBBLE_MABM_TAP_SIGMA_FAR * BUBBLE_MABM_TAP_SIGMA_FAR;
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    // 6. Synthesize Channel-4 in pure float32 (exact match to Python v3 & Web TS).
+    const float sigmaNear = BUBBLE_MABM_TAP_SIGMA_NEAR * sRatio;
+    const float sigmaFar = BUBBLE_MABM_TAP_SIGMA_FAR * sRatio;
+    const float denomNear = 2.0f * sigmaNear * sigmaNear;
+    const float denomFar = 2.0f * sigmaFar * sigmaFar;
+    for (int32_t y = 0; y < size; ++y) {
         const float yf = static_cast<float>(y);
-        const float dyTap = yf - tapY256;
+        const float dyTap = yf - tapY;
         const float dyTap2 = dyTap * dyTap;
         const float dyEff = yf - cyEff;
         const float dyEff2 = dyEff * dyEff;
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
             const float xf = static_cast<float>(x);
-            const float dxTap = xf - tapX256;
+            const float dxTap = xf - tapX;
             const float d2Tap = dxTap * dxTap + dyTap2;
             const float dxEff = xf - cxEff;
             const float d2Eff = dxEff * dxEff + dyEff2;
@@ -1741,6 +2648,17 @@ BubbleStatusC bubbleBuildMicroUNetInputRgba256(
         }
     }
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC bubbleBuildMicroUNetInputRgba256(
+    const uint8_t* rgba256,
+    int32_t strideBytes,
+    float tapX256,
+    float tapY256,
+    uint8_t invertLuma,
+    float* outInput4x256x256) {
+    return bubbleBuildMicroUNetInputRgba(
+        rgba256, strideBytes, kInputSize256, tapX256, tapY256, invertLuma, outInput4x256x256);
 }
 
 BubbleStatusC bubbleMicroUNetRunDSResBlock(
@@ -1759,23 +2677,34 @@ BubbleStatusC bubbleMicroUNetRunDSResBlock(
         ch <= 0 || h <= 0 || w <= 0 || dilation < 1) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
+    size_t totalFloats = 0u;
+    size_t planeN = 0u;
+    if (mulOverflowSize(static_cast<size_t>(h), static_cast<size_t>(w), &planeN) ||
+        mulOverflowSize(static_cast<size_t>(ch), planeN, &totalFloats)) {
+        return BUBBLE_STATUS_OOM;
+    }
+    OwnedPodBuf<float> dwBuf;
+    if (!dwBuf.alloc(totalFloats)) return BUBBLE_STATUS_OOM;
     const CancelProbe noCancel{nullptr, nullptr, nullptr, 0};
-    return dsResBlock(x, ch, h, w, dilation, dwW, dwB, pwW, pwB, dwPlaneScratch, out, noCancel);
+    return dsResBlock(x, ch, h, w, dilation, dwW, dwB, pwW, pwB, dwBuf.data(), out, noCancel);
 }
 
-BubbleStatusC bubbleMicroUNetForward(
+BubbleStatusC bubbleMicroUNetForwardDual(
     const BubbleMicroUNetModelC* model,
     BubbleMicroUNetArenaC* arena,
-    const float* input4x256x256,
-    float* outProb256x256,
+    const float* input4xSxS,
+    float* outProbStickerSxS,
+    float* outProbOwnRimSxS,
     BubbleCancelFn cancelFn,
     void* cancelCtx,
     const int32_t* activeEpochPtr,
     int32_t expectedEpoch) {
     if (!model || !model->loaded || !model->weights || !model->biases ||
-        !input4x256x256 || !outProb256x256) {
+        !input4xSxS || !outProbStickerSxS) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
+    const int32_t S = static_cast<int32_t>(model->inputSize);
+    if (!isSupportedModelSize(S)) return BUBBLE_STATUS_INVALID_ARG;
 
     const CancelProbe cancel{cancelFn, cancelCtx, activeEpochPtr, expectedEpoch};
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
@@ -1783,24 +2712,37 @@ BubbleStatusC bubbleMicroUNetForward(
     BubbleMicroUNetArenaC localArena;
     bubbleMicroUNetArenaInit(&localArena);
     BubbleMicroUNetArenaC* useArena = arena ? arena : &localArena;
-    BubbleStatusC st = bubbleMicroUNetArenaEnsure(useArena);
+    BubbleStatusC st = bubbleMicroUNetArenaEnsureForModel(useArena, model);
     if (st != BUBBLE_STATUS_OK) {
         bubbleMicroUNetArenaFree(&localArena);
         return st;
     }
 
-    // Partition bufSkip (1,736,704 floats) across all 4 encoder skips:
-    //   s0(16@256 = 1,048,576) + s1(24@128 = 393,216) + s2(48@64 = 196,608) + s3(96@32 = 98,304)
-    // Once refine_proj writes r(24@256 = 1,572,864) into workA, s0..s3 are all dead and
-    // bufSkip is reused for refine_res1(24@256) ping-pong!
-    float* s0 = useArena->bufSkip;                                       // 1,048,576
-    float* s1 = s0 + static_cast<size_t>(16u * kPlane256);               //   393,216
-    float* s2 = s1 + static_cast<size_t>(24u * 128u * 128u);             //   196,608
-    float* s3 = s2 + static_cast<size_t>(48u * 64u * 64u);               //    98,304
-    float* workA = useArena->workA;                                      // 1,572,864
-    float* workB = useArena->workB;                                      //   393,216
-    float* upPlane = useArena->upPlane;                                  //    65,536
-    float* dwPlane = useArena->dwPlane;                                  //    65,536
+    const int32_t S1 = S >> 1;
+    const int32_t S2 = S >> 2;
+    const int32_t S3 = S >> 3;
+    const int32_t S4 = S >> 4;
+    const size_t P0 = static_cast<size_t>(S) * static_cast<size_t>(S);
+    const size_t P1 = static_cast<size_t>(S1) * static_cast<size_t>(S1);
+    const size_t P2 = static_cast<size_t>(S2) * static_cast<size_t>(S2);
+
+    const int32_t c0 = static_cast<int32_t>(model->c0);
+    const int32_t c1 = static_cast<int32_t>(model->c1);
+    const int32_t c2 = static_cast<int32_t>(model->c2);
+    const int32_t c3 = static_cast<int32_t>(model->c3);
+    const int32_t cb = static_cast<int32_t>(model->cb);
+    const int32_t nBot = static_cast<int32_t>(model->nBot);
+    const int32_t cr = static_cast<int32_t>(model->cr);
+    const int32_t outCh = static_cast<int32_t>(model->outChannels);
+
+    float* s0 = useArena->bufSkip;
+    float* s1 = s0 + static_cast<size_t>(c0) * P0;
+    float* s2 = s1 + static_cast<size_t>(c1) * P1;
+    float* s3 = s2 + static_cast<size_t>(c2) * P2;
+    float* workA = useArena->workA;
+    float* workB = useArena->workB;
+    float* upPlane = useArena->upPlane;
+    float* dwBuf = useArena->dwPlane;
 
     const float* W = model->weights;
     const float* B = model->biases;
@@ -1820,7 +2762,7 @@ BubbleStatusC bubbleMicroUNetForward(
         const float* pwB = B + bi;
         bi += static_cast<size_t>(outC);
         return dsConvBlock(inA, cA, aH, aW, upA, inB, cB, outC, stride,
-                           dwW, dwB, pwW, pwB, upPlane, dwPlane, dst, cancel);
+                           dwW, dwB, pwW, pwB, upPlane, dwBuf, dst, cancel);
     };
 
     auto runRes = [&](const float* src, int32_t ch, int32_t h, int32_t w, int32_t dilation,
@@ -1833,98 +2775,142 @@ BubbleStatusC bubbleMicroUNetForward(
         wi += static_cast<size_t>(ch) * static_cast<size_t>(ch);
         const float* pwB = B + bi;
         bi += static_cast<size_t>(ch);
-        return dsResBlock(src, ch, h, w, dilation, dwW, dwB, pwW, pwB, dwPlane, dst, cancel);
+        return dsResBlock(src, ch, h, w, dilation, dwW, dwB, pwW, pwB, dwBuf, dst, cancel);
     };
 
-    // 1. enc0 (256x256): Conv3x3(4->16, s=1, p=1) + SiLU -> DSResBlock(16, d=1) => s0
+    // 1. enc0 (S x S): Conv3x3(4 -> c0, s=1, p=1) + SiLU -> DSResBlock(c0, d=1) => s0
     {
         const float* e0w = W + wi;
-        wi += 16u * 4u * 9u;
+        wi += static_cast<size_t>(c0) * 4u * 9u;
         const float* e0b = B + bi;
-        bi += 16u;
-        st = enc0Conv3x3Silu(input4x256x256, e0w, e0b, workA, cancel);
+        bi += static_cast<size_t>(c0);
+        st = enc0Conv3x3Silu(input4xSxS, c0, S, S, e0w, e0b, workA, cancel);
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-        st = runRes(workA, 16, 256, 256, 1, s0);
+        st = runRes(workA, c0, S, S, 1, s0);
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
     }
 
-    // 2. enc1 (128x128): DSConv(16->24, s=2) -> DSResBlock(24, d=1) => s1
-    st = runDs(s0, 16, 256, 256, false, nullptr, 0, 24, 2, workA);
+    // 2. enc1 (S/2): DSConv(c0->c1, s=2) -> DSResBlock(c1, d=1) => s1
+    st = runDs(s0, c0, S, S, false, nullptr, 0, c1, 2, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, 24, 128, 128, 1, s1);
-    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-
-    // 3. enc2 (64x64): DSConv(24->48, s=2) -> DSResBlock(48, d=1) => s2
-    st = runDs(s1, 24, 128, 128, false, nullptr, 0, 48, 2, workA);
-    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, 48, 64, 64, 1, s2);
+    st = runRes(workA, c1, S1, S1, 1, s1);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 4. enc3 (32x32): DSConv(48->96, s=2) -> DSResBlock(96, d=1) => s3
-    st = runDs(s2, 48, 64, 64, false, nullptr, 0, 96, 2, workA);
+    // 3. enc2 (S/4): DSConv(c1->c2, s=2) -> DSResBlock(c2, d=1) => s2
+    st = runDs(s1, c1, S1, S1, false, nullptr, 0, c2, 2, workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, 96, 32, 32, 1, s3);
-    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-
-    // 5. bot (16x16): DSConv(96->128, s=2) -> DSResBlock(128, d=2) -> DSResBlock(128, d=4) => workA
-    st = runDs(s3, 96, 32, 32, false, nullptr, 0, 128, 2, workA);
-    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workA, 128, 16, 16, 2, workB);
-    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(workB, 128, 16, 16, 4, workA);
+    st = runRes(workA, c2, S2, S2, 1, s2);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 6. dec3 (32x32): DSConv(cat(up2x(b), s3)[224] -> 96, s=1) => workB (u3)
-    st = runDs(workA, 128, 16, 16, true, s3, 96, 96, 1, workB);
+    // 4. enc3 (S/8): DSConv(c2->c3, s=2) -> DSResBlock(c3, d=1) => s3
+    st = runDs(s2, c2, S2, S2, false, nullptr, 0, c3, 2, workA);
+    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
+    st = runRes(workA, c3, S3, S3, 1, s3);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 7. dec2 (64x64): DSConv(cat(up2x(u3), s2)[144] -> 48, s=1) => workA (u2)
-    st = runDs(workB, 96, 32, 32, true, s2, 48, 48, 1, workA);
+    // 5. bot (S/16): DSConv(c3->cb, s=2) -> nBot * DSResBlock(cb, d=botDilations[k])
+    st = runDs(s3, c3, S3, S3, false, nullptr, 0, cb, 2, workA);
+    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
+    float* botCur = workA;
+    float* botOther = workB;
+    for (int32_t k = 0; k < nBot; ++k) {
+        const int32_t d = static_cast<int32_t>(model->botDilations[k]);
+        st = runRes(botCur, cb, S4, S4, d, botOther);
+        if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
+        float* tmp = botCur;
+        botCur = botOther;
+        botOther = tmp;
+    }
+
+    // 6. dec3 (S/8): DSConv(cat(up2x(botCur), s3)[cb+c3] -> c3, s=1) => botOther (u3)
+    st = runDs(botCur, cb, S4, S4, true, s3, c3, c3, 1, botOther);
+    if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
+    float* u3 = botOther;
+    float* u2 = botCur;
+
+    // 7. dec2 (S/4): DSConv(cat(up2x(u3), s2)[c3+c2] -> c2, s=1) => u2
+    st = runDs(u3, c3, S3, S3, true, s2, c2, c2, 1, u2);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 8. dec1 (128x128): DSConv(cat(up2x(u2), s1)[72] -> 24, s=1) => workB (u1)
-    st = runDs(workA, 48, 64, 64, true, s1, 24, 24, 1, workB);
+    // 8. dec1 (S/2): DSConv(cat(up2x(u2), s1)[c2+c1] -> c1, s=1) => u1 (u3 buffer)
+    float* u1 = u3;
+    st = runDs(u2, c2, S2, S2, true, s1, c1, c1, 1, u1);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 9. refine256 (256x256):
-    //    PWConv1x1(cat(up2x(u1)[24], s0[16], raw_x[4])[44] -> 24) + SiLU -> workA
-    //    DSResBlock(24, d=1) -> bufSkip (1,572,864 <= 1,736,704 floats; skips dead!)
-    //    DSResBlock(24, d=1) -> workA (feat256)
+    // 9. refine (S x S):
+    //    Note: workA is large enough for cr@S; ensure refineProj writes to workA (not workB!)
+    //    If u1 happens to be workA (when nBot is odd!), copy u1 into workB first so workA is free.
+    if (u1 == workA) {
+        memcpy(workB, workA, static_cast<size_t>(c1) * P1 * sizeof(float));
+        u1 = workB;
+    }
     {
+        const int32_t rInC = c1 + c0 + 4;
         const float* rpw = W + wi;
-        wi += 24u * 44u;
+        wi += static_cast<size_t>(cr) * static_cast<size_t>(rInC);
         const float* rpb = B + bi;
-        bi += 24u;
-        st = refineProj1x1Silu(workB, s0, input4x256x256, rpw, rpb, upPlane, workA, cancel);
+        bi += static_cast<size_t>(cr);
+        st = refineProj1x1Silu(u1, c1, s0, c0, input4xSxS, cr, S, rpw, rpb, dwBuf, workA, cancel);
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
     }
-    st = runRes(workA, 24, 256, 256, 1, useArena->bufSkip);
+    // Skips s0..s3 are dead now; reuse useArena->bufSkip for refine_res1 ping-pong!
+    st = runRes(workA, cr, S, S, 1, useArena->bufSkip);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
-    st = runRes(useArena->bufSkip, 24, 256, 256, 1, workA);
+    st = runRes(useArena->bufSkip, cr, S, S, static_cast<int32_t>(model->refineDilation2), workA);
     if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
 
-    // 10. head (256x256): Conv1x1(24 -> 1) + bias + Sigmoid => outProb256x256
+    // 10. head (S x S): Conv1x1(cr -> outCh) + bias + Sigmoid
     if (cancel.cancelled()) { bubbleMicroUNetArenaFree(&localArena); return BUBBLE_STATUS_CANCELED; }
     {
         const float* hw = W + wi;
-        wi += 24u;
-        const float hb = B[bi];
-        bi += 1u;
+        wi += static_cast<size_t>(cr) * static_cast<size_t>(outCh);
+        const float* hb = B + bi;
+        bi += static_cast<size_t>(outCh);
 
-        fillPlane(outProb256x256, kPlane256, hb);
-        for (int32_t ic = 0; ic < 24; ++ic) {
-            axpyPlane(outProb256x256, workA + static_cast<size_t>(ic) * kPlane256, kPlane256, hw[ic]);
+        // Channel 0: sticker probability
+        {
+            PwTiledCtx head0{
+                workA, cr, nullptr, 0, nullptr, 0,
+                nullptr, cr, 1, P0, hw, hb, outProbStickerSxS, 2, &cancel
+            };
+            st = runPwTiled(head0);
+            if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
         }
-        for (size_t i = 0u; i < kPlane256; ++i) {
-            outProb256x256[i] = sigmoidScalar(outProb256x256[i]);
+
+        // Optional Channel 1: own-rim probability
+        if (outProbOwnRimSxS != nullptr) {
+            if (outCh >= 2) {
+                PwTiledCtx head1{
+                    workA, cr, nullptr, 0, nullptr, 0,
+                    nullptr, cr, 1, P0, hw + static_cast<size_t>(cr), hb + 1, outProbOwnRimSxS, 2, &cancel
+                };
+                st = runPwTiled(head1);
+                if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
+            } else {
+                fillPlane(outProbOwnRimSxS, P0, 0.0f);
+            }
         }
     }
 
     bubbleMicroUNetArenaFree(&localArena);
-    if (wi != BUBBLE_MABM_WEIGHT_COUNT || bi != BUBBLE_MABM_BIAS_COUNT) {
+    if (wi != static_cast<size_t>(model->weightCount) || bi != static_cast<size_t>(model->biasCount)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC bubbleMicroUNetForward(
+    const BubbleMicroUNetModelC* model,
+    BubbleMicroUNetArenaC* arena,
+    const float* input4x256x256,
+    float* outProb256x256,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx,
+    const int32_t* activeEpochPtr,
+    int32_t expectedEpoch) {
+    return bubbleMicroUNetForwardDual(
+        model, arena, input4x256x256, outProb256x256, nullptr,
+        cancelFn, cancelCtx, activeEpochPtr, expectedEpoch);
 }
 
 BubbleStatusC predictClassicBubbleMask256Clipped(
@@ -1940,14 +2926,14 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
     float* outProb256x256,
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
-    if (!rgba256 || !outProb256x256 || strideBytes < kInputSize * 4) {
+    if (!rgba256 || !outProb256x256 || strideBytes < kInputSize256 * 4) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     const CancelProbe cancel{cancelFn, cancelCtx, nullptr, 0};
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    int32_t vx0 = 0, vy0 = 0, vx1 = kInputSize, vy1 = kInputSize;
-    if (!clampValidRect(validX0, validY0, validX1, validY1, kInputSize, kInputSize, &vx0, &vy0, &vx1, &vy1)) {
+    int32_t vx0 = 0, vy0 = 0, vx1 = kInputSize256, vy1 = kInputSize256;
+    if (!clampValidRect(validX0, validY0, validX1, validY1, kInputSize256, kInputSize256, &vx0, &vy0, &vx1, &vy1)) {
         for (size_t i = 0u; i < kPlane256; ++i) outProb256x256[i] = 0.0f;
         return BUBBLE_STATUS_NOT_FOUND;
     }
@@ -1956,15 +2942,15 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         tapX256 = 0.5f * static_cast<float>(vx0 + vx1);
         tapY256 = 0.5f * static_cast<float>(vy0 + vy1);
     }
-    const int32_t tx = clampI32(static_cast<int32_t>(floorf(tapX256 + 0.5f)), vx0, vx1 - 1);
-    const int32_t ty = clampI32(static_cast<int32_t>(floorf(tapY256 + 0.5f)), vy0, vy1 - 1);
+    const int32_t tx = clampI32(roundHalfUp(tapX256), vx0, vx1 - 1);
+    const int32_t ty = clampI32(roundHalfUp(tapY256), vy0, vy1 - 1);
 
     OwnedPodBuf<uint8_t> lumaBuf;
     OwnedPodBuf<uint8_t> brightBuf;
     OwnedPodBuf<uint8_t> regionBuf;
     OwnedPodBuf<uint8_t> filledBuf;
     OwnedPodBuf<uint8_t> scratchMaskBuf;
-    OwnedPodBuf<int32_t> queueBuf;
+    OwnedPodBuf<uint32_t> queueBuf;
     OwnedPodBuf<float> dist2Buf;
     if (!lumaBuf.alloc(kPlane256) ||
         !brightBuf.alloc(kPlane256) ||
@@ -1977,10 +2963,10 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
     }
 
     uint8_t* luma = lumaBuf.data();
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < kInputSize256; ++y) {
         const uint8_t* row = rgba256 + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
-        uint8_t* dstRow = luma + static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        uint8_t* dstRow = luma + static_cast<size_t>(y) * kInputSize256;
+        for (int32_t x = 0; x < kInputSize256; ++x) {
             float l = premulRgbaToWhiteCompositedLuma(row + static_cast<size_t>(x) * 4u);
             if (invertLuma) l = 255.0f - l;
             dstRow[x] = roundClampU8(l);
@@ -1988,7 +2974,6 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
     }
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
-    // Detect inverted dark bubble (black interior with bright/white text) inside physical page bounds.
     int32_t darkLocalCount = 0;
     int32_t sampleCount = 0;
     for (int32_t dy = -8; dy <= 8; dy += 2) {
@@ -1997,7 +2982,7 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         for (int32_t dx = -8; dx <= 8; dx += 2) {
             const int32_t sx = tx + dx;
             if (sx < vx0 || sx >= vx1) continue;
-            if (luma[sy * kInputSize + sx] < 72u) ++darkLocalCount;
+            if (luma[sy * kInputSize256 + sx] < 72u) ++darkLocalCount;
             ++sampleCount;
         }
     }
@@ -2008,13 +2993,11 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         }
     }
 
-    // Mark pixels outside [vx0..vx1) x [vy0..vy1) as bright = 0 BEFORE flood-fill so e-ink
-    // classic kernel never leaks out of a bleed bubble into off-page white padding.
     uint8_t* bright = brightBuf.data();
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < kInputSize256; ++y) {
         const bool yValid = (y >= vy0 && y < vy1);
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize256;
+        for (int32_t x = 0; x < kInputSize256; ++x) {
             const size_t i = rowOff + static_cast<size_t>(x);
             bright[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 172u) ? 1u : 0u;
         }
@@ -2022,11 +3005,11 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
 
     int32_t sx = tx;
     int32_t sy = ty;
-    bool foundSeed = findNearestMaskPixel256(bright, tx, ty, 16, &sx, &sy);
+    bool foundSeed = findNearestMaskPixelSq(bright, kInputSize256, tx, ty, 16, &sx, &sy);
     int32_t area = 0;
     int32_t borderHits = 0;
     if (foundSeed) {
-        area = floodFill4_256(bright, sx, sy, regionBuf.data(), queueBuf.data(), &borderHits);
+        area = floodFill4Sq(bright, kInputSize256, sx, sy, regionBuf.data(), queueBuf.data(), &borderHits);
     }
 
     const bool leaked = (!foundSeed) || (area < 48) ||
@@ -2037,28 +3020,25 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
     bool useCapsuleFallback = false;
     if (leaked) {
         if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        // Narrow-neck distance cutoff (r = 3px): erode bright interior by Euclidean dist >= 3px
         uint8_t* darkBarriers = scratchMaskBuf.data();
         for (size_t i = 0u; i < kPlane256; ++i) {
             darkBarriers[i] = (luma[i] < 152u) ? 1u : 0u;
         }
-        BubbleStatusC edtSt = computeSquaredEdt2d(darkBarriers, kInputSize, kInputSize, dist2Buf.data(), cancel);
+        BubbleStatusC edtSt = computeSquaredEdt2d(darkBarriers, kInputSize256, kInputSize256, dist2Buf.data(), cancel);
         if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-        // Keep eroded bright core where dist-to-ink >= 3px (dist2 >= 9)
         for (size_t i = 0u; i < kPlane256; ++i) {
             scratchMaskBuf.data()[i] = (bright[i] && dist2Buf.data()[i] >= 9.0f) ? 1u : 0u;
         }
         int32_t esx = tx;
         int32_t esy = ty;
         bool erodedOk = false;
-        if (findNearestMaskPixel256(scratchMaskBuf.data(), tx, ty, 24, &esx, &esy)) {
+        if (findNearestMaskPixelSq(scratchMaskBuf.data(), kInputSize256, tx, ty, 24, &esx, &esy)) {
             int32_t eBorders = 0;
-            const int32_t eArea = floodFill4_256(
-                scratchMaskBuf.data(), esx, esy, regionBuf.data(), queueBuf.data(), &eBorders);
+            const int32_t eArea = floodFill4Sq(
+                scratchMaskBuf.data(), kInputSize256, esx, esy, regionBuf.data(), queueBuf.data(), &eBorders);
             if (eArea >= 48 && eArea <= static_cast<int32_t>(kPlane256 * 62u / 100u) && eBorders < 3) {
-                // Re-dilate eroded core by 3px intersected with original clipped bright mask
-                edtSt = computeSquaredEdt2d(regionBuf.data(), kInputSize, kInputSize, dist2Buf.data(), cancel);
+                edtSt = computeSquaredEdt2d(regionBuf.data(), kInputSize256, kInputSize256, dist2Buf.data(), cancel);
                 if (edtSt != BUBBLE_STATUS_OK) return edtSt;
                 for (size_t i = 0u; i < kPlane256; ++i) {
                     regionBuf.data()[i] = (regionBuf.data()[i] || (bright[i] && dist2Buf.data()[i] <= 9.0f)) ? 1u : 0u;
@@ -2073,7 +3053,6 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
 
     if (useCapsuleFallback) {
         if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
-        // Text-cluster rounded capsule soft envelope fallback strictly bounded within valid rect
         uint8_t* inkSeed = scratchMaskBuf.data();
         memset(inkSeed, 0, kPlane256);
         const int32_t winX0 = maxI32(maxI32(4, vx0), tx - 96);
@@ -2082,19 +3061,18 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         const int32_t winY1 = minI32(minI32(251, vy1 - 1), ty + 96);
         for (int32_t y = winY0; y <= winY1; ++y) {
             for (int32_t x = winX0; x <= winX1; ++x) {
-                if (luma[y * kInputSize + x] < 138u) {
-                    inkSeed[y * kInputSize + x] = 1u;
+                if (luma[y * kInputSize256 + x] < 138u) {
+                    inkSeed[y * kInputSize256 + x] = 1u;
                 }
             }
         }
-        BubbleStatusC edtSt = computeSquaredEdt2d(inkSeed, kInputSize, kInputSize, dist2Buf.data(), cancel);
+        BubbleStatusC edtSt = computeSquaredEdt2d(inkSeed, kInputSize256, kInputSize256, dist2Buf.data(), cancel);
         if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-        // Dilate strokes by 10px to form contiguous text cluster within valid rect
-        for (int32_t y = 0; y < kInputSize; ++y) {
+        for (int32_t y = 0; y < kInputSize256; ++y) {
             const bool yValid = (y >= vy0 && y < vy1);
-            const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-            for (int32_t x = 0; x < kInputSize; ++x) {
+            const size_t rowOff = static_cast<size_t>(y) * kInputSize256;
+            for (int32_t x = 0; x < kInputSize256; ++x) {
                 const size_t i = rowOff + static_cast<size_t>(x);
                 scratchMaskBuf.data()[i] = (yValid && x >= vx0 && x < vx1 && dist2Buf.data()[i] <= 100.0f) ? 1u : 0u;
             }
@@ -2105,15 +3083,15 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         float by0 = static_cast<float>(maxI32(maxI32(8, vy0), ty - 60));
         float bx1 = static_cast<float>(minI32(minI32(248, vx1), tx + 52));
         float by1 = static_cast<float>(minI32(minI32(248, vy1), ty + 60));
-        if (findNearestMaskPixel256(scratchMaskBuf.data(), tx, ty, 32, &csx, &csy)) {
+        if (findNearestMaskPixelSq(scratchMaskBuf.data(), kInputSize256, tx, ty, 32, &csx, &csy)) {
             int32_t cBorders = 0;
-            const int32_t cArea = floodFill4_256(
-                scratchMaskBuf.data(), csx, csy, regionBuf.data(), queueBuf.data(), &cBorders);
+            const int32_t cArea = floodFill4Sq(
+                scratchMaskBuf.data(), kInputSize256, csx, csy, regionBuf.data(), queueBuf.data(), &cBorders);
             if (cArea >= 64 && cArea <= static_cast<int32_t>(kPlane256 * 65u / 100u)) {
                 int32_t minX = 255, minY = 255, maxX = 0, maxY = 0;
                 for (int32_t y = vy0; y < vy1; ++y) {
                     for (int32_t x = vx0; x < vx1; ++x) {
-                        if (regionBuf.data()[y * kInputSize + x]) {
+                        if (regionBuf.data()[y * kInputSize256 + x]) {
                             if (x < minX) minX = x;
                             if (x > maxX) maxX = x;
                             if (y < minY) minY = y;
@@ -2130,31 +3108,29 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
             }
         }
         renderRoundedCapsuleMask256(bx0, by0, bx1, by1, outProb256x256);
-        zeroFloatOutsideRect(outProb256x256, kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+        zeroFloatOutsideRect(outProb256x256, kInputSize256, kInputSize256, vx0, vy0, vx1, vy1);
         return BUBBLE_STATUS_OK;
     }
 
-    // Outer-frame hole fill (preserves all dark text strokes inside the speech bubble!)
-    fillHoles256(regionBuf.data(), filledBuf.data(), scratchMaskBuf.data(), queueBuf.data());
-    zeroU8OutsideRect(filledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+    fillHolesSq(regionBuf.data(), kInputSize256, filledBuf.data(), scratchMaskBuf.data(), queueBuf.data());
+    zeroU8OutsideRect(filledBuf.data(), kInputSize256, kInputSize256, vx0, vy0, vx1, vy1);
     int32_t filledArea = 0;
     for (size_t i = 0u; i < kPlane256; ++i) {
         filledArea += filledBuf.data()[i];
     }
     if (filledArea < 32) {
         memcpy(filledBuf.data(), regionBuf.data(), kPlane256);
-        zeroU8OutsideRect(filledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+        zeroU8OutsideRect(filledBuf.data(), kInputSize256, kInputSize256, vx0, vy0, vx1, vy1);
     }
 
-    // Absorb dark outline via dilate(r=3) intersect dark_ink strictly within valid rect
-    BubbleStatusC edtSt = computeSquaredEdt2d(filledBuf.data(), kInputSize, kInputSize, dist2Buf.data(), cancel);
+    BubbleStatusC edtSt = computeSquaredEdt2d(filledBuf.data(), kInputSize256, kInputSize256, dist2Buf.data(), cancel);
     if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
     uint8_t* hard = scratchMaskBuf.data();
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < kInputSize256; ++y) {
         const bool yValid = (y >= vy0 && y < vy1);
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize256;
+        for (int32_t x = 0; x < kInputSize256; ++x) {
             const size_t i = rowOff + static_cast<size_t>(x);
             if (!yValid || x < vx0 || x >= vx1) {
                 hard[i] = 0u;
@@ -2165,11 +3141,10 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
         }
     }
 
-    // Soft 3x3 smoothing pass inside [vx0..vx1) x [vy0..vy1), strictly 0.0f outside!
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < kInputSize256; ++y) {
         const bool yValid = (y >= vy0 && y < vy1);
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        const size_t rowOff = static_cast<size_t>(y) * kInputSize256;
+        for (int32_t x = 0; x < kInputSize256; ++x) {
             if (!yValid || x < vx0 || x >= vx1) {
                 outProb256x256[rowOff + static_cast<size_t>(x)] = 0.0f;
                 continue;
@@ -2179,7 +3154,7 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
                 const int32_t sy2 = clampI32(y + dy, vy0, vy1 - 1);
                 for (int32_t dx = -1; dx <= 1; ++dx) {
                     const int32_t sx2 = clampI32(x + dx, vx0, vx1 - 1);
-                    sum += hard[sy2 * kInputSize + sx2];
+                    sum += hard[sy2 * kInputSize256 + sx2];
                 }
             }
             outProb256x256[rowOff + static_cast<size_t>(x)] = static_cast<float>(sum) * (1.0f / 9.0f);
@@ -2198,28 +3173,21 @@ BubbleStatusC predictClassicBubbleMask256(
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
     return predictClassicBubbleMask256Clipped(
-        rgba256,
-        strideBytes,
-        tapX256,
-        tapY256,
-        invertLuma,
-        0,
-        0,
-        kInputSize,
-        kInputSize,
-        outProb256x256,
-        cancelFn,
-        cancelCtx);
+        rgba256, strideBytes, tapX256, tapY256, invertLuma,
+        0, 0, kInputSize256, kInputSize256,
+        outProb256x256, cancelFn, cancelCtx);
 }
 
-BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
-    float* inOutProb256x256,
-    const uint8_t* guideRgba256,
+BubbleStatusC extractTightBubbleBoundsWithBarrierClipped(
+    const float* probSticker,
+    const float* probOwnRimOrNull,
+    const uint8_t* guideRgba,
     int32_t guideStrideBytes,
+    int32_t size,
     uint8_t invertLuma,
     uint8_t isDarkBubble,
-    float tapX256,
-    float tapY256,
+    float tapX,
+    float tapY,
     float probThreshold,
     int32_t marginPx,
     uint8_t suppressForeign,
@@ -2227,9 +3195,13 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     int32_t validY0,
     int32_t validX1,
     int32_t validY1,
+    float* outCleanedProb,
+    float* outCleanedRimOrNull,
     BubbleMaskBoundsC* outBounds) {
-    if (!inOutProb256x256 || !outBounds) return BUBBLE_STATUS_INVALID_ARG;
-    if (guideRgba256 && guideStrideBytes < kInputSize * 4) return BUBBLE_STATUS_INVALID_ARG;
+    if (!probSticker || !outCleanedProb || !outBounds || !isSupportedModelSize(size)) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (guideRgba && guideStrideBytes < size * 4) return BUBBLE_STATUS_INVALID_ARG;
     outBounds->minX = 0;
     outBounds->minY = 0;
     outBounds->maxX = 0;
@@ -2237,19 +3209,28 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     outBounds->area = 0;
     outBounds->isDarkBubble = 0u;
 
-    int32_t vx0 = 0, vy0 = 0, vx1 = kInputSize, vy1 = kInputSize;
-    if (!clampValidRect(validX0, validY0, validX1, validY1, kInputSize, kInputSize, &vx0, &vy0, &vx1, &vy1)) {
-        for (size_t i = 0u; i < kPlane256; ++i) inOutProb256x256[i] = 0.0f;
+    const size_t w = static_cast<size_t>(size);
+    const size_t planeN = w * w;
+    const int32_t last = size - 1;
+    const float sRatio = static_cast<float>(size) * (1.0f / 256.0f);
+    const float sRatio2 = sRatio * sRatio;
+
+    int32_t vx0 = 0, vy0 = 0, vx1 = size, vy1 = size;
+    if (!clampValidRect(validX0, validY0, validX1, validY1, size, size, &vx0, &vy0, &vx1, &vy1)) {
+        for (size_t i = 0u; i < planeN; ++i) outCleanedProb[i] = 0.0f;
+        if (outCleanedRimOrNull) {
+            for (size_t i = 0u; i < planeN; ++i) outCleanedRimOrNull[i] = 0.0f;
+        }
         return BUBBLE_STATUS_NOT_FOUND;
     }
 
     const float thresh = clampF(probThreshold, 0.05f, 0.95f);
     const int32_t tx = clampI32(
-        isfinite(tapX256) ? static_cast<int32_t>(floorf(tapX256 + 0.5f)) : (vx0 + vx1) / 2,
+        isfinite(tapX) ? roundHalfUp(tapX) : (vx0 + vx1) / 2,
         vx0,
         vx1 - 1);
     const int32_t ty = clampI32(
-        isfinite(tapY256) ? static_cast<int32_t>(floorf(tapY256 + 0.5f)) : (vy0 + vy1) / 2,
+        isfinite(tapY) ? roundHalfUp(tapY) : (vy0 + vy1) / 2,
         vy0,
         vy1 - 1);
 
@@ -2257,27 +3238,41 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     OwnedPodBuf<uint8_t> workBufA;
     OwnedPodBuf<uint8_t> workBufB;
     OwnedPodBuf<uint8_t> keepFilledBuf;
-    OwnedPodBuf<int32_t> queueBuf;
-    if (!binBuf.alloc(kPlane256) || !workBufA.alloc(kPlane256) ||
-        !workBufB.alloc(kPlane256) || !keepFilledBuf.alloc(kPlane256) ||
-        !queueBuf.alloc(kPlane256)) {
+    OwnedPodBuf<uint32_t> queueBuf;
+    if (!binBuf.alloc(planeN) || !workBufA.alloc(planeN) ||
+        !workBufB.alloc(planeN) || !keepFilledBuf.alloc(planeN) ||
+        !queueBuf.alloc(planeN)) {
         return BUBBLE_STATUS_OOM;
     }
 
-    // Hard-zero probabilities outside physical page valid bounds BEFORE Stage-3 barrier & 6-rule gates.
+    const bool hasRimHead = (probOwnRimOrNull != nullptr);
+    OwnedPodBuf<float> rimTempBuf;
+    float* rimClean = outCleanedRimOrNull;
+    if (hasRimHead && !rimClean) {
+        if (!rimTempBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
+        rimClean = rimTempBuf.data();
+    } else if (!hasRimHead && outCleanedRimOrNull) {
+        for (size_t i = 0u; i < planeN; ++i) outCleanedRimOrNull[i] = 0.0f;
+    }
+
+    // Hard-zero probabilities outside physical page valid bounds BEFORE Stage-3 barrier & quality gates.
     int32_t totalFg = 0;
-    for (int32_t y = 0; y < kInputSize; ++y) {
+    for (int32_t y = 0; y < size; ++y) {
         const bool yValid = (y >= vy0 && y < vy1);
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
             const size_t i = rowOff + static_cast<size_t>(x);
             if (!yValid || x < vx0 || x >= vx1) {
-                inOutProb256x256[i] = 0.0f;
+                outCleanedProb[i] = 0.0f;
+                if (hasRimHead) rimClean[i] = 0.0f;
                 binBuf.data()[i] = 0u;
                 continue;
             }
-            const float p = clampF(inOutProb256x256[i], 0.0f, 1.0f);
-            inOutProb256x256[i] = p;
+            const float p = clampF(probSticker[i], 0.0f, 1.0f);
+            outCleanedProb[i] = p;
+            if (hasRimHead) {
+                rimClean[i] = clampF(probOwnRimOrNull[i], 0.0f, 1.0f);
+            }
             if (p >= thresh) {
                 binBuf.data()[i] = 1u;
                 ++totalFg;
@@ -2286,23 +3281,41 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
             }
         }
     }
-    if (totalFg < 32) {
+
+    const int32_t minTotalFg = roundHalfUp(32.0f * sRatio2);
+    if (totalFg < minTotalFg) {
         return BUBBLE_STATUS_NOT_FOUND;
     }
 
     const CancelProbe noCancel{nullptr, nullptr, nullptr, 0};
+    const int32_t seedSearchR = roundHalfUp(22.0f * sRatio);
+    const int32_t minCoreArea = roundHalfUp(16.0f * sRatio2);
+    const int32_t minRawFallbackArea = roundHalfUp(320.0f * sRatio2);
 
-    // Extract optional 256x256 guide luma for Stage-3 2A black-line barrier neck cutoff.
+    // Scaled R7/R9/R4/R5 thresholds (exact v4.4.2 constants at size==256).
+    const float erodeRSq = (size == 256) ? 1.25f : (1.12f * sRatio) * (1.12f * sRatio);
+    const float whiteRimKeepSq = (size == 256) ? 2.89f : (1.70f * sRatio) * (1.70f * sRatio);
+    const float blackRimKeepSq = (size == 256) ? 10.24f : (3.20f * sRatio) * (3.20f * sRatio);
+    const float darkSpikeReachSq = (16.0f * sRatio) * (16.0f * sRatio);
+    const float nonSpikeMaxSq = (6.0f * sRatio) * (6.0f * sRatio);
+    const float bristleReachSq = (44.0f * sRatio) * (44.0f * sRatio);
+    const float foreignGuardSq = (5.0f * sRatio) * (5.0f * sRatio);
+    const float bristleEdgeDistSq = (2.5f * sRatio) * (2.5f * sRatio);
+    const float ringInnerSq = (4.0f * sRatio) * (4.0f * sRatio);
+    const float ringOuterSq = (14.0f * sRatio) * (14.0f * sRatio);
+    const float foreignKeepMaxDistSq = (4.0f * sRatio) * (4.0f * sRatio);
+    const float bristleHaloDistSq = (1.5f * sRatio) * (1.5f * sRatio);
+
     OwnedPodBuf<uint8_t> lumaBuf;
     bool useLightBarrier = false;
     bool detectedDarkBubble = (isDarkBubble == 1u);
-    if (guideRgba256 != nullptr) {
-        if (!lumaBuf.alloc(kPlane256)) return BUBBLE_STATUS_OOM;
+    if (guideRgba != nullptr) {
+        if (!lumaBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
         uint8_t* luma = lumaBuf.data();
-        for (int32_t y = 0; y < kInputSize; ++y) {
-            const uint8_t* row = guideRgba256 + static_cast<size_t>(y) * static_cast<size_t>(guideStrideBytes);
-            uint8_t* dstRow = luma + static_cast<size_t>(y) * kInputSize;
-            for (int32_t x = 0; x < kInputSize; ++x) {
+        for (int32_t y = 0; y < size; ++y) {
+            const uint8_t* row = guideRgba + static_cast<size_t>(y) * static_cast<size_t>(guideStrideBytes);
+            uint8_t* dstRow = luma + static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < size; ++x) {
                 float l = premulRgbaToWhiteCompositedLuma(row + static_cast<size_t>(x) * 4u);
                 if (invertLuma) l = 255.0f - l;
                 dstRow[x] = roundClampU8(l);
@@ -2315,21 +3328,18 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
             detectedDarkBubble = true;
             useLightBarrier = false;
         } else {
-            // Auto-detect dark/deep-gray thought bubble vs light bubble over the tap-selected
-            // `prob >= 0.5` foreground component (aligned with Web TS: dark luma < 142 ratio >= 55%
-            // or mean luma < 120).
             uint8_t* bin50 = workBufB.data();
-            for (size_t i = 0u; i < kPlane256; ++i) {
-                bin50[i] = (inOutProb256x256[i] >= 0.5f) ? 1u : 0u;
+            for (size_t i = 0u; i < planeN; ++i) {
+                bin50[i] = (outCleanedProb[i] >= 0.5f) ? 1u : 0u;
             }
             int32_t seedX = tx;
             int32_t seedY = ty;
             int32_t compPx = 0;
             int32_t darkPx = 0;
             int64_t lumaSum = 0;
-            if (findNearestMaskPixel256(bin50, tx, ty, 22, &seedX, &seedY)) {
-                compPx = floodFill4_256(bin50, seedX, seedY, workBufA.data(), queueBuf.data(), nullptr);
-                for (size_t i = 0u; i < kPlane256; ++i) {
+            if (findNearestMaskPixelSq(bin50, size, tx, ty, seedSearchR, &seedX, &seedY)) {
+                compPx = floodFill4Sq(bin50, size, seedX, seedY, workBufA.data(), queueBuf.data(), nullptr);
+                for (size_t i = 0u; i < planeN; ++i) {
                     if (workBufA.data()[i]) {
                         const uint8_t lv = luma[i];
                         lumaSum += static_cast<int64_t>(lv);
@@ -2346,216 +3356,416 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     }
 
     OwnedPodBuf<float> dist2FloodBuf;
+    OwnedPodBuf<float> dist2FwcBuf;
     bool barrierFloodSucceeded = false;
 
     if (useLightBarrier) {
-        if (!dist2FloodBuf.alloc(kPlane256)) return BUBBLE_STATUS_OOM;
+        if (!dist2FloodBuf.alloc(planeN) || !dist2FwcBuf.alloc(planeN)) return BUBBLE_STATUS_OOM;
         const uint8_t* luma = lumaBuf.data();
-        // 1. Mark black outlines (luma < 142) and exterior as barrier; cavity = binBuf && luma >= 142.
+        const uint8_t* bin = binBuf.data();
+
+        // 1. Mark black outlines (luma < 142) and exterior as barrier; cavity = bin && luma >= 142.
         uint8_t* notCavity = workBufA.data();
-        for (size_t i = 0u; i < kPlane256; ++i) {
-            const bool inCavity = (binBuf.data()[i] != 0u) && (luma[i] >= 142u);
+        for (size_t i = 0u; i < planeN; ++i) {
+            const bool inCavity = (bin[i] != 0u) && (luma[i] >= 142u);
             notCavity[i] = inCavity ? 0u : 1u;
         }
+
         // 1b. Anti-bleed Patch #3 (R4-hardened): exempt strictly internal floating bold text strokes
-        //     inside binBuf (not touching image border or binBuf==0 exterior, area<=420, bbox<=48x48)
-        //     so center taps on large bold text traverse cleanly while 100% preserving black borders
-        //     and long dividing lines.
+        //     inside bin (not touching image border or bin==0 exterior, scaled area & bbox).
         {
+            const int32_t maxGlyphArea = roundHalfUp(420.0f * sRatio2);
+            const int32_t maxGlyphDim = roundHalfUp(48.0f * sRatio);
             OwnedPodBuf<uint8_t> darkVisitedBuf;
-            if (!darkVisitedBuf.allocZeroed(kPlane256)) return BUBBLE_STATUS_OOM;
+            if (!darkVisitedBuf.allocZeroed(planeN)) return BUBBLE_STATUS_OOM;
             uint8_t* darkVisited = darkVisitedBuf.data();
-            const uint8_t* bin = binBuf.data();
-            int32_t* q = queueBuf.data();
+            uint32_t* q = queueBuf.data();
 
-            for (int32_t startIdx = 0; startIdx < static_cast<int32_t>(kPlane256); ++startIdx) {
-                if (!bin[startIdx] || luma[startIdx] >= 142u || darkVisited[startIdx]) {
-                    continue;
-                }
-                int32_t head = 0;
-                int32_t tail = 0;
-                darkVisited[startIdx] = 1u;
-                q[tail++] = startIdx;
-
-                int32_t minXComp = 255;
-                int32_t maxXComp = 0;
-                int32_t minYComp = 255;
-                int32_t maxYComp = 0;
-                bool touchesBorder = false;
-                bool touchesExterior = false;
-
-                while (head < tail) {
-                    const int32_t cur = q[head++];
-                    const int32_t cx = cur & 255;
-                    const int32_t cy = cur >> 8;
-                    if (cx < minXComp) minXComp = cx;
-                    if (cx > maxXComp) maxXComp = cx;
-                    if (cy < minYComp) minYComp = cy;
-                    if (cy > maxYComp) maxYComp = cy;
-
-                    if (cx == 0 || cx == kInputSize - 1 || cy == 0 || cy == kInputSize - 1) {
-                        touchesBorder = true;
+            for (int32_t sy = 0; sy < size; ++sy) {
+                const size_t sRow = static_cast<size_t>(sy) * w;
+                for (int32_t sx = 0; sx < size; ++sx) {
+                    const size_t startIdx = sRow + static_cast<size_t>(sx);
+                    if (!bin[startIdx] || luma[startIdx] >= 142u || darkVisited[startIdx]) {
+                        continue;
                     }
+                    int32_t head = 0;
+                    int32_t tail = 0;
+                    darkVisited[startIdx] = 1u;
+                    q[tail++] = packXY(sx, sy);
 
-                    if (cx > 0) {
-                        const int32_t ni = cur - 1;
-                        if (!bin[ni]) {
-                            touchesExterior = true;
-                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
-                            darkVisited[ni] = 1u;
-                            q[tail++] = ni;
+                    int32_t minXComp = last, maxXComp = 0, minYComp = last, maxYComp = 0;
+                    bool touchesBorder = false;
+                    bool touchesExterior = false;
+
+                    while (head < tail) {
+                        const uint32_t packed = q[head++];
+                        const int32_t cx = unpackX(packed);
+                        const int32_t cy = unpackY(packed);
+                        const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+                        if (cx < minXComp) minXComp = cx;
+                        if (cx > maxXComp) maxXComp = cx;
+                        if (cy < minYComp) minYComp = cy;
+                        if (cy > maxYComp) maxYComp = cy;
+                        if (cx == 0 || cx == last || cy == 0 || cy == last) {
+                            touchesBorder = true;
+                        }
+                        if (cx > 0) {
+                            const size_t ni = cur - 1u;
+                            if (!bin[ni]) touchesExterior = true;
+                            else if (luma[ni] < 142u && !darkVisited[ni]) {
+                                darkVisited[ni] = 1u;
+                                q[tail++] = packXY(cx - 1, cy);
+                            }
+                        }
+                        if (cx < last) {
+                            const size_t ni = cur + 1u;
+                            if (!bin[ni]) touchesExterior = true;
+                            else if (luma[ni] < 142u && !darkVisited[ni]) {
+                                darkVisited[ni] = 1u;
+                                q[tail++] = packXY(cx + 1, cy);
+                            }
+                        }
+                        if (cy > 0) {
+                            const size_t ni = cur - w;
+                            if (!bin[ni]) touchesExterior = true;
+                            else if (luma[ni] < 142u && !darkVisited[ni]) {
+                                darkVisited[ni] = 1u;
+                                q[tail++] = packXY(cx, cy - 1);
+                            }
+                        }
+                        if (cy < last) {
+                            const size_t ni = cur + w;
+                            if (!bin[ni]) touchesExterior = true;
+                            else if (luma[ni] < 142u && !darkVisited[ni]) {
+                                darkVisited[ni] = 1u;
+                                q[tail++] = packXY(cx, cy + 1);
+                            }
                         }
                     }
-                    if (cx < kInputSize - 1) {
-                        const int32_t ni = cur + 1;
-                        if (!bin[ni]) {
-                            touchesExterior = true;
-                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
-                            darkVisited[ni] = 1u;
-                            q[tail++] = ni;
-                        }
-                    }
-                    if (cy > 0) {
-                        const int32_t ni = cur - kInputSize;
-                        if (!bin[ni]) {
-                            touchesExterior = true;
-                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
-                            darkVisited[ni] = 1u;
-                            q[tail++] = ni;
-                        }
-                    }
-                    if (cy < kInputSize - 1) {
-                        const int32_t ni = cur + kInputSize;
-                        if (!bin[ni]) {
-                            touchesExterior = true;
-                        } else if (luma[ni] < 142u && !darkVisited[ni]) {
-                            darkVisited[ni] = 1u;
-                            q[tail++] = ni;
-                        }
-                    }
-                }
 
-                const int32_t compArea = tail;
-                if (!touchesExterior && !touchesBorder &&
-                    compArea <= 420 &&
-                    (maxXComp - minXComp + 1) <= 48 &&
-                    (maxYComp - minYComp + 1) <= 48) {
-                    for (int32_t k = 0; k < tail; ++k) {
-                        notCavity[q[k]] = 0u;
+                    const int32_t compArea = tail;
+                    if (!touchesExterior && !touchesBorder &&
+                        compArea <= maxGlyphArea &&
+                        (maxXComp - minXComp + 1) <= maxGlyphDim &&
+                        (maxYComp - minYComp + 1) <= maxGlyphDim) {
+                        for (int32_t k = 0; k < tail; ++k) {
+                            const uint32_t p = q[k];
+                            notCavity[static_cast<size_t>(unpackY(p)) * w + static_cast<size_t>(unpackX(p))] = 0u;
+                        }
                     }
                 }
             }
         }
-        // 2. Erode interior cavity by 1.12px (dist2 >= 1.25f) to sever 1~2px touching-bubble dividers
-        //    while preserving narrow white open necks of conjoined bubbles.
-        BubbleStatusC edtSt = computeSquaredEdt2d(notCavity, kInputSize, kInputSize, dist2FloodBuf.data(), noCancel);
+
+        // 2. Erode interior cavity by 1.12 * sRatio px to sever 1~2px touching-bubble dividers.
+        BubbleStatusC edtSt = computeSquaredEdt2d(notCavity, size, size, dist2FloodBuf.data(), noCancel);
         if (edtSt != BUBBLE_STATUS_OK) return edtSt;
         uint8_t* eroded = workBufB.data();
-        for (size_t i = 0u; i < kPlane256; ++i) {
-            eroded[i] = (!notCavity[i] && dist2FloodBuf.data()[i] >= 1.25f) ? 1u : 0u;
+        for (size_t i = 0u; i < planeN; ++i) {
+            eroded[i] = (!notCavity[i] && dist2FloodBuf.data()[i] >= erodeRSq) ? 1u : 0u;
         }
 
-        // 3. Find nearest eroded interior seed within 22px of tap and run 4-connected flood.
+        // 3. [R7] Nearest eroded interior seed within 22*sRatio + 8-connected flood!
         int32_t sx = tx;
         int32_t sy = ty;
         uint8_t* floodCore = workBufA.data();
         int32_t coreArea = 0;
-        if (findNearestMaskPixel256(eroded, tx, ty, 22, &sx, &sy)) {
-            coreArea = floodFill4_256(eroded, sx, sy, floodCore, queueBuf.data(), nullptr);
+        if (findNearestMaskPixelSq(eroded, size, tx, ty, seedSearchR, &sx, &sy)) {
+            coreArea = floodFill8Sq(eroded, size, sx, sy, floodCore, queueBuf.data());
         }
 
-        if (coreArea >= 16) {
-            // 4. Re-dilate floodCore by 3.20px (dist2 <= 10.24f) for own black outline and 1.70px
-            //    (dist2 <= 2.89f) for white rim while staying strictly behind 1~2px dividing walls.
-            edtSt = computeSquaredEdt2d(floodCore, kInputSize, kInputSize, dist2FloodBuf.data(), noCancel);
+        if (coreArea >= minCoreArea) {
+            // 4. Base re-dilation of floodCore: 3.20*sRatio for own black rim, 1.70*sRatio for white rim.
+            edtSt = computeSquaredEdt2d(floodCore, size, size, dist2FloodBuf.data(), noCancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+            const float* d2F = dist2FloodBuf.data();
+
             uint8_t* dilatedCore = workBufB.data();
-            for (size_t i = 0u; i < kPlane256; ++i) {
-                if (!binBuf.data()[i]) {
+            for (size_t i = 0u; i < planeN; ++i) {
+                if (!bin[i]) {
                     dilatedCore[i] = 0u;
                     continue;
                 }
-                const float d2 = dist2FloodBuf.data()[i];
+                const float d2 = d2F[i];
                 if (luma[i] < 142u) {
-                    // Own black border / internal ink: restore up to 3.20px from floodCore.
-                    dilatedCore[i] = (d2 <= 10.24f) ? 1u : 0u;
+                    dilatedCore[i] = (d2 <= blackRimKeepSq) ? 1u : 0u;
                 } else {
-                    // White interior rim: restore up to 1.70px (own eroded 1.12px edge + sharp corners),
-                    // strictly staying behind any 1~2px dividing line.
-                    dilatedCore[i] = (d2 <= 2.89f) ? 1u : 0u;
+                    dilatedCore[i] = (d2 <= whiteRimKeepSq) ? 1u : 0u;
                 }
             }
-            // Fill enclosed internal text holes (e.g. bold thick strokes inside bubble) without merging exterior.
-            fillHoles256(dilatedCore, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+
+            // 4b. Build full-image allWhiteEroded -> ownWhiteCore -> foreignWhiteCore -> d2Fwc,
+            //     plus d2Dark, d2Bright72, d2NonSpike, and Guardrail-A isBlackSurround ring check.
+            OwnedPodBuf<uint8_t> auxMaskA;
+            OwnedPodBuf<uint8_t> auxMaskB;
+            OwnedPodBuf<uint8_t> foreignWhiteBuf;
+            OwnedPodBuf<float> dist2AuxA;
+            OwnedPodBuf<float> dist2AuxB;
+            OwnedPodBuf<float> dist2AuxC;
+            if (!auxMaskA.alloc(planeN) || !auxMaskB.alloc(planeN) ||
+                !foreignWhiteBuf.alloc(planeN) ||
+                !dist2AuxA.alloc(planeN) || !dist2AuxB.alloc(planeN) || !dist2AuxC.alloc(planeN)) {
+                return BUBBLE_STATUS_OOM;
+            }
+
+            // allWhiteEroded: full-image white (luma >= 142 inside valid rect) eroded by erodeRSq
+            uint8_t* notAllWhite = auxMaskA.data();
+            for (int32_t y = 0; y < size; ++y) {
+                const bool yValid = (y >= vy0 && y < vy1);
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = 0; x < size; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    notAllWhite[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 142u) ? 0u : 1u;
+                }
+            }
+            edtSt = computeSquaredEdt2d(notAllWhite, size, size, dist2AuxA.data(), noCancel);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+            uint8_t* allWhiteEroded = auxMaskB.data();
+            for (size_t i = 0u; i < planeN; ++i) {
+                allWhiteEroded[i] = (!notAllWhite[i] && dist2AuxA.data()[i] >= erodeRSq) ? 1u : 0u;
+            }
+
+            // ownWhiteCore: multi-source 8-connected flood of allWhiteEroded seeded from floodCore
+            uint8_t* ownWhiteCore = auxMaskA.data();
+            memset(ownWhiteCore, 0, planeN);
+            {
+                uint32_t* q = queueBuf.data();
+                int32_t head = 0;
+                int32_t tail = 0;
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = vx0; x < vx1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (floodCore[i] && allWhiteEroded[i] && !ownWhiteCore[i]) {
+                            ownWhiteCore[i] = 1u;
+                            q[tail++] = packXY(x, y);
+                        }
+                    }
+                }
+                while (head < tail) {
+                    const uint32_t packed = q[head++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+                    const int32_t ny1 = cy < last ? cy + 1 : last;
+                    const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+                    const int32_t nx1 = cx < last ? cx + 1 : last;
+                    for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                        const size_t rOff = static_cast<size_t>(ny) * w;
+                        for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                            const size_t ni = rOff + static_cast<size_t>(nx);
+                            if (allWhiteEroded[ni] && !ownWhiteCore[ni]) {
+                                ownWhiteCore[ni] = 1u;
+                                q[tail++] = packXY(nx, ny);
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint8_t* foreignWhiteCore = foreignWhiteBuf.data();
+            uint8_t* neighborBinWhite = auxMaskA.data();  // reuse auxMaskA
+            for (size_t i = 0u; i < planeN; ++i) {
+                const uint8_t fwc = (allWhiteEroded[i] && !ownWhiteCore[i]) ? 1u : 0u;
+                foreignWhiteCore[i] = fwc;
+                neighborBinWhite[i] = (fwc && bin[i]) ? 1u : 0u;
+            }
+            edtSt = computeSquaredEdt2d(foreignWhiteCore, size, size, dist2FwcBuf.data(), noCancel);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+            const float* d2Fwc = dist2FwcBuf.data();
+
+            // Distance to neighbor bubble cavities that model activated on (blocks allowDarkSpike from crawling onto neighbor bubble outline)
+            OwnedPodBuf<float> dist2NbrBinWhite;
+            if (!dist2NbrBinWhite.alloc(planeN)) return BUBBLE_STATUS_OOM;
+            edtSt = computeSquaredEdt2d(neighborBinWhite, size, size, dist2NbrBinWhite.data(), noCancel);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+            // Guardrail A: Measure dark ratio (luma < 68) in [4*sRatio .. 14*sRatio] ring around base dilatedCore,
+            // excluding neighbor bubble cavities (foreignWhiteCore && bin) while keeping open page/panel background!
+            edtSt = computeSquaredEdt2d(dilatedCore, size, size, dist2AuxA.data(), noCancel);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+            int32_t ringTotal = 0;
+            int32_t ringBlack = 0;
+            for (int32_t y = vy0; y < vy1; ++y) {
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = vx0; x < vx1; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    const float d2 = dist2AuxA.data()[i];
+                    if (d2 >= ringInnerSq && d2 <= ringOuterSq) {
+                        if (foreignWhiteCore[i] && bin[i]) continue;
+                        ++ringTotal;
+                        if (luma[i] < 68u) ++ringBlack;
+                    }
+                }
+            }
+            const bool isBlackSurround =
+                (ringTotal >= 16) && (static_cast<int64_t>(ringBlack) * 100 >= static_cast<int64_t>(ringTotal) * 45);
+
+            // Compute d2Dark (luma < 142), d2Bright72 (luma >= 72), and d2NonSpike (luma >= 142 || !bin).
+            uint8_t* tmpSeed = auxMaskA.data();
+            for (int32_t y = 0; y < size; ++y) {
+                const bool yValid = (y >= vy0 && y < vy1);
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = 0; x < size; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] < 142u) ? 1u : 0u;
+                }
+            }
+            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxA.data(), noCancel);  // d2Dark
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+            for (int32_t y = 0; y < size; ++y) {
+                const bool yValid = (y >= vy0 && y < vy1);
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = 0; x < size; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 72u) ? 1u : 0u;
+                }
+            }
+            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxB.data(), noCancel);  // d2Bright72
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+            for (int32_t y = 0; y < size; ++y) {
+                const bool yValid = (y >= vy0 && y < vy1);
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = 0; x < size; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && (luma[i] >= 142u || !bin[i])) ? 1u : 0u;
+                }
+            }
+            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxC.data(), noCancel);  // d2NonSpike
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+            const float* d2Dark = dist2AuxA.data();
+            const float* d2Bright72 = dist2AuxB.data();
+            const float* d2NonSpike = dist2AuxC.data();
+            const float* d2Nbr = dist2NbrBinWhite.data();
+
+            // 4c. Build geodesic extendable mask (allowDarkSpike || allowBlackBgBristle) and run 4-neighbor BFS from dilatedCore.
+            uint8_t* extendable = auxMaskB.data();
+            memset(extendable, 0, planeN);
+            uint32_t* q = queueBuf.data();
+            int32_t head = 0;
+            int32_t tail = 0;
+
+            for (int32_t y = vy0; y < vy1; ++y) {
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = vx0; x < vx1; ++x) {
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    if (dilatedCore[i]) {
+                        q[tail++] = packXY(x, y);
+                        continue;
+                    }
+                    const float pS = outCleanedProb[i];
+                    if (pS < 0.55f) continue;
+                    const float pR = hasRimHead ? rimClean[i] : 0.0f;
+
+                    const bool notNeighborOutline = !(d2Nbr[i] <= blackRimKeepSq && d2Nbr[i] < d2F[i]);
+                    const bool allowDarkSpike =
+                        (!hasRimHead || pR >= 0.35f) &&
+                        (luma[i] < 142u) &&
+                        (d2F[i] <= darkSpikeReachSq) &&
+                        (d2NonSpike[i] <= nonSpikeMaxSq) &&
+                        notNeighborOutline;
+
+                    const bool bristleGate = isBlackSurround || (hasRimHead && pR >= 0.55f);
+                    const bool allowBlackBgBristle =
+                        bristleGate &&
+                        (d2F[i] <= bristleReachSq) &&
+                        (d2Fwc[i] > foreignGuardSq) &&
+                        ((luma[i] >= 142u && d2Dark[i] <= bristleEdgeDistSq) ||
+                         (luma[i] < 142u && d2Bright72[i] <= bristleEdgeDistSq));
+
+                    if (allowDarkSpike || allowBlackBgBristle) {
+                        extendable[i] = 1u;
+                    }
+                }
+            }
+
+            while (head < tail) {
+                const uint32_t packed = q[head++];
+                const int32_t cx = unpackX(packed);
+                const int32_t cy = unpackY(packed);
+                const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+                if (cx > vx0 && !dilatedCore[cur - 1u] && extendable[cur - 1u]) {
+                    dilatedCore[cur - 1u] = 1u;
+                    q[tail++] = packXY(cx - 1, cy);
+                }
+                if (cx + 1 < vx1 && !dilatedCore[cur + 1u] && extendable[cur + 1u]) {
+                    dilatedCore[cur + 1u] = 1u;
+                    q[tail++] = packXY(cx + 1, cy);
+                }
+                if (cy > vy0 && !dilatedCore[cur - w] && extendable[cur - w]) {
+                    dilatedCore[cur - w] = 1u;
+                    q[tail++] = packXY(cx, cy - 1);
+                }
+                if (cy + 1 < vy1 && !dilatedCore[cur + w] && extendable[cur + w]) {
+                    dilatedCore[cur + w] = 1u;
+                    q[tail++] = packXY(cx, cy + 1);
+                }
+            }
+
+            // Fill enclosed internal text holes without merging exterior.
+            fillHolesSq(dilatedCore, size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
             barrierFloodSucceeded = true;
         } else {
-            // Screen-tone / gray halftone thought-bubble fallback: when luma < 142 shatters the
-            // interior cavity (cavityArea < 16) but the raw model tap-connected foreground has
-            // rawPreFillArea >= 320 and high confidence meanProb >= 0.72, smoothly fall back to
-            // the raw tap-connected component instead of falsely rejecting as NOT_FOUND.
+            // Screen-tone / gray halftone thought-bubble fallback.
             int32_t rawSx = tx;
             int32_t rawSy = ty;
-            if (!findNearestMaskPixel256(binBuf.data(), tx, ty, 22, &rawSx, &rawSy)) {
+            if (!findNearestMaskPixelSq(binBuf.data(), size, tx, ty, seedSearchR, &rawSx, &rawSy)) {
                 return BUBBLE_STATUS_NOT_FOUND;
             }
-            const int32_t rawCompArea = floodFill4_256(
-                binBuf.data(), rawSx, rawSy, workBufB.data(), queueBuf.data(), nullptr);
-            if (rawCompArea < 320) {
+            const int32_t rawCompArea = floodFill4Sq(
+                binBuf.data(), size, rawSx, rawSy, workBufB.data(), queueBuf.data(), nullptr);
+            if (rawCompArea < minRawFallbackArea) {
                 return BUBBLE_STATUS_NOT_FOUND;
             }
             double rawProbSum = 0.0;
-            for (size_t i = 0u; i < kPlane256; ++i) {
+            for (size_t i = 0u; i < planeN; ++i) {
                 if (workBufB.data()[i]) {
-                    rawProbSum += static_cast<double>(inOutProb256x256[i]);
+                    rawProbSum += static_cast<double>(outCleanedProb[i]);
                 }
             }
             const float rawMeanProb = static_cast<float>(rawProbSum / static_cast<double>(rawCompArea));
             if (rawMeanProb < 0.72f) {
                 return BUBBLE_STATUS_NOT_FOUND;
             }
-            fillHoles256(workBufB.data(), keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+            fillHolesSq(workBufB.data(), size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
             barrierFloodSucceeded = false;
         }
     } else {
         int32_t sx = tx;
         int32_t sy = ty;
-        const int32_t searchR = (guideRgba256 != nullptr) ? 22 : 64;
-        if (!findNearestMaskPixel256(binBuf.data(), tx, ty, searchR, &sx, &sy)) {
+        const int32_t searchR = (guideRgba != nullptr) ? seedSearchR : roundHalfUp(64.0f * sRatio);
+        if (!findNearestMaskPixelSq(binBuf.data(), size, tx, ty, searchR, &sx, &sy)) {
             return BUBBLE_STATUS_NOT_FOUND;
         }
-        const int32_t compArea = floodFill4_256(binBuf.data(), sx, sy, workBufB.data(), queueBuf.data(), nullptr);
-        if (compArea < 16) {
+        const int32_t compArea = floodFill4Sq(binBuf.data(), size, sx, sy, workBufB.data(), queueBuf.data(), nullptr);
+        if (compArea < minCoreArea) {
             return BUBBLE_STATUS_NOT_FOUND;
         }
-        fillHoles256(workBufB.data(), keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+        fillHolesSq(workBufB.data(), size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
     }
 
-    // Enforce valid physical-page bounds on keepFilled and final output probability map.
-    zeroU8OutsideRect(keepFilledBuf.data(), kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+    zeroU8OutsideRect(keepFilledBuf.data(), size, size, vx0, vy0, vx1, vy1);
 
-    // 5. Stage-3 6-rule anti-sieve false-positive quality gates:
-    //    (1) filledArea >= 320
-    //    (2) preFillSolidity = rawPreFillArea / filledArea >= 0.68
-    //    (3) meanProb >= 0.62
-    //    (4) highConfRatio (prob >= 0.75) >= 0.40
-    //    (5) fillToBox = filledArea / (boxW * boxH) >= 0.34
-    //    (6) isoperimetric compactness = 4 * pi * filledArea / (perim * perim) >= 0.12
+    // 5. Stage-3 6-rule + R5 anti-sieve false-positive quality gates (resolution-scaled).
     const uint8_t* keepFilled = keepFilledBuf.data();
     int32_t filledArea = 0;
     int32_t rawPreFillArea = 0;
     int32_t highConfArea = 0;
     double probSum = 0.0;
-    int32_t minX = 255, minY = 255, maxX = 0, maxY = 0;
+    int32_t minX = last, minY = last, maxX = 0, maxY = 0;
     int32_t perim = 0;
 
-    for (int32_t y = 0; y < kInputSize; ++y) {
-        const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-        for (int32_t x = 0; x < kInputSize; ++x) {
+    for (int32_t y = 0; y < size; ++y) {
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
             const size_t idx = rowOff + static_cast<size_t>(x);
             if (!keepFilled[idx]) continue;
             ++filledArea;
             if (binBuf.data()[idx]) ++rawPreFillArea;
-            const float p = inOutProb256x256[idx];
+            const float p = outCleanedProb[idx];
             probSum += static_cast<double>(p);
             if (p >= 0.75f) ++highConfArea;
             if (x < minX) minX = x;
@@ -2564,14 +3774,15 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
             if (y > maxY) maxY = y;
 
             const bool isBoundary =
-                (x == 0 || x == kInputSize - 1 || y == 0 || y == kInputSize - 1) ||
+                (x == 0 || x == last || y == 0 || y == last) ||
                 (!keepFilled[idx - 1u] || !keepFilled[idx + 1u] ||
-                 !keepFilled[idx - kInputSize] || !keepFilled[idx + kInputSize]);
+                 !keepFilled[idx - w] || !keepFilled[idx + w]);
             if (isBoundary) ++perim;
         }
     }
 
-    if (filledArea < 320 || maxX < minX || maxY < minY || perim <= 0) {
+    const int32_t minFilledArea = roundHalfUp(320.0f * sRatio2);
+    if (filledArea < minFilledArea || maxX < minX || maxY < minY || perim <= 0) {
         return BUBBLE_STATUS_NOT_FOUND;
     }
 
@@ -2584,8 +3795,9 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     const float perimF = static_cast<float>(perim);
     const float compactness = (4.0f * kPiF * filledF) / (perimF * perimF);
 
+    const int32_t minLargeArea = roundHalfUp(2400.0f * sRatio2);
     const float minFillToBox =
-        (filledArea >= 2400 && meanProb >= 0.70f && preFillSolidity >= 0.76f) ? 0.24f : 0.34f;
+        (filledArea >= minLargeArea && meanProb >= 0.70f && preFillSolidity >= 0.76f) ? 0.24f : 0.34f;
 
     if (preFillSolidity < 0.68f ||
         meanProb < 0.62f ||
@@ -2595,43 +3807,45 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     }
 
     if (compactness < 0.12f) {
-        // R5 spiky-burst shaved-core compactness exemption: shave outer r=3px spikes (effD2 < 9.0f)
-        // including 1px zero-padded outer image border; admit spiky shout bubbles whose solid torso
-        // satisfies shavedArea >= 240 && coreCompactness >= 0.22 while rejecting thin sieve meshes.
+        // R5 spiky-burst shaved-core compactness exemption (shaveR = roundHalfUp(3 * sRatio)).
+        const int32_t minSpikyArea = roundHalfUp(640.0f * sRatio2);
+        const int32_t minShavedArea = roundHalfUp(240.0f * sRatio2);
+        const int32_t shaveR = roundHalfUp(3.0f * sRatio);
+        const float shaveRSq = static_cast<float>(shaveR * shaveR);
         bool spikyBurstPassed = false;
-        if (filledArea >= 640 && preFillSolidity >= 0.75f && meanProb >= 0.68f) {
+        if (filledArea >= minSpikyArea && preFillSolidity >= 0.75f && meanProb >= 0.68f) {
             OwnedPodBuf<uint8_t> extMaskBuf;
             OwnedPodBuf<uint8_t> shavedBuf;
             OwnedPodBuf<float> dist2ExtBuf;
-            if (!extMaskBuf.alloc(kPlane256) ||
-                !shavedBuf.alloc(kPlane256) ||
-                !dist2ExtBuf.alloc(kPlane256)) {
+            if (!extMaskBuf.alloc(planeN) ||
+                !shavedBuf.alloc(planeN) ||
+                !dist2ExtBuf.alloc(planeN)) {
                 return BUBBLE_STATUS_OOM;
             }
             uint8_t* extMask = extMaskBuf.data();
-            for (size_t i = 0u; i < kPlane256; ++i) {
+            for (size_t i = 0u; i < planeN; ++i) {
                 extMask[i] = keepFilled[i] ? 0u : 1u;
             }
             const BubbleStatusC edtExtSt =
-                computeSquaredEdt2d(extMask, kInputSize, kInputSize, dist2ExtBuf.data(), noCancel);
+                computeSquaredEdt2d(extMask, size, size, dist2ExtBuf.data(), noCancel);
             if (edtExtSt != BUBBLE_STATUS_OK) return edtExtSt;
 
             uint8_t* shaved = shavedBuf.data();
             const float* dist2Ext = dist2ExtBuf.data();
             int32_t shavedArea = 0;
-            for (int32_t y = 0; y < kInputSize; ++y) {
-                const int32_t borderDy = minI32(y + 1, kInputSize - y);
-                const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-                for (int32_t x = 0; x < kInputSize; ++x) {
+            for (int32_t y = 0; y < size; ++y) {
+                const int32_t borderDy = minI32(y + 1, size - y);
+                const size_t rowOff = static_cast<size_t>(y) * w;
+                for (int32_t x = 0; x < size; ++x) {
                     const size_t idx = rowOff + static_cast<size_t>(x);
                     if (!keepFilled[idx]) {
                         shaved[idx] = 0u;
                         continue;
                     }
-                    const int32_t borderD = minI32(minI32(x + 1, kInputSize - x), borderDy);
+                    const int32_t borderD = minI32(minI32(x + 1, size - x), borderDy);
                     const float borderD2 = static_cast<float>(borderD * borderD);
                     const float effD2 = (dist2Ext[idx] < borderD2) ? dist2Ext[idx] : borderD2;
-                    if (effD2 >= 9.0f) {
+                    if (effD2 >= shaveRSq) {
                         shaved[idx] = 1u;
                         ++shavedArea;
                     } else {
@@ -2640,17 +3854,17 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
                 }
             }
 
-            if (shavedArea >= 240) {
+            if (shavedArea >= minShavedArea) {
                 int32_t shavedPerim = 0;
-                for (int32_t y = 0; y < kInputSize; ++y) {
-                    const size_t rowOff = static_cast<size_t>(y) * kInputSize;
-                    for (int32_t x = 0; x < kInputSize; ++x) {
+                for (int32_t y = 0; y < size; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
                         const size_t idx = rowOff + static_cast<size_t>(x);
                         if (!shaved[idx]) continue;
                         const bool isBoundary =
-                            (x == 0 || x == kInputSize - 1 || y == 0 || y == kInputSize - 1) ||
+                            (x == 0 || x == last || y == 0 || y == last) ||
                             (!shaved[idx - 1u] || !shaved[idx + 1u] ||
-                             !shaved[idx - kInputSize] || !shaved[idx + kInputSize]);
+                             !shaved[idx - w] || !shaved[idx + w]);
                         if (isBoundary) ++shavedPerim;
                     }
                 }
@@ -2669,28 +3883,38 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
         }
     }
 
+    // 6. Foreign neighbor suppression (cleanedProb + synchronized cleanedRim).
     if (suppressForeign) {
         OwnedPodBuf<float> dist2Keep;
-        if (dist2Keep.alloc(kPlane256)) {
-            if (computeSquaredEdt2d(keepFilled, kInputSize, kInputSize, dist2Keep.data(), noCancel) == BUBBLE_STATUS_OK) {
+        if (dist2Keep.alloc(planeN)) {
+            if (computeSquaredEdt2d(keepFilled, size, size, dist2Keep.data(), noCancel) == BUBBLE_STATUS_OK) {
                 const uint8_t* luma = barrierFloodSucceeded ? lumaBuf.data() : nullptr;
                 const float* d2Flood = barrierFloodSucceeded ? dist2FloodBuf.data() : nullptr;
-                for (size_t i = 0u; i < kPlane256; ++i) {
+                const float* d2Fwc = barrierFloodSucceeded ? dist2FwcBuf.data() : nullptr;
+                const float rimAttenSq = (2.0f * sRatio) * (2.0f * sRatio);
+                for (size_t i = 0u; i < planeN; ++i) {
                     if (keepFilled[i]) continue;
-                    // Strictly zero any neighbor bubble response > 4px away from selected component,
-                    // plus any separated white cavity on the far side of a 1~2px black dividing line.
-                    if (dist2Keep.data()[i] > 16.0f ||
-                        (luma != nullptr && luma[i] >= 142u && d2Flood[i] > 2.89f)) {
-                        inOutProb256x256[i] = 0.0f;
+                    const float d2k = dist2Keep.data()[i];
+                    const bool suppressWhite =
+                        (luma != nullptr && luma[i] >= 142u &&
+                         (d2Fwc[i] <= foreignGuardSq ? (d2Flood[i] > whiteRimKeepSq) : (d2k > bristleHaloDistSq)));
+                    if (d2k > foreignKeepMaxDistSq || suppressWhite) {
+                        outCleanedProb[i] = 0.0f;
+                        if (outCleanedRimOrNull) outCleanedRimOrNull[i] = 0.0f;
+                    } else if (outCleanedRimOrNull && d2k > rimAttenSq) {
+                        outCleanedRimOrNull[i] = 0.0f;
                     }
                 }
             }
         }
     }
 
-    zeroFloatOutsideRect(inOutProb256x256, kInputSize, kInputSize, vx0, vy0, vx1, vy1);
+    zeroFloatOutsideRect(outCleanedProb, size, size, vx0, vy0, vx1, vy1);
+    if (outCleanedRimOrNull) {
+        zeroFloatOutsideRect(outCleanedRimOrNull, size, size, vx0, vy0, vx1, vy1);
+    }
 
-    const int32_t pad = clampI32(marginPx, 0, 24);
+    const int32_t pad = clampI32(marginPx, 0, roundHalfUp(24.0f * sRatio));
     outBounds->minX = maxI32(vx0, minX - pad);
     outBounds->minY = maxI32(vy0, minY - pad);
     outBounds->maxX = minI32(vx1, maxX + 1 + pad);
@@ -2698,6 +3922,44 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     outBounds->area = filledArea;
     outBounds->isDarkBubble = detectedDarkBubble ? 1u : 0u;
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
+    float* inOutProb256x256,
+    const uint8_t* guideRgba256,
+    int32_t guideStrideBytes,
+    uint8_t invertLuma,
+    uint8_t isDarkBubble,
+    float tapX256,
+    float tapY256,
+    float probThreshold,
+    int32_t marginPx,
+    uint8_t suppressForeign,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
+    BubbleMaskBoundsC* outBounds) {
+    return extractTightBubbleBoundsWithBarrierClipped(
+        inOutProb256x256,
+        nullptr,
+        guideRgba256,
+        guideStrideBytes,
+        kInputSize256,
+        invertLuma,
+        isDarkBubble,
+        tapX256,
+        tapY256,
+        probThreshold,
+        marginPx,
+        suppressForeign,
+        validX0,
+        validY0,
+        validX1,
+        validY1,
+        inOutProb256x256,
+        nullptr,
+        outBounds);
 }
 
 BubbleStatusC extractTightBubbleBoundsWithBarrier256(
@@ -2725,8 +3987,8 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256(
         suppressForeign,
         0,
         0,
-        kInputSize,
-        kInputSize,
+        kInputSize256,
+        kInputSize256,
         outBounds);
 }
 
@@ -2752,8 +4014,10 @@ BubbleStatusC extractTightBubbleBounds256(
         outBounds);
 }
 
-BubbleStatusC refineStickerAlphaStage4(
+BubbleStatusC refineStickerAlphaStage4Dual(
     const float* guideLuma01,
+    const float* upsampledPOrNull,
+    const float* upsampledRimOrNull,
     uint8_t* inOutAlphaU8,
     int32_t width,
     int32_t height,
@@ -2776,11 +4040,44 @@ BubbleStatusC refineStickerAlphaStage4(
         return BUBBLE_STATUS_OOM;
     }
 
-    // Step 1: White-core distance-anchored shaving of external dark hair / sofa / panel spikes.
-    // Strictly bypassed when Stage-3 classified the bubble as dark/deep-gray (isDarkBubble != 0)
-    // so bold white text occupying > 28% area inside a dark thought bubble never shaves its
-    // dark outer rim!
     if (isDarkBubble == 0u) {
+        const float maxDim = static_cast<float>(maxI32(width, height));
+        const float maxHalfThick = clampF(0.022f * maxDim, 7.0f, 16.0f);
+        const float maxHalfThickSq = maxHalfThick * maxHalfThick;
+
+        // Compute d2NonDark when upsampled probability guidance is supplied (for Guardrail B-2 & R10).
+        OwnedPodBuf<float> dist2NonDarkBuf;
+        const float* d2NonDark = nullptr;
+        if (upsampledPOrNull != nullptr) {
+            OwnedPodBuf<uint8_t> nonDarkMask;
+            if (!nonDarkMask.alloc(n) || !dist2NonDarkBuf.alloc(n)) return BUBBLE_STATUS_OOM;
+            for (size_t i = 0u; i < n; ++i) {
+                nonDarkMask.data()[i] = (guideLuma01[i] >= 0.58f) ? 1u : 0u;
+            }
+            BubbleStatusC edtSt = computeSquaredEdt2d(nonDarkMask.data(), width, height, dist2NonDarkBuf.data(), cancel);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+            d2NonDark = dist2NonDarkBuf.data();
+
+            // Guardrail B-2: Dual-head equal-luminance black-background rim foreground floor (`fgFloor`)
+            // injected BEFORE shaveExternalDarkSpikes so black-on-black bubble rims never wash out.
+            if (upsampledRimOrNull != nullptr) {
+                for (size_t i = 0u; i < n; ++i) {
+                    if (upsampledPOrNull[i] >= 0.56f &&
+                        upsampledRimOrNull[i] >= 0.45f &&
+                        d2NonDark[i] <= maxHalfThickSq) {
+                        const float t = clampF((upsampledPOrNull[i] - 0.56f) * 3.2f, 0.0f, 1.0f);
+                        const uint8_t fgFloor = roundClampU8(t * 255.0f);
+                        if (fgFloor > inOutAlphaU8[i]) {
+                            inOutAlphaU8[i] = fgFloor;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1 (R10): White-core distance-anchored shaving of external dark hair/sofa/panel spikes,
+        // dynamically protecting thin high-confidence bubble spikes up to maxSpikePx while keeping
+        // thick/foreign dark hair shaved tightly to maxRimBase.
         OwnedPodBuf<uint8_t> whiteCore;
         if (!whiteCore.alloc(n)) return BUBBLE_STATUS_OOM;
 
@@ -2805,20 +4102,28 @@ BubbleStatusC refineStickerAlphaStage4(
             BubbleStatusC edtSt = computeSquaredEdt2d(whiteCore.data(), width, height, dist2Buf.data(), cancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-            const float maxRimPx = clampF(0.013f * static_cast<float>(maxI32(width, height)), 4.5f, 8.5f);
+            const float maxRimBase = clampF(0.013f * maxDim, 4.5f, 8.5f);
+            const float maxSpikePx = clampF(0.070f * maxDim, 18.0f, 48.0f);
             const float featherPx = 2.0f;
-            const float hardCutPx = maxRimPx + featherPx;
-            const float maxRim2 = maxRimPx * maxRimPx;
-            const float hardCut2 = hardCutPx * hardCutPx;
 
             for (size_t i = 0u; i < n; ++i) {
                 const uint8_t a = inOutAlphaU8[i];
                 if (a == 0u) continue;
                 if (guideLuma01[i] < 0.58f) {
+                    float effMaxRim = maxRimBase;
+                    if (upsampledPOrNull != nullptr &&
+                        d2NonDark != nullptr &&
+                        d2NonDark[i] <= maxHalfThickSq &&
+                        upsampledPOrNull[i] >= 0.58f &&
+                        (upsampledRimOrNull == nullptr || upsampledRimOrNull[i] >= 0.35f)) {
+                        const float tProb = clampF((upsampledPOrNull[i] - 0.58f) * (1.0f / 0.32f), 0.0f, 1.0f);
+                        effMaxRim = maxRimBase + (maxSpikePx - maxRimBase) * tProb;
+                    }
+                    const float hardCutPx = effMaxRim + featherPx;
                     const float d2 = dist2Buf.data()[i];
-                    if (d2 >= hardCut2) {
+                    if (d2 >= hardCutPx * hardCutPx) {
                         inOutAlphaU8[i] = 0u;
-                    } else if (d2 > maxRim2) {
+                    } else if (d2 > effMaxRim * effMaxRim) {
                         const float dist = sqrtf(d2);
                         const float t = clampF((hardCutPx - dist) * (1.0f / featherPx), 0.0f, 1.0f);
                         inOutAlphaU8[i] = roundClampU8(static_cast<float>(a) * t);
@@ -2826,15 +4131,11 @@ BubbleStatusC refineStickerAlphaStage4(
                 }
             }
         }
-        whiteCore.reset();
     }
 
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
 
     // Step 2: AA-preserving interior hole fill.
-    // 4-connected exterior flood from all 4 borders over `alpha < 180`.
-    // Upgrade pixel to alpha = 255 ONLY when `!exterior[idx]` AND all 4 cardinal neighbors
-    // also satisfy `!exterior[nb]`, preserving outer anti-aliased 180..254 border pixels intact!
     if (width < 3 || height < 3) {
         return BUBBLE_STATUS_OK;
     }
@@ -2855,7 +4156,7 @@ BubbleStatusC refineStickerAlphaStage4(
         const size_t idx = static_cast<size_t>(y) * w + static_cast<size_t>(x);
         if (inOutAlphaU8[idx] < 180u && !ext[idx]) {
             ext[idx] = 1u;
-            q[tail++] = (static_cast<uint32_t>(y) << 16) | static_cast<uint32_t>(x);
+            q[tail++] = packXY(x, y);
         }
     };
 
@@ -2871,37 +4172,25 @@ BubbleStatusC refineStickerAlphaStage4(
     while (head < tail) {
         if ((head & 4095u) == 0u && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
         const uint32_t packed = q[head++];
-        const int32_t cx = static_cast<int32_t>(packed & 0xFFFFu);
-        const int32_t cy = static_cast<int32_t>(packed >> 16);
+        const int32_t cx = unpackX(packed);
+        const int32_t cy = unpackY(packed);
         const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
 
-        if (cx > 0) {
-            const size_t ni = cur - 1u;
-            if (inOutAlphaU8[ni] < 180u && !ext[ni]) {
-                ext[ni] = 1u;
-                q[tail++] = (static_cast<uint32_t>(cy) << 16) | static_cast<uint32_t>(cx - 1);
-            }
+        if (cx > 0 && inOutAlphaU8[cur - 1u] < 180u && !ext[cur - 1u]) {
+            ext[cur - 1u] = 1u;
+            q[tail++] = packXY(cx - 1, cy);
         }
-        if (cx + 1 < width) {
-            const size_t ni = cur + 1u;
-            if (inOutAlphaU8[ni] < 180u && !ext[ni]) {
-                ext[ni] = 1u;
-                q[tail++] = (static_cast<uint32_t>(cy) << 16) | static_cast<uint32_t>(cx + 1);
-            }
+        if (cx + 1 < width && inOutAlphaU8[cur + 1u] < 180u && !ext[cur + 1u]) {
+            ext[cur + 1u] = 1u;
+            q[tail++] = packXY(cx + 1, cy);
         }
-        if (cy > 0) {
-            const size_t ni = cur - w;
-            if (inOutAlphaU8[ni] < 180u && !ext[ni]) {
-                ext[ni] = 1u;
-                q[tail++] = (static_cast<uint32_t>(cy - 1) << 16) | static_cast<uint32_t>(cx);
-            }
+        if (cy > 0 && inOutAlphaU8[cur - w] < 180u && !ext[cur - w]) {
+            ext[cur - w] = 1u;
+            q[tail++] = packXY(cx, cy - 1);
         }
-        if (cy + 1 < height) {
-            const size_t ni = cur + w;
-            if (inOutAlphaU8[ni] < 180u && !ext[ni]) {
-                ext[ni] = 1u;
-                q[tail++] = (static_cast<uint32_t>(cy + 1) << 16) | static_cast<uint32_t>(cx);
-            }
+        if (cy + 1 < height && inOutAlphaU8[cur + w] < 180u && !ext[cur + w]) {
+            ext[cur + w] = 1u;
+            q[tail++] = packXY(cx, cy + 1);
         }
     }
 
@@ -2919,6 +4208,18 @@ BubbleStatusC refineStickerAlphaStage4(
         }
     }
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC refineStickerAlphaStage4(
+    const float* guideLuma01,
+    uint8_t* inOutAlphaU8,
+    int32_t width,
+    int32_t height,
+    uint8_t isDarkBubble,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    return refineStickerAlphaStage4Dual(
+        guideLuma01, nullptr, nullptr, inOutAlphaU8, width, height, isDarkBubble, cancelFn, cancelCtx);
 }
 
 BubbleStatusC guidedFilterSnapMaskToNativeCrop(
@@ -2975,8 +4276,8 @@ BubbleStatusC guidedFilterSnapMaskToNativeCrop(
         const float p = isfinite(prob[i]) ? clampF(prob[i], 0.0f, 1.0f) : 0.0f;
         gClean.data()[i] = g;
         pClean.data()[i] = p;
-        bufA.data()[i] = g * g;  // will become corr_ii
-        bufB.data()[i] = g * p;  // will become corr_ip
+        bufA.data()[i] = g * g;
+        bufB.data()[i] = g * p;
     }
 
     BubbleStatusC st = boxFilter2dClampEdge(
@@ -2995,7 +4296,6 @@ BubbleStatusC guidedFilterSnapMaskToNativeCrop(
         pClean.data(), meanP.data(), width, height, r, prefixBuf.data(), colStripBuf.data(), cancel);
     if (st != BUBBLE_STATUS_OK) return st;
 
-    // a = cov_ip / (var_i + eps); b = mean_p - a * mean_i
     for (size_t i = 0u; i < n; ++i) {
         const float mi = meanI.data()[i];
         const float mp = meanP.data()[i];
@@ -3016,9 +4316,6 @@ BubbleStatusC guidedFilterSnapMaskToNativeCrop(
         bufB.data(), bufB.data(), width, height, r, prefixBuf.data(), colStripBuf.data(), cancel);
     if (st != BUBBLE_STATUS_OK) return st;
 
-    // Contrast sharpen & quantize to uint8 matching guidedFilterFixture:
-    // q = clamp((mean_a * g + mean_b - 0.38f) * 2.4f, 0.0f, 1.0f)
-    // out = floorf(q * 255.0f + 0.5f)
     for (size_t i = 0u; i < n; ++i) {
         const float rawQ = bufA.data()[i] * gClean.data()[i] + bufB.data()[i];
         const float q = clampF((rawQ - 0.38f) * 2.4f, 0.0f, 1.0f);
@@ -3058,7 +4355,6 @@ BubbleStatusC generateStickerShadowRgba(
     OwnedPodBuf<float> blurBuf;
     if (!blurBuf.allocZeroed(n)) return BUBBLE_STATUS_OOM;
 
-    // Shift silhouette vertically by offsetY
     const int32_t shiftY = clampI32(offsetY, -height, height);
     for (int32_t y = 0; y < height; ++y) {
         const int32_t srcY = y - shiftY;
@@ -3131,7 +4427,6 @@ BubbleStatusC composeEinkStickerRgba(
     const float moatR2 = static_cast<float>(moatR * moatR);
     const float outerR2 = static_cast<float>((moatR + borderR) * (moatR + borderR));
 
-    // Strictly pure #000000, pure #FFFFFF, or fully transparent (0,0,0,0) — ZERO gray levels!
     for (int32_t y = 0; y < height; ++y) {
         uint8_t* row = inOutRgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
         const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(width);
@@ -3194,7 +4489,6 @@ BubbleStatusC applyStickerAlphaPremulRgba(
                 px[2] = 0u;
                 px[3] = 0u;
             } else if (maskA < 255u) {
-                // Input foreground is premultiplied (typically opaque A=255); scale all 4 channels by maskA/255.
                 px[0] = premultiplyU8(px[0], maskA);
                 px[1] = premultiplyU8(px[1], maskA);
                 px[2] = premultiplyU8(px[2], maskA);
@@ -3205,7 +4499,7 @@ BubbleStatusC applyStickerAlphaPremulRgba(
     return BUBBLE_STATUS_OK;
 }
 
-BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
+BubbleStatusC applyGuidedStickerCutoutRgbaDualClipped(
     const uint8_t* guideUncoloredRgba,
     int32_t guideStrideBytes,
     uint8_t* inOutForegroundRgba,
@@ -3214,7 +4508,9 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
     int32_t shadowStrideBytes,
     int32_t width,
     int32_t height,
-    const float* mask256x256,
+    const float* probStickerGrid,
+    const float* probRimGridOrNull,
+    int32_t gridSize,
     float maskLeft,
     float maskTop,
     float maskRight,
@@ -3232,7 +4528,7 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
     int32_t validY1,
     BubbleCancelFn cancelFn,
     void* cancelCtx) {
-    if (!guideUncoloredRgba || !inOutForegroundRgba || !mask256x256) {
+    if (!guideUncoloredRgba || !inOutForegroundRgba || !probStickerGrid || !isSupportedModelSize(gridSize)) {
         return BUBBLE_STATUS_INVALID_ARG;
     }
     if (width <= 0 || height <= 0 || width > kMaxGuidedDim || height > kMaxGuidedDim) {
@@ -3265,10 +4561,15 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
         return BUBBLE_STATUS_OOM;
     }
 
+    const bool hasRim = (probRimGridOrNull != nullptr);
     OwnedPodBuf<float> guideLuma01;
     OwnedPodBuf<float> probCrop;
+    OwnedPodBuf<float> rimCrop;
     OwnedPodBuf<uint8_t> snappedAlpha;
     if (!guideLuma01.alloc(n) || !probCrop.alloc(n) || !snappedAlpha.alloc(n)) {
+        return BUBBLE_STATUS_OOM;
+    }
+    if (hasRim && !rimCrop.alloc(n)) {
         return BUBBLE_STATUS_OOM;
     }
 
@@ -3277,8 +4578,11 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
     const float spanY = maskBottom - maskTop;
     const float invW = 1.0f / static_cast<float>(width);
     const float invH = 1.0f / static_cast<float>(height);
+    const int32_t gLast = gridSize - 1;
+    const float gMaxF = static_cast<float>(gLast);
+    const size_t gW = static_cast<size_t>(gridSize);
 
-    // 1. Extract uncolored BT.709 guide luma and bilinearly resample mask256 into native crop size.
+    // 1. Extract uncolored BT.709 guide luma and bilinearly resample probSticker (and optional probRim).
     for (int32_t y = 0; y < height; ++y) {
         if ((y & 31) == 0 && cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
         const bool yValid = (y >= vy0 && y < vy1);
@@ -3292,47 +4596,53 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
 
             if (!yValid || x < vx0 || x >= vx1) {
                 probCrop.data()[idx] = 0.0f;
+                if (hasRim) rimCrop.data()[idx] = 0.0f;
                 continue;
             }
             const float mx = maskLeft + (static_cast<float>(x) + 0.5f) * invW * spanX - 0.5f;
-            if (mx < -0.5f || my < -0.5f || mx > 255.5f || my > 255.5f) {
+            if (mx < -0.5f || my < -0.5f || mx > gMaxF + 0.5f || my > gMaxF + 0.5f) {
                 probCrop.data()[idx] = 0.0f;
+                if (hasRim) rimCrop.data()[idx] = 0.0f;
             } else {
-                const float cmx = clampF(mx, 0.0f, 255.0f);
-                const float cmy = clampF(my, 0.0f, 255.0f);
+                const float cmx = clampF(mx, 0.0f, gMaxF);
+                const float cmy = clampF(my, 0.0f, gMaxF);
                 const int32_t x0 = static_cast<int32_t>(floorf(cmx));
                 const int32_t y0 = static_cast<int32_t>(floorf(cmy));
-                const int32_t x1 = minI32(x0 + 1, 255);
-                const int32_t y1 = minI32(y0 + 1, 255);
+                const int32_t x1 = minI32(x0 + 1, gLast);
+                const int32_t y1 = minI32(y0 + 1, gLast);
                 const float wx = cmx - static_cast<float>(x0);
                 const float wy = cmy - static_cast<float>(y0);
-                const float p00 = mask256x256[y0 * kInputSize + x0];
-                const float p10 = mask256x256[y0 * kInputSize + x1];
-                const float p01 = mask256x256[y1 * kInputSize + x0];
-                const float p11 = mask256x256[y1 * kInputSize + x1];
+                const size_t row0 = static_cast<size_t>(y0) * gW;
+                const size_t row1 = static_cast<size_t>(y1) * gW;
+                const float p00 = probStickerGrid[row0 + static_cast<size_t>(x0)];
+                const float p10 = probStickerGrid[row0 + static_cast<size_t>(x1)];
+                const float p01 = probStickerGrid[row1 + static_cast<size_t>(x0)];
+                const float p11 = probStickerGrid[row1 + static_cast<size_t>(x1)];
                 const float top = p00 * (1.0f - wx) + p10 * wx;
                 const float bot = p01 * (1.0f - wx) + p11 * wx;
                 probCrop.data()[idx] = clampF(top * (1.0f - wy) + bot * wy, 0.0f, 1.0f);
+
+                if (hasRim) {
+                    const float r00 = probRimGridOrNull[row0 + static_cast<size_t>(x0)];
+                    const float r10 = probRimGridOrNull[row0 + static_cast<size_t>(x1)];
+                    const float r01 = probRimGridOrNull[row1 + static_cast<size_t>(x0)];
+                    const float r11 = probRimGridOrNull[row1 + static_cast<size_t>(x1)];
+                    const float rTop = r00 * (1.0f - wx) + r10 * wx;
+                    const float rBot = r01 * (1.0f - wx) + r11 * wx;
+                    rimCrop.data()[idx] = clampF(rTop * (1.0f - wy) + rBot * wy, 0.0f, 1.0f);
+                }
             }
         }
     }
 
-    // 2. Run Fast Guided Filter (r=4, eps=1e-3f) using STRICTLY uncolored guide luma inside valid page bounds!
-    const bool isClipped = (vx0 > 0 || vy0 > 0 || vx1 < width || vy1 < height);
-    BubbleStatusC st = BUBBLE_STATUS_OK;
-    if (!isClipped) {
-        st = guidedFilterSnapMaskToNativeCrop(
-            guideLuma01.data(),
-            probCrop.data(),
-            width,
-            height,
-            4,
-            1.0e-3f,
-            snappedAlpha.data(),
-            cancelFn,
-            cancelCtx);
-    } else {
-        memset(snappedAlpha.data(), 0, n);
+    auto runClippedGuidedFilter = [&](int32_t radius, uint8_t* outAlpha) noexcept -> BubbleStatusC {
+        const bool isClipped = (vx0 > 0 || vy0 > 0 || vx1 < width || vy1 < height);
+        if (!isClipped) {
+            return guidedFilterSnapMaskToNativeCrop(
+                guideLuma01.data(), probCrop.data(), width, height, radius, 1.0e-3f,
+                outAlpha, cancelFn, cancelCtx);
+        }
+        memset(outAlpha, 0, n);
         const int32_t subW = vx1 - vx0;
         const int32_t subH = vy1 - vy0;
         size_t subN = 0u;
@@ -3351,29 +4661,50 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
             memcpy(subGuide.data() + dstOff, guideLuma01.data() + srcOff, static_cast<size_t>(subW) * sizeof(float));
             memcpy(subProb.data() + dstOff, probCrop.data() + srcOff, static_cast<size_t>(subW) * sizeof(float));
         }
-        st = guidedFilterSnapMaskToNativeCrop(
-            subGuide.data(),
-            subProb.data(),
-            subW,
-            subH,
-            4,
-            1.0e-3f,
-            subAlpha.data(),
-            cancelFn,
-            cancelCtx);
-        if (st == BUBBLE_STATUS_OK) {
+        BubbleStatusC stLocal = guidedFilterSnapMaskToNativeCrop(
+            subGuide.data(), subProb.data(), subW, subH, radius, 1.0e-3f,
+            subAlpha.data(), cancelFn, cancelCtx);
+        if (stLocal == BUBBLE_STATUS_OK) {
             for (int32_t sy = 0; sy < subH; ++sy) {
                 const size_t dstOff = static_cast<size_t>(vy0 + sy) * static_cast<size_t>(width) + static_cast<size_t>(vx0);
                 const size_t srcOff = static_cast<size_t>(sy) * static_cast<size_t>(subW);
-                memcpy(snappedAlpha.data() + dstOff, subAlpha.data() + srcOff, static_cast<size_t>(subW));
+                memcpy(outAlpha + dstOff, subAlpha.data() + srcOff, static_cast<size_t>(subW));
+            }
+        }
+        return stLocal;
+    };
+
+    // 2. Primary Fast Guided Filter (r=4, eps=1e-3f) using strictly uncolored guide luma.
+    BubbleStatusC st = runClippedGuidedFilter(4, snappedAlpha.data());
+    if (st != BUBBLE_STATUS_OK) return st;
+
+    // 2b. Guardrail B-1: Dual-head selective sharp r=1 rescue ONLY on high-confidence dark rim/spike pixels!
+    if (isDarkBubble == 0u && hasRim) {
+        OwnedPodBuf<uint8_t> alphaSharp;
+        if (!alphaSharp.alloc(n)) return BUBBLE_STATUS_OOM;
+        st = runClippedGuidedFilter(1, alphaSharp.data());
+        if (st != BUBBLE_STATUS_OK) return st;
+        const float* pCrop = probCrop.data();
+        const float* rCrop = rimCrop.data();
+        const float* gLuma = guideLuma01.data();
+        uint8_t* alphaOut = snappedAlpha.data();
+        for (int32_t y = vy0; y < vy1; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int32_t x = vx0; x < vx1; ++x) {
+                const size_t i = rowOff + static_cast<size_t>(x);
+                if (pCrop[i] >= 0.58f && rCrop[i] >= 0.42f && gLuma[i] < 0.52f) {
+                    if (alphaSharp.data()[i] > alphaOut[i]) {
+                        alphaOut[i] = alphaSharp.data()[i];
+                    }
+                }
             }
         }
     }
-    if (st != BUBBLE_STATUS_OK) return st;
 
     // 3. Enforce clean transparent guard border so drop shadow / e-ink moat never clips at canvas edge.
     const int32_t guard = clampI32(guardMarginPx, 0, minI32(width, height) / 3);
-    if (guard > 0) {
+    auto enforceGuardMargin = [&]() noexcept {
+        if (guard <= 0) return;
         for (int32_t y = 0; y < height; ++y) {
             uint8_t* aRow = snappedAlpha.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
             if (y < guard || y >= height - guard) {
@@ -3383,12 +4714,15 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
                 memset(aRow + (width - guard), 0, static_cast<size_t>(guard));
             }
         }
-    }
+    };
+    enforceGuardMargin();
 
-    // 4. Stage-4 white-core distance-anchored dark-spike shaving (skipped for dark bubbles)
-    //    + AA-preserving interior hole fill, then re-clamp off-page alpha to 0.
-    st = refineStickerAlphaStage4(
+    // 4. Stage-4 (Guardrail B-2 fgFloor + R10 dynamic spike-protected dark shave + AA-preserving hole fill),
+    //    then re-clamp guard margin and off-page alpha to 0.
+    st = refineStickerAlphaStage4Dual(
         guideLuma01.data(),
+        probCrop.data(),
+        hasRim ? rimCrop.data() : nullptr,
         snappedAlpha.data(),
         width,
         height,
@@ -3396,6 +4730,7 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
         cancelFn,
         cancelCtx);
     if (st != BUBBLE_STATUS_OK) return st;
+    enforceGuardMargin();
     zeroU8OutsideRect(snappedAlpha.data(), width, height, vx0, vy0, vx1, vy1);
 
     // 5. Final sticker composition: e-ink pure B&W moat+outline vs color premultiplied alpha + shadow.
@@ -3435,6 +4770,64 @@ BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
         if (st != BUBBLE_STATUS_OK) return st;
     }
     return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC applyGuidedStickerCutoutRgbaClipped(
+    const uint8_t* guideUncoloredRgba,
+    int32_t guideStrideBytes,
+    uint8_t* inOutForegroundRgba,
+    int32_t fgStrideBytes,
+    uint8_t* outShadowRgbaOrNull,
+    int32_t shadowStrideBytes,
+    int32_t width,
+    int32_t height,
+    const float* mask256x256,
+    float maskLeft,
+    float maskTop,
+    float maskRight,
+    float maskBottom,
+    int32_t guardMarginPx,
+    int32_t shadowOffsetY,
+    int32_t shadowBlurRadius,
+    int32_t einkMoatRadiusPx,
+    int32_t einkBorderRadiusPx,
+    uint8_t einkMode,
+    uint8_t isDarkBubble,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx) {
+    return applyGuidedStickerCutoutRgbaDualClipped(
+        guideUncoloredRgba,
+        guideStrideBytes,
+        inOutForegroundRgba,
+        fgStrideBytes,
+        outShadowRgbaOrNull,
+        shadowStrideBytes,
+        width,
+        height,
+        mask256x256,
+        nullptr,
+        kInputSize256,
+        maskLeft,
+        maskTop,
+        maskRight,
+        maskBottom,
+        guardMarginPx,
+        shadowOffsetY,
+        shadowBlurRadius,
+        einkMoatRadiusPx,
+        einkBorderRadiusPx,
+        einkMode,
+        isDarkBubble,
+        validX0,
+        validY0,
+        validX1,
+        validY1,
+        cancelFn,
+        cancelCtx);
 }
 
 BubbleStatusC applyGuidedStickerCutoutRgba(

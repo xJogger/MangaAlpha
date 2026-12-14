@@ -11,9 +11,12 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
+import io.github.xjogger.fakekomga115.BackdropLongPressAction
 import io.github.xjogger.fakekomga115.bubbleWorkingMaxPixels
 import io.github.xjogger.fakekomga115.computeBubbleWorkingSampleSize
+import io.github.xjogger.fakekomga115.dispatchBubbleBackdropLongPress
 import io.github.xjogger.fakekomga115.isBubbleWorkingWithinBudget
+import io.github.xjogger.fakekomga115.resolveBubbleUnavailableReason
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -434,36 +437,65 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
-    fun lowRamBudgetForcesLocalOnly256AndNeverCallsOpenCachedOnly() = runBlocking {
-        val lowRamByMem = BubbleRuntimeBudget.resolve(
-            totalMemBytes = 768L * 1024L * 1024L,
+    fun standard4GiBHardwareGateDisablesSub3686MiBAndLowRamWhilePreservingEink512MiB() = runBlocking {
+        // 1. Standard edition (< 3686 MiB) -> DISABLED_INSUFFICIENT_RAM (enabled=false)
+        val sub4Gb = BubbleRuntimeBudget.resolve(
+            totalMemBytes = 3685L * 1024L * 1024L,
             isLowRamDevice = false,
             einkMode = false,
         )
-        assertEquals(BubbleBudgetTier.LOW_RAM_LOCAL_ONLY, lowRamByMem.tier)
-        assertTrue(lowRamByMem.localOnly)
-        assertEquals(256, lowRamByMem.maxWorkingSide)
-        assertFalse(lowRamByMem.allowHighResDecodeRegion)
-        assertFalse(lowRamByMem.allowFullPageRefinement)
+        assertEquals(BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM, sub4Gb.tier)
+        assertFalse(sub4Gb.enabled)
+        assertEquals(0, sub4Gb.maxWorkingSide)
 
-        val lowRamByFlag = BubbleRuntimeBudget.resolve(
-            totalMemBytes = 3L * 1024L * 1024L * 1024L,
+        // 2. Standard edition (== 3686 MiB && !isLowRamDevice) -> STANDARD (enabled=true)
+        val ok4Gb = BubbleRuntimeBudget.resolve(
+            totalMemBytes = 3686L * 1024L * 1024L,
+            isLowRamDevice = false,
+            einkMode = false,
+        )
+        assertEquals(BubbleBudgetTier.STANDARD, ok4Gb.tier)
+        assertTrue(ok4Gb.enabled)
+        assertEquals(960, ok4Gb.maxWorkingSide)
+
+        // 3. Standard edition with isLowRamDevice=true even at 6 GiB -> DISABLED_INSUFFICIENT_RAM
+        val lowRamFlagStd = BubbleRuntimeBudget.resolve(
+            totalMemBytes = 6L * 1024L * 1024L * 1024L,
             isLowRamDevice = true,
             einkMode = false,
         )
-        assertTrue(lowRamByFlag.localOnly)
-        assertEquals(256, lowRamByFlag.maxWorkingSide)
+        assertEquals(BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM, lowRamFlagStd.tier)
+        assertFalse(lowRamFlagStd.enabled)
 
-        val eink = BubbleRuntimeBudget.resolve(
-            totalMemBytes = 2L * 1024L * 1024L * 1024L,
-            isLowRamDevice = false,
+        // 4. E-ink edition preserves >= 512 MiB zero-model lightweight bubble magnifier (zero regression!)
+        val eink512 = BubbleRuntimeBudget.resolve(
+            totalMemBytes = 512L * 1024L * 1024L,
+            isLowRamDevice = true,
             einkMode = true,
         )
-        assertEquals(BubbleBudgetTier.EINK_ON_DEMAND, eink.tier)
-        assertEquals(768, eink.maxWorkingSide)
-        assertFalse(eink.allowBackgroundPrescan)
+        assertEquals(BubbleBudgetTier.EINK_ON_DEMAND, eink512.tier)
+        assertTrue(eink512.enabled)
+        assertEquals(768, eink512.maxWorkingSide)
+        assertFalse(eink512.allowBackgroundPrescan)
+
+        val einkBelow512 = BubbleRuntimeBudget.resolve(
+            totalMemBytes = 511L * 1024L * 1024L,
+            isLowRamDevice = true,
+            einkMode = true,
+        )
+        assertEquals(BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM, einkBelow512.tier)
+        assertFalse(einkBelow512.enabled)
+
+        // 5. Sub-4GiB standard coordinator is circuit-broken on init, makes 0 CV/disk calls, and emits 4GB UI reason.
+        assertEquals(
+            BubbleDetectionCoordinator.MSG_INSUFFICIENT_RAM_STANDARD,
+            resolveBubbleUnavailableReason(einkMode = false, tier = sub4Gb.tier),
+        )
+        assertNull(resolveBubbleUnavailableReason(einkMode = false, tier = ok4Gb.tier))
+        assertNull(resolveBubbleUnavailableReason(einkMode = true, tier = eink512.tier))
 
         val openCachedCalls = AtomicInteger(0)
+        val toasts = mutableListOf<String>()
         val provider = FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) })
         val display = makeDisplayBitmap()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -473,21 +505,22 @@ class BubbleDetectionCoordinatorTest {
                     openCachedCalls.incrementAndGet()
                     ByteArrayInputStream(byteArrayOf(1, 2, 3))
                 },
-                budget = lowRamByMem,
+                budget = sub4Gb,
                 detectorProvider = { provider },
                 workerDispatcher = Dispatchers.Unconfined,
                 ioDispatcher = Dispatchers.Unconfined,
+                einkMode = false,
+                onCircuitBreakerTripped = { toasts.add(it) },
             )
             val controller = BubbleSessionController(coordinator, scope)
             val config = ReaderBubbleConfig(enabled = true, triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED)
 
-            assertTrue(controller.onSingleTap(makeHit(180f, 160f, display), config, hudVisible = false))
-            controller.awaitPendingJobsForTest()
-
-            assertEquals(256, provider.lastMaxWorkingSide)
+            assertTrue(controller.isCircuitBroken)
+            assertFalse(controller.onSingleTap(makeHit(180f, 160f, display), config, hudVisible = false))
+            assertEquals(0, provider.pageCalls.get())
             assertEquals(0, openCachedCalls.get())
-            assertTrue(controller.popupState.value!!.localOnly)
-            assertNotNull(controller.popupState.value!!.cropBitmap)
+            assertNull(controller.popupState.value)
+            assertEquals(listOf(BubbleDetectionCoordinator.MSG_INSUFFICIENT_RAM_STANDARD), toasts)
         } finally {
             scope.cancel()
             display.releaseOwner()
@@ -1021,12 +1054,12 @@ class BubbleDetectionCoordinatorTest {
             assertFalse("E-ink must pass shadowBitmapOrNull == null", seenShadowNonNull.get())
             assertNull(einkCtrl.popupState.value?.stickerShadowBitmap)
 
-            // 3. Low-RAM mode: ZERO model load, allowModel=false.
+            // 3. Sub-4GiB standard phone: DISABLED_INSUFFICIENT_RAM -> ZERO model load & feature disabled.
             modelLoads.set(0)
             seenAllowModel.set(null)
             val lowRamCoord = BubbleDetectionCoordinator(
                 openCachedOnly = { _, _ -> null },
-                budget = BubbleRuntimeBudget.resolve(768L * 1024L * 1024L, isLowRamDevice = true, einkMode = false),
+                budget = BubbleRuntimeBudget.resolve(3L * 1024L * 1024L * 1024L, isLowRamDevice = false, einkMode = false),
                 detectorProvider = { provider },
                 workerDispatcher = Dispatchers.Unconfined,
                 ioDispatcher = Dispatchers.Unconfined,
@@ -1037,10 +1070,11 @@ class BubbleDetectionCoordinatorTest {
                 },
             )
             val lowRamCtrl = BubbleSessionController(lowRamCoord, scope)
-            assertTrue(lowRamCtrl.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
+            assertTrue(lowRamCtrl.isCircuitBroken)
+            assertFalse(lowRamCtrl.onSingleTap(makeHit(180f, 160f, display), stickerConfig, hudVisible = false))
             lowRamCtrl.awaitPendingJobsForTest()
-            assertEquals("Low-RAM must never load .mabm model", 0, modelLoads.get())
-            assertEquals(false, seenAllowModel.get())
+            assertEquals("Sub-4GiB standard device must never load .mabm model", 0, modelLoads.get())
+            assertNull(seenAllowModel.get())
 
             // 4. Webtoon cross-tile simultaneous read-lease stitching across seam y=600.
             val topTileBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
@@ -1200,11 +1234,20 @@ class BubbleDetectionCoordinatorTest {
             controller.awaitPendingJobsForTest()
             assertTrue("Cancelled page 1 refine scan must observe epoch cancellation", page1RefineSawCancel.get())
 
-            // Low-RAM localOnly tier openPopup must also bump activeEpoch on cached hit.
-            val lowRamBudget = BubbleRuntimeBudget.resolve(768L * 1024L * 1024L, isLowRamDevice = true, einkMode = false)
+            // Local-only budget openPopup must also bump activeEpoch on cached hit.
+            val localOnlyBudget = BubbleRuntimeBudget(
+                tier = BubbleBudgetTier.LOW_RAM_LOCAL_ONLY,
+                maxWorkingSide = 256,
+                localWorkingSide = 256,
+                localOnly = true,
+                allowFullPageRefinement = false,
+                allowHighResDecodeRegion = false,
+                allowBackgroundPrescan = false,
+                enabled = true,
+            )
             val lowRamCoord = BubbleDetectionCoordinator(
                 openCachedOnly = { _, _ -> null },
-                budget = lowRamBudget,
+                budget = localOnlyBudget,
                 detectorProvider = { FakeProvider(onDetectPage = { _, _ -> listOf(bubbleA) }) },
                 workerDispatcher = Dispatchers.Unconfined,
                 ioDispatcher = Dispatchers.Unconfined,
@@ -1488,22 +1531,28 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
-    fun stage2InnerWallHitRetriesMaskInferenceStrictlyAtMostOnce() = runBlocking {
+    fun stage2R6WallHitExpandsUpToTwoHopsAndPreservesHop1OnHop2Failure() = runBlocking {
         val display = makeDisplayBitmap(Color.WHITE)
         val predictCalls = AtomicInteger(0)
+        val failOnCall3 = AtomicBoolean(false)
         val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
-        // Even if Pass-2 still reports maxX=255, coordinator MUST strictly cap retry count at 1 (total 2 calls).
+
+        // Even if Pass-2 & Pass-3 keep reporting maxX=255, coordinator MUST cap expansion hops at 2 (total 3 calls).
         BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
-            predictCalls.incrementAndGet()
-            BubbleMaskPrediction(
-                mask256 = fakeMask.copyOf(),
-                minX = 40,
-                minY = 40,
-                maxX = 255,
-                maxY = 220,
-                area = 215 * 180,
-                usedMicroUNet = allowModel,
-            )
+            val call = predictCalls.incrementAndGet()
+            if (failOnCall3.get() && call == 3) {
+                null
+            } else {
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 40,
+                    minY = 40,
+                    maxX = 255,
+                    maxY = 220,
+                    area = 215 * 180,
+                    usedMicroUNet = allowModel,
+                )
+            }
         }
         try {
             val coordinator = BubbleDetectionCoordinator(
@@ -1514,14 +1563,29 @@ class BubbleDetectionCoordinatorTest {
             )
             val centeredBubble = BubbleCandidate(350f, 500f, 160f, 140f, 0.9f, BubbleKind.NORMAL_LIGHT)
             val hit = makeHit(430f, 570f, display)
-            val maskData = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
-            assertNotNull(maskData)
-            assertEquals("Wall hit must retry strictly ONCE (total 2 inference calls)", 2, predictCalls.get())
             val pass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(centeredBubble, 1000, 1500, tapX = 430f, tapY = 570f)
+
+            // Case A: Persistent wall hits execute strictly at most 2 hops (3 total calls): 1.60x * 1.60x = 2.56x!
+            val mask2Hops = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
+            assertNotNull(mask2Hops)
+            assertEquals("R6 wall hit must cap at 2 hops (total 3 inference calls)", 3, predictCalls.get())
             assertEquals(
-                "Final ROI must be expanded 1.46x over Pass-1 ROI",
-                pass1Roi.width() * 1.46f,
-                maskData!!.roiEffective.width(),
+                "Final ROI after 2 single-wall hops must expand 1.60^2 = 2.56x over Pass-1 ROI",
+                pass1Roi.width() * 1.60f * 1.60f,
+                mask2Hops!!.roiEffective.width(),
+                1e-2f,
+            )
+
+            // Case B: Hop 2 returns null -> MUST preserve Hop 1's valid prediction (1.60x) instead of dropping popup!
+            predictCalls.set(0)
+            failOnCall3.set(true)
+            val maskHop2Failed = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
+            assertNotNull("Hop 2 failure must retain Hop 1 valid prediction", maskHop2Failed)
+            assertEquals(3, predictCalls.get())
+            assertEquals(
+                "Preserved Hop 1 ROI must equal 1.60x over Pass-1 ROI",
+                pass1Roi.width() * 1.60f,
+                maskHop2Failed!!.roiEffective.width(),
                 1e-2f,
             )
         } finally {
@@ -1909,7 +1973,7 @@ class BubbleDetectionCoordinatorTest {
             assertEquals(expTap1X, seenTaps256[0].first, 1e-2f)
             assertEquals(expTap1Y, seenTaps256[0].second, 1e-2f)
 
-            // Final ROI must match exact 1.65x dual-wall expansion + 40% center pull toward bubble.centerX!
+            // Final ROI must match exact 1.72x dual-wall expansion + 40% center pull toward bubble.centerX!
             assertEquals(expectedPass2Roi.width(), maskData!!.roiEffective.width(), 1e-2f)
             assertEquals(expectedPass2Roi.centerX(), maskData.roiEffective.centerX(), 1e-2f)
             assertEquals(expectedPass2Roi.centerY(), maskData.roiEffective.centerY(), 1e-2f)
@@ -2097,6 +2161,218 @@ class BubbleDetectionCoordinatorTest {
             assertEquals(listOf(diagTR, diagBL), state.bubbles)
         } finally {
             scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun r8cSingleTapNeuralGatedTier2RescueAdmits034AndHardRejectsTier3_020() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        val predictCalls = AtomicInteger(0)
+        val stage3Accept = AtomicBoolean(true)
+
+        val tier2TextCluster = BubbleCandidate(400f, 600f, 160f, 140f, 0.34f, BubbleKind.NORMAL_LIGHT)
+        val tier3BlankFallback = BubbleCandidate(400f, 900f, 160f, 140f, 0.20f, BubbleKind.BOX_NARRATION)
+        val provider = FakeProvider(
+            onDetectPage = { _, _ -> emptyList() },
+            onDetectLocal = { _, tapY, _ ->
+                if (tapY < 800f) tier2TextCluster else tier3BlankFallback
+            },
+        )
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            predictCalls.incrementAndGet()
+            if (!stage3Accept.get()) null else BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 48,
+                minY = 48,
+                maxX = 208,
+                maxY = 208,
+                area = 160 * 160,
+                usedMicroUNet = allowModel,
+            )
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerTapConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // 1. Tier-3 blank-area fallback (score=0.20 < 0.30) MUST be hard-rejected so single tap flips page!
+            assertFalse(controller.onSingleTap(makeHit(480f, 970f, display), stickerTapConfig, hudVisible = false))
+            assertNull(controller.popupState.value)
+            assertEquals("Tier-3 0.20 fallback must never enter U-Net Stage-2", 0, predictCalls.get())
+
+            // 2. Tier-2 white-paper text block (score=0.34 >= 0.30) is rescued and approved by Stage-2/3/4!
+            assertTrue(controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false))
+            controller.awaitPendingJobsForTest()
+            assertEquals(1, predictCalls.get())
+            assertEquals(tier2TextCluster, controller.popupState.value?.currentBubble)
+            controller.dismiss()
+
+            // 3. Tier-2 candidate rejected by Stage-3 neural gate silently returns false (passes through to page turn).
+            stage3Accept.set(false)
+            assertFalse(controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false))
+            assertNull(controller.popupState.value)
+
+            // 4. CLASSIC_CARD mode must NOT invoke Tier-2 single-tap neural rescue.
+            stage3Accept.set(true)
+            val localCallsBeforeClassic = provider.localCalls.get()
+            assertFalse(
+                controller.onSingleTap(
+                    makeHit(480f, 670f, display),
+                    stickerTapConfig.copy(displayStyle = BubbleDisplayStyle.CLASSIC_CARD),
+                    hudVisible = false,
+                ),
+            )
+            assertEquals(localCallsBeforeClassic, provider.localCalls.get())
+        } finally {
+            scope.cancel()
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun dualHeadRimMaskAnd320GridPlumbEndToEndFromPredictToStage4Cutout(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenBitmapSide = AtomicInteger(-1)
+        val seenCutoutGridSize = AtomicInteger(-1)
+        val seenCutoutRimMask = AtomicReference<FloatArray?>(null)
+        val mask320 = FloatArray(320 * 320) { 0.9f }
+        val rim320 = FloatArray(320 * 320) { 0.75f }
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.microUNetInputSizeOverrideForTest = 320
+        BubbleDetectorNative.microUNetOutChannelsOverrideForTest = 2
+        BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+            { roiBmp, _, _, _, allowModel, _, _, _, _, _ ->
+                seenBitmapSide.set(roiBmp.width)
+                BubbleMaskPrediction(
+                    mask256 = mask320.copyOf(),
+                    minX = 60,
+                    minY = 60,
+                    maxX = 260,
+                    maxY = 260,
+                    area = 200 * 200,
+                    usedMicroUNet = allowModel,
+                    isDarkBubble = false,
+                    rimMask = rim320.copyOf(),
+                    gridSize = 320,
+                )
+            }
+        BubbleDetectorNative.applyGuidedCutoutDualOverrideForTest =
+            { _, _, _, _, rim, gridSize, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ->
+                seenCutoutGridSize.set(gridSize)
+                seenCutoutRimMask.set(rim)
+                true
+            }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val hit = makeHit(200f, 180f, display)
+            val maskData = coordinator.predictNaturalStickerMask(hit, bubbleA, BubbleDetectorNative.activeEpoch)
+            assertNotNull(maskData)
+            assertEquals("320x320 model must render 320px ROI bitmap", 320, seenBitmapSide.get())
+            assertEquals(320, maskData!!.gridSize)
+            assertNotNull("Dual-head rimMask must be preserved in NaturalStickerMaskData", maskData.rimMask)
+            assertEquals(320 * 320, maskData.rimMask!!.size)
+
+            val placement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = RectF(50f, 50f, 150f, 130f),
+                viewportWidthDp = 540f,
+                viewportHeightDp = 960f,
+                density = hit.density,
+                einkMode = false,
+            )
+            val sticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = placement,
+                jobEpoch = BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(sticker)
+            assertEquals("Stage-4 cutout must receive gridSize=320", 320, seenCutoutGridSize.get())
+            assertNotNull("Stage-4 cutout must receive non-null dual-head rimMask", seenCutoutRimMask.get())
+            assertEquals(0.75f, seenCutoutRimMask.get()!![0], 1e-5f)
+            sticker!!.foreground.recycle()
+            sticker.shadow?.recycle()
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun rev441P1_4BackdropLongPressDismissesOnOffPageAndMissAndKeepsSwitchOnHit() = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        try {
+            val hit = makeHit(200f, 180f, display)
+
+            // 1. Off-page black margin (hasPageHit == false) -> MUST dismiss popup cleanly without building tapHit.
+            var dismissed = 0
+            var switched = 0
+            var built = 0
+            val offPageAction = dispatchBubbleBackdropLongPress(
+                hasPageHit = false,
+                buildTapHit = { built++; hit },
+                onLongPress = { true },
+                isStillOpen = { true },
+                onSwitched = { switched++ },
+                onDismiss = { dismissed++ },
+            )
+            assertEquals(BackdropLongPressAction.DISMISSED, offPageAction)
+            assertEquals(1, dismissed)
+            assertEquals(0, switched)
+            assertEquals(0, built)
+
+            // 2. In-page blank area miss (onLongPress == false) -> MUST dismiss popup.
+            dismissed = 0
+            switched = 0
+            val missAction = dispatchBubbleBackdropLongPress(
+                hasPageHit = true,
+                buildTapHit = { hit },
+                onLongPress = { false },
+                isStillOpen = { true },
+                onSwitched = { switched++ },
+                onDismiss = { dismissed++ },
+            )
+            assertEquals(BackdropLongPressAction.DISMISSED, missAction)
+            assertEquals(1, dismissed)
+            assertEquals(0, switched)
+
+            // 3. In-page new bubble hit (onLongPress == true && isStillOpen == true) -> aligns viewport, zero dismiss!
+            dismissed = 0
+            switched = 0
+            val hitAction = dispatchBubbleBackdropLongPress(
+                hasPageHit = true,
+                buildTapHit = { hit },
+                onLongPress = { true },
+                isStillOpen = { true },
+                onSwitched = { switched++ },
+                onDismiss = { dismissed++ },
+            )
+            assertEquals(BackdropLongPressAction.SWITCHED, hitAction)
+            assertEquals(0, dismissed)
+            assertEquals(1, switched)
+        } finally {
             display.releaseOwner()
         }
     }

@@ -48,16 +48,21 @@ import kotlin.math.roundToInt
  * Hardware / memory capability tier for speech-bubble detection and high-res cropping.
  */
 internal enum class BubbleBudgetTier {
-    /** `< 512 MiB` device RAM: session circuit breaker tripped immediately, feature disabled. */
+    /**
+     * Insufficient RAM for the target edition:
+     * - Standard edition (`!einkMode`): `< 3686 MiB` (4 GiB nominal) or `isLowRamDevice == true`
+     * - E-ink edition (`einkMode`): `< 512 MiB`
+     * Session circuit breaker tripped immediately, feature disabled.
+     */
     DISABLED_INSUFFICIENT_RAM,
 
-    /** `isLowRamDevice` or `< 1 GiB` RAM: local-only (`maxWorkingSide = 256`), memory-bitmap crop only. */
+    /** Legacy retained enum value (retired for standard edition in v4.4.3; see 4 GiB gate). */
     LOW_RAM_LOCAL_ONLY,
 
-    /** E-ink mode: `maxWorkingSide = 768`, strictly on-demand with zero background pre-scan. */
+    /** E-ink mode (`>= 512 MiB`): `maxWorkingSide = 768`, zero `.mabm` classic CV, strictly on-demand. */
     EINK_ON_DEMAND,
 
-    /** Modern device: `maxWorkingSide = 960`, local fast pass + background full-page refinement + HD cached decodeRegion. */
+    /** Standard device (`>= 3686 MiB && !isLowRamDevice`): `maxWorkingSide = 960`, U-Net v2/v3 + HD cached decodeRegion. */
     STANDARD,
 }
 
@@ -72,8 +77,12 @@ internal data class BubbleRuntimeBudget(
     val enabled: Boolean = tier != BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM,
 ) {
     companion object {
+        /** E-ink lightweight B&W floor (`512 MiB`). */
         const val MIN_RAM_BYTES: Long = 512L * 1024L * 1024L
         const val LOW_RAM_BYTES: Long = 1024L * 1024L * 1024L
+
+        /** Standard-edition neural bubble gate (`3686 MiB` = 3.6 GiB, compatible with 4 GiB kernel-carved RAM). */
+        const val STANDARD_MIN_RAM_BYTES: Long = 3686L * 1024L * 1024L
 
         val STANDARD = resolve(totalMemBytes = 4L * LOW_RAM_BYTES, isLowRamDevice = false, einkMode = false)
         val EINK = resolve(totalMemBytes = 2L * LOW_RAM_BYTES, isLowRamDevice = false, einkMode = true)
@@ -85,7 +94,29 @@ internal data class BubbleRuntimeBudget(
             isLowRamDevice: Boolean,
             einkMode: Boolean,
         ): BubbleRuntimeBudget = when {
-            totalMemBytes in 1L until MIN_RAM_BYTES -> BubbleRuntimeBudget(
+            einkMode -> when {
+                totalMemBytes in 1L until MIN_RAM_BYTES -> BubbleRuntimeBudget(
+                    tier = BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM,
+                    maxWorkingSide = 0,
+                    localWorkingSide = 0,
+                    localOnly = true,
+                    allowFullPageRefinement = false,
+                    allowHighResDecodeRegion = false,
+                    allowBackgroundPrescan = false,
+                    enabled = false,
+                )
+                else -> BubbleRuntimeBudget(
+                    tier = BubbleBudgetTier.EINK_ON_DEMAND,
+                    maxWorkingSide = 768,
+                    localWorkingSide = 768,
+                    localOnly = false,
+                    allowFullPageRefinement = true,
+                    allowHighResDecodeRegion = true,
+                    allowBackgroundPrescan = false,
+                    enabled = true,
+                )
+            }
+            isLowRamDevice || (totalMemBytes in 1L until STANDARD_MIN_RAM_BYTES) -> BubbleRuntimeBudget(
                 tier = BubbleBudgetTier.DISABLED_INSUFFICIENT_RAM,
                 maxWorkingSide = 0,
                 localWorkingSide = 0,
@@ -94,26 +125,6 @@ internal data class BubbleRuntimeBudget(
                 allowHighResDecodeRegion = false,
                 allowBackgroundPrescan = false,
                 enabled = false,
-            )
-            isLowRamDevice || (totalMemBytes in MIN_RAM_BYTES until LOW_RAM_BYTES) -> BubbleRuntimeBudget(
-                tier = BubbleBudgetTier.LOW_RAM_LOCAL_ONLY,
-                maxWorkingSide = 256,
-                localWorkingSide = 256,
-                localOnly = true,
-                allowFullPageRefinement = false,
-                allowHighResDecodeRegion = false,
-                allowBackgroundPrescan = false,
-                enabled = true,
-            )
-            einkMode -> BubbleRuntimeBudget(
-                tier = BubbleBudgetTier.EINK_ON_DEMAND,
-                maxWorkingSide = 768,
-                localWorkingSide = 768,
-                localOnly = false,
-                allowFullPageRefinement = true,
-                allowHighResDecodeRegion = true,
-                allowBackgroundPrescan = false,
-                enabled = true,
             )
             else -> BubbleRuntimeBudget(
                 tier = BubbleBudgetTier.STANDARD,
@@ -176,7 +187,8 @@ internal data class BubbleTapHit(
 )
 
 /**
- * Result of 256x256 MicroUNet / classic CV mask prediction over an adaptive square ROI.
+ * Result of dynamic `gridSize x gridSize` (`256` or `320`) MicroUNet / classic CV mask prediction
+ * over an adaptive square ROI, optionally carrying dual-head own-rim probabilities (`rimMask`).
  */
 internal data class NaturalStickerMaskData(
     val mask256: FloatArray,
@@ -184,6 +196,8 @@ internal data class NaturalStickerMaskData(
     val tightEffective: RectF,
     val usedMicroUNet: Boolean,
     val isDarkBubble: Boolean = false,
+    val rimMask: FloatArray? = null,
+    val gridSize: Int = BubbleDetectorNative.MASK_SIDE,
 )
 
 /**
@@ -316,7 +330,7 @@ internal class BubbleDetectionCoordinator(
     internal fun notifyCircuitBrokenIfNeeded() {
         if (circuitBroken.get() && circuitNotified.compareAndSet(false, true)) {
             val message = if (!budget.enabled) {
-                MSG_INSUFFICIENT_RAM
+                if (!einkMode) MSG_INSUFFICIENT_RAM_STANDARD else MSG_INSUFFICIENT_RAM
             } else {
                 MSG_RUNTIME_DEGRADED
             }
@@ -876,9 +890,10 @@ internal class BubbleDetectionCoordinator(
     }
 
     /**
-     * Predicts the 256x256 irregular speech-bubble mask via BubbleMicroUNet (on `standard`
-     * non-low-RAM builds) or the upgraded classic CV fallback kernel (on `eink` / Low-RAM /
-     * missing `.mabm`), returning tight effective page bounds `R_tight`.
+     * Predicts the dynamic `S x S` (`S in {256, 320}`) irregular speech-bubble mask (and optional
+     * dual-head `rimMask`) via BubbleMicroUNet v2/v3 (on `standard` >= 4 GiB devices) or the
+     * classic CV zero-weight fallback kernel (on `eink` / missing `.mabm`), returning tight
+     * effective page bounds `R_tight` with Stage-2 (R6) anchored 2-hop inner-wall expansion.
      */
     suspend fun predictNaturalStickerMask(
         hit: BubbleTapHit,
@@ -897,6 +912,17 @@ internal class BubbleDetectionCoordinator(
         val effH = hit.slotKey.effectiveH
         if (effW <= 0 || effH <= 0) return null
 
+        val activeModelSize = if (shouldUseMicroUNet() &&
+            (BubbleDetectorNative.isMicroUNetLoaded || BubbleDetectorNative.microUNetInputSizeOverrideForTest != null)
+        ) {
+            BubbleDetectorNative.microUNetInputSize.takeIf {
+                it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+            } ?: BubbleDetectorNative.MASK_SIDE
+        } else {
+            BubbleDetectorNative.MASK_SIDE
+        }
+        val minArea = floor(24.0 * (activeModelSize / 256.0) * (activeModelSize / 256.0) + 0.5).toInt()
+
         return withContext(workerDispatcher) {
             val seed = BubbleGeometry.computeStickerSeed(
                 bubble = bubble,
@@ -914,27 +940,28 @@ internal class BubbleDetectionCoordinator(
             )
 
             fun runMaskPass(roiRect: RectF): BubbleMaskPrediction? {
-                val roi256 = renderUncoloredEffectiveRegionFromMemory(
+                val roiBitmap = renderUncoloredEffectiveRegionFromMemory(
                     hit = hit,
                     effectiveRect = roiRect,
-                    outW = BubbleDetectorNative.MASK_SIDE,
-                    outH = BubbleDetectorNative.MASK_SIDE,
+                    outW = activeModelSize,
+                    outH = activeModelSize,
                 ) ?: return null
                 return try {
                     if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
-                    val tapX256 = ((seed.x - roiRect.left) * BubbleDetectorNative.MASK_SIDE / roiRect.width())
-                        .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
-                    val tapY256 = ((seed.y - roiRect.top) * BubbleDetectorNative.MASK_SIDE / roiRect.height())
-                        .coerceIn(0f, (BubbleDetectorNative.MASK_SIDE - 1).toFloat())
-                    val validBounds = BubbleGeometry.computeValidMaskBounds256(
+                    val tapXGrid = ((seed.x - roiRect.left) * activeModelSize / roiRect.width())
+                        .coerceIn(0f, (activeModelSize - 1).toFloat())
+                    val tapYGrid = ((seed.y - roiRect.top) * activeModelSize / roiRect.height())
+                        .coerceIn(0f, (activeModelSize - 1).toFloat())
+                    val validBounds = BubbleGeometry.computeValidMaskBounds(
                         roiRect = roiRect,
                         effectiveW = effW,
                         effectiveH = effH,
+                        modelSize = activeModelSize,
                     )
-                    BubbleDetectorNative.predictBubbleMask256(
-                        roiBitmap256 = roi256,
-                        tapX256 = tapX256,
-                        tapY256 = tapY256,
+                    BubbleDetectorNative.predictBubbleMask(
+                        roiBitmap = roiBitmap,
+                        tapX = tapXGrid,
+                        tapY = tapYGrid,
                         invertLuma = hit.invertLuma,
                         allowModel = shouldUseMicroUNet(),
                         jobEpoch = jobEpoch,
@@ -944,48 +971,59 @@ internal class BubbleDetectionCoordinator(
                         validY1 = validBounds.bottom,
                     )
                 } finally {
-                    if (!roi256.isRecycled) roi256.recycle()
+                    if (!roiBitmap.isRecycled) roiBitmap.recycle()
                 }
             }
 
             try {
                 var pred = runMaskPass(roiEffective) ?: return@withContext null
-                if (pred.area < 24 || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
+                if (pred.area < minArea || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
                     return@withContext null
                 }
 
-                // Stage-2 (R3): If Pass-1 mask hits a non-physical-edge inner wall (<=6 or >=249),
-                // shift 18% & expand 1.46x on single wall (or expand 1.65x & pull 40% toward
-                // bubble center on opposite dual-wall hit), retrying STRICTLY AT MOST ONCE.
-                val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
-                    roiEffective = roiEffective,
-                    minX = pred.minX,
-                    minY = pred.minY,
-                    maxX = pred.maxX,
-                    maxY = pred.maxY,
-                    effectiveW = effW,
-                    effectiveH = effH,
-                    bubbleCenterX = bubble.centerX,
-                    bubbleCenterY = bubble.centerY,
-                )
-                if (expandedRoi != null && !isCircuitBroken && !BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                // Stage-2 (R6): Anchored 2-hop inner-wall hit expansion (hop < 2).
+                // On hop failure, preserve the previous valid prediction instead of discarding the popup.
+                var hop = 0
+                while (hop < MAX_WALL_HIT_EXPANSION_HOPS) {
+                    val curGridSize = pred.gridSize.takeIf {
+                        it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+                    } ?: activeModelSize
+                    val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
+                        roiEffective = roiEffective,
+                        minX = pred.minX,
+                        minY = pred.minY,
+                        maxX = pred.maxX,
+                        maxY = pred.maxY,
+                        effectiveW = effW,
+                        effectiveH = effH,
+                        bubbleCenterX = bubble.centerX,
+                        bubbleCenterY = bubble.centerY,
+                        modelSize = curGridSize,
+                    ) ?: break
+                    if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
+                        return@withContext null
+                    }
                     val retryPred = runMaskPass(expandedRoi)
                     if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                         return@withContext null
                     }
                     if (retryPred == null ||
-                        retryPred.area < 24 ||
+                        retryPred.area < minArea ||
                         retryPred.maxX <= retryPred.minX ||
                         retryPred.maxY <= retryPred.minY
                     ) {
-                        return@withContext null
+                        break
                     }
                     roiEffective = expandedRoi
                     pred = retryPred
+                    hop++
                 }
 
-                val scaleX = roiEffective.width() / BubbleDetectorNative.MASK_SIDE.toFloat()
-                val scaleY = roiEffective.height() / BubbleDetectorNative.MASK_SIDE.toFloat()
+                val finalGridSize = pred.gridSize.takeIf {
+                    it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+                } ?: activeModelSize
+                val scaleX = roiEffective.width() / finalGridSize.toFloat()
+                val scaleY = roiEffective.height() / finalGridSize.toFloat()
                 val tightLeft = (roiEffective.left + pred.minX * scaleX).coerceIn(0f, effW.toFloat())
                 val tightTop = (roiEffective.top + pred.minY * scaleY).coerceIn(0f, effH.toFloat())
                 val tightRight = (roiEffective.left + pred.maxX * scaleX).coerceIn(tightLeft + 1f, effW.toFloat())
@@ -997,6 +1035,8 @@ internal class BubbleDetectionCoordinator(
                     tightEffective = RectF(tightLeft, tightTop, tightRight, tightBottom),
                     usedMicroUNet = pred.usedMicroUNet,
                     isDarkBubble = pred.isDarkBubble || bubble.kind == BubbleKind.INVERTED_DARK,
+                    rimMask = pred.rimMask,
+                    gridSize = finalGridSize,
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1219,13 +1259,16 @@ internal class BubbleDetectionCoordinator(
                 shadow = Bitmap.createBitmap(foreground.width, foreground.height, Bitmap.Config.ARGB_8888)
             }
 
-            // 2. Map expandedEffective into mask256 coordinate space.
+            // 2. Map expandedEffective into dynamic mask grid (`256` or `320`) coordinate space.
+            val gridSide = maskData.gridSize.takeIf {
+                it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+            } ?: BubbleDetectorNative.MASK_SIDE
             val roiW = max(1f, maskData.roiEffective.width())
             val roiH = max(1f, maskData.roiEffective.height())
-            val maskLeft = (expandedEffective.left - maskData.roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiW
-            val maskTop = (expandedEffective.top - maskData.roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiH
-            val maskRight = (expandedEffective.right - maskData.roiEffective.left) * BubbleDetectorNative.MASK_SIDE / roiW
-            val maskBottom = (expandedEffective.bottom - maskData.roiEffective.top) * BubbleDetectorNative.MASK_SIDE / roiH
+            val maskLeft = (expandedEffective.left - maskData.roiEffective.left) * gridSide / roiW
+            val maskTop = (expandedEffective.top - maskData.roiEffective.top) * gridSide / roiH
+            val maskRight = (expandedEffective.right - maskData.roiEffective.left) * gridSide / roiW
+            val maskBottom = (expandedEffective.bottom - maskData.roiEffective.top) * gridSide / roiH
 
             val padPx = placement.padPx
             val guardMarginPx = max(2, (padPx * 0.65f).roundToInt()).coerceAtMost(max(2, padPx))
@@ -1264,6 +1307,8 @@ internal class BubbleDetectionCoordinator(
                 validY0 = validCanvasRect.top,
                 validX1 = validCanvasRect.right,
                 validY1 = validCanvasRect.bottom,
+                rimMask = maskData.rimMask,
+                gridSize = gridSide,
             )
             if (!ok || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                 if (!foreground.isRecycled) foreground.recycle()
@@ -1308,9 +1353,11 @@ internal class BubbleDetectionCoordinator(
 
     companion object {
         const val DEFAULT_CACHE_CAPACITY: Int = 32
+        const val MAX_WALL_HIT_EXPANSION_HOPS: Int = 2
         private const val MAX_HD_DECODE_PIXELS: Long = 4_000_000L
 
         const val MSG_INSUFFICIENT_RAM = "设备可用内存不足，已自动关闭气泡放大"
+        const val MSG_INSUFFICIENT_RAM_STANDARD = "当前设备内存低于 4GB，不支持智能气泡放大"
         const val MSG_OOM_DEGRADED = "内存紧张，已自动关闭气泡放大以保障阅读流畅"
         const val MSG_NATIVE_UNAVAILABLE = "当前设备暂不支持原生气泡检测，已自动关闭气泡放大"
         const val MSG_RUNTIME_DEGRADED = "气泡检测暂时不可用，已自动关闭气泡放大"
@@ -1418,39 +1465,95 @@ internal class BubbleSessionController(
                 px = hit.effectiveX,
                 py = hit.effectiveY,
                 tolerancePx = toleranceEffectivePx,
-            ) ?: return false
-            val idx = cached.indexOf(matched).coerceAtLeast(0)
-            return openPopup(
+            )
+            if (matched != null) {
+                val idx = cached.indexOf(matched).coerceAtLeast(0)
+                return openPopup(
+                    hit = hit,
+                    bubbles = cached,
+                    index = idx,
+                    triggerMode = config.triggerMode,
+                    displayStyle = config.displayStyle,
+                    zoom = config.sanitize().zoom,
+                    needsFullPageRefinement = false,
+                )
+            }
+            return trySingleTapTier2NeuralRescue(
                 hit = hit,
-                bubbles = cached,
-                index = idx,
-                triggerMode = config.triggerMode,
-                displayStyle = config.displayStyle,
-                zoom = config.sanitize().zoom,
-                needsFullPageRefinement = false,
+                config = config,
+                toleranceEffectivePx = toleranceEffectivePx,
+                jobEpoch = null,
             )
         }
 
         val jobEpoch = BubbleDetectorNative.bumpEpoch()
         val localBubbles = coordinator.detectFastRoi(hit, jobEpoch)
-        if (coordinator.isCircuitBroken || localBubbles.isNullOrEmpty()) {
+        if (coordinator.isCircuitBroken) {
             return false
         }
-        val matched = BubbleGeometry.findBubbleAt(
-            bubbles = localBubbles,
-            px = hit.effectiveX,
-            py = hit.effectiveY,
-            tolerancePx = toleranceEffectivePx,
-        ) ?: return false
-        val idx = localBubbles.indexOf(matched).coerceAtLeast(0)
+        val matched = if (!localBubbles.isNullOrEmpty()) {
+            BubbleGeometry.findBubbleAt(
+                bubbles = localBubbles,
+                px = hit.effectiveX,
+                py = hit.effectiveY,
+                tolerancePx = toleranceEffectivePx,
+            )
+        } else {
+            null
+        }
+        if (matched != null && localBubbles != null) {
+            val idx = localBubbles.indexOf(matched).coerceAtLeast(0)
+            return openPopup(
+                hit = hit,
+                bubbles = localBubbles,
+                index = idx,
+                triggerMode = config.triggerMode,
+                displayStyle = config.displayStyle,
+                zoom = config.sanitize().zoom,
+                needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
+            )
+        }
+        return trySingleTapTier2NeuralRescue(
+            hit = hit,
+            config = config,
+            toleranceEffectivePx = toleranceEffectivePx,
+            jobEpoch = jobEpoch,
+        )
+    }
+
+    /**
+     * R8-c single-tap neural-gated Tier-2 text-cluster rescue:
+     * When single-tap misses cached/local candidates in [BubbleDisplayStyle.NATURAL_STICKER] mode
+     * and MicroUNet is available, invokes `detectLocalSeed`, strictly requires `score >= 0.30f`
+     * (admitting Tier-1 `> 0.28` & Tier-2 white-paper text blocks `0.34f` while hard-rejecting
+     * Tier-3 `0.20f` blank-area fallback boxes), and delegates final acceptance to Stage-2/3/4.
+     */
+    private suspend fun trySingleTapTier2NeuralRescue(
+        hit: BubbleTapHit,
+        config: ReaderBubbleConfig,
+        toleranceEffectivePx: Float,
+        jobEpoch: Int?,
+    ): Boolean {
+        if (config.displayStyle != BubbleDisplayStyle.NATURAL_STICKER) return false
+        if (!coordinator.shouldUseMicroUNet() || !coordinator.canUseNativeStickerPipeline()) return false
+        val unetReady = BubbleDetectorNative.isMicroUNetLoaded || coordinator.ensureMicroUNetLoadedIfEligible()
+        if (!unetReady || coordinator.isCircuitBroken) return false
+
+        val rescueEpoch = jobEpoch ?: BubbleDetectorNative.bumpEpoch()
+        val seedCand = coordinator.detectLocalSeed(hit, rescueEpoch)
+        if (coordinator.isCircuitBroken || seedCand == null) return false
+        if (seedCand.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) return false
+        if (seedCand.borderDistanceTo(hit.effectiveX, hit.effectiveY) > toleranceEffectivePx) {
+            return false
+        }
         return openPopup(
             hit = hit,
-            bubbles = localBubbles,
-            index = idx,
+            bubbles = listOf(seedCand),
+            index = 0,
             triggerMode = config.triggerMode,
             displayStyle = config.displayStyle,
             zoom = config.sanitize().zoom,
-            needsFullPageRefinement = coordinator.budget.allowFullPageRefinement,
+            needsFullPageRefinement = false,
         )
     }
 
@@ -2568,6 +2671,7 @@ internal class BubbleSessionController(
     companion object {
         const val MANUAL_ZOOM_BYPASS_THRESHOLD: Float = 1.65f
         const val FIXED_TOGGLE_ZOOM: Float = 2.5f
+        const val SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.30f
         private const val SYNTHETIC_FALLBACK_SCORE_CEILING: Float = 0.24f
     }
 }
