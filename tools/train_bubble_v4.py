@@ -30,6 +30,7 @@ Cleanly imports reusable data, font, synthetic, and metric utilities from
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import ctypes
 import functools
@@ -120,11 +121,11 @@ DEFAULT_V4_SCALE_COUNT = 4811
 DEFAULT_V4_FILE_BYTES = 588078
 
 DEFAULT_TEACHER_SIZE = 512
-DEFAULT_TEACHER_EPOCHS = 12
-DEFAULT_TEACHER_SAMPLES_PER_EPOCH = 12000
+DEFAULT_TEACHER_EPOCHS = 10
+DEFAULT_TEACHER_SAMPLES_PER_EPOCH = 6000
 DEFAULT_STUDENT_EPOCHS = 36
 DEFAULT_QAT_EPOCHS = 4
-DEFAULT_STUDENT_SAMPLES_PER_EPOCH = 26000
+DEFAULT_STUDENT_SAMPLES_PER_EPOCH = 16000
 
 # 3-Gate Anti-Hallucination Constants
 GATE_A_MIN_IOU = 0.82
@@ -3220,28 +3221,26 @@ if HAS_ML_DEPS:
 
         t_size = int(args.teacher_size)
         teacher = ConvNeXtV2TeacherFPN(in_chans=5, out_chans=3, fpn_dim=256, pretrained=True).to(device)
-        grad_ckpt_enabled = False
-        if hasattr(teacher.backbone, "set_grad_checkpointing"):
-            try:
-                teacher.backbone.set_grad_checkpointing(True)
-                grad_ckpt_enabled = True
-            except Exception as exc:
-                print(f"[WARN] Could not enable teacher grad checkpointing: {exc}", flush=True)
         n_params = sum(p.numel() for p in teacher.parameters())
         micro_bs = int(args.teacher_batch_size)
         grad_accum = max(1, int(args.teacher_grad_accum))
+        grad_ckpt_enabled = False
         gpu_desc = str(device)
         if device.type == "cuda":
             props = torch.cuda.get_device_properties(device)
             vram_gb = props.total_memory / (1024.0 ** 3)
             gpu_desc = f"{props.name} ({vram_gb:.1f} GiB)"
-            # Keep effective batch size = 32 while staying comfortably within VRAM on both A100 (40GB) and L4 (24GB).
-            if vram_gb >= 36.0:
-                micro_bs = min(micro_bs, 16)
-                grad_accum = max(1, 32 // max(1, micro_bs))
-            else:
-                micro_bs = min(micro_bs, 8)
-                grad_accum = max(1, 32 // max(1, micro_bs))
+            # Keep effective batch size = 32:
+            # - On A100 (>=36 GiB): micro_bs=16 without grad_ckpt (~20 GiB peak, ~35% faster than grad_ckpt).
+            # - On L4 (<36 GiB): micro_bs=16 with grad_ckpt (~11 GiB peak, much higher throughput than micro_bs=8).
+            micro_bs = min(micro_bs, 16)
+            grad_accum = max(1, 32 // max(1, micro_bs))
+            if vram_gb < 36.0 and hasattr(teacher.backbone, "set_grad_checkpointing"):
+                try:
+                    teacher.backbone.set_grad_checkpointing(True)
+                    grad_ckpt_enabled = True
+                except Exception as exc:
+                    print(f"[WARN] Could not enable teacher grad checkpointing: {exc}", flush=True)
         print(
             f"==> [STAGE 1] Training ConvNeXt-V2-Base Teacher ({n_params / 1e6:.2f}M params) at {t_size}x{t_size} "
             f"on {gpu_desc} (micro_bs={micro_bs}, grad_accum={grad_accum}, eff_bs={micro_bs * grad_accum}, grad_ckpt={grad_ckpt_enabled})...",
@@ -3626,6 +3625,17 @@ if HAS_ML_DEPS:
         ) -> int:
             assert packed_4xSxS_u8.shape == (4, self.size, self.size) and packed_4xSxS_u8.dtype == np.uint8
             blob = zlib.compress(np.ascontiguousarray(packed_4xSxS_u8).tobytes(), level=1)
+            return self.write_compressed(slot, blob, rx0, ry0, span, flags)
+
+        def write_compressed(
+            self,
+            slot: int,
+            blob: bytes,
+            rx0: int,
+            ry0: int,
+            span: int,
+            flags: int,
+        ) -> int:
             self._fh.write(blob)
             nbytes = len(blob)
             self.idx[slot] = (self._offset, nbytes, int(rx0), int(ry0), int(span), int(flags))
@@ -3682,6 +3692,71 @@ if HAS_ML_DEPS:
         def __del__(self) -> None:
             self.close()
 
+    class _RelabelPrepDataset(Dataset):
+        """Parallel CPU worker dataset for Stage 2 Teacher relabeling (overlaps crop+ch4 with GPU BF16)."""
+
+        def __init__(self, samples: List[dict], t_size: int, s_size: int):
+            self.samples = samples
+            self.t_size = int(t_size)
+            self.s_size = int(s_size)
+            self.grid_x_t, self.grid_y_t = v3.get_grid_xy(self.t_size)
+            self._pages: Optional[_PageLRUCache] = None
+
+        def __len__(self) -> int:
+            return len(self.samples)
+
+        def __getitem__(self, slot: int) -> Tuple[np.ndarray, Dict[str, Any]]:
+            if self._pages is None:
+                self._pages = _PageLRUCache(64)
+            item = self.samples[slot]
+            rng = random.Random(SEED * 11003 + slot)
+            page_rgb = self._pages.read_rgb(item["image_path"])
+            rgb_t, gt_t, rim_t, neck_t, txt_t, _bar_t, _enc_t, (rx0, ry0, span) = build_real_crop_v4(
+                item, page_rgb, [], [], rng, out_size=self.t_size, is_train=False, zh_prob=0.0, fixed_scale=1.60
+            )
+            taps = sample_three_stratified_taps(gt_t, txt_t, rng)
+            inps = np.stack(
+                [build_v4_input_5ch(rgb_t, tx, ty, self.grid_x_t, self.grid_y_t, in_channels=5) for tx, ty in taps],
+                axis=0,
+            )  # [3, 5, T, T]
+
+            if self.t_size != self.s_size:
+                g_c = (cv2.resize(gt_t.astype(np.float32), (self.s_size, self.s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
+                rim_s = (cv2.resize(rim_t.astype(np.float32), (self.s_size, self.s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
+                neck_s = (cv2.resize(neck_t.astype(np.float32), (self.s_size, self.s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
+                txt_s = (cv2.resize(txt_t.astype(np.float32), (self.s_size, self.s_size), interpolation=cv2.INTER_LINEAR) >= 0.35).astype(np.uint8)
+                rgb_s = cv2.resize(rgb_t, (self.s_size, self.s_size), interpolation=cv2.INTER_AREA)
+            else:
+                g_c, rim_s, neck_s, txt_s, rgb_s = gt_t, rim_t, neck_t, txt_t, rgb_t
+
+            luma_s = (
+                (
+                    54 * rgb_s[:, :, 0].astype(np.int32)
+                    + 183 * rgb_s[:, :, 1].astype(np.int32)
+                    + 19 * rgb_s[:, :, 2].astype(np.int32)
+                    + 128
+                )
+                >> 8
+            ).astype(np.uint8)
+            text_core = (txt_s & cv2.erode(g_c, v3.get_ellipse_kernel(5, float(self.s_size) / 256.0))).astype(np.uint8)
+            meta = {
+                "slot": slot,
+                "rx0": rx0,
+                "ry0": ry0,
+                "span": span,
+                "g_coarse": g_c,
+                "fallback_rim": rim_s,
+                "page_neck": neck_s,
+                "text_core": text_core,
+                "crop_luma": luma_s,
+            }
+            return inps, meta
+
+    def _relabel_collate_v4(batch: List[Tuple[np.ndarray, Dict[str, Any]]]) -> Tuple[torch.Tensor, List[Dict[str, Any]]]:
+        inps_cat = np.concatenate([b[0] for b in batch], axis=0)
+        metas = [b[1] for b in batch]
+        return torch.from_numpy(inps_cat), metas
+
     @torch.no_grad()
     def run_stage2_relabel_dataset(
         args: argparse.Namespace,
@@ -3690,8 +3765,8 @@ if HAS_ML_DEPS:
         device: torch.device,
     ) -> Tuple[Path, Dict[str, Any]]:
         """
-        Stage 2: Batched 512x512 Teacher BF16 inference with 3 stratified interior taps + 3-Gate
-        anti-hallucination filter over all training balloons, persisted to indexed zlib binary SSD cache.
+        Stage 2: Parallel CPU prep + batched 512x512 Teacher BF16 inference with 3 stratified interior taps +
+        threaded 3-Gate anti-hallucination filter over all training balloons, persisted to indexed zlib binary SSD cache.
         """
         work_dir = Path(args.work_dir)
         cache_dir = Path(args.distill_cache_dir) if args.distill_cache_dir else (Path(args.tmp_dir) / "distill_cache")
@@ -3705,23 +3780,34 @@ if HAS_ML_DEPS:
         teacher.eval()
 
         total_n = len(train_samples) if int(args.max_relabel) <= 0 else min(len(train_samples), int(args.max_relabel))
+        relabel_bs = int(args.relabel_batch_size)
+        if device.type == "cuda":
+            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
+            relabel_bs = max(relabel_bs, 48) if vram_gb >= 36.0 else min(relabel_bs, 36)
+        bs_balloons = max(1, relabel_bs // 3)
+        nw_r = int(args.num_workers)
         print(
             f"==> [STAGE 2] Relabeling {total_n:,} real training balloons via {t_size}x{t_size} Teacher "
-            f"(3 stratified taps + 3-Gate filter -> {s_size}x{s_size} zlib cache at {cache_dir})...",
+            f"(bs_balloons={bs_balloons} [{bs_balloons * 3} imgs], workers={nw_r}, 3-Gate -> {s_size}x{s_size} zlib cache at {cache_dir})...",
             flush=True,
         )
 
         writer = DistillCacheWriter(cache_dir, size=s_size, count=total_n)
-        pages = _PageLRUCache(128)
-        grid_x_t, grid_y_t = v3.get_grid_xy(t_size)
         use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
         amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-        relabel_bs = int(args.relabel_batch_size)
-        if device.type == "cuda":
-            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-            if vram_gb < 36.0:
-                relabel_bs = min(relabel_bs, 24)
-        bs_balloons = max(1, relabel_bs // 3)
+
+        prep_ds = _RelabelPrepDataset(train_samples[:total_n], t_size=t_size, s_size=s_size)
+        loader_kw_r: Dict[str, Any] = {"prefetch_factor": 2} if nw_r > 0 else {}
+        prep_loader = DataLoader(
+            prep_ds,
+            batch_size=bs_balloons,
+            shuffle=False,
+            num_workers=nw_r,
+            pin_memory=(device.type == "cuda"),
+            collate_fn=_relabel_collate_v4,
+            worker_init_fn=_worker_init_v4 if nw_r > 0 else None,
+            **loader_kw_r,
+        )
 
         gate_a_pass_cnt = 0
         gate_b_pass_cnt = 0
@@ -3729,105 +3815,58 @@ if HAS_ML_DEPS:
         gate_c_rim_supp_total = 0
         disagree_px_total = 0
         ignore_px_total = 0
+        done_cnt = 0
+        next_log = 2000
         t0 = time.time()
 
-        pending_inps: List[np.ndarray] = []
-        pending_meta: List[Dict[str, Any]] = []
-
-        def _flush_batch() -> None:
-            nonlocal gate_a_pass_cnt, gate_b_pass_cnt, gate_c_holes_total, gate_c_rim_supp_total
-            nonlocal disagree_px_total, ignore_px_total
-            if not pending_inps:
-                return
-            batch_t = torch.from_numpy(np.stack(pending_inps, axis=0)).to(device, non_blocking=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
-                logits = teacher(batch_t)
-            probs = torch.sigmoid(logits.float())
-            if t_size != s_size:
-                probs = F.interpolate(probs, size=(s_size, s_size), mode="bilinear", align_corners=False)
-            probs_np = probs.cpu().numpy()  # [3*K, 3, S, S]
-
-            for bi, info in enumerate(pending_meta):
-                p3 = probs_np[bi * 3 : (bi + 1) * 3]  # [3, 3, S, S]
-                packed, ginfo = apply_three_gate_filter(
-                    probs_3taps=p3,
-                    g_coarse=info["g_coarse"],
-                    coarse_text_core=info["text_core"],
-                    crop_luma=info["crop_luma"],
-                    page_real_neck=info["page_neck"],
-                    fallback_own_rim=info["fallback_rim"],
-                )
-                flags = (1 if ginfo["gate_a_pass"] else 0) | (2 if ginfo["gate_b_pass"] else 0)
-                writer.write_entry(info["slot"], packed, info["rx0"], info["ry0"], info["span"], flags)
-                gate_a_pass_cnt += int(ginfo["gate_a_pass"])
-                gate_b_pass_cnt += int(ginfo["gate_b_pass"])
-                gate_c_holes_total += int(ginfo["gate_c_holes_filled_px"])
-                gate_c_rim_supp_total += int(ginfo["gate_c_rim_suppressed_px"])
-                disagree_px_total += int(ginfo["disagree_px"])
-                ignore_px_total += int(ginfo["ignore_px"])
-
-            pending_inps.clear()
-            pending_meta.clear()
-
-        for slot in range(total_n):
-            item = train_samples[slot]
-            rng = random.Random(SEED * 11003 + slot)
-            page_rgb = pages.read_rgb(item["image_path"])
-            rgb_t, gt_t, rim_t, neck_t, txt_t, _bar_t, _enc_t, (rx0, ry0, span) = build_real_crop_v4(
-                item, page_rgb, [], [], rng, out_size=t_size, is_train=False, zh_prob=0.0, fixed_scale=1.60
+        def _post_one(task: Tuple[np.ndarray, Dict[str, Any]]) -> Tuple[Dict[str, Any], bytes, int, Dict[str, Any]]:
+            p3, info = task
+            packed, ginfo = apply_three_gate_filter(
+                probs_3taps=p3,
+                g_coarse=info["g_coarse"],
+                coarse_text_core=info["text_core"],
+                crop_luma=info["crop_luma"],
+                page_real_neck=info["page_neck"],
+                fallback_own_rim=info["fallback_rim"],
             )
-            taps = sample_three_stratified_taps(gt_t, txt_t, rng)
-            for tx, ty in taps:
-                pending_inps.append(build_v4_input_5ch(rgb_t, tx, ty, grid_x_t, grid_y_t, in_channels=5))
+            flags = (1 if ginfo["gate_a_pass"] else 0) | (2 if ginfo["gate_b_pass"] else 0)
+            blob = zlib.compress(np.ascontiguousarray(packed).tobytes(), level=1)
+            return info, blob, flags, ginfo
 
-            # Resize coarse GT / text core / luma / real neck to student size S
-            if t_size != s_size:
-                g_c = (cv2.resize(gt_t.astype(np.float32), (s_size, s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
-                rim_s = (cv2.resize(rim_t.astype(np.float32), (s_size, s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
-                neck_s = (cv2.resize(neck_t.astype(np.float32), (s_size, s_size), interpolation=cv2.INTER_LINEAR) >= 0.5).astype(np.uint8)
-                txt_s = (cv2.resize(txt_t.astype(np.float32), (s_size, s_size), interpolation=cv2.INTER_LINEAR) >= 0.35).astype(np.uint8)
-                rgb_s = cv2.resize(rgb_t, (s_size, s_size), interpolation=cv2.INTER_AREA)
-            else:
-                g_c, rim_s, neck_s, txt_s, rgb_s = gt_t, rim_t, neck_t, txt_t, rgb_t
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch_t, metas in prep_loader:
+                batch_dev = batch_t.to(device, non_blocking=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    logits = teacher(batch_dev)
+                probs = torch.sigmoid(logits.float())
+                if t_size != s_size:
+                    probs = F.interpolate(probs, size=(s_size, s_size), mode="bilinear", align_corners=False)
+                probs_np = probs.cpu().numpy()  # [3*K, 3, S, S]
 
-            luma_s = (
-                (
-                    54 * rgb_s[:, :, 0].astype(np.int32)
-                    + 183 * rgb_s[:, :, 1].astype(np.int32)
-                    + 19 * rgb_s[:, :, 2].astype(np.int32)
-                    + 128
-                )
-                >> 8
-            ).astype(np.uint8)
-            text_core = (txt_s & cv2.erode(g_c, v3.get_ellipse_kernel(5, float(s_size) / 256.0))).astype(np.uint8)
+                tasks = [(probs_np[bi * 3 : (bi + 1) * 3], info) for bi, info in enumerate(metas)]
+                for info, blob, flags, ginfo in pool.map(_post_one, tasks):
+                    writer.write_compressed(info["slot"], blob, info["rx0"], info["ry0"], info["span"], flags)
+                    gate_a_pass_cnt += int(ginfo["gate_a_pass"])
+                    gate_b_pass_cnt += int(ginfo["gate_b_pass"])
+                    gate_c_holes_total += int(ginfo["gate_c_holes_filled_px"])
+                    gate_c_rim_supp_total += int(ginfo["gate_c_rim_suppressed_px"])
+                    disagree_px_total += int(ginfo["disagree_px"])
+                    ignore_px_total += int(ginfo["ignore_px"])
+                    done_cnt += 1
 
-            pending_meta.append(
-                {
-                    "slot": slot,
-                    "rx0": rx0,
-                    "ry0": ry0,
-                    "span": span,
-                    "g_coarse": g_c,
-                    "fallback_rim": rim_s,
-                    "page_neck": neck_s,
-                    "text_core": text_core,
-                    "crop_luma": luma_s,
-                }
-            )
-            if len(pending_meta) >= bs_balloons:
-                _flush_batch()
-            if (slot + 1) % 2000 == 0 or (slot + 1) == total_n:
-                dt = time.time() - t0
-                rate = (slot + 1) / max(1e-3, dt)
-                print(
-                    f"    [RELABEL] {slot + 1:,}/{total_n:,} ({rate:.1f} balloons/s) | "
-                    f"GateA={100.0 * gate_a_pass_cnt / (slot + 1):.1f}% GateB={100.0 * gate_b_pass_cnt / (slot + 1):.1f}%",
-                    flush=True,
-                )
+                if done_cnt >= next_log or done_cnt == total_n:
+                    dt = time.time() - t0
+                    rate = done_cnt / max(1e-3, dt)
+                    print(
+                        f"    [RELABEL] {done_cnt:,}/{total_n:,} ({rate:.1f} balloons/s, {dt:.0f}s) | "
+                        f"GateA={100.0 * gate_a_pass_cnt / max(1, done_cnt):.1f}% GateB={100.0 * gate_b_pass_cnt / max(1, done_cnt):.1f}%",
+                        flush=True,
+                    )
+                    while next_log <= done_cnt:
+                        next_log += 2000
 
-        _flush_batch()
         total_bytes = writer.close()
-        del teacher
+        del teacher, prep_loader, prep_ds
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -4476,6 +4515,8 @@ if HAS_ML_DEPS:
         golden_path = work_dir / "manga-bubble-mask-golden.json"
 
         model = BubbleMicroUNetV4(spec).to(device)
+        if device.type == "cuda":
+            model = model.to(memory_format=torch.channels_last)
         ema_model = copy.deepcopy(model).to(device)
         for p in ema_model.parameters():
             p.requires_grad_(False)
@@ -4484,7 +4525,7 @@ if HAS_ML_DEPS:
         if bs <= 0:
             if device.type == "cuda":
                 vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-                bs = 40 if vram_gb >= 36.0 else (20 if vram_gb >= 20.0 else 12)
+                bs = 44 if vram_gb >= 36.0 else (24 if vram_gb >= 20.0 else 12)
             else:
                 bs = 8
 
@@ -4567,7 +4608,10 @@ if HAS_ML_DEPS:
 
             for batch in train_loader:
                 inp_a, inp_b, has_pair, soft3, w1, bar1, is_neg, _is_dist = batch
-                inp_a = inp_a.to(device, non_blocking=True)
+                if device.type == "cuda":
+                    inp_a = inp_a.to(device, memory_format=torch.channels_last, non_blocking=True)
+                else:
+                    inp_a = inp_a.to(device, non_blocking=True)
                 soft3 = soft3.to(device, non_blocking=True)
                 w1 = w1.to(device, non_blocking=True)
                 bar1 = bar1.to(device, non_blocking=True)
@@ -4578,7 +4622,10 @@ if HAS_ML_DEPS:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                     logits_a, aux_a = model(inp_a, return_aux=True)
                     if pair_idx.numel() > 0:
-                        inp_b_sel = inp_b[pair_idx.cpu()].to(device, non_blocking=True)
+                        if device.type == "cuda":
+                            inp_b_sel = inp_b[pair_idx.cpu()].to(device, memory_format=torch.channels_last, non_blocking=True)
+                        else:
+                            inp_b_sel = inp_b[pair_idx.cpu()].to(device, non_blocking=True)
                         logits_b, aux_b = model(inp_b_sel, return_aux=True)
                     else:
                         logits_b, aux_b = None, None
@@ -4620,7 +4667,7 @@ if HAS_ML_DEPS:
                     )
 
             # Evaluate EMA model every epoch (or full suite at key epochs + every QAT epoch)
-            eval_full = (ep >= qat_start_ep) or (ep % 3 == 0) or (ep == 1) or (ep == epochs)
+            eval_full = (ep >= qat_start_ep) or (ep % 4 == 0) or (ep == 1) or (ep == epochs)
             if eval_full:
                 ep_m = evaluate_full_v4_suite(ema_model, val_loaders, device, use_neck_cut=True)
             else:
@@ -4673,6 +4720,7 @@ if HAS_ML_DEPS:
             ema_model.load_state_dict(best_ckpt["state_dict"])
 
         ema_model.enable_qat(False)
+        ema_model = ema_model.to(memory_format=torch.contiguous_format)
         v3.recalibrate_bn_stats(ema_model, train_loader, device, max_batches=40)
         bn_recalibrated = True
         torch.save(
@@ -5135,6 +5183,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     spec = arch4_spec_from_args(args)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     print(f"==> [INIT] BubbleMicroUNet v4 pipeline stage={args.stage} device={device} spec={spec.to_header_dict()}", flush=True)
 
     hf_token = v3.load_hf_token()
