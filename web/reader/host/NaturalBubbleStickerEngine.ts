@@ -27,19 +27,13 @@ import {
 /**
  * Thin geometric coordinator for natural speech-bubble sticker synthesis.
  *
- * All pixel-level CV & neural algorithms (Stage-1, MicroUNet v2/v3 dual-head
- * inference, Stage-3 barrier neck-cut / R7-R9 geodesic extension / Guardrail-A /
- * anti-sieve gating, Stage-4 Fast Guided Filter r=4 + Guardrail B-1 r=1 rescue +
- * Guardrail B-2 fgFloor + R10 spike-shaving + AA-preserving hole fill, and 3-pass
- * O(1) contour drop-shadow) execute 100% inside single-source `bubble_core.wasm`.
+ * All pixel-level CV & neural algorithms (Stage-1, MicroUNet v2/v3/v4 inference,
+ * Stage-3 barrier/neck-wall cut / R7-R9 geodesic extension / Guardrail-A /
+ * anti-sieve gating, Stage-4 Fast Guided Filter r=4 + Guardrail B-1/B-2 + R10
+ * spike-shaving + AA-preserving hole fill, and 3-pass contour shadow) run in `bubble_core.wasm`.
  *
- * This module retains ONLY:
- * - Stage-2 ROI framing (`computeNaturalStickerRoi` with `Rev441-P1-3` tap-in-target
- *   guard & R2/R3 rules), dynamic `modelSize in {256, 320}` valid-bounds mapping,
- *   and `R6` anchored inner-wall expansion (`1.60x` anchored at `±0.14*oldSpan`,
- *   dual-wall `1.72x` + `40%` center pull, up to 2 hops).
- * - Thin foreground-only Web color-filter / RGBA tint parity (`Rev44-P1-2`) and
- *   bilinear fallback downsampling when a `320x320` ROI falls back to the classic `256x256` kernel.
+ * This module retains ONLY Stage-2 ROI framing (`modelSize in {256, 320, 384}` + `R6`
+ * 2-hop expansion), foreground color filters (`Rev44-P1-2`), and bilinear `S -> 256` fallback downsampling.
  */
 
 export interface StickerRgbaTint {
@@ -65,7 +59,7 @@ export interface NaturalStickerRoi {
     /** Tap seed mapped into [0, modelSize - 1] model coordinates. */
     tapModelX: number;
     tapModelY: number;
-    /** Active model grid side (`256` or `320`). */
+    /** Active model grid side (`256`, `320`, or `384`). */
     modelSize?: number;
     /** Natural page dimensions for physical-border vs inner-wall detection. */
     pageWidth?: number;
@@ -106,6 +100,7 @@ export interface NaturalStickerRenderInput {
     /** Optional cached probability maps from a prior pass on the same ROI. */
     cachedProbSticker?: Float32Array | null;
     cachedProbRim?: Float32Array | null;
+    cachedProbNeckWall?: Float32Array | null;
     cachedGridSize?: number;
     cachedUsedNeural?: boolean;
     /** When true, inner-wall hit returns `expandRoi` instead of finishing HD render (max 2 hops). */
@@ -132,6 +127,7 @@ export interface NaturalStickerRenderOutput {
     gridSize: number;
     probSticker: Float32Array;
     probRim: Float32Array | null;
+    probNeckWall?: Float32Array | null;
     /** Stage-3 cleaned probability map (out-of-page & foreign neighbors zeroed). */
     cleanedSticker?: Float32Array;
     /** Present only when Stage-2 R6 detects an inner-wall hit and requests an expanded ROI hop. */
@@ -151,16 +147,12 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function normalizeModelSize(size: number | undefined): number {
-    return size === 320 ? 320 : MABM_INPUT_SIZE;
+    return size === 384 ? 384 : size === 320 ? 320 : MABM_INPUT_SIZE;
 }
 
 /**
- * Computes the square framing ROI (`scaleMul = 1.48`, supporting `modelSize in {256, 320}`)
- * with Stage-2 R2/R3 rules AND `Rev441-P1-3` stale-tap guard:
- * - `tapPoint` must fall within `bubbleRect` expanded by `margin = max(16, min(w, h) * 0.20)`
- *   to participate in giant-candidate center pull (`0.55`) or seed override; stale coordinates
- *   far outside `bubbleRect` cleanly fall back to `bubbleCenter`.
- * - Non-giant bubble interior taps apply gentle inward pull `0.70 * tap + 0.30 * bubbleCenter`.
+ * Computes square framing ROI (`scaleMul = 1.48`, `modelSize in {256, 320, 384}`) with
+ * Stage-2 R2/R3 rules and `Rev441-P1-3` stale-tap guard (`margin = max(16, min(w, h) * 0.20)`).
  */
 export function computeNaturalStickerRoi(
     bubbleRect: BubbleRect,
@@ -259,10 +251,7 @@ export function computeNaturalStickerRoi(
     };
 }
 
-/**
- * Computes the valid in-page pixel rectangle `[validX0..validX1) x [validY0..validY1)`
- * inside the `size x size` (`256` or `320`) model grid from the square ROI and clipped HD crop.
- */
+/** Valid in-page rect `[validX0..validX1) x [validY0..validY1)` inside `256`/`320`/`384` grid. */
 export function computeModelValidPageBounds(
     roi: NaturalStickerRoi,
     size = roi.modelSize ?? MABM_INPUT_SIZE,
@@ -313,12 +302,8 @@ export function detectInnerWallHit(
 }
 
 /**
- * Stage-2 (`R6`, 1:1 with Android `BubbleGeometry.computeExpandedRoiOnWallHit`):
- * Anchored inner-wall hit expansion supporting `modelSize in {256, 320}`:
- * - Single-wall hit: expands `1.60x` and anchors the non-hit mask edge at `maskEdge ± 0.14 * oldSpan`.
- * - Opposite dual-wall hit (`left && right` or `top && bottom`): expands `1.72x` and pulls
- *   that axis's center `40%` toward `bubbleCenter` (`0.60 * roiCenter + 0.40 * bubbleCenter`).
- * - Returns `null` when no non-physical inner wall was hit or no expansion/recenter is possible.
+ * Stage-2 (`R6`): Anchored inner-wall expansion (`modelSize in {256, 320, 384}`):
+ * single-wall `1.60x` anchored at `±0.14 * oldSpan`; dual-wall `1.72x` + `40%` center pull.
  */
 export function computeExpandedNaturalStickerRoi(
     roi: NaturalStickerRoi,
@@ -599,10 +584,7 @@ function zeroFourCorners(rgba: Uint8ClampedArray, width: number, height: number)
     zeroAt(width * height - 1);
 }
 
-/**
- * Bilinear pixel-center downsampler used when a `320x320` (`arch=3`) model ROI falls
- * back to the classic `256x256` WASM kernel, preventing stride-mismatch skewing.
- */
+/** Bilinear pixel-center downsampler for `320`/`384 -> 256` classic WASM fallback. */
 export function downsampleSquareRgba(
     src: Uint8ClampedArray | Uint8Array,
     srcSize: number,
@@ -811,16 +793,22 @@ export function renderNaturalBubbleSticker(
     }
 
     const inputGridSize =
-        roi.modelSize === 320 || (roi.modelSize === undefined && modelRgba.byteLength === 320 * 320 * 4)
-            ? 320
-            : MABM_INPUT_SIZE;
+        roi.modelSize === 384 || (roi.modelSize === undefined && modelRgba.byteLength === 384 * 384 * 4)
+            ? 384
+            : roi.modelSize === 320 || (roi.modelSize === undefined && modelRgba.byteLength === 320 * 320 * 4)
+              ? 320
+              : MABM_INPUT_SIZE;
     if (modelRgba.byteLength < inputGridSize * inputGridSize * 4) {
         return null;
     }
 
     const loadedGrid = wasm.modelInputSize();
+    const loadedInChannels = wasm.modelInChannels();
+    const loadedArchId = wasm.modelArchId();
     const hasUsableNeuralModel =
-        (loadedGrid === 256 || loadedGrid === 320) && loadedGrid === inputGridSize;
+        (loadedGrid === 256 || loadedGrid === 320 || loadedGrid === 384) &&
+        loadedGrid === inputGridSize &&
+        (loadedInChannels === 4 || loadedInChannels === 5);
 
     let gridSize = inputGridSize;
     let activeModelRgba: Uint8ClampedArray | Uint8Array = modelRgba;
@@ -835,19 +823,22 @@ export function renderNaturalBubbleSticker(
             activeTapX = clamp(roi.tapModelX * scale, 0, MABM_INPUT_SIZE - 1);
             activeTapY = clamp(roi.tapModelY * scale, 0, MABM_INPUT_SIZE - 1);
             gridSize = MABM_INPUT_SIZE;
-            activeRoi = {
-                ...roi,
-                modelSize: MABM_INPUT_SIZE,
-                tapModelX: activeTapX,
-                tapModelY: activeTapY,
-            };
+            activeRoi = { ...roi, modelSize: MABM_INPUT_SIZE, tapModelX: activeTapX, tapModelY: activeTapY };
         }
         return computeModelValidPageBounds(activeRoi, MABM_INPUT_SIZE);
     };
 
     let probSticker: Float32Array;
     let probRim: Float32Array | null = null;
+    let probNeckWall: Float32Array | null = null;
     let usedNeuralModel = false;
+    const runClassicFallback = (): Float32Array => {
+        const classicValid = switchToClassic256Grid();
+        probRim = null;
+        probNeckWall = null;
+        usedNeuralModel = false;
+        return wasm.classicFallbackMaskClipped(activeModelRgba, activeTapX, activeTapY, classicValid, false);
+    };
 
     if (
         input.cachedProbSticker &&
@@ -855,12 +846,17 @@ export function renderNaturalBubbleSticker(
         input.cachedProbSticker.length === gridSize * gridSize &&
         hasOnlyFiniteValues(input.cachedProbSticker)
     ) {
+        const planeN = gridSize * gridSize;
         probSticker = input.cachedProbSticker;
         probRim =
-            input.cachedProbRim &&
-            input.cachedProbRim.length === gridSize * gridSize &&
-            hasOnlyFiniteValues(input.cachedProbRim)
+            input.cachedProbRim && input.cachedProbRim.length === planeN && hasOnlyFiniteValues(input.cachedProbRim)
                 ? input.cachedProbRim
+                : null;
+        probNeckWall =
+            input.cachedProbNeckWall &&
+            input.cachedProbNeckWall.length === planeN &&
+            hasOnlyFiniteValues(input.cachedProbNeckWall)
+                ? input.cachedProbNeckWall
                 : null;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (
@@ -880,46 +876,47 @@ export function renderNaturalBubbleSticker(
                 : null;
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (hasUsableNeuralModel) {
-        const tensor = wasm.buildMicroUNetInputRgba(activeModelRgba, gridSize, activeTapX, activeTapY, false);
-        const dual = wasm.forwardDual(tensor);
-        if (hasOnlyFiniteValues(dual.sticker) && (!dual.ownRim || hasOnlyFiniteValues(dual.ownRim))) {
-            probSticker = dual.sticker;
-            probRim = dual.ownRim;
-            usedNeuralModel = true;
+        if (loadedInChannels === 5 || loadedArchId === 4) {
+            const tensor = wasm.buildMicroUNetInputRgbaV4(activeModelRgba, gridSize, loadedInChannels, activeTapX, activeTapY, false);
+            const v4 = wasm.forwardV4(tensor);
+            if (
+                hasOnlyFiniteValues(v4.sticker) &&
+                (!v4.ownRim || hasOnlyFiniteValues(v4.ownRim)) &&
+                (!v4.neckWall || hasOnlyFiniteValues(v4.neckWall))
+            ) {
+                probSticker = v4.sticker;
+                probRim = v4.ownRim;
+                probNeckWall = v4.neckWall;
+                usedNeuralModel = true;
+            } else {
+                probSticker = runClassicFallback();
+            }
         } else {
-            const classicValid = switchToClassic256Grid();
-            probSticker = wasm.classicFallbackMaskClipped(
-                activeModelRgba,
-                activeTapX,
-                activeTapY,
-                classicValid,
-                false,
-            );
-            probRim = null;
-            usedNeuralModel = false;
+            const tensor = wasm.buildMicroUNetInputRgba(activeModelRgba, gridSize, activeTapX, activeTapY, false);
+            const dual = wasm.forwardDual(tensor);
+            if (hasOnlyFiniteValues(dual.sticker) && (!dual.ownRim || hasOnlyFiniteValues(dual.ownRim))) {
+                probSticker = dual.sticker;
+                probRim = dual.ownRim;
+                usedNeuralModel = true;
+            } else {
+                probSticker = runClassicFallback();
+            }
         }
     } else {
-        const classicValid = switchToClassic256Grid();
-        probSticker = wasm.classicFallbackMaskClipped(
-            activeModelRgba,
-            activeTapX,
-            activeTapY,
-            classicValid,
-            false,
-        );
-        probRim = null;
-        usedNeuralModel = false;
+        probSticker = runClassicFallback();
     }
 
     const stage3Valid = computeModelValidPageBounds(activeRoi, gridSize);
     const stage3Margin = Math.max(2, Math.round((3 * gridSize) / 256));
-    const stage3 = wasm.extractTightBubbleBoundsClipped({
+    const stage3Params = {
         probSticker,
         probRim,
+        probOwnRim: probRim,
+        probNeckWall,
         guideRgba: activeModelRgba,
         size: gridSize,
         invertLuma: false,
-        isDarkBubble: input.bubbleKind === 'dark' ? 1 : 2,
+        isDarkBubble: (input.bubbleKind === 'dark' ? 1 : 2) as 1 | 2,
         tapX: activeTapX,
         tapY: activeTapY,
         probThreshold: 0.45,
@@ -929,7 +926,11 @@ export function renderNaturalBubbleSticker(
         validY0: stage3Valid.validY0,
         validX1: stage3Valid.validX1,
         validY1: stage3Valid.validY1,
-    });
+    };
+    const stage3 =
+        probNeckWall !== null || (usedNeuralModel && (loadedArchId === 4 || loadedInChannels === 5))
+            ? wasm.extractTightBoundsV4(stage3Params)
+            : wasm.extractTightBubbleBoundsClipped(stage3Params);
 
     const minArea = Math.floor(24 * (gridSize / 256) * (gridSize / 256) + 0.5);
     const stage3Accepted = Boolean(
@@ -985,6 +986,7 @@ export function renderNaturalBubbleSticker(
                 gridSize,
                 probSticker,
                 probRim,
+                probNeckWall,
                 expandRoi,
             };
         }
@@ -1129,6 +1131,7 @@ export function renderNaturalBubbleSticker(
         gridSize,
         probSticker,
         probRim,
+        probNeckWall,
         cleanedSticker: stage3.cleanedSticker,
     };
 }

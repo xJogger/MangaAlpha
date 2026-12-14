@@ -14,7 +14,7 @@ import {
 
 /**
  * Controlled same-origin static asset loader for MangaAlpha's bubble magnifier:
- *   - `'./models/bubble_micro_unet_v2.mabm'` (dynamic `arch=2` / `arch=3` weights)
+ *   - `'./models/bubble_micro_unet_v2.mabm'` (dynamic `arch=2` / `arch=3` / `arch=4` weights)
  *   - `'./models/bubble_core.wasm'` (single-source C++17 WASM SIMD128 engine)
  *
  * Security & invariant boundary (§6.9):
@@ -95,7 +95,7 @@ export function getLoadedBubbleModelBytes(): Uint8Array | null {
     return cachedModelBytes;
 }
 
-/** Returns parsed header metadata (`archId`, `inputSize`, `outChannels`, etc.) for the loaded `.mabm`, or `null`. */
+/** Returns parsed header metadata (`archId`, `inputSize`, `inChannels`, `outChannels`, `quantMode`, etc.) for the loaded `.mabm`, or `null`. */
 export function getLoadedBubbleModelHeader(): MabmHeaderInfo | null {
     return cachedModelHeader;
 }
@@ -106,7 +106,7 @@ export function getLoadedBubbleWasmBytes(): Uint8Array | null {
 }
 
 /**
- * Loads and dynamically header-validates the static `.mabm` model asset (`arch=2` or `arch=3`)
+ * Loads and dynamically header-validates the static `.mabm` model asset (`arch=2`, `arch=3`, or `arch=4`)
  * once per process. Never accepts a URL argument; always resolves safely to `Uint8Array | null`.
  */
 export function loadBubbleModelAsset(): Promise<Uint8Array | null> {

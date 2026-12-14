@@ -449,8 +449,8 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
   assert.match(
     buildReaderSh,
-    /bubble_micro_unet_v2\.mabm[\s\S]{0,600}?arch_id\s+not\s+in\s+\(2,\s*3\)[\s\S]{0,3000}?zlib\.crc32/,
-    'scripts/build-reader.sh must dynamically validate arch=2/3 MABM header & CRC32'
+    /bubble_micro_unet_v2\.mabm[\s\S]{0,600}?arch_id\s+not\s+in\s+\(2,\s*3,\s*4\)[\s\S]{0,5000}?zlib\.crc32/,
+    'scripts/build-reader.sh must dynamically validate arch=2/3/4 MABM header & CRC32'
   );
   assert.match(
     buildReaderSh,
@@ -555,6 +555,19 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         /ma_detect_bubbles_rgba_with_context[\s\S]{0,600}?ma_detect_local_seed_rgba_ex/,
         'BubbleCoreWasm.ts must bind context-aware WASM detection exports for referencePageArea & physicalEdgeMask'
       );
+      for (const v2Export of [
+        'ma_unet_model_in_channels',
+        'ma_unet_build_input_rgba_v4',
+        'ma_compute_corner_safe_geodesic_ch4',
+        'ma_unet_forward_v4',
+        'ma_stage3_extract_tight_bounds_v4',
+      ]) {
+        assert.equal(
+          codeOnly.includes(v2Export),
+          true,
+          `BubbleCoreWasm.ts must bind ABI v2 export ${v2Export}`
+        );
+      }
       const wasmForbidden = [
         'XMLHttpRequest',
         'requestManager.requestImage',
@@ -813,12 +826,28 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     stickerEngineSrc,
-    /wasm\.extractTightBubbleBoundsClipped\s*\([\s\S]{0,6000}?wasm\.applyGuidedStickerCutoutDualClipped\s*\(/,
-    'renderNaturalBubbleSticker must delegate Stage-3 & Stage-4 to BubbleCoreWasm'
+    /wasm\.extractTightBoundsV4\s*\([\s\S]{0,600}?wasm\.extractTightBubbleBoundsClipped\s*\([\s\S]{0,6000}?wasm\.applyGuidedStickerCutoutDualClipped\s*\(/,
+    'renderNaturalBubbleSticker must delegate Stage-3 (v4/v3) & Stage-4 to BubbleCoreWasm'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /wasm\.buildMicroUNetInputRgbaV4\s*\([\s\S]{0,400}?wasm\.forwardV4\s*\(/,
+    'renderNaturalBubbleSticker must route inChannels=5 / arch=4 models through buildMicroUNetInputRgbaV4 + forwardV4'
   );
 
   // Hardware/WASM SIMD admission gate in Types + QuickControl + Settings + Magnifier + SpinnerImage
   const typesCodeOnly = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'BubbleDetectorTypes.ts'), 'utf8'));
+  assert.match(typesCodeOnly, /MABM_ARCH_V4_ID\s*=\s*4\b/, 'BubbleDetectorTypes.ts must define MABM_ARCH_V4_ID = 4');
+  assert.match(
+    typesCodeOnly,
+    /MABM_MAX_INPUT_SIZE\s*=\s*384\b/,
+    'BubbleDetectorTypes.ts must define MABM_MAX_INPUT_SIZE = 384'
+  );
+  assert.match(
+    typesCodeOnly,
+    /export\s+function\s+computeArch4MabmParamCounts\s*\(/,
+    'BubbleDetectorTypes.ts must export computeArch4MabmParamCounts'
+  );
   assert.match(
     typesCodeOnly,
     /0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,\s*1,\s*5,\s*1,\s*96,\s*0,\s*1,\s*123,\s*3,\s*2,\s*1,\s*0,\s*10,\s*10,\s*1,\s*8,\s*0,\s*65,\s*0,\s*253,\s*15,\s*253,\s*98,\s*11/,
@@ -1138,6 +1167,11 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
     'docs/INVARIANTS.md §6.9 must document unified R2-hardening computeStickerSeed 4-branch contract'
   );
+  assert.match(
+    section69,
+    /arch=4[\s\S]*?BUBBLE_MABM_MAX_INPUT_SIZE\s*=\s*384[\s\S]*?bubbleComputeCornerSafeGeodesicCh4[\s\S]*?Tiny 4-Head MHSA[\s\S]*?W8A32[\s\S]*?probNeckWall[\s\S]*?384 -> 256/,
+    'docs/INVARIANTS.md §6.9 must document v4.5.0 arch=4, BUBBLE_MABM_MAX_INPUT_SIZE=384, ch4 geodesic, Tiny 4-Head MHSA, W8A32, probNeckWall, and 384->256 fallback'
+  );
 
   assert.match(
     section611,
@@ -1153,6 +1187,11 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     section611,
     /arch=3[\s\S]*?R6[\s\S]*?R8-a\/c[\s\S]*?Rev441-P1-4/,
     'docs/INVARIANTS.md §6.11 must document dynamic arch=3, R6, R8-a/c, and Rev441-P1-4'
+  );
+  assert.match(
+    section611,
+    /arch=4[\s\S]*?BUBBLE_MABM_MAX_INPUT_SIZE\s*=\s*384[\s\S]*?Tiny 4-Head MHSA[\s\S]*?bubbleComputeCornerSafeGeodesicCh4[\s\S]*?probNeckWall[\s\S]*?W8A32[\s\S]*?384 -> 256/,
+    'docs/INVARIANTS.md §6.11 must document v4.5.0 arch=4, BUBBLE_MABM_MAX_INPUT_SIZE=384, Tiny 4-Head MHSA, ch4 geodesic, probNeckWall, W8A32, and 384->256 fallback'
   );
   assert.match(
     section611,

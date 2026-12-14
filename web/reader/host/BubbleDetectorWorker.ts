@@ -29,10 +29,10 @@ import type { ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
  * Worker entry point backed 100% by single-source `bubble_core.wasm` (C++17 + WASM SIMD128).
  *
  * All pixel-heavy work — Stage-1 full-page/local detection AND Stage-2/3/4
- * BubbleMicroUNet v2/v3 dual-head natural cutout sticker synthesis (including
- * Fast Guided Filter, Guardrail A/B, R10 spike-shaving, hole fill, and 3-pass
- * O(1) contour drop shadow) — executes off the main thread and transfers plain
- * straight-alpha RGBA ArrayBuffers back to the main thread with zero copy.
+ * BubbleMicroUNet v2/v3/v4 natural cutout sticker synthesis (including
+ * Fast Guided Filter, Guardrail A/B, v4 semantic neck-wall cut, R10 spike-shaving,
+ * hole fill, and 3-pass O(1) contour drop shadow) — executes off the main thread
+ * and transfers plain straight-alpha RGBA ArrayBuffers back to the main thread with zero copy.
  */
 
 export interface BubbleWorkerInitWasmRequest {
@@ -149,6 +149,7 @@ let serialChain: Promise<void> = Promise.resolve();
 interface CachedProbEntry {
     probSticker: Float32Array;
     probRim: Float32Array | null;
+    probNeckWall: Float32Array | null;
     gridSize: number;
     usedNeuralModel: boolean;
 }
@@ -169,12 +170,13 @@ function putCachedProb(
     key: string | undefined,
     probSticker: Float32Array,
     probRim: Float32Array | null,
+    probNeckWall: Float32Array | null,
     gridSize: number,
     usedNeuralModel: boolean,
 ): void {
     if (!key) return;
     probCache.delete(key);
-    probCache.set(key, { probSticker, probRim, gridSize, usedNeuralModel });
+    probCache.set(key, { probSticker, probRim, probNeckWall, gridSize, usedNeuralModel });
     while (probCache.size > MAX_PROB_CACHE) {
         const oldest = probCache.keys().next().value;
         if (oldest === undefined) break;
@@ -188,12 +190,8 @@ function loadPendingModelIntoWasm(wasm: BubbleCoreWasm): void {
     pendingModelBuffer = null;
     const info = wasm.loadModel(buf);
     if (info.loaded) {
-        // Invalidate fallback-only cached masks now that neural weights are ready.
-        for (const [key, entry] of probCache.entries()) {
-            if (!entry.usedNeuralModel || entry.gridSize !== info.inputSize) {
-                probCache.delete(key);
-            }
-        }
+        // Invalidate stale cached masks whenever a new neural model (arch=2/3/4) is loaded.
+        probCache.clear();
     }
 }
 
@@ -296,6 +294,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                     shadowEnabled: request.shadowEnabled,
                     cachedProbSticker: cached?.probSticker ?? null,
                     cachedProbRim: cached?.probRim ?? null,
+                    cachedProbNeckWall: cached?.probNeckWall ?? null,
                     cachedGridSize: cached?.gridSize,
                     cachedUsedNeural: cached?.usedNeuralModel ?? false,
                     allowExpand: request.allowExpand,
@@ -311,6 +310,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 request.cacheKey,
                 rendered.probSticker,
                 rendered.probRim,
+                rendered.probNeckWall ?? null,
                 rendered.gridSize,
                 rendered.usedNeuralModel,
             );

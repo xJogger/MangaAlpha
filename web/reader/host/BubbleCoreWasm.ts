@@ -11,7 +11,7 @@ import { MABM_INPUT_SIZE } from './BubbleDetectorTypes.ts';
 
 /**
  * Zero-dependency WebAssembly SIMD128 bridge to MangaAlpha's single-source C++17
- * speech-bubble detector & BubbleMicroUNet v2/v3 core (`bubble_core.wasm`).
+ * speech-bubble detector & BubbleMicroUNet v2/v3/v4 core (`bubble_core.wasm`).
  *
  * Memory safety invariants:
  * - Every `ma_wasm_malloc` is paired with `ma_wasm_free` inside `try ... finally`.
@@ -22,7 +22,9 @@ import { MABM_INPUT_SIZE } from './BubbleDetectorTypes.ts';
  *   throws `WasmOomError` so callers can trip the session circuit breaker cleanly.
  */
 
-export const BUBBLE_WASM_ABI_VERSION = 1;
+export const BUBBLE_WASM_ABI_VERSION = 2;
+export const BUBBLE_WASM_MIN_ABI_VERSION = 1;
+export const BUBBLE_WASM_MAX_ABI_VERSION = 2;
 export const BUBBLE_STATUS_OK = 0;
 export const BUBBLE_STATUS_NOT_FOUND = 1;
 export const BUBBLE_STATUS_CANCELED = -1;
@@ -149,6 +151,7 @@ export interface BubbleWasmExports {
     ma_unet_model_free(): void;
     ma_unet_model_input_size(): number;
     ma_unet_model_out_channels(): number;
+    ma_unet_model_in_channels?(): number;
     ma_unet_model_arch_id(): number;
     ma_unet_arena_free(): void;
     ma_unet_build_input_rgba(
@@ -160,7 +163,30 @@ export interface BubbleWasmExports {
         invertLuma: number,
         outInputPtr: number,
     ): number;
+    ma_unet_build_input_rgba_v4?(
+        rgbaPtr: number,
+        strideBytes: number,
+        size: number,
+        inChannels: number,
+        tapX: number,
+        tapY: number,
+        invertLuma: number,
+        outInputPtr: number,
+    ): number;
+    ma_compute_corner_safe_geodesic_ch4?(
+        lumaPtr: number,
+        size: number,
+        tapX: number,
+        tapY: number,
+        outCh4Ptr: number,
+    ): number;
     ma_unet_forward_dual(inputPtr: number, outStickerPtr: number, outRimPtr: number): number;
+    ma_unet_forward_v4?(
+        inPtr: number,
+        outStickerPtr: number,
+        outRimPtr: number,
+        outNeckPtr: number,
+    ): number;
     ma_unet_extract_bounds_clipped(
         probStickerPtr: number,
         probRimPtr: number,
@@ -178,6 +204,28 @@ export interface BubbleWasmExports {
     ma_unet_extract_bounds_rect_clipped(
         probStickerPtr: number,
         probRimPtr: number,
+        rgbaPtr: number,
+        stride: number,
+        size: number,
+        invertLuma: number,
+        isDarkBubble: number,
+        tapX: number,
+        tapY: number,
+        probThreshold: number,
+        marginPx: number,
+        suppressForeign: number,
+        validX0: number,
+        validY0: number,
+        validX1: number,
+        validY1: number,
+        outCleanedProbPtr: number,
+        outCleanedRimPtr: number,
+        outBounds6Ptr: number,
+    ): number;
+    ma_stage3_extract_tight_bounds_v4?(
+        probStickerPtr: number,
+        probOwnRimPtr: number,
+        probNeckWallPtr: number,
         rgbaPtr: number,
         stride: number,
         size: number,
@@ -282,6 +330,7 @@ export interface WasmDetectLocalSeedOptions {
 export interface WasmModelInfo {
     loaded: boolean;
     inputSize: number;
+    inChannels: number;
     outChannels: number;
     archId: number;
 }
@@ -293,9 +342,22 @@ export interface WasmForwardDualResult {
     outChannels: number;
 }
 
+export interface WasmForwardV4Result {
+    sticker: Float32Array;
+    ownRim: Float32Array | null;
+    neckWall: Float32Array | null;
+    size: number;
+    inChannels: number;
+    outChannels: number;
+}
+
 export interface WasmStage3BoundsParams {
     probSticker: Float32Array;
     probRim?: Float32Array | null;
+    /** Optional v4 alias for `probRim` (takes precedence if supplied). */
+    probOwnRim?: Float32Array | null;
+    /** Optional v4 semantic neck-wall probability map (`outCh === 3`). */
+    probNeckWall?: Float32Array | null;
     guideRgba: Uint8Array | Uint8ClampedArray;
     size: number;
     invertLuma?: boolean;
@@ -355,6 +417,10 @@ export interface WasmValidBounds {
 
 function clamp(v: number, lo: number, hi: number): number {
     return v < lo ? lo : v > hi ? hi : v;
+}
+
+function isSupportedGridSize(size: number): boolean {
+    return size === 256 || size === 320 || size === 384;
 }
 
 function toReadingDirectionCode(dir: BubbleReadingDirection | 'vertical' | undefined): number {
@@ -426,9 +492,23 @@ function assertWasmExports(raw: WebAssembly.Exports): BubbleWasmExports {
             throw new Error(`bubble_core.wasm is missing required export: ${String(key)}`);
         }
     }
-    const abi = exp.ma_wasm_abi_version!();
-    if (abi !== BUBBLE_WASM_ABI_VERSION) {
+    const abi = exp.ma_wasm_abi_version!() >>> 0;
+    if (abi < BUBBLE_WASM_MIN_ABI_VERSION || abi > BUBBLE_WASM_MAX_ABI_VERSION) {
         throw new Error(`Unsupported bubble_core.wasm ABI version: ${abi}`);
+    }
+    if (abi >= 2) {
+        const requiredV2Fns: (keyof BubbleWasmExports)[] = [
+            'ma_unet_model_in_channels',
+            'ma_unet_build_input_rgba_v4',
+            'ma_compute_corner_safe_geodesic_ch4',
+            'ma_unet_forward_v4',
+            'ma_stage3_extract_tight_bounds_v4',
+        ];
+        for (const key of requiredV2Fns) {
+            if (typeof exp[key] !== 'function') {
+                throw new Error(`bubble_core.wasm ABI v${abi} is missing required export: ${String(key)}`);
+            }
+        }
     }
     return exp as BubbleWasmExports;
 }
@@ -452,6 +532,13 @@ export class BubbleCoreWasm {
         return this.exports.ma_unet_model_input_size() >>> 0;
     }
 
+    public modelInChannels(): number {
+        if (typeof this.exports.ma_unet_model_in_channels === 'function') {
+            return this.exports.ma_unet_model_in_channels() >>> 0;
+        }
+        return this.isModelLoaded() ? 4 : 0;
+    }
+
     public modelOutChannels(): number {
         return this.exports.ma_unet_model_out_channels() >>> 0;
     }
@@ -469,6 +556,7 @@ export class BubbleCoreWasm {
         return {
             loaded: inputSize > 0,
             inputSize,
+            inChannels: this.modelInChannels(),
             outChannels: this.modelOutChannels(),
             archId: this.modelArchId(),
         };
@@ -781,7 +869,7 @@ export class BubbleCoreWasm {
         const s = Math.floor(size);
         const rgbaBytes = s * s * 4;
         const tensorCount = 4 * s * s;
-        if ((s !== 256 && s !== 320) || rgba.byteLength < rgbaBytes) {
+        if (!isSupportedGridSize(s) || rgba.byteLength < rgbaBytes) {
             throw new Error(`Invalid MicroUNet input size=${s} or buffer length=${rgba.byteLength}`);
         }
         return this.withAlloc([rgbaBytes, tensorCount * 4], ([rgbaPtr, outInputPtr]) => {
@@ -805,11 +893,90 @@ export class BubbleCoreWasm {
         });
     }
 
+    public buildMicroUNetInputRgbaV4(
+        rgba: Uint8Array | Uint8ClampedArray,
+        size: number,
+        inChannels: number,
+        tapX: number,
+        tapY: number,
+        invertLuma = false,
+    ): Float32Array {
+        const s = Math.floor(size);
+        const ch = Math.floor(inChannels);
+        const rgbaBytes = s * s * 4;
+        if (!isSupportedGridSize(s) || (ch !== 4 && ch !== 5) || rgba.byteLength < rgbaBytes) {
+            throw new Error(
+                `Invalid MicroUNet v4 input size=${s} inChannels=${ch} or buffer length=${rgba.byteLength}`,
+            );
+        }
+        if (typeof this.exports.ma_unet_build_input_rgba_v4 !== 'function') {
+            if (ch === 4) {
+                return this.buildMicroUNetInputRgba(rgba, s, tapX, tapY, invertLuma);
+            }
+            throw new Error('bubble_core.wasm ABI v2 is required for 5-channel ma_unet_build_input_rgba_v4');
+        }
+        const tensorCount = ch * s * s;
+        return this.withAlloc([rgbaBytes, tensorCount * 4], ([rgbaPtr, outInputPtr]) => {
+            this.writeU8(rgbaPtr, rgba, rgbaBytes);
+            const status = this.checkStatus(
+                this.exports.ma_unet_build_input_rgba_v4!(
+                    rgbaPtr,
+                    s * 4,
+                    s,
+                    ch,
+                    tapX,
+                    tapY,
+                    invertLuma ? 1 : 0,
+                    outInputPtr,
+                ),
+                'ma_unet_build_input_rgba_v4',
+            );
+            if (status !== BUBBLE_STATUS_OK) {
+                throw new Error(`ma_unet_build_input_rgba_v4 failed with status ${status}`);
+            }
+            return this.copyOutF32(outInputPtr, tensorCount);
+        });
+    }
+
+    public computeCornerSafeGeodesicCh4(
+        luma: Uint8Array | Uint8ClampedArray,
+        size: number,
+        tapX: number,
+        tapY: number,
+    ): Float32Array {
+        if (typeof this.exports.ma_compute_corner_safe_geodesic_ch4 !== 'function') {
+            throw new Error('bubble_core.wasm ABI v2 is required for ma_compute_corner_safe_geodesic_ch4');
+        }
+        const s = Math.floor(size);
+        const planeCount = s * s;
+        if (s <= 0 || s > 1024 || luma.byteLength < planeCount || !Number.isFinite(tapX) || !Number.isFinite(tapY)) {
+            throw new Error(`Invalid corner-safe geodesic ch4 size=${s} or buffer length=${luma.byteLength}`);
+        }
+        const tx = Math.floor(tapX + 0.5);
+        const ty = Math.floor(tapY + 0.5);
+        return this.withAlloc([planeCount, planeCount * 4], ([lumaPtr, outCh4Ptr]) => {
+            this.writeU8(lumaPtr, luma, planeCount);
+            const status = this.checkStatus(
+                this.exports.ma_compute_corner_safe_geodesic_ch4!(lumaPtr, s >>> 0, tx, ty, outCh4Ptr),
+                'ma_compute_corner_safe_geodesic_ch4',
+            );
+            if (status !== BUBBLE_STATUS_OK) {
+                throw new Error(`ma_compute_corner_safe_geodesic_ch4 failed with status ${status}`);
+            }
+            return this.copyOutF32(outCh4Ptr, planeCount);
+        });
+    }
+
     public forwardDual(input: Float32Array): WasmForwardDualResult {
         const size = this.modelInputSize();
         const outChannels = this.modelOutChannels();
-        if ((size !== 256 && size !== 320) || (outChannels !== 1 && outChannels !== 2)) {
-            throw new Error('BubbleMicroUNet model is not loaded in bubble_core.wasm');
+        const inChannels = this.modelInChannels();
+        if (
+            !isSupportedGridSize(size) ||
+            (outChannels !== 1 && outChannels !== 2) ||
+            (inChannels !== 0 && inChannels !== 4)
+        ) {
+            throw new Error('BubbleMicroUNet 4-ch model is not loaded in bubble_core.wasm');
         }
         const planeCount = size * size;
         const inputCount = 4 * planeCount;
@@ -830,6 +997,51 @@ export class BubbleCoreWasm {
             const ownRim = outRimPtr !== 0 ? this.copyOutF32(outRimPtr, planeCount) : null;
             return { sticker, ownRim, size, outChannels };
         });
+    }
+
+    public forwardV4(input: Float32Array): WasmForwardV4Result {
+        const size = this.modelInputSize();
+        const inChannels = this.modelInChannels() || (size > 0 ? 4 : 0);
+        const outChannels = this.modelOutChannels();
+        if (
+            !isSupportedGridSize(size) ||
+            (inChannels !== 4 && inChannels !== 5) ||
+            outChannels < 1 ||
+            outChannels > 3
+        ) {
+            throw new Error('BubbleMicroUNet model is not loaded in bubble_core.wasm');
+        }
+        if (typeof this.exports.ma_unet_forward_v4 !== 'function') {
+            if (inChannels === 4 && (outChannels === 1 || outChannels === 2)) {
+                const dual = this.forwardDual(input);
+                return { ...dual, neckWall: null, inChannels: 4 };
+            }
+            throw new Error('bubble_core.wasm ABI v2 is required for ma_unet_forward_v4');
+        }
+        const planeCount = size * size;
+        const inputCount = inChannels * planeCount;
+        if (input.length < inputCount) {
+            throw new Error(`MicroUNet v4 input length ${input.length} < expected ${inputCount}`);
+        }
+        const rimBytes = outChannels >= 2 ? planeCount * 4 : 0;
+        const neckBytes = outChannels >= 3 ? planeCount * 4 : 0;
+        return this.withAlloc(
+            [inputCount * 4, planeCount * 4, rimBytes, neckBytes],
+            ([inputPtr, outStickerPtr, outRimPtr, outNeckPtr]) => {
+                this.writeF32(inputPtr, input, inputCount);
+                const status = this.checkStatus(
+                    this.exports.ma_unet_forward_v4!(inputPtr, outStickerPtr, outRimPtr, outNeckPtr),
+                    'ma_unet_forward_v4',
+                );
+                if (status !== BUBBLE_STATUS_OK) {
+                    throw new Error(`ma_unet_forward_v4 failed with status ${status}`);
+                }
+                const sticker = this.copyOutF32(outStickerPtr, planeCount);
+                const ownRim = outRimPtr !== 0 ? this.copyOutF32(outRimPtr, planeCount) : null;
+                const neckWall = outNeckPtr !== 0 ? this.copyOutF32(outNeckPtr, planeCount) : null;
+                return { sticker, ownRim, neckWall, size, inChannels, outChannels };
+            },
+        );
     }
 
     public classicFallbackMaskClipped(
@@ -879,13 +1091,14 @@ export class BubbleCoreWasm {
         const planeCount = size * size;
         const rgbaBytes = planeCount * 4;
         if (
-            (size !== 256 && size !== 320) ||
+            !isSupportedGridSize(size) ||
             params.probSticker.length < planeCount ||
             params.guideRgba.byteLength < rgbaBytes
         ) {
             return null;
         }
-        const hasRim = Boolean(params.probRim && params.probRim.length >= planeCount);
+        const rimInput = params.probOwnRim ?? params.probRim ?? null;
+        const hasRim = Boolean(rimInput && rimInput.length >= planeCount);
         const rimBytes = hasRim ? planeCount * 4 : 0;
         const vx0 = Math.floor(params.validX0 ?? 0);
         const vy0 = Math.floor(params.validY0 ?? 0);
@@ -901,8 +1114,8 @@ export class BubbleCoreWasm {
             [planeCount * 4, rimBytes, rgbaBytes, planeCount * 4, rimBytes, 6 * 4],
             ([probPtr, rimPtr, rgbaPtr, outProbPtr, outRimPtr, outBoundsPtr]) => {
                 this.writeF32(probPtr, params.probSticker, planeCount);
-                if (hasRim && params.probRim && rimPtr !== 0) {
-                    this.writeF32(rimPtr, params.probRim, planeCount);
+                if (hasRim && rimInput && rimPtr !== 0) {
+                    this.writeF32(rimPtr, rimInput, planeCount);
                 }
                 this.writeU8(rgbaPtr, params.guideRgba, rgbaBytes);
 
@@ -950,6 +1163,96 @@ export class BubbleCoreWasm {
         );
     }
 
+    public extractTightBoundsV4(params: WasmStage3BoundsParams): WasmStage3BoundsResult | null {
+        const size = Math.floor(params.size);
+        const planeCount = size * size;
+        const rgbaBytes = planeCount * 4;
+        if (
+            !isSupportedGridSize(size) ||
+            params.probSticker.length < planeCount ||
+            params.guideRgba.byteLength < rgbaBytes
+        ) {
+            return null;
+        }
+        const rimInput = params.probOwnRim ?? params.probRim ?? null;
+        const neckInput = params.probNeckWall ?? null;
+        if (typeof this.exports.ma_stage3_extract_tight_bounds_v4 !== 'function') {
+            if (!neckInput) {
+                return this.extractTightBubbleBoundsClipped(params);
+            }
+            throw new Error('bubble_core.wasm ABI v2 is required for ma_stage3_extract_tight_bounds_v4');
+        }
+        const hasRim = Boolean(rimInput && rimInput.length >= planeCount);
+        const hasNeck = Boolean(neckInput && neckInput.length >= planeCount);
+        const rimBytes = hasRim ? planeCount * 4 : 0;
+        const neckBytes = hasNeck ? planeCount * 4 : 0;
+        const vx0 = Math.floor(params.validX0 ?? 0);
+        const vy0 = Math.floor(params.validY0 ?? 0);
+        const vx1 = Math.floor(params.validX1 ?? size);
+        const vy1 = Math.floor(params.validY1 ?? size);
+        const probThreshold = params.probThreshold ?? 0.45;
+        const marginPx = Math.floor(params.marginPx ?? 3);
+        const suppressForeign = params.suppressForeign === false ? 0 : 1;
+        const isDarkBubble = params.isDarkBubble ?? 2;
+        const invertLuma = params.invertLuma === true ? 1 : 0;
+
+        return this.withAlloc(
+            [planeCount * 4, rimBytes, neckBytes, rgbaBytes, planeCount * 4, rimBytes, 6 * 4],
+            ([probPtr, rimPtr, neckPtr, rgbaPtr, outProbPtr, outRimPtr, outBoundsPtr]) => {
+                this.writeF32(probPtr, params.probSticker, planeCount);
+                if (hasRim && rimInput && rimPtr !== 0) {
+                    this.writeF32(rimPtr, rimInput, planeCount);
+                }
+                if (hasNeck && neckInput && neckPtr !== 0) {
+                    this.writeF32(neckPtr, neckInput, planeCount);
+                }
+                this.writeU8(rgbaPtr, params.guideRgba, rgbaBytes);
+
+                const status = this.checkStatus(
+                    this.exports.ma_stage3_extract_tight_bounds_v4!(
+                        probPtr,
+                        rimPtr,
+                        neckPtr,
+                        rgbaPtr,
+                        size * 4,
+                        size,
+                        invertLuma,
+                        isDarkBubble,
+                        params.tapX,
+                        params.tapY,
+                        probThreshold,
+                        marginPx,
+                        suppressForeign,
+                        vx0,
+                        vy0,
+                        vx1,
+                        vy1,
+                        outProbPtr,
+                        outRimPtr,
+                        outBoundsPtr,
+                    ),
+                    'ma_stage3_extract_tight_bounds_v4',
+                );
+                if (status !== BUBBLE_STATUS_OK) {
+                    return null;
+                }
+                const bounds = this.copyOutI32(outBoundsPtr, 6);
+                const cleanedSticker = this.copyOutF32(outProbPtr, planeCount);
+                const cleanedRim = outRimPtr !== 0 ? this.copyOutF32(outRimPtr, planeCount) : null;
+                return {
+                    minX: bounds[0],
+                    minY: bounds[1],
+                    maxX: bounds[2],
+                    maxY: bounds[3],
+                    area: bounds[4],
+                    isDarkBubble: bounds[5] !== 0,
+                    cleanedSticker,
+                    cleanedRim,
+                };
+            },
+        );
+    }
+
     /**
      * Executes C++17 Stage-4 (Fast Guided Filter r=4, Guardrail B-1 selective r=1 sharp rescue,
      * Guardrail B-2 equal-luma fgFloor, R10 dynamic spike shaving, AA-preserving hole fill,
@@ -971,7 +1274,7 @@ export class BubbleCoreWasm {
             srcH <= 0 ||
             cropW <= 0 ||
             cropH <= 0 ||
-            (gridSize !== 256 && gridSize !== 320) ||
+            !isSupportedGridSize(gridSize) ||
             params.srcRgba.byteLength < srcBytes ||
             params.probSticker.length < planeCount
         ) {

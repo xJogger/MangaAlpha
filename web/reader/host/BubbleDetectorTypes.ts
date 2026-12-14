@@ -161,8 +161,9 @@ export const MABM_HEADER_BYTES = 64;
 export const MABM_VERSION = 2;
 export const MABM_ARCH_V2_ID = 2;
 export const MABM_ARCH_V3_ID = 3;
+export const MABM_ARCH_V4_ID = 4;
 export const MABM_INPUT_SIZE = 256;
-export const MABM_MAX_INPUT_SIZE = 320;
+export const MABM_MAX_INPUT_SIZE = 384;
 export const MABM_V2_WEIGHT_COUNT = 106512;
 export const MABM_V2_BIAS_COUNT = 2105;
 export const MABM_V2_EXPECTED_BYTES = 221508;
@@ -174,7 +175,12 @@ export interface MabmHeaderInfo {
     weightCount: number;
     biasCount: number;
     crc32: number;
+    inChannels: number;
     outChannels: number;
+    dAttn: number;
+    numHeads: number;
+    quantMode: number;
+    scaleCount: number;
     expectedBytes: number;
 }
 
@@ -237,9 +243,107 @@ export function computeArch3MabmParamCounts(
 }
 
 /**
- * Dynamically validates the 64-byte `.mabm` header and exact payload length for both
- * legacy `arch=2` (`256x256`, 1-head, 221,508 B) and `arch=3` (`256|320`, 1|2-head) models.
- * Full CRC32 + finite FP16/FP32 weight unpacking runs inside `bubble_core.wasm`.
+ * Pure dynamic parameter count, scale count, and file size calculator for `arch=4` `.mabm`
+ * models (1:1 parity with `android/app/src/main/jni/bubble_micro_unet_core.cpp#bubbleComputeArch4ParamCounts`).
+ *
+ * Layer schedule (37 layers when `dAttn > 0 && nBot === 3`, 35 when `dAttn === 0 && nBot === 3`):
+ *   enc0_conv(inCh*9->c0), enc0_res(c0), down1(c0->c1), enc1_res(c1), down2(c1->c2), enc2_res(c2),
+ *   down3(c2->c3), enc3_res(c3), down4(c3->cb), nBot*bot(cb), optional [mhsa_qkv(cb->3*dAttn), mhsa_proj(dAttn->cb)],
+ *   dec3(cb+c3->c3), dec2(c3+c2->c2), dec1(c2+c1->c1), refine_proj(c1+c0+inCh->cr), 2*refine_res(cr), head(cr->outCh).
+ */
+export function computeArch4MabmParamCounts(
+    c0: number,
+    c1: number,
+    c2: number,
+    c3: number,
+    cb: number,
+    nBot: number,
+    cr: number,
+    outChannels: number,
+    inChannels: number,
+    dAttn: number,
+    numHeads: number,
+    quantMode: number,
+): { weightCount: number; biasCount: number; scaleCount: number; fileBytes: number } | null {
+    const mainChs = [c0, c1, c2, c3, cb];
+    for (const ch of mainChs) {
+        if (!Number.isInteger(ch) || ch < 8 || ch > 512 || (ch & 3) !== 0) return null;
+    }
+    if (!Number.isInteger(nBot) || nBot < 1 || nBot > 4) return null;
+    if (!Number.isInteger(cr) || cr < 8 || cr > 128 || (cr & 3) !== 0) return null;
+    if (!Number.isInteger(outChannels) || outChannels < 1 || outChannels > 3) return null;
+    if (inChannels !== 5) return null;
+    if (dAttn === 0) {
+        if (numHeads !== 0) return null;
+    } else {
+        if (!Number.isInteger(dAttn) || dAttn < 16 || dAttn > 128 || (dAttn & 3) !== 0) return null;
+        if (numHeads !== 1 && numHeads !== 2 && numHeads !== 4 && numHeads !== 8) return null;
+        if (dAttn % numHeads !== 0) return null;
+    }
+    if (quantMode !== 0 && quantMode !== 1) return null;
+
+    let w = 0;
+    let b = 0;
+    const pushLayer = (oc: number, elemsPerOutCh: number) => {
+        w += oc * elemsPerOutCh;
+        b += oc;
+    };
+    const pushDsConv = (ic: number, oc: number) => {
+        pushLayer(ic, 9);
+        pushLayer(oc, ic);
+    };
+    const pushDsRes = (ch: number) => {
+        pushLayer(ch, 9);
+        pushLayer(ch, ch);
+    };
+
+    pushLayer(c0, inChannels * 9);
+    pushDsRes(c0);
+    pushDsConv(c0, c1);
+    pushDsRes(c1);
+    pushDsConv(c1, c2);
+    pushDsRes(c2);
+    pushDsConv(c2, c3);
+    pushDsRes(c3);
+    pushDsConv(c3, cb);
+    for (let k = 0; k < nBot; k += 1) {
+        pushDsRes(cb);
+    }
+    if (dAttn > 0) {
+        pushLayer(3 * dAttn, cb);
+        pushLayer(cb, dAttn);
+    }
+    pushDsConv(cb + c3, c3);
+    pushDsConv(c3 + c2, c2);
+    pushDsConv(c2 + c1, c1);
+    pushLayer(cr, c1 + c0 + inChannels);
+    pushDsRes(cr);
+    pushDsRes(cr);
+    pushLayer(outChannels, cr);
+
+    const scaleCount = quantMode === 1 ? b : 0;
+    const bytesPerWeight = quantMode === 1 ? 1 : 2;
+    const fileBytes = MABM_HEADER_BYTES + scaleCount * 2 + w * bytesPerWeight + b * 4;
+    if (
+        !Number.isSafeInteger(fileBytes) ||
+        w > 0xffffffff ||
+        b > 0xffffffff ||
+        scaleCount > 0xffffffff ||
+        w * 4 > 0xffffffff ||
+        b * 4 > 0xffffffff
+    ) {
+        return null;
+    }
+    return { weightCount: w, biasCount: b, scaleCount, fileBytes };
+}
+
+/**
+ * Dynamically validates the 64-byte `.mabm` header and exact payload length across all
+ * three supported architectures:
+ * - `arch=2`: legacy `256x256`, 4-in/1-out, FP16 (`221,508 B`)
+ * - `arch=3`: dynamic `256|320`, 4-in/1..2-out, FP16, 20 zero bytes `[44..63]`
+ * - `arch=4`: dynamic `256|320|384`, 5-in/1..3-out, optional TinyMHSA, FP16 or W8A32 INT8, 8 zero bytes `[56..63]`
+ * Full CRC32 + finite weight/scale/bias unpacking runs inside `bubble_core.wasm`.
  */
 export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo | null {
     const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -273,13 +377,18 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
             weightCount,
             biasCount,
             crc32,
+            inChannels: 4,
             outChannels: 1,
+            dAttn: 0,
+            numHeads: 0,
+            quantMode: 0,
+            scaleCount: 0,
             expectedBytes: MABM_V2_EXPECTED_BYTES,
         };
     }
 
     if (archId === MABM_ARCH_V3_ID) {
-        if ((inputSize !== MABM_INPUT_SIZE && inputSize !== MABM_MAX_INPUT_SIZE) || (inputSize & 15) !== 0) {
+        if ((inputSize !== 256 && inputSize !== 320) || (inputSize & 15) !== 0) {
             return null;
         }
         const c0 = view.getUint16(28, true);
@@ -305,7 +414,72 @@ export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo
             weightCount,
             biasCount,
             crc32,
+            inChannels: 4,
             outChannels,
+            dAttn: 0,
+            numHeads: 0,
+            quantMode: 0,
+            scaleCount: 0,
+            expectedBytes: spec.fileBytes,
+        };
+    }
+
+    if (archId === MABM_ARCH_V4_ID) {
+        if ((inputSize !== 256 && inputSize !== 320 && inputSize !== 384) || (inputSize & 15) !== 0) {
+            return null;
+        }
+        const c0 = view.getUint16(28, true);
+        const c1 = view.getUint16(30, true);
+        const c2 = view.getUint16(32, true);
+        const c3 = view.getUint16(34, true);
+        const cb = view.getUint16(36, true);
+        const nBot = view.getUint16(38, true);
+        const cr = view.getUint16(40, true);
+        const outChannels = view.getUint16(42, true);
+        const inChannels = view.getUint16(44, true);
+        const dAttn = view.getUint16(46, true);
+        const numHeads = view.getUint16(48, true);
+        const quantMode = view.getUint16(50, true);
+        const scaleCount = view.getUint32(52, true);
+        for (let i = 56; i < MABM_HEADER_BYTES; i += 1) {
+            if (bytes[i] !== 0) return null;
+        }
+        const spec = computeArch4MabmParamCounts(
+            c0,
+            c1,
+            c2,
+            c3,
+            cb,
+            nBot,
+            cr,
+            outChannels,
+            inChannels,
+            dAttn,
+            numHeads,
+            quantMode,
+        );
+        if (!spec) return null;
+        if (
+            weightCount !== spec.weightCount ||
+            biasCount !== spec.biasCount ||
+            scaleCount !== spec.scaleCount ||
+            bytes.byteLength !== spec.fileBytes
+        ) {
+            return null;
+        }
+        return {
+            version,
+            archId,
+            inputSize,
+            weightCount,
+            biasCount,
+            crc32,
+            inChannels,
+            outChannels,
+            dAttn,
+            numHeads,
+            quantMode,
+            scaleCount,
             expectedBytes: spec.fileBytes,
         };
     }

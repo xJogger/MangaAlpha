@@ -1187,6 +1187,7 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   assert.deepEqual(loaded, {
     loaded: true,
     inputSize: header.inputSize,
+    inChannels: header.inChannels,
     outChannels: header.outChannels,
     archId: header.archId,
   });
@@ -5137,6 +5138,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.deepEqual(wasm.loadModel(synthArch2), {
     loaded: true,
     inputSize: 256,
+    inChannels: 4,
     outChannels: 1,
     archId: 2,
   });
@@ -5193,7 +5195,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.equal(parsedDual.weightCount, v3Dual.counts.weightCount);
   assert.equal(parsedDual.biasCount, v3Dual.counts.biasCount);
   const wasmLoadedDual = wasm.loadModel(v3Dual.buf);
-  assert.deepEqual(wasmLoadedDual, { loaded: true, inputSize: 320, outChannels: 2, archId: 3 });
+  assert.deepEqual(wasmLoadedDual, { loaded: true, inputSize: 320, inChannels: 4, outChannels: 2, archId: 3 });
   wasm.freeModel();
   assert.equal(wasm.heapUsedBytes(), 0, 'freeModel must reclaim all arch=3 WASM memory');
 
@@ -6063,4 +6065,532 @@ test('v4.4.3 Wave 2BF P2-3: tripBubbleSessionCircuitBreaker releases mainThreadW
     setBubbleMagnifierEnabled(false);
     restoreHardware();
   }
+});
+
+test('v4.5.0 Wave v4-2B: parseMabmHeader + BubbleCoreWasm ABI v2 load/run arch=4 W8A32 S=384 inCh=5 outCh=3 (588,078 B) & reject malformed headers/scales', async () => {
+  const {
+    MABM_ARCH_V4_ID,
+    MABM_HEADER_BYTES,
+    MABM_MAX_INPUT_SIZE,
+    computeArch4MabmParamCounts,
+    parseMabmHeader,
+  } = await typesPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+
+  assert.equal(MABM_ARCH_V4_ID, 4);
+  assert.equal(MABM_MAX_INPUT_SIZE, 384);
+
+  // Exact locked default v4 spec: S=384, (20,32,64,128,320), nBot=3, cr=24, inCh=5, outCh=3, dAttn=64, numHeads=4, quantMode=1
+  const defSpec = computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1);
+  assert.deepEqual(defSpec, {
+    weightCount: 559148,
+    biasCount: 4811,
+    scaleCount: 4811,
+    fileBytes: 588078,
+  });
+
+  // Also verify quantMode=0 (FP16) & dAttn=0 (no MHSA) parameter counts & rejection of invalid specs.
+  const fp16NoMhsa = computeArch4MabmParamCounts(16, 24, 48, 96, 128, 2, 24, 2, 5, 0, 0, 0);
+  assert.ok(fp16NoMhsa && fp16NoMhsa.scaleCount === 0);
+  assert.equal(fp16NoMhsa.fileBytes, 64 + fp16NoMhsa.weightCount * 2 + fp16NoMhsa.biasCount * 4);
+  assert.equal(computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 4, 64, 4, 1), null, 'arch=4 requires inChannels=5');
+  assert.equal(computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 4, 5, 64, 4, 1), null, 'arch=4 rejects outChannels=4');
+  assert.equal(computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 0, 4, 1), null, 'arch=4 dAttn=0 requires numHeads=0');
+  assert.equal(computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 3, 1), null, 'arch=4 rejects numHeads=3');
+  assert.equal(computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 2), null, 'arch=4 rejects quantMode=2');
+  assert.equal(computeArch4MabmParamCounts(18, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1), null, 'arch=4 requires channels % 4 === 0');
+
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  assert.equal(wasm.abiVersion(), 2, 'compiled bubble_core.wasm must expose ABI v2');
+
+  const buildSyntheticArch4 = ({
+    inputSize = 384,
+    c0 = 20,
+    c1 = 32,
+    c2 = 64,
+    c3 = 128,
+    cb = 320,
+    nBot = 3,
+    cr = 24,
+    outChannels = 3,
+    inChannels = 5,
+    dAttn = 64,
+    numHeads = 4,
+    quantMode = 1,
+    scaleFp16 = 0x2400, // ~0.00390625
+    corruptScaleIndex = -1,
+    corruptScaleFp16 = 0x7e00, // NaN
+    extraReservedByte = 0,
+    byteDelta = 0,
+    badCrc = false,
+  } = {}) => {
+    const spec = computeArch4MabmParamCounts(
+      c0,
+      c1,
+      c2,
+      c3,
+      cb,
+      nBot,
+      cr,
+      outChannels,
+      inChannels,
+      dAttn,
+      numHeads,
+      quantMode,
+    );
+    assert.ok(spec, 'valid arch=4 spec expected');
+    const buf = new Uint8Array(spec.fileBytes + byteDelta);
+    buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+    const view = new DataView(buf.buffer);
+    view.setUint32(4, 2, true);
+    view.setUint32(8, 4, true);
+    view.setUint32(12, inputSize, true);
+    view.setUint32(16, spec.weightCount, true);
+    view.setUint32(20, spec.biasCount, true);
+    view.setUint16(28, c0, true);
+    view.setUint16(30, c1, true);
+    view.setUint16(32, c2, true);
+    view.setUint16(34, c3, true);
+    view.setUint16(36, cb, true);
+    view.setUint16(38, nBot, true);
+    view.setUint16(40, cr, true);
+    view.setUint16(42, outChannels, true);
+    view.setUint16(44, inChannels, true);
+    view.setUint16(46, dAttn, true);
+    view.setUint16(48, numHeads, true);
+    view.setUint16(50, quantMode, true);
+    view.setUint32(52, spec.scaleCount, true);
+    if (extraReservedByte) buf[60] = extraReservedByte;
+
+    if (quantMode === 1 && byteDelta === 0) {
+      let off = MABM_HEADER_BYTES;
+      for (let i = 0; i < spec.scaleCount; i += 1) {
+        view.setUint16(off + i * 2, i === corruptScaleIndex ? corruptScaleFp16 : scaleFp16, true);
+      }
+      off += spec.scaleCount * 2;
+      for (let i = 0; i < spec.weightCount; i += 1) {
+        buf[off + i] = ((i % 5) - 2) & 0xff;
+      }
+      off += spec.weightCount;
+      for (let i = 0; i < spec.biasCount; i += 1) {
+        view.setFloat32(off + i * 4, (i % 3) * 0.01 - 0.01, true);
+      }
+    }
+    const crc = wasm.crc32(buf.subarray(MABM_HEADER_BYTES)) >>> 0;
+    view.setUint32(24, badCrc ? (crc ^ 0x1) >>> 0 : crc, true);
+    return { buf, spec };
+  };
+
+  // 1. Valid default arch=4 W8A32 S=384 inCh=5 outCh=3 (588,078 B) end-to-end load + 5ch input + forwardV4!
+  const v4 = buildSyntheticArch4();
+  assert.equal(v4.buf.byteLength, 588078);
+  const hdr = parseMabmHeader(v4.buf);
+  assert.ok(hdr, 'valid arch=4 W8A32 384px .mabm must parse');
+  assert.equal(hdr.archId, 4);
+  assert.equal(hdr.inputSize, 384);
+  assert.equal(hdr.inChannels, 5);
+  assert.equal(hdr.outChannels, 3);
+  assert.equal(hdr.dAttn, 64);
+  assert.equal(hdr.numHeads, 4);
+  assert.equal(hdr.quantMode, 1);
+  assert.equal(hdr.scaleCount, 4811);
+  assert.equal(hdr.weightCount, 559148);
+  assert.equal(hdr.biasCount, 4811);
+  assert.equal(hdr.expectedBytes, 588078);
+
+  const loaded = wasm.loadModel(v4.buf);
+  assert.deepEqual(loaded, {
+    loaded: true,
+    inputSize: 384,
+    inChannels: 5,
+    outChannels: 3,
+    archId: 4,
+  });
+
+  // Build 5-channel 384x384 input tensor & verify ch4 matches standalone computeCornerSafeGeodesicCh4!
+  const rgba384 = createImage(384, 384, 245);
+  ellipse(rgba384, 384, 384, 192, 192, 95, 75, 10, 6);
+  drawText(rgba384, 384, 384, 192, 192, 4, 3, 10);
+  const tensor5 = wasm.buildMicroUNetInputRgbaV4(rgba384, 384, 5, 192, 192, false);
+  const plane384 = 384 * 384;
+  assert.equal(tensor5.length, 5 * plane384);
+
+  const luma384 = new Uint8Array(plane384);
+  for (let i = 0; i < plane384; i += 1) {
+    const p = i * 4;
+    luma384[i] = Math.round(0.2126 * rgba384[p] + 0.7152 * rgba384[p + 1] + 0.0722 * rgba384[p + 2]);
+  }
+  const directCh4 = wasm.computeCornerSafeGeodesicCh4(luma384, 384, 192, 192);
+  let maxCh4Diff = 0;
+  for (let i = 0; i < plane384; i += 1) {
+    const d = Math.abs(tensor5[4 * plane384 + i] - directCh4[i]);
+    if (d > maxCh4Diff) maxCh4Diff = d;
+  }
+  assert.ok(maxCh4Diff <= 1e-3, `ch4 in 5-ch tensor must match computeCornerSafeGeodesicCh4 (maxDiff=${maxCh4Diff})`);
+
+  const fwd = wasm.forwardV4(tensor5);
+  assert.equal(fwd.size, 384);
+  assert.equal(fwd.inChannels, 5);
+  assert.equal(fwd.outChannels, 3);
+  assert.ok(fwd.sticker instanceof Float32Array && fwd.sticker.length === plane384);
+  assert.ok(fwd.ownRim instanceof Float32Array && fwd.ownRim.length === plane384);
+  assert.ok(fwd.neckWall instanceof Float32Array && fwd.neckWall.length === plane384);
+  for (const [label, arr] of [
+    ['sticker', fwd.sticker],
+    ['ownRim', fwd.ownRim],
+    ['neckWall', fwd.neckWall],
+  ]) {
+    for (let i = 0; i < arr.length; i += 1) {
+      assert.ok(
+        Number.isFinite(arr[i]) && arr[i] >= 0 && arr[i] <= 1,
+        `forwardV4 ${label}[${i}] must be finite in [0, 1], got ${arr[i]}`,
+      );
+    }
+  }
+  wasm.freeArena();
+  wasm.freeModel();
+  assert.equal(wasm.heapUsedBytes(), 0, 'WASM heap must be 0 B after arch=4 forwardV4 + freeArena/freeModel');
+
+  // 2. Reject malformed arch=4 headers, non-zero reserved bytes [56..63], bad CRC, and NaN / Inf / negative scales!
+  assert.equal(
+    parseMabmHeader(buildSyntheticArch4({ extraReservedByte: 1 }).buf),
+    null,
+    'non-zero reserved byte in arch=4 header[56..63] must reject',
+  );
+  assert.equal(
+    wasm.loadModel(buildSyntheticArch4({ extraReservedByte: 1 }).buf).loaded,
+    false,
+    'WASM must reject non-zero arch=4 reserved header bytes',
+  );
+  assert.equal(
+    parseMabmHeader(buildSyntheticArch4({ byteDelta: -8 }).buf),
+    null,
+    'truncated arch=4 buffer must reject',
+  );
+  assert.equal(
+    wasm.loadModel(buildSyntheticArch4({ badCrc: true }).buf).loaded,
+    false,
+    'WASM must reject arch=4 bad CRC32',
+  );
+  assert.equal(
+    wasm.loadModel(buildSyntheticArch4({ corruptScaleIndex: 17, corruptScaleFp16: 0x7e00 }).buf).loaded,
+    false,
+    'WASM must reject arch=4 W8A32 NaN FP16 scale',
+  );
+  assert.equal(
+    wasm.loadModel(buildSyntheticArch4({ corruptScaleIndex: 17, corruptScaleFp16: 0x7c00 }).buf).loaded,
+    false,
+    'WASM must reject arch=4 W8A32 +Inf FP16 scale',
+  );
+  assert.equal(
+    wasm.loadModel(buildSyntheticArch4({ corruptScaleIndex: 17, corruptScaleFp16: 0xbc00 }).buf).loaded,
+    false,
+    'WASM must reject arch=4 W8A32 negative FP16 scale',
+  );
+  assert.equal(wasm.heapUsedBytes(), 0, 'WASM heap must remain 0 B after all rejected arch=4 model loads');
+});
+
+test('v4.5.0 Wave v4-2B: computeCornerSafeGeodesicCh4 blocks 45-deg 1px diagonal black wall without leaking', async () => {
+  const wasm = await getWasm();
+  const heapBefore = wasm.heapUsedBytes();
+  const S = 128;
+  const luma = new Uint8Array(S * S).fill(255);
+  // Draw a 1px 45-degree diagonal black wall dividing TL triangle (x + y < S - 1) from BR triangle (x + y > S - 1).
+  for (let x = 0; x < S; x += 1) {
+    const y = S - 1 - x;
+    luma[y * S + x] = 0;
+  }
+
+  const lumaOpen = new Uint8Array(S * S).fill(255);
+  const ch4Open = wasm.computeCornerSafeGeodesicCh4(lumaOpen, S, 32, 32);
+  const ch4 = wasm.computeCornerSafeGeodesicCh4(luma, S, 32, 32);
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'computeCornerSafeGeodesicCh4 must leak 0 WASM heap bytes');
+  assert.equal(ch4.length, S * S);
+  for (let i = 0; i < ch4.length; i += 1) {
+    assert.ok(Number.isFinite(ch4[i]) && ch4[i] > 0 && ch4[i] <= 1, `ch4[${i}] out of (0,1]: ${ch4[i]}`);
+  }
+
+  const atTap = ch4[32 * S + 32];
+  const sameSideBeforeWall = ch4[60 * S + 60];
+  const sameSideOpen = ch4Open[60 * S + 60];
+  const acrossWallNear = ch4[68 * S + 68];
+  const acrossOpenNear = ch4Open[68 * S + 68];
+  const farAcrossWall = ch4[96 * S + 96];
+
+  assert.ok(Math.abs(atTap - 1.0) < 1e-6, `tap pixel must have ch4 == 1.0, got ${atTap}`);
+  assert.ok(
+    Math.abs(sameSideBeforeWall - sameSideOpen) < 1e-5,
+    `same-side pixel before wall must match open geodesic (${sameSideBeforeWall} vs ${sameSideOpen})`,
+  );
+  // A naive 8-conn geodesic jumps straight across a 1px 45-deg diagonal with ~0 penalty (across ~= acrossOpenNear);
+  // corner-safe flanking cost must impose the full diagonal barrier penalty (>30% relative drop vs open canvas).
+  assert.ok(
+    acrossWallNear < acrossOpenNear * 0.70,
+    `45-deg 1px diagonal wall must sharply block geodesic jump vs open canvas (walled=${acrossWallNear}, open=${acrossOpenNear})`,
+  );
+  assert.ok(
+    acrossWallNear < sameSideBeforeWall * 0.60,
+    `45-deg 1px diagonal wall must drop sharply across wall (sameSide=${sameSideBeforeWall}, across=${acrossWallNear})`,
+  );
+  assert.ok(farAcrossWall < acrossWallNear, `geodesic must continue decaying beyond wall (${farAcrossWall} vs ${acrossWallNear})`);
+});
+
+test('v4.5.0 Wave v4-2B: extractTightBoundsV4 probNeckWall achieves zero-leak cut on 45-deg touching bubble pair at S=384', async () => {
+  const wasm = await getWasm();
+  const heapBefore = wasm.heapUsedBytes();
+  const S = 384;
+  const planeN = S * S;
+
+  // Two bright white circular bubbles touching diagonally at (192, 192) with NO black ink dividing the neck!
+  const guideRgba = createImage(S, S, 248);
+  const probSticker = new Float32Array(planeN);
+  const probOwnRim = new Float32Array(planeN);
+  const probNeckWall = new Float32Array(planeN);
+
+  const c1 = { x: 132, y: 132, r: 72 };
+  const c2 = { x: 252, y: 252, r: 72 };
+  // Paint outer black rings on guideRgba EXCEPT at the shared diagonal neck around (192, 192).
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const d1 = Math.hypot(x - c1.x, y - c1.y);
+      const d2 = Math.hypot(x - c2.x, y - c2.y);
+      const inB1 = d1 <= c1.r;
+      const inB2 = d2 <= c2.r;
+      const inNeckBridge = Math.abs(x - y) <= 18 && x >= 164 && x <= 220 && y >= 164 && y <= 220;
+      const idx = y * S + x;
+      if (inB1 || inB2 || inNeckBridge) {
+        probSticker[idx] = 0.96;
+      }
+      if ((Math.abs(d1 - c1.r) <= 3 && !inNeckBridge) || (Math.abs(d2 - c2.r) <= 3 && !inNeckBridge)) {
+        const p = idx * 4;
+        guideRgba[p] = 15;
+        guideRgba[p + 1] = 15;
+        guideRgba[p + 2] = 15;
+        if (Math.abs(d1 - c1.r) <= 3) probOwnRim[idx] = 0.9;
+      }
+      // Semantic neck wall along the 45-degree seam x + y == 384 (width ~6px across the neck bridge).
+      if (Math.abs(x + y - 384) <= 3 && x >= 150 && x <= 234 && y >= 150 && y <= 234) {
+        probNeckWall[idx] = 0.92;
+      }
+    }
+  }
+
+  // Without probNeckWall: connected component bleeds across the open diagonal neck into bubble 2!
+  const withoutNeck = wasm.extractTightBoundsV4({
+    probSticker,
+    probOwnRim,
+    probNeckWall: null,
+    guideRgba,
+    size: S,
+    tapX: c1.x,
+    tapY: c1.y,
+    isDarkBubble: 0,
+    validX0: 0,
+    validY0: 0,
+    validX1: S,
+    validY1: S,
+  });
+  assert.ok(withoutNeck, 'Stage-3 without probNeckWall must return merged bounds');
+  assert.ok(
+    withoutNeck.maxX > 280 && withoutNeck.maxY > 280,
+    `without probNeckWall, touching pair must bleed into bubble 2 (got maxX=${withoutNeck.maxX}, maxY=${withoutNeck.maxY})`,
+  );
+
+  // With probNeckWall: semantic neck-wall barrier cuts cleanly at the 45-deg seam with ZERO leak into bubble 2!
+  const withNeck = wasm.extractTightBoundsV4({
+    probSticker,
+    probOwnRim,
+    probNeckWall,
+    guideRgba,
+    size: S,
+    tapX: c1.x,
+    tapY: c1.y,
+    isDarkBubble: 0,
+    validX0: 0,
+    validY0: 0,
+    validX1: S,
+    validY1: S,
+  });
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'extractTightBoundsV4 must leak 0 WASM heap bytes');
+  assert.ok(withNeck, 'Stage-3 with probNeckWall must isolate bubble 1 cleanly');
+  assert.ok(
+    withNeck.maxX <= 220 && withNeck.maxY <= 220,
+    `with probNeckWall, bounds must stop at bubble 1 without leaking into bubble 2 (got maxX=${withNeck.maxX}, maxY=${withNeck.maxY})`,
+  );
+  // Strictly zero leaked sticker probability at bubble 2's center!
+  assert.equal(
+    withNeck.cleanedSticker[c2.y * S + c2.x],
+    0,
+    'cleanedSticker at bubble 2 center must be strictly 0 after probNeckWall cut',
+  );
+  assert.ok(
+    withNeck.cleanedSticker[c1.y * S + c1.x] > 0.9,
+    'cleanedSticker at bubble 1 center must stay intact',
+  );
+});
+
+test('v4.5.0 Wave v4-2B: 384x384 input falling back to classic 256x256 (unloaded & NaN forwardV4) has zero skew and 0 B WASM heap leak', async () => {
+  const { MABM_HEADER_BYTES, computeArch4MabmParamCounts } = await typesPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+  const { computeNaturalStickerRoi, downsampleSquareRgba, renderNaturalBubbleSticker } = await stickerPromise;
+
+  const page = bubbleImage();
+  const bubbleRect = { x: 100, y: 85, w: 200, h: 150 };
+  const tap = { x: 200, y: 160 };
+  const roi384 = computeNaturalStickerRoi(bubbleRect, page.width, page.height, tap, 1.48, 384);
+  assert.equal(roi384.modelSize, 384);
+  const modelRgba384 = buildModelRgbaFromPage(page, roi384, 384);
+  assert.equal(modelRgba384.byteLength, 384 * 384 * 4);
+  const hdCrop = cropImage(page, { sx: roi384.hdX, sy: roi384.hdY, sw: roi384.hdW, sh: roi384.hdH });
+
+  const ds256 = downsampleSquareRgba(modelRgba384, 384, 256);
+  assert.equal(ds256.byteLength, 256 * 256 * 4);
+
+  // Case 1: Model unloaded -> 384x384 falls back cleanly to 256x256 classic kernel.
+  const wasmFresh = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  const outUnloaded = renderNaturalBubbleSticker(
+    {
+      modelRgba: modelRgba384,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi: roi384,
+      bubbleKind: 'white',
+      shadowEnabled: true,
+    },
+    wasmFresh,
+  );
+  assert.ok(outUnloaded, '384x384 input must cleanly fall back to classic 256x256 kernel when model is unloaded');
+  assert.equal(outUnloaded.usedNeuralModel, false);
+  assert.equal(outUnloaded.gridSize, 256);
+  assert.ok(
+    iou(outUnloaded.tightNaturalRect, bubbleRect) > 0.70,
+    `384->256 classic fallback rect skewed: ${JSON.stringify(outUnloaded.tightNaturalRect)} vs ${JSON.stringify(bubbleRect)}`,
+  );
+  assert.equal(wasmFresh.heapUsedBytes(), 0, '384->256 unloaded fallback must leak 0 WASM heap bytes');
+
+  // Case 2: Loaded arch=4 W8A32 384x384 model returning NaN from forwardV4 -> falls back cleanly to 256x256!
+  const spec = computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1);
+  const v4Buf = new Uint8Array(spec.fileBytes);
+  v4Buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+  const view = new DataView(v4Buf.buffer);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, 4, true);
+  view.setUint32(12, 384, true);
+  view.setUint32(16, spec.weightCount, true);
+  view.setUint32(20, spec.biasCount, true);
+  view.setUint16(28, 20, true);
+  view.setUint16(30, 32, true);
+  view.setUint16(32, 64, true);
+  view.setUint16(34, 128, true);
+  view.setUint16(36, 320, true);
+  view.setUint16(38, 3, true);
+  view.setUint16(40, 24, true);
+  view.setUint16(42, 3, true);
+  view.setUint16(44, 5, true);
+  view.setUint16(46, 64, true);
+  view.setUint16(48, 4, true);
+  view.setUint16(50, 1, true);
+  view.setUint32(52, spec.scaleCount, true);
+  view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
+  assert.deepEqual(wasmFresh.loadModel(v4Buf), {
+    loaded: true,
+    inputSize: 384,
+    inChannels: 5,
+    outChannels: 3,
+    archId: 4,
+  });
+
+  const nanV4Wasm = Object.create(wasmFresh);
+  let v4InputCalled = false;
+  let v4ForwardCalled = false;
+  nanV4Wasm.buildMicroUNetInputRgbaV4 = (...args) => {
+    v4InputCalled = true;
+    return wasmFresh.buildMicroUNetInputRgbaV4(...args);
+  };
+  nanV4Wasm.forwardV4 = () => {
+    v4ForwardCalled = true;
+    return {
+      sticker: new Float32Array(384 * 384).fill(Number.NaN),
+      ownRim: null,
+      neckWall: null,
+      size: 384,
+      inChannels: 5,
+      outChannels: 3,
+    };
+  };
+
+  const outNanFallback = renderNaturalBubbleSticker(
+    {
+      modelRgba: modelRgba384,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi: roi384,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+    },
+    nanV4Wasm,
+  );
+  assert.equal(v4InputCalled, true, 'arch=4 inCh=5 path must invoke buildMicroUNetInputRgbaV4');
+  assert.equal(v4ForwardCalled, true, 'arch=4 inCh=5 path must invoke forwardV4');
+  assert.ok(outNanFallback, '384x384 NaN forwardV4 must fall back to classic 256x256 without skewing');
+  assert.equal(outNanFallback.usedNeuralModel, false);
+  assert.equal(outNanFallback.gridSize, 256);
+  assert.ok(
+    iou(outNanFallback.tightNaturalRect, bubbleRect) > 0.70,
+    `384->256 NaN fallback rect skewed: ${JSON.stringify(outNanFallback.tightNaturalRect)} vs ${JSON.stringify(bubbleRect)}`,
+  );
+
+  // Case 3: Loaded arch=4 W8A32 384x384 model returning valid sticker+ownRim+neckWall -> invokes extractTightBoundsV4 & renders 384px sticker!
+  const goodV4Wasm = Object.create(wasmFresh);
+  let stage3V4Called = false;
+  const synthSticker384 = new Float32Array(384 * 384);
+  const synthRim384 = new Float32Array(384 * 384);
+  const synthNeck384 = new Float32Array(384 * 384);
+  for (let y = 0; y < 384; y += 1) {
+    for (let x = 0; x < 384; x += 1) {
+      const d = Math.hypot((x - 192) / 118, (y - 192) / 90);
+      if (d <= 1.0) synthSticker384[y * 384 + x] = 0.95;
+      if (Math.abs(d - 1.0) <= 0.05) synthRim384[y * 384 + x] = 0.85;
+    }
+  }
+  goodV4Wasm.forwardV4 = () => ({
+    sticker: synthSticker384,
+    ownRim: synthRim384,
+    neckWall: synthNeck384,
+    size: 384,
+    inChannels: 5,
+    outChannels: 3,
+  });
+  goodV4Wasm.extractTightBoundsV4 = (params) => {
+    stage3V4Called = true;
+    assert.equal(params.probNeckWall, synthNeck384, 'NaturalBubbleStickerEngine must forward probNeckWall into extractTightBoundsV4');
+    return wasmFresh.extractTightBoundsV4(params);
+  };
+  const outV4Good = renderNaturalBubbleSticker(
+    {
+      modelRgba: modelRgba384,
+      hdRgba: hdCrop.rgba,
+      hdPixelWidth: hdCrop.width,
+      hdPixelHeight: hdCrop.height,
+      roi: roi384,
+      bubbleKind: 'white',
+      shadowEnabled: true,
+    },
+    goodV4Wasm,
+  );
+  assert.equal(stage3V4Called, true, 'arch=4 path must call wasm.extractTightBoundsV4');
+  assert.ok(outV4Good, 'arch=4 384x384 sticker render must succeed');
+  assert.equal(outV4Good.usedNeuralModel, true);
+  assert.equal(outV4Good.gridSize, 384);
+  assert.equal(outV4Good.probNeckWall, synthNeck384);
+  assert.ok(
+    iou(outV4Good.tightNaturalRect, bubbleRect) > 0.70,
+    `arch=4 384px sticker rect skewed: ${JSON.stringify(outV4Good.tightNaturalRect)} vs ${JSON.stringify(bubbleRect)}`,
+  );
+
+  wasmFresh.freeArena();
+  wasmFresh.freeModel();
+  assert.equal(wasmFresh.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after arch=4 384px tests');
 });
