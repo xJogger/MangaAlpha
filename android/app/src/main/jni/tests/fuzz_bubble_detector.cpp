@@ -296,7 +296,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         assertValidCandidate(localCandidate);
     }
 
-    // 6. Fuzz .mabm v2 binary loader (raw fuzz stream + synthesized header edge cases).
+    // 6. Fuzz .mabm v2 binary loader (raw fuzz stream + synthesized arch=2/3/4 header edge cases).
     {
         BubbleMicroUNetModelC model;
         bubbleMicroUNetModelInit(&model);
@@ -318,6 +318,103 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             bubbleMicroUNetModelFree(&model);
         }
 
+        // Fuzz arch=4 parameter calculator & header parser directly (FP16 & W8A32 modes).
+        uint32_t fW = 0u, fB = 0u, fSc = 0u;
+        size_t fBytes = 0u;
+        const uint16_t fc0 = cur.u16();
+        const uint16_t fc1 = cur.u16();
+        const uint16_t fc2 = cur.u16();
+        const uint16_t fc3 = cur.u16();
+        const uint16_t fcb = cur.u16();
+        const uint16_t fnBot = cur.u16();
+        const uint16_t fcr = cur.u16();
+        const uint16_t fOutCh = cur.u16();
+        const uint16_t fInCh = cur.u16();
+        const uint16_t fdAttn = cur.u16();
+        const uint16_t fHeads = cur.u16();
+        const uint16_t fQuant = cur.u16();
+        (void)bubbleComputeArch4ParamCounts(
+            fc0, fc1, fc2, fc3, fcb, fnBot, fcr, fOutCh, fInCh, fdAttn, fHeads, fQuant,
+            &fW, &fB, &fSc, &fBytes);
+
+        if ((flags & 0x03u) == 1u && size >= BUBBLE_MABM_HEADER_BYTES) {
+            // Craft a minimal valid-size or mutated arch=4 header (c=8..16) to exercise W8A32/FP16 unpack paths.
+            const uint16_t sQ = (flags & 0x04u) ? 1u : 0u;
+            const uint16_t sDAttn = (flags & 0x08u) ? 16u : 0u;
+            const uint16_t sHeads = (sDAttn > 0u) ? 4u : 0u;
+            const uint16_t sOut = static_cast<uint16_t>((geomMode % 3u) + 1u);
+            uint32_t a4W = 0u, a4B = 0u, a4S = 0u;
+            size_t a4Bytes = 0u;
+            if (bubbleComputeArch4ParamCounts(8u, 8u, 8u, 8u, 8u, 1u, 8u, sOut, 5u, sDAttn, sHeads, sQ,
+                                              &a4W, &a4B, &a4S, &a4Bytes) == BUBBLE_STATUS_OK &&
+                a4Bytes <= (256u << 10)) {
+                std::vector<uint8_t> a4Buf(a4Bytes, 0u);
+                for (size_t i = 64u; i < a4Bytes; ++i) {
+                    a4Buf[i] = payloadLen > 0 ? payload[i % payloadLen] : 0u;
+                }
+                a4Buf[0] = 'M';
+                a4Buf[1] = 'A';
+                a4Buf[2] = 'B';
+                a4Buf[3] = 'M';
+                auto put32 = [&](size_t off, uint32_t v) {
+                    a4Buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+                    a4Buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                    a4Buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                    a4Buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+                };
+                auto put16 = [&](size_t off, uint16_t v) {
+                    a4Buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+                    a4Buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                };
+                static const uint32_t kArch4Sizes[3] = {256u, 320u, 384u};
+                put32(4u, 2u);
+                put32(8u, 4u);
+                put32(12u, kArch4Sizes[strideMode % 3u]);
+                put32(16u, a4W);
+                put32(20u, a4B);
+                put16(28u, 8u);
+                put16(30u, 8u);
+                put16(32u, 8u);
+                put16(34u, 8u);
+                put16(36u, 8u);
+                put16(38u, 1u);
+                put16(40u, 8u);
+                put16(42u, sOut);
+                put16(44u, 5u);
+                put16(46u, sDAttn);
+                put16(48u, sHeads);
+                put16(50u, sQ);
+                put32(52u, a4S);
+                if ((flags & 0x10u) != 0u) {
+                    a4Buf[56u + (geomMode & 7u)] = cur.u8();  // occasionally fuzz reserved bytes
+                }
+                put32(24u, bubbleComputeCrc32(a4Buf.data() + 64u, a4Bytes - 64u));
+                (void)bubbleMicroUNetModelLoad(&model, a4Buf.data(), a4Buf.size());
+                bubbleMicroUNetModelFree(&model);
+            }
+        }
+    }
+
+    // 6b. Fuzz v4 ch4 corner-safe geodesic distance map directly on arbitrary luma & coordinates.
+    {
+        const uint32_t gSide = static_cast<uint32_t>((geomMode % 64u) + 1u);
+        const size_t gN = static_cast<size_t>(gSide) * static_cast<size_t>(gSide);
+        std::vector<uint8_t> gLuma(gN, 200u);
+        std::vector<uint8_t> gDil(gN, 0u);
+        std::vector<uint8_t> gClosed(gN, 0u);
+        std::vector<float> gDist(gN, 0.0f);
+        for (size_t i = 0u; i < gN; ++i) {
+            gLuma[i] = payloadLen > 0 ? payload[i % payloadLen] : 200u;
+        }
+        const int32_t gTapX = static_cast<int32_t>(cur.u16()) - 64;
+        const int32_t gTapY = static_cast<int32_t>(cur.u16()) - 64;
+        bubbleComputeCornerSafeGeodesicCh4(
+            gLuma.data(), gDil.data(), gClosed.data(), gDist.data(), gSide, gTapX, gTapY);
+        for (size_t i = 0u; i < gN; ++i) {
+            if (!std::isfinite(gDist[i]) || !(gDist[i] > 0.0f) || gDist[i] > 1.0f) {
+                std::abort();
+            }
+        }
     }
 
     // 7. Fuzz Fast Guided Filter, contour drop shadow, premul alpha cutout, and e-ink pure B&W moat composer.
@@ -390,32 +487,38 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    // 8. Fuzz dynamic Stage-3 (256 or 320, dual-head) & Stage-4 dual-head cutout on synthetic inputs.
+    // 8. Fuzz dynamic Stage-3 (256, 320, or 384; dual/tri-head with probNeckWall) & Stage-4 cutout.
     if ((flags & 0x07u) == 0u) {
-        const int32_t gSize = (flags & 0x08u) ? 320 : 256;
+        static const int32_t kGridSizes[3] = {256, 320, 384};
+        const int32_t gSize = kGridSizes[(flags >> 3) % 3u];
         const size_t gN = static_cast<size_t>(gSize) * static_cast<size_t>(gSize);
         std::vector<float> probGrid(gN, 0.0f);
         std::vector<float> rimGrid(gN, 0.0f);
+        std::vector<float> neckGrid(gN, 0.0f);
         std::vector<uint8_t> rgbaGrid(gN * 4u, 255u);
         for (size_t i = 0u; i < gN; ++i) {
             const uint8_t b0 = payloadLen > 0 ? payload[i % payloadLen] : 200u;
             const uint8_t b1 = payloadLen > 0 ? payload[(i * 5u + 3u) % payloadLen] : 180u;
             const uint8_t b2 = payloadLen > 0 ? payload[(i * 7u + 1u) % payloadLen] : 120u;
+            const uint8_t b3 = payloadLen > 0 ? payload[(i * 11u + 5u) % payloadLen] : 60u;
             probGrid[i] = static_cast<float>(b0) / 255.0f;
             rimGrid[i] = static_cast<float>(b2) / 255.0f;
+            neckGrid[i] = static_cast<float>(b3) / 255.0f;
             rgbaGrid[i * 4u + 0u] = b1;
             rgbaGrid[i * 4u + 1u] = b1;
             rgbaGrid[i * 4u + 2u] = b1;
             rgbaGrid[i * 4u + 3u] = 255u;
         }
         const bool useRim = (flags & 0x10u) != 0u;
+        const bool useNeck = (flags & 0x20u) != 0u;
         const int32_t vx0 = static_cast<int32_t>(cur.u8() % 32u);
         const int32_t vy0 = static_cast<int32_t>(cur.u8() % 32u);
         const int32_t vx1 = gSize - static_cast<int32_t>(cur.u8() % 32u);
         const int32_t vy1 = gSize - static_cast<int32_t>(cur.u8() % 32u);
         BubbleMaskBoundsC bnd{};
-        (void)extractTightBubbleBoundsWithBarrierClipped(
+        (void)extractTightBubbleBoundsWithBarrierV4(
             probGrid.data(), useRim ? rimGrid.data() : nullptr,
+            useNeck ? neckGrid.data() : nullptr,
             rgbaGrid.data(), gSize * 4, gSize, cfg.invertLuma, 2u,
             tapX, tapY, 0.45f, 3, 1u, vx0, vy0, vx1, vy1,
             probGrid.data(), useRim ? rimGrid.data() : nullptr, &bnd);

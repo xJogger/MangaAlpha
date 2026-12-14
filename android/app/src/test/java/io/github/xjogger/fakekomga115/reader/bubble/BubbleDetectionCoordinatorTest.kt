@@ -2376,4 +2376,156 @@ class BubbleDetectionCoordinatorTest {
             display.releaseOwner()
         }
     }
+
+    @Test
+    fun arch4TriHead384GridPlumbsEndToEndFromPredictToStage4Cutout(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenBitmapSide = AtomicInteger(-1)
+        val seenCutoutGridSize = AtomicInteger(-1)
+        val seenCutoutRimMask = AtomicReference<FloatArray?>(null)
+        val mask384 = FloatArray(384 * 384) { 0.92f }
+        val rim384 = FloatArray(384 * 384) { 0.80f }
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.microUNetInputSizeOverrideForTest = 384
+        BubbleDetectorNative.microUNetInChannelsOverrideForTest = 5
+        BubbleDetectorNative.microUNetOutChannelsOverrideForTest = 3
+        BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+            { roiBmp, _, _, _, allowModel, _, _, _, _, _ ->
+                seenBitmapSide.set(roiBmp.width)
+                assertEquals(384, roiBmp.height)
+                BubbleMaskPrediction(
+                    mask256 = mask384.copyOf(),
+                    minX = 72,
+                    minY = 72,
+                    maxX = 312,
+                    maxY = 312,
+                    area = 240 * 240,
+                    usedMicroUNet = allowModel,
+                    isDarkBubble = false,
+                    rimMask = rim384.copyOf(),
+                    gridSize = 384,
+                )
+            }
+        BubbleDetectorNative.applyGuidedCutoutDualOverrideForTest =
+            { _, _, _, _, rim, gridSize, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ->
+                seenCutoutGridSize.set(gridSize)
+                seenCutoutRimMask.set(rim)
+                true
+            }
+
+        try {
+            assertEquals(5, BubbleDetectorNative.microUNetInChannels)
+            assertEquals(3, BubbleDetectorNative.microUNetOutChannels)
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val hit = makeHit(200f, 180f, display)
+            val maskData = coordinator.predictNaturalStickerMask(hit, bubbleA, BubbleDetectorNative.activeEpoch)
+            assertNotNull(maskData)
+            assertEquals("arch=4 384x384 model must render 384px ROI bitmap", 384, seenBitmapSide.get())
+            assertEquals(384, maskData!!.gridSize)
+            assertNotNull("arch=4 tri-head must preserve rimMask in NaturalStickerMaskData", maskData.rimMask)
+            assertEquals(384 * 384, maskData.rimMask!!.size)
+
+            val placement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = RectF(50f, 50f, 150f, 130f),
+                viewportWidthDp = 540f,
+                viewportHeightDp = 960f,
+                density = hit.density,
+                einkMode = false,
+            )
+            val sticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = placement,
+                jobEpoch = BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(sticker)
+            assertEquals("Stage-4 cutout must receive gridSize=384", 384, seenCutoutGridSize.get())
+            assertNotNull("Stage-4 cutout must receive non-null rimMask", seenCutoutRimMask.get())
+            assertEquals(0.80f, seenCutoutRimMask.get()!![0], 1e-5f)
+            sticker!!.foreground.recycle()
+            sticker.shadow?.recycle()
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun arch4Grid384FallbackToClassic256UpdatesGridSizeMinAreaAndStage4Cutout(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val seenBitmapSides = mutableListOf<Int>()
+        val seenCutoutGridSize = AtomicInteger(-1)
+        val mask256 = FloatArray(256 * 256) { 0.85f }
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.microUNetInputSizeOverrideForTest = 384
+        BubbleDetectorNative.microUNetInChannelsOverrideForTest = 5
+        BubbleDetectorNative.microUNetOutChannelsOverrideForTest = 3
+        BubbleDetectorNative.predictMaskWithValidBoundsOverrideForTest =
+            { roiBmp, _, _, _, _, _, _, _, _, _ ->
+                seenBitmapSides.add(roiBmp.width)
+                val pass = seenBitmapSides.size
+                // Simulate JNI 384 -> 256 bilinear classic fallback: returns gridSize=256, usedMicroUNet=false,
+                // area=36 (valid for 256 minArea=24, would fail 384 minArea=54!), hitting right wall on pass 1!
+                BubbleMaskPrediction(
+                    mask256 = mask256.copyOf(),
+                    minX = 48,
+                    minY = 48,
+                    maxX = if (pass == 1) 252 else 208,
+                    maxY = 208,
+                    area = 36,
+                    usedMicroUNet = false,
+                    isDarkBubble = false,
+                    rimMask = null,
+                    gridSize = 256,
+                )
+            }
+        BubbleDetectorNative.applyGuidedCutoutDualOverrideForTest =
+            { _, _, _, _, rim, gridSize, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ ->
+                assertNull("Classic fallback must not supply rimMask", rim)
+                seenCutoutGridSize.set(gridSize)
+                true
+            }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val hit = makeHit(200f, 180f, display)
+            val maskData = coordinator.predictNaturalStickerMask(hit, bubbleA, BubbleDetectorNative.activeEpoch)
+            assertNotNull("Classic 256 fallback with area=36 must be accepted", maskData)
+            assertEquals("Pass-1 renders 384, R6 hop-1 switches directly to 256 after classic fallback", listOf(384, 256), seenBitmapSides)
+            assertEquals(256, maskData!!.gridSize)
+            assertFalse(maskData.usedMicroUNet)
+            assertNull(maskData.rimMask)
+
+            val placement = BubbleGeometry.computeInPlaceStickerPlacement(
+                tightRectDp = RectF(50f, 50f, 150f, 130f),
+                viewportWidthDp = 540f,
+                viewportHeightDp = 960f,
+                density = hit.density,
+                einkMode = false,
+            )
+            val sticker = coordinator.composeNaturalStickerFromMemory(
+                hit = hit,
+                maskData = maskData,
+                placement = placement,
+                jobEpoch = BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(sticker)
+            assertEquals("Stage-4 cutout must receive fallback gridSize=256", 256, seenCutoutGridSize.get())
+            sticker!!.foreground.recycle()
+            sticker.shadow?.recycle()
+        } finally {
+            display.releaseOwner()
+        }
+    }
 }

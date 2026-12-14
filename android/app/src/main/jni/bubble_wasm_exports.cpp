@@ -203,7 +203,7 @@ inline int32_t clampI64ToI32W(int64_t v, int32_t lo, int32_t hi) noexcept {
 }
 
 inline bool isSupportedGridSizeW(int32_t size) noexcept {
-    return size == 256 || size == 320;
+    return size == 256 || size == 320 || size == 384;
 }
 
 inline bool validateLinearRangeW(const void* ptr, uint64_t elemCount, uint64_t elemBytes) noexcept {
@@ -523,7 +523,7 @@ __attribute__((used)) float hypotf(float x, float y) {
 
 MA_WASM_EXPORT("ma_wasm_abi_version")
 uint32_t ma_wasm_abi_version(void) {
-    return 1u;
+    return 2u;
 }
 
 MA_WASM_EXPORT("ma_wasm_malloc")
@@ -856,6 +856,11 @@ uint32_t ma_unet_model_out_channels(void) {
     return gWasmModel.loaded ? static_cast<uint32_t>(gWasmModel.outChannels) : 0u;
 }
 
+MA_WASM_EXPORT("ma_unet_model_in_channels")
+uint32_t ma_unet_model_in_channels(void) {
+    return gWasmModel.loaded ? static_cast<uint32_t>(gWasmModel.inChannels) : 0u;
+}
+
 MA_WASM_EXPORT("ma_unet_model_arch_id")
 uint32_t ma_unet_model_arch_id(void) {
     return gWasmModel.loaded ? gWasmModel.archId : 0u;
@@ -894,12 +899,72 @@ int32_t ma_unet_build_input_rgba(
         rgbaView.ptr, rgbaView.stride, size, tapX, tapY, invertLuma ? 1u : 0u, outInputPtr));
 }
 
+MA_WASM_EXPORT("ma_unet_build_input_rgba_v4")
+int32_t ma_unet_build_input_rgba_v4(
+    const uint8_t* rgbaPtr,
+    int32_t strideBytes,
+    int32_t size,
+    int32_t inChannels,
+    float tapX,
+    float tapY,
+    uint32_t invertLuma,
+    float* outInputPtr) {
+    if (!isSupportedGridSizeW(size) ||
+        (inChannels != 4 && inChannels != 5) ||
+        !validateRgbaSurfaceW(rgbaPtr, size, size, strideBytes) ||
+        !validateLinearRangeW(
+            outInputPtr,
+            static_cast<uint64_t>(inChannels) * static_cast<uint64_t>(size) * static_cast<uint64_t>(size),
+            sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, size, size, strideBytes);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
+    return static_cast<int32_t>(bubbleBuildMicroUNetInputRgbaV4(
+        rgbaView.ptr, rgbaView.stride, size, inChannels, tapX, tapY, invertLuma ? 1u : 0u, outInputPtr));
+}
+
+MA_WASM_EXPORT("ma_compute_corner_safe_geodesic_ch4")
+int32_t ma_compute_corner_safe_geodesic_ch4(
+    const uint8_t* lumaPtr,
+    uint32_t size,
+    int32_t tapX,
+    int32_t tapY,
+    float* outCh4Ptr) {
+    if (size == 0u || size > 1024u) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN = static_cast<uint64_t>(size) * static_cast<uint64_t>(size);
+    if (!validateLinearRangeW(lumaPtr, planeN, 1ULL) ||
+        !validateLinearRangeW(outCh4Ptr, planeN, sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    uint8_t* dilBuf = static_cast<uint8_t*>(heapMalloc(static_cast<size_t>(planeN)));
+    uint8_t* closedDark = static_cast<uint8_t*>(heapMalloc(static_cast<size_t>(planeN)));
+    if (!dilBuf || !closedDark) {
+        heapFree(dilBuf);
+        heapFree(closedDark);
+        return static_cast<int32_t>(BUBBLE_STATUS_OOM);
+    }
+    bubbleComputeCornerSafeGeodesicCh4(lumaPtr, dilBuf, closedDark, outCh4Ptr, size, tapX, tapY);
+    heapFree(dilBuf);
+    heapFree(closedDark);
+    return static_cast<int32_t>(BUBBLE_STATUS_OK);
+}
+
 MA_WASM_EXPORT("ma_unet_forward_dual")
 int32_t ma_unet_forward_dual(
     const float* inputPtr,
     float* outStickerPtr,
     float* outRimPtr) {
-    if (!gWasmModel.loaded || !isSupportedGridSizeW(static_cast<int32_t>(gWasmModel.inputSize))) {
+    if (!gWasmModel.loaded ||
+        !isSupportedGridSizeW(static_cast<int32_t>(gWasmModel.inputSize)) ||
+        (gWasmModel.inChannels != 0u && gWasmModel.inChannels != 4u)) {
         return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
     }
     const uint64_t planeN =
@@ -911,6 +976,32 @@ int32_t ma_unet_forward_dual(
     }
     return static_cast<int32_t>(bubbleMicroUNetForwardDual(
         &gWasmModel, &gWasmArena, inputPtr, outStickerPtr, outRimPtr,
+        nullptr, nullptr, nullptr, 0));
+}
+
+MA_WASM_EXPORT("ma_unet_forward_v4")
+int32_t ma_unet_forward_v4(
+    const float* inPtr,
+    float* outStickerPtr,
+    float* outRimPtr,
+    float* outNeckPtr) {
+    if (!gWasmModel.loaded || !isSupportedGridSizeW(static_cast<int32_t>(gWasmModel.inputSize))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t inCh = (gWasmModel.inChannels == 0u) ? 4ULL : static_cast<uint64_t>(gWasmModel.inChannels);
+    if (inCh != 4ULL && inCh != 5ULL) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN =
+        static_cast<uint64_t>(gWasmModel.inputSize) * static_cast<uint64_t>(gWasmModel.inputSize);
+    if (!validateLinearRangeW(inPtr, inCh * planeN, sizeof(float)) ||
+        !validateLinearRangeW(outStickerPtr, planeN, sizeof(float)) ||
+        (outRimPtr != nullptr && !validateLinearRangeW(outRimPtr, planeN, sizeof(float))) ||
+        (outNeckPtr != nullptr && !validateLinearRangeW(outNeckPtr, planeN, sizeof(float)))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    return static_cast<int32_t>(bubbleMicroUNetForwardV4(
+        &gWasmModel, &gWasmArena, inPtr, outStickerPtr, outRimPtr, outNeckPtr,
         nullptr, nullptr, nullptr, 0));
 }
 
@@ -1027,6 +1118,75 @@ int32_t ma_unet_extract_bounds_rect_clipped(
     BubbleMaskBoundsC bnd{};
     const BubbleStatusC st = extractTightBubbleBoundsWithBarrierClipped(
         probStickerPtr, probRimPtr, guidePtr, guideStride, size,
+        invertLuma ? 1u : 0u, static_cast<uint8_t>(isDarkBubble),
+        tapX, tapY, probThreshold, marginPx, suppressForeign ? 1u : 0u,
+        validX0, validY0, validX1, validY1,
+        outCleanedProbPtr, outCleanedRimPtr, &bnd);
+    outBounds6Ptr[0] = bnd.minX;
+    outBounds6Ptr[1] = bnd.minY;
+    outBounds6Ptr[2] = bnd.maxX;
+    outBounds6Ptr[3] = bnd.maxY;
+    outBounds6Ptr[4] = bnd.area;
+    outBounds6Ptr[5] = static_cast<int32_t>(bnd.isDarkBubble);
+    return static_cast<int32_t>(st);
+}
+
+MA_WASM_EXPORT("ma_stage3_extract_tight_bounds_v4")
+int32_t ma_stage3_extract_tight_bounds_v4(
+    const float* probStickerPtr,
+    const float* probOwnRimPtr,
+    const float* probNeckWallPtr,
+    const uint8_t* rgbaPtr,
+    int32_t stride,
+    int32_t size,
+    uint32_t invertLuma,
+    uint32_t isDarkBubble,
+    float tapX,
+    float tapY,
+    float probThreshold,
+    int32_t marginPx,
+    uint32_t suppressForeign,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
+    float* outCleanedProbPtr,
+    float* outCleanedRimPtr,
+    int32_t* outBounds6Ptr) {
+    const bool hasOutBounds = validateLinearRangeW(outBounds6Ptr, 6ULL, sizeof(int32_t));
+    if (hasOutBounds) {
+        for (int i = 0; i < 6; ++i) outBounds6Ptr[i] = 0;
+    }
+    if (!hasOutBounds || !isSupportedGridSizeW(size)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN = static_cast<uint64_t>(size) * static_cast<uint64_t>(size);
+    if (!validateLinearRangeW(probStickerPtr, planeN, sizeof(float)) ||
+        (probOwnRimPtr != nullptr && !validateLinearRangeW(probOwnRimPtr, planeN, sizeof(float))) ||
+        (probNeckWallPtr != nullptr && !validateLinearRangeW(probNeckWallPtr, planeN, sizeof(float))) ||
+        !validateLinearRangeW(outCleanedProbPtr, planeN, sizeof(float)) ||
+        (outCleanedRimPtr != nullptr && !validateLinearRangeW(outCleanedRimPtr, planeN, sizeof(float)))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const uint8_t* guidePtr = nullptr;
+    int32_t guideStride = 0;
+    if (rgbaPtr != nullptr) {
+        if (!validateRgbaSurfaceW(rgbaPtr, size, size, stride)) {
+            return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+        }
+        const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, size, size, stride);
+        if (viewSt != BUBBLE_STATUS_OK) {
+            return static_cast<int32_t>(viewSt);
+        }
+        guidePtr = rgbaView.ptr;
+        guideStride = rgbaView.stride;
+    }
+
+    BubbleMaskBoundsC bnd{};
+    const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+        probStickerPtr, probOwnRimPtr, probNeckWallPtr, guidePtr, guideStride, size,
         invertLuma ? 1u : 0u, static_cast<uint8_t>(isDarkBubble),
         tapX, tapY, probThreshold, marginPx, suppressForeign ? 1u : 0u,
         validX0, validY0, validX1, validY1,

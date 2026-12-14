@@ -3844,6 +3844,605 @@ static bool testV443Arch3OddNbotLargeC2ArenaWorkBNoOverflow() {
     return true;
 }
 
+static bool buildSyntheticArch4Mabm(
+    uint16_t inputSize,
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint8_t** outBuf,
+    size_t* outSize) {
+    uint32_t wCount = 0u;
+    uint32_t bCount = 0u;
+    uint32_t sCount = 0u;
+    size_t totalBytes = 0u;
+    if (bubbleComputeArch4ParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels,
+                                      inChannels, dAttn, numHeads, quantMode,
+                                      &wCount, &bCount, &sCount, &totalBytes) != BUBBLE_STATUS_OK) {
+        return false;
+    }
+    uint8_t* buf = static_cast<uint8_t*>(calloc(totalBytes, 1u));
+    if (!buf) return false;
+
+    buf[0] = 'M';
+    buf[1] = 'A';
+    buf[2] = 'B';
+    buf[3] = 'M';
+    writeLe32Host(buf + 4, 2u);
+    writeLe32Host(buf + 8, 4u);
+    writeLe32Host(buf + 12, inputSize);
+    writeLe32Host(buf + 16, wCount);
+    writeLe32Host(buf + 20, bCount);
+    writeLe16Host(buf + 28, c0);
+    writeLe16Host(buf + 30, c1);
+    writeLe16Host(buf + 32, c2);
+    writeLe16Host(buf + 34, c3);
+    writeLe16Host(buf + 36, cb);
+    writeLe16Host(buf + 38, nBot);
+    writeLe16Host(buf + 40, cr);
+    writeLe16Host(buf + 42, outChannels);
+    writeLe16Host(buf + 44, inChannels);
+    writeLe16Host(buf + 46, dAttn);
+    writeLe16Host(buf + 48, numHeads);
+    writeLe16Host(buf + 50, quantMode);
+    writeLe32Host(buf + 52, sCount);
+    // bytes[56..63] stay strictly 0 from calloc.
+
+    uint32_t rng = 0x2468ACE1u ^ (static_cast<uint32_t>(c0) << 12) ^
+                   (static_cast<uint32_t>(dAttn) << 4) ^ static_cast<uint32_t>(inputSize);
+    uint8_t* ptr = buf + 64u;
+    if (quantMode == 1u) {
+        for (uint32_t i = 0u; i < sCount; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float sc = 0.0005f + (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f) * 0.0020f;
+            writeLe16Host(ptr + static_cast<size_t>(i) * 2u, f32ToF16Host(sc));
+        }
+        ptr += static_cast<size_t>(sCount) * 2u;
+        for (uint32_t i = 0u; i < wCount; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const int8_t q = static_cast<int8_t>(static_cast<int32_t>((rng >> 24) % 255u) - 127);
+            ptr[i] = static_cast<uint8_t>(q);
+        }
+        ptr += static_cast<size_t>(wCount);
+    } else {
+        for (uint32_t i = 0u; i < wCount; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float val = (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f - 0.5f) * 0.08f;
+            writeLe16Host(ptr + static_cast<size_t>(i) * 2u, f32ToF16Host(val));
+        }
+        ptr += static_cast<size_t>(wCount) * 2u;
+    }
+    for (uint32_t i = 0u; i < bCount; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const float val = (static_cast<float>((rng >> 16) & 0xFFFFu) / 65535.0f - 0.5f) * 0.12f;
+        uint32_t bits = 0u;
+        memcpy(&bits, &val, sizeof(bits));
+        writeLe32Host(ptr + static_cast<size_t>(i) * 4u, bits);
+    }
+
+    const uint32_t crc = bubbleComputeCrc32(buf + 64u, totalBytes - 64u);
+    writeLe32Host(buf + 24, crc);
+    *outBuf = buf;
+    *outSize = totalBytes;
+    return true;
+}
+
+// 49. (v4.5.0 Wave v4-2A) arch=4 param counts, W8A32 exact dequant roundtrip, & malformed header rejection
+static bool testV450Arch4ParamCountsW8A32AndMalformedHeaders() {
+    // 1. Default arch=4 W8A32 spec: S=384, (20,32,64,128,320), nBot=3, cr=24, inCh=5, outCh=3, dAttn=64, numHeads=4, quantMode=1
+    uint32_t wDef = 0u, bDef = 0u, sDef = 0u;
+    size_t bytesDef = 0u;
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1,
+                                        &wDef, &bDef, &sDef, &bytesDef) == BUBBLE_STATUS_OK,
+          "default arch=4 param counts failed");
+    CHECK(wDef == 559148u && bDef == 4811u && sDef == 4811u && bytesDef == 588078u,
+          "default arch=4 param counts mismatch: W=%u B=%u S=%u bytes=%zu", wDef, bDef, sDef, bytesDef);
+
+    // 2. dAttn=0 (35-layer) FP16 mode: W = 559148 - (192*320 + 320*64) = 477228, B = 4811 - 512 = 4299
+    uint32_t wNoAttn = 0u, bNoAttn = 0u, sNoAttn = 0u;
+    size_t bytesNoAttn = 0u;
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 0, 0, 0,
+                                        &wNoAttn, &bNoAttn, &sNoAttn, &bytesNoAttn) == BUBBLE_STATUS_OK,
+          "dAttn=0 arch=4 param counts failed");
+    CHECK(wNoAttn == 477228u && bNoAttn == 4299u && sNoAttn == 0u && bytesNoAttn == 971716u,
+          "dAttn=0 arch=4 mismatch: W=%u B=%u S=%u bytes=%zu", wNoAttn, bNoAttn, sNoAttn, bytesNoAttn);
+
+    // 3. Synthetic arch=4 W8A32 load & exact per-output-channel dequant verification
+    uint8_t* raw = nullptr;
+    size_t rawSize = 0u;
+    CHECK(buildSyntheticArch4Mabm(384, 20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, &raw, &rawSize),
+          "buildSyntheticArch4Mabm default failed");
+    CHECK(rawSize == 588078u, "default arch=4 size expected 588078 got %zu", rawSize);
+
+    BubbleMicroUNetModelC mod;
+    bubbleMicroUNetModelInit(&mod);
+    CHECK(bubbleMicroUNetModelLoad(&mod, raw, rawSize) == BUBBLE_STATUS_OK, "default arch=4 load failed");
+    CHECK(mod.loaded == 1u && mod.archId == 4u && mod.inputSize == 384u &&
+          mod.inChannels == 5u && mod.outChannels == 3u && mod.nBot == 3u &&
+          mod.dAttn == 64u && mod.numHeads == 4u && mod.quantMode == 1u &&
+          mod.weightCount == 559148u && mod.biasCount == 4811u && mod.scaleCount == 4811u &&
+          mod.botDilations[0] == 1u && mod.botDilations[1] == 2u && mod.botDilations[2] == 4u &&
+          mod.refineDilation2 == 2u,
+          "arch=4 parsed header fields mismatch");
+
+    // Verify exact bit-for-bit W8A32 dequant on enc0_conv (layer 0: 20 outCh x 45 elems) and head (last layer: 3 outCh x 24 elems)
+    const uint8_t* sPtr = raw + 64u;
+    const uint8_t* qPtr = sPtr + static_cast<size_t>(mod.scaleCount) * 2u;
+    for (uint32_t oc = 0u; oc < 20u; ++oc) {
+        const uint16_t sBits = static_cast<uint16_t>(sPtr[oc * 2u] | (static_cast<uint16_t>(sPtr[oc * 2u + 1u]) << 8));
+        const float sc = bubbleUnpackFp16ToFloat(sBits);
+        for (uint32_t e = 0u; e < 45u; ++e) {
+            const size_t idx = static_cast<size_t>(oc) * 45u + static_cast<size_t>(e);
+            const float expected = static_cast<float>(static_cast<int8_t>(qPtr[idx])) * sc;
+            CHECK(memcmp(&mod.weights[idx], &expected, sizeof(float)) == 0,
+                  "W8A32 enc0_conv weight mismatch at idx=%zu", idx);
+        }
+    }
+    const size_t headWOff = static_cast<size_t>(mod.weightCount) - 3u * 24u;
+    const size_t headSOff = static_cast<size_t>(mod.scaleCount) - 3u;
+    for (uint32_t oc = 0u; oc < 3u; ++oc) {
+        const size_t si = headSOff + oc;
+        const uint16_t sBits = static_cast<uint16_t>(sPtr[si * 2u] | (static_cast<uint16_t>(sPtr[si * 2u + 1u]) << 8));
+        const float sc = bubbleUnpackFp16ToFloat(sBits);
+        for (uint32_t e = 0u; e < 24u; ++e) {
+            const size_t idx = headWOff + static_cast<size_t>(oc) * 24u + static_cast<size_t>(e);
+            const float expected = static_cast<float>(static_cast<int8_t>(qPtr[idx])) * sc;
+            CHECK(memcmp(&mod.weights[idx], &expected, sizeof(float)) == 0,
+                  "W8A32 head weight mismatch at idx=%zu", idx);
+        }
+    }
+    bubbleMicroUNetModelFree(&mod);
+
+    // 4. Strict rejection of malformed arch=4 headers & corrupted W8A32 scales
+    auto expectReject = [&](const uint8_t* buf, size_t sz, const char* reason) -> bool {
+        BubbleMicroUNetModelC tmp;
+        bubbleMicroUNetModelInit(&tmp);
+        const BubbleStatusC st = bubbleMicroUNetModelLoad(&tmp, buf, sz);
+        const bool ok = (st == BUBBLE_STATUS_INVALID_ARG && tmp.loaded == 0u);
+        bubbleMicroUNetModelFree(&tmp);
+        if (!ok) {
+            fprintf(stderr, "  Expected INVALID_ARG for %s, got status=%d loaded=%u\n", reason, static_cast<int>(st), tmp.loaded);
+        }
+        return ok;
+    };
+
+    // 4a. Non-zero reserved bytes [56..63]
+    for (int32_t r = 56; r < 64; ++r) {
+        raw[r] = 1u;
+        CHECK(expectReject(raw, rawSize, "non-zero reserved byte [56..63]"), "reserved[%d] accepted", r);
+        raw[r] = 0u;
+    }
+
+    // 4b. Bad CRC32
+    raw[24] ^= 0x80u;
+    CHECK(expectReject(raw, rawSize, "bad CRC32"), "bad CRC32 accepted");
+    raw[24] ^= 0x80u;
+
+    // 4c. Bad inChannels (4 instead of 5)
+    writeLe16Host(raw + 44, 4u);
+    CHECK(expectReject(raw, rawSize, "arch=4 inChannels=4"), "inChannels=4 accepted");
+    writeLe16Host(raw + 44, 5u);
+
+    // 4d. Bad inputSize (512)
+    writeLe32Host(raw + 12, 512u);
+    CHECK(expectReject(raw, rawSize, "arch=4 inputSize=512"), "inputSize=512 accepted");
+    writeLe32Host(raw + 12, 384u);
+
+    // 4e. Bad dAttn / numHeads combinations
+    writeLe16Host(raw + 46, 0u);  // dAttn=0 with numHeads=4
+    CHECK(expectReject(raw, rawSize, "dAttn=0 numHeads=4"), "dAttn=0 numHeads=4 accepted");
+    writeLe16Host(raw + 46, 64u);
+    writeLe16Host(raw + 48, 3u);  // numHeads=3 not in {1,2,4,8}
+    CHECK(expectReject(raw, rawSize, "numHeads=3"), "numHeads=3 accepted");
+    writeLe16Host(raw + 48, 4u);
+
+    // 4f. Bad quantMode (2) & mismatched scaleCount
+    writeLe16Host(raw + 50, 2u);
+    CHECK(expectReject(raw, rawSize, "quantMode=2"), "quantMode=2 accepted");
+    writeLe16Host(raw + 50, 1u);
+    writeLe32Host(raw + 52, 0u);  // scaleCount=0 for quantMode=1
+    CHECK(expectReject(raw, rawSize, "scaleCount=0 for W8A32"), "scaleCount=0 accepted");
+    writeLe32Host(raw + 52, 4811u);
+
+    // 4g. Negative FP16 scale (-1.0f = 0xBC00) with valid recomputed CRC32
+    const uint8_t origS0 = raw[64], origS1 = raw[65];
+    writeLe16Host(raw + 64, 0xBC00u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "negative W8A32 scale"), "negative W8A32 scale accepted");
+
+    // 4h. NaN FP16 scale (0x7E00) with valid recomputed CRC32
+    writeLe16Host(raw + 64, 0x7E00u);
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    CHECK(expectReject(raw, rawSize, "NaN W8A32 scale"), "NaN W8A32 scale accepted");
+    raw[64] = origS0;
+    raw[65] = origS1;
+    writeLe32Host(raw + 24, bubbleComputeCrc32(raw + 64u, rawSize - 64u));
+    free(raw);
+
+    // 4i. Reject invalid arch=4 channel bounds & verify arch=3 still strictly rejects S=384
+    CHECK(bubbleComputeArch4ParamCounts(4, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "c0=4 (<8) must fail");
+    CHECK(bubbleComputeArch4ParamCounts(22, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "c0=22 (mod 4 != 0) must fail");
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 516, 3, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "cb=516 (>512) must fail");
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 0, 24, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "nBot=0 must fail");
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 3, 132, 3, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "cr=132 (>128) must fail");
+    CHECK(bubbleComputeArch4ParamCounts(20, 32, 64, 128, 320, 3, 24, 4, 5, 64, 4, 1, nullptr, nullptr, nullptr, nullptr) == BUBBLE_STATUS_INVALID_ARG,
+          "outCh=4 must fail");
+
+    uint8_t* rawArch3 = nullptr;
+    size_t szArch3 = 0u;
+    CHECK(buildSyntheticArch3Mabm(320, 24, 32, 64, 112, 160, 3, 32, 2, &rawArch3, &szArch3), "build arch=3 failed");
+    writeLe32Host(rawArch3 + 12, 384u);
+    CHECK(expectReject(rawArch3, szArch3, "arch=3 inputSize=384"), "arch=3 inputSize=384 must be rejected");
+    free(rawArch3);
+    return true;
+}
+
+// 50. (v4.5.0 Wave v4-2A) arch=4 W8A32 + TinyMHSA forward (1T vs 4T 0-LSB determinism, 5-ch input, & dAttn=0)
+static bool testV450Arch4W8A32AndTinyMhsaForwardZeroLsbDeterminism() {
+    // Part A: Full default S=384 W8A32 3-head + TinyMHSA (dAttn=64, numHeads=4)
+    uint8_t* raw = nullptr;
+    size_t rawSize = 0u;
+    CHECK(buildSyntheticArch4Mabm(384, 20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1, &raw, &rawSize),
+          "build default arch=4 failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK, "load default arch=4 failed");
+    free(raw);
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena ensure arch=4 failed");
+    CHECK(arena.mhsaQkv != nullptr && arena.mhsaOut != nullptr && arena.mhsaScores != nullptr,
+          "MHSA arena buffers must be allocated when dAttn > 0");
+
+    TestImage img;
+    CHECK(img.init(384, 384, 230), "384x384 test img init failed");
+    img.ellipse(192, 192, 96, 84, 12, 0);
+    img.ellipse(192, 192, 90, 78, 252, 0);
+    img.drawText(192, 192, 3, 4, 10, 22);
+
+    const size_t nPix = 384u * 384u;
+    float* in4 = static_cast<float*>(malloc(4u * nPix * sizeof(float)));
+    float* in5 = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+    float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* n1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* n4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    CHECK(in4 && in5 && s1 && r1 && n1 && s4 && r4 && n4, "arch=4 forward alloc failed");
+
+    CHECK(bubbleBuildMicroUNetInputRgba(img.rgba, img.stride, 384, 192.0f, 192.0f, 0u, in4) == BUBBLE_STATUS_OK,
+          "build 4-ch input failed");
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, 384, 5, 192.0f, 192.0f, 0u, in5) == BUBBLE_STATUS_OK,
+          "build 5-ch input failed");
+    // Channels 0..3 of 5-ch input must be 0-LSB identical to 4-ch input!
+    CHECK(memcmp(in4, in5, 4u * nPix * sizeof(float)) == 0,
+          "bubbleBuildMicroUNetInputRgbaV4 ch0..3 must be 0-LSB identical to 4-ch builder");
+    for (size_t i = 0u; i < nPix; ++i) {
+        const float v = in5[4u * nPix + i];
+        CHECK(isfinite(v) && v > 0.0f && v <= 1.0f, "invalid ch4[%zu]=%f", i, v);
+    }
+
+    bubbleMicroUNetSetThreadCount(1);
+    const double t1Start = nowMs();
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "arch=4 1T forward failed");
+    const double t1Ms = nowMs() - t1Start;
+
+    bubbleMicroUNetSetThreadCount(4);
+    const double t4Start = nowMs();
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "arch=4 4T forward failed");
+    const double t4Ms = nowMs() - t4Start;
+
+    int32_t diffS = 0, diffR = 0, diffN = 0;
+    for (size_t i = 0u; i < nPix; ++i) {
+        CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f, "invalid s1[%zu]=%f", i, s1[i]);
+        CHECK(isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f, "invalid r1[%zu]=%f", i, r1[i]);
+        CHECK(isfinite(n1[i]) && n1[i] >= 0.0f && n1[i] <= 1.0f, "invalid n1[%zu]=%f", i, n1[i]);
+        if (memcmp(&s1[i], &s4[i], sizeof(float)) != 0) ++diffS;
+        if (memcmp(&r1[i], &r4[i], sizeof(float)) != 0) ++diffR;
+        if (memcmp(&n1[i], &n4[i], sizeof(float)) != 0) ++diffN;
+    }
+    CHECK(diffS == 0 && diffR == 0 && diffN == 0,
+          "arch=4 4T vs 1T must be 0-LSB identical (diffS=%d diffR=%d diffN=%d)", diffS, diffR, diffN);
+    printf("    [bench] arch=4 default (384, W8A32, TinyMHSA 4H, 588078 B): 1T=%.2f ms, 4T=%.2f ms, bit-diff=0 LSB\n",
+           t1Ms, t4Ms);
+
+    // Verify TinyMHSA actively contributes (perturb Q and V biases in mhsa_qkv -> tests Q@K^T, softmax, V@attn, projW, residual).
+    // Offset of mhsa_qkv biases: sum of outCh before mhsa_qkv
+    // enc0(20)+enc0_res(40)+down1(52)+enc1_res(64)+down2(96)+enc2_res(128)+down3(192)+enc3_res(256)+down4(448)
+    // + 3*bot(1920) = 3216. Q=[3216..3279], K=[3280..3343], V=[3344..3407].
+    for (size_t k = 0u; k < 64u; ++k) {
+        model.biases[3216u + k] += ((k & 1u) != 0u) ? 4.0f : -4.0f;  // Q bias
+        model.biases[3344u + k] += 12.0f;                              // V bias
+    }
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "arch=4 perturbed MHSA forward failed");
+    int32_t changed = 0;
+    float maxDelta = 0.0f;
+    for (size_t i = 0u; i < nPix; ++i) {
+        CHECK(isfinite(s4[i]), "perturbed s4[%zu] non-finite", i);
+        const float d = fabsf(s4[i] - s1[i]);
+        if (d > maxDelta) maxDelta = d;
+        if (d > 1e-4f) ++changed;
+    }
+    CHECK(changed > 10000 && maxDelta > 1e-4f,
+          "TinyMHSA perturbation must measurably affect output (changed=%d maxDelta=%.6f)",
+          changed, maxDelta);
+
+    free(in4);
+    free(in5);
+    free(s1);
+    free(r1);
+    free(n1);
+    free(s4);
+    free(r4);
+    free(n4);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+
+    // Part B: arch=4 FP16 without MHSA (dAttn=0, outCh=2) zeroes outProbNeckWall cleanly
+    uint8_t* rawNoAttn = nullptr;
+    size_t szNoAttn = 0u;
+    CHECK(buildSyntheticArch4Mabm(256, 16, 24, 48, 64, 96, 2, 16, 2, 5, 0, 0, 0, &rawNoAttn, &szNoAttn),
+          "build dAttn=0 arch=4 failed");
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, rawNoAttn, szNoAttn) == BUBBLE_STATUS_OK, "load dAttn=0 arch=4 failed");
+    free(rawNoAttn);
+
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena dAttn=0 failed");
+    CHECK(arena.mhsaQkv == nullptr && arena.mhsaOut == nullptr && arena.mhsaScores == nullptr,
+          "dAttn=0 must not allocate MHSA arena buffers");
+
+    const size_t n256 = 256u * 256u;
+    float* in256 = static_cast<float*>(calloc(5u * n256, sizeof(float)));
+    float* outS = static_cast<float*>(calloc(n256, sizeof(float)));
+    float* outR = static_cast<float*>(calloc(n256, sizeof(float)));
+    float* outN = static_cast<float*>(malloc(n256 * sizeof(float)));
+    CHECK(in256 && outS && outR && outN, "dAttn=0 alloc failed");
+    for (size_t i = 0u; i < n256; ++i) outN[i] = 0.88f;
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in256, outS, outR, outN, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "dAttn=0 forward failed");
+    for (size_t i = 0u; i < n256; ++i) {
+        CHECK(isfinite(outS[i]) && isfinite(outR[i]) && outN[i] == 0.0f,
+              "outCh=2 arch=4 must zero outProbNeckWall at %zu", i);
+    }
+    free(in256);
+    free(outS);
+    free(outR);
+    free(outN);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+
+    // Part C: arch=4 numHeads=1 and numHeads=8 determinism check (S=256)
+    const uint16_t headCounts[2] = {1u, 8u};
+    for (int hi = 0; hi < 2; ++hi) {
+        uint8_t* hBuf = nullptr;
+        size_t hSz = 0u;
+        CHECK(buildSyntheticArch4Mabm(256, 16, 24, 32, 48, 64, 1, 16, 3, 5, 32, headCounts[hi], 1, &hBuf, &hSz),
+              "build numHeads=%u failed", headCounts[hi]);
+        bubbleMicroUNetModelInit(&model);
+        CHECK(bubbleMicroUNetModelLoad(&model, hBuf, hSz) == BUBBLE_STATUS_OK, "load numHeads=%u failed", headCounts[hi]);
+        free(hBuf);
+        bubbleMicroUNetArenaInit(&arena);
+        float* hiIn = static_cast<float*>(malloc(5u * n256 * sizeof(float)));
+        float* hS1 = static_cast<float*>(malloc(n256 * sizeof(float)));
+        float* hS4 = static_cast<float*>(malloc(n256 * sizeof(float)));
+        CHECK(hiIn && hS1 && hS4, "heads alloc failed");
+        for (size_t i = 0u; i < 5u * n256; ++i) hiIn[i] = static_cast<float>((i * 19u + 3u) % 251u) / 250.0f;
+        bubbleMicroUNetSetThreadCount(1);
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, hiIn, hS1, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "numHeads=%u 1T failed", headCounts[hi]);
+        bubbleMicroUNetSetThreadCount(4);
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, hiIn, hS4, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "numHeads=%u 4T failed", headCounts[hi]);
+        CHECK(memcmp(hS1, hS4, n256 * sizeof(float)) == 0,
+              "numHeads=%u 1T vs 4T must be 0-LSB identical", headCounts[hi]);
+        free(hiIn);
+        free(hS1);
+        free(hS4);
+        bubbleMicroUNetArenaFree(&arena);
+        bubbleMicroUNetModelFree(&model);
+    }
+
+    bubbleMicroUNetSetThreadCount(0);
+    return true;
+}
+
+// 51. (v4.5.0 Wave v4-2A) ch4 corner-safe geodesic blocks 45-degree 1px diagonal black wall & honors invertLuma
+static bool testV450Ch4CornerSafeGeodesicDiagonalWallBlocking() {
+    const uint32_t S = 256u;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    uint8_t* luma = static_cast<uint8_t*>(malloc(N));
+    uint8_t* dilBuf = static_cast<uint8_t*>(malloc(N));
+    uint8_t* closedDark = static_cast<uint8_t*>(malloc(N));
+    float* ch4 = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(luma && dilBuf && closedDark && ch4, "ch4 test alloc failed");
+
+    // White paper split diagonally by a STRICTLY 1px-thin 45-degree black line along x + y == 256.
+    // Every pixel (x, y) on x+y==255 is diagonally adjacent to (x+1, y+1) on x+y==257,
+    // flanked orthogonally by black wall pixels (x+1, y) and (x, y+1)!
+    memset(luma, 252, N);
+    for (uint32_t y = 0u; y < S; ++y) {
+        const int32_t x = static_cast<int32_t>(S) - static_cast<int32_t>(y);
+        if (x >= 0 && x < static_cast<int32_t>(S)) {
+            luma[y * S + static_cast<uint32_t>(x)] = 8u;
+        }
+    }
+
+    bubbleComputeCornerSafeGeodesicCh4(luma, dilBuf, closedDark, ch4, S, 80, 80);
+
+    // Seed pixel must be exact 1.0f; all values finite in (0, 1].
+    CHECK(ch4[80u * S + 80u] == 1.0f, "ch4 at seed must be 1.0f (got %f)", ch4[80u * S + 80u]);
+    for (size_t i = 0u; i < N; ++i) {
+        CHECK(isfinite(ch4[i]) && ch4[i] > 0.0f && ch4[i] <= 1.0f, "ch4[%zu]=%f out of range", i, ch4[i]);
+    }
+
+    // Compare two pixels equidistant from tap (80, 80):
+    //   - Same-side pixel (80, 160): distance 80px along white interior (x+y=240 < 256) -> analytical ch4 ~ 0.4529
+    //   - Across-wall pixel (136, 136): Euclidean 79.2px, strictly across 1px wall x+y=256 (x+y=272 > 256)
+    //     WITHOUT corner-safe diagonal barrier, (136,136) would have ch4 ~ 0.457 > sameSide!
+    //     WITH corner-safe diagonal barrier (+22.52 geodesic cost), analytical ch4 ~ 0.3719.
+    const float sameSide = ch4[160u * S + 80u];
+    const float acrossWall = ch4[136u * S + 136u];
+    CHECK(sameSide >= 0.44f && acrossWall <= 0.38f && (sameSide - acrossWall) >= 0.075f,
+          "ch4 corner-safe geodesic must block 1px 45-deg diagonal black wall (same=%.4f across=%.4f)",
+          sameSide, acrossWall);
+
+    // Immediate single diagonal step across the 1px wall: (127, 128) [x+y=255] -> (128, 129) [x+y=257]
+    // Must exhibit a sharp cliff (~0.510 -> ~0.408, drop >= 0.08), impossible without corner-safe flanks!
+    const float beforeDiag = ch4[128u * S + 127u];
+    const float afterDiag = ch4[129u * S + 128u];
+    CHECK((beforeDiag - afterDiag) >= 0.08f,
+          "single diagonal step across 1px 45-deg wall must drop >=0.08 (before=%.4f after=%.4f)",
+          beforeDiag, afterDiag);
+
+    // 3px-thick 45-deg diagonal black outline (realistic manga border) must drop across-wall ch4 steeply (<0.24)
+    for (uint32_t y = 0u; y < S; ++y) {
+        for (int32_t d = -1; d <= 1; ++d) {
+            const int32_t x = static_cast<int32_t>(S) - static_cast<int32_t>(y) + d;
+            if (x >= 0 && x < static_cast<int32_t>(S)) {
+                luma[y * S + static_cast<uint32_t>(x)] = 8u;
+            }
+        }
+    }
+    bubbleComputeCornerSafeGeodesicCh4(luma, dilBuf, closedDark, ch4, S, 80, 80);
+    const float sameSide3 = ch4[160u * S + 80u];
+    const float acrossWall3 = ch4[136u * S + 136u];
+    // 3px-wide x+y=S+{-1,0,+1} diagonal wall = 2 diagonal black hops (+45.0 geodesic -> analytical across ~ 0.3055)
+    CHECK(sameSide3 >= 0.44f && acrossWall3 <= 0.32f && (sameSide3 - acrossWall3) >= 0.14f,
+          "ch4 across 3px 45-deg diagonal wall must drop sharply (same=%.4f across=%.4f)",
+          sameSide3, acrossWall3);
+
+    // Also verify invertLuma=1 on an inverted dark bubble surrounded by a white outline
+    TestImage invImg;
+    CHECK(invImg.init(256, 256, 250), "invImg init failed");
+    invImg.fillRect(0, 0, 256, 256, 12);        // dark interior everywhere
+    invImg.outlineRect(64, 64, 128, 128, 3, 250);  // bright white outline around dark bubble
+    float* in5Inv = static_cast<float*>(malloc(5u * N * sizeof(float)));
+    CHECK(in5Inv != nullptr, "in5Inv alloc failed");
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(invImg.rgba, invImg.stride, 256, 5, 128.0f, 128.0f, 1u, in5Inv) == BUBBLE_STATUS_OK,
+          "5-ch inverted input failed");
+    const float* ch4Inv = in5Inv + 4u * N;
+    const float insideDark = ch4Inv[128u * S + 168u];   // 40px right inside dark bubble
+    const float outsideDark = ch4Inv[128u * S + 208u];  // 80px right outside white wall
+    CHECK(insideDark > outsideDark + 0.25f,
+          "invertLuma=1 ch4 must keep dark bubble interior high and drop across white wall (in=%.4f out=%.4f)",
+          insideDark, outsideDark);
+
+    free(in5Inv);
+    free(luma);
+    free(dilBuf);
+    free(closedDark);
+    free(ch4);
+    return true;
+}
+
+// 52. (v4.5.0 Wave v4-2A) Stage-3 probNeckWall semantic barrier cuts 45-deg touching pair with 0px leak & protects tap r<=3px
+static bool testV450Stage3ProbNeckWall45DegTouchingPairZeroLeakCut() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    TestImage pairImg;
+    CHECK(pairImg.init(S, S, 180), "pairImg init failed");
+
+    // Two 45-degree touching white bubbles:
+    //   Bubble A centered at (136, 136), radius 76
+    //   Bubble B centered at (248, 248), radius 76
+    //   Distance between centers = sqrt(112^2 + 112^2) = 158.4 -> overlapping/touching around (192, 192)
+    //   with an open white-on-white neck (broken outline) so physical luma barrier alone leaks!
+    pairImg.ellipse(136, 136, 80, 80, 12, 0);
+    pairImg.ellipse(248, 248, 80, 80, 12, 0);
+    pairImg.ellipse(136, 136, 74, 74, 252, 0);
+    pairImg.ellipse(248, 248, 74, 74, 252, 0);
+    // Open a 14px white-on-white neck right through the touching diagonal around (192, 192).
+    pairImg.ellipse(192, 192, 14, 14, 252, 0);
+
+    float* probBase = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probCut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimCut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* neckWall = static_cast<float*>(calloc(N, sizeof(float)));
+    CHECK(probBase && probCut && rimCut && neckWall, "Stage-3 neck test alloc failed");
+
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const float dA = static_cast<float>((x - 136) * (x - 136) + (y - 136) * (y - 136));
+            const float dB = static_cast<float>((x - 248) * (x - 248) + (y - 248) * (y - 248));
+            const float dN = static_cast<float>((x - 192) * (x - 192) + (y - 192) * (y - 192));
+            const bool inUnion = (dA <= 80.0f * 80.0f) || (dB <= 80.0f * 80.0f) || (dN <= 16.0f * 16.0f);
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+            probBase[i] = inUnion ? 0.92f : 0.02f;
+            probCut[i] = probBase[i];
+            rimCut[i] = inUnion ? 0.70f : 0.02f;
+            // 45-degree semantic neck wall along x + y in [383..385] across the neck region
+            const int32_t diag = x + y;
+            if (diag >= 383 && diag <= 385 && x >= 150 && x <= 234 && y >= 150 && y <= 234) {
+                neckWall[i] = 0.90f;
+            }
+        }
+    }
+    // Inject spurious high neckWall right next to tap (136, 136) within r <= 3px to verify tap protection!
+    neckWall[137 * S + 137] = 0.95f;
+    neckWall[136 * S + 138] = 0.95f;
+
+    // Baseline without probNeckWall: broken white neck leaks into Bubble B.
+    BubbleMaskBoundsC bndBase{};
+    CHECK(extractTightBubbleBoundsWithBarrierClipped(
+              probBase, nullptr, pairImg.rgba, pairImg.stride, S, 0u, 2u,
+              136.0f, 136.0f, 0.45f, 4, 1u, 0, 0, S, S, probBase, nullptr, &bndBase) == BUBBLE_STATUS_OK,
+          "Stage-3 baseline failed");
+    CHECK(probBase[248 * S + 248] >= 0.85f,
+          "Baseline without probNeckWall should leak through open white neck into Bubble B (got %.3f)",
+          probBase[248 * S + 248]);
+
+    // With probNeckWall via extractTightBubbleBoundsWithBarrierV4: 0px leak into Bubble B!
+    BubbleMaskBoundsC bndCut{};
+    CHECK(extractTightBubbleBoundsWithBarrierV4(
+              probCut, rimCut, neckWall, pairImg.rgba, pairImg.stride, S, 0u, 2u,
+              136.0f, 136.0f, 0.45f, 4, 1u, 0, 0, S, S, probCut, rimCut, &bndCut) == BUBBLE_STATUS_OK,
+          "Stage-3 V4 with probNeckWall failed");
+
+    // 1. Tapped Bubble A center and r<=3px tap-protected pixels remain strong foreground!
+    CHECK(probCut[136 * S + 136] >= 0.90f && probCut[137 * S + 137] >= 0.90f && probCut[136 * S + 138] >= 0.90f,
+          "Tap r<=3px protection failed (c=%.3f d1=%.3f d2=%.3f)",
+          probCut[136 * S + 136], probCut[137 * S + 137], probCut[136 * S + 138]);
+    // 2. Neck wall pixel attenuated by (1 - 0.90) -> <= 0.10
+    CHECK(probCut[192 * S + 192] <= 0.10f,
+          "Neck wall pixel must be attenuated (got %.3f)", probCut[192 * S + 192]);
+    // 3. Entire Bubble B interior strictly 0.0f (zero leak!) and tight bounds stay on Bubble A!
+    int32_t leakPixels = 0;
+    for (int32_t y = 210; y < 320; ++y) {
+        for (int32_t x = 210; x < 320; ++x) {
+            if (probCut[y * S + x] > 0.0f) ++leakPixels;
+        }
+    }
+    CHECK(leakPixels == 0 && bndCut.maxX <= 228 && bndCut.maxY <= 228,
+          "Stage-3 probNeckWall must yield 0px leak into Bubble B (leakPixels=%d maxX=%d maxY=%d)",
+          leakPixels, bndCut.maxX, bndCut.maxY);
+
+    free(probBase);
+    free(probCut);
+    free(rimCut);
+    free(neckWall);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -3905,6 +4504,10 @@ int main() {
     runTest("v443_r9_guardrail_a_black_surround_vs_white_bg_hair", testV443R9GuardrailABlackSurroundVsWhiteBgHair);
     runTest("v443_r10_r11_guardrail_b_dual_head_stage4", testV443R10R11GuardrailBDualHeadStage4);
     runTest("v443_arch3_odd_nbot_large_c2_arena_workb_no_overflow", testV443Arch3OddNbotLargeC2ArenaWorkBNoOverflow);
+    runTest("v450_arch4_param_counts_w8a32_and_malformed_headers", testV450Arch4ParamCountsW8A32AndMalformedHeaders);
+    runTest("v450_arch4_w8a32_and_tinymhsa_forward_zero_lsb_determinism", testV450Arch4W8A32AndTinyMhsaForwardZeroLsbDeterminism);
+    runTest("v450_ch4_corner_safe_geodesic_diagonal_wall_blocking", testV450Ch4CornerSafeGeodesicDiagonalWallBlocking);
+    runTest("v450_stage3_prob_neck_wall_45deg_touching_pair_zero_leak_cut", testV450Stage3ProbNeckWall45DegTouchingPairZeroLeakCut);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

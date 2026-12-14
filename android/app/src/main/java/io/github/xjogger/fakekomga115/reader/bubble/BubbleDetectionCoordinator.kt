@@ -187,8 +187,8 @@ internal data class BubbleTapHit(
 )
 
 /**
- * Result of dynamic `gridSize x gridSize` (`256` or `320`) MicroUNet / classic CV mask prediction
- * over an adaptive square ROI, optionally carrying dual-head own-rim probabilities (`rimMask`).
+ * Result of dynamic `gridSize x gridSize` (`256`, `320`, or `384`) MicroUNet / classic CV mask prediction
+ * over an adaptive square ROI, optionally carrying own-rim probabilities (`rimMask`).
  */
 internal data class NaturalStickerMaskData(
     val mask256: FloatArray,
@@ -890,10 +890,11 @@ internal class BubbleDetectionCoordinator(
     }
 
     /**
-     * Predicts the dynamic `S x S` (`S in {256, 320}`) irregular speech-bubble mask (and optional
-     * dual-head `rimMask`) via BubbleMicroUNet v2/v3 (on `standard` >= 4 GiB devices) or the
-     * classic CV zero-weight fallback kernel (on `eink` / missing `.mabm`), returning tight
-     * effective page bounds `R_tight` with Stage-2 (R6) anchored 2-hop inner-wall expansion.
+     * Predicts the dynamic `S x S` (`S in {256, 320, 384}`) irregular speech-bubble mask (and optional
+     * `rimMask`, with v4 Stage-3 `probNeckWall` integration) via BubbleMicroUNet v2/v3/v4 (on `standard`
+     * >= 4 GiB devices) or the classic CV zero-weight fallback kernel (automatically downsampling
+     * `384/320 -> 256`), returning tight effective page bounds `R_tight` with Stage-2 (R6) anchored
+     * 2-hop inner-wall expansion.
      */
     suspend fun predictNaturalStickerMask(
         hit: BubbleTapHit,
@@ -916,12 +917,13 @@ internal class BubbleDetectionCoordinator(
             (BubbleDetectorNative.isMicroUNetLoaded || BubbleDetectorNative.microUNetInputSizeOverrideForTest != null)
         ) {
             BubbleDetectorNative.microUNetInputSize.takeIf {
-                it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+                BubbleDetectorNative.isSupportedMaskSide(it)
             } ?: BubbleDetectorNative.MASK_SIDE
         } else {
             BubbleDetectorNative.MASK_SIDE
         }
-        val minArea = floor(24.0 * (activeModelSize / 256.0) * (activeModelSize / 256.0) + 0.5).toInt()
+        fun minAreaForGrid(gridSide: Int): Int =
+            floor(24.0 * (gridSide / 256.0) * (gridSide / 256.0) + 0.5).toInt()
 
         return withContext(workerDispatcher) {
             val seed = BubbleGeometry.computeStickerSeed(
@@ -938,25 +940,26 @@ internal class BubbleDetectionCoordinator(
                 tapX = hit.effectiveX,
                 tapY = hit.effectiveY,
             )
+            var runModelSize = activeModelSize
 
-            fun runMaskPass(roiRect: RectF): BubbleMaskPrediction? {
+            fun runMaskPass(roiRect: RectF, targetSize: Int): BubbleMaskPrediction? {
                 val roiBitmap = renderUncoloredEffectiveRegionFromMemory(
                     hit = hit,
                     effectiveRect = roiRect,
-                    outW = activeModelSize,
-                    outH = activeModelSize,
+                    outW = targetSize,
+                    outH = targetSize,
                 ) ?: return null
                 return try {
                     if (BubbleDetectorNative.isEpochCancelled(jobEpoch)) return null
-                    val tapXGrid = ((seed.x - roiRect.left) * activeModelSize / roiRect.width())
-                        .coerceIn(0f, (activeModelSize - 1).toFloat())
-                    val tapYGrid = ((seed.y - roiRect.top) * activeModelSize / roiRect.height())
-                        .coerceIn(0f, (activeModelSize - 1).toFloat())
+                    val tapXGrid = ((seed.x - roiRect.left) * targetSize / roiRect.width())
+                        .coerceIn(0f, (targetSize - 1).toFloat())
+                    val tapYGrid = ((seed.y - roiRect.top) * targetSize / roiRect.height())
+                        .coerceIn(0f, (targetSize - 1).toFloat())
                     val validBounds = BubbleGeometry.computeValidMaskBounds(
                         roiRect = roiRect,
                         effectiveW = effW,
                         effectiveH = effH,
-                        modelSize = activeModelSize,
+                        modelSize = targetSize,
                     )
                     BubbleDetectorNative.predictBubbleMask(
                         roiBitmap = roiBitmap,
@@ -976,18 +979,24 @@ internal class BubbleDetectionCoordinator(
             }
 
             try {
-                var pred = runMaskPass(roiEffective) ?: return@withContext null
-                if (pred.area < minArea || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
+                var pred = runMaskPass(roiEffective, runModelSize) ?: return@withContext null
+                var curGridSize = pred.gridSize.takeIf {
+                    BubbleDetectorNative.isSupportedMaskSide(it)
+                } ?: runModelSize
+                if (pred.area < minAreaForGrid(curGridSize) || pred.maxX <= pred.minX || pred.maxY <= pred.minY) {
                     return@withContext null
+                }
+                if (!pred.usedMicroUNet && curGridSize == BubbleDetectorNative.MASK_SIDE) {
+                    runModelSize = BubbleDetectorNative.MASK_SIDE
                 }
 
                 // Stage-2 (R6): Anchored 2-hop inner-wall hit expansion (hop < 2).
                 // On hop failure, preserve the previous valid prediction instead of discarding the popup.
                 var hop = 0
                 while (hop < MAX_WALL_HIT_EXPANSION_HOPS) {
-                    val curGridSize = pred.gridSize.takeIf {
-                        it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
-                    } ?: activeModelSize
+                    curGridSize = pred.gridSize.takeIf {
+                        BubbleDetectorNative.isSupportedMaskSide(it)
+                    } ?: runModelSize
                     val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
                         roiEffective = roiEffective,
                         minX = pred.minX,
@@ -1003,12 +1012,17 @@ internal class BubbleDetectionCoordinator(
                     if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                         return@withContext null
                     }
-                    val retryPred = runMaskPass(expandedRoi)
+                    val retryPred = runMaskPass(expandedRoi, runModelSize)
                     if (isCircuitBroken || BubbleDetectorNative.isEpochCancelled(jobEpoch)) {
                         return@withContext null
                     }
-                    if (retryPred == null ||
-                        retryPred.area < minArea ||
+                    if (retryPred == null) {
+                        break
+                    }
+                    val retryGridSize = retryPred.gridSize.takeIf {
+                        BubbleDetectorNative.isSupportedMaskSide(it)
+                    } ?: runModelSize
+                    if (retryPred.area < minAreaForGrid(retryGridSize) ||
                         retryPred.maxX <= retryPred.minX ||
                         retryPred.maxY <= retryPred.minY
                     ) {
@@ -1016,12 +1030,15 @@ internal class BubbleDetectionCoordinator(
                     }
                     roiEffective = expandedRoi
                     pred = retryPred
+                    if (!pred.usedMicroUNet && retryGridSize == BubbleDetectorNative.MASK_SIDE) {
+                        runModelSize = BubbleDetectorNative.MASK_SIDE
+                    }
                     hop++
                 }
 
                 val finalGridSize = pred.gridSize.takeIf {
-                    it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
-                } ?: activeModelSize
+                    BubbleDetectorNative.isSupportedMaskSide(it)
+                } ?: runModelSize
                 val scaleX = roiEffective.width() / finalGridSize.toFloat()
                 val scaleY = roiEffective.height() / finalGridSize.toFloat()
                 val tightLeft = (roiEffective.left + pred.minX * scaleX).coerceIn(0f, effW.toFloat())
@@ -1259,9 +1276,9 @@ internal class BubbleDetectionCoordinator(
                 shadow = Bitmap.createBitmap(foreground.width, foreground.height, Bitmap.Config.ARGB_8888)
             }
 
-            // 2. Map expandedEffective into dynamic mask grid (`256` or `320`) coordinate space.
+            // 2. Map expandedEffective into dynamic mask grid (`256`, `320`, or `384`) coordinate space.
             val gridSide = maskData.gridSize.takeIf {
-                it == BubbleDetectorNative.MASK_SIDE || it == BubbleDetectorNative.MASK_SIDE_320
+                BubbleDetectorNative.isSupportedMaskSide(it)
             } ?: BubbleDetectorNative.MASK_SIDE
             val roiW = max(1f, maskData.roiEffective.width())
             val roiH = max(1f, maskData.roiEffective.height())

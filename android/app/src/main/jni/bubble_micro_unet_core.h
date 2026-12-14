@@ -10,11 +10,12 @@
 #define MANGAALPHA_BUBBLE_MICRO_UNET_CORE_H_
 
 // 100% pure C++17 zero-STL, zero-exception, zero-RTTI, zero-JNI/Android
-// BubbleMicroUNet v2/v3 (dynamic arch=2 & dual-head arch=3) inference core,
-// Stage-3 barrier neck-cut + R7/R9 geodesic extension + Guardrail-A + anti-sieve gate,
-// Fast Guided Filter + Stage-4 Guardrail-B dual-head r=1 rescue / fgFloor / R10 spike shave
-// & AA-preserving hole fill, contour drop-shadow, e-ink pure B&W moat/outline sticker
-// composer, and upgraded classic CV zero-weight fallback mask kernel.
+// BubbleMicroUNet v2/v3/v4 (dynamic arch=2, dual-head arch=3, 5-ch/3-head+TinyMHSA+W8A32 arch=4)
+// inference core, ch4 corner-safe geodesic distance prior, Stage-3 barrier + semantic neck-wall
+// cut + R7/R9 geodesic extension + Guardrail-A + anti-sieve gate, Fast Guided Filter + Stage-4
+// Guardrail-B dual-head r=1 rescue / fgFloor / R10 spike shave & AA-preserving hole fill,
+// contour drop-shadow, e-ink pure B&W moat/outline sticker composer, and upgraded classic CV
+// zero-weight fallback mask kernel.
 
 #include "bubble_detector_core.h"
 
@@ -30,8 +31,9 @@ static const size_t BUBBLE_MABM_HEADER_BYTES = 64u;
 static const uint32_t BUBBLE_MABM_VERSION = 2u;
 static const uint32_t BUBBLE_MABM_ARCH_ID = 2u;
 static const uint32_t BUBBLE_MABM_ARCH_V3_ID = 3u;
+static const uint32_t BUBBLE_MABM_ARCH_V4_ID = 4u;
 static const uint32_t BUBBLE_MABM_INPUT_SIZE = 256u;
-static const uint32_t BUBBLE_MABM_MAX_INPUT_SIZE = 320u;
+static const uint32_t BUBBLE_MABM_MAX_INPUT_SIZE = 384u;
 static const uint32_t BUBBLE_MABM_WEIGHT_COUNT = 106512u;
 static const uint32_t BUBBLE_MABM_BIAS_COUNT = 2105u;
 static const float BUBBLE_MABM_TAP_SIGMA_NEAR = 14.0f;
@@ -46,34 +48,45 @@ struct BubbleMicroUNetModelC {
     float* weights;          // length weightCount when loaded
     float* biases;           // length biasCount when loaded
     uint32_t crc32;
-    uint32_t archId;         // 2 (v4.4.2 legacy) or 3 (v4.4.3 dynamic dual-head)
-    uint32_t inputSize;      // 256 or 320
+    uint32_t archId;         // 2 (v4.4.2 legacy), 3 (v4.4.3 dual-head), or 4 (v4.5.0 5-ch+MHSA+W8A32)
+    uint32_t inputSize;      // 256, 320, or 384
     uint16_t c0;
     uint16_t c1;
     uint16_t c2;
     uint16_t c3;
     uint16_t cb;
-    uint16_t nBot;           // 2 for arch=2; 3 or 4 for arch=3
+    uint16_t nBot;           // 2 for arch=2; 3 or 4 for arch=3; 1..4 for arch=4
     uint16_t cr;
-    uint16_t outChannels;    // 1 or 2
+    uint16_t outChannels;    // 1..3
+    uint16_t inChannels;     // 4 for arch=2/3; 5 for arch=4
+    uint16_t dAttn;          // 0 for arch=2/3; 0 or [16..128] (% 4 == 0) for arch=4
+    uint16_t numHeads;       // 0 if dAttn==0; {1,2,4,8} for arch=4
+    uint16_t quantMode;      // 0 = FP16 weights, 1 = W8A32 per-out-ch int8 + fp16 scales
     uint32_t weightCount;
     uint32_t biasCount;
-    uint8_t botDilations[4]; // {2,4,0,0} | {2,4,6,0} | {1,2,4,6}
-    uint8_t refineDilation2; // 1 for arch=2; 2 for arch=3
+    uint32_t scaleCount;     // 0 when quantMode==0; biasCount when quantMode==1
+    uint8_t botDilations[4]; // arch=2:{2,4}, arch=3:{2,4,6}|{1,2,4,6}, arch=4:{1,2,4,6}[:nBot]
+    uint8_t refineDilation2; // 1 for arch=2; 2 for arch=3/4
     uint8_t loaded;
 };
 
 struct BubbleMicroUNetArenaC {
-    float* bufSkip;   // encoder skips (s0+s1+s2+s3), reused for refine_res1
-    float* workA;     // primary working feature tensor
-    float* workB;     // secondary working feature tensor
-    float* upPlane;   // 2x upsample scratch (sized >= S*S, holds up to 4x (S/2)*(S/2) thread slots)
-    float* dwPlane;   // multi-channel intermediate DW / up0 buffer for L1-tiled 1x1 conv
+    float* bufSkip;    // encoder skips (s0+s1+s2+s3), reused for refine_res1
+    float* workA;      // primary working feature tensor
+    float* workB;      // secondary working feature tensor
+    float* upPlane;    // 2x upsample scratch (sized >= S*S, holds up to 4x (S/2)*(S/2) thread slots)
+    float* dwPlane;    // multi-channel intermediate DW / up0 buffer for L1-tiled 1x1 conv
+    float* mhsaQkv;    // [3 * dAttn, (S/16)^2] QKV buffer (allocated only when dAttn > 0)
+    float* mhsaOut;    // [dAttn, (S/16)^2] attention output buffer (allocated only when dAttn > 0)
+    float* mhsaScores; // [kMaxPoolThreads, (S/16)^2] per-worker softmax scratch (allocated only when dAttn > 0)
     size_t skipCap;
     size_t workACap;
     size_t workBCap;
     size_t upCap;
     size_t dwCap;
+    size_t mhsaQkvCap;
+    size_t mhsaOutCap;
+    size_t mhsaScoresCap;
     uint8_t allocated;
 };
 
@@ -112,6 +125,57 @@ BubbleStatusC bubbleComputeArch3ParamCounts(
     size_t* outFileBytes);
 
 /**
+ * Computes exact dynamic parameter counts, scale count, and total file size for an
+ * arch=4 BubbleMicroUNetV4 specification (37 layers when dAttn > 0 and nBot == 3,
+ * 35 when dAttn == 0 and nBot == 3; quantMode 0=FP16, 1=W8A32 per-out-ch int8 + fp16 scales).
+ * Returns BUBBLE_STATUS_OK on valid spec, BUBBLE_STATUS_INVALID_ARG otherwise.
+ */
+BubbleStatusC bubbleComputeArch4ParamCounts(
+    uint16_t c0,
+    uint16_t c1,
+    uint16_t c2,
+    uint16_t c3,
+    uint16_t cb,
+    uint16_t nBot,
+    uint16_t cr,
+    uint16_t outChannels,
+    uint16_t inChannels,
+    uint16_t dAttn,
+    uint16_t numHeads,
+    uint16_t quantMode,
+    uint32_t* outWeightCount,
+    uint32_t* outBiasCount,
+    uint32_t* outScaleCount,
+    size_t* outFileBytes);
+
+/**
+ * Computes the v4 5th input channel (`ch4`): corner-safe geodesic proximity map
+ * from BT.709 uint8 luma with 3x3 morphological dark closing, 2 bidirectional
+ * raster passes blocking 45-deg 1px diagonal black walls, and rational decay.
+ * Caller supplies dedicated `uint8_t` scratch buffers `dilBuf` and `closedDark`
+ * (each S*S bytes) and output `distBuf` (S*S floats).
+ */
+#ifdef __cplusplus
+void bubbleComputeCornerSafeGeodesicCh4(
+    const uint8_t* luma,
+    uint8_t* dilBuf,
+    uint8_t* closedDark,
+    float* distBuf,
+    uint32_t S,
+    int32_t tapX,
+    int32_t tapY) noexcept;
+#else
+void bubbleComputeCornerSafeGeodesicCh4(
+    const uint8_t* luma,
+    uint8_t* dilBuf,
+    uint8_t* closedDark,
+    float* distBuf,
+    uint32_t S,
+    int32_t tapX,
+    int32_t tapY);
+#endif
+
+/**
  * Configures worker thread count for the optional pthread pool (Android arm64
  * or host builds with -DBUBBLE_ENABLE_PTHREAD_POOL=1):
  *   numThreads <= 0 : automatic `min(4, max(2, cores / 2))`
@@ -128,11 +192,11 @@ void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model);
 void bubbleMicroUNetModelFree(BubbleMicroUNetModelC* model);
 
 /**
- * Validates and loads either:
- *   - Legacy v2/arch=2 .mabm (exact 221,508 B, 256x256, 1-head, 106,512 W / 2,105 B)
- *   - Dynamic v2/arch=3 .mabm (256x256 or 320x320, 1 or 2 heads, 8x uint16 LE spec at
- *     bytes[28..43], 20 strictly zero reserved bytes at bytes[44..63], dynamic param
- *     count & file length check, CRC32 over bytes[64..EOF), finite FP16/FP32 check).
+ * Validates and loads any supported .mabm v2 architecture:
+ *   - Legacy v2/arch=2 .mabm (exact 221,508 B, 256x256, 4-in/1-out, 106,512 W / 2,105 B)
+ *   - Dynamic v2/arch=3 .mabm (256|320, 4-in/1..2-out, 8x u16 at [28..43], 20 zero bytes [44..63])
+ *   - Dynamic v2/arch=4 .mabm (256|320|384, 5-in/1..3-out, optional TinyMHSA, quantMode 0=FP16|1=W8A32,
+ *     scaleCount at [52..55], 8 zero bytes [56..63], IEEE CRC32 over bytes[64..EOF), finite check).
  * On any validation/allocation failure, leaves `model` cleanly unloaded and returns
  * a negative BubbleStatusC.
  */
@@ -156,14 +220,24 @@ BubbleStatusC bubbleMicroUNetArenaEnsureForModel(
     const BubbleMicroUNetModelC* model);
 
 /**
- * Builds the resolution-invariant [4, size, size] planar CHW float32 input tensor
- * (size in {256, 320}, sRatio = size / 256.0f) from premultiplied RGBA_8888 ROI crop
- * composited onto white paper plus v3 Channel-4 Hybrid Cavity-Aware Tap Prior:
- *   - 1px 4-neighbor pre-eroded whiteCore (luma >= 192)
- *   - R7: 8-connected cavity tracing (preserves 45-deg narrow necks with 0px black-line leak)
- *   - R8-a: enclosed-kanji parent-cavity escape (回/国/园/因/固/四/口/日/目)
- *   - Half-up scaled radii/areas, 0.45 centroid pull, separable square dilation dilR = roundHalfUp(2*sRatio).
+ * Builds the resolution-invariant [inChannels, size, size] planar CHW float32 input tensor
+ * (size in {256, 320, 384}, inChannels in {4, 5}) from premultiplied RGBA_8888 ROI crop
+ * composited onto white paper:
+ *   - ch0..2: RGB in [0, 1] (inverted when invertLuma != 0)
+ *   - ch3   : v3 Hybrid Cavity-Aware Tap Prior (1px pre-eroded whiteCore, R7 8-conn, R8-a kanji escape)
+ *   - ch4   : (when inChannels == 5) Corner-Safe Geodesic Distance prior via `bubbleComputeCornerSafeGeodesicCh4`.
  */
+BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
+    const uint8_t* rgba,
+    int32_t strideBytes,
+    int32_t size,
+    int32_t inChannels,
+    float tapX,
+    float tapY,
+    uint8_t invertLuma,
+    float* outInput);
+
+/** 4-channel v2/v3 wrapper forwarding to `bubbleBuildMicroUNetInputRgbaV4(..., 4, ...)`. */
 BubbleStatusC bubbleBuildMicroUNetInputRgba(
     const uint8_t* rgba,
     int32_t strideBytes,
@@ -203,12 +277,27 @@ BubbleStatusC bubbleMicroUNetRunDSResBlock(
     float* out);
 
 /**
- * Runs the dynamic BubbleMicroUNet forward pass (arch=2 or arch=3, 1-head or dual-head):
- *   input4xSxS:        [4, S, S] float32 in [0, 1] where S = model->inputSize
- *   outProbStickerSxS: [S, S] float32 Channel-0 probability in [0, 1] (required)
- *   outProbOwnRimSxS:  optional [S, S] float32 Channel-1 own-rim probability (may be NULL;
- *                      if non-NULL and model->outChannels == 1, zero-filled cleanly).
+ * Runs the dynamic BubbleMicroUNet forward pass (arch=2, arch=3, or arch=4):
+ *   inputSxS:           [inChannels, S, S] float32 in [0, 1] where S = model->inputSize
+ *   outProbStickerSxS:  [S, S] float32 Channel-0 probability in [0, 1] (required)
+ *   outProbOwnRimSxS:   optional [S, S] float32 Channel-1 own-rim probability (may be NULL;
+ *                       if non-NULL and model->outChannels < 2, zero-filled cleanly)
+ *   outProbNeckWallSxS: optional [S, S] float32 Channel-2 semantic neck-wall probability (may be NULL;
+ *                       if non-NULL and model->outChannels < 3, zero-filled cleanly).
  */
+BubbleStatusC bubbleMicroUNetForwardV4(
+    const BubbleMicroUNetModelC* model,
+    BubbleMicroUNetArenaC* arena,
+    const float* inputSxS,
+    float* outProbStickerSxS,
+    float* outProbOwnRimSxS,
+    float* outProbNeckWallSxS,
+    BubbleCancelFn cancelFn,
+    void* cancelCtx,
+    const int32_t* activeEpochPtr,
+    int32_t expectedEpoch);
+
+/** Dual-head wrapper forwarding to `bubbleMicroUNetForwardV4(..., nullptr, ...)`. */
 BubbleStatusC bubbleMicroUNetForwardDual(
     const BubbleMicroUNetModelC* model,
     BubbleMicroUNetArenaC* arena,
@@ -312,15 +401,39 @@ BubbleStatusC extractTightBubbleBoundsWithBarrier256Clipped(
     BubbleMaskBoundsC* outBounds);
 
 /**
- * Dynamic resolution-invariant Stage-3 isolation & gating (size in {256, 320})
- * with R7 8-connected eroded flood, R9-a/b geodesic dark-spike & black-bg-bristle
- * extension, Guardrail-A (`isBlackSurround` true-black-background ring gating),
- * optional dual-head `probOwnRimOrNull` guidance, neighbor suppression, and
- * physical-page valid-rect clipping.
+ * Dynamic resolution-invariant Stage-3 isolation & gating (size in {256, 320, 384})
+ * with optional v4 semantic neck-wall barrier (`probNeckWallOrNull`: outside r<=3px of tap,
+ * pixels with probNeckWall >= 0.45f are unioned into hard barrier and attenuate prob by
+ * `1 - probNeckWall` before connected-component flood), R7 8-connected eroded flood,
+ * R9-a/b geodesic dark-spike & black-bg-bristle extension, Guardrail-A (`isBlackSurround`),
+ * optional dual-head `probOwnRimOrNull` guidance, neighbor suppression, and valid-rect clipping.
  *
  * `outCleanedProb` may alias `probSticker`; `outCleanedRimOrNull` may alias
  * `probOwnRimOrNull` or be NULL.
  */
+BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
+    const float* probSticker,
+    const float* probOwnRimOrNull,
+    const float* probNeckWallOrNull,
+    const uint8_t* guideRgba,
+    int32_t guideStrideBytes,
+    int32_t size,
+    uint8_t invertLuma,
+    uint8_t isDarkBubble,
+    float tapX,
+    float tapY,
+    float probThreshold,
+    int32_t marginPx,
+    uint8_t suppressForeign,
+    int32_t validX0,
+    int32_t validY0,
+    int32_t validX1,
+    int32_t validY1,
+    float* outCleanedProb,
+    float* outCleanedRimOrNull,
+    BubbleMaskBoundsC* outBounds);
+
+/** v3 dual-head Stage-3 wrapper forwarding to `extractTightBubbleBoundsWithBarrierV4(..., nullptr, ...)`. */
 BubbleStatusC extractTightBubbleBoundsWithBarrierClipped(
     const float* probSticker,
     const float* probOwnRimOrNull,

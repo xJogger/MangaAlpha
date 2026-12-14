@@ -47,7 +47,11 @@ internal object BubbleDetectorNative {
     const val MICRO_UNET_MAX_BYTES = 16 * 1024 * 1024
     const val MASK_SIDE = 256
     const val MASK_SIDE_320 = 320
+    const val MASK_SIDE_384 = 384
     const val MASK_PIXELS = MASK_SIDE * MASK_SIDE
+
+    internal fun isSupportedMaskSide(size: Int): Boolean =
+        size == MASK_SIDE || size == MASK_SIDE_320 || size == MASK_SIDE_384
 
     private val modelLoadAttempted = AtomicBoolean(false)
     private val modelLoadLock = Any()
@@ -111,6 +115,9 @@ internal object BubbleDetectorNative {
 
     @Volatile
     internal var microUNetOutChannelsOverrideForTest: Int? = null
+
+    @Volatile
+    internal var microUNetInChannelsOverrideForTest: Int? = null
 
     @Volatile
     internal var predictMaskOverrideForTest: (
@@ -235,7 +242,7 @@ internal object BubbleDetectorNative {
             }
         }
 
-    /** Returns the loaded model's spatial side (`256` or `320`), or `0` when no model is loaded. */
+    /** Returns the loaded model's spatial side (`256`, `320`, or `384`), or `0` when no model is loaded. */
     val microUNetInputSize: Int
         get() {
             microUNetInputSizeOverrideForTest?.let { return it }
@@ -249,13 +256,27 @@ internal object BubbleDetectorNative {
             }
         }
 
-    /** Returns the loaded model's output head count (`1` or `2`), or `0` when no model is loaded. */
+    /** Returns the loaded model's output head count (`1`, `2`, or `3`), or `0` when no model is loaded. */
     val microUNetOutChannels: Int
         get() {
             microUNetOutChannelsOverrideForTest?.let { return it }
             if (!isNativeAvailable) return 0
             return try {
                 getMicroUNetOutChannelsNative()
+            } catch (_: UnsatisfiedLinkError) {
+                0
+            } catch (_: LinkageError) {
+                0
+            }
+        }
+
+    /** Returns the loaded model's input channel count (`4` for arch=2/3, `5` for arch=4), or `0` when unloaded. */
+    val microUNetInChannels: Int
+        get() {
+            microUNetInChannelsOverrideForTest?.let { return it }
+            if (!isNativeAvailable) return 0
+            return try {
+                getMicroUNetInChannelsNative()
             } catch (_: UnsatisfiedLinkError) {
                 0
             } catch (_: LinkageError) {
@@ -391,8 +412,8 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Loads and validates a dynamic `.mabm` (`arch=2` or `arch=3`, `256x256` or `320x320`,
-     * single-head or dual-head) into the native process-wide singleton.
+     * Loads and validates a dynamic `.mabm` (`arch=2`, `arch=3`, or `arch=4`, `256/320/384`,
+     * 1/2/3 heads, FP16 or W8A32) into the native process-wide singleton.
      * Silently returns `false` on `eink` builds (where the asset is intentionally excluded) or
      * when native libraries are unavailable.
      */
@@ -432,9 +453,9 @@ internal object BubbleDetectorNative {
     }
 
     /**
-     * Runs dynamic `S x S` (`S in {256, 320}`) bubble mask prediction via BubbleMicroUNet v2/v3
-     * (including optional dual-head `rimMask` when `arch=3` & `outChannels == 2`) or the classic
-     * CV zero-weight fallback kernel (256x256).
+     * Runs dynamic `S x S` (`S in {256, 320, 384}`) bubble mask prediction via BubbleMicroUNet v2/v3/v4
+     * (including optional `rimMask` when `outChannels >= 2` and Stage-3 `probNeckWall` when `outChannels >= 3`)
+     * or the classic CV zero-weight fallback kernel (automatically bilinearly downsampling `384/320 -> 256`).
      */
     fun predictBubbleMask(
         roiBitmap: Bitmap,
@@ -450,7 +471,7 @@ internal object BubbleDetectorNative {
     ): BubbleMaskPrediction? {
         if (roiBitmap.isRecycled) return null
         val gridSize = roiBitmap.width
-        if (gridSize != roiBitmap.height || (gridSize != MASK_SIDE && gridSize != MASK_SIDE_320)) {
+        if (gridSize != roiBitmap.height || !isSupportedMaskSide(gridSize)) {
             return null
         }
         if (isEpochCancelled(jobEpoch)) return null
@@ -473,8 +494,8 @@ internal object BubbleDetectorNative {
 
         val maskPixels = gridSize * gridSize
         val outMask = FloatArray(maskPixels)
-        val outRimMask = if (allowModel && microUNetOutChannels == 2) FloatArray(maskPixels) else null
-        val outBounds = IntArray(7)
+        val outRimMask = if (allowModel && microUNetOutChannels >= 2) FloatArray(maskPixels) else null
+        val outBounds = IntArray(8)
         val mode = try {
             predictBubbleMaskNative(
                 roiBitmap = roiBitmap,
@@ -499,8 +520,15 @@ internal object BubbleDetectorNative {
         }
 
         if (mode <= 0 || isEpochCancelled(jobEpoch)) return null
+        val effectiveGridSize = outBounds[7].takeIf { isSupportedMaskSide(it) } ?: gridSize
+        val finalMask = if (effectiveGridSize == gridSize) {
+            outMask
+        } else {
+            outMask.copyOf(effectiveGridSize * effectiveGridSize)
+        }
+        val finalRim = if (outBounds[6] != 0 && effectiveGridSize == gridSize) outRimMask else null
         return BubbleMaskPrediction(
-            mask256 = outMask,
+            mask256 = finalMask,
             minX = outBounds[0],
             minY = outBounds[1],
             maxX = outBounds[2],
@@ -508,8 +536,8 @@ internal object BubbleDetectorNative {
             area = outBounds[4],
             usedMicroUNet = (mode == 1),
             isDarkBubble = (outBounds[5] != 0),
-            rimMask = if (outBounds[6] != 0) outRimMask else null,
-            gridSize = gridSize,
+            rimMask = finalRim,
+            gridSize = effectiveGridSize,
         )
     }
 
@@ -577,7 +605,7 @@ internal object BubbleDetectorNative {
         gridSize: Int = MASK_SIDE,
     ): Boolean {
         if (guideUncoloredBitmap.isRecycled || foregroundBitmap.isRecycled) return false
-        if (gridSize != MASK_SIDE && gridSize != MASK_SIDE_320) return false
+        if (!isSupportedMaskSide(gridSize)) return false
         val maskPixels = gridSize * gridSize
         if (mask256.size < maskPixels) return false
         if (isEpochCancelled(jobEpoch)) return false
@@ -723,6 +751,7 @@ internal object BubbleDetectorNative {
         isMicroUNetLoadedOverrideForTest = null
         microUNetInputSizeOverrideForTest = null
         microUNetOutChannelsOverrideForTest = null
+        microUNetInChannelsOverrideForTest = null
         predictMaskOverrideForTest = null
         predictMaskWithValidBoundsOverrideForTest = null
         applyGuidedCutoutOverrideForTest = null
@@ -801,6 +830,8 @@ internal object BubbleDetectorNative {
     private external fun getMicroUNetInputSizeNative(): Int
 
     private external fun getMicroUNetOutChannelsNative(): Int
+
+    private external fun getMicroUNetInChannelsNative(): Int
 
     private external fun releaseMicroUNetArenaNative()
 

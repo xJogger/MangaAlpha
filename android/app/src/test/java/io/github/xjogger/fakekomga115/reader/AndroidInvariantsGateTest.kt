@@ -335,8 +335,28 @@ class AndroidInvariantsGateTest {
             mabmBytes.size in BubbleDetectorNative.MICRO_UNET_MIN_BYTES..BubbleDetectorNative.MICRO_UNET_MAX_BYTES,
         )
         validateMabmAssetHeaderAndCrc(mabmBytes, standardMabm.name)
-        // Exercise the dynamic arch=3 (320x320, dual-head) header + CRC32 validator branch directly.
+        // Exercise the dynamic arch=3 (320x320, dual-head) and arch=4 (384x384 W8A32 & 256x256 FP16) header + CRC32 validators.
         validateMabmAssetHeaderAndCrc(buildSyntheticArch3Mabm(inputSize = 320, nBot = 4, outChannels = 2), "synthetic_arch3_320")
+        val synthArch4W8 = buildSyntheticArch4Mabm(inputSize = 384, quantMode = 1)
+        assertEquals("Default arch=4 W8A32 file size must be exact 588,078 B", 588_078, synthArch4W8.size)
+        validateMabmAssetHeaderAndCrc(synthArch4W8, "synthetic_arch4_384_w8a32")
+        validateMabmAssetHeaderAndCrc(
+            buildSyntheticArch4Mabm(inputSize = 256, dAttn = 0, numHeads = 0, quantMode = 0),
+            "synthetic_arch4_256_fp16_nomhsa",
+        )
+        // Verify arch=4 validator strictly rejects non-zero reserved byte [56..63] and mismatched scaleCount.
+        val badReserved = synthArch4W8.copyOf().also { it[63] = 1 }
+        assertTrue(
+            "arch=4 validator must reject non-zero reserved byte [63]",
+            runCatching { validateMabmAssetHeaderAndCrc(badReserved, "bad_arch4_reserved") }.isFailure,
+        )
+        val badScaleCount = synthArch4W8.copyOf().also {
+            ByteBuffer.wrap(it, 0, 64).order(ByteOrder.LITTLE_ENDIAN).putInt(52, 0)
+        }
+        assertTrue(
+            "arch=4 validator must reject mismatched scaleCount",
+            runCatching { validateMabmAssetHeaderAndCrc(badScaleCount, "bad_arch4_scale_count") }.isFailure,
+        )
         val legacyV1Mabm = File(androidRoot, "app/src/standard/assets/bubble_micro_unet_v1.mabm")
         assertFalse("legacy bubble_micro_unet_v1.mabm must be removed", legacyV1Mabm.exists())
         for (forbiddenDirRel in listOf("app/src/eink/assets", "app/src/main/assets")) {
@@ -368,20 +388,24 @@ class AndroidInvariantsGateTest {
             sampleCancelGenIdx >= 0 && firstMutexLockIdx > sampleCancelGenIdx,
         )
 
-        // 5c. Track B3F-P2-2 / v4.4.3 JNI physical-page *Clipped & pre-Stage-3 dual-head out-of-page zeroing gate:
-        val unetForwardIdx = predictBody.indexOf("bubbleMicroUNetForwardDual(")
+        // 5c. Track B3F-P2-2 / v4.4.3 / v4.5.0 JNI physical-page *Clipped & pre-Stage-3 tri-head out-of-page zeroing gate:
+        val unetForwardIdx = predictBody.indexOf("bubbleMicroUNetForwardV4(")
         val classicClippedIdx = predictBody.indexOf("predictClassicBubbleMask256Clipped(")
-        val stage3ClippedIdx = predictBody.indexOf("extractTightBubbleBoundsWithBarrierClipped(")
+        val stage3ClippedIdx = predictBody.indexOf("extractTightBubbleBoundsWithBarrierV4(")
         assertTrue(
             "predictBubbleMaskNative must call predictClassicBubbleMask256Clipped(",
             classicClippedIdx >= 0,
+        )
+        assertTrue(
+            "predictBubbleMaskNative must bilinearly downsample 384/320 -> 256 on classic fallback",
+            predictBody.contains("downsampleSquareRgbaTo256("),
         )
         assertFalse(
             "predictBubbleMaskNative must not call unclipped predictClassicBubbleMask256(",
             predictBody.contains("predictClassicBubbleMask256("),
         )
         assertTrue(
-            "predictBubbleMaskNative must call extractTightBubbleBoundsWithBarrierClipped(",
+            "predictBubbleMaskNative must call extractTightBubbleBoundsWithBarrierV4(",
             stage3ClippedIdx >= 0,
         )
         assertFalse(
@@ -393,17 +417,21 @@ class AndroidInvariantsGateTest {
             predictBody.contains("extractTightBubbleBounds256("),
         )
         val zeroOutOfPageMatch = Regex(
-            """modeUsed\s*==\s*1\s*&&\s*\(\s*vx0\s*>\s*0\s*\|\|\s*vy0\s*>\s*0\s*\|\|\s*vx1\s*<\s*gridSize\s*\|\|\s*vy1\s*<\s*gridSize\s*\)[\s\S]{0,700}?probOut[\s\S]{0,400}?y\s*<\s*vy0\s*\|\|\s*y\s*>=\s*vy1[\s\S]{0,350}?x\s*<\s*vx0[\s\S]{0,250}?x\s*=\s*vx1[\s\S]{0,200}?=\s*0\.0f""",
+            """modeUsed\s*==\s*1\s*&&\s*\(\s*vx0\s*>\s*0\s*\|\|\s*vy0\s*>\s*0\s*\|\|\s*vx1\s*<\s*gridSize\s*\|\|\s*vy1\s*<\s*gridSize\s*\)[\s\S]{0,800}?probOut[\s\S]{0,450}?y\s*<\s*vy0\s*\|\|\s*y\s*>=\s*vy1[\s\S]{0,400}?x\s*<\s*vx0[\s\S]{0,300}?x\s*=\s*vx1[\s\S]{0,250}?=\s*0\.0f""",
         ).find(predictBody)
         assertNotNull(
-            "predictBubbleMaskNative must zero out-of-page probOut/probRim pixels outside [vx0..vx1) x [vy0..vy1)",
+            "predictBubbleMaskNative must zero out-of-page probOut/probRim/probNeck pixels outside [vx0..vx1) x [vy0..vy1)",
             zeroOutOfPageMatch,
         )
         assertTrue(
-            "Out-of-page probability zeroing must execute after bubbleMicroUNetForwardDual( and strictly BEFORE extractTightBubbleBoundsWithBarrierClipped(",
+            "Out-of-page probability zeroing must execute after bubbleMicroUNetForwardV4( and strictly BEFORE extractTightBubbleBoundsWithBarrierV4(",
             unetForwardIdx >= 0 &&
                 zeroOutOfPageMatch!!.range.first > unetForwardIdx &&
                 zeroOutOfPageMatch.range.last < stage3ClippedIdx,
+        )
+        assertTrue(
+            "bubble_detector_jni.cpp must export getMicroUNetInChannelsNative",
+            jniCode.contains("getMicroUNetInChannelsNative"),
         )
 
         val nextExternAfterCutout = jniCode.indexOf("extern \"C\"", cutoutFnStart)
@@ -477,6 +505,16 @@ class AndroidInvariantsGateTest {
         assertTrue("Expected BUBBLE_MABM_TAP_WEIGHT_CAV = 0.30f", unetH.contains("BUBBLE_MABM_TAP_WEIGHT_CAV = 0.30f"))
         assertTrue("Expected BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f", unetH.contains("BUBBLE_MABM_CAV_PULL_ALPHA = 0.45f"))
         assertTrue("Expected BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u", unetH.contains("BUBBLE_MABM_CAV_WHITE_LUMA_MIN = 192u"))
+        assertTrue("Expected BUBBLE_MABM_ARCH_V4_ID = 4u", unetH.contains("BUBBLE_MABM_ARCH_V4_ID = 4u"))
+        assertTrue("Expected BUBBLE_MABM_MAX_INPUT_SIZE = 384u", unetH.contains("BUBBLE_MABM_MAX_INPUT_SIZE = 384u"))
+        assertTrue(
+            "bubble_micro_unet_core.h must declare arch=4 C APIs",
+            unetH.contains("bubbleComputeArch4ParamCounts(") &&
+                unetH.contains("bubbleComputeCornerSafeGeodesicCh4(") &&
+                unetH.contains("bubbleBuildMicroUNetInputRgbaV4(") &&
+                unetH.contains("bubbleMicroUNetForwardV4(") &&
+                unetH.contains("extractTightBubbleBoundsWithBarrierV4("),
+        )
 
         // 2. bubble_micro_unet_core.cpp: clang FP contract(off), dynamic arch=2/3 bottleneck dilations,
         //    WASM SIMD128 & arm64-only sleeping pthread pool, double centroid division, scaled R4/R5/R7/R8-a/R9/R10/R11
@@ -530,6 +568,12 @@ class AndroidInvariantsGateTest {
             unetCpp.contains("rCrop[i] >= 0.42f") &&
                 unetCpp.contains("upsampledRimOrNull[i] >= 0.45f") &&
                 unetCpp.contains("maxSpikePx"),
+        )
+        assertTrue(
+            "bubble_micro_unet_core.cpp must implement pure-C++17 maSinCos & TinyBottleneckMHSA with zero libm sinf/cosf/powf calls",
+            unetCpp.contains("maSinCos(") &&
+                unetCpp.contains("tinyBottleneckMhsa(") &&
+                !Regex("""\b(sinf|cosf|powf)\s*\(""").containsMatchIn(unetCpp),
         )
 
         // 3. bubble_detector_core.{h,cpp} & bubble_detector_jni.cpp:
@@ -688,8 +732,159 @@ class AndroidInvariantsGateTest {
                 assertEquals("$label arch=3 biasCount mismatch", expectedB, biasCount)
                 assertEquals("$label arch=3 dynamic byte length mismatch", expectedBytes, bytes.size.toLong())
             }
-            else -> error("$label unsupported MABM archId=$archId (expected 2 or 3)")
+            4L -> {
+                assertTrue(
+                    "$label arch=4 inputSize must be 256, 320, or 384, got $inputSize",
+                    (inputSize == 256L || inputSize == 320L || inputSize == 384L) && (inputSize and 15L) == 0L,
+                )
+                val c0 = header.getShort(28).toInt() and 0xFFFF
+                val c1 = header.getShort(30).toInt() and 0xFFFF
+                val c2 = header.getShort(32).toInt() and 0xFFFF
+                val c3 = header.getShort(34).toInt() and 0xFFFF
+                val cb = header.getShort(36).toInt() and 0xFFFF
+                val nBot = header.getShort(38).toInt() and 0xFFFF
+                val cr = header.getShort(40).toInt() and 0xFFFF
+                val outChannels = header.getShort(42).toInt() and 0xFFFF
+                val inChannels = header.getShort(44).toInt() and 0xFFFF
+                val dAttn = header.getShort(46).toInt() and 0xFFFF
+                val numHeads = header.getShort(48).toInt() and 0xFFFF
+                val quantMode = header.getShort(50).toInt() and 0xFFFF
+                val scaleCount = header.getInt(52).toLong() and 0xFFFF_FFFFL
+                for (i in 56 until 64) {
+                    assertEquals("$label arch=4 reserved header byte[$i] must be 0", 0.toByte(), bytes[i])
+                }
+                for (ch in listOf(c0, c1, c2, c3, cb)) {
+                    assertTrue("$label arch=4 invalid channel width $ch", ch in 8..512 && (ch and 3) == 0)
+                }
+                assertTrue("$label arch=4 nBot must be in 1..4, got $nBot", nBot in 1..4)
+                assertTrue("$label arch=4 cr must be in 8..128 & %4==0, got $cr", cr in 8..128 && (cr and 3) == 0)
+                assertTrue("$label arch=4 outChannels must be in 1..3, got $outChannels", outChannels in 1..3)
+                assertEquals("$label arch=4 inChannels must be 5", 5, inChannels)
+                if (dAttn == 0) {
+                    assertEquals("$label arch=4 numHeads must be 0 when dAttn==0", 0, numHeads)
+                } else {
+                    assertTrue("$label arch=4 dAttn must be in 16..128 & %4==0, got $dAttn", dAttn in 16..128 && (dAttn and 3) == 0)
+                    assertTrue("$label arch=4 numHeads must be in {1,2,4,8}, got $numHeads", numHeads in setOf(1, 2, 4, 8))
+                    assertEquals("$label arch=4 dAttn must be divisible by numHeads", 0, dAttn % numHeads)
+                }
+                assertTrue("$label arch=4 quantMode must be 0 or 1, got $quantMode", quantMode == 0 || quantMode == 1)
+
+                val spec4 = computeArch4MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, quantMode)
+                assertEquals("$label arch=4 weightCount mismatch", spec4.weights, weightCount)
+                assertEquals("$label arch=4 biasCount mismatch", spec4.biases, biasCount)
+                assertEquals("$label arch=4 scaleCount mismatch", spec4.scales, scaleCount)
+                assertEquals("$label arch=4 dynamic byte length mismatch", spec4.fileBytes, bytes.size.toLong())
+            }
+            else -> error("$label unsupported MABM archId=$archId (expected 2, 3, or 4)")
         }
+    }
+
+    private data class Arch4MabmSpecCounts(
+        val weights: Long,
+        val biases: Long,
+        val scales: Long,
+        val fileBytes: Long,
+    )
+
+    private fun computeArch4MabmSpec(
+        c0: Int,
+        c1: Int,
+        c2: Int,
+        c3: Int,
+        cb: Int,
+        nBot: Int,
+        cr: Int,
+        outChannels: Int,
+        inChannels: Int,
+        dAttn: Int,
+        quantMode: Int,
+    ): Arch4MabmSpecCounts {
+        var w = inChannels.toLong() * c0.toLong() * 9L
+        var b = c0.toLong()
+        fun dsConv(ic: Int, oc: Int) {
+            w += ic.toLong() * (9L + oc.toLong())
+            b += ic.toLong() + oc.toLong()
+        }
+        fun dsRes(ch: Int) {
+            w += ch.toLong() * (9L + ch.toLong())
+            b += 2L * ch.toLong()
+        }
+        dsRes(c0)
+        dsConv(c0, c1)
+        dsRes(c1)
+        dsConv(c1, c2)
+        dsRes(c2)
+        dsConv(c2, c3)
+        dsRes(c3)
+        dsConv(c3, cb)
+        repeat(nBot) { dsRes(cb) }
+        if (dAttn > 0) {
+            w += 3L * dAttn.toLong() * cb.toLong()
+            b += 3L * dAttn.toLong()
+            w += cb.toLong() * dAttn.toLong()
+            b += cb.toLong()
+        }
+        dsConv(cb + c3, c3)
+        dsConv(c3 + c2, c2)
+        dsConv(c2 + c1, c1)
+        w += (c1 + c0 + inChannels).toLong() * cr.toLong()
+        b += cr.toLong()
+        dsRes(cr)
+        dsRes(cr)
+        w += cr.toLong() * outChannels.toLong()
+        b += outChannels.toLong()
+        val scales = if (quantMode == 1) b else 0L
+        val fileBytes = if (quantMode == 1) {
+            64L + scales * 2L + w + b * 4L
+        } else {
+            64L + w * 2L + b * 4L
+        }
+        return Arch4MabmSpecCounts(weights = w, biases = b, scales = scales, fileBytes = fileBytes)
+    }
+
+    private fun buildSyntheticArch4Mabm(
+        inputSize: Int = 384,
+        c0: Int = 20,
+        c1: Int = 32,
+        c2: Int = 64,
+        c3: Int = 128,
+        cb: Int = 320,
+        nBot: Int = 3,
+        cr: Int = 24,
+        outChannels: Int = 3,
+        inChannels: Int = 5,
+        dAttn: Int = 64,
+        numHeads: Int = 4,
+        quantMode: Int = 1,
+    ): ByteArray {
+        val spec = computeArch4MabmSpec(c0, c1, c2, c3, cb, nBot, cr, outChannels, inChannels, dAttn, quantMode)
+        val out = ByteArray(spec.fileBytes.toInt())
+        out[0] = 'M'.code.toByte()
+        out[1] = 'A'.code.toByte()
+        out[2] = 'B'.code.toByte()
+        out[3] = 'M'.code.toByte()
+        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(4, 2)
+        buf.putInt(8, 4)
+        buf.putInt(12, inputSize)
+        buf.putInt(16, spec.weights.toInt())
+        buf.putInt(20, spec.biases.toInt())
+        buf.putShort(28, c0.toShort())
+        buf.putShort(30, c1.toShort())
+        buf.putShort(32, c2.toShort())
+        buf.putShort(34, c3.toShort())
+        buf.putShort(36, cb.toShort())
+        buf.putShort(38, nBot.toShort())
+        buf.putShort(40, cr.toShort())
+        buf.putShort(42, outChannels.toShort())
+        buf.putShort(44, inChannels.toShort())
+        buf.putShort(46, dAttn.toShort())
+        buf.putShort(48, numHeads.toShort())
+        buf.putShort(50, quantMode.toShort())
+        buf.putInt(52, spec.scales.toInt())
+        val crc = CRC32().apply { update(out, 64, out.size - 64) }.value
+        buf.putInt(24, crc.toInt())
+        return out
     }
 
     private fun computeArch3MabmSpec(
