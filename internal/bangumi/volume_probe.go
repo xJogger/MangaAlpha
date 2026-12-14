@@ -21,15 +21,17 @@ const (
 // SeriesVolumeProbe summarizes lightweight, SQLite-only filename signals for a
 // series without ever opening any comic archive file.
 type SeriesVolumeProbe struct {
-	TotalFiles          int
-	NetVolumeCount      int      // 有效净单行本册数（剔除番外/特典/公式书/设定集/画集/SP 后的净册数 与 合集包如 01-14完 最大卷号 取较大有效值）
-	MaxExplicitVol      int      // 从合集包/卷号解析出的最大单行本卷号（如 01-14完 -> 14）
-	HasIncompleteMarker bool     // 系列名含明确未收齐/未完标记（如 [6卷未]、[12未]、[未完]），此时本地净卷数仅为严格下界
-	IsChapterMode       bool     // 判定为按话存放的连载目录（严禁拿话数比对 total_volumes！）
-	MaxChapter          int      // 按话存放时的最大话数（仅比 total_episodes）
-	EpubRatio           float64  // .epub/.kepub.epub 文件占比 [0, 1]
-	ExtraAuthors        []string // 从前 5 本子文件名中补充提取的括号作者名（去重）
-	ExtraEditionHints   []string // 从前 5 本子文件名中补充提取的高规格版本标记（完全版/爱藏版等）
+	TotalFiles           int
+	NetVolumeCount       int      // 有效净单行本册数（剔除番外/特典/公式书/设定集/画集/SP 后的净册数 与 合集包如 01-14完 最大卷号 取较大有效值）
+	MaxExplicitVol       int      // 从合集包/卷号解析出的最大单行本卷号（如 01-14完 -> 14）
+	HasIncompleteMarker  bool     // 系列名含明确未收齐/未完标记（如 [6卷未]、[12未]、[未完]），此时本地净卷数仅为严格下界
+	HasCompleteMarker    bool     // 系列名含明确完结总册数声明（如 [7完]、[全13册]、[28卷全]、[01-14完]）
+	ExplicitCompleteVols int      // 明确完结声明对应的总册数 N（如 [7完] -> 7、[21全+1] -> 21）
+	IsChapterMode        bool     // 判定为按话存放的连载目录（严禁拿话数比对 total_volumes！）
+	MaxChapter           int      // 按话存放时的最大话数（仅比 total_episodes）
+	EpubRatio            float64  // .epub/.kepub.epub 文件占比 [0, 1]
+	ExtraAuthors         []string // 从前 5 本子文件名中补充提取的括号作者名（去重）
+	ExtraEditionHints    []string // 从前 5 本子文件名中补充提取的高规格版本标记（完全版/爱藏版等）
 }
 
 var (
@@ -42,8 +44,14 @@ var (
 	vpTotalAllCJKRe      = regexp.MustCompile(`全\s*0*(\d{1,3})\s*[卷册冊集巻]`)
 	vpTotalAllCJKWordRe  = regexp.MustCompile(`全\s*([一二三四五六七八九十]{1,3})\s*[卷册冊集巻]`)
 	vpTotalAllBracketRe  = regexp.MustCompile(`[\[【(（]\s*全\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*[\]】)）]`)
-	vpSingleCompleteBrRe = regexp.MustCompile(`[\[【(（]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完)(?:\s*\+\s*\d+[^\]】)）]*)?\s*[\]】)）]`)
-	vpSingleCompleteCkRe = regexp.MustCompile(`(?i)(?:^|[\s_\-\[\]【】()（）])0*(\d{1,3})\s*[卷册冊集巻]\s*(?:完结|完結|完)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpSingleCompleteBrRe = regexp.MustCompile(`[\[【(（]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完|全)(?:\s*\+\s*\d+[^\]】)）]*)?\s*[\]】)）]`)
+	vpSingleCompleteCkRe = regexp.MustCompile(`(?i)(?:^|[\s_\-\[\]【】()（）])0*(\d{1,3})\s*[卷册冊集巻]\s*(?:完结|完結|完|全)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpTrailingBareCompRe = regexp.MustCompile(`(?i)(?:[\]】)）]|[\s_\-])0*(\d{1,3})\s*(?:完结|完結|完)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpRangeDoneBracketRe = regexp.MustCompile(`(?i)[\[【(（]\s*0*(\d{1,3})\s*[-~～]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完|全|end)(?:\s*\+\s*\d+[^\]】)）]*)?\s*[\]】)）]`)
+	vpRangeDoneInlineRe  = regexp.MustCompile(`(?i)(?:^|[\s_\-])0*(\d{1,3})\s*[-~～]\s*0*(\d{1,3})\s*[卷册冊集巻]?\s*(?:完结|完結|完|全|end)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpRangeVolDoneRe     = regexp.MustCompile(`(?i)(?:vol\.?|volume|v\.?)\s*0*(\d{1,3})\s*[-~～]\s*(?:vol\.?|volume|v\.?)?\s*0*(\d{1,3})\s*(?:完结|完結|完|全|end)(?:$|[\s_\-\[\]【】()（）+])`)
+	vpStandaloneDoneBrRe = regexp.MustCompile(`[\[【(（]\s*(?:已?完结|已?完結|完)\s*[\]】)）]`)
+	vpSingleOneVolBrRe   = regexp.MustCompile(`[\[【(（]\s*(?:单|單|全)\s*[1一]\s*[卷册冊]\s*[\]】)）]`)
 	vpIncompleteMarkerRe = regexp.MustCompile(`(?i)(?:(?:^|[\s_\-\[\]【】()（）~～])0*\d{1,3}\s*[卷册冊集巻]?\s*未(?:完|补齐|補齊)?(?:$|[\s_\-\[\]【】()（）+])|[\[【(（]\s*(?:未完|连载中?|連載中?)\s*[\]】)）]|(?:^|[\s_\-])(?:未完|连载中?|連載中?)(?:$|[\s_\-\[\]【】()（）]))`)
 )
 
@@ -84,10 +92,19 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 		TotalFiles:          len(bookNames),
 		HasIncompleteMarker: hasIncompleteVolumeMarker(seriesName),
 	}
+	if !probe.HasIncompleteMarker {
+		if compVols, ok := extractExplicitCompleteVolumes(seriesName); ok {
+			probe.HasCompleteMarker = true
+			probe.ExplicitCompleteVols = compVols
+		}
+	}
 
 	// Extract collection/range upper bound on the series folder name itself
 	// (e.g. "[某漫画][作者][01-14完]" containing a single omnibus archive).
 	seriesRangeMax := extractCollectionMaxVolume(seriesName)
+	if probe.ExplicitCompleteVols > seriesRangeMax {
+		seriesRangeMax = probe.ExplicitCompleteVols
+	}
 	probe.MaxExplicitVol = seriesRangeMax
 
 	if len(bookNames) == 0 {
@@ -258,6 +275,9 @@ func analyzeSeriesVolumeProbeWithParsed(seriesName, relativePath string, seriesP
 		return probe
 	}
 	probe.NetVolumeCount = len(distinctNonExtraStem)
+	if probe.NetVolumeCount == 0 && probe.ExplicitCompleteVols > 0 {
+		probe.NetVolumeCount = probe.ExplicitCompleteVols
+	}
 	return probe
 }
 
@@ -327,7 +347,103 @@ func extractCollectionMaxVolume(raw string) int {
 			consider(v)
 		}
 	}
+	for _, m := range vpTrailingBareCompRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
 	return best
+}
+
+// extractExplicitCompleteVolumes extracts an explicit completed total volume count
+// declared in seriesName (e.g. "[7完]", "[6完]", "[31完]", "[21全+1]", "[全13册]",
+// "[28卷全]", "[01-14完]", "[Vol.01-Vol.18][完结]"). Returns (0, false) whenever an
+// incomplete marker ("[6卷未]", "[未完]") is present or no explicit completion count exists.
+func extractExplicitCompleteVolumes(seriesName string) (int, bool) {
+	if hasIncompleteVolumeMarker(seriesName) {
+		return 0, false
+	}
+	stem := normalizeVolumeText(StripArchiveExt(seriesName))
+	if stem == "" {
+		return 0, false
+	}
+	cleaned := editionRe.ReplaceAllString(stem, " ")
+	cleaned = vmDateNoiseRe.ReplaceAllString(cleaned, " ")
+	cleaned = vmResNoiseRe.ReplaceAllString(cleaned, " ")
+	cleaned = vmYearWordRe.ReplaceAllString(cleaned, " ")
+	cleaned = latinPartNumRe.ReplaceAllString(cleaned, " ")
+	cleaned = cjkPartNumRe.ReplaceAllString(cleaned, " ")
+
+	best := 0
+	consider := func(v int) {
+		if v >= 1 && v <= 300 && v > best {
+			best = v
+		}
+	}
+	considerRange := func(loStr, hiStr string) {
+		lo, err1 := strconv.Atoi(loStr)
+		hi, err2 := strconv.Atoi(hiStr)
+		if err1 == nil && err2 == nil && lo >= 1 && hi > lo && hi <= 300 {
+			consider(hi)
+		}
+	}
+
+	for _, m := range vpRangeDoneBracketRe.FindAllStringSubmatch(cleaned, -1) {
+		considerRange(m[1], m[2])
+	}
+	for _, m := range vpRangeDoneInlineRe.FindAllStringSubmatch(cleaned, -1) {
+		considerRange(m[1], m[2])
+	}
+	for _, m := range vpRangeVolDoneRe.FindAllStringSubmatch(cleaned, -1) {
+		considerRange(m[1], m[2])
+	}
+	for _, m := range vpTotalAllCJKRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
+	for _, m := range vpTotalAllCJKWordRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, ok := parseChineseNumeral(m[1]); ok {
+			consider(v)
+		}
+	}
+	for _, m := range vpTotalAllBracketRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
+	for _, m := range vpSingleCompleteBrRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
+	for _, m := range vpSingleCompleteCkRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
+	for _, m := range vpTrailingBareCompRe.FindAllStringSubmatch(cleaned, -1) {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			consider(v)
+		}
+	}
+	if vpSingleOneVolBrRe.MatchString(cleaned) {
+		consider(1)
+	}
+	if best == 0 && vpStandaloneDoneBrRe.MatchString(cleaned) {
+		for _, m := range vpRangeVolMarkerRe.FindAllStringSubmatch(cleaned, -1) {
+			if m[1] != "" && m[2] != "" {
+				considerRange(m[1], m[2])
+			}
+			if m[3] != "" && m[4] != "" {
+				considerRange(m[3], m[4])
+			}
+		}
+	}
+	if best > 0 {
+		return best, true
+	}
+	return 0, false
 }
 
 // extractExplicitSingleVolume extracts an integer volume number ONLY when an explicit

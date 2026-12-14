@@ -832,8 +832,22 @@ func (s *Service) OfflineMatchDetailed(ctx context.Context, series database.Seri
 		return OfflineMatchOutcome{Decision: MatchDecisionUnmatched}, nil
 	}
 
+	// Zero-I/O completion/incomplete tag backfill when book-level probing was skipped.
+	// Keep probe.NetVolumeCount untouched so unprobed chapter folders like "[某作][158完]"
+	// never feed chapter counts into forward volume-overflow elimination (§5.9).
+	if !probe.HasIncompleteMarker && hasIncompleteVolumeMarker(series.Name) {
+		probe.HasIncompleteMarker = true
+	}
+	if !probe.HasIncompleteMarker && !probe.HasCompleteMarker {
+		if compVols, ok := extractExplicitCompleteVolumes(series.Name); ok {
+			probe.HasCompleteMarker = true
+			probe.ExplicitCompleteVols = compVols
+		}
+	}
+
 	var linkedTankobons map[int64]int
-	if !probe.IsChapterMode && probe.NetVolumeCount > 0 {
+	needLinkedVols := !probe.IsChapterMode && (probe.NetVolumeCount > 0 || (probe.ExplicitCompleteVols > 0 && (shouldProbe || len(hits) >= 2 || topConf < 0.86)))
+	if needLinkedVols {
 		var missingVolIDs []int64
 		for _, h := range hits {
 			if h.Candidate.TotalVolumes == nil || *h.Candidate.TotalVolumes <= 0 {

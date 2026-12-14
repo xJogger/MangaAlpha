@@ -1012,6 +1012,11 @@ func insertSubjectTerms(
 				return err
 			}
 		}
+		if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+			if _, err := termStmt.ExecContext(ctx, rk, subjectID, primary); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if err := insertRaw(nameCN, 1); err != nil {
@@ -1390,6 +1395,9 @@ func (a *ArchiveIndex) SearchDetailed(
 		if k := crossTitleKey(cand); k != "" {
 			keys = appendUniqueText(keys, k)
 		}
+		if k := romanFoldTitleKey(cand); k != "" {
+			keys = appendUniqueText(keys, k)
+		}
 	}
 	if len(keys) == 0 && len(parsed.Authors) == 0 {
 		return nil, nil
@@ -1699,6 +1707,47 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				}
 			}
 		}
+
+		// When a long compound/spin-off title (>= 10 runes) already had initial Tier 2A/2B
+		// hits (so the len(subjectTiers)==0 shortened probe above was skipped) yet none was a
+		// compatible high-confidence hit (e.g. blocked parent work), probe a bounded 2/3 prefix
+		// on the primary title key so spin-offs with trailing transliteration differences enter hits.
+		if !hasCompatibleHighConf && len(initialIDs) > 0 {
+			var shortPrefixIDs []int64
+			for _, key := range prefixKeys[:min(1, len(prefixKeys))] {
+				runes := []rune(key)
+				if len(runes) < 10 {
+					continue
+				}
+				pref := string(runes[:max(6, len(runes)*2/3)])
+				if pRows, pErr := db.QueryContext(ctx,
+					`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 30`,
+					pref, pref+"\uffff"); pErr == nil {
+					for pRows.Next() {
+						var id int64
+						if pRows.Scan(&id) == nil && id > 0 {
+							if _, exists := subjectTiers[id]; !exists {
+								subjectTiers[id] = RecallTierPrefix
+								shortPrefixIDs = append(shortPrefixIDs, id)
+							}
+						}
+					}
+					pRows.Close()
+				}
+			}
+			if len(shortPrefixIDs) > 0 {
+				spHits, spMax, spErr := loadAndScore(shortPrefixIDs, false)
+				if spErr == nil {
+					hits = append(hits, spHits...)
+					if spMax > maxConf {
+						maxConf = spMax
+					}
+					if !hasCompatibleHighConf {
+						hasCompatibleHighConf = hasCompatibleHighConfHit(spHits)
+					}
+				}
+			}
+		}
 	}
 
 	// Tier 2C: Companion FTS5 single-character BM25 recall when Tiers 2A-2B produced
@@ -1886,6 +1935,7 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	var rawAlts []database.AlternateTitle
 	_ = json.Unmarshal([]byte(altTitlesJSON), &rawAlts)
 	if len(rawAlts) > 0 {
+		authorPubKeys := buildSubjectAuthorPubKeys(c.Authors, c.Publisher)
 		expanded := make([]database.AlternateTitle, 0, len(rawAlts))
 		seenAlt := make(map[string]bool, len(rawAlts))
 		splitKeys := make(map[string]bool)
@@ -1902,7 +1952,13 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 				if part == "" {
 					continue
 				}
-				if k := NormalizeMatchKey(part); k != "" {
+				k := NormalizeMatchKey(part)
+				if isSplit && k != "" && authorPubKeys[k] {
+					// Discard glued-alias fragment colliding with this subject's own author/publisher
+					// (e.g. "StudioAlpha/奇迹.轨迹" -> drop fake title "StudioAlpha", keep "奇迹.轨迹").
+					continue
+				}
+				if k != "" {
 					if isSplit {
 						splitKeys[k] = true
 						if isWeakSplitAliasFragment(part, c.NameCN, c.Name) {

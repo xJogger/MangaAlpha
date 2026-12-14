@@ -118,15 +118,20 @@ func ScoreCandidate(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bo
 // exposed to the auto-match diagnostics panel.
 func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bool) (float64, ScoreBreakdown) {
 	var b ScoreBreakdown
-	var bestTitleScore float64
-	var matchedIdx int
-	var matchedQueryKey, matchedQueryRaw string
-	var exactTitle bool
+	var (
+		bestTitleScore   float64
+		matchedIdx       int
+		matchedQueryKey  string
+		matchedQueryRaw  string
+		exactTitle       bool
+		matchedViaLCP    bool
+		matchedLCPCrossS bool
+	)
 	if len(query.compoundTitles) > 0 {
 		bestTitleScore, matchedQueryRaw, exactTitle = compoundTitleScore(query.compoundTitles, cand)
 		matchedQueryKey = exactTitleKey(matchedQueryRaw)
 	} else {
-		bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, exactTitle = ordinaryTitleScore(query, cand)
+		bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, exactTitle, matchedViaLCP, matchedLCPCrossS = ordinaryTitleScore(query, cand)
 	}
 	if bestTitleScore < 0.35 {
 		return 0, b
@@ -209,12 +214,18 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 			b.EditionDelta = -0.05
 		}
 	case len(qNonCosmeticHints) > 0:
+		matchedHint := false
 		for _, ed := range qNonCosmeticHints {
 			if strings.Contains(combinedTitle, ToSimplified(ed)) {
 				score += 0.04
 				b.EditionDelta = 0.04
+				matchedHint = true
 				break
 			}
+		}
+		if !matchedHint && candidateIsSpinoffParentSwallow(analyzeSpinoffQuery(query), cand) {
+			score -= 0.05
+			b.EditionDelta = -0.05
 		}
 	default:
 		// When folder has NO edition hint, slightly prefer main entry over high-spec editions / extras.
@@ -277,6 +288,53 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	}
 
 	score = round3(min(0.99, max(0, score)))
+
+	// Explicit multi-part arc conflict (e.g. "第1部"/"PART 7" vs "第9部"), trailing
+	// sequel generation conflict (e.g. "星辰武道Ⅱ"/"都市怪谈II" vs Part 1), and spin-off
+	// parent-swallow guards keep distractors below AutoMatchMinConfidence even for
+	// direct Search/ScoreCandidate callers so Tier 2C/2D recall never short-circuits.
+	qPart := extractQueryExplicitPartNumber(query)
+	partMatched := false
+	if qPart > 0 {
+		if cParts := extractCandidatePartNumbers(cand); len(cParts) > 0 {
+			if slices.Contains(cParts, qPart) {
+				partMatched = true
+			} else {
+				score = min(score, 0.35)
+				if b.EditionDelta >= 0 {
+					b.EditionDelta = -0.08
+				}
+			}
+		}
+	}
+	if qSeqGen, qSeqBase := extractQueryTrailingSequelGen(query); qSeqGen >= 2 {
+		if !candidateHasSequelGen(cand, qSeqGen) && !candidateIsOmnibusCollection(cand) &&
+			!(exactTitle && candidateIsDistinctSubtitleFromSequelBase(cand, qSeqBase)) {
+			score = min(score, 0.58)
+		}
+	}
+	spCtx := analyzeSpinoffQuery(query)
+	if spCtx.hasSpinoff && candidateIsSpinoffParentSwallow(spCtx, cand) {
+		score = min(score, 0.62)
+		if b.EditionDelta >= 0 {
+			b.EditionDelta = -0.05
+		}
+	}
+	// LCP similarity guard against 1-2 char sibling-work misbinds (e.g. "优等生" vs "劣等生",
+	// "爆焰" vs "祝福"): cross-script LCP requires author or explicit part corroboration, and
+	// same-script LCP requires either explicit matching part number OR BOTH author corroboration
+	// AND explicit spin-off markers on both sides.
+	if matchedViaLCP {
+		bothSpinoff := spCtx.hasSpinoff && candidateHasSpinoffMarker(cand)
+		if matchedLCPCrossS {
+			if !authorMatched && !partMatched {
+				score = min(score, 0.65)
+			}
+		} else if !partMatched && (!authorMatched || !bothSpinoff) {
+			score = min(score, 0.56)
+		}
+	}
+
 	b.Final = score
 	return score, b
 }
@@ -395,7 +453,7 @@ func compoundTitleScore(groups []compoundTitle, cand SubjectCandidate) (best flo
 	return best, whole, best > 0
 }
 
-func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScore float64, matchedIdx int, matchedQueryKey, matchedQueryRaw string, matchedExact bool) {
+func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScore float64, matchedIdx int, matchedQueryKey, matchedQueryRaw string, matchedExact, matchedViaLCP, matchedLCPCrossS bool) {
 	var candKeys []string
 	primaryKeys := map[string]bool{}
 	fullKeys := map[string]bool{}
@@ -438,6 +496,13 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 				primaryKeys[withX] = true
 			}
 		}
+		if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+			candKeys = appendUniqueText(candKeys, rk)
+			fullKeys[rk] = true
+			if primary {
+				primaryKeys[rk] = true
+			}
+		}
 	}
 	addKey(cand.NameCN, true)
 	addKey(cand.Name, true)
@@ -445,7 +510,7 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 		addKey(alt.Title, false)
 	}
 	if len(candKeys) == 0 {
-		return 0, 0, "", "", false
+		return 0, 0, "", "", false, false, false
 	}
 
 	for idx, qRaw := range query.Candidates {
@@ -457,23 +522,25 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 		if idx > 1 {
 			rankPenalty = float64(idx-1) * 0.02
 		}
-		for _, key := range [...]string{qk, crossTitleKey(qRaw)} {
+		for _, key := range [...]string{qk, crossTitleKey(qRaw), romanFoldTitleKey(qRaw)} {
 			if key == "" {
 				continue
 			}
 			for _, ck := range candKeys {
-				s := compareNormalizedKeys(key, ck, primaryKeys[ck])
+				s, isLCP, isCrossS := compareNormalizedKeysDetailed(key, ck, primaryKeys[ck])
 				if s-rankPenalty > bestTitleScore {
 					bestTitleScore = s - rankPenalty
 					matchedIdx = idx
 					matchedQueryKey = qk
 					matchedQueryRaw = qRaw
 					matchedExact = key == ck && fullKeys[ck]
+					matchedViaLCP = isLCP
+					matchedLCPCrossS = isCrossS
 				}
 			}
 		}
 	}
-	return bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, matchedExact
+	return bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, matchedExact, matchedViaLCP, matchedLCPCrossS
 }
 
 func authorsMatch(queryAuthor, candAuthor string) bool {
@@ -507,32 +574,40 @@ func leadingHanPrefix(s string) string {
 }
 
 func compareNormalizedKeys(qk, ck string, isPrimary bool) float64 {
+	s, _, _ := compareNormalizedKeysDetailed(qk, ck, isPrimary)
+	return s
+}
+
+func compareNormalizedKeysDetailed(qk, ck string, isPrimary bool) (score float64, isLCP bool, isCrossScriptLCP bool) {
 	if qk == ck {
 		if isPrimary {
-			return 0.88
+			return 0.88, false, false
 		}
-		return 0.83
+		return 0.83, false, false
 	}
 	qRunes := []rune(qk)
 	cRunes := []rune(ck)
 	minLen := min(len(qRunes), len(cRunes))
 	maxLen := max(len(qRunes), len(cRunes))
 	if minLen < 2 || maxLen == 0 {
-		return 0
+		return 0, false, false
 	}
 	ratio := float64(minLen) / float64(maxLen)
 	if strings.HasPrefix(ck, qk) || strings.HasPrefix(qk, ck) {
 		if ratio >= 0.65 {
-			return 0.68 + 0.14*ratio
+			return 0.68 + 0.14*ratio, false, false
 		}
 		if minLen >= 4 && ratio >= 0.45 {
-			return 0.56 + 0.12*ratio
+			return 0.56 + 0.12*ratio, false, false
 		}
 	}
 	if minLen >= 4 && (strings.Contains(ck, qk) || strings.Contains(qk, ck)) && ratio >= 0.55 {
-		return 0.54 + 0.12*ratio
+		return 0.54 + 0.12*ratio, false, false
 	}
-	return 0
+	if lcpScore, _, _, crossS := lcpTitleSimilarity(qk, ck); lcpScore > 0 {
+		return lcpScore, true, crossS
+	}
+	return 0, false, false
 }
 
 func ToScrapedMetadata(seriesName string, cand SubjectCandidate) database.ScrapedMetadata {

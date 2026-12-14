@@ -42,6 +42,11 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	if cleanRaw == "" {
 		cleanRaw = targetRaw
 	}
+	strippedSortRaw := stripLeadingSortLetterPrefix(ToSimplified(cleanRaw))
+	hadLeadingSortLetter := strippedSortRaw != ToSimplified(cleanRaw)
+	if hadLeadingSortLetter {
+		cleanRaw = strippedSortRaw
+	}
 	fullIssue, hasFullIssue := ExtractMagazineIssue(cleanRaw)
 
 	micro := engine.ParseFilename(cleanRaw)
@@ -55,6 +60,9 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 		for _, rawTitle := range micro.Titles {
 			cleaned := cleanMicroTitleCandidate(rawTitle)
 			if cleaned == "" {
+				continue
+			}
+			if hadLeadingSortLetter && len([]rune(cleaned)) == 1 {
 				continue
 			}
 			lowerCleaned := strings.ToLower(cleaned)
@@ -190,6 +198,9 @@ func cleanMicroTitleCandidate(raw string) string {
 	}
 	cleaned := cleanTitleSurface(simp)
 	if cleaned == "" {
+		return ""
+	}
+	if bareVolLabelNoiseRe.MatchString(cleaned) || bareVolLabelNoiseRe.MatchString(strings.TrimSuffix(cleaned, ".")) {
 		return ""
 	}
 	if isNoiseBracket(cleaned) && !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) {

@@ -21,7 +21,7 @@ import (
 
 const (
 	ftsCompanionFilename = "bangumi-archive.fts.db"
-	ftsSchemaVersion     = "2"
+	ftsSchemaVersion     = "3"
 
 	RecallTierExact  = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
 	RecallTierPrefix = 2 // Tier 2B: B-Tree prefix
@@ -322,7 +322,7 @@ WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
 			return rScanErr
 		}
 	}
-	const chunkQuery = `SELECT id, coalesce(is_series, 0), name, name_cn, authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
+	const chunkQuery = `SELECT id, coalesce(is_series, 0), name, name_cn, coalesce(publisher, ''), authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
 
 	var randBuf [6]byte
 	_, _ = rand.Read(randBuf[:])
@@ -406,6 +406,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		isSeries    int
 		name        string
 		nameCN      string
+		publisher   string
 		authorsJSON string
 		aliasStr    string
 	}
@@ -435,7 +436,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		}
 		for rows.Next() {
 			var item rawSubj
-			if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.authorsJSON, &item.aliasStr); scanErr != nil {
+			if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.publisher, &item.authorsJSON, &item.aliasStr); scanErr != nil {
 				_ = rows.Close()
 				_ = ftsStmt.Close()
 				_ = authorStmt.Close()
@@ -488,13 +489,32 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			aliasesList = aliasesList[:0]
 			_ = json.Unmarshal([]byte(authorsJSON), &authorsList)
 			_ = json.Unmarshal([]byte(aliasStr), &aliasesList)
+			authorPubKeys := buildSubjectAuthorPubKeys(authorsList, item.publisher)
 
 			titleTexts := make([]string, 0, 2+len(aliasesList))
 			if s := strings.TrimSpace(nameCN); s != "" {
 				titleTexts = append(titleTexts, s)
+				if rk := romanFoldTitleKey(s); rk != "" {
+					if _, err := extraStmt.ExecContext(ctx, rk, id, 1, 0); err != nil {
+						_ = ftsStmt.Close()
+						_ = authorStmt.Close()
+						_ = extraStmt.Close()
+						_ = tx.Rollback()
+						return err
+					}
+				}
 			}
 			if s := strings.TrimSpace(name); s != "" && s != strings.TrimSpace(nameCN) {
 				titleTexts = append(titleTexts, s)
+				if rk := romanFoldTitleKey(s); rk != "" {
+					if _, err := extraStmt.ExecContext(ctx, rk, id, 1, 0); err != nil {
+						_ = ftsStmt.Close()
+						_ = authorStmt.Close()
+						_ = extraStmt.Close()
+						_ = tx.Rollback()
+						return err
+					}
+				}
 			}
 
 			for _, alt := range aliasesList {
@@ -507,6 +527,13 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 					parts = []string{rawAlias}
 				}
 				for _, part := range parts {
+					// Discard glued-alias fragment identical to this subject's own author/publisher
+					// (e.g. "StudioAlpha/奇迹.轨迹" -> drop fake title fragment "StudioAlpha").
+					if len(parts) > 1 {
+						if pk := NormalizeMatchKey(part); pk != "" && authorPubKeys[pk] {
+							continue
+						}
+					}
 					titleTexts = appendUniqueText(titleTexts, part)
 					// Resurrect glued multi-aliases (len(parts) > 1) and mark ultra-short
 					// (<=2 rune) fragments sharing zero runes with primary titles as weak.
@@ -516,6 +543,14 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 							isWeak = 1
 						}
 						if err := insertExtraTermKeys(ctx, extraStmt, id, part, nameCN, name, isWeak); err != nil {
+							_ = ftsStmt.Close()
+							_ = authorStmt.Close()
+							_ = extraStmt.Close()
+							_ = tx.Rollback()
+							return err
+						}
+					} else if rk := romanFoldTitleKey(part); rk != "" {
+						if _, err := extraStmt.ExecContext(ctx, rk, id, 0, 0); err != nil {
 							_ = ftsStmt.Close()
 							_ = authorStmt.Close()
 							_ = extraStmt.Close()
@@ -687,6 +722,15 @@ func insertExtraTermKeys(ctx context.Context, stmt *sql.Stmt, subjectID int64, r
 			cWeak = 1
 		}
 		if _, err := stmt.ExecContext(ctx, ck, subjectID, 0, cWeak); err != nil {
+			return err
+		}
+	}
+	if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+		rWeak := isWeak
+		if rWeak == 0 && isWeakSplitAliasFragment(rk, nameCN, name) {
+			rWeak = 1
+		}
+		if _, err := stmt.ExecContext(ctx, rk, subjectID, 0, rWeak); err != nil {
 			return err
 		}
 	}

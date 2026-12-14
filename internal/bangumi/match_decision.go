@@ -49,11 +49,19 @@ type headBCandidateMetrics struct {
 	isExactPrimary           bool
 	matchedViaSplitAlias     bool
 	matchedViaWeakSplitAlias bool
+	matchedViaLCP            bool
+	matchedLCPCrossScript    bool
+	lcpUnverifiedCap         bool
 	effTotalVols             int
 	volFullMatch             bool
 	volNearFullMatch         bool
 	volOverflowElim          bool
 	incompleteEndedTooSmall  bool
+	completeTooSmallForCand  bool
+	partConflict             bool
+	partMatched              bool
+	sequelGenConflict        bool
+	spinoffParentSwallow     bool
 	authorMatched            bool
 	authorExact              bool
 	matchedQACount           int
@@ -130,6 +138,9 @@ func computeHeadBCandidateMetrics(
 
 	qPub := strings.ToLower(ToSimplified(strings.TrimSpace(query.Publisher)))
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qPart := extractQueryExplicitPartNumber(query)
+	qSeqGen, qSeqBase := extractQueryTrailingSequelGen(query)
+	spCtx := analyzeSpinoffQuery(query)
 
 	metrics := make([]headBCandidateMetrics, n)
 	rawBases := make([]float64, n)
@@ -151,7 +162,11 @@ func computeHeadBCandidateMetrics(
 			if ck := crossTitleKey(ToSimplified(raw)); ck != "" {
 				primKeys = appendUniqueText(primKeys, ck)
 			}
+			if rk := romanFoldTitleKey(ToSimplified(raw)); rk != "" {
+				primKeys = appendUniqueText(primKeys, rk)
+			}
 		}
+		candAuthorPubKeys := buildSubjectAuthorPubKeys(cand.Authors, cand.Publisher)
 		var kAlts []string
 		var kSplitAlts map[string]bool
 		var kIntactAlts map[string]bool
@@ -180,37 +195,45 @@ func computeHeadBCandidateMetrics(
 			}
 			isSplit := len(parts) > 1
 			for _, p := range parts {
-				if k := NormalizeMatchKey(p); k != "" {
-					kAlts = appendUniqueText(kAlts, k)
-					if isSplit {
-						if kSplitAlts == nil {
-							kSplitAlts = make(map[string]bool)
+				k := NormalizeMatchKey(p)
+				if k == "" {
+					continue
+				}
+				if isSplit && candAuthorPubKeys[k] {
+					continue
+				}
+				kAlts = appendUniqueText(kAlts, k)
+				if rk := romanFoldTitleKey(ToSimplified(p)); rk != "" && rk != k {
+					kAlts = appendUniqueText(kAlts, rk)
+				}
+				if isSplit {
+					if kSplitAlts == nil {
+						kSplitAlts = make(map[string]bool)
+					}
+					kSplitAlts[k] = true
+					if isWeakSplitAliasFragment(p, cand.NameCN, cand.Name) {
+						if kWeakSplitAlts == nil {
+							kWeakSplitAlts = make(map[string]bool)
 						}
-						kSplitAlts[k] = true
-						if isWeakSplitAliasFragment(p, cand.NameCN, cand.Name) {
-							if kWeakSplitAlts == nil {
-								kWeakSplitAlts = make(map[string]bool)
-							}
-							kWeakSplitAlts[k] = true
-						} else {
-							if kStrongAlts == nil {
-								kStrongAlts = make(map[string]bool)
-							}
-							kStrongAlts[k] = true
-						}
+						kWeakSplitAlts[k] = true
 					} else {
-						if kSplitAlts == nil || !kSplitAlts[k] {
-							if kIntactAlts == nil {
-								kIntactAlts = make(map[string]bool)
-							}
-							kIntactAlts[k] = true
+						if kStrongAlts == nil {
+							kStrongAlts = make(map[string]bool)
 						}
-						if kWeakSplitAlts == nil || !kWeakSplitAlts[k] {
-							if kStrongAlts == nil {
-								kStrongAlts = make(map[string]bool)
-							}
-							kStrongAlts[k] = true
+						kStrongAlts[k] = true
+					}
+				} else {
+					if kSplitAlts == nil || !kSplitAlts[k] {
+						if kIntactAlts == nil {
+							kIntactAlts = make(map[string]bool)
 						}
+						kIntactAlts[k] = true
+					}
+					if kWeakSplitAlts == nil || !kWeakSplitAlts[k] {
+						if kStrongAlts == nil {
+							kStrongAlts = make(map[string]bool)
+						}
+						kStrongAlts[k] = true
 					}
 				}
 			}
@@ -246,6 +269,8 @@ func computeHeadBCandidateMetrics(
 			bestF1           float64
 			matchedIdx       int
 			matchedQK        string
+			matchedViaLCP    bool
+			matchedLCPCrossS bool
 		)
 		if len(qKeys) > 0 {
 			matchedQK = qKeys[0]
@@ -256,16 +281,19 @@ func computeHeadBCandidateMetrics(
 				continue
 			}
 			qCross := ""
+			qRoman := ""
 			if qi < len(qRawTitles) {
 				qCross = crossTitleKey(qRawTitles[qi])
+				qRoman = romanFoldTitleKey(qRawTitles[qi])
 			}
 			pen := float64(max(0, qi-1)) * 0.02
 			for _, ck := range primKeys {
-				if qk == ck || (qCross != "" && qCross == ck) {
+				if qk == ck || (qCross != "" && qCross == ck) || (qRoman != "" && qRoman == ck) {
 					exactPrim = 1.0
 					sc := 0.88 - pen
 					if sc > bestTitle {
 						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						matchedViaLCP, matchedLCPCrossS = false, false
 					}
 					bestPrefix, bestEdit, bestF1 = 1.0, 1.0, 1.0
 					if rl := len([]rune(qk)); rl > bestPrefixMinLen {
@@ -274,11 +302,12 @@ func computeHeadBCandidateMetrics(
 				}
 			}
 			for _, ck := range kAlts {
-				if qk == ck || (qCross != "" && qCross == ck) {
+				if qk == ck || (qCross != "" && qCross == ck) || (qRoman != "" && qRoman == ck) {
 					exactAlias = 1.0
 					sc := 0.83 - pen
 					if sc > bestTitle {
 						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						matchedViaLCP, matchedLCPCrossS = false, false
 					}
 					bestPrefix = max(bestPrefix, 1.0)
 					if rl := len([]rune(qk)); rl > bestPrefixMinLen {
@@ -289,11 +318,12 @@ func computeHeadBCandidateMetrics(
 				}
 			}
 			for _, ck := range cStripped {
-				if qk == ck {
+				if qk == ck || (qRoman != "" && qRoman == ck) {
 					exactStrip = 1.0
 					sc := 0.82 - pen
 					if sc > bestTitle {
 						bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						matchedViaLCP, matchedLCPCrossS = false, false
 					}
 				}
 			}
@@ -329,6 +359,16 @@ func computeHeadBCandidateMetrics(
 						sc := 0.54 + 0.12*rat - pen
 						if sc > bestTitle {
 							bestTitle, matchedIdx, matchedQK = sc, qi, qk
+						}
+					} else if lcpSc, lcpRat, lcpLen, crossS := lcpTitleSimilarity(qk, ck); lcpSc > 0 {
+						if lcpRat > bestPrefix || (lcpRat == bestPrefix && lcpLen > bestPrefixMinLen) {
+							bestPrefix = lcpRat
+							bestPrefixMinLen = lcpLen
+						}
+						sc := lcpSc - pen
+						if sc > bestTitle {
+							bestTitle, matchedIdx, matchedQK = sc, qi, qk
+							matchedViaLCP, matchedLCPCrossS = true, crossS
 						}
 					}
 					if bestF1 < 0.99 {
@@ -554,8 +594,19 @@ func computeHeadBCandidateMetrics(
 		// Smart net volume & episode compatibility (F22..F25)
 		hasExplicitTotalVols := cand.TotalVolumes != nil && *cand.TotalVolumes > 0
 		effVols := effectiveCandidateVolumes(cand, linkedTankobons)
+		qCompleteVols := 0
+		if probe.HasCompleteMarker && !probe.HasIncompleteMarker && !probe.IsChapterMode {
+			qCompleteVols = probe.ExplicitCompleteVols
+			if qCompleteVols <= 0 {
+				qCompleteVols = qLocalVols
+			}
+		}
+		effLocalVols := qLocalVols
+		if effLocalVols <= 0 && qCompleteVols > 0 {
+			effLocalVols = qCompleteVols
+		}
 		hasVolEv := 0.0
-		if qLocalVols > 0 && effVols > 0 {
+		if effLocalVols > 0 && effVols > 0 {
 			hasVolEv = 1.0
 		}
 		volFull := 0.0
@@ -564,37 +615,77 @@ func computeHeadBCandidateMetrics(
 		volNearFullMatch := false
 		volOverflowElim := false
 		incompleteEndedTooSmall := false
+		completeTooSmallForCand := false
 		if hasVolEv > 0 {
 			if !probe.HasIncompleteMarker {
-				if qLocalVols >= 2 && qLocalVols == effVols {
+				if (effLocalVols >= 2 && effLocalVols == effVols) || (qCompleteVols == 1 && effVols == 1) {
 					volFull = 1.0
 					volFullMatch = true
-				} else if qLocalVols >= 3 && absInt(qLocalVols-effVols) <= 1 {
+				} else if effLocalVols >= 3 && absInt(effLocalVols-effVols) <= 1 {
 					volFull = 0.5
 					volNearFullMatch = true
 				}
-			} else if qLocalVols >= 1 && effVols <= qLocalVols && strings.EqualFold(cand.Status, "ENDED") {
+				// Symmetric reverse overflow guard: an explicit completed total count such as
+				// "[7完]" / "[6完]" / "[31完]" / "[1完]" must never bind to a much longer
+				// main series (e.g. 16 / 20 / 42 / 27 volumes). Skip when the query carries an
+				// explicit re-edited edition family (完全版/文库版/爱藏版/合订本) that has compressed
+				// volume counts relative to a plain standard edition (candStructuralFams empty).
+				compressedReeditionVsPlain := hasReeditedEditionFamily(qStructuralFams) &&
+					!sharesEditionFamily(qStructuralFams, candStructuralFams)
+				if qCompleteVols >= 1 && !compressedReeditionVsPlain {
+					revTol := max(2, int(math.Ceil(0.20*float64(qCompleteVols))))
+					if effVols > qCompleteVols+revTol {
+						completeTooSmallForCand = true
+						volOver = max(volOver, min(1.0, float64(effVols-qCompleteVols)/max(4.0, float64(effVols))))
+					}
+				}
+			} else if effLocalVols >= 1 && effVols <= effLocalVols && strings.EqualFold(cand.Status, "ENDED") {
 				// Explicit incomplete collection marker (e.g. "[6卷未]" / "[未完]") means local
 				// net volumes is strictly a lower bound; an already ENDED edition with <= N
 				// volumes cannot hold the remaining uncollected volumes.
 				incompleteEndedTooSmall = true
 				volOver = max(volOver, 0.45)
 			}
-			tol := max(2, int(math.Ceil(0.15*float64(effVols))))
-			if qLocalVols > effVols+tol {
-				// Authoritative TotalVolumes eliminates on standard tolerance; linked-tankobon
-				// fallback may miss 1-2 volumes on Bangumi so require a wider >=2x / +5 margin
-				// before hard elimination (otherwise apply soft penalty).
-				hardElim := strings.EqualFold(cand.Status, "ENDED") &&
-					(hasExplicitTotalVols || qLocalVols >= max(effVols*2, effVols+5))
-				if hardElim {
-					volOver = min(1.0, float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
-					volOverflowElim = true
-				} else {
-					volOver = max(volOver, min(0.35, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols))))
+			// Forward volume-overflow elimination MUST only use book-probed NetVolumeCount
+			// (qLocalVols > 0 after IsChapterMode check), never an unprobed folder tag like
+			// "[158完]" that could be chapter-numbered (§5.9).
+			if qLocalVols > 0 {
+				tol := max(2, int(math.Ceil(0.15*float64(effVols))))
+				if qLocalVols > effVols+tol {
+					// Authoritative TotalVolumes eliminates on standard tolerance; linked-tankobon
+					// fallback may miss 1-2 volumes on Bangumi so require a wider >=2x / +5 margin
+					// before hard elimination (otherwise apply soft penalty).
+					hardElim := strings.EqualFold(cand.Status, "ENDED") &&
+						(hasExplicitTotalVols || qLocalVols >= max(effVols*2, effVols+5))
+					if hardElim {
+						volOver = min(1.0, float64(qLocalVols-effVols)/max(3.0, float64(effVols)))
+						volOverflowElim = true
+					} else {
+						volOver = max(volOver, min(0.35, 0.2*float64(qLocalVols-effVols)/max(3.0, float64(effVols))))
+					}
 				}
 			}
 		}
+
+		// Explicit multi-part arc / sequel generation / spin-off parent-swallow checks.
+		partConflict := false
+		partMatched := false
+		if qPart > 0 {
+			if cParts := extractCandidatePartNumbers(cand); len(cParts) > 0 {
+				if slices.Contains(cParts, qPart) {
+					partMatched = true
+				} else {
+					partConflict = true
+				}
+			}
+		}
+		isExact := exactPrim > 0.5 || exactAlias > 0.5
+		if isExact {
+			exactCnt++
+		}
+		sequelGenConflict := qSeqGen >= 2 && !candidateHasSequelGen(cand, qSeqGen) && !candidateIsOmnibusCollection(cand) &&
+			!(isExact && candidateIsDistinctSubtitleFromSequelBase(cand, qSeqBase))
+		spinoffParentSwallow := spCtx.hasSpinoff && candidateIsSpinoffParentSwallow(spCtx, cand)
 
 		effEp := 0
 		if cand.TotalEpisodes != nil && *cand.TotalEpisodes > 0 {
@@ -631,6 +722,18 @@ func computeHeadBCandidateMetrics(
 			0.06*volFull -
 			0.35*volOver +
 			0.02*rq
+		if partMatched {
+			rawBase += 0.08
+		}
+		if partConflict {
+			rawBase -= 0.50
+		}
+		if sequelGenConflict {
+			rawBase -= 0.30
+		}
+		if spinoffParentSwallow {
+			rawBase -= 0.30
+		}
 
 		tierNorm := recallTierNorm(hit.RecallTier)
 
@@ -691,10 +794,6 @@ func computeHeadBCandidateMetrics(
 			unclampedRule += 0.005 * rq
 		}
 
-		isExact := exactPrim > 0.5 || exactAlias > 0.5
-		if isExact {
-			exactCnt++
-		}
 		isExactPrimary := exactPrim > 0.5 || (len(qKeys) > 0 && (qKeys[0] == kCN || qKeys[0] == kJP))
 		matchedViaSplitAlias := exactPrim < 0.5 && exactAlias > 0.5 &&
 			kSplitAlts != nil && kSplitAlts[matchedQK] && !kIntactAlts[matchedQK]
@@ -712,11 +811,26 @@ func computeHeadBCandidateMetrics(
 		m.isExactPrimary = isExactPrimary
 		m.matchedViaSplitAlias = matchedViaSplitAlias
 		m.matchedViaWeakSplitAlias = matchedViaWeakSplitAlias
+		m.matchedViaLCP = matchedViaLCP
+		m.matchedLCPCrossScript = matchedLCPCrossS
+		bothSpinoff := spCtx.hasSpinoff && candidateHasSpinoffMarker(cand)
+		if matchedViaLCP {
+			if matchedLCPCrossS {
+				m.lcpUnverifiedCap = authFuzzy < 0.5 && !partMatched
+			} else {
+				m.lcpUnverifiedCap = !partMatched && (authFuzzy < 0.5 || !bothSpinoff)
+			}
+		}
 		m.effTotalVols = effVols
 		m.volFullMatch = volFullMatch
 		m.volNearFullMatch = volNearFullMatch
 		m.volOverflowElim = volOverflowElim
 		m.incompleteEndedTooSmall = incompleteEndedTooSmall
+		m.completeTooSmallForCand = completeTooSmallForCand
+		m.partConflict = partConflict
+		m.partMatched = partMatched
+		m.sequelGenConflict = sequelGenConflict
+		m.spinoffParentSwallow = spinoffParentSwallow
 		m.authorMatched = authFuzzy > 0.5
 		m.authorExact = authExact > 0.5
 		m.matchedQACount = matchedQA
@@ -729,6 +843,43 @@ func computeHeadBCandidateMetrics(
 	}
 
 	// Fill listwise group context F28..F30 and score with Head B (if loaded).
+	// Regional Chinese releases (HK/TW/digital thick editions or truncated licenses)
+	// frequently have fewer volumes than the Japanese tankobon total (e.g. 8 vs 11,
+	// 15 vs 25, 17 vs 24, 150 vs 203). Therefore, for an exact-title + author-matched
+	// candidate, only enforce the reverse [N完] veto when a compatible competing
+	// candidate (matching title >= 0.72, compatible platform, no conflict) actually
+	// matches the local volume count; non-exact/prefix matches (spin-offs, sequels,
+	// single-volume guidebooks) and authorless matches ALWAYS enforce the hard veto.
+	for i := range metrics {
+		if !metrics[i].completeTooSmallForCand || !metrics[i].isExact || !metrics[i].authorMatched {
+			continue
+		}
+		hasCompatVolCompetitor := false
+		for j := range metrics {
+			if j == i {
+				continue
+			}
+			c := &metrics[j]
+			if (c.volFullMatch || c.volNearFullMatch) &&
+				c.feats[0] >= 0.72 &&
+				c.platCompat >= 0 &&
+				!c.authorMismatch &&
+				!c.partConflict &&
+				!c.sequelGenConflict &&
+				!c.spinoffParentSwallow {
+				hasCompatVolCompetitor = true
+				break
+			}
+		}
+		if !hasCompatVolCompetitor {
+			metrics[i].completeTooSmallForCand = false
+			if metrics[i].feats[24] > 0 && !metrics[i].volOverflowElim && !metrics[i].incompleteEndedTooSmall {
+				rawBases[i] += 0.35 * float64(metrics[i].feats[24])
+				metrics[i].feats[24] = 0
+			}
+		}
+	}
+
 	exactCntNorm := min(1.0, math.Log1p(float64(exactCnt))/math.Log1p(10.0))
 	for i := range metrics {
 		otherRaw := 0.0
@@ -765,6 +916,8 @@ func computeHeadBCandidateMetrics(
 		switch {
 		case m.volOverflowElim:
 			volAdj = -0.55
+		case m.completeTooSmallForCand:
+			volAdj = -0.35
 		case m.incompleteEndedTooSmall:
 			volAdj = -0.10
 		case m.feats[24] > 0:
@@ -788,27 +941,76 @@ func computeHeadBCandidateMetrics(
 		if m.isExact && m.platCompat >= 0 {
 			unclampedAdj += 0.05
 		}
+		if m.partMatched && m.platCompat >= 0 {
+			unclampedAdj += 0.08
+		}
 
 		// Hard guard against:
 		// 1) Explicit author conflict on short titles (<=3 runes) or derived/split non-primary aliases
 		//    (while still allowing intact >=4-rune official primary/alias matches with cross-script
-		//    Romaji-vs-Kana author spelling variants when exactCnt == 1), and
-		// 2) Ultra-short weak split-alias fragments without author corroboration.
+		//    Romaji-vs-Kana author spelling variants when exactCnt == 1),
+		// 2) Ultra-short weak split-alias fragments without author corroboration, and
+		// 3) Explicit multi-part conflict, sequel generation conflict, symmetric [N完] reverse
+		//    overflow, and spin-off parent-swallow guards.
 		authorConflictHardCap := m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias)
 		weakSplitNoAuthorCap := m.matchedViaWeakSplitAlias && !m.authorMatched
+		hasStructuralVeto := m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap
 
-		// Author-corroborated prefix-inclusion floor (e.g. 5-rune HK/TW title "异界笔记本"
-		// prefix-containing 4-rune main title "异界笔记" with exact single/co-author match,
-		// compatible edition/platform, and no volume conflict).
+		// Author-corroborated prefix-inclusion / LCP spin-off / explicit part-match floors
+		// (only when zero structural/volume veto exists).
 		prefixAuthorFloor := 0.0
-		if !m.volOverflowElim && !m.incompleteEndedTooSmall && m.feats[24] == 0 &&
-			m.authorExact && !m.authorMismatch && m.platCompat >= 0 && m.edCompat >= 0 &&
-			m.matchedQKLen >= 4 && m.bestPrefixMinLen >= 4 && float64(m.feats[4]) >= 0.80 {
-			if m.matchedQACount >= 2 {
-				prefixAuthorFloor = 0.80
-			} else {
-				prefixAuthorFloor = 0.76
+		if !hasStructuralVeto && !m.incompleteEndedTooSmall && m.feats[24] == 0 &&
+			!m.authorMismatch && m.platCompat >= 0 && m.edCompat >= 0 {
+			if m.authorExact && m.matchedQKLen >= 4 && m.bestPrefixMinLen >= 4 && float64(m.feats[4]) >= 0.80 {
+				if m.matchedQACount >= 2 {
+					prefixAuthorFloor = 0.80
+				} else {
+					prefixAuthorFloor = 0.76
+				}
 			}
+			// Explicit Part match floor (e.g. "Series PART7" [24完] -> Part 7 24-vol entry)
+			if m.partMatched && (m.authorMatched || m.volFullMatch) && float64(m.feats[4]) >= 0.45 {
+				pf := 0.78
+				if m.authorMatched && m.volFullMatch {
+					pf = 0.82
+				}
+				if pf > prefixAuthorFloor {
+					prefixAuthorFloor = pf
+				}
+			}
+			// Long-common-prefix spin-off floor corroborated by author + exact completed volumes
+			// (e.g. 12-rune LCP + matching author + 7==7 volumes).
+			if m.authorMatched && m.volFullMatch && float64(m.feats[0]) >= 0.68 && float64(m.feats[4]) >= 0.55 {
+				if 0.80 > prefixAuthorFloor {
+					prefixAuthorFloor = 0.80
+				}
+			}
+		}
+
+		applyStructuralCaps := func(val float64) float64 {
+			if authorConflictHardCap || weakSplitNoAuthorCap {
+				val = min(val, 0.58)
+			}
+			if m.lcpUnverifiedCap {
+				if m.matchedLCPCrossScript {
+					val = min(val, 0.65)
+				} else {
+					val = min(val, 0.56)
+				}
+			}
+			if m.spinoffParentSwallow {
+				val = min(val, 0.62)
+			}
+			if m.completeTooSmallForCand {
+				val = min(val, 0.60)
+			}
+			if m.sequelGenConflict {
+				val = min(val, 0.58)
+			}
+			if m.partConflict {
+				val = min(val, 0.35)
+			}
+			return val
 		}
 
 		if engine != nil {
@@ -822,7 +1024,7 @@ func computeHeadBCandidateMetrics(
 				hasTitleOrAuthorVolSupport := float64(m.feats[0]) >= 0.50 ||
 					float64(m.feats[6]) >= 0.55 ||
 					(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
-				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && !weakSplitNoAuthorCap && m.platCompat >= 0 {
+				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && !weakSplitNoAuthorCap && !hasStructuralVeto && m.platCompat >= 0 {
 					fused = max(fused, probB)
 				}
 				// Protect unique non-homonym exact matches (>=4 runes, non-split) against cross-script
@@ -830,7 +1032,7 @@ func computeHeadBCandidateMetrics(
 				// evidence is strong, while refusing to override author mismatch on short (<=3 rune) or
 				// derived/split non-primary titles.
 				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 &&
-					!weakSplitNoAuthorCap && !authorConflictHardCap &&
+					!weakSplitNoAuthorCap && !authorConflictHardCap && !hasStructuralVeto &&
 					(!m.authorMismatch || (m.matchedIdx == 0 && m.matchedQKLen >= 4)) {
 					fused = max(fused, 0.85*adjustedRule+0.15*probB)
 				}
@@ -844,9 +1046,7 @@ func computeHeadBCandidateMetrics(
 				if m.authorMismatch && (!m.isExact || m.matchedIdx > 0 || m.ruleScore < AutoMatchMinConfidence) {
 					fused = min(fused, 0.65)
 				}
-				if authorConflictHardCap || weakSplitNoAuthorCap {
-					fused = min(fused, 0.58)
-				}
+				fused = applyStructuralCaps(fused)
 				m.finalConf = round3(min(0.99, max(0.0, fused)))
 				edSortDelta := 0.0
 				if m.edCompat < 0 {
@@ -862,7 +1062,11 @@ func computeHeadBCandidateMetrics(
 					sortProb = prefixAuthorFloor
 				}
 				m.sortKey = unclampedAdj + 0.45*sortProb + edSortDelta
-				if authorConflictHardCap || weakSplitNoAuthorCap {
+				if m.partConflict {
+					m.sortKey = m.finalConf - 1.0
+				} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
+					m.sortKey = min(m.sortKey, m.finalConf) - 0.5
+				} else if authorConflictHardCap || weakSplitNoAuthorCap {
 					m.sortKey = min(m.sortKey, m.finalConf)
 				}
 			}
@@ -871,9 +1075,7 @@ func computeHeadBCandidateMetrics(
 			if prefixAuthorFloor > 0 {
 				conf = max(conf, prefixAuthorFloor)
 			}
-			if authorConflictHardCap || weakSplitNoAuthorCap {
-				conf = min(conf, 0.58)
-			}
+			conf = applyStructuralCaps(conf)
 			m.finalConf = round3(min(0.99, max(0.0, conf)))
 			edSortDelta := 0.0
 			if m.edCompat < 0 {
@@ -881,8 +1083,10 @@ func computeHeadBCandidateMetrics(
 			} else if m.edCompat > 0.5 {
 				edSortDelta = 0.08
 			}
-			if m.volOverflowElim {
+			if m.volOverflowElim || m.partConflict {
 				m.sortKey = m.finalConf - 1.0
+			} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
+				m.sortKey = min(unclampedAdj, m.finalConf) - 0.5
 			} else if authorConflictHardCap || weakSplitNoAuthorCap {
 				m.sortKey = min(unclampedAdj, m.finalConf)
 			} else {
@@ -915,6 +1119,12 @@ func EvaluateOfflineMatch(
 	}
 	if !probe.HasIncompleteMarker && hasIncompleteVolumeMarker(seriesName) {
 		probe.HasIncompleteMarker = true
+	}
+	if !probe.HasIncompleteMarker && !probe.HasCompleteMarker {
+		if compVols, ok := extractExplicitCompleteVolumes(seriesName); ok {
+			probe.HasCompleteMarker = true
+			probe.ExplicitCompleteVols = compVols
+		}
 	}
 
 	metrics := computeHeadBCandidateMetrics(query, hits, targetIsOneShot, probe, linkedTankobons, engine)
@@ -989,23 +1199,24 @@ func EvaluateOfflineMatch(
 	}
 
 	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
-	// platform-compatible / no cross-media comic-vs-novel conflict). When local volumes
-	// carry an explicit incomplete marker (e.g. [6卷未]), an already ENDED candidate with
-	// <= local volumes cannot hold the uncollected tail and is demoted if any larger /
-	// ongoing exact homonym survives.
-	hasNonTooSmallExact := false
+	// structural part/sequel/complete-volume/spinoff vetoes, or cross-media conflict).
+	hasCleanExact := false
 	for _, m := range metrics {
-		if !m.volOverflowElim && m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
-			hasNonTooSmallExact = true
+		if !m.volOverflowElim && !m.partConflict && !m.sequelGenConflict &&
+			!m.completeTooSmallForCand && !m.spinoffParentSwallow &&
+			m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
+			hasCleanExact = true
 			break
 		}
 	}
 	var qualifiedHomonyms []headBCandidateMetrics
 	for _, m := range metrics {
-		if m.volOverflowElim || !m.isExact || m.platCompat < 0 {
+		if m.volOverflowElim || m.partConflict || m.sequelGenConflict ||
+			m.completeTooSmallForCand || m.spinoffParentSwallow ||
+			!m.isExact || m.platCompat < 0 {
 			continue
 		}
-		if hasNonTooSmallExact && m.incompleteEndedTooSmall {
+		if hasCleanExact && m.incompleteEndedTooSmall {
 			continue
 		}
 		qualifiedHomonyms = append(qualifiedHomonyms, m)
@@ -1064,7 +1275,7 @@ func EvaluateOfflineMatch(
 }
 
 func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
-	if m.volOverflowElim {
+	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
 		return false
 	}
 	if m.matchedViaWeakSplitAlias && !m.authorMatched {

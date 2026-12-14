@@ -9,15 +9,36 @@ import (
 )
 
 type WikiInfo struct {
-	TitleCN       string
-	Aliases       []database.AlternateTitle
-	Authors       []database.Author
-	Publisher     string
-	Status        string
-	TotalVolumes  *int
-	TotalEpisodes *int
-	ReleaseDate   string
-	ISBN          string
+	TitleCN         string
+	Aliases         []database.AlternateTitle
+	Authors         []database.Author
+	Publisher       string
+	Status          string
+	TotalVolumes    *int
+	TotalEpisodes   *int
+	ReleaseDate     string
+	ISBN            string
+	splitAliasKeys  map[string]bool
+	intactAliasKeys map[string]bool
+}
+
+func (w *WikiInfo) recordAlias(label, title string, fromSplit bool) {
+	w.Aliases = append(w.Aliases, database.AlternateTitle{Label: label, Title: title})
+	k := NormalizeMatchKey(title)
+	if k == "" {
+		return
+	}
+	if fromSplit {
+		if w.splitAliasKeys == nil {
+			w.splitAliasKeys = make(map[string]bool)
+		}
+		w.splitAliasKeys[k] = true
+	} else {
+		if w.intactAliasKeys == nil {
+			w.intactAliasKeys = make(map[string]bool)
+		}
+		w.intactAliasKeys[k] = true
+	}
 }
 
 var (
@@ -107,6 +128,18 @@ func ParseRawInfobox(raw string) WikiInfo {
 	if inBlock {
 		flushBlock()
 	}
+	if len(info.splitAliasKeys) > 0 && len(info.Aliases) > 0 {
+		authorPubKeys := buildSubjectAuthorPubKeys(info.Authors, info.Publisher)
+		filtered := info.Aliases[:0]
+		for _, alt := range info.Aliases {
+			k := NormalizeMatchKey(alt.Title)
+			if k != "" && info.splitAliasKeys[k] && !info.intactAliasKeys[k] && authorPubKeys[k] {
+				continue
+			}
+			filtered = append(filtered, alt)
+		}
+		info.Aliases = filtered
+	}
 	return info
 }
 
@@ -126,8 +159,9 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 		if label == "" {
 			label = simpKey
 		}
-		for _, part := range SplitSafeAliases(val) {
-			info.Aliases = append(info.Aliases, database.AlternateTitle{Label: label, Title: part})
+		parts := SplitSafeAliases(val)
+		for _, part := range parts {
+			info.recordAlias(label, part, len(parts) > 1)
 		}
 	case "作者":
 		for _, name := range splitMultiValue(val) {
@@ -217,8 +251,9 @@ func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
 				}
 				title = v
 			}
-			for _, part := range SplitSafeAliases(title) {
-				info.Aliases = append(info.Aliases, database.AlternateTitle{Label: label, Title: part})
+			parts := SplitSafeAliases(title)
+			for _, part := range parts {
+				info.recordAlias(label, part, len(parts) > 1)
 			}
 		}
 	}
