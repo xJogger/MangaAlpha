@@ -5,7 +5,30 @@ import (
 	"strings"
 )
 
-var microNumericSymbolTitleRe = regexp.MustCompile(`^\d{1,4}\s*[+/／]\s*\d{1,4}$`)
+var (
+	microNumericSymbolTitleRe      = regexp.MustCompile(`^\d{1,4}\s*[+/／]\s*\d{1,4}$`)
+	microPureDateOrNumericAuthorRe = regexp.MustCompile(`^[0-9]+(?:[.\-/_:年月日]+[0-9]*)*$`)
+)
+
+// splitRegionalAliasPair splits a space-separated regional bilingual title pair
+// (e.g. "钢甲女警 钢甲女刑警") when both halves have >=2 Han characters and share
+// >=60% Han overlap in at least one direction.
+func splitRegionalAliasPair(s string) (string, string, bool) {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) != 2 {
+		return "", "", false
+	}
+	left, right := fields[0], fields[1]
+	lHan := extractHanRunes(left)
+	rHan := extractHanRunes(right)
+	if len([]rune(lHan)) < 2 || len([]rune(rHan)) < 2 {
+		return "", "", false
+	}
+	if hanRecall(rHan, left) >= 0.60 || hanRecall(lHan, right) >= 0.60 {
+		return left, right, true
+	}
+	return "", "", false
+}
 
 // ParseSeriesHybrid parses rawName and relativePath using the default embedded
 // ScrapeMicroEngine when available, and behaves identically to
@@ -95,6 +118,13 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 				}
 			}
 			addVariant(cleaned)
+			// When a single title span contains two side-by-side regional translations
+			// sharing >=60% Han characters (e.g. "钢甲女警 钢甲女刑警"), also expose each
+			// half as a variant so exact lookup and Head B recognize either regional name.
+			if leftAlias, rightAlias, ok := splitRegionalAliasPair(cleaned); ok {
+				addVariant(leftAlias)
+				addVariant(rightAlias)
+			}
 			if strippedEd := cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " ")); strippedEd != "" && strippedEd != cleaned && !isNoiseBracket(strippedEd) {
 				addVariant(strippedEd)
 			}
@@ -131,10 +161,21 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 		}
 	}
 
-	// Union Authors (splitting co-author notations such as ×/、/原作:作画:).
+	// Union Authors (splitting co-author notations such as ×/、/原作:作画:),
+	// strictly dropping pure numeric/date brackets (e.g. "[19.09]", "[2020-07]")
+	// and fragments sliced out of noise brackets (e.g. "[無修正]" -> "修正")
+	// so non-creator credits never cause false authorConflict in Bangumi/extmeta matching.
+	noiseBracketKeys, nonNoiseSurfaceKey := collectNoiseBracketContext(cleanRaw)
 	for _, rawAuthor := range micro.Authors {
 		for _, a := range splitMicroAuthorSpan(ToSimplified(rawAuthor)) {
-			base.Authors = appendUniqueText(base.Authors, a)
+			trimmedA := strings.TrimSpace(a)
+			if trimmedA == "" || microPureDateOrNumericAuthorRe.MatchString(trimmedA) || isNoiseBracket(trimmedA) {
+				continue
+			}
+			if isFragmentOfNoiseBracket(trimmedA, noiseBracketKeys, nonNoiseSurfaceKey) {
+				continue
+			}
+			base.Authors = appendUniqueText(base.Authors, trimmedA)
 		}
 	}
 
@@ -151,6 +192,76 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	}
 
 	return base
+}
+
+// collectNoiseBracketContext returns normalized tokens from non-creator noise square
+// brackets (e.g. "[無修正]", "[中国翻訳]", "[DL版]", "[無邪気漢化組]") together with the
+// normalized surface of raw AFTER stripping only those noise brackets. Preserving the
+// non-noise surface prevents dropping real authors whose name also happens to be a
+// prefix of a scanlator/personal-translation bracket (e.g. "[Author][Author汉化组]").
+func collectNoiseBracketContext(raw string) ([]string, string) {
+	simp := ToSimplified(strings.TrimSpace(raw))
+	indices := squareBracketRe.FindAllStringSubmatchIndex(simp, -1)
+	if len(indices) == 0 {
+		return nil, NormalizeMatchKey(simp)
+	}
+	var (
+		noiseKeys []string
+		buf       strings.Builder
+		lastEnd   int
+	)
+	buf.Grow(len(simp))
+	for _, idx := range indices {
+		var tok string
+		if idx[2] >= 0 && idx[3] >= 0 {
+			tok = strings.TrimSpace(simp[idx[2]:idx[3]])
+		} else if idx[4] >= 0 && idx[5] >= 0 {
+			tok = strings.TrimSpace(simp[idx[4]:idx[5]])
+		}
+		if tok != "" && (isNoiseBracket(tok) || releaseCreditNoiseRe.MatchString(tok)) {
+			if k := NormalizeMatchKey(tok); k != "" {
+				noiseKeys = appendUniqueText(noiseKeys, k)
+			}
+			buf.WriteString(simp[lastEnd:idx[0]])
+			buf.WriteByte(' ')
+			lastEnd = idx[1]
+		}
+	}
+	buf.WriteString(simp[lastEnd:])
+	return noiseKeys, NormalizeMatchKey(buf.String())
+}
+
+// IsNoiseBracketFragment reports whether span is identical to or a partial slice
+// inside a non-creator noise square bracket of raw (e.g. "[無修正]" -> "修正",
+// "[中国翻訳]" -> "翻訳", "[DL版]" -> "版") AND does not appear outside noise brackets.
+func IsNoiseBracketFragment(raw, span string) bool {
+	trimmed := strings.TrimSpace(span)
+	if trimmed == "" || microPureDateOrNumericAuthorRe.MatchString(trimmed) || isNoiseBracket(trimmed) {
+		return true
+	}
+	noiseKeys, nonNoiseSurfaceKey := collectNoiseBracketContext(raw)
+	return isFragmentOfNoiseBracket(trimmed, noiseKeys, nonNoiseSurfaceKey)
+}
+
+func isFragmentOfNoiseBracket(author string, noiseKeys []string, nonNoiseSurfaceKey string) bool {
+	if len(noiseKeys) == 0 {
+		return false
+	}
+	ak := NormalizeMatchKey(author)
+	if ak == "" {
+		return true
+	}
+	// If the author key also appears in the non-noise surface (e.g. "[Author][Author汉化组]"),
+	// it is a real creator mention rather than a fragment sliced out of a noise bracket.
+	if nonNoiseSurfaceKey != "" && strings.Contains(nonNoiseSurfaceKey, ak) {
+		return false
+	}
+	for _, nk := range noiseKeys {
+		if ak == nk || (len([]rune(ak)) >= 2 && strings.Contains(nk, ak)) {
+			return true
+		}
+	}
+	return false
 }
 
 // collectPostPublisherBracketKeys returns normalized keys of bracket tokens
@@ -196,7 +307,7 @@ func collectPostPublisherBracketKeys(raw string) map[string]bool {
 }
 
 func cleanMicroTitleCandidate(raw string) string {
-	simp := ToSimplified(strings.TrimSpace(raw))
+	simp := ToSimplified(foldUnicodeConfusables(strings.TrimSpace(raw)))
 	if simp == "" {
 		return ""
 	}

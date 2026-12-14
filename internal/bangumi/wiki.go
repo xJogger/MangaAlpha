@@ -13,6 +13,8 @@ type WikiInfo struct {
 	Aliases         []database.AlternateTitle
 	Authors         []database.Author
 	Publisher       string
+	Publishers      []string
+	Magazine        string
 	Status          string
 	TotalVolumes    *int
 	TotalEpisodes   *int
@@ -20,6 +22,19 @@ type WikiInfo struct {
 	ISBN            string
 	splitAliasKeys  map[string]bool
 	intactAliasKeys map[string]bool
+}
+
+func (w *WikiInfo) appendPublishers(raw string) {
+	for _, p := range splitMultiValue(raw) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		w.Publishers = appendUniqueText(w.Publishers, p)
+	}
+	if len(w.Publishers) > 0 {
+		w.Publisher = strings.Join(w.Publishers, " / ")
+	}
 }
 
 func (w *WikiInfo) recordAlias(label, title string, fromSplit bool) {
@@ -150,19 +165,22 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 	}
 	simpKey := strings.TrimSpace(ToSimplified(key))
 	switch simpKey {
-	case "中文名", "简体中文名":
+	case "中文名", "简体中文名", "繁体中文名", "港台译名", "台湾译名", "香港译名":
 		if info.TitleCN == "" {
 			info.TitleCN = val
+		} else if NormalizeMatchKey(val) != NormalizeMatchKey(info.TitleCN) {
+			label := strings.TrimSpace(key)
+			if label == "" {
+				label = simpKey
+			}
+			info.recordAliasesWithSplit(label, val)
 		}
 	case "别名", "其它名称", "其他名称", "译名", "港译", "台译":
 		label := strings.TrimSpace(key)
 		if label == "" {
 			label = simpKey
 		}
-		parts := SplitSafeAliases(val)
-		for _, part := range parts {
-			info.recordAlias(label, part, len(parts) > 1)
-		}
+		info.recordAliasesWithSplit(label, val)
 	case "作者":
 		for _, name := range splitMultiValue(val) {
 			info.Authors = append(info.Authors, database.Author{Name: name, Role: "writer"})
@@ -176,18 +194,13 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 		for _, name := range splitMultiValue(val) {
 			info.Authors = append(info.Authors, database.Author{Name: name, Role: "penciller"})
 		}
-	case "出版社":
-		if info.Publisher == "" {
+	case "出版社", "其他出版社":
+		info.appendPublishers(val)
+	case "连载杂志", "杂志":
+		if info.Magazine == "" {
 			parts := splitMultiValue(val)
 			if len(parts) > 0 {
-				info.Publisher = parts[0]
-			}
-		}
-	case "其他出版社":
-		if info.Publisher == "" {
-			parts := splitMultiValue(val)
-			if len(parts) > 0 {
-				info.Publisher = parts[0]
+				info.Magazine = parts[0]
 			}
 		}
 	case "发售日", "开始", "发行日期", "连载开始":
@@ -231,6 +244,16 @@ func applyInfoboxSingle(info *WikiInfo, key, val string) {
 
 func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
 	simpKey := strings.TrimSpace(ToSimplified(key))
+	if simpKey == "出版社" || simpKey == "其他出版社" {
+		for _, raw := range items {
+			val := raw
+			if pipe := strings.IndexByte(raw, '|'); pipe >= 0 {
+				val = strings.TrimSpace(raw[pipe+1:])
+			}
+			info.appendPublishers(val)
+		}
+		return
+	}
 	isAliasKey := simpKey == "别名" || simpKey == "译名" || simpKey == "港译" || simpKey == "台译"
 	if isAliasKey || strings.HasPrefix(simpKey, "版本") {
 		for _, raw := range items {
@@ -251,11 +274,25 @@ func applyInfoboxBlock(info *WikiInfo, key string, items []string) {
 				}
 				title = v
 			}
-			parts := SplitSafeAliases(title)
-			for _, part := range parts {
-				info.recordAlias(label, part, len(parts) > 1)
-			}
+			info.recordAliasesWithSplit(label, title)
 		}
+	}
+}
+
+// recordAliasesWithSplit splits glued multi-aliases while preserving intact
+// sentence-style aliases containing Japanese/Chinese enumeration comma "、"
+// (e.g. "勇者大人、水温测试？") so exact title matching never loses the full phrase.
+func (info *WikiInfo) recordAliasesWithSplit(label, raw string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	parts := SplitSafeAliases(raw)
+	if len(parts) > 1 && strings.Contains(raw, "、") {
+		info.recordAlias(label, raw, false)
+	}
+	for _, part := range parts {
+		info.recordAlias(label, part, len(parts) > 1)
 	}
 }
 

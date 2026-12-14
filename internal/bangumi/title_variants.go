@@ -353,7 +353,14 @@ func extractQueryTrailingSequelGen(query ParsedQuery) (int, string) {
 	if len(query.Candidates) > 1 {
 		k0 := NormalizeMatchKey(query.Candidates[0])
 		k1 := NormalizeMatchKey(query.Candidates[1])
-		if k0 != "" && k1 != "" && (strings.HasPrefix(k0, k1) || strings.HasPrefix(k1, k0)) {
+		k0IsAuthor := false
+		for _, a := range query.Authors {
+			if k0 != "" && NormalizeMatchKey(a) == k0 {
+				k0IsAuthor = true
+				break
+			}
+		}
+		if k0 != "" && k1 != "" && (k0IsAuthor || strings.HasPrefix(k0, k1) || strings.HasPrefix(k1, k0)) {
 			if g, base := extractFrom(query.Candidates[1]); g >= 2 {
 				return g, base
 			}
@@ -708,12 +715,77 @@ func buildSubjectAuthorPubKeys(authors []database.Author, publisher string) map[
 			add(part)
 		}
 	}
+	// Build combined author+publisher collision key set (splitting multi-publisher " / " strings too).
 	if pub := strings.TrimSpace(publisher); pub != "" {
 		add(pub)
-		trimmedPub := strings.TrimSuffix(strings.TrimSuffix(ToSimplified(pub), "出版社"), "出版")
-		add(trimmedPub)
+		for _, part := range splitMultiValue(pub) {
+			add(part)
+			trimmedPub := strings.TrimSuffix(strings.TrimSuffix(ToSimplified(part), "出版社"), "出版")
+			add(trimmedPub)
+		}
 	}
 	return out
+}
+
+// isFancyConfusablePunct reports whether r is a Unicode decorative/confusable
+// punctuation rune frequently used in torrent/archive folder names (e.g. "．hack‛／‛／Link").
+func isFancyConfusablePunct(r rune) bool {
+	switch r {
+	case '‛', '‘', '’', '′', '″', '／', '⁄', '・', '‧', '∙', '〜', '～', '﹣', '－', '．':
+		return true
+	default:
+		return false
+	}
+}
+
+// foldUnicodeConfusables deterministically normalizes Unicode obfuscation and fancy
+// punctuation (e.g. "．hack‛／‛／Link" -> ".hack//Link") with zero heap work when clean.
+func foldUnicodeConfusables(s string) string {
+	hasAny := false
+	for _, r := range s {
+		if isFancyConfusablePunct(r) {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return s
+	}
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i, r := range runes {
+		switch r {
+		case '．':
+			b.WriteByte('.')
+		case '／', '⁄':
+			b.WriteByte('/')
+		case '﹣', '－':
+			b.WriteByte('-')
+		case '〜', '～':
+			b.WriteByte('~')
+		case '‛', '′', '″':
+			// Obfuscation quotes wedged between alnum/slashes (e.g. "hack‛/‛/Link") are dropped;
+			// standalone quotes stay as ASCII apostrophe.
+			prevSlashOrAlnum := i > 0 && (runes[i-1] == '/' || runes[i-1] == '／' || runes[i-1] == '⁄' || unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1]))
+			nextSlash := i+1 < len(runes) && (runes[i+1] == '/' || runes[i+1] == '／' || runes[i+1] == '⁄')
+			prevSlash := i > 0 && (runes[i-1] == '/' || runes[i-1] == '／' || runes[i-1] == '⁄')
+			if (prevSlashOrAlnum && nextSlash) || prevSlash {
+				continue
+			}
+			b.WriteByte('\'')
+		case '‘', '’':
+			prevSlash := i > 0 && (runes[i-1] == '/' || runes[i-1] == '／' || runes[i-1] == '⁄')
+			nextSlash := i+1 < len(runes) && (runes[i+1] == '/' || runes[i+1] == '／' || runes[i+1] == '⁄')
+			if prevSlash || nextSlash {
+				continue
+			}
+			b.WriteByte('\'')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // subtitleQueryContext captures a query's non-edition independent subtitle,
@@ -1133,6 +1205,10 @@ func findFullTitleForTruncatedStem(shortCand string, baseCandidates []string) st
 		}
 		tail := bk[len(sk):]
 		if isIndependentCJKArcTail(tail) {
+			return bc
+		}
+		// Prevent Head A from stripping a trailing sequel numeral (e.g. "都市怪谈报II" -> "都市怪谈报").
+		if extractTrailingSequelGen(shortCand) == 0 && extractTrailingSequelGen(bc) >= 2 {
 			return bc
 		}
 		subCtx := analyzeSubtitleQuery(ParsedQuery{Raw: surf, Candidates: []string{surf}})

@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-//go:embed assets/scrape_micro_v1.masm
+//go:embed assets/scrape_micro_v2.masm
 var embeddedScrapeMicroModel []byte
 
 // BIO / span tag indices for Head A (FilenameMicroTCN + linear-chain CRF).
@@ -95,6 +95,7 @@ type MicroEngine struct {
 	windowTail  int
 	vocabSize   int
 	hashBuckets int
+	biBuckets   int
 	dChar       int
 	dHash       int
 	dStruct     int
@@ -102,11 +103,14 @@ type MicroEngine struct {
 	numTags     int
 	headBDim    int
 	headBTemp   float32
+	ceTemp      float32
+	ceOODBias   float32
+	ceTailScale float32
 
 	dilations []int
 	vocabMap  map[rune]int
 
-	// Head A weights (float16 decoded to float32 at load time)
+	// Head A v1 weights (float16 decoded to float32 at load time)
 	eChar    []float32 // [vocabSize * dChar]
 	eUni     []float32 // [hashBuckets * dHash]
 	eBi      []float32 // [hashBuckets * dHash]
@@ -119,13 +123,32 @@ type MicroEngine struct {
 	crfEnd   []float32 // [numTags]
 	crfTrans []float32 // [numTags * numTags], row-major [prev*numTags + next]
 
-	// Head B weights (float32)
-	hbL1W []float32 // [64 * 32]
-	hbL1B []float32 // [64]
-	hbL2W []float32 // [32 * 64]
-	hbL2B []float32 // [32]
-	hbL3W []float32 // [1 * 32]
-	hbL3B []float32 // [1]
+	// Head A v2 INT8 weights + Global Context + MASM-CE v2 (populated when version == 2)
+	v2ECharQ       []int8
+	v2ECharS       []float32
+	v2EUniQ        []int8
+	v2EUniS        []float32
+	v2EBiQ         []int8
+	v2EBiS         []float32
+	v2StemWQ       []int8
+	v2StemWS       []float32
+	v2StemStride   int
+	v2CStride      int
+	v2Blocks       []microV2TCNBlock
+	v2HasGlobalCtx bool
+	v2GCtxWQ       []int8
+	v2GCtxWS       []float32
+	v2GCtxB        []float32
+	v2GCtxStride   int
+	v2CE           *microV2CrossEncoder
+
+	// Head B weights (float32: 32->64->32->1 for v1; 40->64->32->2 for v2)
+	hbL1W []float32
+	hbL1B []float32
+	hbL2W []float32
+	hbL2B []float32
+	hbL3W []float32
+	hbL3B []float32
 
 	scratchPool sync.Pool
 }
@@ -143,6 +166,10 @@ type microScratch struct {
 	bufA    []float32
 	bufB    []float32
 	bufH    []float32
+	qRow    []int8
+	pwOut   []float32
+	gPool   []float32
+	gProj   []float32
 	dp      []float32
 	nextDP  []float32
 	back    []int
@@ -239,8 +266,11 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 		return binary.LittleEndian.Uint32(data[off : off+4])
 	}
 	version := readU32At(4)
+	if version == masmVersionV2 {
+		return loadMicroEngineV2(data)
+	}
 	if version != masmVersion {
-		return nil, fmt.Errorf("masm: unsupported version %d (want %d)", version, masmVersion)
+		return nil, fmt.Errorf("masm: unsupported version %d (want %d or %d)", version, masmVersion, masmVersionV2)
 	}
 	channels := readU32At(8)
 	numBlocks := readU32At(12)
@@ -729,7 +759,11 @@ func (e *MicroEngine) extractHeadAFeaturesInto(win []rune, sc *microScratch) int
 	dAng := 0
 	sqGroup := 0
 	denom := float32(max(1, L-1))
-	mask := uint32(e.hashBuckets - 1)
+	uniMask := uint32(e.hashBuckets - 1)
+	biMask := uniMask
+	if e.version == masmVersionV2 && e.biBuckets > 0 {
+		biMask = uint32(e.biBuckets - 1)
+	}
 
 	for t, ch := range win {
 		sc.charIDs[t] = e.vocabMap[ch] // defaults to 0 (UNK) if absent
@@ -746,9 +780,9 @@ func (e *MicroEngine) extractHeadAFeaturesInto(win []rune, sc *microScratch) int
 		} else {
 			bNext = microEOSBytes
 		}
-		sc.uniIDs[t] = int(FNV1a32(bCur) & mask)
-		sc.biLIDs[t] = int(fnv1a32Pair(bPrev, bCur) & mask)
-		sc.biRIDs[t] = int(fnv1a32Pair(bCur, bNext) & mask)
+		sc.uniIDs[t] = int(FNV1a32(bCur) & uniMask)
+		sc.biLIDs[t] = int(fnv1a32Pair(bPrev, bCur) & biMask)
+		sc.biRIDs[t] = int(fnv1a32Pair(bCur, bNext) & biMask)
 
 		if isMicroOpenSq(ch) {
 			if dSq == 0 {
@@ -780,7 +814,11 @@ func (e *MicroEngine) extractHeadAFeaturesInto(win []rune, sc *microScratch) int
 		sf[11] = boolFloat32(isLatinLetter(ch))
 		sf[12] = boolFloat32(isDigitChar(ch))
 		sf[13] = boolFloat32(dSq == 0 && dPar == 0)
-		sf[14] = boolFloat32(dSq > 0 && dPar > 0)
+		if e.version == masmVersionV2 {
+			sf[14] = boolFloat32(isFancyConfusablePunct(ch))
+		} else {
+			sf[14] = boolFloat32(dSq > 0 && dPar > 0)
+		}
 		sf[15] = hasOutside
 
 		if isMicroCloseSq(ch) {
@@ -813,6 +851,9 @@ func (e *MicroEngine) InferHeadARaw(text string) (emissions []float32, tags []in
 }
 
 func (e *MicroEngine) inferHeadAWindow(win []rune) ([]float32, []int) {
+	if e.version == masmVersionV2 {
+		return e.inferHeadAV2Window(win)
+	}
 	sc := e.acquireScratch()
 	defer e.scratchPool.Put(sc)
 

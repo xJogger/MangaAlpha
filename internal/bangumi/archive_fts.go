@@ -21,12 +21,13 @@ import (
 
 const (
 	ftsCompanionFilename = "bangumi-archive.fts.db"
-	ftsSchemaVersion     = "3"
+	ftsSchemaVersion     = "4"
 
-	RecallTierExact  = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
-	RecallTierPrefix = 2 // Tier 2B: B-Tree prefix
-	RecallTierFTS    = 3 // Tier 2C: bgm_fts FTS5 character BM25
-	RecallTierAuthor = 4 // Tier 2D: bgm_author_works author-anchored fallback
+	RecallTierExact    = 1 // Tier 2A: bgm_terms + bgm_extra_terms exact
+	RecallTierPrefix   = 2 // Tier 2B: B-Tree prefix
+	RecallTierFTS      = 3 // Tier 2C: bgm_fts FTS5 character BM25
+	RecallTierAuthor   = 4 // Tier 2D: bgm_author_works author-anchored fallback
+	RecallTierPhonetic = 5 // Tier 2E: bgm_phonetic_fts coarse phonetic skeleton recall (>=4 syllables, 3A)
 )
 
 // SearchHit pairs a retrieved SubjectCandidate with the best (lowest) recall tier
@@ -41,7 +42,11 @@ func archiveFTSSignature(st ArchiveStatus) string {
 	if d := strings.ToLower(strings.TrimSpace(st.DumpDigest)); d != "" {
 		base = d
 	}
-	return base + "|t" + currentTermsSchemaVersion
+	dictCRC := uint32(0)
+	if dict := DefaultCrossLingualDict(); dict != nil {
+		dictCRC = dict.CRC32()
+	}
+	return fmt.Sprintf("%s|t%s|d%08x", base, currentTermsSchemaVersion, dictCRC)
 }
 
 func (a *ArchiveIndex) closeDetachedFTS(db *sql.DB) {
@@ -370,6 +375,11 @@ CREATE VIRTUAL TABLE bgm_fts USING fts5(
   authors,
   tokenize='unicode61'
 );
+CREATE VIRTUAL TABLE bgm_phonetic_fts USING fts5(
+  subject_id UNINDEXED,
+  skeletons,
+  tokenize='unicode61'
+);
 `); err != nil {
 		return fmt.Errorf("init companion fts schema: %w", err)
 	}
@@ -400,6 +410,29 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		_ = tx.Rollback()
 		return err
 	}
+	phonStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO bgm_phonetic_fts(subject_id, skeletons) VALUES(?, ?)`)
+	if err != nil {
+		_ = ftsStmt.Close()
+		_ = authorStmt.Close()
+		_ = extraStmt.Close()
+		_ = tx.Rollback()
+		return err
+	}
+	closeAllStmts := func() {
+		_ = phonStmt.Close()
+		_ = ftsStmt.Close()
+		_ = authorStmt.Close()
+		_ = extraStmt.Close()
+	}
+	crossDict := DefaultCrossLingualDict()
+	// Preload primary title owners (bgm_terms WHERE is_primary=1) in a single pass so
+	// 1B cross-lingual aliases never hijack another subject's exact primary title and
+	// create synthetic 2A homonym collisions (e.g. sequel/remake Wikipedia redirects).
+	var primaryTitleOwners map[string]int64
+	if crossDict != nil && crossDict.Len() > 0 {
+		primaryTitleOwners, _ = loadPrimaryTitleOwners(ctx, srcDB)
+	}
 
 	type rawSubj struct {
 		id          int64
@@ -419,18 +452,14 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			_ = ftsStmt.Close()
-			_ = authorStmt.Close()
-			_ = extraStmt.Close()
+			closeAllStmts()
 			_ = tx.Rollback()
 			return err
 		}
 		batch = batch[:0]
 		rows, err := srcDB.QueryContext(ctx, chunkQuery, lastID)
 		if err != nil {
-			_ = ftsStmt.Close()
-			_ = authorStmt.Close()
-			_ = extraStmt.Close()
+			closeAllStmts()
 			_ = tx.Rollback()
 			return fmt.Errorf("scan bangumi archive for companion fts: %w", err)
 		}
@@ -438,9 +467,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			var item rawSubj
 			if scanErr := rows.Scan(&item.id, &item.isSeries, &item.name, &item.nameCN, &item.publisher, &item.authorsJSON, &item.aliasStr); scanErr != nil {
 				_ = rows.Close()
-				_ = ftsStmt.Close()
-				_ = authorStmt.Close()
-				_ = extraStmt.Close()
+				closeAllStmts()
 				_ = tx.Rollback()
 				return scanErr
 			}
@@ -455,9 +482,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 		rErr := rows.Err()
 		_ = rows.Close()
 		if rErr != nil {
-			_ = ftsStmt.Close()
-			_ = authorStmt.Close()
-			_ = extraStmt.Close()
+			closeAllStmts()
 			_ = tx.Rollback()
 			return rErr
 		}
@@ -472,9 +497,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				break
 			}
 			if qErr != nil {
-				_ = ftsStmt.Close()
-				_ = authorStmt.Close()
-				_ = extraStmt.Close()
+				closeAllStmts()
 				_ = tx.Rollback()
 				return fmt.Errorf("probe next subject chunk after %d: %w", lastID, qErr)
 			}
@@ -489,16 +512,19 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			aliasesList = aliasesList[:0]
 			_ = json.Unmarshal([]byte(authorsJSON), &authorsList)
 			_ = json.Unmarshal([]byte(aliasStr), &aliasesList)
-			authorPubKeys := buildSubjectAuthorPubKeys(authorsList, item.publisher)
+			extraDictAliases, extraDictPubs := crossDict.Lookup(id)
+			mergedPub := item.publisher
+			if len(extraDictPubs) > 0 {
+				mergedPub = mergePublisherStrings(mergedPub, extraDictPubs)
+			}
+			authorPubKeys := buildSubjectAuthorPubKeys(authorsList, mergedPub)
 
-			titleTexts := make([]string, 0, 2+len(aliasesList))
+			titleTexts := make([]string, 0, 2+len(aliasesList)+len(extraDictAliases))
 			if s := strings.TrimSpace(nameCN); s != "" {
 				titleTexts = append(titleTexts, s)
 				if rk := romanFoldTitleKey(s); rk != "" {
 					if _, err := extraStmt.ExecContext(ctx, rk, id, 1, 0); err != nil {
-						_ = ftsStmt.Close()
-						_ = authorStmt.Close()
-						_ = extraStmt.Close()
+						closeAllStmts()
 						_ = tx.Rollback()
 						return err
 					}
@@ -508,9 +534,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				titleTexts = append(titleTexts, s)
 				if rk := romanFoldTitleKey(s); rk != "" {
 					if _, err := extraStmt.ExecContext(ctx, rk, id, 1, 0); err != nil {
-						_ = ftsStmt.Close()
-						_ = authorStmt.Close()
-						_ = extraStmt.Close()
+						closeAllStmts()
 						_ = tx.Rollback()
 						return err
 					}
@@ -525,6 +549,16 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				parts := SplitSafeAliases(rawAlias)
 				if len(parts) == 0 {
 					parts = []string{rawAlias}
+				}
+				if len(parts) > 1 && strings.Contains(rawAlias, "、") {
+					if rk := NormalizeMatchKey(rawAlias); rk != "" && !authorPubKeys[rk] {
+						titleTexts = appendUniqueText(titleTexts, rawAlias)
+						if err := insertExtraTermKeys(ctx, extraStmt, id, rawAlias, nameCN, name, 0); err != nil {
+							closeAllStmts()
+							_ = tx.Rollback()
+							return err
+						}
+					}
 				}
 				for _, part := range parts {
 					// Discard glued-alias fragment identical to this subject's own author/publisher
@@ -543,21 +577,40 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 							isWeak = 1
 						}
 						if err := insertExtraTermKeys(ctx, extraStmt, id, part, nameCN, name, isWeak); err != nil {
-							_ = ftsStmt.Close()
-							_ = authorStmt.Close()
-							_ = extraStmt.Close()
+							closeAllStmts()
 							_ = tx.Rollback()
 							return err
 						}
 					} else if rk := romanFoldTitleKey(part); rk != "" {
 						if _, err := extraStmt.ExecContext(ctx, rk, id, 0, 0); err != nil {
-							_ = ftsStmt.Close()
-							_ = authorStmt.Close()
-							_ = extraStmt.Close()
+							closeAllStmts()
 							_ = tx.Rollback()
 							return err
 						}
 					}
+				}
+			}
+
+			// Inject 1B authoritative cross-lingual aliases (HK/TW/CN Wikidata/zhwiki/anime backflow)
+			// into bgm_extra_terms + bgm_fts + bgm_phonetic_fts while respecting author/publisher
+			// and primary-title collision guards.
+			for _, dictAlias := range extraDictAliases {
+				dictAlias = strings.TrimSpace(dictAlias)
+				if dictAlias == "" {
+					continue
+				}
+				dk := NormalizeMatchKey(dictAlias)
+				if len([]rune(dk)) < 2 || authorPubKeys[dk] {
+					continue
+				}
+				if owner, exists := primaryTitleOwners[dk]; exists && owner != id {
+					continue
+				}
+				titleTexts = appendUniqueText(titleTexts, dictAlias)
+				if err := insertExtraTermKeys(ctx, extraStmt, id, dictAlias, nameCN, name, 0); err != nil {
+					closeAllStmts()
+					_ = tx.Rollback()
+					return err
 				}
 			}
 
@@ -586,17 +639,13 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 				}
 				authorTexts = appendUniqueText(authorTexts, an)
 				if err := addAuthorKey(an); err != nil {
-					_ = ftsStmt.Close()
-					_ = authorStmt.Close()
-					_ = extraStmt.Close()
+					closeAllStmts()
 					_ = tx.Rollback()
 					return err
 				}
 				for _, part := range splitAuthorsToken(an) {
 					if err := addAuthorKey(part); err != nil {
-						_ = ftsStmt.Close()
-						_ = authorStmt.Close()
-						_ = extraStmt.Close()
+						closeAllStmts()
 						_ = tx.Rollback()
 						return err
 					}
@@ -607,9 +656,22 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			ftsAuthors := cjk.FTSJoinValues(authorTexts)
 			if ftsTitles != "" || ftsAuthors != "" {
 				if _, err := ftsStmt.ExecContext(ctx, id, ftsTitles, ftsAuthors); err != nil {
-					_ = ftsStmt.Close()
-					_ = authorStmt.Close()
-					_ = extraStmt.Close()
+					closeAllStmts()
+					_ = tx.Rollback()
+					return err
+				}
+			}
+
+			// Index >=4-syllable coarse phonetic syllable-bigram skeletons (3A).
+			var phonSkels []string
+			for _, tt := range titleTexts {
+				for _, sk := range BuildPhoneticFTSIndexStrings(tt) {
+					phonSkels = appendUniqueText(phonSkels, sk)
+				}
+			}
+			if len(phonSkels) > 0 {
+				if _, err := phonStmt.ExecContext(ctx, id, strings.Join(phonSkels, " ")); err != nil {
+					closeAllStmts()
 					_ = tx.Rollback()
 					return err
 				}
@@ -617,9 +679,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 			subjectCount++
 		}
 	}
-	_ = ftsStmt.Close()
-	_ = authorStmt.Close()
-	_ = extraStmt.Close()
+	closeAllStmts()
 
 	builtAt := time.Now().UTC().Format(time.RFC3339)
 	for k, v := range map[string]string{
@@ -644,6 +704,7 @@ INSERT INTO bgm_fts(subject_id, titles, authors) VALUES(?, ?, ?)`)
 	if _, err := buildDB.ExecContext(ctx, `
 CREATE INDEX idx_bgm_extra_terms_key ON bgm_extra_terms(term_key);
 INSERT INTO bgm_fts(bgm_fts) VALUES('optimize');
+INSERT INTO bgm_phonetic_fts(bgm_phonetic_fts) VALUES('optimize');
 PRAGMA journal_mode = DELETE;
 `); err != nil {
 		return fmt.Errorf("finalize companion fts db: %w", err)
@@ -886,6 +947,126 @@ func queryCompanionAuthors(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuer
 		return out
 	}
 	return out
+}
+
+// queryCompanionPhonetic executes Tier 2E coarse phonetic syllable-bigram recall
+// on bgm_phonetic_fts (3A boundary: strictly requires >=4 coarse syllables to
+// avoid short 1-3 syllable homophone explosion).
+func queryCompanionPhonetic(ctx context.Context, ftsDB *sql.DB, parsed ParsedQuery, limit int) []int64 {
+	if ftsDB == nil || limit <= 0 {
+		return nil
+	}
+	titles := parsed.lookupTitles()
+	if len(titles) == 0 {
+		return nil
+	}
+	maxTitles := min(2, len(titles))
+	seen := make(map[int64]bool, limit*2)
+	var out []int64
+
+	runVariant := func(bis []string) {
+		uniq := dedupeStringsPreserveOrder(bis)
+		if len(uniq) < 2 || len(out) >= limit {
+			return
+		}
+		// 1. Exact-all AND across up to 8 distinct syllable bigrams (fast indexed seek)
+		andToks := uniq
+		if len(andToks) > 8 {
+			andToks = andToks[:8]
+		}
+		expr := buildFTSColumnExpr("skeletons", andToks, " AND ")
+		added := 0
+		if rows, err := ftsDB.QueryContext(ctx,
+			`SELECT subject_id FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT ?`,
+			expr, limit); err == nil {
+			for rows.Next() {
+				var id int64
+				if rows.Scan(&id) == nil && id > 0 && !seen[id] {
+					seen[id] = true
+					out = append(out, id)
+					added++
+				}
+			}
+			_ = rows.Close()
+		}
+		// 2. Bounded 2-bigram relaxed disjunction ONLY when strict AND returned 0 hits and len(uniq) >= 4
+		if added == 0 && len(uniq) >= 4 && len(out) < limit {
+			probe := uniq
+			if len(probe) > 6 {
+				probe = probe[:6]
+			}
+			var clauses []string
+			for i := 0; i+1 < len(probe) && len(clauses) < 4; i += 2 {
+				clauses = append(clauses, `("`+probe[i]+`" AND "`+probe[i+1]+`")`)
+			}
+			if len(probe) >= 3 && len(clauses) < 4 {
+				clauses = append(clauses, `("`+probe[0]+`" AND "`+probe[len(probe)-1]+`")`)
+			}
+			relExpr := "skeletons : (" + strings.Join(clauses, " OR ") + ")"
+			need := max(2, (len(uniq)*3+4)/5) // >= 60% syllable bigram hit
+			if rows, err := ftsDB.QueryContext(ctx,
+				`SELECT subject_id, skeletons FROM bgm_phonetic_fts WHERE bgm_phonetic_fts MATCH ? LIMIT 32`,
+				relExpr); err == nil {
+				for rows.Next() {
+					var id int64
+					var skel string
+					if rows.Scan(&id, &skel) != nil || id <= 0 || seen[id] {
+						continue
+					}
+					if countFTSTokenHits(skel, uniq) >= need {
+						seen[id] = true
+						out = append(out, id)
+						if len(out) >= limit {
+							break
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+	}
+
+	for i := 0; i < maxTitles && len(out) < limit; i++ {
+		pBi := PhoneticBigramTokens(titles[i], false)
+		if len(pBi) < 3 {
+			continue // strictly >= 4 syllables
+		}
+		runVariant(pBi)
+		if len(out) < 2 {
+			cBi := PhoneticBigramTokens(titles[i], true)
+			if len(cBi) >= 3 && !equalStringSlices(pBi, cBi) {
+				runVariant(cBi)
+			}
+		}
+	}
+	return out
+}
+
+func mergePublisherStrings(base string, extras []string) string {
+	if len(extras) == 0 {
+		return base
+	}
+	var out []string
+	seen := make(map[string]bool, 4+len(extras))
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, "/") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			k := strings.ToLower(ToSimplified(p))
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, p)
+		}
+	}
+	add(base)
+	for _, ex := range extras {
+		add(ex)
+	}
+	return strings.Join(out, " / ")
 }
 
 func extractFTSTokens(input string) []string {

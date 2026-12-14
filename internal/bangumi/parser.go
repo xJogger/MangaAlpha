@@ -661,7 +661,7 @@ func stripLeadingSortLetterPrefix(s string) string {
 }
 
 func preprocessSurface(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(foldUnicodeConfusables(s))
 	s = leadingDateRe.ReplaceAllString(s, "")
 	s = leadingOKRe.ReplaceAllString(s, "")
 	s = leadingTagBeforeBr.ReplaceAllString(s, "$1")

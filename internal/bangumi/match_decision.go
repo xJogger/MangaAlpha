@@ -36,6 +36,13 @@ var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|完全收录版|�
 type headBCandidateMetrics struct {
 	hit                      SearchHit
 	feats                    [32]float32
+	feats40                  [masmV2StructDim]float32
+	structLogit              float32
+	compatGate               float64
+	usedSlowCE               bool
+	ceCrossDelta             float64
+	ceUnalignedTail          float64
+	ceOODPen                 float64
 	ruleScore                float64
 	breakdown                ScoreBreakdown
 	unclampedRule            float64
@@ -52,6 +59,9 @@ type headBCandidateMetrics struct {
 	matchedViaLCP            bool
 	matchedLCPCrossScript    bool
 	lcpUnverifiedCap         bool
+	queryIsPrefixOfCand      bool
+	doujinOODVeto            bool
+	authorlessShortFTSCap    bool
 	effTotalVols             int
 	volFullMatch             bool
 	volNearFullMatch         bool
@@ -62,6 +72,7 @@ type headBCandidateMetrics struct {
 	partMatched              bool
 	sequelGenConflict        bool
 	spinoffParentSwallow     bool
+	spinoffSuffixExactHit    bool
 	subtitleParentHijack     bool
 	subtitleInfixHit         bool
 	soloCreatorExact         bool
@@ -89,6 +100,26 @@ func BuildHeadBFeatures(
 	out := make([][32]float32, len(metrics))
 	for i := range metrics {
 		out[i] = metrics[i].feats
+	}
+	return out
+}
+
+// BuildHeadBFeaturesV2 builds the 40-dimensional numerical feature vectors (F0..F39)
+// used by MASM v2's Fast Structural MLP and Slow MASM-CE v2 Stream 3.
+func BuildHeadBFeaturesV2(
+	query ParsedQuery,
+	hits []SearchHit,
+	targetIsOneShot bool,
+	probe SeriesVolumeProbe,
+	linkedTankobons map[int64]int,
+) [][masmV2StructDim]float32 {
+	if len(hits) == 0 {
+		return nil
+	}
+	metrics := computeHeadBCandidateMetrics(query, hits, targetIsOneShot, probe, linkedTankobons, nil)
+	out := make([][masmV2StructDim]float32, len(metrics))
+	for i := range metrics {
+		out[i] = metrics[i].feats40
 	}
 	return out
 }
@@ -145,6 +176,7 @@ func computeHeadBCandidateMetrics(
 	qSeqGen, qSeqBase := extractQueryTrailingSequelGen(query)
 	spCtx := analyzeSpinoffQuery(query)
 	subCtx := analyzeSubtitleQuery(query)
+	queryHasDoujinOOD := HasExplicitDoujinOODMarker(query.Raw)
 
 	metrics := make([]headBCandidateMetrics, n)
 	rawBases := make([]float64, n)
@@ -193,11 +225,30 @@ func computeHeadBCandidateMetrics(
 			}
 		}
 		for _, alt := range cand.AlternateTitles {
-			parts := SplitSafeAliases(alt.Title)
-			if len(parts) == 0 && strings.TrimSpace(alt.Title) != "" {
-				parts = []string{alt.Title}
+			rawTitle := strings.TrimSpace(alt.Title)
+			parts := SplitSafeAliases(rawTitle)
+			if len(parts) == 0 && rawTitle != "" {
+				parts = []string{rawTitle}
 			}
 			isSplit := len(parts) > 1
+			// Preserve intact sentence-style aliases containing "、" alongside split parts
+			// so exact lookup and Head B never lose the original unsplit alias.
+			if isSplit && strings.Contains(rawTitle, "、") {
+				if rk := NormalizeMatchKey(rawTitle); rk != "" && !candAuthorPubKeys[rk] {
+					kAlts = appendUniqueText(kAlts, rk)
+					if rrk := romanFoldTitleKey(ToSimplified(rawTitle)); rrk != "" && rrk != rk {
+						kAlts = appendUniqueText(kAlts, rrk)
+					}
+					if kIntactAlts == nil {
+						kIntactAlts = make(map[string]bool)
+					}
+					kIntactAlts[rk] = true
+					if kStrongAlts == nil {
+						kStrongAlts = make(map[string]bool)
+					}
+					kStrongAlts[rk] = true
+				}
+			}
 			for _, p := range parts {
 				k := NormalizeMatchKey(p)
 				if k == "" {
@@ -263,18 +314,19 @@ func computeHeadBCandidateMetrics(
 		allCKeys = append(allCKeys, kAlts...)
 
 		var (
-			exactPrim        float64
-			exactAlias       float64
-			exactStrip       float64
-			bestTitle        float64
-			bestPrefix       float64
-			bestPrefixMinLen int
-			bestEdit         float64
-			bestF1           float64
-			matchedIdx       int
-			matchedQK        string
-			matchedViaLCP    bool
-			matchedLCPCrossS bool
+			exactPrim           float64
+			exactAlias          float64
+			exactStrip          float64
+			bestTitle           float64
+			bestPrefix          float64
+			bestPrefixMinLen    int
+			bestEdit            float64
+			bestF1              float64
+			matchedIdx          int
+			matchedQK           string
+			matchedViaLCP       bool
+			matchedLCPCrossS    bool
+			queryIsPrefixOfCand bool
 		)
 		if len(qKeys) > 0 {
 			matchedQK = qKeys[0]
@@ -349,6 +401,9 @@ func computeHeadBCandidateMetrics(
 						if rat > bestPrefix || (rat == bestPrefix && ml > bestPrefixMinLen) {
 							bestPrefix = rat
 							bestPrefixMinLen = ml
+						}
+						if len(qRunes) >= 4 && len(cRunes) > len(qRunes) && strings.HasPrefix(ck, qk) && rat >= 0.50 {
+							queryIsPrefixOfCand = true
 						}
 						sc := 0.0
 						if rat >= 0.65 {
@@ -596,12 +651,8 @@ func computeHeadBCandidateMetrics(
 			}
 		}
 
-		// Publisher match (F21)
-		cPub := strings.ToLower(ToSimplified(strings.TrimSpace(cand.Publisher)))
-		pubMatch := 0.0
-		if qPub != "" && cPub != "" && (strings.Contains(qPub, cPub) || strings.Contains(cPub, qPub)) {
-			pubMatch = 1.0
-		}
+		// Publisher match (F21 & F32 multi-publisher support including 1B TW/HK licensees)
+		pubMatch := matchMultiPublisher(qPub, cand.Publisher)
 
 		// Smart net volume & episode compatibility (F22..F25)
 		hasExplicitTotalVols := cand.TotalVolumes != nil && *cand.TotalVolumes > 0
@@ -831,6 +882,43 @@ func computeHeadBCandidateMetrics(
 			kWeakSplitAlts != nil && kWeakSplitAlts[matchedQK] && !kStrongAlts[matchedQK]
 
 		m.feats = f
+		// Populate 40-dim MASM v2 structural features (F0..F31 + F32..F39).
+		// Skip phonetic F1 computation on exact matches (O(1) fast path = 1.0).
+		copy(m.feats40[:32], f[:])
+		yearCompat := releaseYearUpperCompat(query.Raw, cand.ReleaseDate)
+		doujinOODVeto := queryHasDoujinOOD && !candidateLooksDoujinOrEvent(cand)
+		phonF1 := 1.0
+		if !isExact {
+			phonF1 = bestCandidatePhoneticF1(qRawTitles, cand)
+		}
+		candHasExtraSub := 0.0
+		if queryIsPrefixOfCand && subCtx.subHanKey == "" && !spCtx.hasSpinoff && !candidateHasSpinoffMarker(cand) {
+			candHasExtraSub = 1.0
+		}
+		queryHasExtraSub := 0.0
+		if subCtx.subHanKey != "" || spCtx.hasSpinoff {
+			queryHasExtraSub = 1.0
+		}
+		subSignal := 0.0
+		if subtitleInfixHit {
+			subSignal = 1.0
+		} else if subtitleParentHijack {
+			subSignal = -1.0
+		}
+		authorMismatchBool := hasQA > 0.5 && hasRealCA && authFuzzy < 0.5
+		m.feats40[32] = float32(pubMatch)
+		m.feats40[33] = float32(yearCompat)
+		if doujinOODVeto {
+			m.feats40[34] = 1.0
+		}
+		m.feats40[35] = float32(phonF1)
+		m.feats40[36] = float32(candHasExtraSub)
+		m.feats40[37] = float32(queryHasExtraSub)
+		m.feats40[38] = float32(subSignal)
+		if authorMismatchBool {
+			m.feats40[39] = 1.0
+		}
+
 		m.ruleScore = ruleScore
 		m.breakdown = breakdown
 		m.unclampedRule = unclampedRule
@@ -843,6 +931,8 @@ func computeHeadBCandidateMetrics(
 		m.matchedViaWeakSplitAlias = matchedViaWeakSplitAlias
 		m.matchedViaLCP = matchedViaLCP
 		m.matchedLCPCrossScript = matchedLCPCrossS
+		m.queryIsPrefixOfCand = queryIsPrefixOfCand && candHasExtraSub > 0.5 && !candidateHasTrailingSequelNum(cand)
+		m.doujinOODVeto = doujinOODVeto
 		bothSpinoff := spCtx.hasSpinoff && candidateHasSpinoffMarker(cand)
 		if matchedViaLCP {
 			if matchedLCPCrossS {
@@ -850,6 +940,9 @@ func computeHeadBCandidateMetrics(
 			} else {
 				m.lcpUnverifiedCap = !partMatched && (authFuzzy < 0.5 || !bothSpinoff)
 			}
+		}
+		if !sequelGenConflict && !isExact && hasMissingTrailingSequelToken(qRawTitles, cand) {
+			sequelGenConflict = true
 		}
 		m.effTotalVols = effVols
 		m.volFullMatch = volFullMatch
@@ -860,7 +953,22 @@ func computeHeadBCandidateMetrics(
 		m.partConflict = partConflict
 		m.partMatched = partMatched
 		m.sequelGenConflict = sequelGenConflict
+		spinoffSuffixExactHit := false
+		if spCtx.hasSpinoff {
+			for _, qk := range qKeys[:min(2, len(qKeys))] {
+				for _, ck := range primKeys {
+					if len([]rune(ck)) >= 4 && len(qk) > len(ck) && strings.HasSuffix(qk, ck) {
+						spinoffSuffixExactHit = true
+						break
+					}
+				}
+				if spinoffSuffixExactHit {
+					break
+				}
+			}
+		}
 		m.spinoffParentSwallow = spinoffParentSwallow
+		m.spinoffSuffixExactHit = spinoffSuffixExactHit
 		m.subtitleParentHijack = subtitleParentHijack
 		m.subtitleInfixHit = subtitleInfixHit
 		if authFuzzy > 0.5 && len(effQAuthors) > 0 {
@@ -918,11 +1026,13 @@ func computeHeadBCandidateMetrics(
 			if metrics[i].feats[24] > 0 && !metrics[i].volOverflowElim && !metrics[i].incompleteEndedTooSmall {
 				rawBases[i] += 0.35 * float64(metrics[i].feats[24])
 				metrics[i].feats[24] = 0
+				metrics[i].feats40[24] = 0
 			}
 		}
 	}
 
 	exactCntNorm := min(1.0, math.Log1p(float64(exactCnt))/math.Log1p(10.0))
+	// Pass 1: fill group features F28..F30 and run Fast Path structural scoring.
 	for i := range metrics {
 		otherRaw := 0.0
 		hasOtherRaw := false
@@ -952,6 +1062,95 @@ func computeHeadBCandidateMetrics(
 		m.feats[28] = float32(exactCntNorm)
 		m.feats[29] = float32(clampFloat64(rawBases[i]-otherRaw, -1.0, 1.0))
 		m.feats[30] = float32(clampFloat64(rqs[i]-otherRQ, -1.0, 1.0))
+		m.feats40[28] = m.feats[28]
+		m.feats40[29] = m.feats[29]
+		m.feats40[30] = m.feats[30]
+
+		if engine != nil {
+			sLogit, fastProb, cGate := engine.ScoreHeadBV2(m.feats40)
+			m.structLogit = sLogit
+			m.probB = fastProb
+			m.compatGate = cGate
+		}
+	}
+
+	// Fast/Slow Cascade (Module 4): wake Slow MASM-CE v2 only when Fast Path is NOT
+	// a clear conflict-free Tier-1 lock-in (top1 >= 0.90, margin >= 0.20, no homonym tie).
+	if engine != nil && engine.HasCrossEncoder() && len(metrics) > 0 {
+		bestIdx := 0
+		secondProb := 0.0
+		for i := range metrics {
+			if metrics[i].probB > metrics[bestIdx].probB {
+				bestIdx = i
+			}
+		}
+		for i := range metrics {
+			if i != bestIdx && metrics[i].probB > secondProb {
+				secondProb = metrics[i].probB
+			}
+		}
+		top1 := &metrics[bestIdx]
+		top1Conflict := top1.volOverflowElim || top1.partConflict || top1.sequelGenConflict ||
+			top1.completeTooSmallForCand || top1.spinoffParentSwallow || top1.subtitleParentHijack ||
+			top1.lcpUnverifiedCap || top1.authorMismatch || top1.doujinOODVeto || top1.platCompat < 0 || top1.edCompat < 0
+		deadOODNoHope := top1.probB < 0.05 && top1.ruleScore < 0.42 && !top1.authorMatched && top1.hit.RecallTier != RecallTierPhonetic
+		if deadOODNoHope {
+			for i := range metrics {
+				if metrics[i].hit.RecallTier == RecallTierPhonetic || metrics[i].authorMatched || metrics[i].feats40[35] >= 0.65 {
+					deadOODNoHope = false
+					break
+				}
+			}
+		}
+		if !deadOODNoHope && ShouldWakeSlowCrossEncoder(top1.probB, secondProb, top1.hit.RecallTier, top1.isExact, top1Conflict, exactCnt >= 2) {
+			primaryRaw := ""
+			if len(qRawTitles) > 0 {
+				primaryRaw = qRawTitles[0]
+			} else {
+				primaryRaw = StripArchiveExt(query.Raw)
+			}
+			// Strip cosmetic color/scan tags before passing into Slow MASM-CE v2 so tags
+			// like "数码全彩" / "双页版" never trigger spurious unaligned-tail penalties.
+			if cleanedCE := cleanQueryTitleForCE(primaryRaw); cleanedCE != "" {
+				primaryRaw = cleanedCE
+			}
+			if qCache := engine.PrepareCrossEncoderQuery(primaryRaw); qCache != nil {
+				// Rank indices by initial fast score and run Slow CE on Top-8 only.
+				order := make([]int, len(metrics))
+				for i := range order {
+					order[i] = i
+				}
+				if len(order) > cascadeSlowTopK {
+					slices.SortFunc(order, func(a, b int) int {
+						sa := metrics[a].probB + 0.5*rawBases[a]
+						sb := metrics[b].probB + 0.5*rawBases[b]
+						if sa > sb {
+							return -1
+						}
+						if sa < sb {
+							return 1
+						}
+						return 0
+					})
+					order = order[:cascadeSlowTopK]
+				}
+				for _, idx := range order {
+					m := &metrics[idx]
+					bestCandTitle := pickBestCandidateTitleForCE(primaryRaw, m.hit.Candidate)
+					ceRes := engine.ScoreCrossEncoderV2(qCache, bestCandTitle, float64(m.structLogit), m.compatGate)
+					m.probB = ceRes.Prob
+					m.usedSlowCE = true
+					m.ceCrossDelta = ceRes.CrossLexPhonDelta
+					m.ceUnalignedTail = ceRes.UnalignedTailPen
+					m.ceOODPen = ceRes.OODPriorPen
+				}
+			}
+		}
+	}
+
+	// Pass 2: combine neural probability with deterministic rules, floors, and hard vetoes.
+	for i := range metrics {
+		m := &metrics[i]
 
 		// Adjust rule score using smart net volume / episode evidence.
 		volAdj := 0.0
@@ -994,15 +1193,18 @@ func computeHeadBCandidateMetrics(
 		// 1) Explicit author conflict on short titles (<=3 runes) or derived/split non-primary aliases
 		//    (while still allowing intact >=4-rune official primary/alias matches with cross-script
 		//    Romaji-vs-Kana author spelling variants when exactCnt == 1),
-		// 2) Ultra-short weak split-alias fragments without author corroboration, and
+		// 2) Ultra-short weak split-alias fragments without author corroboration,
 		// 3) Explicit multi-part conflict, sequel generation conflict, symmetric [N完] reverse
-		//    overflow, spin-off parent-swallow, and subtitle/generation-prefix parent-hijack guards.
+		//    overflow, spin-off parent-swallow, subtitle/generation-prefix parent-hijack, and
+		//    explicit doujin-event/CG/fanbox OOD markers against commercial manga entries.
 		authorConflictHardCap := m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias)
 		weakSplitNoAuthorCap := m.matchedViaWeakSplitAlias && !m.authorMatched
-		hasStructuralVeto := m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap
+		m.authorlessShortFTSCap = m.hit.RecallTier == RecallTierFTS && !m.isExact && !m.authorMatched &&
+			(m.matchedQKLen <= 3 || (m.matchedQKLen <= 4 && float64(m.feats[5]) < 0.72))
+		hasStructuralVeto := m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap || m.doujinOODVeto || m.authorlessShortFTSCap
 
-		// Author-corroborated prefix-inclusion / LCP spin-off / explicit part-match floors
-		// (only when zero structural/volume veto exists).
+		// Author-corroborated prefix-inclusion / LCP spin-off / explicit part-match / omitted-subtitle floors
+		// (only when zero structural/volume/OOD veto exists).
 		prefixAuthorFloor := 0.0
 		if !hasStructuralVeto && !m.incompleteEndedTooSmall && m.feats[24] == 0 &&
 			!m.authorMismatch && m.platCompat >= 0 && m.edCompat >= 0 {
@@ -1013,10 +1215,39 @@ func computeHeadBCandidateMetrics(
 					prefixAuthorFloor = 0.76
 				}
 			}
-			// Explicit Part match floor (e.g. "Series PART7" [24完] -> Part 7 24-vol entry)
-			if m.partMatched && (m.authorMatched || m.volFullMatch) && float64(m.feats[4]) >= 0.45 {
+			// Asymmetric omitted-subtitle tolerance (e.g. "[Author1×Author2][.hack//Link]" ->
+			// ".hack//Link 黄昏骑士团"): ONLY when query carries NO extra subtitle, candidate
+			// starts with the full query title (>=4 runes, ratio >=0.50), candidate is NOT a
+			// spin-off/sequel, and exact creator evidence matches.
+			if m.queryIsPrefixOfCand && m.authorMatched {
+				if m.matchedQACount >= 2 || m.soloCreatorExact {
+					if 0.82 > prefixAuthorFloor {
+						prefixAuthorFloor = 0.82
+					}
+				} else if m.authorExact && float64(m.feats[4]) >= 0.60 {
+					if 0.78 > prefixAuthorFloor {
+						prefixAuthorFloor = 0.78
+					}
+				}
+			}
+			// Explicit Part match floor (e.g. "Series PART7" [24完] -> Part 7 24-vol entry,
+			// or "Series 数码全彩 第2部 战斗潮流 7卷全" -> Part 2 with near-full volume or high F1).
+			if m.partMatched && (m.authorMatched || m.volFullMatch || m.volNearFullMatch || float64(m.feats[6]) >= 0.80) && float64(m.feats[4]) >= 0.45 {
 				pf := 0.78
 				if m.authorMatched && m.volFullMatch {
+					pf = 0.82
+				}
+				if pf > prefixAuthorFloor {
+					prefixAuthorFloor = pf
+				}
+			}
+			// Verified Tier 2E Phonetic floor (3A boundary: >=4 syllables): requires BOTH
+			// author match + high phonetic skeleton F1 (>=0.75) + Slow MASM-CE v2 cross-agreement
+			// with low unaligned-tail/OOD penalty and zero structural/volume/edition vetoes.
+			if m.hit.RecallTier == RecallTierPhonetic && m.authorMatched && float64(m.feats40[35]) >= 0.75 &&
+				m.usedSlowCE && m.ceCrossDelta > 0.25 && m.ceUnalignedTail < 0.85 && m.ceOODPen < 0.85 {
+				pf := 0.78
+				if m.volFullMatch {
 					pf = 0.82
 				}
 				if pf > prefixAuthorFloor {
@@ -1042,10 +1273,31 @@ func computeHeadBCandidateMetrics(
 				}
 			}
 		}
+		// Independent spin-off subtitle exact suffix floor: when query carries an explicit
+		// spin-off tag (e.g. "Parent 外传 SubTitle") and the Bangumi spin-off entry omits
+		// "外传" (so edCompat == -0.3) while its primary title (>=4 runes) is an exact suffix
+		// of the query with corroborated author(s) and zero structural/volume/OOD vetoes.
+		if !hasStructuralVeto && !m.incompleteEndedTooSmall && m.feats[24] == 0 &&
+			!m.authorMismatch && m.platCompat >= 0 && m.edCompat >= -0.35 &&
+			m.spinoffSuffixExactHit && m.authorMatched {
+			sf := 0.84
+			if m.volFullMatch {
+				sf = 0.88
+			}
+			if sf > prefixAuthorFloor {
+				prefixAuthorFloor = sf
+			}
+		}
 
 		applyStructuralCaps := func(val float64) float64 {
+			if m.doujinOODVeto {
+				val = min(val, 0.45)
+			}
 			if authorConflictHardCap || weakSplitNoAuthorCap {
 				val = min(val, 0.58)
+			}
+			if m.authorlessShortFTSCap {
+				val = min(val, 0.65)
 			}
 			if m.lcpUnverifiedCap {
 				if m.matchedLCPCrossScript {
@@ -1070,8 +1322,7 @@ func computeHeadBCandidateMetrics(
 		}
 
 		if engine != nil {
-			_, probB := engine.ScoreHeadB(m.feats)
-			m.probB = probB
+			probB := m.probB
 			if m.volOverflowElim {
 				m.finalConf = round3(min(0.42, min(adjustedRule, probB*0.5)))
 				m.sortKey = m.finalConf - 1.0
@@ -1079,7 +1330,8 @@ func computeHeadBCandidateMetrics(
 				fused := 0.55*adjustedRule + 0.45*probB
 				hasTitleOrAuthorVolSupport := float64(m.feats[0]) >= 0.50 ||
 					float64(m.feats[6]) >= 0.55 ||
-					(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
+					(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch || float64(m.feats40[35]) >= 0.65)) ||
+					(m.usedSlowCE && m.compatGate >= 0.65 && float64(m.feats40[35]) >= 0.72 && (m.volFullMatch || m.feats40[32] >= 1.0))
 				if probB >= headBAutoMatchProb && hasTitleOrAuthorVolSupport && !m.authorMismatch && !weakSplitNoAuthorCap && !hasStructuralVeto && m.platCompat >= 0 {
 					fused = max(fused, probB)
 				}
@@ -1118,7 +1370,7 @@ func computeHeadBCandidateMetrics(
 					sortProb = prefixAuthorFloor
 				}
 				m.sortKey = unclampedAdj + 0.45*sortProb + edSortDelta
-				if m.partConflict {
+				if m.partConflict || m.doujinOODVeto {
 					m.sortKey = m.finalConf - 1.0
 				} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
 					m.sortKey = min(m.sortKey, m.finalConf) - 0.5
@@ -1139,7 +1391,7 @@ func computeHeadBCandidateMetrics(
 			} else if m.edCompat > 0.5 {
 				edSortDelta = 0.08
 			}
-			if m.volOverflowElim || m.partConflict {
+			if m.volOverflowElim || m.partConflict || m.doujinOODVeto {
 				m.sortKey = m.finalConf - 1.0
 			} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
 				m.sortKey = min(unclampedAdj, m.finalConf) - 0.5
@@ -1255,11 +1507,11 @@ func EvaluateOfflineMatch(
 	}
 
 	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
-	// structural part/sequel/complete-volume/spinoff/subtitle vetoes, or cross-media conflict).
+	// structural part/sequel/complete-volume/spinoff/subtitle/OOD vetoes, or cross-media conflict).
 	hasCleanExact := false
 	for _, m := range metrics {
 		if !m.volOverflowElim && !m.partConflict && !m.sequelGenConflict &&
-			!m.completeTooSmallForCand && !m.spinoffParentSwallow && !m.subtitleParentHijack &&
+			!m.completeTooSmallForCand && !m.spinoffParentSwallow && !m.subtitleParentHijack && !m.doujinOODVeto &&
 			m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
 			hasCleanExact = true
 			break
@@ -1268,7 +1520,7 @@ func EvaluateOfflineMatch(
 	var qualifiedHomonyms []headBCandidateMetrics
 	for _, m := range metrics {
 		if m.volOverflowElim || m.partConflict || m.sequelGenConflict ||
-			m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack ||
+			m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.doujinOODVeto ||
 			!m.isExact || m.platCompat < 0 {
 			continue
 		}
@@ -1288,6 +1540,47 @@ func EvaluateOfflineMatch(
 		uniqueAuthor := top1.authorMatched && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
 			return m.authorMatched
 		})
+		// Co-author precision tiebreaker: when query provides multiple creators (e.g.
+		// writer × artist like "A×B") and top1 matches strictly more query authors than
+		// every competing exact homonym, top1 is decisively identified.
+		uniqueCoAuthor := top1.matchedQACount >= 2 && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.matchedQACount >= top1.matchedQACount
+		})
+		hasBetterAuthorCompetitor := anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return (m.authorMatched && !top1.authorMatched) || m.matchedQACount > top1.matchedQACount
+		})
+		// Primary-over-alias tiebreaker: when top1 matches the exact primary title while
+		// all competitors only matched via aliases (and top1 has equal-or-better author &
+		// platform alignment without author mismatch). When query has no matching author,
+		// ONLY break the tie if every viable competitor matched via a split/weak alias —
+		// intact official regional aliases stay under the 2A brake so an obscure primary
+		// title never swallows a popular work's HK/TW official translation.
+		allViableCompetitorsSplitAlias := !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.finalConf >= 0.65 && !m.matchedViaSplitAlias && !m.matchedViaWeakSplitAlias
+		})
+		uniquePrimaryOverAlias := top1.isExactPrimary && !top1.authorMismatch &&
+			top1.platCompat >= top2.platCompat &&
+			!hasBetterAuthorCompetitor &&
+			(top1.authorMatched || allViableCompetitorsSplitAlias) &&
+			!anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+				return m.isExactPrimary
+			})
+		// Multi-publisher tiebreaker (1B): when query explicitly names a canonical known
+		// regional licensee publisher (e.g. 东立/尖端/玉皇朝), top1 has no author conflict
+		// or inferior author match, EVERY viable competitor has a non-empty Publisher
+		// (avoiding treating missing publisher metadata as a contradiction), and ONLY top1
+		// matches the query publisher.
+		allViableHavePublisher := !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+			return m.finalConf >= 0.65 && strings.TrimSpace(m.hit.Candidate.Publisher) == ""
+		})
+		uniquePublisher := top1.feats40[32] > 0.5 && !top1.authorMismatch &&
+			!hasBetterAuthorCompetitor &&
+			matchPublisher(ToSimplified(query.Publisher)) != "" &&
+			allViableHavePublisher &&
+			top1.platCompat >= top2.platCompat &&
+			!anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
+				return m.feats40[32] > 0.5
+			})
 		uniqueVolFull := top1.volFullMatch && !anyMetricHas(qualifiedHomonyms[1:], func(m headBCandidateMetrics) bool {
 			return m.volFullMatch
 		})
@@ -1301,7 +1594,7 @@ func EvaluateOfflineMatch(
 			}) &&
 			top1.platCompat >= top2.platCompat
 
-		if !uniqueAuthor && !uniqueVolFull && !uniqueEdition && !nationalGap {
+		if !uniqueAuthor && !uniqueCoAuthor && !uniquePrimaryOverAlias && !uniquePublisher && !uniqueVolFull && !uniqueEdition && !nationalGap {
 			// Check whether the top-2 exact homonyms are genuinely competitive.
 			// If both are viable and lack decisive author/volume/edition/gap separation,
 			// brake to MatchDecisionAmbiguous instead of blind-binding.
@@ -1331,7 +1624,7 @@ func EvaluateOfflineMatch(
 }
 
 func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
-	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
+	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap || m.doujinOODVeto || m.authorlessShortFTSCap {
 		return false
 	}
 	if m.matchedViaWeakSplitAlias && !m.authorMatched {
@@ -1346,7 +1639,8 @@ func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine)
 	if engine != nil && m.probB >= headBAutoMatchProb && !m.authorMismatch && m.platCompat >= 0 {
 		hasSupport := float64(m.feats[0]) >= 0.50 ||
 			float64(m.feats[6]) >= 0.55 ||
-			(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch))
+			(m.authorMatched && (float64(m.feats[6]) >= 0.35 || m.volFullMatch || float64(m.feats40[35]) >= 0.65)) ||
+			(m.usedSlowCE && m.compatGate >= 0.65 && float64(m.feats40[35]) >= 0.72 && (m.volFullMatch || m.feats40[32] >= 1.0))
 		return hasSupport
 	}
 	return false
@@ -1479,9 +1773,184 @@ func recallTierNorm(tier int) float64 {
 		return 0.50
 	case RecallTierAuthor:
 		return 0.25
+	case RecallTierPhonetic:
+		return 0.15
 	default:
 		return 1.0
 	}
+}
+
+func bestCandidatePhoneticF1(qRawTitles []string, cand SubjectCandidate) float64 {
+	if len(qRawTitles) == 0 {
+		return 0
+	}
+	best := 0.0
+	qLim := min(2, len(qRawTitles))
+	for qi := 0; qi < qLim; qi++ {
+		qt := qRawTitles[qi]
+		for _, raw := range []string{cand.NameCN, cand.Name} {
+			if raw != "" {
+				if pf := PhoneticSkeletonF1(qt, raw); pf > best {
+					best = pf
+				}
+			}
+		}
+		for i, alt := range cand.AlternateTitles {
+			if i >= 8 {
+				break
+			}
+			if alt.Title != "" {
+				if pf := PhoneticSkeletonF1(qt, alt.Title); pf > best {
+					best = pf
+				}
+			}
+		}
+	}
+	return best
+}
+
+// pickBestCandidateTitleForCE selects the candidate surface title (NameCN, Name, or
+// top AlternateTitle) with highest lexical/phonetic alignment to primaryQueryRaw.
+var (
+	reTrailingCJKSequelLetter = regexp.MustCompile(`^([\p{Han}]{3,})[\s\-·・]*([A-Z])$`)
+	reTrailingCJKSingleHanSub = regexp.MustCompile(`^([\p{Han}]{3,})\s+([\p{Han}])$`)
+)
+
+// hasMissingTrailingSequelToken detects independent sequels marked by either a
+// trailing single ASCII generation letter after a CJK stem (e.g. "星穹战士W") or a
+// space-separated single Han sequel token (e.g. "虚构传奇 灼") that the candidate
+// completely lacks across its primary and alternate titles.
+func hasMissingTrailingSequelToken(qRawTitles []string, cand SubjectCandidate) bool {
+	if len(qRawTitles) == 0 {
+		return false
+	}
+	// Build normalized candidate corpus across primary + alternate titles.
+	var candKeys []string
+	var candRawLower []string
+	addCand := func(s string) {
+		s = strings.TrimSpace(ToSimplified(s))
+		if s == "" {
+			return
+		}
+		candRawLower = append(candRawLower, strings.ToLower(s))
+		if k := NormalizeMatchKey(s); k != "" {
+			candKeys = append(candKeys, k)
+		}
+	}
+	addCand(cand.NameCN)
+	addCand(cand.Name)
+	for _, alt := range cand.AlternateTitles {
+		addCand(alt.Title)
+	}
+
+	limit := min(3, len(qRawTitles))
+	for qi := 0; qi < limit; qi++ {
+		raw := cleanQueryTitleForCE(strings.TrimSpace(ToSimplified(qRawTitles[qi])))
+		if raw == "" {
+			continue
+		}
+		if m := reTrailingCJKSequelLetter.FindStringSubmatch(raw); len(m) == 3 {
+			stemKey := NormalizeMatchKey(m[1])
+			letter := strings.ToLower(m[2])
+			hasStem := false
+			hasLetter := false
+			for _, ck := range candKeys {
+				if ck == stemKey || strings.HasPrefix(ck, stemKey) {
+					hasStem = true
+				}
+				if strings.HasSuffix(ck, letter) {
+					hasLetter = true
+				}
+			}
+			for _, cr := range candRawLower {
+				if strings.HasSuffix(cr, " "+letter) || strings.HasSuffix(cr, "-"+letter) || strings.HasSuffix(cr, letter) {
+					hasLetter = true
+				}
+			}
+			if hasStem && !hasLetter {
+				return true
+			}
+		}
+		if m := reTrailingCJKSingleHanSub.FindStringSubmatch(raw); len(m) == 3 {
+			stemKey := NormalizeMatchKey(m[1])
+			tok := m[2]
+			// Exclude benign volume/completion/part single-Han markers.
+			if strings.ContainsRune("上下中前后完终全卷话册篇集版新旧", []rune(tok)[0]) {
+				continue
+			}
+			hasStem := false
+			hasTok := false
+			for _, ck := range candKeys {
+				if ck == stemKey || strings.HasPrefix(ck, stemKey) {
+					hasStem = true
+				}
+				if strings.Contains(ck, tok) {
+					hasTok = true
+				}
+			}
+			if hasStem && !hasTok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var reCECosmeticTag = regexp.MustCompile(`(?i)(?:数码全彩|數碼全彩|全彩版?|彩色版|双页版|雙頁版|双页\d*k版?|重修版|重排版|电子版|電子版|合订本|合訂本|高清版|修复版|修復版)`)
+
+func cleanQueryTitleForCE(raw string) string {
+	s := strings.TrimSpace(reCECosmeticTag.ReplaceAllString(raw, " "))
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func pickBestCandidateTitleForCE(primaryQueryRaw string, cand SubjectCandidate) string {
+	bestTitle := strings.TrimSpace(cand.NameCN)
+	if bestTitle == "" {
+		bestTitle = strings.TrimSpace(cand.Name)
+	}
+	qk := NormalizeMatchKey(primaryQueryRaw)
+	bestScore := -1.0
+	consider := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		ck := NormalizeMatchKey(raw)
+		sc := charMultisetF1(qk, ck)
+		if pf := PhoneticSkeletonF1(primaryQueryRaw, raw); pf*0.95 > sc {
+			sc = pf * 0.95
+		}
+		if sc > bestScore {
+			bestScore = sc
+			bestTitle = raw
+		}
+	}
+	consider(cand.NameCN)
+	consider(cand.Name)
+	for i, alt := range cand.AlternateTitles {
+		if i >= 16 {
+			break
+		}
+		consider(alt.Title)
+		if parts := SplitSafeAliases(alt.Title); len(parts) > 1 {
+			for _, p := range parts {
+				consider(p)
+			}
+		}
+	}
+	return bestTitle
+}
+
+var reCandTrailingSequel = regexp.MustCompile(`(?:[\s・·\-:：]|^)(?:[2-9]|ii|iii|iv|第[2-9二三四]部)$`)
+
+func candidateHasTrailingSequelNum(cand SubjectCandidate) bool {
+	for _, raw := range []string{cand.NameCN, cand.Name} {
+		s := strings.ToLower(ToSimplified(strings.TrimSpace(raw)))
+		if s != "" && reCandTrailingSequel.MatchString(s) {
+			return true
+		}
+	}
+	return false
 }
 
 func levenshteinSim(a, b string) float64 {

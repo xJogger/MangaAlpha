@@ -237,13 +237,13 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 	}
 	for _, a := range res.Authors {
 		a = strings.TrimSpace(a)
-		if a != "" && !bangumi.IsNoiseBracket(a) && !isGalleryTwoDigitDate(a) {
+		if a != "" && !bangumi.IsNoiseBracketFragment(cleaned, a) && !isGalleryTwoDigitDate(a) {
 			out.authors = appendUniqueMicroText(out.authors, a)
 		}
 	}
 	for _, pub := range res.Publishers {
 		pub = strings.TrimSpace(pub)
-		if pub != "" && !bangumi.IsNoiseBracket(pub) && !isGalleryTwoDigitDate(pub) {
+		if pub != "" && !bangumi.IsNoiseBracketFragment(cleaned, pub) && !isGalleryTwoDigitDate(pub) {
 			out.authors = appendUniqueMicroText(out.authors, pub)
 		}
 	}
