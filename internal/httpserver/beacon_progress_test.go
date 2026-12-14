@@ -114,12 +114,15 @@ func TestBeaconReadProgressTripleLocks(t *testing.T) {
 	if okRec.Code != http.StatusNoContent {
 		t.Fatalf("valid text/plain beacon = %d %s, want 204", okRec.Code, okRec.Body.String())
 	}
+	if stale := okRec.Header().Get("X-FK115-Progress-Stale"); stale != "" {
+		t.Fatalf("applied beacon must not emit X-FK115-Progress-Stale, got %q", stale)
+	}
 	got, found, err := f.store.BookReadProgress(ownerCtx, "book-b")
 	if err != nil || !found || got.Page == nil || *got.Page != 7 || got.Completed {
 		t.Fatalf("after beacon seq=5: progress=%+v found=%v err=%v, want page=7 completed=false", got, found, err)
 	}
 
-	// 4. Lock 3 (Monotonic anti-regression): stale sequence (3 < 5) for same writerId returns 204 without overwriting page=7.
+	// 4. Lock 3 (Monotonic anti-regression): stale sequence (3 < 5) for same writerId returns 204 + X-FK115-Progress-Stale: 1 without overwriting page=7.
 	staleRec := sendBeacon(
 		"/api/v1/books/book-b/read-progress/beacon?u="+database.PrimaryAdminUserID,
 		"application/json",
@@ -128,6 +131,12 @@ func TestBeaconReadProgressTripleLocks(t *testing.T) {
 	)
 	if staleRec.Code != http.StatusNoContent {
 		t.Fatalf("stale beacon = %d %s, want 204", staleRec.Code, staleRec.Body.String())
+	}
+	if stale := staleRec.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale sequence beacon X-FK115-Progress-Stale = %q, want %q", stale, "1")
+	}
+	if updatedAt := staleRec.Header().Get("X-FK115-Progress-Updated-At"); updatedAt != "" {
+		t.Fatalf("stale sequence beacon must not emit X-FK115-Progress-Updated-At, got %q", updatedAt)
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-b")
 	if err != nil || !found || got.Page == nil || *got.Page != 7 || got.Completed {
@@ -143,6 +152,9 @@ func TestBeaconReadProgressTripleLocks(t *testing.T) {
 	)
 	if newerRec.Code != http.StatusNoContent {
 		t.Fatalf("newer beacon = %d %s, want 204", newerRec.Code, newerRec.Body.String())
+	}
+	if stale := newerRec.Header().Get("X-FK115-Progress-Stale"); stale != "" {
+		t.Fatalf("applied newer beacon must not emit X-FK115-Progress-Stale, got %q", stale)
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-b")
 	if err != nil || !found || got.Page == nil || *got.Page != 10 || !got.Completed {
@@ -258,18 +270,27 @@ VALUES(?,'book-ts','ser-ts',0,18,?,?)`,
 	if staleRec.Code != http.StatusNoContent {
 		t.Fatalf("stale PATCH status = %d %s, want 204", staleRec.Code, staleRec.Body.String())
 	}
+	if stale := staleRec.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale PATCH X-FK115-Progress-Stale = %q, want %q", stale, "1")
+	}
+	if updatedAt := staleRec.Header().Get("X-FK115-Progress-Updated-At"); updatedAt != "" {
+		t.Fatalf("stale PATCH must not emit X-FK115-Progress-Updated-At, got %q", updatedAt)
+	}
 	got, found, err := f.store.BookReadProgress(ownerCtx, "book-ts")
 	if err != nil || !found || got.Page == nil || *got.Page != 18 {
 		t.Fatalf("stale PATCH rolled back DB progress: %+v found=%v err=%v", got, found, err)
 	}
 
-	// 2. Stale DELETE replay also returns idempotent 204 WITHOUT deleting page=18.
+	// 2. Stale DELETE replay also returns idempotent 204 + X-FK115-Progress-Stale: 1 WITHOUT deleting page=18.
 	staleDel := doReq(http.MethodDelete, "", map[string]string{
 		"X-FK115-Progress-Order":             writerB + ":2",
 		"X-FK115-Progress-Client-Updated-At": serverTime.Add(-10 * time.Second).Format(time.RFC3339),
 	})
 	if staleDel.Code != http.StatusNoContent {
 		t.Fatalf("stale DELETE status = %d %s, want 204", staleDel.Code, staleDel.Body.String())
+	}
+	if stale := staleDel.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale DELETE X-FK115-Progress-Stale = %q, want %q", stale, "1")
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-ts")
 	if err != nil || !found || got.Page == nil || *got.Page != 18 {
@@ -284,13 +305,16 @@ VALUES(?,'book-ts','ser-ts',0,18,?,?)`,
 		t.Fatalf("invalid timestamp header = %d %s, want 400 INVALID_PROGRESS", badTs.Code, badTs.Body.String())
 	}
 
-	// 4. Fresh client timestamp updates progress cleanly.
+	// 4. Fresh client timestamp updates progress cleanly without X-FK115-Progress-Stale.
 	freshRec := doReq(http.MethodPatch, `{"page":25,"completed":false}`, map[string]string{
 		"X-FK115-Progress-Order":             writerB + ":3",
 		"X-FK115-Progress-Client-Updated-At": serverTime.Add(5 * time.Second).Format(time.RFC3339Nano),
 	})
 	if freshRec.Code != http.StatusNoContent {
 		t.Fatalf("fresh PATCH status = %d %s, want 204", freshRec.Code, freshRec.Body.String())
+	}
+	if stale := freshRec.Header().Get("X-FK115-Progress-Stale"); stale != "" {
+		t.Fatalf("fresh PATCH must not emit X-FK115-Progress-Stale, got %q", stale)
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-ts")
 	if err != nil || !found || got.Page == nil || *got.Page != 25 {
@@ -388,6 +412,9 @@ UPDATE book_progress_write_order SET updated_at=? WHERE user_id=? AND book_id='b
 	if rStale.Code != http.StatusNoContent {
 		t.Fatalf("stale cross-device replay status = %d %s, want 204", rStale.Code, rStale.Body.String())
 	}
+	if stale := rStale.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale cross-device PATCH X-FK115-Progress-Stale = %q, want %q", stale, "1")
+	}
 	if hdr := rStale.Header().Get("X-FK115-Progress-Updated-At"); hdr != "" {
 		t.Fatalf("stale rejected replay must not emit X-FK115-Progress-Updated-At, got %q", hdr)
 	}
@@ -466,16 +493,28 @@ VALUES(?,'book-beacon-cas',?,1,?)`, database.PrimaryAdminUserID, writerB, server
 	if staleBaseRec.Code != http.StatusNoContent {
 		t.Fatalf("stale baseline beacon = %d %s, want 204", staleBaseRec.Code, staleBaseRec.Body.String())
 	}
+	if stale := staleBaseRec.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale baseline beacon X-FK115-Progress-Stale = %q, want %q", stale, "1")
+	}
+	if hdr := staleBaseRec.Header().Get("X-FK115-Progress-Updated-At"); hdr != "" {
+		t.Fatalf("stale baseline beacon must not emit X-FK115-Progress-Updated-At, got %q", hdr)
+	}
 	got, found, err := f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
 	if err != nil || !found || got.Page == nil || *got.Page != 18 {
 		t.Fatalf("stale baseline beacon rolled back DB progress: %+v found=%v err=%v", got, found, err)
 	}
 
-	// 2. Stale beacon with older clientUpdatedAt (no baselineUpdatedAt) must return 204 and NOT roll back page=18.
+	// 2. Stale beacon with older clientUpdatedAt (no baselineUpdatedAt) must return 204 + X-FK115-Progress-Stale: 1 and NOT roll back page=18.
 	staleClientRec := sendBeacon(`{"page":5,"completed":false,"writerId":"` + writerA + `","sequence":2,"clientUpdatedAt":"` +
 		serverTime.Add(-10*time.Second).Format(time.RFC3339Nano) + `"}`)
 	if staleClientRec.Code != http.StatusNoContent {
 		t.Fatalf("stale clientUpdatedAt beacon = %d %s, want 204", staleClientRec.Code, staleClientRec.Body.String())
+	}
+	if stale := staleClientRec.Header().Get("X-FK115-Progress-Stale"); stale != "1" {
+		t.Fatalf("stale clientUpdatedAt beacon X-FK115-Progress-Stale = %q, want %q", stale, "1")
+	}
+	if hdr := staleClientRec.Header().Get("X-FK115-Progress-Updated-At"); hdr != "" {
+		t.Fatalf("stale clientUpdatedAt beacon must not emit X-FK115-Progress-Updated-At, got %q", hdr)
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
 	if err != nil || !found || got.Page == nil || *got.Page != 18 {
@@ -493,11 +532,17 @@ VALUES(?,'book-beacon-cas',?,1,?)`, database.PrimaryAdminUserID, writerB, server
 		}
 	}
 
-	// 4. Matching baselineUpdatedAt succeeds and updates DB cleanly.
+	// 4. Matching baselineUpdatedAt succeeds cleanly without X-FK115-Progress-Stale.
 	freshRec := sendBeacon(`{"page":21,"completed":false,"writerId":"` + writerA + `","sequence":4,"baselineUpdatedAt":"` +
 		serverTS + `","clientUpdatedAt":"` + serverTime.Add(time.Second).Format(time.RFC3339Nano) + `"}`)
 	if freshRec.Code != http.StatusNoContent {
 		t.Fatalf("fresh baseline beacon = %d %s, want 204", freshRec.Code, freshRec.Body.String())
+	}
+	if stale := freshRec.Header().Get("X-FK115-Progress-Stale"); stale != "" {
+		t.Fatalf("fresh baseline beacon must not emit X-FK115-Progress-Stale, got %q", stale)
+	}
+	if updatedAt := freshRec.Header().Get("X-FK115-Progress-Updated-At"); updatedAt == "" {
+		t.Fatal("fresh baseline beacon expected X-FK115-Progress-Updated-At header")
 	}
 	got, found, err = f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
 	if err != nil || !found || got.Page == nil || *got.Page != 21 {

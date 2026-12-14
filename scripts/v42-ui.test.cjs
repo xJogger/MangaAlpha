@@ -1368,4 +1368,41 @@ test('v4.4.1 P1-1: +60s NAS clock skew preserves same-device/baseline drafts, us
   });
   assert.equal(yieldedByOffset.readProgress.page, 25, 'newer cross-device progress must still win under offset fallback');
   assert.equal(localMap.has(storageKey), false);
+
+  // Case 5 (Wave-1BF Nit-2): Dirty out-of-range localStorage timestamps (> 8.64e15 or <= 0 after offset)
+  //         must NOT throw RangeError in mergePendingBookProgress or replayPendingProgressQueue, and must not break subsequent queue replay!
+  apiCalls.length = 0;
+  const validDraftTs = browserNow - 5_000;
+  localMap.set(storageKey, JSON.stringify({
+    b_dirty_overflow: {
+      bookId: 'b_dirty_overflow', seriesId: 's3', page: 3, totalPages: 30, completed: false,
+      writerId, sequence: 20, updatedAt: 9e15, serverClockOffsetMs: 0,
+    },
+    b_dirty_underflow: {
+      bookId: 'b_dirty_underflow', seriesId: 's3', page: 4, totalPages: 30, completed: false,
+      writerId, sequence: 21, updatedAt: 1_000, serverClockOffsetMs: -5_000,
+    },
+    b_clean_after_dirty: {
+      bookId: 'b_clean_after_dirty', seriesId: 's3', page: 14, totalPages: 30, completed: false,
+      writerId, sequence: 22, updatedAt: validDraftTs, serverClockOffsetMs: 5_000,
+    },
+  }));
+  const mergedDirty = ctx.mergePendingBookProgress({ id: 'b_dirty_overflow', seriesId: 's3', readProgress: null });
+  assert.equal(mergedDirty.readProgress.page, 3);
+  assert.ok(Number.isFinite(Date.parse(mergedDirty.readProgress.readDate)), 'mergePendingBookProgress must fall back to valid ISO readDate');
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 3, 'dirty out-of-range timestamps must not abort replayPendingProgressQueue');
+  const overflowCall = apiCalls.find((c) => c.url === '/api/v1/books/b_dirty_overflow/read-progress');
+  const underflowCall = apiCalls.find((c) => c.url === '/api/v1/books/b_dirty_underflow/read-progress');
+  const cleanCall = apiCalls.find((c) => c.url === '/api/v1/books/b_clean_after_dirty/read-progress');
+  assert.ok(overflowCall && !('X-FK115-Progress-Client-Updated-At' in overflowCall.opts.headers));
+  assert.ok(underflowCall && !('X-FK115-Progress-Client-Updated-At' in underflowCall.opts.headers));
+  assert.ok(cleanCall);
+  assert.equal(
+    cleanCall.opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(validDraftTs + 5_000).toISOString(),
+    'valid record after dirty records must still send calibrated X-FK115-Progress-Client-Updated-At'
+  );
+  assert.equal(localMap.has(storageKey), false, 'all 3 replayed records must be cleared from localStorage');
 });

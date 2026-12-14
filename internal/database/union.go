@@ -5479,10 +5479,13 @@ func mergeUnionBookMetadataWriteback(dst *BookMetadata, src BookMetadata) bool {
 		linksProtected := dst.LinksLock || (dst.explicitEmpty&bookLinksOverride != 0 && len(dst.Links) == 0)
 
 		if src.MatchOrigin == BookMatchManualUnmatched {
+			wasDstNSFW := dst.BgmIsNSFW
 			resetUnlocked(&dst.Title, dst.protectsTitleOverride())
-			resetUnlocked(&dst.Summary, summaryProtected)
-			resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
-			resetUnlocked(&dst.ISBN, isbnProtected)
+			if dst.ComicInfoStatus != "parsed" || wasDstNSFW {
+				resetUnlocked(&dst.Summary, summaryProtected)
+				resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
+				resetUnlocked(&dst.ISBN, isbnProtected)
+			}
 			if dst.ComicInfoStatus != "parsed" {
 				resetUnlocked(&dst.Number, numberProtected)
 				resetUnlocked(&dst.NumberSort, dst.NumberSortLock)
@@ -5510,6 +5513,17 @@ func mergeUnionBookMetadataWriteback(dst *BookMetadata, src BookMetadata) bool {
 				dst.ExtCoverURL = ""
 				dst.ExtCoverPath = ""
 			}
+			if !wasDstNSFW && !src.BgmIsNSFW && src.ComicInfoStatus == "parsed" {
+				if !summaryProtected && dst.Summary == "" && src.Summary != "" {
+					dst.Summary = src.Summary
+				}
+				if !releaseDateProtected && dst.ReleaseDate == "" && src.ReleaseDate != "" {
+					dst.ReleaseDate = src.ReleaseDate
+				}
+				if !isbnProtected && dst.ISBN == "" && src.ISBN != "" {
+					dst.ISBN = src.ISBN
+				}
+			}
 		} else {
 			bindingChanged := src.BgmSubjectID != dst.BgmSubjectID ||
 				src.ExtSourceID != dst.ExtSourceID ||
@@ -5519,10 +5533,13 @@ func mergeUnionBookMetadataWriteback(dst *BookMetadata, src BookMetadata) bool {
 			} else if bindingChanged && (dst.ExtEntryID != "" || src.Title != "") {
 				resetUnlocked(&dst.Title, dst.protectsTitleOverride())
 			}
-			// Clean writeback: clear stale unlocked volume details before applying union binding fields.
-			resetUnlocked(&dst.Summary, summaryProtected)
-			resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
-			resetUnlocked(&dst.ISBN, isbnProtected)
+			// Clean writeback: clear stale unlocked volume details before applying union binding fields,
+			// but preserve parsed ComicInfo.xml fields when keeping the same binding (non-NSFW downgrade).
+			if bindingChanged || dst.ComicInfoStatus != "parsed" || (dst.BgmIsNSFW && !src.BgmIsNSFW) {
+				resetUnlocked(&dst.Summary, summaryProtected)
+				resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
+				resetUnlocked(&dst.ISBN, isbnProtected)
+			}
 			if bindingChanged && (dst.ExtEntryID != "" || src.ExtEntryID != "") && dst.ComicInfoStatus != "parsed" {
 				resetUnlocked(&dst.Number, numberProtected)
 				resetUnlocked(&dst.NumberSort, dst.NumberSortLock)

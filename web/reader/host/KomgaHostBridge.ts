@@ -176,6 +176,7 @@ const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
 const MAX_LOCAL_PENDING_PROGRESS = 50;
 const PENDING_SERVER_BASELINE_TOLERANCE_MS = 1000;
 const PENDING_SERVER_NEWER_TOLERANCE_MS = 2000;
+const MAX_SAFE_DATE_MS = 8.64e15;
 const PROGRESS_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
 const READER_ENTRY_ORIGIN_KEY = 'fk115_reader_entry_origin_v1';
 const WEB_READER_RETURN_KEY = 'fk115_web_reader_return_v1';
@@ -255,6 +256,10 @@ function isValidLocalPendingRecord(raw: unknown): raw is LocalPendingProgressRec
     if (typeof rec.completed !== 'boolean') return false;
     if (rec.deleted) return rec.page === 0;
     return Number.isSafeInteger(rec.page) && Number(rec.page) > 0;
+}
+
+function isSafeDateMs(ms: number): boolean {
+    return Number.isFinite(ms) && ms > 0 && ms <= MAX_SAFE_DATE_MS;
 }
 
 function parseOptionalTimestampMs(raw?: string | null): number {
@@ -2250,7 +2255,7 @@ class KomgaBridgeImpl {
         const rawUpdatedAt = Number(entry.updatedAt);
         if (!(rawUpdatedAt > 0) || !Number.isFinite(rawUpdatedAt)) return undefined;
         const calibratedMs = rawUpdatedAt + this.resolveProgressClockOffsetMs(entry);
-        if (!(calibratedMs > 0) || !Number.isFinite(calibratedMs)) return undefined;
+        if (!isSafeDateMs(calibratedMs)) return undefined;
         return new Date(calibratedMs).toISOString();
     }
 
@@ -2262,7 +2267,7 @@ class KomgaBridgeImpl {
             return;
         }
         const dateMs = parseOptionalTimestampMs(resp?.headers?.get('Date'));
-        if (dateMs > 0) {
+        if (isSafeDateMs(dateMs)) {
             this.updateBookServerBaseline(book.id, new Date(dateMs).toISOString());
             return;
         }
@@ -2271,11 +2276,17 @@ class KomgaBridgeImpl {
             this.serverClockOffsetMs !== null &&
             Number.isFinite(this.serverClockOffsetMs)
         ) {
-            this.updateBookServerBaseline(book.id, new Date(Date.now() + this.serverClockOffsetMs).toISOString());
+            const estimatedMs = Date.now() + this.serverClockOffsetMs;
+            if (isSafeDateMs(estimatedMs)) {
+                this.updateBookServerBaseline(book.id, new Date(estimatedMs).toISOString());
+            }
         }
     }
 
     private advanceBookServerBaselineFromResponse(bookId: string, resp: Response, isReplay: boolean): void {
+        if (resp.headers?.get('X-FK115-Progress-Stale')?.trim() === '1') {
+            return;
+        }
         const headerUpdatedAt = resp.headers?.get('X-FK115-Progress-Updated-At');
         if (parseOptionalTimestampMs(headerUpdatedAt) > 0) {
             this.updateBookServerBaseline(bookId, headerUpdatedAt);
@@ -2283,12 +2294,15 @@ class KomgaBridgeImpl {
         }
         if (isReplay) return;
         const dateMs = parseOptionalTimestampMs(resp.headers?.get('Date'));
-        if (dateMs > 0) {
+        if (isSafeDateMs(dateMs)) {
             this.updateBookServerBaseline(bookId, new Date(dateMs).toISOString());
             return;
         }
         if (this.serverClockOffsetMs !== null && Number.isFinite(this.serverClockOffsetMs)) {
-            this.updateBookServerBaseline(bookId, new Date(Date.now() + this.serverClockOffsetMs).toISOString());
+            const estimatedMs = Date.now() + this.serverClockOffsetMs;
+            if (isSafeDateMs(estimatedMs)) {
+                this.updateBookServerBaseline(bookId, new Date(estimatedMs).toISOString());
+            }
         }
     }
 

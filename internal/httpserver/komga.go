@@ -708,6 +708,7 @@ func (s *Server) deleteKomgaBookReadProgress(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.store.DeleteBookReadProgress(ctx, book.ID); errors.Is(err, database.ErrStaleBookProgressWrite) {
+		w.Header().Set("X-FK115-Progress-Stale", "1")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	} else if err != nil {
@@ -814,6 +815,7 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	// Keep omitted fields distinct so the store can infer progress from the saved page count.
 	res, err := s.store.UpdateBookReadProgressWithResult(ctx, book, completed, page)
 	if errors.Is(err, database.ErrStaleBookProgressWrite) {
+		w.Header().Set("X-FK115-Progress-Stale", "1")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	} else if err != nil {

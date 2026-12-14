@@ -1677,3 +1677,181 @@ test('Rev441-P1-2: regular/retry PATCH and sendBeacon attach baselineUpdatedAt &
     `beacon clientUpdatedAt must be calibrated by +60s serverClockOffsetMs, delta=${beaconClientTs - Date.now()}ms`,
   );
 });
+
+test('Wave-1BF P2-1: stale 204 (X-FK115-Progress-Stale: 1) with newer Date must NOT advance serverBaselineUpdatedAt so subsequent page turns stay blocked', async () => {
+  const now = Date.now();
+  const initialBaseline = new Date(now - 600_000).toISOString();
+  const newerServerDate = new Date(now + 5_000).toUTCString();
+  const hHeaders = { 'X-FK115-User-Id': 'reader', Date: new Date(now - 600_000).toUTCString() };
+
+  const beacons = [];
+  const h = readerNavHarness({
+    navigator: {
+      onLine: true,
+      sendBeacon: (url, blob) => {
+        beacons.push({ url, blob });
+        return true;
+      },
+    },
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === '/api/v1/series/S_STALE') return Response.json({ id: 'S_STALE', name: 'Stale Series', booksCount: 1 }, { headers: hHeaders });
+      if (url === '/api/v1/books/B_STALE') {
+        return Response.json({
+          id: 'B_STALE',
+          seriesId: 'S_STALE',
+          name: 'Vol 1.cbz',
+          readerSourceOrder: 1,
+          media: { pagesCount: 30 },
+          readProgress: { page: 5, completed: false, lastModified: initialBaseline },
+        }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B_STALE/pages') {
+        return Response.json(Array.from({ length: 30 }, (_, i) => ({ number: i + 1 })), { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B_STALE/read-progress' && (init?.method === 'PATCH' || init?.method === 'DELETE')) {
+        // Simulate server rejecting stale tab write with 204 + X-FK115-Progress-Stale: 1 and current Date header.
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'X-FK115-User-Id': 'reader',
+            Date: newerServerDate,
+            'X-FK115-Progress-Stale': '1',
+          },
+        });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  await h.bridge.prepareEntry('S_STALE', 'B_STALE', 5, false);
+  assert.equal(h.bridge.bookServerBaselines.get('B_STALE'), initialBaseline);
+  const chId = Array.from(h.bridge.chaptersById.keys())[0];
+
+  // 1. First page turn on stale tab receives 204 + X-FK115-Progress-Stale: 1 + newer Date.
+  h.fetchRequests.length = 0;
+  h.bridge.recordViewportPage(chId, 5, false); // page 6
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const patch1 = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_STALE/read-progress' && r.init?.method === 'PATCH');
+  assert.ok(patch1, 'expected first PATCH request');
+  assert.equal(patch1.init.headers.get('X-FK115-Progress-Baseline-Updated-At'), initialBaseline);
+  assert.equal(
+    h.bridge.bookServerBaselines.get('B_STALE'),
+    initialBaseline,
+    'stale 204 with X-FK115-Progress-Stale: 1 must NOT advance serverBaselineUpdatedAt from Date header',
+  );
+
+  // 2. Second page turn immediately afterward MUST still carry initialBaseline (staying blocked by server CAS)!
+  h.fetchRequests.length = 0;
+  h.bridge.recordViewportPage(chId, 6, false); // page 7
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const patch2 = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_STALE/read-progress' && r.init?.method === 'PATCH');
+  assert.ok(patch2, 'expected second PATCH request');
+  assert.equal(
+    patch2.init.headers.get('X-FK115-Progress-Baseline-Updated-At'),
+    initialBaseline,
+    'second page turn must still carry old baseline after stale 204',
+  );
+  assert.equal(h.bridge.bookServerBaselines.get('B_STALE'), initialBaseline);
+
+  // 3. Unloading beacon after stale 204 also preserves old baselineUpdatedAt.
+  beacons.length = 0;
+  h.bridge.recordViewportPage(chId, 7, false); // page 8
+  h.bridge.flushAllProgress(true, true);
+  assert.equal(beacons.length, 1);
+  const beaconBody = JSON.parse(await beacons[0].blob.text());
+  assert.equal(beaconBody.baselineUpdatedAt, initialBaseline);
+});
+
+test('Wave-1BF Nit-2: out-of-range calibratedMs (> 8.64e15 or <= 0) skips Client-Updated-At without throwing RangeError in replay and sendBeacon', async () => {
+  const storageKey = 'fk115_reader_pending_progress_v1:reader';
+  const writerId = 'a'.repeat(32);
+  const validUpdatedAt = Date.now() - 5_000;
+  const beacons = [];
+
+  const h = readerNavHarness({
+    navigator: {
+      onLine: true,
+      sendBeacon: (url, blob) => {
+        beacons.push({ url, blob });
+        return true;
+      },
+    },
+    fetch: async (url, init) => {
+      if (url.endsWith('/read-progress') && init?.method === 'PATCH') {
+        return new Response(null, { status: 204, headers: { 'X-FK115-User-Id': 'reader' } });
+      }
+      return new Response(null, { status: 200, headers: { 'X-FK115-User-Id': 'reader' } });
+    },
+  });
+
+  h.localStorageStore.set(storageKey, JSON.stringify({
+    B_OVERFLOW: {
+      bookId: 'B_OVERFLOW',
+      seriesId: 'S1',
+      page: 3,
+      totalPages: 20,
+      completed: false,
+      writerId,
+      sequence: 1,
+      updatedAt: 9e15,
+      serverClockOffsetMs: 0,
+    },
+    B_UNDERFLOW: {
+      bookId: 'B_UNDERFLOW',
+      seriesId: 'S1',
+      page: 4,
+      totalPages: 20,
+      completed: false,
+      writerId,
+      sequence: 2,
+      updatedAt: 1_000,
+      serverClockOffsetMs: -5_000,
+    },
+    B_OK: {
+      bookId: 'B_OK',
+      seriesId: 'S1',
+      page: 9,
+      totalPages: 20,
+      completed: false,
+      writerId,
+      sequence: 3,
+      updatedAt: validUpdatedAt,
+      serverClockOffsetMs: 1_000,
+    },
+  }));
+  h.bridge.currentUserId = 'reader';
+
+  // Must NOT throw RangeError and must replay all 3 queued books.
+  await h.bridge.replayStoredProgress();
+  const reqOverflow = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_OVERFLOW/read-progress');
+  const reqUnderflow = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_UNDERFLOW/read-progress');
+  const reqOk = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_OK/read-progress');
+  assert.ok(reqOverflow, 'overflow record must still replay without crashing queue');
+  assert.equal(reqOverflow.init.headers.get('X-FK115-Progress-Client-Updated-At'), null);
+  assert.ok(reqUnderflow, 'underflow record must still replay without crashing queue');
+  assert.equal(reqUnderflow.init.headers.get('X-FK115-Progress-Client-Updated-At'), null);
+  assert.ok(reqOk, 'valid record following dirty records must still replay');
+  assert.equal(
+    reqOk.init.headers.get('X-FK115-Progress-Client-Updated-At'),
+    new Date(validUpdatedAt + 1_000).toISOString(),
+  );
+
+  // Direct trySendProgressBeacon with out-of-range updatedAt must not throw and must omit clientUpdatedAt.
+  const sent = h.bridge.trySendProgressBeacon('B_OVERFLOW', {
+    sequence: 10,
+    writerId,
+    updatedAt: 8.64e15 + 1,
+    payload: { page: 7, completed: false },
+  });
+  assert.equal(sent, true);
+  assert.equal(beacons.length, 1);
+  const beaconBody = JSON.parse(await beacons[0].blob.text());
+  assert.equal(beaconBody.page, 7);
+  assert.equal('clientUpdatedAt' in beaconBody, false);
+});

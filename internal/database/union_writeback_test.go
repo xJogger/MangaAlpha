@@ -2413,3 +2413,276 @@ func TestUnionWritebackStaggeredSplitPreservesUnionOnlyUserCollectionsAndReadLis
 		t.Fatalf("after granting lib_top, readlist = %+v err=%v, want [b_other b_top]", gotRL, err)
 	}
 }
+
+func TestUnionWritebackVolumeParsedComicInfoPreservation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manual_unmatched_non_nsfw_preserves_parsed_comicinfo_and_clears_unparsed", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-ci-unmatch-sfw.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_top", "lib_ci"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_top", "s_top", "Top/CIWork", "b_plain", "Vol 01.cbz", 2048)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_ci", "s_ci", "CI/CIWork", "b_ci", "Vol 01.cbz", 1024)
+
+		// Top layer b_plain has NO ComicInfo and stale auto Bangumi metadata (non-NSFW).
+		if err := store.UpsertBookScrapedMetadata(ctx, "b_plain", BookScrapedMetadata{
+			Title:        "旧自动卷标题",
+			Summary:      "旧自动卷简介",
+			ReleaseDate:  "2018-01-01",
+			ISBN:         "978-0-0000-0000-0",
+			BgmSubjectID: 51001,
+			BgmCoverURL:  "https://example.invalid/old-auto.jpg",
+			MatchOrigin:  "auto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Lower layer b_ci has parsed ComicInfo.xml metadata + non-NSFW auto Bangumi subject.
+		if err := store.BackfillBookComicInfo(ctx, "b_ci", BookScrapedMetadata{
+			Title:            "ComicInfo 标题",
+			Summary:          "ComicInfo 简介",
+			Number:           "1",
+			ReleaseDate:      "2020-05-01",
+			ISBN:             "978-4-1111-2222-3",
+			Authors:          []Author{{Name: "原作A", Role: "writer"}},
+			Tags:             []string{"标签A"},
+			ComicInfoVersion: "v1",
+			ComicInfoStatus:  "parsed",
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertBookScrapedMetadata(ctx, "b_ci", BookScrapedMetadata{
+			BgmSubjectID: 51001,
+			BgmCoverURL:  "https://example.invalid/old-auto.jpg",
+			MatchOrigin:  "auto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionCIUnmatch", true, []string{"lib_top", "lib_ci"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(adminCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		uBooks, _, err := store.BooksPage(adminCtx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+		if err != nil || len(uBooks) != 1 {
+			t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+		}
+
+		if err := store.SetBookBangumiBinding(adminCtx, uBooks[0], 0, BookScrapedMetadata{}); err != nil {
+			t.Fatalf("SetBookBangumiBinding(unbind): %v", err)
+		}
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary: %v", err)
+		}
+
+		// b_ci MUST keep its parsed ComicInfo.xml fields while clearing Bangumi binding!
+		bmCI, ok, err := store.BookMetadataByID(ctx, "b_ci")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_ci): ok=%v err=%v", ok, err)
+		}
+		if bmCI.MatchOrigin != BookMatchManualUnmatched || bmCI.BgmSubjectID != 0 || bmCI.BgmCoverURL != "" ||
+			bmCI.ComicInfoStatus != "parsed" ||
+			bmCI.Title != "ComicInfo 标题" || bmCI.Summary != "ComicInfo 简介" ||
+			bmCI.ReleaseDate != "2020-05-01" || bmCI.ISBN != "978-4-1111-2222-3" ||
+			bmCI.Number != "1" || len(bmCI.Authors) != 1 || len(bmCI.Tags) != 1 {
+			t.Fatalf("b_ci non-NSFW manual_unmatched erased parsed ComicInfo fields: %+v", bmCI)
+		}
+
+		// b_plain has no parsed ComicInfo -> stale unlocked auto fields MUST still be cleared!
+		bmPlain, ok, err := store.BookMetadataByID(ctx, "b_plain")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_plain): ok=%v err=%v", ok, err)
+		}
+		if bmPlain.MatchOrigin != BookMatchManualUnmatched || bmPlain.BgmSubjectID != 0 || bmPlain.BgmCoverURL != "" ||
+			bmPlain.Title != "" || bmPlain.Summary != "" || bmPlain.ReleaseDate != "" || bmPlain.ISBN != "" {
+			t.Fatalf("b_plain unparsed manual_unmatched retained stale auto fields: %+v", bmPlain)
+		}
+	})
+
+	t.Run("manual_unmatched_r18_still_clears_unlocked_details_even_with_parsed_comicinfo", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-ci-unmatch-r18.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_a", "A/R18CIWork", "b_r18", "Vol 01.cbz", 2048)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_b", "B/R18CIWork", "b_r18_lock", "Vol 01.cbz", 1024)
+
+		for _, bid := range []string{"b_r18", "b_r18_lock"} {
+			if err := store.BackfillBookComicInfo(ctx, bid, BookScrapedMetadata{
+				Title:            "ComicInfo 原标题",
+				Summary:          "R18 旧简介",
+				ReleaseDate:      "2021-06-06",
+				ISBN:             "978-4-9999-8888-7",
+				ComicInfoVersion: "v1",
+				ComicInfoStatus:  "parsed",
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertBookScrapedMetadata(ctx, bid, BookScrapedMetadata{
+				BgmSubjectID: 61001,
+				BgmCoverURL:  "https://example.invalid/r18.jpg",
+				BgmIsNSFW:    true,
+				MatchOrigin:  "auto",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lockedSum := "手动锁定安全简介"
+		yes := true
+		if err := store.PatchBookMetadata(ctx, "b_r18_lock", BookMetadataPatch{
+			Summary:     &lockedSum,
+			SummaryLock: &yes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionR18CIUnmatch", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(adminCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		uBooks, _, err := store.BooksPage(adminCtx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+		if err != nil || len(uBooks) != 1 {
+			t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+		}
+
+		if err := store.SetBookBangumiBinding(adminCtx, uBooks[0], 0, BookScrapedMetadata{}); err != nil {
+			t.Fatalf("SetBookBangumiBinding(unbind): %v", err)
+		}
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary: %v", err)
+		}
+
+		bmR18, ok, err := store.BookMetadataByID(ctx, "b_r18")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_r18): ok=%v err=%v", ok, err)
+		}
+		if bmR18.MatchOrigin != BookMatchManualUnmatched || bmR18.BgmSubjectID != 0 || bmR18.BgmIsNSFW ||
+			bmR18.Title != "ComicInfo 原标题" || bmR18.Summary != "" || bmR18.ReleaseDate != "" || bmR18.ISBN != "" {
+			t.Fatalf("b_r18 manual_unmatched failed to clear unlocked R18 details: %+v", bmR18)
+		}
+
+		bmLocked, ok, err := store.BookMetadataByID(ctx, "b_r18_lock")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_r18_lock): ok=%v err=%v", ok, err)
+		}
+		if bmLocked.MatchOrigin != BookMatchManualUnmatched || bmLocked.BgmIsNSFW ||
+			!bmLocked.SummaryLock || bmLocked.Summary != "手动锁定安全简介" ||
+			bmLocked.ReleaseDate != "" || bmLocked.ISBN != "" {
+			t.Fatalf("b_r18_lock manual_unmatched lock/clear mismatch: %+v", bmLocked)
+		}
+	})
+
+	t.Run("manual_same_binding_preserves_parsed_comicinfo_while_rebind_clears_stale", func(t *testing.T) {
+		// Same binding (!bindingChanged) with empty union Summary/ISBN must keep physical parsed ComicInfo values
+		// while still applying non-empty union ReleaseDate.
+		dstSame := BookMetadata{
+			BookID:          "b_same",
+			ComicInfoStatus: "parsed",
+			MatchOrigin:     "auto",
+			BgmSubjectID:    80001,
+			Title:           "CI 标题",
+			Summary:         "CI 简介",
+			ReleaseDate:     "2020-05-01",
+			ISBN:            "978-4-1111-2222-3",
+		}
+		srcSame := BookMetadata{
+			BookID:       "u_same",
+			MatchOrigin:  "manual",
+			BgmSubjectID: 80001,
+			Summary:      "",
+			ReleaseDate:  "2022-02-02",
+			ISBN:         "",
+		}
+		if !mergeUnionBookMetadataWriteback(&dstSame, srcSame) {
+			t.Fatal("expected same-binding manual writeback to report changed=true")
+		}
+		if dstSame.MatchOrigin != "manual" || dstSame.BgmSubjectID != 80001 ||
+			dstSame.Summary != "CI 简介" || dstSame.ReleaseDate != "2022-02-02" || dstSame.ISBN != "978-4-1111-2222-3" {
+			t.Fatalf("same-binding manual writeback erased parsed ComicInfo: %+v", dstSame)
+		}
+
+		// Rebinding (bindingChanged == true) to a new subject MUST clear stale unlocked fields before applying new values.
+		dstRebind := BookMetadata{
+			BookID:          "b_rebind",
+			ComicInfoStatus: "parsed",
+			MatchOrigin:     "auto",
+			BgmSubjectID:    80001,
+			Title:           "CI 标题",
+			Summary:         "旧误匹配简介",
+			ReleaseDate:     "2018-01-01",
+			ISBN:            "978-0-0000-0000-0",
+		}
+		srcRebind := BookMetadata{
+			BookID:       "u_rebind",
+			MatchOrigin:  "manual",
+			BgmSubjectID: 80002,
+			Summary:      "新条目简介",
+			ReleaseDate:  "",
+			ISBN:         "978-4-2222-3333-4",
+		}
+		if !mergeUnionBookMetadataWriteback(&dstRebind, srcRebind) {
+			t.Fatal("expected rebind manual writeback to report changed=true")
+		}
+		if dstRebind.MatchOrigin != "manual" || dstRebind.BgmSubjectID != 80002 ||
+			dstRebind.Title != "CI 标题" ||
+			dstRebind.Summary != "新条目简介" || dstRebind.ReleaseDate != "" || dstRebind.ISBN != "978-4-2222-3333-4" {
+			t.Fatalf("rebind manual writeback mismatch: %+v", dstRebind)
+		}
+
+		// Non-NSFW manual_unmatched with non-empty parsed src fills empty unlocked fields on dst.
+		dstEmptyCI := BookMetadata{
+			BookID:          "b_empty_ci",
+			ComicInfoStatus: "parsed",
+			MatchOrigin:     "auto",
+			BgmSubjectID:    80001,
+			Summary:         "",
+			ReleaseDate:     "2020-05-01",
+			ISBN:            "",
+		}
+		srcParsedUnmatch := BookMetadata{
+			BookID:          "u_parsed_unmatch",
+			ComicInfoStatus: "parsed",
+			MatchOrigin:     BookMatchManualUnmatched,
+			Summary:         "联合保留非空简介",
+			ReleaseDate:     "2021-01-01",
+			ISBN:            "978-4-3333-4444-5",
+		}
+		if !mergeUnionBookMetadataWriteback(&dstEmptyCI, srcParsedUnmatch) {
+			t.Fatal("expected manual_unmatched writeback to report changed=true")
+		}
+		if dstEmptyCI.MatchOrigin != BookMatchManualUnmatched || dstEmptyCI.BgmSubjectID != 0 ||
+			dstEmptyCI.Summary != "联合保留非空简介" || dstEmptyCI.ReleaseDate != "2020-05-01" || dstEmptyCI.ISBN != "978-4-3333-4444-5" {
+			t.Fatalf("manual_unmatched non-empty parsed merge mismatch: %+v", dstEmptyCI)
+		}
+	})
+}

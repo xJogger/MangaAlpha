@@ -1203,8 +1203,13 @@
   const PENDING_BEACON_BADGE_GRACE_MS = 1500;
   const PENDING_SERVER_BASELINE_TOLERANCE_MS = 1000;
   const PENDING_SERVER_NEWER_TOLERANCE_MS = 2000;
+  const PENDING_MAX_SAFE_DATE_MS = 8.64e15;
   const pendingInFlight = new Map();
   let pendingGraceTimer = null;
+
+  function isSafePendingDateMs(ms) {
+    return Number.isFinite(ms) && ms > 0 && ms <= PENDING_MAX_SAFE_DATE_MS;
+  }
 
   function pendingProgressStorageKey(uid) {
     return uid ? `${PENDING_PROGRESS_PREFIX}${encodeURIComponent(String(uid))}` : '';
@@ -1361,6 +1366,7 @@
         : { ...book, readProgress: null, _pendingSync: true, _pendingMerged: true };
     }
     const totalPages = Number(book.media?.pagesCount || p.totalPages || 0);
+    const rawReadDateMs = Number(p.updatedAt);
     const merged = {
       ...book,
       ...(totalPages > 0 && !book.media?.pagesCount ? { media: { ...(book.media || {}), pagesCount: totalPages } } : {}),
@@ -1368,7 +1374,7 @@
         ...(book.readProgress || {}),
         page: p.page,
         completed: p.completed,
-        readDate: new Date(Number(p.updatedAt) || Date.now()).toISOString(),
+        readDate: new Date(isSafePendingDateMs(rawReadDateMs) ? rawReadDateMs : Date.now()).toISOString(),
       },
       _pendingMerged: true,
     };
@@ -1532,7 +1538,7 @@
           const clockOffsetMs = typeof r.serverClockOffsetMs === 'number' && Number.isFinite(r.serverClockOffsetMs)
             ? r.serverClockOffsetMs : 0;
           const calibratedMs = Number(r.updatedAt) + clockOffsetMs;
-          if (calibratedMs > 0 && Number.isFinite(calibratedMs)) {
+          if (isSafePendingDateMs(calibratedMs)) {
             headers['X-FK115-Progress-Client-Updated-At'] = new Date(calibratedMs).toISOString();
           }
         }
