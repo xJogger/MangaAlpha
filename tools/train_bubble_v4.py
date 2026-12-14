@@ -2085,15 +2085,22 @@ if HAS_ML_DEPS:
             flush=True,
         )
 
-        # Disk-reload bit-exact reference forward vs unquantized FP32 PyTorch forward
+        # Disk-reload bit-exact reference forward vs PyTorch QAT (exact folded W8A32) AND unquantized FP32
         analytic_inp, fixture_meta = build_analytic_golden_input_v4(spec.input_size, spec.in_channels)
         prob_disk_ref = run_mabm_v4_disk_reference_forward(out_mabm, analytic_inp)
 
-        raw.enable_qat(False)
+        dev = next(raw.parameters()).device
+        inp_t = torch.from_numpy(analytic_inp[None]).to(dev)
         try:
+            raw.enable_qat(False)
             with torch.no_grad():
-                dev = next(raw.parameters()).device
-                prob_pt_fp32 = torch.sigmoid(raw(torch.from_numpy(analytic_inp[None]).to(dev)))[0].cpu().numpy()
+                prob_pt_fp32 = torch.sigmoid(raw(inp_t))[0].cpu().numpy()
+            if spec.quant_mode == 1:
+                raw.enable_qat(True)
+                with torch.no_grad():
+                    prob_pt_qat = torch.sigmoid(raw(inp_t))[0].cpu().numpy()
+            else:
+                prob_pt_qat = prob_pt_fp32
         finally:
             raw.enable_qat(prev_qat)
 
@@ -2104,18 +2111,34 @@ if HAS_ML_DEPS:
         max_drift_ch2 = float(np.max(np.abs(prob_disk_ref[2] - prob_pt_fp32[2]))) if spec.out_channels >= 3 else 0.0
         mean_drift_ch2 = float(np.mean(np.abs(prob_disk_ref[2] - prob_pt_fp32[2]))) if spec.out_channels >= 3 else 0.0
         overall_max_drift = max(max_drift_ch0, max_drift_ch1, max_drift_ch2)
+        overall_mean_drift = max(mean_drift_ch0, mean_drift_ch1, mean_drift_ch2)
+        qat_reload_max_drift = float(np.max(np.abs(prob_disk_ref - prob_pt_qat)))
 
         print(
-            f"[CHECK] Disk-reload (quantMode={spec.quant_mode}) vs PyTorch FP32: "
-            f"ch0 max={max_drift_ch0:.6f} (mean={mean_drift_ch0:.6f}), "
-            f"ch1 max={max_drift_ch1:.6f} (mean={mean_drift_ch1:.6f}), "
-            f"ch2 max={max_drift_ch2:.6f} (mean={mean_drift_ch2:.6f})",
+            f"[CHECK] Disk-reload (quantMode={spec.quant_mode}) vs PyTorch QAT exact: max={qat_reload_max_drift:.6f} | "
+            f"vs PyTorch FP32: ch0 mean={mean_drift_ch0:.6f} (max={max_drift_ch0:.6f}), "
+            f"ch1 mean={mean_drift_ch1:.6f} (max={max_drift_ch1:.6f}), "
+            f"ch2 mean={mean_drift_ch2:.6f} (max={max_drift_ch2:.6f})",
             flush=True,
         )
-        if assert_max_drift is not None and overall_max_drift >= float(assert_max_drift):
-            raise AssertionError(
-                f"Quantized reload drift too high: overall_max_drift={overall_max_drift:.6f} >= {assert_max_drift}"
-            )
+        if assert_max_drift is not None:
+            if spec.quant_mode == 1:
+                # For W8A32 (INT8), verify BOTH:
+                #  1) Bit-exact export/reload parity vs PyTorch folded QAT (< assert_max_drift, typically < 1e-4)
+                #  2) Quantization fidelity mean probability drift vs unquantized FP32 (< 0.005, target < 0.003)
+                if qat_reload_max_drift >= float(assert_max_drift):
+                    raise AssertionError(
+                        f"W8A32 disk-reload vs PyTorch QAT mismatch: qat_reload_max_drift={qat_reload_max_drift:.6f} >= {assert_max_drift}"
+                    )
+                if overall_mean_drift >= 0.005:
+                    raise AssertionError(
+                        f"W8A32 quantization mean drift vs FP32 too high: overall_mean_drift={overall_mean_drift:.6f} >= 0.005"
+                    )
+            else:
+                if overall_max_drift >= float(assert_max_drift):
+                    raise AssertionError(
+                        f"FP16 reload drift too high: overall_max_drift={overall_max_drift:.6f} >= {assert_max_drift}"
+                    )
 
         step16 = spec.input_size // 16
         off16 = step16 // 2
@@ -2177,6 +2200,9 @@ if HAS_ML_DEPS:
                 "v4(5ch): ch0..2=RGB/255, ch3=v3HybridCavityTap, "
                 "ch4=cornerSafeGeodesic(closedDark3x3,2xBiPass,flankCap=36,tau=0.38*S)"
             ),
+            "w8a32ReloadMaxAbsDriftVsQat": round(qat_reload_max_drift, 6),
+            "w8a32ReloadMeanAbsDriftVsFp32": round(mean_drift_ch0, 6),
+            "w8a32ReloadOverallMeanAbsDriftVsFp32": round(overall_mean_drift, 6),
             "w8a32ReloadMaxAbsDriftVsFp32": round(max_drift_ch0, 6),
             "w8a32ReloadRimMaxAbsDriftVsFp32": round(max_drift_ch1, 6),
             "w8a32ReloadNeckMaxAbsDriftVsFp32": round(max_drift_ch2, 6),
@@ -2199,6 +2225,8 @@ if HAS_ML_DEPS:
             "bias_count": exp_b,
             "scale_count": exp_sc,
             "quant_mode": spec.quant_mode,
+            "w8a32_max_abs_drift_vs_qat": qat_reload_max_drift,
+            "w8a32_overall_mean_abs_drift": overall_mean_drift,
             "w8a32_max_abs_drift": max_drift_ch0,
             "w8a32_mean_abs_drift": mean_drift_ch0,
             "w8a32_rim_max_abs_drift": max_drift_ch1,
@@ -3449,10 +3477,20 @@ if HAS_ML_DEPS:
         pts_y = ys[::step].astype(np.float32)
         d1 = (pts_x - t1[0]) ** 2 + (pts_y - t1[1]) ** 2
         i2 = int(np.argmax(d1))
-        t2 = (float(pts_x[i2]), float(pts_y[i2]))
-        d2 = (pts_x - t2[0]) ** 2 + (pts_y - t2[1]) ** 2
+        far1 = (float(pts_x[i2]), float(pts_y[i2]))
+        d2 = (pts_x - far1[0]) ** 2 + (pts_y - far1[1]) ** 2
         i3 = int(np.argmax(d2))
-        t3 = (float(pts_x[i3]), float(pts_y[i3]))
+        far2 = (float(pts_x[i3]), float(pts_y[i3]))
+
+        # Pull Tap 2 & Tap 3 55% from center toward the two farthest axes (snapped into interior fg)
+        # so stratified taps span the main cavity cleanly instead of getting trapped in 2px speech-tail tips!
+        def _snap_fg(tx: float, ty: float) -> Tuple[float, float]:
+            dd = (pts_x - tx) ** 2 + (pts_y - ty) ** 2
+            ii = int(np.argmin(dd))
+            return float(pts_x[ii]), float(pts_y[ii])
+
+        t2 = _snap_fg(t1[0] + 0.55 * (far1[0] - t1[0]), t1[1] + 0.55 * (far1[1] - t1[1]))
+        t3 = _snap_fg(t1[0] + 0.55 * (far2[0] - t1[0]), t1[1] + 0.55 * (far2[1] - t1[1]))
 
         # Optional snap onto interior text strokes within small radius
         if crop_txt is not None and crop_txt.any():
@@ -4167,7 +4205,7 @@ if HAS_ML_DEPS:
             denom = pw.sum(dim=(1, 2, 3)) + tw.sum(dim=(1, 2, 3)) + 1.0
             return 1.0 - (2.0 * inter + 1.0) / denom
 
-        focal_st = _masked_focal(logits_f[:, 0:1], t_st, 1.0 + 0.8 * neg_4d)
+        focal_st = _masked_focal(logits_f[:, 0:1], t_st, 1.0 + 4.0 * inter_barrier.float() + 0.8 * neg_4d)
         dice_st = _masked_dice(probs[:, 0:1], t_st)
         hard_loss = 0.5 * focal_st + 0.5 * pos_mask * dice_st
 
@@ -4178,7 +4216,10 @@ if HAS_ML_DEPS:
             hard_loss = hard_loss + 0.45 * (0.5 * focal_rim + 0.5 * has_rim * dice_rim)
 
         if logits_f.shape[1] >= 3:
-            focal_neck = _masked_focal(logits_f[:, 2:3], t_neck, 1.0 + 5.0 * t_neck + 2.0 * neg_4d)
+            # Penalize false neck walls inside the bubble interior (`t_st * (1 - t_neck)`) so Stage-3 never splits intact bubbles!
+            focal_neck = _masked_focal(
+                logits_f[:, 2:3], t_neck, 1.0 + 2.5 * t_neck + 2.0 * t_st * (1.0 - t_neck) + 2.0 * neg_4d
+            )
             has_neck = ((t_neck * w_valid).sum(dim=(1, 2, 3)) > 0.5).float() * pos_mask
             dice_neck = _masked_dice(probs[:, 2:3], t_neck)
             hard_loss = hard_loss + 0.45 * (0.5 * focal_neck + 0.5 * has_neck * dice_neck)
@@ -4199,7 +4240,7 @@ if HAS_ML_DEPS:
             dil = F.max_pool2d(t_st, 3, 1, 1)
             ero = -F.max_pool2d(-t_st, 3, 1, 1)
             bd3 = (dil - ero).clamp(0.0, 1.0)
-            bw = (1.0 + 3.0 * bd3 + 6.0 * inter_barrier.float() + 4.0 * t_neck + 0.8 * neg_4d) * w_valid
+            bw = (1.0 + 3.0 * bd3 + 8.0 * inter_barrier.float() + 3.0 * t_neck + 0.8 * neg_4d) * w_valid
 
         bd_bce = (F.binary_cross_entropy_with_logits(logits_f[:, 0:1], t_st, reduction="none") * bw).sum(dim=(1, 2, 3)) / w_norm
         aux_bce = (
@@ -4306,14 +4347,22 @@ if HAS_ML_DEPS:
 
         k3 = np.ones((3, 3), dtype=np.uint8)
         wall_dil = cv2.dilate(wall, k3)
-        fg_cut = (fg & (1 - wall_dil)).astype(np.uint8)
-        if not fg_cut.any():
-            return fg, prob_sticker.astype(np.float32)
-
         s_ratio = float(min(h, w)) / 256.0
         seed_r = round_half_up(22.0 * s_ratio)
         itx = max(0, min(w - 1, round_half_up(tx)))
         ity = max(0, min(h - 1, round_half_up(ty)))
+        # Match C++17 Stage-3 barrier protection: never erase pixels within r <= 3px of tap!
+        py0, py1 = max(0, ity - 3), min(h, ity + 4)
+        px0, px1 = max(0, itx - 3), min(w, itx + 4)
+        for yy_p in range(py0, py1):
+            dy_p = yy_p - ity
+            for xx_p in range(px0, px1):
+                dx_p = xx_p - itx
+                if dx_p * dx_p + dy_p * dy_p <= 9:
+                    wall_dil[yy_p, xx_p] = 0
+        fg_cut = (fg & (1 - wall_dil)).astype(np.uint8)
+        if not fg_cut.any():
+            return fg, prob_sticker.astype(np.float32)
 
         y0, y1 = max(0, ity - seed_r), min(h, ity + seed_r + 1)
         x0, x1 = max(0, itx - seed_r), min(w, itx + seed_r + 1)
@@ -4435,16 +4484,18 @@ if HAS_ML_DEPS:
         def _wrap(ds: Dataset) -> Dataset:
             return FiveChWrapperDataset(ds, in_channels=in_channels) if in_channels == 5 else ds
 
-        nw = max(0, min(2, int(num_workers)))
+        nw = max(0, min(6, int(num_workers)))
         wfn = _worker_init_v4 if nw > 0 else None
+        pin = bool(torch.cuda.is_available())
+        val_bs = max(int(batch_size), 64 if pin else int(batch_size))
         return {
-            "gold": DataLoader(gold_ds, batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "coarse": DataLoader(_wrap(coarse_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "ood": DataLoader(_wrap(ood_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "tap": DataLoader(_wrap(tap_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "exp": DataLoader(_wrap(exp_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "blk": DataLoader(_wrap(blk_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
-            "t45": DataLoader(_wrap(t45_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "gold": DataLoader(gold_ds, batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "coarse": DataLoader(_wrap(coarse_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "ood": DataLoader(_wrap(ood_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "tap": DataLoader(_wrap(tap_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "exp": DataLoader(_wrap(exp_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "blk": DataLoader(_wrap(blk_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
+            "t45": DataLoader(_wrap(t45_base), batch_size=val_bs, shuffle=False, num_workers=nw, pin_memory=pin, worker_init_fn=wfn),
         }
 
     def evaluate_full_v4_suite(
@@ -4585,6 +4636,9 @@ if HAS_ML_DEPS:
 
         best_score = -1e9
         best_metrics: Dict[str, Any] = {}
+        best_qat_score = -1e9
+        best_qat_metrics: Dict[str, Any] = {}
+        qat_ckpt_path = work_dir / "best_ema_v4_qat.pt"
         history: List[Dict[str, Any]] = []
         global_step = 0
         t_start = time.time()
@@ -4687,39 +4741,52 @@ if HAS_ML_DEPS:
             if eval_full:
                 print(
                     f"[STUDENT Ep {ep:02d}/{epochs} qat={int(model.qat_enabled)}] loss={ep_rec['train_loss']:.4f} | "
-                    f"Gold={ep_m['gold_val_miou']:.4f} Coarse={ep_m['coarse_val_miou']:.4f} "
+                    f"Gold={ep_m['gold_val_miou']:.4f} (real={ep_m['gold_val_real_miou']:.4f}, proc={ep_m['gold_val_proc_miou']:.4f}) "
+                    f"Coarse={ep_m['coarse_val_miou']:.4f} "
                     f"expRim={ep_m['val_explosion_rim_recall']:.4f} blkUni={ep_m['val_black_bg_uniflash_iou']:.4f} "
                     f"leak45={ep_m['val_45deg_touching_1to2px_leak']:.2f}px hair={ep_m['val_explosion_touching_hair_leak']:.4f} "
                     f"oodS3={ep_m['val_neg_ood_stage3_fp_rate']:.4f} score={ep_m['selection_score']:.4f} ({ep_rec['elapsed_sec']}s)",
                     flush=True,
                 )
+                ckpt_payload = {
+                    "state_dict": ema_model.state_dict(),
+                    "spec": spec.to_header_dict(),
+                    "input_size": spec.input_size,
+                    "epoch": ep,
+                    "qat_active": bool(ema_model.qat_enabled),
+                    "metrics": dict(ep_rec),
+                }
                 if ep_m["selection_score"] > best_score:
                     best_score = ep_m["selection_score"]
                     best_metrics = dict(ep_rec)
-                    torch.save(
-                        {
-                            "state_dict": ema_model.state_dict(),
-                            "spec": spec.to_header_dict(),
-                            "input_size": spec.input_size,
-                            "epoch": ep,
-                            "qat_active": bool(ema_model.qat_enabled),
-                            "metrics": best_metrics,
-                        },
-                        ckpt_path,
-                    )
+                    torch.save(ckpt_payload, ckpt_path)
+                if model.qat_enabled and ep_m["selection_score"] > best_qat_score:
+                    best_qat_score = ep_m["selection_score"]
+                    best_qat_metrics = dict(ep_rec)
+                    torch.save(ckpt_payload, qat_ckpt_path)
             else:
                 print(
                     f"[STUDENT Ep {ep:02d}/{epochs}] loss={ep_rec['train_loss']:.4f} | "
-                    f"Gold={ep_m['gold_val_miou']:.4f} ({ep_rec['elapsed_sec']}s)",
+                    f"Gold={ep_m['gold_val_miou']:.4f} (real={ep_m['gold_val_real_miou']:.4f}, proc={ep_m['gold_val_proc_miou']:.4f}) ({ep_rec['elapsed_sec']}s)",
                     flush=True,
                 )
 
-        # Reload best EMA, recalibrate BN stats, and export bit-exact W8A32 .mabm + golden JSON
-        if ckpt_path.is_file():
-            best_ckpt = _torch_load_trusted(ckpt_path, map_location=device)
+        # Reload best QAT EMA checkpoint when W8A32 QAT ran (never silently revert to pre-QAT weights!),
+        # then recalibrate BN stats WITH QAT active so running_mean/var match exact INT8 folded weights.
+        chosen_ckpt_path = qat_ckpt_path if (spec.quant_mode == 1 and qat_epochs > 0 and qat_ckpt_path.is_file()) else ckpt_path
+        if chosen_ckpt_path == qat_ckpt_path and best_qat_metrics:
+            best_score = best_qat_score
+            best_metrics = dict(best_qat_metrics)
+        if chosen_ckpt_path.is_file():
+            best_ckpt = _torch_load_trusted(chosen_ckpt_path, map_location=device)
             ema_model.load_state_dict(best_ckpt["state_dict"])
+            print(
+                f"==> [EXPORT] Selected checkpoint {chosen_ckpt_path.name} (ep={best_ckpt.get('epoch')}, "
+                f"qat={best_ckpt.get('qat_active')}, score={best_score:.4f})",
+                flush=True,
+            )
 
-        ema_model.enable_qat(False)
+        ema_model.enable_qat(spec.quant_mode == 1 and qat_epochs > 0)
         ema_model = ema_model.to(memory_format=torch.contiguous_format)
         v3.recalibrate_bn_stats(ema_model, train_loader, device, max_batches=40)
         bn_recalibrated = True
@@ -4729,6 +4796,7 @@ if HAS_ML_DEPS:
                 "spec": spec.to_header_dict(),
                 "input_size": spec.input_size,
                 "bn_recalibrated": bn_recalibrated,
+                "qat_active": bool(ema_model.qat_enabled),
                 "metrics": best_metrics,
             },
             ckpt_path,

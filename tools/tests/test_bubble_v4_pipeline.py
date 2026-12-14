@@ -504,7 +504,8 @@ class TestPyTorchV4FullEndToEnd(unittest.TestCase):
             out_g = Path(td) / "manga-bubble-mask-golden.json"
             info = v4.export_mabm_v4_and_golden(model, out_m, out_g, assert_max_drift=0.015)
             self.assertEqual(info["mabm_bytes"], 588078)
-            self.assertLess(info["w8a32_overall_max_abs_drift"], 0.015)
+            self.assertLess(info["w8a32_max_abs_drift_vs_qat"], 0.015)
+            self.assertLess(info["w8a32_overall_mean_abs_drift"], 0.005)
 
             # Verify LoadedMabmV4Module matches run_mabm_v4_disk_reference_forward closely
             inp5, _ = v4.build_analytic_golden_input_v4(spec.input_size, spec.in_channels)
