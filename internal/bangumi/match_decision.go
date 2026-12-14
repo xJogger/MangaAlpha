@@ -62,6 +62,9 @@ type headBCandidateMetrics struct {
 	partMatched              bool
 	sequelGenConflict        bool
 	spinoffParentSwallow     bool
+	subtitleParentHijack     bool
+	subtitleInfixHit         bool
+	soloCreatorExact         bool
 	authorMatched            bool
 	authorExact              bool
 	matchedQACount           int
@@ -141,6 +144,7 @@ func computeHeadBCandidateMetrics(
 	qPart := extractQueryExplicitPartNumber(query)
 	qSeqGen, qSeqBase := extractQueryTrailingSequelGen(query)
 	spCtx := analyzeSpinoffQuery(query)
+	subCtx := analyzeSubtitleQuery(query)
 
 	metrics := make([]headBCandidateMetrics, n)
 	rawBases := make([]float64, n)
@@ -397,7 +401,7 @@ func computeHeadBCandidateMetrics(
 			if k := NormalizeMatchKey(an); len([]rune(k)) >= 2 {
 				cAuthorRaw = append(cAuthorRaw, an)
 				cAuthorKeys = appendUniqueText(cAuthorKeys, k)
-				if matchPublisher(an) == "" {
+				if matchPublisher(an) == "" && !nonCreatorCreditRe.MatchString(ToSimplified(an)) {
 					hasRealCA = true
 				}
 			}
@@ -405,7 +409,7 @@ func computeHeadBCandidateMetrics(
 				if k := NormalizeMatchKey(part); len([]rune(k)) >= 2 {
 					cAuthorRaw = append(cAuthorRaw, part)
 					cAuthorKeys = appendUniqueText(cAuthorKeys, k)
-					if matchPublisher(part) == "" {
+					if matchPublisher(part) == "" && !nonCreatorCreditRe.MatchString(ToSimplified(part)) {
 						hasRealCA = true
 					}
 				}
@@ -539,14 +543,22 @@ func computeHeadBCandidateMetrics(
 		qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 		qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
 		candTitleComb := ToSimplified(cand.NameCN + " " + cand.Name)
+		candAliasTitleComb := candTitleComb
+		for _, alt := range cand.AlternateTitles {
+			if strings.TrimSpace(alt.Title) != "" {
+				candAliasTitleComb += " " + ToSimplified(alt.Title)
+			}
+		}
 		candAllFams := extractHighSpecEditionFamilies(candTitleComb)
+		candAliasFams := extractHighSpecEditionFamilies(candAliasTitleComb)
 		candStructuralFams, candHasColor := splitEditionFamilies(candAllFams)
+		candAliasStructuralFams, candAliasHasColor := splitEditionFamilies(candAliasFams)
 		candHasEd := len(candStructuralFams) > 0 || reHeadBEditionSimp.MatchString(candTitleComb)
 		edCompat := 0.0
 		switch {
 		case len(qStructuralFams) > 0:
 			switch {
-			case sharesEditionFamily(qStructuralFams, candStructuralFams):
+			case sharesEditionFamily(qStructuralFams, candStructuralFams) || sharesEditionFamily(qStructuralFams, candAliasStructuralFams):
 				edCompat = 1.0
 			case candHasEd:
 				edCompat = -1.0
@@ -555,7 +567,7 @@ func computeHeadBCandidateMetrics(
 			}
 		case qHasColor:
 			switch {
-			case candHasColor && !candHasEd:
+			case (candHasColor || candAliasHasColor) && !candHasEd:
 				edCompat = 1.0
 			case candHasEd:
 				edCompat = -0.5
@@ -686,6 +698,21 @@ func computeHeadBCandidateMetrics(
 		sequelGenConflict := qSeqGen >= 2 && !candidateHasSequelGen(cand, qSeqGen) && !candidateIsOmnibusCollection(cand) &&
 			!(isExact && candidateIsDistinctSubtitleFromSequelBase(cand, qSeqBase))
 		spinoffParentSwallow := spCtx.hasSpinoff && candidateIsSpinoffParentSwallow(spCtx, cand)
+		subtitleParentHijack := !partMatched && candidateIsSubtitleParentHijack(subCtx, cand)
+		subtitleInfixHit := false
+		if !subtitleParentHijack && subCtx.subHanKey != "" {
+			if subSc, subStemHit, subRec := subtitleInfixMatchScore(subCtx, cand); subStemHit && subRec >= 0.60 {
+				subtitleInfixHit = true
+				if subSc > bestTitle {
+					bestTitle = subSc
+					matchedViaLCP = false
+					matchedLCPCrossS = false
+				}
+				if adjF1 := 0.72 + 0.20*subRec; adjF1 > bestF1 {
+					bestF1 = adjF1
+				}
+			}
+		}
 
 		effEp := 0
 		if cand.TotalEpisodes != nil && *cand.TotalEpisodes > 0 {
@@ -734,6 +761,9 @@ func computeHeadBCandidateMetrics(
 		if spinoffParentSwallow {
 			rawBase -= 0.30
 		}
+		if subtitleParentHijack {
+			rawBase -= 0.30
+		}
 
 		tierNorm := recallTierNorm(hit.RecallTier)
 
@@ -770,7 +800,7 @@ func computeHeadBCandidateMetrics(
 		f[31] = float32(tierNorm)
 
 		// Rule score & breakdown
-		ruleScore, breakdown := ScoreCandidateDetailed(query, cand, targetIsOneShot)
+		ruleScore, breakdown := scoreCandidateDetailedWithSubCtx(query, subCtx, cand, targetIsOneShot)
 		if ruleScore == 0 && cand.Confidence > 0 {
 			ruleScore = cand.Confidence
 			if cand.Breakdown != nil {
@@ -831,6 +861,17 @@ func computeHeadBCandidateMetrics(
 		m.partMatched = partMatched
 		m.sequelGenConflict = sequelGenConflict
 		m.spinoffParentSwallow = spinoffParentSwallow
+		m.subtitleParentHijack = subtitleParentHijack
+		m.subtitleInfixHit = subtitleInfixHit
+		if authFuzzy > 0.5 && len(effQAuthors) > 0 {
+			qaRaws := make([]string, len(effQAuthors))
+			for qi, qa := range effQAuthors {
+				qaRaws[qi] = qa.raw
+			}
+			if mc, tc := candidateRealCreatorMatchPrecision(qaRaws, cand); tc > 0 && mc == tc {
+				m.soloCreatorExact = true
+			}
+		}
 		m.authorMatched = authFuzzy > 0.5
 		m.authorExact = authExact > 0.5
 		m.matchedQACount = matchedQA
@@ -866,7 +907,8 @@ func computeHeadBCandidateMetrics(
 				!c.authorMismatch &&
 				!c.partConflict &&
 				!c.sequelGenConflict &&
-				!c.spinoffParentSwallow {
+				!c.spinoffParentSwallow &&
+				!c.subtitleParentHijack {
 				hasCompatVolCompetitor = true
 				break
 			}
@@ -944,6 +986,9 @@ func computeHeadBCandidateMetrics(
 		if m.partMatched && m.platCompat >= 0 {
 			unclampedAdj += 0.08
 		}
+		if m.soloCreatorExact && m.platCompat >= 0 {
+			unclampedAdj += 0.04
+		}
 
 		// Hard guard against:
 		// 1) Explicit author conflict on short titles (<=3 runes) or derived/split non-primary aliases
@@ -951,10 +996,10 @@ func computeHeadBCandidateMetrics(
 		//    Romaji-vs-Kana author spelling variants when exactCnt == 1),
 		// 2) Ultra-short weak split-alias fragments without author corroboration, and
 		// 3) Explicit multi-part conflict, sequel generation conflict, symmetric [N完] reverse
-		//    overflow, and spin-off parent-swallow guards.
+		//    overflow, spin-off parent-swallow, and subtitle/generation-prefix parent-hijack guards.
 		authorConflictHardCap := m.authorMismatch && (m.matchedQKLen <= 3 || !m.isExact || m.matchedViaSplitAlias)
 		weakSplitNoAuthorCap := m.matchedViaWeakSplitAlias && !m.authorMatched
-		hasStructuralVeto := m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap
+		hasStructuralVeto := m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap
 
 		// Author-corroborated prefix-inclusion / LCP spin-off / explicit part-match floors
 		// (only when zero structural/volume veto exists).
@@ -985,6 +1030,17 @@ func computeHeadBCandidateMetrics(
 					prefixAuthorFloor = 0.80
 				}
 			}
+			// Genuine cross-infix sub-series floor: candidate matches BOTH parent Stem (incl.
+			// distinct Latin acronym) and >=60% of SubTitle Han chars (with の->之) + author match.
+			if m.subtitleInfixHit && m.authorMatched {
+				sf := 0.86
+				if m.volFullMatch {
+					sf = 0.88
+				}
+				if sf > prefixAuthorFloor {
+					prefixAuthorFloor = sf
+				}
+			}
 		}
 
 		applyStructuralCaps := func(val float64) float64 {
@@ -998,7 +1054,7 @@ func computeHeadBCandidateMetrics(
 					val = min(val, 0.56)
 				}
 			}
-			if m.spinoffParentSwallow {
+			if m.spinoffParentSwallow || m.subtitleParentHijack {
 				val = min(val, 0.62)
 			}
 			if m.completeTooSmallForCand {
@@ -1064,7 +1120,7 @@ func computeHeadBCandidateMetrics(
 				m.sortKey = unclampedAdj + 0.45*sortProb + edSortDelta
 				if m.partConflict {
 					m.sortKey = m.finalConf - 1.0
-				} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
+				} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
 					m.sortKey = min(m.sortKey, m.finalConf) - 0.5
 				} else if authorConflictHardCap || weakSplitNoAuthorCap {
 					m.sortKey = min(m.sortKey, m.finalConf)
@@ -1085,7 +1141,7 @@ func computeHeadBCandidateMetrics(
 			}
 			if m.volOverflowElim || m.partConflict {
 				m.sortKey = m.finalConf - 1.0
-			} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
+			} else if m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
 				m.sortKey = min(unclampedAdj, m.finalConf) - 0.5
 			} else if authorConflictHardCap || weakSplitNoAuthorCap {
 				m.sortKey = min(unclampedAdj, m.finalConf)
@@ -1199,11 +1255,11 @@ func EvaluateOfflineMatch(
 	}
 
 	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
-	// structural part/sequel/complete-volume/spinoff vetoes, or cross-media conflict).
+	// structural part/sequel/complete-volume/spinoff/subtitle vetoes, or cross-media conflict).
 	hasCleanExact := false
 	for _, m := range metrics {
 		if !m.volOverflowElim && !m.partConflict && !m.sequelGenConflict &&
-			!m.completeTooSmallForCand && !m.spinoffParentSwallow &&
+			!m.completeTooSmallForCand && !m.spinoffParentSwallow && !m.subtitleParentHijack &&
 			m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
 			hasCleanExact = true
 			break
@@ -1212,7 +1268,7 @@ func EvaluateOfflineMatch(
 	var qualifiedHomonyms []headBCandidateMetrics
 	for _, m := range metrics {
 		if m.volOverflowElim || m.partConflict || m.sequelGenConflict ||
-			m.completeTooSmallForCand || m.spinoffParentSwallow ||
+			m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack ||
 			!m.isExact || m.platCompat < 0 {
 			continue
 		}
@@ -1275,7 +1331,7 @@ func EvaluateOfflineMatch(
 }
 
 func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
-	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.lcpUnverifiedCap {
+	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap {
 		return false
 	}
 	if m.matchedViaWeakSplitAlias && !m.authorMatched {

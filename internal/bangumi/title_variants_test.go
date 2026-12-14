@@ -689,3 +689,221 @@ func TestOpusReviewEdgeCasesSiblingLCPChapterBackfillAndReeditionComplete(t *tes
 		}
 	})
 }
+
+func TestSubtitleAndGenerationPrefixAntiHijackGuard(t *testing.T) {
+	t.Parallel()
+	eng := DefaultMicroEngine()
+	vol25 := 25
+	vol28 := 28
+	vol16 := 16
+	vol11 := 11
+	vol31 := 31
+	vol23 := 23
+	vol18 := 18
+	vol20 := 20
+	vol27 := 27
+	vol10 := 10
+	vol14 := 14
+
+	// 1. Latin acronym core + subtitle with "的": matches genuine sub-series ("XYZ遗落星城"), caps parent ("特训导师XYZ") <= 0.62
+	t.Run("acronym stem + subtitle matches independent sub-series and blocks parent hijack", func(t *testing.T) {
+		candParent := SubjectCandidate{
+			ID: 87001, Platform: PlatformComic, IsSeries: true,
+			Name: "XYZ", NameCN: "特训导师XYZ", Status: "ENDED", TotalVolumes: &vol25,
+			Authors: []database.Author{{Name: "虚构藤泽"}},
+		}
+		candSub := SubjectCandidate{
+			ID: 87002, Platform: PlatformComic, IsSeries: true,
+			Name: "XYZ パラダイス", NameCN: "XYZ遗落星城", Status: "ONGOING",
+			Authors: []database.Author{{Name: "虚构藤泽"}},
+		}
+		for _, raw := range []string{
+			"[特训导师XYZ‧遗落的星城][虚构藤泽][Vol.01-Vol.18][东立]",
+			"[虚构藤泽][特训导师XYZ 遗落的星城][东立][20未]",
+		} {
+			q := ParseSeriesHybrid(raw, raw)
+			if q.Candidates[0] == "特训导师XYZ" {
+				t.Fatalf("Head A must not promote truncated bare stem ahead of full subtitle title: %q", q.Candidates)
+			}
+			out := EvaluateOfflineMatch(raw, q, []SearchHit{
+				{Candidate: candParent, RecallTier: RecallTierPrefix},
+				{Candidate: candSub, RecallTier: RecallTierAuthor},
+			}, false, SeriesVolumeProbe{TotalFiles: 18, NetVolumeCount: 18}, nil, eng)
+			if out.Decision != MatchDecisionMatched || out.Metadata.SubjectID != 87002 || out.BestConfidence < 0.85 {
+				t.Fatalf("%s: expected sub-series 87002 >= 0.85, got %+v", raw, out)
+			}
+			for _, c := range out.TopCandidates {
+				if c.ID == 87001 && c.Confidence > 0.62 {
+					t.Fatalf("%s: bare parent 87001 must be capped <= 0.62, got %.3f", raw, c.Confidence)
+				}
+			}
+		}
+	})
+
+	// 2. Cross-English-infix sequel + solo-author vs co-authored spin-off precision tie-break (16-vol & chapter subfolder)
+	t.Run("cross-English-infix sequel beats bare parent and co-authored spin-off via solo precision & volumes", func(t *testing.T) {
+		candParent := SubjectCandidate{
+			ID: 87010, Platform: PlatformComic, IsSeries: true,
+			Name: "星辰斗士", NameCN: "星辰斗士", Status: "ENDED", TotalVolumes: &vol28,
+			Authors: []database.Author{{Name: "虚构车田"}},
+		}
+		candSolo := SubjectCandidate{
+			ID: 87011, Platform: PlatformComic, IsSeries: true,
+			Name: "星辰斗士 NEXT ERA 冥界神话", NameCN: "星辰斗士 NEXT ERA 冥界神话", Status: "ENDED", TotalVolumes: &vol16, Rank: 9800,
+			Authors: []database.Author{{Name: "虚构车田"}, {Name: "周刊少年Champion"}},
+		}
+		candCoAuth := SubjectCandidate{
+			ID: 87012, Platform: PlatformComic, IsSeries: true,
+			Name: "星辰斗士 LOST CANVAS 冥界神话", NameCN: "星辰斗士 LOST CANVAS 冥界神话", Status: "ENDED", TotalVolumes: &vol25, Rank: 2500,
+			Authors: []database.Author{{Name: "虚构车田"}, {Name: "虚构手代木"}, {Name: "周刊少年Champion"}},
+		}
+		hits := []SearchHit{
+			{Candidate: candParent, RecallTier: RecallTierAuthor},
+			{Candidate: candCoAuth, RecallTier: RecallTierAuthor},
+			{Candidate: candSolo, RecallTier: RecallTierAuthor},
+		}
+		// 1-16卷 subfolder
+		qVol := ParseSeriesHybrid("1-16卷", "合集/[虚构车田][星辰斗士 冥界神话][16卷+142-223话完]/1-16卷")
+		outVol := EvaluateOfflineMatch("1-16卷", qVol, hits, false, SeriesVolumeProbe{TotalFiles: 16, NetVolumeCount: 16}, nil, eng)
+		if outVol.Decision != MatchDecisionMatched || outVol.Metadata.SubjectID != 87011 || outVol.BestConfidence < 0.85 {
+			t.Fatalf("1-16卷 subfolder expected solo sequel 87011 >= 0.85, got %+v", outVol)
+		}
+		// 142-223话 chapter subfolder (no volume count -> solo-author precision wins)
+		qCh := ParseSeriesHybrid("142-223话", "合集/[虚构车田][星辰斗士 冥界神话][16卷+142-223话完]/142-223话")
+		outCh := EvaluateOfflineMatch("142-223话", qCh, hits, false, SeriesVolumeProbe{TotalFiles: 82, IsChapterMode: true, MaxChapter: 223}, nil, eng)
+		if outCh.Decision != MatchDecisionMatched || outCh.Metadata.SubjectID != 87011 || outCh.BestConfidence < 0.85 {
+			t.Fatalf("142-223话 chapter subfolder expected solo sequel 87011 >= 0.85, got %+v", outCh)
+		}
+	})
+
+	// 3. Japanese connecting particle の folded to 之 aligns subtitle cleanly ("解印之章" <-> "解印の章")
+	t.Run("Japanese の->之 alignment matches sub-series and blocks bare parent", func(t *testing.T) {
+		candParent := SubjectCandidate{
+			ID: 87020, Platform: PlatformComic, IsSeries: true,
+			Name: "まもって星月守护!", NameCN: "星月守护！", Status: "ENDED", TotalVolumes: &vol11,
+			Authors: []database.Author{{Name: "虚构樱野"}},
+		}
+		candSub := SubjectCandidate{
+			ID: 87021, Platform: PlatformComic, IsSeries: true,
+			Name: "まもって星月守护！ 解印の章", NameCN: "", Status: "ONGOING",
+			Authors: []database.Author{{Name: "虚构樱野"}},
+		}
+		raw := "[星月守护！解印之章][虚构樱野][Vol.01-Vol.02]"
+		q := ParseSeriesHybrid(raw, raw)
+		out := EvaluateOfflineMatch(raw, q, []SearchHit{
+			{Candidate: candParent, RecallTier: RecallTierAuthor},
+			{Candidate: candSub, RecallTier: RecallTierFTS},
+		}, false, SeriesVolumeProbe{TotalFiles: 2, NetVolumeCount: 2}, nil, eng)
+		if out.Decision != MatchDecisionMatched || out.Metadata.SubjectID != 87021 || out.BestConfidence < 0.85 {
+			t.Fatalf("expected の->之 sub-series 87021 >= 0.85, got %+v", out)
+		}
+	})
+
+	// 4-8. Five unindexed generation-prefix / arc-suffix / subtitle sequels MUST stay unmatched <= 0.62
+	t.Run("generation-prefix and unindexed arc/subtitle sequels stay unmatched <= 0.62", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			raw   string
+			cands []SubjectCandidate
+			probe SeriesVolumeProbe
+		}{
+			{
+				name: "exclamation generation prefix blocks bare parent and wrong-prefix sibling",
+				raw:  "[活力!闹剧一家][虚构浜冈][Vol.01-Vol.23]",
+				cands: []SubjectCandidate{
+					{ID: 87030, Platform: PlatformComic, IsSeries: true, Name: "闹剧一家", NameCN: "闹剧一家", Status: "ENDED", TotalVolumes: &vol31, Authors: []database.Author{{Name: "虚构浜冈"}}},
+					{ID: 87031, Platform: PlatformComic, IsSeries: true, Name: "元初！闹剧一家", NameCN: "元初！闹剧一家", Status: "ENDED", TotalVolumes: &vol28, Authors: []database.Author{{Name: "虚构浜冈"}}},
+				},
+				probe: SeriesVolumeProbe{TotalFiles: 23, NetVolumeCount: 23},
+			},
+			{
+				name: "Head A truncation guard + 之卷 arc suffix blocks bare parent",
+				raw:  "[幻兽图鉴 星影之卷][虚构小西]",
+				cands: []SubjectCandidate{
+					{ID: 87032, Platform: PlatformComic, IsSeries: true, Name: "幻兽图鉴", NameCN: "幻兽图鉴", Status: "ENDED", TotalVolumes: &vol23, Authors: []database.Author{{Name: "虚构小西"}}},
+				},
+				probe: SeriesVolumeProbe{TotalFiles: 2, NetVolumeCount: 2},
+			},
+			{
+				name: "independent 完结篇 sequel blocks bare parent",
+				raw:  "[新‧暗影行者 完结篇][虚构黑丸、虚构夏原]",
+				cands: []SubjectCandidate{
+					{ID: 87033, Platform: PlatformComic, IsSeries: true, Name: "新暗影行者", NameCN: "新暗影行者", Status: "ENDED", TotalVolumes: &vol18, Authors: []database.Author{{Name: "虚构黑丸"}, {Name: "虚构夏原"}}},
+				},
+				probe: SeriesVolumeProbe{TotalFiles: 4, NetVolumeCount: 4},
+			},
+			{
+				name: "unseparated CJK 篇 arc suffix blocks bare parent",
+				raw:  "[深渊王女幻梦篇][虚构光永]",
+				cands: []SubjectCandidate{
+					{ID: 87034, Platform: PlatformComic, IsSeries: true, Name: "深渊王女", NameCN: "深渊王女", Status: "ENDED", TotalVolumes: &vol20, Authors: []database.Author{{Name: "虚构光永"}}},
+				},
+				probe: SeriesVolumeProbe{TotalFiles: 2, NetVolumeCount: 2},
+			},
+			{
+				name: "unindexed movie/arc subtitle blocks both 27-vol and 0-vol parent entries",
+				raw:  "[虚构荒川][炼金战记 星穹的征服者][1-2End]",
+				cands: []SubjectCandidate{
+					{ID: 87035, Platform: PlatformComic, IsSeries: true, Name: "炼金战记", NameCN: "炼金战记", Status: "ENDED", TotalVolumes: &vol27, Authors: []database.Author{{Name: "虚构荒川"}}},
+					{ID: 87036, Platform: PlatformComic, IsSeries: true, Name: "炼金战记 竖屏彩版", NameCN: "炼金战记", Status: "ENDED", Authors: []database.Author{{Name: "虚构荒川"}}},
+				},
+				probe: SeriesVolumeProbe{TotalFiles: 2, NetVolumeCount: 2},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				q := ParseSeriesHybrid(tc.raw, tc.raw)
+				hits := make([]SearchHit, len(tc.cands))
+				for i, c := range tc.cands {
+					hits[i] = SearchHit{Candidate: c, RecallTier: RecallTierAuthor}
+				}
+				for _, e := range []*MicroEngine{nil, eng} {
+					out := EvaluateOfflineMatch(tc.raw, q, hits, false, tc.probe, nil, e)
+					if out.Decision != MatchDecisionUnmatched || out.BestConfidence > 0.62 {
+						t.Fatalf("%s (eng=%v): expected unmatched <= 0.62, got %s %.3f (top=%+v)", tc.name, e != nil, out.Decision, out.BestConfidence, out.TopCandidates)
+					}
+				}
+			})
+		}
+	})
+
+	// Non-regression guards: bilingual alias pairs, English+Chinese translations, symmetric cover taglines,
+	// edition alias matching (典藏版 on 新装版), and publisher-only Bangumi Authors not causing false authorMismatch.
+	t.Run("non-regression on bilingual aliases, cover taglines, edition aliases, and publisher-only entries", func(t *testing.T) {
+		// 1. Regional bilingual alias pair ("钢甲女警 钢甲女刑警") stays matched
+		qReg := ParseSeriesHybrid("[虚构结城][钢甲女警 钢甲女刑警][20完]", "[虚构结城][钢甲女警 钢甲女刑警][20完]")
+		cReg := SubjectCandidate{ID: 87040, Platform: PlatformComic, IsSeries: true, Name: "钢甲女警", NameCN: "钢甲女警", Status: "ENDED", TotalVolumes: &vol20, Authors: []database.Author{{Name: "虚构结城"}}}
+		if out := EvaluateOfflineMatch(qReg.Raw, qReg, []SearchHit{{Candidate: cReg, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{}, nil, eng); out.Decision != MatchDecisionMatched {
+			t.Fatalf("regional alias pair regressed: %+v", out)
+		}
+
+		// 2. English + Chinese bilingual title ("KAZE~疾风") stays matched
+		qBi := ParseSeriesHybrid("[虚构猿渡][KAZE~疾风][4完]", "[虚构猿渡][KAZE~疾风][4完]")
+		cBi := SubjectCandidate{ID: 87041, Platform: PlatformComic, IsSeries: true, Name: "KAZE", NameCN: "KAZE", Status: "ENDED", Authors: []database.Author{{Name: "虚构猿渡"}}}
+		if out := EvaluateOfflineMatch(qBi.Raw, qBi, []SearchHit{{Candidate: cBi, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{}, nil, eng); out.Decision != MatchDecisionMatched {
+			t.Fatalf("English+Chinese bilingual title regressed: %+v", out)
+		}
+
+		// 3. Symmetric publisher cover tagline ("虚构剑神-天启剑魂-") stays matched
+		qTag := ParseSeriesHybrid("[虚构渡濑][虚构剑神-天启剑魂-][1-16未]", "[虚构渡濑][虚构剑神-天启剑魂-][1-16未]")
+		cTag := SubjectCandidate{ID: 87042, Platform: PlatformComic, IsSeries: true, Name: "虚构剑神", NameCN: "虚构剑神", Status: "ENDED", TotalVolumes: &vol25, Authors: []database.Author{{Name: "虚构渡濑"}}}
+		if out := EvaluateOfflineMatch(qTag.Raw, qTag, []SearchHit{{Candidate: cTag, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{TotalFiles: 16, NetVolumeCount: 16}, nil, eng); out.Decision != MatchDecisionMatched {
+			t.Fatalf("symmetric cover tagline regressed: %+v", out)
+		}
+
+		// 4. Edition alias alignment: "海滨纪行 典藏版" matches 10-vol "海滨纪行 新装版" carrying alias "典藏版" over 14-vol plain edition
+		qEd := ParseSeriesHybrid("[虚构芦奈野][海滨纪行 典藏版][Vol.01-Vol.10END]", "[虚构芦奈野][海滨纪行 典藏版][Vol.01-Vol.10END]")
+		cEdPlain := SubjectCandidate{ID: 87043, Platform: PlatformComic, IsSeries: true, Name: "海滨纪行", NameCN: "海滨纪行", Status: "ENDED", TotalVolumes: &vol14, Authors: []database.Author{{Name: "虚构芦奈野"}}}
+		cEdNew := SubjectCandidate{ID: 87044, Platform: PlatformComic, IsSeries: true, Name: "海滨纪行 新装版", NameCN: "海滨纪行 新装版", Status: "ONGOING", TotalVolumes: &vol10, Authors: []database.Author{{Name: "虚构芦奈野"}}, AlternateTitles: []database.AlternateTitle{{Label: "版本名", Title: "海滨纪行 典藏版"}}}
+		if out := EvaluateOfflineMatch(qEd.Raw, qEd, []SearchHit{{Candidate: cEdPlain, RecallTier: RecallTierExact}, {Candidate: cEdNew, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{TotalFiles: 10, NetVolumeCount: 10}, nil, eng); out.Decision != MatchDecisionMatched || out.Metadata.SubjectID != 87044 {
+			t.Fatalf("edition alias 典藏版 expected 87044 over 87043, got %+v", out)
+		}
+
+		// 5. Publisher-only Bangumi Authors entry ("某出版") must NOT trigger false authorMismatch
+		qPubOnly := ParseSeriesHybrid("[侠客行──九真谱（二版）][虚构麦人]", "[侠客行──九真谱（二版）][虚构麦人]")
+		cPubOnly := SubjectCandidate{ID: 87045, Platform: PlatformComic, IsSeries: true, Name: "侠客行:九真谱", NameCN: "侠客行:九真谱", Status: "ONGOING", Authors: []database.Author{{Name: "虚构大辣出版"}}}
+		if out := EvaluateOfflineMatch(qPubOnly.Raw, qPubOnly, []SearchHit{{Candidate: cPubOnly, RecallTier: RecallTierExact}}, false, SeriesVolumeProbe{}, nil, eng); out.Decision != MatchDecisionMatched || out.Metadata.SubjectID != 87045 {
+			t.Fatalf("publisher-only Bangumi Authors triggered false authorMismatch: %+v", out)
+		}
+	})
+}

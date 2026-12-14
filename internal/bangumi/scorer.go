@@ -117,21 +117,38 @@ func ScoreCandidate(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bo
 // ScoreCandidateDetailed is ScoreCandidate plus the per-component breakdown
 // exposed to the auto-match diagnostics panel.
 func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bool) (float64, ScoreBreakdown) {
+	return scoreCandidateDetailedWithSubCtx(query, analyzeSubtitleQuery(query), cand, targetIsOneShot)
+}
+
+func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryContext, cand SubjectCandidate, targetIsOneShot bool) (float64, ScoreBreakdown) {
 	var b ScoreBreakdown
 	var (
-		bestTitleScore   float64
-		matchedIdx       int
-		matchedQueryKey  string
-		matchedQueryRaw  string
-		exactTitle       bool
-		matchedViaLCP    bool
-		matchedLCPCrossS bool
+		bestTitleScore          float64
+		matchedIdx              int
+		matchedQueryKey         string
+		matchedQueryRaw         string
+		exactTitle              bool
+		matchedViaLCP           bool
+		matchedLCPCrossS        bool
+		matchedViaSubtitleInfix bool
 	)
 	if len(query.compoundTitles) > 0 {
 		bestTitleScore, matchedQueryRaw, exactTitle = compoundTitleScore(query.compoundTitles, cand)
 		matchedQueryKey = exactTitleKey(matchedQueryRaw)
 	} else {
 		bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, exactTitle, matchedViaLCP, matchedLCPCrossS = ordinaryTitleScore(query, cand)
+		if subCtx.subHanKey != "" && bestTitleScore < 0.86 {
+			if subSc, subStemHit, _ := subtitleInfixMatchScore(subCtx, cand); subStemHit && subSc > bestTitleScore {
+				bestTitleScore = subSc
+				matchedViaSubtitleInfix = true
+				matchedViaLCP = false
+				matchedLCPCrossS = false
+				if matchedQueryKey == "" {
+					matchedQueryKey = subCtx.fullKey
+					matchedQueryRaw = subCtx.fullRaw
+				}
+			}
+		}
 	}
 	if bestTitleScore < 0.35 {
 		return 0, b
@@ -179,10 +196,18 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	// "全彩 / 彩色版 / 全彩版" never penalize the standard main entry, while still keeping main
 	// editions ahead of unrelated structural re-editions (e.g. 文库版 / 完全版 / 完全收录版).
 	combinedTitle := ToSimplified(cand.NameCN + " " + cand.Name)
+	combinedWithAliases := combinedTitle
+	for _, alt := range cand.AlternateTitles {
+		if strings.TrimSpace(alt.Title) != "" {
+			combinedWithAliases += " " + ToSimplified(alt.Title)
+		}
+	}
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
 	qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 	candFamilies := extractHighSpecEditionFamilies(combinedTitle)
+	candAliasFamilies := extractHighSpecEditionFamilies(combinedWithAliases)
 	candStructuralFams, candHasColor := splitEditionFamilies(candFamilies)
+	candAliasStructuralFams, candAliasHasColor := splitEditionFamilies(candAliasFamilies)
 	qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
 	hasExtraSuffix := false
 	for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
@@ -194,7 +219,7 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	switch {
 	case len(qStructuralFams) > 0:
 		switch {
-		case sharesEditionFamily(qStructuralFams, candStructuralFams):
+		case sharesEditionFamily(qStructuralFams, candStructuralFams) || sharesEditionFamily(qStructuralFams, candAliasStructuralFams):
 			score += 0.06
 			b.EditionDelta = 0.06
 		case len(candStructuralFams) > 0:
@@ -206,7 +231,7 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 		}
 	case qHasColor:
 		switch {
-		case candHasColor && len(candStructuralFams) == 0:
+		case (candHasColor || candAliasHasColor) && len(candStructuralFams) == 0:
 			score += 0.06
 			b.EditionDelta = 0.06
 		case len(candStructuralFams) > 0 || hasExtraSuffix:
@@ -319,6 +344,18 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 		if b.EditionDelta >= 0 {
 			b.EditionDelta = -0.05
 		}
+	}
+	// Subtitle / generation-prefix parent-hijack guard (1A): prevent a bare parent series
+	// from hijacking an independent sequel/arc carrying a non-edition subtitle, leading
+	// exclamation generation prefix, or unseparated CJK arc suffix.
+	if !partMatched && score > 0.62 && subCtx.active() && candidateIsSubtitleParentHijack(subCtx, cand) {
+		score = min(score, 0.62)
+		if b.EditionDelta >= 0 {
+			b.EditionDelta = -0.05
+		}
+	}
+	if matchedViaSubtitleInfix && !authorMatched {
+		score = min(score, 0.65)
 	}
 	// LCP similarity guard against 1-2 char sibling-work misbinds (e.g. "优等生" vs "劣等生",
 	// "爆焰" vs "祝福"): cross-script LCP requires author or explicit part corroboration, and

@@ -45,6 +45,15 @@ var (
 
 	// Omnibus / anthology titles that legitimately span multiple sequel generations.
 	omnibusCollectionTitleRe = regexp.MustCompile(`(?i)(?:总集篇|総集編|全集|大全集|完全收录版|完全收錄版|合集|合订本|合訂本|omnibus)`)
+
+	// Non-subtitle edition/format/region/volume suffixes that must NOT be treated as
+	// independent sequel/arc subtitles when separated from a parent stem.
+	subtitleNoiseTokenRe = regexp.MustCompile(`(?i)^(?:第?\s*[0-9一二三四五六七八九十百]+\s*[卷册冊集部篇话話季期]|[上下中前后全短长]?\s*[卷册冊集部篇]|大?长篇|短篇集?|总集篇|全集|大全集|合集|合订本|单行本|完结|已完结|未完|未完结|连载中?|漫画版?|彩漫|全彩版?|彩色版?|彩版|数码全彩|双页版?|单页版?|电子版|数码版|实体版|扫描版|汉化版|精校版|重修版|重扫版|超清重扫版|重排版|修正版|修复版|修订版|改订版|无修正|无修版|未删减版?|无水印|有水印|台版|港版|日版|韩版|中文版|繁体版|简体版|境外版|初版|二版|再版|特装版|限定版|限量版|纪念版|特别版|通常版|普通版|常规版|完全版|爱藏版|文库版|新装版|新装再编版|豪华版|典藏版|珍藏版|精装版|平装版|盒装版|长条版|竖屏版)$`)
+	// Unseparated independent CJK arc suffix: >=2 non-numeric Han chars followed by 篇 / 之章 / 之卷.
+	cjkArcTailSuffixRe = regexp.MustCompile(`^(\p{Han}{2,})(?:篇|之章|之卷)$`)
+	// Publisher / magazine / serialization credits inside Bangumi authors_json (not human creators).
+	nonCreatorCreditRe = regexp.MustCompile(`(?i)(?:周刊|月刊|季刊|双周刊|隔周刊|增刊|杂志|书店|出版社|出版|文库|连载|编辑部|漫画社|工作室|株式会社|magazine|weekly|monthly|jump|sunday|champion|gangan|garden|spirits|comics|shonen|seinen|young|comic)`)
+	latinCoreTokenRe   = regexp.MustCompile(`[A-Za-z]{2,}`)
 )
 
 func romanTokenToInt(tok string) int {
@@ -705,4 +714,641 @@ func buildSubjectAuthorPubKeys(authors []database.Author, publisher string) map[
 		add(trimmedPub)
 	}
 	return out
+}
+
+// subtitleQueryContext captures a query's non-edition independent subtitle,
+// leading exclamation generation prefix, or trailing unseparated CJK arc suffix
+// so bare parent series cannot hijack independent sequels/arcs while genuine
+// cross-infix sub-series (e.g. English infix between stem and subtitle) are recalled.
+type subtitleQueryContext struct {
+	fullRaw       string
+	fullKey       string
+	stemRaw       string
+	stemKey       string
+	stemHanKey    string
+	stemLatinCore string
+	subRaw        string
+	subHanKey     string
+	genPrefixRaw  string
+	genPrefixHan  string
+	genBaseKey    string
+	hasArcSuffix  bool
+}
+
+func (c subtitleQueryContext) active() bool {
+	return c.subHanKey != "" || c.genPrefixHan != "" || c.hasArcSuffix
+}
+
+// normalizeNoToZhi simplifies s and folds Japanese connecting particle の -> 之
+// so Chinese subtitles ("解印之章") align with Japanese kanji+kana titles ("解印の章").
+func normalizeNoToZhi(s string) string {
+	simp := ToSimplified(strings.TrimSpace(s))
+	if strings.ContainsRune(simp, 'の') {
+		simp = strings.ReplaceAll(simp, "の", "之")
+	}
+	return simp
+}
+
+func extractHanRunes(s string) string {
+	var b strings.Builder
+	for _, r := range normalizeNoToZhi(s) {
+		if unicode.Is(unicode.Han, r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// hanRecall computes the fraction of distinct/multiset Han characters in needHan
+// that appear in haySurface (after simplifying and folding の -> 之).
+func hanRecall(needHan, haySurface string) float64 {
+	need := []rune(extractHanRunes(needHan))
+	if len(need) == 0 {
+		return 0
+	}
+	hayCounts := make(map[rune]int, 16)
+	for _, r := range normalizeNoToZhi(haySurface) {
+		if unicode.Is(unicode.Han, r) {
+			hayCounts[r]++
+		}
+	}
+	if len(hayCounts) == 0 {
+		return 0
+	}
+	matched := 0
+	for _, r := range need {
+		if hayCounts[r] > 0 {
+			matched++
+			hayCounts[r]--
+		}
+	}
+	return float64(matched) / float64(len(need))
+}
+
+// hanRecallIgnoringDe computes Han recall while also allowing optional omission
+// of structural particle "的" on >=4-char subtitles (e.g. "遗落的星城" vs "遗落星城" -> 3/4 = 0.75).
+func hanRecallIgnoringDe(needHan, haySurface string) float64 {
+	raw := hanRecall(needHan, haySurface)
+	if !strings.ContainsRune(needHan, '的') || len([]rune(needHan)) < 4 {
+		return raw
+	}
+	noDe := strings.ReplaceAll(needHan, "的", "")
+	if len([]rune(noDe)) < 3 {
+		return raw
+	}
+	return max(raw, hanRecall(noDe, haySurface))
+}
+
+func isNonSubtitleNoiseSegment(seg string) bool {
+	s := strings.TrimSpace(ToSimplified(seg))
+	s = strings.TrimSpace(strings.Trim(s, "()（）[]【】"))
+	if s == "" {
+		return true
+	}
+	if subtitleNoiseTokenRe.MatchString(s) {
+		return true
+	}
+	if matchPublisher(s) != "" || isNoiseBracket(s) {
+		return true
+	}
+	noEd := strings.TrimSpace(editionRe.ReplaceAllString(s, " "))
+	noEd = strings.TrimSpace(cleanTitleSurface(noEd))
+	noEd = strings.TrimSpace(strings.Trim(noEd, "()（）[]【】"))
+	if noEd == "" || subtitleNoiseTokenRe.MatchString(noEd) || isNoiseBracket(noEd) {
+		return true
+	}
+	if len([]rune(extractHanRunes(noEd))) < 2 {
+		return true
+	}
+	return false
+}
+
+// isIndependentCJKArcTail reports whether a trailing unmatched CJK suffix
+// (e.g. "幻梦篇", "星影之卷", "解印之章", "终结篇") is an independent arc/sequel
+// title rather than an ordinal/volume/edition descriptor ("第1篇", "前篇", "总集篇", "大长篇").
+func isIndependentCJKArcTail(tail string) bool {
+	s := normalizeNoToZhi(tail)
+	m := cjkArcTailSuffixRe.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return false
+	}
+	prefix := m[1]
+	// Reject ordinal/volume/anthology prefixes like "第一", "前后", "大长", "总集", "短".
+	for _, r := range prefix {
+		if strings.ContainsRune("一二三四五六七八九十百千万第上下中前后全短长总合", r) {
+			if len([]rune(prefix)) <= 2 || r == '第' {
+				return false
+			}
+		}
+	}
+	switch prefix {
+	case "大长", "总集", "全集", "短篇", "特别", "番外":
+		// Note: 特别篇 / 番外篇 are already guarded by spinoffMarkerRe; treat as independent arc too.
+		return prefix == "特别" || prefix == "番外"
+	}
+	return len([]rune(prefix)) >= 2
+}
+
+// stripSubtitleSurfaceNoise removes edition/format/cosmetic modifiers while preserving
+// separators (‧ · ・ : ： ！ ! - space) so subtitle structure remains intact.
+func stripSubtitleSurfaceNoise(raw string) string {
+	s := strings.TrimSpace(ToSimplified(StripArchiveExt(raw)))
+	if s == "" {
+		return ""
+	}
+	s = stripUnclosedTail(s)
+	s = strings.TrimSpace(editionRe.ReplaceAllString(s, " "))
+	s = cleanTitleSurface(s)
+	// Strip trailing standalone format/region/cosmetic tokens separated by whitespace.
+	fields := strings.Fields(s)
+	for len(fields) > 1 && subtitleNoiseTokenRe.MatchString(fields[len(fields)-1]) {
+		fields = fields[:len(fields)-1]
+	}
+	for len(fields) > 1 && subtitleNoiseTokenRe.MatchString(fields[0]) {
+		fields = fields[1:]
+	}
+	return strings.TrimSpace(strings.Join(fields, " "))
+}
+
+func extractDistinctLatinCore(stem string) string {
+	best := ""
+	for _, tok := range latinCoreTokenRe.FindAllString(stem, -1) {
+		low := strings.ToLower(tok)
+		if low == "vol" || low == "the" || low == "and" || low == "end" || low == "part" || low == "jpg" || low == "png" || low == "pdf" {
+			continue
+		}
+		isAllUpper := tok == strings.ToUpper(tok)
+		if (len(tok) >= 3 || (len(tok) >= 2 && isAllUpper)) && len(tok) > len(best) {
+			best = low
+		}
+	}
+	return best
+}
+
+func hasBoundedLatinToken(surface, token string) bool {
+	if token == "" {
+		return false
+	}
+	low := strings.ToLower(ToSimplified(surface))
+	idx := 0
+	for {
+		pos := strings.Index(low[idx:], token)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(token)
+		leftOK := start == 0 || !isASCIIAlphaByte(low[start-1])
+		rightOK := end == len(low) || !isASCIIAlphaByte(low[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// pickPrimarySubtitleSurface picks the cleanest full title candidate for subtitle
+// analysis, skipping co-author brackets and preserving full untrunctated titles.
+func pickPrimarySubtitleSurface(query ParsedQuery) string {
+	var chosen string
+	var chosenKey string
+	for i, c := range query.Candidates {
+		if i >= 4 {
+			break
+		}
+		if isCoAuthorBracket(c) || strings.ContainsAny(c, "×✕") {
+			continue
+		}
+		s := stripSubtitleSurfaceNoise(c)
+		if s == "" {
+			continue
+		}
+		k := NormalizeMatchKey(s)
+		if k == "" {
+			continue
+		}
+		if chosen == "" {
+			chosen = s
+			chosenKey = k
+			continue
+		}
+		// Prefer a longer prefix extension of the first candidate (protects against any truncated stem).
+		if len([]rune(k)) > len([]rune(chosenKey)) && strings.HasPrefix(k, chosenKey) {
+			chosen = s
+			chosenKey = k
+		}
+	}
+	if chosen != "" {
+		return chosen
+	}
+	return stripSubtitleSurfaceNoise(query.Raw)
+}
+
+func analyzeSubtitleQuery(query ParsedQuery) subtitleQueryContext {
+	var ctx subtitleQueryContext
+	surf := pickPrimarySubtitleSurface(query)
+	if surf == "" {
+		return ctx
+	}
+	fullKey := NormalizeMatchKey(normalizeNoToZhi(surf))
+	if len([]rune(fullKey)) < 4 {
+		return ctx
+	}
+	ctx.fullRaw = surf
+	ctx.fullKey = fullKey
+
+	// Fast path: check unseparated CJK arc suffix ending in 篇 / 之章 / 之卷.
+	normSurf := normalizeNoToZhi(surf)
+	if strings.HasSuffix(normSurf, "篇") || strings.HasSuffix(normSurf, "之章") || strings.HasSuffix(normSurf, "之卷") {
+		ctx.hasArcSuffix = true
+	}
+
+	// 1. Check exclamation split: "<Left>[!！]<Right>" (excluding trailing "Title!")
+	if bangIdx := strings.IndexAny(surf, "!！"); bangIdx > 0 {
+		sepLen := 1
+		if surf[bangIdx] != '!' {
+			sepLen = len("！")
+		}
+		left := strings.TrimSpace(surf[:bangIdx])
+		right := strings.TrimSpace(strings.TrimLeft(surf[bangIdx+sepLen:], "!！ \t　"))
+		leftHan := extractHanRunes(left)
+		rightHan := extractHanRunes(right)
+		if len([]rune(leftHan)) >= 2 && len([]rune(rightHan)) >= 2 && !isNonSubtitleNoiseSegment(right) {
+			// Distinguish leading generation prefix (e.g. "活力!闹剧一家": short 2-3 Han prefix,
+			// right side is NOT a chapter/arc suffix) vs "Stem! SubTitle" (e.g. "守护星月！解印之章").
+			rightNorm := normalizeNoToZhi(right)
+			rightIsArc := strings.HasSuffix(rightNorm, "篇") || strings.HasSuffix(rightNorm, "之章") || strings.HasSuffix(rightNorm, "之卷")
+			if !rightIsArc && len([]rune(leftHan)) <= 3 && len([]rune(rightHan)) >= len([]rune(leftHan)) {
+				ctx.genPrefixRaw = left
+				ctx.genPrefixHan = leftHan
+				ctx.genBaseKey = NormalizeMatchKey(rightNorm)
+			} else {
+				ctx.stemRaw = left
+				ctx.stemKey = NormalizeMatchKey(normalizeNoToZhi(left))
+				ctx.stemHanKey = leftHan
+				ctx.stemLatinCore = extractDistinctLatinCore(left)
+				ctx.subRaw = right
+				ctx.subHanKey = rightHan
+			}
+			return ctx
+		}
+	}
+
+	// 2. Check explicit subtitle separators (rightmost valid split so "新‧暗影行者 终结篇"
+	// splits into ("新‧暗影行者", "终结篇") rather than ("新", "暗影行者 终结篇")).
+	type splitCand struct {
+		pos    int
+		sepLen int
+	}
+	var bestSplit *splitCand
+	runes := []rune(surf)
+	byteOffsets := make([]int, len(runes)+1)
+	off := 0
+	for i, r := range runes {
+		byteOffsets[i] = off
+		off += len(string(r))
+	}
+	byteOffsets[len(runes)] = off
+
+	isSubSep := func(r rune) bool {
+		switch r {
+		case '‧', '·', '・', ':', '：', '—', '–', '－', '-', '~', '～', ' ', '\t', '　':
+			return true
+		}
+		return false
+	}
+	for i := len(runes) - 1; i >= 1; i-- {
+		if !isSubSep(runes[i]) {
+			continue
+		}
+		// Collapse consecutive separator runes.
+		j := i
+		for j > 0 && isSubSep(runes[j-1]) {
+			j--
+		}
+		left := strings.TrimSpace(surf[:byteOffsets[j]])
+		right := strings.TrimSpace(surf[byteOffsets[i+1]:])
+		if left == "" || right == "" {
+			i = j
+			continue
+		}
+		leftKey := NormalizeMatchKey(normalizeNoToZhi(left))
+		if len([]rune(leftKey)) < 2 {
+			i = j
+			continue
+		}
+		leftHan := extractHanRunes(left)
+		// Skip bilingual "English Title + Chinese Translation" splits where the left side has
+		// zero Han characters and is not a compact 2..4-letter all-caps series acronym followed
+		// directly by a Chinese subtitle (e.g. "STARLIGHT ECHO星光回响", "KAZE~疾风", "IRON BEAST铁兽物语").
+		if len([]rune(leftHan)) < 2 {
+			rightStartsLatin := len(right) > 0 && isASCIIAlphaByte(right[0])
+			isCompactAcronym := !rightStartsLatin && !strings.ContainsAny(left, " \t") && len(left) >= 2 && len(left) <= 4 && left == strings.ToUpper(left) && extractDistinctLatinCore(left) != ""
+			if !isCompactAcronym {
+				i = j
+				continue
+			}
+		}
+		// Skip symmetric publisher cover taglines wrapped in matching dashes (e.g. "Title-封面宣传语-"),
+		// checking query.Raw as well since cleanTitleSurface trims a trailing '-'.
+		if surf[byteOffsets[j]] == '-' {
+			cleanRight := strings.TrimSuffix(right, "-")
+			rawSimp := ToSimplified(query.Raw)
+			if (strings.HasSuffix(right, "-") || strings.Contains(rawSimp, "-"+cleanRight+"-")) && !isIndependentCJKArcTail(cleanRight) {
+				i = j
+				continue
+			}
+		}
+		if isNonSubtitleNoiseSegment(right) {
+			i = j
+			continue
+		}
+		rightHan := extractHanRunes(right)
+		if len([]rune(rightHan)) < 2 {
+			i = j
+			continue
+		}
+		// Skip author-credit descriptive taglines (e.g. "Title -AuthorName漫画随笔集-").
+		rightKey := NormalizeMatchKey(normalizeNoToZhi(right))
+		isAuthorTagline := false
+		for _, qa := range query.Authors {
+			qak := NormalizeMatchKey(normalizeNoToZhi(qa))
+			if len([]rune(qak)) >= 3 && qak != leftKey && qak != fullKey && strings.Contains(rightKey, qak) {
+				isAuthorTagline = true
+				break
+			}
+		}
+		if isAuthorTagline {
+			i = j
+			continue
+		}
+		// Skip split when right side is clearly just a bilingual alias with >= 60% Han overlap with left
+		// (e.g. "钢甲女警 钢甲女刑警").
+		if hanRecall(rightHan, left) >= 0.60 {
+			i = j
+			continue
+		}
+		bestSplit = &splitCand{pos: byteOffsets[j], sepLen: byteOffsets[i+1] - byteOffsets[j]}
+		break
+	}
+	if bestSplit != nil {
+		left := strings.TrimSpace(surf[:bestSplit.pos])
+		right := strings.TrimSpace(surf[bestSplit.pos+bestSplit.sepLen:])
+		ctx.stemRaw = left
+		ctx.stemKey = NormalizeMatchKey(normalizeNoToZhi(left))
+		ctx.stemHanKey = extractHanRunes(left)
+		ctx.stemLatinCore = extractDistinctLatinCore(left)
+		ctx.subRaw = right
+		ctx.subHanKey = extractHanRunes(right)
+	}
+	return ctx
+}
+
+// findFullTitleForTruncatedStem reports whether a Head A micro-model span (e.g. "幻兽图鉴"
+// or "特训导师XYZ") was stripped of a genuine non-edition subtitle or independent CJK arc
+// suffix ("星影之卷" / "遗落的星城" / "幻梦篇" / "终结篇") present in baseCandidates, returning
+// the matching untruncated full title from baseCandidates so Head A's bracket choice is kept.
+func findFullTitleForTruncatedStem(shortCand string, baseCandidates []string) string {
+	sk := NormalizeMatchKey(normalizeNoToZhi(shortCand))
+	sLen := len([]rune(sk))
+	if sLen < 2 {
+		return ""
+	}
+	for _, bc := range baseCandidates {
+		if isCoAuthorBracket(bc) || strings.ContainsAny(bc, "×✕") {
+			continue
+		}
+		surf := stripSubtitleSurfaceNoise(bc)
+		if surf == "" {
+			continue
+		}
+		bk := NormalizeMatchKey(normalizeNoToZhi(surf))
+		bLen := len([]rune(bk))
+		if bLen <= sLen || !strings.HasPrefix(bk, sk) {
+			continue
+		}
+		tail := bk[len(sk):]
+		if isIndependentCJKArcTail(tail) {
+			return bc
+		}
+		subCtx := analyzeSubtitleQuery(ParsedQuery{Raw: surf, Candidates: []string{surf}})
+		if subCtx.subHanKey != "" && subCtx.stemKey == sk && hanRecall(subCtx.subHanKey, shortCand) < 0.50 {
+			return bc
+		}
+	}
+	return ""
+}
+
+func isTruncatedParentStemOfFullTitle(shortCand string, baseCandidates []string) bool {
+	return findFullTitleForTruncatedStem(shortCand, baseCandidates) != ""
+}
+
+// candidateIsSubtitleParentHijack reports whether a candidate is merely a bare parent
+// series hijacking a query that carries a non-edition subtitle, leading exclamation
+// generation modifier, or trailing independent CJK arc suffix.
+func candidateIsSubtitleParentHijack(subCtx subtitleQueryContext, cand SubjectCandidate) bool {
+	if !subCtx.active() {
+		return false
+	}
+	// If the analyzed surface actually came from an author bracket matching cand's own authors
+	// (e.g. "[AuthorA AuthorB][Title]"), never treat it as a missing subtitle.
+	for _, ca := range cand.Authors {
+		if (subCtx.subRaw != "" && authorsMatch(subCtx.subRaw, ca.Name)) ||
+			(subCtx.stemRaw != "" && authorsMatch(subCtx.stemRaw, ca.Name)) {
+			return false
+		}
+	}
+	var surfParts []string
+	var candKeys []string
+	addSurf := func(raw string) {
+		ns := normalizeNoToZhi(raw)
+		if ns == "" {
+			return
+		}
+		surfParts = append(surfParts, ns)
+		if ck := NormalizeMatchKey(ns); ck != "" {
+			candKeys = appendUniqueText(candKeys, ck)
+		}
+		if rk := romanFoldTitleKey(ns); rk != "" {
+			candKeys = appendUniqueText(candKeys, rk)
+		}
+		if strings.ContainsAny(ns, "版传傳外番特全") {
+			if noEd := NormalizeMatchKey(editionRe.ReplaceAllString(ns, " ")); noEd != "" {
+				candKeys = appendUniqueText(candKeys, noEd)
+			}
+		}
+	}
+	addSurf(cand.NameCN)
+	addSurf(cand.Name)
+	for _, alt := range cand.AlternateTitles {
+		for _, part := range SplitSafeAliases(alt.Title) {
+			addSurf(part)
+		}
+	}
+	if len(candKeys) == 0 {
+		return false
+	}
+	candAllSurface := strings.Join(surfParts, " ")
+
+	fullRunes := len([]rune(subCtx.fullKey))
+	// If any candidate title already covers >= 80% of the full query key with strong match
+	// (including cross-script LCP transliteration such as "舞勇传卡塔卡塔" <-> "舞勇传KATAKATA"),
+	// it is NOT a bare parent stem.
+	for _, ck := range candKeys {
+		if ck == subCtx.fullKey {
+			return false
+		}
+		cLen := len([]rune(ck))
+		if fullRunes > 0 && float64(cLen)/float64(fullRunes) >= 0.80 {
+			if strings.HasPrefix(ck, subCtx.fullKey) || strings.HasPrefix(subCtx.fullKey, ck) || charMultisetF1(subCtx.fullKey, ck) >= 0.80 {
+				return false
+			}
+			if lcpSc, _, _, crossS := lcpTitleSimilarity(subCtx.fullKey, ck); lcpSc > 0 && crossS {
+				return false
+			}
+		}
+	}
+
+	// 1. Explicit non-edition SubTitle missing from candidate
+	if subCtx.subHanKey != "" {
+		if hanRecallIgnoringDe(subCtx.subHanKey, candAllSurface) < 0.50 {
+			return true
+		}
+	}
+
+	// 2. Exclamation leading generation prefix missing or conflicting (e.g. "活力!" vs bare or "元初!")
+	if subCtx.genPrefixHan != "" {
+		rec := hanRecall(subCtx.genPrefixHan, candAllSurface)
+		if len([]rune(subCtx.genPrefixHan)) <= 2 {
+			if rec < 0.99 {
+				return true
+			}
+		} else if rec < 0.50 {
+			return true
+		}
+	}
+
+	// 3. Unseparated CJK arc suffix missing from bare prefix parent (e.g. "深渊王女" vs "深渊王女幻梦篇")
+	if subCtx.hasArcSuffix && fullRunes >= 5 {
+		for _, ck := range candKeys {
+			cLen := len([]rune(ck))
+			if cLen < 2 || float64(cLen)/float64(fullRunes) >= 0.80 {
+				continue
+			}
+			if strings.HasPrefix(subCtx.fullKey, ck) {
+				tail := subCtx.fullKey[len(ck):]
+				if isIndependentCJKArcTail(tail) && hanRecall(tail, candAllSurface) < 0.50 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// subtitleInfixMatchScore scores a genuine sub-series candidate whose title matches
+// both the query's parent Stem (including distinct Latin acronym cores such as "XYZ")
+// and >= 60% of the SubTitle Han characters (with の -> 之 folded), even when the
+// Bangumi entry inserts an English infix between Stem and SubTitle.
+func subtitleInfixMatchScore(subCtx subtitleQueryContext, cand SubjectCandidate) (score float64, stemHit bool, subRecall float64) {
+	if subCtx.subHanKey == "" {
+		return 0, false, 0
+	}
+	var surfaces []string
+	if s := normalizeNoToZhi(cand.NameCN); s != "" {
+		surfaces = append(surfaces, s)
+	}
+	if s := normalizeNoToZhi(cand.Name); s != "" {
+		surfaces = append(surfaces, s)
+	}
+	for _, alt := range cand.AlternateTitles {
+		for _, part := range SplitSafeAliases(alt.Title) {
+			if s := normalizeNoToZhi(part); s != "" {
+				surfaces = append(surfaces, s)
+			}
+		}
+	}
+	if len(surfaces) == 0 {
+		return 0, false, 0
+	}
+
+	bestSubRec := 0.0
+	anyStem := false
+	for _, surf := range surfaces {
+		ck := NormalizeMatchKey(surf)
+		if ck == "" {
+			continue
+		}
+		sHit := false
+		if subCtx.stemKey != "" && len([]rune(subCtx.stemKey)) >= 2 && strings.Contains(ck, subCtx.stemKey) {
+			sHit = true
+		} else if len([]rune(subCtx.stemHanKey)) >= 3 && hanRecall(subCtx.stemHanKey, surf) >= 0.75 {
+			sHit = true
+		} else if subCtx.stemLatinCore != "" && hasBoundedLatinToken(surf, subCtx.stemLatinCore) {
+			sHit = true
+		}
+		if !sHit {
+			continue
+		}
+		rec := hanRecallIgnoringDe(subCtx.subHanKey, surf)
+		if rec >= 0.60 {
+			anyStem = true
+			if rec > bestSubRec {
+				bestSubRec = rec
+			}
+		}
+	}
+	if !anyStem || bestSubRec < 0.60 {
+		return 0, false, 0
+	}
+	return 0.72 + 0.14*bestSubRec, true, bestSubRec
+}
+
+// candidateRealCreatorMatchPrecision counts how many distinct non-publisher,
+// non-magazine human creators on cand are matched by effQAuthorRaw, enabling clean
+// solo-author precision tie-breaking against co-authored spin-offs.
+func candidateRealCreatorMatchPrecision(effQAuthorRaw []string, cand SubjectCandidate) (matched int, total int) {
+	if len(effQAuthorRaw) == 0 || len(cand.Authors) == 0 {
+		return 0, 0
+	}
+	seenKeys := make(map[string]bool, len(cand.Authors))
+	var realCreators []string
+	for _, a := range cand.Authors {
+		an := strings.TrimSpace(a.Name)
+		if an == "" {
+			continue
+		}
+		simp := ToSimplified(an)
+		if matchPublisher(simp) != "" || nonCreatorCreditRe.MatchString(simp) {
+			continue
+		}
+		k := NormalizeMatchKey(simp)
+		if len([]rune(k)) < 2 || seenKeys[k] {
+			continue
+		}
+		seenKeys[k] = true
+		realCreators = append(realCreators, an)
+	}
+	if len(realCreators) == 0 {
+		return 0, 0
+	}
+	// Deduplicate cross-script aliases of the same person when another entry matches the same query author.
+	// If all real creator strings match at least one query author, total == matched.
+	for _, rc := range realCreators {
+		hit := false
+		for _, qa := range effQAuthorRaw {
+			if authorsMatch(qa, rc) {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			matched++
+		}
+	}
+	return matched, len(realCreators)
 }

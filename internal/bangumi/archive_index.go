@@ -1517,6 +1517,8 @@ func (a *ArchiveIndex) SearchDetailed(
 		}
 	}
 
+	scoredHitIDs := make(map[int64]bool, 64)
+	subCtx := analyzeSubtitleQuery(parsed)
 	loadAndScore := func(ids []int64, allowAuthorFallback bool) ([]SearchHit, float64, error) {
 		if len(ids) == 0 {
 			return nil, 0, nil
@@ -1546,19 +1548,20 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				return nil, 0, err
 			}
 			tier := subjectTiers[cand.ID]
-			score, breakdown := ScoreCandidateDetailed(parsed, cand, targetIsOneShot)
+			score, breakdown := scoreCandidateDetailedWithSubCtx(parsed, subCtx, cand, targetIsOneShot)
 			if score == 0 && (tier == RecallTierFTS || (allowAuthorFallback && tier == RecallTierAuthor)) {
 				bestF1 := 0.0
 				for _, qk := range keys[:min(2, len(keys))] {
+					qkFold := NormalizeMatchKey(normalizeNoToZhi(qk))
 					for _, rawTitle := range []string{cand.NameCN, cand.Name} {
-						if ck := NormalizeMatchKey(rawTitle); ck != "" {
-							bestF1 = max(bestF1, charMultisetF1(qk, ck))
+						if ck := NormalizeMatchKey(normalizeNoToZhi(rawTitle)); ck != "" {
+							bestF1 = max(bestF1, charMultisetF1(qkFold, ck))
 						}
 					}
 					for _, alt := range cand.AlternateTitles {
 						for _, part := range SplitSafeAliases(alt.Title) {
-							if ck := NormalizeMatchKey(part); ck != "" {
-								bestF1 = max(bestF1, charMultisetF1(qk, ck))
+							if ck := NormalizeMatchKey(normalizeNoToZhi(part)); ck != "" {
+								bestF1 = max(bestF1, charMultisetF1(qkFold, ck))
 							}
 						}
 					}
@@ -1615,6 +1618,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				if cand.Confidence > maxConf {
 					maxConf = cand.Confidence
 				}
+				scoredHitIDs[cand.ID] = true
 				hits = append(hits, SearchHit{Candidate: cand, RecallTier: tier})
 			}
 		}
@@ -1783,7 +1787,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 		}
 		var newAuthorIDs []int64
 		for _, id := range queryCompanionAuthors(ctx, ftsDB, parsed, primaryKey, 120) {
-			if _, exists := subjectTiers[id]; !exists {
+			if _, exists := subjectTiers[id]; !exists || (subCtx.subHanKey != "" && !scoredHitIDs[id]) {
 				subjectTiers[id] = RecallTierAuthor
 				newAuthorIDs = append(newAuthorIDs, id)
 			}

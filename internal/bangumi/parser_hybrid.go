@@ -72,6 +72,13 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if ambiguousScanlators[lowerCleaned] && (len(frontTitles) > 0 || len(base.Candidates) > 0) {
 				continue
 			}
+			// Guard against Head A truncating a non-edition subtitle or independent CJK arc
+			// suffix (e.g. "星影之卷", "遗落的星城", "终结篇", "幻梦篇") off a full bracketed title:
+			// preserve Head A's discovery of WHICH bracket is the title by promoting the
+			// untruncated full title from base.Candidates instead of pushing the bare stem.
+			if fullBase := findFullTitleForTruncatedStem(cleaned, base.Candidates); fullBase != "" {
+				cleaned = fullBase
+			}
 			addVariant := func(v string) {
 				if isWindowed {
 					deferredTitles = appendUniqueText(deferredTitles, v)
