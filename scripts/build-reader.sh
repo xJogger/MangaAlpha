@@ -80,15 +80,75 @@ if [[ -z "${WORKER_ASSET}" ]]; then
   exit 1
 fi
 MODEL_ASSET="${OUT_DIR}/models/bubble_micro_unet_v2.mabm"
-if [[ ! -f "${MODEL_ASSET}" ]]; then
-  echo "ERROR: bubble_micro_unet_v2.mabm is missing from ${OUT_DIR}/models" >&2
-  exit 1
-fi
-MODEL_BYTES="$(wc -c < "${MODEL_ASSET}" | tr -d '[:space:]')"
-if [[ "${MODEL_BYTES}" != "221508" ]]; then
-  echo "ERROR: bubble_micro_unet_v2.mabm byte size mismatch: ${MODEL_BYTES} != 221508" >&2
-  exit 1
-fi
+WASM_ASSET="${OUT_DIR}/models/bubble_core.wasm"
+"${PYTHON_BIN}" - "${MODEL_ASSET}" "${WASM_ASSET}" <<'PY'
+import struct, sys, zlib
+from pathlib import Path
+
+model_path = Path(sys.argv[1])
+wasm_path = Path(sys.argv[2])
+
+if not model_path.is_file():
+    raise SystemExit(f"ERROR: bubble_micro_unet_v2.mabm is missing from {model_path.parent}")
+data = model_path.read_bytes()
+if len(data) < 64 or data[:4] != b"MABM":
+    raise SystemExit(f"ERROR: invalid MABM header in {model_path} ({len(data)} bytes)")
+version, arch_id, input_size, weight_count, bias_count, expected_crc = struct.unpack_from("<6I", data, 4)
+if version != 2 or arch_id not in (2, 3):
+    raise SystemExit(f"ERROR: unsupported MABM version={version} arch={arch_id}")
+if arch_id == 2:
+    if (input_size, weight_count, bias_count, len(data)) != (256, 106512, 2105, 221508):
+        raise SystemExit(
+            f"ERROR: arch=2 MABM header mismatch: input={input_size} w={weight_count} b={bias_count} bytes={len(data)}"
+        )
+else:
+    if input_size not in (256, 320):
+        raise SystemExit(f"ERROR: arch=3 MABM unsupported input_size={input_size}")
+    c0, c1, c2, c3, cb, n_bot, cr, out_ch = struct.unpack_from("<8H", data, 28)
+    if any(b != 0 for b in data[44:64]):
+        raise SystemExit("ERROR: arch=3 MABM reserved header bytes [44..63] must be zero")
+    if any(ch <= 0 or (ch & 1) != 0 or ch > 1024 for ch in (c0, c1, c2, c3, cb, cr)):
+        raise SystemExit("ERROR: arch=3 MABM invalid channel spec")
+    if n_bot not in (3, 4) or out_ch not in (1, 2):
+        raise SystemExit(f"ERROR: arch=3 MABM invalid n_bot={n_bot} out_ch={out_ch}")
+    w = 4 * c0 * 9
+    b = c0
+    def ds_conv(ic, oc):
+        return ic * (9 + oc), ic + oc
+    def ds_res(ch):
+        return ch * (9 + ch), 2 * ch
+    for dw, db in (
+        ds_res(c0),
+        ds_conv(c0, c1), ds_res(c1),
+        ds_conv(c1, c2), ds_res(c2),
+        ds_conv(c2, c3), ds_res(c3),
+        ds_conv(c3, cb),
+        *(ds_res(cb) for _ in range(n_bot)),
+        ds_conv(cb + c3, c3),
+        ds_conv(c3 + c2, c2),
+        ds_conv(c2 + c1, c1),
+        ((c1 + c0 + 4) * cr, cr),
+        ds_res(cr), ds_res(cr),
+        (cr * out_ch, out_ch),
+    ):
+        w += dw
+        b += db
+    expected_bytes = 64 + w * 2 + b * 4
+    if (weight_count, bias_count, len(data)) != (w, b, expected_bytes):
+        raise SystemExit(
+            f"ERROR: arch=3 MABM size mismatch: header=({weight_count},{bias_count},{len(data)}) expected=({w},{b},{expected_bytes})"
+        )
+actual_crc = zlib.crc32(data[64:]) & 0xFFFFFFFF
+if actual_crc != expected_crc:
+    raise SystemExit(f"ERROR: MABM CRC32 mismatch: actual=0x{actual_crc:08x} expected=0x{expected_crc:08x}")
+
+if not wasm_path.is_file():
+    raise SystemExit(f"ERROR: bubble_core.wasm is missing from {wasm_path.parent}")
+wasm_bytes = wasm_path.read_bytes()
+if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+    raise SystemExit(f"ERROR: invalid bubble_core.wasm header ({len(wasm_bytes)} bytes)")
+print(f"Verified MABM v{version}/arch={arch_id} ({input_size}px, {len(data)} B, crc=0x{actual_crc:08x}) & WASM ({len(wasm_bytes)} B)")
+PY
 cp "${HOST_DIR}/LICENSE" "${OUT_DIR}/LICENSE-Suwayomi.txt"
 cat > "${OUT_DIR}/BUILD-MANIFEST.json" <<EOF
 {

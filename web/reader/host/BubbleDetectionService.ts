@@ -6,33 +6,53 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { dedupeBubbles, detectBubbles, detectLocalSeed, sortBubbles } from './BubbleDetectorCore.ts';
+import {
+    instantiateBubbleCoreWasmFromBytes,
+    isWasmOomError,
+    WasmOomError,
+    type BubbleCoreWasm,
+} from './BubbleCoreWasm.ts';
 import type {
     BubbleCandidate,
     BubbleDetector,
     BubbleDetectorOptions,
     BubbleDetectorProvider,
+    BubbleDisplayStyle,
     BubbleKind,
     BubbleReadingDirection,
     BubbleRect,
 } from './BubbleDetectorTypes.ts';
-import { BUBBLE_DETECTOR_VERSION } from './BubbleDetectorTypes.ts';
-import { clampBubbleRect, clientToNatural, findBubbleAt } from './BubbleGeometry.ts';
-import { MABM_INPUT_SIZE } from './BubbleMicroUnetCore.ts';
+import {
+    BUBBLE_DETECTOR_VERSION,
+    isBubbleZoomHardwareSupported,
+    MABM_INPUT_SIZE,
+} from './BubbleDetectorTypes.ts';
+import {
+    clampBubbleRect,
+    clientToNatural,
+    dedupeBubbles,
+    findBubbleAt,
+    sortBubbles,
+} from './BubbleGeometry.ts';
 import {
     getLoadedBubbleModelBytes,
+    getLoadedBubbleModelHeader,
+    getLoadedBubbleWasmBytes,
     loadBubbleModelAsset,
-    preloadBubbleModelAsset,
+    loadBubbleWasmAsset,
+    preloadBubbleModelAsset as preloadStaticAssets,
+    resolveSameOriginWasmUrl,
 } from './BubbleModelAssetLoader.ts';
 import {
     computeNaturalStickerRoi,
+    MAX_WALL_HIT_EXPANSION_HOPS,
     renderNaturalBubbleSticker,
     type NaturalStickerRoi,
     type StickerRgbaTint,
 } from './NaturalBubbleStickerEngine.ts';
 import type { ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
 
-export { preloadBubbleModelAsset };
+export { isBubbleZoomHardwareSupported };
 
 export type BubbleDetectionPriority = 'high' | 'low';
 
@@ -67,6 +87,12 @@ function getReadableSourceDims(source: ReadableImageSource): { width: number; he
 const UNFILTERED_REGISTRY_GLOBAL_KEY = '__mangaalphaUnfilteredPageSources';
 export const MAX_UNFILTERED_DECODE_CACHE = 8;
 
+/** R8-c single-tap neural-gated Tier-2 rescue minimum score (admits Tier-1 > 0.28 & Tier-2 0.34, rejects Tier-3 0.20). */
+export const SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.30;
+
+/** Session circuit-breaker threshold: 2 consecutive sticker timeouts (> 2500ms) disable for session. */
+export const MAX_CONSECUTIVE_STICKER_TIMEOUTS = 2;
+
 interface UnfilteredDecodeEntry {
     img: HTMLImageElement | null;
     promise: Promise<HTMLImageElement | null>;
@@ -77,8 +103,97 @@ const unfilteredDecodeCache = new Map<string, UnfilteredDecodeEntry>();
 let bubbleMagnifierEnabledState = false;
 const bubbleEnabledListeners = new Set<(enabled: boolean) => void>();
 
+// Runtime session circuit breaker (trips on WASM load failure, OOM, or 2 consecutive sticker timeouts > 2500ms).
+let sessionCircuitBroken = false;
+let sessionCircuitReason = '';
+let consecutiveStickerTimeouts = 0;
+
+// Lightweight main-thread WASM instance (Stage-1 only, NO .mabm loaded) for sync click hit-tests.
+let mainThreadWasm: BubbleCoreWasm | null = null;
+let mainThreadWasmInitPromise: Promise<BubbleCoreWasm | null> | null = null;
+
+export function isBubbleSessionCircuitBroken(): boolean {
+    return sessionCircuitBroken;
+}
+
+export function getBubbleSessionCircuitReason(): string {
+    return sessionCircuitReason;
+}
+
+export function tripBubbleSessionCircuitBreaker(reason = 'runtime-fault'): void {
+    if (sessionCircuitBroken) return;
+    sessionCircuitBroken = true;
+    sessionCircuitReason = reason;
+    cancelBubbleDetection();
+}
+
+export function recordStickerRenderOutcome(timedOut: boolean): void {
+    if (!timedOut) {
+        consecutiveStickerTimeouts = 0;
+        return;
+    }
+    consecutiveStickerTimeouts += 1;
+    if (consecutiveStickerTimeouts >= MAX_CONSECUTIVE_STICKER_TIMEOUTS) {
+        tripBubbleSessionCircuitBreaker('consecutive-sticker-timeout');
+    }
+}
+
+export function canUseBubbleMagnifier(): boolean {
+    return isBubbleZoomHardwareSupported() && !sessionCircuitBroken;
+}
+
+/** Test-only helper to reset circuit breaker & timeout counters between unit tests. */
+export function resetBubbleSessionCircuitBreakerForTests(): void {
+    sessionCircuitBroken = false;
+    sessionCircuitReason = '';
+    consecutiveStickerTimeouts = 0;
+}
+
+/** Test-only helper to inject a pre-instantiated `BubbleCoreWasm` for sync click hit-test unit tests. */
+export function setMainThreadWasmForTests(wasm: BubbleCoreWasm | null): void {
+    mainThreadWasm = wasm;
+    mainThreadWasmInitPromise = null;
+}
+
+function ensureMainThreadWasm(): Promise<BubbleCoreWasm | null> {
+    if (!canUseBubbleMagnifier()) return Promise.resolve(null);
+    if (mainThreadWasm) return Promise.resolve(mainThreadWasm);
+    if (mainThreadWasmInitPromise) return mainThreadWasmInitPromise;
+    mainThreadWasmInitPromise = (async () => {
+        try {
+            const bytes = getLoadedBubbleWasmBytes() ?? (await loadBubbleWasmAsset());
+            if (!bytes) {
+                if (typeof window !== 'undefined' && typeof fetch === 'function') {
+                    tripBubbleSessionCircuitBreaker('wasm-load-failed');
+                }
+                return null;
+            }
+            const instance = await instantiateBubbleCoreWasmFromBytes(bytes);
+            mainThreadWasm = instance;
+            return instance;
+        } catch {
+            tripBubbleSessionCircuitBreaker('wasm-instantiate-failed');
+            return null;
+        } finally {
+            mainThreadWasmInitPromise = null;
+        }
+    })();
+    return mainThreadWasmInitPromise;
+}
+
 /**
- * Current runtime bubble-magnifier enabled state (`bubbleSettings.enabled`),
+ * Non-blocking warmup of `bubble_core.wasm` + `bubble_micro_unet_v2.mabm` + lightweight
+ * main-thread WASM instance once the user enables bubble magnification on supported hardware.
+ * Guaranteed 0 network requests when `!canUseBubbleMagnifier()`.
+ */
+export function preloadBubbleModelAsset(): void {
+    if (!canUseBubbleMagnifier()) return;
+    preloadStaticAssets();
+    void ensureMainThreadWasm();
+}
+
+/**
+ * Current runtime bubble-magnifier enabled state (`bubbleSettings.enabled && canUseBubbleMagnifier()`),
  * used by `SpinnerImage` to gate `ImageBitmap` capture with zero idle memory overhead.
  */
 export function isBubbleMagnifierEnabled(): boolean {
@@ -91,7 +206,7 @@ export function isBubbleMagnifierEnabled(): boolean {
  * and notifies every mounted `SpinnerImage` to `.close()` its `ImageBitmap`.
  */
 export function setBubbleMagnifierEnabled(enabled: boolean): void {
-    const next = Boolean(enabled);
+    const next = Boolean(enabled) && canUseBubbleMagnifier();
     if (next === bubbleMagnifierEnabledState) return;
     bubbleMagnifierEnabledState = next;
     if (!next) {
@@ -295,6 +410,20 @@ export class BubbleSupersededError extends Error {
     }
 }
 
+class BubbleWorkerTimeoutError extends Error {
+    constructor(message = 'Bubble detection timed out') {
+        super(message);
+        this.name = 'BubbleWorkerTimeoutError';
+    }
+}
+
+class BubbleWasmLoadError extends Error {
+    constructor(message = 'Failed to load bubble_core.wasm') {
+        super(message);
+        this.name = 'BubbleWasmLoadError';
+    }
+}
+
 function isSupersededError(error: unknown): boolean {
     return (
         error instanceof BubbleSupersededError ||
@@ -307,6 +436,8 @@ interface WorkerDetectRequest {
     height: number;
     rgbaBuffer: ArrayBuffer;
     options: BubbleDetectorOptions;
+    wasmBytes?: Uint8Array | null;
+    wasmUrl?: string | null;
     seed?: { x: number; y: number; workScale?: number; allowFallback?: boolean };
 }
 
@@ -354,16 +485,15 @@ interface WorkerStickerRequest {
     colorFilter?: ReaderCustomFilterLike | null;
     rgbaTint?: StickerRgbaTint | null;
     shadowEnabled?: boolean;
-    shadowBlurRadius?: number;
-    shadowOffsetY?: number;
-    shadowOpacity?: number;
     devicePixelRatio?: number;
     allowExpand?: boolean;
     allowManualFallback?: boolean;
     modelBytes: Uint8Array | null;
+    wasmBytes: Uint8Array | null;
+    wasmUrl: string | null;
 }
 
-type WorkerStickerOutcome =
+export type WorkerStickerOutcome =
     | { kind: 'rendered'; sticker: NaturalStickerResult }
     | { kind: 'expand'; expandRoi: NaturalStickerRoi }
     | { kind: 'rejected' };
@@ -418,7 +548,7 @@ interface InFlightImageDetection {
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 2500;
-const STICKER_WORKER_TIMEOUT_MS = 8000;
+const STICKER_WORKER_TIMEOUT_MS = 2500;
 const MODEL_GRACE_MS = 250;
 const MAX_STICKER_HD_LONG_SIDE = 1280;
 const MAX_STICKER_HD_PIXELS = 2_000_000;
@@ -429,6 +559,7 @@ let imageGenerations = new WeakMap<HTMLImageElement, number>();
 let inFlightDetections = new WeakMap<HTMLImageElement, InFlightImageDetection>();
 let cancelEpoch = 0;
 let worker: Worker | null = null;
+let workerWasmSynced = false;
 let workerModelSynced = false;
 let workerSequence = 0;
 let activeWorkerTask: WorkerTask | null = null;
@@ -437,25 +568,32 @@ const workerQueue: WorkerTask[] = [];
 const BUILTIN_DETECTOR_ID = 'classic-cv';
 
 /**
- * Built-in detector. `detectForImage` keeps the worker path for this id so
- * the page never blocks; the object itself is only used for identity/version
- * and as the synchronous main-thread fallback.
+ * Built-in detector backed by single-source `bubble_core.wasm`.
+ * `detectForImage` routes through the module Worker so the main thread never blocks.
  */
 const builtinDetector: BubbleDetector = {
     id: BUILTIN_DETECTOR_ID,
     version: BUBBLE_DETECTOR_VERSION,
     detect(input, options) {
-        return detectBubbles(input, options);
+        if (!mainThreadWasm) return [];
+        return mainThreadWasm.detectBubblesRgba(input.rgba, input.width, input.height, {
+            maxWorkingSide: options?.maxWorkingSide ?? 960,
+            readingDirection: options?.readingDirection ?? 'rtl',
+            allowSilent: options?.allowSilent === true,
+            invertLuma: options?.invertLuma === true,
+            enableBanding: options?.enableBanding,
+            roiX: options?.roiX,
+            roiY: options?.roiY,
+            roiW: options?.roiW,
+            roiH: options?.roiH,
+            scoreThreshold: options?.scoreThreshold,
+            maxCandidates: options?.maxCandidates,
+        });
     },
 };
 
 const customProviders: BubbleDetectorProvider[] = [];
 
-/**
- * Registers a pluggable detector provider. The most recently registered
- * provider whose `getDetector()` returns a detector becomes active; removing
- * it restores the previous provider or the built-in `'classic-cv'`.
- */
 export function registerBubbleDetectorProvider(provider: BubbleDetectorProvider): () => void {
     if (!provider || typeof provider.id !== 'string' || typeof provider.getDetector !== 'function') {
         return () => {};
@@ -515,9 +653,6 @@ export function planBubbleBands(width: number, height: number): BubbleBand[] {
     let step = Math.max(1, bandHeight - overlap);
     let count = Math.max(1, Math.ceil(Math.max(0, height - bandHeight) / step) + 1);
     if (count > 64) {
-        // Very long strips must stay bounded: recompute the band height so 64
-        // bands (with the configured overlap) can cover the whole page, then
-        // widen the step if rounding still leaves one band too many.
         const overlapRatio = ratio > 8 ? 0.5 : 0.25;
         bandHeight = Math.min(
             height,
@@ -541,7 +676,7 @@ export function planBubbleBands(width: number, height: number): BubbleBand[] {
 }
 
 function createDetectionWorker(): Worker | null {
-    if (typeof Worker === 'undefined') return null;
+    if (!canUseBubbleMagnifier() || typeof Worker === 'undefined') return null;
     try {
         return new Worker(new URL('./BubbleDetectorWorker.ts', import.meta.url), { type: 'module' });
     } catch {
@@ -550,8 +685,10 @@ function createDetectionWorker(): Worker | null {
 }
 
 function ensureWorker(): Worker | null {
+    if (!canUseBubbleMagnifier()) return null;
     if (!worker) {
         worker = createDetectionWorker();
+        workerWasmSynced = false;
         workerModelSynced = false;
     }
     return worker;
@@ -566,7 +703,17 @@ function terminateWorker(): void {
         }
     }
     worker = null;
+    workerWasmSynced = false;
     workerModelSynced = false;
+}
+
+export function releaseBubbleWorkerArena(): void {
+    if (!worker) return;
+    try {
+        worker.postMessage({ type: 'releaseArena' });
+    } catch {
+        // Ignore teardown failures.
+    }
 }
 
 function settleWorkerTask(
@@ -584,6 +731,7 @@ function settleWorkerTask(
     }
     if (ok) {
         if (task.kind === 'sticker') {
+            recordStickerRenderOutcome(false);
             task.resolve(payload as WorkerStickerOutcome);
         } else {
             task.resolve(payload as BubbleCandidate[]);
@@ -694,6 +842,22 @@ function cancelImageGenerationTasks(
     }
 }
 
+function syncWorkerWasm(
+    currentWorker: Worker,
+    wasmBytes: Uint8Array | null | undefined,
+    wasmUrl: string | null | undefined,
+): void {
+    if (workerWasmSynced) return;
+    if (wasmBytes && wasmBytes.byteLength > 0) {
+        const wasmCopy = wasmBytes.slice().buffer;
+        currentWorker.postMessage({ type: 'initWasm', wasmBuffer: wasmCopy }, [wasmCopy]);
+        workerWasmSynced = true;
+    } else if (wasmUrl) {
+        currentWorker.postMessage({ type: 'initWasm', wasmUrl });
+        workerWasmSynced = true;
+    }
+}
+
 function pumpWorkerQueue(): void {
     while (!activeWorkerTask && workerQueue.length > 0) {
         const task = workerQueue.shift()!;
@@ -711,7 +875,10 @@ function pumpWorkerQueue(): void {
             if (activeWorkerTask?.id !== task.id) return;
             activeWorkerTask = null;
             terminateWorker();
-            settleWorkerTask(task, false, new Error('Bubble detection timed out'));
+            if (task.kind === 'sticker') {
+                recordStickerRenderOutcome(true);
+            }
+            settleWorkerTask(task, false, new BubbleWorkerTimeoutError('Bubble detection timed out'));
             pumpWorkerQueue();
         }, timeoutMs);
         activeWorkerTask = task;
@@ -723,6 +890,8 @@ function pumpWorkerQueue(): void {
                 expandRoi?: NaturalStickerRoi;
                 rejected?: boolean;
                 error?: string;
+                oom?: boolean;
+                wasmLoadFailed?: boolean;
             }>,
         ) => {
             if (activeWorkerTask?.id !== task.id) return;
@@ -731,6 +900,12 @@ function pumpWorkerQueue(): void {
             activeWorkerTask = null;
             if (task.isStale()) {
                 settleWorkerTask(task, false, new BubbleSupersededError('Bubble detection superseded'));
+            } else if (message.oom === true) {
+                tripBubbleSessionCircuitBreaker('wasm-oom');
+                settleWorkerTask(task, false, new WasmOomError(message.error || 'Bubble WASM OOM'));
+            } else if (message.wasmLoadFailed === true) {
+                tripBubbleSessionCircuitBreaker('wasm-load-failed');
+                settleWorkerTask(task, false, new BubbleWasmLoadError(message.error || 'Bubble WASM load failed'));
             } else if (message.error) {
                 settleWorkerTask(task, false, new Error(message.error));
             } else if (task.kind === 'sticker') {
@@ -761,12 +936,17 @@ function pumpWorkerQueue(): void {
         };
         try {
             if (task.kind === 'sticker') {
+                syncWorkerWasm(currentWorker, task.request.wasmBytes, task.request.wasmUrl);
                 if (task.request.modelBytes && !workerModelSynced) {
                     const modelCopy = task.request.modelBytes.slice().buffer;
                     currentWorker.postMessage({ type: 'initModel', modelBuffer: modelCopy }, [modelCopy]);
                     workerModelSynced = true;
                 }
-                const { modelBytes: _unusedModelBytes, ...stickerPayload } = task.request;
+                const {
+                    modelBytes: _unusedModelBytes,
+                    wasmBytes: _unusedWasmBytes,
+                    ...stickerPayload
+                } = task.request;
                 currentWorker.postMessage(
                     {
                         type: 'renderSticker',
@@ -776,7 +956,9 @@ function pumpWorkerQueue(): void {
                     [stickerPayload.modelRgbaBuffer, stickerPayload.hdRgbaBuffer],
                 );
             } else {
-                currentWorker.postMessage({ ...task.request, id: task.id }, [task.request.rgbaBuffer]);
+                syncWorkerWasm(currentWorker, task.request.wasmBytes, task.request.wasmUrl);
+                const { wasmBytes: _unusedWasmBytes, ...detectPayload } = task.request;
+                currentWorker.postMessage({ ...detectPayload, id: task.id }, [detectPayload.rgbaBuffer]);
             }
         } catch (error) {
             if (activeWorkerTask?.id === task.id) {
@@ -802,7 +984,7 @@ function runOnWorker(
     if (meta.isStale()) {
         return Promise.reject(new BubbleSupersededError('Bubble detection cancelled'));
     }
-    if (typeof Worker === 'undefined') {
+    if (!canUseBubbleMagnifier() || typeof Worker === 'undefined') {
         return Promise.reject(new Error('Bubble worker unavailable'));
     }
     return new Promise<BubbleCandidate[]>((resolve, reject) => {
@@ -837,7 +1019,7 @@ function runStickerOnWorker(
     if (meta.isStale()) {
         return Promise.reject(new BubbleSupersededError('Bubble sticker cancelled'));
     }
-    if (typeof Worker === 'undefined') {
+    if (!canUseBubbleMagnifier() || typeof Worker === 'undefined') {
         return Promise.reject(new Error('Bubble worker unavailable'));
     }
     return new Promise<WorkerStickerOutcome>((resolve, reject) => {
@@ -870,11 +1052,6 @@ export interface ReferencePageMetrics {
     physicalEdgeMask: number;
 }
 
-/**
- * Computes webtoon-safe capped full-page reference area (in work-canvas pixel coordinates)
- * and 4-bit physical page edge mask (`1=left, 2=right, 4=top, 8=bottom`) for any ROI/band,
- * aligned 1:1 with Android C++17 Stage-1 gating.
- */
 export function computeReferencePageMetrics(
     roiX: number,
     roiY: number,
@@ -909,6 +1086,13 @@ export function toWorkerDetectorOptions(
     if (options.allowSilent !== undefined) result.allowSilent = options.allowSilent;
     if (options.maxCandidates !== undefined) result.maxCandidates = options.maxCandidates;
     if (options.minDim !== undefined) result.minDim = options.minDim;
+    if (options.maxWorkingSide !== undefined) result.maxWorkingSide = options.maxWorkingSide;
+    if (options.invertLuma !== undefined) result.invertLuma = options.invertLuma;
+    if (options.enableBanding !== undefined) result.enableBanding = options.enableBanding;
+    if (options.roiX !== undefined) result.roiX = options.roiX;
+    if (options.roiY !== undefined) result.roiY = options.roiY;
+    if (options.roiW !== undefined) result.roiW = options.roiW;
+    if (options.roiH !== undefined) result.roiH = options.roiH;
     if (options.referencePageArea !== undefined) result.referencePageArea = options.referencePageArea;
     if (options.physicalEdgeMask !== undefined) result.physicalEdgeMask = options.physicalEdgeMask;
     if (overrides) Object.assign(result, overrides);
@@ -953,8 +1137,6 @@ function readRegion(
         const imageData = context.getImageData(0, 0, width, height);
         return { width, height, rgba: imageData.data, scale };
     } catch {
-        // A tainted canvas cannot be read without fetching the page again,
-        // which this feature intentionally never does.
         return null;
     } finally {
         canvas.width = 0;
@@ -962,8 +1144,28 @@ function readRegion(
     }
 }
 
-function detectInMainThread(region: RgbaRegion, options: BubbleDetectorOptions): BubbleCandidate[] {
-    return detectBubbles({ width: region.width, height: region.height, rgba: region.rgba }, options);
+function detectWithMainThreadWasm(region: RgbaRegion, options: BubbleDetectorOptions): BubbleCandidate[] {
+    if (!mainThreadWasm || !canUseBubbleMagnifier()) return [];
+    try {
+        return mainThreadWasm.detectBubblesRgba(region.rgba, region.width, region.height, {
+            maxWorkingSide: options.maxWorkingSide ?? 960,
+            readingDirection: options.readingDirection ?? 'rtl',
+            allowSilent: options.allowSilent === true,
+            invertLuma: options.invertLuma === true,
+            enableBanding: options.enableBanding,
+            roiX: options.roiX,
+            roiY: options.roiY,
+            roiW: options.roiW,
+            roiH: options.roiH,
+            scoreThreshold: options.scoreThreshold,
+            maxCandidates: options.maxCandidates,
+        });
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
+        return [];
+    }
 }
 
 async function detectBand(
@@ -973,11 +1175,11 @@ async function detectBand(
     options: BubbleDetectionRequestOptions,
     meta: WorkerTaskMeta,
     getPriority: () => BubbleDetectionPriority,
+    wasmBytes: Uint8Array | null,
 ): Promise<BubbleCandidate[]> {
-    if (meta.isStale()) return [];
+    if (meta.isStale() || !canUseBubbleMagnifier()) return [];
     const region = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
-    if (!region) return [];
-    if (meta.isStale()) return [];
+    if (!region || meta.isStale()) return [];
     const dims = getReadableSourceDims(img);
     const refMetrics = computeReferencePageMetrics(
         band.sx,
@@ -990,6 +1192,7 @@ async function detectBand(
         dims.height,
     );
     const workerOptions = toWorkerDetectorOptions(options, {
+        enableBanding: false,
         referencePageArea: options.referencePageArea ?? refMetrics.referencePageArea,
         physicalEdgeMask: options.physicalEdgeMask ?? refMetrics.physicalEdgeMask,
     });
@@ -1000,6 +1203,8 @@ async function detectBand(
                 height: region.height,
                 rgbaBuffer: region.rgba.buffer as ArrayBuffer,
                 options: workerOptions,
+                wasmBytes,
+                wasmUrl: resolveSameOriginWasmUrl(),
             },
             getPriority(),
             meta,
@@ -1018,13 +1223,13 @@ async function detectBand(
             bandIndex: band.index,
         }));
     } catch (error) {
-        if (isSupersededError(error) || meta.isStale()) return [];
+        if (isSupersededError(error) || meta.isStale() || !canUseBubbleMagnifier()) return [];
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+            return [];
+        }
         await yieldToMainThread();
-        if (meta.isStale()) return [];
-        // `runOnWorker` transfers the RGBA buffer to the worker, which detaches
-        // `region.rgba` (byteLength 0). Re-read the same band from the already
-        // decoded <img> so the fallback sees real pixels; this never issues a
-        // second HTTP request.
+        if (meta.isStale() || !canUseBubbleMagnifier() || !mainThreadWasm) return [];
         const fallback = readRegion(img, band.sx, band.sy, band.sw, band.sh, maxLongSide);
         if (!fallback || meta.isStale()) return [];
         const fallbackMetrics = computeReferencePageMetrics(
@@ -1038,10 +1243,11 @@ async function detectBand(
             dims.height,
         );
         const fallbackOptions = toWorkerDetectorOptions(options, {
+            enableBanding: false,
             referencePageArea: options.referencePageArea ?? fallbackMetrics.referencePageArea,
             physicalEdgeMask: options.physicalEdgeMask ?? fallbackMetrics.physicalEdgeMask,
         });
-        const bubbles = detectInMainThread(fallback, fallbackOptions);
+        const bubbles = detectWithMainThreadWasm(fallback, fallbackOptions);
         const scaleX = band.sw / fallback.width;
         const scaleY = band.sh / fallback.height;
         return bubbles.map((bubble) => ({
@@ -1066,8 +1272,7 @@ async function detectWithCustomDetector(
 ): Promise<BubbleCandidate[]> {
     const dims = getReadableSourceDims(img);
     const region = readRegion(img, 0, 0, dims.width, dims.height, longSide);
-    if (!region) return [];
-    if (isStale()) return [];
+    if (!region || isStale()) return [];
     const bubbles = await detector.detect(
         { width: region.width, height: region.height, rgba: region.rgba },
         toWorkerDetectorOptions(options),
@@ -1133,6 +1338,38 @@ function attachInFlightWaiter(
     });
 }
 
+async function resolveWasmBytesWithGrace(graceMs: number): Promise<Uint8Array | null> {
+    if (!canUseBubbleMagnifier()) return null;
+    const loaded = getLoadedBubbleWasmBytes();
+    if (loaded) return loaded;
+    const loadPromise = loadBubbleWasmAsset();
+    if (graceMs <= 0 || typeof setTimeout !== 'function') {
+        return getLoadedBubbleWasmBytes();
+    }
+    return new Promise<Uint8Array | null>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve(getLoadedBubbleWasmBytes());
+        }, graceMs);
+        loadPromise.then(
+            (bytes) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(bytes);
+            },
+            () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+            },
+        );
+    });
+}
+
 async function runFullPageDetection(
     img: HTMLImageElement,
     token: string,
@@ -1142,6 +1379,7 @@ async function runFullPageDetection(
     const { epoch, imgGeneration } = entry;
     const isStale = () =>
         entry.aborted ||
+        !canUseBubbleMagnifier() ||
         epoch !== cancelEpoch ||
         imageGenerations.get(img) !== imgGeneration;
     const taskMeta: WorkerTaskMeta = {
@@ -1158,9 +1396,22 @@ async function runFullPageDetection(
             isInMemoryImageUrl(meta.unfilteredSrc) &&
             meta.unfilteredSrc !== getCurrentImgSrc(img),
     );
-    const sourceImg = needsAsyncUnfiltered
-        ? (await resolveUnfilteredImage(img)).sourceImg
-        : (syncDecoded ?? img);
+    const syncWasm = getLoadedBubbleWasmBytes();
+    const needsAsyncWasm = Boolean(!syncWasm && typeof fetch === 'function' && resolveSameOriginWasmUrl());
+    let sourceImg: ReadableImageSource = syncDecoded ?? img;
+    let wasmBytes: Uint8Array | null = syncWasm;
+    if (needsAsyncUnfiltered && needsAsyncWasm) {
+        const [resolvedImg, resolvedWasm] = await Promise.all([
+            resolveUnfilteredImage(img).then((res) => res.sourceImg),
+            resolveWasmBytesWithGrace(MODEL_GRACE_MS),
+        ]);
+        sourceImg = resolvedImg;
+        wasmBytes = resolvedWasm;
+    } else if (needsAsyncUnfiltered) {
+        sourceImg = (await resolveUnfilteredImage(img)).sourceImg;
+    } else if (needsAsyncWasm) {
+        wasmBytes = await resolveWasmBytesWithGrace(MODEL_GRACE_MS);
+    }
     if (isStale()) return [];
     const sourceDims = getReadableSourceDims(sourceImg);
     const dispScaleX = img.naturalWidth / Math.max(1, sourceDims.width);
@@ -1169,8 +1420,6 @@ async function runFullPageDetection(
     const detector = getActiveBubbleDetector();
     const merged: BubbleCandidate[] = [];
     if (detector.id !== BUILTIN_DETECTOR_ID) {
-        // External providers own their own pipeline; keep per-image generation
-        // and abort checks so a superseded request cannot poison the cache.
         try {
             merged.push(...(await detectWithCustomDetector(sourceImg, detector, options, longSide, isStale)));
         } catch (error) {
@@ -1187,6 +1436,7 @@ async function runFullPageDetection(
                 options,
                 taskMeta,
                 () => entry.priority,
+                wasmBytes,
             );
             if (isStale()) return [];
             merged.push(...bandBubbles);
@@ -1214,6 +1464,7 @@ export function detectForImage(
     img: HTMLImageElement,
     options: BubbleDetectionRequestOptions = {},
 ): Promise<BubbleCandidate[]> {
+    if (!canUseBubbleMagnifier()) return Promise.resolve([]);
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return Promise.resolve([]);
     if (!img.complete) return Promise.resolve([]);
     if (options.signal?.aborted) return Promise.resolve([]);
@@ -1274,14 +1525,6 @@ export interface LocalRegionBounds {
     sh: number;
 }
 
-/**
- * Pure geometry helper for the local bubble search window. The window size is
- * clamped first and the origin is then pulled inside the image bounds, so a
- * click near an edge never shrinks the crop. Shrinking matters because the
- * detector's max stroke budget scales with the region width: on a 480px-wide
- * long strip a right-edge click used to produce a ~342px crop, which made
- * `0.08 * width` too small and dropped legitimate text strokes.
- */
 export function computeLocalRegionBounds(
     pointX: number,
     pointY: number,
@@ -1311,13 +1554,17 @@ export async function detectLocalForImage(
     clientY: number,
     options: BubbleDetectionRequestOptions = {},
 ): Promise<BubbleCandidate | null> {
+    if (!canUseBubbleMagnifier()) return null;
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
     const epoch = cancelEpoch;
-    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch;
+    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch || !canUseBubbleMagnifier();
     if (isStale()) return null;
     const dispPoint = clientToNatural(img, clientX, clientY);
     if (!dispPoint) return null;
-    const { sourceImg } = await resolveUnfilteredImage(img);
+    const [{ sourceImg }, wasmBytes] = await Promise.all([
+        resolveUnfilteredImage(img),
+        resolveWasmBytesWithGrace(MODEL_GRACE_MS),
+    ]);
     if (isStale()) return null;
     const sourceDims = getReadableSourceDims(sourceImg);
     const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
@@ -1362,6 +1609,8 @@ export async function detectLocalForImage(
                 height: region.height,
                 rgbaBuffer: region.rgba.buffer as ArrayBuffer,
                 options: workerOptions,
+                wasmBytes,
+                wasmUrl: resolveSameOriginWasmUrl(),
                 seed: { x: localX, y: localY, workScale: region.scale, allowFallback },
             },
             options.priority ?? 'high',
@@ -1371,35 +1620,29 @@ export async function detectLocalForImage(
         bubble = results[0] ?? null;
     } catch (error) {
         if (isSupersededError(error) || isStale()) return null;
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+            return null;
+        }
         await yieldToMainThread();
-        if (isStale()) return null;
-        // The worker transfer detached `region.rgba`; re-read the same crop
-        // from the decoded image (no extra HTTP request) before falling back.
+        if (isStale() || !mainThreadWasm) return null;
         const fallback = readRegion(sourceImg, sx, sy, sw, sh, 768);
         if (!fallback || isStale()) return null;
-        const fallbackMetrics = computeReferencePageMetrics(
-            sx,
-            sy,
-            sw,
-            sh,
-            fallback.width,
-            fallback.height,
-            sourceDims.width,
-            sourceDims.height,
-        );
-        const fallbackOptions = toWorkerDetectorOptions(options, {
-            scoreThreshold: Math.min(0.28, options.scoreThreshold ?? 0.28),
-            allowSilent: options.allowSilent === true,
-            maxCandidates: 8,
-            referencePageArea: options.referencePageArea ?? fallbackMetrics.referencePageArea,
-            physicalEdgeMask: options.physicalEdgeMask ?? fallbackMetrics.physicalEdgeMask,
-        });
-        bubble = detectLocalSeed(
-            { width: fallback.width, height: fallback.height, rgba: fallback.rgba },
-            (origPoint.x - sx) * fallback.scale,
-            (origPoint.y - sy) * fallback.scale,
-            { ...fallbackOptions, workScale: fallback.scale, allowFallback },
-        );
+        try {
+            bubble = mainThreadWasm.detectLocalSeedRgba(
+                fallback.rgba,
+                fallback.width,
+                fallback.height,
+                (origPoint.x - sx) * fallback.scale,
+                (origPoint.y - sy) * fallback.scale,
+                { allowFallback },
+            );
+        } catch (err) {
+            if (isWasmOomError(err)) {
+                tripBubbleSessionCircuitBreaker('wasm-oom');
+            }
+            return null;
+        }
     }
     if (!bubble || isStale()) return null;
     const origRect: BubbleRect = {
@@ -1421,26 +1664,69 @@ export function getCachedBubbles(img: HTMLImageElement): BubbleCandidate[] | nul
     return cached.bubbles;
 }
 
+export interface SingleTapTier2RescueGateInput {
+    displayStyle: BubbleDisplayStyle;
+    wasmReady: boolean;
+    unetReady: boolean;
+    circuitBroken: boolean;
+    toleranceNatural?: number;
+}
+
 /**
- * Synchronous local hit test used by the click predicate. It only reads a
- * small region around the click so the page can either open the popup or let
- * the existing tap-zone logic run without waiting for a worker round trip.
+ * Pure R8-c single-tap neural-gated Tier-2 rescue admission predicate:
+ * Admits Tier-1 (`> 0.28`) & Tier-2 white-paper text blocks (`0.34`) strictly when
+ * `score >= 0.30` in `natural_sticker` mode with WASM+UNet ready, while hard-rejecting
+ * Tier-3 (`0.20`) blank-area fallback boxes or out-of-tolerance boxes.
+ */
+export function evaluateSingleTapTier2RescueCandidate(
+    candidate: BubbleCandidate | null | undefined,
+    tapX: number,
+    tapY: number,
+    gate: SingleTapTier2RescueGateInput,
+): BubbleCandidate | null {
+    if (gate.displayStyle !== 'natural_sticker') return null;
+    if (!gate.wasmReady || !gate.unetReady || gate.circuitBroken) return null;
+    if (!candidate || !Number.isFinite(candidate.score) || candidate.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) {
+        return null;
+    }
+    const tolerance = gate.toleranceNatural ?? 24;
+    return findBubbleAt([candidate], tapX, tapY, tolerance);
+}
+
+export interface ClickCandidateSyncOptions {
+    displayStyle?: BubbleDisplayStyle;
+    toleranceNatural?: number;
+}
+
+/**
+ * Synchronous local hit test used by the click predicate (`consumeBubbleClick`),
+ * powered 100% by single-source `bubble_core.wasm` (zero duplicate TS CV code).
+ *
+ * Includes R8-c single-tap neural-gated Tier-2 rescue when Stage-1 misses in
+ * `natural_sticker` mode and WASM + `.mabm` are ready (requiring `score >= 0.30`).
  */
 export function detectClickCandidateSync(
     img: HTMLImageElement,
     clientX: number,
     clientY: number,
     readingDirection: BubbleReadingDirection = 'rtl',
+    clickOptions?: ClickCandidateSyncOptions,
 ): { bubbles: BubbleCandidate[]; index: number } | null {
+    if (!canUseBubbleMagnifier()) return null;
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
     const point = clientToNatural(img, clientX, clientY);
     if (!point) return null;
+    const tolerance = clickOptions?.toleranceNatural ?? 24;
     const cached = getCachedBubbles(img);
     if (cached) {
-        const hit = findBubbleAt(cached, point.x, point.y, 24);
+        const hit = findBubbleAt(cached, point.x, point.y, tolerance);
         if (hit) {
             return { bubbles: cached, index: cached.indexOf(hit) };
         }
+    }
+    if (!mainThreadWasm) {
+        void ensureMainThreadWasm();
+        return null;
     }
     const meta = getUnfilteredPageSource(img);
     const decodedUnfiltered = meta?.hasBakedOverride ? getDecodedUnfilteredImageSync(img) : null;
@@ -1461,58 +1747,138 @@ export function detectClickCandidateSync(
         720,
         0.65,
     );
-    const region = readRegion(sourceImg, sx, sy, sw, sh, 960);
-    if (!region) return null;
-    if (
+
+    // Build a webtoon-safe context band (width = full page width, height <= 2 * width)
+    // so C++17 `detectBubblesRgba` natively computes exact `physEdgeMask` (physBt vs innerRoiBt)
+    // and capped `fullRefWorkArea` without drawing huge 12,000px webtoons on click.
+    const bandW = sourceDims.width;
+    const maxBandH = Math.min(sourceDims.height, Math.max(sh + 16, sourceDims.width * 2));
+    let bandY = Math.max(0, Math.min(sourceDims.height - maxBandH, Math.floor(origPoint.y - maxBandH * 0.5)));
+    if (sy > 0 && sy - bandY < 4) {
+        bandY = Math.max(0, sy - 4);
+    }
+    if (sy + sh < sourceDims.height && bandY + maxBandH - (sy + sh) < 4) {
+        bandY = Math.min(sourceDims.height - maxBandH, sy + sh + 4 - maxBandH);
+    }
+    const bandH = Math.min(sourceDims.height - bandY, maxBandH);
+
+    const bandRegion = readRegion(sourceImg, 0, bandY, bandW, bandH, 960);
+    if (!bandRegion) return null;
+
+    const needsUninvert = Boolean(
         !decodedUnfiltered &&
-        meta?.hasBakedOverride &&
-        (meta.hasInvert || img.dataset?.readerHasInvert === 'true')
-    ) {
-        // First-click race before offscreen blob decode settles: un-invert local crop in memory.
-        const pixels = region.rgba;
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
+    if (needsUninvert) {
+        const pixels = bandRegion.rgba;
         for (let p = 0; p < pixels.length; p += 4) {
             pixels[p] = 255 - pixels[p];
             pixels[p + 1] = 255 - pixels[p + 1];
             pixels[p + 2] = 255 - pixels[p + 2];
         }
     }
-    const refMetrics = computeReferencePageMetrics(
-        sx,
-        sy,
-        sw,
-        sh,
-        region.width,
-        region.height,
-        sourceDims.width,
-        sourceDims.height,
+
+    const roiX = Math.max(0, Math.min(bandRegion.width - 1, Math.floor((sx / Math.max(1, bandW)) * bandRegion.width)));
+    const roiY = Math.max(
+        0,
+        Math.min(bandRegion.height - 1, Math.floor(((sy - bandY) / Math.max(1, bandH)) * bandRegion.height)),
     );
-    const bubbles = detectBubbles(
-        { width: region.width, height: region.height, rgba: region.rgba },
-        {
-            scoreThreshold: 0.36,
-            allowSilent: false,
+    const roiRight = Math.max(
+        roiX + 1,
+        Math.min(bandRegion.width, Math.ceil(((sx + sw) / Math.max(1, bandW)) * bandRegion.width)),
+    );
+    const roiBottom = Math.max(
+        roiY + 1,
+        Math.min(bandRegion.height, Math.ceil(((sy + sh - bandY) / Math.max(1, bandH)) * bandRegion.height)),
+    );
+    const roiW = roiRight - roiX;
+    const roiH = roiBottom - roiY;
+
+    let bubbles: BubbleCandidate[];
+    try {
+        bubbles = mainThreadWasm.detectBubblesRgba(bandRegion.rgba, bandRegion.width, bandRegion.height, {
+            logicalWidth: bandW,
+            logicalHeight: bandH,
+            maxWorkingSide: 960,
             readingDirection,
+            allowSilent: false,
+            invertLuma: false,
+            enableBanding: false,
+            roiX,
+            roiY,
+            roiW,
+            roiH,
+            scoreThreshold: 0.36,
             maxCandidates: 32,
-            referencePageArea: refMetrics.referencePageArea,
-            physicalEdgeMask: refMetrics.physicalEdgeMask,
-        },
-    );
-    const scaleX = (sw / region.width) / toOrigX;
-    const scaleY = (sh / region.height) / toOrigY;
-    const origOffsetX = sx / toOrigX;
-    const origOffsetY = sy / toOrigY;
+        });
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
+        return null;
+    }
+
     const mapped = bubbles.map((bubble) => ({
         ...bubble,
         rect: {
-            x: origOffsetX + bubble.rect.x * scaleX,
-            y: origOffsetY + bubble.rect.y * scaleY,
-            w: bubble.rect.w * scaleX,
-            h: bubble.rect.h * scaleY,
+            x: bubble.rect.x / toOrigX,
+            y: (bandY + bubble.rect.y) / toOrigY,
+            w: bubble.rect.w / toOrigX,
+            h: bubble.rect.h / toOrigY,
         },
     }));
-    const hit = findBubbleAt(mapped, point.x, point.y, 24);
-    if (!hit) return null;
-    return { bubbles: mapped, index: mapped.indexOf(hit) };
+    const hit = findBubbleAt(mapped, point.x, point.y, tolerance);
+    if (hit) {
+        return { bubbles: mapped, index: mapped.indexOf(hit) };
+    }
+
+    // R8-c single-tap neural-gated Tier-2 rescue (strictly requires natural_sticker + WASM + .mabm + score >= 0.30).
+    const displayStyle = clickOptions?.displayStyle ?? 'natural_sticker';
+    const unetReady = getLoadedBubbleModelBytes() !== null;
+    if (displayStyle === 'natural_sticker' && unetReady && canUseBubbleMagnifier()) {
+        try {
+            const tapBandX = (origPoint.x / Math.max(1, bandW)) * bandRegion.width;
+            const tapBandY = ((origPoint.y - bandY) / Math.max(1, bandH)) * bandRegion.height;
+            const seed = mainThreadWasm.detectLocalSeedRgba(
+                bandRegion.rgba,
+                bandRegion.width,
+                bandRegion.height,
+                tapBandX,
+                tapBandY,
+                { allowFallback: false },
+            );
+            if (seed) {
+                const scaleX = bandW / Math.max(1, bandRegion.width);
+                const scaleY = bandH / Math.max(1, bandRegion.height);
+                const mappedSeed: BubbleCandidate = {
+                    ...seed,
+                    rect: {
+                        x: (seed.rect.x * scaleX) / toOrigX,
+                        y: (bandY + seed.rect.y * scaleY) / toOrigY,
+                        w: (seed.rect.w * scaleX) / toOrigX,
+                        h: (seed.rect.h * scaleY) / toOrigY,
+                    },
+                };
+                const rescued = evaluateSingleTapTier2RescueCandidate(mappedSeed, point.x, point.y, {
+                    displayStyle,
+                    wasmReady: true,
+                    unetReady,
+                    circuitBroken: sessionCircuitBroken,
+                    toleranceNatural: tolerance,
+                });
+                if (rescued) {
+                    return { bubbles: [rescued], index: 0 };
+                }
+            }
+        } catch (error) {
+            if (isWasmOomError(error)) {
+                tripBubbleSessionCircuitBreaker('wasm-oom');
+            }
+        }
+    }
+
+    return null;
 }
 
 export function cancelBubbleDetection(): void {
@@ -1546,14 +1912,16 @@ export function clearBubbleDetectionCache(img?: HTMLImageElement): void {
 }
 
 export function getBubbleReadingDirection(value: number): BubbleReadingDirection {
-    // ReadingDirection.RTL === 1 in the upstream enum; keep this helper free
-    // of a hard import so host services stay testable in isolation.
     return value === 1 ? 'rtl' : 'ltr';
 }
 
-function readSquareModelRoi(img: ReadableImageSource, roi: NaturalStickerRoi): Uint8ClampedArray | null {
+function readSquareModelRoi(
+    img: ReadableImageSource,
+    roi: NaturalStickerRoi,
+    modelSize = roi.modelSize ?? MABM_INPUT_SIZE,
+): Uint8ClampedArray | null {
     if (typeof document === 'undefined') return null;
-    const size = MABM_INPUT_SIZE;
+    const size = modelSize === 320 ? 320 : MABM_INPUT_SIZE;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
@@ -1564,7 +1932,6 @@ function readSquareModelRoi(img: ReadableImageSource, roi: NaturalStickerRoi): U
         return null;
     }
     try {
-        // Fill out-of-page margins white (exact match to BubbleMicroUNet training framing).
         context.fillStyle = '#ffffff';
         context.fillRect(0, 0, size, size);
         context.imageSmoothingEnabled = true;
@@ -1628,6 +1995,7 @@ function readHdStickerRegion(
 }
 
 async function resolveModelBytesWithGrace(graceMs: number): Promise<Uint8Array | null> {
+    if (!canUseBubbleMagnifier()) return null;
     const loaded = getLoadedBubbleModelBytes();
     if (loaded) return loaded;
     const loadPromise = loadBubbleModelAsset();
@@ -1659,29 +2027,73 @@ async function resolveModelBytesWithGrace(graceMs: number): Promise<Uint8Array |
 }
 
 /**
- * Extracts ROI + HD pixels from the unfiltered in-memory original image (zero
- * network page fetches; decoupled from baked `overrideSrc` filters per `Rev44-P1-2`)
- * and delegates the entire v2.2 sticker pipeline (BubbleMicroUNet v2.2 -> Stage-2
- * single 1.46x/1.65x inner-wall auto-expand -> Stage-3 black-line neck cut + internal
- * bold-text exemption + 6-metric/R5 spiky-burst gate -> Stage-4 BT.709 Fast Guided Filter
- * + white-core dark-spike shaving + AA-preserving hole closing -> foreground-only color
- * filter + RGBA tint + independent 3-pass O(1) box-blur shadow) to `BubbleDetectorWorker.ts`.
- *
- * Returns `null` when Stage-3 rejects a non-bubble click (never falls back to
- * rectangular card).
+ * Pure R6 multi-hop expansion coordinator (`hop < MAX_WALL_HIT_EXPANSION_HOPS = 2`).
+ * When hop 1 or hop 2 fails Stage-3, preserves the last valid hop by rendering it
+ * with `allowExpand = false` (instant `probCache` hit in Worker) instead of dropping the popup.
+ */
+export async function runR6StickerHopLoop(
+    initialRoi: NaturalStickerRoi,
+    executePass: (roi: NaturalStickerRoi, allowExpand: boolean) => Promise<WorkerStickerOutcome | null>,
+    isStale: () => boolean,
+    maxHops = MAX_WALL_HIT_EXPANSION_HOPS,
+): Promise<NaturalStickerResult | null> {
+    let currentRoi = initialRoi;
+    let lastValidRoi: NaturalStickerRoi | null = null;
+    let hop = 0;
+
+    while (hop < maxHops) {
+        if (isStale()) return null;
+        const outcome = await executePass(currentRoi, true);
+        if (isStale()) return null;
+        if (!outcome || outcome.kind === 'rejected') {
+            if (lastValidRoi) {
+                const fallback = await executePass(lastValidRoi, false);
+                return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
+            }
+            return null;
+        }
+        if (outcome.kind === 'rendered') {
+            return outcome.sticker;
+        }
+        lastValidRoi = currentRoi;
+        currentRoi = outcome.expandRoi;
+        hop += 1;
+    }
+
+    if (isStale()) return null;
+    const finalOutcome = await executePass(currentRoi, false);
+    if (isStale()) return null;
+    if (finalOutcome?.kind === 'rendered') {
+        return finalOutcome.sticker;
+    }
+    if (lastValidRoi) {
+        const fallback = await executePass(lastValidRoi, false);
+        return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
+    }
+    return null;
+}
+
+/**
+ * Extracts ROI + HD pixels from the unfiltered in-memory original image (zero network
+ * page fetches; decoupled from baked `overrideSrc` filters per `Rev44-P1-2`) and delegates
+ * the entire Stage-2/3/4 sticker pipeline to `BubbleDetectorWorker.ts` (`bubble_core.wasm`),
+ * running up to `MAX_WALL_HIT_EXPANSION_HOPS = 2` R6 anchored wall-hit hops with safe
+ * fallback to the previous valid hop.
  */
 export async function renderNaturalStickerForImage(
     img: HTMLImageElement,
     options: NaturalStickerRequestOptions,
 ): Promise<NaturalStickerResult | null> {
+    if (!canUseBubbleMagnifier()) return null;
     if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
     const epoch = cancelEpoch;
-    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch;
+    const isStale = () => Boolean(options.signal?.aborted) || epoch !== cancelEpoch || !canUseBubbleMagnifier();
     if (isStale()) return null;
 
-    const [{ sourceImg, isUnfilteredOverride }, modelBytes] = await Promise.all([
+    const [{ sourceImg, isUnfilteredOverride }, modelBytes, wasmBytes] = await Promise.all([
         resolveUnfilteredImage(img),
         resolveModelBytesWithGrace(MODEL_GRACE_MS),
+        resolveWasmBytesWithGrace(MODEL_GRACE_MS),
     ]);
     if (isStale()) return null;
 
@@ -1689,6 +2101,7 @@ export async function renderNaturalStickerForImage(
     const effectiveColorFilter =
         meta?.hasBakedOverride && !isUnfilteredOverride ? null : (options.colorFilter ?? null);
 
+    const activeModelSize = getLoadedBubbleModelHeader()?.inputSize ?? MABM_INPUT_SIZE;
     const sourceDims = getReadableSourceDims(sourceImg);
     const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
     const toOrigY = sourceDims.height / Math.max(1, img.naturalHeight);
@@ -1702,6 +2115,8 @@ export async function renderNaturalStickerForImage(
         sourceDims.width,
         sourceDims.height,
         origTapPoint,
+        1.48,
+        activeModelSize,
     );
     const targetPixelScale =
         (options.targetPixelScale ?? 1) *
@@ -1715,11 +2130,12 @@ export async function renderNaturalStickerForImage(
         roi: NaturalStickerRoi,
         allowExpand: boolean,
     ): Promise<WorkerStickerOutcome | null> => {
-        const modelRgba = readSquareModelRoi(sourceImg, roi);
+        const gridSize = roi.modelSize === 320 ? 320 : MABM_INPUT_SIZE;
+        const modelRgba = readSquareModelRoi(sourceImg, roi, gridSize);
         const hdRegion = readHdStickerRegion(sourceImg, roi, targetPixelScale);
         if (!modelRgba || !hdRegion || isStale()) return null;
 
-        const cacheKey = `${sourceToken}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}`;
+        const cacheKey = `${sourceToken}|${gridSize}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}`;
         try {
             return await runStickerOnWorker(
                 {
@@ -1733,76 +2149,76 @@ export async function renderNaturalStickerForImage(
                     colorFilter: effectiveColorFilter,
                     rgbaTint: options.rgbaTint,
                     shadowEnabled: options.shadowEnabled,
-                    shadowBlurRadius: options.shadowBlurRadius,
-                    shadowOffsetY: options.shadowOffsetY,
-                    shadowOpacity: options.shadowOpacity,
                     devicePixelRatio: options.devicePixelRatio,
                     allowExpand,
                     allowManualFallback: Boolean(options.allowManualFallback),
                     modelBytes,
+                    wasmBytes,
+                    wasmUrl: resolveSameOriginWasmUrl(),
                 },
                 { epoch, signal: options.signal, isStale },
             );
         } catch (error) {
             if (isSupersededError(error) || isStale()) return null;
+            if (isWasmOomError(error)) {
+                tripBubbleSessionCircuitBreaker('wasm-oom');
+                return null;
+            }
+            if (error instanceof BubbleWorkerTimeoutError || error instanceof BubbleWasmLoadError) {
+                return null;
+            }
             await yieldToMainThread();
-            if (isStale()) return null;
-            // Worker unavailable or crashed: zero-network classic fallback on freshly re-read pixels.
-            const fallbackModel = readSquareModelRoi(sourceImg, roi);
+            if (isStale() || !mainThreadWasm) return null;
+            // Worker crashed transiently: reuse single-source WASM on freshly re-read pixels (zero network).
+            const fallbackModel = readSquareModelRoi(sourceImg, roi, MABM_INPUT_SIZE);
             const fallbackHd = readHdStickerRegion(sourceImg, roi, targetPixelScale);
             if (!fallbackModel || !fallbackHd || isStale()) return null;
-            const rendered = renderNaturalBubbleSticker(
-                {
-                    modelRgba: fallbackModel,
-                    hdRgba: fallbackHd.rgba,
-                    hdPixelWidth: fallbackHd.width,
-                    hdPixelHeight: fallbackHd.height,
-                    roi,
-                    bubbleKind: options.bubbleKind,
-                    colorFilter: effectiveColorFilter,
-                    rgbaTint: options.rgbaTint,
-                    shadowEnabled: options.shadowEnabled,
-                    shadowBlurRadius: options.shadowBlurRadius,
-                    shadowOffsetY: options.shadowOffsetY,
-                    shadowOpacity: options.shadowOpacity,
-                    devicePixelRatio: options.devicePixelRatio,
-                    allowExpand,
-                    allowManualFallback: Boolean(options.allowManualFallback),
-                },
-                null,
-            );
-            if (!rendered) return { kind: 'rejected' };
-            if (rendered.expandRoi) return { kind: 'expand', expandRoi: rendered.expandRoi };
-            return {
-                kind: 'rendered',
-                sticker: {
-                    rgbaBuffer: rendered.rgbaBuffer,
-                    width: rendered.width,
-                    height: rendered.height,
-                    tightWidth: rendered.tightWidth,
-                    tightHeight: rendered.tightHeight,
-                    padLeft: rendered.padLeft,
-                    padTop: rendered.padTop,
-                    padRight: rendered.padRight,
-                    padBottom: rendered.padBottom,
-                    tightNaturalRect: rendered.tightNaturalRect,
-                    usedNeuralModel: rendered.usedNeuralModel,
-                },
-            };
+            try {
+                const rendered = renderNaturalBubbleSticker(
+                    {
+                        modelRgba: fallbackModel,
+                        hdRgba: fallbackHd.rgba,
+                        hdPixelWidth: fallbackHd.width,
+                        hdPixelHeight: fallbackHd.height,
+                        roi: { ...roi, modelSize: MABM_INPUT_SIZE },
+                        bubbleKind: options.bubbleKind,
+                        colorFilter: effectiveColorFilter,
+                        rgbaTint: options.rgbaTint,
+                        shadowEnabled: options.shadowEnabled,
+                        allowExpand,
+                        allowManualFallback: Boolean(options.allowManualFallback),
+                    },
+                    mainThreadWasm,
+                );
+                if (!rendered) return { kind: 'rejected' };
+                if (rendered.expandRoi) return { kind: 'expand', expandRoi: rendered.expandRoi };
+                return {
+                    kind: 'rendered',
+                    sticker: {
+                        rgbaBuffer: rendered.rgbaBuffer,
+                        width: rendered.width,
+                        height: rendered.height,
+                        tightWidth: rendered.tightWidth,
+                        tightHeight: rendered.tightHeight,
+                        padLeft: rendered.padLeft,
+                        padTop: rendered.padTop,
+                        padRight: rendered.padRight,
+                        padBottom: rendered.padBottom,
+                        tightNaturalRect: rendered.tightNaturalRect,
+                        usedNeuralModel: rendered.usedNeuralModel,
+                    },
+                };
+            } catch (err) {
+                if (isWasmOomError(err)) {
+                    tripBubbleSessionCircuitBreaker('wasm-oom');
+                }
+                return null;
+            }
         }
     };
 
-    let outcome = await executePass(roi1, true);
-    if (!outcome || isStale()) return null;
-    if (outcome.kind === 'expand') {
-        // Stage-2 (2A): strictly at most ONE expanded Pass-2 re-run.
-        outcome = await executePass(outcome.expandRoi, false);
-        if (!outcome || isStale()) return null;
-    }
-    if (outcome.kind !== 'rendered') {
-        return null;
-    }
-    const { sticker } = outcome;
+    const sticker = await runR6StickerHopLoop(roi1, executePass, isStale, MAX_WALL_HIT_EXPANSION_HOPS);
+    if (!sticker || isStale()) return null;
     if (toOrigX === 1 && toOrigY === 1) {
         return sticker;
     }

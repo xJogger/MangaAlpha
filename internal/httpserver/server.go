@@ -878,8 +878,8 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 			serveValidatedAsset(w, r, asset, cacheControl)
 			return
 		}
-		// Missing asset files under /reader/assets/ must 404 rather than fall back to index.html
-		if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "locales/") {
+		// Missing asset files under /reader/assets/, /reader/locales/, or /reader/models/ must 404 rather than fall back to index.html
+		if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "locales/") || strings.HasPrefix(rel, "models/") {
 			http.NotFound(w, r)
 			return
 		}
@@ -921,6 +921,8 @@ func staticContentType(rel string) string {
 		return "text/plain; charset=utf-8"
 	case ".ico":
 		return "image/x-icon"
+	case ".wasm":
+		return "application/wasm"
 	case ".webmanifest":
 		return "application/manifest+json"
 	default:

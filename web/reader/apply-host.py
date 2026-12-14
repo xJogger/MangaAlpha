@@ -47,8 +47,7 @@ def main() -> None:
     shutil.copy2(host_dir / "host" / "MangaFilterSettings.tsx", target_host_dir / "MangaFilterSettings.tsx")
     shutil.copy2(host_dir / "host" / "ReaderFilterQuickControl.tsx", target_host_dir / "ReaderFilterQuickControl.tsx")
     shutil.copy2(host_dir / "host" / "BubbleDetectorTypes.ts", target_host_dir / "BubbleDetectorTypes.ts")
-    shutil.copy2(host_dir / "host" / "BubbleDetectorCore.ts", target_host_dir / "BubbleDetectorCore.ts")
-    shutil.copy2(host_dir / "host" / "BubbleMicroUnetCore.ts", target_host_dir / "BubbleMicroUnetCore.ts")
+    shutil.copy2(host_dir / "host" / "BubbleCoreWasm.ts", target_host_dir / "BubbleCoreWasm.ts")
     shutil.copy2(host_dir / "host" / "BubbleModelAssetLoader.ts", target_host_dir / "BubbleModelAssetLoader.ts")
     shutil.copy2(host_dir / "host" / "NaturalBubbleStickerEngine.ts", target_host_dir / "NaturalBubbleStickerEngine.ts")
     shutil.copy2(host_dir / "host" / "BubbleDetectorWorker.ts", target_host_dir / "BubbleDetectorWorker.ts")
@@ -64,6 +63,10 @@ def main() -> None:
     shutil.copy2(
         host_dir / "public" / "models" / "bubble_micro_unet_v2.mabm",
         target_models_dir / "bubble_micro_unet_v2.mabm",
+    )
+    shutil.copy2(
+        host_dir / "public" / "models" / "bubble_core.wasm",
+        target_models_dir / "bubble_core.wasm",
     )
 
     # 2. Relax Node engine constraint & simplify build script in package.json
@@ -3712,6 +3715,7 @@ import { ReaderBubbleMagnifier } from '@/host/ReaderBubbleMagnifier.tsx';""",
 import {
     clearUnfilteredPageSource,
     isBubbleMagnifierEnabled,
+    isBubbleZoomHardwareSupported,
     registerUnfilteredPageSource,
     subscribeBubbleMagnifierEnabled,
 } from '@/host/BubbleDetectionService.ts';
@@ -3754,7 +3758,7 @@ import type { ReaderCustomFilterLike } from '@/host/ReaderFilterTypes.ts';""",
     const unfilteredBitmapRef = useRef<{ url: string; bitmap: ImageBitmap } | null>(null);
     const latestImageSourceUrlRef = useRef<string | undefined>(undefined);
     const [bubbleEnabledViaBus, setBubbleEnabledViaBus] = useState<boolean>(() => isBubbleMagnifierEnabled());
-    const bubbleEnabled = Boolean(dataBubbleEnabled ?? bubbleEnabledViaBus);
+    const bubbleEnabled = isBubbleZoomHardwareSupported() && Boolean(dataBubbleEnabled ?? bubbleEnabledViaBus);
     const bubbleEnabledRef = useRef<boolean>(bubbleEnabled);
     bubbleEnabledRef.current = bubbleEnabled;
 

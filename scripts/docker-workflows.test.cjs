@@ -460,6 +460,12 @@ test('Dockerfile, README.md, and docs/RELEASING.md preserve runtime compatibilit
   assert.match(dockerfile, /ENTRYPOINT \["fake-komga-115"\]/);
   assert.match(dockerfile, /FK115_DATA_DIR=\/data/);
   assert.match(dockerfile, /VOLUME \["\/data"\]/);
+  // reader-build compiles bubble_core.wasm via clang/lld before build-reader.sh; runtime alpine stage stays zero-bloat
+  const readerBuildStage = dockerfile.split(/^FROM\s+/m)[1] || '';
+  const runtimeStage = dockerfile.split(/^FROM\s+alpine:/m)[1] || '';
+  assert.match(readerBuildStage, /\bclang\b[\s\S]*\blld\b/);
+  assert.match(readerBuildStage, /bash scripts\/build-bubble-wasm\.sh[\s\S]*bash scripts\/build-reader\.sh/);
+  assert.equal(/\bclang\b|\blld\b/.test(runtimeStage), false, 'runtime alpine stage must not install clang/lld');
 
   const readme = readRepoFile('README.md');
   assert.match(readme, /--name mangaalpha/);

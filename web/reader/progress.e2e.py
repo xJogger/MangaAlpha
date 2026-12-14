@@ -2563,15 +2563,18 @@ def bubble_magnifier_interactions_and_modes(fixture):
             )
             _bub_close_overlay(page)
 
-            # --- Single page: natural sticker cutout, zero extra page fetch, <=1 model fetch, canvas + keys. ---
+            # --- Single page: natural sticker cutout, zero extra page fetch, <=1 model/wasm fetch, canvas + keys. ---
             page_requests = []
             model_requests = []
+            wasm_requests = []
 
             def record_page_request(request):
                 if f"/api/v1/books/{book['id']}/pages/" in request.url:
                     page_requests.append(request.url)
                 if "bubble_micro_unet_v2.mabm" in request.url:
                     model_requests.append(request.url)
+                if "bubble_core.wasm" in request.url:
+                    wasm_requests.append(request.url)
 
             page.on("request", record_page_request)
             fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
@@ -2596,6 +2599,9 @@ def bubble_magnifier_interactions_and_modes(fixture):
             )
             assert len(model_requests) <= 1, (
                 f"expected at most 1 cached static model fetch, saw {len(model_requests)}: {model_requests}"
+            )
+            assert len(wasm_requests) <= 1, (
+                f"expected at most 1 cached static wasm fetch, saw {len(wasm_requests)}: {wasm_requests}"
             )
 
             sample = _bub_canvas_sample(page)
@@ -3244,6 +3250,102 @@ def bubble_magnifier_baked_levels_invert_override_src(fixture):
         )
 
 
+def bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture):
+    """Wave 2B hardware admission gate E2E: missing WASM SIMD hides quick button, disables settings, and fetches 0 .wasm/.mabm assets."""
+    (book,) = fixture.books("Bubbles")
+    bubbles_key = f"webui.reader.series.{fixture.series['Bubbles']}"
+    setting_key = "webUI_bubbleMagnifier"
+
+    try:
+        # Even if the user previously enabled bubble zoom on another device, an unsupported browser must keep it inert.
+        fixture.settings({
+            "webUI_readingMode": "0",
+            "webUI_readingDirection": "1",
+            "webUI_pageScaleMode": None,
+            "webUI_shouldUseAutoWebtoonMode": "false",
+        })
+        fixture.settings(
+            {
+                setting_key: json.dumps(
+                    {
+                        "enabled": True,
+                        "showOutlines": True,
+                        "zoom": "auto",
+                        "displayStyle": "natural_sticker",
+                    }
+                )
+            },
+            key=bubbles_key,
+        )
+        fixture.call("PATCH", fixture.progress(book), {"page": 1, "completed": False})
+
+        with reader_page(fixture) as page:
+            wasm_requests = []
+            model_requests = []
+
+            def record_asset_req(request):
+                if "bubble_core.wasm" in request.url:
+                    wasm_requests.append(request.url)
+                if "bubble_micro_unet_v2.mabm" in request.url:
+                    model_requests.append(request.url)
+
+            page.on("request", record_asset_req)
+            page.add_init_script("WebAssembly.validate = () => false;")
+            page.goto(fixture.entry("Bubbles", book), wait_until="domcontentloaded")
+            page.locator('img[data-reader-page-image="true"][alt="Page #1"]').wait_for(
+                state="visible", timeout=20000
+            )
+            page.wait_for_timeout(350)
+
+            # 1. Quick toggle button must be completely hidden when WASM SIMD is unavailable.
+            settings_btn = page.get_by_role("button", name=re.compile("设置|Settings"))
+            ensure_reader_overlay_visible(page, settings_btn, hotkey="m", timeout=10.0)
+            assert page.get_by_role("button", name="开启气泡放大", exact=True).count() == 0, (
+                "bubble quick button (off) must be hidden without WASM SIMD"
+            )
+            assert page.get_by_role("button", name="气泡放大已开启", exact=True).count() == 0, (
+                "bubble quick button (on) must be hidden without WASM SIMD"
+            )
+
+            # 2. Settings tab must disable toggle and show clear Chinese hardware-unsupported notice.
+            settings_btn.click()
+            tab = page.get_by_role("tab", name=re.compile("气泡|Bubble"))
+            tab.wait_for(state="visible", timeout=10000)
+            tab.click()
+            notice = page.locator('[data-reader-bubble-unsupported="true"]')
+            notice.wait_for(state="visible", timeout=10000)
+            notice_text = (notice.text_content() or "").strip()
+            assert "WebAssembly SIMD" in notice_text, (
+                f"expected WebAssembly SIMD notice in bubble settings, got {notice_text!r}"
+            )
+            enable_box = _bub_checkbox(page, "启用气泡放大")
+            enable_box.wait_for(state="attached", timeout=10000)
+            assert enable_box.is_disabled(), "bubble enable toggle must be disabled without WASM SIMD"
+            assert not enable_box.is_checked(), "bubble enable toggle must render unchecked without WASM SIMD"
+
+            # 3. Clicking a speech bubble must NOT open popup or render outlines, and 0 .wasm/.mabm assets are fetched.
+            _bub_close_settings_and_overlay(page)
+            pt = _bubble_client_point(page, "Page #1", 380, 205)
+            page.mouse.click(pt["x"], pt["y"])
+            page.wait_for_timeout(450)
+            assert _bub_popup(page).count() == 0, (
+                "bubble popup must never open when WASM SIMD is unsupported"
+            )
+            assert page.locator("[data-reader-bubble-outline]").count() == 0, (
+                "bubble outlines must never render when WASM SIMD is unsupported"
+            )
+            assert len(wasm_requests) == 0, (
+                f"unsupported browser must issue 0 bubble_core.wasm fetches, saw {wasm_requests}"
+            )
+            assert len(model_requests) == 0, (
+                f"unsupported browser must issue 0 bubble_micro_unet_v2.mabm fetches, saw {model_requests}"
+            )
+            page.remove_listener("request", record_asset_req)
+            print("PASS no-WASM-SIMD browser hides quick toggle, disables bubble settings, and issues 0 .wasm/.mabm fetches")
+    finally:
+        fixture.settings({setting_key: None}, key=bubbles_key)
+
+
 def beacon_502_replay_and_cross_device_yield(fixture):
     """Road-2 / Rev44-P1-4 E2E: Beacon 502 keeps draft & replays on return; newer cross-device progress yields silently."""
     (book,) = fixture.books("Direct")
@@ -3443,6 +3545,7 @@ def main():
             legacy_chromium115_compat(fixture)
             bubble_magnifier_interactions_and_modes(fixture)
             bubble_magnifier_baked_levels_invert_override_src(fixture)
+            bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch(fixture)
             beacon_502_replay_and_cross_device_yield(fixture)
             context.close()
             browser.close()

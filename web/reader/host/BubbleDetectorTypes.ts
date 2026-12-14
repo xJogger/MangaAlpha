@@ -60,6 +60,13 @@ export interface BubbleDetectorOptions {
     readingDirection?: BubbleReadingDirection;
     maxCandidates?: number;
     minDim?: number;
+    maxWorkingSide?: number;
+    invertLuma?: boolean;
+    enableBanding?: boolean;
+    roiX?: number;
+    roiY?: number;
+    roiW?: number;
+    roiH?: number;
     referencePageArea?: number;
     physicalEdgeMask?: number;
 }
@@ -91,8 +98,220 @@ export interface BubbleDetectorProvider {
     getDetector(): BubbleDetector | null;
 }
 
-export const BUBBLE_DETECTOR_VERSION = 'classic-cv-1';
+export const BUBBLE_DETECTOR_VERSION = 'wasm-simd-3';
 export const BUBBLE_DETECTOR_WORKER_NAME = 'BubbleDetectorWorker';
+
+export const BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE =
+    '当前浏览器或设备硬件不支持气泡放大（需现代浏览器 WebAssembly SIMD 支持）';
+
+/**
+ * Standard 21-byte synchronous WebAssembly 128-bit SIMD probe (`v128.const` + `i8x16.swizzle`).
+ * Validated in < 0.05ms with zero allocation or network access.
+ */
+export const WASM_SIMD128_PROBE_BYTES = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+export const MIN_BUBBLE_DEVICE_MEMORY_GB = 2;
+
+export interface BubbleHardwareProbeEnv {
+    WebAssembly?: { validate?: (bytes: BufferSource) => boolean } | undefined;
+    Worker?: unknown;
+    OffscreenCanvas?: unknown;
+    createImageBitmap?: unknown;
+    navigator?: { deviceMemory?: unknown } | null | undefined;
+}
+
+/**
+ * Synchronous Web hardware/browser admission gate for speech-bubble magnification:
+ *   1. `WebAssembly.validate(WASM_SIMD128_PROBE_BYTES) === true` (128-bit WASM SIMD).
+ *   2. Dedicated `Worker` AND (`OffscreenCanvas` OR `createImageBitmap`) available.
+ *   3. When `navigator.deviceMemory` is exposed as a finite number, requires `>= 2` GB.
+ *
+ * Never throws; returns `false` on any error or unsupported environment so UI
+ * hides/disables controls and triggers 0 Worker spawns and 0 `.wasm`/`.mabm` fetches.
+ */
+export function isBubbleZoomHardwareSupported(env?: BubbleHardwareProbeEnv): boolean {
+    const scope = env ?? (globalThis as unknown as BubbleHardwareProbeEnv);
+    try {
+        const wasm = scope?.WebAssembly;
+        if (!wasm || typeof wasm.validate !== 'function') return false;
+        if (wasm.validate(WASM_SIMD128_PROBE_BYTES) !== true) return false;
+    } catch {
+        return false;
+    }
+
+    if (typeof scope?.Worker !== 'function') return false;
+    if (typeof scope?.OffscreenCanvas !== 'function' && typeof scope?.createImageBitmap !== 'function') {
+        return false;
+    }
+
+    const nav = scope?.navigator;
+    if (nav && typeof nav === 'object' && 'deviceMemory' in nav) {
+        const mem = nav.deviceMemory;
+        if (typeof mem === 'number' && Number.isFinite(mem) && mem < MIN_BUBBLE_DEVICE_MEMORY_GB) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+export const MABM_HEADER_BYTES = 64;
+export const MABM_VERSION = 2;
+export const MABM_ARCH_V2_ID = 2;
+export const MABM_ARCH_V3_ID = 3;
+export const MABM_INPUT_SIZE = 256;
+export const MABM_MAX_INPUT_SIZE = 320;
+export const MABM_V2_WEIGHT_COUNT = 106512;
+export const MABM_V2_BIAS_COUNT = 2105;
+export const MABM_V2_EXPECTED_BYTES = 221508;
+
+export interface MabmHeaderInfo {
+    version: number;
+    archId: number;
+    inputSize: number;
+    weightCount: number;
+    biasCount: number;
+    crc32: number;
+    outChannels: number;
+    expectedBytes: number;
+}
+
+/**
+ * Pure dynamic parameter count & file size calculator for `arch=3` `.mabm` models
+ * (1:1 parity with `android/app/src/main/jni/bubble_micro_unet_core.cpp#bubbleComputeArch3ParamCounts`).
+ */
+export function computeArch3MabmParamCounts(
+    c0: number,
+    c1: number,
+    c2: number,
+    c3: number,
+    cb: number,
+    nBot: number,
+    cr: number,
+    outChannels: number,
+): { weightCount: number; biasCount: number; fileBytes: number } | null {
+    const chs = [c0, c1, c2, c3, cb, cr];
+    for (const ch of chs) {
+        if (!Number.isInteger(ch) || ch <= 0 || (ch & 1) !== 0 || ch > 1024) return null;
+    }
+    if (nBot !== 3 && nBot !== 4) return null;
+    if (outChannels !== 1 && outChannels !== 2) return null;
+
+    let w = 4 * c0 * 9;
+    let b = c0;
+    const dsConv = (ic: number, oc: number) => {
+        w += ic * (9 + oc);
+        b += ic + oc;
+    };
+    const dsRes = (ch: number) => {
+        w += ch * (9 + ch);
+        b += 2 * ch;
+    };
+
+    dsRes(c0);
+    dsConv(c0, c1);
+    dsRes(c1);
+    dsConv(c1, c2);
+    dsRes(c2);
+    dsConv(c2, c3);
+    dsRes(c3);
+    dsConv(c3, cb);
+    for (let k = 0; k < nBot; k += 1) {
+        dsRes(cb);
+    }
+    dsConv(cb + c3, c3);
+    dsConv(c3 + c2, c2);
+    dsConv(c2 + c1, c1);
+    w += (c1 + c0 + 4) * cr;
+    b += cr;
+    dsRes(cr);
+    dsRes(cr);
+    w += cr * outChannels;
+    b += outChannels;
+
+    const fileBytes = MABM_HEADER_BYTES + w * 2 + b * 4;
+    if (!Number.isSafeInteger(fileBytes) || w > 0xffffffff || b > 0xffffffff) return null;
+    return { weightCount: w, biasCount: b, fileBytes };
+}
+
+/**
+ * Dynamically validates the 64-byte `.mabm` header and exact payload length for both
+ * legacy `arch=2` (`256x256`, 1-head, 221,508 B) and `arch=3` (`256|320`, 1|2-head) models.
+ * Full CRC32 + finite FP16/FP32 weight unpacking runs inside `bubble_core.wasm`.
+ */
+export function parseMabmHeader(input: ArrayBuffer | Uint8Array): MabmHeaderInfo | null {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (bytes.byteLength < MABM_HEADER_BYTES) return null;
+    if (bytes[0] !== 0x4d || bytes[1] !== 0x41 || bytes[2] !== 0x42 || bytes[3] !== 0x4d) {
+        return null;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const version = view.getUint32(4, true);
+    const archId = view.getUint32(8, true);
+    const inputSize = view.getUint32(12, true);
+    const weightCount = view.getUint32(16, true);
+    const biasCount = view.getUint32(20, true);
+    const crc32 = view.getUint32(24, true);
+
+    if (version !== MABM_VERSION) return null;
+
+    if (archId === MABM_ARCH_V2_ID) {
+        if (
+            inputSize !== MABM_INPUT_SIZE ||
+            weightCount !== MABM_V2_WEIGHT_COUNT ||
+            biasCount !== MABM_V2_BIAS_COUNT ||
+            bytes.byteLength !== MABM_V2_EXPECTED_BYTES
+        ) {
+            return null;
+        }
+        return {
+            version,
+            archId,
+            inputSize,
+            weightCount,
+            biasCount,
+            crc32,
+            outChannels: 1,
+            expectedBytes: MABM_V2_EXPECTED_BYTES,
+        };
+    }
+
+    if (archId === MABM_ARCH_V3_ID) {
+        if ((inputSize !== MABM_INPUT_SIZE && inputSize !== MABM_MAX_INPUT_SIZE) || (inputSize & 15) !== 0) {
+            return null;
+        }
+        const c0 = view.getUint16(28, true);
+        const c1 = view.getUint16(30, true);
+        const c2 = view.getUint16(32, true);
+        const c3 = view.getUint16(34, true);
+        const cb = view.getUint16(36, true);
+        const nBot = view.getUint16(38, true);
+        const cr = view.getUint16(40, true);
+        const outChannels = view.getUint16(42, true);
+        for (let i = 44; i < MABM_HEADER_BYTES; i += 1) {
+            if (bytes[i] !== 0) return null;
+        }
+        const spec = computeArch3MabmParamCounts(c0, c1, c2, c3, cb, nBot, cr, outChannels);
+        if (!spec) return null;
+        if (weightCount !== spec.weightCount || biasCount !== spec.biasCount || bytes.byteLength !== spec.fileBytes) {
+            return null;
+        }
+        return {
+            version,
+            archId,
+            inputSize,
+            weightCount,
+            biasCount,
+            crc32,
+            outChannels,
+            expectedBytes: spec.fileBytes,
+        };
+    }
+
+    return null;
+}
 
 export const BUBBLE_MAGNIFIER_ZOOM_VALUES: readonly BubbleMagnifierZoom[] = Object.freeze([
     'auto',

@@ -489,7 +489,7 @@ func isStaticReaderAssetPath(p string) bool {
 		return false
 	}
 	// Entry routes like /reader/series/... or /reader/book/... MUST always require authentication.
-	if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "locales/") {
+	if strings.HasPrefix(rel, "assets/") || strings.HasPrefix(rel, "locales/") || strings.HasPrefix(rel, "models/") {
 		return true
 	}
 	// Only allow single-segment known static files directly under /reader/.

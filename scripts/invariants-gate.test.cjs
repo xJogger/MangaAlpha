@@ -396,10 +396,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   const applyHostPath = path.join(REPO_ROOT, 'web/reader/apply-host.py');
   const applyHost = fs.readFileSync(applyHostPath, 'utf8');
 
+  // Retired duplicate TS algorithm cores MUST NOT exist (single-source C++17 -> bubble_core.wasm).
+  for (const retired of ['BubbleDetectorCore.ts', 'BubbleMicroUnetCore.ts']) {
+    assert.equal(
+      fs.existsSync(path.join(hostDir, retired)),
+      false,
+      `${retired} must remain retired (replaced by single-source bubble_core.wasm)`
+    );
+  }
+
   const bubbleModules = [
     'BubbleDetectorTypes.ts',
-    'BubbleDetectorCore.ts',
-    'BubbleMicroUnetCore.ts',
+    'BubbleCoreWasm.ts',
     'BubbleModelAssetLoader.ts',
     'NaturalBubbleStickerEngine.ts',
     'BubbleDetectorWorker.ts',
@@ -411,17 +419,36 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'ReaderBubbleQuickControl.tsx',
   ];
 
-  // Static model asset packaging + size verification gates
+  // Static model & WASM asset packaging + dynamic header/CRC32/magic verification gates
   assert.equal(
     applyHost.includes('bubble_micro_unet_v2.mabm'),
     true,
     'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v2.mabm into public/models/'
   );
+  assert.equal(
+    applyHost.includes('bubble_core.wasm'),
+    true,
+    'apply-host.py must copy web/reader/public/models/bubble_core.wasm into public/models/'
+  );
+  const wasmPath = path.join(REPO_ROOT, 'web/reader/public/models/bubble_core.wasm');
+  assert.equal(fs.existsSync(wasmPath), true, 'web/reader/public/models/bubble_core.wasm must exist');
+  const wasmMagic = fs.readFileSync(wasmPath).subarray(0, 4);
+  assert.deepEqual(Array.from(wasmMagic), [0x00, 0x61, 0x73, 0x6d], 'bubble_core.wasm must start with \\0asm magic');
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'scripts/build-bubble-wasm.sh')),
+    true,
+    'scripts/build-bubble-wasm.sh must exist'
+  );
   const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
   assert.match(
     buildReaderSh,
-    /bubble_micro_unet_v2\.mabm[\s\S]{0,400}?221508/,
-    'scripts/build-reader.sh must verify bubble_micro_unet_v2.mabm exists with exact 221508 bytes'
+    /bubble_micro_unet_v2\.mabm[\s\S]{0,600}?arch_id\s+not\s+in\s+\(2,\s*3\)[\s\S]{0,3000}?zlib\.crc32/,
+    'scripts/build-reader.sh must dynamically validate arch=2/3 MABM header & CRC32'
+  );
+  assert.match(
+    buildReaderSh,
+    /bubble_core\.wasm[\s\S]{0,2000}?\\x00asm/,
+    'scripts/build-reader.sh must verify bubble_core.wasm exists with \\x00asm header'
   );
 
   for (const name of bubbleModules) {
@@ -434,15 +461,15 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     const source = fs.readFileSync(path.join(hostDir, name), 'utf8');
     const codeOnly = stripCLikeComments(source);
 
-    // Main-thread / bubble sticker rendering must NEVER use CSS drop-shadow (3-pass Worker box shadow only).
+    // Main-thread / bubble sticker rendering must NEVER use CSS drop-shadow (WASM 3-pass box shadow only).
     assert.equal(
       /drop-shadow/i.test(codeOnly),
       false,
-      `${name} must not use CSS drop-shadow; contour shadow must be pre-composited in BubbleDetectorWorker`
+      `${name} must not use CSS drop-shadow; contour shadow must be pre-composited in bubble_core.wasm`
     );
 
     if (name === 'BubbleModelAssetLoader.ts') {
-      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v2.mabm' only.
+      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v2.mabm' & './models/bubble_core.wasm' only.
       assert.match(
         codeOnly,
         /BUBBLE_MODEL_ASSET_URL\s*=\s*['"]\.\/models\/bubble_micro_unet_v2\.mabm['"]/,
@@ -450,8 +477,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
       );
       assert.match(
         codeOnly,
+        /BUBBLE_WASM_ASSET_URL\s*=\s*['"]\.\/models\/bubble_core\.wasm['"]/,
+        'BubbleModelAssetLoader.ts must lock static constant BUBBLE_WASM_ASSET_URL to ./models/bubble_core.wasm'
+      );
+      assert.match(
+        codeOnly,
         /export\s+function\s+loadBubbleModelAsset\s*\(\s*\)/,
         'BubbleModelAssetLoader.loadBubbleModelAsset must accept zero dynamic URL parameters'
+      );
+      assert.match(
+        codeOnly,
+        /export\s+function\s+loadBubbleWasmAsset\s*\(\s*\)/,
+        'BubbleModelAssetLoader.loadBubbleWasmAsset must accept zero dynamic URL parameters'
       );
       const loaderForbidden = [
         'XMLHttpRequest',
@@ -465,6 +502,39 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
           codeOnly.includes(token),
           false,
           `BubbleModelAssetLoader.ts must never access pages or APIs (${token})`
+        );
+      }
+      continue;
+    }
+
+    if (name === 'BubbleCoreWasm.ts') {
+      assert.match(
+        codeOnly,
+        /endsWith\(\s*['"]\/models\/bubble_core\.wasm['"]\s*\)/,
+        'BubbleCoreWasm.ts must restrict URL loading strictly to /models/bubble_core.wasm'
+      );
+      assert.match(
+        codeOnly,
+        /WebAssembly\.instantiateStreaming/,
+        'BubbleCoreWasm.ts must prefer WebAssembly.instantiateStreaming with arrayBuffer fallback'
+      );
+      assert.match(
+        codeOnly,
+        /class\s+WasmOomError\s+extends\s+Error/,
+        'BubbleCoreWasm.ts must expose WasmOomError for OOM circuit breaking'
+      );
+      const wasmForbidden = [
+        'XMLHttpRequest',
+        'requestManager.requestImage',
+        'useReaderPageURL',
+        'URL.createObjectURL',
+        '/api/',
+      ];
+      for (const token of wasmForbidden) {
+        assert.equal(
+          codeOnly.includes(token),
+          false,
+          `BubbleCoreWasm.ts must never access pages or APIs (${token})`
         );
       }
       continue;
@@ -598,34 +668,27 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /const\s+nextPopup\s*=\s*resolveLazyStepPopupState\s*\([\s\S]{0,800}?if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/,
     'ReaderBubbleMagnifier stepBubble lazy scan must verify open/matching session with no pending single-click close before clearing timer (3B-P2-1)'
   );
-  // v4.4.1 Track B-Web gates: no hardcoded allowSilent: true regressions, full-page ref forwarding,
-  // pre-Stage-3 out-of-page zeroing, and session-level committedToken zero-flash + Stage-3 auto-skip.
-  const coreSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'BubbleDetectorCore.ts'), 'utf8'));
+  // v4.4.3 single-source WASM, hardware admission, R6 2-hop, R8-c 0.30 gate, and Rev441-P1-3 static gates
   const serviceCodeOnly = stripCLikeComments(service);
-  assert.equal(
-    /\ballowSilent\s*:\s*true\b/.test(coreSrc),
-    false,
-    'BubbleDetectorCore.ts must not hardcode allowSilent: true (default allowSilent=false clears 0-stroke hollow circles)'
-  );
   assert.equal(
     /\ballowSilent\s*:\s*true\b/.test(serviceCodeOnly),
     false,
     'BubbleDetectionService.ts must not hardcode allowSilent: true in detectLocalForImage or detectClickCandidateSync'
   );
   assert.match(
-    coreSrc,
-    /const\s+allowSilent\s*=\s*options\.allowSilent\s*===\s*true\b/,
-    'BubbleDetectorCore.ts detectWhiteBubbles must default allowSilent to false (options.allowSilent === true)'
+    serviceCodeOnly,
+    /SINGLE_TAP_TIER2_RESCUE_MIN_SCORE\s*=\s*0\.30?\b/,
+    'BubbleDetectionService.ts must lock R8-c SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.30'
   );
   assert.match(
-    coreSrc,
-    /const\s+bt\s*=\s*component\.borderMask\b[\s\S]{0,200}?const\s+physBt\s*=\s*bt\s*&\s*physEdgeMask\b[\s\S]{0,120}?const\s+innerRoiBt\s*=\s*bt\s*&\s*~physEdgeMask\b[\s\S]{0,350}?\(physBt\s*&\s*3\)\s*===\s*3\s*\|\|\s*\(physBt\s*&\s*12\)\s*===\s*12/,
-    'BubbleDetectorCore.ts must enforce R1 physBt / innerRoiBt split with 5-gate physical border admission (1:1 with C++17)'
+    serviceCodeOnly,
+    /MAX_CONSECUTIVE_STICKER_TIMEOUTS\s*=\s*2\b/,
+    'BubbleDetectionService.ts must trip session circuit breaker after 2 consecutive sticker timeouts'
   );
   assert.match(
-    coreSrc,
-    /const\s+isInnerRoiClipped\s*=\s*physBt\s*===\s*0\s*&&\s*innerRoiBt\s*!==\s*0\b[\s\S]{0,450}?!isInnerRoiClipped[\s\S]{0,300}?text\.count\s*<\s*2\s*\|\|\s*text\.score\s*<\s*0\.18/,
-    'BubbleDetectorCore.ts R1 innerRoiBt branch must require detached >= 2 & text.score >= 0.18 without singleGlyphBrightBubble bypass'
+    serviceCodeOnly,
+    /STICKER_WORKER_TIMEOUT_MS\s*=\s*2500\b/,
+    'BubbleDetectionService.ts must enforce 2500ms sticker worker timeout'
   );
   // v4.4.2 R1 FastROI expansion (280 / 720 / 0.65)
   assert.match(
@@ -657,43 +720,34 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /options\.physicalEdgeMask\s*!==\s*undefined/,
     'toWorkerDetectorOptions must explicitly forward physicalEdgeMask'
   );
-  const refMetricCalls = serviceCodeOnly.match(/=\s*computeReferencePageMetrics\s*\(/g) || [];
+
+  // NaturalBubbleStickerEngine must stay slimmed (zero duplicate TS BFS/EDT/Stage-3/GuidedFilter/box-blur).
+  const stickerEngineRaw = fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8');
+  const stickerEngineLines = stickerEngineRaw.split(/\r?\n/).length;
   assert.ok(
-    refMetricCalls.length >= 5,
-    `BubbleDetectionService must call computeReferencePageMetrics across detectBand (+fallback), detectLocalForImage (+fallback), and detectClickCandidateSync (excluding definition, found ${refMetricCalls.length})`
+    stickerEngineLines < 1150,
+    `NaturalBubbleStickerEngine.ts must stay a thin geometric coordinator (< 1150 lines, got ${stickerEngineLines})`
   );
-  const stickerEngineSrc = stripCLikeComments(
-    fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8')
-  );
-  const renderStickerIdx = stickerEngineSrc.indexOf('export function renderNaturalBubbleSticker(');
-  assert.ok(renderStickerIdx >= 0, 'NaturalBubbleStickerEngine must export renderNaturalBubbleSticker');
-  const renderStickerBody = extractBalancedBlockFrom(
+  const stickerEngineSrc = stripCLikeComments(stickerEngineRaw);
+  for (const retiredFn of [
+    'computeSquaredEuclideanDistance',
+    'isolateAndGateBubbleMask256',
+    'boxBlurAlphaZeroPad',
+    'shaveExternalDarkSpikes',
+    'closeInteriorHolesPreservingAA',
+    'floodFill4',
+  ]) {
+    assert.equal(
+      stickerEngineSrc.includes(retiredFn),
+      false,
+      `NaturalBubbleStickerEngine.ts must delegate pixel algorithms to bubble_core.wasm (found retired ${retiredFn})`
+    );
+  }
+  assert.match(
     stickerEngineSrc,
-    stickerEngineSrc.indexOf('{', renderStickerIdx)
+    /MAX_WALL_HIT_EXPANSION_HOPS\s*=\s*2\b/,
+    'NaturalBubbleStickerEngine must lock R6 MAX_WALL_HIT_EXPANSION_HOPS = 2'
   );
-  assert.ok(renderStickerBody, 'renderNaturalBubbleSticker must have balanced braces');
-  const zeroOutIdx = renderStickerBody.indexOf('zeroOutOfPageProb256(');
-  const stage3CallIdx = renderStickerBody.indexOf('isolateAndGateBubbleMask256(');
-  assert.ok(
-    zeroOutIdx > 0 && stage3CallIdx > zeroOutIdx,
-    'renderNaturalBubbleSticker must zero out-of-page white-padded prob256 BEFORE isolateAndGateBubbleMask256'
-  );
-  assert.match(
-    renderStickerBody,
-    /computeClassicBubbleFallbackMask\s*\([\s\S]{0,240}?validBounds\s*,?\s*\)/,
-    'renderNaturalBubbleSticker must pass validBounds into computeClassicBubbleFallbackMask'
-  );
-  assert.match(
-    renderStickerBody,
-    /\bbuildMicroUnetInputRgba256\s*\(/,
-    'renderNaturalBubbleSticker must invoke v2.2 buildMicroUnetInputRgba256'
-  );
-  assert.match(
-    renderStickerBody,
-    /computeExpandedNaturalStickerRoi\s*\([\s\S]{0,200}?bubbleCenter\s*,?\s*\)/,
-    'renderNaturalBubbleSticker must pass bubbleCenter into computeExpandedNaturalStickerRoi (R3)'
-  );
-  // v4.4.2 R2/R3/R4/R5 static contract gates in NaturalBubbleStickerEngine.ts
   assert.match(
     stickerEngineSrc,
     /candLongSide\s*>\s*0\.72\s*\*\s*pageMinSide\s*\|\|\s*candArea\s*>\s*0\.28\s*\*\s*pageArea/,
@@ -701,8 +755,8 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     stickerEngineSrc,
-    /0\.74\s*\*\s*pageMinSide[\s\S]{0,200}?0\.45\s*\+\s*tapPoint\.x\s*\*\s*0\.55/,
-    'computeNaturalStickerRoi must cap giant roiSpan at 0.74*pageMinSide with 0.55 tap pull (R3)'
+    /if\s*\(\s*nearBubble\s*&&\s*tapPoint\s*\)\s*\{[\s\S]{0,160}?0\.45\s*\+\s*tapPoint\.x\s*\*\s*0\.55/,
+    'computeNaturalStickerRoi must gate giant-box tap center pull with nearBubble (Rev441-P1-3)'
   );
   assert.match(
     stickerEngineSrc,
@@ -711,38 +765,53 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     stickerEngineSrc,
-    /bounds256\.minX\s*<=\s*6[\s\S]{0,180}?bounds256\.maxX\s*>=\s*249[\s\S]{0,120}?bounds256\.maxY\s*>=\s*249/,
-    'detectInnerWallHit must enforce R3 <= 6 / >= 249 inner-wall margins'
+    /dualX\s*\|\|\s*dualY\s*\?\s*1\.72\s*:\s*1\.60/,
+    'computeExpandedNaturalStickerRoi must expand 1.72x on dual-wall hit and 1.60x on single-wall hit (R6)'
   );
   assert.match(
     stickerEngineSrc,
-    /hitOpposite\s*\?\s*1\.65\s*:\s*1\.46/,
-    'computeExpandedNaturalStickerRoi must expand 1.65x on opposite-wall hit and 1.46x on single-wall hit (R3)'
+    /0\.14\s*\*\s*oldSpan/,
+    'computeExpandedNaturalStickerRoi must anchor non-hit mask edge at ±0.14*oldSpan (R6)'
   );
   assert.match(
     stickerEngineSrc,
-    /oldCx\s*\*\s*0\.60\s*\+\s*effectiveCenter\.x\s*\*\s*0\.40/,
-    'computeExpandedNaturalStickerRoi must re-center 40% toward bubbleCenter on opposite-wall hit (R3)'
+    /0\.60\s*\*\s*roiCx\s*\+\s*0\.40\s*\*\s*clamp\(/,
+    'computeExpandedNaturalStickerRoi must pull dual-wall center 40% toward bubbleCenter (R6)'
   );
   assert.match(
     stickerEngineSrc,
-    /STAGE3_TEXT_STROKE_MAX_AREA\s*=\s*420\b[\s\S]{0,80}?STAGE3_TEXT_STROKE_MAX_SPAN\s*=\s*48\b/,
-    'NaturalBubbleStickerEngine must lock R4-hardening Patch #3 bold-text thresholds (area <= 420, span <= 48)'
+    /wasm\.extractTightBubbleBoundsClipped\s*\([\s\S]{0,6000}?wasm\.applyGuidedStickerCutoutDualClipped\s*\(/,
+    'renderNaturalBubbleSticker must delegate Stage-3 & Stage-4 to BubbleCoreWasm'
+  );
+
+  // Hardware/WASM SIMD admission gate in Types + QuickControl + Settings + Magnifier + SpinnerImage
+  const typesCodeOnly = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'BubbleDetectorTypes.ts'), 'utf8'));
+  assert.match(
+    typesCodeOnly,
+    /0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,\s*1,\s*5,\s*1,\s*96,\s*0,\s*1,\s*123,\s*3,\s*2,\s*1,\s*0,\s*10,\s*10,\s*1,\s*8,\s*0,\s*65,\s*0,\s*253,\s*15,\s*253,\s*98,\s*11/,
+    'BubbleDetectorTypes.ts must embed the exact 21-byte WASM SIMD128 probe'
   );
   assert.match(
-    stickerEngineSrc,
-    /!touchesExterior\s*&&\s*!touchesBorder\s*&&\s*tail\s*<=\s*STAGE3_TEXT_STROKE_MAX_AREA/,
-    'NaturalBubbleStickerEngine Patch #3 must require !touchesExterior && !touchesBorder before exempting dark strokes'
+    typesCodeOnly,
+    /MIN_BUBBLE_DEVICE_MEMORY_GB\s*=\s*2\b/,
+    'BubbleDetectorTypes.ts must require navigator.deviceMemory >= 2 when exposed'
+  );
+  const quickControlSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'ReaderBubbleQuickControl.tsx'), 'utf8'));
+  assert.match(
+    quickControlSrc,
+    /if\s*\(\s*!isBubbleZoomHardwareSupported\s*\(\s*\)\s*\)\s*\{\s*return\s+null;\s*\}/,
+    'ReaderBubbleQuickControl must return null when !isBubbleZoomHardwareSupported()'
+  );
+  const settingsPanelSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'ReaderBubbleSettings.tsx'), 'utf8'));
+  assert.match(
+    settingsPanelSrc,
+    /isBubbleZoomHardwareSupported\s*\(\s*\)[\s\S]{0,1800}?BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE/,
+    'ReaderBubbleSettings must check isBubbleZoomHardwareSupported() and show Chinese unsupported notice'
   );
   assert.match(
-    stickerEngineSrc,
-    /STAGE3_ERODE_RADIUS_SQ\s*=\s*1\.25\b[\s\S]{0,80}?STAGE3_WHITE_RIM_KEEP_SQ\s*=\s*2\.89\b[\s\S]{0,80}?STAGE3_DARK_OUTLINE_KEEP_SQ\s*=\s*10\.24\b/,
-    'NaturalBubbleStickerEngine must lock R4 white-neck preservation constants (1.25 / 2.89 / 10.24)'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /STAGE3_LARGE_MULTI_MIN_FILL_TO_BOX\s*=\s*0\.24\b[\s\S]{0,240}?STAGE3_SPIKY_SHAVE_RADIUS_SQ\s*=\s*9\.0\b[\s\S]{0,120}?STAGE3_SPIKY_MIN_SHAVED_AREA\s*=\s*240\b[\s\S]{0,120}?STAGE3_SPIKY_MIN_CORE_COMPACTNESS\s*=\s*0\.22\b/,
-    'NaturalBubbleStickerEngine must lock R5 adaptive fillToBox=0.24 and r=3 spiky-burst shaved-core constants'
+    applyHost,
+    /isBubbleZoomHardwareSupported\s*\(\s*\)\s*&&\s*Boolean\(\s*dataBubbleEnabled/,
+    'apply-host.py SpinnerImage must also gate bubbleEnabled with isBubbleZoomHardwareSupported()'
   );
   const magnifierCodeOnly = stripCLikeComments(magnifierSrcForGate);
   const magnifierComponentIdx = magnifierCodeOnly.indexOf('export const ReaderBubbleMagnifier =');
@@ -843,32 +912,15 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     false,
     'handleStage3NullRejection must never cancel a pending 1A 220ms single-click close timer'
   );
-  const unetSrc = fs.readFileSync(path.join(hostDir, 'BubbleMicroUnetCore.ts'), 'utf8');
-  const unetCodeOnly = stripCLikeComments(unetSrc);
   assert.match(
-    unetCodeOnly,
-    /MABM_EXPECTED_BYTES\s*=\s*221508/,
-    'BubbleMicroUnetCore must pin MABM_EXPECTED_BYTES to 221508 (v2)'
+    magnifierComponentBody,
+    /=\s*resolveDisplayedNaturalStickerState\s*\(/,
+    'ReaderBubbleMagnifier must anchor stepping display state via resolveDisplayedNaturalStickerState (Rev441-P1-3)'
   );
   assert.match(
-    unetCodeOnly,
-    /BUBBLE_UNET_TAP_SIGMA_NEAR\s*=\s*14\.0\b[\s\S]{0,80}?BUBBLE_UNET_TAP_SIGMA_FAR\s*=\s*56\.0\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_NEAR\s*=\s*0\.28\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_FAR\s*=\s*0\.42\b[\s\S]{0,80}?BUBBLE_UNET_TAP_WEIGHT_CAV\s*=\s*0\.30\b[\s\S]{0,80}?BUBBLE_UNET_CAV_PULL_ALPHA\s*=\s*0\.45\b[\s\S]{0,80}?BUBBLE_UNET_CAV_WHITE_LUMA_MIN\s*=\s*192\b[\s\S]{0,80}?BUBBLE_UNET_BOT_DILATION_1\s*=\s*2\b[\s\S]{0,80}?BUBBLE_UNET_BOT_DILATION_2\s*=\s*4\b/,
-    'BubbleMicroUnetCore must lock all v2.2 Channel-4 and bottleneck dilation constants (14/56/0.28/0.42/0.30/0.45/192/2/4)'
-  );
-  assert.match(
-    unetCodeOnly,
-    /export\s+function\s+buildMicroUnetInputRgba256\s*\([\s\S]{0,3500}?whiteCore\[idx\]\s*=[\s\S]{0,200}?white\[idx\s*-\s*size\]\s*&&\s*white\[idx\s*\+\s*size\]/,
-    'BubbleMicroUnetCore.buildMicroUnetInputRgba256 must implement 1px 4-neighbor whiteCore pre-erosion (Patch #2)'
-  );
-  assert.match(
-    unetCodeOnly,
-    /dsRes\s*\(\s*d4\s*,\s*128\s*,\s*16\s*,\s*16\s*,\s*BUBBLE_UNET_BOT_DILATION_1\s*\)[\s\S]{0,120}?dsRes\s*\(\s*b1\s*,\s*128\s*,\s*16\s*,\s*16\s*,\s*BUBBLE_UNET_BOT_DILATION_2\s*\)/,
-    'BubbleMicroUnetCore bottleneck must use bot1/bot2 dilations (2, 4)'
-  );
-  assert.match(
-    unetCodeOnly,
-    /Number\.isFinite\s*\(/,
-    'BubbleMicroUnetCore must reject non-finite weights/biases and outputs (Rev44-P2-5)'
+    magnifierComponentBody,
+    /bubbleCenterPoint\s*\(/,
+    'ReaderBubbleMagnifier must reset popup.point to bubbleCenterPoint on bubble stepping (Rev441-P1-3)'
   );
   assert.match(
     magnifierSrcForGate,
@@ -1025,13 +1077,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
 
   assert.match(
     section69,
-    /bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
-    'docs/INVARIANTS.md §6.9 must document bubbleSettings.enabled ImageBitmap gating, releaseUnfilteredBitmap (.close()), and MAX_UNFILTERED_DECODE_CACHE = 8 (3B-P2-6)'
+    /bubble_core\.wasm[\s\S]*?BubbleCoreWasm\.ts[\s\S]*?isBubbleZoomHardwareSupported[\s\S]*?WASM SIMD[\s\S]*?deviceMemory/,
+    'docs/INVARIANTS.md §6.9 must document single-source bubble_core.wasm, BubbleCoreWasm.ts, and WASM SIMD / deviceMemory gate'
   );
   assert.match(
     section69,
-    /whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?280[\s\S]*?720[\s\S]*?0\.65[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25[\s\S]*?2\.89[\s\S]*?10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
-    'docs/INVARIANTS.md §6.9 must document v4.4.2 Ch4 whiteCore, bot d=(2,4), R1/R2/R3/R4/R5 contracts'
+    /arch=3[\s\S]*?R8-c[\s\S]*?0\.30[\s\S]*?R6[\s\S]*?1\.60x[\s\S]*?1\.72x[\s\S]*?Rev441-P1-3/,
+    'docs/INVARIANTS.md §6.9 must document dynamic arch=3, R8-c 0.30 gate, R6 1.60x/1.72x 2-hop, and Rev441-P1-3'
+  );
+  assert.match(
+    section69,
+    /bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
+    'docs/INVARIANTS.md §6.9 must document bubbleSettings.enabled ImageBitmap gating, releaseUnfilteredBitmap (.close()), and MAX_UNFILTERED_DECODE_CACHE = 8 (3B-P2-6)'
   );
   assert.match(
     section69,
@@ -1043,16 +1100,6 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
     'docs/INVARIANTS.md §6.9 must document unified R2-hardening computeStickerSeed 4-branch contract'
   );
-  assert.match(
-    section69,
-    /bubbleLocalConfigDefault[\s\S]*?280\/720\/0\.65f/,
-    'docs/INVARIANTS.md §6.9 must align FastROI expansion with Android bubbleLocalConfigDefault (280/720/0.65f)'
-  );
-  assert.match(
-    section69,
-    /bubble_micro_unet_core\.cpp[\s\S]*?#pragma clang fp contract\(off\)/,
-    'docs/INVARIANTS.md §6.9 must reference Android bubble_micro_unet_core.cpp #pragma clang fp contract(off) parity'
-  );
 
   assert.match(
     section611,
@@ -1061,18 +1108,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     section611,
-    /whiteCore[\s\S]*?bot d=\(2,\s*4\)[\s\S]*?physBt[\s\S]*?innerRoiBt[\s\S]*?1\.65x[\s\S]*?420[\s\S]*?1\.25\s*\/\s*2\.89\s*\/\s*10\.24[\s\S]*?0\.24[\s\S]*?r\s*=\s*3/,
-    'docs/INVARIANTS.md §6.11 must document v4.4.2 cross-platform parity contracts'
+    /3686 MiB[\s\S]*?4 GiB/,
+    'docs/INVARIANTS.md §6.11 must document Android standard-edition 4 GiB (3686 MiB) RAM admission gate'
+  );
+  assert.match(
+    section611,
+    /arch=3[\s\S]*?R6[\s\S]*?R8-a\/c[\s\S]*?Rev441-P1-4/,
+    'docs/INVARIANTS.md §6.11 must document dynamic arch=3, R6, R8-a/c, and Rev441-P1-4'
   );
   assert.match(
     section611,
     /bubble_micro_unet_core\.cpp[\s\S]*?#pragma clang fp contract\(off\)/,
     'docs/INVARIANTS.md §6.11 must document #pragma clang fp contract(off) in bubble_micro_unet_core.cpp'
-  );
-  assert.match(
-    section611,
-    /bubbleLocalConfigDefault[\s\S]*?280\/720\/0\.65f/,
-    'docs/INVARIANTS.md §6.11 must document Android bubbleLocalConfigDefault expansion to 280/720/0.65f'
   );
   assert.match(
     section611,
@@ -1399,14 +1446,14 @@ test('invariant: §6.9 BubbleDetectionService enforces per-image WeakMap generat
     'BubbleDetectionService must define a dedicated BubbleSupersededError cancellation error class'
   );
 
-  // Every catch block that falls back to detectInMainThread or detectLocalSeed must exit early on BubbleSupersededError / stale.
+  // Every catch block that falls back to main-thread WASM must exit early on BubbleSupersededError / stale.
   const catchRe = /catch\s*\(\s*(\w+)\s*\)\s*\{/g;
   let checkedFallbacks = 0;
   let match;
   while ((match = catchRe.exec(service)) !== null) {
     const block = extractBalancedBlockFrom(service, match.index + match[0].length - 1);
     assert.ok(block, 'catch block in BubbleDetectionService must be balanced');
-    const fallbackMatch = /\b(?:detectInMainThread|detectLocalSeed)\s*\(/.exec(block);
+    const fallbackMatch = /\b(?:detectWithMainThreadWasm|detectLocalSeedRgba)\s*\(/.exec(block);
     if (fallbackMatch) {
       checkedFallbacks += 1;
       const beforeFallback = block.slice(0, fallbackMatch.index);
@@ -1415,7 +1462,7 @@ test('invariant: §6.9 BubbleDetectionService enforces per-image WeakMap generat
       assert.match(
         beforeFallback,
         guardRe,
-        'catch block falling back to main-thread CV must immediately return on BubbleSupersededError before running sync CV'
+        'catch block falling back to main-thread WASM must immediately return on BubbleSupersededError before running sync WASM'
       );
     }
   }

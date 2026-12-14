@@ -10,7 +10,11 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
-import { sanitizeBubbleSettings, type BubbleMagnifierSettings } from '@/host/BubbleDetectorTypes.ts';
+import {
+    isBubbleZoomHardwareSupported,
+    sanitizeBubbleSettings,
+    type BubbleMagnifierSettings,
+} from '@/host/BubbleDetectorTypes.ts';
 
 export interface ReaderBubbleQuickControlProps {
     bubbleMagnifier: BubbleMagnifierSettings;
@@ -28,6 +32,9 @@ export const ReaderBubbleQuickControl = ({
     update,
     openSettings,
 }: ReaderBubbleQuickControlProps) => {
+    if (!isBubbleZoomHardwareSupported()) {
+        return null;
+    }
     const settings = sanitizeBubbleSettings(bubbleMagnifier);
     const toggle = () => update({ ...settings, enabled: !settings.enabled }, true);
 

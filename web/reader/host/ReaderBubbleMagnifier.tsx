@@ -34,6 +34,7 @@ import {
     getBubbleReadingDirection,
     getCachedBubbles,
     preloadBubbleModelAsset,
+    releaseBubbleWorkerArena,
     renderNaturalStickerForImage,
     setBubbleMagnifierEnabled,
     warmUnfilteredImage,
@@ -56,6 +57,7 @@ import {
     suppressBubbleSwipeFor,
 } from '@/host/BubbleInteraction.ts';
 import {
+    isBubbleZoomHardwareSupported,
     sanitizeBubbleSettings,
     type BubbleCandidate,
     type BubbleMagnifierZoom,
@@ -330,8 +332,11 @@ interface OutlineEntry extends ScreenRect {
     kind: BubbleCandidate['kind'];
 }
 
-interface StickerMetrics {
+export interface StickerMetrics {
     key: string;
+    token: string;
+    index: number;
+    bubble: BubbleCandidate;
     width: number;
     height: number;
     tightWidth: number;
@@ -498,9 +503,12 @@ export function resolveLazyStepPopupState(
     if (!refined || refined === check.latestPopup || refined.bubbles.length === 0) {
         return null;
     }
+    const nextIndex = moveBubbleSelection(refined.index, delta, refined.bubbles.length);
+    const nextBubble = refined.bubbles[nextIndex];
     return {
         ...refined,
-        index: moveBubbleSelection(refined.index, delta, refined.bubbles.length),
+        index: nextIndex,
+        point: nextBubble ? bubbleCenterPoint(nextBubble) : refined.point,
         openedByHover: false,
         fullPageRefined: true,
     };
@@ -615,6 +623,85 @@ export function remapLastValidBubbleIndex(
     return hit ? bubbles.indexOf(hit) : -1;
 }
 
+/**
+ * Pure helper (`Rev441-P1-3`): computes the exact center point of a target bubble rect
+ * so stepping to a new bubble resets `popup.point` instead of carrying stale tap coords.
+ */
+export function bubbleCenterPoint(bubble: Pick<BubbleCandidate, 'rect'>): { x: number; y: number } {
+    return {
+        x: bubble.rect.x + bubble.rect.w / 2,
+        y: bubble.rect.y + bubble.rect.h / 2,
+    };
+}
+
+export interface DisplayedNaturalStickerState {
+    displayIndex: number;
+    displayBubble: BubbleCandidate | undefined;
+    displayMetrics: StickerMetrics | null;
+    isSteppingPending: boolean;
+}
+
+/**
+ * Pure display-anchor resolver (`Rev441-P1-3`):
+ * During stepping inside a committed `NATURAL_STICKER` session (`committedToken === popup.token`),
+ * keeps the rendered geometry box, source highlight, and capsule counter anchored to the last
+ * committed `stickerMetrics` / `lastValidIndex` until the WASM Worker commits a valid sticker
+ * for the new `popup.index` — preventing old sticker pixels from stretching into an unverified
+ * or fake candidate rect before Stage-3 finishes.
+ */
+export function resolveDisplayedNaturalStickerState(params: {
+    isNaturalSticker: boolean;
+    popup: Pick<OpenPopup, 'token' | 'bubbles' | 'index'> | null;
+    committedToken: string;
+    stickerMetrics: StickerMetrics | null;
+    lastValidIndex: number;
+    lastValidBubble: BubbleCandidate | null;
+}): DisplayedNaturalStickerState {
+    const { isNaturalSticker, popup, committedToken, stickerMetrics, lastValidIndex, lastValidBubble } = params;
+    if (!popup) {
+        return { displayIndex: -1, displayBubble: undefined, displayMetrics: null, isSteppingPending: false };
+    }
+    const targetBubble = popup.bubbles[popup.index];
+    if (!isNaturalSticker) {
+        return {
+            displayIndex: popup.index,
+            displayBubble: targetBubble,
+            displayMetrics: null,
+            isSteppingPending: false,
+        };
+    }
+    const activeKey = targetBubble ? `${popup.token}:${popup.index}` : '';
+    if (stickerMetrics && stickerMetrics.token === popup.token && stickerMetrics.key === activeKey) {
+        return {
+            displayIndex: popup.index,
+            displayBubble: targetBubble,
+            displayMetrics: stickerMetrics,
+            isSteppingPending: false,
+        };
+    }
+    if (committedToken === popup.token && stickerMetrics && stickerMetrics.token === popup.token) {
+        const remapped = remapLastValidBubbleIndex(popup.bubbles, lastValidBubble ?? stickerMetrics.bubble, 24);
+        const fallbackIndex =
+            lastValidIndex >= 0 && lastValidIndex < popup.bubbles.length
+                ? lastValidIndex
+                : Math.max(0, Math.min(popup.bubbles.length - 1, stickerMetrics.index));
+        const anchorIndex = remapped >= 0 ? remapped : fallbackIndex;
+        const anchorBubble = popup.bubbles[anchorIndex] ?? lastValidBubble ?? stickerMetrics.bubble;
+        return {
+            displayIndex: anchorIndex,
+            displayBubble: anchorBubble,
+            displayMetrics: stickerMetrics,
+            isSteppingPending: true,
+        };
+    }
+    return {
+        displayIndex: popup.index,
+        displayBubble: targetBubble,
+        displayMetrics: null,
+        isSteppingPending: false,
+    };
+}
+
 function queryPrefersReducedMotion(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -638,7 +725,13 @@ export const ReaderBubbleMagnifier = ({
     const currentPageIndex = useReaderPagesStore('currentPageIndex');
     const currentChapter = useReaderChaptersStore('currentChapter');
     const isOverlayVisible = useReaderOverlayStore('isVisible');
-    const settings = sanitizeBubbleSettings(bubbleMagnifier.value);
+    const hardwareSupported = useMemo(() => isBubbleZoomHardwareSupported(), []);
+    const rawSettings = sanitizeBubbleSettings(bubbleMagnifier.value);
+    const effectiveEnabled = hardwareSupported && rawSettings.enabled;
+    const settings = useMemo(
+        () => ({ ...rawSettings, enabled: effectiveEnabled }),
+        [effectiveEnabled, rawSettings],
+    );
     const isNaturalSticker = settings.displayStyle === 'natural_sticker';
 
     const insets = useMemo(() => {
@@ -743,7 +836,13 @@ export const ReaderBubbleMagnifier = ({
             setPopup((current) => {
                 if (!current || index < 0 || index >= current.bubbles.length) return current;
                 if (index === current.index) return current;
-                return { ...current, index, openedByHover: false };
+                const nextBubble = current.bubbles[index];
+                return {
+                    ...current,
+                    index,
+                    point: nextBubble ? bubbleCenterPoint(nextBubble) : current.point,
+                    openedByHover: false,
+                };
             });
         },
         [clearSingleClickCloseTimer],
@@ -869,7 +968,12 @@ export const ReaderBubbleMagnifier = ({
                 stepDirRef.current = 0;
             }
             if (!current.fullPageRefined) {
-                refineWithFullPage(current);
+                const nextBubble = nextIndex !== null ? current.bubbles[nextIndex] : undefined;
+                refineWithFullPage(
+                    nextIndex !== null && nextBubble
+                        ? { ...current, index: nextIndex, point: bubbleCenterPoint(nextBubble) }
+                        : current,
+                );
             }
         },
         [clearSingleClickCloseTimer, getRejectedIndicesForToken, refineWithFullPage, setBubbleIndex],
@@ -897,18 +1001,32 @@ export const ReaderBubbleMagnifier = ({
             };
             if (decision.action === 'stay') {
                 stepDirRef.current = 0;
-                setPopup((current) =>
-                    current && current.token === activePopup.token && current.bubbles === activePopup.bubbles
-                        ? { ...current, index: decision.index, openedByHover: false }
-                        : current,
-                );
+                setPopup((current) => {
+                    if (!current || current.token !== activePopup.token || current.bubbles !== activePopup.bubbles) {
+                        return current;
+                    }
+                    const targetBubble = current.bubbles[decision.index];
+                    return {
+                        ...current,
+                        index: decision.index,
+                        point: targetBubble ? bubbleCenterPoint(targetBubble) : current.point,
+                        openedByHover: false,
+                    };
+                });
                 return true;
             }
-            setPopup((current) =>
-                current && current.token === activePopup.token && current.bubbles === activePopup.bubbles
-                    ? { ...current, index: decision.nextIndex, openedByHover: false }
-                    : current,
-            );
+            setPopup((current) => {
+                if (!current || current.token !== activePopup.token || current.bubbles !== activePopup.bubbles) {
+                    return current;
+                }
+                const targetBubble = current.bubbles[decision.nextIndex];
+                return {
+                    ...current,
+                    index: decision.nextIndex,
+                    point: targetBubble ? bubbleCenterPoint(targetBubble) : current.point,
+                    openedByHover: false,
+                };
+            });
             return true;
         },
         [getRejectedIndicesForToken, syncLastValidAnchorToList],
@@ -931,6 +1049,7 @@ export const ReaderBubbleMagnifier = ({
                 event.clientX,
                 event.clientY,
                 getBubbleReadingDirection(directionRef.current),
+                { displayStyle: settingsRef.current.displayStyle },
             );
             if (!candidate) return false;
             localReqSeqRef.current += 1;
@@ -1041,9 +1160,7 @@ export const ReaderBubbleMagnifier = ({
             cancelBubbleDetection();
             return;
         }
-        if (settings.displayStyle === 'natural_sticker') {
-            preloadBubbleModelAsset();
-        }
+        preloadBubbleModelAsset();
     }, [close, settings.displayStyle, settings.enabled]);
 
     // Warm offscreen decode of in-memory unfiltered page blob URLs when baked filters (`overrideSrc`) are active.
@@ -1096,6 +1213,7 @@ export const ReaderBubbleMagnifier = ({
     // Any navigation, layout or filter change invalidates pending local requests AND open popups.
     useEffect(() => {
         localReqSeqRef.current += 1;
+        releaseBubbleWorkerArena();
         if (!openRef.current) return;
         close();
     }, [
@@ -1431,6 +1549,7 @@ export const ReaderBubbleMagnifier = ({
                         clientX,
                         clientY,
                         getBubbleReadingDirection(directionRef.current),
+                        { displayStyle: settingsRef.current.displayStyle },
                     ),
                 getSourceToken: getBubbleDetectorSourceToken,
                 preloadDetection: (img) => {
@@ -1551,16 +1670,24 @@ export const ReaderBubbleMagnifier = ({
     }, [isStickerSessionCommitted, popup]);
 
     const bubble = popup?.bubbles[popup.index];
-    const activeStickerKey = popup && bubble ? `${popup.token}:${popup.index}` : '';
-    const activeStickerMetrics =
-        stickerMetrics && stickerMetrics.key === activeStickerKey ? stickerMetrics : null;
+    const displayedSticker = resolveDisplayedNaturalStickerState({
+        isNaturalSticker,
+        popup,
+        committedToken,
+        stickerMetrics,
+        lastValidIndex: lastValidIndexRef.current,
+        lastValidBubble: lastValidBubbleRef.current,
+    });
+    const displayBubble = displayedSticker.displayBubble ?? bubble;
+    const displayIndex = displayedSticker.displayIndex >= 0 ? displayedSticker.displayIndex : (popup?.index ?? 0);
+    const activeStickerMetrics = displayedSticker.displayMetrics;
 
     const sourceRect = useMemo<ScreenRect | null>(
         () =>
-            popup && bubble
-                ? naturalRectToClient(popup.img, activeStickerMetrics?.tightNaturalRect ?? bubble.rect)
+            popup && displayBubble
+                ? naturalRectToClient(popup.img, activeStickerMetrics?.tightNaturalRect ?? displayBubble.rect)
                 : null,
-        [activeStickerMetrics?.tightNaturalRect, popup, bubble, layoutTick],
+        [activeStickerMetrics?.tightNaturalRect, popup, displayBubble, layoutTick],
     );
     const crop = useMemo(
         () =>
@@ -1622,20 +1749,52 @@ export const ReaderBubbleMagnifier = ({
         viewport,
     ]);
 
+    const displayScaleResult = useMemo(() => {
+        if (!isNaturalSticker || !displayBubble || displayBubble === bubble) return scaleResult;
+        const shadowPadEstimate = prefersReducedMotion ? 4 : 24;
+        return computePopupScale({
+            cropWidth: displayBubble.rect.w,
+            cropHeight: displayBubble.rect.h,
+            contentScale,
+            viewportWidth: viewport.width,
+            viewportHeight: viewport.height,
+            insets,
+            margin: 8,
+            reservedLeft,
+            zoom: effectiveZoom,
+            padding: shadowPadEstimate,
+            minCardWidth: 176,
+            footerHeight: 40,
+            devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        });
+    }, [
+        bubble,
+        contentScale,
+        displayBubble,
+        effectiveZoom,
+        insets,
+        isNaturalSticker,
+        prefersReducedMotion,
+        reservedLeft,
+        scaleResult,
+        viewport,
+    ]);
+
     const stickerCanvasCss = useMemo(() => {
-        if (!scaleResult) return null;
+        const activeScale = displayScaleResult ?? scaleResult;
+        if (!activeScale) return null;
         const availW = Math.max(1, viewport.width - insets.left - insets.right - reservedLeft - 16);
         const availH = Math.max(1, viewport.height - insets.top - insets.bottom - 16 - 40);
         if (!isNaturalSticker) {
             return {
-                width: scaleResult.contentWidth,
-                height: scaleResult.contentHeight,
-                cardWidth: scaleResult.cardWidth,
-                cardHeight: scaleResult.cardHeight,
+                width: activeScale.contentWidth,
+                height: activeScale.contentHeight,
+                cardWidth: activeScale.cardWidth,
+                cardHeight: activeScale.cardHeight,
             };
         }
-        let cssW = scaleResult.contentWidth;
-        let cssH = scaleResult.contentHeight;
+        let cssW = activeScale.contentWidth;
+        let cssH = activeScale.contentHeight;
         if (activeStickerMetrics) {
             const rawW = activeStickerMetrics.width / Math.max(1, activeStickerMetrics.dpr);
             const rawH = activeStickerMetrics.height / Math.max(1, activeStickerMetrics.dpr);
@@ -1653,7 +1812,7 @@ export const ReaderBubbleMagnifier = ({
             cardWidth: Math.max(cssW, Math.min(availW, 176)),
             cardHeight: cssH + 40,
         };
-    }, [activeStickerMetrics, insets, isNaturalSticker, reservedLeft, scaleResult, viewport]);
+    }, [activeStickerMetrics, displayScaleResult, insets, isNaturalSticker, reservedLeft, scaleResult, viewport]);
 
     const classicPlacement = useMemo(() => {
         if (isNaturalSticker || !sourceRect || !scaleResult) return null;
@@ -1751,11 +1910,14 @@ export const ReaderBubbleMagnifier = ({
             };
         }
 
-        // NATURAL_STICKER path: full calculation offloaded to BubbleDetectorWorker.
+        // NATURAL_STICKER path: full calculation offloaded to BubbleDetectorWorker (`bubble_core.wasm`).
         const reqSeq = ++stickerReqSeqRef.current;
         const controller = new AbortController();
         let cancelled = false;
-        canvas.dataset.readerBubbleStickerReady = 'false';
+        const preserveCommittedCanvas = committedTokenRef.current === popup.token;
+        if (!preserveCommittedCanvas) {
+            canvas.dataset.readerBubbleStickerReady = 'false';
+        }
 
         const dpr = scaleResult.devicePixelRatio;
         const targetPixelScale = Math.max(0.5, scaleResult.scale * contentScale * dpr);
@@ -1815,14 +1977,18 @@ export const ReaderBubbleMagnifier = ({
             activeCanvas.style.imageRendering = computed.imageRendering || '';
             activeCanvas.dataset.readerBubbleStickerReady = 'true';
             activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
+            const committedBubble = popup.bubbles[popup.index] ?? bubble;
             committedTokenRef.current = popup.token;
             lastValidIndexRef.current = popup.index;
-            lastValidBubbleRef.current = popup.bubbles[popup.index] ?? bubble;
+            lastValidBubbleRef.current = committedBubble;
             lastValidBubblesRef.current = popup.bubbles;
             stepDirRef.current = 0;
             setCommittedToken(popup.token);
             setStickerMetrics({
                 key: stickerKey,
+                token: popup.token,
+                index: popup.index,
+                bubble: committedBubble,
                 width: result.width,
                 height: result.height,
                 tightWidth: result.tightWidth,
@@ -1840,8 +2006,12 @@ export const ReaderBubbleMagnifier = ({
         return () => {
             cancelled = true;
             controller.abort();
-            canvas.width = 0;
-            canvas.height = 0;
+            // Rev441-P1-3: Preserve already-painted sticker canvas across same-session stepping
+            // so fake candidates never flash blank or stretch old pixels before Stage-3 commits.
+            if (committedTokenRef.current !== popup.token) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
         };
     }, [
         bubble,
@@ -2004,7 +2174,7 @@ export const ReaderBubbleMagnifier = ({
                     />
                     {isNaturalSticker && stickerPlacement ? (
                         <Box
-                            key={activeStickerKey}
+                            key={popup.token}
                             ref={cardRef}
                             data-reader-bubble-popup="true"
                             data-reader-bubble-style="natural_sticker"
@@ -2130,7 +2300,7 @@ export const ReaderBubbleMagnifier = ({
                                         <ChevronLeftIcon fontSize="small" />
                                     </IconButton>
                                     <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
-                                        {popup.localOnly ? '局部' : `${popup.index + 1} / ${popup.bubbles.length}`}
+                                        {popup.localOnly ? '局部' : `${displayIndex + 1} / ${popup.bubbles.length}`}
                                     </Typography>
                                     <IconButton
                                         size="small"
@@ -2255,7 +2425,7 @@ export const ReaderBubbleMagnifier = ({
                                         <ChevronLeftIcon />
                                     </IconButton>
                                     <Typography variant="caption" aria-live="polite" sx={{ whiteSpace: 'nowrap' }}>
-                                        {popup.localOnly ? '局部' : `${popup.index + 1} / ${popup.bubbles.length}`}
+                                        {popup.localOnly ? '局部' : `${displayIndex + 1} / ${popup.bubbles.length}`}
                                     </Typography>
                                     <IconButton
                                         size="small"

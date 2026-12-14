@@ -6,7 +6,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import type { BubbleCandidate, BubbleMagnifierZoom, BubbleRect } from './BubbleDetectorTypes.ts';
+import type {
+    BubbleCandidate,
+    BubbleMagnifierZoom,
+    BubbleReadingDirection,
+    BubbleRect,
+} from './BubbleDetectorTypes.ts';
 
 /**
  * Coordinate mapping shared by hit-testing, source highlighting and cropping.
@@ -513,4 +518,86 @@ export function cycleStickerZoom(current: BubbleMagnifierZoom): BubbleMagnifierZ
     const idx = STICKER_ZOOM_CYCLE.indexOf(current);
     if (idx < 0) return '2';
     return STICKER_ZOOM_CYCLE[(idx + 1) % STICKER_ZOOM_CYCLE.length];
+}
+
+function bubbleRectIou(a: BubbleRect, b: BubbleRect): number {
+    const left = Math.max(a.x, b.x);
+    const top = Math.max(a.y, b.y);
+    const right = Math.min(a.x + a.w, b.x + b.w);
+    const bottom = Math.min(a.y + a.h, b.y + b.h);
+    if (right <= left || bottom <= top) return 0;
+    const inter = (right - left) * (bottom - top);
+    const union = a.w * a.h + b.w * b.h - inter;
+    return union > 0 ? inter / union : 0;
+}
+
+function medianValues(values: number[]): number {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Pure bounding-box deduplication across multi-band webtoon scans (score-descending
+ * IoU > 0.5 or IoU > 0.3 with close centers, 1:1 with `dedupeBubblesC`).
+ */
+export function dedupeBubbles(bubbles: BubbleCandidate[]): BubbleCandidate[] {
+    const sorted = [...bubbles].sort((a, b) => b.score - a.score);
+    const kept: BubbleCandidate[] = [];
+    for (const candidate of sorted) {
+        const duplicate = kept.some((existing) => {
+            const overlap = bubbleRectIou(existing.rect, candidate.rect);
+            if (overlap > 0.5) return true;
+            const existingCx = existing.rect.x + existing.rect.w / 2;
+            const candidateCx = candidate.rect.x + candidate.rect.w / 2;
+            const existingCy = existing.rect.y + existing.rect.h / 2;
+            const candidateCy = candidate.rect.y + candidate.rect.h / 2;
+            const distance = Math.hypot(existingCx - candidateCx, existingCy - candidateCy);
+            return overlap > 0.3 && distance < Math.min(existing.rect.w, existing.rect.h) * 0.5;
+        });
+        if (!duplicate) kept.push(candidate);
+    }
+    return kept;
+}
+
+/**
+ * Pure bounding-box reading-order sort (`rtl` / `ltr` row-banded order,
+ * 1:1 with `sortBubblesC`).
+ */
+export function sortBubbles(
+    bubbles: BubbleCandidate[],
+    readingDirection: BubbleReadingDirection = 'rtl',
+): BubbleCandidate[] {
+    if (bubbles.length < 2) return [...bubbles];
+    const tolerance = Math.max(12, 0.6 * medianValues(bubbles.map((bubble) => bubble.rect.h)));
+    const sorted = [...bubbles].sort((a, b) => a.rect.y + a.rect.h / 2 - (b.rect.y + b.rect.h / 2));
+    const bands: BubbleCandidate[][] = [];
+    let currentBand: BubbleCandidate[] = [];
+    let currentCenter = 0;
+    for (const bubble of sorted) {
+        const center = bubble.rect.y + bubble.rect.h / 2;
+        if (currentBand.length === 0 || Math.abs(center - currentCenter) <= tolerance) {
+            currentBand.push(bubble);
+            currentCenter =
+                currentBand.reduce((sum, item) => sum + item.rect.y + item.rect.h / 2, 0) / currentBand.length;
+        } else {
+            bands.push(currentBand);
+            currentBand = [bubble];
+            currentCenter = center;
+        }
+    }
+    if (currentBand.length > 0) bands.push(currentBand);
+    const ordered: BubbleCandidate[] = [];
+    for (const band of bands) {
+        band.sort((a, b) => {
+            const ax = a.rect.x + a.rect.w / 2;
+            const bx = b.rect.x + b.rect.w / 2;
+            const delta = bx - ax;
+            if (Math.abs(delta) > 1) return readingDirection === 'rtl' ? delta : -delta;
+            return a.rect.y - b.rect.y;
+        });
+        ordered.push(...band);
+    }
+    return ordered;
 }

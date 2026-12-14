@@ -6,9 +6,18 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { detectBubbles, detectLocalSeed } from './BubbleDetectorCore.ts';
-import type { BubbleCandidate, BubbleDetectorOptions, BubbleKind, BubbleRect } from './BubbleDetectorTypes.ts';
-import { parseMabmModel, type MabmModel } from './BubbleMicroUnetCore.ts';
+import {
+    instantiateBubbleCoreWasmFromBytes,
+    isWasmOomError,
+    loadBubbleCoreWasmFromUrl,
+    type BubbleCoreWasm,
+} from './BubbleCoreWasm.ts';
+import type {
+    BubbleCandidate,
+    BubbleDetectorOptions,
+    BubbleKind,
+    BubbleRect,
+} from './BubbleDetectorTypes.ts';
 import {
     renderNaturalBubbleSticker,
     type NaturalStickerRoi,
@@ -17,14 +26,29 @@ import {
 import type { ReaderCustomFilterLike } from './ReaderFilterTypes.ts';
 
 /**
- * Worker entry point.
+ * Worker entry point backed 100% by single-source `bubble_core.wasm` (C++17 + WASM SIMD128).
  *
- * All pixel-heavy work — classic bubble detection AND full natural cutout
- * sticker synthesis (BubbleMicroUNet inference, Fast Guided Filter 1px ink
- * snapping, optional RGBA tinting, and 3-pass O(1) box-blur contour shadow
- * pre-compositing) — executes exclusively on this background worker thread
- * and transfers plain RGBA ArrayBuffers back to the main thread with zero copy.
+ * All pixel-heavy work — Stage-1 full-page/local detection AND Stage-2/3/4
+ * BubbleMicroUNet v2/v3 dual-head natural cutout sticker synthesis (including
+ * Fast Guided Filter, Guardrail A/B, R10 spike-shaving, hole fill, and 3-pass
+ * O(1) contour drop shadow) — executes off the main thread and transfers plain
+ * straight-alpha RGBA ArrayBuffers back to the main thread with zero copy.
  */
+
+export interface BubbleWorkerInitWasmRequest {
+    type: 'initWasm';
+    wasmBuffer?: ArrayBuffer;
+    wasmUrl?: string;
+}
+
+export interface BubbleWorkerInitModelRequest {
+    type: 'initModel';
+    modelBuffer: ArrayBuffer;
+}
+
+export interface BubbleWorkerReleaseArenaRequest {
+    type: 'releaseArena';
+}
 
 export interface BubbleWorkerDetectRequest {
     type?: 'detect';
@@ -33,18 +57,15 @@ export interface BubbleWorkerDetectRequest {
     height: number;
     rgbaBuffer: ArrayBuffer;
     options?: BubbleDetectorOptions;
+    wasmUrl?: string;
     seed?: { x: number; y: number; workScale?: number; allowFallback?: boolean };
-}
-
-export interface BubbleWorkerInitModelRequest {
-    type: 'initModel';
-    modelBuffer: ArrayBuffer;
 }
 
 export interface BubbleWorkerRenderStickerRequest {
     type: 'renderSticker';
     id: number;
     cacheKey?: string;
+    wasmUrl?: string;
     modelRgbaBuffer: ArrayBuffer;
     hdRgbaBuffer: ArrayBuffer;
     hdPixelWidth: number;
@@ -54,17 +75,16 @@ export interface BubbleWorkerRenderStickerRequest {
     colorFilter?: ReaderCustomFilterLike | null;
     rgbaTint?: StickerRgbaTint | null;
     shadowEnabled?: boolean;
-    shadowBlurRadius?: number;
-    shadowOffsetY?: number;
-    shadowOpacity?: number;
     devicePixelRatio?: number;
     allowExpand?: boolean;
     allowManualFallback?: boolean;
 }
 
 export type BubbleWorkerRequest =
-    | BubbleWorkerDetectRequest
+    | BubbleWorkerInitWasmRequest
     | BubbleWorkerInitModelRequest
+    | BubbleWorkerReleaseArenaRequest
+    | BubbleWorkerDetectRequest
     | BubbleWorkerRenderStickerRequest;
 
 export interface BubbleWorkerSuccess {
@@ -102,6 +122,8 @@ export interface BubbleWorkerStickerExpand {
 export interface BubbleWorkerFailure {
     id: number;
     error: string;
+    oom?: boolean;
+    wasmLoadFailed?: boolean;
 }
 
 interface WorkerScope {
@@ -119,10 +141,15 @@ interface WorkerScope {
 
 const workerScope = self as unknown as WorkerScope;
 
-let loadedModel: MabmModel | null = null;
+let wasmInstance: BubbleCoreWasm | null = null;
+let wasmInitPromise: Promise<BubbleCoreWasm> | null = null;
+let pendingModelBuffer: ArrayBuffer | null = null;
+let serialChain: Promise<void> = Promise.resolve();
 
 interface CachedProbEntry {
-    prob256: Float32Array;
+    probSticker: Float32Array;
+    probRim: Float32Array | null;
+    gridSize: number;
     usedNeuralModel: boolean;
 }
 
@@ -138,10 +165,16 @@ function getCachedProb(key: string | undefined): CachedProbEntry | null {
     return hit;
 }
 
-function putCachedProb(key: string | undefined, prob256: Float32Array, usedNeuralModel: boolean): void {
+function putCachedProb(
+    key: string | undefined,
+    probSticker: Float32Array,
+    probRim: Float32Array | null,
+    gridSize: number,
+    usedNeuralModel: boolean,
+): void {
     if (!key) return;
     probCache.delete(key);
-    probCache.set(key, { prob256, usedNeuralModel });
+    probCache.set(key, { probSticker, probRim, gridSize, usedNeuralModel });
     while (probCache.size > MAX_PROB_CACHE) {
         const oldest = probCache.keys().next().value;
         if (oldest === undefined) break;
@@ -149,20 +182,82 @@ function putCachedProb(key: string | undefined, prob256: Float32Array, usedNeura
     }
 }
 
-workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
-    const request = event.data;
-    if (!request || typeof request !== 'object') return;
+function loadPendingModelIntoWasm(wasm: BubbleCoreWasm): void {
+    if (!pendingModelBuffer) return;
+    const buf = pendingModelBuffer;
+    pendingModelBuffer = null;
+    const info = wasm.loadModel(buf);
+    if (info.loaded) {
+        // Invalidate fallback-only cached masks now that neural weights are ready.
+        for (const [key, entry] of probCache.entries()) {
+            if (!entry.usedNeuralModel || entry.gridSize !== info.inputSize) {
+                probCache.delete(key);
+            }
+        }
+    }
+}
+
+async function ensureWasmReady(
+    wasmBuffer?: ArrayBuffer,
+    wasmUrl?: string,
+): Promise<BubbleCoreWasm> {
+    if (wasmInstance) {
+        loadPendingModelIntoWasm(wasmInstance);
+        return wasmInstance;
+    }
+    if (!wasmInitPromise) {
+        wasmInitPromise = (async () => {
+            let instance: BubbleCoreWasm;
+            if (wasmBuffer instanceof ArrayBuffer && wasmBuffer.byteLength > 0) {
+                instance = await instantiateBubbleCoreWasmFromBytes(wasmBuffer);
+            } else if (typeof wasmUrl === 'string' && wasmUrl.length > 0) {
+                instance = await loadBubbleCoreWasmFromUrl(wasmUrl);
+            } else {
+                throw new Error('bubble_core.wasm not initialized');
+            }
+            wasmInstance = instance;
+            return instance;
+        })();
+    }
+    try {
+        const instance = await wasmInitPromise;
+        loadPendingModelIntoWasm(instance);
+        return instance;
+    } catch (error) {
+        wasmInitPromise = null;
+        throw error;
+    }
+}
+
+async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
+    if (request.type === 'initWasm') {
+        try {
+            await ensureWasmReady(request.wasmBuffer, request.wasmUrl);
+        } catch {
+            // Deferred to next operation error report so the caller receives a scoped failure.
+        }
+        return;
+    }
 
     if (request.type === 'initModel') {
-        if (request.modelBuffer instanceof ArrayBuffer) {
-            const parsed = parseMabmModel(request.modelBuffer);
-            if (parsed) {
-                loadedModel = parsed;
-                // Invalidate any fallback-only cached masks now that neural weights are ready.
-                for (const [key, entry] of probCache.entries()) {
-                    if (!entry.usedNeuralModel) probCache.delete(key);
+        if (request.modelBuffer instanceof ArrayBuffer && request.modelBuffer.byteLength > 0) {
+            pendingModelBuffer = request.modelBuffer;
+            if (wasmInstance) {
+                try {
+                    loadPendingModelIntoWasm(wasmInstance);
+                } catch {
+                    // Ignore malformed model buffer; classic WASM fallback remains operational.
                 }
             }
+        }
+        return;
+    }
+
+    if (request.type === 'releaseArena') {
+        try {
+            wasmInstance?.freeArena();
+        } catch {
+            // Ignore teardown errors.
         }
         return;
     }
@@ -173,6 +268,17 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
             !(request.modelRgbaBuffer instanceof ArrayBuffer) ||
             !(request.hdRgbaBuffer instanceof ArrayBuffer)
         ) {
+            return;
+        }
+        let wasm: BubbleCoreWasm;
+        try {
+            wasm = await ensureWasmReady(undefined, request.wasmUrl);
+        } catch (error) {
+            workerScope.postMessage({
+                id: request.id,
+                error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
+                wasmLoadFailed: true,
+            });
             return;
         }
         try {
@@ -188,26 +294,30 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
                     colorFilter: request.colorFilter,
                     rgbaTint: request.rgbaTint,
                     shadowEnabled: request.shadowEnabled,
-                    shadowBlurRadius: request.shadowBlurRadius,
-                    shadowOffsetY: request.shadowOffsetY,
-                    shadowOpacity: request.shadowOpacity,
-                    devicePixelRatio: request.devicePixelRatio,
-                    cachedProb256: cached?.prob256 ?? null,
+                    cachedProbSticker: cached?.probSticker ?? null,
+                    cachedProbRim: cached?.probRim ?? null,
+                    cachedGridSize: cached?.gridSize,
                     cachedUsedNeural: cached?.usedNeuralModel ?? false,
                     allowExpand: request.allowExpand,
                     allowManualFallback: request.allowManualFallback,
                 },
-                loadedModel,
+                wasm,
             );
             if (!rendered) {
                 workerScope.postMessage({ id: request.id, rejected: true });
                 return;
             }
+            putCachedProb(
+                request.cacheKey,
+                rendered.probSticker,
+                rendered.probRim,
+                rendered.gridSize,
+                rendered.usedNeuralModel,
+            );
             if (rendered.expandRoi) {
                 workerScope.postMessage({ id: request.id, expandRoi: rendered.expandRoi });
                 return;
             }
-            putCachedProb(request.cacheKey, rendered.prob256, rendered.usedNeuralModel);
             const { rgbaBuffer } = rendered;
             workerScope.postMessage(
                 {
@@ -232,6 +342,7 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
             workerScope.postMessage({
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Bubble sticker rendering failed',
+                oom: isWasmOomError(error),
             });
         }
         return;
@@ -245,6 +356,19 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
     ) {
         return;
     }
+
+    let wasm: BubbleCoreWasm;
+    try {
+        wasm = await ensureWasmReady(undefined, request.wasmUrl);
+    } catch (error) {
+        workerScope.postMessage({
+            id: request.id,
+            error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
+            wasmLoadFailed: true,
+        });
+        return;
+    }
+
     try {
         const width = Math.max(1, Math.floor(request.width));
         const height = Math.max(1, Math.floor(request.height));
@@ -254,30 +378,43 @@ workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
         }
         const options = request.options ?? {};
         if (request.seed) {
-            const seed = detectLocalSeed(
-                { width, height, rgba },
-                request.seed.x,
-                request.seed.y,
-                {
-                    ...options,
-                    workScale: request.seed.workScale,
-                    allowFallback: request.seed.allowFallback,
-                },
-            );
+            const seed = wasm.detectLocalSeedRgba(rgba, width, height, request.seed.x, request.seed.y, {
+                allowFallback: request.seed.allowFallback === true,
+            });
             workerScope.postMessage({
                 id: request.id,
                 bubbles: seed ? [seed] : [],
             });
             return;
         }
+        const bubbles = wasm.detectBubblesRgba(rgba, width, height, {
+            maxWorkingSide: options.maxWorkingSide ?? 960,
+            readingDirection: options.readingDirection ?? 'rtl',
+            allowSilent: options.allowSilent === true,
+            invertLuma: options.invertLuma === true,
+            enableBanding: options.enableBanding,
+            roiX: options.roiX,
+            roiY: options.roiY,
+            roiW: options.roiW,
+            roiH: options.roiH,
+            scoreThreshold: options.scoreThreshold,
+            maxCandidates: options.maxCandidates,
+        });
         workerScope.postMessage({
             id: request.id,
-            bubbles: detectBubbles({ width, height, rgba }, options),
+            bubbles,
         });
     } catch (error) {
         workerScope.postMessage({
             id: request.id,
             error: error instanceof Error ? error.message : 'Bubble detection failed',
+            oom: isWasmOomError(error),
         });
     }
+}
+
+workerScope.onmessage = (event: MessageEvent<BubbleWorkerRequest>) => {
+    const request = event.data;
+    if (!request || typeof request !== 'object') return;
+    serialChain = serialChain.then(() => handleRequest(request));
 };

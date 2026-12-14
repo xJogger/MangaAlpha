@@ -5,15 +5,24 @@ ARG GO_VERSION=1.26
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS reader-build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl python3 tar \
+      ca-certificates clang curl lld python3 tar \
     && rm -rf /var/lib/apt/lists/* \
     && corepack enable
+COPY scripts/build-bubble-wasm.sh ./scripts/build-bubble-wasm.sh
 COPY scripts/build-reader.sh ./scripts/build-reader.sh
+COPY android/app/src/main/jni/core_arena.h \
+     android/app/src/main/jni/bubble_detector_core.h \
+     android/app/src/main/jni/bubble_detector_core.cpp \
+     android/app/src/main/jni/bubble_micro_unet_core.h \
+     android/app/src/main/jni/bubble_micro_unet_core.cpp \
+     android/app/src/main/jni/bubble_wasm_exports.cpp \
+     ./android/app/src/main/jni/
 COPY web/reader ./web/reader
 COPY internal/httpserver/static/ui/mangaalpha-icon.png ./internal/httpserver/static/ui/mangaalpha-icon.png
 COPY internal/httpserver/static/ui/mangaalpha-icon-dark.png ./internal/httpserver/static/ui/mangaalpha-icon-dark.png
 RUN mkdir -p internal/httpserver/static/reader_dist \
     && touch internal/httpserver/static/reader_dist/placeholder.txt \
+    && bash scripts/build-bubble-wasm.sh \
     && bash scripts/build-reader.sh
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS build

@@ -69,6 +69,7 @@ func isCompressibleContentType(ct string) bool {
 		"text/javascript",
 		"text/plain",
 		"image/svg+xml",
+		"application/wasm",
 		"application/manifest+json":
 		return true
 	default:

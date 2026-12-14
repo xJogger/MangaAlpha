@@ -19,8 +19,10 @@ import Typography from '@mui/material/Typography';
 import type { ReaderSettingsTypeProps } from '@/features/reader/Reader.types.ts';
 import {
     BUBBLE_DISPLAY_STYLE_VALUES,
+    BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE,
     BUBBLE_MAGNIFIER_ZOOM_VALUES,
     DEFAULT_BUBBLE_SETTINGS,
+    isBubbleZoomHardwareSupported,
     sanitizeBubbleSettings,
     type BubbleDisplayStyle,
     type BubbleMagnifierSettings,
@@ -43,19 +45,23 @@ const DISPLAY_STYLE_LABELS: Record<BubbleDisplayStyle, string> = {
 const ToggleRow = ({
     label,
     checked,
+    disabled = false,
     onChange,
 }: {
     label: string;
     checked: boolean;
+    disabled?: boolean;
     onChange: (checked: boolean) => void;
 }) => (
     <FormControlLabel
         sx={{ m: 0, justifyContent: 'space-between', width: '100%' }}
         labelPlacement="start"
+        disabled={disabled}
         control={
             <Switch
                 size="small"
                 checked={checked}
+                disabled={disabled}
                 onChange={(event) => onChange(event.target.checked)}
                 slotProps={{ input: { 'aria-label': label } }}
             />
@@ -70,6 +76,7 @@ export const ReaderBubbleSettings = ({
     onDefault,
     isDefaultable,
 }: ReaderSettingsTypeProps) => {
+    const hardwareSupported = useMemo(() => isBubbleZoomHardwareSupported(), []);
     const current = sanitizeBubbleSettings(settings.bubbleMagnifier.value);
     const isFinePointer = useMemo(
         () =>
@@ -79,6 +86,7 @@ export const ReaderBubbleSettings = ({
         [],
     );
     const update = (value: BubbleMagnifierSettings, commit: boolean = true) => {
+        if (!hardwareSupported) return;
         updateSetting('bubbleMagnifier', sanitizeBubbleSettings(value), commit);
     };
     const updateField = <Key extends keyof BubbleMagnifierSettings>(
@@ -94,16 +102,27 @@ export const ReaderBubbleSettings = ({
                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                     点击识别到的对白气泡即可原位浮起放大阅读。桌面右键或移动端长按可对任意位置局部放大。
                 </Typography>
+                {!hardwareSupported && (
+                    <Typography
+                        variant="caption"
+                        data-reader-bubble-unsupported="true"
+                        sx={{ display: 'block', mt: 0.75, color: 'warning.main' }}
+                    >
+                        {BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE}
+                    </Typography>
+                )}
             </Box>
 
             <ToggleRow
                 label="启用气泡放大"
-                checked={current.enabled}
+                checked={hardwareSupported && current.enabled}
+                disabled={!hardwareSupported}
                 onChange={(enabled) => updateField('enabled', enabled)}
             />
             <ToggleRow
                 label="显示识别轮廓"
-                checked={current.showOutlines}
+                checked={hardwareSupported && current.showOutlines}
+                disabled={!hardwareSupported}
                 onChange={(showOutlines) => updateField('showOutlines', showOutlines)}
             />
 
@@ -111,7 +130,8 @@ export const ReaderBubbleSettings = ({
                 <Stack sx={{ gap: 0.5 }}>
                     <ToggleRow
                         label="桌面悬停自动放大"
-                        checked={current.hoverToZoom}
+                        checked={hardwareSupported && current.hoverToZoom}
+                        disabled={!hardwareSupported}
                         onChange={(hoverToZoom) => updateField('hoverToZoom', hoverToZoom)}
                     />
                     <Typography variant="caption" sx={{ color: 'text.secondary' }}>
@@ -124,6 +144,7 @@ export const ReaderBubbleSettings = ({
                 <Typography variant="body2">展示样式</Typography>
                 <Select
                     size="small"
+                    disabled={!hardwareSupported}
                     value={current.displayStyle}
                     onChange={(event) =>
                         updateField('displayStyle', event.target.value as BubbleDisplayStyle)
@@ -145,6 +166,7 @@ export const ReaderBubbleSettings = ({
                 <Typography variant="body2">放大倍数</Typography>
                 <Select
                     size="small"
+                    disabled={!hardwareSupported}
                     value={current.zoom}
                     onChange={(event) => updateField('zoom', event.target.value as BubbleMagnifierZoom)}
                     inputProps={{ 'aria-label': '气泡放大倍数' }}
@@ -166,7 +188,7 @@ export const ReaderBubbleSettings = ({
                     <Button
                         variant="outlined"
                         size="small"
-                        disabled={settings.bubbleMagnifier.isDefault}
+                        disabled={!hardwareSupported || settings.bubbleMagnifier.isDefault}
                         onClick={() => onDefault('bubbleMagnifier')}
                     >
                         恢复跟随全局
@@ -176,6 +198,7 @@ export const ReaderBubbleSettings = ({
                     <Button
                         variant="contained"
                         size="small"
+                        disabled={!hardwareSupported}
                         onClick={() => updateSetting('bubbleMagnifier', current, true, true)}
                     >
                         设为全局默认
@@ -184,6 +207,7 @@ export const ReaderBubbleSettings = ({
                 <Button
                     variant="text"
                     size="small"
+                    disabled={!hardwareSupported}
                     onClick={() => update(DEFAULT_BUBBLE_SETTINGS)}
                 >
                     重置

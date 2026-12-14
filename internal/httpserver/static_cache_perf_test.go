@@ -356,12 +356,19 @@ func TestStaticAssetsHEADRequests(t *testing.T) {
 func TestReaderMissingAssetsAndPrecompressedServeValidatedAsset(t *testing.T) {
 	f := newV33HTTPFixture(t, false, false)
 
-	// Missing paths under /reader/assets/ and /reader/locales/ must return 404 for both GET and HEAD.
+	// Missing paths under /reader/assets/, /reader/locales/, and /reader/models/ must return 404 for both GET and HEAD.
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		for _, p := range []string{"/reader/assets/missing.js", "/reader/locales/missing.json"} {
+		for _, p := range []string{"/reader/assets/missing.js", "/reader/locales/missing.json", "/reader/models/missing.wasm"} {
 			req := httptest.NewRequest(method, p, nil)
 			f.serve(t, req, http.StatusNotFound)
 		}
+	}
+
+	if got := staticContentType("models/bubble_core.wasm"); got != "application/wasm" {
+		t.Fatalf("expected application/wasm for .wasm assets, got %q", got)
+	}
+	if !isCompressibleContentType("application/wasm") {
+		t.Fatal("expected application/wasm to be gzip-compressible")
 	}
 
 	// Verify serveValidatedAsset behavior directly for synthetic reader assets (immutable assets/* vs no-cache non-assets).
