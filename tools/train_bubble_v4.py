@@ -2441,9 +2441,19 @@ if HAS_ML_DEPS:
             tx, ty = out_size * 0.5, out_size * 0.5
         return rgb, gt, own_rim, neck_wall, text_mask, inter_bar, other_inner, tx, ty
 
+    def _worker_init_v4(wid: int) -> None:
+        cv2.setNumThreads(0)
+        try:
+            cv2.ocl.setUseOpenCL(False)
+        except Exception:
+            pass
+        v3.seed_worker(wid)
+
     def score_pages_by_boundary_ink_alignment(
         samples: List[dict],
         max_balloons_per_page: int = 16,
+        max_pages: int = 0,
+        seed: int = GOLD_VAL_SEED,
     ) -> List[Tuple[str, str, float, int]]:
         """
         Rank MS92 pages by mask-boundary ink gradient alignment to distinguish crisp pixel-exact
@@ -2454,9 +2464,33 @@ if HAS_ML_DEPS:
         for s in samples:
             by_page.setdefault(s["file_name"], []).append(s)
 
+        page_names = sorted(by_page.keys())
+        if max_pages > 0 and len(page_names) > max_pages:
+            eligible = [fn for fn in page_names if len(by_page[fn]) >= 3]
+            pool = eligible if len(eligible) >= max_pages else page_names
+            rng_s = random.Random(seed)
+            by_book: Dict[str, List[str]] = {}
+            for fn in pool:
+                by_book.setdefault(by_page[fn][0]["book"], []).append(fn)
+            for b_list in by_book.values():
+                rng_s.shuffle(b_list)
+            picked: List[str] = []
+            books = sorted(by_book.keys())
+            while len(picked) < max_pages:
+                added = False
+                for bk in books:
+                    if by_book[bk]:
+                        picked.append(by_book[bk].pop())
+                        added = True
+                        if len(picked) >= max_pages:
+                            break
+                if not added:
+                    break
+            page_names = sorted(picked)
+
         k3 = np.ones((3, 3), dtype=np.uint8)
         results: List[Tuple[str, str, float, int]] = []
-        for fname in sorted(by_page.keys()):
+        for fname in page_names:
             items = by_page[fname]
             book = items[0]["book"]
             bgr = cv2.imread(items[0]["image_path"], cv2.IMREAD_COLOR)
@@ -2516,7 +2550,7 @@ if HAS_ML_DEPS:
         if set(train_books) & set(val_books):
             raise RuntimeError("ISOLATION BREACH: train_books and val_books overlap!")
 
-        val_ranked = score_pages_by_boundary_ink_alignment(val_samples)
+        val_ranked = score_pages_by_boundary_ink_alignment(val_samples, max_pages=240, seed=seed)
         gold_page_names = set(
             select_gold_val_page_names_deterministic(
                 val_ranked,
@@ -2528,7 +2562,7 @@ if HAS_ML_DEPS:
         )
         gold_real_samples = [s for s in val_samples if s["file_name"] in gold_page_names]
 
-        train_ranked = score_pages_by_boundary_ink_alignment(train_samples)
+        train_ranked = score_pages_by_boundary_ink_alignment(train_samples, max_pages=480, seed=seed + 1)
         crisp_train_page_names = set(
             select_gold_val_page_names_deterministic(
                 train_ranked,
@@ -3195,21 +3229,26 @@ if HAS_ML_DEPS:
             if vram_gb >= 36.0 and micro_bs < 32:
                 micro_bs = 32
                 grad_accum = 1
+        nw_t = int(args.num_workers)
+        loader_kw_t: Dict[str, Any] = {"prefetch_factor": 4, "persistent_workers": True} if nw_t > 0 else {}
         train_loader = DataLoader(
             train_ds,
             batch_size=micro_bs,
             shuffle=True,
-            num_workers=int(args.num_workers),
+            num_workers=nw_t,
             pin_memory=(device.type == "cuda"),
             drop_last=True,
-            worker_init_fn=v3.seed_worker,
+            worker_init_fn=_worker_init_v4 if nw_t > 0 else None,
+            **loader_kw_t,
         )
+        nw_g = max(0, min(2, nw_t))
         gold_loader = DataLoader(
             gold_ds,
             batch_size=micro_bs,
             shuffle=False,
-            num_workers=max(1, min(2, int(args.num_workers))),
+            num_workers=nw_g,
             pin_memory=(device.type == "cuda"),
+            worker_init_fn=_worker_init_v4 if nw_g > 0 else None,
         )
 
         bb_params = list(teacher.backbone.parameters())
@@ -3277,6 +3316,14 @@ if HAS_ML_DEPS:
                         optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                     scheduler.step()
+
+                if step_i == 1 or step_i % 75 == 0:
+                    dt_s = max(1e-3, time.time() - ep_t0)
+                    print(
+                        f"    [TEACHER Ep {ep:02d}/{epochs} step {step_i}/{len(train_loader)}] "
+                        f"loss={loss_sum / max(1, n_steps):.4f} ({step_i * micro_bs / dt_s:.1f} img/s, {dt_s:.1f}s)",
+                        flush=True,
+                    )
 
             gold_m = evaluate_gold_val_v4(teacher, gold_loader, device, use_neck_cut=False)
             ep_rec = {
@@ -4299,14 +4346,15 @@ if HAS_ML_DEPS:
             return FiveChWrapperDataset(ds, in_channels=in_channels) if in_channels == 5 else ds
 
         nw = max(0, min(2, int(num_workers)))
+        wfn = _worker_init_v4 if nw > 0 else None
         return {
-            "gold": DataLoader(gold_ds, batch_size=batch_size, shuffle=False, num_workers=nw),
-            "coarse": DataLoader(_wrap(coarse_base), batch_size=batch_size, shuffle=False, num_workers=nw),
-            "ood": DataLoader(_wrap(ood_base), batch_size=batch_size, shuffle=False, num_workers=nw),
-            "tap": DataLoader(_wrap(tap_base), batch_size=batch_size, shuffle=False, num_workers=nw),
-            "exp": DataLoader(_wrap(exp_base), batch_size=batch_size, shuffle=False, num_workers=nw),
-            "blk": DataLoader(_wrap(blk_base), batch_size=batch_size, shuffle=False, num_workers=nw),
-            "t45": DataLoader(_wrap(t45_base), batch_size=batch_size, shuffle=False, num_workers=nw),
+            "gold": DataLoader(gold_ds, batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "coarse": DataLoader(_wrap(coarse_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "ood": DataLoader(_wrap(ood_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "tap": DataLoader(_wrap(tap_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "exp": DataLoader(_wrap(exp_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "blk": DataLoader(_wrap(blk_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
+            "t45": DataLoader(_wrap(t45_base), batch_size=batch_size, shuffle=False, num_workers=nw, worker_init_fn=wfn),
         }
 
     def evaluate_full_v4_suite(
@@ -4400,14 +4448,17 @@ if HAS_ML_DEPS:
             in_channels=spec.in_channels,
             samples_per_epoch=int(args.samples_per_epoch),
         )
+        nw_s = int(args.num_workers)
+        loader_kw_s: Dict[str, Any] = {"prefetch_factor": 4, "persistent_workers": True} if nw_s > 0 else {}
         train_loader = DataLoader(
             train_ds,
             batch_size=bs,
             shuffle=True,
-            num_workers=int(args.num_workers),
+            num_workers=nw_s,
             pin_memory=(device.type == "cuda"),
             drop_last=True,
-            worker_init_fn=v3.seed_worker,
+            worker_init_fn=_worker_init_v4 if nw_s > 0 else None,
+            **loader_kw_s,
         )
         val_loaders = _build_val_suite_for_size(
             val_samples=val_samples,
@@ -4509,6 +4560,13 @@ if HAS_ML_DEPS:
 
                 loss_sum += float(loss.item())
                 n_steps += 1
+                if n_steps == 1 or n_steps % 100 == 0:
+                    dt_s = max(1e-3, time.time() - ep_t0)
+                    print(
+                        f"    [STUDENT Ep {ep:02d}/{epochs} step {n_steps}/{len(train_loader)}] "
+                        f"loss={loss_sum / max(1, n_steps):.4f} ({n_steps * bs / dt_s:.1f} img/s, {dt_s:.1f}s)",
+                        flush=True,
+                    )
 
             # Evaluate EMA model every epoch (or full suite at key epochs + every QAT epoch)
             eval_full = (ep >= qat_start_ep) or (ep % 3 == 0) or (ep == 1) or (ep == epochs)
@@ -4971,6 +5029,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not HAS_ML_DEPS:
         raise RuntimeError(f"ML dependencies (numpy/cv2/torch) are required to run training stages: {_ML_IMPORT_ERROR}")
 
+    # CRITICAL: Lock OpenCV to single-threaded mode BEFORE any cv2 call to prevent Linux fork() mutex deadlocks in DataLoader!
+    cv2.setNumThreads(0)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+
     global WORK_DIR, TMP_DIR
     WORK_DIR = Path(args.work_dir)
     TMP_DIR = Path(args.tmp_dir)
@@ -4978,6 +5043,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     TMP_DIR.mkdir(parents=True, exist_ok=True)
     v3.WORK_DIR = WORK_DIR
     v3.TMP_DIR = TMP_DIR
+
+    # Pre-compile C++17 ch4 geodesic shared library in parent before DataLoader forks workers
+    cpp_ch4_ready = _load_geodesic_ch4_cpp_lib() is not None
+    print(f"==> [INIT] OpenCV threads=0, C++17 ch4 geodesic shared lib ready={cpp_ch4_ready}", flush=True)
 
     c0, c1, c2, c3, cb = parse_channels_csv_v4(args.channels)
     spec = Arch4Spec(
