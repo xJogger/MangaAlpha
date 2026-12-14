@@ -1163,22 +1163,18 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8'));
   const raw = fs.readFileSync(MABM_PATH);
   assert.equal(golden.schemaVersion, 2);
-  assert.equal(raw.byteLength, MABM_V2_EXPECTED_BYTES);
-  assert.equal(raw.byteLength, 221508);
   assert.equal(raw.byteLength, golden.modelBytes);
 
   const rawU8 = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   const header = parseMabmHeader(rawU8);
-  assert.ok(header, 'valid v2 .mabm header must parse cleanly');
+  assert.ok(header, 'valid .mabm header must parse cleanly');
   assert.equal(header.version, MABM_VERSION);
-  assert.equal(header.archId, MABM_ARCH_V2_ID);
-  assert.equal(header.inputSize, 256);
-  assert.equal(header.outChannels, 1);
+  assert.equal(header.archId, golden.arch ?? MABM_ARCH_V2_ID);
+  assert.equal(header.inputSize, golden.inputSize ?? 256);
+  assert.equal(header.outChannels, golden.headerSpec?.outChannels ?? 1);
   assert.equal(header.crc32.toString(16).padStart(8, '0'), golden.crc32Hex);
-  assert.equal(header.weightCount, MABM_V2_WEIGHT_COUNT);
-  assert.equal(header.biasCount, MABM_V2_BIAS_COUNT);
-  assert.equal(header.weightCount, 106512);
-  assert.equal(header.biasCount, 2105);
+  assert.equal(header.weightCount, golden.weightCount);
+  assert.equal(header.biasCount, golden.biasCount);
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
   assert.equal(wasm.abiVersion() >= 1, true, 'bubble_core.wasm ABI version must be >= 1');
@@ -1188,7 +1184,12 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
     'WASM CRC32 must match golden crc32Hex',
   );
   const loaded = wasm.loadModel(rawU8);
-  assert.deepEqual(loaded, { loaded: true, inputSize: 256, outChannels: 1, archId: 2 });
+  assert.deepEqual(loaded, {
+    loaded: true,
+    inputSize: header.inputSize,
+    outChannels: header.outChannels,
+    archId: header.archId,
+  });
 
   // Reconstruct exact analytic 256x256 RGBA fixture and build v2.2 Channel-4 input via single-source WASM.
   const f = golden.fixture;
@@ -1225,13 +1226,24 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   const inp = wasm.buildMicroUNetInputRgba(fixtureRgba, size, tx, ty, false);
   const { sticker: prob, ownRim } = wasm.forwardDual(inp);
   assert.equal(prob.length, hw);
-  assert.equal(ownRim, null, 'arch=2 single-head model must return ownRim=null');
+  if (header.outChannels >= 2) {
+    assert.ok(ownRim instanceof Float32Array && ownRim.length === hw, 'dual-head arch=3 model must return ownRim Float32Array');
+    assert.equal(hasOnlyFiniteValues(ownRim), true, 'ownRim output must be strictly finite');
+  } else {
+    assert.equal(ownRim, null, 'single-head model must return ownRim=null');
+  }
   assert.equal(hasOnlyFiniteValues(prob), true, 'forward pass must output strictly finite probabilities');
   for (let i = 0; i < hw; i += 1) {
     assert.ok(prob[i] >= 0 && prob[i] <= 1, `probability out of [0, 1] at ${i}: ${prob[i]}`);
+    if (ownRim) {
+      assert.ok(ownRim[i] >= 0 && ownRim[i] <= 1, `ownRim probability out of [0, 1] at ${i}: ${ownRim[i]}`);
+    }
   }
 
-  assert.equal(f.kind, 'analytic_oval_strokes_v2_2', `expected v2.2 golden fixture kind, got: ${f.kind}`);
+  assert.ok(
+    f.kind === 'analytic_oval_strokes_v3' || f.kind === 'analytic_oval_strokes_v2_2',
+    `expected v3/v2.2 golden fixture kind, got: ${f.kind}`,
+  );
   let maxAbsErr = 0;
   let inter = 0;
   let union = 0;
@@ -1239,11 +1251,13 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
   for (let i = 0; i < hw; i += 1) {
     if (prob[i] >= 0.5) fgArea += 1;
   }
+  const stride16 = size / 16;
+  const off16 = Math.floor(stride16 / 2);
   for (let gy = 0; gy < 16; gy += 1) {
     for (let gx = 0; gx < 16; gx += 1) {
-      const y = 8 + gy * 16;
-      const x = 8 + gx * 16;
-      const got = Math.floor(prob[y * 256 + x] * 255.0 + 0.5);
+      const y = off16 + gy * stride16;
+      const x = off16 + gx * stride16;
+      const got = Math.floor(prob[y * size + x] * 255.0 + 0.5);
       const exp = f.expectedGrid16x16U8[gy][gx];
       const diff = Math.abs(got - exp);
       if (diff > maxAbsErr) maxAbsErr = diff;
@@ -1260,6 +1274,28 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
     Math.abs(fgArea - f.expectedForegroundArea) <= 4,
     `foreground area drift: got ${fgArea}, expected ${f.expectedForegroundArea}`,
   );
+  if (ownRim && f.expectedRimGrid16x16U8) {
+    let rimMaxAbsErr = 0;
+    let rimArea = 0;
+    for (let i = 0; i < hw; i += 1) {
+      if (ownRim[i] >= 0.5) rimArea += 1;
+    }
+    for (let gy = 0; gy < 16; gy += 1) {
+      for (let gx = 0; gx < 16; gx += 1) {
+        const y = off16 + gy * stride16;
+        const x = off16 + gx * stride16;
+        const got = Math.floor(ownRim[y * size + x] * 255.0 + 0.5);
+        const exp = f.expectedRimGrid16x16U8[gy][gx];
+        const diff = Math.abs(got - exp);
+        if (diff > rimMaxAbsErr) rimMaxAbsErr = diff;
+      }
+    }
+    assert.ok(rimMaxAbsErr <= 1, `ownRim 16x16 grid max abs error ${rimMaxAbsErr} LSB > 1 LSB`);
+    assert.ok(
+      Math.abs(rimArea - f.expectedRimArea) <= 4,
+      `ownRim area drift: got ${rimArea}, expected ${f.expectedRimArea}`,
+    );
+  }
 
   // Fast Guided Filter 64x64 golden check (single-source C++17 WASM -> strictly 0 LSB!).
   const gf = golden.guidedFilterFixture;
@@ -1303,7 +1339,7 @@ test('malformed .mabm payloads safely reject without throwing and fall back clea
 
   // 1. Truncated buffer
   assert.equal(parseMabmHeader(validCopy.subarray(0, 128)), null);
-  assert.equal(wasmNoModel.loadModel(validCopy.subarray(0, MABM_V2_EXPECTED_BYTES - 1)).loaded, false);
+  assert.equal(wasmNoModel.loadModel(validCopy.subarray(0, validCopy.byteLength - 1)).loaded, false);
 
   // 2. Bad magic
   const badMagic = new Uint8Array(validCopy);
@@ -1575,10 +1611,11 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
         'P1-2: loadBubbleCoreWasmFromUrl must use cache: "default" instead of force-cache',
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
-      assert.equal(getLoadedBubbleModelHeader()?.archId, 2);
+      assert.equal(getLoadedBubbleModelHeader()?.archId, 3);
       assert.equal(getLoadedBubbleModelHeader()?.inputSize, 256);
+      assert.equal(getLoadedBubbleModelHeader()?.outChannels, 2);
       assert.ok(wa && wa === wb && getLoadedBubbleWasmBytes() === wa);
-      assert.equal(a.byteLength, 221508);
+      assert.equal(a.byteLength, validBuf.byteLength);
 
       // Corrupt payloads fail safely to null without throwing.
       resetBubbleModelAssetLoaderForTests();
@@ -5065,15 +5102,45 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   } = await typesPromise;
   const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
 
-  const realV2 = fs.readFileSync(MABM_PATH);
-  const v2Info = parseMabmHeader(new Uint8Array(realV2.buffer, realV2.byteOffset, realV2.byteLength));
+  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+
+  // Verify real shipped arch=3 dual-head Track-B model parses & loads cleanly.
+  const realModel = fs.readFileSync(MABM_PATH);
+  const realU8 = new Uint8Array(realModel.buffer, realModel.byteOffset, realModel.byteLength);
+  const realInfo = parseMabmHeader(realU8);
+  assert.ok(realInfo);
+  assert.equal(realInfo.archId, 3);
+  assert.equal(realInfo.inputSize, 256);
+  assert.equal(realInfo.outChannels, 2);
+  assert.equal(realInfo.expectedBytes, 1082392);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'f54ba999');
+
+  // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
+  const synthArch2 = new Uint8Array(221508);
+  synthArch2[0] = 0x4d;
+  synthArch2[1] = 0x41;
+  synthArch2[2] = 0x42;
+  synthArch2[3] = 0x4d;
+  const v2View = new DataView(synthArch2.buffer);
+  v2View.setUint32(4, 2, true);
+  v2View.setUint32(8, 2, true);
+  v2View.setUint32(12, 256, true);
+  v2View.setUint32(16, 106512, true);
+  v2View.setUint32(20, 2105, true);
+  v2View.setUint32(24, wasm.crc32(synthArch2.subarray(MABM_HEADER_BYTES)) >>> 0, true);
+  const v2Info = parseMabmHeader(synthArch2);
   assert.ok(v2Info);
   assert.equal(v2Info.archId, 2);
   assert.equal(v2Info.inputSize, 256);
   assert.equal(v2Info.outChannels, 1);
   assert.equal(v2Info.expectedBytes, 221508);
-
-  const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  assert.deepEqual(wasm.loadModel(synthArch2), {
+    loaded: true,
+    inputSize: 256,
+    outChannels: 1,
+    archId: 2,
+  });
+  wasm.freeModel();
 
   const buildSyntheticArch3 = ({
     inputSize,

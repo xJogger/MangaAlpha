@@ -917,7 +917,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     size_t mabmSize = 0u;
     uint8_t* mabmBytes = readFileBytes(kMabmPaths, 4, &mabmSize);
     CHECK(mabmBytes != nullptr, "unable to locate bubble_micro_unet_v2.mabm");
-    CHECK(mabmSize == BUBBLE_MABM_FILE_BYTES, "unexpected .mabm size %zu", mabmSize);
+    CHECK(mabmSize >= BUBBLE_MABM_HEADER_BYTES, "unexpected .mabm size %zu", mabmSize);
 
     size_t goldenSize = 0u;
     uint8_t* goldenBytes = readFileBytes(kGoldenPaths, 4, &goldenSize);
@@ -928,13 +928,15 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     int32_t modelBytesJson = 0;
     uint32_t expectedCrc32 = 0u;
     uint8_t expectedGrid16[256];
+    uint8_t expectedRimGrid16[256];
     uint8_t expectedGf8[64];
     int32_t expectedFgArea = 0;
+    int32_t expectedRimArea = 0;
     CHECK(parseJsonIntAfterKey(goldenJson, "\"schemaVersion\"", &schemaVersion) && schemaVersion == 2,
           "expected schemaVersion == 2, got %d", schemaVersion);
     CHECK(parseJsonIntAfterKey(goldenJson, "\"modelBytes\"", &modelBytesJson) &&
-              modelBytesJson == static_cast<int32_t>(BUBBLE_MABM_FILE_BYTES),
-          "expected modelBytes == %zu, got %d", BUBBLE_MABM_FILE_BYTES, modelBytesJson);
+              modelBytesJson == static_cast<int32_t>(mabmSize),
+          "expected modelBytes == %zu, got %d", mabmSize, modelBytesJson);
     CHECK(parseJsonHexU32AfterKey(goldenJson, "\"crc32Hex\"", &expectedCrc32),
           "failed to parse crc32Hex");
     CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid16x16U8\"", 16, 16, expectedGrid16),
@@ -944,8 +946,10 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid8x8U8\"", 8, 8, expectedGf8),
           "failed to parse expectedGrid8x8U8");
 
+    const bool isV3Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v3\"") != nullptr);
     const bool isV22Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v2_2\"") != nullptr);
-    CHECK(isV22Golden, "expected analytic_oval_strokes_v2_2 golden fixture in manga-bubble-mask-golden.json");
+    CHECK(isV3Golden || isV22Golden,
+          "expected analytic_oval_strokes_v3 or analytic_oval_strokes_v2_2 golden fixture");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
@@ -956,27 +960,38 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(loadSt == BUBBLE_STATUS_OK, "model load failed: %d", loadSt);
     CHECK(model.loaded == 1u && model.crc32 == expectedCrc32,
           "unexpected CRC32 0x%08x (expected 0x%08x)", model.crc32, expectedCrc32);
+    CHECK(model.inputSize == 256u, "expected 256x256 golden model, got %u", model.inputSize);
+    const bool expectDualRim = (model.outChannels >= 2u);
+    if (expectDualRim) {
+        CHECK(parseJson2DGridU8(goldenJson, "\"expectedRimGrid16x16U8\"", 16, 16, expectedRimGrid16),
+              "failed to parse expectedRimGrid16x16U8 for dual-head model");
+        CHECK(parseJsonIntAfterKey(goldenJson, "\"expectedRimArea\"", &expectedRimArea),
+              "failed to parse expectedRimArea for dual-head model");
+    }
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
     float* prob = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    CHECK(inp != nullptr && prob != nullptr, "alloc failed");
+    float* rimProb = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    CHECK(inp != nullptr && prob != nullptr && rimProb != nullptr, "alloc failed");
 
-    CHECK(buildAnalyticGoldenInput256(inp), "buildAnalyticGoldenInput256 (v2.2) failed");
+    CHECK(buildAnalyticGoldenInput256(inp), "buildAnalyticGoldenInput256 failed");
     const float* chT = inp + 3u * 256u * 256u;
-    CHECK(chT[124 * 256 + 128] >= 0.99f, "v2.2 Ch4 center tap should include cavHint (~1.0), got %.4f",
+    CHECK(chT[124 * 256 + 128] >= 0.99f, "v3 Ch4 center tap should include cavHint (~1.0), got %.4f",
           chT[124 * 256 + 128]);
-    CHECK(chT[8 * 256 + 8] < 0.15f, "v2.2 Ch4 outer corner should not receive cavHint, got %.4f",
+    CHECK(chT[8 * 256 + 8] < 0.15f, "v3 Ch4 outer corner should not receive cavHint, got %.4f",
           chT[8 * 256 + 8]);
 
     const double t0 = nowMs();
-    const BubbleStatusC fwdSt = bubbleMicroUNetForward(
-        &model, &arena, inp, prob, nullptr, nullptr, nullptr, 0);
+    const BubbleStatusC fwdSt = bubbleMicroUNetForwardDual(
+        &model, &arena, inp, prob, rimProb, nullptr, nullptr, nullptr, 0);
     const double dtMs = nowMs() - t0;
     CHECK(fwdSt == BUBBLE_STATUS_OK, "forward pass failed: %d", fwdSt);
 
     for (size_t i = 0u; i < 256u * 256u; ++i) {
         CHECK(isfinite(prob[i]) && prob[i] >= 0.0f && prob[i] <= 1.0f,
               "non-finite or out-of-range forward output at %zu: %.6f", i, prob[i]);
+        CHECK(isfinite(rimProb[i]) && rimProb[i] >= 0.0f && rimProb[i] <= 1.0f,
+              "non-finite or out-of-range rim output at %zu: %.6f", i, rimProb[i]);
     }
 
     {
@@ -1005,12 +1020,35 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
         const int32_t areaDelta = abs(fgArea - expectedFgArea);
         const double areaRatio = 1.0 - static_cast<double>(areaDelta) / static_cast<double>(expectedFgArea);
 
-        printf("  [GOLDEN] BubbleMicroUNet v2.2: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
-               maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
+        printf("  [GOLDEN] BubbleMicroUNet arch=%u outCh=%u: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
+               model.archId, model.outChannels, maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
 
-        CHECK(maxAbsDiff <= 1, "BubbleMicroUNet v2.2 maxAbsDiff=%d > 1 LSB", maxAbsDiff);
-        CHECK(gridIou >= 0.999, "BubbleMicroUNet v2.2 binary IoU=%.6f < 0.999", gridIou);
-        CHECK(areaDelta <= 4, "BubbleMicroUNet v2.2 fgArea drift=%d > 4 (got %d vs expected %d)", areaDelta, fgArea, expectedFgArea);
+        CHECK(maxAbsDiff <= 1, "BubbleMicroUNet sticker maxAbsDiff=%d > 1 LSB", maxAbsDiff);
+        CHECK(gridIou >= 0.999, "BubbleMicroUNet sticker binary IoU=%.6f < 0.999", gridIou);
+        CHECK(areaDelta <= 4, "BubbleMicroUNet fgArea drift=%d > 4 (got %d vs expected %d)", areaDelta, fgArea, expectedFgArea);
+
+        if (expectDualRim) {
+            int32_t rimMaxAbsDiff = 0;
+            int32_t rimArea = 0;
+            for (int32_t r = 0; r < 16; ++r) {
+                for (int32_t c = 0; c < 16; ++c) {
+                    const float p = rimProb[(8 + r * 16) * 256 + (8 + c * 16)];
+                    const int32_t actualU8 = static_cast<int32_t>(floorf(p * 255.0f + 0.5f));
+                    const int32_t expU8 = static_cast<int32_t>(expectedRimGrid16[r * 16 + c]);
+                    const int32_t diff = abs(actualU8 - expU8);
+                    if (diff > rimMaxAbsDiff) rimMaxAbsDiff = diff;
+                }
+            }
+            for (size_t i = 0u; i < 256u * 256u; ++i) {
+                if (rimProb[i] >= 0.5f) ++rimArea;
+            }
+            const int32_t rimAreaDelta = abs(rimArea - expectedRimArea);
+            printf("  [GOLDEN] BubbleMicroUNet Ch1 own_rim: maxAbsErr=%d LSB, rimArea=%d (expected=%d)\n",
+                   rimMaxAbsDiff, rimArea, expectedRimArea);
+            CHECK(rimMaxAbsDiff <= 1, "BubbleMicroUNet own_rim maxAbsDiff=%d > 1 LSB", rimMaxAbsDiff);
+            CHECK(rimAreaDelta <= 4, "BubbleMicroUNet rimArea drift=%d > 4 (got %d vs expected %d)",
+                  rimAreaDelta, rimArea, expectedRimArea);
+        }
     }
 
     // Fast Guided Filter golden fixture (64x64, r=4, eps=1e-3 -> 8x8 checkpoints)
@@ -1048,6 +1086,7 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
 
     free(inp);
     free(prob);
+    free(rimProb);
     free(mabmBytes);
     free(goldenBytes);
     bubbleMicroUNetArenaFree(&arena);
@@ -1075,39 +1114,39 @@ static bool testMabmSafetyValidationAndEpochCancel() {
     };
     size_t mabmSize = 0u;
     uint8_t* validBytes = readFileBytes(kMabmPaths, 4, &mabmSize);
-    CHECK(validBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "load valid .mabm failed");
+    CHECK(validBytes != nullptr && mabmSize >= BUBBLE_MABM_HEADER_BYTES, "load valid .mabm failed");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
 
     // Null / truncated / oversized rejected safely
-    CHECK(bubbleMicroUNetModelLoad(&model, nullptr, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "null rejected");
+    CHECK(bubbleMicroUNetModelLoad(&model, nullptr, mabmSize) == BUBBLE_STATUS_INVALID_ARG, "null rejected");
     CHECK(bubbleMicroUNetModelLoad(&model, validBytes, 64u) == BUBBLE_STATUS_INVALID_ARG, "truncated rejected");
-    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, BUBBLE_MABM_FILE_BYTES - 1u) == BUBBLE_STATUS_INVALID_ARG, "short rejected");
+    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, mabmSize - 1u) == BUBBLE_STATUS_INVALID_ARG, "short rejected");
     CHECK(model.loaded == 0u, "model must remain unloaded");
 
     // Corrupted magic rejected
-    uint8_t* badBuf = static_cast<uint8_t*>(malloc(BUBBLE_MABM_FILE_BYTES));
+    uint8_t* badBuf = static_cast<uint8_t*>(malloc(mabmSize));
     CHECK(badBuf != nullptr, "alloc failed");
-    memcpy(badBuf, validBytes, BUBBLE_MABM_FILE_BYTES);
+    memcpy(badBuf, validBytes, mabmSize);
     badBuf[0] = 'X';
-    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "bad magic rejected");
+    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, mabmSize) == BUBBLE_STATUS_INVALID_ARG, "bad magic rejected");
 
     // Corrupted payload CRC mismatch rejected
-    memcpy(badBuf, validBytes, BUBBLE_MABM_FILE_BYTES);
-    badBuf[BUBBLE_MABM_FILE_BYTES - 1u] ^= 0x01u;
-    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_INVALID_ARG, "bad crc rejected");
+    memcpy(badBuf, validBytes, mabmSize);
+    badBuf[mabmSize - 1u] ^= 0x01u;
+    CHECK(bubbleMicroUNetModelLoad(&model, badBuf, mabmSize) == BUBBLE_STATUS_INVALID_ARG, "bad crc rejected");
     CHECK(model.loaded == 0u, "model must stay unloaded on bad crc");
 
     // Valid load then test epoch cooperative cancellation
-    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, BUBBLE_MABM_FILE_BYTES) == BUBBLE_STATUS_OK, "valid load failed");
+    CHECK(bubbleMicroUNetModelLoad(&model, validBytes, mabmSize) == BUBBLE_STATUS_OK, "valid load failed");
     float* inp = static_cast<float*>(calloc(4u * 256u * 256u, sizeof(float)));
     float* prob = static_cast<float*>(calloc(256u * 256u, sizeof(float)));
     CHECK(inp != nullptr && prob != nullptr, "alloc failed");
 
     BubbleMicroUNetArenaC arena;
     bubbleMicroUNetArenaInit(&arena);
-    CHECK(bubbleMicroUNetArenaEnsure(&arena) == BUBBLE_STATUS_OK, "arena ensure failed");
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena ensure failed");
 
     int32_t epoch = 42;
     CHECK(bubbleMicroUNetForward(&model, &arena, inp, prob, nullptr, nullptr, &epoch, 41) == BUBBLE_STATUS_CANCELED,
@@ -1638,7 +1677,7 @@ static bool testArenaRepeatedInitForwardFreeZeroLeaks() {
     };
     size_t mabmSize = 0u;
     uint8_t* mabmBytes = readFileBytes(kMabmPaths, 4, &mabmSize);
-    CHECK(mabmBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "load v2 .mabm failed");
+    CHECK(mabmBytes != nullptr && mabmSize >= BUBBLE_MABM_HEADER_BYTES, "load .mabm failed");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
@@ -1653,7 +1692,7 @@ static bool testArenaRepeatedInitForwardFreeZeroLeaks() {
     BubbleMicroUNetArenaC arena;
     bubbleMicroUNetArenaInit(&arena);
     for (int round = 0; round < 4; ++round) {
-        CHECK(bubbleMicroUNetArenaEnsure(&arena) == BUBBLE_STATUS_OK, "round %d arenaEnsure failed", round);
+        CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "round %d arenaEnsure failed", round);
         CHECK(arena.allocated == 1u && arena.bufSkip != nullptr && arena.workA != nullptr && arena.workB != nullptr,
               "round %d arena pointers invalid", round);
         float* dst = (round == 0) ? prob0 : probCur;
@@ -2049,12 +2088,13 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     };
     size_t mabmSize = 0u;
     uint8_t* mabmBytes = readFileBytes(kMabmPaths, 4, &mabmSize);
-    CHECK(mabmBytes != nullptr && mabmSize == BUBBLE_MABM_FILE_BYTES, "1A load .mabm failed");
+    CHECK(mabmBytes != nullptr && mabmSize >= BUBBLE_MABM_HEADER_BYTES, "1A load .mabm failed");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.crc32 == 0x54de9df5u, "v2.2 CRC32 must stay 0x54de9df5");
+    CHECK(model.loaded == 1u && model.archId == 3u && model.outChannels == 2u && model.crc32 == 0xf54ba999u,
+          "v3 Track-B arch=3 dual-head CRC32 must match 0xf54ba999");
     free(mabmBytes);
 
     float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
