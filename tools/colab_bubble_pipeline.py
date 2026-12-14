@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-MangaAlpha v4.4.1 — Managed Google Colab Pro GPU Training Pipeline (BubbleMicroUNet v2)
+MangaAlpha v4.4.3 — Managed Google Colab Pro GPU Training Pipeline (BubbleMicroUNet v2/v3 Race)
 (5 Architectural Guardrails Enforced):
   1. Zero-secret CLI/history hygiene: uploads HF token via `colab upload` to `/content/.hf_token`
-     (read-and-unlink by trainer); NEVER passes `--env HF_TOKEN=...`.
+     (read-and-unlink by trainer); NEVER passes `--env HF_TOKEN=...` or secrets inside `--trainer-args`.
   2. Resilient detached execution: explicit `colab new` + cloud OS subprocess (`Popen` + `/content/train.log`
-     + `/content/train.rc`) + `--timeout 0` incremental tail with up to 10 auto-reconnects on proxy drop.
+     + `/content/train.rc`) + `--timeout 0` incremental tail with up to 15 auto-reconnects on proxy drop.
   3. Zero compute-unit leak: `try ... finally` + `SIGTERM`/`SIGINT` trap always runs `colab stop`
-     (up to 4 exponential retries) and verifies `sessions` empty + `Usage rate: 0.00/hr`.
-  4. Multi-account GPU fallback chain: iterates `--accounts` over L4 -> A100 -> T4 --high-mem -> T4,
-     locking the winning account for all subsequent operations.
-  5. Complete v2 artifact verification: exact 221,508-byte `.mabm` (v2/arch2, 106,512 W / 2,105 B),
-     magic "MABM", CRC32 parity with golden JSON, metrics redlines check, PNG decode verification,
-     and zero local `hf_` history scan.
+     (up to 6 exponential retries) and verifies `sessions` empty + `Usage rate: 0.00/hr`.
+  4. Multi-account GPU fallback chain + strict single-account `--accounts <alias>` isolation:
+     single-account runs NEVER invoke global `colab acct use` or `colab acct usage`, enabling
+     safe 3-track concurrent Colab GPU racing.
+  5. Complete dynamic v2/arch2 & v3/arch3 artifact verification: parses 64-byte `.mabm` header
+     (arch=2 fixed 221,508 B or arch=3 dynamic channels/n_bot/cr/out_channels/inputSize in {256,320}),
+     verifies exact weightCount/biasCount/fileBytes, magic "MABM", CRC32 & golden JSON 100% parity,
+     race metrics & PNG decode verification, and zero local `hf_` history scan.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -33,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 COLAB_BIN = shutil.which("colab") or str(Path.home() / ".local" / "bin" / "colab")
-SESSION_NAME = "ma-bubble-v441"
+SESSION_NAME = "ma-bubble-v443"
 REMOTE_WORK_DIR = "/content/bubble_train_out"
 REMOTE_SCRIPT = "/content/train_bubble_micro_unet.py"
 REMOTE_HF_TOKEN = "/content/.hf_token"
@@ -42,11 +45,15 @@ REMOTE_PID = "/content/train.pid"
 REMOTE_RC = "/content/train.rc"
 
 MABM_FILENAME = "bubble_micro_unet_v2.mabm"
-MABM_FILE_BYTES = 221508
 MABM_VERSION = 2
-MABM_ARCH_ID = 2
-MABM_WEIGHT_COUNT = 106512
-MABM_BIAS_COUNT = 2105
+MABM_ARCH2_ID = 2
+MABM_ARCH2_WEIGHT_COUNT = 106512
+MABM_ARCH2_BIAS_COUNT = 2105
+MABM_ARCH2_FILE_BYTES = 64 + MABM_ARCH2_WEIGHT_COUNT * 2 + MABM_ARCH2_BIAS_COUNT * 4  # 221,508 exact
+MABM_ARCH3_ID = 3
+ALLOWED_ARCH3_INPUT_SIZES = (256, 320)
+ALLOWED_ARCH3_N_BOT = (3, 4)
+ALLOWED_ARCH3_OUT_CHANNELS = (1, 2)
 
 EXPECTED_ARTIFACTS = (
     MABM_FILENAME,
@@ -62,6 +69,94 @@ GPU_SHAPES: List[Tuple[str, bool]] = [
     ("T4", True),
     ("T4", False),
 ]
+
+
+def compute_arch3_param_counts(
+    c0: int,
+    c1: int,
+    c2: int,
+    c3: int,
+    cb: int,
+    n_bot: int,
+    cr: int,
+    out_channels: int,
+) -> Tuple[int, int, int]:
+    """
+    Exact dynamic weightCount, biasCount, and total file bytes for BubbleMicroUNetV3 (version=2, arch=3).
+    Track-A (24,32,64,112,160), n_bot=3, cr=32, out_channels=2 => (186608, 2962, 385128).
+    """
+    for name, val in (("c0", c0), ("c1", c1), ("c2", c2), ("c3", c3), ("cb", cb), ("cr", cr)):
+        if not isinstance(val, int) or val <= 0 or (val % 2) != 0 or val > 1024:
+            raise ValueError(f"Invalid arch3 channel {name}={val}")
+    if n_bot not in ALLOWED_ARCH3_N_BOT:
+        raise ValueError(f"Invalid arch3 n_bot={n_bot}")
+    if out_channels not in ALLOWED_ARCH3_OUT_CHANNELS:
+        raise ValueError(f"Invalid arch3 out_channels={out_channels}")
+
+    def ds_conv_wb(ic: int, oc: int) -> Tuple[int, int]:
+        return ic * (9 + oc), ic + oc
+
+    def ds_res_wb(ch: int) -> Tuple[int, int]:
+        return ch * (9 + ch), 2 * ch
+
+    w = 4 * c0 * 9
+    b = c0
+    dw, db = ds_res_wb(c0)
+    w += dw
+    b += db
+
+    for ic, oc in ((c0, c1), (c1, c2), (c2, c3)):
+        dw, db = ds_conv_wb(ic, oc)
+        w += dw
+        b += db
+        dw, db = ds_res_wb(oc)
+        w += dw
+        b += db
+
+    dw, db = ds_conv_wb(c3, cb)
+    w += dw
+    b += db
+    dw, db = ds_res_wb(cb)
+    w += n_bot * dw
+    b += n_bot * db
+
+    for ic, oc in ((cb + c3, c3), (c3 + c2, c2), (c2 + c1, c1)):
+        dw, db = ds_conv_wb(ic, oc)
+        w += dw
+        b += db
+
+    w += (c1 + c0 + 4) * cr
+    b += cr
+    dw, db = ds_res_wb(cr)
+    w += 2 * dw
+    b += 2 * db
+
+    w += cr * out_channels
+    b += out_channels
+
+    return w, b, 64 + w * 2 + b * 4
+
+
+def parse_trainer_args(trainer_args: str) -> List[str]:
+    """Parse and sanitize `--trainer-args` using shlex.split (blocks accidental HF token leakage)."""
+    raw = (trainer_args or "").strip()
+    if not raw:
+        return []
+    if re.search(r"hf_[A-Za-z0-9]{20,}", raw):
+        raise ValueError("SECURITY ALERT: HF token literal is forbidden inside --trainer-args")
+    return shlex.split(raw)
+
+
+def resolve_remote_work_dir(trainer_argv: List[str]) -> str:
+    """Resolve remote artifact output directory from parsed trainer args (defaults to REMOTE_WORK_DIR)."""
+    for idx, tok in enumerate(trainer_argv):
+        if tok == "--out-dir" and idx + 1 < len(trainer_argv) and trainer_argv[idx + 1].strip():
+            return trainer_argv[idx + 1].rstrip("/")
+        if tok.startswith("--out-dir="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                return val.rstrip("/")
+    return REMOTE_WORK_DIR
 
 
 def run_cmd(
@@ -136,20 +231,31 @@ def run_colab_with_retry(
     return last_rc, last_out, last_err
 
 
-def build_remote_launcher_code(start_new: bool, start_offset: int, max_stream_sec: int) -> str:
+def build_remote_launcher_code(
+    start_new: bool,
+    start_offset: int,
+    max_stream_sec: int,
+    trainer_args: str = "",
+) -> str:
     """
     Short Python code executed in the Colab Jupyter kernel via stdin.
-    Contains ZERO secrets. Launches detached OS trainer on first call, then tails
-    `/content/train.log` from `start_offset` with 15s keepalive heartbeats until `/content/train.rc` exists.
+    Contains ZERO secrets. Uses `shlex.split` to safely forward `trainer_args` to
+    `subprocess.Popen([sys.executable, '-u', REMOTE_SCRIPT, *TRAINER_ARGS])`.
+    Launches detached OS trainer on first call, then tails `/content/train.log` from `start_offset`
+    with 15s keepalive heartbeats until `/content/train.rc` exists.
     """
+    # Validate locally first so malformed quoting or accidental secret tokens fail fast before kernel exec.
+    _validated_argv = parse_trainer_args(trainer_args)
+    raw_trainer_args = (trainer_args or "").strip()
     return f"""
-import os, subprocess, sys, time
+import os, shlex, subprocess, sys, time
 from pathlib import Path
 
 LOG_PATH = Path({REMOTE_LOG!r})
 PID_PATH = Path({REMOTE_PID!r})
 RC_PATH = Path({REMOTE_RC!r})
 SCRIPT_PATH = Path({REMOTE_SCRIPT!r})
+TRAINER_ARGS = shlex.split({raw_trainer_args!r})
 START_NEW = {start_new!r}
 OFFSET = {int(start_offset)}
 MAX_SEC = {int(max_stream_sec)}
@@ -164,14 +270,15 @@ def pid_alive(pid: int) -> bool:
 if START_NEW or (not PID_PATH.is_file() and not RC_PATH.is_file()):
     for p in (LOG_PATH, PID_PATH, RC_PATH):
         p.unlink(missing_ok=True)
+    cmd_tail = [str(SCRIPT_PATH), *TRAINER_ARGS]
     wrapper = (
-        "import subprocess, sys; "
-        "f = open({REMOTE_LOG!r}, 'ab', buffering=0); "
-        "p = subprocess.Popen([sys.executable, '-u', {REMOTE_SCRIPT!r}], stdout=f, stderr=subprocess.STDOUT); "
+        "import os, subprocess, sys; "
+        "f = open(" + repr(str(LOG_PATH)) + ", 'ab', buffering=0); "
+        "p = subprocess.Popen([sys.executable, '-u', *" + repr(cmd_tail) + "], stdout=f, stderr=subprocess.STDOUT); "
         "rc = p.wait(); "
         "f.flush(); f.close(); "
-        "open({REMOTE_RC!r} + '.tmp', 'w').write(str(rc)); "
-        "import os; os.replace({REMOTE_RC!r} + '.tmp', {REMOTE_RC!r})"
+        "open(" + repr(str(RC_PATH) + ".tmp") + ", 'w').write(str(rc)); "
+        "os.replace(" + repr(str(RC_PATH) + ".tmp") + ", " + repr(str(RC_PATH)) + ")"
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", wrapper],
@@ -181,7 +288,7 @@ if START_NEW or (not PID_PATH.is_file() and not RC_PATH.is_file()):
         start_new_session=True,
     )
     PID_PATH.write_text(str(proc.pid), encoding="utf-8")
-    print(f"[REMOTE] Detached trainer supervisor started (pid={{proc.pid}})", flush=True)
+    print(f"[REMOTE] Detached trainer supervisor started (pid={{proc.pid}}, args={{TRAINER_ARGS}})", flush=True)
 
 t0 = time.time()
 last_hb = t0
@@ -250,6 +357,14 @@ def parse_stream_markers(output: str, prev_offset: int) -> Tuple[int, Optional[i
     return offset, remote_rc
 
 
+def _check_grid_shape(grid: Any, rows: int, cols: int) -> bool:
+    return (
+        isinstance(grid, list)
+        and len(grid) == rows
+        and all(isinstance(r, list) and len(r) == cols for r in grid)
+    )
+
+
 def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
     for fname in EXPECTED_ARTIFACTS:
         p = out_dir / fname
@@ -258,33 +373,91 @@ def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
 
     mabm_path = out_dir / MABM_FILENAME
     raw = mabm_path.read_bytes()
-    if len(raw) != MABM_FILE_BYTES:
-        raise RuntimeError(f"Invalid .mabm v2 size: {len(raw)} != {MABM_FILE_BYTES}")
+    if len(raw) < 64:
+        raise RuntimeError(f"Truncated .mabm file: {len(raw)} < 64 bytes")
     magic, ver, arch, inp_sz, w_cnt, b_cnt, crc = struct.unpack("<4sIIIIII", raw[:28])
-    if (
-        magic != b"MABM"
-        or ver != MABM_VERSION
-        or arch != MABM_ARCH_ID
-        or inp_sz != 256
-        or w_cnt != MABM_WEIGHT_COUNT
-        or b_cnt != MABM_BIAS_COUNT
-    ):
+    if magic != b"MABM" or ver != MABM_VERSION or arch not in (MABM_ARCH2_ID, MABM_ARCH3_ID):
         raise RuntimeError(
-            f"Invalid .mabm v2 header: magic={magic!r} ver={ver} arch={arch} inp={inp_sz} w={w_cnt} b={b_cnt}"
+            f"Invalid .mabm header: magic={magic!r} ver={ver} arch={arch} inp={inp_sz} w={w_cnt} b={b_cnt}"
         )
+
+    header_spec: Optional[Dict[str, int]] = None
+    out_channels = 1
+    if arch == MABM_ARCH2_ID:
+        if (
+            inp_sz != 256
+            or w_cnt != MABM_ARCH2_WEIGHT_COUNT
+            or b_cnt != MABM_ARCH2_BIAS_COUNT
+            or len(raw) != MABM_ARCH2_FILE_BYTES
+        ):
+            raise RuntimeError(
+                f"Invalid .mabm arch2 contract: inp={inp_sz} w={w_cnt}/{MABM_ARCH2_WEIGHT_COUNT} "
+                f"b={b_cnt}/{MABM_ARCH2_BIAS_COUNT} bytes={len(raw)}/{MABM_ARCH2_FILE_BYTES}"
+            )
+    else:
+        if inp_sz not in ALLOWED_ARCH3_INPUT_SIZES:
+            raise RuntimeError(f"Invalid .mabm arch3 inputSize={inp_sz}; allowed={ALLOWED_ARCH3_INPUT_SIZES}")
+        c0, c1, c2, c3, cb, n_bot, cr, out_ch = struct.unpack("<8H", raw[28:44])
+        if raw[44:64] != b"\x00" * 20:
+            raise RuntimeError("Invalid .mabm arch3 header: non-zero reserved bytes[44..63]")
+        try:
+            exp_w, exp_b, exp_bytes = compute_arch3_param_counts(
+                int(c0), int(c1), int(c2), int(c3), int(cb), int(n_bot), int(cr), int(out_ch)
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid .mabm arch3 headerSpec: {exc}") from exc
+        if w_cnt != exp_w or b_cnt != exp_b or len(raw) != exp_bytes:
+            raise RuntimeError(
+                f"Invalid .mabm arch3 size/counts: got w={w_cnt} b={b_cnt} bytes={len(raw)}, "
+                f"expected w={exp_w} b={exp_b} bytes={exp_bytes}"
+            )
+        out_channels = int(out_ch)
+        header_spec = {
+            "c0": int(c0),
+            "c1": int(c1),
+            "c2": int(c2),
+            "c3": int(c3),
+            "cb": int(cb),
+            "nBot": int(n_bot),
+            "cr": int(cr),
+            "outChannels": out_channels,
+        }
+
     actual_crc = zlib.crc32(raw[64:]) & 0xFFFFFFFF
     if actual_crc != crc:
         raise RuntimeError(f".mabm CRC32 mismatch: 0x{actual_crc:08x} != 0x{crc:08x}")
 
     golden = json.loads((out_dir / "manga-bubble-mask-golden.json").read_text(encoding="utf-8"))
-    if golden.get("schemaVersion") != 2 or golden.get("modelBytes") != MABM_FILE_BYTES:
-        raise RuntimeError(f"Golden JSON schemaVersion/modelBytes mismatch: {golden.get('schemaVersion')}/{golden.get('modelBytes')}")
+    if (
+        golden.get("schemaVersion") != 2
+        or golden.get("modelBytes") != len(raw)
+        or golden.get("version") != ver
+        or golden.get("arch") != arch
+        or golden.get("weightCount") != w_cnt
+        or golden.get("biasCount") != b_cnt
+    ):
+        raise RuntimeError(
+            f"Golden JSON contract mismatch: schema={golden.get('schemaVersion')} bytes={golden.get('modelBytes')}/{len(raw)} "
+            f"ver={golden.get('version')}/{ver} arch={golden.get('arch')}/{arch} "
+            f"w={golden.get('weightCount')}/{w_cnt} b={golden.get('biasCount')}/{b_cnt}"
+        )
     if golden.get("crc32Hex", "").lower() != f"{crc:08x}":
         raise RuntimeError(f"Golden crc32Hex mismatch: {golden.get('crc32Hex')} != {crc:08x}")
-    grid16 = golden.get("fixture", {}).get("expectedGrid16x16U8")
+    if arch == MABM_ARCH3_ID:
+        if golden.get("inputSize") != inp_sz:
+            raise RuntimeError(f"Golden inputSize mismatch: {golden.get('inputSize')} != {inp_sz}")
+        if golden.get("headerSpec") != header_spec:
+            raise RuntimeError(f"Golden headerSpec mismatch: {golden.get('headerSpec')} != {header_spec}")
+
+    fixture = golden.get("fixture", {})
+    grid16 = fixture.get("expectedGrid16x16U8")
     gf8 = golden.get("guidedFilterFixture", {}).get("expectedGrid8x8U8")
-    if not (isinstance(grid16, list) and len(grid16) == 16 and isinstance(gf8, list) and len(gf8) == 8):
-        raise RuntimeError("Golden JSON missing 16x16 or 8x8 checkpoint grids")
+    if not (_check_grid_shape(grid16, 16, 16) and _check_grid_shape(gf8, 8, 8)):
+        raise RuntimeError("Golden JSON missing valid 16x16 or 8x8 checkpoint grids")
+    if arch == MABM_ARCH3_ID and out_channels == 2:
+        rim_grid16 = fixture.get("expectedRimGrid16x16U8")
+        if not _check_grid_shape(rim_grid16, 16, 16):
+            raise RuntimeError("Golden JSON missing valid 16x16 expectedRimGrid16x16U8 for dual-head arch3")
 
     metrics = json.loads((out_dir / "train_metrics.json").read_text(encoding="utf-8"))
     ds = metrics.get("data_stats", {})
@@ -302,16 +475,33 @@ def verify_artifacts(out_dir: Path) -> Dict[str, Any]:
     with Image.open(gallery_path) as im2:
         gw, gh = im2.size
 
+    best_ep = metrics.get("best_epoch_metrics") or {}
+
+    def _pick_metric(key: str) -> Any:
+        if key in metrics and metrics[key] is not None:
+            return metrics[key]
+        return best_ep.get(key)
+
     return {
         "mabm_file": MABM_FILENAME,
         "mabm_bytes": len(raw),
         "version": ver,
         "arch": arch,
+        "inputSize": inp_sz,
+        "headerSpec": header_spec,
+        "weightCount": w_cnt,
+        "biasCount": b_cnt,
         "crc32Hex": f"{crc:08x}",
         "fp16_drift": golden.get("fp16ReloadMaxAbsDriftVsFp32"),
+        "fp16_rim_drift": golden.get("fp16ReloadRimMaxAbsDriftVsFp32"),
         "best_ema_pt_bytes": (out_dir / "best_ema_v2.pt").stat().st_size,
         "best_weighted_score": metrics.get("best_weighted_score"),
-        "best_epoch_metrics": metrics.get("best_epoch_metrics"),
+        "race_composite_score": _pick_metric("race_composite_score"),
+        "val_explosion_rim_recall": _pick_metric("val_explosion_rim_recall"),
+        "val_black_bg_uniflash_iou": _pick_metric("val_black_bg_uniflash_iou"),
+        "val_45deg_touching_1to2px_leak": _pick_metric("val_45deg_touching_1to2px_leak"),
+        "val_explosion_touching_hair_leak": _pick_metric("val_explosion_touching_hair_leak"),
+        "best_epoch_metrics": best_ep,
         "gate_check": metrics.get("gate_check"),
         "gallery_stats": metrics.get("gallery_stats"),
         "gallery_dimensions": [gw, gh],
@@ -360,6 +550,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
     hf_token_path = Path(args.hf_token_file)
     train_script_path = Path(args.train_script)
     out_dir = Path(args.out_dir)
+    trainer_argv = parse_trainer_args(args.trainer_args)
+    remote_work_dir = resolve_remote_work_dir(trainer_argv)
     if not hf_token_path.is_file() or hf_token_path.stat().st_size == 0:
         raise RuntimeError(f"HF token file invalid: {hf_token_path}")
     hf_secret_value = hf_token_path.read_text(encoding="utf-8").strip()
@@ -418,10 +610,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         if not session_created or winner_acct is None:
             raise RuntimeError("Failed to provision any Colab GPU across fallback chain")
 
-        print("==> [3/6] Uploading ephemeral HF token (read-and-unlink) and v2 training script...", flush=True)
+        print("==> [3/6] Uploading ephemeral HF token (read-and-unlink) and training script...", flush=True)
         for local_f, remote_f, desc in (
             (str(hf_token_path), REMOTE_HF_TOKEN, "ephemeral HF token"),
-            (str(train_script_path), REMOTE_SCRIPT, "v2 training script"),
+            (str(train_script_path), REMOTE_SCRIPT, "training script"),
         ):
             rc, out, err = run_colab_with_retry(
                 [COLAB_BIN, "--acct", winner_acct, "upload", "-s", args.session_name, local_f, remote_f],
@@ -433,7 +625,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"Failed uploading {desc}: rc={rc} {(err or out).strip()}")
             print(f"    [OK] Uploaded {desc} -> {remote_f}", flush=True)
 
-        print(f"==> [4/6] Starting detached v2 training (hard wall cap {args.max_wall_sec}s, up to 15 reconnects)...", flush=True)
+        print(
+            f"==> [4/6] Starting detached training (args={trainer_argv}, remote_out={remote_work_dir}, "
+            f"hard wall cap {args.max_wall_sec}s, up to 15 reconnects)...",
+            flush=True,
+        )
         offset = 0
         remote_rc: Optional[int] = None
         remote_started = False
@@ -443,7 +639,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
             if remaining <= 30:
                 raise TimeoutError(f"Exceeded hard wall cap ({args.max_wall_sec}s)")
             start_new = (not remote_started)
-            code = build_remote_launcher_code(start_new=start_new, start_offset=offset, max_stream_sec=remaining)
+            code = build_remote_launcher_code(
+                start_new=start_new,
+                start_offset=offset,
+                max_stream_sec=remaining,
+                trainer_args=args.trainer_args,
+            )
             if attempt > 0:
                 print(f"[RECONNECT {attempt}/15] Reattaching to '{args.session_name}' (remote_started={remote_started}, offset={offset})...", flush=True)
             rc, streamed, _ = run_cmd(
@@ -477,9 +678,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             raise RuntimeError(f"Remote training script failed with exit code {remote_rc}")
 
-        print(f"==> [5/6] Downloading {len(EXPECTED_ARTIFACTS)} v2 artifacts + training log from Colab (8x retry hardened)...", flush=True)
+        print(f"==> [5/6] Downloading {len(EXPECTED_ARTIFACTS)} artifacts + training log from Colab (8x retry hardened)...", flush=True)
         for fname in EXPECTED_ARTIFACTS:
-            remote_p = f"{REMOTE_WORK_DIR}/{fname}"
+            remote_p = f"{remote_work_dir}/{fname}"
             local_p = out_dir / fname
             rc, out, err = run_colab_with_retry(
                 [COLAB_BIN, "--acct", winner_acct, "download", "-s", args.session_name, remote_p, str(local_p)],
@@ -501,9 +702,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         summary = verify_artifacts(out_dir)
         summary["winner_account"] = winner_acct
         summary["winner_gpu"] = winner_gpu
+        summary["trainer_args"] = trainer_argv
         summary["total_wall_sec"] = round(time.time() - t_pipeline, 1)
         (out_dir / "pipeline_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"==> [VERIFIED] v2 artifacts verified: {json.dumps(summary, ensure_ascii=False)}", flush=True)
+        print(f"==> [VERIFIED] artifacts verified: {json.dumps(summary, ensure_ascii=False)}", flush=True)
         return 0
     finally:
         if session_created and winner_acct is not None:
@@ -550,7 +752,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run MangaAlpha BubbleMicroUNet v2 training on Google Colab Pro")
+    parser = argparse.ArgumentParser(description="Run MangaAlpha BubbleMicroUNet v2/v3 training on Google Colab Pro")
     parser.add_argument("--hf-token-file", required=True)
     parser.add_argument("--train-script", required=True)
     parser.add_argument("--out-dir", required=True)
@@ -558,6 +760,11 @@ def main() -> int:
     parser.add_argument("--gpu-order", default="L4,A100,T4-highmem,T4", help="Comma-separated GPU fallback order (e.g. A100,L4,T4-highmem,T4)")
     parser.add_argument("--session-name", default=SESSION_NAME)
     parser.add_argument("--max-wall-sec", type=int, default=8400, help="Hard wall timeout in seconds (default 140m)")
+    parser.add_argument(
+        "--trainer-args",
+        default=os.environ.get("MA_TRAINER_ARGS", ""),
+        help="Extra CLI args safely forwarded via shlex.split to remote train_bubble_micro_unet.py",
+    )
     args = parser.parse_args()
     return run_pipeline(args)
 
