@@ -3722,6 +3722,88 @@ static bool testV443R10R11GuardrailBDualHeadStage4() {
     return true;
 }
 
+// 48. (Wave 2AF P0-1) arch=3 odd nBot=3 with c2*p2 > c1*p1 must size workB >= c2*p2 with zero heap overflow
+static bool testV443Arch3OddNbotLargeC2ArenaWorkBNoOverflow() {
+    struct CaseSpec {
+        const char* label;
+        uint16_t size;
+        uint16_t c0, c1, c2, c3, cb, nBot, cr, outCh;
+    };
+    const CaseSpec cases[2] = {
+        {"S=256 odd nBot=3 c2=128 > 4*c1", 256, 16, 16, 128, 64, 64, 3, 16, 2},
+        {"S=320 odd nBot=3 c2=128 > 4*c1", 320, 16, 16, 128, 64, 64, 3, 16, 2},
+    };
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+
+    for (int ci = 0; ci < 2; ++ci) {
+        const CaseSpec& cs = cases[ci];
+        uint8_t* raw = nullptr;
+        size_t rawSize = 0u;
+        CHECK(buildSyntheticArch3Mabm(cs.size, cs.c0, cs.c1, cs.c2, cs.c3, cs.cb,
+                                      cs.nBot, cs.cr, cs.outCh, &raw, &rawSize),
+              "%s: buildSyntheticArch3Mabm failed", cs.label);
+
+        BubbleMicroUNetModelC model;
+        bubbleMicroUNetModelInit(&model);
+        CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK,
+              "%s: model load failed", cs.label);
+        free(raw);
+
+        CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK,
+              "%s: arena ensure failed", cs.label);
+        const size_t s2 = static_cast<size_t>(cs.size) >> 2;
+        const size_t minWorkB = static_cast<size_t>(cs.c2) * s2 * s2;
+        CHECK(arena.workBCap >= minWorkB,
+              "%s: arena.workBCap=%zu must be >= c2*p2=%zu", cs.label, arena.workBCap, minWorkB);
+
+        const size_t nPix = static_cast<size_t>(cs.size) * static_cast<size_t>(cs.size);
+        float* in4 = static_cast<float*>(malloc(4u * nPix * sizeof(float)));
+        float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+        CHECK(in4 && s1 && r1 && s4 && r4, "%s: buffer alloc failed", cs.label);
+
+        for (size_t i = 0u; i < 4u * nPix; ++i) {
+            in4[i] = static_cast<float>((i * 29u + 7u) % 251u) / 250.0f;
+        }
+
+        bubbleMicroUNetSetThreadCount(1);
+        CHECK(bubbleMicroUNetForwardDual(&model, &arena, in4, s1, r1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s: 1T forward failed", cs.label);
+
+        bubbleMicroUNetSetThreadCount(4);
+        CHECK(bubbleMicroUNetForwardDual(&model, &arena, in4, s4, r4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "%s: 4T forward failed", cs.label);
+
+        int32_t diffS = 0;
+        int32_t diffR = 0;
+        for (size_t i = 0u; i < nPix; ++i) {
+            CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f,
+                  "%s: invalid s1[%zu]=%f", cs.label, i, s1[i]);
+            CHECK(isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f,
+                  "%s: invalid r1[%zu]=%f", cs.label, i, r1[i]);
+            if (memcmp(&s1[i], &s4[i], sizeof(float)) != 0) ++diffS;
+            if (memcmp(&r1[i], &r4[i], sizeof(float)) != 0) ++diffR;
+        }
+        CHECK(diffS == 0 && diffR == 0,
+              "%s: 4T vs 1T must be 0-LSB identical (diffS=%d diffR=%d)", cs.label, diffS, diffR);
+
+        free(in4);
+        free(s1);
+        free(r1);
+        free(s4);
+        free(r4);
+        bubbleMicroUNetModelFree(&model);
+    }
+
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetSetThreadCount(0);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -3782,6 +3864,7 @@ int main() {
     runTest("v443_r8b_concave_bay_topology_containment", testV443R8bConcaveBayTopologyContainment);
     runTest("v443_r9_guardrail_a_black_surround_vs_white_bg_hair", testV443R9GuardrailABlackSurroundVsWhiteBgHair);
     runTest("v443_r10_r11_guardrail_b_dual_head_stage4", testV443R10R11GuardrailBDualHeadStage4);
+    runTest("v443_arch3_odd_nbot_large_c2_arena_workb_no_overflow", testV443Arch3OddNbotLargeC2ArenaWorkBNoOverflow);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

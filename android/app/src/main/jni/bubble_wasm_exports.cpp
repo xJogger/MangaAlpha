@@ -190,8 +190,65 @@ void heapFree(void* ptr) noexcept {
 BubbleMicroUNetModelC gWasmModel{};
 BubbleMicroUNetArenaC gWasmArena{};
 
-inline int32_t clampI32W(int32_t v, int32_t lo, int32_t hi) noexcept {
-    return v < lo ? lo : (v > hi ? hi : v);
+constexpr int32_t kWasmMaxGuidedDim = 4096;
+constexpr uint64_t kWasmMaxGuidedPixels = 4194304ULL;
+constexpr int32_t kWasmMaxRgbaWidth = INT32_MAX / 4;
+
+inline int32_t clampI64ToI32W(int64_t v, int32_t lo, int32_t hi) noexcept {
+    const int64_t lo64 = static_cast<int64_t>(lo);
+    const int64_t hi64 = static_cast<int64_t>(hi);
+    if (v < lo64) return lo;
+    if (v > hi64) return hi;
+    return static_cast<int32_t>(v);
+}
+
+inline bool isSupportedGridSizeW(int32_t size) noexcept {
+    return size == 256 || size == 320;
+}
+
+inline bool validateLinearRangeW(const void* ptr, uint64_t elemCount, uint64_t elemBytes) noexcept {
+    if (!ptr) return false;
+    if (elemCount == 0ULL || elemBytes == 0ULL) return true;
+    if (elemCount > static_cast<uint64_t>(SIZE_MAX) / elemBytes) return false;
+    const uint64_t totalBytes = elemCount * elemBytes;
+    const uint64_t memBytes =
+        static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * static_cast<uint64_t>(kWasmPageSize);
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    return addr < memBytes && totalBytes <= (memBytes - addr);
+}
+
+inline bool validateRgbaSurfaceW(
+    const uint8_t* ptr,
+    int32_t w,
+    int32_t h,
+    int32_t stride) noexcept {
+    if (!ptr || w <= 0 || h <= 0 || w > kWasmMaxRgbaWidth) return false;
+    const uint64_t minRowBytes = static_cast<uint64_t>(w) * 4ULL;
+    if (stride <= 0 || static_cast<uint64_t>(stride) < minRowBytes) return false;
+    const uint64_t lastRowOff = static_cast<uint64_t>(h - 1) * static_cast<uint64_t>(stride);
+    if (lastRowOff > static_cast<uint64_t>(SIZE_MAX) - minRowBytes) return false;
+    const uint64_t totalBytes = lastRowOff + minRowBytes;
+    const uint64_t memBytes =
+        static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * static_cast<uint64_t>(kWasmPageSize);
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    return addr < memBytes && totalBytes <= (memBytes - addr);
+}
+
+inline uint8_t compositeStraightOverWhiteU8(uint8_t c, uint8_t a) noexcept {
+    if (a == 255u) return c;
+    if (a == 0u) return 255u;
+    const uint32_t invA = 255u - static_cast<uint32_t>(a);
+    return static_cast<uint8_t>(
+        (static_cast<uint32_t>(c) * static_cast<uint32_t>(a) + 255u * invA + 127u) / 255u);
+}
+
+inline uint8_t unpremultiplyChannelU8(uint8_t cPremul, uint8_t alpha) noexcept {
+    if (alpha == 0u) return 0u;
+    if (alpha == 255u) return cPremul;
+    const uint32_t v =
+        (static_cast<uint32_t>(cPremul) * 255u + (static_cast<uint32_t>(alpha) >> 1)) /
+        static_cast<uint32_t>(alpha);
+    return v > 255u ? 255u : static_cast<uint8_t>(v);
 }
 
 inline uint8_t compositeOverChannelU8(uint8_t fgPremul, uint8_t fgAlpha, uint8_t bgPremul) noexcept {
@@ -201,6 +258,88 @@ inline uint8_t compositeOverChannelU8(uint8_t fgPremul, uint8_t fgAlpha, uint8_t
     const uint32_t blended = static_cast<uint32_t>(fgPremul) + ((static_cast<uint32_t>(bgPremul) * invA + 127u) / 255u);
     return blended > 255u ? 255u : static_cast<uint8_t>(blended);
 }
+
+static bool hasTranslucentPixelW(
+    const uint8_t* rgba,
+    int32_t w,
+    int32_t h,
+    int32_t stride) noexcept {
+    for (int32_t y = 0; y < h; ++y) {
+        const uint8_t* row = rgba + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int32_t x = 0; x < w; ++x) {
+            if (row[static_cast<size_t>(x) * 4u + 3u] != 255u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Adapts HTML5 ImageData Straight RGBA to opaque white-composited RGBA for C++17 core.
+// Fast-path: zero-copy / zero-alloc passthrough when all pixels have alpha == 255.
+struct WasmOpaqueRgbaView {
+    const uint8_t* ptr = nullptr;
+    int32_t stride = 0;
+    uint8_t* owned = nullptr;
+
+    WasmOpaqueRgbaView() noexcept = default;
+    ~WasmOpaqueRgbaView() noexcept {
+        if (owned) {
+            heapFree(owned);
+            owned = nullptr;
+        }
+    }
+
+    WasmOpaqueRgbaView(const WasmOpaqueRgbaView&) = delete;
+    WasmOpaqueRgbaView& operator=(const WasmOpaqueRgbaView&) = delete;
+
+    BubbleStatusC init(const uint8_t* srcPtr, int32_t w, int32_t h, int32_t srcStride) noexcept {
+        if (!hasTranslucentPixelW(srcPtr, w, h, srcStride)) {
+            ptr = srcPtr;
+            stride = srcStride;
+            return BUBBLE_STATUS_OK;
+        }
+        const uint64_t rowBytes64 = static_cast<uint64_t>(w) * 4ULL;
+        const uint64_t totalBytes64 = rowBytes64 * static_cast<uint64_t>(h);
+        if (rowBytes64 > static_cast<uint64_t>(INT32_MAX) ||
+            totalBytes64 > static_cast<uint64_t>(SIZE_MAX)) {
+            return BUBBLE_STATUS_OOM;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(heapMalloc(static_cast<size_t>(totalBytes64)));
+        if (!dst) {
+            return BUBBLE_STATUS_OOM;
+        }
+        const size_t dstRowBytes = static_cast<size_t>(rowBytes64);
+        for (int32_t y = 0; y < h; ++y) {
+            const uint8_t* sRow = srcPtr + static_cast<size_t>(y) * static_cast<size_t>(srcStride);
+            uint8_t* dRow = dst + static_cast<size_t>(y) * dstRowBytes;
+            for (int32_t x = 0; x < w; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4u;
+                const uint8_t a = sRow[o + 3u];
+                if (a == 255u) {
+                    dRow[o + 0u] = sRow[o + 0u];
+                    dRow[o + 1u] = sRow[o + 1u];
+                    dRow[o + 2u] = sRow[o + 2u];
+                    dRow[o + 3u] = 255u;
+                } else if (a == 0u) {
+                    dRow[o + 0u] = 255u;
+                    dRow[o + 1u] = 255u;
+                    dRow[o + 2u] = 255u;
+                    dRow[o + 3u] = 255u;
+                } else {
+                    dRow[o + 0u] = compositeStraightOverWhiteU8(sRow[o + 0u], a);
+                    dRow[o + 1u] = compositeStraightOverWhiteU8(sRow[o + 1u], a);
+                    dRow[o + 2u] = compositeStraightOverWhiteU8(sRow[o + 2u], a);
+                    dRow[o + 3u] = 255u;
+                }
+            }
+        }
+        owned = dst;
+        ptr = dst;
+        stride = static_cast<int32_t>(dstRowBytes);
+        return BUBBLE_STATUS_OK;
+    }
+};
 
 }  // namespace
 
@@ -420,14 +559,24 @@ int32_t ma_detect_bubbles_rgba(
     int32_t maxOut,
     float* outRectsPtr,
     int32_t* outCountPtr) {
-    if (!rgbaPtr || !outRectsPtr || !outCountPtr || w <= 0 || h <= 0 || maxOut <= 0) {
-        if (outCountPtr) *outCountPtr = 0;
+    const bool hasOutCount = validateLinearRangeW(outCountPtr, 1ULL, sizeof(int32_t));
+    if (hasOutCount) *outCountPtr = 0;
+    if (!hasOutCount || !validateRgbaSurfaceW(rgbaPtr, w, h, stride) || maxOut <= 0) {
         return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
     }
     const int32_t cap = maxOut > 256 ? 256 : maxOut;
+    if (!validateLinearRangeW(outRectsPtr, static_cast<uint64_t>(cap) * 6ULL, sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, w, h, stride);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
     BubbleCandidateC* cands = static_cast<BubbleCandidateC*>(heapMalloc(static_cast<size_t>(cap) * sizeof(BubbleCandidateC)));
     if (!cands) {
-        *outCountPtr = 0;
         return static_cast<int32_t>(BUBBLE_STATUS_OOM);
     }
 
@@ -436,7 +585,7 @@ int32_t ma_detect_bubbles_rgba(
 
     int32_t outCount = 0;
     const BubbleStatusC st = detectBubblesRgba(
-        rgbaPtr, w, h, stride,
+        rgbaView.ptr, w, h, rgbaView.stride,
         static_cast<float>(w), static_cast<float>(h),
         &cfg, cands, cap, &outCount, nullptr, nullptr);
 
@@ -479,14 +628,25 @@ int32_t ma_detect_bubbles_rgba_ex(
     int32_t maxOut,
     float* outRects6Ptr,
     int32_t* outCountPtr) {
-    if (!rgbaPtr || !outRects6Ptr || !outCountPtr || w <= 0 || h <= 0 || maxOut <= 0) {
-        if (outCountPtr) *outCountPtr = 0;
+    const bool hasOutCount = validateLinearRangeW(outCountPtr, 1ULL, sizeof(int32_t));
+    if (hasOutCount) *outCountPtr = 0;
+    if (!hasOutCount || !validateRgbaSurfaceW(rgbaPtr, w, h, stride) ||
+        maxOut <= 0 || roiW < 0 || roiH < 0) {
         return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
     }
     const int32_t cap = maxOut > 256 ? 256 : maxOut;
+    if (!validateLinearRangeW(outRects6Ptr, static_cast<uint64_t>(cap) * 6ULL, sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, w, h, stride);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
     BubbleCandidateC* cands = static_cast<BubbleCandidateC*>(heapMalloc(static_cast<size_t>(cap) * sizeof(BubbleCandidateC)));
     if (!cands) {
-        *outCountPtr = 0;
         return static_cast<int32_t>(BUBBLE_STATUS_OOM);
     }
 
@@ -505,7 +665,7 @@ int32_t ma_detect_bubbles_rgba_ex(
 
     int32_t outCount = 0;
     const BubbleStatusC st = detectBubblesRgba(
-        rgbaPtr, w, h, stride, logicalW, logicalH,
+        rgbaView.ptr, w, h, rgbaView.stride, logicalW, logicalH,
         &cfg, cands, cap, &outCount, nullptr, nullptr);
 
     if (st == BUBBLE_STATUS_OK) {
@@ -535,13 +695,22 @@ int32_t ma_detect_local_seed_rgba(
     float tapX,
     float tapY,
     float* outRect5Ptr) {
-    if (!rgbaPtr || !outRect5Ptr || w <= 0 || h <= 0) {
+    if (!validateRgbaSurfaceW(rgbaPtr, w, h, stride) ||
+        !validateLinearRangeW(outRect5Ptr, 5ULL, sizeof(float)) ||
+        !__builtin_isfinite(tapX) || !__builtin_isfinite(tapY)) {
         return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
     }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, w, h, stride);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
     BubbleLocalConfigC cfg = bubbleLocalConfigDefault();
     BubbleCandidateC cand{};
     const BubbleStatusC st = detectLocalBubbleRgba(
-        rgbaPtr, w, h, stride,
+        rgbaView.ptr, w, h, rgbaView.stride,
         static_cast<float>(w), static_cast<float>(h),
         tapX, tapY, &cfg, &cand, nullptr, nullptr);
     if (st == BUBBLE_STATUS_OK) {
@@ -557,6 +726,11 @@ int32_t ma_detect_local_seed_rgba(
 MA_WASM_EXPORT("ma_unet_model_load")
 int32_t ma_unet_model_load(const uint8_t* dataPtr, uint32_t sizeBytes) {
     bubbleMicroUNetArenaFree(&gWasmArena);
+    if (sizeBytes < BUBBLE_MABM_HEADER_BYTES ||
+        !validateLinearRangeW(dataPtr, static_cast<uint64_t>(sizeBytes), 1ULL)) {
+        bubbleMicroUNetModelFree(&gWasmModel);
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
     return static_cast<int32_t>(bubbleMicroUNetModelLoad(&gWasmModel, dataPtr, static_cast<size_t>(sizeBytes)));
 }
 
@@ -595,8 +769,23 @@ int32_t ma_unet_build_input_rgba(
     float tapY,
     uint32_t invertLuma,
     float* outInputPtr) {
+    if (!isSupportedGridSizeW(size) ||
+        !validateRgbaSurfaceW(rgbaPtr, size, size, stride) ||
+        !validateLinearRangeW(
+            outInputPtr,
+            4ULL * static_cast<uint64_t>(size) * static_cast<uint64_t>(size),
+            sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, size, size, stride);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
     return static_cast<int32_t>(bubbleBuildMicroUNetInputRgba(
-        rgbaPtr, stride, size, tapX, tapY, invertLuma ? 1u : 0u, outInputPtr));
+        rgbaView.ptr, rgbaView.stride, size, tapX, tapY, invertLuma ? 1u : 0u, outInputPtr));
 }
 
 MA_WASM_EXPORT("ma_unet_forward_dual")
@@ -604,6 +793,16 @@ int32_t ma_unet_forward_dual(
     const float* inputPtr,
     float* outStickerPtr,
     float* outRimPtr) {
+    if (!gWasmModel.loaded || !isSupportedGridSizeW(static_cast<int32_t>(gWasmModel.inputSize))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN =
+        static_cast<uint64_t>(gWasmModel.inputSize) * static_cast<uint64_t>(gWasmModel.inputSize);
+    if (!validateLinearRangeW(inputPtr, 4ULL * planeN, sizeof(float)) ||
+        !validateLinearRangeW(outStickerPtr, planeN, sizeof(float)) ||
+        (outRimPtr != nullptr && !validateLinearRangeW(outRimPtr, planeN, sizeof(float)))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
     return static_cast<int32_t>(bubbleMicroUNetForwardDual(
         &gWasmModel, &gWasmArena, inputPtr, outStickerPtr, outRimPtr,
         nullptr, nullptr, nullptr, 0));
@@ -623,10 +822,39 @@ int32_t ma_unet_extract_bounds_clipped(
     float* outCleanedProbPtr,
     float* outCleanedRimPtr,
     int32_t* outBounds6Ptr) {
-    if (!outBounds6Ptr) return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    const bool hasOutBounds = validateLinearRangeW(outBounds6Ptr, 6ULL, sizeof(int32_t));
+    if (hasOutBounds) {
+        for (int i = 0; i < 6; ++i) outBounds6Ptr[i] = 0;
+    }
+    if (!hasOutBounds || !isSupportedGridSizeW(size)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN = static_cast<uint64_t>(size) * static_cast<uint64_t>(size);
+    if (!validateLinearRangeW(probStickerPtr, planeN, sizeof(float)) ||
+        (probRimPtr != nullptr && !validateLinearRangeW(probRimPtr, planeN, sizeof(float))) ||
+        !validateLinearRangeW(outCleanedProbPtr, planeN, sizeof(float)) ||
+        (outCleanedRimPtr != nullptr && !validateLinearRangeW(outCleanedRimPtr, planeN, sizeof(float)))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const uint8_t* guidePtr = nullptr;
+    int32_t guideStride = 0;
+    if (rgbaPtr != nullptr) {
+        if (!validateRgbaSurfaceW(rgbaPtr, size, size, stride)) {
+            return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+        }
+        const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, size, size, stride);
+        if (viewSt != BUBBLE_STATUS_OK) {
+            return static_cast<int32_t>(viewSt);
+        }
+        guidePtr = rgbaView.ptr;
+        guideStride = rgbaView.stride;
+    }
+
     BubbleMaskBoundsC bnd{};
     const BubbleStatusC st = extractTightBubbleBoundsWithBarrierClipped(
-        probStickerPtr, probRimPtr, rgbaPtr, stride, size,
+        probStickerPtr, probRimPtr, guidePtr, guideStride, size,
         0u, 2u, tapX, tapY, 0.45f, 3, 1u,
         0, 0, validW, validH,
         outCleanedProbPtr, outCleanedRimPtr, &bnd);
@@ -660,10 +888,39 @@ int32_t ma_unet_extract_bounds_rect_clipped(
     float* outCleanedProbPtr,
     float* outCleanedRimPtr,
     int32_t* outBounds6Ptr) {
-    if (!outBounds6Ptr) return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    const bool hasOutBounds = validateLinearRangeW(outBounds6Ptr, 6ULL, sizeof(int32_t));
+    if (hasOutBounds) {
+        for (int i = 0; i < 6; ++i) outBounds6Ptr[i] = 0;
+    }
+    if (!hasOutBounds || !isSupportedGridSizeW(size)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t planeN = static_cast<uint64_t>(size) * static_cast<uint64_t>(size);
+    if (!validateLinearRangeW(probStickerPtr, planeN, sizeof(float)) ||
+        (probRimPtr != nullptr && !validateLinearRangeW(probRimPtr, planeN, sizeof(float))) ||
+        !validateLinearRangeW(outCleanedProbPtr, planeN, sizeof(float)) ||
+        (outCleanedRimPtr != nullptr && !validateLinearRangeW(outCleanedRimPtr, planeN, sizeof(float)))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const uint8_t* guidePtr = nullptr;
+    int32_t guideStride = 0;
+    if (rgbaPtr != nullptr) {
+        if (!validateRgbaSurfaceW(rgbaPtr, size, size, stride)) {
+            return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+        }
+        const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, size, size, stride);
+        if (viewSt != BUBBLE_STATUS_OK) {
+            return static_cast<int32_t>(viewSt);
+        }
+        guidePtr = rgbaView.ptr;
+        guideStride = rgbaView.stride;
+    }
+
     BubbleMaskBoundsC bnd{};
     const BubbleStatusC st = extractTightBubbleBoundsWithBarrierClipped(
-        probStickerPtr, probRimPtr, rgbaPtr, stride, size,
+        probStickerPtr, probRimPtr, guidePtr, guideStride, size,
         invertLuma ? 1u : 0u, static_cast<uint8_t>(isDarkBubble),
         tapX, tapY, probThreshold, marginPx, suppressForeign ? 1u : 0u,
         validX0, validY0, validX1, validY1,
@@ -700,13 +957,50 @@ int32_t ma_unet_apply_guided_cutout_dual_clipped(
     uint32_t invertLuma,
     uint8_t* outRgbaPtr,
     int32_t outStride) {
-    if (!srcRgbaPtr || !probStickerPtr || !outRgbaPtr ||
-        srcW <= 0 || srcH <= 0 || srcStride < srcW * 4 ||
-        cropW <= 0 || cropH <= 0 || outStride < cropW * 4 ||
-        !(roiSpan > 0.0f) || (gridSize != 256 && gridSize != 320)) {
+    if (!isSupportedGridSizeW(gridSize) ||
+        !validateRgbaSurfaceW(srcRgbaPtr, srcW, srcH, srcStride) ||
+        cropW <= 0 || cropH <= 0 ||
+        cropW > kWasmMaxGuidedDim || cropH > kWasmMaxGuidedDim ||
+        static_cast<uint64_t>(cropW) * static_cast<uint64_t>(cropH) > kWasmMaxGuidedPixels ||
+        !validateRgbaSurfaceW(outRgbaPtr, cropW, cropH, outStride) ||
+        !__builtin_isfinite(roiX) || !__builtin_isfinite(roiY) ||
+        !__builtin_isfinite(roiSpan) || !(roiSpan > 0.0f) ||
+        validW <= 0 || validH <= 0) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t gridN = static_cast<uint64_t>(gridSize) * static_cast<uint64_t>(gridSize);
+    if (!validateLinearRangeW(probStickerPtr, gridN, sizeof(float)) ||
+        (probRimPtr != nullptr && !validateLinearRangeW(probRimPtr, gridN, sizeof(float)))) {
         return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
     }
 
+    const int64_t cropX64 = static_cast<int64_t>(cropX);
+    const int64_t cropY64 = static_cast<int64_t>(cropY);
+    const int64_t cropX1_64 = cropX64 + static_cast<int64_t>(cropW);
+    const int64_t cropY1_64 = cropY64 + static_cast<int64_t>(cropH);
+    if (cropX1_64 <= 0LL || cropX64 >= static_cast<int64_t>(srcW) ||
+        cropY1_64 <= 0LL || cropY64 >= static_cast<int64_t>(srcH)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    const float scale = static_cast<float>(gridSize) / roiSpan;
+    const float maskLeft = (static_cast<float>(cropX64) - roiX) * scale;
+    const float maskTop = (static_cast<float>(cropY64) - roiY) * scale;
+    const float maskRight = (static_cast<float>(cropX1_64) - roiX) * scale;
+    const float maskBottom = (static_cast<float>(cropY1_64) - roiY) * scale;
+    if (!__builtin_isfinite(scale) ||
+        !__builtin_isfinite(maskLeft) || !__builtin_isfinite(maskTop) ||
+        !__builtin_isfinite(maskRight) || !__builtin_isfinite(maskBottom) ||
+        maskRight <= maskLeft || maskBottom <= maskTop) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    const int32_t vx0 = clampI64ToI32W(-cropX64, 0, cropW);
+    const int32_t vy0 = clampI64ToI32W(-cropY64, 0, cropH);
+    const int32_t vx1 = clampI64ToI32W(static_cast<int64_t>(validW) - cropX64, vx0, cropW);
+    const int32_t vy1 = clampI64ToI32W(static_cast<int64_t>(validH) - cropY64, vy0, cropH);
+
+    // Safe on 32-bit wasm32: cropW * cropH <= 4,194,304 => cropBytes <= 16,777,216.
     const size_t cropStride = static_cast<size_t>(cropW) * 4u;
     const size_t cropBytes = cropStride * static_cast<size_t>(cropH);
     uint8_t* guideBuf = static_cast<uint8_t*>(heapMalloc(cropBytes));
@@ -719,51 +1013,50 @@ int32_t ma_unet_apply_guided_cutout_dual_clipped(
         return static_cast<int32_t>(BUBBLE_STATUS_OOM);
     }
 
-    // Copy crop window from srcRgbaPtr (white-padding any out-of-bounds pixels).
+    // Copy crop window from HTML5 Straight RGBA srcRgbaPtr: white-pad OOB pixels and
+    // composite translucent Straight RGBA onto white paper (a = 255) before passing to core.
     for (int32_t y = 0; y < cropH; ++y) {
-        const int32_t sy = cropY + y;
+        const int64_t sy64 = cropY64 + static_cast<int64_t>(y);
+        const bool syIn = (sy64 >= 0LL && sy64 < static_cast<int64_t>(srcH));
+        const uint8_t* srcRow = syIn
+            ? (srcRgbaPtr + static_cast<size_t>(sy64) * static_cast<size_t>(srcStride))
+            : nullptr;
         uint8_t* gRow = guideBuf + static_cast<size_t>(y) * cropStride;
         uint8_t* fRow = fgBuf + static_cast<size_t>(y) * cropStride;
         for (int32_t x = 0; x < cropW; ++x) {
-            const int32_t sx = cropX + x;
-            uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
-            if (sx >= 0 && sx < srcW && sy >= 0 && sy < srcH) {
-                const uint8_t* sp = srcRgbaPtr + static_cast<size_t>(sy) * static_cast<size_t>(srcStride) +
-                                    static_cast<size_t>(sx) * 4u;
-                r = sp[0];
-                g = sp[1];
-                b = sp[2];
-                a = sp[3];
+            const int64_t sx64 = cropX64 + static_cast<int64_t>(x);
+            uint8_t r = 255u, g = 255u, b = 255u;
+            if (srcRow && sx64 >= 0LL && sx64 < static_cast<int64_t>(srcW)) {
+                const uint8_t* sp = srcRow + static_cast<size_t>(sx64) * 4u;
+                const uint8_t a = sp[3];
+                if (a == 255u) {
+                    r = sp[0];
+                    g = sp[1];
+                    b = sp[2];
+                } else if (a > 0u) {
+                    r = compositeStraightOverWhiteU8(sp[0], a);
+                    g = compositeStraightOverWhiteU8(sp[1], a);
+                    b = compositeStraightOverWhiteU8(sp[2], a);
+                }
             }
             const size_t o = static_cast<size_t>(x) * 4u;
             fRow[o + 0] = r;
             fRow[o + 1] = g;
             fRow[o + 2] = b;
-            fRow[o + 3] = a;
+            fRow[o + 3] = 255u;
             if (invertLuma) {
                 gRow[o + 0] = static_cast<uint8_t>(255u - r);
                 gRow[o + 1] = static_cast<uint8_t>(255u - g);
                 gRow[o + 2] = static_cast<uint8_t>(255u - b);
-                gRow[o + 3] = a;
+                gRow[o + 3] = 255u;
             } else {
                 gRow[o + 0] = r;
                 gRow[o + 1] = g;
                 gRow[o + 2] = b;
-                gRow[o + 3] = a;
+                gRow[o + 3] = 255u;
             }
         }
     }
-
-    const float scale = static_cast<float>(gridSize) / roiSpan;
-    const float maskLeft = (static_cast<float>(cropX) - roiX) * scale;
-    const float maskTop = (static_cast<float>(cropY) - roiY) * scale;
-    const float maskRight = (static_cast<float>(cropX + cropW) - roiX) * scale;
-    const float maskBottom = (static_cast<float>(cropY + cropH) - roiY) * scale;
-
-    const int32_t vx0 = clampI32W(-cropX, 0, cropW);
-    const int32_t vy0 = clampI32W(-cropY, 0, cropH);
-    const int32_t vx1 = clampI32W(validW - cropX, vx0, cropW);
-    const int32_t vy1 = clampI32W(validH - cropY, vy0, cropH);
 
     const BubbleStatusC st = applyGuidedStickerCutoutRgbaDualClipped(
         guideBuf, static_cast<int32_t>(cropStride),
@@ -783,23 +1076,58 @@ int32_t ma_unet_apply_guided_cutout_dual_clipped(
         nullptr, nullptr);
 
     if (st == BUBBLE_STATUS_OK) {
+        // Composite optional premultiplied shadow under premultiplied foreground, then
+        // unpremultiply back to Straight RGBA for HTML5 Canvas ImageData / putImageData.
         for (int32_t y = 0; y < cropH; ++y) {
             uint8_t* dstRow = outRgbaPtr + static_cast<size_t>(y) * static_cast<size_t>(outStride);
             const uint8_t* fgRow = fgBuf + static_cast<size_t>(y) * cropStride;
-            if (!shadowBuf) {
-                memcpy(dstRow, fgRow, cropStride);
-            } else {
-                const uint8_t* shRow = shadowBuf + static_cast<size_t>(y) * cropStride;
-                for (int32_t x = 0; x < cropW; ++x) {
-                    const size_t o = static_cast<size_t>(x) * 4u;
-                    const uint8_t fa = fgRow[o + 3];
-                    dstRow[o + 0] = compositeOverChannelU8(fgRow[o + 0], fa, shRow[o + 0]);
-                    dstRow[o + 1] = compositeOverChannelU8(fgRow[o + 1], fa, shRow[o + 1]);
-                    dstRow[o + 2] = compositeOverChannelU8(fgRow[o + 2], fa, shRow[o + 2]);
-                    dstRow[o + 3] = compositeOverChannelU8(fa, fa, shRow[o + 3]);
+            const uint8_t* shRow = shadowBuf ? (shadowBuf + static_cast<size_t>(y) * cropStride) : nullptr;
+            for (int32_t x = 0; x < cropW; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4u;
+                uint8_t pmR = fgRow[o + 0];
+                uint8_t pmG = fgRow[o + 1];
+                uint8_t pmB = fgRow[o + 2];
+                uint8_t outA = fgRow[o + 3];
+                if (shRow) {
+                    const uint8_t fa = outA;
+                    pmR = compositeOverChannelU8(pmR, fa, shRow[o + 0]);
+                    pmG = compositeOverChannelU8(pmG, fa, shRow[o + 1]);
+                    pmB = compositeOverChannelU8(pmB, fa, shRow[o + 2]);
+                    outA = compositeOverChannelU8(fa, fa, shRow[o + 3]);
+                }
+                if (outA == 0u) {
+                    dstRow[o + 0] = 0u;
+                    dstRow[o + 1] = 0u;
+                    dstRow[o + 2] = 0u;
+                    dstRow[o + 3] = 0u;
+                } else if (outA == 255u) {
+                    dstRow[o + 0] = pmR;
+                    dstRow[o + 1] = pmG;
+                    dstRow[o + 2] = pmB;
+                    dstRow[o + 3] = 255u;
+                } else {
+                    dstRow[o + 0] = unpremultiplyChannelU8(pmR, outA);
+                    dstRow[o + 1] = unpremultiplyChannelU8(pmG, outA);
+                    dstRow[o + 2] = unpremultiplyChannelU8(pmB, outA);
+                    dstRow[o + 3] = outA;
                 }
             }
         }
+
+        // Enforce docs/INVARIANTS.md §6.9 4-corner alpha === 0 contract.
+        auto clearCorner = [&](int32_t cx, int32_t cy) noexcept {
+            uint8_t* p = outRgbaPtr +
+                         static_cast<size_t>(cy) * static_cast<size_t>(outStride) +
+                         static_cast<size_t>(cx) * 4u;
+            p[0] = 0u;
+            p[1] = 0u;
+            p[2] = 0u;
+            p[3] = 0u;
+        };
+        clearCorner(0, 0);
+        clearCorner(cropW - 1, 0);
+        clearCorner(0, cropH - 1);
+        clearCorner(cropW - 1, cropH - 1);
     }
 
     heapFree(guideBuf);
@@ -817,6 +1145,17 @@ int32_t ma_unet_refine_alpha_dual(
     int32_t h,
     uint32_t isDarkBubble,
     uint8_t* inOutAlphaU8Ptr) {
+    if (w <= 0 || h <= 0 || w > kWasmMaxGuidedDim || h > kWasmMaxGuidedDim) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t n = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (n > kWasmMaxGuidedPixels ||
+        !validateLinearRangeW(guideLumaPtr, n, sizeof(float)) ||
+        (upsampledPPtr != nullptr && !validateLinearRangeW(upsampledPPtr, n, sizeof(float))) ||
+        (upsampledRimPtr != nullptr && !validateLinearRangeW(upsampledRimPtr, n, sizeof(float))) ||
+        !validateLinearRangeW(inOutAlphaU8Ptr, n, 1ULL)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
     return static_cast<int32_t>(refineStickerAlphaStage4Dual(
         guideLumaPtr, upsampledPPtr, upsampledRimPtr, inOutAlphaU8Ptr,
         w, h, isDarkBubble ? 1u : 0u, nullptr, nullptr));
@@ -834,8 +1173,19 @@ int32_t ma_unet_classic_fallback_mask_clipped(
     int32_t validX1,
     int32_t validY1,
     float* outProb256Ptr) {
+    if (!validateRgbaSurfaceW(rgbaPtr, 256, 256, stride) ||
+        !validateLinearRangeW(outProb256Ptr, 256ULL * 256ULL, sizeof(float))) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+
+    WasmOpaqueRgbaView rgbaView;
+    const BubbleStatusC viewSt = rgbaView.init(rgbaPtr, 256, 256, stride);
+    if (viewSt != BUBBLE_STATUS_OK) {
+        return static_cast<int32_t>(viewSt);
+    }
+
     return static_cast<int32_t>(predictClassicBubbleMask256Clipped(
-        rgbaPtr, stride, tapX, tapY, invertLuma ? 1u : 0u,
+        rgbaView.ptr, rgbaView.stride, tapX, tapY, invertLuma ? 1u : 0u,
         validX0, validY0, validX1, validY1, outProb256Ptr, nullptr, nullptr));
 }
 
@@ -848,12 +1198,25 @@ int32_t ma_unet_guided_filter_snap(
     int32_t radius,
     float eps,
     uint8_t* outAlphaU8Ptr) {
+    if (w <= 0 || h <= 0 || w > kWasmMaxGuidedDim || h > kWasmMaxGuidedDim) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
+    const uint64_t n = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (n > kWasmMaxGuidedPixels ||
+        !validateLinearRangeW(guideLumaPtr, n, sizeof(float)) ||
+        !validateLinearRangeW(probPtr, n, sizeof(float)) ||
+        !validateLinearRangeW(outAlphaU8Ptr, n, 1ULL)) {
+        return static_cast<int32_t>(BUBBLE_STATUS_INVALID_ARG);
+    }
     return static_cast<int32_t>(guidedFilterSnapMaskToNativeCrop(
         guideLumaPtr, probPtr, w, h, radius, eps, outAlphaU8Ptr, nullptr, nullptr));
 }
 
 MA_WASM_EXPORT("ma_unet_crc32")
 uint32_t ma_unet_crc32(const uint8_t* dataPtr, uint32_t len) {
+    if (len > 0u && !validateLinearRangeW(dataPtr, static_cast<uint64_t>(len), 1ULL)) {
+        return 0u;
+    }
     return bubbleComputeCrc32(dataPtr, static_cast<size_t>(len));
 }
 

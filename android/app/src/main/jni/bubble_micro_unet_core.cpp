@@ -1897,6 +1897,7 @@ static bool computeArenaRequirements(
     needWorkA = maxSize(needWorkA, static_cast<size_t>(cr) * p0);
 
     size_t needWorkB = static_cast<size_t>(c1) * p1;
+    needWorkB = maxSize(needWorkB, static_cast<size_t>(c2) * p2);
     needWorkB = maxSize(needWorkB, static_cast<size_t>(c3) * p3);
     needWorkB = maxSize(needWorkB, static_cast<size_t>(cb) * p4);
 
@@ -3886,25 +3887,29 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierClipped(
     // 6. Foreign neighbor suppression (cleanedProb + synchronized cleanedRim).
     if (suppressForeign) {
         OwnedPodBuf<float> dist2Keep;
-        if (dist2Keep.alloc(planeN)) {
-            if (computeSquaredEdt2d(keepFilled, size, size, dist2Keep.data(), noCancel) == BUBBLE_STATUS_OK) {
-                const uint8_t* luma = barrierFloodSucceeded ? lumaBuf.data() : nullptr;
-                const float* d2Flood = barrierFloodSucceeded ? dist2FloodBuf.data() : nullptr;
-                const float* d2Fwc = barrierFloodSucceeded ? dist2FwcBuf.data() : nullptr;
-                const float rimAttenSq = (2.0f * sRatio) * (2.0f * sRatio);
-                for (size_t i = 0u; i < planeN; ++i) {
-                    if (keepFilled[i]) continue;
-                    const float d2k = dist2Keep.data()[i];
-                    const bool suppressWhite =
-                        (luma != nullptr && luma[i] >= 142u &&
-                         (d2Fwc[i] <= foreignGuardSq ? (d2Flood[i] > whiteRimKeepSq) : (d2k > bristleHaloDistSq)));
-                    if (d2k > foreignKeepMaxDistSq || suppressWhite) {
-                        outCleanedProb[i] = 0.0f;
-                        if (outCleanedRimOrNull) outCleanedRimOrNull[i] = 0.0f;
-                    } else if (outCleanedRimOrNull && d2k > rimAttenSq) {
-                        outCleanedRimOrNull[i] = 0.0f;
-                    }
-                }
+        if (!dist2Keep.alloc(planeN)) {
+            return BUBBLE_STATUS_OOM;
+        }
+        const BubbleStatusC edtKeepSt =
+            computeSquaredEdt2d(keepFilled, size, size, dist2Keep.data(), noCancel);
+        if (edtKeepSt != BUBBLE_STATUS_OK) {
+            return edtKeepSt;
+        }
+        const uint8_t* luma = barrierFloodSucceeded ? lumaBuf.data() : nullptr;
+        const float* d2Flood = barrierFloodSucceeded ? dist2FloodBuf.data() : nullptr;
+        const float* d2Fwc = barrierFloodSucceeded ? dist2FwcBuf.data() : nullptr;
+        const float rimAttenSq = (2.0f * sRatio) * (2.0f * sRatio);
+        for (size_t i = 0u; i < planeN; ++i) {
+            if (keepFilled[i]) continue;
+            const float d2k = dist2Keep.data()[i];
+            const bool suppressWhite =
+                (luma != nullptr && luma[i] >= 142u &&
+                 (d2Fwc[i] <= foreignGuardSq ? (d2Flood[i] > whiteRimKeepSq) : (d2k > bristleHaloDistSq)));
+            if (d2k > foreignKeepMaxDistSq || suppressWhite) {
+                outCleanedProb[i] = 0.0f;
+                if (outCleanedRimOrNull) outCleanedRimOrNull[i] = 0.0f;
+            } else if (outCleanedRimOrNull && d2k > rimAttenSq) {
+                outCleanedRimOrNull[i] = 0.0f;
             }
         }
     }
