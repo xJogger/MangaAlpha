@@ -542,4 +542,50 @@ INSERT INTO collection_series(collection_id,series_id,position) VALUES
 	if !slices.Equal(gotIDs, wantIDs) {
 		t.Fatalf("ordered multi-list Kobo books = %v, want %v", gotIDs, wantIDs)
 	}
+
+	// Rev441-P2-1: Mark b-r1a (readlist) and b-c1a (collection) as completed, and b-r1b as in-progress (completed=0).
+	// Device has unread_only=0:
+	//   - ListKoboSyncedBooksForDevice & ListKoboSyncedBooksOrderedForDevice MUST STILL include completed books!
+	//   - ListKoboSyncedUnreadBooksOrderedForDevice pushes unread filter into SQL and skips completed books while keeping in-progress & unread in priority order!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES
+(?,'b-r1a','s-rl',1,20,?),
+(?,'b-r1b','s-rl',0,5,?),
+(?,'b-c1a','s-c1',1,20,?)`,
+		owner.ID, now, owner.ID, now, owner.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	allForDevice, err := store.ListKoboSyncedBooksForDevice(ownerCtx, device.ID)
+	if err != nil {
+		t.Fatalf("ListKoboSyncedBooksForDevice: %v", err)
+	}
+	if len(allForDevice) != len(wantIDs) {
+		t.Fatalf("unread_only=0 ListKoboSyncedBooksForDevice returned %d books, want %d (must keep read books)", len(allForDevice), len(wantIDs))
+	}
+	orderedAll, err := store.ListKoboSyncedBooksOrderedForDevice(ownerCtx, device.ID)
+	if err != nil {
+		t.Fatalf("ListKoboSyncedBooksOrderedForDevice(unread_only=0): %v", err)
+	}
+	if len(orderedAll) != len(wantIDs) {
+		t.Fatalf("unread_only=0 ListKoboSyncedBooksOrderedForDevice returned %d books, want %d", len(orderedAll), len(wantIDs))
+	}
+
+	unreadOrdered, err := store.ListKoboSyncedUnreadBooksOrderedForDevice(ownerCtx, device.ID)
+	if err != nil {
+		t.Fatalf("ListKoboSyncedUnreadBooksOrderedForDevice: %v", err)
+	}
+	gotUnreadIDs := make([]string, 0, len(unreadOrdered))
+	for _, b := range unreadOrdered {
+		gotUnreadIDs = append(gotUnreadIDs, b.ID)
+	}
+	wantUnreadIDs := []string{
+		"b-r1b", "b-rsh",
+		"b-r2b",
+		"b-c1b", "b-csh",
+		"b-c2a", "b-c2b",
+	}
+	if !slices.Equal(gotUnreadIDs, wantUnreadIDs) {
+		t.Fatalf("ListKoboSyncedUnreadBooksOrderedForDevice = %v, want %v", gotUnreadIDs, wantUnreadIDs)
+	}
 }

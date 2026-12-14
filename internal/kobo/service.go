@@ -638,21 +638,12 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 	if _, err := ResolveModel(device); err != nil {
 		return 0
 	}
-	books, err := s.store.ListKoboSyncedBooksOrderedForDevice(userCtx, device.ID)
+	books, err := s.store.ListKoboSyncedUnreadBooksOrderedForDevice(userCtx, device.ID)
 	if err != nil || len(books) == 0 {
 		return 0
 	}
 
 	s.pruneAndInvalidateCooldowns(userCtx)
-
-	bookIDs := make([]string, 0, len(books))
-	for _, b := range books {
-		bookIDs = append(bookIDs, b.ID)
-	}
-	progress, err := s.store.KoboBookReadProgresses(userCtx, bookIDs)
-	if err != nil {
-		return 0
-	}
 
 	maxBudget := s.Cache.MaxBytes() / 2
 	scope, _ := database.UserScopeFromContext(userCtx)
@@ -662,9 +653,6 @@ func (s *Service) enqueueSyncedWindowForDevice(userCtx context.Context, device d
 
 	for _, b := range books {
 		if !scope.DisplaysLibrary(b.LibraryID) {
-			continue
-		}
-		if progress[b.ID].Completed {
 			continue
 		}
 		if archive.IsEPUB(b.Name) {
@@ -765,13 +753,14 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 	key := ComicCacheKey(book, device)
 	scope, _ := database.UserScopeFromContext(ctx)
 	return Job{
-		Key: key,
-		OnResult: func(err error) {
+		Key:      key,
+		Explicit: explicit,
+		OnResult: func(err error, taskExplicit bool) {
 			if err == nil {
 				s.ClearCooldown(key)
 				return
 			}
-			if !explicit {
+			if !taskExplicit {
 				if hard, pwErr := classifyPreconvertHardError(err); hard {
 					s.recordFailedCooldown(key, pwErr)
 				}

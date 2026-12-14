@@ -295,13 +295,21 @@ func (s *Service) SetCurrentVersion(v string) {
 	if v == "" {
 		return
 	}
+	clearPersisted := false
 	s.mu.Lock()
 	s.currentVersion = v
-	if s.cached.LatestVersion == "" && s.evictedCached.LatestVersion != "" && !isStaleCachedRelease(s.evictedCached, v) {
+	if s.cached.LatestVersion != "" && isStaleCachedRelease(s.cached, v) {
+		s.evictedCached = s.cached
+		s.cached = cachedRelease{}
+		clearPersisted = true
+	} else if s.cached.LatestVersion == "" && s.evictedCached.LatestVersion != "" && !isStaleCachedRelease(s.evictedCached, v) {
 		s.cached = s.evictedCached
 		s.evictedCached = cachedRelease{}
 	}
 	s.mu.Unlock()
+	if clearPersisted {
+		s.clearCachedSetting(s.ctx)
+	}
 }
 
 func (s *Service) autoCheckEnabled(ctx context.Context) bool {

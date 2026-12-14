@@ -3720,7 +3720,7 @@ func writebackUnionCatalogStateTx(ctx context.Context, tx *sql.Tx, bookIDs, seri
 			}
 			rows.Close()
 		}
-		if err := writebackUnionSeriesMappingsTx(ctx, tx, seriesMapping, deletingSeries); err != nil {
+		if err := writebackUnionSeriesMappingsTx(ctx, tx, seriesMapping, seriesMapping, deletingSeries); err != nil {
 			return err
 		}
 	}
@@ -3753,7 +3753,7 @@ func writebackUnionCatalogStateTx(ctx context.Context, tx *sql.Tx, bookIDs, seri
 			}
 			rows.Close()
 		}
-		if err := writebackUnionBookMappingsTx(ctx, tx, bookMapping, bookSet); err != nil {
+		if err := writebackUnionBookMappingsTx(ctx, tx, bookMapping, bookMapping, bookSet); err != nil {
 			return err
 		}
 	}
@@ -3777,6 +3777,8 @@ func writebackDepartingUnionSeriesTx(ctx context.Context, tx *sql.Tx, changes []
 	}
 	departing := make(map[string][]string)
 	seen := make(map[string]map[string]struct{})
+	allMapped := make(map[string][]string)
+	allSeen := make(map[string]map[string]struct{})
 	for _, chunk := range chunkStrings(sourceDeletes, sqlInChunkSize) {
 		args := make([]any, len(chunk))
 		for i, uid := range chunk {
@@ -3794,6 +3796,7 @@ func writebackDepartingUnionSeriesTx(ctx context.Context, tx *sql.Tx, changes []
 				rows.Close()
 				return err
 			}
+			appendUniqueMapping(allMapped, allSeen, uid, srcID)
 			if _, stillMapped := newSources[uid][srcID]; !stillMapped {
 				appendUniqueMapping(departing, seen, uid, srcID)
 			}
@@ -3804,7 +3807,12 @@ func writebackDepartingUnionSeriesTx(ctx context.Context, tx *sql.Tx, changes []
 		}
 		rows.Close()
 	}
-	return writebackUnionSeriesMappingsTx(ctx, tx, departing, nil)
+	for uid := range departing {
+		for srcID := range newSources[uid] {
+			appendUniqueMapping(allMapped, allSeen, uid, srcID)
+		}
+	}
+	return writebackUnionSeriesMappingsTx(ctx, tx, departing, allMapped, nil)
 }
 
 func writebackDepartingUnionBooksTx(ctx context.Context, tx *sql.Tx, changes []unionBookChange, sourceDeletes []string) error {
@@ -3824,6 +3832,8 @@ func writebackDepartingUnionBooksTx(ctx context.Context, tx *sql.Tx, changes []u
 	}
 	departing := make(map[string][]string)
 	seen := make(map[string]map[string]struct{})
+	allMapped := make(map[string][]string)
+	allSeen := make(map[string]map[string]struct{})
 	for _, chunk := range chunkStrings(sourceDeletes, sqlInChunkSize) {
 		args := make([]any, len(chunk))
 		for i, uid := range chunk {
@@ -3841,6 +3851,7 @@ func writebackDepartingUnionBooksTx(ctx context.Context, tx *sql.Tx, changes []u
 				rows.Close()
 				return err
 			}
+			appendUniqueMapping(allMapped, allSeen, uid, srcID)
 			if _, stillMapped := newSources[uid][srcID]; !stillMapped {
 				appendUniqueMapping(departing, seen, uid, srcID)
 			}
@@ -3851,7 +3862,12 @@ func writebackDepartingUnionBooksTx(ctx context.Context, tx *sql.Tx, changes []u
 		}
 		rows.Close()
 	}
-	return writebackUnionBookMappingsTx(ctx, tx, departing, nil)
+	for uid := range departing {
+		for srcID := range newSources[uid] {
+			appendUniqueMapping(allMapped, allSeen, uid, srcID)
+		}
+	}
+	return writebackUnionBookMappingsTx(ctx, tx, departing, allMapped, nil)
 }
 
 type ownerLibraryPermissions struct {
@@ -3944,7 +3960,7 @@ func loadOwnerLibraryPermissionsTx(ctx context.Context, tx *sql.Tx, ownerIDs []s
 	return perms, nil
 }
 
-func writebackUnionSeriesMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst map[string][]string, deletingSeries map[string]struct{}) error {
+func writebackUnionSeriesMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst map[string][]string, allMapped map[string][]string, deletingSeries map[string]struct{}) error {
 	if len(unionToDst) == 0 {
 		return nil
 	}
@@ -4015,6 +4031,12 @@ WHERE cs.series_id IN `+Placeholders(len(chunk)), args...)
 					if _, dup := seriesIDSet[dstID]; !dup {
 						seriesIDSet[dstID] = struct{}{}
 						allSeriesIDs = append(allSeriesIDs, dstID)
+					}
+				}
+				for _, srcID := range allMapped[uid] {
+					if _, dup := seriesIDSet[srcID]; !dup {
+						seriesIDSet[srcID] = struct{}{}
+						allSeriesIDs = append(allSeriesIDs, srcID)
 					}
 				}
 			}
@@ -4119,14 +4141,28 @@ ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`)
 						var targets []string
 						if len(authorizedTargets) > 0 {
 							targets = authorizedTargets
-						} else if isDeleting && perms.allows(ownerID, libBySeries[item.seriesID]) {
-							// Standard union-only grant (owner can see the union library but has no
-							// direct grant on hidden physical member libraries): write back losslessly
-							// so entries are never destroyed on union dissolution; read paths and Kobo
-							// sync keep unauthorized physical members invisible until granted.
-							for _, dstID := range dsts {
-								if libBySeries[dstID] != "" {
-									targets = append(targets, dstID)
+						} else if perms.allows(ownerID, libBySeries[item.seriesID]) {
+							hasAnyDirectSourcePerm := false
+							mapped := allMapped[item.seriesID]
+							if len(mapped) == 0 {
+								mapped = dsts
+							}
+							for _, srcID := range mapped {
+								if perms.allows(ownerID, libBySeries[srcID]) {
+									hasAnyDirectSourcePerm = true
+									break
+								}
+							}
+							if !hasAnyDirectSourcePerm {
+								// Standard union-only grant (owner can see the union library but has no
+								// direct grant on any mapped physical member library): write back
+								// losslessly on both union deletion and departing layer removal so
+								// entries survive staggered disassembly; read paths and Kobo sync keep
+								// unauthorized physical members invisible until granted.
+								for _, dstID := range dsts {
+									if libBySeries[dstID] != "" {
+										targets = append(targets, dstID)
+									}
 								}
 							}
 						}
@@ -4357,7 +4393,7 @@ WHERE (
   reading_direction_lock=1 OR publisher_lock=1 OR age_rating_lock=1 OR
   language_lock=1 OR total_book_count_lock=1 OR release_date_lock=1 OR
   genres_lock=1 OR tags_lock=1 OR authors_lock=1 OR alternate_titles_lock=1 OR
-  links_lock=1 OR sharing_labels_lock=1 OR nsfw_lock=1 OR
+  links_lock=1 OR sharing_labels_lock=1 OR nsfw_lock=1 OR is_nsfw=1 OR
   match_origin IN ('manual','agent','manual_unmatched') OR
   (cover_source<>'' AND cover_source<>'auto')
 ) AND series_id IN `+Placeholders(len(chunk))+` ORDER BY series_id`, args...)
@@ -4566,6 +4602,11 @@ func mergeUnionSeriesMetadataWriteback(dst *SeriesMetadata, src SeriesMetadata) 
 		dst.IsNSFW = src.IsNSFW
 		dst.NSFWLock = true
 		changed = true
+	} else if !dst.NSFWLock && !src.NSFWLock && src.IsNSFW && !dst.IsNSFW {
+		// Monotonic unlocked NSFW elevation (e.g. union volume manually bound to R18
+		// elevated union series_metadata.is_nsfw=1 while keeping nsfw_lock=0).
+		dst.IsNSFW = true
+		changed = true
 	}
 
 	if isProtectedSeriesMatchOrigin(src.MatchOrigin) && !isProtectedSeriesMatchOrigin(dst.MatchOrigin) {
@@ -4695,7 +4736,7 @@ func derefInt64Ptr(p *int64) int64 {
 	return *p
 }
 
-func writebackUnionBookMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst map[string][]string, deletingBooks map[string]struct{}) error {
+func writebackUnionBookMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst map[string][]string, allMapped map[string][]string, deletingBooks map[string]struct{}) error {
 	if len(unionToDst) == 0 {
 		return nil
 	}
@@ -4766,6 +4807,12 @@ WHERE rb.book_id IN `+Placeholders(len(chunk)), args...)
 					if _, dup := bookIDSet[dstID]; !dup {
 						bookIDSet[dstID] = struct{}{}
 						allBookIDs = append(allBookIDs, dstID)
+					}
+				}
+				for _, srcID := range allMapped[uid] {
+					if _, dup := bookIDSet[srcID]; !dup {
+						bookIDSet[srcID] = struct{}{}
+						allBookIDs = append(allBookIDs, srcID)
 					}
 				}
 			}
@@ -4870,13 +4917,26 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 						var targets []string
 						if len(authorizedTargets) > 0 {
 							targets = authorizedTargets
-						} else if isDeleting && perms.allows(ownerID, libByBook[item.bookID]) {
-							// Standard union-only grant: preserve lossless writeback on union
-							// row deletion so readlist entries survive dissolution until physical
-							// library access is granted.
-							for _, dstID := range dsts {
-								if libByBook[dstID] != "" {
-									targets = append(targets, dstID)
+						} else if perms.allows(ownerID, libByBook[item.bookID]) {
+							hasAnyDirectSourcePerm := false
+							mapped := allMapped[item.bookID]
+							if len(mapped) == 0 {
+								mapped = dsts
+							}
+							for _, srcID := range mapped {
+								if perms.allows(ownerID, libByBook[srcID]) {
+									hasAnyDirectSourcePerm = true
+									break
+								}
+							}
+							if !hasAnyDirectSourcePerm {
+								// Standard union-only grant: preserve lossless writeback on both
+								// union deletion and departing layer removal so readlist entries
+								// survive staggered disassembly until physical library access is granted.
+								for _, dstID := range dsts {
+									if libByBook[dstID] != "" {
+										targets = append(targets, dstID)
+									}
 								}
 							}
 						}
@@ -4903,26 +4963,39 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 		}
 	}
 
-	// 2. book_cover_candidates (source_id='manual' OR cover_kind='imported_file').
-	// Run BEFORE book_source_bindings writeback so physical sources' original
-	// manual/agent bindings are respected.
+	// 2. book_cover_candidates (source_id='manual', cover_kind='imported_file', or
+	//    candidates attached to manual/agent bound volumes such as cover_kind='bangumi').
+	// Run BEFORE book_source_bindings and book_metadata writeback so physical sources'
+	// original manual/agent bindings are respected.
 	var hasCovers int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM book_cover_candidates WHERE source_id=? OR cover_kind=?)`,
-		CoverCandidateSourceManual, CoverKindImportedFile).Scan(&hasCovers); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM book_cover_candidates)`).Scan(&hasCovers); err != nil {
 		return err
 	}
 	if hasCovers != 0 {
 		var covers []BookCoverCandidate
 		for _, chunk := range chunkStrings(unionIDs, sqlInChunkSize) {
-			args := make([]any, 0, 2+len(chunk))
-			args = append(args, CoverCandidateSourceManual, CoverKindImportedFile)
+			args := make([]any, 0, len(chunk)+2)
 			for _, uid := range chunk {
 				args = append(args, uid)
 			}
-			rows, err := tx.QueryContext(ctx,
-				`SELECT `+bookCoverCandidateColumns+` FROM book_cover_candidates WHERE (source_id=? OR cover_kind=?) AND book_id IN `+Placeholders(len(chunk))+` ORDER BY book_id, rank_order, source_id`,
-				args...)
+			args = append(args, CoverCandidateSourceManual, CoverKindImportedFile)
+			rows, err := tx.QueryContext(ctx, `
+SELECT c.book_id,c.source_id,c.series_entry_id,c.entry_id,c.cover_kind,c.cover_ref,c.is_nsfw,c.nsfw_known,c.rank_order,c.source_generation,c.updated_at
+FROM book_cover_candidates c
+WHERE c.book_id IN `+Placeholders(len(chunk))+`
+  AND (
+    c.source_id=?
+    OR c.cover_kind=?
+    OR EXISTS (
+      SELECT 1 FROM book_metadata bm
+      WHERE bm.book_id=c.book_id AND bm.match_origin IN ('manual','agent')
+    )
+    OR EXISTS (
+      SELECT 1 FROM book_source_bindings bb
+      WHERE bb.book_id=c.book_id AND bb.source_id=c.source_id AND bb.match_origin IN ('manual','agent')
+    )
+  )
+ORDER BY c.book_id, c.rank_order, c.source_id`, args...)
 			if err != nil {
 				return err
 			}
@@ -4969,23 +5042,93 @@ WHERE book_cover_candidates.cover_kind<>'imported_file'
 				manualStmt.Close()
 				return err
 			}
+			matchedStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO book_cover_candidates(`+bookCoverCandidateColumns+`)
+SELECT ?,?,?,?,?,?,?,?,?,?,?
+WHERE NOT EXISTS (
+  SELECT 1 FROM book_metadata bm
+  WHERE bm.book_id=? AND bm.match_origin IN ('manual','agent','manual_unmatched')
+)
+ON CONFLICT(book_id,source_id) DO UPDATE SET
+ series_entry_id=excluded.series_entry_id,
+ entry_id=excluded.entry_id,
+ cover_kind=excluded.cover_kind,
+ cover_ref=excluded.cover_ref,
+ is_nsfw=excluded.is_nsfw,
+ nsfw_known=excluded.nsfw_known,
+ rank_order=excluded.rank_order,
+ source_generation=excluded.source_generation,
+ updated_at=excluded.updated_at
+WHERE book_cover_candidates.cover_kind<>'imported_file'
+  AND NOT EXISTS (
+    SELECT 1 FROM book_source_bindings b
+    WHERE b.book_id=book_cover_candidates.book_id
+      AND b.source_id=book_cover_candidates.source_id
+      AND b.match_origin IN ('manual','agent')
+  )`)
+			if err != nil {
+				manualStmt.Close()
+				importedStmt.Close()
+				return err
+			}
+			clearStaleBangumiStmt, err := tx.PrepareContext(ctx, `
+DELETE FROM book_cover_candidates
+WHERE book_id=? AND cover_kind=? AND source_id<>?
+  AND NOT EXISTS (
+    SELECT 1 FROM book_metadata bm
+    WHERE bm.book_id=book_cover_candidates.book_id AND bm.match_origin IN ('manual','agent','manual_unmatched')
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM book_source_bindings b
+    WHERE b.book_id=book_cover_candidates.book_id
+      AND b.source_id=book_cover_candidates.source_id
+      AND b.match_origin IN ('manual','agent')
+  )`)
+			if err != nil {
+				manualStmt.Close()
+				importedStmt.Close()
+				matchedStmt.Close()
+				return err
+			}
 			for _, c := range covers {
-				stmt := importedStmt
-				if c.SourceID == CoverCandidateSourceManual {
-					stmt = manualStmt
-				}
 				for _, dstID := range unionToDst[c.BookID] {
-					if _, err := stmt.ExecContext(ctx,
-						dstID, c.SourceID, c.SeriesEntryID, c.EntryID, c.CoverKind, c.CoverRef,
-						c.IsNSFW, c.NSFWKnown, c.RankOrder, c.SourceGeneration, c.UpdatedAt); err != nil {
+					var execErr error
+					switch {
+					case c.SourceID == CoverCandidateSourceManual:
+						_, execErr = manualStmt.ExecContext(ctx,
+							dstID, c.SourceID, c.SeriesEntryID, c.EntryID, c.CoverKind, c.CoverRef,
+							c.IsNSFW, c.NSFWKnown, c.RankOrder, c.SourceGeneration, c.UpdatedAt)
+					case c.CoverKind == CoverKindImportedFile:
+						_, execErr = importedStmt.ExecContext(ctx,
+							dstID, c.SourceID, c.SeriesEntryID, c.EntryID, c.CoverKind, c.CoverRef,
+							c.IsNSFW, c.NSFWKnown, c.RankOrder, c.SourceGeneration, c.UpdatedAt)
+					default:
+						if c.CoverKind == CoverKindBangumi {
+							if _, err := clearStaleBangumiStmt.ExecContext(ctx, dstID, CoverKindBangumi, c.SourceID); err != nil {
+								manualStmt.Close()
+								importedStmt.Close()
+								matchedStmt.Close()
+								clearStaleBangumiStmt.Close()
+								return err
+							}
+						}
+						_, execErr = matchedStmt.ExecContext(ctx,
+							dstID, c.SourceID, c.SeriesEntryID, c.EntryID, c.CoverKind, c.CoverRef,
+							c.IsNSFW, c.NSFWKnown, c.RankOrder, c.SourceGeneration, c.UpdatedAt, dstID)
+					}
+					if execErr != nil {
 						manualStmt.Close()
 						importedStmt.Close()
-						return err
+						matchedStmt.Close()
+						clearStaleBangumiStmt.Close()
+						return execErr
 					}
 				}
 			}
 			manualStmt.Close()
 			importedStmt.Close()
+			matchedStmt.Close()
+			clearStaleBangumiStmt.Close()
 		}
 	}
 
@@ -5165,6 +5308,8 @@ WHERE (
 	}
 	defer stmt.Close()
 	now := nowText()
+	var nsfwDstBookIDs []string
+	nsfwDstBookSeen := make(map[string]struct{})
 	for _, um := range unionMetas {
 		for _, dstID := range unionToDst[um.BookID] {
 			dst, ok := physMeta[dstID]
@@ -5179,6 +5324,70 @@ WHERE (
 					return err
 				}
 				physMeta[dstID] = dst
+			}
+			if dst.BgmIsNSFW {
+				if _, dup := nsfwDstBookSeen[dstID]; !dup {
+					nsfwDstBookSeen[dstID] = struct{}{}
+					nsfwDstBookIDs = append(nsfwDstBookIDs, dstID)
+				}
+			}
+		}
+	}
+	if len(nsfwDstBookIDs) > 0 {
+		slices.Sort(nsfwDstBookIDs)
+		physSeriesSeen := make(map[string]struct{})
+		var physSeriesIDs []string
+		for _, chunk := range chunkStrings(nsfwDstBookIDs, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, bid := range chunk {
+				args[i] = bid
+			}
+			rows, err := tx.QueryContext(ctx,
+				`SELECT DISTINCT series_id FROM books WHERE id IN `+Placeholders(len(chunk)),
+				args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var sid string
+				if err := rows.Scan(&sid); err != nil {
+					rows.Close()
+					return err
+				}
+				if sid != "" {
+					if _, dup := physSeriesSeen[sid]; !dup {
+						physSeriesSeen[sid] = struct{}{}
+						physSeriesIDs = append(physSeriesIDs, sid)
+					}
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+		slices.Sort(physSeriesIDs)
+		for _, chunk := range chunkStrings(physSeriesIDs, sqlInChunkSize) {
+			stubArgs := make([]any, 0, 1+len(chunk))
+			stubArgs = append(stubArgs, now)
+			for _, sid := range chunk {
+				stubArgs = append(stubArgs, sid)
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO series_metadata(series_id, is_nsfw, updated_at)
+SELECT id, 1, ? FROM series WHERE id IN `+Placeholders(len(chunk)), stubArgs...); err != nil {
+				return err
+			}
+			updArgs := make([]any, 0, 1+len(chunk))
+			updArgs = append(updArgs, now)
+			for _, sid := range chunk {
+				updArgs = append(updArgs, sid)
+			}
+			if _, err := tx.ExecContext(ctx, `
+UPDATE series_metadata SET is_nsfw=1, updated_at=?
+WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN `+Placeholders(len(chunk)), updArgs...); err != nil {
+				return err
 			}
 		}
 	}
@@ -5261,17 +5470,118 @@ func mergeUnionBookMetadataWriteback(dst *BookMetadata, src BookMetadata) bool {
 		changed = true
 	}
 	if ProtectedBookMatch(src.MatchOrigin) && !ProtectedBookMatch(dst.MatchOrigin) {
-		dst.MatchOrigin = src.MatchOrigin
-		dst.BgmSubjectID = src.BgmSubjectID
-		dst.BgmCoverURL = src.BgmCoverURL
-		dst.BgmCoverPath = src.BgmCoverPath
-		dst.BgmIsNSFW = src.BgmIsNSFW
-		dst.ExtSourceID = src.ExtSourceID
-		dst.ExtEntryID = src.ExtEntryID
-		dst.ExtCoverURL = src.ExtCoverURL
-		dst.ExtCoverPath = src.ExtCoverPath
-		if (dst.CoverSource == "" || dst.CoverSource == CoverSourceAuto) && src.CoverSource != "" {
-			dst.CoverSource = src.CoverSource
+		summaryProtected := dst.SummaryLock || dst.explicitEmpty&bookSummaryOverride != 0
+		numberProtected := dst.NumberLock || dst.explicitEmpty&bookNumberOverride != 0
+		releaseDateProtected := dst.ReleaseDateLock || dst.explicitEmpty&bookReleaseDateOverride != 0
+		isbnProtected := dst.ISBNLock || dst.explicitEmpty&bookISBNOverride != 0
+		authorsProtected := dst.AuthorsLock || (dst.explicitEmpty&bookAuthorsOverride != 0 && len(dst.Authors) == 0)
+		tagsProtected := dst.TagsLock || (dst.explicitEmpty&bookTagsOverride != 0 && len(dst.Tags) == 0)
+		linksProtected := dst.LinksLock || (dst.explicitEmpty&bookLinksOverride != 0 && len(dst.Links) == 0)
+
+		if src.MatchOrigin == BookMatchManualUnmatched {
+			resetUnlocked(&dst.Title, dst.protectsTitleOverride())
+			resetUnlocked(&dst.Summary, summaryProtected)
+			resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
+			resetUnlocked(&dst.ISBN, isbnProtected)
+			if dst.ComicInfoStatus != "parsed" {
+				resetUnlocked(&dst.Number, numberProtected)
+				resetUnlocked(&dst.NumberSort, dst.NumberSortLock)
+				resetUnlocked(&dst.Authors, authorsProtected)
+				resetUnlocked(&dst.Tags, tagsProtected)
+				resetUnlocked(&dst.Links, linksProtected)
+				if !authorsProtected {
+					dst.explicitEmpty &^= bookAuthorsOverride
+				}
+				if !tagsProtected {
+					dst.explicitEmpty &^= bookTagsOverride
+				}
+				if !linksProtected {
+					dst.explicitEmpty &^= bookLinksOverride
+				}
+			}
+			dst.MatchOrigin = BookMatchManualUnmatched
+			dst.BgmSubjectID = 0
+			dst.BgmIsNSFW = false
+			dst.ExtSourceID = ""
+			dst.ExtEntryID = ""
+			if dst.CoverSource == "" || dst.CoverSource == CoverSourceAuto {
+				dst.BgmCoverURL = ""
+				dst.BgmCoverPath = ""
+				dst.ExtCoverURL = ""
+				dst.ExtCoverPath = ""
+			}
+		} else {
+			bindingChanged := src.BgmSubjectID != dst.BgmSubjectID ||
+				src.ExtSourceID != dst.ExtSourceID ||
+				src.ExtEntryID != dst.ExtEntryID
+			if dst.BgmIsNSFW && (dst.BgmSubjectID != src.BgmSubjectID || !src.BgmIsNSFW) {
+				resetUnlocked(&dst.Title, dst.protectsTitleOverride())
+			} else if bindingChanged && (dst.ExtEntryID != "" || src.Title != "") {
+				resetUnlocked(&dst.Title, dst.protectsTitleOverride())
+			}
+			// Clean writeback: clear stale unlocked volume details before applying union binding fields.
+			resetUnlocked(&dst.Summary, summaryProtected)
+			resetUnlocked(&dst.ReleaseDate, releaseDateProtected)
+			resetUnlocked(&dst.ISBN, isbnProtected)
+			if bindingChanged && (dst.ExtEntryID != "" || src.ExtEntryID != "") && dst.ComicInfoStatus != "parsed" {
+				resetUnlocked(&dst.Number, numberProtected)
+				resetUnlocked(&dst.NumberSort, dst.NumberSortLock)
+				resetUnlocked(&dst.Authors, authorsProtected)
+				resetUnlocked(&dst.Tags, tagsProtected)
+				resetUnlocked(&dst.Links, linksProtected)
+				if !authorsProtected {
+					dst.explicitEmpty &^= bookAuthorsOverride
+				}
+				if !tagsProtected {
+					dst.explicitEmpty &^= bookTagsOverride
+				}
+				if !linksProtected {
+					dst.explicitEmpty &^= bookLinksOverride
+				}
+			}
+
+			dst.MatchOrigin = src.MatchOrigin
+			dst.BgmSubjectID = src.BgmSubjectID
+			dst.BgmCoverURL = src.BgmCoverURL
+			dst.BgmCoverPath = src.BgmCoverPath
+			dst.BgmIsNSFW = src.BgmIsNSFW
+			dst.ExtSourceID = src.ExtSourceID
+			dst.ExtEntryID = src.ExtEntryID
+			dst.ExtCoverURL = src.ExtCoverURL
+			dst.ExtCoverPath = src.ExtCoverPath
+			if (dst.CoverSource == "" || dst.CoverSource == CoverSourceAuto) && src.CoverSource != "" {
+				dst.CoverSource = src.CoverSource
+			}
+			if !dst.protectsTitleOverride() && src.Title != "" {
+				dst.Title = src.Title
+			}
+			if !summaryProtected && src.Summary != "" {
+				dst.Summary = src.Summary
+			}
+			if !numberProtected && src.Number != "" {
+				dst.Number = src.Number
+			}
+			if !dst.NumberSortLock && src.NumberSort != nil {
+				dst.NumberSort = clonePtr(src.NumberSort)
+			}
+			if !releaseDateProtected && src.ReleaseDate != "" {
+				dst.ReleaseDate = src.ReleaseDate
+			}
+			if !isbnProtected && src.ISBN != "" {
+				dst.ISBN = src.ISBN
+			}
+			if !authorsProtected && len(src.Authors) > 0 {
+				dst.Authors = slices.Clone(src.Authors)
+				dst.explicitEmpty |= bookAuthorsOverride
+			}
+			if !tagsProtected && len(src.Tags) > 0 {
+				dst.Tags = slices.Clone(src.Tags)
+				dst.explicitEmpty |= bookTagsOverride
+			}
+			if !linksProtected && len(src.Links) > 0 {
+				dst.Links = slices.Clone(src.Links)
+				dst.explicitEmpty |= bookLinksOverride
+			}
 		}
 		changed = true
 	}

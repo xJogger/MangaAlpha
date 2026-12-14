@@ -594,7 +594,7 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 func (s *Store) DeleteBookReadProgress(ctx context.Context, bookID string) error {
 	userID := UserIDFromContext(ctx)
 	return s.writeBookProgress(ctx, "delete book read progress", func(tx *sql.Tx) error {
-		now := nowText()
+		now := time.Now().UTC().Format(time.RFC3339Nano)
 		if err := acceptBookProgressWrite(ctx, tx, userID, bookID, now); err != nil {
 			return err
 		}

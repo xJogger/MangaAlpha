@@ -200,3 +200,74 @@ func TestBookReadProgressNASClockSkew60sSameDeviceAndBaselineCAS(t *testing.T) {
 		t.Fatalf("repeat completion = %+v, want Completed=true NewlyCompleted=false", resDone2)
 	}
 }
+
+func TestDeleteBookReadProgressRFC3339NanoAndCalibratedWriteAfterTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := OpenTestStore(t, filepath.Join(t.TempDir(), "progress-delete-nano.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.UpsertLibrary(ctx, Library{ID: "lib", Name: "Lib", RootCID: "lib", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedV33Book(t, s, "lib", "ser", "book-del")
+	book := Book{ID: "book-del", SeriesID: "ser"}
+	user, err := s.CreateUser(ctx, CreateUserInput{
+		Username: "del-nano-reader", Password: t.Name() + "-pass", AllLibraries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WithUserScope(ctx, user.Scope())
+
+	writerA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	writerB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// 1. Device A writes progress, then Device B deletes it immediately (potentially within the same wall-clock second).
+	p10 := 10
+	res10, err := s.UpdateBookReadProgressWithResult(WithBookProgressOrder(scope, writerA, 1), book, nil, &p10)
+	if err != nil {
+		t.Fatalf("initial write: %v", err)
+	}
+	if err := s.DeleteBookReadProgress(WithBookProgressOrder(scope, writerB, 1), book.ID); err != nil {
+		t.Fatalf("DeleteBookReadProgress: %v", err)
+	}
+
+	var rawDeletedAt string
+	if err := s.DB().QueryRowContext(ctx, `
+SELECT deleted_at FROM book_read_progress_tombstones WHERE user_id=? AND book_id='book-del'`, user.ID).Scan(&rawDeletedAt); err != nil {
+		t.Fatalf("query tombstone: %v", err)
+	}
+	deletedAt, err := time.Parse(time.RFC3339Nano, rawDeletedAt)
+	if err != nil {
+		t.Fatalf("tombstone deleted_at %q is not valid RFC3339Nano: %v", rawDeletedAt, err)
+	}
+	// Nanosecond precision guarantees tombstone never truncates backward before the write it deleted.
+	if deletedAt.Before(res10.UpdatedAt) {
+		t.Fatalf("tombstone deleted_at %s truncated before prior updated_at %s", deletedAt.Format(time.RFC3339Nano), res10.UpdatedAt.Format(time.RFC3339Nano))
+	}
+
+	// 2. Stale offline draft older than the tombstone is rejected without resurrecting progress.
+	pStale := 4
+	staleCtx := WithBookProgressClientUpdatedAt(WithBookProgressOrder(scope, writerA, 2), deletedAt.Add(-5*time.Second))
+	if err := s.UpdateBookReadProgress(staleCtx, book, nil, &pStale); !errors.Is(err, ErrStaleBookProgressWrite) {
+		t.Fatalf("stale write after tombstone err = %v, want ErrStaleBookProgressWrite", err)
+	}
+
+	// 3. Calibrated write newer than the tombstone (with server baseline or calibrated client timestamp) persists cleanly.
+	p3 := 3
+	calibratedCtx := WithBookProgressBaselineUpdatedAt(
+		WithBookProgressClientUpdatedAt(WithBookProgressOrder(scope, writerA, 3), deletedAt.Add(50*time.Millisecond)),
+		deletedAt,
+	)
+	if err := s.UpdateBookReadProgress(calibratedCtx, book, nil, &p3); err != nil {
+		t.Fatalf("calibrated write after tombstone err = %v", err)
+	}
+	got, found, err := s.BookReadProgress(scope, book.ID)
+	if err != nil || !found || got.Page == nil || *got.Page != 3 {
+		t.Fatalf("expected page=3 after calibrated write, got %+v found=%v err=%v", got, found, err)
+	}
+}

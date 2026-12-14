@@ -1937,3 +1937,479 @@ func TestUnionWritebackCollectionReadListUserLibraryIsolationAndDeterministicOrd
 		t.Fatalf("departing no-top readlist raw rows ids=%v pos=%v", ids, pos)
 	}
 }
+
+func TestUnionWritebackVolumeR18NSFWMetadataAndBangumiCover(t *testing.T) {
+	t.Parallel()
+
+	t.Run("remove_member_and_delete_union_elevates_series_nsfw_and_preserves_unlocked_fields_and_cover", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-vol-r18.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_a", "RootA/VolumeR18Work", "b_a1", "Vol 01.cbz", 2048)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_b", "RootB/VolumeR18Work", "b_b1", "Vol 01.cbz", 1024)
+
+		// s_a has auto series_metadata (is_nsfw=0, nsfw_lock=0) + stale unlocked auto book metadata & cover.
+		// s_b intentionally has NO series_metadata row at all (verifies stub creation on writeback).
+		parentBgm := int64(70001)
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     "s_a",
+			BgmSubjectID: &parentBgm,
+			ScrapeStatus: ScrapeStatusMatched,
+			MatchOrigin:  "auto",
+			Title:        "普通系列自动标题",
+			IsNSFW:       false,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertBookScrapedMetadata(ctx, "b_a1", BookScrapedMetadata{
+			BgmSubjectID: 70010,
+			BgmCoverURL:  "https://example.invalid/old-auto-vol.jpg",
+			Summary:      "旧自动卷简介",
+			ReleaseDate:  "2019-01-01",
+			ISBN:         "978-0-0000-0000-0",
+			MatchOrigin:  "auto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertBookCoverCandidates(ctx, []BookCoverCandidate{
+			{
+				BookID:        "b_a1",
+				SourceID:      "bangumi_archive_old",
+				SeriesEntryID: "70001",
+				EntryID:       "70010",
+				CoverKind:     CoverKindBangumi,
+				CoverRef:      "https://example.invalid/old-auto-vol.jpg",
+				RankOrder:     0,
+				NSFWKnown:     true,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionVolR18", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(adminCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		uBooks, _, err := store.BooksPage(adminCtx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+		if err != nil || len(uBooks) != 1 {
+			t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+		}
+		uBook := uBooks[0]
+
+		// Manually bind the union volume to an R18 Bangumi volume subject (unlocked Summary/ReleaseDate/ISBN + bangumi cover).
+		if err := store.SetBookBangumiBinding(adminCtx, uBook, parentBgm, BookScrapedMetadata{
+			BgmSubjectID: 99180,
+			BgmCoverURL:  "https://example.invalid/vol-r18-cover.jpg",
+			BgmIsNSFW:    true,
+			Summary:      "R18单册手工简介",
+			ReleaseDate:  "2026-03-15",
+			ISBN:         "978-4-9999-1111-1",
+			MatchOrigin:  "manual",
+		}); err != nil {
+			t.Fatalf("SetBookBangumiBinding: %v", err)
+		}
+
+		sfwUser, err := store.CreateUser(ctx, CreateUserInput{
+			Username: "sfw_vol_r18", Password: "TestPassword!2026", AllLibraries: true, AllowNSFW: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sfwCtx := WithUserScope(ctx, sfwUser.Scope())
+
+		// 1. Remove lib_a from the union while keeping lib_b -> departing writeback to s_a / b_a1.
+		if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, nil, []string{"lib_b"}); err != nil {
+			t.Fatalf("UpdateUnionLibrary remove lib_a: %v", err)
+		}
+		// 2. Delete union library -> full delete writeback to s_b / b_b1 (where s_b had NO series_metadata row).
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary: %v", err)
+		}
+
+		for _, tc := range []struct {
+			libID    string
+			seriesID string
+			bookID   string
+		}{
+			{libID: "lib_a", seriesID: "s_a", bookID: "b_a1"},
+			{libID: "lib_b", seriesID: "s_b", bookID: "b_b1"},
+		} {
+			ps, err := store.SeriesByID(adminCtx, tc.seriesID)
+			if err != nil {
+				t.Fatalf("SeriesByID(%s): %v", tc.seriesID, err)
+			}
+			sm, err := store.SeriesMetadataByID(adminCtx, ps)
+			if err != nil {
+				t.Fatalf("SeriesMetadataByID(%s): %v", tc.seriesID, err)
+			}
+			if !sm.IsNSFW || sm.NSFWLock {
+				t.Fatalf("%s expected IsNSFW=true NSFWLock=false, got IsNSFW=%v NSFWLock=%v", tc.seriesID, sm.IsNSFW, sm.NSFWLock)
+			}
+			visibleToSFW, _, err := store.SeriesPage(sfwCtx, SeriesQuery{LibraryIDs: []string{tc.libID}, Size: 10})
+			if err != nil {
+				t.Fatalf("SeriesPage(sfw, %s): %v", tc.libID, err)
+			}
+			if len(visibleToSFW) != 0 {
+				t.Fatalf("R18 series %s leaked to allow_nsfw=0 user: %+v", tc.seriesID, visibleToSFW)
+			}
+
+			bm, ok, err := store.BookMetadataByID(ctx, tc.bookID)
+			if err != nil || !ok {
+				t.Fatalf("BookMetadataByID(%s): ok=%v err=%v", tc.bookID, ok, err)
+			}
+			if bm.MatchOrigin != "manual" || bm.BgmSubjectID != 99180 || !bm.BgmIsNSFW ||
+				bm.Summary != "R18单册手工简介" || bm.SummaryLock ||
+				bm.ReleaseDate != "2026-03-15" || bm.ReleaseDateLock ||
+				bm.ISBN != "978-4-9999-1111-1" || bm.ISBNLock {
+				t.Fatalf("%s unlocked manual volume metadata mismatch: %+v", tc.bookID, bm)
+			}
+			covers, err := store.ListBookCoverCandidates(ctx, tc.bookID)
+			if err != nil {
+				t.Fatalf("ListBookCoverCandidates(%s): %v", tc.bookID, err)
+			}
+			foundBgmCover := false
+			for _, c := range covers {
+				if c.CoverKind == CoverKindBangumi && c.CoverRef == "https://example.invalid/vol-r18-cover.jpg" && c.IsNSFW {
+					foundBgmCover = true
+				}
+				if c.CoverRef == "https://example.invalid/old-auto-vol.jpg" {
+					t.Fatalf("%s retained stale auto bangumi cover candidate: %+v", tc.bookID, covers)
+				}
+			}
+			if !foundBgmCover {
+				t.Fatalf("%s missing written-back bangumi cover candidate: %+v", tc.bookID, covers)
+			}
+		}
+	})
+
+	t.Run("book_only_nsfw_writeback_respects_nsfw_lock_and_book_locks", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-vol-lock.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_free", "lib_lock"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_free", "s_free", "Free/Work", "b_free1", "Vol 01.cbz", 2048)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_lock", "s_lock", "Lock/Work", "b_lock1", "Vol 01.cbz", 1024)
+
+		parentBgm := int64(71001)
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     "s_lock",
+			BgmSubjectID: &parentBgm,
+			MatchOrigin:  "auto",
+			IsNSFW:       false,
+			NSFWLock:     true, // physical series explicitly locked non-NSFW
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lockedSum := "物理锁定简介"
+		yes := true
+		if err := store.PatchBookMetadata(ctx, "b_lock1", BookMetadataPatch{
+			Summary:     &lockedSum,
+			SummaryLock: &yes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Give s_free auto parent subject without series_metadata is_nsfw; union inherits s_free first.
+		if err := store.SaveSeriesMetadata(ctx, SeriesMetadata{
+			SeriesID:     "s_free",
+			BgmSubjectID: &parentBgm,
+			MatchOrigin:  "auto",
+			IsNSFW:       false,
+			NSFWLock:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionVolLock", true, []string{"lib_free", "lib_lock"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(adminCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		// Remove series_metadata row on s_free to test book-level stub insertion when union series_metadata has is_nsfw=0.
+		uBooks, _, err := store.BooksPage(adminCtx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+		if err != nil || len(uBooks) != 1 {
+			t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+		}
+		if err := store.SetBookBangumiBinding(adminCtx, uBooks[0], parentBgm, BookScrapedMetadata{
+			BgmSubjectID: 99181,
+			BgmCoverURL:  "https://example.invalid/vol-r18-lock.jpg",
+			BgmIsNSFW:    true,
+			Summary:      "新R18简介",
+			ReleaseDate:  "2026-04-01",
+			ISBN:         "978-4-9999-2222-2",
+			MatchOrigin:  "manual",
+		}); err != nil {
+			t.Fatalf("SetBookBangumiBinding: %v", err)
+		}
+		// Force union series_metadata.is_nsfw=0 and delete s_free series_metadata to specifically exercise
+		// writebackUnionBookMappingsTx's own physical series_metadata stub + elevation path!
+		if _, err := store.DB().ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=0 WHERE series_id=?`, uSeriesList[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `DELETE FROM series_metadata WHERE series_id='s_free'`); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary: %v", err)
+		}
+
+		// s_free must have been stub-created and elevated to is_nsfw=1 by writebackUnionBookMappingsTx!
+		sFree, err := store.SeriesByID(adminCtx, "s_free")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smFree, err := store.SeriesMetadataByID(adminCtx, sFree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !smFree.IsNSFW || smFree.NSFWLock {
+			t.Fatalf("s_free expected book-level NSFW elevation (IsNSFW=true, NSFWLock=false), got %+v", smFree)
+		}
+
+		// s_lock had nsfw_lock=1, is_nsfw=0 -> MUST remain non-NSFW!
+		sLock, err := store.SeriesByID(adminCtx, "s_lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		smLock, err := store.SeriesMetadataByID(adminCtx, sLock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if smLock.IsNSFW || !smLock.NSFWLock {
+			t.Fatalf("s_lock nsfw_lock=1 must not be overwritten: %+v", smLock)
+		}
+		// b_lock1 kept its locked summary while receiving unlocked ReleaseDate & ISBN!
+		bmLock, ok, err := store.BookMetadataByID(ctx, "b_lock1")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_lock1): ok=%v err=%v", ok, err)
+		}
+		if !bmLock.SummaryLock || bmLock.Summary != "物理锁定简介" || bmLock.ReleaseDate != "2026-04-01" || bmLock.ISBN != "978-4-9999-2222-2" {
+			t.Fatalf("b_lock1 locked/unlocked writeback mismatch: %+v", bmLock)
+		}
+	})
+
+	t.Run("manual_unmatched_clears_unlocked_book_fields_and_preserves_locked", func(t *testing.T) {
+		ctx := t.Context()
+		store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-vol-unmatched.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, id := range []string{"lib_a", "lib_b"} {
+			if err := store.UpsertLibrary(ctx, Library{
+				ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_a", "s_a", "RootA/UnmatchWork", "b_a1", "Vol 01.cbz", 2048)
+		wbInsertPhysicalSeriesAndBook(t, store, "lib_b", "s_b", "RootB/UnmatchWork", "b_b1", "Vol 01.cbz", 1024)
+
+		for _, bid := range []string{"b_a1", "b_b1"} {
+			if err := store.UpsertBookScrapedMetadata(ctx, bid, BookScrapedMetadata{
+				Title:        "旧误匹配卷标题",
+				Summary:      "旧误匹配卷简介",
+				ReleaseDate:  "2018-02-02",
+				ISBN:         "978-0-9999-0000-0",
+				BgmSubjectID: 55555,
+				BgmCoverURL:  "https://example.invalid/old-bgm.jpg",
+				BgmIsNSFW:    true,
+				ExtSourceID:  "ext-old",
+				ExtEntryID:   "ext-vol-55",
+				ExtCoverURL:  "https://example.invalid/old-ext.jpg",
+				MatchOrigin:  "auto",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keepSum := "保留锁定卷简介"
+		yes := true
+		if err := store.PatchBookMetadata(ctx, "b_b1", BookMetadataPatch{
+			Summary:     &keepSum,
+			SummaryLock: &yes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionVolUnmatch", true, []string{"lib_a", "lib_b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adminCtx := WithUserScope(ctx, UserScope{UserID: PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+		uSeriesList, _, err := store.SeriesPage(adminCtx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+		if err != nil || len(uSeriesList) != 1 {
+			t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+		}
+		uBooks, _, err := store.BooksPage(adminCtx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+		if err != nil || len(uBooks) != 1 {
+			t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+		}
+		if err := store.SetBookBangumiBinding(adminCtx, uBooks[0], 0, BookScrapedMetadata{}); err != nil {
+			t.Fatalf("SetBookBangumiBinding(unbind): %v", err)
+		}
+		if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+			t.Fatalf("DeleteLibrary: %v", err)
+		}
+
+		bmA, ok, err := store.BookMetadataByID(ctx, "b_a1")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_a1): ok=%v err=%v", ok, err)
+		}
+		if bmA.MatchOrigin != BookMatchManualUnmatched || bmA.BgmSubjectID != 0 || bmA.BgmIsNSFW ||
+			bmA.ExtSourceID != "" || bmA.ExtEntryID != "" ||
+			bmA.BgmCoverURL != "" || bmA.ExtCoverURL != "" ||
+			bmA.Title != "" || bmA.Summary != "" || bmA.ReleaseDate != "" || bmA.ISBN != "" {
+			t.Fatalf("b_a1 manual_unmatched failed to clear stale unlocked fields: %+v", bmA)
+		}
+
+		bmB, ok, err := store.BookMetadataByID(ctx, "b_b1")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b_b1): ok=%v err=%v", ok, err)
+		}
+		if bmB.MatchOrigin != BookMatchManualUnmatched || bmB.BgmSubjectID != 0 ||
+			bmB.Title != "" || bmB.ReleaseDate != "" || bmB.ISBN != "" ||
+			!bmB.SummaryLock || bmB.Summary != "保留锁定卷简介" {
+			t.Fatalf("b_b1 manual_unmatched lock preservation mismatch: %+v", bmB)
+		}
+	})
+}
+
+func TestUnionWritebackStaggeredSplitPreservesUnionOnlyUserCollectionsAndReadLists(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-staggered-union-only.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, id := range []string{"lib_other", "lib_top", "lib_low"} {
+		if err := store.UpsertLibrary(ctx, Library{
+			ID: id, Name: id, ProviderType: ProviderLocal, RootCID: "local:/" + id, RootPath: "/" + id, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_other", "s_other", "Other/Keep", "b_other", "Keep.cbz", 100)
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_top", "s_top", "Top/Shared", "b_top", "Vol 01.cbz", 2048)
+	wbInsertPhysicalSeriesAndBook(t, store, "lib_low", "s_low", "Low/Shared", "b_low", "Vol 01.cbz", 1024)
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionStaggeredSplit", true, []string{"lib_top", "lib_low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeriesList, _, err := store.SeriesPage(ctx, SeriesQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+	if err != nil || len(uSeriesList) != 1 {
+		t.Fatalf("union series: len=%d err=%v", len(uSeriesList), err)
+	}
+	uBooks, _, err := store.BooksPage(ctx, BookQuery{SeriesID: uSeriesList[0].ID, Unpaged: true})
+	if err != nil || len(uBooks) != 1 {
+		t.Fatalf("union books: len=%d err=%v", len(uBooks), err)
+	}
+	uSeries, uBook := uSeriesList[0], uBooks[0]
+
+	// Restricted user has access ONLY to lib_other and unionLib (zero direct access to lib_top or lib_low).
+	userUnionOnly, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "staggered_union_only",
+		Password:          "TestPassword!2026",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib_other", unionLib.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionOnlyCtx := WithUserScope(ctx, userUnionOnly.Scope())
+
+	col, err := store.CreateCollection(unionOnlyCtx, "UnionOnlySplitCol", true, []string{"s_other", uSeries.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := store.CreateReadList(unionOnlyCtx, "UnionOnlySplitRL", "", true, []string{"b_other", uBook.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: Remove upper physical layer lib_top while union survives on lib_low.
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, nil, []string{"lib_low"}); err != nil {
+		t.Fatalf("UpdateUnionLibrary remove lib_top: %v", err)
+	}
+
+	// Before granting lib_top, userUnionOnly MUST NOT see s_top or b_top anywhere!
+	midCol, err := store.CollectionByID(unionOnlyCtx, col.ID)
+	if err != nil || !midCol.Filtered || !slices.Equal(midCol.SeriesIDs, []string{"s_other", uSeries.ID}) {
+		t.Fatalf("mid-split collection leaked unauthorized lib_top: %+v err=%v", midCol, err)
+	}
+	midRL, err := store.ReadListByID(unionOnlyCtx, rl.ID)
+	if err != nil || !midRL.Filtered || !slices.Equal(midRL.BookIDs, []string{"b_other", uBook.ID}) {
+		t.Fatalf("mid-split readlist leaked unauthorized lib_top: %+v err=%v", midRL, err)
+	}
+	if _, err := store.SeriesByID(unionOnlyCtx, "s_top"); err == nil {
+		t.Fatal("userUnionOnly must NOT access s_top before grant")
+	}
+	if _, err := store.BookByID(unionOnlyCtx, "b_top"); err == nil {
+		t.Fatal("userUnionOnly must NOT access b_top before grant")
+	}
+
+	// Step 2: Dissolve union library completely.
+	if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+		t.Fatalf("DeleteLibrary: %v", err)
+	}
+	preGrantCtx := WithUserScope(ctx, UserScope{
+		UserID:            userUnionOnly.ID,
+		AllowedLibraryIDs: []string{"lib_other"},
+	})
+	preCol, err := store.CollectionByID(preGrantCtx, col.ID)
+	if err != nil || !preCol.Filtered || !slices.Equal(preCol.SeriesIDs, []string{"s_other"}) {
+		t.Fatalf("post-dissolve pre-grant collection = %+v err=%v", preCol, err)
+	}
+	preRL, err := store.ReadListByID(preGrantCtx, rl.ID)
+	if err != nil || !preRL.Filtered || !slices.Equal(preRL.BookIDs, []string{"b_other"}) {
+		t.Fatalf("post-dissolve pre-grant readlist = %+v err=%v", preRL, err)
+	}
+
+	// Step 3: Admin later grants ONLY lib_top to userUnionOnly -> original s_top & b_top mappings must survive!
+	topGrantedCtx := WithUserScope(ctx, UserScope{
+		UserID:            userUnionOnly.ID,
+		AllowedLibraryIDs: []string{"lib_other", "lib_top"},
+	})
+	gotCol, err := store.CollectionByID(topGrantedCtx, col.ID)
+	if err != nil || !slices.Equal(gotCol.SeriesIDs, []string{"s_other", "s_top"}) {
+		t.Fatalf("after granting lib_top, collection = %+v err=%v, want [s_other s_top]", gotCol, err)
+	}
+	gotRL, err := store.ReadListByID(topGrantedCtx, rl.ID)
+	if err != nil || !slices.Equal(gotRL.BookIDs, []string{"b_other", "b_top"}) {
+		t.Fatalf("after granting lib_top, readlist = %+v err=%v, want [b_other b_top]", gotRL, err)
+	}
+}

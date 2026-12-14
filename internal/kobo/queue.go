@@ -18,10 +18,15 @@ var ErrQueueClosed = errors.New("Kobo conversion queue closed")
 
 type Job struct {
 	Key CacheKey
+	// Explicit marks a user- or download-initiated request. Coalescing an
+	// explicit job onto an existing queued or active task monotonically
+	// upgrades the task so background-only failure cooldowns are suppressed.
+	Explicit bool
 	// Convert invokes waitPage before reading and processing each source page.
 	Convert func(ctx context.Context, out io.Writer, waitPage func(context.Context) error) error
 	// OnResult is optionally invoked after Convert and Cache.Write finish.
-	OnResult func(err error)
+	// explicit is true if the original or any coalesced job had Explicit=true.
+	OnResult func(err error, explicit bool)
 }
 
 type QueueStatus struct {
@@ -33,13 +38,15 @@ type QueueStatus struct {
 }
 
 type conversionTask struct {
-	job      Job
-	element  *list.Element
-	done     chan struct{}
-	urgent   chan struct{}
-	promoted bool // guarded by Queue.mu
-	path     string
-	err      error
+	job       Job
+	element   *list.Element
+	done      chan struct{}
+	urgent    chan struct{}
+	promoted  bool                             // guarded by Queue.mu
+	explicit  bool                             // guarded by Queue.mu, monotonic false -> true
+	onResults []func(err error, explicit bool) // guarded by Queue.mu
+	path      string
+	err       error
 }
 
 type Queue struct {
@@ -115,6 +122,12 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 		return nil, "", ErrQueueClosed
 	}
 	if task := q.tasks[job.Key]; task != nil {
+		if job.Explicit {
+			task.explicit = true
+		}
+		if job.OnResult != nil {
+			task.onResults = append(task.onResults, job.OnResult)
+		}
 		if urgent {
 			task.promote()
 			if task.element != nil {
@@ -123,6 +136,8 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 				}
 				q.pending.MoveToFront(task.element)
 			}
+		} else if job.Explicit && task.element != nil && job.Convert != nil {
+			task.job = job
 		}
 		return task, "", nil
 	}
@@ -132,7 +147,15 @@ func (q *Queue) submit(job Job, urgent bool) (*conversionTask, string, error) {
 	if job.Key.BookID == "" || job.Key.ProfileHash == "" || job.Convert == nil {
 		return nil, "", errors.New("invalid Kobo conversion job")
 	}
-	task := &conversionTask{job: job, done: make(chan struct{}), urgent: make(chan struct{})}
+	task := &conversionTask{
+		job:      job,
+		done:     make(chan struct{}),
+		urgent:   make(chan struct{}),
+		explicit: job.Explicit,
+	}
+	if job.OnResult != nil {
+		task.onResults = append(task.onResults, job.OnResult)
+	}
 	if urgent {
 		task.promote()
 		task.element = q.pending.PushFront(task)
@@ -205,14 +228,25 @@ func (q *Queue) run() {
 		}
 		task := q.pending.Remove(next).(*conversionTask)
 		task.element, q.active = nil, task
+		key := task.job.Key
+		convert := task.job.Convert
 		q.mu.Unlock()
-		path, err := q.cache.Write(q.ctx, task.job.Key, func(out io.Writer) error {
-			return task.job.Convert(q.ctx, out, func(ctx context.Context) error {
+		path, err := q.cache.Write(q.ctx, key, func(out io.Writer) error {
+			return convert(q.ctx, out, func(ctx context.Context) error {
 				return q.waitPage(ctx, task)
 			})
 		})
-		if task.job.OnResult != nil {
-			task.job.OnResult(err)
+		// Detach key from q.tasks before invoking callbacks so no concurrent submit can
+		// coalesce onto this completed task, while keeping q.active set until callbacks
+		// finish so Status() / <-task.done observe post-callback state consistently.
+		q.mu.Lock()
+		delete(q.tasks, key)
+		explicit := task.explicit
+		callbacks := task.onResults
+		task.onResults = nil
+		q.mu.Unlock()
+		for _, fn := range callbacks {
+			fn(err, explicit)
 		}
 		q.mu.Lock()
 		q.active, task.path, task.err = nil, path, err
@@ -221,7 +255,6 @@ func (q *Queue) run() {
 		} else {
 			q.completed++
 		}
-		delete(q.tasks, task.job.Key)
 		close(task.done)
 		q.mu.Unlock()
 	}

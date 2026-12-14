@@ -1529,7 +1529,12 @@
           headers['X-FK115-Progress-Baseline-Updated-At'] = String(r.serverBaselineUpdatedAt).trim();
         }
         if (Number(r.updatedAt) > 0) {
-          headers['X-FK115-Progress-Client-Updated-At'] = new Date(Number(r.updatedAt)).toISOString();
+          const clockOffsetMs = typeof r.serverClockOffsetMs === 'number' && Number.isFinite(r.serverClockOffsetMs)
+            ? r.serverClockOffsetMs : 0;
+          const calibratedMs = Number(r.updatedAt) + clockOffsetMs;
+          if (calibratedMs > 0 && Number.isFinite(calibratedMs)) {
+            headers['X-FK115-Progress-Client-Updated-At'] = new Date(calibratedMs).toISOString();
+          }
         }
         try {
           await api(`/api/v1/books/${encodeURIComponent(r.bookId)}/read-progress`, r.deleted

@@ -404,3 +404,103 @@ UPDATE book_progress_write_order SET updated_at=? WHERE user_id=? AND book_id='b
 		t.Fatalf("malformed baseline header = %d %s, want 400 INVALID_PROGRESS", badBaseline.Code, badBaseline.Body.String())
 	}
 }
+
+func TestBeaconReadProgressAntiRollbackBaselineAndClientTimestamp(t *testing.T) {
+	t.Parallel()
+	f := newV33HTTPFixture(t, false, false)
+	f.library(t, "lib-beacon-cas", "Beacon CAS Lib", true)
+	f.book(t, "lib-beacon-cas", "ser-beacon-cas", "book-beacon-cas", false)
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login",
+		strings.NewReader(`{"username":"owner","password":"`+v33TestPassword+`"}`))
+	loginReq.Host = "shelf.example.test"
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	f.handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login returned %d: %s", loginRec.Code, loginRec.Body.String())
+	}
+	cookies := loginRec.Result().Cookies()
+
+	sendBeacon := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost,
+			"/api/v1/books/book-beacon-cas/read-progress/beacon?u="+database.PrimaryAdminUserID,
+			strings.NewReader(body))
+		req.Host = "shelf.example.test"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://shelf.example.test")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	ownerCtx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID: database.PrimaryAdminUserID, Username: "owner", IsAdmin: true, AllLibraries: true,
+	})
+	writerA := strings.Repeat("a", 32)
+	writerB := strings.Repeat("b", 32)
+
+	// Device B advances to page 18 at serverTime.
+	serverTime := time.Now().UTC().Truncate(time.Millisecond)
+	serverTS := serverTime.Format(time.RFC3339Nano)
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,read_date,updated_at)
+VALUES(?,'book-beacon-cas','ser-beacon-cas',0,18,?,?)`, database.PrimaryAdminUserID, serverTS, serverTS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `
+INSERT INTO book_progress_write_order(user_id,book_id,writer_id,sequence,updated_at)
+VALUES(?,'book-beacon-cas',?,1,?)`, database.PrimaryAdminUserID, writerB, serverTS); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stale beacon with older baselineUpdatedAt must return 204 and NOT roll back page=18.
+	staleBaseRec := sendBeacon(`{"page":4,"completed":false,"writerId":"` + writerA + `","sequence":1,"baselineUpdatedAt":"` +
+		serverTime.Add(-5*time.Second).Format(time.RFC3339Nano) + `","clientUpdatedAt":"` +
+		serverTime.Add(-4*time.Second).Format(time.RFC3339Nano) + `"}`)
+	if staleBaseRec.Code != http.StatusNoContent {
+		t.Fatalf("stale baseline beacon = %d %s, want 204", staleBaseRec.Code, staleBaseRec.Body.String())
+	}
+	got, found, err := f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
+	if err != nil || !found || got.Page == nil || *got.Page != 18 {
+		t.Fatalf("stale baseline beacon rolled back DB progress: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 2. Stale beacon with older clientUpdatedAt (no baselineUpdatedAt) must return 204 and NOT roll back page=18.
+	staleClientRec := sendBeacon(`{"page":5,"completed":false,"writerId":"` + writerA + `","sequence":2,"clientUpdatedAt":"` +
+		serverTime.Add(-10*time.Second).Format(time.RFC3339Nano) + `"}`)
+	if staleClientRec.Code != http.StatusNoContent {
+		t.Fatalf("stale clientUpdatedAt beacon = %d %s, want 204", staleClientRec.Code, staleClientRec.Body.String())
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
+	if err != nil || !found || got.Page == nil || *got.Page != 18 {
+		t.Fatalf("stale clientUpdatedAt beacon rolled back DB progress: %+v found=%v err=%v", got, found, err)
+	}
+
+	// 3. Malformed baselineUpdatedAt or clientUpdatedAt returns 400 INVALID_PROGRESS.
+	for name, body := range map[string]string{
+		"bad baselineUpdatedAt": `{"page":6,"completed":false,"writerId":"` + writerA + `","sequence":3,"baselineUpdatedAt":"bad-ts"}`,
+		"bad clientUpdatedAt":   `{"page":6,"completed":false,"writerId":"` + writerA + `","sequence":3,"clientUpdatedAt":"bad-ts"}`,
+	} {
+		rec := sendBeacon(body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_PROGRESS") {
+			t.Fatalf("%s: status = %d %s, want 400 INVALID_PROGRESS", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Matching baselineUpdatedAt succeeds and updates DB cleanly.
+	freshRec := sendBeacon(`{"page":21,"completed":false,"writerId":"` + writerA + `","sequence":4,"baselineUpdatedAt":"` +
+		serverTS + `","clientUpdatedAt":"` + serverTime.Add(time.Second).Format(time.RFC3339Nano) + `"}`)
+	if freshRec.Code != http.StatusNoContent {
+		t.Fatalf("fresh baseline beacon = %d %s, want 204", freshRec.Code, freshRec.Body.String())
+	}
+	got, found, err = f.store.BookReadProgress(ownerCtx, "book-beacon-cas")
+	if err != nil || !found || got.Page == nil || *got.Page != 21 {
+		t.Fatalf("fresh baseline beacon did not persist page=21: %+v found=%v err=%v", got, found, err)
+	}
+}

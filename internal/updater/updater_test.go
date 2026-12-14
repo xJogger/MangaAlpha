@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/updater/updatertest"
 )
 
@@ -1064,44 +1065,60 @@ func TestUpdaterHTTPStatusErrorClassification(t *testing.T) {
 	ctx := context.Background()
 
 	cases := []struct {
-		name       string
-		statusCode int
-		headers    map[string]string
-		body       string
-		wantSubstr string
+		name         string
+		statusCode   int
+		headers      map[string]string
+		body         string
+		wantCode     string
+		wantSubstr   string
+		forbidSubstr string
 	}{
 		{
 			name:       "403_ratelimit_header",
 			statusCode: http.StatusForbidden,
 			headers:    map[string]string{"X-RateLimit-Remaining": "0"},
 			body:       `{"message":"API rate limit exceeded"}`,
+			wantCode:   "RATE_LIMITED",
 			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
 		},
 		{
-			name:       "403_generic",
+			name:       "403_ratelimit_body",
 			statusCode: http.StatusForbidden,
-			body:       `forbidden`,
+			body:       `{"message":"API rate limit exceeded for 1.2.3.4"}`,
+			wantCode:   "RATE_LIMITED",
 			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
+		},
+		{
+			name:         "403_generic_waf_or_proxy",
+			statusCode:   http.StatusForbidden,
+			body:         `forbidden by reverse proxy waf`,
+			wantCode:     "HTTP_403",
+			wantSubstr:   "远端拒绝访问",
+			forbidSubstr: "限流",
 		},
 		{
 			name:       "429_too_many_requests",
 			statusCode: http.StatusTooManyRequests,
 			body:       `too many requests`,
+			wantCode:   "RATE_LIMITED",
 			wantSubstr: "GitHub 接口匿名限流，请稍后重试或更换代理节点",
 		},
 		{
 			name:       "502_bad_gateway",
 			statusCode: http.StatusBadGateway,
+			wantCode:   "UPSTREAM_GATEWAY_ERROR",
 			wantSubstr: "代理或远端网关返回错误",
 		},
 		{
 			name:       "503_service_unavailable",
 			statusCode: http.StatusServiceUnavailable,
+			wantCode:   "UPSTREAM_GATEWAY_ERROR",
 			wantSubstr: "代理或远端网关返回错误",
 		},
 		{
 			name:       "504_gateway_timeout",
 			statusCode: http.StatusGatewayTimeout,
+			wantCode:   "UPSTREAM_GATEWAY_ERROR",
 			wantSubstr: "代理或远端网关返回错误",
 		},
 	}
@@ -1127,9 +1144,84 @@ func TestUpdaterHTTPStatusErrorClassification(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected HTTP %d error", tc.statusCode)
 			}
+			if gotCode := diagnostics.ClassifyError(err); gotCode != tc.wantCode {
+				t.Fatalf("DiagnosticCode = %q, want %q (err=%v)", gotCode, tc.wantCode, err)
+			}
 			if !strings.Contains(st.LastError, tc.wantSubstr) {
 				t.Fatalf("LastError = %q, want substring %q", st.LastError, tc.wantSubstr)
 			}
+			if tc.forbidSubstr != "" && strings.Contains(st.LastError, tc.forbidSubstr) {
+				t.Fatalf("LastError = %q, must not contain %q", st.LastError, tc.forbidSubstr)
+			}
 		})
+	}
+}
+
+func TestSetCurrentVersionReverseEvictsInvertedCacheAndClearsPersistedSetting(t *testing.T) {
+	ctx := context.Background()
+	store, err := database.Open(filepath.Join(t.TempDir(), "updater-reverse-evict.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cachedPayload, err := json.Marshal(cachedRelease{
+		LatestVersion: "v4.4.0",
+		ReleaseURL:    "https://github.com/xJogger/MangaAlpha/releases/tag/v4.4.0",
+		ReleaseNotes:  "v4.4.0 notes",
+		PublishedAt:   "2026-05-01T00:00:00Z",
+		AssetName:     "mangaalpha_v4.4.0_linux_amd64.tar.gz",
+		AssetURL:      "https://github.com/xJogger/MangaAlpha/releases/download/v4.4.0/mangaalpha_v4.4.0_linux_amd64.tar.gz",
+		AssetSize:     12345,
+		ChecksumsURL:  "https://github.com/xJogger/MangaAlpha/releases/download/v4.4.0/SHA256SUMS",
+		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(ctx, SettingUpdateCacheJSON, string(cachedPayload)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate starting with "dev" so loadCached loads "v4.4.0" without evicting it.
+	svc := NewService(store, nil)
+	defer svc.Close()
+	svc.SetCurrentVersion("dev")
+	if err := store.SetSetting(ctx, SettingUpdateCacheJSON, string(cachedPayload)); err != nil {
+		t.Fatal(err)
+	}
+	svc.loadCached(ctx)
+
+	if stDev := svc.Status(ctx); stDev.LatestVersion != "v4.4.0" {
+		t.Fatalf("expected dev startup to retain cached v4.4.0, got %+v", stDev)
+	}
+	rawBefore, err := store.GetSetting(ctx, SettingUpdateCacheJSON)
+	if err != nil || strings.TrimSpace(rawBefore) == "" {
+		t.Fatalf("expected persisted cache before SetCurrentVersion, got %q err=%v", rawBefore, err)
+	}
+
+	// Advancing currentVersion to v4.4.1 makes v4.4.0 stale -> SetCurrentVersion MUST evict memory AND clear DB setting!
+	svc.SetCurrentVersion("v4.4.1")
+	svc.mu.RLock()
+	inMemLatest := svc.cached.LatestVersion
+	svc.mu.RUnlock()
+	if inMemLatest != "" {
+		t.Fatalf("expected s.cached evicted immediately by SetCurrentVersion, got %q", inMemLatest)
+	}
+	if stAfter := svc.Status(ctx); stAfter.LatestVersion != "" || stAfter.HasUpdate {
+		t.Fatalf("expected Status() empty after reverse eviction, got %+v", stAfter)
+	}
+	rawAfter, err := store.GetSetting(ctx, SettingUpdateCacheJSON)
+	if err != nil {
+		t.Fatalf("GetSetting: %v", err)
+	}
+	if strings.TrimSpace(rawAfter) != "" {
+		t.Fatalf("expected SettingUpdateCacheJSON cleared after reverse eviction, got %q", rawAfter)
+	}
+
+	// Restoring an older version (v4.3.0) recovers evictedCached as before.
+	svc.SetCurrentVersion("v4.3.0")
+	if stRestored := svc.Status(ctx); stRestored.LatestVersion != "v4.4.0" || !stRestored.HasUpdate {
+		t.Fatalf("expected evictedCached restored when setting v4.3.0, got %+v", stRestored)
 	}
 }

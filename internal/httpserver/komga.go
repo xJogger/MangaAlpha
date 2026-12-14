@@ -757,10 +757,12 @@ func (s *Server) postKomgaBookReadProgressBeacon(w http.ResponseWriter, r *http.
 	}
 	// Accept JSON body under application/json or text/plain;charset=UTF-8 (sendBeacon default).
 	var request struct {
-		Completed *bool  `json:"completed"`
-		Page      *int   `json:"page"`
-		WriterID  string `json:"writerId"`
-		Sequence  *int64 `json:"sequence"`
+		Completed         *bool  `json:"completed"`
+		Page              *int   `json:"page"`
+		WriterID          string `json:"writerId"`
+		Sequence          *int64 `json:"sequence"`
+		BaselineUpdatedAt string `json:"baselineUpdatedAt,omitempty"`
+		ClientUpdatedAt   string `json:"clientUpdatedAt,omitempty"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBeaconProgressBodyBytes))
 	decoder.DisallowUnknownFields()
@@ -784,6 +786,10 @@ func (s *Server) postKomgaBookReadProgressBeacon(w http.ResponseWriter, r *http.
 		return
 	}
 	ctx := database.WithBookProgressOrder(r.Context(), writer, seq)
+	ctx, ok = attachBookProgressTimestamps(ctx, w, request.BaselineUpdatedAt, request.ClientUpdatedAt)
+	if !ok {
+		return
+	}
 	s.applyKomgaBookReadProgress(ctx, w, r, chi.URLParam(r, "bookID"), request.Completed, request.Page)
 }
 
@@ -858,7 +864,16 @@ func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.C
 		}
 		ctx = database.WithBookProgressOrder(ctx, normalizedWriter, seq)
 	}
-	if rawBaseline := strings.TrimSpace(r.Header.Get("X-FK115-Progress-Baseline-Updated-At")); rawBaseline != "" {
+	return attachBookProgressTimestamps(
+		ctx,
+		w,
+		r.Header.Get("X-FK115-Progress-Baseline-Updated-At"),
+		r.Header.Get("X-FK115-Progress-Client-Updated-At"),
+	)
+}
+
+func attachBookProgressTimestamps(ctx context.Context, w http.ResponseWriter, rawBaseline, rawUpdatedAt string) (context.Context, bool) {
+	if rawBaseline = strings.TrimSpace(rawBaseline); rawBaseline != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, rawBaseline)
 		if err != nil {
 			parsed, err = time.Parse(time.RFC3339, rawBaseline)
@@ -869,7 +884,7 @@ func bookProgressWriteContext(w http.ResponseWriter, r *http.Request) (context.C
 		}
 		ctx = database.WithBookProgressBaselineUpdatedAt(ctx, parsed)
 	}
-	if rawUpdatedAt := strings.TrimSpace(r.Header.Get("X-FK115-Progress-Client-Updated-At")); rawUpdatedAt != "" {
+	if rawUpdatedAt = strings.TrimSpace(rawUpdatedAt); rawUpdatedAt != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, rawUpdatedAt)
 		if err != nil {
 			parsed, err = time.Parse(time.RFC3339, rawUpdatedAt)

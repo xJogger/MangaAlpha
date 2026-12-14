@@ -180,6 +180,9 @@ VALUES('rl-reader','reader','Reader List','',1,1,'2000','2000')`)
 INSERT INTO readlist_books(readlist_id,book_id,position)
 VALUES('rl-reader','series-001-1',0),('rl-reader','series-001-2',1)`)
 	r1aExec(t, store, `
+INSERT INTO kobo_devices(id,user_id,name,token_hash,token_preview,unread_only,created_at,updated_at)
+VALUES('dev-kobo','reader','Perf Kobo','perf-kobo-hash','perf...',0,2000,2000)`)
+	r1aExec(t, store, `
 UPDATE books SET epub_layout='comic',epub_layout_version='v1',reading_dir_hint='rtl'
 WHERE id='series-001-1'`)
 	if statsMode != "stale" {
@@ -392,6 +395,24 @@ func TestPerfQueryPlans(t *testing.T) {
 					items, err := store.ListKoboSyncedBooksByUser(ctx, "reader")
 					if err != nil || len(items) != 8 {
 						return fmt.Errorf("kobo synced books = %d, %v", len(items), err)
+					}
+					return nil
+				})
+			})
+			t.Run("kobo-synced-books-ordered", func(t *testing.T) {
+				perfExplain(t, store, ctx, "kobo-synced-books-ordered", func(ctx context.Context) error {
+					items, err := store.ListKoboSyncedBooksOrderedForDevice(ctx, "dev-kobo")
+					if err != nil || len(items) != 8 {
+						return fmt.Errorf("kobo synced ordered books = %d, %v", len(items), err)
+					}
+					return nil
+				})
+			})
+			t.Run("kobo-synced-unread-books-ordered", func(t *testing.T) {
+				perfExplain(t, store, ctx, "kobo-synced-unread-books-ordered", func(ctx context.Context) error {
+					items, err := store.ListKoboSyncedUnreadBooksOrderedForDevice(ctx, "dev-kobo")
+					if err != nil || len(items) != 8 {
+						return fmt.Errorf("kobo synced unread ordered books = %d, %v", len(items), err)
 					}
 					return nil
 				})
@@ -825,6 +846,18 @@ func perfPlanChecks(name string) []perfPlanCheck {
 	case "kobo-synced-books":
 		return []perfPlanCheck{
 			{"WITH opted_books AS", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+		}
+	case "kobo-synced-books-ordered":
+		return []perfPlanCheck{
+			{"WITH opted_raw AS", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "USING COVERING INDEX idx_zip_indexes_summary (book_id=?)"}},
+		}
+	case "kobo-synced-unread-books-ordered":
+		return []perfPlanCheck{
+			{"WITH opted_raw AS", []string{
+				"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)",
+				"USING COVERING INDEX idx_zip_indexes_summary (book_id=?)",
+				"SEARCH p USING INDEX sqlite_autoindex_book_read_progress_1 (user_id=? AND book_id=?)",
+			}},
 		}
 	case "readlist-books-page":
 		return []perfPlanCheck{

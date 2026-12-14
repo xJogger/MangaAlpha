@@ -52,10 +52,17 @@ func (e *githubHTTPStatusError) Error() string {
 	return fmt.Sprintf("GitHub release check returned HTTP %d", e.statusCode)
 }
 
+func (e *githubHTTPStatusError) isRateLimited() bool {
+	return e.statusCode == http.StatusTooManyRequests || (e.statusCode == http.StatusForbidden && e.rateLimited)
+}
+
 func (e *githubHTTPStatusError) DiagnosticCode() string {
-	switch e.statusCode {
-	case http.StatusForbidden, http.StatusTooManyRequests:
+	if e.isRateLimited() {
 		return "RATE_LIMITED"
+	}
+	switch e.statusCode {
+	case http.StatusForbidden:
+		return "HTTP_403"
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return "UPSTREAM_GATEWAY_ERROR"
 	case http.StatusNotFound:
@@ -109,26 +116,28 @@ func updateErrorReason(err error) string {
 
 	var statusErr *githubHTTPStatusError
 	if errors.As(err, &statusErr) {
-		switch statusErr.statusCode {
-		case http.StatusForbidden, http.StatusTooManyRequests:
+		if statusErr.isRateLimited() {
 			return errReasonGitHubRateLimited
+		}
+		switch statusErr.statusCode {
+		case http.StatusForbidden, http.StatusUnauthorized:
+			return "远端拒绝访问"
 		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return errReasonUpstreamGateway
 		case http.StatusNotFound:
 			return "所需资源不存在"
-		case http.StatusUnauthorized:
-			return "远端拒绝访问"
 		}
 	}
 
 	if err != nil {
 		lower := strings.ToLower(err.Error())
 		switch {
-		case strings.Contains(lower, "http 403"),
-			strings.Contains(lower, "http 429"),
+		case strings.Contains(lower, "http 429"),
 			strings.Contains(lower, "x-ratelimit-remaining: 0"),
 			strings.Contains(lower, "rate limit"):
 			return errReasonGitHubRateLimited
+		case strings.Contains(lower, "http 403"):
+			return "远端拒绝访问"
 		case strings.Contains(lower, "http 502"),
 			strings.Contains(lower, "http 503"),
 			strings.Contains(lower, "http 504"):

@@ -1306,7 +1306,24 @@ test('v4.4.1 P1-1: +60s NAS clock skew preserves same-device/baseline drafts, us
   );
   assert.equal(
     apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(browserNow - 3_000 + 60_000).toISOString(),
+    'replayPendingProgressQueue must calibrate X-FK115-Progress-Client-Updated-At with serverClockOffsetMs'
+  );
+  apiCalls.length = 0;
+
+  // Case 1b: Non-finite / missing serverClockOffsetMs falls back cleanly to 0 offset.
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_no_offset: {
+      bookId: 'b_skew_no_offset', seriesId: 's1', page: 12, totalPages: 30, completed: false,
+      writerId, sequence: 11, updatedAt: browserNow - 3_000,
+    },
+  }));
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
     new Date(browserNow - 3_000).toISOString(),
+    'missing serverClockOffsetMs must default to 0 offset'
   );
   apiCalls.length = 0;
 

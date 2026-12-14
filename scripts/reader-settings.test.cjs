@@ -1555,7 +1555,11 @@ test('KomgaHostBridge P1-1: records serverBaselineUpdatedAt and serverClockOffse
   const replayReq = replayBridge.fetchRequests.find((r) => r.url === '/api/v1/books/B1/read-progress');
   assert.ok(replayReq, 'expected replay PATCH request');
   assert.equal(replayReq.init.headers.get('X-FK115-Progress-Baseline-Updated-At'), afterOnlineWrite);
-  assert.ok(replayReq.init.headers.get('X-FK115-Progress-Client-Updated-At'));
+  assert.equal(
+    replayReq.init.headers.get('X-FK115-Progress-Client-Updated-At'),
+    new Date(savedDraft.updatedAt + Math.round(savedDraft.serverClockOffsetMs)).toISOString(),
+    'replay PATCH must apply serverClockOffsetMs calibration to X-FK115-Progress-Client-Updated-At',
+  );
 
   // 5. Another device advances to page 22 at afterOnlineWrite + 5s -> reconcile discards stale draft!
   const discarded = h.bridge.reconcileLocalPendingProgressWithBook({
@@ -1566,4 +1570,110 @@ test('KomgaHostBridge P1-1: records serverBaselineUpdatedAt and serverClockOffse
     readProgress: { page: 22, completed: false, lastModified: new Date(nasNow + 5_000).toISOString() },
   });
   assert.equal(discarded, null, 'stale draft must yield when another device advances > baseline + 1s');
+});
+
+test('Rev441-P1-2: regular/retry PATCH and sendBeacon attach baselineUpdatedAt & clock-calibrated clientUpdatedAt, and unread books initialize baseline from Date', async () => {
+  const browserNow = Date.now();
+  const nasOffsetMs = 60_000;
+  const nasNow = browserNow + nasOffsetMs;
+  const nasDateHeader = new Date(nasNow).toUTCString();
+  const expectedDateIso = new Date(Date.parse(nasDateHeader)).toISOString();
+  const afterOnlineWrite = new Date(nasNow + 2_000).toISOString();
+  const hHeaders = { 'X-FK115-User-Id': 'reader', Date: nasDateHeader };
+
+  let failPatches = false;
+  const beacons = [];
+  const h = readerNavHarness({
+    navigator: {
+      onLine: true,
+      sendBeacon: (url, blob) => {
+        beacons.push({ url, blob });
+        return true;
+      },
+    },
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === '/api/v1/series/S_UNREAD') return Response.json({ id: 'S_UNREAD', name: 'Unread Series', booksCount: 1 }, { headers: hHeaders });
+      if (url === '/api/v1/books/B_UNREAD') {
+        return Response.json({
+          id: 'B_UNREAD',
+          seriesId: 'S_UNREAD',
+          name: 'Vol 1.cbz',
+          readerSourceOrder: 1,
+          media: { pagesCount: 20 },
+          readProgress: null,
+        }, { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B_UNREAD/pages') {
+        return Response.json(Array.from({ length: 20 }, (_, i) => ({ number: i + 1 })), { headers: hHeaders });
+      }
+      if (url === '/api/v1/books/B_UNREAD/read-progress' && init?.method === 'PATCH') {
+        if (failPatches) return new Response(null, { status: 503, headers: hHeaders });
+        return new Response(null, {
+          status: 204,
+          headers: { ...hHeaders, 'X-FK115-Progress-Updated-At': afterOnlineWrite },
+        });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  // 1. Loading an unread book (readProgress === null) initializes bookServerBaselines from HTTP Date header!
+  await h.bridge.prepareEntry('S_UNREAD', 'B_UNREAD', 1, false);
+  assert.equal(
+    h.bridge.bookServerBaselines.get('B_UNREAD'),
+    expectedDateIso,
+    'unread book must initialize serverBaselineUpdatedAt from server Date header',
+  );
+
+  // 2. Regular (non-replay) online PATCH attaches BOTH X-FK115-Progress-Baseline-Updated-At and calibrated Client-Updated-At!
+  const chId = Array.from(h.bridge.chaptersById.keys())[0];
+  h.fetchRequests.length = 0;
+  h.bridge.recordViewportPage(chId, 2, false); // page 3
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const firstPatch = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_UNREAD/read-progress' && r.init?.method === 'PATCH');
+  assert.ok(firstPatch, 'expected regular PATCH request');
+  assert.equal(firstPatch.init.headers.get('X-FK115-Progress-Baseline-Updated-At'), expectedDateIso);
+  const firstClientTs = Date.parse(firstPatch.init.headers.get('X-FK115-Progress-Client-Updated-At'));
+  assert.ok(
+    firstClientTs - Date.now() > 45_000 && firstClientTs - Date.now() < 75_000,
+    `regular PATCH Client-Updated-At must be calibrated by +60s serverClockOffsetMs, delta=${firstClientTs - Date.now()}ms`,
+  );
+
+  // 3. In-session failed write -> write.pending retry (non-replay) STILL carries updated baseline & calibrated Client-Updated-At!
+  failPatches = true;
+  h.fetchRequests.length = 0;
+  h.bridge.recordViewportPage(chId, 3, false); // page 4
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+  failPatches = false;
+  h.fetchRequests.length = 0;
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const retryPatch = h.fetchRequests.find((r) => r.url === '/api/v1/books/B_UNREAD/read-progress' && r.init?.method === 'PATCH');
+  assert.ok(retryPatch, 'expected in-session retry PATCH request');
+  assert.equal(retryPatch.init.headers.get('X-FK115-Progress-Baseline-Updated-At'), afterOnlineWrite);
+  const retryClientTs = Date.parse(retryPatch.init.headers.get('X-FK115-Progress-Client-Updated-At'));
+  assert.ok(
+    retryClientTs - Date.now() > 45_000 && retryClientTs - Date.now() < 75_000,
+    `in-session retry Client-Updated-At must be calibrated by +60s serverClockOffsetMs, delta=${retryClientTs - Date.now()}ms`,
+  );
+
+  // 4. Unloading sendBeacon JSON payload includes baselineUpdatedAt and calibrated clientUpdatedAt!
+  beacons.length = 0;
+  h.bridge.recordViewportPage(chId, 4, false); // page 5
+  h.bridge.flushAllProgress(true, true);
+  assert.equal(beacons.length, 1, 'expected one sendBeacon call on unload');
+  const beaconBody = JSON.parse(await beacons[0].blob.text());
+  assert.equal(beaconBody.page, 5);
+  assert.equal(beaconBody.baselineUpdatedAt, afterOnlineWrite);
+  const beaconClientTs = Date.parse(beaconBody.clientUpdatedAt);
+  assert.ok(
+    beaconClientTs - Date.now() > 45_000 && beaconClientTs - Date.now() < 75_000,
+    `beacon clientUpdatedAt must be calibrated by +60s serverClockOffsetMs, delta=${beaconClientTs - Date.now()}ms`,
+  );
 });

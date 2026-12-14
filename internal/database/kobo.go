@@ -500,14 +500,14 @@ revision=excluded.revision,is_removed=excluded.is_removed,updated_at=excluded.up
 // A scoped caller can query only its own user. Background callers pass the
 // device owner's ID explicitly. No archive is opened.
 func (s *Store) ListKoboSyncedBooksByUser(ctx context.Context, userID string) ([]Book, error) {
-	return s.listKoboSyncedBooks(ctx, userID, "", "", false)
+	return s.listKoboSyncedBooks(ctx, userID, "", "", false, false)
 }
 
 func (s *Store) ListKoboSyncedBooksForDevice(ctx context.Context, deviceID string) ([]Book, error) {
 	if deviceID == "" {
 		return nil, sql.ErrNoRows
 	}
-	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", false)
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", false, false)
 }
 
 // ListKoboSyncedBooksOrderedForDevice returns synced books for a device ordered by
@@ -520,10 +520,22 @@ func (s *Store) ListKoboSyncedBooksOrderedForDevice(ctx context.Context, deviceI
 	if deviceID == "" {
 		return nil, sql.ErrNoRows
 	}
-	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", true)
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", true, false)
 }
 
-func (s *Store) listKoboSyncedBooks(ctx context.Context, userID, deviceID, bookID string, ordered bool) ([]Book, error) {
+// ListKoboSyncedUnreadBooksOrderedForDevice returns unread synced books for a device
+// in the same curation priority order as ListKoboSyncedBooksOrderedForDevice, pushing
+// the unread filter (NOT EXISTS completed=1) into SQL even when device.unread_only=0
+// so background sliding-window preconversion never materializes thousands of read books.
+// No archive bytes are read.
+func (s *Store) ListKoboSyncedUnreadBooksOrderedForDevice(ctx context.Context, deviceID string) ([]Book, error) {
+	if deviceID == "" {
+		return nil, sql.ErrNoRows
+	}
+	return s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, "", true, true)
+}
+
+func (s *Store) listKoboSyncedBooks(ctx context.Context, userID, deviceID, bookID string, ordered, forceUnreadOnly bool) ([]Book, error) {
 	scope, scoped := UserScopeFromContext(ctx)
 	if scoped && scope.UserID != userID {
 		return nil, sql.ErrNoRows
@@ -540,6 +552,10 @@ WHERE r.user_id=? AND r.kobo_sync=1`
 			query += ` AND rb.book_id=?`
 			args = append(args, bookID)
 		}
+		if forceUnreadOnly {
+			query += ` AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=? AND p.book_id=rb.book_id AND p.completed=1)`
+			args = append(args, userID)
+		}
 		query += `
 UNION ALL
 SELECT b.id AS id, 1 AS priority_rank, c.id AS list_id, cs.position AS list_pos
@@ -550,6 +566,10 @@ WHERE c.user_id=? AND c.kobo_sync=1`
 		if bookID != "" {
 			query += ` AND b.id=?`
 			args = append(args, bookID)
+		}
+		if forceUnreadOnly {
+			query += ` AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=? AND p.book_id=b.id AND p.completed=1)`
+			args = append(args, userID)
 		}
 		query += `
 ),
@@ -575,6 +595,10 @@ JOIN books b ON b.series_id=cs.series_id WHERE c.user_id=? AND c.kobo_sync=1`
 			query += ` AND b.id=?`
 			args = append(args, bookID)
 		}
+		if forceUnreadOnly {
+			query += ` AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=? AND p.book_id=b.id AND p.completed=1)`
+			args = append(args, userID)
+		}
 		query += `
 UNION
 SELECT rb.book_id FROM readlists r JOIN readlist_books rb ON rb.readlist_id=r.id
@@ -583,6 +607,10 @@ WHERE r.user_id=? AND r.kobo_sync=1`
 		if bookID != "" {
 			query += ` AND rb.book_id=?`
 			args = append(args, bookID)
+		}
+		if forceUnreadOnly {
+			query += ` AND NOT EXISTS (SELECT 1 FROM book_read_progress p WHERE p.user_id=? AND p.book_id=rb.book_id AND p.completed=1)`
+			args = append(args, userID)
 		}
 		query += `
 )`
@@ -606,9 +634,13 @@ AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
 		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
 	}
 	if deviceID != "" {
-		query += ` AND EXISTS (SELECT 1 FROM kobo_devices d WHERE d.id=? AND d.user_id=u.id
+		if forceUnreadOnly {
+			query += ` AND EXISTS (SELECT 1 FROM kobo_devices d WHERE d.id=? AND d.user_id=u.id)`
+		} else {
+			query += ` AND EXISTS (SELECT 1 FROM kobo_devices d WHERE d.id=? AND d.user_id=u.id
 AND (d.unread_only=0 OR NOT EXISTS (
   SELECT 1 FROM book_read_progress p WHERE p.user_id=u.id AND p.book_id=b.id AND p.completed=1)))`
+		}
 		args = append(args, deviceID)
 	}
 	orderClause := ` ORDER BY b.id`
@@ -642,7 +674,7 @@ func (s *Store) KoboSyncedBookForDevice(ctx context.Context, deviceID, bookID st
 	if deviceID == "" || bookID == "" {
 		return Book{}, sql.ErrNoRows
 	}
-	books, err := s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, bookID, false)
+	books, err := s.listKoboSyncedBooks(ctx, UserIDFromContext(ctx), deviceID, bookID, false, false)
 	if err != nil {
 		return Book{}, err
 	}

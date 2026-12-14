@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -550,5 +551,178 @@ VALUES(?,?,?,?,?,?,?,'',?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan')`
 	}
 	if service.isInFailedCooldown(altProfileKey) || service.isInFailedCooldown(curProfileKey) {
 		t.Fatal("explicit EnqueueComics must clear book cooldown across all device profiles via ClearBookCooldown")
+	}
+}
+
+func TestKoboSlidingWindowUnreadPushdownAndExplicitCoalesceSuppressesCooldown(t *testing.T) {
+	dir := t.TempDir()
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "kobo-p2-1-2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	user, err := store.CreateUser(t.Context(), database.CreateUserInput{
+		Username: "kobo-p2-owner", Password: t.Name() + "-pw", AllLibraries: true, AllowNSFW: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := database.WithUserScope(t.Context(), user.Scope())
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-kobo-p2", Name: "Kobo P2", ProviderType: database.ProviderLocal, RootCID: "local:" + dir, RootPath: dir, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-p2','lib-kobo-p2','s-p2','P2 Series','P2 Series',15,?,?,'s1')`, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var cbzBuf bytes.Buffer
+	zw := zip.NewWriter(&cbzBuf)
+	zf, err := zw.Create("1.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(zf, image.NewGray(image.Rect(0, 0, 40, 60))); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	validCBZ := cbzBuf.Bytes()
+	addBook := func(id, filename string, num float64, payload []byte) database.Book {
+		t.Helper()
+		full := filepath.Join(dir, filename)
+		if err := os.WriteFile(full, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,'s-p2','lib-kobo-p2',?,'s-p2',?,?,'',?,?,?,'s1')`,
+			id, filename, filename, len(payload), num, now, now); err != nil {
+			t.Fatal(err)
+		}
+		b, err := store.BookByID(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Books 1..3 are already completed; books 4..14 are unread (11 unread books); book 15 is corrupt for coalesce test.
+	var books []database.Book
+	for i := 1; i <= 14; i++ {
+		b := addBook(fmt.Sprintf("b-p2-%02d", i), fmt.Sprintf("p2-%02d.cbz", i), float64(i), validCBZ)
+		books = append(books, b)
+		if i <= 3 {
+			done := true
+			if err := store.UpdateBookReadProgress(ctx, b, &done, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	corruptBook := addBook("b-p2-corrupt", "p2-corrupt.cbz", 15, []byte("not-a-zip"))
+
+	device, err := store.CreateKoboDevice(ctx, "Kobo Unread0", "hash-p2", "p2...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device.UnreadOnly {
+		t.Fatal("expected default device.UnreadOnly == false")
+	}
+
+	on := true
+	col, err := store.CreateCollection(ctx, "P2 Col", true, []string{"s-p2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateCollection(ctx, col.ID, nil, nil, nil, &on); err != nil {
+		t.Fatal(err)
+	}
+
+	pages, err := readercache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archives := archive.NewService(store, nil, pages, slog.Default())
+	defer archives.Close()
+	service, err := NewService(ctx, t.TempDir(), store, archives)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if err := service.Queue.SetQPS(100); err != nil {
+		t.Fatal(err)
+	}
+
+	waitIdle := func(wantCompleted, wantFailed uint64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			st := service.Queue.Status()
+			if st.CompletedCount >= wantCompleted && st.FailedCount >= wantFailed && st.ActiveJob == nil && len(st.QueuedJobs) == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for completed>=%d failed>=%d; status=%+v", wantCompleted, wantFailed, service.Queue.Status())
+	}
+
+	// 1. Rev441-P2-1: With unread_only=0, sliding window skips completed books 1..3 via SQL pushdown
+	//    and pre-converts the first 10 unread books (books 4..13), leaving book 14 outside the window.
+	enq := service.EnqueueSyncedWindowForDevice(ctx, device.ID)
+	if enq != AutoPreconvertWindowSize {
+		t.Fatalf("EnqueueSyncedWindowForDevice enqueued = %d, want %d", enq, AutoPreconvertWindowSize)
+	}
+	waitIdle(10, 0)
+	for i := 0; i < 3; i++ {
+		if service.Cache.Has(ComicCacheKey(books[i], device)) {
+			t.Fatalf("completed book %s must be skipped by sliding window even when unread_only=0", books[i].ID)
+		}
+	}
+	for i := 3; i < 13; i++ {
+		if !service.Cache.Has(ComicCacheKey(books[i], device)) {
+			t.Fatalf("unread window book %s must be preconverted", books[i].ID)
+		}
+	}
+	if service.Cache.Has(ComicCacheKey(books[13], device)) {
+		t.Fatalf("book %s (11th unread) should stay outside 10-book window", books[13].ID)
+	}
+
+	// 2. Rev441-P2-2: Queue a blocking job, then enqueue corruptBook as non-explicit background preconvert,
+	//    then coalesce an explicit EnqueueComics(..., explicit=true) onto that same CacheKey before it runs.
+	//    When corruptBook fails with ErrInvalidZIP, failedCooldown MUST NOT be recorded!
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	if err := service.Queue.Enqueue(Job{
+		Key: CacheKey{BookID: "blocker-p2", ProfileHash: "p", Revision: "r"},
+		Convert: func(ctx context.Context, w io.Writer, _ func(context.Context) error) error {
+			close(blockerStarted)
+			<-releaseBlocker
+			_, err := io.WriteString(w, "ok")
+			return err
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-blockerStarted
+
+	corruptKey := ComicCacheKey(corruptBook, device)
+	if _, err := service.EnqueueComics(ctx, device.ID, []database.Book{corruptBook}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.EnqueueComics(ctx, device.ID, []database.Book{corruptBook}, true); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseBlocker)
+	waitIdle(11, 1)
+
+	if service.isInFailedCooldown(corruptKey) {
+		t.Fatalf("corruptBook %s coalesced with explicit request must NOT enter 1h failedCooldown", corruptBook.ID)
 	}
 }

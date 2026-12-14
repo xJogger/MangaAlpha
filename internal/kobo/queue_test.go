@@ -282,3 +282,160 @@ func TestKoboQueueEnsureNowWakesRunningConversion(t *testing.T) {
 		t.Fatalf("conversion ran more than once or failed: %+v", status)
 	}
 }
+
+func TestKoboQueueCoalesceMonotonicExplicitFlagActiveAndQueued(t *testing.T) {
+	t.Run("active_background_job_upgraded_by_explicit_non_urgent_and_urgent", func(t *testing.T) {
+		for _, useEnsureNow := range []bool{false, true} {
+			name := "enqueue_explicit"
+			if useEnsureNow {
+				name = "ensure_now_explicit"
+			}
+			t.Run(name, func(t *testing.T) {
+				cache, err := NewCache(t.TempDir(), 1024)
+				if err != nil {
+					t.Fatal(err)
+				}
+				queue := NewQueue(cache, 100)
+				defer queue.Close()
+
+				started := make(chan struct{})
+				release := make(chan struct{})
+				resultCh := make(chan bool, 2)
+				key := CacheKey{BookID: "active-bad", ProfileHash: "p1", Revision: "r1"}
+
+				bgJob := Job{
+					Key:      key,
+					Explicit: false,
+					Convert: func(ctx context.Context, _ io.Writer, _ func(context.Context) error) error {
+						close(started)
+						<-release
+						return errors.New("corrupt archive")
+					},
+					OnResult: func(err error, explicit bool) {
+						resultCh <- explicit
+					},
+				}
+				if err := queue.Enqueue(bgJob); err != nil {
+					t.Fatal(err)
+				}
+				<-started
+
+				var ensureDone chan error
+				explicitJob := Job{
+					Key:      key,
+					Explicit: true,
+					Convert: func(ctx context.Context, _ io.Writer, _ func(context.Context) error) error {
+						return errors.New("should coalesce")
+					},
+					OnResult: func(err error, explicit bool) {
+						resultCh <- explicit
+					},
+				}
+				if useEnsureNow {
+					ensureDone = make(chan error, 1)
+					go func() {
+						_, err := queue.EnsureNow(t.Context(), explicitJob)
+						ensureDone <- err
+					}()
+					// Wait until EnsureNow coalesces and promotes the active task.
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						queue.mu.Lock()
+						upgraded := queue.active != nil && queue.active.explicit
+						queue.mu.Unlock()
+						if upgraded {
+							break
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				} else {
+					if err := queue.Enqueue(explicitJob); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				close(release)
+				if ensureDone != nil {
+					if err := <-ensureDone; err == nil {
+						t.Fatal("expected EnsureNow to propagate conversion error")
+					}
+				}
+
+				for i := range 2 {
+					select {
+					case gotExplicit := <-resultCh:
+						if !gotExplicit {
+							t.Fatalf("callback %d saw explicit=false after explicit coalesce on active task", i)
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatalf("timed out waiting for callback %d", i)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("queued_background_job_upgraded_by_explicit_non_urgent", func(t *testing.T) {
+		cache, err := NewCache(t.TempDir(), 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue := NewQueue(cache, 100)
+		defer queue.Close()
+
+		blockerStarted := make(chan struct{})
+		releaseBlocker := make(chan struct{})
+		if err := queue.Enqueue(Job{
+			Key: CacheKey{BookID: "blocker", ProfileHash: "p1", Revision: "r1"},
+			Convert: func(ctx context.Context, w io.Writer, _ func(context.Context) error) error {
+				close(blockerStarted)
+				<-releaseBlocker
+				_, err := io.WriteString(w, "ok")
+				return err
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-blockerStarted
+
+		targetKey := CacheKey{BookID: "queued-bad", ProfileHash: "p1", Revision: "r1"}
+		resultCh := make(chan bool, 2)
+		if err := queue.Enqueue(Job{
+			Key:      targetKey,
+			Explicit: false,
+			Convert: func(ctx context.Context, _ io.Writer, _ func(context.Context) error) error {
+				return errors.New("corrupt archive")
+			},
+			OnResult: func(err error, explicit bool) {
+				resultCh <- explicit
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Coalesce a non-urgent explicit job onto the queued background job.
+		if err := queue.Enqueue(Job{
+			Key:      targetKey,
+			Explicit: true,
+			Convert: func(ctx context.Context, _ io.Writer, _ func(context.Context) error) error {
+				return errors.New("corrupt archive")
+			},
+			OnResult: func(err error, explicit bool) {
+				resultCh <- explicit
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		close(releaseBlocker)
+		for i := range 2 {
+			select {
+			case gotExplicit := <-resultCh:
+				if !gotExplicit {
+					t.Fatalf("callback %d saw explicit=false after explicit coalesce on queued task", i)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for queued callback %d", i)
+			}
+		}
+	})
+}
