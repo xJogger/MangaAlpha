@@ -498,22 +498,40 @@ class AdbClient:
         raise RuntimeError(f"uiautomator dump failed after retries: {last_err}")
 
     def find_pids(self, package: str) -> list:
-        res = self.shell("pidof", package, timeout=10, check=False)
-        if res.returncode == 0:
-            tokens = [tok for tok in (res.stdout or "").strip().split() if tok.isdigit()]
-            if tokens:
-                return [int(t) for t in tokens]
-        # Fallback for Android 6.0 (API 23) lacking pidof or differing ps flags.
+        # Prefer `ps` exact process-name matching (`<package>` or `<package>:<suffix>`) over `pidof`:
+        # Android 6.0 (API 23) ships a buggy `pidof` that can return every kernel/system PID (1, 2, ...).
         for ps_args in (("ps", "-A"), ("ps",)):
             ps_res = self.shell(*ps_args, timeout=15, check=False)
             if ps_res.returncode != 0:
                 continue
+            lines = (ps_res.stdout or "").splitlines()
+            if not lines:
+                continue
+            pid_col = 1
+            header_parts = lines[0].split()
+            if "PID" in header_parts:
+                pid_col = header_parts.index("PID")
+            elif len(lines) == 1:
+                continue
             pids = []
-            for line in (ps_res.stdout or "").splitlines():
+            for line in lines[1:]:
                 parts = line.split()
-                if len(parts) >= 2 and parts[-1] == package and parts[1].isdigit():
-                    pids.append(int(parts[1]))
+                if len(parts) <= pid_col + 1:
+                    continue
+                proc_name = parts[-1]
+                if proc_name != package and not proc_name.startswith(package + ":"):
+                    continue
+                if parts[pid_col].isdigit():
+                    pid = int(parts[pid_col])
+                    if pid > 1 and pid not in pids:
+                        pids.append(pid)
             if pids:
+                return pids
+        res = self.shell("pidof", package, timeout=10, check=False)
+        if res.returncode == 0:
+            tokens = [tok for tok in (res.stdout or "").strip().split() if tok.isdigit()]
+            pids = [int(t) for t in tokens]
+            if pids and 1 not in pids:
                 return pids
         return []
 
@@ -2255,6 +2273,40 @@ def run_self_tests() -> int:
             )
             self.assertEqual(tracked, {2502, 2600, 3199, 4100})
             self.assertEqual(live, {4100})
+
+        def test_find_pids_prefers_exact_ps_and_rejects_buggy_api23_pidof(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha.eink"
+            client = AdbClient("emulator-5554")
+            api23_ps_out = (
+                "USER     PID   PPID  VSIZE  RSS     WCHAN    PC        NAME\n"
+                "root      1     0     1234   567   SyS_epoll  00000000 S /init\n"
+                "u0_a58    2896  1231  900000 45000 futex_wait 00000000 S io.github.xjogger.mangaalpha.eink\n"
+                "u0_a58    2910  1231  800000 32000 futex_wait 00000000 S io.github.xjogger.mangaalpha.eink:worker\n"
+                "u0_a59    2999  1231  800000 32000 futex_wait 00000000 S io.github.xjogger.mangaalpha.eink.other\n"
+            )
+
+            def fake_shell_api23(*args, **kwargs):
+                if args == ("ps", "-A"):
+                    return subprocess.CompletedProcess(args, 1, "", "bad pid '-A'")
+                if args == ("ps",):
+                    return subprocess.CompletedProcess(args, 0, api23_ps_out, "")
+                if args[:1] == ("pidof",):
+                    return subprocess.CompletedProcess(args, 0, "1 2 3 4 2896\n", "")
+                return subprocess.CompletedProcess(args, 1, "", "")
+
+            client.shell = fake_shell_api23
+            self.assertEqual(client.find_pids(pkg), [2896, 2910])
+
+            # If `ps` yields nothing and buggy API 23 `pidof` dumps PID 1, must fail closed to [].
+            def fake_shell_buggy_pidof(*args, **kwargs):
+                if args[:1] == ("ps",):
+                    return subprocess.CompletedProcess(args, 1, "", "ps failed")
+                if args[:1] == ("pidof",):
+                    return subprocess.CompletedProcess(args, 0, "1 2 3 4 2896\n", "")
+                return subprocess.CompletedProcess(args, 1, "", "")
+
+            client.shell = fake_shell_buggy_pidof
+            self.assertEqual(client.find_pids(pkg), [])
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SmokeHelperTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
