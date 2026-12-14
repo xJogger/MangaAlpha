@@ -33,6 +33,7 @@ import argparse
 import copy
 import ctypes
 import functools
+import gc
 import hashlib
 import json
 import math
@@ -49,6 +50,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # Ensure sibling module `kaggle_train_bubble_micro_unet` is importable both locally (tools/) and on Colab (/content/).
 _THIS_DIR = Path(__file__).resolve().parent
@@ -3200,8 +3203,33 @@ if HAS_ML_DEPS:
 
         t_size = int(args.teacher_size)
         teacher = ConvNeXtV2TeacherFPN(in_chans=5, out_chans=3, fpn_dim=256, pretrained=True).to(device)
+        grad_ckpt_enabled = False
+        if hasattr(teacher.backbone, "set_grad_checkpointing"):
+            try:
+                teacher.backbone.set_grad_checkpointing(True)
+                grad_ckpt_enabled = True
+            except Exception as exc:
+                print(f"[WARN] Could not enable teacher grad checkpointing: {exc}", flush=True)
         n_params = sum(p.numel() for p in teacher.parameters())
-        print(f"==> [STAGE 1] Training ConvNeXt-V2-Base Teacher ({n_params / 1e6:.2f}M params) at {t_size}x{t_size}...", flush=True)
+        micro_bs = int(args.teacher_batch_size)
+        grad_accum = max(1, int(args.teacher_grad_accum))
+        gpu_desc = str(device)
+        if device.type == "cuda":
+            props = torch.cuda.get_device_properties(device)
+            vram_gb = props.total_memory / (1024.0 ** 3)
+            gpu_desc = f"{props.name} ({vram_gb:.1f} GiB)"
+            # Keep effective batch size = 32 while staying comfortably within VRAM on both A100 (40GB) and L4 (24GB).
+            if vram_gb >= 36.0:
+                micro_bs = min(micro_bs, 16)
+                grad_accum = max(1, 32 // max(1, micro_bs))
+            else:
+                micro_bs = min(micro_bs, 8)
+                grad_accum = max(1, 32 // max(1, micro_bs))
+        print(
+            f"==> [STAGE 1] Training ConvNeXt-V2-Base Teacher ({n_params / 1e6:.2f}M params) at {t_size}x{t_size} "
+            f"on {gpu_desc} (micro_bs={micro_bs}, grad_accum={grad_accum}, eff_bs={micro_bs * grad_accum}, grad_ckpt={grad_ckpt_enabled})...",
+            flush=True,
+        )
 
         train_ds = TeacherCleanDatasetV4(
             crisp_real_samples=stage0["crisp_train_samples"],
@@ -3222,13 +3250,6 @@ if HAS_ML_DEPS:
             seed=GOLD_VAL_SEED,
         )
 
-        micro_bs = int(args.teacher_batch_size)
-        grad_accum = max(1, int(args.teacher_grad_accum))
-        if device.type == "cuda":
-            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-            if vram_gb >= 36.0 and micro_bs < 32:
-                micro_bs = 32
-                grad_accum = 1
         nw_t = int(args.num_workers)
         loader_kw_t: Dict[str, Any] = {"prefetch_factor": 4, "persistent_workers": True} if nw_t > 0 else {}
         train_loader = DataLoader(
@@ -3372,6 +3393,10 @@ if HAS_ML_DEPS:
         }
         metrics_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"[OK] Saved Stage 1 Teacher checkpoint {ckpt_path} & metrics {metrics_path}", flush=True)
+        del teacher, optimizer, scheduler, train_loader, gold_loader
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         return ckpt_path, summary
 
     # --------------------------------------------------------------------------
@@ -3674,7 +3699,12 @@ if HAS_ML_DEPS:
         grid_x_t, grid_y_t = v3.get_grid_xy(t_size)
         use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
         amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-        bs_balloons = max(1, int(args.relabel_batch_size) // 3)
+        relabel_bs = int(args.relabel_batch_size)
+        if device.type == "cuda":
+            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
+            if vram_gb < 36.0:
+                relabel_bs = min(relabel_bs, 24)
+        bs_balloons = max(1, relabel_bs // 3)
 
         gate_a_pass_cnt = 0
         gate_b_pass_cnt = 0
@@ -3769,7 +3799,7 @@ if HAS_ML_DEPS:
             )
             if len(pending_meta) >= bs_balloons:
                 _flush_batch()
-            if (slot + 1) % 5000 == 0 or (slot + 1) == total_n:
+            if (slot + 1) % 2000 == 0 or (slot + 1) == total_n:
                 dt = time.time() - t0
                 rate = (slot + 1) / max(1e-3, dt)
                 print(
@@ -3780,6 +3810,10 @@ if HAS_ML_DEPS:
 
         _flush_batch()
         total_bytes = writer.close()
+        del teacher
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         elapsed = time.time() - t0
         meta = {
             "total_balloons": total_n,
@@ -4433,7 +4467,7 @@ if HAS_ML_DEPS:
         if bs <= 0:
             if device.type == "cuda":
                 vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-                bs = 48 if vram_gb >= 36.0 else (24 if vram_gb >= 20.0 else 16)
+                bs = 40 if vram_gb >= 36.0 else (20 if vram_gb >= 20.0 else 12)
             else:
                 bs = 8
 
@@ -4636,6 +4670,10 @@ if HAS_ML_DEPS:
         )
 
         export_info = export_mabm_v4_and_golden(ema_model, mabm_path, golden_path, assert_max_drift=0.015)
+        del model, ema_model, optimizer, scheduler, train_loader, val_loaders
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         student_summary = {
             "spec": spec.to_header_dict(),
             "input_size": spec.input_size,
