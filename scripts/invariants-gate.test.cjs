@@ -766,6 +766,41 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'toWorkerDetectorOptions must explicitly forward physicalEdgeMask'
   );
 
+  // Wave v4-2BF P0 gate: BubbleDetectionService must support 384/320/256 grids (forbid hardcoding only 320/256).
+  assert.match(
+    serviceCodeOnly,
+    /function\s+normalizeModelGridSize\s*\([^)]*\)[^{]*\{[\s\S]{0,160}?===\s*384\s*\?\s*384\s*:[\s\S]{0,80}?===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/,
+    'BubbleDetectionService.ts must define normalizeModelGridSize supporting 384, 320, and 256 (MABM_INPUT_SIZE)'
+  );
+  const readSquareRoiIdx = serviceCodeOnly.indexOf('function readSquareModelRoi(');
+  assert.ok(readSquareRoiIdx >= 0, 'BubbleDetectionService.ts must define readSquareModelRoi');
+  const readSquareRoiBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', readSquareRoiIdx));
+  assert.ok(readSquareRoiBlock, 'readSquareModelRoi must have balanced braces');
+  assert.match(
+    readSquareRoiBlock,
+    /\bnormalizeModelGridSize\s*\(\s*modelSize\s*\)/,
+    'readSquareModelRoi must resolve grid size via normalizeModelGridSize(modelSize) to support 384/320/256'
+  );
+  assert.equal(
+    /modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(readSquareRoiBlock),
+    false,
+    'readSquareModelRoi must not hardcode only 320/256 (drops arch=4 384x384)'
+  );
+  const renderStickerIdx = serviceCodeOnly.indexOf('function renderNaturalStickerForImage(');
+  assert.ok(renderStickerIdx >= 0, 'BubbleDetectionService.ts must export renderNaturalStickerForImage');
+  const renderStickerBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', renderStickerIdx));
+  assert.ok(renderStickerBlock, 'renderNaturalStickerForImage must have balanced braces');
+  assert.match(
+    renderStickerBlock,
+    /const\s+gridSize\s*=\s*normalizeModelGridSize\s*\(\s*roi\.modelSize\s*\)/,
+    'renderNaturalStickerForImage executePass must derive gridSize via normalizeModelGridSize(roi.modelSize) for 384/320/256'
+  );
+  assert.equal(
+    /roi\.modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(renderStickerBlock),
+    false,
+    'renderNaturalStickerForImage must not hardcode only 320/256 for gridSize'
+  );
+
   // NaturalBubbleStickerEngine must stay slimmed (zero duplicate TS BFS/EDT/Stage-3/GuidedFilter/box-blur).
   const stickerEngineRaw = fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8');
   const stickerEngineLines = stickerEngineRaw.split(/\r?\n/).length;
@@ -833,6 +868,22 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     stickerEngineSrc,
     /wasm\.buildMicroUNetInputRgbaV4\s*\([\s\S]{0,400}?wasm\.forwardV4\s*\(/,
     'renderNaturalBubbleSticker must route inChannels=5 / arch=4 models through buildMicroUNetInputRgbaV4 + forwardV4'
+  );
+  const manualCapsuleIdx = stickerEngineSrc.indexOf('function renderManualRoundedCapsuleSticker(');
+  assert.ok(manualCapsuleIdx >= 0, 'NaturalBubbleStickerEngine.ts must define renderManualRoundedCapsuleSticker');
+  const manualCapsuleBraceIdx = stickerEngineSrc.indexOf('{', manualCapsuleIdx);
+  const manualCapsuleSig = stickerEngineSrc.slice(manualCapsuleIdx, manualCapsuleBraceIdx);
+  const manualCapsuleBlock = extractBalancedBlockFrom(stickerEngineSrc, manualCapsuleBraceIdx);
+  assert.ok(manualCapsuleBlock, 'renderManualRoundedCapsuleSticker must have balanced braces');
+  assert.match(
+    manualCapsuleSig,
+    /\bprobNeckWall\b/,
+    'renderManualRoundedCapsuleSticker must accept probNeckWall parameter'
+  );
+  assert.match(
+    manualCapsuleBlock,
+    /return\s*\{[\s\S]*?\bprobNeckWall\b[\s\S]*?\}/,
+    'renderManualRoundedCapsuleSticker must preserve probNeckWall in its return payload so Worker probCache never overwrites it with null'
   );
 
   // Hardware/WASM SIMD admission gate in Types + QuickControl + Settings + Magnifier + SpinnerImage

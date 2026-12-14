@@ -100,7 +100,8 @@ MABM_HEADER_BYTES = 64
 ALLOWED_V4_INPUT_SIZES = (256, 320, 384)
 ALLOWED_V4_N_BOT = (1, 2, 3, 4)
 ALLOWED_V4_OUT_CHANNELS = (1, 2, 3)
-ALLOWED_V4_IN_CHANNELS = (4, 5)
+ALLOWED_V4_IN_CHANNELS = (5,)
+ALLOWED_V4_NUM_HEADS = (1, 2, 4, 8)
 ALLOWED_V4_QUANT_MODES = (0, 1)
 
 DEFAULT_V4_INPUT_SIZE = 384
@@ -169,6 +170,10 @@ def bot_dilations_for_n_bot_v4(n_bot: int) -> Tuple[int, ...]:
     return (1, 2, 4, 6)[: int(n_bot)]
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def validate_arch4_spec(
     input_size: int,
     c0: int,
@@ -184,28 +189,34 @@ def validate_arch4_spec(
     num_heads: int = DEFAULT_V4_NUM_HEADS,
     quant_mode: int = DEFAULT_V4_QUANT_MODE,
 ) -> None:
-    if input_size not in ALLOWED_V4_INPUT_SIZES or (input_size % 16) != 0:
+    if not _is_strict_int(input_size) or input_size not in ALLOWED_V4_INPUT_SIZES or (input_size % 16) != 0:
         raise ValueError(f"Invalid arch4 input_size={input_size}; allowed={ALLOWED_V4_INPUT_SIZES}")
-    for name, val in (("c0", c0), ("c1", c1), ("c2", c2), ("c3", c3), ("cb", cb), ("cr", cr)):
-        if not isinstance(val, int) or val <= 0 or (val % 2) != 0 or val > 1024:
-            raise ValueError(f"Invalid arch4 channel {name}={val}; must be positive even int <= 1024")
-    if n_bot not in ALLOWED_V4_N_BOT:
+    for name, val in (("c0", c0), ("c1", c1), ("c2", c2), ("c3", c3), ("cb", cb)):
+        if not _is_strict_int(val) or val < 8 or val > 512 or (val % 4) != 0:
+            raise ValueError(f"Invalid arch4 channel {name}={val}; must be a multiple of 4 in [8, 512]")
+    if not _is_strict_int(cr) or cr < 8 or cr > 128 or (cr % 4) != 0:
+        raise ValueError(f"Invalid arch4 channel cr={cr}; must be a multiple of 4 in [8, 128]")
+    if not _is_strict_int(n_bot) or n_bot not in ALLOWED_V4_N_BOT:
         raise ValueError(f"Invalid arch4 n_bot={n_bot}; allowed={ALLOWED_V4_N_BOT}")
-    if out_channels not in ALLOWED_V4_OUT_CHANNELS:
+    if not _is_strict_int(out_channels) or out_channels not in ALLOWED_V4_OUT_CHANNELS:
         raise ValueError(f"Invalid arch4 out_channels={out_channels}; allowed={ALLOWED_V4_OUT_CHANNELS}")
-    if in_channels not in ALLOWED_V4_IN_CHANNELS:
+    if not _is_strict_int(in_channels) or in_channels not in ALLOWED_V4_IN_CHANNELS:
         raise ValueError(f"Invalid arch4 in_channels={in_channels}; allowed={ALLOWED_V4_IN_CHANNELS}")
-    if not isinstance(d_attn, int) or d_attn < 0 or d_attn > 512:
+    if not _is_strict_int(d_attn) or d_attn < 0:
         raise ValueError(f"Invalid arch4 d_attn={d_attn}")
-    if d_attn > 0:
-        if (d_attn % 4) != 0:
-            raise ValueError(f"Invalid arch4 d_attn={d_attn}; must be divisible by 4 for 2D SinCos PosEmbed")
-        if not isinstance(num_heads, int) or num_heads <= 0 or (d_attn % num_heads) != 0:
-            raise ValueError(f"Invalid arch4 num_heads={num_heads} for d_attn={d_attn}")
+    if not _is_strict_int(num_heads):
+        raise ValueError(f"Invalid arch4 num_heads={num_heads}")
+    if d_attn == 0:
+        if num_heads != 0:
+            raise ValueError(f"Invalid arch4 num_heads={num_heads}; must be 0 when d_attn=0")
     else:
-        if not isinstance(num_heads, int) or num_heads < 0:
-            raise ValueError(f"Invalid arch4 num_heads={num_heads}")
-    if quant_mode not in ALLOWED_V4_QUANT_MODES:
+        if d_attn < 16 or d_attn > 128 or (d_attn % 4) != 0:
+            raise ValueError(f"Invalid arch4 d_attn={d_attn}; must be 0 or a multiple of 4 in [16, 128]")
+        if num_heads not in ALLOWED_V4_NUM_HEADS or (d_attn % num_heads) != 0:
+            raise ValueError(
+                f"Invalid arch4 num_heads={num_heads} for d_attn={d_attn}; allowed={ALLOWED_V4_NUM_HEADS} dividing d_attn"
+            )
+    if not _is_strict_int(quant_mode) or quant_mode not in ALLOWED_V4_QUANT_MODES:
         raise ValueError(f"Invalid arch4 quant_mode={quant_mode}; allowed={ALLOWED_V4_QUANT_MODES}")
 
 
@@ -398,11 +409,11 @@ class Arch4Spec:
 def parse_channels_csv_v4(spec_str: str) -> Tuple[int, int, int, int, int]:
     parts = [p.strip() for p in spec_str.split(",") if p.strip()]
     if len(parts) != 5:
-        raise ValueError(f"--channels must have 5 comma-separated even ints, got: {spec_str!r}")
+        raise ValueError(f"--channels must have 5 comma-separated multiples of 4 in [8, 512], got: {spec_str!r}")
     vals = tuple(int(p) for p in parts)
     for v in vals:
-        if v <= 0 or (v % 2) != 0 or v > 1024:
-            raise ValueError(f"Every channel in --channels must be a positive even int <= 1024, got: {vals}")
+        if v < 8 or v > 512 or (v % 4) != 0:
+            raise ValueError(f"Every channel in --channels must be a multiple of 4 in [8, 512], got: {vals}")
     return vals  # type: ignore[return-value]
 
 
@@ -1470,7 +1481,13 @@ if HAS_ML_DEPS:
 
         def __init__(self, cb: int = 320, d_attn: int = 64, num_heads: int = 4):
             super().__init__()
-            if d_attn <= 0 or (d_attn % 4) != 0 or (d_attn % num_heads) != 0:
+            if (
+                d_attn < 16
+                or d_attn > 128
+                or (d_attn % 4) != 0
+                or num_heads not in ALLOWED_V4_NUM_HEADS
+                or (d_attn % num_heads) != 0
+            ):
                 raise ValueError(f"Invalid TinyBottleneckMHSA(cb={cb}, d_attn={d_attn}, num_heads={num_heads})")
             self.cb = int(cb)
             self.d_attn = int(d_attn)
@@ -4999,7 +5016,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-channels", type=int, default=DEFAULT_V4_OUT_CHANNELS, choices=ALLOWED_V4_OUT_CHANNELS)
     p.add_argument("--in-channels", type=int, default=DEFAULT_V4_IN_CHANNELS, choices=ALLOWED_V4_IN_CHANNELS)
     p.add_argument("--d-attn", type=int, default=DEFAULT_V4_D_ATTN)
-    p.add_argument("--num-heads", type=int, default=DEFAULT_V4_NUM_HEADS)
+    p.add_argument(
+        "--num-heads",
+        type=int,
+        default=None,
+        help=f"Attention heads (defaults to {DEFAULT_V4_NUM_HEADS} when --d-attn > 0, or 0 when --d-attn 0)",
+    )
     p.add_argument("--quant-mode", type=int, default=DEFAULT_V4_QUANT_MODE, choices=ALLOWED_V4_QUANT_MODES)
     p.add_argument("--teacher-size", type=int, default=DEFAULT_TEACHER_SIZE)
     p.add_argument("--teacher-epochs", type=int, default=DEFAULT_TEACHER_EPOCHS)
@@ -5022,6 +5044,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--student-mabm", default="")
     p.add_argument("--selftest-only", action="store_true")
     return p
+
+
+def arch4_spec_from_args(args: argparse.Namespace) -> Arch4Spec:
+    c0, c1, c2, c3, cb = parse_channels_csv_v4(args.channels)
+    d_attn = int(args.d_attn)
+    if args.num_heads is None:
+        num_heads = 0 if d_attn == 0 else DEFAULT_V4_NUM_HEADS
+    else:
+        num_heads = int(args.num_heads)
+    return Arch4Spec(
+        input_size=int(args.input_size),
+        c0=c0,
+        c1=c1,
+        c2=c2,
+        c3=c3,
+        cb=cb,
+        n_bot=int(args.n_bot),
+        cr=int(args.cr),
+        out_channels=int(args.out_channels),
+        in_channels=int(args.in_channels),
+        d_attn=d_attn,
+        num_heads=num_heads,
+        quant_mode=int(args.quant_mode),
+    )
 
 
 def run_local_selftest_v4() -> int:
@@ -5086,22 +5132,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cpp_ch4_ready = _load_geodesic_ch4_cpp_lib() is not None
     print(f"==> [INIT] OpenCV threads=0, C++17 ch4 geodesic shared lib ready={cpp_ch4_ready}", flush=True)
 
-    c0, c1, c2, c3, cb = parse_channels_csv_v4(args.channels)
-    spec = Arch4Spec(
-        input_size=int(args.input_size),
-        c0=c0,
-        c1=c1,
-        c2=c2,
-        c3=c3,
-        cb=cb,
-        n_bot=int(args.n_bot),
-        cr=int(args.cr),
-        out_channels=int(args.out_channels),
-        in_channels=int(args.in_channels),
-        d_attn=int(args.d_attn),
-        num_heads=int(args.num_heads),
-        quant_mode=int(args.quant_mode),
-    )
+    spec = arch4_spec_from_args(args)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"==> [INIT] BubbleMicroUNet v4 pipeline stage={args.stage} device={device} spec={spec.to_header_dict()}", flush=True)

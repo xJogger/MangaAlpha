@@ -141,6 +141,162 @@ class TestArch4BinaryAndMathContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             v4.Arch4Spec(quant_mode=2)
 
+    def test_arch4_spec_strict_bounds_parity_with_cpp_ts_and_cli(self) -> None:
+        # Positive boundary checks matching bubbleComputeArch4ParamCounts & computeArch4MabmParamCounts
+        for inp_sz in (256, 320, 384):
+            s = v4.Arch4Spec(input_size=inp_sz)
+            self.assertEqual(s.input_size, inp_sz)
+        for n_bot in (1, 2, 3, 4):
+            self.assertEqual(v4.Arch4Spec(n_bot=n_bot).n_bot, n_bot)
+        for out_ch in (1, 2, 3):
+            self.assertEqual(v4.Arch4Spec(out_channels=out_ch).out_channels, out_ch)
+        for quant_mode in (0, 1):
+            self.assertEqual(v4.Arch4Spec(quant_mode=quant_mode).quant_mode, quant_mode)
+        self.assertEqual(
+            v4.Arch4Spec(c0=8, c1=512, c2=16, c3=24, cb=32, cr=8, d_attn=16, num_heads=1).channels,
+            (8, 512, 16, 24, 32),
+        )
+        self.assertEqual(
+            v4.Arch4Spec(cr=128, d_attn=128, num_heads=8).d_attn,
+            128,
+        )
+        for heads in (1, 2, 4, 8):
+            self.assertEqual(v4.Arch4Spec(d_attn=16, num_heads=heads).num_heads, heads)
+        self.assertEqual(v4.Arch4Spec(d_attn=0, num_heads=0).num_heads, 0)
+        self.assertEqual(v4.parse_channels_csv_v4("8,16,32,64,512"), (8, 16, 32, 64, 512))
+
+        # Negative checks: input_size, channels, cr, n_bot, out_channels, in_channels, d_attn, num_heads, quant_mode
+        invalid_kwargs_cases = [
+            {"input_size": 192},
+            {"input_size": 240},
+            {"input_size": 272},
+            {"input_size": 512},
+            # Main channels must be multiples of 4 in [8, 512]
+            {"c0": 4},
+            {"c0": 10},
+            {"c0": 18},
+            {"c0": 516},
+            {"c1": 6},
+            {"c2": 14},
+            {"c3": 520},
+            {"cb": 1024},
+            # cr must be a multiple of 4 in [8, 128]
+            {"cr": 4},
+            {"cr": 10},
+            {"cr": 14},
+            {"cr": 132},
+            {"cr": 256},
+            # n_bot in {1, 2, 3, 4}
+            {"n_bot": 0},
+            {"n_bot": 5},
+            # out_channels in {1, 2, 3}
+            {"out_channels": 0},
+            {"out_channels": 4},
+            # in_channels strictly == 5 (4 must now be rejected!)
+            {"in_channels": 4},
+            {"in_channels": 3},
+            {"in_channels": 6},
+            # d_attn == 0 requires num_heads == 0
+            {"d_attn": 0, "num_heads": 4},
+            {"d_attn": 0, "num_heads": 1},
+            {"d_attn": 0, "num_heads": 2},
+            {"d_attn": 0, "num_heads": -1},
+            # d_attn > 0 requires d_attn in [16, 128], multiple of 4, num_heads in {1, 2, 4, 8}, d_attn % num_heads == 0
+            {"d_attn": -4, "num_heads": 4},
+            {"d_attn": 8, "num_heads": 4},
+            {"d_attn": 12, "num_heads": 4},
+            {"d_attn": 18, "num_heads": 2},
+            {"d_attn": 132, "num_heads": 4},
+            {"d_attn": 256, "num_heads": 4},
+            {"d_attn": 64, "num_heads": 0},
+            {"d_attn": 64, "num_heads": 3},
+            {"d_attn": 48, "num_heads": 6},
+            {"d_attn": 64, "num_heads": 16},
+            {"d_attn": 20, "num_heads": 8},
+            # quant_mode in {0, 1}
+            {"quant_mode": -1},
+            {"quant_mode": 2},
+            # bool is a subclass of int in Python and must not sneak through
+            {"n_bot": True},
+            {"quant_mode": False},
+        ]
+        for bad_kw in invalid_kwargs_cases:
+            with self.subTest(bad_kw=bad_kw):
+                with self.assertRaises(ValueError):
+                    v4.Arch4Spec(**bad_kw)
+
+        # parse_channels_csv_v4 negative cases
+        for bad_csv in ("4,32,64,128,320", "10,32,64,128,320", "20,32,64,128,516", "20,32,64,128"):
+            with self.subTest(bad_csv=bad_csv):
+                with self.assertRaises(ValueError):
+                    v4.parse_channels_csv_v4(bad_csv)
+
+        # parse_mabm_v4_header must reject crafted raw 64B headers violating strict C++/TS bounds
+        def _pack_raw_header(
+            inp_sz: int = 384,
+            c0: int = 20,
+            cr: int = 24,
+            in_ch: int = 5,
+            d_attn: int = 64,
+            num_heads: int = 4,
+            quant_mode: int = 1,
+        ) -> bytes:
+            return struct.pack(
+                "<4sIIIIII8H4HI8x",
+                b"MABM",
+                2,
+                4,
+                inp_sz,
+                1,
+                1,
+                0,
+                c0,
+                32,
+                64,
+                128,
+                320,
+                3,
+                cr,
+                3,
+                in_ch,
+                d_attn,
+                num_heads,
+                quant_mode,
+                1,
+            )
+
+        for raw_hdr in (
+            _pack_raw_header(in_ch=4),
+            _pack_raw_header(d_attn=0, num_heads=4),
+            _pack_raw_header(c0=18),
+            _pack_raw_header(cr=132),
+            _pack_raw_header(d_attn=8, num_heads=4),
+            _pack_raw_header(d_attn=256, num_heads=4),
+            _pack_raw_header(d_attn=64, num_heads=16),
+        ):
+            with self.assertRaises(ValueError):
+                v4.parse_mabm_v4_header(raw_hdr)
+
+        # CLI arch4_spec_from_args: --d-attn 0 normalizes omitted --num-heads to 0, but explicit --num-heads 4 fails!
+        parser = v4.build_arg_parser()
+        default_spec = v4.arch4_spec_from_args(parser.parse_args([]))
+        self.assertEqual((default_spec.d_attn, default_spec.num_heads, default_spec.in_channels), (64, 4, 5))
+
+        no_attn_auto = v4.arch4_spec_from_args(parser.parse_args(["--d-attn", "0"]))
+        self.assertEqual((no_attn_auto.d_attn, no_attn_auto.num_heads), (0, 0))
+
+        no_attn_explicit = v4.arch4_spec_from_args(parser.parse_args(["--d-attn", "0", "--num-heads", "0"]))
+        self.assertEqual((no_attn_explicit.d_attn, no_attn_explicit.num_heads), (0, 0))
+
+        with self.assertRaises(ValueError):
+            v4.arch4_spec_from_args(parser.parse_args(["--d-attn", "0", "--num-heads", "4"]))
+        with self.assertRaises(ValueError):
+            v4.arch4_spec_from_args(parser.parse_args(["--d-attn", "256"]))
+        with self.assertRaises(ValueError):
+            v4.arch4_spec_from_args(parser.parse_args(["--channels", "18,32,64,128,320"]))
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--in-channels", "4"])
+
     def test_w8a32_per_channel_quantization_invariants(self) -> None:
         rows = [
             [0.0, 0.0, 0.0, 0.0],

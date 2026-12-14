@@ -6594,3 +6594,473 @@ test('v4.5.0 Wave v4-2B: 384x384 input falling back to classic 256x256 (unloaded
   wasmFresh.freeModel();
   assert.equal(wasmFresh.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after arch=4 384px tests');
 });
+
+test('v4.5.0 Wave v4-2BF P0: BubbleDetectionService samples 384x384 ROI (589,824 B) and scales Worker crash fallback tap coordinates by 256/384', async () => {
+  const { MABM_HEADER_BYTES, computeArch4MabmParamCounts } = await typesPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+  const {
+    getLoadedBubbleModelHeader,
+    loadBubbleModelAsset,
+    resetBubbleModelAssetLoaderForTests,
+  } = await loaderPromise;
+  const {
+    clearBubbleDetectionCache,
+    normalizeModelGridSize,
+    renderNaturalStickerForImage,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+  const { computeNaturalStickerRoi } = await stickerPromise;
+
+  assert.equal(normalizeModelGridSize(384), 384);
+  assert.equal(normalizeModelGridSize(320), 320);
+  assert.equal(normalizeModelGridSize(256), 256);
+  assert.equal(normalizeModelGridSize(undefined), 256);
+  assert.equal(normalizeModelGridSize(128), 256);
+
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+  const wasmFresh = await instantiateBubbleCoreWasmFromBytes(wasmBytes);
+
+  // Build valid synthetic arch=4 W8A32 384x384 .mabm asset for BubbleModelAssetLoader.
+  const spec = computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1);
+  assert.ok(spec);
+  const v4Buf = new Uint8Array(spec.fileBytes);
+  v4Buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+  const view = new DataView(v4Buf.buffer);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, 4, true);
+  view.setUint32(12, 384, true);
+  view.setUint32(16, spec.weightCount, true);
+  view.setUint32(20, spec.biasCount, true);
+  view.setUint16(28, 20, true);
+  view.setUint16(30, 32, true);
+  view.setUint16(32, 64, true);
+  view.setUint16(34, 128, true);
+  view.setUint16(36, 320, true);
+  view.setUint16(38, 3, true);
+  view.setUint16(40, 24, true);
+  view.setUint16(42, 3, true);
+  view.setUint16(44, 5, true);
+  view.setUint16(46, 64, true);
+  view.setUint16(48, 4, true);
+  view.setUint16(50, 1, true);
+  view.setUint32(52, spec.scaleCount, true);
+  view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
+
+  const page = bubbleImage();
+  const bubbleRect = { x: 100, y: 85, w: 200, h: 150 };
+  // Off-center tap near bottom-right inside bubble so 384-space tapModelX (~269.2) > 256!
+  // Without 256/384 scaling, unscaled coordinates would exceed [0, 255] and miss the bubble interior.
+  const tapPoint = { x: 285, y: 225 };
+  const expectedRoi384 = computeNaturalStickerRoi(bubbleRect, page.width, page.height, tapPoint, 1.48, 384);
+  assert.equal(expectedRoi384.modelSize, 384);
+  assert.ok(
+    expectedRoi384.tapModelX > 256,
+    `expected off-center 384-space tapModelX > 256, got ${expectedRoi384.tapModelX}`,
+  );
+  const expectedFallbackTapX = expectedRoi384.tapModelX * (256 / 384);
+  const expectedFallbackTapY = expectedRoi384.tapModelY * (256 / 384);
+
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  const restoreHardware = installMockHardwareGlobals();
+
+  const sampledCanvasSizes = [];
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      const state = { width: 0, height: 0, buf: null };
+      return {
+        get width() {
+          return state.width;
+        },
+        set width(v) {
+          state.width = v;
+          state.buf = state.width > 0 && state.height > 0 ? new Uint8ClampedArray(state.width * state.height * 4) : null;
+        },
+        get height() {
+          return state.height;
+        },
+        set height(v) {
+          state.height = v;
+          state.buf = state.width > 0 && state.height > 0 ? new Uint8ClampedArray(state.width * state.height * 4) : null;
+        },
+        getContext() {
+          return {
+            fillStyle: '#ffffff',
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            fillRect(x, y, w, h) {
+              if (!state.buf) return;
+              const v = this.fillStyle === '#ffffff' ? 255 : 0;
+              for (let yy = Math.max(0, y); yy < Math.min(state.height, y + h); yy += 1) {
+                for (let xx = Math.max(0, x); xx < Math.min(state.width, x + w); xx += 1) {
+                  const p = (yy * state.width + xx) * 4;
+                  state.buf[p] = v;
+                  state.buf[p + 1] = v;
+                  state.buf[p + 2] = v;
+                  state.buf[p + 3] = 255;
+                }
+              }
+            },
+            drawImage(_srcObj, sx, sy, sw, sh, dx, dy, dw, dh) {
+              if (!state.buf) return;
+              const dx0 = Math.max(0, Math.floor(dx));
+              const dy0 = Math.max(0, Math.floor(dy));
+              const dx1 = Math.min(state.width, Math.ceil(dx + dw));
+              const dy1 = Math.min(state.height, Math.ceil(dy + dh));
+              for (let y = dy0; y < dy1; y += 1) {
+                const srcY = Math.max(0, Math.min(page.height - 1, Math.floor(sy + ((y - dy + 0.5) / Math.max(1e-6, dh)) * sh)));
+                for (let x = dx0; x < dx1; x += 1) {
+                  const srcX = Math.max(0, Math.min(page.width - 1, Math.floor(sx + ((x - dx + 0.5) / Math.max(1e-6, dw)) * sw)));
+                  const sp = (srcY * page.width + srcX) * 4;
+                  const dp = (y * state.width + x) * 4;
+                  state.buf[dp] = page.rgba[sp];
+                  state.buf[dp + 1] = page.rgba[sp + 1];
+                  state.buf[dp + 2] = page.rgba[sp + 2];
+                  state.buf[dp + 3] = 255;
+                }
+              }
+            },
+            getImageData(_x, _y, w, h) {
+              sampledCanvasSizes.push({ w, h });
+              return { data: state.buf ? new Uint8ClampedArray(state.buf) : new Uint8ClampedArray(w * h * 4) };
+            },
+          };
+        },
+      };
+    },
+  };
+  globalThis.window = {
+    location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/manga/1/chapter/1' },
+    innerWidth: 1200,
+    innerHeight: 800,
+  };
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.endsWith('/models/bubble_micro_unet_v2.mabm')) {
+      return { ok: true, arrayBuffer: async () => v4Buf.slice().buffer };
+    }
+    if (s.endsWith('/models/bubble_core.wasm')) {
+      return { ok: true, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) };
+    }
+    return { ok: false, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+
+  const img = {
+    complete: true,
+    naturalWidth: page.width,
+    naturalHeight: page.height,
+    src: 'blob:test-v4-384-page',
+    currentSrc: 'blob:test-v4-384-page',
+    dataset: { readerPageSrc: '/pages/v4-384' },
+    getAttribute: (k) => (k === 'src' ? 'blob:test-v4-384-page' : null),
+  };
+
+  try {
+    resetBubbleModelAssetLoaderForTests();
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    const loadedBytes = await loadBubbleModelAsset();
+    assert.ok(loadedBytes, 'synthetic arch=4 384x384 .mabm must pass BubbleModelAssetLoader validation');
+    assert.equal(getLoadedBubbleModelHeader()?.archId, 4);
+    assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
+
+    // 1. Worker primary path: must sample 384x384 (589,824 B) modelRgbaBuffer and send |384| cacheKey + 384 ROI.
+    const workerRequests = [];
+    globalThis.Worker = class Inspect384Worker {
+      postMessage(msg) {
+        if (msg?.type === 'renderSticker') {
+          workerRequests.push({
+            cacheKey: msg.cacheKey,
+            modelByteLength: msg.modelRgbaBuffer.byteLength,
+            roi: { ...msg.roi },
+          });
+          setTimeout(() => {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                sticker: {
+                  rgbaBuffer: new Uint8ClampedArray(16 * 16 * 4).buffer,
+                  width: 16,
+                  height: 16,
+                  tightWidth: 12,
+                  tightHeight: 12,
+                  padLeft: 2,
+                  padTop: 2,
+                  padRight: 2,
+                  padBottom: 2,
+                  tightNaturalRect: bubbleRect,
+                  usedNeuralModel: true,
+                },
+              },
+            });
+          }, 0);
+        }
+      }
+      terminate() {}
+    };
+
+    const workerSticker = await renderNaturalStickerForImage(img, {
+      bubbleRect,
+      tapPoint,
+      bubbleKind: 'white',
+      targetPixelScale: 1.0,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.ok(workerSticker, '384x384 Worker sticker path must succeed');
+    assert.equal(workerRequests.length, 1);
+    assert.equal(
+      workerRequests[0].modelByteLength,
+      384 * 384 * 4,
+      `BubbleDetectionService must send 384x384x4 = 589,824 B modelRgbaBuffer, got ${workerRequests[0].modelByteLength}`,
+    );
+    assert.equal(workerRequests[0].roi.modelSize, 384);
+    assert.ok(
+      workerRequests[0].cacheKey.includes('|384|'),
+      `cacheKey must encode gridSize=384, got ${workerRequests[0].cacheKey}`,
+    );
+    assert.ok(Math.abs(workerRequests[0].roi.tapModelX - expectedRoi384.tapModelX) < 1e-4);
+    assert.ok(Math.abs(workerRequests[0].roi.tapModelY - expectedRoi384.tapModelY) < 1e-4);
+    assert.ok(
+      sampledCanvasSizes.some((s) => s.w === 384 && s.h === 384),
+      `readSquareModelRoi must sample a 384x384 canvas, got ${JSON.stringify(sampledCanvasSizes)}`,
+    );
+
+    // 2. Worker transient crash -> main-thread fallback: must re-sample 256x256 and scale tapModelX/Y by 256/384!
+    clearBubbleDetectionCache();
+    const crashSeenRequests = [];
+    globalThis.Worker = class Crashing384Worker {
+      postMessage(msg) {
+        if (msg?.type === 'renderSticker') {
+          crashSeenRequests.push({
+            modelByteLength: msg.modelRgbaBuffer.byteLength,
+            roiModelSize: msg.roi.modelSize,
+          });
+          setTimeout(() => this.onerror?.({ message: 'simulated transient worker crash on 384 pass' }), 0);
+        }
+      }
+      terminate() {}
+    };
+
+    const observedClassicCalls = [];
+    const observedStage3Calls = [];
+    const spiedWasm = Object.create(wasmFresh);
+    spiedWasm.classicFallbackMaskClipped = (modelRgba, tapX, tapY, validBounds, invertLuma) => {
+      observedClassicCalls.push({ byteLength: modelRgba.byteLength, tapX, tapY });
+      return wasmFresh.classicFallbackMaskClipped(modelRgba, tapX, tapY, validBounds, invertLuma);
+    };
+    spiedWasm.extractTightBubbleBoundsClipped = (params) => {
+      observedStage3Calls.push({ size: params.size, tapX: params.tapX, tapY: params.tapY });
+      return wasmFresh.extractTightBubbleBoundsClipped(params);
+    };
+    setMainThreadWasmForTests(spiedWasm);
+
+    const fallbackSticker = await renderNaturalStickerForImage(img, {
+      bubbleRect,
+      tapPoint,
+      bubbleKind: 'white',
+      targetPixelScale: 1.0,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.equal(crashSeenRequests.length, 1);
+    assert.equal(crashSeenRequests[0].modelByteLength, 384 * 384 * 4);
+    assert.equal(crashSeenRequests[0].roiModelSize, 384);
+    assert.ok(fallbackSticker, 'Worker transient crash on 384px ROI must succeed via main-thread 256px fallback');
+    assert.ok(observedClassicCalls.length >= 1, 'main-thread fallback must invoke classicFallbackMaskClipped');
+    assert.equal(observedClassicCalls[0].byteLength, 256 * 256 * 4, 'fallback modelRgba must be 256x256x4');
+    assert.ok(
+      Math.abs(observedClassicCalls[0].tapX - expectedFallbackTapX) < 1e-3,
+      `fallback tapModelX must be scaled by 256/384 (${expectedFallbackTapX.toFixed(3)}), got ${observedClassicCalls[0].tapX}`,
+    );
+    assert.ok(
+      Math.abs(observedClassicCalls[0].tapY - expectedFallbackTapY) < 1e-3,
+      `fallback tapModelY must be scaled by 256/384 (${expectedFallbackTapY.toFixed(3)}), got ${observedClassicCalls[0].tapY}`,
+    );
+    assert.ok(observedStage3Calls.length >= 1);
+    assert.equal(observedStage3Calls[0].size, 256);
+    assert.ok(Math.abs(observedStage3Calls[0].tapX - expectedFallbackTapX) < 1e-3);
+    assert.ok(Math.abs(observedStage3Calls[0].tapY - expectedFallbackTapY) < 1e-3);
+    assert.ok(
+      iou(fallbackSticker.tightNaturalRect, bubbleRect) > 0.70,
+      `Worker crash 384->256 fallback rect skewed: ${JSON.stringify(fallbackSticker.tightNaturalRect)} vs ${JSON.stringify(bubbleRect)}`,
+    );
+  } finally {
+    clearBubbleDetectionCache();
+    setMainThreadWasmForTests(null);
+    resetBubbleModelAssetLoaderForTests();
+    resetBubbleSessionCircuitBreakerForTests();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+    restoreHardware();
+    wasmFresh.freeArena();
+    wasmFresh.freeModel();
+    assert.equal(wasmFresh.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after Wave v4-2BF P0 test');
+  }
+});
+
+test('v4.5.0 Wave v4-2BF Nit: renderManualRoundedCapsuleSticker preserves probNeckWall so Worker probCache never poisons subsequent normal clicks', async () => {
+  const { MABM_HEADER_BYTES, computeArch4MabmParamCounts } = await typesPromise;
+  const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
+  const { renderNaturalBubbleSticker } = await stickerPromise;
+
+  const S = 384;
+  const wasmFresh = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
+  const spec = computeArch4MabmParamCounts(20, 32, 64, 128, 320, 3, 24, 3, 5, 64, 4, 1);
+  assert.ok(spec);
+  const v4Buf = new Uint8Array(spec.fileBytes);
+  v4Buf.set([0x4d, 0x41, 0x42, 0x4d], 0);
+  const view = new DataView(v4Buf.buffer);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, 4, true);
+  view.setUint32(12, S, true);
+  view.setUint32(16, spec.weightCount, true);
+  view.setUint32(20, spec.biasCount, true);
+  view.setUint16(28, 20, true);
+  view.setUint16(30, 32, true);
+  view.setUint16(32, 64, true);
+  view.setUint16(34, 128, true);
+  view.setUint16(36, 320, true);
+  view.setUint16(38, 3, true);
+  view.setUint16(40, 24, true);
+  view.setUint16(42, 3, true);
+  view.setUint16(44, 5, true);
+  view.setUint16(46, 64, true);
+  view.setUint16(48, 4, true);
+  view.setUint16(50, 1, true);
+  view.setUint32(52, spec.scaleCount, true);
+  view.setUint32(24, wasmFresh.crc32(v4Buf.subarray(MABM_HEADER_BYTES)) >>> 0, true);
+  assert.equal(wasmFresh.loadModel(v4Buf).loaded, true);
+
+  // Synthetic 45-degree touching bubble pair separated ONLY by semantic probNeckWall along x + y == 384.
+  const guideRgba = new Uint8ClampedArray(S * S * 4).fill(255);
+  const probSticker = new Float32Array(S * S);
+  const probOwnRim = new Float32Array(S * S);
+  const probNeckWall = new Float32Array(S * S);
+  const c1 = { x: 132, y: 132, r: 72 };
+  const c2 = { x: 252, y: 252, r: 72 };
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const d1 = Math.hypot(x - c1.x, y - c1.y);
+      const d2 = Math.hypot(x - c2.x, y - c2.y);
+      const inB1 = d1 <= c1.r;
+      const inB2 = d2 <= c2.r;
+      const inNeckBridge = Math.abs(x - y) <= 18 && x >= 164 && x <= 220 && y >= 164 && y <= 220;
+      const idx = y * S + x;
+      if (inB1 || inB2 || inNeckBridge) probSticker[idx] = 0.96;
+      if ((Math.abs(d1 - c1.r) <= 3 && !inNeckBridge) || (Math.abs(d2 - c2.r) <= 3 && !inNeckBridge)) {
+        const p = idx * 4;
+        guideRgba[p] = 15;
+        guideRgba[p + 1] = 15;
+        guideRgba[p + 2] = 15;
+        if (Math.abs(d1 - c1.r) <= 3) probOwnRim[idx] = 0.9;
+      }
+      if (Math.abs(x + y - 384) <= 3 && x >= 150 && x <= 234 && y >= 150 && y <= 234) {
+        probNeckWall[idx] = 0.92;
+      }
+    }
+  }
+
+  const roi = {
+    roiX: 0,
+    roiY: 0,
+    roiSpan: S,
+    hdX: 0,
+    hdY: 0,
+    hdW: S,
+    hdH: S,
+    tapModelX: c1.x,
+    tapModelY: c1.y,
+    modelSize: S,
+    pageWidth: S,
+    pageHeight: S,
+  };
+
+  // Step 1: Force Stage-3 rejection with allowManualFallback=true so renderManualRoundedCapsuleSticker runs.
+  const manualFallbackWasm = Object.create(wasmFresh);
+  manualFallbackWasm.forwardV4 = () => ({
+    sticker: probSticker,
+    ownRim: probOwnRim,
+    neckWall: probNeckWall,
+    size: S,
+    inChannels: 5,
+    outChannels: 3,
+  });
+  manualFallbackWasm.extractTightBoundsV4 = () => null;
+
+  const manualOut = renderNaturalBubbleSticker(
+    {
+      modelRgba: guideRgba,
+      hdRgba: guideRgba,
+      hdPixelWidth: S,
+      hdPixelHeight: S,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+      allowManualFallback: true,
+    },
+    manualFallbackWasm,
+  );
+  assert.ok(manualOut, 'manual rounded-capsule fallback must return a rendered sticker');
+  assert.equal(manualOut.usedNeuralModel, true);
+  assert.equal(manualOut.gridSize, S);
+  assert.equal(manualOut.probSticker, probSticker);
+  assert.equal(manualOut.probRim, probOwnRim);
+  assert.equal(
+    manualOut.probNeckWall,
+    probNeckWall,
+    'renderManualRoundedCapsuleSticker must preserve probNeckWall in its output',
+  );
+
+  // Step 2: Simulate BubbleDetectorWorker.putCachedProb -> subsequent normal click hitting the SAME cacheKey.
+  // If manualOut.probNeckWall were missing (undefined -> null), bubble 1 would leak across the neck into bubble 2!
+  const cachedWasm = Object.create(wasmFresh);
+  cachedWasm.forwardV4 = () => {
+    throw new Error('forwardV4 must not be re-invoked when cachedProbSticker hits');
+  };
+  let receivedCachedNeckWall = null;
+  cachedWasm.extractTightBoundsV4 = (params) => {
+    receivedCachedNeckWall = params.probNeckWall;
+    return wasmFresh.extractTightBoundsV4(params);
+  };
+
+  const normalOut = renderNaturalBubbleSticker(
+    {
+      modelRgba: guideRgba,
+      hdRgba: guideRgba,
+      hdPixelWidth: S,
+      hdPixelHeight: S,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+      allowManualFallback: false,
+      cachedProbSticker: manualOut.probSticker,
+      cachedProbRim: manualOut.probRim,
+      cachedProbNeckWall: manualOut.probNeckWall ?? null,
+      cachedGridSize: manualOut.gridSize,
+      cachedUsedNeural: manualOut.usedNeuralModel,
+    },
+    cachedWasm,
+  );
+  assert.ok(normalOut, 'subsequent normal click reusing cached probabilities must succeed');
+  assert.equal(receivedCachedNeckWall, probNeckWall, 'cached probNeckWall must reach extractTightBoundsV4 intact');
+  assert.equal(normalOut.probNeckWall, probNeckWall);
+  assert.equal(
+    normalOut.cleanedSticker[c2.y * S + c2.x],
+    0,
+    'subsequent normal click must cut cleanly at the 45-degree neck with zero leak into bubble 2',
+  );
+  assert.ok(
+    normalOut.tightNaturalRect.x + normalOut.tightNaturalRect.w <= 220 &&
+      normalOut.tightNaturalRect.y + normalOut.tightNaturalRect.h <= 220,
+    `tightNaturalRect must stay isolated to bubble 1, got ${JSON.stringify(normalOut.tightNaturalRect)}`,
+  );
+
+  wasmFresh.freeArena();
+  wasmFresh.freeModel();
+  assert.equal(wasmFresh.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after Wave v4-2BF Nit test');
+});

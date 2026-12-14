@@ -688,6 +688,7 @@ function renderManualRoundedCapsuleSticker(
     usedNeuralModel: boolean,
     probSticker: Float32Array,
     probRim: Float32Array | null,
+    probNeckWall: Float32Array | null,
 ): NaturalStickerRenderOutput | null {
     const { roi, hdRgba, hdPixelWidth, hdPixelHeight } = input;
     const halfSpan = Math.round((92 * gridSize) / 256);
@@ -775,6 +776,7 @@ function renderManualRoundedCapsuleSticker(
         gridSize,
         probSticker,
         probRim,
+        probNeckWall,
     };
 }
 
@@ -946,6 +948,7 @@ export function renderNaturalBubbleSticker(
                 usedNeuralModel,
                 probSticker,
                 probRim,
+                probNeckWall,
             );
         }
         return null;

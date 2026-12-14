@@ -1994,13 +1994,17 @@ export function getBubbleReadingDirection(value: number): BubbleReadingDirection
     return value === 1 ? 'rtl' : 'ltr';
 }
 
+export function normalizeModelGridSize(modelSize: number | undefined): number {
+    return modelSize === 384 ? 384 : modelSize === 320 ? 320 : MABM_INPUT_SIZE;
+}
+
 function readSquareModelRoi(
     img: ReadableImageSource,
     roi: NaturalStickerRoi,
     modelSize = roi.modelSize ?? MABM_INPUT_SIZE,
 ): Uint8ClampedArray | null {
     if (typeof document === 'undefined') return null;
-    const size = modelSize === 320 ? 320 : MABM_INPUT_SIZE;
+    const size = normalizeModelGridSize(modelSize);
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
@@ -2209,7 +2213,7 @@ export async function renderNaturalStickerForImage(
         roi: NaturalStickerRoi,
         allowExpand: boolean,
     ): Promise<WorkerStickerOutcome | null> => {
-        const gridSize = roi.modelSize === 320 ? 320 : MABM_INPUT_SIZE;
+        const gridSize = normalizeModelGridSize(roi.modelSize);
         const modelRgba = readSquareModelRoi(sourceImg, roi, gridSize);
         const hdRegion = readHdStickerRegion(sourceImg, roi, targetPixelScale);
         if (!modelRgba || !hdRegion || isStale()) return null;
