@@ -217,6 +217,8 @@ else
 fi
 
 PYTHONDONTWRITEBYTECODE=1 python3 - "${PY_ARGS[@]}" <<'PYEOF'
+from __future__ import annotations
+
 import argparse
 import http.cookiejar
 import json
@@ -1094,6 +1096,45 @@ def enter_text_in_node(adb: AdbClient, node: dict, value: str) -> None:
     time.sleep(0.4)
 
 
+def observe_app_pids(
+    adb: AdbClient,
+    package: str,
+    tracked_pids: set[int],
+    last_live_pids: set[int],
+    step_label: str,
+    *,
+    allow_restart: bool = False,
+    wait_timeout_sec: float = 0.0,
+) -> set[int]:
+    """Sample live PIDs for `package`, merge into `tracked_pids`, and fail-closed on death/unexpected restart."""
+    deadline = time.monotonic() + max(0.0, wait_timeout_sec)
+    current_pids: set[int] = set()
+    while True:
+        raw_pids = adb.find_pids(package) or []
+        current_pids = {int(p) for p in raw_pids if int(p) > 0}
+        if current_pids or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if not current_pids:
+        raise RuntimeError(
+            f"[{step_label}] App process '{package}' is not running "
+            f"(previous live pids={sorted(last_live_pids)}, tracked={sorted(tracked_pids)})"
+        )
+
+    if last_live_pids and not allow_restart and current_pids.isdisjoint(last_live_pids):
+        tracked_pids.update(current_pids)
+        raise RuntimeError(
+            f"[{step_label}] App process '{package}' unexpectedly restarted or died "
+            f"(previous live pids={sorted(last_live_pids)}, current pids={sorted(current_pids)})"
+        )
+
+    tracked_pids.update(current_pids)
+    last_live_pids.clear()
+    last_live_pids.update(current_pids)
+    return set(current_pids)
+
+
 def drive_eink_flow(
     adb: AdbClient,
     device: dict,
@@ -1105,6 +1146,9 @@ def drive_eink_flow(
     xml_path = work_dir / "ui.xml"
     screen_w, screen_h = device["screenWidth"], device["screenHeight"]
     cfg = FLAVOR_CONFIG["eink"]
+    package = cfg["package"]
+    tracked_app_pids: set[int] = set()
+    last_live_pids: set[int] = set()
 
     log(f"Cold launching {cfg['main_activity']} ...")
     launch_metrics = adb.start_activity(cfg["main_activity"])
@@ -1113,6 +1157,7 @@ def drive_eink_flow(
         f"totalTimeMs={launch_metrics['coldStartTotalTimeMs']} "
         f"waitTimeMs={launch_metrics['coldStartWaitTimeMs']}"
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:after_launch", wait_timeout_sec=10.0)
 
     # Stage 1: Server setup screen
     log("Waiting for E-Ink server setup screen ...")
@@ -1123,6 +1168,7 @@ def drive_eink_flow(
         timeout_sec=60.0,
         desc="E-Ink server setup screen",
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:server_setup")
 
     edits = find_editable_nodes(nodes)
     url_field = edits[0] if edits else find_field_below_label(nodes, "服务器地址", screen_w, screen_h)
@@ -1152,6 +1198,7 @@ def drive_eink_flow(
         timeout_sec=40.0,
         desc="E-Ink login screen",
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:login_screen")
 
     edits = find_editable_nodes(nodes)
     if len(edits) >= 2:
@@ -1206,6 +1253,7 @@ def drive_eink_flow(
     adb.capture_screenshot(shot1_path)
     shot1_stats = verify_png_screenshot(shot1_path, "01-bookshelf")
     log(f"Bookshelf PNG verified: {shot1_stats['width']}x{shot1_stats['height']}, span={shot1_stats['lumaSpan']}, contentSpan={shot1_stats['contentLumaSpan']}")
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:bookshelf_rendered")
 
     # Stage 4: Series detail -> NativeReaderActivity
     log(f"Tapping series '{SERIES_TITLE}' at ({series_node['cx']}, {series_node['cy']}) ...")
@@ -1249,16 +1297,20 @@ def drive_eink_flow(
     adb.capture_screenshot(shot2_path)
     shot2_stats = verify_png_screenshot(shot2_path, "02-reader")
     log(f"Reader PNG verified: {shot2_stats['width']}x{shot2_stats['height']}, span={shot2_stats['lumaSpan']}, contentSpan={shot2_stats['contentLumaSpan']}")
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:reader_rendered")
 
     # Trigger one page turn tap to exercise paging & JNI resample path under real Android runtime.
     adb.tap(int(screen_w * 0.18), int(screen_h * 0.50))
     time.sleep(1.5)
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "eink:after_page_turn")
 
     return {
         "launch": launch_metrics,
         "screenshots": [shot1_stats, shot2_stats],
         "finalActivity": adb.resumed_activity(),
         "pageTurnTriggered": True,
+        "trackedAppPids": sorted(tracked_app_pids),
+        "lastLivePids": sorted(last_live_pids),
     }
 
 
@@ -1273,6 +1325,9 @@ def drive_standard_flow(
     xml_path = work_dir / "ui.xml"
     screen_w, screen_h = device["screenWidth"], device["screenHeight"]
     cfg = FLAVOR_CONFIG["standard"]
+    package = cfg["package"]
+    tracked_app_pids: set[int] = set()
+    last_live_pids: set[int] = set()
 
     log(f"Cold launching {cfg['main_activity']} ...")
     launch_metrics = adb.start_activity(cfg["main_activity"])
@@ -1281,6 +1336,7 @@ def drive_standard_flow(
         f"totalTimeMs={launch_metrics['coldStartTotalTimeMs']} "
         f"waitTimeMs={launch_metrics['coldStartWaitTimeMs']}"
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:after_launch", wait_timeout_sec=10.0)
 
     # Stage 1: Native bootstrap remote server screen
     log("Waiting for Standard bootstrap screen ...")
@@ -1291,6 +1347,7 @@ def drive_standard_flow(
         timeout_sec=45.0,
         desc="Standard bootstrap screen",
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:bootstrap_screen")
     edits = find_editable_nodes(nodes)
     if not edits:
         raise RuntimeError("Could not find server URL EditText on Standard bootstrap screen")
@@ -1323,6 +1380,7 @@ def drive_standard_flow(
     (kind, payload), _ = wait_for_ui_condition(
         adb, xml_path, login_or_bypass, timeout_sec=50.0, desc="WebView SPA login form"
     )
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:after_connect")
     if kind == "bypass":
         log("Dismissing legacy WebView warning via '仍尝试继续打开' ...")
         adb.tap(payload["cx"], payload["cy"])
@@ -1370,6 +1428,7 @@ def drive_standard_flow(
     adb.capture_screenshot(shot1_path)
     shot1_stats = verify_png_screenshot(shot1_path, "01-bookshelf")
     log(f"Bookshelf PNG verified: {shot1_stats['width']}x{shot1_stats['height']}, span={shot1_stats['lumaSpan']}, contentSpan={shot1_stats['contentLumaSpan']}")
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:bookshelf_rendered")
 
     # Stage 4: Open series detail -> launch NativeReaderActivity via ReaderLaunchInterceptor
     log(f"Tapping series '{SERIES_TITLE}' at ({series_node['cx']}, {series_node['cy']}) ...")
@@ -1412,16 +1471,20 @@ def drive_standard_flow(
     adb.capture_screenshot(shot2_path)
     shot2_stats = verify_png_screenshot(shot2_path, "02-reader")
     log(f"Reader PNG verified: {shot2_stats['width']}x{shot2_stats['height']}, span={shot2_stats['lumaSpan']}, contentSpan={shot2_stats['contentLumaSpan']}")
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:reader_rendered")
 
     # Trigger one page turn tap
     adb.tap(int(screen_w * 0.18), int(screen_h * 0.50))
     time.sleep(1.5)
+    observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:after_page_turn")
 
     return {
         "launch": launch_metrics,
         "screenshots": [shot1_stats, shot2_stats],
         "finalActivity": adb.resumed_activity(),
         "pageTurnTriggered": True,
+        "trackedAppPids": sorted(tracked_app_pids),
+        "lastLivePids": sorted(last_live_pids),
     }
 
 
@@ -1475,28 +1538,273 @@ def _is_uiautomator_cli_teardown_fatal(lines: list[str], idx: int, package: str)
     return "android.app.UiAutomation" in joined or "com.android.commands.uiautomator" in joined or not window
 
 
-def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
+_THREADTIME_LINE_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+([^:\r\n]+?)\s*:\s*(.*)$"
+)
+_TOMBSTONE_PID_RE = re.compile(r"\bpid\s*:\s*(\d+)\s*,\s*tid\s*:\s*\d+", re.IGNORECASE)
+_EXPLICIT_PID_RE = re.compile(r"\b(?:PID|pid)\s*:\s*(\d+)\b")
+_LIBC_INLINE_PID_RE = re.compile(r",\s*pid\s+(\d+)\b", re.IGNORECASE)
+
+
+def _parse_threadtime_line(line: str) -> tuple[int | None, str, str]:
+    m = _THREADTIME_LINE_RE.match(line)
+    if not m:
+        return None, "", line
+    return int(m.group(1)), m.group(2).strip(), m.group(3)
+
+
+def _is_dumper_tag(tag: str) -> bool:
+    lower = tag.strip().lower()
+    return lower == "debug" or lower.startswith("tombstone") or lower.startswith("crash_dump")
+
+
+def _extract_explicit_pid(text: str) -> int | None:
+    m = _TOMBSTONE_PID_RE.search(text)
+    if m:
+        return int(m.group(1))
+    m = _EXPLICIT_PID_RE.search(text)
+    if m:
+        return int(m.group(1))
+    m = _LIBC_INLINE_PID_RE.search(text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _app_symbol_keywords(package: str) -> tuple[str, ...]:
+    kws = [
+        "io.github.xjogger",
+        "fakekomga115",
+        "libmangaresample",
+        "libgojni",
+    ]
+    if package and package.lower() not in kws:
+        kws.insert(0, package.lower())
+    return tuple(kws)
+
+
+def _classify_external_crash(
+    lines: list[str],
+    idx: int,
+    app_pid_set: set[int],
+    app_keywords: tuple[str, ...],
+) -> tuple[bool, int | None]:
+    """Return (True, crash_pid) ONLY when Fail-Closed dual checks prove an unrelated external process crashed."""
+    if not app_pid_set:
+        return False, None
+
+    header_pid, tag, msg = _parse_threadtime_line(lines[idx])
+    dumper = _is_dumper_tag(tag)
+
+    # If the emitting process itself is one of the tracked app PIDs, always fail.
+    if header_pid is not None and header_pid in app_pid_set:
+        return False, header_pid
+
+    crash_pid: int | None = None
+    extra_pids: set[int] = set()
+    tombstone_header_lines: list[str] = []
+
+    if dumper:
+        # Tombstone dumper (DEBUG / crash_dump / tombstoned): header_pid is the dumper,
+        # never the crashed process. Must locate explicit `pid: <N>` inside the current tombstone.
+        preferred_pid: int | None = None
+        fallback_pid: int | None = _extract_explicit_pid(msg)
+        m_tomb = _TOMBSTONE_PID_RE.search(msg)
+        if m_tomb:
+            preferred_pid = int(m_tomb.group(1))
+        if fallback_pid is not None:
+            extra_pids.add(fallback_pid)
+
+        # Scan backward within the same tombstone (up to 35 lines, stop at `*** *** ***` inclusive).
+        back_start = max(0, idx - 35)
+        for j in range(idx - 1, back_start - 1, -1):
+            lp, _ltag, lmsg = _parse_threadtime_line(lines[j])
+            if header_pid is not None:
+                if lp is not None and lp != header_pid:
+                    continue
+            elif lp is not None:
+                continue
+            tombstone_header_lines.append(lines[j])
+            mt = _TOMBSTONE_PID_RE.search(lmsg)
+            if mt:
+                p = int(mt.group(1))
+                extra_pids.add(p)
+                if preferred_pid is None:
+                    preferred_pid = p
+            else:
+                found = _extract_explicit_pid(lmsg)
+                if found is not None:
+                    extra_pids.add(found)
+                    if fallback_pid is None:
+                        fallback_pid = found
+            if "*** *** ***" in lmsg:
+                break
+
+        if preferred_pid is None and fallback_pid is None:
+            # Fallback: scan forward up to 15 lines in the same tombstone in case of truncated head.
+            fwd_end = min(len(lines), idx + 16)
+            for j in range(idx + 1, fwd_end):
+                lp, _ltag, lmsg = _parse_threadtime_line(lines[j])
+                if header_pid is not None:
+                    if lp is not None and lp != header_pid:
+                        continue
+                elif lp is not None:
+                    continue
+                if "*** *** ***" in lmsg:
+                    break
+                mt = _TOMBSTONE_PID_RE.search(lmsg)
+                if mt:
+                    p = int(mt.group(1))
+                    extra_pids.add(p)
+                    preferred_pid = p
+                    break
+                found = _extract_explicit_pid(lmsg)
+                if found is not None:
+                    extra_pids.add(found)
+                    fallback_pid = found
+                    break
+
+        crash_pid = preferred_pid if preferred_pid is not None else fallback_pid
+    else:
+        explicit_pid = _extract_explicit_pid(msg)
+        if explicit_pid is None:
+            # Check immediate follow-up lines (e.g. `AndroidRuntime: Process: ..., PID: 1234` or `PID: 1234`).
+            for j in range(idx + 1, min(len(lines), idx + 6)):
+                lp, _ltag, lmsg = _parse_threadtime_line(lines[j])
+                if header_pid is not None:
+                    if lp is not None and lp != header_pid:
+                        continue
+                elif lp is not None:
+                    continue
+                found = _extract_explicit_pid(lmsg)
+                if found is not None:
+                    explicit_pid = found
+                    break
+        if explicit_pid is None:
+            # Check closely preceding lines (e.g. `UnsatisfiedLinkError` logged after `PID: 1234`).
+            for j in range(idx - 1, max(-1, idx - 6), -1):
+                lp, _ltag, lmsg = _parse_threadtime_line(lines[j])
+                if header_pid is not None:
+                    if lp is not None and lp != header_pid:
+                        continue
+                elif lp is not None:
+                    continue
+                found = _extract_explicit_pid(lmsg)
+                if found is not None:
+                    explicit_pid = found
+                    break
+        if header_pid is not None:
+            extra_pids.add(header_pid)
+        if explicit_pid is not None:
+            extra_pids.add(explicit_pid)
+        crash_pid = explicit_pid if explicit_pid is not None else header_pid
+
+    if crash_pid is None:
+        return False, None
+    if crash_pid in app_pid_set or (extra_pids & app_pid_set):
+        return False, crash_pid
+
+    # Build context window `lines[max(0, idx - 5) : min(len(lines), idx + 30)]` scoped to
+    # crash-associated lines (same header_pid, same crash_pid, non-threadtime lines, tombstone
+    # dumper lines, or explicit `pid <crash_pid>` references) plus tombstone header lines.
+    win_start = max(0, idx - 5)
+    win_end = min(len(lines), idx + 30)
+    crash_pid_ref_re = re.compile(rf"\bpid(?:\s*[:=]\s*|\s+){crash_pid}\b", re.IGNORECASE)
+    window_lines: list[str] = list(tombstone_header_lines)
+    for j in range(win_start, win_end):
+        raw = lines[j]
+        if j == idx:
+            window_lines.append(raw)
+            continue
+        lp, ltag, lmsg = _parse_threadtime_line(raw)
+        if (
+            lp is None
+            or (header_pid is not None and lp == header_pid)
+            or lp == crash_pid
+            or _is_dumper_tag(ltag)
+            or crash_pid_ref_re.search(lmsg) is not None
+        ):
+            window_lines.append(raw)
+
+    window_lower = "\n".join(window_lines).lower()
+    if any(kw in window_lower for kw in app_keywords):
+        return False, crash_pid
+
+    return True, crash_pid
+
+
+def analyze_logcat(
+    logcat_text: str,
+    package: str,
+    tail_path: Path,
+    app_pids: set[int] | list[int] | None = None,
+) -> dict:
     lines = logcat_text.splitlines()
     tail_lines = lines[-4000:] if len(lines) > 4000 else lines
     tail_path.write_text("\n".join(tail_lines) + ("\n" if tail_lines else ""), encoding="utf-8")
 
     anr_re = re.compile(r"ANR in\s+" + re.escape(package) + r"(?:\b|\s|$)")
-    fatal_exceptions = []
-    ignored_uiautomation = 0
-    for idx, ln in enumerate(lines):
-        if "FATAL EXCEPTION" in ln:
-            if _is_uiautomator_cli_teardown_fatal(lines, idx, package):
-                ignored_uiautomation += 1
-            else:
-                fatal_exceptions.append(ln)
     checks = {
-        "fatalExceptions": fatal_exceptions,
-        "unsatisfiedLinkErrors": [ln for ln in lines if "UnsatisfiedLinkError" in ln],
-        "fatalSignalCount": [ln for ln in lines if "Fatal signal" in ln],
-        "sigsegvCount": [ln for ln in lines if "SIGSEGV" in ln],
-        "backtraceCount": [ln for ln in lines if "backtrace:" in ln],
-        "anrCount": [ln for ln in lines if anr_re.search(ln)],
+        "fatalExceptions": [],
+        "unsatisfiedLinkErrors": [],
+        "fatalSignalCount": [],
+        "sigsegvCount": [],
+        "backtraceCount": [],
+        "anrCount": [],
     }
+    ignored_uiautomation = 0
+    ignored_external_fatals = 0
+    app_pid_set = {int(p) for p in app_pids if int(p) > 0} if app_pids is not None else None
+    app_keywords = _app_symbol_keywords(package)
+    last_ignored_by_key: dict[tuple[int | None, str], int] = {}
+
+    for idx, ln in enumerate(lines):
+        if anr_re.search(ln):
+            checks["anrCount"].append(ln)
+
+        matched_categories = []
+        if "FATAL EXCEPTION" in ln:
+            matched_categories.append("fatalExceptions")
+        if "UnsatisfiedLinkError" in ln:
+            matched_categories.append("unsatisfiedLinkErrors")
+        if "Fatal signal" in ln:
+            matched_categories.append("fatalSignalCount")
+        if "SIGSEGV" in ln:
+            matched_categories.append("sigsegvCount")
+        if "backtrace:" in ln:
+            matched_categories.append("backtraceCount")
+
+        if not matched_categories:
+            continue
+
+        if app_pid_set is None:
+            # Backward-compatible mode for legacy callers without app_pids.
+            for cat in matched_categories:
+                if cat == "fatalExceptions" and _is_uiautomator_cli_teardown_fatal(lines, idx, package):
+                    ignored_uiautomation += 1
+                    ignored_external_fatals += 1
+                else:
+                    checks[cat].append(ln)
+            continue
+
+        is_external, crash_pid = _classify_external_crash(lines, idx, app_pid_set, app_keywords)
+        if not is_external:
+            for cat in matched_categories:
+                checks[cat].append(ln)
+            continue
+
+        is_java = "fatalExceptions" in matched_categories or "unsatisfiedLinkErrors" in matched_categories
+        event_kind = "java" if is_java else "native"
+        event_key = (crash_pid, event_kind)
+        prev_idx = last_ignored_by_key.get(event_key)
+        if prev_idx is None or idx - prev_idx > 60:
+            ignored_external_fatals += 1
+            if "fatalExceptions" in matched_categories and (
+                "FATAL EXCEPTION: UiAutomation" in ln or _is_uiautomator_cli_teardown_fatal(lines, idx, package)
+            ):
+                ignored_uiautomation += 1
+        last_ignored_by_key[event_key] = idx
+
     failures = {k: v[:10] for k, v in checks.items() if v}
     if failures:
         excerpt = "\n".join(f"  {k} ({len(checks[k])}):\n    " + "\n    ".join(v) for k, v in failures.items())
@@ -1506,6 +1814,7 @@ def analyze_logcat(logcat_text: str, package: str, tail_path: Path) -> dict:
         "totalLines": len(lines),
         "fatalExceptions": 0,
         "ignoredUiAutomationFatals": ignored_uiautomation,
+        "ignoredExternalProcessFatals": ignored_external_fatals,
         "unsatisfiedLinkErrors": 0,
         "fatalSignalCount": 0,
         "sigsegvCount": 0,
@@ -1763,6 +2072,190 @@ def run_self_tests() -> int:
             self.assertIsNotNone(child)
             self.assertIsNotNone(child.poll())
 
+        def test_analyze_logcat_fail_closed_app_pid_match(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha.eink"
+            with tempfile.TemporaryDirectory(prefix="ma-emu-pid-test-") as td:
+                tail = Path(td) / "logcat-tail.txt"
+                # 1. Java crash in tracked app PID even with zero package/JNI keywords in log.
+                app_java_crash = (
+                    "04-12 10:00:05.000  2502  2510 E AndroidRuntime: FATAL EXCEPTION: WorkerThread\n"
+                    "04-12 10:00:05.000  2502  2510 E AndroidRuntime: PID: 2502\n"
+                    "04-12 10:00:05.000  2502  2510 E AndroidRuntime: java.lang.IllegalStateException: opaque\n"
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    analyze_logcat(app_java_crash, pkg, tail, app_pids={2502})
+                self.assertIn("fatalExceptions", str(ctx.exception))
+
+                # 2. Native tombstone printed by crash_dump64 (PID 9876) for tracked app PID 2502
+                #    with 14 register lines between `pid: 2502` and `backtrace:` and zero app symbols.
+                regs = "".join(
+                    f"04-12 10:00:06.050  9876  9876 F DEBUG   :     x{i} 0000000000000000\n"
+                    for i in range(14)
+                )
+                app_tombstone = (
+                    "04-12 10:00:06.050  9876  9876 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+                    "04-12 10:00:06.050  9876  9876 F DEBUG   : pid: 2502, tid: 2515, name: RenderThread  >>> /system/bin/app_process64 <<<\n"
+                    + regs
+                    + "04-12 10:00:06.051  9876  9876 F DEBUG   : backtrace:\n"
+                    + "04-12 10:00:06.051  9876  9876 F DEBUG   :       #00 pc 0000000000012345  /system/lib64/libc.so\n"
+                )
+                with self.assertRaises(RuntimeError) as ctx2:
+                    analyze_logcat(app_tombstone, pkg, tail, app_pids={2502})
+                self.assertIn("backtraceCount", str(ctx2.exception))
+
+        def test_analyze_logcat_fail_closed_symbol_fallback_for_untracked_pid(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha"
+            with tempfile.TemporaryDirectory(prefix="ma-emu-sym-test-") as td:
+                tail = Path(td) / "logcat-tail.txt"
+                cases = (
+                    (
+                        "early_app_pkg_java_crash",
+                        "04-12 10:00:02.000  7777  7780 E AndroidRuntime: FATAL EXCEPTION: main\n"
+                        "04-12 10:00:02.000  7777  7780 E AndroidRuntime: Process: io.github.xjogger.mangaalpha:worker, PID: 7777\n"
+                        "04-12 10:00:02.000  7777  7780 E AndroidRuntime: java.lang.RuntimeException: early boom\n",
+                    ),
+                    (
+                        "fakekomga115_stack_frame",
+                        "04-12 10:00:02.000  7778  7781 E AndroidRuntime: FATAL EXCEPTION: main\n"
+                        "04-12 10:00:02.000  7778  7781 E AndroidRuntime: PID: 7778\n"
+                        "04-12 10:00:02.000  7778  7781 E AndroidRuntime: \tat io.github.xjogger.fakekomga115.MainActivity.onCreate(MainActivity.kt:42)\n",
+                    ),
+                    (
+                        "libmangaresample_jni_tombstone",
+                        "04-12 10:00:02.000  7779  7782 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 7782, pid 7779\n"
+                        "04-12 10:00:02.050  9876  9876 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+                        "04-12 10:00:02.050  9876  9876 F DEBUG   : pid: 7779, tid: 7782, name: worker  >>> com.unknown.proc <<<\n"
+                        "04-12 10:00:02.050  9876  9876 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0\n"
+                        "04-12 10:00:02.051  9876  9876 F DEBUG   : backtrace:\n"
+                        "04-12 10:00:02.051  9876  9876 F DEBUG   :       #00 pc 0000000000012345  /data/app/lib/arm64/libmangaresample.so\n",
+                    ),
+                    (
+                        "libgojni_unsatisfied_link",
+                        "04-12 10:00:02.300  7780  7780 E AndroidRuntime: java.lang.UnsatisfiedLinkError: dlopen failed: library \"libgojni.so\" not found\n",
+                    ),
+                    (
+                        "package_anr_from_system_server",
+                        f"04-12 10:00:02.600  1000  1000 E ActivityManager: ANR in {pkg} (Input dispatching timed out)\n",
+                    ),
+                )
+                for label, log_text in cases:
+                    with self.subTest(case=label):
+                        with self.assertRaises(RuntimeError):
+                            analyze_logcat(log_text, pkg, tail, app_pids={2502})
+
+        def test_analyze_logcat_fail_closed_empty_app_pids_and_missing_crash_pid(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha.eink"
+            with tempfile.TemporaryDirectory(prefix="ma-emu-fc-test-") as td:
+                tail = Path(td) / "logcat-tail.txt"
+                external_gms = (
+                    "12-13 17:24:15.100  3100  3150 E AndroidRuntime: FATAL EXCEPTION: AsyncTask #1\n"
+                    "12-13 17:24:15.100  3100  3150 E AndroidRuntime: Process: com.google.android.gms, PID: 3100\n"
+                    "12-13 17:24:15.100  3100  3150 E AndroidRuntime: java.lang.IllegalStateException: gms crash\n"
+                )
+                # Empty set `set()` must never exempt any fatal (distinct from `app_pids=None`).
+                with self.assertRaises(RuntimeError):
+                    analyze_logcat(external_gms, pkg, tail, app_pids=set())
+
+                # Non-threadtime crash with no PID: must fail-closed even when app_pids is populated.
+                no_pid_crash = (
+                    "04-12 10:00:00.001  1000  1000 I ActivityManager: unrelated line\n"
+                    "E AndroidRuntime: FATAL EXCEPTION: main\n"
+                    "E AndroidRuntime: java.lang.RuntimeException: no pid header\n"
+                )
+                with self.assertRaises(RuntimeError):
+                    analyze_logcat(no_pid_crash, pkg, tail, app_pids={2502})
+
+                # Bare DEBUG tombstone line without a `pid:` header must fail-closed (never trust dumper PID).
+                bare_debug = "04-12 10:00:02.500  9876  9876 F DEBUG   : backtrace:\n"
+                with self.assertRaises(RuntimeError):
+                    analyze_logcat(bare_debug, pkg, tail, app_pids={2502})
+
+        def test_analyze_logcat_ignores_unrelated_external_process_fatals(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha.eink"
+            with tempfile.TemporaryDirectory(prefix="ma-emu-ext-test-") as td:
+                tail = Path(td) / "logcat-tail.txt"
+                # Include interleaved normal ActivityTaskManager log containing `<package>` AND `+450ms`
+                # right next to external crashes (including PID 450) to prove zero false collision.
+                mixed_external_log = (
+                    f"04-12 10:00:00.001  1000  1000 I ActivityTaskManager: Displayed {pkg}/.EinkBookshelfActivity: +450ms\n"
+                    "12-13 17:24:11.040  2631  2631 W AccessibilityNodeInfoDumper: Fetch time: 10ms\n"
+                    "12-13 17:24:11.042  2631  2631 D AndroidRuntime: Shutting down VM\n"
+                    "12-13 17:24:11.042  2631  2711 E AndroidRuntime: FATAL EXCEPTION: UiAutomation\n"
+                    "12-13 17:24:11.042  2631  2711 E AndroidRuntime: PID: 2631\n"
+                    "12-13 17:24:11.042  2631  2711 E AndroidRuntime: java.lang.RuntimeException: Bad file descriptor\n"
+                    "12-13 17:24:15.100   450   455 E AndroidRuntime: FATAL EXCEPTION: AsyncTask #1\n"
+                    "12-13 17:24:15.100   450   455 E AndroidRuntime: Process: com.google.android.gms, PID: 450\n"
+                    "12-13 17:24:15.100   450   455 E AndroidRuntime: java.lang.IllegalStateException: gms background crash\n"
+                    "12-13 17:24:18.000  3333  3340 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 3340, pid 3333\n"
+                    "12-13 17:24:18.050  9876  9876 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+                    "12-13 17:24:18.050  9876  9876 F DEBUG   : pid: 3333, tid: 3340, name: binder  >>> com.unrelated.daemon <<<\n"
+                    "12-13 17:24:18.050  9876  9876 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0\n"
+                    "12-13 17:24:18.051  9876  9876 F DEBUG   : backtrace:\n"
+                    "12-13 17:24:18.051  9876  9876 F DEBUG   :       #00 pc 0000000000012345  /system/lib64/libbinder.so\n"
+                )
+                stats = analyze_logcat(mixed_external_log, pkg, tail, app_pids={2502})
+                self.assertEqual(stats["fatalExceptions"], 0)
+                self.assertEqual(stats["fatalSignalCount"], 0)
+                self.assertEqual(stats["sigsegvCount"], 0)
+                self.assertEqual(stats["backtraceCount"], 0)
+                self.assertEqual(stats["ignoredUiAutomationFatals"], 1)
+                self.assertEqual(stats["ignoredExternalProcessFatals"], 3)
+
+        def test_observe_app_pids_tracks_survival_multiprocess_and_detects_death_or_restart(self) -> None:
+            pkg = "io.github.xjogger.mangaalpha"
+            client = AdbClient("emulator-5554")
+            pid_sequence = [
+                [2502],           # launch
+                [2502],           # steady single process
+                [2502, 2600],     # secondary process spawns while main survives
+                [2502],           # secondary exits while main survives
+                [3199],           # unexpected restart (disjoint PID -> must fail)
+                [],               # unexpected death (empty -> must fail)
+                [4100],           # explicit allow_restart=True -> must pass
+            ]
+            idx = 0
+
+            def fake_find_pids(_package: str):
+                nonlocal idx
+                res = pid_sequence[idx]
+                idx += 1
+                return res
+
+            client.find_pids = fake_find_pids
+            tracked: set[int] = set()
+            live: set[int] = set()
+
+            self.assertEqual(observe_app_pids(client, pkg, tracked, live, "after_launch"), {2502})
+            self.assertEqual(tracked, {2502})
+            self.assertEqual(live, {2502})
+
+            self.assertEqual(observe_app_pids(client, pkg, tracked, live, "bookshelf"), {2502})
+            self.assertEqual(observe_app_pids(client, pkg, tracked, live, "webview_spawn"), {2502, 2600})
+            self.assertEqual(tracked, {2502, 2600})
+            self.assertEqual(live, {2502, 2600})
+
+            self.assertEqual(observe_app_pids(client, pkg, tracked, live, "reader"), {2502})
+            self.assertEqual(tracked, {2502, 2600})
+            self.assertEqual(live, {2502})
+
+            with self.assertRaises(RuntimeError) as restart_ctx:
+                observe_app_pids(client, pkg, tracked, live, "after_page_turn")
+            self.assertIn("after_page_turn", str(restart_ctx.exception))
+            self.assertIn("restarted", str(restart_ctx.exception))
+            self.assertIn(3199, tracked)
+
+            with self.assertRaises(RuntimeError) as dead_ctx:
+                observe_app_pids(client, pkg, tracked, live, "post_flow")
+            self.assertIn("post_flow", str(dead_ctx.exception))
+            self.assertIn("not running", str(dead_ctx.exception))
+
+            self.assertEqual(
+                observe_app_pids(client, pkg, tracked, live, "explicit_restart", allow_restart=True),
+                {4100},
+            )
+            self.assertEqual(tracked, {2502, 2600, 3199, 4100})
+            self.assertEqual(live, {4100})
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SmokeHelperTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
@@ -1850,15 +2343,24 @@ def main() -> int:
         else:
             flow = drive_standard_flow(adb, device, out_dir, work_dir, device_server_url, password)
 
-        alive_pids = adb.find_pids(package)
-        if not alive_pids:
-            raise RuntimeError(f"App process '{package}' is not alive after smoke flow")
-        log(f"Verified process alive: {package} pids={alive_pids}")
+        tracked_app_pids = {int(p) for p in (flow.get("trackedAppPids") or [])}
+        last_live_pids = {int(p) for p in (flow.get("lastLivePids") or [])}
+        alive_pids = sorted(
+            observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "post_flow_liveness")
+        )
+        log(f"Verified process alive: {package} alive_pids={alive_pids} tracked_pids={sorted(tracked_app_pids)}")
 
         logcat_text = adb.dump_logcat()
-        logcat_stats = analyze_logcat(logcat_text, package, out_dir / "logcat-tail.txt")
+        logcat_stats = analyze_logcat(
+            logcat_text,
+            package,
+            out_dir / "logcat-tail.txt",
+            app_pids=tracked_app_pids,
+        )
         log(
-            f"Logcat clean ({logcat_stats['totalLines']} lines): "
+            f"Logcat clean ({logcat_stats['totalLines']} lines, "
+            f"ignoredExternalProcessFatals={logcat_stats['ignoredExternalProcessFatals']}, "
+            f"ignoredUiAutomationFatals={logcat_stats['ignoredUiAutomationFatals']}): "
             "0 FATAL EXCEPTION, 0 UnsatisfiedLinkError, 0 Fatal signal, 0 SIGSEGV, 0 backtrace, 0 ANR."
         )
 
@@ -1881,6 +2383,7 @@ def main() -> int:
             "coldStartWaitTimeMs": launch_info.get("coldStartWaitTimeMs"),
             "runtime": {
                 "alivePids": alive_pids,
+                "trackedAppPids": sorted(tracked_app_pids),
                 "finalActivity": flow["finalActivity"],
                 "pageTurnTriggered": flow["pageTurnTriggered"],
                 "launchState": launch_info.get("launchState") or "",

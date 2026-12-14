@@ -21,6 +21,11 @@ DM_WRITE_DELAY_MS=14
 IMAGE_SIZE_GB=30
 APK_DIR=""
 SKIP_FUZZ=0
+SKIP_GO_FUZZ=0
+SKIP_CPP_FUZZ=0
+ONLY_CPP_FUZZ=0
+SAW_SKIP_FUZZ=0
+SAW_SKIP_CPP_FUZZ=0
 SKIP_SOAK=0
 SKIP_DOCKER=0
 SKIP_APK=0
@@ -41,7 +46,10 @@ Options:
   --dm-write-delay-ms <N>      dm-delay write latency in ms (default: 14)
   --image-size-gb <N>          Sparse ext4 backing image size in GiB (default: 30)
   --apk-dir <dir>              Directory containing mangaalpha-arm64.apk and/or mangaalpha-eink.apk
-  --skip-fuzz                  Skip Stage 1 (Go + C++17 fuzzing)
+  --skip-fuzz                  Skip Stage 1 (both Go + C++17 fuzzing)
+  --skip-go-fuzz               Skip Stage 1 Go native fuzzing only (still runs C++17 libFuzzer)
+  --skip-cpp-fuzz              Skip Stage 1 C++17 libFuzzer only (still runs Go native fuzzing)
+  --only-cpp-fuzz              Run only Stage 1 C++17 libFuzzer (shorthand for --skip-go-fuzz --skip-soak --skip-docker --skip-apk)
   --skip-soak                  Skip Stage 2 (dm-delay soak + SIGKILL chaos audit)
   --skip-docker                Skip Stage 3 Part 1 (Docker production image E2E)
   --skip-apk                   Skip Stage 3 Part 2 (Redroid ARM64 Release APK smoke)
@@ -62,7 +70,19 @@ while [[ $# -gt 0 ]]; do
     --dm-write-delay-ms) DM_WRITE_DELAY_MS="$2"; shift 2 ;;
     --image-size-gb) IMAGE_SIZE_GB="$2"; shift 2 ;;
     --apk-dir) APK_DIR="$2"; shift 2 ;;
-    --skip-fuzz) SKIP_FUZZ=1; shift ;;
+    --skip-fuzz) SAW_SKIP_FUZZ=1; SKIP_FUZZ=1; SKIP_GO_FUZZ=1; SKIP_CPP_FUZZ=1; shift ;;
+    --skip-go-fuzz) SKIP_GO_FUZZ=1; shift ;;
+    --skip-cpp-fuzz) SAW_SKIP_CPP_FUZZ=1; SKIP_CPP_FUZZ=1; shift ;;
+    --only-cpp-fuzz)
+      ONLY_CPP_FUZZ=1
+      SKIP_FUZZ=0
+      SKIP_GO_FUZZ=1
+      SKIP_CPP_FUZZ=0
+      SKIP_SOAK=1
+      SKIP_DOCKER=1
+      SKIP_APK=1
+      shift
+      ;;
     --skip-soak) SKIP_SOAK=1; shift ;;
     --skip-docker) SKIP_DOCKER=1; shift ;;
     --skip-apk) SKIP_APK=1; shift ;;
@@ -70,6 +90,12 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "${ONLY_CPP_FUZZ}" -eq 1 && ( "${SAW_SKIP_FUZZ}" -eq 1 || "${SAW_SKIP_CPP_FUZZ}" -eq 1 ) ]]; then
+  echo "ERROR: --only-cpp-fuzz cannot be combined with --skip-fuzz or --skip-cpp-fuzz" >&2
+  usage >&2
+  exit 2
+fi
 
 if [[ -z "${OUT_DIR}" ]]; then
   OUT_DIR="${TMPDIR:-/tmp}/mangaalpha-heavy-verify-$(date +%Y%m%d-%H%M%S)"
@@ -226,12 +252,25 @@ run_cpp_fuzz() {
   fi
 }
 
-if [[ "${SKIP_FUZZ}" -eq 0 ]]; then
-  run_go_fuzz
-  run_cpp_fuzz
-else
+if [[ "${SKIP_FUZZ}" -eq 1 ]]; then
   record_stage "4A_go_fuzz" "SKIPPED" "0" "skipped by --skip-fuzz"
   record_stage "4A_cpp_libfuzzer" "SKIPPED" "0" "skipped by --skip-fuzz"
+else
+  if [[ "${SKIP_GO_FUZZ}" -eq 0 ]]; then
+    run_go_fuzz
+  else
+    go_skip_reason="skipped by --skip-go-fuzz"
+    if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+      go_skip_reason="skipped by --only-cpp-fuzz"
+    fi
+    record_stage "4A_go_fuzz" "SKIPPED" "0" "${go_skip_reason}"
+  fi
+
+  if [[ "${SKIP_CPP_FUZZ}" -eq 0 ]]; then
+    run_cpp_fuzz
+  else
+    record_stage "4A_cpp_libfuzzer" "SKIPPED" "0" "skipped by --skip-cpp-fuzz"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -287,14 +326,22 @@ if [[ "${SKIP_SOAK}" -eq 0 ]]; then
     record_stage "4B_soak_and_chaos" "FAIL" "$((t1 - t0))" "failed to build mangaalpha/perfseed binaries (see logs/soak-build.log)"
   fi
 else
-  record_stage "4B_soak_and_chaos" "SKIPPED" "0" "skipped by --skip-soak"
+  soak_skip_reason="skipped by --skip-soak"
+  if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    soak_skip_reason="skipped by --only-cpp-fuzz"
+  fi
+  record_stage "4B_soak_and_chaos" "SKIPPED" "0" "${soak_skip_reason}"
 fi
 
 # ---------------------------------------------------------------------------
 # Stage 3: 4C Native ARM64 Docker Prod + Redroid Release APK Smoke
 # ---------------------------------------------------------------------------
 if [[ "${SKIP_DOCKER}" -eq 1 && "${SKIP_APK}" -eq 1 ]]; then
-  record_stage "4C_arm64_prod_and_apk" "SKIPPED" "0" "skipped by --skip-docker and --skip-apk"
+  arm64_skip_reason="skipped by --skip-docker and --skip-apk"
+  if [[ "${ONLY_CPP_FUZZ}" -eq 1 ]]; then
+    arm64_skip_reason="skipped by --only-cpp-fuzz"
+  fi
+  record_stage "4C_arm64_prod_and_apk" "SKIPPED" "0" "${arm64_skip_reason}"
 else
   t0="$(date +%s)"
   arm64_out="${OUT_DIR}/arm64"

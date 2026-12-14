@@ -19,6 +19,7 @@ png_page = helpers["png_page"]
 bubbles_png_pages = helpers["bubbles_png_pages"]
 BUBBLES_BLANK_POINT = helpers["BUBBLES_BLANK_POINT"]
 launch_e2e_browser = helpers["launch_e2e_browser"]
+ensure_reader_overlay_visible = helpers["ensure_reader_overlay_visible"]
 
 TOTAL_PAGES = 6
 GLOBAL_SETTING = "webui.reader.globalMeta"
@@ -283,8 +284,12 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         expect_indicator(page, 1, rtl=True)
 
         # Open overlay by tapping center to inspect default progress bar
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         page.wait_for_timeout(300)
         bar_rtl_p1 = measure_progress_bar(page, 1, TOTAL_PAGES)
         assert_bottom_horizontal_bar(bar_rtl_p1, rtl=True)
@@ -317,13 +322,18 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         expect_indicator(page, 3, rtl=True)
 
         # Verify RTL progress bar thumb moved from right toward left as page increased 1 -> 3
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         page.wait_for_timeout(300)
         bar_rtl_p3 = measure_progress_bar(page, 3, TOTAL_PAGES)
         assert_bottom_horizontal_bar(bar_rtl_p3, rtl=True)
         assert bar_rtl_p3["thumbX"] < bar_rtl_p1["thumbX"], (bar_rtl_p1, bar_rtl_p3)
         page.touchscreen.tap(195, 422)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
         # RTL: swipe right-to-left (dx = -120) -> page goes back 3 -> 2 -> 1
         dispatch_swipe(page, cdp, 280, 422, 160, 422)
@@ -358,12 +368,17 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         expect_indicator(page, 1, rtl=False)
 
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         page.wait_for_timeout(300)
         bar_ltr_p1 = measure_progress_bar(page, 1, TOTAL_PAGES)
         assert_bottom_horizontal_bar(bar_ltr_p1, rtl=False)
         page.touchscreen.tap(195, 422)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
         # LTR: right-to-left (dx = -120) -> 1 -> 2 -> 3
         dispatch_swipe(page, cdp, 280, 422, 160, 422)
@@ -372,13 +387,18 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         expect_indicator(page, 3, rtl=False)
 
         # Verify LTR progress bar thumb moved from left toward right (1 -> 3)
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         page.wait_for_timeout(300)
         bar_ltr_p3 = measure_progress_bar(page, 3, TOTAL_PAGES)
         assert_bottom_horizontal_bar(bar_ltr_p3, rtl=False)
         assert bar_ltr_p3["thumbX"] > bar_ltr_p1["thumbX"], (bar_ltr_p1, bar_ltr_p3)
         page.touchscreen.tap(195, 422)
+        expect(page.get_by_text("Volume 01.cbz").first).not_to_be_visible()
 
         # LTR: left-to-right (dx = +120) -> 3 -> 2 -> 1
         dispatch_swipe(page, cdp, 80, 422, 200, 422)
@@ -427,8 +447,12 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         })
         page.goto(entry_url)
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         page.wait_for_timeout(300)
         right_metrics = measure_progress_bar(page, 1, TOTAL_PAGES)
         assert "error" not in right_metrics, right_metrics
@@ -606,8 +630,12 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         expect_indicator(page, 1, rtl=True, total=4)
 
         # 1. Mobile quick toggle enables the magnifier and persists it per series.
-        page.touchscreen.tap(195, 422)
-        expect(page.get_by_text("Volume 01.cbz").first).to_be_visible()
+        ensure_reader_overlay_visible(
+            page,
+            page.get_by_text("Volume 01.cbz").first,
+            click_xy=(195, 422),
+            use_touch=True,
+        )
         # Mobile quick toggles live inside the bottom bar's "Quick settings" dialog,
         # unlike the desktop navigation which renders them inline.
         # MUI tooltips expose their title as the child's aria-label; upstream icon

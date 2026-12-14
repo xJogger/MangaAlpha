@@ -53,6 +53,32 @@ bash scripts/heavy-verify/run-all.sh \
   --skip-apk
 ```
 
+### Incremental Fuzzing Flags
+
+Stage 1 (`4A`) supports fine-grained fuzz toggles in addition to `--skip-fuzz` (which skips both Go and C++17 fuzzing):
+
+- `--skip-go-fuzz`: skips only `4A_go_fuzz` while still running `4A_cpp_libfuzzer`
+- `--skip-cpp-fuzz`: skips only `4A_cpp_libfuzzer` while still running `4A_go_fuzz`
+- `--only-cpp-fuzz`: runs only `4A_cpp_libfuzzer` (shorthand for `--skip-go-fuzz --skip-soak --skip-docker --skip-apk`)
+
+```bash
+# Run only C++17 libFuzzer + ASan + UBSan (e.g. after JNI/model-only changes)
+bash scripts/heavy-verify/run-all.sh \
+  --only-cpp-fuzz \
+  --fuzz-seconds 30 \
+  --out-dir /tmp/mangaalpha-cpp-fuzz-out
+
+# Run Go fuzzing + soak while skipping C++17 libFuzzer
+bash scripts/heavy-verify/run-all.sh \
+  --skip-cpp-fuzz \
+  --skip-docker \
+  --skip-apk \
+  --no-dm-delay \
+  --scale smoke \
+  --soak-seconds 15 \
+  --out-dir /tmp/mangaalpha-go-fuzz-out
+```
+
 ### Individual Suites & Unit Tests
 
 ```bash

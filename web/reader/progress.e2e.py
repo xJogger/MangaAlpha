@@ -516,6 +516,46 @@ def press_chapter_hotkey(page, key, expected_url_re, timeout=6.0):
     expect(page).to_have_url(expected_url_re)
 
 
+def ensure_reader_overlay_visible(
+    page,
+    target_locator,
+    click_xy=(550, 400),
+    timeout=6.0,
+    retry_interval=1.2,
+    use_touch=False,
+    hotkey=None,
+):
+    if target_locator.is_visible():
+        expect(target_locator).to_be_visible()
+        return
+    page.evaluate("""() => {
+        if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+        }
+        if (document.body && typeof document.body.focus === 'function') {
+            document.body.focus();
+        }
+    }""")
+    deadline = time.monotonic() + timeout
+    last_attempt = None
+    while True:
+        if target_locator.is_visible():
+            break
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if last_attempt is None or now - last_attempt >= retry_interval:
+            if hotkey is not None:
+                page.keyboard.press(hotkey)
+            elif use_touch:
+                page.touchscreen.tap(click_xy[0], click_xy[1])
+            else:
+                page.mouse.click(click_xy[0], click_xy[1])
+            last_attempt = now
+        page.wait_for_timeout(80)
+    expect(target_locator).to_be_visible()
+
+
 def wait_saved(page, fixture, book, start, end):
     path = fixture.progress(book)
     with page.expect_response(lambda response: (
@@ -645,14 +685,7 @@ def parallel_startup(fixture):
             full_list.pop().continue_()
         # The fourth volume was outside the seed and is now available to the mounted viewer.
         chapter_select = page.locator('[aria-labelledby="reader-nav-bar-desktop-chapter-select"]')
-        overlay_deadline = time.monotonic() + 6.0
-        last_toggle = None
-        while not chapter_select.is_visible() and time.monotonic() < overlay_deadline:
-            now = time.monotonic()
-            if last_toggle is None or now - last_toggle >= 0.5:
-                page.mouse.click(550, 400)
-                last_toggle = now
-            page.wait_for_timeout(50)
+        ensure_reader_overlay_visible(page, chapter_select, click_xy=(550, 400))
         expect(chapter_select).to_contain_text(third["name"])
         chapter_select.click()
         expect(page.get_by_text("Volume 04.cbz", exact=True)).to_be_visible()
@@ -1615,9 +1648,8 @@ def mobile_temp_low_bw_and_settings_clear(fixture):
 
             # Open reader settings and explicitly turn off low-bandwidth:
             # must clear lowBandwidthSession and reload page 2 without low_bw=1.
-            page.mouse.click(195, 422)
             settings_btn = page.get_by_role("button", name=re.compile("设置|Settings"))
-            expect(settings_btn).to_be_visible(timeout=5000)
+            ensure_reader_overlay_visible(page, settings_btn, click_xy=(195, 422))
             settings_btn.click()
             behaviour_tab = page.get_by_role("tab", name=re.compile("行为|Behaviour"))
             expect(behaviour_tab).to_be_visible(timeout=5000)
@@ -1744,13 +1776,8 @@ def manga_filters_moire_levels_and_per_series_scope(fixture):
             assert original["topR"] > original["botR"] + 60, original
             assert original["botB"] > original["topB"] + 60, original
 
-            page.keyboard.press("m")
             quick = page.get_by_role("button", name="一键抗撞网清晰", exact=True)
-            try:
-                expect(quick).to_be_visible(timeout=2000)
-            except AssertionError:
-                page.mouse.click(550, 400)
-                expect(quick).to_be_visible(timeout=5000)
+            ensure_reader_overlay_visible(page, quick, click_xy=(550, 400))
             quick.click()
             expect(page.get_by_role("button", name="抗撞网已开启", exact=True)).to_be_visible()
 
@@ -2354,9 +2381,7 @@ def _bub_assert_overlay_closed(page, timeout=2500):
 
 def _bub_open_settings(page):
     button = page.get_by_role("button", name=re.compile("设置|Settings"))
-    if button.count() == 0 or not button.first.is_visible():
-        page.keyboard.press("m")
-    button.wait_for(state="visible", timeout=10000)
+    ensure_reader_overlay_visible(page, button, hotkey="m", timeout=10.0)
     button.click()
     tab = page.get_by_role("tab", name=re.compile("气泡|Bubble"))
     tab.wait_for(state="visible", timeout=10000)
@@ -2517,9 +2542,11 @@ def bubble_magnifier_interactions_and_modes(fixture):
             goto_page("Page #1")
 
             # --- Overlay quick toggle stays in sync with the series setting. ---
-            page.keyboard.press("m")
-            page.get_by_role("button", name="气泡放大已开启", exact=True).wait_for(
-                state="visible", timeout=10000
+            ensure_reader_overlay_visible(
+                page,
+                page.get_by_role("button", name="气泡放大已开启", exact=True),
+                hotkey="m",
+                timeout=10.0,
             )
             page.get_by_role("button", name="气泡放大已开启", exact=True).click()
             wait_settings(
@@ -3184,9 +3211,7 @@ def bubble_magnifier_baked_levels_invert_override_src(fixture):
             # Verify 3B-P1-1 live in browser: disabling bubble magnifier immediately clears unfiltered ImageBitmap/registry,
             # and re-enabling restores the in-memory blob source cleanly with zero extra page fetches.
             quick_on = page.get_by_role("button", name="气泡放大已开启", exact=True)
-            if quick_on.count() == 0 or not quick_on.first.is_visible():
-                page.keyboard.press("m")
-            quick_on.wait_for(state="visible", timeout=10000)
+            ensure_reader_overlay_visible(page, quick_on, hotkey="m", timeout=10.0)
             quick_on.click()
             page.wait_for_function(
                 """() => {
