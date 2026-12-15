@@ -255,8 +255,19 @@ if [[ "${WITH_ANDROID}" -eq 1 && "${WEB_ONLY}" -eq 0 ]]; then
 
     echo "==> Running KVM Android real-bubble suite (out=${android_out})..."
     set +e
-    "${android_cmd[@]}"
-    rc=$?
+    if [[ -z "${ANDROID_SERIAL:-}" && -n "${ANDROID_EMU_WRAPPER:-}" ]]; then
+      if command -v "${ANDROID_EMU_WRAPPER}" >/dev/null 2>&1 || [[ -x "${ANDROID_EMU_WRAPPER}" ]]; then
+        echo "==> Launching ephemeral KVM Android emulator via ANDROID_EMU_WRAPPER (--api 34 --memory 4352 --cores 4)..."
+        "${ANDROID_EMU_WRAPPER}" run --api 34 --memory 4352 --cores 4 -- "${android_cmd[@]}"
+        rc=$?
+      else
+        echo "[ERROR] ANDROID_EMU_WRAPPER is not executable or not in PATH: ${ANDROID_EMU_WRAPPER}" >&2
+        rc=1
+      fi
+    else
+      "${android_cmd[@]}"
+      rc=$?
+    fi
     set -e
 
     STAGE_NAMES+=("android:kvm")
