@@ -47,7 +47,10 @@ LONG_PRESS_HOLD_MS = 560
 LONG_PRESS_CM_AT_MS = 540
 LONG_PRESS_REST_MS = 350
 SUPPRESSION_COOLDOWN_MS = 950
-CONSISTENCY_WARN_THRESHOLD = 0.35
+CONSISTENCY_WARN_THRESHOLD = 0.18
+CONSISTENCY_FAIL_THRESHOLD = 0.30
+HOLLOW_CORE_MIN_OPAQUE_RATIO = 0.60
+HOLLOW_CORE_ALPHA_THRESHOLD = 180
 
 # Contact sheet hard geometry limits: strictly <= 1800 x 2400 px.
 MAX_SHEET_WIDTH = 1800
@@ -61,8 +64,10 @@ ROWS_PER_SHEET = 6
 CHECKER_CELL_PX = 12
 MAGENTA_LIGHT = (255, 0, 255, 255)
 MAGENTA_DARK = (204, 0, 204, 255)
+OUTLINE_GREEN = (0, 255, 0, 255)
 
 _ALPHA64_LUT = [255 if i >= 64 else 0 for i in range(256)]
+_ALPHA128_LUT = [255 if i >= 128 else 0 for i in range(256)]
 
 _DOM_TOUCH_HELPER_JS = """
 const dispatchSyntheticTouch = (target, type, activePoints, changedPoints) => {
@@ -132,7 +137,12 @@ def resolve_default_corpus_dir() -> Path:
     return Path(DEFAULT_CORPUS_DIR)
 
 
-def git_short_commit(repo_root: Path) -> str:
+def git_short_commit(repo_root: Path, explicit_sha: str | None = None) -> str:
+    if explicit_sha and explicit_sha.strip():
+        return explicit_sha.strip()
+    env_sha = (os.environ.get("MA_GIT_COMMIT_SHA") or "").strip()
+    if env_sha:
+        return env_sha
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -197,6 +207,16 @@ def load_corpus_manifest(
         item["zone"] = normalize_case_zone(item)
         item["archetype"] = str(item.get("archetype") or "unknown")
         item["maxPageAreaRatio"] = float(item.get("maxPageAreaRatio", 0.28))
+        raw_max_dev = item.get("maxTapLpDeviation")
+        parsed_max_dev: float | None = None
+        if raw_max_dev is not None and not isinstance(raw_max_dev, bool):
+            try:
+                f_dev = float(raw_max_dev)
+                if math.isfinite(f_dev) and f_dev > 0:
+                    parsed_max_dev = f_dev
+            except (TypeError, ValueError):
+                parsed_max_dev = None
+        item["maxTapLpDeviation"] = parsed_max_dev
     for item in neg_all:
         item["nx"] = float(item["nx"])
         item["ny"] = float(item["ny"])
@@ -373,6 +393,42 @@ class PageNetworkTracker:
             if not self._in_flight and (time.monotonic() - self._last_activity) * 1000.0 >= quiet_ms:
                 return
             self.page.wait_for_timeout(40)
+
+
+def classify_page_fetches(
+    fetches: list[tuple[Any, int, Any]],
+    current_page: int,
+) -> dict[str, list[tuple[Any, int, Any]]]:
+    """Classify /pages/{n} network requests into same-page refetch vs neighbor/non-neighbor prefetch.
+
+    - ``same_page``: ``pn == current_page`` (hard red line: must be 0 per INVARIANTS.md §6.9)
+    - ``neighbor_prefetch``: ``abs(pn - current_page) == 1`` (benign background prefetch)
+    - ``non_neighbor``: ``pn != current_page and abs(pn - current_page) > 1`` (anomalous -> WARN)
+    """
+    same_page: list[tuple[Any, int, Any]] = []
+    neighbor_prefetch: list[tuple[Any, int, Any]] = []
+    non_neighbor: list[tuple[Any, int, Any]] = []
+    for entry in fetches:
+        pn = int(entry[1])
+        if pn == current_page:
+            same_page.append(entry)
+        elif abs(pn - current_page) == 1:
+            neighbor_prefetch.append(entry)
+        else:
+            non_neighbor.append(entry)
+    return {
+        "same_page": same_page,
+        "neighbor_prefetch": neighbor_prefetch,
+        "non_neighbor": non_neighbor,
+    }
+
+
+def evaluate_prefetch_warning(
+    neighbor_prefetch_fetches: int,
+    non_neighbor_page_fetches: int,
+    total_pages: int,
+) -> bool:
+    return (non_neighbor_page_fetches > 0) or (neighbor_prefetch_fetches > total_pages)
 
 
 def get_visible_page_num(page: Any) -> int | None:
@@ -787,6 +843,32 @@ def wait_and_capture_sticker(
             const scale = (nw > 0 && nh > 0) ? Math.min(ir.width / nw, ir.height / nh) : 1;
             const contentW = nw * scale;
             const contentH = nh * scale;
+            const parsePart = (raw) => {
+                const token = String(raw || '50%').trim().toLowerCase();
+                if (token === 'left' || token === 'top') return { px: 0, ratio: 0 };
+                if (token === 'center') return { px: 0, ratio: 0.5 };
+                if (token === 'right' || token === 'bottom') return { px: 0, ratio: 1 };
+                if (token.endsWith('%')) return { px: 0, ratio: (parseFloat(token) || 50) / 100 };
+                if (token.endsWith('px')) return { px: parseFloat(token) || 0, ratio: 0 };
+                return { px: 0, ratio: 0.5 };
+            };
+            const posParts = String(getComputedStyle(img).objectPosition || '50% 50%').trim().split(/\s+/);
+            let pxSpec = parsePart(posParts[0]);
+            let pySpec = parsePart(posParts[1] || posParts[0]);
+            if (posParts.length === 1 && (posParts[0] === 'top' || posParts[0] === 'bottom')) {
+                pxSpec = { px: 0, ratio: 0.5 };
+                pySpec = parsePart(posParts[0]);
+            }
+            const contentX = ir.left + pxSpec.px + (ir.width - contentW) * pxSpec.ratio;
+            const contentY = ir.top + pySpec.px + (ir.height - contentH) * pySpec.ratio;
+            const parseFourFloats = (raw) => {
+                if (!raw || typeof raw !== 'string') return null;
+                const parts = raw.split(',').map((s) => Number(s.trim()));
+                if (parts.length !== 4 || !parts.every((v) => Number.isFinite(v))) return null;
+                return parts;
+            };
+            const tightParts = parseFourFloats(canvas.dataset.readerBubbleTightRect);
+            const padParts = parseFourFloats(canvas.dataset.readerBubblePads);
             return {
                 style: popup.getAttribute('data-reader-bubble-style') || '',
                 neural: canvas.dataset.readerBubbleNeural || '',
@@ -797,6 +879,14 @@ def wait_and_capture_sticker(
                 popupRect: { x: pr.left, y: pr.top, w: pr.width, h: pr.height },
                 canvasRect: { x: cr.left, y: cr.top, w: cr.width, h: cr.height },
                 sourceRect: { x: sr.left, y: sr.top, w: sr.width, h: sr.height },
+                tightNaturalRect: tightParts
+                    ? { x: tightParts[0], y: tightParts[1], w: tightParts[2], h: tightParts[3] }
+                    : null,
+                pads: padParts
+                    ? { left: padParts[0], top: padParts[1], right: padParts[2], bottom: padParts[3] }
+                    : null,
+                imgContentX: contentX,
+                imgContentY: contentY,
                 imgContentW: contentW,
                 imgContentH: contentH,
                 naturalWidth: nw,
@@ -832,6 +922,10 @@ def wait_and_capture_sticker(
         "popupRect": dom_data["popupRect"],
         "canvasRect": dom_data["canvasRect"],
         "sourceRect": dom_data["sourceRect"],
+        "tightNaturalRect": dom_data.get("tightNaturalRect"),
+        "pads": dom_data.get("pads"),
+        "imgContentX": float(dom_data["imgContentX"]),
+        "imgContentY": float(dom_data["imgContentY"]),
         "imgContentW": float(dom_data["imgContentW"]),
         "imgContentH": float(dom_data["imgContentH"]),
         "naturalWidth": int(dom_data["naturalWidth"]),
@@ -906,6 +1000,7 @@ def analyze_sticker_png(
                 "canvasHeight": h,
                 "corners": corners,
                 "centerMaxAlpha": center_max_alpha,
+                "coreOpaqueRatio": 0.0,
                 "opaquePixels": 0,
                 "pageAreaRatio": 0.0,
                 "tightBoxPageAreaRatio": 0.0,
@@ -921,6 +1016,16 @@ def analyze_sticker_png(
     opaque_fill_ratio = opaque_pixels / float(bbox_area)
     aspect_ratio = bbox_w / float(bbox_h)
 
+    # Center 30% x 30% core window of tight opaque bbox: [bx0 + 35%..65%] x [by0 + 35%..65%], >= 1x1 px.
+    core_x0 = min(bx1 - 1, max(bx0, bx0 + int(bbox_w * 0.35)))
+    core_x1 = max(core_x0 + 1, min(bx1, bx0 + int(math.ceil(bbox_w * 0.65))))
+    core_y0 = min(by1 - 1, max(by0, by0 + int(bbox_h * 0.35)))
+    core_y1 = max(core_y0 + 1, min(by1, by0 + int(math.ceil(bbox_h * 0.65))))
+    core_total = max(1, (core_x1 - core_x0) * (core_y1 - core_y0))
+    core_hist = alpha_band.crop((core_x0, core_y0, core_x1, core_y1)).histogram()
+    core_opaque = int(sum(core_hist[HOLLOW_CORE_ALPHA_THRESHOLD:]))
+    core_opaque_ratio = core_opaque / float(core_total)
+
     sr = capture["sourceRect"]
     content_area = max(1.0, float(capture["imgContentW"]) * float(capture["imgContentH"]))
     tight_box_page_ratio = (max(0.0, float(sr["w"])) * max(0.0, float(sr["h"]))) / content_area
@@ -935,6 +1040,10 @@ def analyze_sticker_png(
         )
     if center_max_alpha <= 200:
         failures.append(f"centerMaxAlpha {center_max_alpha} <= 200")
+    if core_opaque_ratio < HOLLOW_CORE_MIN_OPAQUE_RATIO:
+        failures.append(
+            f"hollowCoreRatio {core_opaque_ratio:.3f} < {HOLLOW_CORE_MIN_OPAQUE_RATIO:.2f}"
+        )
     if corners != [0, 0, 0, 0]:
         failures.append(f"4-corner alpha not strictly 0: {corners}")
     css_filter = str(capture.get("cssFilter") or "")
@@ -960,6 +1069,7 @@ def analyze_sticker_png(
         "maxPageAreaRatio": round(max_page_area_ratio, 4),
         "corners": corners,
         "centerMaxAlpha": center_max_alpha,
+        "coreOpaqueRatio": round(core_opaque_ratio, 4),
         "sourceRect": {k: round(float(v), 2) for k, v in sr.items()},
         "popupRect": {k: round(float(v), 2) for k, v in capture["popupRect"].items()},
         "failures": failures,
@@ -970,9 +1080,15 @@ def analyze_sticker_png(
 def compute_tap_vs_longpress_consistency(
     tap_metrics: dict[str, Any],
     lp_metrics: dict[str, Any],
-) -> tuple[float | None, float | None, float | None, bool]:
-    if not (tap_metrics.get("opaqueBboxArea") and lp_metrics.get("opaqueBboxArea")):
-        return None, None, None, True
+    fail_threshold: float = CONSISTENCY_FAIL_THRESHOLD,
+) -> tuple[float | None, float | None, float | None, bool, bool]:
+    tap_opened = bool(tap_metrics.get("opened", bool(tap_metrics.get("opaqueBboxArea"))))
+    lp_opened = bool(lp_metrics.get("opened", bool(lp_metrics.get("opaqueBboxArea"))))
+    has_tap_area = bool(tap_metrics.get("opaqueBboxArea"))
+    has_lp_area = bool(lp_metrics.get("opaqueBboxArea"))
+    if not (tap_opened and lp_opened and has_tap_area and has_lp_area):
+        one_sided = (tap_opened != lp_opened) or (has_tap_area != has_lp_area)
+        return None, None, None, False, one_sided
 
     area_a = float(tap_metrics.get("pageAreaRatio") or 0.0)
     area_b = float(lp_metrics.get("pageAreaRatio") or 0.0)
@@ -986,12 +1102,15 @@ def compute_tap_vs_longpress_consistency(
     raw_b = float(lp_metrics["opaqueBboxArea"])
     raw_canvas_area_dev = abs(raw_a - raw_b) / max(raw_a, raw_b, 1e-9)
 
-    warn = (area_dev > CONSISTENCY_WARN_THRESHOLD) or (aspect_dev > CONSISTENCY_WARN_THRESHOLD)
+    max_dev = max(area_dev, aspect_dev)
+    cons_fail = max_dev > fail_threshold
+    cons_warn = (not cons_fail) and (max_dev > CONSISTENCY_WARN_THRESHOLD)
     return (
         round(area_dev, 4),
         round(aspect_dev, 4),
         round(raw_canvas_area_dev, 4),
-        warn,
+        cons_warn,
+        cons_fail,
     )
 
 
@@ -1048,16 +1167,32 @@ def run_conflict_matrix(
     negative_cases: list[dict[str, Any]],
     tracker: PageNetworkTracker,
     max_cases: int | None,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[dict[str, Any], dict[str, int]]:
     """Execute the full 6-way gesture & menu conflict matrix (C1-C6)."""
-    extra_fetches = 0
+    fetch_counts: dict[str, int] = {
+        "same_page": 0,
+        "neighbor_prefetch": 0,
+        "non_neighbor": 0,
+        "extra": 0,
+    }
     checks: dict[str, dict[str, Any]] = {}
 
-    def record_extra(before_count: int) -> int:
-        nonlocal extra_fetches
-        delta = len(tracker.slice_since(before_count))
-        extra_fetches += delta
-        return delta
+    def record_fetches(before_count: int, current_page: int) -> dict[str, int]:
+        cls = classify_page_fetches(tracker.slice_since(before_count), current_page)
+        same = len(cls["same_page"])
+        neighbor = len(cls["neighbor_prefetch"])
+        non_neighbor = len(cls["non_neighbor"])
+        total = same + neighbor + non_neighbor
+        fetch_counts["same_page"] += same
+        fetch_counts["neighbor_prefetch"] += neighbor
+        fetch_counts["non_neighbor"] += non_neighbor
+        fetch_counts["extra"] += total
+        return {
+            "same": same,
+            "neighbor": neighbor,
+            "non_neighbor": non_neighbor,
+            "extra": total,
+        }
 
     # --- C1: Left & right turn-zone true bubble single click ---
     c1_details: list[dict[str, Any]] = []
@@ -1077,10 +1212,10 @@ def run_conflict_matrix(
         req_before = tracker.count()
         page.mouse.click(pt["x"], pt["y"])
         cap = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=False)
-        delta_req = record_extra(req_before)
+        fetches = record_fetches(req_before, pnum)
         cur_page = get_visible_page_num(page)
         overlay_open = is_overlay_visible(page, book_title)
-        ok = bool(cap.get("opened")) and cur_page == pnum and not overlay_open and delta_req == 0
+        ok = bool(cap.get("opened")) and cur_page == pnum and not overlay_open and fetches["same"] == 0
         if not ok:
             c1_pass = False
         c1_details.append(
@@ -1091,7 +1226,10 @@ def run_conflict_matrix(
                 "opened": bool(cap.get("opened")),
                 "pageUnchanged": cur_page == pnum,
                 "overlayClosed": not overlay_open,
-                "extraFetches": delta_req,
+                "samePageRefetches": fetches["same"],
+                "neighborPrefetchFetches": fetches["neighbor"],
+                "nonNeighborPageFetches": fetches["non_neighbor"],
+                "extraFetches": fetches["extra"],
                 "passed": ok,
             }
         )
@@ -1112,10 +1250,10 @@ def run_conflict_matrix(
         req_before = tracker.count()
         page.mouse.click(pt["x"], pt["y"])
         cap = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=False)
-        delta_req = record_extra(req_before)
+        fetches = record_fetches(req_before, pnum)
         cur_page = get_visible_page_num(page)
         overlay_open = is_overlay_visible(page, book_title)
-        ok = bool(cap.get("opened")) and cur_page == pnum and not overlay_open and delta_req == 0
+        ok = bool(cap.get("opened")) and cur_page == pnum and not overlay_open and fetches["same"] == 0
         c2_pass = ok
         c2_details.append(
             {
@@ -1125,7 +1263,10 @@ def run_conflict_matrix(
                 "opened": bool(cap.get("opened")),
                 "pageUnchanged": cur_page == pnum,
                 "overlayClosed": not overlay_open,
-                "extraFetches": delta_req,
+                "samePageRefetches": fetches["same"],
+                "neighborPrefetchFetches": fetches["neighbor"],
+                "nonNeighborPageFetches": fetches["non_neighbor"],
+                "extraFetches": fetches["extra"],
                 "passed": ok,
             }
         )
@@ -1183,8 +1324,8 @@ def run_conflict_matrix(
             stayed_closed = not is_popup_visible(page)
             cur_page = get_visible_page_num(page)
             overlay_open = is_overlay_visible(page, book_title)
-            delta_req = record_extra(req_before)
-            ok = closed and stayed_closed and cur_page == pnum and not overlay_open and delta_req == 0
+            fetches = record_fetches(req_before, pnum)
+            ok = closed and stayed_closed and cur_page == pnum and not overlay_open and fetches["same"] == 0
             if not ok:
                 c3_pass = False
                 close_popup_if_open(page)
@@ -1196,7 +1337,10 @@ def run_conflict_matrix(
                     "closed": closed and stayed_closed,
                     "pageUnchanged": cur_page == pnum,
                     "overlayClosed": not overlay_open,
-                    "extraFetches": delta_req,
+                    "samePageRefetches": fetches["same"],
+                    "neighborPrefetchFetches": fetches["neighbor"],
+                    "nonNeighborPageFetches": fetches["non_neighbor"],
+                    "extraFetches": fetches["extra"],
                     "passed": ok,
                 }
             )
@@ -1256,8 +1400,8 @@ def run_conflict_matrix(
                     stayed_closed = not is_popup_visible(page)
                     cur_page = get_visible_page_num(page)
                     overlay_open = is_overlay_visible(page, book_title)
-                    delta_req = record_extra(req_before)
-                    ok = closed and stayed_closed and cur_page == pnum and not overlay_open and delta_req == 0
+                    fetches = record_fetches(req_before, pnum)
+                    ok = closed and stayed_closed and cur_page == pnum and not overlay_open and fetches["same"] == 0
                     if not ok:
                         c3_pass = False
                         close_popup_if_open(page)
@@ -1269,7 +1413,10 @@ def run_conflict_matrix(
                             "closed": closed and stayed_closed,
                             "pageUnchanged": cur_page == pnum,
                             "overlayClosed": not overlay_open,
-                            "extraFetches": delta_req,
+                            "samePageRefetches": fetches["same"],
+                            "neighborPrefetchFetches": fetches["neighbor"],
+                            "nonNeighborPageFetches": fetches["non_neighbor"],
+                            "extraFetches": fetches["extra"],
                             "passed": ok,
                         }
                     )
@@ -1315,7 +1462,7 @@ def run_conflict_matrix(
                 page.wait_for_timeout(60)
             popup_opened = is_popup_visible(page)
             page_after_open = get_visible_page_num(page)
-            delta_req = record_extra(req_before)
+            fetches = record_fetches(req_before, pnum)
             # Tap center again to close overlay and restore clean state.
             overlay_closed_again = False
             if overlay_opened:
@@ -1334,7 +1481,7 @@ def run_conflict_matrix(
                 and overlay_closed_again
                 and not popup_opened
                 and page_after_open == pnum
-                and delta_req == 0
+                and fetches["same"] == 0
             )
             if not ok:
                 c4_pass = False
@@ -1347,7 +1494,10 @@ def run_conflict_matrix(
                     "overlayClosedAgain": overlay_closed_again,
                     "popupOpened": popup_opened,
                     "pageUnchanged": page_after_open == pnum,
-                    "extraFetches": delta_req,
+                    "samePageRefetches": fetches["same"],
+                    "neighborPrefetchFetches": fetches["neighbor"],
+                    "nonNeighborPageFetches": fetches["non_neighbor"],
+                    "extraFetches": fetches["extra"],
                     "passed": ok,
                 }
             )
@@ -1403,7 +1553,7 @@ def run_conflict_matrix(
         req_before = tracker.count()
         lp_info = dispatch_touch_long_press(page, pnum, pt["x"], pt["y"])
         cap_lp = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=False)
-        delta_lp = record_extra(req_before)
+        fetches_lp = record_fetches(req_before, pnum)
         cur_page_lp = get_visible_page_num(page)
         overlay_lp = is_overlay_visible(page, book_title)
         ok_lp = (
@@ -1411,7 +1561,7 @@ def run_conflict_matrix(
             and bool(cap_lp.get("opened"))
             and cur_page_lp == pnum
             and not overlay_lp
-            and delta_lp == 0
+            and fetches_lp["same"] == 0
         )
         if not ok_lp:
             c5_pass = False
@@ -1422,7 +1572,7 @@ def run_conflict_matrix(
         req_before = tracker.count()
         rc_info = dispatch_desktop_right_click(page, pnum, pt["x"], pt["y"])
         cap_rc = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=False)
-        delta_rc = record_extra(req_before)
+        fetches_rc = record_fetches(req_before, pnum)
         cur_page_rc = get_visible_page_num(page)
         overlay_rc = is_overlay_visible(page, book_title)
         ok_rc = (
@@ -1430,7 +1580,7 @@ def run_conflict_matrix(
             and bool(cap_rc.get("opened"))
             and cur_page_rc == pnum
             and not overlay_rc
-            and delta_rc == 0
+            and fetches_rc["same"] == 0
         )
         if not ok_rc:
             c5_pass = False
@@ -1447,7 +1597,10 @@ def run_conflict_matrix(
                     "opened": bool(cap_lp.get("opened")),
                     "pageUnchanged": cur_page_lp == pnum,
                     "overlayClosed": not overlay_lp,
-                    "extraFetches": delta_lp,
+                    "samePageRefetches": fetches_lp["same"],
+                    "neighborPrefetchFetches": fetches_lp["neighbor"],
+                    "nonNeighborPageFetches": fetches_lp["non_neighbor"],
+                    "extraFetches": fetches_lp["extra"],
                     "passed": ok_lp,
                 },
                 "rightClick": {
@@ -1455,7 +1608,10 @@ def run_conflict_matrix(
                     "opened": bool(cap_rc.get("opened")),
                     "pageUnchanged": cur_page_rc == pnum,
                     "overlayClosed": not overlay_rc,
-                    "extraFetches": delta_rc,
+                    "samePageRefetches": fetches_rc["same"],
+                    "neighborPrefetchFetches": fetches_rc["neighbor"],
+                    "nonNeighborPageFetches": fetches_rc["non_neighbor"],
+                    "extraFetches": fetches_rc["extra"],
                     "passed": ok_rc,
                 },
                 "passed": ok_lp and ok_rc,
@@ -1482,7 +1638,7 @@ def run_conflict_matrix(
         # C6a: 560ms touch long-press + release + 350ms rest
         req_before = tracker.count()
         lp_info = dispatch_touch_long_press(page, pnum, pt["x"], pt["y"])
-        delta_lp = record_extra(req_before)
+        fetches_lp = record_fetches(req_before, pnum)
         fake_popup_lp = is_popup_visible(page) or page.locator('[data-reader-bubble-backdrop="true"]').count() > 0
         cur_page_lp = get_visible_page_num(page)
         overlay_lp = is_overlay_visible(page, book_title)
@@ -1491,7 +1647,7 @@ def run_conflict_matrix(
             and lp_info["contextMenuDefaultPrevented"] is False
             and cur_page_lp == pnum
             and not overlay_lp
-            and delta_lp == 0
+            and fetches_lp["same"] == 0
         )
         if not ok_lp:
             c6_pass = False
@@ -1503,7 +1659,7 @@ def run_conflict_matrix(
         req_before = tracker.count()
         rc_info = dispatch_desktop_right_click(page, pnum, pt["x"], pt["y"])
         page.wait_for_timeout(300)
-        delta_rc = record_extra(req_before)
+        fetches_rc = record_fetches(req_before, pnum)
         fake_popup_rc = is_popup_visible(page) or page.locator('[data-reader-bubble-backdrop="true"]').count() > 0
         cur_page_rc = get_visible_page_num(page)
         overlay_rc = is_overlay_visible(page, book_title)
@@ -1512,7 +1668,7 @@ def run_conflict_matrix(
             and rc_info["contextMenuDefaultPrevented"] is False
             and cur_page_rc == pnum
             and not overlay_rc
-            and delta_rc == 0
+            and fetches_rc["same"] == 0
         )
         if not ok_rc:
             c6_pass = False
@@ -1530,7 +1686,10 @@ def run_conflict_matrix(
                     "contextMenuDefaultPrevented": lp_info["contextMenuDefaultPrevented"],
                     "pageUnchanged": cur_page_lp == pnum,
                     "overlayClosed": not overlay_lp,
-                    "extraFetches": delta_lp,
+                    "samePageRefetches": fetches_lp["same"],
+                    "neighborPrefetchFetches": fetches_lp["neighbor"],
+                    "nonNeighborPageFetches": fetches_lp["non_neighbor"],
+                    "extraFetches": fetches_lp["extra"],
                     "passed": ok_lp,
                 },
                 "rightClick": {
@@ -1538,7 +1697,10 @@ def run_conflict_matrix(
                     "contextMenuDefaultPrevented": rc_info["contextMenuDefaultPrevented"],
                     "pageUnchanged": cur_page_rc == pnum,
                     "overlayClosed": not overlay_rc,
-                    "extraFetches": delta_rc,
+                    "samePageRefetches": fetches_rc["same"],
+                    "neighborPrefetchFetches": fetches_rc["neighbor"],
+                    "nonNeighborPageFetches": fetches_rc["non_neighbor"],
+                    "extraFetches": fetches_rc["extra"],
                     "passed": ok_rc,
                 },
                 "passed": ok_lp and ok_rc,
@@ -1547,7 +1709,7 @@ def run_conflict_matrix(
     checks["C6"] = {"passed": c6_pass, "details": c6_details}
 
     all_passed = all(bool(item["passed"]) for item in checks.values())
-    return {"skipped": False, "passed": all_passed, "checks": checks}, extra_fetches
+    return {"skipped": False, "passed": all_passed, "checks": checks}, fetch_counts
 
 
 def load_pil_fonts(pil_font_mod: Any) -> dict[str, Any]:
@@ -1592,6 +1754,156 @@ def make_magenta_checkerboard(pil_image_mod: Any, pil_draw_mod: Any, width: int,
     return board
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def compute_sticker_natural_transform(
+    sticker_w: int,
+    sticker_h: int,
+    tight_natural_rect: dict[str, Any] | None = None,
+    pads: dict[str, Any] | None = None,
+    source_rect: dict[str, Any] | None = None,
+    img_content_x: float | None = None,
+    img_content_y: float | None = None,
+    img_content_w: float | None = None,
+    img_content_h: float | None = None,
+    natural_w: int | None = None,
+    natural_h: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute exact sticker-pixel -> original-page natural-pixel affine scale & origin.
+
+    Prefers DOM dataset ``tightNaturalRect`` + ``pads`` exposed by ReaderBubbleMagnifier;
+    falls back to inverting ``sourceRect`` against ``(imgContentX/Y/W/H, naturalW/H)``
+    with zero pads (e.g. classic_card or legacy captures).
+    """
+    if sticker_w <= 0 or sticker_h <= 0:
+        return None
+
+    if isinstance(tight_natural_rect, dict) and isinstance(pads, dict):
+        tr_x = _finite_float(tight_natural_rect.get("x"))
+        tr_y = _finite_float(tight_natural_rect.get("y"))
+        tr_w = _finite_float(tight_natural_rect.get("w"))
+        tr_h = _finite_float(tight_natural_rect.get("h"))
+        pad_l = _finite_float(pads.get("left"))
+        pad_t = _finite_float(pads.get("top"))
+        pad_r = _finite_float(pads.get("right"))
+        pad_b = _finite_float(pads.get("bottom"))
+        if (
+            tr_x is not None
+            and tr_y is not None
+            and tr_w is not None
+            and tr_h is not None
+            and tr_w > 0.0
+            and tr_h > 0.0
+            and pad_l is not None
+            and pad_t is not None
+            and pad_r is not None
+            and pad_b is not None
+            and pad_l >= 0.0
+            and pad_t >= 0.0
+            and pad_r >= 0.0
+            and pad_b >= 0.0
+        ):
+            tight_w = float(sticker_w) - pad_l - pad_r
+            tight_h = float(sticker_h) - pad_t - pad_b
+            if tight_w > 0.0 and tight_h > 0.0:
+                nat_per_sx = tr_w / tight_w
+                nat_per_sy = tr_h / tight_h
+                return {
+                    "nat_x0": tr_x - pad_l * nat_per_sx,
+                    "nat_y0": tr_y - pad_t * nat_per_sy,
+                    "nat_per_sx": nat_per_sx,
+                    "nat_per_sy": nat_per_sy,
+                    "tight_x": tr_x,
+                    "tight_y": tr_y,
+                    "tight_w": tr_w,
+                    "tight_h": tr_h,
+                    "pad_l": pad_l,
+                    "pad_t": pad_t,
+                    "pad_r": pad_r,
+                    "pad_b": pad_b,
+                    "mode": "dataset",
+                }
+
+    if isinstance(source_rect, dict):
+        sr_x = _finite_float(source_rect.get("x"))
+        sr_y = _finite_float(source_rect.get("y"))
+        sr_w = _finite_float(source_rect.get("w"))
+        sr_h = _finite_float(source_rect.get("h"))
+        cx = _finite_float(img_content_x)
+        cy = _finite_float(img_content_y)
+        cw = _finite_float(img_content_w)
+        ch = _finite_float(img_content_h)
+        nw = _finite_float(natural_w)
+        nh = _finite_float(natural_h)
+        if (
+            sr_x is not None
+            and sr_y is not None
+            and sr_w is not None
+            and sr_h is not None
+            and sr_w > 0.0
+            and sr_h > 0.0
+            and cx is not None
+            and cy is not None
+            and cw is not None
+            and ch is not None
+            and cw > 0.0
+            and ch > 0.0
+            and nw is not None
+            and nh is not None
+            and nw > 0.0
+            and nh > 0.0
+        ):
+            scale_x = nw / cw
+            scale_y = nh / ch
+            tr_x = (sr_x - cx) * scale_x
+            tr_y = (sr_y - cy) * scale_y
+            tr_w = sr_w * scale_x
+            tr_h = sr_h * scale_y
+            nat_per_sx = tr_w / float(sticker_w)
+            nat_per_sy = tr_h / float(sticker_h)
+            return {
+                "nat_x0": tr_x,
+                "nat_y0": tr_y,
+                "nat_per_sx": nat_per_sx,
+                "nat_per_sy": nat_per_sy,
+                "tight_x": tr_x,
+                "tight_y": tr_y,
+                "tight_w": tr_w,
+                "tight_h": tr_h,
+                "pad_l": 0.0,
+                "pad_t": 0.0,
+                "pad_r": 0.0,
+                "pad_b": 0.0,
+                "mode": "sourceRect_fallback",
+            }
+
+    return None
+
+
+def _extract_sticker_geo(capture: dict[str, Any]) -> dict[str, Any] | None:
+    if not capture.get("opened"):
+        return None
+    return {
+        "tightNaturalRect": capture.get("tightNaturalRect"),
+        "pads": capture.get("pads"),
+        "sourceRect": capture.get("sourceRect"),
+        "imgContentX": capture.get("imgContentX"),
+        "imgContentY": capture.get("imgContentY"),
+        "imgContentW": capture.get("imgContentW"),
+        "imgContentH": capture.get("imgContentH"),
+        "naturalWidth": capture.get("naturalWidth"),
+        "naturalHeight": capture.get("naturalHeight"),
+    }
+
+
 def render_sticker_on_magenta(
     pil_image_mod: Any,
     pil_draw_mod: Any,
@@ -1601,6 +1913,9 @@ def render_sticker_on_magenta(
     header_text: str,
     fonts: dict[str, Any],
     error_label: str | None = None,
+    page_img: Any | None = None,
+    sticker_geo: dict[str, Any] | None = None,
+    pil_chops_mod: Any | None = None,
 ) -> Any:
     panel = pil_image_mod.new("RGBA", (panel_w, panel_h), (22, 27, 34, 255))
     draw = pil_draw_mod.Draw(panel)
@@ -1613,6 +1928,7 @@ def render_sticker_on_magenta(
 
     resampling = getattr(pil_image_mod, "Resampling", pil_image_mod)
     resample_nearest = getattr(resampling, "NEAREST")
+    resample_bilinear = getattr(resampling, "BILINEAR")
     resample_lanczos = getattr(resampling, "LANCZOS")
 
     if sticker_img is not None and sticker_img.width > 0 and sticker_img.height > 0:
@@ -1625,7 +1941,76 @@ def render_sticker_on_magenta(
         scaled = sticker_img.resize((rw, rh), resample)
         ox = (panel_w - rw) // 2
         oy = (body_h - rh) // 2
+
+        # Co-axial 75% magenta checkerboard + 25% grayscale original-page ghost backdrop.
+        if page_img is not None and sticker_geo is not None:
+            xform = compute_sticker_natural_transform(
+                sticker_w=sticker_img.width,
+                sticker_h=sticker_img.height,
+                tight_natural_rect=sticker_geo.get("tightNaturalRect"),
+                pads=sticker_geo.get("pads"),
+                source_rect=sticker_geo.get("sourceRect"),
+                img_content_x=sticker_geo.get("imgContentX"),
+                img_content_y=sticker_geo.get("imgContentY"),
+                img_content_w=sticker_geo.get("imgContentW"),
+                img_content_h=sticker_geo.get("imgContentH"),
+                natural_w=sticker_geo.get("naturalWidth") or page_img.width,
+                natural_h=sticker_geo.get("naturalHeight") or page_img.height,
+            )
+            if xform is not None:
+                eff_scale_x = rw / float(sticker_img.width)
+                eff_scale_y = rh / float(sticker_img.height)
+                a = xform["nat_per_sx"] / eff_scale_x
+                c = xform["nat_x0"] - ox * a
+                e = xform["nat_per_sy"] / eff_scale_y
+                f = xform["nat_y0"] - oy * e
+                page_gray_rgba = page_img.convert("L").convert("RGBA")
+                transform_cls = getattr(pil_image_mod, "Transform", pil_image_mod)
+                transform_affine = getattr(transform_cls, "AFFINE")
+                ghost_rgba = page_gray_rgba.transform(
+                    (panel_w, body_h),
+                    transform_affine,
+                    (a, 0.0, c, 0.0, e, f),
+                    resample=resample_bilinear,
+                    fillcolor=(0, 0, 0, 0),
+                )
+                valid_mask = ghost_rgba.getchannel("A")
+                blended_rgb = pil_image_mod.blend(
+                    checker.convert("RGB"),
+                    ghost_rgba.convert("RGB"),
+                    0.25,
+                ).convert("RGBA")
+                checker = pil_image_mod.composite(blended_rgb, checker, valid_mask)
+
+        # Straight-Alpha foreground composite unchanged: interior holes still reveal 75% magenta.
         checker.alpha_composite(scaled, (ox, oy))
+
+        # Closed 1px #00FF00 4-neighbor exterior contour around mask = (alpha >= 128).
+        chops = pil_chops_mod
+        if chops is None:
+            from PIL import ImageChops as chops  # type: ignore[no-redef]
+        full_alpha = pil_image_mod.new("L", (panel_w, body_h), 0)
+        full_alpha.paste(scaled.getchannel("A"), (ox, oy))
+        mask = full_alpha.point(_ALPHA128_LUT)
+
+        def _shift_mask(src: Any, dx: int, dy: int) -> Any:
+            dst = pil_image_mod.new("L", (panel_w, body_h), 0)
+            x0 = max(0, -dx)
+            y0 = max(0, -dy)
+            x1 = min(panel_w, panel_w - dx)
+            y1 = min(body_h, body_h - dy)
+            if x1 > x0 and y1 > y0:
+                dst.paste(src.crop((x0, y0, x1, y1)), (max(0, dx), max(0, dy)))
+            return dst
+
+        dilated = chops.lighter(
+            chops.lighter(_shift_mask(mask, -1, 0), _shift_mask(mask, 1, 0)),
+            chops.lighter(_shift_mask(mask, 0, -1), _shift_mask(mask, 0, 1)),
+        )
+        outline_mask = chops.subtract(dilated, mask)
+        green_layer = pil_image_mod.new("RGBA", (panel_w, body_h), OUTLINE_GREEN)
+        checker = pil_image_mod.composite(green_layer, checker, outline_mask)
+
         scale_badge = f"{target_scale:.2f}x ({sticker_img.width}x{sticker_img.height})"
         bd = pil_draw_mod.Draw(checker)
         bd.rectangle([4, body_h - 20, min(panel_w - 4, 4 + len(scale_badge) * 7 + 10), body_h - 3], fill=(0, 0, 0, 180))
@@ -1747,10 +2132,10 @@ def render_viewport_and_badges_panel(
     else:
         draw.text((vp_x + 18, vp_y + vp_slot_h // 2 - 8), "NO PREVIEW", fill=(248, 81, 73, 255), font=fonts["small"])
 
-    # Right sub-area: structured green/red/yellow diagnostic badges.
+    # Right sub-area: structured green/red/yellow diagnostic badges (strictly within SHEET_ROW_H=360).
     bx = vp_x + vp_slot_w + 10
     bw = panel_w - bx - 8
-    by = 10
+    by = 8
 
     GREEN = (31, 136, 61, 255)
     RED = (207, 34, 46, 255)
@@ -1759,16 +2144,19 @@ def render_viewport_and_badges_panel(
 
     passed = bool(result.get("passed"))
     warn = bool(result.get("consistencyWarn"))
-    if not passed:
-        draw_badge(draw, bx, by, bw, 28, "VERDICT: FAIL", RED, fonts["head"])
-    elif warn:
-        draw_badge(draw, bx, by, bw, 28, "VERDICT: PASS (WARN)", YELLOW, fonts["head"])
-    else:
-        draw_badge(draw, bx, by, bw, 28, "VERDICT: PASS", GREEN, fonts["head"])
-    by += 36
-
+    cons_fail = bool(result.get("consistencyFail"))
     tap = result.get("tap") or {}
     lp = result.get("longPress") or {}
+    both_opened = bool(tap.get("opened")) and bool(lp.get("opened"))
+    if not passed:
+        verdict_text = "VERDICT: FAIL (TAP!=LP)" if (cons_fail and both_opened) else "VERDICT: FAIL"
+        draw_badge(draw, bx, by, bw, 26, verdict_text, RED, fonts["head"])
+    elif warn:
+        draw_badge(draw, bx, by, bw, 26, "VERDICT: PASS (WARN)", YELLOW, fonts["head"])
+    else:
+        draw_badge(draw, bx, by, bw, 26, "VERDICT: PASS", GREEN, fonts["head"])
+    by += 31
+
     lim = float(result.get("maxPageAreaRatio") or 0.28)
 
     tap_area = tap.get("pageAreaRatio")
@@ -1779,14 +2167,14 @@ def render_viewport_and_badges_panel(
             bx,
             by,
             bw,
-            24,
+            22,
             f"Tap Area: {tap_area*100:.2f}% / {lim*100:.0f}%",
             GREEN if area_ok else RED,
             fonts["small"],
         )
     else:
-        draw_badge(draw, bx, by, bw, 24, "Tap Area: N/A (FAIL)", RED, fonts["small"])
-    by += 30
+        draw_badge(draw, bx, by, bw, 22, "Tap Area: N/A (FAIL)", RED, fonts["small"])
+    by += 26
 
     lp_area = lp.get("pageAreaRatio")
     if lp_area is not None:
@@ -1796,14 +2184,14 @@ def render_viewport_and_badges_panel(
             bx,
             by,
             bw,
-            24,
+            22,
             f"LP  Area: {lp_area*100:.2f}% / {lim*100:.0f}%",
             GREEN if lp_ok else RED,
             fonts["small"],
         )
     else:
-        draw_badge(draw, bx, by, bw, 24, "LP  Area: N/A (FAIL)", RED, fonts["small"])
-    by += 30
+        draw_badge(draw, bx, by, bw, 22, "LP  Area: N/A (FAIL)", RED, fonts["small"])
+    by += 26
 
     corners = tap.get("corners")
     corners_ok = corners == [0, 0, 0, 0]
@@ -1812,12 +2200,12 @@ def render_viewport_and_badges_panel(
         bx,
         by,
         bw,
-        24,
+        22,
         f"4-Corner=0: {'OK' if corners_ok else str(corners)}",
         GREEN if corners_ok else RED,
         fonts["small"],
     )
-    by += 30
+    by += 26
 
     cmax = tap.get("centerMaxAlpha")
     cmax_ok = cmax is not None and int(cmax) > 200
@@ -1826,44 +2214,77 @@ def render_viewport_and_badges_panel(
         bx,
         by,
         bw,
-        24,
+        22,
         f"CenterMaxA: {cmax if cmax is not None else 'N/A'} (>200)",
         GREEN if cmax_ok else RED,
         fonts["small"],
     )
-    by += 30
+    by += 26
+
+    tap_core = tap.get("coreOpaqueRatio")
+    lp_core = lp.get("coreOpaqueRatio")
+    if tap_core is not None and lp_core is not None:
+        core_ok = (
+            float(tap_core) >= HOLLOW_CORE_MIN_OPAQUE_RATIO
+            and float(lp_core) >= HOLLOW_CORE_MIN_OPAQUE_RATIO
+        )
+        core_text = f"CoreA>=180: T{float(tap_core)*100:.0f}% L{float(lp_core)*100:.0f}% (>=60%)"
+    elif tap_core is not None:
+        core_ok = float(tap_core) >= HOLLOW_CORE_MIN_OPAQUE_RATIO
+        core_text = f"CoreA>=180: {float(tap_core)*100:.0f}% (>=60%)"
+    elif lp_core is not None:
+        core_ok = False
+        core_text = f"CoreA>=180: T-N/A L{float(lp_core)*100:.0f}% (>=60%)"
+    else:
+        core_ok = False
+        core_text = "CoreA>=180: N/A (>=60%)"
+    draw_badge(
+        draw,
+        bx,
+        by,
+        bw,
+        22,
+        core_text,
+        GREEN if core_ok else RED,
+        fonts["small"],
+    )
+    by += 26
 
     adev = result.get("tapVsLongPressAreaDev")
     ardev = result.get("tapVsLongPressAspectDev")
     if adev is not None and ardev is not None:
         cons_text = f"Tap~LP dA={adev*100:.1f}% dAR={ardev*100:.1f}%"
-        cons_bg = YELLOW if warn else GREEN
+        cons_bg = RED if cons_fail else (YELLOW if warn else GREEN)
     else:
         cons_text = "Tap~LP: MISMATCH"
         cons_bg = RED
-    draw_badge(draw, bx, by, bw, 24, cons_text, cons_bg, fonts["small"])
-    by += 30
+    draw_badge(draw, bx, by, bw, 22, cons_text, cons_bg, fonts["small"])
+    by += 26
 
     # Compact C1..C6 matrix strip
     if conflicts.get("skipped"):
-        draw_badge(draw, bx, by, bw, 24, "C1..C6: SKIPPED", SLATE, fonts["small"])
+        draw_badge(draw, bx, by, bw, 22, "C1..C6: SKIPPED", SLATE, fonts["small"])
+        by += 26
     else:
         checks = conflicts.get("checks") or {}
         parts = [f"{k}:{'OK' if checks.get(k, {}).get('passed') else 'NO'}" for k in ("C1", "C2", "C3", "C4", "C5", "C6")]
         all_c_ok = bool(conflicts.get("passed"))
-        draw_badge(draw, bx, by, bw, 24, " ".join(parts[:3]), GREEN if all_c_ok else RED, fonts["small"])
-        by += 28
-        draw_badge(draw, bx, by, bw, 24, " ".join(parts[3:]), GREEN if all_c_ok else RED, fonts["small"])
-    by += 32
+        draw_badge(draw, bx, by, bw, 22, " ".join(parts[:3]), GREEN if all_c_ok else RED, fonts["small"])
+        by += 25
+        draw_badge(draw, bx, by, bw, 22, " ".join(parts[3:]), GREEN if all_c_ok else RED, fonts["small"])
+        by += 26
 
-    # Extra metadata / failure notes
+    # Extra metadata / failure notes (clamped strictly inside panel_h)
     cm_prev = result.get("longPressContextMenuDefaultPrevented")
     meta_line = f"neural={tap.get('neural', '?')} cmPrev={cm_prev}"
-    draw.text((bx + 2, by), meta_line[:36], fill=(139, 148, 158, 255), font=fonts["small"])
-    by += 18
-    for fail in (result.get("failures") or [])[:3]:
-        draw.text((bx + 2, by), f"! {str(fail)[:34]}", fill=(255, 123, 114, 255), font=fonts["small"])
+    if by + 13 <= panel_h - 4:
+        draw.text((bx + 2, by), meta_line[:36], fill=(139, 148, 158, 255), font=fonts["small"])
         by += 15
+    for fail in (result.get("failures") or [])[:4]:
+        if by + 13 > panel_h - 4:
+            break
+        draw.text((bx + 2, by), f"! {str(fail)[:34]}", fill=(255, 123, 114, 255), font=fonts["small"])
+        by += 14
 
     border_col = GREEN if (passed and not warn) else (YELLOW if passed else RED)
     draw.rectangle([0, 0, panel_w - 1, panel_h - 1], outline=border_col, width=2)
@@ -1878,12 +2299,15 @@ def generate_contact_sheets(
     conflicts: dict[str, Any],
     browser_name: str,
     commit_sha: str,
-    extra_page_fetches: int,
+    same_page_refetches: int,
+    neighbor_prefetch_fetches: int,
+    non_neighbor_page_fetches: int,
+    prefetch_warning: bool,
     pil_image_mod: Any,
     pil_draw_mod: Any,
     pil_font_mod: Any,
 ) -> list[dict[str, Any]]:
-    """Render paginated #FF00FF 2x visual inspection sheets (strictly <= 1800x2400 px)."""
+    """Render paginated #FF00FF+Ghost+1px#00FF00 2x visual inspection sheets (strictly <= 1800x2400 px)."""
     fonts = load_pil_fonts(pil_font_mod)
     pages_dir = corpus_dir / "pages"
     loaded_pages: dict[str, Any] = {}
@@ -1905,6 +2329,8 @@ def generate_contact_sheets(
     pass_count = sum(1 for r in positive_results if r.get("passed"))
     fail_count = len(positive_results) - pass_count
     warn_count = sum(1 for r in positive_results if r.get("consistencyWarn"))
+    bg_prefetch_total = neighbor_prefetch_fetches + non_neighbor_page_fetches
+    bg_prefetch_label = f"{bg_prefetch_total} (WARN)" if prefetch_warning else str(bg_prefetch_total)
 
     for sheet_idx in range(total_sheets):
         chunk = positive_results[sheet_idx * ROWS_PER_SHEET : (sheet_idx + 1) * ROWS_PER_SHEET]
@@ -1927,8 +2353,8 @@ def generate_contact_sheets(
         c_summary = "C1-C6:SKIP" if conflicts.get("skipped") else ("C1-C6:PASS" if conflicts.get("passed") else "C1-C6:FAIL")
         subtitle = (
             f"Positive: {pass_count}/{len(positive_results)} PASS, {fail_count} FAIL, {warn_count} WARN  |  "
-            f"extraPageFetches={extra_page_fetches}  |  {c_summary}  |  "
-            f"Checkerboard=#FF00FF/#CC00CC 12px (2x Straight-Alpha)"
+            f"samePageRefetches={same_page_refetches} | bgPrefetch={bg_prefetch_label}  |  {c_summary}  |  "
+            f"75% #FF00FF + 25% Ghost + 1px #00FF00"
         )
         draw.text((16, 12), title, fill=(240, 246, 252, 255), font=fonts["title"])
         draw.text((16, 42), subtitle, fill=(139, 148, 158, 255), font=fonts["body"])
@@ -1942,7 +2368,7 @@ def generate_contact_sheets(
             col1 = render_source_context_crop(pil_image_mod, pil_draw_mod, page_img, res, col1_w, SHEET_ROW_H, fonts)
             sheet.paste(col1, (SHEET_PAD, ry))
 
-            # Col 2: #FF00FF checkerboard with Tap (2x) and Long-Press (2x) side-by-side
+            # Col 2: 75% #FF00FF + 25% Ghost + 1px #00FF00 with Tap (2x) and Long-Press (2x) side-by-side
             c2_x = SHEET_PAD + col1_w + 12
             tap_panel = render_sticker_on_magenta(
                 pil_image_mod,
@@ -1950,9 +2376,11 @@ def generate_contact_sheets(
                 art.get("tapImage"),
                 sub_w,
                 SHEET_ROW_H,
-                "TAP (2x on #FF00FF)",
+                "TAP | 75% #FF00FF + 25% Ghost + 1px #00FF00",
                 fonts,
                 error_label="TAP FAILED",
+                page_img=page_img,
+                sticker_geo=art.get("tapGeo"),
             )
             lp_panel = render_sticker_on_magenta(
                 pil_image_mod,
@@ -1960,9 +2388,11 @@ def generate_contact_sheets(
                 art.get("lpImage"),
                 sub_w,
                 SHEET_ROW_H,
-                "LONG-PRESS 560ms (2x on #FF00FF)",
+                "LP 560ms | 75% #FF00FF + 25% Ghost + 1px #00FF00",
                 fonts,
                 error_label="LONG-PRESS FAILED",
+                page_img=page_img,
+                sticker_geo=art.get("lpGeo"),
             )
             sheet.paste(tap_panel, (c2_x, ry))
             sheet.paste(lp_panel, (c2_x + sub_w + sub_gap, ry))
@@ -2000,6 +2430,13 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
     summary = report["summary"]
     conflicts = report["conflicts"]
     verdict = "PASS" if report["passed"] else "FAIL"
+    same_page = int(report.get("samePageRefetches", 0))
+    neighbor_prefetch = int(report.get("neighborPrefetchFetches", 0))
+    non_neighbor = int(report.get("nonNeighborPageFetches", 0))
+    bg_prefetch = neighbor_prefetch + non_neighbor
+    prefetch_warn = bool(report.get("prefetchWarning", False))
+    bg_prefetch_label = f"{bg_prefetch} (WARN)" if prefetch_warn else str(bg_prefetch)
+    cons_fail_count = int(summary.get("consistencyFailCount", 0))
     lines: list[str] = [
         f"# Real-Manga Bubble Visual & Conflict Verification ({verdict})",
         "",
@@ -2010,8 +2447,8 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
         f"- **Commit**: `{report['commit']}`",
         f"- **Timestamp (UTC)**: `{report['timestamp']}`",
         f"- **Viewport**: `{report['viewport']['width']}x{report['viewport']['height']}@{report['viewport']['deviceScaleFactor']}x` (mobile touch)",
-        f"- **Positive Cases**: `{summary['positivePass']}/{summary['positivePass'] + summary['positiveFail']}` PASS (`{summary['consistencyWarnCount']}` Tap~LongPress warnings)",
-        f"- **Extra `/pages/` Fetches**: `{report['extraPageFetches']}` (must be `0`)",
+        f"- **Positive Cases**: `{summary['positivePass']}/{summary['positivePass'] + summary['positiveFail']}` PASS (`{cons_fail_count}` Tap~LP splits, `{summary['consistencyWarnCount']}` Tap~LP warnings)",
+        f"- **Page Fetches**: `samePageRefetches={same_page}` (must be `0`) | `bgPrefetch={bg_prefetch_label}` (`neighbor={neighbor_prefetch}`, `nonNeighbor={non_neighbor}`, `extraTotal={report['extraPageFetches']}`)",
         f"- **Static Asset Fetches**: `bubble_core.wasm={report['wasmFetches']}`, `bubble_micro_unet_v2.mabm={report['modelFetches']}`",
         f"- **Page Errors**: `{len(report['pageErrors'])}`",
         "",
@@ -2019,9 +2456,14 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
 
     failed_pos = [r for r in report["positiveResults"] if not r["passed"]]
     warn_pos = [r for r in report["positiveResults"] if r["passed"] and r["consistencyWarn"]]
-    if failed_pos or warn_pos or (not conflicts["skipped"] and not conflicts["passed"]):
-        lines.append("## Attention Items (Failures & Consistency Warnings)")
+    if failed_pos or warn_pos or prefetch_warn or (not conflicts["skipped"] and not conflicts["passed"]):
+        lines.append("## Attention Items (Failures & Warnings)")
         lines.append("")
+        if prefetch_warn:
+            lines.append(
+                f"- **WARN** Background prefetch anomaly: `neighborPrefetchFetches={neighbor_prefetch}` "
+                f"(cbzTotalPages={report.get('cbzTotalPages')}), `nonNeighborPageFetches={non_neighbor}`"
+            )
         for r in failed_pos:
             lines.append(f"- **FAIL** `{r['id']}` (`{r['archetype']}`, `{r['zone']}`): {'; '.join(r['failures'])}")
         for r in warn_pos:
@@ -2037,7 +2479,7 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
 
     lines.extend(
         [
-            "## Contact Sheets (<= 1800x2400 px, #FF00FF 2x Straight-Alpha)",
+            "## Contact Sheets (<= 1800x2400 px, 75% #FF00FF + 25% Ghost + 1px #00FF00)",
             "",
             "| Sheet | Size | Cases |",
             "| --- | --- | --- |",
@@ -2066,8 +2508,8 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
         [
             "## Positive Cases Quantitative Table",
             "",
-            "| ID | Archetype | Zone | Tap Area% / Limit% | LP Area% | 4-Corner | CenterA | Tap~LP dA / dAR | Status |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| ID | Archetype | Zone | Tap Area% / Limit% | LP Area% | 4-Corner | CenterA | CoreOpaque (T / LP) | Tap~LP dA / dAR | Status |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     for r in report["positiveResults"]:
@@ -2078,12 +2520,14 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
         lim = f"{r['maxPageAreaRatio']*100:.0f}%"
         corners = "0,0,0,0" if tap.get("corners") == [0, 0, 0, 0] else str(tap.get("corners"))
         cmax = str(tap.get("centerMaxAlpha", "N/A"))
+        tap_core = f"{tap['coreOpaqueRatio']*100:.0f}%" if tap.get("coreOpaqueRatio") is not None else "N/A"
+        lp_core = f"{lp['coreOpaqueRatio']*100:.0f}%" if lp.get("coreOpaqueRatio") is not None else "N/A"
         adev = f"{r['tapVsLongPressAreaDev']*100:.1f}%" if r.get("tapVsLongPressAreaDev") is not None else "N/A"
         ardev = f"{r['tapVsLongPressAspectDev']*100:.1f}%" if r.get("tapVsLongPressAspectDev") is not None else "N/A"
         st = "FAIL" if not r["passed"] else ("WARN" if r["consistencyWarn"] else "PASS")
         lines.append(
             f"| `{r['id']}` | `{r['archetype']}` | `{r['zone']}` | `{tap_area} / {lim}` | `{lp_area}` | "
-            f"`{corners}` | `{cmax}` | `{adev} / {ardev}` | `{st}` |"
+            f"`{corners}` | `{cmax}` | `{tap_core} / {lp_core}` | `{adev} / {ardev}` | `{st}` |"
         )
     lines.append("")
 
@@ -2141,11 +2585,489 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Playwright browser engine (overrides FK115_E2E_BROWSER; default: chromium)",
     )
+    parser.add_argument(
+        "--commit-sha",
+        type=str,
+        default=None,
+        help="Git short commit SHA to display in contact sheets and reports (overrides MA_GIT_COMMIT_SHA and git)",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline pure-function unittest suite covering FP1-FP4 without browser/server/corpus",
+    )
     return parser.parse_args(argv)
+
+
+def run_self_tests() -> int:
+    import unittest
+
+    try:
+        from PIL import Image, ImageChops, ImageDraw, ImageFont
+    except ImportError as exc:
+        print(f"[ERROR] Pillow (PIL) is required for --self-test: {exc}", file=sys.stderr)
+        return 1
+
+    def encode_rgba_png(img: Any) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def make_capture(
+        img: Any,
+        *,
+        source_rect: dict[str, float] | None = None,
+        tight_natural_rect: dict[str, float] | None = None,
+        pads: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "opened": True,
+            "pngBytes": encode_rgba_png(img),
+            "style": "natural_sticker",
+            "neural": "1",
+            "cssFilter": "none",
+            "canvasWidth": img.width,
+            "canvasHeight": img.height,
+            "dpr": 2.0,
+            "popupRect": {"x": 20.0, "y": 20.0, "w": 120.0, "h": 120.0},
+            "canvasRect": {"x": 20.0, "y": 20.0, "w": 120.0, "h": 120.0},
+            "sourceRect": source_rect or {"x": 50.0, "y": 50.0, "w": 80.0, "h": 80.0},
+            "tightNaturalRect": tight_natural_rect,
+            "pads": pads,
+            "imgContentX": 10.0,
+            "imgContentY": 20.0,
+            "imgContentW": 400.0,
+            "imgContentH": 600.0,
+            "naturalWidth": 800,
+            "naturalHeight": 1200,
+        }
+
+    class RealBubbleVisualSelfTests(unittest.TestCase):
+        def test_fp1_dataset_mapping_ghost_backdrop_outline_and_hole(self) -> None:
+            # 200x200 white manga page with a thick black vertical bar at nx in [14..22] (outside sticker, inside panel)
+            page = Image.new("RGB", (200, 200), (255, 255, 255))
+            pd = ImageDraw.Draw(page)
+            pd.rectangle([14, 0, 22, 199], fill=(0, 0, 0))
+
+            # 60x60 sticker mapped to tightNaturalRect=(40,40,40,40), pads=(10,10,10,10) -> nat_x0=30, nat_y0=30, scale=1.0
+            sticker = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(sticker)
+            sd.ellipse([12, 12, 47, 47], fill=(255, 255, 255, 255))
+            # Punch a transparent center hole (radius 4) to verify 75% bright magenta shows through.
+            sd.ellipse([26, 26, 33, 33], fill=(0, 0, 0, 0))
+
+            geo = {
+                "tightNaturalRect": {"x": 40.0, "y": 40.0, "w": 40.0, "h": 40.0},
+                "pads": {"left": 10.0, "top": 10.0, "right": 10.0, "bottom": 10.0},
+                "naturalWidth": 200,
+                "naturalHeight": 200,
+            }
+            xform = compute_sticker_natural_transform(
+                60, 60, tight_natural_rect=geo["tightNaturalRect"], pads=geo["pads"]
+            )
+            self.assertIsNotNone(xform)
+            assert xform is not None
+            self.assertEqual(xform["mode"], "dataset")
+            self.assertAlmostEqual(xform["nat_x0"], 30.0, places=6)
+            self.assertAlmostEqual(xform["nat_y0"], 30.0, places=6)
+            self.assertAlmostEqual(xform["nat_per_sx"], 1.0, places=6)
+
+            fonts = load_pil_fonts(ImageFont)
+            panel = render_sticker_on_magenta(
+                Image,
+                ImageDraw,
+                sticker,
+                354,
+                360,
+                "TAP | 75% #FF00FF + 25% Ghost + 1px #00FF00",
+                fonts,
+                page_img=page,
+                sticker_geo=geo,
+                pil_chops_mod=ImageChops,
+            )
+            bar_h = 26
+            body_h = 360 - bar_h
+            # sticker 60x60 scaled 2x -> 120x120 centered at ox=(354-120)//2=117, oy=(334-120)//2=107
+            ox = (354 - 120) // 2
+            oy = (body_h - 120) // 2
+
+            # 1) Verify closed 1px #00FF00 exterior outline exists right outside the bubble & hole.
+            body = panel.crop((0, bar_h, 354, 360))
+            green_pixels = [
+                (x, y)
+                for y in range(body_h)
+                for x in range(354)
+                if body.getpixel((x, y))[:3] == (0, 255, 0)
+            ]
+            self.assertGreater(len(green_pixels), 100, "expected continuous 1px #00FF00 exterior outline")
+
+            # 2) Verify opaque white bubble foreground stays pure white (no magenta cast).
+            fg_px = body.getpixel((ox + 36, oy + 60))[:3]  # sx=18, sy=30 inside white ring
+            self.assertEqual(fg_px, (255, 255, 255))
+
+            # 3) Verify center transparent hole reveals bright 75% magenta + 25% white ghost (R>=200, B>=200, G~64).
+            hole_px = body.getpixel((ox + 60, oy + 60))[:3]  # sx=30, sy=30 dead center of hole
+            self.assertGreaterEqual(hole_px[0], 200)
+            self.assertGreaterEqual(hole_px[2], 200)
+            self.assertLessEqual(hole_px[1], 80)
+            self.assertGreaterEqual(hole_px[1], 50)  # 25% white ghost lifts G from 0 -> ~64
+
+            # 4) Verify ghost background reacts to the black vertical bar at nx in [14..22]:
+            #    nx = 30 + (px - ox) * 0.5 => nx=18 maps to px = ox - 24; nx=6 maps to px = ox - 48 (white page).
+            #    Pick identical checker phase (24px period: ox - 24 and ox - 48 have exact same checker phase!).
+            dark_line_px = body.getpixel((ox - 24, oy + 60))[:3]
+            white_bg_px = body.getpixel((ox - 48, oy + 60))[:3]
+            self.assertGreater(white_bg_px[1] - dark_line_px[1], 50, "white ghost vs black line must differ by ~64")
+            self.assertLessEqual(dark_line_px[1], 4, "black line over magenta must keep G near 0")
+
+            # 5) Verify pixels outside original page bounds (nx < 0 -> px < ox - 60) stay 100% pure magenta.
+            oob_px = body.getpixel((10, 10))[:3]
+            self.assertEqual(oob_px[1], 0)
+            self.assertIn(oob_px[0], (204, 255))
+            self.assertEqual(oob_px[0], oob_px[2])
+
+        def test_fp1_source_rect_fallback_transform(self) -> None:
+            page = Image.new("RGB", (800, 1200), (240, 240, 240))
+            pd = ImageDraw.Draw(page)
+            pd.rectangle([0, 0, 799, 120], fill=(10, 10, 10))
+
+            sticker = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(sticker)
+            sd.ellipse([10, 10, 89, 89], fill=(250, 250, 250, 255))
+
+            # imgContent (10, 20, 400, 600) maps 1:2 to natural (800, 1200)
+            # sourceRect (110, 120, 50, 50) -> tightNaturalRect (200, 200, 100, 100)
+            geo = {
+                "tightNaturalRect": None,
+                "pads": None,
+                "sourceRect": {"x": 110.0, "y": 120.0, "w": 50.0, "h": 50.0},
+                "imgContentX": 10.0,
+                "imgContentY": 20.0,
+                "imgContentW": 400.0,
+                "imgContentH": 600.0,
+                "naturalWidth": 800,
+                "naturalHeight": 1200,
+            }
+            xform = compute_sticker_natural_transform(
+                100,
+                100,
+                tight_natural_rect=None,
+                pads=None,
+                source_rect=geo["sourceRect"],
+                img_content_x=geo["imgContentX"],
+                img_content_y=geo["imgContentY"],
+                img_content_w=geo["imgContentW"],
+                img_content_h=geo["imgContentH"],
+                natural_w=geo["naturalWidth"],
+                natural_h=geo["naturalHeight"],
+            )
+            self.assertIsNotNone(xform)
+            assert xform is not None
+            self.assertEqual(xform["mode"], "sourceRect_fallback")
+            self.assertAlmostEqual(xform["nat_x0"], 200.0, places=6)
+            self.assertAlmostEqual(xform["nat_y0"], 200.0, places=6)
+            self.assertAlmostEqual(xform["nat_per_sx"], 1.0, places=6)
+
+            fonts = load_pil_fonts(ImageFont)
+            panel = render_sticker_on_magenta(
+                Image,
+                ImageDraw,
+                sticker,
+                354,
+                360,
+                "FALLBACK | 75% #FF00FF + 25% Ghost + 1px #00FF00",
+                fonts,
+                page_img=page,
+                sticker_geo=geo,
+                pil_chops_mod=ImageChops,
+            )
+            body = panel.crop((0, 26, 354, 360))
+            has_green = any(
+                body.getpixel((x, y))[:3] == (0, 255, 0)
+                for y in range(body.height)
+                for x in range(body.width)
+            )
+            self.assertTrue(has_green)
+
+        def test_fp2_git_short_commit_priority(self) -> None:
+            repo_root = Path(__file__).resolve().parents[2]
+            prev_env = os.environ.get("MA_GIT_COMMIT_SHA")
+            try:
+                os.environ["MA_GIT_COMMIT_SHA"] = "env1234"
+                # 1) explicit CLI arg takes top precedence
+                self.assertEqual(git_short_commit(repo_root, "cli9999"), "cli9999")
+                self.assertEqual(git_short_commit(repo_root, "  cli8888  "), "cli8888")
+                # 2) env var beats git rev-parse
+                self.assertEqual(git_short_commit(repo_root, None), "env1234")
+                self.assertEqual(git_short_commit(repo_root, "   "), "env1234")
+                # 3) git rev-parse works when env is empty
+                os.environ.pop("MA_GIT_COMMIT_SHA", None)
+                git_sha = git_short_commit(repo_root, None)
+                self.assertNotEqual(git_sha, "unknown")
+                self.assertGreaterEqual(len(git_sha), 6)
+                # 4) fallback to "unknown" outside any git repo
+                with tempfile.TemporaryDirectory(prefix="ma-nogit-test-") as td:
+                    self.assertEqual(git_short_commit(Path(td), None), "unknown")
+            finally:
+                if prev_env is None:
+                    os.environ.pop("MA_GIT_COMMIT_SHA", None)
+                else:
+                    os.environ["MA_GIT_COMMIT_SHA"] = prev_env
+
+        def test_fp3_hollow_core_gate_blocks_donut_and_passes_solid(self) -> None:
+            # Solid opaque ellipse: must PASS with coreOpaqueRatio near 1.0
+            solid = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(solid)
+            sd.ellipse([10, 10, 109, 109], fill=(255, 255, 255, 255))
+            solid_metrics, _ = analyze_sticker_png(make_capture(solid), 0.28, Image)
+            self.assertTrue(solid_metrics["passed"], f"solid ellipse failed: {solid_metrics.get('failures')}")
+            self.assertGreaterEqual(solid_metrics["coreOpaqueRatio"], 0.95)
+
+            # Hollow ring/horseshoe with a tiny 2x2 opaque speck in the middle:
+            # legacy centerMaxAlpha > 200 would pass, but hollow core (< 0.60) MUST fail!
+            hollow = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+            hd = ImageDraw.Draw(hollow)
+            hd.ellipse([10, 10, 109, 109], fill=(255, 255, 255, 255))
+            hd.ellipse([30, 30, 89, 89], fill=(0, 0, 0, 0))
+            hd.rectangle([59, 59, 60, 60], fill=(255, 255, 255, 255))
+            hollow_metrics, _ = analyze_sticker_png(make_capture(hollow), 0.28, Image)
+            self.assertGreater(hollow_metrics["centerMaxAlpha"], 200)
+            self.assertLess(hollow_metrics["coreOpaqueRatio"], HOLLOW_CORE_MIN_OPAQUE_RATIO)
+            self.assertFalse(hollow_metrics["passed"])
+            self.assertTrue(
+                any("hollowCoreRatio" in msg for msg in hollow_metrics["failures"]),
+                f"expected hollowCoreRatio failure, got {hollow_metrics['failures']}",
+            )
+
+        def test_fp3_tap_vs_lp_consistency_tiers_and_manifest_override(self) -> None:
+            def mk(area: float, ar: float = 1.0, bbox_area: int = 5000) -> dict[str, Any]:
+                return {
+                    "opened": True,
+                    "opaqueBboxArea": bbox_area,
+                    "pageAreaRatio": area,
+                    "aspectRatio": ar,
+                }
+
+            # 10% dev -> PASS (no warn, no fail)
+            d_a, d_ar, _, warn, fail = compute_tap_vs_longpress_consistency(mk(0.10), mk(0.09))
+            self.assertAlmostEqual(d_a or 0.0, 0.10, places=3)
+            self.assertAlmostEqual(d_ar or 0.0, 0.0, places=3)
+            self.assertFalse(warn)
+            self.assertFalse(fail)
+
+            # 25% dev -> YELLOW WARN (warn=True, fail=False)
+            d_a, _, _, warn, fail = compute_tap_vs_longpress_consistency(mk(0.10), mk(0.075))
+            self.assertAlmostEqual(d_a or 0.0, 0.25, places=3)
+            self.assertTrue(warn)
+            self.assertFalse(fail)
+
+            # 35% dev -> RED FAIL (warn=False, fail=True)
+            d_a, _, _, warn, fail = compute_tap_vs_longpress_consistency(mk(0.10), mk(0.065))
+            self.assertAlmostEqual(d_a or 0.0, 0.35, places=3)
+            self.assertFalse(warn)
+            self.assertTrue(fail)
+
+            # Aspect ratio 35% split also triggers FAIL
+            _, d_ar, _, warn, fail = compute_tap_vs_longpress_consistency(mk(0.10, 1.0), mk(0.10, 0.65))
+            self.assertAlmostEqual(d_ar or 0.0, 0.35, places=3)
+            self.assertFalse(warn)
+            self.assertTrue(fail)
+
+            # Explicit maxTapLpDeviation override (0.40) converts 35% from FAIL to WARN
+            _, _, _, warn, fail = compute_tap_vs_longpress_consistency(
+                mk(0.10), mk(0.065), fail_threshold=0.40
+            )
+            self.assertTrue(warn)
+            self.assertFalse(fail)
+
+            # One-sided open -> None devs, warn=False, fail=True
+            d_a, d_ar, d_raw, warn, fail = compute_tap_vs_longpress_consistency(
+                mk(0.10), {"opened": False}
+            )
+            self.assertIsNone(d_a)
+            self.assertIsNone(d_ar)
+            self.assertIsNone(d_raw)
+            self.assertFalse(warn)
+            self.assertTrue(fail)
+
+            # Verify load_corpus_manifest parses maxTapLpDeviation properly
+            with tempfile.TemporaryDirectory(prefix="ma-manifest-test-") as td:
+                mdir = Path(td)
+                (mdir / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "positiveCases": [
+                                {"id": "c1", "page": "p1.png", "nx": 0.5, "ny": 0.5, "maxTapLpDeviation": 0.42},
+                                {"id": "c2", "page": "p1.png", "nx": 0.5, "ny": 0.5},
+                                {"id": "c3", "page": "p1.png", "nx": 0.5, "ny": 0.5, "maxTapLpDeviation": -0.1},
+                            ],
+                            "negativeCases": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                pos, _, _ = load_corpus_manifest(mdir, None)
+                self.assertAlmostEqual(pos[0]["maxTapLpDeviation"], 0.42, places=6)
+                self.assertIsNone(pos[1]["maxTapLpDeviation"])
+                self.assertIsNone(pos[2]["maxTapLpDeviation"])
+
+        def test_fp4_classify_page_fetches_and_prefetch_warning(self) -> None:
+            fetches = [
+                (1.0, 5, "http://127.0.0.1/api/v1/books/b/pages/5"),
+                (1.1, 6, "http://127.0.0.1/api/v1/books/b/pages/6"),
+                (1.2, 4, "http://127.0.0.1/api/v1/books/b/pages/4"),
+                (1.3, 8, "http://127.0.0.1/api/v1/books/b/pages/8"),
+                (1.4, 2, "http://127.0.0.1/api/v1/books/b/pages/2"),
+            ]
+            cls = classify_page_fetches(fetches, current_page=5)
+            self.assertEqual([pn for _, pn, _ in cls["same_page"]], [5])
+            self.assertEqual([pn for _, pn, _ in cls["neighbor_prefetch"]], [6, 4])
+            self.assertEqual([pn for _, pn, _ in cls["non_neighbor"]], [8, 2])
+
+            # Benign neighbor prefetch only -> no warning
+            self.assertFalse(evaluate_prefetch_warning(neighbor_prefetch_fetches=4, non_neighbor_page_fetches=0, total_pages=10))
+            self.assertFalse(evaluate_prefetch_warning(neighbor_prefetch_fetches=10, non_neighbor_page_fetches=0, total_pages=10))
+            # Prefetch storm (> total_pages) -> WARN
+            self.assertTrue(evaluate_prefetch_warning(neighbor_prefetch_fetches=11, non_neighbor_page_fetches=0, total_pages=10))
+            # Any non-neighbor fetch -> WARN
+            self.assertTrue(evaluate_prefetch_warning(neighbor_prefetch_fetches=0, non_neighbor_page_fetches=1, total_pages=10))
+
+        def test_fp1_to_fp4_contact_sheet_and_markdown_summary(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="ma-sheet-md-test-") as td:
+                root = Path(td)
+                corpus_dir = root / "corpus"
+                pages_dir = corpus_dir / "pages"
+                pages_dir.mkdir(parents=True)
+                out_dir = root / "out"
+                out_dir.mkdir(parents=True)
+
+                page = Image.new("RGB", (400, 600), (245, 245, 245))
+                ImageDraw.Draw(page).rectangle([40, 40, 360, 560], outline=(20, 20, 20), width=4)
+                page.save(pages_dir / "p1.png", format="PNG")
+
+                sticker = Image.new("RGBA", (80, 80), (0, 0, 0, 0))
+                ImageDraw.Draw(sticker).ellipse([10, 10, 69, 69], fill=(255, 255, 255, 255))
+                geo = {
+                    "tightNaturalRect": {"x": 120.0, "y": 160.0, "w": 60.0, "h": 60.0},
+                    "pads": {"left": 10.0, "top": 10.0, "right": 10.0, "bottom": 10.0},
+                    "naturalWidth": 400,
+                    "naturalHeight": 600,
+                }
+                result_entry = {
+                    "id": "case_split_demo",
+                    "page": "p1.png",
+                    "pageNum": 2,
+                    "nx": 0.4,
+                    "ny": 0.35,
+                    "archetype": "broken_small",
+                    "zone": "center",
+                    "maxPageAreaRatio": 0.28,
+                    "maxTapLpDeviation": 0.30,
+                    "passed": False,
+                    "consistencyWarn": False,
+                    "consistencyFail": True,
+                    "tapVsLongPressAreaDev": 0.36,
+                    "tapVsLongPressAspectDev": 0.12,
+                    "tapVsLongPressRawCanvasAreaDev": 0.36,
+                    "longPressContextMenuDefaultPrevented": True,
+                    "tap": {
+                        "opened": True,
+                        "passed": True,
+                        "neural": "1",
+                        "pageAreaRatio": 0.08,
+                        "corners": [0, 0, 0, 0],
+                        "centerMaxAlpha": 255,
+                        "coreOpaqueRatio": 0.94,
+                    },
+                    "longPress": {
+                        "opened": True,
+                        "passed": True,
+                        "neural": "1",
+                        "pageAreaRatio": 0.0512,
+                        "corners": [0, 0, 0, 0],
+                        "centerMaxAlpha": 255,
+                        "coreOpaqueRatio": 0.91,
+                    },
+                    "failures": ["tap vs lp split: dA=36.0%, dAR=12.0% > 30%"],
+                }
+                conflicts = {"skipped": True, "passed": True, "checks": {}}
+                sheets = generate_contact_sheets(
+                    out_dir=out_dir,
+                    corpus_dir=corpus_dir,
+                    positive_results=[result_entry],
+                    artifacts_by_id={
+                        "case_split_demo": {
+                            "tapImage": sticker,
+                            "lpImage": sticker,
+                            "tapGeo": geo,
+                            "lpGeo": geo,
+                            "viewportPng": None,
+                        }
+                    },
+                    conflicts=conflicts,
+                    browser_name="chromium",
+                    commit_sha="deadbee",
+                    same_page_refetches=0,
+                    neighbor_prefetch_fetches=2,
+                    non_neighbor_page_fetches=1,
+                    prefetch_warning=True,
+                    pil_image_mod=Image,
+                    pil_draw_mod=ImageDraw,
+                    pil_font_mod=ImageFont,
+                )
+                self.assertEqual(len(sheets), 1)
+                self.assertLessEqual(sheets[0]["width"], MAX_SHEET_WIDTH)
+                self.assertLessEqual(sheets[0]["height"], MAX_SHEET_HEIGHT)
+                self.assertTrue((out_dir / sheets[0]["file"]).is_file())
+
+                report = {
+                    "schemaVersion": 1,
+                    "browser": "chromium",
+                    "commit": "deadbee",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "viewport": {"width": 412, "height": 915, "deviceScaleFactor": 2},
+                    "cbzTotalPages": 4,
+                    "samePageRefetches": 0,
+                    "neighborPrefetchFetches": 2,
+                    "nonNeighborPageFetches": 1,
+                    "prefetchWarning": True,
+                    "extraPageFetches": 3,
+                    "modelFetches": 1,
+                    "wasmFetches": 1,
+                    "pageErrors": [],
+                    "passed": False,
+                    "summary": {
+                        "positivePass": 0,
+                        "positiveFail": 1,
+                        "consistencyFailCount": 1,
+                        "consistencyWarnCount": 0,
+                        "conflictsPass": 0,
+                        "conflictsFail": 0,
+                        "conflictsSkipped": True,
+                    },
+                    "contactSheets": sheets,
+                    "positiveResults": [result_entry],
+                    "conflicts": conflicts,
+                }
+                md_path = write_markdown_summary(out_dir, report)
+                md_text = md_path.read_text(encoding="utf-8")
+                self.assertIn("`deadbee`", md_text)
+                self.assertIn("samePageRefetches=0", md_text)
+                self.assertIn("bgPrefetch=3 (WARN)", md_text)
+                self.assertIn("CoreOpaque (T / LP)", md_text)
+                self.assertIn("`94% / 91%`", md_text)
+                self.assertIn("75% #FF00FF + 25% Ghost + 1px #00FF00", md_text)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RealBubbleVisualSelfTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.self_test:
+        return run_self_tests()
+
     corpus_dir = args.corpus_dir.expanduser().resolve()
     manifest_path = corpus_dir / "manifest.json"
 
@@ -2173,7 +3095,7 @@ def main(argv: list[str] | None = None) -> int:
     launch_e2e_browser = helpers["launch_e2e_browser"]
 
     repo_root = Path(__file__).resolve().parents[2]
-    commit_sha = git_short_commit(repo_root)
+    commit_sha = git_short_commit(repo_root, args.commit_sha)
     positive_cases, all_positive_cases, negative_cases = load_corpus_manifest(corpus_dir, args.max_cases)
     if not positive_cases:
         print(f"[ERROR] manifest has 0 positiveCases: {manifest_path}", file=sys.stderr)
@@ -2248,6 +3170,8 @@ def main(argv: list[str] | None = None) -> int:
             artifacts_by_id: dict[str, dict[str, Any]] = {}
             extra_page_fetches = 0
             same_page_refetches = 0
+            neighbor_prefetch_fetches = 0
+            non_neighbor_page_fetches = 0
             has_loaded_reader = False
 
             for orig_idx, case in visit_order:
@@ -2263,9 +3187,15 @@ def main(argv: list[str] | None = None) -> int:
                 tap_capture = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=True)
                 cur_after_tap = get_visible_page_num(page)
                 tap_fell_through_flip = (not tap_capture.get("opened")) and (cur_after_tap != pnum)
-                tap_extra = [] if tap_fell_through_flip else tracker.slice_since(req_before_tap)
-                extra_page_fetches += len(tap_extra)
-                same_page_refetches += sum(1 for _, pn, _ in tap_extra if pn == pnum)
+                tap_raw_fetches = [] if tap_fell_through_flip else tracker.slice_since(req_before_tap)
+                tap_cls = classify_page_fetches(tap_raw_fetches, pnum)
+                tap_same = len(tap_cls["same_page"])
+                tap_neighbor = len(tap_cls["neighbor_prefetch"])
+                tap_non_neighbor = len(tap_cls["non_neighbor"])
+                same_page_refetches += tap_same
+                neighbor_prefetch_fetches += tap_neighbor
+                non_neighbor_page_fetches += tap_non_neighbor
+                extra_page_fetches += tap_same + tap_neighbor + tap_non_neighbor
                 tap_metrics, tap_img = analyze_sticker_png(tap_capture, case["maxPageAreaRatio"], Image)
                 if tap_img is not None:
                     (stickers_dir / f"{case['id']}_tap.png").write_bytes(tap_capture["pngBytes"])
@@ -2286,9 +3216,15 @@ def main(argv: list[str] | None = None) -> int:
                 req_before_lp = tracker.count()
                 lp_dispatch = dispatch_touch_long_press(page, pnum, pt["x"], pt["y"])
                 lp_capture = wait_and_capture_sticker(page, pnum, capture_viewport_screenshot=False)
-                lp_extra = tracker.slice_since(req_before_lp)
-                extra_page_fetches += len(lp_extra)
-                same_page_refetches += sum(1 for _, pn, _ in lp_extra if pn == pnum)
+                lp_raw_fetches = tracker.slice_since(req_before_lp)
+                lp_cls = classify_page_fetches(lp_raw_fetches, pnum)
+                lp_same = len(lp_cls["same_page"])
+                lp_neighbor = len(lp_cls["neighbor_prefetch"])
+                lp_non_neighbor = len(lp_cls["non_neighbor"])
+                same_page_refetches += lp_same
+                neighbor_prefetch_fetches += lp_neighbor
+                non_neighbor_page_fetches += lp_non_neighbor
+                extra_page_fetches += lp_same + lp_neighbor + lp_non_neighbor
                 lp_metrics, lp_img = analyze_sticker_png(lp_capture, case["maxPageAreaRatio"], Image)
                 if lp_img is not None:
                     (stickers_dir / f"{case['id']}_lp.png").write_bytes(lp_capture["pngBytes"])
@@ -2296,18 +3232,30 @@ def main(argv: list[str] | None = None) -> int:
                 close_overlay_if_open(page, book_title)
                 wait_suppression_cooldown(page, lp_dispatch["touchEndMono"])
 
-                area_dev, aspect_dev, raw_canvas_dev, cons_warn = compute_tap_vs_longpress_consistency(
-                    tap_metrics, lp_metrics
+                eff_fail_th = (
+                    case["maxTapLpDeviation"]
+                    if case.get("maxTapLpDeviation") is not None
+                    else CONSISTENCY_FAIL_THRESHOLD
+                )
+                area_dev, aspect_dev, raw_canvas_dev, cons_warn, cons_fail = compute_tap_vs_longpress_consistency(
+                    tap_metrics, lp_metrics, fail_threshold=eff_fail_th
                 )
                 combined_failures: list[str] = []
                 for f in tap_metrics.get("failures") or []:
                     combined_failures.append(f"tap: {f}")
                 for f in lp_metrics.get("failures") or []:
                     combined_failures.append(f"lp: {f}")
-                if len(tap_extra) > 0:
-                    combined_failures.append(f"tap extra /pages/ fetches: {len(tap_extra)}")
-                if len(lp_extra) > 0:
-                    combined_failures.append(f"lp extra /pages/ fetches: {len(lp_extra)}")
+                if tap_metrics.get("opened") and lp_metrics.get("opened") and cons_fail:
+                    if area_dev is not None and aspect_dev is not None:
+                        combined_failures.append(
+                            f"tap vs lp split: dA={area_dev*100:.1f}%, dAR={aspect_dev*100:.1f}% > {eff_fail_th*100:.0f}%"
+                        )
+                    else:
+                        combined_failures.append("tap vs lp split: opaque area missing on one path")
+                if tap_same > 0:
+                    combined_failures.append(f"tap same-page /pages/{pnum} refetches: {tap_same}")
+                if lp_same > 0:
+                    combined_failures.append(f"lp same-page /pages/{pnum} refetches: {lp_same}")
 
                 case_passed = len(combined_failures) == 0
                 result_entry = {
@@ -2319,8 +3267,10 @@ def main(argv: list[str] | None = None) -> int:
                     "archetype": case["archetype"],
                     "zone": case["zone"],
                     "maxPageAreaRatio": case["maxPageAreaRatio"],
+                    "maxTapLpDeviation": eff_fail_th,
                     "passed": case_passed,
                     "consistencyWarn": cons_warn,
+                    "consistencyFail": cons_fail,
                     "tapVsLongPressAreaDev": area_dev,
                     "tapVsLongPressAspectDev": aspect_dev,
                     "tapVsLongPressRawCanvasAreaDev": raw_canvas_dev,
@@ -2333,6 +3283,8 @@ def main(argv: list[str] | None = None) -> int:
                 artifacts_by_id[case["id"]] = {
                     "tapImage": tap_img,
                     "lpImage": lp_img,
+                    "tapGeo": _extract_sticker_geo(tap_capture),
+                    "lpGeo": _extract_sticker_geo(lp_capture),
                     "viewportPng": tap_capture.get("viewportPng"),
                 }
                 status_tag = "FAIL" if not case_passed else ("WARN" if cons_warn else "PASS")
@@ -2349,7 +3301,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.skip_conflicts:
                 conflicts_report: dict[str, Any] = {"skipped": True, "passed": True, "checks": {}}
             else:
-                conflicts_report, c_extra = run_conflict_matrix(
+                conflicts_report, c_fetches = run_conflict_matrix(
                     page,
                     entry_url,
                     book_title,
@@ -2359,13 +3311,29 @@ def main(argv: list[str] | None = None) -> int:
                     tracker,
                     args.max_cases,
                 )
-                extra_page_fetches += c_extra
+                same_page_refetches += c_fetches["same_page"]
+                neighbor_prefetch_fetches += c_fetches["neighbor_prefetch"]
+                non_neighbor_page_fetches += c_fetches["non_neighbor"]
+                extra_page_fetches += c_fetches["extra"]
                 for cname in ("C1", "C2", "C3", "C4", "C5", "C6"):
                     c_ok = bool(conflicts_report["checks"].get(cname, {}).get("passed"))
                     print(f"[{'PASS' if c_ok else 'FAIL'}] Conflict {cname}")
 
             context.close()
             browser.close()
+
+    prefetch_warning = evaluate_prefetch_warning(
+        neighbor_prefetch_fetches,
+        non_neighbor_page_fetches,
+        total_pages,
+    )
+    if prefetch_warning:
+        print(
+            f"[WARN] anomalous background page prefetch detected: "
+            f"neighborPrefetchFetches={neighbor_prefetch_fetches} (total_pages={total_pages}), "
+            f"nonNeighborPageFetches={non_neighbor_page_fetches}",
+            file=sys.stderr,
+        )
 
     contact_sheets = generate_contact_sheets(
         out_dir=out_dir,
@@ -2375,7 +3343,10 @@ def main(argv: list[str] | None = None) -> int:
         conflicts=conflicts_report,
         browser_name=browser_name,
         commit_sha=commit_sha,
-        extra_page_fetches=extra_page_fetches,
+        same_page_refetches=same_page_refetches,
+        neighbor_prefetch_fetches=neighbor_prefetch_fetches,
+        non_neighbor_page_fetches=non_neighbor_page_fetches,
+        prefetch_warning=prefetch_warning,
         pil_image_mod=Image,
         pil_draw_mod=ImageDraw,
         pil_font_mod=ImageFont,
@@ -2384,6 +3355,7 @@ def main(argv: list[str] | None = None) -> int:
     pos_pass = sum(1 for r in ordered_results if r["passed"])
     pos_fail = len(ordered_results) - pos_pass
     warn_count = sum(1 for r in ordered_results if r["consistencyWarn"])
+    cons_fail_count = sum(1 for r in ordered_results if r.get("consistencyFail"))
     checks_map = conflicts_report.get("checks") or {}
     c_pass_count = sum(1 for v in checks_map.values() if v.get("passed"))
     c_fail_count = len(checks_map) - c_pass_count
@@ -2391,7 +3363,7 @@ def main(argv: list[str] | None = None) -> int:
     overall_passed = (
         pos_fail == 0
         and bool(conflicts_report.get("passed"))
-        and extra_page_fetches == 0
+        and same_page_refetches == 0
         and len(page_errors) == 0
     )
 
@@ -2410,8 +3382,11 @@ def main(argv: list[str] | None = None) -> int:
             "positiveEvaluated": len(ordered_results),
             "negativeTotal": len(negative_cases),
         },
-        "extraPageFetches": extra_page_fetches,
         "samePageRefetches": same_page_refetches,
+        "neighborPrefetchFetches": neighbor_prefetch_fetches,
+        "nonNeighborPageFetches": non_neighbor_page_fetches,
+        "prefetchWarning": prefetch_warning,
+        "extraPageFetches": extra_page_fetches,
         "modelFetches": len(tracker.model_requests),
         "wasmFetches": len(tracker.wasm_requests),
         "pageErrors": page_errors,
@@ -2419,6 +3394,7 @@ def main(argv: list[str] | None = None) -> int:
         "summary": {
             "positivePass": pos_pass,
             "positiveFail": pos_fail,
+            "consistencyFailCount": cons_fail_count,
             "consistencyWarnCount": warn_count,
             "conflictsPass": c_pass_count,
             "conflictsFail": c_fail_count,
@@ -2438,17 +3414,18 @@ def main(argv: list[str] | None = None) -> int:
     for rec in contact_sheets:
         print(f"Contact sheet: {out_dir / rec['file']} ({rec['width']}x{rec['height']})")
 
+    bg_prefetch_total = neighbor_prefetch_fetches + non_neighbor_page_fetches
     if not overall_passed:
         print(
             f"[FAIL] real-bubble-visual failed: pos_fail={pos_fail}, conflicts_fail={c_fail_count}, "
-            f"extra_page_fetches={extra_page_fetches}, page_errors={len(page_errors)}",
+            f"same_page_refetches={same_page_refetches}, bg_prefetch={bg_prefetch_total}, page_errors={len(page_errors)}",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"[PASS] real-bubble-visual passed ({pos_pass}/{len(ordered_results)} positive, "
-        f"{warn_count} warnings, extra_page_fetches=0)"
+        f"{warn_count} warnings, same_page_refetches=0, bg_prefetch={bg_prefetch_total})"
     )
     return 0
 

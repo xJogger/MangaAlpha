@@ -1920,6 +1920,8 @@ export const ReaderBubbleMagnifier = ({
             canvas.width = scaleResult.canvasWidth;
             canvas.height = scaleResult.canvasHeight;
             canvas.dataset.readerBubbleStickerReady = 'true';
+            delete canvas.dataset.readerBubbleTightRect;
+            delete canvas.dataset.readerBubblePads;
             const context = canvas.getContext('2d', { alpha: false });
             if (!context) return;
             const background = theme.palette.background.default;
@@ -1959,6 +1961,8 @@ export const ReaderBubbleMagnifier = ({
         const preserveCommittedCanvas = committedTokenRef.current === popup.token;
         if (!preserveCommittedCanvas) {
             canvas.dataset.readerBubbleStickerReady = 'false';
+            delete canvas.dataset.readerBubbleTightRect;
+            delete canvas.dataset.readerBubblePads;
         }
 
         const dpr = scaleResult.devicePixelRatio;
@@ -2019,6 +2023,8 @@ export const ReaderBubbleMagnifier = ({
             activeCanvas.style.imageRendering = computed.imageRendering || '';
             activeCanvas.dataset.readerBubbleStickerReady = 'true';
             activeCanvas.dataset.readerBubbleNeural = result.usedNeuralModel ? '1' : '0';
+            activeCanvas.dataset.readerBubbleTightRect = `${result.tightNaturalRect.x},${result.tightNaturalRect.y},${result.tightNaturalRect.w},${result.tightNaturalRect.h}`;
+            activeCanvas.dataset.readerBubblePads = `${result.padLeft},${result.padTop},${result.padRight},${result.padBottom}`;
             const committedBubble = popup.bubbles[popup.index] ?? bubble;
             committedTokenRef.current = popup.token;
             lastValidIndexRef.current = popup.index;
@@ -2053,6 +2059,8 @@ export const ReaderBubbleMagnifier = ({
             if (committedTokenRef.current !== popup.token) {
                 canvas.width = 0;
                 canvas.height = 0;
+                delete canvas.dataset.readerBubbleTightRect;
+                delete canvas.dataset.readerBubblePads;
             }
         };
     }, [

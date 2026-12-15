@@ -22,6 +22,8 @@ Options:
                        (default: /dev/shm/ma-android-real-bubble or /tmp/ma-android-real-bubble)
   --serial <serial>    ADB device serial (default: $ANDROID_SERIAL or the sole online ADB device)
   --server-url <url>   Explicit server origin reachable from Android (overrides adb reverse / 10.0.2.2)
+  --commit-sha <sha>   Optional git short commit SHA stamped on android_emu_sheet.png and summary JSON
+                       (default: $MA_GIT_COMMIT_SHA or git rev-parse --short HEAD)
   --self-test          Run offline pure-Python unit tests without ADB, APK, or corpus and exit
   -h, --help           Show this help message
 EOF
@@ -34,6 +36,7 @@ REQUIRE_CORPUS=0
 OUT_DIR=""
 SERIAL="${ANDROID_SERIAL:-}"
 SERVER_URL=""
+COMMIT_SHA=""
 SELF_TEST=0
 
 while [[ $# -gt 0 ]]; do
@@ -70,6 +73,11 @@ while [[ $# -gt 0 ]]; do
     --server-url)
       [[ $# -ge 2 ]] || { echo "ERROR: --server-url requires a value" >&2; exit 2; }
       SERVER_URL="$2"
+      shift 2
+      ;;
+    --commit-sha)
+      [[ $# -ge 2 ]] || { echo "ERROR: --commit-sha requires a value" >&2; exit 2; }
+      COMMIT_SHA="$2"
       shift 2
       ;;
     --self-test)
@@ -126,6 +134,17 @@ else
   WORK_DIR="$(mktemp -d "${TEMP_BASE%/}/ma-android-real-bubble.XXXXXXXX")"
   EXEC_DIR="$(mktemp -d "/tmp/ma-real-bubble-bin.XXXXXXXX")"
 
+  if [[ -z "${COMMIT_SHA}" ]]; then
+    COMMIT_SHA="${MA_GIT_COMMIT_SHA:-}"
+  fi
+  if [[ -z "${COMMIT_SHA}" ]]; then
+    COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+  if [[ -z "${COMMIT_SHA}" ]]; then
+    COMMIT_SHA="unknown"
+  fi
+  export MA_GIT_COMMIT_SHA="${COMMIT_SHA}"
+
   PY_ARGS=(
     --repo-root "${REPO_ROOT}"
     --work-dir "${WORK_DIR}"
@@ -136,6 +155,7 @@ else
     --out-dir "${OUT_DIR}"
     --serial "${SERIAL}"
     --server-url "${SERVER_URL}"
+    --commit-sha "${COMMIT_SHA}"
   )
   if [[ "${REQUIRE_CORPUS}" -eq 1 ]]; then
     PY_ARGS+=(--require-corpus)
@@ -2044,9 +2064,11 @@ _FONT_5X7: dict[str, tuple[int, ...]] = {
     ".": (0, 0, 0, 0, 0, 12, 12),
     "/": (1, 1, 2, 4, 8, 16, 16),
     ":": (0, 12, 12, 0, 12, 12, 0),
+    "=": (0, 0, 31, 0, 31, 0, 0),
     "[": (14, 8, 8, 8, 8, 8, 14),
     "]": (14, 2, 2, 2, 2, 2, 14),
     "_": (0, 0, 0, 0, 0, 0, 31),
+    "|": (4, 4, 4, 4, 4, 4, 4),
     "0": (14, 17, 19, 21, 25, 17, 14),
     "1": (4, 12, 4, 4, 4, 4, 14),
     "2": (14, 17, 1, 2, 4, 8, 31),
@@ -2134,6 +2156,23 @@ def _draw_text_5x7(
         cursor_x += step_x
 
 
+def resolve_git_short_commit(repo_root: Path, explicit_sha: str | None = None) -> str:
+    if explicit_sha and explicit_sha.strip():
+        return explicit_sha.strip()
+    env_sha = (os.environ.get("MA_GIT_COMMIT_SHA") or "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return out.decode("utf-8", errors="replace").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def build_contact_sheet(
     tiles: list[dict],
     out_path: Path,
@@ -2141,6 +2180,7 @@ def build_contact_sheet(
     max_width: int = MAX_SHEET_WIDTH,
     max_height: int = MAX_SHEET_HEIGHT,
     force_pure_python: bool = False,
+    commit_sha: str = "unknown",
 ) -> dict:
     """Stitch screenshots into a labeled contact sheet strictly <= max_width x max_height."""
     valid_tiles = [t for t in tiles if t.get("path") and Path(t["path"]).is_file()]
@@ -2160,6 +2200,7 @@ def build_contact_sheet(
         cols = math.ceil(math.sqrt(n))
     rows = math.ceil(n / cols)
 
+    banner_h = 40
     outer_pad = 16
     tile_gap = 12
     header_h = 34
@@ -2167,7 +2208,7 @@ def build_contact_sheet(
 
     ref_w, ref_h = read_image_dimensions(Path(valid_tiles[0]["path"]))
     max_tile_w = (max_width - 2 * outer_pad - (cols - 1) * tile_gap) // cols
-    max_tile_h = (max_height - 2 * outer_pad - (rows - 1) * tile_gap) // rows
+    max_tile_h = (max_height - banner_h - 2 * outer_pad - (rows - 1) * tile_gap) // rows
     max_img_w = max(48, max_tile_w - 2 * border_px)
     max_img_h = max(48, max_tile_h - header_h - 2 * border_px)
 
@@ -2178,18 +2219,40 @@ def build_contact_sheet(
     tile_h = tile_img_h + header_h + 2 * border_px
 
     sheet_w = 2 * outer_pad + cols * tile_w + (cols - 1) * tile_gap
-    sheet_h = 2 * outer_pad + rows * tile_h + (rows - 1) * tile_gap
+    sheet_h = banner_h + 2 * outer_pad + rows * tile_h + (rows - 1) * tile_gap
     if sheet_w > max_width or sheet_h > max_height:
         raise RuntimeError(f"Computed contact sheet {sheet_w}x{sheet_h} exceeds {max_width}x{max_height}")
 
     bg_color = (24, 26, 30)
     canvas = bytearray(bytes(bg_color) * (sheet_w * sheet_h))
 
+    # High-contrast top banner displaying commit SHA & pass summary.
+    banner_bg = (16, 22, 30)
+    banner_border = (56, 68, 84)
+    _fill_rect_rgb(canvas, sheet_w, sheet_h, 0, 0, sheet_w, banner_h, banner_bg)
+    _fill_rect_rgb(canvas, sheet_w, sheet_h, 0, banner_h - 2, sheet_w, 2, banner_border)
+    pass_count = sum(1 for t in valid_tiles if str(t.get("status", "pass")).lower() == "pass")
+    safe_sha = re.sub(r"[^A-Za-z0-9._+-]", "", (commit_sha or "").strip()) or "unknown"
+    banner_text = f"ANDROID REAL-MANGA BUBBLE SHEET | COMMIT={safe_sha} | {pass_count}/{n} PASS"
+    banner_scale = 2 if (len(banner_text) * 12 + 2 * outer_pad <= sheet_w) else 1
+    banner_text_y = max(2, (banner_h - 2 - 7 * banner_scale) // 2)
+    _draw_text_5x7(
+        canvas,
+        sheet_w,
+        sheet_h,
+        outer_pad,
+        banner_text_y,
+        banner_text,
+        (245, 248, 252),
+        scale=banner_scale,
+        max_x=sheet_w - outer_pad,
+    )
+
     for idx, tile in enumerate(valid_tiles):
         r = idx // cols
         c = idx % cols
         tx = outer_pad + c * (tile_w + tile_gap)
-        ty = outer_pad + r * (tile_h + tile_gap)
+        ty = banner_h + outer_pad + r * (tile_h + tile_gap)
 
         status = str(tile.get("status", "pass")).lower()
         if status == "pass":
@@ -2204,7 +2267,7 @@ def build_contact_sheet(
 
         _fill_rect_rgb(canvas, sheet_w, sheet_h, tx, ty, tile_w, tile_h, hdr_color)
         _fill_rect_rgb(canvas, sheet_w, sheet_h, tx + border_px, ty + border_px, tile_img_w, header_h, hdr_color)
-        label_ascii = re.sub(r"[^A-Za-z0-9 \[\]()_.:/+-]", " ", str(tile.get("label", f"TILE-{idx + 1}")))
+        label_ascii = re.sub(r"[^A-Za-z0-9 \[\]()_.:/+=-]", " ", str(tile.get("label", f"TILE-{idx + 1}")))
         title_str = f"[{tag}] {label_ascii}".strip()
         text_scale = 2 if tile_img_w >= 280 else 1
         text_y = ty + border_px + max(2, (header_h - 7 * text_scale) // 2)
@@ -2241,6 +2304,8 @@ def build_contact_sheet(
         "file": out_path.name,
         "width": sheet_w,
         "height": sheet_h,
+        "bannerHeight": banner_h,
+        "commit": safe_sha,
         "cols": cols,
         "rows": rows,
         "tileCount": n,
@@ -3604,29 +3669,73 @@ def run_self_tests() -> int:
                         "status": "fail" if i == 9 else "pass",
                     })
                 sheet_path = root / "android_emu_sheet.png"
-                meta = build_contact_sheet(tiles, sheet_path, force_pure_python=True)
+                meta = build_contact_sheet(tiles, sheet_path, force_pure_python=True, commit_sha="abc1234")
                 self.assertLessEqual(meta["width"], MAX_SHEET_WIDTH)
                 self.assertLessEqual(meta["height"], MAX_SHEET_HEIGHT)
                 self.assertEqual(meta["tileCount"], 10)
+                self.assertEqual(meta["commit"], "abc1234")
+                self.assertEqual(meta["bannerHeight"], 40)
                 stats = verify_png_screenshot(sheet_path, "android_emu_sheet")
                 self.assertEqual(stats["width"], meta["width"])
                 self.assertEqual(stats["height"], meta["height"])
                 self.assertLessEqual(stats["width"], MAX_SHEET_WIDTH)
                 self.assertLessEqual(stats["height"], MAX_SHEET_HEIGHT)
 
-                # Inspect decoded sheet to verify green header on tile 0 and red header on tile 9.
+                # Inspect decoded sheet to verify top commit banner + green header on tile 0 + red header on tile 9.
                 sw, sh, _ct, bpp, _pal, raw_px, _ = _decode_png_struct(sheet_path, "sheet_color_check")
                 stride = sw * bpp
-                # Tile 0 top-left border at (16, 16) -> solid green (30, 126, 62)
-                off0 = 16 * (1 + stride) + 1 + 16 * bpp
+                banner_h = meta["bannerHeight"]
+                # Top banner background at (4, 4) -> (16, 22, 30); bottom divider at (4, banner_h - 2) -> (56, 68, 84)
+                off_banner_bg = 4 * (1 + stride) + 1 + 4 * bpp
+                self.assertEqual((raw_px[off_banner_bg], raw_px[off_banner_bg + 1], raw_px[off_banner_bg + 2]), (16, 22, 30))
+                off_banner_div = (banner_h - 2) * (1 + stride) + 1 + 4 * bpp
+                self.assertEqual((raw_px[off_banner_div], raw_px[off_banner_div + 1], raw_px[off_banner_div + 2]), (56, 68, 84))
+                # Verify bright white banner glyphs (245, 248, 252) are actually rendered inside the top banner.
+                banner_white_px = 0
+                for by in range(banner_h - 2):
+                    row_base = by * (1 + stride) + 1
+                    for bx in range(sw):
+                        off = row_base + bx * bpp
+                        if (raw_px[off], raw_px[off + 1], raw_px[off + 2]) == (245, 248, 252):
+                            banner_white_px += 1
+                self.assertGreater(banner_white_px, 200, "expected rendered commit banner text pixels")
+
+                # Tile 0 top-left border at (16, banner_h + 16) -> solid green (30, 126, 62)
+                off0 = (banner_h + 16) * (1 + stride) + 1 + 16 * bpp
                 self.assertEqual((raw_px[off0], raw_px[off0 + 1], raw_px[off0 + 2]), (30, 126, 62))
                 # Tile 9 is row=2, col=1 -> red header border (188, 42, 42)
                 tile_w = meta["tileImageWidth"] + 4
                 tile_h = meta["tileImageHeight"] + 34 + 4
                 tx9 = 16 + 1 * (tile_w + 12)
-                ty9 = 16 + 2 * (tile_h + 12)
+                ty9 = banner_h + 16 + 2 * (tile_h + 12)
                 off9 = ty9 * (1 + stride) + 1 + tx9 * bpp
                 self.assertEqual((raw_px[off9], raw_px[off9 + 1], raw_px[off9 + 2]), (188, 42, 42))
+
+                # Also verify high-res phone screenshots (1080x2400) stay strictly <= 1800x2400 with banner deducted.
+                tall_tiles = []
+                for i in range(4):
+                    tp = root / f"tall_{i}.png"
+                    tp.write_bytes(_make_synthetic_png_bytes(1080, 2400, seed=i + 20))
+                    tall_tiles.append({"path": str(tp), "label": f"TALL {i}", "status": "pass"})
+                tall_meta = build_contact_sheet(tall_tiles, root / "tall_sheet.png", force_pure_python=True, commit_sha="abc1234")
+                self.assertLessEqual(tall_meta["width"], MAX_SHEET_WIDTH)
+                self.assertLessEqual(tall_meta["height"], MAX_SHEET_HEIGHT)
+
+        def test_resolve_git_short_commit_priority(self) -> None:
+            prev_env = os.environ.get("MA_GIT_COMMIT_SHA")
+            try:
+                with tempfile.TemporaryDirectory(prefix="ma-nogit-android-") as td:
+                    nogit = Path(td)
+                    os.environ["MA_GIT_COMMIT_SHA"] = "env5678"
+                    self.assertEqual(resolve_git_short_commit(nogit, "cli1234"), "cli1234")
+                    self.assertEqual(resolve_git_short_commit(nogit, ""), "env5678")
+                    os.environ.pop("MA_GIT_COMMIT_SHA", None)
+                    self.assertEqual(resolve_git_short_commit(nogit, ""), "unknown")
+            finally:
+                if prev_env is None:
+                    os.environ.pop("MA_GIT_COMMIT_SHA", None)
+                else:
+                    os.environ["MA_GIT_COMMIT_SHA"] = prev_env
 
         def test_logcat_oom_circuit_breaker_and_pid_attribution(self) -> None:
             with tempfile.TemporaryDirectory(prefix="ma-rb-logcat-test-") as td:
@@ -3693,12 +3802,14 @@ def main() -> int:
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--serial", default="")
     parser.add_argument("--server-url", default="")
+    parser.add_argument("--commit-sha", default="")
     args = parser.parse_args()
 
     prev_sigint, prev_sigterm = install_signal_handlers()
     started_at = time.monotonic()
 
     repo_root = Path(args.repo_root).resolve()
+    commit_sha = resolve_git_short_commit(repo_root, args.commit_sha)
     work_dir = Path(args.work_dir).resolve()
     exec_dir = Path(args.exec_dir).resolve()
     corpus_dir = Path(args.corpus_dir).expanduser().resolve()
@@ -3729,7 +3840,7 @@ def main() -> int:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / "android_real_bubble_summary.json").write_text(
                     json.dumps(
-                        {"status": "skipped", "reason": "corpus_missing", "corpusDir": str(corpus_dir)},
+                        {"status": "skipped", "commit": commit_sha, "reason": "corpus_missing", "corpusDir": str(corpus_dir)},
                         indent=2,
                         ensure_ascii=False,
                     )
@@ -3849,11 +3960,11 @@ def main() -> int:
             "0 SIGSEGV, 0 Fatal signal, 0 FATAL EXCEPTION, 0 OOM, 0 DISABLED_INSUFFICIENT_RAM, 0 circuit-breaker."
         )
 
-        sheet_meta = build_contact_sheet(driver.sheet_tiles, out_dir / "android_emu_sheet.png")
+        sheet_meta = build_contact_sheet(driver.sheet_tiles, out_dir / "android_emu_sheet.png", commit_sha=commit_sha)
         verify_png_screenshot(out_dir / "android_emu_sheet.png", "android_emu_sheet")
         log(
             f"Generated {sheet_meta['file']} ({sheet_meta['width']}x{sheet_meta['height']}, "
-            f"{sheet_meta['tileCount']} tiles)"
+            f"{sheet_meta['tileCount']} tiles, commit={commit_sha})"
         )
 
         duration = round(time.monotonic() - started_at, 2)
@@ -3861,6 +3972,7 @@ def main() -> int:
         overall_ok = len(soft_failures) == 0
         summary = {
             "status": "passed" if overall_ok else "failed",
+            "commit": commit_sha,
             "package": PACKAGE_NAME,
             "device": device,
             "ramPrecheck": ram_check,
@@ -3925,7 +4037,7 @@ def main() -> int:
         if driver is not None and driver.sheet_tiles:
             try:
                 out_dir.mkdir(parents=True, exist_ok=True)
-                sheet_meta = build_contact_sheet(driver.sheet_tiles, out_dir / "android_emu_sheet.png")
+                sheet_meta = build_contact_sheet(driver.sheet_tiles, out_dir / "android_emu_sheet.png", commit_sha=commit_sha)
             except Exception:
                 pass
         if args.out_dir.strip() or adb is not None:
@@ -3933,6 +4045,7 @@ def main() -> int:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 fail_summary = {
                     "status": "failed",
+                    "commit": commit_sha,
                     "package": PACKAGE_NAME,
                     "device": device,
                     "ramPrecheck": ram_check,

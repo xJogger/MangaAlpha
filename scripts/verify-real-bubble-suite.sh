@@ -18,6 +18,7 @@ BROWSER="chromium"
 OUT_DIR=""
 MAX_CASES=""
 SKIP_CONFLICTS=0
+COMMIT_SHA=""
 if [[ -z "${PYTHON_BIN:-}" ]]; then
   if command -v playwright-python >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v playwright-python)"
@@ -41,6 +42,7 @@ Options:
   --out-dir DIR                 Report output directory (default: /tmp/real-bubble-report-YYYYMMDD_HHMMSS)
   --max-cases N                 Optional positive-case limit forwarded to real_bubble_visual.e2e.py
   --skip-conflicts              Skip C1-C6 gesture/menu conflict checks on Web
+  --commit-sha SHA              Optional git short commit SHA stamped on sheets & summaries (default: $MA_GIT_COMMIT_SHA or git rev-parse --short HEAD)
   -h, --help                    Show this help message
 EOF
 }
@@ -101,6 +103,11 @@ while [[ $# -gt 0 ]]; do
       SKIP_CONFLICTS=1
       shift
       ;;
+    --commit-sha)
+      need_arg "$@"
+      COMMIT_SHA="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -125,6 +132,17 @@ if [[ "${WEB_ONLY}" -eq 1 && "${WITH_ANDROID}" -eq 1 ]]; then
   echo "ERROR: --web-only cannot be combined with --with-android" >&2
   exit 2
 fi
+
+if [[ -z "${COMMIT_SHA}" ]]; then
+  COMMIT_SHA="${MA_GIT_COMMIT_SHA:-}"
+fi
+if [[ -z "${COMMIT_SHA}" ]]; then
+  COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
+fi
+if [[ -z "${COMMIT_SHA}" ]]; then
+  COMMIT_SHA="unknown"
+fi
+export MA_GIT_COMMIT_SHA="${COMMIT_SHA}"
 
 MANIFEST_PATH="${CORPUS_DIR}/manifest.json"
 if [[ ! -f "${MANIFEST_PATH}" ]]; then
@@ -207,6 +225,7 @@ for br in "${BROWSERS[@]}"; do
     "--corpus-dir" "${CORPUS_DIR}"
     "--out-dir" "${stage_out}"
     "--browser" "${br}"
+    "--commit-sha" "${COMMIT_SHA}"
   )
   if [[ "${REQUIRE_CORPUS}" -eq 1 ]]; then
     cmd+=("--require-corpus")
@@ -248,6 +267,7 @@ if [[ "${WITH_ANDROID}" -eq 1 && "${WEB_ONLY}" -eq 0 ]]; then
       "bash" "${ANDROID_SCRIPT}"
       "--corpus-dir" "${CORPUS_DIR}"
       "--out-dir" "${android_out}"
+      "--commit-sha" "${COMMIT_SHA}"
     )
     if [[ -n "${SERVER_BIN}" ]]; then
       android_cmd+=("--server-bin" "${SERVER_BIN}")
@@ -259,19 +279,19 @@ if [[ "${WITH_ANDROID}" -eq 1 && "${WEB_ONLY}" -eq 0 ]]; then
       android_cmd+=("--apk" "${APK_PATH}")
     fi
 
-    echo "==> Running KVM Android real-bubble suite (out=${android_out})..."
+    echo "==> Running KVM Android real-bubble suite (out=${android_out}, commit=${COMMIT_SHA})..."
     set +e
     if [[ -z "${ANDROID_SERIAL:-}" && -n "${ANDROID_EMU_WRAPPER:-}" ]]; then
       if command -v "${ANDROID_EMU_WRAPPER}" >/dev/null 2>&1 || [[ -x "${ANDROID_EMU_WRAPPER}" ]]; then
         echo "==> Launching ephemeral KVM Android emulator via ANDROID_EMU_WRAPPER (--api 34 --memory 4352 --cores 4)..."
-        "${ANDROID_EMU_WRAPPER}" run --api 34 --memory 4352 --cores 4 -- "${android_cmd[@]}"
+        MA_GIT_COMMIT_SHA="${COMMIT_SHA}" "${ANDROID_EMU_WRAPPER}" run --api 34 --memory 4352 --cores 4 -- env "MA_GIT_COMMIT_SHA=${COMMIT_SHA}" "${android_cmd[@]}"
         rc=$?
       else
         echo "[ERROR] ANDROID_EMU_WRAPPER is not executable or not in PATH: ${ANDROID_EMU_WRAPPER}" >&2
         rc=1
       fi
     else
-      "${android_cmd[@]}"
+      MA_GIT_COMMIT_SHA="${COMMIT_SHA}" "${android_cmd[@]}"
       rc=$?
     fi
     set -e
@@ -287,6 +307,7 @@ fi
 
 echo ""
 echo "================ Real-Bubble Suite Summary ================"
+echo "Commit SHA : ${COMMIT_SHA}"
 echo "Corpus dir : ${CORPUS_DIR}"
 echo "Output dir : ${OUT_DIR}"
 for i in "${!STAGE_NAMES[@]}"; do

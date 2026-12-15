@@ -1193,6 +1193,11 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     magnifierSrcForGate,
+    /activeCanvas\.dataset\.readerBubbleTightRect\s*=[\s\S]{0,200}?activeCanvas\.dataset\.readerBubblePads\s*=/,
+    'ReaderBubbleMagnifier must expose readonly readerBubbleTightRect and readerBubblePads dataset attributes on committed sticker canvas (FP1)'
+  );
+  assert.match(
+    magnifierSrcForGate,
     /export\s+function\s+createHoverToZoomController\b/,
     'ReaderBubbleMagnifier must export createHoverToZoomController for hoverToZoom'
   );
