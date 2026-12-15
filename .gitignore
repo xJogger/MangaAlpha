@@ -31,3 +31,7 @@ internal/httpserver/static/reader_dist/*
 *.keystore
 *.p12
 *.pfx
+
+# Local real-manga bubble corpus and visual verification reports.
+.real-bubble-corpus/
+real-bubble-report*/
