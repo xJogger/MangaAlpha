@@ -18,7 +18,13 @@ BROWSER="chromium"
 OUT_DIR=""
 MAX_CASES=""
 SKIP_CONFLICTS=0
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if command -v playwright-python >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v playwright-python)"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
 
 usage() {
   cat <<'EOF'

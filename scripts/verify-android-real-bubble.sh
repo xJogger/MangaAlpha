@@ -1484,6 +1484,7 @@ def check_ui_for_circuit_breaker(nodes: list[dict], context_label: str) -> None:
 
 def dismiss_system_dialog_if_present(adb: AdbClient, nodes: list[dict]) -> bool:
     for btn_text in ("Wait", "等待", "OK", "确定", "Allow", "允许", "Got it", "知道了", "Close", "关闭"):
+        btn_lower = btn_text.lower()
         for n in nodes:
             if n["pkg"] in (
                 "android",
@@ -1491,8 +1492,8 @@ def dismiss_system_dialog_if_present(adb: AdbClient, nodes: list[dict]) -> bool:
                 "com.google.android.permissioncontroller",
                 "com.android.permissioncontroller",
             ):
-                if n["text"].strip() == btn_text and n["clickable"]:
-                    log(f"Dismissing system dialog '{btn_text}' from {n['pkg']}")
+                if n["text"].strip().lower() == btn_lower and n["clickable"]:
+                    log(f"Dismissing system dialog '{n['text'].strip()}' from {n['pkg']}")
                     adb.tap(n["cx"], n["cy"])
                     time.sleep(0.8)
                     return True
@@ -3637,6 +3638,7 @@ def main() -> int:
         adb = AdbClient(serial)
         device = {"serial": serial}
         adb.wait_boot_ready()
+        adb.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed", check=False)
         ram_check = validate_emulator_ram(adb.meminfo(), adb.prop("ro.config.low_ram"))
         device = adb.device_info()
         log(
