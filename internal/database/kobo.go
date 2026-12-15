@@ -904,16 +904,19 @@ func (s *Store) DismissKoboDeviceItems(ctx context.Context, deviceID string, ite
 		stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
 VALUES(?,?,?,?)
-ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET dismissed_at=excluded.dismissed_at`)
+ON CONFLICT(device_id,item_type,item_id) DO NOTHING`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 		for _, item := range normalized {
-			if _, err := stmt.ExecContext(ctx, deviceID, item.ItemType, item.ItemID, now); err != nil {
+			res, err := stmt.ExecContext(ctx, deviceID, item.ItemType, item.ItemID, now)
+			if err != nil {
 				return err
 			}
-			written++
+			if affected, _ := res.RowsAffected(); affected > 0 {
+				written++
+			}
 		}
 		return nil
 	})

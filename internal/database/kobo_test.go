@@ -698,6 +698,25 @@ func TestKoboDismissedItemsFilterCountsRestoreAndScopeIsolation(t *testing.T) {
 	if err != nil || written != 6 {
 		t.Fatalf("DismissKoboDeviceItems = (%d, %v), want (6, nil)", written, err)
 	}
+	// Duplicate dismiss must be idempotent: keep original dismissed_at and return written == 0.
+	if _, err := store.DB().ExecContext(ctx, `
+UPDATE kobo_device_dismissed_items SET dismissed_at=12345
+WHERE device_id=? AND item_type='comic' AND item_id='ser-1-book-a'`, devA.ID); err != nil {
+		t.Fatal(err)
+	}
+	dupWritten, err := store.DismissKoboDeviceItems(ownerCtx, devA.ID, []KoboDismissedItemRef{
+		{ItemType: "comic", ItemID: "ser-1-book-a"},
+		{ItemType: "upload", ItemID: up1.ID},
+	})
+	if err != nil || dupWritten != 0 {
+		t.Fatalf("duplicate DismissKoboDeviceItems = (%d, %v), want (0, nil)", dupWritten, err)
+	}
+	var keptTS int64
+	if err := store.DB().QueryRowContext(ctx, `
+SELECT dismissed_at FROM kobo_device_dismissed_items
+WHERE device_id=? AND item_type='comic' AND item_id='ser-1-book-a'`, devA.ID).Scan(&keptTS); err != nil || keptTS != 12345 {
+		t.Fatalf("duplicate DismissKoboDeviceItems mutated dismissed_at = %d (err=%v), want 12345", keptTS, err)
+	}
 	// Soft-delete upOrphan so it becomes an orphan upload row.
 	if err := store.SoftDeleteKoboUpload(ownerCtx, upOrphan.ID); err != nil {
 		t.Fatal(err)
@@ -794,6 +813,13 @@ func TestKoboDismissedItemsFilterCountsRestoreAndScopeIsolation(t *testing.T) {
 	countsAfter, err := store.KoboDeviceDismissedCounts(ownerCtx, owner.ID)
 	if err != nil || countsAfter[devA.ID] != 0 {
 		t.Fatalf("KoboDeviceDismissedCounts after restore-all = %+v (err=%v), want 0", countsAfter, err)
+	}
+	// Re-dismissing a restored item must count as a fresh write (written == 1).
+	reWritten, err := store.DismissKoboDeviceItems(ownerCtx, devA.ID, []KoboDismissedItemRef{
+		{ItemType: "comic", ItemID: "ser-1-book-a"},
+	})
+	if err != nil || reWritten != 1 {
+		t.Fatalf("re-dismiss after restore = (%d, %v), want (1, nil)", reWritten, err)
 	}
 }
 

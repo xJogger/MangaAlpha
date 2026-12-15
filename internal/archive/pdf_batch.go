@@ -35,8 +35,10 @@ func (s *Service) VisitConversionPages(ctx context.Context, book database.Book, 
 	}
 	ctx = withLogicalBookContext(ctx, book)
 	ctx = context.WithValue(WithoutComicInfoCaching(ctx), skipPageCacheKey{}, true)
-	candidates, _ := s.resolveCandidates(ctx, book)
-	var err error
+	candidates, _, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return err
+	}
 	for _, candidate := range candidates {
 		var emitted bool
 		err = s.visitIndexedConversionPages(ctx, candidate, beforePage, func(page ConversionPage) error {
@@ -92,8 +94,10 @@ func (s *Service) RenderPDFPages(ctx context.Context, book database.Book, maxEdg
 	beforePage func(context.Context) error, visit func(ConversionPage) error,
 ) error {
 	ctx = withLogicalBookContext(ctx, book)
-	candidates, _ := s.resolveCandidates(ctx, book)
-	var err error
+	candidates, _, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return err
+	}
 	for i, candidate := range candidates {
 		var started bool
 		err = s.pdf.renderBatch(ctx, candidate, maxEdge, beforePage, func(page ConversionPage) error {

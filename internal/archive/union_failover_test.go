@@ -10,8 +10,11 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,5 +289,172 @@ func TestUnionPDFArchiveFailover(t *testing.T) {
 		if indexErr != nil || pageErr != nil || len(pages) != 3 || page.TotalPages != 3 || len(page.Data) == 0 {
 			t.Fatalf("invalid upper PDF did not fall back to the healthy three-page PDF: index=%v page=%v total=%d", indexErr, pageErr, page.TotalPages)
 		}
+	}
+}
+
+func TestUnionWithLocalReplicaOnlyBlocksRemoteFallback(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	localRoot := filepath.Join(tmp, "LocalRoot")
+	remoteImg := makePNGBytes(t, 20, 180, 90)
+
+	var remoteCBZBuf bytes.Buffer
+	zw := zip.NewWriter(&remoteCBZBuf)
+	w, err := zw.Create("01.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(remoteImg); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remoteCBZ := remoteCBZBuf.Bytes()
+
+	// Build a minimal reflowable EPUB with an OPF cover image to test ReadEPUBCover too.
+	var epubBuf bytes.Buffer
+	ew := zip.NewWriter(&epubBuf)
+	for name, content := range map[string][]byte{
+		"mimetype": []byte("application/epub+zip"),
+		"META-INF/container.xml": []byte(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`),
+		"OEBPS/content.opf": []byte(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Reflow</dc:title></metadata>
+  <manifest>
+    <item id="cover-img" href="cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`),
+		"OEBPS/ch1.xhtml": []byte(`<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello</p></body></html>`),
+		"OEBPS/cover.png": remoteImg,
+	} {
+		fw, err := ew.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ew.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remoteEPUB := epubBuf.Bytes()
+
+	var remoteHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteHits.Add(1)
+		switch r.URL.Path {
+		case "/dav/SeriesA/Vol 01.cbz", "/dav/SeriesC/Vol 01.cbz":
+			http.ServeContent(w, r, "Vol 01.cbz", time.Now(), bytes.NewReader(remoteCBZ))
+		case "/dav/SeriesB/Novel.epub":
+			http.ServeContent(w, r, "Novel.epub", time.Now(), bytes.NewReader(remoteEPUB))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := database.Open(filepath.Join(tmp, "local-only.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "TestDAV", BaseURL: srv.URL + "/dav", RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "m-local", Name: "Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + localRoot, RootPath: localRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "m-dav", Name: "DAV", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:m-dav", RootPath: "/", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	insert := func(libID, seriesID, seriesName, bookID, fileID, bookName string, size int) {
+		t.Helper()
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,1,?,?,'scan')`, seriesID, libID, "cid-"+seriesID, seriesName, libID+"/"+seriesName, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,'','',?,?,1,?,?,'scan')`, bookID, seriesID, libID, fileID, "cid-"+seriesID, bookName, size, now, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Missing local files overlap with healthy WebDAV files.
+	insert("m-local", "sl-a", "SeriesA", "bl-a", "SeriesA/Vol 01.cbz", "Vol 01.cbz", len(remoteCBZ))
+	insert("m-dav", "sd-a", "SeriesA", "bd-a", "SeriesA/Vol 01.cbz", "Vol 01.cbz", len(remoteCBZ))
+	insert("m-local", "sl-b", "SeriesB", "bl-b", "SeriesB/Novel.epub", "Novel.epub", len(remoteEPUB))
+	insert("m-dav", "sd-b", "SeriesB", "bd-b", "SeriesB/Novel.epub", "Novel.epub", len(remoteEPUB))
+	// Remote-only series (no local replica at all).
+	insert("m-dav", "sd-c", "SeriesC", "bd-c", "SeriesC/Vol 01.cbz", "Vol 01.cbz", len(remoteCBZ))
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Mixed", true, []string{"m-local", "m-dav"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	books, _, err := store.BooksPage(ctx, database.BookQuery{LibraryIDs: []string{unionLib.ID}, Size: 10})
+	if err != nil || len(books) != 3 {
+		t.Fatalf("union books = %d, err = %v", len(books), err)
+	}
+	byName := map[string]database.Book{}
+	for _, b := range books {
+		var sName string
+		if err := store.DB().QueryRowContext(ctx, `SELECT name FROM series WHERE id=?`, b.SeriesID).Scan(&sName); err != nil {
+			t.Fatal(err)
+		}
+		byName[sName] = b
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cacheMgr, err := cache.New(store, filepath.Join(tmp, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSvc := archive.NewServiceWithWebDAV(store, oneonefive.New(store, logger), webdav.NewManager(), cacheMgr, logger)
+	defer archSvc.Close()
+
+	// 1. WithLocalReplicaOnly on missing local + healthy WebDAV must fail locally with 0 WebDAV requests.
+	if _, err := archSvc.ReadPage(archive.WithLocalReplicaOnly(ctx), byName["SeriesA"], 1); err == nil {
+		t.Fatal("expected missing local CBZ to fail under WithLocalReplicaOnly")
+	}
+	if _, err := archSvc.ReadEPUBCover(archive.WithLocalReplicaOnly(ctx), byName["SeriesB"]); err == nil {
+		t.Fatal("expected missing local EPUB to fail under WithLocalReplicaOnly")
+	}
+	// 2. WithLocalReplicaOnly on remote-only union book must return ErrLocalReplicaUnavailable with 0 WebDAV requests.
+	if _, err := archSvc.ReadPage(archive.WithLocalReplicaOnly(ctx), byName["SeriesC"], 1); !errors.Is(err, archive.ErrLocalReplicaUnavailable) {
+		t.Fatalf("remote-only ReadPage under WithLocalReplicaOnly = %v, want ErrLocalReplicaUnavailable", err)
+	}
+	if hits := remoteHits.Load(); hits != 0 {
+		t.Fatalf("WithLocalReplicaOnly leaked %d WebDAV requests, want 0", hits)
+	}
+
+	// 3. Sanity check: without WithLocalReplicaOnly, normal ReadPage and ReadEPUBCover DO fail over to WebDAV.
+	if page, err := archSvc.ReadPage(ctx, byName["SeriesA"], 1); err != nil || !bytes.Equal(page.Data, remoteImg) {
+		t.Fatalf("normal ReadPage failover failed: err=%v len=%d", err, len(page.Data))
+	}
+	if cover, err := archSvc.ReadEPUBCover(ctx, byName["SeriesB"]); err != nil || !bytes.Equal(cover, remoteImg) {
+		t.Fatalf("normal ReadEPUBCover failover failed: err=%v len=%d", err, len(cover))
+	}
+	if remoteHits.Load() == 0 {
+		t.Fatal("expected normal failover to hit WebDAV server")
 	}
 }

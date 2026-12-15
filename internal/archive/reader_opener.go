@@ -60,6 +60,9 @@ func openBookReaderAtWithSize(
 	if !library.Enabled {
 		return nil, 0, sql.ErrNoRows
 	}
+	if localReplicaOnlyFromContext(ctx) && library.EffectiveProvider() != database.ProviderLocal {
+		return nil, 0, ErrLocalReplicaUnavailable
+	}
 	actualSize := book.Size
 	switch library.EffectiveProvider() {
 	case database.ProviderLocal:

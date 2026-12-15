@@ -72,8 +72,9 @@ type batchJob struct {
 }
 
 type batchSeries struct {
-	ID   string
-	Name string
+	ID        string
+	Name      string
+	localOnly bool
 }
 
 type ensureCoverFunc func(context.Context, string) (bool, error)
@@ -117,7 +118,8 @@ func NewBatchManager(
 		if err != nil {
 			if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
 				coverData, err = archiveService.ReadEPUBCover(ctx, book)
-				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) {
+				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+					errors.Is(err, archive.ErrLocalReplicaUnavailable) {
 					return false, nil
 				}
 				if err != nil {
@@ -126,8 +128,9 @@ func NewBatchManager(
 			} else if errors.Is(err, archive.ErrSolidRAR) || errors.Is(err, archive.ErrUnsupportedArchive) ||
 				errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
 				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+				errors.Is(err, archive.ErrLocalReplicaUnavailable) ||
 				errors.Is(err, sql.ErrNoRows) {
-				// Skip locked/unsupported/solid archives silently during background cover generation.
+				// Skip locked/unsupported/solid/unavailable-local archives silently during background cover generation.
 				return false, nil
 			} else {
 				return false, err
@@ -508,7 +511,11 @@ func (m *BatchManager) execute(item batchJob) {
 			m.finish(item, run, "canceled")
 			return
 		}
-		generated, err := m.runSeries(ctx, current.ID, item.missingUnbound)
+		seriesCtx := ctx
+		if current.localOnly {
+			seriesCtx = archive.WithLocalReplicaOnly(ctx)
+		}
+		generated, err := m.runSeries(seriesCtx, current.ID, item.missingUnbound)
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			m.finish(item, run, "canceled")
 			return
@@ -726,7 +733,11 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 			if !opts.IncludeLocal {
 				return nil, nil
 			}
-			return m.selectMissingUnbound(ctx, libraryID, true, 0)
+			out, err := m.selectMissingUnbound(ctx, libraryID, true, 0)
+			for i := range out {
+				out[i].localOnly = true
+			}
+			return out, err
 		}
 		if !opts.IncludeRemote {
 			return nil, nil
@@ -737,7 +748,7 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 	query := `
 SELECT s.id,s.name,c.series_id IS NOT NULL,
  COALESCE((
-  SELECT l.provider_type
+  SELECT CASE WHEN trim(coalesce(l.provider_type,''))='' THEN '115' ELSE lower(trim(l.provider_type)) END
   FROM union_book_sources ubs
   JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
   WHERE ubs.union_book_id=(
@@ -748,7 +759,7 @@ SELECT s.id,s.name,c.series_id IS NOT NULL,
   )
   ORDER BY ubs.priority ASC
   LIMIT 1
- ), '')
+ ), 'none')
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
@@ -784,7 +795,11 @@ ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		isLocal := strings.EqualFold(strings.TrimSpace(c.firstProvider), database.ProviderLocal)
+		provider := strings.ToLower(strings.TrimSpace(c.firstProvider))
+		if provider == "" || provider == "none" {
+			continue
+		}
+		isLocal := provider == database.ProviderLocal
 		if isLocal {
 			if !opts.IncludeLocal {
 				continue
@@ -806,7 +821,9 @@ ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id
 				continue
 			}
 		}
-		out = append(out, c.batchSeries)
+		entry := c.batchSeries
+		entry.localOnly = !opts.IncludeRemote || (isLocal && !opts.RemoteAll)
+		out = append(out, entry)
 		if !isLocal {
 			remoteSelected++
 			if !opts.IncludeLocal && !opts.RemoteAll && remoteSelected >= opts.RemoteLimit {

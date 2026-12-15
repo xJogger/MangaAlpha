@@ -1456,6 +1456,14 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 			t.Fatalf("internal/httpserver/kobo.go missing §5.11 contract %q", want)
 		}
 	}
+	koboDBSrc := readRel("internal/database/kobo.go")
+	if !strings.Contains(koboDBSrc, "ON CONFLICT(device_id,item_type,item_id) DO NOTHING") {
+		t.Fatal("internal/database/kobo.go DismissKoboDeviceItems must use ON CONFLICT DO NOTHING (§5.11)")
+	}
+	regroupSrc := readRel("internal/database/union_regroup.go")
+	if !strings.Contains(regroupSrc, "INSERT INTO kobo_device_dismissed_items(") {
+		t.Fatal("internal/database/union_regroup.go moveUnionRegroupState must migrate kobo_device_dismissed_items (§5.11)")
+	}
 
 	// 2. §5.12 Self-updater 3-tier discovery isolation & zero Windows system proxy reading:
 	updaterSrc := readRel("internal/updater/updater.go")
@@ -1506,7 +1514,8 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		t.Fatal("internal/database/schedules.go must remain decoupled from library_sweep_prefs (§5.13)")
 	}
 
-	// 4. §5.13 Mixed union cover extraction filters by first-book winning physical layer provider:
+	// 4. §5.13 Mixed union cover extraction filters by first-book winning physical layer provider
+	//    and enforces runtime archive.WithLocalReplicaOnly to prevent remote failover:
 	batchSrc := readRel("internal/thumbnail/batch.go")
 	for _, want := range []string{
 		"StartMissingUnboundFiltered(",
@@ -1514,10 +1523,18 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		"FROM union_book_sources ubs",
 		"INDEXED BY idx_books_series_eff_number",
 		"ORDER BY ubs.priority ASC",
+		"archive.WithLocalReplicaOnly(",
+		"archive.ErrLocalReplicaUnavailable",
 	} {
 		if !strings.Contains(batchSrc, want) {
 			t.Fatalf("internal/thumbnail/batch.go missing §5.13 mixed-union filter contract %q", want)
 		}
+	}
+	archiveSvcSrc := readRel("internal/archive/service.go")
+	archiveOpenerSrc := readRel("internal/archive/reader_opener.go")
+	if !strings.Contains(archiveSvcSrc, "func WithLocalReplicaOnly(") || !strings.Contains(archiveSvcSrc, "ErrLocalReplicaUnavailable") ||
+		!strings.Contains(archiveOpenerSrc, "localReplicaOnlyFromContext(ctx)") {
+		t.Fatal("internal/archive must enforce WithLocalReplicaOnly in both resolveCandidates and openBookReaderAtWithSize (§5.13)")
 	}
 
 	// 5. §5.13 Pipeline StartSweep is decoupled from library_schedules and offline index absence does not skip Stage 4 covers:

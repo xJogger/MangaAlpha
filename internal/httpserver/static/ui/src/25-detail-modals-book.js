@@ -408,6 +408,7 @@
         if (autoBtn) {
           autoBtn.onclick = async () => {
             if (mutating || activeSource !== 'bangumi') return;
+            userTriggeredSearch = true;
             const id = ++searchID;
             setMutating(true);
             try {
@@ -492,22 +493,27 @@
           };
         }
 
+        const hasSavedAmbiguous = savedAmbiguousCandidates.length > 0;
         if (detail && detail.metadataOverview) {
-          populateExternalSources(detail.metadataOverview, true);
+          populateExternalSources(detail.metadataOverview, !hasSavedAmbiguous);
           runInitialSearch();
         } else if (detail && Array.isArray(detail.metadataSources)) {
           populateExternalSources({
             sources: detail.metadataSources,
             libraryChains: detail.libraryChains || null,
-          }, true);
+          }, !hasSavedAmbiguous);
           runInitialSearch();
         } else {
+          if (hasSavedAmbiguous) {
+            syncSourceUI();
+            renderSavedAmbiguous();
+          }
           api('/admin/api/metadata/overview')
             .catch(() => ({}))
             .then((ov) => {
               if (!box.isConnected || openRouteSeq !== routeSeq) return;
-              populateExternalSources(ov, !userPickedSource);
-              if (!userTriggeredSearch) runInitialSearch();
+              populateExternalSources(ov, !userPickedSource && !userTriggeredSearch && !hasSavedAmbiguous);
+              if (!hasSavedAmbiguous && !userTriggeredSearch && !mutating) runInitialSearch();
             });
         }
       },

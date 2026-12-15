@@ -210,3 +210,154 @@ test('v4.5 3B modal: openBangumiMatchModal renders saved scrapeCandidates with z
   assert.equal(reRenderedSeries, 's_amb_1');
   assert.ok(toasts.some((t) => t.msg.includes('55002')));
 });
+
+test('R2-P2: openBangumiMatchModal with savedAmbiguousCandidates renders synchronously, keeps bangumi selected on async overview, and guards fast #bgm-auto-btn race', async () => {
+  const modalSlice = extractSlice('  function openBangumiMatchModal(seriesID, detail) {', '  // --- Metadata Edit Modal ---');
+  const stripSlice = extractSlice('  function stripArchiveExt(raw) {', '  function openBangumiMatchModal(seriesID, detail) {');
+
+  const buildHarness = (apiImpl) => {
+    const elements = new Map();
+    const makeEl = (id, tag = 'DIV') => {
+      const listeners = {};
+      const el = {
+        id,
+        tagName: tag,
+        value: '',
+        placeholder: '',
+        textContent: '',
+        title: '',
+        disabled: false,
+        isConnected: true,
+        style: {},
+        _innerHTML: '',
+        get innerHTML() { return this._innerHTML; },
+        set innerHTML(val) { this._innerHTML = String(val || ''); },
+        querySelectorAll() { return []; },
+        addEventListener(ev, fn) { listeners[ev] = fn; },
+      };
+      elements.set(id, el);
+      return el;
+    };
+    const ctx = {
+      routeSeq: 1,
+      state: { taxonomies: { loaded: true }, extSourceNames: {} },
+      esc: (v) => String(v == null ? '' : v),
+      bgmScoreBreakdownHTML: () => '',
+      bumpCoverVersion: () => {},
+      toast: () => {},
+      closeModal: () => {},
+      renderSeriesDetail: () => {},
+      confirmModal: async () => true,
+      document: { getElementById: (id) => elements.get(id) || null },
+      api: apiImpl,
+      openModal: (cfg) => {
+        makeEl('bgm-search-q', 'INPUT').value = '星海奇谭';
+        makeEl('bgm-candidates-box', 'DIV');
+        makeEl('bgm-parsed-hint', 'DIV');
+        makeEl('bgm-source-switcher-wrap', 'DIV');
+        makeEl('bgm-source-select', 'SELECT').value = 'bangumi';
+        makeEl('bgm-auto-btn', 'BUTTON');
+        makeEl('bgm-search-btn', 'BUTTON');
+        cfg.onMount();
+      },
+    };
+    vm.runInNewContext(`${stripSlice}\n${modalSlice}\nthis.openBangumiMatchModal = openBangumiMatchModal;`, ctx);
+    return { ctx, elements };
+  };
+
+  // Case 1: savedAmbiguousCandidates renders synchronously BEFORE async overview resolves,
+  // and late overview keeps bangumi selected even if library chain starts with ext-gallery.
+  {
+    let resolveOverview;
+    const overviewPromise = new Promise((r) => { resolveOverview = r; });
+    const apiCalls = [];
+    const { ctx, elements } = buildHarness(async (url) => {
+      apiCalls.push(url);
+      if (url === '/admin/api/metadata/overview') return overviewPromise;
+      if (url.includes('/metadata/candidates')) return { sourceId: 'ext-gallery', candidates: [{ sourceId: 'ext-gallery', entryId: '9', title: 'ExtHit' }] };
+      return { candidates: [] };
+    });
+
+    ctx.openBangumiMatchModal('s_amb_async', {
+      originalName: '星海奇谭',
+      series: { id: 's_amb_async', libraryId: 'lib-ext-first' },
+      rawMeta: {
+        scrapeStatus: 'ambiguous',
+        scrapeCandidates: [
+          { subjectId: 77001, name: 'Ambig A', nameCn: '同名候选项甲', authors: ['甲'], platformLabel: '漫画', confidence: 0.99 },
+        ],
+      },
+    });
+
+    // Immediately synchronous on mount (before overview resolves!):
+    const box = elements.get('bgm-candidates-box');
+    assert.match(box.innerHTML, /同名候选项甲/, 'saved ambiguous candidates must render synchronously without waiting for overview');
+    assert.deepEqual(apiCalls, ['/admin/api/metadata/overview']);
+
+    // Resolve overview with ext-gallery as first source in library chain:
+    resolveOverview({
+      sources: [
+        { id: 'ext-gallery', name: '离线图库', kind: 'offline_sqlite', schemaType: 'gallery_v1', enabled: true, ready: true },
+      ],
+      libraryChains: { 'lib-ext-first': ['ext-gallery', 'bangumi'] },
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    const sel = elements.get('bgm-source-select');
+    assert.equal(sel.value, 'bangumi', 'async overview must keep bangumi selected when savedAmbiguousCandidates exist');
+    assert.match(sel.innerHTML, /<optgroup label="当前书库顺延链">[\s\S]*value="ext-gallery"/, 'optgroup must still be populated for manual switching');
+    assert.deepEqual(apiCalls, ['/admin/api/metadata/overview'], 'async overview must not overwrite saved ambiguous candidates with an external search');
+    assert.match(box.innerHTML, /同名候选项甲/);
+
+    // User can still manually switch to ext-gallery and trigger external search:
+    sel.value = 'ext-gallery';
+    await sel.onchange();
+    assert.ok(apiCalls.some((u) => u.includes('/metadata/candidates?sourceId=ext-gallery')));
+  }
+
+  // Case 2: Fast click on #bgm-auto-btn BEFORE async overview resolves must NOT be clobbered by late overview callback.
+  {
+    let resolveOverview;
+    let resolveAuto;
+    const overviewPromise = new Promise((r) => { resolveOverview = r; });
+    const autoPromise = new Promise((r) => { resolveAuto = r; });
+    const apiCalls = [];
+    const { ctx, elements } = buildHarness(async (url) => {
+      apiCalls.push(url);
+      if (url === '/admin/api/metadata/overview') return overviewPromise;
+      if (url.endsWith('/bangumi/auto')) return autoPromise;
+      return { candidates: [] };
+    });
+
+    ctx.openBangumiMatchModal('s_race', {
+      originalName: '竞态测试',
+      series: { id: 's_race', libraryId: 'lib-ext-first' },
+      rawMeta: {},
+    });
+
+    // User clicks #bgm-auto-btn immediately while overview is still pending!
+    const autoClickPromise = elements.get('bgm-auto-btn').onclick();
+
+    // Now overview resolves with ext-gallery first while /bangumi/auto is still in flight (mutating === true):
+    resolveOverview({
+      sources: [
+        { id: 'ext-gallery', name: '离线图库', kind: 'offline_sqlite', schemaType: 'gallery_v1', enabled: true, ready: true },
+      ],
+      libraryChains: { 'lib-ext-first': ['ext-gallery'] },
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    assert.equal(elements.get('bgm-source-select').value, 'bangumi', 'late overview must not flip source away from bangumi during auto-match');
+    assert.equal(apiCalls.some((u) => u.includes('/candidates')), false, 'late overview must not fire runInitialSearch after fast autoBtn click');
+
+    // Finish auto-match with candidate list and verify it stays rendered:
+    resolveAuto({
+      matched: false,
+      threshold: 0.72,
+      candidates: [{ id: 88001, name: 'AutoCand', nameCn: '自动匹配候选', authors: [], confidence: 0.68 }],
+    });
+    await autoClickPromise;
+    assert.match(elements.get('bgm-candidates-box').innerHTML, /自动匹配候选/);
+    assert.equal(apiCalls.some((u) => u.includes('/candidates')), false);
+  }
+});

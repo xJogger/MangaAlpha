@@ -433,8 +433,10 @@ test('v3.6.0 sitewide button audit: zero btn-bgm/btn-ghost, btn-danger only in c
   // .detail-cta must vertically align items
   assert.match(cssSource, /\.detail-cta\s*\{[^}]*align-items:\s*center;/);
 
-  // Batch auto scrape buttons must all be neutral .btn (no btn-primary)
-  assert.match(appSource, /<button type="button" class="btn btn-sm" data-lib-batch-scrape=/);
+  // Batch auto scrape buttons inside standalone action menu must be neutral .action-menu-item (no btn-primary)
+  assert.match(appSource, /renderScrapeMenuItems\(\(mode\) => `data-lib-batch-scrape="\$\{mode\}"`/);
+  assert.match(appSource, /<button type="button" class="action-menu-item" \$\{attrFn\(mode\)\}/);
+  assert.doesNotMatch(appSource, /btn-primary[^>]*data-lib-batch-scrape=/);
 
   // Account Bangumi tracker action row uses 30px neutral btn-sm, save button is sole btn-primary
   assert.match(appSource, /<button type="button" class="btn btn-sm" id="acc-bgm-oauth-start"/);

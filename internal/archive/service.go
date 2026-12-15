@@ -121,13 +121,65 @@ func NewServiceWithWebDAV(
 	return service
 }
 
-func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]database.Book, bool) {
-	if s.store != nil {
-		if sources, _, err := s.store.UnionBookSourceBooks(ctx, book.ID); err == nil && len(sources) > 0 {
-			return sources, true
-		}
+type localReplicaOnlyKey struct{}
+
+// WithLocalReplicaOnly restricts archive replica resolution and opening to
+// enabled local/SMB physical replicas only, preventing silent failover to
+// remote (115/WebDAV) replicas.
+func WithLocalReplicaOnly(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return []database.Book{book}, false
+	return context.WithValue(ctx, localReplicaOnlyKey{}, true)
+}
+
+func localReplicaOnlyFromContext(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(localReplicaOnlyKey{}) == true
+}
+
+func (s *Service) resolveCandidates(ctx context.Context, book database.Book) ([]database.Book, bool, error) {
+	localOnly := localReplicaOnlyFromContext(ctx)
+	if s.store != nil {
+		sources, srcMeta, err := s.store.UnionBookSourceBooks(ctx, book.ID)
+		if err == nil && len(sources) > 0 {
+			if !localOnly {
+				return sources, true, nil
+			}
+			filtered := make([]database.Book, 0, len(sources))
+			for i, cand := range sources {
+				provider := ""
+				if i < len(srcMeta) {
+					provider = srcMeta[i].ProviderType
+				}
+				if (database.Library{ProviderType: provider}).EffectiveProvider() == database.ProviderLocal {
+					filtered = append(filtered, cand)
+				}
+			}
+			if len(filtered) == 0 {
+				return nil, true, ErrLocalReplicaUnavailable
+			}
+			return filtered, true, nil
+		}
+		if localOnly {
+			if err != nil {
+				return nil, false, err
+			}
+			lib, libErr := s.store.LibraryBasic(ctx, book.LibraryID)
+			if libErr != nil {
+				if errors.Is(libErr, sql.ErrNoRows) {
+					return nil, false, ErrLocalReplicaUnavailable
+				}
+				return nil, false, libErr
+			}
+			if !lib.Enabled || lib.EffectiveProvider() != database.ProviderLocal {
+				return nil, false, ErrLocalReplicaUnavailable
+			}
+			return []database.Book{book}, false, nil
+		}
+	} else if localOnly {
+		return nil, false, ErrLocalReplicaUnavailable
+	}
+	return []database.Book{book}, false, nil
 }
 
 func (s *Service) SetEPUBCoverSink(sink EPUBCoverSink) {
@@ -142,7 +194,10 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 		return nil, ErrUnsupportedArchive
 	}
 	ctx = withLogicalBookContext(ctx, book)
-	candidates, _ := s.resolveCandidates(ctx, book)
+	candidates, _, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
 	for idx, cand := range candidates {
 		data, err := s.epub.readCoverImage(ctx, cand)
@@ -160,7 +215,10 @@ func (s *Service) ReadEPUBCover(ctx context.Context, book database.Book) ([]byte
 // OpenBookStream opens the underlying archive file as an io.ReadSeeker suitable for
 // http.ServeContent (supporting HEAD and HTTP Range / 206 Partial Content across all providers).
 func (s *Service) OpenBookStream(ctx context.Context, book database.Book) (io.ReadSeeker, int64, time.Time, io.Closer, error) {
-	candidates, _ := s.resolveCandidates(ctx, book)
+	candidates, _, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return nil, 0, time.Time{}, nil, err
+	}
 	blockSize := int64(1 << 20)
 	if s.store != nil {
 		blockSize = s.store.Int64Setting(ctx, "range_block_size", 1<<20)
@@ -191,6 +249,7 @@ func shouldFallbackReplica(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) ||
 		errors.Is(err, ErrEncryptedPDF) || errors.Is(err, ErrEPUBDRMUnsupported) || errors.Is(err, ErrEPUBReflowUnsupported) ||
+		errors.Is(err, ErrLocalReplicaUnavailable) ||
 		isArchivePasswordError(err) {
 		return false
 	}
@@ -435,7 +494,10 @@ func (s *Service) LoadStatus(bookID string, pageNumber int) LoadProgress {
 
 func (s *Service) ListPages(ctx context.Context, book database.Book) ([]PageEntry, error) {
 	ctx = withLogicalBookContext(ctx, book)
-	candidates, isUnion := s.resolveCandidates(ctx, book)
+	candidates, isUnion, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return nil, err
+	}
 	ctx, finish := s.loadTracker.begin(ctx, book.ID, 0, "indexing", "正在读取归档目录索引…", book.Size)
 	defer finish()
 	var lastErr error
@@ -478,7 +540,10 @@ func (s *Service) VerifyAndBindBookPassword(ctx context.Context, book database.B
 		return 0, ErrArchivePasswordRequired
 	}
 	verifyCtx := WithExplicitArchivePassword(withLogicalBookContext(ctx, book), password)
-	candidates, isUnion := s.resolveCandidates(ctx, book)
+	candidates, isUnion, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return 0, err
+	}
 	var lastErr error
 	for idx, cand := range candidates {
 		started := time.Now()
@@ -519,7 +584,10 @@ func (s *Service) ReadPage(
 
 func (s *Service) readPage(ctx context.Context, book database.Book, pageNumber int, prefetch bool) (PageData, error) {
 	ctx = withLogicalBookContext(ctx, book)
-	candidates, isUnion := s.resolveCandidates(ctx, book)
+	candidates, isUnion, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return PageData{}, err
+	}
 	if !prefetch {
 		var finish func()
 		ctx, finish = s.loadTracker.begin(ctx, book.ID, pageNumber, "downloading", "正在准备远程页面数据…", 0)

@@ -120,6 +120,7 @@ var (
 	ErrArchivePasswordInvalid  = errors.New("incorrect archive password")
 	ErrMultiVolumeRAR          = errors.New("multi-volume RAR/CBR archives are not supported")
 	ErrUnsupportedRAR          = errors.New("the RAR/CBR archive uses an unsupported feature")
+	ErrLocalReplicaUnavailable = errors.New("no enabled local physical replica available for this book")
 )
 
 // ErrArchivePasswordBindingInvalid signals a remembered ZIP password that failed cold validation.

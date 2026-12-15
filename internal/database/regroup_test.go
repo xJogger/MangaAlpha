@@ -494,3 +494,68 @@ func TestUnionRegroupKeepsDistinctFileAndDirectorySeriesIDs(t *testing.T) {
 	}
 	assertRegroupRecord(t, store, `SELECT 1 FROM series WHERE id=? AND one_shot=1`, file)
 }
+
+func TestUnionRegroupMigratesKoboDeviceDismissedItems(t *testing.T) {
+	t.Parallel()
+	store := openR1AStore(t)
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "admin-regroup", t.Name()+"-admin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "primary", Name: "Primary", RootCID: "primary", Enabled: true},
+		{ID: "replica", Name: "Replica", RootCID: "replica", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+		seedRegroupSeries(t, store, lib.ID, "dir", lib.Name+"/Dir", "Single.cbz")
+	}
+	union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{"primary", "replica"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev1, err := store.CreateKoboDevice(ctx, "Kobo One", "hash-regroup-1", "rg1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev2, err := store.CreateKoboDevice(ctx, "Kobo Two", "hash-regroup-2", "rg2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirBook := id.Book(union.ID, "Dir\x00Single.cbz")
+	oneShotBook := id.Book(union.ID, "Dir/Single.cbz")
+
+	// Seed dismissed rows on old union book ID; also pre-seed a conflicting row on new ID
+	// for dev2 with a higher timestamp (and lower for dev1) to verify MAX(existing, excluded).
+	r1aExec(t, store, `INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at) VALUES
+(?, 'comic', ?, 2000),
+(?, 'comic', ?, 1000),
+(?, 'comic', ?, 1500),
+(?, 'comic', ?, 3000)`,
+		dev1.ID, dirBook,
+		dev1.ID, oneShotBook,
+		dev2.ID, dirBook,
+		dev2.ID, oneShotBook,
+	)
+
+	// Toggle one_shot false -> true (invokes moveUnionRegroupState).
+	enabled := true
+	if _, _, result, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, nil, &enabled, nil); err != nil || !result.Regrouped {
+		t.Fatalf("union regroup to one_shot = %+v, %v", result, err)
+	}
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=2000`, dev1.ID, oneShotBook)
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=3000`, dev2.ID, oneShotBook)
+	assertRegroupRecord(t, store, `SELECT count(*)=0 FROM kobo_device_dismissed_items WHERE item_type='comic' AND item_id=?`, dirBook)
+
+	// Toggle one_shot true -> false: must immediately migrate dismissed rows back to dirBook.
+	enabled = false
+	if _, _, result, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, nil, &enabled, nil); err != nil || !result.Regrouped {
+		t.Fatalf("reverse union regroup = %+v, %v", result, err)
+	}
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=2000`, dev1.ID, dirBook)
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=3000`, dev2.ID, dirBook)
+	assertRegroupRecord(t, store, `SELECT count(*)=0 FROM kobo_device_dismissed_items WHERE item_type='comic' AND item_id=?`, oneShotBook)
+}

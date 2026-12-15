@@ -2779,8 +2779,14 @@ func TestKoboDeleteEntitlementAntiZombieRestoreAndCatalogRevision(t *testing.T) 
 	// 3. Batch DELETE comic + upload on devA returns 204 and does NOT bump shelf_revision.catalog.
 	revBefore := catalogRev()
 	f.request("DELETE", devAPath+"/v1/library/"+alias1A+","+aliasUpload, "", nil, nil, 204)
+	// Backdate dismissed_at and verify duplicate DELETE keeps original timestamp (DO NOTHING, written == 0).
+	f.sql(`UPDATE kobo_device_dismissed_items SET dismissed_at=10000 WHERE device_id=? AND item_type='comic' AND item_id='book-dm-1a'`, devAID)
 	// Unknown, duplicate, legacy wire ID, and bad double-escaped segment on DELETE must idempotently return 204 (never 404).
 	f.request("DELETE", devAPath+"/v1/library/"+alias1A+",unknown-id,%25ZZ,"+url.PathEscape("comic:book-dm-1a"), "", nil, nil, 204)
+	var dupKeptTS int64
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT dismissed_at FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id='book-dm-1a'`, devAID).Scan(&dupKeptTS); err != nil || dupKeptTS != 10000 {
+		t.Fatalf("duplicate DELETE refreshed dismissed_at = %d (err=%v), want 10000", dupKeptTS, err)
+	}
 	if catalogRev() != revBefore {
 		t.Fatalf("DELETE /v1/library bumped shelf_revision.catalog: %d -> %d", revBefore, catalogRev())
 	}

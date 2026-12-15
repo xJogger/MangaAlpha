@@ -465,12 +465,13 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
   vm.runInNewContext(`${actionMenuSlice}\n${libSlice}\n${jobsSlice}\nthis.renderAdminLibraries = renderAdminLibraries;\nthis.paintAdminJobs = paintAdminJobs;`, ctx);
   await ctx.renderAdminLibraries(body);
 
-  // 1. Top batch bar has disabled 扫库 (0) and 单独操作 ▾ initially
+  // 1. Top batch bar has disabled 扫库 (0) and 单独操作 ▾ action-menu trigger initially
   const batchSweep = doc.getElementById('lib-batch-sweep');
-  const standaloneSummary = doc.getElementById('lib-batch-standalone-summary');
+  const standaloneBtn = doc.getElementById('lib-batch-standalone-btn');
   assert.equal(batchSweep.disabled, true);
   assert.equal(batchSweep.textContent, '扫库 (0)');
-  assert.equal(standaloneSummary.getAttribute('aria-disabled'), 'true');
+  assert.ok(standaloneBtn && standaloneBtn.classList.contains('action-menu-trigger'));
+  assert.equal(standaloneBtn.disabled, true);
   assert.match(doc.getElementById('lib-batch-hint').textContent, /单独操作 ▾/);
 
   // 2. Pure local library sweep (4A): shows ONLY local cover option (no remote option), remember=true saves & skips modal next time!
@@ -555,7 +556,7 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
   selBox('lib-remote', true);
   assert.equal(batchSweep.disabled, false);
   assert.equal(batchSweep.textContent, '扫库 (2)');
-  assert.equal(standaloneSummary.getAttribute('aria-disabled'), 'false');
+  assert.equal(standaloneBtn.disabled, false);
   modalOpenCount = 0;
   requests.length = 0;
   await batchSweep.onclick();
@@ -590,4 +591,240 @@ test('F3: Admin Libraries sweep modal (1A/2A/3A/4A), remembered fast-path, batch
     { id: 'pl_sw', libraryId: 'lib-local', libraryName: '本地库', providerType: 'local', triggerType: 'sweep', stage: 'done', status: 'success', summary: '扫库完成' },
   ]);
   assert.match(jobsBody.innerHTML, />扫库<\/span>/);
+
+  // 9. Nit-2: Selecting ONLY union sub-libraries (topTargets.length === 0) uses '已启动' toast prefix (not '已按记住的偏好启动')
+  selBox('lib-local', false);
+  selBox('lib-remote', false);
+  selBox('lib-union-fresh', false);
+  selBox('sub-loc-1', true);
+  toasts.length = 0;
+  requests.length = 0;
+  await batchSweep.onclick();
+  assert.equal(requests[0][0], '/admin/api/libraries/sweep');
+  assert.deepEqual(requests[0][2].libraryIds, ['sub-loc-1']);
+  assert.equal(toasts[0].msg, '已启动 1 个书库扫库', 'sub-library-only sweep must not claim saved top-level prefs');
+});
+
+test('R2-P1: 单独操作 ▾ action menu clamps within 360px viewport, handles Escape/outside/mutual-exclusion, keeps online checkbox open & remembers state', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  // Part A: 360px viewport clamping, disabled trigger guard, click-outside, Escape, mutual exclusion, and non-item checkbox click staying open
+  {
+    const doc = {
+      documentElement: { clientWidth: 360, clientHeight: 640 },
+      body: { appendChild(panel) { panel.parentElement = this; } },
+      activeElement: null,
+    };
+    const menuCtx = vm.createContext({ document: doc });
+    vm.runInContext(actionMenuSlice, menuCtx);
+
+    const makeMenu = (rect, { disabled = false, panelWidth = 260 } = {}) => {
+      const menu = {
+        parentElement: { getBoundingClientRect: () => ({ right: 348 }) },
+        appendChild(panel) { panel.parentElement = this; },
+        querySelector: () => panel,
+      };
+      const trigger = {
+        isConnected: true,
+        disabled,
+        getBoundingClientRect: () => rect,
+        closest: (sel) => (sel === '.action-menu-trigger' ? trigger : menu),
+        setAttribute(_k, v) { trigger.expanded = v; },
+        focus() { doc.activeElement = trigger; },
+      };
+      const item = {
+        disabled: false,
+        closest: (sel) => (sel === '.action-menu-item' ? item : null),
+        focus() { doc.activeElement = item; },
+      };
+      const checkbox = {
+        checked: false,
+        closest: () => null,
+      };
+      const panel = {
+        hidden: true,
+        style: {},
+        offsetWidth: panelWidth,
+        scrollHeight: 220,
+        contains: (el) => el === item || el === checkbox,
+        querySelector: () => item,
+      };
+      return { menu, trigger, panel, item, checkbox };
+    };
+
+    const disabledBatch = makeMenu({ left: 16, right: 102, top: 80, bottom: 110 }, { disabled: true });
+    const cardStandalone = makeMenu({ left: 250, right: 336, top: 120, bottom: 150 });
+    const cardMore = makeMenu({ left: 20, right: 90, top: 560, bottom: 590 });
+    const click = (target) => menuCtx.handleActionMenuClick({ target });
+
+    // Disabled trigger must never open
+    click(disabledBatch.trigger);
+    assert.equal(disabledBatch.panel.hidden, true);
+
+    // Open right-side 单独操作 ▾ at 360px viewport: clamped inside [8, 352]
+    click(cardStandalone.trigger);
+    assert.equal(cardStandalone.panel.hidden, false);
+    assert.equal(cardStandalone.panel.parentElement, doc.body);
+    const rightPx = parseFloat(cardStandalone.panel.style.right);
+    const renderedRight = 360 - rightPx;
+    const renderedLeft = renderedRight - cardStandalone.panel.offsetWidth;
+    assert.ok(renderedLeft >= 8 && renderedRight <= 352, `panel [${renderedLeft}, ${renderedRight}] must clamp inside [8, 352]`);
+
+    // Clicking the online-scrape checkbox inside panel must NOT close the menu!
+    cardStandalone.checkbox.checked = true;
+    click(cardStandalone.checkbox);
+    assert.equal(cardStandalone.panel.hidden, false, 'clicking checkbox inside panel must keep menu open');
+
+    // Opening another action menu (更多 ▾) closes 单独操作 ▾ (mutual exclusion) and clamps left-side trigger too
+    click(cardMore.trigger);
+    assert.equal(cardStandalone.panel.hidden, true);
+    assert.equal(cardStandalone.panel.parentElement, cardStandalone.menu);
+    assert.equal(cardMore.panel.hidden, false);
+    const moreRightPx = parseFloat(cardMore.panel.style.right);
+    const moreLeft = 360 - moreRightPx - cardMore.panel.offsetWidth;
+    assert.ok(moreLeft >= 8 && (360 - moreRightPx) <= 352, `left-edge menu [${moreLeft}, ${360 - moreRightPx}] must clamp inside [8, 352]`);
+
+    // Reopen 单独操作 ▾ -> checkbox state persisted! Escape closes and restores focus to trigger
+    click(cardStandalone.trigger);
+    assert.equal(cardStandalone.checkbox.checked, true);
+    menuCtx.handleActionMenuKeydown({ key: 'Escape', preventDefault() {} });
+    assert.equal(cardStandalone.panel.hidden, true);
+    assert.equal(doc.activeElement, cardStandalone.trigger);
+
+    // Click outside closes menu; clicking .action-menu-item closes menu
+    click(cardStandalone.trigger);
+    click({ closest: () => null });
+    assert.equal(cardStandalone.panel.hidden, true);
+
+    click(cardStandalone.trigger);
+    click(cardStandalone.item);
+    assert.equal(cardStandalone.panel.hidden, true);
+  }
+
+  // Part B: Card-level online checkbox inside 单独操作 ▾ passes allowOnline: true to POST /admin/api/metadata/scrape
+  //         and Nit-3 clears state.libraries = [] immediately after PUT /admin/api/libraries/{id} even if PUT /sweep-pref fails
+  {
+    const libraries = [
+      { id: 'lib-1', name: '独立库', providerType: 'local', rootPath: '/l1', enabled: true, seriesCount: 1, bookCount: 1, comicBytes: 10 },
+      {
+        id: 'lib-u', name: '联合库', providerType: 'union', enabled: true, seriesCount: 1, bookCount: 1, comicBytes: 10,
+        unionLayers: [{ memberLibraryId: 'sub-1', memberLibraryName: '子库1', providerType: 'local' }],
+      },
+      { id: 'sub-1', name: '子库1', providerType: 'local', rootPath: '/s1', enabled: true, unionParentId: 'lib-u', unionPriority: 0 },
+    ];
+    const requests = [];
+    const toasts = [];
+    let failSweepPref = false;
+    const { doc, makeContainer } = createFakeDOM();
+    const body = makeContainer('admin-body');
+    const modalBody = makeContainer('modal-body');
+    const modalFoot = makeContainer('modal-foot');
+    const state = { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [{ id: 'stale' }], extMetaBatchSubmitting: false, adminTab: 'libraries' };
+
+    const ctx = vm.createContext({
+      document: doc,
+      window: { addEventListener() {}, removeEventListener() {} },
+      navigator: { userAgent: 'Mozilla/5.0' },
+      location: { pathname: '/admin', search: '?tab=libraries' },
+      routeSeq: 1,
+      state,
+      currentUserId: () => 'u-admin',
+      esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+      fmtBytes: () => '0 B',
+      fmtTime: () => '-',
+      providerLabel: (p) => p,
+      formatScheduleSummary: () => '',
+      extNormalizeChain: () => [],
+      openLibraryChainModal: () => {},
+      openBatchMaintModal: () => {},
+      confirmModal: async () => true,
+      toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+      navigate: () => {},
+      closeModal: () => {},
+      openModal: (cfg) => {
+        modalBody.innerHTML = cfg.bodyHTML || '';
+        modalFoot.innerHTML = cfg.footHTML || '';
+        if (cfg.onMount) cfg.onMount(modalBody);
+      },
+      api: async (url, opts = {}) => {
+        const method = (opts.method || 'GET').toUpperCase();
+        requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+        if (url === '/admin/api/libraries') return libraries;
+        if (url === '/admin/api/webdav-accounts') return [];
+        if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+        if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+        if (url === '/admin/api/metadata/overview') return { hasOnlineCapable: true, sources: [], libraryChains: {} };
+        if (url.endsWith('/sweep-pref') && method === 'PUT' && failSweepPref) {
+          throw new Error('sweep-pref failed');
+        }
+        return {};
+      },
+    });
+    vm.runInNewContext(`${actionMenuSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+    await ctx.renderAdminLibraries(body);
+
+    // Check online checkbox for lib-1 and click incremental scrape inside its action menu
+    const cardOnline = body.querySelector('input[data-lib-scrape-online="lib-1"]');
+    assert.ok(cardOnline, 'card 单独操作 ▾ menu must render online scrape checkbox when hasOnlineCapable');
+    cardOnline.checked = true;
+    requests.length = 0;
+    const cardIncBtn = body.querySelectorAll('button[data-lib-scrape="lib-1"]').find((b) => b.getAttribute('data-scrape-mode') === 'incremental');
+    await cardIncBtn.onclick();
+    assert.deepEqual(requests[0], ['/admin/api/metadata/scrape', 'POST', { libraryIds: ['lib-1'], libraryId: 'lib-1', mode: 'incremental', allowOnline: true }]);
+
+    // Nit-3: Standalone edit modal clears state.libraries = [] immediately after PUT /admin/api/libraries/{id} even when PUT /sweep-pref throws!
+    failSweepPref = true;
+    state.libraries = [{ id: 'stale-standalone' }];
+    const editLib1 = body.querySelectorAll('button[data-lib-edit]').find((b) => JSON.parse(b.getAttribute('data-lib-edit')).id === 'lib-1');
+    editLib1.onclick();
+    doc.getElementById('el-sweep-remember').checked = true;
+    await doc.getElementById('el-save').onclick();
+    assert.deepEqual(Array.from(state.libraries), [], 'standalone edit modal must invalidate state.libraries before PUT /sweep-pref');
+
+    // Nit-3: Union edit modal clears state.libraries = [] immediately after PUT /admin/api/libraries/{id} even when PUT /sweep-pref throws!
+    state.libraries = [{ id: 'stale-union' }];
+    const editUnion = body.querySelector('button[data-lib-edit-union="lib-u"]');
+    editUnion.onclick();
+    doc.getElementById('eu-sweep-remember').checked = true;
+    await doc.getElementById('eu-save').onclick();
+    assert.deepEqual(Array.from(state.libraries), [], 'union edit modal must invalidate state.libraries before PUT /sweep-pref');
+  }
+});
+
+test('R2-Nit-1: paintAdminUpdateBanner hides one-click self-update button when checksumsUnavailable is true', () => {
+  const bannerSlice = extractSlice('  function paintAdminUpdateBanner(st) {', '  async function renderAdminOverview(body) {');
+  const { doc, makeContainer } = createFakeDOM();
+  const slot = makeContainer('admin-update-banner');
+  const ctx = vm.createContext({
+    document: doc,
+    navigator: { userAgent: 'Mozilla/5.0' },
+    state: { adminTab: 'libraries', updateStatus: null },
+    esc: (v) => String(v == null ? '' : v),
+    isSelfUpdateBusyState: () => false,
+    openSelfUpdateConfirmModal: () => {},
+    navigate: () => {},
+    api: async () => ({}),
+    toast: () => {},
+  });
+  vm.runInNewContext(`${bannerSlice}\nthis.paintAdminUpdateBanner = paintAdminUpdateBanner;`, ctx);
+
+  ctx.paintAdminUpdateBanner({
+    hasUpdate: true,
+    latestVersion: 'v4.5.1',
+    currentVersion: 'v4.5.0',
+    selfUpdateSupported: true,
+    checksumsUnavailable: true,
+  });
+  assert.equal(doc.getElementById('upd-banner-apply'), null, 'banner must hide one-click self-update button when checksumsUnavailable is true');
+  assert.ok(doc.getElementById('upd-banner-detail'), 'banner must still show detail button');
+
+  ctx.paintAdminUpdateBanner({
+    hasUpdate: true,
+    latestVersion: 'v4.5.1',
+    currentVersion: 'v4.5.0',
+    selfUpdateSupported: true,
+    checksumsUnavailable: false,
+  });
+  assert.ok(doc.getElementById('upd-banner-apply'), 'banner must show one-click self-update button when checksums are available');
 });

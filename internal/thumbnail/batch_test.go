@@ -1,16 +1,27 @@
 package thumbnail
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
 func TestBatchManagerLatestLimitAndSkip(t *testing.T) {
@@ -418,5 +429,182 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
 	// Case 6: Standalone remote library with only IncludeLocal=true -> 0 series touched!
 	if got := runFiltered("sa-remote", MissingUnboundOptions{IncludeLocal: true, IncludeRemote: false}); len(got) != 0 {
 		t.Fatalf("standalone remote with IncludeLocal only touched = %v, want empty", got)
+	}
+}
+
+func TestMissingUnboundFilteredMixedUnionZeroRemoteFallbackAndDisabledSources(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	localRoot := filepath.Join(tmp, "LocalRoot")
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	makeCBZ := func(img []byte) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		fw, err := zw.Create("01.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(img); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	validCBZ := makeCBZ(testPNG(t, 48, 64))
+	// HealthyLocal exists on disk; CorruptLocalOverlap is an invalid ZIP on disk; MissingLocalOverlap is absent on disk.
+	healthyPath := filepath.Join(localRoot, "HealthyLocal", "Vol 01.cbz")
+	if err := os.MkdirAll(filepath.Dir(healthyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(healthyPath, validCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptPath := filepath.Join(localRoot, "CorruptLocalOverlap", "Vol 01.cbz")
+	if err := os.MkdirAll(filepath.Dir(corruptPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, []byte("not-a-valid-zip-archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var webdavRequests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webdavRequests.Add(1)
+		http.ServeContent(w, r, "Vol 01.cbz", time.Now(), bytes.NewReader(validCBZ))
+	}))
+	defer srv.Close()
+
+	store, err := database.Open(filepath.Join(tmp, "batch-integration.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "TestDAV", BaseURL: srv.URL + "/dav", RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []database.Library{
+		{ID: "m-local", Name: "Local Layer", ProviderType: database.ProviderLocal, RootCID: "local:" + localRoot, RootPath: localRoot, Enabled: true},
+		{ID: "m-dav", Name: "WebDAV Layer", ProviderType: database.ProviderWebDAV, WebDAVAccountID: acct.ID, RootCID: "webdav:m-dav", RootPath: "/", Enabled: true},
+		{ID: "m-disabled", Name: "Disabled Layer", ProviderType: database.ProviderWebDAV, WebDAVAccountID: acct.ID, RootCID: "webdav:m-dis", RootPath: "/disabled", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	insertBook := func(libID, seriesID, seriesName, bookID, fileID string, size int, mod string) {
+		t.Helper()
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT OR IGNORE INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,1,?,?,'scan')`,
+			seriesID, libID, "cid-"+seriesID, seriesName, libID+"/"+seriesName, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,'','',?,?,1,?,?,'scan')`,
+			bookID, seriesID, libID, fileID, "cid-"+seriesID, "Vol 01.cbz", size, mod, mod, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Overlapping series where #1 Local is missing on disk and #2 WebDAV has a healthy CBZ.
+	insertBook("m-local", "s-miss-l", "MissingLocalOverlap", "b-miss-l", "MissingLocalOverlap/Vol 01.cbz", len(validCBZ), "2026-03-01T00:00:00Z")
+	insertBook("m-dav", "s-miss-r", "MissingLocalOverlap", "b-miss-r", "MissingLocalOverlap/Vol 01.cbz", len(validCBZ), "2026-03-01T00:00:00Z")
+	// 2. Overlapping series where #1 Local is corrupt on disk and #2 WebDAV has a healthy CBZ.
+	insertBook("m-local", "s-corrupt-l", "CorruptLocalOverlap", "b-corrupt-l", "CorruptLocalOverlap/Vol 01.cbz", 23, "2026-03-02T00:00:00Z")
+	insertBook("m-dav", "s-corrupt-r", "CorruptLocalOverlap", "b-corrupt-r", "CorruptLocalOverlap/Vol 01.cbz", len(validCBZ), "2026-03-02T00:00:00Z")
+	// 3. Healthy local-only series.
+	insertBook("m-local", "s-ok-l", "HealthyLocal", "b-ok-l", "HealthyLocal/Vol 01.cbz", len(validCBZ), "2026-02-01T00:00:00Z")
+	// 4. Series backed ONLY by m-disabled (newest timestamp; we disable m-disabled right after union creation).
+	insertBook("m-disabled", "s-dis", "NoEnabledSource", "b-dis", "NoEnabledSource/Vol 01.cbz", len(validCBZ), "2026-05-01T00:00:00Z")
+	// 5. Remote-only series (older than NoEnabledSource).
+	insertBook("m-dav", "s-rem", "RemoteOnly", "b-rem", "RemoteOnly/Vol 01.cbz", len(validCBZ), "2026-04-01T00:00:00Z")
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Mixed Union Real", true, []string{"m-local", "m-dav", "m-disabled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hide m-disabled without refreshing union yet so union_book_sources still points to disabled m-disabled (NULL enabled provider).
+	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id='m-disabled'`); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := batchTestLogger()
+	cacheMgr, err := cache.New(store, filepath.Join(tmp, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSvc := archive.NewServiceWithWebDAV(store, oneonefive.New(store, logger), webdav.NewManager(), cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+	thumbSvc, err := New(store, filepath.Join(tmp, "thumbs"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewBatchManager(store, archSvc, thumbSvc, logger)
+	t.Cleanup(manager.Close)
+
+	// (a) IncludeLocal=true, IncludeRemote=false:
+	//     HealthyLocal succeeds; MissingLocalOverlap & CorruptLocalOverlap MUST fail on local without falling back to #2 WebDAV!
+	started, err := manager.StartMissingUnboundFiltered(ctx, unionLib.ID, MissingUnboundOptions{
+		IncludeLocal:  true,
+		IncludeRemote: false,
+	})
+	if err != nil {
+		t.Fatalf("StartMissingUnboundFiltered(local-only): %v", err)
+	}
+	run := waitBatchRun(t, manager, started.ID)
+	if run.GeneratedCount != 1 || run.FailedCount != 2 {
+		t.Fatalf("local-only mixed union run = %+v, want generated=1 failed=2", run)
+	}
+	if hits := webdavRequests.Load(); hits != 0 {
+		t.Fatalf("local-only mixed union backfill triggered %d WebDAV requests, want 0", hits)
+	}
+
+	// (b) TOCTOU guard: if #1 Local replica disappears before runSeries executes under WithLocalReplicaOnly,
+	//     ensure silently skips (false, nil) with 0 WebDAV requests and no error!
+	var remoteOnlyUnionSeriesID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND name='RemoteOnly'`, unionLib.ID).Scan(&remoteOnlyUnionSeriesID); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := manager.runSeries(archive.WithLocalReplicaOnly(ctx), remoteOnlyUnionSeriesID, true)
+	if err != nil || generated {
+		t.Fatalf("TOCTOU local-only runSeries on remote-only series = (%v, %v), want (false, nil)", generated, err)
+	}
+	if hits := webdavRequests.Load(); hits != 0 {
+		t.Fatalf("TOCTOU local-only runSeries leaked %d WebDAV requests, want 0", hits)
+	}
+
+	// (c) Disabled-source ('none') series MUST NOT consume RemoteLimit=1:
+	//     NoEnabledSource is newer than RemoteOnly, yet RemoteLimit=1 MUST still select and generate RemoteOnly!
+	startedRemote, err := manager.StartMissingUnboundFiltered(ctx, unionLib.ID, MissingUnboundOptions{
+		IncludeLocal:  false,
+		IncludeRemote: true,
+		RemoteLimit:   1,
+	})
+	if err != nil {
+		t.Fatalf("StartMissingUnboundFiltered(remote-limit=1): %v", err)
+	}
+	runRemote := waitBatchRun(t, manager, startedRemote.ID)
+	if runRemote.Status != "success" || runRemote.TotalSeries != 1 || runRemote.GeneratedCount != 1 {
+		t.Fatalf("remote-limit=1 with disabled source run = %+v, want status=success total=1 generated=1", runRemote)
+	}
+	if ok, err := thumbSvc.HasValid(ctx, remoteOnlyUnionSeriesID); err != nil || !ok {
+		t.Fatalf("expected RemoteOnly to get generated thumbnail (disabled source must not consume RemoteLimit): ok=%v err=%v", ok, err)
+	}
+	if webdavRequests.Load() == 0 {
+		t.Fatal("expected RemoteOnly run to hit WebDAV server")
 	}
 }

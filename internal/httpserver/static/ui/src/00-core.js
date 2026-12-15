@@ -1465,11 +1465,12 @@
 
   let actionMenuId = 0;
 
-  function renderActionMenu(label, itemsHTML, accessibleLabel = label.replace(/ ▾$/, ''), sizeClass = 'btn-sm') {
+  function renderActionMenu(label, itemsHTML, accessibleLabel = label.replace(/ ▾$/, ''), sizeClass = 'btn-sm', triggerAttrs = '') {
     const panelId = `action-menu-panel-${++actionMenuId}`;
     const triggerClass = sizeClass ? `btn ${sizeClass} action-menu-trigger` : 'btn action-menu-trigger';
+    const extraAttrs = triggerAttrs ? ` ${triggerAttrs}` : '';
     return `<div class="action-menu">
-      <button type="button" class="${triggerClass}" aria-label="${esc(accessibleLabel)}" aria-expanded="false" aria-controls="${panelId}">${esc(label)}</button>
+      <button type="button" class="${triggerClass}" aria-label="${esc(accessibleLabel)}" aria-expanded="false" aria-controls="${panelId}"${extraAttrs}>${esc(label)}</button>
       <div class="action-menu-panel" id="${panelId}" hidden>${itemsHTML}</div>
     </div>`;
   }
@@ -1503,7 +1504,7 @@
     const margin = 8;
     const gap = 6;
     const panelWidth = panel.offsetWidth;
-    const rightEdge = menu.parentElement.getBoundingClientRect().right;
+    const rightEdge = menu.parentElement ? menu.parentElement.getBoundingClientRect().right : width - margin;
     const alignRight = width < 600 || rect.left + panelWidth > Math.min(rightEdge, width - margin);
     const left = Math.max(margin, Math.min(alignRight ? rect.right - panelWidth : rect.left, width - panelWidth - margin));
     panel.style.left = alignRight ? '' : `${left}px`;
@@ -1520,6 +1521,7 @@
   function handleActionMenuClick(event) {
     const trigger = event.target.closest('.action-menu-trigger');
     if (trigger) {
+      if (trigger.disabled) return;
       if (activeActionMenu?.trigger === trigger) {
         closeActionMenu();
         return;
@@ -1539,7 +1541,8 @@
     }
     if (!activeActionMenu) return;
     const { panel } = activeActionMenu;
-    if (!panel.contains(event.target) || event.target.closest('.action-menu-item')) {
+    const menuItem = event.target.closest('.action-menu-item');
+    if (!panel.contains(event.target) || (menuItem && !menuItem.disabled)) {
       closeActionMenu(panel.contains(document.activeElement));
     }
   }

@@ -1811,10 +1811,16 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   assert.equal(body.querySelector('button[data-lib-scan="lib-union"]'), null);
   assert.deepEqual(
     unionActions.findAll((el) => el.tag === 'button' && el.attrs.has('data-lib-scrape')).map((el) => normText(el.textContent)),
-    ['增量匹配（推荐）', '重试未命中', '全量重匹配（大库耗时较长，顺延链变更时使用）'],
+    ['增量匹配（推荐）', '重试未命中', '全量重匹配 顺延链变更时使用，大库耗时较长'],
+  );
+  const unionMenus = unionActions.children.filter((el) => el.tag === 'div' && el.hasClass('action-menu'));
+  assert.equal(unionMenus.length, 2, 'union library card must render both 单独操作 ▾ and 更多 ▾ as action-menu widgets');
+  assert.deepEqual(
+    unionMenus[0].findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
+    ['增量匹配（推荐）', '重试未命中', '全量重匹配 顺延链变更时使用，大库耗时较长'],
   );
   assert.deepEqual(
-    unionActions.findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
+    unionMenus[1].findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
     ['提取首卷作为系列封面…', '提取归档卷封面', '批量读取 ComicInfo', '编辑层级', '隐藏', '删除'],
   );
 

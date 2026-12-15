@@ -137,7 +137,7 @@
       slot.innerHTML = '';
       return;
     }
-    const canSelfUpdate = !isAndroid && Boolean(st.selfUpdateSupported);
+    const canSelfUpdate = !isAndroid && Boolean(st.selfUpdateSupported) && !st.checksumsUnavailable;
     slot.innerHTML = `
       <div class="update-banner">
         <div class="update-banner-main">
@@ -568,9 +568,9 @@
     const chainNeedsRematchForLib = (lib) => Boolean(lib && lib.enabled !== false && lib.metadataChainNeedsRematch);
     const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && lib.enabled !== false && chainNeedsRematchForLib(lib)).length;
     const scrapeModes = [
-      ['incremental', '增量匹配（推荐）'],
-      ['retry_unmatched', '重试未命中'],
-      ['force', '全量重匹配（大库耗时较长，顺延链变更时使用）'],
+      ['incremental', '增量匹配（推荐）', ''],
+      ['retry_unmatched', '重试未命中', ''],
+      ['force', '全量重匹配', '顺延链变更时使用，大库耗时较长'],
     ];
     const libLayerList = (lib, memberIDsOverride = null) => {
       if (!lib || lib.providerType !== 'union') return [];
@@ -657,7 +657,10 @@
       };
     };
     const onlineScrapeHTML = (attrs) => hasOnlineCapable
-      ? `<label class="check-row"><input type="checkbox" ${attrs}><span>允许低速在线补全</span></label>` : '';
+      ? `<div class="action-menu-divider"></div><label class="action-menu-check check-row"><input type="checkbox" ${attrs}><span>允许低速在线补全</span></label>` : '';
+    const renderScrapeMenuItems = (attrFn, disabledAttr) => scrapeModes.map(([mode, label, hint]) => (
+      `<button type="button" class="action-menu-item" ${attrFn(mode)} ${disabledAttr}><span>${esc(label)}</span>${hint ? ` <span class="action-menu-item-hint">${esc(hint)}</span>` : ''}</button>`
+    )).join('');
     const chainBadgesHTML = (lib) => {
       const chain = extNormalizeChain(libraryChains[lib.id]);
       if (!chain.length) return '<span class="badge badge-bgm">顺延链：默认（内置 Bangumi）</span>';
@@ -668,10 +671,14 @@
       }).join('<span class="extmeta-chain-arrow">→</span>');
     };
 
+    if (activeActionMenu && body.contains(activeActionMenu.trigger)) closeActionMenu();
     const selectedLibIds = new Set(Array.from(body.querySelectorAll('input[data-lib-select]'))
       .filter((box) => box.checked && libByID.get(box.getAttribute('data-lib-select'))?.enabled)
       .map((box) => box.getAttribute('data-lib-select')));
     const batchOnlineChecked = Boolean(body.querySelector('#lib-batch-scrape-online')?.checked);
+    const prevLibOnlineChecked = new Set(Array.from(body.querySelectorAll('input[data-lib-scrape-online]'))
+      .filter((box) => box.checked)
+      .map((box) => box.getAttribute('data-lib-scrape-online')));
     const oneshotRule = (lib) => ({
       oneShot: Boolean(lib.oneShot),
       oneshotsDirectory: (lib.oneshotsDirectory || '').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''),
@@ -795,14 +802,12 @@
               <button type="button" class="btn btn-sm" disabled title="请先从所属联合库中移出后再删除">删除</button>
             ` : l.enabled ? `
               <button type="button" class="btn btn-sm btn-primary" data-lib-sweep="${id}" ${batchSubmitting ? 'disabled' : ''}>扫库</button>
-              <details class="lib-more-menu">
-                <summary class="btn btn-sm">单独操作 ▾</summary>
-                <div class="lib-more-panel">
-                  ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
-                  ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-scrape="${id}" data-scrape-mode="${mode}" ${batchSubmitting ? 'disabled' : ''}>${label}</button>`).join('')}
-                  ${onlineScrapeHTML('data-lib-scrape-online')}
-                </div>
-              </details>
+              ${renderActionMenu('单独操作 ▾', `
+                ${!isUnion ? `${actionMenuItem('扫描', `data-lib-scan="${id}"`)}<div class="action-menu-divider"></div>` : ''}
+                <div class="action-menu-group-label">元数据刮削</div>
+                ${renderScrapeMenuItems((mode) => `data-lib-scrape="${id}" data-scrape-mode="${mode}"`, batchSubmitting ? 'disabled' : '')}
+                ${onlineScrapeHTML(`data-lib-scrape-online="${id}" ${prevLibOnlineChecked.has(l.id) ? 'checked' : ''}`)}
+              `, `书库 ${l.name} 单独操作`)}
               <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
@@ -837,7 +842,6 @@
       </div>`;
     };
 
-    if (activeActionMenu && body.contains(activeActionMenu.trigger)) closeActionMenu();
     body.innerHTML = `
       <div class="card">
         <div class="section-head">
@@ -857,14 +861,13 @@
                 <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
                 <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
                 <button type="button" class="btn btn-sm btn-primary" id="lib-batch-sweep" aria-describedby="lib-batch-hint" disabled>扫库 (0)</button>
-                <details class="lib-more-menu" id="lib-batch-standalone-menu">
-                  <summary class="btn btn-sm is-disabled" id="lib-batch-standalone-summary" aria-disabled="true" tabindex="-1">单独操作 ▾</summary>
-                  <div class="lib-more-panel">
-                    <button type="button" class="btn btn-sm" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
-                    ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-batch-scrape="${mode}" disabled>${label}</button>`).join('')}
-                    ${onlineScrapeHTML(`id="lib-batch-scrape-online" ${batchOnlineChecked ? 'checked' : ''}`)}
-                  </div>
-                </details>
+                ${renderActionMenu('单独操作 ▾', `
+                  ${actionMenuItem('批量扫描 (0)', 'id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled')}
+                  <div class="action-menu-divider"></div>
+                  <div class="action-menu-group-label">元数据刮削</div>
+                  ${renderScrapeMenuItems((mode) => `data-lib-batch-scrape="${mode}"`, 'disabled')}
+                  ${onlineScrapeHTML(`id="lib-batch-scrape-online" ${batchOnlineChecked ? 'checked' : ''}`)}
+                `, '批量单独操作', 'btn-sm', 'id="lib-batch-standalone-btn" disabled')}
                 <button type="button" class="btn btn-sm btn-primary lib-create-trigger" id="lib-create-open-btn">+ 新增书库</button>
               </div>
             </div>
@@ -1452,13 +1455,13 @@
                     ...(applyRule ? rule : {}),
                   },
                 });
+                state.libraries = [];
                 if (sweepChanged) {
                   sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, {
                     method: 'PUT',
                     body: nextSweep,
                   });
                 }
-                state.libraries = [];
                 reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
                 closeModal();
                 void refreshLibraries();
@@ -1519,13 +1522,14 @@
     });
     const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
     const batchSweep = document.getElementById('lib-batch-sweep');
-    const batchStandaloneMenu = document.getElementById('lib-batch-standalone-menu');
-    const batchStandaloneSummary = document.getElementById('lib-batch-standalone-summary');
+    const batchStandaloneBtn = document.getElementById('lib-batch-standalone-btn');
     const batchScan = document.getElementById('lib-batch-scan');
     const batchScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-batch-scrape]'));
     const libraryScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-scrape]'));
     const librarySweepButtons = Array.from(body.querySelectorAll('button[data-lib-sweep]'));
     const batchOnline = document.getElementById('lib-batch-scrape-online');
+    const libOnlineByID = new Map(Array.from(body.querySelectorAll('input[data-lib-scrape-online]'))
+      .map((box) => [box.getAttribute('data-lib-scrape-online'), box]));
     const batchSelectAll = document.getElementById('lib-batch-select-all');
     const batchClear = document.getElementById('lib-batch-clear');
     const batchCount = document.getElementById('lib-batch-count');
@@ -1536,13 +1540,6 @@
     let sweeping = false;
     const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
     const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
-    if (batchStandaloneSummary) {
-      batchStandaloneSummary.onclick = (e) => {
-        if (batchStandaloneSummary.getAttribute('aria-disabled') === 'true' && e && typeof e.preventDefault === 'function') {
-          e.preventDefault();
-        }
-      };
-    }
     const syncLibBatch = () => {
       if (!batchScan) return;
       const selected = selectedLibraries();
@@ -1553,12 +1550,10 @@
       const busy = scanning || sweeping || Boolean(state.extMetaBatchSubmitting);
       const standaloneDisabled = busy || selected.length === 0;
       if (batchSweep) batchSweep.disabled = standaloneDisabled;
-      if (batchStandaloneSummary) {
-        batchStandaloneSummary.setAttribute('aria-disabled', standaloneDisabled ? 'true' : 'false');
-        batchStandaloneSummary.setAttribute('tabindex', standaloneDisabled ? '-1' : '0');
-        if (batchStandaloneSummary.classList) batchStandaloneSummary.classList.toggle('is-disabled', standaloneDisabled);
+      if (batchStandaloneBtn) {
+        batchStandaloneBtn.disabled = standaloneDisabled;
+        if (standaloneDisabled && activeActionMenu && activeActionMenu.trigger === batchStandaloneBtn) closeActionMenu();
       }
-      if (batchStandaloneMenu && standaloneDisabled) batchStandaloneMenu.open = false;
       batchScan.disabled = standaloneDisabled;
       batchScrapeButtons.forEach((btn) => { btn.disabled = busy || scrapeCount === 0; });
       libraryScrapeButtons.forEach((btn) => { btn.disabled = busy; });
@@ -1713,7 +1708,8 @@
       const topTargets = enabledTargets.filter((l) => !l.unionParentId);
       const allRemembered = topTargets.every((l) => Boolean(sweepPrefsMap[l.id] && sweepPrefsMap[l.id].remembered));
       if (allRemembered) {
-        await submitSweep({ libraryIds: enabledTargets.map((l) => l.id), useSaved: true }, '已按记住的偏好启动');
+        const prefix = topTargets.length > 0 ? '已按记住的偏好启动' : '已启动';
+        await submitSweep({ libraryIds: enabledTargets.map((l) => l.id), useSaved: true }, prefix);
         return;
       }
       openSweepModal(enabledTargets);
@@ -1827,8 +1823,10 @@
     });
     libraryScrapeButtons.forEach((btn) => {
       const id = btn.getAttribute('data-lib-scrape');
-      btn.onclick = () => triggerLibScrape(btn, [id], btn.getAttribute('data-scrape-mode'),
-        Boolean(hasOnlineCapable && btn.closest('details')?.querySelector('[data-lib-scrape-online]')?.checked), id);
+      btn.onclick = () => {
+        const onlineBox = libOnlineByID.get(id) || (typeof btn.closest === 'function' ? btn.closest('.action-menu-panel')?.querySelector('[data-lib-scrape-online]') : null);
+        return triggerLibScrape(btn, [id], btn.getAttribute('data-scrape-mode'), Boolean(hasOnlineCapable && onlineBox?.checked), id);
+      };
     });
     body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
       const id = btn.getAttribute('data-lib-chain-edit');
@@ -1980,13 +1978,13 @@
                     ...(!l.unionParentId ? getRule() : {}),
                   },
                 });
+                state.libraries = [];
                 if (sweepChanged) {
                   sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, {
                     method: 'PUT',
                     body: nextSweep,
                   });
                 }
-                state.libraries = [];
                 reportLibraryUpdate(res, '书库', '书库配置已更新');
                 closeModal();
                 void refreshLibraries();

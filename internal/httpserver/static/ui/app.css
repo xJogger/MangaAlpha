@@ -611,8 +611,23 @@ button, input, select, textarea {
   background: transparent;
   color: var(--text);
   text-align: left;
+  line-height: 1.35;
+  white-space: normal;
   overflow-wrap: anywhere;
   cursor: pointer;
+}
+
+.action-menu-item-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.action-menu-check {
+  padding: 6px 10px;
+  font-size: 12.5px;
 }
 
 .action-menu-item:hover:not(:disabled) {
@@ -4761,49 +4776,6 @@ table.data-table .btn {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
-}
-
-.lib-more-menu {
-  position: relative;
-}
-
-.lib-more-menu > summary {
-  list-style: none;
-}
-
-.lib-more-menu > summary::-webkit-details-marker {
-  display: none;
-}
-
-.lib-more-menu > summary.is-disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.lib-more-panel {
-  position: absolute;
-  z-index: 6;
-  top: calc(100% + 5px);
-  left: 0;
-  display: grid;
-  gap: 6px;
-  min-width: 196px;
-  max-width: min(300px, calc(100vw - 32px));
-  padding: 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--bg-card);
-  box-shadow: var(--shadow);
-}
-
-.lib-more-panel .btn-sm {
-  justify-content: flex-start;
-  text-align: left;
-  white-space: normal;
-  height: auto;
-  min-height: 30px;
-  line-height: 1.35;
-  padding: 5px 10px;
 }
 
 #extmeta-export-card > summary,

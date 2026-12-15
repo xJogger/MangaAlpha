@@ -199,6 +199,15 @@ SELECT rb.readlist_id,m.new_id,min(rb.position)
 FROM union_regroup_books m JOIN readlist_books rb ON rb.book_id=m.old_id
 GROUP BY rb.readlist_id,m.new_id
 ON CONFLICT(readlist_id,book_id) DO NOTHING;
+
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
+SELECT dm.device_id,'comic',m.new_id,MAX(dm.dismissed_at)
+FROM union_regroup_books m JOIN kobo_device_dismissed_items dm ON dm.item_type='comic' AND dm.item_id=m.old_id
+GROUP BY dm.device_id,m.new_id
+ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
+ dismissed_at=MAX(kobo_device_dismissed_items.dismissed_at, excluded.dismissed_at);
+DELETE FROM kobo_device_dismissed_items
+WHERE item_type='comic' AND item_id IN (SELECT old_id FROM union_regroup_books WHERE old_id<>new_id);
 `); err != nil {
 		return err
 	}

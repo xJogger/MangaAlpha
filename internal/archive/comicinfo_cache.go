@@ -223,7 +223,10 @@ func (s *Service) ExtractBookComicInfo(ctx context.Context, book database.Book) 
 // ExtractBookComicInfoWithOptions also reports whether metadata was newly parsed.
 func (s *Service) ExtractBookComicInfoWithOptions(ctx context.Context, book database.Book, force bool) (string, bool, error) {
 	ctx = withLogicalBookContext(ctx, book)
-	candidates, _ := s.resolveCandidates(ctx, book)
+	candidates, _, err := s.resolveCandidates(ctx, book)
+	if err != nil {
+		return "", false, err
+	}
 	for i, physical := range candidates {
 		if physical.LibraryID != book.LibraryID && !s.store.IsLibraryEnabled(ctx, physical.LibraryID) {
 			continue
