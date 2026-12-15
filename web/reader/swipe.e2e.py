@@ -701,11 +701,18 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         expect(popup).not_to_be_visible()
         expect_indicator(page, 1, rtl=True, total=4)
 
-        # 3. Long press at a blank spot opens the local magnifier, survives release, blocks swipes.
+        # 3a. 4A blank-area pass-through: long press at a blank spot must NOT open a synthetic popup.
         blank_x, blank_y = _bubble_client_point(
             page, "Page #1", BUBBLES_BLANK_POINT[0] / 640, BUBBLES_BLANK_POINT[1] / 900,
         )
         long_press(blank_x, blank_y)
+        page.wait_for_timeout(350)
+        expect(popup).not_to_be_visible()
+        expect_indicator(page, 1, rtl=True, total=4)
+
+        # 3b. Long press on a real bubble opens the local magnifier, survives release, and blocks swipes.
+        bubble_x, bubble_y = _bubble_client_point(page, "Page #1", 380 / 640, 205 / 900)
+        long_press(bubble_x, bubble_y)
         page.wait_for_timeout(200)
         expect(popup).to_be_visible(timeout=10000)
         expect(popup.get_by_text("局部", exact=False).first).to_be_visible()
@@ -745,10 +752,7 @@ def run_bubble_gesture_tests(browser, origin, storage_state, call, series, books
         page.wait_for_timeout(300)
         expect(popup).not_to_be_visible()
 
-        blank_x, blank_y = _bubble_client_point(
-            page, "Page #1", BUBBLES_BLANK_POINT[0] / 640, BUBBLES_BLANK_POINT[1] / 900,
-        )
-        long_press(blank_x, blank_y)
+        long_press(bubble_x, bubble_y)
         page.wait_for_timeout(300)
         expect(popup).not_to_be_visible()
         # The zoomed tap falls through to the reader's tap zones, which can open
