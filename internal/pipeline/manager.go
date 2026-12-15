@@ -27,9 +27,21 @@ var (
 	ErrLibraryHidden = errors.New("library is disabled")
 )
 
+// SweepOptions explicitly configures a manual one-click sweep pipeline run,
+// completely decoupled from library_schedules.
+type SweepOptions struct {
+	Trigger              string
+	ScanMemberLibraryIDs []string
+	AutoScrape           bool
+	ExtractLocalCover    bool
+	ExtractRemoteCover   bool
+	RemoteCoverLimit     int // -1 = unlimited, 1..10000 = per-run remote cap
+}
+
 type pipelineJob struct {
 	runID     string
 	libraryID string
+	sweep     *SweepOptions
 }
 
 type Manager struct {
@@ -116,6 +128,33 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) Start(ctx context.Context, libraryID, trigger string) (database.PipelineRun, error) {
+	if strings.TrimSpace(trigger) == "" {
+		trigger = "manual"
+	}
+	return m.enqueue(ctx, libraryID, trigger, nil)
+}
+
+func (m *Manager) StartSweep(ctx context.Context, libraryID string, opts SweepOptions) (database.PipelineRun, error) {
+	limit, err := database.ValidateSweepRemoteCoverLimit(opts.ExtractRemoteCover, opts.RemoteCoverLimit)
+	if err != nil {
+		return database.PipelineRun{}, err
+	}
+	trigger := strings.TrimSpace(opts.Trigger)
+	if trigger == "" {
+		trigger = "sweep"
+	}
+	optsCopy := opts
+	optsCopy.Trigger = trigger
+	optsCopy.RemoteCoverLimit = limit
+	if len(opts.ScanMemberLibraryIDs) > 0 {
+		optsCopy.ScanMemberLibraryIDs = append([]string(nil), opts.ScanMemberLibraryIDs...)
+	} else {
+		optsCopy.ScanMemberLibraryIDs = nil
+	}
+	return m.enqueue(ctx, libraryID, trigger, &optsCopy)
+}
+
+func (m *Manager) enqueue(ctx context.Context, libraryID, trigger string, sweep *SweepOptions) (database.PipelineRun, error) {
 	lib, err := m.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
 		return database.PipelineRun{}, err
@@ -132,9 +171,6 @@ func (m *Manager) Start(ctx context.Context, libraryID, trigger string) (databas
 	m.queued[libraryID] = runID
 	m.mu.Unlock()
 
-	if strings.TrimSpace(trigger) == "" {
-		trigger = "manual"
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := m.store.DB().ExecContext(ctx, `
 INSERT INTO pipeline_runs(id,library_id,trigger_type,status,stage,created_at)
@@ -148,7 +184,7 @@ VALUES(?,?,?,'queued','queued',?)`, runID, libraryID, trigger, now); err != nil 
 		return database.PipelineRun{}, err
 	}
 	select {
-	case m.jobs <- pipelineJob{runID: runID, libraryID: libraryID}:
+	case m.jobs <- pipelineJob{runID: runID, libraryID: libraryID, sweep: sweep}:
 		return run, nil
 	case <-m.ctx.Done():
 		m.releaseQueued(libraryID)
@@ -340,9 +376,21 @@ func (m *Manager) execute(item pipelineJob) {
 		m.finish(item.runID, "canceled", "queued", run.ScanRunIDs, "", "", "", msg)
 		return
 	}
-	sched, err := m.store.LibrarySchedule(ctx, item.libraryID)
-	if err != nil {
-		sched = database.DefaultLibrarySchedule(item.libraryID)
+	var (
+		sched         database.LibrarySchedule
+		scanMemberIDs []string
+		autoScrape    bool
+	)
+	if item.sweep != nil {
+		scanMemberIDs = item.sweep.ScanMemberLibraryIDs
+		autoScrape = item.sweep.AutoScrape
+	} else {
+		sched, err = m.store.LibrarySchedule(ctx, item.libraryID)
+		if err != nil {
+			sched = database.DefaultLibrarySchedule(item.libraryID)
+		}
+		scanMemberIDs = sched.ScanMemberLibraryIDs
+		autoScrape = sched.AutoBangumi
 	}
 
 	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
@@ -360,7 +408,7 @@ func (m *Manager) execute(item pipelineJob) {
 
 	// Stage 1: Scan (physical library or selected sub-libraries of a union library)
 	if lib.EffectiveProvider() == database.ProviderUnion {
-		selected := sched.ScanMemberLibraryIDs
+		selected := scanMemberIDs
 		validMember := map[string]bool{}
 		for _, layer := range lib.UnionLayers {
 			validMember[layer.MemberLibraryID] = true
@@ -452,66 +500,63 @@ func (m *Manager) execute(item pipelineJob) {
 		return
 	}
 
-	// Stage 3 & 4: Offline scrape and missing-unbound cover generation.
-	metadata := m.metadata.Load()
-	skipMessage := "未就绪 Bangumi 离线库，已跳过刮削与补封面"
-	var ready bool
-	if metadata != nil {
-		var readyErr error
-		ready, readyErr = metadata.HasReadySourcesForLibrary(ctx, lib.ID, false)
-		if readyErr != nil {
-			status := "failed"
-			if ctx.Err() != nil {
-				status = "canceled"
-			}
-			m.finish(item.runID, status, "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), readyErr.Error())
-			return
-		}
-		skipMessage = "目标书库暂无已就绪离线元数据索引，已跳过刮削与补封面"
-	} else {
-		ready = m.bangumi != nil && m.bangumi.ArchiveStatus().Ready
-	}
-	if !ready {
-		summaryParts = append(summaryParts, skipMessage)
-		m.finish(item.runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
-		return
-	}
-
-	if sched.AutoBangumi {
-		m.updateProgress(item.runID, "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-		errorLabel := "元数据刮削异常"
-		cancelMessage := "pipeline canceled during Bangumi scrape"
-		summaryFormat := "Bangumi 命中 %d / 未命中 %d"
-		var (
-			status             string
-			matched, unmatched int
-			scrapeErr          error
-		)
+	// Stage 3: Offline incremental scrape (never blocks Stage 4 cover extraction when offline index is absent).
+	if autoScrape {
+		metadata := m.metadata.Load()
+		skipMessage := "未就绪 Bangumi 离线库，已跳过增量刮削"
+		var ready bool
 		if metadata != nil {
-			errorLabel = "多源刮削异常"
-			cancelMessage = "pipeline canceled during metadata scrape"
-			summaryFormat = "多源刮削命中 %d / 未命中 %d"
-			run, err := m.runAndWaitMetadata(ctx, lib.ID)
-			bgmRunID, status, matched, unmatched, scrapeErr = run.ID, run.Status, run.Matched, run.Unmatched, err
+			var readyErr error
+			ready, readyErr = metadata.HasReadySourcesForLibrary(ctx, lib.ID, false)
+			if readyErr != nil {
+				status := "failed"
+				if ctx.Err() != nil {
+					status = "canceled"
+				}
+				m.finish(item.runID, status, "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), readyErr.Error())
+				return
+			}
+			skipMessage = "无已就绪离线元数据索引，已跳过增量刮削"
 		} else {
-			run, err := m.runAndWaitBangumi(ctx, lib.ID)
-			bgmRunID, status, matched, unmatched, scrapeErr = run.ID, run.Status, run.MatchedCount, run.UnmatchedCount, err
+			ready = m.bangumi != nil && m.bangumi.ArchiveStatus().Ready
 		}
-		if scrapeErr != nil {
-			if errors.Is(scrapeErr, context.Canceled) || ctx.Err() != nil {
-				m.finish(item.runID, "canceled", "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), cancelMessage)
-				return
-			}
-			if errors.Is(scrapeErr, extmeta.ErrNoReadySources) {
-				summaryParts = append(summaryParts, skipMessage)
-				m.finish(item.runID, "success", "done", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "")
-				return
-			}
-			hasPartial = true
-			summaryParts = append(summaryParts, errorLabel+"："+scrapeErr.Error())
+		if !ready {
+			summaryParts = append(summaryParts, skipMessage)
 		} else {
-			hasPartial = status == "partial"
-			summaryParts = append(summaryParts, fmt.Sprintf(summaryFormat, matched, unmatched))
+			m.updateProgress(item.runID, "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+			errorLabel := "元数据刮削异常"
+			cancelMessage := "pipeline canceled during Bangumi scrape"
+			summaryFormat := "Bangumi 命中 %d / 未命中 %d"
+			var (
+				status             string
+				matched, unmatched int
+				scrapeErr          error
+			)
+			if metadata != nil {
+				errorLabel = "多源刮削异常"
+				cancelMessage = "pipeline canceled during metadata scrape"
+				summaryFormat = "多源刮削命中 %d / 未命中 %d"
+				run, err := m.runAndWaitMetadata(ctx, lib.ID)
+				bgmRunID, status, matched, unmatched, scrapeErr = run.ID, run.Status, run.Matched, run.Unmatched, err
+			} else {
+				run, err := m.runAndWaitBangumi(ctx, lib.ID)
+				bgmRunID, status, matched, unmatched, scrapeErr = run.ID, run.Status, run.MatchedCount, run.UnmatchedCount, err
+			}
+			if scrapeErr != nil {
+				if errors.Is(scrapeErr, context.Canceled) || ctx.Err() != nil {
+					m.finish(item.runID, "canceled", "bangumi", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), cancelMessage)
+					return
+				}
+				if errors.Is(scrapeErr, extmeta.ErrNoReadySources) {
+					summaryParts = append(summaryParts, skipMessage)
+				} else {
+					hasPartial = true
+					summaryParts = append(summaryParts, errorLabel+"："+scrapeErr.Error())
+				}
+			} else {
+				hasPartial = status == "partial"
+				summaryParts = append(summaryParts, fmt.Sprintf(summaryFormat, matched, unmatched))
+			}
 		}
 	}
 
@@ -520,27 +565,50 @@ func (m *Manager) execute(item pipelineJob) {
 		return
 	}
 
-	if sched.AutoCoverLimit != 0 && m.covers != nil {
-		m.updateProgress(item.runID, "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
-		all := sched.AutoCoverLimit < 0
-		limit := sched.AutoCoverLimit
-		if all {
-			limit = 0
+	// Stage 4: Missing-unbound cover extraction (runs even when Stage 3 skipped due to no offline index).
+	if m.covers != nil {
+		var (
+			cRun     thumbnail.BatchRun
+			cErr     error
+			runCover bool
+		)
+		if item.sweep != nil {
+			incLocal, incRemote := sweepCoverApplicability(lib, item.sweep.ExtractLocalCover, item.sweep.ExtractRemoteCover)
+			if incLocal || incRemote {
+				runCover = true
+				m.updateProgress(item.runID, "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+				cRun, cErr = m.runAndWaitCoverFiltered(ctx, lib.ID, thumbnail.MissingUnboundOptions{
+					IncludeLocal:  incLocal,
+					IncludeRemote: incRemote,
+					RemoteAll:     item.sweep.RemoteCoverLimit < 0,
+					RemoteLimit:   item.sweep.RemoteCoverLimit,
+				})
+			}
+		} else if sched.AutoCoverLimit != 0 {
+			runCover = true
+			m.updateProgress(item.runID, "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
+			all := sched.AutoCoverLimit < 0
+			limit := sched.AutoCoverLimit
+			if all {
+				limit = 0
+			}
+			cRun, cErr = m.runAndWaitCover(ctx, lib.ID, all, limit)
 		}
-		cRun, cErr := m.runAndWaitCover(ctx, lib.ID, all, limit)
-		coverRunID = cRun.ID
-		if cErr != nil {
-			if errors.Is(cErr, context.Canceled) || ctx.Err() != nil {
-				m.finish(item.runID, "canceled", "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "pipeline canceled during cover generation")
-				return
-			}
-			hasPartial = true
-			summaryParts = append(summaryParts, "补封面异常: "+cErr.Error())
-		} else {
-			if cRun.Status == "partial" {
+		if runCover {
+			coverRunID = cRun.ID
+			if cErr != nil {
+				if errors.Is(cErr, context.Canceled) || ctx.Err() != nil {
+					m.finish(item.runID, "canceled", "cover", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"), "pipeline canceled during cover generation")
+					return
+				}
 				hasPartial = true
+				summaryParts = append(summaryParts, "补封面异常: "+cErr.Error())
+			} else {
+				if cRun.Status == "partial" {
+					hasPartial = true
+				}
+				summaryParts = append(summaryParts, fmt.Sprintf("补封面生成 %d / 跳过 %d", cRun.GeneratedCount, cRun.SkippedCount))
 			}
-			summaryParts = append(summaryParts, fmt.Sprintf("补封面生成 %d / 跳过 %d", cRun.GeneratedCount, cRun.SkippedCount))
 		}
 	}
 
@@ -708,11 +776,42 @@ func (m *Manager) runAndWaitMetadata(ctx context.Context, libraryID string) (ext
 	}
 }
 
+func sweepCoverApplicability(lib database.Library, wantLocal, wantRemote bool) (includeLocal, includeRemote bool) {
+	switch lib.EffectiveProvider() {
+	case database.ProviderLocal:
+		return wantLocal, false
+	case database.ProviderUnion:
+		var hasLocal, hasRemote bool
+		for _, layer := range lib.UnionLayers {
+			if strings.EqualFold(strings.TrimSpace(layer.ProviderType), database.ProviderLocal) {
+				hasLocal = true
+			} else {
+				hasRemote = true
+			}
+		}
+		return wantLocal && hasLocal, wantRemote && hasRemote
+	default:
+		return false, wantRemote
+	}
+}
+
 func (m *Manager) runAndWaitCover(ctx context.Context, libraryID string, all bool, limit int) (thumbnail.BatchRun, error) {
 	run, err := m.covers.StartMissingUnbound(ctx, libraryID, all, limit)
 	if err != nil {
 		return thumbnail.BatchRun{}, err
 	}
+	return m.waitCoverRun(ctx, run)
+}
+
+func (m *Manager) runAndWaitCoverFiltered(ctx context.Context, libraryID string, opts thumbnail.MissingUnboundOptions) (thumbnail.BatchRun, error) {
+	run, err := m.covers.StartMissingUnboundFiltered(ctx, libraryID, opts)
+	if err != nil {
+		return thumbnail.BatchRun{}, err
+	}
+	return m.waitCoverRun(ctx, run)
+}
+
+func (m *Manager) waitCoverRun(ctx context.Context, run thumbnail.BatchRun) (thumbnail.BatchRun, error) {
 	m.setChildCancel(func() {
 		_ = m.covers.Cancel(context.Background(), run.ID)
 	})

@@ -52,12 +52,23 @@ type BatchRun struct {
 	CreatedAt         string   `json:"createdAt"`
 }
 
+// MissingUnboundOptions controls source-aware cover extraction for missing unbound series.
+// Local/SMB series are processed without cap when IncludeLocal is true; remote (115/WebDAV)
+// series respect RemoteAll / RemoteLimit when IncludeRemote is true.
+type MissingUnboundOptions struct {
+	IncludeLocal  bool
+	IncludeRemote bool
+	RemoteAll     bool
+	RemoteLimit   int
+}
+
 type batchJob struct {
 	runID          string
 	libraryID      string
 	all            bool
 	limit          int
 	missingUnbound bool
+	filtered       *MissingUnboundOptions
 }
 
 type batchSeries struct {
@@ -185,6 +196,86 @@ func (m *BatchManager) Start(
 
 func (m *BatchManager) StartMissingUnbound(ctx context.Context, libraryID string, all bool, limit int) (BatchRun, error) {
 	return m.start(ctx, libraryID, all, limit, true)
+}
+
+func (m *BatchManager) StartMissingUnboundFiltered(ctx context.Context, libraryID string, opts MissingUnboundOptions) (BatchRun, error) {
+	lib, err := m.store.LibraryBasic(ctx, libraryID)
+	if err != nil {
+		return BatchRun{}, err
+	}
+	if !lib.Enabled || lib.UnionParentID != "" {
+		return BatchRun{}, ErrLibraryHidden
+	}
+	if !opts.IncludeLocal && !opts.IncludeRemote {
+		return BatchRun{}, errors.New("at least one cover source (local or remote) must be enabled")
+	}
+	if opts.IncludeRemote && !opts.RemoteAll {
+		if opts.RemoteLimit <= 0 {
+			opts.RemoteLimit = 5
+		}
+		if opts.RemoteLimit > maxBatchLimit {
+			return BatchRun{}, fmt.Errorf("thumbnail limit cannot exceed %d", maxBatchLimit)
+		}
+	} else if opts.RemoteAll {
+		opts.RemoteLimit = 0
+	}
+
+	m.mu.Lock()
+	if _, exists := m.queued[libraryID]; exists {
+		m.mu.Unlock()
+		return BatchRun{}, ErrBatchAlreadyQueued
+	}
+	runID := randomBatchID()
+	m.queued[libraryID] = runID
+	m.mu.Unlock()
+
+	mode := "unbound_local_all"
+	requestedLimit := 0
+	switch {
+	case opts.IncludeLocal && opts.IncludeRemote:
+		if opts.RemoteAll {
+			mode = "unbound_mixed_all"
+		} else {
+			mode = "unbound_mixed"
+			requestedLimit = opts.RemoteLimit
+		}
+	case opts.IncludeRemote:
+		if opts.RemoteAll {
+			mode = "unbound_remote_all"
+		} else {
+			mode = "unbound_remote_latest"
+			requestedLimit = opts.RemoteLimit
+		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = m.store.DB().ExecContext(ctx, `
+INSERT INTO thumbnail_runs(
+ id,library_id,mode,requested_limit,status,total_series,created_at
+) VALUES(?,?,?,?, 'queued',0,?)`,
+		runID, libraryID, mode, requestedLimit, now)
+	if err != nil {
+		m.releaseQueued(libraryID)
+		return BatchRun{}, err
+	}
+	run, err := m.Run(ctx, runID)
+	if err != nil {
+		m.releaseQueued(libraryID)
+		return BatchRun{}, err
+	}
+	optsCopy := opts
+	select {
+	case m.jobs <- batchJob{
+		runID:          runID,
+		libraryID:      libraryID,
+		missingUnbound: true,
+		filtered:       &optsCopy,
+	}:
+		return run, nil
+	case <-m.ctx.Done():
+		m.releaseQueued(libraryID)
+		return BatchRun{}, context.Canceled
+	}
 }
 
 func (m *BatchManager) start(ctx context.Context, libraryID string, all bool, limit int, missingUnbound bool) (BatchRun, error) {
@@ -396,7 +487,9 @@ func (m *BatchManager) execute(item batchJob) {
 		now, item.runID)
 
 	var series []batchSeries
-	if item.missingUnbound {
+	if item.filtered != nil {
+		series, err = m.selectMissingUnboundFiltered(ctx, item.libraryID, *item.filtered)
+	} else if item.missingUnbound {
 		series, err = m.selectMissingUnbound(ctx, item.libraryID, item.all, item.limit)
 	} else {
 		series, err = m.selectSeries(ctx, item.libraryID, item.all, item.limit)
@@ -618,6 +711,107 @@ ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id
 		out = append(out, c.batchSeries)
 		if !all && len(out) == limit {
 			break
+		}
+	}
+	return out, nil
+}
+
+func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, libraryID string, opts MissingUnboundOptions) ([]batchSeries, error) {
+	lib, err := m.store.LibraryBasic(ctx, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	if lib.EffectiveProvider() != database.ProviderUnion {
+		if lib.EffectiveProvider() == database.ProviderLocal {
+			if !opts.IncludeLocal {
+				return nil, nil
+			}
+			return m.selectMissingUnbound(ctx, libraryID, true, 0)
+		}
+		if !opts.IncludeRemote {
+			return nil, nil
+		}
+		return m.selectMissingUnbound(ctx, libraryID, opts.RemoteAll, opts.RemoteLimit)
+	}
+
+	query := `
+SELECT s.id,s.name,c.series_id IS NOT NULL,
+ COALESCE((
+  SELECT l.provider_type
+  FROM union_book_sources ubs
+  JOIN libraries l ON l.id=ubs.source_library_id AND l.enabled=1
+  WHERE ubs.union_book_id=(
+   SELECT b.id FROM books b INDEXED BY idx_books_series_eff_number
+   WHERE b.series_id=s.id
+   ORDER BY b.effective_number_sort ASC, b.name COLLATE NOCASE ASC, b.id ASC
+   LIMIT 1
+  )
+  ORDER BY ubs.priority ASC
+  LIMIT 1
+ ), '')
+FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
+LEFT JOIN series_thumbnails c ON c.series_id=s.id
+WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
+AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
+ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id=s.id),
+ s.file_modified_at,s.updated_at) DESC,s.name COLLATE NOCASE ASC,s.id ASC`
+	rows, err := m.store.DB().QueryContext(ctx, query, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		batchSeries
+		hasMetadata   bool
+		firstProvider string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.ID, &c.Name, &c.hasMetadata, &c.firstProvider); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var out []batchSeries
+	remoteSelected := 0
+	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		isLocal := strings.EqualFold(strings.TrimSpace(c.firstProvider), database.ProviderLocal)
+		if isLocal {
+			if !opts.IncludeLocal {
+				continue
+			}
+		} else {
+			if !opts.IncludeRemote {
+				continue
+			}
+			if !opts.RemoteAll && remoteSelected >= opts.RemoteLimit {
+				if !opts.IncludeLocal {
+					break
+				}
+				continue
+			}
+		}
+		if c.hasMetadata && m.hasValid != nil {
+			valid, err := m.hasValid(ctx, c.ID)
+			if err == nil && valid {
+				continue
+			}
+		}
+		out = append(out, c.batchSeries)
+		if !isLocal {
+			remoteSelected++
+			if !opts.IncludeLocal && !opts.RemoteAll && remoteSelected >= opts.RemoteLimit {
+				break
+			}
 		}
 	}
 	return out, nil

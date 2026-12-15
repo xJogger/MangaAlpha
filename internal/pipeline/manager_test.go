@@ -10,9 +10,12 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,7 +167,7 @@ func TestPipelineSkipWithoutBangumiOfflineDBAbortOnEmptyMountAndUnionSelectedMem
 	}
 
 	// 1. Standalone physical library with AutoBangumi=true & AutoCoverLimit=5, but NO Bangumi offline DB:
-	// must complete scan, then SKIP both Bangumi scrape and cover generation!
+	// must complete scan, SKIP Bangumi scrape, and STILL execute Stage 4 cover extraction!
 	if _, err := store.UpsertLibrarySchedule(ctx, database.LibrarySchedule{
 		LibraryID: "lib_top", Enabled: true, Frequency: "daily", TimeOfDay: "03:00",
 		AutoBangumi: true, AutoCoverLimit: 5,
@@ -176,11 +179,12 @@ func TestPipelineSkipWithoutBangumiOfflineDBAbortOnEmptyMountAndUnionSelectedMem
 		t.Fatal(err)
 	}
 	done1 := waitPipe(run1.ID)
-	if done1.Status != "success" || done1.BangumiRunID != "" || done1.CoverRunID != "" || !strings.Contains(done1.Summary, "跳过") {
-		t.Fatalf("expected success skipping bangumi+cover without offline DB, got %+v", done1)
+	if done1.Status != "success" || done1.BangumiRunID != "" || done1.CoverRunID == "" ||
+		!strings.Contains(done1.Summary, "已跳过增量刮削") || !strings.Contains(done1.Summary, "补封面生成 1") {
+		t.Fatalf("expected success skipping bangumi but running explicit cover extraction without offline DB, got %+v", done1)
 	}
-	if st, _ := thumbSvc.Stats(ctx); st.Files != 0 {
-		t.Fatalf("expected 0 covers generated when Bangumi offline DB is absent, got %d", st.Files)
+	if st, _ := thumbSvc.Stats(ctx); st.Files != 1 {
+		t.Fatalf("expected 1 cover generated when AutoCoverLimit=5 even without Bangumi offline DB, got %d", st.Files)
 	}
 
 	// 2. Empty mount protection: wipe topDir entries -> pipeline scan fails -> pipeline aborts cleanly
@@ -235,8 +239,8 @@ func TestPipelineSkipWithoutBangumiOfflineDBAbortOnEmptyMountAndUnionSelectedMem
 		t.Fatal(err)
 	}
 	done3 := waitPipe(run3.ID)
-	if done3.Status != "success" || len(done3.ScanRunIDs) != 1 || done3.BangumiRunID != "" ||
-		!strings.Contains(done3.Summary, "目标书库暂无已就绪离线元数据索引，已跳过刮削与补封面") {
+	if done3.Status != "success" || len(done3.ScanRunIDs) != 1 || done3.BangumiRunID != "" || done3.CoverRunID != "" ||
+		!strings.Contains(done3.Summary, "无已就绪离线元数据索引，已跳过增量刮削") {
 		t.Fatalf("expected union pipeline scanning ONLY 1 selected sub-library, got %+v", done3)
 	}
 	// Verify Vol 03 from topDir + Vol 02 from bottomDir + Vol 01 from topDir are all present (3 vols total!)
@@ -514,5 +518,225 @@ func TestPipelineJoinsManualMemberScanAndQueuedUnionRefresh(t *testing.T) {
 	runsInScanner, err := scans.Runs(ctx, 10)
 	if err != nil || len(runsInScanner) != 3 {
 		t.Fatalf("expected blocker, manual scan and one union refresh, got %+v, %v", runsInScanner, err)
+	}
+}
+
+func TestPipelineStartSweepIndependentOfScheduleMixedCoverAndNoOfflineSource(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	// Build a valid CBZ payload in memory for the mock WebDAV server.
+	cbzPath := filepath.Join(tmp, "sample.cbz")
+	makeTinyCBZ(t, cbzPath)
+	cbzBytes, err := os.ReadFile(cbzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var remoteReads atomic.Int32
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteReads.Add(1)
+		http.ServeContent(w, r, "01.cbz", time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), bytes.NewReader(cbzBytes))
+	}))
+	defer davSrv.Close()
+
+	store, err := database.Open(filepath.Join(tmp, "sweep.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "SweepDAV", BaseURL: davSrv.URL, RatePerSecond: 100},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	standaloneDir := filepath.Join(tmp, "StandaloneLocal")
+	makeTinyCBZ(t, filepath.Join(standaloneDir, "SoloWork", "Vol 01.cbz"))
+
+	unionLocalDir := filepath.Join(tmp, "UnionLocal")
+	makeTinyCBZ(t, filepath.Join(unionLocalDir, "LocalHero", "Vol 01.cbz"))
+
+	for _, lib := range []database.Library{
+		{ID: "sa-local", Name: "Standalone Local", ProviderType: database.ProviderLocal, RootCID: "local:" + standaloneDir, RootPath: standaloneDir, Enabled: true},
+		{ID: "u-local", Name: "Union Local Layer", ProviderType: database.ProviderLocal, RootCID: "local:" + unionLocalDir, RootPath: unionLocalDir, Enabled: true},
+		{ID: "u-remote", Name: "Union Remote Layer", ProviderType: database.ProviderWebDAV, WebDAVAccountID: acct.ID, RootCID: "webdav:u-remote", RootPath: "/remote", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pre-populate two remote series in u-remote (without touching WebDAV during scan).
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, item := range []struct {
+		sid, name, bid, file, mod string
+	}{
+		{"s-rem-1", "RemoteNew", "b-rem-1", "/remote/RemoteNew/01.cbz", "2026-04-01T00:00:00Z"},
+		{"s-rem-2", "RemoteOld", "b-rem-2", "/remote/RemoteOld/01.cbz", "2025-01-01T00:00:00Z"},
+	} {
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,'u-remote',?,?,?,1,?,?,'scan')`,
+			item.sid, item.sid, item.name, "Union Remote Layer/"+item.name, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,file_created_at,file_modified_at,created_at,updated_at,seen_scan_id)
+VALUES(?,?,'u-remote',?,?,'','01.cbz',?,1,?,?,?,?, 'scan')`,
+			item.bid, item.sid, item.file, item.sid, len(cbzBytes), item.mod, item.mod, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Mixed Sweep Union", true, []string{"u-local", "u-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure a conflicting schedule on both libraries to prove StartSweep ignores library_schedules.
+	if _, err := store.UpsertLibrarySchedule(ctx, database.LibrarySchedule{
+		LibraryID: "sa-local", Enabled: true, Frequency: "daily", TimeOfDay: "03:00",
+		AutoBangumi: false, AutoCoverLimit: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertLibrarySchedule(ctx, database.LibrarySchedule{
+		LibraryID: unionLib.ID, Enabled: true, Frequency: "daily", TimeOfDay: "03:00",
+		ScanMemberLibraryIDs: []string{"u-remote"}, AutoBangumi: false, AutoCoverLimit: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := oneonefive.New(store, logger)
+	wdMgr := webdav.NewManager()
+	scanMgr := scanner.NewWithWebDAV(store, client, wdMgr, logger)
+	defer scanMgr.Close()
+	cacheMgr, err := cache.New(store, filepath.Join(tmp, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSvc := archive.NewServiceWithWebDAV(store, client, wdMgr, cacheMgr, logger)
+	defer archSvc.Close()
+	thumbSvc, err := thumbnail.New(store, filepath.Join(tmp, "thumbs"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverMgr := thumbnail.NewBatchManager(store, archSvc, thumbSvc, logger)
+	defer coverMgr.Close()
+	bgmSvc, err := bangumi.NewService(store, filepath.Join(tmp, "bangumi"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bgmSvc.Close()
+	meta, err := extmeta.NewManager(store, bgmSvc, nil, tmp, logger, extmeta.ManagerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meta.Close()
+
+	pipeMgr := New(store, scanMgr, bgmSvc, coverMgr, logger)
+	pipeMgr.SetMetadataManager(meta)
+	pipeMgr.pollInterval = 20 * time.Millisecond
+	defer pipeMgr.Close()
+
+	waitPipe := func(runID string) database.PipelineRun {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, err := pipeMgr.Run(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur.Status != "queued" && cur.Status != "running" {
+				return cur
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("pipeline %s timed out", runID)
+		return database.PipelineRun{}
+	}
+
+	// 1. Standalone local library with ONLY ExtractRemoteCover=true:
+	// must skip Stage 4 (no empty cover job!) and ignore schedule's AutoCoverLimit=50.
+	r1, err := pipeMgr.StartSweep(ctx, "sa-local", SweepOptions{
+		AutoScrape:         true,
+		ExtractLocalCover:  false,
+		ExtractRemoteCover: true,
+		RemoteCoverLimit:   5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := waitPipe(r1.ID)
+	if d1.TriggerType != "sweep" || d1.Status != "success" || d1.CoverRunID != "" ||
+		!strings.Contains(d1.Summary, "无已就绪离线元数据索引，已跳过增量刮削") {
+		t.Fatalf("standalone remote-only sweep = %+v", d1)
+	}
+
+	// 2. Standalone local library with ExtractLocalCover=true and NO offline metadata index:
+	// must skip scrape AND still execute cover extraction for SoloWork!
+	r2, err := pipeMgr.StartSweep(ctx, "sa-local", SweepOptions{
+		AutoScrape:        true,
+		ExtractLocalCover: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := waitPipe(r2.ID)
+	if d2.Status != "success" || d2.CoverRunID == "" || !strings.Contains(d2.Summary, "补封面生成 1") {
+		t.Fatalf("standalone local sweep without offline index = %+v", d2)
+	}
+
+	// 3. Mixed union library sweep: scan ONLY u-local (ignoring schedule's u-remote),
+	// ExtractLocalCover=true, ExtractRemoteCover=false -> extracts LocalHero cover with ZERO remote reads!
+	r3, err := pipeMgr.StartSweep(ctx, unionLib.ID, SweepOptions{
+		ScanMemberLibraryIDs: []string{"u-local"},
+		AutoScrape:           true,
+		ExtractLocalCover:    true,
+		ExtractRemoteCover:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d3 := waitPipe(r3.ID)
+	if d3.Status != "success" || len(d3.ScanRunIDs) != 1 || d3.CoverRunID == "" || !strings.Contains(d3.Summary, "补封面生成 1") {
+		t.Fatalf("mixed union local-only sweep = %+v", d3)
+	}
+	if reads := remoteReads.Load(); reads != 0 {
+		t.Fatalf("local-only union sweep touched remote WebDAV server %d times, want 0", reads)
+	}
+
+	// 4. Mixed union library sweep with ExtractRemoteCover=true, RemoteCoverLimit=1:
+	// scans 0 sub-libraries (refreshes union), extracts exactly 1 remote series cover!
+	r4, err := pipeMgr.StartSweep(ctx, unionLib.ID, SweepOptions{
+		ScanMemberLibraryIDs: nil,
+		AutoScrape:           true,
+		ExtractLocalCover:    false,
+		ExtractRemoteCover:   true,
+		RemoteCoverLimit:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d4 := waitPipe(r4.ID)
+	if d4.Status != "success" || len(d4.ScanRunIDs) != 0 || d4.CoverRunID == "" || !strings.Contains(d4.Summary, "补封面生成 1") {
+		t.Fatalf("mixed union remote limit=1 sweep = %+v", d4)
+	}
+	cRun4, err := coverMgr.Run(ctx, d4.CoverRunID)
+	if err != nil || cRun4.TotalSeries != 1 || cRun4.GeneratedCount != 1 {
+		t.Fatalf("expected cover run total=1 generated=1 for remote cap 1, got %+v, err=%v", cRun4, err)
+	}
+	if remoteReads.Load() == 0 {
+		t.Fatal("expected remote WebDAV read when ExtractRemoteCover=true")
+	}
+
+	// Verify union schedule remained completely unchanged!
+	schedAfter, err := store.LibrarySchedule(ctx, unionLib.ID)
+	if err != nil || len(schedAfter.ScanMemberLibraryIDs) != 1 || schedAfter.ScanMemberLibraryIDs[0] != "u-remote" || schedAfter.AutoCoverLimit != 0 {
+		t.Fatalf("library_schedules unexpectedly altered by StartSweep: %+v, err=%v", schedAfter, err)
 	}
 }

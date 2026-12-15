@@ -71,9 +71,12 @@
         const sourceWrap = document.getElementById('bgm-source-switcher-wrap');
         const sourceSelect = document.getElementById('bgm-source-select');
         const openRouteSeq = routeSeq;
+        const seriesLibraryID = String((detail && ((detail.series && detail.series.libraryId) || (detail.library && detail.library.id) || detail.libraryId)) || '').trim();
         let searchID = 0;
         let mutating = false;
         let activeSource = 'bangumi';
+        let userPickedSource = false;
+        let userTriggeredSearch = false;
         const autoBtn = document.getElementById('bgm-auto-btn');
         const clearBtn = document.getElementById('bgm-clear-btn');
         const clearExtBtn = document.getElementById('extmeta-clear-btn');
@@ -88,7 +91,36 @@
           box.querySelectorAll('button[data-bind-bgm],button[data-bind-ext-entry]').forEach((b) => { b.disabled = busy; });
         };
 
-        const populateExternalSources = (ov) => {
+        const syncSourceUI = () => {
+          const isBgm = activeSource === 'bangumi';
+          if (autoBtn) autoBtn.style.display = isBgm ? '' : 'none';
+          if (searchInput) {
+            searchInput.placeholder = isBgm
+              ? '输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接'
+              : '输入作品关键词、外部条目 ID 或规范链接';
+          }
+          if (hint) {
+            hint.textContent = isBgm ? defaultHint : extDefaultHint;
+            hint.title = hint.textContent;
+          }
+        };
+
+        const normalizeChainIDs = (raw) => {
+          if (!Array.isArray(raw)) return [];
+          const seen = new Set();
+          const out = [];
+          raw.forEach((item) => {
+            if (item && typeof item === 'object' && item.enabled === false) return;
+            const id = typeof item === 'string' ? item.trim() : String((item && item.sourceId) || '').trim();
+            if (id && !seen.has(id)) {
+              seen.add(id);
+              out.push(id);
+            }
+          });
+          return out;
+        };
+
+        const populateExternalSources = (ov, applyDefault) => {
           const allSources = (ov && Array.isArray(ov.sources)) ? ov.sources : [];
           if (typeof state === 'object' && state) {
             const nameMap = Object.assign({}, state.extSourceNames || {});
@@ -96,14 +128,62 @@
             state.extSourceNames = nameMap;
           }
           const readyOffline = allSources.filter((s) => s && s.kind === 'offline_sqlite' && s.ready);
-          if (!sourceSelect || !sourceWrap || readyOffline.length === 0) return;
-          const prevVal = sourceSelect.value || 'bangumi';
-          sourceSelect.innerHTML = `<option value="bangumi">Bangumi（内置在线 + 离线索引）</option>` + readyOffline.map((s) => {
+          if (!sourceSelect || !sourceWrap) return;
+          if (readyOffline.length === 0) {
+            if (applyDefault) activeSource = 'bangumi';
+            return;
+          }
+          const bgmOption = { id: 'bangumi', label: 'Bangumi（内置在线 + 离线索引）' };
+          const toExtOption = (s) => {
             const note = [s.schemaType || '', s.enabled === false ? '未启用' : ''].filter(Boolean).join(' · ');
-            return `<option value="${esc(s.id)}">${esc(s.name)}${note ? ` (${esc(note)})` : ''}</option>`;
-          }).join('');
-          if (readyOffline.some((s) => s.id === prevVal)) sourceSelect.value = prevVal;
-          else sourceSelect.value = 'bangumi';
+            return { id: s.id, label: `${s.name}${note ? ` (${note})` : ''}`, enabled: s.enabled !== false };
+          };
+          const extOptions = readyOffline.map(toExtOption);
+          const extByID = new Map(extOptions.map((item) => [item.id, item]));
+          const rawChain = seriesLibraryID && ov && ov.libraryChains ? ov.libraryChains[seriesLibraryID] : null;
+          const chainIDs = normalizeChainIDs(rawChain);
+
+          const chainOptions = [];
+          const inChain = new Set();
+          chainIDs.forEach((id) => {
+            if (id === 'bangumi') {
+              if (!inChain.has('bangumi')) {
+                inChain.add('bangumi');
+                chainOptions.push(bgmOption);
+              }
+              return;
+            }
+            const extOpt = extByID.get(id);
+            if (extOpt && extOpt.enabled && !inChain.has(extOpt.id)) {
+              inChain.add(extOpt.id);
+              chainOptions.push(extOpt);
+            }
+          });
+
+          const allAvailable = [bgmOption].concat(extOptions);
+          const otherOptions = chainOptions.length > 0
+            ? allAvailable.filter((item) => !inChain.has(item.id))
+            : extOptions;
+          const primaryOptions = chainOptions.length > 0 ? chainOptions : [bgmOption];
+          const defaultVal = primaryOptions[0].id;
+          const prevVal = sourceSelect.value || activeSource || 'bangumi';
+          const validIDs = new Set(allAvailable.map((item) => item.id));
+          const selectedVal = applyDefault
+            ? defaultVal
+            : (validIDs.has(prevVal) ? prevVal : defaultVal);
+          const renderOption = (item) => `<option value="${esc(item.id)}"${item.id === selectedVal ? ' selected' : ''}>${esc(item.label)}</option>`;
+
+          if (chainOptions.length > 0) {
+            sourceSelect.innerHTML =
+              `<optgroup label="当前书库顺延链">${primaryOptions.map(renderOption).join('')}</optgroup>` +
+              (otherOptions.length > 0 ? `<optgroup label="其他可用源">${otherOptions.map(renderOption).join('')}</optgroup>` : '');
+          } else {
+            sourceSelect.innerHTML =
+              renderOption(bgmOption) +
+              (otherOptions.length > 0 ? `<optgroup label="其他可用源">${otherOptions.map(renderOption).join('')}</optgroup>` : '');
+          }
+          sourceSelect.value = selectedVal;
+          activeSource = selectedVal;
           sourceWrap.style.display = '';
         };
 
@@ -294,28 +374,35 @@
           }
         };
 
+        const runInitialSearch = () => {
+          syncSourceUI();
+          const isBgm = activeSource === 'bangumi';
+          if (isBgm && savedAmbiguousCandidates.length > 0) {
+            renderSavedAmbiguous();
+            return Promise.resolve();
+          }
+          return doSearch(isBgm ? '' : searchInput.value.trim());
+        };
+
         if (sourceSelect) {
           sourceSelect.onchange = () => {
+            userPickedSource = true;
+            userTriggeredSearch = true;
             activeSource = sourceSelect.value || 'bangumi';
-            const isBgm = activeSource === 'bangumi';
-            if (autoBtn) autoBtn.style.display = isBgm ? '' : 'none';
-            searchInput.placeholder = isBgm
-              ? '输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接'
-              : '输入作品关键词、外部条目 ID 或规范链接';
-            hint.textContent = isBgm ? defaultHint : extDefaultHint;
-            hint.title = hint.textContent;
-            if (isBgm && savedAmbiguousCandidates.length > 0) {
-              renderSavedAmbiguous();
-            } else {
-              doSearch(isBgm ? '' : searchInput.value.trim());
-            }
+            return runInitialSearch();
           };
         }
 
-        if (searchBtn) searchBtn.onclick = () => doSearch(searchInput.value.trim());
+        if (searchBtn) {
+          searchBtn.onclick = () => {
+            userTriggeredSearch = true;
+            return doSearch(searchInput.value.trim());
+          };
+        }
         searchInput.addEventListener('keydown', (e) => {
           if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
           e.preventDefault();
+          userTriggeredSearch = true;
           doSearch(searchInput.value.trim());
         });
         if (autoBtn) {
@@ -406,22 +493,22 @@
         }
 
         if (detail && detail.metadataOverview) {
-          populateExternalSources(detail.metadataOverview);
+          populateExternalSources(detail.metadataOverview, true);
+          runInitialSearch();
         } else if (detail && Array.isArray(detail.metadataSources)) {
-          populateExternalSources({ sources: detail.metadataSources });
+          populateExternalSources({
+            sources: detail.metadataSources,
+            libraryChains: detail.libraryChains || null,
+          }, true);
+          runInitialSearch();
         } else {
           api('/admin/api/metadata/overview')
+            .catch(() => ({}))
             .then((ov) => {
               if (!box.isConnected || openRouteSeq !== routeSeq) return;
-              populateExternalSources(ov);
-            })
-            .catch(() => {});
-        }
-
-        if (activeSource === 'bangumi' && savedAmbiguousCandidates.length > 0) {
-          renderSavedAmbiguous();
-        } else {
-          doSearch('');
+              populateExternalSources(ov, !userPickedSource);
+              if (!userTriggeredSearch) runInitialSearch();
+            });
         }
       },
     });

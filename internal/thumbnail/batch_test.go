@@ -259,3 +259,164 @@ BEGIN SELECT RAISE(ABORT,'fixture progress write failed'); END`); err != nil {
 		}
 	}
 }
+
+func TestMissingUnboundFilteredMixedUnionLocalVsRemoteIsolation(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(t.TempDir() + "/mixed-union.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	acct, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+		WebDAVAccount: database.WebDAVAccount{Name: "RemoteDAV", BaseURL: "https://dav.example.invalid"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "m-local", Name: "Local Layer", ProviderType: database.ProviderLocal,
+		RootCID: "local:/m-local", RootPath: "/m-local", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "m-remote", Name: "Remote Layer", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:m-remote", RootPath: "/m-remote", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "sa-local", Name: "Standalone Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:/sa-local", RootPath: "/sa-local", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "sa-remote", Name: "Standalone Remote", ProviderType: database.ProviderWebDAV,
+		WebDAVAccountID: acct.ID, RootCID: "webdav:sa-remote", RootPath: "/sa-remote", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	insertSeriesWithBook := func(libID, seriesID, name, bookID, bookName string, num float64, mod string) {
+		t.Helper()
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT OR IGNORE INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,1,?,?,'scan')`,
+			seriesID, libID, "cid-"+seriesID, name, libID+"/"+name, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
+			bookID, seriesID, libID, "file-"+bookID, "cid-"+seriesID, bookName, 128, "pick-"+bookID, "", mod, mod, num, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. LocalOnly: exists only in m-local (older than remote series to verify local is NOT cut off by RemoteLimit)
+	insertSeriesWithBook("m-local", "s-loc-only", "LocalOnly", "b-loc-only-1", "Vol 01.cbz", 1, "2024-01-01T00:00:00Z")
+	// 2. MixedFirstLocal: Vol 01 in m-local, Vol 02 in m-remote -> first book is local!
+	insertSeriesWithBook("m-local", "s-mix-fl-loc", "MixedFirstLocal", "b-mix-fl-1", "Vol 01.cbz", 1, "2024-02-01T00:00:00Z")
+	insertSeriesWithBook("m-remote", "s-mix-fl-rem", "MixedFirstLocal", "b-mix-fl-2", "Vol 02.cbz", 2, "2024-02-02T00:00:00Z")
+	// 3. MixedFirstRemote: Vol 01 in m-remote, Vol 02 in m-local -> first book is remote!
+	insertSeriesWithBook("m-remote", "s-mix-fr-rem", "MixedFirstRemote", "b-mix-fr-1", "Vol 01.cbz", 1, "2026-03-01T00:00:00Z")
+	insertSeriesWithBook("m-local", "s-mix-fr-loc", "MixedFirstRemote", "b-mix-fr-2", "Vol 02.cbz", 2, "2026-03-02T00:00:00Z")
+	// 4. RemoteNew & RemoteOld: exist only in m-remote
+	insertSeriesWithBook("m-remote", "s-rem-new", "RemoteNew", "b-rem-new-1", "Vol 01.cbz", 1, "2026-04-01T00:00:00Z")
+	insertSeriesWithBook("m-remote", "s-rem-old", "RemoteOld", "b-rem-old-1", "Vol 01.cbz", 1, "2025-01-01T00:00:00Z")
+
+	// Standalone libraries
+	insertSeriesWithBook("sa-local", "s-sa-loc", "StandaloneLocalWork", "b-sa-loc-1", "Vol 01.cbz", 1, "2026-01-01T00:00:00Z")
+	insertSeriesWithBook("sa-remote", "s-sa-rem", "StandaloneRemoteWork", "b-sa-rem-1", "Vol 01.cbz", 1, "2026-01-01T00:00:00Z")
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Mixed Union", true, []string{"m-local", "m-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Map union series ID -> series Name for readable assertions.
+	nameByUnionID := map[string]string{}
+	rows, err := store.DB().QueryContext(ctx, `SELECT id, name FROM series WHERE library_id=?`, unionLib.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			t.Fatal(err)
+		}
+		nameByUnionID[id] = name
+	}
+	rows.Close()
+
+	var mu sync.Mutex
+	var touched []string
+	manager := newBatchManager(store, func(_ context.Context, seriesID string) (bool, error) {
+		mu.Lock()
+		if name, ok := nameByUnionID[seriesID]; ok {
+			touched = append(touched, name)
+		} else {
+			touched = append(touched, seriesID)
+		}
+		mu.Unlock()
+		return true, nil
+	}, batchTestLogger())
+	defer manager.Close()
+
+	runFiltered := func(libID string, opts MissingUnboundOptions) []string {
+		t.Helper()
+		mu.Lock()
+		touched = nil
+		mu.Unlock()
+		started, err := manager.StartMissingUnboundFiltered(ctx, libID, opts)
+		if err != nil {
+			t.Fatalf("StartMissingUnboundFiltered(%s, %+v): %v", libID, opts, err)
+		}
+		res := waitBatchRun(t, manager, started.ID)
+		if res.Status != "success" {
+			t.Fatalf("unexpected filtered batch status: %+v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(touched))
+		copy(out, touched)
+		return out
+	}
+
+	// Case 1: IncludeLocal=true, IncludeRemote=false -> ONLY local-first series, ZERO remote series touched!
+	gotLocalOnly := runFiltered(unionLib.ID, MissingUnboundOptions{IncludeLocal: true, IncludeRemote: false})
+	if len(gotLocalOnly) != 2 || gotLocalOnly[0] != "MixedFirstLocal" || gotLocalOnly[1] != "LocalOnly" {
+		t.Fatalf("local-only filter touched = %v, want [MixedFirstLocal LocalOnly]", gotLocalOnly)
+	}
+
+	// Case 2: IncludeLocal=false, IncludeRemote=true, RemoteLimit=1 -> ONLY newest remote series!
+	gotRemoteCap1 := runFiltered(unionLib.ID, MissingUnboundOptions{IncludeLocal: false, IncludeRemote: true, RemoteLimit: 1})
+	if len(gotRemoteCap1) != 1 || gotRemoteCap1[0] != "RemoteNew" {
+		t.Fatalf("remote-limit=1 touched = %v, want [RemoteNew]", gotRemoteCap1)
+	}
+
+	// Case 3: IncludeLocal=true, IncludeRemote=true, RemoteLimit=1 -> 1 newest remote + ALL local series!
+	gotMixedCap1 := runFiltered(unionLib.ID, MissingUnboundOptions{IncludeLocal: true, IncludeRemote: true, RemoteLimit: 1})
+	if len(gotMixedCap1) != 3 || gotMixedCap1[0] != "RemoteNew" || gotMixedCap1[1] != "MixedFirstLocal" || gotMixedCap1[2] != "LocalOnly" {
+		t.Fatalf("mixed remote-limit=1 touched = %v, want [RemoteNew MixedFirstLocal LocalOnly]", gotMixedCap1)
+	}
+
+	// Case 4: IncludeLocal=false, IncludeRemote=true, RemoteAll=true -> all 3 remote-first series, 0 local!
+	gotRemoteAll := runFiltered(unionLib.ID, MissingUnboundOptions{IncludeLocal: false, IncludeRemote: true, RemoteAll: true})
+	if len(gotRemoteAll) != 3 || gotRemoteAll[0] != "RemoteNew" || gotRemoteAll[1] != "MixedFirstRemote" || gotRemoteAll[2] != "RemoteOld" {
+		t.Fatalf("remote-all touched = %v, want [RemoteNew MixedFirstRemote RemoteOld]", gotRemoteAll)
+	}
+
+	// Case 5: Standalone local library with only IncludeRemote=true -> 0 series touched!
+	if got := runFiltered("sa-local", MissingUnboundOptions{IncludeLocal: false, IncludeRemote: true, RemoteLimit: 5}); len(got) != 0 {
+		t.Fatalf("standalone local with IncludeRemote only touched = %v, want empty", got)
+	}
+	// Case 6: Standalone remote library with only IncludeLocal=true -> 0 series touched!
+	if got := runFiltered("sa-remote", MissingUnboundOptions{IncludeLocal: true, IncludeRemote: false}); len(got) != 0 {
+		t.Fatalf("standalone remote with IncludeLocal only touched = %v, want empty", got)
+	}
+}

@@ -535,6 +535,16 @@ type LibrarySchedule struct {
 	UpdatedAt            string   `json:"updatedAt"`
 }
 
+type LibrarySweepPref struct {
+	LibraryID            string   `json:"libraryId"`
+	Remembered           bool     `json:"remembered"`
+	ExtractLocalCover    bool     `json:"extractLocalCover"`
+	ExtractRemoteCover   bool     `json:"extractRemoteCover"`
+	RemoteCoverLimit     int      `json:"remoteCoverLimit"` // -1 = unlimited, 1..10000 = per-run cap (default 5)
+	ScanMemberLibraryIDs []string `json:"scanMemberLibraryIds"`
+	UpdatedAt            string   `json:"updatedAt,omitempty"`
+}
+
 type PipelineRun struct {
 	ID                string   `json:"id"`
 	LibraryID         string   `json:"libraryId"`

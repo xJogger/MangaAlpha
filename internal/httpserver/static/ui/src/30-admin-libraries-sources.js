@@ -517,18 +517,20 @@
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminLibrariesReqSeq = (state.adminLibrariesReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
-    const [libs, webdavs, schedRes, extOverview] = await Promise.all([
+    const [libs, webdavs, schedRes, extOverview, sweepPrefRes] = await Promise.all([
       api('/admin/api/libraries'),
       api('/admin/api/webdav-accounts'),
       api('/admin/api/schedules').catch(() => ({ timezone: '', schedules: {} })),
       api('/admin/api/metadata/overview').catch((err) => err && err.status === 404
         ? api('/admin/api/ext-meta/overview').catch(() => ({}))
         : ({})),
+      api('/admin/api/sweep-prefs').catch(() => ({ prefs: {} })),
     ]);
     const curSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     if (curSeq !== seq || reqSeq !== state.adminLibrariesReqSeq || body?.isConnected === false || (state.auth?.userId || '') !== uid) return;
     const allLibs = libs || [];
     const schedulesMap = (schedRes && schedRes.schedules) || {};
+    const sweepPrefsMap = Object.assign({}, (sweepPrefRes && sweepPrefRes.prefs) || {});
     const serverTZ = (schedRes && schedRes.timezone) || '';
     const hiddenLibCount = allLibs.filter((l) => !l.enabled && !l.unionParentId).length;
     const subLibCount = allLibs.filter((l) => Boolean(l.unionParentId)).length;
@@ -566,10 +568,94 @@
     const chainNeedsRematchForLib = (lib) => Boolean(lib && lib.enabled !== false && lib.metadataChainNeedsRematch);
     const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && lib.enabled !== false && chainNeedsRematchForLib(lib)).length;
     const scrapeModes = [
-      ['incremental', '增量匹配'],
+      ['incremental', '增量匹配（推荐）'],
       ['retry_unmatched', '重试未命中'],
-      ['force', '全量重匹配'],
+      ['force', '全量重匹配（大库耗时较长，顺延链变更时使用）'],
     ];
+    const libLayerList = (lib, memberIDsOverride = null) => {
+      if (!lib || lib.providerType !== 'union') return [];
+      if (Array.isArray(memberIDsOverride)) {
+        return memberIDsOverride.map((mid) => {
+          const existing = (lib.unionLayers || []).find((ly) => ly.memberLibraryId === mid);
+          if (existing) return existing;
+          const m = libByID.get(mid);
+          return m ? { memberLibraryId: m.id, memberLibraryName: m.name, providerType: m.providerType, webdavAccountName: m.webdavAccountName } : null;
+        }).filter(Boolean);
+      }
+      return Array.isArray(lib.unionLayers) ? lib.unionLayers : [];
+    };
+    const libHasLocal = (lib, memberIDsOverride = null) => {
+      if (!lib) return false;
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType === 'local');
+      return lib.providerType === 'local';
+    };
+    const libHasRemote = (lib, memberIDsOverride = null) => {
+      if (!lib) return false;
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local');
+      return lib.providerType !== 'local';
+    };
+    const defaultSweepMembers = (lib, memberIDsOverride = null) => {
+      const layers = libLayerList(lib, memberIDsOverride);
+      if (!layers.length) return [];
+      const valid = new Set(layers.map((ly) => ly.memberLibraryId));
+      const saved = sweepPrefsMap[lib.id];
+      if (saved && saved.remembered) {
+        return (Array.isArray(saved.scanMemberLibraryIds) ? saved.scanMemberLibraryIds : []).filter((id) => valid.has(id));
+      }
+      const sched = schedulesMap[lib.id];
+      if (sched && Array.isArray(sched.scanMemberLibraryIds) && sched.scanMemberLibraryIds.length > 0) {
+        return sched.scanMemberLibraryIds.filter((id) => valid.has(id));
+      }
+      return layers.filter((ly) => ly.providerType === 'local').map((ly) => ly.memberLibraryId);
+    };
+    const buildSweepCoverFieldsHTML = (prefix, { hasLocal, hasRemote, extractLocal = false, extractRemote = false, remoteLimit = 5 }) => {
+      const isUnlim = Number(remoteLimit) === -1;
+      const numLimit = Number(remoteLimit) > 0 ? Number(remoteLimit) : 5;
+      return `
+        ${hasLocal ? `<div class="field"><label class="check-row"><input type="checkbox" id="${prefix}-local" ${extractLocal ? 'checked' : ''}><span>本地库未匹配提取封面（全量处理，零网盘风控）</span></label></div>` : ''}
+        ${hasRemote ? `<div class="field">
+          <label class="check-row"><input type="checkbox" id="${prefix}-remote" ${extractRemote ? 'checked' : ''}><span>网络库未匹配提取封面</span></label>
+          <div id="${prefix}-remote-limit-wrap" style="margin:6px 0 0 24px;display:${extractRemote ? 'flex' : 'none'};align-items:center;gap:10px;flex-wrap:wrap">
+            <label for="${prefix}-remote-limit" style="font-size:12.5px;color:var(--text-secondary);margin:0">单次上限</label>
+            <input type="number" id="${prefix}-remote-limit" min="1" max="10000" value="${numLimit}" style="max-width:120px" ${isUnlim ? 'disabled' : ''}>
+            <label class="check-row" style="margin:0"><input type="checkbox" id="${prefix}-remote-unlimited" ${isUnlim ? 'checked' : ''}><span>不限数量（大库远程拆包可能触发网盘风控）</span></label>
+          </div>
+        </div>` : ''}`;
+    };
+    const bindSweepCoverFields = (prefix) => {
+      const localCb = document.getElementById(`${prefix}-local`);
+      const remoteCb = document.getElementById(`${prefix}-remote`);
+      const limitWrap = document.getElementById(`${prefix}-remote-limit-wrap`);
+      const limitInput = document.getElementById(`${prefix}-remote-limit`);
+      const unlimCb = document.getElementById(`${prefix}-remote-unlimited`);
+      const sync = () => {
+        if (limitWrap && remoteCb) limitWrap.style.display = remoteCb.checked ? 'flex' : 'none';
+        if (limitInput && unlimCb) limitInput.disabled = unlimCb.checked;
+      };
+      if (remoteCb) remoteCb.onchange = sync;
+      if (unlimCb) unlimCb.onchange = sync;
+      sync();
+      return {
+        validate: () => {
+          if (!remoteCb || !remoteCb.checked || (unlimCb && unlimCb.checked)) return true;
+          const n = Number(limitInput && limitInput.value);
+          if (!Number.isInteger(n) || n < 1 || n > 10000) {
+            if (limitInput && typeof limitInput.reportValidity === 'function') limitInput.reportValidity();
+            toast('网络库提取封面上限需为 1 ~ 10000 的整数', 'error');
+            return false;
+          }
+          return true;
+        },
+        read: () => {
+          const extractLocalCover = Boolean(localCb && localCb.checked);
+          const extractRemoteCover = Boolean(remoteCb && remoteCb.checked);
+          const unlim = Boolean(unlimCb && unlimCb.checked);
+          const rawNum = Number(limitInput && limitInput.value);
+          const remoteCoverLimit = unlim ? -1 : (Number.isInteger(rawNum) && rawNum >= 1 && rawNum <= 10000 ? rawNum : 5);
+          return { extractLocalCover, extractRemoteCover, remoteCoverLimit };
+        },
+      };
+    };
     const onlineScrapeHTML = (attrs) => hasOnlineCapable
       ? `<label class="check-row"><input type="checkbox" ${attrs}><span>允许低速在线补全</span></label>` : '';
     const chainBadgesHTML = (lib) => {
@@ -702,23 +788,22 @@
             </div>` : ''}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
-            ${!isSub ? `
-              ${l.enabled ? `<details class="lib-more-menu">
-                <summary class="btn btn-sm">刮削 ▾</summary>
-                <div class="lib-more-panel">
-                  ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-scrape="${id}" data-scrape-mode="${mode}" ${batchSubmitting ? 'disabled' : ''}>${label}</button>`).join('')}
-                  ${onlineScrapeHTML('data-lib-scrape-online')}
-                </div>
-              </details>` : '<button type="button" class="btn btn-sm" disabled title="书库已隐藏，取消隐藏后可刮削">刮削 ▾</button>'}
-              <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
-            ` : ''}
             ${isSub ? `
               <button type="button" class="btn btn-sm" data-lib-scan="${id}" ${l.enabled ? '' : 'disabled'}>独立扫描</button>
               ${scheduleButton}
               ${editButton}
               <button type="button" class="btn btn-sm" disabled title="请先从所属联合库中移出后再删除">删除</button>
             ` : l.enabled ? `
-              ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
+              <button type="button" class="btn btn-sm btn-primary" data-lib-sweep="${id}" ${batchSubmitting ? 'disabled' : ''}>扫库</button>
+              <details class="lib-more-menu">
+                <summary class="btn btn-sm">单独操作 ▾</summary>
+                <div class="lib-more-panel">
+                  ${!isUnion ? `<button type="button" class="btn btn-sm" data-lib-scan="${id}">扫描</button>` : ''}
+                  ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-scrape="${id}" data-scrape-mode="${mode}" ${batchSubmitting ? 'disabled' : ''}>${label}</button>`).join('')}
+                  ${onlineScrapeHTML('data-lib-scrape-online')}
+                </div>
+              </details>
+              <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
               ${scheduleButton}
               ${renderActionMenu('更多 ▾', `
                 <div class="action-menu-group-label">批处理</div>
@@ -733,6 +818,9 @@
                 ${actionMenuItem('删除', deleteAttrs, true)}
               `)}
             ` : `
+              <button type="button" class="btn btn-sm" disabled title="书库已隐藏，取消隐藏后可扫库">扫库</button>
+              <button type="button" class="btn btn-sm" disabled title="书库已隐藏，取消隐藏后可单独操作">单独操作 ▾</button>
+              <button type="button" class="btn btn-sm" data-lib-chain-edit="${id}">顺延链</button>
               <button type="button" class="btn btn-sm" ${hideAttrs} data-lib-next-enabled="true">取消隐藏</button>
               ${editButton}
               <button type="button" class="btn btn-sm" ${deleteAttrs}>删除</button>
@@ -756,7 +844,7 @@
           <h3>已配置书库（${topLibs.length}${subLibCount > 0 ? ` · 含 ${subLibCount} 个联合子库` : ''}${hiddenLibCount > 0 ? ` · 已隐藏 ${hiddenLibCount}` : ''}）</h3>
         </div>
         ${rematchLibsCount ? `<div class="extmeta-warn-banner" role="status">
-          <div class="extmeta-warn-banner-body"><strong>有 ${rematchLibsCount} 个书库的顺延链已变更</strong>，请通过书库卡片「刮削 ▾ → 全量重匹配」或多选后点击「全量重匹配」使新顺延链生效。</div>
+          <div class="extmeta-warn-banner-body"><strong>有 ${rematchLibsCount} 个书库的顺延链已变更</strong>，请通过书库卡片「单独操作 ▾ → 全量重匹配」或多选后展开「单独操作 ▾ → 全量重匹配」使新顺延链生效。</div>
           <div class="extmeta-warn-banner-actions">
             <button type="button" class="btn btn-sm" id="lib-chain-dismiss-all">忽略全部提醒</button>
           </div>
@@ -768,13 +856,19 @@
                 <span id="lib-batch-count" role="status">已选 0 个</span>
                 <button type="button" class="btn btn-sm" id="lib-batch-select-all">全选</button>
                 <button type="button" class="btn btn-sm" id="lib-batch-clear" disabled>清空选择</button>
-                <button type="button" class="btn btn-sm" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
-                ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-batch-scrape="${mode}" disabled>${label}</button>`).join('')}
-                ${onlineScrapeHTML(`id="lib-batch-scrape-online" ${batchOnlineChecked ? 'checked' : ''}`)}
+                <button type="button" class="btn btn-sm btn-primary" id="lib-batch-sweep" aria-describedby="lib-batch-hint" disabled>扫库 (0)</button>
+                <details class="lib-more-menu" id="lib-batch-standalone-menu">
+                  <summary class="btn btn-sm is-disabled" id="lib-batch-standalone-summary" aria-disabled="true" tabindex="-1">单独操作 ▾</summary>
+                  <div class="lib-more-panel">
+                    <button type="button" class="btn btn-sm" id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled>批量扫描 (0)</button>
+                    ${scrapeModes.map(([mode, label]) => `<button type="button" class="btn btn-sm" data-lib-batch-scrape="${mode}" disabled>${label}</button>`).join('')}
+                    ${onlineScrapeHTML(`id="lib-batch-scrape-online" ${batchOnlineChecked ? 'checked' : ''}`)}
+                  </div>
+                </details>
                 <button type="button" class="btn btn-sm btn-primary lib-create-trigger" id="lib-create-open-btn">+ 新增书库</button>
               </div>
             </div>
-            <div class="field-hint" id="lib-batch-hint">勾选书库后可批量扫描或刮削元数据。</div>
+            <div class="field-hint" id="lib-batch-hint">扫库 = 扫描书库 + 纯离线增量刮削 + 可选提取未匹配封面；单独扫描或全量重匹配请展开「单独操作 ▾」。</div>
           </div>` : ''}
         ${topLibs.length === 0
           ? `<div class="empty-box lib-empty-box">
@@ -1108,7 +1202,7 @@
           maxWidth: '520px',
           bodyHTML: `
             <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted)">
-              按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削与补封面；任一扫库失败则中止后续步骤。'}
+              按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。'}
             </p>
             <div class="field">
               <label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时任务</span></label>
@@ -1237,9 +1331,17 @@
         const originalRule = oneshotRule(lib);
         const rules = selected.map((id) => oneshotRule(libByID.get(id)));
         const mixedRules = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+        const savedPref = sweepPrefsMap[libID] || {};
+        let sweepDraft = {
+          remembered: Boolean(savedPref.remembered),
+          extractLocalCover: Boolean(savedPref.extractLocalCover),
+          extractRemoteCover: Boolean(savedPref.extractRemoteCover),
+          remoteCoverLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
+          scanMemberLibraryIds: defaultSweepMembers(lib, selected),
+        };
         openModal({
           title: `编辑联合库 · ${lib.name}`,
-          maxWidth: '520px',
+          maxWidth: '540px',
           bodyHTML: `
             <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
             <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
@@ -1249,20 +1351,92 @@
               <label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label>
               <div id="eu-picker" class="union-layer-list"></div>
             </div>
+            <section class="modal-form-section" id="eu-sweep-pref-section">
+              <h4>手动扫库默认选项</h4>
+              <div class="field"><label class="check-row"><input type="checkbox" id="eu-sweep-remember" ${sweepDraft.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+              <div id="eu-sweep-dynamic-wrap"></div>
+            </section>
           `,
           footHTML: `<button type="button" class="btn btn-primary" id="eu-save">保存并重新合并</button>`,
           onMount: () => {
-            const paint = () => renderUnionPicker(document.getElementById('eu-picker'), candidates, selected, (next) => {
-              selected = next;
-              paint();
-            });
+            let sweepCoverCtl = null;
+            const syncDraftFromDOM = () => {
+              const remEl = document.getElementById('eu-sweep-remember');
+              if (remEl) sweepDraft.remembered = Boolean(remEl.checked);
+              if (sweepCoverCtl) {
+                const cov = sweepCoverCtl.read();
+                if (document.getElementById('eu-sweep-local')) sweepDraft.extractLocalCover = cov.extractLocalCover;
+                if (document.getElementById('eu-sweep-remote')) {
+                  sweepDraft.extractRemoteCover = cov.extractRemoteCover;
+                  sweepDraft.remoteCoverLimit = cov.remoteCoverLimit;
+                }
+              }
+              const dyn = document.getElementById('eu-sweep-dynamic-wrap');
+              if (dyn) {
+                const cbs = Array.from(dyn.querySelectorAll('.eu-sweep-member-cb'));
+                if (cbs.length > 0) {
+                  sweepDraft.scanMemberLibraryIds = cbs.filter((cb) => cb.checked).map((cb) => cb.value);
+                }
+              }
+            };
+            const paintSweepDynamic = () => {
+              const dyn = document.getElementById('eu-sweep-dynamic-wrap');
+              if (!dyn) return;
+              const layers = libLayerList(lib, selected);
+              const validSet = new Set(layers.map((ly) => ly.memberLibraryId));
+              sweepDraft.scanMemberLibraryIds = sweepDraft.scanMemberLibraryIds.filter((id) => validSet.has(id));
+              dyn.innerHTML = `
+                ${layers.length > 0 ? `<div class="field">
+                  <label>手动扫库默认扫描的物理子库</label>
+                  <div class="union-layer-list">
+                    ${layers.map((ly, idx) => `
+                      <label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
+                        <input type="checkbox" class="eu-sweep-member-cb" value="${esc(ly.memberLibraryId)}" ${sweepDraft.scanMemberLibraryIds.includes(ly.memberLibraryId) ? 'checked' : ''}>
+                        <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
+                        <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+                      </label>`).join('')}
+                  </div>
+                </div>` : ''}
+                ${buildSweepCoverFieldsHTML('eu-sweep', {
+                  hasLocal: libHasLocal(lib, selected),
+                  hasRemote: libHasRemote(lib, selected),
+                  extractLocal: sweepDraft.extractLocalCover,
+                  extractRemote: sweepDraft.extractRemoteCover,
+                  remoteLimit: sweepDraft.remoteCoverLimit,
+                })}`;
+              sweepCoverCtl = bindSweepCoverFields('eu-sweep');
+            };
+            const readUnionSweepPref = () => {
+              syncDraftFromDOM();
+              const hasL = libHasLocal(lib, selected);
+              const hasR = libHasRemote(lib, selected);
+              return {
+                remembered: Boolean(sweepDraft.remembered),
+                extractLocalCover: hasL && Boolean(sweepDraft.extractLocalCover),
+                extractRemoteCover: hasR && Boolean(sweepDraft.extractRemoteCover),
+                remoteCoverLimit: sweepDraft.remoteCoverLimit,
+                scanMemberLibraryIds: sweepDraft.scanMemberLibraryIds.slice(),
+              };
+            };
+            const paint = () => {
+              renderUnionPicker(document.getElementById('eu-picker'), candidates, selected, (next) => {
+                syncDraftFromDOM();
+                selected = next;
+                paint();
+              });
+              paintSweepDynamic();
+            };
             paint();
+            const initialSweepSnap = JSON.stringify(readUnionSweepPref());
             const saveBtn = document.getElementById('eu-save');
             const defaultLabel = '保存并重新合并';
             const getRule = bindOneshotFields('eu', lib, saveBtn, defaultLabel);
             saveBtn.onclick = async () => {
               if (saveBtn.disabled) return;
               if (selected.length === 0) { toast('联合库至少需要保留一个物理子库', 'error'); return; }
+              const nextSweep = readUnionSweepPref();
+              const sweepChanged = JSON.stringify(nextSweep) !== initialSweepSnap;
+              if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
               const origText = saveBtn.textContent;
               saveBtn.disabled = true;
               saveBtn.textContent = origText === defaultLabel ? '保存并合并中…' : '正在重新分组…';
@@ -1278,6 +1452,12 @@
                     ...(applyRule ? rule : {}),
                   },
                 });
+                if (sweepChanged) {
+                  sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, {
+                    method: 'PUT',
+                    body: nextSweep,
+                  });
+                }
                 state.libraries = [];
                 reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
                 closeModal();
@@ -1338,9 +1518,13 @@
       };
     });
     const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
+    const batchSweep = document.getElementById('lib-batch-sweep');
+    const batchStandaloneMenu = document.getElementById('lib-batch-standalone-menu');
+    const batchStandaloneSummary = document.getElementById('lib-batch-standalone-summary');
     const batchScan = document.getElementById('lib-batch-scan');
     const batchScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-batch-scrape]'));
     const libraryScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-scrape]'));
+    const librarySweepButtons = Array.from(body.querySelectorAll('button[data-lib-sweep]'));
     const batchOnline = document.getElementById('lib-batch-scrape-online');
     const batchSelectAll = document.getElementById('lib-batch-select-all');
     const batchClear = document.getElementById('lib-batch-clear');
@@ -1349,18 +1533,36 @@
     const libraryBoxes = Array.from(body.querySelectorAll('input[data-lib-select]'));
     const memberBadges = Array.from(body.querySelectorAll('[data-union-selected]'));
     let scanning = false;
+    let sweeping = false;
     const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
     const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
+    if (batchStandaloneSummary) {
+      batchStandaloneSummary.onclick = (e) => {
+        if (batchStandaloneSummary.getAttribute('aria-disabled') === 'true' && e && typeof e.preventDefault === 'function') {
+          e.preventDefault();
+        }
+      };
+    }
     const syncLibBatch = () => {
       if (!batchScan) return;
       const selected = selectedLibraries();
       const scrapeCount = selectedTopLevelIDs().length;
       batchCount.textContent = `已选 ${selected.length} 个`;
       batchScan.textContent = `批量扫描 (${selected.length})`;
-      const busy = scanning || Boolean(state.extMetaBatchSubmitting);
-      batchScan.disabled = busy || selected.length === 0;
+      if (batchSweep) batchSweep.textContent = `扫库 (${selected.length})`;
+      const busy = scanning || sweeping || Boolean(state.extMetaBatchSubmitting);
+      const standaloneDisabled = busy || selected.length === 0;
+      if (batchSweep) batchSweep.disabled = standaloneDisabled;
+      if (batchStandaloneSummary) {
+        batchStandaloneSummary.setAttribute('aria-disabled', standaloneDisabled ? 'true' : 'false');
+        batchStandaloneSummary.setAttribute('tabindex', standaloneDisabled ? '-1' : '0');
+        if (batchStandaloneSummary.classList) batchStandaloneSummary.classList.toggle('is-disabled', standaloneDisabled);
+      }
+      if (batchStandaloneMenu && standaloneDisabled) batchStandaloneMenu.open = false;
+      batchScan.disabled = standaloneDisabled;
       batchScrapeButtons.forEach((btn) => { btn.disabled = busy || scrapeCount === 0; });
       libraryScrapeButtons.forEach((btn) => { btn.disabled = busy; });
+      librarySweepButtons.forEach((btn) => { btn.disabled = busy; });
       if (batchOnline) batchOnline.disabled = busy || scrapeCount === 0;
       batchSelectAll.disabled = busy || selected.length === enabledLibs.length;
       batchClear.disabled = busy || selected.length === 0;
@@ -1369,11 +1571,11 @@
         box.checked = selectedLibIds.has(id);
         box.disabled = busy || !libByID.get(id).enabled;
       });
-      if (!selected.length) batchHint.textContent = '勾选书库后可批量扫描或刮削元数据。';
-      else if (!scrapeCount) batchHint.textContent = '请选择联合库或独立物理库以刮削。';
+      if (!selected.length) batchHint.textContent = '扫库 = 扫描书库 + 纯离线增量刮削 + 可选提取未匹配封面；单独扫描或全量重匹配请展开「单独操作 ▾」。';
+      else if (!scrapeCount) batchHint.textContent = '已选联合子库：点击「扫库」将扫描子库并自动刷新所属联合库；如需刮削请选择联合库或独立物理库。';
       else batchHint.textContent = selected.some((lib) => lib.unionParentId)
-        ? '刮削仅提交已选的顶层书库，物理子库可单独扫描。'
-        : '';
+        ? '扫库将依次处理已选顶层书库与联合子库；刮削仅提交已选的顶层书库，物理子库可单独扫描。'
+        : '扫库 = 扫描书库 + 纯离线增量刮削 + 可选提取未匹配封面；单独扫描或全量重匹配请展开「单独操作 ▾」。';
 
       memberBadges.forEach((badge) => {
         const children = subsByUnion.get(badge.getAttribute('data-union-selected'));
@@ -1382,6 +1584,153 @@
         badge.textContent = count ? `已选 ${count} 个子库` : '';
       });
     };
+    const submitSweep = async (payload, okPrefix) => {
+      const userId = state.auth?.userId;
+      if (!userId || sweeping) return false;
+      const headers = { 'X-FK115-User-Id': userId };
+      const active = () => body.isConnected && state.auth?.userId === userId;
+      sweeping = true;
+      syncLibBatch();
+      try {
+        const res = await api('/admin/api/libraries/sweep', { method: 'POST', headers, body: payload });
+        if (res && res.prefs && typeof res.prefs === 'object') {
+          Object.assign(sweepPrefsMap, res.prefs);
+        }
+        if (!active()) return false;
+        const started = Number((res && res.started) || 0);
+        const queued = Number((res && res.alreadyQueued) || 0);
+        const failed = Number((res && res.failed) || 0);
+        if (started > 0 || queued > 0) {
+          const parts = [];
+          if (started > 0) parts.push(`${okPrefix || '已启动'} ${started} 个书库扫库`);
+          if (queued > 0) parts.push(`${queued} 个已在队列或运行中`);
+          if (failed > 0) parts.push(`失败 ${failed} 个`);
+          toast(parts.join('，'), failed > 0 ? 'error' : 'ok');
+          navigate('/admin?tab=jobs&section=pipelines');
+          return true;
+        }
+        toast(`扫库启动失败${failed > 0 ? `（${failed} 个）` : ''}`, 'error');
+        return false;
+      } catch (err) {
+        if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
+        return false;
+      } finally {
+        sweeping = false;
+        body.syncLibraryBatch?.();
+      }
+    };
+    const openSweepModal = (targetLibs) => {
+      const topTargets = targetLibs.filter((l) => !l.unionParentId);
+      const subTargets = targetLibs.filter((l) => Boolean(l.unionParentId));
+      const isSingle = targetLibs.length === 1 && topTargets.length === 1;
+      const singleLib = isSingle ? topTargets[0] : null;
+      const singleSaved = singleLib ? sweepPrefsMap[singleLib.id] : null;
+      const unionTargets = topTargets.filter((l) => l.providerType === 'union');
+      const anyLocal = topTargets.some((l) => libHasLocal(l));
+      const anyRemote = topTargets.some((l) => libHasRemote(l));
+      openModal({
+        title: isSingle ? `扫库选项 · ${singleLib.name}` : `批量扫库选项（已选 ${targetLibs.length} 个书库）`,
+        maxWidth: unionTargets.length > 0 ? '580px' : '520px',
+        bodyHTML: `
+          <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+            依次执行：扫描书库 → 纯离线增量刮削 → 按下方勾选补提取未匹配封面。
+            ${subTargets.length > 0 ? `<br>其中 ${subTargets.length} 个联合子库将直接扫描并自动刷新所属联合库。` : ''}
+          </p>
+          ${unionTargets.map((uLib) => {
+            const defMembers = defaultSweepMembers(uLib);
+            return `
+              <div class="field" data-sweep-union-box="${esc(uLib.id)}">
+                <label>${unionTargets.length > 1 ? `联合库「${esc(uLib.name)}」需扫描的物理子库` : '本次扫库需要扫描的物理子库（未勾选时将直接刷新联合库）'}</label>
+                <div class="union-layer-list">
+                  ${(uLib.unionLayers || []).map((ly, idx) => `
+                    <label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
+                      <input type="checkbox" class="sweep-member-cb" data-sweep-union-id="${esc(uLib.id)}" value="${esc(ly.memberLibraryId)}" ${defMembers.includes(ly.memberLibraryId) ? 'checked' : ''}>
+                      <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
+                      <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+                    </label>`).join('')}
+                </div>
+              </div>`;
+          }).join('')}
+          ${buildSweepCoverFieldsHTML('sweep', {
+            hasLocal: anyLocal,
+            hasRemote: anyRemote,
+            extractLocal: Boolean(singleSaved && singleSaved.extractLocalCover),
+            extractRemote: Boolean(singleSaved && singleSaved.extractRemoteCover),
+            remoteLimit: singleSaved && Number(singleSaved.remoteCoverLimit) ? Number(singleSaved.remoteCoverLimit) : 5,
+          })}
+          <div class="field" style="margin-bottom:0">
+            <label class="check-row">
+              <input type="checkbox" id="sweep-remember">
+              <span>记住选择（下次点「扫库」直接按此配置执行，可在书库「${isSingle && singleLib.providerType === 'union' ? '编辑层级' : '编辑'}」中随时修改）</span>
+            </label>
+          </div>
+        `,
+        footHTML: `<button type="button" class="btn btn-primary" id="sweep-start-btn">开始扫库</button>`,
+        onMount: (modalBody) => {
+          const coverCtl = bindSweepCoverFields('sweep');
+          const startBtn = document.getElementById('sweep-start-btn');
+          const remCb = document.getElementById('sweep-remember');
+          if (!startBtn) return;
+          startBtn.onclick = async () => {
+            if (startBtn.disabled || sweeping) return;
+            if (!coverCtl.validate()) return;
+            const cov = coverCtl.read();
+            const overrides = {};
+            topTargets.forEach((lib) => {
+              const members = lib.providerType === 'union'
+                ? Array.from(modalBody.querySelectorAll('.sweep-member-cb'))
+                  .filter((cb) => cb.getAttribute('data-sweep-union-id') === lib.id && cb.checked)
+                  .map((cb) => cb.value)
+                : [];
+              overrides[lib.id] = {
+                scanMemberLibraryIds: members,
+                extractLocalCover: libHasLocal(lib) && cov.extractLocalCover,
+                extractRemoteCover: libHasRemote(lib) && cov.extractRemoteCover,
+                remoteCoverLimit: cov.remoteCoverLimit,
+              };
+            });
+            startBtn.disabled = true;
+            const ok = await submitSweep({
+              libraryIds: targetLibs.map((l) => l.id),
+              overrides,
+              defaultOptions: {
+                scanMemberLibraryIds: [],
+                extractLocalCover: cov.extractLocalCover,
+                extractRemoteCover: cov.extractRemoteCover,
+                remoteCoverLimit: cov.remoteCoverLimit,
+              },
+              remember: Boolean(remCb && remCb.checked),
+            }, '已启动');
+            if (ok) closeModal();
+            else if (startBtn.isConnected) startBtn.disabled = false;
+          };
+        },
+      });
+    };
+    const triggerSweepForLibraries = async (targetLibs) => {
+      const enabledTargets = (targetLibs || []).filter((l) => l && l.enabled);
+      if (enabledTargets.length === 0 || sweeping) return;
+      const topTargets = enabledTargets.filter((l) => !l.unionParentId);
+      const allRemembered = topTargets.every((l) => Boolean(sweepPrefsMap[l.id] && sweepPrefsMap[l.id].remembered));
+      if (allRemembered) {
+        await submitSweep({ libraryIds: enabledTargets.map((l) => l.id), useSaved: true }, '已按记住的偏好启动');
+        return;
+      }
+      openSweepModal(enabledTargets);
+    };
+    librarySweepButtons.forEach((btn) => {
+      btn.onclick = () => {
+        const lib = libByID.get(btn.getAttribute('data-lib-sweep'));
+        if (!lib || !lib.enabled || lib.unionParentId) return;
+        return triggerSweepForLibraries([lib]);
+      };
+    });
+    if (batchSweep) {
+      batchSweep.onclick = () => {
+        if (batchSweep.disabled) return;
+        return triggerSweepForLibraries(selectedLibraries());
+      };
+    }
     libraryBoxes.forEach((box) => {
       box.onchange = () => {
         if (box.disabled) return;
@@ -1453,7 +1802,7 @@
       syncLibBatch();
       try {
         if (mode === 'force' && !(await confirmModal(
-          `按当前顺延链重新匹配所选 ${libraryIds.length} 个书库的全部作品？手动绑定与锁定字段将保留。`,
+          `按当前顺延链重新匹配所选 ${libraryIds.length} 个书库的全部作品？大库全量重匹配耗时较长，日常新增请直接点「扫库」或「增量匹配」；手动绑定与锁定字段将保留。`,
           { title: '全量重匹配', confirmText: '开始全量重匹配' },
         ))) return;
         if (!active()) return;
@@ -1576,20 +1925,49 @@
     body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
       btn.onclick = () => {
         const l = JSON.parse(btn.getAttribute('data-lib-edit'));
+        const isTopStandalone = !l.unionParentId;
+        const savedPref = sweepPrefsMap[l.id] || {};
         openModal({
           title: `编辑书库 · ${l.name}`,
-          maxWidth: '480px',
+          maxWidth: '500px',
           bodyHTML: `
             <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
             <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
             ${oneshotFields('el', l)}
+            ${isTopStandalone ? `
+              <section class="modal-form-section" id="el-sweep-pref-section">
+                <h4>手动扫库默认选项</h4>
+                <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+                ${buildSweepCoverFieldsHTML('el-sweep', {
+                  hasLocal: libHasLocal(l),
+                  hasRemote: libHasRemote(l),
+                  extractLocal: Boolean(savedPref.extractLocalCover),
+                  extractRemote: Boolean(savedPref.extractRemoteCover),
+                  remoteLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
+                })}
+              </section>` : ''}
           `,
           footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
           onMount: () => {
             const save = document.getElementById('el-save');
             const getRule = bindOneshotFields('el', l, save, '保存');
+            const sweepCoverCtl = isTopStandalone ? bindSweepCoverFields('el-sweep') : null;
+            const readEditSweep = () => {
+              const cov = sweepCoverCtl ? sweepCoverCtl.read() : { extractLocalCover: false, extractRemoteCover: false, remoteCoverLimit: 5 };
+              return {
+                remembered: Boolean(document.getElementById('el-sweep-remember')?.checked),
+                extractLocalCover: libHasLocal(l) && cov.extractLocalCover,
+                extractRemoteCover: libHasRemote(l) && cov.extractRemoteCover,
+                remoteCoverLimit: cov.remoteCoverLimit,
+                scanMemberLibraryIds: [],
+              };
+            };
+            const initialSweepSnap = isTopStandalone ? JSON.stringify(readEditSweep()) : '';
             save.onclick = async () => {
               if (save.disabled) return;
+              const nextSweep = isTopStandalone ? readEditSweep() : null;
+              const sweepChanged = isTopStandalone && JSON.stringify(nextSweep) !== initialSweepSnap;
+              if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
               const origText = save.textContent;
               save.disabled = true;
               save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
@@ -1602,6 +1980,12 @@
                     ...(!l.unionParentId ? getRule() : {}),
                   },
                 });
+                if (sweepChanged) {
+                  sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, {
+                    method: 'PUT',
+                    body: nextSweep,
+                  });
+                }
                 state.libraries = [];
                 reportLibraryUpdate(res, '书库', '书库配置已更新');
                 closeModal();
@@ -2560,208 +2944,6 @@
           } catch (err) {
             btn.disabled = false;
             toast(err.message, 'error');
-          }
-        };
-      },
-    });
-  }
-
-  function openLibraryChainModal(lib, chainCandidates, currentChainIDs, onSaved) {
-    const candidateMap = new Map((chainCandidates || []).map((s) => [s.id, s]));
-    let selected = extNormalizeChain(currentChainIDs);
-    const itemsList = (chainCandidates || []).slice();
-    selected.forEach((id) => {
-      if (!candidateMap.has(id)) {
-        const placeholder = { id, name: id === 'bangumi' ? '内置 Bangumi 源' : id, kind: id === 'bangumi' ? 'bangumi_archive' : 'offline_sqlite', ready: true, enabled: true };
-        candidateMap.set(id, placeholder);
-        itemsList.push(placeholder);
-      }
-    });
-
-    openModal({
-      title: `调整书库多源顺延链 · ${lib.name}`,
-      maxWidth: '580px',
-      bodyHTML: `
-        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
-          勾选参与该书库刮削的离线元数据/Bangumi 源，并通过上下按钮调整优先级（<strong>#1 → #2 → ...</strong>）。
-          <br>离线源全部未命中时自动由已启用的社区映射包兜底；若全部取消勾选则恢复默认使用内置 Bangumi 源。
-        </p>
-        ${itemsList.length === 0
-          ? `<div class="empty-box">暂无可用的离线源或 Bangumi 源，请先在上方市场订阅或手动添加。</div>`
-          : `<div id="mchain-picker" class="union-layer-list"></div>`}
-      `,
-      footHTML: `<button type="button" class="btn btn-primary" id="mchain-save">保存顺延链</button>`,
-      onMount: () => {
-        const picker = document.getElementById('mchain-picker');
-        const paint = () => {
-          if (!picker) return;
-          const ordered = [
-            ...selected.filter((id) => candidateMap.has(id)).map((id) => ({ src: candidateMap.get(id), checked: true })),
-            ...itemsList.filter((s) => !selected.includes(s.id)).map((s) => ({ src: s, checked: false })),
-          ];
-          picker.innerHTML = ordered.map(({ src, checked }) => {
-            const idx = selected.indexOf(src.id);
-            const km = extSourceKindMeta(src.kind);
-            return `
-              <div class="union-layer-item">
-                <label class="check-row" style="margin:0;flex:1;min-width:0;flex-wrap:wrap">
-                  <input type="checkbox" data-mchain-id="${esc(src.id)}" ${checked ? 'checked' : ''}>
-                  <span style="min-width:0;overflow-wrap:anywhere">${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(src.name)}</span>
-                  <span class="badge ${km.cls}">${esc(km.label)}</span>
-                  ${src.ready === false ? `<span class="badge badge-warn">未就绪</span>` : ''}
-                  ${src.enabled === false ? `<span class="badge badge-warn">已停用（不生效）</span>` : ''}
-                </label>
-                ${checked ? `
-                  <div style="display:flex;gap:4px">
-                    <button type="button" class="btn btn-sm" data-mchain-move="${esc(src.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
-                    <button type="button" class="btn btn-sm" data-mchain-move="${esc(src.id)}" data-dir="1" ${idx === selected.length - 1 ? 'disabled' : ''}>↓</button>
-                  </div>` : ''}
-              </div>`;
-          }).join('');
-
-          picker.querySelectorAll('input[data-mchain-id]').forEach((cb) => {
-            cb.onchange = () => {
-              const id = cb.getAttribute('data-mchain-id');
-              if (cb.checked) {
-                if (!selected.includes(id)) selected.push(id);
-              } else {
-                selected = selected.filter((x) => x !== id);
-              }
-              paint();
-            };
-          });
-          picker.querySelectorAll('button[data-mchain-move]').forEach((btn) => {
-            btn.onclick = () => {
-              const id = btn.getAttribute('data-mchain-move');
-              const dir = Number(btn.getAttribute('data-dir'));
-              const idx = selected.indexOf(id);
-              const swap = idx + dir;
-              if (idx < 0 || swap < 0 || swap >= selected.length) return;
-              [selected[idx], selected[swap]] = [selected[swap], selected[idx]];
-              paint();
-            };
-          });
-        };
-        paint();
-
-        document.getElementById('mchain-save').onclick = async () => {
-          const btn = document.getElementById('mchain-save');
-          btn.disabled = true;
-          try {
-            const res = await api(`/admin/api/libraries/${encodeURIComponent(lib.id)}/metadata-sources`, {
-              method: 'PUT',
-              body: { sourceIds: selected.slice() },
-            });
-            const needsRematch = Boolean(res && res.chainState && res.chainState.needsRematch);
-            toast(needsRematch
-              ? '顺延链已保存，请通过「刮削 ▾ → 全量重匹配」应用新优先级'
-              : '顺延链已保存');
-            closeModal();
-            if (onSaved) onSaved();
-          } catch (err) {
-            btn.disabled = false;
-            toast(err.message, 'error');
-          }
-        };
-      },
-    });
-  }
-
-  function openMappingExportPreviewModal(exportPayload, previewRes, repoPRUrl) {
-    const res = previewRes || {};
-    const count = Number(res.count || 0);
-    const excludedNsfw = Number(res.excludedNsfw || 0);
-    const skippedPrivacy = Number(res.skippedPrivacy || 0);
-    const ndjsonText = typeof res.ndjson === 'string' ? res.ndjson : '';
-    let sampleRows = Array.isArray(res.sample) ? res.sample.slice(0, 30) : [];
-    if (sampleRows.length === 0 && ndjsonText) {
-      sampleRows = ndjsonText.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 30);
-    }
-    const parsedSample = sampleRows.map((item) => {
-      if (item && typeof item === 'object') return item;
-      try { return JSON.parse(String(item)); } catch (_) { return { key: String(item) }; }
-    });
-    const rawPreviewLines = ndjsonText
-      ? ndjsonText.split('\n').filter((l) => l.trim()).slice(0, 30).join('\n')
-      : parsedSample.map((r) => JSON.stringify(r)).join('\n');
-
-    openModal({
-      title: '脱敏映射包导出预览（mangaalpha_mapping_v1）',
-      maxWidth: '820px',
-      bodyHTML: `
-        <div class="extmeta-export-preview-meta">
-          <span class="badge badge-success">可导出脱敏条数：${count.toLocaleString()}</span>
-          <span class="badge">已排除 NSFW：${excludedNsfw.toLocaleString()}</span>
-          <span class="badge ${skippedPrivacy > 0 ? 'badge-warn' : ''}">隐私规则拦截：${skippedPrivacy.toLocaleString()}</span>
-        </div>
-        <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
-          导出引擎已自动剔除本地磁盘路径、私有 IP、凭据与 URL；请抽检下方前 ${parsedSample.length} 条样本，确认不包含私人目录名或敏感信息后再下载提交 PR。
-        </p>
-        ${parsedSample.length === 0
-          ? `<div class="empty-box">暂无符合筛选条件的可导出脱敏映射记录。</div>`
-          : `
-            <div class="table-wrap" style="margin-bottom:12px">
-              <table class="data-table">
-                <thead><tr><th>主键 (key)</th><th>原始键 (rawKey)</th><th>作者</th><th>目标源</th><th>目标 ID</th><th>来源</th><th>分级</th></tr></thead>
-                <tbody>
-                  ${parsedSample.map((r) => `
-                    <tr>
-                      <td class="cell-wrap">${esc(r.key || '')}</td>
-                      <td class="cell-wrap">${esc(r.rawKey || '—')}</td>
-                      <td>${esc(r.author || '—')}</td>
-                      <td><span class="badge">${esc(r.targetSource || '')}</span></td>
-                      <td><code>${esc(r.targetId || '')}</code></td>
-                      <td><span class="badge">${esc(r.origin || '—')}</span></td>
-                      <td>${r.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : `<span class="badge">常规</span>`}</td>
-                    </tr>`).join('')}
-                </tbody>
-              </table>
-            </div>
-            <details>
-              <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);margin-bottom:6px">查看原始 NDJSON 文本（前 30 行）</summary>
-              <pre class="extmeta-ndjson-preview">${esc(rawPreviewLines)}</pre>
-            </details>
-          `}
-        <div style="margin-top:12px;font-size:12px;color:var(--text-muted)">
-          共享方式：下载 <code>.ndjson</code> 后，前往社区元数据仓库提交 Pull Request（详见 <code>docs/METADATA_SOURCES.md</code>）。
-        </div>
-      `,
-      footHTML: `
-        <a href="${esc(extSafeHttpURL(repoPRUrl) || 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo')}" target="_blank" rel="noopener noreferrer" class="btn">前往社区仓库提 PR ↗</a>
-        <button type="button" class="btn btn-primary" id="extmeta-export-download-btn" ${count <= 0 && !ndjsonText ? 'disabled' : ''}>下载 .ndjson</button>
-      `,
-      onMount: () => {
-        const dlBtn = document.getElementById('extmeta-export-download-btn');
-        if (!dlBtn) return;
-        dlBtn.onclick = async () => {
-          dlBtn.disabled = true;
-          try {
-            if (ndjsonText) {
-              if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', ndjsonText)) {
-                throw new Error('当前环境不支持浏览器 Blob 下载');
-              }
-              toast(`已导出 ${count} 条脱敏映射 (.ndjson)`);
-              return;
-            }
-            const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-            const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1' };
-            if (uid) headers['X-FK115-User-Id'] = uid;
-            const resp = await fetch('/admin/api/metadata/mappings/export', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers,
-              body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
-            });
-            if (!resp.ok) throw new Error(`导出下载失败 (${resp.status})`);
-            const blob = await resp.blob();
-            if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob)) {
-              throw new Error('当前环境不支持浏览器 Blob 下载');
-            }
-            toast('脱敏映射包已开始下载');
-          } catch (err) {
-            toast(err.message, 'error');
-          } finally {
-            if (dlBtn.isConnected) dlBtn.disabled = false;
           }
         };
       },

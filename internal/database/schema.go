@@ -609,6 +609,16 @@ CREATE TABLE IF NOT EXISTS library_schedules (
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS library_sweep_prefs (
+  library_id TEXT PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE,
+  remembered INTEGER NOT NULL DEFAULT 0,
+  extract_local_cover INTEGER NOT NULL DEFAULT 0,
+  extract_remote_cover INTEGER NOT NULL DEFAULT 0,
+  remote_cover_limit INTEGER NOT NULL DEFAULT 5,
+  scan_member_ids_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
   library_id TEXT NOT NULL,

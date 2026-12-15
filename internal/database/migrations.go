@@ -111,6 +111,28 @@ func ensureBookMetadataSchema(db *sql.DB) error {
 	return mtx.Commit()
 }
 
+func ensureLibrarySweepPrefsTable(db *sql.DB) error {
+	mtx, err := beginDBTx(context.Background(), db)
+	if err != nil {
+		return err
+	}
+	defer mtx.Rollback()
+	tx := mtx.tx
+	if _, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS library_sweep_prefs (
+  library_id TEXT PRIMARY KEY REFERENCES libraries(id) ON DELETE CASCADE,
+  remembered INTEGER NOT NULL DEFAULT 0,
+  extract_local_cover INTEGER NOT NULL DEFAULT 0,
+  extract_remote_cover INTEGER NOT NULL DEFAULT 0,
+  remote_cover_limit INTEGER NOT NULL DEFAULT 5,
+  scan_member_ids_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+)`); err != nil {
+		return err
+	}
+	return mtx.Commit()
+}
+
 func applyMigrations(db *sql.DB) error {
 	if err := ensureBookMetadataSchema(db); err != nil {
 		return err
@@ -140,6 +162,9 @@ func applyMigrations(db *sql.DB) error {
 		return err
 	}
 	if err := ensureUnionAndScheduleTables(db); err != nil {
+		return err
+	}
+	if err := ensureLibrarySweepPrefsTable(db); err != nil {
 		return err
 	}
 	if err := ensureBangumiTrackerTable(db); err != nil {

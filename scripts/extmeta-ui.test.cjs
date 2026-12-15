@@ -1269,14 +1269,14 @@ test('series match modal switches to ready external source, queries candidates, 
     `series detail must not render an inline unbind button (found: ${JSON.stringify(detailButtonLabels)})`,
   );
 
-  // 2. Match modal opens on Bangumi default, discovers ready offline source, switches, queries & binds
+  // 2. Match modal follows lib-1's chain (['src-sqlite-1']) by default, queries candidates, binds, and unbinds
   openBangumiMatchModal('ser-1', detail);
   await flushMicrotasks();
 
   const sourceWrap = doc.getElementById('bgm-source-switcher-wrap');
   const sourceSel = doc.getElementById('bgm-source-select');
   assert.equal(sourceWrap.style.display, '');
-  assert.equal(sourceSel.value, 'bangumi');
+  assert.equal(sourceSel.value, 'src-sqlite-1');
 
   requests.length = 0;
   sourceSel.value = 'src-sqlite-1';
@@ -1788,17 +1788,17 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   const subActions = getLibraryCardActions(subCard);
   const hiddenActions = getLibraryCardActions(hiddenCard);
 
-  assert.deepEqual(getTopLevelActionLabels(normalActions), ['刮削 ▾', '顺延链', '扫描', '定时任务', '更多 ▾']);
+  assert.deepEqual(getTopLevelActionLabels(normalActions), ['扫库', '单独操作 ▾', '顺延链', '定时任务', '更多 ▾']);
   const normalScanNode = normalActions.find((el) => el.tag === 'button' && el.attrs.get('data-lib-scan') === 'lib-normal');
   assert.ok(normalScanNode && normText(normalScanNode.textContent) === '扫描');
   const normalRematchBtns = normalActions
     .findAll((el) => el.tag === 'button' && /重匹配/.test(normText(el.textContent)));
-  assert.equal(normalRematchBtns.length, 1, 'rematch must only exist inside scrape dropdown');
+  assert.equal(normalRematchBtns.length, 1, 'rematch must only exist inside standalone actions dropdown');
   assert.equal(normalRematchBtns[0].attrs.get('data-scrape-mode'), 'force');
-  assert.equal(normText(normalRematchBtns[0].textContent), '全量重匹配');
+  assert.match(normText(normalRematchBtns[0].textContent), /^全量重匹配/);
 
   // Union library main row must never render an inline 合并刷新 / 扫描 button or data-lib-scan pointing to it
-  assert.deepEqual(getTopLevelActionLabels(unionActions), ['刮削 ▾', '顺延链', '定时任务', '更多 ▾']);
+  assert.deepEqual(getTopLevelActionLabels(unionActions), ['扫库', '单独操作 ▾', '顺延链', '定时任务', '更多 ▾']);
   const unionActionLabels = unionActions
     .findAll((el) => el.tag === 'button' || el.tag === 'summary')
     .map((el) => normText(el.textContent));
@@ -1811,7 +1811,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   assert.equal(body.querySelector('button[data-lib-scan="lib-union"]'), null);
   assert.deepEqual(
     unionActions.findAll((el) => el.tag === 'button' && el.attrs.has('data-lib-scrape')).map((el) => normText(el.textContent)),
-    ['增量匹配', '重试未命中', '全量重匹配'],
+    ['增量匹配（推荐）', '重试未命中', '全量重匹配（大库耗时较长，顺延链变更时使用）'],
   );
   assert.deepEqual(
     unionActions.findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
@@ -1827,8 +1827,8 @@ test('library cards group batch actions, offer metadata scraping, and run from t
     false,
   );
 
-  // Hidden library exposes only disabled scrape trigger, chain edit, unhide, edit, delete
-  assert.deepEqual(getTopLevelActionLabels(hiddenActions), ['刮削 ▾', '顺延链', '取消隐藏', '编辑', '删除']);
+  // Hidden library exposes only disabled sweep/standalone triggers, chain edit, unhide, edit, delete
+  assert.deepEqual(getTopLevelActionLabels(hiddenActions), ['扫库', '单独操作 ▾', '顺延链', '取消隐藏', '编辑', '删除']);
   assert.equal(
     hiddenActions.findAll((el) => el.tag === 'button').some((el) => /扫描|合并刷新|定时任务/.test(normText(el.textContent))),
     false,
@@ -1898,7 +1898,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   const openSchedule = (id) => body.querySelector(`button[data-lib-schedule="${id}"]`).onclick();
   openSchedule('lib-normal');
   assert.equal(modalTitle, '定时任务 · 普通本地库');
-  assert.match(modalBody.innerHTML, /若未准备可用的离线元数据索引库，将自动跳过元数据刮削与补封面；任一扫库失败则中止后续步骤。/);
+  assert.match(modalBody.innerHTML, /若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。/);
   assert.match(modalBody.innerHTML, /扫库成功后自动执行元数据刮削（增量匹配新作品）/);
   assert.ok(doc.getElementById('sch-bgm'));
   requests.length = 0;
@@ -2165,7 +2165,7 @@ test('chain change warning, Bangumi tankobon reimport and importCovers work end-
   await h.doc.getElementById('mchain-save').onclick();
   assert.equal(
     h.toasts.at(-1).msg,
-    '顺延链已保存，请通过「刮削 ▾ → 全量重匹配」应用新优先级',
+    '顺延链已保存，请通过「单独操作 ▾ → 全量重匹配」应用新优先级',
   );
 
   nextChainSaveResp = { sources: [], chainState: { needsRematch: false } };

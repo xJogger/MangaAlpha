@@ -1,3 +1,205 @@
+  function openLibraryChainModal(lib, chainCandidates, currentChainIDs, onSaved) {
+    const candidateMap = new Map((chainCandidates || []).map((s) => [s.id, s]));
+    let selected = extNormalizeChain(currentChainIDs);
+    const itemsList = (chainCandidates || []).slice();
+    selected.forEach((id) => {
+      if (!candidateMap.has(id)) {
+        const placeholder = { id, name: id === 'bangumi' ? '内置 Bangumi 源' : id, kind: id === 'bangumi' ? 'bangumi_archive' : 'offline_sqlite', ready: true, enabled: true };
+        candidateMap.set(id, placeholder);
+        itemsList.push(placeholder);
+      }
+    });
+
+    openModal({
+      title: `调整书库多源顺延链 · ${lib.name}`,
+      maxWidth: '580px',
+      bodyHTML: `
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+          勾选参与该书库刮削的离线元数据/Bangumi 源，并通过上下按钮调整优先级（<strong>#1 → #2 → ...</strong>）。
+          <br>离线源全部未命中时自动由已启用的社区映射包兜底；若全部取消勾选则恢复默认使用内置 Bangumi 源。
+        </p>
+        ${itemsList.length === 0
+          ? `<div class="empty-box">暂无可用的离线源或 Bangumi 源，请先在上方市场订阅或手动添加。</div>`
+          : `<div id="mchain-picker" class="union-layer-list"></div>`}
+      `,
+      footHTML: `<button type="button" class="btn btn-primary" id="mchain-save">保存顺延链</button>`,
+      onMount: () => {
+        const picker = document.getElementById('mchain-picker');
+        const paint = () => {
+          if (!picker) return;
+          const ordered = [
+            ...selected.filter((id) => candidateMap.has(id)).map((id) => ({ src: candidateMap.get(id), checked: true })),
+            ...itemsList.filter((s) => !selected.includes(s.id)).map((s) => ({ src: s, checked: false })),
+          ];
+          picker.innerHTML = ordered.map(({ src, checked }) => {
+            const idx = selected.indexOf(src.id);
+            const km = extSourceKindMeta(src.kind);
+            return `
+              <div class="union-layer-item">
+                <label class="check-row" style="margin:0;flex:1;min-width:0;flex-wrap:wrap">
+                  <input type="checkbox" data-mchain-id="${esc(src.id)}" ${checked ? 'checked' : ''}>
+                  <span style="min-width:0;overflow-wrap:anywhere">${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(src.name)}</span>
+                  <span class="badge ${km.cls}">${esc(km.label)}</span>
+                  ${src.ready === false ? `<span class="badge badge-warn">未就绪</span>` : ''}
+                  ${src.enabled === false ? `<span class="badge badge-warn">已停用（不生效）</span>` : ''}
+                </label>
+                ${checked ? `
+                  <div style="display:flex;gap:4px">
+                    <button type="button" class="btn btn-sm" data-mchain-move="${esc(src.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                    <button type="button" class="btn btn-sm" data-mchain-move="${esc(src.id)}" data-dir="1" ${idx === selected.length - 1 ? 'disabled' : ''}>↓</button>
+                  </div>` : ''}
+              </div>`;
+          }).join('');
+
+          picker.querySelectorAll('input[data-mchain-id]').forEach((cb) => {
+            cb.onchange = () => {
+              const id = cb.getAttribute('data-mchain-id');
+              if (cb.checked) {
+                if (!selected.includes(id)) selected.push(id);
+              } else {
+                selected = selected.filter((x) => x !== id);
+              }
+              paint();
+            };
+          });
+          picker.querySelectorAll('button[data-mchain-move]').forEach((btn) => {
+            btn.onclick = () => {
+              const id = btn.getAttribute('data-mchain-move');
+              const dir = Number(btn.getAttribute('data-dir'));
+              const idx = selected.indexOf(id);
+              const swap = idx + dir;
+              if (idx < 0 || swap < 0 || swap >= selected.length) return;
+              [selected[idx], selected[swap]] = [selected[swap], selected[idx]];
+              paint();
+            };
+          });
+        };
+        paint();
+
+        document.getElementById('mchain-save').onclick = async () => {
+          const btn = document.getElementById('mchain-save');
+          btn.disabled = true;
+          try {
+            const res = await api(`/admin/api/libraries/${encodeURIComponent(lib.id)}/metadata-sources`, {
+              method: 'PUT',
+              body: { sourceIds: selected.slice() },
+            });
+            const needsRematch = Boolean(res && res.chainState && res.chainState.needsRematch);
+            toast(needsRematch
+              ? '顺延链已保存，请通过「单独操作 ▾ → 全量重匹配」应用新优先级'
+              : '顺延链已保存');
+            closeModal();
+            if (onSaved) onSaved();
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message, 'error');
+          }
+        };
+      },
+    });
+  }
+
+  function openMappingExportPreviewModal(exportPayload, previewRes, repoPRUrl) {
+    const res = previewRes || {};
+    const count = Number(res.count || 0);
+    const excludedNsfw = Number(res.excludedNsfw || 0);
+    const skippedPrivacy = Number(res.skippedPrivacy || 0);
+    const ndjsonText = typeof res.ndjson === 'string' ? res.ndjson : '';
+    let sampleRows = Array.isArray(res.sample) ? res.sample.slice(0, 30) : [];
+    if (sampleRows.length === 0 && ndjsonText) {
+      sampleRows = ndjsonText.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 30);
+    }
+    const parsedSample = sampleRows.map((item) => {
+      if (item && typeof item === 'object') return item;
+      try { return JSON.parse(String(item)); } catch (_) { return { key: String(item) }; }
+    });
+    const rawPreviewLines = ndjsonText
+      ? ndjsonText.split('\n').filter((l) => l.trim()).slice(0, 30).join('\n')
+      : parsedSample.map((r) => JSON.stringify(r)).join('\n');
+
+    openModal({
+      title: '脱敏映射包导出预览（mangaalpha_mapping_v1）',
+      maxWidth: '820px',
+      bodyHTML: `
+        <div class="extmeta-export-preview-meta">
+          <span class="badge badge-success">可导出脱敏条数：${count.toLocaleString()}</span>
+          <span class="badge">已排除 NSFW：${excludedNsfw.toLocaleString()}</span>
+          <span class="badge ${skippedPrivacy > 0 ? 'badge-warn' : ''}">隐私规则拦截：${skippedPrivacy.toLocaleString()}</span>
+        </div>
+        <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+          导出引擎已自动剔除本地磁盘路径、私有 IP、凭据与 URL；请抽检下方前 ${parsedSample.length} 条样本，确认不包含私人目录名或敏感信息后再下载提交 PR。
+        </p>
+        ${parsedSample.length === 0
+          ? `<div class="empty-box">暂无符合筛选条件的可导出脱敏映射记录。</div>`
+          : `
+            <div class="table-wrap" style="margin-bottom:12px">
+              <table class="data-table">
+                <thead><tr><th>主键 (key)</th><th>原始键 (rawKey)</th><th>作者</th><th>目标源</th><th>目标 ID</th><th>来源</th><th>分级</th></tr></thead>
+                <tbody>
+                  ${parsedSample.map((r) => `
+                    <tr>
+                      <td class="cell-wrap">${esc(r.key || '')}</td>
+                      <td class="cell-wrap">${esc(r.rawKey || '—')}</td>
+                      <td>${esc(r.author || '—')}</td>
+                      <td><span class="badge">${esc(r.targetSource || '')}</span></td>
+                      <td><code>${esc(r.targetId || '')}</code></td>
+                      <td><span class="badge">${esc(r.origin || '—')}</span></td>
+                      <td>${r.isNsfw ? `<span class="badge badge-danger">NSFW</span>` : `<span class="badge">常规</span>`}</td>
+                    </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+            <details>
+              <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);margin-bottom:6px">查看原始 NDJSON 文本（前 30 行）</summary>
+              <pre class="extmeta-ndjson-preview">${esc(rawPreviewLines)}</pre>
+            </details>
+          `}
+        <div style="margin-top:12px;font-size:12px;color:var(--text-muted)">
+          共享方式：下载 <code>.ndjson</code> 后，前往社区元数据仓库提交 Pull Request（详见 <code>docs/METADATA_SOURCES.md</code>）。
+        </div>
+      `,
+      footHTML: `
+        <a href="${esc(extSafeHttpURL(repoPRUrl) || 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo')}" target="_blank" rel="noopener noreferrer" class="btn">前往社区仓库提 PR ↗</a>
+        <button type="button" class="btn btn-primary" id="extmeta-export-download-btn" ${count <= 0 && !ndjsonText ? 'disabled' : ''}>下载 .ndjson</button>
+      `,
+      onMount: () => {
+        const dlBtn = document.getElementById('extmeta-export-download-btn');
+        if (!dlBtn) return;
+        dlBtn.onclick = async () => {
+          dlBtn.disabled = true;
+          try {
+            if (ndjsonText) {
+              if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', ndjsonText)) {
+                throw new Error('当前环境不支持浏览器 Blob 下载');
+              }
+              toast(`已导出 ${count} 条脱敏映射 (.ndjson)`);
+              return;
+            }
+            const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+            const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1' };
+            if (uid) headers['X-FK115-User-Id'] = uid;
+            const resp = await fetch('/admin/api/metadata/mappings/export', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers,
+              body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
+            });
+            if (!resp.ok) throw new Error(`导出下载失败 (${resp.status})`);
+            const blob = await resp.blob();
+            if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob)) {
+              throw new Error('当前环境不支持浏览器 Blob 下载');
+            }
+            toast('脱敏映射包已开始下载');
+          } catch (err) {
+            toast(err.message, 'error');
+          } finally {
+            if (dlBtn.isConnected) dlBtn.disabled = false;
+          }
+        };
+      },
+    });
+  }
+
   async function renderAdminBangumi(body) {
     const seq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     const reqSeq = (state.adminBangumiReqSeq = (state.adminBangumiReqSeq || 0) + 1);
@@ -1170,7 +1372,7 @@
               ${pipelineList.map((p) => `
                 <tr>
                   <td>${jobLibrary(p)}</td>
-                  <td><span class="badge">${esc(p.triggerType === 'scheduled' ? '定时' : '手动')}</span></td>
+                  <td><span class="badge">${esc(p.triggerType === 'scheduled' ? '定时' : (p.triggerType === 'sweep' ? '扫库' : '手动'))}</span></td>
                   <td><span class="badge">${esc(pipelineStageLabel(p.stage))}</span></td>
                   <td><span class="badge ${p.status === 'success' ? 'badge-success' : p.status === 'failed' ? 'badge-danger' : 'badge-accent'}">${esc(p.status)}</span></td>
                   <td class="cell-wrap" style="font-size:12px">

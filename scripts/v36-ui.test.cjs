@@ -680,11 +680,13 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   assert.equal(modalClosed, 1, 'modal must close automatically after creating library');
   assert.ok(requests.some(([u, m]) => u === '/admin/api/libraries' && m === 'POST'));
 
-  // 2. Non-empty library list: batch bar has 4 neutral batch buttons + sole primary "+ 新增书库", cards have zero primary/danger/bgm buttons
+  // 2. Non-empty library list: batch bar has primary Sweep + "+ 新增书库", standalone actions tucked into dropdown, cards have primary Sweep and zero danger/bgm buttons
   const batchBar = body.querySelector('.lib-batch-bar');
   assert.ok(batchBar);
-  assert.equal(batchBar.querySelectorAll('.btn-primary').length, 1);
-  assert.equal(batchBar.querySelector('.btn-primary').id, 'lib-create-open-btn');
+  assert.deepEqual(
+    batchBar.querySelectorAll('.btn-primary').map((btn) => btn.id),
+    ['lib-batch-sweep', 'lib-create-open-btn'],
+  );
   const batchActions = batchBar.querySelector('.series-books-batch-actions');
   assert.ok(batchActions);
   const scrapeButtons = batchActions.querySelectorAll('button[data-lib-batch-scrape]');
@@ -692,9 +694,12 @@ test('v3.6.0 create-library modal replaces permanent form, places sole primary C
   assert.equal(batchActions.children.at(-1).id, 'lib-create-open-btn');
   assert.equal(doc.getElementById('lib-batch-scan').classList.contains('btn-primary'), false);
   assert.equal(scrapeButtons[1].classList.contains('btn-bgm'), false);
-  assert.equal(body.querySelectorAll('.lib-card .btn-primary').length, 0);
-  assert.equal(body.querySelectorAll('.lib-card .btn-danger').length, 0);
-  assert.equal(body.querySelectorAll('.lib-card .btn-bgm').length, 0);
+  const libCard = body.querySelector('.lib-card');
+  assert.ok(libCard);
+  assert.equal(libCard.querySelectorAll('.btn-primary').length, 1);
+  assert.equal(libCard.querySelector('.btn-primary').getAttribute('data-lib-sweep'), 'lib-1');
+  assert.equal(libCard.querySelectorAll('.btn-danger').length, 0);
+  assert.equal(libCard.querySelectorAll('.btn-bgm').length, 0);
 
   // Batch scrape triggers navigation to /admin?tab=jobs
   const cb = body.querySelector('input[data-lib-select="lib-1"]');

@@ -1427,3 +1427,122 @@ func TestInvariantScrapeEngineV2StaticGates(t *testing.T) {
 		t.Fatalf("%s must contain ### 5.10 section for ScrapeEngine v2 contract", invPath)
 	}
 }
+
+func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	readRel := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+
+	// 1. §5.11 Kobo device-side dismissed items contract:
+	//    kobo.go must register DELETE /v1/library/{itemID}, override delete_entitlement in both modes,
+	//    and return 204 (never 404) on missing items in koboDeleteEntitlement.
+	koboSrc := readRel("internal/httpserver/kobo.go")
+	for _, want := range []string{
+		`r.Delete("/v1/library/{itemID}", s.koboDeleteEntitlement)`,
+		`resources["delete_entitlement"] = base + "/v1/library/{RevisionId}"`,
+		`w.WriteHeader(http.StatusNoContent)`,
+	} {
+		if !strings.Contains(koboSrc, want) {
+			t.Fatalf("internal/httpserver/kobo.go missing §5.11 contract %q", want)
+		}
+	}
+
+	// 2. §5.12 Self-updater 3-tier discovery isolation & zero Windows system proxy reading:
+	updaterSrc := readRel("internal/updater/updater.go")
+	for _, want := range []string{
+		`DefaultMirrorLatestURL        = "https://malpha.cc/releases/latest.json"`,
+		`func isAllowedMirrorURL(`,
+		`func isAllowedUpdateURL(`,
+	} {
+		if !strings.Contains(updaterSrc, want) {
+			t.Fatalf("internal/updater/updater.go missing §5.12 contract %q", want)
+		}
+	}
+	for _, forbidden := range []string{"golang.org/x/sys/windows/registry", "Internet Settings", "WinHttpGetIEProxyConfigForCurrentUser", "ProxyFromEnvironment"} {
+		if strings.Contains(updaterSrc, forbidden) {
+			t.Fatalf("internal/updater/updater.go must not read OS/env system proxy via %q (§5.12)", forbidden)
+		}
+	}
+	// Ensure malpha.cc is never added into isAllowedUpdateURL download host whitelist.
+	fset := token.NewFileSet()
+	updAST, err := parser.ParseFile(fset, filepath.Join(repoRoot, "internal", "updater", "updater.go"), updaterSrc, 0)
+	if err != nil {
+		t.Fatalf("parse updater.go: %v", err)
+	}
+	for _, decl := range updAST.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "isAllowedUpdateURL" || fn.Body == nil {
+			continue
+		}
+		start := fset.Position(fn.Body.Pos()).Offset
+		end := fset.Position(fn.Body.End()).Offset
+		if start >= 0 && end > start && end <= len(updaterSrc) {
+			if strings.Contains(strings.ToLower(updaterSrc[start:end]), "malpha.cc") {
+				t.Fatal("isAllowedUpdateURL must never whitelist malpha.cc for binary/checksum downloads (§5.12)")
+			}
+		}
+	}
+
+	// 3. §5.13 Sweep prefs & schedules strict decoupling + WithTx + zero REPLACE INTO:
+	sweepPrefsSrc := readRel("internal/database/sweep_prefs.go")
+	if !strings.Contains(sweepPrefsSrc, "s.WithTx(") || !strings.Contains(sweepPrefsSrc, "ON CONFLICT(library_id) DO UPDATE") {
+		t.Fatal("internal/database/sweep_prefs.go must use Store.WithTx and ON CONFLICT DO UPDATE (§5.13)")
+	}
+	if strings.Contains(sweepPrefsSrc, "library_schedules") || strings.Contains(strings.ToUpper(sweepPrefsSrc), "REPLACE INTO") {
+		t.Fatal("internal/database/sweep_prefs.go must remain decoupled from library_schedules and forbid REPLACE INTO (§5.13)")
+	}
+	schedulesSrc := readRel("internal/database/schedules.go")
+	if strings.Contains(schedulesSrc, "library_sweep_prefs") {
+		t.Fatal("internal/database/schedules.go must remain decoupled from library_sweep_prefs (§5.13)")
+	}
+
+	// 4. §5.13 Mixed union cover extraction filters by first-book winning physical layer provider:
+	batchSrc := readRel("internal/thumbnail/batch.go")
+	for _, want := range []string{
+		"StartMissingUnboundFiltered(",
+		"selectMissingUnboundFiltered(",
+		"FROM union_book_sources ubs",
+		"INDEXED BY idx_books_series_eff_number",
+		"ORDER BY ubs.priority ASC",
+	} {
+		if !strings.Contains(batchSrc, want) {
+			t.Fatalf("internal/thumbnail/batch.go missing §5.13 mixed-union filter contract %q", want)
+		}
+	}
+
+	// 5. §5.13 Pipeline StartSweep is decoupled from library_schedules and offline index absence does not skip Stage 4 covers:
+	pipeSrc := readRel("internal/pipeline/manager.go")
+	for _, want := range []string{
+		"func (m *Manager) StartSweep(",
+		"sweepCoverApplicability(",
+		"runAndWaitCoverFiltered(",
+	} {
+		if !strings.Contains(pipeSrc, want) {
+			t.Fatalf("internal/pipeline/manager.go missing §5.13 sweep contract %q", want)
+		}
+	}
+
+	// 6. §6.9 Bubble Worker single-inference timeout stays locked at 6000ms:
+	bubbleSvcSrc := readRel("web/reader/host/BubbleDetectionService.ts")
+	if !strings.Contains(bubbleSvcSrc, "const STICKER_WORKER_TIMEOUT_MS = 6000;") {
+		t.Fatal("web/reader/host/BubbleDetectionService.ts must define STICKER_WORKER_TIMEOUT_MS = 6000 (§6.9)")
+	}
+
+	// 7. docs/INVARIANTS.md must document §5.11, §5.12, §5.13, and STICKER_WORKER_TIMEOUT_MS = 6000.
+	invText := readRel("docs/INVARIANTS.md")
+	for _, needle := range []string{"### 5.11", "### 5.12", "### 5.13", "STICKER_WORKER_TIMEOUT_MS = 6000"} {
+		if !strings.Contains(invText, needle) {
+			t.Fatalf("docs/INVARIANTS.md missing required Wave A/B invariant documentation %q", needle)
+		}
+	}
+}

@@ -4775,19 +4775,35 @@ table.data-table .btn {
   display: none;
 }
 
+.lib-more-menu > summary.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .lib-more-panel {
   position: absolute;
-  z-index: 2;
+  z-index: 6;
   top: calc(100% + 5px);
   left: 0;
   display: grid;
   gap: 6px;
-  min-width: max-content;
+  min-width: 196px;
+  max-width: min(300px, calc(100vw - 32px));
   padding: 8px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-card);
   box-shadow: var(--shadow);
+}
+
+.lib-more-panel .btn-sm {
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  height: auto;
+  min-height: 30px;
+  line-height: 1.35;
+  padding: 5px 10px;
 }
 
 #extmeta-export-card > summary,
