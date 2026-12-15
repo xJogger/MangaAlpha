@@ -243,6 +243,9 @@ if [[ "${WITH_ANDROID}" -eq 1 && "${WEB_ONLY}" -eq 0 ]]; then
       "--corpus-dir" "${CORPUS_DIR}"
       "--out-dir" "${android_out}"
     )
+    if [[ -n "${SERVER_BIN}" ]]; then
+      android_cmd+=("--server-bin" "${SERVER_BIN}")
+    fi
     if [[ "${REQUIRE_CORPUS}" -eq 1 ]]; then
       android_cmd+=("--require-corpus")
     fi
@@ -279,7 +282,7 @@ done
 
 echo ""
 echo "Generated artifacts:"
-find "${OUT_DIR}" -maxdepth 2 -type f \( -name 'contact_sheet_part*.png' -o -name 'results.json' -o -name 'REAL_BUBBLE_SUMMARY.md' -o -name '*.json' -o -name '*.md' \) | sort | sed 's/^/  /' || true
+find "${OUT_DIR}" -maxdepth 2 -type f \( -name 'contact_sheet_part*.png' -o -name 'android_emu_sheet.png' -o -name 'results.json' -o -name 'REAL_BUBBLE_SUMMARY.md' -o -name '*.json' -o -name '*.md' \) | sort | sed 's/^/  /' || true
 echo "==========================================================="
 
 exit "${OVERALL_RC}"

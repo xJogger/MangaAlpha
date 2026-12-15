@@ -686,17 +686,14 @@ def dispatch_desktop_right_click(
     alt = f"Page #{page_num}"
     page.evaluate(
         """() => {
-            window.__rbCtxProbe = { fired: false, defaultPrevented: false };
+            window.__rbCtxEvent = null;
             if (window.__rbCtxListener) {
-                window.removeEventListener('contextmenu', window.__rbCtxListener, false);
+                window.removeEventListener('contextmenu', window.__rbCtxListener, true);
             }
             window.__rbCtxListener = (ev) => {
-                window.__rbCtxProbe = {
-                    fired: true,
-                    defaultPrevented: Boolean(ev.defaultPrevented),
-                };
+                window.__rbCtxEvent = ev;
             };
-            window.addEventListener('contextmenu', window.__rbCtxListener, false);
+            window.addEventListener('contextmenu', window.__rbCtxListener, true);
         }"""
     )
     page.mouse.click(cx, cy, button="right")
@@ -704,7 +701,10 @@ def dispatch_desktop_right_click(
 
     probe = page.evaluate(
         """({ alt, x, y }) => {
-            let res = window.__rbCtxProbe || { fired: false, defaultPrevented: false };
+            const captured = window.__rbCtxEvent;
+            let res = captured
+                ? { fired: true, defaultPrevented: Boolean(captured.defaultPrevented) }
+                : { fired: false, defaultPrevented: false };
             if (!res.fired) {
                 const img = document.querySelector(`img[data-reader-page-image="true"][alt="${alt}"]`);
                 const target = img || document.elementFromPoint(x, y) || document.body;
@@ -725,9 +725,10 @@ def dispatch_desktop_right_click(
                 };
             }
             if (window.__rbCtxListener) {
-                window.removeEventListener('contextmenu', window.__rbCtxListener, false);
+                window.removeEventListener('contextmenu', window.__rbCtxListener, true);
                 delete window.__rbCtxListener;
             }
+            delete window.__rbCtxEvent;
             return res;
         }""",
         {"alt": alt, "x": cx, "y": cy},
