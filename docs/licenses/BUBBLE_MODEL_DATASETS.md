@@ -3,10 +3,10 @@
 MangaAlpha's built-in **Natural In-Place Speech Bubble Sticker Zoom** feature ships an independently trained, compact neural segmentation weight file:
 
 - **Model artifact**: `web/reader/public/models/bubble_micro_unet_v2.mabm` (and standard Android edition asset)
-- **Architecture**: `BubbleMicroUNet v3` (`arch=3`, `256×256×4` input with 8-connected cavity-flood + enclosed-kanji escape + dual-scale tap prior, `c=(24,40,96,192,256)` encoder/decoder with `nBot=4 d=(1,2,4,6)` dilated bottleneck, `cr=32 d=(1,2)` full-res refinement, and dual heads `outChannels=2`: `probSticker` + `probOwnRim`)
-- **Artifact footprint**: `1,082,392` bytes (`1,057.0 KiB` / `1.03 MiB`, Brotli `~935.1 KiB`, FP16 weights + FP32 biases, IEEE CRC32 `0xf54ba999`)
+- **Architecture**: `BubbleMicroUNet v4` (`arch=4`, `384×384×5` input with 8-connected cavity-flood + enclosed-kanji escape + corner-safe geodesic channel `ch4`, asymmetric `S/16` `(20,32,64,128 -> 320)` encoder/decoder with `nBot=3 d=(1,2,4)` dilated bottleneck + `TinyBottleneckMHSA` `dAttn=64 / 4 heads / 2D SinCos PosEmbed`, `cr=24 d=(1,2)` full-res refinement, and 3 heads `outChannels=3`: `probSticker` + `probOwnRim` + `probNeckWall`, distilled from an offline 89M ConvNeXt-V2-Base 512px Teacher via 3-Gate anti-hallucination filtering)
+- **Artifact footprint**: `588,078` bytes (`574.3 KiB`, Brotli `523.3 KiB`, W8A32 per-output-channel symmetric INT8 weights + FP16 scales + FP32 biases, IEEE CRC32 `0xb4be240a`)
 
-> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained `1.03 MiB` neural network parameter file (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
+> **Zero Dataset Redistribution Notice**: MangaAlpha distributes **only** the independently trained `574.3 KiB` neural network parameter file (`.mabm`). **No** manga page images, cropped panels, or original dataset annotations are bundled, mirrored, or redistributed in this repository or in any release artifact.
 
 ---
 

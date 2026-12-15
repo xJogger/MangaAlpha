@@ -874,32 +874,59 @@ static bool parseJsonHexU32AfterKey(const char* json, const char* key, uint32_t*
     return true;
 }
 
-static bool buildAnalyticGoldenInput256(float* inp4x256x256) {
+static bool buildAnalyticGoldenInputForModel(uint32_t size, uint32_t inChannels, float* inpOut) {
+    const int32_t S = static_cast<int32_t>(size);
+    const float sRatio = static_cast<float>(S) / 256.0f;
+    const float cx = 128.0f * sRatio;
+    const float cy = 124.0f * sRatio;
+    const float rx = 72.0f * sRatio;
+    const float ry = 92.0f * sRatio;
+    const float col0a = 106.0f * sRatio;
+    const float col0b = 114.0f * sRatio;
+    const float col1a = 138.0f * sRatio;
+    const float col1b = 146.0f * sRatio;
+    const float sy0 = 74.0f * sRatio;
+    const float sy1 = 172.0f * sRatio;
+    const int32_t dashPeriod = static_cast<int32_t>(floorf(14.0f * sRatio + 0.5f));
+    const int32_t dashOn = static_cast<int32_t>(floorf(10.0f * sRatio + 0.5f));
+
     TestImage rgbaGolden;
-    if (!rgbaGolden.init(256, 256, 255)) return false;
-    for (int32_t y = 0; y < 256; ++y) {
+    if (!rgbaGolden.init(S, S, 255)) return false;
+    for (int32_t y = 0; y < S; ++y) {
         const float yf = static_cast<float>(y);
-        const float dyEll = (yf - 124.0f) / 92.0f;
-        for (int32_t x = 0; x < 256; ++x) {
+        const float dyEll = (yf - cy) / ry;
+        for (int32_t x = 0; x < S; ++x) {
             const float xf = static_cast<float>(x);
-            const float dxEll = (xf - 128.0f) / 72.0f;
+            const float dxEll = (xf - cx) / rx;
             const float dist2 = dxEll * dxEll + dyEll * dyEll;
             uint8_t val = 255u;
             if (dist2 >= 0.94f && dist2 <= 1.06f) {
                 val = 0u;
             }
-            const bool inStrokeCol = ((x >= 106 && x <= 114) || (x >= 138 && x <= 146));
-            if (inStrokeCol && y >= 74 && y <= 172 && ((y - 74) % 14) < 10) {
+            const bool inStrokeCol = ((xf >= col0a && xf <= col0b) || (xf >= col1a && xf <= col1b));
+            if (inStrokeCol && yf >= sy0 && yf <= sy1 && ((static_cast<int32_t>(yf - sy0)) % dashPeriod) < dashOn) {
                 val = 20u;
             }
             rgbaGolden.setPixel(x, y, val, val, val, 255u);
         }
     }
-    return bubbleBuildMicroUNetInputRgba256(
-               rgbaGolden.rgba, rgbaGolden.stride, 128.0f, 124.0f, 0u, inp4x256x256) == BUBBLE_STATUS_OK;
+    if (inChannels == 5u) {
+        return bubbleBuildMicroUNetInputRgbaV4(
+                   rgbaGolden.rgba, rgbaGolden.stride, S, cx, cy, 0u, 5u, inpOut) == BUBBLE_STATUS_OK;
+    }
+    if (size == 256u) {
+        return bubbleBuildMicroUNetInputRgba256(
+                   rgbaGolden.rgba, rgbaGolden.stride, cx, cy, 0u, inpOut) == BUBBLE_STATUS_OK;
+    }
+    return bubbleBuildMicroUNetInputRgbaV4(
+               rgbaGolden.rgba, rgbaGolden.stride, S, cx, cy, 0u, inChannels, inpOut) == BUBBLE_STATUS_OK;
 }
 
-// 16. BubbleMicroUNet .mabm v2/v2.2 golden parity + Guided Filter golden parity
+static bool buildAnalyticGoldenInput256(float* inp4x256x256) {
+    return buildAnalyticGoldenInputForModel(256u, 4u, inp4x256x256);
+}
+
+// 16. BubbleMicroUNet .mabm v2/v3/v4 golden parity (all 3 heads <= 1 LSB) + Guided Filter golden parity (0 LSB)
 static bool testMicroUNetAndGuidedFilterGoldenParity() {
     static const char* kMabmPaths[] = {
         "android/app/src/standard/assets/bubble_micro_unet_v2.mabm",
@@ -929,9 +956,11 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     uint32_t expectedCrc32 = 0u;
     uint8_t expectedGrid16[256];
     uint8_t expectedRimGrid16[256];
+    uint8_t expectedNeckGrid16[256];
     uint8_t expectedGf8[64];
     int32_t expectedFgArea = 0;
     int32_t expectedRimArea = 0;
+    int32_t expectedNeckArea = 0;
     CHECK(parseJsonIntAfterKey(goldenJson, "\"schemaVersion\"", &schemaVersion) && schemaVersion == 2,
           "expected schemaVersion == 2, got %d", schemaVersion);
     CHECK(parseJsonIntAfterKey(goldenJson, "\"modelBytes\"", &modelBytesJson) &&
@@ -946,10 +975,11 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(parseJson2DGridU8(goldenJson, "\"expectedGrid8x8U8\"", 8, 8, expectedGf8),
           "failed to parse expectedGrid8x8U8");
 
+    const bool isV4Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v4\"") != nullptr);
     const bool isV3Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v3\"") != nullptr);
     const bool isV22Golden = (strstr(goldenJson, "\"analytic_oval_strokes_v2_2\"") != nullptr);
-    CHECK(isV3Golden || isV22Golden,
-          "expected analytic_oval_strokes_v3 or analytic_oval_strokes_v2_2 golden fixture");
+    CHECK(isV4Golden || isV3Golden || isV22Golden,
+          "expected analytic_oval_strokes_v4/v3/v2_2 golden fixture");
 
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
@@ -960,47 +990,80 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
     CHECK(loadSt == BUBBLE_STATUS_OK, "model load failed: %d", loadSt);
     CHECK(model.loaded == 1u && model.crc32 == expectedCrc32,
           "unexpected CRC32 0x%08x (expected 0x%08x)", model.crc32, expectedCrc32);
-    CHECK(model.inputSize == 256u, "expected 256x256 golden model, got %u", model.inputSize);
+    const uint32_t S = model.inputSize;
+    const size_t hw = static_cast<size_t>(S) * static_cast<size_t>(S);
+    const uint32_t inCh = model.inChannels;
+    CHECK(S == 256u || S == 320u || S == 384u, "unexpected golden inputSize %u", S);
     const bool expectDualRim = (model.outChannels >= 2u);
+    const bool expectTripleNeck = (model.outChannels >= 3u);
     if (expectDualRim) {
         CHECK(parseJson2DGridU8(goldenJson, "\"expectedRimGrid16x16U8\"", 16, 16, expectedRimGrid16),
-              "failed to parse expectedRimGrid16x16U8 for dual-head model");
+              "failed to parse expectedRimGrid16x16U8 for multi-head model");
         CHECK(parseJsonIntAfterKey(goldenJson, "\"expectedRimArea\"", &expectedRimArea),
-              "failed to parse expectedRimArea for dual-head model");
+              "failed to parse expectedRimArea for multi-head model");
+    }
+    if (expectTripleNeck) {
+        CHECK(parseJson2DGridU8(goldenJson, "\"expectedNeckGrid16x16U8\"", 16, 16, expectedNeckGrid16),
+              "failed to parse expectedNeckGrid16x16U8 for 3-head model");
+        CHECK(parseJsonIntAfterKey(goldenJson, "\"expectedNeckArea\"", &expectedNeckArea),
+              "failed to parse expectedNeckArea for 3-head model");
     }
 
-    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
-    float* prob = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    float* rimProb = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    CHECK(inp != nullptr && prob != nullptr && rimProb != nullptr, "alloc failed");
+    float* inp = static_cast<float*>(malloc(static_cast<size_t>(inCh) * hw * sizeof(float)));
+    float* prob = static_cast<float*>(malloc(hw * sizeof(float)));
+    float* rimProb = static_cast<float*>(malloc(hw * sizeof(float)));
+    float* neckProb = static_cast<float*>(malloc(hw * sizeof(float)));
+    CHECK(inp != nullptr && prob != nullptr && rimProb != nullptr && neckProb != nullptr, "alloc failed");
 
-    CHECK(buildAnalyticGoldenInput256(inp), "buildAnalyticGoldenInput256 failed");
-    const float* chT = inp + 3u * 256u * 256u;
-    CHECK(chT[124 * 256 + 128] >= 0.99f, "v3 Ch4 center tap should include cavHint (~1.0), got %.4f",
-          chT[124 * 256 + 128]);
-    CHECK(chT[8 * 256 + 8] < 0.15f, "v3 Ch4 outer corner should not receive cavHint, got %.4f",
-          chT[8 * 256 + 8]);
+    CHECK(buildAnalyticGoldenInputForModel(S, inCh, inp), "buildAnalyticGoldenInputForModel failed");
+    const float* chT = inp + 3u * hw;
+    const int32_t cxI = static_cast<int32_t>(floorf(128.0f * (static_cast<float>(S) / 256.0f) + 0.5f));
+    const int32_t cyI = static_cast<int32_t>(floorf(124.0f * (static_cast<float>(S) / 256.0f) + 0.5f));
+    CHECK(chT[static_cast<size_t>(cyI) * S + static_cast<size_t>(cxI)] >= 0.99f,
+          "Ch3 center tap should include cavHint (~1.0), got %.4f",
+          chT[static_cast<size_t>(cyI) * S + static_cast<size_t>(cxI)]);
+    CHECK(chT[8u * S + 8u] < 0.15f, "Ch3 outer corner should not receive cavHint, got %.4f",
+          chT[8u * S + 8u]);
+    if (inCh == 5u) {
+        const float* ch4 = inp + 4u * hw;
+        CHECK(ch4[static_cast<size_t>(cyI) * S + static_cast<size_t>(cxI)] >= 0.999f,
+              "Ch4 geodesic at tap must equal 1.0, got %.4f",
+              ch4[static_cast<size_t>(cyI) * S + static_cast<size_t>(cxI)]);
+        CHECK(ch4[8u * S + 8u] < 0.25f, "Ch4 geodesic outside oval border must decay strongly, got %.4f",
+              ch4[8u * S + 8u]);
+    }
 
     const double t0 = nowMs();
-    const BubbleStatusC fwdSt = bubbleMicroUNetForwardDual(
-        &model, &arena, inp, prob, rimProb, nullptr, nullptr, nullptr, 0);
+    const BubbleStatusC fwdSt = bubbleMicroUNetForwardV4(
+        &model, &arena, inp, prob,
+        expectDualRim ? rimProb : nullptr,
+        expectTripleNeck ? neckProb : nullptr,
+        nullptr, nullptr, nullptr, 0);
     const double dtMs = nowMs() - t0;
     CHECK(fwdSt == BUBBLE_STATUS_OK, "forward pass failed: %d", fwdSt);
 
-    for (size_t i = 0u; i < 256u * 256u; ++i) {
+    for (size_t i = 0u; i < hw; ++i) {
         CHECK(isfinite(prob[i]) && prob[i] >= 0.0f && prob[i] <= 1.0f,
               "non-finite or out-of-range forward output at %zu: %.6f", i, prob[i]);
-        CHECK(isfinite(rimProb[i]) && rimProb[i] >= 0.0f && rimProb[i] <= 1.0f,
-              "non-finite or out-of-range rim output at %zu: %.6f", i, rimProb[i]);
+        if (expectDualRim) {
+            CHECK(isfinite(rimProb[i]) && rimProb[i] >= 0.0f && rimProb[i] <= 1.0f,
+                  "non-finite or out-of-range rim output at %zu: %.6f", i, rimProb[i]);
+        }
+        if (expectTripleNeck) {
+            CHECK(isfinite(neckProb[i]) && neckProb[i] >= 0.0f && neckProb[i] <= 1.0f,
+                  "non-finite or out-of-range neck output at %zu: %.6f", i, neckProb[i]);
+        }
     }
 
     {
+        const int32_t stride16 = static_cast<int32_t>(S / 16u);
+        const int32_t off16 = stride16 / 2;
         int32_t maxAbsDiff = 0;
         int32_t inter16 = 0;
         int32_t union16 = 0;
         for (int32_t r = 0; r < 16; ++r) {
             for (int32_t c = 0; c < 16; ++c) {
-                const float p = prob[(8 + r * 16) * 256 + (8 + c * 16)];
+                const float p = prob[static_cast<size_t>(off16 + r * stride16) * S + static_cast<size_t>(off16 + c * stride16)];
                 const int32_t actualU8 = static_cast<int32_t>(floorf(p * 255.0f + 0.5f));
                 const int32_t expU8 = static_cast<int32_t>(expectedGrid16[r * 16 + c]);
                 const int32_t diff = abs(actualU8 - expU8);
@@ -1014,14 +1077,14 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
         const double gridIou = union16 > 0 ? static_cast<double>(inter16) / static_cast<double>(union16) : 0.0;
 
         int32_t fgArea = 0;
-        for (size_t i = 0u; i < 256u * 256u; ++i) {
+        for (size_t i = 0u; i < hw; ++i) {
             if (prob[i] >= 0.5f) ++fgArea;
         }
         const int32_t areaDelta = abs(fgArea - expectedFgArea);
-        const double areaRatio = 1.0 - static_cast<double>(areaDelta) / static_cast<double>(expectedFgArea);
+        const double areaRatio = expectedFgArea > 0 ? (1.0 - static_cast<double>(areaDelta) / static_cast<double>(expectedFgArea)) : 1.0;
 
-        printf("  [GOLDEN] BubbleMicroUNet arch=%u outCh=%u: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
-               model.archId, model.outChannels, maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
+        printf("  [GOLDEN] BubbleMicroUNet arch=%u S=%u inCh=%u outCh=%u quant=%u: maxAbsErr=%d LSB, grid16_IoU=%.6f, fgArea=%d (expected=%d, match=%.6f), time=%.2f ms\n",
+               model.archId, S, inCh, model.outChannels, model.quantMode, maxAbsDiff, gridIou, fgArea, expectedFgArea, areaRatio, dtMs);
 
         CHECK(maxAbsDiff <= 1, "BubbleMicroUNet sticker maxAbsDiff=%d > 1 LSB", maxAbsDiff);
         CHECK(gridIou >= 0.999, "BubbleMicroUNet sticker binary IoU=%.6f < 0.999", gridIou);
@@ -1032,14 +1095,14 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
             int32_t rimArea = 0;
             for (int32_t r = 0; r < 16; ++r) {
                 for (int32_t c = 0; c < 16; ++c) {
-                    const float p = rimProb[(8 + r * 16) * 256 + (8 + c * 16)];
+                    const float p = rimProb[static_cast<size_t>(off16 + r * stride16) * S + static_cast<size_t>(off16 + c * stride16)];
                     const int32_t actualU8 = static_cast<int32_t>(floorf(p * 255.0f + 0.5f));
                     const int32_t expU8 = static_cast<int32_t>(expectedRimGrid16[r * 16 + c]);
                     const int32_t diff = abs(actualU8 - expU8);
                     if (diff > rimMaxAbsDiff) rimMaxAbsDiff = diff;
                 }
             }
-            for (size_t i = 0u; i < 256u * 256u; ++i) {
+            for (size_t i = 0u; i < hw; ++i) {
                 if (rimProb[i] >= 0.5f) ++rimArea;
             }
             const int32_t rimAreaDelta = abs(rimArea - expectedRimArea);
@@ -1049,7 +1112,30 @@ static bool testMicroUNetAndGuidedFilterGoldenParity() {
             CHECK(rimAreaDelta <= 4, "BubbleMicroUNet rimArea drift=%d > 4 (got %d vs expected %d)",
                   rimAreaDelta, rimArea, expectedRimArea);
         }
+        if (expectTripleNeck) {
+            int32_t neckMaxAbsDiff = 0;
+            int32_t neckArea = 0;
+            for (int32_t r = 0; r < 16; ++r) {
+                for (int32_t c = 0; c < 16; ++c) {
+                    const float p = neckProb[static_cast<size_t>(off16 + r * stride16) * S + static_cast<size_t>(off16 + c * stride16)];
+                    const int32_t actualU8 = static_cast<int32_t>(floorf(p * 255.0f + 0.5f));
+                    const int32_t expU8 = static_cast<int32_t>(expectedNeckGrid16[r * 16 + c]);
+                    const int32_t diff = abs(actualU8 - expU8);
+                    if (diff > neckMaxAbsDiff) neckMaxAbsDiff = diff;
+                }
+            }
+            for (size_t i = 0u; i < hw; ++i) {
+                if (neckProb[i] >= 0.5f) ++neckArea;
+            }
+            const int32_t neckAreaDelta = abs(neckArea - expectedNeckArea);
+            printf("  [GOLDEN] BubbleMicroUNet Ch2 neck_wall: maxAbsErr=%d LSB, neckArea=%d (expected=%d)\n",
+                   neckMaxAbsDiff, neckArea, expectedNeckArea);
+            CHECK(neckMaxAbsDiff <= 1, "BubbleMicroUNet neck_wall maxAbsDiff=%d > 1 LSB", neckMaxAbsDiff);
+            CHECK(neckAreaDelta <= 4, "BubbleMicroUNet neckArea drift=%d > 4 (got %d vs expected %d)",
+                  neckAreaDelta, neckArea, expectedNeckArea);
+        }
     }
+    free(neckProb);
 
     // Fast Guided Filter golden fixture (64x64, r=4, eps=1e-3 -> 8x8 checkpoints)
     float gfGuide[64 * 64];
@@ -1140,8 +1226,9 @@ static bool testMabmSafetyValidationAndEpochCancel() {
 
     // Valid load then test epoch cooperative cancellation
     CHECK(bubbleMicroUNetModelLoad(&model, validBytes, mabmSize) == BUBBLE_STATUS_OK, "valid load failed");
-    float* inp = static_cast<float*>(calloc(4u * 256u * 256u, sizeof(float)));
-    float* prob = static_cast<float*>(calloc(256u * 256u, sizeof(float)));
+    const size_t cHw = static_cast<size_t>(model.inputSize) * static_cast<size_t>(model.inputSize);
+    float* inp = static_cast<float*>(calloc(static_cast<size_t>(model.inChannels) * cHw, sizeof(float)));
+    float* prob = static_cast<float*>(calloc(cHw, sizeof(float)));
     CHECK(inp != nullptr && prob != nullptr, "alloc failed");
 
     BubbleMicroUNetArenaC arena;
@@ -1149,11 +1236,11 @@ static bool testMabmSafetyValidationAndEpochCancel() {
     CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena ensure failed");
 
     int32_t epoch = 42;
-    CHECK(bubbleMicroUNetForward(&model, &arena, inp, prob, nullptr, nullptr, &epoch, 41) == BUBBLE_STATUS_CANCELED,
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, inp, prob, nullptr, nullptr, nullptr, nullptr, &epoch, 41) == BUBBLE_STATUS_CANCELED,
           "mismatched activeEpoch must immediately cancel");
 
     CancelState mid = {0, 6, 0.0};
-    const BubbleStatusC midSt = bubbleMicroUNetForward(&model, &arena, inp, prob, cancelCallback, &mid, &epoch, 42);
+    const BubbleStatusC midSt = bubbleMicroUNetForwardV4(&model, &arena, inp, prob, nullptr, nullptr, cancelCallback, &mid, &epoch, 42);
     const double cancelLatencyMs = nowMs() - mid.cancelTimestampMs;
     printf("  [INFO] UNet mid-flight cancel latency = %.4f ms (triggered at check #%d)\n",
            cancelLatencyMs, mid.calls);
@@ -1683,11 +1770,12 @@ static bool testArenaRepeatedInitForwardFreeZeroLeaks() {
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "model load failed");
 
-    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
-    float* prob0 = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    float* probCur = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
+    const size_t aHw = static_cast<size_t>(model.inputSize) * static_cast<size_t>(model.inputSize);
+    float* inp = static_cast<float*>(malloc(static_cast<size_t>(model.inChannels) * aHw * sizeof(float)));
+    float* prob0 = static_cast<float*>(malloc(aHw * sizeof(float)));
+    float* probCur = static_cast<float*>(malloc(aHw * sizeof(float)));
     CHECK(inp != nullptr && prob0 != nullptr && probCur != nullptr, "alloc failed");
-    CHECK(buildAnalyticGoldenInput256(inp), "buildAnalyticGoldenInput256 failed");
+    CHECK(buildAnalyticGoldenInputForModel(model.inputSize, model.inChannels, inp), "buildAnalyticGoldenInputForModel failed");
 
     BubbleMicroUNetArenaC arena;
     bubbleMicroUNetArenaInit(&arena);
@@ -1696,10 +1784,10 @@ static bool testArenaRepeatedInitForwardFreeZeroLeaks() {
         CHECK(arena.allocated == 1u && arena.bufSkip != nullptr && arena.workA != nullptr && arena.workB != nullptr,
               "round %d arena pointers invalid", round);
         float* dst = (round == 0) ? prob0 : probCur;
-        CHECK(bubbleMicroUNetForward(&model, &arena, inp, dst, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, inp, dst, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
               "round %d forward failed", round);
         if (round > 0) {
-            CHECK(memcmp(prob0, probCur, 256u * 256u * sizeof(float)) == 0,
+            CHECK(memcmp(prob0, probCur, aHw * sizeof(float)) == 0,
                   "round %d output drifted after arena free/realloc", round);
         }
         bubbleMicroUNetArenaFree(&arena);
@@ -2093,70 +2181,90 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     BubbleMicroUNetModelC model;
     bubbleMicroUNetModelInit(&model);
     CHECK(bubbleMicroUNetModelLoad(&model, mabmBytes, mabmSize) == BUBBLE_STATUS_OK, "1A model load failed");
-    CHECK(model.loaded == 1u && model.archId == 3u && model.outChannels == 2u && model.crc32 == 0xf54ba999u,
-          "v3 Track-B arch=3 dual-head CRC32 must match 0xf54ba999");
+    CHECK(model.loaded == 1u && model.archId == 4u && model.inputSize == 384u &&
+              model.inChannels == 5u && model.outChannels == 3u && model.quantMode == 1u &&
+              model.crc32 == 0xb4be240au,
+          "v4 BubbleMicroUNet arch=4 W8A32 3-head CRC32 must match 0xb4be240a");
     free(mabmBytes);
 
-    float* inp = static_cast<float*>(malloc(4u * 256u * 256u * sizeof(float)));
-    float* unetProb = static_cast<float*>(malloc(256u * 256u * sizeof(float)));
-    CHECK(inp != nullptr && unetProb != nullptr, "1A alloc failed");
-    CHECK(bubbleBuildMicroUNetInputRgba256(roi.rgba, roi.stride, 106.0f, 128.0f, 0u, inp) == BUBBLE_STATUS_OK,
-          "1A build input failed");
-    CHECK(bubbleMicroUNetForward(&model, nullptr, inp, unetProb, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
-          "1A U-Net forward failed");
+    const int32_t mS = static_cast<int32_t>(model.inputSize);
+    const size_t mHw = static_cast<size_t>(mS) * static_cast<size_t>(mS);
+    const int32_t mValidX0 = (kValidX0 * mS) / 256;
+    TestImage roiModel;
+    CHECK(roiModel.init(mS, mS, 255), "1A model ROI init failed");
+    roiModel.fillRect(0, 0, mValidX0, mS, 255);
+    roiModel.ellipse((106 * mS) / 256, (128 * mS) / 256, (44 * mS) / 256, (66 * mS) / 256, 255, 0);
+    roiModel.ellipse((106 * mS) / 256, (128 * mS) / 256, (44 * mS) / 256, (66 * mS) / 256, 12, (4 * mS) / 256);
+    roiModel.fillRect(0, 0, mValidX0, mS, 255);
+    roiModel.drawText((106 * mS) / 256, (128 * mS) / 256, 3, 3, (12 * mS) / 256, (8 * mS) / 256, (10 * mS) / 256, (5 * mS) / 256, (5 * mS) / 256);
+
+    float* inp = static_cast<float*>(malloc(static_cast<size_t>(model.inChannels) * mHw * sizeof(float)));
+    float* unetProb = static_cast<float*>(malloc(mHw * sizeof(float)));
+    float* unetRim = static_cast<float*>(malloc(mHw * sizeof(float)));
+    float* unetNeck = static_cast<float*>(malloc(mHw * sizeof(float)));
+    CHECK(inp != nullptr && unetProb != nullptr && unetRim != nullptr && unetNeck != nullptr, "1A alloc failed");
+    const float tapXModel = 106.0f * (static_cast<float>(mS) / 256.0f);
+    const float tapYModel = 128.0f * (static_cast<float>(mS) / 256.0f);
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(roiModel.rgba, roiModel.stride, mS, tapXModel, tapYModel, 0u, model.inChannels, inp) == BUBBLE_STATUS_OK,
+          "1A build input v4 failed");
+    CHECK(bubbleMicroUNetForwardV4(&model, nullptr, inp, unetProb, unetRim, unetNeck, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "1A U-Net v4 forward failed");
     free(inp);
     bubbleMicroUNetModelFree(&model);
 
-    // Explicitly inject synthetic off-page bleed in x < 64 to prove Stage-3 pre-clipping hard-zeroes it.
-    for (int32_t y = 52; y <= 204; ++y) {
-        for (int32_t x = 16; x < kValidX0; ++x) {
-            unetProb[y * 256 + x] = 0.94f;
+    // Explicitly inject synthetic off-page bleed in x < mValidX0 to prove Stage-3 pre-clipping hard-zeroes it.
+    for (int32_t y = (52 * mS) / 256; y <= (204 * mS) / 256; ++y) {
+        for (int32_t x = (16 * mS) / 256; x < mValidX0; ++x) {
+            unetProb[static_cast<size_t>(y) * mS + static_cast<size_t>(x)] = 0.94f;
         }
     }
     BubbleMaskBoundsC unetBounds{};
-    const BubbleStatusC unetSt = extractTightBubbleBoundsWithBarrier256Clipped(
-        unetProb, roi.rgba, roi.stride, 0u, 2u,
-        106.0f, 128.0f, 0.45f, 3, 1u,
-        kValidX0, 0, 256, 256, &unetBounds);
-    CHECK(unetSt == BUBBLE_STATUS_OK, "1A U-Net Stage-3 clipped extraction failed: %d", unetSt);
-    CHECK(unetBounds.minX >= kValidX0 && unetBounds.maxX <= 172,
+    const BubbleStatusC unetSt = extractTightBubbleBoundsWithBarrierV4(
+        unetProb, unetRim, unetNeck, mS,
+        roiModel.rgba, roiModel.stride, 0u, 2u,
+        tapXModel, tapYModel, 0.45f, 3, 1u,
+        mValidX0, 0, mS, mS, &unetBounds);
+    CHECK(unetSt == BUBBLE_STATUS_OK, "1A U-Net v4 Stage-3 clipped extraction failed: %d", unetSt);
+    CHECK(unetBounds.minX >= mValidX0 && unetBounds.maxX <= (172 * mS) / 256,
           "1A U-Net bounds out of physical page: [%d..%d]", unetBounds.minX, unetBounds.maxX);
-    for (int32_t y = 0; y < 256; ++y) {
-        for (int32_t x = 0; x < kValidX0; ++x) {
-            CHECK(unetProb[y * 256 + x] == 0.0f,
-                  "1A U-Net off-page mask leaked at (%d,%d): %.4f", x, y, unetProb[y * 256 + x]);
+    for (int32_t y = 0; y < mS; ++y) {
+        for (int32_t x = 0; x < mValidX0; ++x) {
+            CHECK(unetProb[static_cast<size_t>(y) * mS + static_cast<size_t>(x)] == 0.0f,
+                  "1A U-Net off-page mask leaked at (%d,%d): %.4f", x, y, unetProb[static_cast<size_t>(y) * mS + static_cast<size_t>(x)]);
         }
     }
 
     // Verify Stage-4 Guided Filter clipped cutout never bleeds off-page white padding into foreground alpha.
     TestImage fgCutout;
     TestImage shadowCutout;
-    CHECK(fgCutout.init(256, 256, 240) && shadowCutout.init(256, 256, 0), "1A cutout init failed");
-    memcpy(fgCutout.rgba, roi.rgba, static_cast<size_t>(roi.stride) * 256u);
-    CHECK(applyGuidedStickerCutoutRgbaClipped(
-              roi.rgba, roi.stride,
+    CHECK(fgCutout.init(mS, mS, 240) && shadowCutout.init(mS, mS, 0), "1A cutout init failed");
+    memcpy(fgCutout.rgba, roiModel.rgba, static_cast<size_t>(roiModel.stride) * static_cast<size_t>(mS));
+    CHECK(applyGuidedStickerCutoutRgbaDualClipped(
+              roiModel.rgba, roiModel.stride,
               fgCutout.rgba, fgCutout.stride,
               shadowCutout.rgba, shadowCutout.stride,
-              256, 256,
-              unetProb,
-              0.0f, 0.0f, 256.0f, 256.0f,
+              mS, mS,
+              unetProb, unetRim, mS,
+              0.0f, 0.0f, static_cast<float>(mS), static_cast<float>(mS),
               8, 5, 4, 4, 2,
               0u, unetBounds.isDarkBubble,
-              kValidX0, 0, 256, 256,
+              mValidX0, 0, mS, mS,
               nullptr, nullptr) == BUBBLE_STATUS_OK,
-          "1A applyGuidedStickerCutoutRgbaClipped failed");
-    for (int32_t y = 0; y < 256; ++y) {
+          "1A applyGuidedStickerCutoutRgbaDualClipped failed");
+    for (int32_t y = 0; y < mS; ++y) {
         const uint8_t* row = fgCutout.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgCutout.stride);
-        for (int32_t x = 0; x < kValidX0; ++x) {
+        for (int32_t x = 0; x < mValidX0; ++x) {
             const uint8_t* px = row + static_cast<size_t>(x) * 4u;
             CHECK(px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 0u,
                   "1A Guided cutout bled into off-page white padding at (%d,%d): (%u,%u,%u,%u)",
                   x, y, px[0], px[1], px[2], px[3]);
         }
     }
-    CHECK(fgCutout.rgba[128 * fgCutout.stride + 106 * 4 + 3] == 255u,
+    CHECK(fgCutout.rgba[((128 * mS) / 256) * fgCutout.stride + ((106 * mS) / 256) * 4 + 3] == 255u,
           "1A bubble interior must stay opaque after clipped cutout");
     free(unetProb);
+    free(unetRim);
+    free(unetNeck);
 
     // Part C: E-Ink classic flood kernel must NOT flood into x < 64 off-page white padding.
     float classicProb[256 * 256];

@@ -1224,14 +1224,31 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
     }
   }
 
-  const inp = wasm.buildMicroUNetInputRgba(fixtureRgba, size, tx, ty, false);
-  const { sticker: prob, ownRim } = wasm.forwardDual(inp);
+  let prob;
+  let ownRim = null;
+  let neckWall = null;
+  if (header.archId === 4 || header.inChannels === 5) {
+    const inp5 = wasm.buildMicroUNetInputRgbaV4(fixtureRgba, size, header.inChannels, tx, ty, false);
+    const outV4 = wasm.forwardV4(inp5);
+    prob = outV4.sticker;
+    ownRim = outV4.ownRim;
+    neckWall = outV4.neckWall;
+  } else {
+    const inp = wasm.buildMicroUNetInputRgba(fixtureRgba, size, tx, ty, false);
+    const outDual = wasm.forwardDual(inp);
+    prob = outDual.sticker;
+    ownRim = outDual.ownRim;
+  }
   assert.equal(prob.length, hw);
   if (header.outChannels >= 2) {
-    assert.ok(ownRim instanceof Float32Array && ownRim.length === hw, 'dual-head arch=3 model must return ownRim Float32Array');
+    assert.ok(ownRim instanceof Float32Array && ownRim.length === hw, 'multi-head model must return ownRim Float32Array');
     assert.equal(hasOnlyFiniteValues(ownRim), true, 'ownRim output must be strictly finite');
   } else {
     assert.equal(ownRim, null, 'single-head model must return ownRim=null');
+  }
+  if (header.outChannels >= 3) {
+    assert.ok(neckWall instanceof Float32Array && neckWall.length === hw, '3-head arch=4 model must return neckWall Float32Array');
+    assert.equal(hasOnlyFiniteValues(neckWall), true, 'neckWall output must be strictly finite');
   }
   assert.equal(hasOnlyFiniteValues(prob), true, 'forward pass must output strictly finite probabilities');
   for (let i = 0; i < hw; i += 1) {
@@ -1239,11 +1256,14 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
     if (ownRim) {
       assert.ok(ownRim[i] >= 0 && ownRim[i] <= 1, `ownRim probability out of [0, 1] at ${i}: ${ownRim[i]}`);
     }
+    if (neckWall) {
+      assert.ok(neckWall[i] >= 0 && neckWall[i] <= 1, `neckWall probability out of [0, 1] at ${i}: ${neckWall[i]}`);
+    }
   }
 
   assert.ok(
-    f.kind === 'analytic_oval_strokes_v3' || f.kind === 'analytic_oval_strokes_v2_2',
-    `expected v3/v2.2 golden fixture kind, got: ${f.kind}`,
+    f.kind === 'analytic_oval_strokes_v4' || f.kind === 'analytic_oval_strokes_v3' || f.kind === 'analytic_oval_strokes_v2_2',
+    `expected v4/v3/v2.2 golden fixture kind, got: ${f.kind}`,
   );
   let maxAbsErr = 0;
   let inter = 0;
@@ -1295,6 +1315,28 @@ test('BubbleMicroUNet v2 (.mabm) via bubble_core.wasm matches golden 16x16 U-Net
     assert.ok(
       Math.abs(rimArea - f.expectedRimArea) <= 4,
       `ownRim area drift: got ${rimArea}, expected ${f.expectedRimArea}`,
+    );
+  }
+  if (neckWall && f.expectedNeckGrid16x16U8) {
+    let neckMaxAbsErr = 0;
+    let neckArea = 0;
+    for (let i = 0; i < hw; i += 1) {
+      if (neckWall[i] >= 0.5) neckArea += 1;
+    }
+    for (let gy = 0; gy < 16; gy += 1) {
+      for (let gx = 0; gx < 16; gx += 1) {
+        const y = off16 + gy * stride16;
+        const x = off16 + gx * stride16;
+        const got = Math.floor(neckWall[y * size + x] * 255.0 + 0.5);
+        const exp = f.expectedNeckGrid16x16U8[gy][gx];
+        const diff = Math.abs(got - exp);
+        if (diff > neckMaxAbsErr) neckMaxAbsErr = diff;
+      }
+    }
+    assert.ok(neckMaxAbsErr <= 1, `neckWall 16x16 grid max abs error ${neckMaxAbsErr} LSB > 1 LSB`);
+    assert.ok(
+      Math.abs(neckArea - f.expectedNeckArea) <= 4,
+      `neckWall area drift: got ${neckArea}, expected ${f.expectedNeckArea}`,
     );
   }
 
@@ -1612,9 +1654,11 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
         'P1-2: loadBubbleCoreWasmFromUrl must use cache: "default" instead of force-cache',
       );
       assert.ok(a && a === b && b === c && getLoadedBubbleModelBytes() === a);
-      assert.equal(getLoadedBubbleModelHeader()?.archId, 3);
-      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 256);
-      assert.equal(getLoadedBubbleModelHeader()?.outChannels, 2);
+      assert.equal(getLoadedBubbleModelHeader()?.archId, 4);
+      assert.equal(getLoadedBubbleModelHeader()?.inputSize, 384);
+      assert.equal(getLoadedBubbleModelHeader()?.inChannels, 5);
+      assert.equal(getLoadedBubbleModelHeader()?.outChannels, 3);
+      assert.equal(getLoadedBubbleModelHeader()?.quantMode, 1);
       assert.ok(wa && wa === wb && getLoadedBubbleWasmBytes() === wa);
       assert.equal(a.byteLength, validBuf.byteLength);
 
@@ -1968,11 +2012,13 @@ test('hoverToZoom: visualViewport.scale > 1.01 suppresses both handleHoverMove a
 });
 
 test('Rev44-P2-5: WASM rejects NaN/Infinity weights & biases, pre-composites alpha over white, and uses BT.709', async () => {
-  const { MABM_HEADER_BYTES, MABM_V2_WEIGHT_COUNT } = await typesPromise;
+  const { MABM_HEADER_BYTES, parseMabmHeader } = await typesPromise;
   const { instantiateBubbleCoreWasmFromBytes } = await wasmPromise;
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
   const raw = fs.readFileSync(MABM_PATH);
+  const rawHeader = parseMabmHeader(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+  assert.ok(rawHeader, 'shipped .mabm header must parse cleanly');
 
   const patchAndReSign = (mutate) => {
     const buf = new Uint8Array(raw.byteLength);
@@ -1984,14 +2030,17 @@ test('Rev44-P2-5: WASM rejects NaN/Infinity weights & biases, pre-composites alp
     return buf;
   };
 
-  // 1. FP16 NaN (0x7e00) & +Infinity (0x7c00) in weight section must fail even with valid CRC32.
+  // 1. FP16 NaN (0x7e00) & +Infinity (0x7c00) in FP16 scales/weight section must fail even with valid CRC32.
   const nanWeight = patchAndReSign((v) => v.setUint16(MABM_HEADER_BYTES + 20, 0x7e00, true));
   const infWeight = patchAndReSign((v) => v.setUint16(MABM_HEADER_BYTES + 40, 0x7c00, true));
-  assert.equal(wasm.loadModel(nanWeight).loaded, false, 'WASM must reject FP16 NaN weight');
-  assert.equal(wasm.loadModel(infWeight).loaded, false, 'WASM must reject FP16 Infinity weight');
+  assert.equal(wasm.loadModel(nanWeight).loaded, false, 'WASM must reject FP16 NaN weight/scale');
+  assert.equal(wasm.loadModel(infWeight).loaded, false, 'WASM must reject FP16 Infinity weight/scale');
 
-  // 2. FP32 NaN & -Infinity in bias section must fail even with valid CRC32.
-  const biasOffset = MABM_HEADER_BYTES + MABM_V2_WEIGHT_COUNT * 2;
+  // 2. FP32 NaN & -Infinity in bias section must fail even with valid CRC32 (works for both FP16 and W8A32 layouts).
+  const biasOffset =
+    rawHeader.quantMode === 1
+      ? MABM_HEADER_BYTES + rawHeader.scaleCount * 2 + rawHeader.weightCount
+      : MABM_HEADER_BYTES + rawHeader.weightCount * 2;
   const nanBias = patchAndReSign((v) => v.setFloat32(biasOffset + 8, Number.NaN, true));
   const infBias = patchAndReSign((v) => v.setFloat32(biasOffset + 12, Number.NEGATIVE_INFINITY, true));
   assert.equal(wasm.loadModel(nanBias).loaded, false, 'WASM must reject FP32 NaN bias');
@@ -5105,16 +5154,18 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
 
   const wasm = await instantiateBubbleCoreWasmFromBytes(fs.readFileSync(WASM_PATH));
 
-  // Verify real shipped arch=3 dual-head Track-B model parses & loads cleanly.
+  // Verify real shipped arch=4 3-head W8A32 BubbleMicroUNet v4 model parses & loads cleanly.
   const realModel = fs.readFileSync(MABM_PATH);
   const realU8 = new Uint8Array(realModel.buffer, realModel.byteOffset, realModel.byteLength);
   const realInfo = parseMabmHeader(realU8);
   assert.ok(realInfo);
-  assert.equal(realInfo.archId, 3);
-  assert.equal(realInfo.inputSize, 256);
-  assert.equal(realInfo.outChannels, 2);
-  assert.equal(realInfo.expectedBytes, 1082392);
-  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'f54ba999');
+  assert.equal(realInfo.archId, 4);
+  assert.equal(realInfo.inputSize, 384);
+  assert.equal(realInfo.inChannels, 5);
+  assert.equal(realInfo.outChannels, 3);
+  assert.equal(realInfo.quantMode, 1);
+  assert.equal(realInfo.expectedBytes, 588078);
+  assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), 'b4be240a');
 
   // Verify backward-compatible synthetic arch=2 (256, 1-head, 221,508 B) still parses & loads cleanly.
   const synthArch2 = new Uint8Array(221508);
