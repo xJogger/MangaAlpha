@@ -33,7 +33,9 @@ import {
     getBubbleDetectorSourceToken,
     getBubbleReadingDirection,
     getCachedBubbles,
+    LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
     preloadBubbleModelAsset,
+    probeLocalBubbleCandidateSync,
     releaseBubbleWorkerArena,
     renderNaturalStickerForImage,
     setBubbleMagnifierEnabled,
@@ -1092,52 +1094,62 @@ export const ReaderBubbleMagnifier = ({
         [clearSingleClickCloseTimer, refineWithFullPage, resetSessionSteppingState],
     );
 
-    const openLocalAt = useCallback(async (clientX: number, clientY: number) => {
-        if (!settingsRef.current.enabled || overlayVisibleRef.current) return;
-        if (hasBlockingModal()) return;
-        if (typeof window !== 'undefined' && window.visualViewport && window.visualViewport.scale > 1.01) {
-            return;
-        }
-        const img = findPageImageAt(clientX, clientY);
-        if (!img) return;
-        const point = clientToNatural(img, clientX, clientY);
-        if (!point) return;
-        const reqId = ++localReqSeqRef.current;
-        const startToken = getBubbleDetectorSourceToken(img);
-        const bubble = await detectLocalForImage(img, clientX, clientY, {
-            priority: 'high',
-            readingDirection: getBubbleReadingDirection(directionRef.current),
-            allowFallback: true,
-        });
-        if (
-            !bubble ||
-            !shouldCommitLocalPopup({
-                reqId,
-                currentReqSeq: localReqSeqRef.current,
-                enabled: settingsRef.current.enabled,
-                overlayVisible: overlayVisibleRef.current,
-                blockingModal: hasBlockingModal(),
-                imgConnected: img.isConnected,
-                startToken,
-                currentToken: getBubbleDetectorSourceToken(img),
-            })
-        ) {
-            return;
-        }
-        clearSingleClickCloseTimer();
-        setStickerZoomOverride(null);
-        const nextBubbles = [bubble];
-        resetSessionSteppingState(startToken, nextBubbles);
-        setPopup({
-            img,
-            bubbles: nextBubbles,
-            index: 0,
-            token: startToken,
-            point,
-            localOnly: true,
-            openedByHover: false,
-        });
-    }, [clearSingleClickCloseTimer, resetSessionSteppingState]);
+    const openLocalAt = useCallback(
+        async (clientX: number, clientY: number, options?: { allowFallback?: boolean }) => {
+            if (!settingsRef.current.enabled || overlayVisibleRef.current) return;
+            if (hasBlockingModal()) return;
+            if (typeof window !== 'undefined' && window.visualViewport && window.visualViewport.scale > 1.01) {
+                return;
+            }
+            const img = findPageImageAt(clientX, clientY);
+            if (!img) return;
+            const point = clientToNatural(img, clientX, clientY);
+            if (!point) return;
+            const allowFallback = options?.allowFallback === true;
+            const reqId = ++localReqSeqRef.current;
+            const startToken = getBubbleDetectorSourceToken(img);
+            const bubble = await detectLocalForImage(img, clientX, clientY, {
+                priority: 'high',
+                readingDirection: getBubbleReadingDirection(directionRef.current),
+                allowFallback,
+            });
+            if (
+                !bubble ||
+                (!allowFallback &&
+                    (!Number.isFinite(bubble.score) || bubble.score <= LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE))
+            ) {
+                return;
+            }
+            if (
+                !shouldCommitLocalPopup({
+                    reqId,
+                    currentReqSeq: localReqSeqRef.current,
+                    enabled: settingsRef.current.enabled,
+                    overlayVisible: overlayVisibleRef.current,
+                    blockingModal: hasBlockingModal(),
+                    imgConnected: img.isConnected,
+                    startToken,
+                    currentToken: getBubbleDetectorSourceToken(img),
+                })
+            ) {
+                return;
+            }
+            clearSingleClickCloseTimer();
+            setStickerZoomOverride(null);
+            const nextBubbles = [bubble];
+            resetSessionSteppingState(startToken, nextBubbles);
+            setPopup({
+                img,
+                bubbles: nextBubbles,
+                index: 0,
+                token: startToken,
+                point,
+                localOnly: true,
+                openedByHover: false,
+            });
+        },
+        [clearSingleClickCloseTimer, resetSessionSteppingState],
+    );
 
     const toggleAtViewportCenter = useCallback(() => {
         if (openRef.current) {
@@ -1147,7 +1159,7 @@ export const ReaderBubbleMagnifier = ({
         if (!settingsRef.current.enabled) return;
         const x = window.innerWidth / 2;
         const y = window.innerHeight / 2;
-        void openLocalAt(x, y);
+        void openLocalAt(x, y, { allowFallback: true });
     }, [close, openLocalAt]);
 
     useDisableAllHotkeysWhileMounted(!!popup);
@@ -1288,7 +1300,7 @@ export const ReaderBubbleMagnifier = ({
                 fired = true;
                 suppressBubbleClickFor(800);
                 suppressBubbleSwipeFor(900);
-                void openLocalAt(start.x, start.y);
+                void openLocalAt(start.x, start.y, { allowFallback: false });
             }, 520);
         };
         const handleTouchMove = (event: TouchEvent) => {
@@ -1305,16 +1317,31 @@ export const ReaderBubbleMagnifier = ({
             clear();
             if (wasFired) {
                 suppressBubbleClickFor(800);
+                suppressBubbleSwipeFor(900);
             }
         };
         const handleContextMenu = (event: MouseEvent) => {
-            if (!settingsRef.current.enabled) return;
+            if (!settingsRef.current.enabled || overlayVisibleRef.current || hasBlockingModal()) return;
             const img = nearestPageImageFromTarget(event.target);
             if (!img) return;
+            const hit =
+                openRef.current ||
+                Boolean(
+                    probeLocalBubbleCandidateSync(
+                        img,
+                        event.clientX,
+                        event.clientY,
+                        getBubbleReadingDirection(directionRef.current),
+                        { displayStyle: settingsRef.current.displayStyle },
+                    ),
+                );
+            if (!hit) return;
             event.preventDefault();
             event.stopPropagation();
             suppressBubbleClickFor(800);
-            void openLocalAt(event.clientX, event.clientY);
+            if (!openRef.current) {
+                void openLocalAt(event.clientX, event.clientY, { allowFallback: false });
+            }
         };
 
         element.addEventListener('touchstart', handleTouchStart, { passive: true });

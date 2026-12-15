@@ -2747,15 +2747,67 @@ def bubble_magnifier_interactions_and_modes(fixture):
                 'img[data-reader-page-image="true"][alt="Page #1"]'
             ).is_visible(), "closing the popup flipped the reader page"
 
-            # --- Right click local magnifier. ---
-            click_point("Page #1", *blank_point, button="right")
-            popup = _bub_wait_popup(page)
-            popup.get_by_text("局部", exact=False).first.wait_for(
-                state="visible", timeout=10000
+            # --- Right click local magnifier (4A: blank passes native menu; real bubble opens local popup). ---
+            page.evaluate(
+                """() => {
+                    window.__ctxMenuProbeEvents = [];
+                    window.__ctxMenuProbeHandler = (event) => {
+                        window.__ctxMenuProbeEvents.push(event);
+                    };
+                    window.addEventListener('contextmenu', window.__ctxMenuProbeHandler, true);
+                }"""
             )
-            page.keyboard.press("q")
-            _bub_wait_popup_closed(page)
-            _bub_assert_overlay_closed(page)
+            try:
+                click_point("Page #1", *blank_point, button="right")
+                blank_ctx = page.evaluate(
+                    """() => {
+                        const events = window.__ctxMenuProbeEvents || [];
+                        const last = events[events.length - 1];
+                        return {
+                            count: events.length,
+                            defaultPrevented: last ? Boolean(last.defaultPrevented) : null,
+                        };
+                    }"""
+                )
+                assert blank_ctx["count"] == 1 and blank_ctx["defaultPrevented"] is False, (
+                    f"right-click on blank area must pass through native contextmenu (4A), got {blank_ctx}"
+                )
+                page.wait_for_timeout(350)
+                assert _bub_popup(page).count() == 0, (
+                    "right-click on blank area must not open a synthetic bubble popup (4A)"
+                )
+
+                click_point("Page #1", 380, 205, button="right")
+                bubble_ctx = page.evaluate(
+                    """() => {
+                        const events = window.__ctxMenuProbeEvents || [];
+                        const last = events[events.length - 1];
+                        return {
+                            count: events.length,
+                            defaultPrevented: last ? Boolean(last.defaultPrevented) : null,
+                        };
+                    }"""
+                )
+                assert bubble_ctx["count"] == 2 and bubble_ctx["defaultPrevented"] is True, (
+                    f"right-click on real bubble must intercept native contextmenu (4A), got {bubble_ctx}"
+                )
+                popup = _bub_wait_popup(page)
+                popup.get_by_text("局部", exact=False).first.wait_for(
+                    state="visible", timeout=10000
+                )
+                page.keyboard.press("q")
+                _bub_wait_popup_closed(page)
+                _bub_assert_overlay_closed(page)
+            finally:
+                page.evaluate(
+                    """() => {
+                        if (window.__ctxMenuProbeHandler) {
+                            window.removeEventListener('contextmenu', window.__ctxMenuProbeHandler, true);
+                            delete window.__ctxMenuProbeHandler;
+                        }
+                        delete window.__ctxMenuProbeEvents;
+                    }"""
+                )
             page.remove_listener("request", record_page_request)
 
             # Restore the series bubble zoom to `auto` before the double-page

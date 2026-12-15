@@ -8102,3 +8102,331 @@ test('Gate-FramelessNoForeignBarAndInteriorRescue: WASM frameless zero bar/roof 
 
   assert.equal(wasm.heapUsedBytes(), heapBefore, 'Gate-FramelessNoForeignBarAndInteriorRescue must leak 0 WASM heap bytes');
 });
+
+test('4A long-press / right-click blank pass-through: evaluateLongPressLocalCandidate, probeLocalBubbleCandidateSync, and ReaderBubbleMagnifier source contract', async () => {
+  const wasm = await getWasm();
+  const {
+    LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
+    SINGLE_TAP_TIER2_RESCUE_MIN_SCORE,
+    clearBubbleDetectionCache,
+    evaluateLongPressLocalCandidate,
+    probeLocalBubbleCandidateSync,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+    tripBubbleSessionCircuitBreaker,
+  } = await servicePromise;
+
+  // Part 1: Pure evaluateLongPressLocalCandidate predicate (strict > 0.20, 24px tolerance, NaN fail-closed, independent from R8-c 0.34).
+  assert.equal(LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE, 0.20);
+  assert.equal(SINGLE_TAP_TIER2_RESCUE_MIN_SCORE, 0.34);
+
+  const mkCand = (score) => ({
+    rect: { x: 100, y: 100, w: 120, h: 80 },
+    kind: 'local',
+    score,
+    textDensity: 0,
+  });
+
+  assert.equal(evaluateLongPressLocalCandidate(null, 160, 140), null, 'null candidate returns null');
+  assert.equal(evaluateLongPressLocalCandidate(undefined, 160, 140), null, 'undefined candidate returns null');
+  assert.equal(
+    evaluateLongPressLocalCandidate(mkCand(0.20), 160, 140),
+    null,
+    'synthetic 0.20 Tier-3 fallback box must be strictly rejected',
+  );
+  assert.equal(evaluateLongPressLocalCandidate(mkCand(0.19), 160, 140), null, 'score < 0.20 returns null');
+  assert.equal(evaluateLongPressLocalCandidate(mkCand(0), 160, 140), null, 'score 0 returns null');
+  assert.equal(evaluateLongPressLocalCandidate(mkCand(Number.NaN), 160, 140), null, 'NaN score must fail-closed');
+  assert.equal(
+    evaluateLongPressLocalCandidate(mkCand(Number.POSITIVE_INFINITY), 160, 140),
+    null,
+    '+Infinity score must fail-closed',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(mkCand(Number.NEGATIVE_INFINITY), 160, 140),
+    null,
+    '-Infinity score must fail-closed',
+  );
+
+  const validCand = mkCand(0.25);
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, 160, 140),
+    validCand,
+    'score > 0.20 inside rect returns candidate',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, 100, 100),
+    validCand,
+    'score > 0.20 on rect border returns candidate',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, 76, 140),
+    validCand,
+    'score > 0.20 within 24px tolerance returns candidate',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, 75, 140),
+    null,
+    'score > 0.20 beyond 24px tolerance returns null',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, Number.NaN, 140),
+    null,
+    'NaN tap coordinate must fail-closed',
+  );
+  assert.equal(
+    evaluateLongPressLocalCandidate(validCand, 160, Number.NaN),
+    null,
+    'NaN tapY coordinate must fail-closed',
+  );
+
+  // Part 2: probeLocalBubbleCandidateSync with real bubble_core.wasm (blank -> null, real bubble -> candidate, Tier-2 floating text -> candidate).
+  const originalDocument = globalThis.document;
+  const originalWindow = globalThis.window;
+  const originalGetComputedStyle = globalThis.getComputedStyle;
+  const restoreHardware = installMockHardwareGlobals();
+  const heapBefore = wasm.heapUsedBytes();
+
+  const pagesByImg = new Map();
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let canvasW = 0;
+      let canvasH = 0;
+      let buffer = new Uint8ClampedArray(0);
+      return {
+        get width() { return canvasW; },
+        set width(v) { canvasW = v; buffer = new Uint8ClampedArray(canvasW * canvasH * 4); },
+        get height() { return canvasH; },
+        set height(v) { canvasH = v; buffer = new Uint8ClampedArray(canvasW * canvasH * 4); },
+        getContext() {
+          return {
+            fillStyle: '#ffffff',
+            imageSmoothingEnabled: true,
+            imageSmoothingQuality: 'high',
+            fillRect(rx, ry, rw, rh) {
+              for (let y = Math.max(0, ry); y < Math.min(canvasH, ry + rh); y += 1) {
+                for (let x = Math.max(0, rx); x < Math.min(canvasW, rx + rw); x += 1) {
+                  const p = (y * canvasW + x) * 4;
+                  buffer[p] = 255;
+                  buffer[p + 1] = 255;
+                  buffer[p + 2] = 255;
+                  buffer[p + 3] = 255;
+                }
+              }
+            },
+            drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
+              const src = pagesByImg.get(img);
+              assert.ok(src, 'unexpected img passed to canvas.drawImage');
+              for (let y = 0; y < dh; y += 1) {
+                const srcY = Math.min(src.height - 1, Math.max(0, Math.floor(sy + ((y + 0.5) * sh) / dh)));
+                for (let x = 0; x < dw; x += 1) {
+                  const srcX = Math.min(src.width - 1, Math.max(0, Math.floor(sx + ((x + 0.5) * sw) / dw)));
+                  const sp = (srcY * src.width + srcX) * 4;
+                  const dp = ((dy + y) * canvasW + (dx + x)) * 4;
+                  buffer[dp] = src.rgba[sp];
+                  buffer[dp + 1] = src.rgba[sp + 1];
+                  buffer[dp + 2] = src.rgba[sp + 2];
+                  buffer[dp + 3] = src.rgba[sp + 3];
+                }
+              }
+            },
+            getImageData(_x, _y, w, h) {
+              return { data: new Uint8ClampedArray(buffer.subarray(0, w * h * 4)) };
+            },
+          };
+        },
+      };
+    },
+  };
+  globalThis.window = {
+    innerWidth: 800,
+    innerHeight: 1000,
+    getComputedStyle: () => ({ objectFit: 'contain', objectPosition: '50% 50%' }),
+  };
+  globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+
+  try {
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(wasm);
+
+    const width = 600;
+    const height = 800;
+    const rgba = createImage(width, height, 185);
+    // Outlined white bubble at (300, 140, 160, 130) centered at (380, 205).
+    fillRect(rgba, width, height, 300, 140, 160, 130, 252);
+    outlineRect(rgba, width, height, 296, 136, 168, 138, 4, 10);
+    drawText(rgba, width, height, 380, 205, 4, 3, 10);
+    // Open frameless text cluster on white paper at bottom half (no outline border -> Stage-1 misses, Step 4 Tier-2 hits).
+    fillRect(rgba, width, height, 60, 520, 480, 220, 250);
+    drawText(rgba, width, height, 300, 630, 6, 2, 10);
+
+    const pageImg = {
+      complete: true,
+      naturalWidth: width,
+      naturalHeight: height,
+      src: 'blob:4a-probe-page',
+      currentSrc: 'blob:4a-probe-page',
+      dataset: { readerPageSrc: '/pages/4a-probe' },
+      getAttribute: (name) => (name === 'src' ? 'blob:4a-probe-page' : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width, height }),
+    };
+    pagesByImg.set(pageImg, { width, height, rgba });
+
+    // Blank gray background -> must return null (zero synthetic 0.20 fallback).
+    assert.equal(
+      probeLocalBubbleCandidateSync(pageImg, 120, 320, 'rtl'),
+      null,
+      'probeLocalBubbleCandidateSync must return null on blank artwork area',
+    );
+    // Blank white margin far from frameless text -> must return null.
+    assert.equal(
+      probeLocalBubbleCandidateSync(pageImg, 90, 540, 'rtl'),
+      null,
+      'probeLocalBubbleCandidateSync must return null on empty white margin',
+    );
+    // Genuine outlined speech bubble -> returns candidate with score > 0.20.
+    const bubbleHit = probeLocalBubbleCandidateSync(pageImg, 380, 205, 'rtl');
+    assert.ok(bubbleHit && bubbleHit.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE, `expected genuine bubble hit, got ${JSON.stringify(bubbleHit)}`);
+    assert.ok(iou(bubbleHit.rect, { x: 300, y: 140, w: 160, h: 130 }) > 0.6, `unexpected bubble rect: ${JSON.stringify(bubbleHit.rect)}`);
+    // Frameless floating text cluster -> Stage-4 local seed returns candidate with score > 0.20.
+    const framelessHit = probeLocalBubbleCandidateSync(pageImg, 300, 630, 'rtl');
+    assert.ok(
+      framelessHit && framelessHit.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE,
+      `expected Tier-2 local seed hit on frameless text, got ${JSON.stringify(framelessHit)}`,
+    );
+
+    // Circuit breaker tripped -> must fail closed and return null.
+    tripBubbleSessionCircuitBreaker('test-4a-cb');
+    assert.equal(
+      probeLocalBubbleCandidateSync(pageImg, 380, 205, 'rtl'),
+      null,
+      'probeLocalBubbleCandidateSync must return null when circuit breaker is tripped',
+    );
+    resetBubbleSessionCircuitBreakerForTests();
+    setMainThreadWasmForTests(null);
+    assert.equal(
+      probeLocalBubbleCandidateSync(pageImg, 380, 205, 'rtl'),
+      null,
+      'probeLocalBubbleCandidateSync must return null when mainThreadWasm is not warmed up',
+    );
+  } finally {
+    clearBubbleDetectionCache();
+    setMainThreadWasmForTests(null);
+    resetBubbleSessionCircuitBreakerForTests();
+    globalThis.document = originalDocument;
+    globalThis.window = originalWindow;
+    globalThis.getComputedStyle = originalGetComputedStyle;
+    restoreHardware();
+  }
+  assert.equal(wasm.heapUsedBytes(), heapBefore, '4A probeLocalBubbleCandidateSync must leak 0 WASM heap bytes');
+
+  // Part 3: Source-level verification of ReaderBubbleMagnifier.tsx 4A contract.
+  const magnifierSrc = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  const extractBlock = (src, startIdx) => {
+    const arrowIdx = src.indexOf('=>', startIdx);
+    const braceStart = src.indexOf('{', arrowIdx >= 0 ? arrowIdx : startIdx);
+    assert.ok(braceStart >= 0, 'expected opening brace');
+    let depth = 0;
+    for (let i = braceStart; i < src.length; i += 1) {
+      if (src[i] === '{') depth += 1;
+      else if (src[i] === '}') {
+        depth -= 1;
+        if (depth === 0) return src.slice(braceStart, i + 1);
+      }
+    }
+    return null;
+  };
+
+  const openLocalIdx = magnifierSrc.indexOf('const openLocalAt = useCallback(');
+  assert.ok(openLocalIdx >= 0, 'ReaderBubbleMagnifier.tsx must define openLocalAt');
+  const openLocalBody = extractBlock(magnifierSrc, openLocalIdx);
+  assert.ok(openLocalBody, 'openLocalAt must have balanced braces');
+  assert.match(
+    openLocalBody,
+    /const\s+allowFallback\s*=\s*options\?\.allowFallback\s*===\s*true\s*;/,
+    'openLocalAt must default allowFallback to false (options?.allowFallback === true)',
+  );
+  assert.match(
+    openLocalBody,
+    /detectLocalForImage\([\s\S]{0,250}?allowFallback\s*,?\s*\}/,
+    'openLocalAt must pass allowFallback to detectLocalForImage',
+  );
+  assert.match(
+    openLocalBody,
+    /!allowFallback\s*&&[\s\S]{0,120}?!Number\.isFinite\(\s*bubble\.score\s*\)\s*\|\|\s*bubble\.score\s*<=\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE/,
+    'openLocalAt must guard non-fallback local bubbles against <= LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE',
+  );
+  assert.equal(
+    /allowFallback\s*:\s*true/.test(openLocalBody),
+    false,
+    'openLocalAt must never hardcode allowFallback: true',
+  );
+
+  // Only toggleAtViewportCenter (q hotkey) may pass allowFallback: true.
+  const toggleCenterIdx = magnifierSrc.indexOf('const toggleAtViewportCenter = useCallback(');
+  assert.ok(toggleCenterIdx >= 0, 'ReaderBubbleMagnifier.tsx must define toggleAtViewportCenter');
+  const toggleCenterBody = extractBlock(magnifierSrc, toggleCenterIdx);
+  assert.ok(toggleCenterBody, 'toggleAtViewportCenter must have balanced braces');
+  assert.match(
+    toggleCenterBody,
+    /openLocalAt\(\s*x\s*,\s*y\s*,\s*\{\s*allowFallback:\s*true\s*\}\s*\)/,
+    'toggleAtViewportCenter (q hotkey) must pass { allowFallback: true }',
+  );
+  const allowFallbackTrueMatches = magnifierSrc.match(/allowFallback\s*:\s*true\b/g) || [];
+  assert.equal(
+    allowFallbackTrueMatches.length,
+    1,
+    `only toggleAtViewportCenter (q hotkey) may pass allowFallback: true, found ${allowFallbackTrueMatches.length}`,
+  );
+
+  // handleTouchStart passes allowFallback: false.
+  const touchStartIdx = magnifierSrc.indexOf('const handleTouchStart =');
+  assert.ok(touchStartIdx >= 0, 'ReaderBubbleMagnifier.tsx must define handleTouchStart');
+  const touchStartBody = extractBlock(magnifierSrc, touchStartIdx);
+  assert.ok(touchStartBody, 'handleTouchStart must have balanced braces');
+  assert.match(
+    touchStartBody,
+    /openLocalAt\(\s*start\.x\s*,\s*start\.y\s*,\s*\{\s*allowFallback:\s*false\s*\}\s*\)/,
+    'handleTouchStart 520ms long-press must pass { allowFallback: false }',
+  );
+
+  // handleTouchEnd keeps both suppressBubbleClickFor and suppressBubbleSwipeFor when wasFired.
+  const touchEndIdx = magnifierSrc.indexOf('const handleTouchEnd =');
+  assert.ok(touchEndIdx >= 0, 'ReaderBubbleMagnifier.tsx must define handleTouchEnd');
+  const touchEndBody = extractBlock(magnifierSrc, touchEndIdx);
+  assert.ok(touchEndBody, 'handleTouchEnd must have balanced braces');
+  assert.match(
+    touchEndBody,
+    /if\s*\(\s*wasFired\s*\)\s*\{[\s\S]*?suppressBubbleClickFor\(\s*800\s*\)[\s\S]*?suppressBubbleSwipeFor\(\s*900\s*\)/,
+    'handleTouchEnd must maintain both suppressBubbleClickFor(800) and suppressBubbleSwipeFor(900) when wasFired',
+  );
+
+  // handleContextMenu probes synchronously and returns without preventDefault() on !hit.
+  const ctxMenuIdx = magnifierSrc.indexOf('const handleContextMenu =');
+  assert.ok(ctxMenuIdx >= 0, 'ReaderBubbleMagnifier.tsx must define handleContextMenu');
+  const ctxMenuBody = extractBlock(magnifierSrc, ctxMenuIdx);
+  assert.ok(ctxMenuBody, 'handleContextMenu must have balanced braces');
+  assert.match(
+    ctxMenuBody,
+    /if\s*\(\s*!settingsRef\.current\.enabled\s*\|\|\s*overlayVisibleRef\.current\s*\|\|\s*hasBlockingModal\(\)\s*\)\s*return;/,
+    'handleContextMenu must pass through when disabled, overlay visible, or blocking modal active',
+  );
+  assert.match(
+    ctxMenuBody,
+    /probeLocalBubbleCandidateSync\(/,
+    'handleContextMenu must synchronously probe via probeLocalBubbleCandidateSync',
+  );
+  const notHitReturnPos = ctxMenuBody.search(/if\s*\(\s*!hit\s*\)\s*return;/);
+  const preventDefaultPos = ctxMenuBody.indexOf('event.preventDefault()');
+  assert.ok(
+    notHitReturnPos >= 0 && preventDefaultPos > notHitReturnPos,
+    'handleContextMenu must return on !hit BEFORE calling event.preventDefault() so native menu passes through',
+  );
+  assert.match(
+    ctxMenuBody,
+    /if\s*\(\s*!openRef\.current\s*\)\s*\{\s*void\s+openLocalAt\(\s*event\.clientX\s*,\s*event\.clientY\s*,\s*\{\s*allowFallback:\s*false\s*\}\s*\);/,
+    'handleContextMenu must open local magnifier with { allowFallback: false } only when !openRef.current',
+  );
+});

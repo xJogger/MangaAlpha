@@ -90,6 +90,9 @@ export const MAX_UNFILTERED_DECODE_CACHE = 8;
 /** R8-c single-tap neural-gated Tier-2 rescue minimum score (v4.5.0-rc: admits Tier-2 text clusters >= 0.34 with interior hit, rejects Tier-3 0.20). */
 export const SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.34;
 
+/** 4A long-press / right-click local candidate minimum score (strictly > 0.20 to exclude 0.20 synthetic fallback boxes, aligned with Android onLongPress). */
+export const LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE = 0.20;
+
 /** Stage-2 (R6) Hop-2 slender-strip minimum aspect ratio (`max(w/h, h/w) >= 2.2`). */
 export const R6_SECOND_HOP_MIN_ASPECT = 2.2;
 
@@ -1994,6 +1997,206 @@ export function detectClickCandidateSync(
             if (isWasmOomError(error)) {
                 tripBubbleSessionCircuitBreaker('wasm-oom');
             }
+        }
+    }
+
+    return null;
+}
+
+/**
+ * 4A long-press / right-click local candidate predicate:
+ * Strictly admits only candidates with `score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE` (`> 0.20`,
+ * rejecting `0.20` Tier-3 synthetic fallback boxes, aligned with Android `onLongPress`) whose
+ * box matches `(tapX, tapY)` within `toleranceNatural` (default `24`).
+ */
+export function evaluateLongPressLocalCandidate(
+    candidate: BubbleCandidate | null | undefined,
+    tapX: number,
+    tapY: number,
+    toleranceNatural = 24,
+): BubbleCandidate | null {
+    if (
+        candidate == null ||
+        !Number.isFinite(candidate.score) ||
+        !(candidate.score > LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE)
+    ) {
+        return null;
+    }
+    return findBubbleAt([candidate], tapX, tapY, toleranceNatural);
+}
+
+/**
+ * Synchronous local hit probe used by `4A` right-click (`contextmenu`) routing:
+ * Checks cached full-page bubbles, then local Stage-1 (`detectBubblesRgba`), then
+ * `detectLocalSeedRgba(..., { allowFallback: false })` gated by `evaluateLongPressLocalCandidate`
+ * (`score > 0.20`). Returns `null` on blank artwork so native browser menus pass through untouched.
+ */
+export function probeLocalBubbleCandidateSync(
+    img: HTMLImageElement,
+    clientX: number,
+    clientY: number,
+    readingDirection: BubbleReadingDirection = 'rtl',
+    options?: ClickCandidateSyncOptions,
+): BubbleCandidate | null {
+    if (!canUseBubbleMagnifier()) return null;
+    if (!img || !(img.naturalWidth > 0) || !(img.naturalHeight > 0) || !img.complete) return null;
+    const point = clientToNatural(img, clientX, clientY);
+    if (!point) return null;
+    const tolerance = options?.toleranceNatural ?? 24;
+    const cached = getCachedBubbles(img);
+    if (cached) {
+        const hit = findBubbleAt(cached, point.x, point.y, tolerance);
+        if (hit) {
+            return hit;
+        }
+    }
+    if (!mainThreadWasm || isBubbleSessionCircuitBroken()) {
+        void ensureMainThreadWasm();
+        return null;
+    }
+    const meta = getUnfilteredPageSource(img);
+    const decodedUnfiltered = meta?.hasBakedOverride ? getDecodedUnfilteredImageSync(img) : null;
+    if (meta?.hasBakedOverride && !decodedUnfiltered) {
+        warmUnfilteredImage(img);
+    }
+    const sourceImg: ReadableImageSource = decodedUnfiltered ?? img;
+    const sourceDims = getReadableSourceDims(sourceImg);
+    const toOrigX = sourceDims.width / Math.max(1, img.naturalWidth);
+    const toOrigY = sourceDims.height / Math.max(1, img.naturalHeight);
+    const origPoint = { x: point.x * toOrigX, y: point.y * toOrigY };
+    const { sx, sy, sw, sh } = computeLocalRegionBounds(
+        origPoint.x,
+        origPoint.y,
+        sourceDims.width,
+        sourceDims.height,
+        280,
+        720,
+        0.65,
+    );
+
+    const bandW = sourceDims.width;
+    const maxBandH = Math.min(sourceDims.height, Math.max(sh + 16, sourceDims.width * 2));
+    let bandY = Math.max(0, Math.min(sourceDims.height - maxBandH, Math.floor(origPoint.y - maxBandH * 0.5)));
+    if (sy > 0 && sy - bandY < 4) {
+        bandY = Math.max(0, sy - 4);
+    }
+    if (sy + sh < sourceDims.height && bandY + maxBandH - (sy + sh) < 4) {
+        bandY = Math.min(sourceDims.height - maxBandH, sy + sh + 4 - maxBandH);
+    }
+    const bandH = Math.min(sourceDims.height - bandY, maxBandH);
+
+    const bandRegion = readRegion(sourceImg, 0, bandY, bandW, bandH, 960);
+    if (!bandRegion) return null;
+
+    const needsUninvert = Boolean(
+        !decodedUnfiltered &&
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
+    if (needsUninvert) {
+        uninvertRgbaInPlace(bandRegion.rgba);
+    }
+
+    const bandRefMetrics = computeReferencePageMetrics(
+        0,
+        bandY,
+        bandW,
+        bandH,
+        bandRegion.width,
+        bandRegion.height,
+        sourceDims.width,
+        sourceDims.height,
+    );
+
+    const roiX = Math.max(0, Math.min(bandRegion.width - 1, Math.floor((sx / Math.max(1, bandW)) * bandRegion.width)));
+    const roiY = Math.max(
+        0,
+        Math.min(bandRegion.height - 1, Math.floor(((sy - bandY) / Math.max(1, bandH)) * bandRegion.height)),
+    );
+    const roiRight = Math.max(
+        roiX + 1,
+        Math.min(bandRegion.width, Math.ceil(((sx + sw) / Math.max(1, bandW)) * bandRegion.width)),
+    );
+    const roiBottom = Math.max(
+        roiY + 1,
+        Math.min(bandRegion.height, Math.ceil(((sy + sh - bandY) / Math.max(1, bandH)) * bandRegion.height)),
+    );
+    const roiW = roiRight - roiX;
+    const roiH = roiBottom - roiY;
+
+    let bubbles: BubbleCandidate[];
+    try {
+        bubbles = mainThreadWasm.detectBubblesRgba(bandRegion.rgba, bandRegion.width, bandRegion.height, {
+            logicalWidth: bandW,
+            logicalHeight: bandH,
+            maxWorkingSide: 960,
+            readingDirection,
+            allowSilent: false,
+            invertLuma: false,
+            enableBanding: false,
+            roiX,
+            roiY,
+            roiW,
+            roiH,
+            scoreThreshold: 0.36,
+            maxCandidates: 32,
+            referencePageArea: bandRefMetrics.referencePageArea,
+            physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
+        });
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
+        }
+        return null;
+    }
+
+    const mapped = bubbles.map((bubble) => ({
+        ...bubble,
+        rect: {
+            x: bubble.rect.x / toOrigX,
+            y: (bandY + bubble.rect.y) / toOrigY,
+            w: bubble.rect.w / toOrigX,
+            h: bubble.rect.h / toOrigY,
+        },
+    }));
+    const hit = findBubbleAt(mapped, point.x, point.y, tolerance);
+    if (hit) {
+        return hit;
+    }
+
+    if (!canUseBubbleMagnifier()) return null;
+    try {
+        const tapBandX = (origPoint.x / Math.max(1, bandW)) * bandRegion.width;
+        const tapBandY = ((origPoint.y - bandY) / Math.max(1, bandH)) * bandRegion.height;
+        const seed = mainThreadWasm.detectLocalSeedRgba(
+            bandRegion.rgba,
+            bandRegion.width,
+            bandRegion.height,
+            tapBandX,
+            tapBandY,
+            {
+                allowFallback: false,
+                referencePageArea: bandRefMetrics.referencePageArea,
+                physicalEdgeMask: bandRefMetrics.physicalEdgeMask,
+            },
+        );
+        if (seed) {
+            const scaleX = bandW / Math.max(1, bandRegion.width);
+            const scaleY = bandH / Math.max(1, bandRegion.height);
+            const mappedSeed: BubbleCandidate = {
+                ...seed,
+                rect: {
+                    x: (seed.rect.x * scaleX) / toOrigX,
+                    y: (bandY + seed.rect.y * scaleY) / toOrigY,
+                    w: (seed.rect.w * scaleX) / toOrigX,
+                    h: (seed.rect.h * scaleY) / toOrigY,
+                },
+            };
+            return evaluateLongPressLocalCandidate(mappedSeed, point.x, point.y, tolerance);
+        }
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            tripBubbleSessionCircuitBreaker('wasm-oom');
         }
     }
 

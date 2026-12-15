@@ -730,6 +730,31 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /export\s+function\s+evaluateSingleTapTier2RescueCandidate[\s\S]{0,600}?findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*0\s*\)/,
     'evaluateSingleTapTier2RescueCandidate must strictly require interior hit (findBubbleAt([candidate], tapX, tapY, 0))'
   );
+  // 4A long-press / right-click blank pass-through & strict > 0.20 sync probe gate
+  assert.match(
+    serviceCodeOnly,
+    /LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE\s*=\s*0\.20\b/,
+    'BubbleDetectionService.ts must lock 4A LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE = 0.20'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /export\s+function\s+evaluateLongPressLocalCandidate[\s\S]{0,500}?candidate\.score\s*>\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE[\s\S]{0,200}?findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*toleranceNatural\s*\)/,
+    'evaluateLongPressLocalCandidate must strictly require score > 0.20 and findBubbleAt hit within toleranceNatural (4A)'
+  );
+  const probeSyncIdx = serviceCodeOnly.indexOf('export function probeLocalBubbleCandidateSync(');
+  assert.ok(probeSyncIdx >= 0, 'BubbleDetectionService.ts must export probeLocalBubbleCandidateSync (4A)');
+  const probeSyncBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', probeSyncIdx));
+  assert.ok(probeSyncBlock, 'probeLocalBubbleCandidateSync must have balanced braces');
+  assert.match(
+    probeSyncBlock,
+    /allowFallback:\s*false/,
+    'probeLocalBubbleCandidateSync must call detectLocalSeedRgba with allowFallback: false (4A)'
+  );
+  assert.match(
+    probeSyncBlock,
+    /evaluateLongPressLocalCandidate\s*\(/,
+    'probeLocalBubbleCandidateSync must gate local seed results through evaluateLongPressLocalCandidate (4A)'
+  );
   assert.match(
     serviceCodeOnly,
     /R6_SECOND_HOP_MIN_ASPECT\s*=\s*2\.2\b/,
@@ -1089,6 +1114,77 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     magnifierSrcForGate,
     /\blocalReqSeqRef\b/,
     'ReaderBubbleMagnifier must guard async openLocalAt with localReqSeqRef (Rev-P2-5)'
+  );
+  // 4A long-press / right-click blank pass-through & default allowFallback: false gates
+  const openLocalIdx = magnifierComponentBody.indexOf('const openLocalAt = useCallback(');
+  assert.ok(openLocalIdx >= 0, 'ReaderBubbleMagnifier must define openLocalAt');
+  const openLocalArrowIdx = magnifierComponentBody.indexOf('=>', openLocalIdx);
+  const openLocalBlock = extractBalancedBlockFrom(
+    magnifierComponentBody,
+    magnifierComponentBody.indexOf('{', openLocalArrowIdx)
+  );
+  assert.ok(openLocalBlock, 'openLocalAt must have balanced braces');
+  assert.match(
+    openLocalBlock,
+    /const\s+allowFallback\s*=\s*options\?\.allowFallback\s*===\s*true\s*;/,
+    'openLocalAt must default allowFallback to false (4A)'
+  );
+  assert.match(
+    openLocalBlock,
+    /bubble\.score\s*<=\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE/,
+    'openLocalAt must reject score <= LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE when !allowFallback (4A)'
+  );
+  assert.equal(
+    /allowFallback\s*:\s*true\b/.test(openLocalBlock),
+    false,
+    'openLocalAt must never hardcode allowFallback: true (4A)'
+  );
+  const toggleCenterIdx = magnifierComponentBody.indexOf('const toggleAtViewportCenter = useCallback(');
+  assert.ok(toggleCenterIdx >= 0, 'ReaderBubbleMagnifier must define toggleAtViewportCenter');
+  const toggleCenterBlock = extractBalancedBlockFrom(
+    magnifierComponentBody,
+    magnifierComponentBody.indexOf('{', toggleCenterIdx)
+  );
+  assert.ok(toggleCenterBlock, 'toggleAtViewportCenter must have balanced braces');
+  assert.match(
+    toggleCenterBlock,
+    /openLocalAt\([\s\S]{0,80}?allowFallback:\s*true/,
+    'toggleAtViewportCenter (q hotkey) must explicitly pass allowFallback: true (4A)'
+  );
+  assert.equal(
+    (magnifierComponentBody.match(/allowFallback\s*:\s*true\b/g) || []).length,
+    1,
+    'ReaderBubbleMagnifier must allow allowFallback: true ONLY in toggleAtViewportCenter (4A)'
+  );
+  const ctxMenuIdx = magnifierComponentBody.indexOf('const handleContextMenu =');
+  assert.ok(ctxMenuIdx >= 0, 'ReaderBubbleMagnifier must define handleContextMenu');
+  const ctxMenuBlock = extractBalancedBlockFrom(
+    magnifierComponentBody,
+    magnifierComponentBody.indexOf('{', ctxMenuIdx)
+  );
+  assert.ok(ctxMenuBlock, 'handleContextMenu must have balanced braces');
+  assert.match(
+    ctxMenuBlock,
+    /probeLocalBubbleCandidateSync\s*\(/,
+    'handleContextMenu must synchronously probe via probeLocalBubbleCandidateSync (4A)'
+  );
+  const notHitPos = ctxMenuBlock.search(/if\s*\(\s*!hit\s*\)\s*return;/);
+  const preventPos = ctxMenuBlock.indexOf('event.preventDefault()');
+  assert.ok(
+    notHitPos >= 0 && preventPos > notHitPos,
+    'handleContextMenu must return on !hit before calling event.preventDefault() (4A)'
+  );
+  const touchEndIdx = magnifierComponentBody.indexOf('const handleTouchEnd =');
+  assert.ok(touchEndIdx >= 0, 'ReaderBubbleMagnifier must define handleTouchEnd');
+  const touchEndBlock = extractBalancedBlockFrom(
+    magnifierComponentBody,
+    magnifierComponentBody.indexOf('{', touchEndIdx)
+  );
+  assert.ok(touchEndBlock, 'handleTouchEnd must have balanced braces');
+  assert.match(
+    touchEndBlock,
+    /suppressBubbleClickFor\(\s*800\s*\)[\s\S]{0,80}?suppressBubbleSwipeFor\(\s*900\s*\)/,
+    'handleTouchEnd must keep both suppressBubbleClickFor and suppressBubbleSwipeFor when wasFired (4A)'
   );
   assert.match(
     magnifierSrcForGate,
