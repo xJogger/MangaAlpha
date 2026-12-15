@@ -713,7 +713,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     /const\s+nextPopup\s*=\s*resolveLazyStepPopupState\s*\([\s\S]{0,800}?if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/,
     'ReaderBubbleMagnifier stepBubble lazy scan must verify open/matching session with no pending single-click close before clearing timer (3B-P2-1)'
   );
-  // v4.4.3 single-source WASM, hardware admission, R6 2-hop, R8-c 0.30 gate, and Rev441-P1-3 static gates
+  // v4.5.0-rc single-source WASM, hardware admission, R6 2-hop breakers, R8-c 0.34 interior rescue, and Rev441-P1-3 static gates
   const serviceCodeOnly = stripCLikeComments(service);
   assert.equal(
     /\ballowSilent\s*:\s*true\b/.test(serviceCodeOnly),
@@ -722,8 +722,38 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     serviceCodeOnly,
-    /SINGLE_TAP_TIER2_RESCUE_MIN_SCORE\s*=\s*0\.30?\b/,
-    'BubbleDetectionService.ts must lock R8-c SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.30'
+    /SINGLE_TAP_TIER2_RESCUE_MIN_SCORE\s*=\s*0\.34\b/,
+    'BubbleDetectionService.ts must lock v4.5.0-rc R8-c SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.34'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /export\s+function\s+evaluateSingleTapTier2RescueCandidate[\s\S]{0,600}?findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*0\s*\)/,
+    'evaluateSingleTapTier2RescueCandidate must strictly require interior hit (findBubbleAt([candidate], tapX, tapY, 0))'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /R6_SECOND_HOP_MIN_ASPECT\s*=\s*2\.2\b/,
+    'BubbleDetectionService.ts must lock R6_SECOND_HOP_MIN_ASPECT = 2.2'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /R6_MAX_AREA_GROWTH_RATIO\s*=\s*2\.35\b/,
+    'BubbleDetectionService.ts must lock R6_MAX_AREA_GROWTH_RATIO = 2.35'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /R6_PANEL_SWALLOW_MAX_W_RATIO\s*=\s*0\.62\b[\s\S]{0,120}?R6_PANEL_SWALLOW_MAX_H_RATIO\s*=\s*0\.42\b/,
+    'BubbleDetectionService.ts must lock R6 half-panel swallow ratios 0.62 x 0.42'
+  );
+  assert.match(
+    serviceCodeOnly,
+    /export\s+function\s+canAttemptSecondR6Hop\s*\([\s\S]{0,600}?export\s+function\s+shouldAcceptR6ExpandedHop\s*\(/,
+    'BubbleDetectionService.ts must export R6 hard breaker predicates canAttemptSecondR6Hop & shouldAcceptR6ExpandedHop'
+  );
+  assert.match(
+    workerSrc,
+    /stage3EffArea:\s*rendered\.stage3EffArea[\s\S]{0,120}?stage3Aspect:\s*rendered\.stage3Aspect[\s\S]{0,120}?tightNaturalRect:\s*rendered\.tightNaturalRect/,
+    'BubbleDetectorWorker.ts must forward stage3EffArea, stage3Aspect, and tightNaturalRect to main thread'
   );
   assert.match(
     serviceCodeOnly,
@@ -846,8 +876,23 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     stickerEngineSrc,
-    /dualX\s*\|\|\s*dualY\s*\?\s*1\.72\s*:\s*1\.60/,
-    'computeExpandedNaturalStickerRoi must expand 1.72x on dual-wall hit and 1.60x on single-wall hit (R6)'
+    /wallMargin\s*=\s*Math\.floor\(\(\s*3\s*\*\s*gridSize\s*\)\s*\/\s*256\s*\+\s*0\.5\)/,
+    'detectInnerWallHit must tighten wallMargin to floor(3 * gridSize / 256 + 0.5) (3@256, 4@320, 5@384)'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /dualX\s*\|\|\s*dualY\s*\?\s*1\.52\s*:\s*1\.42/,
+    'computeExpandedNaturalStickerRoi must expand 1.52x on dual-wall hit and 1.42x on single-wall hit (v4.5.0-rc R6)'
+  );
+  assert.equal(
+    /\?\s*1\.72\s*:\s*1\.60/.test(stickerEngineSrc),
+    false,
+    'computeExpandedNaturalStickerRoi must not retain legacy 1.72/1.60 R6 expansion multipliers'
+  );
+  assert.match(
+    stickerEngineSrc,
+    /stage3EffArea\s*=\s*stage3\.area\s*\*\s*scale\s*\*\s*scale[\s\S]{0,120}?stage3Aspect\s*=/,
+    'renderNaturalBubbleSticker must compute stage3EffArea & stage3Aspect for R6 circuit breakers'
   );
   assert.match(
     stickerEngineSrc,
@@ -1200,8 +1245,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     section69,
-    /arch=3[\s\S]*?R8-c[\s\S]*?0\.30[\s\S]*?R6[\s\S]*?1\.60x[\s\S]*?1\.72x[\s\S]*?Rev441-P1-3/,
-    'docs/INVARIANTS.md §6.9 must document dynamic arch=3, R8-c 0.30 gate, R6 1.60x/1.72x 2-hop, and Rev441-P1-3'
+    /arch=3[\s\S]*?R8-c[\s\S]*?0\.34[\s\S]*?R6[\s\S]*?1\.42x[\s\S]*?1\.52x[\s\S]*?2\.35[\s\S]*?Rev441-P1-3/,
+    'docs/INVARIANTS.md §6.9 must document dynamic arch=3, v4.5.0-rc R8-c 0.34 interior rescue, R6 1.42x/1.52x & 2.35x breakers, and Rev441-P1-3'
+  );
+  assert.match(
+    section69,
+    /isPanelWideCavityLeak[\s\S]*?analyzeBubbleContourMode[\s\S]*?RADIAL_BRISTLE[\s\S]*?bristleGate[\s\S]*?fillBoundedBubbleHolesSq[\s\S]*?0\.75[\s\S]*?outCleanedRimOrNull[\s\S]*?maxRimBase[\s\S]*?0\.65/,
+    'docs/INVARIANTS.md §6.9 must document v4.5.0-rc anti-overcorrection core surgeries A-D'
+  );
+  assert.match(
+    section69,
+    /Gate-SmoothDarkOverhangVsSpikyRecall[\s\S]*?Gate-BrokenBubbleNoPanelSwallow[\s\S]*?Gate-FramelessNoForeignBarAndInteriorRescue/,
+    'docs/INVARIANTS.md §6.9 must register all 3 v4.5.0-rc adversarial hard gates'
   );
   assert.match(
     section69,
@@ -1236,8 +1291,13 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     section611,
-    /arch=3[\s\S]*?R6[\s\S]*?R8-a\/c[\s\S]*?Rev441-P1-4/,
-    'docs/INVARIANTS.md §6.11 must document dynamic arch=3, R6, R8-a/c, and Rev441-P1-4'
+    /arch=3[\s\S]*?isPanelWideCavityLeak[\s\S]*?analyzeBubbleContourMode[\s\S]*?fillBoundedBubbleHolesSq[\s\S]*?maxRimBase[\s\S]*?R6[\s\S]*?1\.42x[\s\S]*?1\.52x[\s\S]*?2\.2x[\s\S]*?2\.35x[\s\S]*?R8-a\/c[\s\S]*?0\.34[\s\S]*?Rev441-P1-4/,
+    'docs/INVARIANTS.md §6.11 must document dynamic arch=3, v4.5.0-rc anti-overcorrection surgeries A-D, R6 1.42x/1.52x/2.2x/2.35x breakers, R8-a/c 0.34 interior rescue, and Rev441-P1-4'
+  );
+  assert.match(
+    section611,
+    /Gate-SmoothDarkOverhangVsSpikyRecall[\s\S]*?Gate-BrokenBubbleNoPanelSwallow[\s\S]*?Gate-FramelessNoForeignBarAndInteriorRescue/,
+    'docs/INVARIANTS.md §6.11 must register all 3 v4.5.0-rc adversarial hard gates'
   );
   assert.match(
     section611,

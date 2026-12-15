@@ -2156,7 +2156,7 @@ test('2A & Rev44-P1-3: black-line barrier cuts and hard-zeros touching neighbor 
   assert.ok(conjoinedRes.cleanedSticker[128 * size + 86] > 0.9, 'left conjoined chamber must remain high');
   assert.ok(conjoinedRes.cleanedSticker[128 * size + 170] > 0.9, 'right conjoined chamber must be preserved');
 
-  // Case 3: Stage-2 R3 giant candidate ROI clamping/re-centering & R6 inner-wall 1.60x anchored auto-expand.
+  // Case 3: Stage-2 R3 giant candidate ROI clamping/re-centering & R6 inner-wall 1.42x anchored auto-expand (wallMargin=3@256).
   const giantRoi = computeNaturalStickerRoi(
     { x: 100, y: 100, w: 600, h: 700 },
     1000,
@@ -2169,12 +2169,13 @@ test('2A & Rev44-P1-3: black-line barrier cuts and hard-zeros touching neighbor 
   assert.ok(Math.abs(giantCenterX - 317.5) <= 2, `giant candidate ROI center must pull 55% toward tap, got ${giantCenterX}`);
 
   const smallRoi = computeNaturalStickerRoi({ x: 300, y: 400, w: 120, h: 120 }, 1000, 1400, { x: 360, y: 460 });
-  const hitRightBounds = { minX: 40, minY: 40, maxX: 250, maxY: 200 };
+  assert.equal(detectInnerWallHit({ minX: 40, minY: 40, maxX: 250, maxY: 200 }, smallRoi, 1000, 1400).hit, false);
+  const hitRightBounds = { minX: 40, minY: 40, maxX: 253, maxY: 200 };
   const hitRight = detectInnerWallHit(hitRightBounds, smallRoi, 1000, 1400);
   assert.equal(hitRight.hit, true);
   assert.equal(hitRight.right, true);
   const expanded = computeExpandedNaturalStickerRoi(smallRoi, hitRightBounds, 1000, 1400);
-  assert.ok(expanded && expanded.roiSpan === Math.round(smallRoi.roiSpan * 1.60), 'expanded ROI must grow 1.60x on single wall hit');
+  assert.ok(expanded && expanded.roiSpan === Math.round(smallRoi.roiSpan * 1.42), 'expanded ROI must grow 1.42x on single wall hit');
   assert.ok(
     expanded.roiX + expanded.roiSpan / 2 > smallRoi.roiX + smallRoi.roiSpan / 2,
     'expanded ROI center must shift toward hit right wall',
@@ -2207,16 +2208,21 @@ test('Stage-1 & Stage-3 anti-sieve gating rejects fake artwork bubbles and retur
   fillRect(denseDark, 400, 320, 180, 140, 10, 10, 10);
   assert.equal(wasmDetectLocalSeed(wasm, { width: 400, height: 320, rgba: denseDark }, 200, 160), null);
 
-  // Stage-3: Sieve-like / hollow prob256 (low preFillSolidity < 0.68) must be rejected and render null.
+  // Stage-3: Sieve-like / hollow prob256 (low preFillSolidity < 0.68 & thin hollow ring fillToBox < 0.24) must be rejected and render null.
   const size = 256;
   const whiteRgba = createImage(size, size, 248);
   const sieveProb = new Float32Array(size * size);
+  const thinRingProb = new Float32Array(size * size);
   for (let y = 60; y < 196; y += 1) {
     for (let x = 60; x < 196; x += 1) {
       const d = Math.hypot(x - 128, y - 128);
-      // Thin ring around hollow interior -> preFillSolidity << 0.68
-      if (d >= 46 && d <= 56) {
+      // Multi-hole sieve (each hole <= 1800px bounded fill limit -> preFillSolidity << 0.68)
+      if (d <= 56 && (x % 12 < 3 || y % 12 < 3)) {
         sieveProb[y * size + x] = 0.92;
+      }
+      // Thin hollow ring (fillToBox < 0.24 even when Surgery C skips >1800px low-prob hole fill)
+      if (d >= 49 && d <= 56) {
+        thinRingProb[y * size + x] = 0.92;
       }
     }
   }
@@ -2228,7 +2234,16 @@ test('Stage-1 & Stage-3 anti-sieve gating rejects fake artwork bubbles and retur
     tapX: 128,
     tapY: 76,
   });
-  assert.equal(sieveGate, null, 'sieve-like hollow mask must fail Stage-3 gate in WASM');
+  assert.equal(sieveGate === null, true, 'sieve-like perforated mask must fail Stage-3 gate in WASM');
+  const thinRingGate = wasm.extractTightBubbleBoundsClipped({
+    probSticker: thinRingProb,
+    guideRgba: whiteRgba,
+    size,
+    isDarkBubble: 0,
+    tapX: 128,
+    tapY: 76,
+  });
+  assert.equal(thinRingGate === null, true, 'thin hollow ring mask must fail Stage-3 gate in WASM');
 
   const roi = computeNaturalStickerRoi({ x: 60, y: 60, w: 136, h: 136 }, size, size, { x: 128, y: 76 });
   const rejectedSticker = renderNaturalBubbleSticker(
@@ -2246,7 +2261,7 @@ test('Stage-1 & Stage-3 anti-sieve gating rejects fake artwork bubbles and retur
     },
     wasm,
   );
-  assert.equal(rejectedSticker, null, 'Stage-3 rejection must return null (never fallback to rectangle)');
+  assert.equal(rejectedSticker === null, true, 'Stage-3 rejection must return null (never fallback to rectangle)');
 });
 
 test('Stage-4: white-core distance shaves external dark spikes and closes interior holes while preserving outer 180..254 AA edge', async () => {
@@ -4419,7 +4434,7 @@ test('v4.4.2 dual-tap consistency: 3-chamber L-shaped conjoined bubble gets full
   assert.equal(roiHead.roiSpan, roiTail.roiSpan, 'same L-bubble candidate must frame identical Pass-1 roiSpan');
   assert.equal(roiHead.roiX, roiTail.roiX);
   assert.equal(roiHead.roiY, roiTail.roiY);
-  const expBounds = { minX: 4, minY: 20, maxX: 251, maxY: 230 };
+  const expBounds = { minX: 2, minY: 20, maxX: 253, maxY: 230 };
   const expHit = detectInnerWallHit(expBounds, roiHead, pageW, pageH);
   assert.equal(expHit.left && expHit.right, true);
   const expHead = computeExpandedNaturalStickerRoi(roiHead, expBounds, pageW, pageH);
@@ -4939,7 +4954,7 @@ test('v4.4.2 R1 mixed border touch (physBt !== 0 && innerRoiBt !== 0) enforces p
   }
 });
 
-test('v4.4.3 R2-hardening gentle seed pull (0.70/0.30) & R6 anchored 1.60x / dual-wall 1.72x + 40% bubbleCenter re-centering (256 & 320)', async () => {
+test('v4.5.0-rc R2-hardening gentle seed pull (0.70/0.30) & R6 tightened wallMargin 3/4/5 + anchored 1.42x / dual-wall 1.52x + 40% bubbleCenter re-centering (256, 320 & 384)', async () => {
   const wasm = await getWasm();
   const {
     computeNaturalStickerRoi,
@@ -4987,7 +5002,7 @@ test('v4.4.3 R2-hardening gentle seed pull (0.70/0.30) & R6 anchored 1.60x / dua
   assert.ok(Math.abs(giantSeedX - giantTap.x) < 1e-3, `giant candidate seedX must keep raw tap ${giantTap.x}, got ${giantSeedX}`);
   assert.ok(Math.abs(giantSeedY - giantTap.y) < 1e-3, `giant candidate seedY must keep raw tap ${giantTap.y}, got ${giantSeedY}`);
 
-  // 2. R6 inner-wall threshold (wallMargin = 6 for 256, 8 for 320).
+  // 2. R6 tightened inner-wall threshold (wallMargin = 3@256, 4@320, 5@384).
   const baseRoi = {
     roiX: 300,
     roiY: 400,
@@ -5004,38 +5019,42 @@ test('v4.4.3 R2-hardening gentle seed pull (0.70/0.30) & R6 anchored 1.60x / dua
     bubbleCenterX: 460,
     bubbleCenterY: 540,
   };
-  assert.equal(detectInnerWallHit({ minX: 7, minY: 7, maxX: 248, maxY: 248 }, baseRoi, pageW, pageH, 256).hit, false);
-  const edgeHit256 = detectInnerWallHit({ minX: 6, minY: 6, maxX: 249, maxY: 249 }, baseRoi, pageW, pageH, 256);
+  assert.equal(detectInnerWallHit({ minX: 4, minY: 4, maxX: 251, maxY: 251 }, baseRoi, pageW, pageH, 256).hit, false);
+  const edgeHit256 = detectInnerWallHit({ minX: 3, minY: 3, maxX: 252, maxY: 252 }, baseRoi, pageW, pageH, 256);
   assert.deepEqual(edgeHit256, { hit: true, left: true, right: true, top: true, bottom: true });
-  // For modelSize = 320, wallMargin = floor(6*320/256 + 0.5) = 8 -> minX <= 8 / maxX >= 311.
-  assert.equal(detectInnerWallHit({ minX: 9, minY: 9, maxX: 310, maxY: 310 }, baseRoi, pageW, pageH, 320).hit, false);
-  const edgeHit320 = detectInnerWallHit({ minX: 8, minY: 8, maxX: 311, maxY: 311 }, baseRoi, pageW, pageH, 320);
+  // For modelSize = 320, wallMargin = floor(3*320/256 + 0.5) = 4 -> minX <= 4 / maxX >= 315.
+  assert.equal(detectInnerWallHit({ minX: 5, minY: 5, maxX: 314, maxY: 314 }, baseRoi, pageW, pageH, 320).hit, false);
+  const edgeHit320 = detectInnerWallHit({ minX: 4, minY: 4, maxX: 315, maxY: 315 }, baseRoi, pageW, pageH, 320);
   assert.deepEqual(edgeHit320, { hit: true, left: true, right: true, top: true, bottom: true });
+  // For modelSize = 384, wallMargin = floor(3*384/256 + 0.5) = 5 -> minX <= 5 / maxX >= 378.
+  assert.equal(detectInnerWallHit({ minX: 6, minY: 6, maxX: 377, maxY: 377 }, baseRoi, pageW, pageH, 384).hit, false);
+  const edgeHit384 = detectInnerWallHit({ minX: 5, minY: 5, maxX: 378, maxY: 378 }, baseRoi, pageW, pageH, 384);
+  assert.deepEqual(edgeHit384, { hit: true, left: true, right: true, top: true, bottom: true });
 
-  // 3. R6 single-wall hit -> 1.60x span & non-hit mask edge anchored at maskLeft - 0.14 * oldSpan!
-  const singleRightBounds = { minX: 64, minY: 40, maxX: 252, maxY: 200 }; // maskLeftNat = 300 + (64/256)*200 = 350
+  // 3. R6 single-wall hit -> 1.42x span & non-hit mask edge anchored at maskLeft - 0.14 * oldSpan!
+  const singleRightBounds = { minX: 64, minY: 40, maxX: 253, maxY: 200 }; // maskLeftNat = 300 + (64/256)*200 = 350
   const expSingle = computeExpandedNaturalStickerRoi(baseRoi, singleRightBounds, pageW, pageH, { x: 460, y: 540 }, 256);
   assert.ok(expSingle);
-  assert.equal(expSingle.roiSpan, Math.round(200 * 1.60)); // 320
-  // targetCx = 350 - 0.14 * 200 + 160 = 482
+  assert.equal(expSingle.roiSpan, Math.round(200 * 1.42)); // 284
+  // targetCx = 350 - 0.14 * 200 + 142 = 464
   const expSingleCx = expSingle.roiX + expSingle.roiSpan * 0.5;
-  assert.ok(Math.abs(expSingleCx - 482) <= 1, `R6 single-wall anchored center expected 482, got ${expSingleCx}`);
+  assert.ok(Math.abs(expSingleCx - 464) <= 1, `R6 single-wall anchored center expected 464, got ${expSingleCx}`);
 
-  // 4. R6 opposite-wall hit (left && right) -> 1.72x span & 40% re-centering toward bubbleCenter!
+  // 4. R6 opposite-wall hit (left && right) -> 1.52x span & 40% re-centering toward bubbleCenter!
   const oppXBounds = { minX: 2, minY: 60, maxX: 253, maxY: 190 };
   const expOppWithCenter = computeExpandedNaturalStickerRoi(baseRoi, oppXBounds, pageW, pageH, { x: 460, y: 540 }, 256);
   assert.ok(expOppWithCenter);
-  assert.equal(expOppWithCenter.roiSpan, Math.round(200 * 1.72)); // 344
+  assert.equal(expOppWithCenter.roiSpan, Math.round(200 * 1.52)); // 304
   const expOppCx = expOppWithCenter.roiX + expOppWithCenter.roiSpan * 0.5;
   assert.ok(Math.abs(expOppCx - 424) <= 1, `R6 opposite-wall 40% pull expected 424, got ${expOppCx}`);
 
   // Explicit null bubbleCenter -> keeps oldCx = 400.
   const expOppNoCenter = computeExpandedNaturalStickerRoi(baseRoi, oppXBounds, pageW, pageH, null, 256);
   assert.ok(expOppNoCenter);
-  assert.equal(expOppNoCenter.roiSpan, Math.round(200 * 1.72));
+  assert.equal(expOppNoCenter.roiSpan, Math.round(200 * 1.52));
   assert.ok(Math.abs(expOppNoCenter.roiX + expOppNoCenter.roiSpan * 0.5 - 400) <= 1);
 
-  // 5. Verify renderNaturalBubbleSticker Pass-1 opposite-wall hit returns R6 1.72x + 40% pull expandRoi!
+  // 5. Verify renderNaturalBubbleSticker Pass-1 opposite-wall hit returns R6 1.52x + 40% pull expandRoi + stage3 metrics!
   const modelRgba = createImage(256, 256, 250);
   const probHitBothX = new Float32Array(256 * 256);
   for (let y = 70; y <= 186; y += 1) {
@@ -5058,9 +5077,12 @@ test('v4.4.3 R2-hardening gentle seed pull (0.70/0.30) & R6 anchored 1.60x / dua
     wasm,
   );
   assert.ok(pass1 && pass1.expandRoi, 'Pass-1 hitting left+right inner walls must return expandRoi');
-  assert.equal(pass1.expandRoi.roiSpan, Math.round(200 * 1.72));
+  assert.equal(pass1.expandRoi.roiSpan, Math.round(200 * 1.52));
+  assert.ok(typeof pass1.stage3EffArea === 'number' && pass1.stage3EffArea > 0, 'expandRoi pass must report stage3EffArea');
+  assert.ok(typeof pass1.stage3Aspect === 'number' && pass1.stage3Aspect >= 1.5, 'expandRoi pass must report stage3Aspect');
+  assert.ok(pass1.tightNaturalRect.w > 150 && pass1.tightNaturalRect.h < 130, 'expandRoi pass must report real tightNaturalRect');
   const pass1ExpCx = pass1.expandRoi.roiX + pass1.expandRoi.roiSpan * 0.5;
-  assert.ok(Math.abs(pass1ExpCx - 424) <= 1, `renderNaturalBubbleSticker must forward bubbleCenter to 1.72x R6 expand, got ${pass1ExpCx}`);
+  assert.ok(Math.abs(pass1ExpCx - 424) <= 1, `renderNaturalBubbleSticker must forward bubbleCenter to 1.52x R6 expand, got ${pass1ExpCx}`);
 });
 
 test('v4.4.3 Wave 2B hardware admission gate (isBubbleZoomHardwareSupported): WASM SIMD128 probe, Worker, OffscreenCanvas/createImageBitmap, and deviceMemory >= 2', async () => {
@@ -5369,47 +5391,55 @@ test('v4.4.3 Wave 2B R6 runR6StickerHopLoop caps at 2 hops and preserves previou
     usedNeuralModel: true,
   });
 
-  // Case 1: Hop 0 expands -> Hop 1 expands -> Hop 2 renders (max 2 expansions, allowExpand=false on 3rd pass).
+  // Case 1: Hop 0 expands -> Hop 1 (slender elongated strip aspect >= 2.2) expands -> Hop 2 renders (max 2 expansions, allowExpand=false on 3rd pass).
   {
     const calls = [];
     const res = await runR6StickerHopLoop(
       mkRoi(200),
       async (roi, allowExpand) => {
         calls.push({ span: roi.roiSpan, allowExpand });
-        if (roi.roiSpan === 200 && allowExpand) return { kind: 'expand', expandRoi: mkRoi(320) };
-        if (roi.roiSpan === 320 && allowExpand) return { kind: 'expand', expandRoi: mkRoi(512) };
-        return { kind: 'rendered', sticker: mkSticker(roi.roiSpan) };
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 8000, stage3Aspect: 2.3, tightNaturalRect: { x: 100, y: 100, w: 60, h: 138 } };
+        }
+        if (roi.roiSpan === 284 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(403), stage3EffArea: 12000, stage3Aspect: 2.6, tightNaturalRect: { x: 100, y: 100, w: 70, h: 182 } };
+        }
+        return { kind: 'rendered', sticker: mkSticker(roi.roiSpan), stage3EffArea: 16000, stage3Aspect: 2.8, tightNaturalRect: { x: 100, y: 100, w: 72, h: 202 } };
       },
       () => false,
     );
-    assert.equal(res?.width, 512);
+    assert.equal(res?.width, 403);
     assert.deepEqual(calls, [
       { span: 200, allowExpand: true },
-      { span: 320, allowExpand: true },
-      { span: 512, allowExpand: false },
+      { span: 284, allowExpand: true },
+      { span: 403, allowExpand: false },
     ]);
   }
 
-  // Case 2: Hop 0 expands -> Hop 1 expands -> Hop 2 REJECTS Stage-3 -> falls back cleanly to Hop 1 (320) instead of null!
+  // Case 2: Hop 0 expands -> Hop 1 (elongated strip) expands -> Hop 2 REJECTS Stage-3 -> falls back cleanly to Hop 1 (284) instead of null!
   {
     const calls = [];
     const res = await runR6StickerHopLoop(
       mkRoi(200),
       async (roi, allowExpand) => {
         calls.push({ span: roi.roiSpan, allowExpand });
-        if (roi.roiSpan === 200 && allowExpand) return { kind: 'expand', expandRoi: mkRoi(320) };
-        if (roi.roiSpan === 320 && allowExpand) return { kind: 'expand', expandRoi: mkRoi(512) };
-        if (roi.roiSpan === 512) return { kind: 'rejected' };
-        return { kind: 'rendered', sticker: mkSticker(roi.roiSpan) };
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 8000, stage3Aspect: 2.3, tightNaturalRect: { x: 100, y: 100, w: 60, h: 138 } };
+        }
+        if (roi.roiSpan === 284 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(403), stage3EffArea: 12000, stage3Aspect: 2.6, tightNaturalRect: { x: 100, y: 100, w: 70, h: 182 } };
+        }
+        if (roi.roiSpan === 403) return { kind: 'rejected' };
+        return { kind: 'rendered', sticker: mkSticker(roi.roiSpan), stage3EffArea: 12000, stage3Aspect: 2.6 };
       },
       () => false,
     );
-    assert.equal(res?.width, 320, 'hop 2 failure must preserve hop 1 valid prediction instead of dropping popup');
+    assert.equal(res?.width, 284, 'hop 2 failure must preserve hop 1 valid prediction instead of dropping popup');
     assert.deepEqual(calls, [
       { span: 200, allowExpand: true },
-      { span: 320, allowExpand: true },
-      { span: 512, allowExpand: false },
-      { span: 320, allowExpand: false },
+      { span: 284, allowExpand: true },
+      { span: 403, allowExpand: false },
+      { span: 284, allowExpand: false },
     ]);
   }
 
@@ -5424,12 +5454,12 @@ test('v4.4.3 Wave 2B R6 runR6StickerHopLoop caps at 2 hops and preserves previou
   }
 });
 
-test('v4.4.3 Wave 2B R8-c single-tap neural-gated Tier-2 rescue enforces score >= 0.30 and rejects 0.20 Tier-3 fallback', async () => {
+test('v4.5.0-rc R8-c single-tap neural-gated Tier-2 rescue enforces score >= 0.34, strict interior hit (0px tolerance), and rejects 0.20 Tier-3 fallback', async () => {
   const {
     SINGLE_TAP_TIER2_RESCUE_MIN_SCORE,
     evaluateSingleTapTier2RescueCandidate,
   } = await servicePromise;
-  assert.equal(SINGLE_TAP_TIER2_RESCUE_MIN_SCORE, 0.30);
+  assert.equal(SINGLE_TAP_TIER2_RESCUE_MIN_SCORE, 0.34);
 
   const readyGate = {
     displayStyle: 'natural_sticker',
@@ -5440,12 +5470,22 @@ test('v4.4.3 Wave 2B R8-c single-tap neural-gated Tier-2 rescue enforces score >
   };
   const tier1 = { rect: { x: 100, y: 100, w: 120, h: 90 }, kind: 'local', score: 0.48, textDensity: 0 };
   const tier2 = { rect: { x: 100, y: 100, w: 120, h: 90 }, kind: 'local', score: 0.34, textDensity: 0 };
-  const boundary = { rect: { x: 100, y: 100, w: 120, h: 90 }, kind: 'local', score: 0.30, textDensity: 0 };
+  const belowMin = { rect: { x: 100, y: 100, w: 120, h: 90 }, kind: 'local', score: 0.33, textDensity: 0 };
   const tier3Fallback = { rect: { x: 100, y: 100, w: 120, h: 90 }, kind: 'local', score: 0.20, textDensity: 0 };
 
-  assert.equal(evaluateSingleTapTier2RescueCandidate(tier1, 160, 145, readyGate), tier1, 'Tier-1 (>=0.30) admitted');
-  assert.equal(evaluateSingleTapTier2RescueCandidate(tier2, 160, 145, readyGate), tier2, 'Tier-2 (0.34) admitted');
-  assert.equal(evaluateSingleTapTier2RescueCandidate(boundary, 160, 145, readyGate), boundary, 'exact 0.30 threshold admitted');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(tier1, 160, 145, readyGate), tier1, 'Tier-1 (>=0.34) interior admitted');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(tier2, 160, 145, readyGate), tier2, 'exact 0.34 threshold interior admitted');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(tier2, 100, 145, readyGate), tier2, 'exact border (borderDistance=0) admitted');
+  assert.equal(
+    evaluateSingleTapTier2RescueCandidate(belowMin, 160, 145, readyGate),
+    null,
+    'score 0.33 (< 0.34) MUST be hard-rejected',
+  );
+  assert.equal(
+    evaluateSingleTapTier2RescueCandidate(tier2, 98, 145, readyGate),
+    null,
+    '2px outside border MUST be hard-rejected even when toleranceNatural=24 is passed',
+  );
   assert.equal(
     evaluateSingleTapTier2RescueCandidate(tier3Fallback, 160, 145, readyGate),
     null,
@@ -5469,7 +5509,7 @@ test('v4.4.3 Wave 2B R8-c single-tap neural-gated Tier-2 rescue enforces score >
   assert.equal(
     evaluateSingleTapTier2RescueCandidate(tier2, 300, 300, readyGate),
     null,
-    'candidate outside tap tolerance must be rejected',
+    'candidate outside tap box must be rejected',
   );
 });
 
@@ -7127,4 +7167,930 @@ test('v4.5.0 Wave v4-2BF Nit: renderManualRoundedCapsuleSticker preserves probNe
   wasmFresh.freeArena();
   wasmFresh.freeModel();
   assert.equal(wasmFresh.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after Wave v4-2BF Nit test');
+});
+
+// ---------------------------------------------------------------------------
+// v4.5.0-rc Wave 2B/3 Adversarial Hard Gates (WASM + Web TS)
+// ---------------------------------------------------------------------------
+
+function setGrayPixel(rgba, size, x, y, v) {
+  if (x < 0 || y < 0 || x >= size || y >= size) return;
+  const p = (y * size + x) * 4;
+  rgba[p] = v;
+  rgba[p + 1] = v;
+  rgba[p + 2] = v;
+  rgba[p + 3] = 255;
+}
+
+function drawGateTextGrid(rgba, size, cx, cy, cols, rows, value, barW, barH, gapX, gapY) {
+  const startX = Math.round(cx - (cols * barW + (cols - 1) * gapX) / 2);
+  const startY = Math.round(cy - (rows * barH + (rows - 1) * gapY) / 2);
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      fillRect(rgba, size, size, startX + c * (barW + gapX), startY + r * (barH + gapY), barW, barH, value);
+    }
+  }
+}
+
+function runWasmStage3And4(wasm, guideRgba, probIn, rimIn, neckIn, S, tapX, tapY) {
+  const stage3 = wasm.extractTightBoundsV4({
+    probSticker: probIn,
+    probOwnRim: rimIn,
+    probNeckWall: neckIn,
+    guideRgba,
+    size: S,
+    invertLuma: false,
+    isDarkBubble: 2,
+    tapX,
+    tapY,
+    probThreshold: 0.45,
+    marginPx: 4,
+    suppressForeign: true,
+    validX0: 0,
+    validY0: 0,
+    validX1: S,
+    validY1: S,
+  });
+  assert.ok(stage3, 'WASM Stage-3 extractTightBoundsV4 must succeed');
+  const fgOut = wasm.applyGuidedStickerCutoutDualClipped({
+    srcRgba: guideRgba,
+    srcW: S,
+    srcH: S,
+    probSticker: stage3.cleanedSticker,
+    probRim: stage3.cleanedRim,
+    gridSize: S,
+    roiX: 0,
+    roiY: 0,
+    roiSpan: S,
+    cropX: 0,
+    cropY: 0,
+    cropW: S,
+    cropH: S,
+    validW: S,
+    validH: S,
+    isDarkBubble: stage3.isDarkBubble,
+    dropShadow: false,
+    invertLuma: false,
+  });
+  return { stage3, fgOut };
+}
+
+function computeMaxDarkOverhangPx(guideRgba, fgOut, gtWhite, S) {
+  const bndX = [];
+  const bndY = [];
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const i = y * S + x;
+      if (!gtWhite[i]) continue;
+      if (
+        x === 0 ||
+        x === S - 1 ||
+        y === 0 ||
+        y === S - 1 ||
+        !gtWhite[i - 1] ||
+        !gtWhite[i + 1] ||
+        !gtWhite[i - S] ||
+        !gtWhite[i + S]
+      ) {
+        bndX.push(x);
+        bndY.push(y);
+      }
+    }
+  }
+  let maxOverhang = 0;
+  for (let y = 0; y < S; y += 1) {
+    for (let x = 0; x < S; x += 1) {
+      const i = y * S + x;
+      if (gtWhite[i]) continue;
+      const p = i * 4;
+      if (fgOut[p + 3] < 64) continue;
+      const luma = (54 * guideRgba[p] + 183 * guideRgba[p + 1] + 19 * guideRgba[p + 2] + 128) >> 8;
+      if (luma >= 142) continue;
+      let bestD2 = 0x7fffffff;
+      for (let k = 0; k < bndX.length; k += 1) {
+        const dx = x - bndX[k];
+        const dy = y - bndY[k];
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) bestD2 = d2;
+      }
+      const dist = Math.sqrt(bestD2);
+      if (dist > maxOverhang) maxOverhang = dist;
+    }
+  }
+  return maxOverhang;
+}
+
+test('Gate-SmoothDarkOverhangVsSpikyRecall: WASM smooth anti-cases 1-3 (<=8.5px), 1px shojo (>=0.90), and spiky/urchin recall (>=0.95)', async () => {
+  const wasm = await getWasm();
+  const heapBefore = wasm.heapUsedBytes();
+  const S = 384;
+  const N = S * S;
+  const probIn = new Float32Array(N);
+  const rimIn = new Float32Array(N);
+  const gtWhite = new Uint8Array(N);
+
+  // Anti-case 1: Smooth oval tangent top & bottom to 5px thick horizontal black panel lines
+  {
+    const guide = createImage(S, S, 242);
+    ellipse(guide, S, S, 192, 192, 92, 76, 12, 0);
+    ellipse(guide, S, S, 192, 192, 89, 73, 252, 0);
+    drawGateTextGrid(guide, S, 192, 192, 3, 4, 10, 14, 14, 7, 7);
+    fillRect(guide, S, S, 20, 112, 344, 5, 10);
+    fillRect(guide, S, S, 20, 268, 344, 5, 10);
+
+    gtWhite.fill(0);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const dxIn = (x - 192) / 89;
+        const dyIn = (y - 192) / 73;
+        const dxOut = (x - 192) / 92;
+        const dyOut = (y - 192) / 76;
+        const dxSpill = (x - 192) / 117;
+        const dySpill = (y - 192) / 101;
+        const i = y * S + x;
+        if (dxIn * dxIn + dyIn * dyIn <= 1) gtWhite[i] = 1;
+        const inOval = dxOut * dxOut + dyOut * dyOut <= 1;
+        const inSpill25 =
+          dxSpill * dxSpill + dySpill * dySpill <= 1 ||
+          (((y >= 110 && y <= 119) || (y >= 266 && y <= 275)) && x >= 75 && x <= 309);
+        if (inOval) {
+          probIn[i] = 0.94;
+          rimIn[i] = dxIn * dxIn + dyIn * dyIn >= 0.85 ? 0.7 : 0.12;
+        } else if (inSpill25) {
+          probIn[i] = 0.82;
+          rimIn[i] = 0.6;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 192, 192);
+    const overhang1 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+    assert.ok(overhang1 <= 8.5, `Gate-1 anti1 (tangent 5px panel lines) max_overhang_px=${overhang1.toFixed(2)} > 8.5`);
+    assert.equal(fgOut[(192 * S + 192) * 4 + 3], 255, 'Gate-1 anti1 center must stay opaque');
+  }
+
+  // Anti-case 2: Smooth oval tightly abutting a huge solid black schoolbag/hair mass
+  {
+    const guide = createImage(S, S, 238);
+    fillRect(guide, S, S, 230, 96, 116, 196, 10);
+    ellipse(guide, S, S, 156, 192, 78, 88, 12, 0);
+    ellipse(guide, S, S, 156, 192, 75, 85, 252, 0);
+    drawGateTextGrid(guide, S, 156, 192, 3, 4, 10, 14, 14, 7, 7);
+
+    gtWhite.fill(0);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const dxIn = (x - 156) / 75;
+        const dyIn = (y - 192) / 85;
+        const dxOut = (x - 156) / 78;
+        const dyOut = (y - 192) / 88;
+        const dxSpill = (x - 156) / 103;
+        const dySpill = (y - 192) / 113;
+        const i = y * S + x;
+        if (dxIn * dxIn + dyIn * dyIn <= 1) gtWhite[i] = 1;
+        const inOval = dxOut * dxOut + dyOut * dyOut <= 1;
+        const inSpill25 = dxSpill * dxSpill + dySpill * dySpill <= 1;
+        if (inOval) {
+          probIn[i] = 0.94;
+          rimIn[i] = dxIn * dxIn + dyIn * dyIn >= 0.85 ? 0.7 : 0.12;
+        } else if (inSpill25) {
+          probIn[i] = 0.82;
+          rimIn[i] = 0.6;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 156, 192);
+    const overhang2 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+    assert.ok(overhang2 <= 8.5, `Gate-1 anti2 (abutting black bag/hair) max_overhang_px=${overhang2.toFixed(2)} > 8.5`);
+  }
+
+  // Anti-case 3: Smooth twin round bubble on pure black night sky (isBlackSurround == true)
+  {
+    const guide = createImage(S, S, 10);
+    let rng = 0x20261215 >>> 0;
+    for (let sIdx = 0; sIdx < 90; sIdx += 1) {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      const sx = 8 + ((rng >>> 16) % 368);
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      const sy = 8 + ((rng >>> 16) % 368);
+      fillRect(guide, S, S, sx, sy, 2, 2, 240);
+    }
+    ellipse(guide, S, S, 144, 192, 76, 76, 10, 0);
+    ellipse(guide, S, S, 244, 192, 68, 68, 10, 0);
+    ellipse(guide, S, S, 144, 192, 72, 72, 252, 0);
+    ellipse(guide, S, S, 244, 192, 64, 64, 252, 0);
+    fillRect(guide, S, S, 184, 160, 28, 64, 252);
+    drawGateTextGrid(guide, S, 144, 192, 3, 4, 10, 8, 12, 6, 6);
+    drawGateTextGrid(guide, S, 244, 192, 3, 4, 10, 8, 12, 6, 6);
+
+    gtWhite.fill(0);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const dL = Math.hypot(x - 144, y - 192);
+        const dR = Math.hypot(x - 244, y - 192);
+        const inBridge = x >= 184 && x < 212 && y >= 160 && y < 224;
+        const i = y * S + x;
+        const inGt = dL <= 72 || dR <= 64 || inBridge;
+        if (inGt) gtWhite[i] = 1;
+        const inBubble = dL <= 76 || dR <= 68 || inBridge;
+        const inSpill25 = dL <= 101 || dR <= 93;
+        if (inBubble) {
+          probIn[i] = 0.94;
+          rimIn[i] = !inGt ? 0.72 : 0.12;
+        } else if (inSpill25) {
+          probIn[i] = 0.82;
+          rimIn[i] = 0.6;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { stage3, fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 144, 192);
+    assert.equal(stage3.isDarkBubble, false, 'Gate-1 anti3 white twin bubble on night sky must stay light bubble');
+    const overhang3 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+    assert.ok(overhang3 <= 8.5, `Gate-1 anti3 (night-sky smooth twin) max_overhang_px=${overhang3.toFixed(2)} > 8.5`);
+  }
+
+  // Anti-case 4: 1px ultra-thin black-line shojo round bubble on white page -> recall >= 0.90 (NOT FRAMELESS_TEXT)
+  {
+    const guide = createImage(S, S, 248);
+    let frameTotal = 0;
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const d = Math.hypot(x - 192, y - 192);
+        const i = y * S + x;
+        if (Math.abs(d - 82) <= 0.55) {
+          setGrayPixel(guide, S, x, y, 16);
+          frameTotal += 1;
+        } else if (d < 81.45) {
+          setGrayPixel(guide, S, x, y, 252);
+        }
+        if (d <= 83.5) {
+          probIn[i] = 0.92;
+          rimIn[i] = Math.abs(d - 82) <= 2.5 ? 0.72 : 0.1;
+        } else if (d <= 88) {
+          probIn[i] = 0.25;
+          rimIn[i] = 0.15;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    drawGateTextGrid(guide, S, 192, 192, 3, 3, 12, 14, 14, 7, 7);
+    const { stage3, fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 192, 192);
+    let maxFrameRim = 0;
+    let frameHit = 0;
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const d = Math.hypot(x - 192, y - 192);
+        if (Math.abs(d - 82) <= 0.55) {
+          const i = y * S + x;
+          if (stage3.cleanedRim[i] > maxFrameRim) maxFrameRim = stage3.cleanedRim[i];
+          if (fgOut[i * 4 + 3] >= 128) frameHit += 1;
+        }
+      }
+    }
+    const thinFrameRecall = frameTotal > 0 ? frameHit / frameTotal : 0;
+    assert.ok(
+      maxFrameRim > 0.2 && maxFrameRim <= 0.5201,
+      `Gate-1 anti4 1px shojo bubble must classify SMOOTH_CONTOUR (maxFrameRim=${maxFrameRim.toFixed(3)})`,
+    );
+    assert.ok(
+      thinFrameRecall >= 0.9,
+      `Gate-1 anti4 1px thin shojo frame recall=${thinFrameRecall.toFixed(4)} < 0.90 (${frameHit}/${frameTotal})`,
+    );
+  }
+
+  // Positive Case 5a: Half-flat frame + left-arc jagged white-bg burst bubble -> spike recall >= 0.95 & 0 T-rail spill
+  {
+    const guide = createImage(S, S, 244);
+    const gtSpikeDark = new Uint8Array(N);
+    const cx = 204;
+    const cy = 192;
+    const nTeeth = 9;
+    for (let y = 0; y < S; y += 1) {
+      const dy = y - cy;
+      for (let x = 0; x < S; x += 1) {
+        const dx = x - cx;
+        const i = y * S + x;
+        let inOuter = false;
+        let inWhite = false;
+        let isLeftSpikeTip = false;
+        if (dx >= 0) {
+          inOuter = dx <= 88 && Math.abs(dy) <= 74;
+          inWhite = dx <= 85 && Math.abs(dy) <= 71;
+        } else {
+          let ang = Math.atan2(dy, dx);
+          if (ang < 0) ang += 2 * Math.PI;
+          const u = (ang - 0.5 * Math.PI) / Math.PI;
+          const phase = (u * nTeeth) % 1;
+          const tri = 1 - 2 * Math.abs(phase - 0.5);
+          const rOuter = 60 + 54 * tri;
+          const rWhite = 56 + 42 * tri;
+          const r = Math.hypot(dx, dy);
+          inOuter = r <= rOuter;
+          inWhite = r <= rWhite;
+          if (inOuter && !inWhite && r >= 82) isLeftSpikeTip = true;
+        }
+        if (inWhite) {
+          setGrayPixel(guide, S, x, y, 252);
+        } else if (inOuter) {
+          setGrayPixel(guide, S, x, y, 12);
+          if (isLeftSpikeTip) gtSpikeDark[i] = 1;
+        }
+        const inRightRail = y >= 114 && y <= 118 && x >= 206 && x <= 364;
+        if (inRightRail) setGrayPixel(guide, S, x, y, 10);
+        const inRailSpill = y >= 112 && y <= 121 && x >= 292 && x <= 345;
+        if (inOuter) {
+          probIn[i] = 0.92;
+          rimIn[i] = !inWhite ? 0.78 : 0.14;
+        } else if (inRailSpill) {
+          probIn[i] = 0.82;
+          rimIn[i] = 0.6;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    drawGateTextGrid(guide, S, 224, 192, 3, 4, 10, 14, 14, 7, 7);
+    const { fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 224, 192);
+    let spikeTot = 0;
+    let spikeHit = 0;
+    let flatRailSpillPx = 0;
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const i = y * S + x;
+        const a = fgOut[i * 4 + 3];
+        if (gtSpikeDark[i]) {
+          spikeTot += 1;
+          if (a >= 128) spikeHit += 1;
+        }
+        if (x >= 302 && x <= 360 && y >= 114 && y <= 118 && a >= 64) {
+          flatRailSpillPx += 1;
+        }
+      }
+    }
+    const jaggedRecall = spikeTot > 0 ? spikeHit / spikeTot : 0;
+    assert.ok(
+      spikeTot >= 100 && jaggedRecall >= 0.95,
+      `Gate-1 pos5a left-arc jagged spike recall=${jaggedRecall.toFixed(4)} < 0.95 (${spikeHit}/${spikeTot})`,
+    );
+    assert.equal(flatRailSpillPx, 0, `Gate-1 pos5a right flat T-rail must have 0 spilled px, got ${flatRailSpillPx}`);
+  }
+
+  // Positive Case 5b: 360-deg sea-urchin dense radiating fine-bristle bubble on black background -> recall >= 0.95
+  {
+    const guide = createImage(S, S, 10);
+    ellipse(guide, S, S, 192, 192, 66, 76, 252, 0);
+    drawGateTextGrid(guide, S, 192, 192, 3, 4, 10, 14, 14, 7, 7);
+    const gtBristle = new Uint8Array(N);
+    const bristleProbEnv = new Uint8Array(N);
+    const nRays = 48;
+    for (let k = 0; k < nRays; k += 1) {
+      const ang = (k * 2 * Math.PI) / nRays;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const rBase = 1 / Math.hypot(ca / 66, sa / 76);
+      for (let dr = -2; dr <= 32; dr += 0.5) {
+        const r = rBase + dr;
+        const ix = Math.floor(192 + ca * r + 0.5);
+        const iy = Math.floor(192 + sa * r + 0.5);
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (Math.abs(dx) + Math.abs(dy) > 1) continue;
+            const px = ix + dx;
+            const py = iy + dy;
+            if (px >= 8 && px < S - 8 && py >= 8 && py < S - 8) {
+              setGrayPixel(guide, S, px, py, 248);
+              if (dr >= 8 && dr <= 30) gtBristle[py * S + px] = 1;
+            }
+          }
+        }
+        for (let dy = -2; dy <= 2; dy += 1) {
+          for (let dx = -2; dx <= 2; dx += 1) {
+            const px = ix + dx;
+            const py = iy + dy;
+            if (px >= 4 && px < S - 4 && py >= 4 && py < S - 4) bristleProbEnv[py * S + px] = 1;
+          }
+        }
+      }
+    }
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const ex = (x - 192) / 67;
+        const ey = (y - 192) / 77;
+        const i = y * S + x;
+        if (ex * ex + ey * ey <= 1) {
+          probIn[i] = 0.94;
+          rimIn[i] = 0.2;
+        } else if (bristleProbEnv[i]) {
+          probIn[i] = 0.9;
+          rimIn[i] = 0.78;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 192, 192);
+    let brTot = 0;
+    let brHit = 0;
+    for (let i = 0; i < N; i += 1) {
+      if (gtBristle[i]) {
+        brTot += 1;
+        if (fgOut[i * 4 + 3] >= 128) brHit += 1;
+      }
+    }
+    const urchinRecall = brTot > 0 ? brHit / brTot : 0;
+    assert.ok(
+      brTot >= 400 && urchinRecall >= 0.95,
+      `Gate-1 pos5b 360-deg sea-urchin bristle recall=${urchinRecall.toFixed(4)} < 0.95 (${brHit}/${brTot})`,
+    );
+  }
+
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'Gate-SmoothDarkOverhangVsSpikyRecall must leak 0 WASM heap bytes');
+});
+
+test('Gate-BrokenBubbleNoPanelSwallow: WASM cavHint corridor breaker + bounded hole fill + R6 area/panel/aspect breakers', async () => {
+  const wasm = await getWasm();
+  const {
+    R6_SECOND_HOP_MIN_ASPECT,
+    R6_MAX_AREA_GROWTH_RATIO,
+    R6_PANEL_SWALLOW_MAX_W_RATIO,
+    R6_PANEL_SWALLOW_MAX_H_RATIO,
+    canAttemptSecondR6Hop,
+    shouldAcceptR6ExpandedHop,
+    runR6StickerHopLoop,
+  } = await servicePromise;
+  const heapBefore = wasm.heapUsedBytes();
+  const S = 384;
+  const N = S * S;
+
+  // Part 1: WASM Surgery A cavHint panel-corridor leak circuit breaker inside [14..S-15] (open tap + R8-a kanji '回' tap)
+  {
+    const scene = createImage(S, S, 12);
+    fillRect(scene, S, S, 14, 14, S - 28, S - 28, 252);
+    outlineRect(scene, S, S, 14, 14, S - 28, S - 28, 4, 10);
+    fillRect(scene, S, S, 76, 174, 232, 162, 18);
+    fillRect(scene, S, S, 28, 220, 42, 118, 24);
+    fillRect(scene, S, S, 314, 210, 42, 128, 24);
+    ellipse(scene, S, S, 72, 112, 42, 54, 10, 0);
+    ellipse(scene, S, S, 72, 112, 38, 50, 252, 0);
+    drawGateTextGrid(scene, S, 72, 112, 2, 3, 12, 12, 14, 6, 6);
+    ellipse(scene, S, S, 312, 112, 42, 54, 10, 0);
+    ellipse(scene, S, S, 312, 112, 38, 50, 252, 0);
+    drawGateTextGrid(scene, S, 312, 112, 2, 3, 12, 12, 14, 6, 6);
+    ellipse(scene, S, S, 192, 90, 48, 38, 10, 0);
+    ellipse(scene, S, S, 192, 90, 44, 34, 252, 0);
+    fillRect(scene, S, S, 162, 114, 7, 20, 252); // 5px breach into corridor
+    outlineRect(scene, S, S, 182, 80, 21, 21, 3, 10); // enclosed kanji '回'
+
+    const expectedPureGaussCh3 = (tapX, tapY, px, py) => {
+      const sRatio = S / 256;
+      const sn = 14 * sRatio;
+      const sf = 56 * sRatio;
+      const d2 = (px - tapX) ** 2 + (py - tapY) ** 2;
+      return 0.28 * Math.exp(-d2 / (2 * sn * sn)) + 0.42 * Math.exp(-d2 / (2 * sf * sf));
+    };
+
+    const inpOpen = wasm.buildMicroUNetInputRgbaV4(scene, S, 5, 214, 90, false);
+    const openRightDiff = Math.abs(inpOpen[3 * N + 348 * S + 340] - expectedPureGaussCh3(214, 90, 340, 348));
+    const openLeftDiff = Math.abs(inpOpen[3 * N + 348 * S + 44] - expectedPureGaussCh3(214, 90, 44, 348));
+    assert.ok(openRightDiff < 1e-5, `Gate-2 Surgery A open tap right corridor must have 0 cavHint lift (diff=${openRightDiff})`);
+    assert.ok(openLeftDiff < 1e-5, `Gate-2 Surgery A open tap left corridor must have 0 cavHint lift (diff=${openLeftDiff})`);
+
+    const inpKanji = wasm.buildMicroUNetInputRgbaV4(scene, S, 5, 192, 90, false);
+    const kanjiDiff = Math.abs(inpKanji[3 * N + 348 * S + 340] - expectedPureGaussCh3(192, 90, 340, 348));
+    assert.ok(kanjiDiff < 1e-5, `Gate-2 Surgery A R8-a kanji tap must skip leaking corridor (diff=${kanjiDiff})`);
+  }
+
+  // Part 2: WASM Stage-3/4 bounded hole fill rejects large low-prob character silhouette & leaves neighbor bubbles at alpha=0
+  {
+    const stage3Scene = createImage(S, S, 12);
+    fillRect(stage3Scene, S, S, 14, 14, S - 28, S - 28, 252);
+    outlineRect(stage3Scene, S, S, 14, 14, S - 28, S - 28, 4, 10);
+    ellipse(stage3Scene, S, S, 72, 112, 42, 54, 10, 0);
+    ellipse(stage3Scene, S, S, 72, 112, 38, 50, 252, 0);
+    ellipse(stage3Scene, S, S, 312, 112, 42, 54, 10, 0);
+    ellipse(stage3Scene, S, S, 312, 112, 38, 50, 252, 0);
+    ellipse(stage3Scene, S, S, 192, 90, 48, 38, 10, 0);
+    ellipse(stage3Scene, S, S, 192, 90, 44, 34, 252, 0);
+    fillRect(stage3Scene, S, S, 162, 114, 7, 20, 252);
+    fillRect(stage3Scene, S, S, 156, 178, 72, 76, 18); // 5472px > 4050px character hole
+
+    const probIn = new Float32Array(N);
+    const rimIn = new Float32Array(N);
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const i = y * S + x;
+        const inChar = x >= 156 && x < 228 && y >= 178 && y < 254;
+        const inCorridorBand = x >= 122 && x < 262 && y >= 50 && y < 292;
+        const dL = Math.hypot((x - 72) / 42, (y - 112) / 54);
+        const dR = Math.hypot((x - 312) / 42, (y - 112) / 54);
+        if (inChar) {
+          probIn[i] = 0.08;
+          rimIn[i] = 0.04;
+        } else if (inCorridorBand || dL <= 1 || dR <= 1) {
+          probIn[i] = 0.9;
+          rimIn[i] = 0.25;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { stage3, fgOut } = runWasmStage3And4(wasm, stage3Scene, probIn, rimIn, null, S, 192, 90);
+    assert.ok(stage3.cleanedSticker[216 * S + 192] < 0.15, 'large low-prob character silhouette must stay un-filled in Stage-3');
+    assert.equal(fgOut[(216 * S + 192) * 4 + 3], 0, 'large low-prob character silhouette must stay alpha=0 in Stage-4');
+    assert.equal(fgOut[(112 * S + 72) * 4 + 3], 0, 'left neighbor bubble must stay alpha=0');
+    assert.equal(fgOut[(112 * S + 312) * 4 + 3], 0, 'right neighbor bubble must stay alpha=0');
+  }
+
+  // Part 3: Web R6 hard breakers (constants, pure predicates, and runR6StickerHopLoop rollback)
+  assert.equal(R6_SECOND_HOP_MIN_ASPECT, 2.2);
+  assert.equal(R6_MAX_AREA_GROWTH_RATIO, 2.35);
+  assert.equal(R6_PANEL_SWALLOW_MAX_W_RATIO, 0.62);
+  assert.equal(R6_PANEL_SWALLOW_MAX_H_RATIO, 0.42);
+  assert.equal(canAttemptSecondR6Hop(2.19), false);
+  assert.equal(canAttemptSecondR6Hop(2.2), true);
+  assert.equal(canAttemptSecondR6Hop(Number.NaN), false);
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 23500, { w: 200, h: 200 }, 1000, 1400), true);
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 23501, { w: 200, h: 200 }, 1000, 1400), false);
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 630, h: 600 }, 1000, 1400), false);
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 630, h: 200 }, 1000, 1400), true, 'wide banner strip allowed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 200, h: 700 }, 1000, 1400), true, 'tall vertical strip allowed');
+
+  const mkRoi = (span) => ({
+    roiX: 100,
+    roiY: 100,
+    roiSpan: span,
+    hdX: 100,
+    hdY: 100,
+    hdW: span,
+    hdH: span,
+    tapModelX: 128,
+    tapModelY: 128,
+    modelSize: 384,
+    pageWidth: 1000,
+    pageHeight: 1400,
+  });
+  const mkSticker = (tag, w = 160, h = 160) => ({
+    rgbaBuffer: new ArrayBuffer(4),
+    width: tag,
+    height: tag,
+    tightWidth: tag,
+    tightHeight: tag,
+    padLeft: 0,
+    padTop: 0,
+    padRight: 0,
+    padBottom: 0,
+    tightNaturalRect: { x: 100, y: 100, w, h },
+    usedNeuralModel: true,
+  });
+
+  // 3a: Area blowup > 2.35x on Hop 1 immediately rolls back to Hop 0!
+  {
+    const calls = [];
+    const res = await runR6StickerHopLoop(
+      mkRoi(200),
+      async (roi, allowExpand) => {
+        calls.push({ span: roi.roiSpan, allowExpand });
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 10000, stage3Aspect: 1.4, tightNaturalRect: { x: 100, y: 100, w: 120, h: 168 } };
+        }
+        if (roi.roiSpan === 284) {
+          return { kind: 'rendered', sticker: mkSticker(284), stage3EffArea: 24000, stage3Aspect: 1.5, tightNaturalRect: { x: 100, y: 100, w: 200, h: 200 } };
+        }
+        return { kind: 'rendered', sticker: mkSticker(200), stage3EffArea: 10000, stage3Aspect: 1.4 };
+      },
+      () => false,
+    );
+    assert.equal(res?.width, 200, 'Hop 1 area blowup (>2.35x) must roll back to clean Hop 0 sticker');
+    assert.deepEqual(calls, [
+      { span: 200, allowExpand: true },
+      { span: 284, allowExpand: true },
+      { span: 200, allowExpand: false },
+    ]);
+  }
+
+  // 3b: Half-panel swallow (>0.62W && >0.42H) on Hop 1 immediately rolls back to Hop 0!
+  {
+    const calls = [];
+    const res = await runR6StickerHopLoop(
+      mkRoi(200),
+      async (roi, allowExpand) => {
+        calls.push({ span: roi.roiSpan, allowExpand });
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 10000, stage3Aspect: 1.3, tightNaturalRect: { x: 100, y: 100, w: 130, h: 169 } };
+        }
+        if (roi.roiSpan === 284) {
+          return {
+            kind: 'expand',
+            expandRoi: mkRoi(403),
+            stage3EffArea: 18000,
+            stage3Aspect: 1.05,
+            tightNaturalRect: { x: 40, y: 100, w: 650, h: 620 }, // > 620 && > 588
+          };
+        }
+        return { kind: 'rendered', sticker: mkSticker(200), stage3EffArea: 10000, stage3Aspect: 1.3 };
+      },
+      () => false,
+    );
+    assert.equal(res?.width, 200, 'Hop 1 half-panel swallow (>0.62W && >0.42H) must roll back to clean Hop 0 sticker');
+    assert.deepEqual(calls, [
+      { span: 200, allowExpand: true },
+      { span: 284, allowExpand: true },
+      { span: 200, allowExpand: false },
+    ]);
+  }
+
+  // 3c: Non-elongated bubble (aspect < 2.2) stops at Hop 1 and renders Hop 1 cleanly (never runs Hop 2)!
+  {
+    const calls = [];
+    const res = await runR6StickerHopLoop(
+      mkRoi(200),
+      async (roi, allowExpand) => {
+        calls.push({ span: roi.roiSpan, allowExpand });
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 10000, stage3Aspect: 1.5, tightNaturalRect: { x: 100, y: 100, w: 120, h: 180 } };
+        }
+        if (roi.roiSpan === 284 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(403), stage3EffArea: 15000, stage3Aspect: 1.6, tightNaturalRect: { x: 100, y: 100, w: 150, h: 240 } };
+        }
+        return { kind: 'rendered', sticker: mkSticker(roi.roiSpan), stage3EffArea: 15000, stage3Aspect: 1.6 };
+      },
+      () => false,
+    );
+    assert.equal(res?.width, 284, 'non-elongated bubble (aspect < 2.2) must stop at Hop 1');
+    assert.deepEqual(calls, [
+      { span: 200, allowExpand: true },
+      { span: 284, allowExpand: true },
+      { span: 284, allowExpand: false },
+    ]);
+  }
+
+  // 3d: Slender elongated strip (aspect >= 2.2) admits Hop 2, and final Hop 2 area blowup rolls back to Hop 1!
+  {
+    const okRes = await runR6StickerHopLoop(
+      mkRoi(200),
+      async (roi, allowExpand) => {
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 9000, stage3Aspect: 2.4, tightNaturalRect: { x: 100, y: 100, w: 70, h: 168 } };
+        }
+        if (roi.roiSpan === 284 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(403), stage3EffArea: 14000, stage3Aspect: 2.8, tightNaturalRect: { x: 100, y: 100, w: 75, h: 210 } };
+        }
+        return { kind: 'rendered', sticker: mkSticker(403, 80, 260), stage3EffArea: 20000, stage3Aspect: 3.25 };
+      },
+      () => false,
+    );
+    assert.equal(okRes?.width, 403, 'slender elongated strip (aspect >= 2.2) must be admitted to Hop 2');
+
+    const blownRes = await runR6StickerHopLoop(
+      mkRoi(200),
+      async (roi, allowExpand) => {
+        if (roi.roiSpan === 200 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(284), stage3EffArea: 9000, stage3Aspect: 2.4, tightNaturalRect: { x: 100, y: 100, w: 70, h: 168 } };
+        }
+        if (roi.roiSpan === 284 && allowExpand) {
+          return { kind: 'expand', expandRoi: mkRoi(403), stage3EffArea: 14000, stage3Aspect: 2.8, tightNaturalRect: { x: 100, y: 100, w: 75, h: 210 } };
+        }
+        if (roi.roiSpan === 403) {
+          return { kind: 'rendered', sticker: mkSticker(403, 250, 300), stage3EffArea: 36000, stage3Aspect: 1.2 };
+        }
+        return { kind: 'rendered', sticker: mkSticker(284, 75, 210), stage3EffArea: 14000, stage3Aspect: 2.8 };
+      },
+      () => false,
+    );
+    assert.equal(blownRes?.width, 284, 'Hop 2 area blowup (>2.35x) must roll back to clean Hop 1 sticker');
+  }
+
+  // 3e: Verify Worker onmessage forwards stage3EffArea / stage3Aspect / tightNaturalRect into renderNaturalStickerForImage R6 loop
+  {
+    const {
+      clearBubbleDetectionCache,
+      renderNaturalStickerForImage,
+      resetBubbleSessionCircuitBreakerForTests,
+    } = await servicePromise;
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const restoreHw = installMockHardwareGlobals();
+    const workerMsgs = [];
+    globalThis.window = { location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/manga/1/chapter/1' }, innerWidth: 1000, innerHeight: 1400 };
+    globalThis.document = {
+      createElement() {
+        let cw = 0;
+        let ch = 0;
+        return {
+          get width() { return cw; },
+          set width(v) { cw = v; },
+          get height() { return ch; },
+          set height(v) { ch = v; },
+          getContext() {
+            return {
+              fillStyle: '#ffffff',
+              imageSmoothingEnabled: true,
+              imageSmoothingQuality: 'high',
+              fillRect() {},
+              drawImage() {},
+              getImageData(_x, _y, w, h) {
+                return { data: new Uint8ClampedArray(w * h * 4) };
+              },
+            };
+          },
+        };
+      },
+    };
+    globalThis.Worker = class R6BreakerWorker {
+      postMessage(msg) {
+        if (msg?.type !== 'renderSticker') return;
+        workerMsgs.push({ allowExpand: msg.allowExpand, span: msg.roi.roiSpan });
+        const callNo = workerMsgs.length;
+        setTimeout(() => {
+          if (callNo === 1) {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                expandRoi: { ...msg.roi, roiSpan: Math.round(msg.roi.roiSpan * 1.42) },
+                stage3EffArea: 10000,
+                stage3Aspect: 1.4,
+                tightNaturalRect: { x: 200, y: 200, w: 100, h: 140 },
+              },
+            });
+          } else if (callNo === 2) {
+            // Simulate Hop-1 area blowup (> 2.35x) via Worker message -> must trigger rollback to Hop 0!
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                sticker: mkSticker(999, 300, 300),
+                stage3EffArea: 28000,
+                stage3Aspect: 1.1,
+                tightNaturalRect: { x: 150, y: 150, w: 300, h: 300 },
+              },
+            });
+          } else {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                sticker: mkSticker(111, 100, 140),
+                stage3EffArea: 10000,
+                stage3Aspect: 1.4,
+                tightNaturalRect: { x: 200, y: 200, w: 100, h: 140 },
+              },
+            });
+          }
+        }, 0);
+      }
+      terminate() {}
+    };
+    try {
+      clearBubbleDetectionCache();
+      resetBubbleSessionCircuitBreakerForTests();
+      const fakeImg = {
+        complete: true,
+        naturalWidth: 1000,
+        naturalHeight: 1400,
+        src: 'blob:r6-worker-breaker',
+        currentSrc: 'blob:r6-worker-breaker',
+        dataset: { readerPageSrc: '/pages/r6-breaker' },
+        getAttribute: (k) => (k === 'src' ? 'blob:r6-worker-breaker' : null),
+      };
+      const out = await renderNaturalStickerForImage(fakeImg, {
+        bubbleRect: { x: 200, y: 200, w: 120, h: 140 },
+        tapPoint: { x: 260, y: 270 },
+        bubbleKind: 'white',
+        shadowEnabled: false,
+      });
+      assert.equal(out?.width, 111, 'Worker onmessage area blowup must roll back to clean Hop 0 sticker');
+      assert.equal(workerMsgs.length, 3);
+      assert.equal(workerMsgs[2].allowExpand, false);
+    } finally {
+      clearBubbleDetectionCache();
+      resetBubbleSessionCircuitBreakerForTests();
+      globalThis.document = origDoc;
+      globalThis.window = origWin;
+      restoreHw();
+    }
+  }
+
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'Gate-BrokenBubbleNoPanelSwallow must leak 0 WASM heap bytes');
+});
+
+test('Gate-FramelessNoForeignBarAndInteriorRescue: WASM frameless zero bar/roof + bold kanji 0 pinholes + R8-c 0.34 interior rescue', async () => {
+  const wasm = await getWasm();
+  const { SINGLE_TAP_TIER2_RESCUE_MIN_SCORE, evaluateSingleTapTier2RescueCandidate } = await servicePromise;
+  const heapBefore = wasm.heapUsedBytes();
+  const S = 384;
+  const N = S * S;
+  const probIn = new Float32Array(N);
+  const rimIn = new Float32Array(N);
+
+  // Part A: Open frameless text between top black panel bar & bottom black roof -> FRAMELESS_TEXT, 0 foreign bar/roof px >= 64 alpha
+  {
+    const guide = createImage(S, S, 252);
+    fillRect(guide, S, S, 0, 76, S, 11, 10);
+    fillRect(guide, S, S, 0, 278, S, 78, 12);
+    drawGateTextGrid(guide, S, 192, 182, 4, 5, 14, 16, 16, 8, 8);
+
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const i = y * S + x;
+        const ex = (x - 192) / 76;
+        const ey = (y - 182) / 96;
+        const inTextRegion = ex * ex + ey * ey <= 1 && y >= 87 && y <= 277;
+        const inBarRoofSpill = x >= 132 && x <= 252 && ((y >= 74 && y < 87) || (y > 277 && y <= 298));
+        if (inTextRegion) {
+          probIn[i] = 0.9;
+          rimIn[i] = 0.35;
+        } else if (inBarRoofSpill) {
+          probIn[i] = 0.8;
+          rimIn[i] = 0.55;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { stage3, fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 192, 182);
+    let maxFramelessRim = 0;
+    for (let i = 0; i < N; i += 1) {
+      if (stage3.cleanedRim[i] > maxFramelessRim) maxFramelessRim = stage3.cleanedRim[i];
+    }
+    let foreignDarkBarRoofPx = 0;
+    for (let y = 0; y < S; y += 1) {
+      const inForeignBarOrRoof = (y >= 76 && y <= 86) || (y >= 278 && y <= 356);
+      if (!inForeignBarOrRoof) continue;
+      for (let x = 0; x < S; x += 1) {
+        if (fgOut[(y * S + x) * 4 + 3] >= 64) foreignDarkBarRoofPx += 1;
+      }
+    }
+    assert.equal(maxFramelessRim, 0, `Gate-3A must classify as FRAMELESS_TEXT (all cleanedRim == 0), got ${maxFramelessRim}`);
+    assert.equal(foreignDarkBarRoofPx, 0, `Gate-3A frameless text must have 0 pixels >= 64 alpha on bar/roof, got ${foreignDarkBarRoofPx}`);
+    assert.equal(fgOut[(182 * S + 192) * 4 + 3], 255, 'Gate-3A frameless text center must stay opaque');
+  }
+
+  // Part B: Bold kanji crossed black ink core with heatmap dipping to 0.30 -> Stage-3 floor >= 0.75 & 0 transparent pinholes
+  {
+    const guide = createImage(S, S, 190);
+    ellipse(guide, S, S, 192, 192, 98, 110, 12, 0);
+    ellipse(guide, S, S, 192, 192, 94, 106, 252, 0);
+    fillRect(guide, S, S, 166, 180, 52, 24, 10);
+    fillRect(guide, S, S, 180, 166, 24, 52, 10);
+    fillRect(guide, S, S, 174, 174, 36, 36, 10);
+
+    for (let y = 0; y < S; y += 1) {
+      for (let x = 0; x < S; x += 1) {
+        const dx = (x - 192) / 98;
+        const dy = (y - 192) / 110;
+        const i = y * S + x;
+        const inOval = dx * dx + dy * dy <= 1;
+        const inBoldCore = x >= 176 && x < 208 && y >= 176 && y < 208;
+        if (inBoldCore) {
+          probIn[i] = 0.3;
+          rimIn[i] = 0.08;
+        } else if (inOval) {
+          probIn[i] = 0.92;
+          rimIn[i] = dx * dx + dy * dy >= 0.85 ? 0.65 : 0.12;
+        } else {
+          probIn[i] = 0.02;
+          rimIn[i] = 0.02;
+        }
+      }
+    }
+    const { stage3, fgOut } = runWasmStage3And4(wasm, guide, probIn, rimIn, null, S, 192, 130);
+    let minKanjiStage3Prob = 1;
+    let pinholeCount = 0;
+    for (let y = 178; y < 206; y += 1) {
+      for (let x = 178; x < 206; x += 1) {
+        const i = y * S + x;
+        if (stage3.cleanedSticker[i] < minKanjiStage3Prob) minKanjiStage3Prob = stage3.cleanedSticker[i];
+        if (fgOut[i * 4 + 3] !== 255) pinholeCount += 1;
+      }
+    }
+    assert.ok(
+      minKanjiStage3Prob >= 0.75,
+      `Gate-3B Stage-3 bounded hole fill must floor bold kanji core prob >= 0.75, got ${minKanjiStage3Prob.toFixed(3)}`,
+    );
+    assert.equal(pinholeCount, 0, `Gate-3B bold kanji core must have 0 transparent pinholes, got ${pinholeCount}`);
+  }
+
+  // Part C: Web R8-c Tier-2 strict interior rescue (score >= 0.34, borderDistance <= 0)
+  assert.equal(SINGLE_TAP_TIER2_RESCUE_MIN_SCORE, 0.34);
+  const gate = { displayStyle: 'natural_sticker', wasmReady: true, unetReady: true, circuitBroken: false, toleranceNatural: 24 };
+  const cand033 = { rect: { x: 100, y: 100, w: 120, h: 80 }, kind: 'local', score: 0.33, textDensity: 0 };
+  const cand034 = { rect: { x: 100, y: 100, w: 120, h: 80 }, kind: 'local', score: 0.34, textDensity: 0 };
+  assert.equal(evaluateSingleTapTier2RescueCandidate(cand033, 160, 140, gate), null, 'score=0.33 must return null');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(cand034, 98, 140, gate), null, 'borderDistance=2px must return null');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(cand034, 160, 140, gate), cand034, 'score=0.34 interior must return candidate');
+  assert.equal(evaluateSingleTapTier2RescueCandidate(cand034, 100, 140, gate), cand034, 'score=0.34 exact border must return candidate');
+
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'Gate-FramelessNoForeignBarAndInteriorRescue must leak 0 WASM heap bytes');
 });

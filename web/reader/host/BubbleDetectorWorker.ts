@@ -107,6 +107,9 @@ export interface BubbleWorkerStickerSuccess {
         tightNaturalRect: BubbleRect;
         usedNeuralModel: boolean;
     };
+    stage3EffArea?: number;
+    stage3Aspect?: number;
+    tightNaturalRect?: BubbleRect;
 }
 
 export interface BubbleWorkerStickerRejected {
@@ -117,6 +120,9 @@ export interface BubbleWorkerStickerRejected {
 export interface BubbleWorkerStickerExpand {
     id: number;
     expandRoi: NaturalStickerRoi;
+    stage3EffArea?: number;
+    stage3Aspect?: number;
+    tightNaturalRect?: BubbleRect;
 }
 
 export interface BubbleWorkerFailure {
@@ -315,7 +321,13 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                 rendered.usedNeuralModel,
             );
             if (rendered.expandRoi) {
-                workerScope.postMessage({ id: request.id, expandRoi: rendered.expandRoi });
+                workerScope.postMessage({
+                    id: request.id,
+                    expandRoi: rendered.expandRoi,
+                    stage3EffArea: rendered.stage3EffArea,
+                    stage3Aspect: rendered.stage3Aspect,
+                    tightNaturalRect: rendered.tightNaturalRect,
+                });
                 return;
             }
             const { rgbaBuffer } = rendered;
@@ -335,6 +347,9 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                         tightNaturalRect: rendered.tightNaturalRect,
                         usedNeuralModel: rendered.usedNeuralModel,
                     },
+                    stage3EffArea: rendered.stage3EffArea,
+                    stage3Aspect: rendered.stage3Aspect,
+                    tightNaturalRect: rendered.tightNaturalRect,
                 },
                 [rgbaBuffer],
             );

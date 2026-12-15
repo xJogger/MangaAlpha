@@ -87,8 +87,20 @@ function getReadableSourceDims(source: ReadableImageSource): { width: number; he
 const UNFILTERED_REGISTRY_GLOBAL_KEY = '__mangaalphaUnfilteredPageSources';
 export const MAX_UNFILTERED_DECODE_CACHE = 8;
 
-/** R8-c single-tap neural-gated Tier-2 rescue minimum score (admits Tier-1 > 0.28 & Tier-2 0.34, rejects Tier-3 0.20). */
-export const SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.30;
+/** R8-c single-tap neural-gated Tier-2 rescue minimum score (v4.5.0-rc: admits Tier-2 text clusters >= 0.34 with interior hit, rejects Tier-3 0.20). */
+export const SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.34;
+
+/** Stage-2 (R6) Hop-2 slender-strip minimum aspect ratio (`max(w/h, h/w) >= 2.2`). */
+export const R6_SECOND_HOP_MIN_ASPECT = 2.2;
+
+/** Stage-2 (R6) post-expansion max effective mask area growth ratio (`> 2.35x` trips breaker). */
+export const R6_MAX_AREA_GROWTH_RATIO = 2.35;
+
+/** Stage-2 (R6) half-panel swallow width ratio threshold (`w > 0.62 * pageW && h > 0.42 * pageH`). */
+export const R6_PANEL_SWALLOW_MAX_W_RATIO = 0.62;
+
+/** Stage-2 (R6) half-panel swallow height ratio threshold (`w > 0.62 * pageW && h > 0.42 * pageH`). */
+export const R6_PANEL_SWALLOW_MAX_H_RATIO = 0.42;
 
 /** Session circuit-breaker threshold: 2 consecutive sticker timeouts (> 2500ms) disable for session. */
 export const MAX_CONSECUTIVE_STICKER_TIMEOUTS = 2;
@@ -520,8 +532,20 @@ interface WorkerStickerRequest {
 }
 
 export type WorkerStickerOutcome =
-    | { kind: 'rendered'; sticker: NaturalStickerResult }
-    | { kind: 'expand'; expandRoi: NaturalStickerRoi }
+    | {
+          kind: 'rendered';
+          sticker: NaturalStickerResult;
+          stage3EffArea?: number;
+          stage3Aspect?: number;
+          tightNaturalRect?: BubbleRect;
+      }
+    | {
+          kind: 'expand';
+          expandRoi: NaturalStickerRoi;
+          stage3EffArea?: number;
+          stage3Aspect?: number;
+          tightNaturalRect?: BubbleRect;
+      }
     | { kind: 'rejected' };
 
 interface WorkerTaskMeta {
@@ -916,6 +940,9 @@ function pumpWorkerQueue(): void {
                 bubbles?: BubbleCandidate[];
                 sticker?: NaturalStickerResult;
                 expandRoi?: NaturalStickerRoi;
+                stage3EffArea?: number;
+                stage3Aspect?: number;
+                tightNaturalRect?: BubbleRect;
                 rejected?: boolean;
                 error?: string;
                 oom?: boolean;
@@ -940,9 +967,21 @@ function pumpWorkerQueue(): void {
                 if (message.rejected === true) {
                     settleWorkerTask(task, true, { kind: 'rejected' });
                 } else if (message.expandRoi) {
-                    settleWorkerTask(task, true, { kind: 'expand', expandRoi: message.expandRoi });
+                    settleWorkerTask(task, true, {
+                        kind: 'expand',
+                        expandRoi: message.expandRoi,
+                        stage3EffArea: message.stage3EffArea,
+                        stage3Aspect: message.stage3Aspect,
+                        tightNaturalRect: message.tightNaturalRect,
+                    });
                 } else if (message.sticker && message.sticker.rgbaBuffer instanceof ArrayBuffer) {
-                    settleWorkerTask(task, true, { kind: 'rendered', sticker: message.sticker });
+                    settleWorkerTask(task, true, {
+                        kind: 'rendered',
+                        sticker: message.sticker,
+                        stage3EffArea: message.stage3EffArea,
+                        stage3Aspect: message.stage3Aspect,
+                        tightNaturalRect: message.tightNaturalRect ?? message.sticker.tightNaturalRect,
+                    });
                 } else {
                     settleWorkerTask(task, false, new Error('Missing sticker output from worker'));
                 }
@@ -1740,10 +1779,12 @@ export interface SingleTapTier2RescueGateInput {
 }
 
 /**
- * Pure R8-c single-tap neural-gated Tier-2 rescue admission predicate:
- * Admits Tier-1 (`> 0.28`) & Tier-2 white-paper text blocks (`0.34`) strictly when
- * `score >= 0.30` in `natural_sticker` mode with WASM+UNet ready, while hard-rejecting
- * Tier-3 (`0.20`) blank-area fallback boxes or out-of-tolerance boxes.
+ * Pure R8-c single-tap neural-gated Tier-2 rescue admission predicate (v4.5.0-rc):
+ * Admits Tier-2 white-paper text clusters (`score >= 0.34`) strictly when the tap lands
+ * inside or on the candidate border (`borderDistance <= 0`, zero outer tolerance band so
+ * blank-margin taps pass through 100% to page turn / menu) in `natural_sticker` mode with
+ * WASM+UNet ready, while hard-rejecting low-confidence fragments and Tier-3 (`0.20`)
+ * blank-area fallback boxes.
  */
 export function evaluateSingleTapTier2RescueCandidate(
     candidate: BubbleCandidate | null | undefined,
@@ -1756,8 +1797,7 @@ export function evaluateSingleTapTier2RescueCandidate(
     if (!candidate || !Number.isFinite(candidate.score) || candidate.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) {
         return null;
     }
-    const tolerance = gate.toleranceNatural ?? 24;
-    return findBubbleAt([candidate], tapX, tapY, tolerance);
+    return findBubbleAt([candidate], tapX, tapY, 0);
 }
 
 export interface ClickCandidateSyncOptions {
@@ -1770,7 +1810,7 @@ export interface ClickCandidateSyncOptions {
  * powered 100% by single-source `bubble_core.wasm` (zero duplicate TS CV code).
  *
  * Includes R8-c single-tap neural-gated Tier-2 rescue when Stage-1 misses in
- * `natural_sticker` mode and WASM + `.mabm` are ready (requiring `score >= 0.30`).
+ * `natural_sticker` mode and WASM + `.mabm` are ready (requiring `score >= 0.34` and interior hit).
  */
 export function detectClickCandidateSync(
     img: HTMLImageElement,
@@ -1908,7 +1948,7 @@ export function detectClickCandidateSync(
         return { bubbles: mapped, index: mapped.indexOf(hit) };
     }
 
-    // R8-c single-tap neural-gated Tier-2 rescue (strictly requires natural_sticker + WASM + .mabm + score >= 0.30).
+    // R8-c single-tap neural-gated Tier-2 rescue (strictly requires natural_sticker + WASM + .mabm + score >= 0.34 + interior hit).
     const displayStyle = clickOptions?.displayStyle ?? 'natural_sticker';
     const unetReady = getLoadedBubbleModelBytes() !== null;
     if (displayStyle === 'natural_sticker' && unetReady && canUseBubbleMagnifier()) {
@@ -2110,35 +2150,114 @@ async function resolveModelBytesWithGrace(graceMs: number): Promise<Uint8Array |
 }
 
 /**
- * Pure R6 multi-hop expansion coordinator (`hop < MAX_WALL_HIT_EXPANSION_HOPS = 2`).
- * When hop 1 or hop 2 fails Stage-3, preserves the last valid hop by rendering it
- * with `allowExpand = false` (instant `probCache` hit in Worker) instead of dropping the popup.
+ * Stage-2 (R6) Hop-2 slender-strip aspect gate: only elongated speech strips
+ * (`aspect >= 2.2`) may chase a second wall-hit expansion hop, blocking
+ * isotropic 2D consecutive ballooning.
+ */
+export function canAttemptSecondR6Hop(aspect: number): boolean {
+    return Number.isFinite(aspect) && aspect >= R6_SECOND_HOP_MIN_ASPECT;
+}
+
+/**
+ * Stage-2 (R6) post-expansion hard circuit breaker: rejects an expanded hop (preserving
+ * the previous hop's clean single bubble) whenever effective mask area balloons past
+ * `2.35x` (broken-outline bleed into adjacent bubble / gutter) or the tight box swallows
+ * more than half a panel (`w > 0.62 * pageWidth && h > 0.42 * pageHeight`).
+ */
+export function shouldAcceptR6ExpandedHop(
+    prevEffArea: number | null,
+    retryEffArea: number | undefined,
+    retryTightRect: { w: number; h: number } | null | undefined,
+    pageWidth: number,
+    pageHeight: number,
+): boolean {
+    if (
+        prevEffArea != null &&
+        Number.isFinite(prevEffArea) &&
+        prevEffArea > 0 &&
+        typeof retryEffArea === 'number' &&
+        Number.isFinite(retryEffArea) &&
+        retryEffArea > prevEffArea * R6_MAX_AREA_GROWTH_RATIO
+    ) {
+        return false;
+    }
+    if (
+        retryTightRect &&
+        pageWidth > 0 &&
+        pageHeight > 0 &&
+        Number.isFinite(retryTightRect.w) &&
+        Number.isFinite(retryTightRect.h) &&
+        retryTightRect.w > pageWidth * R6_PANEL_SWALLOW_MAX_W_RATIO &&
+        retryTightRect.h > pageHeight * R6_PANEL_SWALLOW_MAX_H_RATIO
+    ) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Pure R6 multi-hop expansion coordinator (`hop < MAX_WALL_HIT_EXPANSION_HOPS = 2`)
+ * with v4.5.0-rc hard breakers (mirroring Android `BubbleDetectionCoordinator.kt`):
+ * - Hop 2 requires an elongated strip (`aspect >= 2.2`).
+ * - Any expanded hop causing area blowup (`> 2.35x`) or half-panel swallow
+ *   (`w > 0.62 * pageW && h > 0.42 * pageH`) is immediately rejected and rolls back
+ *   to the previous valid hop (`allowExpand = false`, instant Worker `probCache` hit).
  */
 export async function runR6StickerHopLoop(
     initialRoi: NaturalStickerRoi,
     executePass: (roi: NaturalStickerRoi, allowExpand: boolean) => Promise<WorkerStickerOutcome | null>,
     isStale: () => boolean,
     maxHops = MAX_WALL_HIT_EXPANSION_HOPS,
+    pageDims?: { width: number; height: number },
 ): Promise<NaturalStickerResult | null> {
     let currentRoi = initialRoi;
     let lastValidRoi: NaturalStickerRoi | null = null;
+    let lastValidEffArea: number | null = null;
+    const pageW = pageDims?.width ?? initialRoi.pageWidth ?? 0;
+    const pageH = pageDims?.height ?? initialRoi.pageHeight ?? 0;
     let hop = 0;
+
+    const renderLastValid = async (): Promise<NaturalStickerResult | null> => {
+        if (!lastValidRoi) return null;
+        const fallback = await executePass(lastValidRoi, false);
+        return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
+    };
 
     while (hop < maxHops) {
         if (isStale()) return null;
         const outcome = await executePass(currentRoi, true);
         if (isStale()) return null;
         if (!outcome || outcome.kind === 'rejected') {
-            if (lastValidRoi) {
-                const fallback = await executePass(lastValidRoi, false);
-                return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
+            return renderLastValid();
+        }
+        if (hop > 0) {
+            const retryTightRect =
+                outcome.tightNaturalRect ??
+                (outcome.kind === 'rendered' ? outcome.sticker.tightNaturalRect : null);
+            if (!shouldAcceptR6ExpandedHop(lastValidEffArea, outcome.stage3EffArea, retryTightRect, pageW, pageH)) {
+                return renderLastValid();
             }
-            return null;
         }
         if (outcome.kind === 'rendered') {
             return outcome.sticker;
         }
+        const curAspect =
+            outcome.stage3Aspect ??
+            (outcome.tightNaturalRect && outcome.tightNaturalRect.w > 0 && outcome.tightNaturalRect.h > 0
+                ? Math.max(
+                      outcome.tightNaturalRect.w / outcome.tightNaturalRect.h,
+                      outcome.tightNaturalRect.h / outcome.tightNaturalRect.w,
+                  )
+                : 0);
+        if (hop >= 1 && !canAttemptSecondR6Hop(curAspect)) {
+            const fallback = await executePass(currentRoi, false);
+            return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
+        }
         lastValidRoi = currentRoi;
+        lastValidEffArea =
+            typeof outcome.stage3EffArea === 'number' && Number.isFinite(outcome.stage3EffArea)
+                ? outcome.stage3EffArea
+                : lastValidEffArea;
         currentRoi = outcome.expandRoi;
         hop += 1;
     }
@@ -2146,14 +2265,20 @@ export async function runR6StickerHopLoop(
     if (isStale()) return null;
     const finalOutcome = await executePass(currentRoi, false);
     if (isStale()) return null;
-    if (finalOutcome?.kind === 'rendered') {
+    if (
+        finalOutcome?.kind === 'rendered' &&
+        (lastValidRoi === null ||
+            shouldAcceptR6ExpandedHop(
+                lastValidEffArea,
+                finalOutcome.stage3EffArea,
+                finalOutcome.tightNaturalRect ?? finalOutcome.sticker.tightNaturalRect,
+                pageW,
+                pageH,
+            ))
+    ) {
         return finalOutcome.sticker;
     }
-    if (lastValidRoi) {
-        const fallback = await executePass(lastValidRoi, false);
-        return !isStale() && fallback?.kind === 'rendered' ? fallback.sticker : null;
-    }
-    return null;
+    return renderLastValid();
 }
 
 /**
@@ -2284,7 +2409,15 @@ export async function renderNaturalStickerForImage(
                     mainThreadWasm,
                 );
                 if (!rendered) return { kind: 'rejected' };
-                if (rendered.expandRoi) return { kind: 'expand', expandRoi: rendered.expandRoi };
+                if (rendered.expandRoi) {
+                    return {
+                        kind: 'expand',
+                        expandRoi: rendered.expandRoi,
+                        stage3EffArea: rendered.stage3EffArea,
+                        stage3Aspect: rendered.stage3Aspect,
+                        tightNaturalRect: rendered.tightNaturalRect,
+                    };
+                }
                 return {
                     kind: 'rendered',
                     sticker: {
@@ -2300,6 +2433,9 @@ export async function renderNaturalStickerForImage(
                         tightNaturalRect: rendered.tightNaturalRect,
                         usedNeuralModel: rendered.usedNeuralModel,
                     },
+                    stage3EffArea: rendered.stage3EffArea,
+                    stage3Aspect: rendered.stage3Aspect,
+                    tightNaturalRect: rendered.tightNaturalRect,
                 };
             } catch (err) {
                 if (isWasmOomError(err)) {
@@ -2310,7 +2446,10 @@ export async function renderNaturalStickerForImage(
         }
     };
 
-    const sticker = await runR6StickerHopLoop(roi1, executePass, isStale, MAX_WALL_HIT_EXPANSION_HOPS);
+    const sticker = await runR6StickerHopLoop(roi1, executePass, isStale, MAX_WALL_HIT_EXPANSION_HOPS, {
+        width: sourceDims.width,
+        height: sourceDims.height,
+    });
     if (!sticker || isStale()) return null;
     if (toOrigX === 1 && toOrigY === 1) {
         return sticker;

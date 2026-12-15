@@ -130,6 +130,10 @@ export interface NaturalStickerRenderOutput {
     probNeckWall?: Float32Array | null;
     /** Stage-3 cleaned probability map (out-of-page & foreign neighbors zeroed). */
     cleanedSticker?: Float32Array;
+    /** Stage-3 physical effective mask area (natural px^2) for R6 area-growth breaker. */
+    stage3EffArea?: number;
+    /** Stage-3 physical tight bounding-box aspect ratio (`max(w/h, h/w)`) for R6 Hop-2 gate. */
+    stage3Aspect?: number;
     /** Present only when Stage-2 R6 detects an inner-wall hit and requests an expanded ROI hop. */
     expandRoi?: NaturalStickerRoi;
 }
@@ -277,7 +281,7 @@ export const computeValidMaskBounds = computeModelValidPageBounds;
 
 /**
  * Stage-2 (`R6`): Detects whether a mask on grid `[0, modelSize)` touches any non-physical
- * inner wall (`wallMargin = floor(6 * modelSize / 256 + 0.5)`).
+ * inner wall (`wallMargin = floor(3 * modelSize / 256 + 0.5)`, i.e. `3@256`, `4@320`, `5@384`).
  */
 export function detectInnerWallHit(
     bounds: { minX: number; minY: number; maxX: number; maxY: number },
@@ -292,7 +296,7 @@ export function detectInnerWallHit(
         return { hit: false, left: false, right: false, top: false, bottom: false };
     }
     const gridSize = normalizeModelSize(modelSize);
-    const wallMargin = Math.floor((6 * gridSize) / 256 + 0.5);
+    const wallMargin = Math.floor((3 * gridSize) / 256 + 0.5);
     const pageEdgeEps = Math.max(4, 0.015 * Math.min(pw, ph));
     const left = bounds.minX <= wallMargin && roi.roiX > pageEdgeEps;
     const top = bounds.minY <= wallMargin && roi.roiY > pageEdgeEps;
@@ -303,7 +307,7 @@ export function detectInnerWallHit(
 
 /**
  * Stage-2 (`R6`): Anchored inner-wall expansion (`modelSize in {256, 320, 384}`):
- * single-wall `1.60x` anchored at `±0.14 * oldSpan`; dual-wall `1.72x` + `40%` center pull.
+ * single-wall `1.42x` anchored at `±0.14 * oldSpan`; dual-wall `1.52x` + `40%` center pull.
  */
 export function computeExpandedNaturalStickerRoi(
     roi: NaturalStickerRoi,
@@ -339,7 +343,7 @@ export function computeExpandedNaturalStickerRoi(
 
     const dualX = hit.left && hit.right;
     const dualY = hit.top && hit.bottom;
-    const expandMul = dualX || dualY ? 1.72 : 1.60;
+    const expandMul = dualX || dualY ? 1.52 : 1.42;
     const maxPageSpan = Math.max(64, Math.max(pw, ph));
     const newSpan = clamp(Math.round(oldSpan * expandMul), oldSpan, Math.max(oldSpan, maxPageSpan));
     const half = newSpan * 0.5;
@@ -954,6 +958,18 @@ export function renderNaturalBubbleSticker(
         return null;
     }
 
+    // Map Stage-3 exclusive bounds [minX, maxX) x [minY, maxY) into natural coords & R6 metrics.
+    const scale = activeRoi.roiSpan / gridSize;
+    const natLeft = clamp(activeRoi.roiX + stage3.minX * scale, activeRoi.hdX, activeRoi.hdX + activeRoi.hdW - 1);
+    const natTop = clamp(activeRoi.roiY + stage3.minY * scale, activeRoi.hdY, activeRoi.hdY + activeRoi.hdH - 1);
+    const natRight = clamp(activeRoi.roiX + stage3.maxX * scale, natLeft + 1, activeRoi.hdX + activeRoi.hdW);
+    const natBottom = clamp(activeRoi.roiY + stage3.maxY * scale, natTop + 1, activeRoi.hdY + activeRoi.hdH);
+    const tightNaturalRect: BubbleRect = { x: natLeft, y: natTop, w: natRight - natLeft, h: natBottom - natTop };
+    const stage3TightW = Math.max(1, stage3.maxX - stage3.minX) * scale;
+    const stage3TightH = Math.max(1, stage3.maxY - stage3.minY) * scale;
+    const stage3EffArea = stage3.area * scale * scale;
+    const stage3Aspect = Math.max(stage3TightW / stage3TightH, stage3TightH / stage3TightW);
+
     // Stage-2 (R6): Anchored inner-wall expansion (coordinated up to MAX_WALL_HIT_EXPANSION_HOPS = 2).
     if (input.allowExpand === true) {
         const bubbleCenter =
@@ -965,14 +981,7 @@ export function renderNaturalBubbleSticker(
                     Number.isFinite(activeRoi.bubbleCenterY)
                   ? { x: activeRoi.bubbleCenterX, y: activeRoi.bubbleCenterY }
                   : null;
-        const expandRoi = computeExpandedNaturalStickerRoi(
-            activeRoi,
-            stage3,
-            activeRoi.pageWidth,
-            activeRoi.pageHeight,
-            bubbleCenter,
-            gridSize,
-        );
+        const expandRoi = computeExpandedNaturalStickerRoi(activeRoi, stage3, activeRoi.pageWidth, activeRoi.pageHeight, bubbleCenter, gridSize);
         if (expandRoi) {
             return {
                 rgbaBuffer: new ArrayBuffer(0),
@@ -984,29 +993,18 @@ export function renderNaturalBubbleSticker(
                 padTop: 0,
                 padRight: 0,
                 padBottom: 0,
-                tightNaturalRect: { x: roi.hdX, y: roi.hdY, w: roi.hdW, h: roi.hdH },
+                tightNaturalRect,
                 usedNeuralModel,
                 gridSize,
                 probSticker,
                 probRim,
                 probNeckWall,
+                stage3EffArea,
+                stage3Aspect,
                 expandRoi,
             };
         }
     }
-
-    // Map Stage-3 exclusive bounds [minX, maxX) x [minY, maxY) into natural & HD pixel coordinates.
-    const natLeft = clamp(roi.roiX + (stage3.minX / gridSize) * roi.roiSpan, roi.hdX, roi.hdX + roi.hdW - 1);
-    const natTop = clamp(roi.roiY + (stage3.minY / gridSize) * roi.roiSpan, roi.hdY, roi.hdY + roi.hdH - 1);
-    const natRight = clamp(roi.roiX + (stage3.maxX / gridSize) * roi.roiSpan, natLeft + 1, roi.hdX + roi.hdW);
-    const natBottom = clamp(roi.roiY + (stage3.maxY / gridSize) * roi.roiSpan, natTop + 1, roi.hdY + roi.hdH);
-
-    const tightNaturalRect: BubbleRect = {
-        x: natLeft,
-        y: natTop,
-        w: natRight - natLeft,
-        h: natBottom - natTop,
-    };
 
     const pxScaleX = hdPixelWidth / Math.max(1, roi.hdW);
     const pxScaleY = hdPixelHeight / Math.max(1, roi.hdH);
@@ -1136,5 +1134,7 @@ export function renderNaturalBubbleSticker(
         probRim,
         probNeckWall,
         cleanedSticker: stage3.cleanedSticker,
+        stage3EffArea,
+        stage3Aspect,
     };
 }
