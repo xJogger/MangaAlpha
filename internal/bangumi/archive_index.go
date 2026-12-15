@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +124,7 @@ type ArchiveStatus struct {
 type ArchiveIndex struct {
 	dir     string
 	dbPath  string
+	ftsPath string
 	metaURL string
 	logger  *slog.Logger
 
@@ -130,16 +132,26 @@ type ArchiveIndex struct {
 	httpClient *http.Client
 	proxyRaw   string
 
-	mu                  sync.RWMutex
-	db                  *sql.DB
-	hasRelationsTable   bool
-	importFormatVersion string
-	hasISBNCol          bool
-	hasTotalEpisodesCol bool
-	status              ArchiveStatus
-	cancel              context.CancelFunc
-	onImport            func()
-	onUpdateDone        func(result, dumpName, errMsg string)
+	mu                       sync.RWMutex
+	ftsReadMu                sync.RWMutex // guards in-flight companion ftsDB reads against premature Close() during hot-swap/close
+	db                       *sql.DB
+	ftsDB                    *sql.DB
+	ftsSig                   string
+	ftsBuildGen              uint64
+	ftsCancel                context.CancelFunc
+	ftsDoneCh                chan struct{}
+	ftsWg                    sync.WaitGroup
+	closed                   bool
+	hasRelationsTable        bool
+	importFormatVersion      string
+	hasISBNCol               bool
+	hasTotalEpisodesCol      bool
+	primaryTitleOwners       map[string]int64
+	primaryTitleOwnersLoaded bool
+	status                   ArchiveStatus
+	cancel                   context.CancelFunc
+	onImport                 func()
+	onUpdateDone             func(result, dumpName, errMsg string)
 }
 
 func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
@@ -150,12 +162,14 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 	idx := &ArchiveIndex{
 		dir:     dir,
 		dbPath:  filepath.Join(dir, "bangumi-archive.db"),
+		ftsPath: filepath.Join(dir, ftsCompanionFilename),
 		metaURL: DefaultArchiveMetaURL,
 		httpClient: &http.Client{
 			Transport: tr,
 		},
 		logger: logger,
 	}
+	cleanupStaleFTSTempFiles(dir)
 	idx.openExistingIfPresent()
 	return idx, nil
 }
@@ -220,18 +234,36 @@ func (a *ArchiveIndex) clientAndProxy() (*http.Client, string) {
 
 func (a *ArchiveIndex) Close() error {
 	a.mu.Lock()
+	a.closed = true
+	a.ftsBuildGen++
 	if a.cancel != nil {
 		a.cancel()
 	}
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
 	db := a.db
 	a.db = nil
+	a.primaryTitleOwners = nil
+	a.primaryTitleOwnersLoaded = false
 	a.mu.Unlock()
+
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
+	ftsDB := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
+	a.mu.Unlock()
+
 	a.clientMu.RLock()
 	client := a.httpClient
 	a.clientMu.RUnlock()
 	if client != nil {
 		client.CloseIdleConnections()
 	}
+	a.closeDetachedFTS(ftsDB)
 	if db != nil {
 		return db.Close()
 	}
@@ -590,19 +622,63 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 		return errors.New("subject.jsonlines not found in archive zip")
 	}
 
-	// Pass 1: collect all book subject IDs (including nsfw=true) and series flags.
+	// Pass 1: collect all book subject IDs (including nsfw=true) and lightweight
+	// Type-2 anime metadata for safe Anime->Book regional alias backflow.
+	type animeBackflowMeta struct {
+		name    string
+		nameCN  string
+		aliases []string
+	}
+	type bookPrimaryRec struct {
+		id   int64
+		name string
+		cn   string
+	}
 	bookIDs := make(map[int64]bool, 220000)
+	bookPrimRecs := make([]bookPrimaryRec, 0, 220000)
+	animeMeta := make(map[int64]animeBackflowMeta, 30000)
 	if err := streamZipLines(ctx, subjFile, func(line []byte) error {
 		var header struct {
-			ID     int64 `json:"id"`
-			Type   int   `json:"type"`
-			Series bool  `json:"series"`
+			ID      int64  `json:"id"`
+			Type    int    `json:"type"`
+			Series  bool   `json:"series"`
+			Name    string `json:"name"`
+			NameCN  string `json:"name_cn"`
+			Infobox string `json:"infobox"`
 		}
 		if err := json.Unmarshal(line, &header); err != nil {
 			return nil
 		}
 		if header.Type == 1 && header.ID > 0 {
 			bookIDs[header.ID] = header.Series
+			nameCN := strings.TrimSpace(header.NameCN)
+			if nameCN == "" && strings.Contains(header.Infobox, "中文名") {
+				nameCN = strings.TrimSpace(ParseRawInfobox(header.Infobox).TitleCN)
+			}
+			bookPrimRecs = append(bookPrimRecs, bookPrimaryRec{
+				id:   header.ID,
+				name: strings.TrimSpace(header.Name),
+				cn:   nameCN,
+			})
+		} else if header.Type == 2 && header.ID > 0 {
+			meta := animeBackflowMeta{
+				name:   strings.TrimSpace(header.Name),
+				nameCN: strings.TrimSpace(header.NameCN),
+			}
+			if header.Infobox != "" {
+				w := ParseRawInfobox(header.Infobox)
+				if meta.nameCN == "" {
+					meta.nameCN = strings.TrimSpace(w.TitleCN)
+				}
+				for _, alt := range w.Aliases {
+					for _, part := range SplitSafeAliases(alt.Title) {
+						if p := strings.TrimSpace(part); p != "" {
+							meta.aliases = appendUniqueText(meta.aliases, p)
+						}
+					}
+				}
+			}
+			animeMeta[header.ID] = meta
 		}
 		return nil
 	}); err != nil {
@@ -610,9 +686,11 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	}
 
 	// Only offprints of a series are excluded from series search. Store all
-	// valid book-to-book edges independently of that search decision.
+	// valid book-to-book edges independently of that search decision, and
+	// collect safe Type-2 Anime -> Type-1 Book adaptation links for alias backflow.
 	childTankobons := make(map[int64]struct{}, 150000)
 	var bookRelations []archiveRelationLine
+	bookToAnimeIDs := make(map[int64][]int64)
 	if relFile, ok := files["subject-relations.jsonlines"]; ok {
 		if err := streamZipLines(ctx, relFile, func(line []byte) error {
 			var rel archiveRelationLine
@@ -621,18 +699,67 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 			}
 			isParentSeries, parentExists := bookIDs[rel.SubjectID]
 			isChildSeries, childExists := bookIDs[rel.RelatedSubjectID]
-			if !parentExists || !childExists {
+			if parentExists && childExists {
+				if rel.RelationType == relationTypeTankobon && isParentSeries && !isChildSeries {
+					childTankobons[rel.RelatedSubjectID] = struct{}{}
+				}
+				bookRelations = append(bookRelations, rel)
 				return nil
 			}
-			if rel.RelationType == relationTypeTankobon && isParentSeries && !isChildSeries {
-				childTankobons[rel.RelatedSubjectID] = struct{}{}
+			if isSafeAnimeAdaptationRel(rel.RelationType) {
+				if parentExists {
+					if _, isAnime := animeMeta[rel.RelatedSubjectID]; isAnime {
+						bookToAnimeIDs[rel.SubjectID] = append(bookToAnimeIDs[rel.SubjectID], rel.RelatedSubjectID)
+					}
+				} else if childExists {
+					if _, isAnime := animeMeta[rel.SubjectID]; isAnime {
+						bookToAnimeIDs[rel.RelatedSubjectID] = append(bookToAnimeIDs[rel.RelatedSubjectID], rel.SubjectID)
+					}
+				}
 			}
-			bookRelations = append(bookRelations, rel)
 			return nil
 		}); err != nil {
 			return err
 		}
 	}
+
+	// Build primary-title ownership table across all non-tankobon books so Type-2
+	// Anime -> Type-1 Book alias backflow never injects another book's primary title
+	// as a synthetic homonym.
+	bookPrimaryTitleOwners := make(map[string]int64, len(bookPrimRecs))
+	recordBookPrimaryKey := func(raw string, sid int64) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		addKey := func(k string) {
+			if k == "" {
+				return
+			}
+			if prev, exists := bookPrimaryTitleOwners[k]; !exists {
+				bookPrimaryTitleOwners[k] = sid
+			} else if prev != sid {
+				bookPrimaryTitleOwners[k] = -1
+			}
+		}
+		k := NormalizeMatchKey(raw)
+		addKey(k)
+		simp := ToSimplified(raw)
+		if ck := crossTitleKey(simp); ck != "" && ck != k {
+			addKey(ck)
+		}
+		if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+			addKey(rk)
+		}
+	}
+	for _, rec := range bookPrimRecs {
+		if _, isChild := childTankobons[rec.id]; isChild {
+			continue
+		}
+		recordBookPrimaryKey(rec.name, rec.id)
+		recordBookPrimaryKey(rec.cn, rec.id)
+	}
+	bookPrimRecs = nil
 
 	// Pass 3: collect staff links for target book subjects (including child tankobons).
 	type staffRef struct {
@@ -780,6 +907,57 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 			}
 		}
 		authors = dedupeAuthors(authors)
+		// Safe Type-2 Anime -> Type-1 Book regional alias backflow under strict
+		// normalized JP stem equality & anti-pollution filtering.
+		if !isChild {
+			if linkedAnimes := bookToAnimeIDs[s.ID]; len(linkedAnimes) > 0 {
+				bookStem := normAnimeJPStem(s.Name)
+				if len([]rune(bookStem)) >= 2 {
+					authorPubKeys := buildSubjectAuthorPubKeys(authors, wiki.Publisher)
+					seenAliasKey := make(map[string]bool, 8+len(wiki.Aliases))
+					if k := NormalizeMatchKey(s.Name); k != "" {
+						seenAliasKey[k] = true
+					}
+					if k := NormalizeMatchKey(nameCN); k != "" {
+						seenAliasKey[k] = true
+					}
+					for _, alt := range wiki.Aliases {
+						if k := NormalizeMatchKey(alt.Title); k != "" {
+							seenAliasKey[k] = true
+						}
+					}
+					for _, aid := range linkedAnimes {
+						am, ok := animeMeta[aid]
+						if !ok || normAnimeJPStem(am.name) != bookStem {
+							continue
+						}
+						candTitles := make([]string, 0, 1+len(am.aliases))
+						if am.nameCN != "" {
+							candTitles = append(candTitles, am.nameCN)
+						}
+						candTitles = append(candTitles, am.aliases...)
+						for _, ct := range candTitles {
+							ct = strings.TrimSpace(ct)
+							if !isCleanBackflowAlias(ct, authorPubKeys) {
+								continue
+							}
+							ck := NormalizeMatchKey(ct)
+							if ck == "" || seenAliasKey[ck] {
+								continue
+							}
+							if owner, exists := bookPrimaryTitleOwners[ck]; exists && owner != s.ID {
+								continue
+							}
+							seenAliasKey[ck] = true
+							wiki.Aliases = append(wiki.Aliases, database.AlternateTitle{
+								Label: "动画回流译名",
+								Title: ct,
+							})
+						}
+					}
+				}
+			}
+		}
 		genres, tags := ClassifyTagsAndGenres(s.MetaTags, s.Tags)
 		relDate := strings.TrimSpace(s.Date)
 		if relDate == "" {
@@ -888,17 +1066,63 @@ PRAGMA journal_mode = DELETE;
 		return err
 	}
 
+	// Build companion FTS DB from the staging archive before atomic swap so
+	// fresh imports immediately mount an up-to-date companion index without
+	// holding a post-import read lock on bangumi-archive.db.
+	normDigest := strings.ToLower(strings.TrimSpace(dumpDigest))
+	newSig := archiveFTSSignature(ArchiveStatus{
+		DumpName:     dumpName,
+		DumpDigest:   normDigest,
+		ImportedAt:   importedAt,
+		SubjectCount: importedCount,
+	})
+	ftsStagingPath := filepath.Join(a.dir, ".bangumi-archive.fts.staging.db")
+	_ = os.Remove(ftsStagingPath)
+	ftsBuildErr := buildFTSCompanionFile(ctx, stagingPath, ftsStagingPath, newSig, normDigest)
+	ftsBuilt := ftsBuildErr == nil
+	if ftsBuildErr != nil && ctx.Err() == nil && a.logger != nil {
+		a.logger.Warn("build staging Bangumi companion FTS index failed", "error", ftsBuildErr)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(ftsStagingPath)
+		return err
+	}
+
 	a.mu.Lock()
+	a.ftsBuildGen++
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
 	oldDB := a.db
 	a.db = nil
+	a.primaryTitleOwners = nil
+	a.primaryTitleOwnersLoaded = false
 	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
+	oldFTS := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
+	a.mu.Unlock()
+	a.closeDetachedFTS(oldFTS)
 	if oldDB != nil {
 		_ = oldDB.Close()
 	}
 
 	if err := os.Rename(stagingPath, a.dbPath); err != nil {
+		_ = os.Remove(ftsStagingPath)
 		a.openExistingIfPresent()
 		return err
+	}
+	if ftsBuilt {
+		if err := os.Rename(ftsStagingPath, a.ftsPath); err != nil {
+			_ = os.Remove(ftsStagingPath)
+			if a.logger != nil {
+				a.logger.Warn("rename staging Bangumi companion FTS index failed", "error", err)
+			}
+		}
 	}
 	a.openExistingIfPresent()
 	if a.onImport != nil {
@@ -941,6 +1165,11 @@ func insertSubjectTerms(
 				return err
 			}
 		}
+		if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+			if _, err := termStmt.ExecContext(ctx, rk, subjectID, primary); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	if err := insertRaw(nameCN, 1); err != nil {
@@ -950,8 +1179,20 @@ func insertSubjectTerms(
 		return err
 	}
 	for _, alt := range aliases {
-		if err := insertRaw(alt.Title, 0); err != nil {
-			return err
+		rawTitle := strings.TrimSpace(alt.Title)
+		parts := SplitSafeAliases(rawTitle)
+		if len(parts) == 0 {
+			parts = []string{rawTitle}
+		}
+		if len(parts) > 1 && strings.Contains(rawTitle, "、") {
+			if err := insertRaw(rawTitle, 0); err != nil {
+				return err
+			}
+		}
+		for _, part := range parts {
+			if err := insertRaw(part, 0); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -974,7 +1215,25 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 		return
 	}
 
-	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, ""))
+	// Drain any active background companion FTS builder before opening a read-write
+	// connection to bangumi-archive.db so in-place schema upgrades never hit SQLITE_BUSY.
+	a.mu.Lock()
+	a.ftsBuildGen++
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
+	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
+	oldFTS := a.ftsDB
+	a.ftsDB = nil
+	a.ftsSig = ""
+	a.mu.Unlock()
+	a.closeDetachedFTS(oldFTS)
+
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)
@@ -1197,6 +1456,8 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 		_ = a.db.Close()
 	}
 	a.db = db
+	a.primaryTitleOwners = nil
+	a.primaryTitleOwnersLoaded = false
 	a.hasRelationsTable = hasRelTable
 	a.importFormatVersion = meta["import_format_version"]
 	a.hasISBNCol = hasISBNCol
@@ -1212,7 +1473,14 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	if !a.status.Updating {
 		a.status.Phase = "idle"
 	}
+	sig := archiveFTSSignature(a.status)
+	dumpDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+	isReady := a.status.Ready
 	a.mu.Unlock()
+
+	if isReady {
+		a.syncCompanionFTSAsync(sig, dumpDigest)
+	}
 }
 
 // Old archives also remain usable on read-only storage.
@@ -1243,8 +1511,35 @@ func (a *ArchiveIndex) Search(
 	targetIsOneShot bool,
 	limit int,
 ) ([]SubjectCandidate, error) {
+	hits, err := a.SearchDetailed(ctx, parsed, targetIsOneShot, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SubjectCandidate, len(hits))
+	for i, h := range hits {
+		out[i] = h.Candidate
+	}
+	return out, nil
+}
+
+// SearchDetailed executes four-tier progressive offline recall across
+// bangumi-archive.db and the lock-free companion bangumi-archive.fts.db:
+//
+//	Tier 2A: bgm_terms + bgm_extra_terms (resurrected split aliases) exact lookup
+//	Tier 2B: B-Tree prefix lookup (when < 8 candidates)
+//	Tier 2C: bgm_fts single-character FTS5 BM25 recall (when < 5 or no exact hit)
+//	Tier 2D: bgm_author_works author-anchored fallback (when author hint exists and
+//	         tiers 2A-2C yielded no high-confidence candidate)
+func (a *ArchiveIndex) SearchDetailed(
+	ctx context.Context,
+	parsed ParsedQuery,
+	targetIsOneShot bool,
+	limit int,
+) ([]SearchHit, error) {
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
-	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
+	db, ftsDB, hasTotalEpisodes := a.db, a.ftsDB, a.hasTotalEpisodesCol
 	a.mu.RUnlock()
 	if db == nil {
 		return nil, errors.New("Bangumi offline index is not initialized")
@@ -1261,110 +1556,476 @@ func (a *ArchiveIndex) Search(
 		if k := crossTitleKey(cand); k != "" {
 			keys = appendUniqueText(keys, k)
 		}
+		if k := romanFoldTitleKey(cand); k != "" {
+			keys = appendUniqueText(keys, k)
+		}
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(parsed.Authors) == 0 {
 		return nil, nil
 	}
 
-	subjectIDSet := make(map[int64]bool)
-	placeholders := database.Placeholders(len(keys))
-	args := make([]any, len(keys))
-	for i, k := range keys {
-		args[i] = k
-	}
-	rows, err := db.QueryContext(ctx,
-		`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+placeholders+` LIMIT 120`, args...)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			subjectIDSet[id] = true
+	subjectTiers := make(map[int64]int)
+	strongExactIDs := make(map[int64]bool)
+	weakOnlyExtraIDs := make(map[int64]bool)
+	recordTier := func(id int64, tier int) {
+		if id <= 0 {
+			return
+		}
+		if prev, ok := subjectTiers[id]; !ok || tier < prev {
+			subjectTiers[id] = tier
 		}
 	}
-	rows.Close()
 
+	// Tier 2A: Exact dictionary lookup (bgm_terms + companion bgm_extra_terms).
+	if len(keys) > 0 {
+		placeholders := database.Placeholders(len(keys))
+		args := make([]any, len(keys))
+		for i, k := range keys {
+			args[i] = k
+		}
+		rows, err := db.QueryContext(ctx,
+			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+placeholders+` LIMIT 120`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				strongExactIDs[id] = true
+				delete(weakOnlyExtraIDs, id)
+				recordTier(id, RecallTierExact)
+			}
+		}
+		rows.Close()
+
+		if ftsDB != nil {
+			if eRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT subject_id, MIN(is_weak) FROM bgm_extra_terms WHERE term_key IN `+placeholders+` GROUP BY subject_id LIMIT 80`, args...); eErr == nil {
+				for eRows.Next() {
+					var id int64
+					var isWeak int
+					if eRows.Scan(&id, &isWeak) == nil {
+						if isWeak == 0 {
+							strongExactIDs[id] = true
+							delete(weakOnlyExtraIDs, id)
+							recordTier(id, RecallTierExact)
+						} else if !strongExactIDs[id] {
+							weakOnlyExtraIDs[id] = true
+							recordTier(id, RecallTierExact)
+						}
+					}
+				}
+				eRows.Close()
+			} else if eRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+placeholders+` LIMIT 80`, args...); eErr == nil {
+				for eRows.Next() {
+					var id int64
+					if eRows.Scan(&id) == nil {
+						recordTier(id, RecallTierExact)
+					}
+				}
+				eRows.Close()
+			}
+		}
+	}
+
+	// Tier 2B: B-Tree prefix fallback on top candidate keys.
 	probePrefix := func(prefix string) {
 		pRows, err := db.QueryContext(ctx,
 			`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`,
 			prefix, prefix+"\uffff")
-		if err != nil {
-			return
+		if err == nil {
+			for pRows.Next() {
+				var id int64
+				if pRows.Scan(&id) == nil {
+					recordTier(id, RecallTierPrefix)
+				}
+			}
+			pRows.Close()
 		}
-		defer pRows.Close()
-		for pRows.Next() {
-			var id int64
-			if pRows.Scan(&id) == nil {
-				subjectIDSet[id] = true
+		if ftsDB != nil {
+			if epRows, eErr := ftsDB.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key>=? AND term_key<? LIMIT 40`,
+				prefix, prefix+"\uffff"); eErr == nil {
+				for epRows.Next() {
+					var id int64
+					if epRows.Scan(&id) == nil {
+						recordTier(id, RecallTierPrefix)
+					}
+				}
+				epRows.Close()
 			}
 		}
 	}
 	prefixKeys := keys[:min(2, len(keys))]
-
-	// Prefix fallback on top candidate keys if exact term_key returned few hits and key has >= 3 runes.
-	if len(subjectIDSet) < 8 {
+	if len(subjectTiers) < 8 {
 		for _, key := range prefixKeys {
 			if len([]rune(key)) >= 3 {
 				probePrefix(key)
 			}
 		}
 	}
-
-	// A local title may extend an indexed alias. Use shorter lookup prefixes
-	// only after the exact and full-prefix probes miss, and score the full titles.
-	if len(subjectIDSet) == 0 {
+	if len(subjectTiers) == 0 {
 		for _, key := range prefixKeys {
 			runes := []rune(key)
 			if len(runes) < 8 {
 				continue
 			}
 			probePrefix(string(runes[:max(6, len(runes)*2/3)]))
-			if len(subjectIDSet) == 0 && len(runes) >= 12 {
+			if len(subjectTiers) == 0 && len(runes) >= 12 {
 				probePrefix(string(runes[:max(6, len(runes)/2)]))
 			}
 		}
 	}
-	if len(subjectIDSet) == 0 {
-		return nil, nil
+
+	scoredHitIDs := make(map[int64]bool, 64)
+	subCtx := analyzeSubtitleQuery(parsed)
+	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
+	loadAndScore := func(ids []int64, allowAuthorFallback bool) ([]SearchHit, float64, error) {
+		if len(ids) == 0 {
+			return nil, 0, nil
+		}
+		idArgs := make([]any, len(ids))
+		for i, id := range ids {
+			idArgs[i] = id
+		}
+		sRows, err := db.QueryContext(ctx, `
+SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer sRows.Close()
+
+		var (
+			hits    []SearchHit
+			maxConf float64
+		)
+		primaryKey := ""
+		if len(keys) > 0 {
+			primaryKey = keys[0]
+		}
+		for sRows.Next() {
+			cand, err := scanSubjectCandidateRowWithOwners(sRows, primaryOwners)
+			if err != nil {
+				return nil, 0, err
+			}
+			tier := subjectTiers[cand.ID]
+			score, breakdown := scoreCandidateDetailedWithSubCtx(parsed, subCtx, cand, targetIsOneShot)
+			if score == 0 && (tier == RecallTierFTS || tier == RecallTierPhonetic || (allowAuthorFallback && tier == RecallTierAuthor)) {
+				bestF1 := 0.0
+				bestPhonF1 := 0.0
+				for _, qk := range keys[:min(2, len(keys))] {
+					qkFold := NormalizeMatchKey(normalizeNoToZhi(qk))
+					for _, rawTitle := range []string{cand.NameCN, cand.Name} {
+						if ck := NormalizeMatchKey(normalizeNoToZhi(rawTitle)); ck != "" {
+							bestF1 = max(bestF1, charMultisetF1(qkFold, ck))
+						}
+					}
+					for _, alt := range cand.AlternateTitles {
+						for _, part := range SplitSafeAliases(alt.Title) {
+							if ck := NormalizeMatchKey(normalizeNoToZhi(part)); ck != "" {
+								bestF1 = max(bestF1, charMultisetF1(qkFold, ck))
+							}
+						}
+					}
+				}
+				if tier == RecallTierPhonetic {
+					qLookup := parsed.lookupTitles()
+					for _, qt := range qLookup[:min(2, len(qLookup))] {
+						for _, rawTitle := range []string{cand.NameCN, cand.Name} {
+							if pf := PhoneticSkeletonF1(qt, rawTitle); pf > bestPhonF1 {
+								bestPhonF1 = pf
+							}
+						}
+						for _, alt := range cand.AlternateTitles {
+							if pf := PhoneticSkeletonF1(qt, alt.Title); pf > bestPhonF1 {
+								bestPhonF1 = pf
+							}
+						}
+					}
+				}
+				authorHit := false
+				if len(parsed.Authors) > 0 && len(cand.Authors) > 0 {
+					for _, qa := range parsed.Authors {
+						qak := NormalizeMatchKey(qa)
+						if len([]rune(qak)) < 2 || qak == primaryKey {
+							continue
+						}
+						for _, ca := range cand.Authors {
+							if authorsMatch(qa, ca.Name) {
+								authorHit = true
+								break
+							}
+						}
+						if authorHit {
+							break
+						}
+					}
+				}
+				if tier == RecallTierFTS && bestF1 >= 0.65 {
+					// Fuzzy FTS5 character match (e.g. 1-2 char HK/TW variant).
+					// Keep strictly below AutoMatchMinConfidence (0.72) unless Module C's
+					// Head B + author/volume evidence confirms it.
+					base := 0.36 + 0.28*bestF1
+					if authorHit {
+						base += 0.06
+						breakdown.AuthorDelta = 0.14
+					}
+					score = round3(min(0.70, base))
+					breakdown.TitleScore = round3(bestF1 * 0.72)
+					breakdown.Final = score
+				} else if tier == RecallTierPhonetic && bestPhonF1 >= 0.65 {
+					// Tier 2E coarse phonetic recall (3A, >=4 syllables): keep strictly below
+					// AutoMatchMinConfidence (0.72) so legacy callers never blind-bind purely
+					// by phonetic overlap while letting MASM-CE v2 + author/volume verify.
+					base := 0.34 + 0.24*bestPhonF1
+					if authorHit {
+						base += 0.08
+						breakdown.AuthorDelta = 0.14
+					}
+					score = round3(min(0.66, base))
+					breakdown.TitleScore = round3(max(bestF1*0.65, bestPhonF1*0.58))
+					breakdown.Final = score
+				} else if allowAuthorFallback && tier == RecallTierAuthor && authorHit {
+					// Keep strictly below AutoMatchMinConfidence (0.72) so legacy callers
+					// never blind-bind purely by author while letting Head B + volume
+					// disambiguation inspect and decide.
+					score = round3(min(0.62, 0.36+0.25*bestF1))
+					breakdown.AuthorDelta = 0.14
+					breakdown.TitleScore = round3(bestF1 * 0.5)
+					breakdown.Final = score
+				}
+			}
+			if weakOnlyExtraIDs[cand.ID] && breakdown.AuthorDelta <= 0 && score > 0.58 {
+				// Weak split alias fragment (<=2 rune, zero overlap with primary title)
+				// must never trigger high-confidence direct binding without author support.
+				score = 0.58
+				breakdown.Final = score
+			}
+			cand.Confidence = score
+			cand.Breakdown = &breakdown
+			if cand.Confidence > 0 {
+				if cand.Confidence > maxConf {
+					maxConf = cand.Confidence
+				}
+				scoredHitIDs[cand.ID] = true
+				hits = append(hits, SearchHit{Candidate: cand, RecallTier: tier})
+			}
+		}
+		if err := sRows.Err(); err != nil {
+			return nil, 0, err
+		}
+		return hits, maxConf, nil
 	}
 
-	idArgs := make([]any, 0, len(subjectIDSet))
-	for id := range subjectIDSet {
-		idArgs = append(idArgs, id)
+	initialIDs := make([]int64, 0, len(subjectTiers))
+	for id := range subjectTiers {
+		initialIDs = append(initialIDs, id)
 	}
-	sRows, err := db.QueryContext(ctx, `
-SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN `+database.Placeholders(len(idArgs)), idArgs...)
+	hits, maxConf, err := loadAndScore(initialIDs, false)
 	if err != nil {
 		return nil, err
 	}
-	defer sRows.Close()
 
-	var candidates []SubjectCandidate
-	for sRows.Next() {
-		cand, err := scanSubjectCandidateRow(sRows)
-		if err != nil {
-			return nil, err
+	hasCompatibleHighConfHit := func(list []SearchHit) bool {
+		for _, h := range list {
+			if h.Candidate.Confidence >= AutoMatchMinConfidence &&
+				h.Candidate.Breakdown != nil &&
+				h.Candidate.Breakdown.PlatformDelta >= 0 &&
+				h.Candidate.Breakdown.EditionDelta >= 0 &&
+				!weakOnlyExtraIDs[h.Candidate.ID] {
+				return true
+			}
 		}
-		score, breakdown := ScoreCandidateDetailed(parsed, cand, targetIsOneShot)
-		cand.Confidence = score
-		cand.Breakdown = &breakdown
-		if cand.Confidence > 0 {
-			candidates = append(candidates, cand)
+		return false
+	}
+	hasCompatibleHighConf := hasCompatibleHighConfHit(hits)
+
+	// When Tiers 2A-2B yielded no edition/platform-compatible high-confidence hit
+	// (e.g. a 5-rune HK/TW title like "异界笔记本" matching only a stripped alias on
+	// "文库版" / "完全收录版"), probe the 1-rune trimmed exact stem (coverage >= 80%)
+	// so the standard main edition enters the candidate pool immediately.
+	if !hasCompatibleHighConf && len(prefixKeys) > 0 {
+		var trimKeys []string
+		for _, key := range prefixKeys {
+			runes := []rune(key)
+			if len(runes) >= 5 {
+				trimKeys = appendUniqueText(trimKeys, string(runes[:len(runes)-1]))
+			}
+		}
+		if len(trimKeys) > 0 {
+			var trimIDs []int64
+			trimArgs := make([]any, len(trimKeys))
+			for i, k := range trimKeys {
+				trimArgs[i] = k
+			}
+			trimPh := database.Placeholders(len(trimKeys))
+			if tRows, tErr := db.QueryContext(ctx,
+				`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN `+trimPh+` LIMIT 60`, trimArgs...); tErr == nil {
+				for tRows.Next() {
+					var id int64
+					if tRows.Scan(&id) == nil && id > 0 {
+						if _, exists := subjectTiers[id]; !exists {
+							subjectTiers[id] = RecallTierPrefix
+							trimIDs = append(trimIDs, id)
+						}
+					}
+				}
+				tRows.Close()
+			}
+			if ftsDB != nil {
+				if etRows, eErr := ftsDB.QueryContext(ctx,
+					`SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key IN `+trimPh+` AND is_weak=0 LIMIT 40`, trimArgs...); eErr == nil {
+					for etRows.Next() {
+						var id int64
+						if etRows.Scan(&id) == nil && id > 0 {
+							if _, exists := subjectTiers[id]; !exists {
+								subjectTiers[id] = RecallTierPrefix
+								trimIDs = append(trimIDs, id)
+							}
+						}
+					}
+					etRows.Close()
+				}
+			}
+			if len(trimIDs) > 0 {
+				trimHits, trimMax, tErr := loadAndScore(trimIDs, false)
+				if tErr == nil {
+					hits = append(hits, trimHits...)
+					if trimMax > maxConf {
+						maxConf = trimMax
+					}
+					if !hasCompatibleHighConf {
+						hasCompatibleHighConf = hasCompatibleHighConfHit(trimHits)
+					}
+				}
+			}
+		}
+
+		// When a long compound/spin-off title (>= 10 runes) already had initial Tier 2A/2B
+		// hits (so the len(subjectTiers)==0 shortened probe above was skipped) yet none was a
+		// compatible high-confidence hit (e.g. blocked parent work), probe a bounded 2/3 prefix
+		// on the primary title key so spin-offs with trailing transliteration differences enter hits.
+		if !hasCompatibleHighConf && len(initialIDs) > 0 {
+			var shortPrefixIDs []int64
+			for _, key := range prefixKeys[:min(1, len(prefixKeys))] {
+				runes := []rune(key)
+				if len(runes) < 10 {
+					continue
+				}
+				pref := string(runes[:max(6, len(runes)*2/3)])
+				if pRows, pErr := db.QueryContext(ctx,
+					`SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 30`,
+					pref, pref+"\uffff"); pErr == nil {
+					for pRows.Next() {
+						var id int64
+						if pRows.Scan(&id) == nil && id > 0 {
+							if _, exists := subjectTiers[id]; !exists {
+								subjectTiers[id] = RecallTierPrefix
+								shortPrefixIDs = append(shortPrefixIDs, id)
+							}
+						}
+					}
+					pRows.Close()
+				}
+			}
+			if len(shortPrefixIDs) > 0 {
+				spHits, spMax, spErr := loadAndScore(shortPrefixIDs, false)
+				if spErr == nil {
+					hits = append(hits, spHits...)
+					if spMax > maxConf {
+						maxConf = spMax
+					}
+					if !hasCompatibleHighConf {
+						hasCompatibleHighConf = hasCompatibleHighConfHit(spHits)
+					}
+				}
+			}
 		}
 	}
-	if err := sRows.Err(); err != nil {
-		return nil, err
+
+	// Tier 2C: Companion FTS5 single-character BM25 recall when Tiers 2A-2B produced
+	// no edition/platform-compatible high-confidence match yet.
+	if ftsDB != nil && len(keys) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) {
+		var newFTSIDs []int64
+		for _, id := range queryCompanionFTS(ctx, ftsDB, parsed, 20) {
+			if _, exists := subjectTiers[id]; !exists {
+				subjectTiers[id] = RecallTierFTS
+				newFTSIDs = append(newFTSIDs, id)
+			}
+		}
+		if len(newFTSIDs) > 0 {
+			ftsHits, ftsMax, fErr := loadAndScore(newFTSIDs, false)
+			if fErr == nil {
+				hits = append(hits, ftsHits...)
+				if ftsMax > maxConf {
+					maxConf = ftsMax
+				}
+				if !hasCompatibleHighConf {
+					hasCompatibleHighConf = hasCompatibleHighConfHit(ftsHits)
+				}
+			}
+		}
+	}
+
+	// Tier 2D: Author-anchored fallback via bgm_author_works when clear author hints exist
+	// and Tiers 2A-2C produced no edition/platform-compatible high-confidence match.
+	if ftsDB != nil && len(parsed.Authors) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) {
+		primaryKey := ""
+		if len(keys) > 0 {
+			primaryKey = keys[0]
+		}
+		var newAuthorIDs []int64
+		for _, id := range queryCompanionAuthors(ctx, ftsDB, parsed, primaryKey, 120) {
+			if _, exists := subjectTiers[id]; !exists || (subCtx.subHanKey != "" && !scoredHitIDs[id]) {
+				subjectTiers[id] = RecallTierAuthor
+				newAuthorIDs = append(newAuthorIDs, id)
+			}
+		}
+		if len(newAuthorIDs) > 0 {
+			extraHits, aMax, aErr := loadAndScore(newAuthorIDs, true)
+			if aErr == nil {
+				hits = append(hits, extraHits...)
+				if aMax > maxConf {
+					maxConf = aMax
+				}
+				if !hasCompatibleHighConf {
+					hasCompatibleHighConf = hasCompatibleHighConfHit(extraHits)
+				}
+			}
+		}
+	}
+
+	// Tier 2E: Coarse phonetic syllable-bigram recall via bgm_phonetic_fts (3A boundary:
+	// strictly >=4 syllables; triggered only when Tiers 2A-2D found no compatible high-conf hit).
+	if ftsDB != nil && len(keys) > 0 && (maxConf < AutoMatchMinConfidence || !hasCompatibleHighConf) {
+		var newPhonIDs []int64
+		for _, id := range queryCompanionPhonetic(ctx, ftsDB, parsed, 16) {
+			if _, exists := subjectTiers[id]; !exists {
+				subjectTiers[id] = RecallTierPhonetic
+				newPhonIDs = append(newPhonIDs, id)
+			}
+		}
+		if len(newPhonIDs) > 0 {
+			phonHits, _, pErr := loadAndScore(newPhonIDs, false)
+			if pErr == nil {
+				hits = append(hits, phonHits...)
+			}
+		}
+	}
+
+	if len(hits) == 0 {
+		return nil, nil
 	}
 	exactQuery := parsed.Raw
 	if len(parsed.Candidates) > 0 {
 		exactQuery = parsed.Candidates[0]
 	}
-	sortSubjectCandidates(candidates, exactQuery, targetIsOneShot)
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
+	sortSearchHits(hits, exactQuery, targetIsOneShot)
+	if len(hits) > limit {
+		hits = hits[:limit]
 	}
-	return candidates, nil
+	return hits, nil
 }
 
 func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (SubjectCandidate, bool, error) {
@@ -1376,7 +2037,7 @@ func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (Subjec
 	}
 	row := db.QueryRowContext(ctx, `
 SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id=?`, subjectID)
-	cand, err := scanSubjectCandidateRow(row)
+	cand, err := scanSubjectCandidateRowWithOwners(row, a.getPrimaryTitleOwners(ctx, db))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubjectCandidate{}, false, nil
 	}
@@ -1453,7 +2114,76 @@ func archiveSubjectColumns(hasTotalEpisodes bool) string {
 	return columns + ",NULL"
 }
 
+// loadPrimaryTitleOwners scans bgm_terms WHERE is_primary = 1 into an immutable map of
+// normalized primary title key -> sole owner subject_id (or -1 when >= 2 subjects share
+// the exact same primary key). Used by both companion FTS building and query-time
+// candidate scanning so 1B cross-lingual aliases never collide with another book's
+// primary title.
+func loadPrimaryTitleOwners(ctx context.Context, db *sql.DB) (map[string]int64, error) {
+	if db == nil {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT term_key, subject_id FROM bgm_terms WHERE is_primary = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	owners := make(map[string]int64, 200000)
+	for rows.Next() {
+		var tk string
+		var sid int64
+		if rows.Scan(&tk, &sid) == nil && tk != "" {
+			if prev, exists := owners[tk]; !exists {
+				owners[tk] = sid
+			} else if prev != sid {
+				owners[tk] = -1
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return owners, nil
+}
+
+func (a *ArchiveIndex) getPrimaryTitleOwners(ctx context.Context, db *sql.DB) map[string]int64 {
+	if a == nil || db == nil {
+		return nil
+	}
+	crossDict := DefaultCrossLingualDict()
+	if crossDict == nil || crossDict.Len() == 0 {
+		return nil
+	}
+	a.mu.RLock()
+	if a.db == db && a.primaryTitleOwnersLoaded {
+		owners := a.primaryTitleOwners
+		a.mu.RUnlock()
+		return owners
+	}
+	a.mu.RUnlock()
+
+	owners, err := loadPrimaryTitleOwners(ctx, db)
+	if err != nil {
+		return nil
+	}
+	a.mu.Lock()
+	if a.db == db {
+		if a.primaryTitleOwnersLoaded {
+			owners = a.primaryTitleOwners
+		} else {
+			a.primaryTitleOwners = owners
+			a.primaryTitleOwnersLoaded = true
+		}
+	}
+	a.mu.Unlock()
+	return owners
+}
+
 func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCandidate, error) {
+	return scanSubjectCandidateRowWithOwners(scanner, nil)
+}
+
+func scanSubjectCandidateRowWithOwners(scanner interface{ Scan(...any) error }, primaryTitleOwners map[string]int64) (SubjectCandidate, error) {
 	var (
 		c                          SubjectCandidate
 		isSeries                   int
@@ -1489,7 +2219,104 @@ func scanSubjectCandidateRow(scanner interface{ Scan(...any) error }) (SubjectCa
 	_ = json.Unmarshal([]byte(genresJSON), &c.Genres)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	_ = json.Unmarshal([]byte(authorsJSON), &c.Authors)
-	_ = json.Unmarshal([]byte(altTitlesJSON), &c.AlternateTitles)
+	extraDictAliases, extraDictPubs := DefaultCrossLingualDict().Lookup(c.ID)
+	if len(extraDictPubs) > 0 {
+		c.Publisher = mergePublisherStrings(c.Publisher, extraDictPubs)
+	}
+	var rawAlts []database.AlternateTitle
+	_ = json.Unmarshal([]byte(altTitlesJSON), &rawAlts)
+	if len(rawAlts) > 0 || len(extraDictAliases) > 0 {
+		authorPubKeys := buildSubjectAuthorPubKeys(c.Authors, c.Publisher)
+		expanded := make([]database.AlternateTitle, 0, len(rawAlts)+len(extraDictAliases))
+		seenAlt := make(map[string]bool, len(rawAlts)+len(extraDictAliases))
+		seenAltKey := make(map[string]bool, len(rawAlts)+len(extraDictAliases))
+		splitKeys := make(map[string]bool)
+		intactKeys := make(map[string]bool)
+		weakKeys := make(map[string]bool)
+		strongKeys := make(map[string]bool)
+		for _, alt := range rawAlts {
+			rawTitle := strings.TrimSpace(alt.Title)
+			parts := SplitSafeAliases(rawTitle)
+			if len(parts) == 0 {
+				parts = []string{rawTitle}
+			}
+			isSplit := len(parts) > 1
+			// Preserve intact sentence-style aliases containing Japanese/Chinese enumeration
+			// comma "、" (e.g. "勇者大人、洗澡水温合适吗？") alongside split parts so exact
+			// lookup and Head B never lose the original unsplit alias.
+			if isSplit && strings.Contains(rawTitle, "、") && !seenAlt[rawTitle] {
+				if rk := NormalizeMatchKey(rawTitle); rk != "" && !authorPubKeys[rk] {
+					intactKeys[rk] = true
+					strongKeys[rk] = true
+					seenAltKey[rk] = true
+					seenAlt[rawTitle] = true
+					expanded = append(expanded, database.AlternateTitle{Label: alt.Label, Title: rawTitle})
+				}
+			}
+			for _, part := range parts {
+				if part == "" {
+					continue
+				}
+				k := NormalizeMatchKey(part)
+				if isSplit && k != "" && authorPubKeys[k] {
+					// Discard glued-alias fragment colliding with this subject's own author/publisher
+					// (e.g. "StudioAlpha/奇迹.轨迹" -> drop fake title "StudioAlpha", keep "奇迹.轨迹").
+					continue
+				}
+				if k != "" {
+					if isSplit {
+						splitKeys[k] = true
+						if isWeakSplitAliasFragment(part, c.NameCN, c.Name) {
+							weakKeys[k] = true
+						} else {
+							strongKeys[k] = true
+						}
+					} else {
+						intactKeys[k] = true
+						strongKeys[k] = true
+					}
+					seenAltKey[k] = true
+				}
+				if seenAlt[part] {
+					continue
+				}
+				seenAlt[part] = true
+				expanded = append(expanded, database.AlternateTitle{Label: alt.Label, Title: part})
+			}
+		}
+		for _, da := range extraDictAliases {
+			da = strings.TrimSpace(da)
+			if da == "" {
+				continue
+			}
+			k := NormalizeMatchKey(da)
+			if len([]rune(k)) < 2 || authorPubKeys[k] {
+				continue
+			}
+			if owner, exists := primaryTitleOwners[k]; exists && owner != c.ID {
+				continue
+			}
+			intactKeys[k] = true
+			strongKeys[k] = true
+			if seenAlt[da] || seenAltKey[k] {
+				continue
+			}
+			seenAlt[da] = true
+			seenAltKey[k] = true
+			expanded = append(expanded, database.AlternateTitle{Label: "权威异译", Title: da})
+		}
+		c.AlternateTitles = expanded
+		for k := range splitKeys {
+			if !intactKeys[k] {
+				c.splitAliasKeys = append(c.splitAliasKeys, k)
+			}
+		}
+		for k := range weakKeys {
+			if !strongKeys[k] {
+				c.weakSplitAliasKeys = append(c.weakSplitAliasKeys, k)
+			}
+		}
+	}
 	return c, nil
 }
 
@@ -1555,4 +2382,46 @@ func dedupeAuthors(items []database.Author) []database.Author {
 		out = append(out, database.Author{Name: name, Role: role})
 	}
 	return out
+}
+
+func isSafeAnimeAdaptationRel(relType int) bool {
+	switch relType {
+	case 1, 1002, 1004, 1005, 1006, 1007:
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	backflowAnimeTailRe = regexp.MustCompile(`(?i)(?:\s*(?:the\s+animation|animation|tv|ova|oad|ona|movie|film|第[0-9一二三四五六七八九十]+[期季]|season\s*\d+))+$`)
+	backflowDirtyRe     = regexp.MustCompile(`(?i)(?:剧场版|电影版|动画版|电视动画|\btv\s*动画|\bova\b|\boad\b|\bona\b|第\s*[0-9一二三四五六七八九十]+\s*[季期]|season\s*\d+|外传|前传|番外篇|特别篇|总集篇|广播剧|真人版|舞台剧|游戏版|轻小说|角色列表|章节列表|单行本列表|设定集|画集|公式书)`)
+)
+
+func normAnimeJPStem(raw string) string {
+	s := strings.TrimSpace(ToSimplified(foldUnicodeConfusables(raw)))
+	s = backflowAnimeTailRe.ReplaceAllString(s, "")
+	return NormalizeMatchKey(s)
+}
+
+func isCleanBackflowAlias(raw string, authorPubKeys map[string]bool) bool {
+	s := strings.TrimSpace(ToSimplified(raw))
+	if s == "" {
+		return false
+	}
+	rLen := len([]rune(s))
+	if rLen < 2 || rLen > 48 {
+		return false
+	}
+	if backflowDirtyRe.MatchString(s) {
+		return false
+	}
+	k := NormalizeMatchKey(s)
+	if len([]rune(k)) < 2 || authorPubKeys[k] {
+		return false
+	}
+	if isNoiseBracket(s) || matchPublisher(s) != "" {
+		return false
+	}
+	return true
 }

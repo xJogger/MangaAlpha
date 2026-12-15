@@ -19,6 +19,7 @@ const (
 	ScrapeStatusNone      = "none"
 	ScrapeStatusMatched   = "matched"
 	ScrapeStatusUnmatched = "unmatched"
+	ScrapeStatusAmbiguous = "ambiguous"
 	ScrapeStatusSkipped   = "skipped"
 
 	EPUBModeAuto        = "auto"
@@ -270,58 +271,73 @@ type AlternateTitle struct {
 	Title string `json:"title"`
 }
 
+type ScrapeCandidateSummary struct {
+	SubjectID     int64    `json:"subjectId"`
+	Name          string   `json:"name"`
+	NameCN        string   `json:"nameCn"`
+	Authors       []string `json:"authors"`
+	PlatformLabel string   `json:"platformLabel"`
+	TotalVolumes  *int     `json:"totalVolumes,omitempty"`
+	Rank          int      `json:"rank,omitempty"`
+	Score         *float64 `json:"score,omitempty"`
+	Confidence    float64  `json:"confidence"`
+	CoverURL      string   `json:"coverUrl"`
+	Reason        string   `json:"reason,omitempty"`
+}
+
 type SeriesMetadata struct {
-	SeriesID            string           `json:"seriesId"`
-	BgmSubjectID        *int64           `json:"bgmSubjectId,omitempty"`
-	ExtSourceID         string           `json:"extSourceId,omitempty"`
-	ExtEntryID          string           `json:"extEntryId,omitempty"`
-	ExtCoverURL         string           `json:"-"`
-	ExtCoverPath        string           `json:"-"`
-	MatchOrigin         string           `json:"matchOrigin,omitempty"`
-	ScrapeStatus        string           `json:"scrapeStatus"`
-	ScrapeConfidence    float64          `json:"scrapeConfidence"`
-	ScrapeSyncedAt      *string          `json:"scrapeSyncedAt,omitempty"`
-	CoverSource         string           `json:"coverSource"`
-	BgmCoverURL         string           `json:"bgmCoverUrl,omitempty"`
-	BgmCoverPath        string           `json:"-"`
-	BgmRank             *int             `json:"bgmRank,omitempty"`
-	BgmScore            *float64         `json:"bgmScore,omitempty"`
-	Status              string           `json:"status"`
-	StatusLock          bool             `json:"statusLock"`
-	Title               string           `json:"title"`
-	TitleLock           bool             `json:"titleLock"`
-	TitleSort           string           `json:"titleSort"`
-	TitleSortLock       bool             `json:"titleSortLock"`
-	Summary             string           `json:"summary"`
-	SummaryLock         bool             `json:"summaryLock"`
-	ReadingDirection    string           `json:"readingDirection"`
-	ReadingDirLock      bool             `json:"readingDirectionLock"`
-	Publisher           string           `json:"publisher"`
-	PublisherLock       bool             `json:"publisherLock"`
-	AgeRating           *int             `json:"ageRating"`
-	AgeRatingLock       bool             `json:"ageRatingLock"`
-	Language            string           `json:"language"`
-	LanguageLock        bool             `json:"languageLock"`
-	TotalBookCount      *int             `json:"totalBookCount"`
-	TotalEpisodeCount   *int             `json:"totalEpisodeCount,omitempty"`
-	TotalBookCountLock  bool             `json:"totalBookCountLock"`
-	ReleaseDate         string           `json:"releaseDate"`
-	ReleaseDateLock     bool             `json:"releaseDateLock"`
-	Genres              []string         `json:"genres"`
-	GenresLock          bool             `json:"genresLock"`
-	Tags                []string         `json:"tags"`
-	TagsLock            bool             `json:"tagsLock"`
-	Authors             []Author         `json:"authors"`
-	AuthorsLock         bool             `json:"authorsLock"`
-	AlternateTitles     []AlternateTitle `json:"alternateTitles"`
-	AlternateTitlesLock bool             `json:"alternateTitlesLock"`
-	Links               []WebLink        `json:"links"`
-	LinksLock           bool             `json:"linksLock"`
-	SharingLabels       []string         `json:"sharingLabels"`
-	SharingLabelsLock   bool             `json:"sharingLabelsLock"`
-	IsNSFW              bool             `json:"isNsfw"`
-	NSFWLock            bool             `json:"nsfwLock"`
-	UpdatedAt           time.Time        `json:"updatedAt"`
+	SeriesID            string                   `json:"seriesId"`
+	BgmSubjectID        *int64                   `json:"bgmSubjectId,omitempty"`
+	ExtSourceID         string                   `json:"extSourceId,omitempty"`
+	ExtEntryID          string                   `json:"extEntryId,omitempty"`
+	ExtCoverURL         string                   `json:"-"`
+	ExtCoverPath        string                   `json:"-"`
+	MatchOrigin         string                   `json:"matchOrigin,omitempty"`
+	ScrapeStatus        string                   `json:"scrapeStatus"`
+	ScrapeConfidence    float64                  `json:"scrapeConfidence"`
+	ScrapeSyncedAt      *string                  `json:"scrapeSyncedAt,omitempty"`
+	ScrapeCandidates    []ScrapeCandidateSummary `json:"scrapeCandidates"`
+	CoverSource         string                   `json:"coverSource"`
+	BgmCoverURL         string                   `json:"bgmCoverUrl,omitempty"`
+	BgmCoverPath        string                   `json:"-"`
+	BgmRank             *int                     `json:"bgmRank,omitempty"`
+	BgmScore            *float64                 `json:"bgmScore,omitempty"`
+	Status              string                   `json:"status"`
+	StatusLock          bool                     `json:"statusLock"`
+	Title               string                   `json:"title"`
+	TitleLock           bool                     `json:"titleLock"`
+	TitleSort           string                   `json:"titleSort"`
+	TitleSortLock       bool                     `json:"titleSortLock"`
+	Summary             string                   `json:"summary"`
+	SummaryLock         bool                     `json:"summaryLock"`
+	ReadingDirection    string                   `json:"readingDirection"`
+	ReadingDirLock      bool                     `json:"readingDirectionLock"`
+	Publisher           string                   `json:"publisher"`
+	PublisherLock       bool                     `json:"publisherLock"`
+	AgeRating           *int                     `json:"ageRating"`
+	AgeRatingLock       bool                     `json:"ageRatingLock"`
+	Language            string                   `json:"language"`
+	LanguageLock        bool                     `json:"languageLock"`
+	TotalBookCount      *int                     `json:"totalBookCount"`
+	TotalEpisodeCount   *int                     `json:"totalEpisodeCount,omitempty"`
+	TotalBookCountLock  bool                     `json:"totalBookCountLock"`
+	ReleaseDate         string                   `json:"releaseDate"`
+	ReleaseDateLock     bool                     `json:"releaseDateLock"`
+	Genres              []string                 `json:"genres"`
+	GenresLock          bool                     `json:"genresLock"`
+	Tags                []string                 `json:"tags"`
+	TagsLock            bool                     `json:"tagsLock"`
+	Authors             []Author                 `json:"authors"`
+	AuthorsLock         bool                     `json:"authorsLock"`
+	AlternateTitles     []AlternateTitle         `json:"alternateTitles"`
+	AlternateTitlesLock bool                     `json:"alternateTitlesLock"`
+	Links               []WebLink                `json:"links"`
+	LinksLock           bool                     `json:"linksLock"`
+	SharingLabels       []string                 `json:"sharingLabels"`
+	SharingLabelsLock   bool                     `json:"sharingLabelsLock"`
+	IsNSFW              bool                     `json:"isNsfw"`
+	NSFWLock            bool                     `json:"nsfwLock"`
+	UpdatedAt           time.Time                `json:"updatedAt"`
 
 	titleSourceProjection string
 	// Explicit source values can replace a fallback inferred from Bangumi.

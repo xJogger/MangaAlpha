@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS series_metadata (
   scrape_status TEXT NOT NULL DEFAULT 'none',
   scrape_confidence REAL NOT NULL DEFAULT 0,
   scrape_synced_at TEXT,
+  scrape_candidates_json TEXT NOT NULL DEFAULT '[]',
   cover_source TEXT NOT NULL DEFAULT 'auto',
   bgm_cover_url TEXT NOT NULL DEFAULT '',
   bgm_cover_path TEXT NOT NULL DEFAULT '',

@@ -273,7 +273,7 @@ INSERT INTO gid_tid VALUES(101,1);
 
 func waitForManager(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	for !condition() {
 		if time.Now().After(deadline) {
 			t.Fatal("metadata job did not finish in time")

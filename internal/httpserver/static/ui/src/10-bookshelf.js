@@ -849,6 +849,7 @@
                     <option value="">全部</option>
                     <option value="matched" ${scrapeStatus === 'matched' ? 'selected' : ''}>已匹配</option>
                     <option value="manual" ${scrapeStatus === 'manual' ? 'selected' : ''}>手动指定</option>
+                    <option value="ambiguous" ${scrapeStatus === 'ambiguous' ? 'selected' : ''}>同名待确认</option>
                     <option value="unmatched" ${scrapeStatus === 'unmatched' ? 'selected' : ''}>未匹配</option>
                     <option value="none" ${(scrapeStatus === 'none' || scrapeStatus === 'pending') ? 'selected' : ''}>尚未刮削</option>
                   </select>

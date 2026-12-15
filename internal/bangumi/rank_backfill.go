@@ -181,13 +181,14 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 		return 0, err
 	}
 
+	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
 	updatedSeries := 0
 	for start := 0; start < len(subjectIDs); start += 250 {
 		if err := ctx.Err(); err != nil {
 			return updatedSeries, err
 		}
 		chunk := subjectIDs[start:min(start+250, len(subjectIDs))]
-		subjects, err := loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, chunk)
+		subjects, err := loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, chunk, primaryOwners)
 		if err != nil {
 			return updatedSeries, err
 		}
@@ -254,7 +255,7 @@ func seriesBackfillSignature(status ArchiveStatus) string {
 	return base + "|algo:" + seriesBackfillAlgoVersion
 }
 
-func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, hasTotalEpisodes bool, ids []int64) (map[int64]SubjectCandidate, error) {
+func loadArchiveSubjectsBatch(ctx context.Context, db *sql.DB, hasTotalEpisodes bool, ids []int64, primaryOwners map[string]int64) (map[int64]SubjectCandidate, error) {
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
@@ -267,7 +268,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 	defer rows.Close()
 	out := make(map[int64]SubjectCandidate, len(ids))
 	for rows.Next() {
-		cand, err := scanSubjectCandidateRow(rows)
+		cand, err := scanSubjectCandidateRowWithOwners(rows, primaryOwners)
 		if err != nil {
 			return nil, err
 		}

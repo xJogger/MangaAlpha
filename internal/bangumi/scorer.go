@@ -19,28 +19,30 @@ const (
 )
 
 type SubjectCandidate struct {
-	ID              int64                     `json:"id"`
-	Platform        int                       `json:"platform"`
-	PlatformLabel   string                    `json:"platformLabel"`
-	IsSeries        bool                      `json:"isSeries"`
-	NSFW            bool                      `json:"nsfw"`
-	Name            string                    `json:"name"`
-	NameCN          string                    `json:"nameCn"`
-	Summary         string                    `json:"summary"`
-	Publisher       string                    `json:"publisher"`
-	Status          string                    `json:"status"`
-	ReleaseDate     string                    `json:"releaseDate"`
-	TotalVolumes    *int                      `json:"totalVolumes,omitempty"`
-	TotalEpisodes   *int                      `json:"totalEpisodes,omitempty"`
-	Score           *float64                  `json:"score,omitempty"`
-	Rank            int                       `json:"rank,omitempty"`
-	CoverURL        string                    `json:"coverUrl"`
-	Genres          []string                  `json:"genres"`
-	Tags            []string                  `json:"tags"`
-	Authors         []database.Author         `json:"authors"`
-	AlternateTitles []database.AlternateTitle `json:"alternateTitles"`
-	Confidence      float64                   `json:"confidence"`
-	Breakdown       *ScoreBreakdown           `json:"breakdown,omitempty"`
+	ID                 int64                     `json:"id"`
+	Platform           int                       `json:"platform"`
+	PlatformLabel      string                    `json:"platformLabel"`
+	IsSeries           bool                      `json:"isSeries"`
+	NSFW               bool                      `json:"nsfw"`
+	Name               string                    `json:"name"`
+	NameCN             string                    `json:"nameCn"`
+	Summary            string                    `json:"summary"`
+	Publisher          string                    `json:"publisher"`
+	Status             string                    `json:"status"`
+	ReleaseDate        string                    `json:"releaseDate"`
+	TotalVolumes       *int                      `json:"totalVolumes,omitempty"`
+	TotalEpisodes      *int                      `json:"totalEpisodes,omitempty"`
+	Score              *float64                  `json:"score,omitempty"`
+	Rank               int                       `json:"rank,omitempty"`
+	CoverURL           string                    `json:"coverUrl"`
+	Genres             []string                  `json:"genres"`
+	Tags               []string                  `json:"tags"`
+	Authors            []database.Author         `json:"authors"`
+	AlternateTitles    []database.AlternateTitle `json:"alternateTitles"`
+	Confidence         float64                   `json:"confidence"`
+	Breakdown          *ScoreBreakdown           `json:"breakdown,omitempty"`
+	splitAliasKeys     []string
+	weakSplitAliasKeys []string
 }
 
 // ScoreBreakdown explains why a candidate received its confidence so an
@@ -115,16 +117,38 @@ func ScoreCandidate(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bo
 // ScoreCandidateDetailed is ScoreCandidate plus the per-component breakdown
 // exposed to the auto-match diagnostics panel.
 func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOneShot bool) (float64, ScoreBreakdown) {
+	return scoreCandidateDetailedWithSubCtx(query, analyzeSubtitleQuery(query), cand, targetIsOneShot)
+}
+
+func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryContext, cand SubjectCandidate, targetIsOneShot bool) (float64, ScoreBreakdown) {
 	var b ScoreBreakdown
-	var bestTitleScore float64
-	var matchedIdx int
-	var matchedQueryKey, matchedQueryRaw string
-	var exactTitle bool
+	var (
+		bestTitleScore          float64
+		matchedIdx              int
+		matchedQueryKey         string
+		matchedQueryRaw         string
+		exactTitle              bool
+		matchedViaLCP           bool
+		matchedLCPCrossS        bool
+		matchedViaSubtitleInfix bool
+	)
 	if len(query.compoundTitles) > 0 {
 		bestTitleScore, matchedQueryRaw, exactTitle = compoundTitleScore(query.compoundTitles, cand)
 		matchedQueryKey = exactTitleKey(matchedQueryRaw)
 	} else {
-		bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, exactTitle = ordinaryTitleScore(query, cand)
+		bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, exactTitle, matchedViaLCP, matchedLCPCrossS = ordinaryTitleScore(query, cand)
+		if subCtx.subHanKey != "" && bestTitleScore < 0.86 {
+			if subSc, subStemHit, _ := subtitleInfixMatchScore(subCtx, cand); subStemHit && subSc > bestTitleScore {
+				bestTitleScore = subSc
+				matchedViaSubtitleInfix = true
+				matchedViaLCP = false
+				matchedLCPCrossS = false
+				if matchedQueryKey == "" {
+					matchedQueryKey = subCtx.fullKey
+					matchedQueryRaw = subCtx.fullRaw
+				}
+			}
+		}
 	}
 	if bestTitleScore < 0.35 {
 		return 0, b
@@ -168,44 +192,71 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	}
 
 	// Edition hint alignment (e.g. "完全版" in folder name matches "完全版" in Bangumi title,
-	// normalized by edition family across CN/JP/EN variants).
+	// normalized by edition family across CN/JP/EN variants). Cosmetic color modifiers such as
+	// "全彩 / 彩色版 / 全彩版" never penalize the standard main entry, while still keeping main
+	// editions ahead of unrelated structural re-editions (e.g. 文库版 / 完全版 / 完全收录版).
 	combinedTitle := ToSimplified(cand.NameCN + " " + cand.Name)
+	combinedWithAliases := combinedTitle
+	for _, alt := range cand.AlternateTitles {
+		if strings.TrimSpace(alt.Title) != "" {
+			combinedWithAliases += " " + ToSimplified(alt.Title)
+		}
+	}
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 	candFamilies := extractHighSpecEditionFamilies(combinedTitle)
+	candAliasFamilies := extractHighSpecEditionFamilies(combinedWithAliases)
+	candStructuralFams, candHasColor := splitEditionFamilies(candFamilies)
+	candAliasStructuralFams, candAliasHasColor := splitEditionFamilies(candAliasFamilies)
+	qNonCosmeticHints := nonCosmeticEditionHints(query.EditionHints)
+	hasExtraSuffix := false
+	for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
+		if strings.Contains(combinedTitle, suffix) {
+			hasExtraSuffix = true
+			break
+		}
+	}
 	switch {
-	case len(queryFamilies) > 0:
+	case len(qStructuralFams) > 0:
 		switch {
-		case sharesEditionFamily(queryFamilies, candFamilies):
+		case sharesEditionFamily(qStructuralFams, candStructuralFams) || sharesEditionFamily(qStructuralFams, candAliasStructuralFams):
 			score += 0.06
 			b.EditionDelta = 0.06
-		case len(candFamilies) > 0:
+		case len(candStructuralFams) > 0:
 			score -= 0.08
 			b.EditionDelta = -0.08
 		default:
 			score -= 0.03
 			b.EditionDelta = -0.03
 		}
-	case len(query.EditionHints) > 0:
-		for _, ed := range query.EditionHints {
-			if strings.Contains(combinedTitle, ed) {
+	case qHasColor:
+		switch {
+		case (candHasColor || candAliasHasColor) && len(candStructuralFams) == 0:
+			score += 0.06
+			b.EditionDelta = 0.06
+		case len(candStructuralFams) > 0 || hasExtraSuffix:
+			score -= 0.05
+			b.EditionDelta = -0.05
+		}
+	case len(qNonCosmeticHints) > 0:
+		matchedHint := false
+		for _, ed := range qNonCosmeticHints {
+			if strings.Contains(combinedTitle, ToSimplified(ed)) {
 				score += 0.04
 				b.EditionDelta = 0.04
+				matchedHint = true
 				break
 			}
 		}
-	default:
-		// When folder has NO edition hint, slightly prefer main entry over high-spec editions / extras.
-		if len(candFamilies) > 0 {
+		if !matchedHint && candidateIsSpinoffParentSwallow(analyzeSpinoffQuery(query), cand) {
 			score -= 0.05
 			b.EditionDelta = -0.05
-		} else {
-			for _, suffix := range []string{"画集", "公式", "外传", "选集", "公式ガイド"} {
-				if strings.Contains(combinedTitle, suffix) {
-					score -= 0.05
-					b.EditionDelta = -0.05
-					break
-				}
-			}
+		}
+	default:
+		// When folder has NO edition hint, slightly prefer main entry over high-spec editions / extras.
+		if len(candFamilies) > 0 || hasExtraSuffix {
+			score -= 0.05
+			b.EditionDelta = -0.05
 		}
 	}
 
@@ -262,6 +313,65 @@ func ScoreCandidateDetailed(query ParsedQuery, cand SubjectCandidate, targetIsOn
 	}
 
 	score = round3(min(0.99, max(0, score)))
+
+	// Explicit multi-part arc conflict (e.g. "第1部"/"PART 7" vs "第9部"), trailing
+	// sequel generation conflict (e.g. "星辰武道Ⅱ"/"都市怪谈II" vs Part 1), and spin-off
+	// parent-swallow guards keep distractors below AutoMatchMinConfidence even for
+	// direct Search/ScoreCandidate callers so Tier 2C/2D recall never short-circuits.
+	qPart := extractQueryExplicitPartNumber(query)
+	partMatched := false
+	if qPart > 0 {
+		if cParts := extractCandidatePartNumbers(cand); len(cParts) > 0 {
+			if slices.Contains(cParts, qPart) {
+				partMatched = true
+			} else {
+				score = min(score, 0.35)
+				if b.EditionDelta >= 0 {
+					b.EditionDelta = -0.08
+				}
+			}
+		}
+	}
+	if qSeqGen, qSeqBase := extractQueryTrailingSequelGen(query); qSeqGen >= 2 {
+		if !candidateHasSequelGen(cand, qSeqGen) && !candidateIsOmnibusCollection(cand) &&
+			!(exactTitle && candidateIsDistinctSubtitleFromSequelBase(cand, qSeqBase)) {
+			score = min(score, 0.58)
+		}
+	}
+	spCtx := analyzeSpinoffQuery(query)
+	if spCtx.hasSpinoff && candidateIsSpinoffParentSwallow(spCtx, cand) {
+		score = min(score, 0.62)
+		if b.EditionDelta >= 0 {
+			b.EditionDelta = -0.05
+		}
+	}
+	// Subtitle / generation-prefix parent-hijack guard (1A): prevent a bare parent series
+	// from hijacking an independent sequel/arc carrying a non-edition subtitle, leading
+	// exclamation generation prefix, or unseparated CJK arc suffix.
+	if !partMatched && score > 0.62 && subCtx.active() && candidateIsSubtitleParentHijack(subCtx, cand) {
+		score = min(score, 0.62)
+		if b.EditionDelta >= 0 {
+			b.EditionDelta = -0.05
+		}
+	}
+	if matchedViaSubtitleInfix && !authorMatched {
+		score = min(score, 0.65)
+	}
+	// LCP similarity guard against 1-2 char sibling-work misbinds (e.g. "优等生" vs "劣等生",
+	// "爆焰" vs "祝福"): cross-script LCP requires author or explicit part corroboration, and
+	// same-script LCP requires either explicit matching part number OR BOTH author corroboration
+	// AND explicit spin-off markers on both sides.
+	if matchedViaLCP {
+		bothSpinoff := spCtx.hasSpinoff && candidateHasSpinoffMarker(cand)
+		if matchedLCPCrossS {
+			if !authorMatched && !partMatched {
+				score = min(score, 0.65)
+			}
+		} else if !partMatched && (!authorMatched || !bothSpinoff) {
+			score = min(score, 0.56)
+		}
+	}
+
 	b.Final = score
 	return score, b
 }
@@ -380,13 +490,16 @@ func compoundTitleScore(groups []compoundTitle, cand SubjectCandidate) (best flo
 	return best, whole, best > 0
 }
 
-func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScore float64, matchedIdx int, matchedQueryKey, matchedQueryRaw string, matchedExact bool) {
+func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScore float64, matchedIdx int, matchedQueryKey, matchedQueryRaw string, matchedExact, matchedViaLCP, matchedLCPCrossS bool) {
 	var candKeys []string
 	primaryKeys := map[string]bool{}
 	fullKeys := map[string]bool{}
 	queryFamilies := extractEditionFamiliesFromHints(query.EditionHints)
+	qStructuralFams, qHasColor := splitEditionFamilies(queryFamilies)
 	candFamilies := extractHighSpecEditionFamilies(cand.NameCN + " " + cand.Name)
-	editionFamilyMatched := len(queryFamilies) > 0 && sharesEditionFamily(queryFamilies, candFamilies)
+	candStructuralFams, candHasColor := splitEditionFamilies(candFamilies)
+	editionFamilyMatched := (len(qStructuralFams) > 0 && sharesEditionFamily(qStructuralFams, candStructuralFams)) ||
+		(len(qStructuralFams) == 0 && qHasColor && candHasColor && len(candStructuralFams) == 0)
 	addKey := func(raw string, primary bool) {
 		k := NormalizeMatchKey(raw)
 		if k == "" {
@@ -420,6 +533,13 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 				primaryKeys[withX] = true
 			}
 		}
+		if rk := romanFoldTitleKey(simp); rk != "" && rk != k {
+			candKeys = appendUniqueText(candKeys, rk)
+			fullKeys[rk] = true
+			if primary {
+				primaryKeys[rk] = true
+			}
+		}
 	}
 	addKey(cand.NameCN, true)
 	addKey(cand.Name, true)
@@ -427,7 +547,7 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 		addKey(alt.Title, false)
 	}
 	if len(candKeys) == 0 {
-		return 0, 0, "", "", false
+		return 0, 0, "", "", false, false, false
 	}
 
 	for idx, qRaw := range query.Candidates {
@@ -439,23 +559,25 @@ func ordinaryTitleScore(query ParsedQuery, cand SubjectCandidate) (bestTitleScor
 		if idx > 1 {
 			rankPenalty = float64(idx-1) * 0.02
 		}
-		for _, key := range [...]string{qk, crossTitleKey(qRaw)} {
+		for _, key := range [...]string{qk, crossTitleKey(qRaw), romanFoldTitleKey(qRaw)} {
 			if key == "" {
 				continue
 			}
 			for _, ck := range candKeys {
-				s := compareNormalizedKeys(key, ck, primaryKeys[ck])
+				s, isLCP, isCrossS := compareNormalizedKeysDetailed(key, ck, primaryKeys[ck])
 				if s-rankPenalty > bestTitleScore {
 					bestTitleScore = s - rankPenalty
 					matchedIdx = idx
 					matchedQueryKey = qk
 					matchedQueryRaw = qRaw
 					matchedExact = key == ck && fullKeys[ck]
+					matchedViaLCP = isLCP
+					matchedLCPCrossS = isCrossS
 				}
 			}
 		}
 	}
-	return bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, matchedExact
+	return bestTitleScore, matchedIdx, matchedQueryKey, matchedQueryRaw, matchedExact, matchedViaLCP, matchedLCPCrossS
 }
 
 func authorsMatch(queryAuthor, candAuthor string) bool {
@@ -489,32 +611,40 @@ func leadingHanPrefix(s string) string {
 }
 
 func compareNormalizedKeys(qk, ck string, isPrimary bool) float64 {
+	s, _, _ := compareNormalizedKeysDetailed(qk, ck, isPrimary)
+	return s
+}
+
+func compareNormalizedKeysDetailed(qk, ck string, isPrimary bool) (score float64, isLCP bool, isCrossScriptLCP bool) {
 	if qk == ck {
 		if isPrimary {
-			return 0.88
+			return 0.88, false, false
 		}
-		return 0.83
+		return 0.83, false, false
 	}
 	qRunes := []rune(qk)
 	cRunes := []rune(ck)
 	minLen := min(len(qRunes), len(cRunes))
 	maxLen := max(len(qRunes), len(cRunes))
 	if minLen < 2 || maxLen == 0 {
-		return 0
+		return 0, false, false
 	}
 	ratio := float64(minLen) / float64(maxLen)
 	if strings.HasPrefix(ck, qk) || strings.HasPrefix(qk, ck) {
 		if ratio >= 0.65 {
-			return 0.68 + 0.14*ratio
+			return 0.68 + 0.14*ratio, false, false
 		}
 		if minLen >= 4 && ratio >= 0.45 {
-			return 0.56 + 0.12*ratio
+			return 0.56 + 0.12*ratio, false, false
 		}
 	}
 	if minLen >= 4 && (strings.Contains(ck, qk) || strings.Contains(qk, ck)) && ratio >= 0.55 {
-		return 0.54 + 0.12*ratio
+		return 0.54 + 0.12*ratio, false, false
 	}
-	return 0
+	if lcpScore, _, _, crossS := lcpTitleSimilarity(qk, ck); lcpScore > 0 {
+		return lcpScore, true, crossS
+	}
+	return 0, false, false
 }
 
 func ToScrapedMetadata(seriesName string, cand SubjectCandidate) database.ScrapedMetadata {

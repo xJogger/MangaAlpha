@@ -594,3 +594,132 @@ func TestImportedCoverRejectsDamagedData(t *testing.T) {
 		t.Fatalf("invalid image: %v", err)
 	}
 }
+
+func TestBangumiAmbiguousAntiHijackGuardAndHighTierTakeover(t *testing.T) {
+	ctx := t.Context()
+	store, m, root := newTestManager(t, ManagerOptions{})
+	bgm, err := bangumi.NewService(store, filepath.Join(root, "bangumi"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(); bgm.Close() })
+	m.bangumi = bgm
+	m.setIngestDebounceForTest(5 * time.Millisecond)
+
+	// Build a Bangumi archive with two evenly-matched homonyms for "双生乐园"
+	// AND two evenly-matched homonyms for "月刊星屑 2024年05月号" (magazine issue).
+	bgmZip := filepath.Join(root, "bgm-homonyms.zip")
+	{
+		f, err := os.Create(bgmZip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		w, err := zw.Create("subject.jsonlines")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{
+			`{"id":9101,"type":1,"platform":1001,"series":true,"name":"双生楽園A","name_cn":"双生乐园","infobox":"{{Infobox\n|作者= 甲作者\n|册数= 6\n}}","score":7.8,"rank":3500}`,
+			`{"id":9102,"type":1,"platform":1001,"series":true,"name":"双生楽園B","name_cn":"双生乐园","infobox":"{{Infobox\n|作者= 乙作者\n|册数= 8\n}}","score":7.7,"rank":4100}`,
+			`{"id":9201,"type":1,"platform":1001,"series":true,"name":"月刊星屑 2024年05月号 A","name_cn":"月刊星屑 2024年05月号","infobox":"{{Infobox\n|作者= 社团A\n}}","score":7.5,"rank":5000}`,
+			`{"id":9202,"type":1,"platform":1001,"series":true,"name":"月刊星屑 2024年05月号 B","name_cn":"月刊星屑 2024年05月号","infobox":"{{Infobox\n|作者= 社团B\n}}","score":7.4,"rank":5500}`,
+		} {
+			_, _ = fmt.Fprintln(w, line)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bgm.ImportArchiveZip(ctx, bgmZip, "bgm-homonyms.zip", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a downstream gallery_v1 DB:
+	// - gid 501: "[社团甲] 双生乐园 [Chinese]" -> matches bare "双生乐园" only at matchTierCoreExact with authorMatched=false (MUST BE BLOCKED!)
+	// - gid 502: "[杂志社] 月刊星屑 2024年05月号 [Digital]" -> matches "月刊星屑 2024年05月号" at matchTierCoreIssueExact (MUST ALLOW TAKEOVER!)
+	galPath := filepath.Join(root, "gallery.sqlite")
+	{
+		db, err := sql.Open("sqlite", galPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		execManagerFixture(t, db, `
+CREATE TABLE gallery (
+ gid INTEGER PRIMARY KEY, token TEXT, title TEXT, title_jpn TEXT, category TEXT, thumb TEXT,
+ uploader TEXT, posted INTEGER, filecount INTEGER, filesize INTEGER, expunged INTEGER,
+ removed INTEGER, replaced INTEGER, rating REAL, root_gid INTEGER
+);
+CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE gid_tid (gid INTEGER, tid INTEGER);
+INSERT INTO gallery(gid,token,title,title_jpn,category,expunged,removed,replaced,rating,root_gid) VALUES
+ (501,'tok501','[社团甲] 双生乐园 [Chinese]','','Doujinshi',0,0,0,4.5,501),
+ (502,'tok502','[杂志社] 月刊星屑 2024年05月号 [Digital]','','Non-H',0,0,0,4.6,502);
+`)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	galSrc := addManagerSource(t, m, database.MetadataSource{Name: "Gallery", Kind: KindOfflineSQLite, LocalPath: galPath})
+	syncManagerFixture(t, m, galSrc, false, "success")
+
+	seedMetadataLibrary(t, store, "lib_guard", true)
+	if _, err := m.SetLibrarySources(ctx, "lib_guard", []string{TargetSourceBangumi, galSrc.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedMetadataSeries(t, store, "s_blocked", "lib_guard", "双生乐园")
+	seedMetadataSeries(t, store, "s_takeover", "lib_guard", "月刊星屑 2024年05月号")
+	seedMetadataSeries(t, store, "s_ingest_amb", "lib_guard", "双生乐园")
+	// Separate cid/name for ingest series
+	if _, err := store.DB().ExecContext(ctx, `UPDATE series SET relative_path='sub/双生乐园' WHERE id='s_ingest_amb'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run multi-source scrape on lib_guard
+	run := runChainFixture(t, m, "lib_guard", bangumi.ScrapeModeForce, nil)
+	if run.Status != "success" {
+		t.Fatalf("multi-scrape failed: %+v", run)
+	}
+
+	// 1. s_blocked: Bangumi braked (ambiguous), gallery_v1 core-only hit MUST NOT hijack!
+	blockedMeta := readMetadata(t, store, "s_blocked")
+	if blockedMeta.ScrapeStatus != database.ScrapeStatusAmbiguous {
+		t.Fatalf("s_blocked status = %q, want %q (gallery_v1 hijacked? ext=%s/%s)",
+			blockedMeta.ScrapeStatus, database.ScrapeStatusAmbiguous, blockedMeta.ExtSourceID, blockedMeta.ExtEntryID)
+	}
+	if blockedMeta.ExtEntryID != "" || blockedMeta.BgmSubjectID != nil {
+		t.Fatalf("s_blocked must remain unbound when Bangumi is ambiguous and gallery is low-tier: %+v", blockedMeta)
+	}
+	if len(blockedMeta.ScrapeCandidates) != 2 {
+		t.Fatalf("s_blocked ScrapeCandidates len = %d, want 2: %+v", len(blockedMeta.ScrapeCandidates), blockedMeta.ScrapeCandidates)
+	}
+
+	// 2. s_takeover: Bangumi braked (ambiguous), gallery_v1 hit matchTierCoreIssueExact -> takeover allowed!
+	takeoverMeta := readMetadata(t, store, "s_takeover")
+	if takeoverMeta.ScrapeStatus != database.ScrapeStatusMatched || takeoverMeta.ExtEntryID != "502" {
+		t.Fatalf("s_takeover should allow matchTierCoreIssueExact gallery takeover, got status=%q ext=%s/%s",
+			takeoverMeta.ScrapeStatus, takeoverMeta.ExtSourceID, takeoverMeta.ExtEntryID)
+	}
+	if len(takeoverMeta.ScrapeCandidates) != 0 {
+		t.Fatalf("s_takeover should clear scrape_candidates_json on bind, got %+v", takeoverMeta.ScrapeCandidates)
+	}
+
+	// 3. Ingest micro-scrape (ScrapeSeriesIDsOffline) also enforces anti-hijack & persists ambiguous!
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM series_metadata WHERE series_id='s_ingest_amb'`); err != nil {
+		t.Fatal(err)
+	}
+	m.ScrapeSeriesIDsOffline(ctx, []string{"s_ingest_amb"})
+	waitForManager(t, func() bool {
+		meta := readMetadata(t, store, "s_ingest_amb")
+		return meta.ScrapeStatus == database.ScrapeStatusAmbiguous
+	})
+	ingestMeta := readMetadata(t, store, "s_ingest_amb")
+	if ingestMeta.ExtEntryID != "" || len(ingestMeta.ScrapeCandidates) != 2 {
+		t.Fatalf("ingest micro-scrape ambiguous state invalid: %+v", ingestMeta)
+	}
+}

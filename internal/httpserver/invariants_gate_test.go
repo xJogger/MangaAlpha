@@ -1332,3 +1332,98 @@ func TestClearCacheErrorNormalizationAndRedaction(t *testing.T) {
 		t.Fatalf("diagnostics export leaked cache path:\n%s", exported)
 	}
 }
+
+func TestInvariantScrapeEngineV2StaticGates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	// 1. Runtime CPUID gate on amd64 INT8 SIMD dispatch (docs/INVARIANTS.md §5.10):
+	//    dot_int8_amd64.go must guard AVX2/SSSE3 behind cpu.X86.HasAVX2 / cpu.X86.HasSSSE3.
+	dotAmd64Path := filepath.Join(repoRoot, "internal", "bangumi", "dot_int8_amd64.go")
+	dotAmd64Raw, err := os.ReadFile(dotAmd64Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", dotAmd64Path, err)
+	}
+	dotSrc := string(dotAmd64Raw)
+	for _, needle := range []string{`"golang.org/x/sys/cpu"`, "cpu.X86.HasAVX2", "cpu.X86.HasSSSE3", "DotInt8Scalar"} {
+		if !strings.Contains(dotSrc, needle) {
+			t.Fatalf("%s must contain %s to guard SIMD dispatch on non-AVX2 CPUs", dotAmd64Path, needle)
+		}
+	}
+
+	// 2. Pure embedded 1B/MASM v2 asset boundary: crosslingual_dict.go, phonetic.go, and
+	//    micro_engine.go must use //go:embed and NEVER read external hot-override files or env vars.
+	embedTargets := []struct {
+		rel      string
+		needEmb  bool
+		embAsset string
+	}{
+		{"internal/bangumi/crosslingual_dict.go", true, "//go:embed assets/bgm_crosslingual_v2.bin.gz"},
+		{"internal/bangumi/phonetic.go", true, "//go:embed assets/cjk_phonetic_v2.bin.gz"},
+		{"internal/bangumi/micro_engine.go", true, "//go:embed assets/scrape_micro_v2.masm"},
+		{"internal/bangumi/micro_engine_v2.go", false, ""},
+	}
+	fset := token.NewFileSet()
+	for _, target := range embedTargets {
+		full := filepath.Join(repoRoot, filepath.FromSlash(target.rel))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", target.rel, err)
+		}
+		src := string(raw)
+		if target.needEmb && !strings.Contains(src, target.embAsset) {
+			t.Fatalf("%s must embed %s (zero external hot-override files)", target.rel, target.embAsset)
+		}
+		for _, forbidden := range []string{"os.ReadFile", "os.Open", "os.Getenv", "os.LookupEnv"} {
+			if strings.Contains(src, forbidden) {
+				t.Fatalf("%s must not call %s (pure embedded 1B/MASM v2 contract)", target.rel, forbidden)
+			}
+		}
+		fileAST, err := parser.ParseFile(fset, full, raw, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports of %s: %v", target.rel, err)
+		}
+		for _, imp := range fileAST.Imports {
+			if unquoted, uErr := strconv.Unquote(imp.Path.Value); uErr == nil && unquoted == "os" {
+				t.Fatalf("%s must not import os (pure embedded 1B/MASM v2 contract)", target.rel)
+			}
+		}
+	}
+
+	// 3. Zero GitHub Actions schedule/cron triggers across .github/workflows/*.yml|*.yaml.
+	wfDir := filepath.Join(repoRoot, ".github", "workflows")
+	if entries, err := os.ReadDir(wfDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml")) {
+				continue
+			}
+			wfPath := filepath.Join(wfDir, e.Name())
+			raw, err := os.ReadFile(wfPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", wfPath, err)
+			}
+			for lineNo, line := range strings.Split(string(raw), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				lower := strings.ToLower(trimmed)
+				if strings.HasPrefix(lower, "schedule:") || strings.HasPrefix(lower, "- cron:") || strings.HasPrefix(lower, "cron:") {
+					t.Fatalf("%s:%d must not define schedule/cron triggers in GitHub Actions: %s", wfPath, lineNo+1, trimmed)
+				}
+			}
+		}
+	}
+
+	// 4. docs/INVARIANTS.md must document §5.10 ScrapeEngine v2 contract.
+	invPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
+	invRaw, err := os.ReadFile(invPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", invPath, err)
+	}
+	if !strings.Contains(string(invRaw), "### 5.10") {
+		t.Fatalf("%s must contain ### 5.10 section for ScrapeEngine v2 contract", invPath)
+	}
+}

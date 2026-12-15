@@ -22,13 +22,14 @@ type offlineHit struct {
 	meta     database.ScrapedMetadata
 }
 
-func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan scrapePlan, force bool) ([]offlineHit, error) {
+func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan scrapePlan, force bool) ([]offlineHit, *bangumi.OfflineMatchOutcome, error) {
 	series := target.series
 	chain := plan.chain(series.LibraryID)
 	cleanSeriesName := firstNonEmpty(StripArchiveExt(series.Name), strings.TrimSpace(series.Name))
-	parsed := bangumi.ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
+	parsed := bangumi.ParseSeriesHybrid(cleanSeriesName, series.RelativePath)
 	titles := append([]string{cleanSeriesName}, parsed.Candidates...)
 	var hits []offlineHit
+	var bangumiAmbiguous *bangumi.OfflineMatchOutcome
 	var embedded *EmbeddedMeta
 	readCached := false
 	anchorInChain := false
@@ -42,12 +43,14 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 				continue
 			}
 			anchorInChain = true
-			meta, err := m.matchOfflineBangumi(ctx, target, parsed, plan, force)
+			meta, amb, err := m.matchOfflineBangumi(ctx, target, parsed, plan, force)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if meta.SubjectID > 0 {
 				hits = append(hits, offlineHit{source: src, sourceID: link.SourceID, rank: rank, meta: meta})
+			} else if amb != nil && bangumiAmbiguous == nil {
+				bangumiAmbiguous = amb
 			}
 			continue
 		}
@@ -80,17 +83,30 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 				authors = append(slices.Clone(authors), komgaParsedAuthors(bookParsed)...)
 			}
 		}
-		entry, confidence, err := m.matchSidecarWithRaw(ctx, src.ID, matchTitles, authors, rawInputs, target.coverSHA1, embedded, komga)
+		detail, err := m.matchSidecarWithRawDetailed(ctx, src.ID, matchTitles, authors, rawInputs, target.coverSHA1, embedded, komga)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		entry, confidence, matchTier, authorMatched := detail.entry, detail.confidence, detail.tier, detail.authorMatched
 		origin := "auto"
+		// Anti-hijack guard: when upstream Bangumi braked on exact homonym ambiguity,
+		// block low-tier/unverified downstream sidecar hits from hijacking the series
+		// before consulting explicit mapping fallback.
+		if entry != nil && bangumiAmbiguous != nil {
+			highConfidenceTakeover := matchTier >= matchTierCoreIssueExact ||
+				(matchTier == matchTierCoreExact && authorMatched)
+			if !highConfidenceTakeover {
+				entry = nil
+			}
+		}
 		if entry == nil {
 			entry, err = m.mappedOfflineEntry(ctx, series, parsed, src, plan)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			origin, confidence = "mapping", 1
+			if entry != nil {
+				origin, confidence, matchTier = "mapping", 1, matchTierDirectID
+			}
 		}
 		if entry != nil {
 			if schema == SchemaGalleryV1 {
@@ -104,26 +120,30 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 	if force && target.subjectID > 0 && !anchorInChain && m.bangumi != nil {
 		meta, found, err := m.bangumi.OfflineSubject(ctx, series, target.subjectID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if found {
 			meta.MatchOrigin = "auto"
 			hits = append(hits, offlineHit{sourceID: TargetSourceBangumi, rank: -1, meta: meta})
 		}
 	}
-	return hits, nil
+	return hits, bangumiAmbiguous, nil
 }
 
-func (m *Manager) matchOfflineBangumi(ctx context.Context, target scrapeSeries, parsed bangumi.ParsedQuery, plan scrapePlan, force bool) (database.ScrapedMetadata, error) {
+func (m *Manager) matchOfflineBangumi(ctx context.Context, target scrapeSeries, parsed bangumi.ParsedQuery, plan scrapePlan, force bool) (database.ScrapedMetadata, *bangumi.OfflineMatchOutcome, error) {
 	if force && target.subjectID > 0 {
 		meta, _, err := m.bangumi.OfflineSubject(ctx, target.series, target.subjectID)
 		meta.MatchOrigin = "auto"
-		return meta, err
+		return meta, nil, err
 	}
-	meta, found, err := m.bangumi.OfflineMatch(ctx, target.series)
-	if found || err != nil {
+	outcome, err := m.bangumi.OfflineMatchDetailed(ctx, target.series)
+	if err != nil {
+		return database.ScrapedMetadata{}, nil, err
+	}
+	if outcome.Decision == bangumi.MatchDecisionMatched {
+		meta := outcome.Metadata
 		meta.MatchOrigin = "auto"
-		return meta, err
+		return meta, nil, nil
 	}
 	cleanRaw := firstNonEmpty(StripArchiveExt(target.series.Name), strings.TrimSpace(target.series.Name))
 	for _, author := range mappingAuthors(parsed) {
@@ -138,13 +158,17 @@ func (m *Manager) matchOfflineBangumi(ctx context.Context, target scrapeSeries, 
 		if err != nil || id <= 0 {
 			continue
 		}
-		meta, found, err = m.bangumi.OfflineSubject(ctx, target.series, id)
+		meta, found, err := m.bangumi.OfflineSubject(ctx, target.series, id)
 		if found || err != nil {
 			meta.MatchOrigin = "mapping"
-			return meta, err
+			return meta, nil, err
 		}
 	}
-	return database.ScrapedMetadata{}, nil
+	if outcome.Decision == bangumi.MatchDecisionAmbiguous {
+		amb := outcome
+		return database.ScrapedMetadata{}, &amb, nil
+	}
+	return database.ScrapedMetadata{}, nil, nil
 }
 
 func mappingTitle(series database.Series, parsed bangumi.ParsedQuery) string {

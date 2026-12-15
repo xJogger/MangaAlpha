@@ -107,6 +107,30 @@
           sourceWrap.style.display = '';
         };
 
+        const savedAmbiguousCandidates = Array.isArray(rawMeta.scrapeCandidates)
+          ? rawMeta.scrapeCandidates.filter((c) => c && Number(c.subjectId || c.id || 0) > 0)
+          : [];
+        const mapSavedBangumiCandidate = (c) => ({
+          id: Number(c.subjectId || c.id || 0),
+          name: c.name || '',
+          nameCn: c.nameCn || '',
+          authors: Array.isArray(c.authors)
+            ? c.authors.map((a) => (typeof a === 'string' ? { name: a } : (a && a.name ? { name: a.name } : null))).filter(Boolean)
+            : [],
+          platformLabel: c.platformLabel || '漫画',
+          totalVolumes: c.totalVolumes,
+          rank: c.rank || 0,
+          score: c.score,
+          confidence: Number(c.confidence || 0),
+          coverUrl: c.coverUrl || '',
+          summary: c.reason || '',
+        });
+        const renderSavedAmbiguous = () => {
+          const mapped = savedAmbiguousCandidates.map(mapSavedBangumiCandidate);
+          const note = '<div class="empty-box" style="margin-bottom:10px;color:var(--text-secondary)">以下为离线刮削发现的同名高优候选，可直接一键绑定，也可点击上方『搜索候选』手动检索：</div>';
+          renderBangumiCandidates(mapped, note);
+        };
+
         const renderBangumiCandidates = (cands, noteHTML = '') => {
           if (cands.length === 0) {
             box.innerHTML = noteHTML + `<div class="empty-box">未找到匹配的 Bangumi 书籍条目，请尝试缩短关键词或直接输入 Bangumi Subject ID。</div>`;
@@ -280,7 +304,11 @@
               : '输入作品关键词、外部条目 ID 或规范链接';
             hint.textContent = isBgm ? defaultHint : extDefaultHint;
             hint.title = hint.textContent;
-            doSearch(isBgm ? '' : searchInput.value.trim());
+            if (isBgm && savedAmbiguousCandidates.length > 0) {
+              renderSavedAmbiguous();
+            } else {
+              doSearch(isBgm ? '' : searchInput.value.trim());
+            }
           };
         }
 
@@ -311,10 +339,13 @@
               const cands = res.candidates || [];
               const threshold = Number(res.threshold || 0.72);
               if (cands.length > 0) {
+                const isAmbiguous = Boolean(res.metadata && res.metadata.scrapeStatus === 'ambiguous');
                 const best = Math.round(Number(cands[0].confidence || 0) * 100);
-                const note = `<div class="empty-box" style="margin-bottom:10px;color:var(--text-secondary)">自动匹配未通过：最高 ${best}% 低于阈值 ${Math.round(threshold * 100)}%。下面是评分最高的 ${cands.length} 个候选，展开“评分明细”可以看到每一项加减分。</div>`;
+                const note = isAmbiguous
+                  ? `<div class="empty-box" style="margin-bottom:10px;color:var(--text-secondary)">自动匹配发现同名候选，已暂停自动绑定以防误绑。下面是评分最高的 ${cands.length} 个候选，请手动选用：</div>`
+                  : `<div class="empty-box" style="margin-bottom:10px;color:var(--text-secondary)">自动匹配未通过：最高 ${best}% 低于阈值 ${Math.round(threshold * 100)}%。下面是评分最高的 ${cands.length} 个候选，展开“评分明细”可以看到每一项加减分。</div>`;
                 renderBangumiCandidates(cands, note);
-                toast('自动匹配置信度不足，已列出评分最高的候选', 'error');
+                toast(isAmbiguous ? '发现同名候选，请在弹窗中手动确认' : '自动匹配置信度不足，已列出评分最高的候选', 'error');
               } else {
                 box.innerHTML = `<div class="empty-box" style="color:var(--danger)">自动匹配没有找到任何候选：可能是标题清洗后为空，或 Bangumi 本地索引与在线搜索都没有命中。</div>`;
                 toast('自动匹配没有找到候选', 'error');
@@ -387,7 +418,11 @@
             .catch(() => {});
         }
 
-        doSearch('');
+        if (activeSource === 'bangumi' && savedAmbiguousCandidates.length > 0) {
+          renderSavedAmbiguous();
+        } else {
+          doSearch('');
+        }
       },
     });
   }

@@ -189,6 +189,7 @@ func applyMigrations(db *sql.DB) error {
 		{"series_metadata", "nsfw_lock", "INTEGER NOT NULL DEFAULT 0"},
 		{"series_metadata", "total_episode_count", "INTEGER"},
 		{"series_metadata", "reading_direction_inferred", "INTEGER NOT NULL DEFAULT 0"},
+		{"series_metadata", "scrape_candidates_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"bangumi_tracker_records", "remote_ep_status", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "last_local_ep", "INTEGER NOT NULL DEFAULT 0"},
 		{"books", "epub_mode_override", "TEXT NOT NULL DEFAULT ''"},

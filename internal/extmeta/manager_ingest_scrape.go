@@ -351,7 +351,7 @@ func (m *Manager) runIngestScrapeBatch(ctx context.Context, seriesIDs []string) 
 		}
 
 		if !target.bound && target.origin != "manual" && target.origin != "agent" {
-			hits, err := m.matchOffline(ctx, target.scrapeSeries, plan, false)
+			hits, bangumiAmbiguous, err := m.matchOffline(ctx, target.scrapeSeries, plan, false)
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return seriesIDs[i:]
 			}
@@ -360,6 +360,9 @@ func (m *Manager) runIngestScrapeBatch(ctx context.Context, seriesIDs []string) 
 			}
 			if len(hits) > 0 {
 				_, _, err = m.applyOfflineHits(ctx, target.series, hits, false, &target.subjectID)
+			} else if bangumiAmbiguous != nil {
+				inferred := bangumi.InferPathNSFW(target.series.Name, target.series.RelativePath)
+				err = m.store.MarkSeriesAmbiguous(ctx, target.series, bangumiAmbiguous.BestConfidence, inferred, bangumiAmbiguous.AmbiguousList)
 			} else {
 				inferred := bangumi.InferPathNSFW(target.series.Name, target.series.RelativePath)
 				err = m.store.MarkSeriesScrapeStatusWithNSFW(ctx, target.series, database.ScrapeStatusUnmatched, 0, inferred)

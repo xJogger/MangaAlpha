@@ -23,12 +23,16 @@ type compoundTitle struct {
 }
 
 var (
-	squareBracketRe    = regexp.MustCompile(`\[([^\[\]]+)\]|【([^【】]+)】`)
-	parenGroupRe       = regexp.MustCompile(`\(([^()]+)\)|（([^（）]+)）`)
-	trailingParenRe    = regexp.MustCompile(`\s*(?:\([^()]*\)|（[^（）]*）)\s*$`)
-	leadingDateRe      = regexp.MustCompile(`^\s*\d{4}[.\-/年]\d{1,2}(?:[.\-/月]\d{1,2}日?)?[.\-_\s]*`)
-	leadingOKRe        = regexp.MustCompile(`(?i)^\s*ok\s*[-_]+\s*`)
-	leadingTagBeforeBr = regexp.MustCompile(`(?i)^\s*(?:[a-z]|0\d{1,3})\s*([\[【])`)
+	squareBracketRe           = regexp.MustCompile(`\[([^\[\]]+)\]|【([^【】]+)】`)
+	parenGroupRe              = regexp.MustCompile(`\(([^()]+)\)|（([^（）]+)）`)
+	trailingParenRe           = regexp.MustCompile(`\s*(?:\([^()]*\)|（[^（）]*）)\s*$`)
+	leadingDateRe             = regexp.MustCompile(`^\s*\d{4}[.\-/年]\d{1,2}(?:[.\-/月]\d{1,2}日?)?[.\-_\s]*`)
+	leadingOKRe               = regexp.MustCompile(`(?i)^\s*ok\s*[-_]+\s*`)
+	leadingTagBeforeBr        = regexp.MustCompile(`(?i)^\s*(?:[a-z]|0\d{1,3})\s*([\[【])`)
+	leadingSortLetterPrefixRe = regexp.MustCompile(`^\s*[A-Za-z]_(.+)$`)
+	bareVolLabelNoiseRe       = regexp.MustCompile(`(?i)^(?:vol(?:ume)?|ch(?:ap(?:ter)?)?|ep(?:isode)?)\.?$`)
+	pureVolSubfolderRe        = regexp.MustCompile(`(?i)^(?:vol(?:ume)?\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|v\.?[\s_\-]*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?|第?\s*0*\d{1,3}(?:\s*[-~～]\s*0*\d{1,3})?\s*[卷册冊集巻]|(?:ch|chap|chapter)\.?[\s_\-]*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?|第?\s*0*\d{1,4}(?:\s*[-~～]\s*0*\d{1,4})?\s*[话話回])$`)
+	genericCollectionSuffixRe = regexp.MustCompile(`^(?:恶搞|同人|个人|精选|短篇|搞笑|杂项|资料|衍生|周边)?(?:系列|合集|全集|总集|作品集|同人志|个人志|短篇集|画集|插画集|精选集)$`)
 	// Strip index prefixes like "005. 孤独摇滚", "12_海贼王", "01.Title" while preserving decimal titles like "2.5次元男友"
 	leadingZeroNumRe       = regexp.MustCompile(`^\s*0\d{1,3}\s*[._\-、]\s*`)
 	leadingSpacedNumRe     = regexp.MustCompile(`^\s*\d{1,4}(?:\s*[._\-、]\s+|\s*[、_]\s*)`)
@@ -36,11 +40,12 @@ var (
 	revisionAfterBracketRe = regexp.MustCompile(`(?i)([\]】])[\s_-]*rev\d*\s*$`)
 	bareNumericTitleRe     = regexp.MustCompile(`^[0-9]{1,4}$`)
 	numericPunctuationRe   = regexp.MustCompile(`(?:^\d+[/／]\d+$|[:：]\d+$)`)
-	editionRe              = regexp.MustCompile(`(?i)(数码全彩版?|全彩汉化版|全彩版?|彩色版|彩版|复刻爱藏版|复刻爱蔵版|復刻愛藏版|復刻愛蔵版|复刻版|復刻版|完全版|爱藏版|爱蔵版|愛藏版|愛蔵版|新装再编版|新装再編版|新裝再編版|新装版|新裝版|盒装版|盒裝版|文库版|文庫版|豪华版|豪華版|珍藏版|典藏版|究极版|究極版|终极版|終極版|宽开本|寬開本|ワイド版|合订本|合訂本|合订版|合訂版|[2-9]\s*合\s*[1一]|\b[2-9]\s*-?\s*in\s*-?\s*1\b|\bdeluxe(?:\s+edition)?\b|\bomnibus\b|\bwideban\b|\bkanzenban\b|\baizoban\b|\bbunkoban\b|特装版|特裝版|限定版|纪念版|大全集|杰作集|总集篇|画业\d+周年|单行本|合集|短篇集|外传|漫画版|コミカライズ|[@＠]\s*comic)`)
+	editionRe              = regexp.MustCompile(`(?i)(数码全彩版?|全彩汉化版|全彩版?|彩色版|彩版|双页版|雙頁版|超清重扫版|超清重掃版|重修版|重扫版|重掃版|精校版|重排版|完全收录版|完全收錄版|复刻爱藏版|复刻爱蔵版|復刻愛藏版|復刻愛蔵版|复刻版|復刻版|完全版|爱藏版|爱蔵版|愛藏版|愛蔵版|新装再编版|新装再編版|新裝再編版|新装版|新裝版|盒装版|盒裝版|文库版|文庫版|豪华版|豪華版|珍藏版|典藏版|究极版|究極版|终极版|終極版|宽开本|寬開本|ワイド版|合订本|合訂本|合订版|合訂版|[2-9]\s*合\s*[1一]|\b[2-9]\s*-?\s*in\s*-?\s*1\b|\bdeluxe(?:\s+edition)?\b|\bomnibus\b|\bwideban\b|\bkanzenban\b|\baizoban\b|\bbunkoban\b|特装版|特裝版|限定版|纪念版|大全集|杰作集|总集篇|画业\d+周年|单行本|合集|短篇集|外传|漫画版|コミカライズ|[@＠]\s*comic)`)
 	novelHintRe            = regexp.MustCompile(`(?:\[\s*轻?小说\s*\]|【\s*轻?小说\s*】)`)
-	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?\s*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
+	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?[\s_\-]*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
 	scanlatorSuffixRe      = regexp.MustCompile(`(?i)(?:汉化组|汉化社|翻译组|制作组|扫图组|数码组|个人汉化|联合汉化|自扫|自购|手打|出品|压制|收集|整理|补档)$`)
 	releaseTagRe           = regexp.MustCompile(`(?i)(?:^(?:jpe?g|png|webp|avif|\d{3,5}\s*px)$|(?:汉化|翻译|扫图|压制|上传|发布)(?:组|版)?$|^(?:扫图|压制|上传|发布)[:：])`)
+	releaseCreditNoiseRe   = regexp.MustCompile(`(?i)(?:(?:双页|单页|重排|汉化|自购|自扫|扫图|精校|修图|嵌字|去码|去马|无修|修正|符号居中).*(?:[&+]|\bby\s+|\d+k版?)|(?:双页|单页)\d*k版?|\d+k重排版|其它扫者|其他扫者|扫者)`)
 	twoDigitDateBracketRe  = regexp.MustCompile(`^\d{2}[.\-/](?:0[1-9]|1[0-2])(?:[.\-/](?:0[1-9]|[12]\d|3[01]))?$`)
 	coAuthorSplitRe        = regexp.MustCompile(`\s*[×✕xX]\s*`)
 	coAuthorExplicitRe     = regexp.MustCompile(`\s*[×✕]\s*|\s+[xX]\s+`)
@@ -232,15 +237,25 @@ func parseCoreName(rawName string) ParsedQuery {
 			releaseTail = i
 		}
 	}
+	seenPublisherAfterPair := false
 	for idx, token := range brackets {
 		if pub := matchPublisher(token); pub != "" {
 			if publisher == "" {
 				publisher = pub
 			}
+			for _, ed := range editionRe.FindAllString(token, -1) {
+				editionHints = appendUniqueText(editionHints, ed)
+			}
+			if outside == "" && len(cleanBrackets) >= 2 {
+				seenPublisherAfterPair = true
+			}
 			continue
 		}
 		for _, ed := range editionRe.FindAllString(token, -1) {
 			editionHints = appendUniqueText(editionHints, ed)
+		}
+		if seenPublisherAfterPair {
+			continue
 		}
 		numericTitle := outside == "" && idx == 0 && bareNumericTitleRe.MatchString(token)
 		if !numericTitle && isNoiseBracket(token) {
@@ -308,8 +323,8 @@ func parseCoreName(rawName string) ParsedQuery {
 
 	var candidates []string
 	var compoundTitles []compoundTitle
-	var addCandidate func(val string, depth int)
-	addCandidate = func(val string, depth int) {
+	var addCandidate func(val string, depth int, allowCompound bool)
+	addCandidate = func(val string, depth int, allowCompound bool) {
 		if depth > 2 {
 			return
 		}
@@ -326,11 +341,13 @@ func parseCoreName(rawName string) ParsedQuery {
 		}
 		if cleaned != "" && (!isNoiseBracket(cleaned) || bareNumericTitleRe.MatchString(cleaned)) {
 			candidates = appendUniqueText(candidates, cleaned)
-			if parts := splitCompoundTitle(cleaned); len(parts) > 1 {
-				// A component can help retrieve a candidate, but is not a title
-				// candidate by itself. One Bangumi subject must cover the whole name.
-				compoundTitles = append(compoundTitles, compoundTitle{whole: cleaned, parts: parts})
-				return
+			if allowCompound {
+				if parts := splitCompoundTitle(cleaned); len(parts) > 1 {
+					// A component can help retrieve a candidate, but is not a title
+					// candidate by itself. One Bangumi subject must cover the whole name.
+					compoundTitles = append(compoundTitles, compoundTitle{whole: cleaned, parts: parts})
+					return
+				}
 			}
 
 			strippedEd := cleanTitleSurface(editionRe.ReplaceAllString(cleaned, " "))
@@ -378,7 +395,7 @@ func parseCoreName(rawName string) ParsedQuery {
 		for _, inner := range innerParts {
 			innerClean := cleanTitleSurface(inner)
 			if len([]rune(innerClean)) >= 2 && matchPublisher(innerClean) == "" && !isNoiseBracket(innerClean) && !editionRe.MatchString(innerClean) {
-				addCandidate(innerClean, depth+1)
+				addCandidate(innerClean, depth+1, false)
 			}
 		}
 	}
@@ -392,18 +409,18 @@ func parseCoreName(rawName string) ParsedQuery {
 			left := cleanTitleSurface(parts[0])
 			right := cleanTitleSurface(parts[1])
 			if left != "" && right != "" {
-				addCandidate(outsideWithParens, 0)
-				addCandidate(right, 0)
-				addCandidate(left, 0)
+				addCandidate(outsideWithParens, 0, true)
+				addCandidate(right, 0, false)
+				addCandidate(left, 0, false)
 			} else {
-				addCandidate(outsideWithParens, 0)
+				addCandidate(outsideWithParens, 0, true)
 			}
 		} else {
-			addCandidate(outsideWithParens, 0)
+			addCandidate(outsideWithParens, 0, true)
 		}
 	}
-	for _, tok := range titleTokens {
-		addCandidate(tok, 0)
+	for i, tok := range titleTokens {
+		addCandidate(tok, 0, i == 0 && outside == "")
 	}
 	if len(candidates) == 0 {
 		fallback := cleanTitleSurface(simp)
@@ -500,7 +517,7 @@ func normalizeEditionFamily(token string) string {
 		return editionFamilyBunkoban
 	case strings.Contains(s, "豪华版") || strings.Contains(s, "豪華版") || strings.HasPrefix(s, "deluxe"):
 		return editionFamilyDeluxe
-	case strings.Contains(s, "典藏版") || strings.Contains(s, "珍藏版"):
+	case strings.Contains(s, "典藏版") || strings.Contains(s, "珍藏版") || strings.Contains(s, "完全收录版") || strings.Contains(s, "完全收錄版"):
 		return editionFamilyCollector
 	case strings.Contains(s, "究极版") || strings.Contains(s, "究極版") || strings.Contains(s, "终极版") || strings.Contains(s, "終極版"):
 		return editionFamilyUltimate
@@ -519,7 +536,9 @@ func normalizeEditionFamily(token string) string {
 		return editionFamilyLimited
 	case strings.Contains(s, "复刻版") || strings.Contains(s, "復刻版"):
 		return editionFamilyReprint
-	case digitalSpecRe.MatchString(s):
+	case digitalSpecRe.MatchString(s) || strings.Contains(s, "双页版") || strings.Contains(s, "雙頁版") ||
+		strings.Contains(s, "重修版") || strings.Contains(s, "重扫版") || strings.Contains(s, "重掃版") ||
+		strings.Contains(s, "精校版") || strings.Contains(s, "重排版"):
 		return editionFamilyDigital
 	default:
 		return ""
@@ -546,6 +565,41 @@ func extractEditionFamiliesFromHints(hints []string) []string {
 		if fam := normalizeEditionFamily(h); fam != "" && fam != editionFamilyDigital {
 			out = appendUniqueText(out, fam)
 		}
+	}
+	return out
+}
+
+// splitEditionFamilies separates structural/re-edited edition families (e.g. 文库版/完全版/爱藏版)
+// from cosmetic color tags (全彩/彩色版/全彩版/数码全彩) so full-color scans never penalize
+// the standard main manga entry while still preferring main over unrelated re-editions.
+func splitEditionFamilies(families []string) (structural []string, hasFullColor bool) {
+	for _, f := range families {
+		switch f {
+		case "", editionFamilyDigital:
+			continue
+		case editionFamilyFullColor:
+			hasFullColor = true
+		default:
+			structural = append(structural, f)
+		}
+	}
+	return structural, hasFullColor
+}
+
+// nonCosmeticEditionHints filters out cosmetic color/layout hints (全彩/彩色版/双页版/电子版)
+// so only genuinely structural or special hints trigger edition-mismatch penalties.
+func nonCosmeticEditionHints(hints []string) []string {
+	var out []string
+	for _, h := range hints {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" {
+			continue
+		}
+		fam := normalizeEditionFamily(trimmed)
+		if fam == editionFamilyDigital || fam == editionFamilyFullColor {
+			continue
+		}
+		out = append(out, trimmed)
 	}
 	return out
 }
@@ -588,11 +642,30 @@ func hasReeditedEditionFamily(families []string) bool {
 	return false
 }
 
+func stripLeadingSortLetterPrefix(s string) string {
+	m := leadingSortLetterPrefixRe.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return s
+	}
+	rest := strings.TrimSpace(m[1])
+	if rest == "" || countCJKIdeographs(rest) < 3 {
+		return s
+	}
+	for _, r := range rest {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) {
+			return rest
+		}
+		break
+	}
+	return s
+}
+
 func preprocessSurface(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(foldUnicodeConfusables(s))
 	s = leadingDateRe.ReplaceAllString(s, "")
 	s = leadingOKRe.ReplaceAllString(s, "")
 	s = leadingTagBeforeBr.ReplaceAllString(s, "$1")
+	s = stripLeadingSortLetterPrefix(s)
 	return strings.TrimSpace(s)
 }
 
@@ -728,6 +801,9 @@ func classifyGenericSubfolderSuffix(rawName string) string {
 		}
 		return strings.TrimSpace(m[1])
 	}
+	if pureVolSubfolderRe.MatchString(trimmed) {
+		return trimmed
+	}
 	return ""
 }
 
@@ -773,7 +849,7 @@ func isNoiseBracket(token string) bool {
 	if twoDigitDateBracketRe.MatchString(lower) {
 		return true
 	}
-	if noiseWordRe.MatchString(lower) || releaseTagRe.MatchString(lower) {
+	if noiseWordRe.MatchString(lower) || bareVolLabelNoiseRe.MatchString(lower) || releaseTagRe.MatchString(lower) || releaseCreditNoiseRe.MatchString(lower) {
 		return true
 	}
 	if len([]rune(lower)) <= 9 && scanlatorSuffixRe.MatchString(lower) {
@@ -781,6 +857,14 @@ func isNoiseBracket(token string) bool {
 	}
 	if trailingVolRe.MatchString(t) && cleanTitleSurface(t) == "" {
 		return true
+	}
+	// Combined volume+edition tags (e.g. "[13卷全完全版]", "[全18卷爱藏版]"):
+	// editionRe.FindAllString already extracts the edition hint, so the bracket itself is noise.
+	if editionRe.MatchString(t) {
+		noEd := strings.TrimSpace(editionRe.ReplaceAllString(t, " "))
+		if noEd == "" || (noEd != t && isNoiseBracket(noEd)) {
+			return true
+		}
 	}
 	return false
 }
@@ -930,6 +1014,11 @@ func splitLatinCJKPair(s string) []string {
 			left := cleanTitleSurface(string(runes[:firstCJK]))
 			right := cleanTitleSurface(string(runes[firstCJK:]))
 			if countASCIIAlpha(left) >= 3 && countCJKIdeographs(right) >= 2 && !hasParticlePrefix(right) {
+				// Do not split generic anthology/fan-collection labels (e.g. "StudioAlpha恶搞系列")
+				// into a bare creator/circle name ("StudioAlpha").
+				if genericCollectionSuffixRe.MatchString(ToSimplified(right)) {
+					return nil
+				}
 				// Ensure right has no trailing Latin mixed in
 				return []string{right, left}
 			}
