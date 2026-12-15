@@ -7727,6 +7727,14 @@ test('Gate-BrokenBubbleNoPanelSwallow: WASM cavHint corridor breaker + bounded h
   assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 630, h: 600 }, 1000, 1400), false);
   assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 630, h: 200 }, 1000, 1400), true, 'wide banner strip allowed');
   assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 200, h: 700 }, 1000, 1400), true, 'tall vertical strip allowed');
+  // Nit-2 fail-closed: explicit NaN / Infinity in retryEffArea or retryTightRect.{w,h} must return false,
+  // while undefined / null optional fields remain tolerated for lightweight tests.
+  assert.equal(shouldAcceptR6ExpandedHop(10000, Number.NaN, { w: 200, h: 200 }, 1000, 1400), false, 'NaN retryEffArea must fail-closed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, Number.POSITIVE_INFINITY, { w: 200, h: 200 }, 1000, 1400), false, '+Inf retryEffArea must fail-closed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, Number.NEGATIVE_INFINITY, { w: 200, h: 200 }, 1000, 1400), false, '-Inf retryEffArea must fail-closed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: Number.NaN, h: 200 }, 1000, 1400), false, 'NaN retryTightRect.w must fail-closed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, 15000, { w: 200, h: Number.POSITIVE_INFINITY }, 1000, 1400), false, '+Inf retryTightRect.h must fail-closed');
+  assert.equal(shouldAcceptR6ExpandedHop(10000, undefined, null, 1000, 1400), true, 'omitted optional fields remain compatible');
 
   const mkRoi = (span) => ({
     roiX: 100,

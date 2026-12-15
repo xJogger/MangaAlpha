@@ -671,10 +671,10 @@ class AndroidInvariantsGateTest {
                 coordKt.contains("shouldAcceptR6ExpandedHop("),
         )
         assertTrue(
-            "BubbleDetectionCoordinator must enforce 3686 MiB standard gate and v4.5.0-rc R8-c 0.34f strict-interior (> 0f reject) Tier-2 rescue",
+            "BubbleDetectionCoordinator must enforce 3686 MiB standard gate and v4.5.0-rc R8-c 0.34f strict-interior (finite & > 0f reject) Tier-2 rescue",
             coordKt.contains("STANDARD_MIN_RAM_BYTES: Long = 3686L * 1024L * 1024L") &&
                 coordKt.contains("SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.34f") &&
-                Regex("""fun\s+trySingleTapTier2NeuralRescue\([\s\S]{0,900}?seedCand\.borderDistanceTo\(hit\.effectiveX,\s*hit\.effectiveY\)\s*>\s*0f""")
+                Regex("""fun\s+trySingleTapTier2NeuralRescue\([\s\S]{0,900}?!seedCand\.score\.isFinite\(\)\s*\|\|\s*seedCand\.score\s*<\s*SINGLE_TAP_TIER2_RESCUE_MIN_SCORE[\s\S]{0,160}?val\s+borderDist\s*=\s*seedCand\.borderDistanceTo\(hit\.effectiveX,\s*hit\.effectiveY\)[\s\S]{0,80}?!borderDist\.isFinite\(\)\s*\|\|\s*borderDist\s*>\s*0f""")
                     .containsMatchIn(coordKt),
         )
 

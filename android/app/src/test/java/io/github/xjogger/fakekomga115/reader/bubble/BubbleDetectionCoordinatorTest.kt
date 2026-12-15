@@ -2820,6 +2820,36 @@ class BubbleDetectionCoordinatorTest {
             controller.awaitPendingJobsForTest()
             assertEquals(2, predictCalls.get())
             assertEquals(boundaryCand, controller.popupState.value?.currentBubble)
+            controller.dismiss()
+
+            // 5. P2-1 fail-closed: NaN score or NaN box/tap coordinates must strictly return false!
+            val nanScoreCand = BubbleCandidate(400f, 600f, 160f, 140f, Float.NaN, BubbleKind.NORMAL_LIGHT)
+            candidateRef.set(nanScoreCand)
+            assertFalse(
+                "R8-c must fail-closed when custom SPI returns score=Float.NaN",
+                controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            assertNull(controller.popupState.value)
+            assertEquals("score=Float.NaN must never enter Stage-2/3/4", 2, predictCalls.get())
+
+            val nanBoxCand = BubbleCandidate(Float.NaN, 600f, 160f, 140f, 0.85f, BubbleKind.NORMAL_LIGHT)
+            candidateRef.set(nanBoxCand)
+            assertTrue(nanBoxCand.borderDistanceTo(480f, 670f).isNaN())
+            assertFalse(
+                "R8-c must fail-closed when custom SPI returns candidate rect with Float.NaN",
+                controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            assertNull(controller.popupState.value)
+            assertEquals("NaN candidate rect must never enter Stage-2/3/4", 2, predictCalls.get())
+
+            candidateRef.set(highScoreCand)
+            assertTrue(highScoreCand.borderDistanceTo(Float.NaN, 670f).isNaN())
+            assertFalse(
+                "R8-c must fail-closed when tap coordinates contain Float.NaN",
+                controller.onSingleTap(makeHit(Float.NaN, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            assertNull(controller.popupState.value)
+            assertEquals("NaN tap coordinates must never enter Stage-2/3/4", 2, predictCalls.get())
         } finally {
             scope.cancel()
             display.releaseOwner()

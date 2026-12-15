@@ -2116,11 +2116,12 @@ static void fillHolesSq(
 // Surgery C (Architect #2): Bounded interior hole fill for Stage-3.
 // Rejects huge low-probability holes (e.g., character silhouettes inside a swallowed panel corridor:
 // holeArea > 1800 * sRatio^2 && holeMeanProb < 0.48f), while filling valid internal text-stroke
-// cavities and flooring their cleaned probability to >= 0.75f to prevent Stage-4 kanji pinholes.
+// cavities in outFilled (prob is read-only here; the >= 0.75f kanji probability floor is deferred
+// until AFTER Step 5 quality gates pass so weak activation rings cannot bypass meanProb/highConfRatio).
 static void fillBoundedBubbleHolesSq(
     const uint8_t* region,
     int32_t size,
-    float* inOutProb,
+    const float* prob,
     uint8_t* outFilled,
     uint8_t* workExt,
     uint32_t* queueBuf) noexcept {
@@ -2190,8 +2191,8 @@ static void fillBoundedBubbleHolesSq(
                 const int32_t cx = unpackX(packed);
                 const int32_t cy = unpackY(packed);
                 const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
-                if (inOutProb) {
-                    holeProbSum += static_cast<double>(inOutProb[cur]);
+                if (prob) {
+                    holeProbSum += static_cast<double>(prob[cur]);
                 }
                 if (cx > 0 && !region[cur - 1u] && !workExt[cur - 1u]) {
                     workExt[cur - 1u] = 2u;
@@ -2212,7 +2213,7 @@ static void fillBoundedBubbleHolesSq(
             }
             const int32_t holeArea = hTail;
             const float holeMeanProb =
-                (inOutProb && holeArea > 0)
+                (prob && holeArea > 0)
                     ? static_cast<float>(holeProbSum / static_cast<double>(holeArea))
                     : 0.0f;
             if (holeArea > maxLowProbHoleArea && holeMeanProb < 0.48f) {
@@ -2222,9 +2223,6 @@ static void fillBoundedBubbleHolesSq(
                 const uint32_t pk = queueBuf[k];
                 const size_t idx = static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk));
                 outFilled[idx] = 1u;
-                if (inOutProb && inOutProb[idx] < 0.75f) {
-                    inOutProb[idx] = 0.75f;
-                }
             }
         }
     }
@@ -5212,7 +5210,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
                 }
             }
 
-            // Fill bounded enclosed internal text holes (with >= 0.75f kanji interior prob floor).
+            // Fill bounded enclosed internal text holes (cleaned prob >= 0.75f floor deferred until after Step 5 passes).
             fillBoundedBubbleHolesSq(
                 dilatedCore, size, outCleanedProb, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
             barrierFloodSucceeded = true;
@@ -5260,6 +5258,8 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     zeroU8OutsideRect(keepFilledBuf.data(), size, size, vx0, vy0, vx1, vy1);
 
     // 5. Stage-3 6-rule + R5 anti-sieve false-positive quality gates (resolution-scaled).
+    // All three paths above preserve the pre-fill component mask in workBufB (untouched by Step 5).
+    const uint8_t* preFillMask = workBufB.data();
     const uint8_t* keepFilled = keepFilledBuf.data();
     int32_t filledArea = 0;
     int32_t rawPreFillArea = 0;
@@ -5390,6 +5390,15 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         }
         if (!spikyBurstPassed) {
             return BUBBLE_STATUS_NOT_FOUND;
+        }
+    }
+
+    // Apply >= 0.75f cleaned probability floor to admitted internal holes AFTER Step 5 quality
+    // gates pass, preventing weak activation rings from bypassing meanProb/highConfRatio gates
+    // while keeping bold kanji ink cores inside genuine bubbles free of Stage-4 pinholes.
+    for (size_t i = 0u; i < planeN; ++i) {
+        if (keepFilled[i] != 0u && preFillMask[i] == 0u && outCleanedProb[i] < 0.75f) {
+            outCleanedProb[i] = 0.75f;
         }
     }
 

@@ -2171,22 +2171,28 @@ export function shouldAcceptR6ExpandedHop(
     pageWidth: number,
     pageHeight: number,
 ): boolean {
+    if (retryEffArea !== undefined && !Number.isFinite(retryEffArea)) {
+        return false;
+    }
+    if (
+        retryTightRect != null &&
+        (!Number.isFinite(retryTightRect.w) || !Number.isFinite(retryTightRect.h))
+    ) {
+        return false;
+    }
     if (
         prevEffArea != null &&
         Number.isFinite(prevEffArea) &&
         prevEffArea > 0 &&
         typeof retryEffArea === 'number' &&
-        Number.isFinite(retryEffArea) &&
         retryEffArea > prevEffArea * R6_MAX_AREA_GROWTH_RATIO
     ) {
         return false;
     }
     if (
-        retryTightRect &&
+        retryTightRect != null &&
         pageWidth > 0 &&
         pageHeight > 0 &&
-        Number.isFinite(retryTightRect.w) &&
-        Number.isFinite(retryTightRect.h) &&
         retryTightRect.w > pageWidth * R6_PANEL_SWALLOW_MAX_W_RATIO &&
         retryTightRect.h > pageHeight * R6_PANEL_SWALLOW_MAX_H_RATIO
     ) {

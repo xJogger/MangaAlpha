@@ -5806,6 +5806,132 @@ static bool testGateFramelessNoForeignBarAndBoldKanjiNoPinhole() {
     return true;
 }
 
+// 58. (v4.5.0-rc P2-2) Weak activation ring wrapping a bounded (< 1800 * sRatio^2) dark core must
+//     still be rejected by Step 5 meanProb >= 0.62f / highConfRatio >= 0.40f (never bypassed by
+//     pre-gate 0.75f hole-fill lifting), while genuine strong bubbles still floor admitted holes >= 0.75f.
+static bool testV450RcWeakActivationRingHoleFillCannotBypassStep5() {
+    const int32_t S = 256;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && rimIn && probOut && rimOut, "P2-2 alloc failed");
+
+    // Case A (adversarial): Uniform 0.52f weak activation over a 48x48 white region enclosing a
+    // 40x40 (1600 px < 1800 * sRatio^2, > maxGlyphArea=420) dark core. Before P2-2 fix, in-place
+    // 0.75f lifting over the ~1156 px hole pushed meanProb >= 0.62f and highConfRatio >= 0.40f!
+    {
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "P2-2 Case A guide init failed");
+        guide.fillRect(104, 104, 48, 48, 252);
+        guide.fillRect(108, 108, 40, 40, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inBox = (x >= 104 && x < 152 && y >= 104 && y < 152);
+                probIn[i] = inBox ? 0.52f : 0.02f;
+                rimIn[i] = inBox ? 0.20f : 0.02f;
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+            probIn, rimIn, nullptr, guide.rgba, guide.stride, S, 0u, 0u,
+            106.0f, 128.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, rimOut, &bnd);
+        CHECK(st == BUBBLE_STATUS_NOT_FOUND,
+              "P2-2 Case A: uniform 0.52f weak activation ring with bounded dark core must be rejected by Step 5, got st=%d",
+              static_cast<int>(st));
+    }
+
+    // Case B (auto-detect isDarkBubble=2): 0.52f white ring + 0.48f dark core (bin50 sees only
+    // white ring -> autoDark=false -> light barrier path; bin sees whole 48x48 -> preFillSolidity=1.0).
+    {
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "P2-2 Case B guide init failed");
+        guide.fillRect(104, 104, 48, 48, 252);
+        guide.fillRect(108, 108, 40, 40, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inBox = (x >= 104 && x < 152 && y >= 104 && y < 152);
+                const bool inDarkCore = (x >= 108 && x < 148 && y >= 108 && y < 148);
+                probIn[i] = inDarkCore ? 0.48f : (inBox ? 0.52f : 0.02f);
+                rimIn[i] = inBox ? 0.20f : 0.02f;
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+            probIn, rimIn, nullptr, guide.rgba, guide.stride, S, 0u, 2u,
+            106.0f, 128.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, rimOut, &bnd);
+        CHECK(st == BUBBLE_STATUS_NOT_FOUND,
+              "P2-2 Case B: auto-detect weak activation ring (0.52f/0.48f) must be rejected by Step 5, got st=%d",
+              static_cast<int>(st));
+    }
+
+    // Case C (low-prob dark core inside weak ring): 0.52f white ring + 0.25f 28x28 dark core -> rejected.
+    {
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "P2-2 Case C guide init failed");
+        guide.fillRect(100, 100, 56, 56, 252);
+        guide.fillRect(114, 114, 28, 28, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inBox = (x >= 100 && x < 156 && y >= 100 && y < 156);
+                const bool inDarkCore = (x >= 114 && x < 142 && y >= 114 && y < 142);
+                probIn[i] = inDarkCore ? 0.25f : (inBox ? 0.52f : 0.02f);
+                rimIn[i] = inBox ? 0.20f : 0.02f;
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+            probIn, rimIn, nullptr, guide.rgba, guide.stride, S, 0u, 2u,
+            106.0f, 128.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, rimOut, &bnd);
+        CHECK(st == BUBBLE_STATUS_NOT_FOUND,
+              "P2-2 Case C: weak ring (0.52f) + low-prob dark core (0.25f) must be rejected by Step 5, got st=%d",
+              static_cast<int>(st));
+    }
+
+    // Case D (positive control): Genuine strong bubble (0.90f white ring) wrapping a bounded 30x30
+    // dark core dipping to 0.30f still passes Step 5 and floors the admitted interior hole to >= 0.75f.
+    {
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "P2-2 Case D guide init failed");
+        guide.fillRect(92, 92, 72, 72, 252);
+        guide.fillRect(113, 113, 30, 30, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inBox = (x >= 92 && x < 164 && y >= 92 && y < 164);
+                const bool inDarkCore = (x >= 113 && x < 143 && y >= 113 && y < 143);
+                probIn[i] = inDarkCore ? 0.30f : (inBox ? 0.90f : 0.02f);
+                rimIn[i] = inBox ? 0.25f : 0.02f;
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+            probIn, rimIn, nullptr, guide.rgba, guide.stride, S, 0u, 2u,
+            100.0f, 128.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, rimOut, &bnd);
+        CHECK(st == BUBBLE_STATUS_OK,
+              "P2-2 Case D: genuine strong bubble (0.90f) with 30x30 dark core must pass Step 5, got st=%d",
+              static_cast<int>(st));
+        const float coreCenterProb = probOut[128u * static_cast<size_t>(S) + 128u];
+        CHECK(coreCenterProb >= 0.75f,
+              "P2-2 Case D: admitted hole center must be floored >= 0.75f after Step 5 passes, got %.3f",
+              coreCenterProb);
+    }
+
+    free(probIn);
+    free(rimIn);
+    free(probOut);
+    free(rimOut);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -5876,6 +6002,7 @@ int main() {
     runTest("gate1_smooth_dark_overhang_vs_spiky_recall", testGateSmoothDarkOverhangVsSpikyRecall);
     runTest("gate2_broken_bubble_no_panel_swallow", testGateBrokenBubbleNoPanelSwallow);
     runTest("gate3_frameless_no_foreign_bar_and_bold_kanji_no_pinhole", testGateFramelessNoForeignBarAndBoldKanjiNoPinhole);
+    runTest("v450_rc_weak_activation_ring_hole_fill_cannot_bypass_step5", testV450RcWeakActivationRingHoleFillCannotBypassStep5);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

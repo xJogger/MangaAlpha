@@ -1629,8 +1629,9 @@ internal class BubbleSessionController(
         val rescueEpoch = jobEpoch ?: BubbleDetectorNative.bumpEpoch()
         val seedCand = coordinator.detectLocalSeed(hit, rescueEpoch)
         if (coordinator.isCircuitBroken || seedCand == null) return false
-        if (seedCand.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) return false
-        if (seedCand.borderDistanceTo(hit.effectiveX, hit.effectiveY) > 0f) {
+        if (!seedCand.score.isFinite() || seedCand.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) return false
+        val borderDist = seedCand.borderDistanceTo(hit.effectiveX, hit.effectiveY)
+        if (!borderDist.isFinite() || borderDist > 0f) {
             return false
         }
         return openPopup(
