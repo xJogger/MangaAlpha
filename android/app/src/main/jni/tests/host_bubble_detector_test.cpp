@@ -912,18 +912,14 @@ static bool buildAnalyticGoldenInputForModel(uint32_t size, uint32_t inChannels,
     }
     if (inChannels == 5u) {
         return bubbleBuildMicroUNetInputRgbaV4(
-                   rgbaGolden.rgba, rgbaGolden.stride, S, cx, cy, 0u, 5u, inpOut) == BUBBLE_STATUS_OK;
+                   rgbaGolden.rgba, rgbaGolden.stride, S, 5, cx, cy, 0u, inpOut) == BUBBLE_STATUS_OK;
     }
     if (size == 256u) {
         return bubbleBuildMicroUNetInputRgba256(
                    rgbaGolden.rgba, rgbaGolden.stride, cx, cy, 0u, inpOut) == BUBBLE_STATUS_OK;
     }
     return bubbleBuildMicroUNetInputRgbaV4(
-               rgbaGolden.rgba, rgbaGolden.stride, S, cx, cy, 0u, inChannels, inpOut) == BUBBLE_STATUS_OK;
-}
-
-static bool buildAnalyticGoldenInput256(float* inp4x256x256) {
-    return buildAnalyticGoldenInputForModel(256u, 4u, inp4x256x256);
+               rgbaGolden.rgba, rgbaGolden.stride, S, static_cast<int32_t>(inChannels), cx, cy, 0u, inpOut) == BUBBLE_STATUS_OK;
 }
 
 // 16. BubbleMicroUNet .mabm v2/v3/v4 golden parity (all 3 heads <= 1 LSB) + Guided Filter golden parity (0 LSB)
@@ -2205,7 +2201,7 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     CHECK(inp != nullptr && unetProb != nullptr && unetRim != nullptr && unetNeck != nullptr, "1A alloc failed");
     const float tapXModel = 106.0f * (static_cast<float>(mS) / 256.0f);
     const float tapYModel = 128.0f * (static_cast<float>(mS) / 256.0f);
-    CHECK(bubbleBuildMicroUNetInputRgbaV4(roiModel.rgba, roiModel.stride, mS, tapXModel, tapYModel, 0u, model.inChannels, inp) == BUBBLE_STATUS_OK,
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(roiModel.rgba, roiModel.stride, mS, static_cast<int32_t>(model.inChannels), tapXModel, tapYModel, 0u, inp) == BUBBLE_STATUS_OK,
           "1A build input v4 failed");
     CHECK(bubbleMicroUNetForwardV4(&model, nullptr, inp, unetProb, unetRim, unetNeck, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
           "1A U-Net v4 forward failed");
@@ -2220,10 +2216,11 @@ static bool test1ALeftBleedBubbleAndOffPageMaskZeroing() {
     }
     BubbleMaskBoundsC unetBounds{};
     const BubbleStatusC unetSt = extractTightBubbleBoundsWithBarrierV4(
-        unetProb, unetRim, unetNeck, mS,
-        roiModel.rgba, roiModel.stride, 0u, 2u,
+        unetProb, unetRim, unetNeck,
+        roiModel.rgba, roiModel.stride, mS, 0u, 2u,
         tapXModel, tapYModel, 0.45f, 3, 1u,
-        mValidX0, 0, mS, mS, &unetBounds);
+        mValidX0, 0, mS, mS,
+        unetProb, unetRim, &unetBounds);
     CHECK(unetSt == BUBBLE_STATUS_OK, "1A U-Net v4 Stage-3 clipped extraction failed: %d", unetSt);
     CHECK(unetBounds.minX >= mValidX0 && unetBounds.maxX <= (172 * mS) / 256,
           "1A U-Net bounds out of physical page: [%d..%d]", unetBounds.minX, unetBounds.maxX);
