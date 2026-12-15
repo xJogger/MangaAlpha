@@ -990,13 +990,23 @@ internal class BubbleDetectionCoordinator(
                     runModelSize = BubbleDetectorNative.MASK_SIDE
                 }
 
-                // Stage-2 (R6): Anchored 2-hop inner-wall hit expansion (hop < 2).
-                // On hop failure, preserve the previous valid prediction instead of discarding the popup.
+                // Stage-2 (R6): Anchored 2-hop inner-wall hit expansion (hop < 2) with v4.5.0-rc
+                // hard breakers: Hop 2 requires an elongated strip (aspect >= 2.2f), and any hop
+                // causing area blowup (> 2.35x) or half-panel swallow (> 62% W && > 42% H) is
+                // rejected so the previous hop's clean single-bubble prediction is preserved.
                 var hop = 0
                 while (hop < MAX_WALL_HIT_EXPANSION_HOPS) {
                     curGridSize = pred.gridSize.takeIf {
                         BubbleDetectorNative.isSupportedMaskSide(it)
                     } ?: runModelSize
+                    val prevScaleX = roiEffective.width() / curGridSize.toFloat()
+                    val prevScaleY = roiEffective.height() / curGridSize.toFloat()
+                    val prevTightW = (pred.maxX - pred.minX).coerceAtLeast(1) * prevScaleX
+                    val prevTightH = (pred.maxY - pred.minY).coerceAtLeast(1) * prevScaleY
+                    val prevEffArea = pred.area.toFloat() * prevScaleX * prevScaleY
+                    if (hop >= 1 && !canAttemptSecondR6Hop(prevTightW, prevTightH)) {
+                        break
+                    }
                     val expandedRoi = BubbleGeometry.computeExpandedRoiOnWallHit(
                         roiEffective = roiEffective,
                         minX = pred.minX,
@@ -1025,6 +1035,22 @@ internal class BubbleDetectionCoordinator(
                     if (retryPred.area < minAreaForGrid(retryGridSize) ||
                         retryPred.maxX <= retryPred.minX ||
                         retryPred.maxY <= retryPred.minY
+                    ) {
+                        break
+                    }
+                    val retryScaleX = expandedRoi.width() / retryGridSize.toFloat()
+                    val retryScaleY = expandedRoi.height() / retryGridSize.toFloat()
+                    val retryTightW = (retryPred.maxX - retryPred.minX).coerceAtLeast(1) * retryScaleX
+                    val retryTightH = (retryPred.maxY - retryPred.minY).coerceAtLeast(1) * retryScaleY
+                    val retryEffArea = retryPred.area.toFloat() * retryScaleX * retryScaleY
+                    if (!shouldAcceptR6ExpandedHop(
+                            prevEffArea = prevEffArea,
+                            retryEffArea = retryEffArea,
+                            retryTightW = retryTightW,
+                            retryTightH = retryTightH,
+                            effectiveW = effW,
+                            effectiveH = effH,
+                        )
                     ) {
                         break
                     }
@@ -1371,7 +1397,52 @@ internal class BubbleDetectionCoordinator(
     companion object {
         const val DEFAULT_CACHE_CAPACITY: Int = 32
         const val MAX_WALL_HIT_EXPANSION_HOPS: Int = 2
+        const val R6_SECOND_HOP_MIN_ASPECT: Float = 2.2f
+        const val R6_MAX_AREA_GROWTH_RATIO: Float = 2.35f
+        const val R6_PANEL_SWALLOW_MAX_W_RATIO: Float = 0.62f
+        const val R6_PANEL_SWALLOW_MAX_H_RATIO: Float = 0.42f
         private const val MAX_HD_DECODE_PIXELS: Long = 4_000_000L
+
+        /**
+         * Stage-2 (R6) Hop-2 slender-strip aspect gate: only elongated speech strips
+         * (`max(w / h, h / w) >= 2.2f`) may chase a second wall-hit expansion hop, blocking
+         * isotropic 2D consecutive ballooning.
+         */
+        internal fun canAttemptSecondR6Hop(tightW: Float, tightH: Float): Boolean {
+            if (!tightW.isFinite() || !tightH.isFinite() || tightW <= 0f || tightH <= 0f) {
+                return false
+            }
+            val aspect = max(tightW / tightH, tightH / tightW)
+            return aspect >= R6_SECOND_HOP_MIN_ASPECT
+        }
+
+        /**
+         * Stage-2 (R6) post-expansion hard circuit breaker: rejects an expanded hop (preserving
+         * the previous hop's clean single bubble) whenever effective mask area balloons past
+         * `2.35x` (broken-outline bleed into adjacent bubble / gutter) or the tight box swallows
+         * more than half a panel (`width > 0.62 * effW && height > 0.42 * effH`).
+         */
+        internal fun shouldAcceptR6ExpandedHop(
+            prevEffArea: Float,
+            retryEffArea: Float,
+            retryTightW: Float,
+            retryTightH: Float,
+            effectiveW: Int,
+            effectiveH: Int,
+        ): Boolean {
+            if (!retryEffArea.isFinite() || !retryTightW.isFinite() || !retryTightH.isFinite()) {
+                return false
+            }
+            if (prevEffArea > 0f && retryEffArea > prevEffArea * R6_MAX_AREA_GROWTH_RATIO) {
+                return false
+            }
+            if (retryTightW > effectiveW * R6_PANEL_SWALLOW_MAX_W_RATIO &&
+                retryTightH > effectiveH * R6_PANEL_SWALLOW_MAX_H_RATIO
+            ) {
+                return false
+            }
+            return true
+        }
 
         const val MSG_INSUFFICIENT_RAM = "设备可用内存不足，已自动关闭气泡放大"
         const val MSG_INSUFFICIENT_RAM_STANDARD = "当前设备内存低于 4GB，不支持智能气泡放大"
@@ -1498,7 +1569,6 @@ internal class BubbleSessionController(
             return trySingleTapTier2NeuralRescue(
                 hit = hit,
                 config = config,
-                toleranceEffectivePx = toleranceEffectivePx,
                 jobEpoch = null,
             )
         }
@@ -1533,22 +1603,22 @@ internal class BubbleSessionController(
         return trySingleTapTier2NeuralRescue(
             hit = hit,
             config = config,
-            toleranceEffectivePx = toleranceEffectivePx,
             jobEpoch = jobEpoch,
         )
     }
 
     /**
-     * R8-c single-tap neural-gated Tier-2 text-cluster rescue:
+     * R8-c single-tap neural-gated Tier-2 text-cluster rescue (v4.5.0-rc):
      * When single-tap misses cached/local candidates in [BubbleDisplayStyle.NATURAL_STICKER] mode
-     * and MicroUNet is available, invokes `detectLocalSeed`, strictly requires `score >= 0.30f`
-     * (admitting Tier-1 `> 0.28` & Tier-2 white-paper text blocks `0.34f` while hard-rejecting
-     * Tier-3 `0.20f` blank-area fallback boxes), and delegates final acceptance to Stage-2/3/4.
+     * and MicroUNet is available, invokes `detectLocalSeed`, strictly requires `score >= 0.34f`
+     * (admitting Tier-2 white-paper text clusters `>= 0.34f` while hard-rejecting low-confidence
+     * fragments and Tier-3 `0.20f` blank-area fallbacks) AND strictly requires an interior/border
+     * hit (`borderDistanceTo <= 0f`, zero outer tolerance band so blank-margin taps pass through
+     * 100% to page turn / menu), delegating final acceptance to Stage-2/3/4.
      */
     private suspend fun trySingleTapTier2NeuralRescue(
         hit: BubbleTapHit,
         config: ReaderBubbleConfig,
-        toleranceEffectivePx: Float,
         jobEpoch: Int?,
     ): Boolean {
         if (config.displayStyle != BubbleDisplayStyle.NATURAL_STICKER) return false
@@ -1560,7 +1630,7 @@ internal class BubbleSessionController(
         val seedCand = coordinator.detectLocalSeed(hit, rescueEpoch)
         if (coordinator.isCircuitBroken || seedCand == null) return false
         if (seedCand.score < SINGLE_TAP_TIER2_RESCUE_MIN_SCORE) return false
-        if (seedCand.borderDistanceTo(hit.effectiveX, hit.effectiveY) > toleranceEffectivePx) {
+        if (seedCand.borderDistanceTo(hit.effectiveX, hit.effectiveY) > 0f) {
             return false
         }
         return openPopup(
@@ -2688,7 +2758,7 @@ internal class BubbleSessionController(
     companion object {
         const val MANUAL_ZOOM_BYPASS_THRESHOLD: Float = 1.65f
         const val FIXED_TOGGLE_ZOOM: Float = 2.5f
-        const val SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.30f
+        const val SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.34f
         private const val SYNTHETIC_FALLBACK_SCORE_CEILING: Float = 0.24f
     }
 }

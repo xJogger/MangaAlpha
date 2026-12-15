@@ -1531,18 +1531,20 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
-    fun stage2R6WallHitExpandsUpToTwoHopsAndPreservesHop1OnHop2Failure() = runBlocking {
+    fun stage2R6WallHitExpandsUpToTwoHopsForSlenderStripStopsAtOneForSquareAndPreservesHop1OnHop2Failure() = runBlocking {
         val display = makeDisplayBitmap(Color.WHITE)
         val predictCalls = AtomicInteger(0)
         val failOnCall3 = AtomicBoolean(false)
+        val squareMask = AtomicBoolean(false)
         val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
 
-        // Even if Pass-2 & Pass-3 keep reporting maxX=255, coordinator MUST cap expansion hops at 2 (total 3 calls).
+        // Elongated strip (215x70, aspect = 3.07 >= 2.2f) may run up to 2 hops (3 calls total);
+        // near-square bubble (215x180, aspect = 1.19 < 2.2f) stops strictly after 1 hop (2 calls total).
         BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
             val call = predictCalls.incrementAndGet()
             if (failOnCall3.get() && call == 3) {
                 null
-            } else {
+            } else if (squareMask.get()) {
                 BubbleMaskPrediction(
                     mask256 = fakeMask.copyOf(),
                     minX = 40,
@@ -1550,6 +1552,16 @@ class BubbleDetectionCoordinatorTest {
                     maxX = 255,
                     maxY = 220,
                     area = 215 * 180,
+                    usedMicroUNet = allowModel,
+                )
+            } else {
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 40,
+                    minY = 95,
+                    maxX = 255,
+                    maxY = 165,
+                    area = 215 * 70,
                     usedMicroUNet = allowModel,
                 )
             }
@@ -1565,27 +1577,41 @@ class BubbleDetectionCoordinatorTest {
             val hit = makeHit(430f, 570f, display)
             val pass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(centeredBubble, 1000, 1500, tapX = 430f, tapY = 570f)
 
-            // Case A: Persistent wall hits execute strictly at most 2 hops (3 total calls): 1.60x * 1.60x = 2.56x!
+            // Case A: Slender strip with persistent wall hits executes strictly at most 2 hops (3 calls): 1.42x * 1.42x!
             val mask2Hops = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
             assertNotNull(mask2Hops)
-            assertEquals("R6 wall hit must cap at 2 hops (total 3 inference calls)", 3, predictCalls.get())
+            assertEquals("R6 slender strip wall hit must cap at 2 hops (total 3 inference calls)", 3, predictCalls.get())
             assertEquals(
-                "Final ROI after 2 single-wall hops must expand 1.60^2 = 2.56x over Pass-1 ROI",
-                pass1Roi.width() * 1.60f * 1.60f,
+                "Final ROI after 2 single-wall hops must expand 1.42^2 over Pass-1 ROI",
+                pass1Roi.width() * 1.42f * 1.42f,
                 mask2Hops!!.roiEffective.width(),
                 1e-2f,
             )
 
-            // Case B: Hop 2 returns null -> MUST preserve Hop 1's valid prediction (1.60x) instead of dropping popup!
+            // Case B: Hop 2 returns null -> MUST preserve Hop 1's valid prediction (1.42x) instead of dropping popup!
             predictCalls.set(0)
             failOnCall3.set(true)
             val maskHop2Failed = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
             assertNotNull("Hop 2 failure must retain Hop 1 valid prediction", maskHop2Failed)
             assertEquals(3, predictCalls.get())
             assertEquals(
-                "Preserved Hop 1 ROI must equal 1.60x over Pass-1 ROI",
-                pass1Roi.width() * 1.60f,
+                "Preserved Hop 1 ROI must equal 1.42x over Pass-1 ROI",
+                pass1Roi.width() * 1.42f,
                 maskHop2Failed!!.roiEffective.width(),
+                1e-2f,
+            )
+
+            // Case C: Near-square bubble (aspect 1.19 < 2.2f) stops after Hop 1 (total 2 calls, 1.42x)!
+            predictCalls.set(0)
+            failOnCall3.set(false)
+            squareMask.set(true)
+            val maskSquare = coordinator.predictNaturalStickerMask(hit, centeredBubble, BubbleDetectorNative.activeEpoch)
+            assertNotNull(maskSquare)
+            assertEquals("Near-square bubble must stop after 1 hop (2 calls total)", 2, predictCalls.get())
+            assertEquals(
+                "Near-square bubble ROI must remain at 1.42x after Hop 1",
+                pass1Roi.width() * 1.42f,
+                maskSquare!!.roiEffective.width(),
                 1e-2f,
             )
         } finally {
@@ -1788,13 +1814,14 @@ class BubbleDetectionCoordinatorTest {
                 seenMaskValidBounds.add(Rect(vx0, vy0, vx1, vy1))
                 // On Pass-1, hit right inner wall (maxX=255) to exercise Stage-2 1.42x expanded ROI retry!
                 val passIndex = seenMaskValidBounds.size
+                val maxX = if (passIndex == 1) 255 else 210
                 BubbleMaskPrediction(
                     mask256 = fakeMask.copyOf(),
                     minX = vx0,
                     minY = 40,
-                    maxX = if (passIndex == 1) 255 else 210,
+                    maxX = maxX,
                     maxY = 220,
-                    area = (210 - vx0) * 180,
+                    area = (maxX - vx0) * 180,
                     usedMicroUNet = allowModel,
                 )
             }
@@ -1911,7 +1938,7 @@ class BubbleDetectionCoordinatorTest {
         val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
         // Oversized bubble (width=760 > 0.72*1000) keeps raw tap for BOTH seed and ROI recentering
         // (exact 0.45 * center + 0.55 * tap, NEVER double-pulled to 0.615 / 0.385);
-        // then Pass-1 hitting BOTH left & right inner walls (minX=5, maxX=250) verifies 1.65x + 40% recenter!
+        // then Pass-1 hitting BOTH left & right inner walls (minX=3, maxX=252 @ wallMargin=3) verifies 1.52x + 40% recenter!
         val oversizedBubble = BubbleCandidate(120f, 350f, 760f, 300f, 0.92f, BubbleKind.NORMAL_LIGHT)
         val tapX = 220f
         val tapY = 440f
@@ -1929,10 +1956,10 @@ class BubbleDetectionCoordinatorTest {
         assertEquals(0.45f * oversizedBubble.centerY + 0.55f * tapY, expectedPass1Roi.centerY(), 1e-2f)
         val expectedPass2Roi = BubbleGeometry.computeExpandedRoiOnWallHit(
             roiEffective = expectedPass1Roi,
-            minX = 5,
-            minY = 40,
-            maxX = 250,
-            maxY = 210,
+            minX = 3,
+            minY = 78,
+            maxX = 252,
+            maxY = 178,
             effectiveW = 1000,
             effectiveH = 1500,
             bubbleCenterX = oversizedBubble.centerX,
@@ -1944,11 +1971,11 @@ class BubbleDetectionCoordinatorTest {
             val isPass1 = seenTaps256.size == 1
             BubbleMaskPrediction(
                 mask256 = fakeMask.copyOf(),
-                minX = if (isPass1) 5 else 30,
-                minY = 40,
-                maxX = if (isPass1) 250 else 226,
-                maxY = 210,
-                area = 180 * 170,
+                minX = if (isPass1) 3 else 30,
+                minY = if (isPass1) 78 else 90,
+                maxX = if (isPass1) 252 else 226,
+                maxY = if (isPass1) 178 else 166,
+                area = if (isPass1) 249 * 100 else 196 * 76,
                 usedMicroUNet = allowModel,
             )
         }
@@ -1973,7 +2000,7 @@ class BubbleDetectionCoordinatorTest {
             assertEquals(expTap1X, seenTaps256[0].first, 1e-2f)
             assertEquals(expTap1Y, seenTaps256[0].second, 1e-2f)
 
-            // Final ROI must match exact 1.72x dual-wall expansion + 40% center pull toward bubble.centerX!
+            // Final ROI must match exact 1.52x dual-wall expansion + 40% center pull toward bubble.centerX!
             assertEquals(expectedPass2Roi.width(), maskData!!.roiEffective.width(), 1e-2f)
             assertEquals(expectedPass2Roi.centerX(), maskData.roiEffective.centerX(), 1e-2f)
             assertEquals(expectedPass2Roi.centerY(), maskData.roiEffective.centerY(), 1e-2f)
@@ -2212,12 +2239,12 @@ class BubbleDetectionCoordinatorTest {
                 displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
             )
 
-            // 1. Tier-3 blank-area fallback (score=0.20 < 0.30) MUST be hard-rejected so single tap flips page!
+            // 1. Tier-3 blank-area fallback (score=0.20 < 0.34) MUST be hard-rejected so single tap flips page!
             assertFalse(controller.onSingleTap(makeHit(480f, 970f, display), stickerTapConfig, hudVisible = false))
             assertNull(controller.popupState.value)
             assertEquals("Tier-3 0.20 fallback must never enter U-Net Stage-2", 0, predictCalls.get())
 
-            // 2. Tier-2 white-paper text block (score=0.34 >= 0.30) is rescued and approved by Stage-2/3/4!
+            // 2. Tier-2 white-paper text block (score=0.34 >= 0.34, tap strictly inside) is rescued and approved by Stage-2/3/4!
             assertTrue(controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false))
             controller.awaitPendingJobsForTest()
             assertEquals(1, predictCalls.get())
@@ -2525,6 +2552,276 @@ class BubbleDetectionCoordinatorTest {
             sticker!!.foreground.recycle()
             sticker.shadow?.recycle()
         } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun gateBrokenBubbleNoPanelSwallow(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        val predictCalls = AtomicInteger(0)
+
+        // Direct helper boundary assertions for R6 breakers.
+        assertTrue(BubbleDetectionCoordinator.shouldAcceptR6ExpandedHop(1000f, 2350f, 300f, 300f, 1000, 1500))
+        assertFalse(BubbleDetectionCoordinator.shouldAcceptR6ExpandedHop(1000f, 2351f, 300f, 300f, 1000, 1500))
+        assertFalse(BubbleDetectionCoordinator.shouldAcceptR6ExpandedHop(1000f, 1500f, 621f, 631f, 1000, 1500))
+        // Wide single-axis banner (W > 62%, H <= 42%) with safe area ratio is NOT a half-panel swallow.
+        assertTrue(BubbleDetectionCoordinator.shouldAcceptR6ExpandedHop(1000f, 1500f, 700f, 400f, 1000, 1500))
+        assertFalse(BubbleDetectionCoordinator.canAttemptSecondR6Hop(219f, 100f))
+        assertTrue(BubbleDetectionCoordinator.canAttemptSecondR6Hop(220f, 100f))
+        assertFalse(BubbleDetectionCoordinator.canAttemptSecondR6Hop(100f, 219f))
+        assertTrue(BubbleDetectionCoordinator.canAttemptSecondR6Hop(100f, 220f))
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+
+            // Scenario 1 (Area blowup breaker): Hop 0 clean single bubble hits right wall; Hop 1 bleeds
+            // through broken outline into neighbor (> 2.35x effective area, still below 62%x42% panel cap)
+            // -> MUST trip breaker and roll back cleanly to Hop 0 (never null, never Hop 1 giant box)!
+            val normalBubble = BubbleCandidate(350f, 500f, 160f, 140f, 0.9f, BubbleKind.NORMAL_LIGHT)
+            val normalHit = makeHit(430f, 570f, display)
+            val normalPass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
+                normalBubble, 1000, 1500, tapX = 430f, tapY = 570f,
+            )
+            predictCalls.set(0)
+            BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+                if (predictCalls.incrementAndGet() == 1) {
+                    BubbleMaskPrediction(
+                        mask256 = fakeMask.copyOf(),
+                        minX = 60,
+                        minY = 80,
+                        maxX = 253,
+                        maxY = 180,
+                        area = 193 * 100,
+                        usedMicroUNet = allowModel,
+                    )
+                } else {
+                    // Expanded 1.42x ROI with grid area 220*190 => effArea ratio = (41800/19300)*1.42^2 ~= 4.37x > 2.35x.
+                    BubbleMaskPrediction(
+                        mask256 = fakeMask.copyOf(),
+                        minX = 20,
+                        minY = 30,
+                        maxX = 240,
+                        maxY = 220,
+                        area = 220 * 190,
+                        usedMicroUNet = allowModel,
+                    )
+                }
+            }
+            val areaBrokenResult = coordinator.predictNaturalStickerMask(
+                normalHit, normalBubble, BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull("Area blowup breaker must preserve Hop 0 instead of returning null", areaBrokenResult)
+            assertEquals(2, predictCalls.get())
+            assertEquals(normalPass1Roi.width(), areaBrokenResult!!.roiEffective.width(), 1e-2f)
+            assertEquals(normalPass1Roi.left, areaBrokenResult.roiEffective.left, 1e-2f)
+            val hop0Scale = normalPass1Roi.width() / 256f
+            assertEquals(
+                (normalPass1Roi.left + 60f * hop0Scale).coerceIn(0f, 1000f),
+                areaBrokenResult.tightEffective.left,
+                1e-2f,
+            )
+            assertEquals(
+                (normalPass1Roi.left + 253f * hop0Scale).coerceIn(0f, 1000f),
+                areaBrokenResult.tightEffective.right,
+                1e-2f,
+            )
+
+            // Scenario 2 (Half-panel swallow breaker): Hop 1 keeps area ratio <= 2.35x (1.75x) but
+            // tight bounds exceed 62% effW AND 42% effH (739px > 620px && 657px > 630px)
+            // -> MUST trip breaker and roll back cleanly to Hop 0!
+            val largeBubble = BubbleCandidate(150f, 250f, 500f, 400f, 0.9f, BubbleKind.NORMAL_LIGHT)
+            val largeHit = makeHit(400f, 450f, display)
+            val largePass1Roi = BubbleGeometry.computeAdaptiveStickerRoi(
+                largeBubble, 1000, 1500, tapX = 400f, tapY = 450f,
+            ) // width = 740f
+            predictCalls.set(0)
+            BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+                if (predictCalls.incrementAndGet() == 1) {
+                    BubbleMaskPrediction(
+                        mask256 = fakeMask.copyOf(),
+                        minX = 40,
+                        minY = 50,
+                        maxX = 253,
+                        maxY = 206,
+                        area = 213 * 156,
+                        usedMicroUNet = allowModel,
+                    )
+                } else {
+                    // Expanded 1.42x ROI (1050.8px): 180x160 grid => 738.8x656.8 eff px (> 620 & > 630),
+                    // while effArea ratio = (28800/33228) * 1.42^2 ~= 1.75x <= 2.35x.
+                    BubbleMaskPrediction(
+                        mask256 = fakeMask.copyOf(),
+                        minX = 30,
+                        minY = 40,
+                        maxX = 210,
+                        maxY = 200,
+                        area = 180 * 160,
+                        usedMicroUNet = allowModel,
+                    )
+                }
+            }
+            val panelSwallowResult = coordinator.predictNaturalStickerMask(
+                largeHit, largeBubble, BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull("Panel-swallow breaker must preserve Hop 0 instead of returning null", panelSwallowResult)
+            assertEquals(2, predictCalls.get())
+            assertEquals(largePass1Roi.width(), panelSwallowResult!!.roiEffective.width(), 1e-2f)
+            assertEquals(largePass1Roi.left, panelSwallowResult.roiEffective.left, 1e-2f)
+            val largeHop0Scale = largePass1Roi.width() / 256f
+            assertEquals(
+                (largePass1Roi.left + 40f * largeHop0Scale).coerceIn(0f, 1000f),
+                panelSwallowResult.tightEffective.left,
+                1e-2f,
+            )
+            assertEquals(
+                (largePass1Roi.left + 253f * largeHop0Scale).coerceIn(0f, 1000f),
+                panelSwallowResult.tightEffective.right,
+                1e-2f,
+            )
+
+            // Scenario 3 (Hop-2 slender-strip aspect gate):
+            // 3a. Square bubble (aspect 1.33 < 2.2f) runs at most 1 hop (2 calls).
+            predictCalls.set(0)
+            BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+                predictCalls.incrementAndGet()
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 55,
+                    minY = 50,
+                    maxX = 255,
+                    maxY = 200,
+                    area = 200 * 150,
+                    usedMicroUNet = allowModel,
+                )
+            }
+            val squareRes = coordinator.predictNaturalStickerMask(
+                normalHit, normalBubble, BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(squareRes)
+            assertEquals("Square bubble (aspect < 2.2f) must run at most 1 hop (2 calls)", 2, predictCalls.get())
+            assertEquals(normalPass1Roi.width() * 1.42f, squareRes!!.roiEffective.width(), 1e-2f)
+
+            // 3b. Vertical slender strip (70x224, aspect 3.20 >= 2.2f) is allowed to run Hop 2 (3 calls)!
+            predictCalls.set(0)
+            BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+                predictCalls.incrementAndGet()
+                BubbleMaskPrediction(
+                    mask256 = fakeMask.copyOf(),
+                    minX = 95,
+                    minY = 30,
+                    maxX = 165,
+                    maxY = 254,
+                    area = 70 * 224,
+                    usedMicroUNet = allowModel,
+                )
+            }
+            val slenderRes = coordinator.predictNaturalStickerMask(
+                normalHit, normalBubble, BubbleDetectorNative.activeEpoch,
+            )
+            assertNotNull(slenderRes)
+            assertEquals("Slender strip (aspect >= 2.2f) must be permitted to run Hop 2 (3 calls)", 3, predictCalls.get())
+            assertEquals(normalPass1Roi.width() * 1.42f * 1.42f, slenderRes!!.roiEffective.width(), 1e-2f)
+        } finally {
+            display.releaseOwner()
+        }
+    }
+
+    @Test
+    fun gateFramelessNoForeignBarAndInteriorRescue(): Unit = runBlocking {
+        val display = makeDisplayBitmap(Color.WHITE)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val fakeMask = FloatArray(BubbleDetectorNative.MASK_PIXELS) { 1f }
+        val predictCalls = AtomicInteger(0)
+
+        val candidateRef = AtomicReference<BubbleCandidate?>(null)
+        val provider = FakeProvider(
+            onDetectPage = { _, _ -> emptyList() },
+            onDetectLocal = { _, _, _ -> candidateRef.get() },
+        )
+
+        BubbleDetectorNative.isMicroUNetLoadedOverrideForTest = true
+        BubbleDetectorNative.predictMaskOverrideForTest = { _, _, _, _, allowModel, _ ->
+            predictCalls.incrementAndGet()
+            BubbleMaskPrediction(
+                mask256 = fakeMask.copyOf(),
+                minX = 48,
+                minY = 48,
+                maxX = 208,
+                maxY = 208,
+                area = 160 * 160,
+                usedMicroUNet = allowModel,
+            )
+        }
+        BubbleDetectorNative.applyGuidedCutoutOverrideForTest = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> true }
+
+        try {
+            val coordinator = BubbleDetectionCoordinator(
+                openCachedOnly = { _, _ -> null },
+                budget = BubbleRuntimeBudget.STANDARD,
+                detectorProvider = { provider },
+                workerDispatcher = Dispatchers.Unconfined,
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val controller = BubbleSessionController(coordinator, scope)
+            val stickerTapConfig = ReaderBubbleConfig(
+                enabled = true,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                displayStyle = BubbleDisplayStyle.NATURAL_STICKER,
+            )
+
+            // 1. score = 0.33f (< 0.34f) with interior tap -> strictly rejected, returns false!
+            val subThresholdCand = BubbleCandidate(400f, 600f, 160f, 140f, 0.33f, BubbleKind.NORMAL_LIGHT)
+            candidateRef.set(subThresholdCand)
+            assertFalse(
+                "R8-c must reject score=0.33f (< 0.34f)",
+                controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            assertNull(controller.popupState.value)
+            assertEquals("score=0.33f must never enter Stage-2/3/4", 0, predictCalls.get())
+
+            // 2. score = 0.35f (>= 0.34f) but tap is 2px outside candidate (borderDistance == 2f > 0f,
+            //    well inside legacy 12px toleranceEffectivePx) -> strictly rejected so margin taps turn page!
+            val highScoreCand = BubbleCandidate(400f, 600f, 160f, 140f, 0.35f, BubbleKind.NORMAL_LIGHT)
+            candidateRef.set(highScoreCand)
+            assertEquals(2f, highScoreCand.borderDistanceTo(398f, 670f), 1e-4f)
+            assertFalse(
+                "R8-c must strictly reject exterior tap (borderDistance=2px > 0f) even within legacy 12px tolerance",
+                controller.onSingleTap(makeHit(398f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            assertNull(controller.popupState.value)
+            assertEquals("Exterior margin tap must never enter Stage-2/3/4", 0, predictCalls.get())
+
+            // 3. score = 0.34f and tap strictly on border (borderDistance == 0f) -> admitted into Stage-2/3/4!
+            val boundaryCand = BubbleCandidate(400f, 600f, 160f, 140f, 0.34f, BubbleKind.NORMAL_LIGHT)
+            candidateRef.set(boundaryCand)
+            assertEquals(0f, boundaryCand.borderDistanceTo(400f, 670f), 1e-4f)
+            assertTrue(
+                "R8-c must admit score=0.34f when tap is strictly on candidate border (borderDistance == 0f)",
+                controller.onSingleTap(makeHit(400f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            controller.awaitPendingJobsForTest()
+            assertEquals(1, predictCalls.get())
+            assertEquals(boundaryCand, controller.popupState.value?.currentBubble)
+            controller.dismiss()
+
+            // 4. score = 0.34f and tap strictly inside candidate (borderDistance < 0f) -> admitted into Stage-2/3/4!
+            assertTrue(boundaryCand.borderDistanceTo(480f, 670f) < 0f)
+            assertTrue(
+                "R8-c must admit score=0.34f when tap is strictly inside candidate",
+                controller.onSingleTap(makeHit(480f, 670f, display), stickerTapConfig, hudVisible = false),
+            )
+            controller.awaitPendingJobsForTest()
+            assertEquals(2, predictCalls.get())
+            assertEquals(boundaryCand, controller.popupState.value?.currentBubble)
+        } finally {
+            scope.cancel()
             display.releaseOwner()
         }
     }

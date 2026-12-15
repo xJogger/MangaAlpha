@@ -509,11 +509,12 @@ internal object BubbleGeometry {
     /**
      * Stage-2 (R6) anchored inner-wall hit expansion: when a mask on grid `[0, modelSize)` touches
      * any inner wall (`minX <= wallMargin`, `maxX >= modelSize - 1 - wallMargin`, etc., where
-     * `wallMargin = floor(6 * modelSize / 256 + 0.5)`) that is NOT flush with a real physical page edge:
+     * `wallMargin = floor(3 * modelSize / 256 + 0.5)`, i.e. `3@256`, `4@320`, `5@384`) that is NOT
+     * flush with a real physical page edge:
      * - Single-wall hit on an axis: anchors the non-hit mask edge at `maskEdge ± 0.14 * oldSpan`
-     *   and expands `1.60x` (when neither axis is dual-wall).
+     *   and expands `1.42x` (when neither axis is dual-wall).
      * - Opposite dual-wall hit on the same axis (`(hitLeft && hitRight)` or `(hitTop && hitBottom)`):
-     *   expands `1.72x` and pulls that axis's center `40%` toward [bubbleCenterX]/[bubbleCenterY]
+     *   expands `1.52x` and pulls that axis's center `40%` toward [bubbleCenterX]/[bubbleCenterY]
      *   (`0.60 * roiCenter + 0.40 * bubbleCenter`, preserving `roiCenter` if not supplied); any
      *   other axis with a single-wall hit still anchors its non-hit mask edge at `± 0.14 * oldSpan`.
      *
@@ -536,7 +537,7 @@ internal object BubbleGeometry {
         if (!oldSpan.isFinite() || oldSpan <= 0f) return null
 
         val safeModelSize = if (modelSize > 0) modelSize else BubbleDetectorNative.MASK_SIDE
-        val wallMargin = floor(6.0 * safeModelSize / 256.0 + 0.5).toInt()
+        val wallMargin = floor(3.0 * safeModelSize / 256.0 + 0.5).toInt()
         val effWf = effectiveW.toFloat()
         val effHf = effectiveH.toFloat()
         val pageEdgeEps = max(4f, 0.015f * min(effectiveW, effectiveH).toFloat())
@@ -549,7 +550,7 @@ internal object BubbleGeometry {
 
         val dualX = hitLeft && hitRight
         val dualY = hitTop && hitBottom
-        val expandMul = if (dualX || dualY) 1.72f else 1.60f
+        val expandMul = if (dualX || dualY) 1.52f else 1.42f
         val maxPageSpan = max(64f, max(effectiveW, effectiveH).toFloat())
         val newSpan = (oldSpan * expandMul).coerceIn(oldSpan, maxPageSpan)
         val half = newSpan * 0.5f

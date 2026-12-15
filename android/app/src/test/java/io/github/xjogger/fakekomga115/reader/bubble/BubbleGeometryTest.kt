@@ -542,40 +542,52 @@ class BubbleGeometryTest {
     }
 
     @Test
-    fun stage2R6AnchoredWallHitExpands160xSingleWall172xDualWallAndSupports320Grid() {
+    fun stage2R6AnchoredWallHitExpands142xSingleWall152xDualWallAndSupports320And384Grid() {
         val effW = 1000
         val effH = 1500
         val innerRoi = RectF(300f, 400f, 500f, 600f)  // span=200, center=(400, 500), well inside page
         val scale256 = 200f / 256f
 
-        // 1. Clean interior mask strictly inside (7..248) -> null (no retry).
+        // 1. Clean interior mask strictly inside (4..251) at @256 (wallMargin = 3) -> null (no false retry!).
         assertNull(
-            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 7, 7, 248, 248, effW, effH),
+            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 4, 4, 251, 251, effW, effH),
+        )
+        // Explicit boundary check: minX == 4 (previously triggered at wallMargin=6) must NOT trigger expansion!
+        assertNull(
+            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 4, 40, 249, 220, effW, effH),
         )
 
-        // 2. Right inner wall hit (maxX == 249) -> expands 1.60x (320) & anchors non-hit left edge at maskLeftEff - 0.14*oldSpan.
-        val expandedRight = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 40, 40, 249, 220, effW, effH)
+        // 2. Left inner wall boundary (minX == 3 @256) -> triggers 1.42x & anchors non-hit right edge at +0.14*oldSpan.
+        val expNewSpanSingle = 200f * 1.42f
+        val expandedLeftBoundary = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 3, 40, 210, 210, effW, effH)
+        assertNotNull(expandedLeftBoundary)
+        assertEquals(expNewSpanSingle, expandedLeftBoundary!!.width(), 1e-2f)
+        assertEquals(expNewSpanSingle, expandedLeftBoundary.height(), 1e-2f)
+        assertEquals((300f + 210f * scale256) + 0.14f * 200f, expandedLeftBoundary.right, 1e-2f)
+        assertEquals(500f, expandedLeftBoundary.centerY(), 1e-2f)
+
+        // 3. Right inner wall hit (maxX == 252 @256) -> expands 1.42x & anchors non-hit left edge at maskLeftEff - 0.14*oldSpan.
+        val expandedRight = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 40, 40, 252, 220, effW, effH)
         assertNotNull(expandedRight)
-        val expNewSpanSingle = 200f * 1.60f
         assertEquals(expNewSpanSingle, expandedRight!!.width(), 1e-2f)
         assertEquals(expNewSpanSingle, expandedRight.height(), 1e-2f)
         val expectedLeftAnchor = (300f + 40f * scale256) - 0.14f * 200f
         assertEquals(expectedLeftAnchor, expandedRight.left, 1e-2f)
         assertEquals(500f, expandedRight.centerY(), 1e-2f)
 
-        // 3. Top-left inner wall hit (minX == 6, minY == 5) -> expands 1.60x & anchors right/bottom edges at +0.14*oldSpan.
-        val expandedTopLeft = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 6, 5, 210, 210, effW, effH)
+        // 4. Top-left inner wall hit (minX == 3, minY == 2) -> expands 1.42x & anchors right/bottom edges at +0.14*oldSpan.
+        val expandedTopLeft = BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 3, 2, 210, 210, effW, effH)
         assertNotNull(expandedTopLeft)
         assertEquals(expNewSpanSingle, expandedTopLeft!!.width(), 1e-2f)
         assertEquals((300f + 210f * scale256) + 0.14f * 200f, expandedTopLeft.right, 1e-2f)
         assertEquals((400f + 210f * scale256) + 0.14f * 200f, expandedTopLeft.bottom, 1e-2f)
 
-        // 4. Opposite dual-wall hit on X (hitLeft && hitRight) -> expands 1.72x & pulls X 40% toward bubbleCenterX.
+        // 5. Opposite dual-wall hit on X (hitLeft && hitRight) -> expands 1.52x & pulls X 40% toward bubbleCenterX.
         val expandedDualX = BubbleGeometry.computeExpandedRoiOnWallHit(
             roiEffective = innerRoi,
-            minX = 5,
+            minX = 3,
             minY = 40,
-            maxX = 250,
+            maxX = 252,
             maxY = 220,
             effectiveW = effW,
             effectiveH = effH,
@@ -583,46 +595,51 @@ class BubbleGeometryTest {
             bubbleCenterY = 500f,
         )
         assertNotNull(expandedDualX)
-        assertEquals(200f * 1.72f, expandedDualX!!.width(), 1e-2f)
-        assertEquals(200f * 1.72f, expandedDualX.height(), 1e-2f)
+        assertEquals(200f * 1.52f, expandedDualX!!.width(), 1e-2f)
+        assertEquals(200f * 1.52f, expandedDualX.height(), 1e-2f)
         assertEquals(0.60f * 400f + 0.40f * 480f, expandedDualX.centerX(), 1e-2f)
         assertEquals(500f, expandedDualX.centerY(), 1e-2f)
 
-        // 5. Dual-wall hit on Y + single right-wall hit on X -> 1.72x span, Y pulls 40% to bubbleCenterY, X anchors left edge.
+        // 6. Dual-wall hit on Y + single right-wall hit on X -> 1.52x span, Y pulls 40% to bubbleCenterY, X anchors left edge.
         val expandedDualYSingleX = BubbleGeometry.computeExpandedRoiOnWallHit(
             roiEffective = innerRoi,
             minX = 40,
-            minY = 6,
-            maxX = 249,
-            maxY = 250,
+            minY = 3,
+            maxX = 252,
+            maxY = 253,
             effectiveW = effW,
             effectiveH = effH,
             bubbleCenterX = 480f,
             bubbleCenterY = 620f,
         )
         assertNotNull(expandedDualYSingleX)
-        assertEquals(200f * 1.72f, expandedDualYSingleX!!.width(), 1e-2f)
+        assertEquals(200f * 1.52f, expandedDualYSingleX!!.width(), 1e-2f)
         assertEquals(expectedLeftAnchor, expandedDualYSingleX.left, 1e-2f)
         assertEquals(0.60f * 500f + 0.40f * 620f, expandedDualYSingleX.centerY(), 1e-2f)
 
-        // 6. Dual-wall hit WITHOUT bubbleCenter supplied -> expands 1.72x and keeps original roiCenter.
+        // 7. Dual-wall hit WITHOUT bubbleCenter supplied -> expands 1.52x and keeps original roiCenter.
         val expandedDualNoCenter = BubbleGeometry.computeExpandedRoiOnWallHit(
-            innerRoi, 3, 40, 252, 200, effW, effH,
+            innerRoi, 2, 40, 253, 200, effW, effH,
         )
         assertNotNull(expandedDualNoCenter)
-        assertEquals(200f * 1.72f, expandedDualNoCenter!!.width(), 1e-2f)
+        assertEquals(200f * 1.52f, expandedDualNoCenter!!.width(), 1e-2f)
         assertEquals(400f, expandedDualNoCenter.centerX(), 1e-2f)
         assertEquals(500f, expandedDualNoCenter.centerY(), 1e-2f)
 
-        // 7. Dynamic modelSize = 320 -> wallMargin = roundHalfUp(6 * 320 / 256) = 8 -> (9..310) clean, 8 or 311 hits!
+        // 8. Dynamic modelSize = 320 -> wallMargin = floor(3 * 320 / 256 + 0.5) = 4 -> (5..314) clean, 4 or 315 hits!
         assertNull(
-            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 9, 9, 310, 310, effW, effH, modelSize = 320),
+            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 5, 5, 314, 314, effW, effH, modelSize = 320),
         )
+        val expanded320Left = BubbleGeometry.computeExpandedRoiOnWallHit(
+            innerRoi, 4, 50, 260, 260, effW, effH, modelSize = 320,
+        )
+        assertNotNull(expanded320Left)
+        assertEquals(200f * 1.42f, expanded320Left!!.width(), 1e-2f)
         val expanded320 = BubbleGeometry.computeExpandedRoiOnWallHit(
-            innerRoi, 50, 50, 311, 260, effW, effH, modelSize = 320,
+            innerRoi, 50, 50, 315, 260, effW, effH, modelSize = 320,
         )
         assertNotNull(expanded320)
-        assertEquals(200f * 1.60f, expanded320!!.width(), 1e-2f)
+        assertEquals(200f * 1.42f, expanded320!!.width(), 1e-2f)
         val scale320 = 200f / 320f
         assertEquals((300f + 50f * scale320) - 0.14f * 200f, expanded320.left, 1e-2f)
         assertEquals(
@@ -630,7 +647,24 @@ class BubbleGeometryTest {
             BubbleGeometry.computeValidMaskBounds(RectF(-50f, 200f, 150f, 400f), effW, effH, modelSize = 320),
         )
 
-        // 8. Touching REAL physical left/top page edge (roi.left <= pageEdgeEps) -> null (no pointless retry!).
+        // 9. Dynamic modelSize = 384 -> wallMargin = floor(3 * 384 / 256 + 0.5) = 5 -> (6..377) clean, 5 or 378 hits!
+        assertNull(
+            BubbleGeometry.computeExpandedRoiOnWallHit(innerRoi, 6, 6, 377, 377, effW, effH, modelSize = 384),
+        )
+        val expanded384Left = BubbleGeometry.computeExpandedRoiOnWallHit(
+            innerRoi, 5, 60, 300, 300, effW, effH, modelSize = 384,
+        )
+        assertNotNull(expanded384Left)
+        assertEquals(200f * 1.42f, expanded384Left!!.width(), 1e-2f)
+        val expanded384Right = BubbleGeometry.computeExpandedRoiOnWallHit(
+            innerRoi, 60, 60, 378, 300, effW, effH, modelSize = 384,
+        )
+        assertNotNull(expanded384Right)
+        assertEquals(200f * 1.42f, expanded384Right!!.width(), 1e-2f)
+        val scale384 = 200f / 384f
+        assertEquals((300f + 60f * scale384) - 0.14f * 200f, expanded384Right.left, 1e-2f)
+
+        // 10. Touching REAL physical left/top page edge (roi.left <= pageEdgeEps) -> null (no pointless retry!).
         val leftEdgeRoi = RectF(0f, 500f, 200f, 700f)
         assertNull(
             BubbleGeometry.computeExpandedRoiOnWallHit(leftEdgeRoi, 0, 40, 200, 200, effW, effH),

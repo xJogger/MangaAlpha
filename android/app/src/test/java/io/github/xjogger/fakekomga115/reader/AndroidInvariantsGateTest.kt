@@ -636,16 +636,19 @@ class AndroidInvariantsGateTest {
                 geomKt.contains("0.55f"),
         )
         assertTrue(
-            "computeExpandedRoiOnWallHit must enforce R6 dynamic wallMargin, 0.14f anchored edge, 1.60f single & 1.72f dual-wall + 0.40f center pull",
-            geomKt.contains("floor(6.0 * safeModelSize / 256.0 + 0.5)") &&
+            "computeExpandedRoiOnWallHit must enforce v4.5.0-rc R6 dynamic wallMargin (3.0), 0.14f anchored edge, 1.42f single & 1.52f dual-wall + 0.40f center pull",
+            geomKt.contains("floor(3.0 * safeModelSize / 256.0 + 0.5)") &&
                 geomKt.contains("0.14f * oldSpan") &&
-                geomKt.contains("1.60f") &&
-                geomKt.contains("1.72f") &&
+                geomKt.contains("1.42f") &&
+                geomKt.contains("1.52f") &&
+                !geomKt.contains("1.60f") &&
+                !geomKt.contains("1.72f") &&
                 geomKt.contains("0.40f"),
         )
 
-        // 5. BubbleDetectionCoordinator.kt: 4 GiB standard RAM gate (3686 MiB), R6 2-hop loop,
-        //    R8-c single-tap Tier-2 rescue (0.30f), and unified seed/ROI forwarding.
+        // 5. BubbleDetectionCoordinator.kt: 4 GiB standard RAM gate (3686 MiB), v4.5.0-rc R6 2-hop loop
+        //    with 2.2f slender-strip Hop-2 gate + 2.35f area-blowup / 0.62f-0.42f panel-swallow breakers,
+        //    R8-c single-tap Tier-2 strict-interior rescue (0.34f & > 0f reject), and unified seed/ROI forwarding.
         val coordKt = stripCLikeComments(
             File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt").readText(Charsets.UTF_8),
         )
@@ -656,15 +659,23 @@ class AndroidInvariantsGateTest {
                     .containsMatchIn(coordKt),
         )
         assertTrue(
-            "predictNaturalStickerMask must pass bubbleCenterX/Y and modelSize to computeExpandedRoiOnWallHit across 2 hops",
+            "predictNaturalStickerMask must enforce v4.5.0-rc R6 2-hop loop with 2.2f slender-strip gate, 2.35f area breaker, and 0.62f/0.42f panel-swallow breaker",
             coordKt.contains("bubbleCenterX = bubble.centerX") &&
                 coordKt.contains("bubbleCenterY = bubble.centerY") &&
-                coordKt.contains("MAX_WALL_HIT_EXPANSION_HOPS: Int = 2"),
+                coordKt.contains("MAX_WALL_HIT_EXPANSION_HOPS: Int = 2") &&
+                coordKt.contains("R6_SECOND_HOP_MIN_ASPECT: Float = 2.2f") &&
+                coordKt.contains("R6_MAX_AREA_GROWTH_RATIO: Float = 2.35f") &&
+                coordKt.contains("R6_PANEL_SWALLOW_MAX_W_RATIO: Float = 0.62f") &&
+                coordKt.contains("R6_PANEL_SWALLOW_MAX_H_RATIO: Float = 0.42f") &&
+                coordKt.contains("canAttemptSecondR6Hop(") &&
+                coordKt.contains("shouldAcceptR6ExpandedHop("),
         )
         assertTrue(
-            "BubbleDetectionCoordinator must enforce 3686 MiB standard gate and R8-c 0.30f Tier-2 rescue threshold",
+            "BubbleDetectionCoordinator must enforce 3686 MiB standard gate and v4.5.0-rc R8-c 0.34f strict-interior (> 0f reject) Tier-2 rescue",
             coordKt.contains("STANDARD_MIN_RAM_BYTES: Long = 3686L * 1024L * 1024L") &&
-                coordKt.contains("SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.30f"),
+                coordKt.contains("SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.34f") &&
+                Regex("""fun\s+trySingleTapTier2NeuralRescue\([\s\S]{0,900}?seedCand\.borderDistanceTo\(hit\.effectiveX,\s*hit\.effectiveY\)\s*>\s*0f""")
+                    .containsMatchIn(coordKt),
         )
 
         // 6. Rev441-P1-4 & 4 GiB UI gate in NativeReaderActivity.kt
