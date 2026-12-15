@@ -2524,6 +2524,8 @@ class ReaderDriver:
         self.tracked_pids: set[int] = set()
         self.last_live_pids: set[int] = set()
         self.vp_bounds: tuple[int, int, int, int] = (0, 0, self.screen_w, self.screen_h)
+        self.nav_strategy = "auto"  # 'keycode' | 'rtl_swipe' | 'ltr_swipe'
+        self.is_rtl = True
         self.sheet_tiles: list[dict] = []
 
     def check_pids(self, label: str, *, wait_timeout_sec: float = 0.0) -> set[int]:
@@ -2600,8 +2602,76 @@ class ReaderDriver:
             poll_sec=0.35,
         )
 
+    def _swipe_step(self, direction: str) -> None:
+        vp_x1, vp_y1, vp_x2, vp_y2 = self.vp_bounds
+        vp_w = max(1, vp_x2 - vp_x1)
+        cy = vp_y1 + (vp_y2 - vp_y1) // 2
+        lx = vp_x1 + int(vp_w * 0.18)
+        rx = vp_x1 + int(vp_w * 0.82)
+        if direction == "l2r":
+            self.adb.swipe(lx, cy, rx, cy, 220)
+        else:
+            self.adb.swipe(rx, cy, lx, cy, 220)
+
+    def _is_on_transition_card(self, nodes: list[dict]) -> str | None:
+        if find_node_by_text(nodes, "已是第一卷"):
+            return "prev_vol"
+        if find_node_by_text(nodes, "已是最后一卷"):
+            return "next_vol"
+        return None
+
+    def _calibrate_nav_strategy(self, cur: int, want_forward: bool) -> int:
+        """Probe KEYCODE_PAGE_DOWN/UP, RTL swipe (L->R), and LTR swipe (R->L) once to lock reliable stepping."""
+        expected = cur + (1 if want_forward else -1)
+        key = "KEYCODE_PAGE_DOWN" if want_forward else "KEYCODE_PAGE_UP"
+        log(f"[nav/calibrate] probing {key} from p{cur} -> p{expected}")
+        self.adb.keyevent(key)
+        time.sleep(1.2)
+        nodes = self.dump_nodes()
+        p = parse_reader_page_indicator(nodes, self.total_pages)
+        trans = self._is_on_transition_card(nodes)
+        log(f"[nav/calibrate] after {key}: page={p} trans={trans} labels={[node_label(n) for n in nodes if node_label(n)][:8]}")
+        if p is not None and p[0] == expected and trans is None:
+            self.nav_strategy = "keycode"
+            return p[0]
+
+        if trans is not None:
+            for rec_dir in ("l2r", "r2l"):
+                self._swipe_step(rec_dir)
+                time.sleep(0.9)
+                nodes = self.dump_nodes()
+                if self._is_on_transition_card(nodes) is None:
+                    p = parse_reader_page_indicator(nodes, self.total_pages)
+                    log(f"[nav/calibrate] recovered from {trans} via swipe({rec_dir}), now page={p}")
+                    if p is not None and p[0] == expected:
+                        self.nav_strategy = "rtl_swipe" if (rec_dir == "l2r") == want_forward else "ltr_swipe"
+                        self.is_rtl = self.nav_strategy == "rtl_swipe"
+                        log(f"[nav/calibrate] locked nav_strategy={self.nav_strategy} is_rtl={self.is_rtl}")
+                        return p[0]
+                    break
+
+        for sw_dir in (("l2r", "r2l") if want_forward else ("r2l", "l2r")):
+            log(f"[nav/calibrate] probing swipe({sw_dir}) for want_forward={want_forward}")
+            self._swipe_step(sw_dir)
+            time.sleep(1.1)
+            nodes = self.dump_nodes()
+            p = parse_reader_page_indicator(nodes, self.total_pages)
+            trans = self._is_on_transition_card(nodes)
+            log(f"[nav/calibrate] after swipe({sw_dir}): page={p} trans={trans}")
+            if p is not None and p[0] == expected and trans is None:
+                self.nav_strategy = "rtl_swipe" if (sw_dir == "l2r") == want_forward else "ltr_swipe"
+                self.is_rtl = self.nav_strategy == "rtl_swipe"
+                log(f"[nav/calibrate] locked nav_strategy={self.nav_strategy} is_rtl={self.is_rtl}")
+                return p[0]
+            if trans is not None:
+                opp = "r2l" if sw_dir == "l2r" else "l2r"
+                self._swipe_step(opp)
+                time.sleep(0.9)
+
+        raise RuntimeError(f"Failed to calibrate page turn from p{cur} to p{expected}")
+
     def navigate_to_page(self, target_page: int) -> None:
-        """Deterministically navigate to 1-based target_page via KEYCODE_PAGE_DOWN / KEYCODE_PAGE_UP."""
+        """Deterministically navigate to 1-based target_page (auto-calibrated keycode/RTL/LTR swipe)."""
         if target_page < 1 or target_page > self.total_pages:
             raise RuntimeError(f"Requested page {target_page} out of bounds 1..{self.total_pages}")
         self.close_chrome_safely()
@@ -2613,6 +2683,8 @@ class ReaderDriver:
             time.sleep(0.45)
 
         cur = self.current_page()
+        pre_labels = [node_label(n) for n in nodes if node_label(n)][:12]
+        log(f"[nav] target={target_page} cur={cur} strategy={self.nav_strategy} pre_labels={pre_labels}")
         if cur is None:
             _, nodes = wait_for_ui_condition(
                 self.adb,
@@ -2630,17 +2702,27 @@ class ReaderDriver:
             steps += 1
             if steps > max_steps:
                 raise RuntimeError(f"Failed to reach page {target_page} (stuck at {cur})")
-            key = "KEYCODE_PAGE_DOWN" if target_page > cur else "KEYCODE_PAGE_UP"
-            expected_next = cur + (1 if target_page > cur else -1)
-            self.adb.keyevent(key)
+            want_forward = target_page > cur
+            expected_next = cur + (1 if want_forward else -1)
+            if self.nav_strategy == "auto":
+                cur = self._calibrate_nav_strategy(cur, want_forward)
+                continue
+            if self.nav_strategy == "keycode":
+                self.adb.keyevent("KEYCODE_PAGE_DOWN" if want_forward else "KEYCODE_PAGE_UP")
+            elif self.nav_strategy == "rtl_swipe":
+                self._swipe_step("l2r" if want_forward else "r2l")
+            else:
+                self._swipe_step("r2l" if want_forward else "l2r")
             _, nodes = wait_for_ui_condition(
                 self.adb,
                 self.xml_path,
                 lambda ns, want=expected_next: (
-                    (p := parse_reader_page_indicator(ns, self.total_pages)) is not None and p[0] == want
+                    self._is_on_transition_card(ns) is None
+                    and (p := parse_reader_page_indicator(ns, self.total_pages)) is not None
+                    and p[0] == want
                 ),
                 timeout_sec=12.0,
-                desc=f"page indicator advancing to {expected_next}/{self.total_pages}",
+                desc=f"page indicator advancing to {expected_next}/{self.total_pages} ({self.nav_strategy})",
                 poll_sec=0.25,
             )
             cur = expected_next
@@ -3006,9 +3088,9 @@ class ReaderDriver:
         ep = edge["pageIndex"]
         ex, ey = edge["screen"]["x"], edge["screen"]["y"]
         ezone = edge["screen"]["zone"]
-        expected_after = ep + 1 if (ezone == "left_edge" and ep < self.total_pages) else (
-            ep - 1 if (ezone == "right_edge" and ep > 1) else None
-        )
+        left_delta = 1 if self.is_rtl else -1
+        delta = left_delta if ezone == "left_edge" else (-left_delta if ezone == "right_edge" else 0)
+        expected_after = (ep + delta) if (delta != 0 and 1 <= ep + delta <= self.total_pages) else None
         log(
             f"[Mode B/tap_edge] Navigating to p{ep}, single-tapping edge bubble '{edge['id']}' "
             f"at ({ex}, {ey}) zone={ezone} (expect page -> {expected_after}) ..."
@@ -3038,6 +3120,8 @@ class ReaderDriver:
         self.check_pids("modeB:gesture_return")
 
         # Step B3: 4-5 core prototypes 650ms long-press & release (default NATURAL_STICKER / MicroUNet v4).
+        # Record per-prototype failures cleanly so all remaining prototypes + classic_card + B4 blank_woods still run.
+        mode_b_failures: list[str] = []
         for idx, proto in enumerate(matrix["prototypeCases"], start=1):
             pp = proto["pageIndex"]
             px, py = proto["screen"]["x"], proto["screen"]["y"]
@@ -3045,52 +3129,84 @@ class ReaderDriver:
                 f"[Mode B/proto {idx}/{len(matrix['prototypeCases'])}] Navigating to p{pp} ({proto['pageName']}), "
                 f"650ms long-pressing '{proto['id']}' ({proto['bucket']}) at ({px}, {py}) ..."
             )
-            self.navigate_to_page(pp)
-            self.adb.long_press(px, py, 650)
-            time.sleep(0.4)
+            try:
+                self.navigate_to_page(pp)
+                self.adb.long_press(px, py, 650)
+                time.sleep(0.4)
 
-            def sticker_or_conflict(ns):
-                if find_page_actions_sheet(ns) is not None:
-                    raise RuntimeError(
-                        f"[Mode B/proto {idx} '{proto['id']}'] Single-page menu erroneously popped up instead of bubble sticker!"
-                    )
-                return find_node_by_text(ns, UI_NATURAL_STICKER_DESC, exact=True)
+                def sticker_or_conflict(ns):
+                    if find_page_actions_sheet(ns) is not None:
+                        raise RuntimeError(
+                            f"[Mode B/proto {idx} '{proto['id']}'] Single-page menu erroneously popped up instead of bubble sticker!"
+                        )
+                    return find_node_by_text(ns, UI_NATURAL_STICKER_DESC, exact=True)
 
-            wait_for_ui_condition(
-                self.adb,
-                self.xml_path,
-                sticker_or_conflict,
-                timeout_sec=10.0,
-                desc=f"Mode B proto {idx} natural bubble sticker ('{UI_NATURAL_STICKER_DESC}')",
-                poll_sec=0.35,
-            )
-            time.sleep(0.4)
-            settled_nodes = self.dump_nodes()
-            if find_node_by_text(settled_nodes, UI_NATURAL_STICKER_DESC, exact=True) is None:
-                raise RuntimeError(f"[Mode B/proto {idx}] Bubble sticker collapsed during 400ms post-release dwell!")
-            if find_page_actions_sheet(settled_nodes) is not None:
-                raise RuntimeError(f"[Mode B/proto {idx}] Single-page menu leaked simultaneously with bubble sticker!")
+                wait_for_ui_condition(
+                    self.adb,
+                    self.xml_path,
+                    sticker_or_conflict,
+                    timeout_sec=10.0,
+                    desc=f"Mode B proto {idx} natural bubble sticker ('{UI_NATURAL_STICKER_DESC}')",
+                    poll_sec=0.35,
+                )
+                time.sleep(0.4)
+                settled_nodes = self.dump_nodes()
+                if find_node_by_text(settled_nodes, UI_NATURAL_STICKER_DESC, exact=True) is None:
+                    raise RuntimeError(f"[Mode B/proto {idx}] Bubble sticker collapsed during 400ms post-release dwell!")
+                if find_page_actions_sheet(settled_nodes) is not None:
+                    raise RuntimeError(f"[Mode B/proto {idx}] Single-page menu leaked simultaneously with bubble sticker!")
 
-            shot = self.capture_tile(
-                f"modeB_proto_{idx:02d}_{proto['bucket']}.png",
-                f"B3-{idx} {proto['bucket']} p{pp}",
-                status="pass",
-            )
-            self.dismiss_bubble_via_margin_tap()
-            after_p = self.current_page()
-            if after_p != pp:
-                raise RuntimeError(f"[Mode B/proto {idx}] Dismiss changed page {pp} -> {after_p}")
-            self.check_pids(f"modeB:proto_{idx}")
-            results["prototypes"].append({
-                "index": idx,
-                "caseId": proto["id"],
-                "pageName": proto["pageName"],
-                "pageIndex": pp,
-                "bucket": proto["bucket"],
-                "tap": [px, py],
-                "screenshot": shot["file"],
-                "passed": True,
-            })
+                shot = self.capture_tile(
+                    f"modeB_proto_{idx:02d}_{proto['bucket']}.png",
+                    f"B3-{idx} {proto['bucket']} p{pp}",
+                    status="pass",
+                )
+                self.dismiss_bubble_via_margin_tap()
+                after_p = self.current_page()
+                if after_p != pp:
+                    raise RuntimeError(f"[Mode B/proto {idx}] Dismiss changed page {pp} -> {after_p}")
+                self.check_pids(f"modeB:proto_{idx}")
+                results["prototypes"].append({
+                    "index": idx,
+                    "caseId": proto["id"],
+                    "pageName": proto["pageName"],
+                    "pageIndex": pp,
+                    "bucket": proto["bucket"],
+                    "tap": [px, py],
+                    "screenshot": shot["file"],
+                    "passed": True,
+                })
+            except RuntimeError as proto_err:
+                log(f"[FAIL] {proto_err}")
+                mode_b_failures.append(str(proto_err))
+                fail_shot = self.capture_tile(
+                    f"modeB_proto_{idx:02d}_{proto['bucket']}_fail.png",
+                    f"B3-{idx} {proto['bucket']} p{pp}",
+                    status="fail",
+                )
+                cur_nodes = self.dump_nodes()
+                if find_page_actions_sheet(cur_nodes) is not None:
+                    self.adb.keyevent("KEYCODE_BACK")
+                    time.sleep(0.5)
+                elif find_any_bubble_overlay(cur_nodes) is not None:
+                    try:
+                        self.dismiss_bubble_via_margin_tap()
+                    except Exception:
+                        self.adb.keyevent("KEYCODE_BACK")
+                        time.sleep(0.5)
+                self.ensure_reader_foreground()
+                self.check_pids(f"modeB:proto_{idx}_fail")
+                results["prototypes"].append({
+                    "index": idx,
+                    "caseId": proto["id"],
+                    "pageName": proto["pageName"],
+                    "pageIndex": pp,
+                    "bucket": proto["bucket"],
+                    "tap": [px, py],
+                    "screenshot": fail_shot["file"],
+                    "passed": False,
+                    "error": str(proto_err),
+                })
 
         # Step B3b: Classic card ('经典浮窗卡片') control-bar & '页面菜单' conflict isolation check.
         classic_case = matrix["classicCardCase"]
@@ -3236,6 +3352,7 @@ class ReaderDriver:
             "screenshot": blank_shot["file"],
             "passed": True,
         }
+        results["failures"] = mode_b_failures
         return results
 
 
@@ -3740,8 +3857,10 @@ def main() -> int:
         )
 
         duration = round(time.monotonic() - started_at, 2)
+        soft_failures = list(mode_b.get("failures") or [])
+        overall_ok = len(soft_failures) == 0
         summary = {
-            "status": "passed",
+            "status": "passed" if overall_ok else "failed",
             "package": PACKAGE_NAME,
             "device": device,
             "ramPrecheck": ram_check,
@@ -3752,6 +3871,8 @@ def main() -> int:
                 "pageMap": {k: v["pageIndex"] for k, v in packaged["pageMap"].items()},
             },
             "viewportBounds": list(driver.vp_bounds),
+            "navStrategy": driver.nav_strategy,
+            "isRtl": driver.is_rtl,
             "launch": launch_metrics,
             "modeA": mode_a,
             "modeB": mode_b,
@@ -3764,8 +3885,13 @@ def main() -> int:
             "contactSheet": sheet_meta,
             "durationSeconds": duration,
         }
+        if not overall_ok:
+            summary["error"] = "; ".join(soft_failures)
         summary_path = out_dir / "android_real_bubble_summary.json"
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if not overall_ok:
+            log(f"COMPLETED WITH {len(soft_failures)} FAILURES in {duration}s. Summary: {summary_path}")
+            return 1
         log(f"ALL REAL BUBBLE VERIFICATION CHECKS PASSED in {duration}s. Summary: {summary_path}")
         return 0
     except (_TerminationSignal, KeyboardInterrupt) as sig_err:
