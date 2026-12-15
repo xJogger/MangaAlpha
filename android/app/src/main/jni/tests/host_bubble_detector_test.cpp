@@ -3671,8 +3671,10 @@ static bool testV443R9GuardrailABlackSurroundVsWhiteBgHair() {
           probWhite[128 * 256 + 204], bndWhite.maxX);
 
     // Part B: True black background (isBlackSurround == true) sea-urchin bubble with 2px radiating white bristles
-    // (2px width is eroded out of `eroded`, so survival genuinely requires R9-b `allowBlackBgBristle` + Guardrail A!)
-    // plus a neighbor white bubble 42px away on the right with a 2px bristle pointing toward it to test foreignGuard=5px.
+    // (2px width is eroded out of `eroded`, so survival genuinely requires R9-b `allowBlackBgBristle` + Guardrail A!).
+    // Adapted for v4.5.0 Surgery B+C: a true sea-urchin bubble radiates bristles across >= 6 sectors (RADIAL_BRISTLE),
+    // distinguishing it from smooth black-sky bubbles with only 1-2 stray background lines.
+    // Includes a neighbor white bubble 42px away on the right with a 2px bristle pointing toward it to test foreignGuard=5px.
     TestImage blackBg;
     CHECK(blackBg.init(256, 256, 12), "R9 blackBg init failed");
     blackBg.ellipse(104, 128, 36, 36, 252, 0);  // Core bubble center (104,128), r=36 (left edge=68, right edge=140)
@@ -3682,18 +3684,56 @@ static bool testV443R9GuardrailABlackSurroundVsWhiteBgHair() {
     blackBg.ellipse(210, 128, 28, 32, 252, 0);
     blackBg.fillRect(140, 127, 44, 2, 248);
 
+    // Populate additional radial sea-urchin bristles around the remaining directions (16-ray urchin) so
+    // Surgery B classifies it as RADIAL_BRISTLE while staying clear of the right neighbor bubble.
+    constexpr float kPiUrchin = 3.14159265358979323846f;
+    uint8_t urchinRayMask[256 * 256];
+    memset(urchinRayMask, 0, sizeof(urchinRayMask));
+    for (int32_t k = 0; k < 16; ++k) {
+        if (k == 0 || k == 8) continue;  // Right bridge & left bristle already drawn above
+        const float ang = static_cast<float>(k) * (2.0f * kPiUrchin / 16.0f);
+        const float ca = cosf(ang);
+        const float sa = sinf(ang);
+        const float maxR = 52.0f;
+        for (float r = 34.0f; r <= maxR; r += 0.5f) {
+            const float fx = 104.0f + ca * r;
+            const float fy = 128.0f + sa * r;
+            const int32_t ix = static_cast<int32_t>(floorf(fx + 0.5f));
+            const int32_t iy = static_cast<int32_t>(floorf(fy + 0.5f));
+            for (int32_t dy = -1; dy <= 0; ++dy) {
+                for (int32_t dx = -1; dx <= 0; ++dx) {
+                    const int32_t px = ix + dx;
+                    const int32_t py = iy + dy;
+                    if (px >= 4 && px < 252 && py >= 4 && py < 252) {
+                        blackBg.setPixel(px, py, 248u, 248u, 248u, 255u);
+                    }
+                }
+            }
+            for (int32_t dy = -2; dy <= 2; ++dy) {
+                for (int32_t dx = -2; dx <= 2; ++dx) {
+                    const int32_t px = ix + dx;
+                    const int32_t py = iy + dy;
+                    if (px >= 0 && px < 256 && py >= 0 && py < 256) {
+                        urchinRayMask[py * 256 + px] = 1u;
+                    }
+                }
+            }
+        }
+    }
+
     float probBlack[256 * 256];
     for (int32_t y = 0; y < 256; ++y) {
         for (int32_t x = 0; x < 256; ++x) {
             const float dx = static_cast<float>(x - 104);
             const float dy = static_cast<float>(y - 128);
             const bool inCore = (dx * dx + dy * dy <= 37.0f * 37.0f);
-            const bool inLeftBristle = (x >= 36 && x <= 70 && y >= 127 && y <= 128);
-            const bool inRightBridge = (x >= 140 && x <= 186 && y >= 127 && y <= 128);
+            const bool inLeftBristle = (x >= 36 && x <= 70 && y >= 125 && y <= 130);
+            const bool inRightBridge = (x >= 140 && x <= 186 && y >= 125 && y <= 130);
             const float nx = static_cast<float>(x - 210) / 28.0f;
             const float ny = static_cast<float>(y - 128) / 32.0f;
             const bool inNbr = (nx * nx + ny * ny <= 1.0f);
-            probBlack[y * 256 + x] = (inCore || inLeftBristle || inRightBridge || inNbr) ? 0.85f : 0.02f;
+            probBlack[y * 256 + x] =
+                (inCore || inLeftBristle || inRightBridge || inNbr || urchinRayMask[y * 256 + x]) ? 0.85f : 0.02f;
         }
     }
     BubbleMaskBoundsC bndBlack{};
@@ -4941,6 +4981,831 @@ static bool testV450Ch4ColorFixedPointLumaZeroLsbParity() {
     return true;
 }
 
+// Helper: exact Euclidean overhang distance from every dark cutout pixel (alpha >= 64 && luma < 142)
+// outside gtWhite[] to the nearest gtWhite[] boundary pixel.
+static float computeMaxDarkOverhangPx(
+    const TestImage& guide,
+    const TestImage& fgOut,
+    const uint8_t* gtWhite,
+    int32_t S) {
+    // Collect boundary pixels of gtWhite for fast exact Euclidean distance queries.
+    int32_t* bndX = static_cast<int32_t*>(malloc(static_cast<size_t>(S) * static_cast<size_t>(S) * sizeof(int32_t)));
+    int32_t* bndY = static_cast<int32_t*>(malloc(static_cast<size_t>(S) * static_cast<size_t>(S) * sizeof(int32_t)));
+    if (!bndX || !bndY) {
+        free(bndX);
+        free(bndY);
+        return 9999.0f;
+    }
+    int32_t bndCount = 0;
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const int32_t i = y * S + x;
+            if (!gtWhite[i]) continue;
+            const bool isBnd =
+                (x == 0 || x == S - 1 || y == 0 || y == S - 1) ||
+                (!gtWhite[i - 1] || !gtWhite[i + 1] || !gtWhite[i - S] || !gtWhite[i + S]);
+            if (isBnd) {
+                bndX[bndCount] = x;
+                bndY[bndCount] = y;
+                ++bndCount;
+            }
+        }
+    }
+    float maxOverhang = 0.0f;
+    for (int32_t y = 0; y < S; ++y) {
+        const uint8_t* gRow = guide.rgba + static_cast<size_t>(y) * static_cast<size_t>(guide.stride);
+        const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+        for (int32_t x = 0; x < S; ++x) {
+            if (gtWhite[y * S + x]) continue;
+            const uint8_t alpha = fRow[x * 4 + 3];
+            if (alpha < 64u) continue;
+            const int32_t luma = (54 * static_cast<int32_t>(gRow[x * 4 + 0]) +
+                                  183 * static_cast<int32_t>(gRow[x * 4 + 1]) +
+                                  19 * static_cast<int32_t>(gRow[x * 4 + 2]) + 128) >> 8;
+            if (luma >= 142) continue;
+            int32_t bestD2 = 0x7FFFFFFF;
+            for (int32_t k = 0; k < bndCount; ++k) {
+                const int32_t dx = x - bndX[k];
+                const int32_t dy = y - bndY[k];
+                const int32_t d2 = dx * dx + dy * dy;
+                if (d2 < bestD2) bestD2 = d2;
+            }
+            const float dist = sqrtf(static_cast<float>(bestD2));
+            if (dist > maxOverhang) maxOverhang = dist;
+        }
+    }
+    free(bndX);
+    free(bndY);
+    return maxOverhang;
+}
+
+// Helper: run full Stage-3 (extractTightBubbleBoundsWithBarrierV4) + HD GuidedFilter/B-1/Stage-4 cutout.
+static BubbleStatusC runFullStage3And4Pipeline(
+    const TestImage& guide,
+    const float* inProb,
+    const float* inRim,
+    const float* inNeckOrNull,
+    int32_t S,
+    float tapX,
+    float tapY,
+    float* outProb,
+    float* outRim,
+    BubbleMaskBoundsC* outBounds,
+    TestImage* outFg) {
+    const BubbleStatusC s3 = extractTightBubbleBoundsWithBarrierV4(
+        inProb, inRim, inNeckOrNull, guide.rgba, guide.stride, S, 0u, 2u,
+        tapX, tapY, 0.45f, 4, 1u, 0, 0, S, S, outProb, outRim, outBounds);
+    if (s3 != BUBBLE_STATUS_OK) return s3;
+    if (!outFg->init(S, S, 0)) return BUBBLE_STATUS_OOM;
+    memcpy(outFg->rgba, guide.rgba, static_cast<size_t>(guide.stride) * static_cast<size_t>(S));
+    return applyGuidedStickerCutoutRgbaDualClipped(
+        guide.rgba, guide.stride, outFg->rgba, outFg->stride,
+        nullptr, 0, S, S, outProb, outRim, S,
+        0.0f, 0.0f, static_cast<float>(S), static_cast<float>(S),
+        4, 4, 3, 4, 2, 0u, outBounds->isDarkBubble,
+        0, 0, S, S, nullptr, nullptr);
+}
+
+// 55. (v4.5.0 Wave 1 Gate 1) Gate-SmoothDarkOverhangVsSpikyRecall:
+//     Verifies 16-sector cyclic wrap continuity, smooth anti-cases 1-3 (max_overhang_px <= 8.5px),
+//     1px shojo thin-frame recall >= 0.90 (Architect #1), and spiky/sea-urchin recall >= 0.95 with 0 T-rail spill.
+static bool testGateSmoothDarkOverhangVsSpikyRecall() {
+    constexpr float kPiG = 3.14159265358979323846f;
+    // 0. Verify sector16FromNormDelta 16-direction continuous cyclic wraparound (zero atan2f / zero jump).
+    auto sector16Mirror = [](float nx, float ny) -> int32_t {
+        const float ax = fabsf(nx);
+        const float ay = fabsf(ny);
+        int32_t k = 0;
+        if (ay < 0.41421356f * ax) {
+            k = 0;
+        } else if (ay < ax) {
+            k = 1;
+        } else if (ay < 2.41421356f * ax) {
+            k = 2;
+        } else {
+            k = 3;
+        }
+        if (nx >= 0.0f) {
+            return (ny >= 0.0f) ? k : (15 - k);
+        }
+        return (ny >= 0.0f) ? (7 - k) : (8 + k);
+    };
+    int32_t seenMask = 0;
+    int32_t prevSec = -1;
+    for (int32_t deg = 0; deg < 360; ++deg) {
+        const float rad = (static_cast<float>(deg) + 0.37f) * (kPiG / 180.0f);
+        const int32_t sec = sector16Mirror(cosf(rad), sinf(rad));
+        CHECK(sec >= 0 && sec < 16, "sector16 out of bounds: %d at deg=%d", sec, deg);
+        seenMask |= (1 << sec);
+        if (prevSec >= 0) {
+            CHECK(sec == prevSec || sec == ((prevSec + 1) & 15),
+                  "sector16 non-contiguous jump: %d -> %d at deg=%d", prevSec, sec, deg);
+        }
+        prevSec = sec;
+    }
+    CHECK(seenMask == 0xFFFF, "sector16 missed sectors: mask=0x%04x", seenMask);
+    CHECK(sector16Mirror(cosf(0.01f), sinf(0.01f)) == ((prevSec + 1) & 15) ||
+              sector16Mirror(cosf(0.01f), sinf(0.01f)) == prevSec,
+          "sector16 failed cyclic wrap from 359deg -> 0deg");
+
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    uint8_t* gtWhite = static_cast<uint8_t*>(malloc(N));
+    CHECK(probIn && rimIn && probOut && rimOut && gtWhite, "Gate 1 alloc failed");
+
+    // --- Anti-case 1: Smooth oval tangent top & bottom to 5px thick horizontal black panel lines ---
+    float overhang1 = 999.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 242), "anti1 init failed");
+        guide.ellipse(192, 192, 92, 76, 12, 0);
+        guide.ellipse(192, 192, 89, 73, 252, 0);
+        guide.drawText(192, 192, 3, 4, 10, 14, 14, 7, 7);
+        // 5px thick horizontal black panel borders tangent to oval top (y=116) & bottom (y=268)
+        guide.fillRect(20, 112, 344, 5, 10);
+        guide.fillRect(20, 268, 344, 5, 10);
+
+        memset(gtWhite, 0, N);
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float dxIn = static_cast<float>(x - 192) / 89.0f;
+                const float dyIn = static_cast<float>(y - 192) / 73.0f;
+                const float dxOut = static_cast<float>(x - 192) / 92.0f;
+                const float dyOut = static_cast<float>(y - 192) / 76.0f;
+                const float dxSpill = static_cast<float>(x - 192) / 117.0f;
+                const float dySpill = static_cast<float>(y - 192) / 101.0f;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                if (dxIn * dxIn + dyIn * dyIn <= 1.0f) gtWhite[i] = 1u;
+                const bool inOval = (dxOut * dxOut + dyOut * dyOut <= 1.0f);
+                const bool inSpill25 = (dxSpill * dxSpill + dySpill * dySpill <= 1.0f) ||
+                                       (((y >= 110 && y <= 119) || (y >= 266 && y <= 275)) && x >= 75 && x <= 309);
+                if (inOval) {
+                    probIn[i] = 0.94f;
+                    rimIn[i] = (dxIn * dxIn + dyIn * dyIn >= 0.85f) ? 0.70f : 0.12f;
+                } else if (inSpill25) {
+                    probIn[i] = 0.82f;
+                    rimIn[i] = 0.60f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 anti1 pipeline failed");
+        overhang1 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+        CHECK(overhang1 <= 8.5f, "Gate 1 anti1 (tangent 5px panel lines) max_overhang_px=%.2f > 8.5", overhang1);
+        CHECK(fgOut.rgba[192 * fgOut.stride + 192 * 4 + 3] == 255u, "Gate 1 anti1 center must stay opaque");
+    }
+
+    // --- Anti-case 2: Smooth oval tightly abutting a huge solid black schoolbag/hair mass ---
+    float overhang2 = 999.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 238), "anti2 init failed");
+        guide.fillRect(230, 96, 116, 196, 10);  // Huge solid black schoolbag / hair block
+        guide.ellipse(156, 192, 78, 88, 12, 0);
+        guide.ellipse(156, 192, 75, 85, 252, 0);
+        guide.drawText(156, 192, 3, 4, 10, 14, 14, 7, 7);
+
+        memset(gtWhite, 0, N);
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float dxIn = static_cast<float>(x - 156) / 75.0f;
+                const float dyIn = static_cast<float>(y - 192) / 85.0f;
+                const float dxOut = static_cast<float>(x - 156) / 78.0f;
+                const float dyOut = static_cast<float>(y - 192) / 88.0f;
+                const float dxSpill = static_cast<float>(x - 156) / 103.0f;
+                const float dySpill = static_cast<float>(y - 192) / 113.0f;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                if (dxIn * dxIn + dyIn * dyIn <= 1.0f) gtWhite[i] = 1u;
+                const bool inOval = (dxOut * dxOut + dyOut * dyOut <= 1.0f);
+                const bool inSpill25 = (dxSpill * dxSpill + dySpill * dySpill <= 1.0f);
+                if (inOval) {
+                    probIn[i] = 0.94f;
+                    rimIn[i] = (dxIn * dxIn + dyIn * dyIn >= 0.85f) ? 0.70f : 0.12f;
+                } else if (inSpill25) {
+                    probIn[i] = 0.82f;
+                    rimIn[i] = 0.60f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 156.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 anti2 pipeline failed");
+        overhang2 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+        CHECK(overhang2 <= 8.5f, "Gate 1 anti2 (abutting black bag/hair) max_overhang_px=%.2f > 8.5", overhang2);
+    }
+
+    // --- Anti-case 3: Smooth twin round bubble on pure black night sky with deterministic star dots (isBlackSurround==true) ---
+    float overhang3 = 999.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 10), "anti3 init failed");
+        // Deterministic star dots in night sky (sparse so surround stays > 90% black -> isBlackSurround == true)
+        uint32_t rng = 0x20261215u;
+        for (int32_t sIdx = 0; sIdx < 90; ++sIdx) {
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t sx = 8 + static_cast<int32_t>((rng >> 16) % 368u);
+            rng = rng * 1664525u + 1013904223u;
+            const int32_t sy = 8 + static_cast<int32_t>((rng >> 16) % 368u);
+            guide.fillRect(sx, sy, 2, 2, 240);
+        }
+        // Smooth twin round white bubble (open white bridge connecting left & right lobes)
+        guide.ellipse(144, 192, 76, 76, 10, 0);
+        guide.ellipse(244, 192, 68, 68, 10, 0);
+        guide.ellipse(144, 192, 72, 72, 252, 0);
+        guide.ellipse(244, 192, 64, 64, 252, 0);
+        guide.fillRect(184, 160, 28, 64, 252);
+        guide.drawText(144, 192, 3, 4, 10, 8, 12, 6, 6);
+        guide.drawText(244, 192, 3, 4, 10, 8, 12, 6, 6);
+
+        // Verify pure-black surround ratio >= 45% in [6..21]px ring around bubble
+        int32_t ringTot = 0, ringBlk = 0;
+        memset(gtWhite, 0, N);
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* gRow = guide.rgba + static_cast<size_t>(y) * static_cast<size_t>(guide.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const float dL = hypotf(static_cast<float>(x - 144), static_cast<float>(y - 192));
+                const float dR = hypotf(static_cast<float>(x - 244), static_cast<float>(y - 192));
+                const bool inBridge = (x >= 184 && x < 212 && y >= 160 && y < 224);
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inGt = (dL <= 72.0f) || (dR <= 64.0f) || inBridge;
+                if (inGt) gtWhite[i] = 1u;
+                const float dExt = (dL - 76.0f < dR - 68.0f) ? (dL - 76.0f) : (dR - 68.0f);
+                if (!inGt && dExt >= 6.0f && dExt <= 21.0f) {
+                    ++ringTot;
+                    if (gRow[x * 4] < 68u) ++ringBlk;
+                }
+                const bool inBubble = (dL <= 76.0f) || (dR <= 68.0f) || inBridge;
+                const bool inSpill25 = (dL <= 101.0f) || (dR <= 93.0f);
+                if (inBubble) {
+                    probIn[i] = 0.94f;
+                    rimIn[i] = (!inGt) ? 0.72f : 0.12f;
+                } else if (inSpill25) {
+                    probIn[i] = 0.82f;
+                    rimIn[i] = 0.60f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        CHECK(ringTot >= 16 && ringBlk * 100 >= ringTot * 45,
+              "Gate 1 anti3 must genuinely satisfy isBlackSurround (blk=%d / tot=%d)", ringBlk, ringTot);
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 144.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 anti3 pipeline failed");
+        CHECK(bnd.isDarkBubble == 0u, "Gate 1 anti3 white twin bubble on night sky must stay isDarkBubble==0");
+        overhang3 = computeMaxDarkOverhangPx(guide, fgOut, gtWhite, S);
+        CHECK(overhang3 <= 8.5f, "Gate 1 anti3 (night-sky smooth twin bubble) max_overhang_px=%.2f > 8.5", overhang3);
+    }
+
+    // --- Anti-case 4 (Architect #1): 1px ultra-thin black-line shojo round bubble on white page ---
+    float thinFrameRecall = 0.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 248), "anti4 init failed");
+        int32_t frameTotal = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float d = hypotf(static_cast<float>(x - 192), static_cast<float>(y - 192));
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                if (fabsf(d - 82.0f) <= 0.55f) {
+                    guide.setPixel(x, y, 16u, 16u, 16u, 255u);
+                    ++frameTotal;
+                } else if (d < 81.45f) {
+                    guide.setPixel(x, y, 252u, 252u, 252u, 255u);
+                }
+                if (d <= 83.5f) {
+                    probIn[i] = 0.92f;
+                    rimIn[i] = (fabsf(d - 82.0f) <= 2.5f) ? 0.72f : 0.10f;
+                } else if (d <= 88.0f) {
+                    probIn[i] = 0.25f;
+                    rimIn[i] = 0.15f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        guide.drawText(192, 192, 3, 3, 12, 14, 14, 7, 7);
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 anti4 pipeline failed");
+        // Verify NOT misclassified as FRAMELESS_TEXT (rimOut on own 1px frame must stay > 0, capped <= 0.52f)
+        float maxFrameRim = 0.0f;
+        int32_t frameHit = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const float d = hypotf(static_cast<float>(x - 192), static_cast<float>(y - 192));
+                if (fabsf(d - 82.0f) <= 0.55f) {
+                    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                    if (rimOut[i] > maxFrameRim) maxFrameRim = rimOut[i];
+                    if (fRow[x * 4 + 3] >= 128u) ++frameHit;
+                }
+            }
+        }
+        thinFrameRecall = (frameTotal > 0) ? (static_cast<float>(frameHit) / static_cast<float>(frameTotal)) : 0.0f;
+        CHECK(maxFrameRim > 0.20f && maxFrameRim <= 0.5201f,
+              "Gate 1 anti4 1px shojo bubble must classify SMOOTH_CONTOUR (not FRAMELESS_TEXT), maxFrameRim=%.3f",
+              maxFrameRim);
+        CHECK(thinFrameRecall >= 0.90f,
+              "Gate 1 anti4 1px thin shojo frame recall=%.4f < 0.90 (%d/%d)",
+              thinFrameRecall, frameHit, frameTotal);
+    }
+
+    // --- Positive Case 5a: Half-flat frame + left-arc jagged white-bg burst bubble (with right T-rail spill test) ---
+    float jaggedSpikeRecall = 0.0f;
+    int32_t flatRailSpillPx = 0;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 244), "pos5a init failed");
+        uint8_t* gtSpikeDark = static_cast<uint8_t*>(calloc(N, 1u));
+        CHECK(gtSpikeDark != nullptr, "pos5a gtSpikeDark alloc failed");
+
+        const float cx = 204.0f;
+        const float cy = 192.0f;
+        const int32_t nTeeth = 9;  // 9 sharp jagged teeth across left arc [92deg..268deg]
+        for (int32_t y = 0; y < S; ++y) {
+            const float dy = static_cast<float>(y) - cy;
+            for (int32_t x = 0; x < S; ++x) {
+                const float dx = static_cast<float>(x) - cx;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                bool inOuter = false;
+                bool inWhite = false;
+                bool isLeftSpikeTip = false;
+                if (dx >= 0.0f) {
+                    // Right half: clean smooth flat rectangular/rounded box [204..292] x [118..266]
+                    inOuter = (dx <= 88.0f && fabsf(dy) <= 74.0f);
+                    inWhite = (dx <= 85.0f && fabsf(dy) <= 71.0f);
+                } else {
+                    // Left half: jagged spiky arc with triangular sawtooth radius oscillating 62 -> 114px
+                    float ang = atan2f(dy, dx);  // (-pi..-pi/2] U [pi/2..pi]
+                    if (ang < 0.0f) ang += 2.0f * kPiG;  // [pi/2 .. 3*pi/2]
+                    const float u = (ang - 0.5f * kPiG) / kPiG;  // [0..1] across left semicircle
+                    const float phase = fmodf(u * static_cast<float>(nTeeth), 1.0f);
+                    const float tri = 1.0f - 2.0f * fabsf(phase - 0.5f);  // 0 at valley, 1 at spike tip
+                    const float rOuter = 60.0f + 54.0f * tri;
+                    // Black outline thickens at sharp spike apexes so tips extend ~12px as thin black darts
+                    const float rWhite = 56.0f + 42.0f * tri;
+                    const float r = hypotf(dx, dy);
+                    inOuter = (r <= rOuter);
+                    inWhite = (r <= rWhite);
+                    if (inOuter && !inWhite && r >= 82.0f) {
+                        isLeftSpikeTip = true;
+                    }
+                }
+                if (inWhite) {
+                    guide.setPixel(x, y, 252u, 252u, 252u, 255u);
+                } else if (inOuter) {
+                    guide.setPixel(x, y, 12u, 12u, 12u, 255u);
+                    if (isLeftSpikeTip) gtSpikeDark[i] = 1u;
+                }
+                // Right-side tangent 5px horizontal black T-junction panel rail along top of flat frame
+                const bool inRightRail = (y >= 114 && y <= 118 && x >= 206 && x <= 364);
+                if (inRightRail) {
+                    guide.setPixel(x, y, 10u, 10u, 10u, 255u);
+                }
+                const bool inRailSpill = (y >= 112 && y <= 121 && x >= 292 && x <= 345);
+                if (inOuter) {
+                    probIn[i] = 0.92f;
+                    rimIn[i] = (!inWhite) ? 0.78f : 0.14f;
+                } else if (inRailSpill) {
+                    probIn[i] = 0.82f;
+                    rimIn[i] = 0.60f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        guide.drawText(224, 192, 3, 4, 10, 14, 14, 7, 7);
+
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 224.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 pos5a pipeline failed");
+
+        int32_t spikeTot = 0, spikeHit = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                if (gtSpikeDark[i]) {
+                    ++spikeTot;
+                    if (fRow[x * 4 + 3] >= 128u) ++spikeHit;
+                }
+                // Check T-junction horizontal rail beyond 10px past right flat frame (x >= 302)
+                if (x >= 302 && x <= 360 && y >= 114 && y <= 118 && fRow[x * 4 + 3] >= 64u) {
+                    ++flatRailSpillPx;
+                }
+            }
+        }
+        jaggedSpikeRecall = (spikeTot > 0) ? (static_cast<float>(spikeHit) / static_cast<float>(spikeTot)) : 0.0f;
+        free(gtSpikeDark);
+        CHECK(spikeTot >= 100 && jaggedSpikeRecall >= 0.95f,
+              "Gate 1 pos5a left-arc jagged spike recall=%.4f < 0.95 (%d/%d)",
+              jaggedSpikeRecall, spikeHit, spikeTot);
+        CHECK(flatRailSpillPx == 0,
+              "Gate 1 pos5a smooth flat-frame right T-rail must have 0 spilled px, got %d", flatRailSpillPx);
+    }
+
+    // --- Positive Case 5b: 360-deg sea-urchin dense radiating fine-bristle bubble on black background ---
+    float urchinRecall = 0.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 10), "pos5b init failed");
+        guide.ellipse(192, 192, 66, 76, 252, 0);
+        guide.drawText(192, 192, 3, 4, 10, 14, 14, 7, 7);
+
+        uint8_t* gtBristle = static_cast<uint8_t*>(calloc(N, 1u));
+        uint8_t* bristleProbEnv = static_cast<uint8_t*>(calloc(N, 1u));
+        CHECK(gtBristle && bristleProbEnv, "pos5b alloc failed");
+
+        const int32_t nRays = 48;
+        for (int32_t k = 0; k < nRays; ++k) {
+            const float ang = static_cast<float>(k) * (2.0f * kPiG / static_cast<float>(nRays));
+            const float ca = cosf(ang);
+            const float sa = sinf(ang);
+            const float rBase = 1.0f / hypotf(ca / 66.0f, sa / 76.0f);
+            for (float dr = -2.0f; dr <= 32.0f; dr += 0.5f) {
+                const float r = rBase + dr;
+                const int32_t ix = static_cast<int32_t>(floorf(192.0f + ca * r + 0.5f));
+                const int32_t iy = static_cast<int32_t>(floorf(192.0f + sa * r + 0.5f));
+                for (int32_t dy = -1; dy <= 1; ++dy) {
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                        if (abs(dx) + abs(dy) > 1) continue;
+                        const int32_t px = ix + dx;
+                        const int32_t py = iy + dy;
+                        if (px >= 8 && px < S - 8 && py >= 8 && py < S - 8) {
+                            guide.setPixel(px, py, 248u, 248u, 248u, 255u);
+                            if (dr >= 8.0f && dr <= 30.0f) {
+                                gtBristle[py * S + px] = 1u;
+                            }
+                        }
+                    }
+                }
+                for (int32_t dy = -2; dy <= 2; ++dy) {
+                    for (int32_t dx = -2; dx <= 2; ++dx) {
+                        const int32_t px = ix + dx;
+                        const int32_t py = iy + dy;
+                        if (px >= 4 && px < S - 4 && py >= 4 && py < S - 4) {
+                            bristleProbEnv[py * S + px] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float ex = static_cast<float>(x - 192) / 67.0f;
+                const float ey = static_cast<float>(y - 192) / 77.0f;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inCore = (ex * ex + ey * ey <= 1.0f);
+                if (inCore) {
+                    probIn[i] = 0.94f;
+                    rimIn[i] = 0.20f;
+                } else if (bristleProbEnv[i]) {
+                    probIn[i] = 0.90f;
+                    rimIn[i] = 0.78f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 192.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 1 pos5b pipeline failed");
+        int32_t brTot = 0, brHit = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                if (gtBristle[i]) {
+                    ++brTot;
+                    if (fRow[x * 4 + 3] >= 128u) ++brHit;
+                }
+            }
+        }
+        urchinRecall = (brTot > 0) ? (static_cast<float>(brHit) / static_cast<float>(brTot)) : 0.0f;
+        free(gtBristle);
+        free(bristleProbEnv);
+        CHECK(brTot >= 400 && urchinRecall >= 0.95f,
+              "Gate 1 pos5b 360-deg sea-urchin bristle recall=%.4f < 0.95 (%d/%d)",
+              urchinRecall, brHit, brTot);
+    }
+
+    printf("  [GATE-1] anti1_panel_overhang=%.2fpx anti2_bag_overhang=%.2fpx anti3_night_overhang=%.2fpx "
+           "anti4_1px_recall=%.4f pos5a_jagged_recall=%.4f (rail_spill=%d) pos5b_urchin_recall=%.4f\n",
+           overhang1, overhang2, overhang3, thinFrameRecall, jaggedSpikeRecall, flatRailSpillPx, urchinRecall);
+
+    free(probIn);
+    free(rimIn);
+    free(probOut);
+    free(rimOut);
+    free(gtWhite);
+    return true;
+}
+
+// 56. (v4.5.0 Wave 1 Gate 2) Gate-BrokenBubbleNoPanelSwallow:
+//     Verifies (1) Surgery A panelWideLeak circuit breaker on broken-outline bubble leaking into [14..S-15]
+//     panel corridor (both open-cavity tap & R8-a enclosed-'回' tap), and (2) Stage-3/4 bounded hole fill
+//     rejects large low-prob character silhouette (alpha==0) and never swallows left/right neighbor bubbles.
+static bool testGateBrokenBubbleNoPanelSwallow() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+
+    // Build 3-bubble panel corridor scene inside [14..S-15] framed by thick black panel borders.
+    TestImage scene;
+    CHECK(scene.init(S, S, 12), "Gate 2 scene init failed");
+    scene.fillRect(14, 14, S - 28, S - 28, 252);
+    scene.outlineRect(14, 14, S - 28, S - 28, 4, 10);
+
+    // Large manga character torso & furniture silhouettes inside lower/side panel interior
+    // so the open white corridor snakes around characters & bubbles (cavFillRatio < 0.52 & low compactness,
+    // reproducing real manga corridor frames 00:34 / 00:38 inside [14..S-15]).
+    scene.fillRect(76, 174, 232, 162, 18);
+    scene.fillRect(28, 220, 42, 118, 24);
+    scene.fillRect(314, 210, 42, 128, 24);
+
+    // Left and right closed neighbor bubbles
+    scene.ellipse(72, 112, 42, 54, 10, 0);
+    scene.ellipse(72, 112, 38, 50, 252, 0);
+    scene.drawText(72, 112, 2, 3, 12, 12, 14, 6, 6);
+
+    scene.ellipse(312, 112, 42, 54, 10, 0);
+    scene.ellipse(312, 112, 38, 50, 252, 0);
+    scene.drawText(312, 112, 2, 3, 12, 12, 14, 6, 6);
+
+    // Middle small bubble with a 5px breach at its bottom-left opening into the white corridor!
+    scene.ellipse(192, 90, 48, 38, 10, 0);
+    scene.ellipse(192, 90, 44, 34, 252, 0);
+    // Open a clean 5px breach at bottom-left outline around (166, 120)
+    scene.fillRect(162, 114, 7, 20, 252);
+    // Place an enclosed kanji '回' box symmetrically centered at (192, 90) inside the broken middle bubble
+    scene.outlineRect(182, 80, 21, 21, 3, 10);
+
+    float* inp5 = static_cast<float*>(malloc(5u * N * sizeof(float)));
+    CHECK(inp5 != nullptr, "Gate 2 inp5 alloc failed");
+
+    auto expectedPureGaussCh3 = [](float tapX, float tapY, int32_t px, int32_t py, int32_t sz) -> float {
+        const float sRatio = static_cast<float>(sz) * (1.0f / 256.0f);
+        const float sn = BUBBLE_MABM_TAP_SIGMA_NEAR * sRatio;
+        const float sf = BUBBLE_MABM_TAP_SIGMA_FAR * sRatio;
+        const float dx = static_cast<float>(px) - tapX;
+        const float dy = static_cast<float>(py) - tapY;
+        const float d2 = dx * dx + dy * dy;
+        return BUBBLE_MABM_TAP_WEIGHT_NEAR * expf(-d2 / (2.0f * sn * sn)) +
+               BUBBLE_MABM_TAP_WEIGHT_FAR * expf(-d2 / (2.0f * sf * sf));
+    };
+
+    // Part 1a: Tap open white interior (214, 90) of broken middle bubble -> panelWideLeak trips!
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(scene.rgba, scene.stride, S, 5, 214.0f, 90.0f, 0u, inp5) == BUBBLE_STATUS_OK,
+          "Gate 2 ch4 open-tap failed");
+    const float* ch3 = inp5 + 3u * N;
+    const float ch3DistOpen = ch3[348 * S + 340];
+    const float gaussDistOpen = expectedPureGaussCh3(214.0f, 90.0f, 340, 348, S);
+    CHECK(fabsf(ch3DistOpen - gaussDistOpen) < 1e-5f,
+          "Gate 2 Surgery A (open tap): corridor (340,348) must have 0 cavHint lift (got %.6f vs gauss %.6f)",
+          ch3DistOpen, gaussDistOpen);
+    const float ch3LeftCorridor = ch3[348 * S + 44];
+    const float gaussLeftCorridor = expectedPureGaussCh3(214.0f, 90.0f, 44, 348, S);
+    CHECK(fabsf(ch3LeftCorridor - gaussLeftCorridor) < 1e-5f,
+          "Gate 2 Surgery A (open tap): corridor (44,348) must have 0 cavHint lift (got %.6f vs gauss %.6f)",
+          ch3LeftCorridor, gaussLeftCorridor);
+
+    // Part 1b: Tap enclosed kanji '回' center (192, 90) inside broken middle bubble -> R8-a must skip leaking corridor!
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(scene.rgba, scene.stride, S, 5, 192.0f, 90.0f, 0u, inp5) == BUBBLE_STATUS_OK,
+          "Gate 2 ch4 kanji-tap failed");
+    const float ch3DistKanji = ch3[348 * S + 340];
+    const float gaussDistKanji = expectedPureGaussCh3(192.0f, 90.0f, 340, 348, S);
+    CHECK(fabsf(ch3DistKanji - gaussDistKanji) < 1e-5f,
+          "Gate 2 Surgery A (R8-a kanji tap): must NOT escape into leaking corridor (got %.6f vs gauss %.6f)",
+          ch3DistKanji, gaussDistKanji);
+    free(inp5);
+
+    // Part 2: Stage-3/4 bounded hole fill refuses to paint over large low-prob character silhouette
+    //         (area ~ 5200 > maxLowProbHoleArea = 4050) and does NOT swallow left/right neighbor bubbles!
+    TestImage stage3Scene, fgOut;
+    CHECK(stage3Scene.init(S, S, 12), "Gate 2 stage3Scene init failed");
+    stage3Scene.fillRect(14, 14, S - 28, S - 28, 252);
+    stage3Scene.outlineRect(14, 14, S - 28, S - 28, 4, 10);
+    // Left and right independent closed bubbles
+    stage3Scene.ellipse(72, 112, 42, 54, 10, 0);
+    stage3Scene.ellipse(72, 112, 38, 50, 252, 0);
+    stage3Scene.ellipse(312, 112, 42, 54, 10, 0);
+    stage3Scene.ellipse(312, 112, 38, 50, 252, 0);
+    // Middle broken bubble + corridor surrounding a 72x76 (5472 px > 4050) low-prob character silhouette
+    stage3Scene.ellipse(192, 90, 48, 38, 10, 0);
+    stage3Scene.ellipse(192, 90, 44, 34, 252, 0);
+    stage3Scene.fillRect(162, 114, 7, 20, 252);
+    stage3Scene.fillRect(156, 178, 72, 76, 18);  // Character silhouette (5472 px > 4050)
+
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && rimIn && probOut && rimOut, "Gate 2 Stage-3 alloc failed");
+
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+            const bool inChar = (x >= 156 && x < 228 && y >= 178 && y < 254);
+            const bool inCorridorBand = (x >= 122 && x < 262 && y >= 50 && y < 292);
+            const float dL = hypotf(static_cast<float>(x - 72) / 42.0f, static_cast<float>(y - 112) / 54.0f);
+            const float dR = hypotf(static_cast<float>(x - 312) / 42.0f, static_cast<float>(y - 112) / 54.0f);
+            if (inChar) {
+                probIn[i] = 0.08f;
+                rimIn[i] = 0.04f;
+            } else if (inCorridorBand || dL <= 1.0f || dR <= 1.0f) {
+                probIn[i] = 0.90f;
+                rimIn[i] = 0.25f;
+            } else {
+                probIn[i] = 0.02f;
+                rimIn[i] = 0.02f;
+            }
+        }
+    }
+
+    BubbleMaskBoundsC bnd{};
+    const BubbleStatusC st2 = runFullStage3And4Pipeline(
+        stage3Scene, probIn, rimIn, nullptr, S, 192.0f, 90.0f, probOut, rimOut, &bnd, &fgOut);
+    CHECK(st2 == BUBBLE_STATUS_OK, "Gate 2 Stage-3/4 silhouette-ring test expected OK, got %d", st2);
+    const float charCenterProb = probOut[216 * S + 192];
+    const uint8_t charCenterAlpha = fgOut.rgba[216 * fgOut.stride + 192 * 4 + 3];
+    const uint8_t leftNbrAlpha = fgOut.rgba[112 * fgOut.stride + 72 * 4 + 3];
+    const uint8_t rightNbrAlpha = fgOut.rgba[112 * fgOut.stride + 312 * 4 + 3];
+    CHECK(charCenterProb < 0.15f && charCenterAlpha == 0u,
+          "Gate 2 bounded hole fill must keep large low-prob character center empty (prob=%.3f alpha=%u)",
+          charCenterProb, charCenterAlpha);
+    CHECK(leftNbrAlpha == 0u && rightNbrAlpha == 0u,
+          "Gate 2 must NOT swallow left/right neighbor bubbles (L=%u R=%u)", leftNbrAlpha, rightNbrAlpha);
+
+    printf("  [GATE-2] open_corridor_ch3_diff=%.2e kanji_r8a_corridor_diff=%.2e "
+           "char_center_prob=%.3f char_center_alpha=%u nbr_L=%u nbr_R=%u\n",
+           fabsf(ch3DistOpen - gaussDistOpen), fabsf(ch3DistKanji - gaussDistKanji),
+           charCenterProb, charCenterAlpha, leftNbrAlpha, rightNbrAlpha);
+
+    free(probIn);
+    free(rimIn);
+    free(probOut);
+    free(rimOut);
+    return true;
+}
+
+// 57. (v4.5.0 Wave 1 Gate 3) Gate-FramelessNoForeignBarAndInteriorRescue:
+//     Verifies (A) open frameless text between top black panel bar & bottom black roof classifies as
+//     FRAMELESS_TEXT with 0 foreign dark bar/roof pixels >= 64 alpha, and (B) bold kanji interior ink core
+//     with local heatmap dip to 0.30 is rescued by Surgery C >= 0.75f floor -> alpha == 255, 0 pinholes!
+static bool testGateFramelessNoForeignBarAndBoldKanjiNoPinhole() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && rimIn && probOut && rimOut, "Gate 3 alloc failed");
+
+    // Part A: Frameless text adjacent to top black panel bar & bottom black roof
+    int32_t foreignDarkBarRoofPx = 0;
+    float maxFramelessRim = 0.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 252), "Gate 3A guide init failed");
+        // Top black panel bar y in [76..86] & bottom black roof y in [278..356]
+        guide.fillRect(0, 76, S, 11, 10);
+        guide.fillRect(0, 278, S, 78, 12);
+        // Open frameless dialogue strokes in [136..248] x [108..256] (NO enclosing frame!)
+        guide.drawText(192, 182, 4, 5, 14, 16, 16, 8, 8);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const float ex = static_cast<float>(x - 192) / 76.0f;
+                const float ey = static_cast<float>(y - 182) / 96.0f;
+                const float e2 = ex * ex + ey * ey;
+                const bool inTextRegion = (e2 <= 1.0f) && (y >= 87 && y <= 277);
+                const bool inBarRoofSpill = (x >= 132 && x <= 252) &&
+                                            ((y >= 74 && y < 87) || (y > 277 && y <= 298));
+                if (inTextRegion) {
+                    probIn[i] = 0.90f;
+                    rimIn[i] = 0.35f;
+                } else if (inBarRoofSpill) {
+                    probIn[i] = 0.80f;
+                    rimIn[i] = 0.55f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 182.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 3A frameless pipeline failed");
+
+        for (size_t i = 0u; i < N; ++i) {
+            if (rimOut[i] > maxFramelessRim) maxFramelessRim = rimOut[i];
+        }
+        for (int32_t y = 0; y < S; ++y) {
+            const bool inForeignBarOrRoof = (y >= 76 && y <= 86) || (y >= 278 && y <= 356);
+            if (!inForeignBarOrRoof) continue;
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                if (fRow[x * 4 + 3] >= 64u) ++foreignDarkBarRoofPx;
+            }
+        }
+        CHECK(maxFramelessRim == 0.0f,
+              "Gate 3A must classify as FRAMELESS_TEXT (all outRim == 0.0f), got max=%.3f", maxFramelessRim);
+        CHECK(foreignDarkBarRoofPx == 0,
+              "Gate 3A frameless text must have 0 pixels >= 64 alpha on top bar / bottom roof, got %d",
+              foreignDarkBarRoofPx);
+        CHECK(fgOut.rgba[182 * fgOut.stride + 192 * 4 + 3] == 255u,
+              "Gate 3A frameless text center must stay opaque");
+    }
+
+    // Part B: Bold kanji crossed black ink core with heatmap dipping locally to 0.30 -> 0 transparent pinholes!
+    int32_t pinholeCount = 0;
+    float minKanjiStage3Prob = 1.0f;
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 190), "Gate 3B guide init failed");
+        guide.ellipse(192, 192, 98, 110, 12, 0);
+        guide.ellipse(192, 192, 94, 106, 252, 0);
+        // Large bold kanji crossed block: 52x52 cross + 36x36 dense core (area ~ 1680 px: > maxGlyphArea=945
+        // so it enters fillBoundedBubbleHolesSq, and <= maxLowProbHoleArea=4050 so it gets rescued & floored >= 0.75f!)
+        guide.fillRect(166, 180, 52, 24, 10);
+        guide.fillRect(180, 166, 24, 52, 10);
+        guide.fillRect(174, 174, 36, 36, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float dx = static_cast<float>(x - 192) / 98.0f;
+                const float dy = static_cast<float>(y - 192) / 110.0f;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inOval = (dx * dx + dy * dy <= 1.0f);
+                const bool inBoldCore = (x >= 176 && x < 208 && y >= 176 && y < 208);
+                if (inBoldCore) {
+                    probIn[i] = 0.30f;  // Simulated raw heatmap dip inside dense bold kanji ink core
+                    rimIn[i] = 0.08f;
+                } else if (inOval) {
+                    probIn[i] = 0.92f;
+                    rimIn[i] = (dx * dx + dy * dy >= 0.85f) ? 0.65f : 0.12f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 130.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "Gate 3B bold kanji pipeline failed");
+
+        for (int32_t y = 178; y < 206; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 178; x < 206; ++x) {
+                const float p3 = probOut[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)];
+                if (p3 < minKanjiStage3Prob) minKanjiStage3Prob = p3;
+                if (fRow[x * 4 + 3] != 255u) ++pinholeCount;
+            }
+        }
+        CHECK(minKanjiStage3Prob >= 0.75f,
+              "Gate 3B Stage-3 bounded hole fill must floor bold kanji core prob >= 0.75, got %.3f",
+              minKanjiStage3Prob);
+        CHECK(pinholeCount == 0,
+              "Gate 3B bold kanji core must have 0 transparent pinholes (alpha != 255), got %d",
+              pinholeCount);
+    }
+
+    printf("  [GATE-3] frameless_max_rim=%.3f foreign_bar_roof_px=%d bold_kanji_min_stage3_p=%.3f pinholes=%d\n",
+           maxFramelessRim, foreignDarkBarRoofPx, minKanjiStage3Prob, pinholeCount);
+
+    free(probIn);
+    free(rimIn);
+    free(probOut);
+    free(rimOut);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -5008,6 +5873,9 @@ int main() {
     runTest("v450_stage3_prob_neck_wall_45deg_touching_pair_zero_leak_cut", testV450Stage3ProbNeckWall45DegTouchingPairZeroLeakCut);
     runTest("v450_extreme_tap_coords_zero_ub_and_determinism", testV450ExtremeTapCoordsZeroUbAndDeterminism);
     runTest("v450_ch4_color_fixed_point_luma_zero_lsb_parity", testV450Ch4ColorFixedPointLumaZeroLsbParity);
+    runTest("gate1_smooth_dark_overhang_vs_spiky_recall", testGateSmoothDarkOverhangVsSpikyRecall);
+    runTest("gate2_broken_bubble_no_panel_swallow", testGateBrokenBubbleNoPanelSwallow);
+    runTest("gate3_frameless_no_foreign_bar_and_bold_kanji_no_pinhole", testGateFramelessNoForeignBarAndBoldKanjiNoPinhole);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

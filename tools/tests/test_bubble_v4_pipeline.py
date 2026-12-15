@@ -12,18 +12,23 @@ Fast CPU unit tests for BubbleMicroUNet v4 (`archId=4`) Wave v4-1 pipeline:
 
 from __future__ import annotations
 
+import ast
+from collections import deque
+import ctypes
 import json
 import math
 import random
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
@@ -380,6 +385,564 @@ class TestCornerSafeGeodesicCh4(unittest.TestCase):
         self.assertLess(dt_ms, 50.0, f"C++ 384x384 ch4 unexpectedly slow: {dt_ms:.2f}ms")
 
 
+def _f32(x: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _round_half_up_py(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _is_panel_wide_cavity_leak_py(
+    mask: bytearray,
+    area: int,
+    min_x: int,
+    max_x: int,
+    min_y: int,
+    max_y: int,
+    S: int,
+) -> bool:
+    """Pure-Python exact mirror of C++17 `isPanelWideCavityLeak` & `kaggle_train_bubble_micro_unet._is_panel_wide_cavity_leak`."""
+    cav_box_w = max_x - min_x + 1
+    cav_box_h = max_y - min_y + 1
+    cav_fill_ratio = _f32(_f32(float(area)) / _f32(float(max(1, cav_box_w * cav_box_h))))
+    last = S - 1
+    cav_perim = 0
+    for y in range(min_y, max_y + 1):
+        row_off = y * S
+        for x in range(min_x, max_x + 1):
+            idx = row_off + x
+            if not mask[idx]:
+                continue
+            if (
+                x == 0
+                or x == last
+                or y == 0
+                or y == last
+                or not mask[idx - 1]
+                or not mask[idx + 1]
+                or not mask[idx - S]
+                or not mask[idx + S]
+            ):
+                cav_perim += 1
+    if cav_perim > 0:
+        pi_f = _f32(3.14159265358979323846)
+        area_f = _f32(float(area))
+        perim_f = _f32(float(cav_perim))
+        cav_compactness = _f32(_f32(_f32(4.0) * pi_f * area_f) / _f32(perim_f * perim_f))
+    else:
+        cav_compactness = 0.0
+    plane_n = S * S
+    if cav_box_w * 100 >= S * 78 and cav_box_h * 100 >= S * 55 and cav_fill_ratio < _f32(0.52):
+        return True
+    if area * 100 >= plane_n * 38 and cav_compactness < _f32(0.085):
+        return True
+    if cav_compactness < _f32(0.055):
+        return True
+    return False
+
+
+def _compute_hybrid_cavity_tap_map_pure_py(
+    rgba: bytes,
+    S: int,
+    tx: float,
+    ty: float,
+) -> Tuple[List[float], bool, bytearray, bool]:
+    """Pure-Python bit-exact mirror of `compute_hybrid_cavity_tap_map` / C++17 `bubbleBuildMicroUNetInputRgbaV4` ch3."""
+    s_ratio = _f32(float(S) * _f32(1.0 / 256.0))
+    s_ratio2 = _f32(s_ratio * s_ratio)
+    plane_n = S * S
+    last = S - 1
+
+    white = bytearray(plane_n)
+    for i in range(plane_n):
+        r = rgba[i * 4]
+        g = rgba[i * 4 + 1]
+        b = rgba[i * 4 + 2]
+        luma = (54 * r + 183 * g + 19 * b + 128) >> 8
+        if luma >= 192:
+            white[i] = 1
+
+    white_core = bytearray(white)
+    for y in range(1, last):
+        row = y * S
+        for x in range(1, last):
+            idx = row + x
+            if white[idx] and white[idx - 1] and white[idx + 1] and white[idx - S] and white[idx + S]:
+                white_core[idx] = 1
+            else:
+                white_core[idx] = 0
+
+    tx_f = _f32(tx)
+    ty_f = _f32(ty)
+    itx = max(0, min(last, _round_half_up_py(tx_f)))
+    ity = max(0, min(last, _round_half_up_py(ty_f)))
+    seed_r = _round_half_up_py(12.0 * s_ratio)
+    min_valid_area = _round_half_up_py(48.0 * s_ratio2)
+    max_valid_area = _round_half_up_py(44000.0 * s_ratio2)
+    max_enclosed_area = _round_half_up_py(1024.0 * s_ratio2)
+    max_enclosed_dim = _round_half_up_py(56.0 * s_ratio)
+    min_parent_area = _round_half_up_py(96.0 * s_ratio2)
+    escape_pad = _round_half_up_py(5.0 * s_ratio)
+    dil_r = _round_half_up_py(2.0 * s_ratio)
+
+    found = False
+    sx, sy = itx, ity
+    if white_core[ity * S + itx]:
+        found = True
+    else:
+        best_d2 = 1 << 30
+        for py in range(max(0, ity - seed_r), min(last, ity + seed_r) + 1):
+            row = py * S
+            dy2 = (py - ity) * (py - ity)
+            for px in range(max(0, itx - seed_r), min(last, itx + seed_r) + 1):
+                if white_core[row + px]:
+                    d2 = (px - itx) * (px - itx) + dy2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        sx, sy = px, py
+                        found = True
+
+    def run_bfs8(seed_x: int, seed_y: int, mark: bytearray) -> Tuple[List[int], int, int, int, int, int, int]:
+        s_idx = seed_y * S + seed_x
+        mark[s_idx] = 1
+        dq: deque[int] = deque([s_idx])
+        pixels: List[int] = []
+        b_min_x, b_max_x, b_min_y, b_max_y = last, 0, last, 0
+        sum_x = 0
+        sum_y = 0
+        while dq:
+            cur = dq.popleft()
+            pixels.append(cur)
+            cy, cx = divmod(cur, S)
+            if cx < b_min_x:
+                b_min_x = cx
+            if cx > b_max_x:
+                b_max_x = cx
+            if cy < b_min_y:
+                b_min_y = cy
+            if cy > b_max_y:
+                b_max_y = cy
+            sum_x += cx
+            sum_y += cy
+            ny0 = cy - 1 if cy > 0 else 0
+            ny1 = cy + 1 if cy < last else last
+            nx0 = cx - 1 if cx > 0 else 0
+            nx1 = cx + 1 if cx < last else last
+            for ny in range(ny0, ny1 + 1):
+                r_off = ny * S
+                for nx in range(nx0, nx1 + 1):
+                    ni = r_off + nx
+                    if white_core[ni] and not mark[ni]:
+                        mark[ni] = 1
+                        dq.append(ni)
+        return pixels, b_min_x, b_max_x, b_min_y, b_max_y, sum_x, sum_y
+
+    valid_cavity = False
+    escaped_parent = False
+    cx_eff = tx_f
+    cy_eff = ty_f
+    cav_hint = bytearray(plane_n)
+
+    if found:
+        comp_core = bytearray(plane_n)
+        pixels, min_x, max_x, min_y, max_y, sum_x, sum_y = run_bfs8(sx, sy, comp_core)
+        area_core = len(pixels)
+        box_w = max_x - min_x + 1
+        box_h = max_y - min_y + 1
+        if 1 <= area_core <= max_enclosed_area and box_w <= max_enclosed_dim and box_h <= max_enclosed_dim:
+            seen = bytearray(comp_core)
+            cand_mask = bytearray(plane_n)
+            wx0, wx1 = max(0, min_x - escape_pad), min(last, max_x + escape_pad)
+            wy0, wy1 = max(0, min_y - escape_pad), min(last, max_y + escape_pad)
+            best_parent_area = 0
+            best_parent_seed: Optional[Tuple[int, int]] = None
+            for py in range(wy0, wy1 + 1):
+                r_off = py * S
+                for px in range(wx0, wx1 + 1):
+                    idx = r_off + px
+                    if not white_core[idx] or seen[idx]:
+                        continue
+                    p_pix, p_min_x, p_max_x, p_min_y, p_max_y, _psx, _psy = run_bfs8(px, py, seen)
+                    p_area = len(p_pix)
+                    if p_area <= area_core * 2:
+                        continue
+                    if p_area < min_parent_area or p_area > max_valid_area:
+                        continue
+                    if (p_min_x <= 1 and p_max_x >= S - 2) or (p_min_y <= 1 and p_max_y >= S - 2):
+                        continue
+                    sides = (
+                        int(p_min_x < min_x)
+                        + int(p_max_x > max_x)
+                        + int(p_min_y < min_y)
+                        + int(p_max_y > max_y)
+                    )
+                    if sides >= 3 and p_area > best_parent_area:
+                        for idx_p in p_pix:
+                            cand_mask[idx_p] = 1
+                        leaked = _is_panel_wide_cavity_leak_py(
+                            cand_mask, p_area, p_min_x, p_max_x, p_min_y, p_max_y, S
+                        )
+                        for idx_p in p_pix:
+                            cand_mask[idx_p] = 0
+                        if leaked:
+                            continue
+                        best_parent_area = p_area
+                        best_parent_seed = (px, py)
+            if best_parent_area > 0 and best_parent_seed is not None:
+                comp_core = bytearray(plane_n)
+                pixels, min_x, max_x, min_y, max_y, sum_x, sum_y = run_bfs8(
+                    best_parent_seed[0], best_parent_seed[1], comp_core
+                )
+                area_core = len(pixels)
+                escaped_parent = True
+
+        spans_lr = min_x <= 1 and max_x >= S - 2
+        spans_tb = min_y <= 1 and max_y >= S - 2
+        if (
+            min_valid_area <= area_core <= max_valid_area
+            and not spans_lr
+            and not spans_tb
+            and not _is_panel_wide_cavity_leak_py(comp_core, area_core, min_x, max_x, min_y, max_y, S)
+        ):
+            valid_cavity = True
+            mean_x = _f32(float(sum_x) / float(area_core))
+            mean_y = _f32(float(sum_y) / float(area_core))
+            cx_eff = _f32(_f32(_f32(1.0 - 0.45) * tx_f) + _f32(_f32(0.45) * mean_x))
+            cy_eff = _f32(_f32(_f32(1.0 - 0.45) * ty_f) + _f32(_f32(0.45) * mean_y))
+            tmp_h = bytearray(plane_n)
+            for y in range(S):
+                r_off = y * S
+                for x in range(S):
+                    x0, x1 = max(0, x - dil_r), min(last, x + dil_r)
+                    for kx in range(x0, x1 + 1):
+                        if comp_core[r_off + kx]:
+                            tmp_h[r_off + x] = 1
+                            break
+            for y in range(S):
+                y0, y1 = max(0, y - dil_r), min(last, y + dil_r)
+                r_off = y * S
+                for x in range(S):
+                    for ky in range(y0, y1 + 1):
+                        if tmp_h[ky * S + x]:
+                            cav_hint[r_off + x] = 1
+                            break
+
+    sigma_near = _f32(_f32(14.0) * s_ratio)
+    sigma_far = _f32(_f32(56.0) * s_ratio)
+    denom_near = _f32(_f32(2.0) * _f32(sigma_near * sigma_near))
+    denom_far = _f32(_f32(2.0) * _f32(sigma_far * sigma_far))
+    w_near = _f32(0.28)
+    w_far = _f32(0.42)
+    w_cav = _f32(0.30)
+
+    out_ch3: List[float] = [0.0] * plane_n
+    for y in range(S):
+        yf = _f32(float(y))
+        dy_t = _f32(yf - ty_f)
+        dy_t2 = _f32(dy_t * dy_t)
+        dy_e = _f32(yf - cy_eff)
+        dy_e2 = _f32(dy_e * dy_e)
+        r_off = y * S
+        for x in range(S):
+            xf = _f32(float(x))
+            dx_t = _f32(xf - tx_f)
+            d2_t = _f32(_f32(dx_t * dx_t) + dy_t2)
+            dx_e = _f32(xf - cx_eff)
+            d2_e = _f32(_f32(dx_e * dx_e) + dy_e2)
+            idx = r_off + x
+            cav_add = w_cav if (valid_cavity and cav_hint[idx]) else 0.0
+            out_ch3[idx] = _f32(
+                _f32(w_near * _f32(math.exp(-d2_t / denom_near)))
+                + _f32(w_far * _f32(math.exp(-d2_e / denom_far)))
+                + cav_add
+            )
+    return out_ch3, valid_cavity, cav_hint, escaped_parent
+
+
+def _compile_bubble_core_shared_lib(out_dir: Path) -> ctypes.CDLL:
+    """Compile real C++17 `bubble_micro_unet_core.cpp` + `bubble_detector_core.cpp` into a shared lib for parity tests."""
+    repo_root = TOOLS_DIR.parent
+    jni_dir = repo_root / "android" / "app" / "src" / "main" / "jni"
+    compiler = shutil.which("clang++") or shutil.which("g++")
+    if not compiler:
+        raise RuntimeError("No C++17 compiler (clang++/g++) found for C++ parity verification")
+    so_path = out_dir / "libma_bubble_core_parity.so"
+    proc = subprocess.run(
+        [
+            compiler,
+            "-O2",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{jni_dir}",
+            str(jni_dir / "bubble_micro_unet_core.cpp"),
+            str(jni_dir / "bubble_detector_core.cpp"),
+            "-o",
+            str(so_path),
+            "-lm",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if proc.returncode != 0 or not so_path.is_file():
+        raise RuntimeError(f"Failed to compile C++17 parity lib: {proc.stderr}")
+    lib = ctypes.CDLL(str(so_path))
+    lib.bubbleBuildMicroUNetInputRgbaV4.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_uint8,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.bubbleBuildMicroUNetInputRgbaV4.restype = ctypes.c_int
+    return lib
+
+
+def _make_rgba_buf(S: int, fill_val: int) -> bytearray:
+    buf = bytearray(S * S * 4)
+    for i in range(S * S):
+        buf[i * 4 + 0] = fill_val
+        buf[i * 4 + 1] = fill_val
+        buf[i * 4 + 2] = fill_val
+        buf[i * 4 + 3] = 255
+    return buf
+
+
+def _fill_rect_rgba(buf: bytearray, S: int, x0: int, y0: int, w: int, h: int, val: int) -> None:
+    xa, xb = max(0, x0), min(S, x0 + w)
+    ya, yb = max(0, y0), min(S, y0 + h)
+    for y in range(ya, yb):
+        r_off = y * S * 4
+        for x in range(xa, xb):
+            p = r_off + x * 4
+            buf[p] = val
+            buf[p + 1] = val
+            buf[p + 2] = val
+            buf[p + 3] = 255
+
+
+def _fill_ellipse_rgba(buf: bytearray, S: int, cx: int, cy: int, rx: int, ry: int, val: int) -> None:
+    xa, xb = max(0, cx - rx - 1), min(S - 1, cx + rx + 1)
+    ya, yb = max(0, cy - ry - 1), min(S - 1, cy + ry + 1)
+    inv_rx = 1.0 / max(1.0, float(rx))
+    inv_ry = 1.0 / max(1.0, float(ry))
+    for y in range(ya, yb + 1):
+        dy = (y - cy) * inv_ry
+        dy2 = dy * dy
+        r_off = y * S * 4
+        for x in range(xa, xb + 1):
+            dx = (x - cx) * inv_rx
+            if dx * dx + dy2 <= 1.0:
+                p = r_off + x * 4
+                buf[p] = val
+                buf[p + 1] = val
+                buf[p + 2] = val
+                buf[p + 3] = 255
+
+
+def _build_analytic_golden_rgba_py(S: int) -> Tuple[bytearray, float, float]:
+    """Exact mirror of `build_analytic_golden_input_v3(S)` canvas & tap coordinates."""
+    s_ratio = float(S) / 256.0
+    buf = _make_rgba_buf(S, 255)
+    ec_x = 128.0 * s_ratio
+    ec_y = 124.0 * s_ratio
+    ea_x = 72.0 * s_ratio
+    ea_y = 92.0 * s_ratio
+    col0_a, col0_b = 106.0 * s_ratio, 114.0 * s_ratio
+    col1_a, col1_b = 138.0 * s_ratio, 146.0 * s_ratio
+    sy0, sy1 = 74.0 * s_ratio, 172.0 * s_ratio
+    sy0_i = _round_half_up_py(sy0)
+    dash_p = max(2, _round_half_up_py(14.0 * s_ratio))
+    dash_on = max(1, _round_half_up_py(10.0 * s_ratio))
+    for y in range(S):
+        dy = (float(y) - ec_y) / ea_y
+        dy2 = dy * dy
+        in_sy = (y >= sy0) and (y <= sy1) and (((y - sy0_i) % dash_p) < dash_on)
+        r_off = y * S * 4
+        for x in range(S):
+            dx = (float(x) - ec_x) / ea_x
+            d2 = dx * dx + dy2
+            if 0.94 <= d2 <= 1.06:
+                p = r_off + x * 4
+                buf[p] = buf[p + 1] = buf[p + 2] = 0
+            elif in_sy and ((col0_a <= x <= col0_b) or (col1_a <= x <= col1_b)):
+                p = r_off + x * 4
+                buf[p] = buf[p + 1] = buf[p + 2] = 20
+    return buf, ec_x, ec_y
+
+
+def _build_broken_corridor_rgba_py(S: int) -> Tuple[bytearray, float, float, float, float]:
+    """Build [14..S-15] panel corridor with broken small bubble + enclosed '回' kanji."""
+    s_ratio = float(S) / 256.0
+    buf = _make_rgba_buf(S, 12)
+    m = 14
+    _fill_rect_rgba(buf, S, m, m, S - 2 * m, S - 2 * m, 252)
+    # 4px black inner panel frame
+    _fill_rect_rgba(buf, S, m, m, S - 2 * m, 4, 10)
+    _fill_rect_rgba(buf, S, m, S - m - 4, S - 2 * m, 4, 10)
+    _fill_rect_rgba(buf, S, m, m, 4, S - 2 * m, 10)
+    _fill_rect_rgba(buf, S, S - m - 4, m, 4, S - 2 * m, 10)
+
+    # Dark character torso + side furniture silhouettes with >= 10px open walkways
+    # so the leaking corridor stays connected around [18..S-19] while cavFillRatio < 0.52
+    # for both S=256 (~0.41) and S=384 (~0.47).
+    _fill_rect_rgba(
+        buf,
+        S,
+        _round_half_up_py(56.0 * s_ratio),
+        _round_half_up_py(112.0 * s_ratio),
+        _round_half_up_py(144.0 * s_ratio),
+        _round_half_up_py(116.0 * s_ratio),
+        18,
+    )
+    _fill_rect_rgba(
+        buf,
+        S,
+        _round_half_up_py(24.0 * s_ratio),
+        _round_half_up_py(136.0 * s_ratio),
+        _round_half_up_py(22.0 * s_ratio),
+        _round_half_up_py(90.0 * s_ratio),
+        24,
+    )
+    _fill_rect_rgba(
+        buf,
+        S,
+        _round_half_up_py(210.0 * s_ratio),
+        _round_half_up_py(136.0 * s_ratio),
+        _round_half_up_py(22.0 * s_ratio),
+        _round_half_up_py(90.0 * s_ratio),
+        24,
+    )
+    # Left & right closed neighbor bubbles
+    _fill_ellipse_rgba(
+        buf, S, _round_half_up_py(48.0 * s_ratio), _round_half_up_py(74.0 * s_ratio),
+        _round_half_up_py(28.0 * s_ratio), _round_half_up_py(36.0 * s_ratio), 10
+    )
+    _fill_ellipse_rgba(
+        buf, S, _round_half_up_py(48.0 * s_ratio), _round_half_up_py(74.0 * s_ratio),
+        _round_half_up_py(25.0 * s_ratio), _round_half_up_py(33.0 * s_ratio), 252
+    )
+    _fill_ellipse_rgba(
+        buf, S, _round_half_up_py(208.0 * s_ratio), _round_half_up_py(74.0 * s_ratio),
+        _round_half_up_py(28.0 * s_ratio), _round_half_up_py(36.0 * s_ratio), 10
+    )
+    _fill_ellipse_rgba(
+        buf, S, _round_half_up_py(208.0 * s_ratio), _round_half_up_py(74.0 * s_ratio),
+        _round_half_up_py(25.0 * s_ratio), _round_half_up_py(33.0 * s_ratio), 252
+    )
+    # Middle small bubble with bottom-left 5px breach opening into corridor
+    mcx, mcy = S // 2, _round_half_up_py(60.0 * s_ratio)
+    mrx, mry = _round_half_up_py(32.0 * s_ratio), _round_half_up_py(25.0 * s_ratio)
+    _fill_ellipse_rgba(buf, S, mcx, mcy, mrx, mry, 10)
+    _fill_ellipse_rgba(buf, S, mcx, mcy, max(4, mrx - 3), max(4, mry - 3), 252)
+    breach_w = max(5, _round_half_up_py(5.0 * s_ratio))
+    breach_y0 = mcy + mry - _round_half_up_py(10.0 * s_ratio)
+    breach_h = _round_half_up_py(18.0 * s_ratio)
+    _fill_rect_rgba(buf, S, mcx - mrx // 2 - breach_w // 2, breach_y0, breach_w, breach_h, 252)
+
+    # Enclosed '回' kanji box symmetrically centered at (mcx, mcy) inside broken bubble
+    kh = _round_half_up_py(7.0 * s_ratio)
+    kt = max(2, _round_half_up_py(2.0 * s_ratio))
+    _fill_rect_rgba(buf, S, mcx - kh, mcy - kh, 2 * kh + 1, 2 * kh + 1, 10)
+    _fill_rect_rgba(buf, S, mcx - kh + kt, mcy - kh + kt, 2 * (kh - kt) + 1, 2 * (kh - kt) + 1, 252)
+
+    open_tx = float(mcx + _round_half_up_py(15.0 * s_ratio))
+    open_ty = float(mcy)
+    return buf, open_tx, open_ty, float(mcx), float(mcy)
+
+
+class TestCavHintPanelWideLeakCircuitBreaker(unittest.TestCase):
+    def test_kaggle_trainer_defines_and_wires_surgery_a_leak_guard(self) -> None:
+        src_path = TOOLS_DIR / "kaggle_train_bubble_micro_unet.py"
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(src_path))
+        fn_map = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_is_panel_wide_cavity_leak", fn_map)
+        self.assertIn("compute_hybrid_cavity_tap_map", fn_map)
+
+        # Verify Surgery A thresholds are locked inside _is_panel_wide_cavity_leak
+        leak_src = ast.get_source_segment(src, fn_map["_is_panel_wide_cavity_leak"]) or ""
+        for token in ("78", "55", "0.52", "38", "0.085", "0.055"):
+            self.assertIn(token, leak_src, f"Missing Surgery A constant {token} in _is_panel_wide_cavity_leak")
+
+        # Verify compute_hybrid_cavity_tap_map calls _is_panel_wide_cavity_leak in BOTH R8-a & final valid_cavity
+        calls = [
+            node
+            for node in ast.walk(fn_map["compute_hybrid_cavity_tap_map"])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_is_panel_wide_cavity_leak"
+        ]
+        self.assertGreaterEqual(len(calls), 2, f"Expected >=2 Surgery A calls (R8-a + Step 5), got {len(calls)}")
+
+    def test_surgery_a_normal_golden_and_broken_corridor_exact_cpp_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lib = _compile_bubble_core_shared_lib(Path(td))
+
+            def run_cpp_ch3(rgba: bytearray, S: int, tx: float, ty: float) -> List[float]:
+                c_rgba = (ctypes.c_uint8 * len(rgba)).from_buffer_copy(rgba)
+                c_out = (ctypes.c_float * (5 * S * S))()
+                rc = lib.bubbleBuildMicroUNetInputRgbaV4(
+                    c_rgba, S * 4, S, 5, ctypes.c_float(tx), ctypes.c_float(ty), 0, c_out
+                )
+                self.assertEqual(rc, 0, f"bubbleBuildMicroUNetInputRgbaV4 failed: rc={rc}")
+                off = 3 * S * S
+                return [float(c_out[off + i]) for i in range(S * S)]
+
+            # 1. Normal closed oval bubble (S=256) -> valid_cavity=True, exact pixel-for-pixel C++ parity
+            normal_rgba = _make_rgba_buf(256, 200)
+            _fill_ellipse_rgba(normal_rgba, 256, 128, 128, 62, 54, 12)
+            _fill_ellipse_rgba(normal_rgba, 256, 128, 128, 58, 50, 252)
+            py_ch3, valid_c, cav_h, esc = _compute_hybrid_cavity_tap_map_pure_py(normal_rgba, 256, 128.0, 128.0)
+            cpp_ch3 = run_cpp_ch3(normal_rgba, 256, 128.0, 128.0)
+            self.assertTrue(valid_c)
+            self.assertFalse(esc)
+            self.assertEqual(cav_h[128 * 256 + 128], 1)
+            self.assertEqual(cav_h[8 * 256 + 8], 0)
+            max_diff_norm = max(abs(a - b) for a, b in zip(py_ch3, cpp_ch3))
+            self.assertLess(max_diff_norm, 1e-6, f"Normal bubble C++/Py ch3 drift {max_diff_norm}")
+
+            # 2. Existing golden analytic fixture (S=384) -> must NOT trip circuit breaker & exact C++ parity
+            golden_rgba, gx_t, gy_t = _build_analytic_golden_rgba_py(384)
+            py_g, valid_g, cav_g, _esc_g = _compute_hybrid_cavity_tap_map_pure_py(golden_rgba, 384, gx_t, gy_t)
+            cpp_g = run_cpp_ch3(golden_rgba, 384, gx_t, gy_t)
+            self.assertTrue(valid_g, "Golden analytic v4 bubble must NOT trigger Surgery A circuit breaker")
+            self.assertEqual(cav_g[_round_half_up_py(gy_t) * 384 + _round_half_up_py(gx_t)], 1)
+            self.assertEqual(cav_g[8 * 384 + 8], 0)
+            max_diff_golden = max(abs(a - b) for a, b in zip(py_g, cpp_g))
+            self.assertLess(max_diff_golden, 1e-6, f"Golden S=384 C++/Py ch3 drift {max_diff_golden}")
+
+            # 3. Broken small bubble leaking into [14..S-15] panel corridor (S=256 & S=384) ->
+            #    trips circuit breaker on BOTH open tap & R8-a '回' tap, distant corridor cav_hint == 0,
+            #    and matches C++17 pixel-for-pixel (< 1e-6)!
+            for S in (256, 384):
+                corridor_rgba, open_tx, open_ty, kanji_tx, kanji_ty = _build_broken_corridor_rgba_py(S)
+                far_idx = (S - 24) * S + (S - 24)
+
+                # 3a. Open-cavity tap inside broken bubble -> panelWideLeak trips!
+                py_lk, valid_lk, cav_lk, _ = _compute_hybrid_cavity_tap_map_pure_py(corridor_rgba, S, open_tx, open_ty)
+                cpp_lk = run_cpp_ch3(corridor_rgba, S, open_tx, open_ty)
+                self.assertFalse(valid_lk, f"S={S}: broken corridor open tap must trip panelWideLeak")
+                self.assertEqual(cav_lk[far_idx], 0, f"S={S}: distant corridor must have cav_hint == 0")
+                max_diff_lk = max(abs(a - b) for a, b in zip(py_lk, cpp_lk))
+                self.assertLess(max_diff_lk, 1e-6, f"S={S} corridor open-tap C++/Py ch3 drift {max_diff_lk}")
+
+                # 3b. Enclosed '回' kanji tap inside broken bubble -> R8-a must skip leaking corridor parent!
+                py_rk, _valid_rk, cav_rk, esc_rk = _compute_hybrid_cavity_tap_map_pure_py(
+                    corridor_rgba, S, kanji_tx, kanji_ty
+                )
+                cpp_rk = run_cpp_ch3(corridor_rgba, S, kanji_tx, kanji_ty)
+                self.assertFalse(esc_rk, f"S={S}: R8-a must NOT escape into leaking panel corridor")
+                self.assertEqual(cav_rk[far_idx], 0, f"S={S}: distant corridor must have cav_hint == 0 on R8-a tap")
+                max_diff_rk = max(abs(a - b) for a, b in zip(py_rk, cpp_rk))
+                self.assertLess(max_diff_rk, 1e-6, f"S={S} corridor R8-a C++/Py ch3 drift {max_diff_rk}")
+
+
 class TestTinyMHSAAndThreeGateAndGoldIsolation(unittest.TestCase):
     def test_2d_sincos_posembed_and_mhsa_invariants(self) -> None:
         pe16 = v4.build_2d_sincos_posembed_py(16, 16, 64)
@@ -587,6 +1150,36 @@ class TestPyTorchV4FullEndToEnd(unittest.TestCase):
         no_cut_bin, _ = v4.apply_stage3_neck_wall_cut(prob_st, np.zeros_like(prob_neck), 18.0, 18.0)
         self.assertEqual(int(no_cut_bin[18, 18]), 1)
         self.assertEqual(int(no_cut_bin[45, 45]), 1)
+
+    def test_v3_compute_hybrid_cavity_tap_map_surgery_a_cpp_parity(self) -> None:
+        import numpy as np
+        import kaggle_train_bubble_micro_unet as v3
+
+        v3.verify_hybrid_cavity_ch4_unit(256)
+        v3.verify_hybrid_cavity_ch4_unit(384)
+        with tempfile.TemporaryDirectory() as td:
+            lib = _compile_bubble_core_shared_lib(Path(td))
+            for S in (256, 384):
+                corridor_rgba, open_tx, open_ty, kanji_tx, kanji_ty = _build_broken_corridor_rgba_py(S)
+                rgb_np = np.frombuffer(corridor_rgba, dtype=np.uint8).reshape(S, S, 4)[:, :, :3].copy()
+                for tx, ty, check_no_valid in ((open_tx, open_ty, True), (kanji_tx, kanji_ty, False)):
+                    ch3_py, valid_c, cav_h, _cx, _cy, esc = v3.compute_hybrid_cavity_tap_map(
+                        rgb_np, tx, ty, return_debug=True
+                    )
+                    if check_no_valid:
+                        self.assertFalse(valid_c)
+                    else:
+                        self.assertFalse(esc)
+                    self.assertEqual(int(cav_h[S - 24, S - 24]), 0)
+                    c_rgba = (ctypes.c_uint8 * len(corridor_rgba)).from_buffer_copy(corridor_rgba)
+                    c_out = (ctypes.c_float * (5 * S * S))()
+                    rc = lib.bubbleBuildMicroUNetInputRgbaV4(
+                        c_rgba, S * 4, S, 5, ctypes.c_float(tx), ctypes.c_float(ty), 0, c_out
+                    )
+                    self.assertEqual(rc, 0)
+                    cpp_ch3 = np.ctypeslib.as_array(c_out)[3 * S * S : 4 * S * S].reshape(S, S)
+                    max_diff = float(np.max(np.abs(ch3_py - cpp_ch3)))
+                    self.assertLess(max_diff, 1e-6, f"S={S} direct v3 vs C++17 drift {max_diff}")
 
 
 if __name__ == "__main__":

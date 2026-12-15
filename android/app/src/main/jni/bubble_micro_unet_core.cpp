@@ -250,6 +250,7 @@ static void zeroU8OutsideRect(
     }
 }
 
+inline float maxF(float a, float b) noexcept { return a > b ? a : b; }
 inline float clampF(float v, float lo, float hi) noexcept {
     if (!(v >= lo)) return lo;
     if (v > hi) return hi;
@@ -2112,6 +2113,370 @@ static void fillHolesSq(
     }
 }
 
+// Surgery C (Architect #2): Bounded interior hole fill for Stage-3.
+// Rejects huge low-probability holes (e.g., character silhouettes inside a swallowed panel corridor:
+// holeArea > 1800 * sRatio^2 && holeMeanProb < 0.48f), while filling valid internal text-stroke
+// cavities and flooring their cleaned probability to >= 0.75f to prevent Stage-4 kanji pinholes.
+static void fillBoundedBubbleHolesSq(
+    const uint8_t* region,
+    int32_t size,
+    float* inOutProb,
+    uint8_t* outFilled,
+    uint8_t* workExt,
+    uint32_t* queueBuf) noexcept {
+    const size_t w = static_cast<size_t>(size);
+    const size_t planeN = w * w;
+    const int32_t last = size - 1;
+    const float sRatio = static_cast<float>(size) * (1.0f / 256.0f);
+    const int32_t maxLowProbHoleArea = roundHalfUp(1800.0f * sRatio * sRatio);
+
+    memcpy(outFilled, region, planeN);
+    memset(workExt, 0, planeN);
+
+    int32_t head = 0;
+    int32_t tail = 0;
+    auto pushBorder = [&](int32_t x, int32_t y) noexcept {
+        const size_t idx = static_cast<size_t>(y) * w + static_cast<size_t>(x);
+        if (!region[idx] && !workExt[idx]) {
+            workExt[idx] = 1u;
+            queueBuf[tail++] = packXY(x, y);
+        }
+    };
+
+    for (int32_t x = 0; x < size; ++x) {
+        pushBorder(x, 0);
+        pushBorder(x, last);
+    }
+    for (int32_t y = 1; y < last; ++y) {
+        pushBorder(0, y);
+        pushBorder(last, y);
+    }
+
+    while (head < tail) {
+        const uint32_t packed = queueBuf[head++];
+        const int32_t cx = unpackX(packed);
+        const int32_t cy = unpackY(packed);
+        const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+        if (cx > 0 && !region[cur - 1u] && !workExt[cur - 1u]) {
+            workExt[cur - 1u] = 1u;
+            queueBuf[tail++] = packXY(cx - 1, cy);
+        }
+        if (cx < last && !region[cur + 1u] && !workExt[cur + 1u]) {
+            workExt[cur + 1u] = 1u;
+            queueBuf[tail++] = packXY(cx + 1, cy);
+        }
+        if (cy > 0 && !region[cur - w] && !workExt[cur - w]) {
+            workExt[cur - w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy - 1);
+        }
+        if (cy < last && !region[cur + w] && !workExt[cur + w]) {
+            workExt[cur + w] = 1u;
+            queueBuf[tail++] = packXY(cx, cy + 1);
+        }
+    }
+
+    for (int32_t sy = 1; sy < last; ++sy) {
+        const size_t sRow = static_cast<size_t>(sy) * w;
+        for (int32_t sx = 1; sx < last; ++sx) {
+            const size_t startIdx = sRow + static_cast<size_t>(sx);
+            if (region[startIdx] || workExt[startIdx]) continue;
+            int32_t hHead = 0;
+            int32_t hTail = 0;
+            workExt[startIdx] = 2u;
+            queueBuf[hTail++] = packXY(sx, sy);
+            double holeProbSum = 0.0;
+            while (hHead < hTail) {
+                const uint32_t packed = queueBuf[hHead++];
+                const int32_t cx = unpackX(packed);
+                const int32_t cy = unpackY(packed);
+                const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+                if (inOutProb) {
+                    holeProbSum += static_cast<double>(inOutProb[cur]);
+                }
+                if (cx > 0 && !region[cur - 1u] && !workExt[cur - 1u]) {
+                    workExt[cur - 1u] = 2u;
+                    queueBuf[hTail++] = packXY(cx - 1, cy);
+                }
+                if (cx < last && !region[cur + 1u] && !workExt[cur + 1u]) {
+                    workExt[cur + 1u] = 2u;
+                    queueBuf[hTail++] = packXY(cx + 1, cy);
+                }
+                if (cy > 0 && !region[cur - w] && !workExt[cur - w]) {
+                    workExt[cur - w] = 2u;
+                    queueBuf[hTail++] = packXY(cx, cy - 1);
+                }
+                if (cy < last && !region[cur + w] && !workExt[cur + w]) {
+                    workExt[cur + w] = 2u;
+                    queueBuf[hTail++] = packXY(cx, cy + 1);
+                }
+            }
+            const int32_t holeArea = hTail;
+            const float holeMeanProb =
+                (inOutProb && holeArea > 0)
+                    ? static_cast<float>(holeProbSum / static_cast<double>(holeArea))
+                    : 0.0f;
+            if (holeArea > maxLowProbHoleArea && holeMeanProb < 0.48f) {
+                continue;
+            }
+            for (int32_t k = 0; k < holeArea; ++k) {
+                const uint32_t pk = queueBuf[k];
+                const size_t idx = static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk));
+                outFilled[idx] = 1u;
+                if (inOutProb && inOutProb[idx] < 0.75f) {
+                    inOutProb[idx] = 0.75f;
+                }
+            }
+        }
+    }
+}
+
+// Surgery B: Zero-atan2f, zero-division 16-sector bubble contour geometry classifier.
+enum class BubbleContourMode : uint8_t {
+    SMOOTH_CONTOUR = 0,
+    FRAMELESS_TEXT = 1,
+    JAGGED_SPIKY = 2,
+    RADIAL_BRISTLE = 3,
+};
+
+struct BubbleContourAnalysis {
+    BubbleContourMode mode = BubbleContourMode::SMOOTH_CONTOUR;
+    uint8_t sectorAllowSpike[16] = {0};
+    float midX = 0.0f;
+    float midY = 0.0f;
+    float invHalfW = 1.0f;
+    float invHalfH = 1.0f;
+};
+
+// Maps aspect-normalized (nx, ny) to continuous cyclic [0..15] sector index without atan2f/division.
+// Spatial neighbors of sector s are strictly (s + 15) & 15 and (s + 1) & 15.
+inline int32_t sector16FromNormDelta(float nx, float ny) noexcept {
+    const float ax = fabsf(nx);
+    const float ay = fabsf(ny);
+    int32_t k = 0;
+    if (ay < 0.41421356f * ax) {
+        k = 0;
+    } else if (ay < ax) {
+        k = 1;
+    } else if (ay < 2.41421356f * ax) {
+        k = 2;
+    } else {
+        k = 3;
+    }
+    if (nx >= 0.0f) {
+        return (ny >= 0.0f) ? k : (15 - k);
+    }
+    return (ny >= 0.0f) ? (7 - k) : (8 + k);
+}
+
+static BubbleStatusC analyzeBubbleContourMode(
+    const uint8_t* floodCore,
+    const float* d2F,
+    const float* d2Nbr,
+    const uint8_t* luma,
+    const float* probSticker,
+    const float* probRimOrNull,
+    const uint8_t* neckBarrierOrNull,
+    int32_t size,
+    int32_t vx0,
+    int32_t vy0,
+    int32_t vx1,
+    int32_t vy1,
+    float erodeRSq,
+    uint8_t* scratchMask,
+    float* scratchDist2,
+    BubbleContourAnalysis* out) noexcept {
+    out->mode = BubbleContourMode::SMOOTH_CONTOUR;
+    for (int32_t s = 0; s < 16; ++s) out->sectorAllowSpike[s] = 0u;
+
+    const size_t w = static_cast<size_t>(size);
+    const float sRatio = static_cast<float>(size) * (1.0f / 256.0f);
+    const float sRatio2 = sRatio * sRatio;
+    const bool hasRimHead = (probRimOrNull != nullptr);
+    const bool hasNeckWall = (neckBarrierOrNull != nullptr);
+
+    int32_t fcMinX = size - 1;
+    int32_t fcMaxX = 0;
+    int32_t fcMinY = size - 1;
+    int32_t fcMaxY = 0;
+    bool hasCorePx = false;
+    for (int32_t y = vy0; y < vy1; ++y) {
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = vx0; x < vx1; ++x) {
+            if (floodCore[rowOff + static_cast<size_t>(x)]) {
+                if (x < fcMinX) fcMinX = x;
+                if (x > fcMaxX) fcMaxX = x;
+                if (y < fcMinY) fcMinY = y;
+                if (y > fcMaxY) fcMaxY = y;
+                hasCorePx = true;
+            }
+        }
+    }
+    if (!hasCorePx) {
+        out->midX = 0.5f * static_cast<float>(vx0 + vx1);
+        out->midY = 0.5f * static_cast<float>(vy0 + vy1);
+        out->invHalfW = 0.25f;
+        out->invHalfH = 0.25f;
+        return BUBBLE_STATUS_OK;
+    }
+    out->midX = 0.5f * static_cast<float>(fcMinX + fcMaxX);
+    out->midY = 0.5f * static_cast<float>(fcMinY + fcMaxY);
+    out->invHalfW = 1.0f / maxF(4.0f, 0.5f * static_cast<float>(fcMaxX - fcMinX + 1));
+    out->invHalfH = 1.0f / maxF(4.0f, 0.5f * static_cast<float>(fcMaxY - fcMinY + 1));
+
+    // Single extra Euclidean closing EDT (rClose = 5.5 * sRatio) over floodCore.
+    const float rClose = 5.5f * sRatio;
+    const float rCloseSq = rClose * rClose;
+    for (int32_t y = 0; y < size; ++y) {
+        const bool yValid = (y >= vy0 && y < vy1);
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        for (int32_t x = 0; x < size; ++x) {
+            const size_t i = rowOff + static_cast<size_t>(x);
+            const bool inDilClose = yValid && (x >= vx0) && (x < vx1) && (d2F[i] <= rCloseSq);
+            scratchMask[i] = inDilClose ? 0u : 1u;  // notDilClose
+        }
+    }
+    const CancelProbe noCancel{nullptr, nullptr, nullptr, 0};
+    const BubbleStatusC edtSt = computeSquaredEdt2d(scratchMask, size, size, scratchDist2, noCancel);
+    if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+    const float tangMinSq = (2.6f * sRatio) * (2.6f * sRatio);
+    const float tangMaxSq = (9.5f * sRatio) * (9.5f * sRatio);
+    const float valleyMaxSq = (4.8f * sRatio) * (4.8f * sRatio);
+    const float tipMinSq = (3.4f * sRatio) * (3.4f * sRatio);
+    const float shellOuterSq = (2.8f * sRatio) * (2.8f * sRatio);
+    const int32_t gStep = (size >= 360) ? 2 : 1;
+    const size_t gRowStep = static_cast<size_t>(gStep) * w;
+
+    int32_t ringCandPx[16] = {0};
+    int32_t tangEdgePx[16] = {0};
+    int32_t valleyPx[16] = {0};
+    int32_t outSpikeTipPx[16] = {0};
+    int32_t secShellTotal[16] = {0};
+    int32_t secShellDark[16] = {0};
+    int32_t borderShellTotal = 0;
+    int32_t borderShellDark = 0;
+
+    for (int32_t y = vy0; y < vy1; ++y) {
+        const size_t rowOff = static_cast<size_t>(y) * w;
+        const float normY = (static_cast<float>(y) - out->midY) * out->invHalfH;
+        const bool yCanGrad = (y >= vy0 + gStep) && (y + gStep < vy1);
+        const int32_t borderDy = minI32(y - vy0 + 1, vy1 - y);
+        for (int32_t x = vx0; x < vx1; ++x) {
+            const size_t i = rowOff + static_cast<size_t>(x);
+            if (floodCore[i]) continue;
+            if (hasNeckWall && neckBarrierOrNull[i]) continue;
+            const float d2 = d2F[i];
+            if (d2Nbr[i] < d2) continue;
+
+            const float normX = (static_cast<float>(x) - out->midX) * out->invHalfW;
+            const int32_t sec = sector16FromNormDelta(normX, normY);
+            const float pS = probSticker[i];
+            const float pR = hasRimHead ? probRimOrNull[i] : 0.0f;
+            const uint8_t lv = luma[i];
+
+            // Evidence 1: Tangential radial gradient cross product (|L x N| > 1.25 * |L . N|).
+            if (d2 >= tangMinSq && d2 <= tangMaxSq &&
+                pS >= 0.54f && (!hasRimHead || pR >= 0.42f)) {
+                ++ringCandPx[sec];
+                if (yCanGrad && x >= vx0 + gStep && x + gStep < vx1) {
+                    const float lx = static_cast<float>(luma[i + static_cast<size_t>(gStep)]) -
+                                     static_cast<float>(luma[i - static_cast<size_t>(gStep)]);
+                    const float ly = static_cast<float>(luma[i + gRowStep]) -
+                                     static_cast<float>(luma[i - gRowStep]);
+                    if (lx * lx + ly * ly >= 900.0f) {
+                        const float nx = d2F[i + static_cast<size_t>(gStep)] -
+                                         d2F[i - static_cast<size_t>(gStep)];
+                        const float ny = d2F[i + gRowStep] - d2F[i - gRowStep];
+                        const float crossAbs = fabsf(lx * ny - ly * nx);
+                        const float dotAbs = fabsf(lx * nx + ly * ny);
+                        if (crossAbs > 1.25f * dotAbs) {
+                            ++tangEdgePx[sec];
+                        }
+                    }
+                }
+            }
+
+            // Evidence 2: Closed-core V-valleys + outer dark spike tips.
+            const int32_t borderD = minI32(minI32(x - vx0 + 1, vx1 - x), borderDy);
+            const float borderD2 = static_cast<float>(borderD * borderD);
+            const float effCloseD2 = (scratchDist2[i] < borderD2) ? scratchDist2[i] : borderD2;
+            const bool inClosedCore = (!scratchMask[i]) && (effCloseD2 >= rCloseSq);
+            if (inClosedCore && d2 <= valleyMaxSq && lv < 142u && pS >= 0.52f) {
+                ++valleyPx[sec];
+            }
+            if (d2 >= tipMinSq && lv < 142u && pS >= 0.58f && (!hasRimHead || pR >= 0.48f)) {
+                ++outSpikeTipPx[sec];
+            }
+
+            // Architect #1: 1px shojo thin-outline guard — strictly exclude 0 < d2 <= erodeRSq white ring.
+            if (d2 > erodeRSq && d2 <= shellOuterSq) {
+                ++secShellTotal[sec];
+                ++borderShellTotal;
+                if (lv < 165u) {
+                    ++secShellDark[sec];
+                    ++borderShellDark;
+                }
+            }
+        }
+    }
+
+    const int32_t bristleMinPx = roundHalfUp(6.0f * sRatio2);
+    const int32_t valleyMinPx = roundHalfUp(3.0f * sRatio2);
+    const int32_t tipThresh = roundHalfUp(4.0f * sRatio2);
+    const int32_t jaggedTangMinPx = roundHalfUp(3.0f * sRatio2);
+    const int32_t framelessMinShellPx = roundHalfUp(24.0f * sRatio2);
+
+    int32_t framedSectorCount = 0;
+    int32_t bristleSecCount = 0;
+    int32_t valleySecCount = 0;
+    int32_t jaggedSecCount = 0;
+    uint8_t hasJagged[16] = {0};
+
+    for (int32_t s = 0; s < 16; ++s) {
+        if (secShellTotal[s] >= 3 && secShellDark[s] * 100 >= secShellTotal[s] * 22) {
+            ++framedSectorCount;
+        }
+        const bool isBristle =
+            (tangEdgePx[s] >= bristleMinPx) &&
+            (tangEdgePx[s] * 100 >= maxI32(12, ringCandPx[s]) * 14);
+        const bool hasNeighborTip =
+            (outSpikeTipPx[(s + 15) & 15] >= tipThresh) ||
+            (outSpikeTipPx[s] >= tipThresh) ||
+            (outSpikeTipPx[(s + 1) & 15] >= tipThresh);
+        const bool isValley = (valleyPx[s] >= valleyMinPx) && hasNeighborTip;
+        const bool isJagged = isBristle || (isValley && tangEdgePx[s] >= jaggedTangMinPx);
+        hasJagged[s] = isJagged ? 1u : 0u;
+        if (isBristle) ++bristleSecCount;
+        if (isValley) ++valleySecCount;
+        if (isJagged) ++jaggedSecCount;
+    }
+
+    if (bristleSecCount >= 6) {
+        out->mode = BubbleContourMode::RADIAL_BRISTLE;
+    } else if ((valleySecCount >= 3 && jaggedSecCount >= 4) ||
+               (bristleSecCount >= 4 && valleySecCount >= 2)) {
+        out->mode = BubbleContourMode::JAGGED_SPIKY;
+    } else if (framedSectorCount <= 6 &&
+               borderShellTotal >= framelessMinShellPx &&
+               borderShellDark * 100 < borderShellTotal * 32) {
+        out->mode = BubbleContourMode::FRAMELESS_TEXT;
+    } else {
+        out->mode = BubbleContourMode::SMOOTH_CONTOUR;
+    }
+
+    if (out->mode == BubbleContourMode::RADIAL_BRISTLE ||
+        out->mode == BubbleContourMode::JAGGED_SPIKY) {
+        for (int32_t s = 0; s < 16; ++s) {
+            if (hasJagged[s]) {
+                out->sectorAllowSpike[(s + 15) & 15] = 1u;
+                out->sectorAllowSpike[s] = 1u;
+                out->sectorAllowSpike[(s + 1) & 15] = 1u;
+            }
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
 // Synthesizes a smooth rounded-capsule soft envelope [0..1] over [x0..x1, y0..y1].
 static void renderRoundedCapsuleMask256(
     float x0,
@@ -3386,6 +3751,48 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
                 *outSumY = sY;
             };
 
+            // Surgery A: Panel-wide broken-outline cavity leak circuit breaker (shared by R8-a & Step 5).
+            auto isPanelWideCavityLeak = [&](const uint8_t* mask,
+                                             int32_t area,
+                                             int32_t bMinX,
+                                             int32_t bMaxX,
+                                             int32_t bMinY,
+                                             int32_t bMaxY) noexcept -> bool {
+                const int32_t cavBoxW = bMaxX - bMinX + 1;
+                const int32_t cavBoxH = bMaxY - bMinY + 1;
+                const float cavFillRatio =
+                    static_cast<float>(area) / static_cast<float>(maxI32(1, cavBoxW * cavBoxH));
+                int32_t cavPerim = 0;
+                for (int32_t y = bMinY; y <= bMaxY; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = bMinX; x <= bMaxX; ++x) {
+                        const size_t idx = rowOff + static_cast<size_t>(x);
+                        if (!mask[idx]) continue;
+                        const bool isBoundary =
+                            (x == 0 || x == last || y == 0 || y == last) ||
+                            (!mask[idx - 1u] || !mask[idx + 1u] ||
+                             !mask[idx - w] || !mask[idx + w]);
+                        if (isBoundary) ++cavPerim;
+                    }
+                }
+                const float cavCompactness =
+                    (cavPerim > 0)
+                        ? ((4.0f * kPiF * static_cast<float>(area)) /
+                           (static_cast<float>(cavPerim) * static_cast<float>(cavPerim)))
+                        : 0.0f;
+                if (cavBoxW * 100 >= size * 78 && cavBoxH * 100 >= size * 55 && cavFillRatio < 0.52f) {
+                    return true;
+                }
+                if (static_cast<int64_t>(area) * 100 >= static_cast<int64_t>(planeN) * 38 &&
+                    cavCompactness < 0.085f) {
+                    return true;
+                }
+                if (cavCompactness < 0.055f) {
+                    return true;
+                }
+                return false;
+            };
+
             // R7: 8-connected cavity tracing on 1px 4-neighbor pre-eroded whiteCore.
             int32_t areaCore = 0;
             int32_t minX = last, maxX = 0, minY = last, maxY = 0;
@@ -3398,8 +3805,10 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
             if (areaCore >= 1 && areaCore <= maxEnclosedArea &&
                 boxW <= maxEnclosedDim && boxH <= maxEnclosedDim) {
                 OwnedPodBuf<uint8_t> seenBuf;
-                if (seenBuf.alloc(planeN)) {
+                OwnedPodBuf<uint8_t> candMaskBuf;
+                if (seenBuf.alloc(planeN) && candMaskBuf.allocZeroed(planeN)) {
                     uint8_t* seen = seenBuf.data();
+                    uint8_t* candMask = candMaskBuf.data();
                     memcpy(seen, compCore, planeN);
                     const int32_t wx0 = maxI32(0, minX - escapePad);
                     const int32_t wx1 = minI32(last, maxX + escapePad);
@@ -3429,6 +3838,17 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
                                 (pMinY < minY ? 1 : 0) +
                                 (pMaxY > maxY ? 1 : 0);
                             if (sides >= 3 && pArea > bestParentArea) {
+                                // Isolate ONLY the current candidate component in candMask for exact perimeter check.
+                                for (int32_t k = 0; k < pArea; ++k) {
+                                    const uint32_t pk = q[k];
+                                    candMask[static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk))] = 1u;
+                                }
+                                const bool pLeaked = isPanelWideCavityLeak(candMask, pArea, pMinX, pMaxX, pMinY, pMaxY);
+                                for (int32_t k = 0; k < pArea; ++k) {
+                                    const uint32_t pk = q[k];
+                                    candMask[static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk))] = 0u;
+                                }
+                                if (pLeaked) continue;
                                 bestParentArea = pArea;
                                 bestParentSx = px;
                                 bestParentSy = py;
@@ -3444,10 +3864,12 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
                 }
             }
 
-            // 5. Broken-outline leak guard & dark-bubble guard.
+            // 5. Broken-outline leak guard & dark-bubble guard (with Surgery A panel-wide leak circuit breaker).
             const bool spansLR = (minX <= 1 && maxX >= size - 2);
             const bool spansTB = (minY <= 1 && maxY >= size - 2);
-            if (areaCore >= minValidArea && areaCore <= maxValidArea && !spansLR && !spansTB) {
+            if (areaCore >= minValidArea && areaCore <= maxValidArea &&
+                !spansLR && !spansTB &&
+                !isPanelWideCavityLeak(compCore, areaCore, minX, maxX, minY, maxY)) {
                 validCavity = true;
                 // Must use double FP division (forbids 64-bit soft integer div __aeabi_ldivmod on ARMv7).
                 const float meanX = static_cast<float>(static_cast<double>(sumX) / static_cast<double>(areaCore));
@@ -4276,6 +4698,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     // Scaled R7/R9/R4/R5 thresholds (exact v4.4.2 constants at size==256).
     const float erodeRSq = (size == 256) ? 1.25f : (1.12f * sRatio) * (1.12f * sRatio);
     const float whiteRimKeepSq = (size == 256) ? 2.89f : (1.70f * sRatio) * (1.70f * sRatio);
+    const float smoothBlackRimKeepSq = (size == 256) ? 6.76f : (2.60f * sRatio) * (2.60f * sRatio);
     const float blackRimKeepSq = (size == 256) ? 10.24f : (3.20f * sRatio) * (3.20f * sRatio);
     const float darkSpikeReachSq = (16.0f * sRatio) * (16.0f * sRatio);
     const float nonSpikeMaxSq = (6.0f * sRatio) * (6.0f * sRatio);
@@ -4285,6 +4708,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
     const float ringInnerSq = (4.0f * sRatio) * (4.0f * sRatio);
     const float ringOuterSq = (14.0f * sRatio) * (14.0f * sRatio);
     const float foreignKeepMaxDistSq = (4.0f * sRatio) * (4.0f * sRatio);
+    const float smoothExtKeepSq = (0.85f * sRatio) * (0.85f * sRatio);
     const float bristleHaloDistSq = (1.5f * sRatio) * (1.5f * sRatio);
 
     OwnedPodBuf<uint8_t> lumaBuf;
@@ -4338,6 +4762,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
 
     OwnedPodBuf<float> dist2FloodBuf;
     OwnedPodBuf<float> dist2FwcBuf;
+    BubbleContourAnalysis contour{};
     bool barrierFloodSucceeded = false;
 
     if (useLightBarrier) {
@@ -4384,7 +4809,6 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
                         const uint32_t packed = q[head++];
                         const int32_t cx = unpackX(packed);
                         const int32_t cy = unpackY(packed);
-                        const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
                         if (cx < minXComp) minXComp = cx;
                         if (cx > maxXComp) maxXComp = cx;
                         if (cy < minYComp) minYComp = cy;
@@ -4392,36 +4816,23 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
                         if (cx == 0 || cx == last || cy == 0 || cy == last) {
                             touchesBorder = true;
                         }
-                        if (cx > 0) {
-                            const size_t ni = cur - 1u;
-                            if (!bin[ni] || (hasNeckWall && neckBarrier[ni])) touchesExterior = true;
-                            else if (luma[ni] < 142u && !darkVisited[ni]) {
-                                darkVisited[ni] = 1u;
-                                q[tail++] = packXY(cx - 1, cy);
-                            }
-                        }
-                        if (cx < last) {
-                            const size_t ni = cur + 1u;
-                            if (!bin[ni] || (hasNeckWall && neckBarrier[ni])) touchesExterior = true;
-                            else if (luma[ni] < 142u && !darkVisited[ni]) {
-                                darkVisited[ni] = 1u;
-                                q[tail++] = packXY(cx + 1, cy);
-                            }
-                        }
-                        if (cy > 0) {
-                            const size_t ni = cur - w;
-                            if (!bin[ni] || (hasNeckWall && neckBarrier[ni])) touchesExterior = true;
-                            else if (luma[ni] < 142u && !darkVisited[ni]) {
-                                darkVisited[ni] = 1u;
-                                q[tail++] = packXY(cx, cy - 1);
-                            }
-                        }
-                        if (cy < last) {
-                            const size_t ni = cur + w;
-                            if (!bin[ni] || (hasNeckWall && neckBarrier[ni])) touchesExterior = true;
-                            else if (luma[ni] < 142u && !darkVisited[ni]) {
-                                darkVisited[ni] = 1u;
-                                q[tail++] = packXY(cx, cy + 1);
+                        // 8-connected dark tracing keeps 1px curved shojo bubble outlines as a single
+                        // large component (never shattered into tiny pieces and falsely exempted as glyphs).
+                        const int32_t ny0 = cy > 0 ? cy - 1 : 0;
+                        const int32_t ny1 = cy < last ? cy + 1 : last;
+                        const int32_t nx0 = cx > 0 ? cx - 1 : 0;
+                        const int32_t nx1 = cx < last ? cx + 1 : last;
+                        for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                            const size_t rOff = static_cast<size_t>(ny) * w;
+                            for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                                if (nx == cx && ny == cy) continue;
+                                const size_t ni = rOff + static_cast<size_t>(nx);
+                                if (!bin[ni] || (hasNeckWall && neckBarrier[ni])) {
+                                    touchesExterior = true;
+                                } else if (luma[ni] < 142u && !darkVisited[ni]) {
+                                    darkVisited[ni] = 1u;
+                                    q[tail++] = packXY(nx, ny);
+                                }
                             }
                         }
                     }
@@ -4458,40 +4869,23 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         }
 
         if (coreArea >= minCoreArea) {
-            // 4. Base re-dilation of floodCore: 3.20*sRatio for own black rim, 1.70*sRatio for white rim.
+            // 4. Distance from floodCore, neighbor Voronoi fields, and Surgery B contour mode analysis.
             edtSt = computeSquaredEdt2d(floodCore, size, size, dist2FloodBuf.data(), noCancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
             const float* d2F = dist2FloodBuf.data();
 
-            uint8_t* dilatedCore = workBufB.data();
-            for (size_t i = 0u; i < planeN; ++i) {
-                if (!bin[i]) {
-                    dilatedCore[i] = 0u;
-                    continue;
-                }
-                const float d2 = d2F[i];
-                if (luma[i] < 142u) {
-                    dilatedCore[i] = (d2 <= blackRimKeepSq) ? 1u : 0u;
-                } else {
-                    dilatedCore[i] = (d2 <= whiteRimKeepSq) ? 1u : 0u;
-                }
-            }
-
-            // 4b. Build full-image allWhiteEroded -> ownWhiteCore -> foreignWhiteCore -> d2Fwc,
-            //     plus d2Dark, d2Bright72, d2NonSpike, and Guardrail-A isBlackSurround ring check.
             OwnedPodBuf<uint8_t> auxMaskA;
             OwnedPodBuf<uint8_t> auxMaskB;
             OwnedPodBuf<uint8_t> foreignWhiteBuf;
             OwnedPodBuf<float> dist2AuxA;
-            OwnedPodBuf<float> dist2AuxB;
-            OwnedPodBuf<float> dist2AuxC;
+            OwnedPodBuf<float> dist2NbrBinWhite;
             if (!auxMaskA.alloc(planeN) || !auxMaskB.alloc(planeN) ||
                 !foreignWhiteBuf.alloc(planeN) ||
-                !dist2AuxA.alloc(planeN) || !dist2AuxB.alloc(planeN) || !dist2AuxC.alloc(planeN)) {
+                !dist2AuxA.alloc(planeN) || !dist2NbrBinWhite.alloc(planeN)) {
                 return BUBBLE_STATUS_OOM;
             }
 
-            // allWhiteEroded: full-image white (luma >= 142 && !neckBarrier inside valid rect) eroded by erodeRSq
+            // 4a. Build full-image allWhiteEroded -> ownWhiteCore -> foreignWhiteCore -> d2Fwc & d2Nbr.
             uint8_t* notAllWhite = auxMaskA.data();
             for (int32_t y = 0; y < size; ++y) {
                 const bool yValid = (y >= vy0 && y < vy1);
@@ -4511,7 +4905,7 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
                 allWhiteEroded[i] = (!notAllWhite[i] && dist2AuxA.data()[i] >= erodeRSq) ? 1u : 0u;
             }
 
-            // ownWhiteCore: multi-source 8-connected flood of allWhiteEroded seeded from floodCore
+            // ownWhiteCore: multi-source 8-connected flood of allWhiteEroded seeded from floodCore.
             uint8_t* ownWhiteCore = auxMaskA.data();
             memset(ownWhiteCore, 0, planeN);
             {
@@ -4550,150 +4944,277 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
             }
 
             uint8_t* foreignWhiteCore = foreignWhiteBuf.data();
+            for (size_t i = 0u; i < planeN; ++i) {
+                foreignWhiteCore[i] = (allWhiteEroded[i] && !ownWhiteCore[i]) ? 1u : 0u;
+            }
+            // Drop sub-bubble disconnected erosion beads (< minCoreArea, e.g., 1..7px rasterization spots
+            // inside thin radiating white sea-urchin bristles) so they never masquerade as neighbor bubbles
+            // in d2Fwc / d2Nbr Voronoi guards.
+            {
+                uint8_t* fwcVis = auxMaskA.data();
+                memset(fwcVis, 0, planeN);
+                uint32_t* q = queueBuf.data();
+                for (int32_t sy = vy0; sy < vy1; ++sy) {
+                    const size_t sRow = static_cast<size_t>(sy) * w;
+                    for (int32_t sx = vx0; sx < vx1; ++sx) {
+                        const size_t startIdx = sRow + static_cast<size_t>(sx);
+                        if (!foreignWhiteCore[startIdx] || fwcVis[startIdx]) continue;
+                        int32_t head = 0;
+                        int32_t tail = 0;
+                        fwcVis[startIdx] = 1u;
+                        q[tail++] = packXY(sx, sy);
+                        while (head < tail) {
+                            const uint32_t packed = q[head++];
+                            const int32_t cx = unpackX(packed);
+                            const int32_t cy = unpackY(packed);
+                            const int32_t ny0 = cy > vy0 ? cy - 1 : vy0;
+                            const int32_t ny1 = cy + 1 < vy1 ? cy + 1 : vy1 - 1;
+                            const int32_t nx0 = cx > vx0 ? cx - 1 : vx0;
+                            const int32_t nx1 = cx + 1 < vx1 ? cx + 1 : vx1 - 1;
+                            for (int32_t ny = ny0; ny <= ny1; ++ny) {
+                                const size_t rOff = static_cast<size_t>(ny) * w;
+                                for (int32_t nx = nx0; nx <= nx1; ++nx) {
+                                    const size_t ni = rOff + static_cast<size_t>(nx);
+                                    if (foreignWhiteCore[ni] && !fwcVis[ni]) {
+                                        fwcVis[ni] = 1u;
+                                        q[tail++] = packXY(nx, ny);
+                                    }
+                                }
+                            }
+                        }
+                        if (tail < minCoreArea) {
+                            for (int32_t k = 0; k < tail; ++k) {
+                                const uint32_t pk = q[k];
+                                foreignWhiteCore[static_cast<size_t>(unpackY(pk)) * w + static_cast<size_t>(unpackX(pk))] = 0u;
+                            }
+                        }
+                    }
+                }
+            }
             uint8_t* neighborBinWhite = auxMaskA.data();  // reuse auxMaskA
             for (size_t i = 0u; i < planeN; ++i) {
-                const uint8_t fwc = (allWhiteEroded[i] && !ownWhiteCore[i]) ? 1u : 0u;
-                foreignWhiteCore[i] = fwc;
-                neighborBinWhite[i] = (fwc && bin[i]) ? 1u : 0u;
+                neighborBinWhite[i] = (foreignWhiteCore[i] && bin[i]) ? 1u : 0u;
             }
             edtSt = computeSquaredEdt2d(foreignWhiteCore, size, size, dist2FwcBuf.data(), noCancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
             const float* d2Fwc = dist2FwcBuf.data();
 
-            // Distance to neighbor bubble cavities that model activated on (blocks allowDarkSpike from crawling onto neighbor bubble outline)
-            OwnedPodBuf<float> dist2NbrBinWhite;
-            if (!dist2NbrBinWhite.alloc(planeN)) return BUBBLE_STATUS_OOM;
             edtSt = computeSquaredEdt2d(neighborBinWhite, size, size, dist2NbrBinWhite.data(), noCancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
-
-            // Guardrail A: Measure dark ratio (luma < 68) in [4*sRatio .. 14*sRatio] ring around base dilatedCore,
-            // excluding neighbor bubble cavities (foreignWhiteCore && bin) while keeping open page/panel background!
-            edtSt = computeSquaredEdt2d(dilatedCore, size, size, dist2AuxA.data(), noCancel);
-            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
-            int32_t ringTotal = 0;
-            int32_t ringBlack = 0;
-            for (int32_t y = vy0; y < vy1; ++y) {
-                const size_t rowOff = static_cast<size_t>(y) * w;
-                for (int32_t x = vx0; x < vx1; ++x) {
-                    const size_t i = rowOff + static_cast<size_t>(x);
-                    const float d2 = dist2AuxA.data()[i];
-                    if (d2 >= ringInnerSq && d2 <= ringOuterSq) {
-                        if (foreignWhiteCore[i] && bin[i]) continue;
-                        ++ringTotal;
-                        if (luma[i] < 68u) ++ringBlack;
-                    }
-                }
-            }
-            const bool isBlackSurround =
-                (ringTotal >= 16) && (static_cast<int64_t>(ringBlack) * 100 >= static_cast<int64_t>(ringTotal) * 45);
-
-            // Compute d2Dark (luma < 142), d2Bright72 (luma >= 72), and d2NonSpike (luma >= 142 || !bin).
-            uint8_t* tmpSeed = auxMaskA.data();
-            for (int32_t y = 0; y < size; ++y) {
-                const bool yValid = (y >= vy0 && y < vy1);
-                const size_t rowOff = static_cast<size_t>(y) * w;
-                for (int32_t x = 0; x < size; ++x) {
-                    const size_t i = rowOff + static_cast<size_t>(x);
-                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] < 142u) ? 1u : 0u;
-                }
-            }
-            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxA.data(), noCancel);  // d2Dark
-            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
-
-            for (int32_t y = 0; y < size; ++y) {
-                const bool yValid = (y >= vy0 && y < vy1);
-                const size_t rowOff = static_cast<size_t>(y) * w;
-                for (int32_t x = 0; x < size; ++x) {
-                    const size_t i = rowOff + static_cast<size_t>(x);
-                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 72u) ? 1u : 0u;
-                }
-            }
-            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxB.data(), noCancel);  // d2Bright72
-            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
-
-            for (int32_t y = 0; y < size; ++y) {
-                const bool yValid = (y >= vy0 && y < vy1);
-                const size_t rowOff = static_cast<size_t>(y) * w;
-                for (int32_t x = 0; x < size; ++x) {
-                    const size_t i = rowOff + static_cast<size_t>(x);
-                    tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && (luma[i] >= 142u || !bin[i])) ? 1u : 0u;
-                }
-            }
-            edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxC.data(), noCancel);  // d2NonSpike
-            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
-
-            const float* d2Dark = dist2AuxA.data();
-            const float* d2Bright72 = dist2AuxB.data();
-            const float* d2NonSpike = dist2AuxC.data();
             const float* d2Nbr = dist2NbrBinWhite.data();
 
-            // 4c. Build geodesic extendable mask (allowDarkSpike || allowBlackBgBristle) and run 4-neighbor BFS from dilatedCore.
-            uint8_t* extendable = auxMaskB.data();
-            memset(extendable, 0, planeN);
-            uint32_t* q = queueBuf.data();
-            int32_t head = 0;
-            int32_t tail = 0;
+            // 4b. Surgery B: 16-sector geometric contour classification (reuses auxMaskA & dist2AuxA).
+            edtSt = analyzeBubbleContourMode(
+                floodCore,
+                d2F,
+                d2Nbr,
+                luma,
+                outCleanedProb,
+                hasRimHead ? rimClean : nullptr,
+                hasNeckWall ? neckBarrier : nullptr,
+                size,
+                vx0,
+                vy0,
+                vx1,
+                vy1,
+                erodeRSq,
+                auxMaskA.data(),
+                dist2AuxA.data(),
+                &contour);
+            if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-            for (int32_t y = vy0; y < vy1; ++y) {
-                const size_t rowOff = static_cast<size_t>(y) * w;
-                for (int32_t x = vx0; x < vx1; ++x) {
-                    const size_t i = rowOff + static_cast<size_t>(x);
-                    if (dilatedCore[i]) {
-                        q[tail++] = packXY(x, y);
-                        continue;
+            // 4c. Surgery C: Geodesic 4-connected dark-rim dilation seeded from white core + white rim.
+            //     FRAMELESS_TEXT skips dark-rim expansion entirely; smooth sectors cap at smoothBlackRimKeepSq.
+            uint8_t* dilatedCore = workBufB.data();
+            memset(dilatedCore, 0, planeN);
+            {
+                uint32_t* q = queueBuf.data();
+                int32_t head = 0;
+                int32_t tail = 0;
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = vx0; x < vx1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (bin[i] && !(hasNeckWall && neckBarrier[i]) &&
+                            (floodCore[i] || (luma[i] >= 142u && d2F[i] <= whiteRimKeepSq))) {
+                            dilatedCore[i] = 1u;
+                            q[tail++] = packXY(x, y);
+                        }
                     }
-                    if (hasNeckWall && neckBarrier[i]) continue;
-                    const float pS = outCleanedProb[i];
-                    if (pS < 0.55f) continue;
-                    const float pR = hasRimHead ? rimClean[i] : 0.0f;
-
-                    const bool notNeighborOutline = !(d2Nbr[i] <= blackRimKeepSq && d2Nbr[i] < d2F[i]);
-                    const bool allowDarkSpike =
-                        (!hasRimHead || pR >= 0.35f) &&
-                        (luma[i] < 142u) &&
-                        (d2F[i] <= darkSpikeReachSq) &&
-                        (d2NonSpike[i] <= nonSpikeMaxSq) &&
-                        notNeighborOutline;
-
-                    const bool bristleGate = isBlackSurround || (hasRimHead && pR >= 0.55f);
-                    const bool allowBlackBgBristle =
-                        bristleGate &&
-                        (d2F[i] <= bristleReachSq) &&
-                        (d2Fwc[i] > foreignGuardSq) &&
-                        ((luma[i] >= 142u && d2Dark[i] <= bristleEdgeDistSq) ||
-                         (luma[i] < 142u && d2Bright72[i] <= bristleEdgeDistSq));
-
-                    if (allowDarkSpike || allowBlackBgBristle) {
-                        extendable[i] = 1u;
+                }
+                if (contour.mode != BubbleContourMode::FRAMELESS_TEXT) {
+                    auto tryExpandDark = [&](int32_t nx, int32_t ny) noexcept {
+                        const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                        if (dilatedCore[ni]) return;
+                        if (!bin[ni] || luma[ni] >= 142u) return;
+                        if (hasNeckWall && neckBarrier[ni]) return;
+                        if (d2Nbr[ni] < d2F[ni]) return;
+                        const int32_t sec = sector16FromNormDelta(
+                            (static_cast<float>(nx) - contour.midX) * contour.invHalfW,
+                            (static_cast<float>(ny) - contour.midY) * contour.invHalfH);
+                        const float maxD2 = contour.sectorAllowSpike[sec] ? blackRimKeepSq : smoothBlackRimKeepSq;
+                        if (d2F[ni] <= maxD2) {
+                            dilatedCore[ni] = 1u;
+                            q[tail++] = packXY(nx, ny);
+                        }
+                    };
+                    while (head < tail) {
+                        const uint32_t packed = q[head++];
+                        const int32_t cx = unpackX(packed);
+                        const int32_t cy = unpackY(packed);
+                        if (cx > vx0) tryExpandDark(cx - 1, cy);
+                        if (cx + 1 < vx1) tryExpandDark(cx + 1, cy);
+                        if (cy > vy0) tryExpandDark(cx, cy - 1);
+                        if (cy + 1 < vy1) tryExpandDark(cx, cy + 1);
                     }
                 }
             }
 
-            while (head < tail) {
-                const uint32_t packed = q[head++];
-                const int32_t cx = unpackX(packed);
-                const int32_t cy = unpackY(packed);
-                const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
-                if (cx > vx0 && !dilatedCore[cur - 1u] && extendable[cur - 1u]) {
-                    dilatedCore[cur - 1u] = 1u;
-                    q[tail++] = packXY(cx - 1, cy);
+            // 4d. Surgery C: Step 4c dark-spike / radial-bristle extension strictly locked to
+            //     JAGGED_SPIKY / RADIAL_BRISTLE and active sectorAllowSpike[sec] with Voronoi guard.
+            const bool isSpikyOrBristle =
+                (contour.mode == BubbleContourMode::JAGGED_SPIKY) ||
+                (contour.mode == BubbleContourMode::RADIAL_BRISTLE);
+            if (isSpikyOrBristle) {
+                OwnedPodBuf<float> dist2AuxB;
+                OwnedPodBuf<float> dist2AuxC;
+                if (!dist2AuxB.alloc(planeN) || !dist2AuxC.alloc(planeN)) {
+                    return BUBBLE_STATUS_OOM;
                 }
-                if (cx + 1 < vx1 && !dilatedCore[cur + 1u] && extendable[cur + 1u]) {
-                    dilatedCore[cur + 1u] = 1u;
-                    q[tail++] = packXY(cx + 1, cy);
+
+                // Guardrail A: Measure dark ratio (luma < 68) in [4*sRatio .. 14*sRatio] ring around new dilatedCore.
+                edtSt = computeSquaredEdt2d(dilatedCore, size, size, dist2AuxA.data(), noCancel);
+                if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+                int32_t ringTotal = 0;
+                int32_t ringBlack = 0;
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = vx0; x < vx1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        const float d2 = dist2AuxA.data()[i];
+                        if (d2 >= ringInnerSq && d2 <= ringOuterSq) {
+                            if (foreignWhiteCore[i] && bin[i]) continue;
+                            ++ringTotal;
+                            if (luma[i] < 68u) ++ringBlack;
+                        }
+                    }
                 }
-                if (cy > vy0 && !dilatedCore[cur - w] && extendable[cur - w]) {
-                    dilatedCore[cur - w] = 1u;
-                    q[tail++] = packXY(cx, cy - 1);
+                const bool isBlackSurround =
+                    (ringTotal >= 16) && (static_cast<int64_t>(ringBlack) * 100 >= static_cast<int64_t>(ringTotal) * 45);
+
+                // Compute d2Dark (luma < 142), d2Bright72 (luma >= 72), and d2NonSpike (luma >= 142 || !bin).
+                uint8_t* tmpSeed = auxMaskA.data();
+                for (int32_t y = 0; y < size; ++y) {
+                    const bool yValid = (y >= vy0 && y < vy1);
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] < 142u) ? 1u : 0u;
+                    }
                 }
-                if (cy + 1 < vy1 && !dilatedCore[cur + w] && extendable[cur + w]) {
-                    dilatedCore[cur + w] = 1u;
-                    q[tail++] = packXY(cx, cy + 1);
+                edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxA.data(), noCancel);  // d2Dark
+                if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+                for (int32_t y = 0; y < size; ++y) {
+                    const bool yValid = (y >= vy0 && y < vy1);
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && luma[i] >= 72u) ? 1u : 0u;
+                    }
+                }
+                edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxB.data(), noCancel);  // d2Bright72
+                if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+                for (int32_t y = 0; y < size; ++y) {
+                    const bool yValid = (y >= vy0 && y < vy1);
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    for (int32_t x = 0; x < size; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        tmpSeed[i] = (yValid && x >= vx0 && x < vx1 && (luma[i] >= 142u || !bin[i])) ? 1u : 0u;
+                    }
+                }
+                edtSt = computeSquaredEdt2d(tmpSeed, size, size, dist2AuxC.data(), noCancel);  // d2NonSpike
+                if (edtSt != BUBBLE_STATUS_OK) return edtSt;
+
+                const float* d2Dark = dist2AuxA.data();
+                const float* d2Bright72 = dist2AuxB.data();
+                const float* d2NonSpike = dist2AuxC.data();
+
+                uint8_t* extendable = auxMaskB.data();
+                memset(extendable, 0, planeN);
+                uint32_t* q = queueBuf.data();
+                int32_t head = 0;
+                int32_t tail = 0;
+
+                for (int32_t y = vy0; y < vy1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * w;
+                    const float normY = (static_cast<float>(y) - contour.midY) * contour.invHalfH;
+                    for (int32_t x = vx0; x < vx1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (dilatedCore[i]) {
+                            q[tail++] = packXY(x, y);
+                            continue;
+                        }
+                        if (hasNeckWall && neckBarrier[i]) continue;
+                        if (d2Nbr[i] < d2F[i]) continue;
+                        const float pS = outCleanedProb[i];
+                        if (pS < 0.55f) continue;
+
+                        const int32_t sec = sector16FromNormDelta(
+                            (static_cast<float>(x) - contour.midX) * contour.invHalfW, normY);
+                        if (!contour.sectorAllowSpike[sec]) continue;
+
+                        const float pR = hasRimHead ? rimClean[i] : 0.0f;
+                        const bool allowDarkSpike =
+                            (!hasRimHead || pR >= 0.38f) &&
+                            (luma[i] < 142u) &&
+                            (d2F[i] <= darkSpikeReachSq) &&
+                            (d2NonSpike[i] <= nonSpikeMaxSq);
+
+                        const bool bristleGate =
+                            (contour.mode == BubbleContourMode::RADIAL_BRISTLE) &&
+                            (isBlackSurround || (hasRimHead && pR >= 0.58f));
+                        const bool allowBlackBgBristle =
+                            bristleGate &&
+                            (d2F[i] <= bristleReachSq) &&
+                            (d2Fwc[i] > foreignGuardSq) &&
+                            ((luma[i] >= 142u && d2Dark[i] <= bristleEdgeDistSq) ||
+                             (luma[i] < 142u && d2Bright72[i] <= bristleEdgeDistSq));
+
+                        if (allowDarkSpike || allowBlackBgBristle) {
+                            extendable[i] = 1u;
+                        }
+                    }
+                }
+
+                while (head < tail) {
+                    const uint32_t packed = q[head++];
+                    const int32_t cx = unpackX(packed);
+                    const int32_t cy = unpackY(packed);
+                    const size_t cur = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+                    if (cx > vx0 && !dilatedCore[cur - 1u] && extendable[cur - 1u]) {
+                        dilatedCore[cur - 1u] = 1u;
+                        q[tail++] = packXY(cx - 1, cy);
+                    }
+                    if (cx + 1 < vx1 && !dilatedCore[cur + 1u] && extendable[cur + 1u]) {
+                        dilatedCore[cur + 1u] = 1u;
+                        q[tail++] = packXY(cx + 1, cy);
+                    }
+                    if (cy > vy0 && !dilatedCore[cur - w] && extendable[cur - w]) {
+                        dilatedCore[cur - w] = 1u;
+                        q[tail++] = packXY(cx, cy - 1);
+                    }
+                    if (cy + 1 < vy1 && !dilatedCore[cur + w] && extendable[cur + w]) {
+                        dilatedCore[cur + w] = 1u;
+                        q[tail++] = packXY(cx, cy + 1);
+                    }
                 }
             }
 
-            // Fill enclosed internal text holes without merging exterior.
-            fillHolesSq(dilatedCore, size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+            // Fill bounded enclosed internal text holes (with >= 0.75f kanji interior prob floor).
+            fillBoundedBubbleHolesSq(
+                dilatedCore, size, outCleanedProb, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
             barrierFloodSucceeded = true;
         } else {
             // Screen-tone / gray halftone thought-bubble fallback.
@@ -4717,7 +5238,8 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
             if (rawMeanProb < 0.72f) {
                 return BUBBLE_STATUS_NOT_FOUND;
             }
-            fillHolesSq(workBufB.data(), size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+            fillBoundedBubbleHolesSq(
+                workBufB.data(), size, outCleanedProb, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
             barrierFloodSucceeded = false;
         }
     } else {
@@ -4731,7 +5253,8 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         if (compArea < minCoreArea) {
             return BUBBLE_STATUS_NOT_FOUND;
         }
-        fillHolesSq(workBufB.data(), size, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
+        fillBoundedBubbleHolesSq(
+            workBufB.data(), size, outCleanedProb, keepFilledBuf.data(), workBufA.data(), queueBuf.data());
     }
 
     zeroU8OutsideRect(keepFilledBuf.data(), size, size, vx0, vy0, vx1, vy1);
@@ -4870,7 +5393,11 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         }
     }
 
-    // 6. Foreign neighbor suppression (cleanedProb + synchronized cleanedRim).
+    // 6. Foreign neighbor suppression + Surgery C external dark halo tightening & zero-ABI rim semantic encoding.
+    const bool isSpikyOrBristleFinal =
+        barrierFloodSucceeded &&
+        ((contour.mode == BubbleContourMode::JAGGED_SPIKY) ||
+         (contour.mode == BubbleContourMode::RADIAL_BRISTLE));
     if (suppressForeign) {
         OwnedPodBuf<float> dist2Keep;
         if (!dist2Keep.alloc(planeN)) {
@@ -4885,17 +5412,65 @@ BubbleStatusC extractTightBubbleBoundsWithBarrierV4(
         const float* d2Flood = barrierFloodSucceeded ? dist2FloodBuf.data() : nullptr;
         const float* d2Fwc = barrierFloodSucceeded ? dist2FwcBuf.data() : nullptr;
         const float rimAttenSq = (2.0f * sRatio) * (2.0f * sRatio);
-        for (size_t i = 0u; i < planeN; ++i) {
-            if (keepFilled[i]) continue;
-            const float d2k = dist2Keep.data()[i];
-            const bool suppressWhite =
-                (luma != nullptr && luma[i] >= 142u &&
-                 (d2Fwc[i] <= foreignGuardSq ? (d2Flood[i] > whiteRimKeepSq) : (d2k > bristleHaloDistSq)));
-            if (d2k > foreignKeepMaxDistSq || suppressWhite) {
-                outCleanedProb[i] = 0.0f;
-                if (outCleanedRimOrNull) outCleanedRimOrNull[i] = 0.0f;
-            } else if (outCleanedRimOrNull && d2k > rimAttenSq) {
-                outCleanedRimOrNull[i] = 0.0f;
+        for (int32_t y = 0; y < size; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            const float normY = (static_cast<float>(y) - contour.midY) * contour.invHalfH;
+            for (int32_t x = 0; x < size; ++x) {
+                const size_t i = rowOff + static_cast<size_t>(x);
+                if (keepFilled[i]) continue;
+                bool activeSpikeSec = false;
+                if (isSpikyOrBristleFinal) {
+                    const int32_t sec = sector16FromNormDelta(
+                        (static_cast<float>(x) - contour.midX) * contour.invHalfW, normY);
+                    activeSpikeSec = (contour.sectorAllowSpike[sec] != 0u);
+                }
+                const float d2k = dist2Keep.data()[i];
+                const float maxExtKeepSq = activeSpikeSec ? foreignKeepMaxDistSq : smoothExtKeepSq;
+                const bool suppressWhite =
+                    (luma != nullptr && luma[i] >= 142u &&
+                     (d2Fwc[i] <= foreignGuardSq ? (d2Flood[i] > whiteRimKeepSq) : (d2k > bristleHaloDistSq)));
+                if (d2k > maxExtKeepSq || suppressWhite) {
+                    outCleanedProb[i] = 0.0f;
+                    if (outCleanedRimOrNull) outCleanedRimOrNull[i] = 0.0f;
+                } else if (outCleanedRimOrNull) {
+                    if (!activeSpikeSec || d2k > rimAttenSq) {
+                        outCleanedRimOrNull[i] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero-ABI cross-stage rim semantic encoding on foreground pixels:
+    //   FRAMELESS_TEXT        -> 0.0f
+    //   Smooth sectors        -> capped <= 0.52f (prevents Stage-4 >= 0.65f long-spike unlock)
+    //   Active spike sectors  -> dark pixels beyond smoothBlackRimKeepSq with rim >= 0.38f lifted >= 0.72f
+    if (barrierFloodSucceeded && outCleanedRimOrNull != nullptr) {
+        const uint8_t* luma = lumaBuf.data();
+        const float* d2Flood = dist2FloodBuf.data();
+        for (int32_t y = vy0; y < vy1; ++y) {
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            const float normY = (static_cast<float>(y) - contour.midY) * contour.invHalfH;
+            for (int32_t x = vx0; x < vx1; ++x) {
+                const size_t i = rowOff + static_cast<size_t>(x);
+                if (!keepFilled[i]) continue;
+                if (contour.mode == BubbleContourMode::FRAMELESS_TEXT) {
+                    outCleanedRimOrNull[i] = 0.0f;
+                } else {
+                    const int32_t sec = sector16FromNormDelta(
+                        (static_cast<float>(x) - contour.midX) * contour.invHalfW, normY);
+                    if (!isSpikyOrBristleFinal || !contour.sectorAllowSpike[sec]) {
+                        if (outCleanedRimOrNull[i] > 0.52f) {
+                            outCleanedRimOrNull[i] = 0.52f;
+                        }
+                    } else if (luma[i] < 142u &&
+                               d2Flood[i] > smoothBlackRimKeepSq &&
+                               outCleanedRimOrNull[i] >= 0.38f) {
+                        if (outCleanedRimOrNull[i] < 0.72f) {
+                            outCleanedRimOrNull[i] = 0.72f;
+                        }
+                    }
+                }
             }
         }
     }
@@ -5094,10 +5669,12 @@ BubbleStatusC refineStickerAlphaStage4Dual(
 
             // Guardrail B-2: Dual-head equal-luminance black-background rim foreground floor (`fgFloor`)
             // injected BEFORE shaveExternalDarkSpikes so black-on-black bubble rims never wash out.
+            // Surgery D: For smooth rims (< 0.65f), restrict fgFloor to dark pixels (guideLuma01 < 0.58f).
             if (upsampledRimOrNull != nullptr) {
                 for (size_t i = 0u; i < n; ++i) {
                     if (upsampledPOrNull[i] >= 0.56f &&
                         upsampledRimOrNull[i] >= 0.45f &&
+                        (upsampledRimOrNull[i] >= 0.65f || guideLuma01[i] < 0.58f) &&
                         d2NonDark[i] <= maxHalfThickSq) {
                         const float t = clampF((upsampledPOrNull[i] - 0.56f) * 3.2f, 0.0f, 1.0f);
                         const uint8_t fgFloor = roundClampU8(t * 255.0f);
@@ -5109,9 +5686,9 @@ BubbleStatusC refineStickerAlphaStage4Dual(
             }
         }
 
-        // Step 1 (R10): White-core distance-anchored shaving of external dark hair/sofa/panel spikes,
-        // dynamically protecting thin high-confidence bubble spikes up to maxSpikePx while keeping
-        // thick/foreign dark hair shaved tightly to maxRimBase.
+        // Step 1 (R10 + Surgery D): White-core distance-anchored shaving of external dark hair/sofa/panel spikes,
+        // measuring adaptive stroke width p65 on clean bright-exterior boundaries and requiring
+        // upsampledRimOrNull >= 0.65f to unlock maxSpikePx.
         OwnedPodBuf<uint8_t> whiteCore;
         if (!whiteCore.alloc(n)) return BUBBLE_STATUS_OOM;
 
@@ -5136,9 +5713,50 @@ BubbleStatusC refineStickerAlphaStage4Dual(
             BubbleStatusC edtSt = computeSquaredEdt2d(whiteCore.data(), width, height, dist2Buf.data(), cancel);
             if (edtSt != BUBBLE_STATUS_OK) return edtSt;
 
-            const float maxRimBase = clampF(0.013f * maxDim, 4.5f, 8.5f);
+            const float geomDim = sqrtf(static_cast<float>(width) * static_cast<float>(height));
+            float maxRimBase = clampF(0.014f * geomDim, 4.0f, 6.8f);
+            if (width >= 3 && height >= 3) {
+                int32_t hist[37] = {0};
+                int32_t sampleCount = 0;
+                const size_t wU = static_cast<size_t>(width);
+                const float* d2Arr = dist2Buf.data();
+                for (int32_t y = 1; y < height - 1; ++y) {
+                    const size_t rowOff = static_cast<size_t>(y) * wU;
+                    for (int32_t x = 1; x < width - 1; ++x) {
+                        const size_t i = rowOff + static_cast<size_t>(x);
+                        if (inOutAlphaU8[i] < 96u || guideLuma01[i] >= 0.55f) continue;
+                        const float d2 = d2Arr[i];
+                        if (!(d2 > 0.0f && d2 <= 81.0f)) continue;
+                        const bool hasCleanBrightExt =
+                            (inOutAlphaU8[i - 1u] < 80u && guideLuma01[i - 1u] >= 0.62f) ||
+                            (inOutAlphaU8[i + 1u] < 80u && guideLuma01[i + 1u] >= 0.62f) ||
+                            (inOutAlphaU8[i - wU] < 80u && guideLuma01[i - wU] >= 0.62f) ||
+                            (inOutAlphaU8[i + wU] < 80u && guideLuma01[i + wU] >= 0.62f);
+                        if (hasCleanBrightExt) {
+                            const float dist = sqrtf(d2);
+                            const int32_t bin = clampI32(static_cast<int32_t>(dist * 4.0f + 0.5f), 0, 36);
+                            ++hist[bin];
+                            ++sampleCount;
+                        }
+                    }
+                }
+                if (sampleCount >= 24) {
+                    const int32_t target = (sampleCount * 65 + 99) / 100;
+                    int32_t acc = 0;
+                    int32_t p65Bin = 0;
+                    for (int32_t b = 0; b < 37; ++b) {
+                        acc += hist[b];
+                        if (acc >= target) {
+                            p65Bin = b;
+                            break;
+                        }
+                    }
+                    const float p65Px = static_cast<float>(p65Bin) * 0.25f;
+                    maxRimBase = clampF(p65Px + 1.25f, 3.8f, 7.2f);
+                }
+            }
             const float maxSpikePx = clampF(0.070f * maxDim, 18.0f, 48.0f);
-            const float featherPx = 2.0f;
+            const float featherPx = 1.5f;
 
             for (size_t i = 0u; i < n; ++i) {
                 const uint8_t a = inOutAlphaU8[i];
@@ -5146,10 +5764,11 @@ BubbleStatusC refineStickerAlphaStage4Dual(
                 if (guideLuma01[i] < 0.58f) {
                     float effMaxRim = maxRimBase;
                     if (upsampledPOrNull != nullptr &&
-                        d2NonDark != nullptr &&
-                        d2NonDark[i] <= maxHalfThickSq &&
+                        upsampledRimOrNull != nullptr &&
+                        upsampledRimOrNull[i] >= 0.65f &&
                         upsampledPOrNull[i] >= 0.58f &&
-                        (upsampledRimOrNull == nullptr || upsampledRimOrNull[i] >= 0.35f)) {
+                        d2NonDark != nullptr &&
+                        d2NonDark[i] <= maxHalfThickSq) {
                         const float tProb = clampF((upsampledPOrNull[i] - 0.58f) * (1.0f / 0.32f), 0.0f, 1.0f);
                         effMaxRim = maxRimBase + (maxSpikePx - maxRimBase) * tProb;
                     }
@@ -5237,6 +5856,7 @@ BubbleStatusC refineStickerAlphaStage4Dual(
                 !ext[idx + 1u] &&
                 !ext[idx - w] &&
                 !ext[idx + w]) {
+                if (upsampledPOrNull != nullptr && upsampledPOrNull[idx] < 0.35f) continue;
                 inOutAlphaU8[idx] = 255u;
             }
         }

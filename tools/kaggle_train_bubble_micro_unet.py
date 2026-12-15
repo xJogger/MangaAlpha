@@ -317,6 +317,67 @@ def parse_channels_csv(spec_str: str) -> Tuple[int, int, int, int, int]:
 # 0b. Channel-4 v3: Resolution-Invariant Hybrid Cavity Prior + 8-Conn + R8-a
 # ------------------------------------------------------------------------------
 
+def _is_panel_wide_cavity_leak(
+    comp_mask: np.ndarray,
+    area: int,
+    min_x: int,
+    max_x: int,
+    min_y: int,
+    max_y: int,
+    S: int,
+) -> bool:
+    """
+    Surgery A: Panel-wide broken-outline cavity leak circuit breaker.
+    Bit-exact parity with C++17 `isPanelWideCavityLeak` in `bubbleBuildMicroUNetInputRgbaV4`.
+    """
+    cav_box_w = max_x - min_x + 1
+    cav_box_h = max_y - min_y + 1
+    cav_fill_ratio = float(np.float32(area) / np.float32(max(1, cav_box_w * cav_box_h)))
+
+    sub = comp_mask[min_y : max_y + 1, min_x : max_x + 1] != 0
+    left_zero = np.ones_like(sub, dtype=bool)
+    if min_x > 0:
+        left_zero[:, 0] = comp_mask[min_y : max_y + 1, min_x - 1] == 0
+    if cav_box_w > 1:
+        left_zero[:, 1:] = ~sub[:, :-1]
+
+    right_zero = np.ones_like(sub, dtype=bool)
+    if max_x + 1 < S:
+        right_zero[:, -1] = comp_mask[min_y : max_y + 1, max_x + 1] == 0
+    if cav_box_w > 1:
+        right_zero[:, :-1] = ~sub[:, 1:]
+
+    up_zero = np.ones_like(sub, dtype=bool)
+    if min_y > 0:
+        up_zero[0, :] = comp_mask[min_y - 1, min_x : max_x + 1] == 0
+    if cav_box_h > 1:
+        up_zero[1:, :] = ~sub[:-1, :]
+
+    down_zero = np.ones_like(sub, dtype=bool)
+    if max_y + 1 < S:
+        down_zero[-1, :] = comp_mask[max_y + 1, min_x : max_x + 1] == 0
+    if cav_box_h > 1:
+        down_zero[:-1, :] = ~sub[1:, :]
+
+    cav_perim = int((sub & (left_zero | right_zero | up_zero | down_zero)).sum())
+    if cav_perim > 0:
+        pi_f = np.float32(3.14159265358979323846)
+        area_f = np.float32(area)
+        perim_f = np.float32(cav_perim)
+        cav_compactness = float((np.float32(4.0) * pi_f * area_f) / (perim_f * perim_f))
+    else:
+        cav_compactness = 0.0
+
+    plane_n = S * S
+    if cav_box_w * 100 >= S * 78 and cav_box_h * 100 >= S * 55 and cav_fill_ratio < float(np.float32(0.52)):
+        return True
+    if area * 100 >= plane_n * 38 and cav_compactness < float(np.float32(0.085)):
+        return True
+    if cav_compactness < float(np.float32(0.055)):
+        return True
+    return False
+
+
 def compute_hybrid_cavity_tap_map(
     rgb: np.ndarray,
     tx: float,
@@ -462,6 +523,9 @@ def compute_hybrid_cavity_tap_map(
                         + int(p_max_y > max_y)
                     )
                     if surround_sides >= 3 and p_area > best_parent_area:
+                        cand_mask = (labels == cand).astype(np.uint8)
+                        if _is_panel_wide_cavity_leak(cand_mask, p_area, p_min_x, p_max_x, p_min_y, p_max_y, S):
+                            continue
                         best_parent_area = p_area
                         best_parent_lbl = cand
 
@@ -479,20 +543,21 @@ def compute_hybrid_cavity_tap_map(
                 spans_tb = (min_y <= 1 and max_y >= S - 2)
                 if not spans_lr and not spans_tb:
                     comp_core = (labels == lbl).astype(np.uint8)
-                    ys, xs = np.where(comp_core > 0)
-                    valid_cavity = True
-                    sum_x = int(xs.sum())
-                    sum_y = int(ys.sum())
-                    mean_x = np.float32(float(sum_x) / float(area_core))
-                    mean_y = np.float32(float(sum_y) / float(area_core))
-                    cx_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * tx_f + np.float32(CAV_PULL_ALPHA) * mean_x)
-                    cy_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * ty_f + np.float32(CAV_PULL_ALPHA) * mean_y)
-                    cav_hint = cv2.dilate(
-                        comp_core,
-                        get_square_ones_kernel(dil_r),
-                        borderType=cv2.BORDER_CONSTANT,
-                        borderValue=0,
-                    )
+                    if not _is_panel_wide_cavity_leak(comp_core, area_core, min_x, max_x, min_y, max_y, S):
+                        ys, xs = np.where(comp_core > 0)
+                        valid_cavity = True
+                        sum_x = int(xs.sum())
+                        sum_y = int(ys.sum())
+                        mean_x = np.float32(float(sum_x) / float(area_core))
+                        mean_y = np.float32(float(sum_y) / float(area_core))
+                        cx_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * tx_f + np.float32(CAV_PULL_ALPHA) * mean_x)
+                        cy_eff = np.float32(np.float32(1.0 - CAV_PULL_ALPHA) * ty_f + np.float32(CAV_PULL_ALPHA) * mean_y)
+                        cav_hint = cv2.dilate(
+                            comp_core,
+                            get_square_ones_kernel(dil_r),
+                            borderType=cv2.BORDER_CONSTANT,
+                            borderValue=0,
+                        )
 
     dx_t = gx - tx_f
     dy_t = gy - ty_f
@@ -4920,6 +4985,58 @@ def verify_ch4_v3_8conn_and_r8a_for_size(S: int) -> None:
     )
     assert valid_s is True and esc_side is False, f"S={S}: adjacent neighbor bubble falsely triggered R8-a escape!"
     assert cav_s[big_c[1], big_c[0]] == 0, f"S={S}: cavHint leaked into adjacent non-surrounding big bubble!"
+
+    # 5. Surgery A: Broken-outline small bubble leaking into [14..S-15] panel corridor -> panel-wide leak circuit breaker trips!
+    leak_rgb = np.full((S, S, 3), 12, dtype=np.uint8)
+    m = 14
+    leak_rgb[m : S - m, m : S - m] = (252, 252, 252)
+    # Place large dark character torso + side furniture silhouettes inside corridor so
+    # cavFillRatio < 0.52 across all S in {256, 320, 384} (reproducing manga frames 00:34 / 00:38).
+    cv2.rectangle(
+        leak_rgb,
+        (round_half_up(36.0 * s_ratio), round_half_up(100.0 * s_ratio)),
+        (round_half_up(220.0 * s_ratio), round_half_up(232.0 * s_ratio)),
+        (16, 16, 16),
+        -1,
+    )
+    cv2.ellipse(
+        leak_rgb,
+        (round_half_up(46.0 * s_ratio), round_half_up(64.0 * s_ratio)),
+        (round_half_up(26.0 * s_ratio), round_half_up(34.0 * s_ratio)),
+        0,
+        0,
+        360,
+        (10, 10, 10),
+        -1,
+    )
+    cv2.ellipse(
+        leak_rgb,
+        (round_half_up(210.0 * s_ratio), round_half_up(64.0 * s_ratio)),
+        (round_half_up(26.0 * s_ratio), round_half_up(34.0 * s_ratio)),
+        0,
+        0,
+        360,
+        (10, 10, 10),
+        -1,
+    )
+    # Small middle bubble with a 5px-scaled breach on bottom-left opening into corridor
+    mb_c = (S // 2, round_half_up(56.0 * s_ratio))
+    mb_rx, mb_ry = round_half_up(34.0 * s_ratio), round_half_up(24.0 * s_ratio)
+    cv2.ellipse(leak_rgb, mb_c, (mb_rx, mb_ry), 0, 0, 360, (10, 10, 10), 3)
+    cv2.ellipse(leak_rgb, mb_c, (max(2, mb_rx - 3), max(2, mb_ry - 3)), 0, 0, 360, (252, 252, 252), -1)
+    gap_half = max(3, round_half_up(4.0 * s_ratio))
+    cv2.rectangle(
+        leak_rgb,
+        (mb_c[0] - mb_rx // 2 - gap_half, mb_c[1] + mb_ry - gap_half - 4),
+        (mb_c[0] - mb_rx // 2 + gap_half, mb_c[1] + mb_ry + gap_half + 4),
+        (252, 252, 252),
+        -1,
+    )
+    _ch4_lk, valid_lk, cav_lk, _lkx, _lky, _esc_lk = compute_hybrid_cavity_tap_map(
+        leak_rgb, float(mb_c[0]), float(mb_c[1]), return_debug=True
+    )
+    assert valid_lk is False, f"S={S}: Surgery A failed to trip panelWideLeak circuit breaker!"
+    assert int(cav_lk[S - m - 8, S - m - 8]) == 0, f"S={S}: cavHint leaked into distant panel corridor!"
 
 
 def verify_ms92_dual_branch_gt_unit(S: int) -> None:
