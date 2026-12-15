@@ -3373,6 +3373,52 @@ WHERE book_id IN (
 		}
 	}
 
+	var hasDismissed int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
+		return 0, 0, err
+	}
+	if hasDismissed != 0 {
+		resIns, err := tx.ExecContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
+SELECT dm.device_id,'comic',ubs.union_book_id,MAX(dm.dismissed_at)
+FROM kobo_device_dismissed_items dm
+CROSS JOIN union_book_sources ubs ON ubs.source_book_id=dm.item_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+WHERE dm.item_type='comic'
+GROUP BY dm.device_id, ubs.union_book_id
+ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
+  dismissed_at=CASE WHEN excluded.dismissed_at > kobo_device_dismissed_items.dismissed_at
+                    THEN excluded.dismissed_at ELSE kobo_device_dismissed_items.dismissed_at END`, unionLibraryID)
+		if err != nil {
+			return 0, 0, err
+		}
+		insRows, _ := resIns.RowsAffected()
+		needDismissedDelete := insRows > 0
+		if !needDismissedDelete {
+			var hasSourceDismissed int
+			if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM kobo_device_dismissed_items dm
+  CROSS JOIN union_book_sources ubs ON ubs.source_book_id=dm.item_id
+  CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+  WHERE dm.item_type='comic'
+)`, unionLibraryID).Scan(&hasSourceDismissed); err != nil {
+				return 0, 0, err
+			}
+			needDismissedDelete = hasSourceDismissed != 0
+		}
+		if needDismissedDelete {
+			if _, err := tx.ExecContext(ctx, `
+DELETE FROM kobo_device_dismissed_items
+WHERE item_type='comic' AND item_id IN (
+  SELECT ubs.source_book_id FROM union_book_sources ubs
+  JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+)`, unionLibraryID); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+
 	return int(migCol), int(migRL), nil
 }
 
@@ -4964,6 +5010,88 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 				}
 			}
 			stmt.Close()
+		}
+	}
+
+	// 1b. Kobo dismissed items (kobo_device_dismissed_items) writeback to departing/physical sources.
+	var hasDismissed int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
+		return err
+	}
+	if hasDismissed != 0 {
+		type dismissedRow struct {
+			deviceID    string
+			unionBookID string
+			dismissedAt int64
+		}
+		var dismissedRows []dismissedRow
+		deletingDismissedSet := make(map[string]struct{})
+		var deletingDismissedIDs []string
+		for _, chunk := range chunkStrings(unionIDs, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, uid := range chunk {
+				args[i] = uid
+			}
+			rows, err := tx.QueryContext(ctx, `
+SELECT device_id, item_id, dismissed_at
+FROM kobo_device_dismissed_items
+WHERE item_type='comic' AND item_id IN `+Placeholders(len(chunk)), args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var row dismissedRow
+				if err := rows.Scan(&row.deviceID, &row.unionBookID, &row.dismissedAt); err != nil {
+					rows.Close()
+					return err
+				}
+				dismissedRows = append(dismissedRows, row)
+				if _, isDeleting := deletingBooks[row.unionBookID]; isDeleting {
+					if _, dup := deletingDismissedSet[row.unionBookID]; !dup {
+						deletingDismissedSet[row.unionBookID] = struct{}{}
+						deletingDismissedIDs = append(deletingDismissedIDs, row.unionBookID)
+					}
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+		}
+		if len(dismissedRows) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
+VALUES(?,'comic',?,?)
+ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
+  dismissed_at=CASE WHEN excluded.dismissed_at > kobo_device_dismissed_items.dismissed_at
+                    THEN excluded.dismissed_at ELSE kobo_device_dismissed_items.dismissed_at END`)
+			if err != nil {
+				return err
+			}
+			for _, row := range dismissedRows {
+				for _, dstID := range unionToDst[row.unionBookID] {
+					if dstID == "" {
+						continue
+					}
+					if _, err := stmt.ExecContext(ctx, row.deviceID, dstID, row.dismissedAt); err != nil {
+						stmt.Close()
+						return err
+					}
+				}
+			}
+			stmt.Close()
+		}
+		for _, chunk := range chunkStrings(deletingDismissedIDs, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, uid := range chunk {
+				args[i] = uid
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM kobo_device_dismissed_items WHERE item_type='comic' AND item_id IN `+Placeholders(len(chunk)),
+				args...); err != nil {
+				return err
+			}
 		}
 	}
 

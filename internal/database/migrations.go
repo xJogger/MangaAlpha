@@ -2032,7 +2032,7 @@ CREATE TABLE IF NOT EXISTS kobo_comic_page_maps (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_kobo_comic_page_maps_book ON kobo_comic_page_maps(book_id);
-`); err != nil {
+` + koboDeviceDismissedSchema); err != nil {
 		return err
 	}
 	return mtx.Commit()

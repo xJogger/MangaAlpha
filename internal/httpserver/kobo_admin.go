@@ -24,6 +24,8 @@ func (s *Server) koboAccountRoutes(r chi.Router) {
 	r.Patch("/devices/{id}", s.koboPatchDevice)
 	r.Delete("/devices/{id}", s.koboDeleteDevice)
 	r.Post("/devices/{id}/rotate-token", s.koboRotateToken)
+	r.Get("/devices/{id}/dismissed", s.koboDeviceDismissedList)
+	r.Post("/devices/{id}/dismissed/restore", s.koboDeviceDismissedRestore)
 	r.Post("/kobopatch", s.koboPatchWizard)
 	r.Post("/preconvert", s.koboPreconvert)
 }
@@ -33,13 +35,18 @@ func koboPresetDTO(p kobo.ModelPreset) map[string]any {
 		"isColor": p.IsColor, "preserveOriginal": p.PreserveOriginal}
 }
 
-func koboDeviceDTO(d database.KoboDevice) map[string]any {
+func koboDeviceDTO(d database.KoboDevice, dismissedCount ...int) map[string]any {
+	dismissed := 0
+	if len(dismissedCount) > 0 && dismissedCount[0] > 0 {
+		dismissed = dismissedCount[0]
+	}
 	out := map[string]any{
 		"id": d.ID, "name": d.Name, "tokenPreview": d.TokenPreview, "modelId": d.ModelID,
 		"customWidth": d.CustomWidth, "customHeight": d.CustomHeight, "isColor": d.IsColor,
 		"readingDirection": d.ReadingDirection, "spreadMode": d.SpreadMode, "cropMargins": d.CropMargins,
 		"gamma": d.Gamma, "antiRainbow": d.AntiRainbow, "unreadOnly": d.UnreadOnly,
 		"detectedModel": d.DetectedModel, "lastSyncAt": d.LastSyncAt, "matchedPreset": nil,
+		"dismissedCount": dismissed,
 	}
 	if preset, ok := kobo.MatchDetectedModel(d.DetectedModel); ok {
 		out["matchedPreset"] = koboPresetDTO(preset)
@@ -47,19 +54,32 @@ func koboDeviceDTO(d database.KoboDevice) map[string]any {
 	return out
 }
 
-func koboDevicesDTO(devices []database.KoboDevice) []map[string]any {
+func koboDevicesDTO(devices []database.KoboDevice, dismissedCounts ...map[string]int) []map[string]any {
+	var counts map[string]int
+	if len(dismissedCounts) > 0 {
+		counts = dismissedCounts[0]
+	}
 	out := make([]map[string]any, 0, len(devices))
 	for _, d := range devices {
-		out = append(out, koboDeviceDTO(d))
+		out = append(out, koboDeviceDTO(d, counts[d.ID]))
 	}
 	return out
 }
 
 func (s *Server) koboDeviceList(w http.ResponseWriter, r *http.Request) {
-	ds, err := s.store.ListKoboDevices(r.Context())
+	ctx := r.Context()
+	ds, err := s.store.ListKoboDevices(ctx)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
+	}
+	var dismissedCounts map[string]int
+	if len(ds) > 0 {
+		dismissedCounts, err = s.store.KoboDeviceDismissedCounts(ctx, database.UserIDFromContext(ctx))
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
 	}
 	presets := kobo.ModelPresets()
 	models := make([]map[string]any, 0, len(presets))
@@ -67,7 +87,7 @@ func (s *Server) koboDeviceList(w http.ResponseWriter, r *http.Request) {
 		models = append(models, koboPresetDTO(p))
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	writeJSON(w, 200, map[string]any{"devices": koboDevicesDTO(ds), "models": models, "koboBaseUrl": s.koboBaseURL(r)})
+	writeJSON(w, 200, map[string]any{"devices": koboDevicesDTO(ds, dismissedCounts), "models": models, "koboBaseUrl": s.koboBaseURL(r)})
 }
 
 type koboDevicePatch struct {
@@ -127,8 +147,8 @@ func newKoboToken() string {
 	return base64.RawURLEncoding.EncodeToString(random[:])
 }
 
-func (s *Server) koboDeviceWithURL(w http.ResponseWriter, r *http.Request, status int, device database.KoboDevice, token string) {
-	result := koboDeviceDTO(device)
+func (s *Server) koboDeviceWithURL(w http.ResponseWriter, r *http.Request, status int, device database.KoboDevice, token string, dismissedCount ...int) {
+	result := koboDeviceDTO(device, dismissedCount...)
 	result["syncUrl"] = s.koboBaseURL(r) + "/kobo/" + token
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, status, result)
@@ -186,7 +206,12 @@ func (s *Server) koboPatchDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.triggerKoboAutoPreconvertForDevice(device.UserID, device.ID)
-	writeJSON(w, 200, koboDeviceDTO(device))
+	counts, err := s.store.KoboDeviceDismissedCounts(ctx, device.UserID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, koboDeviceDTO(device, counts[device.ID]))
 }
 
 func (s *Server) koboDeleteDevice(w http.ResponseWriter, r *http.Request) {
@@ -213,7 +238,69 @@ WHERE user_id=? AND id=? RETURNING id`, koboTokenHash(token), token[:6], time.No
 		s.writeKoboItemError(w, r, err)
 		return
 	}
-	s.koboDeviceWithURL(w, r, 200, device, token)
+	counts, err := s.store.KoboDeviceDismissedCounts(ctx, device.UserID)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	s.koboDeviceWithURL(w, r, 200, device, token, counts[device.ID])
+}
+
+func (s *Server) koboDeviceDismissedList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	items, err := s.store.ListKoboDeviceDismissedItems(ctx, database.UserIDFromContext(ctx), chi.URLParam(r, "id"))
+	if err != nil {
+		s.writeKoboItemError(w, r, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		out = append(out, map[string]any{
+			"itemType":    item.ItemType,
+			"itemId":      item.ItemID,
+			"title":       item.Title,
+			"seriesTitle": item.SeriesTitle,
+			"dismissedAt": item.DismissedAt,
+		})
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) koboDeviceDismissedRestore(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		All   bool                            `json:"all"`
+		Items []database.KoboDismissedItemRef `json:"items"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !req.All {
+		if len(req.Items) == 0 || len(req.Items) > 500 {
+			writeError(w, http.StatusBadRequest, "INVALID_KOBO_RESTORE", "Specify all=true or 1–500 valid dismissed items.")
+			return
+		}
+		for _, item := range req.Items {
+			itemType := strings.TrimSpace(item.ItemType)
+			if (itemType != "comic" && itemType != "upload") || strings.TrimSpace(item.ItemID) == "" {
+				writeError(w, http.StatusBadRequest, "INVALID_KOBO_RESTORE", "Each dismissed item requires itemType ('comic' or 'upload') and itemId.")
+				return
+			}
+		}
+	}
+	ctx := r.Context()
+	deviceID := chi.URLParam(r, "id")
+	userID := database.UserIDFromContext(ctx)
+	restoredCount, err := s.store.RestoreKoboDeviceDismissedItems(ctx, deviceID, req.All, req.Items)
+	if err != nil {
+		s.writeKoboItemError(w, r, err)
+		return
+	}
+	if restoredCount > 0 {
+		s.triggerKoboAutoPreconvertForDevice(userID, deviceID)
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"restoredCount": restoredCount})
 }
 
 func (s *Server) koboPreconvert(w http.ResponseWriter, r *http.Request) {

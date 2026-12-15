@@ -34,6 +34,7 @@ DROP INDEX idx_collections_kobo;
 DROP INDEX idx_readlists_kobo;
 ALTER TABLE collections DROP COLUMN kobo_sync;
 ALTER TABLE readlists DROP COLUMN kobo_sync;
+DROP TABLE kobo_device_dismissed_items;
 DROP TABLE kobo_device_entitlements;
 DROP TABLE kobo_devices;
 DROP TABLE kobo_uploads;
@@ -66,6 +67,9 @@ DROP TABLE kobo_comic_page_maps;`, col.ID); err != nil {
 		}
 		if maps, err := store.KoboComicPageMaps(ctx, []string{"fixture-cache-key"}); err != nil || len(maps) != 0 {
 			t.Fatalf("migrated Kobo page map table: %v", err)
+		}
+		if counts, err := store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID); err != nil || len(counts) != 0 {
+			t.Fatalf("migrated Kobo dismissed table: %+v, %v", counts, err)
 		}
 		if err := store.Close(); err != nil {
 			t.Fatal(err)
@@ -587,5 +591,474 @@ INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_
 	}
 	if !slices.Equal(gotUnreadIDs, wantUnreadIDs) {
 		t.Fatalf("ListKoboSyncedUnreadBooksOrderedForDevice = %v, want %v", gotUnreadIDs, wantUnreadIDs)
+	}
+}
+
+func TestKoboDismissedItemsFilterCountsRestoreAndScopeIsolation(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-dismiss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	for _, lib := range []Library{
+		{ID: "lib-vis", Name: "Visible", RootCID: "lib-vis", Enabled: true},
+		{ID: "lib-other", Name: "Other", RootCID: "lib-other", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCatalogSeries(t, store, "lib-vis", "ser-1", "Series One", []catalogBookTime{{}, {}})
+	insertCatalogSeries(t, store, "lib-vis", "ser-nsfw", "Adult Series", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib-other", "ser-other", "Other Lib Series", []catalogBookTime{{}})
+
+	if adult, err := store.SeriesByID(ctx, "ser-nsfw"); err != nil {
+		t.Fatal(err)
+	} else if _, err := store.ApplyScrapedMetadata(ctx, adult, ScrapedMetadata{SubjectID: 901, Title: "Adult Series", IsNSFW: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	owner, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kobo-dismiss-owner", Password: t.Name() + "-owner",
+		AllowedLibraryIDs: []string{"lib-vis"}, AllowNSFW: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kobo-dismiss-other", Password: t.Name() + "-other",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := WithUserScope(ctx, owner.Scope())
+	otherCtx := WithUserScope(ctx, other.Scope())
+
+	devA, err := store.CreateKoboDevice(ownerCtx, "Kobo A", "hash-dismiss-a", "hash-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, err := store.CreateKoboDevice(ownerCtx, "Kobo B", "hash-dismiss-b", "hash-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	on := true
+	if _, err := store.CreateCollection(ownerCtx, "Synced Col", true, []string{"ser-1", "ser-nsfw"}, &on); err != nil {
+		t.Fatal(err)
+	}
+	up1, err := store.CreateKoboUpload(ownerCtx, KoboUpload{
+		Filename: "novel.epub", Title: "My Novel", FilePath: "novel.epub", SizeBytes: 128,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upOrphan, err := store.CreateKoboUpload(ownerCtx, KoboUpload{
+		Filename: "gone.epub", Title: "Gone Novel", FilePath: "gone.epub", SizeBytes: 64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Foreign user cannot dismiss, count, list, or restore owner's device.
+	if _, err := store.DismissKoboDeviceItems(otherCtx, devA.ID, []KoboDismissedItemRef{{ItemType: "comic", ItemID: "ser-1-book-a"}}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("foreign DismissKoboDeviceItems = %v, want ErrNoRows", err)
+	}
+	if _, err := store.KoboDeviceDismissedCounts(otherCtx, owner.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("foreign KoboDeviceDismissedCounts = %v, want ErrNoRows", err)
+	}
+	if _, err := store.ListKoboDeviceDismissedItems(otherCtx, owner.ID, devA.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("foreign ListKoboDeviceDismissedItems = %v, want ErrNoRows", err)
+	}
+	if _, err := store.RestoreKoboDeviceDismissedItems(otherCtx, devA.ID, true, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("foreign RestoreKoboDeviceDismissedItems = %v, want ErrNoRows", err)
+	}
+
+	// Record initial entitlements (is_removed=0) to verify weak-network restore flipping.
+	if err := store.CommitKoboSync(ownerCtx, devA.ID, devA.SyncPointJSON, `{"cursor":"c1"}`, 100, []KoboEntitlement{
+		{DeviceID: devA.ID, ItemType: "comic", ItemID: "ser-1-book-a", Revision: "rev1"},
+		{DeviceID: devA.ID, ItemType: "comic", ItemID: "ser-1-book-b", Revision: "rev1"},
+		{DeviceID: devA.ID, ItemType: "upload", ItemID: up1.ID, Revision: "rev1"},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dismiss book-a, nsfw book, unauthorized-library book, up1, upOrphan, and a nonexistent orphan book on devA.
+	written, err := store.DismissKoboDeviceItems(ownerCtx, devA.ID, []KoboDismissedItemRef{
+		{ItemType: "comic", ItemID: "ser-1-book-a"},
+		{ItemType: "comic", ItemID: "ser-nsfw-book-a"},
+		{ItemType: "comic", ItemID: "ser-other-book-a"},
+		{ItemType: "comic", ItemID: "deleted-orphan-book"},
+		{ItemType: "upload", ItemID: up1.ID},
+		{ItemType: "upload", ItemID: upOrphan.ID},
+	})
+	if err != nil || written != 6 {
+		t.Fatalf("DismissKoboDeviceItems = (%d, %v), want (6, nil)", written, err)
+	}
+	// Soft-delete upOrphan so it becomes an orphan upload row.
+	if err := store.SoftDeleteKoboUpload(ownerCtx, upOrphan.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Device A sync lists & unread sliding window must skip ser-1-book-a and up1; Device B must stay unaffected.
+	booksA, err := store.ListKoboSyncedBooksForDevice(ownerCtx, devA.ID)
+	if err != nil || len(booksA) != 1 || booksA[0].ID != "ser-1-book-b" {
+		t.Fatalf("devA ListKoboSyncedBooksForDevice = %+v (err=%v), want [ser-1-book-b]", booksA, err)
+	}
+	unreadA, err := store.ListKoboSyncedUnreadBooksOrderedForDevice(ownerCtx, devA.ID)
+	if err != nil || len(unreadA) != 1 || unreadA[0].ID != "ser-1-book-b" {
+		t.Fatalf("devA ListKoboSyncedUnreadBooksOrderedForDevice = %+v (err=%v), want [ser-1-book-b]", unreadA, err)
+	}
+	if _, err := store.KoboSyncedBookForDevice(ownerCtx, devA.ID, "ser-1-book-a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("devA KoboSyncedBookForDevice(dismissed) = %v, want ErrNoRows", err)
+	}
+	uploadsA, err := store.ListKoboUploadsForDevice(ownerCtx, devA.ID)
+	if err != nil || len(uploadsA) != 0 {
+		t.Fatalf("devA ListKoboUploadsForDevice = %+v (err=%v), want []", uploadsA, err)
+	}
+
+	booksB, err := store.ListKoboSyncedBooksForDevice(ownerCtx, devB.ID)
+	if err != nil || len(booksB) != 2 {
+		t.Fatalf("devB ListKoboSyncedBooksForDevice = %d (err=%v), want 2", len(booksB), err)
+	}
+	uploadsB, err := store.ListKoboUploadsForDevice(ownerCtx, devB.ID)
+	if err != nil || len(uploadsB) != 1 || uploadsB[0].ID != up1.ID {
+		t.Fatalf("devB ListKoboUploadsForDevice = %+v (err=%v), want [%s]", uploadsB, err, up1.ID)
+	}
+
+	// Counts & List must only show the 2 effective visible items (ser-1-book-a + up1), filtering orphans, unauthorized lib, and NSFW (show_nsfw=0).
+	counts, err := store.KoboDeviceDismissedCounts(ownerCtx, owner.ID)
+	if err != nil || counts[devA.ID] != 2 || counts[devB.ID] != 0 {
+		t.Fatalf("KoboDeviceDismissedCounts = %+v (err=%v), want devA=2 devB=0", counts, err)
+	}
+	listA, err := store.ListKoboDeviceDismissedItems(ownerCtx, owner.ID, devA.ID)
+	if err != nil || len(listA) != 2 {
+		t.Fatalf("ListKoboDeviceDismissedItems = %+v (err=%v), want 2 items", listA, err)
+	}
+	// Turning show_nsfw=1 surfaces ser-nsfw-book-a (still hides lib-other & orphans).
+	if _, err := store.SetUserShowNSFW(ctx, owner.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	nsfwScope := owner.Scope()
+	nsfwScope.ShowNSFW = true
+	ownerNSFWCtx := WithUserScope(ctx, nsfwScope)
+	countsNSFW, err := store.KoboDeviceDismissedCounts(ownerNSFWCtx, owner.ID)
+	if err != nil || countsNSFW[devA.ID] != 3 {
+		t.Fatalf("KoboDeviceDismissedCounts(show_nsfw=1) = %+v (err=%v), want devA=3", countsNSFW, err)
+	}
+	// Switch back to show_nsfw=0 before single restore test.
+	if _, err := store.SetUserShowNSFW(ctx, owner.ID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Weak-network single restore: deletes dismissed row AND flips kobo_device_entitlements.is_removed 0 -> 1.
+	restored, err := store.RestoreKoboDeviceDismissedItems(ownerCtx, devA.ID, false, []KoboDismissedItemRef{
+		{ItemType: "comic", ItemID: "ser-1-book-a"},
+		{ItemType: "comic", ItemID: "deleted-orphan-book"},
+	})
+	if err != nil || restored != 1 {
+		t.Fatalf("single RestoreKoboDeviceDismissedItems = (%d, %v), want (1, nil)", restored, err)
+	}
+	ents, err := store.ListKoboEntitlements(ownerCtx, devA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entRemoved := map[string]bool{}
+	for _, e := range ents {
+		entRemoved[e.ItemType+":"+e.ItemID] = e.IsRemoved
+	}
+	if !entRemoved["comic:ser-1-book-a"] {
+		t.Fatalf("expected weak-network restore to flip comic:ser-1-book-a is_removed=true, got %+v", entRemoved)
+	}
+	if entRemoved["upload:"+up1.ID] {
+		t.Fatalf("untouched upload entitlement must stay is_removed=false, got %+v", entRemoved)
+	}
+
+	// Restore all (with show_nsfw=0): restores remaining visible upload (1) and cleans deleted orphans, flipping upload entitlement is_removed=true.
+	restoredAll, err := store.RestoreKoboDeviceDismissedItems(ownerCtx, devA.ID, true, nil)
+	if err != nil || restoredAll != 1 {
+		t.Fatalf("all RestoreKoboDeviceDismissedItems = (%d, %v), want (1, nil)", restoredAll, err)
+	}
+	ents, err = store.ListKoboEntitlements(ownerCtx, devA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.ItemType == "upload" && e.ItemID == up1.ID && !e.IsRemoved {
+			t.Fatalf("expected restore-all to flip upload:%s is_removed=true", up1.ID)
+		}
+	}
+	countsAfter, err := store.KoboDeviceDismissedCounts(ownerCtx, owner.ID)
+	if err != nil || countsAfter[devA.ID] != 0 {
+		t.Fatalf("KoboDeviceDismissedCounts after restore-all = %+v (err=%v), want 0", countsAfter, err)
+	}
+}
+
+func TestKoboDismissedAutoUnblockListsAndPreserveExisting(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-unblock.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "admin-unblock", t.Name()+"-admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Lib 1", RootCID: "lib1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	insertCatalogSeries(t, store, "lib1", "s1", "Series 1", []catalogBookTime{{}, {}})
+	insertCatalogSeries(t, store, "lib1", "s2", "Series 2", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib1", "s3", "Series 3", []catalogBookTime{{}})
+
+	devA, err := store.CreateKoboDevice(ctx, "Dev A", "hash-unblock-a", "unb-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, err := store.CreateKoboDevice(ctx, "Dev B", "hash-unblock-b", "unb-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	on := true
+	col, err := store.CreateCollection(ctx, "Main Sync", true, []string{"s1", "s2"}, &on)
+	if err != nil || !col.KoboSync {
+		t.Fatalf("CreateCollection(koboSync=true): %+v, %v", col, err)
+	}
+	// Seed active entitlements on BOTH devices.
+	for _, dev := range []KoboDevice{devA, devB} {
+		if err := store.CommitKoboSync(ctx, dev.ID, dev.SyncPointJSON, `{"cursor":"c1"}`, 100, []KoboEntitlement{
+			{DeviceID: dev.ID, ItemType: "comic", ItemID: "s1-book-a", Revision: "r1"},
+			{DeviceID: dev.ID, ItemType: "comic", ItemID: "s1-book-b", Revision: "r1"},
+			{DeviceID: dev.ID, ItemType: "comic", ItemID: "s2-book-a", Revision: "r1"},
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dismiss s1-book-a ONLY on devA.
+	if _, err := store.DismissKoboDeviceItems(ctx, devA.ID, []KoboDismissedItemRef{{ItemType: "comic", ItemID: "s1-book-a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Removing s2 from col (while keeping s1) MUST NOT unblock s1-book-a!
+	onlyS1 := []string{"s1"}
+	if _, err := store.UpdateCollection(ctx, col.ID, nil, nil, &onlyS1); err != nil {
+		t.Fatal(err)
+	}
+	counts, err := store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID)
+	if err != nil || counts[devA.ID] != 1 {
+		t.Fatalf("removing unrelated s2 must preserve s1-book-a dismissal, got counts=%+v err=%v", counts, err)
+	}
+
+	// 2. Adding s3 to col MUST NOT unblock existing s1-book-a!
+	s1AndS3 := []string{"s1", "s3"}
+	if _, err := store.UpdateCollection(ctx, col.ID, nil, nil, &s1AndS3); err != nil {
+		t.Fatal(err)
+	}
+	counts, err = store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID)
+	if err != nil || counts[devA.ID] != 1 {
+		t.Fatalf("adding unrelated s3 must preserve s1-book-a dismissal, got counts=%+v err=%v", counts, err)
+	}
+
+	// 3. Removing s1 then re-adding s1 MUST auto-unblock s1-book-a AND flip is_removed=1 ONLY on devA (not devB!).
+	onlyS3 := []string{"s3"}
+	if _, err := store.UpdateCollection(ctx, col.ID, nil, nil, &onlyS3); err != nil {
+		t.Fatal(err)
+	}
+	readdS1 := []string{"s3", "s1"}
+	if _, err := store.UpdateCollection(ctx, col.ID, nil, nil, &readdS1); err != nil {
+		t.Fatal(err)
+	}
+	counts, err = store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID)
+	if err != nil || counts[devA.ID] != 0 {
+		t.Fatalf("re-adding s1 must auto-unblock s1-book-a, got counts=%+v err=%v", counts, err)
+	}
+	entsA, _ := store.ListKoboEntitlements(ctx, devA.ID)
+	entsB, _ := store.ListKoboEntitlements(ctx, devB.ID)
+	for _, e := range entsA {
+		if e.ItemID == "s1-book-a" && !e.IsRemoved {
+			t.Fatalf("devA entitlement for auto-unblocked s1-book-a must flip is_removed=true")
+		}
+	}
+	for _, e := range entsB {
+		if e.ItemID == "s1-book-a" && e.IsRemoved {
+			t.Fatalf("devB (never dismissed) entitlement must remain is_removed=false")
+		}
+	}
+
+	// 4. Toggling another collection kobo_sync 0 -> 1 unblocks all its series books.
+	col2, err := store.CreateCollection(ctx, "Second Col", false, []string{"s2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DismissKoboDeviceItems(ctx, devA.ID, []KoboDismissedItemRef{{ItemType: "comic", ItemID: "s2-book-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateCollection(ctx, col2.ID, nil, nil, nil, &on); err != nil {
+		t.Fatal(err)
+	}
+	counts, err = store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID)
+	if err != nil || counts[devA.ID] != 0 {
+		t.Fatalf("toggling col2 kobo_sync 0->1 must unblock s2-book-a, got counts=%+v err=%v", counts, err)
+	}
+
+	// 5. ReadList AppendBooksToReadLists: already-present book stays dismissed, newly appended book is unblocked.
+	rl, err := store.CreateReadList(ctx, "Sync RL", "", true, []string{"s1-book-a"}, &on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DismissKoboDeviceItems(ctx, devA.ID, []KoboDismissedItemRef{
+		{ItemType: "comic", ItemID: "s1-book-a"},
+		{ItemType: "comic", ItemID: "s1-book-b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appended, err := store.AppendBooksToReadLists(ctx, []string{rl.ID}, []string{"s1-book-a", "s1-book-b"})
+	if err != nil || len(appended) != 1 || appended[0].AddedCount != 1 || appended[0].SkippedCount != 1 {
+		t.Fatalf("AppendBooksToReadLists = %+v (err=%v)", appended, err)
+	}
+	listAfterAppend, err := store.ListKoboDeviceDismissedItems(ctx, PrimaryAdminUserID, devA.ID)
+	if err != nil || len(listAfterAppend) != 1 || listAfterAppend[0].ItemID != "s1-book-a" {
+		t.Fatalf("AppendBooksToReadLists must only unblock newly added s1-book-b, got dismissed=%+v err=%v", listAfterAppend, err)
+	}
+
+	// 6. ReadList kobo_sync 0 -> 1 unblocks its books.
+	rl2, err := store.CreateReadList(ctx, "Off RL", "", true, []string{"s1-book-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateReadList(ctx, rl2.ID, nil, nil, nil, nil, &on); err != nil {
+		t.Fatal(err)
+	}
+	counts, err = store.KoboDeviceDismissedCounts(ctx, PrimaryAdminUserID)
+	if err != nil || counts[devA.ID] != 0 {
+		t.Fatalf("toggling rl2 kobo_sync 0->1 must unblock s1-book-a, got counts=%+v err=%v", counts, err)
+	}
+}
+
+func TestKoboDismissedUnionMigrationScopedAndWriteback(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-union-dismiss.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if _, err := store.ClaimAdmin(ctx, "admin-union", t.Name()+"-admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lib := range []Library{
+		{ID: "phys-a", Name: "Phys A", RootCID: "phys-a", Enabled: true},
+		{ID: "phys-b", Name: "Phys B", RootCID: "phys-b", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCatalogSeries(t, store, "phys-a", "sa-work", "Shared Work", []catalogBookTime{{}, {}})
+	insertCatalogSeries(t, store, "phys-a", "sa-other", "Other Work", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "phys-b", "sb-work", "Shared Work", []catalogBookTime{{}})
+	if _, err := store.DB().ExecContext(ctx, `
+UPDATE series SET relative_path='RootA/shared-work' WHERE id='sa-work';
+UPDATE series SET relative_path='RootA/other-work' WHERE id='sa-other';
+UPDATE series SET relative_path='RootB/shared-work' WHERE id='sb-work';
+UPDATE books SET name='Vol 01.cbz' WHERE id IN ('sa-work-book-a','sb-work-book-a');
+UPDATE books SET name='Vol 02.cbz' WHERE id='sa-work-book-b';`); err != nil {
+		t.Fatal(err)
+	}
+
+	dev, err := store.CreateKoboDevice(ctx, "Union Kobo", "hash-union-kobo", "uni-k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dismiss physical duplicates at different timestamps (sb newer than sa) before union creation.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at) VALUES
+(?,'comic','sa-work-book-a',1000),
+(?,'comic','sb-work-book-a',2500)`, dev.ID, dev.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Full union creation/refresh migrates physical dismissed rows to union_book_id keeping newer timestamp and cleaning source rows.
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Union Kobo Lib", true, []string{"phys-a", "phys-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uBook1, uBook2 string
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='sa-work-book-a'`).Scan(&uBook1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='sa-work-book-b'`).Scan(&uBook2); err != nil {
+		t.Fatal(err)
+	}
+	dismissedMap := func() map[string]int64 {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx, `SELECT item_id, dismissed_at FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic'`, dev.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]int64{}
+		for rows.Next() {
+			var id string
+			var ts int64
+			if err := rows.Scan(&id, &ts); err != nil {
+				t.Fatal(err)
+			}
+			out[id] = ts
+		}
+		return out
+	}
+	got := dismissedMap()
+	if len(got) != 1 || got[uBook1] != 2500 {
+		t.Fatalf("after CreateUnionLibrary dismissed = %+v, want {%s: 2500}", got, uBook1)
+	}
+
+	// 2. Scoped refresh (RefreshUnionSeriesKeys) also migrates physical dismissed rows to union_book_id.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at) VALUES(?,'comic','sa-work-book-b',3000)`, dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	scopedRes, err := store.RefreshUnionSeriesKeys(ctx, unionLib.ID, []string{"shared-work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scopedRes.FellBackToFull {
+		t.Fatalf("expected PK-driven scoped refresh, but FellBackToFull=true")
+	}
+	got = dismissedMap()
+	if len(got) != 2 || got[uBook1] != 2500 || got[uBook2] != 3000 {
+		t.Fatalf("after RefreshUnionSeriesKeys dismissed = %+v, want {%s: 2500, %s: 3000}", got, uBook1, uBook2)
+	}
+
+	// 3. Removing layer phys-a from union (departing layer):
+	//    - uBook1 survives on phys-b -> writes back to sa-work-book-a AND retains uBook1!
+	//    - uBook2 had only phys-a -> deleted from union, writes back to sa-work-book-b and cleans obsolete uBook2!
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, nil, []string{"phys-b"}); err != nil {
+		t.Fatal(err)
+	}
+	got = dismissedMap()
+	if got["sa-work-book-a"] != 2500 || got["sa-work-book-b"] != 3000 || got[uBook1] != 2500 {
+		t.Fatalf("after removing phys-a dismissed = %+v, want sa-work-book-a=2500 sa-work-book-b=3000 %s=2500", got, uBook1)
+	}
+	if _, stale := got[uBook2]; stale {
+		t.Fatalf("deleted union book %s must not retain stale dismissed row: %+v", uBook2, got)
+	}
+
+	// 4. Dissolving the union library (DeleteLibrary) writes remaining uBook1 back to sb-work-book-a and cleans uBook1.
+	if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+	got = dismissedMap()
+	if len(got) != 3 || got["sa-work-book-a"] != 2500 || got["sa-work-book-b"] != 3000 || got["sb-work-book-a"] != 2500 {
+		t.Fatalf("after DeleteLibrary(union) dismissed = %+v, want physical books preserved and union row removed", got)
 	}
 }

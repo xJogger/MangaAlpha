@@ -321,6 +321,7 @@ func (s *Server) koboRoutes(r chi.Router) {
 	r.Use(s.koboAuthenticate)
 	r.Get("/v1/initialization", s.koboInitialization)
 	r.Get("/v1/library/sync", s.koboSync)
+	r.Delete("/v1/library/{itemID}", s.koboDeleteEntitlement)
 	r.Get("/v1/library/{itemID}/metadata", s.koboMetadata)
 	r.Get("/v1/library/{itemID}/state", s.koboGetState)
 	r.Put("/v1/library/{itemID}/state", s.koboPutState)
@@ -509,6 +510,7 @@ func (s *Server) koboInitialization(w http.ResponseWriter, r *http.Request) {
 	resources["image_url_template"] = image + "/{Width}/{Height}/{IsGreyscale}/image.jpg"
 	resources["image_url_quality_template"] = image + "/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg"
 	resources["library_sync"] = base + "/v1/library/sync"
+	resources["delete_entitlement"] = base + "/v1/library/{RevisionId}"
 	resources["library_metadata"] = base + "/v1/library/{Ids}/metadata"
 	resources["reading_state"] = base + "/v1/library/{Ids}/state"
 	resources["book_download"] = base + "/v1/books/{RevisionId}/download"
@@ -674,13 +676,11 @@ func (s *Server) lookupKoboComicItem(ctx context.Context, bookID string) (koboIt
 	return koboItem{book: b}, err
 }
 
-func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
-	id, err := url.PathUnescape(chi.URLParam(r, "itemID"))
-	if err != nil || id == "" {
+func (s *Server) koboLookupToken(ctx context.Context, deviceID, id string) (koboItem, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return koboItem{}, sql.ErrNoRows
 	}
-	ctx := r.Context()
-	deviceID := koboDevice(r).ID
 	if itemType, itemID, found, err := s.store.LookupKoboItemAlias(ctx, id); err != nil {
 		return koboItem{}, err
 	} else if found {
@@ -694,6 +694,62 @@ func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
 		return s.lookupKoboUploadItem(ctx, deviceID, uploadID)
 	}
 	return s.lookupKoboComicItem(ctx, strings.TrimPrefix(id, "comic:"))
+}
+
+func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
+	id, err := url.PathUnescape(chi.URLParam(r, "itemID"))
+	if err != nil || id == "" {
+		return koboItem{}, sql.ErrNoRows
+	}
+	return s.koboLookupToken(r.Context(), koboDevice(r).ID, id)
+}
+
+func (s *Server) koboDeleteEntitlement(w http.ResponseWriter, r *http.Request) {
+	rawParam := chi.URLParam(r, "itemID")
+	if rawParam == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	ctx := r.Context()
+	device := koboDevice(r)
+	var tokens []string
+	for _, seg := range strings.Split(rawParam, ",") {
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil {
+			continue
+		}
+		for _, tok := range strings.Split(unescaped, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	refs := make([]database.KoboDismissedItemRef, 0, len(tokens))
+	for _, tok := range tokens {
+		item, err := s.koboLookupToken(ctx, device.ID, tok)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		refs = append(refs, database.KoboDismissedItemRef{
+			ItemType: item.itemType(),
+			ItemID:   item.rawID(),
+		})
+	}
+	if len(refs) > 0 {
+		dismissed, err := s.store.DismissKoboDeviceItems(ctx, device.ID, refs)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if dismissed > 0 {
+			s.triggerKoboAutoPreconvertForDevice(device.UserID, device.ID)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) koboMetadata(w http.ResponseWriter, r *http.Request) {

@@ -227,7 +227,7 @@ ORDER BY cs.collection_id ASC, cs.position ASC, cs.series_id ASC`
 	return nil
 }
 
-func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool, seriesIDs []string) (Collection, error) {
+func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool, seriesIDs []string, koboSync ...*bool) (Collection, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Collection{}, ErrEmptyName
@@ -240,6 +240,10 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	if exists > 0 {
 		return Collection{}, ErrDuplicateName
 	}
+	syncEnabled := false
+	if opt := koboSyncOption(koboSync); opt != nil {
+		syncEnabled = *opt
+	}
 	id := newOrganizationID("c_")
 	now := nowText()
 	mtx, err := s.beginTx(ctx)
@@ -249,12 +253,18 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	defer mtx.Rollback()
 	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO collections(id,user_id,name,ordered,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-		id, userID, name, boolInt(ordered), now, now); err != nil {
+		`INSERT INTO collections(id,user_id,name,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
+		id, userID, name, boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
 		return Collection{}, err
 	}
-	if err := s.replaceCollectionSeriesTx(ctx, tx, id, seriesIDs); err != nil {
+	addedSeriesIDs, err := s.replaceCollectionSeriesTx(ctx, tx, id, seriesIDs)
+	if err != nil {
 		return Collection{}, err
+	}
+	if syncEnabled && len(addedSeriesIDs) > 0 {
+		if err := unblockKoboDismissedSeriesTx(ctx, tx, userID, addedSeriesIDs); err != nil {
+			return Collection{}, err
+		}
 	}
 	if err := mtx.Commit(); err != nil {
 		return Collection{}, err
@@ -302,14 +312,40 @@ func (s *Store) UpdateCollection(
 	}
 	defer mtx.Rollback()
 	tx := mtx.tx
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE collections SET name=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
-		nextName, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
+	var prevKoboSync bool
+	if err := tx.QueryRowContext(ctx, `SELECT kobo_sync FROM collections WHERE user_id=? AND id=?`, userID, id).Scan(&prevKoboSync); err != nil {
 		return Collection{}, err
 	}
+	optKoboSync := koboSyncOption(koboSync)
+	nextKoboSync := prevKoboSync
+	if optKoboSync != nil {
+		nextKoboSync = *optKoboSync
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE collections SET name=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
+		nextName, boolInt(nextOrdered), optKoboSync, nowText(), userID, id); err != nil {
+		return Collection{}, err
+	}
+	var addedSeriesIDs []string
 	if seriesIDs != nil {
-		if err := s.replaceCollectionSeriesTx(ctx, tx, id, *seriesIDs); err != nil {
+		addedSeriesIDs, err = s.replaceCollectionSeriesTx(ctx, tx, id, *seriesIDs)
+		if err != nil {
 			return Collection{}, err
+		}
+	}
+	if nextKoboSync {
+		if !prevKoboSync {
+			allSeriesIDs, err := queryStringColumnTx(ctx, tx, `SELECT series_id FROM collection_series WHERE collection_id=?`, id)
+			if err != nil {
+				return Collection{}, err
+			}
+			if err := unblockKoboDismissedSeriesTx(ctx, tx, userID, allSeriesIDs); err != nil {
+				return Collection{}, err
+			}
+		} else if len(addedSeriesIDs) > 0 {
+			if err := unblockKoboDismissedSeriesTx(ctx, tx, userID, addedSeriesIDs); err != nil {
+				return Collection{}, err
+			}
 		}
 	}
 	if err := mtx.Commit(); err != nil {
@@ -331,7 +367,7 @@ func (s *Store) DeleteCollection(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *Store) replaceCollectionSeriesTx(ctx context.Context, tx *sql.Tx, collectionID string, seriesIDs []string) error {
+func (s *Store) replaceCollectionSeriesTx(ctx context.Context, tx *sql.Tx, collectionID string, seriesIDs []string) ([]string, error) {
 	scope, hasScope := UserScopeFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
 
@@ -347,14 +383,14 @@ LEFT JOIN series_metadata sm ON sm.series_id=s.id
 WHERE cs.collection_id=?
 ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for rows.Next() {
 		var sid, lid string
 		var enabled, isNSFW int
 		if err := rows.Scan(&sid, &lid, &enabled, &isNSFW); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
 			preservedInvisible = append(preservedInvisible, sid)
@@ -364,12 +400,21 @@ ORDER BY cs.position ASC, cs.series_id ASC`, collectionID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return nil, err
 	}
 	rows.Close()
 
+	existingSet := make(map[string]struct{}, len(existingVisible)+len(preservedInvisible))
+	for _, sid := range existingVisible {
+		existingSet[sid] = struct{}{}
+	}
+	for _, sid := range preservedInvisible {
+		existingSet[sid] = struct{}{}
+	}
+
 	unique := cleanStringSliceCaseSensitive(seriesIDs)
 	kept := make(map[string]struct{}, len(unique)+len(preservedInvisible))
+	var addedSeriesIDs []string
 	pos := 0
 	for _, sid := range unique {
 		var libID string
@@ -386,7 +431,7 @@ WHERE s.id=?`, sid).Scan(&libID, &enabled, &isNSFW)
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
 			continue
@@ -395,7 +440,10 @@ WHERE s.id=?`, sid).Scan(&libID, &enabled, &isNSFW)
 INSERT INTO collection_series(collection_id,series_id,position) VALUES(?,?,?)
 ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`,
 			collectionID, sid, pos); err != nil {
-			return err
+			return nil, err
+		}
+		if _, existed := existingSet[sid]; !existed {
+			addedSeriesIDs = append(addedSeriesIDs, sid)
 		}
 		kept[sid] = struct{}{}
 		pos++
@@ -407,7 +455,7 @@ ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`,
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE collection_series SET position=? WHERE collection_id=? AND series_id=?`,
 			pos, collectionID, sid); err != nil {
-			return err
+			return nil, err
 		}
 		kept[sid] = struct{}{}
 		pos++
@@ -427,10 +475,10 @@ ON CONFLICT(collection_id,series_id) DO UPDATE SET position=excluded.position`,
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM collection_series WHERE collection_id=? AND series_id IN `+Placeholders(len(chunk)),
 			args...); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return addedSeriesIDs, nil
 }
 
 func (s *Store) CollectionSeriesPage(
@@ -751,7 +799,7 @@ ORDER BY rb.readlist_id ASC, rb.position ASC, rb.book_id ASC`
 	return nil
 }
 
-func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordered bool, bookIDs []string) (ReadList, error) {
+func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordered bool, bookIDs []string, koboSync ...*bool) (ReadList, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ReadList{}, ErrEmptyName
@@ -764,6 +812,10 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	if exists > 0 {
 		return ReadList{}, ErrDuplicateName
 	}
+	syncEnabled := false
+	if opt := koboSyncOption(koboSync); opt != nil {
+		syncEnabled = *opt
+	}
 	id := newOrganizationID("r_")
 	now := nowText()
 	mtx, err := s.beginTx(ctx)
@@ -773,12 +825,18 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	defer mtx.Rollback()
 	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO readlists(id,user_id,name,summary,ordered,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
-		id, userID, name, strings.TrimSpace(summary), boolInt(ordered), now, now); err != nil {
+		`INSERT INTO readlists(id,user_id,name,summary,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		id, userID, name, strings.TrimSpace(summary), boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
 		return ReadList{}, err
 	}
-	if err := s.replaceReadListBooksTx(ctx, tx, id, bookIDs); err != nil {
+	addedBookIDs, err := s.replaceReadListBooksTx(ctx, tx, id, bookIDs)
+	if err != nil {
 		return ReadList{}, err
+	}
+	if syncEnabled && len(addedBookIDs) > 0 {
+		if err := unblockKoboDismissedBooksTx(ctx, tx, userID, addedBookIDs); err != nil {
+			return ReadList{}, err
+		}
 	}
 	if err := mtx.Commit(); err != nil {
 		return ReadList{}, err
@@ -831,14 +889,40 @@ func (s *Store) UpdateReadList(
 	}
 	defer mtx.Rollback()
 	tx := mtx.tx
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE readlists SET name=?,summary=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
-		nextName, nextSummary, boolInt(nextOrdered), koboSyncOption(koboSync), nowText(), userID, id); err != nil {
+	var prevKoboSync bool
+	if err := tx.QueryRowContext(ctx, `SELECT kobo_sync FROM readlists WHERE user_id=? AND id=?`, userID, id).Scan(&prevKoboSync); err != nil {
 		return ReadList{}, err
 	}
+	optKoboSync := koboSyncOption(koboSync)
+	nextKoboSync := prevKoboSync
+	if optKoboSync != nil {
+		nextKoboSync = *optKoboSync
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE readlists SET name=?,summary=?,ordered=?,kobo_sync=COALESCE(?,kobo_sync),updated_at=? WHERE user_id=? AND id=?`,
+		nextName, nextSummary, boolInt(nextOrdered), optKoboSync, nowText(), userID, id); err != nil {
+		return ReadList{}, err
+	}
+	var addedBookIDs []string
 	if bookIDs != nil {
-		if err := s.replaceReadListBooksTx(ctx, tx, id, *bookIDs); err != nil {
+		addedBookIDs, err = s.replaceReadListBooksTx(ctx, tx, id, *bookIDs)
+		if err != nil {
 			return ReadList{}, err
+		}
+	}
+	if nextKoboSync {
+		if !prevKoboSync {
+			allBookIDs, err := queryStringColumnTx(ctx, tx, `SELECT book_id FROM readlist_books WHERE readlist_id=?`, id)
+			if err != nil {
+				return ReadList{}, err
+			}
+			if err := unblockKoboDismissedBooksTx(ctx, tx, userID, allBookIDs); err != nil {
+				return ReadList{}, err
+			}
+		} else if len(addedBookIDs) > 0 {
+			if err := unblockKoboDismissedBooksTx(ctx, tx, userID, addedBookIDs); err != nil {
+				return ReadList{}, err
+			}
 		}
 	}
 	if err := mtx.Commit(); err != nil {
@@ -901,10 +985,11 @@ func (s *Store) AppendBooksToReadLists(ctx context.Context, readlistIDs, bookIDs
 	tx := mtx.tx
 
 	updated := make([]ReadListAppendResult, len(readlistIDs))
+	koboSynced := make([]bool, len(readlistIDs))
 	for i, id := range readlistIDs {
 		updated[i].ID = id
-		if err := tx.QueryRowContext(ctx, `SELECT name FROM readlists WHERE id=? AND user_id=?`,
-			id, userID).Scan(&updated[i].Name); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT name, kobo_sync FROM readlists WHERE id=? AND user_id=?`,
+			id, userID).Scan(&updated[i].Name, &koboSynced[i]); err != nil {
 			return nil, err
 		}
 	}
@@ -919,11 +1004,11 @@ WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	visible := 0
 	for rows.Next() {
 		var libraryID string
 		if err := rows.Scan(&libraryID); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		if !scoped || scope.DisplaysLibrary(libraryID) {
@@ -931,13 +1016,16 @@ WHERE NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 		}
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 	if visible != len(bookIDs) {
 		return nil, ErrReadListBookUnavailable
 	}
 
 	now := nowText()
+	var unblockBooks []string
 	for i := range updated {
 		item := &updated[i]
 		var position int64
@@ -946,23 +1034,42 @@ SELECT coalesce(max(position),-1) FROM readlist_books WHERE readlist_id=?`,
 			item.ID).Scan(&position); err != nil {
 			return nil, err
 		}
-		result, err := tx.ExecContext(ctx, `
+		insRows, err := tx.QueryContext(ctx, `
 INSERT INTO readlist_books(readlist_id,book_id,position)
 SELECT ?,requested.value,?+row_number() OVER (ORDER BY requested.key)
 FROM json_each(?) requested
-WHERE NOT EXISTS (SELECT 1 FROM readlist_books rb WHERE rb.readlist_id=? AND rb.book_id=requested.value)`,
+WHERE NOT EXISTS (SELECT 1 FROM readlist_books rb WHERE rb.readlist_id=? AND rb.book_id=requested.value)
+RETURNING book_id`,
 			item.ID, position, string(bookJSON), item.ID)
 		if err != nil {
 			return nil, err
 		}
-		added, err := result.RowsAffected()
-		if err != nil {
+		added := 0
+		for insRows.Next() {
+			var bid string
+			if err := insRows.Scan(&bid); err != nil {
+				insRows.Close()
+				return nil, err
+			}
+			added++
+			if koboSynced[i] {
+				unblockBooks = append(unblockBooks, bid)
+			}
+		}
+		if err := insRows.Err(); err != nil {
+			insRows.Close()
 			return nil, err
 		}
-		item.AddedCount = int(added)
+		insRows.Close()
+		item.AddedCount = added
 		item.SkippedCount = len(bookIDs) - item.AddedCount
 		if _, err := tx.ExecContext(ctx, `UPDATE readlists SET updated_at=? WHERE id=? AND user_id=?`,
 			now, item.ID, userID); err != nil {
+			return nil, err
+		}
+	}
+	if len(unblockBooks) > 0 {
+		if err := unblockKoboDismissedBooksTx(ctx, tx, userID, unblockBooks); err != nil {
 			return nil, err
 		}
 	}
@@ -998,7 +1105,7 @@ GROUP BY requested.key,b.library_id`, string(readlistJSON), showNSFW)
 	return updated, nil
 }
 
-func (s *Store) replaceReadListBooksTx(ctx context.Context, tx *sql.Tx, readListID string, bookIDs []string) error {
+func (s *Store) replaceReadListBooksTx(ctx context.Context, tx *sql.Tx, readListID string, bookIDs []string) ([]string, error) {
 	scope, hasScope := UserScopeFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
 
@@ -1014,14 +1121,14 @@ LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
 WHERE rb.readlist_id=?
 ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for rows.Next() {
 		var bid, lid string
 		var enabled, isNSFW int
 		if err := rows.Scan(&bid, &lid, &enabled, &isNSFW); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		if enabled == 0 || (hasScope && !scope.DisplaysLibrary(lid)) || (excludeNSFW && isNSFW != 0) {
 			preservedInvisible = append(preservedInvisible, bid)
@@ -1031,12 +1138,21 @@ ORDER BY rb.position ASC, rb.book_id ASC`, readListID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return nil, err
 	}
 	rows.Close()
 
+	existingSet := make(map[string]struct{}, len(existingVisible)+len(preservedInvisible))
+	for _, bid := range existingVisible {
+		existingSet[bid] = struct{}{}
+	}
+	for _, bid := range preservedInvisible {
+		existingSet[bid] = struct{}{}
+	}
+
 	unique := cleanStringSliceCaseSensitive(bookIDs)
 	kept := make(map[string]struct{}, len(unique)+len(preservedInvisible))
+	var addedBookIDs []string
 	pos := 0
 	for _, bid := range unique {
 		var libID string
@@ -1053,7 +1169,7 @@ WHERE b.id=?`, bid).Scan(&libID, &enabled, &isNSFW)
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if hasScope && !scope.IsAdmin && (enabled == 0 || !scope.AllowsLibrary(libID) || (excludeNSFW && isNSFW != 0)) {
 			continue
@@ -1062,7 +1178,10 @@ WHERE b.id=?`, bid).Scan(&libID, &enabled, &isNSFW)
 INSERT INTO readlist_books(readlist_id,book_id,position) VALUES(?,?,?)
 ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 			readListID, bid, pos); err != nil {
-			return err
+			return nil, err
+		}
+		if _, existed := existingSet[bid]; !existed {
+			addedBookIDs = append(addedBookIDs, bid)
 		}
 		kept[bid] = struct{}{}
 		pos++
@@ -1074,7 +1193,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE readlist_books SET position=? WHERE readlist_id=? AND book_id=?`,
 			pos, readListID, bid); err != nil {
-			return err
+			return nil, err
 		}
 		kept[bid] = struct{}{}
 		pos++
@@ -1094,10 +1213,10 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM readlist_books WHERE readlist_id=? AND book_id IN `+Placeholders(len(chunk)),
 			args...); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return addedBookIDs, nil
 }
 
 func (s *Store) ReadListBooksPage(

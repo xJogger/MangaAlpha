@@ -1159,6 +1159,7 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 			"image_url_template":         wantBase + "/v1/books/{ImageId}/thumbnail/{Width}/{Height}/{IsGreyscale}/image.jpg",
 			"image_url_quality_template": wantBase + "/v1/books/{ImageId}/thumbnail/{Width}/{Height}/{Quality}/{IsGreyscale}/image.jpg",
 			"library_sync":               wantBase + "/v1/library/sync",
+			"delete_entitlement":         wantBase + "/v1/library/{RevisionId}",
 			"library_metadata":           wantBase + "/v1/library/{Ids}/metadata",
 			"reading_state":              wantBase + "/v1/library/{Ids}/state",
 			"book_download":              wantBase + "/v1/books/{RevisionId}/download",
@@ -1251,7 +1252,7 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 	for _, unknown := range []struct{ method, ep string }{
 		{"GET", "/v1/unknown/endpoint"},
 		{"POST", "/v1/custom/telemetry"},
-		{"DELETE", "/v1/library/arbitrary-rev"},
+		{"DELETE", "/v1/library/tags/arbitrary-tag"},
 		{"POST", "/v1/library/tags"},
 		{"POST", "/v1/analytics/event"},
 		{"POST", "/v1/auth/device"},
@@ -1264,6 +1265,9 @@ func TestKoboInitializationTemplateModesAndUnknownRoutes(t *testing.T) {
 		}
 		f.request(unknown.method, "/kobo/invalid-token"+unknown.ep, "", nil, nil, 401)
 	}
+	// DELETE /v1/library/{itemID} is a dedicated endpoint that returns 204 even for unknown IDs.
+	f.request("DELETE", devicePath+"/v1/library/arbitrary-rev", "", nil, nil, 204)
+	f.request("DELETE", "/kobo/invalid-token/v1/library/arbitrary-rev", "", nil, nil, 401)
 }
 
 func TestKoboBaseURLPortRestorationAndProxySafety(t *testing.T) {
@@ -2669,5 +2673,276 @@ VALUES('book-pw','ser-pw','lib-pw-cool','secret01.cbz','','secret01.cbz',?,'',1,
 	}
 	if !f.server.kobo.Cache.Has(kobo.ComicCacheKey(encBook, device)) {
 		t.Fatalf("unlocked book-pw was not converted into Kobo cache after ClearBookCooldown")
+	}
+}
+
+func TestKoboDeleteEntitlementAntiZombieRestoreAndCatalogRevision(t *testing.T) {
+	t.Parallel()
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+	const owner = "fixture-owner"
+
+	other, err := f.store.CreateUser(ctx, database.CreateUserInput{Username: "kobo-dismiss-foreign", Password: koboFixturePassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := f.store.UpsertLibrary(ctx, database.Library{
+		ID: "klib-dm", Name: "Dismiss Lib", ProviderType: database.ProviderLocal, RootPath: root, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	rawZip := koboFixtureZip(t, map[string][]byte{"1.png": koboFixturePNG(t)})
+	for _, fn := range []string{"s1-v1.cbz", "s1-v2.cbz", "s2-v1.cbz"} {
+		if err := os.WriteFile(filepath.Join(root, fn), rawZip, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('ser-dm-1','klib-dm','dm1','Dismiss Series 1','s1',2,?,?,'scan'),
+('ser-dm-2','klib-dm','dm2','Dismiss Series 2','s2',1,?,?,'scan')`, now, now, now, now)
+	f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('book-dm-1a','ser-dm-1','klib-dm','s1-v1.cbz','','Vol 1.cbz',?,'',1,?,?,'scan'),
+('book-dm-1b','ser-dm-1','klib-dm','s1-v2.cbz','','Vol 2.cbz',?,'',2,?,?,'scan'),
+('book-dm-2a','ser-dm-2','klib-dm','s2-v1.cbz','','Vol 1.cbz',?,'',1,?,?,'scan')`,
+		len(rawZip), now, now, len(rawZip), now, now, len(rawZip), now, now)
+
+	col := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Dismiss Col", "seriesIds": []string{"ser-dm-1", "ser-dm-2"}}, 200))
+	colID := col["id"].(string)
+	f.jsonRequest("PATCH", "/api/v1/collections/"+colID, owner, map[string]bool{"koboSync": true}, 204)
+
+	uploadRes := koboTestDecode[map[string]any](t, f.upload(owner, bytes.NewReader(koboFixtureEPUB(t)), "", 201))
+	uploadID := uploadRes["id"].(string)
+
+	devAPath, devAID := f.createDevice(owner, map[string]any{"name": "Kobo Device A"})
+	devBPath, devBID := f.createDevice(owner, map[string]any{"name": "Kobo Device B"})
+
+	// 1. Verify /v1/initialization always overrides delete_entitlement in both offline compat modes.
+	for _, compatOn := range []bool{true, false} {
+		f.jsonRequest("PUT", "/admin/api/settings", owner, map[string]any{"kobo_offline_compat_enabled": compatOn}, 200)
+		initBody := koboTestDecode[map[string]map[string]string](t, f.request("GET", devAPath+"/v1/initialization", "", nil, nil, 200))
+		wantDel := "http://kobo.example.test" + devAPath + "/v1/library/{RevisionId}"
+		if got := initBody["Resources"]["delete_entitlement"]; got != wantDel {
+			t.Fatalf("compat=%v delete_entitlement = %q, want %q", compatOn, got, wantDel)
+		}
+	}
+
+	type syncEntry struct {
+		NewEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"NewEntitlement"`
+		ChangedEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"ChangedEntitlement"`
+		ChangedReadingState *struct {
+			ReadingState struct {
+				EntitlementID string `json:"EntitlementId"`
+			} `json:"ReadingState"`
+		} `json:"ChangedReadingState"`
+	}
+	syncAll := func(path, cursor string) ([]syncEntry, string) {
+		t.Helper()
+		w := f.request("GET", path+"/v1/library/sync", "", nil, map[string]string{"x-kobo-synctoken": cursor}, 200)
+		return koboTestDecode[[]syncEntry](t, w), w.Header().Get("x-kobo-synctoken")
+	}
+	catalogRev := func() int64 {
+		t.Helper()
+		var rev int64
+		if err := f.store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+
+	alias1A := database.KoboAliasID("comic", "book-dm-1a")
+	aliasUpload := database.KoboAliasID("upload", uploadID)
+
+	// 2. Initial sync on both devices delivers 3 comics + 1 upload = 4 items.
+	initEntriesA, tokA := syncAll(devAPath, "")
+	if len(initEntriesA) != 4 {
+		t.Fatalf("devA initial sync = %d items, want 4", len(initEntriesA))
+	}
+	initEntriesB, tokB := syncAll(devBPath, "")
+	if len(initEntriesB) != 4 {
+		t.Fatalf("devB initial sync = %d items, want 4", len(initEntriesB))
+	}
+
+	// 3. Batch DELETE comic + upload on devA returns 204 and does NOT bump shelf_revision.catalog.
+	revBefore := catalogRev()
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A+","+aliasUpload, "", nil, nil, 204)
+	// Unknown, duplicate, legacy wire ID, and bad double-escaped segment on DELETE must idempotently return 204 (never 404).
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A+",unknown-id,%25ZZ,"+url.PathEscape("comic:book-dm-1a"), "", nil, nil, 204)
+	if catalogRev() != revBefore {
+		t.Fatalf("DELETE /v1/library bumped shelf_revision.catalog: %d -> %d", revBefore, catalogRev())
+	}
+
+	// Trailing metadata & state PUT still work for dismissed items.
+	f.request("GET", devAPath+"/v1/library/"+alias1A+"/metadata", "", nil, nil, 200)
+	f.jsonRequest("PUT", devAPath+"/v1/library/"+alias1A+"/state", "", map[string]any{
+		"EntitlementId":   alias1A,
+		"LastModified":    time.Now().UTC().Format(time.RFC3339),
+		"StatusInfo":      map[string]any{"Status": "Reading"},
+		"CurrentBookmark": map[string]any{"ProgressPercent": 50},
+	}, 200)
+
+	// 4. Subsequent sync on devA returns 2 ChangedEntitlement(IsRemoved=true); devB is completely unaffected.
+	remEntriesA, tokA := syncAll(devAPath, tokA)
+	if len(remEntriesA) != 2 {
+		t.Fatalf("devA post-DELETE sync = %d items, want 2 removals", len(remEntriesA))
+	}
+	removedIDs := map[string]bool{}
+	for _, e := range remEntriesA {
+		if e.ChangedEntitlement == nil || !e.ChangedEntitlement.BookEntitlement.IsRemoved {
+			t.Fatalf("expected ChangedEntitlement(IsRemoved=true), got %+v", e)
+		}
+		removedIDs[e.ChangedEntitlement.BookEntitlement.ID] = true
+	}
+	if !removedIDs[alias1A] || !removedIDs[aliasUpload] {
+		t.Fatalf("unexpected removed IDs: %+v", removedIDs)
+	}
+	// Device B still keeps all books; it only receives the trailing ChangedReadingState from devA's PUT /state (zero removals!).
+	deltaB, tokB := syncAll(devBPath, tokB)
+	if len(deltaB) != 1 || deltaB[0].ChangedReadingState == nil || deltaB[0].ChangedReadingState.ReadingState.EntitlementID != alias1A {
+		t.Fatalf("devB must not receive removals from devA dismissal (only trailing ChangedReadingState), got %+v", deltaB)
+	}
+	if deltaB2, _ := syncAll(devBPath, tokB); len(deltaB2) != 0 {
+		t.Fatalf("devB second incremental sync must be empty, got %d entries", len(deltaB2))
+	}
+
+	// 5. Anti-zombie checks:
+	//    (a) Change device conversion profile (ProfileHash change) -> dismissed items must NOT resurrect!
+	f.jsonRequest("PATCH", "/admin/api/me/kobo/devices/"+devAID, owner, map[string]any{"gamma": 1.4}, 200)
+	profileEntriesA, tokA := syncAll(devAPath, tokA)
+	for _, e := range profileEntriesA {
+		if e.NewEntitlement != nil && (e.NewEntitlement.BookEntitlement.ID == alias1A || e.NewEntitlement.BookEntitlement.ID == aliasUpload) {
+			t.Fatalf("dismissed item resurrected after ProfileHash change: %+v", e.NewEntitlement.BookEntitlement)
+		}
+	}
+	//    (b) Foreign/unknown cursor triggering degrade_full_sync -> dismissed items must NOT resurrect!
+	foreignTok := base64.StdEncoding.EncodeToString([]byte(`{"version":"1-1-0","data":{"rawKoboStoreToken":"foreign"}}`))
+	fullEntriesA, tokA := syncAll(devAPath, foreignTok)
+	if len(fullEntriesA) != 2 {
+		t.Fatalf("degrade_full_sync returned %d items, want only 2 non-dismissed items", len(fullEntriesA))
+	}
+	for _, e := range fullEntriesA {
+		if e.NewEntitlement != nil && (e.NewEntitlement.BookEntitlement.ID == alias1A || e.NewEntitlement.BookEntitlement.ID == aliasUpload) {
+			t.Fatalf("dismissed item resurrected after degrade_full_sync: %+v", e.NewEntitlement.BookEntitlement)
+		}
+	}
+
+	// 6. Account API: devices list dismissedCount, dismissed list, auth isolation, invalid restore, zero catalog bump.
+	revBefore = catalogRev()
+	devList := koboTestDecode[map[string]any](t, f.request("GET", "/admin/api/me/kobo/devices", owner, nil, nil, 200))
+	devCounts := map[string]int{}
+	for _, rawDev := range devList["devices"].([]any) {
+		d := rawDev.(map[string]any)
+		devCounts[d["id"].(string)] = int(d["dismissedCount"].(float64))
+	}
+	if devCounts[devAID] != 2 || devCounts[devBID] != 0 {
+		t.Fatalf("devices dismissedCount = %+v, want devA=2 devB=0", devCounts)
+	}
+	dismissedResp := koboTestDecode[map[string][]map[string]any](t, f.request("GET", "/admin/api/me/kobo/devices/"+devAID+"/dismissed", owner, nil, nil, 200))
+	if len(dismissedResp["items"]) != 2 {
+		t.Fatalf("GET dismissed items = %+v, want 2", dismissedResp["items"])
+	}
+	// Foreign user cannot list or restore owner's device.
+	f.request("GET", "/admin/api/me/kobo/devices/"+devAID+"/dismissed", other.Username, nil, nil, 404)
+	f.jsonRequest("POST", "/admin/api/me/kobo/devices/"+devAID+"/dismissed/restore", other.Username, map[string]any{"all": true}, 404)
+	// Invalid restore body returns 400.
+	f.jsonRequest("POST", "/admin/api/me/kobo/devices/"+devAID+"/dismissed/restore", owner, map[string]any{}, 400)
+	f.jsonRequest("POST", "/admin/api/me/kobo/devices/"+devAID+"/dismissed/restore", owner, map[string]any{
+		"items": []map[string]string{{"itemType": "invalid", "itemId": "x"}},
+	}, 400)
+	if catalogRev() != revBefore {
+		t.Fatalf("dismissed list/device list bumped shelf_revision.catalog: %d -> %d", revBefore, catalogRev())
+	}
+
+	// Restore both items via all=true so we can test the weak-network boundary cleanly.
+	restoreAllRes := koboTestDecode[map[string]int](t, f.jsonRequest("POST", "/admin/api/me/kobo/devices/"+devAID+"/dismissed/restore", owner, map[string]any{"all": true}, 200))
+	if restoreAllRes["restoredCount"] != 2 {
+		t.Fatalf("restore all restoredCount = %d, want 2", restoreAllRes["restoredCount"])
+	}
+	if catalogRev() != revBefore {
+		t.Fatalf("restore all bumped shelf_revision.catalog: %d -> %d", revBefore, catalogRev())
+	}
+	restoredSyncA, tokA := syncAll(devAPath, tokA)
+	if len(restoredSyncA) != 2 {
+		t.Fatalf("sync after restore-all = %d items, want 2 NewEntitlements", len(restoredSyncA))
+	}
+
+	// 7. Weak-network boundary: DELETE without calling GET /v1/library/sync, then restore via API,
+	//    then incremental sync with the original cursor MUST deliver NewEntitlement!
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A, "", nil, nil, 204)
+	restoreOneRes := koboTestDecode[map[string]int](t, f.jsonRequest("POST", "/admin/api/me/kobo/devices/"+devAID+"/dismissed/restore", owner, map[string]any{
+		"items": []map[string]string{{"itemType": "comic", "itemId": "book-dm-1a"}},
+	}, 200))
+	if restoreOneRes["restoredCount"] != 1 {
+		t.Fatalf("weak-network single restoreCount = %d, want 1", restoreOneRes["restoredCount"])
+	}
+	weakSyncA, tokA := syncAll(devAPath, tokA)
+	if len(weakSyncA) != 1 || weakSyncA[0].NewEntitlement == nil || weakSyncA[0].NewEntitlement.BookEntitlement.ID != alias1A {
+		t.Fatalf("weak-network restore incremental sync = %+v, want 1 NewEntitlement for %s", weakSyncA, alias1A)
+	}
+
+	// 8. Re-adding to synced list auto-unblocks ONLY newly added items (removing S2 must NOT unblock S1 vol 1).
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A, "", nil, nil, 204)
+	_, tokA = syncAll(devAPath, tokA) // commit removal of book-dm-1a
+	// Remove ser-dm-2 from collection (ser-dm-1 stays in collection).
+	f.jsonRequest("PATCH", "/api/v1/collections/"+colID, owner, map[string]any{"seriesIds": []string{"ser-dm-1"}}, 204)
+	afterRemoveS2, tokA := syncAll(devAPath, tokA)
+	for _, e := range afterRemoveS2 {
+		if e.NewEntitlement != nil && e.NewEntitlement.BookEntitlement.ID == alias1A {
+			t.Fatalf("removing ser-dm-2 must not resurrect dismissed book-dm-1a")
+		}
+	}
+	// Remove ser-dm-1 then re-add ser-dm-1 -> auto-unblocks book-dm-1a and emits NewEntitlement!
+	f.jsonRequest("PATCH", "/api/v1/collections/"+colID, owner, map[string]any{"seriesIds": []string{}}, 204)
+	_, tokA = syncAll(devAPath, tokA)
+	f.jsonRequest("PATCH", "/api/v1/collections/"+colID, owner, map[string]any{"seriesIds": []string{"ser-dm-1"}}, 204)
+	afterReaddS1, tokA := syncAll(devAPath, tokA)
+	found1A := false
+	for _, e := range afterReaddS1 {
+		if e.NewEntitlement != nil && e.NewEntitlement.BookEntitlement.ID == alias1A {
+			found1A = true
+		}
+	}
+	if !found1A {
+		t.Fatalf("re-adding ser-dm-1 must auto-unblock book-dm-1a and emit NewEntitlement, got %+v", afterReaddS1)
+	}
+
+	// 9. Batch-appending into a koboSync=true readlist auto-unblocks book-dm-1a even under weak-network (no intermediate sync).
+	rl := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/readlists", owner,
+		map[string]any{"name": "Dismiss Sync RL", "bookIds": []string{}}, 200))
+	rlID := rl["id"].(string)
+	f.jsonRequest("PATCH", "/api/v1/readlists/"+rlID, owner, map[string]bool{"koboSync": true}, 204)
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A, "", nil, nil, 204)
+	f.jsonRequest("POST", "/api/v1/readlists/batch-append", owner, map[string]any{
+		"readlistIds": []string{rlID},
+		"bookIds":     []string{"book-dm-1a"},
+	}, 200)
+	afterRLAppend, tokA := syncAll(devAPath, tokA)
+	if len(afterRLAppend) != 1 || afterRLAppend[0].NewEntitlement == nil || afterRLAppend[0].NewEntitlement.BookEntitlement.ID != alias1A {
+		t.Fatalf("batch-append to koboSync readlist must auto-unblock book-dm-1a, got %+v", afterRLAppend)
+	}
+
+	// 10. Toggling another collection koboSync 0 -> 1 auto-unblocks book-dm-1a.
+	col2 := koboTestDecode[map[string]any](t, f.jsonRequest("POST", "/api/v1/collections", owner,
+		map[string]any{"name": "Secondary Off Col", "seriesIds": []string{"ser-dm-1"}}, 200))
+	col2ID := col2["id"].(string)
+	f.request("DELETE", devAPath+"/v1/library/"+alias1A, "", nil, nil, 204)
+	_, tokA = syncAll(devAPath, tokA)
+	f.jsonRequest("PATCH", "/api/v1/collections/"+col2ID, owner, map[string]bool{"koboSync": true}, 204)
+	afterToggle, _ := syncAll(devAPath, tokA)
+	if len(afterToggle) != 1 || afterToggle[0].NewEntitlement == nil || afterToggle[0].NewEntitlement.BookEntitlement.ID != alias1A {
+		t.Fatalf("toggling col2 koboSync 0->1 must auto-unblock book-dm-1a, got %+v", afterToggle)
 	}
 }

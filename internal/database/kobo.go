@@ -203,7 +203,11 @@ func (s *Store) ListKoboUploadsForDevice(ctx context.Context, deviceID string) (
 	return s.queryKoboUploads(ctx, `user_id=? AND deleted_at=0 AND EXISTS (
 SELECT 1 FROM kobo_devices d JOIN users u ON u.id=d.user_id AND u.enabled=1
 WHERE d.user_id=kobo_uploads.user_id AND d.id=? AND (target_device_id='' OR target_device_id=d.id)
-AND (d.unread_only=0 OR completed=0))`, UserIDFromContext(ctx), deviceID)
+AND (d.unread_only=0 OR completed=0)
+AND NOT EXISTS (
+  SELECT 1 FROM kobo_device_dismissed_items dm
+  WHERE dm.device_id=d.id AND dm.item_type='upload' AND dm.item_id=kobo_uploads.id
+))`, UserIDFromContext(ctx), deviceID)
 }
 
 func (s *Store) queryKoboUploads(ctx context.Context, predicate string, args ...any) ([]KoboUpload, error) {
@@ -642,6 +646,10 @@ AND (d.unread_only=0 OR NOT EXISTS (
   SELECT 1 FROM book_read_progress p WHERE p.user_id=u.id AND p.book_id=b.id AND p.completed=1)))`
 		}
 		args = append(args, deviceID)
+		query += ` AND NOT EXISTS (
+  SELECT 1 FROM kobo_device_dismissed_items dm
+  WHERE dm.device_id=? AND dm.item_type='comic' AND dm.item_id=b.id)`
+		args = append(args, deviceID)
 	}
 	orderClause := ` ORDER BY b.id`
 	if ordered {
@@ -829,4 +837,501 @@ WHERE s.id IN ` + Placeholders(len(chunk))
 		rows.Close()
 	}
 	return out, nil
+}
+
+// KoboDismissedItemRef identifies a dismissed comic or upload item for a Kobo device.
+type KoboDismissedItemRef struct {
+	ItemType string `json:"itemType"`
+	ItemID   string `json:"itemId"`
+}
+
+// KoboDismissedItem describes an effective dismissed item shown in account management.
+type KoboDismissedItem struct {
+	ItemType    string `json:"itemType"`
+	ItemID      string `json:"itemId"`
+	Title       string `json:"title"`
+	SeriesTitle string `json:"seriesTitle"`
+	DismissedAt int64  `json:"dismissedAt"`
+}
+
+func normalizeKoboDismissedRefs(items []KoboDismissedItemRef) []KoboDismissedItemRef {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[KoboDismissedItemRef]struct{}, len(items))
+	out := make([]KoboDismissedItemRef, 0, len(items))
+	for _, item := range items {
+		item.ItemType = strings.TrimSpace(item.ItemType)
+		item.ItemID = strings.TrimSpace(item.ItemID)
+		if (item.ItemType != "comic" && item.ItemType != "upload") || item.ItemID == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+// DismissKoboDeviceItems records per-device removals initiated from a Kobo e-reader
+// without mutating kobo_device_entitlements so CommitKoboSyncWithFormatVersion stays
+// the single sync writer.
+func (s *Store) DismissKoboDeviceItems(ctx context.Context, deviceID string, items []KoboDismissedItemRef) (int, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return 0, sql.ErrNoRows
+	}
+	userID := UserIDFromContext(ctx)
+	if scope, scoped := UserScopeFromContext(ctx); scoped && scope.UserID != userID {
+		return 0, sql.ErrNoRows
+	}
+	normalized := normalizeKoboDismissedRefs(items)
+	written := 0
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_devices WHERE id=? AND user_id=?)`, deviceID, userID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return sql.ErrNoRows
+		}
+		if len(normalized) == 0 {
+			return nil
+		}
+		now := time.Now().Unix()
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
+VALUES(?,?,?,?)
+ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET dismissed_at=excluded.dismissed_at`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, item := range normalized {
+			if _, err := stmt.ExecContext(ctx, deviceID, item.ItemType, item.ItemID, now); err != nil {
+				return err
+			}
+			written++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return written, nil
+}
+
+// RestoreKoboDeviceDismissedItems deletes dismissed rows for deviceID (all visible rows
+// when restoreAll is true, or the specified visible items otherwise) and atomically marks
+// any matching non-removed kobo_device_entitlements row is_removed=1 so a device that
+// lost network after DELETE still receives a fresh NewEntitlement on its next incremental sync.
+func (s *Store) RestoreKoboDeviceDismissedItems(ctx context.Context, deviceID string, restoreAll bool, items []KoboDismissedItemRef) (int, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return 0, sql.ErrNoRows
+	}
+	userID := UserIDFromContext(ctx)
+	scope, scoped := UserScopeFromContext(ctx)
+	if scoped && scope.UserID != userID {
+		return 0, sql.ErrNoRows
+	}
+	requested := normalizeKoboDismissedRefs(items)
+	if !restoreAll && len(requested) == 0 {
+		return 0, nil
+	}
+
+	restoredCount := 0
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_devices WHERE id=? AND user_id=?)`, deviceID, userID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return sql.ErrNoRows
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+SELECT dm.item_type, dm.item_id,
+       COALESCE(b.id,''), COALESCE(b.library_id,''),
+       CASE WHEN b.id IS NOT NULL
+             AND l.enabled=1
+             AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+             AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+             AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
+               SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
+             AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR COALESCE(sm.is_nsfw,0)=0)
+            THEN 1 ELSE 0 END AS comic_visible,
+       COALESCE(sm.is_nsfw,0) AS comic_nsfw,
+       CASE WHEN ku.id IS NOT NULL AND ku.deleted_at=0
+             AND (ku.target_device_id='' OR ku.target_device_id=d.id)
+            THEN 1 ELSE 0 END AS upload_visible
+FROM kobo_device_dismissed_items dm
+JOIN kobo_devices d ON d.id=dm.device_id AND d.user_id=?
+JOIN users u ON u.id=d.user_id AND u.enabled=1
+LEFT JOIN books b ON dm.item_type='comic' AND b.id=dm.item_id
+LEFT JOIN libraries l ON l.id=b.library_id
+LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+LEFT JOIN kobo_uploads ku ON dm.item_type='upload' AND ku.id=dm.item_id AND ku.user_id=d.user_id
+WHERE dm.device_id=?`, userID, deviceID)
+		if err != nil {
+			return err
+		}
+		var visible, orphans []KoboDismissedItemRef
+		visibleSet := make(map[KoboDismissedItemRef]struct{})
+		for rows.Next() {
+			var ref KoboDismissedItemRef
+			var bookID, libID string
+			var comicVisible, comicNSFW, uploadVisible int
+			if err := rows.Scan(&ref.ItemType, &ref.ItemID, &bookID, &libID, &comicVisible, &comicNSFW, &uploadVisible); err != nil {
+				rows.Close()
+				return err
+			}
+			switch ref.ItemType {
+			case "comic":
+				if bookID == "" {
+					orphans = append(orphans, ref)
+					continue
+				}
+				if comicVisible == 1 && (!scoped || (scope.DisplaysLibrary(libID) && (scope.EffectiveShowNSFW() || comicNSFW == 0))) {
+					visible = append(visible, ref)
+					visibleSet[ref] = struct{}{}
+				}
+			case "upload":
+				if uploadVisible == 1 {
+					visible = append(visible, ref)
+					visibleSet[ref] = struct{}{}
+				} else {
+					orphans = append(orphans, ref)
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		var toDelete []KoboDismissedItemRef
+		if restoreAll {
+			toDelete = make([]KoboDismissedItemRef, 0, len(visible)+len(orphans))
+			toDelete = append(toDelete, visible...)
+			toDelete = append(toDelete, orphans...)
+			restoredCount = len(visible)
+		} else {
+			toDelete = make([]KoboDismissedItemRef, 0, len(requested))
+			for _, ref := range requested {
+				if _, ok := visibleSet[ref]; ok {
+					toDelete = append(toDelete, ref)
+					restoredCount++
+				}
+			}
+		}
+		if len(toDelete) == 0 {
+			return nil
+		}
+
+		delStmt, err := tx.PrepareContext(ctx, `DELETE FROM kobo_device_dismissed_items WHERE device_id=? AND item_type=? AND item_id=?`)
+		if err != nil {
+			return err
+		}
+		defer delStmt.Close()
+		updStmt, err := tx.PrepareContext(ctx, `UPDATE kobo_device_entitlements SET is_removed=1 WHERE device_id=? AND item_type=? AND item_id=? AND is_removed=0`)
+		if err != nil {
+			return err
+		}
+		defer updStmt.Close()
+		for _, ref := range toDelete {
+			if _, err := delStmt.ExecContext(ctx, deviceID, ref.ItemType, ref.ItemID); err != nil {
+				return err
+			}
+			if _, err := updStmt.ExecContext(ctx, deviceID, ref.ItemType, ref.ItemID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return restoredCount, nil
+}
+
+// KoboDeviceDismissedCounts returns the effective dismissed count for every Kobo device
+// belonging to userID in a single batch query (zero N+1, filtering deleted/hidden/unauthorized items).
+func (s *Store) KoboDeviceDismissedCounts(ctx context.Context, userID string) (map[string]int, error) {
+	if userID == "" {
+		userID = UserIDFromContext(ctx)
+	}
+	scope, scoped := UserScopeFromContext(ctx)
+	if scoped && scope.UserID != userID {
+		return nil, sql.ErrNoRows
+	}
+	comicQuery := `
+SELECT dm.device_id, b.library_id, COUNT(*)
+FROM kobo_devices d
+JOIN users u ON u.id=d.user_id AND u.enabled=1
+JOIN kobo_device_dismissed_items dm ON dm.device_id=d.id AND dm.item_type='comic'
+JOIN books b ON b.id=dm.item_id
+JOIN libraries l ON l.id=b.library_id AND l.enabled=1
+WHERE d.user_id=?
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+  AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+  AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
+    SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
+  AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR NOT EXISTS (
+    SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1))`
+	if scoped && !scope.EffectiveShowNSFW() {
+		comicQuery += `
+  AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
+	}
+	comicQuery += `
+GROUP BY dm.device_id, b.library_id
+UNION ALL
+SELECT dm.device_id, '', COUNT(*)
+FROM kobo_devices d
+JOIN users u ON u.id=d.user_id AND u.enabled=1
+JOIN kobo_device_dismissed_items dm ON dm.device_id=d.id AND dm.item_type='upload'
+JOIN kobo_uploads ku ON ku.id=dm.item_id AND ku.user_id=d.user_id AND ku.deleted_at=0
+  AND (ku.target_device_id='' OR ku.target_device_id=d.id)
+WHERE d.user_id=?
+GROUP BY dm.device_id`
+
+	rows, err := s.db.QueryContext(ctx, comicQuery, userID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	for rows.Next() {
+		var devID, libID string
+		var cnt int
+		if err := rows.Scan(&devID, &libID, &cnt); err != nil {
+			return nil, err
+		}
+		if libID != "" && scoped && !scope.DisplaysLibrary(libID) {
+			continue
+		}
+		counts[devID] += cnt
+	}
+	return counts, rows.Err()
+}
+
+// ListKoboDeviceDismissedItems lists currently effective dismissed comics and uploads
+// for a single Kobo device ordered by dismissed_at DESC, without reading zip_indexes or archives.
+func (s *Store) ListKoboDeviceDismissedItems(ctx context.Context, userID, deviceID string) ([]KoboDismissedItem, error) {
+	if userID == "" {
+		userID = UserIDFromContext(ctx)
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, sql.ErrNoRows
+	}
+	scope, scoped := UserScopeFromContext(ctx)
+	if scoped && scope.UserID != userID {
+		return nil, sql.ErrNoRows
+	}
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_devices WHERE id=? AND user_id=?)`, deviceID, userID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, sql.ErrNoRows
+	}
+
+	comicWhere := `
+  AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
+  AND NOT EXISTS (SELECT 1 FROM user_hidden_libraries h WHERE h.user_id=u.id AND h.library_id=l.id)
+  AND (u.all_libraries=1 OR u.role='admin' OR EXISTS (
+    SELECT 1 FROM user_library_access a WHERE a.user_id=u.id AND a.library_id=l.id))
+  AND (u.show_nsfw=1 AND (u.allow_nsfw=1 OR u.role='admin') OR COALESCE(sm.is_nsfw,0)=0)`
+	if scoped && !scope.EffectiveShowNSFW() {
+		comicWhere += ` AND COALESCE(sm.is_nsfw,0)=0`
+	}
+
+	query := `
+SELECT item_type, item_id, library_id, primary_title, fallback_name, series_meta_title, series_name, dismissed_at
+FROM (
+  SELECT 'comic' AS item_type,
+         dm.item_id AS item_id,
+         b.library_id AS library_id,
+         COALESCE(bm.title,'') AS primary_title,
+         COALESCE(b.name,'') AS fallback_name,
+         COALESCE(sm.title,'') AS series_meta_title,
+         COALESCE(s.name,'') AS series_name,
+         dm.dismissed_at AS dismissed_at
+  FROM kobo_device_dismissed_items dm
+  JOIN kobo_devices d ON d.id=dm.device_id AND d.user_id=?
+  JOIN users u ON u.id=d.user_id AND u.enabled=1
+  JOIN books b ON b.id=dm.item_id
+  JOIN series s ON s.id=b.series_id
+  JOIN libraries l ON l.id=b.library_id AND l.enabled=1
+  LEFT JOIN book_metadata bm ON bm.book_id=b.id
+  LEFT JOIN series_metadata sm ON sm.series_id=b.series_id
+  WHERE dm.device_id=? AND dm.item_type='comic'` + comicWhere + `
+  UNION ALL
+  SELECT 'upload' AS item_type,
+         dm.item_id AS item_id,
+         '' AS library_id,
+         COALESCE(ku.title,'') AS primary_title,
+         COALESCE(ku.filename,'') AS fallback_name,
+         '' AS series_meta_title,
+         '' AS series_name,
+         dm.dismissed_at AS dismissed_at
+  FROM kobo_device_dismissed_items dm
+  JOIN kobo_devices d ON d.id=dm.device_id AND d.user_id=?
+  JOIN users u ON u.id=d.user_id AND u.enabled=1
+  JOIN kobo_uploads ku ON ku.id=dm.item_id AND ku.user_id=d.user_id AND ku.deleted_at=0
+    AND (ku.target_device_id='' OR ku.target_device_id=d.id)
+  WHERE dm.device_id=? AND dm.item_type='upload'
+)
+ORDER BY dismissed_at DESC, item_type ASC, item_id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, userID, deviceID, userID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]KoboDismissedItem, 0)
+	for rows.Next() {
+		var item KoboDismissedItem
+		var libID, primaryTitle, fallbackName, seriesMetaTitle, seriesName string
+		if err := rows.Scan(&item.ItemType, &item.ItemID, &libID, &primaryTitle, &fallbackName, &seriesMetaTitle, &seriesName, &item.DismissedAt); err != nil {
+			return nil, err
+		}
+		if item.ItemType == "comic" && scoped && !scope.DisplaysLibrary(libID) {
+			continue
+		}
+		title := strings.TrimSpace(primaryTitle)
+		if title == "" {
+			title = strings.TrimSpace(StripArchiveExt(strings.TrimSpace(fallbackName)))
+		}
+		if title == "" {
+			title = strings.TrimSpace(fallbackName)
+		}
+		seriesTitle := strings.TrimSpace(seriesMetaTitle)
+		if seriesTitle == "" {
+			seriesTitle = strings.TrimSpace(seriesName)
+		}
+		item.Title = title
+		item.SeriesTitle = seriesTitle
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// unblockKoboDismissedBooksTx removes comic dismissals across all Kobo devices owned by
+// userID for the specified bookIDs and flips any corresponding non-removed entitlement
+// rows to is_removed=1 so incremental syncs always deliver NewEntitlement.
+func unblockKoboDismissedBooksTx(ctx context.Context, tx *sql.Tx, userID string, bookIDs []string) error {
+	unique := cleanStringSliceCaseSensitive(bookIDs)
+	if userID == "" || len(unique) == 0 {
+		return nil
+	}
+	var hasDismissed int
+	if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM kobo_device_dismissed_items dm
+  JOIN kobo_devices d ON d.id=dm.device_id
+  WHERE d.user_id=? AND dm.item_type='comic'
+)`, userID).Scan(&hasDismissed); err != nil {
+		return err
+	}
+	if hasDismissed == 0 {
+		return nil
+	}
+	type removedPair struct{ deviceID, itemID string }
+	var removed []removedPair
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, userID)
+		for _, bid := range chunk {
+			args = append(args, bid)
+		}
+		rows, err := tx.QueryContext(ctx, `
+DELETE FROM kobo_device_dismissed_items
+WHERE item_type='comic'
+  AND device_id IN (SELECT id FROM kobo_devices WHERE user_id=?)
+  AND item_id IN `+Placeholders(len(chunk))+`
+RETURNING device_id, item_id`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var pair removedPair
+			if err := rows.Scan(&pair.deviceID, &pair.itemID); err != nil {
+				rows.Close()
+				return err
+			}
+			removed = append(removed, pair)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+UPDATE kobo_device_entitlements SET is_removed=1
+WHERE device_id=? AND item_type='comic' AND item_id=? AND is_removed=0`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, pair := range removed {
+		if _, err := stmt.ExecContext(ctx, pair.deviceID, pair.itemID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unblockKoboDismissedSeriesTx removes comic dismissals for all books belonging to
+// seriesIDs across all Kobo devices owned by userID.
+func unblockKoboDismissedSeriesTx(ctx context.Context, tx *sql.Tx, userID string, seriesIDs []string) error {
+	unique := cleanStringSliceCaseSensitive(seriesIDs)
+	if userID == "" || len(unique) == 0 {
+		return nil
+	}
+	var hasDismissed int
+	if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM kobo_device_dismissed_items dm
+  JOIN kobo_devices d ON d.id=dm.device_id
+  WHERE d.user_id=? AND dm.item_type='comic'
+)`, userID).Scan(&hasDismissed); err != nil {
+		return err
+	}
+	if hasDismissed == 0 {
+		return nil
+	}
+	var bookIDs []string
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, sid := range chunk {
+			args[i] = sid
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var bid string
+			if err := rows.Scan(&bid); err != nil {
+				rows.Close()
+				return err
+			}
+			bookIDs = append(bookIDs, bid)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	return unblockKoboDismissedBooksTx(ctx, tx, userID, bookIDs)
 }

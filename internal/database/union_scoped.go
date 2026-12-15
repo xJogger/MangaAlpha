@@ -1750,6 +1750,56 @@ WHERE book_id IN (
 				}
 			}
 		}
+
+		var hasDismissed int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
+			return int(migCol), int(migRL), err
+		}
+		if hasDismissed != 0 {
+			for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
+				ph := Placeholders(len(chunk))
+				args := make([]any, len(chunk))
+				for i, bid := range chunk {
+					args[i] = bid
+				}
+				resIns, err := tx.ExecContext(ctx, `
+INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
+SELECT dm.device_id,'comic',ubs.union_book_id,MAX(dm.dismissed_at)
+FROM union_book_sources ubs
+JOIN kobo_device_dismissed_items dm ON dm.item_type='comic' AND dm.item_id=ubs.source_book_id
+WHERE ubs.union_book_id IN `+ph+`
+GROUP BY dm.device_id, ubs.union_book_id
+ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
+  dismissed_at=CASE WHEN excluded.dismissed_at > kobo_device_dismissed_items.dismissed_at
+                    THEN excluded.dismissed_at ELSE kobo_device_dismissed_items.dismissed_at END`, args...)
+				if err != nil {
+					return int(migCol), int(migRL), err
+				}
+				n, _ := resIns.RowsAffected()
+				needDismissedDelete := n > 0
+				if !needDismissedDelete {
+					var hasSource int
+					if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM union_book_sources ubs
+  JOIN kobo_device_dismissed_items dm ON dm.item_type='comic' AND dm.item_id=ubs.source_book_id
+  WHERE ubs.union_book_id IN `+ph+`
+)`, args...).Scan(&hasSource); err != nil {
+						return int(migCol), int(migRL), err
+					}
+					needDismissedDelete = hasSource != 0
+				}
+				if needDismissedDelete {
+					if _, err := tx.ExecContext(ctx, `
+DELETE FROM kobo_device_dismissed_items
+WHERE item_type='comic' AND item_id IN (
+  SELECT source_book_id FROM union_book_sources WHERE union_book_id IN `+ph+`
+)`, args...); err != nil {
+						return int(migCol), int(migRL), err
+					}
+				}
+			}
+		}
 	}
 
 	return int(migCol), int(migRL), nil

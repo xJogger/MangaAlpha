@@ -1458,6 +1458,7 @@
     const load = async () => {
       const { devices = [], models = [], koboBaseUrl = '' } = await api(koboDeviceAPI, { isCurrent });
       if (!isCurrent()) return;
+      const devicesById = new Map(devices.map(d => [d.id, d]));
       onCount(devices.length);
       deviceList.innerHTML = `
         ${syncURL ? `<label class="field">Kobo eReader.conf · [OneStoreServices]
@@ -1470,6 +1471,10 @@
           ${device.detectedModel && (device.matchedPreset?.id || device.detectedModel) !== device.modelId ? `<div class="kobo-actions">
             <span class="badge">检测到型号：${esc(device.detectedModel)}</span>
             ${device.matchedPreset ? '<button type="button" class="btn btn-sm" data-kobo-adopt>一键采用</button>' : ''}
+          </div>` : ''}
+          ${Number(device.dismissedCount) > 0 ? `<div class="kobo-actions" data-kobo-dismissed-bar>
+            <span class="kobo-muted">已在设备端移除 ${Number(device.dismissedCount)} 本</span>
+            <button type="button" class="btn btn-sm" data-kobo-dismissed-view>查看 / 恢复</button>
           </div>` : ''}
           <details><summary>转换与同步设置</summary>${koboDeviceFormHTML(models, device)}</details>
           <div class="kobo-actions"><button type="button" class="btn btn-sm" data-kobo-rotate>重新生成同步链接</button>
@@ -1531,10 +1536,96 @@
           setURL(result.syncUrl);
           return true;
         });
+        const viewBtn = row.querySelector('[data-kobo-dismissed-view]');
+        if (viewBtn) {
+          const dev = devicesById.get(row.dataset.koboDevice);
+          viewBtn.onclick = () => { if (dev) openKoboDismissedModal(dev, isCurrent, load); };
+        }
       }
     };
     try { await load(); }
     catch (err) { if (isCurrent() && err.name !== 'AbortError') deviceList.textContent = err.message; }
+  }
+
+  function openKoboDismissedModal(device, isCurrent, onRestored) {
+    const baseURL = `${koboDeviceAPI}/${encodeURIComponent(device.id)}/dismissed`;
+    openModal({
+      title: `${device.name} · 已在设备端移除`,
+      maxWidth: '560px',
+      bodyHTML: '<div id="kobo-dismissed-list"><p class="kobo-muted">正在加载…</p></div>',
+      footHTML: '<button type="button" class="btn btn-sm" id="kobo-dismissed-close">关闭</button>' +
+        '<button type="button" class="btn btn-sm btn-primary" id="kobo-dismissed-restore-all" hidden>全部恢复</button>',
+      onMount: () => {
+        const listEl = document.getElementById('kobo-dismissed-list');
+        const closeBtn = document.getElementById('kobo-dismissed-close');
+        const restoreAllBtn = document.getElementById('kobo-dismissed-restore-all');
+        if (closeBtn) closeBtn.onclick = closeModal;
+        const refresh = async () => {
+          try {
+            const data = await api(baseURL, { isCurrent });
+            if (!isCurrent() || !listEl || !listEl.isConnected) return;
+            const items = Array.isArray(data && data.items) ? data.items : [];
+            if (restoreAllBtn) restoreAllBtn.hidden = items.length === 0;
+            if (!items.length) {
+              listEl.innerHTML = '<p class="kobo-muted">当前没有在设备端移除的书籍。</p>';
+              return;
+            }
+            listEl.innerHTML = items.map(item => {
+              const meta = [];
+              if (item.seriesTitle) meta.push(item.seriesTitle);
+              else if (item.itemType === 'upload') meta.push('已上传书籍');
+              if (item.dismissedAt) meta.push(`移除于 ${fmtTime(item.dismissedAt * 1000)}`);
+              return `<div class="kobo-actions" data-kobo-dismissed-row style="justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--border)">
+                <div style="min-width:0;flex:1 1 200px">
+                  <div style="font-weight:600;overflow-wrap:anywhere">${esc(item.title || item.itemId)}</div>
+                  ${meta.length ? `<div class="kobo-muted" style="font-size:12px">${esc(meta.join(' · '))}</div>` : ''}
+                </div>
+                <button type="button" class="btn btn-sm" data-kobo-restore-type="${esc(item.itemType)}" data-kobo-restore-id="${esc(item.itemId)}">恢复</button>
+              </div>`;
+            }).join('');
+            for (const btn of listEl.querySelectorAll('[data-kobo-restore-id]')) {
+              btn.onclick = async () => {
+                btn.disabled = true;
+                try {
+                  await api(`${baseURL}/restore`, {
+                    method: 'POST',
+                    body: { items: [{ itemType: btn.dataset.koboRestoreType, itemId: btn.dataset.koboRestoreId }] },
+                    isCurrent,
+                  });
+                  if (!isCurrent()) return;
+                  toast('已恢复，Kobo 下次同步时将重新推送');
+                  if (onRestored) await onRestored();
+                  await refresh();
+                } catch (err) {
+                  if (isCurrent() && err.name !== 'AbortError') toast(err.message, 'error');
+                  btn.disabled = false;
+                }
+              };
+            }
+          } catch (err) {
+            if (!isCurrent() || !listEl || !listEl.isConnected || err.name === 'AbortError') return;
+            if (restoreAllBtn) restoreAllBtn.hidden = true;
+            listEl.innerHTML = `<p class="kobo-warning">${esc(err.message)}</p>`;
+          }
+        };
+        if (restoreAllBtn) {
+          restoreAllBtn.onclick = async () => {
+            restoreAllBtn.disabled = true;
+            try {
+              await api(`${baseURL}/restore`, { method: 'POST', body: { all: true }, isCurrent });
+              if (!isCurrent()) return;
+              toast('已恢复，Kobo 下次同步时将重新推送');
+              closeModal();
+              if (onRestored) await onRestored();
+            } catch (err) {
+              if (isCurrent() && err.name !== 'AbortError') toast(err.message, 'error');
+              restoreAllBtn.disabled = false;
+            }
+          };
+        }
+        refresh();
+      },
+    });
   }
 
   function koboListControls(enabled) {

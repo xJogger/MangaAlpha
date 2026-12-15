@@ -735,7 +735,7 @@ CREATE TABLE IF NOT EXISTS library_metadata_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_prio ON library_metadata_sources(library_id, priority);
 CREATE INDEX IF NOT EXISTS idx_lib_meta_sources_source ON library_metadata_sources(source_id);
-` + metadataUnionSchema + externalIngestLogsSchema + statsRollupSchema
+` + metadataUnionSchema + externalIngestLogsSchema + statsRollupSchema + koboDeviceDismissedSchema
 
 const effectiveBookNumberIndexes = `
 CREATE INDEX IF NOT EXISTS idx_books_series_eff_number ON books(series_id, effective_number_sort, name COLLATE NOCASE, id);
@@ -953,6 +953,18 @@ CREATE TABLE IF NOT EXISTS external_ingest_logs (
   created_at TEXT NOT NULL,
   completed_at TEXT NOT NULL DEFAULT ''
 );
+`
+
+const koboDeviceDismissedSchema = `
+CREATE TABLE IF NOT EXISTS kobo_device_dismissed_items (
+  device_id TEXT NOT NULL REFERENCES kobo_devices(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK(item_type IN ('comic','upload')),
+  item_id TEXT NOT NULL,
+  dismissed_at INTEGER NOT NULL,
+  PRIMARY KEY(device_id, item_type, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kobo_dismissed_lookup
+  ON kobo_device_dismissed_items(item_type, item_id, device_id);
 `
 
 const unionBookMetadataDirtySchema = `
