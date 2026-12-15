@@ -799,6 +799,7 @@
           <span>模式：<strong>${rep.direct ? '直连' : esc(rep.proxyUrl)}</strong></span>
           ${fmtItem('api.bgm.tv', rep.api)}
           ${fmtItem('GitHub 离线库源', rep.archive)}
+          ${rep.githubRelease ? fmtItem('GitHub 发布页', rep.githubRelease) : ''}
         </div>`;
         if (probeBox) probeBox.innerHTML = state.bgmProxyProbeHTML;
       } catch (err) {
@@ -1803,7 +1804,7 @@
     const apwTotalBindings = Number(apwData && apwData.totalBindings) || 0;
     const isAndroidUA = navigator.userAgent.includes('FK115Android/');
     const selfUpdateBusy = isSelfUpdateBusyState(upd.selfUpdateState) || Boolean(state.selfUpdateTracker && state.selfUpdateTracker.active);
-    const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate);
+    const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate) && !upd.checksumsUnavailable;
     const entries = cache.entries || {};
     const pickCacheStat = (t) => (Array.isArray(entries) ? entries.find((e) => e && e.type === t) : entries[t]) || {};
     const rangeStat = pickCacheStat('range');
@@ -1904,8 +1905,9 @@
             : (upd.latestVersion ? `<span class="badge badge-success">已是最新版本 (${esc(upd.latestVersion)})</span>` : `<span class="badge">尚未检查</span>`)}
           ${upd.checkedAt ? `<span style="font-size:12px;color:var(--text-muted)">最近检查：${fmtTime(upd.checkedAt)}</span>` : ''}
         </div>
-        ${upd.lastError ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理；若刚在『元数据刮削』页填写了代理，请确认已点击『保存刮削设置』而不仅是『测试代理』）</div>` : ''}
-        ${!isAndroidUA && !upd.selfUpdateSupported && upd.selfUpdateReason ? `<div class="update-notice" id="upd-self-update-reason">${esc(upd.selfUpdateReason)}</div>` : ''}
+        ${upd.hasUpdate && upd.checksumsUnavailable ? `<div class="update-notice update-notice-warn" id="upd-checksums-unavailable-banner">已发现新版本 <strong>${esc(upd.latestVersion)}</strong>，但校验文件（SHA256SUMS）下载受阻，暂无法一键自升级。可在「元数据刮削」页配置代理后重试${upd.releaseUrl ? `，或<a href="${esc(upd.releaseUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600">手动前往发布页下载 ↗</a>` : '，或手动前往发布页下载'}。</div>` : ''}
+        ${upd.lastError && !(upd.hasUpdate && upd.checksumsUnavailable) ? `<div style="font-size:12.5px;color:var(--danger);margin-bottom:10px">最近检查失败：${esc(upd.lastError)}（若无法直连 GitHub，可在「元数据刮削」页配置网络代理；若刚在『元数据刮削』页填写了代理，请确认已点击『保存刮削设置』而不仅是『测试代理』）</div>` : ''}
+        ${!isAndroidUA && !upd.selfUpdateSupported && upd.selfUpdateReason && !(upd.hasUpdate && upd.checksumsUnavailable) ? `<div class="update-notice" id="upd-self-update-reason">${esc(upd.selfUpdateReason)}</div>` : ''}
         ${upd.inDocker && upd.dockerCommand ? `
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
             <div class="code-box" style="flex:1 1 200px;min-width:0;max-width:100%">${esc(upd.dockerCommand)}</div>
@@ -2111,7 +2113,8 @@
           const st = await api('/admin/api/update/check', { method: 'POST' });
           state.updateStatus = st;
           paintAdminUpdateBanner(st);
-          if (st && st.lastError) toast(`检查失败：${st.lastError}`, 'error');
+          if (st && st.hasUpdate && st.checksumsUnavailable) toast(`发现新版本 ${st.latestVersion}，但校验文件下载受阻`);
+          else if (st && st.lastError) toast(`检查失败：${st.lastError}`, 'error');
           else if (st && st.hasUpdate) toast(`发现新版本 ${st.latestVersion}`);
           else toast('当前已是最新版本');
           void refreshSettings();

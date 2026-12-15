@@ -787,8 +787,8 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   );
   assert.match(
     serviceCodeOnly,
-    /STICKER_WORKER_TIMEOUT_MS\s*=\s*2500\b/,
-    'BubbleDetectionService.ts must enforce 2500ms sticker worker timeout'
+    /STICKER_WORKER_TIMEOUT_MS\s*=\s*6000\b/,
+    'BubbleDetectionService.ts must enforce 6000ms sticker worker timeout'
   );
   // v4.4.2 R1 FastROI expansion (280 / 720 / 0.65)
   assert.match(

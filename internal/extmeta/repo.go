@@ -39,12 +39,44 @@ var (
 
 // HTTPStatusError reports an unexpected upstream HTTP status for a metadata operation.
 type HTTPStatusError struct {
-	StatusCode int
-	Op         string
+	StatusCode  int
+	Op          string
+	RateLimited bool
 }
 
 func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("%s returned HTTP %d", e.Op, e.StatusCode)
+}
+
+func (e *HTTPStatusError) IsRateLimited() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusTooManyRequests || (e.StatusCode == http.StatusForbidden && e.RateLimited)
+}
+
+func (e *HTTPStatusError) DiagnosticCode() string {
+	if e == nil {
+		return "HTTP_ERROR"
+	}
+	if e.IsRateLimited() {
+		return "RATE_LIMITED"
+	}
+	switch e.StatusCode {
+	case http.StatusForbidden:
+		return "HTTP_403"
+	case http.StatusUnauthorized:
+		return "AUTH_FAILED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return "UPSTREAM_GATEWAY_ERROR"
+	default:
+		if e.StatusCode >= 500 && e.StatusCode <= 599 {
+			return "UPSTREAM_GATEWAY_ERROR"
+		}
+		return "HTTP_ERROR"
+	}
 }
 
 // RepoManifest describes a Mihon-style declarative external metadata repository.

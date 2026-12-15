@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
 
 const (
@@ -32,17 +34,24 @@ const (
 	sqliteFileMagic                   = "SQLite format 3\x00"
 )
 
+var releaseAPICheckTimeout = 15 * time.Second
+
 // RemoteUpdateInfo describes the outcome of checking a remote asset or release for changes.
 type RemoteUpdateInfo struct {
-	HasUpdate   bool   `json:"hasUpdate"`
-	DownloadURL string `json:"downloadUrl,omitempty"`
-	AssetName   string `json:"assetName,omitempty"`
-	ETag        string `json:"etag,omitempty"`
-	LastMod     string `json:"lastModified,omitempty"`
-	Size        int64  `json:"size,omitempty"`
-	UpdatedAt   string `json:"updatedAt,omitempty"`
-	Digest      string `json:"digest,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	HasUpdate          bool   `json:"hasUpdate"`
+	DownloadURL        string `json:"downloadUrl,omitempty"`
+	AssetName          string `json:"assetName,omitempty"`
+	ETag               string `json:"etag,omitempty"`
+	LastMod            string `json:"lastModified,omitempty"`
+	Size               int64  `json:"size,omitempty"`
+	UpdatedAt          string `json:"updatedAt,omitempty"`
+	Digest             string `json:"digest,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	FallbackUsed       bool   `json:"fallbackUsed,omitempty"`
+	FallbackFromCode   string `json:"fallbackFromCode,omitempty"`
+	FallbackHTTPStatus int    `json:"fallbackHttpStatus,omitempty"`
+
+	fallbackAPIErr error
 }
 
 // DownloadResult contains byte counts, checksums, and HTTP cache validators for a completed download.
@@ -104,13 +113,49 @@ func CheckRemoteUpdate(
 	prevUpdatedAt = strings.TrimSpace(prevUpdatedAt)
 
 	if releaseAPIURL != "" {
-		info, err := checkReleaseAPIUpdate(ctx, client, releaseAPIURL, downloadURL, assetName, prevSize, prevUpdatedAt)
+		apiCtx := ctx
+		var cancelAPI context.CancelFunc
+		if downloadURL != "" && releaseAPICheckTimeout > 0 {
+			apiCtx, cancelAPI = context.WithTimeout(ctx, releaseAPICheckTimeout)
+		}
+		info, err := checkReleaseAPIUpdate(apiCtx, client, releaseAPIURL, downloadURL, assetName, prevSize, prevUpdatedAt)
+		if cancelAPI != nil {
+			cancelAPI()
+		}
 		if err != nil {
-			return RemoteUpdateInfo{}, err
+			if downloadURL != "" && ctx.Err() == nil && shouldFallbackReleaseAPIError(err) {
+				headInfo, headErr := checkHeadUpdate(ctx, client, downloadURL, prevETag, prevLastMod, prevSize)
+				if headErr != nil {
+					return RemoteUpdateInfo{}, &SyncPhaseError{
+						Phase:         SyncPhaseDownload,
+						Err:           headErr,
+						ReleaseAPIErr: err,
+					}
+				}
+				// Without ETag or Last-Modified validators from HEAD, treat as updateable so rolling assets are not skipped.
+				if headInfo.ETag == "" && headInfo.LastMod == "" {
+					headInfo.HasUpdate = true
+					headInfo.Reason = "missing_validators"
+				}
+				headInfo.FallbackUsed = true
+				headInfo.FallbackFromCode = diagnostics.ClassifyError(err)
+				headInfo.fallbackAPIErr = err
+				var httpErr *HTTPStatusError
+				if errors.As(err, &httpErr) {
+					headInfo.FallbackHTTPStatus = httpErr.StatusCode
+				}
+				recordReleaseAPIFallbackDiagnostic(headInfo)
+				return headInfo, nil
+			}
+			return RemoteUpdateInfo{}, &SyncPhaseError{Phase: SyncPhaseReleaseAPI, Err: err}
 		}
 		// If release payload lacks updated_at and size, fall back to HEAD on resolved downloadURL.
 		if info.UpdatedAt == "" && info.Size <= 0 && info.DownloadURL != "" && (prevETag != "" || prevLastMod != "") {
-			return checkHeadUpdate(ctx, client, info.DownloadURL, prevETag, prevLastMod, prevSize)
+			headInfo, headErr := checkHeadUpdate(ctx, client, info.DownloadURL, prevETag, prevLastMod, prevSize)
+			if headErr != nil {
+				return RemoteUpdateInfo{}, &SyncPhaseError{Phase: SyncPhaseDownload, Err: headErr}
+			}
+			return headInfo, nil
 		}
 		return info, nil
 	}
@@ -118,7 +163,62 @@ func CheckRemoteUpdate(
 	if downloadURL == "" {
 		return RemoteUpdateInfo{}, fmt.Errorf("%w: either downloadURL or releaseAPIURL must be provided", ErrInvalidConfig)
 	}
-	return checkHeadUpdate(ctx, client, downloadURL, prevETag, prevLastMod, prevSize)
+	headInfo, err := checkHeadUpdate(ctx, client, downloadURL, prevETag, prevLastMod, prevSize)
+	if err != nil {
+		return RemoteUpdateInfo{}, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
+	}
+	return headInfo, nil
+}
+
+func shouldFallbackReleaseAPIError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrSSRFBlocked) ||
+		errors.Is(err, ErrInvalidURL) ||
+		errors.Is(err, ErrInvalidProxyURL) ||
+		errors.Is(err, ErrInvalidConfig) {
+		return false
+	}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusForbidden ||
+			httpErr.StatusCode == http.StatusTooManyRequests ||
+			(httpErr.StatusCode >= 500 && httpErr.StatusCode <= 599)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	switch diagnostics.ClassifyError(err) {
+	case "TIMEOUT", "CONN_RESET", "TLS_ERROR", "CONN_REFUSED", "DNS_ERROR":
+		return true
+	default:
+		return false
+	}
+}
+
+func recordReleaseAPIFallbackDiagnostic(info RemoteUpdateInfo) {
+	ev := diagnostics.Event{
+		Level:     diagnostics.LevelInfo,
+		Component: "extmeta",
+		Stage:     "extmeta_sync",
+		Action:    "release_api_fallback",
+		Code:      info.FallbackFromCode,
+		Detail:    "release API check failed; fell back to direct download URL",
+		Meta: map[string]any{
+			"phase":  "release_api_fallback",
+			"reason": info.Reason,
+		},
+	}
+	if info.FallbackHTTPStatus > 0 {
+		ev.Meta["httpStatus"] = info.FallbackHTTPStatus
+	}
+	diagnostics.Default().Record(ev)
 }
 
 func checkReleaseAPIUpdate(
@@ -145,7 +245,23 @@ func checkReleaseAPIUpdate(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return RemoteUpdateInfo{}, &HTTPStatusError{StatusCode: resp.StatusCode, Op: "fetch release API"}
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests
+		if resp.StatusCode == http.StatusForbidden {
+			if strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0" {
+				rateLimited = true
+			} else {
+				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				lower := strings.ToLower(string(snippet))
+				if strings.Contains(lower, "rate limit") || strings.Contains(lower, "abuse detection") {
+					rateLimited = true
+				}
+			}
+		}
+		return RemoteUpdateInfo{}, &HTTPStatusError{
+			StatusCode:  resp.StatusCode,
+			Op:          "fetch release API",
+			RateLimited: rateLimited,
+		}
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxReleaseJSONBytes+1))

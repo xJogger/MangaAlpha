@@ -25,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
@@ -332,5 +333,119 @@ func TestCloseSSERejectsNewSubscribers(t *testing.T) {
 	}
 	if _, _, ok := server.sse.subscribe("admin"); ok {
 		t.Fatal("new stream was admitted during shutdown")
+	}
+}
+
+func TestProxyConnectivityIncludesGitHubReleaseWithoutRedirect(t *testing.T) {
+	var redirectFollowed bool
+	var probeHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			probeHits++
+			http.Redirect(w, r, "/xJogger/MangaAlpha/releases/tag/v4.5.0", http.StatusFound)
+		case "/xJogger/MangaAlpha/releases/tag/v4.5.0":
+			redirectFollowed = true
+			w.WriteHeader(http.StatusOK)
+		case "/fail":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// 1. Direct probe helper verifies 302 counts as OK and never follows redirect.
+	pOK := probeGitHubReleaseConnectivity(t.Context(), "", ts.URL+"/releases/latest")
+	if !pOK.OK || pOK.Detail != "HTTP 302" || probeHits != 1 || redirectFollowed {
+		t.Fatalf("unexpected 302 probe: %+v hits=%d redirectFollowed=%v", pOK, probeHits, redirectFollowed)
+	}
+	pFail := probeGitHubReleaseConnectivity(t.Context(), "", ts.URL+"/fail")
+	if pFail.OK || pFail.Error != "HTTP 503" {
+		t.Fatalf("unexpected 503 probe: %+v", pFail)
+	}
+
+	// 2. End-to-end POST /admin/api/bangumi/proxy/test returns githubRelease field alongside api & archive.
+	origURL := githubReleaseProbeURL
+	githubReleaseProbeURL = ts.URL + "/releases/latest"
+	t.Cleanup(func() { githubReleaseProbeURL = origURL })
+
+	srv, _, _ := buildTestServerWithUpdater(t, nil)
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/bangumi/proxy/test", strings.NewReader(`{"proxyUrl":"http://127.0.0.1:1"}`))
+	req.SetBasicAuth("admin", "password123")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/api/bangumi/proxy/test code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Direct        bool                   `json:"direct"`
+		API           bangumi.EndpointProbe  `json:"api"`
+		Archive       bangumi.EndpointProbe  `json:"archive"`
+		GitHubRelease *bangumi.EndpointProbe `json:"githubRelease"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode proxy test response: %v", err)
+	}
+	if body.GitHubRelease == nil || body.GitHubRelease.OK || body.GitHubRelease.Error == "" {
+		t.Fatalf("expected structured githubRelease failure against unreachable proxy, got %+v", body.GitHubRelease)
+	}
+}
+
+func TestDiagArchivePageReadThrottleHTTP(t *testing.T) {
+	prevDiag := diagnostics.Default()
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+	diagnostics.SetDefault(rec)
+	t.Cleanup(func() { diagnostics.SetDefault(prevDiag) })
+
+	srv, store, dataDir := buildTestServerWithUpdater(t, nil)
+	srv.WithDiagnostics(rec)
+
+	libRoot := filepath.Join(dataDir, "corrupt-lib")
+	if err := os.MkdirAll(filepath.Join(libRoot, "Broken"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	corruptPath := filepath.Join(libRoot, "Broken", "bad.cbz")
+	if err := os.WriteFile(corruptPath, []byte("not-a-valid-zip-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(t.Context(), database.Library{
+		ID: "lib-corrupt", Name: "Corrupt Lib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(t.Context(), `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-broken','lib-corrupt','s-broken','Broken','Broken',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-broken','s-broken','lib-corrupt','Broken/bad.cbz','s-broken','','bad.cbz',20,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'scan');`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate flipping through 4 pages of a corrupt archive: diagnostics must throttle to 1 event per (bookId, code).
+	for page := 1; page <= 4; page++ {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/books/b-broken/pages/%d", page), nil)
+		req.SetBasicAuth("admin", "password123")
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("page %d status = %d, want 422 (body=%s)", page, rr.Code, rr.Body.String())
+		}
+	}
+
+	events := rec.Recent(50)
+	archiveErrCount := 0
+	for _, ev := range events {
+		if ev.Component == "archive" && ev.CorrelationID == "b-broken" && ev.Level == diagnostics.LevelError {
+			archiveErrCount++
+		}
+	}
+	if archiveErrCount != 1 {
+		t.Fatalf("expected corrupt archive errors throttled to 1 event, got %d: %+v", archiveErrCount, events)
 	}
 }

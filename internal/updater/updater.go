@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,10 +29,12 @@ import (
 const (
 	DefaultLatestReleaseURL       = "https://api.github.com/repos/xJogger/MangaAlpha/releases/latest"
 	DefaultReleaseHTMLFallbackURL = "https://github.com/xJogger/MangaAlpha/releases/latest"
+	DefaultMirrorLatestURL        = "https://malpha.cc/releases/latest.json"
 	DefaultReleaseDownloadBaseURL = "https://github.com/xJogger/MangaAlpha/releases/download"
 	DefaultReleaseTagBaseURL      = "https://github.com/xJogger/MangaAlpha/releases/tag"
 	releaseTagPathPrefix          = "/xjogger/mangaalpha/releases/tag/"
 	fallbackReleaseNotesNotice    = "已通过免限流回退通道获取最新版本信息，完整更新日志请点击上方链接前往 GitHub Release 查看。"
+	mirrorReleaseNotesNotice      = "已通过官方镜像版本通道发现最新版本信息，完整更新日志请点击上方链接前往 GitHub Release 查看。"
 	SettingUpdateCheckEnabled     = "update_check_enabled"
 	SettingUpdateDismissedVersion = "update_dismissed_version"
 	SettingUpdateCacheJSON        = "update_check_cache_json"
@@ -51,7 +54,15 @@ const (
 
 	maxSelfUpdateArchiveBytes = 256 << 20 // 256 MiB
 	maxFallbackChecksumsBytes = 64 << 10  // 64 KiB
+	maxMirrorJSONBytes        = 16 << 10  // 16 KiB
 	backupExtraBufferBytes    = 64 << 20  // 64 MiB
+)
+
+var (
+	apiProbeTimeout         = 10 * time.Second
+	webRedirectProbeTimeout = 10 * time.Second
+	mirrorProbeTimeout      = 10 * time.Second
+	checksumsProbeTimeout   = 10 * time.Second
 )
 
 var (
@@ -74,26 +85,33 @@ var allowedUpdateHosts = map[string]bool{
 	"github-releases.githubusercontent.com": true,
 }
 
+// allowedMirrorHosts is strictly limited to Tier 3 read-only version discovery JSON.
+// Executables and SHA256SUMS are ALWAYS restricted to allowedUpdateHosts (GitHub).
+var allowedMirrorHosts = map[string]bool{
+	"malpha.cc": true,
+}
+
 type Status struct {
-	CurrentVersion   string `json:"currentVersion"`
-	LatestVersion    string `json:"latestVersion,omitempty"`
-	HasUpdate        bool   `json:"hasUpdate"`
-	Dismissed        bool   `json:"dismissed"`
-	DismissedVersion string `json:"dismissedVersion,omitempty"`
-	AutoCheckEnabled bool   `json:"autoCheckEnabled"`
-	Platform         string `json:"platform"`
-	InDocker         bool   `json:"inDocker"`
-	DockerCommand    string `json:"dockerCommand,omitempty"`
-	ReleaseURL       string `json:"releaseUrl,omitempty"`
-	ReleaseNotes     string `json:"releaseNotes,omitempty"`
-	PublishedAt      string `json:"publishedAt,omitempty"`
-	AssetName        string `json:"assetName,omitempty"`
-	AssetURL         string `json:"assetUrl,omitempty"`
-	AssetSize        int64  `json:"assetSize,omitempty"`
-	ChecksumsURL     string `json:"checksumsUrl,omitempty"`
-	CheckedAt        string `json:"checkedAt,omitempty"`
-	Checking         bool   `json:"checking"`
-	LastError        string `json:"lastError,omitempty"`
+	CurrentVersion       string `json:"currentVersion"`
+	LatestVersion        string `json:"latestVersion,omitempty"`
+	HasUpdate            bool   `json:"hasUpdate"`
+	Dismissed            bool   `json:"dismissed"`
+	DismissedVersion     string `json:"dismissedVersion,omitempty"`
+	AutoCheckEnabled     bool   `json:"autoCheckEnabled"`
+	Platform             string `json:"platform"`
+	InDocker             bool   `json:"inDocker"`
+	DockerCommand        string `json:"dockerCommand,omitempty"`
+	ReleaseURL           string `json:"releaseUrl,omitempty"`
+	ReleaseNotes         string `json:"releaseNotes,omitempty"`
+	PublishedAt          string `json:"publishedAt,omitempty"`
+	AssetName            string `json:"assetName,omitempty"`
+	AssetURL             string `json:"assetUrl,omitempty"`
+	AssetSize            int64  `json:"assetSize,omitempty"`
+	ChecksumsURL         string `json:"checksumsUrl,omitempty"`
+	ChecksumsUnavailable bool   `json:"checksumsUnavailable,omitempty"`
+	CheckedAt            string `json:"checkedAt,omitempty"`
+	Checking             bool   `json:"checking"`
+	LastError            string `json:"lastError,omitempty"`
 
 	// Self-update capability, diagnostics & live progress fields (always populated).
 	SelfUpdateSupported     bool   `json:"selfUpdateSupported"`
@@ -138,15 +156,16 @@ func (p SelfUpdatePlan) CleanupStaging() {
 }
 
 type cachedRelease struct {
-	LatestVersion string `json:"latestVersion"`
-	ReleaseURL    string `json:"releaseUrl"`
-	ReleaseNotes  string `json:"releaseNotes"`
-	PublishedAt   string `json:"publishedAt"`
-	AssetName     string `json:"assetName"`
-	AssetURL      string `json:"assetUrl"`
-	AssetSize     int64  `json:"assetSize"`
-	ChecksumsURL  string `json:"checksumsUrl"`
-	CheckedAt     string `json:"checkedAt"`
+	LatestVersion        string `json:"latestVersion"`
+	ReleaseURL           string `json:"releaseUrl"`
+	ReleaseNotes         string `json:"releaseNotes"`
+	PublishedAt          string `json:"publishedAt"`
+	AssetName            string `json:"assetName"`
+	AssetURL             string `json:"assetUrl"`
+	AssetSize            int64  `json:"assetSize"`
+	ChecksumsURL         string `json:"checksumsUrl"`
+	ChecksumsUnavailable bool   `json:"checksumsUnavailable,omitempty"`
+	CheckedAt            string `json:"checkedAt"`
 }
 
 type Service struct {
@@ -156,6 +175,8 @@ type Service struct {
 	releaseAPIURL          string
 	releaseHTMLFallbackURL string
 	releaseDownloadBaseURL string
+	mirrorLatestURL        string
+	mirrorLatestDisabled   bool
 	currentVersion         string
 	goos                   string
 	goarch                 string
@@ -176,6 +197,8 @@ type Service struct {
 	mu                 sync.RWMutex
 	checking           bool
 	lastError          string
+	autoCheckFailures  int
+	lastAutoFailAt     time.Time
 	cached             cachedRelease
 	evictedCached      cachedRelease
 	applyActive        bool
@@ -268,6 +291,18 @@ func (s *Service) SetAllowLoopbackTestURLs(allow bool) {
 	}
 	s.mu.Lock()
 	s.allowLoopbackTest = allow
+	s.mu.Unlock()
+}
+
+// SetMirrorLatestURL overrides or disables (when empty) the Tier 3 read-only latest.json fallback URL.
+func (s *Service) SetMirrorLatestURL(rawURL string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	s.mu.Lock()
+	s.mirrorLatestURL = trimmed
+	s.mirrorLatestDisabled = trimmed == ""
 	s.mu.Unlock()
 }
 
@@ -413,6 +448,17 @@ func (s *Service) backgroundLoop() {
 	}
 }
 
+func autoCheckBackoffInterval(failures int) time.Duration {
+	switch {
+	case failures >= 4:
+		return 12 * time.Hour
+	case failures >= 3:
+		return 6 * time.Hour
+	default:
+		return 0
+	}
+}
+
 func (s *Service) maybeAutoCheck() {
 	if !s.autoCheckEnabled(s.ctx) {
 		return
@@ -420,7 +466,14 @@ func (s *Service) maybeAutoCheck() {
 	s.mu.RLock()
 	cur := s.currentVersion
 	c := s.cached
+	fails := s.autoCheckFailures
+	lastFail := s.lastAutoFailAt
 	s.mu.RUnlock()
+	if backoff := autoCheckBackoffInterval(fails); backoff > 0 && !lastFail.IsZero() {
+		if s.nowFunc().Sub(lastFail) < backoff {
+			return
+		}
+	}
 	if isStaleCachedRelease(c, cur) {
 		c = cachedRelease{}
 	}
@@ -432,9 +485,15 @@ func (s *Service) maybeAutoCheck() {
 			}
 		}
 	}
-	checkCtx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
+	checkCtx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 	defer cancel()
-	_, _ = s.CheckNow(checkCtx)
+	_, err := s.CheckNow(checkCtx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.mu.Lock()
+		s.autoCheckFailures++
+		s.lastAutoFailAt = s.nowFunc()
+		s.mu.Unlock()
+	}
 }
 
 func (s *Service) detectCapabilityLocked(goos, goarch, cur string, inDocker bool) SelfUpdateCapability {
@@ -512,7 +571,11 @@ func (s *Service) Status(ctx context.Context) Status {
 		dockerCmd = fmt.Sprintf("docker pull blacktal/fake-komga-115:%s", ensureVPrefix(c.LatestVersion))
 	}
 
-	if hasUpdate && capRes.Supported {
+	checksumsUnavailable := hasUpdate && c.ChecksumsUnavailable
+	if checksumsUnavailable {
+		capRes.Supported = false
+		capRes.Reason = fmt.Sprintf("已发现新版本 %s，但校验文件（SHA256SUMS）下载受阻，暂无法一键自升级。可配置代理后重试，或手动前往发布页下载。", c.LatestVersion)
+	} else if hasUpdate && capRes.Supported {
 		expectedAsset := expectedAssetFilename(c.LatestVersion, goos, goarch)
 		if !buildinfo.IsOfficialReleaseVersion(c.LatestVersion) {
 			capRes.Supported = false
@@ -555,6 +618,7 @@ func (s *Service) Status(ctx context.Context) Status {
 		AssetURL:                c.AssetURL,
 		AssetSize:               c.AssetSize,
 		ChecksumsURL:            c.ChecksumsURL,
+		ChecksumsUnavailable:    checksumsUnavailable,
 		CheckedAt:               c.CheckedAt,
 		Checking:                checking,
 		LastError:               lastErr,
@@ -616,6 +680,32 @@ func isAllowedUpdateURL(rawURL string, allowLoopbackTest bool) error {
 	return nil
 }
 
+func isAllowedMirrorURL(rawURL string, allowLoopbackTest bool) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("empty mirror URL")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || u.User != nil {
+		return errors.New("invalid mirror URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return errors.New("mirror URL missing host")
+	}
+	if allowLoopbackTest && (host == "127.0.0.1" || host == "localhost" || host == "::1") && (scheme == "http" || scheme == "https") {
+		return nil
+	}
+	if scheme != "https" {
+		return fmt.Errorf("mirror URL must use https: %s", scheme)
+	}
+	if !allowedMirrorHosts[host] {
+		return fmt.Errorf("untrusted mirror host: %s", host)
+	}
+	return nil
+}
+
 func (s *Service) httpClient(ctx context.Context, timeout time.Duration) (*http.Client, string) {
 	proxyRaw := ""
 	if s.store != nil {
@@ -669,22 +759,67 @@ type githubReleaseDTO struct {
 	} `json:"assets"`
 }
 
-func (s *Service) fallbackEndpointsLocked(apiURL string) (htmlURL, downloadBaseURL string, ok bool) {
+func (s *Service) fallbackEndpointsLocked(apiURL string) (htmlURL, downloadBaseURL, mirrorURL string, hasWeb, hasMirror bool) {
+	dlBase := strings.TrimRight(strings.TrimSpace(s.releaseDownloadBaseURL), "/")
+	if dlBase == "" {
+		dlBase = DefaultReleaseDownloadBaseURL
+	}
 	if fb := strings.TrimSpace(s.releaseHTMLFallbackURL); fb != "" {
-		dlBase := strings.TrimRight(strings.TrimSpace(s.releaseDownloadBaseURL), "/")
-		if dlBase == "" {
-			dlBase = DefaultReleaseDownloadBaseURL
-		}
-		return fb, dlBase, true
+		htmlURL, hasWeb = fb, true
+	} else if apiURL == DefaultLatestReleaseURL {
+		htmlURL, hasWeb = DefaultReleaseHTMLFallbackURL, true
 	}
-	if apiURL == DefaultLatestReleaseURL {
-		dlBase := strings.TrimRight(strings.TrimSpace(s.releaseDownloadBaseURL), "/")
-		if dlBase == "" {
-			dlBase = DefaultReleaseDownloadBaseURL
+	if !s.mirrorLatestDisabled {
+		if m := strings.TrimSpace(s.mirrorLatestURL); m != "" {
+			mirrorURL, hasMirror = m, true
+		} else if apiURL == DefaultLatestReleaseURL {
+			mirrorURL, hasMirror = DefaultMirrorLatestURL, true
 		}
-		return DefaultReleaseHTMLFallbackURL, dlBase, true
 	}
-	return "", "", false
+	return htmlURL, dlBase, mirrorURL, hasWeb, hasMirror
+}
+
+func shouldFallbackCheckError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var statusErr *githubHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.statusCode == http.StatusForbidden ||
+			statusErr.statusCode == http.StatusTooManyRequests ||
+			(statusErr.statusCode >= 500 && statusErr.statusCode <= 599)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	switch diagnostics.ClassifyError(err) {
+	case "TIMEOUT", "CONN_RESET", "TLS_ERROR", "CONN_REFUSED", "DNS_ERROR":
+		return true
+	default:
+		return false
+	}
+}
+
+func httpStatusFromErr(err error) int {
+	var statusErr *githubHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.statusCode
+	}
+	return 0
+}
+
+func probeContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, timeout)
 }
 
 func extractReleaseTagFromPath(p string) (string, bool) {
@@ -699,18 +834,14 @@ func extractReleaseTagFromPath(p string) (string, bool) {
 	return tag, true
 }
 
-func (s *Service) checkViaGitHubWebRedirect(
+func (s *Service) resolveTagViaGitHubWebRedirect(
 	ctx context.Context,
 	client *http.Client,
-	goos, goarch string,
-	fallbackHTMLURL, downloadBaseURL string,
+	fallbackHTMLURL string,
 	allowLoopback bool,
-) (cachedRelease, error) {
+) (string, error) {
 	if err := isAllowedUpdateURL(fallbackHTMLURL, allowLoopback); err != nil {
-		return cachedRelease{}, err
-	}
-	if err := isAllowedUpdateURL(downloadBaseURL, allowLoopback); err != nil {
-		return cachedRelease{}, err
+		return "", err
 	}
 
 	redirectClient := *client
@@ -735,16 +866,18 @@ func (s *Service) checkViaGitHubWebRedirect(
 		return nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fallbackHTMLURL, nil)
+	reqCtx, cancel := probeContext(ctx, webRedirectProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fallbackHTMLURL, nil)
 	if err != nil {
-		return cachedRelease{}, err
+		return "", err
 	}
 	req.Header.Set("User-Agent", updateUserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 
 	resp, err := redirectClient.Do(req)
 	if err != nil {
-		return cachedRelease{}, err
+		return "", err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
@@ -754,41 +887,132 @@ func (s *Service) checkViaGitHubWebRedirect(
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		loc := strings.TrimSpace(resp.Header.Get("Location"))
 		if loc == "" {
-			return cachedRelease{}, fmt.Errorf("%w: missing redirect location", errInvalidReleaseTag)
+			return "", fmt.Errorf("%w: missing redirect location", errInvalidReleaseTag)
 		}
 		targetURL, parseErr := resp.Request.URL.Parse(loc)
 		if parseErr != nil {
-			return cachedRelease{}, fmt.Errorf("%w: invalid redirect location", errInvalidReleaseTag)
+			return "", fmt.Errorf("%w: invalid redirect location", errInvalidReleaseTag)
 		}
 		if err := isAllowedUpdateURL(targetURL.String(), allowLoopback); err != nil {
-			return cachedRelease{}, fmt.Errorf("redirect blocked: %w", err)
+			return "", fmt.Errorf("redirect blocked: %w", err)
 		}
 		var ok bool
 		tag, ok = extractReleaseTagFromPath(targetURL.Path)
 		if !ok {
-			return cachedRelease{}, fmt.Errorf("%w: unexpected redirect path", errInvalidReleaseTag)
+			return "", fmt.Errorf("%w: unexpected redirect path", errInvalidReleaseTag)
 		}
 	case http.StatusOK:
 		var ok bool
 		tag, ok = extractReleaseTagFromPath(resp.Request.URL.Path)
 		if !ok {
-			return cachedRelease{}, fmt.Errorf("%w: release redirect did not resolve to tag path", errInvalidReleaseTag)
+			return "", fmt.Errorf("%w: release redirect did not resolve to tag path", errInvalidReleaseTag)
 		}
 	default:
-		return cachedRelease{}, newGitHubHTTPStatusError("GitHub release web fallback", resp, nil)
+		return "", newGitHubHTTPStatusError("GitHub release web fallback", resp, nil)
 	}
 
 	if !buildinfo.IsOfficialReleaseVersion(tag) {
-		return cachedRelease{}, fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
+		return "", fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
+	}
+	return tag, nil
+}
+
+type mirrorLatestDTO struct {
+	TagName     string `json:"tagName"`
+	HTMLURL     string `json:"htmlUrl"`
+	PublishedAt string `json:"publishedAt"`
+}
+
+func (s *Service) resolveTagViaMirrorJSON(
+	ctx context.Context,
+	client *http.Client,
+	mirrorURL string,
+	allowLoopback bool,
+) (tag, releaseURL, publishedAt string, err error) {
+	if err := isAllowedMirrorURL(mirrorURL, allowLoopback); err != nil {
+		return "", "", "", err
 	}
 
+	mirrorClient := *client
+	mirrorClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("too many redirects")
+		}
+		if err := isAllowedMirrorURL(req.URL.String(), allowLoopback); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if len(via) > 0 {
+			orig := via[0].URL
+			if !strings.EqualFold(orig.Scheme, req.URL.Scheme) || !strings.EqualFold(orig.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+			}
+		}
+		return nil
+	}
+
+	reqCtx, cancel := probeContext(ctx, mirrorProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, mirrorURL, nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	req.Header.Set("User-Agent", updateUserAgent)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := mirrorClient.Do(req)
+	if err != nil {
+		return "", "", "", err
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMirrorJSONBytes+1))
+	resp.Body.Close()
+	if readErr != nil {
+		return "", "", "", readErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", newGitHubHTTPStatusError("mirror latest check", resp, body)
+	}
+	if int64(len(body)) > maxMirrorJSONBytes {
+		return "", "", "", errors.New("mirror latest response exceeds size limit")
+	}
+
+	var dto mirrorLatestDTO
+	if err := json.Unmarshal(body, &dto); err != nil {
+		return "", "", "", fmt.Errorf("decode mirror latest JSON: %w", err)
+	}
+	tag = strings.TrimSpace(dto.TagName)
+	if !buildinfo.IsOfficialReleaseVersion(tag) {
+		return "", "", "", fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
+	}
+	// Always canonicalize the release page URL to official GitHub Release tag page.
+	releaseURL = DefaultReleaseTagBaseURL + "/" + url.PathEscape(tag)
+	if rawPub := strings.TrimSpace(dto.PublishedAt); rawPub != "" {
+		if _, parseErr := time.Parse(time.RFC3339, rawPub); parseErr == nil {
+			publishedAt = rawPub
+		}
+	}
+	return tag, releaseURL, publishedAt, nil
+}
+
+func (s *Service) fetchChecksumsForTag(
+	ctx context.Context,
+	client *http.Client,
+	tag, releaseURL, publishedAt, notes, goos, goarch, downloadBaseURL string,
+	allowLoopback bool,
+) (cachedRelease, error) {
+	if err := isAllowedUpdateURL(downloadBaseURL, allowLoopback); err != nil {
+		return cachedRelease{}, err
+	}
 	dlBase := strings.TrimRight(downloadBaseURL, "/")
 	checksumsURL := dlBase + "/" + url.PathEscape(tag) + "/SHA256SUMS"
 	if err := isAllowedUpdateURL(checksumsURL, allowLoopback); err != nil {
 		return cachedRelease{}, err
 	}
 
-	sumReq, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+	sumCtx, cancel := probeContext(ctx, checksumsProbeTimeout)
+	defer cancel()
+	sumReq, err := http.NewRequestWithContext(sumCtx, http.MethodGet, checksumsURL, nil)
 	if err != nil {
 		return cachedRelease{}, err
 	}
@@ -825,14 +1049,16 @@ func (s *Service) checkViaGitHubWebRedirect(
 	}
 
 	return cachedRelease{
-		LatestVersion: tag,
-		ReleaseURL:    DefaultReleaseTagBaseURL + "/" + url.PathEscape(tag),
-		ReleaseNotes:  fallbackReleaseNotesNotice,
-		AssetName:     assetName,
-		AssetURL:      assetURL,
-		AssetSize:     0,
-		ChecksumsURL:  checksumsURL,
-		CheckedAt:     s.nowFunc().UTC().Format(time.RFC3339),
+		LatestVersion:        tag,
+		ReleaseURL:           releaseURL,
+		ReleaseNotes:         notes,
+		PublishedAt:          publishedAt,
+		AssetName:            assetName,
+		AssetURL:             assetURL,
+		AssetSize:            0,
+		ChecksumsURL:         checksumsURL,
+		ChecksumsUnavailable: false,
+		CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
 	}, nil
 }
 
@@ -844,10 +1070,11 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	}
 	s.checking = true
 	s.lastError = ""
+	cur := s.currentVersion
 	goos, goarch := s.goos, s.goarch
 	apiURL := s.releaseAPIURL
 	allowLoopback := s.allowLoopbackTest
-	fallbackHTMLURL, fallbackDLBase, canFallback := s.fallbackEndpointsLocked(apiURL)
+	fallbackHTMLURL, fallbackDLBase, mirrorURL, hasWebFallback, hasMirrorFallback := s.fallbackEndpointsLocked(apiURL)
 	s.mu.Unlock()
 
 	defer func() {
@@ -857,66 +1084,63 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	}()
 
 	if err := isAllowedUpdateURL(apiURL, allowLoopback); err != nil {
-		s.recordError(err)
+		s.recordCheckError("api", err, false)
 		return s.Status(ctx), err
 	}
 
-	client, _ := s.httpClient(ctx, 25*time.Second)
+	client, proxyRaw := s.httpClient(ctx, 25*time.Second)
 	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	proxied := proxyRaw != ""
+
+	// Tier 1: GitHub Releases API (short bounded timeout to preserve fallback budget).
+	var apiErr error
+	var body []byte
+	apiCtx, cancelAPI := probeContext(ctx, apiProbeTimeout)
+	req, err := http.NewRequestWithContext(apiCtx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		s.recordError(err)
+		cancelAPI()
+		s.recordCheckError("api", err, proxied)
 		return s.Status(ctx), err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", updateUserAgent)
 
-	resp, err := client.Do(req)
-	if err != nil {
-		s.recordError(err)
-		return s.Status(ctx), err
-	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	resp.Body.Close()
-	if readErr != nil {
-		s.recordError(readErr)
-		return s.Status(ctx), readErr
-	}
-	if resp.StatusCode != http.StatusOK {
-		statusErr := newGitHubHTTPStatusError("GitHub release check", resp, body)
-		if canFallback && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) {
-			fallbackCache, fbErr := s.checkViaGitHubWebRedirect(ctx, client, goos, goarch, fallbackHTMLURL, fallbackDLBase, allowLoopback)
-			if fbErr == nil {
-				s.mu.Lock()
-				s.cached = fallbackCache
-				s.evictedCached = cachedRelease{}
-				s.lastError = ""
-				s.mu.Unlock()
-				s.saveCached(ctx, fallbackCache)
-				diagnostics.Default().Record(diagnostics.Event{
-					Level:     diagnostics.LevelInfo,
-					Component: "updater",
-					Stage:     "update_check",
-					Action:    "fallback_ok",
-					Detail:    fmt.Sprintf("resolved %s via GitHub web redirect fallback after API HTTP %d", fallbackCache.LatestVersion, resp.StatusCode),
-				})
-				return s.Status(ctx), nil
-			}
-			s.recordError(fbErr)
-			return s.Status(ctx), fbErr
+	resp, doErr := client.Do(req)
+	if doErr != nil {
+		apiErr = doErr
+	} else {
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			apiErr = readErr
+		} else if resp.StatusCode != http.StatusOK {
+			apiErr = newGitHubHTTPStatusError("GitHub release check", resp, body)
 		}
-		s.recordError(statusErr)
-		return s.Status(ctx), statusErr
 	}
+	cancelAPI()
+
+	if apiErr != nil {
+		if ctx.Err() == nil && (hasWebFallback || hasMirrorFallback) && shouldFallbackCheckError(apiErr) {
+			return s.checkViaFallbackTiers(
+				ctx, client, cur, goos, goarch,
+				fallbackHTMLURL, fallbackDLBase, mirrorURL,
+				hasWebFallback, hasMirrorFallback, allowLoopback, proxied, apiErr,
+			)
+		}
+		s.recordCheckError("api", apiErr, proxied)
+		return s.Status(ctx), apiErr
+	}
+
 	var dto githubReleaseDTO
 	if err := json.Unmarshal(body, &dto); err != nil {
-		s.recordError(err)
+		s.recordCheckError("api", err, proxied)
 		return s.Status(ctx), err
 	}
 	tag := strings.TrimSpace(dto.TagName)
 	if tag == "" {
 		err = errors.New("latest release missing tag_name")
-		s.recordError(err)
+		s.recordCheckError("api", err, proxied)
 		return s.Status(ctx), err
 	}
 
@@ -926,30 +1150,229 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 		notes = notes[:4000] + "\n…"
 	}
 	c := cachedRelease{
-		LatestVersion: tag,
-		ReleaseURL:    strings.TrimSpace(dto.HTMLURL),
-		ReleaseNotes:  notes,
-		PublishedAt:   strings.TrimSpace(dto.PublishedAt),
-		AssetName:     assetName,
-		AssetURL:      assetURL,
-		AssetSize:     assetSize,
-		ChecksumsURL:  checksumsURL,
-		CheckedAt:     s.nowFunc().UTC().Format(time.RFC3339),
+		LatestVersion:        tag,
+		ReleaseURL:           strings.TrimSpace(dto.HTMLURL),
+		ReleaseNotes:         notes,
+		PublishedAt:          strings.TrimSpace(dto.PublishedAt),
+		AssetName:            assetName,
+		AssetURL:             assetURL,
+		AssetSize:            assetSize,
+		ChecksumsURL:         checksumsURL,
+		ChecksumsUnavailable: false,
+		CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
 	}
 	s.mu.Lock()
 	s.cached = c
 	s.evictedCached = cachedRelease{}
 	s.lastError = ""
+	s.autoCheckFailures = 0
+	s.lastAutoFailAt = time.Time{}
 	s.mu.Unlock()
 	s.saveCached(ctx, c)
 	return s.Status(ctx), nil
 }
 
+func (s *Service) checkViaFallbackTiers(
+	ctx context.Context,
+	client *http.Client,
+	cur, goos, goarch string,
+	fallbackHTMLURL, fallbackDLBase, mirrorURL string,
+	hasWebFallback, hasMirrorFallback, allowLoopback, proxied bool,
+	apiErr error,
+) (Status, error) {
+	var (
+		tag             string
+		releaseURL      string
+		publishedAt     string
+		notes           string
+		discoveredPhase string
+		lastPhase       = "api"
+		lastErr         = apiErr
+	)
+
+	// Tier 2: GitHub Releases web 302 redirect (no API quota).
+	if hasWebFallback {
+		webTag, webErr := s.resolveTagViaGitHubWebRedirect(ctx, client, fallbackHTMLURL, allowLoopback)
+		if webErr == nil {
+			tag = webTag
+			releaseURL = DefaultReleaseTagBaseURL + "/" + url.PathEscape(webTag)
+			notes = fallbackReleaseNotesNotice
+			discoveredPhase = "web_redirect"
+		} else {
+			lastPhase = "web_redirect"
+			lastErr = webErr
+			if !hasMirrorFallback || ctx.Err() != nil || !shouldFallbackCheckError(webErr) {
+				s.recordCheckError(lastPhase, lastErr, proxied)
+				return s.Status(ctx), lastErr
+			}
+		}
+	}
+
+	// Tier 3: Read-only mirror latest.json discovery (version discovery ONLY; downloads stay strictly on GitHub).
+	if tag == "" && hasMirrorFallback && ctx.Err() == nil {
+		mTag, mReleaseURL, mPublishedAt, mErr := s.resolveTagViaMirrorJSON(ctx, client, mirrorURL, allowLoopback)
+		if mErr != nil {
+			s.recordCheckError("mirror_json", mErr, proxied)
+			return s.Status(ctx), mErr
+		}
+		tag = mTag
+		releaseURL = mReleaseURL
+		publishedAt = mPublishedAt
+		notes = mirrorReleaseNotesNotice
+		discoveredPhase = "mirror_json"
+	}
+
+	if tag == "" {
+		s.recordCheckError(lastPhase, lastErr, proxied)
+		return s.Status(ctx), lastErr
+	}
+
+	// Verify platform asset & SHA256SUMS strictly from GitHub Release download host.
+	fallbackCache, sumErr := s.fetchChecksumsForTag(ctx, client, tag, releaseURL, publishedAt, notes, goos, goarch, fallbackDLBase, allowLoopback)
+	if sumErr == nil {
+		s.mu.Lock()
+		s.cached = fallbackCache
+		s.evictedCached = cachedRelease{}
+		s.lastError = ""
+		s.autoCheckFailures = 0
+		s.lastAutoFailAt = time.Time{}
+		s.mu.Unlock()
+		s.saveCached(ctx, fallbackCache)
+
+		meta := map[string]any{
+			"phase":   discoveredPhase,
+			"proxied": proxied,
+			"version": fallbackCache.LatestVersion,
+		}
+		if apiStatus := httpStatusFromErr(apiErr); apiStatus > 0 {
+			meta["httpStatus"] = apiStatus
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "fallback_ok",
+			Detail:    fmt.Sprintf("resolved %s via %s fallback after API %s", fallbackCache.LatestVersion, discoveredPhase, diagnostics.ClassifyError(apiErr)),
+			Meta:      meta,
+		})
+		return s.Status(ctx), nil
+	}
+
+	if errors.Is(sumErr, errReleaseAssetPending) {
+		s.recordCheckError("checksums", sumErr, proxied)
+		return s.Status(ctx), sumErr
+	}
+
+	// SHA256SUMS fetch failed (blocked/network/5xx/403/429): preserve discovered official release!
+	cmp := CompareVersions(tag, cur)
+	if cmp > 0 {
+		partial := cachedRelease{
+			LatestVersion:        tag,
+			ReleaseURL:           releaseURL,
+			ReleaseNotes:         notes,
+			PublishedAt:          publishedAt,
+			ChecksumsUnavailable: true,
+			CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
+		}
+		cleanWarn := UpdateError("已发现新版本，但校验文件下载受阻", sumErr).Error()
+		s.mu.Lock()
+		s.cached = partial
+		s.evictedCached = cachedRelease{}
+		s.lastError = cleanWarn
+		s.autoCheckFailures = 0
+		s.lastAutoFailAt = time.Time{}
+		s.mu.Unlock()
+		s.saveCached(ctx, partial)
+
+		fbMeta := map[string]any{
+			"phase":   discoveredPhase,
+			"proxied": proxied,
+			"version": tag,
+		}
+		if apiStatus := httpStatusFromErr(apiErr); apiStatus > 0 {
+			fbMeta["httpStatus"] = apiStatus
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "fallback_ok",
+			Detail:    fmt.Sprintf("discovered %s via %s fallback", tag, discoveredPhase),
+			Meta:      fbMeta,
+		})
+
+		sumMeta := map[string]any{
+			"phase":   "checksums",
+			"proxied": proxied,
+			"version": tag,
+		}
+		if sumStatus := httpStatusFromErr(sumErr); sumStatus > 0 {
+			sumMeta["httpStatus"] = sumStatus
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelWarn,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "checksums_unavailable",
+			Code:      diagnostics.ClassifyError(sumErr),
+			Detail:    cleanWarn,
+			Meta:      sumMeta,
+		})
+		return s.Status(ctx), nil
+	}
+
+	if cmp == 0 {
+		same := cachedRelease{
+			LatestVersion:        tag,
+			ReleaseURL:           releaseURL,
+			ReleaseNotes:         notes,
+			PublishedAt:          publishedAt,
+			ChecksumsUnavailable: false,
+			CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
+		}
+		s.mu.Lock()
+		s.cached = same
+		s.evictedCached = cachedRelease{}
+		s.lastError = ""
+		s.autoCheckFailures = 0
+		s.lastAutoFailAt = time.Time{}
+		s.mu.Unlock()
+		s.saveCached(ctx, same)
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelInfo,
+			Component: "updater",
+			Stage:     "update_check",
+			Action:    "fallback_ok",
+			Detail:    fmt.Sprintf("confirmed up-to-date %s via %s fallback", tag, discoveredPhase),
+			Meta: map[string]any{
+				"phase":   discoveredPhase,
+				"proxied": proxied,
+				"version": tag,
+			},
+		})
+		return s.Status(ctx), nil
+	}
+
+	s.recordCheckError("checksums", sumErr, proxied)
+	return s.Status(ctx), sumErr
+}
+
 func (s *Service) recordError(err error) {
+	s.recordCheckError("api", err, false)
+}
+
+func (s *Service) recordCheckError(phase string, err error, proxied bool) {
 	clean := UpdateError("检查更新失败", err).Error()
 	s.mu.Lock()
 	s.lastError = clean
 	s.mu.Unlock()
+	meta := map[string]any{
+		"phase":   phase,
+		"proxied": proxied,
+	}
+	if status := httpStatusFromErr(err); status > 0 {
+		meta["httpStatus"] = status
+	}
 	diagnostics.Default().Record(diagnostics.Event{
 		Level:     diagnostics.LevelWarn,
 		Component: "updater",
@@ -957,6 +1380,7 @@ func (s *Service) recordError(err error) {
 		Action:    "check",
 		Code:      diagnostics.ClassifyError(err),
 		Detail:    clean,
+		Meta:      meta,
 	})
 }
 
@@ -1025,6 +1449,10 @@ func (s *Service) StartSelfUpdate(ctx context.Context, req ApplyRequest) (Status
 	if !buildinfo.IsOfficialReleaseVersion(c.LatestVersion) {
 		s.mu.Unlock()
 		return Status{}, fmt.Errorf("%w: 目标版本不是正式发布版本", ErrSelfUpdateUnsupported)
+	}
+	if c.ChecksumsUnavailable {
+		s.mu.Unlock()
+		return Status{}, fmt.Errorf("%w: 校验文件（SHA256SUMS）下载受阻，请配置代理并重新检查更新后再试", ErrSelfUpdateUnsupported)
 	}
 	expectedAsset := expectedAssetFilename(c.LatestVersion, goos, goarch)
 	if c.AssetURL == "" || c.ChecksumsURL == "" || c.AssetName == "" || (expectedAsset != "" && c.AssetName != expectedAsset) {
@@ -1401,6 +1829,9 @@ func (s *Service) DownloadVerifiedAsset(
 		if err != nil {
 			return "", err
 		}
+	}
+	if st.ChecksumsUnavailable {
+		return "", errors.New("SHA256SUMS download is unavailable; refusing unverified download")
 	}
 	if st.AssetURL == "" || st.AssetName == "" {
 		return "", errors.New("no downloadable package found for this platform")

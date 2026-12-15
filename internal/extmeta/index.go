@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -662,6 +663,7 @@ type SidecarStore struct {
 	hasKeysTable     bool
 	checkpointedOnly bool
 	komgaVersion     string
+	ftsQueryCount    atomic.Int64
 }
 
 // OpenSidecarStore opens the sidecar index and (optionally) the upstream database in strict read-only mode.
@@ -698,6 +700,13 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 	}
 
 	tables, _ := listSQLiteTables(context.Background(), sideDB)
+	hasKeysTable := tables["ext_entry_keys"]
+	if hasKeysTable {
+		var hasKeyRow int
+		if err := sideDB.QueryRow(`SELECT 1 FROM ext_entry_keys LIMIT 1`).Scan(&hasKeyRow); err != nil {
+			hasKeysTable = false
+		}
+	}
 	komgaVersion := "1"
 	if storedSchema == SchemaKomgaSQLiteV1 {
 		_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='komga_index_version'`).Scan(&komgaVersion)
@@ -708,7 +717,7 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 		schema:       storedSchema,
 		sidecarDB:    sideDB,
 		upstreamDB:   upDB,
-		hasKeysTable: tables["ext_entry_keys"], checkpointedOnly: checkpointedOnly,
+		hasKeysTable: hasKeysTable, checkpointedOnly: checkpointedOnly,
 		komgaVersion: komgaVersion,
 	}, nil
 }
@@ -795,7 +804,23 @@ func (s *SidecarStore) searchWithHints(ctx context.Context, titles, authors []st
 	return s.searchWithPlan(ctx, titles, authors, nil, limit)
 }
 
+type sidecarSearchOptions struct {
+	autoMatch    bool
+	requireCover bool
+}
+
 func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, explicitRawInputs []string, limit int) ([]SearchMatch, error) {
+	return s.searchWithPlanOpts(ctx, titles, authors, explicitRawInputs, limit, sidecarSearchOptions{})
+}
+
+func (s *SidecarStore) searchWithPlanForAutoMatch(ctx context.Context, titles, authors, explicitRawInputs []string, limit int, requireCover bool) ([]SearchMatch, error) {
+	return s.searchWithPlanOpts(ctx, titles, authors, explicitRawInputs, limit, sidecarSearchOptions{
+		autoMatch:    true,
+		requireCover: requireCover,
+	})
+}
+
+func (s *SidecarStore) searchWithPlanOpts(ctx context.Context, titles, authors, explicitRawInputs []string, limit int, opts sidecarSearchOptions) ([]SearchMatch, error) {
 	if s == nil || s.sidecarDB == nil {
 		return nil, errors.New("sidecar store is not open")
 	}
@@ -803,11 +828,70 @@ func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, expl
 	openMeta := s.schema == SchemaMangaAlphaMetaV1 || s.schema == SchemaMangaAlphaMetaV2
 	plan := buildSidecarSearchPlan(titles, authors, gallery, explicitRawInputs)
 	candidates := make(map[string]SearchMatch)
-	for _, query := range plan.orderedQueries {
-		if err := s.recallTitle(ctx, query, limit, gallery, plan, candidates); err != nil {
+
+	// Phase 1: Indexed exact lookups across all planned queries (zero FTS5 scans).
+	exactRawTruncated := false
+	recalledByQuery := make([]map[string]struct{}, len(plan.orderedQueries))
+	for i, query := range plan.orderedQueries {
+		recalled, truncated, err := s.recallTitleExact(ctx, query, limit, gallery, plan, candidates)
+		if err != nil {
+			return nil, err
+		}
+		recalledByQuery[i] = recalled
+		if truncated {
+			if nk := cjk.ExactTitleKey(query); nk != "" && plan.exactRawKeys[nk] {
+				exactRawTruncated = true
+			}
+		}
+	}
+
+	// Short-circuit gallery_v1 FTS5 when Phase 1 already resolved an active verbatim Tier 1
+	// (exactRaw) match without truncating exact lookup results. Every exactRaw entry in the
+	// database matches norm_title or norm_alt of a rawInput query, and selectGalleryMatch
+	// (as well as limit==1 top hit) strictly prefers active Tier 1 over any FTS5 candidate.
+	if gallery && len(candidates) > 0 && !exactRawTruncated && (opts.autoMatch || limit == 1) {
+		hasPotentialExactRaw := false
+		for _, hit := range candidates {
+			if hit.tier == matchTierExactRaw && !hit.issueConflict {
+				hasPotentialExactRaw = true
+				break
+			}
+		}
+		if hasPotentialExactRaw {
+			if err := s.scoreGalleryMatches(ctx, candidates, plan); err != nil {
+				return nil, err
+			}
+			if hasConfirmedGalleryTier1(candidates, opts.requireCover) {
+				return finalizeSearchMatches(candidates, gallery), nil
+			}
+		}
+	}
+
+	// Phase 2: FTS5 recall with cross-query expression deduplication and bounded AND fallback.
+	seenFTS := make(map[string]struct{})
+	queryIsChapterInMagazine := gallery && plan.isChapterInMagazine()
+	countNonConflict := func() int {
+		n := 0
+		for _, c := range candidates {
+			if !c.issueConflict {
+				n++
+			}
+		}
+		return n
+	}
+	for i, query := range plan.orderedQueries {
+		if gallery && opts.autoMatch && queryIsChapterInMagazine && isParenContextOnlyQuery(query, plan) {
+			continue
+		}
+		supplemental := isSupplementalRecallQuery(query, plan)
+		if gallery && supplemental && countNonConflict() >= limit {
+			continue
+		}
+		if err := s.recallTitleFTS(ctx, query, limit, gallery, opts.autoMatch, supplemental, plan, recalledByQuery[i], seenFTS, candidates); err != nil {
 			return nil, err
 		}
 	}
+
 	if gallery && len(candidates) > 0 {
 		if err := s.scoreGalleryMatches(ctx, candidates, plan); err != nil {
 			return nil, err
@@ -817,6 +901,40 @@ func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, expl
 			return nil, err
 		}
 	}
+	return finalizeSearchMatches(candidates, gallery), nil
+}
+
+func hasConfirmedGalleryTier1(candidates map[string]SearchMatch, requireCover bool) bool {
+	for _, hit := range candidates {
+		g := hit.gallery
+		if g != nil && g.exactRaw && g.active && !g.issueConflict && (!requireCover || g.hasCover) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSupplementalRecallQuery(query string, plan sidecarSearchPlan) bool {
+	nk := cjk.ExactTitleKey(query)
+	if nk == "" {
+		return false
+	}
+	raw, exists := plan.allQueryKeys[nk]
+	return exists && raw == ""
+}
+
+func isParenContextOnlyQuery(query string, plan sidecarSearchPlan) bool {
+	nk := cjk.ExactTitleKey(query)
+	if nk == "" {
+		return false
+	}
+	if plan.allQueryKeys[nk] != "" {
+		return false
+	}
+	return slices.Contains(plan.parenContextKeys, nk) && !slices.Contains(plan.primaryCoreKeys, nk)
+}
+
+func finalizeSearchMatches(candidates map[string]SearchMatch, gallery bool) []SearchMatch {
 	hits := make([]SearchMatch, 0, len(candidates))
 	for _, hit := range candidates {
 		if gallery && hit.gallery == nil {
@@ -825,130 +943,190 @@ func (s *SidecarStore) searchWithPlan(ctx context.Context, titles, authors, expl
 		hits = append(hits, hit)
 	}
 	slices.SortFunc(hits, compareSearchMatches)
-	return hits, nil
+	return hits
 }
 
-func (s *SidecarStore) recallTitle(ctx context.Context, query string, limit int, gallery bool, plan sidecarSearchPlan, candidates map[string]SearchMatch) error {
+func (s *SidecarStore) addRecallCandidate(
+	entryID, rawTitle, thumbSHA1, category string,
+	isNSFW int,
+	normTitle, normAlt, matchType string,
+	exactKey bool,
+	normQ string,
+	plan sidecarSearchPlan,
+	recalled map[string]struct{},
+	candidates map[string]SearchMatch,
+) SearchMatch {
+	recalled[entryID] = struct{}{}
+	score := scoreTitleMatch(normQ, normTitle, normAlt)
+	if exactKey && score < 0.97 {
+		score = 0.97
+	}
+	if score <= 0 && matchType == "fts" {
+		score = 0.25
+	}
+	tier := matchTierFuzzy
+	issueConflict := false
+	if plan.hasQueryIssue {
+		_, issueConflict = evaluateIssueRelation(plan.queryIssue, true, collectMagazineIssues(rawTitle))
+	}
+	switch {
+	case issueConflict:
+		tier = matchTierIssueConflict
+		score = min(score, 0.45)
+	case (normTitle != "" && plan.exactRawKeys[normTitle]) || (normAlt != "" && plan.exactRawKeys[normAlt]):
+		tier = matchTierExactRaw
+		score = 1.0
+		matchType = "exact"
+	case matchType == "exact" || exactKey:
+		tier = matchTierCoreExact
+	}
+	cand := SearchMatch{
+		SourceID:      s.sourceID,
+		EntryID:       entryID,
+		Title:         rawTitle,
+		Category:      category,
+		ThumbSHA1:     thumbSHA1,
+		IsNSFW:        isNSFW != 0,
+		Score:         score,
+		MatchType:     matchType,
+		tier:          tier,
+		issueConflict: issueConflict,
+		exactKey:      exactKey,
+		normTitle:     normTitle,
+		normAlt:       normAlt,
+	}
+	if prev, ok := candidates[entryID]; ok {
+		mergedExactKey := prev.exactKey || exactKey
+		if tier < prev.tier || (tier == prev.tier && (score < prev.Score || (score == prev.Score && matchType >= prev.MatchType))) {
+			if mergedExactKey != prev.exactKey {
+				prev.exactKey = mergedExactKey
+				candidates[entryID] = prev
+			}
+			return cand
+		}
+		cand.exactKey = mergedExactKey
+	}
+	candidates[entryID] = cand
+	return cand
+}
+
+func (s *SidecarStore) recallTitleExact(
+	ctx context.Context,
+	query string,
+	limit int,
+	gallery bool,
+	plan sidecarSearchPlan,
+	candidates map[string]SearchMatch,
+) (map[string]struct{}, bool, error) {
 	normQ := cjk.ExactTitleKey(query)
-	ftsPhrase := cjk.FTSQueryPhrase(query)
-	recallBudget := max(limit*4, 40)
 	exactLimit := max(limit*2, 40)
 	if gallery {
-		recallBudget = max(limit*8, 120)
-		exactLimit = recallBudget
+		exactLimit = max(limit*8, 120)
 	}
 
 	recalled := make(map[string]struct{})
-	addCandidate := func(entryID, rawTitle, thumbSHA1, category string, isNSFW int, normTitle, normAlt, matchType string, exactKey bool) {
-		recalled[entryID] = struct{}{}
-		score := scoreTitleMatch(normQ, normTitle, normAlt)
-		if exactKey && score < 0.97 {
-			score = 0.97
-		}
-		if score <= 0 && matchType == "fts" {
-			score = 0.25
-		}
-		tier := matchTierFuzzy
-		issueConflict := false
-		if plan.hasQueryIssue {
-			_, issueConflict = evaluateIssueRelation(plan.queryIssue, true, collectMagazineIssues(rawTitle))
-		}
-		switch {
-		case issueConflict:
-			tier = matchTierIssueConflict
-			score = min(score, 0.45)
-		case (normTitle != "" && plan.exactRawKeys[normTitle]) || (normAlt != "" && plan.exactRawKeys[normAlt]):
-			tier = matchTierExactRaw
-			score = 1.0
-			matchType = "exact"
-		case matchType == "exact" || exactKey:
-			tier = matchTierCoreExact
-		}
-		if prev, ok := candidates[entryID]; ok {
-			mergedExactKey := prev.exactKey || exactKey
-			if tier < prev.tier || (tier == prev.tier && (score < prev.Score || (score == prev.Score && matchType >= prev.MatchType))) {
-				if mergedExactKey != prev.exactKey {
-					prev.exactKey = mergedExactKey
-					candidates[entryID] = prev
-				}
-				return
-			}
-			exactKey = mergedExactKey
-		}
-		candidates[entryID] = SearchMatch{
-			SourceID:      s.sourceID,
-			EntryID:       entryID,
-			Title:         rawTitle,
-			Category:      category,
-			ThumbSHA1:     thumbSHA1,
-			IsNSFW:        isNSFW != 0,
-			Score:         score,
-			MatchType:     matchType,
-			tier:          tier,
-			issueConflict: issueConflict,
-			exactKey:      exactKey,
-			normTitle:     normTitle,
-			normAlt:       normAlt,
-		}
+	truncated := false
+	if normQ == "" {
+		return recalled, false, nil
 	}
 
-	// 1. Exact normalized title / alternate-title / extra-alias lookup.
-	if normQ != "" {
-		exactRows, err := s.sidecarDB.QueryContext(ctx, `
+	exactRows, err := s.sidecarDB.QueryContext(ctx, `
 SELECT entry_id, raw_title, thumb_sha1, category, is_nsfw, norm_title, norm_alt
 FROM ext_entries
 WHERE norm_title = ? OR norm_alt = ?
 LIMIT ?`, normQ, normQ, exactLimit)
-		if err != nil {
-			return err
-		}
-		for exactRows.Next() {
-			var eid, rawTitle, sha1, cat, nt, na string
-			var nsfw int
-			if err := exactRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
-				exactRows.Close()
-				return err
-			}
-			addCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "exact", false)
-		}
-		if err := exactRows.Err(); err != nil {
+	if err != nil {
+		return nil, false, err
+	}
+	rowCount := 0
+	for exactRows.Next() {
+		var eid, rawTitle, sha1, cat, nt, na string
+		var nsfw int
+		if err := exactRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
 			exactRows.Close()
-			return err
+			return nil, false, err
 		}
+		rowCount++
+		s.addRecallCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "exact", false, normQ, plan, recalled, candidates)
+	}
+	if err := exactRows.Err(); err != nil {
 		exactRows.Close()
+		return nil, false, err
+	}
+	exactRows.Close()
+	if rowCount >= exactLimit {
+		truncated = true
+	}
 
-		if s.hasKeysTable {
-			keyRows, err := s.sidecarDB.QueryContext(ctx, `
+	if s.hasKeysTable {
+		keyRows, err := s.sidecarDB.QueryContext(ctx, `
 SELECT DISTINCT e.entry_id, e.raw_title, e.thumb_sha1, e.category, e.is_nsfw, e.norm_title, e.norm_alt
 FROM ext_entry_keys k
 JOIN ext_entries e ON e.entry_id = k.entry_id
 WHERE k.norm_key = ?
 LIMIT ?`, normQ, exactLimit)
-			if err != nil {
-				return err
-			}
-			for keyRows.Next() {
-				var eid, rawTitle, sha1, cat, nt, na string
-				var nsfw int
-				if err := keyRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
-					keyRows.Close()
-					return err
-				}
-				addCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "exact", true)
-			}
-			if err := keyRows.Err(); err != nil {
+		if err != nil {
+			return nil, false, err
+		}
+		keyCount := 0
+		for keyRows.Next() {
+			var eid, rawTitle, sha1, cat, nt, na string
+			var nsfw int
+			if err := keyRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
 				keyRows.Close()
-				return err
+				return nil, false, err
 			}
+			keyCount++
+			s.addRecallCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "exact", true, normQ, plan, recalled, candidates)
+		}
+		if err := keyRows.Err(); err != nil {
 			keyRows.Close()
+			return nil, false, err
+		}
+		keyRows.Close()
+		if keyCount >= exactLimit {
+			truncated = true
+		}
+	}
+	return recalled, truncated, nil
+}
+
+func (s *SidecarStore) recallTitleFTS(
+	ctx context.Context,
+	query string,
+	limit int,
+	gallery, autoMatch, supplemental bool,
+	plan sidecarSearchPlan,
+	recalled map[string]struct{},
+	seenFTS map[string]struct{},
+	candidates map[string]SearchMatch,
+) error {
+	normQ := cjk.ExactTitleKey(query)
+	ftsPhrase := cjk.FTSQueryPhrase(query)
+	recallBudget := max(limit*4, 40)
+	if gallery {
+		recallBudget = max(limit*8, 120)
+	}
+	if recalled == nil {
+		recalled = make(map[string]struct{})
+	}
+
+	nonConflictRecalled := 0
+	for eid := range recalled {
+		if c, ok := candidates[eid]; ok && !c.issueConflict {
+			nonConflictRecalled++
 		}
 	}
 
-	// 2. FTS5 recall (adjacent phrase first, then multi-word AND fallback if still under budget).
-	runFTS := func(matchExpr string) error {
+	runFTS := func(matchExpr string) (int, error) {
 		if matchExpr == "" {
-			return nil
+			return 0, nil
 		}
+		if _, dup := seenFTS[matchExpr]; dup {
+			return 0, nil
+		}
+		seenFTS[matchExpr] = struct{}{}
+		s.ftsQueryCount.Add(1)
 		ftsRows, err := s.sidecarDB.QueryContext(ctx, `
 SELECT e.entry_id, e.raw_title, e.thumb_sha1, e.category, e.is_nsfw, e.norm_title, e.norm_alt
 FROM ext_fts f
@@ -957,34 +1135,47 @@ WHERE ext_fts MATCH ?
 ORDER BY bm25(ext_fts)
 LIMIT ?`, matchExpr, recallBudget)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		highScoreHits := 0
 		for ftsRows.Next() {
 			var eid, rawTitle, sha1, cat, nt, na string
 			var nsfw int
 			if err := ftsRows.Scan(&eid, &rawTitle, &sha1, &cat, &nsfw, &nt, &na); err != nil {
 				ftsRows.Close()
-				return err
+				return highScoreHits, err
 			}
-			addCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "fts", false)
+			_, already := recalled[eid]
+			added := s.addRecallCandidate(eid, rawTitle, sha1, cat, nsfw, nt, na, "fts", false, normQ, plan, recalled, candidates)
+			if !already && !added.issueConflict {
+				nonConflictRecalled++
+			}
+			if !added.issueConflict && added.Score >= 0.85 {
+				highScoreHits++
+			}
 		}
 		err = ftsRows.Err()
 		ftsRows.Close()
-		return err
+		return highScoreHits, err
 	}
 
+	phraseHighHits := 0
 	if (gallery || len(recalled) < limit) && ftsPhrase != "" {
-		if err := runFTS(ftsPhrase); err != nil {
+		var err error
+		phraseHighHits, err = runFTS(ftsPhrase)
+		if err != nil {
 			return err
 		}
 	}
+
 	andThreshold := limit
-	if gallery {
-		andThreshold = recallBudget
+	if gallery && autoMatch {
+		andThreshold = min(limit, 8)
 	}
-	if len(recalled) < andThreshold {
+	skipAND := (gallery && supplemental) || (gallery && autoMatch && phraseHighHits > 0)
+	if !skipAND && nonConflictRecalled < andThreshold {
 		if andExpr := buildMultiTermFTSQuery(query); andExpr != "" && andExpr != ftsPhrase {
-			if err := runFTS(andExpr); err != nil {
+			if _, err := runFTS(andExpr); err != nil {
 				return err
 			}
 		}

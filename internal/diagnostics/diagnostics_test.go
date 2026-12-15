@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -745,5 +746,177 @@ func TestExportTextNormalizesCoreEventsAndDedupsWithAlerts(t *testing.T) {
 	wantRecent := rec.Recent(10)
 	if st != wantSt || len(recent) != len(wantRecent) || len(recent) != 1 {
 		t.Fatalf("Snapshot mismatch: st=%+v wantSt=%+v len=%d wantLen=%d", st, wantSt, len(recent), len(wantRecent))
+	}
+}
+
+func TestConciseUpdateCheckMetaAllowlistAndWinSockClassify(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "update_check",
+		Action:    "fallback_ok",
+		Detail:    "resolved v4.5.0 via mirror_json",
+		Meta: map[string]any{
+			"version":    "v4.5.0",
+			"phase":      "mirror_json",
+			"proxied":    false,
+			"httpStatus": 403,
+			"secret":     "must-drop",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "app",
+		Stage:     "startup",
+		Action:    "listening",
+		Detail:    "HTTP server started",
+		Meta: map[string]any{
+			"port":    25600,
+			"version": "v4.5.0",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "extmeta",
+		Stage:     "extmeta_sync",
+		Action:    "release_api_fallback",
+		Meta: map[string]any{
+			"phase": "release_api_fallback",
+		},
+	})
+	events := rec.Recent(10)
+	if len(events) != 3 {
+		t.Fatalf("expected 3 concise events (update_check + startup + extmeta_sync), got %d: %+v", len(events), events)
+	}
+	if events[0].Stage != "update_check" || events[0].Meta["version"] != "v4.5.0" ||
+		events[0].Meta["phase"] != "mirror_json" || events[0].Meta["proxied"] != false ||
+		events[0].Meta["httpStatus"] != float64(403) {
+		t.Fatalf("unexpected update_check concise event: %+v", events[0])
+	}
+	if _, leaked := events[0].Meta["secret"]; leaked {
+		t.Fatalf("unlisted meta key leaked: %+v", events[0].Meta)
+	}
+	if events[1].Meta["version"] != "v4.5.0" || events[2].Meta["phase"] != "release_api_fallback" {
+		t.Fatalf("unexpected startup/extmeta events: %+v %+v", events[1], events[2])
+	}
+
+	// Windows WinSock errors -> CONN_RESET; timeout remains TIMEOUT.
+	for _, msg := range []string{
+		"read tcp 127.0.0.1:50000->1.2.3.4:443: wsarecv: An existing connection was forcibly closed by the remote host.",
+		"write tcp: WSASEND: connection aborted",
+		"Forcibly Closed by peer",
+	} {
+		if got := ClassifyError(errors.New(msg)); got != "CONN_RESET" {
+			t.Errorf("ClassifyError(%q) = %q, want CONN_RESET", msg, got)
+		}
+	}
+	if got := ClassifyError(errors.New("read tcp: wsarecv: i/o timeout")); got != "TIMEOUT" {
+		t.Errorf("wsarecv timeout classified as %q, want TIMEOUT", got)
+	}
+}
+
+func TestArchiveErrorShortWindowThrottleAndEviction(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec.nowFn = func() time.Time { return now }
+	rec.archiveThrottleWindow = 5 * time.Minute
+	rec.archiveMaxKeys = 3
+
+	// Same (bookId, code) across page_read and archive_index collapses to 1 event within 5m.
+	for i := 1; i <= 5; i++ {
+		rec.Record(Event{
+			Level:         LevelError,
+			Component:     "archive",
+			Stage:         "page_read",
+			Action:        "read",
+			Code:          "ZIP_ERROR",
+			CorrelationID: "book-corrupt-1",
+			Detail:        "invalid zip",
+			Meta:          map[string]any{"pageNumber": i},
+		})
+	}
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "archive_index",
+		Action:        "parse_zip",
+		Code:          "ZIP_ERROR",
+		CorrelationID: "book-corrupt-1",
+		Detail:        "invalid zip header",
+	})
+	if got := len(rec.Recent(50)); got != 1 {
+		t.Fatalf("expected 1 throttled event for same (bookId, code), got %d", got)
+	}
+
+	// Different error code on same book and different book with same code are NOT suppressed.
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "page_read",
+		Code:          "SOLID_RAR",
+		CorrelationID: "book-corrupt-1",
+		Detail:        "solid rar",
+	})
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "page_read",
+		Code:          "ZIP_ERROR",
+		CorrelationID: "book-corrupt-2",
+		Detail:        "invalid zip",
+	})
+	if got := len(rec.Recent(50)); got != 3 {
+		t.Fatalf("expected 3 events across distinct (bookId, code) keys, got %d", got)
+	}
+
+	// Capacity cap evicts oldest entry so map size stays bounded <= archiveMaxKeys.
+	now = now.Add(1 * time.Minute)
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "page_read",
+		Code:          "ZIP_ERROR",
+		CorrelationID: "book-corrupt-3",
+		Detail:        "invalid zip",
+	})
+	if len(rec.archiveErrThrottle) > 3 {
+		t.Fatalf("throttle map exceeded maxKeys=3: len=%d", len(rec.archiveErrThrottle))
+	}
+
+	// After 5 minutes expire, book-corrupt-2 records again.
+	now = now.Add(5 * time.Minute)
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "page_read",
+		Code:          "ZIP_ERROR",
+		CorrelationID: "book-corrupt-2",
+		Detail:        "invalid zip again",
+	})
+	if got := len(rec.Recent(50)); got != 5 {
+		t.Fatalf("expected event recorded after 5m window expiry, got %d total", got)
+	}
+
+	// Clear resets throttle state too.
+	if err := rec.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	rec.Record(Event{
+		Level:         LevelError,
+		Component:     "archive",
+		Stage:         "page_read",
+		Code:          "ZIP_ERROR",
+		CorrelationID: "book-corrupt-2",
+		Detail:        "invalid zip after clear",
+	})
+	if got := len(rec.Recent(50)); got != 1 {
+		t.Fatalf("expected Clear to reset throttle and allow fresh event, got %d", got)
 	}
 }

@@ -652,7 +652,7 @@ func (a *App) Start() (<-chan error, error) {
 		Stage:     "startup",
 		Action:    "listening",
 		Detail:    "HTTP server started",
-		Meta:      map[string]any{"port": boundPort},
+		Meta:      map[string]any{"port": boundPort, "version": buildinfo.Version},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	a.warmCancel, a.warmDone = cancel, make(chan struct{})

@@ -42,7 +42,15 @@ const (
 	androidEventsFileName = "android-events.jsonl"
 
 	maxExportPreservedAlerts = 100
+
+	defaultArchiveErrThrottleWindow = 5 * time.Minute
+	maxArchiveErrThrottleEntries    = 1024
 )
+
+type archiveErrThrottleKey struct {
+	bookID string
+	code   string
+}
 
 // Event is a strictly allow-listed, sanitized diagnostic record.
 // Never store tokens, passwords, cookies, API keys, full URLs, or private file paths.
@@ -74,6 +82,11 @@ type Recorder struct {
 
 	verbose atomic.Bool
 	mu      sync.Mutex
+
+	nowFn                 func() time.Time
+	archiveThrottleWindow time.Duration
+	archiveMaxKeys        int
+	archiveErrThrottle    map[archiveErrThrottleKey]time.Time
 }
 
 var (
@@ -103,15 +116,18 @@ func New(dataDir string, verbose bool) (*Recorder, error) {
 		return nil, err
 	}
 	r := &Recorder{
-		dir:              dir,
-		eventsPath:       filepath.Join(dir, eventsFileName),
-		backupPath:       filepath.Join(dir, backupEventsFileName),
-		alertsPath:       filepath.Join(dir, alertsFileName),
-		backupAlertsPath: filepath.Join(dir, backupAlertsFileName),
-		androidPath:      filepath.Join(dir, androidEventsFileName),
-		einkProbePath:    filepath.Join(dir, einkProbeFileName),
-		maxFileBytes:     MaxFileBytes,
-		maxAlertsBytes:   MaxAlertsFileBytes,
+		dir:                   dir,
+		eventsPath:            filepath.Join(dir, eventsFileName),
+		backupPath:            filepath.Join(dir, backupEventsFileName),
+		alertsPath:            filepath.Join(dir, alertsFileName),
+		backupAlertsPath:      filepath.Join(dir, backupAlertsFileName),
+		androidPath:           filepath.Join(dir, androidEventsFileName),
+		einkProbePath:         filepath.Join(dir, einkProbeFileName),
+		maxFileBytes:          MaxFileBytes,
+		maxAlertsBytes:        MaxAlertsFileBytes,
+		nowFn:                 time.Now,
+		archiveThrottleWindow: defaultArchiveErrThrottleWindow,
+		archiveMaxKeys:        maxArchiveErrThrottleEntries,
 	}
 	r.verbose.Store(verbose)
 	return r, nil
@@ -175,10 +191,68 @@ func (r *Recorder) Record(ev Event) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.shouldThrottleArchiveErrorLocked(ev) {
+		return
+	}
 	r.appendLocked(line)
 	if ev.Level == LevelWarn || ev.Level == LevelError {
 		r.appendAlertLocked(line)
 	}
+}
+
+func (r *Recorder) now() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *Recorder) shouldThrottleArchiveErrorLocked(ev Event) bool {
+	if ev.Component != "archive" || (ev.Stage != "page_read" && ev.Stage != "archive_index") {
+		return false
+	}
+	if ev.Level != LevelError && ev.Level != LevelWarn {
+		return false
+	}
+	if ev.CorrelationID == "" || ev.Code == "" {
+		return false
+	}
+	window := r.archiveThrottleWindow
+	if window <= 0 {
+		window = defaultArchiveErrThrottleWindow
+	}
+	maxKeys := r.archiveMaxKeys
+	if maxKeys <= 0 {
+		maxKeys = maxArchiveErrThrottleEntries
+	}
+	now := r.now()
+	key := archiveErrThrottleKey{bookID: ev.CorrelationID, code: ev.Code}
+	if r.archiveErrThrottle == nil {
+		r.archiveErrThrottle = make(map[archiveErrThrottleKey]time.Time)
+	}
+	if last, ok := r.archiveErrThrottle[key]; ok && now.Sub(last) < window {
+		return true
+	}
+	if len(r.archiveErrThrottle) >= maxKeys {
+		for k, ts := range r.archiveErrThrottle {
+			if now.Sub(ts) >= window {
+				delete(r.archiveErrThrottle, k)
+			}
+		}
+		for len(r.archiveErrThrottle) >= maxKeys {
+			var oldestKey archiveErrThrottleKey
+			var oldestTime time.Time
+			first := true
+			for k, ts := range r.archiveErrThrottle {
+				if first || ts.Before(oldestTime) {
+					oldestKey, oldestTime, first = k, ts, false
+				}
+			}
+			delete(r.archiveErrThrottle, oldestKey)
+		}
+	}
+	r.archiveErrThrottle[key] = now
+	return false
 }
 
 // RecordVerbose records an event only when verbose mode is active.
@@ -203,7 +277,7 @@ func (r *Recorder) shouldKeep(ev Event) bool {
 	switch ev.Stage {
 	case "startup", "shutdown", "mode", "lan_server", "scan_start", "scan_done",
 		"archive_fallback", "bangumi_archive", "android_service", "android_lan",
-		"extmeta_repo", "extmeta_sync", "extmeta_scrape":
+		"extmeta_repo", "extmeta_sync", "extmeta_scrape", "update_check":
 		return true
 	default:
 		return false
@@ -337,6 +411,7 @@ func (r *Recorder) Clear() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	clear(r.archiveErrThrottle)
 	var firstErr error
 	for _, p := range []string{r.eventsPath, r.backupPath, r.alertsPath, r.backupAlertsPath, r.androidPath, r.einkProbePath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
@@ -542,12 +617,18 @@ var allowedMetaKeys = map[string]bool{
 	"method":         true,
 	"route":          true,
 	"sqliteCode":     true,
+	"version":        true,
+	"proxied":        true,
 }
 
 var allowedMetaEnums = map[string][]string{
-	"kind":  {"bangumi_archive", "offline_sqlite", "tag_dictionary", "mapping_pack"},
-	"phase": {"downloading", "indexing", "syncing"},
-	"mode":  {"incremental", "retry_unmatched", "force"},
+	"kind": {"bangumi_archive", "offline_sqlite", "tag_dictionary", "mapping_pack"},
+	"phase": {
+		"downloading", "indexing", "syncing",
+		"release_api", "release_api_fallback", "download",
+		"api", "web_redirect", "mirror_json", "checksums",
+	},
+	"mode": {"incremental", "retry_unmatched", "force"},
 }
 
 func normalizeEvent(ev Event) Event {
@@ -775,7 +856,9 @@ func ClassifyError(err error) string {
 		return "TIMEOUT"
 	case strings.Contains(msg, "connection refused"):
 		return "CONN_REFUSED"
-	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "broken pipe"), strings.Contains(msg, "unexpected eof"), msg == "eof":
+	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "broken pipe"),
+		strings.Contains(msg, "unexpected eof"), msg == "eof",
+		strings.Contains(msg, "forcibly closed"), strings.Contains(msg, "wsarecv"), strings.Contains(msg, "wsasend"):
 		return "CONN_RESET"
 	case strings.Contains(msg, "no such host"):
 		return "DNS_ERROR"

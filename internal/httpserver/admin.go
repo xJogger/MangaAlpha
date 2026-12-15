@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sort"
@@ -32,6 +33,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/pipeline"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
+	"github.com/xJogger/fake-komga-115/internal/updater"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -2437,6 +2439,63 @@ func (s *Server) putBangumiConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var githubReleaseProbeURL = updater.DefaultReleaseHTMLFallbackURL
+
+type proxyConnectivityResponse struct {
+	bangumi.ConnectivityReport
+	GitHubRelease bangumi.EndpointProbe `json:"githubRelease"`
+}
+
+func probeGitHubReleaseConnectivity(ctx context.Context, proxyRaw, targetURL string) bangumi.EndpointProbe {
+	var probe bangumi.EndpointProbe
+	_, normalized, err := bangumi.ValidateProxyURL(proxyRaw)
+	if err != nil {
+		probe.Error = err.Error()
+		return probe
+	}
+	tr, err := bangumi.NewBangumiTransport(normalized, 12*time.Second)
+	if err != nil {
+		probe.Error = bangumi.SanitizeProxyError(err, normalized)
+		return probe
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	if strings.TrimSpace(targetURL) == "" {
+		targetURL = updater.DefaultReleaseHTMLFallbackURL
+	}
+	started := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		probe.Error = bangumi.SanitizeProxyError(err, normalized)
+		return probe
+	}
+	req.Header.Set("User-Agent", "MangaAlpha-Updater/4.5 (https://github.com/xJogger/MangaAlpha)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+
+	resp, doErr := client.Do(req)
+	probe.LatencyMs = time.Since(started).Milliseconds()
+	if doErr != nil {
+		probe.Error = bangumi.SanitizeProxyError(doErr, normalized)
+		return probe
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		probe.OK = true
+		probe.Detail = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return probe
+	}
+	probe.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	return probe
+}
+
 func (s *Server) testBangumiProxy(w http.ResponseWriter, r *http.Request) {
 	if s.bangumi == nil {
 		writeError(w, http.StatusServiceUnavailable, "BANGUMI_UNAVAILABLE", "Bangumi service is not initialized.")
@@ -2453,7 +2512,23 @@ func (s *Server) testBangumiProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PROXY_URL", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	effectiveProxy := ""
+	if s.store != nil {
+		existing, _ := s.store.GetSetting(r.Context(), bangumi.SettingProxyURL)
+		effectiveProxy = existing
+		if req.ProxyURL != nil {
+			if merged, mErr := bangumi.MergeProxyURLUpdate(*req.ProxyURL, existing); mErr == nil {
+				effectiveProxy = merged
+			}
+		}
+	} else if req.ProxyURL != nil {
+		effectiveProxy = strings.TrimSpace(*req.ProxyURL)
+	}
+	ghProbe := probeGitHubReleaseConnectivity(r.Context(), effectiveProxy, githubReleaseProbeURL)
+	writeJSON(w, http.StatusOK, proxyConnectivityResponse{
+		ConnectivityReport: report,
+		GitHubRelease:      ghProbe,
+	})
 }
 
 func (s *Server) bangumiSubjectCover(w http.ResponseWriter, r *http.Request) {

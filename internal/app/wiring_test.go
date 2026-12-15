@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
 )
 
@@ -86,6 +87,18 @@ func TestAppCloseWithoutShutdownStopsActiveListener(t *testing.T) {
 		t.Fatalf("GET /health before Close: %v", err)
 	}
 	_ = resp.Body.Close()
+
+	// Confirm startup listening diagnostic event carries buildinfo.Version.
+	foundStartupVer := false
+	for _, ev := range a.diag.Recent(20) {
+		if ev.Component == "app" && ev.Stage == "startup" && ev.Action == "listening" && ev.Meta["version"] == buildinfo.Version {
+			foundStartupVer = true
+			break
+		}
+	}
+	if !foundStartupVer {
+		t.Fatalf("expected app startup listening diagnostic to include version=%q, got %+v", buildinfo.Version, a.diag.Recent(20))
+	}
 
 	// Call Close directly WITHOUT calling Shutdown first; closeResources must stop activeSrv cleanly.
 	if err := a.Close(); err != nil {

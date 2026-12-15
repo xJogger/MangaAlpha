@@ -839,7 +839,7 @@ func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore
 		return detail, err
 	}
 	if sidecar.Schema() == SchemaGalleryV1 {
-		hits, err := sidecar.searchWithPlan(ctx, titles, authors, rawInputs, 10)
+		hits, err := sidecar.searchWithPlanForAutoMatch(ctx, titles, authors, rawInputs, 10, requireCover)
 		if err != nil {
 			return sidecarMatchDetail{}, err
 		}

@@ -318,6 +318,10 @@ func (m *Manager) finishSync(src database.MetadataSource, runID string, skipped 
 	m.mu.Lock()
 	m.updateSync(runID, func(run *SyncRun) { phase = run.Phase })
 	m.mu.Unlock()
+	var phaseErr *SyncPhaseError
+	if errors.As(err, &phaseErr) && phaseErr.Phase != "" {
+		phase = phaseErr.Phase
+	}
 
 	if _, stateErr := m.store.UpdateMetadataSourceSyncState(ctx, src.ID, database.MetadataSourceSyncState{
 		LastCheckedAt: &checked, LastError: &message,
@@ -631,7 +635,7 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 				m.mu.Unlock()
 			})
 			if err != nil {
-				return false, err
+				return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err, ReleaseAPIErr: info.fallbackAPIErr}
 			}
 			if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
 				return false, errors.New("metadata download checksum mismatch")
@@ -689,7 +693,7 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 		}
 		out, err := downloadAndDecompressToFileWithLimit(ctx, client, downloadURL, src.Compression, path, maxTagDictBytes, nil)
 		if err != nil {
-			return false, err
+			return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err, ReleaseAPIErr: info.fallbackAPIErr}
 		}
 		m.setSyncPhase(runID, "indexing")
 		dict, err = LoadTagDictionaryFile(path)
@@ -703,8 +707,9 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 		if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
 			return false, errors.New("metadata download checksum mismatch")
 		}
+		etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
 		state.EntryCount, state.FileSize, state.LocalSHA256 = &count, &size, &out.SHA256
-		state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &out.ETag, &out.LastModified, &info.UpdatedAt
+		state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
 		files[m.dictionaryPath(src.ID)] = path
 	case KindMappingPack:
 		mappings, err = m.downloadMappings(ctx, client, src, staging)

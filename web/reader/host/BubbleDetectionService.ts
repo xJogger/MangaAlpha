@@ -105,7 +105,7 @@ export const R6_PANEL_SWALLOW_MAX_W_RATIO = 0.62;
 /** Stage-2 (R6) half-panel swallow height ratio threshold (`w > 0.62 * pageW && h > 0.42 * pageH`). */
 export const R6_PANEL_SWALLOW_MAX_H_RATIO = 0.42;
 
-/** Session circuit-breaker threshold: 2 consecutive sticker timeouts (> 2500ms) disable for session. */
+/** Session circuit-breaker threshold: 2 consecutive sticker timeouts (> 6000ms) disable for session. */
 export const MAX_CONSECUTIVE_STICKER_TIMEOUTS = 2;
 
 interface UnfilteredDecodeEntry {
@@ -118,7 +118,7 @@ const unfilteredDecodeCache = new Map<string, UnfilteredDecodeEntry>();
 let bubbleMagnifierEnabledState = false;
 const bubbleEnabledListeners = new Set<(enabled: boolean) => void>();
 
-// Runtime session circuit breaker (trips on WASM load failure, OOM, or 2 consecutive sticker timeouts > 2500ms).
+// Runtime session circuit breaker (trips on WASM load failure, OOM, or 2 consecutive sticker timeouts > 6000ms).
 let sessionCircuitBroken = false;
 let sessionCircuitReason = '';
 let consecutiveStickerTimeouts = 0;
@@ -601,7 +601,7 @@ interface InFlightImageDetection {
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const WORKER_TIMEOUT_MS = 2500;
-const STICKER_WORKER_TIMEOUT_MS = 2500;
+const STICKER_WORKER_TIMEOUT_MS = 6000;
 const MODEL_GRACE_MS = 250;
 const MAX_STICKER_HD_LONG_SIDE = 1280;
 const MAX_STICKER_HD_PIXELS = 2_000_000;

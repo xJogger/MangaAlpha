@@ -489,3 +489,40 @@ test('app.css self-update classes use theme CSS variables without hardcoded colo
   const slice = cssSource.slice(start, end);
   assert.equal(/#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(/.test(slice), false);
 });
+
+test('update card shows checksums-unavailable warning banner with release link and hides self-update button', async () => {
+  const h = createSelfUpdateHarness({
+    apiHandler: async (url) => {
+      if (url === '/admin/api/cache') return { entries: {}, seriesThumbnails: {}, bangumiCovers: {} };
+      if (url === '/admin/api/settings') return {};
+      if (url === '/admin/api/update/status') {
+        return {
+          currentVersion: 'v4.4.0',
+          latestVersion: 'v4.5.0',
+          hasUpdate: true,
+          platform: 'linux/amd64',
+          releaseUrl: 'https://github.com/xJogger/MangaAlpha/releases/tag/v4.5.0',
+          checksumsUnavailable: true,
+          selfUpdateSupported: false,
+          selfUpdateLayout: 'standalone',
+          selfUpdateState: 'idle',
+          lastError: '已发现新版本，但校验文件下载受阻（代理或远端网关返回错误）',
+        };
+      }
+      return {};
+    },
+  });
+  await h.ctx.renderAdminSettings(h.tabBody);
+  assert.equal(h.doc.getElementById('upd-apply-btn'), null, 'self-update button must be hidden when checksumsUnavailable');
+  const warnBanner = h.doc.getElementById('upd-checksums-unavailable-banner');
+  assert.ok(warnBanner, 'expected #upd-checksums-unavailable-banner');
+  assert.match(warnBanner.innerHTML, /v4\.5\.0/);
+  assert.match(warnBanner.innerHTML, /SHA256SUMS/);
+  assert.match(warnBanner.innerHTML, /https:\/\/github\.com\/xJogger\/MangaAlpha\/releases\/tag\/v4\.5\.0/);
+  assert.equal(h.doc.getElementById('upd-self-update-reason'), null, 'should not duplicate generic reason box');
+});
+
+test('proxy connectivity test UI renders 3rd githubRelease probe result', () => {
+  const bangumiSlice = extractSlice('  async function renderAdminBangumi(body) {', '  // --- Admin Jobs Tab');
+  assert.match(bangumiSlice, /fmtItem\('GitHub 发布页',\s*rep\.githubRelease\)/, 'expected GitHub 发布页 3rd probe in proxy test UI');
+});
