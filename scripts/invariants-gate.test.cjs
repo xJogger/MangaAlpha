@@ -2002,3 +2002,45 @@ test('invariant: §2.7/§6.1 renderAdmin wraps tab switch in try/catch with #adm
   const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.match(invariantsDoc, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
 });
+
+test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep public repo zero-pollution and gitignore guards', () => {
+  const gitignore = fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^\.real-bubble-corpus\/$/m, '.gitignore must ignore .real-bubble-corpus/');
+  assert.match(gitignore, /^real-bubble-report\*\/$/m, '.gitignore must ignore real-bubble-report*/');
+
+  const suiteFiles = [
+    'scripts/bubble-corpus-annotator.py',
+    'scripts/verify-real-bubble-suite.sh',
+    'scripts/verify-android-real-bubble.sh',
+    'web/reader/real_bubble_visual.e2e.py',
+    'web/reader/progress.e2e.py',
+    'docs/INVARIANTS.md',
+  ];
+  // Construct patterns dynamically so the gate file itself stays free of private literals.
+  const privateChecks = [
+    { re: new RegExp('/home/' + 'tal\\b'), label: 'private home path' },
+    { re: new RegExp('(?:^|[\\s\"\'(=:])/share/[A-Za-z0-9_.-]+/'), label: 'private NAS mount path' },
+    { re: new RegExp('192\\.168\\.26\\.\\d+'), label: 'private LAN IP' },
+    { re: new RegExp('\\b26' + '070\\b'), label: 'private control port' },
+    {
+      re: new RegExp(
+        '\\u8dc3\\u52a8\\u9752\\u6625|\\u8df3\\u8dc3\\u548c\\u4e50\\u798f\\u978b|' +
+          '\\u7b11\\u6ce2\\u51b2\\u5929|\\u7b11\\u6ce2\\u885d\\u5929|' +
+          '\\u5f7b\\u591c\\u4e4b\\u6b4c|\\u5bbf\\u9189\\u72d7'
+      ),
+      label: 'real manga title or dialogue',
+    },
+  ];
+  for (const rel of suiteFiles) {
+    const abs = path.join(REPO_ROOT, rel);
+    assert.ok(fs.existsSync(abs), `real-bubble suite file must exist: ${rel}`);
+    const content = fs.readFileSync(abs, 'utf8');
+    for (const { re, label } of privateChecks) {
+      assert.equal(
+        re.test(content),
+        false,
+        `${rel} must not contain ${label}`
+      );
+    }
+  }
+});
