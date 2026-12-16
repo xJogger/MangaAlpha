@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""Shared Ratchet Baseline Engine for 5A Real-Manga Bubble Verification (WP5).
+
+Used by:
+  - Web visual & conflict runner (`web/reader/real_bubble_visual.e2e.py`)
+  - Android KVM dual-mode runner (`scripts/lib/android_harness/real_bubble_runner.py`)
+  - Unified suite orchestrator (`scripts/verify-real-bubble-suite.sh`)
+
+Design invariants:
+  1. Hardcoded zero-tolerance red lines (crashes, fatal/ANR, same-page refetch,
+     static .wasm/.mabm refetch > 1, Web C1/C2/C3/C5, Android single-page menu
+     and gesture conflicts) can NEVER be waived in ``known_limitations.json``.
+     Listing any zero-tolerance item raises ``RatchetConfigError`` and exits 1.
+  2. Allowed model-precision limitations are indexed by the exact 5-tuple
+     ``(platform, browser, caseId, mode, category)`` and MUST declare a finite
+     ``max_metric_ceiling`` (dict or numeric). Exceeding the ceiling immediately
+     yields ``VERDICT: FAIL (REGRESSION)`` and exits 1.
+  3. One-way ratchet tightening: when a baseline entry turns PASS on an
+     evaluated scope, highlight ``[RATCHET TIGHTEN]`` and with
+     ``--tighten-ratchet`` strictly delete-only write back ``known_limitations.json``
+     without disturbing unevaluated scopes or relaxing any ceiling.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any
+
+
+HOLLOW_CORE_MIN_OPAQUE_RATIO = 0.60
+CENTER_MAX_ALPHA_THRESHOLD = 200
+
+ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
+    "page_error",
+    "worker_crash",
+    "android_crash",
+    "android_fatal",
+    "android_anr",
+    "android_oom",
+    "circuit_breaker",
+    "same_page_refetch",
+    "static_asset_refetch",
+    "conflict_c1",
+    "conflict_c2",
+    "conflict_c3",
+    "conflict_c5",
+    "c1",
+    "c2",
+    "c3",
+    "c5",
+    "menu_conflict",
+    "mode_a_menu",
+    "mode_b_menu",
+    "gesture_conflict",
+    "drop_shadow_forbidden",
+    "stage_missing_report",
+})
+
+ZERO_TOLERANCE_MODES: frozenset[str] = frozenset({"C1", "C2", "C3", "C5"})
+
+ZERO_TOLERANCE_SUBSTRINGS: tuple[str, ...] = (
+    "page_error",
+    "worker_crash",
+    "android_crash",
+    "android_fatal",
+    "android_anr",
+    "same_page_refetch",
+    "static_asset_refetch",
+    "menu_conflict",
+    "mode_a_menu",
+    "mode_b_menu",
+    "gesture_conflict",
+    "circuit_breaker",
+    "drop_shadow",
+)
+
+BINARY_INDICATOR_METRICS: frozenset[str] = frozenset({
+    "not_opened",
+    "false_positive",
+    "missed",
+    "timeout",
+    "one_sided",
+    "failed",
+})
+
+
+class RatchetConfigError(ValueError):
+    """Raised when known_limitations.json violates zero-tolerance or schema rules."""
+
+
+@dataclass(frozen=True)
+class FailureObservation:
+    platform: str
+    browser: str
+    case_id: str
+    mode: str
+    category: str
+    metrics: dict[str, float] = field(default_factory=dict)
+    zero_tolerance: bool = False
+    detail: str = ""
+
+    @property
+    def key(self) -> tuple[str, str, str, str, str]:
+        return (self.platform, self.browser, self.case_id, self.mode, self.category)
+
+    @property
+    def scope_key(self) -> tuple[str, str, str, str]:
+        return (self.platform, self.browser, self.case_id, self.mode)
+
+    @property
+    def key_str(self) -> str:
+        return format_limitation_key(self.platform, self.browser, self.case_id, self.mode, self.category)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key_str,
+            "platform": self.platform,
+            "browser": self.browser,
+            "caseId": self.case_id,
+            "mode": self.mode,
+            "category": self.category,
+            "metrics": dict(self.metrics),
+            "zeroTolerance": self.zero_tolerance,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class LimitationEntry:
+    platform: str
+    browser: str
+    case_id: str
+    mode: str
+    category: str
+    max_metric_ceiling: dict[str, float] | float
+    baseline_metrics: dict[str, float] = field(default_factory=dict)
+    note: str = ""
+
+    @property
+    def key(self) -> tuple[str, str, str, str, str]:
+        return (self.platform, self.browser, self.case_id, self.mode, self.category)
+
+    @property
+    def scope_key(self) -> tuple[str, str, str, str]:
+        return (self.platform, self.browser, self.case_id, self.mode)
+
+    @property
+    def key_str(self) -> str:
+        return format_limitation_key(self.platform, self.browser, self.case_id, self.mode, self.category)
+
+    def to_json_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "platform": self.platform,
+            "browser": self.browser,
+            "caseId": self.case_id,
+            "mode": self.mode,
+            "category": self.category,
+            "max_metric_ceiling": (
+                dict(self.max_metric_ceiling)
+                if isinstance(self.max_metric_ceiling, dict)
+                else float(self.max_metric_ceiling)
+            ),
+        }
+        if self.baseline_metrics:
+            out["baseline_metrics"] = dict(self.baseline_metrics)
+        if self.note:
+            out["note"] = self.note
+        return out
+
+
+@dataclass
+class RatchetEvaluation:
+    verdict: str
+    passed: bool
+    exit_code: int
+    baseline_path: str
+    zero_tolerance_violations: list[FailureObservation]
+    unlisted_regressions: list[FailureObservation]
+    ceiling_breaches: list[dict[str, Any]]
+    ratcheted_known: list[dict[str, Any]]
+    tightenable_entries: list[LimitationEntry]
+    tighten_notices: list[str]
+    tightened_count: int = 0
+    initialized_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "passed": self.passed,
+            "exitCode": self.exit_code,
+            "baselinePath": self.baseline_path,
+            "zeroToleranceViolations": [o.to_dict() for o in self.zero_tolerance_violations],
+            "unlistedRegressions": [o.to_dict() for o in self.unlisted_regressions],
+            "ceilingBreaches": list(self.ceiling_breaches),
+            "ratchetedKnown": list(self.ratcheted_known),
+            "tightenableKeys": [e.key_str for e in self.tightenable_entries],
+            "tightenNotices": list(self.tighten_notices),
+            "tightenedCount": self.tightened_count,
+            "initializedCount": self.initialized_count,
+        }
+
+
+def format_limitation_key(platform: str, browser: str, case_id: str, mode: str, category: str) -> str:
+    return f"{platform}:{browser}:{case_id}:{mode}:{category}"
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def is_zero_tolerance_entry(category: str, mode: str = "", case_id: str = "") -> bool:
+    cat_l = (category or "").strip().lower()
+    mode_u = (mode or "").strip().upper()
+    case_u = (case_id or "").strip().upper()
+    if cat_l in ZERO_TOLERANCE_CATEGORIES:
+        return True
+    if mode_u in ZERO_TOLERANCE_MODES or case_u in ZERO_TOLERANCE_MODES:
+        return True
+    if any(tok in cat_l for tok in ZERO_TOLERANCE_SUBSTRINGS):
+        return True
+    return False
+
+
+def validate_and_parse_baseline(raw: Any) -> list[LimitationEntry]:
+    if not isinstance(raw, dict):
+        raise RatchetConfigError("known_limitations.json root must be a JSON object")
+    items = raw.get("limitations")
+    if not isinstance(items, list):
+        raise RatchetConfigError("known_limitations.json must contain a 'limitations' list")
+
+    entries: list[LimitationEntry] = []
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise RatchetConfigError(f"known_limitations.json limitations[{idx}] must be an object")
+        platform = str(item.get("platform") or "").strip().lower()
+        browser = str(item.get("browser") or "").strip().lower()
+        case_id = str(item.get("caseId") if item.get("caseId") is not None else (item.get("case_id") or "")).strip()
+        mode = str(item.get("mode") or "").strip()
+        category = str(item.get("category") or "").strip()
+
+        if not all((platform, browser, case_id, mode, category)):
+            raise RatchetConfigError(
+                f"limitations[{idx}] missing required index field(s) (platform, browser, caseId, mode, category)"
+            )
+
+        if is_zero_tolerance_entry(category, mode=mode, case_id=case_id):
+            raise RatchetConfigError(
+                f"Zero-tolerance red-line item is FORBIDDEN in known_limitations.json: "
+                f"{format_limitation_key(platform, browser, case_id, mode, category)}"
+            )
+
+        if "max_metric_ceiling" not in item:
+            raise RatchetConfigError(
+                f"limitations[{idx}] ({format_limitation_key(platform, browser, case_id, mode, category)}) "
+                "must define 'max_metric_ceiling'"
+            )
+        raw_ceil = item["max_metric_ceiling"]
+        parsed_ceil: dict[str, float] | float
+        if _is_finite_number(raw_ceil):
+            parsed_ceil = float(raw_ceil)
+        elif isinstance(raw_ceil, dict) and len(raw_ceil) > 0:
+            parsed_ceil = {}
+            for mk, mv in raw_ceil.items():
+                if not isinstance(mk, str) or not mk.strip() or not _is_finite_number(mv):
+                    raise RatchetConfigError(
+                        f"limitations[{idx}] max_metric_ceiling[{mk!r}] must be a finite number"
+                    )
+                parsed_ceil[mk.strip()] = float(mv)
+        else:
+            raise RatchetConfigError(
+                f"limitations[{idx}] max_metric_ceiling must be a finite number or non-empty dict of finite numbers"
+            )
+
+        baseline_metrics: dict[str, float] = {}
+        raw_bm = item.get("baseline_metrics")
+        if isinstance(raw_bm, dict):
+            for mk, mv in raw_bm.items():
+                if isinstance(mk, str) and _is_finite_number(mv):
+                    baseline_metrics[mk] = float(mv)
+
+        entry = LimitationEntry(
+            platform=platform,
+            browser=browser,
+            case_id=case_id,
+            mode=mode,
+            category=category,
+            max_metric_ceiling=parsed_ceil,
+            baseline_metrics=baseline_metrics,
+            note=str(item.get("note") or "").strip(),
+        )
+        if entry.key in seen_keys:
+            raise RatchetConfigError(f"Duplicate limitation entry in known_limitations.json: {entry.key_str}")
+        seen_keys.add(entry.key)
+        entries.append(entry)
+
+    return entries
+
+
+def load_baseline(path: Path) -> list[LimitationEntry]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise RatchetConfigError(f"Ratchet baseline file not found: {path}") from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RatchetConfigError(f"Failed to read/parse ratchet baseline {path}: {exc}") from exc
+    return validate_and_parse_baseline(raw)
+
+
+def save_baseline_atomic(path: Path, entries: list[LimitationEntry], *, commit: str = "") -> None:
+    # Re-validate before writing so invalid/zero-tolerance entries can never hit disk.
+    payload = {
+        "schemaVersion": 1,
+        "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "commit": commit or "unknown",
+        "limitations": [e.to_json_dict() for e in sorted(entries, key=lambda x: x.key)],
+    }
+    validate_and_parse_baseline(payload)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def compute_ceiling_for_metrics(metrics: dict[str, float]) -> dict[str, float]:
+    """Auto-compute max_metric_ceiling (+0.05 or +5% headroom for continuous metrics; 1.0 for binary indicators)."""
+    if not metrics:
+        return {"failed": 1.0}
+    ceilings: dict[str, float] = {}
+    for name, val in sorted(metrics.items()):
+        fval = float(val)
+        if name in BINARY_INDICATOR_METRICS:
+            ceilings[name] = max(1.0, round(fval, 4))
+        else:
+            headroom = max(0.05, abs(fval) * 0.05)
+            ceilings[name] = round(fval + headroom, 4)
+    return ceilings
+
+
+def check_metric_ceiling(
+    observed_metrics: dict[str, float],
+    ceiling: dict[str, float] | float,
+) -> tuple[bool, list[str]]:
+    eps = 1e-9
+    breaches: list[str] = []
+    if isinstance(ceiling, (int, float)) and not isinstance(ceiling, bool):
+        limit = float(ceiling)
+        if not observed_metrics:
+            return True, []
+        for k, v in sorted(observed_metrics.items()):
+            if float(v) > limit + eps:
+                breaches.append(f"{k}={float(v):.4f} > max_metric_ceiling {limit:.4f}")
+        return len(breaches) == 0, breaches
+
+    if isinstance(ceiling, dict):
+        if not observed_metrics:
+            return True, []
+        for k, v in sorted(observed_metrics.items()):
+            if k not in ceiling:
+                breaches.append(f"untracked metric {k}={float(v):.4f} not declared in max_metric_ceiling")
+                continue
+            limit = float(ceiling[k])
+            if float(v) > limit + eps:
+                breaches.append(f"{k}={float(v):.4f} > max_metric_ceiling[{k!r}] {limit:.4f}")
+        return len(breaches) == 0, breaches
+
+    return False, ["invalid max_metric_ceiling type"]
+
+
+# ---------------------------------------------------------------------------
+# Report extractors (Web results.json & Android android_real_bubble_summary.json)
+# ---------------------------------------------------------------------------
+
+def _extract_web_path_observations(
+    *,
+    browser: str,
+    case_id: str,
+    mode: str,
+    path_metrics: dict[str, Any],
+    max_page_area_ratio: float,
+) -> list[FailureObservation]:
+    obs: list[FailureObservation] = []
+    failures = [str(f) for f in (path_metrics.get("failures") or [])]
+    opened = bool(path_metrics.get("opened"))
+
+    if not opened:
+        timeout_cat = "tap_sticker_timeout" if mode == "tap" else "lp_sticker_timeout"
+        detail = str(path_metrics.get("error") or (failures[0] if failures else "sticker did not open"))
+        if "worker" in detail.lower() and "crash" in detail.lower():
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="worker_crash",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=detail,
+                )
+            )
+        else:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category=timeout_cat,
+                    metrics={"not_opened": 1.0},
+                    zero_tolerance=False,
+                    detail=detail,
+                )
+            )
+        return obs
+
+    handled_any = False
+
+    core_ratio = path_metrics.get("coreOpaqueRatio")
+    if _is_finite_number(core_ratio) and float(core_ratio) < HOLLOW_CORE_MIN_OPAQUE_RATIO:
+        deficit = round(HOLLOW_CORE_MIN_OPAQUE_RATIO - float(core_ratio), 4)
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="hollow_core",
+                metrics={"core_opaque_deficit": deficit},
+                zero_tolerance=False,
+                detail=f"coreOpaqueRatio={float(core_ratio):.4f} < {HOLLOW_CORE_MIN_OPAQUE_RATIO:.2f}",
+            )
+        )
+        handled_any = True
+
+    page_area = path_metrics.get("pageAreaRatio")
+    if _is_finite_number(page_area) and float(page_area) > max_page_area_ratio:
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="area_ratio_overflow",
+                metrics={"page_area_ratio": round(float(page_area), 5)},
+                zero_tolerance=False,
+                detail=f"pageAreaRatio={float(page_area):.4f} > limit {max_page_area_ratio:.4f}",
+            )
+        )
+        handled_any = True
+
+    cmax = path_metrics.get("centerMaxAlpha")
+    if _is_finite_number(cmax) and float(cmax) <= CENTER_MAX_ALPHA_THRESHOLD:
+        deficit = round((CENTER_MAX_ALPHA_THRESHOLD - float(cmax)) / 255.0, 4)
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="center_alpha_low",
+                metrics={"center_alpha_deficit": deficit},
+                zero_tolerance=False,
+                detail=f"centerMaxAlpha={int(cmax)} <= {CENTER_MAX_ALPHA_THRESHOLD}",
+            )
+        )
+        handled_any = True
+
+    corners = path_metrics.get("corners")
+    if isinstance(corners, list) and len(corners) == 4 and corners != [0, 0, 0, 0]:
+        max_corner = max(float(c) for c in corners if _is_finite_number(c))
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="corner_alpha_nonzero",
+                metrics={"max_corner_alpha": max_corner},
+                zero_tolerance=False,
+                detail=f"4-corner alpha not zero: {corners}",
+            )
+        )
+        handled_any = True
+
+    for msg in failures:
+        low = msg.lower()
+        if "drop-shadow" in low:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="drop_shadow_forbidden",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=msg,
+                )
+            )
+            handled_any = True
+        elif "flipped page" in low:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="gesture_conflict",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=msg,
+                )
+            )
+            handled_any = True
+        elif "same-page" in low and "refetch" in low:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="same_page_refetch",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=msg,
+                )
+            )
+            handled_any = True
+        elif "0 opaque pixels" in low:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="empty_sticker",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=False,
+                    detail=msg,
+                )
+            )
+            handled_any = True
+
+    if failures and not handled_any and not bool(path_metrics.get("passed", True)):
+        obs.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id=case_id,
+                mode=mode,
+                category="sticker_metric_failure",
+                metrics={"failed": 1.0},
+                zero_tolerance=False,
+                detail="; ".join(failures),
+            )
+        )
+    return obs
+
+
+def extract_web_observations(
+    report: dict[str, Any],
+) -> tuple[list[FailureObservation], set[tuple[str, str, str, str]]]:
+    browser = str(report.get("browser") or "chromium").strip().lower()
+    observations: list[FailureObservation] = []
+    scopes: set[tuple[str, str, str, str]] = set()
+
+    # Global zero-tolerance checks
+    page_errors = report.get("pageErrors") or []
+    if page_errors:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="runtime",
+                category="page_error",
+                metrics={"count": float(len(page_errors))},
+                zero_tolerance=True,
+                detail=f"{len(page_errors)} page error(s): {str(page_errors[0])[:160]}",
+            )
+        )
+
+    same_page_refetches = int(report.get("samePageRefetches") or 0)
+    if same_page_refetches > 0:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="network",
+                category="same_page_refetch",
+                metrics={"count": float(same_page_refetches)},
+                zero_tolerance=True,
+                detail=f"samePageRefetches={same_page_refetches} > 0",
+            )
+        )
+
+    wasm_fetches = int(report.get("wasmFetches") or 0)
+    model_fetches = int(report.get("modelFetches") or 0)
+    if wasm_fetches > 1 or model_fetches > 1:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="network",
+                category="static_asset_refetch",
+                metrics={"wasm_fetches": float(wasm_fetches), "model_fetches": float(model_fetches)},
+                zero_tolerance=True,
+                detail=f"static asset refetched: wasmFetches={wasm_fetches}, modelFetches={model_fetches} (> 1)",
+            )
+        )
+
+    # Positive cases
+    for entry in report.get("positiveResults") or []:
+        if not isinstance(entry, dict):
+            continue
+        case_id = str(entry.get("id") or "unknown_case").strip()
+        max_area = float(entry.get("maxPageAreaRatio") or 0.28)
+        scopes.add(("web", browser, case_id, "tap"))
+        scopes.add(("web", browser, case_id, "longPress"))
+        scopes.add(("web", browser, case_id, "tap_vs_lp"))
+
+        tap_m = entry.get("tap") or {}
+        lp_m = entry.get("longPress") or {}
+        observations.extend(
+            _extract_web_path_observations(
+                browser=browser, case_id=case_id, mode="tap", path_metrics=tap_m, max_page_area_ratio=max_area
+            )
+        )
+        observations.extend(
+            _extract_web_path_observations(
+                browser=browser, case_id=case_id, mode="longPress", path_metrics=lp_m, max_page_area_ratio=max_area
+            )
+        )
+
+        if bool(entry.get("consistencyFail")) and bool(tap_m.get("opened")) and bool(lp_m.get("opened")):
+            adev = entry.get("tapVsLongPressAreaDev")
+            ardev = entry.get("tapVsLongPressAspectDev")
+            m: dict[str, float] = {}
+            if _is_finite_number(adev):
+                m["area_dev"] = round(float(adev), 4)
+            if _is_finite_number(ardev):
+                m["aspect_dev"] = round(float(ardev), 4)
+            if not m:
+                m["one_sided"] = 1.0
+            observations.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode="tap_vs_lp",
+                    category="tap_vs_lp_split",
+                    metrics=m,
+                    zero_tolerance=False,
+                    detail=f"tap vs lp split: {m}",
+                )
+            )
+
+        # Catch any case-level same-page refetch note
+        for fmsg in entry.get("failures") or []:
+            if "same-page" in str(fmsg).lower() and "refetch" in str(fmsg).lower():
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=case_id,
+                        mode="network",
+                        category="same_page_refetch",
+                        metrics={"failed": 1.0},
+                        zero_tolerance=True,
+                        detail=str(fmsg),
+                    )
+                )
+
+    # Conflict matrix C1-C6
+    conflicts = report.get("conflicts") or {}
+    if not conflicts.get("skipped"):
+        checks = conflicts.get("checks") or {}
+        for cname in ("C1", "C2", "C3", "C5"):
+            cdata = checks.get(cname) or {}
+            if cdata and not bool(cdata.get("passed")):
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cname,
+                        mode=cname,
+                        category=f"conflict_{cname.lower()}",
+                        metrics={"failed": 1.0},
+                        zero_tolerance=True,
+                        detail=f"Web conflict contract {cname} failed",
+                    )
+                )
+
+        # C4: Blank negative samples single click
+        c4 = checks.get("C4") or {}
+        for item in c4.get("details") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("caseId") or f"c4_{item.get('zone', 'unknown')}").strip()
+            scopes.add(("web", browser, cid, "C4"))
+            if bool(item.get("passed")):
+                continue
+            if int(item.get("samePageRefetches") or 0) > 0:
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C4",
+                        category="same_page_refetch",
+                        metrics={"count": float(item["samePageRefetches"])},
+                        zero_tolerance=True,
+                        detail=f"C4 {cid} triggered same-page refetch",
+                    )
+                )
+            elif bool(item.get("popupOpened")):
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C4",
+                        category="negative_false_positive",
+                        metrics={"false_positive": 1.0},
+                        zero_tolerance=False,
+                        detail=f"C4 negative sample {cid} opened false-positive sticker",
+                    )
+                )
+            else:
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C4",
+                        category="menu_conflict",
+                        metrics={"failed": 1.0},
+                        zero_tolerance=True,
+                        detail=f"C4 gesture/menu contract failed without false popup on {cid}",
+                    )
+                )
+
+        # C6: Negative samples long-press / right-click
+        c6 = checks.get("C6") or {}
+        for item in c6.get("details") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("caseId") or f"c6_{item.get('zone', 'unknown')}").strip()
+            scopes.add(("web", browser, cid, "C6"))
+            if bool(item.get("passed")):
+                continue
+            lp_d = item.get("longPress") or {}
+            rc_d = item.get("rightClick") or {}
+            same_sum = int(lp_d.get("samePageRefetches") or 0) + int(rc_d.get("samePageRefetches") or 0)
+            if same_sum > 0:
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C6",
+                        category="same_page_refetch",
+                        metrics={"count": float(same_sum)},
+                        zero_tolerance=True,
+                        detail=f"C6 {cid} triggered same-page refetch",
+                    )
+                )
+            elif bool(lp_d.get("fakePopupOpened")) or bool(rc_d.get("fakePopupOpened")):
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C6",
+                        category="negative_false_positive",
+                        metrics={"false_positive": 1.0},
+                        zero_tolerance=False,
+                        detail=f"C6 negative sample {cid} opened false-positive sticker",
+                    )
+                )
+            else:
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C6",
+                        category="menu_conflict",
+                        metrics={"failed": 1.0},
+                        zero_tolerance=True,
+                        detail=f"C6 contextmenu/gesture contract failed on {cid} without false popup",
+                    )
+                )
+
+    return _dedupe_observations(observations), scopes
+
+
+def extract_android_observations(
+    summary: dict[str, Any],
+) -> tuple[list[FailureObservation], set[tuple[str, str, str, str]]]:
+    browser = "kvm"
+    observations: list[FailureObservation] = []
+    scopes: set[tuple[str, str, str, str]] = set()
+
+    if str(summary.get("status") or "").lower() == "skipped":
+        return observations, scopes
+
+    # Check logcat audit signals if present
+    logcat = summary.get("logcat") or {}
+    if isinstance(logcat, dict):
+        for bad_key, cat in (
+            ("fatalCount", "android_fatal"),
+            ("crashCount", "android_crash"),
+            ("anrCount", "android_anr"),
+            ("oomCount", "android_oom"),
+            ("circuitBreakerCount", "circuit_breaker"),
+        ):
+            if int(logcat.get(bad_key) or 0) > 0:
+                observations.append(
+                    FailureObservation(
+                        platform="android",
+                        browser=browser,
+                        case_id="__logcat__",
+                        mode="runtime",
+                        category=cat,
+                        metrics={"count": float(logcat[bad_key])},
+                        zero_tolerance=True,
+                        detail=f"Android logcat {bad_key}={logcat[bad_key]}",
+                    )
+                )
+
+    mode_a = summary.get("modeA")
+    mode_b = summary.get("modeB")
+
+    # Fatal abort before Mode A/B completed
+    if str(summary.get("status") or "").lower() == "failed" and not (isinstance(mode_a, dict) and isinstance(mode_b, dict)):
+        err_text = str(summary.get("error") or "Android verification aborted")
+        low = err_text.lower()
+        if "anr" in low:
+            cat = "android_anr"
+        elif any(tok in low for tok in ("single-page", "menu", "chrome", "page actions", "control bar", "classic_card")):
+            cat = "mode_b_menu" if "mode b" in low else ("mode_a_menu" if "mode a" in low else "menu_conflict")
+        elif any(tok in low for tok in ("sigsegv", "fatal", "crash", "died", "pid")):
+            cat = "android_crash"
+        else:
+            cat = "android_fatal"
+        observations.append(
+            FailureObservation(
+                platform="android",
+                browser=browser,
+                case_id="__runtime__",
+                mode="runtime",
+                category=cat,
+                metrics={"failed": 1.0},
+                zero_tolerance=True,
+                detail=err_text[:240],
+            )
+        )
+        return _dedupe_observations(observations), scopes
+
+    # Mode A cases & blank menu
+    if isinstance(mode_a, dict):
+        for item in mode_a.get("cases") or []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("caseId") or item.get("slot") or "mode_a_case").strip()
+            scopes.add(("android", browser, cid, "mode_a"))
+            if not bool(item.get("passed", True)):
+                err = str(item.get("error") or "")
+                low = err.lower()
+                is_menu = any(tok in low for tok in ("menu", "chrome", "page actions", "dismiss", "flipped page"))
+                observations.append(
+                    FailureObservation(
+                        platform="android",
+                        browser=browser,
+                        case_id=cid,
+                        mode="mode_a",
+                        category="mode_a_menu" if is_menu else "android_proto_miss",
+                        metrics={"failed": 1.0} if is_menu else {"missed": 1.0},
+                        zero_tolerance=is_menu,
+                        detail=err or f"Mode A case {cid} failed",
+                    )
+                )
+        blank_a = mode_a.get("blankLongPress")
+        if isinstance(blank_a, dict) and not bool(blank_a.get("passed", True)):
+            cid = str(blank_a.get("caseId") or "mode_a_blank").strip()
+            observations.append(
+                FailureObservation(
+                    platform="android",
+                    browser=browser,
+                    case_id=cid,
+                    mode="mode_a",
+                    category="mode_a_menu",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=str(blank_a.get("error") or "Mode A blank long-press menu check failed"),
+                )
+            )
+
+    # Mode B prototypes, classic card control bar, and blank woods
+    if isinstance(mode_b, dict):
+        for proto in mode_b.get("prototypes") or []:
+            if not isinstance(proto, dict):
+                continue
+            cid = str(proto.get("caseId") or f"proto_{proto.get('index', 'x')}").strip()
+            scopes.add(("android", browser, cid, "mode_b"))
+            if bool(proto.get("passed", True)):
+                continue
+            err = str(proto.get("error") or "")
+            low = err.lower()
+            is_menu_or_gesture = any(
+                tok in low for tok in ("single-page menu", "menu leaked", "changed page", "chrome", "page actions")
+            )
+            observations.append(
+                FailureObservation(
+                    platform="android",
+                    browser=browser,
+                    case_id=cid,
+                    mode="mode_b",
+                    category="mode_b_menu" if is_menu_or_gesture else "android_proto_miss",
+                    metrics={"failed": 1.0} if is_menu_or_gesture else {"missed": 1.0},
+                    zero_tolerance=is_menu_or_gesture,
+                    detail=err or f"Mode B prototype {cid} failed",
+                )
+            )
+
+        classic = mode_b.get("classicCardControlBar")
+        if isinstance(classic, dict) and not bool(classic.get("passed", True)):
+            cid = str(classic.get("caseId") or "classic_card").strip()
+            observations.append(
+                FailureObservation(
+                    platform="android",
+                    browser=browser,
+                    case_id=cid,
+                    mode="mode_b",
+                    category="mode_b_menu",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=str(classic.get("error") or "Mode B classic card menu bar failed"),
+                )
+            )
+
+        blank_b = mode_b.get("blankWoodsLongPress")
+        if isinstance(blank_b, dict):
+            cid = str(blank_b.get("caseId") or "blank_woods").strip()
+            scopes.add(("android", browser, cid, "mode_b_blank"))
+            if not bool(blank_b.get("passed", True)):
+                false_cnt = int(blank_b.get("falseStickerCount") or 0)
+                if false_cnt > 0 and bool(blank_b.get("pageActionsMenuOpened", False)) is False:
+                    observations.append(
+                        FailureObservation(
+                            platform="android",
+                            browser=browser,
+                            case_id=cid,
+                            mode="mode_b_blank",
+                            category="mode_b_menu",
+                            metrics={"false_positive": float(false_cnt)},
+                            zero_tolerance=True,
+                            detail=str(blank_b.get("error") or "Mode B blank-woods menu blocked by false sticker"),
+                        )
+                    )
+                else:
+                    observations.append(
+                        FailureObservation(
+                            platform="android",
+                            browser=browser,
+                            case_id=cid,
+                            mode="mode_b_blank",
+                            category="mode_b_menu",
+                            metrics={"failed": 1.0},
+                            zero_tolerance=True,
+                            detail=str(blank_b.get("error") or "Mode B blank-woods single-page menu failed"),
+                        )
+                    )
+
+    return _dedupe_observations(observations), scopes
+
+
+def _dedupe_observations(observations: list[FailureObservation]) -> list[FailureObservation]:
+    merged: dict[tuple[str, str, str, str, str], FailureObservation] = {}
+    for obs in observations:
+        prev = merged.get(obs.key)
+        if prev is None:
+            merged[obs.key] = obs
+            continue
+        combined_metrics = dict(prev.metrics)
+        for k, v in obs.metrics.items():
+            combined_metrics[k] = max(combined_metrics.get(k, float("-inf")), float(v))
+        merged[obs.key] = FailureObservation(
+            platform=obs.platform,
+            browser=obs.browser,
+            case_id=obs.case_id,
+            mode=obs.mode,
+            category=obs.category,
+            metrics=combined_metrics,
+            zero_tolerance=prev.zero_tolerance or obs.zero_tolerance,
+            detail=prev.detail if prev.detail == obs.detail else f"{prev.detail}; {obs.detail}".strip("; "),
+        )
+    return list(merged.values())
+
+
+# ---------------------------------------------------------------------------
+# Core Ratchet Evaluation, One-Way Tightening & Baseline Initialization
+# ---------------------------------------------------------------------------
+
+def evaluate_ratchet(
+    observations: list[FailureObservation],
+    evaluated_scopes: set[tuple[str, str, str, str]],
+    baseline_entries: list[LimitationEntry],
+    *,
+    baseline_path: str = "",
+) -> RatchetEvaluation:
+    baseline_map: dict[tuple[str, str, str, str, str], LimitationEntry] = {
+        e.key: e for e in baseline_entries
+    }
+    observed_keys: set[tuple[str, str, str, str, str]] = set()
+
+    zt_violations: list[FailureObservation] = []
+    unlisted: list[FailureObservation] = []
+    breaches: list[dict[str, Any]] = []
+    ratcheted: list[dict[str, Any]] = []
+
+    for obs in observations:
+        observed_keys.add(obs.key)
+        if obs.zero_tolerance or is_zero_tolerance_entry(obs.category, mode=obs.mode, case_id=obs.case_id):
+            zt_violations.append(obs)
+            continue
+
+        entry = baseline_map.get(obs.key)
+        if entry is None:
+            unlisted.append(obs)
+            continue
+
+        within, breach_reasons = check_metric_ceiling(obs.metrics, entry.max_metric_ceiling)
+        if not within:
+            breaches.append({
+                "key": obs.key_str,
+                "observed": obs.to_dict(),
+                "max_metric_ceiling": entry.max_metric_ceiling,
+                "reasons": breach_reasons,
+            })
+        else:
+            ratcheted.append({
+                "key": obs.key_str,
+                "observed": obs.to_dict(),
+                "max_metric_ceiling": entry.max_metric_ceiling,
+            })
+
+    tightenable: list[LimitationEntry] = []
+    for entry in baseline_entries:
+        if entry.scope_key in evaluated_scopes and entry.key not in observed_keys:
+            tightenable.append(entry)
+
+    tighten_notices = [
+        f"[RATCHET TIGHTEN] {entry.key_str} is now PASS! Run with --tighten-ratchet to lock in the gain."
+        for entry in tightenable
+    ]
+
+    if zt_violations or unlisted or breaches:
+        verdict = "VERDICT: FAIL (REGRESSION)"
+        passed = False
+        exit_code = 1
+    elif ratcheted:
+        verdict = "VERDICT: PASS (RATCHETED)"
+        passed = True
+        exit_code = 0
+    else:
+        verdict = "VERDICT: PASS"
+        passed = True
+        exit_code = 0
+
+    return RatchetEvaluation(
+        verdict=verdict,
+        passed=passed,
+        exit_code=exit_code,
+        baseline_path=baseline_path,
+        zero_tolerance_violations=zt_violations,
+        unlisted_regressions=unlisted,
+        ceiling_breaches=breaches,
+        ratcheted_known=ratcheted,
+        tightenable_entries=tightenable,
+        tighten_notices=tighten_notices,
+    )
+
+
+def tighten_baseline_entries(
+    baseline_entries: list[LimitationEntry],
+    tightenable_entries: list[LimitationEntry],
+) -> list[LimitationEntry]:
+    """Strictly one-way delete-only ratchet tightening."""
+    drop_keys = {e.key for e in tightenable_entries}
+    return [e for e in baseline_entries if e.key not in drop_keys]
+
+
+def init_baseline_from_observations(
+    observations: list[FailureObservation],
+    evaluated_scopes: set[tuple[str, str, str, str]],
+    existing_entries: list[LimitationEntry] | None = None,
+) -> list[LimitationEntry]:
+    """Generate initial known_limitations.json entries; REFUSES if any zero-tolerance violation exists."""
+    zt = [
+        o for o in observations
+        if o.zero_tolerance or is_zero_tolerance_entry(o.category, mode=o.mode, case_id=o.case_id)
+    ]
+    if zt:
+        keys = ", ".join(o.key_str for o in zt[:5])
+        raise RatchetConfigError(
+            f"Refusing --init-ratchet-baseline: run contains {len(zt)} zero-tolerance red-line violation(s): {keys}"
+        )
+
+    preserved: list[LimitationEntry] = []
+    if existing_entries:
+        for entry in existing_entries:
+            if entry.scope_key not in evaluated_scopes:
+                preserved.append(entry)
+
+    new_entries: list[LimitationEntry] = []
+    for obs in observations:
+        new_entries.append(
+            LimitationEntry(
+                platform=obs.platform,
+                browser=obs.browser,
+                case_id=obs.case_id,
+                mode=obs.mode,
+                category=obs.category,
+                max_metric_ceiling=compute_ceiling_for_metrics(obs.metrics),
+                baseline_metrics=dict(obs.metrics),
+                note=obs.detail[:160] if obs.detail else "Initialized via --init-ratchet-baseline",
+            )
+        )
+    return sorted(preserved + new_entries, key=lambda x: x.key)
+
+
+def apply_ratchet_workflow(
+    observations: list[FailureObservation],
+    evaluated_scopes: set[tuple[str, str, str, str]],
+    baseline_path: Path,
+    *,
+    tighten: bool = False,
+    init_baseline: bool = False,
+    commit: str = "",
+) -> RatchetEvaluation:
+    """Execute init, or load+validate+evaluate(+optional one-way tighten) against baseline_path."""
+    if init_baseline:
+        existing: list[LimitationEntry] = []
+        if baseline_path.is_file():
+            existing = load_baseline(baseline_path)
+        entries = init_baseline_from_observations(observations, evaluated_scopes, existing_entries=existing)
+        save_baseline_atomic(baseline_path, entries, commit=commit)
+        ev = evaluate_ratchet(observations, evaluated_scopes, entries, baseline_path=str(baseline_path))
+        ev.initialized_count = len(entries)
+        return ev
+
+    entries = load_baseline(baseline_path) if baseline_path.is_file() else []
+    ev = evaluate_ratchet(observations, evaluated_scopes, entries, baseline_path=str(baseline_path))
+    if tighten and ev.tightenable_entries and baseline_path.is_file():
+        updated = tighten_baseline_entries(entries, ev.tightenable_entries)
+        save_baseline_atomic(baseline_path, updated, commit=commit)
+        ev.tightened_count = len(ev.tightenable_entries)
+    return ev
+
+
+def format_ratchet_summary_text(ev: RatchetEvaluation) -> str:
+    lines: list[str] = []
+    for notice in ev.tighten_notices:
+        lines.append(notice)
+    if ev.tightened_count > 0:
+        lines.append(
+            f"[RATCHET TIGHTENED] Removed {ev.tightened_count} newly-PASS entry(ies) from {ev.baseline_path} (one-way delete-only)."
+        )
+    if ev.initialized_count > 0:
+        lines.append(
+            f"[RATCHET INIT] Generated baseline with {ev.initialized_count} limitation(s) at {ev.baseline_path}."
+        )
+    lines.append(ev.verdict)
+    lines.append(
+        f"  zeroToleranceViolations={len(ev.zero_tolerance_violations)} | "
+        f"unlistedRegressions={len(ev.unlisted_regressions)} | "
+        f"ceilingBreaches={len(ev.ceiling_breaches)} | "
+        f"ratchetedKnown={len(ev.ratcheted_known)} | "
+        f"tightenable={len(ev.tightenable_entries)}"
+    )
+    for o in ev.zero_tolerance_violations:
+        lines.append(f"  [ZERO-TOLERANCE FAIL] {o.key_str}: {o.detail}")
+    for o in ev.unlisted_regressions:
+        lines.append(f"  [NEW REGRESSION]      {o.key_str}: metrics={o.metrics} ({o.detail})")
+    for b in ev.ceiling_breaches:
+        lines.append(f"  [CEILING BREACH]      {b['key']}: {'; '.join(b['reasons'])}")
+    for r in ev.ratcheted_known:
+        lines.append(f"  [RATCHETED KNOWN]     {r['key']}: observed={r['observed']['metrics']} <= ceiling={r['max_metric_ceiling']}")
+    return "\n".join(lines)
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Evaluate 5A real-bubble reports against a ratchet baseline.")
+    p.add_argument("--web-report", action="append", default=[], help="Path to Web results.json (repeatable)")
+    p.add_argument("--android-report", action="append", default=[], help="Path to Android summary JSON (repeatable)")
+    p.add_argument(
+        "--missing-stage",
+        action="append",
+        default=[],
+        help="Stage label that exited non-zero without producing a report JSON (hard zero-tolerance fail)",
+    )
+    p.add_argument("--baseline", required=True, help="Path to known_limitations.json")
+    p.add_argument("--tighten-ratchet", action="store_true", help="One-way delete newly-PASS entries from baseline")
+    p.add_argument("--init-ratchet-baseline", action="store_true", help="Initialize baseline from clean zero-tolerance run")
+    p.add_argument("--commit", default="", help="Commit SHA stamp when writing baseline")
+    p.add_argument("--out-json", default="", help="Optional path to write ratchet evaluation summary JSON")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+
+    all_obs: list[FailureObservation] = []
+    all_scopes: set[tuple[str, str, str, str]] = set()
+
+    for stage in args.missing_stage:
+        all_obs.append(
+            FailureObservation(
+                platform="suite",
+                browser=stage,
+                case_id="__stage__",
+                mode="runtime",
+                category="stage_missing_report",
+                metrics={"failed": 1.0},
+                zero_tolerance=True,
+                detail=f"Stage {stage} failed without producing a valid report JSON",
+            )
+        )
+
+    for wp in args.web_report:
+        p = Path(wp)
+        if not p.is_file():
+            all_obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser="unknown",
+                    case_id="__report__",
+                    mode="runtime",
+                    category="stage_missing_report",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=f"Missing Web report file: {p}",
+                )
+            )
+            continue
+        data = json.loads(p.read_text(encoding="utf-8"))
+        obs, scopes = extract_web_observations(data)
+        all_obs.extend(obs)
+        all_scopes.update(scopes)
+
+    for ap in args.android_report:
+        p = Path(ap)
+        if not p.is_file():
+            all_obs.append(
+                FailureObservation(
+                    platform="android",
+                    browser="kvm",
+                    case_id="__report__",
+                    mode="runtime",
+                    category="stage_missing_report",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=f"Missing Android report file: {p}",
+                )
+            )
+            continue
+        data = json.loads(p.read_text(encoding="utf-8"))
+        obs, scopes = extract_android_observations(data)
+        all_obs.extend(obs)
+        all_scopes.update(scopes)
+
+    baseline_path = Path(args.baseline).expanduser().resolve()
+    try:
+        ev = apply_ratchet_workflow(
+            _dedupe_observations(all_obs),
+            all_scopes,
+            baseline_path,
+            tighten=args.tighten_ratchet,
+            init_baseline=args.init_ratchet_baseline,
+            commit=args.commit,
+        )
+    except RatchetConfigError as exc:
+        print(f"[RATCHET CONFIG ERROR] {exc}", file=sys.stderr)
+        if args.out_json:
+            out_p = Path(args.out_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps(
+                    {
+                        "verdict": "VERDICT: FAIL (CONFIG_ERROR)",
+                        "passed": False,
+                        "exitCode": 1,
+                        "baselinePath": str(baseline_path),
+                        "error": str(exc),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return 1
+
+    if args.out_json:
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(ev.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    summary_text = format_ratchet_summary_text(ev)
+    stream = sys.stdout if ev.passed else sys.stderr
+    print(summary_text, file=stream)
+    return ev.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

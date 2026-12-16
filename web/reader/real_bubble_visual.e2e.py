@@ -2428,7 +2428,8 @@ def generate_contact_sheets(
 def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
     summary = report["summary"]
     conflicts = report["conflicts"]
-    verdict = "PASS" if report["passed"] else "FAIL"
+    ratchet = report.get("ratchet") if isinstance(report.get("ratchet"), dict) else None
+    verdict = str(report.get("verdict") or ("PASS" if report["passed"] else "FAIL"))
     same_page = int(report.get("samePageRefetches", 0))
     neighbor_prefetch = int(report.get("neighborPrefetchFetches", 0))
     non_neighbor = int(report.get("nonNeighborPageFetches", 0))
@@ -2439,19 +2440,35 @@ def write_markdown_summary(out_dir: Path, report: dict[str, Any]) -> Path:
     lines: list[str] = [
         f"# Real-Manga Bubble Visual & Conflict Verification ({verdict})",
         "",
-        "## Run Metadata",
-        "",
-        f"- **Verdict**: `{verdict}`",
-        f"- **Browser**: `{report['browser']}`",
-        f"- **Commit**: `{report['commit']}`",
-        f"- **Timestamp (UTC)**: `{report['timestamp']}`",
-        f"- **Viewport**: `{report['viewport']['width']}x{report['viewport']['height']}@{report['viewport']['deviceScaleFactor']}x` (mobile touch)",
-        f"- **Positive Cases**: `{summary['positivePass']}/{summary['positivePass'] + summary['positiveFail']}` PASS (`{cons_fail_count}` Tap~LP splits, `{summary['consistencyWarnCount']}` Tap~LP warnings)",
-        f"- **Page Fetches**: `samePageRefetches={same_page}` (must be `0`) | `bgPrefetch={bg_prefetch_label}` (`neighbor={neighbor_prefetch}`, `nonNeighbor={non_neighbor}`, `extraTotal={report['extraPageFetches']}`)",
-        f"- **Static Asset Fetches**: `bubble_core.wasm={report['wasmFetches']}`, `bubble_micro_unet_v2.mabm={report['modelFetches']}`",
-        f"- **Page Errors**: `{len(report['pageErrors'])}`",
-        "",
     ]
+    if ratchet and ratchet.get("tightenNotices"):
+        for notice in ratchet["tightenNotices"]:
+            lines.append(f"> **{notice}**")
+        lines.append("")
+    lines.extend(
+        [
+            "## Run Metadata",
+            "",
+            f"- **Verdict**: `{verdict}`",
+            f"- **Browser**: `{report['browser']}`",
+            f"- **Commit**: `{report['commit']}`",
+            f"- **Timestamp (UTC)**: `{report['timestamp']}`",
+            f"- **Viewport**: `{report['viewport']['width']}x{report['viewport']['height']}@{report['viewport']['deviceScaleFactor']}x` (mobile touch)",
+            f"- **Positive Cases**: `{summary['positivePass']}/{summary['positivePass'] + summary['positiveFail']}` PASS (`{cons_fail_count}` Tap~LP splits, `{summary['consistencyWarnCount']}` Tap~LP warnings)",
+            f"- **Page Fetches**: `samePageRefetches={same_page}` (must be `0`) | `bgPrefetch={bg_prefetch_label}` (`neighbor={neighbor_prefetch}`, `nonNeighbor={non_neighbor}`, `extraTotal={report['extraPageFetches']}`)",
+            f"- **Static Asset Fetches**: `bubble_core.wasm={report['wasmFetches']}`, `bubble_micro_unet_v2.mabm={report['modelFetches']}`",
+            f"- **Page Errors**: `{len(report['pageErrors'])}`",
+        ]
+    )
+    if ratchet:
+        lines.append(
+            f"- **Ratchet Baseline**: `{ratchet.get('baselinePath', '')}` "
+            f"(zeroTolerance={len(ratchet.get('zeroToleranceViolations') or [])}, "
+            f"unlisted={len(ratchet.get('unlistedRegressions') or [])}, "
+            f"ceilingBreaches={len(ratchet.get('ceilingBreaches') or [])}, "
+            f"ratchetedKnown={len(ratchet.get('ratchetedKnown') or [])})"
+        )
+    lines.append("")
 
     failed_pos = [r for r in report["positiveResults"] if not r["passed"]]
     warn_pos = [r for r in report["positiveResults"] if r["passed"] and r["consistencyWarn"]]
@@ -2589,6 +2606,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Git short commit SHA to display in contact sheets and reports (overrides MA_GIT_COMMIT_SHA and git)",
+    )
+    parser.add_argument(
+        "--ratchet-baseline",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Path to known_limitations.json ratchet baseline (defaults to <corpus-dir>/known_limitations.json when present)",
+    )
+    parser.add_argument(
+        "--no-ratchet",
+        action="store_true",
+        help="Disable ratchet baseline evaluation even if <corpus-dir>/known_limitations.json exists",
+    )
+    parser.add_argument(
+        "--tighten-ratchet",
+        action="store_true",
+        help="One-way delete newly-PASS entries from known_limitations.json",
+    )
+    parser.add_argument(
+        "--init-ratchet-baseline",
+        action="store_true",
+        help="Initialize known_limitations.json from current run (refuses if any zero-tolerance violation exists)",
     )
     parser.add_argument(
         "--self-test",
@@ -3406,6 +3445,67 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     results_json_path = out_dir / "results.json"
+
+    ratchet_baseline_path: Path | None = None
+    if not args.no_ratchet:
+        if args.ratchet_baseline == "__AUTO__":
+            ratchet_baseline_path = corpus_dir / "known_limitations.json"
+        elif args.ratchet_baseline:
+            ratchet_baseline_path = Path(args.ratchet_baseline).expanduser().resolve()
+        elif args.tighten_ratchet or args.init_ratchet_baseline or (corpus_dir / "known_limitations.json").is_file():
+            ratchet_baseline_path = corpus_dir / "known_limitations.json"
+
+    final_rc = 0 if overall_passed else 1
+    if ratchet_baseline_path is not None:
+        lib_dir = str(repo_root / "scripts" / "lib")
+        if lib_dir not in sys.path:
+            sys.path.insert(0, lib_dir)
+        from real_bubble_ratchet import (
+            RatchetConfigError,
+            apply_ratchet_workflow,
+            extract_web_observations,
+            format_ratchet_summary_text,
+        )
+
+        obs, scopes = extract_web_observations(report)
+        try:
+            ev = apply_ratchet_workflow(
+                obs,
+                scopes,
+                ratchet_baseline_path,
+                tighten=args.tighten_ratchet,
+                init_baseline=args.init_ratchet_baseline,
+                commit=commit_sha,
+            )
+            report["rawPassed"] = overall_passed
+            report["passed"] = ev.passed
+            report["verdict"] = ev.verdict
+            report["ratchet"] = ev.to_dict()
+            final_rc = ev.exit_code
+            ratchet_msg = format_ratchet_summary_text(ev)
+        except RatchetConfigError as exc:
+            report["rawPassed"] = overall_passed
+            report["passed"] = False
+            report["verdict"] = "VERDICT: FAIL (CONFIG_ERROR)"
+            report["ratchet"] = {
+                "verdict": "VERDICT: FAIL (CONFIG_ERROR)",
+                "passed": False,
+                "exitCode": 1,
+                "baselinePath": str(ratchet_baseline_path),
+                "error": str(exc),
+            }
+            final_rc = 1
+            ratchet_msg = f"[RATCHET CONFIG ERROR] {exc}"
+
+        results_json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        summary_md_path = write_markdown_summary(out_dir, report)
+        print(f"Report written: {results_json_path}")
+        print(f"Summary written: {summary_md_path}")
+        for rec in contact_sheets:
+            print(f"Contact sheet: {out_dir / rec['file']} ({rec['width']}x{rec['height']})")
+        print(ratchet_msg, file=sys.stdout if final_rc == 0 else sys.stderr)
+        return final_rc
+
     results_json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     summary_md_path = write_markdown_summary(out_dir, report)
 

@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Dual-layer versioned Git pre-push guard (WP4.3):
+#   Layer 1 (ALL branches & tags, ZERO waiver): full-history privacy/secret scan.
+#   Layer 2 (formal vX.Y.Z tags only): blast-radius required gate receipts check
+#           with audited 2A human-approved break-glass waiver.
+set -euo pipefail
+
+REMOTE_NAME="${1:-origin}"
+# REMOTE_URL="${2:-}" # unused; never log remote URLs to avoid leaking credentials
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "${REPO_ROOT}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+fi
+
+PRIVACY_SCANNER="${REPO_ROOT}/scripts/privacy-history-scan.py"
+GATES_TOOL="${REPO_ROOT}/scripts/compute-required-gates.py"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[PRE-PUSH ERROR] python3 is required for pre-push guards." >&2
+  exit 1
+fi
+if [[ ! -f "${PRIVACY_SCANNER}" ]]; then
+  echo "[PRE-PUSH ERROR] Missing privacy scanner: ${PRIVACY_SCANNER}" >&2
+  exit 1
+fi
+if [[ ! -f "${GATES_TOOL}" ]]; then
+  echo "[PRE-PUSH ERROR] Missing required-gates calculator: ${GATES_TOOL}" >&2
+  exit 1
+fi
+
+# Read all pushed ref tuples from stdin upfront so child processes never consume stdin.
+declare -a PUSH_LINES=()
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  PUSH_LINES+=("${line}")
+done
+
+if [[ ${#PUSH_LINES[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+is_zero_oid() {
+  [[ "$1" =~ ^0+$ ]]
+}
+
+resolve_prev_formal_tag() {
+  local target_tag="$1"
+  python3 - "${REPO_ROOT}" "${target_tag}" <<'PY'
+import re
+import subprocess
+import sys
+
+repo_root, target_tag = sys.argv[1], sys.argv[2]
+tag_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+m_target = tag_re.match(target_tag)
+if not m_target:
+    sys.exit(0)
+target_ver = tuple(int(x) for x in m_target.groups())
+
+proc = subprocess.run(
+    ["git", "-C", repo_root, "tag", "-l", "v[0-9]*.[0-9]*.[0-9]*"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+if proc.returncode != 0:
+    sys.exit(0)
+
+candidates = []
+for raw in proc.stdout.splitlines():
+    name = raw.strip()
+    m = tag_re.match(name)
+    if not m:
+        continue
+    ver = tuple(int(x) for x in m.groups())
+    if ver < target_ver:
+        candidates.append((ver, name))
+
+if candidates:
+    candidates.sort()
+    print(candidates[-1][1])
+PY
+}
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ma-pre-push.XXXXXX")"
+cleanup() {
+  rm -rf -- "${TMP_DIR}" || true
+}
+trap cleanup EXIT
+
+for entry in "${PUSH_LINES[@]}"; do
+  read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
+  if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
+    continue
+  fi
+
+  # -------------------------------------------------------------------------
+  # Layer 1: Full-history privacy/secret scan (ALL pushes, ZERO waiver!)
+  # -------------------------------------------------------------------------
+  scan_cmd=(
+    python3 "${PRIVACY_SCANNER}"
+    --repo "${REPO_ROOT}"
+    --range "${remote_oid}..${local_oid}"
+  )
+  if is_zero_oid "${remote_oid}"; then
+    scan_cmd+=(--remote "${REMOTE_NAME}")
+  fi
+
+  if ! "${scan_cmd[@]}" </dev/null; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LAYER 1] Privacy / secret history scan FAILED!"
+      echo "  Ref   : ${local_ref} -> ${remote_ref}"
+      echo "  Range : ${remote_oid}..${local_oid}"
+      echo "  Policy: Layer 1 has ZERO waiver escape hatch. Clean/rewrite commit"
+      echo "          history to remove sensitive data before pushing."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
+
+  # -------------------------------------------------------------------------
+  # Layer 2: Formal release tag (vX.Y.Z) blast-radius gate receipts check
+  # -------------------------------------------------------------------------
+  tag_name=""
+  if [[ "${remote_ref}" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    tag_name="${BASH_REMATCH[1]}"
+  elif [[ "${local_ref}" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    tag_name="${BASH_REMATCH[1]}"
+  fi
+
+  if [[ -z "${tag_name}" ]]; then
+    continue
+  fi
+
+  tagged_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${local_oid}^{commit}")"
+  prev_tag="$(resolve_prev_formal_tag "${tag_name}")"
+
+  gate_json="${TMP_DIR}/gate-${tag_name}.json"
+  gate_cmd=(
+    python3 "${GATES_TOOL}"
+    --repo "${REPO_ROOT}"
+    --head "${tagged_sha}"
+    --tag "${tag_name}"
+    --verify-receipts
+    --json
+  )
+  if [[ -n "${prev_tag}" ]]; then
+    gate_cmd+=(--base "${prev_tag}")
+  fi
+
+  set +e
+  "${gate_cmd[@]}" > "${gate_json}" </dev/null
+  gate_rc=$?
+  set -e
+
+  if [[ "${gate_rc}" -eq 0 ]]; then
+    echo "[PRE-PUSH PASS][LAYER 2] Tag ${tag_name} (${tagged_sha:0:12}) verified all required gate receipts." >&2
+    continue
+  fi
+
+  if [[ "${gate_rc}" -ne 1 ]]; then
+    echo "[PRE-PUSH ERROR][LAYER 2] compute-required-gates.py failed unexpectedly (rc=${gate_rc})." >&2
+    exit 1
+  fi
+
+  # Check 2A Human-Approved Break-Glass Waiver:
+  # BOTH MA_GATE_WAIVER_APPROVED_BY_USER=1 AND trimmed reason length >= 8 required.
+  raw_reason="${MA_GATE_WAIVER_REASON:-}"
+  trimmed_reason="$(printf '%s' "${raw_reason}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [[ "${MA_GATE_WAIVER_APPROVED_BY_USER:-}" == "1" && "${#trimmed_reason}" -ge 8 ]]; then
+    receipts_dir="${MA_GATE_RECEIPTS_DIR:-${HOME}/.local/share/fake-komga-115/gate-receipts}"
+    audit_file="${receipts_dir}/waiver-audit.jsonl"
+    python3 - "${gate_json}" "${audit_file}" "${tag_name}" "${tagged_sha}" "${trimmed_reason}" <<'PY'
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+
+gate_json_path, audit_path_str, tag_name, commit_sha, reason = sys.argv[1:6]
+data = json.loads(Path(gate_json_path).read_text(encoding="utf-8"))
+skipped = list(data.get("missing_gates") or []) + list(data.get("failed_gates") or [])
+
+cst = timezone(timedelta(hours=8))
+record = {
+    "timestamp_cst": datetime.now(cst).isoformat(timespec="seconds"),
+    "tag": tag_name,
+    "commit_sha": commit_sha,
+    "skipped_gates": skipped,
+    "reason": reason,
+}
+
+audit_path = Path(audit_path_str).expanduser()
+audit_path.parent.mkdir(parents=True, exist_ok=True)
+try:
+    os.chmod(audit_path.parent, 0o700)
+except OSError:
+    pass
+
+fd = os.open(str(audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+try:
+    os.chmod(audit_path, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+except Exception:
+    raise
+
+skipped_str = ", ".join(skipped) if skipped else "(unknown)"
+banner = [
+    "+======================================================================+",
+    "| [PRE-PUSH WARNING][2A HUMAN-APPROVED GATE WAIVER ACTIVE]             |",
+    f"| Tag           : {tag_name}",
+    f"| Commit SHA    : {commit_sha}",
+    f"| Skipped Gates : {skipped_str}",
+    f"| Waiver Reason : {reason}",
+    f"| Audit Log     : {audit_path}",
+    "+======================================================================+",
+]
+print("\n".join(banner), file=sys.stderr)
+PY
+    continue
+  fi
+
+  # Hard block Layer 2 release tag push with actionable remediation commands.
+  python3 - "${gate_json}" "${tag_name}" "${prev_tag}" "${tagged_sha}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+gate_json_path, tag_name, prev_tag, commit_sha = sys.argv[1:5]
+data = json.loads(Path(gate_json_path).read_text(encoding="utf-8"))
+missing = list(data.get("missing_gates") or [])
+failed = list(data.get("failed_gates") or [])
+commands = data.get("gate_commands") or {}
+receipt_file = data.get("receipt_file") or ""
+
+print("========================================================================", file=sys.stderr)
+print(f"[PRE-PUSH BLOCKED][LAYER 2] Release tag {tag_name} is missing required gate receipts!", file=sys.stderr)
+print(f"  Commit SHA   : {commit_sha}", file=sys.stderr)
+print(f"  Diff Base    : {prev_tag or '<empty-tree>'}", file=sys.stderr)
+print(f"  Receipt File : {receipt_file}", file=sys.stderr)
+if missing:
+    print("  Missing Gates:", file=sys.stderr)
+    for g in missing:
+        print(f"    - {g}", file=sys.stderr)
+        print(f"        run   : {commands.get(g, '')}", file=sys.stderr)
+        print(
+            f"        record: python3 scripts/compute-required-gates.py "
+            f"--record-receipt {g} --commit {commit_sha} --status PASS --evidence \"<summary>\"",
+            file=sys.stderr,
+        )
+if failed:
+    print("  Failed Gates:", file=sys.stderr)
+    for g in failed:
+        print(f"    - {g} (recorded status != PASS)", file=sys.stderr)
+        print(f"        run   : {commands.get(g, '')}", file=sys.stderr)
+print("  Break-Glass (explicit human approval ONLY):", file=sys.stderr)
+print("    MA_GATE_WAIVER_APPROVED_BY_USER=1 MA_GATE_WAIVER_REASON=\"<>=8 chars reason>\" git push ...", file=sys.stderr)
+print("========================================================================", file=sys.stderr)
+PY
+  exit 1
+done
+
+exit 0

@@ -66,8 +66,10 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ma-arm64-work.XXXXXX")"
 MA_CONTAINER="ma-heavy-prod-$$"
+WATCH_AGENT_CONTAINER="ma-heavy-watch-agent-$$"
 REDROID_CONTAINER="ma-heavy-redroid-$$"
 MA_STARTED=0
+WATCH_AGENT_STARTED=0
 REDROID_STARTED=0
 ADB_SERIAL="127.0.0.1:${ADB_PORT}"
 
@@ -75,6 +77,9 @@ cleanup() {
   local rc=$?
   if [[ "${MA_STARTED:-0}" -eq 1 ]]; then
     docker rm -f "${MA_CONTAINER}" >/dev/null 2>&1 || true
+  fi
+  if [[ "${WATCH_AGENT_STARTED:-0}" -eq 1 ]]; then
+    docker rm -f "${WATCH_AGENT_CONTAINER}" >/dev/null 2>&1 || true
   fi
   if [[ "${REDROID_STARTED:-0}" -eq 1 ]]; then
     if command -v adb >/dev/null 2>&1; then
@@ -96,6 +101,8 @@ pick_free_port() {
 HOST_ARCH="$(uname -m)"
 DOCKER_STATUS="SKIPPED"
 DOCKER_DETAIL=""
+WATCH_AGENT_STATUS="SKIPPED"
+WATCH_AGENT_DETAIL=""
 APK_STATUS="SKIPPED"
 APK_DETAIL=""
 APK_RESULTS_JSON="[]"
@@ -326,8 +333,75 @@ PY
 
   docker rm -f "${MA_CONTAINER}" >/dev/null 2>&1 || true
   MA_STARTED=0
+
+  # Part 1b: 5-second lightweight watch-agent mode probe using the same built image
+  # (verifies non-root UID, Dockerfile watch-agent HEALTHCHECK branch, and zero panics).
+  echo "[Part 1b] Launching watch-agent probe container ${WATCH_AGENT_CONTAINER}..."
+  docker run -d \
+    --name "${WATCH_AGENT_CONTAINER}" \
+    -e FK115_MODE=watch-agent \
+    -e FK115_WATCH_SERVER=http://127.0.0.1:25600 \
+    -e FK115_WATCH_API_KEY=dummy-probe-key \
+    -e FK115_WATCH_TARGETS=lib-probe:/library \
+    -v "${lib_dir}:/library:ro" \
+    "${DOCKER_IMAGE}" >/dev/null
+  WATCH_AGENT_STARTED=1
+
+  local wa_uid
+  wa_uid="$(docker exec "${WATCH_AGENT_CONTAINER}" id -u 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "${wa_uid}" || "${wa_uid}" == "0" ]]; then
+    docker logs "${WATCH_AGENT_CONTAINER}" > "${OUT_DIR}/docker-watch-agent.log" 2>&1 || true
+    WATCH_AGENT_STATUS="FAIL"
+    WATCH_AGENT_DETAIL="watch-agent container running as root or failed early (uid=${wa_uid})"
+    DOCKER_STATUS="FAIL"
+    DOCKER_DETAIL="${WATCH_AGENT_DETAIL}"
+    OVERALL_OK=0
+    return 1
+  fi
+  echo "[Part 1b] Verified watch-agent non-root UID=${wa_uid}."
+
+  local wa_healthy=0
+  local wa_try
+  for wa_try in $(seq 1 10); do
+    local wa_running
+    wa_running="$(docker inspect -f '{{.State.Running}}' "${WATCH_AGENT_CONTAINER}" 2>/dev/null || echo "false")"
+    if [[ "${wa_running}" != "true" ]]; then
+      break
+    fi
+    if docker exec "${WATCH_AGENT_CONTAINER}" fake-komga-115 watch-agent --healthcheck >/dev/null 2>&1; then
+      wa_healthy=1
+      break
+    fi
+    sleep 0.5
+  done
+
+  docker logs "${WATCH_AGENT_CONTAINER}" > "${OUT_DIR}/docker-watch-agent.log" 2>&1 || true
+  if [[ "${wa_healthy}" -ne 1 ]]; then
+    WATCH_AGENT_STATUS="FAIL"
+    WATCH_AGENT_DETAIL="watch-agent --healthcheck did not return 0 within 5s (see docker-watch-agent.log)"
+    DOCKER_STATUS="FAIL"
+    DOCKER_DETAIL="${WATCH_AGENT_DETAIL}"
+    OVERALL_OK=0
+    return 1
+  fi
+  if grep -Eq '(^panic:|fatal error:)' "${OUT_DIR}/docker-watch-agent.log"; then
+    WATCH_AGENT_STATUS="FAIL"
+    WATCH_AGENT_DETAIL="Go panic or fatal error detected in watch-agent logs"
+    DOCKER_STATUS="FAIL"
+    DOCKER_DETAIL="${WATCH_AGENT_DETAIL}"
+    OVERALL_OK=0
+    return 1
+  fi
+
+  docker stop -t 5 "${WATCH_AGENT_CONTAINER}" >/dev/null 2>&1 || true
+  docker rm -f "${WATCH_AGENT_CONTAINER}" >/dev/null 2>&1 || true
+  WATCH_AGENT_STARTED=0
+  WATCH_AGENT_STATUS="PASS"
+  WATCH_AGENT_DETAIL="non-root uid=${wa_uid}, fake-komga-115 watch-agent --healthcheck 0, zero panics"
+  echo "[Part 1b] PASS: ${WATCH_AGENT_DETAIL}"
+
   DOCKER_STATUS="PASS"
-  DOCKER_DETAIL="non-root uid=${running_uid}, /health 200, /setup + scan zero-unpack + page read 200, zero panics"
+  DOCKER_DETAIL="non-root uid=${running_uid}, /health 200, /setup + scan zero-unpack + page read 200, watch-agent uid=${wa_uid} healthcheck 0, zero panics"
   echo "[Part 1] PASS: ${DOCKER_DETAIL}"
 }
 
@@ -545,6 +619,7 @@ fi
 
 python3 - "${OUT_DIR}/arm64-prod-apk-report.json" \
   "${HOST_ARCH}" "${OVERALL_OK}" "${DOCKER_STATUS}" "${DOCKER_DETAIL}" \
+  "${WATCH_AGENT_STATUS}" "${WATCH_AGENT_DETAIL}" \
   "${APK_STATUS}" "${APK_DETAIL}" "${APK_RESULTS_JSON}" <<'PY'
 import json, sys
 from pathlib import Path
@@ -554,10 +629,11 @@ report = {
     "arch": sys.argv[2],
     "passed": sys.argv[3] == "1",
     "dockerProd": {"status": sys.argv[4], "detail": sys.argv[5]},
+    "watchAgent": {"status": sys.argv[6], "detail": sys.argv[7]},
     "redroidApk": {
-        "status": sys.argv[6],
-        "detail": sys.argv[7],
-        "apks": json.loads(sys.argv[8]),
+        "status": sys.argv[8],
+        "detail": sys.argv[9],
+        "apks": json.loads(sys.argv[10]),
     },
 }
 out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

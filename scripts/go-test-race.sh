@@ -7,12 +7,16 @@
 #   scripts/go-test-race.sh ./internal/archive ...  # explicit package list
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TIMEOUT="${GO_TEST_RACE_TIMEOUT:-15m}"
 PERFBENCH_PKG="github.com/xJogger/fake-komga-115/internal/perfbench"
 
+full_suite=0
 run_perfbench=0
 pkgs=()
 if [[ $# -eq 0 ]]; then
+  full_suite=1
   raw_pkgs="$(go list ./...)"
 else
   raw_pkgs="$(go list "$@")"
@@ -76,4 +80,25 @@ echo "=== Summary: ${passed} passed, ${#failed_pkgs[@]} failed (total ${total_el
 if [[ ${#failed_pkgs[@]} -gt 0 ]]; then
   printf 'Failed packages: %s\n' "${failed_pkgs[*]}" >&2
   exit 1
+fi
+
+if [[ "${full_suite}" -eq 1 && -f "${REPO_ROOT}/scripts/compute-required-gates.py" ]] && command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+  head_sha="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
+  if [[ -n "${head_sha}" ]]; then
+    wt_clean=0
+    if git -C "${REPO_ROOT}" diff --quiet 2>/dev/null && git -C "${REPO_ROOT}" diff --cached --quiet 2>/dev/null; then
+      wt_clean=1
+    fi
+    if [[ "${MA_RECORD_GATE_RECEIPT:-0}" == "1" || "${wt_clean}" -eq 1 ]]; then
+      python3 "${REPO_ROOT}/scripts/compute-required-gates.py" \
+        --repo "${REPO_ROOT}" \
+        --record-receipt go_race \
+        --commit "${head_sha}" \
+        --status PASS \
+        --evidence "scripts/go-test-race.sh (${passed} passed, 0 failed, ${total_elapsed}s)" \
+        || echo "[WARN] Failed to record go_race gate receipt (non-fatal)." >&2
+    else
+      echo "[INFO] Working tree has uncommitted changes; skipped auto-recording go_race receipt (set MA_RECORD_GATE_RECEIPT=1 to force)."
+    fi
+  fi
 fi

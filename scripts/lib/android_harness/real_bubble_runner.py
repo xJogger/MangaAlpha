@@ -1816,6 +1816,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional git short commit SHA stamped on android_emu_sheet.png and summary JSON",
     )
+    parser.add_argument(
+        "--ratchet-baseline",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Path to known_limitations.json ratchet baseline (auto-enabled when <corpus-dir>/known_limitations.json exists)",
+    )
+    parser.add_argument(
+        "--no-ratchet",
+        action="store_true",
+        help="Disable ratchet baseline evaluation even when known_limitations.json exists",
+    )
+    parser.add_argument(
+        "--tighten-ratchet",
+        action="store_true",
+        help="One-way delete newly-PASS entries from known_limitations.json",
+    )
+    parser.add_argument(
+        "--init-ratchet-baseline",
+        action="store_true",
+        help="Initialize known_limitations.json from current run (refuses if any zero-tolerance violation exists)",
+    )
     parser.add_argument("--repo-root", default="", help=argparse.SUPPRESS)
     parser.add_argument("--work-dir", default="", help=argparse.SUPPRESS)
     parser.add_argument("--exec-dir", default="", help=argparse.SUPPRESS)
@@ -2059,7 +2081,62 @@ def main(argv: list[str] | None = None) -> int:
         }
         if not overall_ok:
             summary["error"] = "; ".join(soft_failures)
+
+        ratchet_baseline_path: Path | None = None
+        if not args.no_ratchet:
+            if args.ratchet_baseline == "__AUTO__":
+                ratchet_baseline_path = corpus_dir / "known_limitations.json"
+            elif args.ratchet_baseline:
+                ratchet_baseline_path = Path(args.ratchet_baseline).expanduser().resolve()
+            elif args.tighten_ratchet or args.init_ratchet_baseline or (corpus_dir / "known_limitations.json").is_file():
+                ratchet_baseline_path = corpus_dir / "known_limitations.json"
+
         summary_path = out_dir / "android_real_bubble_summary.json"
+        if ratchet_baseline_path is not None:
+            lib_dir = str(Path(__file__).resolve().parents[1])
+            if lib_dir not in sys.path:
+                sys.path.insert(0, lib_dir)
+            from real_bubble_ratchet import (
+                RatchetConfigError,
+                apply_ratchet_workflow,
+                extract_android_observations,
+                format_ratchet_summary_text,
+            )
+
+            obs, scopes = extract_android_observations(summary)
+            try:
+                ev = apply_ratchet_workflow(
+                    obs,
+                    scopes,
+                    ratchet_baseline_path,
+                    tighten=args.tighten_ratchet,
+                    init_baseline=args.init_ratchet_baseline,
+                    commit=commit_sha,
+                )
+                summary["rawStatus"] = summary["status"]
+                summary["status"] = "passed" if ev.passed else "failed"
+                summary["verdict"] = ev.verdict
+                summary["ratchet"] = ev.to_dict()
+                summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                ratchet_text = format_ratchet_summary_text(ev)
+                print(ratchet_text, file=sys.stdout if ev.passed else sys.stderr, flush=True)
+                log(f"Ratchet finished ({ev.verdict}) in {duration}s. Summary: {summary_path}")
+                return ev.exit_code
+            except RatchetConfigError as cfg_err:
+                summary["rawStatus"] = summary["status"]
+                summary["status"] = "failed"
+                summary["verdict"] = "VERDICT: FAIL (CONFIG_ERROR)"
+                summary["ratchet"] = {
+                    "verdict": "VERDICT: FAIL (CONFIG_ERROR)",
+                    "passed": False,
+                    "exitCode": 1,
+                    "baselinePath": str(ratchet_baseline_path),
+                    "error": str(cfg_err),
+                }
+                summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                print(f"[RATCHET CONFIG ERROR] {cfg_err}", file=sys.stderr, flush=True)
+                return 1
+
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if not overall_ok:
             log(f"COMPLETED WITH {len(soft_failures)} FAILURES in {duration}s. Summary: {summary_path}")

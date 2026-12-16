@@ -1,0 +1,625 @@
+"""Comprehensive unit tests for 5A Real-Manga Bubble Ratchet Baseline Engine (WP5)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LIB_DIR = REPO_ROOT / "scripts" / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import real_bubble_ratchet as rbr  # noqa: E402
+
+
+def _make_web_report(
+    *,
+    browser: str = "chromium",
+    positive_results: list[dict] | None = None,
+    conflicts_checks: dict | None = None,
+    conflicts_skipped: bool = False,
+    same_page_refetches: int = 0,
+    wasm_fetches: int = 1,
+    model_fetches: int = 1,
+    page_errors: list[str] | None = None,
+) -> dict:
+    checks = conflicts_checks if conflicts_checks is not None else {
+        "C1": {"passed": True, "details": []},
+        "C2": {"passed": True, "details": []},
+        "C3": {"passed": True, "details": []},
+        "C4": {"passed": True, "details": [{"caseId": "neg_blank_1", "zone": "center", "popupOpened": False, "samePageRefetches": 0, "passed": True}]},
+        "C5": {"passed": True, "details": []},
+        "C6": {"passed": True, "details": [{"caseId": "neg_hair_1", "zone": "center", "longPress": {"fakePopupOpened": False, "samePageRefetches": 0, "passed": True}, "rightClick": {"fakePopupOpened": False, "samePageRefetches": 0, "passed": True}, "passed": True}]},
+    }
+    return {
+        "schemaVersion": 1,
+        "browser": browser,
+        "commit": "abc1234",
+        "samePageRefetches": same_page_refetches,
+        "wasmFetches": wasm_fetches,
+        "modelFetches": model_fetches,
+        "pageErrors": list(page_errors or []),
+        "positiveResults": list(positive_results or []),
+        "conflicts": {
+            "skipped": conflicts_skipped,
+            "passed": all(bool(v.get("passed", True)) for v in checks.values()),
+            "checks": checks,
+        },
+    }
+
+
+def _make_pos_case(
+    case_id: str,
+    *,
+    tap_opened: bool = True,
+    lp_opened: bool = True,
+    tap_core: float = 0.92,
+    lp_core: float = 0.90,
+    tap_area: float = 0.08,
+    lp_area: float = 0.08,
+    max_area: float = 0.28,
+    consistency_fail: bool = False,
+    area_dev: float = 0.05,
+    aspect_dev: float = 0.04,
+) -> dict:
+    tap_failures = []
+    if not tap_opened:
+        tap_failures.append("sticker timeout")
+    elif tap_core < 0.60:
+        tap_failures.append(f"hollowCoreRatio {tap_core:.3f} < 0.60")
+    if tap_opened and tap_area > max_area:
+        tap_failures.append(f"pageAreaRatio {tap_area:.4f} > limit {max_area:.4f}")
+
+    lp_failures = []
+    if not lp_opened:
+        lp_failures.append("sticker timeout")
+    elif lp_core < 0.60:
+        lp_failures.append(f"hollowCoreRatio {lp_core:.3f} < 0.60")
+    if lp_opened and lp_area > max_area:
+        lp_failures.append(f"pageAreaRatio {lp_area:.4f} > limit {max_area:.4f}")
+
+    all_failures = [f"tap: {x}" for x in tap_failures] + [f"lp: {x}" for x in lp_failures]
+    if consistency_fail:
+        all_failures.append(f"tap vs lp split: dA={area_dev*100:.1f}%, dAR={aspect_dev*100:.1f}% > 30%")
+
+    return {
+        "id": case_id,
+        "archetype": "broken_small",
+        "zone": "center",
+        "maxPageAreaRatio": max_area,
+        "passed": len(all_failures) == 0,
+        "consistencyWarn": False,
+        "consistencyFail": consistency_fail,
+        "tapVsLongPressAreaDev": area_dev if (tap_opened and lp_opened) else None,
+        "tapVsLongPressAspectDev": aspect_dev if (tap_opened and lp_opened) else None,
+        "tap": {
+            "opened": tap_opened,
+            "passed": len(tap_failures) == 0,
+            "coreOpaqueRatio": tap_core if tap_opened else None,
+            "pageAreaRatio": tap_area if tap_opened else None,
+            "centerMaxAlpha": 255 if tap_opened else None,
+            "corners": [0, 0, 0, 0] if tap_opened else None,
+            "failures": tap_failures,
+        },
+        "longPress": {
+            "opened": lp_opened,
+            "passed": len(lp_failures) == 0,
+            "coreOpaqueRatio": lp_core if lp_opened else None,
+            "pageAreaRatio": lp_area if lp_opened else None,
+            "centerMaxAlpha": 255 if lp_opened else None,
+            "corners": [0, 0, 0, 0] if lp_opened else None,
+            "failures": lp_failures,
+        },
+        "failures": all_failures,
+    }
+
+
+def _make_android_summary(
+    *,
+    status: str = "passed",
+    proto_results: list[dict] | None = None,
+    mode_a_cases: list[dict] | None = None,
+    logcat: dict | None = None,
+    error: str = "",
+) -> dict:
+    out: dict = {
+        "status": status,
+        "commit": "abc1234",
+        "logcat": logcat or {"totalLines": 100},
+        "modeA": {
+            "cases": mode_a_cases if mode_a_cases is not None else [{"caseId": "case_edge_1", "passed": True}],
+            "blankLongPress": {"caseId": "blank_woods_4a", "passed": True},
+        },
+        "modeB": {
+            "gestureReturn": {"centerTapOpenedChrome": True},
+            "prototypes": proto_results if proto_results is not None else [{"caseId": "proto_1", "passed": True}],
+            "classicCardControlBar": {"caseId": "proto_1", "passed": True},
+            "blankWoodsLongPress": {"caseId": "blank_woods_4a", "falseStickerCount": 0, "pageActionsMenuOpened": True, "passed": True},
+            "failures": [p.get("error", "") for p in (proto_results or []) if not p.get("passed", True)],
+        },
+    }
+    if error:
+        out["error"] = error
+    return out
+
+
+class RealBubbleRatchetTests(unittest.TestCase):
+    def test_zero_tolerance_categories_hard_rejected_in_known_limitations_config(self) -> None:
+        forbidden_cases = [
+            ("web", "chromium", "__global__", "runtime", "page_error"),
+            ("web", "chromium", "case_1", "tap", "worker_crash"),
+            ("android", "kvm", "__runtime__", "runtime", "android_crash"),
+            ("android", "kvm", "__runtime__", "runtime", "android_fatal"),
+            ("android", "kvm", "__runtime__", "runtime", "android_anr"),
+            ("web", "chromium", "__global__", "network", "same_page_refetch"),
+            ("web", "chromium", "__global__", "network", "static_asset_refetch"),
+            ("web", "chromium", "C1", "C1", "conflict_c1"),
+            ("web", "chromium", "C2", "C2", "conflict_c2"),
+            ("web", "chromium", "C3", "C3", "conflict_c3"),
+            ("web", "chromium", "C5", "C5", "conflict_c5"),
+            ("web", "chromium", "neg_1", "C4", "menu_conflict"),
+            ("android", "kvm", "case_1", "mode_a", "mode_a_menu"),
+            ("android", "kvm", "proto_1", "mode_b", "mode_b_menu"),
+        ]
+        for platform, browser, case_id, mode, category in forbidden_cases:
+            with self.subTest(category=category, mode=mode):
+                raw = {
+                    "schemaVersion": 1,
+                    "limitations": [
+                        {
+                            "platform": platform,
+                            "browser": browser,
+                            "caseId": case_id,
+                            "mode": mode,
+                            "category": category,
+                            "max_metric_ceiling": 1.0,
+                        }
+                    ],
+                }
+                with self.assertRaises(rbr.RatchetConfigError):
+                    rbr.validate_and_parse_baseline(raw)
+
+        # Missing max_metric_ceiling must also fail config validation
+        with self.assertRaises(rbr.RatchetConfigError):
+            rbr.validate_and_parse_baseline({
+                "schemaVersion": 1,
+                "limitations": [
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_x",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                    }
+                ],
+            })
+
+    def test_unlisted_new_failure_and_ceiling_breach_block_while_within_ceiling_passes_ratcheted(self) -> None:
+        baseline = rbr.validate_and_parse_baseline({
+            "schemaVersion": 1,
+            "limitations": [
+                {
+                    "platform": "web",
+                    "browser": "chromium",
+                    "caseId": "case_split",
+                    "mode": "tap_vs_lp",
+                    "category": "tap_vs_lp_split",
+                    "max_metric_ceiling": {"area_dev": 0.42, "aspect_dev": 0.25},
+                },
+                {
+                    "platform": "web",
+                    "browser": "chromium",
+                    "caseId": "case_hollow",
+                    "mode": "tap",
+                    "category": "hollow_core",
+                    "max_metric_ceiling": 0.22,
+                },
+            ],
+        })
+
+        # 1. Both failures strictly within ceiling -> VERDICT: PASS (RATCHETED), exit 0
+        rep_ok = _make_web_report(
+            positive_results=[
+                _make_pos_case("case_split", consistency_fail=True, area_dev=0.38, aspect_dev=0.18),
+                _make_pos_case("case_hollow", tap_core=0.42),  # deficit = 0.60 - 0.42 = 0.18 <= 0.22
+            ]
+        )
+        obs_ok, scopes_ok = rbr.extract_web_observations(rep_ok)
+        ev_ok = rbr.evaluate_ratchet(obs_ok, scopes_ok, baseline)
+        self.assertEqual(ev_ok.verdict, "VERDICT: PASS (RATCHETED)")
+        self.assertTrue(ev_ok.passed)
+        self.assertEqual(ev_ok.exit_code, 0)
+        self.assertEqual(len(ev_ok.ratcheted_known), 2)
+
+        # 2. Dict ceiling breach (area_dev 0.49 > 0.42) -> VERDICT: FAIL (REGRESSION), exit 1
+        rep_breach = _make_web_report(
+            positive_results=[
+                _make_pos_case("case_split", consistency_fail=True, area_dev=0.49, aspect_dev=0.18),
+                _make_pos_case("case_hollow", tap_core=0.42),
+            ]
+        )
+        obs_b, scopes_b = rbr.extract_web_observations(rep_breach)
+        ev_b = rbr.evaluate_ratchet(obs_b, scopes_b, baseline)
+        self.assertEqual(ev_b.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertFalse(ev_b.passed)
+        self.assertEqual(ev_b.exit_code, 1)
+        self.assertEqual(len(ev_b.ceiling_breaches), 1)
+
+        # 3. Scalar ceiling breach (hollow core drops to 0.30 -> deficit 0.30 > 0.22) -> FAIL (REGRESSION)
+        rep_scalar_breach = _make_web_report(
+            positive_results=[
+                _make_pos_case("case_split", consistency_fail=True, area_dev=0.38, aspect_dev=0.18),
+                _make_pos_case("case_hollow", tap_core=0.30),
+            ]
+        )
+        obs_sb, scopes_sb = rbr.extract_web_observations(rep_scalar_breach)
+        ev_sb = rbr.evaluate_ratchet(obs_sb, scopes_sb, baseline)
+        self.assertEqual(ev_sb.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertEqual(ev_sb.exit_code, 1)
+
+        # 4. Unlisted new failure -> VERDICT: FAIL (REGRESSION), exit 1
+        rep_new = _make_web_report(
+            positive_results=[
+                _make_pos_case("case_split", consistency_fail=True, area_dev=0.38, aspect_dev=0.18),
+                _make_pos_case("case_hollow", tap_core=0.42),
+                _make_pos_case("case_brand_new_miss", tap_opened=False),
+            ]
+        )
+        obs_n, scopes_n = rbr.extract_web_observations(rep_new)
+        ev_n = rbr.evaluate_ratchet(obs_n, scopes_n, baseline)
+        self.assertEqual(ev_n.verdict, "VERDICT: FAIL (REGRESSION)")
+        self.assertEqual(ev_n.exit_code, 1)
+        self.assertEqual(len(ev_n.unlisted_regressions), 1)
+        self.assertEqual(ev_n.unlisted_regressions[0].category, "tap_sticker_timeout")
+
+        # 5. Runtime zero-tolerance violation (e.g. wasmFetches=2 or samePageRefetches=1 or C1 fail) -> ALWAYS FAIL
+        for kwargs, expected_cat in (
+            ({"same_page_refetches": 1}, "same_page_refetch"),
+            ({"wasm_fetches": 2}, "static_asset_refetch"),
+            ({"model_fetches": 2}, "static_asset_refetch"),
+            ({"page_errors": ["TypeError: boom"]}, "page_error"),
+            (
+                {
+                    "conflicts_checks": {
+                        "C1": {"passed": False, "details": []},
+                        "C2": {"passed": True, "details": []},
+                        "C3": {"passed": True, "details": []},
+                        "C4": {"passed": True, "details": []},
+                        "C5": {"passed": True, "details": []},
+                        "C6": {"passed": True, "details": []},
+                    }
+                },
+                "conflict_c1",
+            ),
+        ):
+            with self.subTest(zt=expected_cat):
+                rep_zt = _make_web_report(
+                    positive_results=[_make_pos_case("case_split", consistency_fail=True, area_dev=0.38, aspect_dev=0.18)],
+                    **kwargs,
+                )
+                obs_zt, scopes_zt = rbr.extract_web_observations(rep_zt)
+                ev_zt = rbr.evaluate_ratchet(obs_zt, scopes_zt, baseline)
+                self.assertEqual(ev_zt.verdict, "VERDICT: FAIL (REGRESSION)")
+                self.assertEqual(ev_zt.exit_code, 1)
+                self.assertIn(expected_cat, {v.category for v in ev_zt.zero_tolerance_violations})
+
+    def test_one_way_tighten_ratchet_deletes_newly_passing_and_preserves_other_scopes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-tighten-") as td:
+            bpath = Path(td) / "known_limitations.json"
+            initial_entries = rbr.validate_and_parse_baseline({
+                "schemaVersion": 1,
+                "limitations": [
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_now_fixed",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.20},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_still_split",
+                        "mode": "tap_vs_lp",
+                        "category": "tap_vs_lp_split",
+                        "max_metric_ceiling": {"area_dev": 0.42, "aspect_dev": 0.20},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "webkit",
+                        "caseId": "case_webkit_only",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.25},
+                    },
+                    {
+                        "platform": "android",
+                        "browser": "kvm",
+                        "caseId": "proto_night",
+                        "mode": "mode_b",
+                        "category": "android_proto_miss",
+                        "max_metric_ceiling": {"missed": 1.0},
+                    },
+                ],
+            })
+            rbr.save_baseline_atomic(bpath, initial_entries, commit="base001")
+
+            # Chromium-only run where case_now_fixed is now PASS, case_still_split stays within ceiling
+            rep = _make_web_report(
+                browser="chromium",
+                positive_results=[
+                    _make_pos_case("case_now_fixed", tap_core=0.92),
+                    _make_pos_case("case_still_split", consistency_fail=True, area_dev=0.37, aspect_dev=0.14),
+                ],
+            )
+            obs, scopes = rbr.extract_web_observations(rep)
+
+            # Dry run (tighten=False) highlights [RATCHET TIGHTEN] without modifying file
+            ev_dry = rbr.apply_ratchet_workflow(obs, scopes, bpath, tighten=False, commit="new0002")
+            self.assertEqual(ev_dry.verdict, "VERDICT: PASS (RATCHETED)")
+            self.assertEqual(ev_dry.exit_code, 0)
+            self.assertEqual(len(ev_dry.tighten_notices), 1)
+            self.assertIn(
+                "[RATCHET TIGHTEN] web:chromium:case_now_fixed:tap:hollow_core is now PASS! Run with --tighten-ratchet to lock in the gain.",
+                ev_dry.tighten_notices[0],
+            )
+            self.assertEqual(len(rbr.load_baseline(bpath)), 4)
+
+            # Real tighten (tighten=True): deletes ONLY web:chromium:case_now_fixed:tap:hollow_core,
+            # keeps web:chromium:case_still_split AND untouched webkit/android entries!
+            ev_tight = rbr.apply_ratchet_workflow(obs, scopes, bpath, tighten=True, commit="new0002")
+            self.assertEqual(ev_tight.tightened_count, 1)
+            remaining_keys = [e.key_str for e in rbr.load_baseline(bpath)]
+            self.assertEqual(
+                remaining_keys,
+                [
+                    "android:kvm:proto_night:mode_b:android_proto_miss",
+                    "web:chromium:case_still_split:tap_vs_lp:tap_vs_lp_split",
+                    "web:webkit:case_webkit_only:tap:hollow_core",
+                ],
+            )
+
+    def test_init_ratchet_baseline_refuses_zero_tolerance_and_generates_ceilings_on_clean_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-init-") as td:
+            bpath = Path(td) / "known_limitations.json"
+
+            # 1. Run with zero-tolerance violation (C5 fail) MUST refuse --init-ratchet-baseline!
+            bad_rep = _make_web_report(
+                positive_results=[_make_pos_case("case_split", consistency_fail=True, area_dev=0.35, aspect_dev=0.12)],
+                conflicts_checks={
+                    "C1": {"passed": True, "details": []},
+                    "C2": {"passed": True, "details": []},
+                    "C3": {"passed": True, "details": []},
+                    "C4": {"passed": True, "details": []},
+                    "C5": {"passed": False, "details": []},
+                    "C6": {"passed": True, "details": []},
+                },
+            )
+            obs_bad, scopes_bad = rbr.extract_web_observations(bad_rep)
+            with self.assertRaises(rbr.RatchetConfigError):
+                rbr.apply_ratchet_workflow(obs_bad, scopes_bad, bpath, init_baseline=True, commit="deadbee")
+            self.assertFalse(bpath.exists(), "Baseline file MUST NOT be created when zero-tolerance violation exists!")
+
+            # 2. Clean zero-tolerance run with known model precision issues generates baseline with +0.05 ceilings
+            ok_rep = _make_web_report(
+                positive_results=[
+                    _make_pos_case("case_split", consistency_fail=True, area_dev=0.36, aspect_dev=0.12),
+                    _make_pos_case("case_hollow", tap_core=0.45),  # deficit = 0.15 -> ceiling = 0.20
+                ],
+                conflicts_checks={
+                    "C1": {"passed": True, "details": []},
+                    "C2": {"passed": True, "details": []},
+                    "C3": {"passed": True, "details": []},
+                    "C4": {"passed": True, "details": []},
+                    "C5": {"passed": True, "details": []},
+                    "C6": {
+                        "passed": False,
+                        "details": [
+                            {
+                                "caseId": "neg_foliage",
+                                "zone": "center",
+                                "longPress": {"fakePopupOpened": True, "samePageRefetches": 0, "passed": False},
+                                "rightClick": {"fakePopupOpened": False, "samePageRefetches": 0, "passed": True},
+                                "passed": False,
+                            }
+                        ],
+                    },
+                },
+            )
+            obs_ok, scopes_ok = rbr.extract_web_observations(ok_rep)
+            ev_init = rbr.apply_ratchet_workflow(obs_ok, scopes_ok, bpath, init_baseline=True, commit="deadbee")
+            self.assertEqual(ev_init.verdict, "VERDICT: PASS (RATCHETED)")
+            self.assertEqual(ev_init.exit_code, 0)
+            self.assertTrue(bpath.is_file())
+
+            loaded = {e.key_str: e for e in rbr.load_baseline(bpath)}
+            self.assertIn("web:chromium:case_split:tap_vs_lp:tap_vs_lp_split", loaded)
+            self.assertAlmostEqual(
+                loaded["web:chromium:case_split:tap_vs_lp:tap_vs_lp_split"].max_metric_ceiling["area_dev"],
+                0.41,
+                places=4,
+            )
+            self.assertIn("web:chromium:case_hollow:tap:hollow_core", loaded)
+            self.assertAlmostEqual(
+                loaded["web:chromium:case_hollow:tap:hollow_core"].max_metric_ceiling["core_opaque_deficit"],
+                0.20,
+                places=4,
+            )
+            self.assertIn("web:chromium:neg_foliage:C6:negative_false_positive", loaded)
+
+    def test_android_extraction_distinguishes_model_miss_vs_menu_conflict_and_cli_aggregation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-cli-") as td:
+            root = Path(td)
+            web_json = root / "web_results.json"
+            android_json = root / "android_summary.json"
+            baseline_json = root / "known_limitations.json"
+            out_json = root / "ratchet_summary.json"
+
+            web_json.write_text(
+                json.dumps(
+                    _make_web_report(
+                        browser="chromium",
+                        positive_results=[_make_pos_case("case_a", tap_core=0.95)],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            # Android has 1 model miss (allowlistable) and 0 menu conflicts
+            android_json.write_text(
+                json.dumps(
+                    _make_android_summary(
+                        status="failed",
+                        proto_results=[
+                            {"caseId": "proto_ok", "passed": True},
+                            {"caseId": "proto_miss", "passed": False, "error": "Timed out waiting for natural bubble sticker"},
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            env = dict(os.environ, PYTHONPATH=str(LIB_DIR), PYTHONDONTWRITEBYTECODE="1")
+
+            # Init baseline via CLI -> exit 0
+            init_proc = subprocess.run(
+                [
+                    sys.executable, "-m", "real_bubble_ratchet",
+                    "--web-report", str(web_json),
+                    "--android-report", str(android_json),
+                    "--baseline", str(baseline_json),
+                    "--init-ratchet-baseline",
+                    "--commit", "cafe123",
+                    "--out-json", str(out_json),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            self.assertIn("VERDICT: PASS (RATCHETED)", init_proc.stdout)
+
+            # Now mutate Android proto error into a single-page menu conflict -> ZERO-TOLERANCE -> exit 1!
+            android_json.write_text(
+                json.dumps(
+                    _make_android_summary(
+                        status="failed",
+                        proto_results=[
+                            {"caseId": "proto_ok", "passed": True},
+                            {
+                                "caseId": "proto_miss",
+                                "passed": False,
+                                "error": "[Mode B/proto 2 'proto_miss'] Single-page menu erroneously popped up instead of bubble sticker!",
+                            },
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            menu_proc = subprocess.run(
+                [
+                    sys.executable, "-m", "real_bubble_ratchet",
+                    "--web-report", str(web_json),
+                    "--android-report", str(android_json),
+                    "--baseline", str(baseline_json),
+                    "--out-json", str(out_json),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(menu_proc.returncode, 1)
+            self.assertIn("VERDICT: FAIL (REGRESSION)", menu_proc.stderr)
+            verdict_doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(verdict_doc["zeroToleranceViolations"][0]["category"], "mode_b_menu")
+
+            # Missing stage report -> ZERO-TOLERANCE -> exit 1!
+            miss_proc = subprocess.run(
+                [
+                    sys.executable, "-m", "real_bubble_ratchet",
+                    "--web-report", str(web_json),
+                    "--missing-stage", "web:webkit",
+                    "--baseline", str(baseline_json),
+                    "--out-json", str(out_json),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(miss_proc.returncode, 1)
+            self.assertIn("stage_missing_report", miss_proc.stderr)
+
+    def test_runner_cli_flags_and_web_markdown_ratchet_rendering(self) -> None:
+        import importlib.util
+        from android_harness import real_bubble_runner
+
+        a_args = real_bubble_runner.build_arg_parser().parse_args([
+            "--ratchet-baseline",
+            "--tighten-ratchet",
+        ])
+        self.assertEqual(a_args.ratchet_baseline, "__AUTO__")
+        self.assertTrue(a_args.tighten_ratchet)
+        self.assertFalse(a_args.no_ratchet)
+
+        spec = importlib.util.spec_from_file_location(
+            "real_bubble_visual_e2e",
+            REPO_ROOT / "web" / "reader" / "real_bubble_visual.e2e.py",
+        )
+        assert spec is not None and spec.loader is not None
+        web_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(web_mod)
+
+        w_args = web_mod.parse_args(["--ratchet-baseline", "/tmp/k.json", "--init-ratchet-baseline"])
+        self.assertEqual(w_args.ratchet_baseline, "/tmp/k.json")
+        self.assertTrue(w_args.init_ratchet_baseline)
+
+        with tempfile.TemporaryDirectory(prefix="ma-rb-md-ratchet-") as td:
+            out_dir = Path(td)
+            report = _make_web_report(positive_results=[_make_pos_case("case_ok")])
+            report.update({
+                "timestamp": "2026-12-16T00:00:00Z",
+                "viewport": {"width": 412, "height": 915, "deviceScaleFactor": 2},
+                "extraPageFetches": 0,
+                "neighborPrefetchFetches": 0,
+                "nonNeighborPageFetches": 0,
+                "prefetchWarning": False,
+                "passed": True,
+                "verdict": "VERDICT: PASS (RATCHETED)",
+                "summary": {
+                    "positivePass": 1,
+                    "positiveFail": 0,
+                    "consistencyFailCount": 0,
+                    "consistencyWarnCount": 0,
+                    "conflictsPass": 6,
+                    "conflictsFail": 0,
+                    "conflictsSkipped": False,
+                },
+                "contactSheets": [],
+                "ratchet": {
+                    "baselinePath": "/tmp/known_limitations.json",
+                    "zeroToleranceViolations": [],
+                    "unlistedRegressions": [],
+                    "ceilingBreaches": [],
+                    "ratchetedKnown": [{"key": "web:chromium:x:tap:hollow_core"}],
+                    "tightenNotices": [
+                        "[RATCHET TIGHTEN] web:chromium:old_case:tap:hollow_core is now PASS! Run with --tighten-ratchet to lock in the gain."
+                    ],
+                },
+            })
+            md_path = web_mod.write_markdown_summary(out_dir, report)
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("VERDICT: PASS (RATCHETED)", md_text)
+            self.assertIn("[RATCHET TIGHTEN] web:chromium:old_case:tap:hollow_core is now PASS!", md_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
