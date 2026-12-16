@@ -620,6 +620,164 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertIn("VERDICT: PASS (RATCHETED)", md_text)
             self.assertIn("[RATCHET TIGHTEN] web:chromium:old_case:tap:hollow_core is now PASS!", md_text)
 
+    def test_worker_crash_circuit_breaker_skipped_or_missing_conflicts_and_mode_b_dismiss(self) -> None:
+        # 1. pageCrashes / workerSpawnCount > 1 / workerErrors / circuitBreakerTripped -> zero-tolerance
+        for extra_fields, expected_cat in (
+            ({"pageCrashes": 1}, "page_crash"),
+            ({"workerSpawnCount": 2}, "worker_crash"),
+            ({"workerErrors": ["bubble worker respawned #2"]}, "worker_crash"),
+            ({"circuitBreakerTripped": True}, "circuit_breaker"),
+        ):
+            with self.subTest(runtime_fault=expected_cat):
+                rep = _make_web_report(positive_results=[_make_pos_case("case_ok")])
+                rep.update(extra_fields)
+                obs, scopes = rbr.extract_web_observations(rep)
+                ev = rbr.evaluate_ratchet(obs, scopes, [])
+                self.assertFalse(ev.passed)
+                self.assertIn(expected_cat, {v.category for v in ev.zero_tolerance_violations})
+
+        # 2. conflicts.skipped == True -> zero-tolerance conflicts_skipped (also blocks --init-ratchet-baseline)
+        rep_skip = _make_web_report(positive_results=[_make_pos_case("case_ok")], conflicts_skipped=True)
+        obs_skip, scopes_skip = rbr.extract_web_observations(rep_skip)
+        ev_skip = rbr.evaluate_ratchet(obs_skip, scopes_skip, [])
+        self.assertFalse(ev_skip.passed)
+        self.assertIn("conflicts_skipped", {v.category for v in ev_skip.zero_tolerance_violations})
+        with self.assertRaises(rbr.RatchetConfigError):
+            rbr.init_baseline_from_observations(obs_skip, scopes_skip)
+
+        # 3. Missing C1 (or empty dict C2) -> zero-tolerance conflict_c1 / conflict_c2
+        rep_miss_c1 = _make_web_report(
+            positive_results=[_make_pos_case("case_ok")],
+            conflicts_checks={
+                "C2": {},
+                "C3": {"passed": True, "details": []},
+                "C4": {"passed": True, "details": []},
+                "C5": {"passed": True, "details": []},
+                "C6": {"passed": True, "details": []},
+            },
+        )
+        obs_c1, scopes_c1 = rbr.extract_web_observations(rep_miss_c1)
+        ev_c1 = rbr.evaluate_ratchet(obs_c1, scopes_c1, [])
+        zt_cats = {v.category for v in ev_c1.zero_tolerance_violations}
+        self.assertIn("conflict_c1", zt_cats)
+        self.assertIn("conflict_c2", zt_cats)
+
+        # 4. Android Mode B 1A dismiss / collapsed keywords -> zero-tolerance mode_b_menu
+        for err_msg in (
+            "[Mode B/proto 1] 1A tap outside failed to dismiss sticker",
+            "[Mode B/proto 2] sticker collapsed into classic overlay",
+        ):
+            with self.subTest(android_err=err_msg):
+                summary = _make_android_summary(
+                    status="failed",
+                    proto_results=[{"caseId": "proto_1a", "passed": False, "error": err_msg}],
+                )
+                obs_a, scopes_a = rbr.extract_android_observations(summary)
+                ev_a = rbr.evaluate_ratchet(obs_a, scopes_a, [])
+                self.assertFalse(ev_a.passed)
+                self.assertEqual([v.category for v in ev_a.zero_tolerance_violations], ["mode_b_menu"])
+
+        # 5. Same sticker mixing baselined hollow_core + second unclassified failure -> MUST NOT mask second failure!
+        baseline = rbr.validate_and_parse_baseline({
+            "schemaVersion": 1,
+            "limitations": [
+                {
+                    "platform": "web",
+                    "browser": "chromium",
+                    "caseId": "case_mixed",
+                    "mode": "tap",
+                    "category": "hollow_core",
+                    "max_metric_ceiling": {"core_opaque_deficit": 0.25},
+                }
+            ],
+        })
+        mixed_case = _make_pos_case("case_mixed", tap_core=0.45)
+        mixed_case["tap"]["failures"].append("unexpected popup style 'classic_card'")
+        mixed_case["failures"].append("tap: unexpected popup style 'classic_card'")
+        rep_mixed = _make_web_report(positive_results=[mixed_case])
+        obs_m, scopes_m = rbr.extract_web_observations(rep_mixed)
+        ev_m = rbr.evaluate_ratchet(obs_m, scopes_m, baseline)
+        self.assertFalse(ev_m.passed, "unclassified failure on same sticker must NOT be masked by baselined hollow_core")
+        self.assertEqual(len(ev_m.ratcheted_known), 1)
+        self.assertEqual([u.category for u in ev_m.unlisted_regressions], ["sticker_metric_failure"])
+        self.assertIn("unexpected popup style", ev_m.unlisted_regressions[0].detail)
+
+    def test_tighten_ratchet_never_deletes_entries_on_early_timeout_or_failed_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-ratchet-guard-") as td:
+            bpath = Path(td) / "known_limitations.json"
+            initial = rbr.validate_and_parse_baseline({
+                "schemaVersion": 1,
+                "limitations": [
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_timeout",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.20},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_timeout",
+                        "mode": "tap_vs_lp",
+                        "category": "tap_vs_lp_split",
+                        "max_metric_ceiling": {"area_dev": 0.42, "aspect_dev": 0.20},
+                    },
+                    {
+                        "platform": "web",
+                        "browser": "chromium",
+                        "caseId": "case_fixed",
+                        "mode": "tap",
+                        "category": "hollow_core",
+                        "max_metric_ceiling": {"core_opaque_deficit": 0.20},
+                    },
+                ],
+            })
+            rbr.save_baseline_atomic(bpath, initial, commit="base001")
+
+            # Scenario A: case_timeout regresses into tap timeout (opened=False), while case_fixed turns PASS.
+            # Neither case_timeout:tap:hollow_core nor case_timeout:tap_vs_lp:tap_vs_lp_split may be tightenable!
+            # And because the overall run FAILED (ev.passed is False), --tighten-ratchet MUST NOT touch disk!
+            rep_fail = _make_web_report(
+                positive_results=[
+                    _make_pos_case("case_timeout", tap_opened=False, lp_opened=True),
+                    _make_pos_case("case_fixed", tap_core=0.95),
+                ]
+            )
+            obs_f, scopes_f = rbr.extract_web_observations(rep_fail)
+            ev_f = rbr.apply_ratchet_workflow(obs_f, scopes_f, bpath, tighten=True, commit="fail002")
+            self.assertFalse(ev_f.passed)
+            tight_keys = {e.key_str for e in ev_f.tightenable_entries}
+            self.assertNotIn("web:chromium:case_timeout:tap:hollow_core", tight_keys)
+            self.assertNotIn("web:chromium:case_timeout:tap_vs_lp:tap_vs_lp_split", tight_keys)
+            self.assertIn("web:chromium:case_fixed:tap:hollow_core", tight_keys)
+            self.assertEqual(ev_f.tightened_count, 0, "failed run MUST NOT write back tightened baseline")
+            self.assertEqual(len(rbr.load_baseline(bpath)), 3, "baseline on disk must stay completely unmodified")
+
+            # Scenario B: even if tap_sticker_timeout WERE baselined (so run passes ratcheted),
+            # case_timeout's hollow_core and tap_vs_lp_split MUST STILL NOT be marked tightenable!
+            with_timeout_baselined = list(initial) + [
+                rbr.LimitationEntry(
+                    platform="web",
+                    browser="chromium",
+                    case_id="case_timeout",
+                    mode="tap",
+                    category="tap_sticker_timeout",
+                    max_metric_ceiling={"not_opened": 1.0},
+                )
+            ]
+            rbr.save_baseline_atomic(bpath, with_timeout_baselined, commit="base002")
+            ev_pass = rbr.apply_ratchet_workflow(obs_f, scopes_f, bpath, tighten=True, commit="pass003")
+            self.assertTrue(ev_pass.passed)
+            tight_keys_pass = {e.key_str for e in ev_pass.tightenable_entries}
+            self.assertEqual(tight_keys_pass, {"web:chromium:case_fixed:tap:hollow_core"})
+            self.assertEqual(ev_pass.tightened_count, 1)
+            remaining = {e.key_str for e in rbr.load_baseline(bpath)}
+            self.assertIn("web:chromium:case_timeout:tap:hollow_core", remaining)
+            self.assertIn("web:chromium:case_timeout:tap_vs_lp:tap_vs_lp_split", remaining)
+            self.assertNotIn("web:chromium:case_fixed:tap:hollow_core", remaining)
+
 
 if __name__ == "__main__":
     unittest.main()

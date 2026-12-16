@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 from typing import Iterable
@@ -76,13 +77,14 @@ TEST_FIXTURE_EXACT_IPS: frozenset[str] = frozenset({
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
-    ".pdf", ".zip", ".cbz", ".cbr", ".rar", ".7z", ".gz", ".bz2", ".xz", ".tar",
+    ".pdf", ".zip", ".cbz", ".cbr", ".rar", ".7z", ".gz", ".bz2", ".xz", ".zst", ".tar",
     ".wasm", ".mabm", ".so", ".dll", ".dylib", ".exe", ".bin", ".o", ".a",
     ".apk", ".jar", ".aar", ".class", ".dex",
     ".ttf", ".otf", ".woff", ".woff2", ".eot",
     ".mp3", ".mp4", ".webm", ".ogg", ".wav", ".flac",
-    ".db", ".sqlite", ".sqlite3",
 })
+
+MAX_BINARY_BLOB_SCAN_BYTES = 24 * 1024 * 1024
 
 # Built-in regexes (kept clean of any real credentials or private values).
 RE_UNIX_HOME_PATH = re.compile(
@@ -104,7 +106,7 @@ RE_SSH_CMD_PRIVATE_IP = re.compile(
     re.IGNORECASE,
 )
 RE_USER_AT_PRIVATE_IP = re.compile(
-    rf"(?<![:/\w])([A-Za-z0-9._-]+@({_PRIVATE_IPV4_CORE}))(?:\b|:)"
+    rf"(?<![:/A-Za-z0-9._-])([A-Za-z0-9._-]{{1,64}}@({_PRIVATE_IPV4_CORE}))(?:\b|:)"
 )
 RE_SSH_URL_PRIVATE_IP = re.compile(
     rf"\bssh://(?:[A-Za-z0-9._-]+@)?({_PRIVATE_IPV4_CORE})(?::\d{{1,5}})?\b",
@@ -135,6 +137,8 @@ RE_BUILTIN_PREFILTER = re.compile(
 RE_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 RE_COMBINED_HUNK_HEADER = re.compile(r"^(@{3,})\s+.*?\+(\d+)(?:,\d+)?\s+\1")
 RE_DIFF_GIT_HEADER = re.compile(r"^diff --git a/(.+) b/(.+)$")
+RE_INDEX_LINE = re.compile(r"^index\s+[0-9a-fA-F,]+\.\.([0-9a-fA-F]+)(?:\s+\d+)?$")
+RE_NUL_RUNS = re.compile(b"\x00+")
 
 
 @dataclass(frozen=True)
@@ -358,6 +362,8 @@ def scan_text_line(
         (RE_SSH_URL_PRIVATE_IP, "ssh_url_private_ip"),
         (RE_USER_AT_PRIVATE_IP, "user_at_private_ip"),
     ):
+        if pat is RE_USER_AT_PRIVATE_IP and "@" not in text:
+            continue
         for m in pat.finditer(text):
             ip_group = m.group(2) if pat is RE_USER_AT_PRIVATE_IP else m.group(1)
             if not is_valid_ipv4(ip_group) or ip_group == "10.0.2.2":
@@ -404,7 +410,7 @@ def run_git(
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        ["git", "-C", str(repo), "-c", "core.quotePath=false", *args],
         input=input_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -453,18 +459,21 @@ def resolve_range_commits(repo: Path, range_spec: str, remote_name: str = "") ->
         out = run_git(repo, ["rev-list", "--reverse", f"{base_sha}..{head_sha}"]).stdout.decode("utf-8", errors="replace")
         return [line.strip() for line in out.splitlines() if line.strip()], annotated_tag_oid
 
-    # Zero OID or omitted base: scan new commits relative to remotes (or full history if no remotes).
+    # Zero OID or omitted base: scan new commits relative to target remote (or full history).
     rev_args: list[str]
     if remote_name:
-        remote_refs = run_git(repo, ["for-each-ref", "--format=%(refname)", f"refs/remotes/{remote_name}/"], check=False)
-        if remote_refs.returncode == 0 and remote_refs.stdout.strip():
+        is_direct_url = ("://" in remote_name) or ("/" in remote_name) or (":" in remote_name)
+        remote_refs = (
+            run_git(repo, ["for-each-ref", "--format=%(refname)", f"refs/remotes/{remote_name}/"], check=False)
+            if not is_direct_url
+            else None
+        )
+        if remote_refs is not None and remote_refs.returncode == 0 and remote_refs.stdout.strip():
             rev_args = ["rev-list", "--reverse", head_sha, "--not", f"--remotes={remote_name}"]
         else:
-            all_remotes = run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/remotes/"], check=False)
-            if all_remotes.returncode == 0 and all_remotes.stdout.strip():
-                rev_args = ["rev-list", "--reverse", head_sha, "--not", "--remotes"]
-            else:
-                rev_args = ["rev-list", "--reverse", head_sha]
+            # Target remote has zero known refs (brand-new public remote or direct URL push):
+            # scan full history reachable from head_sha; NEVER exclude other remotes!
+            rev_args = ["rev-list", "--reverse", head_sha]
     else:
         all_remotes = run_git(repo, ["for-each-ref", "--format=%(refname)", "refs/remotes/"], check=False)
         if all_remotes.returncode == 0 and all_remotes.stdout.strip():
@@ -500,11 +509,258 @@ def scan_annotated_tag(
     return findings
 
 
+_GIT_SIMPLE_ESCAPES: dict[str, int] = {
+    '"': ord('"'),
+    "\\": ord("\\"),
+    "t": ord("\t"),
+    "n": ord("\n"),
+    "r": ord("\r"),
+    "a": ord("\a"),
+    "b": ord("\b"),
+    "f": ord("\f"),
+    "v": ord("\v"),
+}
+
+
 def _unquote_git_path(path_str: str) -> str:
-    s = path_str.strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        s = s[1:-1]
-    return s
+    s = path_str.strip("\r\n")
+    stripped = s.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        inner = stripped[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt in _GIT_SIMPLE_ESCAPES:
+                    buf.append(_GIT_SIMPLE_ESCAPES[nxt])
+                    i += 2
+                    continue
+                if i + 3 < n and all("0" <= c <= "7" for c in inner[i + 1 : i + 4]):
+                    buf.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                    i += 4
+                    continue
+                buf.extend(nxt.encode("utf-8", errors="replace"))
+                i += 2
+                continue
+            buf.extend(ch.encode("utf-8", errors="replace"))
+            i += 1
+        return buf.decode("utf-8", errors="replace")
+    return stripped
+
+
+def _strip_diff_ab_prefix(path_str: str, prefix: str) -> str:
+    unquoted = _unquote_git_path(path_str)
+    if unquoted.startswith(prefix):
+        return unquoted[len(prefix) :]
+    return unquoted
+
+
+def _consume_git_c_quoted_token(s: str, start: int) -> tuple[str, int] | None:
+    if start >= len(s) or s[start] != '"':
+        return None
+    i = start + 1
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if s[i] == '"':
+            return s[start : i + 1], i + 1
+        i += 1
+    return None
+
+
+def _parse_diff_git_header(raw_line: str) -> tuple[str, str] | None:
+    if not raw_line.startswith("diff --git "):
+        return None
+    rest = raw_line[len("diff --git ") :].rstrip("\r\n")
+    if not rest:
+        return None
+
+    # Handle C-quoted paths (e.g. `"a/\344\270\255.txt" "b/\344\270\255.txt"` or mixed quoted/unquoted).
+    if rest.startswith('"'):
+        tok1 = _consume_git_c_quoted_token(rest, 0)
+        if tok1 is None:
+            return None
+        raw_a, pos = tok1
+        while pos < len(rest) and rest[pos] == " ":
+            pos += 1
+        if pos >= len(rest):
+            return None
+        if rest[pos] == '"':
+            tok2 = _consume_git_c_quoted_token(rest, pos)
+            if tok2 is None:
+                return None
+            raw_b = tok2[0]
+        else:
+            raw_b = rest[pos:]
+        return _strip_diff_ab_prefix(raw_a, "a/"), _strip_diff_ab_prefix(raw_b, "b/")
+
+    # Mixed: unquoted path A followed by quoted path B (`a/... "b/..."`)
+    idx_qb = rest.find(' "b/')
+    if idx_qb > 0 and rest.endswith('"'):
+        raw_a = rest[:idx_qb]
+        raw_b = rest[idx_qb + 1 :]
+        return _strip_diff_ab_prefix(raw_a, "a/"), _strip_diff_ab_prefix(raw_b, "b/")
+
+    # Under --no-renames, unquoted header is symmetrically `a/<path> b/<path>`.
+    # Exact midpoint check safely handles paths containing `" b/"`!
+    if rest.startswith("a/") and len(rest) >= 5:
+        rem = len(rest) - 5
+        if rem >= 2 and rem % 2 == 0:
+            half = rem // 2
+            if rest[2 + half : 2 + half + 3] == " b/":
+                left = rest[2 : 2 + half]
+                right = rest[2 + half + 3 :]
+                if left == right:
+                    return left, right
+
+    m_diff = RE_DIFF_GIT_HEADER.match(raw_line)
+    if m_diff:
+        return _unquote_git_path(m_diff.group(1)), _unquote_git_path(m_diff.group(2))
+    return None
+
+
+def _extract_sqlite_text_lines(raw: bytes) -> list[str]:
+    if not raw.startswith(b"SQLite format 3\x00"):
+        return []
+    conn: sqlite3.Connection | None = None
+    out: list[str] = []
+    try:
+        conn = sqlite3.connect(":memory:")
+        if not hasattr(conn, "deserialize"):
+            return []
+        conn.deserialize(raw)
+        cur = conn.cursor()
+        tables = [
+            row[0]
+            for row in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            if isinstance(row[0], str)
+        ]
+        for tbl in tables:
+            quoted_tbl = '"' + tbl.replace('"', '""') + '"'
+            try:
+                for row in cur.execute(f"SELECT * FROM {quoted_tbl}"):
+                    for val in row:
+                        if isinstance(val, str) and val:
+                            out.extend(val.splitlines())
+                        elif isinstance(val, (bytes, bytearray)) and val:
+                            decoded = RE_NUL_RUNS.sub(b"\n", bytes(val)).decode("utf-8", errors="replace")
+                            out.extend(decoded.splitlines())
+            except sqlite3.Error:
+                continue
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return out
+
+
+def decode_bytes_for_scan(raw: bytes) -> list[str]:
+    """Extract scannable text lines from UTF-8, UTF-16LE/BE, NUL-bearing, or SQLite blobs."""
+    if not raw:
+        return []
+    if len(raw) > MAX_BINARY_BLOB_SCAN_BYTES:
+        raw = raw[:MAX_BINARY_BLOB_SCAN_BYTES]
+
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace").splitlines()
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace").splitlines()
+
+    if b"\x00" not in raw:
+        return raw.decode("utf-8", errors="replace").splitlines()
+
+    # Heuristic for BOM-less UTF-16LE / UTF-16BE
+    sample = raw[:4096]
+    pairs = len(sample) // 2
+    if pairs >= 2:
+        even_nuls = sum(1 for i in range(0, pairs * 2, 2) if sample[i] == 0)
+        odd_nuls = sum(1 for i in range(1, pairs * 2, 2) if sample[i] == 0)
+        if odd_nuls >= pairs * 0.35 and even_nuls <= pairs * 0.05:
+            return raw.decode("utf-16-le", errors="replace").splitlines()
+        if even_nuls >= pairs * 0.35 and odd_nuls <= pairs * 0.05:
+            return raw.decode("utf-16-be", errors="replace").splitlines()
+
+    # Generic NUL-bearing binary / SQLite .db: replace NUL runs with newlines so embedded UTF-8/ASCII survives.
+    lines = RE_NUL_RUNS.sub(b"\n", raw).decode("utf-8", errors="replace").splitlines()
+    if raw.startswith(b"SQLite format 3\x00"):
+        lines.extend(_extract_sqlite_text_lines(raw))
+    return lines
+
+
+def _read_git_blob_capped(repo: Path, oid: str, max_bytes: int = MAX_BINARY_BLOB_SCAN_BYTES) -> bytes | None:
+    if not oid or all(ch == "0" for ch in oid):
+        return None
+    proc = subprocess.Popen(
+        ["git", "-C", str(repo), "-c", "core.quotePath=false", "cat-file", "blob", oid],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    try:
+        while remaining > 0:
+            chunk = proc.stdout.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.returncode not in (0, None) and not chunks:
+        return None
+    return b"".join(chunks)
+
+
+def _scan_decoded_lines(
+    lines: list[str],
+    *,
+    commit: str,
+    rel_path: str,
+    denylist: CompiledDenylist,
+) -> list[Finding]:
+    if not lines:
+        return []
+    joined = "\n".join(lines)
+    has_builtin = bool(RE_BUILTIN_PREFILTER.search(joined))
+    has_denylist = bool(denylist.rules) and (
+        denylist.prefilter is None or bool(denylist.prefilter.search(joined))
+    )
+    if not has_builtin and not has_denylist:
+        return []
+    out: list[Finding] = []
+    for idx, line in enumerate(lines, start=1):
+        out.extend(
+            scan_text_line(
+                line,
+                commit=commit,
+                location="file_content",
+                rel_path=rel_path,
+                line_no=idx,
+                denylist=denylist,
+            )
+        )
+    return out
 
 
 def scan_commit_range(
@@ -588,39 +844,45 @@ def scan_commit_range(
 
         # Scan patch lines & file paths
         cur_file = ""
+        cur_new_oid = ""
         new_line = 0
         in_hunk = False
         combined_prefix_len = 0
+        scanned_binary_blobs: set[tuple[str, str]] = set()
         for raw_line in patch_raw.splitlines():
-            m_diff = RE_DIFF_GIT_HEADER.match(raw_line)
-            if m_diff:
+            if raw_line.startswith("diff --git "):
                 in_hunk = False
                 combined_prefix_len = 0
                 new_line = 0
-                path_a = _unquote_git_path(m_diff.group(1))
-                path_b = _unquote_git_path(m_diff.group(2))
-                cur_file = path_b
-                files_seen.add((sha, cur_file))
-                checked_paths = {path_b}
-                if path_a != path_b:
-                    checked_paths.add(path_a)
-                for p in sorted(checked_paths):
-                    findings.extend(
-                        scan_text_line(
-                            p,
-                            commit=sha,
-                            location="file_path",
-                            rel_path=p,
-                            line_no=0,
-                            denylist=denylist,
+                cur_file = ""
+                cur_new_oid = ""
+                parsed = _parse_diff_git_header(raw_line)
+                if parsed is not None:
+                    path_a, path_b = parsed
+                    cur_file = path_b
+                    files_seen.add((sha, cur_file))
+                    checked_paths = {path_b}
+                    if path_a != path_b:
+                        checked_paths.add(path_a)
+                    for p in sorted(checked_paths):
+                        findings.extend(
+                            scan_text_line(
+                                p,
+                                commit=sha,
+                                location="file_path",
+                                rel_path=p,
+                                line_no=0,
+                                denylist=denylist,
+                            )
                         )
-                    )
                 continue
 
             if raw_line.startswith("diff --cc ") or raw_line.startswith("diff --combined "):
                 in_hunk = False
                 combined_prefix_len = 0
                 new_line = 0
+                cur_file = ""
+                cur_new_oid = ""
                 cur_file = _unquote_git_path(raw_line.split(" ", 2)[2])
                 files_seen.add((sha, cur_file))
                 findings.extend(
@@ -635,15 +897,44 @@ def scan_commit_range(
                 )
                 continue
 
-            if raw_line.startswith("+++ "):
-                target = raw_line[4:].strip()
+            if not in_hunk and raw_line.startswith("+++ "):
+                target = raw_line[4:].rstrip("\r\n").strip()
                 if target != "/dev/null":
-                    if target.startswith("b/"):
-                        target = target[2:]
-                    cur_file = _unquote_git_path(target)
+                    cur_file = _strip_diff_ab_prefix(target, "b/")
                 continue
 
-            if raw_line.startswith("--- ") or raw_line.startswith("index ") or raw_line.startswith("new file") or raw_line.startswith("deleted file"):
+            if not in_hunk and raw_line.startswith("index "):
+                m_idx = RE_INDEX_LINE.match(raw_line.strip())
+                if m_idx:
+                    cur_new_oid = m_idx.group(1)
+                continue
+
+            if not in_hunk and (
+                (raw_line.startswith("Binary files ") and raw_line.endswith(" differ"))
+                or raw_line == "GIT binary patch"
+            ):
+                if cur_file and Path(cur_file).suffix.lower() not in BINARY_EXTENSIONS:
+                    blob_key = (cur_file, cur_new_oid)
+                    if cur_new_oid and not all(ch == "0" for ch in cur_new_oid) and blob_key not in scanned_binary_blobs:
+                        scanned_binary_blobs.add(blob_key)
+                        blob_raw = _read_git_blob_capped(repo, cur_new_oid)
+                        if blob_raw:
+                            decoded_lines = decode_bytes_for_scan(blob_raw)
+                            findings.extend(
+                                _scan_decoded_lines(
+                                    decoded_lines,
+                                    commit=sha,
+                                    rel_path=cur_file,
+                                    denylist=denylist,
+                                )
+                            )
+                continue
+
+            if not in_hunk and (
+                raw_line.startswith("--- ")
+                or raw_line.startswith("new file")
+                or raw_line.startswith("deleted file")
+            ):
                 continue
 
             if raw_line.startswith("@@ "):
@@ -703,14 +994,6 @@ def scan_commit_range(
     return findings, len(commits), len(files_seen)
 
 
-def is_probably_binary(path: Path, head_bytes: bytes) -> bool:
-    if path.suffix.lower() in BINARY_EXTENSIONS:
-        return True
-    if b"\x00" in head_bytes:
-        return True
-    return False
-
-
 def scan_working_tree(
     repo: Path,
     denylist: CompiledDenylist,
@@ -748,33 +1031,20 @@ def scan_working_tree(
             continue
         try:
             with full.open("rb") as fh:
-                head = fh.read(8192)
-                if is_probably_binary(full, head):
-                    continue
-                rest = fh.read()
+                raw_bytes = fh.read(MAX_BINARY_BLOB_SCAN_BYTES)
         except OSError:
             continue
 
         scanned += 1
-        data = (head + rest).decode("utf-8", errors="replace")
-        # Fast file-level prefilter before line splitting when possible
-        has_builtin = bool(RE_BUILTIN_PREFILTER.search(data))
-        has_denylist = bool(denylist.rules) and (
-            denylist.prefilter is None or bool(denylist.prefilter.search(data))
-        )
-        if not has_builtin and not has_denylist:
-            continue
-        for idx, line in enumerate(data.splitlines(), start=1):
-            findings.extend(
-                scan_text_line(
-                    line,
-                    commit="working-tree",
-                    location="file_content",
-                    rel_path=rel,
-                    line_no=idx,
-                    denylist=denylist,
-                )
+        decoded_lines = decode_bytes_for_scan(raw_bytes)
+        findings.extend(
+            _scan_decoded_lines(
+                decoded_lines,
+                commit="working-tree",
+                rel_path=rel,
+                denylist=denylist,
             )
+        )
     return findings, scanned
 
 

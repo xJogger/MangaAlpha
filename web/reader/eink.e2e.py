@@ -626,8 +626,8 @@ def delayed_stylesheet_layout(browser, origin, storage_state):
         page.goto("/eink")
         expect(page.locator("#grid")).to_have_attribute("aria-busy", "false")
         expect(page.locator(".tile").first).to_be_visible()
-        assert_layout(page)
         assert_grid_size(page, 5, 4)
+        assert_layout(page)
         assert delayed_hits >= 1, "expected delayed eink.css route to intercept stylesheet"
         assert not errors, errors
         print("PASS delayed eink.css (250ms) settles with aria-busy=false and visible tiles")

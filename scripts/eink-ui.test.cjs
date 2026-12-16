@@ -37,7 +37,18 @@ test('e-ink uses legacy syntax, XHR, and black-and-white styling', () => {
   assert.doesNotMatch(css, /grayscale\(|object-fit|-webkit-line-clamp/);
 });
 
-function shell(url, { width = 1192, height = 681, viewportHeight = height + 119, bridge, agent = '', savedMerge = '0', coverVer = '1700000000000' } = {}) {
+function shell(url, {
+  width = 1192,
+  height = 681,
+  viewportHeight = height + 119,
+  bridge,
+  agent = '',
+  savedMerge = '0',
+  coverVer = '1700000000000',
+  readyState,
+  computedStyle,
+  withResizeObserver = false,
+} = {}) {
   class Element {
     constructor(tagName = 'div') {
       this.tagName = tagName.toUpperCase();
@@ -93,6 +104,7 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
     get searchParams() { return locationURL.searchParams; },
     set href(value) { locationURL = new URL(value, locationURL); },
   };
+  const resizeObserverState = { observed: [], callbacks: [], observeCount: 0, disconnectCount: 0 };
   const window = {
     location, MangaAlphaAndroid: bridge, innerWidth: width + 8, innerHeight: viewportHeight,
     localStorage: {
@@ -107,13 +119,36 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
     addEventListener(name, callback) { events[name] = callback; },
     history: { replaceState: (state, title, url) => history.push(new URL(url, locationURL)) },
   };
+  if (computedStyle !== undefined) {
+    window.getComputedStyle = typeof computedStyle === 'function' ? computedStyle : () => computedStyle;
+  }
+  if (withResizeObserver) {
+    window.ResizeObserver = class {
+      constructor(cb) {
+        this.cb = cb;
+        resizeObserverState.callbacks.push(cb);
+      }
+      observe(target) {
+        resizeObserverState.observeCount += 1;
+        resizeObserverState.observed.push(target);
+      }
+      disconnect() {
+        resizeObserverState.disconnectCount += 1;
+        resizeObserverState.observed.length = 0;
+      }
+    };
+  }
+  const document = {
+    body, getElementById: (id) => elements[id],
+    createElement: (tag) => new Element(tag),
+    createDocumentFragment: () => new Element('fragment'), addEventListener() {},
+  };
+  if (readyState !== undefined) {
+    document.readyState = readyState;
+  }
   vm.runInNewContext(eink, {
     window, navigator: { userAgent: agent },
-    document: {
-      body, getElementById: (id) => elements[id],
-      createElement: (tag) => new Element(tag),
-      createDocumentFragment: () => new Element('fragment'), addEventListener() {},
-    },
+    document,
     sessionStorage: { setItem: (...args) => stored.push(args) },
     XMLHttpRequest: class {
       open(method, url) { this.method = method; this.rawUrl = url; this.url = new URL(url, locationURL); this.responseHeaders = {}; }
@@ -140,7 +175,11 @@ function shell(url, { width = 1192, height = 681, viewportHeight = height + 119,
     }
   }
   return {
-    elements, requests, timers, stored, localMap, events, history, window, settleHeaders,
+    elements, requests, timers, stored, localMap, events, history, window, document, resizeObserverState, settleHeaders,
+    triggerResizeObserver() {
+      if (!resizeObserverState.observed.length) return;
+      for (const cb of resizeObserverState.callbacks) cb();
+    },
     get list() { return requests.at(-1); },
     get card() { return elements.grid.childNodes[0]; },
     tick(delay) {
@@ -531,6 +570,79 @@ test('bfcache return dismisses the book dialog, clears the reader link and reloa
   assert.equal(view.elements.modal.hidden, true, 'the restored page never shows a confirmed dialog');
   assert.equal(readerLink.getAttribute('href'), undefined);
   assert.equal(view.requests.length, requestsBefore + 1, 'the restored grid refreshes');
+});
+
+test('bfcache pageshow(persisted=true) coordinates with ResizeObserver without double load or interrupting cold cover retry queue', () => {
+  // Case 1: Viewport capacity changes while in bfcache (1192x681 size=24 -> 760x905 size=20).
+  const resizedView = shell('/eink', { width: 1192, height: 681, viewportHeight: 800, withResizeObserver: true });
+  assert.equal(resizedView.requests.length, 1);
+  assert.equal(Number(resizedView.list.url.searchParams.get('size')), 24);
+  resizedView.list.respond({ totalElements: 90, content: [series] });
+
+  resizedView.events.pagehide();
+  assert.equal(resizedView.resizeObserverState.disconnectCount, 1);
+  // Viewport rotates while frozen in bfcache.
+  resizedView.elements.grid.clientWidth = 760;
+  resizedView.elements.grid.clientHeight = 905;
+  resizedView.window.innerWidth = 768;
+  resizedView.window.innerHeight = 1024;
+  const reqsBeforeResizeRestore = resizedView.requests.length;
+
+  resizedView.events.pageshow({ persisted: true });
+  assert.equal(resizedView.requests.length, reqsBeforeResizeRestore + 1, 'pageshow must fire exactly one load with updated capacity');
+  assert.equal(Number(resizedView.list.url.searchParams.get('size')), 20, 'pageshow load must already use the new 5x4=20 pageSize');
+  // Next-frame ResizeObserver delivery after re-observing #grid must be a no-op (no 80ms layout(true) or second load).
+  resizedView.triggerResizeObserver();
+  assert.equal(resizedView.timers.size, 0, 'ResizeObserver must not schedule redundant 80ms layout after pageshow');
+  assert.equal(resizedView.requests.length, reqsBeforeResizeRestore + 1, 'no double load after ResizeObserver fires');
+
+  // Case 2: Viewport capacity unchanged (including minor width tweak keeping size=24) must reload once and keep cold 503 warming queue intact.
+  const sameCapView = shell('/eink', { width: 1192, height: 681, viewportHeight: 800, withResizeObserver: true });
+  sameCapView.list.respond({ totalElements: 90, content: [series] });
+  sameCapView.events.pagehide();
+  sameCapView.elements.grid.clientWidth = 1184; // minor width change, still 24 slots
+  const reqsBeforeSameRestore = sameCapView.requests.length;
+
+  sameCapView.events.pageshow({ persisted: true });
+  assert.equal(sameCapView.requests.length, reqsBeforeSameRestore + 1, 'unchanged-capacity pageshow reloads once');
+  const { image, base, scope } = thumbnail(sameCapView, series, 'series', true);
+  image.onerror();
+  assert.equal(sameCapView.timers.size, 1, 'cold cover entered 503 retry backoff timer');
+  const expectedDeferredUrl = base + '?defer=1&' + scope;
+  assert.equal(image.src, expectedDeferredUrl);
+
+  // Next-frame ResizeObserver fires after observe(grid): must NOT schedule layout(true) or call cover.finish()!
+  sameCapView.triggerResizeObserver();
+  assert.equal([...sameCapView.timers.values()].some((t) => t.delay === 80), false, 'ResizeObserver must not schedule layout(true) timer');
+  assert.equal(sameCapView.timers.size, 1, 'cold cover backoff timer must stay active');
+  assert.equal(image.src, expectedDeferredUrl, 'cold cover must not be prematurely finalized by layout(true)');
+  assert.equal(sameCapView.requests.length, reqsBeforeSameRestore + 1, 'no duplicate grid load');
+});
+
+test('delayed CSS unstyled #grid (height >= 22px, overflow != hidden) defers layout without firing premature load or clobbering ?page=3', () => {
+  const style = { overflow: 'visible' };
+  const view = shell('/eink?page=3', {
+    width: 1192,
+    height: 24,
+    viewportHeight: 800,
+    readyState: 'interactive',
+    computedStyle: style,
+  });
+  assert.equal(view.requests.length, 0, 'must not fire premature load while stylesheet is still unloaded');
+  assert.equal(view.elements.grid.getAttribute('aria-busy'), 'true', 'grid must stay aria-busy=true until CSS settles');
+  assert.equal(view.history.length, 0, 'must not clobber ?page=3 in URL history before CSS loads');
+
+  // Stylesheet arrives: #grid gains overflow: hidden and full flex height, then window load fires.
+  style.overflow = 'hidden';
+  view.elements.grid.clientHeight = 681;
+  view.document.readyState = 'complete';
+  view.events.load();
+
+  assert.equal(view.requests.length, 1, 'single grid load fires once CSS and window.load settle');
+  assert.equal(view.list.url.pathname, '/admin/api/bookshelf/series');
+  assert.equal(view.list.url.searchParams.get('page'), '2', 'must preserve ?page=3 (0-indexed page=2)');
+  assert.equal(view.list.url.searchParams.get('size'), '24');
+  assert.equal(view.history.length, 0, 'history replaceState must not rewrite ?page=3 on initial settled load');
 });
 
 test('account re-registers the browser without overwriting its saved profile', async () => {

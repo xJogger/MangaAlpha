@@ -40,6 +40,7 @@ CENTER_MAX_ALPHA_THRESHOLD = 200
 
 ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
     "page_error",
+    "page_crash",
     "worker_crash",
     "android_crash",
     "android_fatal",
@@ -48,6 +49,7 @@ ZERO_TOLERANCE_CATEGORIES: frozenset[str] = frozenset({
     "circuit_breaker",
     "same_page_refetch",
     "static_asset_refetch",
+    "conflicts_skipped",
     "conflict_c1",
     "conflict_c2",
     "conflict_c3",
@@ -68,12 +70,14 @@ ZERO_TOLERANCE_MODES: frozenset[str] = frozenset({"C1", "C2", "C3", "C5"})
 
 ZERO_TOLERANCE_SUBSTRINGS: tuple[str, ...] = (
     "page_error",
+    "page_crash",
     "worker_crash",
     "android_crash",
     "android_fatal",
     "android_anr",
     "same_page_refetch",
     "static_asset_refetch",
+    "conflicts_skipped",
     "menu_conflict",
     "mode_a_menu",
     "mode_b_menu",
@@ -433,8 +437,7 @@ def _extract_web_path_observations(
             )
         return obs
 
-    handled_any = False
-
+    has_hollow = False
     core_ratio = path_metrics.get("coreOpaqueRatio")
     if _is_finite_number(core_ratio) and float(core_ratio) < HOLLOW_CORE_MIN_OPAQUE_RATIO:
         deficit = round(HOLLOW_CORE_MIN_OPAQUE_RATIO - float(core_ratio), 4)
@@ -450,8 +453,9 @@ def _extract_web_path_observations(
                 detail=f"coreOpaqueRatio={float(core_ratio):.4f} < {HOLLOW_CORE_MIN_OPAQUE_RATIO:.2f}",
             )
         )
-        handled_any = True
+        has_hollow = True
 
+    has_area_overflow = False
     page_area = path_metrics.get("pageAreaRatio")
     if _is_finite_number(page_area) and float(page_area) > max_page_area_ratio:
         obs.append(
@@ -466,8 +470,9 @@ def _extract_web_path_observations(
                 detail=f"pageAreaRatio={float(page_area):.4f} > limit {max_page_area_ratio:.4f}",
             )
         )
-        handled_any = True
+        has_area_overflow = True
 
+    has_center_low = False
     cmax = path_metrics.get("centerMaxAlpha")
     if _is_finite_number(cmax) and float(cmax) <= CENTER_MAX_ALPHA_THRESHOLD:
         deficit = round((CENTER_MAX_ALPHA_THRESHOLD - float(cmax)) / 255.0, 4)
@@ -483,8 +488,9 @@ def _extract_web_path_observations(
                 detail=f"centerMaxAlpha={int(cmax)} <= {CENTER_MAX_ALPHA_THRESHOLD}",
             )
         )
-        handled_any = True
+        has_center_low = True
 
+    has_corner_nonzero = False
     corners = path_metrics.get("corners")
     if isinstance(corners, list) and len(corners) == 4 and corners != [0, 0, 0, 0]:
         max_corner = max(float(c) for c in corners if _is_finite_number(c))
@@ -500,10 +506,11 @@ def _extract_web_path_observations(
                 detail=f"4-corner alpha not zero: {corners}",
             )
         )
-        handled_any = True
+        has_corner_nonzero = True
 
     for msg in failures:
         low = msg.lower()
+        claimed = False
         if "drop-shadow" in low:
             obs.append(
                 FailureObservation(
@@ -517,7 +524,7 @@ def _extract_web_path_observations(
                     detail=msg,
                 )
             )
-            handled_any = True
+            claimed = True
         elif "flipped page" in low:
             obs.append(
                 FailureObservation(
@@ -531,7 +538,7 @@ def _extract_web_path_observations(
                     detail=msg,
                 )
             )
-            handled_any = True
+            claimed = True
         elif "same-page" in low and "refetch" in low:
             obs.append(
                 FailureObservation(
@@ -545,7 +552,7 @@ def _extract_web_path_observations(
                     detail=msg,
                 )
             )
-            handled_any = True
+            claimed = True
         elif "0 opaque pixels" in low:
             obs.append(
                 FailureObservation(
@@ -559,9 +566,45 @@ def _extract_web_path_observations(
                     detail=msg,
                 )
             )
-            handled_any = True
+            claimed = True
+        elif "worker" in low and ("crash" in low or "error" in low or "circuit" in low):
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="worker_crash",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=True,
+                    detail=msg,
+                )
+            )
+            claimed = True
+        elif has_hollow and ("hollowcoreratio" in low or "coreopaqueratio" in low or "hollow core" in low):
+            claimed = True
+        elif has_area_overflow and ("pagearearatio" in low or "area ratio" in low):
+            claimed = True
+        elif has_center_low and ("centermaxalpha" in low or "center max alpha" in low):
+            claimed = True
+        elif has_corner_nonzero and "corner" in low and ("alpha" in low or "transparent" in low or "not" in low):
+            claimed = True
 
-    if failures and not handled_any and not bool(path_metrics.get("passed", True)):
+        if not claimed:
+            obs.append(
+                FailureObservation(
+                    platform="web",
+                    browser=browser,
+                    case_id=case_id,
+                    mode=mode,
+                    category="sticker_metric_failure",
+                    metrics={"failed": 1.0},
+                    zero_tolerance=False,
+                    detail=msg,
+                )
+            )
+
+    if not obs and not bool(path_metrics.get("passed", True)):
         obs.append(
             FailureObservation(
                 platform="web",
@@ -571,7 +614,7 @@ def _extract_web_path_observations(
                 category="sticker_metric_failure",
                 metrics={"failed": 1.0},
                 zero_tolerance=False,
-                detail="; ".join(failures),
+                detail="sticker marked failed without detailed reason",
             )
         )
     return obs
@@ -597,6 +640,66 @@ def extract_web_observations(
                 metrics={"count": float(len(page_errors))},
                 zero_tolerance=True,
                 detail=f"{len(page_errors)} page error(s): {str(page_errors[0])[:160]}",
+            )
+        )
+
+    raw_crashes = report.get("pageCrashes")
+    page_crashes = len(raw_crashes) if isinstance(raw_crashes, list) else int(raw_crashes or 0)
+    if page_crashes > 0:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="runtime",
+                category="page_crash",
+                metrics={"count": float(page_crashes)},
+                zero_tolerance=True,
+                detail=f"pageCrashes={page_crashes} > 0",
+            )
+        )
+
+    worker_spawns = int(report.get("workerSpawnCount") or 0)
+    if worker_spawns > 1:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="runtime",
+                category="worker_crash",
+                metrics={"worker_spawn_count": float(worker_spawns)},
+                zero_tolerance=True,
+                detail=f"workerSpawnCount={worker_spawns} > 1 (worker crashed/rebuilt mid-session)",
+            )
+        )
+
+    worker_errors = report.get("workerErrors") or []
+    if worker_errors:
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="runtime",
+                category="worker_crash",
+                metrics={"count": float(len(worker_errors))},
+                zero_tolerance=True,
+                detail=f"{len(worker_errors)} worker error(s): {str(worker_errors[0])[:160]}",
+            )
+        )
+
+    if bool(report.get("circuitBreakerTripped")):
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__global__",
+                mode="runtime",
+                category="circuit_breaker",
+                metrics={"failed": 1.0},
+                zero_tolerance=True,
+                detail="Web bubble session circuit breaker tripped",
             )
         )
 
@@ -693,13 +796,39 @@ def extract_web_observations(
                     )
                 )
 
-    # Conflict matrix C1-C6
+    # Conflict matrix C1-C6 (formal ratchet/baseline gate forbids skipping or omitting C1/C2/C3/C5)
     conflicts = report.get("conflicts") or {}
-    if not conflicts.get("skipped"):
-        checks = conflicts.get("checks") or {}
+    if bool(conflicts.get("skipped")):
+        observations.append(
+            FailureObservation(
+                platform="web",
+                browser=browser,
+                case_id="__conflicts__",
+                mode="conflicts",
+                category="conflicts_skipped",
+                metrics={"failed": 1.0},
+                zero_tolerance=True,
+                detail="Web conflict matrix (C1-C6) was skipped; formal ratchet/baseline gate requires C1-C6",
+            )
+        )
+    else:
+        checks = conflicts.get("checks") if isinstance(conflicts.get("checks"), dict) else {}
         for cname in ("C1", "C2", "C3", "C5"):
-            cdata = checks.get(cname) or {}
-            if cdata and not bool(cdata.get("passed")):
+            cdata = checks.get(cname)
+            if not isinstance(cdata, dict) or not cdata:
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cname,
+                        mode=cname,
+                        category=f"conflict_{cname.lower()}",
+                        metrics={"failed": 1.0},
+                        zero_tolerance=True,
+                        detail=f"Web conflict contract {cname} missing or empty in report",
+                    )
+                )
+            elif not bool(cdata.get("passed")):
                 observations.append(
                     FailureObservation(
                         platform="web",
@@ -931,7 +1060,16 @@ def extract_android_observations(
             err = str(proto.get("error") or "")
             low = err.lower()
             is_menu_or_gesture = any(
-                tok in low for tok in ("single-page menu", "menu leaked", "changed page", "chrome", "page actions")
+                tok in low
+                for tok in (
+                    "single-page menu",
+                    "menu leaked",
+                    "changed page",
+                    "chrome",
+                    "page actions",
+                    "dismiss",
+                    "collapsed",
+                )
             )
             observations.append(
                 FailureObservation(
@@ -1068,10 +1206,24 @@ def evaluate_ratchet(
                 "max_metric_ceiling": entry.max_metric_ceiling,
             })
 
+    failed_scopes: set[tuple[str, str, str, str]] = {obs.scope_key for obs in observations}
     tightenable: list[LimitationEntry] = []
     for entry in baseline_entries:
-        if entry.scope_key in evaluated_scopes and entry.key not in observed_keys:
-            tightenable.append(entry)
+        if entry.scope_key not in evaluated_scopes or entry.key in observed_keys:
+            continue
+        if entry.scope_key in failed_scopes:
+            continue
+        if entry.mode == "tap_vs_lp":
+            tap_scope = (entry.platform, entry.browser, entry.case_id, "tap")
+            lp_scope = (entry.platform, entry.browser, entry.case_id, "longPress")
+            if (
+                tap_scope not in evaluated_scopes
+                or lp_scope not in evaluated_scopes
+                or tap_scope in failed_scopes
+                or lp_scope in failed_scopes
+            ):
+                continue
+        tightenable.append(entry)
 
     tighten_notices = [
         f"[RATCHET TIGHTEN] {entry.key_str} is now PASS! Run with --tighten-ratchet to lock in the gain."
@@ -1175,7 +1327,7 @@ def apply_ratchet_workflow(
 
     entries = load_baseline(baseline_path) if baseline_path.is_file() else []
     ev = evaluate_ratchet(observations, evaluated_scopes, entries, baseline_path=str(baseline_path))
-    if tighten and ev.tightenable_entries and baseline_path.is_file():
+    if tighten and ev.passed and ev.tightenable_entries and baseline_path.is_file():
         updated = tighten_baseline_entries(entries, ev.tightenable_entries)
         save_baseline_atomic(baseline_path, updated, commit=commit)
         ev.tightened_count = len(ev.tightenable_entries)

@@ -6030,8 +6030,10 @@ static bool testWp3OutOfPageAllFourEdgesProbZeroingNoSpill() {
     return true;
 }
 
-// 60. (WP3 Behavior #2) 384x384 input falling back to classic 256x256 algorithm:
-//     bilinear 384->256 downsampling + scaled valid bounds & tap coordinates preserve tight IoU with zero off-page leak.
+// 60. (WP3 Behavior #2 / R1-P1-2) 384x384 input falling back to classic 256x256 algorithm via
+//     production `bubblePrepareClassicFallback256` + `bubbleDownsampleSquareRgbaTo256`:
+//     verifies bilinear 384->256 downsampling, premultiplied r/g/b <= a clamping, scaled valid bounds & tap
+//     coordinates, zero off-page leak, and tight parity with direct 256x256 classic path.
 static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
     const int32_t kSrcSize = 384;
     const int32_t kDstSize = 256;
@@ -6040,6 +6042,48 @@ static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
     const int32_t srcVx1 = kSrcSize;
     const int32_t srcVy1 = kSrcSize;
 
+    // Part A: Verify production `bubbleDownsampleSquareRgbaTo256` enforces r/g/b <= a premultiplied clamping.
+    {
+        TestImage badPremul, out256;
+        CHECK(badPremul.init(kSrcSize, kSrcSize, 0), "WP3 #2A badPremul init failed");
+        CHECK(out256.init(kDstSize, kDstSize, 0), "WP3 #2A out256 init failed");
+        for (int32_t y = 0; y < kSrcSize; ++y) {
+            uint8_t* row = badPremul.rgba + static_cast<size_t>(y) * static_cast<size_t>(badPremul.stride);
+            for (int32_t x = 0; x < kSrcSize; ++x) {
+                const uint8_t alpha = static_cast<uint8_t>(((x + y) & 1) ? 40u : 80u);
+                row[x * 4 + 0] = 250u;
+                row[x * 4 + 1] = 210u;
+                row[x * 4 + 2] = 175u;
+                row[x * 4 + 3] = alpha;
+            }
+        }
+        CHECK(bubbleDownsampleSquareRgbaTo256(badPremul.rgba, kSrcSize, out256.rgba) == BUBBLE_STATUS_OK,
+              "WP3 #2A production bubbleDownsampleSquareRgbaTo256 failed");
+        for (int32_t y = 0; y < kDstSize; ++y) {
+            const uint8_t* row = out256.rgba + static_cast<size_t>(y) * static_cast<size_t>(out256.stride);
+            for (int32_t x = 0; x < kDstSize; ++x) {
+                const uint8_t r = row[x * 4 + 0];
+                const uint8_t g = row[x * 4 + 1];
+                const uint8_t b = row[x * 4 + 2];
+                const uint8_t a = row[x * 4 + 3];
+                CHECK(r <= a && g <= a && b <= a,
+                      "WP3 #2A premultiplied clamp violated at (%d,%d): rgba=(%u,%u,%u,%u)", x, y, r, g, b, a);
+            }
+        }
+        // Degenerate zero-width/right-edge valid rect must still produce non-empty [s3vx0, s3vx1) within [0..256].
+        float degTapX = 0.0f, degTapY = 0.0f;
+        int32_t dvx0 = 0, dvy0 = 0, dvx1 = 0, dvy1 = 0;
+        CHECK(bubblePrepareClassicFallback256(
+                  badPremul.rgba, kSrcSize, 400.0f, -12.0f, kSrcSize, 0, kSrcSize, 0,
+                  out256.rgba, &degTapX, &degTapY, &dvx0, &dvy0, &dvx1, &dvy1) == BUBBLE_STATUS_OK,
+              "WP3 #2A degenerate rect fallback prepare failed");
+        CHECK(degTapX == 255.0f && degTapY == 0.0f,
+              "WP3 #2A tap clamping mismatch: (%.2f, %.2f)", degTapX, degTapY);
+        CHECK(dvx0 == 255 && dvx1 == 256 && dvy0 == 0 && dvy1 == 1,
+              "WP3 #2A degenerate valid rect mismatch: [%d,%d..%d,%d)", dvx0, dvy0, dvx1, dvy1);
+    }
+
+    // Part B: 384x384 -> 256x256 via production `bubblePrepareClassicFallback256` + parity vs direct 256x256 classic run.
     TestImage src384;
     CHECK(src384.init(kSrcSize, kSrcSize, 252), "WP3 #2 src384 init failed");
     // Valid page interior has medium-dark tone; out-of-page margins x < 54 / y < 36 remain pure white padding (252).
@@ -6049,45 +6093,20 @@ static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
     src384.ellipse(228, 210, 78, 66, 252, 0);
     src384.drawText(228, 210, 3, 3, 12, 12, 12, 6, 6);
 
-    // Bilinearly downsample 384x384 RGBA -> 256x256 RGBA (matching JNI/WASM classic fallback path).
     TestImage dst256;
     CHECK(dst256.init(kDstSize, kDstSize, 252), "WP3 #2 dst256 init failed");
-    const float scaleUp = static_cast<float>(kSrcSize) / static_cast<float>(kDstSize);
-    for (int32_t dy = 0; dy < kDstSize; ++dy) {
-        float sy = (static_cast<float>(dy) + 0.5f) * scaleUp - 0.5f;
-        if (sy < 0.0f) sy = 0.0f;
-        if (sy > static_cast<float>(kSrcSize - 1)) sy = static_cast<float>(kSrcSize - 1);
-        const int32_t y0 = static_cast<int32_t>(floorf(sy));
-        const int32_t y1 = (y0 + 1 < kSrcSize) ? (y0 + 1) : (kSrcSize - 1);
-        const float wy = sy - static_cast<float>(y0);
-        const uint8_t* r0 = src384.rgba + static_cast<size_t>(y0) * static_cast<size_t>(src384.stride);
-        const uint8_t* r1 = src384.rgba + static_cast<size_t>(y1) * static_cast<size_t>(src384.stride);
-        uint8_t* outRow = dst256.rgba + static_cast<size_t>(dy) * static_cast<size_t>(dst256.stride);
-        for (int32_t dx = 0; dx < kDstSize; ++dx) {
-            float sx = (static_cast<float>(dx) + 0.5f) * scaleUp - 0.5f;
-            if (sx < 0.0f) sx = 0.0f;
-            if (sx > static_cast<float>(kSrcSize - 1)) sx = static_cast<float>(kSrcSize - 1);
-            const int32_t x0 = static_cast<int32_t>(floorf(sx));
-            const int32_t x1 = (x0 + 1 < kSrcSize) ? (x0 + 1) : (kSrcSize - 1);
-            const float wx = sx - static_cast<float>(x0);
-            for (int c = 0; c < 4; ++c) {
-                const float top = static_cast<float>(r0[x0 * 4 + c]) * (1.0f - wx) +
-                                  static_cast<float>(r0[x1 * 4 + c]) * wx;
-                const float bot = static_cast<float>(r1[x0 * 4 + c]) * (1.0f - wx) +
-                                  static_cast<float>(r1[x1 * 4 + c]) * wx;
-                const float v = top * (1.0f - wy) + bot * wy;
-                outRow[dx * 4 + c] = static_cast<uint8_t>(floorf(v + 0.5f));
-            }
-        }
-    }
-
-    const float scaleDown = static_cast<float>(kDstSize) / static_cast<float>(kSrcSize);
-    const float tapX256 = 228.0f * scaleDown;
-    const float tapY256 = 210.0f * scaleDown;
-    const int32_t vx0 = static_cast<int32_t>(floorf(static_cast<float>(srcVx0) * scaleDown + 0.5f));
-    const int32_t vy0 = static_cast<int32_t>(floorf(static_cast<float>(srcVy0) * scaleDown + 0.5f));
-    const int32_t vx1 = kDstSize;
-    const int32_t vy1 = kDstSize;
+    float tapX256 = 0.0f;
+    float tapY256 = 0.0f;
+    int32_t vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    CHECK(bubblePrepareClassicFallback256(
+              src384.rgba, kSrcSize, 228.0f, 210.0f,
+              srcVx0, srcVy0, srcVx1, srcVy1,
+              dst256.rgba, &tapX256, &tapY256, &vx0, &vy0, &vx1, &vy1) == BUBBLE_STATUS_OK,
+          "WP3 #2 production bubblePrepareClassicFallback256 failed");
+    CHECK(vx0 == 36 && vy0 == 24 && vx1 == 256 && vy1 == 256,
+          "WP3 #2 scaled valid rect mismatch: got [%d,%d..%d,%d)", vx0, vy0, vx1, vy1);
+    CHECK(fabsf(tapX256 - 152.0f) < 0.01f && fabsf(tapY256 - 140.0f) < 0.01f,
+          "WP3 #2 scaled tap mismatch: got (%.3f, %.3f)", tapX256, tapY256);
 
     float classicProb[256 * 256];
     CHECK(predictClassicBubbleMask256Clipped(
@@ -6114,6 +6133,25 @@ static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
         }
     }
 
+    // Direct native 256x256 reference scene (exact 2/3 geometric scale) for parity verification.
+    TestImage ref256;
+    CHECK(ref256.init(kDstSize, kDstSize, 252), "WP3 #2 ref256 init failed");
+    ref256.fillRect(36, 24, kDstSize - 36, kDstSize - 24, 150);
+    ref256.ellipse(152, 140, 56, 48, 12, 0);
+    ref256.ellipse(152, 140, 52, 44, 252, 0);
+    ref256.drawText(152, 140, 3, 3, 8, 8, 8, 4, 4);
+    float refProb[256 * 256];
+    CHECK(predictClassicBubbleMask256Clipped(
+              ref256.rgba, ref256.stride, 152.0f, 140.0f, 0u,
+              36, 24, kDstSize, kDstSize, refProb, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "WP3 #2 direct 256 classic reference failed");
+    BubbleMaskBoundsC refBnd{};
+    CHECK(extractTightBubbleBoundsWithBarrierV4(
+              refProb, nullptr, nullptr, ref256.rgba, ref256.stride, kDstSize, 0u, 2u,
+              152.0f, 140.0f, 0.45f, 3, 1u, 36, 24, kDstSize, kDstSize, refProb, nullptr, &refBnd) == BUBBLE_STATUS_OK,
+          "WP3 #2 Stage-3 on direct 256 reference failed");
+
+    const float scaleDown = static_cast<float>(kDstSize) / static_cast<float>(kSrcSize);
     const float expectedX = (228.0f - 84.0f) * scaleDown;
     const float expectedY = (210.0f - 72.0f) * scaleDown;
     const float expectedW = 168.0f * scaleDown;
@@ -6122,10 +6160,15 @@ static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
         static_cast<float>(bnd.minX), static_cast<float>(bnd.minY),
         static_cast<float>(bnd.maxX - bnd.minX), static_cast<float>(bnd.maxY - bnd.minY),
         expectedX, expectedY, expectedW, expectedH);
-    CHECK(iou >= 0.78f,
-          "WP3 #2 384->256 classic fallback IoU too low: %.3f got=[%d,%d,%d,%d] exp=[%.1f,%.1f,%.1f,%.1f]",
-          iou, bnd.minX, bnd.minY, bnd.maxX - bnd.minX, bnd.maxY - bnd.minY,
-          expectedX, expectedY, expectedW, expectedH);
+    const float parityIou = rectIou(
+        static_cast<float>(bnd.minX), static_cast<float>(bnd.minY),
+        static_cast<float>(bnd.maxX - bnd.minX), static_cast<float>(bnd.maxY - bnd.minY),
+        static_cast<float>(refBnd.minX), static_cast<float>(refBnd.minY),
+        static_cast<float>(refBnd.maxX - refBnd.minX), static_cast<float>(refBnd.maxY - refBnd.minY));
+    CHECK(iou >= 0.78f && parityIou >= 0.88f,
+          "WP3 #2 384->256 classic fallback IoU/parity too low: iou=%.3f parity=%.3f got=[%d,%d,%d,%d] ref=[%d,%d,%d,%d]",
+          iou, parityIou, bnd.minX, bnd.minY, bnd.maxX - bnd.minX, bnd.maxY - bnd.minY,
+          refBnd.minX, refBnd.minY, refBnd.maxX - refBnd.minX, refBnd.maxY - refBnd.minY);
     CHECK(classicProb[static_cast<int32_t>(tapY256) * kDstSize + static_cast<int32_t>(tapX256)] >= 0.85f,
           "WP3 #2 scaled bubble center must remain foreground");
     return true;

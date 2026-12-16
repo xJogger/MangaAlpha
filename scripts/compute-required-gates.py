@@ -61,18 +61,26 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
     ),
     "real_bubble_5a": (
         "android/app/src/main/jni/bubble_*",
+        "web/reader/apply-host.py",
+        "scripts/build-bubble-wasm.sh",
         "web/reader/host/*Bubble*",
         "web/reader/host/ReaderBubble*",
         "web/reader/host/Bubble*",
         "web/reader/host/ReaderSwipeGesture.ts",
+        "(?i)web/reader/**/*bubble*",
+        "(?i)android/app/src/main/jni/**/*bubble*",
+        "(?i)**/jni/**/*bubble*",
+        "(?i)android/**/*bubble*",
         "*NaturalBubble*",
         "*.mabm",
         "**/bubble_core.wasm",
         "android/**/reader/bubble/**",
         "android/**/reader/**/*Bubble*",
         "android/**/NativeReaderActivity.kt",
+        "android/**/PagerViewer.kt",
+        "android/**/WebtoonViewer.kt",
         "android/**/ReaderOverlay*",
-        "android/**/ReaderPageActions*",
+        "android/**/*PageActions*",
     ),
     "android_kvm_smoke": (
         "android/**",
@@ -88,6 +96,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "internal/extmeta/**",
         "cmd/server/**",
         "Dockerfile",
+        "./docker-compose*.yml",
         "docker/**",
         "android/app/src/main/jni/**",
         "*.mabm",
@@ -97,6 +106,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
 
 GATE_COMMANDS: dict[str, str] = {
     "fast_ci": (
+        "python3 scripts/privacy-history-scan.py --working-tree && "
         "node scripts/ui-bundle.cjs --check && node --test scripts/*.test.cjs && "
         "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/lib python3 -m unittest discover -s scripts -p 'test_*.py' -v && "
         "go vet ./... && GOOS=windows GOARCH=amd64 go vet ./..."
@@ -118,7 +128,15 @@ GATE_COMMANDS: dict[str, str] = {
 
 def compile_glob(pattern: str) -> re.Pattern[str]:
     norm = pattern.replace("\\", "/").strip()
-    is_basename_wildcard = ("/" not in norm) and ("*" in norm or "?" in norm)
+    flags = 0
+    if norm.startswith("(?i)"):
+        flags = re.IGNORECASE
+        norm = norm[4:]
+    root_anchored = False
+    if norm.startswith("./"):
+        root_anchored = True
+        norm = norm[2:]
+    is_basename_wildcard = (not root_anchored) and ("/" not in norm) and ("*" in norm or "?" in norm)
     out: list[str] = ["^(?:.*/)?" if is_basename_wildcard else "^"]
     i = 0
     n = len(norm)
@@ -142,7 +160,7 @@ def compile_glob(pattern: str) -> re.Pattern[str]:
             out.append(re.escape(norm[i]))
             i += 1
     out.append("$")
-    return re.compile("".join(out))
+    return re.compile("".join(out), flags)
 
 
 COMPILED_GATE_RULES: dict[str, tuple[re.Pattern[str], ...]] = {
@@ -230,11 +248,23 @@ def get_changed_files(repo: Path, base: str, head: str) -> list[str]:
     head_sha = resolve_full_commit_sha(repo, head)
     base_clean = (base or "").strip()
     if not base_clean:
-        out = run_git(repo, ["diff", "--name-only", EMPTY_TREE_OID, head_sha])
+        diff_args = ["-c", "core.quotePath=false", "diff", "--no-renames", "-z", "--name-only", EMPTY_TREE_OID, head_sha]
     else:
         base_sha = resolve_full_commit_sha(repo, base_clean)
-        out = run_git(repo, ["diff", "--name-only", f"{base_sha}..{head_sha}"])
-    return [line.strip() for line in out.splitlines() if line.strip()]
+        diff_args = ["-c", "core.quotePath=false", "diff", "--no-renames", "-z", "--name-only", f"{base_sha}..{head_sha}"]
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *diff_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(diff_args)} failed (rc={proc.returncode}): {err}")
+    return [
+        entry.decode("utf-8", errors="replace")
+        for entry in proc.stdout.split(b"\x00")
+        if entry
+    ]
 
 
 def receipt_path_for_commit(receipts_dir: Path, full_sha: str) -> Path:

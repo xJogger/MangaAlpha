@@ -1,6 +1,6 @@
 {
   "schemaVersion": "wp6-dirty-corpus-golden-v1",
-  "description": "100% fictional all-ages dirty folder golden corpus for ScrapeEngine v2 x gallery_v1 x Bangumi end-to-end regression testing (8 high-risk categories, 112 cases).",
+  "description": "100% fictional all-ages dirty folder golden corpus for ScrapeEngine v2 x gallery_v1 x Bangumi end-to-end regression testing (8 high-risk categories, 113 cases).",
   "galleryFixtures": [
     {
       "gid": 1001,

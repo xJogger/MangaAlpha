@@ -352,6 +352,38 @@ BubbleStatusC predictClassicBubbleMask256Clipped(
     void* cancelCtx);
 
 /**
+ * Bilinearly downsamples a tightly packed srcSize x srcSize premultiplied RGBA_8888
+ * buffer (srcSize in [1..512], typically 320 or 384) to 256 x 256 while enforcing
+ * premultiplied alpha invariants (r/g/b <= a) without stride skew.
+ */
+BubbleStatusC bubbleDownsampleSquareRgbaTo256(
+    const uint8_t* src,
+    int32_t srcSize,
+    uint8_t* dst256);
+
+/**
+ * Prepares the 256x256 guide RGBA buffer, scaled tap coordinates, and scaled
+ * physical-page valid rect [outVx0, outVy0, outVx1, outVy1) when falling back from
+ * a larger model grid (e.g. 320 or 384) to `predictClassicBubbleMask256Clipped`.
+ */
+BubbleStatusC bubblePrepareClassicFallback256(
+    const uint8_t* srcRgba,
+    int32_t srcSize,
+    float tapX,
+    float tapY,
+    int32_t vx0,
+    int32_t vy0,
+    int32_t vx1,
+    int32_t vy1,
+    uint8_t* dstRgba256,
+    float* outTapX256,
+    float* outTapY256,
+    int32_t* outVx0,
+    int32_t* outVy0,
+    int32_t* outVx1,
+    int32_t* outVy1);
+
+/**
  * Isolates the foreground bubble component nearest (tapX256, tapY256) in
  * `inOutProb256x256` and writes tight bounds [minX, maxX) x [minY, maxY).
  */

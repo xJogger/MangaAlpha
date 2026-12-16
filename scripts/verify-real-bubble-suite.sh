@@ -186,48 +186,50 @@ if [[ "${NO_RATCHET}" -eq 0 ]]; then
   fi
 fi
 
+validate_record_receipt_preconditions() {
+  local -a errs=()
+  if [[ "${BROWSER}" != "both" ]]; then
+    errs+=("--browser must be 'both' (got '${BROWSER}')")
+  fi
+  if [[ "${WITH_ANDROID}" -ne 1 ]]; then
+    errs+=("--with-android is required")
+  fi
+  if [[ "${SKIP_CONFLICTS}" -ne 0 ]]; then
+    errs+=("--skip-conflicts is forbidden")
+  fi
+  if [[ -n "${MAX_CASES}" ]]; then
+    errs+=("--max-cases is forbidden (got '${MAX_CASES}')")
+  fi
+  if [[ "${INIT_RATCHET_BASELINE}" -ne 0 ]]; then
+    errs+=("--init-ratchet-baseline is forbidden")
+  fi
+  if [[ "${NO_RATCHET}" -ne 0 ]]; then
+    errs+=("--no-ratchet is forbidden")
+  fi
+  local wt_status=""
+  if ! wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_status}" ]]; then
+    errs+=("git working tree must be 100% clean (no modified or untracked files)")
+  fi
+  if [[ ${#errs[@]} -gt 0 ]]; then
+    echo "[ERROR] Refusing --record-receipt for real_bubble_5a: incomplete gate invocation or dirty working tree:" >&2
+    local reason
+    for reason in "${errs[@]}"; do
+      echo "  - ${reason}" >&2
+    done
+    exit 1
+  fi
+}
+
+if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+  validate_record_receipt_preconditions
+fi
+
 if [[ -z "${COMMIT_SHA}" ]]; then
   COMMIT_SHA="${MA_GIT_COMMIT_SHA:-}"
 fi
-if [[ "${NO_RATCHET}" -eq 1 && ( "${TIGHTEN_RATCHET}" -eq 1 || "${INIT_RATCHET_BASELINE}" -eq 1 ) ]]; then
-  echo "ERROR: --no-ratchet cannot be combined with --tighten-ratchet or --init-ratchet-baseline" >&2
-  exit 2
-fi
-
-RATCHET_ACTIVE=0
-if [[ "${NO_RATCHET}" -eq 0 ]]; then
-  if [[ "${RATCHET_BASELINE}" == "__AUTO__" ]]; then
-    RATCHET_BASELINE="${CORPUS_DIR}/known_limitations.json"
-    RATCHET_ACTIVE=1
-  elif [[ -n "${RATCHET_BASELINE}" ]]; then
-    RATCHET_ACTIVE=1
-  elif [[ "${TIGHTEN_RATCHET}" -eq 1 || "${INIT_RATCHET_BASELINE}" -eq 1 || -f "${CORPUS_DIR}/known_limitations.json" ]]; then
-    RATCHET_BASELINE="${CORPUS_DIR}/known_limitations.json"
-    RATCHET_ACTIVE=1
-  fi
-fi
-
 if [[ -z "${COMMIT_SHA}" ]]; then
   COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
 fi
-if [[ "${NO_RATCHET}" -eq 1 && ( "${TIGHTEN_RATCHET}" -eq 1 || "${INIT_RATCHET_BASELINE}" -eq 1 ) ]]; then
-  echo "ERROR: --no-ratchet cannot be combined with --tighten-ratchet or --init-ratchet-baseline" >&2
-  exit 2
-fi
-
-RATCHET_ACTIVE=0
-if [[ "${NO_RATCHET}" -eq 0 ]]; then
-  if [[ "${RATCHET_BASELINE}" == "__AUTO__" ]]; then
-    RATCHET_BASELINE="${CORPUS_DIR}/known_limitations.json"
-    RATCHET_ACTIVE=1
-  elif [[ -n "${RATCHET_BASELINE}" ]]; then
-    RATCHET_ACTIVE=1
-  elif [[ "${TIGHTEN_RATCHET}" -eq 1 || "${INIT_RATCHET_BASELINE}" -eq 1 || -f "${CORPUS_DIR}/known_limitations.json" ]]; then
-    RATCHET_BASELINE="${CORPUS_DIR}/known_limitations.json"
-    RATCHET_ACTIVE=1
-  fi
-fi
-
 if [[ -z "${COMMIT_SHA}" ]]; then
   COMMIT_SHA="unknown"
 fi
@@ -480,6 +482,7 @@ if [[ "${OVERALL_RC}" -eq 0 && -f "${REPO_ROOT}/scripts/compute-required-gates.p
   FULL_COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "${FULL_COMMIT_SHA}" ]]; then
     if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+      validate_record_receipt_preconditions
       python3 "${REPO_ROOT}/scripts/compute-required-gates.py" \
         --repo "${REPO_ROOT}" \
         --record-receipt real_bubble_5a \

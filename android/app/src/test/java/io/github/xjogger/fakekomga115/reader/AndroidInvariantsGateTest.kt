@@ -400,8 +400,8 @@ class AndroidInvariantsGateTest {
             predictBody.contains("predictClassicBubbleMask256Clipped("),
         )
         assertTrue(
-            "predictBubbleMaskNative must bilinearly downsample 384/320 -> 256 on classic fallback",
-            predictBody.contains("downsampleSquareRgbaTo256("),
+            "predictBubbleMaskNative must prepare 384/320 -> 256 classic fallback via core helper",
+            predictBody.contains("bubblePrepareClassicFallback256("),
         )
         assertFalse(
             "predictBubbleMaskNative must not call unclipped predictClassicBubbleMask256(",
@@ -523,6 +523,10 @@ class AndroidInvariantsGateTest {
             "bubble_micro_unet_core.cpp must forbid vfmaq_f32 and libm sinf/cosf/powf calls for deterministic cross-arch ABI parity",
             !unetCpp.contains("vfmaq_f32") &&
                 !Regex("""\b(sinf|cosf|powf)\s*\(""").containsMatchIn(unetCpp),
+        )
+        assertTrue(
+            "bubble_micro_unet_core.cpp must implement bubbleDownsampleSquareRgbaTo256 & bubblePrepareClassicFallback256",
+            unetCpp.contains("bubbleDownsampleSquareRgbaTo256(") && unetCpp.contains("bubblePrepareClassicFallback256("),
         )
 
         // 3. Public C header config defaults & JNI delegation boundary (algorithm internals tested in host_bubble_detector_test.cpp).

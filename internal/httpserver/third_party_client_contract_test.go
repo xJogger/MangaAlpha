@@ -192,6 +192,7 @@ func newThirdPartyContractFixture(t *testing.T, trapFiles map[string][]byte) *th
 		WithServices(wdMgr, nil).
 		WithKobo(koboSvc).
 		WithDiagnostics(diagRec)
+	t.Cleanup(srv.CloseSSE)
 
 	var trap *byteReadTrap
 	var wdAcct database.WebDAVAccount
@@ -208,6 +209,7 @@ func newThirdPartyContractFixture(t *testing.T, trapFiles map[string][]byte) *th
 			t.Fatalf("UpsertWebDAVAccount: %v", err)
 		}
 	}
+	t.Cleanup(wdMgr.Close)
 
 	return &thirdPartyContractFixture{
 		t:      t,
@@ -561,13 +563,20 @@ VALUES('ser-warm','ext-src-1','ext-entry-1','https://covers.example.test/paper-l
 	}
 	close(releaseWarm)
 	// Wait until background warming writes the external cover so cleanup finishes cleanly.
+	warmed := false
+	lastCode := 0
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		wAfter := reqOwner(http.MethodGet, "/api/v1/series/ser-warm/thumbnail?defer=1")
+		lastCode = wAfter.Code
 		if wAfter.Code == http.StatusOK {
+			warmed = true
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
+	}
+	if !warmed {
+		t.Fatalf("timed out waiting for ser-warm external cover to settle to 200 OK (last=%d)", lastCode)
 	}
 	f.trap.assertZeroReads(t, "external cover warming 503 + background finish")
 

@@ -6545,4 +6545,143 @@ BubbleStatusC applyGuidedStickerCutoutRgba(
         cancelCtx);
 }
 
+static inline float clampFClassicFallback(float v, float lo, float hi) noexcept {
+    if (!(v >= lo)) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline uint8_t roundClampU8ClassicFallback(float v) noexcept {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 255.0f) return 255u;
+    return static_cast<uint8_t>(floorf(v + 0.5f));
+}
+
+BubbleStatusC bubbleDownsampleSquareRgbaTo256(
+    const uint8_t* src,
+    int32_t srcSize,
+    uint8_t* dst256) {
+    if (!src || !dst256 || srcSize <= 0 || srcSize > kMaxModelInputSize) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (src == dst256 && srcSize != kInputSize256) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+    const float scale = static_cast<float>(srcSize) / 256.0f;
+    const float maxCoord = static_cast<float>(srcSize - 1);
+    const size_t srcStride = static_cast<size_t>(srcSize) * 4u;
+    const size_t dstStride = 256u * 4u;
+
+    int32_t x0Tab[256];
+    int32_t x1Tab[256];
+    float wxTab[256];
+    for (int32_t dx = 0; dx < 256; ++dx) {
+        const float sx = clampFClassicFallback((static_cast<float>(dx) + 0.5f) * scale - 0.5f, 0.0f, maxCoord);
+        const int32_t x0 = static_cast<int32_t>(floorf(sx));
+        const int32_t x1 = (x0 + 1 < srcSize) ? (x0 + 1) : (srcSize - 1);
+        x0Tab[dx] = x0;
+        x1Tab[dx] = x1;
+        wxTab[dx] = sx - static_cast<float>(x0);
+    }
+
+    for (int32_t dy = 0; dy < 256; ++dy) {
+        const float sy = clampFClassicFallback((static_cast<float>(dy) + 0.5f) * scale - 0.5f, 0.0f, maxCoord);
+        const int32_t y0 = static_cast<int32_t>(floorf(sy));
+        const int32_t y1 = (y0 + 1 < srcSize) ? (y0 + 1) : (srcSize - 1);
+        const float wy = sy - static_cast<float>(y0);
+        const float invWy = 1.0f - wy;
+
+        const uint8_t* row0 = src + static_cast<size_t>(y0) * srcStride;
+        const uint8_t* row1 = src + static_cast<size_t>(y1) * srcStride;
+        uint8_t* outRow = dst256 + static_cast<size_t>(dy) * dstStride;
+
+        for (int32_t dx = 0; dx < 256; ++dx) {
+            const size_t o0 = static_cast<size_t>(x0Tab[dx]) * 4u;
+            const size_t o1 = static_cast<size_t>(x1Tab[dx]) * 4u;
+            const float wx = wxTab[dx];
+            const float invWx = 1.0f - wx;
+            uint8_t* dstPx = outRow + static_cast<size_t>(dx) * 4u;
+
+            float ch[4];
+            for (int c = 0; c < 4; ++c) {
+                const float top = static_cast<float>(row0[o0 + c]) * invWx +
+                                  static_cast<float>(row0[o1 + c]) * wx;
+                const float bot = static_cast<float>(row1[o0 + c]) * invWx +
+                                  static_cast<float>(row1[o1 + c]) * wx;
+                ch[c] = top * invWy + bot * wy;
+            }
+            const uint8_t a = roundClampU8ClassicFallback(ch[3]);
+            uint8_t r = roundClampU8ClassicFallback(ch[0]);
+            uint8_t g = roundClampU8ClassicFallback(ch[1]);
+            uint8_t b = roundClampU8ClassicFallback(ch[2]);
+            if (r > a) r = a;
+            if (g > a) g = a;
+            if (b > a) b = a;
+            dstPx[0] = r;
+            dstPx[1] = g;
+            dstPx[2] = b;
+            dstPx[3] = a;
+        }
+    }
+    return BUBBLE_STATUS_OK;
+}
+
+BubbleStatusC bubblePrepareClassicFallback256(
+    const uint8_t* srcRgba,
+    int32_t srcSize,
+    float tapX,
+    float tapY,
+    int32_t vx0,
+    int32_t vy0,
+    int32_t vx1,
+    int32_t vy1,
+    uint8_t* dstRgba256,
+    float* outTapX256,
+    float* outTapY256,
+    int32_t* outVx0,
+    int32_t* outVy0,
+    int32_t* outVx1,
+    int32_t* outVy1) {
+    if (!srcRgba || !dstRgba256 || !outTapX256 || !outTapY256 ||
+        !outVx0 || !outVy0 || !outVx1 || !outVy1 ||
+        srcSize <= 0 || srcSize > kMaxModelInputSize) {
+        return BUBBLE_STATUS_INVALID_ARG;
+    }
+
+    const int32_t clampedVx0 = clampI32(vx0, 0, srcSize);
+    const int32_t clampedVy0 = clampI32(vy0, 0, srcSize);
+    const int32_t clampedVx1 = clampI32(vx1, clampedVx0, srcSize);
+    const int32_t clampedVy1 = clampI32(vy1, clampedVy0, srcSize);
+
+    if (srcSize != kInputSize256) {
+        const BubbleStatusC st = bubbleDownsampleSquareRgbaTo256(srcRgba, srcSize, dstRgba256);
+        if (st != BUBBLE_STATUS_OK) return st;
+    } else if (srcRgba != dstRgba256) {
+        memcpy(dstRgba256, srcRgba, kPlane256 * 4u);
+    }
+
+    const float scale256 = 256.0f / static_cast<float>(srcSize);
+    *outTapX256 = clampFClassicFallback(tapX * scale256, 0.0f, 255.0f);
+    *outTapY256 = clampFClassicFallback(tapY * scale256, 0.0f, 255.0f);
+
+    int32_t s3vx0 = clampI32(roundHalfUp(static_cast<float>(clampedVx0) * scale256), 0, kInputSize256);
+    int32_t s3vy0 = clampI32(roundHalfUp(static_cast<float>(clampedVy0) * scale256), 0, kInputSize256);
+    int32_t s3vx1 = clampI32(roundHalfUp(static_cast<float>(clampedVx1) * scale256), s3vx0, kInputSize256);
+    int32_t s3vy1 = clampI32(roundHalfUp(static_cast<float>(clampedVy1) * scale256), s3vy0, kInputSize256);
+    if (s3vx1 <= s3vx0) {
+        if (s3vx0 < kInputSize256) s3vx1 = s3vx0 + 1;
+        else s3vx0 = kInputSize256 - 1;
+    }
+    if (s3vy1 <= s3vy0) {
+        if (s3vy0 < kInputSize256) s3vy1 = s3vy0 + 1;
+        else s3vy0 = kInputSize256 - 1;
+    }
+
+    *outVx0 = s3vx0;
+    *outVy0 = s3vy0;
+    *outVx1 = s3vx1;
+    *outVy1 = s3vy1;
+    return BUBBLE_STATUS_OK;
+}
+
 }  // extern "C"

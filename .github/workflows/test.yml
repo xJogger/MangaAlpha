@@ -29,6 +29,8 @@ jobs:
         run: corepack enable
       - name: Check UI JS syntax
         run: node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
+      - name: Check working-tree privacy & secret hygiene
+        run: python3 scripts/privacy-history-scan.py --working-tree
       - name: Check UI form & invariant scripts
         run: node --test scripts/*.test.cjs
       - name: Check Python harness unit tests

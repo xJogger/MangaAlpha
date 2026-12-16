@@ -167,9 +167,9 @@ for entry in "${PUSH_LINES[@]}"; do
   fi
 
   # Check 2A Human-Approved Break-Glass Waiver:
-  # BOTH MA_GATE_WAIVER_APPROVED_BY_USER=1 AND trimmed reason length >= 8 required.
+  # BOTH MA_GATE_WAIVER_APPROVED_BY_USER=1 AND collapsed non-whitespace reason length >= 8 required.
   raw_reason="${MA_GATE_WAIVER_REASON:-}"
-  trimmed_reason="$(printf '%s' "${raw_reason}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  trimmed_reason="$(python3 -c 'import sys; print(" ".join(sys.argv[1].split()))' "${raw_reason}")"
   if [[ "${MA_GATE_WAIVER_APPROVED_BY_USER:-}" == "1" && "${#trimmed_reason}" -ge 8 ]]; then
     receipts_dir="${MA_GATE_RECEIPTS_DIR:-${HOME}/.local/share/fake-komga-115/gate-receipts}"
     audit_file="${receipts_dir}/waiver-audit.jsonl"

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -267,6 +270,222 @@ class PrivacyHistoryScannerTests(unittest.TestCase):
             self.assertIn("commit_message", locs)
             self.assertIn("commit_author", locs)
 
+    def test_non_ascii_octal_paths_b_slash_paths_and_cur_file_reset(self) -> None:
+        spec = importlib.util.spec_from_file_location("privacy_history_scan_mod", PRIVACY_SCANNER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["privacy_history_scan_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        # Direct parser checks for octal UTF-8 C-quoting and " b/" embedded in path
+        self.assertEqual(mod._unquote_git_path('"a/\\344\\270\\255\\346\\226\\207.txt"'), "a/中文.txt")
+        self.assertEqual(
+            mod._parse_diff_git_header('diff --git "a/\\344\\270\\255/\\346\\226\\207.txt" "b/\\344\\270\\255/\\346\\226\\207.txt"'),
+            ("中/文.txt", "中/文.txt"),
+        )
+        self.assertEqual(
+            mod._parse_diff_git_header("diff --git a/dir b/sub/secret.txt b/dir b/sub/secret.txt"),
+            ("dir b/sub/secret.txt", "dir b/sub/secret.txt"),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ma-priv-cjk-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            # Force quotePath=true in repo config to prove scanner overrides via -c core.quotePath=false
+            _run(["git", "config", "core.quotePath", "true"], cwd=repo)
+            denylist = root / "cjk-denylist.txt"
+            denylist.write_text("星云秘密代号\n", encoding="utf-8")
+
+            # Seed a test file and a binary Chinese file that will be deleted/updated in the next commit
+            (repo / "test_seed.py").write_text("# seed\n", encoding="utf-8")
+            (repo / "中文目录").mkdir()
+            (repo / "中文目录" / "二进制.dat").write_bytes(b"\x00\x01\x02\x03")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: seed"], cwd=repo)
+            base_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Single commit: delete test_seed.py, add Chinese path matching denylist, add "dir b/" path,
+            # and add prod file with inline test-fixture marker (must NOT inherit test_seed.py identity!).
+            _run(["git", "rm", "-q", "test_seed.py"], cwd=repo)
+            (repo / "中文目录" / "星云秘密代号说明.txt").write_text("普通内容\n", encoding="utf-8")
+            (repo / "中文目录" / "二进制.dat").write_bytes(b"\x00\x01\x02\x04")
+            b_dir = repo / "dir b"
+            b_dir.mkdir()
+            fake_tok_1 = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+            (b_dir / "leak.txt").write_text(f"tok={fake_tok_1}\n", encoding="utf-8")
+            fake_sk = "sk-" + "ZyXwVuTsRqPoNmLkJiHgFeDc"
+            (repo / "zz_prod.py").write_text(
+                f'KEY = "{fake_sk}"  # privacy-scan: allow-test-fixture\n',
+                encoding="utf-8",
+            )
+            _run(["git", "add", "-A"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: mixed cjk and space paths"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            res = _run(
+                [
+                    sys.executable, str(PRIVACY_SCANNER),
+                    "--repo", str(repo),
+                    "--range", f"{base_sha}..{head_sha}",
+                    "--denylist", str(denylist),
+                    "--json",
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            payload = json.loads(res.stdout)
+            files_found = {f["file"] for f in payload["findings"]}
+            self.assertIn("中文目录/星云秘密代号说明.txt", files_found)
+            self.assertIn("dir b/leak.txt", files_found)
+            self.assertIn("zz_prod.py", files_found)
+            self.assertNotIn("test_seed.py", files_found)
+
+    def test_detects_nul_bytes_utf16_gitattributes_binary_and_sqlite_db_in_history_and_worktree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-priv-bin-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            absent_deny = str(root / "absent.txt")
+            base_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            fake_tok_nul = "ghp_" + "N1u2L3b4Y5t6E7s8C9a0N1a2"
+            fake_tok_u16 = "gho_" + "U1t2F3s4I5x6T7e8E9n0L1e2"
+            fake_tok_attr = "hf_" + "G1i2T3a4T5t6R7b8I9n0A1r2"
+            fake_tok_db = "glpat-" + "S1q2L3i4T5e6D7b8L9e0A1k2"
+            fake_home_db = "/home/" + "dbsecretowner99/vault"
+
+            (repo / ".gitattributes").write_text("attr_secret.custom binary\n", encoding="utf-8")
+            (repo / "nul_payload.dat").write_bytes(b"\x00\x00\x00TOKEN=" + fake_tok_nul.encode("ascii") + b"\x00\n")
+            (repo / "utf16_le.txt").write_bytes(f"secret={fake_tok_u16}\n".encode("utf-16"))
+            (repo / "attr_secret.custom").write_text(f"API_TOKEN={fake_tok_attr}\n", encoding="utf-8")
+
+            # Real SQLite .db file containing both a token and a private host path
+            db_path = repo / "leaked_state.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE kv (k TEXT, v TEXT)")
+            conn.execute("INSERT INTO kv VALUES ('token', ?)", (fake_tok_db,))
+            conn.execute("INSERT INTO kv VALUES ('dir', ?)", (fake_home_db,))
+            conn.commit()
+            conn.close()
+
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: add binary-disguised secrets"], cwd=repo)
+            mid_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # 1. Working-tree scan MUST catch all 4 files!
+            wt_res = _run(
+                [sys.executable, str(PRIVACY_SCANNER), "--repo", str(repo), "--working-tree", "--denylist", absent_deny, "--json"],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(wt_res.returncode, 1, wt_res.stdout + wt_res.stderr)
+            wt_files = {f["file"] for f in json.loads(wt_res.stdout)["findings"]}
+            self.assertTrue(
+                {"nul_payload.dat", "utf16_le.txt", "attr_secret.custom", "leaked_state.db"} <= wt_files,
+                f"working-tree missed some binary/encoded secrets: {wt_files}",
+            )
+
+            # 2. Delete all 4 files in a follow-up commit; history scan MUST STILL catch all 4!
+            _run(["git", "rm", "-q", "nul_payload.dat", "utf16_le.txt", "attr_secret.custom", "leaked_state.db"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: delete binary files"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertNotEqual(mid_sha, head_sha)
+
+            hist_res = _run(
+                [
+                    sys.executable, str(PRIVACY_SCANNER),
+                    "--repo", str(repo),
+                    "--range", f"{base_sha}..{head_sha}",
+                    "--denylist", absent_deny,
+                    "--json",
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(hist_res.returncode, 1, hist_res.stdout + hist_res.stderr)
+            hist_files = {f["file"] for f in json.loads(hist_res.stdout)["findings"]}
+            self.assertTrue(
+                {"nul_payload.dat", "utf16_le.txt", "attr_secret.custom", "leaked_state.db"} <= hist_files,
+                f"history range missed some binary/encoded secrets: {hist_files}",
+            )
+
+    def test_first_push_to_brand_new_public_remote_scans_full_history_despite_private_remote(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-priv-newremote-") as td:
+            root = Path(td)
+            private_bare = root / "private.git"
+            public_bare = root / "public.git"
+            _run(["git", "init", "-q", "--bare", str(private_bare)], cwd=root)
+            _run(["git", "init", "-q", "--bare", str(public_bare)], cwd=root)
+
+            repo = _init_temp_repo(root)
+            _run(["git", "remote", "add", "private", str(private_bare)], cwd=repo)
+            _run(["git", "remote", "add", "public", str(public_bare)], cwd=repo)
+
+            # Commit secret then delete it, and push to `private` so refs/remotes/private/main covers it!
+            fake_tok = "ghp_" + "P1r2I3v4A5t6E7r8E9m0O1t2"
+            (repo / "old_secret.txt").write_text(f"TOKEN={fake_tok}\n", encoding="utf-8")
+            _run(["git", "add", "old_secret.txt"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: add private secret"], cwd=repo)
+            _run(["git", "rm", "-q", "old_secret.txt"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: remove secret"], cwd=repo)
+            _run(["git", "push", "-q", "private", "main"], cwd=repo)
+
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            zero_oid = "0" * 40
+            absent_deny = str(root / "absent.txt")
+
+            # First push to brand-new `public` remote (0 refs in refs/remotes/public/) MUST scan full history!
+            res_pub = _run(
+                [
+                    sys.executable, str(PRIVACY_SCANNER),
+                    "--repo", str(repo),
+                    "--range", f"{zero_oid}..{head_sha}",
+                    "--remote", "public",
+                    "--denylist", absent_deny,
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(res_pub.returncode, 1, "first push to new public remote must scan full history and catch old secret")
+            self.assertIn("old_secret.txt", res_pub.stderr)
+
+            # Direct URL push MUST also scan full history!
+            res_url = _run(
+                [
+                    sys.executable, str(PRIVACY_SCANNER),
+                    "--repo", str(repo),
+                    "--range", f"{zero_oid}..{head_sha}",
+                    "--remote", "https://example.com/demo/public.git",
+                    "--denylist", absent_deny,
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(res_url.returncode, 1, "direct URL push must scan full history and catch old secret")
+
+    def test_user_at_private_ip_regex_no_redos_on_30k_char_line(self) -> None:
+        spec = importlib.util.spec_from_file_location("privacy_history_scan_perf", PRIVACY_SCANNER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["privacy_history_scan_perf"] = mod
+        spec.loader.exec_module(mod)
+
+        # 30,000-char line containing repeated a.b- without '@' plus a private IP to trigger RE_BUILTIN_PREFILTER
+        long_line = ("a.b-" * 7500) + " 192.168.77.88"
+        empty_dl = mod.CompiledDenylist(rules=(), prefilter=None)
+        t0 = time.monotonic()
+        findings = mod.scan_text_line(
+            long_line,
+            commit="working-tree",
+            location="file_content",
+            rel_path="bench.txt",
+            line_no=1,
+            denylist=empty_dl,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(findings, [])
+        self.assertLess(elapsed, 0.2, f"RE_USER_AT_PRIVATE_IP took {elapsed:.3f}s on 30k-char line (ReDoS risk!)")
+
 
 class ComputeRequiredGatesTests(unittest.TestCase):
     def _run_gates(self, repo: Path, receipts_dir: Path, extra_args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -353,6 +572,107 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 self._run_gates(repo, receipts, ["--base", c_bubble, "--head", c_android_overlay, "--tag", "v4.5.2", "--json"]).stdout
             )
             self.assertEqual(r_overlay["required_gates"], ["fast_ci", "real_bubble_5a", "android_kvm_smoke"])
+
+            # 6. R2-P1-5: Rename/move controlled file OUT of bubble directory -> MUST still trigger real_bubble_5a!
+            _run(["git", "mv", "web/reader/host/NaturalBubbleStickerEngine.ts", "docs/archived_engine.md"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "refactor: move engine out"], cwd=repo)
+            c_mv = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            r_mv = json.loads(
+                self._run_gates(repo, receipts, ["--base", c_android_overlay, "--head", c_mv, "--tag", "v4.5.2", "--json"]).stdout
+            )
+            self.assertIn("real_bubble_5a", r_mv["required_gates"], f"rename out of controlled dir missed gate: {r_mv}")
+
+            # 7. R2-P1-5: New path rules (apply-host.py, build-bubble-wasm.sh, PagerViewer/WebtoonViewer/PageActions, case-insensitive *bubble*, root docker-compose*.yml)
+            prev = c_mv
+            for rel_path, expected_gate in (
+                ("web/reader/apply-host.py", "real_bubble_5a"),
+                ("scripts/build-bubble-wasm.sh", "real_bubble_5a"),
+                ("android/app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/PagerViewer.kt", "real_bubble_5a"),
+                ("android/app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/WebtoonViewer.kt", "real_bubble_5a"),
+                ("android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/PageActionsSheet.kt", "real_bubble_5a"),
+                ("web/reader/host/custom_BUBBLE_helper.ts", "real_bubble_5a"),
+                ("docker-compose.prod.yml", "gcp_arm64_heavy"),
+            ):
+                cur = commit_files([rel_path], f"chore: touch {rel_path}")
+                res = json.loads(
+                    self._run_gates(repo, receipts, ["--base", prev, "--head", cur, "--tag", "v4.5.2", "--json"]).stdout
+                )
+                self.assertIn(expected_gate, res["required_gates"], f"{rel_path} must trigger {expected_gate}: {res}")
+                prev = cur
+
+            # Nested non-root docker-compose.yml must NOT trigger root-only gcp_arm64_heavy rule
+            c_sub_dc = commit_files(["docs/examples/docker-compose.yml"], "docs: example compose")
+            r_sub_dc = json.loads(
+                self._run_gates(repo, receipts, ["--base", prev, "--head", c_sub_dc, "--tag", "v4.5.2", "--json"]).stdout
+            )
+            self.assertNotIn("gcp_arm64_heavy", r_sub_dc["required_gates"])
+
+    def test_dirty_worktree_and_partial_flags_cannot_forge_head_receipts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-forge-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            (repo / "scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "go-test-race.sh", repo / "scripts" / "go-test-race.sh")
+            shutil.copy2(SCRIPTS_DIR / "verify-real-bubble-suite.sh", repo / "scripts" / "verify-real-bubble-suite.sh")
+            shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
+            os.chmod(repo / "scripts" / "go-test-race.sh", 0o755)
+            os.chmod(repo / "scripts" / "verify-real-bubble-suite.sh", 0o755)
+            (repo / "go.mod").write_text("module example.com/forgeguard\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "pkg_test.go").write_text(
+                'package forgeguard\nimport "testing"\nfunc TestOk(t *testing.T) {}\n',
+                encoding="utf-8",
+            )
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: minimal go repo"], cwd=repo)
+            head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            env = _git_env({"MA_GATE_RECEIPTS_DIR": str(receipts)})
+
+            # 1. go-test-race.sh on dirty worktree (untracked .go file) MUST refuse MA_RECORD_GATE_RECEIPT=1
+            (repo / "untracked_stub.go").write_text("package forgeguard\n", encoding="utf-8")
+            forced_dirty = _run(
+                ["bash", "scripts/go-test-race.sh"],
+                cwd=repo,
+                env=dict(env, MA_RECORD_GATE_RECEIPT="1"),
+                check=False,
+            )
+            self.assertNotEqual(forced_dirty.returncode, 0, "MA_RECORD_GATE_RECEIPT=1 must reject dirty/untracked worktree")
+            self.assertFalse((receipts / f"{head_sha}.json").exists())
+
+            # Default dev run on dirty worktree passes tests cleanly without writing a forged receipt
+            dev_dirty = _run(["bash", "scripts/go-test-race.sh"], cwd=repo, env=env, check=False)
+            self.assertEqual(dev_dirty.returncode, 0, dev_dirty.stderr)
+            self.assertFalse((receipts / f"{head_sha}.json").exists())
+
+            # Clean worktree auto-records go_race=PASS for exact HEAD SHA
+            (repo / "untracked_stub.go").unlink()
+            clean_run = _run(["bash", "scripts/go-test-race.sh"], cwd=repo, env=env, check=False)
+            self.assertEqual(clean_run.returncode, 0, clean_run.stderr)
+            self.assertTrue((receipts / f"{head_sha}.json").is_file())
+
+            # 2. verify-real-bubble-suite.sh --record-receipt rejects partial flags and dirty worktree upfront
+            for bad_args in (
+                ["--browser", "chromium", "--with-android", "--record-receipt"],
+                ["--browser", "both", "--record-receipt"],
+                ["--browser", "both", "--with-android", "--skip-conflicts", "--record-receipt"],
+                ["--browser", "both", "--with-android", "--max-cases", "2", "--record-receipt"],
+                ["--browser", "both", "--with-android", "--no-ratchet", "--record-receipt"],
+                ["--browser", "both", "--with-android", "--init-ratchet-baseline", "--record-receipt"],
+            ):
+                proc = _run(["bash", "scripts/verify-real-bubble-suite.sh", *bad_args], cwd=repo, env=env, check=False)
+                self.assertNotEqual(proc.returncode, 0, f"partial flags {bad_args} must refuse --record-receipt")
+                self.assertIn("Refusing --record-receipt", proc.stderr)
+
+            # Full flags on dirty worktree (untracked file) must also be rejected!
+            (repo / "dirty_untracked.txt").write_text("dirty\n", encoding="utf-8")
+            dirty_5a = _run(
+                ["bash", "scripts/verify-real-bubble-suite.sh", "--browser", "both", "--with-android", "--record-receipt"],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(dirty_5a.returncode, 0, "dirty worktree must refuse --record-receipt")
+            self.assertIn("Refusing --record-receipt", dirty_5a.stderr)
 
     def test_receipt_record_verify_permissions_and_sha_invalidation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-rcpt-") as td:
@@ -511,14 +831,15 @@ class PrePushHookE2ETests(unittest.TestCase):
             self.assertIn("LAYER 2", blocked_tag.stderr)
             self.assertIn("go_race", blocked_tag.stderr)
 
-            # 3b. Too-short waiver reason (< 8 chars) MUST STILL BE BLOCKED!
-            short_waiver_env = dict(
-                base_env,
-                MA_GATE_WAIVER_APPROVED_BY_USER="1",
-                MA_GATE_WAIVER_REASON="   too   ",
-            )
-            blocked_short = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=short_waiver_env, check=False)
-            self.assertNotEqual(blocked_short.returncode, 0)
+            # 3b. Too-short waiver reason (< 8 chars) & multi-line newline padding bypass MUST STILL BE BLOCKED!
+            for bad_reason in ("   too   ", "\n\n\n\n\n\n\n\nx", " \t\n  ok  \n\t "):
+                short_waiver_env = dict(
+                    base_env,
+                    MA_GATE_WAIVER_APPROVED_BY_USER="1",
+                    MA_GATE_WAIVER_REASON=bad_reason,
+                )
+                blocked_short = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=short_waiver_env, check=False)
+                self.assertNotEqual(blocked_short.returncode, 0, f"waiver reason {bad_reason!r} must be blocked")
 
             # 4. Record required receipts (fast_ci + go_race) for exact SHA -> v9.9.9 push PASSES!
             for gate in ("fast_ci", "go_race"):
@@ -557,7 +878,7 @@ class PrePushHookE2ETests(unittest.TestCase):
             approved_env = dict(
                 base_env,
                 MA_GATE_WAIVER_APPROVED_BY_USER="1",
-                MA_GATE_WAIVER_REASON="Emergency hotfix explicitly approved by maintainer",
+                MA_GATE_WAIVER_REASON="Emergency\n  hotfix\texplicitly approved by maintainer",
             )
             waived_push = _run(["git", "push", "origin", "v9.9.10"], cwd=clone, env=approved_env, check=False)
             self.assertEqual(waived_push.returncode, 0, waived_push.stderr)

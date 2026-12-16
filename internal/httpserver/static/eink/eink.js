@@ -773,6 +773,13 @@
         group.select.hidden = false;
       }
     }
+    if (document.readyState && document.readyState !== 'complete' && typeof window.getComputedStyle === 'function') {
+      var gridStyle = window.getComputedStyle(grid);
+      if (gridStyle && gridStyle.overflow !== 'hidden') {
+        grid.setAttribute('aria-busy', 'true');
+        return;
+      }
+    }
     // clientHeight rounds up when a header row has a fractional line height.
     var bounds = grid.getBoundingClientRect();
     var gridWidth = Math.floor(bounds.right - bounds.left);
@@ -785,7 +792,7 @@
       pending = null;
       pageSize = 0;
       previous.disabled = next.disabled = true;
-      if (document.readyState !== 'complete') {
+      if (document.readyState && document.readyState !== 'complete') {
         grid.setAttribute('aria-busy', 'true');
         return;
       }
@@ -892,8 +899,11 @@
     dismissBookModal(true);
     if (event.persisted) {
       if (gridResizeObserver) gridResizeObserver.observe(grid);
-      if (pageSize) load();
-      else if (headerPending === 0 && !initAborted) layout();
+      if (headerPending === 0 && !initAborted) {
+        var prevSize = pageSize;
+        layout();
+        if (tileLayout && pageSize === prevSize) load();
+      }
     }
   });
   if (headerPending === 0) layout();

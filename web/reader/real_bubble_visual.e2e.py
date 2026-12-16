@@ -851,7 +851,7 @@ def wait_and_capture_sticker(
                 if (token.endsWith('px')) return { px: parseFloat(token) || 0, ratio: 0 };
                 return { px: 0, ratio: 0.5 };
             };
-            const posParts = String(getComputedStyle(img).objectPosition || '50% 50%').trim().split(/\s+/);
+            const posParts = String(getComputedStyle(img).objectPosition || '50% 50%').trim().split(/\\s+/);
             let pxSpec = parsePart(posParts[0]);
             let pySpec = parsePart(posParts[1] || posParts[0]);
             if (posParts.length === 1 && (posParts[0] === 'top' || posParts[0] === 'bottom')) {
@@ -3194,7 +3194,66 @@ def main(argv: list[str] | None = None) -> int:
             context = browser.new_context(**ctx_kwargs)
             page = context.new_page()
             page_errors: list[str] = []
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page_crashes = 0
+            worker_spawn_count = 0
+            worker_errors: list[str] = []
+            circuit_breaker_tripped = False
+            session_closing = False
+            _cb_signal_re = re.compile(
+                r"(?:circuit[\s_-]*breaker|WasmOomError|wasm[\s_-]*(?:oom|load-failed|instantiate-failed)|"
+                r"consecutive-sticker-timeout|bubble[\s_-]*worker.*(?:crash|error|oom|terminated|timeout))",
+                re.IGNORECASE,
+            )
+
+            def _on_pageerror(err: Any) -> None:
+                nonlocal circuit_breaker_tripped
+                msg = str(err)
+                page_errors.append(msg)
+                if _cb_signal_re.search(msg):
+                    circuit_breaker_tripped = True
+
+            def _on_crash(*_args: Any) -> None:
+                nonlocal page_crashes
+                page_crashes += 1
+
+            def _on_console(msg: Any) -> None:
+                nonlocal circuit_breaker_tripped
+                try:
+                    mtype = str(msg.type).lower()
+                    mtext = str(msg.text)
+                except Exception:
+                    return
+                if _cb_signal_re.search(mtext):
+                    circuit_breaker_tripped = True
+                    worker_errors.append(f"console.{mtype}: {mtext[:200]}")
+                elif mtype == "error" and "bubble" in mtext.lower() and "worker" in mtext.lower():
+                    worker_errors.append(f"console.error: {mtext[:200]}")
+
+            def _on_worker(worker: Any) -> None:
+                nonlocal worker_spawn_count
+                try:
+                    wurl = str(worker.url or "")
+                except Exception:
+                    wurl = ""
+                worker_spawn_count += 1
+                if worker_spawn_count > 1:
+                    worker_errors.append(
+                        f"bubble worker respawned #{worker_spawn_count} in same session ({wurl[:160]})"
+                    )
+
+                def _on_worker_close(*_wargs: Any) -> None:
+                    if not session_closing:
+                        worker_errors.append(f"worker closed unexpectedly before session end ({wurl[:160]})")
+
+                try:
+                    worker.on("close", _on_worker_close)
+                except Exception:
+                    pass
+
+            page.on("pageerror", _on_pageerror)
+            page.on("crash", _on_crash)
+            page.on("console", _on_console)
+            page.on("worker", _on_worker)
 
             tracker = PageNetworkTracker(page, book["id"])
             entry_url = f"/reader/series/{series_id}/book/{book['id']}"
@@ -3358,6 +3417,7 @@ def main(argv: list[str] | None = None) -> int:
                     c_ok = bool(conflicts_report["checks"].get(cname, {}).get("passed"))
                     print(f"[{'PASS' if c_ok else 'FAIL'}] Conflict {cname}")
 
+            session_closing = True
             context.close()
             browser.close()
 
@@ -3399,11 +3459,19 @@ def main(argv: list[str] | None = None) -> int:
     c_pass_count = sum(1 for v in checks_map.values() if v.get("passed"))
     c_fail_count = len(checks_map) - c_pass_count
 
+    wasm_fetches = len(tracker.wasm_requests)
+    model_fetches = len(tracker.model_requests)
     overall_passed = (
         pos_fail == 0
         and bool(conflicts_report.get("passed"))
         and same_page_refetches == 0
+        and wasm_fetches <= 1
+        and model_fetches <= 1
         and len(page_errors) == 0
+        and page_crashes == 0
+        and worker_spawn_count <= 1
+        and len(worker_errors) == 0
+        and not circuit_breaker_tripped
     )
 
     report = {
@@ -3426,9 +3494,13 @@ def main(argv: list[str] | None = None) -> int:
         "nonNeighborPageFetches": non_neighbor_page_fetches,
         "prefetchWarning": prefetch_warning,
         "extraPageFetches": extra_page_fetches,
-        "modelFetches": len(tracker.model_requests),
-        "wasmFetches": len(tracker.wasm_requests),
+        "modelFetches": model_fetches,
+        "wasmFetches": wasm_fetches,
         "pageErrors": page_errors,
+        "pageCrashes": page_crashes,
+        "workerSpawnCount": worker_spawn_count,
+        "workerErrors": worker_errors,
+        "circuitBreakerTripped": circuit_breaker_tripped,
         "passed": overall_passed,
         "summary": {
             "positivePass": pos_pass,
@@ -3518,7 +3590,11 @@ def main(argv: list[str] | None = None) -> int:
     if not overall_passed:
         print(
             f"[FAIL] real-bubble-visual failed: pos_fail={pos_fail}, conflicts_fail={c_fail_count}, "
-            f"same_page_refetches={same_page_refetches}, bg_prefetch={bg_prefetch_total}, page_errors={len(page_errors)}",
+            f"same_page_refetches={same_page_refetches}, bg_prefetch={bg_prefetch_total}, "
+            f"wasm_fetches={wasm_fetches}, model_fetches={model_fetches}, "
+            f"page_errors={len(page_errors)}, page_crashes={page_crashes}, "
+            f"worker_spawns={worker_spawn_count}, worker_errors={len(worker_errors)}, "
+            f"circuit_breaker={circuit_breaker_tripped}",
             file=sys.stderr,
         )
         return 1

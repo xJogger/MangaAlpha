@@ -97,82 +97,6 @@ inline int32_t clampI32Jni(int32_t v, int32_t lo, int32_t hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-inline float clampFJni(float v, float lo, float hi) noexcept {
-    if (!(v >= lo)) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-inline uint8_t roundClampU8Jni(float v) noexcept {
-    if (!(v > 0.0f)) return 0u;
-    if (v >= 255.0f) return 255u;
-    return static_cast<uint8_t>(floorf(v + 0.5f));
-}
-
-// Bilinearly downsamples a tightly packed srcSize x srcSize premultiplied RGBA buffer
-// (srcSize in {320, 384}) to 256 x 256 for classic CV fallback without stride skew.
-static void downsampleSquareRgbaTo256(
-    const uint8_t* src,
-    int32_t srcSize,
-    uint8_t* dst256) noexcept {
-    const float scale = static_cast<float>(srcSize) / 256.0f;
-    const float maxCoord = static_cast<float>(srcSize - 1);
-    const size_t srcStride = static_cast<size_t>(srcSize) * 4u;
-    const size_t dstStride = 256u * 4u;
-
-    int32_t x0Tab[256];
-    int32_t x1Tab[256];
-    float wxTab[256];
-    for (int32_t dx = 0; dx < 256; ++dx) {
-        const float sx = clampFJni((static_cast<float>(dx) + 0.5f) * scale - 0.5f, 0.0f, maxCoord);
-        const int32_t x0 = static_cast<int32_t>(floorf(sx));
-        const int32_t x1 = (x0 + 1 < srcSize) ? (x0 + 1) : (srcSize - 1);
-        x0Tab[dx] = x0;
-        x1Tab[dx] = x1;
-        wxTab[dx] = sx - static_cast<float>(x0);
-    }
-
-    for (int32_t dy = 0; dy < 256; ++dy) {
-        const float sy = clampFJni((static_cast<float>(dy) + 0.5f) * scale - 0.5f, 0.0f, maxCoord);
-        const int32_t y0 = static_cast<int32_t>(floorf(sy));
-        const int32_t y1 = (y0 + 1 < srcSize) ? (y0 + 1) : (srcSize - 1);
-        const float wy = sy - static_cast<float>(y0);
-        const float invWy = 1.0f - wy;
-
-        const uint8_t* row0 = src + static_cast<size_t>(y0) * srcStride;
-        const uint8_t* row1 = src + static_cast<size_t>(y1) * srcStride;
-        uint8_t* outRow = dst256 + static_cast<size_t>(dy) * dstStride;
-
-        for (int32_t dx = 0; dx < 256; ++dx) {
-            const size_t o0 = static_cast<size_t>(x0Tab[dx]) * 4u;
-            const size_t o1 = static_cast<size_t>(x1Tab[dx]) * 4u;
-            const float wx = wxTab[dx];
-            const float invWx = 1.0f - wx;
-            uint8_t* dstPx = outRow + static_cast<size_t>(dx) * 4u;
-
-            float ch[4];
-            for (int c = 0; c < 4; ++c) {
-                const float top = static_cast<float>(row0[o0 + c]) * invWx +
-                                  static_cast<float>(row0[o1 + c]) * wx;
-                const float bot = static_cast<float>(row1[o0 + c]) * invWx +
-                                  static_cast<float>(row1[o1 + c]) * wx;
-                ch[c] = top * invWy + bot * wy;
-            }
-            const uint8_t a = roundClampU8Jni(ch[3]);
-            uint8_t r = roundClampU8Jni(ch[0]);
-            uint8_t g = roundClampU8Jni(ch[1]);
-            uint8_t b = roundClampU8Jni(ch[2]);
-            if (r > a) r = a;
-            if (g > a) g = a;
-            if (b > a) b = a;
-            dstPx[0] = r;
-            dstPx[1] = g;
-            dstPx[2] = b;
-            dstPx[3] = a;
-        }
-    }
-}
-
 }  // namespace
 
 extern "C" JNIEXPORT jfloatArray JNICALL
@@ -626,21 +550,29 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
                 free(probOut);
                 return 0;
             }
-            downsampleSquareRgbaTo256(guideRgba, gridSize, guide256);
-            const float scale256 = 256.0f / static_cast<float>(gridSize);
-            stage3TapX = clampFJni(tapX * scale256, 0.0f, 255.0f);
-            stage3TapY = clampFJni(tapY * scale256, 0.0f, 255.0f);
-            s3vx0 = clampI32Jni(static_cast<int32_t>(floorf(static_cast<float>(vx0) * scale256 + 0.5f)), 0, 256);
-            s3vy0 = clampI32Jni(static_cast<int32_t>(floorf(static_cast<float>(vy0) * scale256 + 0.5f)), 0, 256);
-            s3vx1 = clampI32Jni(static_cast<int32_t>(floorf(static_cast<float>(vx1) * scale256 + 0.5f)), s3vx0, 256);
-            s3vy1 = clampI32Jni(static_cast<int32_t>(floorf(static_cast<float>(vy1) * scale256 + 0.5f)), s3vy0, 256);
-            if (s3vx1 <= s3vx0) {
-                if (s3vx0 < 256) s3vx1 = s3vx0 + 1;
-                else s3vx0 = 255;
-            }
-            if (s3vy1 <= s3vy0) {
-                if (s3vy0 < 256) s3vy1 = s3vy0 + 1;
-                else s3vy0 = 255;
+            const BubbleStatusC prepSt = bubblePrepareClassicFallback256(
+                guideRgba,
+                gridSize,
+                tapX,
+                tapY,
+                vx0,
+                vy0,
+                vx1,
+                vy1,
+                guide256,
+                &stage3TapX,
+                &stage3TapY,
+                &s3vx0,
+                &s3vy0,
+                &s3vx1,
+                &s3vy1);
+            if (prepSt != BUBBLE_STATUS_OK) {
+                free(guide256);
+                free(probRim);
+                free(probNeck);
+                free(guideRgba);
+                free(probOut);
+                return 0;
             }
             stage3Size = 256;
             stage3Guide = guide256;

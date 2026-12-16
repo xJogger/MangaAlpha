@@ -75,17 +75,11 @@ ADB_SERIAL="127.0.0.1:${ADB_PORT}"
 
 cleanup() {
   local rc=$?
-  if [[ "${MA_STARTED:-0}" -eq 1 ]]; then
-    docker rm -f "${MA_CONTAINER}" >/dev/null 2>&1 || true
+  if command -v docker >/dev/null 2>&1; then
+    docker rm -f "${MA_CONTAINER}" "${WATCH_AGENT_CONTAINER}" "${REDROID_CONTAINER}" >/dev/null 2>&1 || true
   fi
-  if [[ "${WATCH_AGENT_STARTED:-0}" -eq 1 ]]; then
-    docker rm -f "${WATCH_AGENT_CONTAINER}" >/dev/null 2>&1 || true
-  fi
-  if [[ "${REDROID_STARTED:-0}" -eq 1 ]]; then
-    if command -v adb >/dev/null 2>&1; then
-      adb disconnect "${ADB_SERIAL}" >/dev/null 2>&1 || true
-    fi
-    docker rm -f "${REDROID_CONTAINER}" >/dev/null 2>&1 || true
+  if [[ "${REDROID_STARTED:-0}" -eq 1 ]] && command -v adb >/dev/null 2>&1; then
+    adb disconnect "${ADB_SERIAL}" >/dev/null 2>&1 || true
   fi
   rm -rf -- "${TMP_ROOT}" || true
   return "${rc}"
@@ -172,13 +166,13 @@ PY
   fi
 
   echo "[Part 1] Launching container ${MA_CONTAINER} on 127.0.0.1:${HTTP_PORT}..."
+  MA_STARTED=1
   docker run -d \
     --name "${MA_CONTAINER}" \
     -p "127.0.0.1:${HTTP_PORT}:25600" \
     -v "${data_dir}:/data" \
     -v "${lib_dir}:/library:ro" \
     "${DOCKER_IMAGE}" >/dev/null
-  MA_STARTED=1
 
   # Verify non-root execution (Dockerfile defines USER fakekomga uid 10001).
   local running_uid
@@ -337,6 +331,7 @@ PY
   # Part 1b: 5-second lightweight watch-agent mode probe using the same built image
   # (verifies non-root UID, Dockerfile watch-agent HEALTHCHECK branch, and zero panics).
   echo "[Part 1b] Launching watch-agent probe container ${WATCH_AGENT_CONTAINER}..."
+  WATCH_AGENT_STARTED=1
   docker run -d \
     --name "${WATCH_AGENT_CONTAINER}" \
     -e FK115_MODE=watch-agent \
@@ -345,7 +340,6 @@ PY
     -e FK115_WATCH_TARGETS=lib-probe:/library \
     -v "${lib_dir}:/library:ro" \
     "${DOCKER_IMAGE}" >/dev/null
-  WATCH_AGENT_STARTED=1
 
   local wa_uid
   wa_uid="$(docker exec "${WATCH_AGENT_CONTAINER}" id -u 2>/dev/null | tr -d '[:space:]' || true)"
@@ -523,6 +517,7 @@ run_redroid_apk_part() {
   fi
 
   echo "[Part 2] Starting Redroid container ${REDROID_CONTAINER} (${REDROID_IMAGE})..."
+  REDROID_STARTED=1
   docker run --rm -d --privileged \
     --name "${REDROID_CONTAINER}" \
     -p "127.0.0.1:${ADB_PORT}:5555" \
@@ -531,7 +526,6 @@ run_redroid_apk_part() {
     androidboot.redroid_width=1080 \
     androidboot.redroid_height=2400 \
     androidboot.redroid_dpi=420 >/dev/null
-  REDROID_STARTED=1
 
   echo "[Part 2] Waiting for ADB & Android sys.boot_completed=1 on ${ADB_SERIAL}..."
   local booted=0

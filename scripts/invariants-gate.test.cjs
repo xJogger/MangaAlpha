@@ -1466,6 +1466,8 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     'scripts/bubble-corpus-annotator.py',
     'scripts/verify-real-bubble-suite.sh',
     'scripts/verify-android-real-bubble.sh',
+    'scripts/lib/android_harness/real_bubble_runner.py',
+    'scripts/lib/real_bubble_ratchet.py',
     'web/reader/real_bubble_visual.e2e.py',
     'web/reader/progress.e2e.py',
     'docs/INVARIANTS.md',
@@ -1554,16 +1556,265 @@ test('invariant: WP3 scripts/ forbids version-numbered vXX-*.test.cjs test files
   );
 });
 
-test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 chars) across scripts/*.test.cjs and Android Kotlin tests', () => {
-  // Dynamically construct detector pattern so this self-check never triggers on its own literal.
-  const dotAllToken = '[' + '\\s\\S' + ']';
-  const wideSpanBoundedRe = new RegExp(
-    dotAllToken.replace(/[[\]\\]/g, '\\$&') + '\\{\\s*\\d+\\s*,\\s*(\\d+)\\s*\\}',
-    'g'
-  );
+function stripCommentsPreserveLines(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  let lastSig = '';
+  let lastWord = '';
+  const regexPrevKeywords = new Set([
+    'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'else', 'do', 'yield', 'await',
+  ]);
+  const regexPrevChars = new Set(['', '(', '[', '{', ',', ';', '=', ':', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
 
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : '';
+
+    // Kotlin triple-quoted raw string: """..."""
+    if (ch === '"' && next === '"' && source[i + 2] === '"') {
+      const end = source.indexOf('"""', i + 3);
+      const stop = end >= 0 ? end + 3 : n;
+      out += source.slice(i, stop);
+      i = stop;
+      lastSig = '"';
+      lastWord = '';
+      continue;
+    }
+
+    // Single-quoted, double-quoted, or template string literals
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (source[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (source[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += source.slice(i, j);
+      i = j;
+      lastSig = quote;
+      lastWord = '';
+      continue;
+    }
+
+    // Line comment // ...
+    if (ch === '/' && next === '/') {
+      let j = i + 2;
+      while (j < n && source[j] !== '\n') j += 1;
+      i = j;
+      continue;
+    }
+
+    // Block comment /* ... */ (preserve line breaks so line numbers stay accurate)
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      const stop = end >= 0 ? end + 2 : n;
+      for (let k = i; k < stop; k += 1) {
+        if (source[k] === '\n') out += '\n';
+      }
+      i = stop;
+      continue;
+    }
+
+    // JS regex literal /.../flags (only when '/' cannot be division)
+    if (ch === '/' && (regexPrevChars.has(lastSig) || regexPrevKeywords.has(lastWord))) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n && source[j] !== '\n') {
+        if (source[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (source[j] === '[') {
+          inClass = true;
+        } else if (source[j] === ']') {
+          inClass = false;
+        } else if (source[j] === '/' && !inClass) {
+          j += 1;
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        while (j < n && /[a-z]/i.test(source[j])) j += 1;
+        out += source.slice(i, j);
+        i = j;
+        lastSig = '/';
+        lastWord = '';
+        continue;
+      }
+    }
+
+    out += ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (lastSig === 'W') lastWord += ch;
+      else lastWord = ch;
+      lastSig = 'W';
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch;
+      lastWord = '';
+    }
+    i += 1;
+  }
+  return out;
+}
+
+function buildCrossLineClassPattern() {
+  // Dynamically construct wildcard atoms so this gate file never embeds them literally.
+  const atoms = [
+    '[' + '\\s' + '\\S' + ']',
+    '[' + '\\S' + '\\s' + ']',
+    '[' + '\\d' + '\\D' + ']',
+    '[' + '\\w' + '\\W' + ']',
+    '[' + '^' + ']',
+  ];
+  return '(?:' + atoms.map((a) => a.replace(/[[\]\\^]/g, '\\$&')).join('|') + ')';
+}
+
+function isWideSpanQuantifier(rawQuant, minStr, maxStr) {
+  if (rawQuant.includes(',')) {
+    if (maxStr === undefined || maxStr === '') return true; // unbounded {m,}
+    return Number(maxStr) >= 300;
+  }
+  return Number(minStr) >= 300; // fixed {n} with n >= 300
+}
+
+function isDotAllRegexContext(code, matchIdx, matchEnd) {
+  const lineStart = code.lastIndexOf('\n', matchIdx - 1) + 1;
+  const lineEndRaw = code.indexOf('\n', matchEnd);
+  const lineEnd = lineEndRaw >= 0 ? lineEndRaw : code.length;
+  const beforeOnLine = code.slice(lineStart, matchIdx);
+  const afterOnLine = code.slice(matchEnd, lineEnd);
+
+  // 1. Inline (?s) or (?[flags]s[flags]:) flag before the dot on the same line
+  if (/\(\?[a-z]*s[a-z]*(?:\)|:)/.test(beforeOnLine)) {
+    return true;
+  }
+
+  // 2. JS regex literal /.../s (scan forward on the same line to closing / skipping escapes and [...])
+  let inClass = false;
+  for (let i = 0; i < afterOnLine.length; i += 1) {
+    const ch = afterOnLine[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) {
+      const flagsMatch = /^([a-z]+)/.exec(afterOnLine.slice(i + 1));
+      if (flagsMatch && flagsMatch[1].includes('s')) {
+        // Confirm an unescaped opening '/' exists earlier on the line before matchIdx.
+        const prevSlash = beforeOnLine.lastIndexOf('/');
+        if (prevSlash >= 0 && beforeOnLine[prevSlash - 1] !== '\\') {
+          return true;
+        }
+      }
+      break;
+    }
+  }
+
+  // 3. Kotlin Regex(..., RegexOption.DOT_MATCHES_ALL), Java Pattern.DOTALL, or JS new RegExp(..., '...s...')
+  // Locate the nearest enclosing '(' for Regex( / Pattern.compile( / new RegExp(
+  let depth = 0;
+  let openParen = -1;
+  const searchFloor = Math.max(0, matchIdx - 260);
+  for (let p = matchIdx - 1; p >= searchFloor; p -= 1) {
+    if (code[p] === ')') depth += 1;
+    else if (code[p] === '(') {
+      if (depth === 0) {
+        openParen = p;
+        break;
+      }
+      depth -= 1;
+    }
+  }
+  if (openParen >= 0) {
+    const prefix = code.slice(Math.max(0, openParen - 32), openParen);
+    const callSlice = extractBalancedParensFrom(code, openParen);
+    if (callSlice && callSlice.length <= 600) {
+      if (/\b(?:Regex|Pattern\.compile)\s*$/.test(prefix)) {
+        if (/\b(?:DOT_MATCHES_ALL|Pattern\.DOTALL)\b/.test(callSlice)) return true;
+        if (/\(\?[a-z]*s[a-z]*(?:\)|:)/.test(callSlice.slice(0, matchIdx - openParen))) return true;
+      }
+      if (/\bRegExp\s*$/.test(prefix)) {
+        if (/,\s*['"`][a-z]*s[a-z]*['"`]\s*\)$/.test(callSlice)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isExactBlockCommentStripAtom(code, matchIdx, matchEnd) {
+  const before = code.slice(Math.max(0, matchIdx - 4), matchIdx);
+  const after = code.slice(matchEnd, Math.min(code.length, matchEnd + 4));
+  const hasEscapedOpen = before.endsWith('\\/\\*');
+  const hasEscapedClose = after.startsWith('\\*\\/');
+  const hasRawOpen = before.endsWith('/\\*');
+  const hasRawClose = after.startsWith('\\*/');
+  return (hasEscapedOpen && hasEscapedClose) || (hasRawOpen && hasRawClose);
+}
+
+function findWideSpanCrossLineRegexViolations(source) {
+  const codeOnly = stripCommentsPreserveLines(source);
+  const clsPat = buildCrossLineClassPattern();
+  const wideClassRe = new RegExp(clsPat + '(\\{\\s*(\\d+)\\s*(?:,\\s*(\\d*)\\s*)?\\})', 'g');
+  const wideDotRe = /(?<!\\)\.(\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\})/g;
+  const hits = [];
+
+  let m;
+  while ((m = wideClassRe.exec(codeOnly)) !== null) {
+    if (isWideSpanQuantifier(m[1], m[2], m[3])) {
+      hits.push(m[0]);
+    }
+  }
+  while ((m = wideDotRe.exec(codeOnly)) !== null) {
+    if (isWideSpanQuantifier(m[1], m[2], m[3]) && isDotAllRegexContext(codeOnly, m.index, m.index + m[0].length)) {
+      hits.push(m[0]);
+    }
+  }
+  return hits;
+}
+
+function findUnboundedCrossLineRegexViolations(source, relPath) {
+  const codeOnly = stripCommentsPreserveLines(source);
+  const clsPat = buildCrossLineClassPattern();
+  const unboundedClassRe = new RegExp(clsPat + '[*+]\\??', 'g');
+  const unboundedDotRe = /(?<!\\)\.[*+]\??/g;
+  const lines = codeOnly.split(/\r?\n/);
+  const violations = [];
+
+  const lineNumberAt = (idx) => codeOnly.slice(0, idx).split('\n').length;
+
+  let m;
+  while ((m = unboundedClassRe.exec(codeOnly)) !== null) {
+    const end = m.index + m[0].length;
+    if (isExactBlockCommentStripAtom(codeOnly, m.index, end)) continue;
+    const lineNo = lineNumberAt(m.index);
+    violations.push(`${relPath}:${lineNo}: ${(lines[lineNo - 1] || '').trim()}`);
+  }
+  while ((m = unboundedDotRe.exec(codeOnly)) !== null) {
+    const end = m.index + m[0].length;
+    if (isExactBlockCommentStripAtom(codeOnly, m.index, end)) continue;
+    if (!isDotAllRegexContext(codeOnly, m.index, end)) continue;
+    const lineNo = lineNumberAt(m.index);
+    violations.push(`${relPath}:${lineNo}: ${(lines[lineNo - 1] || '').trim()}`);
+  }
+  return violations;
+}
+
+test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 chars) across scripts/*.test.cjs and Android Kotlin/Java tests', () => {
   // Strict non-increasing ratchet ceiling for untouched legacy file outside WP3 scope;
-  // all other scripts/*.test.cjs (including invariants-gate.test.cjs) and ALL Android Kotlin tests must stay at 0.
+  // all other scripts/*.test.cjs (including invariants-gate.test.cjs) and ALL Android Kotlin/Java tests must stay at 0.
   const LEGACY_WIDE_SPAN_CEILING = {
     'scripts/bubble-detector.test.cjs': 4,
   };
@@ -1579,22 +1830,14 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
     path.join(REPO_ROOT, 'android/app/src/testStandard'),
     path.join(REPO_ROOT, 'android/app/src/testEink'),
   ];
-  const kotlinTests = androidTestDirs.flatMap((dir) => listSourceFilesRecursive(dir, ['.kt']));
-  assert.ok(kotlinTests.length > 0, 'expected Android Kotlin unit tests to scan');
+  const androidTests = androidTestDirs.flatMap((dir) => listSourceFilesRecursive(dir, ['.kt', '.java']));
+  assert.ok(androidTests.some((f) => f.endsWith('.kt')), 'expected Android Kotlin unit tests to scan');
+  assert.ok(androidTests.some((f) => f.endsWith('.java')), 'expected Android Java unit tests to scan');
 
   const violations = [];
-  for (const absPath of [...scriptTests, ...kotlinTests]) {
+  for (const absPath of [...scriptTests, ...androidTests]) {
     const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
-    const codeOnly = stripCLikeComments(fs.readFileSync(absPath, 'utf8'));
-    wideSpanBoundedRe.lastIndex = 0;
-    const hits = [];
-    let m;
-    while ((m = wideSpanBoundedRe.exec(codeOnly)) !== null) {
-      const upper = Number(m[1]);
-      if (upper >= 300) {
-        hits.push(m[0]);
-      }
-    }
+    const hits = findWideSpanCrossLineRegexViolations(fs.readFileSync(absPath, 'utf8'));
     const ceiling = Object.prototype.hasOwnProperty.call(LEGACY_WIDE_SPAN_CEILING, rel)
       ? LEGACY_WIDE_SPAN_CEILING[rel]
       : 0;
@@ -1609,11 +1852,7 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
   );
 
   // Also ensure invariants-gate.test.cjs and AndroidInvariantsGateTest.kt never introduce unbounded multi-line source regexes
-  // (excluding comment-stripping /*...*/).
-  const unboundedDotAllRe = new RegExp(
-    dotAllToken.replace(/[[\]\\]/g, '\\$&') + '[*+]\\??',
-    'g'
-  );
+  // (scanned on comment-stripped code; exempts ONLY the exact per-match C-block-comment stripping idiom).
   const gateFiles = [
     path.join(REPO_ROOT, 'scripts/invariants-gate.test.cjs'),
     path.join(REPO_ROOT, 'android/app/src/test/java/io/github/xjogger/fakekomga115/reader/AndroidInvariantsGateTest.kt'),
@@ -1621,20 +1860,106 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
   const unboundedViolations = [];
   for (const absPath of gateFiles) {
     const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
-    const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      // Allow standard C-style comment stripping regexes: /\*...\*/
-      if (/\\\*.*\\\*/.test(line)) continue;
-      if (unboundedDotAllRe.test(line)) {
-        unboundedViolations.push(`${rel}:${i + 1}: ${line.trim()}`);
-      }
-      unboundedDotAllRe.lastIndex = 0;
-    }
+    unboundedViolations.push(...findUnboundedCrossLineRegexViolations(fs.readFileSync(absPath, 'utf8'), rel));
   }
   assert.deepEqual(
     unboundedViolations,
     [],
     `Gate files must not use unbounded multi-line source regexes; use behavioral tests or scoped assertions:\n${unboundedViolations.join('\n')}`
   );
+});
+
+test('invariant: WP3 cross-line regex discipline detector catches all wildcards, quantifiers, dotAll flags, and same-line bypasses while ignoring comments', () => {
+  const mk = (...parts) => parts.join('');
+  // 1. All 5 cross-line character class wildcards + {m,n} (>=300), {m,} unbounded, {n} (>=300)
+  const sampleWide = [
+    mk('const a = /foo[\\', 's\\', 'S]{0,300}bar/;'),
+    mk('const b = /foo[\\', 'S\\', 's]{1,500}bar/;'),
+    mk('const c = /foo[\\', 'd\\', 'D]{0,}bar/;'),
+    mk('const d = /foo[\\', 'w\\', 'W]{300}bar/;'),
+    mk('const e = /foo[', '^]{10,}bar/;'),
+    mk('const f = /(?s)foo.', '{0,350}bar/;'),
+    mk('const g = /foo.', '{300}bar/gs;'),
+    mk('val h = Regex("foo.', '{5,}bar", RegexOption.DOT_MATCHES_ALL)'),
+    mk("const j = new RegExp('foo.", "{0,400}bar', 'is');"),
+    // Allowed: < 300 bounded or non-dotAll single-line dot
+    mk('const ok1 = /foo[\\', 's\\', 'S]{0,299}bar/;'),
+    'const ok2 = /foo.{0,500}bar/g;',
+    mk('// comment [\\', 's\\', 'S]{0,900} ignored'),
+    mk('/* block [\\', 's\\', 'S]{500} ignored */'),
+  ].join('\n');
+  const wideHits = findWideSpanCrossLineRegexViolations(sampleWide);
+  assert.equal(wideHits.length, 9, `expected exactly 9 wide-span hits, got ${JSON.stringify(wideHits)}`);
+
+  // 2. Unbounded checks: ignore comments, allow exact C-block-comment strip idiom, catch same-line second regex & dotAll .*
+  const sampleUnbounded = [
+    mk('// [\\', 's\\', 'S]* in comment must NOT fail'),
+    mk('/* [\\', 'S\\', 's]+ in block comment must NOT fail */'),
+    mk('const stripOk = src.replace(/\\/\\*[\\', 's\\', 'S]*?\\*\\//g, "");'),
+    mk('const sameLineBypass = /\\/\\*[\\', 's\\', 'S]*?\\*\\//; const evil = /a[\\', 's\\', 'S]*b/;'),
+    mk('const evil2 = /a[\\', 'd\\', 'D]+b/;'),
+    mk('const evil3 = /a[', '^]*b/;'),
+    mk('const evil4 = /foo.', '*bar/s;'),
+    mk('val evil5 = Regex("foo.', '+bar", RegexOption.DOT_MATCHES_ALL)'),
+    mk('const evil6 = /(?s)foo.', '*?bar/;'),
+    'const singleLineOk = /foo.*bar/g;',
+  ].join('\n');
+  const unbHits = findUnboundedCrossLineRegexViolations(sampleUnbounded, 'synthetic.test.cjs');
+  assert.equal(unbHits.length, 6, `expected exactly 6 unbounded hits, got ${JSON.stringify(unbHits)}`);
+  assert.match(unbHits[0], /synthetic\.test\.cjs:4:/, 'same-line bypass after /*...*/ must be caught');
+});
+
+test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-tolerance ratchet contracts and docs alignment', () => {
+  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const sec613 = extractMarkdownSection(invariantsDoc, '6.13');
+  assert.match(sec613, /pre-push/);
+  assert.match(sec613, /core\.quotePath=false/);
+  assert.match(sec613, /--untracked-files=normal/);
+
+  const sec614 = extractMarkdownSection(invariantsDoc, '6.14');
+  assert.match(sec614, /known_limitations\.json/);
+  assert.match(sec614, /zero_tolerance/);
+  assert.match(sec614, /--tighten-ratchet/);
+
+  const testYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/test.yml'), 'utf8');
+  assert.match(testYml, /python3 scripts\/privacy-history-scan\.py --working-tree/);
+  assert.equal(/^\s*schedule\s*:/m.test(testYml), false, 'test.yml must not declare schedule/cron triggers');
+
+  const gatesPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/compute-required-gates.py'), 'utf8');
+  assert.match(gatesPy, /python3 scripts\/privacy-history-scan\.py --working-tree/);
+  assert.match(gatesPy, /"--no-renames",\s*"-z",\s*"--name-only"/);
+
+  const privacyPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/privacy-history-scan.py'), 'utf8');
+  assert.match(privacyPy, /"-c",\s*"core\.quotePath=false"/);
+  assert.match(privacyPy, /def decode_bytes_for_scan\(/);
+  const binExtStart = privacyPy.indexOf('BINARY_EXTENSIONS');
+  assert.ok(binExtStart >= 0);
+  const binExtBlock = extractBalancedDelimited(privacyPy, privacyPy.indexOf('{', binExtStart), '{', '}');
+  assert.ok(binExtBlock, 'BINARY_EXTENSIONS set block must be balanced');
+  assert.equal(/"\.db"|"\.sqlite"|"\.sqlite3"/.test(binExtBlock), false, 'SQLite DB extensions must NOT be skipped in BINARY_EXTENSIONS');
+
+  const prePush = fs.readFileSync(path.join(REPO_ROOT, 'scripts/git-hooks/pre-push'), 'utf8');
+  assert.match(prePush, /" "\.join\(sys\.argv\[1\]\.split\(\)\)/);
+
+  const goRaceSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/go-test-race.sh'), 'utf8');
+  assert.match(goRaceSh, /status --porcelain --untracked-files=normal/);
+
+  const suiteSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/verify-real-bubble-suite.sh'), 'utf8');
+  assert.match(suiteSh, /validate_record_receipt_preconditions/);
+  assert.match(suiteSh, /status --porcelain --untracked-files=normal/);
+
+  const ratchetPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/lib/real_bubble_ratchet.py'), 'utf8');
+  for (const ztToken of [
+    '"page_crash"',
+    '"worker_crash"',
+    '"circuit_breaker"',
+    '"same_page_refetch"',
+    '"static_asset_refetch"',
+    '"conflicts_skipped"',
+    '"mode_a_menu"',
+    '"mode_b_menu"',
+  ]) {
+    assert.ok(ratchetPy.includes(ztToken), `real_bubble_ratchet.py must guard zero-tolerance category ${ztToken}`);
+  }
+  assert.match(ratchetPy, /if tighten and ev\.passed and ev\.tightenable_entries/);
 });
