@@ -24,6 +24,9 @@ import (
 )
 
 func main() {
+	if isWatchAgentInvocation(os.Args, os.Getenv) {
+		os.Exit(runWatchAgent(watchAgentArgs(os.Args), os.Getenv))
+	}
 	var (
 		host        = flag.String("host", envOr("FK115_HOST", "0.0.0.0"), "listen host")
 		port        = flag.Int("port", envInt("FK115_PORT", 25600), "listen port")

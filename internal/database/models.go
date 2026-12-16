@@ -208,6 +208,7 @@ type Library struct {
 	WebDAVAccountName         string       `json:"webdavAccountName,omitempty"`
 	RootPath                  string       `json:"rootPath,omitempty"`
 	Enabled                   bool         `json:"enabled"`
+	WatchEnabled              bool         `json:"watchEnabled"`
 	OneShot                   bool         `json:"oneShot"`
 	OneshotsDirectory         string       `json:"oneshotsDirectory"`
 	UnionParentID             string       `json:"unionParentId,omitempty"`

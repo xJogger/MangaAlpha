@@ -1,0 +1,260 @@
+package httpserver
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/cd2watch"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/fswatch"
+	"github.com/xJogger/fake-komga-115/internal/ingest"
+	"github.com/xJogger/fake-komga-115/internal/localfs"
+)
+
+func TestAdminLocalFSProbeAndLibraryWatchEnabled(t *testing.T) {
+	t.Parallel()
+	srv, store, coord, _, handler, adminKey, readerKey := setupAgentIngestFixture(t, ingest.Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 20 * time.Millisecond,
+	})
+	fsMgr := fswatch.NewManager(store, coord, nil, fswatch.ManagerOptions{})
+	t.Cleanup(fsMgr.Close)
+	srv.WithFSWatch(fsMgr)
+
+	// Non-admin user must receive 403 Forbidden.
+	rec := doIngestHTTP(t, handler, readerKey, http.MethodPost, "/admin/api/localfs/probe", `{"path":"."}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin probe status=%d, want 403", rec.Code)
+	}
+
+	// Admin probes real temp dir.
+	rootDir := t.TempDir()
+	bodyBytes, _ := json.Marshal(map[string]any{"path": rootDir})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPost, "/admin/api/localfs/probe", string(bodyBytes))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin probe status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var probeRes localfs.MountProbeResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &probeRes); err != nil {
+		t.Fatalf("unmarshal probe result: %v", err)
+	}
+	if probeRes.ResolvedRoot == "" {
+		t.Fatalf("expected ResolvedRoot in probe result: %+v", probeRes)
+	}
+
+	// Creating 115 library with watchEnabled=true must fail with 400.
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPost, "/admin/api/libraries",
+		`{"name":"Cloud","providerType":"115","rootCid":"100","watchEnabled":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("115 library watchEnabled=true status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// Creating local library with watchEnabled toggled according to host probe support.
+	createPayload, _ := json.Marshal(map[string]any{
+		"name":         "LocalWatchLib",
+		"providerType": "local",
+		"rootPath":     rootDir,
+		"watchEnabled": probeRes.WatchSupported,
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPost, "/admin/api/libraries", string(createPayload))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create local library status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created database.Library
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal created library: %v", err)
+	}
+	if created.WatchEnabled != probeRes.WatchSupported {
+		t.Fatalf("created.WatchEnabled=%v, want %v", created.WatchEnabled, probeRes.WatchSupported)
+	}
+
+	// Toggle watchEnabled off via PUT /admin/api/libraries/{id}.
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/libraries/"+created.ID, `{"watchEnabled":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update watchEnabled=false status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var updated libraryUpdateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("unmarshal updated library: %v", err)
+	}
+	if updated.WatchEnabled {
+		t.Fatal("expected watchEnabled=false after PUT update")
+	}
+
+	// On Linux/Windows local temp dir (when supported), toggling back on succeeds.
+	if probeRes.WatchSupported && runtime.GOOS != "darwin" {
+		rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/libraries/"+created.ID, `{"watchEnabled":true}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("update watchEnabled=true status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAdminCD2WatchEndpointsTokenSeparationAndTestProxyGuard(t *testing.T) {
+	t.Parallel()
+	srv, store, coord, _, handler, adminKey, readerKey := setupAgentIngestFixture(t, ingest.Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 20 * time.Millisecond,
+	})
+	cd2Sub := cd2watch.NewSubscriber(store, coord, nil, cd2watch.SubscriberOptions{
+		ReconnectBackoffs: []time.Duration{50 * time.Millisecond},
+	})
+	t.Cleanup(cd2Sub.Close)
+	srv.WithCD2Watch(cd2Sub)
+
+	const secretToken = "cd2-api-secret-xyz"
+	mockCD2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secretToken {
+			w.Header().Set("Grpc-Status", "16")
+			w.Header().Set("Grpc-Message", "bad token")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/grpc-web+proto")
+		switch r.URL.Path {
+		case "/clouddrive.CloudDriveFileSrv/GetSystemInfo":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cd2watch.EncodeGRPCWebFrame(cd2watch.EncodeSystemInfo(cd2watch.CloudDriveSystemInfo{
+				IsLogin: true, UserName: "cd2admin", SystemReady: true, SystemMessage: "ok",
+			})))
+			_, _ = w.Write(cd2watch.EncodeGRPCWebTrailers(map[string]string{"grpc-status": "0"}))
+		case "/clouddrive.CloudDriveFileSrv/GetMountPoints":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cd2watch.EncodeGRPCWebFrame(cd2watch.EncodeMountPointsResult([]cd2watch.MountPoint{
+				{MountPoint: "/CloudNAS/115", SourceDir: "/115/Manga", IsMounted: true, Name: "115"},
+			})))
+			_, _ = w.Write(cd2watch.EncodeGRPCWebTrailers(map[string]string{"grpc-status": "0"}))
+		default:
+			w.WriteHeader(http.StatusOK)
+			<-r.Context().Done()
+		}
+	}))
+	defer mockCD2.Close()
+
+	// Non-admin user must get 403 on all cd2-watch endpoints.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/admin/api/cd2-watch", ""},
+		{http.MethodPut, "/admin/api/cd2-watch", `{"enabled":false}`},
+		{http.MethodPost, "/admin/api/cd2-watch/test", `{"baseUrl":"http://127.0.0.1:19798"}`},
+	} {
+		rec := doIngestHTTP(t, handler, readerKey, tc.method, tc.path, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("non-admin %s %s status=%d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Create one physical 115 library and one union library.
+	ctx := t.Context()
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-phys-115", Name: "115 Phys", ProviderType: database.Provider115, RootCID: "1234", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionTarget", true, []string{"lib-phys-115"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mapping directly to union library MUST be rejected with 400.
+	badMappingBody, _ := json.Marshal(map[string]any{
+		"enabled": false,
+		"baseUrl": mockCD2.URL,
+		"mappings": []map[string]string{
+			{"cd2Prefix": "/115/Manga", "libraryId": unionLib.ID},
+		},
+	})
+	rec := doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(badMappingBody))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("union mapping status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// Save valid config + token.
+	putBody, _ := json.Marshal(map[string]any{
+		"enabled": false,
+		"baseUrl": mockCD2.URL,
+		"token":   secretToken,
+		"mappings": []map[string]string{
+			{"cd2Prefix": "/115/Manga", "libraryId": "lib-phys-115"},
+		},
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(putBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /admin/api/cd2-watch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), secretToken) {
+		t.Fatalf("PUT response leaked secret token: %s", rec.Body.String())
+	}
+
+	// GET /admin/api/cd2-watch returns hasToken=true without leaking plaintext.
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodGet, "/admin/api/cd2-watch", "")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), secretToken) {
+		t.Fatalf("GET /admin/api/cd2-watch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var gotCfg cd2WatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotCfg); err != nil {
+		t.Fatalf("unmarshal cd2-watch: %v", err)
+	}
+	if !gotCfg.HasToken || gotCfg.BaseURL != mockCD2.URL || len(gotCfg.Mappings) != 1 {
+		t.Fatalf("unexpected GET cd2-watch payload: %+v", gotCfg)
+	}
+
+	// GET /admin/api/settings must NEVER leak cd2_watch_token_secret or token value.
+	settingsRec := doIngestHTTP(t, handler, adminKey, http.MethodGet, "/admin/api/settings", "")
+	if settingsRec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/api/settings status=%d", settingsRec.Code)
+	}
+	if strings.Contains(settingsRec.Body.String(), secretToken) ||
+		strings.Contains(settingsRec.Body.String(), database.SettingCD2WatchTokenSecret) {
+		t.Fatalf("GET /admin/api/settings leaked CD2 token secret: %s", settingsRec.Body.String())
+	}
+
+	// POST /admin/api/cd2-watch/test reuses stored token for same host and returns systemInfo + mountPoints.
+	testBody, _ := json.Marshal(map[string]any{"baseUrl": mockCD2.URL})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPost, "/admin/api/cd2-watch/test", string(testBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/api/cd2-watch/test status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var testResp struct {
+		Status      string                        `json:"status"`
+		SystemInfo  cd2watch.CloudDriveSystemInfo `json:"systemInfo"`
+		MountPoints []cd2watch.MountPoint         `json:"mountPoints"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &testResp); err != nil {
+		t.Fatalf("unmarshal test response: %v", err)
+	}
+	if testResp.Status != "ok" || !testResp.SystemInfo.IsLogin || testResp.SystemInfo.UserName != "cd2admin" || len(testResp.MountPoints) != 1 {
+		t.Fatalf("unexpected CD2 test response: %+v", testResp)
+	}
+
+	// Changing host without supplying token must return 400 TOKEN_REQUIRED (prevents credential exfiltration).
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPost, "/admin/api/cd2-watch/test",
+		`{"baseUrl":"http://127.0.0.1:19999"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "TOKEN_REQUIRED") {
+		t.Fatalf("changed host test status=%d body=%s, want 400 TOKEN_REQUIRED", rec.Code, rec.Body.String())
+	}
+
+	// Explicit clearToken=true removes the secret token.
+	clearBody, _ := json.Marshal(map[string]any{
+		"enabled":    false,
+		"baseUrl":    mockCD2.URL,
+		"clearToken": true,
+		"mappings":   []map[string]string{},
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(clearBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clearToken PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotCfg); err != nil {
+		t.Fatal(err)
+	}
+	if gotCfg.HasToken {
+		t.Fatal("expected hasToken=false after clearToken=true")
+	}
+}

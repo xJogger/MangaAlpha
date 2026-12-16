@@ -22,10 +22,12 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/buildinfo"
 	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/cd2watch"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
+	"github.com/xJogger/fake-komga-115/internal/fswatch"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
@@ -81,6 +83,8 @@ type App struct {
 	store      *database.Store
 	scanner    *scanner.Manager
 	ingest     *ingest.Coordinator
+	fsWatch    *fswatch.Manager
+	cd2Watch   *cd2watch.Subscriber
 	pipelines  *pipeline.Manager
 	thumbs     *thumbnail.Service
 	covers     *thumbnail.BatchManager
@@ -339,6 +343,12 @@ func New(ctx context.Context, options Options) (*App, error) {
 		store, client, webdavManager, scanManager, options.Logger,
 	)
 	ingestCoordinator.SetScraper(metadataManager)
+	fsWatchManager := fswatch.NewManager(
+		store, ingestCoordinator, options.Logger, fswatch.ManagerOptions{},
+	)
+	cd2WatchSubscriber := cd2watch.NewSubscriber(
+		store, ingestCoordinator, options.Logger, cd2watch.SubscriberOptions{},
+	)
 	updaterService := updater.NewService(store, options.Logger)
 	updaterService.SetDataDir(dataDir)
 	feedbackService := feedback.NewService(feedback.Options{
@@ -361,7 +371,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService)
+	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -380,7 +390,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
 	a := &App{
-		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, pipelines: pipelineManager,
+		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, fsWatch: fsWatchManager, cd2Watch: cd2WatchSubscriber, pipelines: pipelineManager,
 		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
 		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		publicCov: publicCoverFetcher, Kobo: koboService,
@@ -680,6 +690,12 @@ func (a *App) Start() (<-chan error, error) {
 		}
 		bgWG.Wait()
 	}()
+	if a.fsWatch != nil {
+		a.fsWatch.Start(ctx)
+	}
+	if a.cd2Watch != nil {
+		a.cd2Watch.Start()
+	}
 	go a.serveHTTP(inst, listener)
 	return errCh, nil
 }
@@ -818,6 +834,12 @@ func (a *App) closeResources() error {
 	}
 	if a.warmDone != nil {
 		<-a.warmDone
+	}
+	if a.fsWatch != nil {
+		a.fsWatch.Close()
+	}
+	if a.cd2Watch != nil {
+		a.cd2Watch.Close()
 	}
 	if a.pipelines != nil {
 		a.pipelines.Close()

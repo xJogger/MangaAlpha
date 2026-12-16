@@ -81,6 +81,6 @@ VOLUME ["/data"]
 USER fakekomga
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-  CMD wget -qO- "http://127.0.0.1:${FK115_PORT:-25600}/health" >/dev/null || exit 1
+  CMD if [ "$FK115_MODE" = "watch-agent" ]; then fake-komga-115 watch-agent --healthcheck; else wget -qO- "http://127.0.0.1:${FK115_PORT:-25600}/health" >/dev/null; fi || exit 1
 
 ENTRYPOINT ["fake-komga-115"]

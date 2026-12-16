@@ -23,17 +23,109 @@ func (c *Coordinator) collectScopedDirs(
 	ctx context.Context,
 	entry *pendingEntry,
 	isFinalAttempt bool,
-) (dirs []database.ScopedRefreshDir, notReady bool, notReadyReason string, err error) {
+) (dirs []database.ScopedRefreshDir, notReady bool, makingProgress bool, notReadyReason string, err error) {
 	switch entry.library.EffectiveProvider() {
 	case database.ProviderLocal:
-		dirs, err = c.collectLocalDirs(ctx, entry)
-		return dirs, false, "", err
+		return c.collectLocalDirs(ctx, entry)
 	case database.ProviderWebDAV:
 		dirs, err = c.collectWebDAVDirs(ctx, entry)
-		return dirs, false, "", err
+		return dirs, false, false, "", err
 	default:
-		return c.collect115Dirs(ctx, entry, isFinalAttempt)
+		dirs, notReady, notReadyReason, err = c.collect115Dirs(ctx, entry, isFinalAttempt)
+		return dirs, notReady, false, notReadyReason, err
 	}
+}
+
+// readLocalIngestFS bounds concurrent local filesystem calls and enforces a per-call timeout
+// so a hung mount or failing disk cannot stall the single-worker ingest Coordinator or App.Close().
+func readLocalIngestFS[T any](ctx context.Context, slot chan struct{}, timeout time.Duration, read func() (T, error)) (T, error) {
+	var zero T
+	opCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		opCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	select {
+	case slot <- struct{}{}:
+	case <-opCtx.Done():
+		return zero, opCtx.Err()
+	}
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-slot }()
+		if err := opCtx.Err(); err != nil {
+			done <- result{err: err}
+			return
+		}
+		value, err := read()
+		done <- result{value, err}
+	}()
+	select {
+	case <-opCtx.Done():
+		return zero, opCtx.Err()
+	case res := <-done:
+		if err := opCtx.Err(); err != nil {
+			return zero, err
+		}
+		return res.value, res.err
+	}
+}
+
+func (c *Coordinator) callLocalCleanRoot(ctx context.Context, raw string) (string, error) {
+	fn := c.localCleanRootFn
+	if fn == nil {
+		fn = localfs.CleanRoot
+	}
+	return readLocalIngestFS(ctx, c.localIOSlot, c.localIOTimeout, func() (string, error) {
+		return fn(raw)
+	})
+}
+
+func (c *Coordinator) callLocalEvalSymlinks(ctx context.Context, target string) (string, error) {
+	fn := c.localEvalSymlinksFn
+	if fn == nil {
+		fn = filepath.EvalSymlinks
+	}
+	return readLocalIngestFS(ctx, c.localIOSlot, c.localIOTimeout, func() (string, error) {
+		return fn(target)
+	})
+}
+
+type localStatInfo struct {
+	isDir   bool
+	modTime time.Time
+}
+
+func (c *Coordinator) callLocalStat(ctx context.Context, target string) (localStatInfo, error) {
+	return readLocalIngestFS(ctx, c.localIOSlot, c.localIOTimeout, func() (localStatInfo, error) {
+		if c.localStatFn != nil {
+			info, err := c.localStatFn(target)
+			if err != nil {
+				return localStatInfo{}, err
+			}
+			return localStatInfo{isDir: info.IsDir(), modTime: info.ModTime().UTC()}, nil
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			return localStatInfo{}, err
+		}
+		return localStatInfo{isDir: info.IsDir(), modTime: info.ModTime().UTC()}, nil
+	})
+}
+
+func (c *Coordinator) callLocalListDirectory(ctx context.Context, rootPath, relDir string) ([]localfs.Entry, error) {
+	fn := c.localListDirFn
+	if fn == nil {
+		fn = localfs.ListDirectory
+	}
+	return readLocalIngestFS(ctx, c.localIOSlot, c.localIOTimeout, func() ([]localfs.Entry, error) {
+		return fn(rootPath, relDir)
+	})
 }
 
 func (c *Coordinator) libraryBookCount(ctx context.Context, libraryID string) (int64, error) {
@@ -196,14 +288,17 @@ func relDirDepth(relDir string) int {
 	return strings.Count(relDir, "/") + 1
 }
 
-func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, error) {
+func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, bool, bool, string, error) {
 	lib := entry.library
-	rootClean, err := localfs.CleanRoot(lib.RootPath)
+	rootClean, err := c.callLocalCleanRoot(ctx, lib.RootPath)
 	if err != nil {
-		return nil, fmt.Errorf("local library root: %w", err)
+		return nil, false, false, "", fmt.Errorf("local library root: %w", err)
 	}
-	rootResolved, rErr := filepath.EvalSymlinks(rootClean)
+	rootResolved, rErr := c.callLocalEvalSymlinks(ctx, rootClean)
 	if rErr != nil || rootResolved == "" {
+		if ctx.Err() != nil {
+			return nil, false, false, "", ctx.Err()
+		}
 		rootResolved = rootClean
 	}
 	rootName := path.Base(strings.ReplaceAll(rootClean, "\\", "/"))
@@ -220,16 +315,23 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
 		fullTarget, err := localfs.ResolveSafePath(rootClean, relDir)
 		if err != nil {
-			return nil, ErrPathOutsideLibrary
+			return nil, false, false, "", ErrPathOutsideLibrary
 		}
-		info, statErr := os.Stat(fullTarget)
-		if statErr == nil && !info.IsDir() {
+		info, statErr := c.callLocalStat(ctx, fullTarget)
+		if statErr != nil && (errors.Is(statErr, context.DeadlineExceeded) || errors.Is(statErr, context.Canceled)) {
+			return nil, false, false, "", fmt.Errorf("stat local %s: %w", relDir, statErr)
+		}
+		if statErr == nil && !info.isDir {
 			relDir = path.Dir(relDir)
 		} else if errors.Is(statErr, fs.ErrNotExist) && isComic(path.Base(relDir)) {
 			parentRel := path.Dir(relDir)
 			parentFull, pErr := localfs.ResolveSafePath(rootClean, parentRel)
 			if pErr == nil {
-				if pInfo, pStatErr := os.Stat(parentFull); pStatErr == nil && pInfo.IsDir() {
+				pInfo, pStatErr := c.callLocalStat(ctx, parentFull)
+				if pStatErr != nil && (errors.Is(pStatErr, context.DeadlineExceeded) || errors.Is(pStatErr, context.Canceled)) {
+					return nil, false, false, "", fmt.Errorf("stat local %s: %w", parentRel, pStatErr)
+				}
+				if pStatErr == nil && pInfo.isDir {
 					relDir = parentRel
 				}
 			}
@@ -237,7 +339,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	}
 
 	probeLocalRootNonEmpty := func() error {
-		rootEntries, err := localfs.ListDirectory(rootClean, ".")
+		rootEntries, err := c.callLocalListDirectory(ctx, rootClean, ".")
 		if err != nil {
 			return fmt.Errorf("probe local library root: %w", err)
 		}
@@ -253,35 +355,35 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		return nil
 	}
 
-	entries, err := localfs.ListDirectory(rootClean, relDir)
+	entries, err := c.callLocalListDirectory(ctx, rootClean, relDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive, false)
 			if qErr != nil {
-				return nil, qErr
+				return nil, false, false, "", qErr
 			}
 			if len(existingParents) == 0 {
-				return nil, nil
+				return nil, false, false, "", nil
 			}
 			// Mountpoint protection: MUST verify library root is reachable and non-empty before clearing!
 			if err := probeLocalRootNonEmpty(); err != nil {
-				return nil, err
+				return nil, false, false, "", err
 			}
 			dirs := make([]database.ScopedRefreshDir, 0, len(existingParents))
 			for _, pcid := range existingParents {
 				dirs = append(dirs, makeEmptyLocalScopedDir(rootName, pcid))
 			}
-			return dirs, nil
+			return dirs, false, false, "", nil
 		}
-		return nil, fmt.Errorf("list local %s: %w", relDir, err)
+		return nil, false, false, "", fmt.Errorf("list local %s: %w", relDir, err)
 	}
 	if relDir == "." && len(entries) == 0 {
 		existingBooks, err := c.libraryBookCount(ctx, lib.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, false, "", err
 		}
 		if existingBooks > 0 {
-			return nil, fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
+			return nil, false, false, "", fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
 		}
 	}
 
@@ -300,11 +402,15 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	startMod := c.nowFn()
 	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
 		if fullPath, pErr := localfs.ResolveSafePath(rootClean, relDir); pErr == nil {
-			if info, sErr := os.Stat(fullPath); sErr == nil {
-				startMod = info.ModTime().UTC()
+			if info, sErr := c.callLocalStat(ctx, fullPath); sErr == nil {
+				startMod = info.modTime
+			} else if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
+				return nil, false, false, "", fmt.Errorf("stat local %s: %w", relDir, sErr)
 			}
-			if resolved, eErr := filepath.EvalSymlinks(fullPath); eErr == nil && resolved != "" {
+			if resolved, eErr := c.callLocalEvalSymlinks(ctx, fullPath); eErr == nil && resolved != "" {
 				startReal = resolved
+			} else if errors.Is(eErr, context.DeadlineExceeded) || errors.Is(eErr, context.Canceled) {
+				return nil, false, false, "", fmt.Errorf("resolve local %s: %w", relDir, eErr)
 			} else {
 				startReal = fullPath
 			}
@@ -322,10 +428,11 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	visitedRel := make(map[string]struct{})
 	var out []database.ScopedRefreshDir
 	truncated := false
+	currentSnap := make(map[string]localFileStat)
 
 	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, false, "", err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -333,12 +440,12 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		curEntries := cur.entries
 		if curEntries == nil {
 			var lErr error
-			curEntries, lErr = localfs.ListDirectory(rootClean, cur.relDir)
+			curEntries, lErr = c.callLocalListDirectory(ctx, rootClean, cur.relDir)
 			if lErr != nil {
 				if errors.Is(lErr, fs.ErrNotExist) {
 					continue
 				}
-				return nil, fmt.Errorf("list local %s: %w", cur.relDir, lErr)
+				return nil, false, false, "", fmt.Errorf("list local %s: %w", cur.relDir, lErr)
 			}
 		}
 
@@ -370,7 +477,14 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 				}
 				continue
 			}
+			if isTempDownloadFile(e.Name) {
+				continue
+			}
 			if isComic(e.Name) {
+				currentSnap[e.RelPath] = localFileStat{
+					size:    e.Size,
+					modTime: e.ModifiedAt,
+				}
 				comics = append(comics, database.ScopedRefreshFile{
 					FileID:         e.RelPath,
 					Name:           e.Name,
@@ -399,6 +513,32 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		truncated = true
 	}
 
+	// Zero-unpack active-write deferral for watch-triggered local refreshes:
+	// if any comic archive is still 0 bytes or growing relative to the previous snapshot,
+	// defer without incrementing failure retryCount (capped by MaxActiveWriteWait = 30m).
+	if entry.watchTriggered && entry.action != ActionDelete {
+		deferReason := ""
+		for relPath, curStat := range currentSnap {
+			if curStat.size == 0 {
+				deferReason = "local comic file is still empty (size=0); deferring"
+				break
+			}
+			if prev, seen := entry.localFileSnap[relPath]; seen {
+				if curStat.size != prev.size || !curStat.modTime.Equal(prev.modTime) {
+					deferReason = "local comic file is still growing; deferring"
+					break
+				}
+			}
+		}
+		entry.localFileSnap = currentSnap
+		if deferReason != "" {
+			if c.nowFn().Sub(entry.firstSeen) < c.maxActiveWriteWait {
+				return nil, true, true, deferReason, nil
+			}
+			return nil, true, false, deferReason + " (max active-write wait exceeded)", nil
+		}
+	}
+
 	// On recursive refresh, only remove previously indexed child directories when traversal
 	// completed without hitting MaxRecursiveDirs; otherwise unvisited live directories could be wiped.
 	if entry.recursive && !truncated {
@@ -411,7 +551,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 			}
 		}
 	}
-	return out, nil
+	return out, false, false, "", nil
 }
 
 func makeEmptyLocalScopedDir(rootName, relDir string) database.ScopedRefreshDir {
@@ -893,6 +1033,31 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 	}
 
 	return out, notReady, strings.Join(notReadyReasons, "; "), nil
+}
+
+var tempDownloadSuffixes = []string{
+	".baiduyun.p.downloading",
+	".syncthing.tmp",
+	".crdownload",
+	".downloading",
+	".filepart",
+	".part",
+	".tmp",
+	".!qb",
+	".aria2",
+}
+
+func isTempDownloadFile(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, suffix := range tempDownloadSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // isComic mirrors scanner.isComic to ensure identical archive file selection.

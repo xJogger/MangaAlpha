@@ -121,6 +121,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 
 		// Local & WebDAV storage sources
 		ar.Get("/local/folders", s.listLocalFolders)
+		s.registerWatchAdminRoutes(ar)
 		ar.Get("/webdav-accounts", s.listWebDAVAccounts)
 		ar.Post("/webdav-accounts", s.createWebDAVAccount)
 		ar.Put("/webdav-accounts/{accountID}", s.updateWebDAVAccount)
@@ -641,6 +642,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		WebDAVAccountID   string   `json:"webdavAccountId"`
 		RootPath          string   `json:"rootPath"`
 		Enabled           *bool    `json:"enabled"`
+		WatchEnabled      bool     `json:"watchEnabled"`
 		OneShot           bool     `json:"oneShot"`
 		OneshotsDirectory string   `json:"oneshotsDirectory"`
 		MemberLibraryIDs  []string `json:"memberLibraryIds"`
@@ -706,6 +708,10 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "INVALID_LOCAL_PATH", err.Error())
 			return
 		}
+		if status, code, msg, ok := s.validateLibraryWatchEnabled(database.ProviderLocal, cleanRoot, request.WatchEnabled); !ok {
+			writeError(w, status, code, msg)
+			return
+		}
 		locator := "local:" + cleanRoot
 		item = database.Library{
 			ID:           id.Library(locator),
@@ -714,6 +720,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			RootCID:      locator,
 			RootPath:     cleanRoot,
 			Enabled:      enabled,
+			WatchEnabled: request.WatchEnabled,
 			OneShot:      request.OneShot,
 		}
 	case database.ProviderWebDAV:
@@ -743,6 +750,11 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if request.WatchEnabled && provider != database.ProviderLocal {
+		status, code, msg, _ := s.validateLibraryWatchEnabled(provider, "", true)
+		writeError(w, status, code, msg)
+		return
+	}
 	item.OneshotsDirectory = strings.TrimSpace(request.OneshotsDirectory)
 
 	var existing int
@@ -763,6 +775,9 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item, _ = s.store.Library(r.Context(), item.ID)
+	if item.WatchEnabled && item.Enabled {
+		s.syncFSWatchAsync()
+	}
 	writeJSON(w, 201, item)
 }
 
@@ -787,6 +802,7 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Name              *string   `json:"name"`
 		Enabled           *bool     `json:"enabled"`
+		WatchEnabled      *bool     `json:"watchEnabled"`
 		OneShot           *bool     `json:"oneShot"`
 		OneshotsDirectory *string   `json:"oneshotsDirectory"`
 		MemberLibraryIDs  *[]string `json:"memberLibraryIds"`
@@ -798,11 +814,16 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 	if request.MemberLibraryIDs != nil {
 		memberIDs = *request.MemberLibraryIDs
 	}
-	s.saveLibraryUpdate(w, r, item, request.Name, request.Enabled, request.OneShot, request.OneshotsDirectory, memberIDs)
+	s.saveLibraryUpdateWithWatch(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, memberIDs)
 }
 
 func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item database.Library,
 	name *string, enabled, oneShot *bool, directory *string, memberIDs []string) {
+	s.saveLibraryUpdateWithWatch(w, r, item, name, enabled, nil, oneShot, directory, memberIDs)
+}
+
+func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Request, item database.Library,
+	name *string, enabled, watchEnabled, oneShot *bool, directory *string, memberIDs []string) {
 	ctx := r.Context()
 	isUnion := item.EffectiveProvider() == database.ProviderUnion
 	invalidCode := "INVALID_LIBRARY"
@@ -812,6 +833,12 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 	if name != nil && strings.TrimSpace(*name) == "" {
 		writeError(w, 400, invalidCode, "name is required")
 		return
+	}
+	if watchEnabled != nil && *watchEnabled {
+		if status, code, msg, ok := s.validateLibraryWatchEnabled(item.EffectiveProvider(), item.RootPath, true); !ok {
+			writeError(w, status, code, msg)
+			return
+		}
 	}
 
 	var updated database.Library
@@ -835,6 +862,19 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 	case err != nil:
 		s.writeDBError(w, r, err)
 	default:
+		if watchEnabled != nil && !isUnion {
+			if wErr := s.store.SetLibraryWatchEnabled(ctx, updated.ID, *watchEnabled); wErr != nil {
+				if errors.Is(wErr, database.ErrLibraryWatchUnsupportedProvider) {
+					writeError(w, http.StatusBadRequest, "WATCH_UNSUPPORTED_PROVIDER", wErr.Error())
+					return
+				}
+				s.writeDBError(w, r, wErr)
+				return
+			}
+			if refreshed, rErr := s.store.Library(ctx, updated.ID); rErr == nil {
+				updated = refreshed
+			}
+		}
 		if item.Enabled && !updated.Enabled {
 			s.cancelLibraryJobs(ctx, updated.ID)
 			if isUnion {
@@ -842,6 +882,13 @@ func (s *Server) saveLibraryUpdate(w http.ResponseWriter, r *http.Request, item 
 			}
 		} else if !item.Enabled && updated.Enabled && s.metadata != nil {
 			s.metadata.RefreshGalleryTitlesAsync()
+		}
+		if !isUnion && (watchEnabled != nil || item.Enabled != updated.Enabled) {
+			if !updated.Enabled || !updated.WatchEnabled {
+				s.stopLibraryWatch(updated.ID)
+			} else {
+				s.syncFSWatchAsync()
+			}
 		}
 		writeJSON(w, 200, libraryUpdateResponse{
 			Library: updated, Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
@@ -869,6 +916,7 @@ func (s *Server) cancelUnionMemberPipelines(ctx context.Context, layerGroups ...
 }
 
 func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
+	s.stopLibraryWatch(libraryID)
 	if s.pipelines != nil {
 		s.pipelines.CancelLibrary(ctx, libraryID)
 	}

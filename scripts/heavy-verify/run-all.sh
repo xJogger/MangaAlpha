@@ -150,6 +150,7 @@ run_go_fuzz() {
     "./internal/kobo:FuzzKoboSyncTokenAndRoutes"
     "./internal/kobo:FuzzKoboShortAliasAndDeviceProfile"
     "./internal/kobo:FuzzKoboUploadPathGuard"
+    "./internal/cd2watch:FuzzDecodeCD2PushFrame"
   )
 
   local fail_count=0

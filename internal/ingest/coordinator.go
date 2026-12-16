@@ -35,15 +35,19 @@ const (
 	StatusFailed      = "failed"
 	StatusCanceled    = "canceled"
 
-	DefaultDelaySec   = 3
-	MinDelaySec       = 0
-	MaxDelaySec       = 300
-	MaxPathsPerReq    = 100
-	DefaultMaxQueue   = 2000
-	MaxRecursiveDepth = 3
-	MaxRecursiveDirs  = 50
-	DefaultRoot115TTL = 5 * time.Minute
-	MaxJobCacheSize   = 500
+	DefaultDelaySec           = 3
+	MinDelaySec               = 0
+	MaxDelaySec               = 300
+	MaxPathsPerReq            = 100
+	DefaultMaxQueue           = 2000
+	MaxRecursiveDepth         = 3
+	MaxRecursiveDirs          = 50
+	DefaultRoot115TTL         = 5 * time.Minute
+	MaxJobCacheSize           = 500
+	LocalIOSlotCap            = 4
+	DefaultLocalIOTimeout     = 15 * time.Second
+	DefaultActiveWriteDelay   = 5 * time.Second
+	DefaultMaxActiveWriteWait = 30 * time.Minute
 )
 
 var (
@@ -94,6 +98,9 @@ type Options struct {
 	RetryDelays        []time.Duration
 	Root115CacheTTL    time.Duration
 	DelayUnit          time.Duration
+	LocalIOTimeout     time.Duration
+	ActiveWriteDelay   time.Duration
+	MaxActiveWriteWait time.Duration
 	NowFunc            func() time.Time
 }
 
@@ -135,19 +142,26 @@ type targetSpec struct {
 	displayRel string // sanitized library-relative display label for paths_summary
 }
 
+type localFileStat struct {
+	size    int64
+	modTime time.Time
+}
+
 type pendingEntry struct {
-	key           pendingKey
-	library       database.Library
-	target        targetSpec
-	action        string
-	recursive     bool
-	triggerScrape bool
-	expectFiles   map[string]struct{}
-	retryCount    int
-	firstSeen     time.Time
-	runAt         time.Time
-	maxDeadline   time.Time
-	ingestIDs     []string
+	key            pendingKey
+	library        database.Library
+	target         targetSpec
+	action         string
+	recursive      bool
+	triggerScrape  bool
+	watchTriggered bool
+	localFileSnap  map[string]localFileStat
+	expectFiles    map[string]struct{}
+	retryCount     int
+	firstSeen      time.Time
+	runAt          time.Time
+	maxDeadline    time.Time
+	ingestIDs      []string
 }
 
 type ingestJobState struct {
@@ -181,7 +195,20 @@ type Coordinator struct {
 	retryDelays        []time.Duration
 	root115TTL         time.Duration
 	delayUnit          time.Duration
+	localIOTimeout     time.Duration
+	activeWriteDelay   time.Duration
+	maxActiveWriteWait time.Duration
+	localIOSlot        chan struct{}
 	nowFn              func() time.Time
+
+	// Overridable local filesystem hooks for isolated hung-I/O unit tests.
+	localCleanRootFn    func(string) (string, error)
+	localEvalSymlinksFn func(string) (string, error)
+	localStatFn         func(string) (interface {
+		IsDir() bool
+		ModTime() time.Time
+	}, error)
+	localListDirFn func(rootPath, relDir string) ([]localfs.Entry, error)
 
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -249,6 +276,15 @@ func NewWithOptions(
 	if opts.DelayUnit <= 0 {
 		opts.DelayUnit = time.Second
 	}
+	if opts.LocalIOTimeout <= 0 {
+		opts.LocalIOTimeout = DefaultLocalIOTimeout
+	}
+	if opts.ActiveWriteDelay <= 0 {
+		opts.ActiveWriteDelay = DefaultActiveWriteDelay
+	}
+	if opts.MaxActiveWriteWait <= 0 {
+		opts.MaxActiveWriteWait = DefaultMaxActiveWriteWait
+	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
 	}
@@ -267,6 +303,10 @@ func NewWithOptions(
 		retryDelays:        retryDelays,
 		root115TTL:         opts.Root115CacheTTL,
 		delayUnit:          opts.DelayUnit,
+		localIOTimeout:     opts.LocalIOTimeout,
+		activeWriteDelay:   opts.ActiveWriteDelay,
+		maxActiveWriteWait: opts.MaxActiveWriteWait,
+		localIOSlot:        make(chan struct{}, LocalIOSlotCap),
 		nowFn:              opts.NowFunc,
 		ctx:                ctx,
 		cancel:             cancel,
@@ -649,6 +689,7 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 		return NotifyReceipt{}, ErrQueueFull
 	}
 
+	watchTriggered := isWatchIngestSource(req.Source)
 	jobKeys := make(map[pendingKey]struct{}, len(uniqueItems))
 	for _, item := range uniqueItems {
 		jobKeys[item.key] = struct{}{}
@@ -656,6 +697,7 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 			existing.action = action
 			existing.recursive = existing.recursive || req.Recursive
 			existing.triggerScrape = existing.triggerScrape || triggerScrape
+			existing.watchTriggered = existing.watchTriggered || watchTriggered
 			for ef := range expectSet {
 				if existing.expectFiles == nil {
 					existing.expectFiles = make(map[string]struct{})
@@ -688,17 +730,18 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 				}
 			}
 			c.pending[item.key] = &pendingEntry{
-				key:           item.key,
-				library:       item.library,
-				target:        item.target,
-				action:        action,
-				recursive:     req.Recursive,
-				triggerScrape: triggerScrape,
-				expectFiles:   clonedExpect,
-				firstSeen:     now,
-				runAt:         now.Add(delay),
-				maxDeadline:   now.Add(maxWin),
-				ingestIDs:     []string{ingestID},
+				key:            item.key,
+				library:        item.library,
+				target:         item.target,
+				action:         action,
+				recursive:      req.Recursive,
+				triggerScrape:  triggerScrape,
+				watchTriggered: watchTriggered,
+				expectFiles:    clonedExpect,
+				firstSeen:      now,
+				runAt:          now.Add(delay),
+				maxDeadline:    now.Add(maxWin),
+				ingestIDs:      []string{ingestID},
 			}
 		}
 	}
@@ -887,7 +930,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 	entry.library = lib
 
 	isFinalAttempt := entry.retryCount >= len(c.retryDelays)
-	dirs, notReady, notReadyReason, err := c.collectScopedDirs(execCtx, entry, isFinalAttempt)
+	dirs, notReady, makingProgress, notReadyReason, err := c.collectScopedDirs(execCtx, entry, isFinalAttempt)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || execCtx.Err() != nil {
 			c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusCanceled, errMsg: "ingest canceled"})
@@ -961,6 +1004,26 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 					outcome.scrapeTriggered = true
 				}
 			}
+		}
+	}
+
+	// Active-write deferral (makingProgress == true): re-enqueue without incrementing retryCount,
+	// bounded only by the 30-minute total safety cap from firstSeen.
+	if notReady && makingProgress {
+		now := c.nowFn()
+		if now.Sub(entry.firstSeen) < c.maxActiveWriteWait && execCtx.Err() == nil {
+			entry.runAt = now.Add(c.activeWriteDelay)
+			entry.maxDeadline = entry.runAt
+			c.markJobsIntermediateStatus(entry.ingestIDs, StatusRetrying, outcome.seriesAdded, outcome.booksAdded, outcome.booksRemoved, notReadyReason)
+			c.mu.Lock()
+			if existing, ok := c.pending[entry.key]; ok {
+				mergePendingEntries(existing, entry, now)
+			} else {
+				c.pending[entry.key] = entry
+			}
+			c.mu.Unlock()
+			c.signalWorker()
+			return
 		}
 	}
 
@@ -1069,6 +1132,18 @@ func (c *Coordinator) parkEntryLocked(entry *pendingEntry) {
 func mergePendingEntries(dst, src *pendingEntry, now time.Time) {
 	dst.recursive = dst.recursive || src.recursive
 	dst.triggerScrape = dst.triggerScrape || src.triggerScrape
+	dst.watchTriggered = dst.watchTriggered || src.watchTriggered
+	if !src.firstSeen.IsZero() && (dst.firstSeen.IsZero() || src.firstSeen.Before(dst.firstSeen)) {
+		dst.firstSeen = src.firstSeen
+	}
+	if len(src.localFileSnap) > 0 {
+		if dst.localFileSnap == nil {
+			dst.localFileSnap = make(map[string]localFileStat, len(src.localFileSnap))
+		}
+		for k, v := range src.localFileSnap {
+			dst.localFileSnap[k] = v
+		}
+	}
 	if src.retryCount > dst.retryCount {
 		dst.retryCount = src.retryCount
 	}
@@ -1086,6 +1161,15 @@ func mergePendingEntries(dst, src *pendingEntry, now time.Time) {
 	}
 	if dst.runAt.Before(now) {
 		dst.runAt = now
+	}
+}
+
+func isWatchIngestSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "local_watch", "watch-agent", "clouddrive2":
+		return true
+	default:
+		return false
 	}
 }
 

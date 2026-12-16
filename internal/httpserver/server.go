@@ -31,10 +31,12 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/cd2watch"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/feedback"
+	"github.com/xJogger/fake-komga-115/internal/fswatch"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
@@ -92,6 +94,8 @@ type Server struct {
 	clientConnSeenMu     sync.Mutex
 	clientConnSeen       map[string]time.Time
 	clientConnNewWindows map[string]clientConnWindow
+	fsWatch              *fswatch.Manager
+	cd2Watch             *cd2watch.Subscriber
 }
 
 var (

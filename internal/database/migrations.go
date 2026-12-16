@@ -200,6 +200,7 @@ func applyMigrations(db *sql.DB) error {
 		definition string
 	}{
 		{"libraries", "one_shot", "INTEGER NOT NULL DEFAULT 0"},
+		{"libraries", "watch_enabled", "INTEGER NOT NULL DEFAULT 0"},
 		{"libraries", "provider_type", "TEXT NOT NULL DEFAULT '115'"},
 		{"libraries", "webdav_account_id", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "root_path", "TEXT NOT NULL DEFAULT ''"},

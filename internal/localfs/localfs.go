@@ -202,12 +202,19 @@ func listWindowsDrives() []BrowserFolder {
 	return out
 }
 
+// IsIgnoredSystemName reports whether a directory or file entry name is a hidden
+// dotfile or known OS/NAS system directory/artifact that must be skipped during
+// scanning and filesystem watching.
+func IsIgnoredSystemName(name string) bool {
+	return isIgnoredSystemName(name)
+}
+
 func isIgnoredSystemName(name string) bool {
 	if name == "" || strings.HasPrefix(name, ".") {
 		return true
 	}
 	switch strings.ToLower(name) {
-	case "@eadir", "#recycle", "$recycle.bin", "system volume information", "__macosx", "thumbs.db", "ehthumbs.db", "desktop.ini":
+	case "@eadir", "@recycle", "#recycle", "$recycle.bin", "system volume information", "__macosx", "thumbs.db", "ehthumbs.db", "desktop.ini":
 		return true
 	default:
 		return false
