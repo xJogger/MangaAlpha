@@ -464,7 +464,10 @@ class ReaderViewerTest {
             fetchImage = { pageBytes },
             renderBase = renderBase,
         ) { viewer, events, _ ->
-            eventually { row(viewer, 1)?.let { (it as ViewGroup).getChildAt(0) } != null && ((row(viewer, 1) as ViewGroup).getChildAt(0) as ViewGroup).childCount > 0 }
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount > 0 && field(p1.getChildAt(0), "stream") != null
+            }
             val tile = tiledPage(viewer)
             val image = tile.getChildAt(0) as SubsamplingScaleImageView
             val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
@@ -502,7 +505,10 @@ class ReaderViewerTest {
             fetchImage = { pageBytes },
             renderBase = renderBase,
         ) { viewer, events, _ ->
-            eventually { ((row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup)?.childCount == 1 }
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount == 1 && field(p1.getChildAt(0), "stream") != null
+            }
             val tile = tiledPage(viewer)
             val image = tile.getChildAt(0) as SubsamplingScaleImageView
             val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
@@ -542,7 +548,10 @@ class ReaderViewerTest {
                 Bitmap.createBitmap(width.coerceAtLeast(1), height.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
             },
         ) { viewer, _, _ ->
-            eventually { ((row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup)?.childCount == 1 }
+            eventually {
+                val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
+                p1 != null && p1.childCount == 1 && field(p1.getChildAt(0), "stream") != null
+            }
             val tile = tiledPage(viewer)
             val image = tile.getChildAt(0) as SubsamplingScaleImageView
             val loading = (checkNotNull(row(viewer, 1)) as ViewGroup).getChildAt(1)
@@ -973,7 +982,8 @@ class ReaderViewerTest {
             eventually {
                 val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
                 val p2 = (row(viewer, 2) as? ViewGroup)?.getChildAt(0) as? ViewGroup
-                p1 != null && p1.childCount == 1 && p2 != null && p2.childCount == 1
+                p1 != null && p1.childCount == 1 && field(p1.getChildAt(0), "stream") != null &&
+                    p2 != null && p2.childCount == 1 && field(p2.getChildAt(0), "stream") != null
             }
             val tile1 = tiledPageAt(viewer, 1)
             val tile2 = tiledPageAt(viewer, 2)
@@ -1096,7 +1106,7 @@ class ReaderViewerTest {
         ) { viewer, _, _ ->
             eventually {
                 val p1 = (row(viewer, 1) as? ViewGroup)?.getChildAt(0) as? ViewGroup
-                p1 != null && p1.childCount == 1
+                p1 != null && p1.childCount == 1 && field(p1.getChildAt(0), "stream") != null
             }
             val tile = tiledPage(viewer)
             val image = tile.getChildAt(0) as SubsamplingScaleImageView
