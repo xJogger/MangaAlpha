@@ -933,9 +933,28 @@ func galleryHitTier(hit SearchMatch) int {
 
 func galleryPeersAuthorConflict(a, b *galleryMatch) bool {
 	if len(a.artists) > 0 && len(b.artists) > 0 {
-		return !sharesKey(a.artists, b.artists) && !hasCrossScriptPhoneticAuthorMatch(a.artists, b.artists)
+		aRaw := a.rawArtists
+		if len(aRaw) == 0 {
+			aRaw = a.artists
+		}
+		bRaw := b.rawArtists
+		if len(bRaw) == 0 {
+			bRaw = b.artists
+		}
+		return !sharesKey(a.artists, b.artists) && !hasCrossScriptPhoneticAuthorMatch(aRaw, bRaw)
 	}
-	return len(a.authors) > 0 && len(b.authors) > 0 && !sharesKey(a.authors, b.authors) && !hasCrossScriptPhoneticAuthorMatch(a.authors, b.authors)
+	if len(a.authors) == 0 || len(b.authors) == 0 {
+		return false
+	}
+	aRaw := a.rawAuthors
+	if len(aRaw) == 0 {
+		aRaw = a.authors
+	}
+	bRaw := b.rawAuthors
+	if len(bRaw) == 0 {
+		bRaw = b.authors
+	}
+	return !sharesKey(a.authors, b.authors) && !hasCrossScriptPhoneticAuthorMatch(aRaw, bRaw)
 }
 
 func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {

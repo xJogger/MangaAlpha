@@ -749,6 +749,8 @@ var allowedMetaKeys = map[string]bool{
 	"sqliteCode":     true,
 	"version":        true,
 	"proxied":        true,
+	"watchCount":     true,
+	"watchLimit":     true,
 }
 
 var allowedMetaEnums = map[string][]string{

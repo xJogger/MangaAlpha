@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,5 +166,167 @@ func TestManagerSyncStartStopAndMountProbeGuard(t *testing.T) {
 	fw.mu.Unlock()
 	if !closed {
 		t.Fatal("expected watcher for disabled library to be closed on Sync")
+	}
+}
+
+type countingFakeWatcher struct {
+	mu       sync.Mutex
+	active   bool
+	closed   bool
+	closeFn  func()
+	startDly time.Duration
+}
+
+func (w *countingFakeWatcher) Start(_ context.Context) error {
+	if w.startDly > 0 {
+		time.Sleep(w.startDly)
+	}
+	w.mu.Lock()
+	w.active = true
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *countingFakeWatcher) Close() error {
+	w.mu.Lock()
+	already := w.closed
+	w.active = false
+	w.closed = true
+	w.mu.Unlock()
+	if !already && w.closeFn != nil {
+		w.closeFn()
+	}
+	return nil
+}
+
+func (w *countingFakeWatcher) Stats() WatcherStats {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return WatcherStats{Active: w.active, WatchCount: 1}
+}
+
+func TestManagerConcurrentSyncStopLibraryAndCloseNoLeak(t *testing.T) {
+	t.Parallel()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirDel := t.TempDir()
+
+	store := &stubLibraryStore{
+		libs: []database.Library{
+			{ID: "lib-a", Name: "A", ProviderType: database.ProviderLocal, RootPath: dirA, Enabled: true, WatchEnabled: true},
+			{ID: "lib-b", Name: "B", ProviderType: database.ProviderLocal, RootPath: dirB, Enabled: true, WatchEnabled: true},
+			{ID: "lib-del", Name: "Del", ProviderType: database.ProviderLocal, RootPath: dirDel, Enabled: true, WatchEnabled: true},
+		},
+	}
+
+	var createdCount atomic.Int64
+	var closedCount atomic.Int64
+	var openCount atomic.Int64
+
+	enableProbe := false
+	mgr := NewManager(store, &stubIngestNotifier{ch: make(chan ingest.NotifyRequest, 16)}, nil, ManagerOptions{
+		Coalescer: CoalescerOptions{
+			QuietWindow: 15 * time.Millisecond,
+			MaxWindow:   45 * time.Millisecond,
+		},
+		EnableStabilityProbe: &enableProbe,
+		ProbeFunc: func(rootPath string) localfs.MountProbeResult {
+			time.Sleep(time.Millisecond)
+			return localfs.MountProbeResult{
+				Kind:           localfs.MountKindLocalNative,
+				FSType:         "ext4",
+				ResolvedRoot:   rootPath,
+				WatchSupported: true,
+			}
+		},
+		WatcherFactory: func(_, _, _ string, _ WatcherCallbacks, _ *slog.Logger) (Watcher, error) {
+			createdCount.Add(1)
+			openCount.Add(1)
+			return &countingFakeWatcher{
+				startDly: time.Millisecond,
+				closeFn: func() {
+					closedCount.Add(1)
+					openCount.Add(-1)
+				},
+			}, nil
+		},
+	})
+
+	// Phase 1: High-concurrency Sync + StopLibrary while deleting lib-del from DB.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 8; j++ {
+				_ = mgr.Sync(context.Background())
+				_ = mgr.Statuses()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 6; j++ {
+			mgr.StopLibrary("lib-a")
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	// Simulate deleteLibrary sequence: StopLibrary -> remove from DB -> StopLibrary again.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(3 * time.Millisecond)
+		mgr.StopLibrary("lib-del")
+		store.set([]database.Library{
+			{ID: "lib-a", Name: "A", ProviderType: database.ProviderLocal, RootPath: dirA, Enabled: true, WatchEnabled: true},
+			{ID: "lib-b", Name: "B", ProviderType: database.ProviderLocal, RootPath: dirB, Enabled: false, WatchEnabled: true},
+		})
+		mgr.StopLibrary("lib-del")
+	}()
+	wg.Wait()
+
+	// Final Sync confirms disabled lib-b and deleted lib-del are never resurrected.
+	if err := mgr.Sync(context.Background()); err != nil {
+		t.Fatalf("final Sync: %v", err)
+	}
+	st := mgr.Statuses()
+	if _, exists := st["lib-del"]; exists {
+		t.Fatalf("deleted lib-del was resurrected as ghost watcher: %+v", st["lib-del"])
+	}
+	if _, exists := st["lib-b"]; exists {
+		t.Fatalf("disabled lib-b was resurrected as ghost watcher: %+v", st["lib-b"])
+	}
+	if !st["lib-a"].Active {
+		t.Fatalf("expected lib-a active, got %+v", st["lib-a"])
+	}
+	if open := openCount.Load(); open != 1 {
+		t.Fatalf("expected exactly 1 open watcher (lib-a), got %d (created=%d closed=%d)", open, createdCount.Load(), closedCount.Load())
+	}
+
+	// Phase 2: Race Sync + StopLibrary directly against Close().
+	var closeWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		closeWG.Add(1)
+		go func(idx int) {
+			defer closeWG.Done()
+			for j := 0; j < 6; j++ {
+				if idx%2 == 0 {
+					_ = mgr.Sync(context.Background())
+				} else {
+					mgr.StopLibrary("lib-a")
+				}
+			}
+		}(i)
+	}
+	time.Sleep(2 * time.Millisecond)
+	mgr.Close()
+	closeWG.Wait()
+
+	if created, closed, open := createdCount.Load(), closedCount.Load(), openCount.Load(); created == 0 || created != closed || open != 0 {
+		t.Fatalf("watcher leak detected after Close: created=%d closed=%d open=%d", created, closed, open)
+	}
+	if remaining := mgr.Statuses(); len(remaining) != 0 {
+		t.Fatalf("expected zero active/failed watchers after Close, got %+v", remaining)
 	}
 }

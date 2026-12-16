@@ -546,3 +546,129 @@ INSERT INTO gallery(gid,token,title,title_jpn,category,rating) VALUES
 		t.Fatalf("minimal tagless s-min-kana bound %q, want 3001", got)
 	}
 }
+
+func TestGalleryV451R1P21PeersAuthorConflictPreservesRawSpaces(t *testing.T) {
+	// 1. Direct galleryPeersAuthorConflict check: spaced Romaji vs Kana authors & artists
+	//    must preserve word boundaries via rawAuthors/rawArtists and not false-conflict.
+	t.Run("raw spaced kana and romaji peers do not conflict", func(t *testing.T) {
+		// Regression guard: collapsed keys lose the space before 'Y', breaking phonetic equivalence.
+		if phoneticAuthorMatches(cjk.ExactTitleKey("Sakura Yui"), cjk.ExactTitleKey("さくら ゆい")) {
+			t.Fatal("precondition failed: expected collapsed sakurayui vs さくらゆい to mismatch without space boundary")
+		}
+		a := &galleryMatch{
+			gid: 101, tier: matchTierCoreExact, active: true,
+			cores:      []string{cjk.ExactTitleKey("Starlight Sketchbook")},
+			authors:    []string{cjk.ExactTitleKey("Sakura Yui")},
+			rawAuthors: []string{"Sakura Yui"},
+		}
+		b := &galleryMatch{
+			gid: 102, tier: matchTierCoreExact, active: true,
+			cores:      []string{cjk.ExactTitleKey("Starlight Sketchbook")},
+			authors:    []string{cjk.ExactTitleKey("さくら ゆい")},
+			rawAuthors: []string{"さくら ゆい"},
+		}
+		if galleryPeersAuthorConflict(a, b) {
+			t.Fatal("expected no author conflict between [Sakura Yui] and [さくら ゆい]")
+		}
+
+		// Inner artist space-boundary pair: "Sora Yuki" vs "そら ゆき".
+		aArtist := &galleryMatch{
+			gid: 103, tier: matchTierCoreExact, active: true,
+			cores:      []string{cjk.ExactTitleKey("Morning Breeze")},
+			artists:    []string{cjk.ExactTitleKey("Sora Yuki")},
+			rawArtists: []string{"Sora Yuki"},
+		}
+		bArtist := &galleryMatch{
+			gid: 104, tier: matchTierCoreExact, active: true,
+			cores:      []string{cjk.ExactTitleKey("Morning Breeze")},
+			artists:    []string{cjk.ExactTitleKey("そら ゆき")},
+			rawArtists: []string{"そら ゆき"},
+		}
+		if galleryPeersAuthorConflict(aArtist, bArtist) {
+			t.Fatal("expected no artist conflict between [Sora Yuki] and [そら ゆき] when rawArtists preserve space boundary")
+		}
+
+		// Genuinely different authors still conflict.
+		c := &galleryMatch{
+			gid: 105, tier: matchTierCoreExact, active: true,
+			cores:      []string{cjk.ExactTitleKey("Starlight Sketchbook")},
+			authors:    []string{cjk.ExactTitleKey("Kurokawa Haru")},
+			rawAuthors: []string{"Kurokawa Haru"},
+		}
+		if !galleryPeersAuthorConflict(a, c) {
+			t.Fatal("expected conflict between [Sakura Yui] and [Kurokawa Haru]")
+		}
+	})
+
+	// 2. End-to-end DB matching: two active entries (root_gid=0) for the same all-ages work
+	//    labeled [Sakura Yui] vs [さくら ゆい] (and a tag-backed spaced pair artist:sora yuki vs そら ゆき)
+	//    must pass selectGalleryMatch and auto-bind cleanly without peer conflict veto.
+	ctx := t.Context()
+	store, m, root := newTestManager(t, ManagerOptions{})
+	upstream := filepath.Join(root, "v451-r1-p21.sqlite")
+	db, err := sql.Open("sqlite", upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execManagerFixture(t, db, `
+CREATE TABLE gallery (
+  gid INTEGER PRIMARY KEY,
+  token TEXT,
+  title TEXT,
+  title_jpn TEXT,
+  category TEXT,
+  thumb TEXT,
+  uploader TEXT,
+  posted INTEGER,
+  filecount INTEGER,
+  filesize INTEGER,
+  expunged INTEGER DEFAULT 0,
+  removed INTEGER DEFAULT 0,
+  replaced INTEGER DEFAULT 0,
+  rating REAL DEFAULT 0,
+  root_gid INTEGER DEFAULT 0
+);
+CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE gid_tid (gid INTEGER NOT NULL, tid INTEGER NOT NULL, PRIMARY KEY (gid, tid));
+INSERT INTO gallery(gid,token,title,title_jpn,category,rating,expunged,removed,replaced,root_gid) VALUES
+  (4001, 't1', '[Sakura Yui] Starlight Sketchbook [English]', '', 'Non-H', 4.6, 0,0,0,0),
+  (4002, 't2', '[さくら ゆい] Starlight Sketchbook [Digital]', '', 'Non-H', 4.8, 0,0,0,0),
+  (4003, 't3', '[Circle Dawn] Morning Breeze [English]', '', 'Non-H', 4.5, 0,0,0,0),
+  (4004, 't4', '[夜明け社 (そら ゆき)] Morning Breeze [Digital]', '', 'Non-H', 4.7, 0,0,0,0);
+INSERT INTO tag(id, name) VALUES
+  (1, 'artist:sora yuki'),
+  (2, 'group:circle dawn');
+INSERT INTO gid_tid(gid, tid) VALUES
+  (4003, 1), (4003, 2);
+`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	src := addManagerSource(t, m, database.MetadataSource{
+		Kind: KindOfflineSQLite, Name: "V451 R1-P2-1 Gallery", LocalPath: upstream, SchemaType: SchemaGalleryV1, TagDisplayMode: "raw",
+	})
+	syncManagerFixture(t, m, src, false, "success")
+	seedMetadataLibrary(t, store, "lib-r1p21", true)
+	if _, err := m.SetLibrarySources(ctx, "lib-r1p21", []string{src.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedMetadataSeries(t, store, "s-sakura-romaji", "lib-r1p21", "[Sakura Yui] Starlight Sketchbook")
+	seedMetadataSeries(t, store, "s-sakura-kana", "lib-r1p21", "[さくら ゆい] Starlight Sketchbook")
+	seedMetadataSeries(t, store, "s-sora-yuki", "lib-r1p21", "[Sora Yuki] Morning Breeze")
+
+	run := runChainFixture(t, m, "lib-r1p21", bangumi.ScrapeModeForce, nil)
+	if run.Status != "success" || run.Matched != 3 || run.Unmatched != 0 {
+		t.Fatalf("R1-P2-1 scrape run = %+v, want matched=3 unmatched=0", run)
+	}
+	for sid, want := range map[string]string{
+		"s-sakura-romaji": "4002", // higher rating among matching peers
+		"s-sakura-kana":   "4002",
+		"s-sora-yuki":     "4004",
+	} {
+		if got := readMetadata(t, store, sid).ExtEntryID; got != want {
+			t.Errorf("%s bound %q, want %q", sid, got, want)
+		}
+	}
+}

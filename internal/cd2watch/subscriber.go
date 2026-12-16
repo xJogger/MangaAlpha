@@ -74,6 +74,10 @@ type Subscriber struct {
 	reconnectBackoffs []time.Duration
 	coalescer         *fswatch.EventCoalescer
 
+	// reloadMu serializes Reload and Close so overlapping reloads never leak orphan stream generations.
+	// Strict lock order: reloadMu -> mu (never acquire reloadMu while holding mu).
+	reloadMu sync.Mutex
+
 	mu          sync.Mutex
 	closed      bool
 	genCancel   context.CancelFunc
@@ -125,6 +129,9 @@ func (s *Subscriber) Reload() {
 	if s == nil || s.store == nil {
 		return
 	}
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -167,6 +174,9 @@ func (s *Subscriber) Close() {
 	if s == nil {
 		return
 	}
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

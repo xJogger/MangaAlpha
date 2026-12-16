@@ -1004,3 +1004,29 @@ func TestV451HTTPStatusAndCoverTimeoutThrottling(t *testing.T) {
 		t.Fatalf("expected Clear to reset cover_timeout throttle, got %d", got)
 	}
 }
+
+func TestNormalizeEventPreservesInotifyEnospcCorrelationAndWatchMeta(t *testing.T) {
+	ev := normalizeEvent(Event{
+		Level:         LevelWarn,
+		Component:     "fswatch",
+		Stage:         "watch_register",
+		Action:        "enospc",
+		Code:          "INOTIFY_ENOSPC",
+		CorrelationID: "lib_local_01",
+		Detail:        "inotify limit reached",
+		Meta: map[string]any{
+			"libraryId":  "should-be-stripped",
+			"watchCount": 8192,
+			"watchLimit": 8192,
+		},
+	})
+	if ev.Code != "INOTIFY_ENOSPC" || ev.CorrelationID != "lib_local_01" {
+		t.Fatalf("expected INOTIFY_ENOSPC with CorrelationID preserved, got %+v", ev)
+	}
+	if ev.Meta["watchCount"] != 8192 || ev.Meta["watchLimit"] != 8192 {
+		t.Fatalf("expected watchCount and watchLimit preserved in Meta, got %+v", ev.Meta)
+	}
+	if _, leaked := ev.Meta["libraryId"]; leaked {
+		t.Fatalf("expected unlisted libraryId stripped from Meta, got %+v", ev.Meta)
+	}
+}

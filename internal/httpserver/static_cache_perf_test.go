@@ -110,10 +110,11 @@ func TestPrecompressedStaticAssetsAndSizes(t *testing.T) {
 		rawSizes["/ui/app.js"]+rawSizes["/ui/app.css"],
 	)
 	// Budget increased from 185 KiB -> 210 KiB (v3.4~v3.8) -> 220 KiB (v3.9~v4.1) -> 235 KiB (v4.2)
-	// to accommodate Official Feedback Center UI, conditional external ingest logs, metadata chain
-	// dismissal controls, and dual-theme Chromium 80+ CSS fallbacks.
-	if combinedBestCompression >= 235*1024 {
-		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 235*1024)
+	// -> 245 KiB (v4.5.1) to accommodate Official Feedback Center UI, conditional external ingest logs,
+	// metadata chain dismissal controls, dual-theme Chromium 80+ CSS fallbacks, realtime watch modal/probe
+	// controls, CloudDrive2 PushMessage Sources card, and 1A cover-empty placeholder handling.
+	if combinedBestCompression >= 245*1024 {
+		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 245*1024)
 	}
 	if combinedBestCompression >= combinedBestSpeed {
 		t.Fatalf("expected BestCompression (%d B) < BestSpeed (%d B)", combinedBestCompression, combinedBestSpeed)

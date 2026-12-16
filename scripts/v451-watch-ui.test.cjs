@@ -728,3 +728,371 @@ test('v4.5.1 Sources Tab CD2 Card: collapsed default, status badges, test connec
   assert.equal(doc.getElementById('cd2-status-badge').textContent, '连接中');
   assert.equal(doc.getElementById('cd2-last-error').hidden, true);
 });
+
+test('v4.5.1 R2-P1-1: bindLocalWatchField flushes in-flight/debounced probe before create/edit submit and restores button on error', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  const libraries = [
+    { id: 'lib-edit-race', name: '编辑竞态库', providerType: 'local', rootPath: '/data/ext4-live', enabled: true, watchEnabled: true, seriesCount: 1, bookCount: 2, comicBytes: 10 },
+  ];
+
+  const requests = [];
+  const scheduled = [];
+  let pendingProbeResolve = null;
+  let failNextPost = false;
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-body');
+  const modalBody = makeContainer('modal-body');
+  const modalFoot = makeContainer('modal-foot');
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=libraries' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [], extMetaBatchSubmitting: false, adminTab: 'libraries' },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    providerLabel: (p) => p,
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    openLibraryChainModal: () => {},
+    openBatchMaintModal: () => {},
+    confirmModal: async () => true,
+    toast: () => {},
+    navigate: () => {},
+    closeModal: () => {},
+    setTimeout: (fn, ms) => {
+      const t = { fn, ms, cleared: false };
+      scheduled.push(t);
+      return t;
+    },
+    clearTimeout: (t) => { if (t) t.cleared = true; },
+    openModal: (cfg) => {
+      modalBody.innerHTML = cfg.bodyHTML || '';
+      modalFoot.innerHTML = cfg.footHTML || '';
+      if (cfg.onMount) cfg.onMount(modalBody);
+    },
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+      if (url === '/admin/api/libraries' && method === 'GET') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      if (url === '/admin/api/localfs/probe' && method === 'POST') {
+        if (opts.body.path === '/data/ext4-live') {
+          return new Promise((resolve) => { pendingProbeResolve = resolve; });
+        }
+        if (opts.body.path === '/mnt/smb-unsup') {
+          return { kind: 'network_smb', fsType: 'cifs', watchSupported: false, reason: 'SMB 不支持本地监听' };
+        }
+        return { kind: 'local_native', fsType: 'ext4', watchSupported: true };
+      }
+      if (url === '/admin/api/libraries' && method === 'POST' && failNextPost) {
+        failNextPost = false;
+        throw new Error('模拟创建失败');
+      }
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  await ctx.renderAdminLibraries(body);
+
+  // 1. Edit modal: clicking #el-save while immediate probe is still in-flight MUST await flush() and preserve watchEnabled=true
+  requests.length = 0;
+  body.querySelector('button[data-lib-edit]').onclick();
+  assert.equal(doc.getElementById('el-watch-enabled').disabled, true, 'checkbox must stay disabled while probe is in-flight');
+  assert.ok(pendingProbeResolve, 'expected immediate probe in-flight');
+  const saveBtn = doc.getElementById('el-save');
+  const savePromise = saveBtn.onclick();
+  await flushMicrotasks();
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(requests.some(([u, m]) => u.startsWith('/admin/api/libraries/') && m === 'PUT'), false, 'PUT must wait for in-flight probe flush()');
+
+  pendingProbeResolve({ kind: 'local_native', fsType: 'ext4', watchSupported: true });
+  pendingProbeResolve = null;
+  await savePromise;
+  const editPut = requests.find(([u, m]) => u === '/admin/api/libraries/lib-edit-race' && m === 'PUT');
+  assert.ok(editPut);
+  assert.equal(editPut[2].watchEnabled, true, 'edit save must flush in-flight probe so watchEnabled=true is not clobbered to false');
+
+  // 2. Create modal: user checks watchEnabled=true on supported path, switches path to unsupported SMB,
+  //    and clicks Create WITHIN 400ms debounce window -> checkbox disables immediately, flush() cancels timer & probes SMB, submits watchEnabled=false.
+  doc.getElementById('lib-create-open-btn').onclick();
+  const provSel = doc.getElementById('nl-provider');
+  provSel.value = 'local';
+  provSel.onchange();
+  doc.getElementById('nl-name').value = '竞态新库';
+  const nlPath = doc.getElementById('nl-local-path');
+  nlPath.value = '/data/ext4-ok';
+  await nlPath.onchange();
+  assert.equal(doc.getElementById('nl-watch-enabled').disabled, false);
+  doc.getElementById('nl-watch-enabled').checked = true;
+  doc.getElementById('nl-watch-enabled').onchange();
+
+  // Switch path to unsupported SMB and trigger 400ms debounced oninput WITHOUT running the timer
+  scheduled.length = 0;
+  requests.length = 0;
+  nlPath.value = '/mnt/smb-unsup';
+  nlPath.oninput();
+  assert.equal(doc.getElementById('nl-watch-enabled').disabled, true, 'trigger() must immediately disable checkbox during 400ms debounce');
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 400);
+
+  // First test error recovery: POST fails -> button re-enables with original text
+  failNextPost = true;
+  const createBtn = doc.getElementById('nl-create-btn');
+  await createBtn.onclick({ currentTarget: createBtn });
+  assert.equal(scheduled[0].cleared, true, 'flush() must cancel pending 400ms debounce timer');
+  assert.equal(createBtn.disabled, false, 'finally must restore createBtn.disabled on error');
+  assert.equal(createBtn.textContent, '创建书库', 'finally must restore createBtn.textContent on error');
+  const failedPost = requests.find(([u, m]) => u === '/admin/api/libraries' && m === 'POST');
+  assert.ok(failedPost);
+  assert.equal(failedPost[2].watchEnabled, false, 'flushed probe on /mnt/smb-unsup must force watchEnabled=false');
+});
+
+test('v4.5.1 R2-P2-1: openSweepModal refreshes cards after partial watch failure or failed sweep, and data-lib-edit reads live libByID', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  const libraries = [
+    { id: 'lib-a', name: '本地库A', providerType: 'local', rootPath: '/data/a', enabled: true, watchEnabled: false, seriesCount: 1, bookCount: 1, comicBytes: 10 },
+    { id: 'lib-b', name: '本地库B', providerType: 'local', rootPath: '/data/b', enabled: true, watchEnabled: false, seriesCount: 1, bookCount: 1, comicBytes: 10 },
+  ];
+
+  const requests = [];
+  let sweepShouldFail = true;
+  let failPutLibB = false;
+  let librariesGetCount = 0;
+  let deferNextLibrariesGet = false;
+  let resolveDeferredGet = null;
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-body');
+  const modalBody = makeContainer('modal-body');
+  const modalFoot = makeContainer('modal-foot');
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=libraries' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [{ id: 'stale' }], extMetaBatchSubmitting: false, adminTab: 'libraries' },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    providerLabel: (p) => p,
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    openLibraryChainModal: () => {},
+    openBatchMaintModal: () => {},
+    confirmModal: async () => true,
+    toast: () => {},
+    navigate: () => {},
+    closeModal: () => {},
+    setTimeout,
+    clearTimeout,
+    openModal: (cfg) => {
+      modalBody.innerHTML = cfg.bodyHTML || '';
+      modalFoot.innerHTML = cfg.footHTML || '';
+      if (cfg.onMount) cfg.onMount(modalBody);
+    },
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+      if (url === '/admin/api/libraries' && method === 'GET') {
+        librariesGetCount += 1;
+        if (deferNextLibrariesGet) {
+          deferNextLibrariesGet = false;
+          return new Promise((resolve) => { resolveDeferredGet = () => resolve(libraries.map((x) => ({ ...x }))); });
+        }
+        return libraries.map((x) => ({ ...x }));
+      }
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      if (url === '/admin/api/localfs/probe' && method === 'POST') {
+        return { kind: 'local_native', fsType: 'ext4', watchSupported: true };
+      }
+      if (url === '/admin/api/libraries/lib-a' && method === 'PUT') {
+        libraries[0].watchEnabled = Boolean(opts.body.watchEnabled);
+        return libraries[0];
+      }
+      if (url === '/admin/api/libraries/lib-b' && method === 'PUT') {
+        if (failPutLibB) throw new Error('lib-b 保存失败');
+        libraries[1].watchEnabled = Boolean(opts.body.watchEnabled);
+        return libraries[1];
+      }
+      if (url === '/admin/api/libraries/sweep' && method === 'POST') {
+        if (sweepShouldFail) return { started: 0, alreadyQueued: 0, failed: 1, prefs: {} };
+        return { started: 1, alreadyQueued: 0, failed: 0, prefs: {} };
+      }
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  await ctx.renderAdminLibraries(body);
+  assert.equal(librariesGetCount, 1);
+
+  // 1. Single sweep: watchEnabled PUT succeeds, then submitSweep returns false ->
+  //    state.libraries cleared, refreshLibraries triggered, and pre-repaint data-lib-edit reads live libByID!
+  deferNextLibrariesGet = true;
+  body.querySelector('button[data-lib-sweep="lib-a"]').onclick();
+  await flushMicrotasks();
+  const sweepCb = doc.getElementById('sweep-watch-enabled');
+  sweepCb.checked = true;
+  sweepCb.onchange();
+  await doc.getElementById('sweep-start-btn').onclick();
+  assert.equal(ctx.state.libraries.length, 0, 'state.libraries must be cleared when watchEnabled persisted');
+  assert.equal(librariesGetCount, 2, 'refreshLibraries must be triggered when sweep fails after watchEnabled update');
+
+  // Before the deferred refresh completes, clicking the old data-lib-edit button (whose attribute JSON still has watchEnabled:false)
+  // MUST read the live libByID snapshot (watchEnabled:true)!
+  const oldEditA = body.querySelectorAll('button[data-lib-edit]').find((b) => JSON.parse(b.getAttribute('data-lib-edit')).id === 'lib-a');
+  assert.equal(JSON.parse(oldEditA.getAttribute('data-lib-edit')).watchEnabled, false, 'DOM attribute snapshot is stale');
+  oldEditA.onclick();
+  await flushMicrotasks();
+  assert.equal(doc.getElementById('el-watch-enabled').checked, true, 'data-lib-edit must read live libByID entry rather than stale attribute JSON');
+
+  // Finish deferred refresh and verify 实时监控 badge now appears on card A
+  resolveDeferredGet();
+  await flushMicrotasks(20);
+  assert.equal((body.innerHTML.match(/>实时监控<\/span>/g) || []).length, 1);
+
+  // 2. Batch sweep partial watchEnabled failure: lib-a updates (true->false), lib-b fails ->
+  //    err.updatedCount=1 triggers state.libraries=[] and refreshLibraries(), sweep is NOT called.
+  ctx.state.libraries = [{ id: 'stale-again' }];
+  libraries[0].watchEnabled = false;
+  libraries[1].watchEnabled = false;
+  await ctx.renderAdminLibraries(body);
+  const getsBeforeBatch = librariesGetCount;
+
+  // Select both lib-a and lib-b
+  body.querySelectorAll('input[data-lib-select]').forEach((box) => {
+    box.checked = true;
+    box.onchange();
+  });
+  failPutLibB = true;
+  requests.length = 0;
+  doc.getElementById('lib-batch-sweep').onclick();
+  await flushMicrotasks();
+  const batchCb = doc.getElementById('sweep-watch-enabled');
+  batchCb.checked = true;
+  batchCb.onchange();
+  await doc.getElementById('sweep-start-btn').onclick();
+  await flushMicrotasks(20);
+
+  assert.equal(ctx.state.libraries.length, 0, 'finally must clear state.libraries after partial watchEnabled update');
+  assert.equal(librariesGetCount, getsBeforeBatch + 1, 'partial applySweepWatchChanges failure with updatedCount>0 must call refreshLibraries');
+  assert.equal(requests.some(([u]) => u === '/admin/api/libraries/sweep'), false, 'sweep must not submit after watchEnabled error');
+});
+
+test('v4.5.1 R2-P2-2 & R2-Nit-1: CD2 token/clearToken mutual exclusion and load-failure disables save button', async () => {
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+
+  const requests = [];
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-tab-body');
+
+  let failCD2Get = false;
+  const ctx = vm.createContext({
+    document: doc,
+    routeSeq: 1,
+    state: { routeSeq: 1, adminTab: 'sources', auth: { authenticated: true, userId: 'u-admin', isAdmin: true } },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    fmtTime: () => '2026-12-16 12:00',
+    providerLabel: (p) => p,
+    confirmModal: async () => true,
+    openWebDAVModal: () => {},
+    runAdminSubRender: async (_tab, _b, fn) => fn(),
+    toast: () => {},
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+      if (url === '/admin/api/account') return { hasRefreshToken: true, hasAccessToken: true, updatedAt: '2026-12-16T12:00:00Z' };
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/libraries') return [{ id: 'lib-115', name: '115主库', providerType: '115', enabled: true }];
+      if (url === '/admin/api/cd2-watch' && method === 'GET') {
+        if (failCD2Get) throw new Error('500 internal error');
+        return {
+          enabled: false,
+          baseUrl: 'http://127.0.0.1:19798',
+          insecureTls: false,
+          hasToken: true,
+          mappings: [],
+          status: { state: 'disabled', eventsReceived: 0 },
+        };
+      }
+      if (url === '/admin/api/cd2-watch' && method === 'PUT') {
+        return {
+          enabled: Boolean(opts.body.enabled),
+          baseUrl: opts.body.baseUrl,
+          insecureTls: Boolean(opts.body.insecureTls),
+          hasToken: !opts.body.clearToken && Boolean(opts.body.token || true),
+          mappings: opts.body.mappings,
+          status: { state: 'disabled', eventsReceived: 0 },
+        };
+      }
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${watchHelpersSlice}\n${sourcesSlice}\nthis.renderAdminSources = renderAdminSources;`, ctx);
+
+  // 1. R2-P2-2: #cd2-token and #cd2-clear-token mutual exclusion & save override
+  await ctx.renderAdminSources(body);
+  const tokInput = doc.getElementById('cd2-token');
+  const clearCb = doc.getElementById('cd2-clear-token');
+  const saveBtn = doc.getElementById('cd2-save-btn');
+  assert.equal(saveBtn.disabled, false);
+
+  // Typing non-empty token unchecks clearCb
+  clearCb.checked = true;
+  tokInput.value = 'typed-token';
+  tokInput.oninput();
+  assert.equal(clearCb.checked, false, 'non-empty token input must uncheck #cd2-clear-token');
+
+  // Checking clearCb clears token input
+  clearCb.checked = true;
+  clearCb.onchange();
+  assert.equal(tokInput.value, '', 'checking #cd2-clear-token must clear #cd2-token');
+
+  // Even if both are set programmatically without events, saveBtn forces clearToken=false and sends token
+  tokInput.value = 'override-token';
+  clearCb.checked = true;
+  requests.length = 0;
+  await saveBtn.onclick();
+  const putCall = requests.find(([u, m]) => u === '/admin/api/cd2-watch' && m === 'PUT');
+  assert.ok(putCall);
+  assert.equal(putCall[2].clearToken, false, 'non-empty rawToken must force clearToken=false on save');
+  assert.equal(putCall[2].token, 'override-token', 'non-empty rawToken must be sent in payload.token');
+
+  // 2. R2-Nit-1: GET /admin/api/cd2-watch failure (cd2Cfg === null) displays error and disables #cd2-save-btn
+  failCD2Get = true;
+  requests.length = 0;
+  await ctx.renderAdminSources(body);
+  const errBox = doc.getElementById('cd2-last-error');
+  const disabledSave = doc.getElementById('cd2-save-btn');
+  assert.equal(errBox.hidden, false, 'load failure must unhide #cd2-last-error');
+  assert.match(errBox.textContent, /读取 CloudDrive2 配置失败，请刷新页面后重试/);
+  assert.equal(disabledSave.disabled, true, 'load failure must disable #cd2-save-btn to prevent overwriting saved config');
+  requests.length = 0;
+  await disabledSave.onclick();
+  assert.equal(requests.some(([u, m]) => u === '/admin/api/cd2-watch' && m === 'PUT'), false, 'disabled save button must not issue PUT');
+});

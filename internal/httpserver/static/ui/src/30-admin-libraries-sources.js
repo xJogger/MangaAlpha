@@ -1143,27 +1143,34 @@
             const name = document.getElementById('nl-name').value.trim();
             const oneShot = document.getElementById('nl-oneshot').checked;
             if (!name) { toast('请输入书库名称', 'error'); return; }
-            const payload = { name, providerType, oneShot, enabled: true };
-            if (providerType !== 'union') {
-              payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
-            }
-            if (providerType === '115') payload.rootCid = document.getElementById('nl-cid').value.trim();
-            else if (providerType === 'local') {
-              payload.rootPath = document.getElementById('nl-local-path').value.trim();
-              if (nlWatchCtl) payload.watchEnabled = nlWatchCtl.read();
-            } else if (providerType === 'webdav') {
-              payload.webdavAccountId = document.getElementById('nl-wd-account').value;
-              payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
-            } else if (providerType === 'union') {
+            if (providerType === 'union') {
               if (newUnionSelected.length === 0) { toast('请至少选择一个物理书库加入联合库', 'error'); return; }
               if (!checkNewUnionRules()) return;
-              Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
-              payload.memberLibraryIds = newUnionSelected;
             }
             const origText = btn.textContent;
             btn.disabled = true;
             btn.textContent = providerType === 'union' ? '创建并合并中…' : '创建中…';
+            let closed = false;
             try {
+              if (providerType === 'local' && nlWatchCtl && typeof nlWatchCtl.flush === 'function') {
+                await nlWatchCtl.flush();
+                if (btn.isConnected === false) return;
+              }
+              const payload = { name, providerType, oneShot, enabled: true };
+              if (providerType !== 'union') {
+                payload.oneshotsDirectory = (document.getElementById('nl-oneshots-dir')?.value || '').trim();
+              }
+              if (providerType === '115') payload.rootCid = document.getElementById('nl-cid').value.trim();
+              else if (providerType === 'local') {
+                payload.rootPath = document.getElementById('nl-local-path').value.trim();
+                if (nlWatchCtl) payload.watchEnabled = nlWatchCtl.read();
+              } else if (providerType === 'webdav') {
+                payload.webdavAccountId = document.getElementById('nl-wd-account').value;
+                payload.rootPath = document.getElementById('nl-wd-path').value.trim() || '/';
+              } else if (providerType === 'union') {
+                Object.assign(payload, oneshotRule(libByID.get(newUnionSelected[0])));
+                payload.memberLibraryIds = newUnionSelected;
+              }
               const res = await api('/admin/api/libraries', { method: 'POST', body: payload });
               state.libraries = [];
               if (providerType === 'union' && res && res.stats) {
@@ -1171,12 +1178,16 @@
               } else {
                 toast('书库已创建');
               }
+              closed = true;
               closeModal();
               void refreshLibraries();
             } catch (err) {
-              btn.disabled = false;
-              btn.textContent = origText;
-              toast(err.message, 'error');
+              toast((err && err.message) || '创建书库失败', 'error');
+            } finally {
+              if (!closed && btn.isConnected !== false) {
+                btn.disabled = false;
+                btn.textContent = origText;
+              }
             }
           };
         },
@@ -1711,10 +1722,14 @@
               };
             });
             startBtn.disabled = true;
+            let watchUpdatedCount = 0;
             if (sweepWatchState && typeof applySweepWatchChanges === 'function') {
               try {
-                await applySweepWatchChanges(sweepWatchState, watchSlot, libByID);
+                const watchRes = await applySweepWatchChanges(sweepWatchState, watchSlot, libByID);
+                watchUpdatedCount = Number((watchRes && watchRes.updatedCount) || 0);
               } catch (err) {
+                const partialUpdated = Number((err && err.updatedCount) || 0);
+                if (partialUpdated > 0) void refreshLibraries();
                 toast((err && err.message) || '保存文件实时监控设置失败', 'error');
                 if (startBtn.isConnected) startBtn.disabled = false;
                 return;
@@ -1731,8 +1746,12 @@
               },
               remember: Boolean(remCb && remCb.checked),
             }, '已启动');
-            if (ok) closeModal();
-            else if (startBtn.isConnected) startBtn.disabled = false;
+            if (ok) {
+              closeModal();
+            } else {
+              if (watchUpdatedCount > 0) void refreshLibraries();
+              if (startBtn.isConnected) startBtn.disabled = false;
+            }
           };
         },
       });
@@ -1957,7 +1976,8 @@
     });
     body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
       btn.onclick = () => {
-        const l = JSON.parse(btn.getAttribute('data-lib-edit'));
+        const parsed = JSON.parse(btn.getAttribute('data-lib-edit'));
+        const l = libByID.get(parsed.id) || parsed;
         const isTopStandalone = !l.unionParentId;
         const savedPref = sweepPrefsMap[l.id] || {};
         openModal({
@@ -2008,7 +2028,12 @@
               const origText = save.textContent;
               save.disabled = true;
               save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
+              let closed = false;
               try {
+                if (elWatchCtl && typeof elWatchCtl.flush === 'function') {
+                  await elWatchCtl.flush();
+                  if (save.isConnected === false) return;
+                }
                 const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                   method: 'PUT',
                   body: {
@@ -2026,12 +2051,16 @@
                   });
                 }
                 reportLibraryUpdate(res, '书库', '书库配置已更新');
+                closed = true;
                 closeModal();
                 void refreshLibraries();
               } catch (err) {
-                save.disabled = false;
-                save.textContent = origText;
-                toast(err.message, 'error');
+                toast((err && err.message) || '保存书库配置失败', 'error');
+              } finally {
+                if (!closed && save.isConnected !== false) {
+                  save.disabled = false;
+                  save.textContent = origText;
+                }
               }
             };
           },

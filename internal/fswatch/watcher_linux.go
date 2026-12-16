@@ -362,14 +362,14 @@ func (w *linuxWatcher) enospcError() error {
 	w.logger.Warn("inotify max_user_watches limit reached; stopping incomplete watcher",
 		"library_id", w.libraryID, "watch_count", count, "watch_limit", limit)
 	diagnostics.Default().Record(diagnostics.Event{
-		Level:     diagnostics.LevelWarn,
-		Component: "fswatch",
-		Stage:     "watch_register",
-		Action:    "enospc",
-		Code:      "INOTIFY_ENOSPC",
-		Detail:    msg,
+		Level:         diagnostics.LevelWarn,
+		Component:     "fswatch",
+		Stage:         "watch_register",
+		Action:        "enospc",
+		Code:          "INOTIFY_ENOSPC",
+		CorrelationID: w.libraryID,
+		Detail:        msg,
 		Meta: map[string]any{
-			"libraryId":  w.libraryID,
 			"watchCount": count,
 			"watchLimit": limit,
 		},

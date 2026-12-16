@@ -258,3 +258,139 @@ func TestAdminCD2WatchEndpointsTokenSeparationAndTestProxyGuard(t *testing.T) {
 		t.Fatal("expected hasToken=false after clearToken=true")
 	}
 }
+
+func TestAdminCD2WatchPutCrossHostTokenGuardAndClearURL(t *testing.T) {
+	t.Parallel()
+	srv, store, coord, _, handler, adminKey, _ := setupAgentIngestFixture(t, ingest.Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 20 * time.Millisecond,
+	})
+	cd2Sub := cd2watch.NewSubscriber(store, coord, nil, cd2watch.SubscriberOptions{
+		ReconnectBackoffs: []time.Duration{50 * time.Millisecond},
+	})
+	t.Cleanup(cd2Sub.Close)
+	srv.WithCD2Watch(cd2Sub)
+
+	const origURL = "http://127.0.0.1:19798"
+	const otherURL = "http://127.0.0.1:19999"
+	const secretToken = "cd2-cross-host-guard-secret"
+
+	// Save initial config + token.
+	initBody, _ := json.Marshal(map[string]any{
+		"enabled":  false,
+		"baseUrl":  origURL,
+		"token":    secretToken,
+		"mappings": []map[string]string{},
+	})
+	rec := doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(initBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Changing baseUrl while omitting or leaving token blank MUST return 400 TOKEN_REQUIRED
+	// for both enabled=false and enabled=true, without mutating stored config or token.
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "disabled omitted token",
+			body: map[string]any{"enabled": false, "baseUrl": otherURL, "mappings": []map[string]string{}},
+		},
+		{
+			name: "disabled empty token",
+			body: map[string]any{"enabled": false, "baseUrl": otherURL, "token": "", "mappings": []map[string]string{}},
+		},
+		{
+			name: "enabled omitted token",
+			body: map[string]any{"enabled": true, "baseUrl": otherURL, "mappings": []map[string]string{}},
+		},
+		{
+			name: "enabled whitespace token",
+			body: map[string]any{"enabled": true, "baseUrl": otherURL, "token": "   ", "mappings": []map[string]string{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tc.body)
+			r := doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(raw))
+			if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "TOKEN_REQUIRED") {
+				t.Fatalf("PUT %s status=%d body=%s, want 400 TOKEN_REQUIRED", tc.name, r.Code, r.Body.String())
+			}
+			cfg, err := store.GetCD2WatchConfig(t.Context())
+			if err != nil {
+				t.Fatalf("GetCD2WatchConfig: %v", err)
+			}
+			if cfg.BaseURL != origURL || cfg.Enabled {
+				t.Fatalf("rejected PUT mutated config: %+v, want baseUrl=%q enabled=false", cfg, origURL)
+			}
+			tok, err := store.GetCD2WatchToken(t.Context())
+			if err != nil {
+				t.Fatalf("GetCD2WatchToken: %v", err)
+			}
+			if tok != secretToken {
+				t.Fatalf("rejected PUT mutated token: got %q", tok)
+			}
+		})
+	}
+
+	// Same scheme+host with omitted token keeps existing token intact.
+	sameHostBody, _ := json.Marshal(map[string]any{
+		"enabled":  false,
+		"baseUrl":  origURL + "/",
+		"mappings": []map[string]string{},
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(sameHostBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-host PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp cd2WatchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.HasToken {
+		t.Fatal("same-host PUT unexpectedly cleared token")
+	}
+
+	// Clearing baseUrl to "" with omitted token and clearToken=false MUST automatically clear the saved token.
+	clearURLBody, _ := json.Marshal(map[string]any{
+		"enabled":    false,
+		"baseUrl":    "",
+		"clearToken": false,
+		"mappings":   []map[string]string{},
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(clearURLBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear baseUrl PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.HasToken || resp.BaseURL != "" {
+		t.Fatalf("expected hasToken=false and empty baseUrl after clearing baseUrl, got %+v", resp)
+	}
+	hasTok, err := store.HasCD2WatchToken(t.Context())
+	if err != nil {
+		t.Fatalf("HasCD2WatchToken: %v", err)
+	}
+	if hasTok {
+		t.Fatal("expected stored token deleted when baseUrl was cleared")
+	}
+
+	// Once token is cleared, pointing to a new host without token succeeds with hasToken=false (zero residual token).
+	newHostBody, _ := json.Marshal(map[string]any{
+		"enabled":  false,
+		"baseUrl":  otherURL,
+		"mappings": []map[string]string{},
+	})
+	rec = doIngestHTTP(t, handler, adminKey, http.MethodPut, "/admin/api/cd2-watch", string(newHostBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("new host PUT after clear status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.HasToken || resp.BaseURL != otherURL {
+		t.Fatalf("unexpected response after re-pointing host: %+v", resp)
+	}
+}

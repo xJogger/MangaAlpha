@@ -980,6 +980,7 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		s.writeDBError(w, r, err)
 		return
 	}
+	s.stopLibraryWatch(libraryID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

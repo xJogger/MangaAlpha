@@ -183,12 +183,31 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	existingCfg, err := s.store.GetCD2WatchConfig(r.Context())
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	hasSavedToken, err := s.store.HasCD2WatchToken(r.Context())
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	clearToken := req.ClearToken
+	if hasSavedToken && !clearToken && (req.Token == nil || strings.TrimSpace(*req.Token) == "") && !sameSchemeAndHost(cleanURL, existingCfg.BaseURL) {
+		if cleanURL != "" {
+			writeError(w, http.StatusBadRequest, "TOKEN_REQUIRED", "修改 CloudDrive2 服务器地址后，请重新输入 API Token 或勾选清空已保存 Token。")
+			return
+		}
+		clearToken = true
+	}
+
 	saved, err := s.store.SaveCD2WatchConfig(r.Context(), database.CD2WatchConfig{
 		Enabled:     req.Enabled,
 		BaseURL:     cleanURL,
 		InsecureTLS: req.InsecureTLS,
 		Mappings:    req.Mappings,
-	}, req.Token, req.ClearToken)
+	}, req.Token, clearToken)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return

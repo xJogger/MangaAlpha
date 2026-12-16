@@ -75,6 +75,9 @@ type Manager struct {
 	wg     sync.WaitGroup
 	stop   sync.Once
 
+	// syncMu serializes Sync, StopLibrary, and Close.
+	// Strict lock order: syncMu -> mu (never acquire syncMu while holding mu).
+	syncMu  sync.Mutex
 	mu      sync.Mutex
 	active  map[string]*managedWatcher
 	failed  map[string]LibraryWatchStatus
@@ -157,7 +160,12 @@ func (m *Manager) Start(ctx context.Context) {
 
 // Sync reconciles active watchers against the current database library list.
 func (m *Manager) Sync(ctx context.Context) error {
-	if m == nil || m.store == nil || m.ctx.Err() != nil {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	if m.ctx.Err() != nil {
 		return nil
 	}
 	if ctx == nil {
@@ -166,6 +174,9 @@ func (m *Manager) Sync(ctx context.Context) error {
 	libs, err := m.store.LibrariesBasic(ctx, false)
 	if err != nil {
 		return err
+	}
+	if m.ctx.Err() != nil {
+		return nil
 	}
 
 	desired := make(map[string]database.Library)
@@ -178,15 +189,16 @@ func (m *Manager) Sync(ctx context.Context) error {
 	// 1. Stop watchers that are no longer desired or whose root path changed.
 	var toClose []Watcher
 	var clearedRoots []string
+	var canceledIDs []string
 	m.mu.Lock()
 	for libID, mw := range m.active {
 		lib, ok := desired[libID]
 		if !ok {
 			toClose = append(toClose, mw.watcher)
 			clearedRoots = append(clearedRoots, mw.rootPath)
+			canceledIDs = append(canceledIDs, libID)
 			delete(m.active, libID)
 			delete(m.libRoot, libID)
-			m.coalescer.CancelLibrary(libID)
 			continue
 		}
 		cleanDesired := filepath.Clean(strings.TrimSpace(lib.RootPath))
@@ -194,9 +206,9 @@ func (m *Manager) Sync(ctx context.Context) error {
 		if mw.rootPath != cleanDesired || stats.Degraded {
 			toClose = append(toClose, mw.watcher)
 			clearedRoots = append(clearedRoots, mw.rootPath)
+			canceledIDs = append(canceledIDs, libID)
 			delete(m.active, libID)
 			delete(m.libRoot, libID)
-			m.coalescer.CancelLibrary(libID)
 		}
 	}
 	for libID := range m.failed {
@@ -206,6 +218,9 @@ func (m *Manager) Sync(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 
+	for _, libID := range canceledIDs {
+		m.coalescer.CancelLibrary(libID)
+	}
 	for _, w := range toClose {
 		_ = w.Close()
 	}
@@ -288,11 +303,15 @@ func (m *Manager) Sync(ctx context.Context) error {
 			continue
 		}
 
+		var replacedWatcher Watcher
 		m.mu.Lock()
 		if m.ctx.Err() != nil {
 			m.mu.Unlock()
 			_ = watcher.Close()
 			return m.ctx.Err()
+		}
+		if prev, exists := m.active[libID]; exists && prev != nil {
+			replacedWatcher = prev.watcher
 		}
 		delete(m.failed, libID)
 		m.active[libID] = &managedWatcher{
@@ -303,6 +322,9 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		m.libRoot[libID] = cleanRoot
 		m.mu.Unlock()
+		if replacedWatcher != nil {
+			_ = replacedWatcher.Close()
+		}
 
 		m.logger.Info("local filesystem watcher started",
 			"library_id", libID, "mount_kind", probe.Kind, "fs_type", probe.FSType)
@@ -320,6 +342,9 @@ func (m *Manager) StopLibrary(libraryID string) {
 	if libraryID == "" {
 		return
 	}
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
 	m.mu.Lock()
 	mw := m.active[libraryID]
 	delete(m.active, libraryID)
@@ -379,6 +404,7 @@ func (m *Manager) Close() {
 	}
 	m.stop.Do(func() {
 		m.cancel()
+		m.syncMu.Lock()
 		m.mu.Lock()
 		watchers := make([]Watcher, 0, len(m.active))
 		for _, mw := range m.active {
@@ -391,6 +417,8 @@ func (m *Manager) Close() {
 		for _, w := range watchers {
 			_ = w.Close()
 		}
+		m.syncMu.Unlock()
+
 		m.coalescer.Close()
 		m.wg.Wait()
 	})

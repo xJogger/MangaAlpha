@@ -303,3 +303,114 @@ func TestClientAndSubscriberPushStreamRenameIdleProbeAndReconnect(t *testing.T) 
 		t.Fatalf("unexpected final status: %+v", st)
 	}
 }
+
+func TestSubscriberConcurrentReloadAndCloseNoOrphanStreamLeak(t *testing.T) {
+	t.Parallel()
+	const token = "cd2-reload-race-token"
+
+	var activeStreams atomic.Int32
+	var totalStreams atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != endpointPushMessage {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		activeStreams.Add(1)
+		totalStreams.Add(1)
+		defer activeStreams.Add(-1)
+
+		w.Header().Set("Content-Type", grpcWebContentType)
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	store := &stubCD2Store{
+		cfg: database.CD2WatchConfig{
+			Enabled: true,
+			BaseURL: srv.URL,
+			Mappings: []database.CD2WatchMapping{
+				{CD2Prefix: "/115/Manga", LibraryID: "lib-115"},
+			},
+		},
+		token: token,
+		libs: []database.Library{
+			{ID: "lib-115", Name: "115 Manga", ProviderType: database.Provider115, Enabled: true},
+		},
+	}
+
+	sub := NewSubscriber(store, &stubCD2Notifier{ch: make(chan ingest.NotifyRequest, 4)}, nil, SubscriberOptions{
+		IdleProbeInterval: 10 * time.Second,
+		IdleProbeTimeout:  500 * time.Millisecond,
+		ReconnectBackoffs: []time.Duration{20 * time.Millisecond},
+	})
+	sub.Start()
+
+	// Phase 1: Concurrent Reload() burst under -race must serialize and leave at most 1 live generation.
+	var reloadWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		reloadWG.Add(1)
+		go func() {
+			defer reloadWG.Done()
+			for j := 0; j < 6; j++ {
+				sub.Reload()
+				_ = sub.Status()
+			}
+		}()
+	}
+	reloadWG.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if activeStreams.Load() <= 1 && totalStreams.Load() > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cur := activeStreams.Load(); cur > 1 {
+		t.Fatalf("orphan stream leak after concurrent Reload(): activeStreams=%d (want <= 1)", cur)
+	}
+
+	// Phase 2: Concurrent Reload() racing directly with Close() must exit every stream cleanly.
+	var closeWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			for j := 0; j < 4; j++ {
+				sub.Reload()
+			}
+		}()
+	}
+	closeWG.Add(2)
+	go func() {
+		defer closeWG.Done()
+		time.Sleep(2 * time.Millisecond)
+		sub.Close()
+	}()
+	go func() {
+		defer closeWG.Done()
+		time.Sleep(3 * time.Millisecond)
+		sub.Close()
+	}()
+	closeWG.Wait()
+	sub.Close()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if activeStreams.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if remaining := activeStreams.Load(); remaining != 0 {
+		t.Fatalf("orphan stream leak after Close(): activeStreams=%d (totalStreams=%d)", remaining, totalStreams.Load())
+	}
+	if totalStreams.Load() == 0 {
+		t.Fatal("expected at least one stream connection during concurrent Reload stress test")
+	}
+}

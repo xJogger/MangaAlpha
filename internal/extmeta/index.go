@@ -1188,7 +1188,9 @@ LIMIT ?`, matchExpr, recallBudget)
 type galleryMatch struct {
 	gid, rootGID        int64
 	cores, authors      []string
+	rawAuthors          []string
 	artists             []string
+	rawArtists          []string
 	parenContexts       []string
 	issues              []bangumi.MagazineIssue
 	tier                int
@@ -1534,6 +1536,8 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		g.artists = titleKeys(append(slices.Clone(titleParts.artists), jpnParts.artists...))
 		item.candAuthorRaw = mergeUniqueStrings(titleParts.rawAuthors, jpnParts.rawAuthors)
 		item.candArtistRaw = mergeUniqueStrings(titleParts.rawArtists, jpnParts.rawArtists)
+		g.rawAuthors = item.candAuthorRaw
+		g.rawArtists = item.candArtistRaw
 		candMods := extractReleaseModifiers(item.title, item.titleJPN)
 		g.modifierMatched, g.modifierExtra = compareModifiers(plan.queryMods, candMods)
 
@@ -1886,10 +1890,12 @@ func evaluateGalleryAuthorMatch(
 		candKeys = mergeUniqueStrings(candKeys, tagAllKeys)
 		candRaw = mergeUniqueStrings(candRaw, tagCreators.all)
 		g.authors = candKeys
+		g.rawAuthors = candRaw
 		if len(tagCreators.artists) > 0 {
 			candArtistKeys = mergeUniqueStrings(candArtistKeys, titleKeys(tagCreators.artists))
 			candArtistRaw = mergeUniqueStrings(candArtistRaw, tagCreators.artists)
 			g.artists = candArtistKeys
+			g.rawArtists = candArtistRaw
 		}
 	}
 
