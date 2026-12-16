@@ -20,7 +20,9 @@ import android.util.LruCache
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import kotlinx.coroutines.test.StandardTestDispatcher
 import io.github.xjogger.fakekomga115.EinkBookshelfActivity
 import io.github.xjogger.fakekomga115.NativeReaderActivity
 import io.github.xjogger.fakekomga115.reader.data.PersistedProgressEntry
@@ -72,8 +74,13 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h800dp-notnight-mdpi")
 class EinkBookshelfLifecycleTest {
+    // StandardTestDispatcher (unlike default UnconfinedTestDispatcher) queues Dispatchers.IO/Default
+    // resumptions onto TestCoroutineScheduler so Recomposer/ViewRootImpl always execute on Main.
+    private val testDispatcher = StandardTestDispatcher()
+
+    @OptIn(ExperimentalTestApi::class)
     @get:Rule
-    val compose = createEmptyComposeRule()
+    val compose = createEmptyComposeRule(effectContext = testDispatcher)
 
     private val app: Application get() = RuntimeEnvironment.getApplication()
     private lateinit var server: LocalTestHttpServer
@@ -271,10 +278,14 @@ class EinkBookshelfLifecycleTest {
         // Drain MainLooper & Compose GlobalSnapshotManager trampolines before Robolectric clears
         // the looper queue, preventing AndroidUiDispatcher.scheduledTrampolineDispatch wedging.
         Snapshot.sendApplyNotifications()
+        testDispatcher.scheduler.runCurrent()
         shadowOf(Looper.getMainLooper()).idle()
+        testDispatcher.scheduler.runCurrent()
         compose.waitForIdle()
         Snapshot.sendApplyNotifications()
+        testDispatcher.scheduler.runCurrent()
         shadowOf(Looper.getMainLooper()).idle()
+        testDispatcher.scheduler.runCurrent()
     }
 
     // -------------------------------------------------------------------------
@@ -1593,13 +1604,17 @@ class EinkBookshelfLifecycleTest {
         val looper = shadowOf(Looper.getMainLooper())
         while (System.nanoTime() < deadline) {
             Snapshot.sendApplyNotifications()
+            testDispatcher.scheduler.runCurrent()
             looper.idleFor(25, TimeUnit.MILLISECONDS)
+            testDispatcher.scheduler.runCurrent()
             compose.waitForIdle()
             if (condition()) return
             Thread.sleep(20)
         }
         Snapshot.sendApplyNotifications()
+        testDispatcher.scheduler.runCurrent()
         looper.idleFor(25, TimeUnit.MILLISECONDS)
+        testDispatcher.scheduler.runCurrent()
         compose.waitForIdle()
         assertTrue("Condition was not satisfied within ${timeoutSeconds}s", condition())
     }
