@@ -125,8 +125,14 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 	bookPath := "/api/v1/books/volume/thumbnail"
 	scoped := "?u=" + reader.ID + "&v=1"
 	for _, path := range []string{seriesPath, bookPath} {
-		rec := request("reader", path+scoped, "*", http.StatusOK)
-		if rec.Header().Get("Cache-Control") != "private, no-store" || rec.Header().Get("ETag") != "" {
+		missing := request("reader", path+scoped, "*", http.StatusNotFound)
+		if missing.Header().Get("Cache-Control") != "private, no-store" || missing.Header().Get("ETag") != "" ||
+			missing.Header().Get("X-FK115-Cover-Status") != "missing" {
+			t.Fatalf("missing cover headers = %v", missing.Header())
+		}
+		rec := request("reader", path+scoped+"&placeholder=1", "*", http.StatusOK)
+		if rec.Header().Get("Cache-Control") != "private, no-store" || rec.Header().Get("ETag") != "" ||
+			rec.Header().Get("Content-Type") != "image/png" {
 			t.Fatalf("placeholder headers = %v", rec.Header())
 		}
 	}
@@ -252,6 +258,14 @@ func TestKomgaThumbnailWarmingOptIn(t *testing.T) {
 		f.handler.ServeHTTP(rec, req)
 		return rec
 	}
+	assertMissing := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Cache-Control") != "private, no-store" ||
+			rec.Body.Len() != 0 || rec.Header().Get("Retry-After") != "" ||
+			rec.Header().Get("X-FK115-Cover-Status") != "missing" {
+			t.Errorf("missing cover response: status=%d headers=%v bytes=%d", rec.Code, rec.Header(), rec.Body.Len())
+		}
+	}
 	assertPlaceholder := func(rec *httptest.ResponseRecorder) {
 		t.Helper()
 		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" ||
@@ -262,7 +276,8 @@ func TestKomgaThumbnailWarmingOptIn(t *testing.T) {
 	}
 	paths := []string{"/api/v1/series/series/thumbnail", "/api/v1/books/volume/thumbnail"}
 	for _, path := range paths {
-		assertPlaceholder(request(path + "?defer=1"))
+		assertMissing(request(path + "?defer=1"))
+		assertPlaceholder(request(path + "?defer=1&placeholder=1"))
 	}
 	f.exec(t, `
 INSERT INTO series_metadata(series_id,bgm_subject_id,cover_source,updated_at)
@@ -288,32 +303,35 @@ VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
 	})
 
 	type response struct {
-		path     string
-		deferred bool
-		rec      *httptest.ResponseRecorder
+		path string
+		rec  *httptest.ResponseRecorder
 	}
 	responses := make(chan response, len(paths)*3)
 	for _, path := range paths {
-		go func() { responses <- response{path, true, request(path + "?defer=1")} }()
-		go func() { responses <- response{path, true, request(path + "?defer=1&placeholder=0")} }()
-		go func() { responses <- response{path, false, request(path)} }()
+		go func() { responses <- response{path, request(path + "?defer=1")} }()
+		go func() { responses <- response{path, request(path + "?defer=1&placeholder=0")} }()
+		go func() { responses <- response{path, request(path)} }()
 	}
 	for range cap(responses) {
 		got := <-responses
-		if !got.deferred {
-			assertPlaceholder(got.rec)
-			continue
-		}
 		rec := got.rec
 		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "private, no-store" ||
 			rec.Header().Get("Retry-After") != "2" || rec.Header().Get("X-FK115-Cover-Status") != "warming" ||
 			rec.Body.Len() != 0 {
-			t.Errorf("%s deferred response: status=%d headers=%v bytes=%d", got.path, rec.Code, rec.Header(), rec.Body.Len())
+			t.Errorf("%s warming response: status=%d headers=%v bytes=%d", got.path, rec.Code, rec.Header(), rec.Body.Len())
 		}
 	}
 	close(release)
 	for _, path := range paths {
-		rec := request(path + "?defer=1&placeholder=0&_r=1")
+		var rec *httptest.ResponseRecorder
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			rec = request(path + "?defer=1&placeholder=0&_r=1")
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("X-FK115-Cover-Status") != "warming" || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/jpeg" || rec.Body.Len() == 0 {
 			t.Errorf("%s warmed response: status=%d headers=%v bytes=%d", path, rec.Code, rec.Header(), rec.Body.Len())
 		}
@@ -349,19 +367,27 @@ func TestKomgaThumbnailWithoutPlaceholderKeepsColdArchivesUnindexed(t *testing.T
 	} {
 		t.Run(path, func(t *testing.T) {
 			url := "/api/v1/" + path + "/thumbnail"
-			missing := f.request(t, "owner", http.MethodGet, url+"?placeholder=0", "", http.StatusNotFound)
-			if missing.Header().Get("X-FK115-Cover-Status") != "missing" ||
-				missing.Header().Get("Cache-Control") != "private, no-store" || missing.Body.Len() != 0 {
-				t.Fatalf("missing thumbnail: headers=%v bytes=%d", missing.Header(), missing.Body.Len())
+			for _, u := range []string{url, url + "?placeholder=0"} {
+				missing := f.request(t, "owner", http.MethodGet, u, "", http.StatusNotFound)
+				if missing.Header().Get("X-FK115-Cover-Status") != "missing" ||
+					missing.Header().Get("Cache-Control") != "private, no-store" || missing.Body.Len() != 0 {
+					t.Fatalf("missing thumbnail %s: headers=%v bytes=%d", u, missing.Header(), missing.Body.Len())
+				}
 			}
-			placeholder := f.request(t, "owner", http.MethodGet, url, "", http.StatusOK)
+			placeholder := f.request(t, "owner", http.MethodGet, url+"?placeholder=1", "", http.StatusOK)
 			if placeholder.Header().Get("Content-Type") != "image/png" ||
 				placeholder.Header().Get("Cache-Control") != "private, no-store" ||
 				placeholder.Header().Get("X-FK115-Cover-Status") != "" {
 				t.Fatalf("placeholder headers: %v", placeholder.Header())
 			}
-			if _, err := png.Decode(placeholder.Body); err != nil {
+			img, err := png.Decode(placeholder.Body)
+			if err != nil {
 				t.Fatalf("decode placeholder PNG: %v", err)
+			}
+			b := img.Bounds()
+			_, _, _, alpha := img.At(b.Min.X, b.Min.Y).RGBA()
+			if b.Dx() != 1 || b.Dy() != 1 || alpha != 0 {
+				t.Fatalf("expected 1x1 transparent PNG, got %dx%d alpha=%d", b.Dx(), b.Dy(), alpha)
 			}
 		})
 	}

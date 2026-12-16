@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/testutil/pdffixture"
 )
 
@@ -991,3 +992,96 @@ func TestPDFSharedCompilationCacheAcrossIndependentRenderers(t *testing.T) {
 		t.Fatal("post-concurrent render differed from initial render")
 	}
 }
+
+func TestV451PDFDiagnosticErrorSanitizedAndSkipsCancel(t *testing.T) {
+	prevRec := diagnostics.Default()
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics.SetDefault(rec)
+	t.Cleanup(func() { diagnostics.SetDefault(prevRec) })
+
+	store, err := database.OpenTestStore(t, t.TempDir()+"/pdfdiag.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	renderer := newPDFRenderer()
+	t.Cleanup(renderer.close)
+
+	corruptBook := database.Book{ID: "pdf-diag-corrupt", Name: "corrupt.pdf", Size: 32}
+
+	// 1. Canceled open error must NOT emit diagnostic events.
+	canceledSvc := &pdfService{
+		store:    store,
+		renderer: renderer,
+		open: func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+			return nil, 0, context.Canceled
+		},
+	}
+	if _, err := canceledSvc.listPages(t.Context(), corruptBook); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled open err=%v, want context.Canceled", err)
+	}
+	if events := rec.Recent(20); len(events) != 0 {
+		t.Fatalf("canceled PDF open emitted unexpected events: %+v", events)
+	}
+
+	// 2. Non-canceled open error containing private path/secret is sanitized and throttled.
+	openFailSvc := &pdfService{
+		store:    store,
+		renderer: renderer,
+		open: func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+			return nil, 0, errors.New("open /home/alice/private/secret.pdf failed: token=superSecretToken123")
+		},
+	}
+	for range 3 {
+		if _, err := openFailSvc.listPages(t.Context(), corruptBook); err == nil {
+			t.Fatal("expected open error")
+		}
+	}
+	events := rec.Recent(20)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 throttled PDF open error event, got %d: %+v", len(events), events)
+	}
+	if events[0].Component != "archive" || events[0].Stage != "archive_index" ||
+		events[0].Meta["format"] != formatPDF || events[0].CorrelationID != corruptBook.ID {
+		t.Fatalf("unexpected PDF diagnostic event: %+v", events[0])
+	}
+	exported := rec.ExportText(20)
+	for _, secret := range []string{"/home/alice", "superSecretToken123"} {
+		if strings.Contains(exported, secret) {
+			t.Fatalf("PDF diagnostic leaked %q:\n%s", secret, exported)
+		}
+	}
+
+	// 3. Corrupt PDF bytes fail indexing and emit sanitized LevelError with format="pdf".
+	badBytesBook := database.Book{ID: "pdf-diag-badbytes", Name: "broken.pdf", Size: 16}
+	badBytesSvc := &pdfService{
+		store:    store,
+		renderer: renderer,
+		open: func(context.Context, database.Book) (ReaderAtCloser, int64, error) {
+			raw := []byte("not-a-valid-pdf!")
+			return pdfDiagReaderAtCloser{bytes.NewReader(raw)}, int64(len(raw)), nil
+		},
+	}
+	if _, err := badBytesSvc.listPages(t.Context(), badBytesBook); err == nil {
+		t.Fatal("expected invalid PDF error")
+	}
+	var foundInvalid bool
+	for _, ev := range rec.Recent(20) {
+		if ev.CorrelationID == badBytesBook.ID && ev.Component == "archive" && ev.Meta["format"] == formatPDF {
+			foundInvalid = true
+		}
+	}
+	if !foundInvalid {
+		t.Fatalf("expected archive/pdf diagnostic event for corrupt PDF, got %+v", rec.Recent(20))
+	}
+}
+
+type pdfDiagReaderAtCloser struct {
+	*bytes.Reader
+}
+
+func (pdfDiagReaderAtCloser) Close() error { return nil }

@@ -165,12 +165,13 @@ VALUES('cover-series',303,1,'bangumi',?)`, now); err != nil {
 	if _, err := store.DB().ExecContext(ctx, "UPDATE series_metadata SET is_nsfw=0,nsfw_lock=1 WHERE series_id='cover-series'"); err != nil {
 		t.Fatal(err)
 	}
-	locked := get(disabledKey, cover, http.StatusOK)
-	if bytes.Equal(locked.Body.Bytes(), allowed.Body.Bytes()) || downloads.Load() != 1 {
+	locked := get(disabledKey, cover, http.StatusNotFound)
+	if locked.Header().Get("X-FK115-Cover-Status") != "missing" ||
+		bytes.Equal(locked.Body.Bytes(), allowed.Body.Bytes()) || downloads.Load() != 1 {
 		t.Fatal("local classification override exposed the private disk cover")
 	}
 	before := upstream.Load()
-	get(disabledKey, cover, http.StatusOK)
+	get(disabledKey, cover, http.StatusNotFound)
 	if upstream.Load() != before {
 		t.Fatal("missing public cover was not negative cached")
 	}
@@ -300,7 +301,11 @@ INSERT INTO entries(id,title,cover_url,is_nsfw) VALUES('fixture-entry','Blue Riv
 		}
 		w := requestCover(true)
 		isFallback := bytes.Equal(w.Body.Bytes(), png)
-		if w.Code != http.StatusOK || isFallback != (mode != database.CoverSourceBook) ||
+		wantCode := http.StatusOK
+		if mode == database.CoverSourceBook {
+			wantCode = http.StatusNotFound
+		}
+		if w.Code != wantCode || isFallback != (mode != database.CoverSourceBook) ||
 			(isFallback && (w.Header().Get("Cache-Control") != "private, no-cache" || w.Header().Get("Content-Type") != "image/png")) {
 			t.Fatalf("mode %s returned status=%d and fallback=%v", mode, w.Code, isFallback)
 		}

@@ -29,14 +29,17 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/login/set-cookie", s.komgaSetCookie)
 	r.Post("/login/set-cookie", s.komgaSetCookie)
 
+	r.Get("/oauth2/providers", s.emptyList)
 	r.Get("/server/capabilities", s.komgaCapabilities)
 	r.Get("/bangumi/lookup", s.komgaBangumiLookup)
 	r.Get("/sse/v1/events", s.komgaSSEEvents)
 	r.Get("/libraries", s.komgaLibraries)
+	r.Get("/libraries/{libraryId}", s.komgaLibraryByID)
 	r.Get("/users/me", s.komgaMe)
 	r.Get("/client-settings/global/list", s.komgaGlobalClientSettings)
 	r.Get("/client-settings/user/list", s.komgaClientSettings)
 	r.Patch("/client-settings/user", s.patchKomgaClientSettings)
+	r.Delete("/client-settings/user", s.deleteKomgaClientSettings)
 
 	r.Get("/series", s.komgaSeries)
 	r.Get("/series/new", s.komgaSeriesNew)
@@ -49,8 +52,11 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Delete("/series/{seriesID}/read-progress", s.deleteKomgaSeriesReadProgress)
 	r.Get("/series/{seriesID}/books", s.komgaSeriesBooks)
 	r.Get("/series/{seriesID}/thumbnail", s.komgaSeriesThumbnail)
+	r.Head("/series/{seriesID}/thumbnail", s.komgaSeriesThumbnail)
+	r.Get("/series/{seriesID}/thumbnails", s.komgaSeriesThumbnails)
 
 	r.Get("/books", s.komgaBooks)
+	r.Get("/books/latest", s.komgaBooksLatest)
 	r.Get("/books/ondeck", s.komgaBooksOnDeck)
 	r.Post("/books/list", s.komgaBooksList)
 	r.Get("/books/{bookID}", s.komgaBookByID)
@@ -66,9 +72,13 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/books/{bookID}/pages", s.komgaPages)
 	r.Get("/books/{bookID}/load-status", s.komgaBookLoadStatus)
 	r.Get("/books/{bookID}/pages/{pageNumber}", s.komgaPageImage)
+	r.Head("/books/{bookID}/pages/{pageNumber}", s.komgaPageImageHead)
 	r.Get("/books/{bookID}/pages/{pageNumber}/raw", s.komgaRawPageImage)
-	r.Get("/books/{bookID}/pages/{pageNumber}/thumbnail", s.komgaBookPlaceholderThumbnail)
+	r.Get("/books/{bookID}/pages/{pageNumber}/thumbnail", s.komgaBookPageThumbnail)
+	r.Head("/books/{bookID}/pages/{pageNumber}/thumbnail", s.komgaBookPageThumbnail)
 	r.Get("/books/{bookID}/thumbnail", s.komgaBookThumbnail)
+	r.Head("/books/{bookID}/thumbnail", s.komgaBookThumbnail)
+	r.Get("/books/{bookID}/thumbnails", s.komgaBookThumbnails)
 	r.With(s.requireAdmin).Patch("/books/{bookID}/metadata", s.patchKomgaBookMetadata)
 
 	r.Get("/collections", s.komgaCollections)
@@ -78,6 +88,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Delete("/collections/{id}", s.komgaDeleteCollection)
 	r.Get("/collections/{id}/series", s.komgaCollectionSeries)
 	r.Get("/collections/{id}/thumbnail", s.komgaCollectionThumbnail)
+	r.Head("/collections/{id}/thumbnail", s.komgaCollectionThumbnail)
 	r.Get("/collections/{id}/thumbnails", s.emptyList)
 
 	r.Get("/readlists", s.komgaReadLists)
@@ -90,6 +101,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/readlists/{id}/books/{bookID}/next", s.komgaReadListBookNext)
 	r.Get("/readlists/{id}/books/{bookID}/previous", s.komgaReadListBookPrevious)
 	r.Get("/readlists/{id}/thumbnail", s.komgaReadListThumbnail)
+	r.Head("/readlists/{id}/thumbnail", s.komgaReadListThumbnail)
 	r.Get("/readlists/{id}/thumbnails", s.emptyList)
 
 	r.Get("/genres", s.komgaGenres)
@@ -100,7 +112,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/authors", s.komgaAuthors)
 	r.Get("/authors/names", s.komgaAuthorNames)
 	r.Get("/languages", s.emptyList)
-	r.Get("/age-ratings", s.emptyList)
+	r.Get("/age-ratings", s.komgaAgeRatings)
 }
 
 func (s *Server) komgaCapabilities(w http.ResponseWriter, _ *http.Request) {
@@ -149,30 +161,7 @@ func (s *Server) komgaLibraries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(libraries))
 	for _, library := range libraries {
-		entry := map[string]any{
-			"id": library.ID, "name": library.Name, "root": "",
-			"providerType":              library.ProviderType,
-			"webdavAccountName":         library.WebDAVAccountName,
-			"importComicInfoBook":       false,
-			"importComicInfoSeries":     false,
-			"importComicInfoCollection": false,
-			"importComicInfoReadList":   false,
-			"importEpubBook":            false,
-			"importEpubSeries":          false,
-			"oneshotsDirectory": func() any {
-				if library.OneShot {
-					return "."
-				}
-				if library.OneshotsDirectory != "" {
-					return library.OneshotsDirectory
-				}
-				return nil
-			}(),
-		}
-		if len(library.UnionLayers) > 0 {
-			entry["unionLayers"] = library.UnionLayers
-		}
-		out = append(out, entry)
+		out = append(out, komgaLibraryDTO(library))
 	}
 	writeJSON(w, 200, out)
 }
@@ -189,6 +178,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
 	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
 	filters := legacyKomgaFilters(r, "series")
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
 		Search:        filters.Search,
 		LibraryIDs:    filters.LibraryIDs,
@@ -203,11 +193,13 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		ScrapeStatus:  strings.TrimSpace(r.URL.Query().Get("scrape_status")),
 		GroupBangumi:  group,
 		OneShot:       filters.OneShot,
+		Filter:        filters.Filter,
 		Empty:         filters.Empty,
 		Page:          page,
 		Size:          size,
 		Unpaged:       unpaged,
-		Sort:          r.URL.Query().Get("sort"),
+		Sort:          firstSort,
+		Sorts:         sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -475,6 +467,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
 	unpaged := r.URL.Query().Get("unpaged") == "true"
 	filters := legacyKomgaFilters(r, "books")
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:             filters.Search,
 		LibraryIDs:         filters.LibraryIDs,
@@ -489,7 +482,8 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		Page:               page,
 		Size:               size,
 		Unpaged:            unpaged,
-		Sort:               r.URL.Query().Get("sort"),
+		Sort:               firstSort,
+		Sorts:              sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -1095,96 +1089,15 @@ func writeThumbnailCanceled(w http.ResponseWriter, r *http.Request, err error) b
 	return false
 }
 
-func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "private, no-store")
-	id := chi.URLParam(r, "bookID")
-	if s.thumbs == nil {
-		s.komgaBookPlaceholderThumbnail(w, r)
-		return
-	}
-	thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
-	data, ok, err := s.thumbs.GetBookCoverForThumbnail(thumbCtx, id)
-	if writeThumbnailCanceled(w, r, err) {
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-		return
-	}
-	if !ok || err != nil {
-		s.writeKomgaThumbnailFallback(w, r, err)
-		return
-	}
-	s.writeKomgaCover(w, r, data)
-}
-
-func writeBookCover(w http.ResponseWriter, data thumbnail.Data) {
+func writeBookCover(w http.ResponseWriter, r *http.Request, data thumbnail.Data) {
 	w.Header().Set("Content-Type", data.MediaType)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data.Bytes)))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_, _ = w.Write(data.Bytes)
-}
-
-func (s *Server) komgaBookPlaceholderThumbnail(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID")); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
-		return
-	}
-	s.writeKomgaThumbnailFallback(w, r, nil)
-}
-
-func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "private, no-store")
-	id := chi.URLParam(r, "seriesID")
-	var data thumbnail.Data
-	var ok bool
-	var err error
-	if s.thumbs == nil {
-		_, err = s.store.SeriesByID(r.Context(), id)
-	} else {
-		thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
-		data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, id)
-	}
-	if writeThumbnailCanceled(w, r, err) {
-		return
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
-		return
-	}
-	if err != nil && !errors.Is(err, thumbnail.ErrCoverWarming) {
-		s.logger.Error("series thumbnail", "error", err)
-	}
-	if !ok || err != nil {
-		s.writeKomgaThumbnailFallback(w, r, err)
-		return
-	}
-	s.writeKomgaCover(w, r, data)
-}
-
-func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Request, err error) {
-	if writeThumbnailCanceled(w, r, err) {
-		return
-	}
-	query := r.URL.Query()
-	if errors.Is(err, thumbnail.ErrCoverWarming) && query.Get("defer") == "1" {
-		w.Header().Set("Cache-Control", "private, no-store")
-		w.Header().Set("Retry-After", "2")
-		w.Header().Set("X-FK115-Cover-Status", "warming")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if query.Get("placeholder") == "0" {
-		w.Header().Set("Cache-Control", "private, no-store")
-		w.Header().Set("X-FK115-Cover-Status", "missing")
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	s.writeUncachedPlaceholder(w)
 }
 
 func writePrivateAuthVary(w http.ResponseWriter, r *http.Request, principal authPrincipal) {
@@ -1212,7 +1125,7 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 	etag := fmt.Sprintf(`W/"%x-%t"`, sum[:8], showNSFW)
 	w.Header().Set("ETag", etag)
 	if q.Has("u") && (uid == "" || uid != principal.UserID) {
-		writeBookCover(w, data)
+		writeBookCover(w, r, data)
 		return
 	}
 
@@ -1228,6 +1141,10 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 	}
 	w.Header().Set("Content-Type", data.MediaType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data.Bytes)))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_, _ = w.Write(data.Bytes)
 }
 
@@ -1375,7 +1292,7 @@ func seriesDTOFull(
 	}
 	var releaseDate any
 	if booksMeta.ReleaseDate != "" {
-		releaseDate = booksMeta.ReleaseDate
+		releaseDate = normalizeKomgaReleaseDate(booksMeta.ReleaseDate)
 	}
 	var ageRating any
 	if meta.AgeRating != nil {
@@ -1491,7 +1408,7 @@ func bookDTOWithProgressAndMeta(
 	}
 	var releaseDate any
 	if meta.HasReleaseDate() {
-		releaseDate = meta.ReleaseDate
+		releaseDate = normalizeKomgaReleaseDate(meta.ReleaseDate)
 	}
 	tags := meta.Tags
 	if tags == nil {
@@ -1524,6 +1441,8 @@ func bookDTOWithProgressAndMeta(
 				pagesCount = 0
 			}
 		}
+	} else if archive.IsPDF(item.Name) {
+		mediaProfile = "PDF"
 	}
 
 	dto := map[string]any{

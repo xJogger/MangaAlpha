@@ -104,22 +104,16 @@ func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
 		if !sharedAll && len(principal.AllowedLibraryIDs) > 0 {
 			sharedLibs = append([]string(nil), principal.AllowedLibraryIDs...)
 		}
-		if wantsSession, remember := wantsKomgaSessionToken(r); wantsSession {
-			switch {
-			case principal.Method == "session" && principal.RawSession != "":
+		switch {
+		case principal.Method == "basic":
+			if _, err := s.issueBasicSessionToken(w, r, principal, explicitKomgaRememberMe(r)); err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+		case principal.Method == "session" && principal.RawSession != "":
+			if wantsSession, _ := wantsKomgaSessionToken(r); wantsSession {
 				// Echo active session token without creating duplicate auth_sessions rows.
 				w.Header().Set("X-Auth-Token", principal.RawSession)
-			case principal.Method == "basic":
-				rawToken, _, err := s.store.CreateSessionForUser(r.Context(), principal.UserID, principal.Username, remember, r.UserAgent())
-				if err != nil {
-					s.writeDBError(w, r, err)
-					return
-				}
-				if devID := requestDeviceID(r); devID != "" {
-					_ = s.store.BindSessionDeviceID(r.Context(), rawToken, principal.UserID, devID)
-				}
-				s.setSessionCookies(w, r, rawToken, remember)
-				w.Header().Set("X-Auth-Token", rawToken)
 			}
 		}
 	} else if admin, has, err := s.store.Admin(r.Context()); err == nil && has && admin.Username != "" {
@@ -302,8 +296,8 @@ func validateClientSetting(key string, value *string) error {
 		return errors.New("client setting key is too long")
 	case strings.HasPrefix(key, "android.") && !isAndroidReaderSetting(key):
 		return errors.New("Android reader setting key must be android.reader.global, android.reader.series.<seriesId>, android.reader.eink.global or android.reader.eink.series.<seriesId>")
-	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !isAndroidReaderSetting(key):
-		return errors.New("client setting key must start with koharia., webui. or android.reader.")
+	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !strings.HasPrefix(key, "kmreader.") && !isAndroidReaderSetting(key):
+		return errors.New("client setting key must start with koharia., webui., kmreader. or android.reader.")
 	}
 	lowerKey := strings.ToLower(key)
 	for _, marker := range []string{"token", "authorization", "cookie", "password"} {
@@ -365,6 +359,7 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
 		Search:        filters.Search,
 		LibraryIDs:    filters.LibraryIDs,
@@ -382,7 +377,8 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 		Page:          page,
 		Size:          size,
 		Unpaged:       unpaged,
-		Sort:          r.URL.Query().Get("sort"),
+		Sort:          firstSort,
+		Sorts:         sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -403,6 +399,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:      filters.Search,
 		LibraryIDs:  filters.LibraryIDs,
@@ -417,7 +414,8 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		Page:        page,
 		Size:        size,
 		Unpaged:     unpaged,
-		Sort:        r.URL.Query().Get("sort"),
+		Sort:        firstSort,
+		Sorts:       sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -489,6 +487,43 @@ func legacyKomgaFilters(r *http.Request, target string) komgaSearchFilters {
 			return filters
 		}
 		filters.Statuses = sList
+		var extraNodes []database.FilterNode
+		if complete := boolQuery(r, "complete"); complete != nil {
+			op := "isfalse"
+			if *complete {
+				op = "istrue"
+			}
+			extraNodes = append(extraNodes, database.FilterNode{Field: "complete", Op: op, BoolValue: complete})
+		}
+		if ageRatings := listQuery(r, "age_rating"); len(ageRatings) > 0 {
+			var ageChoices []database.FilterNode
+			for _, rawRating := range ageRatings {
+				if strings.EqualFold(rawRating, "none") {
+					ageChoices = append(ageChoices, database.FilterNode{Field: "agerating", Op: "isnull"})
+					continue
+				}
+				n, err := strconv.Atoi(rawRating)
+				if err != nil {
+					continue
+				}
+				ageChoices = append(ageChoices, database.FilterNode{Field: "agerating", Op: "is", Value: strconv.Itoa(n)})
+			}
+			if len(ageChoices) == 0 {
+				filters.Empty = true
+				return filters
+			}
+			if len(ageChoices) == 1 {
+				extraNodes = append(extraNodes, ageChoices[0])
+			} else {
+				extraNodes = append(extraNodes, database.FilterNode{AnyOf: ageChoices})
+			}
+		}
+		if len(extraNodes) == 1 {
+			node := extraNodes[0]
+			filters.Filter = &node
+		} else if len(extraNodes) > 1 {
+			filters.Filter = &database.FilterNode{AllOf: extraNodes}
+		}
 	}
 	return filters
 }
@@ -541,6 +576,7 @@ func parseKomgaConditionNode(raw json.RawMessage, target string, depth int, budg
 	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return database.FilterNode{}, err
 	}
+	stripNullJSONKeys(object)
 	if len(object) == 0 {
 		return database.FilterNode{ConstTrue: true}, nil
 	}
@@ -589,18 +625,78 @@ func parseKomgaConditionNode(raw json.RawMessage, target string, depth int, budg
 	return database.FilterNode{ConstFalse: true}, nil
 }
 
-func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, target string) (database.FilterNode, error) {
-	var condition struct {
-		Operator json.RawMessage `json:"operator"`
-		Value    json.RawMessage `json:"value"`
-		DateTime json.RawMessage `json:"dateTime"`
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func stripNullJSONKeys(m map[string]json.RawMessage) {
+	for k, v := range m {
+		if isJSONNull(v) {
+			delete(m, k)
+		}
 	}
-	if err := json.Unmarshal(rawCondition, &condition); err != nil {
+}
+
+func isKomgaOperatorKey(lowerKey string) bool {
+	switch lowerKey {
+	case "is", "isnot", "isnull", "isnotnull", "istrue", "isfalse",
+		"contains", "doesnotcontain", "beginswith", "doesnotbeginwith",
+		"endswith", "doesnotendwith", "after", "before":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, target string) (database.FilterNode, error) {
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(rawCondition, &rawObj); err != nil {
 		return database.FilterNode{}, err
 	}
-	op := trimJSONPrimitive(condition.Operator)
-	if op == "" {
-		op = "is"
+	// Strip JSON null sibling placeholders before single-operator validation
+	// so payloads like {"is":"18","isNot":null} do not collapse to ConstFalse.
+	stripNullJSONKeys(rawObj)
+
+	var (
+		hasOperatorKey  bool
+		operatorRaw     json.RawMessage
+		valueRaw        json.RawMessage
+		dateTimeRaw     json.RawMessage
+		shorthandOp     string
+		shorthandValRaw json.RawMessage
+		shorthandCount  int
+	)
+	for k, v := range rawObj {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch {
+		case lk == "operator":
+			hasOperatorKey = true
+			operatorRaw = v
+		case lk == "value":
+			valueRaw = v
+		case lk == "datetime":
+			dateTimeRaw = v
+		case isKomgaOperatorKey(lk):
+			shorthandCount++
+			shorthandOp = lk
+			shorthandValRaw = v
+		}
+	}
+	if shorthandCount > 1 || (hasOperatorKey && shorthandCount > 0) {
+		return database.FilterNode{ConstFalse: true}, nil
+	}
+
+	var op string
+	if shorthandCount == 1 {
+		op = shorthandOp
+		valueRaw = shorthandValRaw
+		dateTimeRaw = shorthandValRaw
+	} else {
+		op = trimJSONPrimitive(operatorRaw)
+		if op == "" {
+			op = "is"
+		}
 	}
 	lowerField := strings.ToLower(strings.TrimSpace(field))
 
@@ -610,6 +706,22 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			return "", err
 		}
 		return strings.TrimSpace(s), nil
+	}
+	unmarshalIntString := func(raw json.RawMessage) (string, error) {
+		var n int
+		if err := json.Unmarshal(raw, &n); err == nil {
+			return strconv.Itoa(n), nil
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", err
+		}
+		s = strings.TrimSpace(s)
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return "", fmt.Errorf("invalid integer value %q", s)
+		}
+		return strconv.Itoa(n), nil
 	}
 
 	switch lowerField {
@@ -631,11 +743,48 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		default:
 			return database.FilterNode{ConstFalse: true}, nil
 		}
+	case "complete":
+		if target != "series" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		switch op {
+		case "istrue":
+			return database.FilterNode{Field: "complete", Op: "istrue", BoolValue: boolPtr(true)}, nil
+		case "isfalse":
+			return database.FilterNode{Field: "complete", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+		case "is":
+			var b bool
+			if err := json.Unmarshal(valueRaw, &b); err == nil {
+				if b {
+					return database.FilterNode{Field: "complete", Op: "istrue", BoolValue: boolPtr(true)}, nil
+				}
+				return database.FilterNode{Field: "complete", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+	case "agerating":
+		if target != "series" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		switch op {
+		case "isnull", "isnotnull":
+			return database.FilterNode{Field: "agerating", Op: op}, nil
+		case "is", "isnot":
+			val, err := unmarshalIntString(valueRaw)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			return database.FilterNode{Field: "agerating", Op: op, Value: val}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
+		}
 	case "mediastatus":
 		if op != "is" && op != "isnot" {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -648,7 +797,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if op != "is" && op != "isnot" {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -657,7 +806,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if target != "series" || (op != "is" && op != "isnot") {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -666,7 +815,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if target != "books" || (op != "is" && op != "isnot") {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -675,7 +824,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if op != "is" && op != "isnot" {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -688,7 +837,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if target != "series" || (op != "is" && op != "isnot") {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -705,14 +854,14 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			Name string `json:"name"`
 			Role string `json:"role"`
 		}
-		if err := json.Unmarshal(condition.Value, &authorObj); err == nil &&
+		if err := json.Unmarshal(valueRaw, &authorObj); err == nil &&
 			(strings.TrimSpace(authorObj.Name) != "" || strings.TrimSpace(authorObj.Role) != "") {
 			name := strings.TrimSpace(authorObj.Name)
 			role := strings.TrimSpace(authorObj.Role)
 			return database.FilterNode{Field: "author", Op: op, Value: name, Role: role}, nil
 		}
 		var name string
-		if err := json.Unmarshal(condition.Value, &name); err == nil {
+		if err := json.Unmarshal(valueRaw, &name); err == nil {
 			name = strings.TrimSpace(name)
 			if name == "" {
 				return database.FilterNode{ConstFalse: true}, nil
@@ -726,7 +875,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		default:
 			return database.FilterNode{ConstFalse: true}, nil
 		}
-		val, err := unmarshalString(condition.Value)
+		val, err := unmarshalString(valueRaw)
 		if err != nil {
 			return database.FilterNode{}, err
 		}
@@ -736,9 +885,9 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		case "isnull", "isnotnull":
 			return database.FilterNode{Field: "releasedate", Op: op}, nil
 		case "after", "before", "is", "isnot":
-			rawDate := condition.DateTime
-			if len(bytes.TrimSpace(rawDate)) == 0 || bytes.Equal(bytes.TrimSpace(rawDate), []byte("null")) {
-				rawDate = condition.Value
+			rawDate := dateTimeRaw
+			if isJSONNull(rawDate) {
+				rawDate = valueRaw
 			}
 			dateStr, err := unmarshalString(rawDate)
 			if err != nil {
@@ -752,9 +901,48 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		default:
 			return database.FilterNode{ConstFalse: true}, nil
 		}
+	case "readdate":
+		switch op {
+		case "isnull", "isnotnull":
+			return database.FilterNode{Field: "readdate", Op: op}, nil
+		case "after", "before", "is", "isnot":
+			rawDate := dateTimeRaw
+			if isJSONNull(rawDate) {
+				rawDate = valueRaw
+			}
+			dateStr, err := unmarshalString(rawDate)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			normalized, err := normalizeReadDateFilterValue(dateStr)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			return database.FilterNode{Field: "readdate", Op: op, Value: normalized}, nil
+		default:
+			return database.FilterNode{ConstFalse: true}, nil
+		}
 	default:
 		return database.FilterNode{ConstFalse: true}, nil
 	}
+}
+
+func normalizeReadDateFilterValue(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("readDate requires a date or dateTime value")
+	}
+	if len(raw) == 10 {
+		if parsed, err := time.Parse("2006-01-02", raw); err == nil {
+			return parsed.Format("2006-01-02"), nil
+		}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.UTC().Format(time.RFC3339Nano), nil
+		}
+	}
+	return "", fmt.Errorf("invalid readDate %q", raw)
 }
 
 func normalizeReleaseDateFilterValue(raw string) (string, error) {

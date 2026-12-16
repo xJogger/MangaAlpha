@@ -178,6 +178,7 @@ func (s *Server) komgaCollectionSeries(w http.ResponseWriter, r *http.Request) {
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
 	unpaged := r.URL.Query().Get("unpaged") == "true"
 	filters := legacyKomgaFilters(r, "series")
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.CollectionSeriesPage(r.Context(), id, database.SeriesQuery{
 		Search:     filters.Search,
 		LibraryIDs: filters.LibraryIDs,
@@ -189,10 +190,12 @@ func (s *Server) komgaCollectionSeries(w http.ResponseWriter, r *http.Request) {
 		Authors:    filters.Authors,
 		Languages:  filters.Languages,
 		OneShot:    filters.OneShot,
+		Filter:     filters.Filter,
 		Empty:      filters.Empty,
 		Page:       page,
 		Size:       size,
-		Sort:       r.URL.Query().Get("sort"),
+		Sort:       firstSort,
+		Sorts:      sorts,
 	}, unpaged)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -214,7 +217,7 @@ func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.CollectionByID(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
+			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
 			return
 		}
 		s.writeDBError(w, r, err)
@@ -228,7 +231,7 @@ func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
-	s.serveSeriesThumbOrPlaceholder(w, r, seriesID)
+	s.serveKomgaSeriesThumb(w, r, seriesID)
 }
 
 func (s *Server) komgaSeriesCollections(w http.ResponseWriter, r *http.Request) {
@@ -423,6 +426,7 @@ func (s *Server) komgaReadListBooks(w http.ResponseWriter, r *http.Request) {
 	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
 	unpaged := r.URL.Query().Get("unpaged") == "true"
 	filters := legacyKomgaFilters(r, "books")
+	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.ReadListBooksPage(r.Context(), id, database.BookQuery{
 		Search:     filters.Search,
 		LibraryIDs: filters.LibraryIDs,
@@ -434,7 +438,8 @@ func (s *Server) komgaReadListBooks(w http.ResponseWriter, r *http.Request) {
 		Page:       page,
 		Size:       size,
 		Unpaged:    unpaged,
-		Sort:       r.URL.Query().Get("sort"),
+		Sort:       firstSort,
+		Sorts:      sorts,
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -495,7 +500,7 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.ReadListByID(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
+			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
 			return
 		}
 		s.writeDBError(w, r, err)
@@ -509,7 +514,7 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 		s.writeKomgaThumbnailFallback(w, r, nil)
 		return
 	}
-	s.serveSeriesThumbOrPlaceholder(w, r, seriesID)
+	s.serveKomgaSeriesThumb(w, r, seriesID)
 }
 
 func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
@@ -539,7 +544,7 @@ func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if s.thumbs == nil {
-		s.writeKomgaThumbnailFallback(w, r, nil)
+		s.writeOPDSThumbnailFallback(w, r, nil)
 		return
 	}
 	thumbCtx := thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1")
@@ -548,11 +553,7 @@ func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if err != nil || !ok {
-		// Preserve the default fallback for collection, read list and OPDS covers.
-		if r.URL.Query().Get("placeholder") != "0" {
-			err = nil
-		}
-		s.writeKomgaThumbnailFallback(w, r, err)
+		s.writeOPDSThumbnailFallback(w, r, err)
 		return
 	}
 	s.writeKomgaCover(w, r, data)

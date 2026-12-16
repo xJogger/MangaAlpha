@@ -92,9 +92,15 @@ VALUES('book','series','library','book.cbz','','Book.cbz',1,'',1,'','','scan')`)
 	if rec := request(http.MethodGet, "/api/v1/books/book", readerKey, ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Edited book") {
 		t.Fatalf("book DTO did not reflect patch: %d %s", rec.Code, rec.Body.String())
 	}
-	placeholder := request(http.MethodGet, thumbPath, readerKey, "")
-	if placeholder.Code != http.StatusOK || placeholder.Header().Get("Cache-Control") != "private, no-store" {
-		t.Fatalf("placeholder status=%d cache=%q", placeholder.Code, placeholder.Header().Get("Cache-Control"))
+	missing := request(http.MethodGet, thumbPath, readerKey, "")
+	if missing.Code != http.StatusNotFound || missing.Header().Get("Cache-Control") != "private, no-store" ||
+		missing.Header().Get("X-FK115-Cover-Status") != "missing" {
+		t.Fatalf("missing cover status=%d cache=%q coverStatus=%q", missing.Code, missing.Header().Get("Cache-Control"), missing.Header().Get("X-FK115-Cover-Status"))
+	}
+	placeholder := request(http.MethodGet, thumbPath+"?placeholder=1", readerKey, "")
+	if placeholder.Code != http.StatusOK || placeholder.Header().Get("Cache-Control") != "private, no-store" ||
+		placeholder.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("placeholder status=%d cache=%q type=%q", placeholder.Code, placeholder.Header().Get("Cache-Control"), placeholder.Header().Get("Content-Type"))
 	}
 	var img bytes.Buffer
 	if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 52, 79))); err != nil {

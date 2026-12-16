@@ -22,6 +22,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 )
 
 func TestBangumiCoverFailureExpiryAndDiskReuse(t *testing.T) {
@@ -941,5 +942,61 @@ func TestWaitForThumbnailCompletedWithoutCover(t *testing.T) {
 		if found || len(data.Bytes) != 0 || err != wantErr {
 			t.Fatalf("completed lookup: found=%v, bytes=%d, err=%v, want %v", found, len(data.Bytes), err, wantErr)
 		}
+	}
+}
+
+func TestV451WaitForThumbnailRecordsCoverTimeoutDiagnostic(t *testing.T) {
+	prevRec := diagnostics.Default()
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics.SetDefault(rec)
+	t.Cleanup(func() { diagnostics.SetDefault(prevRec) })
+
+	origBudget := foregroundBudget
+	foregroundBudget = 20 * time.Millisecond
+	t.Cleanup(func() { foregroundBudget = origBudget })
+
+	// 1. Canceled context must NOT record cover_timeout.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	releaseCancel := make(chan struct{})
+	defer close(releaseCancel)
+	_, _, err = waitForThumbnailWithMeta(cancelCtx, "series_cover", "s-cancel", func(ctx context.Context) (Data, bool, error) {
+		select {
+		case <-releaseCancel:
+		case <-ctx.Done():
+		}
+		return Data{}, false, ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait err=%v, want context.Canceled", err)
+	}
+	if events := rec.Recent(20); len(events) != 0 {
+		t.Fatalf("canceled cover wait must not emit diagnostic events, got %+v", events)
+	}
+
+	// 2. Genuine foreground timeout emits throttled LevelWarn (component=thumbnail, stage=cover_timeout).
+	releaseSlow := make(chan struct{})
+	defer close(releaseSlow)
+	for range 3 {
+		_, _, err = waitForThumbnailWithMeta(t.Context(), "series_cover", "s-slow", func(ctx context.Context) (Data, bool, error) {
+			select {
+			case <-releaseSlow:
+			case <-ctx.Done():
+			}
+			return Data{}, false, nil
+		})
+		if !errors.Is(err, ErrCoverWarming) {
+			t.Fatalf("slow cover wait err=%v, want ErrCoverWarming", err)
+		}
+	}
+	events := rec.Recent(20)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 throttled cover_timeout event across 3 timeouts, got %d: %+v", len(events), events)
+	}
+	if events[0].Level != diagnostics.LevelWarn || events[0].Component != "thumbnail" || events[0].Stage != "cover_timeout" {
+		t.Fatalf("unexpected cover_timeout event: %+v", events[0])
 	}
 }

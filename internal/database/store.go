@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	_ "modernc.org/sqlite"
 )
 
@@ -28,11 +29,15 @@ type Store struct {
 	performance          globalPerformanceCache
 	archiveIndexCleanup  atomic.Uint64
 
-	unionMu        sync.Mutex
-	coverCleanupMu sync.RWMutex
-	coverCleanup   func(context.Context, []string)
-	basicAuthMu    sync.RWMutex
-	basicAuthCache map[string]time.Time
+	unionMu             sync.Mutex
+	coverCleanupMu      sync.RWMutex
+	coverCleanup        func(context.Context, []string)
+	basicAuthMu         sync.RWMutex
+	basicAuthCache      map[string]time.Time
+	basicAuthEpoch      uint64
+	basicAuthFlight     singleflight.Group
+	basicIssuedSessions map[string]basicIssuedSessionEntry
+	basicIssuedFlight   singleflight.Group
 
 	ftsMu          sync.Mutex
 	ftsSeriesReady atomic.Bool

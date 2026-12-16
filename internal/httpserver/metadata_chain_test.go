@@ -217,9 +217,10 @@ INSERT INTO series_metadata(series_id,is_nsfw,nsfw_lock,updated_at) VALUES ('wor
 		t.Fatalf("book cover changed after deletion: %+v %v", afterBooks, err)
 	}
 	for _, path := range []string{"/api/v1/series/work/thumbnail", "/api/v1/books/volume/thumbnail"} {
-		cover := request(readerKey, http.MethodGet, path, "", http.StatusOK)
-		if cover.Header().Get("Cache-Control") != "private, no-store" || cover.Header().Get("ETag") != "" {
-			t.Fatalf("restricted user received imported cover at %s", path)
+		cover := request(readerKey, http.MethodGet, path, "", http.StatusNotFound)
+		if cover.Header().Get("Cache-Control") != "private, no-store" || cover.Header().Get("ETag") != "" ||
+			cover.Header().Get("X-FK115-Cover-Status") != "missing" {
+			t.Fatalf("restricted user received imported cover at %s: headers=%v", path, cover.Header())
 		}
 	}
 	if _, err := store.SetUserShowNSFW(ctx, reader.ID, true); err != nil {

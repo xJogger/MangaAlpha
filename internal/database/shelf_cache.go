@@ -591,7 +591,16 @@ func (s *Store) groupedShelfPage(ctx context.Context, q SeriesQuery, library str
 }
 
 func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
-	q.Sort = normalizeCatalogSort(q.Sort)
+	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
+	if !isLegacySingleSeriesSort(sorts) {
+		return s.querySeriesPage(ctx, q)
+	}
+	if len(sorts) > 0 {
+		q.Sort = sorts[0]
+	} else {
+		q.Sort = ""
+	}
+	q.Sorts = nil
 	common := !q.IncludeHidden && q.NSFWMode == "" && !q.Empty && !q.Unpaged && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
 	library := ""
 	if common && len(q.LibraryIDs) == 1 {
@@ -620,7 +629,16 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 }
 
 func (s *Store) BooksPage(ctx context.Context, q BookQuery) ([]Book, int64, error) {
-	q.Sort = normalizeCatalogSort(q.Sort)
+	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
+	if !isLegacySingleBookSort(sorts) {
+		return s.queryBooksPage(ctx, q)
+	}
+	if len(sorts) > 0 {
+		q.Sort = sorts[0]
+	} else {
+		q.Sort = ""
+	}
+	q.Sorts = nil
 	if !isRecentProgressQuery(q) || q.Size != 8 || q.Page != 0 || q.Unpaged || q.Filter != nil ||
 		q.Search != "" || q.SeriesID != "" || len(q.LibraryIDs)+len(q.ReadListIDs)+len(q.Tags)+len(q.Authors) != 0 || q.OneShot != nil || q.Empty {
 		return s.queryBooksPage(ctx, q)

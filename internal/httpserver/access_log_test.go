@@ -155,3 +155,112 @@ func TestWriteDBErrorMessageUnmatchedRouteAndKoboRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestV451HTTPStatusDiagnosticsExemptionsAndRedaction(t *testing.T) {
+	rec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := &Server{logger: logger, diag: rec}
+
+	r := chi.NewRouter()
+	r.Use(srv.requestLogger)
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Get("/ok", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		r.Get("/unauth", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+		r.Get("/canceled", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(499) })
+		r.Get("/warming", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-FK115-Cover-Status", "warming")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		r.Get("/missing-cover", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-FK115-Cover-Status", "missing")
+			w.WriteHeader(http.StatusNotFound)
+		})
+		r.Get("/db-timeout", func(w http.ResponseWriter, req *http.Request) {
+			srv.writeDBErrorMessage(w, req, context.DeadlineExceeded, "")
+		})
+		r.Get("/bad-req", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) })
+		r.Get("/boom", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+		r.Get("/series/{seriesID}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	})
+	r.Get("/admin/api/not-scoped", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+
+	do := func(method, target string) {
+		t.Helper()
+		req := httptest.NewRequest(method, target, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+	}
+
+	// Exempt / out-of-scope calls must emit ZERO http_status events.
+	do(http.MethodGet, "/api/v1/ok")
+	do(http.MethodGet, "/api/v1/unauth")
+	do(http.MethodGet, "/api/v1/canceled")
+	do(http.MethodGet, "/api/v1/warming")
+	do(http.MethodGet, "/api/v1/missing-cover")
+	do(http.MethodGet, "/admin/api/not-scoped")
+	if events := rec.Recent(50); len(events) != 0 {
+		t.Fatalf("exempt/out-of-scope requests unexpectedly emitted events: %+v", events)
+	}
+
+	// writeDBErrorMessage 504 records ONLY db_query, NOT a duplicate http_status event.
+	do(http.MethodGet, "/api/v1/db-timeout")
+	if events := rec.Recent(50); len(events) != 1 || events[0].Stage != "db_query" {
+		t.Fatalf("expected single db_query event without http_status duplicate, got %+v", events)
+	}
+
+	// Matched 400 (repeated -> throttled to 1), matched 502 (LevelError), matched 404 (uses chi RoutePattern).
+	do(http.MethodGet, "/api/v1/bad-req")
+	do(http.MethodGet, "/api/v1/bad-req")
+	do(http.MethodGet, "/api/v1/boom")
+	do(http.MethodGet, "/api/v1/series/SecretSeriesName123")
+
+	// Unmatched 404/405 paths:
+	// - /api/v1/* normalizes digits, UUID, long hex, non-static segments; keeps lowercase action words.
+	// - /kobo/* redacts to /kobo/{token}.
+	// - /opds/* stays <unmatched>.
+	do(http.MethodGet, "/api/v1/books/12345/SecretMangaTitle/550e8400-e29b-41d4-a716-446655440000/deadbeef1234/unknown-action")
+	do(http.MethodPost, "/api/v2/users/98765/PrivateName/check")
+	do(http.MethodGet, "/kobo/superSecretKoboToken/v1/private-endpoint")
+	do(http.MethodGet, "/opds/v1.2/SecretOpdsTitle/99")
+
+	events := rec.Recent(50)
+	var httpEvents []diagnostics.Event
+	for _, ev := range events {
+		if ev.Stage == "http_status" {
+			httpEvents = append(httpEvents, ev)
+		}
+	}
+	if len(httpEvents) != 7 {
+		t.Fatalf("expected 7 http_status events (throttled duplicate /bad-req), got %d: %+v", len(httpEvents), httpEvents)
+	}
+	wantRoutes := []struct {
+		level  string
+		status int
+		route  string
+	}{
+		{diagnostics.LevelWarn, 400, "/api/v1/bad-req"},
+		{diagnostics.LevelError, 502, "/api/v1/boom"},
+		{diagnostics.LevelWarn, 404, "/api/v1/series/{seriesID}"},
+		{diagnostics.LevelWarn, 404, "/api/v1/books/{id}/{seg}/{id}/{id}/unknown-action"},
+		{diagnostics.LevelWarn, 404, "/api/v2/users/{id}/{seg}/check"},
+		{diagnostics.LevelWarn, 404, "/kobo/{token}"},
+		{diagnostics.LevelWarn, 404, "<unmatched>"},
+	}
+	for i, want := range wantRoutes {
+		got := httpEvents[i]
+		if got.Level != want.level || got.Status != want.status || got.Meta["route"] != want.route {
+			t.Fatalf("httpEvent[%d] = level=%s status=%d route=%v, want level=%s status=%d route=%s",
+				i, got.Level, got.Status, got.Meta["route"], want.level, want.status, want.route)
+		}
+	}
+	exported := rec.ExportText(50)
+	for _, secret := range []string{"SecretSeriesName123", "SecretMangaTitle", "PrivateName", "superSecretKoboToken", "private-endpoint", "SecretOpdsTitle", "550e8400", "deadbeef1234"} {
+		if strings.Contains(exported, secret) {
+			t.Fatalf("http_status diagnostics leaked %q:\n%s", secret, exported)
+		}
+	}
+}

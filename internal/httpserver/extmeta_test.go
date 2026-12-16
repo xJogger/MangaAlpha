@@ -382,10 +382,15 @@ VALUES('first','work','catalog','first.cbz','fixture','first.cbz',?,'',1,?,?,'sc
 	bind("102")
 	admin("GET", sourcePath+"/entries/102/cover", nil, http.StatusServiceUnavailable)
 	bind("103")
-	fallback := call("GET", thumbnailPath, readerKey, nil, http.StatusOK)
-	if fallback.Header().Get("Content-Type") != "image/png" || fallback.Header().Get("Cache-Control") != "private, no-store" ||
-		!bytes.HasPrefix(fallback.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) || coverCalls.Load() != 2 {
-		t.Fatalf("thumbnail circuit should fall back to placeholder without opening local archive: %v, requests = %d", fallback.Header(), coverCalls.Load())
+	fallback := call("GET", thumbnailPath, readerKey, nil, http.StatusNotFound)
+	if fallback.Header().Get("Cache-Control") != "private, no-store" ||
+		fallback.Header().Get("X-FK115-Cover-Status") != "missing" || coverCalls.Load() != 2 {
+		t.Fatalf("thumbnail circuit should return 404 missing without opening local archive: %v, requests = %d", fallback.Header(), coverCalls.Load())
+	}
+	placeholder := call("GET", thumbnailPath+"?placeholder=1", readerKey, nil, http.StatusOK)
+	if placeholder.Header().Get("Content-Type") != "image/png" || placeholder.Header().Get("Cache-Control") != "private, no-store" ||
+		!bytes.HasPrefix(placeholder.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) || coverCalls.Load() != 2 {
+		t.Fatalf("thumbnail placeholder should return 1x1 PNG without opening local archive: %v, requests = %d", placeholder.Header(), coverCalls.Load())
 	}
 	var indexedBooks int
 	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM zip_indexes`).Scan(&indexedBooks); err != nil || indexedBooks != 0 {

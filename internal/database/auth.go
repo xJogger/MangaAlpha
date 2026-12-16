@@ -32,12 +32,24 @@ const (
 	argonKeyLen  uint32 = 32
 
 	PermanentSessionExpiresAt = "9999-12-31T23:59:59Z"
+	SlidingSessionDuration    = 30 * 24 * time.Hour
 	maxSessionsPerUser        = 128
+
+	basicIssuedSessionTTL      = 30 * time.Minute
+	basicIssuedSessionMaxItems = 512
 
 	// dummyArgonHash matches our Argon2id parameters (m=32MiB, t=2, p=2) and is verified
 	// on unknown usernames to prevent username enumeration via response timing.
 	dummyArgonHash = "$argon2id$v=19$m=32768,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
+
+type basicIssuedSessionEntry struct {
+	userID    string
+	rawToken  string
+	tokenHash string
+	remember  bool
+	expiresAt time.Time
+}
 
 // argonSem caps concurrent Argon2id derivations (4 x 32MiB = ~128MiB max) so public
 // login / Basic Auth floods cannot trigger OOM on low-memory hosts or containers.
@@ -155,15 +167,36 @@ func (s *Store) VerifyUserPasswordWithHash(ctx context.Context, username, passwo
 	if s.checkBasicAuthCache(cacheKey) {
 		return user, storedHash, true, nil
 	}
-	ok, err := verifyPasswordCtx(ctx, password, storedHash)
-	if err != nil {
-		return User{}, "", false, err
+	epoch := s.currentBasicAuthEpoch()
+	flightKey := fmt.Sprintf("%d:%s", epoch, cacheKey)
+	ch := s.basicAuthFlight.DoChan(flightKey, func() (any, error) {
+		if s.checkBasicAuthCache(cacheKey) {
+			return true, nil
+		}
+		flightCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		ok, vErr := verifyPasswordCtx(flightCtx, password, storedHash)
+		if vErr != nil {
+			return false, vErr
+		}
+		if ok {
+			s.putBasicAuthCacheIfEpoch(cacheKey, epoch)
+		}
+		return ok, nil
+	})
+	select {
+	case <-ctx.Done():
+		return User{}, "", false, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return User{}, "", false, res.Err
+		}
+		ok, _ := res.Val.(bool)
+		if !ok {
+			return User{}, "", false, nil
+		}
+		return user, storedHash, true, nil
 	}
-	if !ok {
-		return User{}, "", false, nil
-	}
-	s.putBasicAuthCache(cacheKey)
-	return user, storedHash, true, nil
 }
 
 func (s *Store) VerifyAdminPassword(ctx context.Context, username, password string) (AdminUser, bool, error) {
@@ -303,7 +336,7 @@ func (s *Store) CreateSessionForUser(
 func (s *Store) CreateSessionForUserIfPasswordHash(
 	ctx context.Context,
 	userID, username, expectedPasswordHash string,
-	_ bool,
+	remember bool,
 	userAgent string,
 ) (string, AuthSession, error) {
 	userID = normalizeUserID(userID)
@@ -314,7 +347,12 @@ func (s *Store) CreateSessionForUserIfPasswordHash(
 	tokenHash := sha256Hex(rawToken)
 	now := time.Now().UTC()
 	createdText := now.Format(time.RFC3339Nano)
-	expiresText := PermanentSessionExpiresAt
+	rememberInt := 0
+	expiresText := now.Add(SlidingSessionDuration).Format(time.RFC3339Nano)
+	if remember {
+		rememberInt = 1
+		expiresText = PermanentSessionExpiresAt
+	}
 	ua := strings.TrimSpace(userAgent)
 	if len(ua) > 256 {
 		ua = ua[:256]
@@ -331,9 +369,9 @@ func (s *Store) CreateSessionForUserIfPasswordHash(
 	if expectedPasswordHash != "" {
 		res, err := tx.ExecContext(ctx, `
 INSERT INTO auth_sessions(token_hash,user_id,username,remember,user_agent,created_at,last_seen_at,expires_at)
-SELECT ?,?,?,1,?,?,?,?
+SELECT ?,?,?,?,?,?,?,?
 WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND password_hash=?)`,
-			tokenHash, userID, username, ua, createdText, createdText, expiresText,
+			tokenHash, userID, username, rememberInt, ua, createdText, createdText, expiresText,
 			userID, expectedPasswordHash,
 		)
 		if err != nil {
@@ -345,8 +383,8 @@ WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND enabled=1 AND password_hash=?)`
 	} else {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO auth_sessions(token_hash,user_id,username,remember,user_agent,created_at,last_seen_at,expires_at)
-VALUES(?,?,?,1,?,?,?,?)`,
-			tokenHash, userID, username, ua, createdText, createdText, expiresText,
+VALUES(?,?,?,?,?,?,?,?)`,
+			tokenHash, userID, username, rememberInt, ua, createdText, createdText, expiresText,
 		); err != nil {
 			return "", AuthSession{}, err
 		}
@@ -368,7 +406,7 @@ WHERE user_id=? AND token_hash NOT IN (
 		ID:         tokenHash[:16],
 		UserID:     userID,
 		Username:   username,
-		Remember:   true,
+		Remember:   remember,
 		UserAgent:  ua,
 		CreatedAt:  createdText,
 		LastSeenAt: createdText,
@@ -417,19 +455,31 @@ WHERE s.token_hash=?`, tokenHash).Scan(
 		expiresAt, parseErr := time.Parse(time.RFC3339Nano, session.ExpiresAt)
 		if parseErr != nil || !expiresAt.After(now) {
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, tokenHash)
+			s.evictBasicIssuedSessionByHash(tokenHash)
 			return AuthSession{}, false, nil
 		}
 	}
 	session.ID = tokenHash[:16]
-	session.Remember = true
+	session.Remember = rememberInt != 0
 	lastSeen, _ := time.Parse(time.RFC3339Nano, session.LastSeenAt)
-	if now.Sub(lastSeen) > 5*time.Minute || session.ExpiresAt != PermanentSessionExpiresAt {
-		newSeen := now.Format(time.RFC3339Nano)
-		_, _ = s.db.ExecContext(ctx, `
+	if session.Remember {
+		if now.Sub(lastSeen) > 5*time.Minute || session.ExpiresAt != PermanentSessionExpiresAt {
+			newSeen := now.Format(time.RFC3339Nano)
+			_, _ = s.db.ExecContext(ctx, `
 UPDATE auth_sessions SET remember=1,last_seen_at=?,expires_at=? WHERE token_hash=?`,
-			newSeen, PermanentSessionExpiresAt, tokenHash)
+				newSeen, PermanentSessionExpiresAt, tokenHash)
+			session.LastSeenAt = newSeen
+			session.ExpiresAt = PermanentSessionExpiresAt
+			session.Refreshed = true
+		}
+	} else if now.Sub(lastSeen) > 5*time.Minute {
+		newSeen := now.Format(time.RFC3339Nano)
+		newExpires := now.Add(SlidingSessionDuration).Format(time.RFC3339Nano)
+		_, _ = s.db.ExecContext(ctx, `
+UPDATE auth_sessions SET remember=0,last_seen_at=?,expires_at=? WHERE token_hash=?`,
+			newSeen, newExpires, tokenHash)
 		session.LastSeenAt = newSeen
-		session.ExpiresAt = PermanentSessionExpiresAt
+		session.ExpiresAt = newExpires
 		session.Refreshed = true
 	}
 	return session, true, nil
@@ -449,10 +499,13 @@ func (s *Store) BindSessionDeviceID(ctx context.Context, rawToken, userID, devic
 }
 
 func (s *Store) DeleteSession(ctx context.Context, rawToken string) error {
-	if strings.TrimSpace(rawToken) == "" {
+	trimmed := strings.TrimSpace(rawToken)
+	if trimmed == "" {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, sha256Hex(rawToken))
+	tokenHash := sha256Hex(trimmed)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, tokenHash)
+	s.evictBasicIssuedSessionByHash(tokenHash)
 	return err
 }
 
@@ -465,9 +518,10 @@ func (s *Store) DeleteSessionByPrefixForUser(ctx context.Context, userID, prefix
 	if len(prefix) != 16 {
 		return sql.ErrNoRows
 	}
+	normUser := normalizeUserID(userID)
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM auth_sessions WHERE user_id=? AND substr(token_hash,1,16)=?`,
-		normalizeUserID(userID), prefix)
+		normUser, prefix)
 	if err != nil {
 		return err
 	}
@@ -475,6 +529,7 @@ func (s *Store) DeleteSessionByPrefixForUser(ctx context.Context, userID, prefix
 	if affected == 0 {
 		return sql.ErrNoRows
 	}
+	s.evictBasicIssuedSessionByPrefix(normUser, prefix)
 	return nil
 }
 
@@ -859,6 +914,13 @@ func basicCacheKey(username, password, storedHash string) string {
 	return sha256Hex(strings.ToLower(username) + "\x00" + password + "\x00" + storedHash)
 }
 
+func (s *Store) currentBasicAuthEpoch() uint64 {
+	s.basicAuthMu.RLock()
+	epoch := s.basicAuthEpoch
+	s.basicAuthMu.RUnlock()
+	return epoch
+}
+
 func (s *Store) checkBasicAuthCache(key string) bool {
 	s.basicAuthMu.RLock()
 	exp, ok := s.basicAuthCache[key]
@@ -868,16 +930,22 @@ func (s *Store) checkBasicAuthCache(key string) bool {
 	}
 	if time.Now().After(exp) {
 		s.basicAuthMu.Lock()
-		delete(s.basicAuthCache, key)
+		if cur, exists := s.basicAuthCache[key]; exists && time.Now().After(cur) {
+			delete(s.basicAuthCache, key)
+		}
 		s.basicAuthMu.Unlock()
 		return false
 	}
 	return true
 }
 
-func (s *Store) putBasicAuthCache(key string) {
+func (s *Store) putBasicAuthCacheIfEpoch(key string, epoch uint64) {
 	s.basicAuthMu.Lock()
-	if len(s.basicAuthCache) > 256 {
+	if s.basicAuthEpoch != epoch {
+		s.basicAuthMu.Unlock()
+		return
+	}
+	if s.basicAuthCache == nil || len(s.basicAuthCache) > 256 {
 		s.basicAuthCache = make(map[string]time.Time)
 	}
 	s.basicAuthCache[key] = time.Now().Add(basicAuthCacheDuration)
@@ -886,8 +954,200 @@ func (s *Store) putBasicAuthCache(key string) {
 
 func (s *Store) clearBasicAuthCache() {
 	s.basicAuthMu.Lock()
+	s.basicAuthEpoch++
 	s.basicAuthCache = make(map[string]time.Time)
+	s.basicIssuedSessions = nil
 	s.basicAuthMu.Unlock()
+}
+
+func basicIssuedSessionCacheKey(userID, password, storedHash, clientScopeKey string) string {
+	return sha256Hex(normalizeUserID(userID) + "\x00" + password + "\x00" + storedHash + "\x00" + clientScopeKey)
+}
+
+func (s *Store) getBasicIssuedSession(key string, requireRemember bool) (basicIssuedSessionEntry, bool) {
+	now := time.Now()
+	s.basicAuthMu.RLock()
+	entry, ok := s.basicIssuedSessions[key]
+	s.basicAuthMu.RUnlock()
+	if !ok {
+		return basicIssuedSessionEntry{}, false
+	}
+	if now.After(entry.expiresAt) {
+		s.basicAuthMu.Lock()
+		if cur, exists := s.basicIssuedSessions[key]; exists && now.After(cur.expiresAt) {
+			delete(s.basicIssuedSessions, key)
+		}
+		s.basicAuthMu.Unlock()
+		return basicIssuedSessionEntry{}, false
+	}
+	if requireRemember && !entry.remember {
+		return basicIssuedSessionEntry{}, false
+	}
+	return entry, true
+}
+
+func (s *Store) putBasicIssuedSessionIfEpoch(key string, entry basicIssuedSessionEntry, epoch uint64) {
+	now := time.Now()
+	s.basicAuthMu.Lock()
+	defer s.basicAuthMu.Unlock()
+	if s.basicAuthEpoch != epoch {
+		return
+	}
+	if s.basicIssuedSessions == nil {
+		s.basicIssuedSessions = make(map[string]basicIssuedSessionEntry)
+	}
+	if _, exists := s.basicIssuedSessions[key]; !exists && len(s.basicIssuedSessions) >= basicIssuedSessionMaxItems {
+		for k, v := range s.basicIssuedSessions {
+			if now.After(v.expiresAt) {
+				delete(s.basicIssuedSessions, k)
+			}
+		}
+		for len(s.basicIssuedSessions) >= basicIssuedSessionMaxItems {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range s.basicIssuedSessions {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey, oldestExp, first = k, v.expiresAt, false
+				}
+			}
+			if first {
+				break
+			}
+			delete(s.basicIssuedSessions, oldestKey)
+		}
+	}
+	s.basicIssuedSessions[key] = entry
+}
+
+func (s *Store) clearBasicIssuedSessionsForUser(userID string) {
+	norm := normalizeUserID(userID)
+	s.basicAuthMu.Lock()
+	s.basicAuthEpoch++
+	for k, v := range s.basicIssuedSessions {
+		if v.userID == norm {
+			delete(s.basicIssuedSessions, k)
+		}
+	}
+	s.basicAuthMu.Unlock()
+}
+
+func (s *Store) evictBasicIssuedSessionByHash(tokenHash string) {
+	if tokenHash == "" {
+		return
+	}
+	s.basicAuthMu.Lock()
+	for k, v := range s.basicIssuedSessions {
+		if v.tokenHash == tokenHash {
+			delete(s.basicIssuedSessions, k)
+		}
+	}
+	s.basicAuthMu.Unlock()
+}
+
+func (s *Store) evictBasicIssuedSessionByPrefix(userID, prefix string) {
+	norm := normalizeUserID(userID)
+	s.basicAuthMu.Lock()
+	for k, v := range s.basicIssuedSessions {
+		if v.userID == norm && strings.HasPrefix(v.tokenHash, prefix) {
+			delete(s.basicIssuedSessions, k)
+		}
+	}
+	s.basicAuthMu.Unlock()
+}
+
+func (s *Store) evictBasicIssuedSessionKey(key, tokenHash string) {
+	s.basicAuthMu.Lock()
+	if cur, ok := s.basicIssuedSessions[key]; ok && cur.tokenHash == tokenHash {
+		delete(s.basicIssuedSessions, key)
+	}
+	s.basicAuthMu.Unlock()
+}
+
+func (s *Store) isSessionHashActive(ctx context.Context, userID, tokenHash string) (bool, error) {
+	var ok int
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	err := s.db.QueryRowContext(ctx, `
+SELECT 1 FROM auth_sessions
+WHERE token_hash=? AND user_id=? AND (expires_at=? OR expires_at>?)`,
+		tokenHash, normalizeUserID(userID), PermanentSessionExpiresAt, now,
+	).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return ok == 1, nil
+}
+
+// GetOrIssueBasicSession returns a cached active session token for the same
+// (user, credentials, password hash, client scope) with zero SQLite write
+// transactions, or mints a new independent auth_sessions row without overwriting
+// other devices' sessions.
+func (s *Store) GetOrIssueBasicSession(
+	ctx context.Context,
+	userID, username, password, storedHash, clientScopeKey, userAgent string,
+	remember bool,
+) (rawToken string, reused bool, err error) {
+	userID = normalizeUserID(userID)
+	key := basicIssuedSessionCacheKey(userID, password, storedHash, clientScopeKey)
+
+	checkCached := func(c context.Context) (string, bool, error) {
+		entry, ok := s.getBasicIssuedSession(key, remember)
+		if !ok {
+			return "", false, nil
+		}
+		active, aErr := s.isSessionHashActive(c, userID, entry.tokenHash)
+		if aErr != nil {
+			return "", false, aErr
+		}
+		if active {
+			return entry.rawToken, true, nil
+		}
+		s.evictBasicIssuedSessionKey(key, entry.tokenHash)
+		return "", false, nil
+	}
+
+	if tok, ok, cErr := checkCached(ctx); cErr != nil || ok {
+		return tok, ok, cErr
+	}
+
+	epoch := s.currentBasicAuthEpoch()
+	flightKey := fmt.Sprintf("%d:%t:%s", epoch, remember, key)
+	type issuedResult struct {
+		token  string
+		reused bool
+	}
+	ch := s.basicIssuedFlight.DoChan(flightKey, func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if tok, ok, cErr := checkCached(flightCtx); cErr != nil || ok {
+			return issuedResult{token: tok, reused: ok}, cErr
+		}
+		tok, _, sErr := s.CreateSessionForUserIfPasswordHash(flightCtx, userID, username, storedHash, remember, userAgent)
+		if sErr != nil {
+			return issuedResult{}, sErr
+		}
+		s.putBasicIssuedSessionIfEpoch(key, basicIssuedSessionEntry{
+			userID:    userID,
+			rawToken:  tok,
+			tokenHash: sha256Hex(tok),
+			remember:  remember,
+			expiresAt: time.Now().Add(basicIssuedSessionTTL),
+		}, epoch)
+		return issuedResult{token: tok, reused: false}, nil
+	})
+	select {
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", false, res.Err
+		}
+		out := res.Val.(issuedResult)
+		return out.token, out.reused, nil
+	}
 }
 
 func sha256Hex(value string) string {

@@ -32,6 +32,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
 
@@ -367,14 +368,56 @@ UPDATE series_thumbnails SET generation_duration_ns=? WHERE series_id=?`,
 	return err
 }
 
+type thumbnailBudgetStartKey struct{}
+
+// WithThumbnailBudgetStart attaches a shared foreground wait budget start timestamp
+// so chained cover lookups (e.g. book cover -> series cover fallback) share a single budget.
+func WithThumbnailBudgetStart(ctx context.Context, started time.Time) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, exists := ctx.Value(thumbnailBudgetStartKey{}).(time.Time); exists {
+		return ctx
+	}
+	return context.WithValue(ctx, thumbnailBudgetStartKey{}, started)
+}
+
+func thumbnailBudgetStartFromContext(ctx context.Context) (time.Time, bool) {
+	if ctx == nil {
+		return time.Time{}, false
+	}
+	started, ok := ctx.Value(thumbnailBudgetStartKey{}).(time.Time)
+	return started, ok && !started.IsZero()
+}
+
+// GetCachedBookThumbnail reads only an already-cached on-disk book thumbnail
+// (checking union source layers read-only) without opening archives or making network requests.
+func (s *Service) GetCachedBookThumbnail(ctx context.Context, book database.Book) (Data, bool, error) {
+	candidates, err := s.bookCoverCandidates(ctx, book)
+	if err != nil {
+		return Data{}, false, err
+	}
+	for _, item := range candidates {
+		data, ok, err := s.readBookThumbnail(ctx, item.book)
+		if err != nil || ok {
+			return data, ok, err
+		}
+	}
+	return Data{}, false, nil
+}
+
 // GetForThumbnail limits the HTTP wait while a cold cover warms its disk cache.
 func (s *Service) GetForThumbnail(ctx context.Context, seriesID string) (Data, bool, error) {
-	return waitForThumbnail(ctx, func(ctx context.Context) (Data, bool, error) {
+	return waitForThumbnailWithMeta(ctx, "series", seriesID, func(ctx context.Context) (Data, bool, error) {
 		return s.Get(ctx, seriesID)
 	})
 }
 
 func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
+	return waitForThumbnailWithMeta(ctx, "cover", "", resolve)
+}
+
+func waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
 	const backgroundBudget = 20 * time.Second
 	if err := ctx.Err(); err != nil {
 		return Data{}, false, err
@@ -393,8 +436,12 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 		budget = nonDeferForegroundBudget
 	}
 	started := time.Now()
+	if sharedStart, ok := thumbnailBudgetStartFromContext(ctx); ok {
+		started = sharedStart
+	}
 	deadline := started.Add(budget)
-	timer := time.NewTimer(budget)
+	initialWait := max(time.Millisecond, time.Until(deadline))
+	timer := time.NewTimer(initialWait)
 	defer timer.Stop()
 	go func() {
 		downloadCtx, cancel := context.WithTimeout(withCoverWarmProbe(context.WithoutCancel(ctx), probe), backgroundBudget)
@@ -421,6 +468,7 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 		}
 		timer.Reset(max(time.Millisecond, d))
 	}
+	queuedFastBailed := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -436,6 +484,7 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 		case <-queuedCh:
 			queuedCh = nil
 			if queuedWait := queuedForegroundBudget; queuedWait > 0 && time.Now().Add(queuedWait).Before(deadline) {
+				queuedFastBailed = true
 				resetTimer(queuedWait)
 			}
 		case <-timer.C:
@@ -443,6 +492,19 @@ func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, 
 			case result := <-ready:
 				return result.data, result.found, result.err
 			default:
+				if !queuedFastBailed && ctx.Err() == nil {
+					diagnostics.Default().Record(diagnostics.Event{
+						Level:         diagnostics.LevelWarn,
+						Component:     "thumbnail",
+						Stage:         "cover_timeout",
+						Action:        targetKind,
+						Code:          "COVER_WAIT_TIMEOUT",
+						DurationMs:    time.Since(started).Milliseconds(),
+						CorrelationID: targetID,
+						Detail:        "cover resolution exceeded foreground wait budget",
+						Meta:          map[string]any{"reason": "foreground_timeout"},
+					})
+				}
 				return Data{}, false, ErrCoverWarming
 			}
 		case result := <-ready:

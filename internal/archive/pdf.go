@@ -10,8 +10,34 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"golang.org/x/sync/singleflight"
 )
+
+func recordPDFDiagnosticError(ctx context.Context, bookID, stage, action string, pageNumber int, started time.Time, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return
+	}
+	rec := diagnostics.Default()
+	if rec == nil {
+		return
+	}
+	meta := map[string]any{"format": formatPDF}
+	if pageNumber > 0 {
+		meta["pageNumber"] = pageNumber
+	}
+	rec.Record(diagnostics.Event{
+		Level:         diagnostics.LevelError,
+		Component:     "archive",
+		Stage:         stage,
+		Action:        action,
+		Code:          diagnostics.ClassifyError(err),
+		DurationMs:    time.Since(started).Milliseconds(),
+		CorrelationID: bookID,
+		Detail:        diagnostics.SanitizeText(err.Error()),
+		Meta:          meta,
+	})
+}
 
 type pdfService struct {
 	store        *database.Store
@@ -69,8 +95,10 @@ func (s *pdfService) index(ctx context.Context, book database.Book) (pdfIndex, e
 		if pages, ok, err := s.cachedIndex(ctx, book); err != nil || ok {
 			return pdfIndex{pages: pages, size: book.Size}, err
 		}
+		openStart := time.Now()
 		source, size, err := s.open(ctx, book)
 		if err != nil {
+			recordPDFDiagnosticError(ctx, book.ID, "archive_index", "open_pdf", 0, openStart, err)
 			return nil, err
 		}
 		defer source.Close()
@@ -101,6 +129,7 @@ func (s *pdfService) buildAndStore(ctx context.Context, book database.Book, sour
 	reader := &pdfReader{ctx: ctx, source: source, size: size, remaining: pdfParseBudget}
 	pages, err := s.buildIndex(reader)
 	if err != nil {
+		recordPDFDiagnosticError(ctx, book.ID, "archive_index", "index_pdf", 0, started, err)
 		return pdfIndex{}, err
 	}
 	book.Size = size
@@ -177,8 +206,10 @@ func (s *pdfService) readPage(ctx context.Context, book database.Book, number in
 	}
 	ctx, cancel := s.readContext(ctx)
 	defer cancel()
+	openStart := time.Now()
 	source, size, err := s.open(ctx, book)
 	if err != nil {
+		recordPDFDiagnosticError(ctx, book.ID, "page_read", "open_pdf", number, openStart, err)
 		return PageData{}, err
 	}
 	defer source.Close()
@@ -205,16 +236,23 @@ func (s *pdfService) readPage(ctx context.Context, book database.Book, number in
 			return page, nil
 		}
 		if reader.err != nil && !errors.Is(reader.err, ErrPageTooLarge) {
+			recordPDFDiagnosticError(ctx, book.ID, "page_read", "extract_pdf", number, openStart, reader.err)
 			return PageData{}, reader.err
 		}
 		if errors.Is(err, ErrInvalidPDF) {
+			recordPDFDiagnosticError(ctx, book.ID, "page_read", "extract_pdf", number, openStart, err)
 			return PageData{}, err
 		}
 	}
 	render := func(ctx context.Context) ([]byte, error) {
+		renderStart := time.Now()
 		reportLoadStage(ctx, "decompressing", "正在渲染 PDF 页面…")
 		reader := &pdfReader{ctx: ctx, source: source, size: size, remaining: pdfParseBudget}
-		return s.renderer.render(reader, number)
+		data, rErr := s.renderer.render(reader, number)
+		if rErr != nil {
+			recordPDFDiagnosticError(ctx, book.ID, "page_read", "render_pdf", number, renderStart, rErr)
+		}
+		return data, rErr
 	}
 	if s.cache != nil {
 		data, _, err := s.cache.GetOrLoad(ctx, cache.TypePDFPage, key, s.store.Int64Setting(ctx, "page_cache_max_bytes", 5<<30), render)

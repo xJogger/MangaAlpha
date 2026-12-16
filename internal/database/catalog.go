@@ -132,6 +132,7 @@ type SeriesQuery struct {
 	Size          int
 	Unpaged       bool
 	Sort          string
+	Sorts         []string
 }
 
 type BookQuery struct {
@@ -151,6 +152,7 @@ type BookQuery struct {
 	Unpaged            bool
 	Offset             int // Explicit positive row offset for series detail pagination.
 	Sort               string
+	Sorts              []string
 }
 
 func (s *Store) largeUnpagedThreshold() int64 {
@@ -182,7 +184,13 @@ func (q SeriesQuery) hasSeriesFilters() bool {
 
 func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
 	q = q.normalizedPage()
-	q.Sort = normalizeCatalogSort(q.Sort)
+	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
+	legacySort := isLegacySingleSeriesSort(sorts)
+	if len(sorts) > 0 {
+		q.Sort = sorts[0]
+	} else {
+		q.Sort = ""
+	}
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -256,7 +264,7 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	}
 	filterArgs := append(sourceArgs, args...)
 
-	sortValue := normalizeCatalogSort(q.Sort)
+	sortValue := q.Sort
 	dir := sortDirection(sortValue)
 	const metadataJoin = " LEFT JOIN series_metadata sm ON sm.series_id=s.id"
 	const seriesSource = " FROM series s"
@@ -267,14 +275,20 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	ties := " " + dir + ",s.id " + dir
 	nameTies := ",s.name COLLATE NOCASE ASC,s.id ASC"
 	var orderArgs []any
-	switch {
-	case strings.Contains(sortValue, "random"):
-		primary, sortJoin, ties = "RANDOM()", "", ""
-	case strings.HasPrefix(sortValue, "relevance") && strings.TrimSpace(q.Search) != "":
-		if key := cjk.SearchKey(extractPrimarySearchPhrase(q.Search)); key != "" {
-			prefix := escapeLike(key) + "%"
-			contains := "%" + escapeLike(key) + "%"
-			primary = `CASE
+	var multiOrder seriesMultiOrderSpec
+	if !legacySort {
+		multiOrder = buildSeriesMultiOrderSpec(sorts, q.Search, userID)
+		sortJoin = multiOrder.joins
+		orderArgs = multiOrder.args
+	} else {
+		switch {
+		case strings.Contains(sortValue, "random"):
+			primary, sortJoin, ties = "RANDOM()", "", ""
+		case strings.HasPrefix(sortValue, "relevance") && strings.TrimSpace(q.Search) != "":
+			if key := cjk.SearchKey(extractPrimarySearchPhrase(q.Search)); key != "" {
+				prefix := escapeLike(key) + "%"
+				contains := "%" + escapeLike(key) + "%"
+				primary = `CASE
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) = ? THEN 0
  WHEN cjk_key(s.name) = ? THEN 1
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) LIKE ? ESCAPE '\' THEN 2
@@ -282,24 +296,25 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
  WHEN cjk_key(COALESCE(NULLIF(sm.title,''), s.name)) LIKE ? ESCAPE '\' THEN 4
  WHEN cjk_key(s.name) LIKE ? ESCAPE '\' THEN 5
  ELSE 6 END`
-			sortCols = ", " + titleOrder + " AS _title"
-			ties = " ASC, _title ASC, s.id ASC"
-			orderArgs = []any{key, key, prefix, prefix, contains, contains}
+				sortCols = ", " + titleOrder + " AS _title"
+				ties = " ASC, _title ASC, s.id ASC"
+				orderArgs = []any{key, key, prefix, prefix, contains, contains}
+			}
+		case strings.HasPrefix(sortValue, "lastmodifieddate"):
+			primary, sortJoin, sortCols = "s.sort_modified_at", "", ",s.name"
+			ties = " " + dir + nameTies
+			dateIndex = "idx_series_sort_mod"
+		case strings.HasPrefix(sortValue, "createddate"):
+			primary, sortJoin, sortCols = "s.sort_created_at", "", ",s.name"
+			ties = " " + dir + nameTies
+			dateIndex = "idx_series_sort_cre"
+		case strings.HasPrefix(sortValue, "bgmrank"):
+			primary, sortCols = "CASE WHEN sm.bgm_rank>0 THEN sm.bgm_rank END", ",s.name"
+			ties = " " + dir + " NULLS LAST" + nameTies
+		case strings.HasPrefix(sortValue, "bgmscore"):
+			primary, sortCols = "COALESCE(sm.bgm_score, -1)", ",s.name"
+			ties = " " + dir + nameTies
 		}
-	case strings.HasPrefix(sortValue, "lastmodifieddate"):
-		primary, sortJoin, sortCols = "s.sort_modified_at", "", ",s.name"
-		ties = " " + dir + nameTies
-		dateIndex = "idx_series_sort_mod"
-	case strings.HasPrefix(sortValue, "createddate"):
-		primary, sortJoin, sortCols = "s.sort_created_at", "", ",s.name"
-		ties = " " + dir + nameTies
-		dateIndex = "idx_series_sort_cre"
-	case strings.HasPrefix(sortValue, "bgmrank"):
-		primary, sortCols = "CASE WHEN sm.bgm_rank>0 THEN sm.bgm_rank END", ",s.name"
-		ties = " " + dir + " NULLS LAST" + nameTies
-	case strings.HasPrefix(sortValue, "bgmscore"):
-		primary, sortCols = "COALESCE(sm.bgm_score, -1)", ",s.name"
-		ties = " " + dir + nameTies
 	}
 
 	// Share qualified IDs (or grouped representatives) between the exact total
@@ -310,8 +325,12 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	var total int64
 	switch {
 	case q.GroupBangumi:
-		prefix, primary = groupedSeriesSQL(source, where, sortValue, primary)
-		if strings.HasPrefix(sortValue, "bgmrank") || strings.HasPrefix(sortValue, "bgmscore") {
+		groupSort := sortValue
+		if !legacySort {
+			groupSort = ""
+		}
+		prefix, primary = groupedSeriesSQL(source, where, groupSort, primary)
+		if legacySort && (strings.HasPrefix(sortValue, "bgmrank") || strings.HasPrefix(sortValue, "bgmscore")) {
 			sortJoin = ""
 		}
 		counted = "grouped"
@@ -345,22 +364,30 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 			return []Series{}, 0, err
 		}
 		scope, scoped := UserScopeFromContext(ctx)
-		if dateIndex != "" && dir == "DESC" && !q.IncludeHidden && len(q.LibraryIDs) == 0 && len(enabledLibs) > 1 &&
+		if legacySort && dateIndex != "" && dir == "DESC" && !q.IncludeHidden && len(q.LibraryIDs) == 0 && len(enabledLibs) > 1 &&
 			q.NSFWMode != "only" &&
 			(!scoped || ((scope.IsAdmin || scope.AllLibraries) && len(scope.HiddenLibraries) == 0)) {
 			// The global date index can stop at LIMIT across all visible
 			// libraries. Restricted scopes and NSFW-only queries keep narrower seeks.
 			pageFrom = seriesSource + " INDEXED BY " + dateIndex
 		}
-		if !q.IncludeHidden && !q.Unpaged && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
+		if legacySort && !q.IncludeHidden && !q.Unpaged && strings.HasPrefix(sortValue, "bgmrank") && dir == "ASC" && q.NSFWMode != "only" {
 			if items, ok, err := s.querySeriesBgmRankAscFast(ctx, q, enabledLibs, total); ok || err != nil {
 				return items, total, err
 			}
 		}
 	}
 
-	page := `_page AS MATERIALIZED (SELECT s.id, ` + primary + ` AS _sort` + sortCols +
-		pageFrom + sortJoin + pageWhere + ` ORDER BY _sort` + ties + ` LIMIT ? OFFSET ?)`
+	var page, outerOrder string
+	if !legacySort {
+		page = `_page AS MATERIALIZED (SELECT s.id` + multiOrder.selectCols +
+			pageFrom + sortJoin + pageWhere + ` ORDER BY ` + multiOrder.innerOrder + ` LIMIT ? OFFSET ?)`
+		outerOrder = multiOrder.outerOrder
+	} else {
+		page = `_page AS MATERIALIZED (SELECT s.id, ` + primary + ` AS _sort` + sortCols +
+			pageFrom + sortJoin + pageWhere + ` ORDER BY _sort` + ties + ` LIMIT ? OFFSET ?)`
+		outerOrder = " ORDER BY p._sort" + strings.ReplaceAll(ties, "s.", "p.")
+	}
 	queryArgs = append(queryArgs, orderArgs...)
 	if counted == "" {
 		queryArgs = append(queryArgs, filterArgs...)
@@ -371,7 +398,6 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 	}
 	queryArgs = append(queryArgs, limit, offset)
 
-	outerOrder := " ORDER BY p._sort" + strings.ReplaceAll(ties, "s.", "p.")
 	query := "WITH " + page + " SELECT " + seriesRowColumns +
 		" FROM _page p CROSS JOIN series s ON s.id=p.id" + outerOrder
 	if counted != "" {
@@ -711,7 +737,8 @@ func isGlobalUnfilteredUnpagedBooks(q BookQuery) bool {
 		len(q.Authors) == 0 &&
 		q.OneShot == nil &&
 		q.Filter == nil &&
-		strings.TrimSpace(q.Sort) == ""
+		strings.TrimSpace(q.Sort) == "" &&
+		len(q.Sorts) == 0
 }
 
 func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64, error) {
@@ -721,7 +748,13 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	if q.Size <= 0 || q.Size > 1000 {
 		q.Size = 20
 	}
-	q.Sort = normalizeCatalogSort(q.Sort)
+	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
+	legacySort := isLegacySingleBookSort(sorts)
+	if len(sorts) > 0 {
+		q.Sort = sorts[0]
+	} else {
+		q.Sort = ""
+	}
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -815,58 +848,65 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		}
 	}
 	order := bookNumberOrder
-	sortValue := normalizeCatalogSort(q.Sort)
+	sortValue := q.Sort
 	var orderArgs []any
-	var bookDateGlobalIndex, bookDateLibIndex string
-	switch {
-	case strings.Contains(sortValue, "random"):
-		order = "RANDOM()"
-	case strings.HasPrefix(sortValue, "relevance") && strings.TrimSpace(q.Search) != "":
-		phrase := extractPrimarySearchPhrase(q.Search)
-		key := cjk.SearchKey(phrase)
-		if phrase != "" && key != "" {
-			prefix := escapeLike(key) + "%"
-			contains := "%" + escapeLike(key) + "%"
-			order = `CASE
+	var bookDateGlobalIndex, bookDateLibIndex, extraBookJoins string
+	if !legacySort {
+		multi := buildBookMultiOrderSpec(sorts, q.Search, userID, progMode)
+		order = multi.order
+		extraBookJoins = multi.joins
+		orderArgs = multi.args
+	} else {
+		switch {
+		case strings.Contains(sortValue, "random"):
+			order = "RANDOM()"
+		case strings.HasPrefix(sortValue, "relevance") && strings.TrimSpace(q.Search) != "":
+			phrase := extractPrimarySearchPhrase(q.Search)
+			key := cjk.SearchKey(phrase)
+			if phrase != "" && key != "" {
+				prefix := escapeLike(key) + "%"
+				contains := "%" + escapeLike(key) + "%"
+				order = `CASE
  WHEN cjk_key(b.name) = ? THEN 0
  WHEN cjk_key(b.name) LIKE ? ESCAPE '\' THEN 1
  WHEN cjk_key(b.name) LIKE ? ESCAPE '\' THEN 2
  ELSE 3 END ASC, b.name COLLATE NOCASE ASC, b.effective_number_sort ASC, b.id ASC`
-			orderArgs = append(orderArgs, key, prefix, contains)
+				orderArgs = append(orderArgs, key, prefix, contains)
+			}
+		case strings.HasPrefix(sortValue, "readprogress.readdate"), strings.HasPrefix(sortValue, "readdate"):
+			if progMode != "" {
+				order = "p.updated_at " + sortDirection(sortValue) + ",b.effective_number_sort ASC,b.id ASC"
+			} else {
+				order = `COALESCE((SELECT p.updated_at FROM book_read_progress p WHERE p.user_id=? AND p.book_id=b.id), '') ` +
+					sortDirection(sortValue) + `,b.effective_number_sort ASC,b.id ASC`
+				orderArgs = append(orderArgs, userID)
+			}
+		case strings.HasPrefix(sortValue, "lastmodifieddate"):
+			dir := sortDirection(sortValue)
+			order = "COALESCE(b.file_modified_at,b.updated_at) " +
+				dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
+			if dir == "DESC" {
+				bookDateGlobalIndex = "idx_books_sort_mod"
+				bookDateLibIndex = "idx_books_lib_sort_mod"
+			}
+		case strings.HasPrefix(sortValue, "createddate"):
+			dir := sortDirection(sortValue)
+			order = "COALESCE(b.file_created_at,b.created_at) " +
+				dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
+			if dir == "DESC" {
+				bookDateGlobalIndex = "idx_books_sort_cre"
+				bookDateLibIndex = "idx_books_lib_sort_cre"
+			}
+		case strings.HasPrefix(sortValue, "metadata.title"):
+			order = "b.name COLLATE NOCASE " +
+				sortDirection(sortValue) + ",b.id " + sortDirection(sortValue)
+		case strings.Contains(sortValue, "name,desc"):
+			order = "b.name COLLATE NOCASE DESC,b.id DESC"
+		case strings.Contains(sortValue, "name,asc"):
+			order = "b.name COLLATE NOCASE ASC,b.id ASC"
+		case strings.Contains(sortValue, ",desc"):
+			order = reverseBookNumberOrder
 		}
-	case strings.HasPrefix(sortValue, "readprogress.readdate"), strings.HasPrefix(sortValue, "readdate"):
-		if progMode != "" {
-			order = "p.updated_at " + sortDirection(sortValue) + ",b.effective_number_sort ASC,b.id ASC"
-		} else {
-			order = `COALESCE((SELECT p.updated_at FROM book_read_progress p WHERE p.user_id=? AND p.book_id=b.id), '') ` +
-				sortDirection(sortValue) + `,b.effective_number_sort ASC,b.id ASC`
-			orderArgs = append(orderArgs, userID)
-		}
-	case strings.HasPrefix(sortValue, "lastmodifieddate"):
-		dir := sortDirection(sortValue)
-		order = "COALESCE(b.file_modified_at,b.updated_at) " +
-			dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
-		if dir == "DESC" {
-			bookDateGlobalIndex = "idx_books_sort_mod"
-			bookDateLibIndex = "idx_books_lib_sort_mod"
-		}
-	case strings.HasPrefix(sortValue, "createddate"):
-		dir := sortDirection(sortValue)
-		order = "COALESCE(b.file_created_at,b.created_at) " +
-			dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
-		if dir == "DESC" {
-			bookDateGlobalIndex = "idx_books_sort_cre"
-			bookDateLibIndex = "idx_books_lib_sort_cre"
-		}
-	case strings.HasPrefix(sortValue, "metadata.title"):
-		order = "b.name COLLATE NOCASE " +
-			sortDirection(sortValue) + ",b.id " + sortDirection(sortValue)
-	case strings.Contains(sortValue, "name,desc"):
-		order = "b.name COLLATE NOCASE DESC,b.id DESC"
-	case strings.Contains(sortValue, "name,asc"):
-		order = "b.name COLLATE NOCASE ASC,b.id ASC"
-	case strings.Contains(sortValue, ",desc"):
-		order = reverseBookNumberOrder
 	}
 
 	// For paged search queries, materialize matching 8-byte book rowids once (avoiding
@@ -893,7 +933,7 @@ SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick
  b.file_created_at,b.file_modified_at,b.effective_number_sort AS number_sort,b.created_at,b.updated_at,
  b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM _cand _c
-CROSS JOIN books b ON b.rowid=_c.book_rowid
+CROSS JOIN books b ON b.rowid=_c.book_rowid` + extraBookJoins + `
 ORDER BY ` + order + ` LIMIT ? OFFSET ?
 )
 SELECT p.id,p.series_id,p.library_id,p.file_id,p.parent_cid,p.name,p.size,p.pick_code,p.sha1,
@@ -978,7 +1018,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 			pageSource = " FROM books b INDEXED BY " + bookDateGlobalIndex
 		}
 	}
-	query := bookPageSelect(pageSource, where, order)
+	query := bookPageSelectWithJoins(pageSource, extraBookJoins, where, order)
 	queryArgs := make([]any, 0, len(sourceArgs)+len(args)+len(orderArgs)+2)
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
@@ -1013,13 +1053,17 @@ func bookPageSource(seriesID string) string {
 
 // Keep the global page in reading order using the corresponding index.
 func bookPageSelect(source, where, order string) string {
+	return bookPageSelectWithJoins(source, "", where, order)
+}
+
+func bookPageSelectWithJoins(source, extraJoins, where, order string) string {
 	if source == " FROM books b" && (order == bookNumberOrder || order == reverseBookNumberOrder) {
 		source += " INDEXED BY idx_books_eff_number"
 	}
 	return `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
- coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + extraJoins + where + ` ORDER BY ` + order
 }
 
 func (s *Store) queryProgressScopedBooks(
@@ -2096,6 +2140,9 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 	case "releasedate":
 		return compileReleaseDateFilterLeaf(target, op, val)
 	default:
+		if expr, args, ok := compileExtendedFilterLeaf(node, target, userID); ok {
+			return expr, args
+		}
 		return "0", nil
 	}
 }

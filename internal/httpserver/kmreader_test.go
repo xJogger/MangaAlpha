@@ -4,8 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
@@ -85,36 +93,21 @@ func TestKMReaderUsersMeSessionMintAndNoDuplicateRows(t *testing.T) {
 		return n
 	}
 
-	// 1. Plain Basic Auth without X-Auth-Token or remember-me does not mint a session.
+	// 1. Plain Basic Auth on /api/v2/users/me (2A) automatically mints 1 sliding (remember=0) session + X-Auth-Token + cookies.
 	reqPlain := httptest.NewRequest(http.MethodGet, "/api/v2/users/me", nil)
 	reqPlain.SetBasicAuth("admin", "AdminPass123!")
+	reqPlain.Header.Set("User-Agent", "KMReader/2.0")
 	wPlain := httptest.NewRecorder()
 	handler.ServeHTTP(wPlain, reqPlain)
 	if wPlain.Code != http.StatusOK {
 		t.Fatalf("plain basic /users/me status=%d body=%s", wPlain.Code, wPlain.Body.String())
 	}
-	if tok := wPlain.Header().Get("X-Auth-Token"); tok != "" {
-		t.Fatalf("plain basic /users/me unexpectedly set X-Auth-Token=%q", tok)
-	}
-	if countSessions() != 0 {
-		t.Fatalf("plain basic /users/me inserted session rows: %d", countSessions())
-	}
-
-	// 2. Basic Auth with X-Auth-Token header (empty value, KMReader style) mints 1 session + cookies + X-Auth-Token.
-	reqHdr := httptest.NewRequest(http.MethodGet, "/api/v2/users/me", nil)
-	reqHdr.SetBasicAuth("admin", "AdminPass123!")
-	reqHdr.Header.Set("X-Auth-Token", "")
-	wHdr := httptest.NewRecorder()
-	handler.ServeHTTP(wHdr, reqHdr)
-	if wHdr.Code != http.StatusOK {
-		t.Fatalf("basic + X-Auth-Token /users/me status=%d body=%s", wHdr.Code, wHdr.Body.String())
-	}
-	tok1 := wHdr.Header().Get("X-Auth-Token")
+	tok1 := wPlain.Header().Get("X-Auth-Token")
 	if tok1 == "" {
-		t.Fatal("expected X-Auth-Token response header on Basic Auth login")
+		t.Fatal("expected X-Auth-Token response header on plain Basic Auth /users/me")
 	}
 	var gotFKCookie, gotKomgaCookie bool
-	for _, c := range wHdr.Result().Cookies() {
+	for _, c := range wPlain.Result().Cookies() {
 		if c.Name == sessionCookieName && c.Value == tok1 {
 			gotFKCookie = true
 		}
@@ -123,10 +116,31 @@ func TestKMReaderUsersMeSessionMintAndNoDuplicateRows(t *testing.T) {
 		}
 	}
 	if !gotFKCookie || !gotKomgaCookie {
-		t.Fatalf("expected both session cookies matching token, got %+v", wHdr.Result().Cookies())
+		t.Fatalf("expected both session cookies matching token, got %+v", wPlain.Result().Cookies())
 	}
 	if countSessions() != 1 {
-		t.Fatalf("expected 1 session row, got %d", countSessions())
+		t.Fatalf("expected 1 session row after plain basic /users/me, got %d", countSessions())
+	}
+	var rememberVal int
+	if err := store.DB().QueryRow(`SELECT remember FROM auth_sessions LIMIT 1`).Scan(&rememberVal); err != nil || rememberVal != 0 {
+		t.Fatalf("implicit basic session remember=%d err=%v, want 0", rememberVal, err)
+	}
+
+	// 2. Repeated Basic Auth (including with empty X-Auth-Token header, KMReader style) from same client reuses cached token with 0 new rows.
+	reqHdr := httptest.NewRequest(http.MethodGet, "/api/v2/users/me", nil)
+	reqHdr.SetBasicAuth("admin", "AdminPass123!")
+	reqHdr.Header.Set("User-Agent", "KMReader/2.0")
+	reqHdr.Header.Set("X-Auth-Token", "")
+	wHdr := httptest.NewRecorder()
+	handler.ServeHTTP(wHdr, reqHdr)
+	if wHdr.Code != http.StatusOK {
+		t.Fatalf("basic + X-Auth-Token /users/me status=%d body=%s", wHdr.Code, wHdr.Body.String())
+	}
+	if got := wHdr.Header().Get("X-Auth-Token"); got != tok1 {
+		t.Fatalf("repeat basic /users/me X-Auth-Token=%q, want cached %q", got, tok1)
+	}
+	if countSessions() != 1 {
+		t.Fatalf("expected 1 session row on basic cache hit, got %d", countSessions())
 	}
 
 	// 3. Reusing that session via X-Auth-Token or Cookie + remember-me=true echoes exact token and inserts ZERO new rows.
@@ -150,16 +164,27 @@ func TestKMReaderUsersMeSessionMintAndNoDuplicateRows(t *testing.T) {
 		t.Fatalf("session-authenticated /users/me created duplicate rows: got %d, want 1", n)
 	}
 
-	// 4. Basic Auth with remember-me=true mints a new session + Cookie + X-Auth-Token.
+	// 4. Basic Auth with remember-me=true upgrades to a permanent (remember=1) session + Cookie + X-Auth-Token.
 	reqRem := httptest.NewRequest(http.MethodGet, "/api/v2/users/me?remember-me=true", nil)
 	reqRem.SetBasicAuth("admin", "AdminPass123!")
+	reqRem.Header.Set("User-Agent", "KMReader/2.0")
 	wRem := httptest.NewRecorder()
 	handler.ServeHTTP(wRem, reqRem)
-	if wRem.Code != http.StatusOK || wRem.Header().Get("X-Auth-Token") == "" || wRem.Header().Get("X-Auth-Token") == tok1 {
-		t.Fatalf("remember-me=true basic /users/me: status=%d token=%q", wRem.Code, wRem.Header().Get("X-Auth-Token"))
+	tok2 := wRem.Header().Get("X-Auth-Token")
+	if wRem.Code != http.StatusOK || tok2 == "" || tok2 == tok1 {
+		t.Fatalf("remember-me=true basic /users/me: status=%d token=%q", wRem.Code, tok2)
 	}
 	if n := countSessions(); n != 2 {
 		t.Fatalf("expected 2 sessions after remember-me basic login, got %d", n)
+	}
+	// Repeating remember-me=true reuses tok2 from cache with 0 new rows.
+	reqRem2 := httptest.NewRequest(http.MethodGet, "/api/v2/users/me?remember-me=true", nil)
+	reqRem2.SetBasicAuth("admin", "AdminPass123!")
+	reqRem2.Header.Set("User-Agent", "KMReader/2.0")
+	wRem2 := httptest.NewRecorder()
+	handler.ServeHTTP(wRem2, reqRem2)
+	if wRem2.Code != http.StatusOK || wRem2.Header().Get("X-Auth-Token") != tok2 || countSessions() != 2 {
+		t.Fatalf("repeat remember-me basic: status=%d tok=%q count=%d", wRem2.Code, wRem2.Header().Get("X-Auth-Token"), countSessions())
 	}
 
 	// 5. API key auth with remember-me=true must NOT mint a session (prevents escalation).
@@ -246,8 +271,23 @@ func TestKMReaderV2APIKeysLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("POST api-keys via apikey status=%d body=%s, want 403", wChain.Code, wChain.Body.String())
 	}
 
-	// 4. Duplicate comment (case-insensitive) and blank comment rejected with 400.
-	for _, body := range []string{`{"comment":"kmreader iphone"}`, `{"comment":"   "}`, `{}`} {
+	// 4. Duplicate comment is allowed to coexist with distinct id/key; blank or >80-char comments still rejected with 400.
+	reqDup := httptest.NewRequest(http.MethodPost, "/api/v2/users/me/api-keys", strings.NewReader(`{"comment":"kmreader iphone"}`))
+	reqDup.SetBasicAuth("admin", "AdminPass123!")
+	wDup := httptest.NewRecorder()
+	handler.ServeHTTP(wDup, reqDup)
+	if wDup.Code != http.StatusCreated {
+		t.Fatalf("POST duplicate comment api-key status=%d body=%s, want 201", wDup.Code, wDup.Body.String())
+	}
+	var dupKey apiKeyDTO
+	if err := json.Unmarshal(wDup.Body.Bytes(), &dupKey); err != nil {
+		t.Fatal(err)
+	}
+	if dupKey.ID == "" || dupKey.ID == createdBasic.ID || dupKey.Key == "" || dupKey.Key == createdBasic.Key {
+		t.Fatalf("duplicate comment key should have distinct id/key: dup=%+v orig=%+v", dupKey, createdBasic)
+	}
+	longComment := strings.Repeat("a", 81)
+	for _, body := range []string{`{"comment":"   "}`, `{}`, `{"comment":"` + longComment + `"}`} {
 		reqBad := httptest.NewRequest(http.MethodPost, "/api/v2/users/me/api-keys", strings.NewReader(body))
 		reqBad.SetBasicAuth("admin", "AdminPass123!")
 		wBad := httptest.NewRecorder()
@@ -280,8 +320,8 @@ func TestKMReaderV2APIKeysLifecycleAndSecurity(t *testing.T) {
 	if err := json.Unmarshal(wList.Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 2 {
-		t.Fatalf("expected 2 admin api-keys, got %+v", listed)
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 admin api-keys, got %+v", listed)
 	}
 	for _, k := range listed {
 		if k.Key == createdBasic.Key || strings.Contains(wList.Body.String(), createdBasic.Key) {
@@ -974,5 +1014,522 @@ func TestKMReaderRecursiveFilterTreeConditions(t *testing.T) {
 	handler.ServeHTTP(wBadDate, reqBadDate)
 	if wBadDate.Code != http.StatusBadRequest {
 		t.Fatalf("invalid releaseDate status=%d body=%s, want 400", wBadDate.Code, wBadDate.Body.String())
+	}
+}
+
+func TestV451KMReaderEndpointsDTOsAndClientSettings(t *testing.T) {
+	t.Parallel()
+	// 1. /api/v1/oauth2/providers is publicly accessible in BOTH unclaimed and claimed states.
+	srvUnclaimed, _ := newKMReaderTestServer(t, false)
+	wOAuthUnclaimed := httptest.NewRecorder()
+	srvUnclaimed.Handler().ServeHTTP(wOAuthUnclaimed, httptest.NewRequest(http.MethodGet, "/api/v1/oauth2/providers", nil))
+	if wOAuthUnclaimed.Code != http.StatusOK || strings.TrimSpace(wOAuthUnclaimed.Body.String()) != "[]" {
+		t.Fatalf("unclaimed oauth2/providers: status=%d body=%q", wOAuthUnclaimed.Code, wOAuthUnclaimed.Body.String())
+	}
+
+	srv, store := newKMReaderTestServer(t, true)
+	handler := srv.Handler()
+	ctx := t.Context()
+
+	wOAuthClaimed := httptest.NewRecorder()
+	handler.ServeHTTP(wOAuthClaimed, httptest.NewRequest(http.MethodGet, "/api/v1/oauth2/providers", nil))
+	if wOAuthClaimed.Code != http.StatusOK || strings.TrimSpace(wOAuthClaimed.Body.String()) != "[]" {
+		t.Fatalf("claimed unauth oauth2/providers: status=%d body=%q", wOAuthClaimed.Code, wOAuthClaimed.Body.String())
+	}
+
+	// Setup visible, hidden, union, and member libraries.
+	for _, lib := range []database.Library{
+		{ID: "lib1", Name: "Library 1", RootCID: "r1", Enabled: true},
+		{ID: "lib2", Name: "Library 2", RootCID: "r2", Enabled: true},
+		{ID: "lib-hidden", Name: "Hidden Lib", RootCID: "r3", Enabled: false},
+		{ID: "lib-member", Name: "Member Lib", RootCID: "r4", Enabled: true},
+		{ID: "lib-union", Name: "Union Lib", ProviderType: database.ProviderUnion, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO union_layers(union_library_id,member_library_id,priority,created_at) VALUES('lib-union','lib-member',1,'2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "bob", Password: "BobPass123!", AllLibraries: false, AllowedLibraryIDs: []string{"lib1"}, AllowNSFW: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username: "alice", Password: "AlicePass123!", AllLibraries: true, AllowNSFW: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.SetUserShowNSFW(ctx, alice.ID, true)
+
+	// Seed series & books (including PDF, partial/invalid releaseDate, complete/incomplete, age_rating).
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s1','lib1','c1','Alpha','Alpha',2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','scan'),
+('s2','lib1','c2','Beta','Beta',1,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z','scan'),
+('s3','lib1','c3','ZeroZero','ZeroZero',0,'2026-01-03T00:00:00Z','2026-01-03T00:00:00Z','scan'),
+('s4','lib2','c4','NSFW','NSFW',1,'2026-01-04T00:00:00Z','2026-01-04T00:00:00Z','scan');
+
+INSERT INTO series_metadata(series_id,title,title_sort,age_rating,total_book_count,is_nsfw,updated_at) VALUES
+('s1','Alpha','Alpha',12,2,0,'2026-01-01T00:00:00Z'),
+('s2','Beta','Beta',16,3,0,'2026-01-02T00:00:00Z'),
+('s3','ZeroZero','ZeroZero',NULL,0,0,'2026-01-03T00:00:00Z'),
+('s4','NSFW','NSFW',18,1,1,'2026-01-04T00:00:00Z');
+
+INSERT INTO books(id,library_id,series_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b1','lib1','s1','f1','c1','Vol 02.pdf',5000,'',2,'2026-02-01T00:00:00Z','2026-02-01T00:00:00Z','scan'),
+('b2','lib1','s1','f2','c1','Vol 01.cbz',2000,'',1,'2026-02-03T00:00:00Z','2026-02-03T00:00:00Z','scan'),
+('b3','lib1','s2','f3','c2','Vol 01.cbz',1000,'',1,'2026-02-02T00:00:00Z','2026-02-02T00:00:00Z','scan'),
+('b4','lib2','s4','f4','c4','Vol 01.cbz',3000,'',1,'2026-02-05T00:00:00Z','2026-02-05T00:00:00Z','scan');
+
+INSERT INTO book_metadata(book_id,release_date,updated_at) VALUES
+('b1','2020-05','2026-02-01T00:00:00Z'),
+('b2','not-a-date','2026-02-03T00:00:00Z'),
+('b3','2021','2026-02-02T00:00:00Z');
+
+INSERT INTO series_books_metadata(series_id,release_date,updated_at) VALUES
+('s1','2020','2026-01-01T00:00:00Z'),
+('s2','2020-02-30','2026-01-02T00:00:00Z')
+ON CONFLICT(series_id) DO UPDATE SET release_date=excluded.release_date;
+
+INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,read_date,updated_at) VALUES
+(?,'b1','s1',10,1,'2026-03-10T10:00:00Z','2026-03-10T10:00:00Z'),
+(?,'b3','s2',5,0,'2026-05-20T10:00:00Z','2026-05-20T10:00:00Z');
+`, bob.ID, alice.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	reqAs := func(user, pass, method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var bodyReader *strings.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		} else {
+			bodyReader = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, target, bodyReader)
+		req.SetBasicAuth(user, pass)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// 2. GET /api/v1/libraries/{libraryId} honors UserScope, enabled=0, and union member hiding.
+	if w := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/libraries/lib1", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"Library 1"`) {
+		t.Fatalf("bob GET /libraries/lib1: %d %s", w.Code, w.Body.String())
+	}
+	for _, forbiddenLib := range []string{"lib2", "lib-hidden", "lib-member", "does-not-exist"} {
+		if w := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/libraries/"+forbiddenLib, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("bob GET /libraries/%s = %d, want 404", forbiddenLib, w.Code)
+		}
+	}
+	for _, hiddenForAdmin := range []string{"lib-hidden", "lib-member"} {
+		if w := reqAs("admin", "AdminPass123!", http.MethodGet, "/api/v1/libraries/"+hiddenForAdmin, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("admin GET /libraries/%s = %d, want 404", hiddenForAdmin, w.Code)
+		}
+	}
+
+	// 3. GET /api/v1/books/latest routes before /books/{bookID}, default createdDate,desc, supports deleted=true & library_id.
+	wLatest := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/books/latest?page=0&size=10&library_id=lib1", "")
+	if wLatest.Code != http.StatusOK {
+		t.Fatalf("GET /books/latest status=%d body=%s", wLatest.Code, wLatest.Body.String())
+	}
+	var latestPage struct {
+		Content []struct {
+			ID string `json:"id"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(wLatest.Body.Bytes(), &latestPage); err != nil {
+		t.Fatal(err)
+	}
+	gotLatest := make([]string, len(latestPage.Content))
+	for i, c := range latestPage.Content {
+		gotLatest[i] = c.ID
+	}
+	if !slices.Equal(gotLatest, []string{"b2", "b3", "b1"}) {
+		t.Fatalf("GET /books/latest order = %v, want [b2 b3 b1]", gotLatest)
+	}
+	wLatestDel := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/books/latest?deleted=true", "")
+	if wLatestDel.Code != http.StatusOK || !strings.Contains(wLatestDel.Body.String(), `"content":[]`) {
+		t.Fatalf("GET /books/latest?deleted=true: %d %s", wLatestDel.Code, wLatestDel.Body.String())
+	}
+
+	// 4. GET /series/{id}/thumbnails & /books/{id}/thumbnails enforce scope (200 [] vs 404).
+	for _, okPath := range []string{"/api/v1/series/s1/thumbnails", "/api/v1/books/b1/thumbnails"} {
+		if w := reqAs("bob", "BobPass123!", http.MethodGet, okPath, ""); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+			t.Fatalf("GET %s = %d %q, want 200 []", okPath, w.Code, w.Body.String())
+		}
+	}
+	for _, missPath := range []string{"/api/v1/series/s4/thumbnails", "/api/v1/books/b4/thumbnails", "/api/v1/series/missing/thumbnails"} {
+		if w := reqAs("bob", "BobPass123!", http.MethodGet, missPath, ""); w.Code != http.StatusNotFound {
+			t.Fatalf("bob GET %s = %d, want 404", missPath, w.Code)
+		}
+	}
+
+	// 5. GET /api/v1/age-ratings respects scope + NSFW.
+	wAgeBob := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/age-ratings", "")
+	if wAgeBob.Code != http.StatusOK || strings.TrimSpace(wAgeBob.Body.String()) != `["12","16"]` {
+		t.Fatalf("bob /age-ratings = %d %q, want [\"12\",\"16\"]", wAgeBob.Code, wAgeBob.Body.String())
+	}
+	wAgeAlice := reqAs("alice", "AlicePass123!", http.MethodGet, "/api/v1/age-ratings", "")
+	if wAgeAlice.Code != http.StatusOK || strings.TrimSpace(wAgeAlice.Body.String()) != `["12","16","18"]` {
+		t.Fatalf("alice /age-ratings = %d %q, want [\"12\",\"16\",\"18\"]", wAgeAlice.Code, wAgeAlice.Body.String())
+	}
+
+	// 6. PDF mediaProfile == "PDF", CBZ == "DIVINA", strict YYYY-MM-DD releaseDate normalization.
+	checkBookDTO := func(id, wantProfile string, wantDate any) {
+		t.Helper()
+		w := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/books/"+id, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /books/%s = %d %s", id, w.Code, w.Body.String())
+		}
+		var dto struct {
+			Media struct {
+				MediaProfile string `json:"mediaProfile"`
+			} `json:"media"`
+			Metadata struct {
+				ReleaseDate any `json:"releaseDate"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.Media.MediaProfile != wantProfile || dto.Metadata.ReleaseDate != wantDate {
+			t.Fatalf("book %s: mediaProfile=%q (want %q), releaseDate=%#v (want %#v)", id, dto.Media.MediaProfile, wantProfile, dto.Metadata.ReleaseDate, wantDate)
+		}
+	}
+	checkBookDTO("b1", "PDF", "2020-05-01")
+	checkBookDTO("b2", "DIVINA", nil)
+	checkBookDTO("b3", "DIVINA", "2021-01-01")
+
+	checkSeriesRelease := func(id string, wantDate any) {
+		t.Helper()
+		w := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/series/"+id, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /series/%s = %d", id, w.Code)
+		}
+		var dto struct {
+			BooksMetadata struct {
+				ReleaseDate any `json:"releaseDate"`
+			} `json:"booksMetadata"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.BooksMetadata.ReleaseDate != wantDate {
+			t.Fatalf("series %s releaseDate=%#v, want %#v", id, dto.BooksMetadata.ReleaseDate, wantDate)
+		}
+	}
+	checkSeriesRelease("s1", "2020-01-01")
+	checkSeriesRelease("s2", nil) // "2020-02-30" invalid calendar date -> null
+
+	// 7. kmreader.* settings allowed (sensitive markers still blocked) + DELETE /api/v1/client-settings/user batch delete.
+	if w := reqAs("bob", "BobPass123!", http.MethodPatch, "/api/v1/client-settings/user", `{"kmreader.token":{"value":"bad"}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("sensitive kmreader.token = %d, want 400", w.Code)
+	}
+	if w := reqAs("bob", "BobPass123!", http.MethodPatch, "/api/v1/client-settings/user", `{"kmreader.theme":{"value":"dark"},"kmreader.font":{"value":"serif"}}`); w.Code != http.StatusNoContent {
+		t.Fatalf("patch kmreader.* = %d %s", w.Code, w.Body.String())
+	}
+	if w := reqAs("alice", "AlicePass123!", http.MethodPatch, "/api/v1/client-settings/user", `{"kmreader.theme":{"value":"light"}}`); w.Code != http.StatusNoContent {
+		t.Fatalf("alice patch kmreader.* = %d %s", w.Code, w.Body.String())
+	}
+	var revBefore int64
+	_ = store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revBefore)
+	if w := reqAs("bob", "BobPass123!", http.MethodDelete, "/api/v1/client-settings/user", `["kmreader.theme","kmreader.missing"]`); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE client-settings/user = %d %s", w.Code, w.Body.String())
+	}
+	var revAfter int64
+	_ = store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revAfter)
+	if revAfter != revBefore {
+		t.Fatalf("DELETE client-settings bumped catalog revision %d -> %d", revBefore, revAfter)
+	}
+	wBobList := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/client-settings/user/list", "")
+	if strings.Contains(wBobList.Body.String(), "kmreader.theme") || !strings.Contains(wBobList.Body.String(), "kmreader.font") {
+		t.Fatalf("bob settings after delete = %s", wBobList.Body.String())
+	}
+	wAliceList := reqAs("alice", "AlicePass123!", http.MethodGet, "/api/v1/client-settings/user/list", "")
+	if !strings.Contains(wAliceList.Body.String(), "kmreader.theme") {
+		t.Fatalf("alice settings affected by bob delete: %s", wAliceList.Body.String())
+	}
+	if wTooBig := reqAs("bob", "BobPass123!", http.MethodDelete, "/api/v1/client-settings/user", `["`+strings.Repeat("x", 70<<10)+`"]`); wTooBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized DELETE payload status=%d, want 413", wTooBig.Code)
+	}
+
+	// 8. Multi-field sort query slice on /api/v1/books.
+	wMulti := reqAs("bob", "BobPass123!", http.MethodGet, "/api/v1/books?sort=series,asc&sort=metadata.numberSort,asc", "")
+	if wMulti.Code != http.StatusOK {
+		t.Fatalf("multi-sort /books status=%d body=%s", wMulti.Code, wMulti.Body.String())
+	}
+	var multiPage struct {
+		Content []struct {
+			ID string `json:"id"`
+		} `json:"content"`
+	}
+	_ = json.Unmarshal(wMulti.Body.Bytes(), &multiPage)
+	gotMulti := make([]string, len(multiPage.Content))
+	for i, c := range multiPage.Content {
+		gotMulti[i] = c.ID
+	}
+	if !slices.Equal(gotMulti, []string{"b2", "b1", "b3"}) {
+		t.Fatalf("multi-sort /books = %v, want [b2 b1 b3]", gotMulti)
+	}
+
+	// 9. Advanced filters over HTTP: JSON null sibling keys, complete anti-0==0, readDate user isolation.
+	postIDsAs := func(user, pass, endpoint, body string) []string {
+		t.Helper()
+		w := reqAs(user, pass, http.MethodPost, endpoint, body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST %s body=%s status=%d resp=%s", endpoint, body, w.Code, w.Body.String())
+		}
+		var page struct {
+			Content []struct {
+				ID string `json:"id"`
+			} `json:"content"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &page)
+		ids := make([]string, len(page.Content))
+		for i, c := range page.Content {
+			ids[i] = c.ID
+		}
+		return ids
+	}
+	// Null sibling stripping: {"is":"12","isNot":null} MUST NOT collapse to ConstFalse!
+	if got := postIDsAs("bob", "BobPass123!", "/api/v1/series/list", `{"condition":{"ageRating":{"is":"12","isNot":null},"genre":null}}`); !slices.Equal(got, []string{"s1"}) {
+		t.Fatalf("null-sibling ageRating = %v, want [s1]", got)
+	}
+	// Two non-null operators in same condition MUST collapse to ConstFalse (empty).
+	if got := postIDsAs("bob", "BobPass123!", "/api/v1/series/list", `{"condition":{"ageRating":{"is":"12","isNot":"16"}}}`); len(got) != 0 {
+		t.Fatalf("multi-op ageRating should be empty, got %v", got)
+	}
+	// complete=isTrue excludes s3 (books_count=0, total_book_count=0).
+	if got := postIDsAs("bob", "BobPass123!", "/api/v1/series/list", `{"condition":{"complete":{"isTrue":{},"isFalse":null}}}`); !slices.Equal(got, []string{"s1"}) {
+		t.Fatalf("complete=isTrue = %v, want [s1]", got)
+	}
+	// readDate multi-user isolation: bob only sees s1 (2026-03-10), never alice's s2 (2026-05-20).
+	if got := postIDsAs("bob", "BobPass123!", "/api/v1/series/list", `{"condition":{"readDate":{"after":"2026-05-01T00:00:00Z","before":null}}}`); len(got) != 0 {
+		t.Fatalf("bob leaked alice's readDate on series: %v", got)
+	}
+	if got := postIDsAs("alice", "AlicePass123!", "/api/v1/series/list", `{"condition":{"readDate":{"after":"2026-05-01T00:00:00Z","before":null}}}`); !slices.Equal(got, []string{"s2"}) {
+		t.Fatalf("alice readDate after 2026-05-01 = %v, want [s2]", got)
+	}
+}
+
+func makeFakePNGHeaderBomb(width, height uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], width)
+	binary.BigEndian.PutUint32(ihdr[4:8], height)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // RGB
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], 13)
+	buf.Write(lenBuf[:])
+	buf.WriteString("IHDR")
+	buf.Write(ihdr[:])
+	crc := crc32.NewIEEE()
+	crc.Write([]byte("IHDR"))
+	crc.Write(ihdr[:])
+	var crcBuf [4]byte
+	binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+	buf.Write(crcBuf[:])
+	return buf.Bytes()
+}
+
+func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
+	t.Parallel()
+	f := newAdminV34Fixture(t)
+	ctx := t.Context()
+	f.library(t, "catalog", "Catalog", true)
+	f.book(t, "catalog", "series", "volume", true)
+
+	col, err := f.store.CreateCollection(ctx, "Col1", true, []string{"series"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := f.store.CreateReadList(ctx, "RL1", "", true, []string{"volume"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertZeroUnpack := func(label string) {
+		t.Helper()
+		var cnt int
+		if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM zip_indexes`).Scan(&cnt); err != nil || cnt != 0 {
+			t.Fatalf("%s unexpectedly unpacked archive: zip_indexes=%d err=%v", label, cnt, err)
+		}
+	}
+
+	// 1. Cold archive: /pages/1/thumbnail returns 404 no-store without unpacking; HEAD on all 6 endpoints returns empty body and zero unpack/progress.
+	for _, p := range []string{
+		"/api/v1/series/series/thumbnail",
+		"/api/v1/books/volume/thumbnail",
+		"/api/v1/collections/" + col.ID + "/thumbnail",
+		"/api/v1/readlists/" + rl.ID + "/thumbnail",
+		"/api/v1/books/volume/pages/1/thumbnail",
+	} {
+		wHead := f.request(t, "owner", http.MethodHead, p, "", http.StatusNotFound)
+		if wHead.Body.Len() != 0 || wHead.Header().Get("X-FK115-Cover-Status") != "missing" {
+			t.Fatalf("HEAD %s: status=%d bodyLen=%d headers=%v", p, wHead.Code, wHead.Body.Len(), wHead.Header())
+		}
+	}
+	// HEAD /books/volume/pages/1 on cold unindexed archive must NOT unpack or record read progress.
+	wPageHead := f.request(t, "owner", http.MethodHead, "/api/v1/books/volume/pages/1", "", http.StatusOK)
+	if wPageHead.Body.Len() != 0 {
+		t.Fatalf("HEAD /pages/1 wrote body bytes: %d", wPageHead.Body.Len())
+	}
+	assertZeroUnpack("cold HEAD /pages/1 and missing thumbnails")
+	var progCnt int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_read_progress`).Scan(&progCnt); err != nil || progCnt != 0 {
+		t.Fatalf("HEAD /pages/1 unexpectedly wrote book_read_progress: %d (err=%v)", progCnt, err)
+	}
+
+	// 2. Cached page in cache.TypePage serves resized JPEG <= 300px via GET & HEAD /pages/{n}/thumbnail (zero unpack).
+	book, err := f.store.BookByID(ctx, "volume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bigPNG bytes.Buffer
+	bigImg := image.NewRGBA(image.Rect(0, 0, 800, 600))
+	for y := range 600 {
+		for x := range 800 {
+			bigImg.SetRGBA(x, y, color.RGBA{R: 120, G: 80, B: 200, A: 255})
+		}
+	}
+	if err := png.Encode(&bigPNG, bigImg); err != nil {
+		t.Fatal(err)
+	}
+	cacheKey := fmt.Sprintf("%s:%s:%d", book.ID, archive.BookVersion(book), 2)
+	if err := f.server.cache.Put(ctx, cache.TypePage, cacheKey, bigPNG.Bytes(), 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	wPageThumb := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/pages/2/thumbnail", "", http.StatusOK)
+	cfg, fmtName, decErr := image.DecodeConfig(bytes.NewReader(wPageThumb.Body.Bytes()))
+	if decErr != nil || fmtName != "jpeg" || cfg.Width > 300 || cfg.Height > 300 {
+		t.Fatalf("cached /pages/2/thumbnail: fmt=%q %dx%d err=%v", fmtName, cfg.Width, cfg.Height, decErr)
+	}
+	wPageThumbHead := f.request(t, "owner", http.MethodHead, "/api/v1/books/volume/pages/2/thumbnail", "", http.StatusOK)
+	if wPageThumbHead.Body.Len() != 0 || wPageThumbHead.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("HEAD /pages/2/thumbnail: bodyLen=%d headers=%v", wPageThumbHead.Body.Len(), wPageThumbHead.Header())
+	}
+
+	// 3. 40M pixel bomb in cache.TypePage is safely rejected (404, no OOM).
+	bombKey := fmt.Sprintf("%s:%s:%d", book.ID, archive.BookVersion(book), 3)
+	if err := f.server.cache.Put(ctx, cache.TypePage, bombKey, makeFakePNGHeaderBomb(10000, 5000), 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/pages/3/thumbnail", "", http.StatusNotFound)
+
+	// 4. Book thumbnail zero-unpack fallback to owning series' cached cover (Generate writes ONLY series_thumbnails, leaving book_thumbnails empty).
+	var seriesJPG bytes.Buffer
+	sImg := image.NewRGBA(image.Rect(0, 0, 64, 96))
+	if err := jpeg.Encode(&seriesJPG, sImg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.thumbs.Generate(ctx, book, seriesJPG.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	var bookThumbCnt int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM book_thumbnails`).Scan(&bookThumbCnt); err != nil || bookThumbCnt != 0 {
+		t.Fatalf("expected 0 book_thumbnails to verify series fallback, got %d (err=%v)", bookThumbCnt, err)
+	}
+	wBookFallback := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/thumbnail", "", http.StatusOK)
+	if wBookFallback.Header().Get("Content-Type") != "image/jpeg" || wBookFallback.Body.Len() == 0 {
+		t.Fatalf("book thumbnail fallback to series cover failed: status=%d headers=%v", wBookFallback.Code, wBookFallback.Header())
+	}
+	// HEAD on populated thumbnails returns 200 with Content-Length > 0 and empty body.
+	for _, p := range []string{
+		"/api/v1/series/series/thumbnail",
+		"/api/v1/books/volume/thumbnail",
+		"/api/v1/collections/" + col.ID + "/thumbnail",
+		"/api/v1/readlists/" + rl.ID + "/thumbnail",
+	} {
+		wH := f.request(t, "owner", http.MethodHead, p, "", http.StatusOK)
+		if wH.Body.Len() != 0 || wH.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatalf("HEAD %s populated: bodyLen=%d headers=%v", p, wH.Body.Len(), wH.Header())
+		}
+	}
+	assertZeroUnpack("book fallback to series cover + cached page thumb + HEAD")
+}
+
+func TestV451Basic2AMultiDeviceAndExpiredTokenSelfHeal(t *testing.T) {
+	t.Parallel()
+	srv, store := newKMReaderTestServer(t, true)
+	handler := srv.Handler()
+	ctx := t.Context()
+
+	// 1. Device A and Device B calling Basic /api/v2/users/me get independent tokens and do NOT evict each other.
+	callMe := func(devID, remoteIP, ua string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/users/me", nil)
+		req.SetBasicAuth("admin", "AdminPass123!")
+		if devID != "" {
+			req.Header.Set("X-FK115-Device-Id", devID)
+		}
+		if remoteIP != "" {
+			req.RemoteAddr = remoteIP
+		}
+		req.Header.Set("User-Agent", ua)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("/users/me status=%d body=%s", w.Code, w.Body.String())
+		}
+		tok := w.Header().Get("X-Auth-Token")
+		if tok == "" {
+			t.Fatal("missing X-Auth-Token on Basic /users/me")
+		}
+		return tok
+	}
+
+	tokA := callMe("device-iphone-1", "10.0.0.1:1234", "KMReader/2.0")
+	tokB := callMe("device-ipad-2", "10.0.0.2:1234", "KMReader/2.0")
+	if tokA == tokB {
+		t.Fatalf("different devices got identical tokens: %q", tokA)
+	}
+	// Both tokens work simultaneously without mutual eviction!
+	for name, tok := range map[string]string{"A": tokA, "B": tokB} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/libraries", nil)
+		req.Header.Set("X-Auth-Token", tok)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("device %s token rejected: status=%d body=%s", name, w.Code, w.Body.String())
+		}
+	}
+
+	// 2. Expired X-Auth-Token + valid Authorization: Basic self-heals on Komga endpoints by issuing a fresh X-Auth-Token.
+	past := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE auth_sessions SET expires_at=?`, past); err != nil {
+		t.Fatal(err)
+	}
+	reqHeal := httptest.NewRequest(http.MethodGet, "/api/v1/libraries", nil)
+	reqHeal.Header.Set("X-Auth-Token", tokA)
+	reqHeal.Header.Set("X-FK115-Device-Id", "device-iphone-1")
+	reqHeal.Header.Set("User-Agent", "KMReader/2.0")
+	reqHeal.SetBasicAuth("admin", "AdminPass123!")
+	wHeal := httptest.NewRecorder()
+	handler.ServeHTTP(wHeal, reqHeal)
+	if wHeal.Code != http.StatusOK {
+		t.Fatalf("expired token + basic fallback status=%d body=%s", wHeal.Code, wHeal.Body.String())
+	}
+	healedTok := wHeal.Header().Get("X-Auth-Token")
+	if healedTok == "" || healedTok == tokA {
+		t.Fatalf("expected fresh healed X-Auth-Token != %q, got %q", tokA, healedTok)
+	}
+	// The healed token works on subsequent token-only requests!
+	reqVerify := httptest.NewRequest(http.MethodGet, "/api/v1/libraries", nil)
+	reqVerify.Header.Set("X-Auth-Token", healedTok)
+	wVerify := httptest.NewRecorder()
+	handler.ServeHTTP(wVerify, reqVerify)
+	if wVerify.Code != http.StatusOK {
+		t.Fatalf("healed X-Auth-Token rejected: status=%d body=%s", wVerify.Code, wVerify.Body.String())
 	}
 }

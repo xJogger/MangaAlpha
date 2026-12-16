@@ -43,6 +43,8 @@ type authPrincipal struct {
 	SessionDeviceID   string
 	APIKeyID          string
 	Refreshed         bool
+	BasicPasswordHash string
+	StaleAuthToken    bool
 }
 
 func principalFromUser(u database.User, method, rawSession string, refreshed bool) authPrincipal {
@@ -126,7 +128,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			isPublicUserscriptPath(p, r.Method) ||
 			isBangumiOAuthCallbackPath(p, r.Method) ||
 			isPublicAgentDiscoveryPath(p, r.Method) ||
-			(p == "/api/v1/client-settings/global/list" && r.Method == http.MethodGet) {
+			(p == "/api/v1/client-settings/global/list" && r.Method == http.MethodGet) ||
+			(p == "/api/v1/oauth2/providers" && r.Method == http.MethodGet) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -280,12 +283,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if principal.Method == "session" && principal.Refreshed && principal.RawSession != "" {
 			s.setSessionCookies(w, r, principal.RawSession, true)
 		}
+		// Self-heal expired X-Auth-Token when HTTP Basic fallback succeeded on Komga API paths.
+		if principal.Method == "basic" && principal.StaleAuthToken &&
+			(strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/")) &&
+			p != "/api/v2/users/me" && p != "/api/v1/users/me" {
+			_, _ = s.issueBasicSessionToken(w, r, principal, false)
+		}
 		r = r.WithContext(withPrincipalContext(r.Context(), principal))
 		next.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool, time.Duration) {
+	hasIncomingAuthToken := strings.TrimSpace(r.Header.Get("X-Auth-Token")) != ""
 	// 1. Session Cookie (fk115_session or KOMGA-SESSION) or X-Auth-Token header
 	for _, token := range candidateSessionTokens(r) {
 		if sess, ok, err := s.store.ValidateSession(r.Context(), token); err == nil && ok {
@@ -312,10 +322,13 @@ func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool
 		if allowed, retryAfter := s.authLimiter.AllowAccount(clientIP, username); !allowed {
 			return authPrincipal{}, false, true, retryAfter
 		}
-		user, valid, err := s.store.VerifyUserPassword(r.Context(), username, password)
+		user, verifiedHash, valid, err := s.store.VerifyUserPasswordWithHash(r.Context(), username, password)
 		if err == nil && valid && user.Enabled {
 			s.authLimiter.RecordAccountSuccess(clientIP, username)
-			return principalFromUser(user, "basic", "", false), true, false, 0
+			principal := principalFromUser(user, "basic", "", false)
+			principal.BasicPasswordHash = verifiedHash
+			principal.StaleAuthToken = hasIncomingAuthToken
+			return principal, true, false, 0
 		}
 		if err == nil {
 			s.authLimiter.RecordAccountFailure(clientIP, username)
@@ -683,10 +696,14 @@ func (s *Server) authLoginHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
-		Remember bool   `json:"remember"`
+		Remember *bool  `json:"remember"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
+	}
+	remember := true
+	if req.Remember != nil {
+		remember = *req.Remember
 	}
 	if allowed, retryAfter := s.authLimiter.AllowAccount(clientIP, req.Username); !allowed {
 		writeRateLimited(w, retryAfter)
@@ -703,7 +720,7 @@ func (s *Server) authLoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.authLimiter.RecordAccountSuccess(clientIP, req.Username)
-	rawToken, _, err := s.store.CreateSessionForUserIfPasswordHash(r.Context(), user.ID, user.Username, verifiedHash, req.Remember, r.UserAgent())
+	rawToken, _, err := s.store.CreateSessionForUserIfPasswordHash(r.Context(), user.ID, user.Username, verifiedHash, remember, r.UserAgent())
 	if err != nil {
 		if errors.Is(err, database.ErrInvalidCredentials) {
 			writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "账号状态或密码已变更，请重试")
@@ -715,7 +732,7 @@ func (s *Server) authLoginHandler(w http.ResponseWriter, r *http.Request) {
 	if devID := requestDeviceID(r); devID != "" {
 		_ = s.store.BindSessionDeviceID(r.Context(), rawToken, user.ID, devID)
 	}
-	s.setSessionCookies(w, r, rawToken, req.Remember)
+	s.setSessionCookies(w, r, rawToken, remember)
 	w.Header().Set("Clear-Site-Data", `"cache"`)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"userId":       user.ID,
@@ -1007,13 +1024,11 @@ func (s *Server) komgaCreateMyAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_API_KEY", "API key comment must be between 1 and 80 characters.")
 		return
 	}
-	rawKey, info, err := s.store.CreateUniqueNamedAPIKeyForUserIfSession(r.Context(), principal.UserID, principal.RawSession, comment)
+	rawKey, info, err := s.store.CreateAPIKeyForUserIfSession(r.Context(), principal.UserID, principal.RawSession, comment)
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrInvalidCredentials):
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication is no longer valid.")
-		case errors.Is(err, database.ErrDuplicateAPIKeyName):
-			writeError(w, http.StatusBadRequest, "DUPLICATE_API_KEY", err.Error())
 		default:
 			s.writeDBError(w, r, err)
 		}

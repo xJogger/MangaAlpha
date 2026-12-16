@@ -244,9 +244,18 @@ func TestW2ACoverCache24HAndUnifiedWriteKomgaCover(t *testing.T) {
 		}
 	}
 
-	// Placeholder responses remain private, no-store with no ETag.
+	// Komga empty collection thumbnail: bare returns 404 missing, ?placeholder=1 returns 1x1 PNG (both private, no-store, no ETag).
+	colEmptyPath := "/api/v1/collections/" + colEmpty.ID + "/thumbnail" + scoped
+	if rec := request(colEmptyPath, "*", http.StatusNotFound); rec.Header().Get("Cache-Control") != "private, no-store" ||
+		rec.Header().Get("ETag") != "" || rec.Header().Get("X-FK115-Cover-Status") != "missing" {
+		t.Fatalf("%s missing headers=%v", colEmptyPath, rec.Header())
+	}
+	if rec := request(colEmptyPath+"&placeholder=1", "*", http.StatusOK); rec.Header().Get("Cache-Control") != "private, no-store" ||
+		rec.Header().Get("ETag") != "" || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("%s placeholder headers=%v", colEmptyPath, rec.Header())
+	}
+	// OPDS placeholder responses preserve legacy 200 grey checkerboard with private, no-store and no ETag.
 	for _, p := range []string{
-		"/api/v1/collections/" + colEmpty.ID + "/thumbnail" + scoped,
 		"/opds/v1.2/series/s-empty/thumbnail" + scoped,
 		"/opds/v1.2/books/b-empty/thumbnail" + scoped,
 	} {

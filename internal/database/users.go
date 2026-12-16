@@ -752,10 +752,12 @@ ORDER BY l.id`, string(ids), userID, RoleAdmin)
 }
 
 func (s *Store) KickUserSessions(ctx context.Context, userID string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id=?`, strings.TrimSpace(userID))
+	trimmed := strings.TrimSpace(userID)
+	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id=?`, trimmed)
 	if err != nil {
 		return 0, err
 	}
+	s.clearBasicIssuedSessionsForUser(trimmed)
 	n, _ := res.RowsAffected()
 	return n, nil
 }

@@ -920,3 +920,87 @@ func TestArchiveErrorShortWindowThrottleAndEviction(t *testing.T) {
 		t.Fatalf("expected Clear to reset throttle and allow fresh event, got %d", got)
 	}
 }
+
+func TestV451HTTPStatusAndCoverTimeoutThrottling(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	rec.nowFn = func() time.Time { return now }
+
+	// 1. HTTP status throttled per (method, route, status) within 60s window.
+	for range 5 {
+		rec.Record(Event{
+			Level:     LevelWarn,
+			Component: "http",
+			Stage:     "http_status",
+			Action:    "GET",
+			Status:    404,
+			Code:      "HTTP_404",
+			Detail:    "Not Found",
+			Meta:      map[string]any{"method": "GET", "route": "/api/v1/series/{seriesID}", "httpStatus": 404},
+		})
+	}
+	// Different status or route is NOT suppressed.
+	rec.Record(Event{
+		Level:     LevelError,
+		Component: "http",
+		Stage:     "http_status",
+		Action:    "GET",
+		Status:    500,
+		Code:      "HTTP_500",
+		Detail:    "Internal Server Error",
+		Meta:      map[string]any{"method": "GET", "route": "/api/v1/series/{seriesID}", "httpStatus": 500},
+	})
+	if got := len(rec.Recent(50)); got != 2 {
+		t.Fatalf("expected 2 throttled http_status events, got %d", got)
+	}
+
+	// After 60s expires, same (method, route, status) records again.
+	now = now.Add(61 * time.Second)
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "http",
+		Stage:     "http_status",
+		Action:    "GET",
+		Status:    404,
+		Code:      "HTTP_404",
+		Detail:    "Not Found",
+		Meta:      map[string]any{"method": "GET", "route": "/api/v1/series/{seriesID}", "httpStatus": 404},
+	})
+	if got := len(rec.Recent(50)); got != 3 {
+		t.Fatalf("expected http_status after 60s expiry, got %d", got)
+	}
+
+	// 2. Cover timeout throttled per (action, code) within 60s window.
+	for range 4 {
+		rec.Record(Event{
+			Level:     LevelWarn,
+			Component: "thumbnail",
+			Stage:     "cover_timeout",
+			Action:    "cover",
+			Code:      "COVER_WAIT_TIMEOUT",
+			Detail:    "cover wait exceeded foreground budget",
+		})
+	}
+	if got := len(rec.Recent(50)); got != 4 {
+		t.Fatalf("expected 1 throttled cover_timeout event (total 4), got %d", got)
+	}
+
+	// Clear resets both throttle maps.
+	if err := rec.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "thumbnail",
+		Stage:     "cover_timeout",
+		Action:    "cover",
+		Code:      "COVER_WAIT_TIMEOUT",
+		Detail:    "cover wait exceeded foreground budget",
+	})
+	if got := len(rec.Recent(50)); got != 1 {
+		t.Fatalf("expected Clear to reset cover_timeout throttle, got %d", got)
+	}
+}

@@ -43,12 +43,27 @@ const (
 
 	maxExportPreservedAlerts = 100
 
-	defaultArchiveErrThrottleWindow = 5 * time.Minute
-	maxArchiveErrThrottleEntries    = 1024
+	defaultArchiveErrThrottleWindow   = 5 * time.Minute
+	maxArchiveErrThrottleEntries      = 1024
+	defaultHTTPStatusThrottleWindow   = 60 * time.Second
+	maxHTTPStatusThrottleEntries      = 1024
+	defaultCoverTimeoutThrottleWindow = 60 * time.Second
+	maxCoverTimeoutThrottleEntries    = 256
 )
 
 type archiveErrThrottleKey struct {
 	bookID string
+	code   string
+}
+
+type httpStatusThrottleKey struct {
+	method string
+	route  string
+	status int
+}
+
+type coverTimeoutThrottleKey struct {
+	action string
 	code   string
 }
 
@@ -83,10 +98,16 @@ type Recorder struct {
 	verbose atomic.Bool
 	mu      sync.Mutex
 
-	nowFn                 func() time.Time
-	archiveThrottleWindow time.Duration
-	archiveMaxKeys        int
-	archiveErrThrottle    map[archiveErrThrottleKey]time.Time
+	nowFn                      func() time.Time
+	archiveThrottleWindow      time.Duration
+	archiveMaxKeys             int
+	archiveErrThrottle         map[archiveErrThrottleKey]time.Time
+	httpStatusThrottleWindow   time.Duration
+	httpStatusMaxKeys          int
+	httpStatusThrottle         map[httpStatusThrottleKey]time.Time
+	coverTimeoutThrottleWindow time.Duration
+	coverTimeoutMaxKeys        int
+	coverTimeoutThrottle       map[coverTimeoutThrottleKey]time.Time
 }
 
 var (
@@ -116,18 +137,22 @@ func New(dataDir string, verbose bool) (*Recorder, error) {
 		return nil, err
 	}
 	r := &Recorder{
-		dir:                   dir,
-		eventsPath:            filepath.Join(dir, eventsFileName),
-		backupPath:            filepath.Join(dir, backupEventsFileName),
-		alertsPath:            filepath.Join(dir, alertsFileName),
-		backupAlertsPath:      filepath.Join(dir, backupAlertsFileName),
-		androidPath:           filepath.Join(dir, androidEventsFileName),
-		einkProbePath:         filepath.Join(dir, einkProbeFileName),
-		maxFileBytes:          MaxFileBytes,
-		maxAlertsBytes:        MaxAlertsFileBytes,
-		nowFn:                 time.Now,
-		archiveThrottleWindow: defaultArchiveErrThrottleWindow,
-		archiveMaxKeys:        maxArchiveErrThrottleEntries,
+		dir:                        dir,
+		eventsPath:                 filepath.Join(dir, eventsFileName),
+		backupPath:                 filepath.Join(dir, backupEventsFileName),
+		alertsPath:                 filepath.Join(dir, alertsFileName),
+		backupAlertsPath:           filepath.Join(dir, backupAlertsFileName),
+		androidPath:                filepath.Join(dir, androidEventsFileName),
+		einkProbePath:              filepath.Join(dir, einkProbeFileName),
+		maxFileBytes:               MaxFileBytes,
+		maxAlertsBytes:             MaxAlertsFileBytes,
+		nowFn:                      time.Now,
+		archiveThrottleWindow:      defaultArchiveErrThrottleWindow,
+		archiveMaxKeys:             maxArchiveErrThrottleEntries,
+		httpStatusThrottleWindow:   defaultHTTPStatusThrottleWindow,
+		httpStatusMaxKeys:          maxHTTPStatusThrottleEntries,
+		coverTimeoutThrottleWindow: defaultCoverTimeoutThrottleWindow,
+		coverTimeoutMaxKeys:        maxCoverTimeoutThrottleEntries,
 	}
 	r.verbose.Store(verbose)
 	return r, nil
@@ -191,7 +216,9 @@ func (r *Recorder) Record(ev Event) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.shouldThrottleArchiveErrorLocked(ev) {
+	if r.shouldThrottleArchiveErrorLocked(ev) ||
+		r.shouldThrottleHTTPStatusLocked(ev) ||
+		r.shouldThrottleCoverTimeoutLocked(ev) {
 		return
 	}
 	r.appendLocked(line)
@@ -252,6 +279,107 @@ func (r *Recorder) shouldThrottleArchiveErrorLocked(ev Event) bool {
 		}
 	}
 	r.archiveErrThrottle[key] = now
+	return false
+}
+
+func (r *Recorder) shouldThrottleHTTPStatusLocked(ev Event) bool {
+	if ev.Component != "http" || ev.Stage != "http_status" {
+		return false
+	}
+	if ev.Level != LevelError && ev.Level != LevelWarn {
+		return false
+	}
+	method, _ := ev.Meta["method"].(string)
+	route, _ := ev.Meta["route"].(string)
+	status := ev.Status
+	if status == 0 {
+		if v, ok := ev.Meta["httpStatus"].(int); ok {
+			status = v
+		}
+	}
+	if method == "" && route == "" && status == 0 {
+		return false
+	}
+	window := r.httpStatusThrottleWindow
+	if window <= 0 {
+		window = defaultHTTPStatusThrottleWindow
+	}
+	maxKeys := r.httpStatusMaxKeys
+	if maxKeys <= 0 {
+		maxKeys = maxHTTPStatusThrottleEntries
+	}
+	now := r.now()
+	key := httpStatusThrottleKey{method: method, route: route, status: status}
+	if r.httpStatusThrottle == nil {
+		r.httpStatusThrottle = make(map[httpStatusThrottleKey]time.Time)
+	}
+	if last, ok := r.httpStatusThrottle[key]; ok && now.Sub(last) < window {
+		return true
+	}
+	if len(r.httpStatusThrottle) >= maxKeys {
+		for k, ts := range r.httpStatusThrottle {
+			if now.Sub(ts) >= window {
+				delete(r.httpStatusThrottle, k)
+			}
+		}
+		for len(r.httpStatusThrottle) >= maxKeys {
+			var oldestKey httpStatusThrottleKey
+			var oldestTime time.Time
+			first := true
+			for k, ts := range r.httpStatusThrottle {
+				if first || ts.Before(oldestTime) {
+					oldestKey, oldestTime, first = k, ts, false
+				}
+			}
+			delete(r.httpStatusThrottle, oldestKey)
+		}
+	}
+	r.httpStatusThrottle[key] = now
+	return false
+}
+
+func (r *Recorder) shouldThrottleCoverTimeoutLocked(ev Event) bool {
+	if ev.Component != "thumbnail" || ev.Stage != "cover_timeout" {
+		return false
+	}
+	if ev.Level != LevelError && ev.Level != LevelWarn {
+		return false
+	}
+	window := r.coverTimeoutThrottleWindow
+	if window <= 0 {
+		window = defaultCoverTimeoutThrottleWindow
+	}
+	maxKeys := r.coverTimeoutMaxKeys
+	if maxKeys <= 0 {
+		maxKeys = maxCoverTimeoutThrottleEntries
+	}
+	now := r.now()
+	key := coverTimeoutThrottleKey{action: ev.Action, code: ev.Code}
+	if r.coverTimeoutThrottle == nil {
+		r.coverTimeoutThrottle = make(map[coverTimeoutThrottleKey]time.Time)
+	}
+	if last, ok := r.coverTimeoutThrottle[key]; ok && now.Sub(last) < window {
+		return true
+	}
+	if len(r.coverTimeoutThrottle) >= maxKeys {
+		for k, ts := range r.coverTimeoutThrottle {
+			if now.Sub(ts) >= window {
+				delete(r.coverTimeoutThrottle, k)
+			}
+		}
+		for len(r.coverTimeoutThrottle) >= maxKeys {
+			var oldestKey coverTimeoutThrottleKey
+			var oldestTime time.Time
+			first := true
+			for k, ts := range r.coverTimeoutThrottle {
+				if first || ts.Before(oldestTime) {
+					oldestKey, oldestTime, first = k, ts, false
+				}
+			}
+			delete(r.coverTimeoutThrottle, oldestKey)
+		}
+	}
+	r.coverTimeoutThrottle[key] = now
 	return false
 }
 
@@ -412,6 +540,8 @@ func (r *Recorder) Clear() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	clear(r.archiveErrThrottle)
+	clear(r.httpStatusThrottle)
+	clear(r.coverTimeoutThrottle)
 	var firstErr error
 	for _, p := range []string{r.eventsPath, r.backupPath, r.alertsPath, r.backupAlertsPath, r.androidPath, r.einkProbePath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {

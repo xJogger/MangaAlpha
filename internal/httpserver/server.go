@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -992,13 +993,231 @@ func diagnosticRouteForRequest(r *http.Request, redactedPath string) string {
 	return "<unmatched>"
 }
 
+type httpDiagRecordedKey struct{}
+
+func markHTTPDiagRecorded(r *http.Request) {
+	if r == nil {
+		return
+	}
+	if flag, ok := r.Context().Value(httpDiagRecordedKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+}
+
+func isHTTPDiagScope(redactedPath string) bool {
+	cleaned := path.Clean("/" + collapseSlashes(redactedPath))
+	for _, prefix := range []string{"/api/v1", "/api/v2", "/sse", "/opds", "/kobo"} {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isUUIDSegment(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isHexByte(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isLongHexSegment(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStaticLowerActionSegment(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	if s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	prevHyphen := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '-' {
+			if prevHyphen {
+				return false
+			}
+			prevHyphen = true
+			continue
+		}
+		if b < 'a' || b > 'z' {
+			return false
+		}
+		prevHyphen = false
+	}
+	return true
+}
+
+func sanitizeUnmatchedKomgaAPIPath(rawPath string) string {
+	cleaned := path.Clean("/" + collapseSlashes(rawPath))
+	var base string
+	switch {
+	case cleaned == "/api/v1" || strings.HasPrefix(cleaned, "/api/v1/"):
+		base = "/api/v1"
+	case cleaned == "/api/v2" || strings.HasPrefix(cleaned, "/api/v2/"):
+		base = "/api/v2"
+	default:
+		return "<unmatched>"
+	}
+	rest := strings.TrimPrefix(cleaned, base)
+	rest = strings.Trim(rest, "/")
+	if rest == "" {
+		return base
+	}
+	segs := strings.Split(rest, "/")
+	const maxSegs = 8
+	truncated := len(segs) > maxSegs
+	if truncated {
+		segs = segs[:maxSegs]
+	}
+	out := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		switch {
+		case isAllDigits(seg) || isUUIDSegment(seg) || isLongHexSegment(seg):
+			out = append(out, "{id}")
+		case isStaticLowerActionSegment(seg):
+			out = append(out, seg)
+		default:
+			out = append(out, "{seg}")
+		}
+	}
+	res := base + "/" + strings.Join(out, "/")
+	if truncated {
+		res += "/..."
+	}
+	return res
+}
+
+func diagnosticRouteForHTTPStatus(r *http.Request, redactedPath string, status int) string {
+	if r == nil {
+		return ""
+	}
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		if pat := strings.TrimSpace(rctx.RoutePattern()); pat != "" && !strings.HasSuffix(pat, "/*") {
+			return pat
+		}
+	}
+	if strings.HasPrefix(redactedPath, "/kobo/{token}") {
+		return "/kobo/{token}"
+	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		cleaned := path.Clean("/" + collapseSlashes(redactedPath))
+		if cleaned == "/api/v1" || strings.HasPrefix(cleaned, "/api/v1/") ||
+			cleaned == "/api/v2" || strings.HasPrefix(cleaned, "/api/v2/") {
+			return sanitizeUnmatchedKomgaAPIPath(cleaned)
+		}
+	}
+	return "<unmatched>"
+}
+
+func (s *Server) recordHTTPStatusDiagnostic(r *http.Request, w http.ResponseWriter, redactedPath string, status int, dur time.Duration, alreadyRecorded bool) {
+	if alreadyRecorded || status < http.StatusBadRequest || status == 499 || status == http.StatusUnauthorized {
+		return
+	}
+	if !isHTTPDiagScope(redactedPath) {
+		return
+	}
+	coverStatus := ""
+	if w != nil {
+		coverStatus = strings.ToLower(strings.TrimSpace(w.Header().Get("X-FK115-Cover-Status")))
+	}
+	if status == http.StatusServiceUnavailable && coverStatus == "warming" {
+		return
+	}
+	if status == http.StatusNotFound && coverStatus == "missing" {
+		return
+	}
+	var level string
+	switch {
+	case status >= 500 && status <= 599:
+		level = diagnostics.LevelError
+	case status == http.StatusBadRequest,
+		status == http.StatusForbidden,
+		status == http.StatusNotFound,
+		status == http.StatusMethodNotAllowed,
+		status == http.StatusUnprocessableEntity,
+		status == http.StatusTooManyRequests:
+		level = diagnostics.LevelWarn
+	default:
+		return
+	}
+	rec := s.diagnosticsRecorder()
+	if rec == nil {
+		return
+	}
+	route := diagnosticRouteForHTTPStatus(r, redactedPath, status)
+	detail := http.StatusText(status)
+	if detail == "" {
+		detail = fmt.Sprintf("HTTP %d", status)
+	}
+	rec.Record(diagnostics.Event{
+		Level:      level,
+		Component:  "http",
+		Stage:      "http_status",
+		Action:     r.Method,
+		Status:     status,
+		Code:       fmt.Sprintf("HTTP_%d", status),
+		DurationMs: dur.Milliseconds(),
+		Detail:     detail,
+		Meta: map[string]any{
+			"method":     r.Method,
+			"route":      route,
+			"httpStatus": status,
+		},
+	})
+}
+
 func (s *Server) requestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		diagRecorded := &atomic.Bool{}
+		r = r.WithContext(context.WithValue(r.Context(), httpDiagRecordedKey{}, diagRecorded))
 		wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(wrapped, r)
-		s.logger.Info("request", "method", r.Method, "path", redactRequestLogPath(r),
-			"status", wrapped.Status(), "duration", time.Since(start))
+		dur := time.Since(start)
+		status := wrapped.Status()
+		redactedPath := redactRequestLogPath(r)
+		s.logger.Info("request", "method", r.Method, "path", redactedPath,
+			"status", status, "duration", dur)
+		s.recordHTTPStatusDiagnostic(r, wrapped, redactedPath, status, dur, diagRecorded.Load())
 	})
 }
 
@@ -1041,6 +1260,7 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 			s.logger.Warn("database query timeout", "method", method, "path", urlPath, "error", err)
 		}
 		if rec := s.diagnosticsRecorder(); rec != nil {
+			markHTTPDiagRecorded(r)
 			rec.Record(diagnostics.Event{
 				Level:     diagnostics.LevelWarn,
 				Component: "http",
@@ -1063,6 +1283,7 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", sqliteCode)
 	}
 	if rec := s.diagnosticsRecorder(); rec != nil {
+		markHTTPDiagRecorded(r)
 		rec.Record(diagnostics.Event{
 			Level:     diagnostics.LevelError,
 			Component: "http",

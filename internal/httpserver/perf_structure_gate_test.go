@@ -494,8 +494,8 @@ func TestPerfHTTPStructure(t *testing.T) {
 				"/api/v1/books/volume-001/thumbnail", "/api/v1/books/pdf/thumbnail", "/api/v1/books/encrypted/thumbnail",
 				"/api/v1/books/hd/thumbnail", "/api/v1/books/" + f.unionBook + "/thumbnail",
 			} {
-				rec, _ := f.noArchiveIO(t, "owner", path, http.StatusOK)
-				if mime := rec.Header().Get("Content-Type"); !strings.HasPrefix(mime, "image/") ||
+				rec, _ := f.noArchiveIO(t, "owner", path, http.StatusNotFound)
+				if rec.Header().Get("X-FK115-Cover-Status") != "missing" ||
 					rec.Header().Get("Cache-Control") != "private, no-store" {
 					t.Errorf("cold thumbnail %s: unexpected headers %v", path, rec.Header())
 				}
