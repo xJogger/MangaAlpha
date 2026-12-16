@@ -388,13 +388,16 @@ class AndroidInvariantsGateTest {
             sampleCancelGenIdx >= 0 && firstMutexLockIdx > sampleCancelGenIdx,
         )
 
-        // 5c. Track B3F-P2-2 / v4.4.3 / v4.5.0 JNI physical-page *Clipped & pre-Stage-3 tri-head out-of-page zeroing gate:
-        val unetForwardIdx = predictBody.indexOf("bubbleMicroUNetForwardV4(")
-        val classicClippedIdx = predictBody.indexOf("predictClassicBubbleMask256Clipped(")
-        val stage3ClippedIdx = predictBody.indexOf("extractTightBubbleBoundsWithBarrierV4(")
+        // 5c. Track B3F-P2-2 / v4.4.3 / v4.5.0 JNI physical-page *Clipped API boundary gate
+        //     (Out-of-page probability zeroing and 384->256 classic fallback behavior are verified
+        //      directly at pixel level in host_bubble_detector_test.cpp).
+        assertTrue(
+            "predictBubbleMaskNative must call bubbleMicroUNetForwardV4(",
+            predictBody.contains("bubbleMicroUNetForwardV4("),
+        )
         assertTrue(
             "predictBubbleMaskNative must call predictClassicBubbleMask256Clipped(",
-            classicClippedIdx >= 0,
+            predictBody.contains("predictClassicBubbleMask256Clipped("),
         )
         assertTrue(
             "predictBubbleMaskNative must bilinearly downsample 384/320 -> 256 on classic fallback",
@@ -406,7 +409,7 @@ class AndroidInvariantsGateTest {
         )
         assertTrue(
             "predictBubbleMaskNative must call extractTightBubbleBoundsWithBarrierV4(",
-            stage3ClippedIdx >= 0,
+            predictBody.contains("extractTightBubbleBoundsWithBarrierV4("),
         )
         assertFalse(
             "predictBubbleMaskNative must not call unclipped extractTightBubbleBoundsWithBarrier256(",
@@ -415,19 +418,6 @@ class AndroidInvariantsGateTest {
         assertFalse(
             "predictBubbleMaskNative must not call unclipped extractTightBubbleBounds256(",
             predictBody.contains("extractTightBubbleBounds256("),
-        )
-        val zeroOutOfPageMatch = Regex(
-            """modeUsed\s*==\s*1\s*&&\s*\(\s*vx0\s*>\s*0\s*\|\|\s*vy0\s*>\s*0\s*\|\|\s*vx1\s*<\s*gridSize\s*\|\|\s*vy1\s*<\s*gridSize\s*\)[\s\S]{0,800}?probOut[\s\S]{0,450}?y\s*<\s*vy0\s*\|\|\s*y\s*>=\s*vy1[\s\S]{0,400}?x\s*<\s*vx0[\s\S]{0,300}?x\s*=\s*vx1[\s\S]{0,250}?=\s*0\.0f""",
-        ).find(predictBody)
-        assertNotNull(
-            "predictBubbleMaskNative must zero out-of-page probOut/probRim/probNeck pixels outside [vx0..vx1) x [vy0..vy1)",
-            zeroOutOfPageMatch,
-        )
-        assertTrue(
-            "Out-of-page probability zeroing must execute after bubbleMicroUNetForwardV4( and strictly BEFORE extractTightBubbleBoundsWithBarrierV4(",
-            unetForwardIdx >= 0 &&
-                zeroOutOfPageMatch!!.range.first > unetForwardIdx &&
-                zeroOutOfPageMatch.range.last < stage3ClippedIdx,
         )
         assertTrue(
             "bubble_detector_jni.cpp must export getMicroUNetInChannelsNative",
@@ -516,9 +506,8 @@ class AndroidInvariantsGateTest {
                 unetH.contains("extractTightBubbleBoundsWithBarrierV4("),
         )
 
-        // 2. bubble_micro_unet_core.cpp: clang FP contract(off), dynamic arch=2/3 bottleneck dilations,
-        //    WASM SIMD128 & arm64-only sleeping pthread pool, double centroid division, scaled R4/R5/R7/R8-a/R9/R10/R11
-        //    and Chief Architect Guardrails A & B.
+        // 2. bubble_micro_unet_core.cpp: compile pragma, SIMD/pthread platform guards, and zero-libm ABI contract
+        //    (Stage-3/Stage-4 pixel-level algorithm behavior is verified in host_bubble_detector_test.cpp).
         val unetCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_micro_unet_core.cpp").readText(Charsets.UTF_8))
         assertTrue(
             "bubble_micro_unet_core.cpp must disable clang FP contraction (#pragma clang fp contract(off)) for cross-platform parity",
@@ -531,54 +520,12 @@ class AndroidInvariantsGateTest {
                 unetCpp.contains("#if (defined(__ANDROID__) && defined(__aarch64__)) || defined(BUBBLE_ENABLE_PTHREAD_POOL)"),
         )
         assertTrue(
-            "Dynamic bottleneck DSResBlocks must honor arch=2 {2,4} and arch=3 {2,4,6}/{1,2,4,6} via model->botDilations",
-            unetCpp.contains("model->botDilations[k]") &&
-                unetCpp.contains("botDilations[0] = 2u") &&
-                unetCpp.contains("botDilations[1] = 4u") &&
-                unetCpp.contains("botDilations[2] = 6u"),
-        )
-        assertTrue(
-            "Channel-4 centroid division must use double FP division (Cortex-A9 safety, no __aeabi_ldivmod)",
-            unetCpp.contains("static_cast<double>(sumX) / static_cast<double>(areaCore)") &&
-                unetCpp.contains("static_cast<double>(sumY) / static_cast<double>(areaCore)"),
-        )
-        assertTrue(
-            "Stage-3 Patch #3 must guard internal bold glyph exemption with !touchesExterior && !touchesBorder and sRatio-scaled 420 / 48",
-            unetCpp.contains("!touchesExterior && !touchesBorder") &&
-                unetCpp.contains("420.0f * sRatio2") &&
-                unetCpp.contains("48.0f * sRatio"),
-        )
-        assertTrue(
-            "Stage-3 must scale R4/R9/Guardrail-A thresholds with sRatio (1.12/1.70/3.20, isBlackSurround >= 45%)",
-            unetCpp.contains("1.12f * sRatio") &&
-                unetCpp.contains("1.70f * sRatio") &&
-                unetCpp.contains("3.20f * sRatio") &&
-                unetCpp.contains("isBlackSurround") &&
-                unetCpp.contains("ringBlack) * 100 >= static_cast<int64_t>(ringTotal) * 45"),
-        )
-        assertTrue(
-            "Stage-3 R5 must enforce adaptive minFillToBox (0.24f / 0.34f) and scaled r=3 shaved core (240*sRatio2, >= 0.22f)",
-            unetCpp.contains("minFillToBox") &&
-                unetCpp.contains("? 0.24f : 0.34f") &&
-                unetCpp.contains("240.0f * sRatio2") &&
-                unetCpp.contains("coreCompactness >= 0.22f"),
-        )
-        assertTrue(
-            "Stage-4 must implement dual-head Guardrail B-1 (selective r=1), Guardrail B-2 (fgFloor), and R10 dynamic spike shaving",
-            unetCpp.contains("rCrop[i] >= 0.42f") &&
-                unetCpp.contains("upsampledRimOrNull[i] >= 0.45f") &&
-                unetCpp.contains("maxSpikePx"),
-        )
-        assertTrue(
-            "bubble_micro_unet_core.cpp must implement pure-C++17 maSinCos & TinyBottleneckMHSA with zero libm sinf/cosf/powf calls",
-            unetCpp.contains("maSinCos(") &&
-                unetCpp.contains("tinyBottleneckMhsa(") &&
+            "bubble_micro_unet_core.cpp must forbid vfmaq_f32 and libm sinf/cosf/powf calls for deterministic cross-arch ABI parity",
+            !unetCpp.contains("vfmaq_f32") &&
                 !Regex("""\b(sinf|cosf|powf)\s*\(""").containsMatchIn(unetCpp),
         )
 
-        // 3. bubble_detector_core.{h,cpp} & bubble_detector_jni.cpp:
-        //    R1 physBt vs innerRoiBt split with hard text gate ONLY on physBt == 0u && innerRoiBt != 0u,
-        //    plus expanded detectLocalSeed defaults (280 / 720 / 0.65f).
+        // 3. Public C header config defaults & JNI delegation boundary (algorithm internals tested in host_bubble_detector_test.cpp).
         val detH = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_core.h").readText(Charsets.UTF_8))
         assertTrue(
             "bubbleLocalConfigDefault must expand to minRadius=280, maxRadius=720, radiusRatio=0.65f",
@@ -594,91 +541,22 @@ class AndroidInvariantsGateTest {
                 !detJni.contains("cfg.maxRadius") &&
                 !detJni.contains("cfg.radiusRatio"),
         )
-        val detCpp = stripCLikeComments(File(androidRoot, "app/src/main/jni/bubble_detector_core.cpp").readText(Charsets.UTF_8))
-        assertTrue(
-            "detectWhiteBubbles must split physBt and innerRoiBt",
-            detCpp.contains("physBt") && detCpp.contains("innerRoiBt"),
-        )
-        assertTrue(
-            "detectWhiteBubbles must enforce detached.total < 2 || !(text.score >= 0.18) ONLY on physBt == 0u && innerRoiBt != 0u and R8-b containsCandidateTopology",
-            Regex("""if\s*\(\s*physBt\s*==\s*0u\s*&&\s*innerRoiBt\s*!=\s*0u\s*\)[\s\S]{0,160}?detached\.total\s*<\s*2\s*\|\|\s*!\(text\.score\s*>=\s*0\.18\)""")
-                .containsMatchIn(detCpp) &&
-                detCpp.contains("containsCandidateTopology("),
-        )
 
-        // 4. BubbleGeometry.kt: R1 FastROI defaults (280/720/0.65f), unified isOversizedBubble & computeStickerSeed,
-        //    and R2/R3 thresholds (0.72/0.28/0.74/0.45/0.55, <=6/>=249, 1.46/1.65/0.40).
-        val geomKt = stripCLikeComments(
-            File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleGeometry.kt").readText(Charsets.UTF_8),
-        )
-        assertTrue(
-            "computeLocalSearchRoi must default to minRadius=280, maxRadius=720, ratio=0.65f",
-            geomKt.contains("minRadius: Int = 280") &&
-                geomKt.contains("maxRadius: Int = 720") &&
-                geomKt.contains("ratio: Float = 0.65f"),
-        )
-        assertTrue(
-            "BubbleGeometry must define unified isOversizedBubble and computeStickerSeed (0.70/0.30 inside, raw on giant or margin)",
-            geomKt.contains("fun isOversizedBubble(") &&
-                geomKt.contains("fun computeStickerSeed(") &&
-                geomKt.contains("0.72f * pageMinSide") &&
-                geomKt.contains("0.28f * pageArea") &&
-                geomKt.contains("0.70f * tapX + 0.30f * bubble.centerX") &&
-                geomKt.contains("0.70f * tapY + 0.30f * bubble.centerY") &&
-                geomKt.contains("max(16f, min(bubble.width, bubble.height) * 0.20f)"),
-        )
-        assertTrue(
-            "computeAdaptiveStickerRoi must reuse isOversizedBubble and enforce 0.74/0.45/0.55 R2/R3 thresholds",
-            Regex("""fun\s+computeAdaptiveStickerRoi\([\s\S]{0,900}?isOversizedBubble\(bubble,\s*effectiveW,\s*effectiveH\)""")
-                .containsMatchIn(geomKt) &&
-                geomKt.contains("0.74f * pageMinSide") &&
-                geomKt.contains("0.45f") &&
-                geomKt.contains("0.55f"),
-        )
-        assertTrue(
-            "computeExpandedRoiOnWallHit must enforce v4.5.0-rc R6 dynamic wallMargin (3.0), 0.14f anchored edge, 1.42f single & 1.52f dual-wall + 0.40f center pull",
-            geomKt.contains("floor(3.0 * safeModelSize / 256.0 + 0.5)") &&
-                geomKt.contains("0.14f * oldSpan") &&
-                geomKt.contains("1.42f") &&
-                geomKt.contains("1.52f") &&
-                !geomKt.contains("1.60f") &&
-                !geomKt.contains("1.72f") &&
-                geomKt.contains("0.40f"),
-        )
-
-        // 5. BubbleDetectionCoordinator.kt: 4 GiB standard RAM gate (3686 MiB), v4.5.0-rc R6 2-hop loop
-        //    with 2.2f slender-strip Hop-2 gate + 2.35f area-blowup / 0.62f-0.42f panel-swallow breakers,
-        //    R8-c single-tap Tier-2 strict-interior rescue (0.34f & > 0f reject), and unified seed/ROI forwarding.
+        // 4. Kotlin architectural constants & UI/coordinator entrypoints (geometry & R6/R8-c behaviors
+        //    are verified dynamically in BubbleGeometryTest and BubbleDetectionCoordinatorTest).
         val coordKt = stripCLikeComments(
             File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt").readText(Charsets.UTF_8),
         )
         assertTrue(
-            "predictNaturalStickerMask must delegate to BubbleGeometry.computeStickerSeed and pass raw hit coordinates to computeAdaptiveStickerRoi",
-            coordKt.contains("BubbleGeometry.computeStickerSeed(") &&
-                Regex("""BubbleGeometry\.computeAdaptiveStickerRoi\([\s\S]{0,200}?tapX\s*=\s*hit\.effectiveX[\s\S]{0,80}?tapY\s*=\s*hit\.effectiveY""")
-                    .containsMatchIn(coordKt),
-        )
-        assertTrue(
-            "predictNaturalStickerMask must enforce v4.5.0-rc R6 2-hop loop with 2.2f slender-strip gate, 2.35f area breaker, and 0.62f/0.42f panel-swallow breaker",
-            coordKt.contains("bubbleCenterX = bubble.centerX") &&
-                coordKt.contains("bubbleCenterY = bubble.centerY") &&
-                coordKt.contains("MAX_WALL_HIT_EXPANSION_HOPS: Int = 2") &&
-                coordKt.contains("R6_SECOND_HOP_MIN_ASPECT: Float = 2.2f") &&
-                coordKt.contains("R6_MAX_AREA_GROWTH_RATIO: Float = 2.35f") &&
-                coordKt.contains("R6_PANEL_SWALLOW_MAX_W_RATIO: Float = 0.62f") &&
-                coordKt.contains("R6_PANEL_SWALLOW_MAX_H_RATIO: Float = 0.42f") &&
-                coordKt.contains("canAttemptSecondR6Hop(") &&
-                coordKt.contains("shouldAcceptR6ExpandedHop("),
-        )
-        assertTrue(
-            "BubbleDetectionCoordinator must enforce 3686 MiB standard gate and v4.5.0-rc R8-c 0.34f strict-interior (finite & > 0f reject) Tier-2 rescue",
+            "BubbleDetectionCoordinator must keep 3686 MiB standard gate, 2-hop cap, and R6/R8-c contract constants",
             coordKt.contains("STANDARD_MIN_RAM_BYTES: Long = 3686L * 1024L * 1024L") &&
+                coordKt.contains("MAX_WALL_HIT_EXPANSION_HOPS: Int = 2") &&
                 coordKt.contains("SINGLE_TAP_TIER2_RESCUE_MIN_SCORE: Float = 0.34f") &&
-                Regex("""fun\s+trySingleTapTier2NeuralRescue\([\s\S]{0,900}?!seedCand\.score\.isFinite\(\)\s*\|\|\s*seedCand\.score\s*<\s*SINGLE_TAP_TIER2_RESCUE_MIN_SCORE[\s\S]{0,160}?val\s+borderDist\s*=\s*seedCand\.borderDistanceTo\(hit\.effectiveX,\s*hit\.effectiveY\)[\s\S]{0,80}?!borderDist\.isFinite\(\)\s*\|\|\s*borderDist\s*>\s*0f""")
-                    .containsMatchIn(coordKt),
+                coordKt.contains("BubbleGeometry.computeStickerSeed(") &&
+                coordKt.contains("BubbleGeometry.computeAdaptiveStickerRoi("),
         )
 
-        // 6. Rev441-P1-4 & 4 GiB UI gate in NativeReaderActivity.kt
+        // 5. Rev441-P1-4 & 4 GiB UI gate in NativeReaderActivity.kt
         val activityKt = stripCLikeComments(
             File(androidRoot, "app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt").readText(Charsets.UTF_8),
         )

@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const fs = require('node:fs');
+const { readFileSync } = fs;
+const path = require('node:path');
 const vm = require('node:vm');
 const { readAppJSSource } = require('./ui-bundle.cjs');
 
@@ -2177,3 +2179,513 @@ test('account groups registered devices, browser sessions and API clients with r
   assert.deepEqual(calls.at(-1).slice(0, 2), ['/admin/api/auth/api-keys/ak-1', 'DELETE']);
   assert.equal(refreshed, 1);
 });
+
+
+// --- Reading History Incremental Load & Compatible Client Lists (from v40-w2b-ui) ---
+test('P1-C4: history "load more" incrementally appends new entries while keeping expanded items open', async () => {
+  const historySlice = extractSlice('  // --- Reading History Timeline (/history) ---', '  // --- Personal Account Settings Page (/account) ---');
+
+  // Minimal DOM supporting querySelector, querySelectorAll, insertAdjacentHTML, hidden, attributes
+  const attrsToMap = (raw) => {
+    const map = new Map();
+    for (const m of String(raw || '').matchAll(/([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g)) {
+      map.set(m[1], m[2] !== undefined ? m[2] : '');
+    }
+    return map;
+  };
+  function createHistoryDOM() {
+    const byId = new Map();
+    const toggles = new Map();
+    const childrenLists = new Map();
+    const dayLists = new Map();
+    let timelineHTML = '';
+
+    const registerSnippet = (html) => {
+      for (const m of html.matchAll(/<button\b([^>]*data-hist-toggle="([^"]+)"[^>]*)>([\s\S]*?)<\/button>/g)) {
+        const key = m[2];
+        const a = attrsToMap(m[1]);
+        const btn = {
+          textContent: m[3].trim(),
+          getAttribute: (k) => (a.has(k) ? a.get(k) : null),
+          setAttribute: (k, v) => a.set(k, String(v)),
+        };
+        toggles.set(key, btn);
+      }
+      for (const m of html.matchAll(/<div\b([^>]*data-hist-children="([^"]+)"[^>]*)>/g)) {
+        const key = m[2];
+        const a = attrsToMap(m[1]);
+        const list = {
+          hasAttribute: (k) => a.has(k),
+          setAttribute: (k, v) => a.set(k, String(v)),
+          removeAttribute: (k) => a.delete(k),
+        };
+        childrenLists.set(key, list);
+      }
+      for (const m of html.matchAll(/<section\b[^>]*data-hist-day="([^"]+)"[^>]*>/g)) {
+        const dayKey = m[1];
+        if (!dayLists.has(dayKey)) {
+          let listHTML = '';
+          const dayList = {
+            appends: 0,
+            insertAdjacentHTML(_pos, chunk) {
+              this.appends += 1;
+              listHTML += chunk;
+              registerSnippet(chunk);
+            },
+            get html() { return listHTML; },
+          };
+          dayLists.set(dayKey, {
+            list: dayList,
+            querySelector: (sel) => (sel === '.history-list' ? dayList : null),
+          });
+        }
+      }
+    };
+
+    const timeline = {
+      appends: 0,
+      insertAdjacentHTML(_pos, chunk) {
+        this.appends += 1;
+        timelineHTML += chunk;
+        registerSnippet(chunk);
+      },
+      querySelector(sel) {
+        const m = sel.match(/^\[data-hist-day="(.+)"\]$/);
+        if (m) return dayLists.get(m[1]) || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button[data-hist-toggle]' || sel === '[data-hist-toggle]') return Array.from(toggles.values());
+        return [];
+      },
+    };
+
+    let contentInnerWrites = 0;
+    const moreBtn = { disabled: false, textContent: '加载更多历史', hidden: false };
+    const moreWrap = { removed: false, remove() { this.removed = true; } };
+    const heading = { textContent: '' };
+    const content = {
+      get writes() { return contentInnerWrites; },
+      set innerHTML(val) {
+        contentInnerWrites += 1;
+        timelineHTML = String(val || '');
+        toggles.clear();
+        childrenLists.clear();
+        dayLists.clear();
+        registerSnippet(timelineHTML);
+      },
+      get innerHTML() { return timelineHTML; },
+      querySelector(sel) {
+        if (sel === '.history-timeline') return timeline;
+        const cm = sel.match(/^\[data-hist-children="(.+)"\]$/);
+        if (cm) return childrenLists.get(cm[1]) || null;
+        const bm = sel.match(/^button\[data-hist-toggle="(.+)"\]$/);
+        if (bm) return toggles.get(bm[1]) || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button[data-hist-toggle]' || sel === '[data-hist-toggle]') return Array.from(toggles.values());
+        return [];
+      },
+    };
+    byId.set('page-content', content);
+    byId.set('history-filter-form', {});
+    byId.set('history-search-input', { value: '' });
+    byId.set('btn-history-refresh', {});
+    byId.set('history-merge-bgm', {});
+    byId.set('btn-history-more', moreBtn);
+    byId.set('history-more-wrap', moreWrap);
+    byId.set('history-heading', heading);
+
+    return { byId, content, timeline, toggles, childrenLists, dayLists, moreBtn, moreWrap };
+  }
+
+  const dom = createHistoryDOM();
+  const ctx = vm.createContext({
+    URLSearchParams,
+    Date,
+    CSS: { escape: (v) => String(v) },
+    document: {
+      title: '',
+      getElementById: (id) => dom.byId.get(id) || null,
+      querySelectorAll: () => [],
+    },
+    window: { scrollX: 0, scrollY: 0, scrollTo() {} },
+    location: { pathname: '/history', search: '' },
+    localStorage: { getItem: () => '0', setItem() {} },
+    routeSeq: 1,
+    state: { coverVer: 1, auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    coverThumbURL: (t, id) => `/api/v1/${t}/${id}/thumbnail?u=u1&v=1&defer=1`,
+    seriesVersionURL: (id) => `/series/${id}?versions=1`,
+    librarySourceText: () => '主库 · local',
+    ensureLibrariesLoaded: async () => [],
+    mergedWorks: () => false,
+    renderShell() {},
+    navigate() {},
+    toast() {},
+    esc: (v) => String(v ?? ''),
+    api: async (url) => {
+      if (url.includes('page=0')) {
+        return {
+          totalElements: 2,
+          totalBooks: 5,
+          totalPages: 2,
+          content: [{
+            dayKey: '2026-12-06',
+            groupKey: 'ser-1',
+            seriesTitle: '系列一',
+            primary: { id: 'b1', seriesId: 'ser-1', name: '第1卷', readProgress: { page: 5, readDate: '2026-12-06T10:00:00Z' } },
+            others: [{ id: 'b2', seriesId: 'ser-1', name: '第2卷', readProgress: { page: 3, readDate: '2026-12-06T09:00:00Z' } }],
+          }],
+        };
+      }
+      return {
+        totalElements: 2,
+        totalBooks: 5,
+        totalPages: 2,
+        content: [
+          {
+            dayKey: '2026-12-06',
+            groupKey: 'ser-2',
+            seriesTitle: '系列二',
+            primary: { id: 'b3', seriesId: 'ser-2', name: '第1卷', readProgress: { page: 2, readDate: '2026-12-06T08:00:00Z' } },
+            others: [],
+          },
+          {
+            dayKey: '2026-12-05',
+            groupKey: 'ser-3',
+            seriesTitle: '系列三',
+            primary: { id: 'b4', seriesId: 'ser-3', name: '第1卷', readProgress: { page: 8, readDate: '2026-12-05T12:00:00Z' } },
+            others: [{ id: 'b5', seriesId: 'ser-3', name: '第2卷', readProgress: { page: 1, readDate: '2026-12-05T11:00:00Z' } }],
+          },
+        ],
+      };
+    },
+  });
+
+  vm.runInContext(historySlice, ctx);
+  await ctx.renderHistory();
+  assert.equal(dom.content.writes, 1);
+
+  // User expands ser-1 on page 0
+  const toggle1 = dom.toggles.get('2026-12-06::ser-1');
+  const list1 = dom.childrenLists.get('2026-12-06::ser-1');
+  assert.ok(toggle1 && list1);
+  toggle1.onclick();
+  assert.equal(toggle1.getAttribute('aria-expanded'), 'true');
+  assert.equal(list1.hasAttribute('hidden'), false);
+
+  // User clicks "加载更多历史" -> incrementally appends without rewriting #page-content or collapsing toggle1!
+  await dom.moreBtn.onclick();
+  assert.equal(dom.content.writes, 1, 'load more must incrementally append without wiping #page-content');
+  assert.equal(dom.dayLists.get('2026-12-06').list.appends, 1, 'same-day entry appended into existing day list');
+  assert.equal(dom.timeline.appends, 1, 'new day section appended into timeline');
+  assert.equal(toggle1.getAttribute('aria-expanded'), 'true', 'previously expanded toggle must stay expanded');
+  assert.equal(list1.hasAttribute('hidden'), false, 'previously expanded list must stay visible');
+  assert.equal(dom.moreWrap.removed, true, 'pagination wrapper removed when no more pages');
+
+  // Newly appended toggle on day 2026-12-05 is also interactive
+  const toggle3 = dom.toggles.get('2026-12-05::ser-3');
+  const list3 = dom.childrenLists.get('2026-12-05::ser-3');
+  assert.ok(toggle3 && list3);
+  toggle3.onclick();
+  assert.equal(toggle3.getAttribute('aria-expanded'), 'true');
+  assert.equal(list3.hasAttribute('hidden'), false);
+});
+
+
+test('W2B #10: README.md and UI client lists include Koharia (Android), Mihon (Android), and KMReader (iOS / macOS)', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '../README.md'), 'utf8');
+  assert.match(readme, /Koharia（Android）/);
+  assert.match(readme, /Mihon（Android/);
+  assert.match(readme, /KMReader（iOS \/ macOS）/);
+  assert.match(appSource, /Koharia（Android）[\s\S]*Mihon（Android）[\s\S]*KMReader（iOS \/ macOS）/);
+});
+
+
+// --- Pending Progress 3-State Reconciliation & NAS Clock Skew (from v42-ui) ---
+test('v4.4.1 Road-2 / Rev44-P1-4: shelf pending progress 3-state reconciliation, beacon grace suppression, and X-FK115-Progress-Client-Updated-At header', async () => {
+  const slice = extractSlice('  const PENDING_PROGRESS_PREFIX =', '  function patchSeriesCardProgress(');
+  const localMap = new Map();
+  const apiCalls = [];
+  const storageKey = 'fk115_reader_pending_progress_v1:u1';
+  const writerId = 'a'.repeat(32);
+
+  const ctx = vm.createContext({
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    JSON,
+    Math,
+    encodeURIComponent,
+    decodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    navigator: { onLine: true },
+    document: { querySelectorAll: () => [] },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => { localMap.set(k, String(v)); },
+      removeItem: (k) => { localMap.delete(k); },
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return {};
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  vm.runInContext(slice, ctx);
+
+  const now = Date.now();
+
+  // State 1: server already matches pending (beacon succeeded) -> silently clear localStorage!
+  localMap.set(storageKey, JSON.stringify({
+    b_match: {
+      bookId: 'b_match', seriesId: 's1', page: 12, totalPages: 30, completed: false,
+      writerId, sequence: 3, updatedAt: now - 500, beaconQueuedAt: now - 400,
+    },
+  }));
+  const matchedBook = ctx.mergePendingBookProgress({
+    id: 'b_match', seriesId: 's1', readProgress: { page: 12, completed: false, lastModified: new Date(now - 300).toISOString() },
+  });
+  assert.equal(matchedBook.readProgress.page, 12);
+  assert.equal(Boolean(matchedBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'matching server progress must silently remove localStorage draft');
+
+  // State 2: cross-device progress is newer (> pending.updatedAt + 2000ms) -> silently yield & discard stale draft!
+  localMap.set(storageKey, JSON.stringify({
+    b_newer: {
+      bookId: 'b_newer', seriesId: 's2', page: 8, totalPages: 40, completed: false,
+      writerId, sequence: 4, updatedAt: now - 10_000, beaconQueuedAt: now - 10_000,
+    },
+  }));
+  const newerServerBook = ctx.mergePendingBookProgress({
+    id: 'b_newer', seriesId: 's2',
+    readProgress: { page: 25, completed: false, lastModified: new Date(now - 2_000).toISOString() },
+  });
+  assert.equal(newerServerBook.readProgress.page, 25, 'stale local draft must NEVER overwrite newer cross-device page');
+  assert.equal(Boolean(newerServerBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'newer cross-device server progress must silently discard stale local draft');
+
+  // Replaying now must issue ZERO PATCHes because stale draft was discarded.
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 0, 'discarded stale draft must NOT replay PATCH');
+
+  // State 3a: fresh beaconQueuedAt (< 1500ms) suppresses _pendingSync badge while showing latest page.
+  localMap.set(storageKey, JSON.stringify({
+    b_grace: {
+      bookId: 'b_grace', seriesId: 's3', page: 15, totalPages: 30, completed: false,
+      writerId, sequence: 5, updatedAt: now - 200, beaconQueuedAt: now - 200,
+    },
+  }));
+  const graceBook = ctx.mergePendingBookProgress({
+    id: 'b_grace', seriesId: 's3', readProgress: { page: 4, completed: false, lastModified: new Date(now - 5000).toISOString() },
+  });
+  assert.equal(graceBook.readProgress.page, 15, 'UI still reflects latest local page during beacon grace window');
+  assert.equal(Boolean(graceBook._pendingSync), false, 'fresh beaconQueuedAt (<1500ms) must suppress _pendingSync yellow badge');
+  const graceOverlay = ctx.pendingSeriesCardOverlay({ id: 's3', booksCount: 1, booksReadCount: 0, booksUnreadCount: 1 });
+  assert.equal(graceOverlay.hasPending, false, 'series card overlay must suppress 待同步 badge during beacon grace window');
+
+  // State 3b: expired beaconQueuedAt (>= 1500ms) shows _pendingSync badge and replays with X-FK115-Progress-Client-Updated-At!
+  const draftTs = now - 5_000;
+  localMap.set(storageKey, JSON.stringify({
+    b_replay: {
+      bookId: 'b_replay', seriesId: 's4', page: 18, totalPages: 30, completed: false,
+      writerId, sequence: 6, updatedAt: draftTs, beaconQueuedAt: draftTs,
+    },
+  }));
+  const expiredGraceBook = ctx.mergePendingBookProgress({
+    id: 'b_replay', seriesId: 's4', readProgress: { page: 4, completed: false, lastModified: new Date(now - 10_000).toISOString() },
+  });
+  assert.equal(expiredGraceBook.readProgress.page, 18);
+  assert.equal(expiredGraceBook._pendingSync, true, 'after 1500ms beacon grace expires, _pendingSync badge must appear');
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/v1/books/b_replay/read-progress');
+  assert.equal(apiCalls[0].opts.method, 'PATCH');
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(draftTs).toISOString(),
+    'replayPendingProgressQueue must send X-FK115-Progress-Client-Updated-At header'
+  );
+  assert.equal(localMap.has(storageKey), false, 'successful replay clears localStorage');
+});
+
+test('v4.4.1 P1-1: +60s NAS clock skew preserves same-device/baseline drafts, uses serverClockOffsetMs fallback, and yields to newer cross-device updates', async () => {
+  const slice = extractSlice('  const PENDING_PROGRESS_PREFIX =', '  function patchSeriesCardProgress(');
+  const localMap = new Map();
+  const apiCalls = [];
+  const storageKey = 'fk115_reader_pending_progress_v1:u1';
+  const writerId = 'a'.repeat(32);
+
+  const ctx = vm.createContext({
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    JSON,
+    Math,
+    encodeURIComponent,
+    decodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    navigator: { onLine: true },
+    document: { querySelectorAll: () => [] },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => { localMap.set(k, String(v)); },
+      removeItem: (k) => { localMap.delete(k); },
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return {};
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  vm.runInContext(slice, ctx);
+
+  const browserNow = Date.now();
+  const nasNow = browserNow + 60_000; // NAS clock is +60s faster than browser!
+  const baselineIso = new Date(nasNow - 1_000).toISOString();
+
+  // Case 1: With serverBaselineUpdatedAt, server still at baselineIso (page 10) while local draft is page 11
+  //         recorded at browserNow (60s behind NAS clock!). Must NOT discard draft, and replay must carry baseline header!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_base: {
+      bookId: 'b_skew_base', seriesId: 's1', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 11, updatedAt: browserNow - 3_000,
+      serverBaselineUpdatedAt: baselineIso,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const mergedBase = ctx.mergePendingBookProgress({
+    id: 'b_skew_base', seriesId: 's1',
+    readProgress: { page: 10, completed: false, lastModified: baselineIso },
+  });
+  assert.equal(mergedBase.readProgress.page, 11, '+60s NAS skew must NOT drop local draft when server == baseline');
+  assert.equal(mergedBase._pendingSync, true);
+  assert.equal(localMap.has(storageKey), true);
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Baseline-Updated-At'],
+    baselineIso,
+    'replayPendingProgressQueue must send X-FK115-Progress-Baseline-Updated-At header'
+  );
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(browserNow - 3_000 + 60_000).toISOString(),
+    'replayPendingProgressQueue must calibrate X-FK115-Progress-Client-Updated-At with serverClockOffsetMs'
+  );
+  apiCalls.length = 0;
+
+  // Case 1b: Non-finite / missing serverClockOffsetMs falls back cleanly to 0 offset.
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_no_offset: {
+      bookId: 'b_skew_no_offset', seriesId: 's1', page: 12, totalPages: 30, completed: false,
+      writerId, sequence: 11, updatedAt: browserNow - 3_000,
+    },
+  }));
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(
+    apiCalls[0].opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(browserNow - 3_000).toISOString(),
+    'missing serverClockOffsetMs must default to 0 offset'
+  );
+  apiCalls.length = 0;
+
+  // Case 2: Another device advances server to page 22 at baseline + 5s -> MUST yield & silently discard stale draft!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_yield: {
+      bookId: 'b_skew_yield', seriesId: 's1', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 12, updatedAt: browserNow - 3_000,
+      serverBaselineUpdatedAt: baselineIso,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const yieldedBook = ctx.mergePendingBookProgress({
+    id: 'b_skew_yield', seriesId: 's1',
+    readProgress: { page: 22, completed: false, lastModified: new Date(nasNow + 4_000).toISOString() },
+  });
+  assert.equal(yieldedBook.readProgress.page, 22, 'newer cross-device server progress (> baseline + 1s) must win');
+  assert.equal(Boolean(yieldedBook._pendingSync), false);
+  assert.equal(localMap.has(storageKey), false, 'stale draft must be discarded after cross-device advance');
+
+  // Case 3: Legacy draft WITHOUT serverBaselineUpdatedAt, but WITH serverClockOffsetMs=+60000:
+  //         adjustedUpdatedAt = (browserNow - 2000) + 60000 = nasNow - 2000;
+  //         server at nasNow - 3000 (page 10) is older -> draft page 11 preserved!
+  localMap.set(storageKey, JSON.stringify({
+    b_skew_offset: {
+      bookId: 'b_skew_offset', seriesId: 's2', page: 11, totalPages: 30, completed: false,
+      writerId, sequence: 13, updatedAt: browserNow - 2_000,
+      serverClockOffsetMs: 60_000,
+    },
+  }));
+  const keptByOffset = ctx.mergePendingBookProgress({
+    id: 'b_skew_offset', seriesId: 's2',
+    readProgress: { page: 10, completed: false, lastModified: new Date(nasNow - 3_000).toISOString() },
+  });
+  assert.equal(keptByOffset.readProgress.page, 11, 'serverClockOffsetMs fallback must protect draft under +60s NAS skew');
+  assert.equal(localMap.has(storageKey), true);
+
+  // Case 4: Same offset-only draft when another device advances to nasNow + 5000 (> adjustedUpdatedAt + 2000) -> yields!
+  const yieldedByOffset = ctx.mergePendingBookProgress({
+    id: 'b_skew_offset', seriesId: 's2',
+    readProgress: { page: 25, completed: false, lastModified: new Date(nasNow + 5_000).toISOString() },
+  });
+  assert.equal(yieldedByOffset.readProgress.page, 25, 'newer cross-device progress must still win under offset fallback');
+  assert.equal(localMap.has(storageKey), false);
+
+  // Case 5 (Wave-1BF Nit-2): Dirty out-of-range localStorage timestamps (> 8.64e15 or <= 0 after offset)
+  //         must NOT throw RangeError in mergePendingBookProgress or replayPendingProgressQueue, and must not break subsequent queue replay!
+  apiCalls.length = 0;
+  const validDraftTs = browserNow - 5_000;
+  localMap.set(storageKey, JSON.stringify({
+    b_dirty_overflow: {
+      bookId: 'b_dirty_overflow', seriesId: 's3', page: 3, totalPages: 30, completed: false,
+      writerId, sequence: 20, updatedAt: 9e15, serverClockOffsetMs: 0,
+    },
+    b_dirty_underflow: {
+      bookId: 'b_dirty_underflow', seriesId: 's3', page: 4, totalPages: 30, completed: false,
+      writerId, sequence: 21, updatedAt: 1_000, serverClockOffsetMs: -5_000,
+    },
+    b_clean_after_dirty: {
+      bookId: 'b_clean_after_dirty', seriesId: 's3', page: 14, totalPages: 30, completed: false,
+      writerId, sequence: 22, updatedAt: validDraftTs, serverClockOffsetMs: 5_000,
+    },
+  }));
+  const mergedDirty = ctx.mergePendingBookProgress({ id: 'b_dirty_overflow', seriesId: 's3', readProgress: null });
+  assert.equal(mergedDirty.readProgress.page, 3);
+  assert.ok(Number.isFinite(Date.parse(mergedDirty.readProgress.readDate)), 'mergePendingBookProgress must fall back to valid ISO readDate');
+
+  await ctx.replayPendingProgressQueue({ immediate: true });
+  assert.equal(apiCalls.length, 3, 'dirty out-of-range timestamps must not abort replayPendingProgressQueue');
+  const overflowCall = apiCalls.find((c) => c.url === '/api/v1/books/b_dirty_overflow/read-progress');
+  const underflowCall = apiCalls.find((c) => c.url === '/api/v1/books/b_dirty_underflow/read-progress');
+  const cleanCall = apiCalls.find((c) => c.url === '/api/v1/books/b_clean_after_dirty/read-progress');
+  assert.ok(overflowCall && !('X-FK115-Progress-Client-Updated-At' in overflowCall.opts.headers));
+  assert.ok(underflowCall && !('X-FK115-Progress-Client-Updated-At' in underflowCall.opts.headers));
+  assert.ok(cleanCall);
+  assert.equal(
+    cleanCall.opts.headers['X-FK115-Progress-Client-Updated-At'],
+    new Date(validDraftTs + 5_000).toISOString(),
+    'valid record after dirty records must still send calibrated X-FK115-Progress-Client-Updated-At'
+  );
+  assert.equal(localMap.has(storageKey), false, 'all 3 replayed records must be cleared from localStorage');
+});
+

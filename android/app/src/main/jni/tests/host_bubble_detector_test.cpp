@@ -5932,6 +5932,316 @@ static bool testV450RcWeakActivationRingHoleFillCannotBypassStep5() {
     return true;
 }
 
+// 59. (WP3 Behavior #1) Out-of-page / edge-touching ROI valid bounds [vx0..vx1) x [vy0..vy1) strictly zero
+//     all 4 margins (top/left/right/bottom) across probOut, rimOut, and Stage-4 RGBA cutout with zero spill.
+static bool testWp3OutOfPageAllFourEdgesProbZeroingNoSpill() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    const int32_t vx0 = 48;
+    const int32_t vy0 = 36;
+    const int32_t vx1 = 336;
+    const int32_t vy1 = 348;
+
+    TestImage guide;
+    CHECK(guide.init(S, S, 252), "WP3 #1 guide init failed");
+    // Draw a valid physical page interior with a dark border and a white speech bubble spanning close to edges.
+    guide.fillRect(vx0, vy0, vx1 - vx0, vy1 - vy0, 180);
+    guide.ellipse(192, 192, 134, 146, 12, 0);
+    guide.ellipse(192, 192, 128, 140, 252, 0);
+    guide.drawText(192, 192, 3, 4, 12, 14, 14, 7, 7);
+
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* neckIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && rimIn && neckIn && probOut && rimOut, "WP3 #1 alloc failed");
+
+    // Intentionally inject high probabilities spilling past ALL 4 out-of-page boundaries.
+    for (int32_t y = 0; y < S; ++y) {
+        for (int32_t x = 0; x < S; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+            const float dx = static_cast<float>(x - 192) / 134.0f;
+            const float dy = static_cast<float>(y - 192) / 146.0f;
+            const bool inBubble = (dx * dx + dy * dy <= 1.0f);
+            const bool outOfPage = (x < vx0 || x >= vx1 || y < vy0 || y >= vy1);
+            if (outOfPage) {
+                probIn[i] = 0.95f;
+                rimIn[i] = 0.85f;
+                neckIn[i] = 0.80f;
+            } else if (inBubble) {
+                probIn[i] = 0.92f;
+                rimIn[i] = (dx * dx + dy * dy >= 0.82f) ? 0.68f : 0.12f;
+                neckIn[i] = 0.02f;
+            } else {
+                probIn[i] = 0.02f;
+                rimIn[i] = 0.02f;
+                neckIn[i] = 0.02f;
+            }
+        }
+    }
+
+    BubbleMaskBoundsC bnd{};
+    const BubbleStatusC st3 = extractTightBubbleBoundsWithBarrierV4(
+        probIn, rimIn, neckIn, guide.rgba, guide.stride, S, 0u, 2u,
+        192.0f, 192.0f, 0.45f, 4, 1u, vx0, vy0, vx1, vy1, probOut, rimOut, &bnd);
+    CHECK(st3 == BUBBLE_STATUS_OK, "WP3 #1 Stage-3 expected OK, got %d", static_cast<int>(st3));
+    CHECK(bnd.minX >= vx0 && bnd.minY >= vy0 && bnd.maxX <= vx1 && bnd.maxY <= vy1,
+          "WP3 #1 bounds spilled out of valid rect [%d,%d..%d,%d): got [%d,%d..%d,%d)",
+          vx0, vy0, vx1, vy1, bnd.minX, bnd.minY, bnd.maxX, bnd.maxY);
+
+    TestImage fgOut;
+    CHECK(fgOut.init(S, S, 0), "WP3 #1 fgOut init failed");
+    memcpy(fgOut.rgba, guide.rgba, static_cast<size_t>(guide.stride) * static_cast<size_t>(S));
+    const BubbleStatusC st4 = applyGuidedStickerCutoutRgbaDualClipped(
+        guide.rgba, guide.stride, fgOut.rgba, fgOut.stride,
+        nullptr, 0, S, S, probOut, rimOut, S,
+        0.0f, 0.0f, static_cast<float>(S), static_cast<float>(S),
+        4, 4, 3, 4, 2, 0u, bnd.isDarkBubble,
+        vx0, vy0, vx1, vy1, nullptr, nullptr);
+    CHECK(st4 == BUBBLE_STATUS_OK, "WP3 #1 Stage-4 expected OK, got %d", static_cast<int>(st4));
+
+    int32_t outProbLeaks = 0;
+    int32_t outRimLeaks = 0;
+    int32_t outRgbaLeaks = 0;
+    for (int32_t y = 0; y < S; ++y) {
+        const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+        for (int32_t x = 0; x < S; ++x) {
+            if (x >= vx0 && x < vx1 && y >= vy0 && y < vy1) continue;
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+            if (probOut[i] != 0.0f) ++outProbLeaks;
+            if (rimOut[i] != 0.0f) ++outRimLeaks;
+            const uint8_t* px = fRow + static_cast<size_t>(x) * 4u;
+            if (px[0] != 0u || px[1] != 0u || px[2] != 0u || px[3] != 0u) ++outRgbaLeaks;
+        }
+    }
+    CHECK(outProbLeaks == 0 && outRimLeaks == 0 && outRgbaLeaks == 0,
+          "WP3 #1 out-of-page leaks detected (prob=%d rim=%d rgba=%d)",
+          outProbLeaks, outRimLeaks, outRgbaLeaks);
+    CHECK(probOut[192u * static_cast<size_t>(S) + 192u] >= 0.85f &&
+              fgOut.rgba[192u * static_cast<size_t>(fgOut.stride) + 192u * 4u + 3u] == 255u,
+          "WP3 #1 bubble center must stay solid opaque inside valid page rect");
+
+    free(probIn);
+    free(rimIn);
+    free(neckIn);
+    free(probOut);
+    free(rimOut);
+    return true;
+}
+
+// 60. (WP3 Behavior #2) 384x384 input falling back to classic 256x256 algorithm:
+//     bilinear 384->256 downsampling + scaled valid bounds & tap coordinates preserve tight IoU with zero off-page leak.
+static bool testWp3Grid384ClassicFallbackDownsampleClippingParity() {
+    const int32_t kSrcSize = 384;
+    const int32_t kDstSize = 256;
+    const int32_t srcVx0 = 54;
+    const int32_t srcVy0 = 36;
+    const int32_t srcVx1 = kSrcSize;
+    const int32_t srcVy1 = kSrcSize;
+
+    TestImage src384;
+    CHECK(src384.init(kSrcSize, kSrcSize, 252), "WP3 #2 src384 init failed");
+    // Valid page interior has medium-dark tone; out-of-page margins x < 54 / y < 36 remain pure white padding (252).
+    src384.fillRect(srcVx0, srcVy0, srcVx1 - srcVx0, srcVy1 - srcVy0, 150);
+    // Genuine speech bubble inside physical page centered at (228, 210), rx=84, ry=72.
+    src384.ellipse(228, 210, 84, 72, 12, 0);
+    src384.ellipse(228, 210, 78, 66, 252, 0);
+    src384.drawText(228, 210, 3, 3, 12, 12, 12, 6, 6);
+
+    // Bilinearly downsample 384x384 RGBA -> 256x256 RGBA (matching JNI/WASM classic fallback path).
+    TestImage dst256;
+    CHECK(dst256.init(kDstSize, kDstSize, 252), "WP3 #2 dst256 init failed");
+    const float scaleUp = static_cast<float>(kSrcSize) / static_cast<float>(kDstSize);
+    for (int32_t dy = 0; dy < kDstSize; ++dy) {
+        float sy = (static_cast<float>(dy) + 0.5f) * scaleUp - 0.5f;
+        if (sy < 0.0f) sy = 0.0f;
+        if (sy > static_cast<float>(kSrcSize - 1)) sy = static_cast<float>(kSrcSize - 1);
+        const int32_t y0 = static_cast<int32_t>(floorf(sy));
+        const int32_t y1 = (y0 + 1 < kSrcSize) ? (y0 + 1) : (kSrcSize - 1);
+        const float wy = sy - static_cast<float>(y0);
+        const uint8_t* r0 = src384.rgba + static_cast<size_t>(y0) * static_cast<size_t>(src384.stride);
+        const uint8_t* r1 = src384.rgba + static_cast<size_t>(y1) * static_cast<size_t>(src384.stride);
+        uint8_t* outRow = dst256.rgba + static_cast<size_t>(dy) * static_cast<size_t>(dst256.stride);
+        for (int32_t dx = 0; dx < kDstSize; ++dx) {
+            float sx = (static_cast<float>(dx) + 0.5f) * scaleUp - 0.5f;
+            if (sx < 0.0f) sx = 0.0f;
+            if (sx > static_cast<float>(kSrcSize - 1)) sx = static_cast<float>(kSrcSize - 1);
+            const int32_t x0 = static_cast<int32_t>(floorf(sx));
+            const int32_t x1 = (x0 + 1 < kSrcSize) ? (x0 + 1) : (kSrcSize - 1);
+            const float wx = sx - static_cast<float>(x0);
+            for (int c = 0; c < 4; ++c) {
+                const float top = static_cast<float>(r0[x0 * 4 + c]) * (1.0f - wx) +
+                                  static_cast<float>(r0[x1 * 4 + c]) * wx;
+                const float bot = static_cast<float>(r1[x0 * 4 + c]) * (1.0f - wx) +
+                                  static_cast<float>(r1[x1 * 4 + c]) * wx;
+                const float v = top * (1.0f - wy) + bot * wy;
+                outRow[dx * 4 + c] = static_cast<uint8_t>(floorf(v + 0.5f));
+            }
+        }
+    }
+
+    const float scaleDown = static_cast<float>(kDstSize) / static_cast<float>(kSrcSize);
+    const float tapX256 = 228.0f * scaleDown;
+    const float tapY256 = 210.0f * scaleDown;
+    const int32_t vx0 = static_cast<int32_t>(floorf(static_cast<float>(srcVx0) * scaleDown + 0.5f));
+    const int32_t vy0 = static_cast<int32_t>(floorf(static_cast<float>(srcVy0) * scaleDown + 0.5f));
+    const int32_t vx1 = kDstSize;
+    const int32_t vy1 = kDstSize;
+
+    float classicProb[256 * 256];
+    CHECK(predictClassicBubbleMask256Clipped(
+              dst256.rgba, dst256.stride, tapX256, tapY256, 0u,
+              vx0, vy0, vx1, vy1, classicProb, nullptr, nullptr) == BUBBLE_STATUS_OK,
+          "WP3 #2 predictClassicBubbleMask256Clipped failed");
+
+    BubbleMaskBoundsC bnd{};
+    CHECK(extractTightBubbleBoundsWithBarrierV4(
+              classicProb, nullptr, nullptr, dst256.rgba, dst256.stride, kDstSize, 0u, 2u,
+              tapX256, tapY256, 0.45f, 3, 1u, vx0, vy0, vx1, vy1, classicProb, nullptr, &bnd) == BUBBLE_STATUS_OK,
+          "WP3 #2 Stage-3 on 384->256 classic fallback failed");
+
+    CHECK(bnd.minX >= vx0 && bnd.minY >= vy0 && bnd.maxX <= vx1 && bnd.maxY <= vy1,
+          "WP3 #2 scaled bounds out of valid rect [%d,%d..%d,%d): got [%d,%d..%d,%d)",
+          vx0, vy0, vx1, vy1, bnd.minX, bnd.minY, bnd.maxX, bnd.maxY);
+
+    for (int32_t y = 0; y < kDstSize; ++y) {
+        for (int32_t x = 0; x < kDstSize; ++x) {
+            if (x >= vx0 && x < vx1 && y >= vy0 && y < vy1) continue;
+            CHECK(classicProb[y * kDstSize + x] == 0.0f,
+                  "WP3 #2 384->256 fallback leaked out-of-page prob at (%d,%d): %.4f",
+                  x, y, classicProb[y * kDstSize + x]);
+        }
+    }
+
+    const float expectedX = (228.0f - 84.0f) * scaleDown;
+    const float expectedY = (210.0f - 72.0f) * scaleDown;
+    const float expectedW = 168.0f * scaleDown;
+    const float expectedH = 144.0f * scaleDown;
+    const float iou = rectIou(
+        static_cast<float>(bnd.minX), static_cast<float>(bnd.minY),
+        static_cast<float>(bnd.maxX - bnd.minX), static_cast<float>(bnd.maxY - bnd.minY),
+        expectedX, expectedY, expectedW, expectedH);
+    CHECK(iou >= 0.78f,
+          "WP3 #2 384->256 classic fallback IoU too low: %.3f got=[%d,%d,%d,%d] exp=[%.1f,%.1f,%.1f,%.1f]",
+          iou, bnd.minX, bnd.minY, bnd.maxX - bnd.minX, bnd.maxY - bnd.minY,
+          expectedX, expectedY, expectedW, expectedH);
+    CHECK(classicProb[static_cast<int32_t>(tapY256) * kDstSize + static_cast<int32_t>(tapX256)] >= 0.85f,
+          "WP3 #2 scaled bubble center must remain foreground");
+    return true;
+}
+
+// 61. (WP3 Behavior #3) Black-surrounded white bubble + internal bold black text never develops pinholes,
+//     while exterior pure-black surround stays cleanly cut out (alpha == 0) and degenerate thin strips are rejected.
+static bool testWp3BlackSurroundBubbleAndBoldInternalGlyphNoPinhole() {
+    const int32_t S = 384;
+    const size_t N = static_cast<size_t>(S) * static_cast<size_t>(S);
+    float* probIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimIn = static_cast<float*>(malloc(N * sizeof(float)));
+    float* probOut = static_cast<float*>(malloc(N * sizeof(float)));
+    float* rimOut = static_cast<float*>(malloc(N * sizeof(float)));
+    CHECK(probIn && rimIn && probOut && rimOut, "WP3 #3 alloc failed");
+
+    // Case A: White speech bubble on pure-black background (100% black surround ring >= 45%)
+    //         containing dense bold black strokes whose raw probability dips to 0.32f.
+    {
+        TestImage guide, fgOut;
+        CHECK(guide.init(S, S, 10), "WP3 #3A guide init failed");
+        guide.ellipse(192, 192, 92, 106, 252, 0);
+        // Dense internal bold black glyphs (staying well inside white cavity, not touching outer black surround)
+        guide.fillRect(168, 178, 48, 22, 10);
+        guide.fillRect(181, 162, 22, 54, 10);
+        guide.fillRect(174, 174, 36, 36, 10);
+
+        for (int32_t y = 0; y < S; ++y) {
+            for (int32_t x = 0; x < S; ++x) {
+                const float dx = static_cast<float>(x - 192) / 92.0f;
+                const float dy = static_cast<float>(y - 192) / 106.0f;
+                const float d2 = dx * dx + dy * dy;
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x);
+                const bool inBoldCore = (x >= 176 && x < 208 && y >= 176 && y < 208);
+                if (inBoldCore) {
+                    probIn[i] = 0.32f;
+                    rimIn[i] = 0.08f;
+                } else if (d2 <= 1.0f) {
+                    probIn[i] = 0.93f;
+                    rimIn[i] = (d2 >= 0.84f) ? 0.62f : 0.12f;
+                } else {
+                    probIn[i] = 0.02f;
+                    rimIn[i] = 0.02f;
+                }
+            }
+        }
+
+        BubbleMaskBoundsC bnd{};
+        CHECK(runFullStage3And4Pipeline(guide, probIn, rimIn, nullptr, S, 192.0f, 130.0f,
+                                        probOut, rimOut, &bnd, &fgOut) == BUBBLE_STATUS_OK,
+              "WP3 #3A black-surround bubble pipeline failed");
+
+        // Bold internal glyph pixels must stay 100% opaque (0 transparent pinholes) and prob >= 0.75f.
+        int32_t pinholePx = 0;
+        float minBoldProb = 1.0f;
+        for (int32_t y = 178; y < 206; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 178; x < 206; ++x) {
+                const float p = probOut[static_cast<size_t>(y) * static_cast<size_t>(S) + static_cast<size_t>(x)];
+                if (p < minBoldProb) minBoldProb = p;
+                if (fRow[x * 4 + 3] != 255u) ++pinholePx;
+            }
+        }
+        CHECK(minBoldProb >= 0.75f, "WP3 #3A bold internal glyph min prob=%.3f < 0.75", minBoldProb);
+        CHECK(pinholePx == 0, "WP3 #3A bold internal glyph developed %d transparent pinholes", pinholePx);
+
+        // Exterior black surround outside bubble + 12px margin must stay fully transparent (alpha == 0).
+        int32_t blackSurroundBleedPx = 0;
+        for (int32_t y = 0; y < S; ++y) {
+            const uint8_t* fRow = fgOut.rgba + static_cast<size_t>(y) * static_cast<size_t>(fgOut.stride);
+            for (int32_t x = 0; x < S; ++x) {
+                const float dx = static_cast<float>(x - 192) / 106.0f;
+                const float dy = static_cast<float>(y - 192) / 120.0f;
+                if (dx * dx + dy * dy > 1.0f && fRow[x * 4 + 3] > 0u) {
+                    ++blackSurroundBleedPx;
+                }
+            }
+        }
+        CHECK(blackSurroundBleedPx == 0,
+              "WP3 #3A black surround leaked %d non-transparent pixels outside bubble contour",
+              blackSurroundBleedPx);
+    }
+
+    // Case B: Degenerate thin low-fill sieve strip (non-bubble) must be rejected by Stage-3 R5 compactness gate.
+    {
+        TestImage guide;
+        CHECK(guide.init(S, S, 180), "WP3 #3B guide init failed");
+        for (int32_t i = 0; i < static_cast<int32_t>(N); ++i) {
+            probIn[i] = 0.02f;
+            rimIn[i] = 0.02f;
+        }
+        // Thin L-shaped 3px ribbon spanning 160x160 (fillToBox ~ 0.037 << 0.24/0.34, shaved r=3 core == 0).
+        guide.fillRect(112, 112, 160, 3, 252);
+        guide.fillRect(112, 112, 3, 160, 252);
+        for (int32_t x = 112; x < 272; ++x) {
+            for (int32_t y = 112; y < 115; ++y) probIn[y * S + x] = 0.90f;
+        }
+        for (int32_t y = 112; y < 272; ++y) {
+            for (int32_t x = 112; x < 115; ++x) probIn[y * S + x] = 0.90f;
+        }
+        BubbleMaskBoundsC bnd{};
+        const BubbleStatusC st = extractTightBubbleBoundsWithBarrierV4(
+            probIn, rimIn, nullptr, guide.rgba, guide.stride, S, 0u, 2u,
+            113.0f, 113.0f, 0.45f, 4, 1u, 0, 0, S, S, probOut, rimOut, &bnd);
+        CHECK(st == BUBBLE_STATUS_NOT_FOUND,
+              "WP3 #3B degenerate thin ribbon must be rejected by Stage-3 R5 gate, got st=%d",
+              static_cast<int>(st));
+    }
+
+    free(probIn);
+    free(rimIn);
+    free(probOut);
+    free(rimOut);
+    return true;
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -6003,6 +6313,9 @@ int main() {
     runTest("gate2_broken_bubble_no_panel_swallow", testGateBrokenBubbleNoPanelSwallow);
     runTest("gate3_frameless_no_foreign_bar_and_bold_kanji_no_pinhole", testGateFramelessNoForeignBarAndBoldKanjiNoPinhole);
     runTest("v450_rc_weak_activation_ring_hole_fill_cannot_bypass_step5", testV450RcWeakActivationRingHoleFillCannotBypassStep5);
+    runTest("wp3_out_of_page_all_four_edges_prob_zeroing_no_spill", testWp3OutOfPageAllFourEdgesProbZeroingNoSpill);
+    runTest("wp3_grid_384_classic_fallback_downsample_clipping_parity", testWp3Grid384ClassicFallbackDownsampleClippingParity);
+    runTest("wp3_black_surround_bubble_and_bold_internal_glyph_no_pinhole", testWp3BlackSurroundBubbleAndBoldInternalGlyphNoPinhole);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

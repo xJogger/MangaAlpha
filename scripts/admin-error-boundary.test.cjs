@@ -154,6 +154,11 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
   assert.ok(body, '#admin-tab-body must exist');
   assert.equal(body.querySelector('.spinner'), null, '504 failure must clear .spinner (never spin forever)');
   assert.equal(body.innerHTML.includes('spinner'), false, '#admin-tab-body HTML must not retain spinner');
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/.test(body.innerHTML),
+    false,
+    'renderAdmin error card HTML must rely solely on dual-theme CSS variables (zero hardcoded #hex/rgb/rgba)'
+  );
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].kind, 'error');
   assert.match(toasts[0].msg, /request timed out/);
@@ -179,7 +184,7 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
   assert.equal(toasts.length, 0, 'AbortError must not toast');
   assert.equal(dom.byId.get('admin-tab-retry-btn'), undefined, 'AbortError must not mount retry error card');
 
-  // 4. Stale routeSeq / switched tab during in-flight 504 must be silently discarded.
+  // 4. Stale tab switch during in-flight 504 must be silently discarded.
   let rejectInFlight;
   ctx.api = () => new Promise((_, rej) => { rejectInFlight = rej; });
   const pending = ctx.renderAdmin();
@@ -191,13 +196,53 @@ test('admin error boundary: 504 on /admin/api/status clears spinner, shows #admi
   await pending;
   assert.equal(toasts.length, 0, 'stale tab 504 must be silently discarded');
   assert.equal(dom.byId.get('admin-tab-retry-btn'), undefined, 'stale tab 504 must not overwrite active tab');
+
+  // 5. Stale routeSeq increment during in-flight 504 must be silently discarded.
+  ctx.state.adminTab = 'overview';
+  const pendingSeq = ctx.renderAdmin();
+  await new Promise((r) => setTimeout(r, 0));
+  ctx.routeSeq += 1;
+  ctx.state.routeSeq = ctx.routeSeq;
+  rejectInFlight(err504);
+  await pendingSeq;
+  assert.equal(toasts.length, 0, 'stale routeSeq 504 must be silently discarded');
+  assert.equal(dom.byId.get('admin-tab-retry-btn'), undefined, 'stale routeSeq 504 must not mount retry card');
+
+  // 6. Detached #admin-tab-body (!body.isConnected) during in-flight 504 must be silently discarded.
+  const pendingDetached = ctx.renderAdmin();
+  await new Promise((r) => setTimeout(r, 0));
+  dom.byId.get('admin-tab-body').isConnected = false;
+  rejectInFlight(err504);
+  await pendingDetached;
+  assert.equal(toasts.length, 0, 'detached body 504 must be silently discarded');
+  assert.equal(dom.byId.get('admin-tab-retry-btn'), undefined, 'detached body 504 must not mount retry card');
+
+  // 7. Non-overview tab (jobs) throwing inside switch(tab) also hits boundary, mounts #admin-tab-retry-btn, and clicking retry recovers.
+  let jobsAttempts = 0;
+  ctx.location.search = '?tab=jobs';
+  ctx.renderAdminJobs = async (target) => {
+    jobsAttempts += 1;
+    if (jobsAttempts === 1) throw new Error('jobs tab 500 failure');
+    target.innerHTML = '<div class="stat-grid">jobs recovered</div>';
+  };
+  await ctx.renderAdmin();
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].msg, /jobs tab 500 failure/);
+  const jobsRetry = dom.byId.get('admin-tab-retry-btn');
+  assert.ok(jobsRetry && typeof jobsRetry.onclick === 'function', 'jobs tab failure must mount #admin-tab-retry-btn');
+  jobsRetry.onclick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(jobsAttempts, 2, 'clicking #admin-tab-retry-btn must re-run jobs tab');
+  assert.match(dom.byId.get('admin-tab-body').innerHTML, /jobs recovered/);
 });
 
-test('top-level route() catches unexpected page renderer rejections without unhandled rejection', async () => {
+test('top-level route() catches unexpected page renderer rejections without unhandled rejection and #route-retry-btn recovers', async () => {
   const routeSlice = extractSlice('  let routeSeq = 0;', '  route();\n})();');
   const toasts = [];
   const appEl = { innerHTML: '', style: {}, hasAttribute: () => false, removeAttribute() {} };
   const retryButtons = new Map();
+  let renderAttempts = 0;
+  let adminRecovered = false;
 
   const ctx = vm.createContext({
     Object,
@@ -236,6 +281,7 @@ test('top-level route() catches unexpected page renderer rejections without unha
     toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
     renderShell(_nav, html) {
       appEl.innerHTML = html;
+      retryButtons.clear();
       if (html.includes('id="route-retry-btn"')) {
         retryButtons.set('route-retry-btn', { id: 'route-retry-btn', onclick: null });
       }
@@ -245,7 +291,9 @@ test('top-level route() catches unexpected page renderer rejections without unha
       return { claimed: true, authenticated: true, userId: 'u-admin', isAdmin: true, showNsfw: false };
     },
     renderAdmin: async () => {
-      throw new Error('unexpected render boom');
+      renderAttempts += 1;
+      if (renderAttempts === 1) throw new Error('unexpected render boom');
+      adminRecovered = true;
     },
   });
 
@@ -255,7 +303,14 @@ test('top-level route() catches unexpected page renderer rejections without unha
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].kind, 'error');
   assert.match(toasts[0].msg, /unexpected render boom/);
-  assert.ok(retryButtons.has('route-retry-btn'), 'route() catch fallback must render #route-retry-btn');
+  const routeRetryBtn = retryButtons.get('route-retry-btn');
+  assert.ok(routeRetryBtn && typeof routeRetryBtn.onclick === 'function', 'route() catch fallback must render interactive #route-retry-btn');
+
+  // Clicking #route-retry-btn re-invokes route() and recovers cleanly.
+  routeRetryBtn.onclick();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(renderAttempts, 2);
+  assert.equal(adminRecovered, true);
 });
 
 test('renderAdminSettings parses /admin/api/cache entries array and stays compatible with legacy object stub', async () => {

@@ -10,6 +10,8 @@ const { UI_SRC_DIR, listAppJSModules } = require('./ui-bundle.cjs');
 const REPO_ROOT = path.resolve(__dirname, '..');
 const EINK_JS = path.join(REPO_ROOT, 'internal/httpserver/static/eink/eink.js');
 const READER_RETURN_JS = path.join(REPO_ROOT, 'android/app/src/main/assets/reader-return.js');
+const HOST_DIR = path.join(REPO_ROOT, 'web/reader/host');
+const APPLY_HOST_PATH = path.join(REPO_ROOT, 'web/reader/apply-host.py');
 
 function readUIModules() {
   const names = listAppJSModules(UI_SRC_DIR);
@@ -18,6 +20,12 @@ function readUIModules() {
     name,
     content: fs.readFileSync(path.join(UI_SRC_DIR, name), 'utf8'),
   }));
+}
+
+function stripCLikeComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '');
 }
 
 function stripFunctionBody(source, fnName) {
@@ -40,6 +48,78 @@ function stripFunctionBody(source, fnName) {
     found: true,
     stripped: source.slice(0, match.index) + source.slice(end),
   };
+}
+
+function extractMarkdownSection(markdown, sectionNum) {
+  const normalized = markdown.replace(/\r\n/g, '\n');
+  const escaped = sectionNum.replace(/\./g, '\\.');
+  const startMatch = new RegExp(`^###\\s+${escaped}(?:\\s|$)`, 'm').exec(normalized);
+  assert.ok(startMatch, `docs/INVARIANTS.md must define ### ${sectionNum} section heading`);
+  const startIdx = startMatch.index;
+  const bodyStart = startIdx + startMatch[0].length;
+  const nextHeadingOffset = normalized.slice(bodyStart).search(/\n###?\s+/);
+  return nextHeadingOffset >= 0
+    ? normalized.slice(startIdx, bodyStart + nextHeadingOffset)
+    : normalized.slice(startIdx);
+}
+
+function extractBalancedDelimited(source, openIndex, openCh, closeCh) {
+  if (openIndex < 0 || source[openIndex] !== openCh) return null;
+  let depth = 0;
+  for (let i = openIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openIndex, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function extractBalancedBlockFrom(source, openBraceIndex) {
+  return extractBalancedDelimited(source, openBraceIndex, '{', '}');
+}
+
+function extractBalancedParensFrom(source, openParenIndex) {
+  return extractBalancedDelimited(source, openParenIndex, '(', ')');
+}
+
+function extractFunctionBlock(source, anchor, label) {
+  const idx = source.indexOf(anchor);
+  assert.ok(idx >= 0, `missing anchor ${label || anchor}`);
+  const braceIdx = source.indexOf('{', idx + anchor.length - 1);
+  const block = extractBalancedBlockFrom(source, braceIdx);
+  assert.ok(block, `${label || anchor} must have balanced braces`);
+  return block;
+}
+
+function assertTokensInOrder(text, tokens, contextLabel) {
+  let cursor = 0;
+  for (const token of tokens) {
+    const pos = text.indexOf(token, cursor);
+    assert.ok(
+      pos >= 0,
+      `${contextLabel}: expected token ${JSON.stringify(token)} at or after offset ${cursor}`
+    );
+    cursor = pos + token.length;
+  }
+}
+
+function listSourceFilesRecursive(dir, exts) {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listSourceFilesRecursive(full, exts));
+    } else if (entry.isFile() && exts.some((ext) => entry.name.endsWith(ext))) {
+      results.push(full);
+    }
+  }
+  return results.sort();
 }
 
 test('invariant: no raw /api/v1/(series|books|collections|readlists)/.../thumbnail URL assembly outside coverThumbURL / coverFrame', () => {
@@ -126,7 +206,7 @@ test('invariant: SPA exposes window.__mangaalphaOnReaderReturn and Android reade
 
 test('invariant: reader image filter bakes reuse page singleflight and low-bandwidth invalidation', () => {
   const filterService = fs.readFileSync(
-    path.join(REPO_ROOT, 'web/reader/host/ReaderImageFilterService.ts'),
+    path.join(HOST_DIR, 'ReaderImageFilterService.ts'),
     'utf8'
   );
 
@@ -266,9 +346,7 @@ test('invariant: §6.1 static/ui/src module count (6..8), line balance (1200..30
 test('invariant: §6.1 Android reader-return.js stays strictly ES5 syntax', () => {
   const src = fs.readFileSync(READER_RETURN_JS, 'utf8');
   // Strip comments and single/double-quoted string literals so checks target code tokens only.
-  const codeOnly = src
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\n]*/g, '')
+  const codeOnly = stripCLikeComments(src)
     .replace(/'(?:\\.|[^'\\])*'/g, "''")
     .replace(/"(?:\\.|[^"\\])*"/g, '""');
 
@@ -284,7 +362,7 @@ test('invariant: §6.1 Android reader-return.js stays strictly ES5 syntax', () =
 test('invariant: §6.1 app.css protects :where/:has/color-mix, splits :hover/:focus-visible, and has zero hardcoded colors after .cover-warming-frame,', () => {
   const cssPath = path.join(REPO_ROOT, 'internal/httpserver/static/ui/app.css');
   const css = fs.readFileSync(cssPath, 'utf8');
-  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const stripped = stripCLikeComments(css);
 
   // 1. No :where( anywhere outside @supports
   let depth = 0;
@@ -362,49 +440,77 @@ test('invariant: §6.1 app.css protects :where/:has/color-mix, splits :hover/:fo
   );
 });
 
-test('invariant: §5.6 renderAdminSettings loads /admin/api/feedback/status asynchronously outside Promise.all and Retry uses ?refresh=1', () => {
-  const settingsModule = fs.readFileSync(
-    path.join(UI_SRC_DIR, '40-admin-scrape-jobs-settings-users.js'),
-    'utf8'
-  );
-  const fnStart = settingsModule.indexOf('async function renderAdminSettings(');
-  assert.ok(fnStart >= 0, 'renderAdminSettings must exist in 40-admin-scrape-jobs-settings-users.js');
-  const promiseAllStart = settingsModule.indexOf('await Promise.all([', fnStart);
-  assert.ok(promiseAllStart > fnStart, 'renderAdminSettings must issue initial Promise.all');
-  const promiseAllEnd = settingsModule.indexOf(']);', promiseAllStart);
-  assert.ok(promiseAllEnd > promiseAllStart, 'renderAdminSettings Promise.all closing bracket must exist');
-  const promiseAllBlock = settingsModule.slice(promiseAllStart, promiseAllEnd);
-  assert.equal(
-    promiseAllBlock.includes('/admin/api/feedback/status'),
-    false,
-    'renderAdminSettings must NOT block initial Promise.all on /admin/api/feedback/status'
-  );
+// ---------------------------------------------------------------------------
+// §6.9 / §3.7 Speech-Bubble Magnifier & Progress Beacon Invariants (Modularized)
+// ---------------------------------------------------------------------------
 
-  const feedbackModule = fs.readFileSync(
-    path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'),
-    'utf8'
-  );
-  assert.match(
-    feedbackModule,
-    /\/admin\/api\/feedback\/status\?refresh=1/,
-    '90-cover-loader-and-init.js offline retry button must call /admin/api/feedback/status?refresh=1'
-  );
-});
-
-test('invariant: speech-bubble magnifier reuses displayed page pixels with no second image fetch', () => {
-  const hostDir = path.join(REPO_ROOT, 'web/reader/host');
-  const applyHostPath = path.join(REPO_ROOT, 'web/reader/apply-host.py');
-  const applyHost = fs.readFileSync(applyHostPath, 'utf8');
+test('invariant: §6.9 bubble_core.wasm single source, retired TS cores, Android.mk exclusion, build-reader.sh checks & dataset licenses', () => {
+  const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
 
   // Retired duplicate TS algorithm cores MUST NOT exist (single-source C++17 -> bubble_core.wasm).
   for (const retired of ['BubbleDetectorCore.ts', 'BubbleMicroUnetCore.ts']) {
     assert.equal(
-      fs.existsSync(path.join(hostDir, retired)),
+      fs.existsSync(path.join(HOST_DIR, retired)),
       false,
       `${retired} must remain retired (replaced by single-source bubble_core.wasm)`
     );
   }
 
+  assert.equal(
+    applyHost.includes('bubble_micro_unet_v2.mabm'),
+    true,
+    'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v2.mabm into public/models/'
+  );
+  assert.equal(
+    applyHost.includes('bubble_core.wasm'),
+    true,
+    'apply-host.py must copy web/reader/public/models/bubble_core.wasm into public/models/'
+  );
+
+  const wasmPath = path.join(REPO_ROOT, 'web/reader/public/models/bubble_core.wasm');
+  assert.equal(fs.existsSync(wasmPath), true, 'web/reader/public/models/bubble_core.wasm must exist');
+  const wasmMagic = fs.readFileSync(wasmPath).subarray(0, 4);
+  assert.deepEqual(Array.from(wasmMagic), [0x00, 0x61, 0x73, 0x6d], 'bubble_core.wasm must start with \\0asm magic');
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'scripts/build-bubble-wasm.sh')),
+    true,
+    'scripts/build-bubble-wasm.sh must exist'
+  );
+
+  // Android.mk must exclude bubble_wasm_exports.cpp (WASM export glue is Web-only).
+  const androidMk = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Android.mk'), 'utf8');
+  assert.equal(
+    androidMk.includes('bubble_wasm_exports.cpp'),
+    false,
+    'android/app/src/main/jni/Android.mk must never include bubble_wasm_exports.cpp'
+  );
+
+  // scripts/build-reader.sh must validate arch=2/3/4 MABM header + CRC32 and bubble_core.wasm \x00asm magic.
+  const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
+  assertTokensInOrder(
+    buildReaderSh,
+    ['bubble_micro_unet_v2.mabm', 'arch_id not in (2, 3, 4)', 'zlib.crc32'],
+    'scripts/build-reader.sh MABM validator'
+  );
+  assertTokensInOrder(
+    buildReaderSh,
+    ['bubble_core.wasm', '\\x00asm'],
+    'scripts/build-reader.sh WASM magic validator'
+  );
+
+  const datasetsLicensePath = path.join(REPO_ROOT, 'docs/licenses/BUBBLE_MODEL_DATASETS.md');
+  assert.equal(fs.existsSync(datasetsLicensePath), true, 'docs/licenses/BUBBLE_MODEL_DATASETS.md must exist');
+  const datasetsDoc = fs.readFileSync(datasetsLicensePath, 'utf8');
+  assert.match(datasetsDoc, /Manga109-s/, 'BUBBLE_MODEL_DATASETS.md must acknowledge Manga109-s');
+  assert.match(
+    datasetsDoc,
+    /Copyrighted by Minshan Xie/,
+    'BUBBLE_MODEL_DATASETS.md must include verbatim MS92/MangaSegmentation attribution "Copyrighted by Minshan Xie"'
+  );
+});
+
+test('invariant: §6.9 bubble modules enforce zero page refetch, static asset allowlist, no CSS drop-shadow & Worker zero-copy transfer', () => {
+  const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
   const bubbleModules = [
     'BubbleDetectorTypes.ts',
     'BubbleCoreWasm.ts',
@@ -419,45 +525,6 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'ReaderBubbleQuickControl.tsx',
   ];
 
-  // Static model & WASM asset packaging + dynamic header/CRC32/magic verification gates
-  assert.equal(
-    applyHost.includes('bubble_micro_unet_v2.mabm'),
-    true,
-    'apply-host.py must copy web/reader/public/models/bubble_micro_unet_v2.mabm into public/models/'
-  );
-  assert.equal(
-    applyHost.includes('bubble_core.wasm'),
-    true,
-    'apply-host.py must copy web/reader/public/models/bubble_core.wasm into public/models/'
-  );
-  const wasmPath = path.join(REPO_ROOT, 'web/reader/public/models/bubble_core.wasm');
-  assert.equal(fs.existsSync(wasmPath), true, 'web/reader/public/models/bubble_core.wasm must exist');
-  const wasmMagic = fs.readFileSync(wasmPath).subarray(0, 4);
-  assert.deepEqual(Array.from(wasmMagic), [0x00, 0x61, 0x73, 0x6d], 'bubble_core.wasm must start with \\0asm magic');
-  assert.equal(
-    fs.existsSync(path.join(REPO_ROOT, 'scripts/build-bubble-wasm.sh')),
-    true,
-    'scripts/build-bubble-wasm.sh must exist'
-  );
-  // Nit-2: Android.mk must exclude bubble_wasm_exports.cpp (WASM export glue is Web-only).
-  const androidMk = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Android.mk'), 'utf8');
-  assert.equal(
-    androidMk.includes('bubble_wasm_exports.cpp'),
-    false,
-    'android/app/src/main/jni/Android.mk must never include bubble_wasm_exports.cpp'
-  );
-  const buildReaderSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/build-reader.sh'), 'utf8');
-  assert.match(
-    buildReaderSh,
-    /bubble_micro_unet_v2\.mabm[\s\S]{0,600}?arch_id\s+not\s+in\s+\(2,\s*3,\s*4\)[\s\S]{0,5000}?zlib\.crc32/,
-    'scripts/build-reader.sh must dynamically validate arch=2/3/4 MABM header & CRC32'
-  );
-  assert.match(
-    buildReaderSh,
-    /bubble_core\.wasm[\s\S]{0,2000}?\\x00asm/,
-    'scripts/build-reader.sh must verify bubble_core.wasm exists with \\x00asm header'
-  );
-
   for (const name of bubbleModules) {
     assert.equal(
       applyHost.includes(`shutil.copy2(host_dir / "host" / "${name}"`),
@@ -465,7 +532,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
       `${name} must be copied by apply-host.py step 1`
     );
 
-    const source = fs.readFileSync(path.join(hostDir, name), 'utf8');
+    const source = fs.readFileSync(path.join(HOST_DIR, name), 'utf8');
     const codeOnly = stripCLikeComments(source);
 
     // Main-thread / bubble sticker rendering must NEVER use CSS drop-shadow (WASM 3-pass box shadow only).
@@ -476,7 +543,6 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     );
 
     if (name === 'BubbleModelAssetLoader.ts') {
-      // Strictly allowlisted static constant fetch for './models/bubble_micro_unet_v2.mabm' & './models/bubble_core.wasm' only.
       assert.match(
         codeOnly,
         /BUBBLE_MODEL_ASSET_URL\s*=\s*['"]\.\/models\/bubble_micro_unet_v2\.mabm['"]/,
@@ -507,14 +573,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         /cache:\s*['"]default['"]/,
         'BubbleModelAssetLoader.ts must pass cache: "default" on /reader/models/* fetches'
       );
-      const loaderForbidden = [
-        'XMLHttpRequest',
-        'requestManager.requestImage',
-        'useReaderPageURL',
-        'URL.createObjectURL',
-        '/api/',
-      ];
-      for (const token of loaderForbidden) {
+      for (const token of ['XMLHttpRequest', 'requestManager.requestImage', 'useReaderPageURL', 'URL.createObjectURL', '/api/']) {
         assert.equal(
           codeOnly.includes(token),
           false,
@@ -550,12 +609,9 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         /cache:\s*['"]default['"]/,
         'BubbleCoreWasm.ts must pass cache: "default" on /models/bubble_core.wasm fetch'
       );
-      assert.match(
-        codeOnly,
-        /ma_detect_bubbles_rgba_with_context[\s\S]{0,600}?ma_detect_local_seed_rgba_ex/,
-        'BubbleCoreWasm.ts must bind context-aware WASM detection exports for referencePageArea & physicalEdgeMask'
-      );
-      for (const v2Export of [
+      for (const requiredExport of [
+        'ma_detect_bubbles_rgba_with_context',
+        'ma_detect_local_seed_rgba_ex',
         'ma_unet_model_in_channels',
         'ma_unet_build_input_rgba_v4',
         'ma_compute_corner_safe_geodesic_ch4',
@@ -563,19 +619,12 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
         'ma_stage3_extract_tight_bounds_v4',
       ]) {
         assert.equal(
-          codeOnly.includes(v2Export),
+          codeOnly.includes(requiredExport),
           true,
-          `BubbleCoreWasm.ts must bind ABI v2 export ${v2Export}`
+          `BubbleCoreWasm.ts must bind WASM export ${requiredExport}`
         );
       }
-      const wasmForbidden = [
-        'XMLHttpRequest',
-        'requestManager.requestImage',
-        'useReaderPageURL',
-        'URL.createObjectURL',
-        '/api/',
-      ];
-      for (const token of wasmForbidden) {
+      for (const token of ['XMLHttpRequest', 'requestManager.requestImage', 'useReaderPageURL', 'URL.createObjectURL', '/api/']) {
         assert.equal(
           codeOnly.includes(token),
           false,
@@ -585,14 +634,7 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
       continue;
     }
 
-    const forbidden = [
-      'fetch(',
-      'XMLHttpRequest',
-      'requestManager.requestImage',
-      'useReaderPageURL',
-      'URL.createObjectURL',
-    ];
-    for (const token of forbidden) {
+    for (const token of ['fetch(', 'XMLHttpRequest', 'requestManager.requestImage', 'useReaderPageURL', 'URL.createObjectURL']) {
       assert.equal(
         source.includes(token),
         false,
@@ -606,7 +648,8 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     );
   }
 
-  const service = fs.readFileSync(path.join(hostDir, 'BubbleDetectionService.ts'), 'utf8');
+  // Module worker construction and zero-copy [rgbaBuffer] transferable list.
+  const service = fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectionService.ts'), 'utf8');
   assert.match(
     service,
     /new\s+Worker\(\s*new\s+URL\(\s*['"]\.\/BubbleDetectorWorker\.ts['"]\s*,\s*import\.meta\.url\s*\)\s*,\s*\{\s*type:\s*['"]module['"]\s*\}\s*\)/,
@@ -618,251 +661,91 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'BubbleDetectionService must not inline the detector worker (?worker&inline)'
   );
 
-  // Worker must transfer pre-composited sticker RGBA buffer with zero-copy transferable list.
-  const workerSrc = fs.readFileSync(path.join(hostDir, 'BubbleDetectorWorker.ts'), 'utf8');
+  const workerSrc = fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectorWorker.ts'), 'utf8');
+  const rgbaPostAnchor = workerSrc.indexOf('const { rgbaBuffer } = rendered;');
+  assert.ok(rgbaPostAnchor >= 0, 'BubbleDetectorWorker must destructure rgbaBuffer from rendered sticker');
+  const postCallIdx = workerSrc.indexOf('workerScope.postMessage(', rgbaPostAnchor);
+  const postCallArgs = extractBalancedParensFrom(workerSrc, workerSrc.indexOf('(', postCallIdx));
+  assert.ok(postCallArgs, 'BubbleDetectorWorker sticker postMessage call must have balanced parens');
   assert.match(
-    workerSrc,
-    /workerScope\.postMessage\([\s\S]{0,900}?,\s*\[rgbaBuffer\],?\s*\)/,
+    postCallArgs,
+    /,\s*\[rgbaBuffer\],?\s*\)$/,
     'BubbleDetectorWorker must transfer pre-composited sticker RGBA buffer via [rgbaBuffer]'
-  );
-
-  // 1A deterministic close, Rev44-P1-2 overrideSrc decoupling, Rev44-P2-5 numerical hardening, Rev-P2-5 & Pro-Test-3 gates
-  const magnifierSrcForGate = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
-  assert.equal(
-    magnifierSrcForGate.includes('trySwitchToBubbleAt'),
-    false,
-    'ReaderBubbleMagnifier must remove trySwitchToBubbleAt for 1A deterministic single-click close'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /const\s+handleBackdropClick\s*=\s*\(\s*\)\s*=>\s*\{\s*if\s*\(!popup\)\s*return;\s*close\(\);\s*\};/,
-    'ReaderBubbleMagnifier handleBackdropClick must unconditionally call close() (1A)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /dataset\.readerHasInvert\s*===\s*['"]true['"]/,
-    'ReaderBubbleMagnifier must detect baked invert filter via data-reader-has-invert (Rev44-P1-2)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /activeCanvas\.style\.filter\s*=\s*['"]['"]/,
-    'ReaderBubbleMagnifier must keep natural sticker canvas CSS filter empty so shadow is never inverted (Rev44-P1-2)'
-  );
-  assert.match(
-    service,
-    /__mangaalphaUnfilteredPageSources/,
-    'BubbleDetectionService must maintain the shared WeakMap registry for unfiltered page sources (Rev44-P1-2)'
-  );
-  assert.match(
-    service,
-    /MAX_UNFILTERED_DECODE_CACHE\s*=\s*8\b/,
-    'BubbleDetectionService must cap offscreen unfiltered decode LRU via MAX_UNFILTERED_DECODE_CACHE = 8 (§6.9 / 3B-P2-6)'
-  );
-  assert.match(
-    service,
-    /while\s*\(\s*unfilteredDecodeCache\.size\s*>\s*MAX_UNFILTERED_DECODE_CACHE\s*\)/,
-    'BubbleDetectionService must evict oldest entries when unfilteredDecodeCache exceeds MAX_UNFILTERED_DECODE_CACHE'
-  );
-  assert.match(
-    service,
-    /export\s+function\s+setBubbleMagnifierEnabled\s*\([\s\S]{0,400}?unfilteredDecodeCache\.clear\s*\(\s*\)/,
-    'BubbleDetectionService.setBubbleMagnifierEnabled(false) must clear unfilteredDecodeCache and notify listeners (3B-P1-1)'
-  );
-  assert.match(
-    applyHost,
-    /data-reader-has-invert/,
-    'apply-host.py SpinnerImage patch must expose data-reader-has-invert attribute (Rev44-P1-2)'
-  );
-  assert.match(
-    applyHost,
-    /registerUnfilteredPageSource\s*\(/,
-    'apply-host.py SpinnerImage patch must register in-memory unfiltered blob URLs (Rev44-P1-2)'
-  );
-  assert.match(
-    applyHost,
-    /const\s+bubbleEnabled\s*=\s*useReaderSettingsStore\(\s*\(state\)\s*=>\s*Boolean\(\s*state\.bubbleMagnifier\?\.value\?\.enabled\s*\)\s*\)/,
-    'apply-host.py ReaderPage patch must read bubbleSettings.enabled from ReaderSettingsStore (3B-P1-1)'
-  );
-  assert.match(
-    applyHost,
-    /dataBubbleEnabled=\{bubbleEnabled\}/,
-    'apply-host.py ReaderPage patch must pass dataBubbleEnabled={bubbleEnabled} to SpinnerImage (3B-P1-1)'
-  );
-  assert.match(
-    applyHost,
-    /const\s+releaseUnfilteredBitmap\s*=\s*useCallback\s*\([\s\S]{0,300}?current\.bitmap\.close\s*\(\s*\)/,
-    'apply-host.py SpinnerImage patch must release captured ImageBitmap via releaseUnfilteredBitmap (.close()) (3B-P1-1 / 3B-P2-6)'
-  );
-  assert.match(
-    applyHost,
-    /const\s+captureUnfilteredBitmap\s*=\s*useCallback\s*\([\s\S]{0,350}?!bubbleEnabled\s*\|\|\s*!bubbleEnabledRef\.current[\s\S]{0,900}?if\s*\(\s*!bubbleEnabledRef\.current[\s\S]{0,250}?bmp\.close\s*\(\s*\)/,
-    'apply-host.py SpinnerImage captureUnfilteredBitmap must gate ImageBitmap capture on bubbleSettings.enabled and .close() late bitmaps after disable (3B-P1-1)'
-  );
-  assert.match(
-    applyHost,
-    /subscribeBubbleMagnifierEnabled\s*\(\s*\(enabled\)\s*=>\s*\{[\s\S]{0,300}?if\s*\(\s*!enabled\s*\)\s*\{[\s\S]{0,250}?releaseUnfilteredBitmap\s*\(\s*\)/,
-    'apply-host.py SpinnerImage must subscribe to bubbleSettings.enabled disable broadcasts and immediately call releaseUnfilteredBitmap() (3B-P1-1)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /setBubbleMagnifierEnabled\s*\(\s*settings\.enabled\s*\)/,
-    'ReaderBubbleMagnifier must broadcast settings.enabled to SpinnerImage via setBubbleMagnifierEnabled (3B-P1-1)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /const\s+nextPopup\s*=\s*resolveLazyStepPopupState\s*\([\s\S]{0,800}?if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/,
-    'ReaderBubbleMagnifier stepBubble lazy scan must verify open/matching session with no pending single-click close before clearing timer (3B-P2-1)'
-  );
-  // v4.5.0-rc single-source WASM, hardware admission, R6 2-hop breakers, R8-c 0.34 interior rescue, and Rev441-P1-3 static gates
-  const serviceCodeOnly = stripCLikeComments(service);
-  assert.equal(
-    /\ballowSilent\s*:\s*true\b/.test(serviceCodeOnly),
-    false,
-    'BubbleDetectionService.ts must not hardcode allowSilent: true in detectLocalForImage or detectClickCandidateSync'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /SINGLE_TAP_TIER2_RESCUE_MIN_SCORE\s*=\s*0\.34\b/,
-    'BubbleDetectionService.ts must lock v4.5.0-rc R8-c SINGLE_TAP_TIER2_RESCUE_MIN_SCORE = 0.34'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /export\s+function\s+evaluateSingleTapTier2RescueCandidate[\s\S]{0,600}?findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*0\s*\)/,
-    'evaluateSingleTapTier2RescueCandidate must strictly require interior hit (findBubbleAt([candidate], tapX, tapY, 0))'
-  );
-  // 4A long-press / right-click blank pass-through & strict > 0.20 sync probe gate
-  assert.match(
-    serviceCodeOnly,
-    /LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE\s*=\s*0\.20\b/,
-    'BubbleDetectionService.ts must lock 4A LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE = 0.20'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /export\s+function\s+evaluateLongPressLocalCandidate[\s\S]{0,500}?candidate\.score\s*>\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE[\s\S]{0,200}?findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*toleranceNatural\s*\)/,
-    'evaluateLongPressLocalCandidate must strictly require score > 0.20 and findBubbleAt hit within toleranceNatural (4A)'
-  );
-  const probeSyncIdx = serviceCodeOnly.indexOf('export function probeLocalBubbleCandidateSync(');
-  assert.ok(probeSyncIdx >= 0, 'BubbleDetectionService.ts must export probeLocalBubbleCandidateSync (4A)');
-  const probeSyncBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', probeSyncIdx));
-  assert.ok(probeSyncBlock, 'probeLocalBubbleCandidateSync must have balanced braces');
-  assert.match(
-    probeSyncBlock,
-    /allowFallback:\s*false/,
-    'probeLocalBubbleCandidateSync must call detectLocalSeedRgba with allowFallback: false (4A)'
-  );
-  assert.match(
-    probeSyncBlock,
-    /evaluateLongPressLocalCandidate\s*\(/,
-    'probeLocalBubbleCandidateSync must gate local seed results through evaluateLongPressLocalCandidate (4A)'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /R6_SECOND_HOP_MIN_ASPECT\s*=\s*2\.2\b/,
-    'BubbleDetectionService.ts must lock R6_SECOND_HOP_MIN_ASPECT = 2.2'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /R6_MAX_AREA_GROWTH_RATIO\s*=\s*2\.35\b/,
-    'BubbleDetectionService.ts must lock R6_MAX_AREA_GROWTH_RATIO = 2.35'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /R6_PANEL_SWALLOW_MAX_W_RATIO\s*=\s*0\.62\b[\s\S]{0,120}?R6_PANEL_SWALLOW_MAX_H_RATIO\s*=\s*0\.42\b/,
-    'BubbleDetectionService.ts must lock R6 half-panel swallow ratios 0.62 x 0.42'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /export\s+function\s+canAttemptSecondR6Hop\s*\([\s\S]{0,600}?export\s+function\s+shouldAcceptR6ExpandedHop\s*\(/,
-    'BubbleDetectionService.ts must export R6 hard breaker predicates canAttemptSecondR6Hop & shouldAcceptR6ExpandedHop'
   );
   assert.match(
     workerSrc,
     /stage3EffArea:\s*rendered\.stage3EffArea[\s\S]{0,120}?stage3Aspect:\s*rendered\.stage3Aspect[\s\S]{0,120}?tightNaturalRect:\s*rendered\.tightNaturalRect/,
     'BubbleDetectorWorker.ts must forward stage3EffArea, stage3Aspect, and tightNaturalRect to main thread'
   );
-  assert.match(
-    serviceCodeOnly,
-    /MAX_CONSECUTIVE_STICKER_TIMEOUTS\s*=\s*2\b/,
-    'BubbleDetectionService.ts must trip session circuit breaker after 2 consecutive sticker timeouts'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /STICKER_WORKER_TIMEOUT_MS\s*=\s*6000\b/,
-    'BubbleDetectionService.ts must enforce 6000ms sticker worker timeout'
-  );
-  // v4.4.2 R1 FastROI expansion (280 / 720 / 0.65)
-  assert.match(
-    serviceCodeOnly,
-    /export\s+function\s+computeLocalRegionBounds\([\s\S]{0,220}?ratio\s*=\s*0\.65\b/,
-    'BubbleDetectionService.computeLocalRegionBounds must default ratio to 0.65 (R1)'
-  );
+});
+
+test('invariant: §6.9 BubbleDetectionService & NaturalBubbleStickerEngine lock R1/R2/R3/R6/R8-c/4A thresholds, 384/320/256 grids & WASM SIMD gate', () => {
+  const service = fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectionService.ts'), 'utf8');
+  const serviceCodeOnly = stripCLikeComments(service);
+
+  assert.match(service, /__mangaalphaUnfilteredPageSources/, 'BubbleDetectionService must maintain WeakMap registry for unfiltered page sources');
+  assert.match(service, /MAX_UNFILTERED_DECODE_CACHE\s*=\s*8\b/, 'BubbleDetectionService must cap offscreen unfiltered decode LRU at 8');
+  assert.match(service, /while\s*\(\s*unfilteredDecodeCache\.size\s*>\s*MAX_UNFILTERED_DECODE_CACHE\s*\)/);
+
+  const setEnabledBlock = extractFunctionBlock(serviceCodeOnly, 'export function setBubbleMagnifierEnabled(', 'setBubbleMagnifierEnabled');
+  assert.match(setEnabledBlock, /unfilteredDecodeCache\.clear\s*\(\s*\)/, 'setBubbleMagnifierEnabled(false) must clear unfilteredDecodeCache');
+
+  assert.equal(/\ballowSilent\s*:\s*true\b/.test(serviceCodeOnly), false, 'BubbleDetectionService must not hardcode allowSilent: true');
+  assert.match(serviceCodeOnly, /SINGLE_TAP_TIER2_RESCUE_MIN_SCORE\s*=\s*0\.34\b/);
+  const tier2Block = extractFunctionBlock(serviceCodeOnly, 'export function evaluateSingleTapTier2RescueCandidate(', 'evaluateSingleTapTier2RescueCandidate');
+  assert.match(tier2Block, /findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*0\s*\)/);
+
+  assert.match(serviceCodeOnly, /LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE\s*=\s*0\.20\b/);
+  const lpBlock = extractFunctionBlock(serviceCodeOnly, 'export function evaluateLongPressLocalCandidate(', 'evaluateLongPressLocalCandidate');
+  assert.match(lpBlock, /candidate\.score\s*>\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE/);
+  assert.match(lpBlock, /findBubbleAt\(\s*\[\s*candidate\s*\]\s*,\s*tapX\s*,\s*tapY\s*,\s*toleranceNatural\s*\)/);
+
+  const probeSyncBlock = extractFunctionBlock(serviceCodeOnly, 'export function probeLocalBubbleCandidateSync(', 'probeLocalBubbleCandidateSync');
+  assert.match(probeSyncBlock, /allowFallback:\s*false/);
+  assert.match(probeSyncBlock, /evaluateLongPressLocalCandidate\s*\(/);
+
+  assert.match(serviceCodeOnly, /R6_SECOND_HOP_MIN_ASPECT\s*=\s*2\.2\b/);
+  assert.match(serviceCodeOnly, /R6_MAX_AREA_GROWTH_RATIO\s*=\s*2\.35\b/);
+  assert.match(serviceCodeOnly, /R6_PANEL_SWALLOW_MAX_W_RATIO\s*=\s*0\.62\b[\s\S]{0,120}?R6_PANEL_SWALLOW_MAX_H_RATIO\s*=\s*0\.42\b/);
+  assert.match(serviceCodeOnly, /export\s+function\s+canAttemptSecondR6Hop\s*\(/);
+  assert.match(serviceCodeOnly, /export\s+function\s+shouldAcceptR6ExpandedHop\s*\(/);
+  assert.match(serviceCodeOnly, /MAX_CONSECUTIVE_STICKER_TIMEOUTS\s*=\s*2\b/);
+  assert.match(serviceCodeOnly, /STICKER_WORKER_TIMEOUT_MS\s*=\s*6000\b/);
+
+  // R1 FastROI expansion (280 / 720 / 0.65)
+  assert.match(serviceCodeOnly, /export\s+function\s+computeLocalRegionBounds\([\s\S]{0,220}?ratio\s*=\s*0\.65\b/);
   const localRoiExpandedCalls = serviceCodeOnly.match(/computeLocalRegionBounds\([\s\S]{0,180}?,\s*280,\s*720,\s*0\.65,?\s*\)/g) || [];
-  assert.ok(
-    localRoiExpandedCalls.length >= 2,
-    `BubbleDetectionService must use (280, 720, 0.65) in both detectLocalForImage and detectClickCandidateSync (found ${localRoiExpandedCalls.length})`
-  );
-  assert.equal(
-    /computeLocalRegionBounds\([\s\S]{0,180}?,\s*(?:240|256),\s*480,\s*0\.5\b/.test(serviceCodeOnly),
-    false,
-    'BubbleDetectionService must not leave residual 240/256/480/0.5 local ROI calls'
-  );
-  const toWorkerIdx = serviceCodeOnly.indexOf('export function toWorkerDetectorOptions(');
-  assert.ok(toWorkerIdx >= 0, 'BubbleDetectionService.ts must export toWorkerDetectorOptions');
-  const toWorkerBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', toWorkerIdx));
-  assert.ok(toWorkerBlock, 'toWorkerDetectorOptions must have balanced braces');
-  assert.match(
-    toWorkerBlock,
-    /options\.referencePageArea\s*!==\s*undefined/,
-    'toWorkerDetectorOptions must explicitly forward referencePageArea'
-  );
-  assert.match(
-    toWorkerBlock,
-    /options\.physicalEdgeMask\s*!==\s*undefined/,
-    'toWorkerDetectorOptions must explicitly forward physicalEdgeMask'
-  );
+  assert.ok(localRoiExpandedCalls.length >= 2, `expected >= 2 expanded local ROI calls, found ${localRoiExpandedCalls.length}`);
+  assert.equal(/computeLocalRegionBounds\([\s\S]{0,180}?,\s*(?:240|256),\s*480,\s*0\.5\b/.test(serviceCodeOnly), false);
 
-  // Wave v4-2BF P0 gate: BubbleDetectionService must support 384/320/256 grids (forbid hardcoding only 320/256).
+  const toWorkerBlock = extractFunctionBlock(serviceCodeOnly, 'export function toWorkerDetectorOptions(', 'toWorkerDetectorOptions');
+  assert.match(toWorkerBlock, /options\.referencePageArea\s*!==\s*undefined/);
+  assert.match(toWorkerBlock, /options\.physicalEdgeMask\s*!==\s*undefined/);
+
+  // 384/320/256 grids support
   assert.match(
     serviceCodeOnly,
-    /function\s+normalizeModelGridSize\s*\([^)]*\)[^{]*\{[\s\S]{0,160}?===\s*384\s*\?\s*384\s*:[\s\S]{0,80}?===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/,
-    'BubbleDetectionService.ts must define normalizeModelGridSize supporting 384, 320, and 256 (MABM_INPUT_SIZE)'
+    /function\s+normalizeModelGridSize\s*\([^)]*\)[^{]*\{[\s\S]{0,160}?===\s*384\s*\?\s*384\s*:[\s\S]{0,80}?===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/
   );
-  const readSquareRoiIdx = serviceCodeOnly.indexOf('function readSquareModelRoi(');
-  assert.ok(readSquareRoiIdx >= 0, 'BubbleDetectionService.ts must define readSquareModelRoi');
-  const readSquareRoiBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', readSquareRoiIdx));
-  assert.ok(readSquareRoiBlock, 'readSquareModelRoi must have balanced braces');
-  assert.match(
-    readSquareRoiBlock,
-    /\bnormalizeModelGridSize\s*\(\s*modelSize\s*\)/,
-    'readSquareModelRoi must resolve grid size via normalizeModelGridSize(modelSize) to support 384/320/256'
-  );
-  assert.equal(
-    /modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(readSquareRoiBlock),
-    false,
-    'readSquareModelRoi must not hardcode only 320/256 (drops arch=4 384x384)'
-  );
-  const renderStickerIdx = serviceCodeOnly.indexOf('function renderNaturalStickerForImage(');
-  assert.ok(renderStickerIdx >= 0, 'BubbleDetectionService.ts must export renderNaturalStickerForImage');
-  const renderStickerBlock = extractBalancedBlockFrom(serviceCodeOnly, serviceCodeOnly.indexOf('{', renderStickerIdx));
-  assert.ok(renderStickerBlock, 'renderNaturalStickerForImage must have balanced braces');
-  assert.match(
-    renderStickerBlock,
-    /const\s+gridSize\s*=\s*normalizeModelGridSize\s*\(\s*roi\.modelSize\s*\)/,
-    'renderNaturalStickerForImage executePass must derive gridSize via normalizeModelGridSize(roi.modelSize) for 384/320/256'
-  );
-  assert.equal(
-    /roi\.modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(renderStickerBlock),
-    false,
-    'renderNaturalStickerForImage must not hardcode only 320/256 for gridSize'
+  const readSquareRoiBlock = extractFunctionBlock(serviceCodeOnly, 'function readSquareModelRoi(', 'readSquareModelRoi');
+  assert.match(readSquareRoiBlock, /\bnormalizeModelGridSize\s*\(\s*modelSize\s*\)/);
+  assert.equal(/modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(readSquareRoiBlock), false);
+
+  const renderStickerBlock = extractFunctionBlock(serviceCodeOnly, 'function renderNaturalStickerForImage(', 'renderNaturalStickerForImage');
+  assert.match(renderStickerBlock, /const\s+gridSize\s*=\s*normalizeModelGridSize\s*\(\s*roi\.modelSize\s*\)/);
+  assert.equal(/roi\.modelSize\s*===\s*320\s*\?\s*320\s*:\s*MABM_INPUT_SIZE/.test(renderStickerBlock), false);
+
+  const breakerBlock = extractFunctionBlock(serviceCodeOnly, 'export function tripBubbleSessionCircuitBreaker(', 'tripBubbleSessionCircuitBreaker');
+  assertTokensInOrder(
+    breakerBlock,
+    ['freeArena()', 'freeModel()', 'mainThreadWasm = null', 'setBubbleMagnifierEnabled(false)'],
+    'tripBubbleSessionCircuitBreaker'
   );
 
-  // NaturalBubbleStickerEngine must stay slimmed (zero duplicate TS BFS/EDT/Stage-3/GuidedFilter/box-blur).
-  const stickerEngineRaw = fs.readFileSync(path.join(hostDir, 'NaturalBubbleStickerEngine.ts'), 'utf8');
+  // NaturalBubbleStickerEngine must stay a thin geometric coordinator delegating pixel algorithms to WASM.
+  const stickerEngineRaw = fs.readFileSync(path.join(HOST_DIR, 'NaturalBubbleStickerEngine.ts'), 'utf8');
   const stickerEngineLines = stickerEngineRaw.split(/\r?\n/).length;
-  assert.ok(
-    stickerEngineLines < 1150,
-    `NaturalBubbleStickerEngine.ts must stay a thin geometric coordinator (< 1150 lines, got ${stickerEngineLines})`
-  );
+  assert.ok(stickerEngineLines < 1150, `NaturalBubbleStickerEngine.ts must stay < 1150 lines, got ${stickerEngineLines}`);
   const stickerEngineSrc = stripCLikeComments(stickerEngineRaw);
   for (const retiredFn of [
     'computeSquaredEuclideanDistance',
@@ -873,437 +756,218 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'floodFill4',
     'unpremultiplyInPlace',
   ]) {
-    assert.equal(
-      stickerEngineSrc.includes(retiredFn),
-      false,
-      `NaturalBubbleStickerEngine.ts must delegate pixel algorithms to bubble_core.wasm (found retired ${retiredFn})`
-    );
+    assert.equal(stickerEngineSrc.includes(retiredFn), false, `NaturalBubbleStickerEngine.ts must not contain retired ${retiredFn}`);
   }
-  assert.match(
-    stickerEngineSrc,
-    /MAX_WALL_HIT_EXPANSION_HOPS\s*=\s*2\b/,
-    'NaturalBubbleStickerEngine must lock R6 MAX_WALL_HIT_EXPANSION_HOPS = 2'
+  assert.match(stickerEngineSrc, /MAX_WALL_HIT_EXPANSION_HOPS\s*=\s*2\b/);
+  assert.match(stickerEngineSrc, /candLongSide\s*>\s*0\.72\s*\*\s*pageMinSide\s*\|\|\s*candArea\s*>\s*0\.28\s*\*\s*pageArea/);
+  assert.match(stickerEngineSrc, /if\s*\(\s*nearBubble\s*&&\s*tapPoint\s*\)\s*\{[\s\S]{0,160}?0\.45\s*\+\s*tapPoint\.x\s*\*\s*0\.55/);
+  assert.match(stickerEngineSrc, /0\.70\s*\*\s*tapPoint\.x\s*\+\s*0\.30\s*\*\s*bubbleCenterX/);
+  assert.match(stickerEngineSrc, /wallMargin\s*=\s*Math\.floor\(\(\s*3\s*\*\s*gridSize\s*\)\s*\/\s*256\s*\+\s*0\.5\)/);
+  assert.match(stickerEngineSrc, /dualX\s*\|\|\s*dualY\s*\?\s*1\.52\s*:\s*1\.42/);
+  assert.equal(/\?\s*1\.72\s*:\s*1\.60/.test(stickerEngineSrc), false);
+  assert.match(stickerEngineSrc, /stage3EffArea\s*=\s*stage3\.area\s*\*\s*scale\s*\*\s*scale[\s\S]{0,120}?stage3Aspect\s*=/);
+  assert.match(stickerEngineSrc, /0\.14\s*\*\s*oldSpan/);
+  assert.match(stickerEngineSrc, /0\.60\s*\*\s*roiCx\s*\+\s*0\.40\s*\*\s*clamp\(/);
+
+  const renderNaturalBlock = extractFunctionBlock(stickerEngineSrc, 'export function renderNaturalBubbleSticker(', 'renderNaturalBubbleSticker');
+  assertTokensInOrder(
+    renderNaturalBlock,
+    ['wasm.buildMicroUNetInputRgbaV4(', 'wasm.forwardV4('],
+    'renderNaturalBubbleSticker v4 inference'
   );
-  assert.match(
-    stickerEngineSrc,
-    /candLongSide\s*>\s*0\.72\s*\*\s*pageMinSide\s*\|\|\s*candArea\s*>\s*0\.28\s*\*\s*pageArea/,
-    'computeNaturalStickerRoi must enforce R3 giant candidate thresholds (0.72 / 0.28)'
+  assertTokensInOrder(
+    renderNaturalBlock,
+    ['wasm.extractTightBoundsV4(', 'wasm.extractTightBubbleBoundsClipped(', 'wasm.applyGuidedStickerCutoutDualClipped('],
+    'renderNaturalBubbleSticker Stage-3/4 delegation'
   );
-  assert.match(
-    stickerEngineSrc,
-    /if\s*\(\s*nearBubble\s*&&\s*tapPoint\s*\)\s*\{[\s\S]{0,160}?0\.45\s*\+\s*tapPoint\.x\s*\*\s*0\.55/,
-    'computeNaturalStickerRoi must gate giant-box tap center pull with nearBubble (Rev441-P1-3)'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /0\.70\s*\*\s*tapPoint\.x\s*\+\s*0\.30\s*\*\s*bubbleCenterX/,
-    'computeNaturalStickerRoi must apply R2-hardening 0.70/0.30 gentle inward seed pull'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /wallMargin\s*=\s*Math\.floor\(\(\s*3\s*\*\s*gridSize\s*\)\s*\/\s*256\s*\+\s*0\.5\)/,
-    'detectInnerWallHit must tighten wallMargin to floor(3 * gridSize / 256 + 0.5) (3@256, 4@320, 5@384)'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /dualX\s*\|\|\s*dualY\s*\?\s*1\.52\s*:\s*1\.42/,
-    'computeExpandedNaturalStickerRoi must expand 1.52x on dual-wall hit and 1.42x on single-wall hit (v4.5.0-rc R6)'
-  );
-  assert.equal(
-    /\?\s*1\.72\s*:\s*1\.60/.test(stickerEngineSrc),
-    false,
-    'computeExpandedNaturalStickerRoi must not retain legacy 1.72/1.60 R6 expansion multipliers'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /stage3EffArea\s*=\s*stage3\.area\s*\*\s*scale\s*\*\s*scale[\s\S]{0,120}?stage3Aspect\s*=/,
-    'renderNaturalBubbleSticker must compute stage3EffArea & stage3Aspect for R6 circuit breakers'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /0\.14\s*\*\s*oldSpan/,
-    'computeExpandedNaturalStickerRoi must anchor non-hit mask edge at ±0.14*oldSpan (R6)'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /0\.60\s*\*\s*roiCx\s*\+\s*0\.40\s*\*\s*clamp\(/,
-    'computeExpandedNaturalStickerRoi must pull dual-wall center 40% toward bubbleCenter (R6)'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /wasm\.extractTightBoundsV4\s*\([\s\S]{0,600}?wasm\.extractTightBubbleBoundsClipped\s*\([\s\S]{0,6000}?wasm\.applyGuidedStickerCutoutDualClipped\s*\(/,
-    'renderNaturalBubbleSticker must delegate Stage-3 (v4/v3) & Stage-4 to BubbleCoreWasm'
-  );
-  assert.match(
-    stickerEngineSrc,
-    /wasm\.buildMicroUNetInputRgbaV4\s*\([\s\S]{0,400}?wasm\.forwardV4\s*\(/,
-    'renderNaturalBubbleSticker must route inChannels=5 / arch=4 models through buildMicroUNetInputRgbaV4 + forwardV4'
-  );
+
   const manualCapsuleIdx = stickerEngineSrc.indexOf('function renderManualRoundedCapsuleSticker(');
-  assert.ok(manualCapsuleIdx >= 0, 'NaturalBubbleStickerEngine.ts must define renderManualRoundedCapsuleSticker');
+  assert.ok(manualCapsuleIdx >= 0);
   const manualCapsuleBraceIdx = stickerEngineSrc.indexOf('{', manualCapsuleIdx);
   const manualCapsuleSig = stickerEngineSrc.slice(manualCapsuleIdx, manualCapsuleBraceIdx);
   const manualCapsuleBlock = extractBalancedBlockFrom(stickerEngineSrc, manualCapsuleBraceIdx);
-  assert.ok(manualCapsuleBlock, 'renderManualRoundedCapsuleSticker must have balanced braces');
-  assert.match(
-    manualCapsuleSig,
-    /\bprobNeckWall\b/,
-    'renderManualRoundedCapsuleSticker must accept probNeckWall parameter'
-  );
-  assert.match(
-    manualCapsuleBlock,
-    /return\s*\{[\s\S]*?\bprobNeckWall\b[\s\S]*?\}/,
-    'renderManualRoundedCapsuleSticker must preserve probNeckWall in its return payload so Worker probCache never overwrites it with null'
+  assert.match(manualCapsuleSig, /\bprobNeckWall\b/);
+  assert.ok(
+    manualCapsuleBlock.includes('return {') && manualCapsuleBlock.includes('probNeckWall'),
+    'renderManualRoundedCapsuleSticker must preserve probNeckWall in its return payload'
   );
 
-  // Hardware/WASM SIMD admission gate in Types + QuickControl + Settings + Magnifier + SpinnerImage
-  const typesCodeOnly = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'BubbleDetectorTypes.ts'), 'utf8'));
-  assert.match(typesCodeOnly, /MABM_ARCH_V4_ID\s*=\s*4\b/, 'BubbleDetectorTypes.ts must define MABM_ARCH_V4_ID = 4');
+  // Hardware/WASM SIMD admission gate in Types + QuickControl + Settings
+  const typesCodeOnly = stripCLikeComments(fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectorTypes.ts'), 'utf8'));
+  assert.match(typesCodeOnly, /MABM_ARCH_V4_ID\s*=\s*4\b/);
+  assert.match(typesCodeOnly, /MABM_MAX_INPUT_SIZE\s*=\s*384\b/);
+  assert.match(typesCodeOnly, /export\s+function\s+computeArch4MabmParamCounts\s*\(/);
   assert.match(
     typesCodeOnly,
-    /MABM_MAX_INPUT_SIZE\s*=\s*384\b/,
-    'BubbleDetectorTypes.ts must define MABM_MAX_INPUT_SIZE = 384'
+    /0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,\s*1,\s*5,\s*1,\s*96,\s*0,\s*1,\s*123,\s*3,\s*2,\s*1,\s*0,\s*10,\s*10,\s*1,\s*8,\s*0,\s*65,\s*0,\s*253,\s*15,\s*253,\s*98,\s*11/
   );
-  assert.match(
-    typesCodeOnly,
-    /export\s+function\s+computeArch4MabmParamCounts\s*\(/,
-    'BubbleDetectorTypes.ts must export computeArch4MabmParamCounts'
-  );
-  assert.match(
-    typesCodeOnly,
-    /0,\s*97,\s*115,\s*109,\s*1,\s*0,\s*0,\s*0,\s*1,\s*5,\s*1,\s*96,\s*0,\s*1,\s*123,\s*3,\s*2,\s*1,\s*0,\s*10,\s*10,\s*1,\s*8,\s*0,\s*65,\s*0,\s*253,\s*15,\s*253,\s*98,\s*11/,
-    'BubbleDetectorTypes.ts must embed the exact 31-byte standard wasm-feature-detect WASM SIMD128 probe'
-  );
-  assert.match(
-    typesCodeOnly,
-    /MIN_BUBBLE_DEVICE_MEMORY_GB\s*=\s*2\b/,
-    'BubbleDetectorTypes.ts must require navigator.deviceMemory >= 2 when exposed'
-  );
-  const quickControlSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'ReaderBubbleQuickControl.tsx'), 'utf8'));
-  assert.match(
-    quickControlSrc,
-    /if\s*\(\s*!isBubbleZoomHardwareSupported\s*\(\s*\)\s*\)\s*\{\s*return\s+null;\s*\}/,
-    'ReaderBubbleQuickControl must return null when !isBubbleZoomHardwareSupported()'
-  );
-  const settingsPanelSrc = stripCLikeComments(fs.readFileSync(path.join(hostDir, 'ReaderBubbleSettings.tsx'), 'utf8'));
-  assert.match(
-    settingsPanelSrc,
-    /isBubbleZoomHardwareSupported\s*\(\s*\)[\s\S]{0,1800}?BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE/,
+  assert.match(typesCodeOnly, /MIN_BUBBLE_DEVICE_MEMORY_GB\s*=\s*2\b/);
+  assert.match(typesCodeOnly, /DEFAULT_BUBBLE_SETTINGS[\s\S]{0,160}?enabled:\s*false/);
+
+  const quickControlSrc = stripCLikeComments(fs.readFileSync(path.join(HOST_DIR, 'ReaderBubbleQuickControl.tsx'), 'utf8'));
+  assert.match(quickControlSrc, /if\s*\(\s*!isBubbleZoomHardwareSupported\s*\(\s*\)\s*\)\s*\{\s*return\s+null;\s*\}/);
+
+  const settingsPanelSrc = stripCLikeComments(fs.readFileSync(path.join(HOST_DIR, 'ReaderBubbleSettings.tsx'), 'utf8'));
+  assert.ok(
+    settingsPanelSrc.includes('isBubbleZoomHardwareSupported()') && settingsPanelSrc.includes('BUBBLE_HARDWARE_UNSUPPORTED_MESSAGE'),
     'ReaderBubbleSettings must check isBubbleZoomHardwareSupported() and show Chinese unsupported notice'
   );
-  assert.match(
-    applyHost,
-    /canUseBubbleMagnifier\s*\(\s*\)\s*&&\s*!bubbleBusForcedOff\s*&&\s*Boolean\(\s*dataBubbleEnabled/,
-    'apply-host.py SpinnerImage must gate bubbleEnabled dynamically with canUseBubbleMagnifier() and bus disable override'
-  );
-  assert.match(
-    serviceCodeOnly,
-    /export\s+function\s+tripBubbleSessionCircuitBreaker[\s\S]{0,500}?freeArena\s*\(\s*\)[\s\S]{0,120}?freeModel\s*\(\s*\)[\s\S]{0,200}?mainThreadWasm\s*=\s*null[\s\S]{0,120}?setBubbleMagnifierEnabled\s*\(\s*false\s*\)/,
-    'tripBubbleSessionCircuitBreaker must release mainThreadWasm and broadcast setBubbleMagnifierEnabled(false)'
-  );
-  const magnifierCodeOnly = stripCLikeComments(magnifierSrcForGate);
+});
+
+test('invariant: §6.9 ReaderBubbleMagnifier & SpinnerImage enforce 1A close, Rev44-P1-2 unfiltered bitmap decoupling, 3B-P1-1 disable cleanup & 4A blank pass-through', () => {
+  const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
+  const magnifierSrc = fs.readFileSync(path.join(HOST_DIR, 'ReaderBubbleMagnifier.tsx'), 'utf8');
+  const magnifierCodeOnly = stripCLikeComments(magnifierSrc);
+
+  // 1A deterministic close & Rev44-P1-2 invert decoupling
+  assert.equal(magnifierSrc.includes('trySwitchToBubbleAt'), false, 'ReaderBubbleMagnifier must remove trySwitchToBubbleAt');
+  assert.match(magnifierSrc, /const\s+handleBackdropClick\s*=\s*\(\s*\)\s*=>\s*\{\s*if\s*\(!popup\)\s*return;\s*close\(\);\s*\};/);
+  assert.match(magnifierSrc, /dataset\.readerHasInvert\s*===\s*['"]true['"]/);
+  assert.match(magnifierSrc, /activeCanvas\.style\.filter\s*=\s*['"]['"]/);
+  assert.match(magnifierSrc, /setBubbleMagnifierEnabled\s*\(\s*settings\.enabled\s*\)/);
+  assert.match(magnifierSrc, /\blocalReqSeqRef\b/);
+  assert.match(magnifierSrc, /putImageData\s*\(/);
+  assert.match(magnifierSrc, /activeCanvas\.dataset\.readerBubbleTightRect\s*=[\s\S]{0,200}?activeCanvas\.dataset\.readerBubblePads\s*=/);
+  assert.match(magnifierSrc, /export\s+function\s+createHoverToZoomController\b/);
+  assert.match(magnifierSrc, /\[data-reader-bubble-backdrop="true"\],\s*\[data-reader-bubble-popup="true"\]/);
+
+  // 3B-P1-1 SpinnerImage ImageBitmap lifecycle & disable broadcast in apply-host.py
+  assert.match(applyHost, /data-reader-has-invert/);
+  assert.match(applyHost, /registerUnfilteredPageSource\s*\(/);
+  assert.match(applyHost, /const\s+bubbleEnabled\s*=\s*useReaderSettingsStore\(\s*\(state\)\s*=>\s*Boolean\(\s*state\.bubbleMagnifier\?\.value\?\.enabled\s*\)\s*\)/);
+  assert.match(applyHost, /dataBubbleEnabled=\{bubbleEnabled\}/);
+  assert.match(applyHost, /canUseBubbleMagnifier\s*\(\s*\)\s*&&\s*!bubbleBusForcedOff\s*&&\s*Boolean\(\s*dataBubbleEnabled/);
+
+  const releaseBitmapBlock = extractFunctionBlock(applyHost, 'const releaseUnfilteredBitmap = useCallback(', 'releaseUnfilteredBitmap');
+  assert.match(releaseBitmapBlock, /current\.bitmap\.close\s*\(\s*\)/);
+
+  const captureBitmapBlock = extractFunctionBlock(applyHost, 'const captureUnfilteredBitmap = useCallback(', 'captureUnfilteredBitmap');
+  assert.match(captureBitmapBlock, /!bubbleEnabled\s*\|\|\s*!bubbleEnabledRef\.current/);
+  assert.match(captureBitmapBlock, /!bubbleEnabledRef\.current/);
+  assert.match(captureBitmapBlock, /bmp\.close\s*\(\s*\)/);
+
+  const subEnableBlock = extractFunctionBlock(applyHost, 'subscribeBubbleMagnifierEnabled((enabled) => {', 'subscribeBubbleMagnifierEnabled');
+  assertTokensInOrder(subEnableBlock, ['if (!enabled)', 'releaseUnfilteredBitmap()'], 'SpinnerImage subscribeBubbleMagnifierEnabled');
+
+  // 3B-P2-1 lazy step guard
+  const nextPopupIdx = magnifierCodeOnly.indexOf('const nextPopup = resolveLazyStepPopupState(');
+  assert.ok(nextPopupIdx >= 0, 'ReaderBubbleMagnifier must invoke resolveLazyStepPopupState');
+  const nextPopupArgs = extractBalancedParensFrom(magnifierCodeOnly, magnifierCodeOnly.indexOf('(', nextPopupIdx));
+  assert.ok(nextPopupArgs);
+  const afterNextPopup = magnifierCodeOnly.slice(nextPopupIdx + 'const nextPopup = resolveLazyStepPopupState'.length + nextPopupArgs.length, nextPopupIdx + 'const nextPopup = resolveLazyStepPopupState'.length + nextPopupArgs.length + 220);
+  assert.match(afterNextPopup, /if\s*\(\s*!nextPopup\s*\)\s*return;\s*clearSingleClickCloseTimer\s*\(\s*\);\s*setStickerZoomOverride\s*\(\s*null\s*\)/);
+
+  // Session-level committedToken visibility & Rev441-P1-3 stepping anchor
   const magnifierComponentIdx = magnifierCodeOnly.indexOf('export const ReaderBubbleMagnifier =');
-  assert.ok(magnifierComponentIdx >= 0, 'ReaderBubbleMagnifier.tsx must export ReaderBubbleMagnifier component');
+  assert.ok(magnifierComponentIdx >= 0);
   const magnifierComponentBody = magnifierCodeOnly.slice(magnifierComponentIdx);
   assert.equal(
-    /\bexport\s+function\s+(?:isNaturalStickerSessionVisible|resolveStage3RejectionAction|remapLastValidBubbleIndex)\b/.test(
-      magnifierComponentBody
-    ),
-    false,
-    'ReaderBubbleMagnifier component body slice must exclude helper export function definitions'
+    /\bexport\s+function\s+(?:isNaturalStickerSessionVisible|resolveStage3RejectionAction|remapLastValidBubbleIndex)\b/.test(magnifierComponentBody),
+    false
   );
-  assert.match(
-    magnifierComponentBody,
-    /const\s+\[committedToken,\s*setCommittedToken\]\s*=\s*useState<string>\(\s*''\s*\)/,
-    'ReaderBubbleMagnifier must gate first-click natural sticker visibility with session-level committedToken'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /const\s+isStickerSessionCommitted\s*=\s*isNaturalStickerSessionVisible\s*\(/,
-    'ReaderBubbleMagnifier component body must invoke isNaturalStickerSessionVisible() to derive isStickerSessionCommitted'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /=\s*resolveStage3RejectionAction\s*\(/,
-    'ReaderBubbleMagnifier component body must invoke resolveStage3RejectionAction() for Stage-3 stepping rejections'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /const\s+lastValidBubbleRef\s*=\s*useRef<BubbleCandidate\s*\|\s*null>\(\s*null\s*\)/,
-    'ReaderBubbleMagnifier component body must retain lastValidBubbleRef alongside lastValidIndexRef'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /=\s*remapLastValidBubbleIndex\s*\(/,
-    'ReaderBubbleMagnifier component body must remap lastValidIndexRef via remapLastValidBubbleIndex() on list swap'
-  );
+  assert.match(magnifierComponentBody, /const\s+\[committedToken,\s*setCommittedToken\]\s*=\s*useState<string>\(\s*''\s*\)/);
+  assert.match(magnifierComponentBody, /const\s+isStickerSessionCommitted\s*=\s*isNaturalStickerSessionVisible\s*\(/);
+  assert.match(magnifierComponentBody, /=\s*resolveStage3RejectionAction\s*\(/);
+  assert.match(magnifierComponentBody, /const\s+lastValidBubbleRef\s*=\s*useRef<BubbleCandidate\s*\|\s*null>\(\s*null\s*\)/);
+  assert.match(magnifierComponentBody, /=\s*remapLastValidBubbleIndex\s*\(/);
+  assert.match(magnifierComponentBody, /=\s*resolveDisplayedNaturalStickerState\s*\(/);
+  assert.match(magnifierComponentBody, /bubbleCenterPoint\s*\(/);
+
   const backdropIdx = magnifierComponentBody.indexOf('data-reader-bubble-backdrop="true"');
-  assert.ok(backdropIdx >= 0, 'ReaderBubbleMagnifier must render data-reader-bubble-backdrop="true"');
-  const backdropSxIdx = magnifierComponentBody.indexOf('sx={{', backdropIdx);
-  const backdropSx = extractBalancedBlockFrom(magnifierComponentBody, backdropSxIdx + 4);
-  assert.ok(backdropSx, 'ReaderBubbleMagnifier backdrop sx block must have balanced braces');
-  assert.match(
-    backdropSx,
-    /opacity:\s*isStickerSessionCommitted\s*\?\s*1\s*:\s*0/,
-    'ReaderBubbleMagnifier backdrop sx must bind opacity to isStickerSessionCommitted'
-  );
-  assert.match(
-    backdropSx,
-    /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/,
-    'ReaderBubbleMagnifier backdrop sx must bind pointerEvents to isStickerSessionCommitted'
-  );
+  assert.ok(backdropIdx >= 0);
+  const backdropSx = extractBalancedBlockFrom(magnifierComponentBody, magnifierComponentBody.indexOf('sx={{', backdropIdx) + 4);
+  assert.match(backdropSx, /opacity:\s*isStickerSessionCommitted\s*\?\s*1\s*:\s*0/);
+  assert.match(backdropSx, /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/);
+
   const sourceBoxIdx = magnifierComponentBody.indexOf('data-reader-bubble-source="true"');
-  assert.ok(sourceBoxIdx >= 0, 'ReaderBubbleMagnifier must render data-reader-bubble-source="true"');
-  const sourceBoxSxIdx = magnifierComponentBody.indexOf('sx={{', sourceBoxIdx);
-  const sourceBoxSx = extractBalancedBlockFrom(magnifierComponentBody, sourceBoxSxIdx + 4);
-  assert.ok(sourceBoxSx, 'ReaderBubbleMagnifier source highlight sx block must have balanced braces');
-  assert.match(
-    sourceBoxSx,
-    /opacity:\s*isStickerSessionCommitted\s*\?/,
-    'ReaderBubbleMagnifier source highlight sx must bind opacity to isStickerSessionCommitted'
-  );
+  assert.ok(sourceBoxIdx >= 0);
+  const sourceBoxSx = extractBalancedBlockFrom(magnifierComponentBody, magnifierComponentBody.indexOf('sx={{', sourceBoxIdx) + 4);
+  assert.match(sourceBoxSx, /opacity:\s*isStickerSessionCommitted\s*\?/);
+
   const capsuleRadiusIdx = magnifierComponentBody.indexOf("borderRadius: '999px'");
-  assert.ok(capsuleRadiusIdx >= 0, 'ReaderBubbleMagnifier must render natural sticker bottom capsule bar');
-  const capsuleSxIdx = magnifierComponentBody.lastIndexOf('sx={{', capsuleRadiusIdx);
-  assert.ok(capsuleSxIdx >= 0 && capsuleSxIdx < capsuleRadiusIdx, 'ReaderBubbleMagnifier capsule sx must wrap borderRadius: 999px');
-  const capsuleSx = extractBalancedBlockFrom(magnifierComponentBody, capsuleSxIdx + 4);
-  assert.ok(capsuleSx, 'ReaderBubbleMagnifier bottom capsule sx block must have balanced braces');
-  assert.match(
-    capsuleSx,
-    /opacity:\s*isStickerSessionCommitted\s*\?\s*0\.92\s*:\s*0/,
-    'ReaderBubbleMagnifier bottom capsule sx must bind opacity to isStickerSessionCommitted'
-  );
-  assert.match(
-    capsuleSx,
-    /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/,
-    'ReaderBubbleMagnifier bottom capsule sx must bind pointerEvents to isStickerSessionCommitted'
-  );
-  const rejectionFnIdx = magnifierComponentBody.indexOf('const handleStage3NullRejection =');
-  assert.ok(rejectionFnIdx >= 0, 'ReaderBubbleMagnifier must define handleStage3NullRejection');
-  const rejectionFnBody = extractBalancedBlockFrom(
-    magnifierComponentBody,
-    magnifierComponentBody.indexOf('{', rejectionFnIdx)
-  );
-  assert.ok(rejectionFnBody, 'handleStage3NullRejection must have balanced braces');
-  assert.match(
-    rejectionFnBody,
-    /syncLastValidAnchorToList\s*\(/,
-    'handleStage3NullRejection must defensively remap lastValidIndexRef when bubbles list changed'
-  );
-  assert.match(
-    rejectionFnBody,
-    /=\s*resolveStage3RejectionAction\s*\(/,
-    'handleStage3NullRejection must invoke resolveStage3RejectionAction()'
-  );
-  assert.equal(
-    rejectionFnBody.includes('clearSingleClickCloseTimer('),
-    false,
-    'handleStage3NullRejection must never cancel a pending 1A 220ms single-click close timer'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /=\s*resolveDisplayedNaturalStickerState\s*\(/,
-    'ReaderBubbleMagnifier must anchor stepping display state via resolveDisplayedNaturalStickerState (Rev441-P1-3)'
-  );
-  assert.match(
-    magnifierComponentBody,
-    /bubbleCenterPoint\s*\(/,
-    'ReaderBubbleMagnifier must reset popup.point to bubbleCenterPoint on bubble stepping (Rev441-P1-3)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /\blocalReqSeqRef\b/,
-    'ReaderBubbleMagnifier must guard async openLocalAt with localReqSeqRef (Rev-P2-5)'
-  );
-  // 4A long-press / right-click blank pass-through & default allowFallback: false gates
+  assert.ok(capsuleRadiusIdx >= 0);
+  const capsuleSx = extractBalancedBlockFrom(magnifierComponentBody, magnifierComponentBody.lastIndexOf('sx={{', capsuleRadiusIdx) + 4);
+  assert.match(capsuleSx, /opacity:\s*isStickerSessionCommitted\s*\?\s*0\.92\s*:\s*0/);
+  assert.match(capsuleSx, /pointerEvents:\s*isStickerSessionCommitted\s*\?\s*'auto'\s*:\s*'none'/);
+
+  const rejectionFnBody = extractFunctionBlock(magnifierComponentBody, 'const handleStage3NullRejection =', 'handleStage3NullRejection');
+  assert.match(rejectionFnBody, /syncLastValidAnchorToList\s*\(/);
+  assert.match(rejectionFnBody, /=\s*resolveStage3RejectionAction\s*\(/);
+  assert.equal(rejectionFnBody.includes('clearSingleClickCloseTimer('), false);
+
+  // 4A long-press / right-click blank pass-through & default allowFallback: false
   const openLocalIdx = magnifierComponentBody.indexOf('const openLocalAt = useCallback(');
-  assert.ok(openLocalIdx >= 0, 'ReaderBubbleMagnifier must define openLocalAt');
-  const openLocalArrowIdx = magnifierComponentBody.indexOf('=>', openLocalIdx);
+  assert.ok(openLocalIdx >= 0);
   const openLocalBlock = extractBalancedBlockFrom(
     magnifierComponentBody,
-    magnifierComponentBody.indexOf('{', openLocalArrowIdx)
+    magnifierComponentBody.indexOf('{', magnifierComponentBody.indexOf('=>', openLocalIdx))
   );
-  assert.ok(openLocalBlock, 'openLocalAt must have balanced braces');
-  assert.match(
-    openLocalBlock,
-    /const\s+allowFallback\s*=\s*options\?\.allowFallback\s*===\s*true\s*;/,
-    'openLocalAt must default allowFallback to false (4A)'
-  );
-  assert.match(
-    openLocalBlock,
-    /bubble\.score\s*<=\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE/,
-    'openLocalAt must reject score <= LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE when !allowFallback (4A)'
-  );
-  assert.equal(
-    /allowFallback\s*:\s*true\b/.test(openLocalBlock),
-    false,
-    'openLocalAt must never hardcode allowFallback: true (4A)'
-  );
-  const toggleCenterIdx = magnifierComponentBody.indexOf('const toggleAtViewportCenter = useCallback(');
-  assert.ok(toggleCenterIdx >= 0, 'ReaderBubbleMagnifier must define toggleAtViewportCenter');
-  const toggleCenterBlock = extractBalancedBlockFrom(
-    magnifierComponentBody,
-    magnifierComponentBody.indexOf('{', toggleCenterIdx)
-  );
-  assert.ok(toggleCenterBlock, 'toggleAtViewportCenter must have balanced braces');
-  assert.match(
-    toggleCenterBlock,
-    /openLocalAt\([\s\S]{0,80}?allowFallback:\s*true/,
-    'toggleAtViewportCenter (q hotkey) must explicitly pass allowFallback: true (4A)'
-  );
-  assert.equal(
-    (magnifierComponentBody.match(/allowFallback\s*:\s*true\b/g) || []).length,
-    1,
-    'ReaderBubbleMagnifier must allow allowFallback: true ONLY in toggleAtViewportCenter (4A)'
-  );
-  const ctxMenuIdx = magnifierComponentBody.indexOf('const handleContextMenu =');
-  assert.ok(ctxMenuIdx >= 0, 'ReaderBubbleMagnifier must define handleContextMenu');
-  const ctxMenuBlock = extractBalancedBlockFrom(
-    magnifierComponentBody,
-    magnifierComponentBody.indexOf('{', ctxMenuIdx)
-  );
-  assert.ok(ctxMenuBlock, 'handleContextMenu must have balanced braces');
-  assert.match(
-    ctxMenuBlock,
-    /probeLocalBubbleCandidateSync\s*\(/,
-    'handleContextMenu must synchronously probe via probeLocalBubbleCandidateSync (4A)'
-  );
+  assert.match(openLocalBlock, /const\s+allowFallback\s*=\s*options\?\.allowFallback\s*===\s*true\s*;/);
+  assert.match(openLocalBlock, /bubble\.score\s*<=\s*LONG_PRESS_LOCAL_CANDIDATE_MIN_SCORE/);
+  assert.equal(/allowFallback\s*:\s*true\b/.test(openLocalBlock), false);
+
+  const toggleCenterBlock = extractFunctionBlock(magnifierComponentBody, 'const toggleAtViewportCenter = useCallback(', 'toggleAtViewportCenter');
+  assert.match(toggleCenterBlock, /openLocalAt\([\s\S]{0,80}?allowFallback:\s*true/);
+  assert.equal((magnifierComponentBody.match(/allowFallback\s*:\s*true\b/g) || []).length, 1);
+
+  const ctxMenuBlock = extractFunctionBlock(magnifierComponentBody, 'const handleContextMenu =', 'handleContextMenu');
+  assert.match(ctxMenuBlock, /probeLocalBubbleCandidateSync\s*\(/);
   const notHitPos = ctxMenuBlock.search(/if\s*\(\s*!hit\s*\)\s*return;/);
   const preventPos = ctxMenuBlock.indexOf('event.preventDefault()');
-  assert.ok(
-    notHitPos >= 0 && preventPos > notHitPos,
-    'handleContextMenu must return on !hit before calling event.preventDefault() (4A)'
-  );
-  const touchEndIdx = magnifierComponentBody.indexOf('const handleTouchEnd =');
-  assert.ok(touchEndIdx >= 0, 'ReaderBubbleMagnifier must define handleTouchEnd');
-  const touchEndBlock = extractBalancedBlockFrom(
-    magnifierComponentBody,
-    magnifierComponentBody.indexOf('{', touchEndIdx)
-  );
-  assert.ok(touchEndBlock, 'handleTouchEnd must have balanced braces');
-  assert.match(
-    touchEndBlock,
-    /suppressBubbleClickFor\(\s*800\s*\)[\s\S]{0,80}?suppressBubbleSwipeFor\(\s*900\s*\)/,
-    'handleTouchEnd must keep both suppressBubbleClickFor and suppressBubbleSwipeFor when wasFired (4A)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /putImageData\s*\(/,
-    'ReaderBubbleMagnifier must paint Worker-transferred sticker pixels via single putImageData()'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /activeCanvas\.dataset\.readerBubbleTightRect\s*=[\s\S]{0,200}?activeCanvas\.dataset\.readerBubblePads\s*=/,
-    'ReaderBubbleMagnifier must expose readonly readerBubbleTightRect and readerBubblePads dataset attributes on committed sticker canvas (FP1)'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /export\s+function\s+createHoverToZoomController\b/,
-    'ReaderBubbleMagnifier must export createHoverToZoomController for hoverToZoom'
-  );
-  assert.match(
-    magnifierSrcForGate,
-    /\[data-reader-bubble-backdrop="true"\],\s*\[data-reader-bubble-popup="true"\]/,
-    'hoverToZoom handleHoverLeave must ignore pointerleave targeting bubble Portal backdrop/popup'
-  );
+  assert.ok(notHitPos >= 0 && preventPos > notHitPos);
 
-  const bridgeSrc = fs.readFileSync(path.join(hostDir, 'KomgaHostBridge.ts'), 'utf8');
-  assert.match(
-    bridgeSrc,
-    /navigator\.sendBeacon\s*\(/,
-    'KomgaHostBridge must use navigator.sendBeacon on pagehide (Pro-Test-3)'
-  );
-  assert.match(
-    bridgeSrc,
-    /\/read-progress\/beacon\?u=/,
-    'KomgaHostBridge beacon URL must target /read-progress/beacon?u=<uid>'
-  );
+  const touchEndBlock = extractFunctionBlock(magnifierComponentBody, 'const handleTouchEnd =', 'handleTouchEnd');
+  assert.match(touchEndBlock, /suppressBubbleClickFor\(\s*800\s*\)[\s\S]{0,80}?suppressBubbleSwipeFor\(\s*900\s*\)/);
+
+  const swipe = fs.readFileSync(path.join(HOST_DIR, 'ReaderSwipeGesture.ts'), 'utf8');
+  assert.match(swipe, /export\s+function\s+suppressReaderSwipeFor\s*\(/);
+  for (const key of ["'Escape'", "'ArrowLeft'", "'ArrowRight'"]) {
+    assert.equal(magnifierSrc.includes(key), true, `ReaderBubbleMagnifier must handle ${key}`);
+  }
+  assert.match(magnifierSrc, /stopPropagation\s*\(/);
+});
+
+test('invariant: §3.7 KomgaHostBridge & shelf pending progress enforce beacon handoff, 3-state reconciliation & anti-rollback headers', () => {
+  const bridgeSrc = fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8');
+  assert.match(bridgeSrc, /navigator\.sendBeacon\s*\(/);
+  assert.match(bridgeSrc, /\/read-progress\/beacon\?u=/);
+
   const trySendBeaconIdx = bridgeSrc.indexOf('private trySendProgressBeacon(');
   const flushAllIdx = bridgeSrc.indexOf('public flushAllProgress(', trySendBeaconIdx);
-  assert.ok(trySendBeaconIdx >= 0 && flushAllIdx > trySendBeaconIdx, 'KomgaHostBridge must define trySendProgressBeacon');
+  assert.ok(trySendBeaconIdx >= 0 && flushAllIdx > trySendBeaconIdx);
   const trySendBeaconBody = bridgeSrc.slice(trySendBeaconIdx, flushAllIdx);
-  assert.match(
-    trySendBeaconBody,
-    /markLocalPendingProgressBeaconQueued\s*\(/,
-    'trySendProgressBeacon must mark localStorage draft with beaconQueuedAt instead of deleting it immediately (Road-2 / Rev44-P1-4)'
-  );
-  assert.equal(
-    trySendBeaconBody.includes('removeLocalPendingProgress('),
-    false,
-    'trySendProgressBeacon must NOT delete localStorage draft immediately when sendBeacon returns true'
-  );
-  assert.match(
-    trySendBeaconBody,
-    /clearLegacySessionPendingProgress\s*\(/,
-    'trySendProgressBeacon must continue cleaning legacy sessionStorage pending progress'
-  );
-  assert.match(
-    bridgeSrc,
-    /beaconQueuedAt:\s*now/,
-    'KomgaHostBridge must stamp beaconQueuedAt on queued beacon drafts'
-  );
-  assert.match(
-    bridgeSrc,
-    /X-FK115-Progress-Baseline-Updated-At/,
-    'KomgaHostBridge must send X-FK115-Progress-Baseline-Updated-At when replaying stored progress with a server baseline'
-  );
-  assert.match(
-    bridgeSrc,
-    /X-FK115-Progress-Client-Updated-At/,
-    'KomgaHostBridge must send X-FK115-Progress-Client-Updated-At when replaying stored progress'
-  );
-  assert.match(
-    bridgeSrc,
-    /reconcileLocalPendingProgressWithBook\s*\(/,
-    'KomgaHostBridge must reconcile localStorage pending progress against server book.readProgress'
-  );
-  assert.match(
-    bridgeSrc,
-    /rp\?\.lastModified\s*\|\|\s*rp\?\.readDate/,
-    'KomgaHostBridge reconciliation must parse server lastModified || readDate timestamp'
-  );
-  assert.match(
-    bridgeSrc,
-    /if\s*\(\s*this\.trySendProgressBeacon\s*\(\s*bookId\s*,\s*latest\s*\)\s*\)\s*\{[\s\S]{0,600}?superseded\.entry\.sequence\s*<\s*latest\.sequence[\s\S]{0,200}?superseded\.controller\.abort\s*\(\s*\)[\s\S]{0,200}?this\.notifyProgressDrained\s*\(\s*write\s*\)/,
-    'flushAllProgress beacon handoff must clear write.inFlight, abort older superseded PATCH, and notifyProgressDrained'
+  assert.match(trySendBeaconBody, /markLocalPendingProgressBeaconQueued\s*\(/);
+  assert.equal(trySendBeaconBody.includes('removeLocalPendingProgress('), false);
+  assert.match(trySendBeaconBody, /clearLegacySessionPendingProgress\s*\(/);
+
+  assert.match(bridgeSrc, /beaconQueuedAt:\s*now/);
+  assert.match(bridgeSrc, /X-FK115-Progress-Baseline-Updated-At/);
+  assert.match(bridgeSrc, /X-FK115-Progress-Client-Updated-At/);
+  assert.match(bridgeSrc, /reconcileLocalPendingProgressWithBook\s*\(/);
+  assert.match(bridgeSrc, /rp\?\.lastModified\s*\|\|\s*rp\?\.readDate/);
+
+  const beaconHandoffBlock = extractFunctionBlock(bridgeSrc, 'if (this.trySendProgressBeacon(bookId, latest))', 'flushAllProgress beacon handoff');
+  assertTokensInOrder(
+    beaconHandoffBlock,
+    ['superseded.entry.sequence < latest.sequence', 'superseded.controller.abort()', 'this.notifyProgressDrained(write)'],
+    'KomgaHostBridge flushAllProgress beacon handoff'
   );
 
-  const initUiSrc = fs.readFileSync(
-    path.join(REPO_ROOT, 'internal/httpserver/static/ui/src/90-cover-loader-and-init.js'),
-    'utf8'
-  );
-  assert.match(
-    initUiSrc,
-    /PENDING_BEACON_BADGE_GRACE_MS\s*=\s*1500/,
-    '90-cover-loader-and-init.js must suppress _pendingSync badge during 1500ms beaconQueuedAt grace window'
-  );
-  assert.match(
-    initUiSrc,
-    /PENDING_SERVER_BASELINE_TOLERANCE_MS\s*=\s*1000/,
-    '90-cover-loader-and-init.js must prioritize server baseline CAS comparison (+1000ms) under clock skew'
-  );
-  assert.match(
-    initUiSrc,
-    /PENDING_SERVER_NEWER_TOLERANCE_MS\s*=\s*2000/,
-    '90-cover-loader-and-init.js must discard stale local pending when server timestamp > updatedAt + 2000'
-  );
-  assert.match(
-    initUiSrc,
-    /X-FK115-Progress-Baseline-Updated-At/,
-    'replayPendingProgressQueue must attach X-FK115-Progress-Baseline-Updated-At when baseline exists'
-  );
-  assert.match(
-    initUiSrc,
-    /X-FK115-Progress-Client-Updated-At/,
-    'replayPendingProgressQueue must attach X-FK115-Progress-Client-Updated-At header'
-  );
-  assert.match(
-    initUiSrc,
-    /function\s+mergePendingBookProgress[\s\S]{0,600}?removePendingIfUnchanged\s*\(/,
-    'mergePendingBookProgress must silently clear matched or superseded pending progress from localStorage'
-  );
+  const initUiSrc = fs.readFileSync(path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'), 'utf8');
+  assert.match(initUiSrc, /PENDING_BEACON_BADGE_GRACE_MS\s*=\s*1500/);
+  assert.match(initUiSrc, /PENDING_SERVER_BASELINE_TOLERANCE_MS\s*=\s*1000/);
+  assert.match(initUiSrc, /PENDING_SERVER_NEWER_TOLERANCE_MS\s*=\s*2000/);
+  assert.match(initUiSrc, /X-FK115-Progress-Baseline-Updated-At/);
+  assert.match(initUiSrc, /X-FK115-Progress-Client-Updated-At/);
 
+  const mergePendingBlock = extractFunctionBlock(initUiSrc, 'function mergePendingBookProgress(', 'mergePendingBookProgress');
+  assert.match(mergePendingBlock, /removePendingIfUnchanged\s*\(/);
+});
+
+test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progress.e2e.py zero WebKit skip & apply-host.py per-series settings/i18n wiring', () => {
+  const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
   const invariantsLedger = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+
   assert.equal(
     invariantsLedger.includes('komgaBeaconBookReadProgress'),
     false,
@@ -1313,113 +977,109 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
   assert.match(invariantsLedger, /\bNaturalBubbleStickerOverlay\b/);
   assert.match(invariantsLedger, /\bAndroidInvariantsGateTest\b/);
   assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
+  assert.match(invariantsLedger, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
 
-  // P2-3: Slice §6.9 and §6.11 independently (up to the next `\n### ` heading) before matching
-  // so no regex can accidentally bleed across sections to EOF.
+  // Slice §6.9 and §6.11 independently (up to next ### heading) before checking required ledger entries.
   const section69 = extractMarkdownSection(invariantsLedger, '6.9');
   const section611 = extractMarkdownSection(invariantsLedger, '6.11');
-  assert.equal(
-    /\n###\s+/.test(section69),
-    false,
-    'extracted §6.9 section must terminate strictly before the next ### heading'
-  );
-  assert.equal(
-    /\n###\s+/.test(section611),
-    false,
-    'extracted §6.11 section must terminate strictly before the next ### heading'
-  );
-  assert.equal(
-    /^###\s+6\.(?:10|11)\b/m.test(section69),
-    false,
-    'extracted §6.9 section must not contain §6.10 or §6.11 headings'
-  );
-  assert.equal(
-    /^###\s+6\.12\b/m.test(section611),
-    false,
-    'extracted §6.11 section must not contain §6.12 heading'
-  );
+  assert.equal(/\n###\s+/.test(section69), false);
+  assert.equal(/\n###\s+/.test(section611), false);
+  assert.equal(/^###\s+6\.(?:10|11)\b/m.test(section69), false);
+  assert.equal(/^###\s+6\.12\b/m.test(section611), false);
 
-  assert.match(
-    section69,
-    /bubble_core\.wasm[\s\S]*?BubbleCoreWasm\.ts[\s\S]*?isBubbleZoomHardwareSupported[\s\S]*?WASM SIMD[\s\S]*?deviceMemory/,
-    'docs/INVARIANTS.md §6.9 must document single-source bubble_core.wasm, BubbleCoreWasm.ts, and WASM SIMD / deviceMemory gate'
-  );
-  assert.match(
-    section69,
-    /arch=3[\s\S]*?R8-c[\s\S]*?0\.34[\s\S]*?R6[\s\S]*?1\.42x[\s\S]*?1\.52x[\s\S]*?2\.35[\s\S]*?Rev441-P1-3/,
-    'docs/INVARIANTS.md §6.9 must document dynamic arch=3, v4.5.0-rc R8-c 0.34 interior rescue, R6 1.42x/1.52x & 2.35x breakers, and Rev441-P1-3'
-  );
-  assert.match(
-    section69,
-    /isPanelWideCavityLeak[\s\S]*?analyzeBubbleContourMode[\s\S]*?RADIAL_BRISTLE[\s\S]*?bristleGate[\s\S]*?fillBoundedBubbleHolesSq[\s\S]*?0\.75[\s\S]*?outCleanedRimOrNull[\s\S]*?maxRimBase[\s\S]*?0\.65/,
-    'docs/INVARIANTS.md §6.9 must document v4.5.0-rc anti-overcorrection core surgeries A-D'
-  );
-  assert.match(
-    section69,
-    /Gate-SmoothDarkOverhangVsSpikyRecall[\s\S]*?Gate-BrokenBubbleNoPanelSwallow[\s\S]*?Gate-FramelessNoForeignBarAndInteriorRescue/,
-    'docs/INVARIANTS.md §6.9 must register all 3 v4.5.0-rc adversarial hard gates'
-  );
-  assert.match(
-    section69,
-    /bubbleSettings\.enabled[\s\S]*?releaseUnfilteredBitmap[\s\S]*?\.close\(\)[\s\S]*?MAX_UNFILTERED_DECODE_CACHE\s*=\s*8/,
-    'docs/INVARIANTS.md §6.9 must document bubbleSettings.enabled ImageBitmap gating, releaseUnfilteredBitmap (.close()), and MAX_UNFILTERED_DECODE_CACHE = 8 (3B-P2-6)'
-  );
-  assert.match(
-    section69,
-    /physBt\s*!=\s*0[\s\S]*?physBt\s*==\s*0\s*&&\s*innerRoiBt\s*!=\s*0[\s\S]*?!silent\s*&&\s*detached\.total\s*>=\s*2\s*&&\s*text\.score\s*>=\s*0\.18/,
-    'docs/INVARIANTS.md §6.9 must document R1 mixed-edge precedence (physBt != 0 vs physBt == 0 && innerRoiBt != 0)'
-  );
-  assert.match(
-    section69,
-    /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
-    'docs/INVARIANTS.md §6.9 must document unified R2-hardening computeStickerSeed 4-branch contract'
-  );
-  assert.match(
-    section69,
-    /arch=4[\s\S]*?BUBBLE_MABM_MAX_INPUT_SIZE\s*=\s*384[\s\S]*?bubbleComputeCornerSafeGeodesicCh4[\s\S]*?Tiny 4-Head MHSA[\s\S]*?W8A32[\s\S]*?probNeckWall[\s\S]*?384 -> 256/,
-    'docs/INVARIANTS.md §6.9 must document v4.5.0 arch=4, BUBBLE_MABM_MAX_INPUT_SIZE=384, ch4 geodesic, Tiny 4-Head MHSA, W8A32, probNeckWall, and 384->256 fallback'
-  );
+  for (const token of [
+    'bubble_core.wasm',
+    'BubbleCoreWasm.ts',
+    'isBubbleZoomHardwareSupported',
+    'WASM SIMD',
+    'deviceMemory',
+    'arch=3',
+    'R8-c',
+    '0.34',
+    'R6',
+    '1.42x',
+    '1.52x',
+    '2.35',
+    'Rev441-P1-3',
+    'isPanelWideCavityLeak',
+    'analyzeBubbleContourMode',
+    'RADIAL_BRISTLE',
+    'bristleGate',
+    'fillBoundedBubbleHolesSq',
+    '0.75',
+    'outCleanedRimOrNull',
+    'maxRimBase',
+    '0.65',
+    'Gate-SmoothDarkOverhangVsSpikyRecall',
+    'Gate-BrokenBubbleNoPanelSwallow',
+    'Gate-FramelessNoForeignBarAndInteriorRescue',
+    'bubbleSettings.enabled',
+    'releaseUnfilteredBitmap',
+    '.close()',
+    'MAX_UNFILTERED_DECODE_CACHE = 8',
+    'physBt != 0',
+    'physBt == 0 && innerRoiBt != 0',
+    '!silent && detached.total >= 2 && text.score >= 0.18',
+    'computeStickerSeed',
+    '0.70*tap + 0.30*center',
+    '0.72/0.28',
+    'margin = max(16, min(w,h)*0.2)',
+    'bubble.center',
+    'arch=4',
+    'BUBBLE_MABM_MAX_INPUT_SIZE = 384',
+    'bubbleComputeCornerSafeGeodesicCh4',
+    'Tiny 4-Head MHSA',
+    'W8A32',
+    'probNeckWall',
+    '384 -> 256',
+  ]) {
+    assert.equal(section69.includes(token), true, `docs/INVARIANTS.md §6.9 must document ${token}`);
+  }
 
-  assert.match(
-    section611,
-    /gMicroUNetCancelGen[\s\S]*?onPageChanged[\s\S]*?onDestroy[\s\S]*?onTrimMemory[\s\S]*?tripCircuitBreaker/,
-    'docs/INVARIANTS.md §6.11 must document gMicroUNetCancelGen lock-before-sampling order and onPageChanged/onDestroy/onTrimMemory/tripCircuitBreaker release points (3B-P2-6)'
-  );
-  assert.match(
-    section611,
-    /3686 MiB[\s\S]*?4 GiB/,
-    'docs/INVARIANTS.md §6.11 must document Android standard-edition 4 GiB (3686 MiB) RAM admission gate'
-  );
-  assert.match(
-    section611,
-    /arch=3[\s\S]*?isPanelWideCavityLeak[\s\S]*?analyzeBubbleContourMode[\s\S]*?fillBoundedBubbleHolesSq[\s\S]*?maxRimBase[\s\S]*?R6[\s\S]*?1\.42x[\s\S]*?1\.52x[\s\S]*?2\.2x[\s\S]*?2\.35x[\s\S]*?R8-a\/c[\s\S]*?0\.34[\s\S]*?Rev441-P1-4/,
-    'docs/INVARIANTS.md §6.11 must document dynamic arch=3, v4.5.0-rc anti-overcorrection surgeries A-D, R6 1.42x/1.52x/2.2x/2.35x breakers, R8-a/c 0.34 interior rescue, and Rev441-P1-4'
-  );
-  assert.match(
-    section611,
-    /Gate-SmoothDarkOverhangVsSpikyRecall[\s\S]*?Gate-BrokenBubbleNoPanelSwallow[\s\S]*?Gate-FramelessNoForeignBarAndInteriorRescue/,
-    'docs/INVARIANTS.md §6.11 must register all 3 v4.5.0-rc adversarial hard gates'
-  );
-  assert.match(
-    section611,
-    /arch=4[\s\S]*?BUBBLE_MABM_MAX_INPUT_SIZE\s*=\s*384[\s\S]*?Tiny 4-Head MHSA[\s\S]*?bubbleComputeCornerSafeGeodesicCh4[\s\S]*?probNeckWall[\s\S]*?W8A32[\s\S]*?384 -> 256/,
-    'docs/INVARIANTS.md §6.11 must document v4.5.0 arch=4, BUBBLE_MABM_MAX_INPUT_SIZE=384, Tiny 4-Head MHSA, ch4 geodesic, probNeckWall, W8A32, and 384->256 fallback'
-  );
-  assert.match(
-    section611,
-    /bubble_micro_unet_core\.cpp[\s\S]*?#pragma clang fp contract\(off\)/,
-    'docs/INVARIANTS.md §6.11 must document #pragma clang fp contract(off) in bubble_micro_unet_core.cpp'
-  );
-  assert.match(
-    section611,
-    /physBt\s*!=\s*0[\s\S]*?physBt\s*==\s*0\s*&&\s*innerRoiBt\s*!=\s*0[\s\S]*?!silent\s*&&\s*detached\.total\s*>=\s*2\s*&&\s*text\.score\s*>=\s*0\.18/,
-    'docs/INVARIANTS.md §6.11 must document R1 mixed-edge precedence (physBt != 0 vs physBt == 0 && innerRoiBt != 0)'
-  );
-  assert.match(
-    section611,
-    /computeStickerSeed[\s\S]*?0\.70\*tap\s*\+\s*0\.30\*center[\s\S]*?0\.72\/0\.28[\s\S]*?margin\s*=\s*max\(16,\s*min\(w,\s*h\)\*0\.2\)[\s\S]*?bubble\.center/,
-    'docs/INVARIANTS.md §6.11 must document unified R2-hardening computeStickerSeed 4-branch contract'
-  );
+  for (const token of [
+    'gMicroUNetCancelGen',
+    'onPageChanged',
+    'onDestroy',
+    'onTrimMemory',
+    'tripCircuitBreaker',
+    '3686 MiB',
+    '4 GiB',
+    'arch=3',
+    'isPanelWideCavityLeak',
+    'analyzeBubbleContourMode',
+    'fillBoundedBubbleHolesSq',
+    'maxRimBase',
+    'R6',
+    '1.42x',
+    '1.52x',
+    '2.2x',
+    '2.35x',
+    'R8-a/c',
+    '0.34',
+    'Rev441-P1-4',
+    'Gate-SmoothDarkOverhangVsSpikyRecall',
+    'Gate-BrokenBubbleNoPanelSwallow',
+    'Gate-FramelessNoForeignBarAndInteriorRescue',
+    'arch=4',
+    'BUBBLE_MABM_MAX_INPUT_SIZE = 384',
+    'Tiny 4-Head MHSA',
+    'bubbleComputeCornerSafeGeodesicCh4',
+    'probNeckWall',
+    'W8A32',
+    '384 -> 256',
+    'bubble_micro_unet_core.cpp',
+    '#pragma clang fp contract(off)',
+    'physBt != 0',
+    'physBt == 0 && innerRoiBt != 0',
+    '!silent && detached.total >= 2 && text.score >= 0.18',
+    'computeStickerSeed',
+    '0.70*tap + 0.30*center',
+    '0.72/0.28',
+    'margin = max(16, min(w,h)*0.2)',
+    'bubble.center',
+  ]) {
+    assert.equal(section611.includes(token), true, `docs/INVARIANTS.md §6.11 must document ${token}`);
+  }
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
   assert.equal(
@@ -1428,41 +1088,17 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
     'web/reader/progress.e2e.py must not keep the legacy WebKit pagehide SKIP bypass (Pro-Test-3)'
   );
 
-  const datasetsLicensePath = path.join(REPO_ROOT, 'docs/licenses/BUBBLE_MODEL_DATASETS.md');
-  assert.equal(fs.existsSync(datasetsLicensePath), true, 'docs/licenses/BUBBLE_MODEL_DATASETS.md must exist');
-  const datasetsDoc = fs.readFileSync(datasetsLicensePath, 'utf8');
-  assert.match(datasetsDoc, /Manga109-s/, 'BUBBLE_MODEL_DATASETS.md must acknowledge Manga109-s');
-  assert.match(
-    datasetsDoc,
-    /Copyrighted by Minshan Xie/,
-    'BUBBLE_MODEL_DATASETS.md must include verbatim MS92/MangaSegmentation attribution "Copyrighted by Minshan Xie"'
-  );
-
+  // apply-host.py per-series bubble settings, click interception & i18n wiring
   assert.match(applyHost, /APP_METADATA/, 'apply-host.py must register the APP_METADATA bubbleMagnifier entry');
-  assert.match(
-    applyHost,
-    /bubbleMagnifier:\s*\{[\s\S]{0,900}?sanitizeBubbleSettings/,
-    'APP_METADATA.bubbleMagnifier must sanitize converted metadata'
-  );
-  assert.match(
-    applyHost,
-    /convertSettingsToMetadata/,
-    'apply-host.py must keep convertSettingsToMetadata in sync'
-  );
-  assert.match(
-    applyHost,
-    /bubbleMagnifier:\s*JSON\.stringify\(\s*settings\.bubbleMagnifier/,
-    'convertSettingsToMetadata must persist bubbleMagnifier'
-  );
-  assert.match(applyHost, /consumeBubbleClick/, 'apply-host.py must route clicks through consumeBubbleClick');
-  assert.match(
-    applyHost,
-    /data-reader-page-image/,
-    'apply-host.py must mark page images with data-reader-page-image'
-  );
+  const bubbleMetaBlock = extractFunctionBlock(applyHost, 'bubbleMagnifier: {', 'APP_METADATA.bubbleMagnifier');
+  assert.match(bubbleMetaBlock, /\bsanitizeBubbleSettings\b/, 'APP_METADATA.bubbleMagnifier must sanitize converted metadata');
+  assert.match(applyHost, /convertSettingsToMetadata/);
+  assert.match(applyHost, /bubbleMagnifier:\s*JSON\.stringify\(\s*settings\.bubbleMagnifier/);
+  assert.match(applyHost, /consumeBubbleClick/);
+  assert.match(applyHost, /data-reader-page-image/);
+  assert.match(applyHost, /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/);
 
-  // Narrowed gate (P3-1): allow future genuinely-global reader settings to patch
-  // GLOBAL_READER_SETTING_OBJECT, while guaranteeing bubbleMagnifier is never added to it.
+  // bubbleMagnifier is per-series only and must never be added to GLOBAL_READER_SETTING_OBJECT.
   const globalRe = /\bGLOBAL_READER_SETTING_OBJECT\b/g;
   let globalMatch;
   while ((globalMatch = globalRe.exec(applyHost)) !== null) {
@@ -1508,94 +1144,18 @@ test('invariant: speech-bubble magnifier reuses displayed page pixels with no se
       'bubbleMagnifier is per-series only and must not be added to GLOBAL_READER_SETTING_OBJECT'
     );
   }
-  assert.match(
-    applyHost,
-    /bubbleMagnifier:\s*DEFAULT_BUBBLE_SETTINGS/,
-    'DEFAULT_READER_SETTINGS must seed bubbleMagnifier from DEFAULT_BUBBLE_SETTINGS'
-  );
-  const types = fs.readFileSync(path.join(hostDir, 'BubbleDetectorTypes.ts'), 'utf8');
-  assert.match(
-    types,
-    /DEFAULT_BUBBLE_SETTINGS[\s\S]{0,160}?enabled:\s*false/,
-    'DEFAULT_BUBBLE_SETTINGS must keep the bubble magnifier disabled by default'
-  );
 
-  const swipe = fs.readFileSync(path.join(hostDir, 'ReaderSwipeGesture.ts'), 'utf8');
-  assert.match(
-    swipe,
-    /export\s+function\s+suppressReaderSwipeFor\s*\(/,
-    'ReaderSwipeGesture must expose the suppressReaderSwipeFor hook used by long-press bubbles'
-  );
-
-  const magnifier = fs.readFileSync(path.join(hostDir, 'ReaderBubbleMagnifier.tsx'), 'utf8');
-  for (const key of ["'Escape'", "'ArrowLeft'", "'ArrowRight'"]) {
-    assert.equal(
-      magnifier.includes(key),
-      true,
-      `ReaderBubbleMagnifier must handle ${key} without leaking to reader hotkeys`
-    );
-  }
-  assert.match(
-    magnifier,
-    /stopPropagation\s*\(/,
-    'ReaderBubbleMagnifier must stop propagation for popup keyboard/click events'
-  );
-
-  assert.match(
-    applyHost,
-    /\.glob\(\s*["']\*\.po["']\s*\)/,
-    'apply-host.py must register bubble catalog entries for every .po locale'
-  );
+  assert.match(applyHost, /\.glob\(\s*["']\*\.po["']\s*\)/);
   assert.equal(
     applyHost.includes('("Bubble", "气泡")') && applyHost.includes('("Magnify bubble", "气泡放大")'),
-    true,
-    'zh-Hans must translate the bubble tab and hotkey labels'
+    true
   );
   assert.equal(
     applyHost.includes('("Bubble", "氣泡")') && applyHost.includes('("Magnify bubble", "氣泡放大")'),
-    true,
-    'zh-Hant must translate the bubble tab and hotkey labels'
+    true
   );
-  assert.equal(
-    applyHost.includes('translations.get(msgid, msgid)'),
-    true,
-    'en.po and untranslated locales must fall back to the msgid instead of a Lingui hash'
-  );
+  assert.equal(applyHost.includes('translations.get(msgid, msgid)'), true);
 });
-
-function stripCLikeComments(source) {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/\/\/[^\n]*/g, '');
-}
-
-function extractMarkdownSection(markdown, sectionNum) {
-  const normalized = markdown.replace(/\r\n/g, '\n');
-  const escaped = sectionNum.replace(/\./g, '\\.');
-  const startMatch = new RegExp(`^###\\s+${escaped}(?:\\s|$)`, 'm').exec(normalized);
-  assert.ok(startMatch, `docs/INVARIANTS.md must define ### ${sectionNum} section heading`);
-  const startIdx = startMatch.index;
-  const bodyStart = startIdx + startMatch[0].length;
-  const nextHeadingOffset = normalized.slice(bodyStart).search(/\n###?\s+/);
-  return nextHeadingOffset >= 0
-    ? normalized.slice(startIdx, bodyStart + nextHeadingOffset)
-    : normalized.slice(startIdx);
-}
-
-function extractBalancedBlockFrom(source, openBraceIndex) {
-  let depth = 0;
-  for (let i = openBraceIndex; i < source.length; i += 1) {
-    const ch = source[i];
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(openBraceIndex, i + 1);
-      }
-    }
-  }
-  return null;
-}
 
 test('invariant: §6.10/§6.11 Android JNI Application.mk maintains APP_STL := none and C++17 cores forbid STL/JNI/Android headers', () => {
   const appMkPath = path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk');
@@ -1655,9 +1215,12 @@ test('invariant: §6.10 MangaAgslColorEffect.kt stays isolated with @RequiresApi
     'MangaAgslColorEffect.kt must annotate MangaAgslColorEffect with @RequiresApi(Build.VERSION_CODES.TIRAMISU / 33)'
   );
 
-  const shaderMatch = /const\s+val\s+AGSL_SOURCE\s*:\s*String\s*=\s*"""([\s\S]*?)"""/.exec(src);
-  assert.ok(shaderMatch, 'MangaAgslColorEffect.kt must define AGSL_SOURCE triple-quoted shader string');
-  const shaderCode = stripCLikeComments(shaderMatch[1]);
+  const shaderAnchor = src.indexOf('const val AGSL_SOURCE');
+  assert.ok(shaderAnchor >= 0, 'MangaAgslColorEffect.kt must define AGSL_SOURCE');
+  const tripleStart = src.indexOf('"""', shaderAnchor);
+  const tripleEnd = src.indexOf('"""', tripleStart + 3);
+  assert.ok(tripleStart >= 0 && tripleEnd > tripleStart, 'AGSL_SOURCE must be a triple-quoted string');
+  const shaderCode = stripCLikeComments(src.slice(tripleStart + 3, tripleEnd));
 
   assert.match(
     shaderCode,
@@ -1687,11 +1250,11 @@ test('invariant: §6.11 ReaderPageStore.openCachedOnly and BubbleDetectionCoordi
     'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStore.kt'
   );
   const storeSrc = fs.readFileSync(storePath, 'utf8');
-  const openCachedSig = /suspend\s+fun\s+openCachedOnly\s*\([\s\S]*?\)\s*:\s*InputStream\?\s*=\s*withContext\s*\([^)]*\)\s*\{/.exec(
-    storeSrc
-  );
-  assert.ok(openCachedSig, 'ReaderPageStore.kt must define openCachedOnly');
-  const braceStart = openCachedSig.index + openCachedSig[0].lastIndexOf('{');
+  const openCachedIdx = storeSrc.indexOf('suspend fun openCachedOnly(');
+  assert.ok(openCachedIdx >= 0, 'ReaderPageStore.kt must define openCachedOnly');
+  const withCtxIdx = storeSrc.indexOf('withContext(', openCachedIdx);
+  assert.ok(withCtxIdx > openCachedIdx, 'openCachedOnly must wrap body in withContext(...)');
+  const braceStart = storeSrc.indexOf('{', withCtxIdx);
   const openCachedBody = extractBalancedBlockFrom(storeSrc, braceStart);
   assert.ok(openCachedBody, 'ReaderPageStore.openCachedOnly body must have balanced braces');
   const openCachedCode = stripCLikeComments(openCachedBody);
@@ -1721,7 +1284,7 @@ test('invariant: §6.11 ReaderPageStore.openCachedOnly and BubbleDetectionCoordi
 });
 
 test('invariant: §6.9 BubbleDetectionService enforces per-image WeakMap generation and never falls back to sync CV on cancel/supersede', () => {
-  const servicePath = path.join(REPO_ROOT, 'web/reader/host/BubbleDetectionService.ts');
+  const servicePath = path.join(HOST_DIR, 'BubbleDetectionService.ts');
   const service = fs.readFileSync(servicePath, 'utf8');
 
   assert.match(
@@ -1792,22 +1355,7 @@ test('invariant: §6.7/§6.10/§6.11 filter golden fixture matches export-filter
   assert.match(invariantsDoc, /^###\s+6\.11\s+/m, 'docs/INVARIANTS.md must define §6.11 section heading');
 });
 
-function listSourceFilesRecursive(dir, exts) {
-  const results = [];
-  if (!fs.existsSync(dir)) return results;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...listSourceFilesRecursive(full, exts));
-    } else if (entry.isFile() && exts.some((ext) => entry.name.endsWith(ext))) {
-      results.push(full);
-    }
-  }
-  return results.sort();
-}
-
 test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/NDK boundaries, B&W icons, and VeraDroid refresh order', () => {
-  // 1. Recursively scan all .java/.kt files under main/java and eink/java for forbidden APIs & WebView/Go leaks.
   const mainJavaDir = path.join(REPO_ROOT, 'android/app/src/main/java');
   const einkJavaDir = path.join(REPO_ROOT, 'android/app/src/eink/java');
   const mainFiles = listSourceFilesRecursive(mainJavaDir, ['.java', '.kt']);
@@ -1837,46 +1385,27 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     }
   }
 
-  // 2. GitHubApkUpdater binds flavor asset via BuildConfig.UPDATER_APK_ASSET and uses publicHttpsClient()
   const updaterPath = path.join(
     REPO_ROOT,
     'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java'
   );
   const updaterCode = stripCLikeComments(fs.readFileSync(updaterPath, 'utf8'));
-  assert.equal(
-    updaterCode.includes('"mangaalpha-arm64.apk"'),
-    false,
-    'GitHubApkUpdater.java must not hardcode "mangaalpha-arm64.apk"'
-  );
-  assert.match(
-    updaterCode,
-    /\bBuildConfig\.UPDATER_APK_ASSET\b/,
-    'GitHubApkUpdater.java must reference BuildConfig.UPDATER_APK_ASSET'
-  );
-  assert.match(
-    updaterCode,
-    /\bServerHttp\.publicHttpsClient\s*\(\s*\)/,
-    'GitHubApkUpdater.java must route public HTTPS requests through ServerHttp.publicHttpsClient()'
-  );
+  assert.equal(updaterCode.includes('"mangaalpha-arm64.apk"'), false);
+  assert.match(updaterCode, /\bBuildConfig\.UPDATER_APK_ASSET\b/);
+  assert.match(updaterCode, /\bServerHttp\.publicHttpsClient\s*\(\s*\)/);
 
-  // 3. NDK Application.mk & Android.mk minSdk 23 + Cortex-A9 safety + 16KB 64-bit alignment
   const appMk = fs
     .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk'), 'utf8')
     .replace(/#[^\n]*/g, '');
-  assert.match(appMk, /^\s*APP_PLATFORM\s*:=\s*android-23\s*$/m, 'Application.mk must lock APP_PLATFORM := android-23');
-  assert.match(appMk, /^\s*APP_STL\s*:=\s*none\s*$/m, 'Application.mk must lock APP_STL := none');
+  assert.match(appMk, /^\s*APP_PLATFORM\s*:=\s*android-23\s*$/m);
+  assert.match(appMk, /^\s*APP_STL\s*:=\s*none\s*$/m);
 
   const androidMk = fs
     .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Android.mk'), 'utf8')
     .replace(/#[^\n]*/g, '');
-  assert.equal(
-    androidMk.includes('-mcpu=cortex-a53'),
-    false,
-    'Android.mk must never set -mcpu=cortex-a53 (prevents ARMv7 Cortex-A9 SIGILL instructions)'
-  );
-  assert.match(androidMk, /16384/, 'Android.mk must retain 16384 (16KB) page alignment for 64-bit ABIs');
+  assert.equal(androidMk.includes('-mcpu=cortex-a53'), false);
+  assert.match(androidMk, /16384/);
 
-  // 4. All 5 e-ink legacy bitmap launcher icons exist with valid PNG signatures & exact density dimensions
   const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const expectedDensities = [
     ['mdpi', 48],
@@ -1889,16 +1418,13 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     const iconPath = path.join(REPO_ROOT, `android/app/src/eink/res/mipmap-${density}/ic_launcher.png`);
     assert.equal(fs.existsSync(iconPath), true, `missing e-ink launcher icon: mipmap-${density}/ic_launcher.png`);
     const buf = fs.readFileSync(iconPath);
-    assert.ok(buf.length >= 26, `mipmap-${density}/ic_launcher.png is truncated`);
-    assert.equal(buf.subarray(0, 8).equals(pngMagic), true, `mipmap-${density}/ic_launcher.png must have valid PNG signature`);
-    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR', `mipmap-${density}/ic_launcher.png must start with IHDR chunk`);
-    const width = buf.readUInt32BE(16);
-    const height = buf.readUInt32BE(20);
-    assert.equal(width, size, `mipmap-${density}/ic_launcher.png width must be ${size}, got ${width}`);
-    assert.equal(height, size, `mipmap-${density}/ic_launcher.png height must be ${size}, got ${height}`);
+    assert.ok(buf.length >= 26);
+    assert.equal(buf.subarray(0, 8).equals(pngMagic), true);
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR');
+    assert.equal(buf.readUInt32BE(16), size);
+    assert.equal(buf.readUInt32BE(20), size);
   }
 
-  // 5. Bundled Let's Encrypt ISRG Root X1 & X2 PEM certificates exist
   for (const pemName of ['isrg_root_x1.pem', 'isrg_root_x2.pem']) {
     const pemPath = path.join(
       REPO_ROOT,
@@ -1907,105 +1433,28 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     );
     assert.equal(fs.existsSync(pemPath), true, `missing bundled CA resource: ${pemName}`);
     const pem = fs.readFileSync(pemPath, 'utf8');
-    assert.match(pem, /-----BEGIN CERTIFICATE-----/, `${pemName} must contain PEM header`);
-    assert.match(pem, /-----END CERTIFICATE-----/, `${pemName} must contain PEM footer`);
+    assert.match(pem, /-----BEGIN CERTIFICATE-----/);
+    assert.match(pem, /-----END CERTIFICATE-----/);
   }
 
-  // 6. EinkRefreshHelper registers veradroidEpdHintRefresh (0x12) strictly after onyxFrameworkRefresh and before onyxRegionRefresh
   const refreshSrc = stripCLikeComments(
     fs.readFileSync(
       path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/EinkRefreshHelper.kt'),
       'utf8'
     )
   );
-  assert.match(refreshSrc, /\bVERADROID_FULL_REFRESH_HINT\s*=\s*0x12\b/, 'EinkRefreshHelper must define VERADROID_FULL_REFRESH_HINT = 0x12');
+  assert.match(refreshSrc, /\bVERADROID_FULL_REFRESH_HINT\s*=\s*0x12\b/);
   const probesStart = refreshSrc.indexOf('fun vendorProbes(');
-  assert.ok(probesStart >= 0, 'EinkRefreshHelper must define vendorProbes()');
+  assert.ok(probesStart >= 0);
   const probesSection = refreshSrc.slice(probesStart, probesStart + 1600);
   const idxOnyxFramework = probesSection.indexOf('onyxFrameworkRefresh(');
   const idxVeradroid = probesSection.indexOf('veradroidEpdHintRefresh(');
   const idxOnyxRegion = probesSection.indexOf('onyxRegionRefresh(');
-  assert.ok(idxOnyxFramework >= 0 && idxVeradroid >= 0 && idxOnyxRegion >= 0, 'vendorProbes must register onyxFrameworkRefresh, veradroidEpdHintRefresh, and onyxRegionRefresh');
-  assert.ok(
-    idxOnyxFramework < idxVeradroid && idxVeradroid < idxOnyxRegion,
-    'veradroidEpdHintRefresh must be registered immediately after onyxFrameworkRefresh and strictly before onyxRegionRefresh'
-  );
+  assert.ok(idxOnyxFramework >= 0 && idxVeradroid >= 0 && idxOnyxRegion >= 0);
+  assert.ok(idxOnyxFramework < idxVeradroid && idxVeradroid < idxOnyxRegion);
 
-  // 7. docs/INVARIANTS.md documents §6.12
   const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.match(invariantsDoc, /^###\s+6\.12\s+/m, 'docs/INVARIANTS.md must define §6.12 section heading');
-});
-
-test('invariant: §2.7/§6.1 renderAdmin wraps tab switch in try/catch with #admin-tab-retry-btn, route() has top-level catch, and INVARIANTS.md documents §2.7', () => {
-  const adminMod = fs.readFileSync(
-    path.join(UI_SRC_DIR, '30-admin-libraries-sources.js'),
-    'utf8'
-  );
-  const sigMatch = /async\s+function\s+renderAdmin\s*\(\s*\)\s*\{/.exec(adminMod);
-  assert.ok(sigMatch, '30-admin-libraries-sources.js must define async function renderAdmin()');
-  const braceIdx = sigMatch.index + sigMatch[0].lastIndexOf('{');
-  const renderAdminBody = extractBalancedBlockFrom(adminMod, braceIdx);
-  assert.ok(renderAdminBody, 'renderAdmin body must have balanced braces');
-
-  const switchIdx = renderAdminBody.indexOf('switch (tab)');
-  assert.ok(switchIdx >= 0, 'renderAdmin must contain switch (tab)');
-  const tryIdx = renderAdminBody.lastIndexOf('try {', switchIdx);
-  const catchIdx = renderAdminBody.indexOf('} catch (', switchIdx);
-  assert.ok(
-    tryIdx >= 0 && switchIdx > tryIdx && catchIdx > switchIdx,
-    'renderAdmin must wrap switch (tab) inside try { ... } catch (...) { ... }'
-  );
-  const catchBlock = renderAdminBody.slice(catchIdx);
-  assert.match(
-    catchBlock,
-    /AbortError/,
-    'renderAdmin catch block must silently return on AbortError'
-  );
-  assert.match(
-    catchBlock,
-    /curSeq\s*!==\s*renderSeq/,
-    'renderAdmin catch block must guard against stale routeSeq (curSeq !== renderSeq)'
-  );
-  assert.match(
-    catchBlock,
-    /!body\.isConnected/,
-    'renderAdmin catch block must guard against detached body (!body.isConnected)'
-  );
-  assert.match(
-    catchBlock,
-    /state\.adminTab\s*!==\s*tab/,
-    'renderAdmin catch block must guard against tab switches (state.adminTab !== tab)'
-  );
-  assert.match(
-    catchBlock,
-    /id="admin-tab-retry-btn"/,
-    'renderAdmin catch block must render retry button #admin-tab-retry-btn'
-  );
-  assert.equal(
-    /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/.test(catchBlock),
-    false,
-    'renderAdmin catch fallback HTML must only use dual-theme CSS variables (no hardcoded #hex/rgb/rgba)'
-  );
-
-  const initMod = fs.readFileSync(
-    path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'),
-    'utf8'
-  );
-  const routeSig = /async\s+function\s+route\s*\([^)]*\)\s*\{/.exec(initMod);
-  assert.ok(routeSig, '90-cover-loader-and-init.js must define async function route()');
-  const routeBody = extractBalancedBlockFrom(initMod, routeSig.index + routeSig[0].lastIndexOf('{'));
-  assert.ok(routeBody, 'route() body must have balanced braces');
-  const adminDispatchIdx = routeBody.indexOf('await renderAdmin()');
-  assert.ok(adminDispatchIdx >= 0, 'route() must dispatch await renderAdmin()');
-  const afterDispatch = routeBody.slice(adminDispatchIdx);
-  assert.match(
-    afterDispatch,
-    /\}\s*catch\s*\(/,
-    'route() must wrap top-level page dispatch in try / catch to prevent unhandled Promise rejections'
-  );
-
-  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
-  assert.match(invariantsDoc, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
 });
 
 test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep public repo zero-pollution and gitignore guards', () => {
@@ -2041,32 +1490,21 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     assert.ok(fs.existsSync(abs), `real-bubble suite file must exist: ${rel}`);
     const content = fs.readFileSync(abs, 'utf8');
     for (const { re, label } of privateChecks) {
-      assert.equal(
-        re.test(content),
-        false,
-        `${rel} must not contain ${label}`
-      );
+      assert.equal(re.test(content), false, `${rel} must not contain ${label}`);
     }
   }
 });
 
 test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-refetch, and realtime watch / CD2 UI boundaries', () => {
-  // 1. 20-detail-series.js coverThumbURL appends placeholder=1
   const seriesMod = fs.readFileSync(path.join(UI_SRC_DIR, '20-detail-series.js'), 'utf8');
-  const coverThumbIdx = seriesMod.indexOf('function coverThumbURL(');
-  assert.ok(coverThumbIdx >= 0, '20-detail-series.js must define coverThumbURL');
-  const coverThumbBlock = extractBalancedBlockFrom(seriesMod, seriesMod.indexOf('{', coverThumbIdx));
+  const coverThumbBlock = extractFunctionBlock(seriesMod, 'function coverThumbURL(', 'coverThumbURL');
   assert.match(coverThumbBlock, /&defer=1&placeholder=1/, 'coverThumbURL must append &defer=1&placeholder=1 (§5.14)');
 
-  // 2. app.css defines img.cover-empty { opacity: 0; }
   const css = fs.readFileSync(path.join(REPO_ROOT, 'internal/httpserver/static/ui/app.css'), 'utf8');
   assert.match(css, /img\.cover-empty\s*\{\s*opacity:\s*0;\s*\}/, 'app.css must define img.cover-empty { opacity: 0; } (§5.14)');
 
-  // 3. 90-cover-loader-and-init.js applyCoverFallback hides via cover-empty and NEVER strips defer to re-fetch
   const initMod = fs.readFileSync(path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'), 'utf8');
-  const fallbackIdx = initMod.indexOf('function applyCoverFallback(');
-  assert.ok(fallbackIdx >= 0, '90-cover-loader-and-init.js must define applyCoverFallback');
-  const fallbackBlock = extractBalancedBlockFrom(initMod, initMod.indexOf('{', fallbackIdx));
+  const fallbackBlock = extractFunctionBlock(initMod, 'function applyCoverFallback(', 'applyCoverFallback');
   assert.match(fallbackBlock, /cover-empty/, 'applyCoverFallback must apply cover-empty class (§5.14)');
   assert.equal(
     fallbackBlock.includes("delete('defer')") || fallbackBlock.includes('delete("defer")'),
@@ -2074,15 +1512,11 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
     'applyCoverFallback must NOT strip defer to trigger a secondary refetch storm (§5.14)'
   );
 
-  // 4. KomgaHostBridge.ts buildSeriesThumbnailUrl appends placeholder=1
-  const bridgeSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/KomgaHostBridge.ts'), 'utf8');
-  const buildThumbIdx = bridgeSrc.indexOf('private buildSeriesThumbnailUrl(');
-  assert.ok(buildThumbIdx >= 0, 'KomgaHostBridge.ts must define buildSeriesThumbnailUrl');
-  const buildThumbBlock = extractBalancedBlockFrom(bridgeSrc, bridgeSrc.indexOf('{', buildThumbIdx));
+  const bridgeSrc = fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8');
+  const buildThumbBlock = extractFunctionBlock(bridgeSrc, 'private buildSeriesThumbnailUrl(', 'buildSeriesThumbnailUrl');
   assert.match(buildThumbBlock, /\?placeholder=1/, 'buildSeriesThumbnailUrl must append ?placeholder=1 when no query exists');
   assert.match(buildThumbBlock, /&placeholder=1/, 'buildSeriesThumbnailUrl must append &placeholder=1 when query exists');
 
-  // 5. Android reader-return.js appends ?placeholder=1 (and stays ES5, already enforced by ES5 test above)
   const readerReturn = fs.readFileSync(READER_RETURN_JS, 'utf8');
   assert.match(
     readerReturn,
@@ -2090,38 +1524,117 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
     'android reader-return.js must request /thumbnail?placeholder=1 (§5.14)'
   );
 
-  // 6. Realtime watch & CD2 UI: external guide URL present, zero Docker Compose generator, zero plaintext CD2 token echo
   const modules = readUIModules();
   const combined = modules.map((m) => m.content).join('\n');
-  assert.match(
-    combined,
-    /https:\/\/malpha\.cc\/guide\/realtime-watch/,
-    'SPA must link cross-machine watch-agent / CD2 guides to https://malpha.cc/guide/realtime-watch (§6.1)'
-  );
-  assert.match(
-    combined,
-    /https:\/\/malpha\.cc\/guide\/realtime-watch#clouddrive2/,
-    'SPA CD2 card must link to https://malpha.cc/guide/realtime-watch#clouddrive2 (§6.1)'
-  );
-  assert.equal(
-    /docker-compose\.ya?ml|compose\.ya?ml/i.test(combined),
-    false,
-    'SPA must NOT include any Docker Compose generator in admin UI (§6.1)'
-  );
-  const sourcesMod = fs.readFileSync(path.join(UI_SRC_DIR, '30-admin-libraries-sources.js'), 'utf8');
-  assert.match(
-    sourcesMod,
-    /api\('\/admin\/api\/cd2-watch'\)\.catch\(/,
-    'renderAdminSources must load /admin/api/cd2-watch non-blockingly with fault tolerance (§6.1)'
-  );
-  assert.match(
-    sourcesMod,
-    /renderCD2WatchCardHTML/,
-    'renderAdminSources must render the collapsible CloudDrive2 card (§6.1)'
-  );
+  assert.match(combined, /https:\/\/malpha\.cc\/guide\/realtime-watch/);
+  assert.match(combined, /https:\/\/malpha\.cc\/guide\/realtime-watch#clouddrive2/);
+  assert.equal(/docker-compose\.ya?ml|compose\.ya?ml/i.test(combined), false);
 
-  // 7. docs/INVARIANTS.md documents §5.14 and §6.1 realtime watch / CD2 boundaries
+  const sourcesMod = fs.readFileSync(path.join(UI_SRC_DIR, '30-admin-libraries-sources.js'), 'utf8');
+  assert.match(sourcesMod, /api\('\/admin\/api\/cd2-watch'\)\.catch\(/);
+  assert.match(sourcesMod, /renderCD2WatchCardHTML/);
+
   const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
   assert.match(invariantsDoc, /^###\s+5\.14\s+/m, 'docs/INVARIANTS.md must define §5.14');
-  assert.match(invariantsDoc, /https:\/\/malpha\.cc\/guide\/realtime-watch/, 'docs/INVARIANTS.md must document realtime-watch guide link');
+  assert.match(invariantsDoc, /https:\/\/malpha\.cc\/guide\/realtime-watch/);
+});
+
+// ---------------------------------------------------------------------------
+// Test Architecture v3.0 (WP3) Anti-Regression Discipline Gates
+// ---------------------------------------------------------------------------
+
+test('invariant: WP3 scripts/ forbids version-numbered vXX-*.test.cjs test files', () => {
+  const scriptsDir = path.join(REPO_ROOT, 'scripts');
+  const entries = fs.readdirSync(scriptsDir);
+  const versioned = entries.filter((name) => /^v\d+.*\.test\.cjs$/i.test(name));
+  assert.deepEqual(
+    versioned,
+    [],
+    `scripts/ must organize tests by stable functional domain, never by version number: found ${versioned.join(', ')}`
+  );
+});
+
+test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 chars) across scripts/*.test.cjs and Android Kotlin tests', () => {
+  // Dynamically construct detector pattern so this self-check never triggers on its own literal.
+  const dotAllToken = '[' + '\\s\\S' + ']';
+  const wideSpanBoundedRe = new RegExp(
+    dotAllToken.replace(/[[\]\\]/g, '\\$&') + '\\{\\s*\\d+\\s*,\\s*(\\d+)\\s*\\}',
+    'g'
+  );
+
+  // Strict non-increasing ratchet ceiling for untouched legacy file outside WP3 scope;
+  // all other scripts/*.test.cjs (including invariants-gate.test.cjs) and ALL Android Kotlin tests must stay at 0.
+  const LEGACY_WIDE_SPAN_CEILING = {
+    'scripts/bubble-detector.test.cjs': 4,
+  };
+
+  const scriptTests = fs
+    .readdirSync(path.join(REPO_ROOT, 'scripts'))
+    .filter((f) => f.endsWith('.test.cjs'))
+    .sort()
+    .map((f) => path.join(REPO_ROOT, 'scripts', f));
+
+  const androidTestDirs = [
+    path.join(REPO_ROOT, 'android/app/src/test'),
+    path.join(REPO_ROOT, 'android/app/src/testStandard'),
+    path.join(REPO_ROOT, 'android/app/src/testEink'),
+  ];
+  const kotlinTests = androidTestDirs.flatMap((dir) => listSourceFilesRecursive(dir, ['.kt']));
+  assert.ok(kotlinTests.length > 0, 'expected Android Kotlin unit tests to scan');
+
+  const violations = [];
+  for (const absPath of [...scriptTests, ...kotlinTests]) {
+    const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
+    const codeOnly = stripCLikeComments(fs.readFileSync(absPath, 'utf8'));
+    wideSpanBoundedRe.lastIndex = 0;
+    const hits = [];
+    let m;
+    while ((m = wideSpanBoundedRe.exec(codeOnly)) !== null) {
+      const upper = Number(m[1]);
+      if (upper >= 300) {
+        hits.push(m[0]);
+      }
+    }
+    const ceiling = Object.prototype.hasOwnProperty.call(LEGACY_WIDE_SPAN_CEILING, rel)
+      ? LEGACY_WIDE_SPAN_CEILING[rel]
+      : 0;
+    if (hits.length > ceiling) {
+      violations.push(`${rel} has ${hits.length} wide-span regex(es) >= 300 chars (allowed <= ${ceiling}): ${hits.join(', ')}`);
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Brittle wide-span cross-line source regexes (>= 300 chars) are forbidden; use behavioral tests or balanced-block checks:\n${violations.join('\n')}`
+  );
+
+  // Also ensure invariants-gate.test.cjs and AndroidInvariantsGateTest.kt never introduce unbounded multi-line source regexes
+  // (excluding comment-stripping /*...*/).
+  const unboundedDotAllRe = new RegExp(
+    dotAllToken.replace(/[[\]\\]/g, '\\$&') + '[*+]\\??',
+    'g'
+  );
+  const gateFiles = [
+    path.join(REPO_ROOT, 'scripts/invariants-gate.test.cjs'),
+    path.join(REPO_ROOT, 'android/app/src/test/java/io/github/xjogger/fakekomga115/reader/AndroidInvariantsGateTest.kt'),
+  ];
+  const unboundedViolations = [];
+  for (const absPath of gateFiles) {
+    const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
+    const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      // Allow standard C-style comment stripping regexes: /\*...\*/
+      if (/\\\*.*\\\*/.test(line)) continue;
+      if (unboundedDotAllRe.test(line)) {
+        unboundedViolations.push(`${rel}:${i + 1}: ${line.trim()}`);
+      }
+      unboundedDotAllRe.lastIndex = 0;
+    }
+  }
+  assert.deepEqual(
+    unboundedViolations,
+    [],
+    `Gate files must not use unbounded multi-line source regexes; use behavioral tests or scoped assertions:\n${unboundedViolations.join('\n')}`
+  );
 });

@@ -3,7 +3,15 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const os = require('node:os');
+const {
+  UI_SRC_DIR,
+  LEGACY_APP_JS,
+  MAX_MODULE_LINES,
+  listAppJSModules,
+  readAppJSSource,
+  checkAppJSBundle,
+} = require('./ui-bundle.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const APP_CSS_PATH = path.join(ROOT, 'internal/httpserver/static/ui/app.css');
@@ -1802,252 +1810,6 @@ test('admin libraries supports oneshotsDirectory quick-fill, create/edit payload
   });
 });
 
-test('metadata center renders schemaFormat badges, -wal warnings, and streams SQLite uploads via XHR + FormData with progress', async () => {
-  let progressSnapshots = [];
-  const overview = {
-    recommendedRepoUrl: 'https://example.test/repo.json',
-    repos: [],
-    sources: [
-      {
-        id: 'src-komga',
-        kind: 'offline_sqlite',
-        schemaFormat: 'komga_sqlite_v1',
-        name: 'Komga DB 挂载源',
-        localPath: '/data/komga/database.sqlite',
-        enabled: true,
-        ready: true,
-        entryCount: 1200,
-        tagDictSourceId: 'dict-1',
-        walWarning: true,
-        walWarningBytes: 4 * 1024 * 1024,
-        walWarningMessage: '检测到同目录存在未 Checkpoint 的 -wal 日志，可能缺少最新增量数据；请先停止 Komga 或执行 Checkpoint 后再同步',
-      },
-      {
-        id: 'src-v2',
-        kind: 'offline_sqlite',
-        schemaFormat: 'mangaalpha_meta_v2',
-        name: '开放包 v2',
-        repoId: 'fixture-repo',
-        tagDictSourceId: 'dict-1',
-        enabled: true,
-        ready: true,
-        entryCount: 500,
-      },
-      {
-        id: 'src-v1',
-        kind: 'offline_sqlite',
-        schemaFormat: 'mangaalpha_meta_v1',
-        name: '开放包 v1',
-        enabled: true,
-        ready: true,
-        entryCount: 300,
-      },
-      {
-        id: 'src-gal',
-        kind: 'offline_sqlite',
-        schemaFormat: 'gallery_v1',
-        name: '图库源',
-        enabled: true,
-        ready: true,
-        entryCount: 900,
-      },
-    ],
-    libraryChains: {},
-    syncs: [],
-    scrapeRuns: [],
-  };
-
-  const bgmStatus = {
-    totalSeries: 10,
-    matchedCount: 5,
-    pendingCount: 2,
-    unmatchedCount: 3,
-    archive: { ready: true, subjectCount: 100 },
-  };
-
-  const h = createV34Harness({
-    includeScraper: true,
-    pathname: '/admin',
-    search: '?tab=bangumi',
-    apiHandler: async (url) => {
-      if (url === '/admin/api/bangumi/status') return bgmStatus;
-      if (url.startsWith('/admin/api/bangumi/runs')) return [];
-      if (url === '/admin/api/libraries') return [];
-      if (url.startsWith('/admin/api/bangumi/tracker')) return {};
-      if (url === '/admin/api/metadata/overview') return overview;
-      if (url === '/admin/api/metadata/scrape-runs') return [];
-      return {};
-    },
-    xhrHandler: (xhr) => {
-      if (xhr.upload && typeof xhr.upload.onprogress === 'function') {
-        xhr.upload.onprogress({ lengthComputable: true, loaded: 512 * 1024, total: 1024 * 1024 });
-        progressSnapshots.push(h.doc.getElementById('emas-upload-status')?.textContent || h.doc.getElementById('ems-upload-status')?.textContent || '');
-        xhr.upload.onprogress({ lengthComputable: true, loaded: 1024 * 1024, total: 1024 * 1024 });
-      }
-      xhr.status = 201;
-      xhr.responseText = JSON.stringify({
-        id: 'src-komga-up',
-        name: 'Komga 导入库',
-        kind: 'offline_sqlite',
-        schemaFormat: 'komga_sqlite_v1',
-        walWarning: false,
-      });
-      xhr.onload();
-    },
-  });
-
-  const body = h.doc.createElement('div');
-  body.id = 'admin-tab-body';
-
-  h.ctx.paintAdminBangumi(body, bgmStatus, [], {}, overview);
-
-  // Friendly schemaFormat badges & walWarning alert
-  assert.match(body.innerHTML, />Komga DB</);
-  assert.match(body.innerHTML, />开放规范 v2</);
-  assert.match(body.innerHTML, />开放规范 v1</);
-  assert.match(body.innerHTML, />图库 v1</);
-  assert.match(body.innerHTML, /extmeta-wal-warning/);
-  assert.match(body.innerHTML, /未 Checkpoint 的 -wal 日志/);
-
-  // 1. Add source modal: path tab shows -wal hint; upload tab uses XHR + FormData with metadata fields before file
-  h.doc.getElementById('extmeta-source-add-btn').onclick();
-  assert.match(h.doc.getElementById('emas-pane-path').innerHTML, /请先停止 Komga 或执行 WAL Checkpoint，勿遗漏 -wal/);
-  const emasImportCovers = h.doc.getElementById('emas-import-covers');
-  assert.ok(emasImportCovers);
-  assert.equal(emasImportCovers.indeterminate, true);
-  assert.doesNotMatch(h.modalRoot.innerHTML, /原图不压缩/);
-  assert.doesNotMatch(h.modalRoot.innerHTML, /默认不选/);
-
-  const uploadTabBtn = h.modalRoot.querySelector('button[data-emas-tab="upload"]');
-  const pathTabBtn = h.modalRoot.querySelector('button[data-emas-tab="path"]');
-  const kindSel = h.doc.getElementById('emas-kind');
-  kindSel.value = 'tag_dictionary';
-  uploadTabBtn.onclick();
-  uploadTabBtn.onclick();
-  assert.equal(kindSel.value, 'offline_sqlite');
-  pathTabBtn.onclick();
-  assert.equal(kindSel.value, 'tag_dictionary');
-  uploadTabBtn.onclick();
-  assert.match(h.doc.getElementById('emas-pane-upload').innerHTML, /client_max_body_size/);
-
-  const schema = h.doc.getElementById('emas-schema');
-  assert.equal(schema.disabled, false);
-  schema.value = 'komga_sqlite_v1';
-  schema.onchange();
-  assert.equal(emasImportCovers.checked, true);
-  schema.value = 'gallery_v1';
-  schema.onchange();
-  assert.equal(emasImportCovers.checked, false);
-  schema.value = 'komga_sqlite_v1';
-  schema.onchange();
-  assert.equal(emasImportCovers.checked, true);
-
-  schema.value = '';
-  schema.onchange();
-  assert.equal(emasImportCovers.indeterminate, true);
-  h.doc.getElementById('emas-name').value = '我的 Komga DB';
-  const fakeDbFile = { name: 'database.sqlite', size: 1024 * 1024 };
-  h.doc.getElementById('emas-upload-file').files = [fakeDbFile];
-  await h.doc.getElementById('emas-upload-btn').onclick();
-  await flushMicrotasks();
-
-  assert.equal(h.xhrCalls.length, 1);
-  const addXhr = h.xhrCalls[0];
-  assert.equal(addXhr.method, 'POST');
-  assert.equal(addXhr.url, '/admin/api/metadata/sources/upload');
-  assert.equal(addXhr.withCredentials, true);
-  assert.equal(addXhr.headers['X-FK115-User-Id'], 'u-admin');
-  assert.equal(addXhr.headers['X-FK115-UI'], '1');
-  const addEntries = addXhr.body.entries();
-  assert.equal(addEntries[0][0], 'name', 'metadata fields must precede file part for direct streaming');
-  assert.equal(addXhr.body.get('importCovers'), null);
-  assert.equal(addEntries[addEntries.length - 1][0], 'file');
-  assert.equal(addEntries[addEntries.length - 1][1], fakeDbFile);
-  assert.match(progressSnapshots[0], /50%/);
-
-  // 2. Edit source modal: shows walWarning & supports streaming upload replacement with sourceId before file
-  body.querySelector('button[data-extmeta-src-edit="src-komga"]').onclick();
-  assert.match(h.doc.getElementById('modal-body').innerHTML, /未 Checkpoint 的 -wal 日志/);
-  assert.match(h.doc.getElementById('ems-pane-path').innerHTML, /请先停止 Komga 或执行 WAL Checkpoint/);
-  assert.equal(h.doc.getElementById('ems-import-covers').checked, false);
-
-  h.modalRoot.querySelector('button[data-ems-tab="upload"]').onclick();
-  const dict = h.doc.getElementById('ems-tag-dict');
-  assert.equal(dict.value, 'dict-1');
-  dict.value = '';
-  h.doc.getElementById('ems-upload-file').files = [fakeDbFile];
-  await h.doc.getElementById('ems-upload-btn').onclick();
-  await flushMicrotasks();
-
-  assert.equal(h.xhrCalls.length, 2);
-  const editEntries = h.xhrCalls[1].body.entries();
-  assert.deepEqual(editEntries[0], ['sourceId', 'src-komga']);
-  assert.equal(editEntries[editEntries.length - 1][0], 'file');
-  assert.equal(h.xhrCalls[1].body.get('tagDictSourceId'), '');
-  assert.equal(h.xhrCalls[1].body.get('importCovers'), 'false');
-
-  body.querySelector('button[data-extmeta-src-edit="src-v2"]').onclick();
-  h.modalRoot.querySelector('button[data-ems-tab="upload"]').onclick();
-  assert.match(h.doc.getElementById('ems-pane-upload').innerHTML, /仓库订阅管理.*关联标签词典/);
-  for (const id of ['ems-enabled', 'ems-tag-dict', 'ems-tag-mode', 'ems-auto-update']) {
-    assert.equal(h.doc.getElementById(id).disabled, true);
-  }
-  h.doc.getElementById('ems-upload-file').files = [fakeDbFile];
-  await h.doc.getElementById('ems-upload-btn').onclick();
-  assert.equal(h.xhrCalls[2].body.get('tagDictSourceId'), 'dict-1');
-
-  body.querySelector('button[data-extmeta-src-edit="src-v2"]').onclick();
-  h.modalRoot.querySelector('button[data-ems-tab="upload"]').onclick();
-  h.modalRoot.querySelector('button[data-ems-tab="path"]').onclick();
-  assert.equal(h.doc.getElementById('ems-tag-dict').disabled, false);
-});
-
-test('upload authentication failures close the modal and recover the current route', async () => {
-  const h = createV34Harness({
-    includeRouter: true,
-    pathname: '/admin',
-    search: '?tab=bangumi',
-    apiHandler: async (url) => {
-      if (url === '/admin/api/auth/status') {
-        return { claimed: true, authenticated: true, userId: 'new-admin', isAdmin: true };
-      }
-      return {};
-    },
-    xhrHandler: () => {},
-  });
-  const upload = (status, code, changeUser = false) => {
-    h.ctx.openModal({ title: 'Upload', bodyHTML: '<input type="file">' });
-    const pending = h.ctx.xhrUploadFormData('/admin/api/metadata/sources/upload', new FakeFormData());
-    const xhr = h.xhrCalls.at(-1);
-    if (changeUser) h.state.auth.userId = 'new-admin';
-    xhr.status = status;
-    xhr.responseText = JSON.stringify({ error: code });
-    xhr.onload();
-    return pending;
-  };
-  await assert.rejects(upload(401, 'UNAUTHORIZED'), { status: 401, code: 'UNAUTHORIZED' });
-  assert.equal(h.modalRoot.innerHTML, '');
-  assert.deepEqual(h.navigated, ['/login?redirect=%2Fadmin%3Ftab%3Dbangumi']);
-
-  h.setLocation('/admin', '?tab=bangumi');
-  await assert.rejects(upload(409, 'OTHER_CONFLICT'), { status: 409, code: 'OTHER_CONFLICT' });
-  assert.ok(h.modalRoot.firstElementChild);
-  await assert.rejects(upload(409, 'USER_CONTEXT_MISMATCH'), { status: 409, code: 'USER_CONTEXT_MISMATCH' });
-  await flushMicrotasks();
-  assert.equal(h.modalRoot.innerHTML, '');
-  assert.equal(h.state.auth.userId, 'new-admin');
-  assert.equal(h.getCurrentRenderTarget(), 'admin');
-
-  h.state.auth.userId = 'old-admin';
-  await assert.rejects(upload(200, '', true), { code: 'USER_CONTEXT_MISMATCH' });
-  await flushMicrotasks();
-  assert.equal(h.modalRoot.innerHTML, '');
-
-  h.state.auth.userId = 'old-admin';
-  h.ctx.openModal({ title: 'Upload', bodyHTML: '<input type="file">' });
-  await h.ctx.route();
-  assert.equal(h.modalRoot.innerHTML, '');
-});
 
 // ---------------------------------------------------------------------------
 // 7. CSS variable & 360px viewport safety check
@@ -2285,181 +2047,6 @@ test('admin overview and account recommend the Android app and share addresses w
   }
 });
 
-test('book Bangumi modal lists and filters relations, then refreshes metadata and the cover on bind and clear', async () => {
-  const base = '/admin/api/books/fixture/bangumi';
-  const detail = {
-    seriesId: 'series',
-    seriesTitle: 'Fixture series',
-    book: { name: 'Volume.cbz', metadata: { title: 'Local title' } },
-    rawBookMeta: { bgmSubjectId: 0 },
-  };
-  let failWrite = '';
-  const candidates = [
-    { subjectId: 101, group: 'tankobon', relationLabel: '单行本', name: 'Volume 1', date: '2020-01-01' },
-    { subjectId: 102, group: 'related', relationLabel: '前传', nameCn: '第０卷', name: 'ゼロ巻', coverUrl: 'https://covers.example/prequel' },
-    { subjectId: 103, group: 'related', relationLabel: '番外篇', name: 'Side story', isNsfw: true },
-    { subjectId: 100, group: 'parent', relationLabel: '所属系列', name: 'Fixture series' },
-  ];
-  const h = createV34Harness({
-    includeBookDetail: true,
-    pathname: '/book/fixture',
-    apiHandler: async (url, opts = {}) => {
-      if (url === '/admin/api/books/fixture/detail') return detail;
-      if (url.startsWith(base + '/candidates')) {
-        return {
-          seriesBound: detail.seriesBangumiBound,
-          currentSubjectId: detail.rawBookMeta.bgmSubjectId,
-          candidates,
-        };
-      }
-      if (url.startsWith(base + '/binding')) {
-        if (opts.method === failWrite) throw new Error('匹配操作失败');
-        detail.rawBookMeta.bgmSubjectId = opts.method === 'PUT' ? opts.body.subjectId : 0;
-        detail.book.metadata.title = opts.method === 'PUT' ? '新卷标题' : 'Local title';
-        return {};
-      }
-      return [];
-    },
-  });
-  const byID = (id) => h.doc.getElementById(id);
-  const hasBookBindBtn = () => byID('page-content').querySelectorAll('button')
-    .some((b) => /选择 Bangumi 单卷|绑定 Bangumi|单卷 Bangumi/.test(b.textContent));
-  h.ctx.paintBookDetail('fixture', detail, []);
-  assert.equal(byID('bk-bind-bangumi'), null);
-  assert.equal(hasBookBindBtn(), false);
-
-  detail.seriesBangumiBound = true;
-  h.ctx.paintBookDetail('fixture', detail, []);
-  assert.match(byID('bk-bind-bangumi').textContent, /选择 Bangumi 单卷/);
-  assert.equal(byID('bkb-clear'), null);
-  byID('bk-bind-bangumi').onclick();
-  await flushMicrotasks();
-  const list = byID('bkb-candidates');
-  assert.match(list.innerHTML, /<h4>单行本<\/h4>/);
-  assert.match(list.innerHTML, /番外 \/ 前传 \/ 画集 \/ 其他关联书籍/);
-  assert.match(list.innerHTML, /2020-01-01/);
-  assert.match(list.innerHTML, /https:\/\/covers\.example\/prequel/);
-  assert.equal(byID('bkb-clear').hidden, true);
-  assert.match(list.querySelector('button[data-bkb-subject="103"]').innerHTML, /badge-danger.*>NSFW<\/span>/);
-  assert.doesNotMatch(list.querySelector('button[data-bkb-subject="101"]').innerHTML, />NSFW<\/span>/);
-  const filter = byID('bkb-filter');
-  for (const query of ['0', '前传', 'ゼロ巻']) {
-    filter.value = query;
-    filter.oninput();
-    assert.ok(list.querySelector('button[data-bkb-subject="102"]'));
-    assert.equal(list.querySelector('button[data-bkb-subject="101"]'), null);
-    assert.equal(list.querySelector('button[data-bkb-subject="103"]'), null);
-  }
-
-  await byID('bkb-refresh').onclick();
-  assert.ok(h.apiCalls.some(({ url }) => url === base + '/candidates?live=1'));
-  const before = byID('book-cover-img').src;
-  failWrite = 'PUT';
-  await list.querySelector('button[data-bkb-subject="102"]').onclick();
-  assert.equal(byID('bkb-status').textContent, '匹配操作失败');
-  assert.deepEqual(h.toasts.at(-1), { msg: '匹配操作失败', kind: 'error' });
-  assert.ok(byID('bkb-refresh'));
-  failWrite = '';
-  await list.querySelector('button[data-bkb-subject="102"]').onclick();
-  const bind = h.apiCalls.find(({ method }) => method === 'PUT');
-  assert.equal(bind.url, base + '/binding?live=1');
-  assert.equal(bind.opts.body.subjectId, 102);
-  assert.equal(bind.opts.headers['X-FK115-User-Id'], h.state.auth.userId);
-  assert.equal(h.modalRoot.innerHTML, '');
-  const page = byID('page-content');
-  assert.equal(page.querySelector('.badge-bgm').href, 'https://bgm.tv/subject/102');
-  assert.match(page.innerHTML, /新卷标题/);
-  const boundCover = byID('book-cover-img').src;
-  assert.notEqual(boundCover, before);
-
-  byID('bk-bind-bangumi').onclick();
-  await flushMicrotasks();
-  assert.equal(byID('bkb-clear').hidden, false);
-  assert.equal(byID('bkb-clear').className, 'book-bangumi-clear');
-  assert.equal(byID('bkb-candidates').querySelector('button[data-bkb-subject="102"]').getAttribute('aria-pressed'), 'true');
-  failWrite = 'DELETE';
-  await byID('bkb-clear').onclick();
-  assert.equal(byID('bkb-status').textContent, '匹配操作失败');
-  assert.deepEqual(h.toasts.at(-1), { msg: '匹配操作失败', kind: 'error' });
-  assert.equal(byID('bkb-clear').hidden, false);
-  failWrite = '';
-  await byID('bkb-clear').onclick();
-  assert.ok(h.apiCalls.some(({ url, method }) => url === base + '/binding' && method === 'DELETE'));
-  assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
-  assert.notEqual(byID('book-cover-img').src, boundCover);
-
-  h.state.auth.isAdmin = false;
-  h.ctx.paintBookDetail('fixture', detail, []);
-  assert.equal(byID('bk-bind-bangumi'), null);
-  assert.equal(hasBookBindBtn(), false);
-});
-
-
-test('book Bangumi modal navigates away when a newly NSFW series is hidden', async () => {
-  const detail = {
-    seriesId: 'fixture-series', seriesBangumiBound: true,
-    book: { name: 'Volume.cbz', metadata: {} }, rawBookMeta: {},
-  };
-  let saved = false;
-  const h = createV34Harness({
-    includeBookDetail: true,
-    pathname: '/book/fixture',
-    apiHandler: async (url, opts) => {
-      if (url.endsWith('/candidates')) return {
-        seriesBound: true,
-        candidates: [{ subjectId: 101, group: 'tankobon', name: 'Volume', isNsfw: true }],
-      };
-      if (url.endsWith('/binding') && opts.method === 'PUT') {
-        saved = true;
-        return { isNsfw: true };
-      }
-      if (url.endsWith('/detail') && saved) throw Object.assign(new Error('Book not found.'), { status: 404 });
-      return [];
-    },
-  });
-  h.state.auth.showNsfw = false;
-  h.ctx.paintBookDetail('fixture', detail, []);
-  h.doc.getElementById('bk-bind-bangumi').onclick();
-  await flushMicrotasks();
-  await h.doc.getElementById('bkb-candidates').querySelector('button[data-bkb-subject="101"]').onclick();
-  assert.equal(h.modalRoot.innerHTML, '');
-  assert.deepEqual(h.navigated, ['/libraries']);
-  assert.match(h.toasts.at(-1).msg, /NSFW.*已隐藏/);
-  assert.ok(!h.toasts.some((toast) => toast.kind === 'error'));
-});
-
-test('book details let admins clear a residual Bangumi binding after the series is unbound', async () => {
-  const detail = {
-    seriesId: 'fixture-series', seriesBangumiBound: false,
-    book: { name: 'Volume.cbz', metadata: {} }, rawBookMeta: { bgmSubjectId: 101 },
-  };
-  const h = createV34Harness({
-    includeBookDetail: true,
-    pathname: '/book/fixture',
-    apiHandler: async (url, opts) => {
-      if (url.endsWith('/candidates')) return {
-        seriesBound: false, currentSubjectId: detail.rawBookMeta.bgmSubjectId, candidates: [],
-      };
-      if (url.endsWith('/binding') && opts.method === 'DELETE') detail.rawBookMeta.bgmSubjectId = 0;
-      if (url.endsWith('/detail')) return detail;
-      return [];
-    },
-  });
-  const byID = (id) => h.doc.getElementById(id);
-  h.ctx.paintBookDetail('fixture', detail, []);
-  assert.match(byID('bk-bind-bangumi').textContent, /管理单卷 Bangumi 匹配/);
-  byID('bk-bind-bangumi').onclick();
-  await flushMicrotasks();
-  assert.match(byID('bkb-status').textContent, /所属系列未绑定 Bangumi，暂不支持重新选择关联书籍/);
-  assert.equal(byID('bkb-refresh').hidden, true);
-  assert.equal(byID('bkb-filter-field').hidden, true);
-  assert.equal(byID('bkb-clear').hidden, false);
-  assert.equal(byID('bkb-candidates').innerHTML, '');
-  await byID('bkb-clear').onclick();
-  assert.ok(h.apiCalls.some(({ method, url }) => method === 'DELETE' && url.endsWith('/bangumi/binding')));
-  assert.equal(byID('bk-bind-bangumi'), null);
-  assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
-});
 
 test('series batch append preserves display order and retries only the failed create step', async () => {
   let failCreate = true;
@@ -3119,3 +2706,739 @@ test('paginated series uses the whole-series CTA, fetches additional pages and d
     'booksOnly=1&booksLimit=60&booksOffset=60', 'booksOnly=1&booksLimit=10&booksOffset=120',
   ]);
 });
+
+
+// --- Modular UI, Cover Warmer & Centralized Polling (from v40-w2b-ui & v451-watch-ui) ---
+test('2A: static/ui/src modules satisfy count, line limits, syntax validity, legacy removal, and fallback', () => {
+  const modules = listAppJSModules();
+  assert.ok(modules.length >= 6 && modules.length <= 8, `expected 6~8 modules, got ${modules.length}`);
+  assert.deepEqual(modules, [...modules].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+  assert.equal(fs.existsSync(LEGACY_APP_JS), false, 'legacy monolithic app.js must be deleted');
+
+  const report = checkAppJSBundle();
+  assert.equal(report.modules.length, modules.length);
+  for (const mod of report.modules) {
+    assert.ok(mod.lines >= 1200 && mod.lines <= 3000, `module ${mod.name} has ${mod.lines} lines (target 1200~3000)`);
+    assert.ok(mod.lines <= MAX_MODULE_LINES);
+  }
+  assert.doesNotThrow(() => new vm.Script(appSource, { filename: 'app.js' }));
+
+  // Verify readAppJSSource falls back to legacyPath when srcDir is missing/empty
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-bundle-test-'));
+  try {
+    const legacyFixture = path.join(tmpDir, 'app.js');
+    fs.writeFileSync(legacyFixture, '(() => { /* legacy fallback */ })();\n', 'utf8');
+    const fallbackSrc = readAppJSSource({ srcDir: path.join(tmpDir, 'nonexistent-src'), legacyPath: legacyFixture });
+    assert.match(fallbackSrc, /legacy fallback/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('3A + P1-B6: 4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=, honors Retry-After, and aborts on route change', async () => {
+  const origin = 'https://fixture.example';
+  const listeners = new Map();
+  const timers = [];
+  const inFlight = [];
+  const abortedUrls = [];
+  const seenUrls = [];
+  let maxObservedConcurrency = 0;
+
+  const MockURL = class extends URL {};
+  MockURL.createObjectURL = () => `blob:${origin}/cover`;
+  MockURL.revokeObjectURL = () => {};
+
+  const ctx = vm.createContext({
+    URL: MockURL,
+    AbortController,
+    location: { origin },
+    state: { coverVer: 42 },
+    currentUserId: () => 'u-warm',
+    document: {
+      addEventListener(type, listener) { listeners.set(type, listener); },
+    },
+    fetch: (url, opts = {}) => new Promise((resolve, reject) => {
+      seenUrls.push(url);
+      const entry = { url, opts, resolve, reject };
+      inFlight.push(entry);
+      maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight.length);
+      if (opts.signal) {
+        opts.signal.addEventListener('abort', () => {
+          abortedUrls.push(url);
+          const idx = inFlight.indexOf(entry);
+          if (idx >= 0) inFlight.splice(idx, 1);
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      }
+    }),
+    setTimeout(run, delay) {
+      const t = { run, delay, cleared: false };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout(t) {
+      if (t) t.cleared = true;
+    },
+  });
+
+  vm.runInContext([
+    extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
+    extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
+    'globalThis.abortCoverWarmers = abortCoverWarmers;',
+  ].join('\n'), ctx);
+
+  const makeImg = (id) => {
+    const classes = new Set();
+    const frameClasses = new Set();
+    const frame = {
+      classes: frameClasses,
+      classList: { add: (n) => frameClasses.add(n), remove: (n) => frameClasses.delete(n) },
+    };
+    return {
+      tagName: 'IMG',
+      src: origin + ctx.coverThumbURL('series', id),
+      isConnected: true,
+      classes,
+      frame,
+      parentElement: frame,
+      closest: () => frame,
+      classList: { add: (n) => classes.add(n), remove: (n) => classes.delete(n) },
+    };
+  };
+
+  // Trigger 10 cold cover errors simultaneously
+  const imgs = Array.from({ length: 10 }, (_, i) => makeImg(`s-${i}`));
+  for (const img of imgs) {
+    listeners.get('error')({ type: 'error', target: img });
+    assert.equal(img.classes.has('cover-warming'), true);
+    assert.equal(img.frame.classes.has('cover-warming-frame'), true);
+  }
+  assert.equal(timers.length, 10);
+  // Fire all initial 1200ms timers
+  for (const t of timers.splice(0)) {
+    assert.equal(t.delay, 1200);
+    t.run();
+  }
+
+  // Strictly capped at 4 concurrent in-flight fetch probes
+  assert.equal(inFlight.length, 4);
+  assert.equal(maxObservedConcurrency, 4);
+
+  // First in-flight returns 503 with Retry-After: 6 -> releases slot immediately and schedules 6000ms backoff
+  const first = inFlight.shift();
+  first.resolve({ status: 503, headers: { get: (k) => (k === 'Retry-After' ? '6' : null) } });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(inFlight.length, 4, 'queued 5th cover must take the freed slot');
+  assert.equal(maxObservedConcurrency, 4, 'concurrency must never exceed 4');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 6000, 'Retry-After: 6 must override shorter default backoff');
+
+  // Every fetch URL must remain completely clean without &_r=
+  for (const u of seenUrls) {
+    assert.equal(u.includes('_r='), false, `unexpected _r= in ${u}`);
+    assert.match(u, /\?u=u-warm&v=42&defer=1&placeholder=1$/);
+  }
+
+  // Route transition aborts all 4 active fetches, clears queued covers & timers, and removes warming classes
+  ctx.abortCoverWarmers();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(abortedUrls.length, 4, 'all 4 in-flight fetch controllers must be aborted');
+  assert.equal(inFlight.length, 0);
+  assert.equal(timers[0].cleared, true);
+  for (const img of imgs) {
+    assert.equal(img.classes.has('cover-warming'), false);
+    assert.equal(img.frame.classes.has('cover-warming-frame'), false);
+  }
+});
+
+test('3A + P1-2: collections and readlists cold covers warm via bounded 503 -> 200 retry without _r=', async () => {
+  const origin = 'https://fixture.example';
+  const listeners = new Map();
+  const timers = [];
+  const inFlight = [];
+  const seenUrls = [];
+  const createdBlobs = [];
+  const revokedBlobs = [];
+
+  const MockURL = class extends URL {};
+  MockURL.createObjectURL = (blob) => {
+    const u = `blob:${origin}/warmed-${createdBlobs.length + 1}`;
+    createdBlobs.push({ u, blob });
+    return u;
+  };
+  MockURL.revokeObjectURL = (u) => { revokedBlobs.push(u); };
+
+  const ctx = vm.createContext({
+    URL: MockURL,
+    AbortController,
+    location: { origin },
+    state: { coverVer: 77 },
+    currentUserId: () => 'u-org',
+    document: {
+      addEventListener(type, listener) { listeners.set(type, listener); },
+    },
+    fetch: (url, opts = {}) => new Promise((resolve, reject) => {
+      seenUrls.push(url);
+      inFlight.push({ url, opts, resolve, reject });
+    }),
+    setTimeout(run, delay) {
+      const t = { run, delay, cleared: false };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout(t) {
+      if (t) t.cleared = true;
+    },
+  });
+
+  vm.runInContext([
+    extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
+    extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
+  ].join('\n'), ctx);
+
+  const makeImg = (type, id) => {
+    const classes = new Set();
+    const frameClasses = new Set();
+    const frame = {
+      classes: frameClasses,
+      classList: { add: (n) => frameClasses.add(n), remove: (n) => frameClasses.delete(n) },
+    };
+    return {
+      tagName: 'IMG',
+      src: origin + ctx.coverThumbURL(type, id),
+      isConnected: true,
+      classes,
+      frame,
+      parentElement: frame,
+      closest: () => frame,
+      classList: { add: (n) => classes.add(n), remove: (n) => classes.delete(n) },
+    };
+  };
+
+  const colImg = makeImg('collections', 'col-1');
+  const rlImg = makeImg('readlists', 'rl-1');
+
+  listeners.get('error')({ type: 'error', target: colImg });
+  listeners.get('error')({ type: 'error', target: rlImg });
+  assert.equal(colImg.classes.has('cover-warming'), true);
+  assert.equal(rlImg.classes.has('cover-warming'), true);
+  assert.equal(timers.length, 2, 'both collections and readlists cold covers must schedule warming probes');
+
+  // Fire initial 1200ms retry timers -> both enter fetch warmer
+  for (const t of timers.splice(0)) {
+    assert.equal(t.delay, 1200);
+    t.run();
+  }
+  assert.equal(inFlight.length, 2);
+
+  // First probe returns 503 for both -> schedules second backoff (2000ms)
+  for (const req of inFlight.splice(0)) {
+    assert.equal(req.url.includes('_r='), false);
+    assert.match(req.url, /^https:\/\/fixture\.example\/api\/v1\/(collections|readlists)\/[^/]+\/thumbnail\?u=u-org&v=77&defer=1&placeholder=1$/);
+    req.resolve({ status: 503, headers: { get: () => null } });
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(timers.length, 2);
+
+  // Second probe returns 200 with blob payload
+  for (const t of timers.splice(0)) {
+    assert.equal(t.delay, 2000);
+    t.run();
+  }
+  assert.equal(inFlight.length, 2);
+  for (const req of inFlight.splice(0)) {
+    req.resolve({
+      status: 200,
+      headers: { get: () => null },
+      blob: async () => ({ type: 'image/jpeg', size: 128 }),
+    });
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.match(colImg.src, /^blob:https:\/\/fixture\.example\/warmed-/);
+  assert.match(rlImg.src, /^blob:https:\/\/fixture\.example\/warmed-/);
+  for (const u of seenUrls) {
+    assert.equal(u.includes('_r='), false, `unexpected _r= in ${u}`);
+  }
+
+  // Simulating image load clears warming classes and revokes temporary object URLs
+  listeners.get('load')({ type: 'load', target: colImg });
+  listeners.get('load')({ type: 'load', target: rlImg });
+  assert.equal(colImg.classes.has('cover-warming'), false);
+  assert.equal(rlImg.classes.has('cover-warming'), false);
+  assert.equal(revokedBlobs.length, 2);
+});
+
+test('3A + P1-B6: CSS warming skeleton uses theme variables only, detached new Image() removed, and collections/readlists use coverThumbURL', () => {
+  const warmingIdx = cssSource.indexOf('.cover-warming-frame,');
+  assert.ok(warmingIdx >= 0, 'expected .cover-warming-frame skeleton rule in app.css');
+  const warmingSlice = cssSource.slice(warmingIdx);
+  assert.equal(/#[0-9a-fA-F]{3,8}\b|rgba?\(/.test(warmingSlice), false, 'warming skeleton CSS must not hardcode colors');
+  assert.match(warmingSlice, /var\(--bg-hover\)/);
+  assert.match(warmingSlice, /var\(--bg-card\)/);
+  assert.match(warmingSlice, /prefers-reduced-motion:\s*reduce/);
+
+  // No detached new Image() preloads in series/book detail
+  assert.equal(appSource.includes("new Image().src = coverThumbURL("), false);
+
+  // All collection & readlist thumbnails go through coverThumbURL(...)
+  const orgSlice = extractSlice('  async function renderCollections()', '  // --- Reading History Timeline (/history) ---');
+  assert.equal(/\/api\/v1\/(collections|readlists)\/[^'"]+\/thumbnail/.test(orgSlice), false, 'raw thumbnail URL strings must be replaced with coverThumbURL');
+  assert.ok(orgSlice.includes("coverThumbURL('collections', c.id)"));
+  assert.ok(orgSlice.includes("coverThumbURL('collections', col.id)"));
+  assert.ok(orgSlice.includes("coverThumbURL('readlists', rl.id)"));
+});
+
+test('3A: series detail in cover mode does not destroy or re-render cover <img> nodes when async maintOnly=1 resolves', async () => {
+  const maintDeferred = Promise.withResolvers();
+  const detailSlice = extractSlice('  // --- Series Detail View (/series/:id) ---', '  // --- Bangumi Match Modal ---');
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+
+  let booksBodyInnerHTMLWrites = 0;
+  let coverObserverBinds = 0;
+  const elements = new Map();
+  const makeNode = (id = '') => {
+    let html = '';
+    const node = {
+      id,
+      open: false,
+      isConnected: true,
+      textContent: '',
+      className: '',
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      get innerHTML() { return html; },
+      set innerHTML(val) {
+        if (id === 'series-books-body') booksBodyInnerHTMLWrites += 1;
+        html = String(val || '');
+        for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeNode(m[1]);
+        }
+      },
+      getAttribute: () => null,
+      setAttribute() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    if (id) elements.set(id, node);
+    return node;
+  };
+  const pageContent = makeNode('page-content');
+  const booksBody = makeNode('series-books-body');
+  const maintPanel = makeNode('series-maint-panel');
+  const maintStats = makeNode('series-maint-stats');
+  const maintJobs = makeNode('series-maint-jobs');
+  makeNode('series-actions');
+  makeNode('series-versions');
+
+  const ctx = vm.createContext({
+    URLSearchParams,
+    CSS: { escape: (v) => String(v) },
+    document: {
+      title: '',
+      getElementById: (id) => elements.get(id) || null,
+      addEventListener() {},
+    },
+    window: {
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo() {},
+      addEventListener() {},
+      IntersectionObserver: class {
+        constructor() { coverObserverBinds += 1; }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    },
+    location: { pathname: '/series/ser-cover', search: '', origin: 'http://localhost' },
+    localStorage: { getItem: () => null, setItem() {} },
+    routeSeq: 1,
+    state: {
+      auth: { authenticated: true, userId: 'u-admin', isAdmin: true, role: 'admin' },
+      coverVer: 5,
+      seriesBooksViewOverride: { seriesId: 'ser-cover', mode: 'cover' },
+      seriesBooks: null,
+      libraries: [],
+    },
+    isAdminUser: () => true,
+    displayPref: () => 'cover',
+    saveDisplayPref: async () => {},
+    pageGridColumns: () => 5,
+    alignedGridPageSize: () => 60,
+    esc: (v) => String(v ?? ''),
+    fmtBytes: (n) => `${n} B`,
+    fmtTime: (t) => String(t || ''),
+    providerLabel: () => 'local',
+    librarySourceText: () => '',
+    renderSeriesTrackerBadge: () => '',
+    renderShell: (_nav, html) => { pageContent.innerHTML = html; },
+    navigate() {},
+    toast() {},
+    confirmModal: async () => true,
+    openModal() {},
+    closeModal() {},
+    schedulePoll() {},
+    stopPolling() {},
+    loadSeriesCollectionsBar() {},
+    api: async (url) => {
+      if (url.includes('maintOnly=1')) return maintDeferred.promise;
+      if (url.includes('/maintenance-jobs')) return [];
+      return {
+        series: { id: 'ser-cover', name: 'Cover Mode Test', booksCount: 2, booksReadCount: 0, metadata: { title: 'Cover Mode Test' } },
+        books: [
+          { id: 'b1', name: 'Vol 1', number: 1, size: '10 MB', media: { pagesCount: 20 } },
+          { id: 'b2', name: 'Vol 2', number: 2, size: '12 MB', media: { pagesCount: 22 } },
+        ],
+        booksTotal: 2,
+        hasMoreBooks: false,
+        bookExtras: {},
+        library: { id: 'l1', name: '主库', providerType: 'local' },
+      };
+    },
+  });
+
+  vm.runInContext(actionMenuSlice + '\n' + detailSlice, ctx);
+  await ctx.renderSeriesDetail('ser-cover', { throwOnError: true });
+  assert.equal(booksBodyInnerHTMLWrites, 1, 'initial render writes booksBody once');
+
+  // Open maintenance panel and resolve async maintOnly=1 with bookMaint payload
+  maintPanel.open = true;
+  const statsPending = maintPanel.ontoggle();
+  maintDeferred.resolve({
+    indexSummary: '已有 2 卷索引',
+    coverSummary: '已缓存',
+    downloadStat: '尚无统计',
+    bookMaint: {
+      b1: { indexStatus: '索引：20 页', downloadStat: '5 MB/s' },
+    },
+  });
+  await statsPending;
+
+  assert.equal(booksBodyInnerHTMLWrites, 1, 'cover mode must NOT rewrite booksBody.innerHTML on maintOnly=1 resolve');
+  assert.match(maintStats.innerHTML, /已有 2 卷索引/);
+});
+
+test('P1-C1: centralized schedulePoll/stopPolling prevents visibilitychange double-fire and rejects stale routeSeq', async () => {
+  const timers = [];
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    visibilityState: 'visible',
+    addEventListener(type, fn) { docListeners.set(type, fn); },
+  };
+  const pollSlice = extractSlice('  let pollRunSeq = 0;', '  async function api(');
+  const state = {
+    routeSeq: 1,
+    pollTimer: null,
+    pollFn: null,
+    pollRun: null,
+    pollSeq: null,
+    pollToken: 0,
+    pollInFlight: false,
+    pollInFlightToken: 0,
+    authCheckedAt: 123,
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    state,
+    routeSeq: 1,
+    setTimeout(fn, ms) {
+      const t = { fn, ms, cleared: false };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout(t) { if (t) t.cleared = true; },
+  });
+  vm.runInContext(pollSlice, ctx);
+
+  // 1. In-flight poll must NOT be double-fired by visibilitychange
+  let inFlightCalls = 0;
+  const gate = Promise.withResolvers();
+  ctx.schedulePoll(async () => {
+    inFlightCalls += 1;
+    await gate.promise;
+  }, 1000, 1);
+  assert.equal(timers.length, 1);
+  timers.shift().fn();
+  assert.equal(inFlightCalls, 1);
+  assert.equal(state.pollInFlight, true);
+
+  // Simulate tab switch back while poll is still in flight
+  docListeners.get('visibilitychange')();
+  assert.equal(inFlightCalls, 1, 'visibilitychange must NOT re-enter while pollInFlight is true');
+
+  gate.resolve();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.pollInFlight, false);
+
+  // 2. After route advances to seq=2, stale seq=1 calls to schedulePoll/stopPolling are ignored
+  ctx.routeSeq = 2;
+  state.routeSeq = 2;
+  let newRoutePollRan = 0;
+  ctx.schedulePoll(() => { newRoutePollRan += 1; }, 2000, 2);
+  assert.equal(timers.length, 1);
+
+  // Stale route seq=1 tries to stopPolling and schedulePoll
+  ctx.stopPolling(1);
+  assert.equal(timers[0].cleared, false, 'stale stopPolling(1) must NOT cancel seq=2 timer');
+  assert.notEqual(state.pollFn, null);
+
+  let zombieRan = 0;
+  ctx.schedulePoll(() => { zombieRan += 1; }, 500, 1);
+  assert.equal(timers.length, 1, 'stale schedulePoll(..., 1) must NOT schedule zombie timer');
+
+  timers.shift().fn();
+  assert.equal(newRoutePollRan, 1);
+  assert.equal(zombieRan, 0);
+});
+
+
+function makePrefsSandbox({ storageInit = {}, pathname = '/account', apiHandler } = {}) {
+  const storeMap = new Map(Object.entries(storageInit));
+  const localStorage = {
+    getItem: (k) => (storeMap.has(k) ? String(storeMap.get(k)) : null),
+    setItem: (k, v) => storeMap.set(String(k), String(v)),
+    removeItem: (k) => storeMap.delete(String(k)),
+  };
+  const dataset = {};
+  const controls = new Map();
+  const toasts = [];
+  const routeCalls = [];
+  const apiCalls = [];
+
+  function parseControlsFromHTML(html) {
+    controls.clear();
+    for (const m of html.matchAll(/<select\b([^>]*?\sid="([^"]+)"[^>]*)>([\s\S]*?)<\/select>/gi)) {
+      const attrs = m[1];
+      const id = m[2];
+      const body = m[3];
+      const prefMatch = attrs.match(/data-display-pref="([^"]+)"/);
+      const isCardSize = /data-card-size-select/.test(attrs);
+      const selMatch = body.match(/<option\b[^>]*value="([^"]*)"[^>]*selected/i);
+      controls.set(id, {
+        id,
+        type: 'select-one',
+        value: selMatch ? selMatch[1] : '',
+        disabled: false,
+        innerHTML: body,
+        isCardSize,
+        prefName: prefMatch ? prefMatch[1] : null,
+        getAttribute: (k) => (k === 'data-display-pref' ? (prefMatch ? prefMatch[1] : null) : null),
+        onchange: null,
+      });
+    }
+    for (const m of html.matchAll(/<input\b([^>]*?\sid="([^"]+)"[^>]*)>/gi)) {
+      const attrs = m[1];
+      const id = m[2];
+      const prefMatch = attrs.match(/data-display-pref="([^"]+)"/);
+      controls.set(id, {
+        id,
+        type: /type="checkbox"/i.test(attrs) ? 'checkbox' : 'text',
+        checked: /\bchecked\b/i.test(attrs),
+        value: '',
+        disabled: false,
+        prefName: prefMatch ? prefMatch[1] : null,
+        getAttribute: (k) => (k === 'data-display-pref' ? (prefMatch ? prefMatch[1] : null) : null),
+        onchange: null,
+      });
+    }
+  }
+
+  const root = {
+    querySelectorAll(sel) {
+      if (sel === '[data-display-pref]') return Array.from(controls.values()).filter((c) => c.prefName);
+      if (sel === '[data-card-size-select]') return Array.from(controls.values()).filter((c) => c.isCardSize);
+      return [];
+    },
+  };
+
+  const doc = {
+    documentElement: { dataset },
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    getElementById: (id) => controls.get(id) || null,
+  };
+
+  const ctx = vm.createContext({
+    Object,
+    Array,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Math,
+    Promise,
+    THEME_MODE_KEY: 'fk115_theme_mode',
+    localStorage,
+    document: doc,
+    location: { pathname },
+    esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
+    route: async (opts) => { routeCalls.push(opts); },
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body });
+      if (apiHandler) return apiHandler(url, opts);
+      return {};
+    },
+  });
+
+  const prefsSlice = extractSlice('  const DISPLAY_PREFS = {', '  async function copyTextSafeGlobal(');
+  vm.runInContext(prefsSlice + '\nthis.state = state; this.DISPLAY_PREFS = DISPLAY_PREFS;', ctx);
+  ctx.state.auth.authenticated = true;
+  ctx.state.auth.userId = 'u-w2b';
+
+  return { ctx, storeMap, dataset, controls, toasts, routeCalls, apiCalls, root, parseControlsFromHTML };
+}
+
+
+test('W2B #16: detail cover uses contain with var(--bg-input) and webui.ui.coverFit controls data-cover-fit', async () => {
+  // CSS checks: detail cover contain, zero #141821 in cover frames, contain preference selectors
+  assert.match(cssSource, /\.detail-cover-frame\s*\{[^}]*background:\s*var\(--bg-input\)/);
+  assert.match(cssSource, /\.detail-cover-frame img\s*\{[^}]*object-fit:\s*contain;/);
+  assert.doesNotMatch(cssSource, /#141821\b/, 'legacy #141821 cover frame backgrounds must be replaced with var(--bg-input)');
+  for (const sel of [
+    'html[data-cover-fit="contain"] .poster-thumb img',
+    'html[data-cover-fit="contain"] .bgm-candidate img',
+    'html[data-cover-fit="contain"] .book-bangumi-candidate img',
+    'html[data-cover-fit="contain"] .continue-card img',
+    'html[data-cover-fit="contain"] .org-header-cover img',
+    'html[data-cover-fit="contain"] .history-cover img',
+  ]) {
+    assert.ok(cssSource.includes(sel), `app.css must contain selector ${sel}`);
+  }
+
+  // JS displayPref & /account integration
+  const h = makePrefsSandbox({
+    pathname: '/account',
+    apiHandler: async (url) => {
+      if (url === '/api/v1/client-settings/user/list') {
+        return { 'webui.ui.coverFit': { value: 'contain' } };
+      }
+      return null;
+    },
+  });
+
+  assert.equal(h.ctx.DISPLAY_PREFS.coverFit.key, 'webui.ui.coverFit');
+  assert.equal(h.ctx.displayPref('coverFit'), 'cover');
+  assert.equal(h.dataset.coverFit, undefined);
+
+  const html = h.ctx.displayPrefCardHTML();
+  h.parseControlsFromHTML(html);
+  h.ctx.bindDisplayPrefControls(h.root);
+  const coverSelect = h.controls.get('disp-pref-coverFit');
+  assert.ok(coverSelect, '#disp-pref-coverFit must render in displayPrefCardHTML');
+
+  // Remote sync applies contain immediately and updates /account select
+  await h.ctx.ensureDisplayPrefs();
+  assert.equal(h.ctx.displayPref('coverFit'), 'contain');
+  assert.equal(h.dataset.coverFit, 'contain');
+  assert.equal(coverSelect.value, 'contain');
+
+  // Changing back to cover persists PATCH, removes data-cover-fit, and emits label toast
+  coverSelect.value = 'cover';
+  await coverSelect.onchange();
+  const patch = h.apiCalls.filter((c) => c.method === 'PATCH').at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(patch.body)), { 'webui.ui.coverFit': { value: 'cover' } });
+  assert.equal(h.dataset.coverFit, undefined);
+  assert.equal(h.toasts.at(-1).msg, '已保存显示偏好：裁剪铺满');
+
+  // Saving contain sets dataset.coverFit and emits label toast
+  coverSelect.value = 'contain';
+  await coverSelect.onchange();
+  assert.equal(h.dataset.coverFit, 'contain');
+  assert.equal(h.toasts.at(-1).msg, '已保存显示偏好：完整显示不裁切');
+
+  // resetDisplayPrefs clears dataset.coverFit
+  h.ctx.resetDisplayPrefs();
+  assert.equal(h.dataset.coverFit, undefined);
+});
+
+
+test('v4.5.1 1A: coverThumbURL includes placeholder=1 and 404/exhausted cover adds cover-empty with zero secondary refetch', async () => {
+  const origin = 'https://fixture.example';
+  const listeners = new Map();
+  const timers = new Set();
+  const fetchCalls = [];
+  let fetchResponder = async () => ({ status: 404, headers: { get: () => null } });
+
+  const ctx = vm.createContext({
+    URL,
+    AbortController,
+    location: { origin },
+    state: { coverVer: 99 },
+    currentUserId: () => 'u-reader',
+    document: { addEventListener: (type, fn) => listeners.set(type, fn) },
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return fetchResponder(url, opts);
+    },
+    setTimeout(run, delay) {
+      const t = { run, delay };
+      timers.add(t);
+      return t;
+    },
+    clearTimeout(t) { timers.delete(t); },
+  });
+
+  vm.runInContext([
+    extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
+    extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
+    'globalThis.coverRetries = coverRetries;',
+  ].join('\n'), ctx);
+
+  for (const type of ['series', 'books', 'collections', 'readlists']) {
+    assert.equal(
+      ctx.coverThumbURL(type, 'item-1'),
+      `/api/v1/${type}/item-1/thumbnail?u=u-reader&v=99&defer=1&placeholder=1`,
+    );
+  }
+
+  const makeImg = (src) => {
+    const classes = new Set();
+    const frameClasses = new Set();
+    const frame = {
+      classes: frameClasses,
+      classList: { add: (c) => frameClasses.add(c), remove: (c) => frameClasses.delete(c) },
+    };
+    return {
+      tagName: 'IMG',
+      src,
+      isConnected: true,
+      classes,
+      frame,
+      parentElement: frame,
+      closest: () => frame,
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+    };
+  };
+
+  // 1. 404 permanent missing cover -> single probe, adds cover-empty, does NOT strip defer or mutate img.src
+  const origSrc = origin + ctx.coverThumbURL('series', 'missing-1');
+  const img404 = makeImg(origSrc);
+  listeners.get('error')({ type: 'error', target: img404 });
+  assert.equal(timers.size, 1);
+  const [t1] = timers;
+  timers.delete(t1);
+  t1.run();
+  await flushMicrotasks();
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(img404.src, origSrc, '404 fallback must NOT strip defer or rewrite img.src');
+  assert.equal(img404.classes.has('cover-empty'), true, '404 fallback must mark img.cover-empty');
+  assert.equal(img404.classes.has('cover-warming'), false);
+  assert.equal(ctx.coverRetries.has(img404), false);
+
+  // Duplicate error on same failed src schedules zero timers and zero fetches
+  listeners.get('error')({ type: 'error', target: img404 });
+  assert.equal(timers.size, 0);
+  assert.equal(fetchCalls.length, 1);
+
+  // Subsequent successful load removes cover-empty
+  listeners.get('load')({ type: 'load', target: img404 });
+  assert.equal(img404.classes.has('cover-empty'), false);
+});
+

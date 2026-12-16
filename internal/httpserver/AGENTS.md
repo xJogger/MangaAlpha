@@ -30,6 +30,6 @@
 
 ```bash
 node scripts/ui-bundle.cjs --check && node --check internal/httpserver/static/eink/eink.js
-node --test scripts/invariants-gate.test.cjs scripts/v40-w2b-ui.test.cjs
+node --test scripts/invariants-gate.test.cjs scripts/ui-series-and-covers.test.cjs
 go test -race ./internal/httpserver -run 'TestInvariant|TestW2A'
 ```
