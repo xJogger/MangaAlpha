@@ -95,6 +95,9 @@
   var textHeight = 18;
   var pending;
   var resizeTimer;
+  var lastLayoutWidth = -1;
+  var lastLayoutHeight = -1;
+  var gridResizeObserver = null;
   var endpoint;
   var detail;
   var kind;
@@ -758,6 +761,8 @@
   }
 
   function layout(resized) {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = null;
     for (var i = 0; i < switchers.length; i++) {
       var group = switchers[i];
       group.links.hidden = !group.links.childNodes.length ||
@@ -770,14 +775,22 @@
     }
     // clientHeight rounds up when a header row has a fractional line height.
     var bounds = grid.getBoundingClientRect();
-    tileLayout = chooseLayout(Math.floor(bounds.right - bounds.left), Math.floor(bounds.bottom - bounds.top));
+    var gridWidth = Math.floor(bounds.right - bounds.left);
+    var gridHeight = Math.floor(bounds.bottom - bounds.top);
+    lastLayoutWidth = gridWidth;
+    lastLayoutHeight = gridHeight;
+    tileLayout = chooseLayout(gridWidth, gridHeight);
     if (!tileLayout) {
       if (pending) pending.abort();
       pending = null;
       pageSize = 0;
+      previous.disabled = next.disabled = true;
+      if (document.readyState !== 'complete') {
+        grid.setAttribute('aria-busy', 'true');
+        return;
+      }
       clearTiles();
       grid.setAttribute('aria-busy', 'false');
-      previous.disabled = next.disabled = true;
       return;
     }
     var size = tileLayout.size;
@@ -854,14 +867,34 @@
   }
   window.addEventListener('resize', scheduleLayout);
   window.addEventListener('orientationchange', scheduleLayout);
+  window.addEventListener('load', function () {
+    if (headerPending === 0 && !initAborted) layout();
+  });
+  if (typeof window.ResizeObserver === 'function' && grid) {
+    gridResizeObserver = new window.ResizeObserver(function () {
+      if (headerPending > 0 || initAborted) return;
+      var bounds = grid.getBoundingClientRect();
+      var width = Math.floor(bounds.right - bounds.left);
+      var height = Math.floor(bounds.bottom - bounds.top);
+      if (width === lastLayoutWidth && height === lastLayoutHeight) return;
+      scheduleLayout();
+    });
+    gridResizeObserver.observe(grid);
+  }
   window.addEventListener('pagehide', function () {
     window.clearTimeout(resizeTimer);
+    resizeTimer = null;
+    if (gridResizeObserver) gridResizeObserver.disconnect();
     cancelCovers();
     dismissBookModal(false);
   });
   window.addEventListener('pageshow', function (event) {
     dismissBookModal(true);
-    if (event.persisted && pageSize) load();
+    if (event.persisted) {
+      if (gridResizeObserver) gridResizeObserver.observe(grid);
+      if (pageSize) load();
+      else if (headerPending === 0 && !initAborted) layout();
+    }
   });
   if (headerPending === 0) layout();
 }());

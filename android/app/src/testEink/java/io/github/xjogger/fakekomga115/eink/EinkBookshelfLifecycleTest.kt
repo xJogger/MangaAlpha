@@ -360,18 +360,22 @@ class EinkBookshelfLifecycleTest {
             waitUntil {
                 stageOf(activity) == EinkAppStage.Shelf &&
                     !pageLoadingOf(activity) &&
-                    !ReaderProgressReplayer.hasPending(app, origin, false, "u-1")
+                    !ReaderProgressReplayer.hasPending(app, origin, false, "u-1") &&
+                    recordedRequests.toList().drop(reqCountBeforeRelogin).any {
+                        it.startsWith("GET /api/v1/series/s-42/books") && it.contains("page=1")
+                    }
             }
 
             assertEquals("Exact route must be restored after re-login", targetRoute, routeStackOf(activity).lastOrNull())
-            val postReloginReqs = recordedRequests.subList(reqCountBeforeRelogin, recordedRequests.size)
+            val postReloginReqs = recordedRequests.toList().drop(reqCountBeforeRelogin)
             assertTrue(
                 "Expected remembered route /api/v1/series/s-42/books?page=1 to reload after re-login, got $postReloginReqs",
                 postReloginReqs.any { it.startsWith("GET /api/v1/series/s-42/books") && it.contains("page=1") },
             )
+            val patchCookiesSnapshot = progressPatchCookies.toList()
             assertTrue(
-                "Expected offline progress PATCH to replay with refreshed session cookie, got $progressPatchCookies",
-                progressPatchCookies.any { it.contains("fk115_session=relogin-tok-2") },
+                "Expected offline progress PATCH to replay with refreshed session cookie, got $patchCookiesSnapshot",
+                patchCookiesSnapshot.any { it.contains("fk115_session=relogin-tok-2") },
             )
         }
     }
@@ -418,7 +422,7 @@ class EinkBookshelfLifecycleTest {
             invokePrivate(activity, "handleLogout")
             waitUntil { stageOf(activity) is EinkAppStage.Login }
 
-            val logoutSequence = recordedRequests.subList(reqStart, recordedRequests.size)
+            val logoutSequence = recordedRequests.toList().drop(reqStart)
             val flushIdx = logoutSequence.indexOfFirst { it.startsWith("PATCH /api/v1/books/b-flush-logout/read-progress") }
             val logoutIdx = logoutSequence.indexOfFirst { it.startsWith("POST /admin/api/auth/logout") }
             assertTrue("Expected offline progress flush before logout; seq=$logoutSequence", flushIdx >= 0)
@@ -921,7 +925,7 @@ class EinkBookshelfLifecycleTest {
                 assertEquals(stageDuringLogout, stageOf(activity))
                 assertTrue(
                     "loadCurrentRoute must not fetch shelf endpoints during logout flush",
-                    recordedRequests.subList(reqCountWhileFlushing, recordedRequests.size)
+                    recordedRequests.toList().drop(reqCountWhileFlushing)
                         .none { it.startsWith("GET /admin/api/bookshelf/") },
                 )
             } finally {
