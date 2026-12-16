@@ -224,7 +224,7 @@
                     cover.href = seriesUrl;
                     cover.setAttribute('data-nav', '');
                     var image = node('img', '', '');
-                    image.src = '/api/v1/series/' + seriesId + '/thumbnail';
+                    image.src = '/api/v1/series/' + seriesId + '/thumbnail?placeholder=1';
                     image.alt = '';
                     image.loading = 'lazy';
                     cover.appendChild(image);

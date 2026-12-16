@@ -1016,7 +1016,7 @@ test('SPA cover errors retry via clean fetch URLs without _r and fall back once'
     fetchHandler: async () => ({ status: 503, headers: { get: () => '2' } }),
   });
   const img = h.image();
-  const cleanUrl = `${'https://fixture.example'}/api/v1/series/volume/thumbnail?u=reader&v=17&defer=1`;
+  const cleanUrl = `${'https://fixture.example'}/api/v1/series/volume/thumbnail?u=reader&v=17&defer=1&placeholder=1`;
   assert.equal(img.src, cleanUrl);
   h.dispatch('error', img);
   h.dispatch('error', img);
@@ -1032,7 +1032,8 @@ test('SPA cover errors retry via clean fetch URLs without _r and fall back once'
     assert.equal(call.opts.credentials, 'same-origin');
     assert.equal(call.url.includes('_r='), false);
   }
-  assert.equal(img.src, 'https://fixture.example/api/v1/series/volume/thumbnail?u=reader&v=17');
+  assert.equal(img.src, cleanUrl);
+  assert.equal(img.classes.has('cover-empty'), true);
   assert.equal(img.classes.has('cover-warming'), false);
   assert.equal(img.frame.classes.has('cover-warming-frame'), false);
   assert.equal(h.timers.size, 0);

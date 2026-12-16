@@ -1,3 +1,226 @@
+  function openExtMetaAddSourceModal(tagDictSources, onSaved) {
+    const dicts = (tagDictSources || []).slice();
+    openModal({
+      title: '手动添加自定义数据源',
+      maxWidth: '580px',
+      bodyHTML: `
+        <div class="segmented extmeta-modal-tabs" role="tablist">
+          <button type="button" data-emas-tab="path" class="active">本机路径 / 远程 URL</button>
+          <button type="button" data-emas-tab="upload">Web 流式上传</button>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="emas-name">数据源名称</label>
+            <input type="text" id="emas-name" placeholder="例如：本地社区离线图库">
+          </div>
+          <div class="field" id="emas-kind-field">
+            <label for="emas-kind">数据源类型 (kind)</label>
+            <select id="emas-kind">
+              <option value="offline_sqlite">离线图库 (offline_sqlite)</option>
+              <option value="tag_dictionary">标签词典 (tag_dictionary)</option>
+              <option value="mapping_pack">映射包 (mapping_pack)</option>
+              <option value="bangumi_archive">Bangumi 源 (bangumi_archive)</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field" id="emas-schema-field">
+            <label for="emas-schema" id="emas-schema-label">数据结构规范 (schemaType)</label>
+            <select id="emas-schema">
+              <option value="">自动探测（推荐）</option>
+              <option value="komga_sqlite_v1">komga_sqlite_v1（Komga database.sqlite）</option>
+              <option value="mangaalpha_meta_v2">mangaalpha_meta_v2（开放规范 v2）</option>
+              <option value="mangaalpha_meta_v1">mangaalpha_meta_v1（单表标准）</option>
+              <option value="gallery_v1">gallery_v1（四表图库兼容）</option>
+              <option value="tag_translation_text_v1">tag_translation_text_v1（标签词典）</option>
+              <option value="mangaalpha_mapping_v1">mangaalpha_mapping_v1（NDJSON 映射包）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="emas-auto-update">自动更新频率</label>
+            <select id="emas-auto-update">
+              <option value="manual" selected>手动更新 (manual)</option>
+              <option value="weekly">每周自动更新 (weekly)</option>
+              <option value="monthly">每月自动更新 (monthly)</option>
+            </select>
+          </div>
+        </div>
+        <div id="emas-pane-path">
+          <div class="field">
+            <label for="emas-download-url">离线包下载链接（可选）</label>
+            <input type="url" id="emas-download-url" placeholder="https://... (.sqlite / .zst / .gz / .zip / .ndjson.gz)">
+          </div>
+          <div class="field">
+            <label for="emas-local-path">服务器本地文件路径（可选）</label>
+            <input type="text" id="emas-local-path" placeholder="/data/metadata/my-meta.sqlite">
+            <div class="field-hint extmeta-local-wal-hint">${EXT_LOCAL_WAL_HINT}</div>
+          </div>
+          ${extOnlineApiDetailsHTML({
+            detailsId: 'emas-online-details',
+            inputId: 'emas-online-url',
+            marginBottom: '14px',
+          })}
+        </div>
+        <div id="emas-pane-upload" style="display:none;margin-bottom:14px">
+          ${extUploadPaneHTML('emas')}
+        </div>
+        <div class="grid-2">
+          ${extGalleryTitleField('emas')}
+          <div class="field" id="emas-tag-dict-field">
+            <label for="emas-tag-dict">关联标签词典</label>
+            <select id="emas-tag-dict">
+              <option value="">不使用翻译词典</option>
+              ${dicts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label for="emas-tag-mode">标签翻译模式</label>
+            <select id="emas-tag-mode">
+              <option value="zh" selected>中文标签（默认）</option>
+              <option value="bilingual">中英双语标签</option>
+              <option value="raw">英文原始标签（不翻译）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-hint" id="emas-gallery-dict-hint">图库自动关联中文标签词典。导入后可在源配置中更新或上传词典。</div>
+        <div class="field" id="emas-import-covers-wrap">
+          <label class="check-row">
+            <input type="checkbox" id="emas-import-covers">
+            <span>匹配时同时导入内嵌封面到本地</span>
+          </label>
+          <div class="field-hint">自动探测时，Komga 数据库默认导入封面。已导入的封面会保留在本地缓存。</div>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label class="check-row">
+            <input type="checkbox" id="emas-enabled" checked>
+            <span>创建后立即启用</span>
+          </label>
+        </div>
+      `,
+      footHTML: `
+        <button type="button" class="btn btn-primary" id="emas-create-btn">添加数据源</button>
+        <button type="button" class="btn btn-primary" id="emas-upload-btn" style="display:none">开始流式上传并导入</button>
+      `,
+      onMount: () => {
+        const panePath = document.getElementById('emas-pane-path');
+        const paneUpload = document.getElementById('emas-pane-upload');
+        const createBtn = document.getElementById('emas-create-btn');
+        const uploadBtn = document.getElementById('emas-upload-btn');
+        const kindSel = document.getElementById('emas-kind');
+        const schemaSel = document.getElementById('emas-schema');
+        const schemaLabel = document.getElementById('emas-schema-label');
+        const nameInput = document.getElementById('emas-name');
+        const importCoversWrap = document.getElementById('emas-import-covers-wrap');
+        const importCovers = document.getElementById('emas-import-covers');
+        let activeTab = 'path';
+        let prevKind = kindSel ? kindSel.value : 'offline_sqlite';
+        let coversManuallySet = false;
+        const syncImportCovers = () => {
+          const isOfflineSQLite = kindSel.value === 'offline_sqlite';
+          const maybeGallery = isOfflineSQLite && (activeTab === 'upload' || !schemaSel.value || schemaSel.value === 'gallery_v1');
+          document.getElementById('emas-title-mode-field').hidden = !maybeGallery;
+          document.getElementById('emas-tag-dict-field').hidden = maybeGallery;
+          document.getElementById('emas-gallery-dict-hint').hidden = !maybeGallery;
+          importCoversWrap.style.display = isOfflineSQLite ? '' : 'none';
+          if (!coversManuallySet) {
+            importCovers.indeterminate = isOfflineSQLite && (schemaSel.value === '' || schemaSel.value === 'auto');
+            importCovers.checked = importCovers.indeterminate || (isOfflineSQLite && schemaSel.value === 'komga_sqlite_v1');
+          }
+        };
+        importCovers.onchange = () => { coversManuallySet = true; };
+        kindSel.onchange = syncImportCovers;
+        schemaSel.onchange = syncImportCovers;
+        syncImportCovers();
+
+        document.querySelectorAll('button[data-emas-tab]').forEach((tabBtn) => {
+          tabBtn.onclick = () => {
+            const nextTab = tabBtn.getAttribute('data-emas-tab') === 'upload' ? 'upload' : 'path';
+            const prevTab = activeTab;
+            activeTab = nextTab;
+            const isUpload = nextTab === 'upload';
+            document.querySelectorAll('button[data-emas-tab]').forEach((other) => {
+              if (other.classList) other.classList.toggle('active', other === tabBtn);
+            });
+            if (panePath) panePath.style.display = isUpload ? 'none' : '';
+            if (paneUpload) paneUpload.style.display = isUpload ? '' : 'none';
+            if (createBtn) createBtn.style.display = isUpload ? 'none' : '';
+            if (uploadBtn) uploadBtn.style.display = isUpload ? '' : 'none';
+            if (kindSel) {
+              if (isUpload) {
+                if (prevTab !== 'upload') {
+                  prevKind = kindSel.value || 'offline_sqlite';
+                }
+                kindSel.value = 'offline_sqlite';
+                kindSel.disabled = true;
+              } else {
+                kindSel.disabled = false;
+                if (prevTab === 'upload') {
+                  kindSel.value = prevKind;
+                }
+              }
+            }
+            schemaLabel.textContent = isUpload ? '参考格式（用于封面导入默认值）' : '数据结构规范 (schemaType)';
+            if (nameInput) {
+              nameInput.placeholder = isUpload ? '可选，留空则自动使用上传文件名' : '例如：本地社区离线图库';
+            }
+            syncImportCovers();
+          };
+        });
+
+        bindExtUploadPane({
+          prefix: 'emas',
+          uploadBtnId: 'emas-upload-btn',
+          getOrderedFields: () => [
+            ['name', (document.getElementById('emas-name')?.value || '').trim()],
+            ['kind', 'offline_sqlite'],
+            ['enabled', document.getElementById('emas-enabled')?.checked ? 'true' : 'false'],
+            ['titleMode', document.getElementById('emas-title-mode').value],
+            ['tagDisplayMode', document.getElementById('emas-tag-mode')?.value || 'zh'],
+            ['autoUpdate', document.getElementById('emas-auto-update')?.value || 'manual'],
+            ['importCovers', coversManuallySet ? String(importCovers.checked) : null],
+          ],
+          onSuccess: () => { if (onSaved) onSaved(); },
+        });
+
+        document.getElementById('emas-create-btn').onclick = async () => {
+          const name = document.getElementById('emas-name').value.trim();
+          if (!name) {
+            toast('请输入数据源名称', 'error');
+            return;
+          }
+          const btn = document.getElementById('emas-create-btn');
+          btn.disabled = true;
+          const kind = document.getElementById('emas-kind').value;
+          try {
+            await api('/admin/api/metadata/sources', {
+              method: 'POST',
+              body: {
+                name,
+                kind,
+                schemaType: document.getElementById('emas-schema').value,
+                downloadUrl: document.getElementById('emas-download-url').value.trim(),
+                localPath: document.getElementById('emas-local-path').value.trim(),
+                onlineApiUrl: document.getElementById('emas-online-url').value.trim(),
+                tagDictSourceId: document.getElementById('emas-tag-dict-field').hidden ? undefined : document.getElementById('emas-tag-dict').value,
+                titleMode: document.getElementById('emas-title-mode-field').hidden ? undefined : document.getElementById('emas-title-mode').value,
+                tagDisplayMode: document.getElementById('emas-tag-mode').value,
+                autoUpdate: document.getElementById('emas-auto-update').value,
+                enabled: Boolean(document.getElementById('emas-enabled').checked),
+                ...(kind === 'offline_sqlite' && coversManuallySet ? { importCovers: importCovers.checked } : {}),
+              },
+            });
+            toast('自定义数据源已添加');
+            closeModal();
+            if (onSaved) onSaved();
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message, 'error');
+          }
+        };
+      },
+    });
+  }
+
   function openLibraryChainModal(lib, chainCandidates, currentChainIDs, onSaved) {
     const candidateMap = new Map((chainCandidates || []).map((s) => [s.id, s]));
     let selected = extNormalizeChain(currentChainIDs);

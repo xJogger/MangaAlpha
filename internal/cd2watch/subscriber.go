@@ -56,6 +56,7 @@ type SubscriberStatus struct {
 	BaseURL        string `json:"baseUrl,omitempty"`
 	MappingsCount  int    `json:"mappingsCount"`
 	LastEventAt    string `json:"lastEventAt,omitempty"`
+	EventsReceived int64  `json:"eventsReceived"`
 	LastProbeAt    string `json:"lastProbeAt,omitempty"`
 	LastError      string `json:"lastError,omitempty"`
 	ReconnectCount int    `json:"reconnectCount"`
@@ -406,6 +407,7 @@ func (s *Subscriber) handlePushMessage(ctx context.Context, mappings []database.
 	fsc := msg.FileSystemChange
 	s.setStatus(func(st *SubscriberStatus) {
 		st.LastEventAt = time.Now().UTC().Format(time.RFC3339)
+		st.EventsReceived++
 	})
 
 	switch fsc.ChangeType {

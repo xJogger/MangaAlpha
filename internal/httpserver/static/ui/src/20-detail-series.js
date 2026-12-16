@@ -120,7 +120,7 @@
   function coverThumbURL(type, id, version = state.coverVer) {
     const uid = currentUserId();
     const scope = uid ? `u=${encodeURIComponent(uid)}&` : '';
-    return `/api/v1/${type}/${encodeURIComponent(id)}/thumbnail?${scope}v=${encodeURIComponent(version)}&defer=1`;
+    return `/api/v1/${type}/${encodeURIComponent(id)}/thumbnail?${scope}v=${encodeURIComponent(version)}&defer=1&placeholder=1`;
   }
 
   function isSeriesPath(seriesID) {

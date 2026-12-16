@@ -154,7 +154,7 @@ test('3A + P1-B6: 4-way bounded fetch cover warmer caps concurrency at 4, never 
   // Every fetch URL must remain completely clean without &_r=
   for (const u of seenUrls) {
     assert.equal(u.includes('_r='), false, `unexpected _r= in ${u}`);
-    assert.match(u, /\?u=u-warm&v=42&defer=1$/);
+    assert.match(u, /\?u=u-warm&v=42&defer=1&placeholder=1$/);
   }
 
   // Route transition aborts all 4 active fetches, clears queued covers & timers, and removes warming classes
@@ -252,7 +252,7 @@ test('3A + P1-2: collections and readlists cold covers warm via bounded 503 -> 2
   // First probe returns 503 for both -> schedules second backoff (2000ms)
   for (const req of inFlight.splice(0)) {
     assert.equal(req.url.includes('_r='), false);
-    assert.match(req.url, /^https:\/\/fixture\.example\/api\/v1\/(collections|readlists)\/[^/]+\/thumbnail\?u=u-org&v=77&defer=1$/);
+    assert.match(req.url, /^https:\/\/fixture\.example\/api\/v1\/(collections|readlists)\/[^/]+\/thumbnail\?u=u-org&v=77&defer=1&placeholder=1$/);
     req.resolve({ status: 503, headers: { get: () => null } });
   }
   await new Promise((r) => setImmediate(r));

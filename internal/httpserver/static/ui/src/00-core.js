@@ -1921,3 +1921,535 @@
       }
     };
   }
+
+  // --- Realtime Watch & CloudDrive2 Helpers ---
+
+  const REALTIME_WATCH_GUIDE_URL = 'https://malpha.cc/guide/realtime-watch';
+  const REALTIME_WATCH_CD2_GUIDE_URL = 'https://malpha.cc/guide/realtime-watch#clouddrive2';
+
+  function realtimeWatchGuideLinkHTML(label = '查看跨机 watch-agent 与 CD2 实时监控指南 ↗', url = REALTIME_WATCH_GUIDE_URL) {
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(label)}</a>`;
+  }
+
+  function collectSweepLocalLibraries(targetLibs, libByID) {
+    const seen = new Set();
+    const out = [];
+    const addIfLocal = (lib) => {
+      if (!lib || lib.providerType !== 'local' || lib.enabled === false) return;
+      const root = String(lib.rootPath || '').trim();
+      if (!root || seen.has(lib.id)) return;
+      seen.add(lib.id);
+      out.push(lib);
+    };
+    (targetLibs || []).forEach((lib) => {
+      if (!lib) return;
+      if (lib.providerType === 'union') {
+        (lib.unionLayers || []).forEach((ly) => {
+          if (!ly || ly.providerType !== 'local') return;
+          const member = libByID && typeof libByID.get === 'function' ? libByID.get(ly.memberLibraryId) : null;
+          addIfLocal(member);
+        });
+      } else {
+        addIfLocal(lib);
+      }
+    });
+    return out;
+  }
+
+  function mountSweepWatchProbe({ slot, targetLibs, libByID }) {
+    const localTargets = collectSweepLocalLibraries(targetLibs, libByID);
+    const watchState = {
+      ready: false,
+      supportedLibs: [],
+      initialChecked: false,
+      touched: false,
+      probePromise: null,
+    };
+    if (!slot || localTargets.length === 0) {
+      return watchState;
+    }
+    const hasUnionOrMixed = (targetLibs || []).some((l) => l && (l.providerType === 'union' || l.providerType !== 'local'));
+    watchState.probePromise = Promise.all(
+      localTargets.map((lib) => api('/admin/api/localfs/probe', {
+        method: 'POST',
+        body: { path: lib.rootPath },
+      }).catch(() => null)),
+    ).then((results) => {
+      if (slot.isConnected === false) return;
+      const supportedLibs = localTargets.filter((_, idx) => Boolean(results[idx] && results[idx].watchSupported === true));
+      if (supportedLibs.length >= 1) {
+        const allEnabled = supportedLibs.every((lib) => Boolean(lib.watchEnabled));
+        const partialLocal = supportedLibs.length < localTargets.length;
+        watchState.ready = true;
+        watchState.supportedLibs = supportedLibs;
+        watchState.initialChecked = allEnabled;
+        const scopeNote = hasUnionOrMixed || partialLocal
+          ? `<div class="field-hint" style="margin:4px 0 0 24px">作用于本地书库${partialLocal ? '（仅受支持的本地目录）' : ''}，可在书库「编辑」中随时调整。</div>`
+          : '';
+        slot.innerHTML = `
+          <div class="field" id="sweep-watch-field">
+            <label class="check-row">
+              <input type="checkbox" id="sweep-watch-enabled" ${allEnabled ? 'checked' : ''}>
+              <span>同时开启文件实时监控（发现新书自动增量入库并纯离线刮削）</span>
+            </label>
+            ${scopeNote}
+          </div>`;
+        const cb = (slot.querySelector && slot.querySelector('#sweep-watch-enabled')) || document.getElementById('sweep-watch-enabled');
+        if (cb) {
+          cb.onchange = () => {
+            watchState.touched = true;
+          };
+        }
+      } else {
+        watchState.ready = false;
+        watchState.supportedLibs = [];
+        slot.innerHTML = `
+          <div class="field-hint" id="sweep-watch-unsupported-hint" style="margin:0 0 12px">
+            当前本地目录挂载类型不支持原生实时监控 · ${realtimeWatchGuideLinkHTML('跨机实时监控 / CD2 配置指南 ↗', REALTIME_WATCH_GUIDE_URL)}
+          </div>`;
+      }
+    });
+    return watchState;
+  }
+
+  async function applySweepWatchChanges(watchState, slot, libByID) {
+    if (!watchState || !watchState.ready || !watchState.supportedLibs || watchState.supportedLibs.length === 0) {
+      return;
+    }
+    const cb = (slot && slot.querySelector && slot.querySelector('#sweep-watch-enabled')) || document.getElementById('sweep-watch-enabled');
+    if (!cb) return;
+    const wantWatch = Boolean(cb.checked);
+    if (!watchState.touched && wantWatch === watchState.initialChecked) {
+      return;
+    }
+    const toUpdate = watchState.supportedLibs.filter((lib) => Boolean(lib.watchEnabled) !== wantWatch);
+    if (toUpdate.length === 0) return;
+    for (const lib of toUpdate) {
+      await api(`/admin/api/libraries/${encodeURIComponent(lib.id)}`, {
+        method: 'PUT',
+        body: { watchEnabled: wantWatch },
+      });
+      lib.watchEnabled = wantWatch;
+      if (libByID && typeof libByID.get === 'function') {
+        const mem = libByID.get(lib.id);
+        if (mem) mem.watchEnabled = wantWatch;
+      }
+    }
+    if (typeof state === 'object' && state) state.libraries = [];
+  }
+
+  function renderLocalWatchFieldHTML(prefix, initialChecked = false) {
+    return `
+      <div class="field" id="${esc(prefix)}-watch-field">
+        <label class="check-row">
+          <input type="checkbox" id="${esc(prefix)}-watch-enabled" ${initialChecked ? 'checked' : ''} disabled>
+          <span>启用本地文件实时监控（发现新书自动增量入库并纯离线刮削）</span>
+        </label>
+        <div class="field-hint" id="${esc(prefix)}-watch-hint">正在检测目录挂载类型…</div>
+      </div>`;
+  }
+
+  function bindLocalWatchField({ prefix, getPath, initialChecked = false, debounceMs = 400, immediate = false }) {
+    const cb = document.getElementById(`${prefix}-watch-enabled`);
+    const hint = document.getElementById(`${prefix}-watch-hint`);
+    if (!cb || !hint) return { trigger: () => null, read: () => false, cancel: () => {} };
+    let seq = 0;
+    let timer = null;
+    let userToggled = false;
+    let preferredChecked = Boolean(initialChecked);
+    cb.onchange = () => {
+      userToggled = true;
+      preferredChecked = Boolean(cb.checked);
+    };
+    const clearTimer = () => {
+      if (timer != null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const runProbe = async () => {
+      const mySeq = ++seq;
+      const rawPath = String((typeof getPath === 'function' ? getPath() : '') || '').trim();
+      if (!rawPath) {
+        cb.disabled = true;
+        cb.checked = false;
+        hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+        return;
+      }
+      hint.innerHTML = '正在检测目录挂载类型…';
+      let res = null;
+      try {
+        res = await api('/admin/api/localfs/probe', { method: 'POST', body: { path: rawPath } });
+      } catch (err) {
+        res = { watchSupported: false, reason: (err && err.message) ? String(err.message) : '检测目录挂载类型失败。' };
+      }
+      if (mySeq !== seq || cb.isConnected === false) return;
+      if (res && res.watchSupported === true) {
+        cb.disabled = false;
+        cb.checked = userToggled ? preferredChecked : Boolean(initialChecked);
+        if (res.watchCaveat) {
+          hint.innerHTML = esc(res.watchCaveat);
+        } else {
+          hint.innerHTML = res.fsType
+            ? `已检测到本地文件系统（<code>${esc(res.fsType)}</code>），支持原生文件实时监控。`
+            : '当前目录支持原生文件实时监控。';
+        }
+      } else {
+        cb.disabled = true;
+        cb.checked = false;
+        const reason = (res && res.reason) ? String(res.reason) : '当前目录挂载类型不支持本地实时监听。';
+        hint.innerHTML = `${esc(reason)} ${realtimeWatchGuideLinkHTML('查看跨机 watch-agent 与 CD2 实时监控指南 ↗', REALTIME_WATCH_GUIDE_URL)}`;
+      }
+    };
+    const trigger = (runNow = false) => {
+      clearTimer();
+      if (runNow || debounceMs <= 0) {
+        return runProbe();
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        void runProbe();
+      }, debounceMs);
+      return null;
+    };
+    if (immediate) {
+      void runProbe();
+    } else if (!String((typeof getPath === 'function' ? getPath() : '') || '').trim()) {
+      cb.disabled = true;
+      cb.checked = false;
+      hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+    }
+    return {
+      trigger,
+      cancel: clearTimer,
+      read: () => Boolean(!cb.disabled && cb.checked),
+    };
+  }
+
+  function cd2WatchStatusMeta(cd2Cfg) {
+    const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : {};
+    const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
+    const rawState = String(st.state || '').toLowerCase();
+    const eventsCount = Number(st.eventsReceived || 0);
+    if (!cfg.enabled && (!rawState || rawState === 'disabled')) {
+      return { label: '未启用', cls: '', eventsCount };
+    }
+    if (rawState === 'connected' || st.connected === true) {
+      return { label: '已连接', cls: 'badge-success', eventsCount };
+    }
+    if (rawState === 'connecting') {
+      return { label: '连接中', cls: 'badge-accent', eventsCount };
+    }
+    if (rawState === 'reconnecting' || rawState === 'error') {
+      return { label: '连接异常', cls: 'badge-warn', eventsCount };
+    }
+    return cfg.enabled
+      ? { label: '连接中', cls: 'badge-accent', eventsCount }
+      : { label: '未启用', cls: '', eventsCount };
+  }
+
+  function renderCD2MappingRowsHTML(mappings, physicalLibs) {
+    const rows = Array.isArray(mappings) ? mappings : [];
+    const libs = Array.isArray(physicalLibs) ? physicalLibs : [];
+    if (rows.length === 0) {
+      return `<div class="empty-box" style="padding:10px;font-size:12.5px">尚未配置路径映射，点击下方「+ 添加路径映射」添加 CD2 路径前缀与物理书库对应关系。</div>`;
+    }
+    return rows.map((m, idx) => {
+      const prefix = String((m && m.cd2Prefix) || '');
+      const libID = String((m && m.libraryId) || '');
+      const hasLib = libID && libs.some((l) => l.id === libID);
+      const optionsHTML = [
+        `<option value="">选择目标物理书库…</option>`,
+        ...libs.map((l) => {
+          const pLabel = typeof providerLabel === 'function' ? providerLabel(l.providerType, l.webdavAccountName) : String(l.providerType || '');
+          const subTag = l.unionParentName ? ` · 联合子库` : '';
+          return `<option value="${esc(l.id)}" ${l.id === libID ? 'selected' : ''}>${esc(l.name)}（${esc(pLabel)}${esc(subTag)}）</option>`;
+        }),
+        ...(libID && !hasLib ? [`<option value="${esc(libID)}" selected>${esc(libID)}（未知书库）</option>`] : []),
+      ].join('');
+      return `
+        <div class="cd2-mapping-row" data-cd2-row-idx="${idx}">
+          <input type="text" class="cd2-map-prefix" data-cd2-prefix-idx="${idx}" value="${esc(prefix)}" placeholder="/115open/漫画" aria-label="CD2 路径前缀">
+          <select class="cd2-map-library" data-cd2-lib-idx="${idx}" aria-label="目标物理书库">${optionsHTML}</select>
+          <button type="button" class="btn btn-sm cd2-map-del" data-cd2-del-idx="${idx}">删除</button>
+        </div>`;
+    }).join('');
+  }
+
+  function renderCD2WatchCardHTML(cd2Cfg, allLibs) {
+    const cfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: { state: 'disabled', eventsReceived: 0 } };
+    const st = (cfg.status && typeof cfg.status === 'object') ? cfg.status : {};
+    const meta = cd2WatchStatusMeta(cfg);
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union');
+    const lastError = String(st.lastError || '').trim();
+    return `
+      <details class="card cd2-watch-card" id="admin-cd2-watch-card">
+        <summary class="cd2-card-summary">
+          <span class="cd2-card-title">CloudDrive2 实时变动订阅</span>
+          <span class="cd2-card-badges">
+            <span class="badge ${meta.cls}" id="cd2-status-badge">${esc(meta.label)}</span>
+            <span class="badge" id="cd2-events-badge">累计事件 ${meta.eventsCount.toLocaleString()}</span>
+          </span>
+        </summary>
+        <div class="cd2-card-body" id="cd2-card-body">
+          <p class="field-hint" style="margin:10px 0 12px;line-height:1.6">
+            直接订阅 CloudDrive2 的 gRPC-Web <code>PushMessage</code> 文件变动流，自动触发对应物理书库的增量入库与纯离线刮削（115 / 本地 CD2 挂载 / WebDAV 物理书库均适用）。
+            ${realtimeWatchGuideLinkHTML('配置步骤与 Token 权限说明 ↗', REALTIME_WATCH_CD2_GUIDE_URL)}
+          </p>
+          <div id="cd2-last-error" class="cd2-error-box" role="alert"${lastError ? '' : ' hidden'}>${lastError ? `最近连接错误：${esc(lastError)}` : ''}</div>
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="cd2-enabled" ${cfg.enabled ? 'checked' : ''}>
+              <span>启用 CloudDrive2 实时变动订阅（gRPC-Web PushMessage）</span>
+            </label>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="cd2-base-url">CloudDrive2 服务器地址</label>
+              <input type="url" id="cd2-base-url" value="${esc(cfg.baseUrl || '')}" placeholder="http://127.0.0.1:19798">
+            </div>
+            <div class="field">
+              <label for="cd2-token">API Token</label>
+              <input type="password" id="cd2-token" autocomplete="off" value="" placeholder="${cfg.hasToken ? '已保存，留空保留现有' : '输入 CloudDrive2 API Token'}">
+              <label class="check-row" id="cd2-clear-token-wrap" style="margin-top:6px;${cfg.hasToken ? '' : 'display:none'}">
+                <input type="checkbox" id="cd2-clear-token">
+                <span>清空已保存 Token</span>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="cd2-insecure-tls" ${cfg.insecureTls ? 'checked' : ''}>
+              <span>跳过 TLS 证书校验（局域网自签名 HTTPS 可选）</span>
+            </label>
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label>路径前缀 → 物理书库映射表</label>
+              <button type="button" class="btn btn-sm" id="cd2-add-mapping-btn">+ 添加路径映射</button>
+            </div>
+            <div class="field-hint" style="margin-bottom:8px">填写 CloudDrive2 内的云盘源路径前缀（如 <code>/115open/漫画</code>），并选择对应的目标物理书库（联合库请映射至其物理子库）。</div>
+            <div id="cd2-mappings-list" class="cd2-mappings-list">${renderCD2MappingRowsHTML(cfg.mappings || [], physicalLibs)}</div>
+          </div>
+          <div id="cd2-test-result" class="cd2-test-result" hidden></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+            <button type="button" class="btn" id="cd2-test-btn">测试连接</button>
+            <button type="button" class="btn btn-primary" id="cd2-save-btn">保存并应用</button>
+          </div>
+        </div>
+      </details>`;
+  }
+
+  function bindCD2WatchCard(body, cd2Cfg, allLibs) {
+    const card = (body && body.querySelector && body.querySelector('#admin-cd2-watch-card')) || document.getElementById('admin-cd2-watch-card');
+    if (!card) return;
+    const physicalLibs = (Array.isArray(allLibs) ? allLibs : []).filter((l) => l && l.providerType !== 'union');
+    let currentCfg = (cd2Cfg && typeof cd2Cfg === 'object') ? cd2Cfg : { enabled: false, baseUrl: '', insecureTls: false, hasToken: false, mappings: [], status: {} };
+    let draftMappings = Array.isArray(currentCfg.mappings)
+      ? currentCfg.mappings.map((m) => ({ cd2Prefix: String((m && m.cd2Prefix) || ''), libraryId: String((m && m.libraryId) || '') }))
+      : [];
+
+    const bySel = (id) => (card.querySelector && card.querySelector(`#${id}`)) || document.getElementById(id);
+    const listEl = bySel('cd2-mappings-list');
+    const addBtn = bySel('cd2-add-mapping-btn');
+    const testBtn = bySel('cd2-test-btn');
+    const saveBtn = bySel('cd2-save-btn');
+    const testResultEl = bySel('cd2-test-result');
+    const statusBadgeEl = bySel('cd2-status-badge');
+    const eventsBadgeEl = bySel('cd2-events-badge');
+    const lastErrorEl = bySel('cd2-last-error');
+
+    const syncDraftFromDOM = () => {
+      if (!listEl || !listEl.querySelectorAll) return;
+      const prefixes = Array.from(listEl.querySelectorAll('.cd2-map-prefix'));
+      const libSelects = Array.from(listEl.querySelectorAll('.cd2-map-library'));
+      if (prefixes.length === 0 && libSelects.length === 0) return;
+      const next = [];
+      const count = Math.max(prefixes.length, libSelects.length);
+      for (let i = 0; i < count; i += 1) {
+        next.push({
+          cd2Prefix: String((prefixes[i] && prefixes[i].value) || ''),
+          libraryId: String((libSelects[i] && libSelects[i].value) || ''),
+        });
+      }
+      draftMappings = next;
+    };
+
+    const repaintMappings = () => {
+      if (!listEl) return;
+      listEl.innerHTML = renderCD2MappingRowsHTML(draftMappings, physicalLibs);
+      listEl.querySelectorAll('.cd2-map-del').forEach((btn) => {
+        btn.onclick = () => {
+          syncDraftFromDOM();
+          const idx = Number(btn.getAttribute('data-cd2-del-idx'));
+          if (Number.isInteger(idx) && idx >= 0 && idx < draftMappings.length) {
+            draftMappings.splice(idx, 1);
+            repaintMappings();
+          }
+        };
+      });
+    };
+
+    const syncHeaderAndStatus = (nextCfg) => {
+      currentCfg = nextCfg || currentCfg;
+      const meta = cd2WatchStatusMeta(currentCfg);
+      if (statusBadgeEl) {
+        statusBadgeEl.textContent = meta.label;
+        statusBadgeEl.className = `badge${meta.cls ? ` ${meta.cls}` : ''}`;
+      }
+      if (eventsBadgeEl) {
+        eventsBadgeEl.textContent = `累计事件 ${meta.eventsCount.toLocaleString()}`;
+      }
+      const errText = String((currentCfg.status && currentCfg.status.lastError) || '').trim();
+      if (lastErrorEl) {
+        lastErrorEl.textContent = errText ? `最近连接错误：${errText}` : '';
+        lastErrorEl.hidden = !errText;
+      }
+      const tokenInput = bySel('cd2-token');
+      const clearWrap = bySel('cd2-clear-token-wrap');
+      const clearCb = bySel('cd2-clear-token');
+      if (tokenInput) {
+        tokenInput.value = '';
+        tokenInput.placeholder = currentCfg.hasToken ? '已保存，留空保留现有' : '输入 CloudDrive2 API Token';
+      }
+      if (clearWrap && clearWrap.style) {
+        clearWrap.style.display = currentCfg.hasToken ? '' : 'none';
+      }
+      if (clearCb) clearCb.checked = false;
+    };
+
+    repaintMappings();
+
+    if (addBtn) {
+      addBtn.onclick = () => {
+        syncDraftFromDOM();
+        draftMappings.push({ cd2Prefix: '', libraryId: '' });
+        repaintMappings();
+      };
+    }
+
+    if (testBtn) {
+      testBtn.onclick = async () => {
+        if (testBtn.disabled) return;
+        const baseUrl = String((bySel('cd2-base-url') && bySel('cd2-base-url').value) || '').trim();
+        const token = String((bySel('cd2-token') && bySel('cd2-token').value) || '').trim();
+        const insecureTls = Boolean(bySel('cd2-insecure-tls') && bySel('cd2-insecure-tls').checked);
+        const clearToken = Boolean(bySel('cd2-clear-token') && bySel('cd2-clear-token').checked);
+        const origText = testBtn.textContent;
+        testBtn.disabled = true;
+        testBtn.textContent = '测试中…';
+        try {
+          const res = await api('/admin/api/cd2-watch/test', {
+            method: 'POST',
+            body: { baseUrl, token, insecureTls, clearToken },
+          });
+          if (card.isConnected === false) return;
+          const info = (res && res.systemInfo) || {};
+          const mounts = Array.isArray(res && res.mountPoints) ? res.mountPoints : [];
+          const mountErr = String((res && res.mountPointsError) || '').trim();
+          const userLabel = info.isLogin
+            ? `已登录用户：<strong>${esc(info.userName || '(未返回用户名)')}</strong>`
+            : '当前 CloudDrive2 尚未登录账号';
+          const mountsHTML = mounts.length > 0
+            ? `<div class="cd2-mount-list">${mounts.map((mp, idx) => `
+                <div class="cd2-mount-item">
+                  <span><code>${esc(mp.sourceDir || '/')}</code> → <code>${esc(mp.mountPoint || '-')}</code>${mp.isMounted ? ' <span class="badge badge-success">已挂载</span>' : ' <span class="badge">未挂载</span>'}</span>
+                  <button type="button" class="btn btn-sm" data-cd2-fill-prefix="${esc(mp.sourceDir || '/')}" data-cd2-mount-idx="${idx}">填入前缀</button>
+                </div>`).join('')}</div>`
+            : `<div class="field-hint" style="margin-top:4px">${mountErr ? `获取挂载点失败：${esc(mountErr)}` : '未检测到 CloudDrive2 挂载点（仍可手动填写 CD2 路径前缀）。'}</div>`;
+          if (testResultEl) {
+            testResultEl.hidden = false;
+            testResultEl.innerHTML = `
+              <div style="font-size:12.5px;margin-bottom:6px">
+                <span class="badge badge-success">连接正常</span> ${userLabel}${info.systemReady ? ' · 系统就绪' : ''}
+              </div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px">检测到的 CD2 挂载点（<code>sourceDir</code> → <code>mountPoint</code>）：</div>
+              ${mountsHTML}`;
+            testResultEl.querySelectorAll('button[data-cd2-fill-prefix]').forEach((fillBtn) => {
+              fillBtn.onclick = () => {
+                syncDraftFromDOM();
+                const prefix = fillBtn.getAttribute('data-cd2-fill-prefix') || '';
+                const emptyRow = draftMappings.find((r) => !String(r.cd2Prefix || '').trim());
+                if (emptyRow) emptyRow.cd2Prefix = prefix;
+                else draftMappings.push({ cd2Prefix: prefix, libraryId: '' });
+                repaintMappings();
+                toast(`已填入 CD2 前缀：${prefix}`);
+              };
+            });
+          }
+          toast('CloudDrive2 连接测试通过');
+        } catch (err) {
+          if (card.isConnected !== false) {
+            if (testResultEl) {
+              testResultEl.hidden = false;
+              testResultEl.innerHTML = `<div style="font-size:12.5px;color:var(--danger)">连接测试失败：${esc((err && err.message) || '未知错误')}</div>`;
+            }
+            toast((err && err.message) || 'CloudDrive2 连接测试失败', 'error');
+          }
+        } finally {
+          if (testBtn.isConnected !== false) {
+            testBtn.disabled = false;
+            testBtn.textContent = origText;
+          }
+        }
+      };
+    }
+
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        if (saveBtn.disabled) return;
+        syncDraftFromDOM();
+        const enabled = Boolean(bySel('cd2-enabled') && bySel('cd2-enabled').checked);
+        const baseUrl = String((bySel('cd2-base-url') && bySel('cd2-base-url').value) || '').trim();
+        const rawToken = String((bySel('cd2-token') && bySel('cd2-token').value) || '').trim();
+        const insecureTls = Boolean(bySel('cd2-insecure-tls') && bySel('cd2-insecure-tls').checked);
+        const clearToken = Boolean(bySel('cd2-clear-token') && bySel('cd2-clear-token').checked);
+        const cleanedMappings = [];
+        for (const row of draftMappings) {
+          const p = String((row && row.cd2Prefix) || '').trim();
+          const lid = String((row && row.libraryId) || '').trim();
+          if (!p && !lid) continue;
+          if (!p || !lid) {
+            toast('每条映射必须同时填写 CD2 路径前缀与目标物理书库', 'error');
+            return;
+          }
+          cleanedMappings.push({ cd2Prefix: p, libraryId: lid });
+        }
+        const payload = {
+          enabled,
+          baseUrl,
+          insecureTls,
+          clearToken,
+          mappings: cleanedMappings,
+        };
+        if (rawToken && !clearToken) {
+          payload.token = rawToken;
+        }
+        const origText = saveBtn.textContent;
+        saveBtn.disabled = true;
+        saveBtn.textContent = '保存中…';
+        try {
+          const saved = await api('/admin/api/cd2-watch', {
+            method: 'PUT',
+            body: payload,
+          });
+          if (card.isConnected === false) return;
+          draftMappings = Array.isArray(saved && saved.mappings)
+            ? saved.mappings.map((m) => ({ cd2Prefix: String(m.cd2Prefix || ''), libraryId: String(m.libraryId || '') }))
+            : cleanedMappings;
+          repaintMappings();
+          syncHeaderAndStatus(saved || { ...currentCfg, ...payload });
+          toast('CloudDrive2 实时变动订阅已保存并应用');
+        } catch (err) {
+          if (card.isConnected !== false) {
+            toast((err && err.message) || '保存 CloudDrive2 配置失败', 'error');
+          }
+        } finally {
+          if (saveBtn.isConnected !== false) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = origText;
+          }
+        }
+      };
+    }
+  }

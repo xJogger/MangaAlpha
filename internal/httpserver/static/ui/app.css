@@ -910,6 +910,10 @@ img.cover-warming {
   opacity: 0;
 }
 
+img.cover-empty {
+  opacity: 0;
+}
+
 .poster-card:hover .poster-thumb img {
   transform: scale(1.025);
 }
@@ -5295,5 +5299,109 @@ html[data-card-size="compact"] .book-poster-actions .btn {
   html[data-card-size="compact"] .book-poster-actions .btn {
     width: 100%;
     flex: 0 0 auto;
+  }
+}
+
+/* CloudDrive2 realtime watch collapsible card (dual-theme CSS variables, mobile-safe) */
+.cd2-watch-card {
+  margin-top: 14px;
+}
+
+.cd2-card-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--text-primary);
+}
+
+.cd2-card-summary::-webkit-details-marker {
+  display: none;
+}
+
+.cd2-card-title::before {
+  content: "▸ ";
+  color: var(--text-muted);
+}
+
+.cd2-watch-card[open] > .cd2-card-summary .cd2-card-title::before {
+  content: "▾ ";
+}
+
+.cd2-card-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cd2-card-body {
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.cd2-error-box {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--bg-input);
+  color: var(--danger);
+  font-size: 12.5px;
+  word-break: break-word;
+}
+
+.cd2-mappings-list {
+  display: grid;
+  gap: 8px;
+}
+
+.cd2-mapping-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.cd2-mapping-row input,
+.cd2-mapping-row select {
+  min-width: 0;
+  width: 100%;
+}
+
+.cd2-test-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
+.cd2-mount-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.cd2-mount-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+@media (max-width: 640px) {
+  .cd2-mapping-row {
+    grid-template-columns: 1fr;
   }
 }

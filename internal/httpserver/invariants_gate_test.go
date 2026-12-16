@@ -1563,3 +1563,249 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		}
 	}
 }
+
+func TestInvariantV451Gates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	readRel := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+	parseRelAST := func(rel string) (*token.FileSet, *ast.File, []byte) {
+		t.Helper()
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, full, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		return fset, fileAST, raw
+	}
+
+	// 1. §5.8 cmd/server/main.go top-level line-1 watch-agent early branch:
+	//    The very first statement in main() MUST be `if isWatchAgentInvocation(...) { os.Exit(runWatchAgent(...)) }`.
+	mainFset, mainAST, mainRaw := parseRelAST("cmd/server/main.go")
+	var mainFn *ast.FuncDecl
+	for _, decl := range mainAST.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Name.Name == "main" && fn.Recv == nil {
+			mainFn = fn
+			break
+		}
+	}
+	if mainFn == nil || mainFn.Body == nil || len(mainFn.Body.List) == 0 {
+		t.Fatal("cmd/server/main.go: main() not found or empty")
+	}
+	firstStmt, ok := mainFn.Body.List[0].(*ast.IfStmt)
+	if !ok {
+		t.Fatalf("cmd/server/main.go: first statement of main() must be if isWatchAgentInvocation(...), got %T (§5.8)", mainFn.Body.List[0])
+	}
+	stmtStart := mainFset.Position(firstStmt.Pos()).Offset
+	stmtEnd := mainFset.Position(firstStmt.End()).Offset
+	if stmtStart < 0 || stmtEnd <= stmtStart || stmtEnd > len(mainRaw) {
+		t.Fatal("cmd/server/main.go: unable to slice first statement")
+	}
+	firstStmtSrc := string(mainRaw[stmtStart:stmtEnd])
+	for _, want := range []string{"isWatchAgentInvocation(", "os.Exit(", "runWatchAgent("} {
+		if !strings.Contains(firstStmtSrc, want) {
+			t.Fatalf("cmd/server/main.go: first statement of main() must contain %q (§5.8), got:\n%s", want, firstStmtSrc)
+		}
+	}
+
+	// 2. §5.8 / §5.10 Repository-wide ban on adding new heavy func init() across production Go files.
+	//    Only the strict lightweight lookup/CPUID/VFS allowlist may define package init().
+	allowedInitFiles := map[string]bool{
+		"internal/bangumi/dot_int8_amd64.go": true,
+		"internal/cjk/cjk.go":                true,
+		"internal/feedback/code.go":          true,
+		"mobile/sqlite_vfs_android_amd64.go": true,
+	}
+	var unexpectedInits []string
+	for _, rootDir := range []string{"cmd", "internal", "mobile"} {
+		absDir := filepath.Join(repoRoot, rootDir)
+		if _, err := os.Stat(absDir); os.IsNotExist(err) {
+			continue
+		}
+		if err := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			fset := token.NewFileSet()
+			fileAST, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			for _, decl := range fileAST.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name != nil && fn.Name.Name == "init" {
+					if !allowedInitFiles[relSlash] {
+						pos := fset.Position(fn.Pos())
+						unexpectedInits = append(unexpectedInits, relSlash+":"+strconv.Itoa(pos.Line))
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk %s: %v", absDir, err)
+		}
+	}
+	if len(unexpectedInits) > 0 {
+		t.Fatalf("unexpected production func init() declarations violate §5.8/§5.10 zero-heavy-init gate: %s", strings.Join(unexpectedInits, ", "))
+	}
+
+	// 3. §5.6 database.CD2WatchConfig must have ZERO Token/Secret fields and secret key must end with _secret.
+	_, watchDBAST, watchDBRaw := parseRelAST("internal/database/watch_settings.go")
+	watchDBSrc := string(watchDBRaw)
+	if !strings.Contains(watchDBSrc, `SettingCD2WatchTokenSecret = "cd2_watch_token_secret"`) {
+		t.Fatal("internal/database/watch_settings.go must define SettingCD2WatchTokenSecret = \"cd2_watch_token_secret\" (§5.6)")
+	}
+	foundCD2Struct := false
+	ast.Inspect(watchDBAST, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name == nil || ts.Name.Name != "CD2WatchConfig" {
+			return true
+		}
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			return true
+		}
+		foundCD2Struct = true
+		for _, field := range st.Fields.List {
+			for _, name := range field.Names {
+				lower := strings.ToLower(name.Name)
+				if strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") {
+					t.Fatalf("database.CD2WatchConfig must NEVER contain secret field %q (§5.6)", name.Name)
+				}
+			}
+			if field.Tag != nil {
+				lowerTag := strings.ToLower(field.Tag.Value)
+				if strings.Contains(lowerTag, "token") || strings.Contains(lowerTag, "secret") || strings.Contains(lowerTag, "password") {
+					t.Fatalf("database.CD2WatchConfig must NEVER expose secret JSON tag %s (§5.6)", field.Tag.Value)
+				}
+			}
+		}
+		return false
+	})
+	if !foundCD2Struct {
+		t.Fatal("internal/database/watch_settings.go: type CD2WatchConfig struct not found")
+	}
+
+	// 4. §5.14 komgaBookThumbnail must only call GetBookCoverForThumbnail + GetForThumbnail (NEVER thumbs.Get),
+	//    and komgaBookPageThumbnail / komgaPageImageHead must stay zero-implicit-unpack.
+	_, thumbsAST, _ := parseRelAST("internal/httpserver/komga_thumbnails.go")
+	findFunc := func(fileAST *ast.File, name string) *ast.FuncDecl {
+		for _, decl := range fileAST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name != nil && fn.Name.Name == name && fn.Body != nil {
+				return fn
+			}
+		}
+		return nil
+	}
+	bookThumbFn := findFunc(thumbsAST, "komgaBookThumbnail")
+	if bookThumbFn == nil {
+		t.Fatal("internal/httpserver/komga_thumbnails.go: komgaBookThumbnail not found")
+	}
+	calledBookForThumb := false
+	calledSeriesForThumb := false
+	ast.Inspect(bookThumbFn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "GetBookCoverForThumbnail":
+			calledBookForThumb = true
+		case "GetForThumbnail":
+			calledSeriesForThumb = true
+		case "Get":
+			if recvSel, ok := sel.X.(*ast.SelectorExpr); ok && recvSel.Sel.Name == "thumbs" {
+				t.Fatalf("komgaBookThumbnail must not invoke thumbs.Get() — use GetForThumbnail() (§5.14)")
+			}
+			if recvIdent, ok := sel.X.(*ast.Ident); ok && strings.Contains(strings.ToLower(recvIdent.Name), "thumb") {
+				t.Fatalf("komgaBookThumbnail must not invoke %s.Get() — use GetForThumbnail() (§5.14)", recvIdent.Name)
+			}
+		case "ListPages", "GetPage", "EnsureComic", "OpenBook":
+			t.Fatalf("komgaBookThumbnail must not invoke archive-unpacking method %s() (§5.14)", sel.Sel.Name)
+		}
+		return true
+	})
+	if !calledBookForThumb || !calledSeriesForThumb {
+		t.Fatalf("komgaBookThumbnail must call both GetBookCoverForThumbnail (%v) and GetForThumbnail (%v) (§5.14)",
+			calledBookForThumb, calledSeriesForThumb)
+	}
+	for _, fnName := range []string{"komgaBookPageThumbnail", "komgaPageImageHead"} {
+		fn := findFunc(thumbsAST, fnName)
+		if fn == nil {
+			t.Fatalf("internal/httpserver/komga_thumbnails.go: %s not found", fnName)
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "ListPages", "GetPage", "EnsureComic", "OpenBook":
+					t.Fatalf("%s must stay strictly zero-implicit-unpack; found %s (§5.14)", fnName, sel.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+
+	// 5. §2.6 Unified EventCoalescer funnel & bounded readLocalIngestFS timeout slot.
+	for _, rel := range []string{"internal/fswatch/manager.go", "internal/cd2watch/subscriber.go"} {
+		src := readRel(rel)
+		if !strings.Contains(src, "NewEventCoalescer(") {
+			t.Fatalf("%s must funnel events through fswatch.NewEventCoalescer (§2.6)", rel)
+		}
+	}
+	providersSrc := readRel("internal/ingest/providers.go")
+	for _, want := range []string{"func readLocalIngestFS[", "callLocalCleanRoot(", "callLocalStat(", "callLocalListDirectory("} {
+		if !strings.Contains(providersSrc, want) {
+			t.Fatalf("internal/ingest/providers.go missing bounded local I/O helper %q (§2.6)", want)
+		}
+	}
+
+	// 6. §5.6 Unmatched /api/v1/* & /api/v2/* diagnostic path redaction contract.
+	serverSrc := readRel("internal/httpserver/server.go")
+	for _, want := range []string{"sanitizeUnmatchedKomgaAPIPath(", "diagnosticRouteForHTTPStatus(", `return "<unmatched>"`} {
+		if !strings.Contains(serverSrc, want) {
+			t.Fatalf("internal/httpserver/server.go missing §5.6 HTTP status diagnostics redaction contract %q", want)
+		}
+	}
+
+	// 7. docs/INVARIANTS.md must document v4.5.1 Wave 1/2 contracts across §2.6, §5.6, §5.8, §5.14, and §6.1.
+	invText := readRel("docs/INVARIANTS.md")
+	for _, needle := range []string{
+		"### 5.14",
+		"cd2_watch_token_secret",
+		"isWatchAgentInvocation",
+		"EventCoalescer",
+		"readLocalIngestFS",
+		"GetForThumbnail",
+		"https://malpha.cc/guide/realtime-watch",
+		"img.cover-empty",
+	} {
+		if !strings.Contains(invText, needle) {
+			t.Fatalf("docs/INVARIANTS.md missing required v4.5.1 invariant documentation %q", needle)
+		}
+	}
+}

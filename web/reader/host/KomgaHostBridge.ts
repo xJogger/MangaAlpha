@@ -2734,10 +2734,12 @@ class KomgaBridgeImpl {
 
     private buildSeriesThumbnailUrl(seriesId: string): string {
         const base = `/api/v1/series/${encodeURIComponent(seriesId)}/thumbnail`;
-        if (!this.currentUserId) return base;
+        if (!this.currentUserId) return `${base}?placeholder=1`;
         const uid = encodeURIComponent(this.currentUserId);
         const ver = this.readCoverVersion(this.currentUserId);
-        return ver ? `${base}?u=${uid}&v=${encodeURIComponent(ver)}&defer=1` : `${base}?u=${uid}&defer=1`;
+        return ver
+            ? `${base}?u=${uid}&v=${encodeURIComponent(ver)}&defer=1&placeholder=1`
+            : `${base}?u=${uid}&defer=1&placeholder=1`;
     }
 
     private buildMangaGql(bundle: SeriesBundle) {

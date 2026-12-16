@@ -887,6 +887,7 @@
   const coverRetryDelays = [1200, 2000, 3000, 4000, 5000, 5000];
   const COVER_WARM_MAX_CONCURRENCY = 4;
   const coverRetries = new WeakMap();
+  const coverEmptySrcs = new WeakMap();
   const coverActiveRetries = new Set();
   const coverWarmQueue = [];
   const coverWarmActive = new Set();
@@ -977,19 +978,9 @@
 
   function applyCoverFallback(img, retry) {
     if (!img || !retry) return;
-    if (retry.timer != null) {
-      clearTimeout(retry.timer);
-      retry.timer = null;
-    }
-    retry.controller = null;
-    retry.fallback = true;
-    retry.applied = false;
-    coverActiveRetries.delete(retry);
-    setCoverWarmingClass(img, false);
-    const fallbackUrl = new URL(retry.cleanUrl);
-    fallbackUrl.searchParams.delete('defer');
-    img.src = fallbackUrl.href;
-    retry.src = img.src;
+    clearCoverRetry(img, retry);
+    if (img.classList) img.classList.add('cover-empty');
+    if (img.src) coverEmptySrcs.set(img, img.src);
   }
 
   function scheduleCoverWarm(retry, delayMs) {
@@ -1124,11 +1115,25 @@
   function handleCoverEvent({ target: img, type }) {
     if (!img || img.tagName !== 'IMG') return;
     let retry = coverRetries.get(img);
-    if (retry && (type === 'load' || retry.src !== img.src || retry.fallback)) {
+    if (type === 'load') {
+      coverEmptySrcs.delete(img);
+      if (img.classList) img.classList.remove('cover-empty');
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    if (retry && (retry.src !== img.src || retry.fallback)) {
       clearCoverRetry(img, retry);
       retry = undefined;
     }
     if (type !== 'error' || !img.isConnected || !img.src) return;
+    if (coverEmptySrcs.get(img) === img.src) {
+      if (retry) clearCoverRetry(img, retry);
+      return;
+    }
+    if (coverEmptySrcs.has(img)) {
+      coverEmptySrcs.delete(img);
+      if (img.classList) img.classList.remove('cover-empty');
+    }
 
     if (retry && retry.applied) {
       applyCoverFallback(img, retry);
@@ -2745,6 +2750,9 @@
 
 window.addEventListener('fk115-folder', (event) => {
   const input = document.getElementById('nl-local-path');
-  if (input && typeof event.detail === 'string') input.value = event.detail;
+  if (input && typeof event.detail === 'string') {
+    input.value = event.detail;
+    if (typeof input.onchange === 'function') input.onchange();
+  }
 });
 

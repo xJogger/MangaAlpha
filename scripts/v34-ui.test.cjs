@@ -1563,7 +1563,7 @@ test('book detail renders two-column metadata, edits 9 fields + 9 locks + clearN
   const assertRefreshedCover = (label) => {
     assert.equal(byID('bkc-effective').textContent, label);
     assert.ok(h.state.coverVer > previousVersion);
-    assert.ok(byID('book-cover-img').src.endsWith('/thumbnail?u=u-admin&v=' + h.state.coverVer + '&defer=1'));
+    assert.ok(byID('book-cover-img').src.endsWith('/thumbnail?u=u-admin&v=' + h.state.coverVer + '&defer=1&placeholder=1'));
     previousVersion = h.state.coverVer;
   };
 

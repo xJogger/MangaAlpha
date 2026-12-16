@@ -2049,3 +2049,79 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     }
   }
 });
+
+test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-refetch, and realtime watch / CD2 UI boundaries', () => {
+  // 1. 20-detail-series.js coverThumbURL appends placeholder=1
+  const seriesMod = fs.readFileSync(path.join(UI_SRC_DIR, '20-detail-series.js'), 'utf8');
+  const coverThumbIdx = seriesMod.indexOf('function coverThumbURL(');
+  assert.ok(coverThumbIdx >= 0, '20-detail-series.js must define coverThumbURL');
+  const coverThumbBlock = extractBalancedBlockFrom(seriesMod, seriesMod.indexOf('{', coverThumbIdx));
+  assert.match(coverThumbBlock, /&defer=1&placeholder=1/, 'coverThumbURL must append &defer=1&placeholder=1 (§5.14)');
+
+  // 2. app.css defines img.cover-empty { opacity: 0; }
+  const css = fs.readFileSync(path.join(REPO_ROOT, 'internal/httpserver/static/ui/app.css'), 'utf8');
+  assert.match(css, /img\.cover-empty\s*\{\s*opacity:\s*0;\s*\}/, 'app.css must define img.cover-empty { opacity: 0; } (§5.14)');
+
+  // 3. 90-cover-loader-and-init.js applyCoverFallback hides via cover-empty and NEVER strips defer to re-fetch
+  const initMod = fs.readFileSync(path.join(UI_SRC_DIR, '90-cover-loader-and-init.js'), 'utf8');
+  const fallbackIdx = initMod.indexOf('function applyCoverFallback(');
+  assert.ok(fallbackIdx >= 0, '90-cover-loader-and-init.js must define applyCoverFallback');
+  const fallbackBlock = extractBalancedBlockFrom(initMod, initMod.indexOf('{', fallbackIdx));
+  assert.match(fallbackBlock, /cover-empty/, 'applyCoverFallback must apply cover-empty class (§5.14)');
+  assert.equal(
+    fallbackBlock.includes("delete('defer')") || fallbackBlock.includes('delete("defer")'),
+    false,
+    'applyCoverFallback must NOT strip defer to trigger a secondary refetch storm (§5.14)'
+  );
+
+  // 4. KomgaHostBridge.ts buildSeriesThumbnailUrl appends placeholder=1
+  const bridgeSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/KomgaHostBridge.ts'), 'utf8');
+  const buildThumbIdx = bridgeSrc.indexOf('private buildSeriesThumbnailUrl(');
+  assert.ok(buildThumbIdx >= 0, 'KomgaHostBridge.ts must define buildSeriesThumbnailUrl');
+  const buildThumbBlock = extractBalancedBlockFrom(bridgeSrc, bridgeSrc.indexOf('{', buildThumbIdx));
+  assert.match(buildThumbBlock, /\?placeholder=1/, 'buildSeriesThumbnailUrl must append ?placeholder=1 when no query exists');
+  assert.match(buildThumbBlock, /&placeholder=1/, 'buildSeriesThumbnailUrl must append &placeholder=1 when query exists');
+
+  // 5. Android reader-return.js appends ?placeholder=1 (and stays ES5, already enforced by ES5 test above)
+  const readerReturn = fs.readFileSync(READER_RETURN_JS, 'utf8');
+  assert.match(
+    readerReturn,
+    /\/api\/v1\/series\/'\s*\+\s*seriesId\s*\+\s*'\/thumbnail\?placeholder=1'/,
+    'android reader-return.js must request /thumbnail?placeholder=1 (§5.14)'
+  );
+
+  // 6. Realtime watch & CD2 UI: external guide URL present, zero Docker Compose generator, zero plaintext CD2 token echo
+  const modules = readUIModules();
+  const combined = modules.map((m) => m.content).join('\n');
+  assert.match(
+    combined,
+    /https:\/\/malpha\.cc\/guide\/realtime-watch/,
+    'SPA must link cross-machine watch-agent / CD2 guides to https://malpha.cc/guide/realtime-watch (§6.1)'
+  );
+  assert.match(
+    combined,
+    /https:\/\/malpha\.cc\/guide\/realtime-watch#clouddrive2/,
+    'SPA CD2 card must link to https://malpha.cc/guide/realtime-watch#clouddrive2 (§6.1)'
+  );
+  assert.equal(
+    /docker-compose\.ya?ml|compose\.ya?ml/i.test(combined),
+    false,
+    'SPA must NOT include any Docker Compose generator in admin UI (§6.1)'
+  );
+  const sourcesMod = fs.readFileSync(path.join(UI_SRC_DIR, '30-admin-libraries-sources.js'), 'utf8');
+  assert.match(
+    sourcesMod,
+    /api\('\/admin\/api\/cd2-watch'\)\.catch\(/,
+    'renderAdminSources must load /admin/api/cd2-watch non-blockingly with fault tolerance (§6.1)'
+  );
+  assert.match(
+    sourcesMod,
+    /renderCD2WatchCardHTML/,
+    'renderAdminSources must render the collapsible CloudDrive2 card (§6.1)'
+  );
+
+  // 7. docs/INVARIANTS.md documents §5.14 and §6.1 realtime watch / CD2 boundaries
+  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  assert.match(invariantsDoc, /^###\s+5\.14\s+/m, 'docs/INVARIANTS.md must define §5.14');
+  assert.match(invariantsDoc, /https:\/\/malpha\.cc\/guide\/realtime-watch/, 'docs/INVARIANTS.md must document realtime-watch guide link');
+});

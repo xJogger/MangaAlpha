@@ -299,7 +299,7 @@ func TestClientAndSubscriberPushStreamRenameIdleProbeAndReconnect(t *testing.T) 
 		t.Fatalf("expected >= 2 stream connections after idle probe failure, got %d", streamConnects.Load())
 	}
 	st := sub.Status()
-	if !st.Connected || st.ReconnectCount < 1 {
+	if !st.Connected || st.ReconnectCount < 1 || st.EventsReceived < 1 {
 		t.Fatalf("unexpected final status: %+v", st)
 	}
 }
