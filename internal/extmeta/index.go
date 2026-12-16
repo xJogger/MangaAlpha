@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -1187,6 +1188,7 @@ LIMIT ?`, matchExpr, recallBudget)
 type galleryMatch struct {
 	gid, rootGID        int64
 	cores, authors      []string
+	artists             []string
 	parenContexts       []string
 	issues              []bangumi.MagazineIssue
 	tier                int
@@ -1210,6 +1212,9 @@ type galleryTitleParts struct {
 	primaryParts  []string
 	parenContexts []string
 	authors       []string
+	rawAuthors    []string
+	artists       []string
+	rawArtists    []string
 }
 
 var (
@@ -1294,14 +1299,48 @@ func parseGalleryTitleParts(raw string) galleryTitleParts {
 			authorRaw, parsed = trimmed, prefix
 		}
 	}
-	// In a circle (artist) credit, the artist identifies the work across releases.
-	credited := galleryCredit.ReplaceAllString(authorRaw, "[$1$2$3]")
-	if credited != authorRaw {
-		parsed = bangumi.ParseSeriesName(credited)
+	filterAuthors := func(vals []string) []string {
+		out := make([]string, 0, len(vals))
+		for _, a := range vals {
+			a = strings.TrimSpace(a)
+			if a == "" || isGalleryTwoDigitDate(a) || bangumi.IsNoiseBracket(a) {
+				continue
+			}
+			if _, pure := classifyReleaseModifier(a); pure {
+				continue
+			}
+			if !slices.Contains(out, a) {
+				out = append(out, a)
+			}
+		}
+		return out
 	}
-	filteredAuthors := make([]string, 0, len(parsed.Authors))
-	for _, a := range parsed.Authors {
-		if !isGalleryTwoDigitDate(a) {
+
+	// Preserve BOTH the outer circle name and the inner parenthesized artist name
+	// in a "[Circle (Artist)]" credit, filtering each through noise/date guards.
+	outerAuthors := filterAuthors(parsed.Authors)
+	var innerAuthors []string
+	for _, m := range galleryCredit.FindAllStringSubmatch(authorRaw, -1) {
+		inner := strings.TrimSpace(firstNonEmpty(m[1], m[2], m[3]))
+		if inner == "" {
+			continue
+		}
+		innerParsed := bangumi.ParseSeriesName("[" + inner + "] x")
+		for _, a := range filterAuthors(innerParsed.Authors) {
+			if !slices.Contains(innerAuthors, a) {
+				innerAuthors = append(innerAuthors, a)
+			}
+		}
+	}
+
+	filteredAuthors := make([]string, 0, len(innerAuthors)+len(outerAuthors))
+	for _, a := range innerAuthors {
+		if !slices.Contains(filteredAuthors, a) {
+			filteredAuthors = append(filteredAuthors, a)
+		}
+	}
+	for _, a := range outerAuthors {
+		if !slices.Contains(filteredAuthors, a) {
 			filteredAuthors = append(filteredAuthors, a)
 		}
 	}
@@ -1326,6 +1365,9 @@ func parseGalleryTitleParts(raw string) galleryTitleParts {
 		primaryParts:  splitGalleryBilingualParts(core),
 		parenContexts: parenContexts,
 		authors:       titleKeys(filteredAuthors),
+		rawAuthors:    filteredAuthors,
+		artists:       titleKeys(innerAuthors),
+		rawArtists:    innerAuthors,
 	}
 }
 
@@ -1449,16 +1491,18 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		return err
 	}
 	type loadedGalleryRow struct {
-		g            galleryMatch
-		id           string
-		title        string
-		titleJPN     string
-		rawTitleKey  string
-		rawAltKey    string
-		primaryHit   bool
-		parenOnlyHit bool
-		prelimScore  float64
-		candParenRaw []string
+		g             galleryMatch
+		id            string
+		title         string
+		titleJPN      string
+		rawTitleKey   string
+		rawAltKey     string
+		primaryHit    bool
+		parenOnlyHit  bool
+		prelimScore   float64
+		candParenRaw  []string
+		candAuthorRaw []string
+		candArtistRaw []string
 	}
 	loaded := make([]loadedGalleryRow, 0, len(ids))
 	primaryKeys := plan.primaryCoreKeys
@@ -1487,8 +1531,9 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 		g.issueMatched, g.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, g.issues)
 		g.parenContextMatched = galleryParenContextMatches(plan, g.parenContexts, item.candParenRaw, g.issueMatched)
 		g.authors = titleKeys(append(slices.Clone(titleParts.authors), jpnParts.authors...))
-		g.authorMatched = sharesKey(plan.authorKeys, g.authors)
-		g.authorConflict = len(plan.authorKeys) > 0 && len(g.authors) > 0 && !g.authorMatched
+		g.artists = titleKeys(append(slices.Clone(titleParts.artists), jpnParts.artists...))
+		item.candAuthorRaw = mergeUniqueStrings(titleParts.rawAuthors, jpnParts.rawAuthors)
+		item.candArtistRaw = mergeUniqueStrings(titleParts.rawArtists, jpnParts.rawArtists)
 		candMods := extractReleaseModifiers(item.title, item.titleJPN)
 		g.modifierMatched, g.modifierExtra = compareModifiers(plan.queryMods, candMods)
 
@@ -1507,8 +1552,10 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	}
 	rows.Close()
 
-	// Probe gid_tid + tag tables once and batch-check anthology tags & artist counts for Top <= 120 candidates.
+	// Probe gid_tid + tag tables once and batch-check anthology tags, artist counts,
+	// and artist:/group: creator tags for Top <= 120 candidates (zero extra SQL).
 	anthologyByGID := make(map[int64]bool)
+	tagCreatorsByGID := make(map[int64]galleryTagCreators)
 	if len(loaded) > 0 {
 		if tables, tErr := listSQLiteTables(ctx, s.upstreamDB); tErr == nil && tables["gid_tid"] && tables["tag"] {
 			const maxAnthologyProbe = 120
@@ -1564,7 +1611,8 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 				tagRows, qErr := s.upstreamDB.QueryContext(ctx, `
 SELECT gt.gid,
        MAX(CASE WHEN lower(trim(t.name)) IN ('other:anthology','other:compilation','other:magazine') THEN 1 ELSE 0 END),
-       SUM(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' THEN 1 ELSE 0 END)
+       SUM(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' THEN 1 ELSE 0 END),
+       COALESCE(group_concat(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' OR lower(trim(t.name)) LIKE 'group:%' THEN trim(t.name) END, char(31)), '')
 FROM gid_tid gt
 JOIN tag t ON t.id = gt.tid
 WHERE gt.gid IN (SELECT value FROM json_each(?))
@@ -1575,12 +1623,18 @@ GROUP BY gt.gid`, string(tagBatch))
 				for tagRows.Next() {
 					var gid int64
 					var hasAnthTag, artistCnt int
-					if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt); sErr != nil {
+					var creatorTagsRaw string
+					if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &creatorTagsRaw); sErr != nil {
 						tagRows.Close()
 						return sErr
 					}
 					if hasAnthTag != 0 || artistCnt >= 4 {
 						anthologyByGID[gid] = true
+					}
+					if creatorTagsRaw != "" {
+						if tc := parseGalleryCreatorTagList(creatorTagsRaw); len(tc.all) > 0 {
+							tagCreatorsByGID[gid] = tc
+						}
 					}
 				}
 				if rErr := tagRows.Err(); rErr != nil {
@@ -1596,6 +1650,7 @@ GROUP BY gt.gid`, string(tagBatch))
 		item := &loaded[i]
 		g := &item.g
 		g.isAnthology = anthologyByGID[g.gid] || isGalleryAnthologyTitle(item.title, item.titleJPN, g.authors)
+		evaluateGalleryAuthorMatch(plan, g, item.primaryHit, item.candAuthorRaw, item.candArtistRaw, tagCreatorsByGID[g.gid])
 
 		hit := hits[item.id]
 		switch {
@@ -1663,6 +1718,228 @@ GROUP BY gt.gid`, string(tagBatch))
 		hits[item.id] = hit
 	}
 	return nil
+}
+
+type galleryTagCreators struct {
+	artists []string
+	groups  []string
+	all     []string
+}
+
+func parseGalleryCreatorTagList(raw string) galleryTagCreators {
+	var out galleryTagCreators
+	for _, item := range strings.Split(raw, "\x1f") {
+		t := strings.TrimSpace(item)
+		if t == "" {
+			continue
+		}
+		lower := strings.ToLower(t)
+		switch {
+		case strings.HasPrefix(lower, "artist:"):
+			if name := strings.TrimSpace(t[len("artist:"):]); name != "" {
+				out.artists = appendUniqueFold(out.artists, name)
+				out.all = appendUniqueFold(out.all, name)
+			}
+		case strings.HasPrefix(lower, "group:"):
+			if name := strings.TrimSpace(t[len("group:"):]); name != "" {
+				out.groups = appendUniqueFold(out.groups, name)
+				out.all = appendUniqueFold(out.all, name)
+			}
+		}
+	}
+	return out
+}
+
+func appendUniqueFold(dst []string, val string) []string {
+	for _, existing := range dst {
+		if strings.EqualFold(existing, val) {
+			return dst
+		}
+	}
+	return append(dst, val)
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	for _, v := range a {
+		if v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	for _, v := range b {
+		if v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+type authorScript uint8
+
+const (
+	scriptUnknown authorScript = 0
+	scriptLatin   authorScript = 1 << iota
+	scriptKana
+	scriptHan
+	scriptHangul
+)
+
+func detectAuthorScript(s string) authorScript {
+	var mask authorScript
+	for _, r := range s {
+		switch {
+		case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+			mask |= scriptLatin
+		case unicode.In(r, unicode.Hiragana, unicode.Katakana):
+			mask |= scriptKana
+		case unicode.Is(unicode.Han, r):
+			mask |= scriptHan
+		case unicode.Is(unicode.Hangul, r):
+			mask |= scriptHangul
+		}
+	}
+	return mask
+}
+
+// authorsAreDirectlyComparable reports whether any (q, c) pair belongs to the same script
+// family (where literal mismatch proves distinct creators) or a deterministic Kana<->Latin
+// phonetic transliteration pair.
+func authorsAreDirectlyComparable(a, b []string) bool {
+	for _, x := range a {
+		sx := detectAuthorScript(x)
+		if sx == scriptUnknown {
+			continue
+		}
+		for _, y := range b {
+			sy := detectAuthorScript(y)
+			if sy == scriptUnknown {
+				continue
+			}
+			if (sx & sy) != 0 {
+				return true
+			}
+			if (sx == scriptKana && sy == scriptLatin) || (sx == scriptLatin && sy == scriptKana) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// phoneticAuthorMatches checks cross-script phonetic equivalence using bangumi.PhoneticSkeletonF1
+// with strict anti-false-positive gates:
+//   - >= 4 effective syllables on both sides: F1 >= 0.80
+//   - 2..3 effective syllables: exact syllable skeleton equality (primary or Cantonese alt)
+func phoneticAuthorMatches(a, b string) bool {
+	sa0 := bangumi.PhoneticSkeletonTokens(a, false)
+	sb0 := bangumi.PhoneticSkeletonTokens(b, false)
+	if len(sa0) < 2 || len(sb0) < 2 {
+		return false
+	}
+	if min(len(sa0), len(sb0)) >= 4 {
+		return bangumi.PhoneticSkeletonF1(a, b) >= 0.80
+	}
+	if slices.Equal(sa0, sb0) {
+		return true
+	}
+	sa1 := bangumi.PhoneticSkeletonTokens(a, true)
+	sb1 := bangumi.PhoneticSkeletonTokens(b, true)
+	return (len(sa1) >= 2 && slices.Equal(sa1, sb0)) ||
+		(len(sb1) >= 2 && slices.Equal(sa0, sb1)) ||
+		(len(sa1) >= 2 && len(sb1) >= 2 && slices.Equal(sa1, sb1))
+}
+
+func hasCrossScriptPhoneticAuthorMatch(queryRaw, candRaw []string) bool {
+	for _, q := range queryRaw {
+		qs := detectAuthorScript(q)
+		if qs == scriptUnknown {
+			continue
+		}
+		for _, c := range candRaw {
+			cs := detectAuthorScript(c)
+			if cs == scriptUnknown || (qs&cs) != 0 {
+				continue
+			}
+			if phoneticAuthorMatches(q, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func evaluateGalleryAuthorMatch(
+	plan sidecarSearchPlan,
+	g *galleryMatch,
+	primaryHit bool,
+	candAuthorRaw, candArtistRaw []string,
+	tagCreators galleryTagCreators,
+) {
+	candKeys := g.authors
+	candRaw := candAuthorRaw
+	candArtistKeys := g.artists
+	if primaryHit && !g.isAnthology && len(tagCreators.all) > 0 {
+		tagAllKeys := titleKeys(tagCreators.all)
+		candKeys = mergeUniqueStrings(candKeys, tagAllKeys)
+		candRaw = mergeUniqueStrings(candRaw, tagCreators.all)
+		g.authors = candKeys
+		if len(tagCreators.artists) > 0 {
+			candArtistKeys = mergeUniqueStrings(candArtistKeys, titleKeys(tagCreators.artists))
+			candArtistRaw = mergeUniqueStrings(candArtistRaw, tagCreators.artists)
+			g.artists = candArtistKeys
+		}
+	}
+
+	if len(plan.authorKeys) == 0 || len(candKeys) == 0 {
+		g.authorMatched = false
+		g.authorConflict = false
+		return
+	}
+
+	queryRaw := plan.authorRaw
+	if len(queryRaw) == 0 {
+		queryRaw = plan.authorKeys
+	}
+	queryArtistRaw := plan.artistRaw
+	if len(queryArtistRaw) == 0 {
+		queryArtistRaw = plan.artistKeys
+	}
+
+	// Specific inner artist guard: when BOTH sides specify explicit individual artists
+	// (e.g. "[Shared Circle (Artist One)]" vs "[Shared Circle (Artist Two)]"), verify
+	// those artists directly so a shared outer circle cannot mask distinct artists.
+	if len(plan.artistKeys) > 0 && len(candArtistKeys) > 0 {
+		artistLiteral := sharesKey(plan.artistKeys, candArtistKeys)
+		artistPhonetic := !artistLiteral && primaryHit && hasCrossScriptPhoneticAuthorMatch(queryArtistRaw, candArtistRaw)
+		if artistLiteral || artistPhonetic {
+			g.authorMatched = true
+			g.authorConflict = false
+			return
+		}
+		if authorsAreDirectlyComparable(queryArtistRaw, candArtistRaw) {
+			g.authorMatched = false
+			g.authorConflict = true
+			return
+		}
+	}
+
+	if sharesKey(plan.authorKeys, candKeys) {
+		g.authorMatched = true
+		g.authorConflict = false
+		return
+	}
+
+	if primaryHit && hasCrossScriptPhoneticAuthorMatch(queryRaw, candRaw) {
+		g.authorMatched = true
+		g.authorConflict = false
+		return
+	}
+
+	g.authorMatched = false
+	g.authorConflict = true
 }
 
 func galleryCoreHasHan(core string) bool {

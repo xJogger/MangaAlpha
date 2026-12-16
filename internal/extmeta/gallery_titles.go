@@ -209,6 +209,90 @@ func matchesOutsideParenInner(token string, parenInners []string) bool {
 	return false
 }
 
+// stripUnpairedEdgeBrackets removes only unpaired leading/trailing bracket characters
+// (e.g. "日本語]" -> "日本語", "[中国語" -> "中国語") while keeping valid paired brackets
+// intact (e.g. "苍穹物语 (前篇)").
+func stripUnpairedEdgeBrackets(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	openToClose := func(r rune) (rune, bool) {
+		switch r {
+		case '[':
+			return ']', true
+		case '【':
+			return '】', true
+		case '［':
+			return '］', true
+		case '(':
+			return ')', true
+		case '（':
+			return '）', true
+		default:
+			return 0, false
+		}
+	}
+	isClose := func(r rune) bool {
+		switch r {
+		case ']', '】', '］', ')', '）':
+			return true
+		default:
+			return false
+		}
+	}
+	for {
+		runes := []rune(strings.TrimSpace(s))
+		if len(runes) == 0 {
+			return ""
+		}
+		matched := make([]bool, len(runes))
+		type stackItem struct {
+			idx   int
+			close rune
+		}
+		var stack []stackItem
+		for i, r := range runes {
+			if closeR, ok := openToClose(r); ok {
+				stack = append(stack, stackItem{idx: i, close: closeR})
+			} else if isClose(r) {
+				for j := len(stack) - 1; j >= 0; j-- {
+					if stack[j].close == r {
+						matched[stack[j].idx] = true
+						matched[i] = true
+						stack = stack[:j]
+						break
+					}
+				}
+			}
+		}
+		start, end := 0, len(runes)
+		for start < end {
+			r := runes[start]
+			_, isOpen := openToClose(r)
+			if !matched[start] && (isOpen || isClose(r)) {
+				start++
+				continue
+			}
+			break
+		}
+		for end > start {
+			r := runes[end-1]
+			_, isOpen := openToClose(r)
+			if !matched[end-1] && (isOpen || isClose(r)) {
+				end--
+				continue
+			}
+			break
+		}
+		next := strings.TrimSpace(string(runes[start:end]))
+		if next == s {
+			return next
+		}
+		s = next
+	}
+}
+
 // enrichGalleryPartsWithMicro extracts supplemental titles, alt-titles, authors/circles,
 // and parenthesized non-issue parody context via bangumi.DefaultMicroEngine() when available.
 // Returns (zero, false) with zero allocation when no micro engine is loaded.
@@ -223,28 +307,44 @@ func enrichGalleryPartsWithMicro(raw string) (microGalleryParts, bool) {
 	}
 	res := eng.ParseFilename(cleaned)
 	var out microGalleryParts
+	cleanMicroTitle := func(rawTitle string) (string, bool) {
+		t := stripUnpairedEdgeBrackets(rawTitle)
+		if t == "" || bangumi.IsNoiseBracket(t) || bangumi.IsNoiseBracketFragment(cleaned, t) || isGalleryTwoDigitDate(t) {
+			return "", false
+		}
+		if _, pure := classifyReleaseModifier(t); pure {
+			return "", false
+		}
+		return t, true
+	}
+	cleanMicroCreator := func(rawCreator string) (string, bool) {
+		a := stripUnpairedEdgeBrackets(rawCreator)
+		if a == "" || bangumi.IsNoiseBracketFragment(cleaned, a) || isGalleryTwoDigitDate(a) {
+			return "", false
+		}
+		if _, pure := classifyReleaseModifier(a); pure {
+			return "", false
+		}
+		return a, true
+	}
 	for _, t := range res.Titles {
-		t = strings.TrimSpace(t)
-		if t != "" && !bangumi.IsNoiseBracket(t) && !isGalleryTwoDigitDate(t) {
-			out.titles = appendUniqueMicroText(out.titles, t)
+		if clean, ok := cleanMicroTitle(t); ok {
+			out.titles = appendUniqueMicroText(out.titles, clean)
 		}
 	}
 	for _, alt := range res.AltTitles {
-		alt = strings.TrimSpace(alt)
-		if alt != "" && !bangumi.IsNoiseBracket(alt) && !isGalleryTwoDigitDate(alt) {
-			out.altTitles = appendUniqueMicroText(out.altTitles, alt)
+		if clean, ok := cleanMicroTitle(alt); ok {
+			out.altTitles = appendUniqueMicroText(out.altTitles, clean)
 		}
 	}
 	for _, a := range res.Authors {
-		a = strings.TrimSpace(a)
-		if a != "" && !bangumi.IsNoiseBracketFragment(cleaned, a) && !isGalleryTwoDigitDate(a) {
-			out.authors = appendUniqueMicroText(out.authors, a)
+		if clean, ok := cleanMicroCreator(a); ok {
+			out.authors = appendUniqueMicroText(out.authors, clean)
 		}
 	}
 	for _, pub := range res.Publishers {
-		pub = strings.TrimSpace(pub)
-		if pub != "" && !bangumi.IsNoiseBracketFragment(cleaned, pub) && !isGalleryTwoDigitDate(pub) {
-			out.authors = appendUniqueMicroText(out.authors, pub)
+		if clean, ok := cleanMicroCreator(pub); ok {
+			out.authors = appendUniqueMicroText(out.authors, clean)
 		}
 	}
 	if len(res.Parodies) > 0 {

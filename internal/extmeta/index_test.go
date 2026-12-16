@@ -117,7 +117,8 @@ INSERT INTO gallery(gid,title,title_jpn,category,expunged,removed,replaced,ratin
 		{name: "explicit author selects matching homonym", folder: "[Artist One] Golden Train", want: "301"},
 		{name: "single hit rejects conflicting explicit artist", folder: "[Artist Three] Silver River"},
 		{name: "same title with conflicting artists", folder: "Golden Train"},
-		{name: "close scores with distinct titles", folder: "A Very Long Name for the Quiet Library"},
+		{name: "exact core beats lower-tier fuzzy subtitle", folder: "A Very Long Name for the Quiet Library", want: "401"},
+		{name: "same-tier close scores with distinct titles", folder: "Silver River", aliases: []string{"Starry Garden"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parsed := bangumi.ParseSeriesName(tc.folder)

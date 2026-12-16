@@ -74,6 +74,7 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 
 	micro := engine.ParseFilename(cleanRaw)
 	postPubTokens := collectPostPublisherBracketKeys(cleanRaw)
+	noiseBracketKeys, nonNoiseSurfaceKey := collectNoiseBracketContext(cleanRaw)
 	isWindowed := len([]rune(cleanRaw)) > masmWindowMax
 
 	// Merge Titles and AltTitles into Candidates without breaking compoundTitles guard.
@@ -83,6 +84,10 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 		for _, rawTitle := range micro.Titles {
 			cleaned := cleanMicroTitleCandidate(rawTitle)
 			if cleaned == "" {
+				continue
+			}
+			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) &&
+				isFragmentOfNoiseBracket(cleaned, noiseBracketKeys, nonNoiseSurfaceKey) {
 				continue
 			}
 			if hadLeadingSortLetter && len([]rune(cleaned)) == 1 {
@@ -145,6 +150,10 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 			if cleaned == "" {
 				continue
 			}
+			if !bareNumericTitleRe.MatchString(cleaned) && !microNumericSymbolTitleRe.MatchString(cleaned) &&
+				isFragmentOfNoiseBracket(cleaned, noiseBracketKeys, nonNoiseSurfaceKey) {
+				continue
+			}
 			if postPubTokens[NormalizeMatchKey(cleaned)] && len(merged) > 0 {
 				continue
 			}
@@ -165,7 +174,6 @@ func ParseSeriesHybridWithEngine(engine *MicroEngine, rawName, relativePath stri
 	// strictly dropping pure numeric/date brackets (e.g. "[19.09]", "[2020-07]")
 	// and fragments sliced out of noise brackets (e.g. "[無修正]" -> "修正")
 	// so non-creator credits never cause false authorConflict in Bangumi/extmeta matching.
-	noiseBracketKeys, nonNoiseSurfaceKey := collectNoiseBracketContext(cleanRaw)
 	for _, rawAuthor := range micro.Authors {
 		for _, a := range splitMicroAuthorSpan(ToSimplified(rawAuthor)) {
 			trimmedA := strings.TrimSpace(a)

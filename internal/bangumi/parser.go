@@ -42,7 +42,7 @@ var (
 	numericPunctuationRe   = regexp.MustCompile(`(?:^\d+[/／]\d+$|[:：]\d+$)`)
 	editionRe              = regexp.MustCompile(`(?i)(数码全彩版?|全彩汉化版|全彩版?|彩色版|彩版|双页版|雙頁版|超清重扫版|超清重掃版|重修版|重扫版|重掃版|精校版|重排版|完全收录版|完全收錄版|复刻爱藏版|复刻爱蔵版|復刻愛藏版|復刻愛蔵版|复刻版|復刻版|完全版|爱藏版|爱蔵版|愛藏版|愛蔵版|新装再编版|新装再編版|新裝再編版|新装版|新裝版|盒装版|盒裝版|文库版|文庫版|豪华版|豪華版|珍藏版|典藏版|究极版|究極版|终极版|終極版|宽开本|寬開本|ワイド版|合订本|合訂本|合订版|合訂版|[2-9]\s*合\s*[1一]|\b[2-9]\s*-?\s*in\s*-?\s*1\b|\bdeluxe(?:\s+edition)?\b|\bomnibus\b|\bwideban\b|\bkanzenban\b|\baizoban\b|\bbunkoban\b|特装版|特裝版|限定版|纪念版|大全集|杰作集|总集篇|画业\d+周年|单行本|合集|短篇集|外传|漫画版|コミカライズ|[@＠]\s*comic)`)
 	novelHintRe            = regexp.MustCompile(`(?:\[\s*轻?小说\s*\]|【\s*轻?小说\s*】)`)
-	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?[\s_\-]*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
+	noiseWordRe            = regexp.MustCompile(`(?i)^(?:一般コミック|成年コミック|少年コミック|青年コミック|少女コミック|女性コミック|ボーイズラブ|漫画|コミック|comic|comics|manga|汉化|中文|中译|中国翻译|中国翻訳|中国语|日本语|日语|日文|英语|英文|韩国语|韩语|韩文|繁体|繁中|简体|简中|港版|台版|日版|韩版|美版|英文版|境外版|电子版|数码版|高清|扫图|自扫|自购|无水印|有水印|双页|单页|无修正|修正版|去码|去马|步兵|骑兵|digital|dl\s*版|chinese|english|japanese|korean|translated|decensored|uncensored|censored|epub|kepub|mobi|azw3|pdf|zip|cbz|cbr|cb7|cbt|rar|7z|tar|raw|raws|scan|scans|chn|jpn|eng|enu|esp|kor|cht|chs|cs|连载中?|未完|完结?|已完结|全\d+[卷册话巻]?|\d+[-~～]\d+.*|\d+卷?(?:完|未|全)?|(?:vol|chap|ch)\.?[\s_\-]*\d+.*|v\d+.*|\d{4}(?:[.\-/年]\d{1,2})?年?|\d{3,4}[px]|\d+x\d+)$`)
 	scanlatorSuffixRe      = regexp.MustCompile(`(?i)(?:汉化组|汉化社|翻译组|制作组|扫图组|数码组|个人汉化|联合汉化|自扫|自购|手打|出品|压制|收集|整理|补档)$`)
 	releaseTagRe           = regexp.MustCompile(`(?i)(?:^(?:jpe?g|png|webp|avif|\d{3,5}\s*px)$|(?:汉化|翻译|扫图|压制|上传|发布)(?:组|版)?$|^(?:扫图|压制|上传|发布)[:：])`)
 	releaseCreditNoiseRe   = regexp.MustCompile(`(?i)(?:(?:双页|单页|重排|汉化|自购|自扫|扫图|精校|修图|嵌字|去码|去马|无修|修正|符号居中).*(?:[&+]|\bby\s+|\d+k版?)|(?:双页|单页)\d*k版?|\d+k重排版|其它扫者|其他扫者|扫者)`)
@@ -837,7 +837,31 @@ func IsNoiseBracket(token string) bool {
 	return isNoiseBracket(token)
 }
 
-func isNoiseBracket(token string) bool {
+func isNoiseListSep(r rune) bool {
+	switch r {
+	case '、', ',', '，', '/', '／', '·', '・':
+		return true
+	default:
+		return false
+	}
+}
+
+func isNonYearBareDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	if len(s) == 4 && (strings.HasPrefix(s, "19") || strings.HasPrefix(s, "20")) {
+		return false
+	}
+	return true
+}
+
+func isNoiseBracketAtom(token string) bool {
 	t := strings.TrimSpace(token)
 	if t == "" {
 		return true
@@ -863,6 +887,34 @@ func isNoiseBracket(token string) bool {
 	if editionRe.MatchString(t) {
 		noEd := strings.TrimSpace(editionRe.ReplaceAllString(t, " "))
 		if noEd == "" || (noEd != t && isNoiseBracket(noEd)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoiseBracket(token string) bool {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return true
+	}
+	if isNoiseBracketAtom(t) {
+		return true
+	}
+	if strings.ContainsAny(t, "、,，/／·・") {
+		parts := strings.FieldsFunc(t, isNoiseListSep)
+		nonEmpty := 0
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			nonEmpty++
+			if isNonYearBareDigits(part) || !isNoiseBracketAtom(part) {
+				return false
+			}
+		}
+		if nonEmpty > 0 {
 			return true
 		}
 	}

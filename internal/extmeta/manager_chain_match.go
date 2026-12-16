@@ -68,8 +68,13 @@ func (m *Manager) matchOffline(ctx context.Context, target scrapeSeries, plan sc
 			rawInputs = []string{cleanSeriesName}
 		}
 		var komga *komgaMatchHints
-		if schema == SchemaGalleryV1 && parsed.SubfolderSuffix == "" {
-			_, authors = parseGalleryTitle(cleanSeriesName)
+		if schema == SchemaGalleryV1 {
+			if parsed.SubfolderSuffix == "" {
+				_, authors = parseGalleryTitle(cleanSeriesName)
+			} else if len(parsed.Candidates) > 0 {
+				rawInputs = []string{parsed.Candidates[0]}
+				matchTitles = slices.Clone(parsed.Candidates)
+			}
 		} else if schema == SchemaKomgaSQLiteV1 {
 			komga = &komgaMatchHints{
 				fileNames:    []string{cleanSeriesName},

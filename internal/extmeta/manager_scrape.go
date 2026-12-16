@@ -921,8 +921,25 @@ func matchSidecarTitleWithRawDetailed(ctx context.Context, sidecar *SidecarStore
 	return sidecarMatchDetail{}, nil
 }
 
+func galleryHitTier(hit SearchMatch) int {
+	if hit.tier != 0 {
+		return hit.tier
+	}
+	if hit.gallery != nil {
+		return hit.gallery.tier
+	}
+	return 0
+}
+
+func galleryPeersAuthorConflict(a, b *galleryMatch) bool {
+	if len(a.artists) > 0 && len(b.artists) > 0 {
+		return !sharesKey(a.artists, b.artists) && !hasCrossScriptPhoneticAuthorMatch(a.artists, b.artists)
+	}
+	return len(a.authors) > 0 && len(b.authors) > 0 && !sharesKey(a.authors, b.authors) && !hasCrossScriptPhoneticAuthorMatch(a.authors, b.authors)
+}
+
 func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
-	if len(hits) == 0 || hits[0].Score < 0.95 {
+	if len(hits) == 0 {
 		return best, false
 	}
 	// Tier 1: An active verbatim full-title match strictly takes precedence over
@@ -944,8 +961,7 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 			for _, prev := range tier1[:i] {
 				other := prev.gallery
 				sameRoot := g.rootGID > 0 && g.rootGID == other.rootGID
-				authorConflict := len(g.authors) > 0 && len(other.authors) > 0 && !sharesKey(g.authors, other.authors)
-				if authorConflict || (!sameRoot && !sharesKey(g.cores, other.cores)) {
+				if galleryPeersAuthorConflict(g, other) || (!sameRoot && !sharesKey(g.cores, other.cores)) {
 					return SearchMatch{}, false
 				}
 			}
@@ -956,22 +972,35 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 		return best, found
 	}
 
-	if hits[0].gallery == nil || hits[0].gallery.issueConflict {
+	// Filter to active, non-conflicting candidates meeting the >= 0.95 confidence bar
+	// before applying same-tier conflict checks so expunged Tier 1 entries never block
+	// active Tier 2 fallbacks and lower-tier fuzzy substrings never veto exact core hits.
+	valid := make([]SearchMatch, 0, len(hits))
+	for _, hit := range hits {
+		g := hit.gallery
+		if g == nil || !g.active || g.issueConflict || hit.Score < 0.95 {
+			continue
+		}
+		valid = append(valid, hit)
+	}
+	if len(valid) == 0 {
 		return SearchMatch{}, false
 	}
-	for i, hit := range hits {
-		if hits[0].Score-hit.Score >= 0.05 {
+	top := valid[0]
+	topTier := galleryHitTier(top)
+	topScore := top.Score
+	for i, hit := range valid {
+		if galleryHitTier(hit) < topTier {
+			break
+		}
+		if topScore-hit.Score >= 0.05 {
 			break
 		}
 		gallery := hit.gallery
-		if gallery == nil || gallery.issueConflict {
-			return SearchMatch{}, false
-		}
-		for _, previous := range hits[:i] {
+		for _, previous := range valid[:i] {
 			other := previous.gallery
 			sameRoot := gallery.rootGID > 0 && gallery.rootGID == other.rootGID
-			authorConflict := len(gallery.authors) > 0 && len(other.authors) > 0 && !sharesKey(gallery.authors, other.authors)
-			if authorConflict || (!sameRoot && !sharesKey(gallery.cores, other.cores)) {
+			if galleryPeersAuthorConflict(gallery, other) || (!sameRoot && !sharesKey(gallery.cores, other.cores)) {
 				return SearchMatch{}, false
 			}
 		}
@@ -1144,8 +1173,13 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 		}
 		names := append([]string{rawInput}, parsed.Candidates...)
 		authors := parsed.Authors
-		if sidecar.Schema() == SchemaGalleryV1 && (query != "" || parsed.SubfolderSuffix == "") {
-			_, authors = parseGalleryTitle(rawInput)
+		if sidecar.Schema() == SchemaGalleryV1 {
+			if query != "" || parsed.SubfolderSuffix == "" {
+				_, authors = parseGalleryTitle(rawInput)
+			} else if len(parsed.Candidates) > 0 {
+				rawInput = parsed.Candidates[0]
+				names = slices.Clone(parsed.Candidates)
+			}
 		}
 		matches, err := sidecar.searchWithPlan(ctx, names, authors, []string{rawInput}, 20)
 		if err != nil {

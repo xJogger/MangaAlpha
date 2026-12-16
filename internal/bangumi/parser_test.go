@@ -108,3 +108,43 @@ func TestParserExtractsOutsideAndSubfolderEditionHints(t *testing.T) {
 		t.Fatalf("expected subfolder lookupTitles to include combined edition title, got %v", sub.lookupTitles())
 	}
 }
+
+func TestParserMultiLanguageNoiseBracketsAndTitlePreservation(t *testing.T) {
+	t.Parallel()
+
+	for _, noise := range []string{
+		"日本語", "日本语", "日语", "日文",
+		"英語", "英语", "英文",
+		"韓国語", "韩语", "韩文",
+		"中国語、日本語", "中文, 日文", "中文，英文", "Chinese / Japanese", "繁中／简中", "中国翻訳·無修正·DL版", "日本語・DL版",
+	} {
+		if !IsNoiseBracket(noise) {
+			t.Errorf("IsNoiseBracket(%q) = false, want true", noise)
+		}
+	}
+
+	// Real titles or mixed brackets containing non-noise segments must NEVER be treated as noise.
+	for _, keep := range []string{
+		"春、夏", "星光、中文", "青空 / 苍穹", "1/2", "3/4", "19/09/32", "星光社・青空", "、",
+	} {
+		if IsNoiseBracket(keep) {
+			t.Errorf("IsNoiseBracket(%q) = true, want false", keep)
+		}
+	}
+
+	parsed := ParseSeriesName("[星光社 (青空)] 苍穹幻想物语: 远方星辰 [中国語、日本語] [DL版]")
+	if len(parsed.Candidates) == 0 || parsed.Candidates[0] != "苍穹幻想物语: 远方星辰" {
+		t.Fatalf("Candidates = %v, want first 苍穹幻想物语: 远方星辰", parsed.Candidates)
+	}
+	for _, a := range parsed.Authors {
+		if a == "中国语、日本语" || a == "中国語、日本語" || a == "日本语" || a == "日本語" {
+			t.Fatalf("multi-language noise bracket leaked into Authors: %v", parsed.Authors)
+		}
+	}
+
+	// Real title with Ideographic comma must survive bracket-only and plain layouts.
+	season := ParseSeriesName("[春、夏]")
+	if !slices.Contains(season.Candidates, "春、夏") {
+		t.Fatalf("title [春、夏] dropped as noise: %+v", season)
+	}
+}

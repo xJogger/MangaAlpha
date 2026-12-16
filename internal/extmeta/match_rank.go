@@ -36,6 +36,9 @@ type sidecarSearchPlan struct {
 	allQueryKeys     map[string]string
 	orderedQueries   []string
 	authorKeys       []string
+	authorRaw        []string
+	artistKeys       []string
+	artistRaw        []string
 	queryIssue       bangumi.MagazineIssue
 	hasQueryIssue    bool
 	queryMods        map[string]struct{}
@@ -91,13 +94,18 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 	} else {
 		derivedCores := make(map[string]bool)
 		for _, t := range cleanedTitles {
+			tk := cjk.ExactTitleKey(t)
 			if strings.ContainsAny(t, "[【(（［") {
-				tk := cjk.ExactTitleKey(t)
 				if gallery {
 					parts := parseGalleryTitleParts(t)
 					for _, p := range parts.primaryParts {
 						if ck := cjk.ExactTitleKey(p); ck != "" && ck != tk {
 							derivedCores[ck] = true
+						}
+						for _, fk := range gallerySubtitleFragmentKeys(p, nil) {
+							if fk != "" && fk != tk {
+								derivedCores[fk] = true
+							}
 						}
 					}
 					for _, pc := range parts.parenContexts {
@@ -111,6 +119,12 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 					core, _ := parseGalleryTitle(t)
 					if ck := cjk.ExactTitleKey(core); ck != "" && ck != tk {
 						derivedCores[ck] = true
+					}
+				}
+			} else if gallery {
+				for _, fk := range gallerySubtitleFragmentKeys(t, nil) {
+					if fk != "" && fk != tk {
+						derivedCores[fk] = true
 					}
 				}
 			}
@@ -210,6 +224,42 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 		}
 	}
 
+	addRawCreators := func(dst *[]string, vals []string) {
+		for _, v := range vals {
+			v = strings.TrimSpace(v)
+			vk := cjk.ExactTitleKey(v)
+			if v == "" || vk == "" {
+				continue
+			}
+			replaced := false
+			dup := false
+			for i, existing := range *dst {
+				if cjk.ExactTitleKey(existing) == vk {
+					dup = true
+					// Prefer spaced/unfolded surface when both map to the same normalized key.
+					if len(v) > len(existing) {
+						(*dst)[i] = v
+						replaced = true
+					}
+					break
+				}
+			}
+			if !dup && !replaced {
+				*dst = append(*dst, v)
+			}
+		}
+	}
+
+	addArtistKeys := func(keys []string) {
+		for _, k := range keys {
+			if k != "" && !slices.Contains(plan.artistKeys, k) {
+				plan.artistKeys = append(plan.artistKeys, k)
+			}
+		}
+	}
+
+	addRawCreators(&plan.authorRaw, authors)
+
 	// 1. Place full archive-ext-stripped raw inputs first so exact lookup always runs first.
 	for _, raw := range plan.rawInputs {
 		addRecallQuery(raw, true)
@@ -221,9 +271,18 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 	allSourceTitles = append(allSourceTitles, plan.rawInputs...)
 	allSourceTitles = append(allSourceTitles, cleanedTitles...)
 
-	var parenDerived map[string]bool
+	var (
+		parenDerived      map[string]bool
+		subtitleFragments map[string]bool
+	)
 	if gallery {
 		parenDerived = make(map[string]bool)
+		subtitleFragments = make(map[string]bool)
+		recordSubtitleFragments := func(title string) {
+			for _, fk := range gallerySubtitleFragmentKeys(title, plan.primaryCoreKeys) {
+				subtitleFragments[fk] = true
+			}
+		}
 		// Pass 1: parse bracketed/parenthesized inputs first so parenthesized publication
 		// sources stay strictly isolated in parenContextKeys and never leak into primaryCoreKeys.
 		for _, title := range allSourceTitles {
@@ -239,6 +298,9 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 					addRecallQuery(variant, false)
 				}
 			}
+			for _, part := range parts.primaryParts {
+				recordSubtitleFragments(part)
+			}
 			for _, pc := range parts.parenContexts {
 				addParenContext(pc)
 				addRecallQuery(pc, false)
@@ -247,9 +309,14 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 				}
 			}
 			addAuthorKeys(parts.authors)
+			addRawCreators(&plan.authorRaw, parts.rawAuthors)
+			addArtistKeys(parts.artists)
+			addRawCreators(&plan.artistRaw, parts.rawArtists)
 		}
 		// Pass 2: process unbracketed titles, skipping any candidate derived solely from
-		// parenthesized publication sources (such as "COMIC X-EROS #80", "COMIC X", "EROS #80").
+		// parenthesized publication sources (such as "COMIC X-EROS #80", "COMIC X", "EROS #80")
+		// and keeping ParseSeriesName subtitle fragments (or strict sub-keys of existing
+		// primary cores) strictly out of primaryCoreKeys.
 		for _, title := range allSourceTitles {
 			if strings.ContainsAny(title, "[【(（［") {
 				continue
@@ -261,13 +328,26 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 				}
 				continue
 			}
+			if tk != "" && !slices.Contains(plan.primaryCoreKeys, tk) &&
+				(subtitleFragments[tk] || isStrictSubKeyOfAny(tk, plan.primaryCoreKeys)) {
+				addRecallQuery(title, false)
+				addCoreKey(title)
+				continue
+			}
+			if len(plan.primaryCoreKeys) > 0 && !slices.Contains(plan.rawInputs, title) && bangumi.IsNoiseBracket(title) {
+				continue
+			}
 			addRecallQuery(title, true)
-			for _, part := range splitGalleryBilingualParts(title) {
+			bilingualParts := splitGalleryBilingualParts(title)
+			for _, part := range bilingualParts {
 				addRecallQuery(part, true)
 				addPrimaryCoreKey(part)
 				for _, variant := range bangumi.MagazineIssueQueryVariants(part) {
 					addRecallQuery(variant, false)
 				}
+			}
+			for _, part := range bilingualParts {
+				recordSubtitleFragments(part)
 			}
 		}
 	} else {
@@ -337,6 +417,12 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 						if slices.Contains(plan.parenContextKeys, pk) || (gallery && parenDerived[pk] && !slices.Contains(plan.primaryCoreKeys, pk)) {
 							continue
 						}
+						if gallery && !slices.Contains(plan.primaryCoreKeys, pk) &&
+							(subtitleFragments[pk] || isStrictSubKeyOfAny(pk, plan.primaryCoreKeys)) {
+							addRecallQuery(part, false)
+							addCoreKey(part)
+							continue
+						}
 						addRecallQuery(part, true)
 						if gallery {
 							addPrimaryCoreKey(part)
@@ -352,10 +438,40 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 			injectMicroTitles(mp.titles)
 			injectMicroTitles(mp.altTitles)
 			addAuthorKeys(titleKeys(mp.authors))
+			addRawCreators(&plan.authorRaw, mp.authors)
 		}
 	}
 
 	return plan
+}
+
+func gallerySubtitleFragmentKeys(title string, excludeKeys []string) []string {
+	parsed := bangumi.ParseSeriesName(title)
+	if len(parsed.Candidates) <= 1 {
+		return nil
+	}
+	var keys []string
+	for _, cand := range parsed.Candidates[1:] {
+		for _, k := range collectCoreKeys(cand) {
+			if k == "" || slices.Contains(excludeKeys, k) || slices.Contains(keys, k) {
+				continue
+			}
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func isStrictSubKeyOfAny(key string, primaries []string) bool {
+	if key == "" {
+		return false
+	}
+	for _, pk := range primaries {
+		if pk != key && strings.Contains(pk, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectCoreKeys(cores ...string) []string {
@@ -447,7 +563,7 @@ func classifyReleaseModifier(inner string) (buckets []string, pureCanonical bool
 			buckets = append(buckets, b)
 		}
 	}
-	matchAtom := func(atom string) (matched bool, pure bool) {
+	matchAtom := func(atom string, allowSubstr bool) (matched bool, pure bool) {
 		simp := strings.ToLower(strings.TrimSpace(bangumi.ToSimplified(atom)))
 		if simp == "" {
 			return false, false
@@ -459,10 +575,10 @@ func classifyReleaseModifier(inner string) (buckets []string, pureCanonical bool
 		case "english", "eng", "英文", "英文版", "英语":
 			add("lang:en")
 			return true, true
-		case "japanese", "jpn", "日文", "日版", "日语", "raw":
+		case "japanese", "jpn", "日本语", "日文", "日版", "日语", "raw":
 			add("lang:ja")
 			return true, true
-		case "korean", "kor", "韩文", "韩版", "韩语":
+		case "korean", "kor", "韩国语", "韩文", "韩版", "韩语":
 			add("lang:ko")
 			return true, true
 		case "decensored", "uncensored", "无修正", "去码", "去马", "步兵":
@@ -484,26 +600,32 @@ func classifyReleaseModifier(inner string) (buckets []string, pureCanonical bool
 			add("ed:revised")
 			return true, true
 		}
-		if strings.Contains(simp, "汉化") || strings.Contains(simp, "中译") ||
+		if allowSubstr && (strings.Contains(simp, "汉化") || strings.Contains(simp, "中译") ||
 			strings.Contains(simp, "中国翻译") || strings.Contains(simp, "中国翻訳") ||
-			strings.Contains(simp, "中国语") || strings.Contains(simp, "中文") {
+			strings.Contains(simp, "中国语") || strings.Contains(simp, "中文")) {
 			add("lang:zh")
 			return true, false
 		}
 		return false, false
 	}
 
-	if matched, pure := matchAtom(inner); matched {
+	if matched, pure := matchAtom(inner, false); matched {
 		return buckets, pure
 	}
-	parts := strings.FieldsFunc(inner, func(r rune) bool {
-		return r == ',' || r == '，' || r == '/' || r == '／' || r == '・' || r == '·'
+	rawParts := strings.FieldsFunc(inner, func(r rune) bool {
+		return r == '、' || r == ',' || r == '，' || r == '/' || r == '／' || r == '・' || r == '·'
 	})
+	var parts []string
+	for _, part := range rawParts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
 	if len(parts) > 1 {
 		allPure := true
 		anyMatched := false
 		for _, part := range parts {
-			m, p := matchAtom(part)
+			m, p := matchAtom(part, true)
 			if m {
 				anyMatched = true
 			}
@@ -514,6 +636,9 @@ func classifyReleaseModifier(inner string) (buckets []string, pureCanonical bool
 		if anyMatched {
 			return buckets, allPure
 		}
+	}
+	if matched, pure := matchAtom(inner, true); matched {
+		return buckets, pure
 	}
 	return nil, false
 }
@@ -707,7 +832,11 @@ func bestFuzzyScore(plan sidecarSearchPlan, rawTitleKey, rawAltKey string, candC
 			best = s
 		}
 	}
-	for _, qk := range plan.queryCoreKeys {
+	scoreCoreKeys := plan.primaryCoreKeys
+	if len(scoreCoreKeys) == 0 {
+		scoreCoreKeys = plan.queryCoreKeys
+	}
+	for _, qk := range scoreCoreKeys {
 		for _, ck := range candCores {
 			if s := scoreNormalizedPair(qk, ck); s > best {
 				best = s
