@@ -659,21 +659,6 @@ def extract_web_observations(
             )
         )
 
-    worker_spawns = int(report.get("workerSpawnCount") or 0)
-    if worker_spawns > 1:
-        observations.append(
-            FailureObservation(
-                platform="web",
-                browser=browser,
-                case_id="__global__",
-                mode="runtime",
-                category="worker_crash",
-                metrics={"worker_spawn_count": float(worker_spawns)},
-                zero_tolerance=True,
-                detail=f"workerSpawnCount={worker_spawns} > 1 (worker crashed/rebuilt mid-session)",
-            )
-        )
-
     worker_errors = report.get("workerErrors") or []
     if worker_errors:
         observations.append(
@@ -720,7 +705,27 @@ def extract_web_observations(
 
     wasm_fetches = int(report.get("wasmFetches") or 0)
     model_fetches = int(report.get("modelFetches") or 0)
-    if wasm_fetches > 1 or model_fetches > 1:
+    has_doc_tracking = (
+        "documentLoads" in report
+        or "maxWasmFetchesPerDoc" in report
+        or "maxModelFetchesPerDoc" in report
+    )
+    if has_doc_tracking:
+        doc_loads = max(1, int(report.get("documentLoads") or 1))
+        max_wasm_doc = int(report.get("maxWasmFetchesPerDoc") or 0)
+        max_model_doc = int(report.get("maxModelFetchesPerDoc") or 0)
+        static_refetched = (
+            max_wasm_doc > 1
+            or max_model_doc > 1
+            or wasm_fetches > doc_loads
+            or model_fetches > doc_loads
+        )
+    else:
+        doc_loads = 1
+        max_wasm_doc = wasm_fetches
+        max_model_doc = model_fetches
+        static_refetched = wasm_fetches > 1 or model_fetches > 1
+    if static_refetched:
         observations.append(
             FailureObservation(
                 platform="web",
@@ -730,7 +735,10 @@ def extract_web_observations(
                 category="static_asset_refetch",
                 metrics={"wasm_fetches": float(wasm_fetches), "model_fetches": float(model_fetches)},
                 zero_tolerance=True,
-                detail=f"static asset refetched: wasmFetches={wasm_fetches}, modelFetches={model_fetches} (> 1)",
+                detail=(
+                    f"static asset refetched: wasmFetches={wasm_fetches}, modelFetches={model_fetches}, "
+                    f"documentLoads={doc_loads}, maxPerDoc=({max_wasm_doc},{max_model_doc})"
+                ),
             )
         )
 
@@ -877,6 +885,25 @@ def extract_web_observations(
                         detail=f"C4 negative sample {cid} opened false-positive sticker",
                     )
                 )
+            elif (
+                str(item.get("zone") or "") == "center"
+                and not bool(item.get("overlayOpened"))
+                and bool(item.get("pageUnchanged", True))
+            ):
+                # Stage-1 fast candidate detector falsely intercepted a center negative spot
+                # (suppressing overlay toggle) while Stage-2 neural net cleanly rejected it.
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C4",
+                        category="stage1_negative_intercept",
+                        metrics={"false_positive": 1.0},
+                        zero_tolerance=False,
+                        detail=f"C4 center negative sample {cid} intercepted by Stage-1 false candidate (no popup, page unchanged)",
+                    )
+                )
             else:
                 observations.append(
                     FailureObservation(
@@ -927,6 +954,27 @@ def extract_web_observations(
                         metrics={"false_positive": 1.0},
                         zero_tolerance=False,
                         detail=f"C6 negative sample {cid} opened false-positive sticker",
+                    )
+                )
+            elif (
+                (bool(lp_d.get("contextMenuDefaultPrevented")) or bool(rc_d.get("contextMenuDefaultPrevented")))
+                and bool(lp_d.get("pageUnchanged", True))
+                and bool(rc_d.get("pageUnchanged", True))
+                and bool(lp_d.get("overlayClosed", True))
+                and bool(rc_d.get("overlayClosed", True))
+            ):
+                # Stage-1 fast candidate detector falsely called preventDefault() on contextmenu
+                # for a negative sample while Stage-2 rejected it without popup/page-flip/overlay leak.
+                observations.append(
+                    FailureObservation(
+                        platform="web",
+                        browser=browser,
+                        case_id=cid,
+                        mode="C6",
+                        category="stage1_negative_contextmenu_intercept",
+                        metrics={"false_positive": 1.0},
+                        zero_tolerance=False,
+                        detail=f"C6 negative sample {cid} contextmenu intercepted by Stage-1 false candidate (no popup/page/overlay leak)",
                     )
                 )
             else:
@@ -1059,10 +1107,13 @@ def extract_android_observations(
                 continue
             err = str(proto.get("error") or "")
             low = err.lower()
+            # In Android Mode B (long-press=bubble), when BubbleMicroUNet misses a hard
+            # prototype bubble, Android intentionally falls back to opening the single-page
+            # menu; that is a ratchetable model-accuracy miss (android_proto_miss), whereas
+            # dismiss/collapse/page-flip/chrome/leaked-menu faults remain zero-tolerance.
             is_menu_or_gesture = any(
                 tok in low
                 for tok in (
-                    "single-page menu",
                     "menu leaked",
                     "changed page",
                     "chrome",

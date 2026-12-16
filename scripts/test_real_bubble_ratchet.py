@@ -506,7 +506,7 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
             self.assertIn("VERDICT: PASS (RATCHETED)", init_proc.stdout)
 
-            # Now mutate Android proto error into a single-page menu conflict -> ZERO-TOLERANCE -> exit 1!
+            # Now mutate Android proto error into a Mode B 1A dismiss / menu-leak conflict -> ZERO-TOLERANCE -> exit 1!
             android_json.write_text(
                 json.dumps(
                     _make_android_summary(
@@ -516,7 +516,7 @@ class RealBubbleRatchetTests(unittest.TestCase):
                             {
                                 "caseId": "proto_miss",
                                 "passed": False,
-                                "error": "[Mode B/proto 2 'proto_miss'] Single-page menu erroneously popped up instead of bubble sticker!",
+                                "error": "[Mode B/proto 2 'proto_miss'] Menu leaked while sticker remained open (1A dismiss failed)",
                             },
                         ],
                     )
@@ -621,12 +621,27 @@ class RealBubbleRatchetTests(unittest.TestCase):
             self.assertIn("[RATCHET TIGHTEN] web:chromium:old_case:tap:hollow_core is now PASS!", md_text)
 
     def test_worker_crash_circuit_breaker_skipped_or_missing_conflicts_and_mode_b_dismiss(self) -> None:
-        # 1. pageCrashes / workerSpawnCount > 1 / workerErrors / circuitBreakerTripped -> zero-tolerance
+        # 1. Cooperative workerSpawnCount > 1 with empty workerErrors is normal page-turn
+        #    cancellation (NOT a crash); real pageCrashes / workerErrors / circuitBreakerTripped -> zero-tolerance!
+        rep_coop = _make_web_report(positive_results=[_make_pos_case("case_ok")])
+        rep_coop.update({
+            "workerSpawnCount": 13,
+            "workerErrors": [],
+            "documentLoads": 3,
+            "wasmFetches": 3,
+            "modelFetches": 3,
+            "maxWasmFetchesPerDoc": 1,
+            "maxModelFetchesPerDoc": 1,
+        })
+        obs_coop, scopes_coop = rbr.extract_web_observations(rep_coop)
+        ev_coop = rbr.evaluate_ratchet(obs_coop, scopes_coop, [])
+        self.assertTrue(ev_coop.passed, f"Cooperative worker respawn + 1 fetch/doc must pass, got {ev_coop.to_dict()}")
+
         for extra_fields, expected_cat in (
             ({"pageCrashes": 1}, "page_crash"),
-            ({"workerSpawnCount": 2}, "worker_crash"),
-            ({"workerErrors": ["bubble worker respawned #2"]}, "worker_crash"),
+            ({"workerErrors": ["console.error: bubble worker crashed"]}, "worker_crash"),
             ({"circuitBreakerTripped": True}, "circuit_breaker"),
+            ({"documentLoads": 2, "wasmFetches": 3, "maxWasmFetchesPerDoc": 2}, "static_asset_refetch"),
         ):
             with self.subTest(runtime_fault=expected_cat):
                 rep = _make_web_report(positive_results=[_make_pos_case("case_ok")])

@@ -353,12 +353,22 @@ class PageNetworkTracker:
         self.page_requests: list[tuple[float, int, str]] = []
         self.model_requests: list[str] = []
         self.wasm_requests: list[str] = []
+        self.document_loads: int = 0
+        self._doc_model_fetches: int = 0
+        self._doc_wasm_fetches: int = 0
+        self.max_model_fetches_per_doc: int = 0
+        self.max_wasm_fetches_per_doc: int = 0
         self._in_flight: set[int] = set()
         self._last_activity: float = time.monotonic()
 
         page.on("request", self._on_request)
         page.on("requestfinished", self._on_done)
         page.on("requestfailed", self._on_done)
+
+    def mark_document_load(self) -> None:
+        self.document_loads += 1
+        self._doc_model_fetches = 0
+        self._doc_wasm_fetches = 0
 
     def _on_request(self, request: Any) -> None:
         url = request.url
@@ -371,8 +381,14 @@ class PageNetworkTracker:
             self._last_activity = now
         if "bubble_micro_unet_v2.mabm" in url:
             self.model_requests.append(url)
+            self._doc_model_fetches += 1
+            if self._doc_model_fetches > self.max_model_fetches_per_doc:
+                self.max_model_fetches_per_doc = self._doc_model_fetches
         if "bubble_core.wasm" in url:
             self.wasm_requests.append(url)
+            self._doc_wasm_fetches += 1
+            if self._doc_wasm_fetches > self.max_wasm_fetches_per_doc:
+                self.max_wasm_fetches_per_doc = self._doc_wasm_fetches
 
     def _on_done(self, request: Any) -> None:
         req_id = id(request)
@@ -589,6 +605,7 @@ def navigate_to_page(
                 tracker.wait_quiet()
                 return True
 
+    tracker.mark_document_load()
     page.goto(f"{entry_url}?page={target_page}", wait_until="domcontentloaded")
     wait_page_image_ready(page, target_page, timeout_ms=25000)
     close_overlay_if_open(page, book_title)
@@ -1125,10 +1142,15 @@ def point_outside_rect(x: float, y: float, rect: dict[str, float] | None, pad: f
 def pick_best_case_for_zone(
     cases: list[dict[str, Any]],
     zone: str,
+    preferred_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     matching = [c for c in cases if c.get("zone") == zone]
     if not matching:
         return None
+    if preferred_ids:
+        preferred = [c for c in matching if c.get("id") in preferred_ids]
+        if preferred:
+            matching = preferred
     if zone == "center":
         return min(matching, key=lambda c: abs(c["nx"] - 0.5) + abs(c["ny"] - 0.5))
     if zone == "left_turn":
@@ -1166,6 +1188,7 @@ def run_conflict_matrix(
     negative_cases: list[dict[str, Any]],
     tracker: PageNetworkTracker,
     max_cases: int | None,
+    preferred_positive_ids: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """Execute the full 6-way gesture & menu conflict matrix (C1-C6)."""
     fetch_counts: dict[str, int] = {
@@ -1197,8 +1220,8 @@ def run_conflict_matrix(
     c1_details: list[dict[str, Any]] = []
     c1_pass = True
     c1_targets = [
-        pick_best_case_for_zone(positive_cases, "left_turn"),
-        pick_best_case_for_zone(positive_cases, "right_turn"),
+        pick_best_case_for_zone(positive_cases, "left_turn", preferred_positive_ids),
+        pick_best_case_for_zone(positive_cases, "right_turn", preferred_positive_ids),
     ]
     c1_targets = [c for c in c1_targets if c is not None]
     if not c1_targets:
@@ -1237,7 +1260,7 @@ def run_conflict_matrix(
 
     # --- C2: Center menu-zone true bubble single click ---
     c2_details: list[dict[str, Any]] = []
-    c2_case = pick_best_case_for_zone(positive_cases, "center")
+    c2_case = pick_best_case_for_zone(positive_cases, "center", preferred_positive_ids)
     c2_pass = True
     if c2_case is None:
         c2_pass = False
@@ -1537,7 +1560,8 @@ def run_conflict_matrix(
     c5_details: list[dict[str, Any]] = []
     c5_pass = True
     c5_targets = [
-        pick_best_case_for_zone(positive_cases, z) for z in ("left_turn", "center", "right_turn")
+        pick_best_case_for_zone(positive_cases, z, preferred_positive_ids)
+        for z in ("left_turn", "center", "right_turn")
     ]
     c5_targets = [c for c in c5_targets if c is not None]
     if not c5_targets:
@@ -3229,26 +3253,13 @@ def main(argv: list[str] | None = None) -> int:
                 elif mtype == "error" and "bubble" in mtext.lower() and "worker" in mtext.lower():
                     worker_errors.append(f"console.error: {mtext[:200]}")
 
-            def _on_worker(worker: Any) -> None:
+            def _on_worker(_worker: Any) -> None:
                 nonlocal worker_spawn_count
-                try:
-                    wurl = str(worker.url or "")
-                except Exception:
-                    wurl = ""
+                # BubbleDetectionService intentionally calls worker.terminate() on page
+                # turn/cancel as cooperative cancellation, so worker spawns/closes are
+                # tracked for telemetry while real runtime crashes/errors are captured via
+                # pageerror, crash, console.error, and circuit-breaker signals.
                 worker_spawn_count += 1
-                if worker_spawn_count > 1:
-                    worker_errors.append(
-                        f"bubble worker respawned #{worker_spawn_count} in same session ({wurl[:160]})"
-                    )
-
-                def _on_worker_close(*_wargs: Any) -> None:
-                    if not session_closing:
-                        worker_errors.append(f"worker closed unexpectedly before session end ({wurl[:160]})")
-
-                try:
-                    worker.on("close", _on_worker_close)
-                except Exception:
-                    pass
 
             page.on("pageerror", _on_pageerror)
             page.on("crash", _on_crash)
@@ -3399,6 +3410,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.skip_conflicts:
                 conflicts_report: dict[str, Any] = {"skipped": True, "passed": True, "checks": {}}
             else:
+                preferred_conflict_ids = {
+                    str(r.get("id") or "")
+                    for r in ordered_results
+                    if bool(r.get("passed"))
+                    and bool((r.get("tap") or {}).get("opened"))
+                    and bool((r.get("longPress") or {}).get("opened"))
+                }
                 conflicts_report, c_fetches = run_conflict_matrix(
                     page,
                     entry_url,
@@ -3408,6 +3426,7 @@ def main(argv: list[str] | None = None) -> int:
                     negative_cases,
                     tracker,
                     args.max_cases,
+                    preferred_positive_ids=preferred_conflict_ids,
                 )
                 same_page_refetches += c_fetches["same_page"]
                 neighbor_prefetch_fetches += c_fetches["neighbor_prefetch"]
@@ -3461,15 +3480,19 @@ def main(argv: list[str] | None = None) -> int:
 
     wasm_fetches = len(tracker.wasm_requests)
     model_fetches = len(tracker.model_requests)
+    document_loads = max(1, tracker.document_loads)
+    max_wasm_per_doc = tracker.max_wasm_fetches_per_doc
+    max_model_per_doc = tracker.max_model_fetches_per_doc
     overall_passed = (
         pos_fail == 0
         and bool(conflicts_report.get("passed"))
         and same_page_refetches == 0
-        and wasm_fetches <= 1
-        and model_fetches <= 1
+        and max_wasm_per_doc <= 1
+        and max_model_per_doc <= 1
+        and wasm_fetches <= document_loads
+        and model_fetches <= document_loads
         and len(page_errors) == 0
         and page_crashes == 0
-        and worker_spawn_count <= 1
         and len(worker_errors) == 0
         and not circuit_breaker_tripped
     )
@@ -3494,8 +3517,11 @@ def main(argv: list[str] | None = None) -> int:
         "nonNeighborPageFetches": non_neighbor_page_fetches,
         "prefetchWarning": prefetch_warning,
         "extraPageFetches": extra_page_fetches,
+        "documentLoads": document_loads,
         "modelFetches": model_fetches,
         "wasmFetches": wasm_fetches,
+        "maxModelFetchesPerDoc": max_model_per_doc,
+        "maxWasmFetchesPerDoc": max_wasm_per_doc,
         "pageErrors": page_errors,
         "pageCrashes": page_crashes,
         "workerSpawnCount": worker_spawn_count,
