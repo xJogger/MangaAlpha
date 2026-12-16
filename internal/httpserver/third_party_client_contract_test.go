@@ -1,0 +1,1265 @@
+package httpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
+	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
+	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/thumbnail"
+	"github.com/xJogger/fake-komga-115/internal/webdav"
+)
+
+const thirdPartyContractPassword = "ContractTestPass123!"
+
+// byteReadTrap wraps a WebDAV httptest.Server serving valid comic/ebook archives
+// while acting as a deterministic, -race-safe Go-layer Byte-Read Trap.
+// Whenever a trapped path is touched while armed, it records the full violation
+// (HTTP method, path, Range header, stack) and increments the atomic hit counter.
+type byteReadTrap struct {
+	server *httptest.Server
+
+	armed      atomic.Bool
+	totalHits  atomic.Int64
+	mu         sync.Mutex
+	files      map[string][]byte
+	pathHits   map[string]int64
+	violations []string
+}
+
+func newByteReadTrap(t *testing.T, files map[string][]byte) *byteReadTrap {
+	t.Helper()
+	trap := &byteReadTrap{
+		files:    make(map[string][]byte, len(files)),
+		pathHits: make(map[string]int64, len(files)),
+	}
+	for k, v := range files {
+		trap.files[k] = bytes.Clone(v)
+	}
+	trap.armed.Store(true)
+	trap.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trap.totalHits.Add(1)
+		trap.mu.Lock()
+		trap.pathHits[r.URL.Path]++
+		if trap.armed.Load() {
+			trap.violations = append(trap.violations, fmt.Sprintf(
+				"method=%s path=%s range=%q\n%s",
+				r.Method, r.URL.Path, r.Header.Get("Range"), string(debug.Stack()),
+			))
+		}
+		payload, ok := trap.files[r.URL.Path]
+		trap.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, filepath.Base(r.URL.Path), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), bytes.NewReader(payload))
+	}))
+	t.Cleanup(trap.server.Close)
+	return trap
+}
+
+func (tr *byteReadTrap) arm()    { tr.armed.Store(true) }
+func (tr *byteReadTrap) disarm() { tr.armed.Store(false) }
+
+func (tr *byteReadTrap) hits() int64 { return tr.totalHits.Load() }
+
+func (tr *byteReadTrap) hitsFor(path string) int64 {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.pathHits[path]
+}
+
+func (tr *byteReadTrap) assertZeroReads(t *testing.T, stage string) {
+	t.Helper()
+	tr.mu.Lock()
+	v := slices.Clone(tr.violations)
+	tr.mu.Unlock()
+	if tr.hits() != 0 || len(v) != 0 {
+		t.Fatalf("BYTE-READ TRAP TRIGGERED during %s: hits=%d violations=%v", stage, tr.hits(), v)
+	}
+}
+
+func (tr *byteReadTrap) assertZeroPathReads(t *testing.T, path, stage string) {
+	t.Helper()
+	if got := tr.hitsFor(path); got != 0 {
+		t.Fatalf("BYTE-READ TRAP TRIGGERED for %s during %s: hits=%d", path, stage, got)
+	}
+}
+
+type thirdPartyContractFixture struct {
+	t      *testing.T
+	dir    string
+	store  *database.Store
+	server *Server
+	thumbs *thumbnail.Service
+	kobo   *kobo.Service
+	diag   *diagnostics.Recorder
+	logBuf *syncBuffer
+	trap   *byteReadTrap
+	wdAcct database.WebDAVAccount
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func newThirdPartyContractFixture(t *testing.T, trapFiles map[string][]byte) *thirdPartyContractFixture {
+	t.Helper()
+	dir := t.TempDir()
+	ctx := t.Context()
+
+	store, err := database.OpenTestStore(t, filepath.Join(dir, "contract.db"))
+	if err != nil {
+		t.Fatalf("OpenTestStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.ClaimAdmin(ctx, "owner", thirdPartyContractPassword); err != nil {
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+	if err := store.SetSetting(ctx, kobo.SettingAutoPreconvertEnabled, "false"); err != nil {
+		t.Fatalf("disable kobo auto preconvert: %v", err)
+	}
+
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	diagRec, err := diagnostics.New(filepath.Join(dir, "diag"), true)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+
+	cacheMgr, err := cache.New(store, filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatalf("cache.New: %v", err)
+	}
+	t.Cleanup(func() { _ = cacheMgr.Close() })
+
+	client115 := oneonefive.New(store, logger)
+	wdMgr := webdav.NewManager()
+	archSvc := archive.NewServiceWithWebDAV(store, client115, wdMgr, cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+
+	thumbSvc, err := thumbnail.NewWithDataDir(store, filepath.Join(dir, "thumbs"), dir, logger)
+	if err != nil {
+		t.Fatalf("thumbnail.NewWithDataDir: %v", err)
+	}
+	t.Cleanup(thumbSvc.Close)
+
+	koboSvc, err := kobo.NewService(ctx, dir, store, archSvc)
+	if err != nil {
+		t.Fatalf("kobo.NewService: %v", err)
+	}
+	t.Cleanup(koboSvc.Close)
+
+	srv := New(store, client115, nil, cacheMgr, archSvc, thumbSvc, nil, nil, RuntimeInfo{DataDir: dir}, logger).
+		WithServices(wdMgr, nil).
+		WithKobo(koboSvc).
+		WithDiagnostics(diagRec)
+
+	var trap *byteReadTrap
+	var wdAcct database.WebDAVAccount
+	if len(trapFiles) > 0 {
+		trap = newByteReadTrap(t, trapFiles)
+		wdAcct, err = store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+			WebDAVAccount: database.WebDAVAccount{
+				Name:          "ContractTrapDAV",
+				BaseURL:       trap.server.URL,
+				RatePerSecond: 100,
+			},
+		}, false)
+		if err != nil {
+			t.Fatalf("UpsertWebDAVAccount: %v", err)
+		}
+	}
+
+	return &thirdPartyContractFixture{
+		t:      t,
+		dir:    dir,
+		store:  store,
+		server: srv,
+		thumbs: thumbSvc,
+		kobo:   koboSvc,
+		diag:   diagRec,
+		logBuf: logBuf,
+		trap:   trap,
+		wdAcct: wdAcct,
+	}
+}
+
+func (f *thirdPartyContractFixture) execSQL(query string, args ...any) {
+	f.t.Helper()
+	if _, err := f.store.DB().ExecContext(f.t.Context(), query, args...); err != nil {
+		f.t.Fatalf("execSQL(%s): %v", query, err)
+	}
+}
+
+func (f *thirdPartyContractFixture) countTableWhere(table, where string, args ...any) int {
+	f.t.Helper()
+	q := "SELECT count(*) FROM " + table
+	if where != "" {
+		q += " WHERE " + where
+	}
+	var n int
+	if err := f.store.DB().QueryRowContext(f.t.Context(), q, args...).Scan(&n); err != nil {
+		f.t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+func (f *thirdPartyContractFixture) serve(method, target, user, pass string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "bookshelf.example.test"
+	req.RemoteAddr = "127.0.0.1:43210"
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if user != "" {
+		req.SetBasicAuth(user, pass)
+	}
+	w := httptest.NewRecorder()
+	f.server.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func (f *thirdPartyContractFixture) seedTrapWebDAVLibrary(libID, name, rootPath string) {
+	f.t.Helper()
+	if err := f.store.UpsertLibrary(f.t.Context(), database.Library{
+		ID:              libID,
+		Name:            name,
+		ProviderType:    database.ProviderWebDAV,
+		WebDAVAccountID: f.wdAcct.ID,
+		RootCID:         "webdav:" + libID,
+		RootPath:        rootPath,
+		Enabled:         true,
+	}); err != nil {
+		f.t.Fatalf("UpsertLibrary(%s): %v", libID, err)
+	}
+}
+
+func (f *thirdPartyContractFixture) seedSeriesBook(libID, seriesID, seriesName, bookID, bookName, fileID string, size int) {
+	f.t.Helper()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	f.execSQL(`
+INSERT OR IGNORE INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,1,?,?,'scan')`, seriesID, libID, "cid-"+seriesID, seriesName, seriesName, now, now)
+	f.execSQL(`
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,'',1,?,?,'scan')`, bookID, seriesID, libID, fileID, "cid-"+seriesID, bookName, size, now, now)
+	f.execSQL(`UPDATE series SET books_count=(SELECT count(*) FROM books WHERE series_id=?) WHERE id=?`, seriesID, seriesID)
+}
+
+func makeContractCBZ(t *testing.T, pages int) []byte {
+	t.Helper()
+	entries := make(map[string][]byte, pages)
+	for i := 1; i <= pages; i++ {
+		entries[fmt.Sprintf("%03d.png", i)] = makeTestPNGBytes(t, uint8(30*i), 110, 200)
+	}
+	return makeCBZBytes(t, entries)
+}
+
+// ============================================================================
+// Suite 1: KMReader Stateful Auth Singleflight, Session Slot Reuse & API Keys
+// ============================================================================
+
+func TestThirdPartyClientKMReaderAuthSingleflightAndAPIKeys(t *testing.T) {
+	t.Parallel()
+	f := newThirdPartyContractFixture(t, nil)
+	handler := f.server.Handler()
+
+	// 1. Cold-start concurrent Basic Auth from 16 goroutines with same account + device UA:
+	//    password verification & implicit session mint coalesce via singleflight ->
+	//    every goroutine gets 200 OK with the EXACT SAME X-Auth-Token, and auth_sessions has 1 row.
+	const workers = 16
+	const uaPad = "KMReader/2.1 (iPad; iPadOS 18.0)"
+	const devPad = "kmreader-ipad-slot-1"
+
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodGet, "/api/v2/users/me", nil)
+			req.RemoteAddr = "10.10.0.11:50000"
+			req.SetBasicAuth("owner", thirdPartyContractPassword)
+			req.Header.Set("User-Agent", uaPad)
+			req.Header.Set("X-FK115-Device-Id", devPad)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errs[idx] = fmt.Errorf("worker %d status=%d body=%s", idx, w.Code, w.Body.String())
+				return
+			}
+			tokens[idx] = w.Header().Get("X-Auth-Token")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tokens[i] == "" {
+			t.Fatalf("worker %d returned empty X-Auth-Token", i)
+		}
+		if tokens[i] != tokens[0] {
+			t.Fatalf("concurrent Basic Auth minted divergent tokens: worker[0]=%q vs worker[%d]=%q", tokens[0], i, tokens[i])
+		}
+	}
+	tokPad := tokens[0]
+	if n := f.countTableWhere("auth_sessions", ""); n != 1 {
+		t.Fatalf("expected strictly 1 auth_sessions row after %d concurrent cold Basic Auth calls, got %d", workers, n)
+	}
+
+	// 2. 20 sequential requests from the same device reuse the exact same slot (auth_sessions stays 1).
+	for i := range 20 {
+		var w *httptest.ResponseRecorder
+		switch i % 3 {
+		case 0:
+			// Basic Auth with empty X-Auth-Token (KMReader polling style)
+			w = f.serve(http.MethodGet, "/api/v2/users/me", "owner", thirdPartyContractPassword, nil, map[string]string{
+				"User-Agent":        uaPad,
+				"X-FK115-Device-Id": devPad,
+				"X-Auth-Token":      "",
+			})
+		case 1:
+			// X-Auth-Token reuse
+			w = f.serve(http.MethodGet, "/api/v2/users/me", "", "", nil, map[string]string{
+				"User-Agent":        uaPad,
+				"X-FK115-Device-Id": devPad,
+				"X-Auth-Token":      tokPad,
+			})
+		default:
+			// Cookie reuse with remember-me echoes active session token without adding auth_sessions rows
+			req := httptest.NewRequest(http.MethodGet, "/api/v2/users/me?remember-me=true", nil)
+			req.Header.Set("User-Agent", uaPad)
+			req.Header.Set("X-FK115-Device-Id", devPad)
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tokPad})
+			w = httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("sequential iter %d status=%d body=%s", i, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Auth-Token"); got != tokPad {
+			t.Fatalf("sequential iter %d X-Auth-Token=%q, want reused %q", i, got, tokPad)
+		}
+	}
+	if n := f.countTableWhere("auth_sessions", ""); n != 1 {
+		t.Fatalf("auth_sessions grew during 20 same-device requests: got %d, want strictly 1", n)
+	}
+
+	// 3. Another device UA gets an independent session slot without evicting the first device.
+	const uaPhone = "KMReader/2.1 (iPhone; iOS 18.0)"
+	wPhone := f.serve(http.MethodGet, "/api/v2/users/me", "owner", thirdPartyContractPassword, nil, map[string]string{
+		"User-Agent":        uaPhone,
+		"X-FK115-Device-Id": "kmreader-iphone-slot-2",
+	})
+	if wPhone.Code != http.StatusOK {
+		t.Fatalf("second device /users/me status=%d body=%s", wPhone.Code, wPhone.Body.String())
+	}
+	tokPhone := wPhone.Header().Get("X-Auth-Token")
+	if tokPhone == "" || tokPhone == tokPad {
+		t.Fatalf("second device got invalid or colliding token: phone=%q pad=%q", tokPhone, tokPad)
+	}
+	if n := f.countTableWhere("auth_sessions", ""); n != 2 {
+		t.Fatalf("expected 2 independent auth_sessions rows, got %d", n)
+	}
+	for label, tok := range map[string]string{"iPad": tokPad, "iPhone": tokPhone} {
+		wCheck := f.serve(http.MethodGet, "/api/v1/libraries", "", "", nil, map[string]string{"X-Auth-Token": tok})
+		if wCheck.Code != http.StatusOK {
+			t.Fatalf("device %s token was unexpectedly evicted: status=%d body=%s", label, wCheck.Code, wCheck.Body.String())
+		}
+	}
+
+	// 4. Apple re-login creates two API Keys with identical comment: both succeed (201 Created) and coexist.
+	type apiKeyResp struct {
+		ID      string `json:"id"`
+		Key     string `json:"key"`
+		Comment string `json:"comment"`
+	}
+	createSameCommentKey := func(attempt int) apiKeyResp {
+		t.Helper()
+		w := f.serve(http.MethodPost, "/api/v2/users/me/api-keys", "owner", thirdPartyContractPassword,
+			strings.NewReader(`{"comment":"KMReader Apple ReLogin"}`),
+			map[string]string{"Content-Type": "application/json", "User-Agent": uaPad},
+		)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("attempt %d POST /api/v2/users/me/api-keys status=%d body=%s, want 201", attempt, w.Code, w.Body.String())
+		}
+		var out apiKeyResp
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal key %d: %v", attempt, err)
+		}
+		if out.ID == "" || !strings.HasPrefix(out.Key, "fk115_") || out.Comment != "KMReader Apple ReLogin" {
+			t.Fatalf("unexpected api key payload #%d: %+v", attempt, out)
+		}
+		return out
+	}
+	key1 := createSameCommentKey(1)
+	key2 := createSameCommentKey(2)
+	if key1.ID == key2.ID || key1.Key == key2.Key {
+		t.Fatalf("duplicate-comment API keys must have distinct IDs and keys: k1=%+v k2=%+v", key1, key2)
+	}
+	for label, rawKey := range map[string]string{"key1": key1.Key, "key2": key2.Key} {
+		w := f.serve(http.MethodGet, "/api/v2/users/me", "", "", nil, map[string]string{"X-API-Key": rawKey})
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s failed to authenticate after coexistence check: status=%d body=%s", label, w.Code, w.Body.String())
+		}
+	}
+	wList := f.serve(http.MethodGet, "/api/v2/users/me/api-keys", "", "", nil, map[string]string{"X-Auth-Token": tokPad})
+	if wList.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/users/me/api-keys status=%d", wList.Code)
+	}
+	var listed []apiKeyResp
+	if err := json.Unmarshal(wList.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("expected 2 coexisting API keys, got %d: %+v", len(listed), listed)
+	}
+	if strings.Contains(wList.Body.String(), key1.Key) || strings.Contains(wList.Body.String(), key2.Key) {
+		t.Fatal("GET /api/v2/users/me/api-keys leaked plaintext API key")
+	}
+}
+
+// ============================================================================
+// Suite 2: KMReader Cover States (404 / 503 Warming / 1x1 PNG / Series Reuse)
+//          + All 6 Image/Thumbnail HEAD Endpoints + Byte-Read Trap
+// ============================================================================
+
+func TestThirdPartyClientKMReaderCoversHeadAndByteReadTrap(t *testing.T) {
+	t.Parallel()
+	cbzBytes := makeContractCBZ(t, 2)
+	const coldSeriesPath = "/vault/GlassGreenhouse/Vol01.cbz"
+	const warmSeriesPath = "/vault/PaperLantern/Vol01.cbz"
+	f := newThirdPartyContractFixture(t, map[string][]byte{
+		coldSeriesPath: cbzBytes,
+		warmSeriesPath: cbzBytes,
+	})
+	ctx := t.Context()
+
+	f.seedTrapWebDAVLibrary("wd-covers", "Trap Cover Vault", "/vault")
+	f.seedSeriesBook("wd-covers", "ser-cold", "GlassGreenhouse", "book-cold", "Vol01.cbz", "/GlassGreenhouse/Vol01.cbz", len(cbzBytes))
+	f.seedSeriesBook("wd-covers", "ser-warm", "PaperLantern", "book-warm", "Vol01.cbz", "/PaperLantern/Vol01.cbz", len(cbzBytes))
+
+	col, err := f.store.CreateCollection(ctx, "AllAgesCol", true, []string{"ser-cold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl, err := f.store.CreateReadList(ctx, "AllAgesRL", "", true, []string{"book-cold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqOwner := func(method, target string) *httptest.ResponseRecorder {
+		return f.serve(method, target, "owner", thirdPartyContractPassword, nil, map[string]string{
+			"User-Agent": "KMReader/2.1",
+		})
+	}
+
+	// 1. Coverless bare series/book thumbnail -> 404 + Cache-Control: private, no-store (zero unpack!).
+	for _, p := range []string{"/api/v1/series/ser-cold/thumbnail", "/api/v1/books/book-cold/thumbnail"} {
+		w := reqOwner(http.MethodGet, p)
+		if w.Code != http.StatusNotFound ||
+			!strings.Contains(w.Header().Get("Cache-Control"), "no-store") ||
+			w.Header().Get("X-FK115-Cover-Status") != "missing" {
+			t.Fatalf("GET %s coverless: status=%d headers=%v", p, w.Code, w.Header())
+		}
+	}
+	f.trap.assertZeroReads(t, "coverless bare series/book thumbnail")
+
+	// 2. ?placeholder=1 -> 200 OK + Cache-Control: private, no-store + 1x1 fully transparent PNG.
+	for _, p := range []string{"/api/v1/series/ser-cold/thumbnail?placeholder=1", "/api/v1/books/book-cold/thumbnail?placeholder=1"} {
+		w := reqOwner(http.MethodGet, p)
+		if w.Code != http.StatusOK ||
+			w.Header().Get("Content-Type") != "image/png" ||
+			!strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("GET %s placeholder: status=%d headers=%v", p, w.Code, w.Header())
+		}
+		img, fmtName, err := image.Decode(bytes.NewReader(w.Body.Bytes()))
+		if err != nil || fmtName != "png" || img.Bounds().Dx() != 1 || img.Bounds().Dy() != 1 {
+			t.Fatalf("GET %s placeholder not 1x1 PNG: fmt=%q bounds=%v err=%v", p, fmtName, img.Bounds(), err)
+		}
+		_, _, _, alpha := img.At(0, 0).RGBA()
+		if alpha != 0 {
+			t.Fatalf("GET %s placeholder pixel alpha=%d, want 0 (transparent)", p, alpha)
+		}
+	}
+	f.trap.assertZeroReads(t, "placeholder=1 transparent 1x1 PNG")
+
+	// 3. External cover warming -> 503 Service Unavailable + Retry-After + X-FK115-Cover-Status: warming.
+	f.execSQL(`
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,ext_cover_url,cover_source,updated_at)
+VALUES('ser-warm','ext-src-1','ext-entry-1','https://covers.example.test/paper-lantern.jpg','external',CURRENT_TIMESTAMP)`)
+	releaseWarm := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseWarm:
+		default:
+			close(releaseWarm)
+		}
+	}()
+	warmPNG := makeTestPNGBytes(t, 90, 140, 210)
+	f.thumbs.SetExternalCoverFetcher(func(ctx context.Context, _, _, _ string) ([]byte, string, error) {
+		select {
+		case <-releaseWarm:
+			return warmPNG, "image/png", nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	})
+	wWarm := reqOwner(http.MethodGet, "/api/v1/series/ser-warm/thumbnail?defer=1")
+	if wWarm.Code != http.StatusServiceUnavailable ||
+		wWarm.Header().Get("Retry-After") == "" ||
+		wWarm.Header().Get("X-FK115-Cover-Status") != "warming" ||
+		!strings.Contains(wWarm.Header().Get("Cache-Control"), "no-store") ||
+		wWarm.Body.Len() != 0 {
+		t.Fatalf("warming external cover response: status=%d headers=%v bodyLen=%d", wWarm.Code, wWarm.Header(), wWarm.Body.Len())
+	}
+	close(releaseWarm)
+	// Wait until background warming writes the external cover so cleanup finishes cleanly.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		wAfter := reqOwner(http.MethodGet, "/api/v1/series/ser-warm/thumbnail?defer=1")
+		if wAfter.Code == http.StatusOK {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	f.trap.assertZeroReads(t, "external cover warming 503 + background finish")
+
+	// 4. All 6 image/thumbnail endpoints HEAD on cold archive: empty body, zero progress, zero byte reads!
+	allSixHeadPaths := []string{
+		"/api/v1/series/ser-cold/thumbnail",
+		"/api/v1/books/book-cold/thumbnail",
+		"/api/v1/collections/" + col.ID + "/thumbnail",
+		"/api/v1/readlists/" + rl.ID + "/thumbnail",
+		"/api/v1/books/book-cold/pages/1",
+		"/api/v1/books/book-cold/pages/1/thumbnail",
+	}
+	for _, p := range allSixHeadPaths {
+		w := reqOwner(http.MethodHead, p)
+		if w.Body.Len() != 0 {
+			t.Fatalf("cold HEAD %s wrote %d body bytes, want 0", p, w.Body.Len())
+		}
+		if strings.HasSuffix(p, "/pages/1") {
+			if w.Code != http.StatusOK {
+				t.Fatalf("cold HEAD %s status=%d, want 200", p, w.Code)
+			}
+		} else if w.Code != http.StatusNotFound {
+			t.Fatalf("cold HEAD %s status=%d, want 404", p, w.Code)
+		}
+	}
+	f.trap.assertZeroReads(t, "all 6 HEAD endpoints on cold archive")
+	if n := f.countTableWhere("book_read_progress", ""); n != 0 {
+		t.Fatalf("HEAD endpoints unexpectedly created book_read_progress rows: %d", n)
+	}
+	if n := f.countTableWhere("zip_indexes", ""); n != 0 {
+		t.Fatalf("cold thumbnail/HEAD endpoints unexpectedly populated zip_indexes: %d", n)
+	}
+
+	// 5. Book without own cover automatically reuses owning series' cached cover with zero unpack!
+	coldBook, err := f.store.BookByID(ctx, "book-cold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seriesCoverBuf bytes.Buffer
+	if err := jpeg.Encode(&seriesCoverBuf, image.NewRGBA(image.Rect(0, 0, 64, 96)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.thumbs.Generate(ctx, coldBook, seriesCoverBuf.Bytes()); err != nil {
+		t.Fatalf("thumbs.Generate: %v", err)
+	}
+	if n := f.countTableWhere("book_thumbnails", ""); n != 0 {
+		t.Fatalf("expected 0 book_thumbnails to prove series cover reuse, got %d", n)
+	}
+	wReuse := reqOwner(http.MethodGet, "/api/v1/books/book-cold/thumbnail")
+	if wReuse.Code != http.StatusOK || wReuse.Header().Get("Content-Type") != "image/jpeg" || wReuse.Body.Len() == 0 {
+		t.Fatalf("book thumbnail series-cover reuse failed: status=%d headers=%v len=%d", wReuse.Code, wReuse.Header(), wReuse.Body.Len())
+	}
+	// Repeat all 6 HEAD endpoints now that series cover exists (page 1 & page 1 thumb still cold!).
+	for _, p := range allSixHeadPaths {
+		w := reqOwner(http.MethodHead, p)
+		if w.Body.Len() != 0 {
+			t.Fatalf("warm-cover HEAD %s wrote %d body bytes, want 0", p, w.Body.Len())
+		}
+		if strings.HasSuffix(p, "/pages/1/thumbnail") {
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("warm-cover HEAD %s status=%d, want 404 (no page cache)", p, w.Code)
+			}
+		} else if w.Code != http.StatusOK {
+			t.Fatalf("warm-cover HEAD %s status=%d, want 200", p, w.Code)
+		}
+	}
+	f.trap.assertZeroReads(t, "book series-cover reuse + warm HEAD on all 6 endpoints")
+	if n := f.countTableWhere("book_read_progress", ""); n != 0 {
+		t.Fatalf("HEAD endpoints wrote book_read_progress: %d", n)
+	}
+	if n := f.countTableWhere("zip_indexes", ""); n != 0 {
+		t.Fatalf("series-cover reuse + HEAD populated zip_indexes: %d", n)
+	}
+
+	// 6. Trap Self-Test: disarm fail-fast and perform an explicit reader page read;
+	//    confirm the Byte-Read Trap genuinely fires (>0 hits) on real reading!
+	f.trap.disarm()
+	wRealRead := reqOwner(http.MethodGet, "/api/v1/books/book-cold/pages/1")
+	if wRealRead.Code != http.StatusOK || wRealRead.Body.Len() == 0 {
+		t.Fatalf("explicit reader GET /pages/1 failed: status=%d len=%d", wRealRead.Code, wRealRead.Body.Len())
+	}
+	if hits := f.trap.hitsFor(coldSeriesPath); hits == 0 {
+		t.Fatalf("trap self-test failed: explicit GET /pages/1 recorded 0 hits on %s", coldSeriesPath)
+	}
+}
+
+// ============================================================================
+// Suite 3: KMReader Multi-Field Sort, Dual-User Filter Isolation (complete /
+//          ageRating / readDate), PDF mediaProfile & releaseDate Sanitization
+// ============================================================================
+
+func TestThirdPartyClientKMReaderMultiSortUserFiltersPDFAndReleaseDate(t *testing.T) {
+	t.Parallel()
+	cbzBytes := makeContractCBZ(t, 2)
+	f := newThirdPartyContractFixture(t, map[string][]byte{
+		"/shelf/Alpha/Vol02.pdf": cbzBytes,
+		"/shelf/Alpha/Vol01.cbz": cbzBytes,
+		"/shelf/Beta/Vol01.cbz":  cbzBytes,
+	})
+	ctx := t.Context()
+
+	f.seedTrapWebDAVLibrary("lib-a", "AllAges Shelf A", "/shelf")
+	if err := f.store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-b", Name: "AllAges Shelf B", ProviderType: database.ProviderLocal, RootPath: filepath.Join(f.dir, "lib-b"), Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	userA, err := f.store.CreateUser(ctx, database.CreateUserInput{
+		Username: "alice", Password: thirdPartyContractPassword, AllLibraries: false, AllowedLibraryIDs: []string{"lib-a"}, AllowNSFW: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userB, err := f.store.CreateUser(ctx, database.CreateUserInput{
+		Username: "bob", Password: thirdPartyContractPassword, AllLibraries: true, AllowNSFW: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.SetUserShowNSFW(ctx, userB.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	now := "2026-01-10T00:00:00Z"
+	f.execSQL(`
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s-alpha','lib-a','c1','Alpha Tales','Alpha',2,?,?,'scan'),
+('s-beta','lib-a','c2','Beta Sketches','Beta',1,?,?,'scan'),
+('s-zero','lib-a','c3','Empty Archive','Empty',0,?,?,'scan'),
+('s-restricted','lib-b','c4','Restricted Anthology','Restricted',1,?,?,'scan')`,
+		now, now, now, now, now, now, now, now)
+
+	f.execSQL(`
+INSERT INTO series_metadata(series_id,title,title_sort,age_rating,total_book_count,is_nsfw,updated_at) VALUES
+('s-alpha','Alpha Tales','Alpha Tales',12,2,0,?),
+('s-beta','Beta Sketches','Beta Sketches',16,3,0,?),
+('s-zero','Empty Archive','Empty Archive',NULL,0,0,?),
+('s-restricted','Restricted Anthology','Restricted Anthology',18,1,1,?)`,
+		now, now, now, now)
+
+	f.execSQL(`
+INSERT INTO books(id,library_id,series_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b-alpha-pdf','lib-a','s-alpha','/Alpha/Vol02.pdf','c1','Vol 02.pdf',?,'',2,'2026-02-01T00:00:00Z','2026-02-01T00:00:00Z','scan'),
+('b-alpha-cbz','lib-a','s-alpha','/Alpha/Vol01.cbz','c1','Vol 01.cbz',?,'',1,'2026-02-03T00:00:00Z','2026-02-03T00:00:00Z','scan'),
+('b-beta-cbz','lib-a','s-beta','/Beta/Vol01.cbz','c2','Vol 01.cbz',?,'',1,'2026-02-02T00:00:00Z','2026-02-02T00:00:00Z','scan'),
+('b-rest-cbz','lib-b','s-restricted','Restricted/Vol01.cbz','c4','Vol 01.cbz',?,'',1,'2026-02-04T00:00:00Z','2026-02-04T00:00:00Z','scan')`,
+		len(cbzBytes), len(cbzBytes), len(cbzBytes), len(cbzBytes))
+
+	// Non-canonical release dates to test strict YYYY-MM-DD / null normalization.
+	f.execSQL(`
+INSERT INTO book_metadata(book_id,release_date,updated_at) VALUES
+('b-alpha-pdf','2021-07',?),
+('b-alpha-cbz','2020/02/30',?),
+('b-beta-cbz','2023',?)`, now, now, now)
+	f.execSQL(`
+INSERT INTO series_books_metadata(series_id,release_date,updated_at) VALUES
+('s-alpha','2021',?),
+('s-beta','not-a-valid-date',?)
+ON CONFLICT(series_id) DO UPDATE SET release_date=excluded.release_date`, now, now)
+
+	// Dual-user read progress:
+	// - Alice (userA) read s-alpha (b-alpha-pdf) in March 2026 (in-progress).
+	// - Bob (userB) completed s-beta (b-beta-cbz) in June 2026 AND s-alpha in July 2026.
+	f.execSQL(`
+INSERT INTO book_read_progress(user_id,book_id,series_id,page,completed,read_date,updated_at) VALUES
+(?,'b-alpha-pdf','s-alpha',4,0,'2026-03-10T08:00:00Z','2026-03-10T08:00:00Z'),
+(?,'b-beta-cbz','s-beta',20,1,'2026-06-15T12:00:00Z','2026-06-15T12:00:00Z'),
+(?,'b-alpha-cbz','s-alpha',18,1,'2026-07-20T12:00:00Z','2026-07-20T12:00:00Z')`,
+		userA.ID, userB.ID, userB.ID)
+
+	postIDsAs := func(user, endpoint, body string) []string {
+		t.Helper()
+		w := f.serve(http.MethodPost, endpoint, user, thirdPartyContractPassword, strings.NewReader(body), map[string]string{
+			"Content-Type": "application/json",
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s POST %s status=%d body=%s", user, endpoint, w.Code, w.Body.String())
+		}
+		var page struct {
+			Content []struct {
+				ID string `json:"id"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]string, len(page.Content))
+		for i, c := range page.Content {
+			out[i] = c.ID
+		}
+		return out
+	}
+
+	// 1. Multi-field sort on /api/v1/books and /api/v1/series.
+	wMultiBooks := f.serve(http.MethodGet, "/api/v1/books?sort=series,asc&sort=metadata.numberSort,asc", "alice", thirdPartyContractPassword, nil, nil)
+	if wMultiBooks.Code != http.StatusOK {
+		t.Fatalf("multi-sort /books status=%d body=%s", wMultiBooks.Code, wMultiBooks.Body.String())
+	}
+	var bookPage struct {
+		Content []struct {
+			ID string `json:"id"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(wMultiBooks.Body.Bytes(), &bookPage); err != nil {
+		t.Fatal(err)
+	}
+	gotBooks := make([]string, len(bookPage.Content))
+	for i, c := range bookPage.Content {
+		gotBooks[i] = c.ID
+	}
+	if !slices.Equal(gotBooks, []string{"b-alpha-cbz", "b-alpha-pdf", "b-beta-cbz"}) {
+		t.Fatalf("multi-sort books = %v, want [b-alpha-cbz b-alpha-pdf b-beta-cbz]", gotBooks)
+	}
+
+	wMultiSeries := f.serve(http.MethodGet, "/api/v1/series?sort=booksCount,desc&sort=metadata.titleSort,asc", "alice", thirdPartyContractPassword, nil, nil)
+	if wMultiSeries.Code != http.StatusOK {
+		t.Fatalf("multi-sort /series status=%d body=%s", wMultiSeries.Code, wMultiSeries.Body.String())
+	}
+	var serPage struct {
+		Content []struct {
+			ID string `json:"id"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(wMultiSeries.Body.Bytes(), &serPage); err != nil {
+		t.Fatal(err)
+	}
+	gotSeries := make([]string, len(serPage.Content))
+	for i, c := range serPage.Content {
+		gotSeries[i] = c.ID
+	}
+	if !slices.Equal(gotSeries, []string{"s-alpha", "s-beta", "s-zero"}) {
+		t.Fatalf("multi-sort series = %v, want [s-alpha s-beta s-zero]", gotSeries)
+	}
+
+	// 2. complete filter (anti-0==0 + per-user library/NSFW scope).
+	if got := postIDsAs("alice", "/api/v1/series/list", `{"condition":{"complete":{"isTrue":{},"isFalse":null}}}`); !slices.Equal(got, []string{"s-alpha"}) {
+		t.Fatalf("alice complete=true = %v, want [s-alpha] (excludes 0==0 s-zero and unauthorized s-restricted)", got)
+	}
+	if got := postIDsAs("bob", "/api/v1/series/list?sort=metadata.titleSort,asc", `{"condition":{"complete":{"isTrue":{}}}}`); !slices.Equal(got, []string{"s-alpha", "s-restricted"}) {
+		t.Fatalf("bob complete=true = %v, want [s-alpha s-restricted]", got)
+	}
+
+	// 3. ageRating filter + null sibling stripping + NSFW isolation.
+	if got := postIDsAs("alice", "/api/v1/series/list", `{"condition":{"ageRating":{"is":"12","isNot":null}}}`); !slices.Equal(got, []string{"s-alpha"}) {
+		t.Fatalf("alice ageRating=12 = %v, want [s-alpha]", got)
+	}
+	if got := postIDsAs("alice", "/api/v1/series/list", `{"condition":{"ageRating":{"is":"18"}}}`); len(got) != 0 {
+		t.Fatalf("alice leaked restricted ageRating=18 series: %v", got)
+	}
+	if got := postIDsAs("bob", "/api/v1/series/list", `{"condition":{"ageRating":{"is":"18"}}}`); !slices.Equal(got, []string{"s-restricted"}) {
+		t.Fatalf("bob ageRating=18 = %v, want [s-restricted]", got)
+	}
+
+	// 4. Strict dual-user isolation for readDate & readStatus on both series and books:
+	//    Bob's June/July read dates and READ completion MUST NEVER pollute Alice's queries!
+	if got := postIDsAs("alice", "/api/v1/series/list", `{"condition":{"readDate":{"after":"2026-05-01T00:00:00Z"}}}`); len(got) != 0 {
+		t.Fatalf("alice series readDate polluted by bob's progress: %v", got)
+	}
+	if got := postIDsAs("alice", "/api/v1/books/list", `{"condition":{"readDate":{"after":"2026-05-01T00:00:00Z"}}}`); len(got) != 0 {
+		t.Fatalf("alice books readDate polluted by bob's progress: %v", got)
+	}
+	if got := postIDsAs("alice", "/api/v1/books/list", `{"condition":{"readStatus":{"operator":"is","value":"READ"}}}`); len(got) != 0 {
+		t.Fatalf("alice READ books polluted by bob's completed books: %v", got)
+	}
+	if got := postIDsAs("bob", "/api/v1/series/list?sort=metadata.titleSort,asc", `{"condition":{"readDate":{"after":"2026-05-01T00:00:00Z"}}}`); !slices.Equal(got, []string{"s-alpha", "s-beta"}) {
+		t.Fatalf("bob series readDate after May 2026 = %v, want [s-alpha s-beta]", got)
+	}
+	if got := postIDsAs("alice", "/api/v1/series/list", `{"condition":{"readDate":{"before":"2026-05-01T00:00:00Z"}}}`); !slices.Equal(got, []string{"s-alpha"}) {
+		t.Fatalf("alice series readDate before May 2026 = %v, want [s-alpha]", got)
+	}
+	if got := postIDsAs("bob", "/api/v1/series/list", `{"condition":{"readDate":{"before":"2026-05-01T00:00:00Z"}}}`); len(got) != 0 {
+		t.Fatalf("bob series readDate polluted by alice's March progress: %v", got)
+	}
+
+	// 5. PDF mediaProfile == "PDF", CBZ == "DIVINA", and strict releaseDate sanitization.
+	checkBook := func(bookID, wantProfile string, wantDate any) {
+		t.Helper()
+		w := f.serve(http.MethodGet, "/api/v1/books/"+bookID, "alice", thirdPartyContractPassword, nil, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/books/%s status=%d", bookID, w.Code)
+		}
+		var dto struct {
+			Media struct {
+				MediaProfile string `json:"mediaProfile"`
+			} `json:"media"`
+			Metadata struct {
+				ReleaseDate any `json:"releaseDate"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.Media.MediaProfile != wantProfile || dto.Metadata.ReleaseDate != wantDate {
+			t.Fatalf("book %s: mediaProfile=%q (want %q), releaseDate=%#v (want %#v)",
+				bookID, dto.Media.MediaProfile, wantProfile, dto.Metadata.ReleaseDate, wantDate)
+		}
+	}
+	checkBook("b-alpha-pdf", "PDF", "2021-07-01")
+	checkBook("b-alpha-cbz", "DIVINA", nil) // "2020/02/30" invalid calendar date -> null
+	checkBook("b-beta-cbz", "DIVINA", "2023-01-01")
+
+	checkSeriesRelease := func(seriesID string, wantDate any) {
+		t.Helper()
+		w := f.serve(http.MethodGet, "/api/v1/series/"+seriesID, "alice", thirdPartyContractPassword, nil, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/series/%s status=%d", seriesID, w.Code)
+		}
+		var dto struct {
+			BooksMetadata struct {
+				ReleaseDate any `json:"releaseDate"`
+			} `json:"booksMetadata"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if dto.BooksMetadata.ReleaseDate != wantDate {
+			t.Fatalf("series %s booksMetadata.releaseDate=%#v, want %#v", seriesID, dto.BooksMetadata.ReleaseDate, wantDate)
+		}
+	}
+	checkSeriesRelease("s-alpha", "2021-01-01")
+	checkSeriesRelease("s-beta", nil)
+
+	f.trap.assertZeroReads(t, "KMReader multi-sort, filters, PDF profile, and releaseDate sanitization")
+}
+
+// ============================================================================
+// Suite 4: OPDS v1.2 + PSE & Mihon Zero-Unpack Contracts + Legacy Placeholder
+// ============================================================================
+
+func TestThirdPartyClientOPDSAndMihonZeroUnpackContracts(t *testing.T) {
+	t.Parallel()
+	cbzBytes := makeContractCBZ(t, 2)
+	const coldCBZPath = "/opds-vault/WindbellChronicle/Vol01.cbz"
+	const coldReadProbePath = "/opds-vault/WindbellChronicle/Vol02.cbz"
+	f := newThirdPartyContractFixture(t, map[string][]byte{
+		coldCBZPath:       cbzBytes,
+		coldReadProbePath: cbzBytes,
+	})
+
+	f.seedTrapWebDAVLibrary("wd-opds", "OPDS Trap Library", "/opds-vault")
+	f.seedSeriesBook("wd-opds", "ser-opds", "WindbellChronicle", "book-opds-cold", "Vol01.cbz", "/WindbellChronicle/Vol01.cbz", len(cbzBytes))
+	f.seedSeriesBook("wd-opds", "ser-opds", "WindbellChronicle", "book-opds-probe", "Vol02.cbz", "/WindbellChronicle/Vol02.cbz", len(cbzBytes))
+
+	reqAs := func(ua, target string) *httptest.ResponseRecorder {
+		return f.serve(http.MethodGet, target, "owner", thirdPartyContractPassword, nil, map[string]string{
+			"User-Agent": ua,
+		})
+	}
+
+	// 1. OPDS v1.2 legacy placeholder compatibility on coverless series & book thumbnails:
+	//    returns 200 OK legacy grey checkerboard PNG (private, no-store) with ZERO archive reads!
+	for _, thumbPath := range []string{
+		"/opds/v1.2/series/ser-opds/thumbnail",
+		"/opds/v1.2/books/book-opds-cold/thumbnail",
+		"/opds/v1.2/books/book-opds-cold/thumbnail/small",
+	} {
+		w := reqAs("KOReader/2025.04", thumbPath)
+		if w.Code != http.StatusOK ||
+			w.Header().Get("Content-Type") != "image/png" ||
+			!strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("GET %s legacy placeholder: status=%d headers=%v", thumbPath, w.Code, w.Header())
+		}
+		if !bytes.Equal(w.Body.Bytes(), f.server.placeholder) {
+			t.Fatalf("GET %s body did not match legacy OPDS checkerboard placeholder", thumbPath)
+		}
+	}
+
+	// 2. OPDS v1.2 catalog / series / cold book detail MUST NOT unpack cold archives
+	//    and MUST NOT emit non-zero pse:count (cold remote archive exposes explicit /read subsection).
+	for _, feedPath := range []string{
+		"/opds/v1.2/catalog",
+		"/opds/v1.2/series",
+		"/opds/v1.2/series/ser-opds",
+		"/opds/v1.2/books/book-opds-cold",
+	} {
+		w := reqAs("KOReader/2025.04", feedPath)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", feedPath, w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		assertValidXML(t, body)
+		if strings.Contains(body, `pse:count="`) && !strings.Contains(body, `pse:count="0"`) {
+			t.Fatalf("cold OPDS feed %s unexpectedly exposed non-zero pse:count:\n%s", feedPath, body)
+		}
+	}
+	wColdDetail := reqAs("KOReader/2025.04", "/opds/v1.2/books/book-opds-cold")
+	if !strings.Contains(wColdDetail.Body.String(), "/opds/v1.2/books/book-opds-cold/read") {
+		t.Fatalf("cold remote OPDS book detail missing /read deferred entry: %s", wColdDetail.Body.String())
+	}
+
+	// 3. Mihon Komga browse flow (libraries -> series -> books -> book detail) reports pagesCount=0 and zero byte reads.
+	for _, mihonPath := range []string{
+		"/api/v1/libraries",
+		"/api/v1/series",
+		"/api/v1/series/ser-opds/books",
+		"/api/v1/books/book-opds-cold",
+	} {
+		w := reqAs("Mihon/0.16.5", mihonPath)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Mihon GET %s status=%d body=%s", mihonPath, w.Code, w.Body.String())
+		}
+	}
+	wMihonBook := reqAs("Mihon/0.16.5", "/api/v1/books/book-opds-cold")
+	var mihonBookDTO struct {
+		Media struct {
+			PagesCount int `json:"pagesCount"`
+		} `json:"media"`
+	}
+	if err := json.Unmarshal(wMihonBook.Body.Bytes(), &mihonBookDTO); err != nil {
+		t.Fatal(err)
+	}
+	if mihonBookDTO.Media.PagesCount != 0 {
+		t.Fatalf("cold Mihon book pagesCount=%d, want 0 (no implicit unpack)", mihonBookDTO.Media.PagesCount)
+	}
+
+	// Verify Byte-Read Trap & zip_indexes are completely untouched across OPDS + Mihon cold browsing!
+	f.trap.assertZeroReads(t, "OPDS v1.2 + Mihon cold browsing and legacy thumbnails")
+	if n := f.countTableWhere("zip_indexes", ""); n != 0 {
+		t.Fatalf("OPDS/Mihon browsing populated zip_indexes: %d", n)
+	}
+
+	// 4. Explicit /read on probe volume indexes on demand (fires trap on probe path ONLY, never on cold book!).
+	f.trap.disarm()
+	wRead := reqAs("KOReader/2025.04", "/opds/v1.2/books/book-opds-probe/read")
+	if wRead.Code != http.StatusOK || !strings.Contains(wRead.Body.String(), `pse:count="2"`) {
+		t.Fatalf("explicit OPDS /read status=%d body=%s", wRead.Code, wRead.Body.String())
+	}
+	if f.trap.hitsFor(coldReadProbePath) == 0 {
+		t.Fatalf("expected explicit OPDS /read to read %s", coldReadProbePath)
+	}
+	f.trap.assertZeroPathReads(t, coldCBZPath, "adjacent cold volume remains untouched during probe /read")
+}
+
+// ============================================================================
+// Suite 5: Kobo Stateful Sync -> Idempotent DELETE 204 -> Full Resync Anti-Zombie
+//          -> Selective Collection Unblock -> Secret Token Zero-Leak Diagnostics
+// ============================================================================
+
+func TestThirdPartyClientKoboSyncDismissUnblockAndTokenRedaction(t *testing.T) {
+	t.Parallel()
+	cbzBytes := makeContractCBZ(t, 2)
+	const pathBook1 = "/kobo-vault/StarryHarbor/Vol01.cbz"
+	const pathBook2 = "/kobo-vault/CloudStation/Vol01.cbz"
+	f := newThirdPartyContractFixture(t, map[string][]byte{
+		pathBook1: cbzBytes,
+		pathBook2: cbzBytes,
+	})
+
+	f.seedTrapWebDAVLibrary("wd-kobo", "Kobo Trap Vault", "/kobo-vault")
+	f.seedSeriesBook("wd-kobo", "kser-1", "StarryHarbor", "kbook-1", "Vol01.cbz", "/StarryHarbor/Vol01.cbz", len(cbzBytes))
+	f.seedSeriesBook("wd-kobo", "kser-2", "CloudStation", "kbook-2", "Vol01.cbz", "/CloudStation/Vol01.cbz", len(cbzBytes))
+
+	ownerJSON := func(method, target string, payload any, wantStatus int) *httptest.ResponseRecorder {
+		t.Helper()
+		var body io.Reader
+		if payload != nil {
+			b, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = bytes.NewReader(b)
+		}
+		w := f.serve(method, target, "owner", thirdPartyContractPassword, body, map[string]string{
+			"Content-Type": "application/json",
+		})
+		if w.Code != wantStatus {
+			t.Fatalf("%s %s status=%d want %d body=%s", method, target, w.Code, wantStatus, w.Body.String())
+		}
+		return w
+	}
+
+	// Create primary koboSync collection containing BOTH series.
+	var col1 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(ownerJSON(http.MethodPost, "/api/v1/collections", map[string]any{
+		"name":      "Kobo Sync Primary",
+		"seriesIds": []string{"kser-1", "kser-2"},
+	}, http.StatusOK).Body.Bytes(), &col1); err != nil {
+		t.Fatal(err)
+	}
+	ownerJSON(http.MethodPatch, "/api/v1/collections/"+col1.ID, map[string]any{"koboSync": true}, http.StatusNoContent)
+
+	// Create Kobo Device A & Device B and capture Device A's raw secret token from syncUrl.
+	createDevice := func(name string) (devPath, devID, rawToken string) {
+		t.Helper()
+		var resp struct {
+			ID      string `json:"id"`
+			SyncURL string `json:"syncUrl"`
+		}
+		if err := json.Unmarshal(ownerJSON(http.MethodPost, "/admin/api/me/kobo/devices", map[string]any{
+			"name": name,
+		}, http.StatusCreated).Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(resp.SyncURL)
+		if err != nil {
+			t.Fatalf("parse syncUrl %q: %v", resp.SyncURL, err)
+		}
+		trimmed := strings.TrimPrefix(u.Path, "/kobo/")
+		tok, _, _ := strings.Cut(trimmed, "/")
+		if tok == "" {
+			t.Fatalf("failed to extract token from syncUrl %q", resp.SyncURL)
+		}
+		return u.Path, resp.ID, tok
+	}
+	devAPath, devAID, secretTokenA := createDevice("Kobo Clara A")
+	devBPath, _, _ := createDevice("Kobo Libra B")
+
+	type koboSyncEntry struct {
+		NewEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"NewEntitlement"`
+		ChangedEntitlement *struct {
+			BookEntitlement struct {
+				ID        string `json:"Id"`
+				IsRemoved bool   `json:"IsRemoved"`
+			} `json:"BookEntitlement"`
+		} `json:"ChangedEntitlement"`
+	}
+	doKoboSync := func(devPath, cursor string) ([]koboSyncEntry, string) {
+		t.Helper()
+		hdrs := map[string]string{}
+		if cursor != "" {
+			hdrs["x-kobo-synctoken"] = cursor
+		}
+		w := f.serve(http.MethodGet, devPath+"/v1/library/sync", "", "", nil, hdrs)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s/v1/library/sync status=%d body=%s", devPath, w.Code, w.Body.String())
+		}
+		var entries []koboSyncEntry
+		if err := json.Unmarshal(w.Body.Bytes(), &entries); err != nil {
+			t.Fatalf("decode sync entries: %v", err)
+		}
+		return entries, w.Header().Get("x-kobo-synctoken")
+	}
+
+	alias1 := database.KoboAliasID("comic", "kbook-1")
+	alias2 := database.KoboAliasID("comic", "kbook-2")
+
+	// 1. Initial sync delivers both books + cold HEAD /download -> ZERO unpack / ZERO queue jobs!
+	initA, tokA := doKoboSync(devAPath, "")
+	if len(initA) != 2 {
+		t.Fatalf("devA initial sync delivered %d items, want 2: %+v", len(initA), initA)
+	}
+	initB, tokB := doKoboSync(devBPath, "")
+	if len(initB) != 2 {
+		t.Fatalf("devB initial sync delivered %d items, want 2", len(initB))
+	}
+	wHeadDL := f.serve(http.MethodHead, devAPath+"/v1/books/"+alias1+"/download", "", "", nil, nil)
+	if wHeadDL.Code != http.StatusOK || wHeadDL.Body.Len() != 0 {
+		t.Fatalf("cold Kobo HEAD /download status=%d bodyLen=%d", wHeadDL.Code, wHeadDL.Body.Len())
+	}
+	f.trap.assertZeroReads(t, "Kobo initial sync + cold HEAD /download")
+	if q := f.kobo.Queue.Status(); len(q.QueuedJobs) != 0 || q.ActiveJob != nil || q.CompletedCount != 0 {
+		t.Fatalf("Kobo sync/HEAD unexpectedly enqueued conversion jobs: %+v", q)
+	}
+
+	// 2. Device-side DELETE /v1/library/{RevisionId} returns idempotent 204 even on repeated/unknown deletes.
+	for _, reqPath := range []string{
+		devAPath + "/v1/library/" + alias1,
+		devAPath + "/v1/library/" + alias1, // repeat delete -> still 204!
+		devAPath + "/v1/library/" + alias2,
+		devAPath + "/v1/library/" + alias2, // repeat delete -> still 204!
+		devAPath + "/v1/library/nonexistent-revision-id",
+	} {
+		wDel := f.serve(http.MethodDelete, reqPath, "", "", nil, nil)
+		if wDel.Code != http.StatusNoContent {
+			t.Fatalf("DELETE %s status=%d, want idempotent 204", reqPath, wDel.Code)
+		}
+	}
+
+	// Next incremental sync commits removals for both alias1 and alias2 on devA; devB is unaffected.
+	remA, tokA := doKoboSync(devAPath, tokA)
+	if len(remA) != 2 {
+		t.Fatalf("devA post-delete sync len=%d, want 2 ChangedEntitlement removals: %+v", len(remA), remA)
+	}
+	for _, e := range remA {
+		if e.ChangedEntitlement == nil || !e.ChangedEntitlement.BookEntitlement.IsRemoved {
+			t.Fatalf("expected ChangedEntitlement(IsRemoved=true), got %+v", e)
+		}
+	}
+	if deltaB, _ := doKoboSync(devBPath, tokB); len(deltaB) != 0 {
+		t.Fatalf("devB unexpectedly affected by devA deletes: %+v", deltaB)
+	}
+
+	// 3. Full re-sync anti-zombie (foreign token degrade full sync + profile change): neither dismissed book resurrects!
+	ownerJSON(http.MethodPatch, "/admin/api/me/kobo/devices/"+devAID, map[string]any{"gamma": 1.35}, http.StatusOK)
+	foreignToken := base64.StdEncoding.EncodeToString([]byte(`{"version":"1-1-0","data":{"rawKoboStoreToken":"contract-foreign-tok"}}`))
+	fullResyncA, tokA := doKoboSync(devAPath, foreignToken)
+	if len(fullResyncA) != 0 {
+		t.Fatalf("full re-sync resurrected dismissed books on devA: %+v", fullResyncA)
+	}
+	f.trap.assertZeroReads(t, "Kobo DELETE + full re-sync anti-zombie")
+
+	// 4. Adding kser-1 to a NEW collection and enabling koboSync auto-unblocks ONLY kbook-1,
+	//    leaving kbook-2 dismissed on devA without resurrection!
+	var col2 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(ownerJSON(http.MethodPost, "/api/v1/collections", map[string]any{
+		"name":      "Kobo Re-Sync Unblock Col",
+		"seriesIds": []string{"kser-1"},
+	}, http.StatusOK).Body.Bytes(), &col2); err != nil {
+		t.Fatal(err)
+	}
+	ownerJSON(http.MethodPatch, "/api/v1/collections/"+col2.ID, map[string]any{"koboSync": true}, http.StatusNoContent)
+
+	unblockA, _ := doKoboSync(devAPath, tokA)
+	if len(unblockA) != 1 || unblockA[0].NewEntitlement == nil || unblockA[0].NewEntitlement.BookEntitlement.ID != alias1 {
+		t.Fatalf("expected selective unblock of ONLY %s (leaving %s dismissed), got %+v", alias1, alias2, unblockA)
+	}
+	f.trap.assertZeroReads(t, "Kobo selective collection unblock sync")
+
+	// 5. Trigger abnormal status codes on /kobo/{secret-token}/... and strongly assert
+	//    100% ZERO raw secret-token plaintext leakage in diagnostics events, export text, and access logs!
+	const invalidSecretToken = "ContractKoboInvalidSecretToken998877"
+	abnormalCalls := []struct {
+		method     string
+		target     string
+		user       string
+		pass       string
+		body       string
+		wantStatus int
+	}{
+		{http.MethodGet, devAPath + "/v1/library/missing-book-item/metadata", "", "", "", http.StatusNotFound},
+		{http.MethodGet, devAPath + "/dictionaries/private-dict-probe", "", "", "", http.StatusNotFound},
+		{http.MethodGet, "//kobo/" + secretTokenA + "/v1/double-slash-probe", "owner", thirdPartyContractPassword, "", http.StatusNotFound},
+		{http.MethodGet, "//kobo/" + secretTokenA + "/v1/unauth-double-slash", "", "", "", http.StatusTemporaryRedirect},
+		{http.MethodPut, devAPath + "/v1/library/" + alias1 + "/state", "", "", "{malformed-json", http.StatusBadRequest},
+		{http.MethodGet, "/kobo/" + invalidSecretToken + "/v1/library/sync", "", "", "", http.StatusUnauthorized},
+	}
+	for _, call := range abnormalCalls {
+		var rdr io.Reader
+		if call.body != "" {
+			rdr = strings.NewReader(call.body)
+		}
+		w := f.serve(call.method, call.target, call.user, call.pass, rdr, map[string]string{"Content-Type": "application/json"})
+		if w.Code != call.wantStatus {
+			t.Fatalf("abnormal Kobo call %s %s status=%d, want %d", call.method, call.target, w.Code, call.wantStatus)
+		}
+	}
+
+	// Fetch diagnostics JSON API & export text endpoint through real HTTP admin routes.
+	wDiagJSON := ownerJSON(http.MethodGet, "/admin/api/diagnostics?limit=200", nil, http.StatusOK)
+	wDiagExport := f.serve(http.MethodGet, "/admin/api/diagnostics/export", "owner", thirdPartyContractPassword, nil, nil)
+	if wDiagExport.Code != http.StatusOK {
+		t.Fatalf("GET /admin/api/diagnostics/export status=%d body=%s", wDiagExport.Code, wDiagExport.Body.String())
+	}
+
+	// Verify diagnostic events were actually recorded (non-vacuous check).
+	events := f.diag.Recent(200)
+	hasKoboStatusEvent := false
+	for _, ev := range events {
+		if ev.Stage == "http_status" && strings.Contains(fmt.Sprint(ev.Meta["route"]), "/kobo/{token}") {
+			hasKoboStatusEvent = true
+			break
+		}
+	}
+	if !hasKoboStatusEvent {
+		t.Fatalf("expected recorded http_status diagnostics event with redacted /kobo/{token} route, got %+v", events)
+	}
+
+	// Strongly assert 0 plaintext token leakage across JSON diagnostics, exported text report, and slog access logs,
+	// and assert unmatched Kobo probe tails are also collapsed to /kobo/{token} in diagnostics surfaces.
+	diagSurfaces := map[string]string{
+		"diagnostics_json_api":   wDiagJSON.Body.String(),
+		"diagnostics_export_txt": wDiagExport.Body.String(),
+		"diagnostics_direct_txt": f.diag.ExportText(200),
+	}
+	allSurfaces := map[string]string{
+		"diagnostics_json_api":   diagSurfaces["diagnostics_json_api"],
+		"diagnostics_export_txt": diagSurfaces["diagnostics_export_txt"],
+		"diagnostics_direct_txt": diagSurfaces["diagnostics_direct_txt"],
+		"server_access_logs":     f.logBuf.String(),
+	}
+	for surface, content := range allSurfaces {
+		for _, tok := range []string{secretTokenA, invalidSecretToken} {
+			if strings.Contains(content, tok) {
+				t.Fatalf("PRIVACY LEAK in %s: found raw Kobo secret token %q\n--- payload ---\n%s", surface, tok, content)
+			}
+		}
+	}
+	for surface, content := range diagSurfaces {
+		for _, tail := range []string{"private-dict-probe", "double-slash-probe"} {
+			if strings.Contains(content, tail) {
+				t.Fatalf("DIAGNOSTICS ROUTE REDACTION LEAK in %s: found raw unmatched tail %q\n--- payload ---\n%s", surface, tail, content)
+			}
+		}
+	}
+}

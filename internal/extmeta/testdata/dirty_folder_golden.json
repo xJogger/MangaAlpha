@@ -1,0 +1,1936 @@
+{
+  "schemaVersion": "wp6-dirty-corpus-golden-v1",
+  "description": "100% fictional all-ages dirty folder golden corpus for ScrapeEngine v2 x gallery_v1 x Bangumi end-to-end regression testing (8 high-risk categories, 112 cases).",
+  "galleryFixtures": [
+    {
+      "gid": 1001,
+      "token": "tok1001",
+      "title": "[Seisado (Aozora)] Star Sea: Dawn Observation Log [Chinese] [Digital]",
+      "titleJpn": "[星砂堂 (青空)] 星海: 黎明观测记录 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.6,
+      "tags": ["group:seisado", "artist:aozora", "language:chinese"]
+    },
+    {
+      "gid": 1002,
+      "token": "tok1002",
+      "title": "Star Sea [Digital]",
+      "titleJpn": "星海 [DL版]",
+      "category": "Non-H",
+      "rating": 4.95
+    },
+    {
+      "gid": 1011,
+      "token": "tok1011",
+      "title": "[CloudSail Workshop (Shiraishi)] Clear Sky: Windbell Valley Travelogue [Digital]",
+      "titleJpn": "[云帆工房 (白石)] 晴空: 风铃谷游记 [DL版]",
+      "category": "Non-H",
+      "rating": 4.55,
+      "tags": ["group:cloudsail workshop", "artist:shiraishi"]
+    },
+    {
+      "gid": 1012,
+      "token": "tok1012",
+      "title": "Clear Sky [Digital]",
+      "titleJpn": "晴空 [DL版]",
+      "category": "Non-H",
+      "rating": 4.92
+    },
+    {
+      "gid": 1013,
+      "token": "tok1013",
+      "title": "Lone Lantern [Digital]",
+      "titleJpn": "孤灯 [DL版]",
+      "category": "Non-H",
+      "rating": 4.9
+    },
+    {
+      "gid": 1014,
+      "token": "tok1014",
+      "title": "Long Night [Digital]",
+      "titleJpn": "长夜 [DL版]",
+      "category": "Non-H",
+      "rating": 4.88
+    },
+    {
+      "gid": 2001,
+      "token": "tok2001",
+      "title": "[Ruri Pavilion (Akizuki)] Clocktower of the Glass Greenhouse [Chinese] [Digital]",
+      "titleJpn": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.7,
+      "tags": ["group:ruri pavilion", "artist:akizuki", "language:chinese"]
+    },
+    {
+      "gid": 2002,
+      "token": "tok2002",
+      "title": "[Windbell Circle (Hayashibara)] Paper Plane and Old Lighthouse [Digital]",
+      "titleJpn": "[风铃社 (林原)] 纸飞机与旧灯塔 [DL版]",
+      "category": "Non-H",
+      "rating": 4.65,
+      "tags": ["group:windbell circle", "artist:hayashibara"]
+    },
+    {
+      "gid": 2003,
+      "token": "tok2003",
+      "title": "[Birch House (Toyama)] Spring, Summer [Digital]",
+      "titleJpn": "[白桦轩 (远山)] 春、夏 [DL版]",
+      "category": "Non-H",
+      "rating": 4.6,
+      "tags": ["group:birch house", "artist:toyama"]
+    },
+    {
+      "gid": 2004,
+      "token": "tok2004",
+      "title": "[Birch House (Toyama)] Letters of Autumn and Winter [Digital]",
+      "titleJpn": "[白桦轩 (远山)] 秋、冬的信笺 [DL版]",
+      "category": "Non-H",
+      "rating": 4.62,
+      "tags": ["group:birch house", "artist:toyama"]
+    },
+    {
+      "gid": 2005,
+      "token": "tok2005",
+      "title": "Japanese Language Guide [Digital]",
+      "titleJpn": "日本語 [DL版]",
+      "category": "Non-H",
+      "rating": 4.98
+    },
+    {
+      "gid": 2006,
+      "token": "tok2006",
+      "title": "Chinese Language Guide [Digital]",
+      "titleJpn": "中国語 [DL版]",
+      "category": "Non-H",
+      "rating": 4.97
+    },
+    {
+      "gid": 3001,
+      "token": "tok3001",
+      "title": "[BlueSky Sketch (Asagiri)] Daylight Airway [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 白昼航线 [DL版]",
+      "category": "Non-H",
+      "rating": 4.6,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3002,
+      "token": "tok3002",
+      "title": "[BlueSky Sketch (Asagiri)] Torn Page Chronicle [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 残页记录 [DL版]",
+      "category": "Non-H",
+      "rating": 4.62,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3003,
+      "token": "tok3003",
+      "title": "[BlueSky Sketch (Asagiri)] Breeze Bookshop [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 微风书店 [DL版]",
+      "category": "Non-H",
+      "rating": 4.64,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3004,
+      "token": "tok3004",
+      "title": "[BlueSky Sketch (Asagiri)] Daylight Airway (Part 1) [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 白昼航线 (前篇) [DL版]",
+      "category": "Non-H",
+      "rating": 4.5,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3005,
+      "token": "tok3005",
+      "title": "[BlueSky Sketch (Asagiri)] Rainy Season Tram (Part 2) [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 雨季电车 (后篇) [DL版]",
+      "category": "Non-H",
+      "rating": 4.55,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3006,
+      "token": "tok3006",
+      "title": "[BlueSky Sketch (Asagiri)] Ginkgo Avenue Tale (Vol.1) [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 银杏大道物语 (上卷) [DL版]",
+      "category": "Non-H",
+      "rating": 4.66,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3007,
+      "token": "tok3007",
+      "title": "[BlueSky Sketch (Asagiri)] Sea Breeze Platform (Special) [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 海风站台 (特别篇) [DL版]",
+      "category": "Non-H",
+      "rating": 4.68,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3008,
+      "token": "tok3008",
+      "title": "[BlueSky Sketch (Asagiri)] Paper Lantern Festival [Digital]",
+      "titleJpn": "[青空绘社 (朝雾)] 纸灯笼祭典 [DL版]",
+      "category": "Non-H",
+      "rating": 4.61,
+      "tags": ["group:bluesky sketch", "artist:asagiri"]
+    },
+    {
+      "gid": 3010,
+      "token": "tok3010",
+      "title": "Moonlight Distractor [Digital]",
+      "titleJpn": "月夜 [DL版]",
+      "category": "Non-H",
+      "rating": 4.99
+    },
+    {
+      "gid": 4001,
+      "token": "tok4001",
+      "title": "[Seisado (Akari)] Evening Lighthouse | 夕暮灯塔 [Digital]",
+      "titleJpn": "[星砂堂 (Akari)] 夕暮灯塔 [DL版]",
+      "category": "Non-H",
+      "rating": 4.72,
+      "tags": ["group:seisado", "artist:akari"]
+    },
+    {
+      "gid": 4002,
+      "token": "tok4002",
+      "title": "[Circle Komorebi (Wakura)] Morning Mist Forest Tale | 晨雾森林物语 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.7,
+      "tags": ["group:circle komorebi", "artist:wakura"]
+    },
+    {
+      "gid": 4003,
+      "token": "tok4003",
+      "title": "[Natsu Studio (Sakura Haruka)] Summer Railway Notebook | 夏日铁道手账 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.74,
+      "tags": ["group:natsu studio", "artist:sakura haruka"]
+    },
+    {
+      "gid": 4004,
+      "token": "tok4004",
+      "title": "[Green Mill (Midorikawa)] Silver Windmill Town | 银色风车镇 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.71,
+      "tags": ["group:green mill", "artist:midorikawa"]
+    },
+    {
+      "gid": 4005,
+      "token": "tok4005",
+      "title": "[朝露会] 午后茶会笔记 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.76,
+      "tags": ["group:morning dew", "artist:sora yuki"]
+    },
+    {
+      "gid": 4006,
+      "token": "tok4006",
+      "title": "[Sakura Yui] 星光素描本 [English]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.5,
+      "tags": ["artist:sakura yui"]
+    },
+    {
+      "gid": 4007,
+      "token": "tok4007",
+      "title": "[さくら ゆい] 星光素描本 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.82,
+      "tags": ["artist:sakura yui"]
+    },
+    {
+      "gid": 4008,
+      "token": "tok4008",
+      "title": "[Takahashi Kenzo] 落日坡道 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.68,
+      "tags": ["artist:takahashi kenzo"]
+    },
+    {
+      "gid": 4009,
+      "token": "tok4009",
+      "title": "[Circle Petal (Saku)] 落樱石阶 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.67,
+      "tags": ["group:circle petal", "artist:saku"]
+    },
+    {
+      "gid": 4010,
+      "token": "tok4010",
+      "title": "[共享圆环社 (画师乙)] 双星观测日志 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.69,
+      "tags": ["group:shared ring", "artist:artist two"]
+    },
+    {
+      "gid": 4011,
+      "token": "tok4011",
+      "title": "[Kurokawa Tsubasa] 蓝鲸港口 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.73,
+      "tags": ["artist:kurokawa tsubasa"]
+    },
+    {
+      "gid": 5001,
+      "token": "tok5001",
+      "title": "(C103) [Seisado (Aozora)] Star Dome Voyage [Chinese]",
+      "titleJpn": "(C103) [星砂堂 (青空)] 星穹远航录 [中国翻訳]",
+      "category": "Non-H",
+      "rating": 4.7,
+      "tags": ["group:seisado", "artist:aozora", "language:chinese"]
+    },
+    {
+      "gid": 5002,
+      "token": "tok5002",
+      "title": "(C104) [Seisado (Aozora)] Faint Light Clockshop [Digital]",
+      "titleJpn": "(C104) [星砂堂 (青空)] 微光钟表店 [DL版]",
+      "category": "Non-H",
+      "rating": 4.72,
+      "tags": ["group:seisado", "artist:aozora"]
+    },
+    {
+      "gid": 5003,
+      "token": "tok5003",
+      "title": "(COMITIA148) [Windbell Circle (Hayashibara)] Cat of Windbell Hill [Digital]",
+      "titleJpn": "(COMITIA148) [风铃社 (林原)] 风铃山丘的猫 [DL版]",
+      "category": "Non-H",
+      "rating": 4.71,
+      "tags": ["group:windbell circle", "artist:hayashibara"]
+    },
+    {
+      "gid": 5004,
+      "token": "tok5004",
+      "title": "(Reitaisai 21) [Ruri Pavilion] Train on the Glass Sea [Chinese]",
+      "titleJpn": "(例大祭21) [琉璃亭] 玻璃海的列车 [中国語]",
+      "category": "Non-H",
+      "rating": 4.69,
+      "tags": ["group:ruri pavilion", "language:chinese"]
+    },
+    {
+      "gid": 5005,
+      "token": "tok5005",
+      "title": "[DLsite] [CloudSail Workshop] Star Dome Voyage Doujinshi [Digital]",
+      "titleJpn": "[DLsite] [云帆工房] 星穹远航录 同人志 [DL版]",
+      "category": "Non-H",
+      "rating": 4.66,
+      "tags": ["group:cloudsail workshop"]
+    },
+    {
+      "gid": 5006,
+      "token": "tok5006",
+      "title": "(CWT65) [Birch House] Daylight Observatory Fanbook [Digital]",
+      "titleJpn": "(CWT65) [白桦轩] 白昼天文台 同人本 [DL版]",
+      "category": "Non-H",
+      "rating": 4.65,
+      "tags": ["group:birch house"]
+    },
+    {
+      "gid": 6001,
+      "token": "tok6001",
+      "title": "COMIC SOLARIS 2024-07 [Digital]",
+      "titleJpn": "",
+      "category": "Non-H",
+      "rating": 4.8,
+      "tags": ["other:magazine", "artist:m1", "artist:m2", "artist:m3", "artist:m4"]
+    },
+    {
+      "gid": 6002,
+      "token": "tok6002",
+      "title": "",
+      "titleJpn": "COMIC SOLARIS 2024年9月号 [DL版]",
+      "category": "Non-H",
+      "rating": 4.82,
+      "tags": ["other:magazine", "artist:m1", "artist:m2", "artist:m3", "artist:m4"]
+    },
+    {
+      "gid": 6003,
+      "token": "tok6003",
+      "title": "COMIC AURORA #80 [Digital]",
+      "titleJpn": "COMIC AURORA #80 [DL版]",
+      "category": "Non-H",
+      "rating": 4.95,
+      "tags": ["other:anthology", "artist:a1", "artist:a2", "artist:a3", "artist:a4", "artist:a5"]
+    },
+    {
+      "gid": 6004,
+      "token": "tok6004",
+      "title": "COMIC AURORA #81 [Digital]",
+      "titleJpn": "COMIC AURORA #81 [DL版]",
+      "category": "Non-H",
+      "rating": 4.94,
+      "tags": ["other:anthology", "artist:a1", "artist:a2", "artist:a3", "artist:a4", "artist:a5"]
+    },
+    {
+      "gid": 6005,
+      "token": "tok6005",
+      "title": "MAGAZINE VEGA Vol.12 [Digital]",
+      "titleJpn": "MAGAZINE VEGA Vol.12 [DL版]",
+      "category": "Non-H",
+      "rating": 4.86,
+      "tags": ["other:magazine", "artist:v1", "artist:v2", "artist:v3", "artist:v4"]
+    },
+    {
+      "gid": 6006,
+      "token": "tok6006",
+      "title": "MAGAZINE VEGA Vol.13 [Digital]",
+      "titleJpn": "MAGAZINE VEGA Vol.13 [DL版]",
+      "category": "Non-H",
+      "rating": 4.87,
+      "tags": ["other:magazine", "artist:v1", "artist:v2", "artist:v3", "artist:v4"]
+    },
+    {
+      "gid": 6007,
+      "token": "tok6007",
+      "title": "[Morita Natsu] Sunny Cafe Diary (COMIC AURORA #80) [Chinese]",
+      "titleJpn": "[森田夏] 晴空咖啡馆日记 (COMIC AURORA #80) [清风汉化组]",
+      "category": "Non-H",
+      "rating": 4.4,
+      "tags": ["artist:morita natsu", "language:chinese"]
+    },
+    {
+      "gid": 6008,
+      "token": "tok6008",
+      "title": "[Morita Natsu] Sunny Cafe Diary [Chinese]",
+      "titleJpn": "[森田夏] 晴空咖啡馆日记 [清风汉化组]",
+      "category": "Non-H",
+      "rating": 4.85,
+      "tags": ["artist:morita natsu", "language:chinese"]
+    },
+    {
+      "gid": 7001,
+      "token": "tok7001",
+      "title": "[WinterCherry (Morita)] Cedar Postcard [Chinese] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 雪松明信片 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.9,
+      "expunged": 1
+    },
+    {
+      "gid": 7002,
+      "token": "tok7002",
+      "title": "[WinterCherry (Morita)] Cedar Postcard [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 雪松明信片 [DL版]",
+      "category": "Non-H",
+      "rating": 4.6
+    },
+    {
+      "gid": 7003,
+      "token": "tok7003",
+      "title": "[WinterCherry (Morita)] Maple Bridge Walk [Chinese] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 枫桥漫步 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.92,
+      "removed": 1
+    },
+    {
+      "gid": 7004,
+      "token": "tok7004",
+      "title": "[WinterCherry (Morita)] Maple Bridge Walk [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 枫桥漫步 [DL版]",
+      "category": "Non-H",
+      "rating": 4.58
+    },
+    {
+      "gid": 7005,
+      "token": "tok7005",
+      "title": "[WinterCherry (Morita)] Harbor Clockwork [Chinese] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 港湾发条 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.91,
+      "replaced": 1
+    },
+    {
+      "gid": 7006,
+      "token": "tok7006",
+      "title": "[WinterCherry (Morita)] Harbor Clockwork [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 港湾发条 [DL版]",
+      "category": "Non-H",
+      "rating": 4.62
+    },
+    {
+      "gid": 7007,
+      "token": "tok7007",
+      "title": "[RivalStudio (OtherCreator)] Autumn Orchard [Digital]",
+      "titleJpn": "[对立社 (他作者)] 秋日果园 [DL版]",
+      "category": "Non-H",
+      "rating": 4.95,
+      "expunged": 1
+    },
+    {
+      "gid": 7008,
+      "token": "tok7008",
+      "title": "[WinterCherry (Morita)] Autumn Orchard [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 秋日果园 [DL版]",
+      "category": "Non-H",
+      "rating": 4.64
+    },
+    {
+      "gid": 7009,
+      "token": "tok7009",
+      "title": "[RemovedStudio] Dawn Meadow [Digital]",
+      "titleJpn": "[旧社团] 晨曦草甸 [DL版]",
+      "category": "Non-H",
+      "rating": 4.93,
+      "removed": 1
+    },
+    {
+      "gid": 7010,
+      "token": "tok7010",
+      "title": "[WinterCherry (Morita)] Dawn Meadow [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 晨曦草甸 [DL版]",
+      "category": "Non-H",
+      "rating": 4.61
+    },
+    {
+      "gid": 7011,
+      "token": "tok7011",
+      "title": "COMIC PRISM 2023-05 [Chinese] [Digital]",
+      "titleJpn": "COMIC PRISM 2023年5月号 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.96,
+      "expunged": 1
+    },
+    {
+      "gid": 7012,
+      "token": "tok7012",
+      "title": "COMIC PRISM 2023-05 [Digital]",
+      "titleJpn": "COMIC PRISM 2023年5月号 [DL版]",
+      "category": "Non-H",
+      "rating": 4.55
+    },
+    {
+      "gid": 7013,
+      "token": "tok7013",
+      "title": "[WinterCherry (Morita)] Pine Cone Letters [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 松果来信 [DL版]",
+      "category": "Non-H",
+      "rating": 4.99,
+      "expunged": 1
+    },
+    {
+      "gid": 7014,
+      "token": "tok7014",
+      "title": "[WinterCherry (Morita)] Pine Cone Letters [English]",
+      "titleJpn": "[冬樱社 (森田)] 松果来信 [英文版]",
+      "category": "Non-H",
+      "rating": 4.1
+    },
+    {
+      "gid": 7015,
+      "token": "tok7015",
+      "title": "[WinterCherry (Morita)] Moonlit Pier [Chinese] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 月色栈桥 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.97,
+      "expunged": 1
+    },
+    {
+      "gid": 7016,
+      "token": "tok7016",
+      "title": "[WinterCherry (Morita)] Moonlit Pier [Revised] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 月色栈桥 [修订版] [DL版]",
+      "category": "Non-H",
+      "rating": 4.94,
+      "removed": 1
+    },
+    {
+      "gid": 7017,
+      "token": "tok7017",
+      "title": "[WinterCherry (Morita)] Moonlit Pier [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 月色栈桥 [DL版]",
+      "category": "Non-H",
+      "rating": 4.5
+    },
+    {
+      "gid": 7018,
+      "token": "tok7018",
+      "title": "[WinterCherry (Morita)] Cloud Library v1 [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 云端图书馆 [DL版]",
+      "category": "Non-H",
+      "rating": 4.88,
+      "replaced": 1,
+      "rootGid": 7018
+    },
+    {
+      "gid": 7019,
+      "token": "tok7019",
+      "title": "[WinterCherry (Morita)] Cloud Library v2 [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 云端图书馆 [DL版]",
+      "category": "Non-H",
+      "rating": 4.75,
+      "rootGid": 7018
+    },
+    {
+      "gid": 7020,
+      "token": "tok7020",
+      "title": "[WinterCherry (Morita)] River Lantern Sketch [Chinese] [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 河灯素描 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.92,
+      "expunged": 1
+    },
+    {
+      "gid": 7021,
+      "token": "tok7021",
+      "title": "[WinterCherry (Morita)] River Lantern Sketch [Chinese]",
+      "titleJpn": "[冬樱社 (森田)] 河灯素描 [中国翻訳]",
+      "category": "Non-H",
+      "rating": 4.7
+    },
+    {
+      "gid": 7022,
+      "token": "tok7022",
+      "title": "[WinterCherry (Morita)] Frost Courtyard [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 霜降庭院 [DL版]",
+      "category": "Non-H",
+      "rating": 4.85,
+      "expunged": 1
+    },
+    {
+      "gid": 7023,
+      "token": "tok7023",
+      "title": "[WinterCherry (Morita)] Morning Dew Conservatory [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 晨露花房 [DL版]",
+      "category": "Non-H",
+      "rating": 4.84,
+      "removed": 1
+    },
+    {
+      "gid": 7024,
+      "token": "tok7024",
+      "title": "[WinterCherry (Morita)] Old Watchmaker Shop [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 旧钟表行 [DL版]",
+      "category": "Non-H",
+      "rating": 4.83,
+      "replaced": 1
+    },
+    {
+      "gid": 7025,
+      "token": "tok7025",
+      "title": "[WinterCherry (Morita)] Cedar Station v1 [Digital]",
+      "titleJpn": "[冬樱社 (森田)] 雪松车站 [DL版]",
+      "category": "Non-H",
+      "rating": 4.9,
+      "expunged": 1
+    },
+    {
+      "gid": 7026,
+      "token": "tok7026",
+      "title": "[WinterCherry (Morita)] Cedar Station v2 [Chinese]",
+      "titleJpn": "[冬樱社 (森田)] 雪松车站 [中国翻訳]",
+      "category": "Non-H",
+      "rating": 4.8,
+      "removed": 1
+    },
+    {
+      "gid": 8001,
+      "token": "tok8001",
+      "title": "[StarRiver Teahouse (Aozora)] Midnight Bakery [Chinese] [Digital]",
+      "titleJpn": "[星河茶屋 (青空)] 午夜面包房 [中国翻訳] [DL版]",
+      "category": "Non-H",
+      "rating": 4.72,
+      "tags": ["group:starriver teahouse", "artist:aozora"]
+    },
+    {
+      "gid": 8002,
+      "token": "tok8002",
+      "title": "[StarRiver Teahouse (Aozora)] Cloud Stargazing Deck (Part 1) [Digital]",
+      "titleJpn": "[星河茶屋 (青空)] 云端观星台 (前篇) [DL版]",
+      "category": "Non-H",
+      "rating": 4.71,
+      "tags": ["group:starriver teahouse", "artist:aozora"]
+    },
+    {
+      "gid": 8003,
+      "token": "tok8003",
+      "title": "[StarRiver Teahouse (Aozora)] Interstellar Train: Platform Zero [Digital]",
+      "titleJpn": "[星河茶屋 (青空)] 星际列车: 第零站台 [DL版]",
+      "category": "Non-H",
+      "rating": 4.75,
+      "tags": ["group:starriver teahouse", "artist:aozora"]
+    },
+    {
+      "gid": 8004,
+      "token": "tok8004",
+      "title": "[StarRiver Teahouse (Aozora)] Will It Rain Today? [Digital]",
+      "titleJpn": "[星河茶屋 (青空)] 今天也会下雨吗? [DL版]",
+      "category": "Non-H",
+      "rating": 4.74,
+      "tags": ["group:starriver teahouse", "artist:aozora"]
+    },
+    {
+      "gid": 8005,
+      "token": "tok8005",
+      "title": "[StarRiver Teahouse (Aozora)] Clocktower Mystery: Room 12 [Digital]",
+      "titleJpn": "[星河茶屋 (青空)] 钟楼奇谭: 第12号房间 [DL版]",
+      "category": "Non-H",
+      "rating": 4.73,
+      "tags": ["group:starriver teahouse", "artist:aozora"]
+    },
+    {
+      "gid": 8006,
+      "token": "tok8006",
+      "title": "[Emerald Feather] Starlight Station | 星光车站 [Digital]",
+      "titleJpn": "[翠羽工房] Starlight Station | 星光车站 [DL版]",
+      "category": "Non-H",
+      "rating": 4.77,
+      "tags": ["group:emerald feather"]
+    },
+    {
+      "gid": 8007,
+      "token": "tok8007",
+      "title": "[Emerald Feather] Morning Harbor | 晨曦港口 [Digital]",
+      "titleJpn": "[翠羽工房] Morning Harbor | 晨曦港口 [DL版]",
+      "category": "Non-H",
+      "rating": 4.78,
+      "tags": ["group:emerald feather"]
+    },
+    {
+      "gid": 8008,
+      "token": "tok8008",
+      "title": "[Horizon Studio] Starlight | 星光 [Digital]",
+      "titleJpn": "[地平线社] Starlight | 星光 [DL版]",
+      "category": "Non-H",
+      "rating": 4.76,
+      "tags": ["group:horizon studio"]
+    },
+    {
+      "gid": 8011,
+      "token": "tok8011",
+      "title": "[Circle One (Artist One)] Promise of Windmill Hill [Digital]",
+      "titleJpn": "[东麓社 (画师一)] 风车山的约定 [DL版]",
+      "category": "Non-H",
+      "rating": 4.7,
+      "tags": ["group:circle one", "artist:artist one"]
+    },
+    {
+      "gid": 8012,
+      "token": "tok8012",
+      "title": "[Circle Two (Artist Two)] Promise of Windmill Hill [Digital]",
+      "titleJpn": "[西坡社 (画师二)] 风车山的约定 [DL版]",
+      "category": "Non-H",
+      "rating": 4.7,
+      "tags": ["group:circle two", "artist:artist two"]
+    },
+    {
+      "gid": 8013,
+      "token": "tok8013",
+      "title": "[SharedStar (Creator Alpha)] Blue Sky Post Office [Digital]",
+      "titleJpn": "[共享星社 (作者一)] 蓝天邮局 [DL版]",
+      "category": "Non-H",
+      "rating": 4.68,
+      "tags": ["group:sharedstar", "artist:creator alpha"]
+    },
+    {
+      "gid": 8014,
+      "token": "tok8014",
+      "title": "[SharedStar (Creator Beta)] Blue Sky Post Office [Digital]",
+      "titleJpn": "[共享星社 (作者二)] 蓝天邮局 [DL版]",
+      "category": "Non-H",
+      "rating": 4.68,
+      "tags": ["group:sharedstar", "artist:creator beta"]
+    },
+    {
+      "gid": 8015,
+      "token": "tok8015",
+      "title": "[NorthTower Circle] Tower of Dawn [Digital]",
+      "titleJpn": "[北塔社] 黎明之塔 [DL版]",
+      "category": "Non-H",
+      "rating": 4.66
+    },
+    {
+      "gid": 8016,
+      "token": "tok8016",
+      "title": "[SouthBridge Circle] Bridge of Dusk [Digital]",
+      "titleJpn": "[南桥社] 暮色之桥 [DL版]",
+      "category": "Non-H",
+      "rating": 4.66
+    },
+    {
+      "gid": 8017,
+      "token": "tok8017",
+      "title": "[EastSea (Hoshino)] Long Afternoon at the Seaside Old Bookshop [Digital]",
+      "titleJpn": "[东海社 (星野)] 夏末海滨旧书店的漫长午后故事 [DL版]",
+      "category": "Non-H",
+      "rating": 4.71
+    },
+    {
+      "gid": 8018,
+      "token": "tok8018",
+      "title": "[WestWind (Tsukishima)] Long Afternoon at the Seaside Old Bookshop [Digital]",
+      "titleJpn": "[西风社 (月岛)] 夏末海滨旧书店的漫长午后故事 [DL版]",
+      "category": "Non-H",
+      "rating": 4.71
+    }
+  ],
+  "bangumiFixtures": [
+    {
+      "id": 51001,
+      "name": "星穹の航海記",
+      "nameCn": "星穹远航录",
+      "platform": 1001,
+      "series": true,
+      "score": 8.4,
+      "rank": 180,
+      "author": "青空健一",
+      "publisher": "星辉出版社",
+      "volumes": 12
+    },
+    {
+      "id": 51002,
+      "name": "微光時計店",
+      "nameCn": "微光钟表店",
+      "platform": 1001,
+      "series": true,
+      "score": 8.2,
+      "rank": 260,
+      "author": "白石悠",
+      "publisher": "朝霞书店",
+      "volumes": 8
+    },
+    {
+      "id": 51003,
+      "name": "風鈴の丘の猫",
+      "nameCn": "风铃山丘的猫",
+      "platform": 1001,
+      "series": true,
+      "score": 8.1,
+      "rank": 310,
+      "author": "林原真",
+      "publisher": "风笛出版",
+      "volumes": 6
+    },
+    {
+      "id": 51004,
+      "name": "硝子海の列車",
+      "nameCn": "玻璃海的列车",
+      "platform": 1001,
+      "series": true,
+      "score": 8.3,
+      "rank": 220,
+      "author": "秋月遥",
+      "publisher": "星辉出版社",
+      "volumes": 10
+    },
+    {
+      "id": 51005,
+      "name": "白昼天文台",
+      "nameCn": "白昼天文台",
+      "platform": 1001,
+      "series": true,
+      "score": 8.0,
+      "rank": 410,
+      "author": "远山明",
+      "publisher": "白桦文库",
+      "volumes": 5
+    },
+    {
+      "id": 51006,
+      "name": "冬桜旅館",
+      "nameCn": "冬樱旅舍",
+      "platform": 1001,
+      "series": true,
+      "score": 7.9,
+      "rank": 520,
+      "author": "森田夏",
+      "publisher": "朝霞书店",
+      "volumes": 7
+    }
+  ],
+  "cases": [
+    {
+      "id": "cat1-01",
+      "category": "subtitle_short_prefix_interference",
+      "description": "ASCII colon subtitle with author/circle beats authorless high-rating short prefix entry",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海: 黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-02",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Fullwidth colon subtitle with Chinese marker beats short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海：黎明观测记录 [中国翻訳] [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-03",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Hyphen subtitle separator isolates prefix fragment from primaryCoreKeys",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海 - 黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-04",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Slash subtitle separator isolates prefix fragment from primaryCoreKeys",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海 / 黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-05",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Em-dash subtitle separator beats short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海 — 黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-06",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Box-drawing horizontal bar subtitle separator beats short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海 ─ 黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-07",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Underscore subtitle separator beats short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海_黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-08",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Tilde subtitle separator beats short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 星海~黎明观测记录 [DL版]",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-09",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Unbracketed bare colon title keeps full primary core and avoids short prefix veto",
+      "pipeline": "gallery_v1",
+      "folderName": "星海: 黎明观测记录",
+      "expectedGid": "1001",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-10",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Second fictional series colon subtitle beats authorless short prefix distractor",
+      "pipeline": "gallery_v1",
+      "folderName": "[云帆工房 (白石)] 晴空: 风铃谷游记 [DL版]",
+      "expectedGid": "1011",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-11",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Second fictional series hyphen subtitle with multi-lang suffix",
+      "pipeline": "gallery_v1",
+      "folderName": "[云帆工房 (白石)] 晴空 - 风铃谷游记 [中文] [DL版]",
+      "expectedGid": "1011",
+      "expectedReason": "primary_core_beats_short_prefix"
+    },
+    {
+      "id": "cat1-12",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Generic subfolder fallback resolves colon-subtitle parent without short prefix veto",
+      "pipeline": "gallery_v1",
+      "folderName": "单行本",
+      "relativePath": "全年龄库/[星砂堂 (青空)] 星海: 黎明观测记录 [DL版]/单行本",
+      "expectedGid": "1001",
+      "expectedReason": "subfolder_fallback_primary_core"
+    },
+    {
+      "id": "cat1-13",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Negative guard: absent full colon subtitle must not false-bind to short prefix entry",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (青空)] 孤灯: 未收录的冬季篇章 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "absent_full_title_rejects_short_prefix"
+    },
+    {
+      "id": "cat1-14",
+      "category": "subtitle_short_prefix_interference",
+      "description": "Negative guard: absent full hyphen subtitle must not false-bind to short prefix entry",
+      "pipeline": "gallery_v1",
+      "folderName": "[云帆工房 (白石)] 长夜 - 不存在的远航 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "absent_full_title_rejects_short_prefix"
+    },
+
+    {
+      "id": "cat2-01",
+      "category": "multilang_comma_noise_tags",
+      "description": "Ideographic comma multilingual tag [中国語、日本語] plus [DL版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [中国語、日本語] [DL版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-02",
+      "category": "multilang_comma_noise_tags",
+      "description": "Simplified Chinese ideographic comma [日语、英语] plus [电子版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [日语、英语] [电子版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-03",
+      "category": "multilang_comma_noise_tags",
+      "description": "Slash separated [中文/日文] plus [全彩版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [中文/日文] [全彩版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-04",
+      "category": "multilang_comma_noise_tags",
+      "description": "ASCII comma and slash mixed edition [Chinese, Japanese / Digital]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [Chinese, Japanese / Digital]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-05",
+      "category": "multilang_comma_noise_tags",
+      "description": "Middle-dot multilingual tag [繁中・日文] plus [DL版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [繁中・日文] [DL版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-06",
+      "category": "multilang_comma_noise_tags",
+      "description": "Fullwidth comma multilingual tag [简中，英文] plus [修订版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [简中，英文] [修订版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-07",
+      "category": "multilang_comma_noise_tags",
+      "description": "Korean and Japanese multilingual tag [韩语、日语] plus [DL版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[琉璃亭 (秋月)] 玻璃温室的时钟塔 [韩语、日语] [DL版]",
+      "expectedGid": "2001",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-08",
+      "category": "multilang_comma_noise_tags",
+      "description": "Tri-language ideographic comma tag [中文、英语、韩文]",
+      "pipeline": "gallery_v1",
+      "folderName": "[风铃社 (林原)] 纸飞机与旧灯塔 [中文、英语、韩文] [DL版]",
+      "expectedGid": "2002",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-09",
+      "category": "multilang_comma_noise_tags",
+      "description": "Fullwidth slash tri-language tag [中国語／日本語／英語] [彩色版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[风铃社 (林原)] 纸飞机与旧灯塔 [中国語／日本語／英語] [彩色版]",
+      "expectedGid": "2002",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-10",
+      "category": "multilang_comma_noise_tags",
+      "description": "Latin middle-dot multilingual tag [Chinese · Japanese] [Digital] [Colorized]",
+      "pipeline": "gallery_v1",
+      "folderName": "[风铃社 (林原)] 纸飞机与旧灯塔 [Chinese · Japanese] [Digital] [Colorized]",
+      "expectedGid": "2002",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-11",
+      "category": "multilang_comma_noise_tags",
+      "description": "Simplified Chinese language combo [日文、英文] plus [改订版]",
+      "pipeline": "gallery_v1",
+      "folderName": "[风铃社 (林原)] 纸飞机与旧灯塔 [日文、英文] [改订版]",
+      "expectedGid": "2002",
+      "expectedReason": "multilang_noise_stripped"
+    },
+    {
+      "id": "cat2-12",
+      "category": "multilang_comma_noise_tags",
+      "description": "Genuine ideographic-comma title 春、夏 preserved alongside multilingual noise tag",
+      "pipeline": "gallery_v1",
+      "folderName": "[白桦轩 (远山)] 春、夏 [中国語、日本語] [DL版]",
+      "expectedGid": "2003",
+      "expectedReason": "genuine_comma_title_preserved"
+    },
+    {
+      "id": "cat2-13",
+      "category": "multilang_comma_noise_tags",
+      "description": "Genuine ideographic-comma title 秋、冬的信笺 preserved alongside slash multilingual tag",
+      "pipeline": "gallery_v1",
+      "folderName": "[白桦轩 (远山)] 秋、冬的信笺 [中文/日文/韩文] [DL版]",
+      "expectedGid": "2004",
+      "expectedReason": "genuine_comma_title_preserved"
+    },
+    {
+      "id": "cat2-14",
+      "category": "multilang_comma_noise_tags",
+      "description": "Negative guard: unknown title with [中国語、日本語] never hijacks to 日本語/中国語 entries",
+      "pipeline": "gallery_v1",
+      "folderName": "[白桦轩 (远山)] 未知航迹 [中国語、日本語] [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "multilang_tag_never_hijacks_title"
+    },
+
+    {
+      "id": "cat3-01",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Trailing orphan closing bracket in filename 白昼航线]",
+      "pipeline": "gallery_v1",
+      "folderName": "白昼航线]",
+      "expectedGid": "3001",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-02",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Leading orphan opening bracket in filename [残页记录",
+      "pipeline": "gallery_v1",
+      "folderName": "[残页记录",
+      "expectedGid": "3002",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-03",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Both-edge inverted orphan brackets ]微风书店[",
+      "pipeline": "gallery_v1",
+      "folderName": "]微风书店[",
+      "expectedGid": "3003",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-04",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Valid paired parens 白昼航线 (前篇) preserved and matched to part-1 edition",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 白昼航线 (前篇) [DL版]",
+      "expectedGid": "3004",
+      "expectedReason": "paired_bracket_preserved"
+    },
+    {
+      "id": "cat3-05",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Micro orphan Japanese noise 日本語] stripped while paired title 白昼航线 (前篇) survives",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 白昼航线 (前篇) [中文、日本語] [DL版]",
+      "microSimulation": {
+        "titleSpan": "白昼航线 (前篇)",
+        "altSpan": "日本語]"
+      },
+      "expectedGid": "3004",
+      "expectedReason": "micro_orphan_noise_filtered_paired_kept"
+    },
+    {
+      "id": "cat3-06",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Micro orphan multi-lang noise 中国語、日本語] and scanlator fragment filtered while 雨季电车 (后篇) survives",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 雨季电车 (后篇) [中国語、日本語] [月夜汉化组] [DL版]",
+      "microSimulation": {
+        "titleSpan": "雨季电车 (后篇)",
+        "altSpan": "中国語、日本語]月夜"
+      },
+      "expectedGid": "3005",
+      "expectedReason": "micro_orphan_noise_filtered_paired_kept"
+    },
+    {
+      "id": "cat3-07",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Micro orphan leading bracket [中国語 stripped while paired 银杏大道物语 (上卷) survives",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 银杏大道物语 (上卷) [中国語] [DL版]",
+      "microSimulation": {
+        "titleSpan": "银杏大道物语 (上卷)",
+        "altSpan": "[中国語"
+      },
+      "expectedGid": "3006",
+      "expectedReason": "micro_orphan_noise_filtered_paired_kept"
+    },
+    {
+      "id": "cat3-08",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Micro orphan trailing bracket on title 白昼航线] cleaned to match 3001",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 白昼航线] [DL版]",
+      "microSimulation": {
+        "titleSpan": "白昼航线]"
+      },
+      "expectedGid": "3001",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-09",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Micro orphan leading bracket on title [残页记录 cleaned to match 3002",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] [残页记录 [DL版]",
+      "microSimulation": {
+        "titleSpan": "[残页记录"
+      },
+      "expectedGid": "3002",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-10",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Extra trailing closing paren 白昼航线 (前篇)) trimmed cleanly while preserving inner pair",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 白昼航线 (前篇)) [DL版]",
+      "microSimulation": {
+        "titleSpan": "白昼航线 (前篇))"
+      },
+      "expectedGid": "3004",
+      "expectedReason": "extra_edge_paren_trimmed_inner_preserved"
+    },
+    {
+      "id": "cat3-11",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Extra leading opening paren (海风站台 (特别篇) trimmed cleanly while preserving inner pair",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] (海风站台 (特别篇) [DL版]",
+      "microSimulation": {
+        "titleSpan": "(海风站台 (特别篇)"
+      },
+      "expectedGid": "3007",
+      "expectedReason": "extra_edge_paren_trimmed_inner_preserved"
+    },
+    {
+      "id": "cat3-12",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Fullwidth orphan edge bracket 纸灯笼祭典】 cleaned cleanly",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 纸灯笼祭典】 [DL版]",
+      "microSimulation": {
+        "titleSpan": "纸灯笼祭典】"
+      },
+      "expectedGid": "3008",
+      "expectedReason": "unpaired_bracket_cleaned"
+    },
+    {
+      "id": "cat3-13",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Negative guard: absent title with micro orphan 日本語] must not false-bind to 日本語 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 未收录星图 (前篇) [中文、日本語] [DL版]",
+      "microSimulation": {
+        "titleSpan": "未收录星图 (前篇)",
+        "altSpan": "日本語]"
+      },
+      "expectedUnmatched": true,
+      "expectedReason": "micro_orphan_noise_never_hijacks"
+    },
+    {
+      "id": "cat3-14",
+      "category": "unpaired_vs_paired_brackets",
+      "description": "Negative guard: absent title with micro scanlator orphan slice 月夜] must not false-bind to 月夜 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "[青空绘社 (朝雾)] 未收录航路 (后篇) [月夜汉化组] [DL版]",
+      "microSimulation": {
+        "titleSpan": "未收录航路 (后篇)",
+        "altSpan": "月夜]"
+      },
+      "expectedUnmatched": true,
+      "expectedReason": "micro_scanlator_noise_never_hijacks"
+    },
+
+    {
+      "id": "cat4-01",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Dual [Circle (Hiragana)] matches [RomajiCircle (RomajiArtist)] via Kana-Romaji phonetic verification",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (あかり)] 夕暮灯塔 [DL版]",
+      "expectedGid": "4001",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-02",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Dual [Circle (Katakana)] matches Romaji artist Akari",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂 (アカリ)] 夕暮灯塔 [DL版]",
+      "expectedGid": "4001",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-03",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Outer CJK circle-only query matches dual [星砂堂 (Akari)] via dual key extraction",
+      "pipeline": "gallery_v1",
+      "folderName": "[星砂堂] 夕暮灯塔 [DL版]",
+      "expectedGid": "4001",
+      "expectedReason": "dual_outer_circle_match"
+    },
+    {
+      "id": "cat4-04",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Outer Romaji circle-only query matches dual [Seisado (Akari)] via tag/title",
+      "pipeline": "gallery_v1",
+      "folderName": "[Seisado] 夕暮灯塔 [DL版]",
+      "expectedGid": "4001",
+      "expectedReason": "dual_outer_circle_match"
+    },
+    {
+      "id": "cat4-05",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Hiragana わくら matches Romaji inner artist Wakura",
+      "pipeline": "gallery_v1",
+      "folderName": "[わくら] 晨雾森林物语 [DL版]",
+      "expectedGid": "4002",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-06",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Katakana ワクラ matches Romaji inner artist Wakura",
+      "pipeline": "gallery_v1",
+      "folderName": "[ワクラ] 晨雾森林物语 [DL版]",
+      "expectedGid": "4002",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-07",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Multi-syllable spaced Hiragana さくら はるか matches Sakura Haruka",
+      "pipeline": "gallery_v1",
+      "folderName": "[さくら はるか] 夏日铁道手账 [DL版]",
+      "expectedGid": "4003",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-08",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Long Kana みどりかわ matches Romaji Midorikawa",
+      "pipeline": "gallery_v1",
+      "folderName": "[みどりかわ] 银色风车镇 [DL版]",
+      "expectedGid": "4004",
+      "expectedReason": "dual_circle_artist_phonetic_match"
+    },
+    {
+      "id": "cat4-09",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Spaced Hiragana そら ゆき matches tag-backed artist:sora yuki without title author",
+      "pipeline": "gallery_v1",
+      "folderName": "[そら ゆき] 午后茶会笔记 [DL版]",
+      "expectedGid": "4005",
+      "expectedReason": "tag_backed_kana_romaji_match"
+    },
+    {
+      "id": "cat4-10",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Spaced Romaji Sakura Yui and Kana さくら ゆい active peers do not false-conflict; picks higher-rated active 4007",
+      "pipeline": "gallery_v1",
+      "folderName": "[Sakura Yui] 星光素描本 [DL版]",
+      "expectedGid": "4007",
+      "expectedReason": "spaced_kana_romaji_peers_no_conflict"
+    },
+    {
+      "id": "cat4-11",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Negative guard: same-script near-phonetic Takahashi Kenji vs Takahashi Kenzo strictly rejected",
+      "pipeline": "gallery_v1",
+      "folderName": "[Takahashi Kenji] 落日坡道 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "near_phonetic_artist_rejected"
+    },
+    {
+      "id": "cat4-12",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Negative guard: cross-script different artist はるか vs Wakura strictly rejected",
+      "pipeline": "gallery_v1",
+      "folderName": "[はるか] 晨雾森林物语 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "near_phonetic_artist_rejected"
+    },
+    {
+      "id": "cat4-13",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Negative guard: truncated 3-syllable vs 2-syllable さくら vs Saku strictly rejected",
+      "pipeline": "gallery_v1",
+      "folderName": "[さくら] 落樱石阶 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "near_phonetic_artist_rejected"
+    },
+    {
+      "id": "cat4-14",
+      "category": "dual_circle_artist_phonetic",
+      "description": "Negative guard: shared outer circle 共享圆环社 cannot mask distinct inner artists 画师甲 vs 画师乙",
+      "pipeline": "gallery_v1",
+      "folderName": "[共享圆环社 (画师甲)] 双星观测日志 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "shared_circle_different_artist_rejected"
+    },
+
+    {
+      "id": "cat5-01",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "C103 doujinshi triggers Bangumi OOD reject while downstream gallery_v1 binds 5001",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "(C103) [星砂堂 (青空)] 星穹远航录 [中国翻訳]",
+      "expectedGid": "5001",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-02",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "C104 doujinshi triggers Bangumi OOD reject while downstream gallery_v1 binds 5002",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "(C104) [星砂堂 (青空)] 微光钟表店 [DL版]",
+      "expectedGid": "5002",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-03",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "COMITIA148 doujinshi triggers Bangumi OOD reject while gallery_v1 binds 5003",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "(COMITIA148) [风铃社 (林原)] 风铃山丘的猫 [DL版]",
+      "expectedGid": "5003",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-04",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Reitaisai event doujinshi triggers Bangumi OOD reject while gallery_v1 binds 5004",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "(例大祭21) [琉璃亭] 玻璃海的列车 [中国語]",
+      "expectedGid": "5004",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-05",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Fanbox illustration collection rejected by Bangumi OOD guard even with matching commercial title and author",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[Fanbox] 白石悠 微光钟表店 插画合集",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-06",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Fantia sketch collection rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[Fantia] 远山明 白昼天文台 设定草稿集",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-07",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Pixiv full-color CG pack rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[Pixiv] 森田夏 冬樱旅舍 全彩CG集",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-08",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "DLsite doujinshi rejected by Bangumi OOD guard while downstream gallery_v1 binds 5005",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "[DLsite] [云帆工房] 星穹远航录 同人志 [DL版]",
+      "expectedGid": "5005",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-09",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Patreon CG pack rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[Patreon] 秋月遥 玻璃海的列车 CG包",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-10",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Skeb commission collection rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[Skeb] 青空健一 星穹远航录 约稿合集",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-11",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "CWT65 fanbook rejected by Bangumi OOD guard while gallery_v1 binds 5006",
+      "pipeline": "chain_bangumi_gallery",
+      "folderName": "(CWT65) [白桦轩] 白昼天文台 同人本 [DL版]",
+      "expectedGid": "5006",
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi_fallback_gallery"
+    },
+    {
+      "id": "cat5-12",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "FF42 event doujinshi rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "(FF42) [冬樱社] 冬樱旅舍 全年龄同人志",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-13",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "COMIC1☆23 commemorative doujinshi rejected by Bangumi OOD guard",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "(COMIC1☆23) [朝雾社] 风铃山丘的猫 纪念本",
+      "expectedUnmatched": true,
+      "expectedBangumiSubjectId": 0,
+      "expectedReason": "ood_reject_doujin_bangumi"
+    },
+    {
+      "id": "cat5-14",
+      "category": "doujin_ood_reject_bangumi",
+      "description": "Positive control: legitimate commercial manga without doujin OOD markers binds Bangumi 51001",
+      "pipeline": "bangumi_ood_guard",
+      "folderName": "[青空健一] 星穹远航录 [1-12完]",
+      "expectedBangumiSubjectId": 51001,
+      "expectedReason": "commercial_bangumi_control_match"
+    },
+
+    {
+      "id": "cat6-01",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "CJK issue 2024年7月号 bidirectionally matches EN-only 2024-07 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024年7月号 [DL版].cbz",
+      "expectedGid": "6001",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-02",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Western YYYY-MM 2024-09 bidirectionally matches JP-only 2024年9月号 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024-09.cbz",
+      "expectedGid": "6002",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-03",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Zero-padded CJK issue 2024年07月刊 matches 2024-07 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024年07月刊 [中国翻訳].zip",
+      "expectedGid": "6001",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-04",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Dot-separated 2024.07 matches 2024-07 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024.07 [DL版]",
+      "expectedGid": "6001",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-05",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Slash-separated 2024/07 matches 2024-07 entry",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024/07 [Digital]",
+      "expectedGid": "6001",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-06",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Hash issue #80 matches 6003 cleanly isolated from #81",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC AURORA #80 [DL版]",
+      "expectedGid": "6003",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-07",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Hash issue #81 matches 6004 cleanly isolated from #80",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC AURORA #81 [Digital]",
+      "expectedGid": "6004",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-08",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Volume issue Vol.12 matches 6005 cleanly isolated from Vol.13",
+      "pipeline": "gallery_v1",
+      "folderName": "MAGAZINE VEGA Vol.12 [DL版]",
+      "expectedGid": "6005",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-09",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Volume issue Vol.13 matches 6006 cleanly isolated from Vol.12",
+      "pipeline": "gallery_v1",
+      "folderName": "MAGAZINE VEGA Vol.13 [DL版]",
+      "expectedGid": "6006",
+      "expectedReason": "magazine_issue_aligned"
+    },
+    {
+      "id": "cat6-10",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Dated single chapter in magazine (COMIC AURORA #80) prefers paren-context match 6007 over higher-rated plain 6008 and anthology 6003",
+      "pipeline": "gallery_v1",
+      "folderName": "[24.07] 晴空咖啡馆日记 (COMIC AURORA #80) [清风汉化组]",
+      "expectedGid": "6007",
+      "expectedReason": "chapter_paren_context_beats_anthology"
+    },
+    {
+      "id": "cat6-11",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Negative guard: absent CJK issue 2024年11月号 never binds to 2024-07 or 2024-09",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2024年11月号.cbz",
+      "expectedUnmatched": true,
+      "expectedReason": "magazine_issue_isolated"
+    },
+    {
+      "id": "cat6-12",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Negative guard: absent Western issue 2025-02 never binds to 2024 issues",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC SOLARIS 2025-02.zip",
+      "expectedUnmatched": true,
+      "expectedReason": "magazine_issue_isolated"
+    },
+    {
+      "id": "cat6-13",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Negative guard: absent hash issue #82 never binds to #80 or #81",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC AURORA #82 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "magazine_issue_isolated"
+    },
+    {
+      "id": "cat6-14",
+      "category": "magazine_issue_alignment_and_isolation",
+      "description": "Negative guard: absent single chapter with (COMIC AURORA #80) must never bind to whole anthology 6003",
+      "pipeline": "gallery_v1",
+      "folderName": "[24.07] 不存在的单篇故事 (COMIC AURORA #80) [清风汉化组]",
+      "expectedUnmatched": true,
+      "expectedReason": "absent_chapter_rejects_anthology"
+    },
+
+    {
+      "id": "cat7-01",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active Tier 2 core entry 7002 beats expunged Tier 1 verbatim entry 7001",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 雪松明信片 [中国翻訳] [DL版]",
+      "expectedGid": "7002",
+      "expectedManualTopGid": "7001",
+      "expectedReason": "active_beats_expunged"
+    },
+    {
+      "id": "cat7-02",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active Tier 2 core entry 7004 beats removed Tier 1 verbatim entry 7003",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 枫桥漫步 [中国翻訳] [DL版]",
+      "expectedGid": "7004",
+      "expectedManualTopGid": "7003",
+      "expectedReason": "active_beats_removed"
+    },
+    {
+      "id": "cat7-03",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active Tier 2 core entry 7006 beats replaced Tier 1 verbatim entry 7005",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 港湾发条 [中国翻訳] [DL版]",
+      "expectedGid": "7006",
+      "expectedManualTopGid": "7005",
+      "expectedReason": "active_beats_replaced"
+    },
+    {
+      "id": "cat7-04",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Expunged conflicting-author entry 7007 never vetoes active 7008",
+      "pipeline": "gallery_v1",
+      "folderName": "秋日果园 [DL版]",
+      "expectedGid": "7008",
+      "expectedReason": "expunged_conflict_isolated"
+    },
+    {
+      "id": "cat7-05",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Removed conflicting-author entry 7009 never vetoes active 7010",
+      "pipeline": "gallery_v1",
+      "folderName": "晨曦草甸 [DL版]",
+      "expectedGid": "7010",
+      "expectedReason": "removed_conflict_isolated"
+    },
+    {
+      "id": "cat7-06",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active same-issue magazine 7012 beats expunged verbatim same-issue 7011",
+      "pipeline": "gallery_v1",
+      "folderName": "COMIC PRISM 2023年5月号 [中国翻訳] [DL版]",
+      "expectedGid": "7012",
+      "expectedManualTopGid": "7011",
+      "expectedReason": "active_beats_expunged"
+    },
+    {
+      "id": "cat7-07",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active lower-rated entry 7014 (4.1) beats expunged higher-rated 7013 (4.99)",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 松果来信 [DL版]",
+      "expectedGid": "7014",
+      "expectedReason": "active_beats_expunged"
+    },
+    {
+      "id": "cat7-08",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active 7017 survives alongside simultaneous expunged 7015 and removed 7016 peers",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 月色栈桥 [中国翻訳] [DL版]",
+      "expectedGid": "7017",
+      "expectedReason": "active_beats_multiple_inactive"
+    },
+    {
+      "id": "cat7-09",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active replacement 7019 sharing root_gid beats replaced predecessor 7018",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 云端图书馆 [DL版]",
+      "expectedGid": "7019",
+      "expectedReason": "active_beats_replaced"
+    },
+    {
+      "id": "cat7-10",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "Active Chinese entry 7021 beats expunged Chinese+Digital entry 7020",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 河灯素描 [中国翻訳] [DL版]",
+      "expectedGid": "7021",
+      "expectedReason": "active_beats_expunged"
+    },
+    {
+      "id": "cat7-11",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "All-inactive (expunged only 7022): auto-scrape stays unmatched while manual SearchCandidates keeps 7022 visible",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 霜降庭院 [DL版]",
+      "expectedUnmatched": true,
+      "expectedManualTopGid": "7022",
+      "expectedReason": "all_inactive_rejected_manual_visible"
+    },
+    {
+      "id": "cat7-12",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "All-inactive (removed only 7023): auto-scrape stays unmatched while manual SearchCandidates keeps 7023 visible",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 晨露花房 [DL版]",
+      "expectedUnmatched": true,
+      "expectedManualTopGid": "7023",
+      "expectedReason": "all_inactive_rejected_manual_visible"
+    },
+    {
+      "id": "cat7-13",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "All-inactive (replaced only 7024): auto-scrape stays unmatched while manual SearchCandidates keeps 7024 visible",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 旧钟表行 [DL版]",
+      "expectedUnmatched": true,
+      "expectedManualTopGid": "7024",
+      "expectedReason": "all_inactive_rejected_manual_visible"
+    },
+    {
+      "id": "cat7-14",
+      "category": "inactive_expunged_removed_isolation",
+      "description": "All-inactive (expunged 7025 + removed 7026): auto-scrape stays unmatched while manual search surfaces inactive candidates",
+      "pipeline": "gallery_v1",
+      "folderName": "[冬樱社 (森田)] 雪松车站 [DL版]",
+      "expectedUnmatched": true,
+      "expectedManualTopGid": "7025",
+      "expectedReason": "all_inactive_rejected_manual_visible"
+    },
+
+    {
+      "id": "cat8-01",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Nested circle/artist credit with trailing multi-tags matches 8001",
+      "pipeline": "gallery_v1",
+      "folderName": "[星河茶屋 (青空)] [限定] 午夜面包房 [中国翻訳] [DL版]",
+      "expectedGid": "8001",
+      "expectedReason": "nested_bracket_match"
+    },
+    {
+      "id": "cat8-02",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Fullwidth mixed brackets 【星河茶屋（青空）】云端观星台（前篇）［DL版］ matches 8002",
+      "pipeline": "gallery_v1",
+      "folderName": "【星河茶屋（青空）】云端观星台（前篇）［DL版］",
+      "expectedGid": "8002",
+      "expectedReason": "nested_bracket_match"
+    },
+    {
+      "id": "cat8-03",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "NTFS illegal colon replaced by fullwidth colon matches 8003",
+      "pipeline": "gallery_v1",
+      "folderName": "[星河茶屋 (青空)] 星际列车：第零站台 [DL版]",
+      "expectedGid": "8003",
+      "expectedReason": "ntfs_char_tolerance"
+    },
+    {
+      "id": "cat8-04",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "NTFS illegal question mark replaced by fullwidth question mark matches 8004",
+      "pipeline": "gallery_v1",
+      "folderName": "[星河茶屋 (青空)] 今天也会下雨吗？ [DL版]",
+      "expectedGid": "8004",
+      "expectedReason": "ntfs_char_tolerance"
+    },
+    {
+      "id": "cat8-05",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "NTFS illegal colon replaced by underscore matches 8005",
+      "pipeline": "gallery_v1",
+      "folderName": "[星河茶屋 (青空)] 钟楼奇谭_第12号房间 [DL版]",
+      "expectedGid": "8005",
+      "expectedReason": "ntfs_char_tolerance"
+    },
+    {
+      "id": "cat8-06",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Bilingual pipe title [翠羽工房] Starlight Station | 星光车站 exact match",
+      "pipeline": "gallery_v1",
+      "folderName": "[翠羽工房] Starlight Station | 星光车站 [DL版]",
+      "expectedGid": "8006",
+      "expectedReason": "bilingual_pipe_match"
+    },
+    {
+      "id": "cat8-07",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Bilingual pipe right-half only query 星光车站 matches 8006",
+      "pipeline": "gallery_v1",
+      "folderName": "星光车站 [DL版]",
+      "expectedGid": "8006",
+      "expectedReason": "bilingual_pipe_match"
+    },
+    {
+      "id": "cat8-08",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Bilingual pipe left-half only query Starlight Station matches 8006",
+      "pipeline": "gallery_v1",
+      "folderName": "Starlight Station [Digital]",
+      "expectedGid": "8006",
+      "expectedReason": "bilingual_pipe_match"
+    },
+    {
+      "id": "cat8-09",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Fullwidth bilingual pipe Morning Harbor｜晨曦港口 matches 8007",
+      "pipeline": "gallery_v1",
+      "folderName": "[翠羽工房] Morning Harbor｜晨曦港口 [DL版]",
+      "expectedGid": "8007",
+      "expectedReason": "bilingual_pipe_match"
+    },
+    {
+      "id": "cat8-10",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Compound .kepub.epub extension stripped before bilingual pipe match 8007",
+      "pipeline": "gallery_v1",
+      "folderName": "[翠羽工房] Morning Harbor｜晨曦港口 [DL版].kepub.epub",
+      "expectedGid": "8007",
+      "expectedReason": "bilingual_pipe_match"
+    },
+    {
+      "id": "cat8-11",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Same-tier collision brake: two active distinct-author entries for 风车山的约定 honestly brake unmatched",
+      "pipeline": "gallery_v1",
+      "folderName": "风车山的约定 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "same_tier_collision_brake"
+    },
+    {
+      "id": "cat8-12",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Same-tier collision brake: circle-only query with two conflicting active inner artists under 共享星社 brakes unmatched",
+      "pipeline": "gallery_v1",
+      "folderName": "[共享星社] 蓝天邮局 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "same_tier_collision_brake"
+    },
+    {
+      "id": "cat8-13",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Same-tier collision brake: bilingual query hitting two unrelated active works 8015 and 8016 brakes unmatched",
+      "pipeline": "gallery_v1",
+      "folderName": "黎明之塔 | 暮色之桥",
+      "expectedUnmatched": true,
+      "expectedReason": "same_tier_collision_brake"
+    },
+    {
+      "id": "cat8-14",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Same-tier collision brake: long title Tier 2 collision between two active distinct authors brakes unmatched",
+      "pipeline": "gallery_v1",
+      "folderName": "夏末海滨旧书店的漫长午后故事 [DL版]",
+      "expectedUnmatched": true,
+      "expectedReason": "same_tier_collision_brake"
+    },
+    {
+      "id": "cat8-15",
+      "category": "nested_ntfs_collision_bilingual",
+      "description": "Bare unbracketed bilingual pipe title Starlight | 星光 exact match",
+      "pipeline": "gallery_v1",
+      "folderName": "Starlight | 星光",
+      "expectedGid": "8008",
+      "expectedReason": "bilingual_pipe_match"
+    }
+  ]
+}
