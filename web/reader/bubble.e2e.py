@@ -3,21 +3,25 @@
 import argparse
 import os
 from pathlib import Path
-import runpy
 import subprocess
+import sys
 import tempfile
 
 from playwright.sync_api import sync_playwright
 
+_READER_DIR = str(Path(__file__).resolve().parent)
+if _READER_DIR not in sys.path:
+    sys.path.insert(0, _READER_DIR)
 
-helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-SUPPORTED_E2E_BROWSERS = helpers["SUPPORTED_E2E_BROWSERS"]
-temporary_server = helpers["temporary_server"]
-launch_e2e_browser = helpers["launch_e2e_browser"]
-ReaderFixture = helpers["ReaderFixture"]
-bubble_magnifier_interactions_and_modes = helpers["bubble_magnifier_interactions_and_modes"]
-bubble_magnifier_baked_levels_invert_override_src = helpers["bubble_magnifier_baked_levels_invert_override_src"]
-bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch = helpers["bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch"]
+from e2e_harness import (
+    ReaderFixture,
+    SUPPORTED_E2E_BROWSERS,
+    bubble_magnifier_baked_levels_invert_override_src,
+    bubble_magnifier_interactions_and_modes,
+    bubble_magnifier_no_wasm_simd_hidden_and_zero_fetch,
+    launch_e2e_browser,
+    temporary_server,
+)
 
 
 def main():

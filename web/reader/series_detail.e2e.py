@@ -4,21 +4,21 @@ import argparse
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
-import runpy
 import re
 import secrets
 import sqlite3
+import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+_READER_DIR = str(Path(__file__).resolve().parent)
+if _READER_DIR not in sys.path:
+    sys.path.insert(0, _READER_DIR)
 
-fixtures = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-temporary_server = fixtures["temporary_server"]
-png_page = fixtures["png_page"]
-launch_e2e_browser = fixtures["launch_e2e_browser"]
+from e2e_harness import launch_e2e_browser, png_page, temporary_server
 
 
 def seed(context, origin, root):

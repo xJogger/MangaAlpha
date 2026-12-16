@@ -39,6 +39,9 @@ jobs:
           if [[ -d scripts/heavy-verify ]]; then
             PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/heavy-verify -p 'test_*.py' -v
           fi
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/lib python3 -m unittest discover -s scripts/lib/android_harness/tests -p 'test_*.py' -v
+          bash scripts/verify-android-emu-smoke.sh --self-test
+          bash scripts/verify-android-real-bubble.sh --self-test
       - name: Build built-in reader bundle
         run: bash scripts/build-reader.sh
       - name: Format check

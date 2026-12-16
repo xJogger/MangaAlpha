@@ -3,19 +3,20 @@
 import argparse
 from pathlib import Path
 import re
-import runpy
 import secrets
+import sys
 import tempfile
 import time
 from zipfile import ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
+_READER_DIR = str(Path(__file__).resolve().parent)
+if _READER_DIR not in sys.path:
+    sys.path.insert(0, _READER_DIR)
 
-helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-temporary_server = helpers["temporary_server"]
-png_page = helpers["png_page"]
-launch_e2e_browser = helpers["launch_e2e_browser"]
+from e2e_harness import launch_e2e_browser, png_page, temporary_server
+
 DEVICES = "/admin/api/me/devices"
 
 
@@ -601,6 +602,40 @@ def cover_geometry(page):
         page.unroute(covers)
 
 
+def delayed_stylesheet_layout(browser, origin, storage_state):
+    """WP1.1 regression: delay eink.css by 250ms and verify zero white-screen layout deadlock."""
+    delayed_context = browser.new_context(
+        base_url=origin,
+        storage_state=storage_state,
+        viewport={"width": 768, "height": 1024},
+    )
+    page = delayed_context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    css_pattern = "**/eink.css*"
+    delayed_hits = 0
+
+    def delay_stylesheet(route):
+        nonlocal delayed_hits
+        delayed_hits += 1
+        time.sleep(0.25)
+        route.continue_()
+
+    page.route(css_pattern, delay_stylesheet)
+    try:
+        page.goto("/eink")
+        expect(page.locator("#grid")).to_have_attribute("aria-busy", "false")
+        expect(page.locator(".tile").first).to_be_visible()
+        assert_layout(page)
+        assert_grid_size(page, 5, 4)
+        assert delayed_hits >= 1, "expected delayed eink.css route to intercept stylesheet"
+        assert not errors, errors
+        print("PASS delayed eink.css (250ms) settles with aria-busy=false and visible tiles")
+    finally:
+        page.unroute(css_pattern, delay_stylesheet)
+        delayed_context.close()
+
+
 def run(browser, origin, root, browser_name="chromium"):
     password = secrets.token_urlsafe(24)
     context = browser.new_context(base_url=origin, viewport={"width": 1200, "height": 800})
@@ -670,6 +705,7 @@ def run(browser, origin, root, browser_name="chromium"):
     expect(page.get_by_role("combobox", name="书库切换")).to_be_visible()
     assert_layout(page)
     android_settings(context)
+    delayed_stylesheet_layout(browser, origin, context.storage_state())
     assert not errors, errors
     print(f"PASS e-ink desktop ({desktop_capacity} items), portrait ({portrait_capacity} items), resize, navigation, pager, and both book launch paths")
     print("PASS 4px horizontal/vertical gaps, 36px top bar, 44px/36px bottom bar, zero scrolling and keyboard focus order")

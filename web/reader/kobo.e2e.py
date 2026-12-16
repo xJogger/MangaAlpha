@@ -3,19 +3,20 @@
 import argparse
 from pathlib import Path
 import re
-import runpy
 import secrets
+import sys
 import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
+_READER_DIR = str(Path(__file__).resolve().parent)
+if _READER_DIR not in sys.path:
+    sys.path.insert(0, _READER_DIR)
 
-helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-temporary_server = helpers["temporary_server"]
-png_page = helpers["png_page"]
-launch_e2e_browser = helpers["launch_e2e_browser"]
+from e2e_harness import launch_e2e_browser, png_page, temporary_server
+
 DEVICE_API = "/admin/api/me/kobo/devices"
 
 

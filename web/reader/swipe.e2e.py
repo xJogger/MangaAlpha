@@ -4,22 +4,26 @@ import argparse
 import json
 from pathlib import Path
 import re
-import runpy
 import secrets
+import sys
 import tempfile
 import time
 from zipfile import ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
+_READER_DIR = str(Path(__file__).resolve().parent)
+if _READER_DIR not in sys.path:
+    sys.path.insert(0, _READER_DIR)
 
-helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-temporary_server = helpers["temporary_server"]
-png_page = helpers["png_page"]
-bubbles_png_pages = helpers["bubbles_png_pages"]
-BUBBLES_BLANK_POINT = helpers["BUBBLES_BLANK_POINT"]
-launch_e2e_browser = helpers["launch_e2e_browser"]
-ensure_reader_overlay_visible = helpers["ensure_reader_overlay_visible"]
+from e2e_harness import (
+    BUBBLES_BLANK_POINT,
+    bubbles_png_pages,
+    ensure_reader_overlay_visible,
+    launch_e2e_browser,
+    png_page,
+    temporary_server,
+)
 
 TOTAL_PAGES = 6
 GLOBAL_SETTING = "webui.reader.globalMeta"

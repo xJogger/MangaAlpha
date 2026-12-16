@@ -20,7 +20,6 @@ import math
 import os
 from pathlib import Path
 import re
-import runpy
 import secrets
 import struct
 import subprocess
@@ -3090,9 +3089,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] playwright is required to execute real_bubble_visual.e2e.py: {exc}", file=sys.stderr)
         return 1
 
-    helpers = runpy.run_path(str(Path(__file__).with_name("progress.e2e.py")))
-    temporary_server = helpers["temporary_server"]
-    launch_e2e_browser = helpers["launch_e2e_browser"]
+    _reader_dir = str(Path(__file__).resolve().parent)
+    if _reader_dir not in sys.path:
+        sys.path.insert(0, _reader_dir)
+    from e2e_harness import launch_e2e_browser, temporary_server
 
     repo_root = Path(__file__).resolve().parents[2]
     commit_sha = git_short_commit(repo_root, args.commit_sha)
