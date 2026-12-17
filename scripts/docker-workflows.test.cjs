@@ -389,12 +389,79 @@ test('sync-dockerhub-readme.py catches invalid JSON, HTTP disconnect, and timeou
   }
 });
 
-test('GitHub Docker workflows cover single-build cross-account mirroring and dual promotion', () => {
+test('GitHub Release and Docker workflows enforce CI pre-check, draft release, exact tags, and atomic 3-floating-tag promotion', () => {
+  const releaseYml = readRepoFile('.github/workflows/release.yml');
   const dockerYml = readRepoFile('.github/workflows/docker.yml');
   const promoteYml = readRepoFile('.github/workflows/docker-promote.yml');
 
+  assertBasicYamlStructure('.github/workflows/release.yml', releaseYml);
   assertBasicYamlStructure('.github/workflows/docker.yml', dockerYml);
   assertBasicYamlStructure('.github/workflows/docker-promote.yml', promoteYml);
+
+  // Zero schedule/cron triggers in release & docker workflows
+  for (const [relPath, yml] of [
+    ['.github/workflows/release.yml', releaseYml],
+    ['.github/workflows/docker.yml', dockerYml],
+    ['.github/workflows/docker-promote.yml', promoteYml],
+  ]) {
+    assert.equal(/^\s*schedule\s*:/m.test(yml), false, `${relPath} must not define schedule triggers`);
+    assert.equal(/^\s*-?\s*cron\s*:/m.test(yml), false, `${relPath} must not define cron triggers`);
+  }
+
+  // release.yml: CI pre-check before build + --draft on gh release create
+  assert.match(releaseYml, /^\s+actions:\s*read\b/m);
+  assert.match(releaseYml, /-\s*name:\s*Verify commit passed CI/);
+  assert.ok(
+    releaseYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=50'),
+    'release.yml must query GitHub Actions runs API for exact GITHUB_SHA'
+  );
+  assert.ok(
+    releaseYml.includes('.github/workflows/test.yml'),
+    'release.yml CI pre-check must verify .github/workflows/test.yml'
+  );
+  assert.ok(
+    releaseYml.includes('.status == "completed"') && releaseYml.includes('.conclusion == "success"'),
+    'release.yml CI pre-check must require completed + success'
+  );
+  const releaseVerifyIdx = releaseYml.indexOf('Verify commit passed CI');
+  const releaseBuildReaderIdx = releaseYml.indexOf('bash scripts/build-reader.sh');
+  assert.ok(
+    releaseVerifyIdx > 0 && releaseBuildReaderIdx > releaseVerifyIdx,
+    'release.yml must verify CI before building reader/binaries'
+  );
+  const ghReleaseIdx = releaseYml.indexOf('gh release create "${GITHUB_REF_NAME}"');
+  assert.ok(ghReleaseIdx > 0, 'release.yml must run gh release create');
+  const ghReleaseSlice = releaseYml.slice(ghReleaseIdx);
+  assert.match(ghReleaseSlice, /--draft\b/, 'release.yml must create a --draft GitHub Release');
+  assert.match(ghReleaseSlice, /--verify-tag\b/, 'release.yml must keep --verify-tag');
+
+  // docker.yml: CI pre-check before build, exact version tags only (no {{major}}.{{minor}}), single build
+  assert.match(dockerYml, /-\s*name:\s*Verify commit passed CI/);
+  assert.ok(
+    dockerYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=50'),
+    'docker.yml must query GitHub Actions runs API for exact GITHUB_SHA'
+  );
+  assert.ok(
+    dockerYml.includes('.github/workflows/test.yml'),
+    'docker.yml CI pre-check must verify .github/workflows/test.yml'
+  );
+  assert.ok(
+    dockerYml.includes('.status == "completed"') && dockerYml.includes('.conclusion == "success"'),
+    'docker.yml CI pre-check must require completed + success'
+  );
+  const dockerVerifyIdx = dockerYml.indexOf('Verify commit passed CI');
+  const dockerBuildIdx = dockerYml.indexOf('docker/build-push-action@');
+  assert.ok(
+    dockerVerifyIdx > 0 && dockerBuildIdx > dockerVerifyIdx,
+    'docker.yml must verify CI before building Docker images'
+  );
+  assert.equal(
+    dockerYml.includes('{{major}}.{{minor}}'),
+    false,
+    'docker.yml must NOT push floating {{major}}.{{minor}} tags on tag build'
+  );
+  const exactTagMatches = dockerYml.match(/type=semver,pattern=\{\{version\}\}/g) || [];
+  assert.equal(exactTagMatches.length, 2, 'docker.yml must keep exact {{version}} tags for both repos');
 
   // Single build only in docker.yml
   const buildActions = dockerYml.match(/docker\/build-push-action@/g) || [];
@@ -423,11 +490,17 @@ test('GitHub Docker workflows cover single-build cross-account mirroring and dua
   assert.match(dockerYml, /docker buildx imagetools inspect "\$legacy_verify_ref" --raw/);
   assert.match(dockerYml, /GITHUB_STEP_SUMMARY/);
 
-  // Dual promote + README sync in docker-promote.yml
+  // Dual atomic 3-floating-tag promote + README sync in docker-promote.yml
   assert.match(promoteYml, /workflow_dispatch:/);
   assert.match(promoteYml, /^\s+version:/m);
   assert.match(promoteYml, /^\s+digest:/m);
   assert.match(promoteYml, /gh release view "\$RELEASE_TAG"/);
+  assert.ok(
+    promoteYml.includes('(.isDraft == false)') && promoteYml.includes('(.isPrerelease == false)'),
+    'docker-promote.yml must keep (.isDraft == false) and (.isPrerelease == false) release gate'
+  );
+  assert.ok(promoteYml.includes('MAJOR_MINOR='), 'docker-promote.yml must extract MAJOR_MINOR');
+  assert.ok(promoteYml.includes('MAJOR='), 'docker-promote.yml must extract MAJOR');
   assert.match(promoteYml, /actions\/checkout@v5/);
   assert.match(promoteYml, /PRIMARY_IMAGE:\s*xjogger\/mangaalpha/);
   assert.match(promoteYml, /LEGACY_IMAGE:\s*blacktal\/fake-komga-115/);
@@ -439,15 +512,39 @@ test('GitHub Docker workflows cover single-build cross-account mirroring and dua
   assert.match(promoteYml, /docker\/DOCKERHUB_README\.md/);
   assert.match(promoteYml, /docker\/DOCKERHUB_LEGACY_README\.md/);
 
-  // Both :latest tag promotions + cmp -s must complete BEFORE live Docker Hub README syncs
-  const primaryPromoteIdx = promoteYml.indexOf('docker buildx imagetools create --tag "${PRIMARY_IMAGE}:latest"');
-  const legacyPromoteIdx = promoteYml.indexOf('docker buildx imagetools create --tag "${LEGACY_IMAGE}:latest"');
-  const dualCmpIdx = promoteYml.indexOf('cmp -s primary-latest-index.json legacy-latest-index.json');
+  // Atomic 3-floating-tag binding (:latest, :MAJOR_MINOR, :MAJOR) for both repos
+  for (const tagExpr of [
+    '--tag "${PRIMARY_IMAGE}:latest"',
+    '--tag "${PRIMARY_IMAGE}:${MAJOR_MINOR}"',
+    '--tag "${PRIMARY_IMAGE}:${MAJOR}"',
+    '--tag "${LEGACY_IMAGE}:latest"',
+    '--tag "${LEGACY_IMAGE}:${MAJOR_MINOR}"',
+    '--tag "${LEGACY_IMAGE}:${MAJOR}"',
+  ]) {
+    assert.ok(promoteYml.includes(tagExpr), `docker-promote.yml missing floating tag binding ${tagExpr}`);
+  }
+  assert.ok(
+    promoteYml.includes('for floating_tag in latest "${MAJOR_MINOR}" "${MAJOR}"; do'),
+    'docker-promote.yml must inspect and cmp -s all three floating tags'
+  );
+  assert.ok(
+    promoteYml.includes('cmp -s primary-release-index.json "${out}"'),
+    'docker-promote.yml must cmp -s primary floating tags against release index'
+  );
+  assert.ok(
+    promoteYml.includes('cmp -s legacy-release-index.json "${out}"'),
+    'docker-promote.yml must cmp -s legacy floating tags against release index'
+  );
+
+  // All 6 floating tag promotions + cmp -s must complete BEFORE live Docker Hub README syncs
+  const primaryPromoteIdx = promoteYml.indexOf('--tag "${PRIMARY_IMAGE}:latest"');
+  const legacyPromoteIdx = promoteYml.indexOf('--tag "${LEGACY_IMAGE}:latest"');
+  const dualCmpIdx = promoteYml.indexOf('cmp -s "primary-${floating_tag}-index.json" "${out}"');
   const primarySyncIdx = promoteYml.indexOf('Sync Docker Hub README (xjogger/mangaalpha)');
   const legacySyncIdx = promoteYml.indexOf('Sync Docker Hub README (blacktal/fake-komga-115)');
-  assert.ok(primaryPromoteIdx > 0 && legacyPromoteIdx > primaryPromoteIdx, 'primary latest must promote before legacy latest');
-  assert.ok(dualCmpIdx > legacyPromoteIdx, 'must verify primary and legacy latest indexes match');
-  assert.ok(primarySyncIdx > dualCmpIdx, 'primary README sync must run after both :latest tags are promoted and verified');
+  assert.ok(primaryPromoteIdx > 0 && legacyPromoteIdx > primaryPromoteIdx, 'primary floating tags must promote before legacy floating tags');
+  assert.ok(dualCmpIdx > legacyPromoteIdx, 'must verify primary and legacy floating tag indexes match');
+  assert.ok(primarySyncIdx > dualCmpIdx, 'primary README sync must run after all floating tags are promoted and verified');
   assert.ok(legacySyncIdx > primarySyncIdx, 'legacy README sync must run after primary README sync');
   assert.match(promoteYml, /::warning::Failed to sync primary Docker Hub README/);
   assert.match(promoteYml, /::warning::Failed to sync legacy Docker Hub README/);

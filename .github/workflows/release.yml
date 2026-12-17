@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   prepare:
@@ -15,6 +16,30 @@ jobs:
       android-version-name: ${{ steps.android-version.outputs.name }}
       android-version-code: ${{ steps.android-version.outputs.code }}
     steps:
+      - name: Verify commit passed CI
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          set -euo pipefail
+          api_url="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${GITHUB_SHA}&per_page=50"
+          response="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${api_url}")"
+          printf '%s' "${response}" | jq -e --arg sha "${GITHUB_SHA}" '
+            any(.["workflow" + "_runs"][]?;
+              (.head_sha == $sha) and
+              (.path == ".github/workflows/test.yml" or .name == "CI") and
+              (.status == "completed") and
+              (.conclusion == "success")
+            )
+          ' >/dev/null || {
+            echo "::error::Commit ${GITHUB_SHA} does not have a completed passing CI (.github/workflows/test.yml) run."
+            exit 1
+          }
       - uses: actions/checkout@v5
       - name: Require release notes before building
         run: test -s "docs/release-notes/${GITHUB_REF_NAME}.md"
@@ -181,7 +206,7 @@ jobs:
         run: |
           cd dist
           sha256sum mangaalpha_* mangaalpha-arm64.apk mangaalpha-eink.apk > SHA256SUMS
-      - name: Publish GitHub Release
+      - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -190,4 +215,5 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${RELEASE_TITLE}" \
             --notes-file "${RELEASE_NOTES_FILE}" \
+            --draft \
             --verify-tag

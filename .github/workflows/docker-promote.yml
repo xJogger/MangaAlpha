@@ -37,7 +37,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]
+          MAJOR="${BASH_REMATCH[1]}"
+          MAJOR_MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          {
+            echo "MAJOR=${MAJOR}"
+            echo "MAJOR_MINOR=${MAJOR_MINOR}"
+          } >> "$GITHUB_ENV"
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json tagName,isDraft,isPrerelease,assets |
@@ -110,13 +116,20 @@ jobs:
           verify_repo "$LEGACY_IMAGE" legacy-release-index.json
           cmp -s primary-release-index.json legacy-release-index.json
 
-      - name: Promote xjogger/mangaalpha:latest
+      - name: Promote xjogger/mangaalpha floating tags (latest, major.minor, major)
         shell: bash
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "${PRIMARY_IMAGE}:latest" "${PRIMARY_IMAGE}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${PRIMARY_IMAGE}:latest" --raw > primary-latest-index.json
-          cmp -s primary-release-index.json primary-latest-index.json
+          docker buildx imagetools create \
+            --tag "${PRIMARY_IMAGE}:latest" \
+            --tag "${PRIMARY_IMAGE}:${MAJOR_MINOR}" \
+            --tag "${PRIMARY_IMAGE}:${MAJOR}" \
+            "${PRIMARY_IMAGE}@${IMAGE_DIGEST}"
+          for floating_tag in latest "${MAJOR_MINOR}" "${MAJOR}"; do
+            out="primary-${floating_tag}-index.json"
+            docker buildx imagetools inspect "${PRIMARY_IMAGE}:${floating_tag}" --raw > "${out}"
+            cmp -s primary-release-index.json "${out}"
+          done
 
       - name: Log in to Docker Hub (blacktal)
         uses: docker/login-action@v4
@@ -124,14 +137,21 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Promote blacktal/fake-komga-115:latest
+      - name: Promote blacktal/fake-komga-115 floating tags (latest, major.minor, major)
         shell: bash
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "${LEGACY_IMAGE}:latest" "${LEGACY_IMAGE}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${LEGACY_IMAGE}:latest" --raw > legacy-latest-index.json
-          cmp -s legacy-release-index.json legacy-latest-index.json
-          cmp -s primary-latest-index.json legacy-latest-index.json
+          docker buildx imagetools create \
+            --tag "${LEGACY_IMAGE}:latest" \
+            --tag "${LEGACY_IMAGE}:${MAJOR_MINOR}" \
+            --tag "${LEGACY_IMAGE}:${MAJOR}" \
+            "${LEGACY_IMAGE}@${IMAGE_DIGEST}"
+          for floating_tag in latest "${MAJOR_MINOR}" "${MAJOR}"; do
+            out="legacy-${floating_tag}-index.json"
+            docker buildx imagetools inspect "${LEGACY_IMAGE}:${floating_tag}" --raw > "${out}"
+            cmp -s legacy-release-index.json "${out}"
+            cmp -s "primary-${floating_tag}-index.json" "${out}"
+          done
 
       - name: Sync Docker Hub README (xjogger/mangaalpha)
         shell: bash
@@ -165,10 +185,10 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### Docker \`latest\` Promotion Summary"
+            echo "### Docker Floating Tags Promotion Summary"
             echo ""
             echo "- **Version**: \`${RELEASE_TAG}\`"
             echo "- **Verified Digest**: \`${IMAGE_DIGEST}\`"
-            echo "- **Primary**: \`${PRIMARY_IMAGE}:latest\`"
-            echo "- **Legacy Mirror**: \`${LEGACY_IMAGE}:latest\`"
+            echo "- **Primary Floating Tags**: \`${PRIMARY_IMAGE}:latest\`, \`${PRIMARY_IMAGE}:${MAJOR_MINOR}\`, \`${PRIMARY_IMAGE}:${MAJOR}\`"
+            echo "- **Legacy Mirror Floating Tags**: \`${LEGACY_IMAGE}:latest\`, \`${LEGACY_IMAGE}:${MAJOR_MINOR}\`, \`${LEGACY_IMAGE}:${MAJOR}\`"
           } >> "$GITHUB_STEP_SUMMARY"

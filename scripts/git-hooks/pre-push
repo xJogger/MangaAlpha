@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Dual-layer versioned Git pre-push guard (WP4.3):
+# Dual-layer versioned Git pre-push guard (WP4):
 #   Layer 1 (ALL branches & tags, ZERO waiver): full-history privacy/secret scan.
-#   Layer 2 (formal vX.Y.Z tags only): blast-radius required gate receipts check
-#           with audited 2A human-approved break-glass waiver.
+#   Layer 2 (v* tags):
+#     - 4 NON-WAIVABLE pre-locks (2.1 no branch+v* mixed push, 2.2 tag SHA == remote main HEAD,
+#       2.3 local docs drift check if present, 2.4 cloud GitHub Actions Attempt-1 green for CI
+#       and Extended Verification).
+#     - Formal vX.Y.Z tags: blast-radius required gate receipts check with audited 2A
+#       human-approved break-glass waiver (for local receipts only; never waives Layer 1 or Locks 2.1-2.4).
 set -euo pipefail
 
 REMOTE_NAME="${1:-origin}"
-# REMOTE_URL="${2:-}" # unused; never log remote URLs to avoid leaking credentials
+REMOTE_URL="${2:-}" # never log remote URLs to avoid leaking credentials
+REMOTE_LABEL="${REMOTE_NAME}"
+if [[ "${REMOTE_LABEL}" == *"://"* || "${REMOTE_LABEL}" == *"@"* ]]; then
+  REMOTE_LABEL="<remote>"
+fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -z "${REPO_ROOT}" ]]; then
@@ -90,15 +98,193 @@ cleanup() {
 }
 trap cleanup EXIT
 
+verify_cloud_workflows_attempt1() {
+  local vtag="$1"
+  local sha="$2"
+  local runs_json_file="${TMP_DIR}/gh-runs-${sha}.json"
+
+  if [[ -n "${MA_PREPUSH_GITHUB_RUNS_JSON:-}" ]]; then
+    printf '%s' "${MA_PREPUSH_GITHUB_RUNS_JSON}" > "${runs_json_file}"
+  elif [[ -n "${MA_PREPUSH_GITHUB_RUNS_FILE:-}" ]]; then
+    if [[ ! -f "${MA_PREPUSH_GITHUB_RUNS_FILE}" ]]; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] GitHub runs mock file not found!"
+        echo "  Tag    : ${vtag} (${sha:0:12})"
+        echo "  File   : ${MA_PREPUSH_GITHUB_RUNS_FILE}"
+        echo "  Policy : Lock 2.4 is NON-WAIVABLE."
+        echo "========================================================================"
+      } >&2
+      return 1
+    fi
+    cp "${MA_PREPUSH_GITHUB_RUNS_FILE}" "${runs_json_file}"
+  else
+    if ! command -v gh >/dev/null 2>&1; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] GitHub CLI (gh) is required to verify cloud workflows!"
+        echo "  Tag    : ${vtag} (${sha:0:12})"
+        echo "  Policy : Lock 2.4 is NON-WAIVABLE. Install and authenticate gh CLI before tagging."
+        echo "========================================================================"
+      } >&2
+      return 1
+    fi
+    local gh_repo="${MA_PREPUSH_GH_REPO:-xJogger/MangaAlpha}"
+    local gh_err_file="${TMP_DIR}/gh-err-${sha}.log"
+    if ! gh api "repos/${gh_repo}/actions/runs?head_sha=${sha}&per_page=50" </dev/null > "${runs_json_file}" 2>"${gh_err_file}"; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] Failed to query GitHub Actions runs via gh api!"
+        echo "  Tag    : ${vtag} (${sha:0:12})"
+        echo "  Repo   : ${gh_repo}"
+        if [[ -s "${gh_err_file}" ]]; then
+          echo "  Error  : $(head -n 3 "${gh_err_file}" | tr '\n' ' ')"
+        fi
+        echo "  Policy : Lock 2.4 is NON-WAIVABLE. Verify network/gh auth and retry."
+        echo "========================================================================"
+      } >&2
+      return 1
+    fi
+  fi
+
+  python3 - "${runs_json_file}" "${vtag}" "${sha}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+runs_file, vtag, target_sha = sys.argv[1], sys.argv[2], sys.argv[3].strip().lower()
+try:
+    payload = json.loads(Path(runs_file).read_text(encoding="utf-8"))
+except Exception as exc:
+    print("========================================================================", file=sys.stderr)
+    print(f"[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] Invalid GitHub Actions JSON payload: {exc}", file=sys.stderr)
+    print(f"  Tag    : {vtag} ({target_sha[:12]})", file=sys.stderr)
+    print("  Policy : Lock 2.4 is NON-WAIVABLE.", file=sys.stderr)
+    print("========================================================================", file=sys.stderr)
+    sys.exit(1)
+
+runs = payload.get("workflow_runs") if isinstance(payload, dict) else None
+if not isinstance(runs, list):
+    print("========================================================================", file=sys.stderr)
+    print("[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] GitHub Actions response missing workflow_runs list!", file=sys.stderr)
+    print(f"  Tag    : {vtag} ({target_sha[:12]})", file=sys.stderr)
+    print("  Policy : Lock 2.4 is NON-WAIVABLE.", file=sys.stderr)
+    print("========================================================================", file=sys.stderr)
+    sys.exit(1)
+
+required_workflows = (
+    ("CI", ".github/workflows/test.yml"),
+    ("Extended Verification", ".github/workflows/extended-verify.yml"),
+)
+
+def is_attempt_one(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val == 1
+
+def attempt_gt_one(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 1
+
+bad_conclusions = {"failure", "timed_out", "action_required", "startup_failure", "stale"}
+
+failures: list[str] = []
+for wf_name, wf_path in required_workflows:
+    matched = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        run_sha = str(run.get("head_sha") or "").strip().lower()
+        if run_sha != target_sha:
+            continue
+        if run.get("path") == wf_path or run.get("name") == wf_name:
+            matched.append(run)
+
+    if not matched:
+        failures.append(f"{wf_name} ({wf_path}): missing workflow run for commit {target_sha[:12]}")
+        continue
+
+    main_runs = [r for r in matched if r.get("head_branch") == "main"]
+    candidates = main_runs if main_runs else matched
+
+    retried = [r for r in candidates if attempt_gt_one(r.get("run_attempt"))]
+    if retried:
+        attempts = ", ".join(str(r.get("run_attempt")) for r in retried)
+        failures.append(
+            f"{wf_name} ({wf_path}): run_attempt={attempts} (> 1); "
+            "Attempt-1 clean pass is required (re-runs/retries do not qualify)"
+        )
+        continue
+
+    failed_runs = [
+        r for r in candidates
+        if r.get("status") == "completed" and str(r.get("conclusion") or "").lower() in bad_conclusions
+    ]
+    if failed_runs:
+        conclusions = ", ".join(str(r.get("conclusion")) for r in failed_runs)
+        failures.append(
+            f"{wf_name} ({wf_path}): failed run on commit {target_sha[:12]} (conclusion={conclusions})"
+        )
+        continue
+
+    passing_attempt1 = [
+        r for r in candidates
+        if r.get("status") == "completed"
+        and r.get("conclusion") == "success"
+        and is_attempt_one(r.get("run_attempt"))
+    ]
+    if not passing_attempt1:
+        details = "; ".join(
+            f"branch={r.get('head_branch')!r} status={r.get('status')!r} "
+            f"conclusion={r.get('conclusion')!r} attempt={r.get('run_attempt')!r}"
+            for r in candidates[:5]
+        )
+        failures.append(f"{wf_name} ({wf_path}): not completed+success on Attempt-1 ({details})")
+
+if failures:
+    print("========================================================================", file=sys.stderr)
+    print("[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] Cloud GitHub Actions Attempt-1 gate FAILED!", file=sys.stderr)
+    print(f"  Tag        : {vtag}", file=sys.stderr)
+    print(f"  Commit SHA : {target_sha}", file=sys.stderr)
+    for msg in failures:
+        print(f"  - {msg}", file=sys.stderr)
+    print("  Policy     : Lock 2.4 is NON-WAIVABLE. Both 'CI' and 'Extended Verification'", file=sys.stderr)
+    print("               must be completed + success with run_attempt == 1 on this exact commit.", file=sys.stderr)
+    print("========================================================================", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Pre-scan pushed refs for mixed branch + v* tag detection (Lock 2.1).
+HAS_NON_DELETE_BRANCH=0
+FIRST_BRANCH_REF=""
+HAS_NON_DELETE_VTAG=0
+FIRST_VTAG_REF=""
+for entry in "${PUSH_LINES[@]}"; do
+  read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
+  if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
+    continue
+  fi
+  if [[ "${remote_ref}" == refs/heads/* || "${local_ref}" == refs/heads/* ]]; then
+    HAS_NON_DELETE_BRANCH=1
+    if [[ -z "${FIRST_BRANCH_REF}" ]]; then
+      FIRST_BRANCH_REF="${remote_ref:-${local_ref}}"
+    fi
+  fi
+  if [[ "${remote_ref}" == refs/tags/v* || "${local_ref}" == refs/tags/v* ]]; then
+    HAS_NON_DELETE_VTAG=1
+    if [[ -z "${FIRST_VTAG_REF}" ]]; then
+      FIRST_VTAG_REF="${remote_ref:-${local_ref}}"
+    fi
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# Pass 1 / Layer 1: Full-history privacy/secret scan (ALL pushes, ZERO waiver!)
+# ---------------------------------------------------------------------------
 for entry in "${PUSH_LINES[@]}"; do
   read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
   if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
     continue
   fi
 
-  # -------------------------------------------------------------------------
-  # Layer 1: Full-history privacy/secret scan (ALL pushes, ZERO waiver!)
-  # -------------------------------------------------------------------------
   scan_cmd=(
     python3 "${PRIVACY_SCANNER}"
     --repo "${REPO_ROOT}"
@@ -120,22 +306,115 @@ for entry in "${PUSH_LINES[@]}"; do
     } >&2
     exit 1
   fi
+done
 
-  # -------------------------------------------------------------------------
-  # Layer 2: Formal release tag (vX.Y.Z) blast-radius gate receipts check
-  # -------------------------------------------------------------------------
-  tag_name=""
-  if [[ "${remote_ref}" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-    tag_name="${BASH_REMATCH[1]}"
-  elif [[ "${local_ref}" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-    tag_name="${BASH_REMATCH[1]}"
-  fi
+# ---------------------------------------------------------------------------
+# Pass 2 / Layer 2: Release tag (v*) 4 non-waivable pre-locks + gate receipts
+# ---------------------------------------------------------------------------
+if [[ "${HAS_NON_DELETE_VTAG}" -eq 1 && "${HAS_NON_DELETE_BRANCH}" -eq 1 ]]; then
+  {
+    echo "========================================================================"
+    echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.1] Combined branch + v* tag push is forbidden!"
+    echo "  Branch : ${FIRST_BRANCH_REF}"
+    echo "  Tag    : ${FIRST_VTAG_REF}"
+    echo "  Policy : Lock 2.1 is NON-WAIVABLE. Push main first, wait for cloud CI &"
+    echo "           Extended Verification Attempt-1 green, then push the v* tag alone."
+    echo "========================================================================"
+  } >&2
+  exit 1
+fi
 
-  if [[ -z "${tag_name}" ]]; then
+DOCS_DRIFT_CHECKED=0
+for entry in "${PUSH_LINES[@]}"; do
+  read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
+  if [[ -z "${local_oid:-}" ]] || is_zero_oid "${local_oid}"; then
     continue
   fi
 
-  tagged_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${local_oid}^{commit}")"
+  vtag_name=""
+  if [[ "${remote_ref}" =~ ^refs/tags/(v.+)$ ]]; then
+    vtag_name="${BASH_REMATCH[1]}"
+  elif [[ "${local_ref}" =~ ^refs/tags/(v.+)$ ]]; then
+    vtag_name="${BASH_REMATCH[1]}"
+  fi
+  if [[ -z "${vtag_name}" ]]; then
+    continue
+  fi
+
+  # Lock 2.2 (NON-WAIVABLE): tag commit SHA MUST equal remote refs/heads/main HEAD.
+  tagged_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${local_oid}^{commit}" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ ! "${tagged_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.2] Tag does not resolve to a valid commit SHA!"
+      echo "  Tag    : ${vtag_name}"
+      echo "  Policy : Lock 2.2 is NON-WAIVABLE."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
+
+  remote_target="${REMOTE_URL:-${REMOTE_NAME}}"
+  set +e
+  ls_remote_out="$(git -C "${REPO_ROOT}" ls-remote -- "${remote_target}" refs/heads/main </dev/null 2>/dev/null)"
+  ls_remote_rc=$?
+  set -e
+  if [[ "${ls_remote_rc}" -ne 0 ]]; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.2] Failed to query remote refs/heads/main!"
+      echo "  Tag    : ${vtag_name} (${tagged_sha})"
+      echo "  Remote : ${REMOTE_LABEL}"
+      echo "  Policy : Lock 2.2 is NON-WAIVABLE. Ensure remote is reachable and main is pushed."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
+
+  remote_main_sha="$(printf '%s\n' "${ls_remote_out}" | awk '$2 == "refs/heads/main" { print tolower($1); exit }')"
+  if [[ ! "${remote_main_sha}" =~ ^[0-9a-f]{40}$ ]] || [[ "${tagged_sha}" != "${remote_main_sha}" ]]; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.2] Tag commit SHA does not match remote main HEAD!"
+      echo "  Tag             : ${vtag_name}"
+      echo "  Tagged SHA      : ${tagged_sha}"
+      echo "  Remote main SHA : ${remote_main_sha:-<missing refs/heads/main>}"
+      echo "  Policy          : Lock 2.2 is NON-WAIVABLE. Push to main first, wait for cloud"
+      echo "                    CI + Extended Verification Attempt-1 green, then tag main HEAD."
+      echo "========================================================================"
+    } >&2
+    exit 1
+  fi
+
+  # Lock 2.3 (NON-WAIVABLE): local docs drift guard when check_drift.py is present.
+  if [[ "${DOCS_DRIFT_CHECKED}" -eq 0 ]]; then
+    DOCS_DRIFT_SCRIPT="${MA_PREPUSH_DOCS_DRIFT_SCRIPT:-${REPO_ROOT}/../MangaAlpha-docs/tools/docs-capture/check_drift.py}"
+    if [[ -f "${DOCS_DRIFT_SCRIPT}" ]]; then
+      if ! python3 "${DOCS_DRIFT_SCRIPT}" --source-repo "${REPO_ROOT}" </dev/null; then
+        {
+          echo "========================================================================"
+          echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] Docs drift check FAILED!"
+          echo "  Tag    : ${vtag_name} (${tagged_sha:0:12})"
+          echo "  Script : ${DOCS_DRIFT_SCRIPT}"
+          echo "  Policy : Lock 2.3 is NON-WAIVABLE. Fix docs drift before tagging."
+          echo "========================================================================"
+        } >&2
+        exit 1
+      fi
+    fi
+    DOCS_DRIFT_CHECKED=1
+  fi
+
+  # Lock 2.4 (NON-WAIVABLE): verify cloud GitHub Actions dual workflows passed on Attempt 1.
+  if ! verify_cloud_workflows_attempt1 "${vtag_name}" "${tagged_sha}"; then
+    exit 1
+  fi
+
+  # Formal semver release tags (vX.Y.Z) additionally require blast-radius local gate receipts.
+  if [[ ! "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    continue
+  fi
+  tag_name="${vtag_name}"
   prev_tag="$(resolve_prev_formal_tag "${tag_name}")"
 
   gate_json="${TMP_DIR}/gate-${tag_name}.json"
@@ -166,7 +445,7 @@ for entry in "${PUSH_LINES[@]}"; do
     exit 1
   fi
 
-  # Check 2A Human-Approved Break-Glass Waiver:
+  # Check 2A Human-Approved Break-Glass Waiver (for local gate receipts ONLY):
   # BOTH MA_GATE_WAIVER_APPROVED_BY_USER=1 AND collapsed non-whitespace reason length >= 8 required.
   raw_reason="${MA_GATE_WAIVER_REASON:-}"
   trimmed_reason="$(python3 -c 'import sys; print(" ".join(sys.argv[1].split()))' "${raw_reason}")"
@@ -226,7 +505,7 @@ PY
     continue
   fi
 
-  # Hard block Layer 2 release tag push with actionable remediation commands.
+  # Hard block Layer 2 release tag push with actionable authoritative runner commands.
   python3 - "${gate_json}" "${tag_name}" "${prev_tag}" "${tagged_sha}" <<'PY'
 import json
 from pathlib import Path
@@ -245,21 +524,16 @@ print(f"  Commit SHA   : {commit_sha}", file=sys.stderr)
 print(f"  Diff Base    : {prev_tag or '<empty-tree>'}", file=sys.stderr)
 print(f"  Receipt File : {receipt_file}", file=sys.stderr)
 if missing:
-    print("  Missing Gates:", file=sys.stderr)
+    print("  Missing Gates (run each authoritative runner below; receipts are issued automatically):", file=sys.stderr)
     for g in missing:
         print(f"    - {g}", file=sys.stderr)
-        print(f"        run   : {commands.get(g, '')}", file=sys.stderr)
-        print(
-            f"        record: python3 scripts/compute-required-gates.py "
-            f"--record-receipt {g} --commit {commit_sha} --status PASS --evidence \"<summary>\"",
-            file=sys.stderr,
-        )
+        print(f"        run : {commands.get(g, '')}", file=sys.stderr)
 if failed:
     print("  Failed Gates:", file=sys.stderr)
     for g in failed:
         print(f"    - {g} (recorded status != PASS)", file=sys.stderr)
-        print(f"        run   : {commands.get(g, '')}", file=sys.stderr)
-print("  Break-Glass (explicit human approval ONLY):", file=sys.stderr)
+        print(f"        run : {commands.get(g, '')}", file=sys.stderr)
+print("  Break-Glass (explicit human approval ONLY; local receipts only):", file=sys.stderr)
 print("    MA_GATE_WAIVER_APPROVED_BY_USER=1 MA_GATE_WAIVER_REASON=\"<>=8 chars reason>\" git push ...", file=sys.stderr)
 print("========================================================================", file=sys.stderr)
 PY
