@@ -1160,7 +1160,7 @@ func (c *Coordinator) scheduleFallbackFullScan(libraryID string) bool {
 		}
 		var timer *time.Timer
 		timer = time.AfterFunc(rem, func() {
-			c.onFallbackTimerFired(libraryID, timer, starter)
+			c.onFallbackTimerFired(libraryID, &timer, starter)
 		})
 		c.fallbackTimers[libraryID] = timer
 	}
@@ -1168,11 +1168,11 @@ func (c *Coordinator) scheduleFallbackFullScan(libraryID string) bool {
 	return true
 }
 
-func (c *Coordinator) onFallbackTimerFired(libraryID string, self *time.Timer, starter FullScanStarter) {
+func (c *Coordinator) onFallbackTimerFired(libraryID string, selfPtr **time.Timer, starter FullScanStarter) {
 	c.lifecycleMu.RLock()
 	defer c.lifecycleMu.RUnlock()
 	c.mu.Lock()
-	if c.ctx.Err() != nil || c.fallbackTimers[libraryID] != self {
+	if c.ctx.Err() != nil || selfPtr == nil || *selfPtr == nil || c.fallbackTimers[libraryID] != *selfPtr {
 		c.mu.Unlock()
 		return
 	}

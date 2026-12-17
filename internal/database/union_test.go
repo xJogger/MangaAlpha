@@ -25,6 +25,8 @@ func TestNormalizeUnionSeriesPath(t *testing.T) {
 		{".", "."},
 		{"/RootA/Oneshot/Short01.cbz", "Oneshot/Short01.cbz"},
 		{"RootA/Short01.cbz", "Short01.cbz"},
+		// §5.15: preserve raw Unicode bytes (Kangxi radical, NFD kana dakuten, halfwidth katakana) without NFC/NFKC folding.
+		{"RootA/⿁滅/ス\u3099ター/ｺﾐｯｸ", "⿁滅/ス\u3099ター/ｺﾐｯｸ"},
 	}
 	for _, tc := range cases {
 		if got := NormalizeUnionSeriesPath(tc.in); got != tc.want {

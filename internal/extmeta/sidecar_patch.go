@@ -162,6 +162,10 @@ func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database
 		m.mu.Unlock()
 		return ErrUnavailable
 	}
+	if m.patching[src.ID] != nil {
+		m.mu.Unlock()
+		return ErrBusy
+	}
 	patchDone := make(chan struct{})
 	if m.patching == nil {
 		m.patching = make(map[string]chan struct{})
@@ -183,7 +187,9 @@ func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database
 				m.invalidateFallbackCoverCacheLocked()
 			}
 		}
-		delete(m.patching, src.ID)
+		if m.patching[src.ID] == patchDone {
+			delete(m.patching, src.ID)
+		}
 		close(patchDone)
 		m.mu.Unlock()
 	}()

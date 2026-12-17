@@ -1967,3 +1967,118 @@ func TestCoordinatorTruncatedFallbackScanLeadingTrailingCoalesceAndClose(t *test
 		t.Fatalf("armed trailing timer fired after Close(): before=%d after=%d", callsBeforeClose, after)
 	}
 }
+
+func TestCoordinatorFallbackTimerShortCooldownRaceStress(t *testing.T) {
+	t.Run("deterministic_1ns_and_1ms_remaining_cooldown", func(t *testing.T) {
+		const (
+			cooldown = 10 * time.Millisecond
+			rounds   = 60
+		)
+		var clockMu sync.Mutex
+		curTime := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			curTime = curTime.Add(d)
+			clockMu.Unlock()
+		}
+
+		starter := newFakeScanStarter()
+		coord := NewWithOptions(nil, nil, nil, starter, nil, Options{
+			FallbackScanCooldown: cooldown,
+			NowFunc:              nowFn,
+		})
+		defer coord.Close()
+
+		expectedCalls := 0
+		for round := 0; round < rounds; round++ {
+			// Advance past cooldown so the first call fires the leading scan immediately.
+			advance(cooldown * 2)
+			if ok := coord.scheduleFallbackFullScan("lib-short-race"); !ok {
+				t.Fatalf("round %d: leading scheduleFallbackFullScan returned false", round)
+			}
+			expectedCalls++
+			if got := len(starter.snapshotCalls()); got != expectedCalls {
+				t.Fatalf("round %d: leading calls = %d, want %d", round, got, expectedCalls)
+			}
+
+			// Alternate between 1ns (extreme race window) and 1ms remaining cooldown.
+			rem := time.Millisecond
+			if round%2 == 0 {
+				rem = time.Nanosecond
+			}
+			advance(cooldown - rem)
+			if ok := coord.scheduleFallbackFullScan("lib-short-race"); !ok {
+				t.Fatalf("round %d: trailing scheduleFallbackFullScan returned false", round)
+			}
+			expectedCalls++
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(starter.snapshotCalls()) >= expectedCalls {
+					break
+				}
+				time.Sleep(500 * time.Microsecond)
+			}
+			if got := len(starter.snapshotCalls()); got != expectedCalls {
+				coord.mu.Lock()
+				stuck := coord.fallbackTimers["lib-short-race"] != nil
+				coord.mu.Unlock()
+				t.Fatalf("round %d (rem=%v): trailing scan missed; calls=%d want=%d fallbackTimerStuck=%v",
+					round, rem, got, expectedCalls, stuck)
+			}
+
+			coord.mu.Lock()
+			remaining := len(coord.fallbackTimers)
+			coord.mu.Unlock()
+			if remaining != 0 {
+				t.Fatalf("round %d (rem=%v): fallbackTimers not cleared after trailing fire: len=%d", round, rem, remaining)
+			}
+		}
+	})
+
+	t.Run("real_clock_1ms_cooldown_concurrent_stress", func(t *testing.T) {
+		starter := newFakeScanStarter()
+		coord := NewWithOptions(nil, nil, nil, starter, nil, Options{
+			FallbackScanCooldown: time.Millisecond,
+		})
+		defer coord.Close()
+
+		var wg sync.WaitGroup
+		for worker := 0; worker < 4; worker++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 40; i++ {
+					coord.scheduleFallbackFullScan("lib-real-1ms")
+					time.Sleep(250 * time.Microsecond)
+				}
+			}()
+		}
+		wg.Wait()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			coord.mu.Lock()
+			rem := len(coord.fallbackTimers)
+			coord.mu.Unlock()
+			if rem == 0 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		coord.mu.Lock()
+		remaining := len(coord.fallbackTimers)
+		coord.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("real-clock 1ms stress left %d stuck fallback timers", remaining)
+		}
+		if calls := len(starter.snapshotCalls()); calls < 2 {
+			t.Fatalf("expected multiple fallback scans during real-clock 1ms stress, got %d", calls)
+		}
+	})
+}

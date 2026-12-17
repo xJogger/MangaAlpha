@@ -1487,3 +1487,120 @@ VALUES('open-1', 'ホ`+"\u309A"+`ケット冒険記', 'Cafe`+"\u0301"+` Starligh
 		t.Fatalf("upgraded small openMeta search = (%+v, %v), want open-1", hits, err)
 	}
 }
+
+func TestPatchGalleryV1SidecarUnicodeReentrantGuard(t *testing.T) {
+	ctx := t.Context()
+	store, m, root := newTestManager(t, ManagerOptions{})
+
+	upstream := filepath.Join(root, "gallery_reentrant.sqlite")
+	createPatchGalleryUpstream(t, upstream, false, []patchFixtureGalleryRow{
+		{gid: 70001, title: "[星光社] 晨曦物语", category: "Non-H"},
+		{gid: 70002, title: "[星光社] ホ\u309Aケット星図", category: "Non-H"},
+		{gid: 70003, title: "[星光社] 晴空铁道", category: "Non-H"},
+	})
+	src := addManagerSource(t, m, database.MetadataSource{
+		Kind:      KindOfflineSQLite,
+		Name:      "Reentrant Patch Gallery",
+		LocalPath: upstream,
+	})
+	syncManagerFixture(t, m, src, false, "success")
+	savedSrc, err := store.GetMetadataSource(ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct reentrant call while m.patching[src.ID] is already active must return ErrBusy
+	//    without overwriting/closing/deleting the existing channel or unloading the sidecar.
+	existingCh := make(chan struct{})
+	m.mu.Lock()
+	origSidecar := m.sidecars[src.ID]
+	m.patching[src.ID] = existingCh
+	m.mu.Unlock()
+	t.Cleanup(func() {
+		m.mu.Lock()
+		if m.patching[src.ID] == existingCh {
+			delete(m.patching, src.ID)
+		}
+		m.mu.Unlock()
+		select {
+		case <-existingCh:
+		default:
+			close(existingCh)
+		}
+	})
+
+	if err := m.patchGalleryV1SidecarUnicode(ctx, savedSrc); !errors.Is(err, ErrBusy) {
+		t.Fatalf("reentrant patchGalleryV1SidecarUnicode = %v, want ErrBusy", err)
+	}
+
+	m.mu.RLock()
+	gotCh := m.patching[src.ID]
+	gotSidecar := m.sidecars[src.ID]
+	m.mu.RUnlock()
+	if gotCh != existingCh {
+		t.Fatalf("m.patching[%q] was overwritten or deleted: got=%v want=%v", src.ID, gotCh, existingCh)
+	}
+	select {
+	case <-existingCh:
+		t.Fatal("existing patching channel was unexpectedly closed by reentrant call")
+	default:
+	}
+	if gotSidecar != origSidecar || gotSidecar == nil {
+		t.Fatalf("sidecar handle was unexpectedly unloaded/changed by reentrant call")
+	}
+
+	// Release the simulated active patch slot.
+	m.mu.Lock()
+	delete(m.patching, src.ID)
+	m.mu.Unlock()
+	close(existingCh)
+
+	// 2. Defer cleanup must only delete m.patching[src.ID] when it still points to its own patchDone
+	//    channel (never deleting a different channel installed for the same source ID).
+	sentinelCh := make(chan struct{})
+	var ownPatchDone chan struct{}
+	m.mu.Lock()
+	m.patchPhase2HookForTest = func(_ context.Context, id string) {
+		m.mu.Lock()
+		ownPatchDone = m.patching[id]
+		m.patching[id] = sentinelCh
+		m.mu.Unlock()
+	}
+	m.mu.Unlock()
+	t.Cleanup(func() {
+		m.mu.Lock()
+		m.patchPhase2HookForTest = nil
+		if m.patching[src.ID] == sentinelCh {
+			delete(m.patching, src.ID)
+		}
+		m.mu.Unlock()
+		select {
+		case <-sentinelCh:
+		default:
+			close(sentinelCh)
+		}
+	})
+
+	if err := m.patchGalleryV1SidecarUnicode(ctx, savedSrc); err != nil {
+		t.Fatalf("patchGalleryV1SidecarUnicode with replaced channel failed: %v", err)
+	}
+	if ownPatchDone == nil {
+		t.Fatal("expected Phase 2 hook to observe active patchDone channel")
+	}
+	select {
+	case <-ownPatchDone:
+	default:
+		t.Fatal("expected own patchDone channel to be closed on defer exit")
+	}
+	m.mu.RLock()
+	afterCh := m.patching[src.ID]
+	m.mu.RUnlock()
+	if afterCh != sentinelCh {
+		t.Fatalf("defer deleted non-matching m.patching[%q]: got=%v want=%v", src.ID, afterCh, sentinelCh)
+	}
+	select {
+	case <-sentinelCh:
+		t.Fatal("non-matching sentinel channel was unexpectedly closed")
+	default:
+	}
+}

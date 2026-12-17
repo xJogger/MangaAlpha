@@ -250,8 +250,8 @@ async function ensureWasmReady(
     wasmBuffer?: ArrayBuffer,
     wasmUrl?: string,
 ): Promise<BubbleCoreWasm> {
-    const instance = await ensureWasmInstance(wasmBuffer, wasmUrl);
     consumePendingModelOomError();
+    const instance = await ensureWasmInstance(wasmBuffer, wasmUrl);
     loadPendingModelIntoWasm(instance);
     return instance;
 }

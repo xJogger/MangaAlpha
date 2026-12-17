@@ -9107,5 +9107,81 @@ test('v4.5.2 4-P2-5: BubbleDetectorWorker decouples wasmInitPromise from model l
     assert.equal(h.posted[0].wasmLoadFailed, true);
     assert.notEqual(h.posted[0].oom, true);
   }
+
+  // Scenario D (R2-P2): initWasm instantiation throws WasmOomError -> subsequent renderSticker / detect
+  // (both without wasmUrl and with wasmUrl) must immediately report oom:true (NOT wasmLoadFailed)
+  // and NEVER trigger a second .wasm fetch/instantiation (§6.14 wasmFetches <= 1).
+  const r2p2Cases = [
+    { name: 'url_init_then_renderSticker_no_url', initVia: 'url', op: 'renderSticker', withOpUrl: false },
+    { name: 'url_init_then_renderSticker_with_url', initVia: 'url', op: 'renderSticker', withOpUrl: true },
+    { name: 'url_init_then_detect_no_url', initVia: 'url', op: 'detect', withOpUrl: false },
+    { name: 'url_init_then_detect_with_url', initVia: 'url', op: 'detect', withOpUrl: true },
+    { name: 'bytes_init_then_renderSticker_with_url', initVia: 'bytes', op: 'renderSticker', withOpUrl: true },
+    { name: 'bytes_init_then_detect_with_url', initVia: 'bytes', op: 'detect', withOpUrl: true },
+  ];
+  for (let idx = 0; idx < r2p2Cases.length; idx += 1) {
+    const tc = r2p2Cases[idx];
+    let instantiateCalls = 0;
+    let loadUrlCalls = 0;
+    const h = createWorkerHarness({
+      instantiateImpl: async () => {
+        instantiateCalls += 1;
+        throw new WasmOomError(`wasm bytes OOM (${tc.name})`);
+      },
+      loadUrlImpl: async () => {
+        loadUrlCalls += 1;
+        throw new WasmOomError(`wasm url OOM (${tc.name})`);
+      },
+      renderStickerImpl: () => null,
+    });
+
+    if (tc.initVia === 'url') {
+      await h.send({ type: 'initWasm', wasmUrl: 'https://reader.example/models/bubble_core.wasm' });
+    } else {
+      await h.send({ type: 'initWasm', wasmBuffer: new ArrayBuffer(16) });
+    }
+    assert.equal(h.posted.length, 0, `${tc.name}: initWasm OOM must defer until next request with id`);
+
+    const reqId = 100 + idx;
+    const urlField = tc.withOpUrl ? { wasmUrl: 'https://reader.example/models/bubble_core.wasm' } : {};
+    if (tc.op === 'renderSticker') {
+      await h.send({
+        type: 'renderSticker',
+        id: reqId,
+        ...urlField,
+        modelRgbaBuffer: new ArrayBuffer(16),
+        hdRgbaBuffer: new ArrayBuffer(16),
+        hdPixelWidth: 2,
+        hdPixelHeight: 2,
+        roi: {},
+      });
+    } else {
+      await h.send({
+        type: 'detect',
+        id: reqId,
+        ...urlField,
+        width: 2,
+        height: 2,
+        rgbaBuffer: new ArrayBuffer(16),
+        options: {},
+      });
+    }
+
+    assert.equal(h.posted.length, 1, `${tc.name}: expected exactly one response`);
+    assert.equal(h.posted[0].id, reqId, `${tc.name}: response id mismatch`);
+    assert.equal(h.posted[0].oom, true, `${tc.name}: initWasm OOM must report oom: true`);
+    assert.notEqual(
+      h.posted[0].wasmLoadFailed,
+      true,
+      `${tc.name}: initWasm OOM must NOT be masked as wasmLoadFailed`,
+    );
+    if (tc.initVia === 'url') {
+      assert.equal(loadUrlCalls, 1, `${tc.name}: must NOT trigger a second .wasm fetch`);
+      assert.equal(instantiateCalls, 0, `${tc.name}: unexpected bytes instantiation`);
+    } else {
+      assert.equal(instantiateCalls, 1, `${tc.name}: must NOT trigger a second bytes instantiation`);
+      assert.equal(loadUrlCalls, 0, `${tc.name}: must NOT trigger any .wasm URL fetch after bytes OOM`);
+    }
+  }
 });
 

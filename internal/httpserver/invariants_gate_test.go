@@ -1809,3 +1809,229 @@ func TestInvariantV451Gates(t *testing.T) {
 		}
 	}
 }
+
+func TestInvariantV452Gates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	readRel := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+	parseRelAST := func(rel string) (*token.FileSet, *ast.File, []byte) {
+		t.Helper()
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, full, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		return fset, fileAST, raw
+	}
+	listProdGoFiles := func(relDir string) []string {
+		t.Helper()
+		absDir := filepath.Join(repoRoot, filepath.FromSlash(relDir))
+		var files []string
+		err := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			files = append(files, path)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", relDir, err)
+		}
+		if len(files) == 0 {
+			t.Fatalf("expected non-empty production Go files in %s", relDir)
+		}
+		return files
+	}
+
+	// 1. §5.15 internal/extmeta/sidecar_patch.go (and all production Go files in internal/extmeta/)
+	//    must NEVER execute full-table FTS5 'integrity-check' in production (test-only).
+	sidecarPatchSrc := readRel("internal/extmeta/sidecar_patch.go")
+	if strings.Contains(strings.ToLower(sidecarPatchSrc), "'integrity-check'") {
+		t.Fatal("internal/extmeta/sidecar_patch.go must not contain FTS5 'integrity-check' string (§5.15)")
+	}
+	for _, path := range listProdGoFiles("internal/extmeta") {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			unquoted, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return true
+			}
+			if strings.Contains(strings.ToLower(unquoted), "integrity-check") {
+				pos := fset.Position(lit.Pos())
+				t.Fatalf("%s:%d must not contain FTS5 integrity-check string literal in production (§5.15)", path, pos.Line)
+			}
+			return true
+		})
+	}
+
+	// 2. §5.15 internal/database/union.go and internal/database/union_scoped.go (and NormalizeUnionSeriesPath)
+	//    must NEVER reference CanonicalizeUnicode, norm.NFC, norm.NFKC, or internal/cjk.
+	for _, rel := range []string{"internal/database/union.go", "internal/database/union_scoped.go"} {
+		fset, fileAST, raw := parseRelAST(rel)
+		src := string(raw)
+		for _, forbidden := range []string{"CanonicalizeUnicode", "norm.NFC", "norm.NFKC", "internal/cjk"} {
+			if strings.Contains(src, forbidden) {
+				t.Fatalf("%s must not reference %q (§5.15)", rel, forbidden)
+			}
+		}
+		for _, imp := range fileAST.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if strings.HasSuffix(unquoted, "/internal/cjk") || unquoted == "golang.org/x/text/unicode/norm" {
+				t.Fatalf("%s must not import %q (§5.15)", rel, unquoted)
+			}
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.Ident:
+				if node.Name == "CanonicalizeUnicode" {
+					pos := fset.Position(node.Pos())
+					t.Fatalf("%s:%d must not reference CanonicalizeUnicode (§5.15)", rel, pos.Line)
+				}
+			case *ast.SelectorExpr:
+				if node.Sel.Name == "CanonicalizeUnicode" || node.Sel.Name == "NFC" || node.Sel.Name == "NFKC" {
+					if x, ok := node.X.(*ast.Ident); ok && (x.Name == "norm" || x.Name == "cjk") {
+						pos := fset.Position(node.Pos())
+						t.Fatalf("%s:%d must not reference %s.%s (§5.15)", rel, pos.Line, x.Name, node.Sel.Name)
+					}
+				}
+			}
+			return true
+		})
+		if rel == "internal/database/union.go" {
+			foundNormFn := false
+			for _, decl := range fileAST.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name == nil || fn.Name.Name != "NormalizeUnionSeriesPath" || fn.Body == nil {
+					continue
+				}
+				foundNormFn = true
+				start := fset.Position(fn.Body.Pos()).Offset
+				end := fset.Position(fn.Body.End()).Offset
+				if start >= 0 && end > start && end <= len(raw) {
+					bodySrc := string(raw[start:end])
+					for _, forbidden := range []string{"CanonicalizeUnicode", "norm.NFC", "norm.NFKC", "internal/cjk"} {
+						if strings.Contains(bodySrc, forbidden) {
+							t.Fatalf("%s NormalizeUnionSeriesPath must not reference %q (§5.15)", rel, forbidden)
+						}
+					}
+				}
+			}
+			if !foundNormFn {
+				t.Fatalf("%s: NormalizeUnionSeriesPath not found", rel)
+			}
+		}
+	}
+
+	// 3. §5.15 Non-test production Go files in internal/cjk/ must NEVER call norm.NFKC or norm.NFKD.
+	for _, path := range listProdGoFiles("internal/cjk") {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		src := string(raw)
+		if strings.Contains(src, "norm.NFKC") || strings.Contains(src, "norm.NFKD") {
+			t.Fatalf("%s must not call norm.NFKC or norm.NFKD (§5.15)", path)
+		}
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, path, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		normAliases := map[string]bool{}
+		hasDotNorm := false
+		for _, imp := range fileAST.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || unquoted != "golang.org/x/text/unicode/norm" {
+				continue
+			}
+			if imp.Name == nil {
+				normAliases["norm"] = true
+			} else if imp.Name.Name == "." {
+				hasDotNorm = true
+			} else if imp.Name.Name != "_" {
+				normAliases[imp.Name.Name] = true
+			}
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				if x, ok := node.X.(*ast.Ident); ok && normAliases[x.Name] && (node.Sel.Name == "NFKC" || node.Sel.Name == "NFKD") {
+					pos := fset.Position(node.Pos())
+					t.Fatalf("%s:%d must not reference %s.%s (§5.15)", path, pos.Line, x.Name, node.Sel.Name)
+				}
+			case *ast.Ident:
+				if hasDotNorm && (node.Name == "NFKC" || node.Name == "NFKD") {
+					pos := fset.Position(node.Pos())
+					t.Fatalf("%s:%d must not reference norm.%s via dot-import (§5.15)", path, pos.Line, node.Name)
+				}
+			}
+			return true
+		})
+	}
+
+	// 4. §5.15 Non-test production Go files in internal/bangumi/ must NEVER import internal/extmeta.
+	for _, path := range listProdGoFiles("internal/bangumi") {
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports of %s: %v", path, err)
+		}
+		for _, imp := range fileAST.Imports {
+			unquoted, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if unquoted == "github.com/xJogger/fake-komga-115/internal/extmeta" || strings.HasSuffix(unquoted, "/internal/extmeta") {
+				t.Fatalf("%s must not import %s (§5.15)", path, unquoted)
+			}
+		}
+	}
+
+	// 5. docs/INVARIANTS.md must document both §5.15 and §6.15 contracts.
+	invText := readRel("docs/INVARIANTS.md")
+	for _, needle := range []string{"### 5.15", "### 6.15"} {
+		if !strings.Contains(invText, needle) {
+			t.Fatalf("docs/INVARIANTS.md missing required v4.5.2 section %q", needle)
+		}
+	}
+
+	// 6. §5.15 internal/netguard/ssrf.go and internal/cjk/unicode_norm.go must define ZERO func init().
+	for _, rel := range []string{"internal/netguard/ssrf.go", "internal/cjk/unicode_norm.go"} {
+		fset, fileAST, _ := parseRelAST(rel)
+		for _, decl := range fileAST.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name != nil && fn.Name.Name == "init" {
+				pos := fset.Position(fn.Pos())
+				t.Fatalf("%s:%d must not define func init() (§5.15)", rel, pos.Line)
+			}
+		}
+	}
+}
