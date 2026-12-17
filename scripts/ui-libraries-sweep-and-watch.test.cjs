@@ -3444,3 +3444,124 @@ test('v4.5.1 R2-P2-2 & R2-Nit-1: CD2 token/clearToken mutual exclusion and load-
   assert.equal(requests.some(([u, m]) => u === '/admin/api/cd2-watch' && m === 'PUT'), false, 'disabled save button must not issue PUT');
 });
 
+test('v4.5.2 2-P2-1 & 2-P2-3: library cards render 3-state watchStatus and edit modal preserves watchEnabled on transient probe error', async () => {
+  const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
+  const watchHelpersSlice = extractSlice('  // --- Realtime Watch & CloudDrive2 Helpers ---', '  // --- Home View (/) ---');
+  const libSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+
+  const libraries = [
+    {
+      id: 'lib-w-ok', name: '正常监控库', providerType: 'local', rootPath: '/data/ok', enabled: true, watchEnabled: true,
+      watchStatus: { libraryId: 'lib-w-ok', active: true, initializing: false, degraded: false, watchCount: 128, watchLimit: 524288 },
+      seriesCount: 10, bookCount: 20, comicBytes: 100,
+    },
+    {
+      id: 'lib-w-init', name: '初始化监控库', providerType: 'local', rootPath: '/data/init', enabled: true, watchEnabled: true,
+      watchStatus: { libraryId: 'lib-w-init', active: true, initializing: true, degraded: false, watchCount: 12 },
+      seriesCount: 5, bookCount: 10, comicBytes: 50,
+    },
+    {
+      id: 'lib-w-deg', name: '异常监控库', providerType: 'local', rootPath: '/data/deg', enabled: true, watchEnabled: true,
+      watchStatus: { libraryId: 'lib-w-deg', active: false, initializing: false, degraded: true, lastError: 'inotify max_user_watches limit reached (ENOSPC)' },
+      seriesCount: 8, bookCount: 16, comicBytes: 80,
+    },
+  ];
+
+  const requests = [];
+  let probeMode = 'error504';
+  const { doc, makeContainer } = createFakeDOM();
+  const body = makeContainer('admin-body');
+  const modalBody = makeContainer('modal-body');
+  const modalFoot = makeContainer('modal-foot');
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    navigator: { userAgent: 'Mozilla/5.0' },
+    location: { pathname: '/admin', search: '?tab=libraries' },
+    CSS: { escape: (v) => String(v) },
+    routeSeq: 1,
+    state: { routeSeq: 1, auth: { userId: 'u-admin', isAdmin: true }, libraries: [], extMetaBatchSubmitting: false, adminTab: 'libraries' },
+    currentUserId: () => 'u-admin',
+    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+    fmtBytes: () => '0 B',
+    fmtTime: () => '-',
+    providerLabel: (p) => p,
+    formatScheduleSummary: () => '',
+    extNormalizeChain: () => [],
+    openLibraryChainModal: () => {},
+    openBatchMaintModal: () => {},
+    confirmModal: async () => true,
+    toast: () => {},
+    navigate: () => {},
+    closeModal: () => {},
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+    openModal: (cfg) => {
+      modalBody.innerHTML = cfg.bodyHTML || '';
+      modalFoot.innerHTML = cfg.footHTML || '';
+      if (cfg.onMount) cfg.onMount(modalBody);
+    },
+    api: async (url, opts = {}) => {
+      const method = (opts.method || 'GET').toUpperCase();
+      requests.push([url, method, opts.body ? JSON.parse(JSON.stringify(opts.body)) : null]);
+      if (url === '/admin/api/libraries' && method === 'GET') return libraries;
+      if (url === '/admin/api/webdav-accounts') return [];
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/admin/api/metadata/overview') return { sources: [], libraryChains: {} };
+      if (url === '/admin/api/localfs/probe' && method === 'POST') {
+        if (probeMode === 'error504') {
+          const err = new Error('gateway timeout 504');
+          err.status = 504;
+          throw err;
+        }
+        return { kind: 'network_smb', fsType: 'cifs', watchSupported: false, reason: 'SMB 挂载不支持本地监听' };
+      }
+      return {};
+    },
+  });
+
+  vm.runInNewContext(`${actionMenuSlice}\n${watchHelpersSlice}\n${libSlice}\nthis.renderAdminLibraries = renderAdminLibraries;`, ctx);
+  await ctx.renderAdminLibraries(body);
+
+  // 1. 3-state watchStatus badges + degraded lastError detail line (zero hardcoded colors)
+  assert.match(body.innerHTML, /badge-success"[^>]*title="监听中 · 128 个目录 \/ 上限 524288">实时监控<\/span>/);
+  assert.match(body.innerHTML, /badge-accent"[^>]*>监控初始化中…<\/span>/);
+  assert.match(body.innerHTML, /badge-danger"[^>]*>实时监控异常<\/span>/);
+  assert.match(body.innerHTML, /实时监控异常：inotify max_user_watches limit reached \(ENOSPC\)/);
+  assert.equal(/#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/.test(body.innerHTML), false, 'watchStatus rendering must not hardcode colors');
+
+  // 2. Transient probe error (504) during edit preserves cb.checked=true, displays preservation hint,
+  //    and OMITS watchEnabled from PUT payload so backend *bool keeps existing value!
+  const editOkBtn = body.querySelectorAll('button[data-lib-edit]').find((b) => JSON.parse(b.getAttribute('data-lib-edit')).id === 'lib-w-ok');
+  assert.ok(editOkBtn);
+  probeMode = 'error504';
+  editOkBtn.onclick();
+  await flushMicrotasks();
+  const cb = doc.getElementById('el-watch-enabled');
+  const hint = doc.getElementById('el-watch-hint');
+  assert.equal(cb.disabled, true, 'transient probe error must disable checkbox');
+  assert.equal(cb.checked, true, 'transient probe error must NOT clobber existing cb.checked=true');
+  assert.match(hint.innerHTML, /检测目录挂载类型失败，本次保存将保留原有实时监控设置/);
+
+  requests.length = 0;
+  await doc.getElementById('el-save').onclick();
+  const putOnErr = requests.find(([u, m]) => u === '/admin/api/libraries/lib-w-ok' && m === 'PUT');
+  assert.ok(putOnErr, 'expected PUT /admin/api/libraries/lib-w-ok');
+  assert.equal(Object.prototype.hasOwnProperty.call(putOnErr[2], 'watchEnabled'), false, 'transient probe error must omit watchEnabled from PUT body');
+
+  // 3. Explicit server watchSupported=false DOES uncheck and send watchEnabled=false
+  probeMode = 'unsupported';
+  editOkBtn.onclick();
+  await flushMicrotasks();
+  assert.equal(doc.getElementById('el-watch-enabled').disabled, true);
+  assert.equal(doc.getElementById('el-watch-enabled').checked, false);
+  requests.length = 0;
+  await doc.getElementById('el-save').onclick();
+  const putUnsup = requests.find(([u, m]) => u === '/admin/api/libraries/lib-w-ok' && m === 'PUT');
+  assert.ok(putUnsup);
+  assert.equal(putUnsup[2].watchEnabled, false, 'explicit watchSupported=false must send watchEnabled=false');
+});
+
+

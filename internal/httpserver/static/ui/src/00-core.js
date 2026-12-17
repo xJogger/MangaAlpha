@@ -855,7 +855,7 @@
         return;
       }
       if (ret && typeof ret.then === 'function') {
-        Promise.resolve(ret).finally(() => {
+        Promise.resolve(ret).catch(() => {}).finally(() => {
           if (state.pollInFlightToken === runId) {
             state.pollInFlight = false;
             state.pollInFlightToken = 0;
@@ -2065,12 +2065,21 @@
   function bindLocalWatchField({ prefix, getPath, initialChecked = false, debounceMs = 400, immediate = false }) {
     const cb = document.getElementById(`${prefix}-watch-enabled`);
     const hint = document.getElementById(`${prefix}-watch-hint`);
-    if (!cb || !hint) return { trigger: () => null, read: () => false, cancel: () => {}, flush: () => Promise.resolve() };
+    if (!cb || !hint) {
+      return {
+        trigger: () => null,
+        read: () => false,
+        readPatch: () => undefined,
+        cancel: () => {},
+        flush: () => Promise.resolve(),
+      };
+    }
     let seq = 0;
     let timer = null;
     let userToggled = false;
     let preferredChecked = Boolean(initialChecked);
     let settled = false;
+    let probeError = false;
     let inFlight = null;
     cb.onchange = () => {
       userToggled = true;
@@ -2086,11 +2095,13 @@
       clearTimer();
       const mySeq = ++seq;
       settled = false;
+      probeError = false;
       const rawPath = String((typeof getPath === 'function' ? getPath() : '') || '').trim();
       if (!rawPath) {
         cb.disabled = true;
         cb.checked = false;
         hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+        probeError = false;
         settled = true;
         inFlight = null;
         return Promise.resolve();
@@ -2099,13 +2110,20 @@
       hint.innerHTML = '正在检测目录挂载类型…';
       const p = (async () => {
         let res = null;
+        let failedErr = null;
         try {
           res = await api('/admin/api/localfs/probe', { method: 'POST', body: { path: rawPath } });
         } catch (err) {
-          res = { watchSupported: false, reason: (err && err.message) ? String(err.message) : '检测目录挂载类型失败。' };
+          failedErr = err;
         }
         if (mySeq !== seq || cb.isConnected === false) return;
-        if (res && res.watchSupported === true) {
+        if (failedErr) {
+          probeError = true;
+          cb.disabled = true;
+          const detail = (failedErr && failedErr.message) ? `（${esc(String(failedErr.message))}）` : '';
+          hint.innerHTML = `检测目录挂载类型失败，本次保存将保留原有实时监控设置${detail}。`;
+        } else if (res && res.watchSupported === true) {
+          probeError = false;
           cb.disabled = false;
           cb.checked = userToggled ? preferredChecked : Boolean(initialChecked);
           if (res.watchCaveat) {
@@ -2116,6 +2134,7 @@
               : '当前目录支持原生文件实时监控。';
           }
         } else {
+          probeError = false;
           cb.disabled = true;
           cb.checked = false;
           const reason = (res && res.reason) ? String(res.reason) : '当前目录挂载类型不支持本地实时监听。';
@@ -2131,6 +2150,7 @@
       clearTimer();
       seq += 1;
       settled = false;
+      probeError = false;
       inFlight = null;
       cb.disabled = true;
       if (runNow || debounceMs <= 0) {
@@ -2148,6 +2168,7 @@
       cb.disabled = true;
       cb.checked = false;
       hint.innerHTML = '填写本地目录路径后将自动检测是否支持实时监控。';
+      probeError = false;
       settled = true;
     }
     return {
@@ -2157,12 +2178,14 @@
         seq += 1;
         inFlight = null;
         settled = false;
+        probeError = false;
       },
       flush: () => {
         clearTimer();
         return settled ? Promise.resolve() : (inFlight || runProbe());
       },
       read: () => Boolean(!cb.disabled && cb.checked),
+      readPatch: () => ((probeError || !settled) ? undefined : Boolean(!cb.disabled && cb.checked)),
     };
   }
 

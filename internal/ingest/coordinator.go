@@ -19,6 +19,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
+	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -35,19 +36,20 @@ const (
 	StatusFailed      = "failed"
 	StatusCanceled    = "canceled"
 
-	DefaultDelaySec           = 3
-	MinDelaySec               = 0
-	MaxDelaySec               = 300
-	MaxPathsPerReq            = 100
-	DefaultMaxQueue           = 2000
-	MaxRecursiveDepth         = 3
-	MaxRecursiveDirs          = 50
-	DefaultRoot115TTL         = 5 * time.Minute
-	MaxJobCacheSize           = 500
-	LocalIOSlotCap            = 4
-	DefaultLocalIOTimeout     = 15 * time.Second
-	DefaultActiveWriteDelay   = 5 * time.Second
-	DefaultMaxActiveWriteWait = 30 * time.Minute
+	DefaultDelaySec             = 3
+	MinDelaySec                 = 0
+	MaxDelaySec                 = 300
+	MaxPathsPerReq              = 100
+	DefaultMaxQueue             = 2000
+	MaxRecursiveDepth           = 3
+	MaxRecursiveDirs            = 50
+	DefaultRoot115TTL           = 5 * time.Minute
+	MaxJobCacheSize             = 500
+	LocalIOSlotCap              = 4
+	DefaultLocalIOTimeout       = 15 * time.Second
+	DefaultActiveWriteDelay     = 5 * time.Second
+	DefaultMaxActiveWriteWait   = 30 * time.Minute
+	DefaultFallbackScanCooldown = 5 * time.Minute
 )
 
 var (
@@ -91,17 +93,25 @@ type FullScanner interface {
 	AddCompletionListener(fn func(libraryID, runID, trigger, status string))
 }
 
+// FullScanStarter is an optional extension interface satisfied by *scanner.Manager.
+// When a recursive ingest refresh hits MaxRecursiveDirs or MaxRecursiveDepth,
+// Coordinator escalates to an incremental full library scan via StartLibrary.
+type FullScanStarter interface {
+	StartLibrary(ctx context.Context, libraryID, trigger string) (database.ScanRun, error)
+}
+
 type Options struct {
-	MaxQueueSize       int
-	MinAggregateWindow time.Duration
-	MaxAggregateWindow time.Duration
-	RetryDelays        []time.Duration
-	Root115CacheTTL    time.Duration
-	DelayUnit          time.Duration
-	LocalIOTimeout     time.Duration
-	ActiveWriteDelay   time.Duration
-	MaxActiveWriteWait time.Duration
-	NowFunc            func() time.Time
+	MaxQueueSize         int
+	MinAggregateWindow   time.Duration
+	MaxAggregateWindow   time.Duration
+	RetryDelays          []time.Duration
+	Root115CacheTTL      time.Duration
+	DelayUnit            time.Duration
+	LocalIOTimeout       time.Duration
+	ActiveWriteDelay     time.Duration
+	MaxActiveWriteWait   time.Duration
+	FallbackScanCooldown time.Duration
+	NowFunc              func() time.Time
 }
 
 type NotifyRequest struct {
@@ -188,18 +198,19 @@ type Coordinator struct {
 	scanner FullScanner
 	logger  *slog.Logger
 
-	maxQueueSize       int
-	maxJobCacheSize    int
-	minAggregateWindow time.Duration
-	maxAggregateWindow time.Duration
-	retryDelays        []time.Duration
-	root115TTL         time.Duration
-	delayUnit          time.Duration
-	localIOTimeout     time.Duration
-	activeWriteDelay   time.Duration
-	maxActiveWriteWait time.Duration
-	localIOSlot        chan struct{}
-	nowFn              func() time.Time
+	maxQueueSize         int
+	maxJobCacheSize      int
+	minAggregateWindow   time.Duration
+	maxAggregateWindow   time.Duration
+	retryDelays          []time.Duration
+	root115TTL           time.Duration
+	delayUnit            time.Duration
+	localIOTimeout       time.Duration
+	activeWriteDelay     time.Duration
+	maxActiveWriteWait   time.Duration
+	fallbackScanCooldown time.Duration
+	localIOSlot          chan struct{}
+	nowFn                func() time.Time
 
 	// Overridable local filesystem hooks for isolated hung-I/O unit tests.
 	localCleanRootFn    func(string) (string, error)
@@ -223,14 +234,16 @@ type Coordinator struct {
 	rootCacheMu sync.Mutex
 	root115     map[string]cached115Root
 
-	mu          sync.Mutex
-	pending     map[pendingKey]*pendingEntry
-	waitingScan map[string]map[pendingKey]*pendingEntry // libraryID -> parked entries waiting for full scan
-	jobs        map[string]*ingestJobState
-	jobOrder    []string
-	activeLibID string
-	activeStop  context.CancelFunc
-	activeEntry *pendingEntry
+	mu             sync.Mutex
+	pending        map[pendingKey]*pendingEntry
+	waitingScan    map[string]map[pendingKey]*pendingEntry // libraryID -> parked entries waiting for full scan
+	jobs           map[string]*ingestJobState
+	jobOrder       []string
+	lastFallbackAt map[string]time.Time
+	fallbackTimers map[string]*time.Timer
+	activeLibID    string
+	activeStop     context.CancelFunc
+	activeEntry    *pendingEntry
 }
 
 func New(
@@ -285,36 +298,42 @@ func NewWithOptions(
 	if opts.MaxActiveWriteWait <= 0 {
 		opts.MaxActiveWriteWait = DefaultMaxActiveWriteWait
 	}
+	if opts.FallbackScanCooldown <= 0 {
+		opts.FallbackScanCooldown = DefaultFallbackScanCooldown
+	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Coordinator{
-		store:              store,
-		one115:             client,
-		webdav:             webdavMgr,
-		scanner:            scanMgr,
-		logger:             logger,
-		maxQueueSize:       opts.MaxQueueSize,
-		maxJobCacheSize:    MaxJobCacheSize,
-		minAggregateWindow: opts.MinAggregateWindow,
-		maxAggregateWindow: opts.MaxAggregateWindow,
-		retryDelays:        retryDelays,
-		root115TTL:         opts.Root115CacheTTL,
-		delayUnit:          opts.DelayUnit,
-		localIOTimeout:     opts.LocalIOTimeout,
-		activeWriteDelay:   opts.ActiveWriteDelay,
-		maxActiveWriteWait: opts.MaxActiveWriteWait,
-		localIOSlot:        make(chan struct{}, LocalIOSlotCap),
-		nowFn:              opts.NowFunc,
-		ctx:                ctx,
-		cancel:             cancel,
-		notify:             make(chan struct{}, 1),
-		root115:            make(map[string]cached115Root),
-		pending:            make(map[pendingKey]*pendingEntry),
-		waitingScan:        make(map[string]map[pendingKey]*pendingEntry),
-		jobs:               make(map[string]*ingestJobState),
+		store:                store,
+		one115:               client,
+		webdav:               webdavMgr,
+		scanner:              scanMgr,
+		logger:               logger,
+		maxQueueSize:         opts.MaxQueueSize,
+		maxJobCacheSize:      MaxJobCacheSize,
+		minAggregateWindow:   opts.MinAggregateWindow,
+		maxAggregateWindow:   opts.MaxAggregateWindow,
+		retryDelays:          retryDelays,
+		root115TTL:           opts.Root115CacheTTL,
+		delayUnit:            opts.DelayUnit,
+		localIOTimeout:       opts.LocalIOTimeout,
+		activeWriteDelay:     opts.ActiveWriteDelay,
+		maxActiveWriteWait:   opts.MaxActiveWriteWait,
+		fallbackScanCooldown: opts.FallbackScanCooldown,
+		localIOSlot:          make(chan struct{}, LocalIOSlotCap),
+		nowFn:                opts.NowFunc,
+		ctx:                  ctx,
+		cancel:               cancel,
+		notify:               make(chan struct{}, 1),
+		root115:              make(map[string]cached115Root),
+		pending:              make(map[pendingKey]*pendingEntry),
+		waitingScan:          make(map[string]map[pendingKey]*pendingEntry),
+		jobs:                 make(map[string]*ingestJobState),
+		lastFallbackAt:       make(map[string]time.Time),
+		fallbackTimers:       make(map[string]*time.Timer),
 	}
 	if store != nil {
 		if n, err := store.CancelActiveExternalIngestLogs(context.Background(), "service restarted"); err != nil {
@@ -349,6 +368,12 @@ func (c *Coordinator) Stop() {
 	c.mu.Lock()
 	if c.activeStop != nil {
 		c.activeStop()
+	}
+	for libID, t := range c.fallbackTimers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(c.fallbackTimers, libID)
 	}
 	c.mu.Unlock()
 }
@@ -467,6 +492,10 @@ func (c *Coordinator) CancelLibrary(libraryID string) {
 			}{key: key, ingestIDs: slices.Clone(entry.ingestIDs)})
 		}
 		delete(c.waitingScan, libraryID)
+	}
+	if t := c.fallbackTimers[libraryID]; t != nil {
+		t.Stop()
+		delete(c.fallbackTimers, libraryID)
 	}
 	if c.activeLibID == libraryID && c.activeStop != nil {
 		c.activeStop()
@@ -930,7 +959,7 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 	entry.library = lib
 
 	isFinalAttempt := entry.retryCount >= len(c.retryDelays)
-	dirs, notReady, makingProgress, notReadyReason, err := c.collectScopedDirs(execCtx, entry, isFinalAttempt)
+	dirs, notReady, makingProgress, truncated, notReadyReason, err := c.collectScopedDirs(execCtx, entry, isFinalAttempt)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || execCtx.Err() != nil {
 			c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusCanceled, errMsg: "ingest canceled"})
@@ -980,6 +1009,9 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 					if errors.Is(uErr, context.Canceled) || execCtx.Err() != nil {
 						c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{status: StatusCanceled, errMsg: "ingest canceled"})
 						return
+					}
+					if truncated {
+						c.scheduleFallbackFullScan(lib.ID)
 					}
 					c.completeEntryForJobs(entry.key, entry.ingestIDs, entryOutcome{
 						status:       StatusPartial,
@@ -1055,7 +1087,112 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 		}
 	}
 
+	if truncated {
+		c.handleTruncatedRefresh(lib, len(dirs), &outcome)
+	}
+
 	c.completeEntryForJobs(entry.key, entry.ingestIDs, outcome)
+}
+
+func (c *Coordinator) handleTruncatedRefresh(lib database.Library, dirsCommitted int, outcome *entryOutcome) {
+	escalated := c.scheduleFallbackFullScan(lib.ID)
+	detail := fmt.Sprintf("recursive refresh truncated (exceeded %d dirs or depth %d cap)", MaxRecursiveDirs, MaxRecursiveDepth)
+	if escalated {
+		detail += "; escalated to incremental full library scan"
+	}
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:         diagnostics.LevelWarn,
+		Component:     "ingest",
+		Stage:         "scoped_refresh",
+		Action:        "truncated_fallback",
+		Code:          "INGEST_RECURSIVE_TRUNCATED",
+		CorrelationID: lib.ID,
+		Detail:        detail,
+		Meta: map[string]any{
+			"providerType":  lib.EffectiveProvider(),
+			"dirsCommitted": dirsCommitted,
+			"escalated":     escalated,
+		},
+	})
+	c.logger.Warn("recursive ingest truncated; partial refresh committed",
+		"library_id", lib.ID, "provider", lib.EffectiveProvider(), "dirs_committed", dirsCommitted, "escalated", escalated)
+	if outcome.status != StatusFailed {
+		outcome.status = StatusPartial
+	}
+	if outcome.errMsg == "" {
+		outcome.errMsg = detail
+	} else {
+		outcome.errMsg += "; " + detail
+	}
+}
+
+// scheduleFallbackFullScan implements leading + trailing coalescing per library:
+// the first truncation outside cooldown immediately starts an incremental full scan;
+// subsequent truncations inside the cooldown arm a single trailing timer for the
+// remaining duration so a second wave of bulk drops is never permanently missed.
+func (c *Coordinator) scheduleFallbackFullScan(libraryID string) bool {
+	starter, ok := c.scanner.(FullScanStarter)
+	if !ok || starter == nil {
+		return false
+	}
+	now := c.nowFn()
+	c.mu.Lock()
+	if c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return false
+	}
+	last, hasLast := c.lastFallbackAt[libraryID]
+	elapsed := now.Sub(last)
+	if !hasLast || elapsed >= c.fallbackScanCooldown {
+		c.lastFallbackAt[libraryID] = now
+		if existing := c.fallbackTimers[libraryID]; existing != nil {
+			existing.Stop()
+			delete(c.fallbackTimers, libraryID)
+		}
+		c.mu.Unlock()
+		c.triggerFallbackFullScan(starter, libraryID)
+		return true
+	}
+	if c.fallbackTimers[libraryID] == nil {
+		rem := c.fallbackScanCooldown - elapsed
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		var timer *time.Timer
+		timer = time.AfterFunc(rem, func() {
+			c.onFallbackTimerFired(libraryID, timer, starter)
+		})
+		c.fallbackTimers[libraryID] = timer
+	}
+	c.mu.Unlock()
+	return true
+}
+
+func (c *Coordinator) onFallbackTimerFired(libraryID string, self *time.Timer, starter FullScanStarter) {
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
+	c.mu.Lock()
+	if c.ctx.Err() != nil || c.fallbackTimers[libraryID] != self {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.fallbackTimers, libraryID)
+	c.lastFallbackAt[libraryID] = c.nowFn()
+	c.mu.Unlock()
+	c.triggerFallbackFullScan(starter, libraryID)
+}
+
+func (c *Coordinator) triggerFallbackFullScan(starter FullScanStarter, libraryID string) {
+	if c.ctx.Err() != nil {
+		return
+	}
+	if _, err := starter.StartLibrary(c.ctx, libraryID, "ingest_fallback"); err != nil {
+		if errors.Is(err, scanner.ErrAlreadyQueued) || errors.Is(err, context.Canceled) {
+			return
+		}
+		c.logger.Warn("fallback full library scan failed after truncated ingest",
+			"library_id", libraryID, "error", diagnostics.SanitizeText(err.Error()))
+	}
 }
 
 func (c *Coordinator) parkIfFullScanActive(entry *pendingEntry) bool {

@@ -1393,11 +1393,27 @@
     const curPollSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     if (curPollSeq === pollSeq) {
       if (hasActive) {
-        schedulePoll(async () => {
-          const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-          if (nowSeq !== pollSeq || location.pathname !== '/admin' || state.adminTab !== 'bangumi' || body?.isConnected === false) return;
-          await renderAdminBangumi(body);
-        }, 2200, pollSeq);
+        const pollBangumiTick = async () => {
+          const isStillActive = () => {
+            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            return nowSeq === pollSeq && location.pathname === '/admin' && state.adminTab === 'bangumi' && body?.isConnected !== false;
+          };
+          if (!isStillActive()) {
+            stopPolling(pollSeq);
+            return;
+          }
+          try {
+            await renderAdminBangumi(body);
+          } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            if (isStillActive()) {
+              schedulePoll(pollBangumiTick, 4500, pollSeq);
+            } else {
+              stopPolling(pollSeq);
+            }
+          }
+        };
+        schedulePoll(pollBangumiTick, 2200, pollSeq);
       } else {
         stopPolling(pollSeq);
       }
@@ -1812,11 +1828,27 @@
     const curPollSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
     if (curPollSeq === pollSeq) {
       if (anyActive) {
-        schedulePoll(async () => {
-          const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
-          if (nowSeq !== pollSeq || location.pathname !== '/admin' || state.adminTab !== 'jobs' || body?.isConnected === false) return;
-          await renderAdminJobs(body);
-        }, 2400, pollSeq);
+        const pollJobsTick = async () => {
+          const isStillActive = () => {
+            const nowSeq = typeof routeSeq === 'number' ? routeSeq : (state?.routeSeq || 0);
+            return nowSeq === pollSeq && location.pathname === '/admin' && state.adminTab === 'jobs' && body?.isConnected !== false;
+          };
+          if (!isStillActive()) {
+            stopPolling(pollSeq);
+            return;
+          }
+          try {
+            await renderAdminJobs(body);
+          } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            if (isStillActive()) {
+              schedulePoll(pollJobsTick, 4500, pollSeq);
+            } else {
+              stopPolling(pollSeq);
+            }
+          }
+        };
+        schedulePoll(pollJobsTick, 2400, pollSeq);
       } else {
         stopPolling(pollSeq);
       }
@@ -2645,8 +2677,11 @@
       try {
         await api('/admin/api/settings', { method: 'PUT', body: payload });
         toast('Kobo 设置已保存');
-        if (form.isConnected) await renderAdminSettings(body);
-      } catch (err) { toast(err.message, 'error'); }
+      } catch (err) {
+        toast(err.message, 'error');
+        return;
+      }
+      if (form.isConnected) await refreshSettings();
     };
 
     const listenPortForm = body.querySelector('#admin-listen-port-form');

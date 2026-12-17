@@ -727,6 +727,42 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertEqual(invalidated.returncode, 1)
             self.assertEqual(json.loads(invalidated.stdout)["missing_gates"], ["fast_ci", "go_race"])
 
+    def test_gate_commands_cover_full_web_e2e_and_android_smoke_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-cmds-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Touch both web/reader and android/ so both web_e2e_dual and android_kvm_smoke appear in commands JSON.
+            for rel in ("web/reader/host/sample.ts", "android/app/src/main/Sample.kt"):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("// test\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: touch reader and android"], cwd=repo)
+            head = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            out = json.loads(
+                self._run_gates(repo, receipts, ["--base", base, "--head", head, "--json"]).stdout
+            )
+            cmds = out["gate_commands"]
+            web_cmd = cmds["web_e2e_dual"]
+            for suite in (
+                "progress.e2e.py",
+                "series_detail.e2e.py",
+                "eink.e2e.py",
+                "swipe.e2e.py",
+                "kobo.e2e.py",
+                "bubble.e2e.py",
+            ):
+                self.assertIn(suite, web_cmd, f"web_e2e_dual hint missing {suite}: {web_cmd}")
+            self.assertIn("<server_bin>", web_cmd, f"web_e2e_dual hint missing <server_bin>: {web_cmd}")
+
+            android_cmd = cmds["android_kvm_smoke"]
+            for token in ("--apk", "--out-dir", "standard", "eink"):
+                self.assertIn(token, android_cmd, f"android_kvm_smoke hint missing {token}: {android_cmd}")
+
 
 class PrePushHookE2ETests(unittest.TestCase):
     def _setup_clone_with_hook(self, root: Path) -> tuple[Path, Path, Path, Path]:

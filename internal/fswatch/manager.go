@@ -389,6 +389,9 @@ func (m *Manager) Statuses() map[string]LibraryWatchStatus {
 		if st.LastError == "" && mw.lastError != "" {
 			st.LastError = mw.lastError
 		}
+		if st.LastError != "" {
+			st.LastError = diagnostics.SanitizeText(st.LastError)
+		}
 		if !mw.lastEventAt.IsZero() {
 			st.LastEventAt = mw.lastEventAt.UTC().Format(time.RFC3339)
 		}
@@ -451,9 +454,10 @@ func (m *Manager) onWatcherError(libraryID string, err error) {
 	if err == nil {
 		return
 	}
+	safeErr := diagnostics.SanitizeText(err.Error())
 	m.mu.Lock()
 	if mw, ok := m.active[libraryID]; ok {
-		mw.lastError = err.Error()
+		mw.lastError = safeErr
 	}
 	m.mu.Unlock()
 }

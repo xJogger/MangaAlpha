@@ -114,14 +114,20 @@ GATE_COMMANDS: dict[str, str] = {
     "go_race": "MA_RECORD_GATE_RECEIPT=1 bash scripts/go-test-race.sh",
     "cpp_fuzz_60s": "bash scripts/heavy-verify/run-all.sh --only-cpp-fuzz --fuzz-seconds 60",
     "web_e2e_dual": (
-        "bash scripts/build-reader.sh && "
-        "for b in chromium webkit; do FK115_E2E_BROWSER=$b python3 web/reader/progress.e2e.py && "
-        "FK115_E2E_BROWSER=$b python3 web/reader/bubble.e2e.py; done"
+        "bash scripts/build-reader.sh && CGO_ENABLED=0 go build -o <server_bin> ./cmd/server && "
+        "for b in chromium webkit; do "
+        "for s in progress.e2e.py series_detail.e2e.py eink.e2e.py swipe.e2e.py kobo.e2e.py bubble.e2e.py; do "
+        "FK115_E2E_BROWSER=$b python3 web/reader/$s <server_bin> || exit 1; "
+        "done; done"
     ),
     "real_bubble_5a": (
         "bash scripts/verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt"
     ),
-    "android_kvm_smoke": "bash scripts/verify-android-emu-smoke.sh --flavor standard",
+    "android_kvm_smoke": (
+        "for f in standard eink; do "
+        "bash scripts/verify-android-emu-smoke.sh --flavor $f --apk <path/to/app-$f.apk> --out-dir <out-dir>/$f || exit 1; "
+        "done"
+    ),
     "gcp_arm64_heavy": "bash scripts/heavy-verify/run-all.sh --fuzz-seconds 60 --scale c1 --soak-seconds 300",
 }
 

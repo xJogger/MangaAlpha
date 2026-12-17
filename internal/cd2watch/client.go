@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -67,6 +68,32 @@ type Client struct {
 	streamClient *http.Client
 }
 
+func noHTTPRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func validateGRPCWebContentType(h http.Header) error {
+	rawCT := strings.TrimSpace(h.Get("Content-Type"))
+	if rawCT == "" {
+		return errors.New("CD2 响应缺少 Content-Type（期望 application/grpc-web*），请核对地址与端口是否为 CloudDrive2 gRPC-Web 接口")
+	}
+	mediaType, _, err := mime.ParseMediaType(rawCT)
+	if err != nil {
+		return fmt.Errorf("CD2 响应 Content-Type 非法（%q，期望 application/grpc-web*）", rawCT)
+	}
+	if !strings.HasPrefix(strings.ToLower(mediaType), "application/grpc-web") {
+		return fmt.Errorf("CD2 响应 Content-Type 为 %q（期望 application/grpc-web*），请核对地址是否为 CloudDrive2 接口而非普通网页或反代错误页", mediaType)
+	}
+	return nil
+}
+
+func hasExplicitGRPCStatusOK(trailers map[string]string) bool {
+	if len(trailers) == 0 {
+		return false
+	}
+	return strings.TrimSpace(trailers["grpc-status"]) == "0"
+}
+
 // NewClient constructs a pooled HTTP/1.1 gRPC-Web client for CloudDrive2.
 func NewClient(baseURL, token string, insecureTLS bool) (*Client, error) {
 	cleanURL, err := ValidateBaseURL(baseURL)
@@ -93,8 +120,8 @@ func NewClient(baseURL, token string, insecureTLS bool) (*Client, error) {
 		baseURL:      cleanURL,
 		token:        strings.TrimSpace(token),
 		transport:    tr,
-		unaryClient:  &http.Client{Transport: tr, Timeout: 15 * time.Second},
-		streamClient: &http.Client{Transport: tr},
+		unaryClient:  &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: noHTTPRedirect},
+		streamClient: &http.Client{Transport: tr, CheckRedirect: noHTTPRedirect},
 	}, nil
 }
 
@@ -143,6 +170,9 @@ func (c *Client) callUnary(ctx context.Context, endpoint string) ([]byte, error)
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, fmt.Errorf("CD2 返回 HTTP %d 重定向，已拒绝自动跳转以防凭据泄露；请核对地址协议（如改用 https://）与端口", resp.StatusCode)
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return nil, &GRPCStatusError{
 				Code:    16,
@@ -152,7 +182,12 @@ func (c *Client) callUnary(ctx context.Context, endpoint string) ([]byte, error)
 		}
 		return nil, fmt.Errorf("CD2 HTTP %d", resp.StatusCode)
 	}
-	if err := ParseGRPCStatusError(headerTrailers(resp.Header)); err != nil {
+	hdrTrailers := headerTrailers(resp.Header)
+	if err := ParseGRPCStatusError(hdrTrailers); err != nil {
+		return nil, err
+	}
+	if err := validateGRPCWebContentType(resp.Header); err != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, err
 	}
 
@@ -161,6 +196,8 @@ func (c *Client) callUnary(ctx context.Context, endpoint string) ([]byte, error)
 		return nil, err
 	}
 	var payload []byte
+	sawDataFrame := false
+	sawOKTrailer := hasExplicitGRPCStatusOK(hdrTrailers)
 	pos := 0
 	for pos < len(raw) {
 		frame, consumed, err := DecodeGRPCWebFrame(raw[pos:])
@@ -172,12 +209,23 @@ func (c *Client) callUnary(ctx context.Context, endpoint string) ([]byte, error)
 			if err := ParseGRPCStatusError(frame.Trailers); err != nil {
 				return nil, err
 			}
+			if hasExplicitGRPCStatusOK(frame.Trailers) {
+				sawOKTrailer = true
+			}
 			continue
 		}
+		sawDataFrame = true
 		payload = frame.Payload
 	}
-	if err := ParseGRPCStatusError(headerTrailers(resp.Trailer)); err != nil {
+	respTrailers := headerTrailers(resp.Trailer)
+	if err := ParseGRPCStatusError(respTrailers); err != nil {
 		return nil, err
+	}
+	if hasExplicitGRPCStatusOK(respTrailers) {
+		sawOKTrailer = true
+	}
+	if !sawDataFrame && !sawOKTrailer {
+		return nil, errors.New("CD2 返回空 HTTP 200 响应（无有效 gRPC-Web 数据帧且无 grpc-status: 0），请核对地址与反代配置")
 	}
 	return payload, nil
 }
@@ -220,6 +268,9 @@ func (c *Client) SubscribePushMessages(
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return fmt.Errorf("CD2 PushMessage 返回 HTTP %d 重定向，已拒绝自动跳转以防凭据泄露；请核对地址协议（如改用 https://）与端口", resp.StatusCode)
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			return &GRPCStatusError{
 				Code:    16,
@@ -229,19 +280,33 @@ func (c *Client) SubscribePushMessages(
 		}
 		return fmt.Errorf("CD2 PushMessage HTTP %d", resp.StatusCode)
 	}
-	if err := ParseGRPCStatusError(headerTrailers(resp.Header)); err != nil {
+	hdrTrailers := headerTrailers(resp.Header)
+	if err := ParseGRPCStatusError(hdrTrailers); err != nil {
+		return err
+	}
+	if err := validateGRPCWebContentType(resp.Header); err != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return err
 	}
 	if onConnected != nil {
 		onConnected()
 	}
 
+	sawDataFrame := false
+	sawOKTrailer := hasExplicitGRPCStatusOK(hdrTrailers)
 	for {
 		frame, err := ReadGRPCWebFrame(resp.Body)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if tErr := ParseGRPCStatusError(headerTrailers(resp.Trailer)); tErr != nil {
+				respTrailers := headerTrailers(resp.Trailer)
+				if tErr := ParseGRPCStatusError(respTrailers); tErr != nil {
 					return tErr
+				}
+				if hasExplicitGRPCStatusOK(respTrailers) {
+					sawOKTrailer = true
+				}
+				if !sawDataFrame && !sawOKTrailer {
+					return errors.New("CD2 PushMessage 返回空 HTTP 200 响应后立即关闭（无有效消息帧且无 grpc-status: 0）")
 				}
 				return nil
 			}
@@ -251,12 +316,19 @@ func (c *Client) SubscribePushMessages(
 			if tErr := ParseGRPCStatusError(frame.Trailers); tErr != nil {
 				return tErr
 			}
+			if hasExplicitGRPCStatusOK(frame.Trailers) {
+				sawOKTrailer = true
+			}
+			if !sawDataFrame && !sawOKTrailer {
+				return errors.New("CD2 PushMessage 收到空尾帧且缺少 grpc-status: 0")
+			}
 			return nil
 		}
 		msg, err := DecodePushMessage(frame.Payload)
 		if err != nil {
 			return err
 		}
+		sawDataFrame = true
 		if onMessage != nil {
 			onMessage(msg)
 		}

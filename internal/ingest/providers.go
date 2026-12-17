@@ -23,16 +23,16 @@ func (c *Coordinator) collectScopedDirs(
 	ctx context.Context,
 	entry *pendingEntry,
 	isFinalAttempt bool,
-) (dirs []database.ScopedRefreshDir, notReady bool, makingProgress bool, notReadyReason string, err error) {
+) (dirs []database.ScopedRefreshDir, notReady bool, makingProgress bool, truncated bool, notReadyReason string, err error) {
 	switch entry.library.EffectiveProvider() {
 	case database.ProviderLocal:
 		return c.collectLocalDirs(ctx, entry)
 	case database.ProviderWebDAV:
-		dirs, err = c.collectWebDAVDirs(ctx, entry)
-		return dirs, false, false, "", err
+		dirs, truncated, err = c.collectWebDAVDirs(ctx, entry)
+		return dirs, false, false, truncated, "", err
 	default:
-		dirs, notReady, notReadyReason, err = c.collect115Dirs(ctx, entry, isFinalAttempt)
-		return dirs, notReady, false, notReadyReason, err
+		dirs, notReady, truncated, notReadyReason, err = c.collect115Dirs(ctx, entry, isFinalAttempt)
+		return dirs, notReady, false, truncated, notReadyReason, err
 	}
 }
 
@@ -288,16 +288,16 @@ func relDirDepth(relDir string) int {
 	return strings.Count(relDir, "/") + 1
 }
 
-func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, bool, bool, string, error) {
+func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, bool, bool, bool, string, error) {
 	lib := entry.library
 	rootClean, err := c.callLocalCleanRoot(ctx, lib.RootPath)
 	if err != nil {
-		return nil, false, false, "", fmt.Errorf("local library root: %w", err)
+		return nil, false, false, false, "", fmt.Errorf("local library root: %w", err)
 	}
 	rootResolved, rErr := c.callLocalEvalSymlinks(ctx, rootClean)
 	if rErr != nil || rootResolved == "" {
 		if ctx.Err() != nil {
-			return nil, false, false, "", ctx.Err()
+			return nil, false, false, false, "", ctx.Err()
 		}
 		rootResolved = rootClean
 	}
@@ -315,11 +315,11 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
 		fullTarget, err := localfs.ResolveSafePath(rootClean, relDir)
 		if err != nil {
-			return nil, false, false, "", ErrPathOutsideLibrary
+			return nil, false, false, false, "", ErrPathOutsideLibrary
 		}
 		info, statErr := c.callLocalStat(ctx, fullTarget)
 		if statErr != nil && (errors.Is(statErr, context.DeadlineExceeded) || errors.Is(statErr, context.Canceled)) {
-			return nil, false, false, "", fmt.Errorf("stat local %s: %w", relDir, statErr)
+			return nil, false, false, false, "", fmt.Errorf("stat local %s: %w", relDir, statErr)
 		}
 		if statErr == nil && !info.isDir {
 			relDir = path.Dir(relDir)
@@ -329,7 +329,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 			if pErr == nil {
 				pInfo, pStatErr := c.callLocalStat(ctx, parentFull)
 				if pStatErr != nil && (errors.Is(pStatErr, context.DeadlineExceeded) || errors.Is(pStatErr, context.Canceled)) {
-					return nil, false, false, "", fmt.Errorf("stat local %s: %w", parentRel, pStatErr)
+					return nil, false, false, false, "", fmt.Errorf("stat local %s: %w", parentRel, pStatErr)
 				}
 				if pStatErr == nil && pInfo.isDir {
 					relDir = parentRel
@@ -360,30 +360,30 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		if errors.Is(err, fs.ErrNotExist) {
 			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive, false)
 			if qErr != nil {
-				return nil, false, false, "", qErr
+				return nil, false, false, false, "", qErr
 			}
 			if len(existingParents) == 0 {
-				return nil, false, false, "", nil
+				return nil, false, false, false, "", nil
 			}
 			// Mountpoint protection: MUST verify library root is reachable and non-empty before clearing!
 			if err := probeLocalRootNonEmpty(); err != nil {
-				return nil, false, false, "", err
+				return nil, false, false, false, "", err
 			}
 			dirs := make([]database.ScopedRefreshDir, 0, len(existingParents))
 			for _, pcid := range existingParents {
 				dirs = append(dirs, makeEmptyLocalScopedDir(rootName, pcid))
 			}
-			return dirs, false, false, "", nil
+			return dirs, false, false, false, "", nil
 		}
-		return nil, false, false, "", fmt.Errorf("list local %s: %w", relDir, err)
+		return nil, false, false, false, "", fmt.Errorf("list local %s: %w", relDir, err)
 	}
 	if relDir == "." && len(entries) == 0 {
 		existingBooks, err := c.libraryBookCount(ctx, lib.ID)
 		if err != nil {
-			return nil, false, false, "", err
+			return nil, false, false, false, "", err
 		}
 		if existingBooks > 0 {
-			return nil, false, false, "", fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
+			return nil, false, false, false, "", fmt.Errorf("%w (local library has %d books)", ErrEmptyMountpoint, existingBooks)
 		}
 	}
 
@@ -405,12 +405,12 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 			if info, sErr := c.callLocalStat(ctx, fullPath); sErr == nil {
 				startMod = info.modTime
 			} else if errors.Is(sErr, context.DeadlineExceeded) || errors.Is(sErr, context.Canceled) {
-				return nil, false, false, "", fmt.Errorf("stat local %s: %w", relDir, sErr)
+				return nil, false, false, false, "", fmt.Errorf("stat local %s: %w", relDir, sErr)
 			}
 			if resolved, eErr := c.callLocalEvalSymlinks(ctx, fullPath); eErr == nil && resolved != "" {
 				startReal = resolved
 			} else if errors.Is(eErr, context.DeadlineExceeded) || errors.Is(eErr, context.Canceled) {
-				return nil, false, false, "", fmt.Errorf("resolve local %s: %w", relDir, eErr)
+				return nil, false, false, false, "", fmt.Errorf("resolve local %s: %w", relDir, eErr)
 			} else {
 				startReal = fullPath
 			}
@@ -428,11 +428,12 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	visitedRel := make(map[string]struct{})
 	var out []database.ScopedRefreshDir
 	truncated := false
+	depthTruncated := false
 	currentSnap := make(map[string]localFileStat)
 
 	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
 		if err := ctx.Err(); err != nil {
-			return nil, false, false, "", err
+			return nil, false, false, false, "", err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -445,7 +446,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 				if errors.Is(lErr, fs.ErrNotExist) {
 					continue
 				}
-				return nil, false, false, "", fmt.Errorf("list local %s: %w", cur.relDir, lErr)
+				return nil, false, false, false, "", fmt.Errorf("list local %s: %w", cur.relDir, lErr)
 			}
 		}
 
@@ -453,12 +454,16 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		var comics []database.ScopedRefreshFile
 		for _, e := range curEntries {
 			if e.IsDir {
-				if entry.recursive && cur.depth < MaxRecursiveDepth {
+				if entry.recursive {
 					rk := e.RealDirKey
 					if rk == "" && cur.realKey != "" {
 						rk = filepath.Join(cur.realKey, e.Name)
 					}
 					if rk != "" && visitedReal[rk] {
+						continue
+					}
+					if cur.depth >= MaxRecursiveDepth {
+						depthTruncated = true
 						continue
 					}
 					if len(out)+1+len(queue) >= MaxRecursiveDirs {
@@ -533,9 +538,9 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		entry.localFileSnap = currentSnap
 		if deferReason != "" {
 			if c.nowFn().Sub(entry.firstSeen) < c.maxActiveWriteWait {
-				return nil, true, true, deferReason, nil
+				return nil, true, true, false, deferReason, nil
 			}
-			return nil, true, false, deferReason + " (max active-write wait exceeded)", nil
+			return nil, true, false, false, deferReason + " (max active-write wait exceeded)", nil
 		}
 	}
 
@@ -551,7 +556,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 			}
 		}
 	}
-	return out, false, false, "", nil
+	return out, false, false, truncated || depthTruncated, "", nil
 }
 
 func makeEmptyLocalScopedDir(rootName, relDir string) database.ScopedRefreshDir {
@@ -569,14 +574,14 @@ func makeEmptyLocalScopedDir(rootName, relDir string) database.ScopedRefreshDir 
 	}
 }
 
-func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, error) {
+func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, bool, error) {
 	if c.webdav == nil {
-		return nil, errors.New("WebDAV manager is not configured")
+		return nil, false, errors.New("WebDAV manager is not configured")
 	}
 	lib := entry.library
 	account, err := c.store.WebDAVAccountSecret(ctx, lib.WebDAVAccountID)
 	if err != nil {
-		return nil, fmt.Errorf("load WebDAV account: %w", err)
+		return nil, false, fmt.Errorf("load WebDAV account: %w", err)
 	}
 	rootRemote := webdav.CleanRemotePath(lib.RootPath)
 	rootName := path.Base(rootRemote)
@@ -615,29 +620,29 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 		if errors.Is(err, webdav.ErrNotFound) {
 			existingParents, qErr := c.existingParentCIDsInLocalScope(ctx, lib.ID, relDir, entry.recursive, false)
 			if qErr != nil {
-				return nil, qErr
+				return nil, false, qErr
 			}
 			if len(existingParents) == 0 {
-				return nil, nil
+				return nil, false, nil
 			}
 			if err := probeWebDAVRootNonEmpty(); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			dirs := make([]database.ScopedRefreshDir, 0, len(existingParents))
 			for _, pcid := range existingParents {
 				dirs = append(dirs, makeEmptyLocalScopedDir(rootName, pcid))
 			}
-			return dirs, nil
+			return dirs, false, nil
 		}
-		return nil, fmt.Errorf("list WebDAV %s: %w", relDir, err)
+		return nil, false, fmt.Errorf("list WebDAV %s: %w", relDir, err)
 	}
 	if relDir == "." && len(entries) == 0 {
 		existingBooks, err := c.libraryBookCount(ctx, lib.ID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if existingBooks > 0 {
-			return nil, fmt.Errorf("%w (WebDAV library has %d books)", ErrEmptyMountpoint, existingBooks)
+			return nil, false, fmt.Errorf("%w (WebDAV library has %d books)", ErrEmptyMountpoint, existingBooks)
 		}
 	}
 
@@ -655,10 +660,11 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 	visitedRel := make(map[string]struct{})
 	var out []database.ScopedRefreshDir
 	truncated := false
+	depthTruncated := false
 
 	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -671,7 +677,7 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 				if errors.Is(lErr, webdav.ErrNotFound) {
 					continue
 				}
-				return nil, fmt.Errorf("list WebDAV %s: %w", cur.relDir, lErr)
+				return nil, false, fmt.Errorf("list WebDAV %s: %w", cur.relDir, lErr)
 			}
 		}
 
@@ -679,7 +685,11 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 		var comics []database.ScopedRefreshFile
 		for _, e := range curEntries {
 			if e.IsDir {
-				if entry.recursive && cur.depth < MaxRecursiveDepth {
+				if entry.recursive {
+					if cur.depth >= MaxRecursiveDepth {
+						depthTruncated = true
+						continue
+					}
 					if len(out)+1+len(queue) >= MaxRecursiveDirs {
 						truncated = true
 						continue
@@ -740,16 +750,16 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 			}
 		}
 	}
-	return out, nil
+	return out, truncated || depthTruncated, nil
 }
 
 func (c *Coordinator) collect115Dirs(
 	ctx context.Context,
 	entry *pendingEntry,
 	isFinalAttempt bool,
-) ([]database.ScopedRefreshDir, bool, string, error) {
+) ([]database.ScopedRefreshDir, bool, bool, string, error) {
 	if c.one115 == nil {
-		return nil, false, "", errors.New("115 client is not configured")
+		return nil, false, false, "", errors.New("115 client is not configured")
 	}
 	lib := entry.library
 
@@ -770,11 +780,11 @@ func (c *Coordinator) collect115Dirs(
 		return nil
 	}
 
-	handleMissing115 := func() ([]database.ScopedRefreshDir, bool, string, error) {
+	handleMissing115 := func() ([]database.ScopedRefreshDir, bool, bool, string, error) {
 		// On explicit delete, immediately check DB + probe root and wipe cleanly.
 		// On refresh, retry with backoff for CD2->115 eventual consistency first.
 		if entry.action != ActionDelete && !isFinalAttempt {
-			return nil, true, "115 target folder not yet visible; retrying", nil
+			return nil, true, false, "115 target folder not yet visible; retrying", nil
 		}
 		var parentCIDs []string
 		if entry.target.isCID {
@@ -783,7 +793,7 @@ func (c *Coordinator) collect115Dirs(
 				if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&dirRel); err == nil {
 					dirRel = normalize115RelDir(dirRel)
 				} else if !errors.Is(err, sql.ErrNoRows) {
-					return nil, false, "", err
+					return nil, false, false, "", err
 				}
 				if dirRel == "" {
 					var oneShotRel string
@@ -798,21 +808,21 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 							dirRel = normalize115RelDir(path.Dir(oneShotRel))
 						}
 					} else if !errors.Is(err, sql.ErrNoRows) {
-						return nil, false, "", err
+						return nil, false, false, "", err
 					}
 				}
 				if dirRel != "" {
 					var qErr error
 					parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, dirRel, true, false)
 					if qErr != nil {
-						return nil, false, "", qErr
+						return nil, false, false, "", qErr
 					}
 				}
 			}
 			if len(parentCIDs) == 0 {
 				var exists bool
 				if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
-					return nil, false, "", err
+					return nil, false, false, "", err
 				}
 				if exists {
 					parentCIDs = []string{entry.target.cid}
@@ -826,27 +836,27 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 			var qErr error
 			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive, false)
 			if qErr != nil {
-				return nil, false, "", qErr
+				return nil, false, false, "", qErr
 			}
 		}
 
 		if len(parentCIDs) == 0 {
 			if entry.action == ActionDelete {
-				return nil, false, "", nil
+				return nil, false, false, "", nil
 			}
-			return nil, true, "115 target folder not found after retries", nil
+			return nil, true, false, "115 target folder not found after retries", nil
 		}
 		if entry.action != ActionDelete && len(entry.expectFiles) > 0 {
-			return nil, true, "115 target folder not found for expected files", nil
+			return nil, true, false, "115 target folder not found for expected files", nil
 		}
 		if err := probe115RootNonEmpty(); err != nil {
-			return nil, false, "", err
+			return nil, false, false, "", err
 		}
 		dirs := make([]database.ScopedRefreshDir, 0, len(parentCIDs))
 		for _, pcid := range parentCIDs {
 			dirs = append(dirs, database.ScopedRefreshDir{ParentCID: pcid, Files: nil})
 		}
-		return dirs, false, "", nil
+		return dirs, false, false, "", nil
 	}
 
 	var detail oneonefive.FolderDetail
@@ -867,7 +877,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 		if oneonefive.IsNotFoundError(err) {
 			return handleMissing115()
 		}
-		return nil, false, "", err
+		return nil, false, false, "", err
 	}
 
 	// If target resolved to a file rather than a directory, switch to its parent folder.
@@ -877,14 +887,14 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 			if oneonefive.IsNotFoundError(err) {
 				return handleMissing115()
 			}
-			return nil, false, "", err
+			return nil, false, false, "", err
 		}
 	}
 
 	// Authoritative containment check using full path chain (including self).
 	startRelPath, within := detail.RelativePathInLibrary(lib.RootCID, lib.Name)
 	if !within {
-		return nil, false, "", ErrPathOutsideLibrary
+		return nil, false, false, "", ErrPathOutsideLibrary
 	}
 	startDirName := detail.Name
 	if detail.ID == lib.RootCID || strings.TrimSpace(startDirName) == "" {
@@ -914,11 +924,12 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 		notReadyReasons []string
 		completeNames   = make(map[string]struct{})
 		truncated       bool
+		depthTruncated  bool
 	)
 
 	for len(queue) > 0 && len(out) < MaxRecursiveDirs {
 		if err := ctx.Err(); err != nil {
-			return nil, false, "", err
+			return nil, false, false, "", err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -928,24 +939,28 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 			if oneonefive.IsNotFoundError(lErr) && cur.depth > 0 {
 				continue
 			}
-			return nil, false, "", fmt.Errorf("list 115 %s: %w", cur.relPath, lErr)
+			return nil, false, false, "", fmt.Errorf("list 115 %s: %w", cur.relPath, lErr)
 		}
 		if cur.cid == lib.RootCID && len(files) == 0 {
 			existingBooks, err := c.libraryBookCount(ctx, lib.ID)
 			if err != nil {
-				return nil, false, "", err
+				return nil, false, false, "", err
 			}
 			if existingBooks > 0 {
-				return nil, false, "", fmt.Errorf("%w (115 library has %d books)", ErrEmptyMountpoint, existingBooks)
+				return nil, false, false, "", fmt.Errorf("%w (115 library has %d books)", ErrEmptyMountpoint, existingBooks)
 			}
 		}
 
 		var comics []database.ScopedRefreshFile
 		for _, f := range files {
 			if f.IsDir {
-				if entry.recursive && cur.depth < MaxRecursiveDepth {
+				if entry.recursive {
 					childCID := strings.TrimSpace(f.ID)
 					if childCID == "" || visitedCID[childCID] {
+						continue
+					}
+					if cur.depth >= MaxRecursiveDepth {
+						depthTruncated = true
 						continue
 					}
 					if len(out)+1+len(queue) >= MaxRecursiveDirs {
@@ -1003,7 +1018,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 	if entry.recursive && !truncated {
 		existingParents, qErr := c.existing115ParentCIDsForFullRel(ctx, lib.ID, startRelPath, true, true)
 		if qErr != nil {
-			return nil, false, "", qErr
+			return nil, false, false, "", qErr
 		}
 		var missingParents []string
 		for _, pcid := range existingParents {
@@ -1014,7 +1029,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 		if len(missingParents) > 0 {
 			if !listedCID[lib.RootCID] {
 				if err := probe115RootNonEmpty(); err != nil {
-					return nil, false, "", err
+					return nil, false, false, "", err
 				}
 			}
 			for _, pcid := range missingParents {
@@ -1032,7 +1047,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 		}
 	}
 
-	return out, notReady, strings.Join(notReadyReasons, "; "), nil
+	return out, notReady, truncated || depthTruncated, strings.Join(notReadyReasons, "; "), nil
 }
 
 var tempDownloadSuffixes = []string{

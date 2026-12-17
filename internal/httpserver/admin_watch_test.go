@@ -1,7 +1,9 @@
 package httpserver
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -392,5 +394,89 @@ func TestAdminCD2WatchPutCrossHostTokenGuardAndClearURL(t *testing.T) {
 	}
 	if resp.HasToken || resp.BaseURL != otherURL {
 		t.Fatalf("unexpected response after re-pointing host: %+v", resp)
+	}
+}
+
+type stubAdminWatchWatcher struct {
+	stats fswatch.WatcherStats
+}
+
+func (w *stubAdminWatchWatcher) Start(_ context.Context) error { return nil }
+func (w *stubAdminWatchWatcher) Close() error                  { return nil }
+func (w *stubAdminWatchWatcher) Stats() fswatch.WatcherStats   { return w.stats }
+
+func TestAdminWatchListLibrariesIncludesWatchStatus(t *testing.T) {
+	t.Parallel()
+	srv, store, coord, _, handler, adminKey, _ := setupAgentIngestFixture(t, ingest.Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 20 * time.Millisecond,
+	})
+	dirActive := t.TempDir()
+	dirInit := t.TempDir()
+	dirDegraded := t.TempDir()
+	dirOff := t.TempDir()
+
+	ctx := t.Context()
+	for _, lib := range []database.Library{
+		{ID: "lib-w-active", Name: "ActiveWatch", ProviderType: database.ProviderLocal, RootCID: "local:a", RootPath: dirActive, Enabled: true, WatchEnabled: true},
+		{ID: "lib-w-init", Name: "InitWatch", ProviderType: database.ProviderLocal, RootCID: "local:i", RootPath: dirInit, Enabled: true, WatchEnabled: true},
+		{ID: "lib-w-degraded", Name: "DegradedWatch", ProviderType: database.ProviderLocal, RootCID: "local:d", RootPath: dirDegraded, Enabled: true, WatchEnabled: true},
+		{ID: "lib-w-off", Name: "NoWatch", ProviderType: database.ProviderLocal, RootCID: "local:o", RootPath: dirOff, Enabled: true, WatchEnabled: false},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	disableProbe := false
+	fsMgr := fswatch.NewManager(store, coord, nil, fswatch.ManagerOptions{
+		EnableStabilityProbe: &disableProbe,
+		ProbeFunc: func(root string) localfs.MountProbeResult {
+			return localfs.MountProbeResult{Kind: localfs.MountKindLocalNative, FSType: "ext4", ResolvedRoot: root, WatchSupported: true}
+		},
+		WatcherFactory: func(libraryID, _, _ string, _ fswatch.WatcherCallbacks, _ *slog.Logger) (fswatch.Watcher, error) {
+			switch libraryID {
+			case "lib-w-active":
+				return &stubAdminWatchWatcher{stats: fswatch.WatcherStats{Active: true, WatchCount: 42, WatchLimit: 524288}}, nil
+			case "lib-w-init":
+				return &stubAdminWatchWatcher{stats: fswatch.WatcherStats{Active: true, Initializing: true, WatchCount: 7}}, nil
+			case "lib-w-degraded":
+				return &stubAdminWatchWatcher{stats: fswatch.WatcherStats{Active: false, Degraded: true, LastError: "INOTIFY_ENOSPC limit reached"}}, nil
+			default:
+				return &stubAdminWatchWatcher{stats: fswatch.WatcherStats{Active: true}}, nil
+			}
+		},
+	})
+	t.Cleanup(fsMgr.Close)
+	if err := fsMgr.Sync(ctx); err != nil {
+		t.Fatalf("fsMgr.Sync: %v", err)
+	}
+	srv.WithFSWatch(fsMgr)
+
+	rec := doIngestHTTP(t, handler, adminKey, http.MethodGet, "/admin/api/libraries", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/api/libraries status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var rows []adminLibraryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("unmarshal admin libraries response: %v", err)
+	}
+	byID := make(map[string]adminLibraryResponse, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+
+	if st := byID["lib-w-active"].WatchStatus; st == nil || !st.Active || st.Degraded || st.Initializing || st.WatchCount != 42 || st.WatchLimit != 524288 {
+		t.Fatalf("unexpected lib-w-active watchStatus: %+v", st)
+	}
+	if st := byID["lib-w-init"].WatchStatus; st == nil || !st.Initializing || st.Degraded || st.WatchCount != 7 {
+		t.Fatalf("unexpected lib-w-init watchStatus: %+v", st)
+	}
+	if st := byID["lib-w-degraded"].WatchStatus; st == nil || !st.Degraded || !strings.Contains(st.LastError, "INOTIFY_ENOSPC") {
+		t.Fatalf("unexpected lib-w-degraded watchStatus: %+v", st)
+	}
+	if st := byID["lib-w-off"].WatchStatus; st != nil {
+		t.Fatalf("expected watchStatus omitted for unwatched library, got %+v", st)
 	}
 }

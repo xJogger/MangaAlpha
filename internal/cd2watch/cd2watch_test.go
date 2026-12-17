@@ -414,3 +414,228 @@ func TestSubscriberConcurrentReloadAndCloseNoOrphanStreamLeak(t *testing.T) {
 		t.Fatal("expected at least one stream connection during concurrent Reload stress test")
 	}
 }
+
+func TestClientRejects3xxRedirectWithoutLeakingAuthorizationOrQuery(t *testing.T) {
+	t.Parallel()
+	const secretToken = "cd2-no-redirect-secret"
+	var trapHits atomic.Int32
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", trapSrv.URL+"/hijacked?secret_query=never_leak_me")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	cli, err := NewClient(redirSrv.URL, secretToken, false)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.CloseIdleConnections()
+
+	if _, err := cli.GetSystemInfo(context.Background()); err == nil {
+		t.Fatal("expected GetSystemInfo to reject 302 redirect")
+	} else {
+		if !strings.Contains(err.Error(), "302") || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("unexpected unary redirect error: %v", err)
+		}
+		if strings.Contains(err.Error(), "never_leak_me") {
+			t.Fatalf("unary redirect error leaked Location query string: %v", err)
+		}
+	}
+
+	if err := cli.SubscribePushMessages(context.Background(), nil, nil); err == nil {
+		t.Fatal("expected SubscribePushMessages to reject 302 redirect")
+	} else {
+		if !strings.Contains(err.Error(), "302") || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("unexpected stream redirect error: %v", err)
+		}
+		if strings.Contains(err.Error(), "never_leak_me") {
+			t.Fatalf("stream redirect error leaked Location query string: %v", err)
+		}
+	}
+
+	if hits := trapHits.Load(); hits != 0 {
+		t.Fatalf("redirect target was unexpectedly hit %d times (Authorization leak risk!)", hits)
+	}
+}
+
+func TestClientValidatesContentTypeRejectsEmpty200AndPreservesAuthCode16(t *testing.T) {
+	t.Parallel()
+	var mode atomic.Int32 // 1=grpc-status-16-no-ct, 2=text/html, 3=missing-ct, 4=empty-200-grpc-ct, 5=empty-with-status0-trailer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.Header().Set("Grpc-Status", "16")
+			w.Header().Set("Grpc-Message", "unauthenticated")
+			w.WriteHeader(http.StatusOK)
+		case 2:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>nginx error</html>"))
+		case 3:
+			w.WriteHeader(http.StatusOK)
+		case 4:
+			w.Header().Set("Content-Type", grpcWebContentType)
+			w.WriteHeader(http.StatusOK)
+		case 5:
+			w.Header().Set("Content-Type", grpcWebContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(EncodeGRPCWebTrailers(map[string]string{"grpc-status": "0"}))
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(srv.URL, "tok", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.CloseIdleConnections()
+
+	// 1. Grpc-Status: 16 without Content-Type preserves auth error + Push Messages Chinese hint.
+	mode.Store(1)
+	if _, err := cli.GetSystemInfo(context.Background()); !IsAuthOrPermissionError(err) || !strings.Contains(err.Error(), "Push Messages") {
+		t.Fatalf("unary Grpc-Status 16 err = %v, want auth error with hint", err)
+	}
+	if err := cli.SubscribePushMessages(context.Background(), nil, nil); !IsAuthOrPermissionError(err) || !strings.Contains(err.Error(), "Push Messages") {
+		t.Fatalf("stream Grpc-Status 16 err = %v, want auth error with hint", err)
+	}
+
+	// 2. text/html Content-Type rejected for both unary & stream.
+	mode.Store(2)
+	if _, err := cli.GetSystemInfo(context.Background()); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("unary text/html err = %v, want Content-Type error", err)
+	}
+	if err := cli.SubscribePushMessages(context.Background(), nil, nil); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("stream text/html err = %v, want Content-Type error", err)
+	}
+
+	// 3. Missing Content-Type rejected.
+	mode.Store(3)
+	if _, err := cli.GetSystemInfo(context.Background()); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("unary missing Content-Type err = %v, want Content-Type error", err)
+	}
+
+	// 4. Empty HTTP 200 with valid grpc-web Content-Type but zero frames and no grpc-status:0 rejected!
+	mode.Store(4)
+	if _, err := cli.GetSystemInfo(context.Background()); err == nil || !strings.Contains(err.Error(), "空 HTTP 200") {
+		t.Fatalf("unary empty 200 err = %v, want empty 200 error", err)
+	}
+	if err := cli.SubscribePushMessages(context.Background(), nil, nil); err == nil || !strings.Contains(err.Error(), "空 HTTP 200") {
+		t.Fatalf("stream empty 200 err = %v, want empty 200 error", err)
+	}
+
+	// 5. Valid grpc-status: 0 trailer frame (no data frame) accepted cleanly.
+	mode.Store(5)
+	if _, err := cli.GetMountPoints(context.Background()); err != nil {
+		t.Fatalf("unary grpc-status:0 empty mount points err = %v, want nil", err)
+	}
+	if err := cli.SubscribePushMessages(context.Background(), nil, nil); err != nil {
+		t.Fatalf("stream grpc-status:0 clean close err = %v, want nil", err)
+	}
+}
+
+func TestSubscriberBackoffEscalatesOnEmptyDropAndResetsAfterValidFrame(t *testing.T) {
+	t.Parallel()
+	var timesMu sync.Mutex
+	var connectTimes []time.Time
+	var connCount atomic.Int32
+	doneCh := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != endpointPushMessage {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		n := connCount.Add(1)
+		timesMu.Lock()
+		connectTimes = append(connectTimes, time.Now())
+		timesMu.Unlock()
+
+		w.Header().Set("Content-Type", grpcWebContentType)
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if n <= 3 {
+			// Immediate empty 200 close: onConnected fires, but stream is NOT healthy -> backoff MUST escalate!
+			return
+		}
+		if n == 4 {
+			// Push a valid PushMessage frame -> marks stream healthy -> next backoff resets to backoffs[0]!
+			_, _ = w.Write(EncodeGRPCWebFrame(EncodePushMessage(CloudDrivePushMessage{
+				MessageType: PushMessageTypeFileSystemChange,
+				FileSystemChange: &FileSystemChange{
+					ChangeType:  ChangeCreate,
+					IsDirectory: false,
+					Path:        "/115/Manga/S1/Vol01.cbz",
+				},
+			})))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			return
+		}
+		if n == 5 {
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	store := &stubCD2Store{
+		cfg: database.CD2WatchConfig{
+			Enabled: true,
+			BaseURL: srv.URL,
+			Mappings: []database.CD2WatchMapping{
+				{CD2Prefix: "/115/Manga", LibraryID: "lib-115"},
+			},
+		},
+		token: "tok",
+		libs: []database.Library{
+			{ID: "lib-115", Name: "115", ProviderType: database.Provider115, Enabled: true},
+		},
+	}
+	sub := NewSubscriber(store, &stubCD2Notifier{ch: make(chan ingest.NotifyRequest, 8)}, nil, SubscriberOptions{
+		IdleProbeInterval: 5 * time.Second,
+		IdleProbeTimeout:  500 * time.Millisecond,
+		ReconnectBackoffs: []time.Duration{25 * time.Millisecond, 120 * time.Millisecond, 260 * time.Millisecond},
+	})
+	sub.Start()
+	defer sub.Close()
+
+	select {
+	case <-doneCh:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for 5 stream attempts; got %d", connCount.Load())
+	}
+
+	timesMu.Lock()
+	ts := append([]time.Time(nil), connectTimes...)
+	timesMu.Unlock()
+	if len(ts) < 5 {
+		t.Fatalf("expected >= 5 connect timestamps, got %d", len(ts))
+	}
+	gap12 := ts[1].Sub(ts[0]) // attempt 0 -> 25ms
+	gap23 := ts[2].Sub(ts[1]) // attempt 1 -> 120ms (must NOT have reset to 25ms!)
+	gap34 := ts[3].Sub(ts[2]) // attempt 2 -> 260ms (must NOT have reset!)
+	gap45 := ts[4].Sub(ts[3]) // after valid frame on conn 4 -> reset to 25ms!
+
+	if gap23 < 90*time.Millisecond {
+		t.Fatalf("backoff reset prematurely on immediate drop: gap12=%v gap23=%v (want >= 90ms)", gap12, gap23)
+	}
+	if gap34 < 200*time.Millisecond {
+		t.Fatalf("backoff failed to escalate on 3rd immediate drop: gap34=%v (want >= 200ms)", gap34)
+	}
+	if gap45 > 120*time.Millisecond {
+		t.Fatalf("backoff failed to reset after receiving valid PushMessage frame: gap45=%v (want ~25ms)", gap45)
+	}
+}

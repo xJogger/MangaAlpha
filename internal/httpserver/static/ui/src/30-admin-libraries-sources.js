@@ -429,11 +429,7 @@
           return;
         }
         if (!body.isConnected) return;
-        try {
-          await renderAdminSources(body);
-        } catch (err) {
-          toast(`账号已删除，但刷新列表失败：${err.message}`, 'error');
-        }
+        await refreshSources();
       };
     });
   }
@@ -753,6 +749,37 @@
       }
     };
 
+    const renderWatchBadgeHTML = (lib) => {
+      if (!lib || lib.providerType !== 'local' || !lib.watchEnabled) return '';
+      const ws = (lib.watchStatus && typeof lib.watchStatus === 'object') ? lib.watchStatus : null;
+      if (ws && ws.degraded) {
+        const errTitle = ws.lastError ? ` title="${esc(ws.lastError)}"` : '';
+        return `<span class="badge badge-danger"${errTitle}>实时监控异常</span>`;
+      }
+      if (ws && ws.initializing) {
+        const initCount = Number(ws.watchCount || 0);
+        const initTitle = initCount > 0 ? `已注册 ${initCount} 个监听目录，仍在递归初始化中` : '正在后台递归注册监听目录';
+        return `<span class="badge badge-accent" title="${esc(initTitle)}">监控初始化中…</span>`;
+      }
+      const watchCount = ws ? Number(ws.watchCount || 0) : 0;
+      if (watchCount > 0) {
+        const watchLimit = Number(ws.watchLimit || 0);
+        const title = watchLimit > 0
+          ? `监听中 · ${watchCount} 个目录 / 上限 ${watchLimit}`
+          : `监听中 · ${watchCount} 个目录`;
+        return `<span class="badge badge-success" title="${esc(title)}">实时监控</span>`;
+      }
+      return '<span class="badge badge-success">实时监控</span>';
+    };
+
+    const renderWatchDegradedDetailHTML = (lib) => {
+      if (!lib || lib.providerType !== 'local' || !lib.watchEnabled) return '';
+      const ws = (lib.watchStatus && typeof lib.watchStatus === 'object') ? lib.watchStatus : null;
+      if (!ws || !ws.degraded) return '';
+      const reason = ws.lastError || '实时监控实例已停止，请检查挂载状态或系统限制。';
+      return `<div style="font-size:12px;color:var(--danger);margin-top:2px;overflow-wrap:anywhere;word-break:break-word">实时监控异常：${esc(reason)}</div>`;
+    };
+
     const renderLibCardHTML = (l, nested = false, layerRank = 0) => {
       const isUnion = l.providerType === 'union';
       const isSub = Boolean(l.unionParentId);
@@ -778,7 +805,7 @@
               ${nested ? `<span class="badge badge-accent">#${layerRank + 1}</span>` : ''}
               <strong style="font-size:${nested ? '14.5px' : '15.5px'};overflow-wrap:anywhere">${esc(l.name)}</strong>
               <span class="badge ${isUnion ? 'badge-accent' : ''}">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
-              ${l.providerType === 'local' && l.watchEnabled ? '<span class="badge badge-success">实时监控</span>' : ''}
+              ${renderWatchBadgeHTML(l)}
               ${oneshotBadges(l)}
               ${isSub && !nested ? `<span class="badge">子库 · 归属：${esc(l.unionParentName)} (#${Number(l.unionPriority || 0) + 1})</span>` : ''}
               ${!l.enabled ? `<span class="badge badge-warn">已隐藏</span>` : ''}
@@ -796,6 +823,7 @@
               ${isUnion ? '最近合并' : '最近扫描'}：${esc(l.lastScanStatus || '从未')} ${l.lastScanCompletedAt ? `(${fmtTime(l.lastScanCompletedAt)})` : ''}
               ${l.lastScanError ? `<span style="color:var(--danger)"> · ${esc(l.lastScanError)}</span>` : ''}
             </div>
+            ${renderWatchDegradedDetailHTML(l)}
             ${!isSub ? `<div class="extmeta-chain-badges">
               ${chainBadgesHTML(l)}
               ${chainNeedsRematchForLib(l) ? `<span class="badge badge-warn">顺延链已变更 · 需全量重匹配</span><button type="button" class="btn btn-sm" data-lib-chain-dismiss="${id}">忽略提醒</button>` : ''}
@@ -1832,7 +1860,7 @@
           navigate('/admin?tab=jobs&section=scans');
         } else if (refreshed) {
           toast(`已刷新 ${refreshed} 个联合库合并视图${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'error' : 'ok');
-          await renderAdminLibraries(body);
+          await refreshLibraries();
         } else {
           toast(`批量扫描失败 ${failed} 个`, 'error');
         }
@@ -2034,12 +2062,15 @@
                   await elWatchCtl.flush();
                   if (save.isConnected === false) return;
                 }
+                const watchPatch = elWatchCtl && typeof elWatchCtl.readPatch === 'function'
+                  ? elWatchCtl.readPatch()
+                  : (elWatchCtl ? elWatchCtl.read() : undefined);
                 const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
                   method: 'PUT',
                   body: {
                     name: document.getElementById('el-name').value.trim(),
                     enabled: !document.getElementById('el-hidden').checked,
-                    ...(elWatchCtl ? { watchEnabled: elWatchCtl.read() } : {}),
+                    ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
                     ...(!l.unionParentId ? getRule() : {}),
                   },
                 });

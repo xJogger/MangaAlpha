@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 )
 
@@ -377,6 +378,15 @@ func (w *windowsWatcher) handleOverflow() {
 
 	w.logger.Warn("Windows ReadDirectoryChanges buffer overflow (ERROR_NOTIFY_ENUM_DIR); scheduling root fallback refresh",
 		"library_id", w.libraryID)
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:         diagnostics.LevelWarn,
+		Component:     "fswatch",
+		Stage:         "watch_event",
+		Action:        "overflow",
+		Code:          "WIN_NOTIFY_OVERFLOW",
+		CorrelationID: w.libraryID,
+		Detail:        "Windows ReadDirectoryChanges buffer overflow; scheduled root fallback refresh",
+	})
 	if w.cb.OnOverflow != nil {
 		w.cb.OnOverflow()
 	}

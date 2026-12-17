@@ -25,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/fswatch"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
@@ -625,13 +626,36 @@ func (s *Server) listWebDAVFolders(w http.ResponseWriter, r *http.Request) {
 
 // --- Libraries ---
 
+type adminLibraryResponse struct {
+	database.Library
+	WatchStatus *fswatch.LibraryWatchStatus `json:"watchStatus,omitempty"`
+}
+
 func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
 	items, err := s.store.Libraries(r.Context(), false)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, items)
+	var statuses map[string]fswatch.LibraryWatchStatus
+	if s.fsWatch != nil {
+		statuses = s.fsWatch.Statuses()
+	}
+	resp := make([]adminLibraryResponse, len(items))
+	for i, item := range items {
+		row := adminLibraryResponse{Library: item}
+		if statuses != nil {
+			if st, ok := statuses[item.ID]; ok {
+				stCopy := st
+				if stCopy.LastError != "" {
+					stCopy.LastError = diagnostics.SanitizeText(stCopy.LastError)
+				}
+				row.WatchStatus = &stCopy
+			}
+		}
+		resp[i] = row
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {

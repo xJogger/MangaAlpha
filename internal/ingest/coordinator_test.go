@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/scanner"
@@ -1120,8 +1121,11 @@ func TestCoordinatorRecursiveTruncationDisablesDisappearanceDeletion(t *testing.
 		t.Fatal(err)
 	}
 	stLocal := waitIngestTerminal(t, coord, rLocal.IngestID)
-	if stLocal.Status != StatusSuccess || stLocal.BooksRemoved != 0 {
-		t.Fatalf("truncated local recursive refresh unexpectedly removed books: %+v", stLocal)
+	if stLocal.Status != StatusPartial || stLocal.BooksRemoved != 0 {
+		t.Fatalf("truncated local recursive refresh = %+v, want partial with 0 removed books", stLocal)
+	}
+	if !strings.Contains(stLocal.Error, "truncated") {
+		t.Fatalf("expected truncation detail in local ingest log error, got %q", stLocal.Error)
 	}
 	lastName := fmt.Sprintf("Dir%03d", totalDirs)
 	if s, err := store.SeriesByID(ctx, id.Series("lib-local-trunc", lastName)); err != nil || s.BooksCount != 1 {
@@ -1136,8 +1140,8 @@ func TestCoordinatorRecursiveTruncationDisablesDisappearanceDeletion(t *testing.
 		t.Fatal(err)
 	}
 	stDav := waitIngestTerminal(t, coord, rDav.IngestID)
-	if stDav.Status != StatusSuccess || stDav.BooksRemoved != 0 {
-		t.Fatalf("truncated WebDAV recursive refresh unexpectedly removed books: %+v", stDav)
+	if stDav.Status != StatusPartial || stDav.BooksRemoved != 0 {
+		t.Fatalf("truncated WebDAV recursive refresh = %+v, want partial with 0 removed books", stDav)
 	}
 	if s, err := store.SeriesByID(ctx, id.Series("lib-dav-trunc", lastName)); err != nil || s.BooksCount != 1 {
 		t.Fatalf("truncated WebDAV recursive refresh deleted live subdir %s: %+v err=%v", lastName, s, err)
@@ -1391,8 +1395,8 @@ func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := waitIngestTerminal(t, coord, rec.IngestID)
-	if st.Status != StatusSuccess || st.BooksRemoved != 4 {
-		t.Fatalf("115 recursive diff status = %+v, want success with 4 removed books", st)
+	if st.Status != StatusPartial || st.BooksRemoved != 4 {
+		t.Fatalf("115 recursive diff status = %+v, want partial (depth-4 truncated) with 4 removed books", st)
 	}
 
 	// Deleted series (regular, depth-1 oneshot, depth-3 oneshot, and mid-BFS NotFound child) MUST be gone.
@@ -1461,8 +1465,8 @@ func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
 		t.Fatal(err)
 	}
 	stCap := waitIngestTerminal(t, coord, rCap.IngestID)
-	if stCap.Status != StatusSuccess || stCap.BooksRemoved != 0 {
-		t.Fatalf("truncated 115 recursive refresh unexpectedly removed books: %+v", stCap)
+	if stCap.Status != StatusPartial || stCap.BooksRemoved != 0 {
+		t.Fatalf("truncated 115 recursive refresh = %+v, want partial with 0 removed books", stCap)
 	}
 	lastSubCID := fmt.Sprintf("3%03d", MaxRecursiveDirs)
 	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cap", lastSubCID)); err != nil || s.BooksCount != 1 {
@@ -1607,8 +1611,8 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := waitIngestTerminal(t, coord, rLocalAlive.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 1 {
-		t.Fatalf("local alive parent BFS diff = %+v, want 1 removed", st)
+	if st := waitIngestTerminal(t, coord, rLocalAlive.IngestID); st.Status != StatusPartial || st.BooksRemoved != 1 {
+		t.Fatalf("local alive parent BFS diff = %+v, want partial (depth-4 truncated) with 1 removed", st)
 	}
 	if _, err := store.SeriesByID(ctx, id.Series("lib-local-deep", "Parent/L1/DeletedChild")); err == nil {
 		t.Fatal("local deleted depth-2 child should have been removed")
@@ -1648,8 +1652,8 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := waitIngestTerminal(t, coord, rDavAlive.IngestID); st.Status != StatusSuccess || st.BooksRemoved != 1 {
-		t.Fatalf("WebDAV alive parent BFS diff = %+v, want 1 removed", st)
+	if st := waitIngestTerminal(t, coord, rDavAlive.IngestID); st.Status != StatusPartial || st.BooksRemoved != 1 {
+		t.Fatalf("WebDAV alive parent BFS diff = %+v, want partial (depth-4 truncated) with 1 removed", st)
 	}
 	if _, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", "Parent/L1/DeletedChild")); err == nil {
 		t.Fatal("WebDAV deleted depth-2 child should have been removed")
@@ -1773,5 +1777,193 @@ func TestCollect115DeleteByCIDOneShotOnlyDirClearsSubtree(t *testing.T) {
 	}
 	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cid-os", "206")); err != nil || s.BooksCount != 1 {
 		t.Fatalf("unrelated sibling OneshotsExtra was affected: %+v err=%v", s, err)
+	}
+}
+
+type fallbackScanCall struct {
+	libraryID string
+	trigger   string
+	at        time.Time
+}
+
+type fakeScanStarter struct {
+	*fakeScanner
+	startMu sync.Mutex
+	calls   []fallbackScanCall
+	nextErr error
+}
+
+func newFakeScanStarter() *fakeScanStarter {
+	return &fakeScanStarter{fakeScanner: newFakeScanner()}
+}
+
+func (f *fakeScanStarter) StartLibrary(_ context.Context, libraryID, trigger string) (database.ScanRun, error) {
+	f.startMu.Lock()
+	defer f.startMu.Unlock()
+	f.calls = append(f.calls, fallbackScanCall{libraryID: libraryID, trigger: trigger, at: time.Now()})
+	if f.nextErr != nil {
+		err := f.nextErr
+		f.nextErr = nil
+		return database.ScanRun{}, err
+	}
+	libIDCopy := libraryID
+	return database.ScanRun{ID: fmt.Sprintf("scan_%d", len(f.calls)), LibraryID: &libIDCopy, TriggerType: trigger}, nil
+}
+
+func (f *fakeScanStarter) snapshotCalls() []fallbackScanCall {
+	f.startMu.Lock()
+	defer f.startMu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func TestCoordinatorTruncatedFallbackScanLeadingTrailingCoalesceAndClose(t *testing.T) {
+	ctx := t.Context()
+	store := openIngestTestStore(t)
+
+	prevDiag := diagnostics.Default()
+	diagRec, err := diagnostics.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics.SetDefault(diagRec)
+	t.Cleanup(func() { diagnostics.SetDefault(prevDiag) })
+
+	// 1. 52-dir local library (> MaxRecursiveDirs)
+	wideRoot := t.TempDir()
+	for i := 1; i <= MaxRecursiveDirs+2; i++ {
+		dir := filepath.Join(wideRoot, fmt.Sprintf("S%03d", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "01.cbz"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-wide", Name: "Wide52", ProviderType: database.ProviderLocal,
+		RootCID: "local:wide", RootPath: wideRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Depth-4 local library (Parent/D1/D2/D3/D4 -> exceeds MaxRecursiveDepth=3)
+	deepRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(deepRoot, "D1", "D2", "D3", "D4"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepRoot, "D1", "D2", "D3", "D4", "deep.cbz"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-deep4", Name: "Deep4", ProviderType: database.ProviderLocal,
+		RootCID: "local:deep4", RootPath: deepRoot, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	starter := newFakeScanStarter()
+	const cooldown = 600 * time.Millisecond
+	coord := NewWithOptions(store, nil, nil, starter, nil, Options{
+		FallbackScanCooldown: cooldown,
+	})
+	defer coord.Close()
+
+	// Wave 1 on 52-dir library: commits first 50 dirs, marks partial, records diagnostics warn,
+	// and immediately triggers leading StartLibrary("lib-wide", "ingest_fallback").
+	r1, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-wide", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1 := waitIngestTerminal(t, coord, r1.IngestID)
+	if st1.Status != StatusPartial || !strings.Contains(st1.Error, "escalated") {
+		t.Fatalf("wave 1 status = %+v, want partial with escalation note", st1)
+	}
+	calls := starter.snapshotCalls()
+	if len(calls) != 1 || calls[0].libraryID != "lib-wide" || calls[0].trigger != "ingest_fallback" {
+		t.Fatalf("wave 1 fallback calls = %+v, want 1 ingest_fallback for lib-wide", calls)
+	}
+	rawEvents, err := os.ReadFile(diagRec.EventsPath())
+	if err != nil || !strings.Contains(string(rawEvents), "INGEST_RECURSIVE_TRUNCATED") {
+		t.Fatalf("expected INGEST_RECURSIVE_TRUNCATED warn event in diagnostics, err=%v content=%s", err, string(rawEvents))
+	}
+
+	// Wave 2 & Wave 3 arrive inside cooldown: MUST NOT immediately fire a 2nd scan during cooldown,
+	// and MUST coalesce into exactly ONE trailing fallback scan once cooldown expires.
+	for wave := 2; wave <= 3; wave++ {
+		r, err := coord.Notify(ctx, NotifyRequest{
+			LibraryID: "lib-wide", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := waitIngestTerminal(t, coord, r.IngestID)
+		if st.Status != StatusPartial {
+			t.Fatalf("wave %d status = %+v, want partial", wave, st)
+		}
+	}
+	if got := len(starter.snapshotCalls()); got != 1 {
+		t.Fatalf("cooldown violation: got %d fallback scans before cooldown expired, want 1", got)
+	}
+
+	// Wait for trailing fallback timer to fire after cooldown expires.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(starter.snapshotCalls()) >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	calls = starter.snapshotCalls()
+	if len(calls) != 2 || calls[1].libraryID != "lib-wide" || calls[1].trigger != "ingest_fallback" {
+		t.Fatalf("expected trailing fallback scan after cooldown, calls=%+v", calls)
+	}
+	if gap := calls[1].at.Sub(calls[0].at); gap < cooldown-25*time.Millisecond {
+		t.Fatalf("trailing fallback fired too early: gap=%v < cooldown=%v", gap, cooldown)
+	}
+	// Ensure wave 3 did NOT schedule a duplicate 3rd scan.
+	time.Sleep(cooldown + 40*time.Millisecond)
+	if got := len(starter.snapshotCalls()); got != 2 {
+		t.Fatalf("expected trailing coalesce to fire exactly once (total 2), got %d", got)
+	}
+
+	// Depth-4 truncation on lib-deep4 with ErrAlreadyQueued treated as covered + Close() cleans armed trailing timer.
+	starter.startMu.Lock()
+	starter.nextErr = scanner.ErrAlreadyQueued
+	starter.startMu.Unlock()
+	rDeep1, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-deep4", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDeep1 := waitIngestTerminal(t, coord, rDeep1.IngestID)
+	if stDeep1.Status != StatusPartial {
+		t.Fatalf("depth-4 wave 1 status = %+v, want partial", stDeep1)
+	}
+	// Trigger a second depth-4 wave inside cooldown to arm a trailing timer, then Close() immediately.
+	rDeep2, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: "lib-deep4", Paths: []string{"."}, Recursive: true, DelaySec: intPtr(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = waitIngestTerminal(t, coord, rDeep2.IngestID)
+	callsBeforeClose := len(starter.snapshotCalls())
+	if callsBeforeClose != 3 {
+		t.Fatalf("expected 3 total StartLibrary calls (2 wide + 1 deep4), got %d", callsBeforeClose)
+	}
+
+	coord.Close()
+	coord.mu.Lock()
+	remainingTimers := len(coord.fallbackTimers)
+	coord.mu.Unlock()
+	if remainingTimers != 0 {
+		t.Fatalf("Close() leaked %d fallback timers", remainingTimers)
+	}
+	time.Sleep(cooldown + 50*time.Millisecond)
+	if after := len(starter.snapshotCalls()); after != callsBeforeClose {
+		t.Fatalf("armed trailing timer fired after Close(): before=%d after=%d", callsBeforeClose, after)
 	}
 }

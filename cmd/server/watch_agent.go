@@ -171,6 +171,51 @@ func touchWatchAgentHeartbeat(heartbeatFile string) error {
 	return os.WriteFile(heartbeatFile, payload, 0o600)
 }
 
+func watchAgentFallbackErrorLogCandidates(localAppData, exePath string) []string {
+	candidates := make([]string, 0, 3)
+	if trimmed := strings.TrimSpace(localAppData); trimmed != "" {
+		candidates = append(candidates, filepath.Join(trimmed, "fake-komga-115", "watch-agent-error.log"))
+	}
+	if trimmedExe := strings.TrimSpace(exePath); trimmedExe != "" {
+		if dir := filepath.Dir(trimmedExe); dir != "" && dir != "." {
+			candidates = append(candidates, filepath.Join(dir, "watch-agent-error.log"))
+		}
+	}
+	candidates = append(candidates, "watch-agent-error.log")
+	return candidates
+}
+
+func writeWatchAgentFallbackErrorLogToCandidates(msg string, candidates []string) string {
+	if msg == "" {
+		return ""
+	}
+	line := fmt.Sprintf("%s %s\n", time.Now().Format(time.RFC3339), msg)
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		if dir := filepath.Dir(candidate); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				continue
+			}
+		}
+		if f, err := os.OpenFile(candidate, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(line)
+			_ = f.Close()
+			return candidate
+		}
+	}
+	return ""
+}
+
+func isWatchAgentWatcherUnhealthy(st fswatch.WatcherStats) bool {
+	return st.Degraded || (!st.Active && !st.Initializing)
+}
+
+func watchAgentNoRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 type watchAgentDeps struct {
 	probeFn           func(string) localfs.MountProbeResult
 	watcherFactory    fswatch.WatcherFactory
@@ -214,12 +259,17 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 	fs := flag.NewFlagSet("watch-agent", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	defaultHeartbeat := strings.TrimSpace(getenv("FK115_WATCH_HEARTBEAT_FILE"))
+	if defaultHeartbeat == "" {
+		defaultHeartbeat = defaultWatchAgentHeartbeatFile()
+	}
+
 	var (
 		serverURL     = fs.String("server", strings.TrimSpace(getenv("FK115_WATCH_SERVER")), "MangaAlpha server base URL")
 		apiKey        = fs.String("api-key", strings.TrimSpace(getenv("FK115_WATCH_API_KEY")), "Admin API key for /api/agent/v1/libraries/{id}/ingest")
 		logFile       = fs.String("log-file", strings.TrimSpace(getenv("FK115_WATCH_LOG_FILE")), "optional log file path")
 		healthcheck   = fs.Bool("healthcheck", false, "verify heartbeat file freshness and exit")
-		heartbeatFile = fs.String("heartbeat-file", defaultWatchAgentHeartbeatFile(), "heartbeat file path")
+		heartbeatFile = fs.String("heartbeat-file", defaultHeartbeat, "heartbeat file path")
 		watchSpecs    multiStringFlag
 	)
 	fs.Var(&watchSpecs, "watch", "watch target in <libraryID>:<rootPath> format (repeatable)")
@@ -324,7 +374,14 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 
 	client := deps.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: watchAgentNoRedirect,
+		}
+	} else if client.CheckRedirect == nil {
+		cloned := *client
+		cloned.CheckRedirect = watchAgentNoRedirect
+		client = &cloned
 	}
 	sender := newWatchAgentSender(cleanServer, cleanKey, client, deps.retryBackoffs, logger)
 	defer sender.Close()
@@ -357,9 +414,63 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 	}, cOpts)
 	defer coalescer.Close()
 
-	watchers := make([]fswatch.Watcher, 0, len(probedTargets))
+	hbPath := strings.TrimSpace(*heartbeatFile)
+	var (
+		watchersMu sync.Mutex
+		watchers   = make([]fswatch.Watcher, 0, len(probedTargets))
+		hbMu       sync.Mutex
+		hbRemoved  bool
+	)
+	checkWatchersHealth := func() (healthy bool, reason string) {
+		watchersMu.Lock()
+		snap := slices.Clone(watchers)
+		watchersMu.Unlock()
+		for _, w := range snap {
+			st := w.Stats()
+			if isWatchAgentWatcherUnhealthy(st) {
+				if st.LastError != "" {
+					return false, st.LastError
+				}
+				return false, "watcher is no longer active"
+			}
+		}
+		return true, ""
+	}
+	removeHeartbeatDegraded := func(reason string) {
+		hbMu.Lock()
+		if hbPath != "" {
+			_ = os.Remove(hbPath)
+		}
+		shouldLog := !hbRemoved
+		hbRemoved = true
+		hbMu.Unlock()
+		if shouldLog {
+			logger.Warn("watch-agent watcher degraded; heartbeat removed (process stays alive to avoid restart storm)",
+				"reason", diagnostics.SanitizeText(reason))
+		}
+	}
+	refreshOrRemoveHeartbeat := func() {
+		healthy, reason := checkWatchersHealth()
+		if !healthy {
+			removeHeartbeatDegraded(reason)
+			return
+		}
+		hbMu.Lock()
+		if hbRemoved || hbPath == "" {
+			hbMu.Unlock()
+			return
+		}
+		err := touchWatchAgentHeartbeat(hbPath)
+		hbMu.Unlock()
+		if err != nil {
+			logger.Warn("refresh heartbeat failed", "error", err)
+		}
+	}
 	closeWatchers := func() {
-		for _, w := range watchers {
+		watchersMu.Lock()
+		snap := slices.Clone(watchers)
+		watchersMu.Unlock()
+		for _, w := range snap {
 			_ = w.Close()
 		}
 	}
@@ -367,6 +478,8 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 
 	for _, t := range probedTargets {
 		libID := t.LibraryID
+		var selfMu sync.Mutex
+		var self fswatch.Watcher
 		w, err := watcherFactory(libID, database.ProviderLocal, t.RootPath, fswatch.WatcherCallbacks{
 			OnEvent: func(ev fswatch.Event) {
 				ev.LibraryID = libID
@@ -377,27 +490,43 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 				coalescer.AddOverflow(libID, database.ProviderLocal)
 			},
 			OnError: func(wErr error) {
-				logger.Warn("watch-agent watcher error", "library_id", libID, "error", diagnostics.SanitizeText(wErr.Error()))
+				safeErr := ""
+				if wErr != nil {
+					safeErr = diagnostics.SanitizeText(wErr.Error())
+				}
+				logger.Warn("watch-agent watcher error", "library_id", libID, "error", safeErr)
+				selfMu.Lock()
+				cur := self
+				selfMu.Unlock()
+				if cur != nil && isWatchAgentWatcherUnhealthy(cur.Stats()) {
+					removeHeartbeatDegraded(safeErr)
+					return
+				}
+				if healthy, reason := checkWatchersHealth(); !healthy {
+					removeHeartbeatDegraded(reason)
+				}
 			},
 		}, logger)
 		if err != nil {
 			return failStartup(fmt.Sprintf("创建目录监听失败（书库 %s）：%v", libID, err))
 		}
+		selfMu.Lock()
+		self = w
+		selfMu.Unlock()
 		if err := w.Start(ctx); err != nil {
 			_ = w.Close()
 			return failStartup(fmt.Sprintf("启动目录监听失败（书库 %s）：%v", libID, err))
 		}
+		watchersMu.Lock()
 		watchers = append(watchers, w)
+		watchersMu.Unlock()
 		logger.Info("watch-agent watching target", "library_id", libID, "root", t.RootPath)
 	}
 
-	hbPath := strings.TrimSpace(*heartbeatFile)
 	if hbPath != "" {
-		if err := touchWatchAgentHeartbeat(hbPath); err != nil {
-			logger.Warn("write initial heartbeat failed", "error", err)
-		}
 		defer func() { _ = os.Remove(hbPath) }()
 	}
+	refreshOrRemoveHeartbeat()
 
 	hbInterval := deps.heartbeatInterval
 	if hbInterval <= 0 {
@@ -413,11 +542,7 @@ func runWatchAgentWithContext(ctx context.Context, args []string, getenv func(st
 			logger.Info("mangaalpha watch-agent shutting down")
 			return 0
 		case <-hbTicker.C:
-			if hbPath != "" {
-				if err := touchWatchAgentHeartbeat(hbPath); err != nil {
-					logger.Warn("refresh heartbeat failed", "error", err)
-				}
-			}
+			refreshOrRemoveHeartbeat()
 		}
 	}
 }
@@ -640,6 +765,9 @@ func (s *watchAgentSender) postIngest(ctx context.Context, libraryID string, rel
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return false, nil
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, fmt.Errorf("主站返回 HTTP %d 重定向，已拒绝自动跳转以防 API Key 泄露；请核对 --server 地址协议（如改用 https://）与端口", resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return true, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))

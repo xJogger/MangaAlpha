@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -284,9 +285,8 @@ func (s *Subscriber) runGeneration(ctx context.Context) {
 	attempt := 0
 	for ctx.Err() == nil {
 		connectedInAttempt := false
-		streamErr := s.runOneStream(ctx, client, cfg, func() {
+		healthy, streamErr := s.runOneStream(ctx, client, cfg, func() {
 			connectedInAttempt = true
-			attempt = 0
 			s.setStatus(func(st *SubscriberStatus) {
 				st.State = "connected"
 				st.Connected = true
@@ -299,6 +299,9 @@ func (s *Subscriber) runGeneration(ctx context.Context) {
 				st.Connected = false
 			})
 			return
+		}
+		if healthy {
+			attempt = 0
 		}
 
 		backoff := s.reconnectBackoffs[min(attempt, len(s.reconnectBackoffs)-1)]
@@ -334,12 +337,14 @@ func (s *Subscriber) runOneStream(
 	client *Client,
 	cfg database.CD2WatchConfig,
 	onConnected func(),
-) error {
+) (bool, error) {
 	streamCtx, streamCancel := context.WithCancel(parentCtx)
 	defer streamCancel()
 
 	frameCh := make(chan struct{}, 1)
 	probeFailed := make(chan error, 1)
+	var healthy atomic.Bool
+	var connectedAt time.Time
 
 	var probeWG sync.WaitGroup
 	startIdleProbe := func() {
@@ -376,6 +381,7 @@ func (s *Subscriber) runOneStream(
 						streamCancel()
 						return
 					}
+					healthy.Store(true)
 					s.setStatus(func(st *SubscriberStatus) {
 						st.LastProbeAt = nowStr
 					})
@@ -387,11 +393,13 @@ func (s *Subscriber) runOneStream(
 
 	var startedProbe sync.Once
 	err := client.SubscribePushMessages(streamCtx, func() {
+		connectedAt = time.Now()
 		if onConnected != nil {
 			onConnected()
 		}
 		startedProbe.Do(startIdleProbe)
 	}, func(msg CloudDrivePushMessage) {
+		healthy.Store(true)
 		select {
 		case frameCh <- struct{}{}:
 		default:
@@ -404,10 +412,14 @@ func (s *Subscriber) runOneStream(
 
 	select {
 	case pErr := <-probeFailed:
-		return errors.New("CD2 空闲旁路探活失败，已主动断开死流重连: " + pErr.Error())
+		return healthy.Load(), errors.New("CD2 空闲旁路探活失败，已主动断开死流重连: " + pErr.Error())
 	default:
 	}
-	return err
+	healthyHold := min(30*time.Second, s.idleProbeInterval)
+	if !connectedAt.IsZero() && healthyHold > 0 && time.Since(connectedAt) >= healthyHold {
+		healthy.Store(true)
+	}
+	return healthy.Load(), err
 }
 
 func (s *Subscriber) handlePushMessage(ctx context.Context, mappings []database.CD2WatchMapping, msg CloudDrivePushMessage) {

@@ -3,11 +3,9 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 func defaultWatchAgentHeartbeatFile() string {
@@ -37,19 +35,7 @@ func writeWatchAgentFallbackErrorLog(msg string) {
 	if msg == "" {
 		return
 	}
-	path := "watch-agent-error.log"
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		if dir := filepath.Dir(exe); dir != "" {
-			candidate := filepath.Join(dir, "watch-agent-error.log")
-			if f, oErr := os.OpenFile(candidate, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oErr == nil {
-				_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), msg)
-				_ = f.Close()
-				return
-			}
-		}
-	}
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), msg)
-		_ = f.Close()
-	}
+	exePath, _ := os.Executable()
+	candidates := watchAgentFallbackErrorLogCandidates(os.Getenv("LOCALAPPDATA"), exePath)
+	writeWatchAgentFallbackErrorLogToCandidates(msg, candidates)
 }

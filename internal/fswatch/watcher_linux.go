@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,26 @@ const (
 type pendingDirMove struct {
 	oldRel  string
 	movedAt time.Time
+	subWDs  map[int32]string // wd -> suffix relative to oldRel ("" or "/...")
+}
+
+type initRenameOp struct {
+	gen    uint64
+	oldRel string
+	newRel string
+}
+
+func rewriteRelPrefix(rel, oldPrefix, newPrefix string) string {
+	if oldPrefix == "" || oldPrefix == "." || newPrefix == "" || newPrefix == "." || oldPrefix == newPrefix {
+		return rel
+	}
+	if rel == oldPrefix {
+		return newPrefix
+	}
+	if strings.HasPrefix(rel, oldPrefix+"/") {
+		return newPrefix + rel[len(oldPrefix):]
+	}
+	return rel
 }
 
 // watchTree tracks bidirectional wd <-> relative-path mappings and atomic subtree
@@ -122,6 +143,27 @@ func (t *watchTree) rewriteSubtree(oldPrefix, newPrefix string) int {
 	return len(updates)
 }
 
+// detachSubtree removes all entries equal to or below prefix from the live tree
+// and returns their wd -> suffix (relative to prefix) ownership map.
+func (t *watchTree) detachSubtree(prefix string) map[int32]string {
+	if prefix == "" || prefix == "." {
+		return nil
+	}
+	prefixSlash := prefix + "/"
+	detached := make(map[int32]string)
+	for wd, rel := range t.wdToPath {
+		if rel == prefix {
+			detached[wd] = ""
+		} else if strings.HasPrefix(rel, prefixSlash) {
+			detached[wd] = rel[len(prefix):]
+		}
+	}
+	for wd := range detached {
+		t.removeWD(wd)
+	}
+	return detached
+}
+
 // removeSubtree deletes all entries equal to or below prefix and returns their wds.
 func (t *watchTree) removeSubtree(prefix string) []int32 {
 	if prefix == "" || prefix == "." {
@@ -152,16 +194,19 @@ type linuxWatcher struct {
 	cb           WatcherCallbacks
 	logger       *slog.Logger
 
-	mu           sync.Mutex
-	tree         *watchTree
-	rootWD       int32
-	watchLimit   int
-	active       bool
-	initializing bool
-	degraded     bool
-	lastError    string
-	lastOverflow time.Time
-	pendingMoves map[uint32]pendingDirMove
+	mu                sync.Mutex
+	tree              *watchTree
+	rootWD            int32
+	watchLimit        int
+	active            bool
+	initializing      bool
+	degraded          bool
+	lastError         string
+	lastOverflow      time.Time
+	pendingMoves      map[uint32]*pendingDirMove
+	renameGen         uint64
+	initRenameLog     []initRenameOp
+	pendingInitRewalk []string
 
 	inotifyFD int
 	wakeR     int
@@ -197,7 +242,7 @@ func NewWatcher(libraryID, providerType, rootPath string, cb WatcherCallbacks, l
 		cb:           cb,
 		logger:       logger,
 		tree:         newWatchTree(),
-		pendingMoves: make(map[uint32]pendingDirMove),
+		pendingMoves: make(map[uint32]*pendingDirMove),
 		inotifyFD:    -1,
 		wakeR:        -1,
 		wakeW:        -1,
@@ -312,16 +357,76 @@ func (w *linuxWatcher) wakePoll() {
 
 func (w *linuxWatcher) initialRegisterLoop() {
 	defer w.wg.Done()
+	finishedClean := false
 	defer func() {
-		w.mu.Lock()
-		w.initializing = false
-		w.mu.Unlock()
+		if !finishedClean {
+			w.mu.Lock()
+			w.initializing = false
+			w.initRenameLog = nil
+			w.pendingInitRewalk = nil
+			w.mu.Unlock()
+		}
 	}()
 	if err := w.addWatchRecursive(w.rootPath, ".", true); err != nil {
 		if w.ctx.Err() != nil {
 			return
 		}
 		w.failAndStop(err)
+		return
+	}
+	for {
+		if w.ctx.Err() != nil {
+			return
+		}
+		w.mu.Lock()
+		if len(w.pendingInitRewalk) == 0 {
+			w.initializing = false
+			w.initRenameLog = nil
+			w.pendingInitRewalk = nil
+			finishedClean = true
+			w.mu.Unlock()
+			return
+		}
+		batch := w.pendingInitRewalk
+		w.pendingInitRewalk = nil
+		w.mu.Unlock()
+
+		for _, rel := range batch {
+			if w.ctx.Err() != nil {
+				return
+			}
+			absDir, err := localfs.ResolveSafePath(w.rootPath, rel)
+			if err != nil {
+				continue
+			}
+			if err := w.addWatchRecursive(absDir, rel, false); err != nil {
+				if w.ctx.Err() != nil {
+					return
+				}
+				w.failAndStop(err)
+				return
+			}
+		}
+	}
+}
+
+func (w *linuxWatcher) recordRenameLocked(oldRel, newRel string) {
+	if oldRel == "" || newRel == "" || oldRel == newRel {
+		return
+	}
+	w.renameGen++
+	if w.initializing {
+		w.initRenameLog = append(w.initRenameLog, initRenameOp{
+			gen:    w.renameGen,
+			oldRel: oldRel,
+			newRel: newRel,
+		})
+		for i, pending := range w.pendingInitRewalk {
+			w.pendingInitRewalk[i] = rewriteRelPrefix(pending, oldRel, newRel)
+		}
+		if !slices.Contains(w.pendingInitRewalk, newRel) {
+			w.pendingInitRewalk = append(w.pendingInitRewalk, newRel)
+		}
 	}
 }
 
@@ -381,6 +486,10 @@ func (w *linuxWatcher) addSingleWatch(absDir, relDir string, isRoot bool) error 
 	if w.ctx.Err() != nil {
 		return w.ctx.Err()
 	}
+	w.mu.Lock()
+	gen := w.renameGen
+	w.mu.Unlock()
+
 	wdInt, err := unix.InotifyAddWatch(w.inotifyFD, absDir, linuxInotifyMask)
 	if err != nil {
 		if errors.Is(err, unix.ENOSPC) {
@@ -396,6 +505,16 @@ func (w *linuxWatcher) addSingleWatch(absDir, relDir string, isRoot bool) error 
 	}
 	wd := int32(wdInt)
 	w.mu.Lock()
+	if !isRoot && w.renameGen != gen {
+		for _, op := range w.initRenameLog {
+			if op.gen > gen {
+				relDir = rewriteRelPrefix(relDir, op.oldRel, op.newRel)
+			}
+		}
+	}
+	for _, pm := range w.pendingMoves {
+		delete(pm.subWDs, wd)
+	}
 	w.tree.put(wd, relDir)
 	if isRoot {
 		w.rootWD = wd
@@ -563,6 +682,9 @@ func (w *linuxWatcher) handleEvent(wd int32, mask, cookie uint32, name string) {
 	if mask&unix.IN_IGNORED != 0 {
 		w.mu.Lock()
 		w.tree.removeWD(wd)
+		for _, pm := range w.pendingMoves {
+			delete(pm.subWDs, wd)
+		}
 		w.mu.Unlock()
 		return
 	}
@@ -621,7 +743,12 @@ func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 	case mask&unix.IN_MOVED_FROM != 0:
 		if cookie != 0 {
 			w.mu.Lock()
-			w.pendingMoves[cookie] = pendingDirMove{oldRel: childRel, movedAt: time.Now()}
+			subWDs := w.tree.detachSubtree(childRel)
+			w.pendingMoves[cookie] = &pendingDirMove{
+				oldRel:  childRel,
+				movedAt: time.Now(),
+				subWDs:  subWDs,
+			}
 			w.mu.Unlock()
 			return
 		}
@@ -635,18 +762,31 @@ func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 		})
 
 	case mask&unix.IN_MOVED_TO != 0:
-		var matched pendingDirMove
+		var matched *pendingDirMove
 		var hadMatch bool
+		reattachedCount := 0
 		if cookie != 0 {
 			w.mu.Lock()
 			matched, hadMatch = w.pendingMoves[cookie]
 			if hadMatch {
 				delete(w.pendingMoves, cookie)
-				w.tree.rewriteSubtree(matched.oldRel, childRel)
+				for wd, suffix := range matched.subWDs {
+					w.tree.put(wd, childRel+suffix)
+					reattachedCount++
+				}
+				w.recordRenameLocked(matched.oldRel, childRel)
 			}
 			w.mu.Unlock()
 		}
 		if hadMatch {
+			if reattachedCount == 0 {
+				if absDir, err := localfs.ResolveSafePath(w.rootPath, childRel); err == nil {
+					if err := w.addWatchRecursive(absDir, childRel, false); err != nil {
+						w.failAndStop(err)
+						return
+					}
+				}
+			}
 			// Parent directory renamed within watched tree: both old and new subtrees notified.
 			w.emitEvent(Event{
 				LibraryID:    w.libraryID,
@@ -722,25 +862,48 @@ func (w *linuxWatcher) handleFileEvent(mask uint32, childRel string) {
 }
 
 func (w *linuxWatcher) expirePendingMoves(now time.Time) {
-	var expired []string
+	type expiredMove struct {
+		oldRel      string
+		wdsToRemove []int32
+		emitDelete  bool
+	}
+	var expired []expiredMove
 	w.mu.Lock()
+	fd := w.inotifyFD
 	for cookie, pm := range w.pendingMoves {
 		if now.Sub(pm.movedAt) >= linuxRenameCookieTTL {
-			expired = append(expired, pm.oldRel)
 			delete(w.pendingMoves, cookie)
+			var wds []int32
+			for wd := range pm.subWDs {
+				if _, live := w.tree.wdToPath[wd]; !live {
+					wds = append(wds, wd)
+				}
+			}
+			_, replaced := w.tree.pathToWD[pm.oldRel]
+			expired = append(expired, expiredMove{
+				oldRel:      pm.oldRel,
+				wdsToRemove: wds,
+				emitDelete:  !replaced,
+			})
 		}
 	}
 	w.mu.Unlock()
 
-	for _, oldRel := range expired {
-		w.removeSubtreeWatches(oldRel)
-		w.emitEvent(Event{
-			LibraryID:    w.libraryID,
-			ProviderType: w.providerType,
-			RelPath:      oldRel,
-			Op:           OpDelete,
-			IsDir:        true,
-		})
+	for _, item := range expired {
+		if fd >= 0 {
+			for _, wd := range item.wdsToRemove {
+				_, _ = unix.InotifyRmWatch(fd, uint32(wd))
+			}
+		}
+		if item.emitDelete {
+			w.emitEvent(Event{
+				LibraryID:    w.libraryID,
+				ProviderType: w.providerType,
+				RelPath:      item.oldRel,
+				Op:           OpDelete,
+				IsDir:        true,
+			})
+		}
 	}
 }
 
@@ -768,6 +931,15 @@ func (w *linuxWatcher) handleOverflow() {
 	w.mu.Unlock()
 
 	w.logger.Warn("inotify event queue overflow; scheduling root fallback refresh", "library_id", w.libraryID)
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:         diagnostics.LevelWarn,
+		Component:     "fswatch",
+		Stage:         "watch_event",
+		Action:        "overflow",
+		Code:          "INOTIFY_Q_OVERFLOW",
+		CorrelationID: w.libraryID,
+		Detail:        "inotify event queue overflow; scheduled root fallback refresh",
+	})
 	if w.cb.OnOverflow != nil {
 		w.cb.OnOverflow()
 	}

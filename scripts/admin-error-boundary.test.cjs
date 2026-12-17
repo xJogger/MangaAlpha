@@ -684,3 +684,345 @@ test('Bangumi OAuth postMessage callback wraps renderAdminBangumi in runAdminSub
     process.removeListener('unhandledRejection', onUnhandled);
   }
 });
+
+test('2-P2-4: schedulePoll swallows rejected async poll without unhandledRejection and clears pollInFlight', async () => {
+  const pollSlice = extractSlice('  let pollRunSeq = 0;', '  document.addEventListener(\'visibilitychange\'');
+  const timers = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const ctx = vm.createContext({
+      Promise,
+      Error,
+      routeSeq: 3,
+      document: { hidden: false },
+      state: { routeSeq: 3, pollTimer: null, pollFn: null, pollRun: null, pollSeq: null, pollInFlight: false, pollInFlightToken: 0, pollToken: 0 },
+      setTimeout: (fn, ms) => {
+        const handle = { fn, ms, cleared: false };
+        timers.push(handle);
+        return handle;
+      },
+      clearTimeout: (h) => { if (h) h.cleared = true; },
+    });
+    vm.runInContext(pollSlice, ctx);
+
+    ctx.schedulePoll(async () => {
+      throw new Error('transient poll 504');
+    }, 1000, 3);
+    assert.equal(timers.length, 1);
+    timers[0].fn();
+    assert.equal(ctx.state.pollInFlight, true);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctx.state.pollInFlight, false, 'pollInFlight must reset in finally after rejection');
+    assert.equal(ctx.state.pollInFlightToken, 0);
+    assert.equal(unhandled.length, 0, `expected zero unhandledRejection from schedulePoll, got ${unhandled}`);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('2-P2-4: Bangumi & Jobs active polling backs off 4500ms on transient error, recovers, and stops on tab switch', async () => {
+  const bangumiSlice = extractSlice('  async function renderAdminBangumi(body) {', '  // --- Admin Jobs Tab');
+  const jobsSlice = extractSlice('  async function renderAdminJobs(body) {', '  // --- Admin Cache & Settings Tab ---');
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. Bangumi active polling: transient 504 -> 4500ms backoff -> recovers -> stops when tab switches
+    let bgmMode = 'active';
+    const bgmPolls = [];
+    let bgmStopped = 0;
+    const bgmBody = {
+      isConnected: true,
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const bgmCtx = vm.createContext({
+      Object, Array, Map, Set, Number, String, Boolean, Promise, Error, URLSearchParams, encodeURIComponent,
+      routeSeq: 10,
+      location: { pathname: '/admin', search: '?tab=bangumi', origin: 'http://127.0.0.1:25600' },
+      document: {
+        getElementById: () => ({
+          onclick: null,
+          onchange: null,
+          onsubmit: null,
+          addEventListener() {},
+          getAttribute: () => null,
+          setAttribute() {},
+          removeAttribute() {},
+          contains: () => false,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          value: '',
+          checked: false,
+          isConnected: true,
+        }),
+        querySelectorAll: () => [],
+      },
+      state: { auth: { authenticated: true, userId: 'u-admin', isAdmin: true }, adminTab: 'bangumi', routeSeq: 10, bgmProxyProbeHTML: '', bgmAgentIncludeNsfw: false, extSourceNames: {} },
+      DEFAULT_RECOMMENDED_META_REPO_URL: 'https://example.invalid/meta-repo.json',
+      extSafeHttpURL: (u) => String(u || ''),
+      extDeriveRepoPRURL: () => 'https://example.invalid/pr',
+      providerLabel: (p) => String(p || ''),
+      currentUserId: () => 'u-admin',
+      esc: (v) => String(v ?? ''),
+      fmtBytes: () => '0 B',
+      fmtTime: () => '-',
+      toast() {},
+      navigate() {},
+      confirmModal: async () => true,
+      openModal() {},
+      closeModal() {},
+      openExtMetaAddSourceModal() {},
+      openExtMetaSourceModal() {},
+      openMappingExportPreviewModal() {},
+      copyTextSafe: async () => true,
+      schedulePoll: (fn, ms, seq) => bgmPolls.push({ fn, ms, seq }),
+      stopPolling: () => { bgmStopped += 1; },
+      api: async (url) => {
+        if (bgmMode === 'fail504') throw new Error('bangumi poll 504');
+        if (url === '/admin/api/bangumi/status') {
+          return { totalSeries: 10, matchedCount: 8, pendingCount: 1, unmatchedCount: 1, archive: { updating: bgmMode === 'active', ready: true } };
+        }
+        if (url === '/admin/api/metadata/overview') {
+          return {
+            archive: { updating: bgmMode === 'active', ready: true },
+            repos: [],
+            sources: [],
+            syncs: [],
+            activeSyncs: [],
+            libraryChains: {},
+            onlineEnrich: { running: false },
+          };
+        }
+        if (url === '/admin/api/libraries') return [];
+        if (url.startsWith('/admin/api/bangumi/tracker')) return {};
+        return {};
+      },
+    });
+    vm.runInContext(bangumiSlice, bgmCtx);
+
+    await bgmCtx.renderAdminBangumi(bgmBody);
+    assert.equal(bgmPolls.length, 1);
+    assert.equal(bgmPolls[0].ms, 2200, 'initial active Bangumi poll should be 2200ms');
+
+    // Transient 504 during poll tick -> catches error and reschedules at 4500ms
+    bgmMode = 'fail504';
+    await bgmPolls[0].fn();
+    assert.equal(bgmPolls.length, 2, 'transient Bangumi poll error must reschedule retry');
+    assert.equal(bgmPolls[1].ms, 4500, 'transient Bangumi poll backoff must be 4500ms');
+    assert.equal(bgmPolls[1].seq, 10);
+
+    // Next tick succeeds with idle status -> stops polling cleanly
+    bgmMode = 'idle';
+    await bgmPolls[1].fn();
+    assert.ok(bgmStopped >= 1, 'recovered idle Bangumi poll must stop polling');
+
+    // Switching tab before transient error rejects must stop polling instead of scheduling 4500ms
+    bgmPolls.length = 0;
+    bgmStopped = 0;
+    bgmMode = 'active';
+    await bgmCtx.renderAdminBangumi(bgmBody);
+    assert.equal(bgmPolls.length, 1);
+    bgmMode = 'fail504';
+    bgmCtx.state.adminTab = 'overview';
+    await bgmPolls[0].fn();
+    assert.equal(bgmPolls.length, 1, 'tab switch must NOT reschedule 4500ms Bangumi poll');
+    assert.equal(bgmStopped, 1, 'tab switch must call stopPolling immediately');
+
+    // 2. Jobs active polling: transient 504 -> 4500ms backoff -> stops immediately when detached
+    let jobsMode = 'active';
+    const jobsPolls = [];
+    let jobsStopped = 0;
+    const jobsBody = {
+      isConnected: true,
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const jobsCtx = vm.createContext({
+      Object, Array, Map, Set, Number, String, Boolean, Promise, Error, URLSearchParams, encodeURIComponent,
+      routeSeq: 20,
+      location: { pathname: '/admin', search: '?tab=jobs', origin: 'http://127.0.0.1:25600' },
+      localStorage: { getItem: () => null, setItem() {} },
+      document: { getElementById: () => ({ onclick: null }), querySelectorAll: () => [] },
+      state: { auth: { authenticated: true, userId: 'u-admin', isAdmin: true }, adminTab: 'jobs', routeSeq: 20 },
+      currentUserId: () => 'u-admin',
+      esc: (v) => String(v ?? ''),
+      fmtBytes: () => '0 B',
+      fmtTime: () => '-',
+      toast() {},
+      navigate() {},
+      pipelineStageLabel: (s) => String(s || ''),
+      renderMaintJobRows: () => '',
+      bindMaintCancelButtons() {},
+      jumpToSection() {},
+      schedulePoll: (fn, ms, seq) => jobsPolls.push({ fn, ms, seq }),
+      stopPolling: () => { jobsStopped += 1; },
+      api: async (url) => {
+        if (jobsMode === 'fail504' && url.startsWith('/admin/api/scans')) throw new Error('jobs poll 504');
+        if (url.startsWith('/admin/api/scans')) {
+          return jobsMode === 'active' ? [{ id: 'sc-1', libraryId: 'l1', status: 'running', trigger: 'manual' }] : [];
+        }
+        return [];
+      },
+    });
+    vm.runInContext(jobsSlice, jobsCtx);
+
+    await jobsCtx.renderAdminJobs(jobsBody);
+    assert.equal(jobsPolls.length, 1);
+    assert.equal(jobsPolls[0].ms, 2400, 'initial active Jobs poll should be 2400ms');
+
+    jobsMode = 'fail504';
+    await jobsPolls[0].fn();
+    assert.equal(jobsPolls.length, 2, 'transient Jobs poll error must reschedule retry');
+    assert.equal(jobsPolls[1].ms, 4500, 'transient Jobs poll backoff must be 4500ms');
+    assert.equal(jobsPolls[1].seq, 20);
+
+    // Detaching body prevents further 4500ms reschedules and calls stopPolling
+    jobsBody.isConnected = false;
+    await jobsPolls[1].fn();
+    assert.equal(jobsPolls.length, 2, 'detached Jobs body must NOT reschedule 4500ms poll');
+    assert.ok(jobsStopped >= 1, 'detached Jobs body must call stopPolling');
+    assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got ${unhandled}`);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('2-P2-4: WebDAV delete, union batch refresh, and Kobo settings save route redraws through runAdminSubRender', async () => {
+  const adminSlice = extractSlice('  async function renderAdmin()', '  function paintAdminUpdateBanner(');
+  const sourcesSlice = extractSlice('  let sourcesRenderSeq = 0;', '  function openWebDAVModal(');
+  const settingsSlice = extractSlice('  async function renderAdminSettings(body) {', '  // --- Admin Security & API Keys Tab ---');
+  const fmtMiBSlice = extractSlice('  function fmtMiB(n) {', '  function bytesToMiBInput(');
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. WebDAV delete in renderAdminSources -> refreshSources() -> runAdminSubRender('sources', ...)
+    const srcToasts = [];
+    let failSourcesRefresh = false;
+    const delBtn = {
+      isConnected: true,
+      disabled: false,
+      textContent: '删除',
+      onclick: null,
+      getAttribute: (k) => (k === 'data-wd-del' ? 'wd-1' : null),
+    };
+    const srcBody = {
+      isConnected: true,
+      innerHTML: '',
+      querySelectorAll: (sel) => (sel === 'button[data-wd-del]' ? [delBtn] : []),
+    };
+    const srcCtx = vm.createContext({
+      Object, Array, Map, Number, String, Boolean, Promise, Error, encodeURIComponent,
+      routeSeq: 1,
+      state: { auth: { authenticated: true, userId: 'u-admin', isAdmin: true }, adminTab: 'sources', routeSeq: 1 },
+      currentUserId: () => (srcCtx.state.auth.authenticated ? srcCtx.state.auth.userId : ''),
+      document: { getElementById: () => ({ onclick: null }) },
+      esc: (v) => String(v ?? ''),
+      fmtTime: () => '-',
+      confirmModal: async () => true,
+      toast: (msg, kind = 'ok') => srcToasts.push({ msg, kind }),
+      api: async (url, opts) => {
+        if (opts && opts.method === 'DELETE') return {};
+        if (failSourcesRefresh) throw new Error('sources refresh 504');
+        if (url === '/admin/api/account') return { hasRefreshToken: false, hasAccessToken: false };
+        if (url === '/admin/api/webdav-accounts') return [{ id: 'wd-1', name: 'NAS', baseUrl: 'http://example.invalid/dav' }];
+        return {};
+      },
+    });
+    vm.runInContext(adminSlice + '\n' + sourcesSlice, srcCtx);
+    await srcCtx.renderAdminSources(srcBody);
+    failSourcesRefresh = true;
+    await delBtn.onclick();
+    assert.ok(srcToasts.some((t) => t.kind === 'error' && /sources refresh 504/.test(t.msg)), 'WebDAV delete refresh failure must toast via runAdminSubRender');
+
+    // Stale tab switch during WebDAV delete refresh silences error via runAdminSubRender!
+    srcToasts.length = 0;
+    delBtn.disabled = false;
+    srcCtx.state.adminTab = 'overview';
+    await delBtn.onclick();
+    assert.equal(srcToasts.filter((t) => t.kind === 'error').length, 0, 'switched-tab WebDAV delete refresh failure must be silenced');
+
+    // 2. Kobo settings save in renderAdminSettings -> refreshSettings() -> runAdminSubRender('settings', ...)
+    const setToasts = [];
+    let failSettingsRefresh = false;
+    const koboForm = {
+      isConnected: true,
+      onsubmit: null,
+      elements: {
+        kobo_offline_compat_enabled: { checked: true },
+        kobo_compat_host: { value: 'kobo.example.invalid' },
+      },
+    };
+    const setBody = {
+      isConnected: true,
+      innerHTML: '',
+      querySelector: (sel) => (sel === '#kobo-settings' ? koboForm : null),
+      querySelectorAll: () => [],
+    };
+    const setCtx = vm.createContext({
+      Object, Array, Map, Number, String, Boolean, Promise, Error, URLSearchParams, encodeURIComponent,
+      FormData: function FormDataStub() { return []; },
+      navigator: { userAgent: 'Mozilla/5.0' },
+      location: { protocol: 'http:', hostname: '127.0.0.1', port: '25600', pathname: '/admin', search: '?tab=settings', hash: '', origin: 'http://127.0.0.1:25600' },
+      history: { replaceState() {} },
+      requestAnimationFrame: (fn) => fn(),
+      document: { getElementById: () => ({ onsubmit: null, onclick: null }) },
+      routeSeq: 1,
+      state: { auth: { authenticated: true, userId: 'u-admin', isAdmin: true }, adminTab: 'settings', routeSeq: 1, taxonomies: { loaded: true } },
+      currentUserId: () => 'u-admin',
+      paintAdminUpdateBanner() {},
+      selfUpdateLayoutLabel: () => '',
+      selfUpdateProgressHTML: () => '',
+      isSelfUpdateBusyState: () => false,
+      bytesToMiBInput: () => '100',
+      mibInputToBytes: () => '104857600',
+      fmtBytes: () => '0 B',
+      fmtTime: () => '-',
+      esc: (v) => String(v ?? ''),
+      toast: (msg, kind = 'ok') => setToasts.push({ msg, kind }),
+      api: async (url, opts) => {
+        if (opts && opts.method === 'PUT') return {};
+        if (failSettingsRefresh) throw new Error('settings refresh 504');
+        if (url === '/admin/api/cache') return { entries: [], archiveIndexes: 0, seriesThumbnails: {}, bangumiCovers: {} };
+        if (url === '/admin/api/settings') return { listenPort: '25600', portEditable: 'false', portManagedBy: 'docker' };
+        if (url === '/admin/api/diagnostics?limit=80') return { status: { eventsCount: 0, totalBytes: 0 }, events: [] };
+        if (url === '/admin/api/update/status') return { currentVersion: 'v4.5.2' };
+        if (url === '/admin/api/archive-passwords') return { groups: [], totalPasswords: 0, totalBindings: 0 };
+        return {};
+      },
+    });
+    vm.runInContext(adminSlice + '\n' + fmtMiBSlice + '\n' + settingsSlice, setCtx);
+    await setCtx.renderAdminSettings(setBody);
+    assert.equal(typeof koboForm.onsubmit, 'function');
+    failSettingsRefresh = true;
+    setToasts.length = 0;
+    await koboForm.onsubmit({ preventDefault() {}, currentTarget: koboForm });
+    assert.ok(setToasts.some((t) => t.kind === 'error' && /settings refresh 504/.test(t.msg)), 'Kobo save refresh failure must toast via runAdminSubRender');
+
+    // Switched tab silences Kobo post-save refresh error
+    setToasts.length = 0;
+    setCtx.state.adminTab = 'jobs';
+    await koboForm.onsubmit({ preventDefault() {}, currentTarget: koboForm });
+    assert.equal(setToasts.filter((t) => t.kind === 'error').length, 0, 'switched-tab Kobo save refresh failure must be silenced');
+
+    // 3. Static assertion that batch union-only scan refresh calls refreshLibraries() instead of bare renderAdminLibraries(body)
+    const libsSlice = extractSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(');
+    assert.equal(libsSlice.includes('await refreshLibraries();'), true, 'batch union refresh must call refreshLibraries()');
+    assert.equal(libsSlice.includes('await renderAdminLibraries(body);'), false, 'renderAdminLibraries must not call bare await renderAdminLibraries(body)');
+
+    assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got ${unhandled}`);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
