@@ -25,6 +25,7 @@ import (
 
 const sidecarBatchSize = 5000
 const komgaIndexVersion = "3"
+const sidecarCJKIndexVersion = "2"
 
 var thumbSHA1Re = regexp.MustCompile(`(?:^|[/=_-])([0-9a-fA-F]{40})(?:$|[._/?&=-])`)
 
@@ -162,14 +163,14 @@ CREATE VIRTUAL TABLE ext_fts USING fts5(
 	}
 
 	if _, err := sideDB.ExecContext(ctx, `
-INSERT INTO ext_meta(key, value) VALUES('schema', ?), ('entry_count', ?);
+INSERT INTO ext_meta(key, value) VALUES('schema', ?), ('entry_count', ?), ('cjk_index_version', ?);
 CREATE INDEX idx_ext_entries_norm_title ON ext_entries(norm_title);
 CREATE INDEX idx_ext_entries_norm_alt ON ext_entries(norm_alt);
 CREATE INDEX idx_ext_entries_thumb_sha1 ON ext_entries(thumb_sha1) WHERE thumb_sha1 <> '';
 CREATE INDEX idx_ext_entry_keys_norm ON ext_entry_keys(norm_key);
 INSERT INTO ext_fts(ext_fts) VALUES('optimize');
 PRAGMA journal_mode = DELETE;
-`, resolvedSchema, strconv.FormatInt(indexedCount, 10)); err != nil {
+`, resolvedSchema, strconv.FormatInt(indexedCount, 10), sidecarCJKIndexVersion); err != nil {
 		return fmt.Errorf("finalize sidecar indexes: %w", err)
 	}
 
@@ -563,7 +564,7 @@ INSERT INTO ext_entry_keys(entry_id, norm_key, match_kind) VALUES(?,?,?)`)
 	defer keyStmt.Close()
 
 	ftsStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO ext_fts(entry_id, text) VALUES(?, ?)`)
+INSERT INTO ext_fts(rowid, entry_id, text) VALUES(?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -588,7 +589,7 @@ VALUES(?,?,?,?,?)`)
 		normAlt := cjk.ExactTitleKey(r.titleAlt)
 		thumbSHA1 := ExtractThumbSHA1(r.coverURL)
 
-		if _, err := entryStmt.ExecContext(
+		res, err := entryStmt.ExecContext(
 			ctx,
 			r.entryID,
 			normTitle,
@@ -597,7 +598,12 @@ VALUES(?,?,?,?,?)`)
 			thumbSHA1,
 			strings.TrimSpace(r.category),
 			r.isNSFW,
-		); err != nil {
+		)
+		if err != nil {
+			return err
+		}
+		entryRowID, err := res.LastInsertId()
+		if err != nil {
 			return err
 		}
 
@@ -645,7 +651,7 @@ VALUES(?,?,?,?,?)`)
 		ftsParts = append(ftsParts, r.ftsExtra...)
 		ftsText := cjk.FTSJoinValues(ftsParts)
 		if ftsText != "" {
-			if _, err := ftsStmt.ExecContext(ctx, r.entryID, ftsText); err != nil {
+			if _, err := ftsStmt.ExecContext(ctx, entryRowID, r.entryID, ftsText); err != nil {
 				return err
 			}
 		}
@@ -657,14 +663,17 @@ VALUES(?,?,?,?,?)`)
 // SidecarStore provides sub-5ms title search and SHA-1 cover lookup via a companion
 // SQLite FTS5 index, paired with read-only primary-key lookups against the upstream database.
 type SidecarStore struct {
-	sourceID         string
-	schema           string
-	sidecarDB        *sql.DB
-	upstreamDB       *sql.DB
-	hasKeysTable     bool
-	checkpointedOnly bool
-	komgaVersion     string
-	ftsQueryCount    atomic.Int64
+	sourceID            string
+	schema              string
+	sidecarDB           *sql.DB
+	upstreamDB          *sql.DB
+	hasKeysTable        bool
+	hasGalleryTagTables bool
+	checkpointedOnly    bool
+	komgaVersion        string
+	cjkVersion          string
+	entryCount          int64
+	ftsQueryCount       atomic.Int64
 }
 
 // OpenSidecarStore opens the sidecar index and (optionally) the upstream database in strict read-only mode.
@@ -679,6 +688,7 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 
 	var upDB *sql.DB
 	var checkpointedOnly bool
+	var hasGalleryTagTables bool
 	if strings.TrimSpace(upstreamDBPath) != "" {
 		upDB, checkpointedOnly, err = openKomgaSQLiteSnapshot(upstreamDBPath)
 		if err != nil {
@@ -696,6 +706,11 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 			return nil, detErr
 		}
 		storedSchema = resolved
+		if storedSchema == SchemaGalleryV1 {
+			if upTables, tErr := listSQLiteTables(context.Background(), upDB); tErr == nil {
+				hasGalleryTagTables = upTables["gid_tid"] && upTables["tag"]
+			}
+		}
 	} else if strings.TrimSpace(schema) != "" {
 		storedSchema = strings.TrimSpace(schema)
 	}
@@ -712,14 +727,27 @@ func OpenSidecarStore(sourceID, upstreamDBPath, sidecarPath, schema string) (*Si
 	if storedSchema == SchemaKomgaSQLiteV1 {
 		_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='komga_index_version'`).Scan(&komgaVersion)
 	}
+	var cjkVersion string
+	_ = sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='cjk_index_version'`).Scan(&cjkVersion)
+	var entryCount int64
+	var entryCountRaw string
+	if sideDB.QueryRow(`SELECT value FROM ext_meta WHERE key='entry_count'`).Scan(&entryCountRaw) == nil {
+		if parsed, parseErr := strconv.ParseInt(strings.TrimSpace(entryCountRaw), 10, 64); parseErr == nil && parsed >= 0 {
+			entryCount = parsed
+		}
+	}
 
 	return &SidecarStore{
-		sourceID:     strings.TrimSpace(sourceID),
-		schema:       storedSchema,
-		sidecarDB:    sideDB,
-		upstreamDB:   upDB,
-		hasKeysTable: hasKeysTable, checkpointedOnly: checkpointedOnly,
-		komgaVersion: komgaVersion,
+		sourceID:            strings.TrimSpace(sourceID),
+		schema:              storedSchema,
+		sidecarDB:           sideDB,
+		upstreamDB:          upDB,
+		hasKeysTable:        hasKeysTable,
+		hasGalleryTagTables: hasGalleryTagTables,
+		checkpointedOnly:    checkpointedOnly,
+		komgaVersion:        komgaVersion,
+		cjkVersion:          cjkVersion,
+		entryCount:          entryCount,
 	}, nil
 }
 
@@ -731,6 +759,23 @@ func (s *SidecarStore) Schema() string {
 // KomgaIndexVersion returns the stored index version. Unversioned Komga indexes are v1.
 func (s *SidecarStore) KomgaIndexVersion() string {
 	return s.komgaVersion
+}
+
+// CJKIndexVersion returns the stored CJK/Unicode normalization index version.
+// Legacy indexes built before Unicode canonicalization return "".
+func (s *SidecarStore) CJKIndexVersion() string {
+	if s == nil {
+		return ""
+	}
+	return s.cjkVersion
+}
+
+// EntryCount returns the entry count recorded in ext_meta when the sidecar was built.
+func (s *SidecarStore) EntryCount() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.entryCount
 }
 
 // Close closes both the sidecar and upstream read-only SQLite handles.
@@ -1556,63 +1601,63 @@ FROM gallery WHERE gid IN (SELECT value FROM json_each(?))`, string(batch))
 	}
 	rows.Close()
 
-	// Probe gid_tid + tag tables once and batch-check anthology tags, artist counts,
-	// and artist:/group: creator tags for Top <= 120 candidates (zero extra SQL).
+	// Use cached gid_tid + tag table presence probed once at OpenSidecarStore and
+	// batch-check anthology tags, artist counts, and artist:/group: creator tags
+	// for Top <= 120 candidates (zero sqlite_master re-probing per search).
 	anthologyByGID := make(map[int64]bool)
 	tagCreatorsByGID := make(map[int64]galleryTagCreators)
-	if len(loaded) > 0 {
-		if tables, tErr := listSQLiteTables(ctx, s.upstreamDB); tErr == nil && tables["gid_tid"] && tables["tag"] {
-			const maxAnthologyProbe = 120
-			probeIdx := make([]int, len(loaded))
-			for i := range loaded {
-				probeIdx[i] = i
-			}
-			if len(probeIdx) > maxAnthologyProbe {
-				slices.SortFunc(probeIdx, func(a, b int) int {
-					la, lb := loaded[a], loaded[b]
-					rank := func(r loadedGalleryRow) int {
-						switch {
-						case r.g.exactRaw:
-							return 4
-						case r.primaryHit:
-							return 3
-						case r.parenOnlyHit:
-							return 2
-						default:
-							return 1
-						}
-					}
-					if ra, rb := rank(la), rank(lb); ra != rb {
-						return rb - ra
-					}
-					if la.prelimScore != lb.prelimScore {
-						if la.prelimScore > lb.prelimScore {
-							return -1
-						}
+	if len(loaded) > 0 && s.hasGalleryTagTables {
+		const maxAnthologyProbe = 120
+		probeIdx := make([]int, len(loaded))
+		for i := range loaded {
+			probeIdx[i] = i
+		}
+		if len(probeIdx) > maxAnthologyProbe {
+			slices.SortFunc(probeIdx, func(a, b int) int {
+				la, lb := loaded[a], loaded[b]
+				rank := func(r loadedGalleryRow) int {
+					switch {
+					case r.g.exactRaw:
+						return 4
+					case r.primaryHit:
+						return 3
+					case r.parenOnlyHit:
+						return 2
+					default:
 						return 1
 					}
-					if la.g.rating != lb.g.rating {
-						if la.g.rating > lb.g.rating {
-							return -1
-						}
-						return 1
-					}
-					if lb.g.gid > la.g.gid {
-						return 1
-					}
-					if lb.g.gid < la.g.gid {
+				}
+				if ra, rb := rank(la), rank(lb); ra != rb {
+					return rb - ra
+				}
+				if la.prelimScore != lb.prelimScore {
+					if la.prelimScore > lb.prelimScore {
 						return -1
 					}
-					return 0
-				})
-				probeIdx = probeIdx[:maxAnthologyProbe]
-			}
-			probeGIDs := make([]int64, len(probeIdx))
-			for i, idx := range probeIdx {
-				probeGIDs[i] = loaded[idx].g.gid
-			}
-			if tagBatch, mErr := json.Marshal(probeGIDs); mErr == nil {
-				tagRows, qErr := s.upstreamDB.QueryContext(ctx, `
+					return 1
+				}
+				if la.g.rating != lb.g.rating {
+					if la.g.rating > lb.g.rating {
+						return -1
+					}
+					return 1
+				}
+				if lb.g.gid > la.g.gid {
+					return 1
+				}
+				if lb.g.gid < la.g.gid {
+					return -1
+				}
+				return 0
+			})
+			probeIdx = probeIdx[:maxAnthologyProbe]
+		}
+		probeGIDs := make([]int64, len(probeIdx))
+		for i, idx := range probeIdx {
+			probeGIDs[i] = loaded[idx].g.gid
+		}
+		if tagBatch, mErr := json.Marshal(probeGIDs); mErr == nil {
+			tagRows, qErr := s.upstreamDB.QueryContext(ctx, `
 SELECT gt.gid,
        MAX(CASE WHEN lower(trim(t.name)) IN ('other:anthology','other:compilation','other:magazine') THEN 1 ELSE 0 END),
        SUM(CASE WHEN lower(trim(t.name)) LIKE 'artist:%' THEN 1 ELSE 0 END),
@@ -1621,32 +1666,31 @@ FROM gid_tid gt
 JOIN tag t ON t.id = gt.tid
 WHERE gt.gid IN (SELECT value FROM json_each(?))
 GROUP BY gt.gid`, string(tagBatch))
-				if qErr != nil {
-					return qErr
-				}
-				for tagRows.Next() {
-					var gid int64
-					var hasAnthTag, artistCnt int
-					var creatorTagsRaw string
-					if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &creatorTagsRaw); sErr != nil {
-						tagRows.Close()
-						return sErr
-					}
-					if hasAnthTag != 0 || artistCnt >= 4 {
-						anthologyByGID[gid] = true
-					}
-					if creatorTagsRaw != "" {
-						if tc := parseGalleryCreatorTagList(creatorTagsRaw); len(tc.all) > 0 {
-							tagCreatorsByGID[gid] = tc
-						}
-					}
-				}
-				if rErr := tagRows.Err(); rErr != nil {
-					tagRows.Close()
-					return rErr
-				}
-				tagRows.Close()
+			if qErr != nil {
+				return qErr
 			}
+			for tagRows.Next() {
+				var gid int64
+				var hasAnthTag, artistCnt int
+				var creatorTagsRaw string
+				if sErr := tagRows.Scan(&gid, &hasAnthTag, &artistCnt, &creatorTagsRaw); sErr != nil {
+					tagRows.Close()
+					return sErr
+				}
+				if hasAnthTag != 0 || artistCnt >= 4 {
+					anthologyByGID[gid] = true
+				}
+				if creatorTagsRaw != "" {
+					if tc := parseGalleryCreatorTagList(creatorTagsRaw); len(tc.all) > 0 {
+						tagCreatorsByGID[gid] = tc
+					}
+				}
+			}
+			if rErr := tagRows.Err(); rErr != nil {
+				tagRows.Close()
+				return rErr
+			}
+			tagRows.Close()
 		}
 	}
 

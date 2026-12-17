@@ -160,28 +160,32 @@ func (m *Manager) findFallbackCover(ctx context.Context, series database.Series)
 			ids = append(ids, src.ID)
 		}
 	}
-	type sidecarSnapshot struct {
-		id      string
-		sidecar *SidecarStore
-	}
-	snapshots := make([]sidecarSnapshot, 0, len(ids))
-	m.mu.RLock()
-	for _, id := range ids {
-		if sidecar := m.sidecars[id]; sidecar != nil {
-			snapshots = append(snapshots, sidecarSnapshot{id: id, sidecar: sidecar})
-		}
-	}
-	m.mu.RUnlock()
-
 	var lookupErr error
-	for _, item := range snapshots {
-		entry, _, err := matchSidecarTitle(ctx, item.sidecar, titles, authors, true)
+	for _, id := range ids {
+		entry, found, err := func() (*Entry, bool, error) {
+			sidecar, err := m.rlockSidecar(ctx, id)
+			if err != nil {
+				return nil, false, err
+			}
+			defer m.mu.RUnlock()
+			if sidecar == nil {
+				return nil, false, nil
+			}
+			entry, _, err := matchSidecarTitle(ctx, sidecar, titles, authors, true)
+			if err != nil {
+				return nil, false, err
+			}
+			return entry, entry != nil, nil
+		}()
 		if err != nil {
+			if ctx.Err() != nil {
+				return fallbackCoverHint{}, ctx.Err()
+			}
 			lookupErr = errors.Join(lookupErr, err)
 			continue
 		}
-		if entry != nil {
-			return fallbackCoverHint{item.id, entry.EntryID, entry.CoverURL}, nil
+		if found {
+			return fallbackCoverHint{id, entry.EntryID, entry.CoverURL}, nil
 		}
 	}
 	return fallbackCoverHint{}, lookupErr
@@ -220,9 +224,11 @@ func (m *Manager) EntryCover(ctx context.Context, sourceID, entryID string) ([]b
 		return nil, "", ErrEntryNotFound
 	}
 
-	m.mu.RLock()
+	sidecar, err := m.rlockSidecar(ctx, sourceID)
+	if err != nil {
+		return nil, "", err
+	}
 	defer m.mu.RUnlock()
-	sidecar := m.sidecars[sourceID]
 	current, err := m.store.GetMetadataSource(ctx, sourceID)
 	if err != nil || !current.Enabled || !current.ImportCovers || sourceGeneration(current) != sourceGeneration(src) || sidecar == nil {
 		return nil, "", ErrUnavailable

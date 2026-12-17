@@ -434,6 +434,10 @@ func needsKomgaIndexUpgrade(sidecar *SidecarStore) bool {
 	return sidecar != nil && sidecar.Schema() == SchemaKomgaSQLiteV1 && sidecar.KomgaIndexVersion() != komgaIndexVersion
 }
 
+func needsSidecarIndexUpgrade(sidecar *SidecarStore) bool {
+	return needsKomgaIndexUpgrade(sidecar) || (sidecar != nil && sidecar.CJKIndexVersion() != sidecarCJKIndexVersion)
+}
+
 // Startup can rebuild an index from the last published upstream without network
 // access. Older publishers could leave the upstream in a staging backup.
 func (m *Manager) canRecoverMissingIndex(src database.MetadataSource) bool {
@@ -487,7 +491,8 @@ func (m *Manager) rebuildSourceIndexes(pending []string) {
 
 func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
 	m.mu.Lock()
-	if m.closed || (m.sidecars[id] != nil && !needsKomgaIndexUpgrade(m.sidecars[id])) {
+	currentSidecar := m.sidecars[id]
+	if m.closed || (currentSidecar != nil && !needsSidecarIndexUpgrade(currentSidecar)) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -504,6 +509,10 @@ func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return err
 	}
+	trySurgicalPatch := currentSidecar != nil &&
+		!needsKomgaIndexUpgrade(currentSidecar) &&
+		(src.SchemaType == SchemaGalleryV1 || currentSidecar.Schema() == SchemaGalleryV1) &&
+		currentSidecar.EntryCount() > surgicalPatchThreshold()
 	m.activeSync[id] = true
 	m.mu.Unlock()
 	defer func() {
@@ -511,6 +520,20 @@ func (m *Manager) rebuildSourceIndex(ctx context.Context, id string) error {
 		delete(m.activeSync, id)
 		m.mu.Unlock()
 	}()
+
+	if trySurgicalPatch {
+		patchErr := m.patchGalleryV1SidecarUnicode(ctx, src)
+		if patchErr == nil {
+			return nil
+		}
+		if errors.Is(patchErr, context.Canceled) || errors.Is(patchErr, context.DeadlineExceeded) {
+			return patchErr
+		}
+		if m.logger != nil {
+			m.logger.Warn("gallery sidecar unicode surgical patch failed; falling back to full rebuild",
+				"sourceId", id, "error", DescribeError(patchErr))
+		}
+	}
 
 	upstream := m.upstreamPath(src)
 	if filepath.Clean(upstream) != m.sqlitePath(id) {

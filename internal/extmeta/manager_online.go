@@ -163,10 +163,15 @@ func (m *Manager) onlineMatch(ctx context.Context, client *http.Client, sourceID
 			return empty, false, err
 		}
 		if source.SchemaType == SchemaGalleryV1 || source.SchemaType == "" || source.SchemaType == "auto" {
-			m.mu.RLock()
-			sidecar := m.sidecars[sourceID]
-			isGallery := source.SchemaType == SchemaGalleryV1 || sidecar != nil && sidecar.Schema() == SchemaGalleryV1
-			m.mu.RUnlock()
+			isGallery := source.SchemaType == SchemaGalleryV1
+			if !isGallery {
+				sidecar, err := m.rlockSidecar(ctx, sourceID)
+				if err != nil {
+					return empty, false, err
+				}
+				isGallery = sidecar != nil && sidecar.Schema() == SchemaGalleryV1
+				m.mu.RUnlock()
+			}
 			if isGallery {
 				source.SchemaType = SchemaGalleryV1
 				entry.IsNSFW = IsGalleryCategoryNSFW(entry.Category)

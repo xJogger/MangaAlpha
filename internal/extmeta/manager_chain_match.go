@@ -230,7 +230,15 @@ func (m *Manager) applyOfflineHits(ctx context.Context, series database.Series, 
 	}
 	m.importedMu.Lock()
 	defer m.importedMu.Unlock()
-	m.mu.RLock()
+	offlineIDs := make([]string, 0, len(hits))
+	for _, hit := range hits {
+		if hit.entry != nil && hit.sourceID != "" {
+			offlineIDs = append(offlineIDs, hit.sourceID)
+		}
+	}
+	if err := m.rlockWaitPatching(ctx, offlineIDs...); err != nil {
+		return database.ScrapedMetadata{}, database.SeriesMetadata{}, err
+	}
 	defer m.mu.RUnlock()
 	match, created, err := m.buildChainMatch(ctx, series, locals, hits, replace)
 	if err != nil {

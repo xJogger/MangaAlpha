@@ -547,7 +547,16 @@ func (m *Manager) alignBoundSeriesNewBooksOffline(ctx context.Context, target in
 		defer m.importedMu.Unlock()
 		var extLoadErr error
 		func() {
-			m.mu.RLock()
+			jobIDs := make([]string, 0, len(extJobs))
+			for _, job := range extJobs {
+				if job.sourceID != "" {
+					jobIDs = append(jobIDs, job.sourceID)
+				}
+			}
+			if err := m.rlockWaitPatching(ctx, jobIDs...); err != nil {
+				extLoadErr = err
+				return
+			}
 			defer m.mu.RUnlock()
 			for _, job := range extJobs {
 				if err := ctx.Err(); err != nil {

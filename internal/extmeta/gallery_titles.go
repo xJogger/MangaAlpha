@@ -214,8 +214,8 @@ func matchesOutsideParenInner(token string, parenInners []string) bool {
 // intact (e.g. "苍穹物语 (前篇)").
 func stripUnpairedEdgeBrackets(s string) string {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
+	if s == "" || !strings.ContainsAny(s, "[【［(（]】］)）") {
+		return s
 	}
 	openToClose := func(r rune) (rune, bool) {
 		switch r {
@@ -241,56 +241,58 @@ func stripUnpairedEdgeBrackets(s string) string {
 			return false
 		}
 	}
-	for {
-		runes := []rune(strings.TrimSpace(s))
-		if len(runes) == 0 {
-			return ""
-		}
-		matched := make([]bool, len(runes))
-		type stackItem struct {
-			idx   int
-			close rune
-		}
-		var stack []stackItem
-		for i, r := range runes {
-			if closeR, ok := openToClose(r); ok {
-				stack = append(stack, stackItem{idx: i, close: closeR})
-			} else if isClose(r) {
-				for j := len(stack) - 1; j >= 0; j-- {
-					if stack[j].close == r {
-						matched[stack[j].idx] = true
-						matched[i] = true
-						stack = stack[:j]
-						break
-					}
+	runes := []rune(s)
+	matched := make([]bool, len(runes))
+	type stackItem struct {
+		idx   int
+		close rune
+	}
+	var stack []stackItem
+	for i, r := range runes {
+		if closeR, ok := openToClose(r); ok {
+			stack = append(stack, stackItem{idx: i, close: closeR})
+		} else if isClose(r) {
+			for j := len(stack) - 1; j >= 0; j-- {
+				if stack[j].close == r {
+					matched[stack[j].idx] = true
+					matched[i] = true
+					stack = stack[:j]
+					break
 				}
 			}
 		}
-		start, end := 0, len(runes)
-		for start < end {
-			r := runes[start]
-			_, isOpen := openToClose(r)
-			if !matched[start] && (isOpen || isClose(r)) {
-				start++
-				continue
-			}
-			break
-		}
-		for end > start {
-			r := runes[end-1]
-			_, isOpen := openToClose(r)
-			if !matched[end-1] && (isOpen || isClose(r)) {
-				end--
-				continue
-			}
-			break
-		}
-		next := strings.TrimSpace(string(runes[start:end]))
-		if next == s {
-			return next
-		}
-		s = next
 	}
+	start, end := 0, len(runes)
+	for start < end {
+		r := runes[start]
+		if unicode.IsSpace(r) {
+			start++
+			continue
+		}
+		_, isOpen := openToClose(r)
+		if !matched[start] && (isOpen || isClose(r)) {
+			start++
+			continue
+		}
+		break
+	}
+	for end > start {
+		r := runes[end-1]
+		if unicode.IsSpace(r) {
+			end--
+			continue
+		}
+		_, isOpen := openToClose(r)
+		if !matched[end-1] && (isOpen || isClose(r)) {
+			end--
+			continue
+		}
+		break
+	}
+	if start == 0 && end == len(runes) {
+		return s
+	}
+	return string(runes[start:end])
 }
 
 // enrichGalleryPartsWithMicro extracts supplemental titles, alt-titles, authors/circles,

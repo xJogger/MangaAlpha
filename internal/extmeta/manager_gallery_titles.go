@@ -83,13 +83,15 @@ func (m *Manager) refreshGallerySource(ctx context.Context, id string) (int, err
 	for {
 		next, count, err := func() (string, int, error) {
 			// Keep the SQLite handles and source policy stable for this batch.
-			m.mu.RLock()
+			sidecar, err := m.rlockSidecar(ctx, id)
+			if err != nil {
+				return "", 0, err
+			}
 			defer m.mu.RUnlock()
 			src, err := m.store.GetMetadataSource(ctx, id)
 			if err != nil {
 				return "", 0, err
 			}
-			sidecar := m.sidecars[id]
 			if sidecar == nil || !src.Ready {
 				return "", 0, ErrUnavailable
 			}

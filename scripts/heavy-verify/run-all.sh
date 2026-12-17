@@ -151,6 +151,7 @@ run_go_fuzz() {
     "./internal/kobo:FuzzKoboShortAliasAndDeviceProfile"
     "./internal/kobo:FuzzKoboUploadPathGuard"
     "./internal/cd2watch:FuzzDecodeCD2PushFrame"
+    "./internal/cjk:FuzzCanonicalizeUnicodeIdempotent"
   )
 
   local fail_count=0

@@ -539,42 +539,64 @@ func (m *Manager) CancelLibrary(libraryID string) {
 }
 
 func (m *Manager) scrapePlan(ctx context.Context) (scrapePlan, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	sources, err := m.store.ListMetadataSources(ctx, "")
-	if err != nil {
-		return scrapePlan{}, err
-	}
-	chains, err := m.store.ListAllLibraryMetadataChains(ctx)
-	if err != nil {
-		return scrapePlan{}, err
-	}
-	plan := scrapePlan{
-		sources: make(map[string]database.MetadataSource, len(sources)),
-		chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]string),
-		bySchema: make(map[string][]string), dictionaries: make(map[string]*TagDictionary),
-	}
-	for _, src := range sources {
-		if !src.Enabled {
-			if src.ID == TargetSourceBangumi {
-				plan.bangumiDisabled = true
+	for {
+		m.mu.RLock()
+		sources, err := m.store.ListMetadataSources(ctx, "")
+		if err != nil {
+			m.mu.RUnlock()
+			return scrapePlan{}, err
+		}
+		var waitCh chan struct{}
+		for _, src := range sources {
+			if src.Enabled && src.Kind == KindOfflineSQLite && src.Ready {
+				if ch := m.patching[src.ID]; ch != nil {
+					waitCh = ch
+					break
+				}
 			}
-			continue
 		}
-		plan.sources[src.ID] = src
-		if dict := m.dictionaries[src.ID]; src.Kind == KindTagDictionary && src.Ready && dict != nil {
-			plan.dictionaries[src.ID] = dict
+		if waitCh != nil {
+			m.mu.RUnlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return scrapePlan{}, ctx.Err()
+			}
 		}
-		if sidecar := m.sidecars[src.ID]; src.Kind == KindOfflineSQLite && src.Ready && sidecar != nil {
-			schema := sidecar.Schema()
-			plan.readySidecars[src.ID] = schema
-			plan.bySchema[schema] = append(plan.bySchema[schema], src.ID)
+		chains, err := m.store.ListAllLibraryMetadataChains(ctx)
+		if err != nil {
+			m.mu.RUnlock()
+			return scrapePlan{}, err
 		}
-		if src.OnlineEnabled && src.OnlineAPIURL != "" && src.Kind == KindOfflineSQLite {
-			plan.online = append(plan.online, src)
+		plan := scrapePlan{
+			sources: make(map[string]database.MetadataSource, len(sources)),
+			chains:  chains, mappings: m.mappingIndex, readySidecars: make(map[string]string),
+			bySchema: make(map[string][]string), dictionaries: make(map[string]*TagDictionary),
 		}
+		for _, src := range sources {
+			if !src.Enabled {
+				if src.ID == TargetSourceBangumi {
+					plan.bangumiDisabled = true
+				}
+				continue
+			}
+			plan.sources[src.ID] = src
+			if dict := m.dictionaries[src.ID]; src.Kind == KindTagDictionary && src.Ready && dict != nil {
+				plan.dictionaries[src.ID] = dict
+			}
+			if sidecar := m.sidecars[src.ID]; src.Kind == KindOfflineSQLite && src.Ready && sidecar != nil {
+				schema := sidecar.Schema()
+				plan.readySidecars[src.ID] = schema
+				plan.bySchema[schema] = append(plan.bySchema[schema], src.ID)
+			}
+			if src.OnlineEnabled && src.OnlineAPIURL != "" && src.Kind == KindOfflineSQLite {
+				plan.online = append(plan.online, src)
+			}
+		}
+		m.mu.RUnlock()
+		return plan, nil
 	}
-	return plan, nil
 }
 
 func (m *Manager) scrapeTargets(ctx context.Context, ids, komgaLibraries []string, mode string) ([]scrapeSeries, error) {
@@ -776,9 +798,11 @@ func (m *Manager) matchSidecarWithRaw(ctx context.Context, id string, titles, au
 }
 
 func (m *Manager) matchSidecarWithRawDetailed(ctx context.Context, id string, titles, authors, rawInputs []string, sha1 string, embedded *EmbeddedMeta, komga *komgaMatchHints) (sidecarMatchDetail, error) {
-	m.mu.RLock()
+	sidecar, err := m.rlockSidecar(ctx, id)
+	if err != nil {
+		return sidecarMatchDetail{}, err
+	}
 	defer m.mu.RUnlock()
-	sidecar := m.sidecars[id]
 	if sidecar == nil {
 		return sidecarMatchDetail{}, database.ErrMetadataChanged
 	}
@@ -992,12 +1016,13 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 	}
 
 	// Filter to active, non-conflicting candidates meeting the >= 0.95 confidence bar
-	// before applying same-tier conflict checks so expunged Tier 1 entries never block
-	// active Tier 2 fallbacks and lower-tier fuzzy substrings never veto exact core hits.
+	// (and cover availability when required) before applying same-tier conflict checks
+	// so expunged/coverless entries never block active fallbacks and lower-tier fuzzy
+	// substrings never veto exact core hits.
 	valid := make([]SearchMatch, 0, len(hits))
 	for _, hit := range hits {
 		g := hit.gallery
-		if g == nil || !g.active || g.issueConflict || hit.Score < 0.95 {
+		if g == nil || !g.active || g.issueConflict || hit.Score < 0.95 || (requireCover && !g.hasCover) {
 			continue
 		}
 		valid = append(valid, hit)
@@ -1023,9 +1048,6 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 				return SearchMatch{}, false
 			}
 		}
-		if requireCover && !gallery.hasCover {
-			continue
-		}
 		if !found || compareGalleryVersions(gallery, best.gallery) < 0 {
 			best, found = hit, true
 		}
@@ -1034,13 +1056,13 @@ func selectGalleryMatch(hits []SearchMatch, requireCover bool) (best SearchMatch
 }
 
 func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
-	if len(hits) == 0 || hits[0].Score < 0.95 || hits[0].issueConflict {
+	if len(hits) == 0 {
 		return best, false
 	}
 	var tier1 []SearchMatch
 	for _, hit := range hits {
 		om := hit.openMeta
-		if om == nil || om.issueConflict || !om.exactRaw {
+		if om == nil || hit.issueConflict || om.issueConflict || !om.exactRaw {
 			continue
 		}
 		if requireCover && !om.hasCover {
@@ -1068,23 +1090,29 @@ func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatc
 		return best, found
 	}
 
-	for i, hit := range hits {
-		if hits[0].Score-hit.Score >= 0.05 {
+	valid := make([]SearchMatch, 0, len(hits))
+	for _, hit := range hits {
+		om := hit.openMeta
+		if om == nil || hit.issueConflict || om.issueConflict || hit.Score < 0.95 || (requireCover && !om.hasCover) {
+			continue
+		}
+		valid = append(valid, hit)
+	}
+	if len(valid) == 0 {
+		return SearchMatch{}, false
+	}
+	topScore := valid[0].Score
+	for i, hit := range valid {
+		if topScore-hit.Score >= 0.05 {
 			break
 		}
 		om := hit.openMeta
-		if om == nil || om.issueConflict {
-			return SearchMatch{}, false
-		}
-		for _, prev := range hits[:i] {
+		for _, prev := range valid[:i] {
 			other := prev.openMeta
 			authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
 			if authorConflict || !sharesKey(om.cores, other.cores) {
 				return SearchMatch{}, false
 			}
-		}
-		if requireCover && !om.hasCover {
-			continue
 		}
 		if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
 			best, found = hit, true
@@ -1124,9 +1152,12 @@ func getEntryWithToken(ctx context.Context, sidecar *SidecarStore, entryID, toke
 }
 
 func (m *Manager) entry(ctx context.Context, sourceID, entryID string) (*Entry, error) {
-	m.mu.RLock()
+	sidecar, err := m.rlockSidecar(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
 	defer m.mu.RUnlock()
-	if sidecar := m.sidecars[sourceID]; sidecar != nil {
+	if sidecar != nil {
 		if id, token, ok := directEntryID(entryID); ok {
 			return getEntryWithToken(ctx, sidecar, id, token)
 		}
@@ -1170,9 +1201,11 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 	parsed := bangumi.ParseSeriesWithPath(cleanSeriesName, series.RelativePath)
 	hits := make([]*Entry, 0)
 	dict := m.sourceTagDictionary(ctx, src.TagDictSourceID)
-	m.mu.RLock()
+	sidecar, err := m.rlockSidecar(ctx, sourceID)
+	if err != nil {
+		return CandidateResult{}, err
+	}
 	defer m.mu.RUnlock()
-	sidecar := m.sidecars[sourceID]
 	if sidecar == nil {
 		return CandidateResult{}, ErrUnavailable
 	}
@@ -1812,8 +1845,11 @@ func (m *Manager) ExportCommunityMappings(ctx context.Context, filter database.M
 			rec.TargetSource, rec.TargetID = TargetSourceBangumi, strconv.FormatInt(*row.BgmSubjectID, 10)
 		default:
 			rec.TargetID = row.ExtEntryID
-			m.mu.RLock()
-			if sidecar := m.sidecars[row.ExtSourceID]; sidecar != nil {
+			sidecar, err := m.rlockSidecar(ctx, row.ExtSourceID)
+			if err != nil {
+				return MappingExport{}, err
+			}
+			if sidecar != nil {
 				rec.TargetSource = sidecar.Schema()
 			}
 			m.mu.RUnlock()

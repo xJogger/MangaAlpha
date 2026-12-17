@@ -76,6 +76,8 @@ type Manager struct {
 	online                  OnlineStatus
 	nextOnline              time.Time
 	sidecars                map[string]*SidecarStore
+	patching                map[string]chan struct{}
+	patchPhase2HookForTest  func(context.Context, string)
 	dictionaries            map[string]*TagDictionary
 	mappings                map[string][]MappingRecord
 	mappingIndex            *MappingIndex
@@ -96,7 +98,7 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 	m := &Manager{
 		store: store, bangumi: bgm, covers: covers, root: root, importedCovers: opts.ImportedCoversDir, logger: logger, opts: opts,
 		ctx: ctx, cancel: cancel, activeSync: make(map[string]bool), sourceSyncWork: make(map[string]sourceSyncWork),
-		sidecars: make(map[string]*SidecarStore), dictionaries: make(map[string]*TagDictionary),
+		sidecars: make(map[string]*SidecarStore), patching: make(map[string]chan struct{}), dictionaries: make(map[string]*TagDictionary),
 		mappings:            make(map[string][]MappingRecord),
 		galleryWake:         make(chan struct{}, 1),
 		activeTitleRefresh:  make(map[string]bool),
@@ -124,7 +126,7 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 				ready := false
 				msg := "metadata artifacts need to be synchronized"
 				_, _ = store.UpdateMetadataSourceSyncState(ctx, source.ID, database.MetadataSourceSyncState{Ready: &ready, LastError: &msg})
-			} else if sidecar := m.sidecars[source.ID]; needsKomgaIndexUpgrade(sidecar) {
+			} else if sidecar := m.sidecars[source.ID]; needsSidecarIndexUpgrade(sidecar) {
 				indexesToRebuild = append(indexesToRebuild, source.ID)
 			}
 		}
@@ -393,12 +395,12 @@ func (m *Manager) SourceView(ctx context.Context, src database.MetadataSource) S
 		return view
 	}
 
-	m.mu.RLock()
-	sidecar := m.sidecars[src.ID]
-	m.mu.RUnlock()
-	if sidecar != nil && (view.SchemaFormat == "" || (view.SchemaFormat != SchemaMangaAlphaMetaV2 && sidecar.Schema() != "")) {
-		if view.SchemaFormat == "" {
-			view.SchemaFormat = sidecar.Schema()
+	if view.SchemaFormat == "" {
+		if sidecar, err := m.rlockSidecar(ctx, src.ID); err == nil {
+			if sidecar != nil {
+				view.SchemaFormat = sidecar.Schema()
+			}
+			m.mu.RUnlock()
 		}
 	}
 
