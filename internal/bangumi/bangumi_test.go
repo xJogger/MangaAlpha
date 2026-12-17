@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"image"
 	"image/color"
@@ -748,12 +750,14 @@ INSERT INTO bgm_subjects VALUES(200,1001,1,0,'Legacy Series','旧版系列','','
 			`{"subject_id":300,"relation_type":1003,"related_subject_id":301,"order":1}`+"\n",
 	)
 	_ = zw.Close()
+	zsum := sha256.Sum256(zbuf.Bytes())
+	zdigest := "sha256:" + hex.EncodeToString(zsum[:])
 	var downloads int
 	updateClient := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
 		switch r.URL.Path {
 		case "/latest.json":
-			_, _ = io.WriteString(w, `{"name":"legacy-v4","browser_download_url":"https://archive.example.test/dump.zip"}`)
+			_, _ = io.WriteString(w, `{"name":"legacy-v4","browser_download_url":"https://archive.example.test/dump.zip","digest":"`+zdigest+`"}`)
 		case "/dump.zip":
 			downloads++
 			if _, found, err := svc.archive.SubjectByID(ctx, 200); err != nil || !found {

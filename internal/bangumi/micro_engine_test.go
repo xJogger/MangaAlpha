@@ -984,3 +984,186 @@ func TestMicroEngineLongTitleHeadTailWindowRetainsTailTags(t *testing.T) {
 		t.Fatalf("expected embedded Head A to extract title from long windowed filename, got %+v", parsed)
 	}
 }
+
+func TestLoadMicroEngineRejectsCorruptedNonFiniteAndNegativeScaleTensors(t *testing.T) {
+	t.Parallel()
+
+	reCRC := func(blob []byte) []byte {
+		out := append([]byte(nil), blob...)
+		sum := crc32.ChecksumIEEE(out[:len(out)-4])
+		binary.LittleEndian.PutUint32(out[len(out)-4:], sum)
+		return out
+	}
+
+	// 1. MASM v1: f16 NaN, f16 +Inf, f32 NaN, f32 -Inf must be rejected.
+	for _, tc := range []struct {
+		name   string
+		mutate func(cfg *testMASMConfig)
+	}{
+		{"v1_f16_nan", func(cfg *testMASMConfig) { cfg.eChar[0] = float32(math.NaN()) }},
+		{"v1_f16_pos_inf", func(cfg *testMASMConfig) { cfg.stemW[0] = float32(math.Inf(1)) }},
+		{"v1_f32_nan", func(cfg *testMASMConfig) { cfg.hbL1W[0] = float32(math.NaN()) }},
+		{"v1_f32_neg_inf", func(cfg *testMASMConfig) { cfg.crfStart[0] = float32(math.Inf(-1)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultTestMASMConfig(16)
+			tc.mutate(&cfg)
+			blob := serializeTestMASM(cfg)
+			if _, err := LoadMicroEngine(blob); err == nil {
+				t.Fatalf("LoadMicroEngine accepted corrupted %s tensor", tc.name)
+			}
+		})
+	}
+
+	// 2. MASM v2: mutate embedded v2 binary at known tensor offsets (f16 eCharS scale,
+	// f32 stemWS scale, f32 stemB weight) with NaN, Inf, and negative scale.
+	if len(embeddedScrapeMicroModel) < masmV2HeaderSize+4 {
+		t.Fatal("embeddedScrapeMicroModel missing")
+	}
+	readU32 := func(off int) int {
+		return int(binary.LittleEndian.Uint32(embeddedScrapeMicroModel[off : off+4]))
+	}
+	numBlocks := readU32(12)
+	vocabSize := readU32(32)
+	uniBuckets := readU32(36)
+	biBuckets := readU32(40)
+	dChar := readU32(44)
+	dBi := readU32(48)
+	dStruct := readU32(52)
+	channels := readU32(8)
+	dIn := dChar + dBi + dStruct
+
+	eCharSOff := masmV2HeaderSize + numBlocks*4 + vocabSize*4 + vocabSize*dChar
+	stemWSOff := eCharSOff + vocabSize*2 +
+		uniBuckets*dChar + uniBuckets*2 +
+		biBuckets*dBi + biBuckets*2 +
+		channels*dIn
+	stemBOff := stemWSOff + channels*4
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(b []byte)
+	}{
+		{
+			name: "v2_f16_scale_nan",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint16(b[eCharSOff:eCharSOff+2], 0x7E00) // f16 qNaN
+			},
+		},
+		{
+			name: "v2_f16_scale_inf",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint16(b[eCharSOff:eCharSOff+2], 0x7C00) // f16 +Inf
+			},
+		},
+		{
+			name: "v2_f16_scale_negative",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint16(b[eCharSOff:eCharSOff+2], float32ToFloat16(-0.5))
+			},
+		},
+		{
+			name: "v2_f32_scale_negative",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint32(b[stemWSOff:stemWSOff+4], math.Float32bits(-1.0))
+			},
+		},
+		{
+			name: "v2_f32_weight_nan",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint32(b[stemBOff:stemBOff+4], math.Float32bits(float32(math.NaN())))
+			},
+		},
+		{
+			name: "v2_f32_weight_inf",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint32(b[stemBOff:stemBOff+4], math.Float32bits(float32(math.Inf(-1))))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blob := append([]byte(nil), embeddedScrapeMicroModel...)
+			tc.mutate(blob)
+			blob = reCRC(blob)
+			if _, err := LoadMicroEngine(blob); err == nil {
+				t.Fatalf("LoadMicroEngine accepted corrupted %s tensor", tc.name)
+			}
+		})
+	}
+}
+
+func TestDotInt8MinInt8MatchesScalarBitExact(t *testing.T) {
+	t.Parallel()
+
+	for _, n := range []int{1, 7, 15, 16, 17, 31, 32, 33, 48, 64, 96} {
+		a := make([]int8, n)
+		b := make([]int8, n)
+		for i := range n {
+			a[i] = -128
+			b[i] = -128
+		}
+		if got, want := DotInt8(a, b), DotInt8Scalar(a, b); got != want {
+			t.Fatalf("DotInt8(-128,-128) len=%d: got=%d want=%d", n, got, want)
+		}
+
+		// Mix -128 at a single lane inside a longer vector (tail and SIMD body lanes).
+		for _, pos := range []int{0, n / 2, n - 1} {
+			for i := range n {
+				a[i] = int8((i*17)%251 - 125)
+				b[i] = int8((i*31)%251 - 125)
+			}
+			a[pos] = -128
+			b[pos] = -128
+			if got, want := DotInt8(a, b), DotInt8Scalar(a, b); got != want {
+				t.Fatalf("DotInt8(single -128 at %d) len=%d: got=%d want=%d", pos, n, got, want)
+			}
+			a[pos] = 127
+			b[pos] = -128
+			if got, want := DotInt8(a, b), DotInt8Scalar(a, b); got != want {
+				t.Fatalf("DotInt8(127,-128 at %d) len=%d: got=%d want=%d", pos, n, got, want)
+			}
+		}
+	}
+}
+
+func TestQuantizeRowInt8NonFiniteAndShortDst(t *testing.T) {
+	t.Parallel()
+
+	// 1. Non-finite inputs (NaN / +Inf / -Inf) must safely clear dst and return 0.
+	for _, tc := range []struct {
+		name string
+		src  []float32
+	}{
+		{"nan", []float32{1.0, float32(math.NaN()), -2.0}},
+		{"pos_inf", []float32{float32(math.Inf(1)), 0.5, -0.5}},
+		{"neg_inf", []float32{0.5, -0.5, float32(math.Inf(-1))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := []int8{7, 8, 9, 10}
+			scale := QuantizeRowInt8(tc.src, dst)
+			if scale != 0 {
+				t.Fatalf("QuantizeRowInt8(%s) scale = %v, want 0", tc.name, scale)
+			}
+			for i, v := range dst {
+				if v != 0 {
+					t.Fatalf("QuantizeRowInt8(%s) dst[%d] = %d, want 0", tc.name, i, v)
+				}
+			}
+		})
+	}
+
+	// 2. Short dst must panic with a clear diagnostic message.
+	t.Run("short_dst_panics", func(t *testing.T) {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("expected panic when dst is shorter than src")
+			}
+			msg, ok := r.(string)
+			if !ok || !strings.Contains(msg, "dst shorter than src") {
+				t.Fatalf("unexpected panic value: %v", r)
+			}
+		}()
+		QuantizeRowInt8([]float32{1, 2, 3, 4}, make([]int8, 2))
+	})
+}

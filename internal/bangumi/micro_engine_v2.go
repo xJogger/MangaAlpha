@@ -270,6 +270,7 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	}
 
 	off := masmV2HeaderSize
+	var tensorErr error
 	readU32Slice := func(n int) []uint32 {
 		out := make([]uint32, n)
 		for i := 0; i < n; i++ {
@@ -279,6 +280,9 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		return out
 	}
 	readI8Slice := func(n int) []int8 {
+		if tensorErr != nil {
+			return nil
+		}
 		out := make([]int8, n)
 		for i := 0; i < n; i++ {
 			v := int8(data[off])
@@ -291,6 +295,9 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		return out
 	}
 	readI8PaddedMatrix := func(rows, cols int) ([]int8, int) {
+		if tensorErr != nil {
+			return nil, 0
+		}
 		stride := roundUp16(cols)
 		out := make([]int8, rows*stride)
 		for r := 0; r < rows; r++ {
@@ -306,18 +313,42 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 		}
 		return out, stride
 	}
-	readF16AsF32 := func(n int) []float32 {
+	readF16AsF32 := func(name string, n int, nonNegative bool) []float32 {
+		if tensorErr != nil {
+			return nil
+		}
 		out := make([]float32, n)
 		for i := 0; i < n; i++ {
-			out[i] = float16ToFloat32(binary.LittleEndian.Uint16(data[off : off+2]))
+			v := float16ToFloat32(binary.LittleEndian.Uint16(data[off : off+2]))
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				tensorErr = fmt.Errorf("masm v2: non-finite f16 value in %s[%d]", name, i)
+				return nil
+			}
+			if nonNegative && v < 0 {
+				tensorErr = fmt.Errorf("masm v2: negative scale in %s[%d]: %v", name, i, v)
+				return nil
+			}
+			out[i] = v
 			off += 2
 		}
 		return out
 	}
-	readF32Slice := func(n int) []float32 {
+	readF32Slice := func(name string, n int, nonNegative bool) []float32 {
+		if tensorErr != nil {
+			return nil
+		}
 		out := make([]float32, n)
 		for i := 0; i < n; i++ {
-			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
+			v := math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				tensorErr = fmt.Errorf("masm v2: non-finite f32 value in %s[%d]", name, i)
+				return nil
+			}
+			if nonNegative && v < 0 {
+				tensorErr = fmt.Errorf("masm v2: negative scale in %s[%d]: %v", name, i, v)
+				return nil
+			}
+			out[i] = v
 			off += 4
 		}
 		return out
@@ -371,30 +402,33 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	}
 
 	eng.v2ECharQ = readI8Slice(int(vocabSize) * int(dChar))
-	eng.v2ECharS = readF16AsF32(int(vocabSize))
+	eng.v2ECharS = readF16AsF32("v2ECharS", int(vocabSize), true)
 	eng.v2EUniQ = readI8Slice(int(uniBuckets) * int(dChar))
-	eng.v2EUniS = readF16AsF32(int(uniBuckets))
+	eng.v2EUniS = readF16AsF32("v2EUniS", int(uniBuckets), true)
 	eng.v2EBiQ = readI8Slice(int(biBuckets) * int(dBi))
-	eng.v2EBiS = readF16AsF32(int(biBuckets))
+	eng.v2EBiS = readF16AsF32("v2EBiS", int(biBuckets), true)
 
 	eng.v2StemWQ, eng.v2StemStride = readI8PaddedMatrix(c, dIn)
-	eng.v2StemWS = readF32Slice(c)
-	eng.stemB = readF32Slice(c)
+	eng.v2StemWS = readF32Slice("v2StemWS", c, true)
+	eng.stemB = readF32Slice("stemB", c, false)
 
 	eng.v2CStride = roundUp16(c)
 	eng.v2Blocks = make([]microV2TCNBlock, nb)
 	for i := 0; i < nb; i++ {
-		dwW := readF16AsF32(c * ks)
+		dwW := readF16AsF32("v2Block.dwW", c*ks, false)
+		if tensorErr != nil {
+			return nil, tensorErr
+		}
 		dwWT := make([]float32, ks*c)
 		for ch := 0; ch < c; ch++ {
 			for k := 0; k < ks; k++ {
 				dwWT[k*c+ch] = dwW[ch*ks+k]
 			}
 		}
-		dwB := readF32Slice(c)
+		dwB := readF32Slice("v2Block.dwB", c, false)
 		pwWQ, _ := readI8PaddedMatrix(2*c, c)
-		pwWS := readF32Slice(2 * c)
-		pwB := readF32Slice(2 * c)
+		pwWS := readF32Slice("v2Block.pwWS", 2*c, true)
+		pwB := readF32Slice("v2Block.pwB", 2*c, false)
 		eng.v2Blocks[i] = microV2TCNBlock{
 			dwWT: dwWT,
 			dwB:  dwB,
@@ -406,22 +440,22 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 	if hasGlobalCtx {
 		eng.v2HasGlobalCtx = true
 		eng.v2GCtxWQ, eng.v2GCtxStride = readI8PaddedMatrix(c, 2*c)
-		eng.v2GCtxWS = readF32Slice(c)
-		eng.v2GCtxB = readF32Slice(c)
+		eng.v2GCtxWS = readF32Slice("v2GCtxWS", c, true)
+		eng.v2GCtxB = readF32Slice("v2GCtxB", c, false)
 	}
 
-	eng.clsW = readF16AsF32(nt * c)
-	eng.clsB = readF32Slice(nt)
-	eng.crfStart = readF32Slice(nt)
-	eng.crfEnd = readF32Slice(nt)
-	eng.crfTrans = readF32Slice(nt * nt)
+	eng.clsW = readF16AsF32("clsW", nt*c, false)
+	eng.clsB = readF32Slice("clsB", nt, false)
+	eng.crfStart = readF32Slice("crfStart", nt, false)
+	eng.crfEnd = readF32Slice("crfEnd", nt, false)
+	eng.crfTrans = readF32Slice("crfTrans", nt*nt, false)
 
-	eng.hbL1W = readF32Slice(masmHeadBH1 * int(structDim))
-	eng.hbL1B = readF32Slice(masmHeadBH1)
-	eng.hbL2W = readF32Slice(masmHeadBH2 * masmHeadBH1)
-	eng.hbL2B = readF32Slice(masmHeadBH2)
-	eng.hbL3W = readF32Slice(2 * masmHeadBH2)
-	eng.hbL3B = readF32Slice(2)
+	eng.hbL1W = readF32Slice("hbL1W", masmHeadBH1*int(structDim), false)
+	eng.hbL1B = readF32Slice("hbL1B", masmHeadBH1, false)
+	eng.hbL2W = readF32Slice("hbL2W", masmHeadBH2*masmHeadBH1, false)
+	eng.hbL2B = readF32Slice("hbL2B", masmHeadBH2, false)
+	eng.hbL3W = readF32Slice("hbL3W", 2*masmHeadBH2, false)
+	eng.hbL3B = readF32Slice("hbL3B", 2, false)
 
 	if hasCE {
 		c1 := int(ceCharC)
@@ -433,29 +467,32 @@ func loadMicroEngineV2(data []byte) (*MicroEngine, error) {
 			phonVocab: pv,
 		}
 		ce.s1L1WQ, ce.s1L1Stride = readI8PaddedMatrix(c1, 3*int(dChar))
-		ce.s1L1WS = readF32Slice(c1)
-		ce.s1L1B = readF32Slice(c1)
+		ce.s1L1WS = readF32Slice("ce.s1L1WS", c1, true)
+		ce.s1L1B = readF32Slice("ce.s1L1B", c1, false)
 		ce.s1L2WQ, ce.s1L2Stride = readI8PaddedMatrix(c1, 3*c1)
-		ce.s1L2WS = readF32Slice(c1)
-		ce.s1L2B = readF32Slice(c1)
+		ce.s1L2WS = readF32Slice("ce.s1L2WS", c1, true)
+		ce.s1L2B = readF32Slice("ce.s1L2B", c1, false)
 
-		ce.phonEmb = readF16AsF32(pv * masmV2CEPhonEmbDim)
+		ce.phonEmb = readF16AsF32("ce.phonEmb", pv*masmV2CEPhonEmbDim, false)
 		ce.s2L1WQ, ce.s2L1Stride = readI8PaddedMatrix(c2, 3*masmV2CEPhonEmbDim)
-		ce.s2L1WS = readF32Slice(c2)
-		ce.s2L1B = readF32Slice(c2)
+		ce.s2L1WS = readF32Slice("ce.s2L1WS", c2, true)
+		ce.s2L1B = readF32Slice("ce.s2L1B", c2, false)
 		ce.s2L2WQ, ce.s2L2Stride = readI8PaddedMatrix(c2, 3*c2)
-		ce.s2L2WS = readF32Slice(c2)
-		ce.s2L2B = readF32Slice(c2)
+		ce.s2L2WS = readF32Slice("ce.s2L2WS", c2, true)
+		ce.s2L2B = readF32Slice("ce.s2L2B", c2, false)
 
-		ce.fuseL1W = readF32Slice(masmV2CEFuseH1 * masmV2CEInteractD)
-		ce.fuseL1B = readF32Slice(masmV2CEFuseH1)
-		ce.fuseL2W = readF32Slice(masmV2CEFuseH2 * masmV2CEFuseH1)
-		ce.fuseL2B = readF32Slice(masmV2CEFuseH2)
-		ce.fuseL3W = readF32Slice(3 * masmV2CEFuseH2)
-		ce.fuseL3B = readF32Slice(3)
+		ce.fuseL1W = readF32Slice("ce.fuseL1W", masmV2CEFuseH1*masmV2CEInteractD, false)
+		ce.fuseL1B = readF32Slice("ce.fuseL1B", masmV2CEFuseH1, false)
+		ce.fuseL2W = readF32Slice("ce.fuseL2W", masmV2CEFuseH2*masmV2CEFuseH1, false)
+		ce.fuseL2B = readF32Slice("ce.fuseL2B", masmV2CEFuseH2, false)
+		ce.fuseL3W = readF32Slice("ce.fuseL3W", 3*masmV2CEFuseH2, false)
+		ce.fuseL3B = readF32Slice("ce.fuseL3B", 3, false)
 		eng.v2CE = ce
 	}
 
+	if tensorErr != nil {
+		return nil, tensorErr
+	}
 	if off != payloadLen {
 		return nil, errors.New("masm v2: internal parser offset mismatch")
 	}

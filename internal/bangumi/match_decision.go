@@ -1,6 +1,7 @@
 package bangumi
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"regexp"
@@ -34,54 +35,56 @@ type OfflineMatchOutcome struct {
 var reHeadBEditionSimp = regexp.MustCompile(`(?i)(?:完全版|完全收录版|爱藏版|愛藏版|新装再编版|新装版|文库版|豪华版|典藏版|珍藏版|究极版|终极版|宽开本|合订本|特装版|限定版|复刻版|画集|公式书|公式ガイド|导读|手册|设定集|攻略本?|外传|选集)`)
 
 type headBCandidateMetrics struct {
-	hit                      SearchHit
-	feats                    [32]float32
-	feats40                  [masmV2StructDim]float32
-	structLogit              float32
-	compatGate               float64
-	usedSlowCE               bool
-	ceCrossDelta             float64
-	ceUnalignedTail          float64
-	ceOODPen                 float64
-	ruleScore                float64
-	breakdown                ScoreBreakdown
-	unclampedRule            float64
-	probB                    float64
-	finalConf                float64
-	sortKey                  float64
-	matchedIdx               int
-	matchedQKLen             int
-	bestPrefixMinLen         int
-	isExact                  bool
-	isExactPrimary           bool
-	matchedViaSplitAlias     bool
-	matchedViaWeakSplitAlias bool
-	matchedViaLCP            bool
-	matchedLCPCrossScript    bool
-	lcpUnverifiedCap         bool
-	queryIsPrefixOfCand      bool
-	doujinOODVeto            bool
-	authorlessShortFTSCap    bool
-	effTotalVols             int
-	volFullMatch             bool
-	volNearFullMatch         bool
-	volOverflowElim          bool
-	incompleteEndedTooSmall  bool
-	completeTooSmallForCand  bool
-	partConflict             bool
-	partMatched              bool
-	sequelGenConflict        bool
-	spinoffParentSwallow     bool
-	spinoffSuffixExactHit    bool
-	subtitleParentHijack     bool
-	subtitleInfixHit         bool
-	soloCreatorExact         bool
-	authorMatched            bool
-	authorExact              bool
-	matchedQACount           int
-	authorMismatch           bool
-	platCompat               float64
-	edCompat                 float64
+	hit                            SearchHit
+	feats                          [32]float32
+	feats40                        [masmV2StructDim]float32
+	structLogit                    float32
+	compatGate                     float64
+	usedSlowCE                     bool
+	ceCrossDelta                   float64
+	ceUnalignedTail                float64
+	ceOODPen                       float64
+	ruleScore                      float64
+	breakdown                      ScoreBreakdown
+	unclampedRule                  float64
+	probB                          float64
+	finalConf                      float64
+	sortKey                        float64
+	matchedIdx                     int
+	matchedQKLen                   int
+	bestPrefixMinLen               int
+	isExact                        bool
+	isExactPrimary                 bool
+	matchedViaSplitAlias           bool
+	matchedViaWeakSplitAlias       bool
+	matchedViaLCP                  bool
+	matchedLCPCrossScript          bool
+	lcpUnverifiedCap               bool
+	queryIsPrefixOfCand            bool
+	doujinOODVeto                  bool
+	authorlessShortFTSCap          bool
+	effTotalVols                   int
+	volFullMatch                   bool
+	volNearFullMatch               bool
+	volOverflowElim                bool
+	incompleteEndedTooSmall        bool
+	incompleteEndedStrictlySmaller bool
+	completeTooSmallForCand        bool
+	partConflict                   bool
+	partMatched                    bool
+	sequelGenConflict              bool
+	spinoffParentSwallow           bool
+	spinoffSuffixExactHit          bool
+	subtitleParentHijack           bool
+	subtitleInfixHit               bool
+	soloCreatorExact               bool
+	authorMatched                  bool
+	authorExact                    bool
+	matchedQACount                 int
+	authorMismatch                 bool
+	sameScriptAuthorConflict       bool
+	platCompat                     float64
+	edCompat                       float64
 }
 
 // BuildHeadBFeatures builds the 32-dimensional numerical feature vectors (F0..F31)
@@ -678,6 +681,7 @@ func computeHeadBCandidateMetrics(
 		volNearFullMatch := false
 		volOverflowElim := false
 		incompleteEndedTooSmall := false
+		incompleteEndedStrictlySmaller := false
 		completeTooSmallForCand := false
 		if hasVolEv > 0 {
 			if !probe.HasIncompleteMarker {
@@ -707,6 +711,9 @@ func computeHeadBCandidateMetrics(
 				// net volumes is strictly a lower bound; an already ENDED edition with <= N
 				// volumes cannot hold the remaining uncollected volumes.
 				incompleteEndedTooSmall = true
+				if effVols < effLocalVols {
+					incompleteEndedStrictlySmaller = true
+				}
 				volOver = max(volOver, 0.45)
 			}
 			// Forward volume-overflow elimination MUST only use book-probed NetVolumeCount
@@ -949,6 +956,7 @@ func computeHeadBCandidateMetrics(
 		m.volNearFullMatch = volNearFullMatch
 		m.volOverflowElim = volOverflowElim
 		m.incompleteEndedTooSmall = incompleteEndedTooSmall
+		m.incompleteEndedStrictlySmaller = incompleteEndedStrictlySmaller
 		m.completeTooSmallForCand = completeTooSmallForCand
 		m.partConflict = partConflict
 		m.partMatched = partMatched
@@ -984,6 +992,13 @@ func computeHeadBCandidateMetrics(
 		m.authorExact = authExact > 0.5
 		m.matchedQACount = matchedQA
 		m.authorMismatch = hasQA > 0.5 && hasRealCA && authFuzzy < 0.5
+		if m.authorMismatch {
+			qaRaws := make([]string, len(effQAuthors))
+			for qi, qa := range effQAuthors {
+				qaRaws[qi] = qa.raw
+			}
+			m.sameScriptAuthorConflict = AuthorsSameScriptConflict(qaRaws, cAuthorRaw)
+		}
 		m.platCompat = platCompat
 		m.edCompat = edCompat
 
@@ -1149,6 +1164,16 @@ func computeHeadBCandidateMetrics(
 	}
 
 	// Pass 2: combine neural probability with deterministic rules, floors, and hard vetoes.
+	hasCleanExactInBatch := false
+	for _, item := range metrics {
+		if !item.volOverflowElim && !item.partConflict && !item.sequelGenConflict &&
+			!item.completeTooSmallForCand && !item.spinoffParentSwallow && !item.subtitleParentHijack && !item.doujinOODVeto &&
+			!item.sameScriptAuthorConflict &&
+			item.isExact && item.platCompat >= 0 && !item.incompleteEndedTooSmall {
+			hasCleanExactInBatch = true
+			break
+		}
+	}
 	for i := range metrics {
 		m := &metrics[i]
 
@@ -1296,6 +1321,15 @@ func computeHeadBCandidateMetrics(
 			if authorConflictHardCap || weakSplitNoAuthorCap {
 				val = min(val, 0.58)
 			}
+			if m.sameScriptAuthorConflict {
+				val = min(val, 0.65)
+			}
+			if m.platCompat < 0 {
+				val = min(val, 0.62)
+			}
+			if m.incompleteEndedTooSmall && (hasCleanExactInBatch || m.incompleteEndedStrictlySmaller) {
+				val = min(val, 0.62)
+			}
 			if m.authorlessShortFTSCap {
 				val = min(val, 0.65)
 			}
@@ -1337,10 +1371,10 @@ func computeHeadBCandidateMetrics(
 				}
 				// Protect unique non-homonym exact matches (>=4 runes, non-split) against cross-script
 				// author spelling variants (e.g. Romaji "Koge-Donbo" vs Katakana "コゲどんぼ") when rule
-				// evidence is strong, while refusing to override author mismatch on short (<=3 rune) or
-				// derived/split non-primary titles.
+				// evidence is strong, while refusing to override deterministic same-script author conflict
+				// or author mismatch on short (<=3 rune) / derived / split non-primary titles.
 				if m.isExact && exactCnt == 1 && m.platCompat >= 0 && m.edCompat >= -0.3 && adjustedRule >= 0.80 &&
-					!weakSplitNoAuthorCap && !authorConflictHardCap && !hasStructuralVeto &&
+					!weakSplitNoAuthorCap && !authorConflictHardCap && !m.sameScriptAuthorConflict && !hasStructuralVeto &&
 					(!m.authorMismatch || (m.matchedIdx == 0 && m.matchedQKLen >= 4)) {
 					fused = max(fused, 0.85*adjustedRule+0.15*probB)
 				}
@@ -1444,11 +1478,8 @@ func EvaluateOfflineMatch(
 			}
 			return 1
 		}
-		if a.sortKey > b.sortKey+1e-9 {
-			return -1
-		}
-		if a.sortKey+1e-9 < b.sortKey {
-			return 1
+		if c := cmp.Compare(sortKeyBucket(b.sortKey), sortKeyBucket(a.sortKey)); c != 0 {
+			return c
 		}
 		if a.isExact != b.isExact {
 			if a.isExact {
@@ -1462,11 +1493,8 @@ func EvaluateOfflineMatch(
 			}
 			return 1
 		}
-		if a.finalConf > b.finalConf {
-			return -1
-		}
-		if a.finalConf < b.finalConf {
-			return 1
+		if c := cmp.Compare(sortKeyBucket(b.finalConf), sortKeyBucket(a.finalConf)); c != 0 {
+			return c
 		}
 		if !targetIsOneShot && a.hit.Candidate.IsSeries != b.hit.Candidate.IsSeries {
 			if a.hit.Candidate.IsSeries {
@@ -1507,11 +1535,13 @@ func EvaluateOfflineMatch(
 	}
 
 	// Collect qualified exact homonym competitors (not eliminated by volume overflow,
-	// structural part/sequel/complete-volume/spinoff/subtitle/OOD vetoes, or cross-media conflict).
+	// structural part/sequel/complete-volume/spinoff/subtitle/OOD vetoes, deterministic
+	// same-script author conflict, or cross-media conflict).
 	hasCleanExact := false
 	for _, m := range metrics {
 		if !m.volOverflowElim && !m.partConflict && !m.sequelGenConflict &&
 			!m.completeTooSmallForCand && !m.spinoffParentSwallow && !m.subtitleParentHijack && !m.doujinOODVeto &&
+			!m.sameScriptAuthorConflict &&
 			m.isExact && m.platCompat >= 0 && !m.incompleteEndedTooSmall {
 			hasCleanExact = true
 			break
@@ -1521,10 +1551,11 @@ func EvaluateOfflineMatch(
 	for _, m := range metrics {
 		if m.volOverflowElim || m.partConflict || m.sequelGenConflict ||
 			m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.doujinOODVeto ||
+			m.sameScriptAuthorConflict ||
 			!m.isExact || m.platCompat < 0 {
 			continue
 		}
-		if hasCleanExact && m.incompleteEndedTooSmall {
+		if m.incompleteEndedTooSmall && (hasCleanExact || m.incompleteEndedStrictlySmaller) {
 			continue
 		}
 		qualifiedHomonyms = append(qualifiedHomonyms, m)
@@ -1612,8 +1643,14 @@ func EvaluateOfflineMatch(
 	}
 
 	// Single surviving exact homonym (e.g. after volume overflow elimination) or
-	// disambiguated winner / ordinary best candidate: check match threshold.
-	if candidatePassesMatchThreshold(best, engine) {
+	// disambiguated winner / ordinary best candidate: only fall back to
+	// qualifiedHomonyms[0] when metrics[0] itself fails the match threshold,
+	// preserving legal non-exact high-confidence winners (such as author-corroborated
+	// prefix/part/phonetic matches).
+	if !candidatePassesMatchThreshold(best, hasCleanExact, engine) && len(qualifiedHomonyms) >= 1 {
+		best = qualifiedHomonyms[0]
+	}
+	if candidatePassesMatchThreshold(best, hasCleanExact, engine) {
 		outcome.Decision = MatchDecisionMatched
 		outcome.BestConfidence = best.finalConf
 		outcome.Metadata = ToScrapedMetadataWithQuery(seriesName, query, best.hit.Candidate)
@@ -1623,7 +1660,13 @@ func EvaluateOfflineMatch(
 	return outcome
 }
 
-func candidatePassesMatchThreshold(m headBCandidateMetrics, engine *MicroEngine) bool {
+func candidatePassesMatchThreshold(m headBCandidateMetrics, hasCleanExact bool, engine *MicroEngine) bool {
+	if m.platCompat < 0 || m.sameScriptAuthorConflict {
+		return false
+	}
+	if m.incompleteEndedTooSmall && (hasCleanExact || m.incompleteEndedStrictlySmaller) {
+		return false
+	}
 	if m.volOverflowElim || m.partConflict || m.sequelGenConflict || m.completeTooSmallForCand || m.spinoffParentSwallow || m.subtitleParentHijack || m.lcpUnverifiedCap || m.doujinOODVeto || m.authorlessShortFTSCap {
 		return false
 	}
@@ -1995,7 +2038,33 @@ func levenshteinSim(a, b string) float64 {
 	return max(0.0, 1.0-float64(prev[lb])/float64(max(la, lb)))
 }
 
+func sortKeyBucket(v float64) int64 {
+	if math.IsNaN(v) {
+		return math.MinInt64
+	}
+	if math.IsInf(v, 1) {
+		return math.MaxInt64
+	}
+	if math.IsInf(v, -1) {
+		return math.MinInt64 + 1
+	}
+	scaled := math.Round(v * 1e9)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if scaled <= float64(math.MinInt64+2) {
+		return math.MinInt64 + 2
+	}
+	return int64(scaled)
+}
+
 func clampFloat64(v, lo, hi float64) float64 {
+	if math.IsNaN(v) {
+		if lo <= 0 && hi >= 0 {
+			return 0
+		}
+		return lo
+	}
 	if v < lo {
 		return lo
 	}

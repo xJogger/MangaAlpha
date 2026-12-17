@@ -1,12 +1,29 @@
 package bangumi
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 func TestArchiveIndexSQLiteSpecialPath(t *testing.T) {
@@ -149,4 +166,558 @@ DROP TABLE bgm_subject_relations;`)
 	check(upgraded, 5, 0)
 	metadata(upgraded, archiveSubjectCountKey, 5)
 	metadata(upgraded, archiveTankobonCountKey, 0)
+}
+
+func TestArchiveCustomSourceSSRFRejection(t *testing.T) {
+	blockedURLs := []string{
+		"http://10.0.0.1/latest.json",
+		"http://172.16.0.1/latest.json",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://127.0.0.1/latest.json",
+		"http://[::1]/latest.json",
+		"http://localhost/latest.json",
+		"http://127.1/latest.json",
+		"http://0177.0.0.1/latest.json",
+		"http://0x7f000001/latest.json",
+		"http://2130706433/latest.json",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := ResolveArchiveSource(ArchiveSourceCustom, raw); !errors.Is(err, netguard.ErrSSRFBlocked) {
+			t.Errorf("ResolveArchiveSource(custom, %q) err = %v, want ErrSSRFBlocked", raw, err)
+		}
+	}
+
+	// Verify runOnlineUpdate rejects both blocked metaURL and blocked browser_download_url
+	// even when a custom HTTP client override is supplied.
+	idx, err := NewArchiveIndex(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	mockClient := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		if r.URL.Path == "/latest.json" {
+			_, _ = io.WriteString(w, `{"name":"ssrf.zip","browser_download_url":"http://10.0.0.2/dump.zip","digest":"sha256:`+strings.Repeat("a", 64)+`"}`)
+			return w.Result(), nil
+		}
+		t.Fatalf("unexpected download request to blocked URL: %s", r.URL.String())
+		return nil, errors.New("should not download")
+	})}
+
+	ctx, _, err := idx.beginOnlineUpdate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.runOnlineUpdate(ctx, true, "http://10.0.0.1/latest.json", mockClient); !errors.Is(err, netguard.ErrSSRFBlocked) {
+		t.Fatalf("blocked metaURL err = %v, want ErrSSRFBlocked", err)
+	}
+
+	ctx2, _, err := idx.beginOnlineUpdate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.runOnlineUpdate(ctx2, true, "https://archive.example.test/latest.json", mockClient); !errors.Is(err, netguard.ErrSSRFBlocked) {
+		t.Fatalf("blocked browser_download_url err = %v, want ErrSSRFBlocked", err)
+	}
+}
+
+func TestArchiveDigestPolicyOfficialChineseAndCustom(t *testing.T) {
+	dumpDir := t.TempDir()
+	dumpPath := filepath.Join(dumpDir, "fixture.zip")
+	writeSyntheticBangumiZip(t, dumpPath)
+	dumpBytes, err := os.ReadFile(dumpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(dumpBytes)
+	validDigest := "sha256:" + hex.EncodeToString(sum[:])
+
+	runWith := func(t *testing.T, metaURL, digest string, logger *slog.Logger) (error, int) {
+		t.Helper()
+		idx, err := NewArchiveIndex(t.TempDir(), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		downloads := 0
+		client := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			if strings.HasSuffix(r.URL.Path, "latest.json") {
+				_ = json.NewEncoder(w).Encode(latestDumpMeta{
+					Name:               "fictional-dump.zip",
+					BrowserDownloadURL: "https://archive.example.test/fictional-dump.zip",
+					CreatedAt:          "2026-01-01T00:00:00Z",
+					Digest:             digest,
+					Size:               int64(len(dumpBytes)),
+				})
+				return w.Result(), nil
+			}
+			downloads++
+			_, _ = w.Write(dumpBytes)
+			return w.Result(), nil
+		})}
+		ctx, _, err := idx.beginOnlineUpdate(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx.runOnlineUpdate(ctx, true, metaURL, client), downloads
+	}
+
+	// 1. Official & Chinese sources MUST reject empty digest before downloading.
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"official", OfficialArchiveMetaURL},
+		{"chinese", ChineseArchiveMetaURL},
+	} {
+		t.Run(tc.name+"_empty_digest_rejected", func(t *testing.T) {
+			err, dl := runWith(t, tc.url, "", nil)
+			if err == nil {
+				t.Fatalf("%s source accepted empty digest", tc.name)
+			}
+			if dl != 0 {
+				t.Fatalf("%s source downloaded archive despite missing digest (downloads=%d)", tc.name, dl)
+			}
+		})
+	}
+
+	// 2. Custom source allows empty digest with Warn log + diagnostics event.
+	t.Run("custom_empty_digest_allowed_with_warn", func(t *testing.T) {
+		rec, err := diagnostics.New(t.TempDir(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDiag := diagnostics.Default()
+		diagnostics.SetDefault(rec)
+		t.Cleanup(func() { diagnostics.SetDefault(prevDiag) })
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		err, dl := runWith(t, "https://mirror.example.test/latest.json", "", logger)
+		if err != nil {
+			t.Fatalf("custom source empty digest failed: %v", err)
+		}
+		if dl != 1 {
+			t.Fatalf("downloads = %d, want 1", dl)
+		}
+		if !strings.Contains(logBuf.String(), "sha256") {
+			t.Fatalf("expected warn log mentioning sha256, got %q", logBuf.String())
+		}
+		_, events := rec.Snapshot(50)
+		foundWarn := false
+		for _, ev := range events {
+			if ev.Component == "bangumi" && ev.Stage == "bangumi_archive" && ev.Action == "digest_missing_custom" && ev.Level == diagnostics.LevelWarn {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected diagnostics Warn event digest_missing_custom, got %+v", events)
+		}
+	})
+
+	// 3. Malformed digest MUST be rejected before downloading on ANY source (including custom).
+	for _, bad := range []string{
+		"md5:0123456789abcdef",
+		"sha256:abcd",
+		"sha256:" + strings.Repeat("z", 64),
+	} {
+		t.Run("custom_malformed_digest_"+bad[:min(12, len(bad))], func(t *testing.T) {
+			err, dl := runWith(t, "https://mirror.example.test/latest.json", bad, nil)
+			if err == nil || dl != 0 {
+				t.Fatalf("malformed digest %q: err=%v downloads=%d, want error and 0 downloads", bad, err, dl)
+			}
+		})
+	}
+
+	// 4. Valid-format mismatched digest MUST be rejected after download.
+	t.Run("custom_mismatched_digest_rejected", func(t *testing.T) {
+		wrong := "sha256:" + strings.Repeat("0", 64)
+		if wrong == validDigest {
+			wrong = "sha256:" + strings.Repeat("1", 64)
+		}
+		err, dl := runWith(t, "https://mirror.example.test/latest.json", wrong, nil)
+		if err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") || dl != 1 {
+			t.Fatalf("mismatched digest: err=%v downloads=%d, want SHA256 mismatch after 1 download", err, dl)
+		}
+	})
+
+	// 5. Official source with valid digest succeeds.
+	t.Run("official_valid_digest_passes", func(t *testing.T) {
+		err, dl := runWith(t, OfficialArchiveMetaURL, validDigest, nil)
+		if err != nil || dl != 1 {
+			t.Fatalf("official valid digest failed: err=%v downloads=%d", err, dl)
+		}
+	})
+}
+
+func TestArchiveDownloadSizeLimitAndTempCleanup(t *testing.T) {
+	prevMax := maxArchiveDownloadBytes
+	maxArchiveDownloadBytes = 256
+	t.Cleanup(func() { maxArchiveDownloadBytes = prevMax })
+
+	// 1. Pre-check rejects meta.Size > maxArchiveDownloadBytes before download.
+	dir1 := t.TempDir()
+	idx1, err := NewArchiveIndex(dir1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx1.Close()
+	dlCalls := 0
+	client1 := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		if strings.HasSuffix(r.URL.Path, "latest.json") {
+			_ = json.NewEncoder(w).Encode(latestDumpMeta{
+				Name:               "huge.zip",
+				BrowserDownloadURL: "https://archive.example.test/huge.zip",
+				Size:               1024,
+			})
+			return w.Result(), nil
+		}
+		dlCalls++
+		return w.Result(), nil
+	})}
+	ctx1, _, err := idx1.beginOnlineUpdate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx1.runOnlineUpdate(ctx1, true, "https://archive.example.test/latest.json", client1); err == nil || dlCalls != 0 {
+		t.Fatalf("meta.Size pre-check: err=%v dlCalls=%d, want error and 0 downloads", err, dlCalls)
+	}
+
+	// 2. Streaming download cap aborts and cleans up temp file when server omits size/Content-Length.
+	dir2 := t.TempDir()
+	idx2, err := NewArchiveIndex(dir2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx2.Close()
+	client2 := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "latest.json") {
+			w := httptest.NewRecorder()
+			_ = json.NewEncoder(w).Encode(latestDumpMeta{
+				Name:               "stream-huge.zip",
+				BrowserDownloadURL: "https://archive.example.test/stream-huge.zip",
+				Size:               0,
+			})
+			return w.Result(), nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1,
+			Body:          io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("A"), 1024))),
+		}, nil
+	})}
+	ctx2, _, err := idx2.beginOnlineUpdate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx2.runOnlineUpdate(ctx2, true, "https://archive.example.test/latest.json", client2); err == nil || !strings.Contains(err.Error(), "exceeded limit") {
+		t.Fatalf("streaming limit err = %v, want exceeded limit", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir2, ".bangumi-dump-download.zip")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp zip cleaned up, statErr=%v", statErr)
+	}
+}
+
+func TestStreamZipLinesBombAndLineLimits(t *testing.T) {
+	makeZip := func(t *testing.T, content []byte) *zip.File {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   "subject.jsonlines",
+			Method: zip.Deflate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return zr.File[0]
+	}
+
+	prevEntry := maxArchiveZipEntryBytes
+	prevLine := maxArchiveZipLineBytes
+	t.Cleanup(func() {
+		maxArchiveZipEntryBytes = prevEntry
+		maxArchiveZipLineBytes = prevLine
+	})
+
+	// 1. Declared uncompressed size exceeds limit -> rejected before reading.
+	maxArchiveZipEntryBytes = 512
+	maxArchiveZipLineBytes = 1024
+	zfBig := makeZip(t, bytes.Repeat([]byte("{\"id\":1}\n"), 100))
+	if err := streamZipLines(t.Context(), zfBig, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("declared oversized entry err = %v, want exceeds limit", err)
+	}
+
+	// 2. Spoofed small UncompressedSize header in a DEFLATE zip bomb with actual stream
+	//    exceeding maxArchiveZipEntryBytes -> rejected immediately by io.LimitedReader.
+	var bombBuf bytes.Buffer
+	zwBomb := zip.NewWriter(&bombBuf)
+	bw, err := zwBomb.CreateHeader(&zip.FileHeader{Name: "subject.jsonlines", Method: zip.Deflate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bw.Write(bytes.Repeat([]byte("{\"id\":1}\n"), 200)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zwBomb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawBomb := bombBuf.Bytes()
+	cdOff := bytes.Index(rawBomb, []byte{'P', 'K', 1, 2})
+	if cdOff < 0 || cdOff+28 > len(rawBomb) {
+		t.Fatal("failed to locate central directory header in synthetic zip bomb")
+	}
+	// Overwrite Central Directory UncompressedSize (offset +24, uint32 LE) with 10 bytes.
+	rawBomb[cdOff+24] = 10
+	rawBomb[cdOff+25] = 0
+	rawBomb[cdOff+26] = 0
+	rawBomb[cdOff+27] = 0
+	zrBomb, err := zip.NewReader(bytes.NewReader(rawBomb), int64(len(rawBomb)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zrBomb.File[0].UncompressedSize64 != 10 {
+		t.Fatalf("spoofed UncompressedSize64 = %d, want 10", zrBomb.File[0].UncompressedSize64)
+	}
+	if err := streamZipLines(t.Context(), zrBomb.File[0], func([]byte) error { return nil }); err == nil {
+		t.Fatal("expected spoofed oversized zip bomb stream to fail")
+	}
+
+	// 2b. Direct LimitedReader overrun check (independent of ZIP header integrity).
+	overrun := bytes.Repeat([]byte("{\"id\":1}\n"), 200)
+	if err := streamBoundedLines(t.Context(), "subject.jsonlines", bytes.NewReader(overrun), 512, 1024, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "decompressed size exceeds limit") {
+		t.Fatalf("streamBoundedLines overrun err = %v, want decompressed size exceeds limit", err)
+	}
+
+	// 3. Single line without newline exceeding maxArchiveZipLineBytes -> rejected cleanly.
+	maxArchiveZipEntryBytes = 4096
+	maxArchiveZipLineBytes = 128
+	zfLongLine := makeZip(t, bytes.Repeat([]byte("X"), 512))
+	if err := streamZipLines(t.Context(), zfLongLine, func([]byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "line 1 exceeds limit") {
+		t.Fatalf("oversized single line err = %v, want line 1 exceeds limit", err)
+	}
+
+	// 4. Valid multi-line file within both limits succeeds.
+	var lines int
+	zfValid := makeZip(t, []byte("{\"id\":1}\n{\"id\":2}\n"))
+	if err := streamZipLines(t.Context(), zfValid, func([]byte) error { lines++; return nil }); err != nil || lines != 2 {
+		t.Fatalf("valid zip stream: lines=%d err=%v, want 2 nil", lines, err)
+	}
+}
+
+func TestArchiveIndexCloseDrainsUpdateAndBlocksReopen(t *testing.T) {
+	dir := t.TempDir()
+	dumpPath := filepath.Join(dir, "fixture.zip")
+	writeSyntheticBangumiZip(t, dumpPath)
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ImportFromZipFile(t.Context(), dumpPath, "fixture.zip", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	released := make(chan struct{})
+	blockingClient := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+		close(entered)
+		<-r.Context().Done()
+		close(released)
+		return nil, r.Context().Err()
+	})}
+
+	updateCtx, _, err := idx.beginOnlineUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		_ = idx.runOnlineUpdate(updateCtx, true, "https://archive.example.test/latest.json", blockingClient)
+	}()
+
+	<-entered
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel and drain in-flight runOnlineUpdate")
+	}
+	runWG.Wait()
+
+	// Closed index must reject new updates and never resurrect via openExistingIfPresent.
+	if _, _, err := idx.beginOnlineUpdate(context.Background()); err == nil {
+		t.Fatal("expected beginOnlineUpdate after Close to fail")
+	}
+	idx.openExistingIfPresent()
+	idx.mu.RLock()
+	dbAfter := idx.db
+	ftsAfter := idx.ftsDB
+	idx.mu.RUnlock()
+	if dbAfter != nil || ftsAfter != nil || idx.Ready() {
+		t.Fatalf("openExistingIfPresent resurrected closed ArchiveIndex: db=%v fts=%v ready=%v", dbAfter, ftsAfter, idx.Ready())
+	}
+}
+
+func TestArchiveIndexIncrementalV5ToV6UnicodeUpgrade(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bangumi-archive.db")
+
+	// Construct a v5 archive containing:
+	// - subject 1001: clean NFC title (must remain untouched, verified via sentinel term_key)
+	// - subject 1002: NFD voiced kana in name ("ホ\u3099シノカ\u3099クエン") with stale dirty key
+	// - subject 1003: halfwidth katakana in name ("ｱｵｿﾞﾗ学園") with stale dirty key
+	// - subject 1004: Kangxi radical in alias ("⼀番星物语", U+2F00) with stale dirty key
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfdTitle := "ホ\u3099シノカ\u3099クエン"
+	hwTitle := "ｱｵｿﾞﾗ学園"
+	kangxiAlias := `[{"label":"别名","title":"⼀番星物语"}]`
+
+	_, err = db.ExecContext(ctx, `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key,value) VALUES
+  ('terms_schema_version','5'),
+  ('import_format_version','6'),
+  ('dump_name','v5-fictional.zip'),
+  ('dump_digest','sha256:1111111111111111111111111111111111111111111111111111111111111111'),
+  ('imported_at','2026-01-01T00:00:00Z'),
+  ('subject_count','4'),
+  ('tankobon_relation_count','0');
+CREATE TABLE bgm_subjects (
+  id INTEGER PRIMARY KEY, platform INTEGER NOT NULL, is_series INTEGER NOT NULL,
+  is_nsfw INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, name_cn TEXT NOT NULL,
+  summary TEXT NOT NULL, publisher TEXT NOT NULL, status TEXT NOT NULL,
+  release_date TEXT NOT NULL, total_volumes INTEGER, total_episodes INTEGER,
+  score REAL, rank INTEGER NOT NULL, genres_json TEXT NOT NULL, tags_json TEXT NOT NULL,
+  authors_json TEXT NOT NULL, aliases_json TEXT NOT NULL, isbn TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE bgm_terms (
+  term_key TEXT NOT NULL, subject_id INTEGER NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (term_key, subject_id)
+);
+CREATE INDEX idx_bgm_terms_key ON bgm_terms(term_key);
+CREATE TABLE bgm_subject_relations (
+  subject_id INTEGER NOT NULL, relation_type INTEGER NOT NULL,
+  related_subject_id INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subject_id, relation_type, related_subject_id)
+);
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id      int64
+		name    string
+		nameCN  string
+		aliases string
+	}{
+		{1001, "青空物语", "青空物语", "[]"},
+		{1002, nfdTitle, "星野学园", "[]"},
+		{1003, hwTitle, "苍穹学园", "[]"},
+		{1004, "星辰物语", "星辰物语", kangxiAlias},
+	} {
+		if _, err := db.ExecContext(ctx, `
+INSERT INTO bgm_subjects(id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,rank,genres_json,tags_json,authors_json,aliases_json)
+VALUES(?,1001,1,0,?,?,'','','ONGOING','2024-01-01',0,'[]','[]','[]',?)`,
+			row.id, row.name, row.nameCN, row.aliases); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed pre-v6 terms: clean subject gets a sentinel key to prove incremental upgrade did NOT delete all bgm_terms;
+	// dirty subjects get stale pre-v6 keys that MUST be removed and replaced with canonical keys.
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES
+  ('青空物语', 1001, 1),
+  ('__v5_clean_sentinel__', 1001, 0),
+  ('stale_nfd_key', 1002, 1),
+  ('stale_hw_key', 1003, 1),
+  ('stale_kangxi_key', 1004, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := NewArchiveIndex(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// 1. Verify schema bumped to "6".
+	var ver string
+	if err := idx.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&ver); err != nil || ver != "6" {
+		t.Fatalf("terms_schema_version = %q err=%v, want 6", ver, err)
+	}
+
+	// 2. Clean subject 1001 sentinel survived (proves incremental temp-table path, NOT full DELETE FROM bgm_terms).
+	var sentinelCount int
+	if err := idx.db.QueryRowContext(ctx, `SELECT count(*) FROM bgm_terms WHERE subject_id=1001 AND term_key='__v5_clean_sentinel__'`).Scan(&sentinelCount); err != nil || sentinelCount != 1 {
+		t.Fatalf("clean subject sentinel count = %d err=%v, want 1", sentinelCount, err)
+	}
+
+	// 3. Stale dirty keys were deleted and canonical keys were inserted.
+	for _, stale := range []string{"stale_nfd_key", "stale_hw_key", "stale_kangxi_key"} {
+		var c int
+		if err := idx.db.QueryRowContext(ctx, `SELECT count(*) FROM bgm_terms WHERE term_key=?`, stale).Scan(&c); err != nil || c != 0 {
+			t.Fatalf("stale key %q still present: count=%d err=%v", stale, c, err)
+		}
+	}
+	for _, want := range []struct {
+		key string
+		id  int64
+	}{
+		{NormalizeMatchKey("ボシノガクエン"), 1002},
+		{NormalizeMatchKey("アオゾラ学園"), 1003},
+		{NormalizeMatchKey("一番星物语"), 1004},
+	} {
+		var c int
+		if err := idx.db.QueryRowContext(ctx, `SELECT count(*) FROM bgm_terms WHERE term_key=? AND subject_id=?`, want.key, want.id).Scan(&c); err != nil || c != 1 {
+			t.Fatalf("canonical key %q for subject %d missing: count=%d err=%v", want.key, want.id, c, err)
+		}
+	}
+
+	// 4. primaryTitleOwners reflects repaired canonical keys cleanly.
+	owners := idx.getPrimaryTitleOwners(ctx, idx.db)
+	if got := owners[NormalizeMatchKey("ボシノガクエン")]; got != 1002 {
+		t.Fatalf("primaryTitleOwners[ボシノガクエン] = %d, want 1002", got)
+	}
+	if got := owners[NormalizeMatchKey("アオゾラ学園")]; got != 1003 {
+		t.Fatalf("primaryTitleOwners[アオゾラ学園] = %d, want 1003", got)
+	}
+
+	// 5. Companion FTS builds with |t6| signature.
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := idx.WaitFTSReady(waitCtx); err != nil {
+		t.Fatalf("WaitFTSReady: %v", err)
+	}
+	idx.mu.RLock()
+	ftsSig := idx.ftsSig
+	idx.mu.RUnlock()
+	if !strings.Contains(ftsSig, "|t6|") {
+		t.Fatalf("companion FTS signature = %q, want substring |t6|", ftsSig)
+	}
 }

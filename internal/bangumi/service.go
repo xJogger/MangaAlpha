@@ -330,7 +330,7 @@ func (s *Service) ArchiveSummaryByID(ctx context.Context, subjectID int64) (summ
 }
 
 func (s *Service) StartArchiveUpdate() (ArchiveStatus, error) {
-	return s.archive.StartOnlineUpdateWithOptions(false)
+	return s.StartArchiveDownload(s.ctx, false)
 }
 
 func (s *Service) StartArchiveUpdateWithOptions(force bool) (ArchiveStatus, error) {

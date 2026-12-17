@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
 //go:embed assets/scrape_micro_v2.masm
@@ -368,20 +370,37 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 		}
 		return out
 	}
-	readF16AsF32 := func(n int) []float32 {
+	var tensorErr error
+	readF16AsF32 := func(name string, n int) []float32 {
+		if tensorErr != nil {
+			return nil
+		}
 		out := make([]float32, n)
 		for i := 0; i < n; i++ {
 			bits := binary.LittleEndian.Uint16(data[off : off+2])
-			out[i] = float16ToFloat32(bits)
+			v := float16ToFloat32(bits)
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				tensorErr = fmt.Errorf("masm: non-finite f16 value in %s[%d]", name, i)
+				return nil
+			}
+			out[i] = v
 			off += 2
 		}
 		return out
 	}
-	readF32Slice := func(n int) []float32 {
+	readF32Slice := func(name string, n int) []float32 {
+		if tensorErr != nil {
+			return nil
+		}
 		out := make([]float32, n)
 		for i := 0; i < n; i++ {
 			bits := binary.LittleEndian.Uint32(data[off : off+4])
-			out[i] = math.Float32frombits(bits)
+			v := math.Float32frombits(bits)
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				tensorErr = fmt.Errorf("masm: non-finite f32 value in %s[%d]", name, i)
+				return nil
+			}
+			out[i] = v
 			off += 4
 		}
 		return out
@@ -429,16 +448,19 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 		headBTemp:   headBTemp,
 		dilations:   dilations,
 		vocabMap:    vocabMap,
-		eChar:       readF16AsF32(int(vocabSize) * int(dChar)),
-		eUni:        readF16AsF32(int(hashBuckets) * int(dHash)),
-		eBi:         readF16AsF32(int(hashBuckets) * int(dHash)),
-		stemW:       readF16AsF32(c * dIn),
-		stemB:       readF32Slice(c),
+		eChar:       readF16AsF32("eChar", int(vocabSize)*int(dChar)),
+		eUni:        readF16AsF32("eUni", int(hashBuckets)*int(dHash)),
+		eBi:         readF16AsF32("eBi", int(hashBuckets)*int(dHash)),
+		stemW:       readF16AsF32("stemW", c*dIn),
+		stemB:       readF32Slice("stemB", c),
 		blocks:      make([]microTCNBlock, nb),
 	}
 
 	for i := 0; i < nb; i++ {
-		dwW := readF16AsF32(c * ks)
+		dwW := readF16AsF32("block.dwW", c*ks)
+		if tensorErr != nil {
+			return nil, tensorErr
+		}
 		dwWT := make([]float32, ks*c)
 		for ch := 0; ch < c; ch++ {
 			for k := 0; k < ks; k++ {
@@ -448,25 +470,28 @@ func LoadMicroEngine(data []byte) (*MicroEngine, error) {
 		eng.blocks[i] = microTCNBlock{
 			dwW:  dwW,
 			dwWT: dwWT,
-			dwB:  readF32Slice(c),
-			pwW:  readF16AsF32(c * c),
-			pwB:  readF32Slice(c),
+			dwB:  readF32Slice("block.dwB", c),
+			pwW:  readF16AsF32("block.pwW", c*c),
+			pwB:  readF32Slice("block.pwB", c),
 		}
 	}
 
-	eng.clsW = readF16AsF32(nt * c)
-	eng.clsB = readF32Slice(nt)
-	eng.crfStart = readF32Slice(nt)
-	eng.crfEnd = readF32Slice(nt)
-	eng.crfTrans = readF32Slice(nt * nt)
+	eng.clsW = readF16AsF32("clsW", nt*c)
+	eng.clsB = readF32Slice("clsB", nt)
+	eng.crfStart = readF32Slice("crfStart", nt)
+	eng.crfEnd = readF32Slice("crfEnd", nt)
+	eng.crfTrans = readF32Slice("crfTrans", nt*nt)
 
-	eng.hbL1W = readF32Slice(masmHeadBH1 * int(headBDim))
-	eng.hbL1B = readF32Slice(masmHeadBH1)
-	eng.hbL2W = readF32Slice(masmHeadBH2 * masmHeadBH1)
-	eng.hbL2B = readF32Slice(masmHeadBH2)
-	eng.hbL3W = readF32Slice(1 * masmHeadBH2)
-	eng.hbL3B = readF32Slice(1)
+	eng.hbL1W = readF32Slice("hbL1W", masmHeadBH1*int(headBDim))
+	eng.hbL1B = readF32Slice("hbL1B", masmHeadBH1)
+	eng.hbL2W = readF32Slice("hbL2W", masmHeadBH2*masmHeadBH1)
+	eng.hbL2B = readF32Slice("hbL2B", masmHeadBH2)
+	eng.hbL3W = readF32Slice("hbL3W", 1*masmHeadBH2)
+	eng.hbL3B = readF32Slice("hbL3B", 1)
 
+	if tensorErr != nil {
+		return nil, tensorErr
+	}
 	if off != payloadLen {
 		return nil, errors.New("masm: internal parser offset mismatch")
 	}
@@ -1027,6 +1052,7 @@ func (e *MicroEngine) ParseFilename(text string) MicroParseResult {
 	if e == nil {
 		return MicroParseResult{}
 	}
+	text = cjk.CanonicalizeUnicode(text)
 	win, _ := applyHeadTailWindowWithLimits(text, e.windowMax, e.windowHead, e.windowTail)
 	if len(win) == 0 {
 		return MicroParseResult{}

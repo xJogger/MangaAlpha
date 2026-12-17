@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
 //go:embed assets/cjk_phonetic_v2.bin.gz
@@ -194,6 +196,7 @@ func foldKatakanaToHiragana(r rune) rune {
 // for MASM-CE v2 Stream 2. Set useCantoneseAlt=true to emit Cantonese velar/labial
 // initials where available for HK/TW transliteration alignment.
 func EncodePhoneticTokens(raw string, maxLen int, useCantoneseAlt bool) []uint8 {
+	raw = cjk.CanonicalizeUnicode(raw)
 	if maxLen <= 0 {
 		maxLen = 64
 	}
@@ -405,6 +408,7 @@ func encodeLatinWordPhonetics(word string, emit func(uint8)) {
 // Trailing Japanese epenthetic u/o on consonant clusters (e.g. "ス"/"ト" in "パラダイス・ロスト")
 // are normalized consistently so Katakana and Latin/Chinese skeletons align reliably.
 func PhoneticSkeletonTokens(raw string, useCantoneseAlt bool) []string {
+	raw = cjk.CanonicalizeUnicode(raw)
 	toks := EncodePhoneticTokens(raw, 64, useCantoneseAlt)
 	if len(toks) == 0 {
 		return nil

@@ -148,3 +148,46 @@ func TestParserMultiLanguageNoiseBracketsAndTitlePreservation(t *testing.T) {
 		t.Fatalf("title [春、夏] dropped as noise: %+v", season)
 	}
 }
+
+func TestStripUnclosedTailFaultTolerantBrackets(t *testing.T) {
+	t.Parallel()
+
+	// Leading mismatched brackets MUST NOT truncate the real title that follows.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"[社团] (C99] 真实书名", "[社团] (C99] 真实书名"},
+		{"[社团 (作者] 真实书名", "[社团 (作者] 真实书名"},
+		{"[社团] (C99] 真实书名 [138未", "[社团] (C99] 真实书名"},
+		{"[社团 (作者] 真实书名 [138未)", "[社团 (作者] 真实书名"},
+		// All 6 existing tail-truncation regression cases.
+		{"银色列车 [未整理", "银色列车"},
+		{"银色列车 (未补齐", "银色列车"},
+		{"银色列车（连载中", "银色列车"},
+		{"银色列车【出版信息", "银色列车"},
+		{"银色列车 [138未)", "银色列车"},
+		{"[银色列车][138未", "[银色列车]"},
+	} {
+		if got := stripUnclosedTail(tc.in); got != tc.want {
+			t.Errorf("stripUnclosedTail(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// End-to-end ParseSeriesName preserves the real title after leading mismatched brackets.
+	p1 := ParseSeriesName("[虚构社团 (虚构作者] 真实书名")
+	if !slices.Contains(p1.Candidates, "真实书名") {
+		t.Fatalf("ParseSeriesName lost title after nested mismatched bracket: %+v", p1)
+	}
+	p2 := ParseSeriesName("[虚构社团] (C99] 真实书名")
+	foundTitle := false
+	for _, c := range p2.Candidates {
+		if c == "真实书名" || c == "(C99] 真实书名" {
+			foundTitle = true
+			break
+		}
+	}
+	if !foundTitle {
+		t.Fatalf("ParseSeriesName truncated title after leading mismatched (C99]: %+v", p2)
+	}
+}

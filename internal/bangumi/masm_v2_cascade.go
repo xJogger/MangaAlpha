@@ -191,8 +191,9 @@ func releaseYearUpperCompat(queryRaw, candReleaseDate string) float64 {
 		return 0.0
 	}
 	// Only inspect bracketed/parenthesized years in queryRaw so numeric book titles don't misfire.
+	qSimp := ToSimplified(queryRaw)
 	qYear := 0
-	for _, m := range squareBracketRe.FindAllStringSubmatch(ToSimplified(queryRaw), -1) {
+	for _, m := range squareBracketRe.FindAllStringSubmatch(qSimp, -1) {
 		tok := strings.TrimSpace(m[1])
 		if tok == "" {
 			tok = strings.TrimSpace(m[2])
@@ -200,6 +201,18 @@ func releaseYearUpperCompat(queryRaw, candReleaseDate string) float64 {
 		if y := extractFirstValidYear(tok); y > 0 {
 			qYear = y
 			break
+		}
+	}
+	if qYear == 0 {
+		for _, m := range parenGroupRe.FindAllStringSubmatch(qSimp, -1) {
+			tok := strings.TrimSpace(m[1])
+			if tok == "" {
+				tok = strings.TrimSpace(m[2])
+			}
+			if y := extractFirstValidYear(tok); y > 0 {
+				qYear = y
+				break
+			}
 		}
 	}
 	if qYear == 0 {

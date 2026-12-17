@@ -8,13 +8,24 @@ import "math"
 // PMADDUBSW never saturates int16 (max pairwise sum = 2 * 127 * 127 = 32,258 < 32,767).
 var dotInt8Kernel func(a, b []int8) int32 = DotInt8Scalar
 
-// DotInt8 computes the exact int32 dot product of two symmetric int8 vectors ([-127, 127]).
+// DotInt8 computes the exact int32 dot product of two int8 vectors.
+// Fast SIMD kernels require symmetric inputs in [-127, 127]; if any element
+// equals -128 (which would overflow PABSB+PMADDUBSW), it falls back to
+// DotInt8Scalar to preserve bit-exact int32 arithmetic.
 func DotInt8(a, b []int8) int32 {
-	if len(a) == 0 || len(b) == 0 {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	if n == 0 {
 		return 0
 	}
-	if len(a) > len(b) {
-		a = a[:len(b)]
+	a = a[:n]
+	b = b[:n]
+	for i := 0; i < n; i++ {
+		if a[i] == -128 || b[i] == -128 {
+			return DotInt8Scalar(a, b)
+		}
 	}
 	return dotInt8Kernel(a, b)
 }
@@ -50,6 +61,9 @@ func DotInt8Scalar(a, b []int8) int32 {
 // (writing zero-padding up to len(dst)) and returns the dequantization scale (maxAbs / 127).
 func QuantizeRowInt8(src []float32, dst []int8) float32 {
 	n := len(src)
+	if len(dst) < n {
+		panic("bangumi: QuantizeRowInt8 dst shorter than src")
+	}
 	if n == 0 {
 		clear(dst)
 		return 0
@@ -57,6 +71,10 @@ func QuantizeRowInt8(src []float32, dst []int8) float32 {
 	maxAbs := float32(0)
 	for i := 0; i < n; i++ {
 		v := src[i]
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			clear(dst)
+			return 0
+		}
 		if v < 0 {
 			v = -v
 		}
@@ -64,7 +82,7 @@ func QuantizeRowInt8(src []float32, dst []int8) float32 {
 			maxAbs = v
 		}
 	}
-	if maxAbs < 1e-12 {
+	if maxAbs < 1e-12 || math.IsNaN(float64(maxAbs)) || math.IsInf(float64(maxAbs), 0) {
 		clear(dst)
 		return 0
 	}

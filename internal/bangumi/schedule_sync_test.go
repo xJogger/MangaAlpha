@@ -341,6 +341,9 @@ func TestArchiveSkipUnchangedAndAutoIncrementalMetadataSync(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	prevLoopback := allowLoopbackForTest.Swap(true)
+	t.Cleanup(func() { allowLoopbackForTest.Store(prevLoopback) })
+
 	svc, err := NewService(store, filepath.Join(dir, "bgm"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

@@ -401,7 +401,7 @@ CREATE TRIGGER reject_terms BEFORE INSERT ON bgm_terms BEGIN SELECT RAISE(ABORT,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := upgradeArchiveTerms(ctx, db, true, true); err == nil {
+	if _, err := upgradeArchiveTerms(ctx, db, true, true, "2"); err == nil {
 		t.Fatal("expected insert failure")
 	}
 	var schema string
@@ -415,7 +415,7 @@ CREATE TRIGGER reject_terms BEFORE INSERT ON bgm_terms BEGIN SELECT RAISE(ABORT,
 	if _, err := db.ExecContext(ctx, "DROP TRIGGER reject_terms"); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := upgradeArchiveTerms(ctx, db, true, true); err != nil || n != 1 {
+	if n, err := upgradeArchiveTerms(ctx, db, true, true, "2"); err != nil || n != 1 {
 		t.Fatalf("retry: %d %v", n, err)
 	}
 	if err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='terms_schema_version'").Scan(&schema); err != nil || schema != currentTermsSchemaVersion {

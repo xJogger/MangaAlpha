@@ -20,10 +20,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/xJogger/fake-komga-115/internal/cjk"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/netguard"
@@ -39,11 +41,58 @@ const (
 	SettingArchiveSource        = "bangumi_archive_source"
 	SettingArchiveCustomMetaURL = "bangumi_archive_custom_url"
 	archiveUserAgent            = "xJogger/fake-komga-115/2.5 (https://github.com/xJogger/MangaAlpha)"
-	currentTermsSchemaVersion   = "5"
+	currentTermsSchemaVersion   = "6"
 	currentImportFormatVersion  = "6"
 	archiveSubjectCountKey      = "subject_count"
 	archiveTankobonCountKey     = "tankobon_relation_count"
 )
+
+var (
+	allowLoopbackForTest atomic.Bool
+
+	maxArchiveDownloadBytes    int64 = 2 << 30
+	maxArchiveZipEntryBytes    int64 = 4 << 30
+	maxArchiveZipLineBytes           = 32 << 20
+	archiveDownloadIdleTimeout       = netguard.DefaultDownloadIdleTimeout
+)
+
+func validateArchiveURL(raw string) error {
+	if allowLoopbackForTest.Load() {
+		return netguard.ValidateExternalURLAllowLoopback(raw)
+	}
+	return netguard.ValidateExternalURL(raw)
+}
+
+func newArchiveDownloadClient(proxyURL string) (*http.Client, error) {
+	var opts []netguard.ClientOption
+	if allowLoopbackForTest.Load() {
+		opts = append(opts, netguard.WithAllowLoopbackForTest(true))
+	}
+	return netguard.NewSafeDownloadClientWithOptions(proxyURL, opts...)
+}
+
+func parseArchiveSHA256Digest(raw string) (hexDigest string, present bool, err error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", false, nil
+	}
+	if !strings.HasPrefix(trimmed, "sha256:") {
+		return "", true, fmt.Errorf("invalid archive digest format %q (expected sha256:<64 hex chars>)", raw)
+	}
+	hexPart := strings.TrimPrefix(trimmed, "sha256:")
+	if len(hexPart) != 64 {
+		return "", true, fmt.Errorf("invalid archive digest length (%d hex chars, expected 64)", len(hexPart))
+	}
+	if _, decErr := hex.DecodeString(hexPart); decErr != nil {
+		return "", true, fmt.Errorf("invalid archive digest hex: %w", decErr)
+	}
+	return hexPart, true, nil
+}
+
+func isBuiltInArchiveMetaURL(metaURL string) bool {
+	u := strings.TrimSpace(metaURL)
+	return u == OfficialArchiveMetaURL || u == ChineseArchiveMetaURL
+}
 
 // TankobonSubject describes a single-volume (tankobon) entry linked from a series subject.
 type TankobonSubject struct {
@@ -86,8 +135,11 @@ func ResolveArchiveSource(source, customURL string) (ArchiveSourceConfig, error)
 			MetaURL:   OfficialArchiveMetaURL,
 		}, nil
 	case ArchiveSourceCustom:
-		if custom == "" || (!strings.HasPrefix(custom, "https://") && !strings.HasPrefix(custom, "http://")) {
+		if custom == "" {
 			return ArchiveSourceConfig{}, errors.New("custom archive source URL must start with https:// or http://")
+		}
+		if err := validateArchiveURL(custom); err != nil {
+			return ArchiveSourceConfig{}, fmt.Errorf("invalid custom archive source URL: %w", err)
 		}
 		return ArchiveSourceConfig{
 			Source:    ArchiveSourceCustom,
@@ -141,6 +193,7 @@ type ArchiveIndex struct {
 	ftsCancel                context.CancelFunc
 	ftsDoneCh                chan struct{}
 	ftsWg                    sync.WaitGroup
+	updateWg                 sync.WaitGroup
 	closed                   bool
 	hasRelationsTable        bool
 	importFormatVersion      string
@@ -158,16 +211,17 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	tr, _ := NewBangumiTransport("", 30*time.Second)
+	client, err := newArchiveDownloadClient("")
+	if err != nil {
+		return nil, err
+	}
 	idx := &ArchiveIndex{
-		dir:     dir,
-		dbPath:  filepath.Join(dir, "bangumi-archive.db"),
-		ftsPath: filepath.Join(dir, ftsCompanionFilename),
-		metaURL: DefaultArchiveMetaURL,
-		httpClient: &http.Client{
-			Transport: tr,
-		},
-		logger: logger,
+		dir:        dir,
+		dbPath:     filepath.Join(dir, "bangumi-archive.db"),
+		ftsPath:    filepath.Join(dir, ftsCompanionFilename),
+		metaURL:    DefaultArchiveMetaURL,
+		httpClient: client,
+		logger:     logger,
 	}
 	cleanupStaleFTSTempFiles(dir)
 	idx.openExistingIfPresent()
@@ -204,20 +258,18 @@ func (a *ArchiveIndex) SetProxyURL(proxyURL string) error {
 	if same {
 		return nil
 	}
-	tr, err := NewBangumiTransport(normalized, 30*time.Second)
+	nextClient, err := newArchiveDownloadClient(normalized)
 	if err != nil {
 		return err
 	}
 	a.clientMu.Lock()
 	if a.httpClient != nil && a.proxyRaw == normalized {
 		a.clientMu.Unlock()
-		tr.CloseIdleConnections()
+		nextClient.CloseIdleConnections()
 		return nil
 	}
 	prev := a.httpClient
-	a.httpClient = &http.Client{
-		Transport: tr,
-	}
+	a.httpClient = nextClient
 	a.proxyRaw = normalized
 	a.clientMu.Unlock()
 	if prev != nil {
@@ -243,15 +295,16 @@ func (a *ArchiveIndex) Close() error {
 		a.ftsCancel()
 		a.ftsCancel = nil
 	}
+	a.mu.Unlock()
+
+	a.updateWg.Wait()
+	a.ftsWg.Wait()
+
+	a.mu.Lock()
 	db := a.db
 	a.db = nil
 	a.primaryTitleOwners = nil
 	a.primaryTitleOwnersLoaded = false
-	a.mu.Unlock()
-
-	a.ftsWg.Wait()
-
-	a.mu.Lock()
 	ftsDB := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
@@ -311,6 +364,9 @@ func (a *ArchiveIndex) StartOnlineUpdateWithOptions(force bool) (ArchiveStatus, 
 func (a *ArchiveIndex) beginOnlineUpdate(parent context.Context) (context.Context, ArchiveStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil, a.status, errors.New("Bangumi archive index is closed")
+	}
 	if err := parent.Err(); err != nil {
 		return nil, a.status, err
 	}
@@ -327,6 +383,7 @@ func (a *ArchiveIndex) beginOnlineUpdate(parent context.Context) (context.Contex
 	a.status.Downloaded = 0
 	a.status.TotalBytes = 0
 	a.status.LastError = ""
+	a.updateWg.Add(1)
 	return ctx, a.status, nil
 }
 
@@ -349,6 +406,7 @@ type latestDumpMeta struct {
 }
 
 func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL string, override *http.Client) (finishErr error) {
+	defer a.updateWg.Done()
 	client, proxyRaw := a.clientAndProxy()
 	if override != nil {
 		client = override
@@ -365,8 +423,10 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		nowStr := time.Now().UTC().Format(time.RFC3339)
 		a.mu.Lock()
 		a.status.Updating = false
-		a.cancel()
-		a.cancel = nil
+		if a.cancel != nil {
+			a.cancel()
+			a.cancel = nil
+		}
 		a.status.LastCheckAt = nowStr
 		cb := a.onUpdateDone
 		errText := ""
@@ -420,6 +480,10 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
 		return
 	}
+	if err := validateArchiveURL(metaURL); err != nil {
+		finishErr = fmt.Errorf("invalid archive metadata URL: %w", err)
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		finishErr = err
@@ -446,12 +510,28 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		finishErr = fmt.Errorf("parse latest.json: %w", err)
 		return
 	}
-	if meta.BrowserDownloadURL == "" {
+	if strings.TrimSpace(meta.BrowserDownloadURL) == "" {
 		finishErr = errors.New("latest.json missing browser_download_url")
 		return
 	}
+	if err := validateArchiveURL(meta.BrowserDownloadURL); err != nil {
+		finishErr = fmt.Errorf("invalid archive download URL: %w", err)
+		return
+	}
 	dumpName = strings.TrimSpace(meta.Name)
-	remoteDigest := strings.ToLower(strings.TrimSpace(meta.Digest))
+	expectedSHA256, hasDigest, digestErr := parseArchiveSHA256Digest(meta.Digest)
+	if digestErr != nil {
+		finishErr = digestErr
+		return
+	}
+	if !hasDigest && isBuiltInArchiveMetaURL(metaURL) {
+		finishErr = errors.New("official/chinese archive latest.json missing required sha256 digest")
+		return
+	}
+	remoteDigest := ""
+	if hasDigest {
+		remoteDigest = "sha256:" + expectedSHA256
+	}
 
 	if !force {
 		a.mu.RLock()
@@ -470,6 +550,27 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		}
 	}
 
+	if !hasDigest {
+		if a.logger != nil {
+			a.logger.Warn("custom Bangumi archive source omitted sha256 digest; proceeding without checksum verification",
+				"meta_url", metaURL, "dump", dumpName)
+		}
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:     diagnostics.LevelWarn,
+			Component: "bangumi",
+			Stage:     "bangumi_archive",
+			Action:    "digest_missing_custom",
+			Detail:    "custom archive source did not provide sha256 digest",
+			Meta:      map[string]any{"dump": dumpName},
+		})
+	}
+
+	maxBytes := maxArchiveDownloadBytes
+	if maxBytes > 0 && meta.Size > maxBytes {
+		finishErr = fmt.Errorf("archive size %d exceeds limit %d bytes", meta.Size, maxBytes)
+		return
+	}
+
 	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
 		return
 	}
@@ -482,7 +583,9 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 	_ = os.Remove(zipTemp)
 	defer os.Remove(zipTemp)
 
-	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.BrowserDownloadURL, nil)
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	defer dlCancel()
+	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, meta.BrowserDownloadURL, nil)
 	if err != nil {
 		finishErr = err
 		return
@@ -498,26 +601,41 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		finishErr = fmt.Errorf("archive download returned HTTP %d", dlResp.StatusCode)
 		return
 	}
+	if maxBytes > 0 && dlResp.ContentLength > maxBytes {
+		dlResp.Body.Close()
+		finishErr = fmt.Errorf("archive content-length %d exceeds limit %d bytes", dlResp.ContentLength, maxBytes)
+		return
+	}
 	outFile, err := os.OpenFile(zipTemp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		dlResp.Body.Close()
 		finishErr = err
 		return
 	}
+	idleReader := netguard.NewIdleTimeoutReader(dlResp.Body, archiveDownloadIdleTimeout, dlCancel)
 	hasher := sha256.New()
 	buf := make([]byte, 256<<10)
 	var downloaded int64
 	for {
-		n, rErr := dlResp.Body.Read(buf)
+		n, rErr := idleReader.Read(buf)
 		if n > 0 {
+			downloaded += int64(n)
+			if maxBytes > 0 && downloaded > maxBytes {
+				_ = idleReader.Close()
+				_ = dlResp.Body.Close()
+				_ = outFile.Close()
+				_ = os.Remove(zipTemp)
+				finishErr = fmt.Errorf("archive download exceeded limit %d bytes", maxBytes)
+				return
+			}
 			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
-				outFile.Close()
-				dlResp.Body.Close()
+				_ = idleReader.Close()
+				_ = dlResp.Body.Close()
+				_ = outFile.Close()
 				finishErr = wErr
 				return
 			}
 			_, _ = hasher.Write(buf[:n])
-			downloaded += int64(n)
 			a.mu.Lock()
 			a.status.Downloaded = downloaded
 			a.mu.Unlock()
@@ -526,22 +644,24 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 			break
 		}
 		if rErr != nil {
-			outFile.Close()
-			dlResp.Body.Close()
+			_ = idleReader.Close()
+			_ = dlResp.Body.Close()
+			_ = outFile.Close()
 			finishErr = rErr
 			return
 		}
 	}
-	dlResp.Body.Close()
+	_ = idleReader.Close()
+	_ = dlResp.Body.Close()
 	if err := outFile.Close(); err != nil {
 		finishErr = err
 		return
 	}
 
-	if expectedHex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(meta.Digest)), "sha256:"); len(expectedHex) == 64 {
+	if hasDigest {
 		actualHex := hex.EncodeToString(hasher.Sum(nil))
-		if actualHex != expectedHex {
-			finishErr = fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedHex)
+		if actualHex != expectedSHA256 {
+			finishErr = fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedSHA256)
 			return
 		}
 	}
@@ -1089,6 +1209,11 @@ PRAGMA journal_mode = DELETE;
 	}
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = os.Remove(ftsStagingPath)
+		return errors.New("Bangumi archive index is closed")
+	}
 	a.ftsBuildGen++
 	if a.ftsCancel != nil {
 		a.ftsCancel()
@@ -1199,6 +1324,12 @@ func insertSubjectTerms(
 }
 
 func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
+	a.mu.RLock()
+	if a.closed {
+		a.mu.RUnlock()
+		return
+	}
+	a.mu.RUnlock()
 	if _, err := os.Stat(a.dbPath); err != nil {
 		return
 	}
@@ -1218,6 +1349,10 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	// Drain any active background companion FTS builder before opening a read-write
 	// connection to bangumi-archive.db so in-place schema upgrades never hit SQLITE_BUSY.
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
 	a.ftsBuildGen++
 	if a.ftsCancel != nil {
 		a.ftsCancel()
@@ -1252,7 +1387,13 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	}
 
 	if !hasNSFWCol || schemaVer != currentTermsSchemaVersion {
-		count, err := upgradeArchiveTerms(context.Background(), rwDB, !hasNSFWCol, schemaVer != currentTermsSchemaVersion)
+		count, err := upgradeArchiveTerms(context.Background(), rwDB, !hasNSFWCol, schemaVer != currentTermsSchemaVersion, schemaVer)
+		if err == nil {
+			a.mu.Lock()
+			a.primaryTitleOwners = nil
+			a.primaryTitleOwnersLoaded = false
+			a.mu.Unlock()
+		}
 		if a.logger != nil {
 			if err != nil {
 				a.logger.Warn("upgrade Bangumi offline index terms", "error", err)
@@ -1323,7 +1464,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, archiveTankobonCountKey, r
 	return tx.Commit()
 }
 
-func upgradeArchiveTerms(ctx context.Context, db *sql.DB, addNSFW, rebuild bool) (int, error) {
+func upgradeArchiveTerms(ctx context.Context, db *sql.DB, addNSFW, rebuild bool, prevSchemaVer string) (int, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -1354,6 +1495,98 @@ WHERE NOT (
   )
 )`
 	}
+
+	// Incremental v5 -> v6 Unicode repair path: scan non-child-tankobon subjects,
+	// filter only rows needing Unicode canonicalization, delete their old terms in a
+	// single pass via a temporary ID table, and re-insert only those affected rows.
+	if prevSchemaVer == "5" && !addNSFW {
+		rows, err := tx.QueryContext(ctx, termQuery)
+		if err != nil {
+			return 0, err
+		}
+		var dirty []termSource
+		for rows.Next() {
+			var item termSource
+			if err := rows.Scan(&item.id, &item.name, &item.nameCN, &item.aliasesJSON); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			needsRepair := cjk.NeedsUnicodeRepair(item.name) ||
+				cjk.NeedsUnicodeRepair(item.nameCN) ||
+				cjk.NeedsUnicodeRepair(item.aliasesJSON)
+			if !needsRepair && strings.Contains(item.aliasesJSON, `\u`) {
+				var aliases []database.AlternateTitle
+				if json.Unmarshal([]byte(item.aliasesJSON), &aliases) == nil {
+					for _, alt := range aliases {
+						if cjk.NeedsUnicodeRepair(alt.Title) {
+							needsRepair = true
+							break
+						}
+					}
+				}
+			}
+			if needsRepair {
+				dirty = append(dirty, item)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+		if len(dirty) > 0 {
+			if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE _repair_ids(id INTEGER PRIMARY KEY)`); err != nil {
+				return 0, err
+			}
+			insID, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO _repair_ids(id) VALUES(?)`)
+			if err != nil {
+				return 0, err
+			}
+			for _, src := range dirty {
+				if _, err := insID.ExecContext(ctx, src.id); err != nil {
+					insID.Close()
+					return 0, err
+				}
+			}
+			if err := insID.Close(); err != nil {
+				return 0, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM bgm_terms WHERE subject_id IN (SELECT id FROM _repair_ids)`); err != nil {
+				return 0, err
+			}
+			stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES(?,?,?)
+ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_primary, excluded.is_primary)`)
+			if err != nil {
+				return 0, err
+			}
+			for _, src := range dirty {
+				var aliases []database.AlternateTitle
+				if err := json.Unmarshal([]byte(src.aliasesJSON), &aliases); err != nil {
+					stmt.Close()
+					return 0, fmt.Errorf("decode aliases for subject %d: %w", src.id, err)
+				}
+				if err := insertSubjectTerms(ctx, stmt, src.id, src.nameCN, src.name, aliases); err != nil {
+					stmt.Close()
+					return 0, err
+				}
+			}
+			if err := stmt.Close(); err != nil {
+				return 0, err
+			}
+			if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS _repair_ids`); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO meta(key,value) VALUES('terms_schema_version',?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, currentTermsSchemaVersion); err != nil {
+			return 0, err
+		}
+		return len(dirty), tx.Commit()
+	}
+
 	rows, err := tx.QueryContext(ctx, termQuery)
 	if err != nil {
 		return 0, err
@@ -1404,10 +1637,22 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, currentTermsSchemaVersion)
 }
 
 func (a *ArchiveIndex) openExistingIfPresent() {
+	a.mu.RLock()
+	if a.closed {
+		a.mu.RUnlock()
+		return
+	}
+	a.mu.RUnlock()
 	if _, err := os.Stat(a.dbPath); err != nil {
 		return
 	}
 	a.upgradeExistingIndexIfNeeded()
+	a.mu.RLock()
+	if a.closed {
+		a.mu.RUnlock()
+		return
+	}
+	a.mu.RUnlock()
 	db, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		if a.logger != nil {
@@ -1452,6 +1697,11 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	}
 
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = db.Close()
+		return
+	}
 	if a.db != nil {
 		_ = a.db.Close()
 	}
@@ -2321,12 +2571,33 @@ func scanSubjectCandidateRowWithOwners(scanner interface{ Scan(...any) error }, 
 }
 
 func streamZipLines(ctx context.Context, zf *zip.File, fn func([]byte) error) error {
+	maxEntryBytes := maxArchiveZipEntryBytes
+	if maxEntryBytes > 0 && zf.UncompressedSize64 > uint64(maxEntryBytes) {
+		return fmt.Errorf("archive zip entry %q declared uncompressed size %d exceeds limit %d bytes",
+			zf.Name, zf.UncompressedSize64, maxEntryBytes)
+	}
 	rc, err := zf.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	reader := bufio.NewReaderSize(rc, 512<<10)
+	return streamBoundedLines(ctx, zf.Name, rc, maxEntryBytes, maxArchiveZipLineBytes, fn)
+}
+
+func streamBoundedLines(ctx context.Context, name string, src io.Reader, maxEntryBytes int64, maxLineBytes int, fn func([]byte) error) error {
+	var r io.Reader = src
+	var lr *io.LimitedReader
+	if maxEntryBytes > 0 {
+		lr = &io.LimitedReader{R: src, N: maxEntryBytes + 1}
+		r = lr
+	}
+
+	bufSize := 512 << 10
+	if maxLineBytes > 0 && bufSize > maxLineBytes {
+		bufSize = max(maxLineBytes, 64)
+	}
+	reader := bufio.NewReaderSize(r, bufSize)
+	var lineBuf []byte
 	lineCount := 0
 	for {
 		lineCount++
@@ -2335,18 +2606,39 @@ func streamZipLines(ctx context.Context, zf *zip.File, fn func([]byte) error) er
 				return err
 			}
 		}
-		line, err := reader.ReadBytes('\n')
-		line = bytes.TrimSpace(line)
+		lineBuf = lineBuf[:0]
+		var readErr error
+		for {
+			frag, err := reader.ReadSlice('\n')
+			if lr != nil && lr.N <= 0 {
+				return fmt.Errorf("archive zip entry %q decompressed size exceeds limit %d bytes", name, maxEntryBytes)
+			}
+			if len(frag) > 0 {
+				if maxLineBytes > 0 && len(lineBuf)+len(frag) > maxLineBytes {
+					return fmt.Errorf("archive zip entry %q line %d exceeds limit %d bytes", name, lineCount, maxLineBytes)
+				}
+				lineBuf = append(lineBuf, frag...)
+			}
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			readErr = err
+			break
+		}
+		if lr != nil && lr.N <= 0 {
+			return fmt.Errorf("archive zip entry %q decompressed size exceeds limit %d bytes", name, maxEntryBytes)
+		}
+		line := bytes.TrimSpace(lineBuf)
 		if len(line) > 0 {
 			if callErr := fn(line); callErr != nil {
 				return callErr
 			}
 		}
-		if err == io.EOF {
+		if readErr == io.EOF {
 			return nil
 		}
-		if err != nil {
-			return err
+		if readErr != nil {
+			return readErr
 		}
 	}
 }

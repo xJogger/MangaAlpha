@@ -263,13 +263,21 @@ func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryCon
 	// Author cross-check bonus / penalty
 	authorMatched := false
 	distinctAuthorCount := 0
+	sameScriptAuthorConflict := false
 	if len(query.Authors) > 0 && len(cand.Authors) > 0 {
+		effQueryAuthors := make([]string, 0, len(query.Authors))
 		for _, qa := range query.Authors {
 			qak := NormalizeMatchKey(qa)
 			if len([]rune(qak)) < 2 || qak == matchedQueryKey {
 				continue
 			}
+			qaSimp := strings.TrimSpace(ToSimplified(qa))
+			strippedQAK := NormalizeMatchKey(editionRe.ReplaceAllString(qaSimp, " "))
+			if strippedQAK != "" && strippedQAK == matchedQueryKey {
+				continue
+			}
 			distinctAuthorCount++
+			effQueryAuthors = append(effQueryAuthors, qa)
 			for _, ca := range cand.Authors {
 				if authorsMatch(qa, ca.Name) {
 					authorMatched = true
@@ -283,9 +291,16 @@ func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryCon
 		if authorMatched {
 			score += 0.14
 			b.AuthorDelta = 0.14
-		} else if distinctAuthorCount > 0 && bestTitleScore < 0.86 {
-			score -= 0.08
-			b.AuthorDelta = -0.08
+		} else if distinctAuthorCount > 0 {
+			candAuthorNames := make([]string, 0, len(cand.Authors))
+			for _, ca := range cand.Authors {
+				candAuthorNames = append(candAuthorNames, ca.Name)
+			}
+			sameScriptAuthorConflict = AuthorsSameScriptConflict(effQueryAuthors, candAuthorNames)
+			if sameScriptAuthorConflict || bestTitleScore < 0.86 {
+				score -= 0.08
+				b.AuthorDelta = -0.08
+			}
 		}
 	}
 
@@ -372,8 +387,166 @@ func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryCon
 		}
 	}
 
+	if sameScriptAuthorConflict {
+		score = min(score, 0.65)
+	}
+
 	b.Final = score
 	return score, b
+}
+
+// AuthorScript classifies the primary writing system of a creator name.
+type AuthorScript int
+
+const (
+	AuthorScriptUnknown AuthorScript = iota
+	AuthorScriptHan
+	AuthorScriptKana
+	AuthorScriptLatin
+	AuthorScriptHangul
+	AuthorScriptMixed
+)
+
+// DetectAuthorScript classifies the dominant writing system of a creator name
+// after CJK/Unicode canonicalization.
+func DetectAuthorScript(name string) AuthorScript {
+	s := strings.TrimSpace(ToSimplified(name))
+	if s == "" {
+		return AuthorScriptUnknown
+	}
+	var han, kana, latin, hangul int
+	for _, r := range s {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			han++
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Latin, r):
+			latin++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		}
+	}
+	kinds := 0
+	if han > 0 {
+		kinds++
+	}
+	if kana > 0 {
+		kinds++
+	}
+	if latin > 0 {
+		kinds++
+	}
+	if hangul > 0 {
+		kinds++
+	}
+	switch {
+	case kinds == 0:
+		return AuthorScriptUnknown
+	case kinds == 1:
+		switch {
+		case han > 0:
+			return AuthorScriptHan
+		case kana > 0:
+			return AuthorScriptKana
+		case latin > 0:
+			return AuthorScriptLatin
+		default:
+			return AuthorScriptHangul
+		}
+	default:
+		return AuthorScriptMixed
+	}
+}
+
+func filterRealCreators(raws []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(raws))
+	add := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		k := NormalizeMatchKey(tok)
+		if len([]rune(k)) < 2 || seen[k] {
+			return
+		}
+		simp := strings.TrimSpace(ToSimplified(tok))
+		if matchPublisher(tok) != "" ||
+			matchPublisher(simp) != "" ||
+			nonCreatorCreditRe.MatchString(simp) ||
+			isNoiseBracket(tok) ||
+			releaseCreditNoiseRe.MatchString(simp) ||
+			ambiguousScanlators[strings.ToLower(simp)] {
+			return
+		}
+		seen[k] = true
+		out = append(out, tok)
+	}
+	for _, r := range raws {
+		parts := splitAuthorsToken(r)
+		if len(parts) > 0 {
+			for _, p := range parts {
+				add(p)
+			}
+		} else {
+			add(r)
+		}
+	}
+	return out
+}
+
+// AuthorsSameScriptConflict reports whether two creator lists both contain real
+// human creators that fail to match and belong to the same directly comparable
+// script (Han vs Han, Hangul vs Hangul, or Latin/Kana vs same script with
+// PhoneticSkeletonF1 < 0.55). Publishers and non-creator credits are filtered
+// out, and cross-script pairs (e.g. Romaji vs Kana/Han, Han vs Kana+Han) never
+// trigger a conflict.
+func AuthorsSameScriptConflict(queryAuthors, candAuthors []string) bool {
+	qReal := filterRealCreators(queryAuthors)
+	cReal := filterRealCreators(candAuthors)
+	if len(qReal) == 0 || len(cReal) == 0 {
+		return false
+	}
+	for _, qa := range qReal {
+		for _, ca := range cReal {
+			if authorsMatch(qa, ca) {
+				return false
+			}
+		}
+	}
+	for _, qa := range qReal {
+		sq := DetectAuthorScript(qa)
+		for _, ca := range cReal {
+			sc := DetectAuthorScript(ca)
+			if sq != sc && PhoneticSkeletonF1(qa, ca) >= 0.55 {
+				return false
+			}
+		}
+	}
+	for _, qa := range qReal {
+		sq := DetectAuthorScript(qa)
+		if sq != AuthorScriptHan && sq != AuthorScriptKana && sq != AuthorScriptLatin && sq != AuthorScriptHangul {
+			continue
+		}
+		hasSameScript := false
+		hasPhoneticNear := false
+		for _, ca := range cReal {
+			sc := DetectAuthorScript(ca)
+			if sc != sq {
+				continue
+			}
+			hasSameScript = true
+			if (sq == AuthorScriptLatin || sq == AuthorScriptKana) && PhoneticSkeletonF1(qa, ca) >= 0.55 {
+				hasPhoneticNear = true
+				break
+			}
+		}
+		if hasSameScript && !hasPhoneticNear {
+			return true
+		}
+	}
+	return false
 }
 
 func round3(value float64) float64 {

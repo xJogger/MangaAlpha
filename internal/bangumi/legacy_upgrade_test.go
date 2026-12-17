@@ -3,7 +3,9 @@ package bangumi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,12 +51,14 @@ DELETE FROM bgm_subject_relations`},
 			if err != nil {
 				t.Fatal(err)
 			}
+			dumpSum := sha256.Sum256(dump)
+			dumpDigest := "sha256:" + hex.EncodeToString(dumpSum[:])
 			if tc.name != "new installation" {
 				index, err := NewArchiveIndex(dir, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := index.ImportFromZipFile(ctx, dumpPath, "fixture.zip", "2025-01-01T00:00:00Z"); err != nil {
+				if err := index.ImportFromZipFileWithDigest(ctx, dumpPath, "fixture.zip", "2025-01-01T00:00:00Z", dumpDigest); err != nil {
 					t.Fatal(err)
 				}
 				if err := index.Close(); err != nil {
@@ -88,7 +92,9 @@ DELETE FROM bgm_subject_relations`},
 						}
 						payload, _ = json.Marshal(latestDumpMeta{
 							Name: "fixture.zip", CreatedAt: "2025-01-01T00:00:00Z",
-							BrowserDownloadURL: "https://archive.example/dump.zip", Size: int64(len(dump)),
+							BrowserDownloadURL: "https://archive.example/dump.zip",
+							Digest:             dumpDigest,
+							Size:               int64(len(dump)),
 						})
 					case "/dump.zip":
 						downloadCalls.Add(1)

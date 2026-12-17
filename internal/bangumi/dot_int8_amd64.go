@@ -49,7 +49,7 @@ func init() {
 	// Runtime CPUID feature detection prevents SIGILL on non-AVX2 x86_64 CPUs
 	// (e.g. Intel Celeron N5095 Jasper Lake which supports SSSE3/SSE4.2 but not AVX2).
 	switch {
-	case cpu.X86.HasAVX2:
+	case cpu.X86.HasAVX2 && cpu.X86.HasSSSE3:
 		dotInt8Kernel = dotInt8AVX2
 	case cpu.X86.HasSSSE3:
 		dotInt8Kernel = dotInt8SSSE3

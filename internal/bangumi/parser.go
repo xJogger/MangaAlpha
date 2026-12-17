@@ -681,17 +681,39 @@ func stripUnclosedTail(s string) string {
 		case '[', '【', '(', '（':
 			open = append(open, bracket{offset, closers[r]})
 		case ']', '】', ')', '）':
-			if n := len(open); n > 0 && r == open[n-1].close {
-				open = open[:n-1]
+			for i := len(open) - 1; i >= 0; i-- {
+				if open[i].close == r {
+					open = open[:i]
+					break
+				}
 			}
 		}
 	}
-	if len(open) > 0 {
-		if title := strings.TrimSpace(s[:open[0].offset]); title != "" {
-			return title
+	for _, b := range open {
+		if !hasCloserFollowedByContent(s[b.offset:]) {
+			if title := strings.TrimSpace(s[:b.offset]); title != "" {
+				return title
+			}
 		}
 	}
 	return s
+}
+
+func hasCloserFollowedByContent(tail string) bool {
+	seenCloser := false
+	for _, r := range tail {
+		if seenCloser {
+			if !unicode.IsSpace(r) {
+				return true
+			}
+			continue
+		}
+		switch r {
+		case ']', '】', ')', '）':
+			seenCloser = true
+		}
+	}
+	return false
 }
 
 func cleanTitleSurface(s string) string {
