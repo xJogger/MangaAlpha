@@ -1461,29 +1461,52 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		t.Fatal("internal/database/union_regroup.go moveUnionRegroupState must migrate kobo_device_dismissed_items (§5.11)")
 	}
 
-	// 2. §5.12 Self-updater 3-tier discovery isolation & zero Windows system proxy reading:
+	// 2. §5.12 Self-updater 3-tier discovery isolation, zero-PII UA & zero Windows system proxy reading:
 	updaterSrc := readRel("internal/updater/updater.go")
 	for _, want := range []string{
 		`DefaultMirrorLatestURL        = "https://malpha.cc/releases/latest.json"`,
 		`func isAllowedMirrorURL(`,
 		`func isAllowedUpdateURL(`,
+		`func (s *Service) userAgent() string`,
+		`func releaseTagAPIURL(`,
 	} {
 		if !strings.Contains(updaterSrc, want) {
 			t.Fatalf("internal/updater/updater.go missing §5.12 contract %q", want)
 		}
 	}
-	for _, forbidden := range []string{"golang.org/x/sys/windows/registry", "Internet Settings", "WinHttpGetIEProxyConfigForCurrentUser", "ProxyFromEnvironment"} {
+	for _, forbidden := range []string{"golang.org/x/sys/windows/registry", "Internet Settings", "WinHttpGetIEProxyConfigForCurrentUser", "ProxyFromEnvironment", "MangaAlpha-Updater/"} {
 		if strings.Contains(updaterSrc, forbidden) {
-			t.Fatalf("internal/updater/updater.go must not read OS/env system proxy via %q (§5.12)", forbidden)
+			t.Fatalf("internal/updater/updater.go must not contain forbidden pattern %q (§5.12)", forbidden)
 		}
 	}
-	// Ensure malpha.cc is never added into isAllowedUpdateURL download host whitelist.
+	// Ensure malpha.cc is never added into allowedUpdateHosts or isAllowedUpdateURL download host whitelist.
 	fset := token.NewFileSet()
 	updAST, err := parser.ParseFile(fset, filepath.Join(repoRoot, "internal", "updater", "updater.go"), updaterSrc, 0)
 	if err != nil {
 		t.Fatalf("parse updater.go: %v", err)
 	}
 	for _, decl := range updAST.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, name := range vs.Names {
+					if name.Name != "allowedUpdateHosts" {
+						continue
+					}
+					start := fset.Position(vs.Pos()).Offset
+					end := fset.Position(vs.End()).Offset
+					if start >= 0 && end > start && end <= len(updaterSrc) {
+						if strings.Contains(strings.ToLower(updaterSrc[start:end]), "malpha.cc") {
+							t.Fatal("allowedUpdateHosts must never whitelist malpha.cc for binary/checksum downloads (§5.12)")
+						}
+					}
+				}
+			}
+			continue
+		}
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != "isAllowedUpdateURL" || fn.Body == nil {
 			continue
