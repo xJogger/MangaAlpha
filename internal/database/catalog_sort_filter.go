@@ -228,7 +228,7 @@ func buildSeriesMultiOrderSpec(sorts []string, search, userID string) seriesMult
 		case "booksmetadata.releasedate", "metadata.releasedate", "releasedate":
 			needSM = true
 			needSBM = true
-			addCol(`NULLIF(COALESCE(NULLIF(sbm.release_date,''), NULLIF(sm.release_date,'')), '')`, dir, true)
+			addCol(`COALESCE(norm_release_date(sbm.release_date), norm_release_date(sm.release_date))`, dir, true)
 		case "bookscount":
 			addCol("s.books_count", dir, false)
 		case "bgmrank":
@@ -321,7 +321,7 @@ func buildBookMultiOrderSpec(sorts []string, search, userID, progMode string) bo
 			orderParts = append(orderParts, "b.name COLLATE NOCASE "+dir)
 		case "metadata.releasedate", "releasedate", "booksmetadata.releasedate":
 			needBM = true
-			orderParts = append(orderParts, `NULLIF(bm_sort.release_date, '') `+dir+` NULLS LAST`)
+			orderParts = append(orderParts, `norm_release_date(bm_sort.release_date) `+dir+` NULLS LAST`)
 		case "filesize", "size", "sizebytes":
 			orderParts = append(orderParts, "b.size "+dir)
 		case "createddate":
@@ -462,19 +462,19 @@ func compileReadDateFilterLeaf(target, op, val, userID string) (string, []any, b
 		}
 		switch op {
 		case "after":
-			return "(" + tsExpr + " > ?)", []any{userID, norm}, true
+			return "(" + tsExpr + " > strftime('%Y-%m-%dT%H:%M:%fZ', ?))", []any{userID, norm}, true
 		case "before":
-			return "(" + tsExpr + " < ?)", []any{userID, norm}, true
+			return "(" + tsExpr + " < strftime('%Y-%m-%dT%H:%M:%fZ', ?))", []any{userID, norm}, true
 		case "is":
 			if dateOnly {
 				return "(substr(" + tsExpr + ", 1, 10) = ?)", []any{userID, val}, true
 			}
-			return "(" + tsExpr + " = ?)", []any{userID, norm}, true
+			return "(" + tsExpr + " = strftime('%Y-%m-%dT%H:%M:%fZ', ?))", []any{userID, norm}, true
 		case "isnot":
 			if dateOnly {
 				return "(COALESCE(substr(" + tsExpr + ", 1, 10), '') <> ?)", []any{userID, val}, true
 			}
-			return "(COALESCE(" + tsExpr + ", '') <> ?)", []any{userID, norm}, true
+			return "(COALESCE(" + tsExpr + ", '') <> strftime('%Y-%m-%dT%H:%M:%fZ', ?))", []any{userID, norm}, true
 		}
 	}
 	return "0", nil, true
@@ -492,8 +492,78 @@ func normalizeReadDateSQLValue(raw string) (normalized string, dateOnly bool, ok
 	}
 	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
 		if parsed, err := time.Parse(layout, raw); err == nil {
-			return parsed.UTC().Format("2006-01-02T15:04:05.000Z"), false, true
+			return parsed.UTC().Format(time.RFC3339Nano), false, true
 		}
 	}
 	return "", false, false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeReleaseDate parses YYYY, YYYY-M, YYYY-M-D, YYYY/M/D, and RFC3339 date
+// strings into canonical YYYY-MM-DD format. Empty or unparseable inputs return ("", false).
+func normalizeReleaseDate(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed.Format("2006-01-02"), true
+		}
+	}
+	sep := "-"
+	if strings.Contains(s, "/") {
+		if strings.Contains(s, "-") {
+			return "", false
+		}
+		sep = "/"
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) < 1 || len(parts) > 3 {
+		return "", false
+	}
+	if len(parts[0]) != 4 || !isAllASCIIDigits(parts[0]) {
+		return "", false
+	}
+	year, err := strconv.Atoi(parts[0])
+	if err != nil || year < 1 || year > 9999 {
+		return "", false
+	}
+	month, day := 1, 1
+	if len(parts) >= 2 {
+		if len(parts[1]) == 0 || len(parts[1]) > 2 || !isAllASCIIDigits(parts[1]) {
+			return "", false
+		}
+		m, err := strconv.Atoi(parts[1])
+		if err != nil || m < 1 || m > 12 {
+			return "", false
+		}
+		month = m
+	}
+	if len(parts) == 3 {
+		if len(parts[2]) == 0 || len(parts[2]) > 2 || !isAllASCIIDigits(parts[2]) {
+			return "", false
+		}
+		d, err := strconv.Atoi(parts[2])
+		if err != nil || d < 1 || d > 31 {
+			return "", false
+		}
+		day = d
+	}
+	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
+		return "", false
+	}
+	return dt.Format("2006-01-02"), true
 }

@@ -875,6 +875,96 @@ func normalizeKoboDismissedRefs(items []KoboDismissedItemRef) []KoboDismissedIte
 	return out
 }
 
+// ResolveKoboDeletableComic resolves a comic book ID that a Kobo device is attempting
+// to delete from the device. Unlike BookByID, it bypasses libraries.enabled=1, user
+// show_nsfw, and personal HiddenLibraries so deleting a book while a library is
+// temporarily disabled/hidden or NSFW view is toggled off still records a dismissal and
+// prevents zombie resurrection on future syncs.
+//
+// Fail-closed authorization requires either:
+//  1. (scope.AllowsLibrary(targetLibID) && (!isNSFW || scope.AllowNSFW)), OR
+//  2. (deviceID, 'comic', targetBookID) (or mapped rawBookID) already exists in
+//     kobo_device_entitlements for this user's device.
+func (s *Store) ResolveKoboDeletableComic(ctx context.Context, deviceID, rawBookID string) (string, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	rawBookID = strings.TrimSpace(rawBookID)
+	if deviceID == "" || rawBookID == "" {
+		return "", sql.ErrNoRows
+	}
+	userID := UserIDFromContext(ctx)
+	scope, scoped := UserScopeFromContext(ctx)
+	if scoped && scope.UserID != userID {
+		return "", sql.ErrNoRows
+	}
+
+	var devExists bool
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM kobo_devices WHERE id=? AND user_id=?)`,
+		deviceID, userID,
+	).Scan(&devExists); err != nil {
+		return "", err
+	}
+	if !devExists {
+		return "", sql.ErrNoRows
+	}
+
+	var (
+		targetBookID string
+		targetLibID  string
+		isNSFW       int
+		isMember     int
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT b.id, b.library_id,
+       COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=b.series_id), 0),
+       EXISTS(SELECT 1 FROM union_layers ul WHERE ul.member_library_id=b.library_id)
+FROM books b
+WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
+	if err != nil {
+		return "", err
+	}
+
+	// Physical member libraries are hidden behind their owning union library on Kobo sync.
+	// Map via union_book_sources without requiring the union library to be enabled=1.
+	if isMember != 0 {
+		var unionBookID, unionLibID string
+		var unionNSFW int
+		uErr := s.db.QueryRowContext(ctx, `
+SELECT ub.id, ub.library_id,
+       COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=ub.series_id), 0)
+FROM union_book_sources ubs
+JOIN books ub ON ub.id=ubs.union_book_id
+WHERE ubs.source_book_id=?
+ORDER BY ub.id ASC
+LIMIT 1`, rawBookID).Scan(&unionBookID, &unionLibID, &unionNSFW)
+		if uErr == nil && unionBookID != "" {
+			targetBookID = unionBookID
+			targetLibID = unionLibID
+			isNSFW = unionNSFW
+		} else if uErr != nil && !errors.Is(uErr, sql.ErrNoRows) {
+			return "", uErr
+		}
+	}
+
+	if !scoped || (scope.AllowsLibrary(targetLibID) && (isNSFW == 0 || scope.AllowNSFW)) {
+		return targetBookID, nil
+	}
+
+	var entitled bool
+	err = s.db.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1 FROM kobo_device_entitlements e
+  WHERE e.device_id=? AND e.item_type='comic' AND (e.item_id=? OR e.item_id=?)
+)`, deviceID, targetBookID, rawBookID).Scan(&entitled)
+	if err != nil {
+		return "", err
+	}
+	if entitled {
+		return targetBookID, nil
+	}
+	return "", sql.ErrNoRows
+}
+
 // DismissKoboDeviceItems records per-device removals initiated from a Kobo e-reader
 // without mutating kobo_device_entitlements so CommitKoboSyncWithFormatVersion stays
 // the single sync writer.

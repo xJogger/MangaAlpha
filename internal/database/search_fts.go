@@ -20,7 +20,7 @@ const (
 	searchFTSBooksVersionKey  = "search_fts_books_version"
 	searchFTSSeriesAnchorKey  = "search_fts_series_anchor"
 	searchFTSBooksAnchorKey   = "search_fts_books_anchor"
-	currentSearchFTSVersion   = "v3"
+	currentSearchFTSVersion   = "v4"
 
 	searchFTSSeriesBatchSize = 2000
 	searchFTSBooksBatchSize  = 5000
@@ -62,6 +62,19 @@ func registerCJKSQLFunctions() {
 					return int64(1), nil
 				}
 				return int64(0), nil
+			},
+		)
+		_ = sqlite.RegisterDeterministicScalarFunction(
+			"norm_release_date",
+			1,
+			func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+				if len(args) == 0 || args[0] == nil {
+					return nil, nil
+				}
+				if norm, ok := normalizeReleaseDate(driverValueToString(args[0])); ok {
+					return norm, nil
+				}
+				return nil, nil
 			},
 		)
 	})

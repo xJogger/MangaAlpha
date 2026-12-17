@@ -283,11 +283,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if principal.Method == "session" && principal.Refreshed && principal.RawSession != "" {
 			s.setSessionCookies(w, r, principal.RawSession, true)
 		}
-		// Self-heal expired X-Auth-Token when HTTP Basic fallback succeeded on Komga API paths.
+		// Self-heal expired X-Auth-Token when HTTP Basic fallback succeeded on non-media Komga API paths.
 		if principal.Method == "basic" && principal.StaleAuthToken &&
 			(strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/")) &&
-			p != "/api/v2/users/me" && p != "/api/v1/users/me" {
-			_, _ = s.issueBasicSessionToken(w, r, principal, false)
+			p != "/api/v2/users/me" && p != "/api/v1/users/me" &&
+			!isKomgaMediaPath(p) {
+			if _, err := s.issueBasicSessionToken(w, r, principal, false); err != nil {
+				if errors.Is(err, database.ErrInvalidCredentials) {
+					writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication is no longer valid.")
+					return
+				}
+			}
 		}
 		r = r.WithContext(withPrincipalContext(r.Context(), principal))
 		next.ServeHTTP(w, r)
@@ -523,6 +529,20 @@ func isStaticReaderAssetPath(p string) bool {
 	return strings.HasSuffix(lower, ".png") ||
 		strings.HasSuffix(lower, ".svg") ||
 		strings.HasSuffix(lower, ".ico")
+}
+
+func isKomgaMediaPath(p string) bool {
+	trimmed := strings.TrimRight(p, "/")
+	if strings.HasSuffix(trimmed, "/thumbnail") || strings.HasSuffix(trimmed, "/file") || strings.HasSuffix(trimmed, "/raw") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "/api/v1/books/") {
+		rest := strings.TrimPrefix(trimmed, "/api/v1/books/")
+		if _, afterPages, ok := strings.Cut(rest, "/pages/"); ok && afterPages != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isBrowserUIXHR(r *http.Request) bool {

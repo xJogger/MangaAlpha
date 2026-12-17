@@ -1088,3 +1088,127 @@ INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at
 		t.Fatalf("after DeleteLibrary(union) dismissed = %+v, want physical books preserved and union row removed", got)
 	}
 }
+
+func TestResolveKoboDeletableComicBypassesSoftHidesAndEnforcesFailClosed(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "kobo-resolve-del.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+
+	if _, err := store.ClaimAdmin(ctx, "owner", "AdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "lib-disabled", Name: "Disabled", RootCID: "r-dis", Enabled: false},
+		{ID: "lib-hidden", Name: "Hidden", RootCID: "r-hid", Enabled: true},
+		{ID: "lib-nsfw", Name: "NSFW", RootCID: "r-nsfw", Enabled: true},
+		{ID: "lib-unauth", Name: "Unauth", RootCID: "r-unauth", Enabled: true},
+		{ID: "lib-phys-m", Name: "PhysMember", RootCID: "r-pm", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertCatalogSeries(t, store, "lib-disabled", "s-dis", "Disabled Work", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib-hidden", "s-hid", "Hidden Work", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib-nsfw", "s-nsfw", "Adult Work", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib-unauth", "s-unauth", "Secret Work", []catalogBookTime{{}})
+	insertCatalogSeries(t, store, "lib-phys-m", "s-pm", "Union Work", []catalogBookTime{{}})
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,is_nsfw,updated_at) VALUES('s-nsfw',1,'2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create union library over lib-phys-m, then disable the union library to verify
+	// union mapping does not require union.enabled=1.
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "UnionDel", true, []string{"lib-phys-m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unionBookID string
+	if err := store.DB().QueryRowContext(ctx,
+		`SELECT union_book_id FROM union_book_sources WHERE source_book_id='s-pm-book-a'`,
+	).Scan(&unionBookID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id=?`, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := store.CreateUser(ctx, CreateUserInput{
+		Username:          "reader",
+		Password:          "ReaderPass123!",
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib-disabled", "lib-hidden", "lib-nsfw", unionLib.ID},
+		AllowNSFW:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserHiddenLibraries(ctx, reader.ID, []string{"lib-hidden"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reload reader with show_nsfw=false (allow_nsfw=true) and hidden library.
+	readerReloaded, err := store.UserByID(ctx, reader.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerScope := readerReloaded.Scope()
+	readerScope.ShowNSFW = false
+	readerCtx := WithUserScope(ctx, readerScope)
+
+	dev, err := store.CreateKoboDevice(readerCtx, "Reader Kobo", "hash-reader-del", "rd...")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disabled library, personal HiddenLibraries, and ShowNSFW=false (with AllowNSFW=true) all resolve.
+	for _, bookID := range []string{"s-dis-book-a", "s-hid-book-a", "s-nsfw-book-a"} {
+		gotID, err := store.ResolveKoboDeletableComic(readerCtx, dev.ID, bookID)
+		if err != nil || gotID != bookID {
+			t.Fatalf("ResolveKoboDeletableComic(%s) = (%q, %v), want (%q, nil)", bookID, gotID, err, bookID)
+		}
+	}
+
+	// 2. Physical member source_book_id maps to union_book_id even while union library is disabled=0.
+	gotUnion, err := store.ResolveKoboDeletableComic(readerCtx, dev.ID, "s-pm-book-a")
+	if err != nil || gotUnion != unionBookID {
+		t.Fatalf("ResolveKoboDeletableComic(physical member) = (%q, %v), want (%q, nil)", gotUnion, err, unionBookID)
+	}
+
+	// 3. Unauthorized library without entitlement fails closed (sql.ErrNoRows).
+	if gotID, err := store.ResolveKoboDeletableComic(readerCtx, dev.ID, "s-unauth-book-a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unauthorized comic without entitlement = (%q, %v), want ErrNoRows", gotID, err)
+	}
+
+	// 4. NSFW comic for user with AllowNSFW=false without entitlement fails closed (sql.ErrNoRows).
+	noNSFWScope := readerScope
+	noNSFWScope.AllowNSFW = false
+	noNSFWCtx := WithUserScope(ctx, noNSFWScope)
+	if gotID, err := store.ResolveKoboDeletableComic(noNSFWCtx, dev.ID, "s-nsfw-book-a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("NSFW comic for AllowNSFW=false without entitlement = (%q, %v), want ErrNoRows", gotID, err)
+	}
+
+	// 5. Once previously entitled on this device, both unauthorized library and AllowNSFW=false resolve cleanly!
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO kobo_device_entitlements(device_id,item_type,item_id,revision,is_removed,updated_at) VALUES
+(?,'comic','s-unauth-book-a','h1',0,100),
+(?,'comic','s-nsfw-book-a','h2',1,100)`, dev.ID, dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if gotID, err := store.ResolveKoboDeletableComic(readerCtx, dev.ID, "s-unauth-book-a"); err != nil || gotID != "s-unauth-book-a" {
+		t.Fatalf("entitled unauthorized comic = (%q, %v), want s-unauth-book-a", gotID, err)
+	}
+	if gotID, err := store.ResolveKoboDeletableComic(noNSFWCtx, dev.ID, "s-nsfw-book-a"); err != nil || gotID != "s-nsfw-book-a" {
+		t.Fatalf("entitled NSFW comic with AllowNSFW=false = (%q, %v), want s-nsfw-book-a", gotID, err)
+	}
+
+	// 6. Cross-user deviceID fails closed (sql.ErrNoRows).
+	ownerCtx := WithUserScope(ctx, User{ID: PrimaryAdminUserID, Role: RoleAdmin, AllLibraries: true, AllowNSFW: true}.Scope())
+	if gotID, err := store.ResolveKoboDeletableComic(ownerCtx, dev.ID, "s-dis-book-a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("cross-user deviceID = (%q, %v), want ErrNoRows", gotID, err)
+	}
+}

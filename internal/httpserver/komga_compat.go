@@ -107,6 +107,10 @@ func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case principal.Method == "basic":
 			if _, err := s.issueBasicSessionToken(w, r, principal, explicitKomgaRememberMe(r)); err != nil {
+				if errors.Is(err, database.ErrInvalidCredentials) {
+					writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication is no longer valid.")
+					return
+				}
 				s.writeDBError(w, r, err)
 				return
 			}

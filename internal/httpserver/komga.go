@@ -478,6 +478,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		SeriesID:           seriesID,
 		DirectSeriesAccess: seriesID != "",
 		OneShot:            filters.OneShot,
+		Filter:             filters.Filter,
 		Empty:              filters.Empty,
 		Page:               page,
 		Size:               size,
@@ -1032,7 +1033,11 @@ func (s *Server) writeKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 	}
 	etag := `"` + pageDigest(data) + variant + `"`
 	writePrivateAuthVary(w, r, principal)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if len(w.Header().Values("Set-Cookie")) > 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
 	w.Header().Set("ETag", etag)
 	if matchesETag(r, etag, false) {
 		w.WriteHeader(http.StatusNotModified)
@@ -1131,7 +1136,10 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 
 	cacheControl := "private, no-cache"
 	// An NSFW-enabled account can lose permission while its credentials stay the same.
-	if uid != "" && q.Get("v") != "" && !showNSFW {
+	// Never pair Set-Cookie with max-age caching on cover responses.
+	if len(w.Header().Values("Set-Cookie")) > 0 {
+		cacheControl = "private, no-store"
+	} else if uid != "" && q.Get("v") != "" && !showNSFW {
 		cacheControl = "private, max-age=86400, must-revalidate"
 	}
 	w.Header().Set("Cache-Control", cacheControl)

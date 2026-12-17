@@ -561,3 +561,91 @@ VALUES(?,?,0,0,?)`, sid, fmt.Sprintf("Title %d", i+1), now)
 		t.Fatalf("no-op RefreshUnionLibrary bumped shelf_revision.catalog by %d, want 0", delta)
 	}
 }
+
+func TestUnionScopedMigrationCollectionAndReadListMinPositionCompaction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+	for _, lib := range []string{"sc-a", "sc-b", "sc-other"} {
+		r1aLibrary(t, store, lib, true)
+	}
+	now := "2026-01-01T00:00:00Z"
+	r1aExec(t, store, `INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('sc_sa','sc-a','ca','Shared','RootA/Shared',1,?,?,'scan'),
+('sc_sb','sc-b','cb','Shared','RootB/Shared',1,?,?,'scan'),
+('sc_so1','sc-other','co1','Other1','Other1',1,?,?,'scan'),
+('sc_so2','sc-other','co2','Other2','Other2',1,?,?,'scan')`, now, now, now, now, now, now, now, now)
+	r1aExec(t, store, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('sc_ba','sc_sa','sc-a','fa','ca','','Vol 01.cbz',100,1,?,?,'scan'),
+('sc_bb','sc_sb','sc-b','fb','cb','','Vol 01.cbz',100,1,?,?,'scan'),
+('sc_bo1','sc_so1','sc-other','fo1','co1','','Vol 01.cbz',100,1,?,?,'scan'),
+('sc_bo2','sc_so2','sc-other','fo2','co2','','Vol 01.cbz',100,1,?,?,'scan')`, now, now, now, now, now, now, now, now)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "ScopedCompactUnion", true, []string{"sc-a", "sc-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeries := id.Series(union.ID, "Shared")
+	uBook := id.Book(union.ID, "Shared\x00Vol 01.cbz")
+
+	r1aExec(t, store, `INSERT INTO collections(id,user_id,name,ordered,created_at,updated_at) VALUES('sc_col','admin','ScopedCol',1,?,?)`, now, now)
+	r1aExec(t, store, `INSERT INTO collection_series(collection_id,series_id,position) VALUES
+('sc_col','sc_so1',0),
+('sc_col','sc_sb',1),
+('sc_col','sc_so2',2),
+('sc_col','sc_sa',4),
+('sc_col',?,7)`, uSeries)
+
+	r1aExec(t, store, `INSERT INTO readlists(id,user_id,name,summary,ordered,created_at,updated_at) VALUES('sc_rl','admin','ScopedRL','',1,?,?)`, now, now)
+	r1aExec(t, store, `INSERT INTO readlist_books(readlist_id,book_id,position) VALUES
+('sc_rl','sc_bo1',0),
+('sc_rl','sc_bb',1),
+('sc_rl','sc_bo2',2),
+('sc_rl','sc_ba',4),
+('sc_rl',?,7)`, uBook)
+
+	res, err := store.RefreshUnionSeriesKeys(ctx, union.ID, []string{"Shared"})
+	if err != nil || res.FellBackToFull {
+		t.Fatalf("RefreshUnionSeriesKeys: res=%+v err=%v", res, err)
+	}
+
+	colRows, err := store.DB().QueryContext(ctx, `SELECT series_id, position FROM collection_series WHERE collection_id='sc_col' ORDER BY position ASC, series_id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer colRows.Close()
+	var colIDs []string
+	var colPos []int
+	for colRows.Next() {
+		var sid string
+		var p int
+		if err := colRows.Scan(&sid, &p); err != nil {
+			t.Fatal(err)
+		}
+		colIDs = append(colIDs, sid)
+		colPos = append(colPos, p)
+	}
+	if !slices.Equal(colIDs, []string{"sc_so1", uSeries, "sc_so2"}) || !slices.Equal(colPos, []int{0, 1, 2}) {
+		t.Fatalf("scoped collection_series = ids:%v pos:%v, want [sc_so1 %s sc_so2] [0 1 2]", colIDs, colPos, uSeries)
+	}
+
+	rlRows, err := store.DB().QueryContext(ctx, `SELECT book_id, position FROM readlist_books WHERE readlist_id='sc_rl' ORDER BY position ASC, book_id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rlRows.Close()
+	var rlIDs []string
+	var rlPos []int
+	for rlRows.Next() {
+		var bid string
+		var p int
+		if err := rlRows.Scan(&bid, &p); err != nil {
+			t.Fatal(err)
+		}
+		rlIDs = append(rlIDs, bid)
+		rlPos = append(rlPos, p)
+	}
+	if !slices.Equal(rlIDs, []string{"sc_bo1", uBook, "sc_bo2"}) || !slices.Equal(rlPos, []int{0, 1, 2}) {
+		t.Fatalf("scoped readlist_books = ids:%v pos:%v, want [sc_bo1 %s sc_bo2] [0 1 2]", rlIDs, rlPos, uBook)
+	}
+}

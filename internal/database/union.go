@@ -3298,36 +3298,34 @@ func migrateCollectionsAndReadListsTx(ctx context.Context, tx *sql.Tx, unionLibr
 		return 0, 0, err
 	}
 	if hasCol != 0 {
-		resColIns, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO collection_series(collection_id,series_id,position)
-SELECT cs.collection_id, uss.union_series_id, cs.position
-FROM collection_series cs
-CROSS JOIN union_series_sources uss ON uss.source_series_id=cs.series_id
-CROSS JOIN series us ON us.id=uss.union_series_id AND us.library_id=?`, unionLibraryID)
+		affectedCols, err := queryAffectedCollectionIDsForUnionTx(ctx, tx, unionLibraryID)
 		if err != nil {
 			return 0, 0, err
 		}
-		migCol, _ = resColIns.RowsAffected()
-		needColDelete := migCol > 0
-		if !needColDelete {
-			var hasSourceCol int
-			if err := tx.QueryRowContext(ctx, `
-SELECT EXISTS(
-  SELECT 1 FROM collection_series cs
-  CROSS JOIN union_series_sources uss ON uss.source_series_id=cs.series_id
-  CROSS JOIN series us ON us.id=uss.union_series_id AND us.library_id=?
-)`, unionLibraryID).Scan(&hasSourceCol); err != nil {
+		if len(affectedCols) > 0 {
+			resColIns, err := tx.ExecContext(ctx, `
+INSERT INTO collection_series(collection_id,series_id,position)
+SELECT cs.collection_id, uss.union_series_id, MIN(cs.position)
+FROM collection_series cs
+CROSS JOIN union_series_sources uss ON uss.source_series_id=cs.series_id
+CROSS JOIN series us ON us.id=uss.union_series_id AND us.library_id=?
+GROUP BY cs.collection_id, uss.union_series_id
+ON CONFLICT(collection_id,series_id) DO UPDATE SET
+  position=excluded.position
+WHERE excluded.position < collection_series.position`, unionLibraryID)
+			if err != nil {
 				return 0, 0, err
 			}
-			needColDelete = hasSourceCol != 0
-		}
-		if needColDelete {
+			migCol, _ = resColIns.RowsAffected()
 			if _, err := tx.ExecContext(ctx, `
 DELETE FROM collection_series
 WHERE series_id IN (
   SELECT uss.source_series_id FROM union_series_sources uss
   JOIN series us ON us.id=uss.union_series_id AND us.library_id=?
 )`, unionLibraryID); err != nil {
+				return 0, 0, err
+			}
+			if err := compactCollectionPositionsTx(ctx, tx, affectedCols); err != nil {
 				return 0, 0, err
 			}
 		}
@@ -3338,36 +3336,34 @@ WHERE series_id IN (
 		return 0, 0, err
 	}
 	if hasRL != 0 {
-		resRLIns, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO readlist_books(readlist_id,book_id,position)
-SELECT rb.readlist_id, ubs.union_book_id, rb.position
-FROM readlist_books rb
-CROSS JOIN union_book_sources ubs ON ubs.source_book_id=rb.book_id
-CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?`, unionLibraryID)
+		affectedRLs, err := queryAffectedReadListIDsForUnionTx(ctx, tx, unionLibraryID)
 		if err != nil {
 			return 0, 0, err
 		}
-		migRL, _ = resRLIns.RowsAffected()
-		needRLDelete := migRL > 0
-		if !needRLDelete {
-			var hasSourceRL int
-			if err := tx.QueryRowContext(ctx, `
-SELECT EXISTS(
-  SELECT 1 FROM readlist_books rb
-  CROSS JOIN union_book_sources ubs ON ubs.source_book_id=rb.book_id
-  CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
-)`, unionLibraryID).Scan(&hasSourceRL); err != nil {
+		if len(affectedRLs) > 0 {
+			resRLIns, err := tx.ExecContext(ctx, `
+INSERT INTO readlist_books(readlist_id,book_id,position)
+SELECT rb.readlist_id, ubs.union_book_id, MIN(rb.position)
+FROM readlist_books rb
+CROSS JOIN union_book_sources ubs ON ubs.source_book_id=rb.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+GROUP BY rb.readlist_id, ubs.union_book_id
+ON CONFLICT(readlist_id,book_id) DO UPDATE SET
+  position=excluded.position
+WHERE excluded.position < readlist_books.position`, unionLibraryID)
+			if err != nil {
 				return 0, 0, err
 			}
-			needRLDelete = hasSourceRL != 0
-		}
-		if needRLDelete {
+			migRL, _ = resRLIns.RowsAffected()
 			if _, err := tx.ExecContext(ctx, `
 DELETE FROM readlist_books
 WHERE book_id IN (
   SELECT ubs.source_book_id FROM union_book_sources ubs
   JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
 )`, unionLibraryID); err != nil {
+				return 0, 0, err
+			}
+			if err := compactReadListPositionsTx(ctx, tx, affectedRLs); err != nil {
 				return 0, 0, err
 			}
 		}
@@ -3422,12 +3418,186 @@ WHERE item_type='comic' AND item_id IN (
 	return int(migCol), int(migRL), nil
 }
 
+func queryAffectedCollectionIDsForUnionTx(ctx context.Context, tx *sql.Tx, unionLibraryID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT cs.collection_id
+FROM collection_series cs
+CROSS JOIN union_series_sources uss ON uss.source_series_id=cs.series_id
+CROSS JOIN series us ON us.id=uss.union_series_id AND us.library_id=?
+ORDER BY cs.collection_id ASC`, unionLibraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func queryAffectedReadListIDsForUnionTx(ctx context.Context, tx *sql.Tx, unionLibraryID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT rb.readlist_id
+FROM readlist_books rb
+CROSS JOIN union_book_sources ubs ON ubs.source_book_id=rb.book_id
+CROSS JOIN books ub ON ub.id=ubs.union_book_id AND ub.library_id=?
+ORDER BY rb.readlist_id ASC`, unionLibraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func compactCollectionPositionsTx(ctx context.Context, tx *sql.Tx, collectionIDs []string) error {
+	unique := cleanStringSliceCaseSensitive(collectionIDs)
+	if len(unique) == 0 {
+		return nil
+	}
+	slices.Sort(unique)
+	type rowItem struct {
+		seriesID string
+		pos      int
+	}
+	byCol := make(map[string][]rowItem, len(unique))
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx, `
+SELECT collection_id, series_id, position
+FROM collection_series
+WHERE collection_id IN `+Placeholders(len(chunk))+`
+ORDER BY collection_id ASC, position ASC, series_id ASC`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var colID, sid string
+			var pos int
+			if err := rows.Scan(&colID, &sid, &pos); err != nil {
+				rows.Close()
+				return err
+			}
+			byCol[colID] = append(byCol[colID], rowItem{seriesID: sid, pos: pos})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	var stmt *sql.Stmt
+	defer func() {
+		if stmt != nil {
+			stmt.Close()
+		}
+	}()
+	for _, colID := range unique {
+		for newPos, item := range byCol[colID] {
+			if item.pos == newPos {
+				continue
+			}
+			if stmt == nil {
+				var err error
+				stmt, err = tx.PrepareContext(ctx, `UPDATE collection_series SET position=? WHERE collection_id=? AND series_id=?`)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := stmt.ExecContext(ctx, newPos, colID, item.seriesID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compactReadListPositionsTx(ctx context.Context, tx *sql.Tx, readListIDs []string) error {
+	unique := cleanStringSliceCaseSensitive(readListIDs)
+	if len(unique) == 0 {
+		return nil
+	}
+	slices.Sort(unique)
+	type rowItem struct {
+		bookID string
+		pos    int
+	}
+	byRL := make(map[string][]rowItem, len(unique))
+	for _, chunk := range chunkStrings(unique, sqlInChunkSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx, `
+SELECT readlist_id, book_id, position
+FROM readlist_books
+WHERE readlist_id IN `+Placeholders(len(chunk))+`
+ORDER BY readlist_id ASC, position ASC, book_id ASC`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var rlID, bid string
+			var pos int
+			if err := rows.Scan(&rlID, &bid, &pos); err != nil {
+				rows.Close()
+				return err
+			}
+			byRL[rlID] = append(byRL[rlID], rowItem{bookID: bid, pos: pos})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	var stmt *sql.Stmt
+	defer func() {
+		if stmt != nil {
+			stmt.Close()
+		}
+	}()
+	for _, rlID := range unique {
+		for newPos, item := range byRL[rlID] {
+			if item.pos == newPos {
+				continue
+			}
+			if stmt == nil {
+				var err error
+				stmt, err = tx.PrepareContext(ctx, `UPDATE readlist_books SET position=? WHERE readlist_id=? AND book_id=?`)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := stmt.ExecContext(ctx, newPos, rlID, item.bookID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // UnionBookSourceBooks resolves ordered physical replica Books (highest priority first)
 // backing a materialized union book, plus their source metadata for UI display.
 func (s *Store) UnionBookSourceBooks(ctx context.Context, unionBookID string) ([]Book, []UnionBookSource, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
- b.file_created_at,b.file_modified_at,b.number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
+ b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
  b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,
  ubs.priority,l.name,l.provider_type,coalesce(w.name,''),ubs.source_size
 FROM union_book_sources ubs
@@ -4786,6 +4956,54 @@ func derefInt64Ptr(p *int64) int64 {
 	return *p
 }
 
+// selectUnionWritebackTargets applies the §4.4 three-branch owner library permission filter
+// when writing union-level entries back to physical sources:
+//  1. If the owner has direct access to at least one departing/target physical library,
+//     expand ONLY to those authorized physical targets.
+//  2. Else if the owner has access to the union library and no direct access to any mapped
+//     physical source library (standard union-only grant), preserve lossless writeback to
+//     all existing target physical items.
+//  3. Otherwise skip unauthorized physical sources.
+func selectUnionWritebackTargets(
+	ownerID, unionItemID string,
+	dsts, mapped []string,
+	libByItem map[string]string,
+	perms ownerLibraryPermissions,
+) []string {
+	var authorizedTargets []string
+	for _, dstID := range dsts {
+		if dstID != "" && perms.allows(ownerID, libByItem[dstID]) {
+			authorizedTargets = append(authorizedTargets, dstID)
+		}
+	}
+	if len(authorizedTargets) > 0 {
+		return authorizedTargets
+	}
+	if perms.allows(ownerID, libByItem[unionItemID]) {
+		hasAnyDirectSourcePerm := false
+		allSrcs := mapped
+		if len(allSrcs) == 0 {
+			allSrcs = dsts
+		}
+		for _, srcID := range allSrcs {
+			if perms.allows(ownerID, libByItem[srcID]) {
+				hasAnyDirectSourcePerm = true
+				break
+			}
+		}
+		if !hasAnyDirectSourcePerm {
+			var fallback []string
+			for _, dstID := range dsts {
+				if dstID != "" && libByItem[dstID] != "" {
+					fallback = append(fallback, dstID)
+				}
+			}
+			return fallback
+		}
+	}
+	return nil
+}
+
 func writebackUnionBookMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst map[string][]string, allMapped map[string][]string, deletingBooks map[string]struct{}) error {
 	if len(unionToDst) == 0 {
 		return nil
@@ -4795,6 +5013,62 @@ func writebackUnionBookMappingsTx(ctx context.Context, tx *sql.Tx, unionToDst ma
 		unionIDs = append(unionIDs, uid)
 	}
 	slices.Sort(unionIDs)
+
+	var libByBook map[string]string
+	ensureLibByBook := func() (map[string]string, error) {
+		if libByBook != nil {
+			return libByBook, nil
+		}
+		bookIDSet := make(map[string]struct{}, len(unionIDs)*2)
+		allBookIDs := make([]string, 0, len(unionIDs)*2)
+		for _, uid := range unionIDs {
+			if _, dup := bookIDSet[uid]; !dup {
+				bookIDSet[uid] = struct{}{}
+				allBookIDs = append(allBookIDs, uid)
+			}
+			for _, dstID := range unionToDst[uid] {
+				if _, dup := bookIDSet[dstID]; !dup {
+					bookIDSet[dstID] = struct{}{}
+					allBookIDs = append(allBookIDs, dstID)
+				}
+			}
+			for _, srcID := range allMapped[uid] {
+				if _, dup := bookIDSet[srcID]; !dup {
+					bookIDSet[srcID] = struct{}{}
+					allBookIDs = append(allBookIDs, srcID)
+				}
+			}
+		}
+		slices.Sort(allBookIDs)
+		loaded := make(map[string]string, len(allBookIDs))
+		for _, chunk := range chunkStrings(allBookIDs, sqlInChunkSize) {
+			args := make([]any, len(chunk))
+			for i, bid := range chunk {
+				args[i] = bid
+			}
+			rows, err := tx.QueryContext(ctx,
+				`SELECT id, library_id FROM books WHERE id IN `+Placeholders(len(chunk)),
+				args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var bid, lid string
+				if err := rows.Scan(&bid, &lid); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				loaded[bid] = lid
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rows.Close()
+		}
+		libByBook = loaded
+		return libByBook, nil
+	}
 
 	// 1. ReadLists (readlist_books) with owner library permission filtering
 	//    and deterministic contiguous position compaction.
@@ -4845,53 +5119,9 @@ WHERE rb.book_id IN `+Placeholders(len(chunk)), args...)
 			if err != nil {
 				return err
 			}
-
-			bookIDSet := make(map[string]struct{}, len(unionIDs)*2)
-			allBookIDs := make([]string, 0, len(unionIDs)*2)
-			for _, uid := range unionIDs {
-				if _, dup := bookIDSet[uid]; !dup {
-					bookIDSet[uid] = struct{}{}
-					allBookIDs = append(allBookIDs, uid)
-				}
-				for _, dstID := range unionToDst[uid] {
-					if _, dup := bookIDSet[dstID]; !dup {
-						bookIDSet[dstID] = struct{}{}
-						allBookIDs = append(allBookIDs, dstID)
-					}
-				}
-				for _, srcID := range allMapped[uid] {
-					if _, dup := bookIDSet[srcID]; !dup {
-						bookIDSet[srcID] = struct{}{}
-						allBookIDs = append(allBookIDs, srcID)
-					}
-				}
-			}
-			slices.Sort(allBookIDs)
-			libByBook := make(map[string]string, len(allBookIDs))
-			for _, chunk := range chunkStrings(allBookIDs, sqlInChunkSize) {
-				args := make([]any, len(chunk))
-				for i, bid := range chunk {
-					args[i] = bid
-				}
-				rows, err := tx.QueryContext(ctx,
-					`SELECT id, library_id FROM books WHERE id IN `+Placeholders(len(chunk)),
-					args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var bid, lid string
-					if err := rows.Scan(&bid, &lid); err != nil {
-						rows.Close()
-						return err
-					}
-					libByBook[bid] = lid
-				}
-				if err := rows.Err(); err != nil {
-					rows.Close()
-					return err
-				}
-				rows.Close()
+			bookLibs, err := ensureLibByBook()
+			if err != nil {
+				return err
 			}
 
 			type rlItemRow struct {
@@ -4958,38 +5188,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 						appendUnique(item.bookID)
 					}
 					if dsts, ok := unionToDst[item.bookID]; ok {
-						var authorizedTargets []string
-						for _, dstID := range dsts {
-							if perms.allows(ownerID, libByBook[dstID]) {
-								authorizedTargets = append(authorizedTargets, dstID)
-							}
-						}
-						var targets []string
-						if len(authorizedTargets) > 0 {
-							targets = authorizedTargets
-						} else if perms.allows(ownerID, libByBook[item.bookID]) {
-							hasAnyDirectSourcePerm := false
-							mapped := allMapped[item.bookID]
-							if len(mapped) == 0 {
-								mapped = dsts
-							}
-							for _, srcID := range mapped {
-								if perms.allows(ownerID, libByBook[srcID]) {
-									hasAnyDirectSourcePerm = true
-									break
-								}
-							}
-							if !hasAnyDirectSourcePerm {
-								// Standard union-only grant: preserve lossless writeback on both
-								// union deletion and departing layer removal so readlist entries
-								// survive staggered disassembly until physical library access is granted.
-								for _, dstID := range dsts {
-									if libByBook[dstID] != "" {
-										targets = append(targets, dstID)
-									}
-								}
-							}
-						}
+						targets := selectUnionWritebackTargets(ownerID, item.bookID, dsts, allMapped[item.bookID], bookLibs, perms)
 						for _, dstID := range targets {
 							expandedAny = true
 							appendUnique(dstID)
@@ -5013,7 +5212,8 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 		}
 	}
 
-	// 1b. Kobo dismissed items (kobo_device_dismissed_items) writeback to departing/physical sources.
+	// 1b. Kobo dismissed items (kobo_device_dismissed_items) writeback to departing/physical sources
+	//     reusing the §4.4 three-branch owner library permission filter via kobo_devices.user_id.
 	var hasDismissed int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
 		return err
@@ -5021,6 +5221,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 	if hasDismissed != 0 {
 		type dismissedRow struct {
 			deviceID    string
+			ownerID     string
 			unionBookID string
 			dismissedAt int64
 		}
@@ -5033,15 +5234,16 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 				args[i] = uid
 			}
 			rows, err := tx.QueryContext(ctx, `
-SELECT device_id, item_id, dismissed_at
-FROM kobo_device_dismissed_items
-WHERE item_type='comic' AND item_id IN `+Placeholders(len(chunk)), args...)
+SELECT dm.device_id, d.user_id, dm.item_id, dm.dismissed_at
+FROM kobo_device_dismissed_items dm
+JOIN kobo_devices d ON d.id=dm.device_id
+WHERE dm.item_type='comic' AND dm.item_id IN `+Placeholders(len(chunk)), args...)
 			if err != nil {
 				return err
 			}
 			for rows.Next() {
 				var row dismissedRow
-				if err := rows.Scan(&row.deviceID, &row.unionBookID, &row.dismissedAt); err != nil {
+				if err := rows.Scan(&row.deviceID, &row.ownerID, &row.unionBookID, &row.dismissedAt); err != nil {
 					rows.Close()
 					return err
 				}
@@ -5060,6 +5262,18 @@ WHERE item_type='comic' AND item_id IN `+Placeholders(len(chunk)), args...)
 			rows.Close()
 		}
 		if len(dismissedRows) > 0 {
+			ownerIDs := make([]string, 0, len(dismissedRows))
+			for _, row := range dismissedRows {
+				ownerIDs = append(ownerIDs, row.ownerID)
+			}
+			dismissedPerms, err := loadOwnerLibraryPermissionsTx(ctx, tx, ownerIDs)
+			if err != nil {
+				return err
+			}
+			bookLibs, err := ensureLibByBook()
+			if err != nil {
+				return err
+			}
 			stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at)
 VALUES(?,'comic',?,?)
@@ -5070,7 +5284,8 @@ ON CONFLICT(device_id,item_type,item_id) DO UPDATE SET
 				return err
 			}
 			for _, row := range dismissedRows {
-				for _, dstID := range unionToDst[row.unionBookID] {
+				targets := selectUnionWritebackTargets(row.ownerID, row.unionBookID, unionToDst[row.unionBookID], allMapped[row.unionBookID], bookLibs, dismissedPerms)
+				for _, dstID := range targets {
 					if dstID == "" {
 						continue
 					}

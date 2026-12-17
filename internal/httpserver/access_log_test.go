@@ -219,13 +219,20 @@ func TestV451HTTPStatusDiagnosticsExemptionsAndRedaction(t *testing.T) {
 	do(http.MethodGet, "/api/v1/series/SecretSeriesName123")
 
 	// Unmatched 404/405 paths:
-	// - /api/v1/* normalizes digits, UUID, long hex, non-static segments; keeps lowercase action words.
+	// - /api/v1/* & /api/v2/* normalize digits, UUID, long hex, and any segment NOT in
+	//   knownKomgaAPISegments to {id}/{seg} (preventing lowercase username leakage and preserving
+	//   60s throttle cardinality).
 	// - /kobo/* redacts to /kobo/{token}.
 	// - /opds/* stays <unmatched>.
 	do(http.MethodGet, "/api/v1/books/12345/SecretMangaTitle/550e8400-e29b-41d4-a716-446655440000/deadbeef1234/unknown-action")
 	do(http.MethodPost, "/api/v2/users/98765/PrivateName/check")
 	do(http.MethodGet, "/kobo/superSecretKoboToken/v1/private-endpoint")
 	do(http.MethodGet, "/opds/v1.2/SecretOpdsTitle/99")
+	// Distinct lowercase usernames/paths under /api/v2/users/* must all collapse to /api/v2/users/{seg}/{seg}
+	// and be coalesced into ONE throttled http_status event within the 60s window!
+	do(http.MethodGet, "/api/v2/users/alice/profile")
+	do(http.MethodGet, "/api/v2/users/bob/secret-tab")
+	do(http.MethodGet, "/api/v2/users/charlie/other-action")
 
 	events := rec.Recent(50)
 	var httpEvents []diagnostics.Event
@@ -234,8 +241,8 @@ func TestV451HTTPStatusDiagnosticsExemptionsAndRedaction(t *testing.T) {
 			httpEvents = append(httpEvents, ev)
 		}
 	}
-	if len(httpEvents) != 7 {
-		t.Fatalf("expected 7 http_status events (throttled duplicate /bad-req), got %d: %+v", len(httpEvents), httpEvents)
+	if len(httpEvents) != 8 {
+		t.Fatalf("expected 8 http_status events (throttled duplicate /bad-req and collapsed lowercase usernames), got %d: %+v", len(httpEvents), httpEvents)
 	}
 	wantRoutes := []struct {
 		level  string
@@ -245,10 +252,11 @@ func TestV451HTTPStatusDiagnosticsExemptionsAndRedaction(t *testing.T) {
 		{diagnostics.LevelWarn, 400, "/api/v1/bad-req"},
 		{diagnostics.LevelError, 502, "/api/v1/boom"},
 		{diagnostics.LevelWarn, 404, "/api/v1/series/{seriesID}"},
-		{diagnostics.LevelWarn, 404, "/api/v1/books/{id}/{seg}/{id}/{id}/unknown-action"},
-		{diagnostics.LevelWarn, 404, "/api/v2/users/{id}/{seg}/check"},
+		{diagnostics.LevelWarn, 404, "/api/v1/books/{id}/{seg}/{id}/{id}/{seg}"},
+		{diagnostics.LevelWarn, 404, "/api/v2/users/{id}/{seg}/{seg}"},
 		{diagnostics.LevelWarn, 404, "/kobo/{token}"},
 		{diagnostics.LevelWarn, 404, "<unmatched>"},
+		{diagnostics.LevelWarn, 404, "/api/v2/users/{seg}/{seg}"},
 	}
 	for i, want := range wantRoutes {
 		got := httpEvents[i]
@@ -258,7 +266,12 @@ func TestV451HTTPStatusDiagnosticsExemptionsAndRedaction(t *testing.T) {
 		}
 	}
 	exported := rec.ExportText(50)
-	for _, secret := range []string{"SecretSeriesName123", "SecretMangaTitle", "PrivateName", "superSecretKoboToken", "private-endpoint", "SecretOpdsTitle", "550e8400", "deadbeef1234"} {
+	for _, secret := range []string{
+		"SecretSeriesName123", "SecretMangaTitle", "PrivateName",
+		"superSecretKoboToken", "private-endpoint", "SecretOpdsTitle",
+		"550e8400", "deadbeef1234",
+		"unknown-action", "alice", "bob", "charlie", "secret-tab", "other-action",
+	} {
 		if strings.Contains(exported, secret) {
 			t.Fatalf("http_status diagnostics leaked %q:\n%s", secret, exported)
 		}

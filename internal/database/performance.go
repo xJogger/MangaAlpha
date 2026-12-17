@@ -368,7 +368,7 @@ func (s *Store) ArchiveIndexStatsBySeries(
 ) (map[string]ArchiveIndexStats, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT z.book_id,z.version,z.page_count,z.index_duration_ns,z.updated_at,
- b.name,b.number_sort,b.series_id,b.library_id
+ b.name,b.effective_number_sort,b.series_id,b.library_id
 FROM books b
 CROSS JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?`, seriesID)

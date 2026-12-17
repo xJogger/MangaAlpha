@@ -1061,29 +1061,94 @@ func isLongHexSegment(s string) bool {
 	return true
 }
 
-func isStaticLowerActionSegment(s string) bool {
-	if len(s) == 0 || len(s) > 32 {
-		return false
-	}
-	if s[0] == '-' || s[len(s)-1] == '-' {
-		return false
-	}
-	prevHyphen := false
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b == '-' {
-			if prevHyphen {
-				return false
-			}
-			prevHyphen = true
-			continue
-		}
-		if b < 'a' || b > 'z' {
-			return false
-		}
-		prevHyphen = false
-	}
-	return true
+// knownKomgaAPISegments is a strict static allowlist of known Komga v1/v2 REST path words.
+// Any other unmatched segment (including lowercase usernames or titles) is redacted to {seg}
+// to prevent privacy leakage and preserve 60s diagnostic throttle cardinality.
+var knownKomgaAPISegments = map[string]struct{}{
+	"age-ratings":             {},
+	"alphabetical-groups":     {},
+	"analyze":                 {},
+	"announcements":           {},
+	"api-keys":                {},
+	"authentication-activity": {},
+	"authors":                 {},
+	"bangumi":                 {},
+	"batch-append":            {},
+	"beacon":                  {},
+	"book":                    {},
+	"books":                   {},
+	"capabilities":            {},
+	"claim":                   {},
+	"client-settings":         {},
+	"collections":             {},
+	"duplicate-pages":         {},
+	"duplicates":              {},
+	"eink":                    {},
+	"empty-trash":             {},
+	"events":                  {},
+	"families":                {},
+	"file":                    {},
+	"filesystem":              {},
+	"fonts":                   {},
+	"genres":                  {},
+	"global":                  {},
+	"history":                 {},
+	"import":                  {},
+	"languages":               {},
+	"latest":                  {},
+	"libraries":               {},
+	"list":                    {},
+	"load-status":             {},
+	"login":                   {},
+	"logout":                  {},
+	"lookup":                  {},
+	"manifest":                {},
+	"match":                   {},
+	"me":                      {},
+	"metadata":                {},
+	"names":                   {},
+	"new":                     {},
+	"next":                    {},
+	"oauth2":                  {},
+	"ondeck":                  {},
+	"pages":                   {},
+	"password":                {},
+	"positions":               {},
+	"previous":                {},
+	"probe":                   {},
+	"progression":             {},
+	"providers":               {},
+	"publishers":              {},
+	"raw":                     {},
+	"read-progress":           {},
+	"readlists":               {},
+	"referential":             {},
+	"refresh":                 {},
+	"release-dates":           {},
+	"releases":                {},
+	"resource":                {},
+	"resources":               {},
+	"roles":                   {},
+	"scan":                    {},
+	"series":                  {},
+	"server":                  {},
+	"set-cookie":              {},
+	"settings":                {},
+	"sharing-labels":          {},
+	"sse":                     {},
+	"syncpoints":              {},
+	"tachiyomi":               {},
+	"tags":                    {},
+	"tasks":                   {},
+	"thumbnail":               {},
+	"thumbnails":              {},
+	"transient-books":         {},
+	"unavailable":             {},
+	"updated":                 {},
+	"user":                    {},
+	"users":                   {},
+	"v1":                      {},
+	"v2":                      {},
 }
 
 func sanitizeUnmatchedKomgaAPIPath(rawPath string) string {
@@ -1113,10 +1178,12 @@ func sanitizeUnmatchedKomgaAPIPath(rawPath string) string {
 		switch {
 		case isAllDigits(seg) || isUUIDSegment(seg) || isLongHexSegment(seg):
 			out = append(out, "{id}")
-		case isStaticLowerActionSegment(seg):
-			out = append(out, seg)
 		default:
-			out = append(out, "{seg}")
+			if _, ok := knownKomgaAPISegments[seg]; ok {
+				out = append(out, seg)
+			} else {
+				out = append(out, "{seg}")
+			}
 		}
 	}
 	res := base + "/" + strings.Join(out, "/")

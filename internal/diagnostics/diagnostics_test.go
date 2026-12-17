@@ -1030,3 +1030,48 @@ func TestNormalizeEventPreservesInotifyEnospcCorrelationAndWatchMeta(t *testing.
 		t.Fatalf("expected unlisted libraryId stripped from Meta, got %+v", ev.Meta)
 	}
 }
+
+func TestConciseSelfUpdateAndUpdateDownloadMetaAndKeep(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "ready_to_restart",
+		Detail:    "verified v4.5.2 ready",
+		Meta: map[string]any{
+			"targetVersion": "v4.5.2",
+			"layout":        "symlink_current",
+			"backupDb":      true,
+			"unlistedKey":   "drop-me",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "update_download",
+		Action:    "verified",
+		Detail:    "downloaded and verified asset",
+	})
+
+	events := rec.Recent(10)
+	if len(events) != 2 {
+		t.Fatalf("expected concise mode to keep both self_update and update_download Info events, got %d: %+v", len(events), events)
+	}
+	if events[0].Stage != "self_update" ||
+		events[0].Meta["targetVersion"] != "v4.5.2" ||
+		events[0].Meta["layout"] != "symlink_current" ||
+		events[0].Meta["backupDb"] != true {
+		t.Fatalf("self_update event meta not preserved: %+v", events[0])
+	}
+	if _, leaked := events[0].Meta["unlistedKey"]; leaked {
+		t.Fatalf("unlistedKey must be stripped from Meta: %+v", events[0].Meta)
+	}
+	if events[1].Stage != "update_download" {
+		t.Fatalf("expected second event stage=update_download, got %+v", events[1])
+	}
+}

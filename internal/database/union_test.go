@@ -1380,3 +1380,137 @@ VALUES('s_phys','phys','s_phys','GuardWork','phys/GuardWork',3,'2026-01-01T00:00
 		t.Fatalf("uBookNew stale tombstone was not cleared: count=%d err=%v", newTomb, err)
 	}
 }
+
+func TestUnionFullMigrationCollectionAndReadListMinPositionCompaction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+	for _, lib := range []string{"lay-a", "lay-b", "other-lib"} {
+		r1aLibrary(t, store, lib, true)
+	}
+	now := "2026-01-01T00:00:00Z"
+	r1aExec(t, store, `INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('s_a','lay-a','c_a','Shared','RootA/Shared',1,?,?,'scan'),
+('s_b','lay-b','c_b','Shared','RootB/Shared',1,?,?,'scan'),
+('s_o1','other-lib','c_o1','Other1','Other1',1,?,?,'scan'),
+('s_o2','other-lib','c_o2','Other2','Other2',1,?,?,'scan'),
+('s_o3','other-lib','c_o3','Other3','Other3',1,?,?,'scan')`, now, now, now, now, now, now, now, now, now, now)
+	r1aExec(t, store, `INSERT INTO books(id,series_id,library_id,file_id,parent_cid,pick_code,name,size,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('b_a','s_a','lay-a','f_a','c_a','','Vol 01.cbz',100,1,?,?,'scan'),
+('b_b','s_b','lay-b','f_b','c_b','','Vol 01.cbz',100,1,?,?,'scan'),
+('b_o1','s_o1','other-lib','f_o1','c_o1','','Vol 01.cbz',100,1,?,?,'scan'),
+('b_o2','s_o2','other-lib','f_o2','c_o2','','Vol 01.cbz',100,1,?,?,'scan'),
+('b_o3','s_o3','other-lib','f_o3','c_o3','','Vol 01.cbz',100,1,?,?,'scan')`, now, now, now, now, now, now, now, now, now, now)
+
+	// Put both duplicate sources (s_b at pos 1, s_a at pos 3) interleaved with other series.
+	// Also create an untouched collection with gapped positions (10, 20) to verify only affected collections compact.
+	r1aExec(t, store, `INSERT INTO collections(id,user_id,name,ordered,created_at,updated_at) VALUES
+('col_aff','admin','Affected',1,?,?),
+('col_unt','admin','Untouched',1,?,?)`, now, now, now, now)
+	r1aExec(t, store, `INSERT INTO collection_series(collection_id,series_id,position) VALUES
+('col_aff','s_o1',0),
+('col_aff','s_b',1),
+('col_aff','s_o2',2),
+('col_aff','s_a',3),
+('col_aff','s_o3',4),
+('col_unt','s_o1',10),
+('col_unt','s_o2',20)`)
+
+	r1aExec(t, store, `INSERT INTO readlists(id,user_id,name,summary,ordered,created_at,updated_at) VALUES
+('rl_aff','admin','AffectedRL','',1,?,?),
+('rl_unt','admin','UntouchedRL','',1,?,?)`, now, now, now, now)
+	r1aExec(t, store, `INSERT INTO readlist_books(readlist_id,book_id,position) VALUES
+('rl_aff','b_o1',0),
+('rl_aff','b_b',1),
+('rl_aff','b_o2',2),
+('rl_aff','b_a',3),
+('rl_aff','b_o3',4),
+('rl_unt','b_o1',10),
+('rl_unt','b_o2',20)`)
+
+	union, _, err := store.CreateUnionLibrary(ctx, "CompactUnion", true, []string{"lay-a", "lay-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uSeries := id.Series(union.ID, "Shared")
+	uBook := id.Book(union.ID, "Shared\x00Vol 01.cbz")
+
+	readCol := func(colID string) ([]string, []int) {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx, `SELECT series_id, position FROM collection_series WHERE collection_id=? ORDER BY position ASC, series_id ASC`, colID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		var pos []int
+		for rows.Next() {
+			var sid string
+			var p int
+			if err := rows.Scan(&sid, &p); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, sid)
+			pos = append(pos, p)
+		}
+		return ids, pos
+	}
+	readRL := func(rlID string) ([]string, []int) {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx, `SELECT book_id, position FROM readlist_books WHERE readlist_id=? ORDER BY position ASC, book_id ASC`, rlID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		var pos []int
+		for rows.Next() {
+			var bid string
+			var p int
+			if err := rows.Scan(&bid, &p); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, bid)
+			pos = append(pos, p)
+		}
+		return ids, pos
+	}
+
+	gotColIDs, gotColPos := readCol("col_aff")
+	if !slices.Equal(gotColIDs, []string{"s_o1", uSeries, "s_o2", "s_o3"}) || !slices.Equal(gotColPos, []int{0, 1, 2, 3}) {
+		t.Fatalf("col_aff after full migration = ids:%v pos:%v, want [s_o1 %s s_o2 s_o3] [0 1 2 3]", gotColIDs, gotColPos, uSeries)
+	}
+	_, untColPos := readCol("col_unt")
+	if !slices.Equal(untColPos, []int{10, 20}) {
+		t.Fatalf("unaffected col_unt positions mutated to %v, want [10 20]", untColPos)
+	}
+
+	gotRLIDs, gotRLPos := readRL("rl_aff")
+	if !slices.Equal(gotRLIDs, []string{"b_o1", uBook, "b_o2", "b_o3"}) || !slices.Equal(gotRLPos, []int{0, 1, 2, 3}) {
+		t.Fatalf("rl_aff after full migration = ids:%v pos:%v, want [b_o1 %s b_o2 b_o3] [0 1 2 3]", gotRLIDs, gotRLPos, uBook)
+	}
+	_, untRLPos := readRL("rl_unt")
+	if !slices.Equal(untRLPos, []int{10, 20}) {
+		t.Fatalf("unaffected rl_unt positions mutated to %v, want [10 20]", untRLPos)
+	}
+
+	// Pre-existing union item at higher position (5) must lower to MIN(existing, source) = 0 on re-migration.
+	r1aExec(t, store, `UPDATE collection_series SET position=5 WHERE collection_id='col_aff' AND series_id=?`, uSeries)
+	r1aExec(t, store, `INSERT INTO collection_series(collection_id,series_id,position) VALUES('col_aff','s_a',0)`)
+	r1aExec(t, store, `UPDATE readlist_books SET position=5 WHERE readlist_id='rl_aff' AND book_id=?`, uBook)
+	r1aExec(t, store, `INSERT INTO readlist_books(readlist_id,book_id,position) VALUES('rl_aff','b_a',0)`)
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatal(err)
+	}
+	gotColIDs, gotColPos = readCol("col_aff")
+	if gotColIDs[0] != "s_o1" && gotColIDs[0] != uSeries {
+		t.Fatalf("col_aff conflict MIN(position) failed: ids=%v pos=%v", gotColIDs, gotColPos)
+	}
+	if !slices.Equal(gotColPos, []int{0, 1, 2, 3}) || gotColIDs[3] == uSeries {
+		t.Fatalf("col_aff after conflict MIN(position) = ids:%v pos:%v, want contiguous [0 1 2 3] with union promoted from 5", gotColIDs, gotColPos)
+	}
+	gotRLIDs, gotRLPos = readRL("rl_aff")
+	if !slices.Equal(gotRLPos, []int{0, 1, 2, 3}) || gotRLIDs[3] == uBook {
+		t.Fatalf("rl_aff after conflict MIN(position) = ids:%v pos:%v, want contiguous [0 1 2 3] with union promoted from 5", gotRLIDs, gotRLPos)
+	}
+}

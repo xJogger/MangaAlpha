@@ -2952,3 +2952,163 @@ func TestKoboDeleteEntitlementAntiZombieRestoreAndCatalogRevision(t *testing.T) 
 		t.Fatalf("toggling col2 koboSync 0->1 must auto-unblock book-dm-1a, got %+v", afterToggle)
 	}
 }
+
+func TestKoboDeleteEntitlementAntiZombieAndBatchLimit500(t *testing.T) {
+	t.Parallel()
+	f := newKoboHTTPFixture(t)
+	ctx := t.Context()
+	const owner = "fixture-owner"
+	f.jsonRequest(http.MethodPut, "/admin/api/settings", owner, map[string]any{
+		kobo.SettingAutoPreconvertEnabled: false,
+	}, http.StatusOK)
+
+	root := t.TempDir()
+	cbzRaw := koboFixtureZip(t, map[string][]byte{"001.png": koboFixturePNG(t)})
+	for _, lib := range []database.Library{
+		{ID: "lib-kz-dis", Name: "DisabledLib", ProviderType: database.ProviderLocal, RootCID: "local:/kz-dis", RootPath: filepath.Join(root, "dis"), Enabled: true},
+		{ID: "lib-kz-hid", Name: "HiddenLib", ProviderType: database.ProviderLocal, RootCID: "local:/kz-hid", RootPath: filepath.Join(root, "hid"), Enabled: true},
+		{ID: "lib-kz-nsfw", Name: "NSFWLib", ProviderType: database.ProviderLocal, RootCID: "local:/kz-nsfw", RootPath: filepath.Join(root, "nsfw"), Enabled: true},
+		{ID: "lib-kz-unauth", Name: "UnauthLib", ProviderType: database.ProviderLocal, RootCID: "local:/kz-unauth", RootPath: filepath.Join(root, "unauth"), Enabled: true},
+	} {
+		if err := os.MkdirAll(lib.RootPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	seed := []struct{ lib, dir, ser, book, file string }{
+		{"lib-kz-dis", "dis", "ser-kz-dis", "book-kz-dis", "dis.cbz"},
+		{"lib-kz-hid", "hid", "ser-kz-hid", "book-kz-hid", "hid.cbz"},
+		{"lib-kz-nsfw", "nsfw", "ser-kz-nsfw", "book-kz-nsfw", "nsfw.cbz"},
+		{"lib-kz-unauth", "unauth", "ser-kz-unauth", "book-kz-unauth", "unauth.cbz"},
+	}
+	for _, s := range seed {
+		if err := os.WriteFile(filepath.Join(root, s.dir, s.file), cbzRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.sql(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES(?,?,?,?,?,1,?,?,'scan')`,
+			s.ser, s.lib, s.ser, s.ser, s.ser, now, now)
+		f.sql(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES(?,?,?,?,?,?,?,'',1,?,?,'scan')`,
+			s.book, s.ser, s.lib, s.file, "", s.file, len(cbzRaw), now, now)
+	}
+	f.sql(`INSERT INTO series_metadata(series_id,is_nsfw,updated_at) VALUES('ser-kz-nsfw',1,?)`, now)
+
+	// Create restricted user allowed lib-kz-dis, lib-kz-hid, lib-kz-nsfw (with allow_nsfw=true, show_nsfw=true), NOT lib-kz-unauth.
+	reader, err := f.store.CreateUser(ctx, database.CreateUserInput{
+		Username:          "kz-reader",
+		Password:          koboFixturePassword,
+		AllLibraries:      false,
+		AllowedLibraryIDs: []string{"lib-kz-dis", "lib-kz-hid", "lib-kz-nsfw"},
+		AllowNSFW:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE users SET show_nsfw=1 WHERE id=?`, reader.ID)
+
+	col := koboTestDecode[map[string]any](t, f.jsonRequest(http.MethodPost, "/api/v1/collections", "kz-reader", map[string]any{
+		"name":      "KZ Sync",
+		"seriesIds": []string{"ser-kz-dis", "ser-kz-hid", "ser-kz-nsfw"},
+	}, http.StatusOK))
+	f.jsonRequest(http.MethodPatch, "/api/v1/collections/"+col["id"].(string), "kz-reader", map[string]any{"koboSync": true}, http.StatusNoContent)
+
+	devPath, devID := f.createDevice("kz-reader", map[string]any{"name": "KZ Kobo"})
+	type syncEntry struct {
+		NewEntitlement *struct {
+			BookEntitlement struct {
+				ID string `json:"Id"`
+			} `json:"BookEntitlement"`
+		} `json:"NewEntitlement"`
+	}
+	syncItems := func(tok string) ([]syncEntry, string) {
+		t.Helper()
+		hdrs := map[string]string{}
+		if tok != "" {
+			hdrs["x-kobo-synctoken"] = tok
+		}
+		res := f.request(http.MethodGet, devPath+"/v1/library/sync", "", nil, hdrs, http.StatusOK)
+		return koboTestDecode[[]syncEntry](t, res), res.Header().Get("x-kobo-synctoken")
+	}
+
+	initial, tok := syncItems("")
+	if len(initial) != 3 {
+		t.Fatalf("expected 3 synced items initially, got %d", len(initial))
+	}
+	aliasDis := database.KoboAliasID("comic", "book-kz-dis")
+	aliasHid := database.KoboAliasID("comic", "book-kz-hid")
+	aliasNSFW := database.KoboAliasID("comic", "book-kz-nsfw")
+	aliasUnauth := database.KoboAliasID("comic", "book-kz-unauth")
+
+	// Soft-hide all three: disable lib-kz-dis, hide lib-kz-hid in user HiddenLibraries, toggle show_nsfw=0.
+	f.sql(`UPDATE libraries SET enabled=0 WHERE id='lib-kz-dis'`)
+	if _, err := f.store.SetUserHiddenLibraries(ctx, reader.ID, []string{"lib-kz-hid"}); err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE users SET show_nsfw=0 WHERE id=?`, reader.ID)
+
+	// Deleting on Kobo while soft-hidden MUST record dismissals (204) AND unauthorized book must be silently ignored (204, zero write).
+	f.request(http.MethodDelete, devPath+"/v1/library/"+strings.Join([]string{aliasDis, aliasHid, aliasNSFW, aliasUnauth}, ","), "", nil, nil, http.StatusNoContent)
+
+	var dismissedCount int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM kobo_device_dismissed_items WHERE device_id=?`, devID).Scan(&dismissedCount); err != nil {
+		t.Fatal(err)
+	}
+	if dismissedCount != 3 {
+		t.Fatalf("dismissed count = %d, want 3 (dis/hid/nsfw dismissed, unauth ignored)", dismissedCount)
+	}
+	var unauthRows int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM kobo_device_dismissed_items WHERE device_id=? AND item_id='book-kz-unauth'`, devID).Scan(&unauthRows); err != nil {
+		t.Fatal(err)
+	}
+	if unauthRows != 0 {
+		t.Fatalf("unauthorized comic unexpectedly dismissed: rows=%d", unauthRows)
+	}
+
+	// Re-enable library, unhide personal library, and re-enable show_nsfw=1 -> NONE of the 3 may resurrect as zombies!
+	f.sql(`UPDATE libraries SET enabled=1 WHERE id='lib-kz-dis'`)
+	if _, err := f.store.SetUserHiddenLibraries(ctx, reader.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.sql(`UPDATE users SET show_nsfw=1 WHERE id=?`, reader.ID)
+	afterRestoreVisibility, _ := syncItems(tok)
+	for _, ent := range afterRestoreVisibility {
+		if ent.NewEntitlement != nil {
+			t.Fatalf("zombie resurrection detected after restoring visibility: %+v", ent.NewEntitlement)
+		}
+	}
+
+	// Batch limit cap: 501 items -> 400 Bad Request (TOO_MANY_ITEMS) with ZERO DB writes!
+	f.sql(`DELETE FROM kobo_device_dismissed_items WHERE device_id=?`, devID)
+	ids501 := make([]string, 501)
+	for i := range ids501 {
+		ids501[i] = aliasDis
+	}
+	w501 := f.request(http.MethodDelete, devPath+"/v1/library/"+strings.Join(ids501, ","), "", nil, nil, http.StatusBadRequest)
+	var errResp map[string]string
+	if err := json.Unmarshal(w501.Body.Bytes(), &errResp); err != nil || errResp["error"] != "TOO_MANY_ITEMS" {
+		t.Fatalf("501-item DELETE body = %s, want error=TOO_MANY_ITEMS", w501.Body.String())
+	}
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM kobo_device_dismissed_items WHERE device_id=?`, devID).Scan(&dismissedCount); err != nil {
+		t.Fatal(err)
+	}
+	if dismissedCount != 0 {
+		t.Fatalf("501-item DELETE must perform zero DB writes, got %d rows", dismissedCount)
+	}
+
+	// Escaped %2C comma batch with 501 items also rejected early with 400 TOO_MANY_ITEMS.
+	wEsc := f.request(http.MethodDelete, devPath+"/v1/library/"+strings.Join(ids501, "%2C"), "", nil, nil, http.StatusBadRequest)
+	if !strings.Contains(wEsc.Body.String(), "TOO_MANY_ITEMS") {
+		t.Fatalf("escaped 501-item DELETE body = %s, want TOO_MANY_ITEMS", wEsc.Body.String())
+	}
+
+	// Exact cap 500 items is accepted (204 No Content).
+	f.request(http.MethodDelete, devPath+"/v1/library/"+strings.Join(ids501[:500], ","), "", nil, nil, http.StatusNoContent)
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM kobo_device_dismissed_items WHERE device_id=?`, devID).Scan(&dismissedCount); err != nil {
+		t.Fatal(err)
+	}
+	if dismissedCount != 1 {
+		t.Fatalf("500-item DELETE should succeed and record deduplicated item, got %d rows", dismissedCount)
+	}
+}

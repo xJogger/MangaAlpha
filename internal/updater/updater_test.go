@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1224,4 +1226,189 @@ func TestSetCurrentVersionReverseEvictsInvertedCacheAndClearsPersistedSetting(t 
 	if stRestored := svc.Status(ctx); stRestored.LatestVersion != "v4.4.0" || !stRestored.HasUpdate {
 		t.Fatalf("expected evictedCached restored when setting v4.3.0, got %+v", stRestored)
 	}
+}
+
+func TestCheckNowConcurrentWaitersAndContextCancel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("waiters_share_result_and_respect_ctx_cancel", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var hits atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			close(started)
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v4.6.0",
+				"html_url":     "https://github.com/xJogger/MangaAlpha/releases/tag/v4.6.0",
+				"body":         "Release notes",
+				"published_at": "2026-12-16T00:00:00Z",
+			})
+		}))
+		defer ts.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.5.0")
+		svc.releaseAPIURL = ts.URL + "/releases/latest"
+		svc.allowLoopbackTest = true
+
+		type res struct {
+			st  Status
+			err error
+		}
+		leaderCh := make(chan res, 1)
+		go func() {
+			st, err := svc.CheckNow(ctx)
+			leaderCh <- res{st, err}
+		}()
+		<-started
+
+		// Waiter with canceled context returns immediately without canceling the leader.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelWaiterCh := make(chan res, 1)
+		go func() {
+			st, err := svc.CheckNow(cancelCtx)
+			cancelWaiterCh <- res{st, err}
+		}()
+		cancel()
+		select {
+		case cw := <-cancelWaiterCh:
+			if !errors.Is(cw.err, context.Canceled) {
+				t.Fatalf("canceled waiter err = %v, want context.Canceled", cw.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled waiter did not return promptly")
+		}
+
+		// Two normal concurrent waiters block until leader completes and receive final Status + nil err.
+		var wg sync.WaitGroup
+		waiterRes := make([]res, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				st, err := svc.CheckNow(ctx)
+				waiterRes[idx] = res{st, err}
+			}(i)
+		}
+		// Give waiters a moment to park on <-done, then release the HTTP response.
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		leader := <-leaderCh
+
+		if leader.err != nil || !leader.st.HasUpdate || leader.st.LatestVersion != "v4.6.0" || leader.st.Checking {
+			t.Fatalf("leader result = %+v (err=%v)", leader.st, leader.err)
+		}
+		for i, wr := range waiterRes {
+			if wr.err != nil || !wr.st.HasUpdate || wr.st.LatestVersion != "v4.6.0" || wr.st.Checking {
+				t.Fatalf("waiter[%d] result = %+v (err=%v), want v4.6.0 Checking=false nil err", i, wr.st, wr.err)
+			}
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected single in-flight HTTP request, got %d", hits.Load())
+		}
+	})
+
+	t.Run("waiters_receive_leader_error", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer ts.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.5.0")
+		svc.releaseAPIURL = ts.URL + "/releases/latest"
+		svc.allowLoopbackTest = true
+
+		leaderErr := make(chan error, 1)
+		go func() {
+			_, err := svc.CheckNow(ctx)
+			leaderErr <- err
+		}()
+		<-started
+
+		waiterErr := make(chan error, 1)
+		go func() {
+			_, err := svc.CheckNow(ctx)
+			waiterErr <- err
+		}()
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+
+		lErr := <-leaderErr
+		wErr := <-waiterErr
+		if lErr == nil || wErr == nil {
+			t.Fatalf("expected non-nil errors for leader (%v) and waiter (%v)", lErr, wErr)
+		}
+	})
+}
+
+func TestCheckNowTier1RejectsDraftPrereleaseNonOfficialAndSanitizesHTMLURL(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rejectCases := []struct {
+		name    string
+		payload map[string]any
+	}{
+		{"draft", map[string]any{"tag_name": "v4.6.0", "draft": true, "html_url": "https://github.com/xJogger/MangaAlpha/releases/tag/v4.6.0"}},
+		{"prerelease", map[string]any{"tag_name": "v4.6.0", "prerelease": true, "html_url": "https://github.com/xJogger/MangaAlpha/releases/tag/v4.6.0"}},
+		{"non_official_tag", map[string]any{"tag_name": "v4.6.0-rc.1", "html_url": "https://github.com/xJogger/MangaAlpha/releases/tag/v4.6.0-rc.1"}},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(tc.payload)
+			}))
+			defer ts.Close()
+
+			svc := NewService(nil, nil)
+			defer svc.Close()
+			svc.SetCurrentVersion("v4.5.0")
+			svc.releaseAPIURL = ts.URL + "/releases/latest"
+			svc.allowLoopbackTest = true
+
+			st, err := svc.CheckNow(ctx)
+			if !errors.Is(err, errInvalidReleaseTag) {
+				t.Fatalf("Tier 1 %s err = %v, want errInvalidReleaseTag", tc.name, err)
+			}
+			if st.LatestVersion != "" || st.HasUpdate {
+				t.Fatalf("Tier 1 %s unexpectedly cached release: %+v", tc.name, st)
+			}
+		})
+	}
+
+	t.Run("non_github_html_url_canonicalized", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v4.6.0",
+				"html_url": "https://evil.example/phishing",
+			})
+		}))
+		defer ts.Close()
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.5.0")
+		svc.releaseAPIURL = ts.URL + "/releases/latest"
+		svc.allowLoopbackTest = true
+
+		st, err := svc.CheckNow(ctx)
+		if err != nil {
+			t.Fatalf("CheckNow: %v", err)
+		}
+		wantURL := DefaultReleaseTagBaseURL + "/v4.6.0"
+		if st.ReleaseURL != wantURL {
+			t.Fatalf("ReleaseURL = %q, want canonical %q", st.ReleaseURL, wantURL)
+		}
+	})
 }

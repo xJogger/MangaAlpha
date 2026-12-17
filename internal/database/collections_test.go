@@ -146,3 +146,58 @@ func TestCollectionsReadListsAndAuthorsPage(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEffectiveNumberSortUnifiedReadSites(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "eff-numsort.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-eff", Name: "EffLib", RootCID: "r-eff", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	insertCatalogSeries(t, store, "lib-eff", "ser-eff", "Eff Series", []catalogBookTime{{}})
+
+	// Override book_metadata.number_sort so effective_number_sort (42.5) diverges from raw books.number_sort (1).
+	overrideNum := 42.5
+	if err := store.PatchBookMetadata(ctx, "ser-eff-book-a", BookMetadataPatch{NumberSort: &overrideNum}); err != nil {
+		t.Fatalf("PatchBookMetadata: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+VALUES('ser-eff-book-a','v1',12,'[]',100,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ReadListBooksPage (collections.go:1279)
+	rl, err := store.CreateReadList(ctx, "Eff RL", "", true, []string{"ser-eff-book-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rlBooks, _, err := store.ReadListBooksPage(ctx, rl.ID, BookQuery{Size: 10})
+	if err != nil || len(rlBooks) != 1 || rlBooks[0].NumberSort != overrideNum {
+		t.Fatalf("ReadListBooksPage NumberSort = %+v (err=%v), want %v", rlBooks, err, overrideNum)
+	}
+
+	// 2. ArchiveIndexStatsBySeries (performance.go:371)
+	statsMap, err := store.ArchiveIndexStatsBySeries(ctx, "ser-eff")
+	if err != nil || statsMap["ser-eff-book-a"].BookNumber != overrideNum {
+		t.Fatalf("ArchiveIndexStatsBySeries BookNumber = %+v (err=%v), want %v", statsMap["ser-eff-book-a"], err, overrideNum)
+	}
+
+	// 3. UnionBookSourceBooks (union.go:3430)
+	if _, _, err := store.CreateUnionLibrary(ctx, "UnionEff", true, []string{"lib-eff"}); err != nil {
+		t.Fatal(err)
+	}
+	var unionBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='ser-eff-book-a'`).Scan(&unionBookID); err != nil {
+		t.Fatal(err)
+	}
+	srcBooks, _, err := store.UnionBookSourceBooks(ctx, unionBookID)
+	if err != nil || len(srcBooks) != 1 || srcBooks[0].NumberSort != overrideNum {
+		t.Fatalf("UnionBookSourceBooks NumberSort = %+v (err=%v), want %v", srcBooks, err, overrideNum)
+	}
+}

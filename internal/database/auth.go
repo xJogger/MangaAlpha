@@ -31,9 +31,10 @@ const (
 	argonThreads uint8  = 2
 	argonKeyLen  uint32 = 32
 
-	PermanentSessionExpiresAt = "9999-12-31T23:59:59Z"
-	SlidingSessionDuration    = 30 * 24 * time.Hour
-	maxSessionsPerUser        = 128
+	PermanentSessionExpiresAt   = "9999-12-31T23:59:59Z"
+	SlidingSessionDuration      = 30 * 24 * time.Hour
+	maxSessionsPerUser          = 128
+	maxEphemeralSessionsPerUser = 64
 
 	basicIssuedSessionTTL      = 30 * time.Minute
 	basicIssuedSessionMaxItems = 512
@@ -389,14 +390,18 @@ VALUES(?,?,?,?,?,?,?,?)`,
 			return "", AuthSession{}, err
 		}
 	}
+	poolCap := maxEphemeralSessionsPerUser
+	if remember {
+		poolCap = maxSessionsPerUser
+	}
 	if _, err := tx.ExecContext(ctx, `
 DELETE FROM auth_sessions
-WHERE user_id=? AND token_hash NOT IN (
+WHERE user_id=? AND remember=? AND token_hash NOT IN (
   SELECT token_hash FROM auth_sessions
-  WHERE user_id=?
+  WHERE user_id=? AND remember=?
   ORDER BY last_seen_at DESC, created_at DESC, rowid DESC
   LIMIT ?
-)`, userID, userID, maxSessionsPerUser); err != nil {
+)`, userID, rememberInt, userID, rememberInt, poolCap); err != nil {
 		return "", AuthSession{}, err
 	}
 	if err := mtx.Commit(); err != nil {

@@ -704,29 +704,89 @@ func (s *Server) koboLookup(r *http.Request) (koboItem, error) {
 	return s.koboLookupToken(r.Context(), koboDevice(r).ID, id)
 }
 
+const maxKoboDeleteBatchSize = 500
+
+func splitKoboDeleteTokens(rawParam string) ([]string, bool) {
+	tokens := make([]string, 0, 8)
+	rem := rawParam
+	for {
+		seg, rest, hasComma := strings.Cut(rem, ",")
+		if unescaped, err := url.PathUnescape(seg); err == nil {
+			inner := unescaped
+			for {
+				tok, innerRest, innerHasComma := strings.Cut(inner, ",")
+				if tok = strings.TrimSpace(tok); tok != "" {
+					if len(tokens) >= maxKoboDeleteBatchSize {
+						return nil, false
+					}
+					tokens = append(tokens, tok)
+				}
+				if !innerHasComma {
+					break
+				}
+				inner = innerRest
+			}
+		}
+		if !hasComma {
+			break
+		}
+		rem = rest
+	}
+	return tokens, true
+}
+
+func (s *Server) koboResolveDeletableToken(ctx context.Context, deviceID, id string) (database.KoboDismissedItemRef, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return database.KoboDismissedItemRef{}, sql.ErrNoRows
+	}
+	if itemType, itemID, found, err := s.store.LookupKoboItemAlias(ctx, id); err != nil {
+		return database.KoboDismissedItemRef{}, err
+	} else if found {
+		if itemType == "upload" {
+			item, err := s.lookupKoboUploadItem(ctx, deviceID, itemID)
+			if err != nil {
+				return database.KoboDismissedItemRef{}, err
+			}
+			return database.KoboDismissedItemRef{ItemType: "upload", ItemID: item.rawID()}, nil
+		}
+		targetBookID, err := s.store.ResolveKoboDeletableComic(ctx, deviceID, itemID)
+		if err != nil {
+			return database.KoboDismissedItemRef{}, err
+		}
+		return database.KoboDismissedItemRef{ItemType: "comic", ItemID: targetBookID}, nil
+	}
+	// Permanent backward compatibility for legacy wire IDs ("upload:<id>", "comic:<id>", bare "<bookID>").
+	if uploadID, ok := strings.CutPrefix(id, "upload:"); ok {
+		item, err := s.lookupKoboUploadItem(ctx, deviceID, uploadID)
+		if err != nil {
+			return database.KoboDismissedItemRef{}, err
+		}
+		return database.KoboDismissedItemRef{ItemType: "upload", ItemID: item.rawID()}, nil
+	}
+	targetBookID, err := s.store.ResolveKoboDeletableComic(ctx, deviceID, strings.TrimPrefix(id, "comic:"))
+	if err != nil {
+		return database.KoboDismissedItemRef{}, err
+	}
+	return database.KoboDismissedItemRef{ItemType: "comic", ItemID: targetBookID}, nil
+}
+
 func (s *Server) koboDeleteEntitlement(w http.ResponseWriter, r *http.Request) {
 	rawParam := chi.URLParam(r, "itemID")
 	if rawParam == "" {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	tokens, ok := splitKoboDeleteTokens(rawParam)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "TOO_MANY_ITEMS", "Too many items in delete request.")
+		return
+	}
 	ctx := r.Context()
 	device := koboDevice(r)
-	var tokens []string
-	for _, seg := range strings.Split(rawParam, ",") {
-		unescaped, err := url.PathUnescape(seg)
-		if err != nil {
-			continue
-		}
-		for _, tok := range strings.Split(unescaped, ",") {
-			if tok = strings.TrimSpace(tok); tok != "" {
-				tokens = append(tokens, tok)
-			}
-		}
-	}
 	refs := make([]database.KoboDismissedItemRef, 0, len(tokens))
 	for _, tok := range tokens {
-		item, err := s.koboLookupToken(ctx, device.ID, tok)
+		ref, err := s.koboResolveDeletableToken(ctx, device.ID, tok)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -734,10 +794,7 @@ func (s *Server) koboDeleteEntitlement(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-		refs = append(refs, database.KoboDismissedItemRef{
-			ItemType: item.itemType(),
-			ItemID:   item.rawID(),
-		})
+		refs = append(refs, ref)
 	}
 	if len(refs) > 0 {
 		dismissed, err := s.store.DismissKoboDeviceItems(ctx, device.ID, refs)

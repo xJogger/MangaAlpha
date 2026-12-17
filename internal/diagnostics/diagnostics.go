@@ -405,7 +405,8 @@ func (r *Recorder) shouldKeep(ev Event) bool {
 	switch ev.Stage {
 	case "startup", "shutdown", "mode", "lan_server", "scan_start", "scan_done",
 		"archive_fallback", "bangumi_archive", "android_service", "android_lan",
-		"extmeta_repo", "extmeta_sync", "extmeta_scrape", "update_check":
+		"extmeta_repo", "extmeta_sync", "extmeta_scrape",
+		"update_check", "self_update", "update_download":
 		return true
 	default:
 		return false
@@ -751,6 +752,9 @@ var allowedMetaKeys = map[string]bool{
 	"proxied":        true,
 	"watchCount":     true,
 	"watchLimit":     true,
+	"targetVersion":  true,
+	"layout":         true,
+	"backupDb":       true,
 }
 
 var allowedMetaEnums = map[string][]string{

@@ -2686,3 +2686,134 @@ func TestUnionWritebackVolumeParsedComicInfoPreservation(t *testing.T) {
 		}
 	})
 }
+
+func TestUnionWritebackKoboDismissedOwnerLibraryPermissionThreeBranches(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "wb-kobo-dismissed-perms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.ClaimAdmin(ctx, "owner", "AdminPass123!"); err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []Library{
+		{ID: "kd_phys_a", Name: "PhysA", ProviderType: ProviderLocal, RootCID: "local:/a", RootPath: "/a", Enabled: true},
+		{ID: "kd_phys_b", Name: "PhysB", ProviderType: ProviderLocal, RootCID: "local:/b", RootPath: "/b", Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wbInsertPhysicalSeriesAndBook(t, store, "kd_phys_a", "kd_sa", "RootA/Shared", "kd_ba", "Vol 01.cbz", 128)
+	wbInsertPhysicalSeriesAndBook(t, store, "kd_phys_b", "kd_sb", "RootB/Shared", "kd_bb", "Vol 01.cbz", 128)
+
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "KoboDismissUnion", true, []string{"kd_phys_a", "kd_phys_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uBookID string
+	if err := store.DB().QueryRowContext(ctx, `SELECT union_book_id FROM union_book_sources WHERE source_book_id='kd_ba'`).Scan(&uBookID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 3 non-admin users representing the 3 permission branches of §4.4:
+	//  - partialUser: direct access to kd_phys_a ONLY (not kd_phys_b) + unionLib
+	//  - unionOnlyUser: access to unionLib ONLY (neither kd_phys_a nor kd_phys_b)
+	//  - noAccessUser: empty library allowlist (neither unionLib nor physical libs)
+	partialUser, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kd_partial", Password: "UserPass123!", AllLibraries: false,
+		AllowedLibraryIDs: []string{"kd_phys_a", unionLib.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unionOnlyUser, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kd_union_only", Password: "UserPass123!", AllLibraries: false,
+		AllowedLibraryIDs: []string{unionLib.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAccessUser, err := store.CreateUser(ctx, CreateUserInput{
+		Username: "kd_no_access", Password: "UserPass123!", AllLibraries: false,
+		AllowedLibraryIDs: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mkDevice := func(u User, token string) KoboDevice {
+		t.Helper()
+		dev, err := store.CreateKoboDevice(WithUserScope(ctx, u.Scope()), u.Username+"-kobo", token, token[:4])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at) VALUES(?,'comic',?,5000)`,
+			dev.ID, uBookID,
+		); err != nil {
+			t.Fatal(err)
+		}
+		return dev
+	}
+	devPartial := mkDevice(partialUser, "tok_partial_1111")
+	devUnionOnly := mkDevice(unionOnlyUser, "tok_uniononly_2222")
+	devNoAccess := mkDevice(noAccessUser, "tok_noaccess_3333")
+
+	dismissedFor := func(deviceID string) []string {
+		t.Helper()
+		rows, err := store.DB().QueryContext(ctx, `SELECT item_id FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' ORDER BY item_id ASC`, deviceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, id)
+		}
+		return out
+	}
+
+	// Step 1: Staggered removal of unauthorized layer kd_phys_b (keeping kd_phys_a in union).
+	if _, _, err := store.UpdateUnionLibrary(ctx, unionLib.ID, nil, nil, []string{"kd_phys_a"}); err != nil {
+		t.Fatal(err)
+	}
+	// partialUser has direct access to retained kd_phys_a -> must NOT write dismissed item into unauthorized departing kd_phys_b!
+	if got := dismissedFor(devPartial.ID); !slices.Equal(got, []string{uBookID}) {
+		t.Fatalf("partialUser after removing unauthorized kd_phys_b = %v, want [%s]", got, uBookID)
+	}
+	// unionOnlyUser has no direct access to either physical layer -> lossless writeback to departing kd_phys_b while retaining union row!
+	wantUnionOnlyStep1 := []string{"kd_bb", uBookID}
+	slices.Sort(wantUnionOnlyStep1)
+	if got := dismissedFor(devUnionOnly.ID); !slices.Equal(got, wantUnionOnlyStep1) {
+		t.Fatalf("unionOnlyUser after removing kd_phys_b = %v, want %v", got, wantUnionOnlyStep1)
+	}
+	// noAccessUser has neither permission -> must NOT write dismissed item to kd_phys_b!
+	if got := dismissedFor(devNoAccess.ID); !slices.Equal(got, []string{uBookID}) {
+		t.Fatalf("noAccessUser after removing kd_phys_b = %v, want [%s]", got, uBookID)
+	}
+
+	// Step 2: Dissolve union library completely (DeleteLibrary).
+	if err := store.DeleteLibrary(ctx, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+	// partialUser: writes back ONLY to authorized kd_phys_a (kd_ba), never kd_bb!
+	if got := dismissedFor(devPartial.ID); !slices.Equal(got, []string{"kd_ba"}) {
+		t.Fatalf("partialUser after union dissolve = %v, want [kd_ba]", got)
+	}
+	// unionOnlyUser: lossless writeback to kd_ba as well (already had kd_bb from step 1)!
+	if got := dismissedFor(devUnionOnly.ID); !slices.Equal(got, []string{"kd_ba", "kd_bb"}) {
+		t.Fatalf("unionOnlyUser after union dissolve = %v, want [kd_ba kd_bb]", got)
+	}
+	// noAccessUser: writes back NOTHING (and stale union row deleted)!
+	if got := dismissedFor(devNoAccess.ID); len(got) != 0 {
+		t.Fatalf("noAccessUser after union dissolve = %v, want empty", got)
+	}
+}

@@ -196,6 +196,8 @@ type Service struct {
 
 	mu                 sync.RWMutex
 	checking           bool
+	checkDone          chan struct{}
+	checkErr           *error
 	lastError          string
 	autoCheckFailures  int
 	lastAutoFailAt     time.Time
@@ -1062,13 +1064,43 @@ func (s *Service) fetchChecksumsForTag(
 	}, nil
 }
 
+func sanitizeGitHubReleaseURL(rawURL, tag string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if strings.HasPrefix(rawURL, "https://github.com/") {
+		if u, err := url.Parse(rawURL); err == nil &&
+			strings.EqualFold(u.Scheme, "https") &&
+			strings.EqualFold(u.Host, "github.com") &&
+			u.User == nil {
+			return rawURL
+		}
+	}
+	return DefaultReleaseTagBaseURL + "/" + url.PathEscape(tag)
+}
+
 func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	s.mu.Lock()
 	if s.checking {
+		done := s.checkDone
+		errPtr := s.checkErr
 		s.mu.Unlock()
-		return s.Status(ctx), nil
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return s.Status(ctx), ctx.Err()
+			}
+		}
+		var waitErr error
+		if errPtr != nil {
+			waitErr = *errPtr
+		}
+		return s.Status(ctx), waitErr
 	}
+	done := make(chan struct{})
+	errPtr := new(error)
 	s.checking = true
+	s.checkDone = done
+	s.checkErr = errPtr
 	s.lastError = ""
 	cur := s.currentVersion
 	goos, goarch := s.goos, s.goarch
@@ -1077,15 +1109,49 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	fallbackHTMLURL, fallbackDLBase, mirrorURL, hasWebFallback, hasMirrorFallback := s.fallbackEndpointsLocked(apiURL)
 	s.mu.Unlock()
 
-	defer func() {
+	var (
+		checkErr error
+		finished bool
+	)
+	finish := func(err error) {
+		if finished {
+			return
+		}
+		finished = true
+		*errPtr = err
 		s.mu.Lock()
 		s.checking = false
+		if s.checkDone == done {
+			s.checkDone = nil
+			s.checkErr = nil
+		}
 		s.mu.Unlock()
+		close(done)
+	}
+	defer func() {
+		if !finished {
+			finish(checkErr)
+		}
 	}()
 
+	checkErr = s.runCheckNow(
+		ctx, cur, goos, goarch, apiURL,
+		fallbackHTMLURL, fallbackDLBase, mirrorURL,
+		hasWebFallback, hasMirrorFallback, allowLoopback,
+	)
+	finish(checkErr)
+	return s.Status(ctx), checkErr
+}
+
+func (s *Service) runCheckNow(
+	ctx context.Context,
+	cur, goos, goarch, apiURL string,
+	fallbackHTMLURL, fallbackDLBase, mirrorURL string,
+	hasWebFallback, hasMirrorFallback, allowLoopback bool,
+) error {
 	if err := isAllowedUpdateURL(apiURL, allowLoopback); err != nil {
 		s.recordCheckError("api", err, false)
-		return s.Status(ctx), err
+		return err
 	}
 
 	client, proxyRaw := s.httpClient(ctx, 25*time.Second)
@@ -1100,7 +1166,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	if err != nil {
 		cancelAPI()
 		s.recordCheckError("api", err, proxied)
-		return s.Status(ctx), err
+		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", updateUserAgent)
@@ -1122,27 +1188,39 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 
 	if apiErr != nil {
 		if ctx.Err() == nil && (hasWebFallback || hasMirrorFallback) && shouldFallbackCheckError(apiErr) {
-			return s.checkViaFallbackTiers(
+			_, fbErr := s.checkViaFallbackTiers(
 				ctx, client, cur, goos, goarch,
 				fallbackHTMLURL, fallbackDLBase, mirrorURL,
 				hasWebFallback, hasMirrorFallback, allowLoopback, proxied, apiErr,
 			)
+			return fbErr
 		}
 		s.recordCheckError("api", apiErr, proxied)
-		return s.Status(ctx), apiErr
+		return apiErr
 	}
 
 	var dto githubReleaseDTO
 	if err := json.Unmarshal(body, &dto); err != nil {
 		s.recordCheckError("api", err, proxied)
-		return s.Status(ctx), err
+		return err
+	}
+	if dto.Draft || dto.Prerelease {
+		err = fmt.Errorf("%w: draft or prerelease release is not eligible", errInvalidReleaseTag)
+		s.recordCheckError("api", err, proxied)
+		return err
 	}
 	tag := strings.TrimSpace(dto.TagName)
 	if tag == "" {
 		err = errors.New("latest release missing tag_name")
 		s.recordCheckError("api", err, proxied)
-		return s.Status(ctx), err
+		return err
 	}
+	if !buildinfo.IsOfficialReleaseVersion(tag) {
+		err = fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
+		s.recordCheckError("api", err, proxied)
+		return err
+	}
+	dto.TagName = tag
 
 	assetName, assetURL, assetSize, checksumsURL := matchPlatformAsset(dto, goos, goarch)
 	notes := strings.TrimSpace(dto.Body)
@@ -1151,7 +1229,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	}
 	c := cachedRelease{
 		LatestVersion:        tag,
-		ReleaseURL:           strings.TrimSpace(dto.HTMLURL),
+		ReleaseURL:           sanitizeGitHubReleaseURL(dto.HTMLURL, tag),
 		ReleaseNotes:         notes,
 		PublishedAt:          strings.TrimSpace(dto.PublishedAt),
 		AssetName:            assetName,
@@ -1169,7 +1247,7 @@ func (s *Service) CheckNow(ctx context.Context) (Status, error) {
 	s.lastAutoFailAt = time.Time{}
 	s.mu.Unlock()
 	s.saveCached(ctx, c)
-	return s.Status(ctx), nil
+	return nil
 }
 
 func (s *Service) checkViaFallbackTiers(

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -21,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/cache"
@@ -1271,4 +1274,264 @@ func TestThirdPartyClientKoboSyncDismissUnblockAndTokenRedaction(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestV452Wave1BHardeningContracts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("union_secondary_cache_candidates_filtered_by_format_and_size", func(t *testing.T) {
+		f := newThirdPartyContractFixture(t, nil)
+		ctx := t.Context()
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+
+		for _, lib := range []database.Library{
+			{ID: "uc-l1", Name: "L1", ProviderType: database.ProviderLocal, RootCID: "local:/l1", RootPath: "/l1", Enabled: true},
+			{ID: "uc-l2", Name: "L2", ProviderType: database.ProviderLocal, RootCID: "local:/l2", RootPath: "/l2", Enabled: true},
+			{ID: "uc-l3", Name: "L3", ProviderType: database.ProviderLocal, RootCID: "local:/l3", RootPath: "/l3", Enabled: true},
+			{ID: "uc-l4", Name: "L4", ProviderType: database.ProviderLocal, RootCID: "local:/l4", RootPath: "/l4", Enabled: true},
+			{ID: "uc-u", Name: "Union", ProviderType: database.ProviderUnion, RootCID: "union:uc-u", Enabled: true},
+		} {
+			if err := f.store.UpsertLibrary(ctx, lib); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.execSQL(`INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+('uc-s1','uc-l1','c1','Work','Work',1,?,?,'scan'),
+('uc-s2','uc-l2','c2','Work','Work',1,?,?,'scan'),
+('uc-s3','uc-l3','c3','Work','Work',1,?,?,'scan'),
+('uc-s4','uc-l4','c4','Work','Work',1,?,?,'scan'),
+('uc-su','uc-u','cu','Work','Work',1,?,?,'scan')`, now, now, now, now, now, now, now, now, now, now)
+
+		// Case A: CBZ union book (size=5000) backed by:
+		//   prio 0: active CBZ (size=5000) -> ALWAYS kept
+		//   prio 1: secondary CBZ same size (5000) -> KEPT
+		//   prio 2: secondary CBZ different size (4000) -> EXCLUDED
+		//   prio 3: secondary PDF same size (5000) -> EXCLUDED (PDF != CBZ)
+		f.execSQL(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('uc-u-cbz','uc-su','uc-u','u1','cu','Vol01.cbz',5000,'',1,?,?,'scan'),
+('uc-b1','uc-s1','uc-l1','f1','c1','Vol01.cbz',5000,'',1,?,?,'scan'),
+('uc-b2','uc-s2','uc-l2','f2','c2','Vol01.cbz',5000,'',1,?,?,'scan'),
+('uc-b3','uc-s3','uc-l3','f3','c3','Vol01.cbz',4000,'',1,?,?,'scan'),
+('uc-b4','uc-s4','uc-l4','f4','c4','Vol01.pdf',5000,'',1,?,?,'scan')`,
+			now, now, now, now, now, now, now, now, now, now)
+		f.execSQL(`INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES
+('uc-u-cbz',0,'uc-b1','uc-l1',5000),
+('uc-u-cbz',1,'uc-b2','uc-l2',5000),
+('uc-u-cbz',2,'uc-b3','uc-l3',4000),
+('uc-u-cbz',3,'uc-b4','uc-l4',5000)`)
+
+		cands := f.server.bookCacheCandidates(ctx, database.Book{ID: "uc-u-cbz", Name: "Vol01.cbz", Size: 5000})
+		gotIDs := make([]string, len(cands))
+		for i, c := range cands {
+			gotIDs[i] = c.ID
+		}
+		if !slices.Equal(gotIDs, []string{"uc-u-cbz", "uc-b1", "uc-b2"}) {
+			t.Fatalf("CBZ bookCacheCandidates = %v, want [uc-u-cbz uc-b1 uc-b2]", gotIDs)
+		}
+
+		// Case B: EPUB union book (size=5000): idx==0 kept, idx==1 same-size EPUB MUST be excluded!
+		f.execSQL(`INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+('uc-u-epub','uc-su','uc-u','ue','cu','Vol01.epub',5000,'',2,?,?,'scan'),
+('uc-e1','uc-s1','uc-l1','fe1','c1','Vol01.epub',5000,'',2,?,?,'scan'),
+('uc-e2','uc-s2','uc-l2','fe2','c2','Vol01.epub',5000,'',2,?,?,'scan')`, now, now, now, now, now, now)
+		f.execSQL(`INSERT INTO union_book_sources(union_book_id,priority,source_book_id,source_library_id,source_size) VALUES
+('uc-u-epub',0,'uc-e1','uc-l1',5000),
+('uc-u-epub',1,'uc-e2','uc-l2',5000)`)
+
+		epubCands := f.server.bookCacheCandidates(ctx, database.Book{ID: "uc-u-epub", Name: "Vol01.epub", Size: 5000})
+		gotEPUB := make([]string, len(epubCands))
+		for i, c := range epubCands {
+			gotEPUB[i] = c.ID
+		}
+		if !slices.Equal(gotEPUB, []string{"uc-u-epub", "uc-e1"}) {
+			t.Fatalf("EPUB bookCacheCandidates = %v, want [uc-u-epub uc-e1]", gotEPUB)
+		}
+	})
+
+	t.Run("komgaMe_and_authMiddleware_return_401_on_ErrInvalidCredentials", func(t *testing.T) {
+		f := newThirdPartyContractFixture(t, nil)
+		ctx := t.Context()
+
+		user, err := f.store.CreateUser(ctx, database.CreateUserInput{
+			Username: "rotate-user", Password: thirdPartyContractPassword, AllLibraries: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Warm VerifyUserPasswordWithHash cache with current password hash.
+		if _, _, ok, err := f.store.VerifyUserPasswordWithHash(ctx, "rotate-user", thirdPartyContractPassword); err != nil || !ok {
+			t.Fatalf("warm verify failed: ok=%v err=%v", ok, err)
+		}
+		// Simulate concurrent password rotation in DB right between authenticateRequest and issueBasicSessionToken.
+		f.execSQL(`UPDATE users SET password_hash='rotated-hash-in-db' WHERE id=?`, user.ID)
+
+		// 1. /api/v2/users/me (komgaMe) must return 401 UNAUTHORIZED (NOT 500!).
+		wMe := f.serve(http.MethodGet, "/api/v2/users/me", "rotate-user", thirdPartyContractPassword, nil, nil)
+		if wMe.Code != http.StatusUnauthorized || !strings.Contains(wMe.Body.String(), "UNAUTHORIZED") {
+			t.Fatalf("komgaMe with rotated password status=%d body=%s, want 401 UNAUTHORIZED", wMe.Code, wMe.Body.String())
+		}
+
+		// 2. Stale X-Auth-Token + Basic fallback on /api/v1/libraries (authMiddleware) must ALSO return 401 UNAUTHORIZED (NOT 200/500!).
+		wLib := f.serve(http.MethodGet, "/api/v1/libraries", "rotate-user", thirdPartyContractPassword, nil, map[string]string{
+			"X-Auth-Token": "expired-token-xyz",
+		})
+		if wLib.Code != http.StatusUnauthorized || !strings.Contains(wLib.Body.String(), "UNAUTHORIZED") {
+			t.Fatalf("authMiddleware stale token self-heal with rotated password status=%d body=%s, want 401 UNAUTHORIZED", wLib.Code, wLib.Body.String())
+		}
+	})
+
+	t.Run("komgaBookThumbnail_db_error_logging_and_cancel_silence", func(t *testing.T) {
+		// 1. Unexpected BookByID DB error (when s.thumbs == nil) -> 500 via writeDBError.
+		f := newThirdPartyContractFixture(t, nil)
+		ctx := t.Context()
+		if err := f.store.UpsertLibrary(ctx, database.Library{
+			ID: "bt-lib", Name: "BT", ProviderType: database.ProviderLocal, RootCID: "local:/bt", RootPath: t.TempDir(), Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.seedSeriesBook("bt-lib", "bt-ser", "BTSeries", "bt-book", "Vol01.cbz", "/BTSeries/Vol01.cbz", 128)
+		// Drop zip_indexes so BookByID fails with an unexpected non-ErrNoRows DB error.
+		f.execSQL(`DROP TABLE zip_indexes`)
+
+		// 1a. With s.thumbs != nil: GetBookCoverForThumbnail encounters the DB error -> logs ERROR "book thumbnail" and falls back cleanly (404 missing).
+		f.logBuf.mu.Lock()
+		f.logBuf.buf.Reset()
+		f.logBuf.mu.Unlock()
+		wThumbErr := f.serve(http.MethodGet, "/api/v1/books/bt-book/thumbnail", "owner", thirdPartyContractPassword, nil, nil)
+		if wThumbErr.Code != http.StatusNotFound {
+			t.Fatalf("komgaBookThumbnail unexpected thumb error fallback status=%d, want 404", wThumbErr.Code)
+		}
+		if !strings.Contains(f.logBuf.String(), `msg="book thumbnail"`) {
+			t.Fatalf("expected ERROR log 'book thumbnail' on unexpected thumbnail error, got logs:\n%s", f.logBuf.String())
+		}
+
+		// 1b. With s.thumbs == nil: BookByID unexpected DB error -> 500 DATABASE_ERROR via writeDBError.
+		f.server.thumbs = nil
+		wErr := f.serve(http.MethodGet, "/api/v1/books/bt-book/thumbnail", "owner", thirdPartyContractPassword, nil, nil)
+		if wErr.Code != http.StatusInternalServerError {
+			t.Fatalf("komgaBookThumbnail unexpected BookByID DB error status=%d body=%s, want 500", wErr.Code, wErr.Body.String())
+		}
+
+		// 2. Canceled context must stay silent (§5.3: 499, ZERO "book thumbnail" error logs).
+		f2 := newThirdPartyContractFixture(t, nil)
+		f2.logBuf.mu.Lock()
+		f2.logBuf.buf.Reset()
+		f2.logBuf.mu.Unlock()
+		_ = f2.store.Close()
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("bookID", "any-book")
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqCancel := httptest.NewRequest(http.MethodGet, "/api/v1/books/any-book/thumbnail", nil).WithContext(
+			context.WithValue(cancelCtx, chi.RouteCtxKey, rctx),
+		)
+		wCancel := httptest.NewRecorder()
+		f2.server.komgaBookThumbnail(wCancel, reqCancel)
+		if wCancel.Code != 499 {
+			t.Fatalf("canceled komgaBookThumbnail status=%d, want 499", wCancel.Code)
+		}
+		if strings.Contains(f2.logBuf.String(), `msg="book thumbnail"`) {
+			t.Fatalf("canceled komgaBookThumbnail must NOT emit ERROR log:\n%s", f2.logBuf.String())
+		}
+	})
+
+	t.Run("media_endpoints_skip_basic_self_heal_cookies_and_downgrade_cache_with_set_cookie", func(t *testing.T) {
+		f := newThirdPartyContractFixture(t, nil)
+		ctx := t.Context()
+		root := t.TempDir()
+		cbzBytes := makeContractCBZ(t, 2)
+		if err := os.MkdirAll(filepath.Join(root, "MediaWork"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "MediaWork", "Vol01.cbz"), cbzBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpsertLibrary(ctx, database.Library{
+			ID: "med-lib", Name: "MediaLib", ProviderType: database.ProviderLocal, RootCID: "local:" + root, RootPath: root, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.seedSeriesBook("med-lib", "med-ser", "MediaWork", "med-book", "Vol01.cbz", "MediaWork/Vol01.cbz", len(cbzBytes))
+
+		// 1. Expired X-Auth-Token + Basic fallback on image/media endpoints must NOT emit Set-Cookie!
+		for _, mediaPath := range []string{
+			"/api/v1/books/med-book/thumbnail",
+			"/api/v1/series/med-ser/thumbnail",
+			"/api/v1/books/med-book/pages/1",
+			"/api/v1/books/med-book/pages/1/raw",
+			"/api/v1/books/med-book/file",
+		} {
+			w := f.serve(http.MethodGet, mediaPath, "owner", thirdPartyContractPassword, nil, map[string]string{
+				"X-Auth-Token": "expired-token-media-test",
+			})
+			if w.Code != http.StatusOK && w.Code != http.StatusNotFound {
+				t.Fatalf("GET %s with stale token + Basic status=%d body=%s", mediaPath, w.Code, w.Body.String())
+			}
+			if cookies := w.Header().Values("Set-Cookie"); len(cookies) != 0 {
+				t.Fatalf("media endpoint %s unexpectedly emitted Set-Cookie on Basic fallback: %v", mediaPath, cookies)
+			}
+		}
+
+		// 2. When a session refresh DOES emit Set-Cookie on a cacheable page image or cover,
+		//    Cache-Control MUST downgrade to private, no-store (never emitting max-age!).
+		rawTok, _, err := f.store.CreateSessionForUser(ctx, database.PrimaryAdminUserID, "owner", true, "Browser/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		backdateSession := func() {
+			t.Helper()
+			oldSeen := time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339Nano)
+			// Hash matching auth.go sha256Hex via direct DB update on all admin sessions.
+			f.execSQL(`UPDATE auth_sessions SET last_seen_at=? WHERE user_id=?`, oldSeen, database.PrimaryAdminUserID)
+		}
+
+		// 2a. Page image with ?u=<userId> during session cookie refresh -> Set-Cookie present, NO max-age!
+		backdateSession()
+		reqPage := httptest.NewRequest(http.MethodGet, "/api/v1/books/med-book/pages/1?u="+database.PrimaryAdminUserID, nil)
+		reqPage.AddCookie(&http.Cookie{Name: sessionCookieName, Value: rawTok})
+		wPage := httptest.NewRecorder()
+		f.server.Handler().ServeHTTP(wPage, reqPage)
+		if wPage.Code != http.StatusOK {
+			t.Fatalf("GET page image during session refresh status=%d body=%s", wPage.Code, wPage.Body.String())
+		}
+		if len(wPage.Header().Values("Set-Cookie")) == 0 {
+			t.Fatal("expected session refresh to emit Set-Cookie on page image request")
+		}
+		if cc := wPage.Header().Get("Cache-Control"); strings.Contains(cc, "max-age") || cc != "private, no-store" {
+			t.Fatalf("page image with Set-Cookie had Cache-Control=%q, want private, no-store (no max-age)", cc)
+		}
+
+		// 2b. Cover thumbnail with ?u=<userId>&v=1 during session cookie refresh -> Set-Cookie present, NO max-age!
+		// Ensure show_nsfw=0 so cover would normally emit max-age=86400.
+		f.execSQL(`UPDATE users SET show_nsfw=0 WHERE id=?`, database.PrimaryAdminUserID)
+		wCov := httptest.NewRecorder()
+		wCov.Header().Add("Set-Cookie", "fk115_session=refreshed; Path=/; HttpOnly")
+		reqCov := httptest.NewRequest(http.MethodGet, "/api/v1/series/med-ser/thumbnail?u="+database.PrimaryAdminUserID+"&v=1", nil)
+		reqCov = reqCov.WithContext(withPrincipalContext(reqCov.Context(), authPrincipal{
+			UserID: database.PrimaryAdminUserID, Username: "owner", Role: database.RoleAdmin, IsAdmin: true, Method: "session",
+		}))
+		f.server.writeKomgaCover(wCov, reqCov, thumbnail.Data{Bytes: []byte("cover-bytes"), MediaType: "image/jpeg"})
+		if cc := wCov.Header().Get("Cache-Control"); strings.Contains(cc, "max-age") || cc != "private, no-store" {
+			t.Fatalf("cover response with Set-Cookie had Cache-Control=%q, want private, no-store (no max-age)", cc)
+		}
+	})
+
+	t.Run("komgaBookPage_wires_filters_Filter_and_serves_books", func(t *testing.T) {
+		f := newThirdPartyContractFixture(t, nil)
+		ctx := t.Context()
+		if err := f.store.UpsertLibrary(ctx, database.Library{
+			ID: "kb-lib", Name: "KBLib", ProviderType: database.ProviderLocal, RootCID: "local:/kb", RootPath: t.TempDir(), Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.seedSeriesBook("kb-lib", "kb-ser", "KBWork", "kb-b1", "Vol01.cbz", "/KBWork/Vol01.cbz", 128)
+		w := f.serve(http.MethodGet, "/api/v1/books?sort=fileSize,desc&sort=metadata.numberSort,asc", "owner", thirdPartyContractPassword, nil, nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"kb-b1"`) {
+			t.Fatalf("GET /api/v1/books status=%d body=%s", w.Code, w.Body.String())
+		}
+		wSer := f.serve(http.MethodGet, "/api/v1/series/kb-ser/books", "owner", thirdPartyContractPassword, nil, nil)
+		if wSer.Code != http.StatusOK || !strings.Contains(wSer.Body.String(), `"kb-b1"`) {
+			t.Fatalf("GET /api/v1/series/kb-ser/books status=%d body=%s", wSer.Code, wSer.Body.String())
+		}
+	})
 }

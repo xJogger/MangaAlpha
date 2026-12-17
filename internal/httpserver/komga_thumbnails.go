@@ -165,6 +165,9 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "bookID")
 	if s.thumbs == nil {
 		if _, err := s.store.BookByID(r.Context(), id); err != nil {
+			if writeThumbnailCanceled(w, r, err) {
+				return
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 				return
@@ -197,7 +200,11 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}
-		if bErr == nil && book.SeriesID != "" {
+		if bErr != nil {
+			s.writeDBError(w, r, bErr)
+			return
+		}
+		if book.SeriesID != "" {
 			data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, book.SeriesID)
 			if writeThumbnailCanceled(w, r, err) {
 				return
@@ -206,6 +213,11 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 				err = nil
 				ok = false
 			}
+		}
+	}
+	if err != nil && !errors.Is(err, thumbnail.ErrCoverWarming) {
+		if s.logger != nil {
+			s.logger.Error("book thumbnail", "error", err)
 		}
 	}
 	if !ok || err != nil {
@@ -305,7 +317,11 @@ func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 				etag := `"` + pageDigest(cached) + `"`
 				if uid != "" && uid == principal.UserID {
 					writePrivateAuthVary(w, r, principal)
-					w.Header().Set("Cache-Control", "private, max-age=3600")
+					if len(w.Header().Values("Set-Cookie")) > 0 {
+						w.Header().Set("Cache-Control", "private, no-store")
+					} else {
+						w.Header().Set("Cache-Control", "private, max-age=3600")
+					}
 					w.Header().Set("ETag", etag)
 					if matchesETag(r, etag, false) {
 						w.WriteHeader(http.StatusNotModified)
@@ -343,10 +359,21 @@ func (s *Server) bookCacheCandidates(ctx context.Context, book database.Book) []
 	cands := []database.Book{book}
 	if s.store != nil {
 		if sources, _, err := s.store.UnionBookSourceBooks(ctx, book.ID); err == nil && len(sources) > 0 {
-			for _, src := range sources {
-				if src.ID != "" && src.ID != book.ID {
-					cands = append(cands, src)
+			for idx, src := range sources {
+				if src.ID == "" || src.ID == book.ID {
+					continue
 				}
+				// Always keep idx == 0 (the active highest-priority physical replica).
+				// Secondary fallback layers (idx > 0) may only supply cached index/page data
+				// when neither side is EPUB, PDF/non-PDF kind matches, and exact byte size matches.
+				if idx > 0 {
+					if archive.IsEPUB(book.Name) || archive.IsEPUB(src.Name) ||
+						archive.IsPDF(book.Name) != archive.IsPDF(src.Name) ||
+						src.Size <= 0 || src.Size != book.Size {
+						continue
+					}
+				}
+				cands = append(cands, src)
 			}
 		}
 	}

@@ -1018,21 +1018,37 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 			pageSource = " FROM books b INDEXED BY " + bookDateGlobalIndex
 		}
 	}
-	query := bookPageSelectWithJoins(pageSource, extraBookJoins, where, order)
 	queryArgs := make([]any, 0, len(sourceArgs)+len(args)+len(orderArgs)+2)
 	queryArgs = append(queryArgs, sourceArgs...)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, orderArgs...)
-	if q.Unpaged {
-		query += ` LIMIT ?`
-		queryArgs = append(queryArgs, unpagedBooksLimit())
-	} else {
-		query += ` LIMIT ? OFFSET ?`
-		offset := q.Offset
-		if offset <= 0 {
-			offset = q.Page * q.Size
+	var query string
+	if !legacySort {
+		limitClause := ` LIMIT ? OFFSET ?`
+		if q.Unpaged {
+			limitClause = ` LIMIT ?`
+			queryArgs = append(queryArgs, unpagedBooksLimit())
+		} else {
+			offset := q.Offset
+			if offset <= 0 {
+				offset = q.Page * q.Size
+			}
+			queryArgs = append(queryArgs, q.Size, offset)
 		}
-		queryArgs = append(queryArgs, q.Size, offset)
+		query = bookPageNarrowSelectWithJoins(pageSource, extraBookJoins, where, order, limitClause)
+	} else {
+		query = bookPageSelectWithJoins(pageSource, extraBookJoins, where, order)
+		if q.Unpaged {
+			query += ` LIMIT ?`
+			queryArgs = append(queryArgs, unpagedBooksLimit())
+		} else {
+			query += ` LIMIT ? OFFSET ?`
+			offset := q.Offset
+			if offset <= 0 {
+				offset = q.Page * q.Size
+			}
+			queryArgs = append(queryArgs, q.Size, offset)
+		}
 	}
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -1064,6 +1080,24 @@ func bookPageSelectWithJoins(source, extraJoins, where, order string) string {
 SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + extraJoins + where + ` ORDER BY ` + order
+}
+
+func bookPageNarrowSelectWithJoins(source, extraJoins, where, order, limitClause string) string {
+	return `
+WITH _page AS MATERIALIZED (
+ SELECT book_rowid, ROW_NUMBER() OVER () AS _rn
+ FROM (
+  SELECT b.rowid AS book_rowid` + source + extraJoins + where + `
+  ORDER BY ` + order + limitClause + `
+ )
+)
+SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+ b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
+ coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
+FROM _page _pg
+CROSS JOIN books b ON b.rowid=_pg.book_rowid
+LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
+ORDER BY _pg._rn ASC`
 }
 
 func (s *Store) queryProgressScopedBooks(
@@ -2227,31 +2261,29 @@ func compileTitleFilterLeaf(target, op, val string) (string, []any) {
 }
 
 func compileReleaseDateFilterLeaf(target, op, val string) (string, []any) {
-	dateExpr := `COALESCE(NULLIF((SELECT sbm.release_date FROM series_books_metadata sbm WHERE sbm.series_id=s.id), ''), NULLIF((SELECT sm.release_date FROM series_metadata sm WHERE sm.series_id=s.id), ''))`
+	dateExpr := `COALESCE(norm_release_date((SELECT sbm.release_date FROM series_books_metadata sbm WHERE sbm.series_id=s.id)), norm_release_date((SELECT sm.release_date FROM series_metadata sm WHERE sm.series_id=s.id)))`
 	if target == "book" {
-		dateExpr = `NULLIF((SELECT bm.release_date FROM book_metadata bm WHERE bm.book_id=b.id), '')`
+		dateExpr = `norm_release_date((SELECT bm.release_date FROM book_metadata bm WHERE bm.book_id=b.id))`
 	}
 	switch op {
-	case "after":
-		if val == "" {
+	case "after", "before", "is", "isnot":
+		norm, ok := normalizeReleaseDate(val)
+		if !ok {
+			if op == "isnot" {
+				return "1", nil
+			}
 			return "0", nil
 		}
-		return "(" + dateExpr + " > ?)", []any{val}
-	case "before":
-		if val == "" {
-			return "0", nil
+		switch op {
+		case "after":
+			return "(" + dateExpr + " > ?)", []any{norm}
+		case "before":
+			return "(" + dateExpr + " < ?)", []any{norm}
+		case "is":
+			return "(" + dateExpr + " = ?)", []any{norm}
+		case "isnot":
+			return "(COALESCE(" + dateExpr + ", '') <> ?)", []any{norm}
 		}
-		return "(" + dateExpr + " < ?)", []any{val}
-	case "is":
-		if val == "" {
-			return "0", nil
-		}
-		return "(" + dateExpr + " = ?)", []any{val}
-	case "isnot":
-		if val == "" {
-			return "1", nil
-		}
-		return "(COALESCE(" + dateExpr + ", '') <> ?)", []any{val}
 	case "isnull":
 		return "(" + dateExpr + " IS NULL)", nil
 	case "isnotnull":
@@ -2259,6 +2291,7 @@ func compileReleaseDateFilterLeaf(target, op, val string) (string, []any) {
 	default:
 		return "0", nil
 	}
+	return "0", nil
 }
 
 func scanSeriesRows(rows *sql.Rows) ([]Series, error) {

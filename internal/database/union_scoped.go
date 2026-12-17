@@ -1667,88 +1667,136 @@ WHERE ubs.union_book_id IN (SELECT value FROM json_each(?))`, unionLibraryID, st
 func migrateCollectionsAndReadListsScopedTx(ctx context.Context, tx *sql.Tx, seriesIDs, bookIDs []string) (int, int, error) {
 	var migCol, migRL int64
 	if len(seriesIDs) > 0 {
+		affectedColSet := make(map[string]struct{})
+		var affectedCols []string
 		for _, chunk := range chunkStrings(seriesIDs, sqlInChunkSize) {
 			ph := Placeholders(len(chunk))
 			args := make([]any, len(chunk))
 			for i, sid := range chunk {
 				args[i] = sid
 			}
-			resIns, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO collection_series(collection_id,series_id,position)
-SELECT cs.collection_id, uss.union_series_id, cs.position
+			rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT cs.collection_id
 FROM union_series_sources uss
 JOIN collection_series cs ON cs.series_id=uss.source_series_id
 WHERE uss.union_series_id IN `+ph, args...)
 			if err != nil {
 				return 0, 0, err
 			}
+			chunkHasAffected := false
+			for rows.Next() {
+				var colID string
+				if err := rows.Scan(&colID); err != nil {
+					rows.Close()
+					return 0, 0, err
+				}
+				chunkHasAffected = true
+				if _, seen := affectedColSet[colID]; !seen {
+					affectedColSet[colID] = struct{}{}
+					affectedCols = append(affectedCols, colID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return 0, 0, err
+			}
+			rows.Close()
+			if !chunkHasAffected {
+				continue
+			}
+
+			resIns, err := tx.ExecContext(ctx, `
+INSERT INTO collection_series(collection_id,series_id,position)
+SELECT cs.collection_id, uss.union_series_id, MIN(cs.position)
+FROM union_series_sources uss
+JOIN collection_series cs ON cs.series_id=uss.source_series_id
+WHERE uss.union_series_id IN `+ph+`
+GROUP BY cs.collection_id, uss.union_series_id
+ON CONFLICT(collection_id,series_id) DO UPDATE SET
+  position=excluded.position
+WHERE excluded.position < collection_series.position`, args...)
+			if err != nil {
+				return 0, 0, err
+			}
 			n, _ := resIns.RowsAffected()
 			migCol += n
-			needColDelete := n > 0
-			if !needColDelete {
-				var hasSource int
-				if err := tx.QueryRowContext(ctx, `
-SELECT EXISTS(
-  SELECT 1 FROM union_series_sources uss
-  JOIN collection_series cs ON cs.series_id=uss.source_series_id
-  WHERE uss.union_series_id IN `+ph+`
-)`, args...).Scan(&hasSource); err != nil {
-					return int(migCol), 0, err
-				}
-				needColDelete = hasSource != 0
-			}
-			if needColDelete {
-				if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 DELETE FROM collection_series
 WHERE series_id IN (
   SELECT source_series_id FROM union_series_sources WHERE union_series_id IN `+ph+`
 )`, args...); err != nil {
-					return int(migCol), 0, err
-				}
+				return int(migCol), 0, err
 			}
+		}
+		if err := compactCollectionPositionsTx(ctx, tx, affectedCols); err != nil {
+			return int(migCol), 0, err
 		}
 	}
 
 	if len(bookIDs) > 0 {
+		affectedRLSet := make(map[string]struct{})
+		var affectedRLs []string
 		for _, chunk := range chunkStrings(bookIDs, sqlInChunkSize) {
 			ph := Placeholders(len(chunk))
 			args := make([]any, len(chunk))
 			for i, bid := range chunk {
 				args[i] = bid
 			}
-			resIns, err := tx.ExecContext(ctx, `
-INSERT OR IGNORE INTO readlist_books(readlist_id,book_id,position)
-SELECT rb.readlist_id, ubs.union_book_id, rb.position
+			rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT rb.readlist_id
 FROM union_book_sources ubs
 JOIN readlist_books rb ON rb.book_id=ubs.source_book_id
 WHERE ubs.union_book_id IN `+ph, args...)
 			if err != nil {
 				return int(migCol), 0, err
 			}
+			chunkHasAffected := false
+			for rows.Next() {
+				var rlID string
+				if err := rows.Scan(&rlID); err != nil {
+					rows.Close()
+					return int(migCol), 0, err
+				}
+				chunkHasAffected = true
+				if _, seen := affectedRLSet[rlID]; !seen {
+					affectedRLSet[rlID] = struct{}{}
+					affectedRLs = append(affectedRLs, rlID)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return int(migCol), 0, err
+			}
+			rows.Close()
+			if !chunkHasAffected {
+				continue
+			}
+
+			resIns, err := tx.ExecContext(ctx, `
+INSERT INTO readlist_books(readlist_id,book_id,position)
+SELECT rb.readlist_id, ubs.union_book_id, MIN(rb.position)
+FROM union_book_sources ubs
+JOIN readlist_books rb ON rb.book_id=ubs.source_book_id
+WHERE ubs.union_book_id IN `+ph+`
+GROUP BY rb.readlist_id, ubs.union_book_id
+ON CONFLICT(readlist_id,book_id) DO UPDATE SET
+  position=excluded.position
+WHERE excluded.position < readlist_books.position`, args...)
+			if err != nil {
+				return int(migCol), 0, err
+			}
 			n, _ := resIns.RowsAffected()
 			migRL += n
-			needRLDelete := n > 0
-			if !needRLDelete {
-				var hasSource int
-				if err := tx.QueryRowContext(ctx, `
-SELECT EXISTS(
-  SELECT 1 FROM union_book_sources ubs
-  JOIN readlist_books rb ON rb.book_id=ubs.source_book_id
-  WHERE ubs.union_book_id IN `+ph+`
-)`, args...).Scan(&hasSource); err != nil {
-					return int(migCol), int(migRL), err
-				}
-				needRLDelete = hasSource != 0
-			}
-			if needRLDelete {
-				if _, err := tx.ExecContext(ctx, `
+			if _, err := tx.ExecContext(ctx, `
 DELETE FROM readlist_books
 WHERE book_id IN (
   SELECT source_book_id FROM union_book_sources WHERE union_book_id IN `+ph+`
 )`, args...); err != nil {
-					return int(migCol), int(migRL), err
-				}
+				return int(migCol), int(migRL), err
 			}
+		}
+		if err := compactReadListPositionsTx(ctx, tx, affectedRLs); err != nil {
+			return int(migCol), int(migRL), err
 		}
 
 		var hasDismissed int

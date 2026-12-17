@@ -1648,3 +1648,74 @@ func ArchiveIndexRaw() (string, string) {
 		}
 	})
 }
+
+func TestPerfBooksPageMultiSortNarrowCTEPlanAndOrder(t *testing.T) {
+	t.Parallel()
+	store, _, _, _ := perfPlanFixture(t, "analyzed")
+	scope := UserScope{UserID: "reader", AllowedLibraryIDs: []string{"left", "right"}}
+	ctx := WithUserScope(t.Context(), scope)
+
+	// Give books varied sizes so multi-field sort exercises deterministic non-legacy sorting.
+	r1aExec(t, store, `UPDATE books SET size = (rowid % 17) * 1024 + 512 WHERE library_id IN ('left','right')`)
+
+	for _, tc := range []struct {
+		name    string
+		query   BookQuery
+		wantLen int
+	}{
+		{
+			name:    "paged-multi-sort",
+			query:   BookQuery{LibraryIDs: []string{"left"}, Page: 1, Size: 15, Sorts: []string{"fileSize,desc", "metadata.numberSort,asc"}},
+			wantLen: 15,
+		},
+		{
+			name:    "paged-series-number-sort",
+			query:   BookQuery{LibraryIDs: []string{"left"}, Page: 0, Size: 20, Sorts: []string{"series,asc", "metadata.numberSort,desc"}},
+			wantLen: 20,
+		},
+		{
+			name:    "unpaged-multi-sort",
+			query:   BookQuery{LibraryIDs: []string{"right"}, Unpaged: true, Sorts: []string{"fileSize,asc", "metadata.title,desc"}},
+			wantLen: 160,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statements []perfPlanStatement
+			traceCtx := context.WithValue(ctx, perfPlanContextKey{}, &statements)
+			items, total, err := store.BooksPage(traceCtx, tc.query)
+			if err != nil {
+				t.Fatalf("BooksPage(%s): %v", tc.name, err)
+			}
+			if total == 0 || len(items) != tc.wantLen {
+				t.Fatalf("BooksPage(%s) returned %d/%d, want len=%d", tc.name, len(items), total, tc.wantLen)
+			}
+
+			var pageStmt *perfPlanStatement
+			for i := range statements {
+				if strings.Contains(statements[i].sql, "WITH _page AS MATERIALIZED") {
+					pageStmt = &statements[i]
+					break
+				}
+			}
+			if pageStmt == nil {
+				t.Fatalf("BooksPage(%s) did not use two-stage narrow _page CTE; statements=%d", tc.name, len(statements))
+			}
+			if !strings.Contains(pageStmt.sql, "SELECT b.rowid AS book_rowid") ||
+				!strings.Contains(pageStmt.sql, "CROSS JOIN books b ON b.rowid=_pg.book_rowid") ||
+				!strings.Contains(pageStmt.sql, "INDEXED BY idx_zip_indexes_summary") ||
+				!strings.Contains(pageStmt.sql, "ORDER BY _pg._rn ASC") {
+				t.Fatalf("BooksPage(%s) CTE missing required narrow projection/index clauses:\n%s", tc.name, pageStmt.sql)
+			}
+			if tc.query.Unpaged && strings.Contains(pageStmt.sql, "OFFSET ?") {
+				t.Fatalf("unpaged BooksPage(%s) must not emit OFFSET ?:\n%s", tc.name, pageStmt.sql)
+			}
+			plan := explainR1A(t, store, pageStmt.sql, pageStmt.args...)
+			if !strings.Contains(plan, "MATERIALIZE _page") || !strings.Contains(plan, "idx_zip_indexes_summary") {
+				t.Fatalf("BooksPage(%s) EXPLAIN QUERY PLAN missing MATERIALIZE _page or idx_zip_indexes_summary:\n%s", tc.name, plan)
+			}
+			if strings.Contains(plan, "SCAN z") || strings.Contains(plan, "SCAN zip_indexes") {
+				t.Fatalf("BooksPage(%s) scanned zip_indexes table:\n%s", tc.name, plan)
+			}
+		})
+	}
+}
