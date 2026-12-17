@@ -22,6 +22,18 @@ function readUIModules() {
   }));
 }
 
+function readInvariantsLedger() {
+  const overview = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const shardsDir = path.join(REPO_ROOT, 'docs/invariants');
+  const shardNames = fs
+    .readdirSync(shardsDir)
+    .filter((name) => name.endsWith('.md'))
+    .sort();
+  assert.ok(shardNames.length > 0, 'docs/invariants must contain shard markdown files');
+  const shards = shardNames.map((name) => fs.readFileSync(path.join(shardsDir, name), 'utf8'));
+  return [overview, ...shards].join('\n\n');
+}
+
 function stripCLikeComments(source) {
   return source
     .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -966,7 +978,7 @@ test('invariant: §3.7 KomgaHostBridge & shelf pending progress enforce beacon h
 
 test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progress.e2e.py zero WebKit skip & apply-host.py per-series settings/i18n wiring', () => {
   const applyHost = fs.readFileSync(APPLY_HOST_PATH, 'utf8');
-  const invariantsLedger = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const invariantsLedger = readInvariantsLedger();
 
   assert.equal(
     invariantsLedger.includes('komgaBeaconBookReadProgress'),
@@ -1350,7 +1362,7 @@ test('invariant: §6.7/§6.10/§6.11 filter golden fixture matches export-filter
   );
   assert.match(checkOut, /\bOK:/, 'export-filter-golden.cjs --check must report OK (zero drift)');
 
-  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const invariantsDoc = readInvariantsLedger();
   assert.match(invariantsDoc, /^###\s+6\.10\s+/m, 'docs/INVARIANTS.md must define §6.10 section heading');
   assert.match(invariantsDoc, /^###\s+6\.11\s+/m, 'docs/INVARIANTS.md must define §6.11 section heading');
 });
@@ -1453,7 +1465,7 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
   assert.ok(idxOnyxFramework >= 0 && idxVeradroid >= 0 && idxOnyxRegion >= 0);
   assert.ok(idxOnyxFramework < idxVeradroid && idxVeradroid < idxOnyxRegion);
 
-  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const invariantsDoc = readInvariantsLedger();
   assert.match(invariantsDoc, /^###\s+6\.12\s+/m, 'docs/INVARIANTS.md must define §6.12 section heading');
 });
 
@@ -1471,6 +1483,16 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     'web/reader/real_bubble_visual.e2e.py',
     'web/reader/progress.e2e.py',
     'docs/INVARIANTS.md',
+    'docs/invariants/01-shelf-http-and-auth.md',
+    'docs/invariants/02-sqlite-tx-and-multi-db-schemas.md',
+    'docs/invariants/03-union-archive-and-watch.md',
+    'docs/invariants/04-kobo-feedback-and-ops.md',
+    'docs/invariants/05-scrape-cjk-extmeta-and-netguard.md',
+    'docs/invariants/06-webui-eink-and-android-shell.md',
+    'docs/invariants/07-bubble-ai-and-filters.md',
+    'internal/bangumi/AGENTS.md',
+    'internal/extmeta/AGENTS.md',
+    'android/app/src/main/jni/AGENTS.md',
   ];
   // Construct patterns dynamically so the gate file itself stays free of private literals.
   const privateChecks = [
@@ -1536,7 +1558,7 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
   assert.match(sourcesMod, /api\('\/admin\/api\/cd2-watch'\)\.catch\(/);
   assert.match(sourcesMod, /renderCD2WatchCardHTML/);
 
-  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const invariantsDoc = readInvariantsLedger();
   assert.match(invariantsDoc, /^###\s+5\.14\s+/m, 'docs/INVARIANTS.md must define §5.14');
   assert.match(invariantsDoc, /https:\/\/malpha\.cc\/guide\/realtime-watch/);
 });
@@ -1910,7 +1932,7 @@ test('invariant: WP3 cross-line regex discipline detector catches all wildcards,
 });
 
 test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-tolerance ratchet contracts and docs alignment', () => {
-  const invariantsDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs/INVARIANTS.md'), 'utf8');
+  const invariantsDoc = readInvariantsLedger();
   const sec613 = extractMarkdownSection(invariantsDoc, '6.13');
   assert.match(sec613, /pre-push/);
   assert.match(sec613, /core\.quotePath=false/);

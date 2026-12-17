@@ -6,8 +6,8 @@
 
 ## 五道防线契约闭环（必读）
 
-1. **改前必查不变量**：修改任意子系统前，**必须**先查阅 [docs/INVARIANTS.md](docs/INVARIANTS.md) 对应故障域章节，以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`）。
-2. **新增隐藏假设必同步落盘**：若改动引入任何新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、跨层事件或桥接钩子），**必须在同一提交**更新 `docs/INVARIANTS.md` 并补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
+1. **改前必查不变量**：修改任意子系统前，**必须**先查阅总纲 [docs/INVARIANTS.md](docs/INVARIANTS.md)、对应 `docs/invariants/` 故障域分片卡（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`），以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`internal/bangumi/AGENTS.md`、`internal/extmeta/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`、`android/app/src/main/jni/AGENTS.md`）。
+2. **新增隐藏假设必同步落盘**：若改动引入任何新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、跨层事件或桥接钩子），**必须在同一提交**更新对应 `docs/invariants/*.md` 分片卡（保持总纲 `<= 24 KB`、分片 `<= 42 KB`、标题无版本号）并补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
 3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例；涉及 `android/`、`mobile/` 或 `android/app/src/main/jni/` 的改动，除 JVM/Robolectric 单测外须在真实 Android 运行时/模拟器通过 `bash scripts/verify-android-emu-smoke.sh` 验证装包与渲染。
 
 ## 核心架构铁律
@@ -56,15 +56,15 @@ CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 
 ## 目录索引
 
-- `docs/INVARIANTS.md`：六大故障域架构不变量与隐藏假设台账（改动前必读）。
+- `docs/INVARIANTS.md` + `docs/invariants/01~07`：架构不变量总纲、三大研发铁律与 7 张故障域分片卡（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`，改动前必读）。
 - `cmd/server` / `cmd/perfseed`：服务端入口（含 Windows 托盘）与 50 万卷合成基准生成器。
 - `internal/app`：全服务组装、`Start()`/`Shutdown()`/`Close()` 资源生命周期编排。
 - `internal/buildinfo`：版本号、大版本代号（`v4.x` / 历史 `v3.x`）与稳定版判定。
 - `internal/database`（含就近 `AGENTS.md`）：SQLite schema/迁移、`WithTx`、RBAC、`UserScope`、联合库、FTS5、书架缓存与进度墓碑。
 - `internal/archive` / `internal/cache`：统一归档流式打开器（ZIP/RAR/PDF/EPUB）、加密解密、Range/页缓存与异步访问时间落盘。
 - `internal/oneonefive` / `internal/localfs` / `internal/webdav` / `internal/scanner` / `internal/pipeline`：四类存储源遍历、限速、扫库与流水线。
-- `internal/bangumi` / `internal/extmeta` / `internal/cjk`：Bangumi 离线/实时检索与追踪、多源元数据市场/Sidecar、SSRF 防护与 OpenCC 繁简折叠。
+- `internal/bangumi`（含就近 `AGENTS.md`）/ `internal/extmeta`（含就近 `AGENTS.md`）/ `internal/cjk` / `internal/netguard`：Bangumi 离线/实时检索与追踪、多源元数据市场/Sidecar、OpenCC/Unicode 繁简折叠与 SSRF 安全下载底座。
 - `internal/thumbnail` / `internal/kobo` / `internal/maintenance` / `internal/diagnostics` / `internal/updater`：封面服务与单飞池、Kobo 同步与纯 Go KePub 转换、维护任务、脱敏诊断与自升级。
 - `internal/httpserver`（含就近 `AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书壳（`static/eink/`）、管理/Agent/Komga/OPDS/Kobo 接口。
 - `web/reader`（含就近 `AGENTS.md`）：基于 `Suwayomi-WebUI` 的简体中文 `/reader/*` 宿主适配与 5 套 Playwright E2E 脚本。
-- `mobile` + `android`（含就近 `AGENTS.md`）：官方 Android 客户端（远端/本机 `gomobile` 双模式、SAF、WebView 代理与 Mihon Compose 原生阅读器）。
+- `mobile` + `android`（含就近 `AGENTS.md` 及 `android/app/src/main/jni/AGENTS.md`）：官方 Android 客户端（远端/本机 `gomobile` 双模式、SAF、WebView 代理、Mihon Compose 原生阅读器与零 STL C++17 气泡/滤镜内核）。

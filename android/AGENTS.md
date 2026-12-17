@@ -1,6 +1,6 @@
 # android/AGENTS.md
 
-> 修改官方 Android 壳层、WebView 代理、`gomobile` 桥接或原生 Mihon Compose 阅读器前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 第 6 节。
+> 修改官方 Android 壳层、WebView 代理、`gomobile` 桥接或原生 Mihon Compose 阅读器前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [06-webui-eink-and-android-shell.md](../../docs/invariants/06-webui-eink-and-android-shell.md)、[07-bubble-ai-and-filters.md](../../docs/invariants/07-bubble-ai-and-filters.md)（JNI/C++ 另见 [app/src/main/jni/AGENTS.md](app/src/main/jni/AGENTS.md)）。
 
 ## 关键文件
 

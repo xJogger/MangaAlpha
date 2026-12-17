@@ -1,6 +1,6 @@
 # internal/httpserver/AGENTS.md
 
-> 修改本目录路由、中间件、封面/页图响应、Kobo/OPDS 协议或前端 `static/ui/src/` / `static/eink/` 前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 第 1、3、5、6 节。
+> 修改本目录路由、中间件、封面/页图响应、Kobo/OPDS 协议或前端 `static/ui/src/` / `static/eink/` 前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [01-shelf-http-and-auth.md](../../docs/invariants/01-shelf-http-and-auth.md)、[03-union-archive-and-watch.md](../../docs/invariants/03-union-archive-and-watch.md)、[04-kobo-feedback-and-ops.md](../../docs/invariants/04-kobo-feedback-and-ops.md)、[05-scrape-cjk-extmeta-and-netguard.md](../../docs/invariants/05-scrape-cjk-extmeta-and-netguard.md)、[06-webui-eink-and-android-shell.md](../../docs/invariants/06-webui-eink-and-android-shell.md)。
 
 ## 关键文件
 

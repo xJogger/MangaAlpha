@@ -1,6 +1,6 @@
 # internal/database/AGENTS.md
 
-> 修改本目录任何 SQL、迁移、事务、索引、联合库或缓存代码前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 第 1、2、4 节。
+> 修改本目录任何 SQL、迁移、事务、索引、联合库或缓存代码前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [01-shelf-http-and-auth.md](../../docs/invariants/01-shelf-http-and-auth.md)、[02-sqlite-tx-and-multi-db-schemas.md](../../docs/invariants/02-sqlite-tx-and-multi-db-schemas.md)、[03-union-archive-and-watch.md](../../docs/invariants/03-union-archive-and-watch.md)。
 
 ## 关键文件
 

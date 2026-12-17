@@ -1,6 +1,6 @@
 # web/reader/AGENTS.md
 
-> 修改 `/reader/*` 宿主适配层或 Playwright E2E 用例前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 第 3、6 节。
+> 修改 `/reader/*` 宿主适配层或 Playwright E2E 用例前，必须先查阅 [docs/INVARIANTS.md](../../docs/INVARIANTS.md) 及分片 [01-shelf-http-and-auth.md](../../docs/invariants/01-shelf-http-and-auth.md)、[06-webui-eink-and-android-shell.md](../../docs/invariants/06-webui-eink-and-android-shell.md)、[07-bubble-ai-and-filters.md](../../docs/invariants/07-bubble-ai-and-filters.md)。
 
 ## 关键文件
 

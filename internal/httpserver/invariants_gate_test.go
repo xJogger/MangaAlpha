@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1251,14 +1252,10 @@ func TestInvariantPrivateAuthVaryStaticGate(t *testing.T) {
 		t.Fatalf("hardcoded Vary header containing Authorization outside writePrivateAuthVary (§3.6): %s", strings.Join(violations, ", "))
 	}
 
-	// 3. Assert docs/INVARIANTS.md documents section ### 3.6.
-	invariantsPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
-	invariantsRaw, err := os.ReadFile(invariantsPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", invariantsPath, err)
-	}
-	if !strings.Contains(string(invariantsRaw), "### 3.6") {
-		t.Fatalf("%s must contain ### 3.6 section for writePrivateAuthVary invariant", invariantsPath)
+	// 3. Assert invariants ledger documents section ### 3.6.
+	invariantsText := readAllInvariantsDocs(t)
+	if !strings.Contains(invariantsText, "### 3.6") {
+		t.Fatalf("invariants ledger must contain ### 3.6 section for writePrivateAuthVary invariant")
 	}
 }
 
@@ -1417,14 +1414,10 @@ func TestInvariantScrapeEngineV2StaticGates(t *testing.T) {
 		}
 	}
 
-	// 4. docs/INVARIANTS.md must document §5.10 ScrapeEngine v2 contract.
-	invPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
-	invRaw, err := os.ReadFile(invPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", invPath, err)
-	}
-	if !strings.Contains(string(invRaw), "### 5.10") {
-		t.Fatalf("%s must contain ### 5.10 section for ScrapeEngine v2 contract", invPath)
+	// 4. Invariants ledger must document §5.10 ScrapeEngine v2 contract.
+	invText := readAllInvariantsDocs(t)
+	if !strings.Contains(invText, "### 5.10") {
+		t.Fatalf("invariants ledger must contain ### 5.10 section for ScrapeEngine v2 contract")
 	}
 }
 
@@ -1555,8 +1548,8 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		t.Fatal("web/reader/host/BubbleDetectionService.ts must define STICKER_WORKER_TIMEOUT_MS = 6000 (§6.9)")
 	}
 
-	// 7. docs/INVARIANTS.md must document §5.11, §5.12, §5.13, and STICKER_WORKER_TIMEOUT_MS = 6000.
-	invText := readRel("docs/INVARIANTS.md")
+	// 7. Invariants ledger must document §5.11, §5.12, §5.13, and STICKER_WORKER_TIMEOUT_MS = 6000.
+	invText := readAllInvariantsDocs(t)
 	for _, needle := range []string{"### 5.11", "### 5.12", "### 5.13", "STICKER_WORKER_TIMEOUT_MS = 6000"} {
 		if !strings.Contains(invText, needle) {
 			t.Fatalf("docs/INVARIANTS.md missing required Wave A/B invariant documentation %q", needle)
@@ -1792,8 +1785,8 @@ func TestInvariantV451Gates(t *testing.T) {
 		}
 	}
 
-	// 7. docs/INVARIANTS.md must document v4.5.1 Wave 1/2 contracts across §2.6, §5.6, §5.8, §5.14, and §6.1.
-	invText := readRel("docs/INVARIANTS.md")
+	// 7. Invariants ledger must document v4.5.1 Wave 1/2 contracts across §2.6, §5.6, §5.8, §5.14, and §6.1.
+	invText := readAllInvariantsDocs(t)
 	for _, needle := range []string{
 		"### 5.14",
 		"cd2_watch_token_secret",
@@ -2016,8 +2009,8 @@ func TestInvariantV452Gates(t *testing.T) {
 		}
 	}
 
-	// 5. docs/INVARIANTS.md must document both §5.15 and §6.15 contracts.
-	invText := readRel("docs/INVARIANTS.md")
+	// 5. Invariants ledger must document both §5.15 and §6.15 contracts.
+	invText := readAllInvariantsDocs(t)
 	for _, needle := range []string{"### 5.15", "### 6.15"} {
 		if !strings.Contains(invText, needle) {
 			t.Fatalf("docs/INVARIANTS.md missing required v4.5.2 section %q", needle)
@@ -2032,6 +2025,142 @@ func TestInvariantV452Gates(t *testing.T) {
 				pos := fset.Position(fn.Pos())
 				t.Fatalf("%s:%d must not define func init() (§5.15)", rel, pos.Line)
 			}
+		}
+	}
+}
+
+func readAllInvariantsDocs(t *testing.T) string {
+	t.Helper()
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	overviewPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
+	overviewRaw, err := os.ReadFile(overviewPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", overviewPath, err)
+	}
+
+	shardsDir := filepath.Join(repoRoot, "docs", "invariants")
+	entries, err := os.ReadDir(shardsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", shardsDir, err)
+	}
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".md") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+
+	parts := make([]string, 0, 1+len(names))
+	parts = append(parts, string(overviewRaw))
+	for _, name := range names {
+		p := filepath.Join(shardsDir, name)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		parts = append(parts, string(raw))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	// 1. Overview docs/INVARIANTS.md must stay strictly <= 24,000 bytes.
+	overviewPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
+	overviewRaw, err := os.ReadFile(overviewPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", overviewPath, err)
+	}
+	if len(overviewRaw) == 0 || len(overviewRaw) > 24_000 {
+		t.Fatalf("docs/INVARIANTS.md size is %d bytes, must be in (0, 24000]", len(overviewRaw))
+	}
+
+	// 2. docs/invariants/ must contain the exact 7 shard cards, each <= 42,000 bytes,
+	//    and zero version strings (\bv\d+\.\d+(?:\.\d+)?\b) in ## / ### headings.
+	wantShards := []string{
+		"01-shelf-http-and-auth.md",
+		"02-sqlite-tx-and-multi-db-schemas.md",
+		"03-union-archive-and-watch.md",
+		"04-kobo-feedback-and-ops.md",
+		"05-scrape-cjk-extmeta-and-netguard.md",
+		"06-webui-eink-and-android-shell.md",
+		"07-bubble-ai-and-filters.md",
+	}
+	shardsDir := filepath.Join(repoRoot, "docs", "invariants")
+	entries, err := os.ReadDir(shardsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", shardsDir, err)
+	}
+	var gotShards []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			t.Fatalf("docs/invariants must not contain subdirectory %q", entry.Name())
+		}
+		gotShards = append(gotShards, entry.Name())
+	}
+	sort.Strings(gotShards)
+	if len(gotShards) != len(wantShards) {
+		t.Fatalf("docs/invariants shard count = %d (%v), want exact 7 (%v)", len(gotShards), gotShards, wantShards)
+	}
+	for i := range wantShards {
+		if gotShards[i] != wantShards[i] {
+			t.Fatalf("docs/invariants shard[%d] = %q, want %q", i, gotShards[i], wantShards[i])
+		}
+	}
+
+	headingVersionRe := regexp.MustCompile(`\bv\d+\.\d+(?:\.\d+)?\b`)
+	for _, name := range wantShards {
+		p := filepath.Join(shardsDir, name)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		if len(raw) == 0 || len(raw) > 42_000 {
+			t.Fatalf("docs/invariants/%s size is %d bytes, must be in (0, 42000]", name, len(raw))
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		for idx, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+				if match := headingVersionRe.FindString(line); match != "" {
+					t.Fatalf("docs/invariants/%s:%d heading must not embed version token %q: %s", name, idx+1, match, line)
+				}
+			}
+		}
+	}
+
+	// 3. All 7 subdirectory AGENTS.md files must exist and stay <= 55 lines.
+	subdirAgents := []string{
+		"internal/database/AGENTS.md",
+		"internal/httpserver/AGENTS.md",
+		"internal/bangumi/AGENTS.md",
+		"internal/extmeta/AGENTS.md",
+		"web/reader/AGENTS.md",
+		"android/AGENTS.md",
+		"android/app/src/main/jni/AGENTS.md",
+	}
+	for _, rel := range subdirAgents {
+		p := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("missing required subdirectory %s: %v", rel, err)
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		if len(strings.TrimSpace(text)) == 0 {
+			t.Fatalf("%s must not be empty", rel)
+		}
+		text = strings.TrimSuffix(text, "\n")
+		lines := strings.Count(text, "\n") + 1
+		if lines > 55 {
+			t.Fatalf("%s has %d lines, limit is 55", rel, lines)
 		}
 	}
 }
