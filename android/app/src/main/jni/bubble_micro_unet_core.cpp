@@ -18,6 +18,10 @@
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#else
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 #include "bubble_micro_unet_core.h"
@@ -398,17 +402,7 @@ static void poolEnsureHelpersLocked(int32_t needHelpers) noexcept {
 }
 
 __attribute__((destructor)) static void poolShutdownOnUnload() noexcept {
-    pthread_mutex_lock(&gPoolMu);
-    gPoolShutdown = true;
-    pthread_cond_broadcast(&gPoolCvWork);
-    pthread_mutex_unlock(&gPoolMu);
-    for (int32_t i = 0; i < gPoolHelpersStarted; ++i) {
-        if (gPoolStarted[i]) {
-            pthread_join(gPoolThreads[i], nullptr);
-            gPoolStarted[i] = false;
-        }
-    }
-    gPoolHelpersStarted = 0;
+    bubbleMicroUNetShutdownThreadPool();
 }
 
 static void parallelFor(int32_t totalItems, ParallelTaskFn fn, void* ctx) noexcept {
@@ -422,6 +416,17 @@ static void parallelFor(int32_t totalItems, ParallelTaskFn fn, void* ctx) noexce
     }
 
     pthread_mutex_lock(&gPoolDispatchMu);
+    pthread_mutex_lock(&gPoolMu);
+    const bool poolShutDown = gPoolShutdown;
+    pthread_mutex_unlock(&gPoolMu);
+    if (poolShutDown) {
+        pthread_mutex_unlock(&gPoolDispatchMu);
+        for (int32_t i = 0; i < totalItems; ++i) {
+            fn(ctx, i, 0);
+        }
+        return;
+    }
+
     const int32_t nThreads = minI32(effThreads, totalItems);
     const int32_t needHelpers = nThreads - 1;
     poolEnsureHelpersLocked(needHelpers);
@@ -467,15 +472,19 @@ static inline void parallelFor(int32_t totalItems, ParallelTaskFn fn, void* ctx)
 
 #endif
 
+inline float quietNanF() noexcept {
+    return __builtin_nanf("");
+}
+
 inline float siluScalar(float x) noexcept {
-    if (!isfinite(x)) return (x > 0.0f) ? 80.0f : 0.0f;
+    if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 80.0f;
     return x / (1.0f + expf(-x));
 }
 
 inline float sigmoidScalar(float x) noexcept {
-    if (!isfinite(x)) return (x > 0.0f) ? 1.0f : 0.0f;
+    if (!isfinite(x)) return quietNanF();
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
     return 1.0f / (1.0f + expf(-x));
@@ -581,8 +590,33 @@ inline float dotPlane(const float* a, const float* b, size_t n) noexcept {
     }
     return sum;
 #else
-    float sum = 0.0f;
-    for (size_t i = 0u; i < n; ++i) {
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        acc0[0] += a[i + 0u] * b[i + 0u];
+        acc0[1] += a[i + 1u] * b[i + 1u];
+        acc0[2] += a[i + 2u] * b[i + 2u];
+        acc0[3] += a[i + 3u] * b[i + 3u];
+        acc1[0] += a[i + 4u] * b[i + 4u];
+        acc1[1] += a[i + 5u] * b[i + 5u];
+        acc1[2] += a[i + 6u] * b[i + 6u];
+        acc1[3] += a[i + 7u] * b[i + 7u];
+    }
+    for (; i + 4u <= n; i += 4u) {
+        acc0[0] += a[i + 0u] * b[i + 0u];
+        acc0[1] += a[i + 1u] * b[i + 1u];
+        acc0[2] += a[i + 2u] * b[i + 2u];
+        acc0[3] += a[i + 3u] * b[i + 3u];
+    }
+    const float tmp[4] = {
+        acc0[0] + acc1[0],
+        acc0[1] + acc1[1],
+        acc0[2] + acc1[2],
+        acc0[3] + acc1[3],
+    };
+    float sum = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    for (; i < n; ++i) {
         sum += a[i] * b[i];
     }
     return sum;
@@ -1436,6 +1470,7 @@ struct MhsaAttnCtx {
     size_t N;
     float scale;
     const CancelProbe* cancel;
+    int32_t* nonFiniteDetected;
 };
 
 static void mhsaAttnWorker(void* rawCtx, int32_t taskIdx, int32_t workerId) noexcept {
@@ -1471,27 +1506,56 @@ static void mhsaAttnWorker(void* rawCtx, int32_t taskIdx, int32_t workerId) noex
         }
 
         // Scale and numerically stable max-subtracted Softmax via expf.
-        float maxScore = scores[0] * scale;
-        scores[0] = maxScore;
-        for (size_t j = 1u; j < N; ++j) {
+        // Detect non-finite scores/sumExp without clamping finite scores (0-LSB exact parity).
+        float maxScore = 0.0f;
+        bool rowNonFinite = false;
+        for (size_t j = 0u; j < N; ++j) {
             const float s = scores[j] * scale;
             scores[j] = s;
-            if (s > maxScore) maxScore = s;
+            if (!isfinite(s)) {
+                rowNonFinite = true;
+            } else if (j == 0u || s > maxScore) {
+                maxScore = s;
+            }
         }
         float sumExp = 0.0f;
-        for (size_t j = 0u; j < N; ++j) {
-            const float e = expf(scores[j] - maxScore);
-            scores[j] = e;
-            sumExp += e;
+        if (!rowNonFinite) {
+            for (size_t j = 0u; j < N; ++j) {
+                const float diff = scores[j] - maxScore;
+                const float e = (diff <= -104.0f) ? 0.0f : expf(diff);
+                scores[j] = e;
+                sumExp += e;
+            }
+            if (!isfinite(sumExp) || !(sumExp > 0.0f)) {
+                rowNonFinite = true;
+            }
         }
-        const float invSum = (sumExp > 0.0f && isfinite(sumExp)) ? (1.0f / sumExp) : 0.0f;
+        if (rowNonFinite) {
+            if (c->nonFiniteDetected) {
+                __atomic_store_n(c->nonFiniteDetected, 1, __ATOMIC_RELAXED);
+            }
+            const float qnan = quietNanF();
+            for (int32_t d = 0; d < hd; ++d) {
+                Oh[static_cast<size_t>(d) * N + qi] = qnan;
+            }
+            continue;
+        }
+        const float invSum = 1.0f / sumExp;
         for (size_t j = 0u; j < N; ++j) {
             scores[j] *= invSum;
         }
 
         // O_h[d, qi] = sum_{j=0}^{N-1} V_h[d, j] * attn[qi, j]
         for (int32_t d = 0; d < hd; ++d) {
-            Oh[static_cast<size_t>(d) * N + qi] = dotPlane(Vh + static_cast<size_t>(d) * N, scores, N);
+            const float ov = dotPlane(Vh + static_cast<size_t>(d) * N, scores, N);
+            if (!isfinite(ov)) {
+                if (c->nonFiniteDetected) {
+                    __atomic_store_n(c->nonFiniteDetected, 1, __ATOMIC_RELAXED);
+                }
+                Oh[static_cast<size_t>(d) * N + qi] = quietNanF();
+            } else {
+                Oh[static_cast<size_t>(d) * N + qi] = ov;
+            }
         }
     }
 }
@@ -1511,7 +1575,8 @@ static BubbleStatusC tinyBottleneckMhsa(
     float* mhsaOut,
     float* mhsaScores,
     float* out,
-    const CancelProbe& cancel) noexcept {
+    const CancelProbe& cancel,
+    int32_t* nonFiniteDetected) noexcept {
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
     if (dAttn < 16 || dAttn > 128 || (dAttn & 3) != 0 || numHeads <= 0 || (dAttn % numHeads) != 0 ||
         H <= 0 || W <= 0 || H > 32 || W > 32) {
@@ -1595,7 +1660,7 @@ static BubbleStatusC tinyBottleneckMhsa(
     const int32_t tilesPerHead = static_cast<int32_t>((N + static_cast<size_t>(kMhsaQueryTile) - 1u) /
                                                       static_cast<size_t>(kMhsaQueryTile));
     MhsaAttnCtx attnCtx{
-        Q, K, V, mhsaOut, mhsaScores, numHeads, hd, tilesPerHead, N, attnScale, &cancel
+        Q, K, V, mhsaOut, mhsaScores, numHeads, hd, tilesPerHead, N, attnScale, &cancel, nonFiniteDetected
     };
     parallelFor(numHeads * tilesPerHead, &mhsaAttnWorker, &attnCtx);
     if (cancel.cancelled()) return BUBBLE_STATUS_CANCELED;
@@ -3176,6 +3241,29 @@ void bubbleMicroUNetSetThreadCount(int32_t numThreads) {
 #endif
 }
 
+void bubbleMicroUNetShutdownThreadPool(void) noexcept {
+#if BUBBLE_USE_PTHREAD_POOL
+    pthread_mutex_lock(&gPoolDispatchMu);
+    pthread_mutex_lock(&gPoolMu);
+    gPoolShutdown = true;
+    pthread_cond_broadcast(&gPoolCvWork);
+    pthread_mutex_unlock(&gPoolMu);
+    for (int32_t i = 0; i < gPoolHelpersStarted; ++i) {
+        if (gPoolStarted[i]) {
+            pthread_join(gPoolThreads[i], nullptr);
+            gPoolStarted[i] = false;
+        }
+    }
+    gPoolHelpersStarted = 0;
+    pthread_mutex_unlock(&gPoolDispatchMu);
+#endif
+}
+
+float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n) noexcept {
+    if (!a || !b || n == 0u) return 0.0f;
+    return dotPlane(a, b, n);
+}
+
 void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model) {
     if (!model) return;
     memset(model, 0, sizeof(*model));
@@ -3565,12 +3653,13 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
     OwnedPodBuf<uint8_t> compCoreBuf;
     OwnedPodBuf<uint8_t> cavHintBuf;
     OwnedPodBuf<uint32_t> queueBuf;
-    const bool hasCavityBufs =
-        whiteBuf.alloc(planeN) &&
-        whiteCoreBuf.alloc(planeN) &&
-        compCoreBuf.allocZeroed(planeN) &&
-        cavHintBuf.alloc(planeN) &&
-        queueBuf.alloc(planeN);
+    if (!whiteBuf.alloc(planeN) ||
+        !whiteCoreBuf.alloc(planeN) ||
+        !compCoreBuf.allocZeroed(planeN) ||
+        !cavHintBuf.alloc(planeN) ||
+        !queueBuf.alloc(planeN)) {
+        return BUBBLE_STATUS_OOM;
+    }
 
     // Dedicated uint8_t scratch buffers for v4 ch4 (strictly zero float* aliasing UB).
     OwnedPodBuf<uint8_t> lumaU8Buf;
@@ -3582,7 +3671,7 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
         }
     }
 
-    uint8_t* white = hasCavityBufs ? whiteBuf.data() : nullptr;
+    uint8_t* white = whiteBuf.data();
     uint8_t* lumaU8 = (inChannels == 5) ? lumaU8Buf.data() : nullptr;
 
     // 1. Composite premultiplied RGBA onto white paper, apply optional invertLuma, emit planar RGB [0..1].
@@ -3617,14 +3706,10 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
             chR[idx] = static_cast<float>(r) * inv255;
             chG[idx] = static_cast<float>(g) * inv255;
             chB[idx] = static_cast<float>(b) * inv255;
-            if (white || lumaU8) {
-                const int32_t luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
-                if (white) {
-                    white[idx] = (luma >= static_cast<int32_t>(BUBBLE_MABM_CAV_WHITE_LUMA_MIN)) ? 1u : 0u;
-                }
-                if (lumaU8) {
-                    lumaU8[idx] = static_cast<uint8_t>(luma);
-                }
+            const int32_t luma = (54 * r + 183 * g + 19 * b + 128) >> 8;
+            white[idx] = (luma >= static_cast<int32_t>(BUBBLE_MABM_CAV_WHITE_LUMA_MIN)) ? 1u : 0u;
+            if (lumaU8) {
+                lumaU8[idx] = static_cast<uint8_t>(luma);
             }
         }
     }
@@ -3643,7 +3728,7 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
     const int32_t escapePad = roundHalfUp(5.0f * sRatio);
     const int32_t dilR = roundHalfUp(2.0f * sRatio);
 
-    if (hasCavityBufs) {
+    {
         // 3. 1px 4-neighbor pre-erosion on interior [1..S-2] to seal 45-deg AA black-line seams;
         //    outer 1px border ring preserves white[].
         uint8_t* whiteCore = whiteCoreBuf.data();
@@ -3804,7 +3889,10 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
                 boxW <= maxEnclosedDim && boxH <= maxEnclosedDim) {
                 OwnedPodBuf<uint8_t> seenBuf;
                 OwnedPodBuf<uint8_t> candMaskBuf;
-                if (seenBuf.alloc(planeN) && candMaskBuf.allocZeroed(planeN)) {
+                if (!seenBuf.alloc(planeN) || !candMaskBuf.allocZeroed(planeN)) {
+                    return BUBBLE_STATUS_OOM;
+                }
+                {
                     uint8_t* seen = seenBuf.data();
                     uint8_t* candMask = candMaskBuf.data();
                     memcpy(seen, compCore, planeN);
@@ -4142,6 +4230,7 @@ BubbleStatusC bubbleMicroUNetForwardV4(
         botCur = botOther;
         botOther = tmp;
     }
+    int32_t mhsaNonFiniteDetected = 0;
     if (dAttn > 0) {
         const float* qkvW = W + wi;
         wi += static_cast<size_t>(3 * dAttn) * static_cast<size_t>(cb);
@@ -4155,7 +4244,7 @@ BubbleStatusC bubbleMicroUNetForwardV4(
             botCur, cb, S4, S4, dAttn, numHeads,
             qkvW, qkvB, projW, projB,
             useArena->mhsaQkv, useArena->mhsaOut, useArena->mhsaScores,
-            botOther, cancel);
+            botOther, cancel, &mhsaNonFiniteDetected);
         if (st != BUBBLE_STATUS_OK) { bubbleMicroUNetArenaFree(&localArena); return st; }
         float* tmp = botCur;
         botCur = botOther;
@@ -4249,6 +4338,16 @@ BubbleStatusC bubbleMicroUNetForwardV4(
     bubbleMicroUNetArenaFree(&localArena);
     if (wi != static_cast<size_t>(model->weightCount) || bi != static_cast<size_t>(model->biasCount)) {
         return BUBBLE_STATUS_INVALID_ARG;
+    }
+    if (__atomic_load_n(&mhsaNonFiniteDetected, __ATOMIC_RELAXED) != 0) {
+        const float qnan = quietNanF();
+        outProbStickerSxS[0] = qnan;
+        if (outProbOwnRimSxS != nullptr) {
+            outProbOwnRimSxS[0] = qnan;
+        }
+        if (outProbNeckWallSxS != nullptr) {
+            outProbNeckWallSxS[0] = qnan;
+        }
     }
     return BUBBLE_STATUS_OK;
 }

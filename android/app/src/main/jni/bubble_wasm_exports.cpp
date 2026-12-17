@@ -15,6 +15,10 @@
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#else
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 #include "bubble_detector_core.h"
@@ -437,11 +441,12 @@ __attribute__((used)) float expf(float x) {
     }
 
     constexpr double kInvLn2 = 1.44269504088896340735992468100189214;
-    constexpr double kLn2Hi = 0.693147180559945309417232121458176568;
+    constexpr double kLn2Hi = 6.93147180369123816490e-01;  // 0x3FE62E42FEE00000
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;  // 0x3DEA39EF35793C76
     const double xd = static_cast<double>(x);
     const double kd = __builtin_floor(xd * kInvLn2 + 0.5);
     const int32_t k = static_cast<int32_t>(kd);
-    const double r = xd - kd * kLn2Hi;
+    const double r = (xd - kd * kLn2Hi) - kd * kLn2Lo;
 
     // Degree-10 Taylor polynomial on |r| <= ln(2)/2 ≈ 0.3466 (error < 1e-12 in f64).
     double p = 1.0 / 3628800.0;

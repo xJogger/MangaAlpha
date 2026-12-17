@@ -59,8 +59,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter as ComposeColorFilter
+import androidx.compose.ui.graphics.ColorMatrix as ComposeColorMatrix
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -152,7 +154,7 @@ internal fun applyReaderColorMatrix(viewport: View, grayscale: Boolean, inverted
     )
 }
 
-internal fun readerColorFilter(grayscale: Boolean, inverted: Boolean): ColorMatrixColorFilter {
+private fun buildReaderColorMatrix(grayscale: Boolean, inverted: Boolean): ColorMatrix {
     val matrix = ColorMatrix()
     if (grayscale) matrix.setSaturation(0f)
     if (inverted) {
@@ -167,7 +169,17 @@ internal fun readerColorFilter(grayscale: Boolean, inverted: Boolean): ColorMatr
             ),
         )
     }
-    return ColorMatrixColorFilter(matrix)
+    return matrix
+}
+
+internal fun readerColorFilter(grayscale: Boolean, inverted: Boolean): ColorMatrixColorFilter =
+    ColorMatrixColorFilter(buildReaderColorMatrix(grayscale, inverted))
+
+internal fun readerComposeColorFilter(grayscale: Boolean, inverted: Boolean): ComposeColorFilter? {
+    if (!grayscale && !inverted) return null
+    return ComposeColorFilter.colorMatrix(
+        ComposeColorMatrix(buildReaderColorMatrix(grayscale, inverted).array.copyOf()),
+    )
 }
 
 @Composable

@@ -109,6 +109,8 @@ export interface NaturalStickerRenderInput {
     bubbleCenter?: { x: number; y: number } | null;
     /** True ONLY for explicit manual local loupe (long-press / right-click / hotkey) on non-bubble regions. */
     allowManualFallback?: boolean;
+    /** True when the input ROI pixels are still baked-inverted (uninvert luma for detection/cutout). */
+    invertLuma?: boolean;
 }
 
 export interface NaturalStickerRenderOutput {
@@ -834,6 +836,7 @@ export function renderNaturalBubbleSticker(
         return computeModelValidPageBounds(activeRoi, MABM_INPUT_SIZE);
     };
 
+    const invertLuma = input.invertLuma === true;
     let probSticker: Float32Array;
     let probRim: Float32Array | null = null;
     let probNeckWall: Float32Array | null = null;
@@ -843,7 +846,7 @@ export function renderNaturalBubbleSticker(
         probRim = null;
         probNeckWall = null;
         usedNeuralModel = false;
-        return wasm.classicFallbackMaskClipped(activeModelRgba, activeTapX, activeTapY, classicValid, false);
+        return wasm.classicFallbackMaskClipped(activeModelRgba, activeTapX, activeTapY, classicValid, invertLuma);
     };
 
     if (
@@ -883,7 +886,7 @@ export function renderNaturalBubbleSticker(
         usedNeuralModel = Boolean(input.cachedUsedNeural);
     } else if (hasUsableNeuralModel) {
         if (loadedInChannels === 5 || loadedArchId === 4) {
-            const tensor = wasm.buildMicroUNetInputRgbaV4(activeModelRgba, gridSize, loadedInChannels, activeTapX, activeTapY, false);
+            const tensor = wasm.buildMicroUNetInputRgbaV4(activeModelRgba, gridSize, loadedInChannels, activeTapX, activeTapY, invertLuma);
             const v4 = wasm.forwardV4(tensor);
             if (
                 hasOnlyFiniteValues(v4.sticker) &&
@@ -898,7 +901,7 @@ export function renderNaturalBubbleSticker(
                 probSticker = runClassicFallback();
             }
         } else {
-            const tensor = wasm.buildMicroUNetInputRgba(activeModelRgba, gridSize, activeTapX, activeTapY, false);
+            const tensor = wasm.buildMicroUNetInputRgba(activeModelRgba, gridSize, activeTapX, activeTapY, invertLuma);
             const dual = wasm.forwardDual(tensor);
             if (hasOnlyFiniteValues(dual.sticker) && (!dual.ownRim || hasOnlyFiniteValues(dual.ownRim))) {
                 probSticker = dual.sticker;
@@ -921,7 +924,7 @@ export function renderNaturalBubbleSticker(
         probNeckWall,
         guideRgba: activeModelRgba,
         size: gridSize,
-        invertLuma: false,
+        invertLuma,
         isDarkBubble: (input.bubbleKind === 'dark' ? 1 : 2) as 1 | 2,
         tapX: activeTapX,
         tapY: activeTapY,
@@ -1050,7 +1053,7 @@ export function renderNaturalBubbleSticker(
         validW: hdPixelWidth,
         validH: hdPixelHeight,
         isDarkBubble,
-        invertLuma: false,
+        invertLuma,
     };
 
     let outRgba: Uint8ClampedArray;

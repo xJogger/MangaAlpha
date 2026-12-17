@@ -529,6 +529,7 @@ interface WorkerStickerRequest {
     devicePixelRatio?: number;
     allowExpand?: boolean;
     allowManualFallback?: boolean;
+    invertLuma?: boolean;
     modelBytes: Uint8Array | null;
     wasmBytes: Uint8Array | null;
     wasmUrl: string | null;
@@ -605,7 +606,6 @@ const STICKER_WORKER_TIMEOUT_MS = 6000;
 const MODEL_GRACE_MS = 250;
 const MAX_STICKER_HD_LONG_SIDE = 1280;
 const MAX_STICKER_HD_PIXELS = 2_000_000;
-const MAX_CACHE_ENTRIES_PER_IMAGE = 1;
 
 let cache = new WeakMap<HTMLImageElement, CacheEntry>();
 let imageGenerations = new WeakMap<HTMLImageElement, number>();
@@ -1479,20 +1479,32 @@ async function runFullPageDetection(
     const syncWasm = getLoadedBubbleWasmBytes();
     const needsAsyncWasm = Boolean(!syncWasm && typeof fetch === 'function' && resolveSameOriginWasmUrl());
     let sourceImg: ReadableImageSource = syncDecoded ?? img;
+    let isUnfilteredOverride = Boolean(syncDecoded);
     let wasmBytes: Uint8Array | null = syncWasm;
     if (needsAsyncUnfiltered && needsAsyncWasm) {
-        const [resolvedImg, resolvedWasm] = await Promise.all([
-            resolveUnfilteredImage(img).then((res) => res.sourceImg),
+        const [resolved, resolvedWasm] = await Promise.all([
+            resolveUnfilteredImage(img),
             resolveWasmBytesWithGrace(MODEL_GRACE_MS),
         ]);
-        sourceImg = resolvedImg;
+        sourceImg = resolved.sourceImg;
+        isUnfilteredOverride = resolved.isUnfilteredOverride;
         wasmBytes = resolvedWasm;
     } else if (needsAsyncUnfiltered) {
-        sourceImg = (await resolveUnfilteredImage(img)).sourceImg;
+        const resolved = await resolveUnfilteredImage(img);
+        sourceImg = resolved.sourceImg;
+        isUnfilteredOverride = resolved.isUnfilteredOverride;
     } else if (needsAsyncWasm) {
         wasmBytes = await resolveWasmBytesWithGrace(MODEL_GRACE_MS);
     }
     if (isStale()) return [];
+    const needsUninvert = Boolean(
+        !isUnfilteredOverride &&
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
+    const effectiveOptions: BubbleDetectionRequestOptions = needsUninvert
+        ? { ...options, invertLuma: true }
+        : options;
     const sourceDims = getReadableSourceDims(sourceImg);
     const dispScaleX = img.naturalWidth / Math.max(1, sourceDims.width);
     const dispScaleY = img.naturalHeight / Math.max(1, sourceDims.height);
@@ -1501,7 +1513,7 @@ async function runFullPageDetection(
     const merged: BubbleCandidate[] = [];
     if (detector.id !== BUILTIN_DETECTOR_ID) {
         try {
-            merged.push(...(await detectWithCustomDetector(sourceImg, detector, options, longSide, isStale)));
+            merged.push(...(await detectWithCustomDetector(sourceImg, detector, effectiveOptions, longSide, isStale)));
         } catch (error) {
             if (isSupersededError(error) || isStale()) return [];
         }
@@ -1513,7 +1525,7 @@ async function runFullPageDetection(
                 sourceImg,
                 band,
                 longSide,
-                options,
+                effectiveOptions,
                 taskMeta,
                 () => entry.priority,
                 wasmBytes,
@@ -1535,7 +1547,6 @@ async function runFullPageDetection(
     const result = ordered.slice(0, options.maxCandidates ?? 200);
     if (!isStale() && getBubbleDetectorSourceToken(img) === token) {
         cache.set(img, { token, bubbles: result, timestamp: Date.now() });
-        if (MAX_CACHE_ENTRIES_PER_IMAGE < 1) cache.delete(img);
     }
     return result;
 }
@@ -2245,6 +2256,7 @@ function readSquareModelRoi(
     img: ReadableImageSource,
     roi: NaturalStickerRoi,
     modelSize = roi.modelSize ?? MABM_INPUT_SIZE,
+    padColor = '#ffffff',
 ): Uint8ClampedArray | null {
     if (typeof document === 'undefined') return null;
     const size = normalizeModelGridSize(modelSize);
@@ -2258,7 +2270,7 @@ function readSquareModelRoi(
         return null;
     }
     try {
-        context.fillStyle = '#ffffff';
+        context.fillStyle = padColor;
         context.fillRect(0, 0, size, size);
         context.imageSmoothingEnabled = true;
         context.imageSmoothingQuality = 'high';
@@ -2515,6 +2527,12 @@ export async function renderNaturalStickerForImage(
     if (isStale()) return null;
 
     const meta = getUnfilteredPageSource(img);
+    const needsUninvert = Boolean(
+        !isUnfilteredOverride &&
+            meta?.hasBakedOverride &&
+            (meta.hasInvert || img.dataset?.readerHasInvert === 'true'),
+    );
+    const modelPadColor = needsUninvert ? '#000000' : '#ffffff';
     const effectiveColorFilter =
         meta?.hasBakedOverride && !isUnfilteredOverride ? null : (options.colorFilter ?? null);
 
@@ -2548,11 +2566,11 @@ export async function renderNaturalStickerForImage(
         allowExpand: boolean,
     ): Promise<WorkerStickerOutcome | null> => {
         const gridSize = normalizeModelGridSize(roi.modelSize);
-        const modelRgba = readSquareModelRoi(sourceImg, roi, gridSize);
+        const modelRgba = readSquareModelRoi(sourceImg, roi, gridSize, modelPadColor);
         const hdRegion = readHdStickerRegion(sourceImg, roi, targetPixelScale);
         if (!modelRgba || !hdRegion || isStale()) return null;
 
-        const cacheKey = `${sourceToken}|${gridSize}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}`;
+        const cacheKey = `${sourceToken}|${gridSize}|${roi.roiX},${roi.roiY},${roi.roiSpan}|${Math.round(roi.tapModelX)},${Math.round(roi.tapModelY)}|inv:${needsUninvert ? 1 : 0}`;
         try {
             return await runStickerOnWorker(
                 {
@@ -2569,6 +2587,7 @@ export async function renderNaturalStickerForImage(
                     devicePixelRatio: options.devicePixelRatio,
                     allowExpand,
                     allowManualFallback: Boolean(options.allowManualFallback),
+                    invertLuma: needsUninvert,
                     modelBytes,
                     wasmBytes,
                     wasmUrl: resolveSameOriginWasmUrl(),
@@ -2587,7 +2606,7 @@ export async function renderNaturalStickerForImage(
             await yieldToMainThread();
             if (isStale() || !mainThreadWasm) return null;
             // Worker crashed transiently: reuse single-source WASM on freshly re-read pixels (zero network).
-            const fallbackModel = readSquareModelRoi(sourceImg, roi, MABM_INPUT_SIZE);
+            const fallbackModel = readSquareModelRoi(sourceImg, roi, MABM_INPUT_SIZE, modelPadColor);
             const fallbackHd = readHdStickerRegion(sourceImg, roi, targetPixelScale);
             if (!fallbackModel || !fallbackHd || isStale()) return null;
             const fallbackScale = MABM_INPUT_SIZE / gridSize;
@@ -2614,6 +2633,7 @@ export async function renderNaturalStickerForImage(
                         shadowEnabled: options.shadowEnabled,
                         allowExpand,
                         allowManualFallback: Boolean(options.allowManualFallback),
+                        invertLuma: needsUninvert,
                     },
                     mainThreadWasm,
                 );

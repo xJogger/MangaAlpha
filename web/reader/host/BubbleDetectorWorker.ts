@@ -78,6 +78,7 @@ export interface BubbleWorkerRenderStickerRequest {
     devicePixelRatio?: number;
     allowExpand?: boolean;
     allowManualFallback?: boolean;
+    invertLuma?: boolean;
 }
 
 export type BubbleWorkerRequest =
@@ -150,6 +151,7 @@ const workerScope = self as unknown as WorkerScope;
 let wasmInstance: BubbleCoreWasm | null = null;
 let wasmInitPromise: Promise<BubbleCoreWasm> | null = null;
 let pendingModelBuffer: ArrayBuffer | null = null;
+let pendingModelOomError: Error | null = null;
 let serialChain: Promise<void> = Promise.resolve();
 
 interface CachedProbEntry {
@@ -194,19 +196,32 @@ function loadPendingModelIntoWasm(wasm: BubbleCoreWasm): void {
     if (!pendingModelBuffer) return;
     const buf = pendingModelBuffer;
     pendingModelBuffer = null;
-    const info = wasm.loadModel(buf);
-    if (info.loaded) {
-        // Invalidate stale cached masks whenever a new neural model (arch=2/3/4) is loaded.
-        probCache.clear();
+    try {
+        const info = wasm.loadModel(buf);
+        if (info.loaded) {
+            // Invalidate stale cached masks whenever a new neural model (arch=2/3/4) is loaded.
+            probCache.clear();
+        }
+    } catch (error) {
+        if (isWasmOomError(error)) {
+            throw error;
+        }
+        // Ignore malformed/corrupt model buffer; classic WASM fallback remains operational.
     }
 }
 
-async function ensureWasmReady(
+function consumePendingModelOomError(): void {
+    if (!pendingModelOomError) return;
+    const error = pendingModelOomError;
+    pendingModelOomError = null;
+    throw error;
+}
+
+async function ensureWasmInstance(
     wasmBuffer?: ArrayBuffer,
     wasmUrl?: string,
 ): Promise<BubbleCoreWasm> {
     if (wasmInstance) {
-        loadPendingModelIntoWasm(wasmInstance);
         return wasmInstance;
     }
     if (!wasmInitPromise) {
@@ -224,20 +239,31 @@ async function ensureWasmReady(
         })();
     }
     try {
-        const instance = await wasmInitPromise;
-        loadPendingModelIntoWasm(instance);
-        return instance;
+        return await wasmInitPromise;
     } catch (error) {
         wasmInitPromise = null;
         throw error;
     }
 }
 
+async function ensureWasmReady(
+    wasmBuffer?: ArrayBuffer,
+    wasmUrl?: string,
+): Promise<BubbleCoreWasm> {
+    const instance = await ensureWasmInstance(wasmBuffer, wasmUrl);
+    consumePendingModelOomError();
+    loadPendingModelIntoWasm(instance);
+    return instance;
+}
+
 async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
     if (request.type === 'initWasm') {
         try {
             await ensureWasmReady(request.wasmBuffer, request.wasmUrl);
-        } catch {
+        } catch (error) {
+            if (isWasmOomError(error)) {
+                pendingModelOomError = error instanceof Error ? error : new Error('Bubble WASM OOM');
+            }
             // Deferred to next operation error report so the caller receives a scoped failure.
         }
         return;
@@ -249,7 +275,10 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
             if (wasmInstance) {
                 try {
                     loadPendingModelIntoWasm(wasmInstance);
-                } catch {
+                } catch (error) {
+                    if (isWasmOomError(error)) {
+                        pendingModelOomError = error instanceof Error ? error : new Error('Bubble WASM OOM');
+                    }
                     // Ignore malformed model buffer; classic WASM fallback remains operational.
                 }
             }
@@ -278,10 +307,11 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
         try {
             wasm = await ensureWasmReady(undefined, request.wasmUrl);
         } catch (error) {
+            const oom = isWasmOomError(error);
             workerScope.postMessage({
                 id: request.id,
                 error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
-                wasmLoadFailed: true,
+                ...(oom ? { oom: true } : { wasmLoadFailed: true }),
             });
             return;
         }
@@ -305,6 +335,7 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
                     cachedUsedNeural: cached?.usedNeuralModel ?? false,
                     allowExpand: request.allowExpand,
                     allowManualFallback: request.allowManualFallback,
+                    invertLuma: request.invertLuma === true,
                 },
                 wasm,
             );
@@ -376,10 +407,11 @@ async function handleRequest(request: BubbleWorkerRequest): Promise<void> {
     try {
         wasm = await ensureWasmReady(undefined, request.wasmUrl);
     } catch (error) {
+        const oom = isWasmOomError(error);
         workerScope.postMessage({
             id: request.id,
             error: error instanceof Error ? error.message : 'Failed to initialize bubble_core.wasm',
-            wasmLoadFailed: true,
+            ...(oom ? { oom: true } : { wasmLoadFailed: true }),
         });
         return;
     }

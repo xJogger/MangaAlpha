@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.RectangleShape
@@ -75,6 +76,7 @@ internal fun NaturalBubbleStickerOverlay(
     modifier: Modifier = Modifier,
     einkMode: Boolean = LocalReaderEinkMode.current,
     agslImageModifier: Modifier = Modifier,
+    imageColorFilter: ColorFilter? = null,
     rgbaOverlay: (@Composable () -> Unit)? = null,
     applyMaskedRgbaOnAgsl: Boolean = false,
     onBackdropLongPress: ((Offset) -> Unit)? = null,
@@ -210,6 +212,7 @@ internal fun NaturalBubbleStickerOverlay(
                             contentDescription = "原位放大的漫画气泡",
                             contentScale = ContentScale.FillBounds,
                             filterQuality = FilterQuality.High,
+                            colorFilter = imageColorFilter,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .testTag("natural_bubble_sticker_foreground")
@@ -231,6 +234,7 @@ internal fun NaturalBubbleStickerOverlay(
                         contentDescription = "原位放大的漫画气泡",
                         contentScale = ContentScale.FillBounds,
                         filterQuality = FilterQuality.High,
+                        colorFilter = imageColorFilter,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("natural_bubble_sticker_foreground")
@@ -262,6 +266,7 @@ internal fun NaturalBubbleStickerOverlay(
                         contentDescription = "原位放大的漫画气泡",
                         contentScale = ContentScale.Fit,
                         filterQuality = FilterQuality.High,
+                        colorFilter = imageColorFilter,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("natural_bubble_sticker_foreground")

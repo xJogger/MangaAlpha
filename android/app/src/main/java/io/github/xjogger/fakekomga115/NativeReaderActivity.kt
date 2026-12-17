@@ -144,6 +144,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderUnlockDialog
 import io.github.xjogger.fakekomga115.reader.ui.VerticalChapterNavigator
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderColorMatrix
 import io.github.xjogger.fakekomga115.reader.ui.applyReaderSystemBarAppearance
+import io.github.xjogger.fakekomga115.reader.ui.readerComposeColorFilter
 import io.github.xjogger.fakekomga115.reader.ui.readerNavigationBarInsets
 import io.github.xjogger.fakekomga115.reader.ui.readerStatusBarInsets
 import io.github.xjogger.fakekomga115.reader.viewer.ChapterTransitionAppearance
@@ -202,6 +203,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var mangaFilterPreview by mutableStateOf<ReaderMangaFilter?>(null)
     private var compareOriginal by mutableStateOf(false)
     private var activeAgslActive by mutableStateOf(false)
+    private var activeViewportMatrix by mutableStateOf(false to false)
     private var activeViewportAgslSignature: String? = null
     private var activeColorLut: PrecomputedColorLut? = null
     private var bubbleCoordinator: BubbleDetectionCoordinator? = null
@@ -213,6 +215,43 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var activeFallbackBubbleBitmap: RetainedBitmap? = null
     private var activeFallbackBubbleSlot: BubblePageSlotKey? = null
     private var lastSafeInsets: Insets = Insets.NONE
+    private var lastGeometryConfig: ReaderGeometryConfigSnapshot? = null
+    private var lastViewportPaddingLeft = 0
+    private var lastViewportPaddingTop = 0
+    private var lastViewportPaddingRight = 0
+    private var lastViewportPaddingBottom = 0
+    private val viewportLayoutOutlineRefreshRunnable = Runnable {
+        if (!closing && !isDestroyed) {
+            refreshBubbleOutlines()
+        }
+    }
+    private val viewportLayoutChangeListener = View.OnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+        val padLeft = view.paddingLeft
+        val padTop = view.paddingTop
+        val padRight = view.paddingRight
+        val padBottom = view.paddingBottom
+        val paddingChanged =
+            padLeft != lastViewportPaddingLeft ||
+                padTop != lastViewportPaddingTop ||
+                padRight != lastViewportPaddingRight ||
+                padBottom != lastViewportPaddingBottom
+        lastViewportPaddingLeft = padLeft
+        lastViewportPaddingTop = padTop
+        lastViewportPaddingRight = padRight
+        lastViewportPaddingBottom = padBottom
+
+        val boundsChanged =
+            left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom
+        val hadPreviousLayout = (oldRight - oldLeft) > 0 && (oldBottom - oldTop) > 0
+        if (!boundsChanged && !paddingChanged) return@OnLayoutChangeListener
+        if (!hadPreviousLayout && !paddingChanged) return@OnLayoutChangeListener
+
+        if (bubbleController?.isOpen == true) {
+            dismissBubblePopup()
+        }
+        view.removeCallbacks(viewportLayoutOutlineRefreshRunnable)
+        view.postOnAnimation(viewportLayoutOutlineRefreshRunnable)
+    }
     private var seriesId = ""
     private var seriesTitle by mutableStateOf("")
     private var incognito = false
@@ -403,6 +442,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         root = FrameLayout(this)
         viewport = FrameLayout(this)
+        lastGeometryConfig = ReaderGeometryConfigSnapshot.from(resources.configuration)
+        viewport.addOnLayoutChangeListener(viewportLayoutChangeListener)
         root.addView(viewport, FrameLayout.LayoutParams(-1, -1))
         root.addView(
             ComposeView(this).apply {
@@ -495,9 +536,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } else {
             Modifier
         }
+        val bubbleImageColorFilter = remember(activeViewportMatrix) {
+            readerComposeColorFilter(
+                grayscale = activeViewportMatrix.first,
+                inverted = activeViewportMatrix.second,
+            )
+        }
         val bubbleRgbaOverlay: (@Composable () -> Unit)? = effectConfig?.takeIf { it.colorFilterEnabled }?.let { cfg ->
             { ReaderRgbaFilterCanvas(cfg) }
         }
+        val applyMaskedRgbaOnViewportEffect =
+            (activeAgslActive || bubbleImageColorFilter != null) && bubbleRgbaOverlay != null
         val bubbleOpenPageMenu: (() -> Unit)? = if (
             bubblePopupState?.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE &&
             lastLongPressTargetForBubble != null
@@ -531,6 +580,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     onToggleZoom = { bubbleController?.toggleZoomMode() },
                     onBackdropTap = { dismissBubblePopup() },
                     imageModifier = bubbleImageModifier,
+                    imageColorFilter = bubbleImageColorFilter,
                     rgbaOverlay = bubbleRgbaOverlay,
                     onOpenPageMenu = bubbleOpenPageMenu,
                 )
@@ -541,8 +591,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     onToggleZoom = { bubbleController?.toggleZoomMode() },
                     onBackdropTap = { dismissBubblePopup() },
                     agslImageModifier = bubbleImageModifier,
+                    imageColorFilter = bubbleImageColorFilter,
                     rgbaOverlay = bubbleRgbaOverlay,
-                    applyMaskedRgbaOnAgsl = activeAgslActive && bubbleRgbaOverlay != null,
+                    applyMaskedRgbaOnAgsl = applyMaskedRgbaOnViewportEffect,
                     onBackdropLongPress = if (snapshot?.bubbleConfig?.triggerMode == BubbleTriggerMode.LONG_PRESS_BUBBLE) {
                         { offset -> handleBubbleBackdropLongPress(offset.x, offset.y) }
                     } else {
@@ -2264,6 +2315,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         } else {
             false to false
         }
+        val viewportMatrixActive = targetMatrix.first || targetMatrix.second
+        activeViewportMatrix = targetMatrix
         if (targetMatrix != appliedMatrix) {
             applyReaderColorMatrix(viewport, targetMatrix.first, targetMatrix.second)
             appliedMatrix = targetMatrix
@@ -2280,12 +2333,13 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleController?.colorizeCropBitmap = viewerLut?.let { lut ->
             { bmp: Bitmap -> lut.applyInPlace(bmp) }
         }
-        bubbleController?.applyStickerRgbaTint = if (!einkMode && !activeAgslActive && effects?.colorFilterEnabled == true) {
-            val rgbaSnapshot = effects
-            { bmp: Bitmap -> applyRgbaPaperTintToBitmap(bmp, rgbaSnapshot) }
-        } else {
-            null
-        }
+        bubbleController?.applyStickerRgbaTint =
+            if (!einkMode && !activeAgslActive && !viewportMatrixActive && effects?.colorFilterEnabled == true) {
+                val rgbaSnapshot = effects
+                { bmp: Bitmap -> applyRgbaPaperTintToBitmap(bmp, rgbaSnapshot) }
+            } else {
+                null
+            }
         if (snapshot != null && requestedOrientation != snapshot.orientation.activityFlag) {
             requestedOrientation = snapshot.orientation.activityFlag
         }
@@ -2355,8 +2409,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val nextGeometry = ReaderGeometryConfigSnapshot.from(newConfig)
+        val geometryChanged = lastGeometryConfig != null && lastGeometryConfig != nextGeometry
+        lastGeometryConfig = nextGeometry
+        if (geometryChanged && bubbleController?.isOpen == true) {
+            dismissBubblePopup()
+        }
         renderViewer(layout = newConfig)
         applyAppearance(newConfig)
+        if (geometryChanged && ::viewport.isInitialized) {
+            viewport.removeCallbacks(viewportLayoutOutlineRefreshRunnable)
+            viewport.postOnAnimation(viewportLayoutOutlineRefreshRunnable)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -2513,7 +2577,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         bubbleCoordinator = null
         releaseFallbackBubbleBitmap()
         BubbleDetectorNative.releaseMicroUNetArena()
-        if (::viewport.isInitialized) removeViewer()
+        if (::viewport.isInitialized) {
+            viewport.removeOnLayoutChangeListener(viewportLayoutChangeListener)
+            viewport.removeCallbacks(viewportLayoutOutlineRefreshRunnable)
+            removeViewer()
+        }
         readerScope.cancel()
         if (::store.isInitialized) ReaderWrites.scope.launch(Dispatchers.IO) { store.close() }
         super.onDestroy()
@@ -2535,6 +2603,26 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             host.startActivityForResult(intent, requestCode)
             return true
         }
+    }
+}
+
+internal data class ReaderGeometryConfigSnapshot(
+    val orientation: Int,
+    val screenWidthDp: Int,
+    val screenHeightDp: Int,
+    val smallestScreenWidthDp: Int,
+    val screenLayout: Int,
+    val densityDpi: Int,
+) {
+    companion object {
+        fun from(config: Configuration) = ReaderGeometryConfigSnapshot(
+            orientation = config.orientation,
+            screenWidthDp = config.screenWidthDp,
+            screenHeightDp = config.screenHeightDp,
+            smallestScreenWidthDp = config.smallestScreenWidthDp,
+            screenLayout = config.screenLayout,
+            densityDpi = config.densityDpi,
+        )
     }
 }
 

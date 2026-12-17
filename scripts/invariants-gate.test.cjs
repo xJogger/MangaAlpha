@@ -1522,8 +1522,8 @@ test('invariant: §5.14/§6.1 v4.5.1 1A cover placeholder=1, cover-empty zero-re
   const readerReturn = fs.readFileSync(READER_RETURN_JS, 'utf8');
   assert.match(
     readerReturn,
-    /\/api\/v1\/series\/'\s*\+\s*seriesId\s*\+\s*'\/thumbnail\?placeholder=1'/,
-    'android reader-return.js must request /thumbnail?placeholder=1 (§5.14)'
+    /\/api\/v1\/series\/'\s*\+\s*seriesId\s*\+\s*'\/thumbnail\?u='\s*\+\s*encodeURIComponent\(userId\)[\s\S]{0,120}&defer=1&placeholder=1/,
+    'android reader-return.js must request /thumbnail?u=<uid>[&v=<ver>]&defer=1&placeholder=1 (§3.1/§5.14)'
   );
 
   const modules = readUIModules();

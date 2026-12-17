@@ -6,6 +6,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#else
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include "bubble_detector_core.h"
 #include "bubble_micro_unet_core.h"
 
@@ -16,6 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if defined(BUBBLE_ENABLE_PTHREAD_POOL)
+#include <pthread.h>
+#endif
 
 namespace {
 
@@ -6285,6 +6297,304 @@ static bool testWp3BlackSurroundBubbleAndBoldInternalGlyphNoPinhole() {
     return true;
 }
 
+// 62. (v4.5.2 4-P1-3) Non-finite input (NaN / ±Inf) & MHSA Softmax overflow propagate explicit qNaN
+//     while keeping normal finite weights strictly 0-LSB deterministic.
+static bool testV452NonFiniteInputAndMhsaOverflowPropagatesQnan() {
+    uint8_t* raw = nullptr;
+    size_t rawSize = 0u;
+    CHECK(buildSyntheticArch4Mabm(256, 8, 12, 16, 24, 32, 1, 12, 3, 5, 16, 4, 0, &raw, &rawSize),
+          "build tiny arch=4 failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK, "load tiny arch=4 failed");
+    free(raw);
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena ensure failed");
+
+    TestImage img;
+    CHECK(img.init(256, 256, 235), "256x256 test img init failed");
+    img.ellipse(128, 128, 64, 52, 12, 0);
+    img.ellipse(128, 128, 59, 47, 252, 0);
+    img.drawText(128, 128, 3, 2, 10, 14);
+
+    const size_t nPix = 256u * 256u;
+    float* in5 = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+    float* inBad = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+    float* s1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* r1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* n1 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* s4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* r4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* n4 = static_cast<float*>(malloc(nPix * sizeof(float)));
+    CHECK(in5 && inBad && s1 && r1 && n1 && s4 && r4 && n4, "alloc failed");
+
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, 256, 5, 128.0f, 128.0f, 0u, in5) == BUBBLE_STATUS_OK,
+          "build 5-ch input failed");
+
+    // 1. Normal finite weights: 1T vs 4T strictly 0-LSB identical and all outputs finite in [0, 1].
+    bubbleMicroUNetSetThreadCount(1);
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s1, r1, n1, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "normal 1T forward failed");
+    bubbleMicroUNetSetThreadCount(4);
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "normal 4T forward failed");
+    CHECK(memcmp(s1, s4, nPix * sizeof(float)) == 0 &&
+          memcmp(r1, r4, nPix * sizeof(float)) == 0 &&
+          memcmp(n1, n4, nPix * sizeof(float)) == 0,
+          "normal arch=4 1T vs 4T must be 0-LSB identical");
+    for (size_t i = 0u; i < nPix; ++i) {
+        CHECK(isfinite(s1[i]) && s1[i] >= 0.0f && s1[i] <= 1.0f, "normal s1[%zu]=%f invalid", i, s1[i]);
+        CHECK(isfinite(r1[i]) && r1[i] >= 0.0f && r1[i] <= 1.0f, "normal r1[%zu]=%f invalid", i, r1[i]);
+        CHECK(isfinite(n1[i]) && n1[i] >= 0.0f && n1[i] <= 1.0f, "normal n1[%zu]=%f invalid", i, n1[i]);
+    }
+
+    // 2. Non-finite inputs (qNaN, +Inf, -Inf) must propagate NaN through siluScalar/sigmoidScalar
+    //    (Architect refinement #5: never silently washed to finite 0.0f / 1.0f / 80.0f).
+    const float badInputs[3] = {
+        __builtin_nanf(""),
+        __builtin_inff(),
+        -__builtin_inff(),
+    };
+    for (int bi = 0; bi < 3; ++bi) {
+        memcpy(inBad, in5, 5u * nPix * sizeof(float));
+        inBad[0] = badInputs[bi];
+        CHECK(bubbleMicroUNetForwardV4(&model, &arena, inBad, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+              "badInput[%d] forward must still return OK", bi);
+        bool sawNan = false;
+        for (size_t i = 0u; i < nPix; ++i) {
+            if (isnan(s4[i])) {
+                sawNan = true;
+                break;
+            }
+        }
+        CHECK(sawNan, "badInput[%d] must propagate explicit NaN to output sticker map", bi);
+    }
+
+    // 3. MHSA Softmax overflow (Q*K -> +Inf) must set nonFiniteDetected, return BUBBLE_STATUS_OK,
+    //    and poison outProbSticker[0], ownRim[0], neckWall[0] with explicit qNaN.
+    //    Bias offset of mhsa_qkv for (8, 12, 16, 24, 32, nBot=1):
+    //      enc0(8)+res0(16)+down1(20)+res1(24)+down2(28)+res2(32)+down3(40)+res3(48)+down4(56)+bot0(64) = 336.
+    const size_t qBiasOff = 336u;
+    const size_t kBiasOff = 336u + 16u;
+    for (size_t k = 0u; k < 16u; ++k) {
+        model.biases[qBiasOff + k] = 1.0e20f;
+        model.biases[kBiasOff + k] = 1.0e20f;
+    }
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, s4, r4, n4, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "MHSA overflow forward must return BUBBLE_STATUS_OK");
+    CHECK(isnan(s4[0]) && isnan(r4[0]) && isnan(n4[0]),
+          "MHSA overflow must write qNaN to sticker[0]/ownRim[0]/neckWall[0]");
+
+    free(in5);
+    free(inBad);
+    free(s1);
+    free(r1);
+    free(n1);
+    free(s4);
+    free(r4);
+    free(n4);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+    return true;
+}
+
+// 63. (v4.5.2 4-P2-3) dotPlane 8-way + 4-way + tail reduction exact 0-LSB parity across
+//     aligned and non-aligned vector lengths and pointer offsets.
+static bool testV452DotPlaneNonAlignedZeroLsbParity() {
+    constexpr size_t kMaxLen = 140u;
+    float a[kMaxLen + 4u];
+    float b[kMaxLen + 4u];
+    uint32_t rng = 0x13579BDFu;
+    for (size_t i = 0u; i < kMaxLen + 4u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        a[i] = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+        rng = rng * 1664525u + 1013904223u;
+        b[i] = (static_cast<float>((rng >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+    }
+
+    auto refDot8Way = [](const float* pa, const float* pb, size_t n) -> float {
+        float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        size_t i = 0u;
+        for (; i + 8u <= n; i += 8u) {
+            for (size_t lane = 0u; lane < 4u; ++lane) {
+                const float p0 = pa[i + lane] * pb[i + lane];
+                const float p1 = pa[i + 4u + lane] * pb[i + 4u + lane];
+                acc0[lane] = acc0[lane] + p0;
+                acc1[lane] = acc1[lane] + p1;
+            }
+        }
+        for (; i + 4u <= n; i += 4u) {
+            for (size_t lane = 0u; lane < 4u; ++lane) {
+                const float p0 = pa[i + lane] * pb[i + lane];
+                acc0[lane] = acc0[lane] + p0;
+            }
+        }
+        const float t0 = acc0[0] + acc1[0];
+        const float t1 = acc0[1] + acc1[1];
+        const float t2 = acc0[2] + acc1[2];
+        const float t3 = acc0[3] + acc1[3];
+        float sum = (t0 + t1) + (t2 + t3);
+        for (; i < n; ++i) {
+            const float p = pa[i] * pb[i];
+            sum = sum + p;
+        }
+        return sum;
+    };
+
+    const size_t lengths[] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 15u, 16u, 17u, 23u, 31u, 37u, 64u, 129u, 133u};
+    for (size_t li = 0u; li < sizeof(lengths) / sizeof(lengths[0]); ++li) {
+        const size_t n = lengths[li];
+        for (size_t offA = 0u; offA < 4u; ++offA) {
+            for (size_t offB = 0u; offB < 4u; ++offB) {
+                const float got = bubbleMicroUNetDotPlaneForTest(a + offA, b + offB, n);
+                const float ref = refDot8Way(a + offA, b + offB, n);
+                uint32_t gotBits = 0u, refBits = 0u;
+                memcpy(&gotBits, &got, sizeof(gotBits));
+                memcpy(&refBits, &ref, sizeof(refBits));
+                CHECK(gotBits == refBits,
+                      "dotPlane 0-LSB mismatch at n=%zu offA=%zu offB=%zu: got=0x%08X (%.8g) ref=0x%08X (%.8g)",
+                      n, offA, offB, gotBits, got, refBits, ref);
+            }
+        }
+    }
+    return true;
+}
+
+#if defined(BUBBLE_ENABLE_PTHREAD_POOL)
+struct PoolShutdownWorkerCtx {
+    const BubbleMicroUNetModelC* model;
+    const float* input;
+    const float* refSticker;
+    size_t nPix;
+    int32_t iterations;
+    int32_t* startedCount;
+    int32_t failed;
+};
+
+static void* poolShutdownTestThread(void* raw) {
+    PoolShutdownWorkerCtx* ctx = static_cast<PoolShutdownWorkerCtx*>(raw);
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    float* out = static_cast<float*>(malloc(ctx->nPix * sizeof(float)));
+    if (!out || bubbleMicroUNetArenaEnsureForModel(&arena, ctx->model) != BUBBLE_STATUS_OK) {
+        ctx->failed = 1;
+        free(out);
+        bubbleMicroUNetArenaFree(&arena);
+        return nullptr;
+    }
+    for (int32_t iter = 0; iter < ctx->iterations; ++iter) {
+        if (iter == 0) {
+            __atomic_fetch_add(ctx->startedCount, 1, __ATOMIC_ACQ_REL);
+        }
+        const BubbleStatusC st = bubbleMicroUNetForwardV4(
+            ctx->model, &arena, ctx->input, out, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+        if (st != BUBBLE_STATUS_OK || memcmp(out, ctx->refSticker, ctx->nPix * sizeof(float)) != 0) {
+            ctx->failed = 1;
+            break;
+        }
+    }
+    free(out);
+    bubbleMicroUNetArenaFree(&arena);
+    return nullptr;
+}
+#endif
+
+// 64. (v4.5.2 4-P1-2) Concurrent pthread pool shutdown + re-entrant single-threaded fallback
+//     + idempotent second shutdown (MUST run last in main() since shutdown permanently retires pool).
+static bool testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent() {
+#if !defined(BUBBLE_ENABLE_PTHREAD_POOL)
+    bubbleMicroUNetShutdownThreadPool();
+    bubbleMicroUNetShutdownThreadPool();
+    return true;
+#else
+    uint8_t* raw = nullptr;
+    size_t rawSize = 0u;
+    CHECK(buildSyntheticArch4Mabm(256, 8, 12, 16, 24, 32, 1, 12, 1, 5, 16, 4, 0, &raw, &rawSize),
+          "build tiny arch=4 failed");
+
+    BubbleMicroUNetModelC model;
+    bubbleMicroUNetModelInit(&model);
+    CHECK(bubbleMicroUNetModelLoad(&model, raw, rawSize) == BUBBLE_STATUS_OK, "load tiny arch=4 failed");
+    free(raw);
+
+    BubbleMicroUNetArenaC arena;
+    bubbleMicroUNetArenaInit(&arena);
+    CHECK(bubbleMicroUNetArenaEnsureForModel(&arena, &model) == BUBBLE_STATUS_OK, "arena ensure failed");
+
+    TestImage img;
+    CHECK(img.init(256, 256, 240), "256x256 test img init failed");
+    img.ellipse(128, 128, 60, 48, 15, 0);
+    img.ellipse(128, 128, 55, 43, 250, 0);
+
+    const size_t nPix = 256u * 256u;
+    float* in5 = static_cast<float*>(malloc(5u * nPix * sizeof(float)));
+    float* refOut = static_cast<float*>(malloc(nPix * sizeof(float)));
+    float* checkOut = static_cast<float*>(malloc(nPix * sizeof(float)));
+    CHECK(in5 && refOut && checkOut, "alloc failed");
+    CHECK(bubbleBuildMicroUNetInputRgbaV4(img.rgba, img.stride, 256, 5, 128.0f, 128.0f, 0u, in5) == BUBBLE_STATUS_OK,
+          "build 5-ch input failed");
+
+    // 1T reference output.
+    bubbleMicroUNetSetThreadCount(1);
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, refOut, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "1T reference forward failed");
+
+    // Warm up 4T worker pool.
+    bubbleMicroUNetSetThreadCount(4);
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, checkOut, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "4T warmup forward failed");
+    CHECK(memcmp(refOut, checkOut, nPix * sizeof(float)) == 0, "4T warmup must match 1T 0-LSB");
+
+    // Race 2 concurrent callers running forward passes against bubbleMicroUNetShutdownThreadPool().
+    int32_t startedCount = 0;
+    PoolShutdownWorkerCtx wCtx[2] = {
+        {&model, in5, refOut, nPix, 5, &startedCount, 0},
+        {&model, in5, refOut, nPix, 5, &startedCount, 0},
+    };
+    pthread_t threads[2];
+    CHECK(pthread_create(&threads[0], nullptr, &poolShutdownTestThread, &wCtx[0]) == 0, "create thread 0 failed");
+    CHECK(pthread_create(&threads[1], nullptr, &poolShutdownTestThread, &wCtx[1]) == 0, "create thread 1 failed");
+
+    // Wait until at least one caller has started executing before invoking shutdown.
+    while (__atomic_load_n(&startedCount, __ATOMIC_ACQUIRE) < 1) {
+        struct timespec ts = {0, 500000L};  // 0.5ms
+        nanosleep(&ts, nullptr);
+    }
+    bubbleMicroUNetShutdownThreadPool();
+
+    CHECK(pthread_join(threads[0], nullptr) == 0, "join thread 0 failed");
+    CHECK(pthread_join(threads[1], nullptr) == 0, "join thread 1 failed");
+    CHECK(wCtx[0].failed == 0 && wCtx[1].failed == 0,
+          "concurrent callers must complete with 0-LSB parity across pool shutdown");
+
+    // Post-shutdown re-entrant call with 4T requested must transparently fall back to serial execution.
+    memset(checkOut, 0, nPix * sizeof(float));
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, checkOut, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "post-shutdown re-entrant serial fallback failed");
+    CHECK(memcmp(refOut, checkOut, nPix * sizeof(float)) == 0,
+          "post-shutdown serial fallback must match 1T reference 0-LSB");
+
+    // Idempotent second shutdown must not double-join, hang, or corrupt state.
+    bubbleMicroUNetShutdownThreadPool();
+    memset(checkOut, 0, nPix * sizeof(float));
+    CHECK(bubbleMicroUNetForwardV4(&model, &arena, in5, checkOut, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == BUBBLE_STATUS_OK,
+          "post-second-shutdown forward failed");
+    CHECK(memcmp(refOut, checkOut, nPix * sizeof(float)) == 0,
+          "post-second-shutdown forward must match 1T reference 0-LSB");
+
+    free(in5);
+    free(refOut);
+    free(checkOut);
+    bubbleMicroUNetArenaFree(&arena);
+    bubbleMicroUNetModelFree(&model);
+    return true;
+#endif
+}
+
 static void runTest(const char* name, bool (*fn)()) {
     gTestsRun += 1;
     if (fn()) {
@@ -6359,6 +6669,10 @@ int main() {
     runTest("wp3_out_of_page_all_four_edges_prob_zeroing_no_spill", testWp3OutOfPageAllFourEdgesProbZeroingNoSpill);
     runTest("wp3_grid_384_classic_fallback_downsample_clipping_parity", testWp3Grid384ClassicFallbackDownsampleClippingParity);
     runTest("wp3_black_surround_bubble_and_bold_internal_glyph_no_pinhole", testWp3BlackSurroundBubbleAndBoldInternalGlyphNoPinhole);
+    runTest("v452_non_finite_input_and_mhsa_overflow_propagates_qnan", testV452NonFiniteInputAndMhsaOverflowPropagatesQnan);
+    runTest("v452_dot_plane_non_aligned_zero_lsb_parity", testV452DotPlaneNonAlignedZeroLsbParity);
+    // MUST remain last: shuts down process-global pthread pool permanently.
+    runTest("v452_pthread_pool_concurrent_shutdown_reentrant_serial_and_idempotent", testV452PthreadPoolConcurrentShutdownReentrantSerialAndIdempotent);
 
     printf("\nSummary: %d/%d tests passed.\n", gTestsRun - gTestsFailed, gTestsRun);
     return gTestsFailed == 0 ? 0 : 1;

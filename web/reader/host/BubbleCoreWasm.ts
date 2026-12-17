@@ -1444,13 +1444,50 @@ export async function instantiateBubbleCoreWasmFromResponse(response: Response):
  * `/models/bubble_core.wasm` (never accesses `/api/` or dynamic page URLs).
  */
 export async function loadBubbleCoreWasmFromUrl(wasmUrl: string): Promise<BubbleCoreWasm> {
-    if (typeof wasmUrl !== 'string' || !wasmUrl.endsWith('/models/bubble_core.wasm')) {
+    if (typeof wasmUrl !== 'string' || wasmUrl.length === 0) {
+        throw new Error('Rejected non-allowlisted bubble WASM URL');
+    }
+    const loc =
+        (typeof window !== 'undefined' ? window.location : undefined) ??
+        (typeof self !== 'undefined' ? self.location : undefined) ??
+        (typeof globalThis !== 'undefined' ? (globalThis as { location?: Location }).location : undefined) ??
+        null;
+    const baseHref =
+        loc && typeof loc.href === 'string' && loc.href.length > 0
+            ? loc.href
+            : loc && typeof loc.origin === 'string' && loc.origin.length > 0 && loc.origin !== 'null'
+              ? loc.origin
+              : undefined;
+    let parsed: URL;
+    try {
+        parsed = baseHref ? new URL(wasmUrl, baseHref) : new URL(wasmUrl);
+    } catch {
+        throw new Error('Rejected non-allowlisted bubble WASM URL');
+    }
+    if (loc) {
+        if (
+            !loc.origin ||
+            loc.origin === 'null' ||
+            parsed.origin === 'null' ||
+            parsed.origin !== loc.origin ||
+            !parsed.pathname.endsWith('/models/bubble_core.wasm') ||
+            Boolean(parsed.search) ||
+            Boolean(parsed.hash)
+        ) {
+            throw new Error('Rejected non-allowlisted bubble WASM URL');
+        }
+    } else if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        !parsed.pathname.endsWith('/models/bubble_core.wasm') ||
+        Boolean(parsed.search) ||
+        Boolean(parsed.hash)
+    ) {
         throw new Error('Rejected non-allowlisted bubble WASM URL');
     }
     if (typeof fetch !== 'function') {
         throw new Error('fetch is unavailable for bubble_core.wasm');
     }
-    const response = await fetch(wasmUrl, {
+    const response = await fetch(parsed.href, {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'default',

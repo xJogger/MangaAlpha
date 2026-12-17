@@ -9,7 +9,7 @@ LOCAL_SRC_FILES := \
 	bubble_detector_core.cpp \
 	bubble_micro_unet_core.cpp \
 	bubble_detector_jni.cpp
-LOCAL_CPPFLAGS := -std=c++17 -O3 -Wall -Wextra -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
+LOCAL_CPPFLAGS := -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -fvisibility=hidden -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections
 LOCAL_LDLIBS := -ljnigraphics -lm
 LOCAL_LDFLAGS := -Wl,--gc-sections
 ifeq ($(TARGET_ARCH_ABI),armeabi-v7a)

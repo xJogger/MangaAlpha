@@ -7,8 +7,22 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.RectF
 import android.os.Bundle
 import android.os.Looper
+import android.view.View
+import android.widget.FrameLayout
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleCandidate
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleKind
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePageSlotKey
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupPlacement
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupPlacementResult
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupScaleResult
+import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
+import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
+import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
+import kotlinx.coroutines.flow.MutableStateFlow
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -186,6 +200,96 @@ class NativeReaderLifecycleTest {
             assertSame(storeBefore, fieldOf<ReaderPageStore>(activity, "store"))
             assertTrue("Page store temp directory must remain intact", storeDir.isDirectory)
             assertTrue("Unfolding to >=600dp should enable doublePages under AUTO spread", viewerSpecOf(activity)!!.doublePages)
+        }
+    }
+
+    @Test
+    fun rotationAndViewportResizeDismissBubblePopupWhileUiModePreservesIt() {
+        Robolectric.buildActivity(NativeReaderActivity::class.java, launchIntent("b1")).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+
+            val bubbleController = checkNotNull(fieldOf<BubbleSessionController?>(activity, "bubbleController"))
+            val popupFlow = fieldOf<MutableStateFlow<BubblePopupState?>>(bubbleController, "_popupState")
+            val viewport = fieldOf<FrameLayout>(activity, "viewport")
+
+            val fakePopup = BubblePopupState(
+                sessionId = 1L,
+                slotKey = BubblePageSlotKey(
+                    bookId = "b1",
+                    pageNumber = 1,
+                    half = PageHalf.FULL,
+                    cropBorders = false,
+                    rotation = 0,
+                    effectiveW = 400,
+                    effectiveH = 800,
+                ),
+                bubbles = listOf(BubbleCandidate(x = 80f, y = 120f, width = 120f, height = 90f, score = 0.9f, kind = BubbleKind.NORMAL_LIGHT)),
+                currentIndex = 0,
+                localOnly = false,
+                triggerMode = BubbleTriggerMode.TAP_WHEN_ENABLED,
+                activeZoom = 0f,
+                sourceRectDp = RectF(40f, 60f, 160f, 150f),
+                scaleResult = BubblePopupScaleResult(
+                    contentWidthDp = 240f,
+                    contentHeightDp = 180f,
+                    cardWidthDp = 264f,
+                    cardHeightDp = 248f,
+                    canvasWidthPx = 240,
+                    canvasHeightPx = 180,
+                    scale = 2f,
+                    density = 1f,
+                ),
+                placementResult = BubblePopupPlacementResult(
+                    xDp = 50f,
+                    yDp = 100f,
+                    placement = BubblePopupPlacement.ABOVE,
+                    fit = 1f,
+                ),
+                cropBitmap = null,
+            )
+
+            // 1. Pure uiMode (dark/light) config change must NOT dismiss an open bubble popup.
+            popupFlow.value = fakePopup
+            assertTrue(bubbleController.isOpen)
+            val uiModeOnly = Configuration(activity.resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+            }
+            controller.configurationChange(uiModeOnly)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("Pure uiMode toggle must preserve open bubble popup", bubbleController.isOpen)
+
+            // 2. Geometry config change (rotation/split-screen) immediately dismisses open bubble popup
+            //    even when smallestScreenWidthDp stays < 600 (sameStructuralSpec == true).
+            val rotated = Configuration(uiModeOnly).apply {
+                orientation = Configuration.ORIENTATION_LANDSCAPE
+                screenWidthDp = 820
+                screenHeightDp = 393
+            }
+            controller.configurationChange(rotated)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse("Geometry configuration change must immediately dismiss bubble popup", bubbleController.isOpen)
+
+            // 3. Viewport bounds change (split-screen resize) dismisses open bubble popup and schedules 1-frame outline refresh.
+            viewport.layout(0, 0, 393, 820)
+            shadowOf(Looper.getMainLooper()).idle()
+            popupFlow.value = fakePopup
+            assertTrue(bubbleController.isOpen)
+            viewport.layout(0, 0, 600, 820)
+            assertFalse("Viewport bounds change must dismiss open bubble popup", bubbleController.isOpen)
+            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+
+            // 4. Viewport padding change (system bar / cutout inset shift) also dismisses open bubble popup.
+            popupFlow.value = fakePopup
+            assertTrue(bubbleController.isOpen)
+            viewport.setPadding(24, 48, 24, 24)
+            viewport.measure(
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(820, View.MeasureSpec.EXACTLY),
+            )
+            viewport.layout(0, 0, 600, 820)
+            assertFalse("Viewport padding change must dismiss open bubble popup", bubbleController.isOpen)
+            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
         }
     }
 

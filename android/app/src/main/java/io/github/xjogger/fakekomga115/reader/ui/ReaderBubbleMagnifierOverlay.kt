@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.RectangleShape
@@ -106,6 +107,7 @@ internal fun ReaderBubbleMagnifierOverlay(
     modifier: Modifier = Modifier,
     einkMode: Boolean = LocalReaderEinkMode.current,
     imageModifier: Modifier = Modifier,
+    imageColorFilter: ColorFilter? = null,
     rgbaOverlay: (@Composable () -> Unit)? = null,
     onOpenPageMenu: (() -> Unit)? = null,
 ) {
@@ -231,6 +233,7 @@ internal fun ReaderBubbleMagnifierOverlay(
                                 contentDescription = "放大的漫画气泡",
                                 contentScale = ContentScale.Fit,
                                 filterQuality = FilterQuality.High,
+                                colorFilter = imageColorFilter,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .then(imageModifier),

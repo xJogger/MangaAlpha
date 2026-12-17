@@ -95,6 +95,39 @@ public class ReaderReturnScriptTest {
         assertEquals("LEGACY_REPLACED", legacyServer.getString("homeContinueMarker"));
         assertEquals("section-block", legacyServer.getString("homeContinueFirstChildClass"));
         assertEquals("第 7 / 10 页", legacyServer.getString("badgeText"));
+        assertEquals(
+                "/api/v1/series/s1/thumbnail?u=u1&defer=1&placeholder=1",
+                legacyServer.getString("coverSrc"));
+    }
+
+    @Test
+    public void legacyFallbackSupportsNoSearchParamsUrlAndCoverVersionKey() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        String script = ServerHttp.readText(app.getAssets().open("reader-return.js"), 64 * 1024);
+        Assume.assumeTrue("node runtime is required to execute reader-return.js", isNodeAvailable());
+
+        JSONObject noSearchParams = runScenario(script, "legacy-no-search-params");
+        assertEquals(1, noSearchParams.getInt("listenerCount"));
+        assertEquals(1, noSearchParams.getInt("fetchCount"));
+        assertEquals("第 7 / 10 页", noSearchParams.getString("badgeText"));
+        assertEquals(
+                "/reader/series/s1/book/b1?foo=bar&page=7#sec",
+                noSearchParams.getString("bookLinkHref"));
+        assertEquals("第 1 / 10 页", noSearchParams.getString("incognitoBadgeText"));
+        assertEquals(
+                "https://manga.example.com/reader/series/s1/book/b1?incognito&page=1",
+                noSearchParams.getString("incognitoLinkHref"));
+        assertEquals(
+                "/reader/series/s1/book/b2?mode=webtoon&page=1",
+                noSearchParams.getString("doneLinkHref"));
+        assertEquals(
+                "/api/v1/series/s1/thumbnail?u=u1&v=1734400001&defer=1&placeholder=1",
+                noSearchParams.getString("coverSrc"));
+
+        JSONObject storageThrows = runScenario(script, "legacy-cover-storage-throws");
+        assertEquals(
+                "/api/v1/series/s1/thumbnail?u=u1&defer=1&placeholder=1",
+                storageThrows.getString("coverSrc"));
     }
 
     private static boolean isNodeAvailable() {
@@ -173,8 +206,36 @@ public class ReaderReturnScriptTest {
             row.matches = (sel) => sel === '[data-book-row]';
             row.querySelector = (sel) => (sel === '.volume-meta .badge' ? badge : null);
             const bookLink = makeEl('a');
-            bookLink.href = 'https://manga.example.com/reader/series/s1/book/b1?page=1';
+            bookLink.href = mode === 'legacy-no-search-params'
+              ? 'https://manga.example.com/reader/series/s1/book/b1?foo=bar&page=1#sec'
+              : 'https://manga.example.com/reader/series/s1/book/b1?page=1';
             bookLink.closest = () => row;
+
+            const incBadge = makeEl('span');
+            incBadge.className = 'badge badge-accent';
+            incBadge.textContent = '第 1 / 10 页';
+            const incRow = makeEl('div');
+            incRow.matches = (sel) => sel === '[data-book-row]';
+            incRow.querySelector = (sel) => (sel === '.volume-meta .badge' ? incBadge : null);
+            const incognitoLink = makeEl('a');
+            incognitoLink.href = 'https://manga.example.com/reader/series/s1/book/b1?incognito&page=1';
+            incognitoLink.closest = () => incRow;
+
+            const doneLink = makeEl('a');
+            doneLink.href = 'https://manga.example.com/reader/series/s1/book/b2?mode=webtoon';
+            doneLink.closest = () => null;
+
+            const allBookLinks = mode === 'legacy-no-search-params'
+              ? [bookLink, incognitoLink, doneLink]
+              : [bookLink];
+
+            function LegacyUrlNoSearchParams(raw) {
+              const parsed = new URL(raw);
+              this.pathname = parsed.pathname;
+              this.search = parsed.search;
+              this.hash = parsed.hash;
+              this.searchParams = undefined;
+            }
 
             const homeContinue = makeEl('section');
             const spaInitial = makeEl('div');
@@ -202,7 +263,7 @@ public class ReaderReturnScriptTest {
             const sandbox = {
               window: win,
               location: { pathname: '/' },
-              URL,
+              URL: mode === 'legacy-no-search-params' ? LegacyUrlNoSearchParams : URL,
               Array,
               Number,
               Math,
@@ -211,12 +272,21 @@ public class ReaderReturnScriptTest {
               Object,
               JSON,
               encodeURIComponent,
-              localStorage: { getItem: () => null },
+              decodeURIComponent,
+              localStorage: {
+                getItem: (key) => {
+                  if (key === 'fk115_cover_ver_u1') {
+                    if (mode === 'legacy-no-search-params') return '1734400001';
+                    if (mode === 'legacy-cover-storage-throws') throw new Error('SecurityError');
+                  }
+                  return null;
+                },
+              },
               document: {
                 documentElement: docRoot,
                 createElement: makeEl,
                 getElementById: (id) => (id === 'home-continue' ? homeContinue : null),
-                querySelectorAll: (sel) => (sel === 'a[href^="/reader/series/"]' ? [bookLink] : []),
+                querySelectorAll: (sel) => (sel === 'a[href^="/reader/series/"]' ? allBookLinks : []),
               },
               fetch: () => {
                 fetchCount++;
@@ -245,18 +315,36 @@ public class ReaderReturnScriptTest {
             win.dispatchEvent({
               detail: {
                 userId: 'u1',
-                progress: [{ bookId: 'b1', seriesId: 's1', page: 7, total: 10, completed: false }],
+                progress: [
+                  { bookId: 'b1', seriesId: 's1', page: 7, total: 10, completed: false },
+                  { bookId: 'b2', seriesId: 's1', page: 10, total: 10, completed: true },
+                ],
               },
             });
+            function findFirstImg(el) {
+              if (!el) return null;
+              if (el.tagName === 'IMG') return el;
+              for (const child of el.children || []) {
+                const hit = findFirstImg(child);
+                if (hit) return hit;
+              }
+              return null;
+            }
             setTimeout(() => {
               const first = homeContinue.children[0] || null;
               const marker = first === spaInitial ? 'SPA_RENDERED' : 'LEGACY_REPLACED';
+              const coverImg = findFirstImg(first);
               process.stdout.write(JSON.stringify({
                 listenerCount: listeners.length,
                 fetchCount,
                 homeContinueMarker: marker,
                 homeContinueFirstChildClass: first ? first.className : '',
                 badgeText: badge.textContent,
+                bookLinkHref: bookLink.href,
+                incognitoBadgeText: incBadge.textContent,
+                incognitoLinkHref: incognitoLink.href,
+                doneLinkHref: doneLink.href,
+                coverSrc: coverImg ? coverImg.src : '',
               }));
             }, 30);
 

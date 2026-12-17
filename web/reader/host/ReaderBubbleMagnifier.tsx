@@ -1351,11 +1351,11 @@ export const ReaderBubbleMagnifier = ({
         element.addEventListener('contextmenu', handleContextMenu);
         return () => {
             clear();
-            element.removeEventListener('touchstart', handleTouchStart, false);
-            element.removeEventListener('touchmove', handleTouchMove, false);
-            element.removeEventListener('touchend', handleTouchEnd, false);
-            element.removeEventListener('touchcancel', clear, false);
-            element.removeEventListener('contextmenu', handleContextMenu, false);
+            element.removeEventListener('touchstart', handleTouchStart);
+            element.removeEventListener('touchmove', handleTouchMove);
+            element.removeEventListener('touchend', handleTouchEnd);
+            element.removeEventListener('touchcancel', clear);
+            element.removeEventListener('contextmenu', handleContextMenu);
         };
     }, [openLocalAt, scrollElementRef, settings.enabled]);
 
@@ -1384,7 +1384,7 @@ export const ReaderBubbleMagnifier = ({
         window.visualViewport?.addEventListener('scroll', schedule);
         return () => {
             if (frame) cancelAnimationFrame(frame);
-            element.removeEventListener('scroll', schedule, false);
+            element.removeEventListener('scroll', schedule);
             window.removeEventListener('resize', schedule);
             window.visualViewport?.removeEventListener('resize', schedule);
             window.visualViewport?.removeEventListener('scroll', schedule);
@@ -1413,7 +1413,7 @@ export const ReaderBubbleMagnifier = ({
         return () => {
             observer.disconnect();
             popup.img.removeEventListener('load', handleSourceChange);
-            element?.removeEventListener('scroll', handleScroll, false);
+            element?.removeEventListener('scroll', handleScroll);
             startLeft = 0;
             startTop = 0;
         };
@@ -1602,8 +1602,8 @@ export const ReaderBubbleMagnifier = ({
             element.addEventListener('pointerleave', controller.handleHoverLeave, { passive: true });
             return () => {
                 controller.clearTimers();
-                window.removeEventListener('pointermove', controller.handleHoverMove, false);
-                element.removeEventListener('pointerleave', controller.handleHoverLeave, false);
+                window.removeEventListener('pointermove', controller.handleHoverMove);
+                element.removeEventListener('pointerleave', controller.handleHoverLeave);
             };
         }
 
@@ -1652,8 +1652,8 @@ export const ReaderBubbleMagnifier = ({
         element.addEventListener('pointerleave', handleLeave, { passive: true });
         return () => {
             if (timer !== undefined) clearTimeout(timer);
-            element.removeEventListener('pointermove', handleMove, false);
-            element.removeEventListener('pointerleave', handleLeave, false);
+            element.removeEventListener('pointermove', handleMove);
+            element.removeEventListener('pointerleave', handleLeave);
         };
     }, [
         clearSingleClickCloseTimer,
@@ -2091,7 +2091,7 @@ export const ReaderBubbleMagnifier = ({
         element?.addEventListener('scroll', schedule, { passive: true });
         window.addEventListener('resize', schedule);
         return () => {
-            element?.removeEventListener('scroll', schedule, false);
+            element?.removeEventListener('scroll', schedule);
             window.removeEventListener('resize', schedule);
         };
     }, [bumpLayout, popup, scrollElementRef]);

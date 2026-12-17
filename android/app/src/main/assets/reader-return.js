@@ -64,6 +64,72 @@
         return update.completed != null ? Boolean(update.completed) : (update.page >= update.total);
     }
 
+    function hasQueryParam(search, name) {
+        if (!search) return false;
+        var raw = search.charAt(0) === '?' ? search.slice(1) : search;
+        if (!raw) return false;
+        var parts = raw.split('&');
+        for (var i = 0; i < parts.length; i++) {
+            if (!parts[i]) continue;
+            var eq = parts[i].indexOf('=');
+            var key = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+            try {
+                key = decodeURIComponent(key.replace(/\+/g, ' '));
+            } catch (err) {
+                // ignore malformed escape
+            }
+            if (key === name) return true;
+        }
+        return false;
+    }
+
+    function setQueryParam(search, name, value) {
+        var raw = search ? (search.charAt(0) === '?' ? search.slice(1) : search) : '';
+        var parts = raw ? raw.split('&') : [];
+        var encodedPair = encodeURIComponent(name) + '=' + encodeURIComponent(String(value));
+        var out = [];
+        var replaced = false;
+        for (var i = 0; i < parts.length; i++) {
+            if (!parts[i]) continue;
+            var eq = parts[i].indexOf('=');
+            var key = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+            try {
+                key = decodeURIComponent(key.replace(/\+/g, ' '));
+            } catch (err) {
+                // ignore malformed escape
+            }
+            if (key === name) {
+                if (!replaced) {
+                    out.push(encodedPair);
+                    replaced = true;
+                }
+                continue;
+            }
+            out.push(parts[i]);
+        }
+        if (!replaced) {
+            out.push(encodedPair);
+        }
+        return '?' + out.join('&');
+    }
+
+    function readCoverVersion(userId) {
+        if (!userId) return '';
+        try {
+            var raw = localStorage.getItem('fk115_cover_ver_' + userId);
+            return raw == null ? '' : String(raw).trim();
+        } catch (err) {
+            return '';
+        }
+    }
+
+    function buildSeriesThumbnailUrl(seriesId, userId) {
+        var ver = readCoverVersion(userId);
+        return '/api/v1/series/' + seriesId + '/thumbnail?u=' + encodeURIComponent(userId) +
+            (ver ? '&v=' + encodeURIComponent(ver) : '') +
+            '&defer=1&placeholder=1';
+    }
+
     function replaceMarkAction(container, update, headers) {
         var button = container.querySelector(
             '[data-book-read], [data-book-unread], #bk-mark-read, #bk-mark-unread'
@@ -117,15 +183,23 @@
             var match = url.pathname.match(/^\/reader\/series\/[^/]+\/book\/([A-Za-z0-9_-]+)\/?$/);
             var id = match ? match[1] : null;
             var update = (id && hasOwn(updates, id)) ? updates[id] : null;
-            if (!update || (url.searchParams && url.searchParams.has('incognito'))) continue;
+            var hasIncognito = url.searchParams
+                ? url.searchParams.has('incognito')
+                : hasQueryParam(url.search, 'incognito');
+            if (!update || hasIncognito) continue;
             var page = update.page;
             var total = update.total;
             var done = isCompleted(update);
             var progress = badgeText(page, total);
+            var nextPage = done ? '1' : String(page);
+            var nextSearch;
             if (url.searchParams) {
-                url.searchParams.set('page', done ? '1' : String(page));
+                url.searchParams.set('page', nextPage);
+                nextSearch = url.search;
+            } else {
+                nextSearch = setQueryParam(url.search, 'page', nextPage);
             }
-            link.href = url.pathname + url.search + url.hash;
+            link.href = url.pathname + nextSearch + url.hash;
             var row = typeof link.closest === 'function'
                 ? link.closest('[data-book-row], [data-book-card], .detail-hero, .history-main, .history-sub-item')
                 : null;
@@ -224,7 +298,7 @@
                     cover.href = seriesUrl;
                     cover.setAttribute('data-nav', '');
                     var image = node('img', '', '');
-                    image.src = '/api/v1/series/' + seriesId + '/thumbnail?placeholder=1';
+                    image.src = buildSeriesThumbnailUrl(seriesId, userId);
                     image.alt = '';
                     image.loading = 'lazy';
                     cover.appendChild(image);

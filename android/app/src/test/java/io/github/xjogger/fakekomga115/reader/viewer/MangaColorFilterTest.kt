@@ -6,7 +6,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import androidx.compose.ui.graphics.asAndroidColorFilter
+import io.github.xjogger.fakekomga115.ColorPipelineMode
+import io.github.xjogger.fakekomga115.reader.ui.readerColorFilter
+import io.github.xjogger.fakekomga115.reader.ui.readerComposeColorFilter
+import io.github.xjogger.fakekomga115.resolveColorPipelineMode
 import android.graphics.Point
 import android.graphics.PointF
 import android.graphics.Rect
@@ -237,6 +244,62 @@ class MangaColorFilterTest {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val view = FrameLayout(activity)
         assertTrue(MangaAgslColorEffect.applyToViewport(view, ReaderMangaFilter.DEFAULT, false, false))
+    }
+
+    @Test
+    fun viewportMatrixFallbackBuildsMatchingComposeColorFilterAndNeverTintsStickerShadow() {
+        assertEquals(
+            ColorPipelineMode.VIEWPORT_MATRIX,
+            resolveColorPipelineMode(
+                sdkInt = 29,
+                hasColorEffect = true,
+                agslApplied = false,
+                lutAvailable = false,
+            ),
+        )
+        assertNull(readerComposeColorFilter(grayscale = false, inverted = false))
+
+        for ((grayscale, inverted) in listOf(true to false, false to true, true to true)) {
+            val expectedFilter = readerColorFilter(grayscale, inverted)
+            val expectedMatrix = ColorMatrix()
+            expectedFilter.getColorMatrix(expectedMatrix)
+
+            val composeFilter = checkNotNull(readerComposeColorFilter(grayscale, inverted))
+            val androidFilter = composeFilter.asAndroidColorFilter() as ColorMatrixColorFilter
+            val actualMatrix = ColorMatrix()
+            androidFilter.getColorMatrix(actualMatrix)
+
+            assertEquals(expectedMatrix.array.size, actualMatrix.array.size)
+            for (i in expectedMatrix.array.indices) {
+                assertEquals(
+                    "Matrix mismatch at [$i] for grayscale=$grayscale inverted=$inverted",
+                    expectedMatrix.array[i],
+                    actualMatrix.array[i],
+                    1e-5f,
+                )
+            }
+        }
+
+        // Guard §6.11 anti-halo contract: shadowBitmap block in NaturalBubbleStickerOverlay.kt must NEVER attach colorFilter or AGSL.
+        val overlayPath = listOf(
+            File("app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/NaturalBubbleStickerOverlay.kt"),
+            File("android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/NaturalBubbleStickerOverlay.kt"),
+            File("src/main/java/io/github/xjogger/fakekomga115/reader/ui/NaturalBubbleStickerOverlay.kt"),
+        ).first { it.isFile }
+        val overlaySrc = overlayPath.readText(Charsets.UTF_8)
+        val shadowStart = overlaySrc.indexOf("if (shadowBitmap != null) {")
+        assertTrue("Expected shadowBitmap block in NaturalBubbleStickerOverlay.kt", shadowStart >= 0)
+        val shadowEnd = overlaySrc.indexOf("\n                }", shadowStart)
+        assertTrue("Expected closing brace for shadowBitmap block", shadowEnd > shadowStart)
+        val shadowBlock = overlaySrc.substring(shadowStart, shadowEnd)
+        assertFalse(
+            "shadowBitmap layer must NEVER attach colorFilter (causes inverted white halo under VIEWPORT_MATRIX)",
+            shadowBlock.contains("colorFilter") || shadowBlock.contains("imageColorFilter"),
+        )
+        assertTrue(
+            "foreground layer must attach colorFilter = imageColorFilter",
+            overlaySrc.contains("colorFilter = imageColorFilter"),
+        )
     }
 
     @Test

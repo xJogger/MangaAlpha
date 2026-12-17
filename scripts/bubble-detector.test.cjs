@@ -8430,3 +8430,682 @@ test('4A long-press / right-click blank pass-through: evaluateLongPressLocalCand
     'handleContextMenu must open local magnifier with { allowFallback: false } only when !openRef.current',
   );
 });
+
+test('v4.5.2 4-P1-1: baked-invert page without unfiltered bitmap propagates invertLuma, black ROI padColor, and |inv:1 cacheKey end-to-end', async () => {
+  const {
+    detectForImage,
+    renderNaturalStickerForImage,
+    registerUnfilteredPageSource,
+    clearBubbleDetectionCache,
+    setBubbleMagnifierEnabled,
+    resetBubbleSessionCircuitBreakerForTests,
+    setMainThreadWasmForTests,
+  } = await servicePromise;
+  const { renderNaturalBubbleSticker } = await stickerPromise;
+  const { resetBubbleModelAssetLoaderForTests } = await loaderPromise;
+  const wasm = await getWasm();
+  const restoreHardware = installMockHardwareGlobals();
+
+  const width = 400;
+  const height = 320;
+  const origRgba = createImage(width, height, 246);
+  ellipse(origRgba, width, height, 200, 160, 95, 72, 12, 6);
+  drawText(origRgba, width, height, 200, 160, 4, 3, 12);
+
+  // Simulate a mid-session baked-invert page where the displayed <img> is already inverted
+  // and SpinnerImage has not captured an unfilteredBitmap yet.
+  const invertedRgba = new Uint8ClampedArray(origRgba.length);
+  for (let i = 0; i < origRgba.length; i += 4) {
+    invertedRgba[i] = 255 - origRgba[i];
+    invertedRgba[i + 1] = 255 - origRgba[i + 1];
+    invertedRgba[i + 2] = 255 - origRgba[i + 2];
+    invertedRgba[i + 3] = 255;
+  }
+
+  const capturedPadColors = [];
+  const capturedWorkerDetectOpts = [];
+  const capturedWorkerStickerReqs = [];
+  let forceWorkerStickerError = false;
+
+  const originalDocument = globalThis.document;
+  const originalWorker = globalThis.Worker;
+  const originalWindow = globalThis.window;
+
+  globalThis.window = {
+    location: { origin: 'https://reader.example', href: 'https://reader.example/reader/' },
+  };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      const canvas = { width: 0, height: 0 };
+      let pixels = new Uint8ClampedArray(0);
+      let fillStyle = '#000000';
+      canvas.getContext = () => ({
+        get fillStyle() {
+          return fillStyle;
+        },
+        set fillStyle(val) {
+          fillStyle = String(val);
+        },
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'high',
+        fillRect() {
+          const w = Math.max(1, canvas.width);
+          const h = Math.max(1, canvas.height);
+          pixels = new Uint8ClampedArray(w * h * 4);
+          const v = fillStyle.toLowerCase() === '#000000' ? 0 : 255;
+          if (w === h && (w === 256 || w === 320 || w === 384)) {
+            capturedPadColors.push(fillStyle.toLowerCase());
+          }
+          for (let i = 0; i < w * h * 4; i += 4) {
+            pixels[i] = v;
+            pixels[i + 1] = v;
+            pixels[i + 2] = v;
+            pixels[i + 3] = 255;
+          }
+        },
+        drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh) {
+          const w = Math.max(1, canvas.width);
+          const h = Math.max(1, canvas.height);
+          if (pixels.length !== w * h * 4) {
+            pixels = new Uint8ClampedArray(w * h * 4);
+          }
+          const srcData = src._rgba;
+          const srcW = src.naturalWidth;
+          const srcH = src.naturalHeight;
+          const x0 = Math.max(0, Math.floor(dx));
+          const y0 = Math.max(0, Math.floor(dy));
+          const x1 = Math.min(w, Math.ceil(dx + dw));
+          const y1 = Math.min(h, Math.ceil(dy + dh));
+          for (let y = y0; y < y1; y += 1) {
+            const sampleY = Math.min(srcH - 1, Math.max(0, Math.floor(sy + ((y - dy) / Math.max(1, dh)) * sh)));
+            for (let x = x0; x < x1; x += 1) {
+              const sampleX = Math.min(srcW - 1, Math.max(0, Math.floor(sx + ((x - dx) / Math.max(1, dw)) * sw)));
+              const sp = (sampleY * srcW + sampleX) * 4;
+              const dp = (y * w + x) * 4;
+              pixels[dp] = srcData[sp];
+              pixels[dp + 1] = srcData[sp + 1];
+              pixels[dp + 2] = srcData[sp + 2];
+              pixels[dp + 3] = 255;
+            }
+          }
+        },
+        getImageData() {
+          return { data: new Uint8ClampedArray(pixels) };
+        },
+      });
+      return canvas;
+    },
+  };
+
+  globalThis.Worker = class BakedInvertMockWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      if (msg.type === 'initWasm' || msg.type === 'initModel' || msg.type === 'releaseArena') return;
+      queueMicrotask(() => {
+        if (msg.type === 'renderSticker') {
+          capturedWorkerStickerReqs.push({
+            cacheKey: msg.cacheKey,
+            invertLuma: msg.invertLuma,
+          });
+          if (forceWorkerStickerError) {
+            this.onmessage?.({ data: { id: msg.id, error: 'transient sticker worker crash' } });
+            return;
+          }
+          const rendered = renderNaturalBubbleSticker(
+            {
+              modelRgba: new Uint8ClampedArray(msg.modelRgbaBuffer),
+              hdRgba: new Uint8ClampedArray(msg.hdRgbaBuffer),
+              hdPixelWidth: msg.hdPixelWidth,
+              hdPixelHeight: msg.hdPixelHeight,
+              roi: msg.roi,
+              bubbleKind: msg.bubbleKind,
+              colorFilter: msg.colorFilter,
+              rgbaTint: msg.rgbaTint,
+              shadowEnabled: msg.shadowEnabled,
+              allowExpand: msg.allowExpand,
+              allowManualFallback: msg.allowManualFallback,
+              invertLuma: msg.invertLuma === true,
+            },
+            wasm,
+          );
+          if (!rendered) {
+            this.onmessage?.({ data: { id: msg.id, rejected: true } });
+            return;
+          }
+          if (rendered.expandRoi) {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                expandRoi: rendered.expandRoi,
+                stage3EffArea: rendered.stage3EffArea,
+                stage3Aspect: rendered.stage3Aspect,
+                tightNaturalRect: rendered.tightNaturalRect,
+              },
+            });
+            return;
+          }
+          this.onmessage?.({
+            data: {
+              id: msg.id,
+              sticker: {
+                rgbaBuffer: rendered.rgbaBuffer,
+                width: rendered.width,
+                height: rendered.height,
+                tightWidth: rendered.tightWidth,
+                tightHeight: rendered.tightHeight,
+                padLeft: rendered.padLeft,
+                padTop: rendered.padTop,
+                padRight: rendered.padRight,
+                padBottom: rendered.padBottom,
+                tightNaturalRect: rendered.tightNaturalRect,
+                usedNeuralModel: rendered.usedNeuralModel,
+              },
+              stage3EffArea: rendered.stage3EffArea,
+              stage3Aspect: rendered.stage3Aspect,
+              tightNaturalRect: rendered.tightNaturalRect,
+            },
+          });
+          return;
+        }
+        capturedWorkerDetectOpts.push(msg.options);
+        const bubbles = wasm.detectBubblesRgba(
+          new Uint8ClampedArray(msg.rgbaBuffer),
+          msg.width,
+          msg.height,
+          msg.options,
+        );
+        this.onmessage?.({ data: { id: msg.id, bubbles } });
+      });
+    }
+    terminate() {}
+  };
+
+  const bakedImg = {
+    currentSrc: 'blob:baked-invert-page',
+    src: 'blob:baked-invert-page',
+    naturalWidth: width,
+    naturalHeight: height,
+    complete: true,
+    dataset: { readerHasInvert: 'true' },
+    _rgba: invertedRgba,
+  };
+  const normalImg = {
+    currentSrc: 'https://reader.example/page/normal.png',
+    src: 'https://reader.example/page/normal.png',
+    naturalWidth: width,
+    naturalHeight: height,
+    complete: true,
+    dataset: {},
+    _rgba: origRgba,
+  };
+
+  try {
+    resetBubbleSessionCircuitBreakerForTests();
+    resetBubbleModelAssetLoaderForTests();
+    setBubbleMagnifierEnabled(true);
+    setMainThreadWasmForTests(wasm);
+    clearBubbleDetectionCache();
+
+    registerUnfilteredPageSource(bakedImg, {
+      unfilteredSrc: '',
+      unfilteredBitmap: null,
+      naturalWidth: width,
+      naturalHeight: height,
+      hasBakedOverride: true,
+      hasInvert: true,
+    });
+
+    const bubbles = await detectForImage(bakedImg, { priority: 'high', longSide: 800 });
+    assert.ok(capturedWorkerDetectOpts.length >= 1, 'full-page detection must invoke worker');
+    assert.equal(
+      capturedWorkerDetectOpts.every((opt) => opt?.invertLuma === true),
+      true,
+      'runFullPageDetection must propagate invertLuma: true for baked-invert pages without unfiltered override',
+    );
+    assert.ok(bubbles.length >= 1, 'full-page detection with invertLuma must detect bubble on baked-invert page');
+    assert.ok(
+      iou(bubbles[0].rect, { x: 105, y: 88, w: 190, h: 144 }) > 0.65,
+      `detected bubble rect mismatch: ${JSON.stringify(bubbles[0].rect)}`,
+    );
+
+    const sticker = await renderNaturalStickerForImage(bakedImg, {
+      bubbleRect: bubbles[0].rect,
+      tapPoint: { x: 200, y: 160 },
+      bubbleKind: 'white',
+      targetPixelScale: 1,
+      colorFilter: { invert: true },
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.ok(sticker, 'worker sticker render must succeed on baked-invert page');
+    assert.ok(capturedWorkerStickerReqs.length >= 1);
+    assert.equal(
+      capturedWorkerStickerReqs.every((r) => r.invertLuma === true && r.cacheKey.endsWith('|inv:1')),
+      true,
+      `worker sticker requests must carry invertLuma: true and |inv:1 cacheKey, got ${JSON.stringify(capturedWorkerStickerReqs)}`,
+    );
+    assert.equal(
+      capturedPadColors.every((c) => c === '#000000'),
+      true,
+      `readSquareModelRoi must pad baked-invert ROI with #000000, got ${JSON.stringify(capturedPadColors)}`,
+    );
+    assert.ok(
+      iou(sticker.tightNaturalRect, { x: 105, y: 88, w: 190, h: 144 }) > 0.6,
+      `baked-invert sticker tight rect IoU too low: ${JSON.stringify(sticker.tightNaturalRect)}`,
+    );
+
+    // Exercise main-thread fallback with transient worker error.
+    capturedPadColors.length = 0;
+    forceWorkerStickerError = true;
+    const fallbackSticker = await renderNaturalStickerForImage(bakedImg, {
+      bubbleRect: bubbles[0].rect,
+      tapPoint: { x: 200, y: 160 },
+      bubbleKind: 'white',
+      targetPixelScale: 1,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.ok(fallbackSticker, 'main-thread fallback sticker must succeed with invertLuma: true');
+    assert.equal(
+      capturedPadColors.every((c) => c === '#000000'),
+      true,
+      'fallback readSquareModelRoi must also pad baked-invert ROI with #000000',
+    );
+
+    // Non-inverted control image keeps #ffffff padColor, |inv:0 cacheKey, and invertLuma: false.
+    forceWorkerStickerError = false;
+    capturedPadColors.length = 0;
+    capturedWorkerStickerReqs.length = 0;
+    const normalSticker = await renderNaturalStickerForImage(normalImg, {
+      bubbleRect: { x: 105, y: 88, w: 190, h: 144 },
+      tapPoint: { x: 200, y: 160 },
+      bubbleKind: 'white',
+      targetPixelScale: 1,
+      shadowEnabled: false,
+      devicePixelRatio: 1,
+    });
+    assert.ok(normalSticker, 'control normal sticker must render');
+    assert.equal(
+      capturedWorkerStickerReqs.every((r) => r.invertLuma === false && r.cacheKey.endsWith('|inv:0')),
+      true,
+      `normal sticker requests must carry invertLuma: false and |inv:0, got ${JSON.stringify(capturedWorkerStickerReqs)}`,
+    );
+    assert.equal(
+      capturedPadColors.every((c) => c === '#ffffff'),
+      true,
+      `normal ROI must pad with #ffffff, got ${JSON.stringify(capturedPadColors)}`,
+    );
+  } finally {
+    setMainThreadWasmForTests(null);
+    clearBubbleDetectionCache();
+    resetBubbleSessionCircuitBreakerForTests();
+    resetBubbleModelAssetLoaderForTests();
+    globalThis.document = originalDocument;
+    globalThis.Worker = originalWorker;
+    globalThis.window = originalWindow;
+    restoreHardware();
+  }
+});
+
+test('v4.5.2 4-P1-3: WASM NaN propagation triggers automatic classic 256 CV fallback with zero heap leak', async () => {
+  const { renderNaturalBubbleSticker, computeNaturalStickerRoi } = await stickerPromise;
+  const wasm = await getWasmWithModel();
+  wasm.freeArena();
+  const heapBefore = wasm.heapUsedBytes();
+
+  // 1. Real bubble_core.wasm forwardV4 must propagate NaN from poisoned input (never wash to 0/1/80).
+  const gridSize = wasm.modelInputSize();
+  const inCh = wasm.modelInChannels();
+  const poisonedTensor = new Float32Array(inCh * gridSize * gridSize);
+  poisonedTensor[0] = Number.NaN;
+  const nanOut = wasm.forwardV4(poisonedTensor);
+  let foundNan = false;
+  for (let i = 0; i < nanOut.sticker.length; i += 1) {
+    if (Number.isNaN(nanOut.sticker[i])) {
+      foundNan = true;
+      break;
+    }
+  }
+  assert.equal(foundNan, true, 'real bubble_core.wasm forwardV4 must preserve NaN from non-finite input');
+  wasm.freeArena();
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'forwardV4 NaN path must leak 0 bytes on WASM heap');
+
+  // 2. When forwardV4 emits NaN (e.g., MHSA Softmax overflow), renderNaturalBubbleSticker must
+  //    automatically degrade via hasOnlyFiniteValues to classic 256 CV fallback cleanly.
+  const pageW = 400;
+  const pageH = 320;
+  const pageRgba = createImage(pageW, pageH, 245);
+  ellipse(pageRgba, pageW, pageH, 200, 160, 90, 68, 12, 6);
+  drawText(pageRgba, pageW, pageH, 200, 160, 4, 3, 12);
+
+  const roi = computeNaturalStickerRoi(
+    { x: 110, y: 92, w: 180, h: 136 },
+    pageW,
+    pageH,
+    { x: 200, y: 160 },
+    1.48,
+    gridSize,
+  );
+  const modelRgba = buildModelRgbaFromPage({ width: pageW, height: pageH, rgba: pageRgba }, roi, gridSize);
+  const hdRgba = new Uint8ClampedArray(roi.hdW * roi.hdH * 4);
+  for (let y = 0; y < roi.hdH; y += 1) {
+    for (let x = 0; x < roi.hdW; x += 1) {
+      const sp = ((roi.hdY + y) * pageW + (roi.hdX + x)) * 4;
+      const dp = (y * roi.hdW + x) * 4;
+      hdRgba[dp] = pageRgba[sp];
+      hdRgba[dp + 1] = pageRgba[sp + 1];
+      hdRgba[dp + 2] = pageRgba[sp + 2];
+      hdRgba[dp + 3] = 255;
+    }
+  }
+
+  let forwardV4Called = false;
+  let classicFallbackCalled = false;
+  const nanProxyWasm = new Proxy(wasm, {
+    get(target, prop, receiver) {
+      if (prop === 'forwardV4') {
+        return () => {
+          forwardV4Called = true;
+          const sticker = new Float32Array(gridSize * gridSize);
+          sticker.fill(0.5);
+          sticker[0] = Number.NaN;
+          return { sticker, ownRim: null, neckWall: null };
+        };
+      }
+      if (prop === 'classicFallbackMaskClipped') {
+        return (...args) => {
+          classicFallbackCalled = true;
+          return target.classicFallbackMaskClipped(...args);
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+
+  const degraded = renderNaturalBubbleSticker(
+    {
+      modelRgba,
+      hdRgba,
+      hdPixelWidth: roi.hdW,
+      hdPixelHeight: roi.hdH,
+      roi,
+      bubbleKind: 'white',
+      shadowEnabled: false,
+      allowExpand: false,
+    },
+    nanProxyWasm,
+  );
+  assert.equal(forwardV4Called, true);
+  assert.equal(classicFallbackCalled, true, 'NaN neural output must trigger classic 256 CV fallback');
+  assert.ok(degraded, 'classic 256 CV fallback must produce a valid sticker');
+  assert.equal(degraded.usedNeuralModel, false);
+  assert.equal(degraded.gridSize, 256);
+  wasm.freeArena();
+  assert.equal(wasm.heapUsedBytes(), heapBefore, 'WASM heap must remain 0 B leaked after NaN fallback');
+});
+
+test('v4.5.2 4-P2-5: loadBubbleCoreWasmFromUrl enforces strict same-origin with location and http(s) suffix in pure Node', async () => {
+  const { loadBubbleCoreWasmFromUrl } = await wasmPromise;
+  const wasmBuf = fs.readFileSync(WASM_PATH);
+  const originalWindow = globalThis.window;
+  const originalSelf = globalThis.self;
+  const originalLocation = globalThis.location;
+  const originalFetch = globalThis.fetch;
+
+  const fetched = [];
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return {
+      ok: true,
+      arrayBuffer: async () => wasmBuf.buffer.slice(wasmBuf.byteOffset, wasmBuf.byteOffset + wasmBuf.byteLength),
+    };
+  };
+
+  try {
+    // 1. Browser/Worker context with location: strict same-origin + exact suffix + no query/hash + no opaque origin.
+    globalThis.window = {
+      location: { origin: 'https://reader.example', href: 'https://reader.example/reader/series/1/book/2' },
+    };
+    globalThis.self = undefined;
+    globalThis.location = undefined;
+
+    const okAbs = await loadBubbleCoreWasmFromUrl('https://reader.example/reader/models/bubble_core.wasm');
+    assert.ok(okAbs.abiVersion() >= 2);
+    const okRel = await loadBubbleCoreWasmFromUrl('./models/bubble_core.wasm');
+    assert.ok(okRel.abiVersion() >= 2);
+    assert.deepEqual(fetched, [
+      'https://reader.example/reader/models/bubble_core.wasm',
+      'https://reader.example/reader/series/1/book/models/bubble_core.wasm',
+    ]);
+
+    for (const badUrl of [
+      'https://evil.example/reader/models/bubble_core.wasm',
+      'http://reader.example/reader/models/bubble_core.wasm',
+      'https://reader.example/reader/models/bubble_core.wasm?cb=1',
+      'https://reader.example/reader/models/bubble_core.wasm#frag',
+      'https://reader.example/reader/models/other.wasm',
+      'javascript:alert(1)//models/bubble_core.wasm',
+      '',
+    ]) {
+      await assert.rejects(
+        () => loadBubbleCoreWasmFromUrl(badUrl),
+        /Rejected non-allowlisted bubble WASM URL/,
+        `expected rejection for ${badUrl}`,
+      );
+    }
+
+    // Opaque origin ('null') must always be rejected.
+    globalThis.window = { location: { origin: 'null', href: 'null' } };
+    await assert.rejects(
+      () => loadBubbleCoreWasmFromUrl('https://reader.example/models/bubble_core.wasm'),
+      /Rejected non-allowlisted bubble WASM URL/,
+      'opaque origin="null" must be rejected',
+    );
+
+    // 2. Pure Node context (no window/self/globalThis.location): only http:/https: + suffix + no query/hash.
+    globalThis.window = undefined;
+    globalThis.self = undefined;
+    globalThis.location = undefined;
+
+    const nodeHttps = await loadBubbleCoreWasmFromUrl('https://reader.example/reader/models/bubble_core.wasm');
+    assert.ok(nodeHttps.abiVersion() >= 2);
+    const nodeHttp = await loadBubbleCoreWasmFromUrl('http://127.0.0.1:8080/models/bubble_core.wasm');
+    assert.ok(nodeHttp.abiVersion() >= 2);
+
+    for (const badNodeUrl of [
+      'file:///tmp/models/bubble_core.wasm',
+      'data:application/wasm,/models/bubble_core.wasm',
+      'https://reader.example/models/bubble_core.wasm?v=1',
+      'https://reader.example/models/bubble_core.wasm#h',
+      '/models/bubble_core.wasm',
+    ]) {
+      await assert.rejects(
+        () => loadBubbleCoreWasmFromUrl(badNodeUrl),
+        /Rejected non-allowlisted bubble WASM URL/,
+        `expected pure-Node rejection for ${badNodeUrl}`,
+      );
+    }
+  } finally {
+    globalThis.window = originalWindow;
+    globalThis.self = originalSelf;
+    globalThis.location = originalLocation;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('v4.5.2 4-P2-5: BubbleDetectorWorker decouples wasmInitPromise from model loading and attributes model OOM to oom:true', async () => {
+  const vm = require('node:vm');
+  const { WasmOomError, isWasmOomError } = await wasmPromise;
+  const workerRawTs = fs.readFileSync(path.join(hostDir, 'BubbleDetectorWorker.ts'), 'utf8');
+  const workerStripped =
+    typeof moduleApi.stripTypeScriptTypes === 'function'
+      ? moduleApi.stripTypeScriptTypes(workerRawTs)
+      : workerRawTs;
+  // Strip ES import/export statements so we can run BubbleDetectorWorker logic with injected mocks in a VM.
+  const workerBody = workerStripped
+    .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*$/gm, '')
+    .replace(/^export\s+/gm, '');
+
+  function createWorkerHarness({ instantiateImpl, loadUrlImpl, renderStickerImpl }) {
+    const posted = [];
+    const scope = {
+      onmessage: null,
+      postMessage(msg) {
+        posted.push(msg);
+      },
+    };
+    const sandbox = {
+      self: scope,
+      ArrayBuffer,
+      Uint8ClampedArray,
+      Float32Array,
+      Map,
+      Error,
+      Promise,
+      Math,
+      instantiateBubbleCoreWasmFromBytes: instantiateImpl,
+      loadBubbleCoreWasmFromUrl: loadUrlImpl,
+      isWasmOomError,
+      renderNaturalBubbleSticker: renderStickerImpl,
+    };
+    vm.runInNewContext(workerBody, sandbox);
+    assert.equal(typeof scope.onmessage, 'function');
+    return {
+      posted,
+      async send(data) {
+        scope.onmessage({ data });
+        // Drain microtask queue for serialChain.
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+      },
+    };
+  }
+
+  // Scenario A: initWasm succeeds, then initModel hits WasmOomError -> deferred to next request with id as oom:true (NOT wasmLoadFailed).
+  {
+    let instantiateCalls = 0;
+    const fakeWasm = {
+      loadModel() {
+        throw new WasmOomError('model weights OOM');
+      },
+      detectBubblesRgba() {
+        return [];
+      },
+      freeArena() {},
+    };
+    const h = createWorkerHarness({
+      instantiateImpl: async () => {
+        instantiateCalls += 1;
+        return fakeWasm;
+      },
+      loadUrlImpl: async () => fakeWasm,
+      renderStickerImpl: () => null,
+    });
+    await h.send({ type: 'initWasm', wasmBuffer: new ArrayBuffer(16) });
+    await h.send({ type: 'initModel', modelBuffer: new ArrayBuffer(64) });
+    assert.equal(h.posted.length, 0, 'initWasm/initModel without id must not post unsolicited messages');
+    await h.send({
+      type: 'renderSticker',
+      id: 11,
+      modelRgbaBuffer: new ArrayBuffer(16),
+      hdRgbaBuffer: new ArrayBuffer(16),
+      hdPixelWidth: 2,
+      hdPixelHeight: 2,
+      roi: {},
+    });
+    assert.equal(h.posted.length, 1);
+    assert.equal(h.posted[0].id, 11);
+    assert.equal(h.posted[0].oom, true, 'initModel OOM must be reported as oom: true');
+    assert.notEqual(h.posted[0].wasmLoadFailed, true, 'initModel OOM must NOT be misattributed as wasmLoadFailed');
+    assert.equal(instantiateCalls, 1, 'wasmInstance must remain intact after model OOM');
+  }
+
+  // Scenario B: initModel arrives BEFORE WASM init, deferred loadPendingModelIntoWasm throws WasmOomError
+  // during renderSticker -> oom:true AND wasmInitPromise is NOT clobbered for subsequent detect.
+  {
+    let instantiateCalls = 0;
+    let modelLoadCalls = 0;
+    const fakeWasm = {
+      loadModel() {
+        modelLoadCalls += 1;
+        throw new WasmOomError('deferred model OOM');
+      },
+      detectBubblesRgba() {
+        return [{ id: 'b1', kind: 'white', score: 0.9, rect: { x: 1, y: 1, w: 10, h: 10 } }];
+      },
+      freeArena() {},
+    };
+    const h = createWorkerHarness({
+      instantiateImpl: async () => {
+        instantiateCalls += 1;
+        return fakeWasm;
+      },
+      loadUrlImpl: async () => {
+        instantiateCalls += 1;
+        return fakeWasm;
+      },
+      renderStickerImpl: () => null,
+    });
+    await h.send({ type: 'initModel', modelBuffer: new ArrayBuffer(64) });
+    await h.send({
+      type: 'renderSticker',
+      id: 21,
+      wasmUrl: 'https://reader.example/models/bubble_core.wasm',
+      modelRgbaBuffer: new ArrayBuffer(16),
+      hdRgbaBuffer: new ArrayBuffer(16),
+      hdPixelWidth: 2,
+      hdPixelHeight: 2,
+      roi: {},
+    });
+    assert.equal(instantiateCalls, 1);
+    assert.equal(modelLoadCalls, 1);
+    assert.equal(h.posted[0].id, 21);
+    assert.equal(h.posted[0].oom, true);
+    assert.notEqual(h.posted[0].wasmLoadFailed, true);
+
+    // Subsequent detect must reuse the already-initialized wasmInstance without re-instantiating.
+    await h.send({
+      type: 'detect',
+      id: 22,
+      width: 2,
+      height: 2,
+      rgbaBuffer: new ArrayBuffer(16),
+      options: {},
+    });
+    assert.equal(instantiateCalls, 1, 'wasmInitPromise must remain decoupled from model load OOM');
+    assert.equal(h.posted[1].id, 22);
+    assert.equal(h.posted[1].bubbles.length, 1);
+  }
+
+  // Scenario C: Non-OOM WASM load failure reports wasmLoadFailed:true (not oom:true).
+  {
+    const h = createWorkerHarness({
+      instantiateImpl: async () => {
+        throw new Error('network failed');
+      },
+      loadUrlImpl: async () => {
+        throw new Error('HTTP 503');
+      },
+      renderStickerImpl: () => null,
+    });
+    await h.send({
+      type: 'detect',
+      id: 31,
+      width: 2,
+      height: 2,
+      rgbaBuffer: new ArrayBuffer(16),
+      wasmUrl: 'https://reader.example/models/bubble_core.wasm',
+      options: {},
+    });
+    assert.equal(h.posted[0].id, 31);
+    assert.equal(h.posted[0].wasmLoadFailed, true);
+    assert.notEqual(h.posted[0].oom, true);
+  }
+});
+

@@ -105,6 +105,7 @@ trap 'rm -f -- "${TMP_OUT}"' EXIT
   --target=wasm32 \
   -std=c++17 \
   -O3 \
+  -ffp-contract=off \
   -msimd128 \
   -Wall \
   -Wextra \

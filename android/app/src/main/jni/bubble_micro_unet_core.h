@@ -185,6 +185,19 @@ void bubbleComputeCornerSafeGeodesicCh4(
  */
 void bubbleMicroUNetSetThreadCount(int32_t numThreads);
 
+/**
+ * Cleanly shuts down the optional pthread worker pool (idempotent; no-op when
+ * BUBBLE_USE_PTHREAD_POOL == 0). Subsequent parallelFor calls fall back to
+ * synchronous single-threaded execution on the caller thread.
+ */
+#ifdef __cplusplus
+void bubbleMicroUNetShutdownThreadPool(void) noexcept;
+float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n) noexcept;
+#else
+void bubbleMicroUNetShutdownThreadPool(void);
+float bubbleMicroUNetDotPlaneForTest(const float* a, const float* b, size_t n);
+#endif
+
 /** Zero-initializes model struct (must be called before first load/free). */
 void bubbleMicroUNetModelInit(BubbleMicroUNetModelC* model);
 
