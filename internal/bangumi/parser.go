@@ -571,7 +571,7 @@ func extractEditionFamiliesFromHints(hints []string) []string {
 
 // splitEditionFamilies separates structural/re-edited edition families (e.g. 文库版/完全版/爱藏版)
 // from cosmetic color tags (全彩/彩色版/全彩版/数码全彩) so full-color scans never penalize
-// the standard main manga entry while still preferring main over unrelated re-editions.
+// the standard main manga entry while still preferring main over unrelated re-editions. INVARIANT(§5.10)
 func splitEditionFamilies(families []string) (structural []string, hasFullColor bool) {
 	for _, f := range families {
 		switch f {

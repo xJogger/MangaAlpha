@@ -1537,7 +1537,7 @@ INSERT OR IGNORE INTO user_bangumi_trackers(
 
 	// 4. Rebuild composite-PK / composite-UNIQUE tables if migrating from pre-v3.0 schema.
 	// Use a dedicated connection with PRAGMA foreign_keys = OFF outside the transaction so
-	// dropping collections/readlists during table swap NEVER cascades collection_series/readlist_books!
+	// dropping collections/readlists during table swap NEVER cascades collection_series/readlist_books! INVARIANT(§2.5)
 	type tableRebuild struct {
 		name string
 		sql  []string
@@ -1719,7 +1719,7 @@ SELECT 'admin',bgm_subject_id,series_id,series_title,status,remote_type,remote_v
 	}
 	if len(pending) > 0 {
 		// Scope the dedicated connection so PRAGMA foreign_keys=ON and conn.Close()
-		// run BEFORE subsequent db.* / beginDBTx calls under MaxOpenConns(1).
+		// run BEFORE subsequent db.* / beginDBTx calls under MaxOpenConns(1). INVARIANT(§2.5)
 		if err := func() (retErr error) {
 			ctx := context.Background()
 			conn, err := db.Conn(ctx)

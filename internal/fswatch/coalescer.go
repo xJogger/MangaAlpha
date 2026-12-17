@@ -246,7 +246,7 @@ func NormalizeEventTarget(ev Event) (relDir string, recursive bool, ok bool) {
 	case OpDelete, OpRename:
 		// When OS does not distinguish deleted/renamed-away file vs directory (Windows),
 		// fold known comic files to parent dir, and treat non-comic names as potential
-		// directories so deleted series subtrees are cleaned up without scanning the root.
+		// directories so deleted series subtrees are cleaned up without scanning the root. INVARIANT(§2.6)
 		if ev.MaybeDir && !IsSupportedComicFile(base) {
 			return rel, true, true
 		}

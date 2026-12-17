@@ -488,7 +488,7 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 	}
 
 	// Perform external network verification outside any lock so one user's token
-	// verification never stalls other users' tracker or OAuth operations.
+	// verification never stalls other users' tracker or OAuth operations. INVARIANT(§3.4)
 	var verifiedToken string
 	var verifiedUser TrackerUser
 	var verifiedExpiresAt string
@@ -874,7 +874,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		finalPrivate = remote.Private
 
 		patch := map[string]any{}
-		// Only promote 想读 -> 在读/读过, or 在读 -> 读过; never downgrade 读过/搁置/抛弃.
+		// Only promote 想读 -> 在读/读过, or 在读 -> 读过; never downgrade 读过/搁置/抛弃. INVARIANT(§3.4)
 		if remote.Type == CollectionTypeWish {
 			patch["type"] = desiredType
 			finalType = desiredType

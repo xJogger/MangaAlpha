@@ -1112,7 +1112,7 @@ func writePrivateAuthVary(w http.ResponseWriter, r *http.Request, principal auth
 	// that never send Authorization. Because session cookies / X-Auth-Token take
 	// precedence over Authorization in authenticateRequest and cacheable image
 	// URLs are user-scoped via ?u=<principal.UserID>, omit Authorization from
-	// Vary when authenticated by session without an Authorization header.
+	// Vary when authenticated by session without an Authorization header. INVARIANT(§3.6)
 	if principal.Method == "session" && strings.TrimSpace(r.Header.Get("Authorization")) == "" {
 		w.Header().Add("Vary", "Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id")
 		return
@@ -1136,7 +1136,7 @@ func (s *Server) writeKomgaCover(w http.ResponseWriter, r *http.Request, data th
 
 	cacheControl := "private, no-cache"
 	// An NSFW-enabled account can lose permission while its credentials stay the same.
-	// Never pair Set-Cookie with max-age caching on cover responses.
+	// Never pair Set-Cookie with max-age caching on cover responses. INVARIANT(§3.1)
 	if len(w.Header().Values("Set-Cookie")) > 0 {
 		cacheControl = "private, no-store"
 	} else if uid != "" && q.Get("v") != "" && !showNSFW {

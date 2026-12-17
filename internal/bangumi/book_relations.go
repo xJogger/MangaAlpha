@@ -79,7 +79,7 @@ func legacyArchiveFormat(version string) bool {
 // beneath related series. The parent title aliases are used for subtitle comparison.
 // Versions holds relation_type=1010 ("不同版本") entries separately from Related so
 // ordinary matching never touches 1010 while explicit high-spec edition queries can
-// conditionally penetrate matching version series.
+// conditionally penetrate matching version series. INVARIANT(§5.7)
 type SeriesBookRelations struct {
 	Tankobons []TankobonSubject
 	Related   []TankobonSubject

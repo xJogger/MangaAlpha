@@ -22,6 +22,7 @@ func cleanupStaleUpdateFilesForCurrentExe() {
 	cleanupStaleUpdateDirs(filepath.Dir(exe), time.Now())
 }
 
+// cleanupPreviousExecutableForCurrentExe removes the .old executable retained by ApplyWindowsSwap once the replacement starts. INVARIANT(§5.12)
 func cleanupPreviousExecutableForCurrentExe() {
 	if exe, err := os.Executable(); err == nil {
 		_ = os.Remove(exe + ".old")

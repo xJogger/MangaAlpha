@@ -75,7 +75,7 @@ func (e *githubHTTPStatusError) DiagnosticCode() string {
 }
 
 // UpdateError reports a fixed operation description and an allowlisted reason.
-// Do not pass external values such as paths, URLs, or subprocess output as the operation.
+// Do not pass external values such as paths, URLs, or subprocess output as the operation. INVARIANT(§5.12)
 func UpdateError(operation string, err error) error {
 	if err == nil {
 		return nil

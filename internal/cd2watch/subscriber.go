@@ -76,7 +76,7 @@ type Subscriber struct {
 	coalescer         *fswatch.EventCoalescer
 
 	// reloadMu serializes Reload and Close so overlapping reloads never leak orphan stream generations.
-	// Strict lock order: reloadMu -> mu (never acquire reloadMu while holding mu).
+	// Strict lock order: reloadMu -> mu (never acquire reloadMu while holding mu). INVARIANT(§2.6)
 	reloadMu sync.Mutex
 
 	mu          sync.Mutex

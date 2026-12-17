@@ -221,7 +221,7 @@ func (p *VolumeIndexPrefetcher) process(job volumePrefetchJob) {
 		return
 	}
 
-	// Zero implicit unpacking iron rule: never open a cold EPUB in background volume prefetch.
+	// Zero implicit unpacking iron rule: never open a cold EPUB in background volume prefetch. INVARIANT(§5.1)
 	if IsEPUB(next.Name) {
 		indexed, idxErr := p.store.HasArchiveIndexVersion(p.ctx, next.ID, BookVersion(next))
 		if idxErr != nil || !indexed {

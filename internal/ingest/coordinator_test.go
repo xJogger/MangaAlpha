@@ -2082,3 +2082,113 @@ func TestCoordinatorFallbackTimerShortCooldownRaceStress(t *testing.T) {
 		}
 	})
 }
+
+func TestCoordinatorConcurrentNotifyDuringCloseLeavesZeroZombieQueuedLogs(t *testing.T) {
+	ctx := t.Context()
+
+	for round := range 5 {
+		store, err := database.OpenTestStore(t, filepath.Join(t.TempDir(), fmt.Sprintf("ingest-close-%d.db", round)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rootDir := filepath.Join(t.TempDir(), "manga")
+		seriesDir := filepath.Join(rootDir, "SeriesRace")
+		if err := os.MkdirAll(seriesDir, 0o700); err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(seriesDir, "01.cbz"), []byte("zip-stub"), 0o600); err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+
+		libID := fmt.Sprintf("lib-close-race-%d", round)
+		if err := store.UpsertLibrary(ctx, database.Library{
+			ID:           libID,
+			Name:         "Close Race Local",
+			ProviderType: database.ProviderLocal,
+			RootCID:      "local:" + libID,
+			RootPath:     rootDir,
+			Enabled:      true,
+		}); err != nil {
+			_ = store.Close()
+			t.Fatal(err)
+		}
+
+		coord := NewWithOptions(store, nil, nil, newFakeScanner(), nil, Options{
+			MinAggregateWindow: 2 * time.Second,
+			MaxAggregateWindow: 5 * time.Second,
+			DelayUnit:          100 * time.Millisecond,
+		})
+
+		const workers = 8
+		var accepted atomic.Int32
+		readyToClose := make(chan struct{})
+		var readyOnce sync.Once
+		var wg sync.WaitGroup
+
+		for w := range workers {
+			workerID := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range 40 {
+					sub := filepath.Join(rootDir, fmt.Sprintf("SeriesRace_%d_%d", workerID, i))
+					_, notifyErr := coord.Notify(ctx, NotifyRequest{
+						Source:    "watch_local",
+						LibraryID: libID,
+						Action:    ActionRefresh,
+						Paths:     []string{sub},
+						DelaySec:  intPtr(10),
+					})
+					if notifyErr == nil {
+						if accepted.Add(1) >= 4 {
+							readyOnce.Do(func() { close(readyToClose) })
+						}
+					} else if errors.Is(notifyErr, context.Canceled) {
+						return
+					}
+				}
+			}()
+		}
+
+		select {
+		case <-readyToClose:
+		case <-time.After(3 * time.Second):
+		}
+		coord.Close()
+		wg.Wait()
+
+		if accepted.Load() == 0 {
+			_ = store.Close()
+			t.Fatalf("round %d: expected at least one accepted Notify call before Close()", round)
+		}
+
+		var queuedCount int
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM external_ingest_logs WHERE status = ?`, StatusQueued,
+		).Scan(&queuedCount); err != nil {
+			_ = store.Close()
+			t.Fatalf("round %d: query queued logs: %v", round, err)
+		}
+		if queuedCount != 0 {
+			_ = store.Close()
+			t.Fatalf("round %d: found %d zombie status='queued' external_ingest_logs after Close(), want 0", round, queuedCount)
+		}
+
+		var activeCount int
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM external_ingest_logs WHERE status IN (?,?,?,?)`,
+			StatusQueued, StatusRunning, StatusRetrying, StatusWaitingScan,
+		).Scan(&activeCount); err != nil {
+			_ = store.Close()
+			t.Fatalf("round %d: query active logs: %v", round, err)
+		}
+		if activeCount != 0 {
+			_ = store.Close()
+			t.Fatalf("round %d: found %d non-terminal external_ingest_logs after Close(), want 0", round, activeCount)
+		}
+		_ = store.Close()
+	}
+}

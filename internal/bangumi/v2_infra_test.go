@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"math/rand"
@@ -873,5 +874,134 @@ func TestV2ReviewSafetyGuards2ABrakeNoiseAuthorAndBinaryValidation(t *testing.T)
 		if w == -128 {
 			t.Fatalf("found unclamped -128 in v2ECharQ[%d]", i)
 		}
+	}
+}
+
+func TestEmbeddedMASMV2SymmetricInt8NoMinus128AndPhoneticNoBigramSeparator(t *testing.T) {
+	t.Parallel()
+
+	// Part 1: Walk raw embedded scrape_micro_v2.masm bytes directly (before loadMicroEngineV2's
+	// defensive clamp) and verify every single INT8 quantized weight tensor contains zero -128 (0x80).
+	data := embeddedScrapeMicroModel
+	if len(data) < masmV2HeaderSize+4 {
+		t.Fatalf("embedded MASM v2 payload too short: %d bytes", len(data))
+	}
+	if string(data[:4]) != masmMagic {
+		t.Fatalf("embedded MASM magic = %q, want %q", string(data[:4]), masmMagic)
+	}
+	readU32 := func(off int) uint32 {
+		return binary.LittleEndian.Uint32(data[off : off+4])
+	}
+	if ver := readU32(4); ver != masmVersionV2 {
+		t.Fatalf("embedded MASM version = %d, want %d", ver, masmVersionV2)
+	}
+
+	channels := int(readU32(8))
+	numBlocks := int(readU32(12))
+	kernelSize := int(readU32(16))
+	vocabSize := int(readU32(32))
+	uniBuckets := int(readU32(36))
+	biBuckets := int(readU32(40))
+	dChar := int(readU32(44))
+	dBi := int(readU32(48))
+	dStruct := int(readU32(52))
+	numTags := int(readU32(56))
+	structDim := int(readU32(60))
+	ceCharC := int(readU32(64))
+	cePhonC := int(readU32(68))
+	cePhonVocab := int(readU32(72))
+	flags := readU32(92)
+	hasGlobalCtx := (flags & masmV2FlagGlobalCtx) != 0
+	hasCE := (flags & masmV2FlagCrossEncoder) != 0
+	dIn := dChar + dBi + dStruct
+
+	off := masmV2HeaderSize
+	skip := func(n int) {
+		if off+n > len(data)-4 {
+			t.Fatalf("offset overflow skipping %d bytes at off=%d (payload=%d)", n, off, len(data)-4)
+		}
+		off += n
+	}
+	totalInt8Weights := 0
+	checkRawI8 := func(tensorName string, count int) {
+		t.Helper()
+		if count <= 0 || off+count > len(data)-4 {
+			t.Fatalf("invalid INT8 tensor %s slice [%d:%d] (payload=%d)", tensorName, off, off+count, len(data)-4)
+		}
+		for i := range count {
+			if int8(data[off+i]) == -128 {
+				t.Fatalf("embedded MASM v2 tensor %s[%d] contains forbidden int8(-128) (breaks symmetric [-127,127] PMADDUBSW contract)", tensorName, i)
+			}
+		}
+		totalInt8Weights += count
+		off += count
+	}
+
+	skip(numBlocks * 4) // dilations
+	skip(vocabSize * 4) // vocab
+
+	checkRawI8("v2ECharQ", vocabSize*dChar)
+	skip(vocabSize * 2) // v2ECharS (f16)
+	checkRawI8("v2EUniQ", uniBuckets*dChar)
+	skip(uniBuckets * 2) // v2EUniS (f16)
+	checkRawI8("v2EBiQ", biBuckets*dBi)
+	skip(biBuckets * 2) // v2EBiS (f16)
+
+	checkRawI8("v2StemWQ", channels*dIn)
+	skip(channels*4 + channels*4) // v2StemWS + stemB
+
+	for b := range numBlocks {
+		skip(channels*kernelSize*2 + channels*4) // dwW (f16) + dwB (f32)
+		checkRawI8(fmt.Sprintf("v2Block[%d].pwWQ", b), 2*channels*channels)
+		skip(2*channels*4 + 2*channels*4) // pwWS + pwB
+	}
+	if hasGlobalCtx {
+		checkRawI8("v2GCtxWQ", channels*(2*channels))
+		skip(channels*4 + channels*4) // v2GCtxWS + v2GCtxB
+	}
+
+	skip(numTags*channels*2 + numTags*4)            // clsW (f16) + clsB (f32)
+	skip(numTags*4 + numTags*4 + numTags*numTags*4) // CRF
+	skip(masmHeadBH1*structDim*4 + masmHeadBH1*4)
+	skip(masmHeadBH2*masmHeadBH1*4 + masmHeadBH2*4)
+	skip(2*masmHeadBH2*4 + 2*4)
+
+	if hasCE {
+		checkRawI8("ce.s1L1WQ", ceCharC*(3*dChar))
+		skip(ceCharC*4 + ceCharC*4)
+		checkRawI8("ce.s1L2WQ", ceCharC*(3*ceCharC))
+		skip(ceCharC*4 + ceCharC*4)
+		skip(cePhonVocab * masmV2CEPhonEmbDim * 2) // phonEmb (f16)
+		checkRawI8("ce.s2L1WQ", cePhonC*(3*masmV2CEPhonEmbDim))
+		skip(cePhonC*4 + cePhonC*4)
+		checkRawI8("ce.s2L2WQ", cePhonC*(3*cePhonC))
+		skip(cePhonC*4 + cePhonC*4)
+		skip(masmV2CEFuseH1*masmV2CEInteractD*4 + masmV2CEFuseH1*4)
+		skip(masmV2CEFuseH2*masmV2CEFuseH1*4 + masmV2CEFuseH2*4)
+		skip(3*masmV2CEFuseH2*4 + 3*4)
+	}
+
+	if off != len(data)-4 {
+		t.Fatalf("raw MASM v2 parser offset mismatch: off=%d want=%d (payloadLen)", off, len(data)-4)
+	}
+	if totalInt8Weights == 0 {
+		t.Fatal("expected > 0 INT8 weights inspected in embedded MASM v2 model")
+	}
+
+	// Part 2: Verify phonTokenNames never contains the bigram separator 'q' (case-insensitive).
+	if len(phonTokenNames) == 0 {
+		t.Fatal("phonTokenNames must not be empty")
+	}
+	nonEmptyTokens := 0
+	for idx, tok := range phonTokenNames {
+		if tok != "" {
+			nonEmptyTokens++
+		}
+		if strings.ContainsAny(tok, "qQ") {
+			t.Fatalf("phonTokenNames[%d] = %q contains forbidden bigram separator 'q'", idx, tok)
+		}
+	}
+	if nonEmptyTokens == 0 {
+		t.Fatal("expected non-empty entries in phonTokenNames")
 	}
 }

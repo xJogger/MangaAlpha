@@ -32,7 +32,7 @@ var registerCJKSQLFuncsOnce sync.Once
 func registerCJKSQLFunctions() {
 	registerCJKSQLFuncsOnce.Do(func() {
 		// Runtime-only deterministic helpers (never referenced in persistent SQLite triggers
-		// so external sqlite3 tools remain 100% compatible with the database file).
+		// so external sqlite3 tools remain 100% compatible with the database file). INVARIANT(§2.8)
 		_ = sqlite.RegisterDeterministicScalarFunction(
 			"cjk_key",
 			1,
@@ -128,7 +128,7 @@ DROP TABLE IF EXISTS search_fts_dirty;
 	}
 
 	// Upgrade unguarded UPDATE triggers (without WHEN OLD.x IS NOT NEW.x) so unchanged
-	// scanner upserts and rank-only Bangumi backfills never re-enqueue unchanged rows.
+	// scanner upserts and rank-only Bangumi backfills never re-enqueue unchanged rows. INVARIANT(§2.8)
 	var trgDef string
 	if err := db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='trigger' AND name='trg_sfts_books_au'`).Scan(&trgDef); err == nil &&
 		trgDef != "" && !strings.Contains(strings.ToUpper(trgDef), "WHEN OLD.") {
@@ -923,7 +923,7 @@ SELECT `+bookFTSColumns+` FROM books b LEFT JOIN book_metadata bm ON bm.book_id=
 // syncDirtySearchFTSKind reads a snapshot of dirty (row_id, gen) entries, loads
 // their latest source state, updates FTS5, and atomically deletes only matching
 // (row_id, gen) rows in the same transaction so concurrent writes (which bump
-// gen) or transaction rollbacks never lose updates.
+// gen) or transaction rollbacks never lose updates. INVARIANT(§2.8)
 func (s *Store) syncDirtySearchFTSKind(ctx context.Context, kind string, limit int) (int, error) {
 	s.ftsMu.Lock()
 	defer s.ftsMu.Unlock()

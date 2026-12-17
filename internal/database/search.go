@@ -333,7 +333,7 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 			return ""
 		}
 		if sub == "0" {
-			// Negating an empty/stripped operand (e.g. "NOT ー") must never expand to TRUE.
+			// Negating an empty/stripped operand (e.g. "NOT ー") must never expand to TRUE. INVARIANT(§2.8)
 			return "0"
 		}
 		return "(NOT " + sub + ")"
@@ -352,7 +352,7 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 		}
 		folded := cjk.SearchKey(val)
 		if folded == "" {
-			// Stripped punctuation/quotes/ー must never fail open.
+			// Stripped punctuation/quotes/ー must never fail open. INVARIANT(§2.8)
 			return "0"
 		}
 		phrase := cjk.FTSQueryPhrase(val)

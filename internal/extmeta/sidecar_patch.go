@@ -108,7 +108,7 @@ type patchedFTSRecord struct {
 // before commit (never full-table FTS5 integrity-check in production).
 //
 // Any non-context error rolls back cleanly, remounts the existing sidecar handle,
-// and lets the caller fall back to a full .staging rebuild.
+// and lets the caller fall back to a full .staging rebuild. INVARIANT(§2.8, §5.15)
 func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database.MetadataSource) (patchErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -155,7 +155,7 @@ func (m *Manager) patchGalleryV1SidecarUnicode(ctx context.Context, src database
 	}
 
 	// Phase 2 entrance (< 0.5ms write lock): register per-source wait channel and
-	// unload the immutable=1 read-only sidecar handle once in-flight readers drain.
+	// unload the immutable=1 read-only sidecar handle once in-flight readers drain. INVARIANT(§2.8, §5.15)
 	patchStart := time.Now()
 	m.mu.Lock()
 	if m.closed {
@@ -852,7 +852,7 @@ func applyGalleryPatchTx(ctx context.Context, tx *sql.Tx, expectedCount int64, d
 
 	// O(1) pre-commit verification: check total ext_entries count and spot-verify
 	// up to 5 head/mid/tail patched FTS rows via direct rowid lookup and narrow MATCH.
-	// Full-table FTS5 integrity-check is strictly prohibited in production.
+	// Full-table FTS5 integrity-check is strictly prohibited in production. INVARIANT(§2.8, §5.15)
 	var actualCount int64
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ext_entries`).Scan(&actualCount); err != nil {
 		return 0, fmt.Errorf("verify ext_entries count: %w", err)

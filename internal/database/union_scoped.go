@@ -1564,7 +1564,7 @@ func inheritUnionProgressScopedTx(
 }
 
 // Phase 7 (PK-driven): sync zip_indexes strictly via ub.id IN (...) on target and
-// INDEXED BY idx_zip_indexes_summary on zip_indexes (INVARIANTS.md §2.3 & §4.2).
+// INDEXED BY idx_zip_indexes_summary on zip_indexes. INVARIANT(§2.3, §4.2)
 func queryScopedUnionZipIndexesSQL(placeholders string) string {
 	return `
 SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
@@ -1605,6 +1605,8 @@ func queryScopedUnionZipIndexesToSync(ctx context.Context, q catalogQuerier, boo
 				continue
 			}
 			seen[r.bookID] = struct{}{}
+			// EPUB index/layout records are strictly bound to their physical replica;
+			// never copy across EPUB replicas by size alone. INVARIANT(§4.2)
 			if IsEPUBFileName(r.name) {
 				continue
 			}

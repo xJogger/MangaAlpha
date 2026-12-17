@@ -834,7 +834,7 @@ func (s *Service) OfflineMatchDetailed(ctx context.Context, series database.Seri
 
 	// Zero-I/O completion/incomplete tag backfill when book-level probing was skipped.
 	// Keep probe.NetVolumeCount untouched so unprobed chapter folders like "[某作][158完]"
-	// never feed chapter counts into forward volume-overflow elimination (§5.9).
+	// never feed chapter counts into forward volume-overflow elimination. INVARIANT(§5.9)
 	if !probe.HasIncompleteMarker && hasIncompleteVolumeMarker(series.Name) {
 		probe.HasIncompleteMarker = true
 	}

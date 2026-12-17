@@ -406,7 +406,7 @@ func (s *Service) migrateOneLegacyBangumiCover(base string, hasJPG, hasPublic bo
 	dstJPG := filepath.Join(s.bgmDir, base)
 	dstPub := dstJPG + ".public"
 
-	// Fast pre-check outside s.bgmMu so already-migrated files and orphan markers never stall readers.
+	// Fast pre-check outside s.bgmMu so already-migrated files and orphan markers never stall readers. INVARIANT(§2.7)
 	if _, dstErr := os.Stat(dstJPG); dstErr == nil {
 		if hasJPG {
 			_ = os.Remove(srcJPG)

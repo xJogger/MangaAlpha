@@ -59,7 +59,7 @@ const (
 )
 
 // Store persists the admin's canonical feedback code.
-// Plaintext codes stay in Go memory / DB only and must NEVER be serialized to JSON DTOs.
+// Plaintext codes stay in Go memory / DB only and must NEVER be serialized to JSON DTOs. INVARIANT(§5.6)
 type Store interface {
 	LoadFeedbackCode(ctx context.Context) (string, error)
 	SaveFeedbackCode(ctx context.Context, canonicalCode string) error

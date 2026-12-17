@@ -22,7 +22,7 @@ const (
 	sessionCookieName      = "fk115_session"
 	komgaSessionCookieName = "KOMGA-SESSION"
 	// RFC 6265bis maximum single-cookie lifetime honored by Chromium/WebKit (400 days),
-	// paired with sliding renewal in authMiddleware so active browsers never expire.
+	// paired with sliding renewal in authMiddleware so active browsers never expire. INVARIANT(§5.14)
 	cookieMaxAgeSeconds = 400 * 24 * 3600
 )
 

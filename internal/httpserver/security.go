@@ -330,7 +330,7 @@ func (l *authRateLimiter) recordFailureInMap(m map[string]*authFailRecord, key s
 			}
 		}
 		if len(m) >= authLimiterMaxHosts {
-			// Evict oldest non-blocked entries only so active lockouts are never wiped by key flooding.
+			// Evict oldest non-blocked entries only so active lockouts are never wiped by key flooding. INVARIANT(§5.14)
 			for k, v := range m {
 				if !v.blockedTil.After(now) {
 					delete(m, k)
@@ -524,7 +524,7 @@ func isUnsafeHTTPMethod(method string) bool {
 
 // checkSameOriginCSRF blocks cross-origin browser state-changing requests while remaining
 // 100% compatible with plain LAN HTTP (where browsers omit Sec-Fetch-Site) and native
-// Komga clients (Mihon/Koharia/curl) that do not send browser Origin/Referer headers.
+// Komga clients (Mihon/Koharia/curl) that do not send browser Origin/Referer headers. INVARIANT(§5.14)
 func checkSameOriginCSRF(r *http.Request) bool {
 	if r == nil || !isUnsafeHTTPMethod(r.Method) {
 		return true
@@ -534,7 +534,7 @@ func checkSameOriginCSRF(r *http.Request) bool {
 
 // checkSameOriginBrowserRequest validates browser same-origin headers (Sec-Fetch-Site,
 // Origin, Referer) without exempting GET, while allowing plain LAN HTTP and native
-// clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata.
+// clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata. INVARIANT(§5.14)
 func checkSameOriginBrowserRequest(r *http.Request) bool {
 	if r == nil {
 		return true

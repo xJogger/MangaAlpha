@@ -14,7 +14,7 @@ const (
 	volumeProbeLimit = 250
 
 	// Indexed seek on books(series_id, number_sort):
-	// strictly zero archive file I/O, zero full-table scan, zero temp B-tree.
+	// strictly zero archive file I/O, zero full-table scan, zero temp B-tree. INVARIANT(§5.9)
 	volumeProbeBooksQuery = `SELECT name FROM books INDEXED BY idx_books_series_number WHERE series_id=? ORDER BY number_sort ASC LIMIT 250`
 )
 

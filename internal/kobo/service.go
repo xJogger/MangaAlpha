@@ -350,7 +350,7 @@ func comicTitle(book database.Book) string {
 // ComicCacheKey returns the unified conversion cache key for a comic book and
 // device profile. Series display metadata (title, authors, summary, language,
 // sort number) is intentionally excluded so metadata edits never invalidate
-// cached .kepub.epub artifacts on disk.
+// cached .kepub.epub artifacts on disk. INVARIANT(§5.4)
 func ComicCacheKey(book database.Book, device database.KoboDevice) CacheKey {
 	revision := hashRevision(archive.BookVersion(book), comicTitle(book), "comic-kepub-v2")
 	if ComicSplitsSpreads(device) {
@@ -706,7 +706,7 @@ func (s *Service) enqueueComics(ctx context.Context, device database.KoboDevice,
 		if !scope.DisplaysLibrary(book.LibraryID) {
 			continue
 		}
-		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking.
+		// EPUB/KEPUB books use direct passthrough streaming on Kobo; never enqueue implicit unpacking. INVARIANT(§5.1)
 		if archive.IsEPUB(book.Name) {
 			continue
 		}

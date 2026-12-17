@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -1085,3 +1086,81 @@ type pdfDiagReaderAtCloser struct {
 }
 
 func (pdfDiagReaderAtCloser) Close() error { return nil }
+
+type trackingReturnedPDFReaderAt struct {
+	r                *bytes.Reader
+	returned         atomic.Bool
+	readsBefore      atomic.Int64
+	readsAfterReturn atomic.Int64
+}
+
+func (tr *trackingReturnedPDFReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if tr.returned.Load() {
+		tr.readsAfterReturn.Add(1)
+	} else {
+		tr.readsBefore.Add(1)
+	}
+	return tr.r.ReadAt(p, off)
+}
+
+func TestPDFRenderReleasesRequestReaderAtBeforeReturn(t *testing.T) {
+	t.Parallel()
+	jpg := pdfFixtureJPEG(t)
+	buildPDF := func(vectorCmd string) []byte {
+		p := pdfFixtureBase("q 200 0 0 300 0 0 cm /Im Do Q "+vectorCmd,
+			"/Resources << /XObject << /Im 5 0 R >> >>", "")
+		p.add(pdfFixtureStream("/Subtype /Image /Width 2 /Height 3 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode", jpg))
+		p.classic("")
+		return p.Bytes()
+	}
+	pdfOne := buildPDF("1 0 0 rg 10 10 40 40 re f")
+	pdfTwo := buildPDF("0 0 1 rg 10 10 40 40 re f")
+
+	// Force a single pooled WASM worker so the follow-up render deterministically reuses the same worker instance.
+	renderer := newPDFRenderer()
+	renderer.workers = 1
+	defer renderer.close()
+
+	tr1 := &trackingReturnedPDFReaderAt{r: bytes.NewReader(pdfOne)}
+	reader1 := &pdfReader{
+		ctx:       t.Context(),
+		source:    tr1,
+		size:      int64(len(pdfOne)),
+		remaining: pdfParseBudget,
+	}
+	img1Bytes, err := renderer.render(reader1, 1)
+	if err != nil {
+		t.Fatalf("first PDF render failed: %v", err)
+	}
+	tr1.returned.Store(true)
+
+	if tr1.readsBefore.Load() == 0 {
+		t.Fatal("expected PDFium to read bytes from first ReaderAt during render")
+	}
+	decoded1, err := jpeg.Decode(bytes.NewReader(img1Bytes))
+	if err != nil || decoded1.Bounds().Dx() <= 0 || decoded1.Bounds().Dy() <= 0 {
+		t.Fatalf("first render did not return a valid JPEG: bounds=%v err=%v", decoded1, err)
+	}
+
+	// Render a second distinct PDF twice on the reused WASM worker and close the pool.
+	for i := range 2 {
+		reader2 := &pdfReader{
+			ctx:       t.Context(),
+			source:    bytes.NewReader(pdfTwo),
+			size:      int64(len(pdfTwo)),
+			remaining: pdfParseBudget,
+		}
+		img2Bytes, err := renderer.render(reader2, 1)
+		if err != nil {
+			t.Fatalf("follow-up render #%d failed: %v", i+1, err)
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(img2Bytes)); err != nil {
+			t.Fatalf("follow-up render #%d invalid JPEG: %v", i+1, err)
+		}
+	}
+	renderer.close()
+
+	if after := tr1.readsAfterReturn.Load(); after != 0 {
+		t.Fatalf("PDFium worker retained request ReaderAt after return: readsAfterReturn=%d, want 0", after)
+	}
+}

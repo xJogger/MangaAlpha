@@ -76,7 +76,7 @@ type Manager struct {
 	stop   sync.Once
 
 	// syncMu serializes Sync, StopLibrary, and Close.
-	// Strict lock order: syncMu -> mu (never acquire syncMu while holding mu).
+	// Strict lock order: syncMu -> mu (never acquire syncMu while holding mu). INVARIANT(§2.6)
 	syncMu  sync.Mutex
 	mu      sync.Mutex
 	active  map[string]*managedWatcher
@@ -140,7 +140,7 @@ func NewManager(store LibraryStore, notifier IngestNotifier, logger *slog.Logger
 	return m
 }
 
-// Start asynchronously reconciles all watch-enabled local libraries so HTTP startup is never blocked.
+// Start asynchronously reconciles all watch-enabled local libraries so HTTP startup is never blocked. INVARIANT(§2.6)
 func (m *Manager) Start(ctx context.Context) {
 	if m == nil {
 		return
@@ -333,7 +333,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 }
 
 // StopLibrary immediately closes any active watcher for libraryID and drops pending coalesced events.
-// Calling this synchronously before deleting or hiding a library guarantees Windows handles are released immediately.
+// Calling this synchronously before deleting or hiding a library guarantees Windows handles are released immediately. INVARIANT(§2.6)
 func (m *Manager) StopLibrary(libraryID string) {
 	if m == nil {
 		return

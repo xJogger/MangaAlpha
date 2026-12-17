@@ -67,7 +67,7 @@ func MatchBooksToSeriesRelationsWithContext(
 	switch {
 	case len(localFamilies) == 0:
 		// Ordinary local series (no high-spec edition hint): strictly match ordinary 1003 group;
-		// never touch other edition subgroups under 1003 or relation_type=1010.
+		// never touch other edition subgroups under 1003 or relation_type=1010. INVARIANT(§5.7)
 		if len(ordinaryTankobons) > 0 {
 			results = matchBooksToTankobonGroup(parentID, isOneShot, books, ordinaryTankobons, false)
 		} else if len(extras) == 0 {

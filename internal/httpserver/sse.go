@@ -74,7 +74,7 @@ func (h *sseHub) PublishMatching(eventType string, payload any, allow func(userI
 	}
 	evt := sseEvent{Event: eventType, Data: string(raw)}
 	// Visibility checks may query SQLite. Do not hold the hub mutex while
-	// checking permissions or shutdown can block behind an in-flight publish.
+	// checking permissions or shutdown can block behind an in-flight publish. INVARIANT(§3.5)
 	h.mu.Lock()
 	clients := maps.Clone(h.clients)
 	h.mu.Unlock()

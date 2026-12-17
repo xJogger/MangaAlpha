@@ -107,7 +107,7 @@ func migrationLoggerForDB(db *sql.DB) *slog.Logger {
 // ensureStatsRollupTables creates global_stats_rollup and cache_stats_rollup,
 // self-heals all 11 maintenance triggers via full SQL comparison against sqlite_master,
 // and executes the one-time 1B synchronous backfill with per-table structured logging.
-// All DB operations run strictly on the single migration transaction (mtx.tx) to obey §2.5.
+// All DB operations run strictly on the single migration transaction (mtx.tx). INVARIANT(§2.5, §2.7)
 func ensureStatsRollupTables(db *sql.DB) error {
 	stepStart := time.Now()
 	logger := migrationLoggerForDB(db)

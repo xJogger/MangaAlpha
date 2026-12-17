@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -647,5 +648,43 @@ BEGIN SELECT RAISE(ABORT,'SQLITE_BUSY'); END;`)
 	var remaining int
 	if err := store.DB().QueryRowContext(ctx, `SELECT count(*) FROM search_fts_dirty`).Scan(&remaining); err != nil || remaining != 0 {
 		t.Fatalf("dirty rows=%d, err=%v", remaining, err)
+	}
+}
+
+func TestPersistentSchemaContainsZeroRuntimeCustomSQLiteFunctions(t *testing.T) {
+	t.Parallel()
+	// Call Open() directly (not OpenTestStore) to inspect the freshly migrated persistent schema (§2.8 / §5.8).
+	store, err := Open(filepath.Join(t.TempDir(), "persistent_schema.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	rows, err := store.DB().QueryContext(t.Context(), `SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	defer rows.Close()
+
+	forbidden := []string{"cjk_key(", "cjk_contains(", "norm_release_date("}
+	checked := 0
+	for rows.Next() {
+		var objType, name, sqlText string
+		if err := rows.Scan(&objType, &name, &sqlText); err != nil {
+			t.Fatalf("scan sqlite_master: %v", err)
+		}
+		checked++
+		lower := strings.ToLower(sqlText)
+		for _, fn := range forbidden {
+			if strings.Contains(lower, fn) {
+				t.Fatalf("persistent SQLite %s %q references runtime-only custom function %q:\n%s", objType, name, fn, sqlText)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate sqlite_master: %v", err)
+	}
+	if checked <= 10 {
+		t.Fatalf("expected > 10 persistent sqlite_master schema objects, got %d", checked)
 	}
 }

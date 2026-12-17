@@ -132,7 +132,7 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 	}
 	// Preserve global lock order (WaitGroup.Wait() -> ftsReadMu -> mu):
 	// wait for any active background local upgrade/FTS build to finish first so
-	// we build against the latest upgraded archive without file races.
+	// we build against the latest upgraded archive without file races. INVARIANT(§2.8, §5.16)
 	if err := a.WaitForBackgroundTasks(ctx); err != nil {
 		return err
 	}
@@ -201,7 +201,7 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 		a.ftsReadMu.Unlock()
 
 		// All in-flight readers have drained and a.ftsDB is nil, so closing oldFTS
-		// releases all open handles on ftsPath before os.Rename (Windows-safe).
+		// releases all open handles on ftsPath before os.Rename (Windows-safe). INVARIANT(§2.8, §5.16)
 		if oldFTS != nil {
 			_ = oldFTS.Close()
 		}
@@ -392,7 +392,7 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	srcDB.SetMaxOpenConns(1)
 
 	// Preload child tankobon subject IDs in a single O(R) linear scan via shared helper
-	// instead of a correlated EXISTS subquery.
+	// instead of a correlated EXISTS subquery. INVARIANT(§2.8, §5.16)
 	childTankobons, _, err := preloadChildTankobonIDs(ctx, srcDB)
 	if err != nil {
 		return fmt.Errorf("preload child tankobons for companion fts: %w", err)

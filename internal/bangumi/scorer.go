@@ -194,7 +194,7 @@ func scoreCandidateDetailedWithSubCtx(query ParsedQuery, subCtx subtitleQueryCon
 	// Edition hint alignment (e.g. "完全版" in folder name matches "完全版" in Bangumi title,
 	// normalized by edition family across CN/JP/EN variants). Cosmetic color modifiers such as
 	// "全彩 / 彩色版 / 全彩版" never penalize the standard main entry, while still keeping main
-	// editions ahead of unrelated structural re-editions (e.g. 文库版 / 完全版 / 完全收录版).
+	// editions ahead of unrelated structural re-editions (e.g. 文库版 / 完全版 / 完全收录版). INVARIANT(§5.10)
 	combinedTitle := ToSimplified(cand.NameCN + " " + cand.Name)
 	combinedWithAliases := combinedTitle
 	for _, alt := range cand.AlternateTitles {

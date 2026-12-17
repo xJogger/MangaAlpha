@@ -14,7 +14,7 @@ import (
 // FTSSeparator is an obscure Unicode letter outside Latin/CJK/Greek/Cyrillic
 // (Glagolitic Capital Letter Azu, U+2C00) placed between distinct multi-value
 // entries (tags, authors, alternate titles) in FTS5 columns so unicode61 treats
-// it as a position-occupying barrier token while user queries can never match it.
+// it as a position-occupying barrier token while user queries can never match it. INVARIANT(§5.15)
 const FTSSeparator = "\u2C00"
 const ftsSeparatorRune = '\u2C00'
 
@@ -363,7 +363,7 @@ func FTSIndexText(input string) string {
 
 // FTSJoinValues formats a slice of distinct metadata values (such as tags,
 // genres, authors, or alternate titles) into one FTS5 column separated by
-// FTSSeparator so phrase matches never cross entry boundaries.
+// FTSSeparator so phrase matches never cross entry boundaries. INVARIANT(§5.15)
 func FTSJoinValues(values []string) string {
 	if len(values) == 0 {
 		return ""

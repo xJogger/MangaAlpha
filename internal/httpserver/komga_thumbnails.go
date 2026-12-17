@@ -283,7 +283,7 @@ func (s *Server) komgaBookPageThumbnail(w http.ResponseWriter, r *http.Request) 
 }
 
 // komgaPageImageHead serves HEAD /api/v1/books/{bookID}/pages/{pageNumber} without
-// opening unindexed cold archives or triggering read progress, prefetch, or thumbnail generation.
+// opening unindexed cold archives or triggering read progress, prefetch, or thumbnail generation. INVARIANT(§5.14)
 func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
@@ -345,7 +345,7 @@ func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	// Cold archive without zip_indexes: NEVER open or unpack on HEAD.
+	// Cold archive without zip_indexes: NEVER open or unpack on HEAD. INVARIANT(§5.14)
 	if book.PageCount > 0 && pageNumber > book.PageCount {
 		w.WriteHeader(http.StatusNotFound)
 		return

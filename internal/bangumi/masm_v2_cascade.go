@@ -44,7 +44,7 @@ func ShouldWakeSlowCrossEncoder(
 //     so neural cross-lingual similarity can NEVER overcome author/volume/OOD conflicts.
 //   - Negative cross-encoder mismatch (crossLexPhonDelta < 0), unaligned subtitle/modifier
 //     tail penalties (unalignedTailPen >= 0), and OOD/parody prior penalties (oodPriorPen >= 0)
-//     ALWAYS retain 100% penalty strength.
+//     ALWAYS retain 100% penalty strength. INVARIANT(§5.10)
 func FuseOrthogonalLogits(
 	structLogit float64,
 	compatGate float64,

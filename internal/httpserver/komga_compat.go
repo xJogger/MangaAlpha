@@ -659,7 +659,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		return database.FilterNode{}, err
 	}
 	// Strip JSON null sibling placeholders before single-operator validation
-	// so payloads like {"is":"18","isNot":null} do not collapse to ConstFalse.
+	// so payloads like {"is":"18","isNot":null} do not collapse to ConstFalse. INVARIANT(§5.14)
 	stripNullJSONKeys(rawObj)
 
 	var (

@@ -294,7 +294,7 @@ func (tm *trackerManager) ExchangeOAuthCode(ctx context.Context, code, redirectU
 }
 
 // RefreshOAuthToken rotates the OAuth access_token and refresh_token under a mutex so concurrent
-// requests never double-spend the same refresh_token.
+// requests never double-spend the same refresh_token. INVARIANT(§3.4)
 func (tm *trackerManager) RefreshOAuthToken(ctx context.Context, force bool) (TrackerStatus, error) {
 	if err := tm.refreshOAuthToken(ctx, force, oauthBackgroundRefreshWindow); err != nil {
 		return TrackerStatus{}, err

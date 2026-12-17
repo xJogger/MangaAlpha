@@ -64,7 +64,7 @@ func loadTestTemplateDB() ([]byte, error) {
 //
 // Tests that specifically verify schema creation, legacy upgrades, trigger
 // drift repair, migration PRAGMA cache_size restoration, or first-time rollup
-// backfill must call Open() directly instead of OpenTestStore().
+// backfill must call Open() directly instead of OpenTestStore(). INVARIANT(§5.8)
 func OpenTestStore(tb testing.TB, path string) (*Store, error) {
 	if tb == nil || !testing.Testing() {
 		panic("database.OpenTestStore may only be called from tests")

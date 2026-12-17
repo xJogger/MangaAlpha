@@ -12,6 +12,8 @@ import (
 	"image/jpeg"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -1072,5 +1074,149 @@ VALUES('s1',1001,'bgm_1001.jpg',?)`, now); err != nil {
 	stHealed, err := svc.BangumiStats(ctx)
 	if err != nil || stHealed.Files != 0 || stHealed.Bytes != 0 {
 		t.Fatalf("self-healed BangumiStats = %+v, err=%v, want (0, 0)", stHealed, err)
+	}
+}
+
+func TestBangumiPreviewURLNeverOverwritesCanonicalSubjectCover(t *testing.T) {
+	store, _, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	makeSolidJPEG := func(c color.RGBA) []byte {
+		t.Helper()
+		img := image.NewRGBA(image.Rect(0, 0, 24, 32))
+		for y := range 32 {
+			for x := range 24 {
+				img.SetRGBA(x, y, c)
+			}
+		}
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	previewRedJPEG := makeSolidJPEG(color.RGBA{R: 225, G: 20, B: 20, A: 255})
+	canonicalBlueJPEG := makeSolidJPEG(color.RGBA{R: 20, G: 40, B: 230, A: 255})
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		switch r.URL.Path {
+		case "/preview.jpg":
+			_, _ = w.Write(previewRedJPEG)
+		case "/canonical.jpg":
+			_, _ = w.Write(canonicalBlueJPEG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	svc.SetBangumiCoverFetcher(func(ctx context.Context, coverURL string, _ int64) ([]byte, error) {
+		target := coverURL
+		if target == "" {
+			target = ts.URL + "/canonical.jpg"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		}
+		return io.ReadAll(resp.Body)
+	})
+
+	const subjectID int64 = 424242
+	previewURL := ts.URL + "/preview.jpg"
+	adminCtx := database.WithUserScope(t.Context(), database.UserScope{
+		UserID:    "admin",
+		IsAdmin:   true,
+		AllowNSFW: true,
+		ShowNSFW:  true,
+	})
+
+	// 1. Fetch custom previewURL first: must write only to preview_<id>_<sha256>.jpg.
+	prevData, err := svc.GetOrFetchBangumiCover(adminCtx, subjectID, previewURL)
+	if err != nil || len(prevData.Bytes) == 0 {
+		t.Fatalf("preview fetch failed: len=%d err=%v", len(prevData.Bytes), err)
+	}
+	canonicalPath := filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	previewSum := sha256.Sum256([]byte(previewURL))
+	previewPath := filepath.Join(svc.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, previewSum))
+
+	if _, err := os.Stat(canonicalPath); !os.IsNotExist(err) {
+		t.Fatalf("preview fetch unexpectedly created canonical cover %q (stat err=%v)", canonicalPath, err)
+	}
+	previewDiskBytes, err := os.ReadFile(previewPath)
+	if err != nil || len(previewDiskBytes) == 0 {
+		t.Fatalf("expected isolated preview file %q on disk: err=%v", previewPath, err)
+	}
+
+	// 2. Fetch canonical cover for the same subjectID: must write canonical blue image to bgm_<id>.jpg.
+	canonData, err := svc.GetOrFetchBangumiCover(adminCtx, subjectID, "")
+	if err != nil || len(canonData.Bytes) == 0 {
+		t.Fatalf("canonical fetch failed: len=%d err=%v", len(canonData.Bytes), err)
+	}
+	wantCanonCompressed, _, _, err := compressWithMaxEdge(canonicalBlueJPEG, 420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrevCompressed, _, _, err := compressWithMaxEdge(previewRedJPEG, 420)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canonicalDiskBytes, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatalf("read canonical cover %q: %v", canonicalPath, err)
+	}
+	if !bytes.Equal(canonicalDiskBytes, wantCanonCompressed) {
+		t.Fatalf("canonical cover bytes mismatch (got %d bytes, want %d bytes of canonical blue image)", len(canonicalDiskBytes), len(wantCanonCompressed))
+	}
+	if bytes.Equal(canonicalDiskBytes, wantPrevCompressed) {
+		t.Fatal("canonical cover bytes match preview red image instead of canonical blue image")
+	}
+
+	// Verify decoded pixel color of canonical (blue) vs preview (red) files on disk.
+	canonImg, err := jpeg.Decode(bytes.NewReader(canonicalDiskBytes))
+	if err != nil {
+		t.Fatalf("decode canonical JPEG: %v", err)
+	}
+	cr, _, cb, _ := canonImg.At(12, 16).RGBA()
+	if cb>>8 < 180 || cr>>8 > 60 {
+		t.Fatalf("canonical cover center pixel = R:%d B:%d, want blue", cr>>8, cb>>8)
+	}
+
+	previewDiskAfter, err := os.ReadFile(previewPath)
+	if err != nil || !bytes.Equal(previewDiskAfter, wantPrevCompressed) {
+		t.Fatalf("preview cover %q missing or altered after canonical fetch: err=%v", previewPath, err)
+	}
+	prevImg, err := jpeg.Decode(bytes.NewReader(previewDiskAfter))
+	if err != nil {
+		t.Fatalf("decode preview JPEG: %v", err)
+	}
+	pr, _, pb, _ := prevImg.At(12, 16).RGBA()
+	if pr>>8 < 180 || pb>>8 > 60 {
+		t.Fatalf("preview cover center pixel = R:%d B:%d, want red", pr>>8, pb>>8)
+	}
+
+	// 3. Re-fetching a second preview URL must still leave canonical bgm_<id>.jpg untouched.
+	secondPreviewURL := ts.URL + "/preview.jpg?alt=2"
+	if _, err := svc.GetOrFetchBangumiCover(adminCtx, subjectID, secondPreviewURL); err != nil {
+		t.Fatalf("second preview fetch failed: %v", err)
+	}
+	canonicalDiskFinal, err := os.ReadFile(canonicalPath)
+	if err != nil || !bytes.Equal(canonicalDiskFinal, wantCanonCompressed) {
+		t.Fatalf("canonical cover overwritten by subsequent preview fetch: err=%v", err)
 	}
 }

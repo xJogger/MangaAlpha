@@ -115,7 +115,7 @@ func (s *Server) submitFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stream multipart parts directly into bounded memory via MultipartReader so
-	// Android gomobile processes never attempt to spill temp files into /tmp.
+	// Android gomobile processes never attempt to spill temp files into /tmp. INVARIANT(§5.6)
 	r.Body = http.MaxBytesReader(w, r.Body, maxFeedbackMultipartBytes)
 	reader, err := r.MultipartReader()
 	if err != nil {

@@ -452,7 +452,7 @@ func waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, 
 	queuedCh := probe.queued
 	if deferSet && !deferEnabled && !customBudget {
 		// Non-defer clients (Mihon, OPDS, raw <img>) receive a 200 placeholder on
-		// timeout and do not auto-retry, so never fast-bail them in 60ms.
+		// timeout and do not auto-retry, so never fast-bail them in 60ms. INVARIANT(§3.3)
 		queuedCh = nil
 	}
 	localCh := probe.localDisk
@@ -617,7 +617,7 @@ func (s *Service) getOrFetchBangumiCoverWithPublic(ctx context.Context, subjectI
 	diskFull := filepath.Join(s.bgmDir, expectedFile)
 	if previewURL != "" {
 		// A preview URL supplied by the caller must never replace the canonical
-		// image subsequently served from a series thumbnail endpoint.
+		// image subsequently served from a series thumbnail endpoint. INVARIANT(§2.7)
 		sum := sha256.Sum256([]byte(previewURL))
 		diskFull = filepath.Join(s.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, sum))
 	}
@@ -710,7 +710,7 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 			s.cacheBangumiCoverFailure(flightKey, scope.UserID, publicOnly, epoch, userEpoch, bgmFailureTTL)
 			return nil, err
 		}
-		// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O.
+		// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O. INVARIANT(§2.7)
 		dir := filepath.Dir(diskFull)
 		tmpCover, err := writeTempCacheFile(dir, ".bgm-*", compressed)
 		if err != nil {

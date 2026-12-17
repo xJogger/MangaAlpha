@@ -53,7 +53,7 @@ type basicIssuedSessionEntry struct {
 }
 
 // argonSem caps concurrent Argon2id derivations (4 x 32MiB = ~128MiB max) so public
-// login / Basic Auth floods cannot trigger OOM on low-memory hosts or containers.
+// login / Basic Auth floods cannot trigger OOM on low-memory hosts or containers. INVARIANT(§5.14)
 var argonSem = make(chan struct{}, 4)
 
 func (s *Store) HasAdmin(ctx context.Context) (bool, error) {

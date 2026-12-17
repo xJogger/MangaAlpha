@@ -846,7 +846,7 @@ func (s *Store) InvalidateGlobalPerformance() {
 }
 
 // ArchiveIndexCleanupRevision tracks archive index removals, including catalog
-// operations that may delete indexes via foreign key cascades.
+// operations that may delete indexes via foreign key cascades. INVARIANT(§2.7)
 func (s *Store) ArchiveIndexCleanupRevision() uint64 {
 	return s.archiveIndexCleanup.Load()
 }

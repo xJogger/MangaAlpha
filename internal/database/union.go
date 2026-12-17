@@ -1664,7 +1664,7 @@ WHERE id=1`, catBump, progBump); err != nil {
 	}
 
 	// Chunked ownsTx == true path: run Phase 2 in bounded short transactions so
-	// large union libraries never hold SQLite's write lock across full-table syncs.
+	// large union libraries never hold SQLite's write lock across full-table syncs. INVARIANT(§2.4)
 	phaseWrites := 0
 	anyCatalogMutated := wroteIncrementalChunks
 	anyBookMetaUpdated := false
@@ -2000,7 +2000,7 @@ SELECT EXISTS(
 	}
 	// Conservatively propagate NSFW status from ANY backing source series (or any
 	// volume with bgm_is_nsfw=1) to unlocked union metadata so a non-NSFW metadata
-	// winner can never expose NSFW volumes from another source.
+	// winner can never expose NSFW volumes from another source. INVARIANT(§4.1, §4.4)
 	nsfwWhere := `WHERE nsfw_lock=0 AND is_nsfw=0 AND series_id IN (
   SELECT us.id
   FROM series_metadata ssm
@@ -2749,7 +2749,7 @@ type unionZipSyncRow struct {
 func queryUnionZipIndexesToSync(ctx context.Context, q catalogQuerier, unionLibraryID string) ([]unionZipSyncRow, error) {
 	// Probe the covering summary index for both uz and z so this query never touches
 	// zip_indexes overflow payload pages. Allow inheriting from lower layers ONLY when
-	// source_size matches the winning union book size.
+	// source_size matches the winning union book size. INVARIANT(§2.3, §4.2)
 	rows, err := q.QueryContext(ctx, `
 SELECT ub.id, ub.file_id, ub.name, ub.size, ub.sha1, ub.file_modified_at,
        ubs.source_book_id, z.page_count, z.index_duration_ns, z.created_at, z.updated_at
@@ -2778,7 +2778,7 @@ ORDER BY ub.id ASC, ubs.priority ASC`, unionLibraryID)
 		}
 		seen[r.bookID] = struct{}{}
 		// EPUB index/layout records are strictly bound to their physical replica version;
-		// never copy across EPUB replicas by size alone.
+		// never copy across EPUB replicas by size alone. INVARIANT(§4.2)
 		if IsEPUBFileName(r.name) {
 			continue
 		}
@@ -3874,7 +3874,7 @@ func writebackUnionCatalogStateTx(ctx context.Context, tx *sql.Tx, bookIDs, seri
 		}
 	}
 	// Also capture any remaining books belonging to deleted union series so
-	// cascade-deleted books never lose user state.
+	// cascade-deleted books never lose user state. INVARIANT(§4.4)
 	if len(uniqueSeries) > 0 {
 		for _, chunk := range chunkStrings(uniqueSeries, sqlInChunkSize) {
 			args := make([]any, len(chunk))
@@ -4842,7 +4842,7 @@ func mergeUnionSeriesMetadataWriteback(dst *SeriesMetadata, src SeriesMetadata) 
 				dst.IsNSFW = src.IsNSFW
 			} else {
 				// Unlocked writeback is strictly monotonic: never let a stale 0
-				// clear a physical source's newly flagged is_nsfw=1.
+				// clear a physical source's newly flagged is_nsfw=1. INVARIANT(§4.1, §4.4)
 				dst.IsNSFW = dst.IsNSFW || src.IsNSFW
 			}
 		}
@@ -4956,8 +4956,8 @@ func derefInt64Ptr(p *int64) int64 {
 	return *p
 }
 
-// selectUnionWritebackTargets applies the §4.4 three-branch owner library permission filter
-// when writing union-level entries back to physical sources:
+// selectUnionWritebackTargets applies the three-branch owner library permission filter
+// when writing union-level entries back to physical sources: INVARIANT(§4.4)
 //  1. If the owner has direct access to at least one departing/target physical library,
 //     expand ONLY to those authorized physical targets.
 //  2. Else if the owner has access to the union library and no direct access to any mapped
@@ -5213,7 +5213,7 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`)
 	}
 
 	// 1b. Kobo dismissed items (kobo_device_dismissed_items) writeback to departing/physical sources
-	//     reusing the §4.4 three-branch owner library permission filter via kobo_devices.user_id.
+	//     reusing the three-branch owner library permission filter via kobo_devices.user_id. INVARIANT(§4.4, §5.11)
 	var hasDismissed int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kobo_device_dismissed_items WHERE item_type='comic')`).Scan(&hasDismissed); err != nil {
 		return err

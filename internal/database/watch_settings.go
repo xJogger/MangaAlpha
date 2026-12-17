@@ -26,7 +26,7 @@ type CD2WatchMapping struct {
 }
 
 // CD2WatchConfig holds non-secret CloudDrive2 gRPC-Web PushMessage subscription settings.
-// Secret bearer token MUST NEVER be added to this struct.
+// Secret bearer token MUST NEVER be added to this struct. INVARIANT(§5.6)
 type CD2WatchConfig struct {
 	Enabled     bool              `json:"enabled"`
 	BaseURL     string            `json:"baseUrl"`

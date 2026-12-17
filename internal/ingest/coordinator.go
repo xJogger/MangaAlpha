@@ -697,7 +697,7 @@ func (c *Coordinator) Notify(ctx context.Context, req NotifyRequest) (NotifyRece
 	}
 
 	// Hold lifecycleMu.RLock across enqueue + initial DB log insert so Close() never races
-	// with a concurrent Notify writing status='queued' after shutdown cancellation.
+	// with a concurrent Notify writing status='queued' after shutdown cancellation. INVARIANT(§2.6)
 	c.lifecycleMu.RLock()
 	defer c.lifecycleMu.RUnlock()
 
@@ -1665,7 +1665,7 @@ func (c *Coordinator) autoMatchLibraryForPath(ctx context.Context, libs []databa
 		case database.Provider115:
 			// Never let a root-level 115 library (cid=0, absPath="/") participate in
 			// cross-provider auto-matching when libraryId is omitted; otherwise unmatched
-			// or hidden local/WebDAV paths would be swallowed as 115 ingest tasks.
+			// or hidden local/WebDAV paths would be swallowed as 115 ingest tasks. INVARIANT(§2.6)
 			if lib.RootCID == "" || lib.RootCID == "0" {
 				continue
 			}

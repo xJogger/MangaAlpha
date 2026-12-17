@@ -21,7 +21,7 @@ import (
 const (
 	// DefaultEndpoint is the locked official production feedback endpoint.
 	// It is intentionally NEVER overridable via environment variables to prevent
-	// container env tampering from exfiltrating diagnostic logs.
+	// container env tampering from exfiltrating diagnostic logs. INVARIANT(§5.6)
 	DefaultEndpoint = "https://malpha.cc/api/feedback/v1"
 
 	defaultHTTPTimeout    = 30 * time.Second
@@ -78,7 +78,7 @@ func (e *APIError) DiagnosticCode() string {
 
 // HTTPStatusFromError maps package errors to appropriate HTTP status codes for API handlers.
 // HTTP 401 is strictly reserved for local MangaAlpha authentication so remote feedback
-// code errors never kick administrators out of the admin session.
+// code errors never kick administrators out of the admin session. INVARIANT(§5.6)
 func HTTPStatusFromError(err error) int {
 	if err == nil {
 		return http.StatusOK

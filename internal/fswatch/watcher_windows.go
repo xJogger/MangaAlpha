@@ -52,7 +52,7 @@ type windowsWatcher struct {
 }
 
 // NewWatcher creates a zero-CGO Windows ReadDirectoryChanges watcher holding a single
-// root directory handle (FILE_SHARE_READ|WRITE|DELETE, FILE_FLAG_OVERLAPPED).
+// root directory handle (FILE_SHARE_READ|WRITE|DELETE, FILE_FLAG_OVERLAPPED). INVARIANT(§2.6)
 func NewWatcher(libraryID, providerType, rootPath string, cb WatcherCallbacks, logger *slog.Logger) (Watcher, error) {
 	if logger == nil {
 		logger = slog.Default()

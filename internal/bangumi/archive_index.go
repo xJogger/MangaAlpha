@@ -1185,7 +1185,7 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 			return err
 		}
 
-		// Child tankobon volumes must NEVER pollute series search dictionary bgm_terms.
+		// Child tankobon volumes must NEVER pollute series search dictionary bgm_terms. INVARIANT(§2.8, §5.16)
 		if !isChild {
 			if err := insertSubjectTerms(ctx, termStmt, s.ID, nameCN, s.Name, wiki.Aliases); err != nil {
 				return err
@@ -1299,7 +1299,7 @@ PRAGMA journal_mode = DELETE;
 	a.ftsWg.Wait()
 
 	// Acquire ftsReadMu.Lock() -> mu.Lock() (strict global lock order) to drain
-	// all in-flight db/ftsDB readers and close old handles before os.Rename.
+	// all in-flight db/ftsDB readers and close old handles before os.Rename. INVARIANT(§2.8, §5.16)
 	a.ftsReadMu.Lock()
 	a.mu.Lock()
 	if a.closed {
@@ -1439,7 +1439,7 @@ type archiveTermSource struct {
 
 // preloadChildTankobonIDs loads all child tankobon subject IDs (relation_type=1003
 // whose parent subject has is_series=1) in a single O(R) linear pass without any
-// correlated EXISTS subquery.
+// correlated EXISTS subquery. INVARIANT(§2.8, §5.16)
 func preloadChildTankobonIDs(ctx context.Context, q sqlQueryer) (map[int64]struct{}, bool, error) {
 	var relExists int
 	err := q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists)
@@ -1505,7 +1505,7 @@ func subjectNeedsUnicodeRepair(name, nameCN, aliasesJSON string) bool {
 }
 
 // scanTermSources scans non-child-tankobon subjects using the shared O(R)
-// preloadChildTankobonIDs helper and in-memory filtering (zero correlated subqueries).
+// preloadChildTankobonIDs helper and in-memory filtering (zero correlated subqueries). INVARIANT(§2.8, §5.16)
 func scanTermSources(ctx context.Context, q sqlQueryer, dirtyOnly bool) ([]archiveTermSource, bool, error) {
 	childTankobons, hasRel, err := preloadChildTankobonIDs(ctx, q)
 	if err != nil {
@@ -1892,7 +1892,7 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 
 // mountAndScheduleUpgradeIfNeeded mounts an existing bangumi-archive.db strictly
 // read-only (<5ms, zero write transactions, zero full-table scans on cached counts)
-// and defers any required schema/terms/index upgrade to a two-phase background worker.
+// and defers any required schema/terms/index upgrade to a two-phase background worker. INVARIANT(§2.8, §5.16)
 func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
 	a.mu.RLock()
 	if a.closed {
@@ -2050,7 +2050,7 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 
 	// Acquire ftsReadMu.Lock() -> mu.Lock() (strict global lock order).
 	// Drain all in-flight db/ftsDB readers and hold ftsReadMu.Lock() across close,
-	// short write tx, and read-only remount so concurrent readers never observe db == nil.
+	// short write tx, and read-only remount so concurrent readers never observe db == nil. INVARIANT(§2.8, §5.16)
 	a.ftsReadMu.Lock()
 	defer a.ftsReadMu.Unlock()
 
@@ -2485,7 +2485,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				} else if tier == RecallTierPhonetic && bestPhonF1 >= 0.65 {
 					// Tier 2E coarse phonetic recall (3A, >=4 syllables): keep strictly below
 					// AutoMatchMinConfidence (0.72) so legacy callers never blind-bind purely
-					// by phonetic overlap while letting MASM-CE v2 + author/volume verify.
+					// by phonetic overlap while letting MASM-CE v2 + author/volume verify. INVARIANT(§5.10)
 					base := 0.34 + 0.24*bestPhonF1
 					if authorHit {
 						base += 0.08
@@ -2497,7 +2497,7 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 				} else if allowAuthorFallback && tier == RecallTierAuthor && authorHit {
 					// Keep strictly below AutoMatchMinConfidence (0.72) so legacy callers
 					// never blind-bind purely by author while letting Head B + volume
-					// disambiguation inspect and decide.
+					// disambiguation inspect and decide. INVARIANT(§5.10)
 					score = round3(min(0.62, 0.36+0.25*bestF1))
 					breakdown.AuthorDelta = 0.14
 					breakdown.TitleScore = round3(bestF1 * 0.5)

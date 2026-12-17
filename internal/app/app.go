@@ -740,7 +740,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 		go func(inst *activeHTTPServer) {
 			defer wg.Done()
 			// Drain active HTTP requests gracefully before canceling BaseContext;
-			// SSE streams were already closed via a.cancelWork() -> CloseSSE().
+			// SSE streams were already closed via a.cancelWork() -> CloseSSE(). INVARIANT(§3.5)
 			err := inst.srv.Shutdown(ctx)
 			inst.cancelBase()
 			if err != nil {

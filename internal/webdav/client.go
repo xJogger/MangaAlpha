@@ -955,7 +955,7 @@ func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRunt
 	key := strings.TrimSpace(account.ID)
 	if key == "" {
 		// Ephemeral account (e.g. TestConnection before saving): never store in m.clients
-		// and close idle connections immediately after the request completes.
+		// and close idle connections immediately after the request completes. INVARIANT(§3.4)
 		rt := newAccountRuntime(sig, account, rps)
 		return rt, func() { rt.http.CloseIdleConnections() }, nil
 	}

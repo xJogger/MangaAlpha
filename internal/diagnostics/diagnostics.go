@@ -68,7 +68,7 @@ type coverTimeoutThrottleKey struct {
 }
 
 // Event is a strictly allow-listed, sanitized diagnostic record.
-// Never store tokens, passwords, cookies, API keys, full URLs, or private file paths.
+// Never store tokens, passwords, cookies, API keys, full URLs, or private file paths. INVARIANT(§5.6, §5.12)
 type Event struct {
 	Timestamp     string         `json:"ts"`
 	Level         string         `json:"level"`

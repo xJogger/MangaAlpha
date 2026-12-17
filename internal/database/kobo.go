@@ -282,7 +282,7 @@ func KoboAliasID(itemType, itemID string) string {
 
 // EnsureKoboItemAliases lazily registers deterministic short alias IDs for the
 // given items without scanning the catalog upfront. Existing aliases are kept
-// intact and never cleared on device sync point resets.
+// intact and never cleared on device sync point resets. INVARIANT(§5.4)
 func (s *Store) EnsureKoboItemAliases(ctx context.Context, items []KoboItemAlias) error {
 	if len(items) == 0 {
 		return nil
@@ -447,7 +447,7 @@ func (s *Store) CommitKoboSync(ctx context.Context, deviceID, previousPoint, nex
 
 // CommitKoboSyncWithFormatVersion commits a sync checkpoint and optionally
 // updates kobo_devices.id_format_version atomically within the same transaction.
-// Resetting device entitlements never clears kobo_item_aliases.
+// Resetting device entitlements never clears kobo_item_aliases. INVARIANT(§5.4)
 func (s *Store) CommitKoboSyncWithFormatVersion(ctx context.Context, deviceID, previousPoint, nextPoint string, at int64, changes []KoboEntitlement, resetExisting bool, idFormatVersion int, pendingRemovals ...string) error {
 	if previousPoint == nextPoint || !json.Valid([]byte(nextPoint)) {
 		return errors.New("invalid next Kobo sync point")
@@ -519,7 +519,7 @@ func (s *Store) ListKoboSyncedBooksForDevice(ctx context.Context, deviceID strin
 // collections (priority_rank=1, c.id ASC, cs.position ASC, b.effective_number_sort ASC, b.id ASC).
 // Each book is bound to its single highest-priority (priority_rank, list_id, list_pos)
 // tuple via ROW_NUMBER() so multiple lists never interleave or cross-pair list_id/list_pos.
-// No archive bytes are read.
+// No archive bytes are read. INVARIANT(§5.4)
 func (s *Store) ListKoboSyncedBooksOrderedForDevice(ctx context.Context, deviceID string) ([]Book, error) {
 	if deviceID == "" {
 		return nil, sql.ErrNoRows
@@ -531,7 +531,7 @@ func (s *Store) ListKoboSyncedBooksOrderedForDevice(ctx context.Context, deviceI
 // in the same curation priority order as ListKoboSyncedBooksOrderedForDevice, pushing
 // the unread filter (NOT EXISTS completed=1) into SQL even when device.unread_only=0
 // so background sliding-window preconversion never materializes thousands of read books.
-// No archive bytes are read.
+// No archive bytes are read. INVARIANT(§5.4)
 func (s *Store) ListKoboSyncedUnreadBooksOrderedForDevice(ctx context.Context, deviceID string) ([]Book, error) {
 	if deviceID == "" {
 		return nil, sql.ErrNoRows

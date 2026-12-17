@@ -982,7 +982,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 				continue
 			}
 			// Align with scanner/manager.go: only skip Incomplete (fta != "1") files.
-			// Never skip Size == 0 files that are complete, so existing 0-byte books are not deleted.
+			// Never skip Size == 0 files that are complete, so existing 0-byte books are not deleted. INVARIANT(§2.6)
 			if f.Incomplete {
 				notReady = true
 				notReadyReasons = appendUniqueString(notReadyReasons, "incomplete 115 file(s) pending")

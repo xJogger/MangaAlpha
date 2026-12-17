@@ -176,7 +176,7 @@ func replaceOptionalMetaLine(script, placeholder, line string) string {
 
 // renderUserscriptBody renders the strictly keyless Tampermonkey/Violentmonkey userscript.
 // API keys are never embedded in the script source; instead they are paired into GM_setValue
-// via /bgm/userscript/pair so script updates and diffs stay 100% clean and key-safe.
+// via /bgm/userscript/pair so script updates and diffs stay 100% clean and key-safe. INVARIANT(§5.6)
 func renderUserscriptBody(origin string) (string, error) {
 	raw, err := staticFiles.ReadFile("static/mangaalpha-bangumi.user.js")
 	if err != nil {

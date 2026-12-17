@@ -652,7 +652,7 @@ func WithBookProgressOrder(ctx context.Context, writer string, sequence int64) c
 }
 
 // WithBookProgressClientUpdatedAt attaches a client draft timestamp for replayed
-// progress writes so newer cross-device updates are never rolled back.
+// progress writes so newer cross-device updates are never rolled back. INVARIANT(§3.7)
 func WithBookProgressClientUpdatedAt(ctx context.Context, clientUpdatedAt time.Time) context.Context {
 	if clientUpdatedAt.IsZero() {
 		return ctx

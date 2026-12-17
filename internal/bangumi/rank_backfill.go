@@ -499,7 +499,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		}
 		return upd, changed
 	}
-	// Unlocked scalar fields (non-empty guard: never wipe existing values with blanks).
+	// Unlocked scalar fields (non-empty guard: never wipe existing values with blanks). INVARIANT(§5.10)
 	if !cur.StatusLock {
 		if normStatus := normalizeStatusForSync(inc.Status); normStatus != "" && normStatus != cur.Status {
 			upd.status = normStatus
@@ -552,7 +552,7 @@ func diffOfflineMetadataRow(cur storedSeriesMetaRow, cand SubjectCandidate) (pen
 		}
 	}
 
-	// Unlocked list fields (non-empty guard: never replace populated lists with empty lists).
+	// Unlocked list fields (non-empty guard: never replace populated lists with empty lists). INVARIANT(§5.10)
 	if !cur.GenresLock {
 		clean := cleanSyncStrings(inc.Genres)
 		if len(clean) > 0 {

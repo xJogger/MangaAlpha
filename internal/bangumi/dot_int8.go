@@ -5,7 +5,7 @@ import "math"
 // dotInt8Kernel dispatches to the fastest verified SIMD kernel for the current CPU
 // (AVX2 -> SSSE3 -> pure-Go scalar) initialized via golang.org/x/sys/cpu.
 // Inputs MUST be symmetrically quantized into [-127, 127] so PABSB + PSIGNB +
-// PMADDUBSW never saturates int16 (max pairwise sum = 2 * 127 * 127 = 32,258 < 32,767).
+// PMADDUBSW never saturates int16 (max pairwise sum = 2 * 127 * 127 = 32,258 < 32,767). INVARIANT(§5.10)
 var dotInt8Kernel func(a, b []int8) int32 = DotInt8Scalar
 
 // DotInt8 computes the exact int32 dot product of two int8 vectors.
@@ -111,6 +111,7 @@ func LinearInt8Row(xQ []int8, xScale float32, wQ []int8, wScales, bias []float32
 		copy(out[:outDim], bias[:outDim])
 		return
 	}
+	// Direct SIMD dotInt8Kernel calls rely on symmetric [-127, 127] weights and QuantizeRowInt8 activations (zero -128). INVARIANT(§5.10)
 	o := 0
 	for ; o+3 < outDim; o += 4 {
 		r0 := o * stride

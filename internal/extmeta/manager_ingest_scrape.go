@@ -28,7 +28,7 @@ const (
 //     micro-scrape yields immediately and requeues all unprocessed IDs so StartMultiScrape
 //     never encounters ErrBusy.
 //   - Micro-scrapes never insert rows into bangumi_scrape_runs and strictly preserve
-//     manual/agent bindings and locked fields.
+//     manual/agent bindings and locked fields. INVARIANT(§5.7)
 func (m *Manager) ScrapeSeriesIDsOffline(ctx context.Context, seriesIDs []string) {
 	if m == nil || len(seriesIDs) == 0 {
 		return

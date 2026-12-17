@@ -25,7 +25,7 @@ var configureSQLiteVFS = func() error { return nil }
 // bundled SQLite Unix VFS snapshots its environment, so changing only TMPDIR
 // at gomobile startup does not reliably affect it. Set the SQLite directory
 // once in this dedicated process; don't change the process-global PRAGMA
-// while any database work may be in flight.
+// while any database work may be in flight. INVARIANT(§2.5)
 func prepareSQLiteTemp(dir string) error {
 	if !filepath.IsAbs(dir) {
 		return errors.New("SQLite temporary directory must be an absolute path")

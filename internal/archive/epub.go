@@ -756,7 +756,7 @@ func (e *epubService) persistRecord(
 	return writeErr
 }
 
-// readMetadata reads only container.xml + encryption.xml + OPF metadata (never spine XHTMLs).
+// readMetadata reads only container.xml + encryption.xml + OPF metadata (never spine XHTMLs). INVARIANT(§5.1)
 func (e *epubService) readMetadata(ctx context.Context, book database.Book) (epubMetadata, error) {
 	readerAt, actualSize, err := e.open(ctx, book)
 	if err != nil {

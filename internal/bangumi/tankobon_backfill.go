@@ -386,7 +386,7 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 	}
 	// Acquire ftsReadMu.RLock() -> mu.RLock() (strict global lock order) so an
 	// in-flight Phase 2 local-upgrade remount completes before we snapshot
-	// readiness, status, and archiveEpoch rather than seeing db == nil.
+	// readiness, status, and archiveEpoch rather than seeing db == nil. INVARIANT(§2.8, §5.16)
 	a.ftsReadMu.RLock()
 	a.mu.RLock()
 	hasDB := !a.closed && a.db != nil

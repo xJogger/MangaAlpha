@@ -95,7 +95,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	}
 	// Pin to a single connection while running schema + migrations so PRAGMA cache_size=-65536
 	// accelerates index creation on that sole connection and is deterministically restored before
-	// expanding the connection pool.
+	// expanding the connection pool. INVARIANT(§2.5)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if _, err := db.Exec(fmt.Sprintf("PRAGMA cache_size=%d", migrationSQLiteCacheSizeKB)); err != nil {

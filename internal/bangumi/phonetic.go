@@ -452,7 +452,7 @@ func PhoneticSyllableCount(raw string) int {
 
 // PhoneticBigramTokens builds collision-free ordered adjacent syllable bigrams
 // joined with 'q' (never emitted by phonTokenNames, single unicode61 FTS5 token)
-// for >=4-syllable titles (3A rule). Example: ["ki","ta","ki","ta"] -> ["kiqta","taqki","kiqta"].
+// for >=4-syllable titles (3A rule). Example: ["ki","ta","ki","ta"] -> ["kiqta","taqki","kiqta"]. INVARIANT(§5.10)
 func PhoneticBigramTokens(raw string, useCantoneseAlt bool) []string {
 	syls := PhoneticSkeletonTokens(raw, useCantoneseAlt)
 	if len(syls) < 4 {
