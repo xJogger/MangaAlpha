@@ -2,559 +2,65 @@ package extmeta
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
-	"strconv"
-	"strings"
 	"time"
-)
 
-const (
-	defaultHTTPTimeout = 30 * time.Second
-	maxRedirects       = 5
-)
-
-var (
-	happyEyeballsFallbackDelay = 250 * time.Millisecond
-	happyEyeballsPerIPTimeout  = 4 * time.Second
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 var (
 	// ErrSSRFBlocked is returned when a URL or resolved IP points to a non-public or disallowed target.
-	ErrSSRFBlocked = errors.New("request blocked by SSRF policy")
+	ErrSSRFBlocked = netguard.ErrSSRFBlocked
 	// ErrInvalidURL is returned when a URL uses an unsupported scheme or lacks a valid host.
-	ErrInvalidURL = errors.New("invalid URL: only http and https with a host are allowed")
+	ErrInvalidURL = netguard.ErrInvalidURL
 	// ErrInvalidProxyURL is returned when a proxy URL is malformed or uses an unsupported scheme.
-	ErrInvalidProxyURL = errors.New("invalid proxy URL: must use http://, https://, socks5://, or socks5h:// with host")
+	ErrInvalidProxyURL = netguard.ErrInvalidProxyURL
 	// ErrTooManyRedirects is returned when HTTP redirects exceed the maximum allowed hops.
-	ErrTooManyRedirects = errors.New("stopped after too many redirects")
+	ErrTooManyRedirects = netguard.ErrTooManyRedirects
 )
-
-var nonPublicIPv4Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // "This" network (RFC 1122)
-	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Shared Address Space (RFC 6598)
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
-	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
-	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved & limited broadcast
-}
-
-var nonPublicIPv6Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
-	netip.MustParsePrefix("100::/64"),       // Discard-only prefix
-	netip.MustParsePrefix("2001:2::/48"),    // Benchmarking
-	netip.MustParsePrefix("2001:db8::/32"),  // Documentation
-	netip.MustParsePrefix("fec0::/10"),      // Deprecated site-local
-}
-
-var transparentProxyFakeIPPrefixes = [...]netip.Prefix{
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("fc00::/18"),
-}
 
 type safeClientOptions struct {
 	allowLoopbackForTest bool
+	strictFakeIP         *bool
 }
 
 // NewSafeHTTPClient builds an *http.Client hardened against SSRF attacks.
-//
-// In direct mode (proxyURL == ""), DialContext resolves every IP for the target
-// host before dialing. It skips unspecified DNS placeholders and allows public
-// IPs and the transparent proxy Fake-IP ranges in DNS answers. Literal targets
-// must be public in either mode.
-//
-// When an explicit proxyURL is supplied, only basic scheme/host validation is
-// performed on the proxy URL, and every request/redirect URL is checked for
-// allowed http/https scheme and safe host/literal IP.
-//
-// Redirects are limited to at most 5 hops, validated at each hop, and strip
-// Authorization, Proxy-Authorization, and Cookie headers when crossing hosts.
 func NewSafeHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
-	return newSafeHTTPClient(proxyURL, timeout, safeClientOptions{})
+	return netguard.NewSafeHTTPClient(proxyURL, timeout)
 }
 
 func newSafeHTTPClient(proxyURL string, timeout time.Duration, opts safeClientOptions) *http.Client {
-	if timeout <= 0 {
-		timeout = defaultHTTPTimeout
+	var ngOpts []netguard.ClientOption
+	if opts.allowLoopbackForTest {
+		ngOpts = append(ngOpts, netguard.WithAllowLoopbackForTest(true))
 	}
-
-	parsedProxy, err := validateProxyURL(proxyURL)
-	if err != nil {
-		return &http.Client{
-			Timeout:   timeout,
-			Transport: errRoundTripper{err: err},
-		}
+	if opts.strictFakeIP != nil {
+		ngOpts = append(ngOpts, netguard.WithStrictFakeIP(*opts.strictFakeIP))
 	}
-
-	var base *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		base = dt.Clone()
-	} else {
-		base = &http.Transport{}
-	}
-	base.TLSHandshakeTimeout = 15 * time.Second
-	base.ResponseHeaderTimeout = min(timeout, 30*time.Second)
-	base.MaxIdleConns = 64
-	base.MaxIdleConnsPerHost = 16
-	base.IdleConnTimeout = 90 * time.Second
-
-	if parsedProxy != nil {
-		base.Proxy = http.ProxyURL(parsedProxy)
-	} else {
-		base.Proxy = nil
-		dialer := &net.Dialer{
-			Timeout:   min(timeout, 15*time.Second),
-			KeepAlive: 30 * time.Second,
-		}
-		base.DialContext = makeSafeDialContext(dialer, net.DefaultResolver, opts.allowLoopbackForTest)
-	}
-
-	rt := &safeRoundTripper{
-		next:                 base,
-		allowLoopbackForTest: opts.allowLoopbackForTest,
-	}
-
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: rt,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > maxRedirects {
-				return fmt.Errorf("%w (max %d)", ErrTooManyRedirects, maxRedirects)
-			}
-			if err := validateTargetURL(req.URL, opts.allowLoopbackForTest); err != nil {
-				return err
-			}
-			if len(via) > 0 {
-				prev := via[len(via)-1]
-				if !sameHostOrigin(prev.URL, req.URL) || (strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) {
-					req.Header.Del("Authorization")
-					req.Header.Del("Proxy-Authorization")
-					req.Header.Del("Cookie")
-				}
-			}
-			return nil
-		},
-	}
-}
-
-type errRoundTripper struct {
-	err error
-}
-
-func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, e.err
-}
-
-type safeRoundTripper struct {
-	next                 *http.Transport
-	allowLoopbackForTest bool
-}
-
-func (s *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.URL == nil {
-		return nil, ErrInvalidURL
-	}
-	if err := validateTargetURL(req.URL, s.allowLoopbackForTest); err != nil {
-		return nil, err
-	}
-	return s.next.RoundTrip(req)
-}
-
-func (s *safeRoundTripper) CloseIdleConnections() {
-	if s.next != nil {
-		s.next.CloseIdleConnections()
-	}
-}
-
-func validateProxyURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return nil, ErrInvalidProxyURL
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5", "socks5h":
-		return u, nil
-	default:
-		return nil, ErrInvalidProxyURL
-	}
+	return netguard.NewSafeHTTPClientWithOptions(proxyURL, timeout, ngOpts...)
 }
 
 // ValidateExternalURL checks that raw is a public HTTP/HTTPS URL safe against
-// literal private/loopback/internal host SSRF.
+// literal private/loopback/internal host and non-canonical IPv4 SSRF.
 func ValidateExternalURL(raw string) error {
-	u, err := validateHTTPURL(raw)
-	if err != nil {
-		return err
-	}
-	if u.User != nil {
-		return ErrInvalidURL
-	}
-	return validateTargetURL(u, false)
+	return netguard.ValidateExternalURL(raw)
 }
 
 func validateHTTPURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, ErrInvalidURL
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" {
-		return nil, ErrInvalidURL
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrInvalidURL, u.Scheme)
-	}
-	return u, nil
+	return netguard.ValidateHTTPURL(raw)
 }
 
-func validateTargetURL(u *url.URL, allowLoopback bool) error {
-	if u == nil {
-		return ErrInvalidURL
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return ErrInvalidURL
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" {
-		return ErrInvalidURL
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if !isPublicAddr(addr, allowLoopback) {
-			return fmt.Errorf("%w: disallowed IP %s", ErrSSRFBlocked, addr.String())
-		}
-		return nil
-	}
-	if !allowLoopback && isDisallowedHostname(host) {
-		return fmt.Errorf("%w: disallowed host %q", ErrSSRFBlocked, host)
-	}
-	return nil
-}
-
-func isDisallowedHostname(host string) bool {
-	host = strings.ToLower(host)
-	if !strings.Contains(host, ".") {
-		return true
-	}
-	for _, suffix := range []string{"localhost", "local", "internal", "lan", "home.arpa", "localdomain", "in-addr.arpa", "ip6.arpa"} {
-		if host == suffix || strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isTransparentProxyFakeIP(addr netip.Addr) bool {
-	return transparentProxyFakeIPPrefixes[0].Contains(addr) || transparentProxyFakeIPPrefixes[1].Contains(addr)
-}
-
-type ipResolver interface {
-	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
-}
-
-type contextDialer interface {
-	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
-}
-
-func makeSafeDialContext(dialer contextDialer, resolver ipResolver, allowLoopback bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid address %q: %v", ErrSSRFBlocked, addr, err)
-		}
-		host = strings.TrimSuffix(strings.TrimSpace(host), ".")
-		if host == "" {
-			return nil, fmt.Errorf("%w: empty host", ErrSSRFBlocked)
-		}
-
-		// Fast path for literal IP addresses (avoids unnecessary DNS calls).
-		if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
-			if !isPublicAddr(parsed, allowLoopback) {
-				return nil, fmt.Errorf("%w: disallowed IP %s", ErrSSRFBlocked, parsed.String())
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(parsed.Unmap().String(), port))
-		}
-
-		if !allowLoopback && isDisallowedHostname(host) {
-			return nil, fmt.Errorf("%w: disallowed host %q", ErrSSRFBlocked, host)
-		}
-
-		resolved, err := resolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("%w: no IP addresses resolved for %q", ErrSSRFBlocked, host)
-		}
-
-		validated := make([]netip.Addr, 0, len(resolved))
-		var hasFakeIPv6 bool
-		for _, ipAddr := range resolved {
-			a, ok := netip.AddrFromSlice(ipAddr.IP)
-			if !ok {
-				return nil, fmt.Errorf("%w: invalid resolved IP for %q", ErrSSRFBlocked, host)
-			}
-			if ipAddr.Zone != "" {
-				if !allowLoopback {
-					return nil, fmt.Errorf("%w: scoped IPv6 address", ErrSSRFBlocked)
-				}
-				a = a.WithZone(ipAddr.Zone)
-			}
-			a = a.Unmap()
-			if a.IsUnspecified() {
-				continue
-			}
-			fakeIP := isTransparentProxyFakeIP(a)
-			if !isPublicAddr(a, allowLoopback) && !fakeIP {
-				return nil, fmt.Errorf("%w: host %q resolved to non-public IP %s", ErrSSRFBlocked, host, a.String())
-			}
-			if fakeIP && a.Is6() {
-				hasFakeIPv6 = true
-			}
-			validated = append(validated, a)
-		}
-		if len(validated) == 0 {
-			return nil, fmt.Errorf("%w: DNS returned only unspecified addresses", ErrSSRFBlocked)
-		}
-		if hasFakeIPv6 && len(validated) > 1 {
-			// Preserve the relative order within each group and try Fake-IPv6 last.
-			fakeIPv6 := transparentProxyFakeIPPrefixes[1]
-			slices.SortStableFunc(validated, func(a, b netip.Addr) int {
-				if fakeIPv6.Contains(a) == fakeIPv6.Contains(b) {
-					return 0
-				}
-				if fakeIPv6.Contains(a) {
-					return 1
-				}
-				return -1
-			})
-		}
-
-		return dialHappyEyeballs(ctx, dialer, network, port, validated)
-	}
-}
-
-func dialHappyEyeballs(
-	ctx context.Context,
-	dialer contextDialer,
-	network, port string,
-	addrs []netip.Addr,
-) (net.Conn, error) {
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf("%w: no target addresses", ErrSSRFBlocked)
-	}
-	if len(addrs) == 1 {
-		return dialSingleWithBoundedTimeout(ctx, dialer, network, port, addrs[0])
-	}
-
-	firstIs6 := addrs[0].Is6()
-	var primaries, fallbacks []netip.Addr
-	for _, a := range addrs {
-		if a.Is6() == firstIs6 {
-			primaries = append(primaries, a)
-		} else {
-			fallbacks = append(fallbacks, a)
-		}
-	}
-	if len(fallbacks) == 0 {
-		return dialSerial(ctx, dialer, network, port, primaries)
-	}
-
-	type dialResult struct {
-		conn    net.Conn
-		err     error
-		primary bool
-	}
-
-	raceCtx, cancelRace := context.WithCancel(ctx)
-	defer cancelRace()
-
-	results := make(chan dialResult, 2)
-	runGroup := func(group []netip.Addr, isPrimary bool) {
-		conn, err := dialSerial(raceCtx, dialer, network, port, group)
-		if err == nil && raceCtx.Err() != nil {
-			_ = conn.Close()
-			results <- dialResult{err: raceCtx.Err(), primary: isPrimary}
-			return
-		}
-		results <- dialResult{conn: conn, err: err, primary: isPrimary}
-	}
-
-	drainRemaining := func(remaining int) {
-		if remaining <= 0 {
-			return
-		}
-		go func() {
-			for range remaining {
-				other := <-results
-				if other.conn != nil {
-					_ = other.conn.Close()
-				}
-			}
-		}()
-	}
-
-	go runGroup(primaries, true)
-
-	delay := happyEyeballsFallbackDelay
-	if delay <= 0 {
-		delay = 250 * time.Millisecond
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	var primaryErr, fallbackErr error
-	pending := 1
-	fallbackStarted := false
-	startFallback := func() {
-		if fallbackStarted {
-			return
-		}
-		fallbackStarted = true
-		pending++
-		go runGroup(fallbacks, false)
-	}
-
-	for pending > 0 {
-		var timerCh <-chan time.Time
-		if !fallbackStarted {
-			timerCh = timer.C
-		}
-		select {
-		case <-ctx.Done():
-			cancelRace()
-			drainRemaining(pending)
-			return nil, ctx.Err()
-		case <-timerCh:
-			startFallback()
-		case res := <-results:
-			pending--
-			if res.err == nil {
-				cancelRace()
-				// Drain any concurrent winner from the other goroutine and close it to prevent FD leaks.
-				drainRemaining(pending)
-				return res.conn, nil
-			}
-			if res.primary {
-				primaryErr = res.err
-				if !fallbackStarted {
-					timer.Stop()
-					startFallback()
-				}
-			} else {
-				fallbackErr = res.err
-			}
-		}
-	}
-	if primaryErr != nil {
-		return nil, primaryErr
-	}
-	return nil, fallbackErr
-}
-
-func dialSerial(
-	ctx context.Context,
-	dialer contextDialer,
-	network, port string,
-	addrs []netip.Addr,
-) (net.Conn, error) {
-	var lastErr error
-	for _, target := range addrs {
-		if ctx.Err() != nil {
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, ctx.Err()
-		}
-		conn, err := dialSingleWithBoundedTimeout(ctx, dialer, network, port, target)
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func dialSingleWithBoundedTimeout(
-	ctx context.Context,
-	dialer contextDialer,
-	network, port string,
-	target netip.Addr,
-) (net.Conn, error) {
-	attemptCtx := ctx
-	var cancel context.CancelFunc
-	if perIP := happyEyeballsPerIPTimeout; perIP > 0 {
-		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > perIP {
-			attemptCtx, cancel = context.WithTimeout(ctx, perIP)
-			defer cancel()
-		}
-	}
-	return dialer.DialContext(attemptCtx, network, net.JoinHostPort(target.String(), port))
+func makeSafeDialContext(
+	dialer netguard.ContextDialer,
+	resolver netguard.IPResolver,
+	allowLoopback bool,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return netguard.MakeSafeDialContext(dialer, resolver, allowLoopback)
 }
 
 func isPublicAddr(addr netip.Addr, allowLoopback bool) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	// Reject scoped non-global IPv6 addresses with zones unless loopback test mode allows them.
-	if addr.Zone() != "" && !allowLoopback {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.IsUnspecified() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsMulticast() {
-		return false
-	}
-	if addr.IsLoopback() {
-		return allowLoopback
-	}
-	if addr.Is4() {
-		for _, pfx := range nonPublicIPv4Prefixes {
-			if pfx.Contains(addr) {
-				return false
-			}
-		}
-		return addr.IsGlobalUnicast()
-	}
-	for _, pfx := range nonPublicIPv6Prefixes {
-		if pfx.Contains(addr) {
-			return false
-		}
-	}
-	return addr.IsGlobalUnicast()
-}
-
-func sameHostOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 {
-			return strconv.Itoa(n)
-		}
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
+	return netguard.IsPublicAddr(addr, allowLoopback)
 }

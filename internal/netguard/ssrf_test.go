@@ -1,0 +1,548 @@
+package netguard
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type stubIPResolver struct {
+	addrs []net.IPAddr
+	err   error
+	calls atomic.Int32
+}
+
+func (s *stubIPResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	s.calls.Add(1)
+	return s.addrs, s.err
+}
+
+type recordingDialer struct {
+	mu        sync.Mutex
+	addresses []string
+	err       error
+}
+
+func (d *recordingDialer) DialContext(_ context.Context, _, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	d.addresses = append(d.addresses, addr)
+	d.mu.Unlock()
+	return nil, d.err
+}
+
+func (d *recordingDialer) snapshot() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.addresses)
+}
+
+func TestNonCanonicalIPv4BlockedAcrossAllPaths(t *testing.T) {
+	t.Parallel()
+
+	nonCanonicalHosts := []string{
+		"127.1",
+		"127.0.1",
+		"0177.0.0.1",
+		"0177.0.0.01",
+		"0x7f.0.0.1",
+		"0X7F.0x0.0.1",
+		"0x7f.0x0.0x0.0x1",
+		"2130706433",
+		"0x7f000001",
+		"0X7F000001",
+		"127.000.0.1",
+		"0000127.0.0.1",
+		"0x7f.1",
+		"127.0x0.1",
+		"127.1.",
+		"127.0.0.1..",
+		"example.123",
+		"1.2.3.4.5",
+		"0",
+	}
+
+	allowedURLs := []string{
+		"https://115.com/catalog",
+		"https://360.cn/catalog",
+		"https://1.1.1.1/dns-query",
+		"https://93.184.216.34/index.json",
+		"https://123.example.test/data",
+	}
+
+	t.Run("ValidateExternalURL_and_AllowLoopback", func(t *testing.T) {
+		for _, host := range nonCanonicalHosts {
+			raw := "http://" + host + "/probe"
+			if err := ValidateExternalURL(raw); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateExternalURL(%q) = %v, want ErrSSRFBlocked", raw, err)
+			}
+			// Even with allowLoopback=true, non-canonical IPv4 literals must be blocked.
+			if err := ValidateExternalURLAllowLoopback(raw); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateExternalURLAllowLoopback(%q) = %v, want ErrSSRFBlocked", raw, err)
+			}
+		}
+		for _, raw := range allowedURLs {
+			if err := ValidateExternalURL(raw); err != nil {
+				t.Errorf("ValidateExternalURL(%q) unexpected error: %v", raw, err)
+			}
+		}
+		if err := ValidateExternalURLAllowLoopback("http://127.0.0.1:8080/ok"); err != nil {
+			t.Errorf("ValidateExternalURLAllowLoopback(127.0.0.1) unexpected error: %v", err)
+		}
+	})
+
+	t.Run("DirectClient", func(t *testing.T) {
+		client := NewSafeHTTPClient("", 5*time.Second)
+		defer client.CloseIdleConnections()
+		for _, host := range nonCanonicalHosts {
+			req, err := http.NewRequest(http.MethodGet, "http://"+host+"/probe", nil)
+			if err != nil {
+				t.Fatalf("NewRequest(%q): %v", host, err)
+			}
+			resp, doErr := client.Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !errors.Is(doErr, ErrSSRFBlocked) {
+				t.Errorf("direct client host %q: got %v, want ErrSSRFBlocked", host, doErr)
+			}
+		}
+	})
+
+	t.Run("MakeSafeDialContext_direct_and_allowLoopback", func(t *testing.T) {
+		for _, allowLoopback := range []bool{false, true} {
+			dialer := &recordingDialer{err: errors.New("unexpected dial")}
+			resolver := &stubIPResolver{err: errors.New("unexpected DNS lookup")}
+			dial := MakeSafeDialContext(dialer, resolver, allowLoopback)
+			for _, host := range nonCanonicalHosts {
+				if _, err := dial(t.Context(), "tcp", net.JoinHostPort(host, "80")); !errors.Is(err, ErrSSRFBlocked) {
+					t.Errorf("allowLoopback=%v host %q: got %v, want ErrSSRFBlocked", allowLoopback, host, err)
+				}
+			}
+			if got := resolver.calls.Load(); got != 0 {
+				t.Errorf("allowLoopback=%v: expected 0 DNS lookups for non-canonical literals, got %d", allowLoopback, got)
+			}
+			if addrs := dialer.snapshot(); len(addrs) != 0 {
+				t.Errorf("allowLoopback=%v: unexpected dials %v", allowLoopback, addrs)
+			}
+		}
+	})
+
+	t.Run("ProxyClient", func(t *testing.T) {
+		var proxyHits atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer proxy.Close()
+
+		client := NewSafeHTTPClient(proxy.URL, 5*time.Second)
+		defer client.CloseIdleConnections()
+
+		for _, host := range nonCanonicalHosts {
+			resp, err := client.Get("http://" + host + "/probe")
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("proxy client host %q: got %v, want ErrSSRFBlocked", host, err)
+			}
+		}
+		if hits := proxyHits.Load(); hits != 0 {
+			t.Fatalf("proxy received %d blocked requests", hits)
+		}
+
+		for _, raw := range []string{"http://115.com/ok", "http://360.cn/ok", "http://1.1.1.1/ok"} {
+			resp, err := client.Get(raw)
+			if err != nil {
+				t.Fatalf("proxy client allowed %q failed: %v", raw, err)
+			}
+			resp.Body.Close()
+		}
+		if hits := proxyHits.Load(); hits != 3 {
+			t.Fatalf("expected 3 allowed proxy requests, got %d", hits)
+		}
+	})
+
+	t.Run("RedirectToNonCanonicalIPv4BlockedEvenWithAllowLoopback", func(t *testing.T) {
+		redirectTargets := []string{
+			"http://127.1/secret",
+			"http://127.0.1/secret",
+			"http://0177.0.0.1/secret",
+			"http://0x7f.0.0.1/secret",
+			"http://2130706433/secret",
+			"http://0x7f000001/secret",
+			"http://127.000.0.1/secret",
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			target := r.URL.Query().Get("to")
+			http.Redirect(w, r, target, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		client := NewSafeHTTPClientWithOptions("", 5*time.Second, WithAllowLoopbackForTest(true))
+		defer client.CloseIdleConnections()
+
+		for _, target := range redirectTargets {
+			resp, err := client.Get(srv.URL + "/redir?to=" + target)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("redirect to %q: got %v, want ErrSSRFBlocked", target, err)
+			}
+		}
+	})
+}
+
+func TestStrictFakeIPOptionAndEnvironmentToggle(t *testing.T) {
+	dialSentinel := errors.New("fixture dial reached")
+
+	makeResolver := func(ips ...string) *stubIPResolver {
+		r := &stubIPResolver{}
+		for _, raw := range ips {
+			addr := netip.MustParseAddr(raw)
+			r.addrs = append(r.addrs, net.IPAddr{IP: addr.AsSlice(), Zone: addr.Zone()})
+		}
+		return r
+	}
+
+	t.Run("default_env_allows_transparent_proxy_fake_ip", func(t *testing.T) {
+		t.Setenv(EnvStrictFakeIP, "")
+		for _, tc := range []struct {
+			name string
+			ips  []string
+			want []string
+		}{
+			{"fake_ipv4", []string{"198.18.0.42"}, []string{"198.18.0.42:443"}},
+			{"fake_ipv6", []string{"fc00::1234"}, []string{"[fc00::1234]:443"}},
+			{"dual_stack_prefers_ipv4", []string{"fc00::1234", "198.18.0.42"}, []string{"198.18.0.42:443", "[fc00::1234]:443"}},
+		} {
+			dialer := &recordingDialer{err: dialSentinel}
+			dial := MakeSafeDialContext(dialer, makeResolver(tc.ips...), false)
+			if _, err := dial(t.Context(), "tcp", "catalog.example.test:443"); !errors.Is(err, dialSentinel) {
+				t.Fatalf("%s: err = %v, want dialSentinel", tc.name, err)
+			}
+			if got := dialer.snapshot(); !slices.Equal(got, tc.want) {
+				t.Fatalf("%s: dialed %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("env_strict_fake_ip_blocks_fake_ip_ranges", func(t *testing.T) {
+		for _, val := range []string{"1", "true", "TRUE", "Yes", "on", " ON "} {
+			t.Setenv(EnvStrictFakeIP, val)
+			for _, ips := range [][]string{
+				{"198.18.0.42"},
+				{"::ffff:198.18.0.42"},
+				{"fc00::1234"},
+				{"93.184.216.34", "198.18.0.42"},
+				{"93.184.216.34", "fc00::1234"},
+			} {
+				dialer := &recordingDialer{err: dialSentinel}
+				dial := MakeSafeDialContext(dialer, makeResolver(ips...), false)
+				if _, err := dial(t.Context(), "tcp", "catalog.example.test:443"); !errors.Is(err, ErrSSRFBlocked) {
+					t.Fatalf("env=%q ips=%v: got %v, want ErrSSRFBlocked", val, ips, err)
+				}
+				if got := dialer.snapshot(); len(got) != 0 {
+					t.Fatalf("env=%q ips=%v: unexpected dials %v", val, ips, got)
+				}
+			}
+
+			// Real public IP still succeeds under strict Fake-IP mode.
+			pubDialer := &recordingDialer{err: dialSentinel}
+			pubDial := MakeSafeDialContext(pubDialer, makeResolver("93.184.216.34"), false)
+			if _, err := pubDial(t.Context(), "tcp", "catalog.example.test:443"); !errors.Is(err, dialSentinel) {
+				t.Fatalf("env=%q public IP: got %v, want dialSentinel", val, err)
+			}
+		}
+	})
+
+	t.Run("option_injection_overrides_env", func(t *testing.T) {
+		t.Setenv(EnvStrictFakeIP, "1")
+		// WithStrictFakeIP(false) explicitly permits Fake-IP even when env=1.
+		dialerAllow := &recordingDialer{err: dialSentinel}
+		dialAllow := MakeSafeDialContext(dialerAllow, makeResolver("198.18.0.42"), false, WithStrictFakeIP(false))
+		if _, err := dialAllow(t.Context(), "tcp", "catalog.example.test:443"); !errors.Is(err, dialSentinel) {
+			t.Fatalf("WithStrictFakeIP(false): got %v, want dialSentinel", err)
+		}
+
+		t.Setenv(EnvStrictFakeIP, "0")
+		// WithStrictFakeIP(true) explicitly blocks Fake-IP even when env=0.
+		dialerBlock := &recordingDialer{err: dialSentinel}
+		dialBlock := MakeSafeDialContext(dialerBlock, makeResolver("fc00::1234"), false, WithStrictFakeIP(true))
+		if _, err := dialBlock(t.Context(), "tcp", "catalog.example.test:443"); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("WithStrictFakeIP(true): got %v, want ErrSSRFBlocked", err)
+		}
+	})
+}
+
+func TestNewSafeDownloadClientConfigAndSecurity(t *testing.T) {
+	t.Parallel()
+
+	if _, err := NewSafeDownloadClient("ftp://127.0.0.1:8080"); !errors.Is(err, ErrInvalidProxyURL) {
+		t.Fatalf("invalid proxy error = %v, want ErrInvalidProxyURL", err)
+	}
+
+	client, err := NewSafeDownloadClient("")
+	if err != nil {
+		t.Fatalf("NewSafeDownloadClient: %v", err)
+	}
+	defer client.CloseIdleConnections()
+
+	if client.Timeout != 0 {
+		t.Fatalf("download client Timeout = %v, want 0", client.Timeout)
+	}
+	rt, ok := client.Transport.(*SafeRoundTripper)
+	if !ok || rt.BaseTransport() == nil {
+		t.Fatalf("expected *SafeRoundTripper with non-nil BaseTransport, got %T", client.Transport)
+	}
+	base := rt.BaseTransport()
+	if base.TLSHandshakeTimeout != 15*time.Second || base.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("unexpected timeouts: TLS=%v ResponseHeader=%v", base.TLSHandshakeTimeout, base.ResponseHeaderTimeout)
+	}
+	if base.MaxIdleConns < 64 || base.MaxIdleConnsPerHost != 16 {
+		t.Fatalf("unexpected pool defaults: MaxIdleConns=%d MaxIdleConnsPerHost=%d", base.MaxIdleConns, base.MaxIdleConnsPerHost)
+	}
+	if _, err := client.Get("http://0177.0.0.1/catalog.sqlite.zst"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked for non-canonical IPv4, got %v", err)
+	}
+
+	// Verify redirect header stripping & hop limit on download client.
+	var gotAuth atomic.Value
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte("stream-ok"))
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/asset", http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	dlLoopback, err := NewSafeDownloadClientWithOptions("", WithAllowLoopbackForTest(true))
+	if err != nil {
+		t.Fatalf("NewSafeDownloadClientWithOptions: %v", err)
+	}
+	defer dlLoopback.CloseIdleConnections()
+
+	req, _ := http.NewRequest(http.MethodGet, originSrv.URL+"/start", nil)
+	req.Header.Set("Authorization", "Bearer test-only-token")
+	resp, err := dlLoopback.Do(req)
+	if err != nil {
+		t.Fatalf("cross-host redirect download failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "stream-ok" {
+		t.Fatalf("unexpected body %q", string(body))
+	}
+	if gotAuth.Load() != "" {
+		t.Fatalf("expected Authorization header stripped on cross-host redirect, got %v", gotAuth.Load())
+	}
+}
+
+type zeroByteThenStallReader struct {
+	ctx   context.Context
+	reads int
+}
+
+func (z *zeroByteThenStallReader) Read(_ []byte) (int, error) {
+	z.reads++
+	if z.reads <= 3 {
+		time.Sleep(35 * time.Millisecond)
+		return 0, nil
+	}
+	<-z.ctx.Done()
+	return 0, z.ctx.Err()
+}
+
+func TestIdleTimeoutReaderSlowStreamStallAndZeroLeak(t *testing.T) {
+	t.Parallel()
+
+	t.Run("continuous_slow_stream_exceeding_idle_timeout_succeeds", func(t *testing.T) {
+		const (
+			chunks      = 6
+			chunkDelay  = 45 * time.Millisecond
+			idleTimeout = 120 * time.Millisecond
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			for i := range chunks {
+				if i > 0 {
+					select {
+					case <-time.After(chunkDelay):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				_, _ = w.Write([]byte("chunk-data|"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewSafeDownloadClientWithOptions("", WithAllowLoopbackForTest(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.CloseIdleConnections()
+
+		dlCtx, cancelDL := context.WithCancel(t.Context())
+		defer cancelDL()
+		req, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, srv.URL+"/slow", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := NewIdleTimeoutReader(resp.Body, idleTimeout, cancelDL)
+		defer reader.Close()
+
+		started := time.Now()
+		got, err := io.ReadAll(reader)
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("continuous slow stream failed: %v", err)
+		}
+		want := bytes.Repeat([]byte("chunk-data|"), chunks)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("body mismatch: got %d bytes, want %d", len(got), len(want))
+		}
+		if elapsed < idleTimeout {
+			t.Fatalf("test setup check: elapsed %v should exceed idleTimeout %v", elapsed, idleTimeout)
+		}
+	})
+
+	t.Run("stalled_stream_triggers_cancel_and_deadline_exceeded", func(t *testing.T) {
+		serverDone := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(serverDone)
+			flusher, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("initial-bytes"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// Stall indefinitely until client aborts.
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		client, err := NewSafeDownloadClientWithOptions("", WithAllowLoopbackForTest(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.CloseIdleConnections()
+
+		var cancelCalled atomic.Bool
+		dlCtx, rawCancel := context.WithCancel(t.Context())
+		cancelDL := func() {
+			cancelCalled.Store(true)
+			rawCancel()
+		}
+		defer rawCancel()
+
+		req, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, srv.URL+"/stall", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("client.Do: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := NewIdleTimeoutReader(resp.Body, 100*time.Millisecond, cancelDL)
+		defer reader.Close()
+
+		started := time.Now()
+		_, readErr := io.ReadAll(reader)
+		elapsed := time.Since(started)
+		if !errors.Is(readErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on stall, got %v", readErr)
+		}
+		if errors.Is(readErr, context.Canceled) {
+			t.Fatalf("stall error must not masquerade as context.Canceled: %v", readErr)
+		}
+		if !cancelCalled.Load() {
+			t.Fatal("expected watchdog to invoke cancel on stall")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("stall took too long to abort: %v", elapsed)
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server handler did not observe request cancellation")
+		}
+	})
+
+	t.Run("zero_byte_reads_do_not_reset_watchdog", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		src := &zeroByteThenStallReader{ctx: ctx}
+		reader := NewIdleTimeoutReader(src, 90*time.Millisecond, cancel)
+		defer reader.Close()
+
+		buf := make([]byte, 32)
+		var finalErr error
+		for {
+			_, err := reader.Read(buf)
+			if err != nil {
+				finalErr = err
+				break
+			}
+		}
+		if !errors.Is(finalErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded for 0-byte spinning reader, got %v", finalErr)
+		}
+	})
+
+	t.Run("close_stops_timer_idempotently_without_leak", func(t *testing.T) {
+		runtime.GC()
+		baseline := runtime.NumGoroutine()
+
+		var cancelCount atomic.Int32
+		for range 50 {
+			reader := NewIdleTimeoutReader(bytes.NewReader([]byte("ok")), 40*time.Millisecond, func() {
+				cancelCount.Add(1)
+			})
+			if err := reader.Close(); err != nil {
+				t.Fatalf("first Close: %v", err)
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatalf("second Close: %v", err)
+			}
+		}
+
+		// Wait past idleTimeout to confirm no closed timer fired.
+		time.Sleep(100 * time.Millisecond)
+		if got := cancelCount.Load(); got != 0 {
+			t.Fatalf("closed timers fired %d times, want 0", got)
+		}
+
+		// Also verify default <=0 timeout uses 60s and closes cleanly.
+		defaultReader := NewIdleTimeoutReader(bytes.NewReader([]byte("ok")), 0, func() {
+			cancelCount.Add(1)
+		})
+		if err := defaultReader.Close(); err != nil {
+			t.Fatalf("default Close: %v", err)
+		}
+		if runtime.NumGoroutine() > baseline+8 {
+			t.Fatalf("unexpected goroutine growth: baseline=%d current=%d", baseline, runtime.NumGoroutine())
+		}
+	})
+}

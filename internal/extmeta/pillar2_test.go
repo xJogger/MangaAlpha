@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 type stubHappyEyeballsDialer struct {
@@ -87,13 +89,14 @@ func TestSafeDialHappyEyeballsBlackholeIPv6FallsBackToIPv4(t *testing.T) {
 func TestSafeHTTPClientTransportPoolDefaults(t *testing.T) {
 	client := NewSafeHTTPClient("", 20*time.Second)
 	defer client.CloseIdleConnections()
-	rt, ok := client.Transport.(*safeRoundTripper)
-	if !ok || rt.next == nil {
-		t.Fatalf("expected *safeRoundTripper wrapping *http.Transport, got %T", client.Transport)
+	rt, ok := client.Transport.(*netguard.SafeRoundTripper)
+	if !ok || rt.BaseTransport() == nil {
+		t.Fatalf("expected *netguard.SafeRoundTripper wrapping *http.Transport, got %T", client.Transport)
 	}
-	if rt.next.MaxIdleConns < 64 || rt.next.MaxIdleConnsPerHost != 16 || rt.next.IdleConnTimeout != 90*time.Second {
+	base := rt.BaseTransport()
+	if base.MaxIdleConns < 64 || base.MaxIdleConnsPerHost != 16 || base.IdleConnTimeout != 90*time.Second {
 		t.Fatalf("unexpected transport pool config: MaxIdleConns=%d MaxIdleConnsPerHost=%d IdleConnTimeout=%v",
-			rt.next.MaxIdleConns, rt.next.MaxIdleConnsPerHost, rt.next.IdleConnTimeout)
+			base.MaxIdleConns, base.MaxIdleConnsPerHost, base.IdleConnTimeout)
 	}
 }
 
@@ -199,9 +202,7 @@ func (f funcContextDialer) DialContext(ctx context.Context, network, addr string
 }
 
 func TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel(t *testing.T) {
-	origDelay := happyEyeballsFallbackDelay
-	happyEyeballsFallbackDelay = 5 * time.Millisecond
-	t.Cleanup(func() { happyEyeballsFallbackDelay = origDelay })
+	const testFallbackDelay = 5 * time.Millisecond
 
 	addrs := []netip.Addr{
 		netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"),
@@ -224,7 +225,7 @@ func TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel(t *testing.T) {
 				}
 				return newTrackingTestConn(), nil
 			})
-			conn, err := dialHappyEyeballs(t.Context(), dialer, "tcp", "443", addrs)
+			conn, err := netguard.DialHappyEyeballsWithDelay(t.Context(), dialer, "tcp", "443", addrs, testFallbackDelay)
 			if err != nil {
 				t.Fatalf("dialHappyEyeballs failed: %v", err)
 			}
@@ -261,7 +262,7 @@ func TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel(t *testing.T) {
 			return v4Conn, nil
 		})
 
-		winner, err := dialHappyEyeballs(t.Context(), dialer, "tcp", "443", addrs)
+		winner, err := netguard.DialHappyEyeballsWithDelay(t.Context(), dialer, "tcp", "443", addrs, testFallbackDelay)
 		if err != nil {
 			t.Fatalf("dialHappyEyeballs failed: %v", err)
 		}
@@ -310,7 +311,7 @@ func TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel(t *testing.T) {
 
 			resCh := make(chan error, 1)
 			go func() {
-				conn, err := dialHappyEyeballs(ctx, dialer, "tcp", "443", addrs)
+				conn, err := netguard.DialHappyEyeballsWithDelay(ctx, dialer, "tcp", "443", addrs, testFallbackDelay)
 				if conn != nil {
 					_ = conn.Close()
 				}

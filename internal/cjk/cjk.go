@@ -33,12 +33,16 @@ func init() {
 	}
 }
 
-// foldRune applies fullwidth ASCII and Traditional/Shinjitai/variant folding
-// to a single rune without modifying kana or iteration marks.
+// foldRune applies fullwidth ASCII, halfwidth Katakana, Kangxi/supplement
+// radical, and Traditional/Shinjitai/variant folding to a single rune without
+// modifying fullwidth kana or iteration marks.
 func foldRune(r rune) rune {
 	if r >= 0xFF01 && r <= 0xFF5E {
 		r -= 0xFEE0
+	} else {
+		r = foldHalfwidthKatakanaRune(r)
 	}
+	r = foldRadicalRune(r)
 	if mapped, ok := tradToSimpMap[r]; ok {
 		return mapped
 	}
@@ -108,6 +112,7 @@ func ToSimplified(input string) string {
 	if input == "" {
 		return ""
 	}
+	input = CanonicalizeUnicode(input)
 	var b strings.Builder
 	b.Grow(len(input))
 	for _, r := range input {
@@ -128,6 +133,7 @@ func foldMatchString(input string) string {
 	if input == "" {
 		return ""
 	}
+	input = CanonicalizeUnicode(input)
 	var b strings.Builder
 	b.Grow(len(input))
 	var last rune
@@ -160,6 +166,7 @@ func foldMatchString(input string) string {
 // SimplifyRune normalizes a single rune for matching. Returns 0 when the rune
 // is dropped (e.g. prolonged sound mark ー).
 func SimplifyRune(r rune) rune {
+	r = foldHalfwidthKatakanaRune(r)
 	if folded, handled := kanaFold(r); handled {
 		if folded == 0 {
 			return 0
@@ -184,7 +191,7 @@ func NormalizeMatchKey(input string) string {
 			b.WriteRune(r)
 		}
 	}
-	return b.String()
+	return CanonicalizeUnicode(b.String())
 }
 
 // SearchKey normalizes text for case-insensitive, variant-folded substring and
@@ -216,7 +223,7 @@ func SearchKey(input string) string {
 		}
 		b.WriteRune(r)
 	}
-	return strings.TrimSpace(b.String())
+	return CanonicalizeUnicode(strings.TrimSpace(b.String()))
 }
 
 func isCJKScript(r rune) bool {

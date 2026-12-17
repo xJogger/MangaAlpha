@@ -23,6 +23,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -34,7 +35,13 @@ const (
 	sqliteFileMagic                   = "SQLite format 3\x00"
 )
 
-var releaseAPICheckTimeout = 15 * time.Second
+var (
+	releaseAPICheckTimeout   = 15 * time.Second
+	downloadIdleTimeout      = netguard.DefaultDownloadIdleTimeout
+	newDefaultDownloadClient = func() (*http.Client, error) {
+		return netguard.NewSafeDownloadClient("")
+	}
+)
 
 // RemoteUpdateInfo describes the outcome of checking a remote asset or release for changes.
 type RemoteUpdateInfo struct {
@@ -154,6 +161,12 @@ func CheckRemoteUpdate(
 			headInfo, headErr := checkHeadUpdate(ctx, client, info.DownloadURL, prevETag, prevLastMod, prevSize)
 			if headErr != nil {
 				return RemoteUpdateInfo{}, &SyncPhaseError{Phase: SyncPhaseDownload, Err: headErr}
+			}
+			if headInfo.AssetName == "" {
+				headInfo.AssetName = info.AssetName
+			}
+			if headInfo.Digest == "" {
+				headInfo.Digest = info.Digest
 			}
 			return headInfo, nil
 		}
@@ -519,11 +532,18 @@ func downloadAndDecompressToFileWithLimit(
 		return DownloadResult{}, err
 	}
 	if client == nil {
-		client = NewSafeHTTPClient("", 60*time.Second)
+		var dlErr error
+		client, dlErr = newDefaultDownloadClient()
+		if dlErr != nil {
+			return DownloadResult{}, dlErr
+		}
 		defer client.CloseIdleConnections()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(downloadURL), nil)
+	dlCtx, cancelDL := context.WithCancel(ctx)
+	defer cancelDL()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimSpace(downloadURL), nil)
 	if err != nil {
 		return DownloadResult{}, err
 	}
@@ -544,9 +564,12 @@ func downloadAndDecompressToFileWithLimit(
 		return DownloadResult{}, err
 	}
 
+	idleBody := netguard.NewIdleTimeoutReader(resp.Body, downloadIdleTimeout, cancelDL)
+	defer idleBody.Close()
+
 	dlHasher := sha256.New()
 	tracker := &progressStreamReader{
-		r:          io.TeeReader(resp.Body, dlHasher),
+		r:          io.TeeReader(idleBody, dlHasher),
 		totalBytes: resp.ContentLength,
 		onProgress: onProgress,
 	}
