@@ -6,8 +6,8 @@
 
 ## 五道防线契约闭环（必读）
 
-1. **改前必查不变量**：修改任意子系统前，**必须**先查阅总纲 [docs/INVARIANTS.md](docs/INVARIANTS.md)、对应 `docs/invariants/` 故障域分片卡（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`），以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`internal/bangumi/AGENTS.md`、`internal/extmeta/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`、`android/app/src/main/jni/AGENTS.md`）。
-2. **新增隐藏假设必同步落盘**：若改动引入任何新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、跨层事件或桥接钩子），**必须在同一提交**更新对应 `docs/invariants/*.md` 分片卡（保持总纲 `<= 24 KB`、分片 `<= 42 KB`、标题无版本号）并补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
+1. **改前必查不变量**：修改任意子系统前，**必须**先查阅总纲 [docs/INVARIANTS.md](docs/INVARIANTS.md)、对应 `docs/invariants/` B 树活页故障域分册（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`），以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`internal/bangumi/AGENTS.md`、`internal/extmeta/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`、`android/app/src/main/jni/AGENTS.md`）。
+2. **新增隐藏假设与高危注释双向挂牌**：若改动引入新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、全局锁序、跨层事件或桥接钩子），**必须在同一提交**原地演进对应 `docs/invariants/*.md` B 树活页分册（总纲 `<= 24 KB`、单册 `<= 40 KB` 超限按 `05a`/`05b` 裂变、单节 `<= 8.5 KB`、标题严禁版本号与临时波次/评审代号），并在生产源码对应高危避坑注释块挂载 `// INVARIANT(§X.Y)`（多节逗号分隔，受 `TestInvariantSourceCommentAnchorsGate` 双向强校验），同时补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
 3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例；涉及 `android/`、`mobile/` 或 `android/app/src/main/jni/` 的改动，除 JVM/Robolectric 单测外须在真实 Android 运行时/模拟器通过 `bash scripts/verify-android-emu-smoke.sh` 验证装包与渲染。
 
 ## 核心架构铁律
@@ -56,7 +56,7 @@ CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 
 ## 目录索引
 
-- `docs/INVARIANTS.md` + `docs/invariants/01~07`：架构不变量总纲、三大研发铁律与 7 张故障域分片卡（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`，改动前必读）。
+- `docs/INVARIANTS.md` + `docs/invariants/01~07`：架构不变量总纲、三大研发铁律与 B 树活页故障域分册（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`，单册 `<= 40 KB`、单节 `<= 8.5 KB`，改动前必读）。
 - `cmd/server` / `cmd/perfseed`：服务端入口（含 Windows 托盘）与 50 万卷合成基准生成器。
 - `internal/app`：全服务组装、`Start()`/`Shutdown()`/`Close()` 资源生命周期编排。
 - `internal/buildinfo`：版本号、大版本代号（`v4.x` / 历史 `v3.x`）与稳定版判定。
