@@ -210,7 +210,7 @@ internal class EinkCoverLoader(
     /**
      * Releases decoded in-memory bitmaps (both LRU cache and live Compose UI slots) before
      * entering NativeReaderActivity to leave heap headroom for full-page manga decoding while
-     * keeping the on-disk cache intact.
+     * keeping the on-disk cache intact. INVARIANT(§6.12)
      */
     fun evictMemoryForReader() {
         memoryEpoch.incrementAndGet()

@@ -130,6 +130,7 @@ export interface BubbleHardwareProbeEnv {
  *
  * Never throws; returns `false` on any error or unsupported environment so UI
  * hides/disables controls and triggers 0 Worker spawns and 0 `.wasm`/`.mabm` fetches.
+ * INVARIANT(§6.9)
  */
 export function isBubbleZoomHardwareSupported(env?: BubbleHardwareProbeEnv): boolean {
     const scope = env ?? (globalThis as unknown as BubbleHardwareProbeEnv);

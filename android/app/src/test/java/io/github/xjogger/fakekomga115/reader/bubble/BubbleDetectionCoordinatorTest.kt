@@ -1129,6 +1129,92 @@ class BubbleDetectionCoordinatorTest {
     }
 
     @Test
+    fun coloredWebtoonStripTileIsSkippedInFavorOfUncoloredCache() {
+        val coordinator = BubbleDetectionCoordinator(
+            openCachedOnly = { _, _ -> null },
+            budget = BubbleRuntimeBudget.STANDARD,
+            workerDispatcher = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        // 1. Single colored strip tile (API 26-32 baked LUT) must be skipped so callers fall back to uncolored cache.
+        val coloredBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.YELLOW) }
+        val coloredRetained = RetainedBitmap(coloredBmp)
+        try {
+            val coloredOnlyHit = makeHit(300f, 300f, displayBitmap = null).copy(
+                slotKey = BubblePageSlotKey(testBook.id, 1, PageHalf.FULL, false, 0, 1000, 1200),
+                stripTiles = listOf(
+                    ViewerStripTileSlice(
+                        effectiveTop = 0f,
+                        effectiveBottom = 600f,
+                        bitmapEffectiveTop = 0f,
+                        bitmapEffectiveBottom = 600f,
+                        isColored = true,
+                        retained = coloredRetained,
+                    ),
+                ),
+            )
+            val result = coordinator.renderUncoloredEffectiveRegionFromMemory(
+                hit = coloredOnlyHit,
+                effectiveRect = RectF(200f, 150f, 400f, 450f),
+                outW = 100,
+                outH = 100,
+            )
+            assertNull(
+                "Colored Webtoon strip tile (isColored=true) must never be fed into uncolored guide/UNet",
+                result,
+            )
+        } finally {
+            coloredRetained.releaseOwner()
+        }
+        assertTrue("Colored tile RetainedBitmap must recycle with zero leaked read leases", coloredBmp.isRecycled)
+
+        // 2. Seam spanning one uncolored tile + one colored tile must also return null (no partial/colored stitch).
+        val uncoloredTopBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val coloredBotBmp = Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        val uncoloredTopRetained = RetainedBitmap(uncoloredTopBmp)
+        val coloredBotRetained = RetainedBitmap(coloredBotBmp)
+        try {
+            val mixedSeamHit = makeHit(300f, 600f, displayBitmap = null).copy(
+                slotKey = BubblePageSlotKey(testBook.id, 1, PageHalf.FULL, false, 0, 1000, 1200),
+                stripTiles = listOf(
+                    ViewerStripTileSlice(
+                        effectiveTop = 0f,
+                        effectiveBottom = 600f,
+                        bitmapEffectiveTop = 0f,
+                        bitmapEffectiveBottom = 600f,
+                        isColored = false,
+                        retained = uncoloredTopRetained,
+                    ),
+                    ViewerStripTileSlice(
+                        effectiveTop = 600f,
+                        effectiveBottom = 1200f,
+                        bitmapEffectiveTop = 600f,
+                        bitmapEffectiveBottom = 1200f,
+                        isColored = true,
+                        retained = coloredBotRetained,
+                    ),
+                ),
+            )
+            val mixedResult = coordinator.renderUncoloredEffectiveRegionFromMemory(
+                hit = mixedSeamHit,
+                effectiveRect = RectF(200f, 500f, 400f, 700f),
+                outW = 100,
+                outH = 100,
+            )
+            assertNull(
+                "Cross-tile ROI intersecting a colored strip tile must return null to fall back to uncolored cache",
+                mixedResult,
+            )
+        } finally {
+            uncoloredTopRetained.releaseOwner()
+            coloredBotRetained.releaseOwner()
+        }
+        assertTrue("Uncolored top tile must recycle with zero leaked read leases", uncoloredTopBmp.isRecycled)
+        assertTrue("Colored bottom tile must recycle with zero leaked read leases", coloredBotBmp.isRecycled)
+    }
+
+    @Test
     fun cachedSiblingPageTapAndLocalOnlyOpenPopupBumpActiveEpochToPreemptInFlightNativeWork() = runBlocking {
         val page1RefineStarted = CountDownLatch(1)
         val releasePage1Refine = CountDownLatch(1)

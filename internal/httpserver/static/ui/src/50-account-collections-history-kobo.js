@@ -2457,7 +2457,7 @@
           try {
             const res = await api('/admin/api/bangumi/userscript/pair-key', { method: 'POST' });
             const hash = `server=${encodeURIComponent(location.origin)}&key=${encodeURIComponent(res.key)}`;
-            const pairUrl = `${location.origin}${res.pairPath || '/bgm/userscript/pair'}#${hash}`;
+            const pairUrl = `${location.origin}${res.pairPath || '/bgm/userscript/pair'}#${hash}`; // #fragment only, never ?key= query (INVARIANT(§6.1))
             if (popup && !popup.closed) popup.location.href = pairUrl;
             else window.location.href = pairUrl;
             const stEl = document.getElementById('bgm-us-status');

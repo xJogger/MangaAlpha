@@ -76,6 +76,7 @@ const inflightBakes = new Map<string, InflightBake>();
  * on screen (scrolling a 120+ page strip would otherwise turn visible images
  * into broken thumbnails). Pinned URLs are skipped by eviction and revoked
  * only once their last consumer unpins them and they are no longer cached.
+ * INVARIANT(§6.7)
  */
 const pinnedUrls = new Map<string, number>();
 

@@ -545,7 +545,7 @@ struct StreamingState {
                 p[3] = 0.0f;
             } else {
                 // Match WebGL2 RGBA8 FBO & reference pipeline inter-pass quantization so
-                // downstream USM hard-threshold pixels never drift across the step boundary.
+                // downstream USM hard-threshold pixels never drift across the step boundary. INVARIANT(§6.10)
                 const float a = clampF(p[3], 0.0f, 255.0f);
                 const uint8_t aByte = roundClampU8F(a);
                 if (aByte == 0u) {

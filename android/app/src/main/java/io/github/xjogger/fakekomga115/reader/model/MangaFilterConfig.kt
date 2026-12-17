@@ -139,7 +139,7 @@ internal data class ReaderAntiMoireFilter(
 /**
  * Pure spatial anti-moire specification for `PagerViewer` / `PageResampler` cache keys.
  * Deliberately excludes all color-stage parameters so color tweaks never invalidate
- * cached spatial resampling results.
+ * cached spatial resampling results. INVARIANT(§6.10)
  */
 internal data class SpatialFilterSpec(
     val enabled: Boolean = false,

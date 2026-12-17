@@ -20,6 +20,7 @@ import { MABM_INPUT_SIZE } from './BubbleDetectorTypes.ts';
  *   previous `ArrayBuffer`).
  * - Any allocation returning `0` or export returning `BUBBLE_STATUS_OOM (-3)`
  *   throws `WasmOomError` so callers can trip the session circuit breaker cleanly.
+ * INVARIANT(§6.9)
  */
 
 export const BUBBLE_WASM_ABI_VERSION = 2;

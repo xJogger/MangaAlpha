@@ -111,7 +111,7 @@ private fun EinkSheetPages(
         val rowConstraints = Constraints.fixedWidth(width)
         val heading = subcompose("title", title).single().measure(rowConstraints)
         val blockPadding = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-        // Probes are measured at the same width, but are never placed or exposed to accessibility.
+        // Probes are measured at the same width, but are never placed or exposed to accessibility. INVARIANT(§6.12)
         val heights = blocks.mapIndexed { index, block ->
             subcompose(Probe(index)) {
                 Box(Modifier.clearAndSetSemantics {}.then(blockPadding)) { block() }

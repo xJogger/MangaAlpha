@@ -1065,7 +1065,7 @@ export function renderNaturalBubbleSticker(
         });
     } else {
         // Rev44-P1-2: Compute uncolored Stage-4 foreground alpha (and optional C++ shadow alpha)
-        // in WASM, then apply colorFilter / rgbaTint strictly to foreground pixels (never shadow).
+        // in WASM, then apply colorFilter / rgbaTint strictly to foreground pixels (never shadow). INVARIANT(§6.9)
         const fgCutout = wasm.applyGuidedStickerCutoutDualClipped({
             ...baseCutoutParams,
             dropShadow: false,

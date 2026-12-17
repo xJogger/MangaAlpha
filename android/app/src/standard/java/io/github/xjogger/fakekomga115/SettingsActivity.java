@@ -1335,7 +1335,7 @@ public final class SettingsActivity extends Activity {
                         e.getClass().getSimpleName(), error);
             }
             // Do NOT delete apkFile immediately here; stale APKs under <cacheDir>/updates/ are
-            // cleaned on app/settings startup and before the next download so installers can read safely.
+            // cleaned on app/settings startup and before the next download so installers can read safely. INVARIANT(§6.8)
             String failure = error;
             runOnUiThread(() -> {
                 if (!updateIsCurrent(sequence)) return;

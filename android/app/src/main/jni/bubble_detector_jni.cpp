@@ -372,7 +372,7 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
     const uint8_t inv = (invertLuma == JNI_TRUE) ? 1u : 0u;
 
     // Snapshot tightly packed SxS RGBA guide pixels while bitmap is locked, then unlock
-    // immediately before heavy inference so UI/GC never blocks on bitmap pixel locks.
+    // immediately before heavy inference so UI/GC never blocks on bitmap pixel locks. INVARIANT(§6.11)
     const int32_t packedStride = gridSize * 4;
     uint8_t* guideRgba = static_cast<uint8_t*>(malloc(static_cast<size_t>(packedStride) * static_cast<size_t>(gridSize)));
     float* probOut = static_cast<float*>(malloc(static_cast<size_t>(maskPixels) * sizeof(float)));
@@ -399,7 +399,7 @@ Java_io_github_xjogger_fakekomga115_reader_bubble_BubbleDetectorNative_predictBu
 
     // Sample global cancel generation BEFORE acquiring gMicroUNetMutex so a concurrent main-thread
     // releaseMicroUNetArenaNative() bump aborts this worker in < 1ms even if the worker wins the
-    // mutex race (eliminates main-thread onTrimMemory / onPageChanged blocking window, 3A-P2-2).
+    // mutex race (eliminates main-thread onTrimMemory / onPageChanged blocking window, 3A-P2-2). INVARIANT(§6.11)
     const int32_t expectedCancelGen = __atomic_load_n(&gMicroUNetCancelGen, __ATOMIC_ACQUIRE);
 
     bool tryModel = (allowModel == JNI_TRUE);

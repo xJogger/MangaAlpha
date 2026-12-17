@@ -17,7 +17,7 @@ import {
  *   - `'./models/bubble_micro_unet_v2.mabm'` (dynamic `arch=2` / `arch=3` / `arch=4` weights)
  *   - `'./models/bubble_core.wasm'` (single-source C++17 WASM SIMD128 engine)
  *
- * Security & invariant boundary (§6.9):
+ * Security & invariant boundary — INVARIANT(§6.9):
  * - ONLY loads compile-time static constants under `./models/`.
  * - Accepts NO dynamic URL parameters and NEVER accesses comic pages or `/api/`.
  * - Process-wide singleton: at most 1 network fetch per asset per browser session.

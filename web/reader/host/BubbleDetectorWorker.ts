@@ -199,7 +199,7 @@ function loadPendingModelIntoWasm(wasm: BubbleCoreWasm): void {
     try {
         const info = wasm.loadModel(buf);
         if (info.loaded) {
-            // Invalidate stale cached masks whenever a new neural model (arch=2/3/4) is loaded.
+            // Invalidate stale cached masks whenever a new neural model (arch=2/3/4) is loaded. INVARIANT(§6.9)
             probCache.clear();
         }
     } catch (error) {

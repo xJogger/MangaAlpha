@@ -13,7 +13,7 @@
 // Fast Guided Filter, contour drop shadow, e-ink pure B&W moat/outline sticker
 // composer, and classic CV fallback kernel.
 //
-// ARMv7 Cortex-A9 safety (§6.12): strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32),
+// ARMv7 Cortex-A9 safety — INVARIANT(§6.12, §6.15): strictly uses vmulq_f32 + vaddq_f32 (NEVER vfmaq_f32),
 // avoids 64-bit integer divisions and runtime integer divisions in hot loops.
 
 #if defined(__clang__)
@@ -662,7 +662,7 @@ inline void fillPlane(float* dst, size_t n, float val) noexcept {
 }
 
 // Pointwise multiply-accumulate: dst[i] += weight * src[i]
-// Strictly uses mul + add (NEVER FMA for Cortex-A9 & 3-backend 0-1 LSB parity).
+// Strictly uses mul + add (NEVER FMA for Cortex-A9 & 3-backend 0-1 LSB parity). INVARIANT(§6.12, §6.15)
 inline void axpyPlane(float* dst, const float* src, size_t n, float weight) noexcept {
     if (weight == 0.0f) return;
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -3957,7 +3957,7 @@ BubbleStatusC bubbleBuildMicroUNetInputRgbaV4(
                 !spansLR && !spansTB &&
                 !isPanelWideCavityLeak(compCore, areaCore, minX, maxX, minY, maxY)) {
                 validCavity = true;
-                // Must use double FP division (forbids 64-bit soft integer div __aeabi_ldivmod on ARMv7).
+                // Must use double FP division (forbids 64-bit soft integer div __aeabi_ldivmod on ARMv7). INVARIANT(§6.12, §6.15)
                 const float meanX = static_cast<float>(static_cast<double>(sumX) / static_cast<double>(areaCore));
                 const float meanY = static_cast<float>(static_cast<double>(sumY) / static_cast<double>(areaCore));
                 cxEff = (1.0f - BUBBLE_MABM_CAV_PULL_ALPHA) * tapX + BUBBLE_MABM_CAV_PULL_ALPHA * meanX;

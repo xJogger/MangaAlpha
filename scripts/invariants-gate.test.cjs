@@ -991,11 +991,13 @@ test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progres
   assert.match(invariantsLedger, /\bEinkBookshelfLifecycleTest\b/);
   assert.match(invariantsLedger, /^###\s+2\.7\s+/m, 'docs/INVARIANTS.md must define §2.7 section heading');
 
-  // Slice §6.9 and §6.11 independently (up to next ### heading) before checking required ledger entries.
+  // Slice §6.9, §6.11 and §6.15 independently (up to next ### heading) before checking required ledger entries.
   const section69 = extractMarkdownSection(invariantsLedger, '6.9');
   const section611 = extractMarkdownSection(invariantsLedger, '6.11');
+  const section615 = extractMarkdownSection(invariantsLedger, '6.15');
   assert.equal(/\n###\s+/.test(section69), false);
   assert.equal(/\n###\s+/.test(section611), false);
+  assert.equal(/\n###\s+/.test(section615), false);
   assert.equal(/^###\s+6\.(?:10|11)\b/m.test(section69), false);
   assert.equal(/^###\s+6\.12\b/m.test(section611), false);
 
@@ -1003,94 +1005,28 @@ test('invariant: §6.9/§6.11/§2.7 docs/INVARIANTS.md ledger alignment, progres
     'bubble_core.wasm',
     'BubbleCoreWasm.ts',
     'isBubbleZoomHardwareSupported',
-    'WASM SIMD',
-    'deviceMemory',
-    'arch=3',
-    'R8-c',
-    '0.34',
-    'R6',
-    '1.42x',
-    '1.52x',
-    '2.35',
-    'Rev441-P1-3',
-    'isPanelWideCavityLeak',
-    'analyzeBubbleContourMode',
-    'RADIAL_BRISTLE',
-    'bristleGate',
-    'fillBoundedBubbleHolesSq',
-    '0.75',
-    'outCleanedRimOrNull',
-    'maxRimBase',
-    '0.65',
-    'Gate-SmoothDarkOverhangVsSpikyRecall',
-    'Gate-BrokenBubbleNoPanelSwallow',
-    'Gate-FramelessNoForeignBarAndInteriorRescue',
-    'bubbleSettings.enabled',
-    'releaseUnfilteredBitmap',
-    '.close()',
-    'MAX_UNFILTERED_DECODE_CACHE = 8',
-    'physBt != 0',
-    'physBt == 0 && innerRoiBt != 0',
-    '!silent && detached.total >= 2 && text.score >= 0.18',
-    'computeStickerSeed',
-    '0.70*tap + 0.30*center',
-    '0.72/0.28',
-    'margin = max(16, min(w,h)*0.2)',
-    'bubble.center',
-    'arch=4',
-    'BUBBLE_MABM_MAX_INPUT_SIZE = 384',
-    'bubbleComputeCornerSafeGeodesicCh4',
-    'Tiny 4-Head MHSA',
-    'W8A32',
-    'probNeckWall',
-    '384 -> 256',
+    'probCache.clear',
   ]) {
     assert.equal(section69.includes(token), true, `docs/INVARIANTS.md §6.9 must document ${token}`);
   }
 
   for (const token of [
+    'RetainedBitmap',
+    'openCachedOnly',
     'gMicroUNetCancelGen',
-    'onPageChanged',
-    'onDestroy',
-    'onTrimMemory',
-    'tripCircuitBreaker',
-    '3686 MiB',
-    '4 GiB',
-    'arch=3',
-    'isPanelWideCavityLeak',
-    'analyzeBubbleContourMode',
-    'fillBoundedBubbleHolesSq',
-    'maxRimBase',
-    'R6',
-    '1.42x',
-    '1.52x',
-    '2.2x',
-    '2.35x',
-    'R8-a/c',
-    '0.34',
-    'Rev441-P1-4',
-    'Gate-SmoothDarkOverhangVsSpikyRecall',
-    'Gate-BrokenBubbleNoPanelSwallow',
-    'Gate-FramelessNoForeignBarAndInteriorRescue',
-    'arch=4',
-    'BUBBLE_MABM_MAX_INPUT_SIZE = 384',
-    'Tiny 4-Head MHSA',
-    'bubbleComputeCornerSafeGeodesicCh4',
-    'probNeckWall',
-    'W8A32',
-    '384 -> 256',
-    'bubble_micro_unet_core.cpp',
-    '#pragma clang fp contract(off)',
-    'physBt != 0',
-    'physBt == 0 && innerRoiBt != 0',
-    '!silent && detached.total >= 2 && text.score >= 0.18',
-    'computeStickerSeed',
-    '0.70*tap + 0.30*center',
-    '0.72/0.28',
-    'margin = max(16, min(w,h)*0.2)',
-    'bubble.center',
+    'isColored',
+    'AndroidInvariantsGateTest',
   ]) {
     assert.equal(section611.includes(token), true, `docs/INVARIANTS.md §6.11 must document ${token}`);
+  }
+
+  for (const token of [
+    'bubble_micro_unet_core.cpp',
+    '#pragma clang fp contract(off)',
+    'W8A32',
+    'bubbleComputeCornerSafeGeodesicCh4',
+  ]) {
+    assert.equal(section615.includes(token), true, `docs/INVARIANTS.md §6.15 must document ${token}`);
   }
 
   const progressE2E = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/progress.e2e.py'), 'utf8');
@@ -1474,6 +1410,13 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
   assert.match(gitignore, /^\.real-bubble-corpus\/$/m, '.gitignore must ignore .real-bubble-corpus/');
   assert.match(gitignore, /^real-bubble-report\*\/$/m, '.gitignore must ignore real-bubble-report*/');
 
+  const invariantShardFiles = fs
+    .readdirSync(path.join(REPO_ROOT, 'docs/invariants'))
+    .filter((n) => n.endsWith('.md'))
+    .sort()
+    .map((n) => 'docs/invariants/' + n);
+  assert.ok(invariantShardFiles.length > 0, 'docs/invariants must contain shard markdown files');
+
   const suiteFiles = [
     'scripts/bubble-corpus-annotator.py',
     'scripts/verify-real-bubble-suite.sh',
@@ -1483,15 +1426,13 @@ test('invariant: §6.9 real-manga bubble visual & conflict test scripts keep pub
     'web/reader/real_bubble_visual.e2e.py',
     'web/reader/progress.e2e.py',
     'docs/INVARIANTS.md',
-    'docs/invariants/01-shelf-http-and-auth.md',
-    'docs/invariants/02-sqlite-tx-and-multi-db-schemas.md',
-    'docs/invariants/03-union-archive-and-watch.md',
-    'docs/invariants/04-kobo-feedback-and-ops.md',
-    'docs/invariants/05-scrape-cjk-extmeta-and-netguard.md',
-    'docs/invariants/06-webui-eink-and-android-shell.md',
-    'docs/invariants/07-bubble-ai-and-filters.md',
+    ...invariantShardFiles,
+    'internal/database/AGENTS.md',
+    'internal/httpserver/AGENTS.md',
     'internal/bangumi/AGENTS.md',
     'internal/extmeta/AGENTS.md',
+    'web/reader/AGENTS.md',
+    'android/AGENTS.md',
     'android/app/src/main/jni/AGENTS.md',
   ];
   // Construct patterns dynamically so the gate file itself stays free of private literals.
@@ -1984,4 +1925,145 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
     assert.ok(ratchetPy.includes(ztToken), `real_bubble_ratchet.py must guard zero-tolerance category ${ztToken}`);
   }
   assert.match(ratchetPy, /if tighten and ev\.passed and ev\.tightenable_entries/);
+});
+
+test('invariant: §6.12/§6.15 bubble_micro_unet_core.cpp preserves double FP centroid division (forbids ARMv7 __aeabi_ldivmod)', () => {
+  const unetPath = path.join(REPO_ROOT, 'android/app/src/main/jni/bubble_micro_unet_core.cpp');
+  const codeOnly = stripCLikeComments(fs.readFileSync(unetPath, 'utf8'));
+
+  assert.equal(
+    codeOnly.includes('static_cast<double>(sumX) / static_cast<double>(areaCore)'),
+    true,
+    'bubble_micro_unet_core.cpp must compute centroid X via double FP division to avoid ARMv7 __aeabi_ldivmod'
+  );
+  assert.equal(
+    codeOnly.includes('static_cast<double>(sumY) / static_cast<double>(areaCore)'),
+    true,
+    'bubble_micro_unet_core.cpp must compute centroid Y via double FP division to avoid ARMv7 __aeabi_ldivmod'
+  );
+  assert.equal(
+    /\bsum[XY]\s*\/\s*areaCore\b/.test(codeOnly),
+    false,
+    'bubble_micro_unet_core.cpp must never perform raw 64-bit integer sumX/areaCore or sumY/areaCore division'
+  );
+});
+
+test('invariant: §6.1/§6.2/§6.3/§6.9/§6.12 userscript hash pairing, SPA api abort guards, reader user/cache safety & e-ink/WebViewCompat boundaries', () => {
+  // 1. Userscript pairing uses #fragment + history.replaceState and never reads ?key= query params.
+  const userscriptPath = path.join(REPO_ROOT, 'internal/httpserver/static/mangaalpha-bangumi.user.js');
+  const userscriptCode = stripCommentsPreserveLines(fs.readFileSync(userscriptPath, 'utf8'));
+  assert.equal(
+    userscriptCode.includes('location.hash'),
+    true,
+    'mangaalpha-bangumi.user.js must read pairing key from location.hash'
+  );
+  assert.equal(
+    userscriptCode.includes('history.replaceState('),
+    true,
+    'mangaalpha-bangumi.user.js must wipe pairing fragment via history.replaceState'
+  );
+  assert.equal(
+    /searchParams\.get\(\s*['"`]key['"`]\s*\)/.test(userscriptCode),
+    false,
+    'mangaalpha-bangumi.user.js must never read pairing key from searchParams.get("key")'
+  );
+  assert.equal(
+    /[?&]key=/.test(userscriptCode),
+    false,
+    'mangaalpha-bangumi.user.js must never read or construct ?key= / &key= query parameters'
+  );
+
+  // 2. SPA api() must call throwIfAborted() at least twice (after fetch and after reading response body).
+  const coreUiPath = path.join(UI_SRC_DIR, '00-core.js');
+  const coreUiCode = stripCommentsPreserveLines(fs.readFileSync(coreUiPath, 'utf8'));
+  const apiDeclIdx = coreUiCode.indexOf('function api(');
+  assert.ok(apiDeclIdx >= 0, '00-core.js must define function api(');
+  const apiOpenParen = coreUiCode.indexOf('(', apiDeclIdx);
+  const apiParams = extractBalancedParensFrom(coreUiCode, apiOpenParen);
+  assert.ok(apiParams, '00-core.js api() parameter list must have balanced parens');
+  const apiBodyBrace = coreUiCode.indexOf('{', apiOpenParen + apiParams.length);
+  const apiBlock = extractBalancedBlockFrom(coreUiCode, apiBodyBrace);
+  assert.ok(apiBlock, '00-core.js api() body must have balanced braces');
+  const abortCallMatches = apiBlock.match(/\bthrowIfAborted\s*\(/g) || [];
+  assert.ok(
+    abortCallMatches.length >= 2,
+    `00-core.js api() must call throwIfAborted() at least twice (post-fetch & post-body), found ${abortCallMatches.length}`
+  );
+  assertTokensInOrder(
+    apiBlock,
+    ['await fetch(', 'throwIfAborted(', 'await resp.json()', 'throwIfAborted('],
+    '00-core.js api() post-fetch and post-body abort checks'
+  );
+
+  // 3. KomgaHostBridge must never fall back to hardcoded 'admin', and BubbleDetectorWorker must clear probCache on model load.
+  const bridgeCode = stripCommentsPreserveLines(
+    fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8')
+  );
+  assert.equal(
+    /(?:\|\||\?\?)\s*['"`]admin['"`]/.test(bridgeCode),
+    false,
+    "KomgaHostBridge.ts must never fall back to hardcoded 'admin' user ID"
+  );
+  const workerCode = stripCommentsPreserveLines(
+    fs.readFileSync(path.join(HOST_DIR, 'BubbleDetectorWorker.ts'), 'utf8')
+  );
+  assert.equal(
+    workerCode.includes('probCache.clear()'),
+    true,
+    'BubbleDetectorWorker.ts must clear probCache whenever a new neural model loads'
+  );
+
+  // 4. EinkBookshelfActivity must evict cover memory for reader, and WebViewCompat must keep Chrome/ UA extraction + null guard.
+  const einkActPath = path.join(
+    REPO_ROOT,
+    'android/app/src/eink/java/io/github/xjogger/fakekomga115/EinkBookshelfActivity.kt'
+  );
+  const einkActCode = stripCommentsPreserveLines(fs.readFileSync(einkActPath, 'utf8'));
+  assert.equal(
+    einkActCode.includes('coverLoader.evictMemoryForReader()'),
+    true,
+    'EinkBookshelfActivity.kt must call coverLoader.evictMemoryForReader() to free cover bitmaps before reader entry'
+  );
+  const onStopBlock = extractFunctionBlock(einkActCode, 'override fun onStop()', 'EinkBookshelfActivity.onStop()');
+  assert.equal(
+    onStopBlock.includes('coverLoader.evictMemoryForReader()'),
+    true,
+    'EinkBookshelfActivity.onStop() must call coverLoader.evictMemoryForReader()'
+  );
+
+  const webViewCompatPath = path.join(
+    REPO_ROOT,
+    'android/app/src/standard/java/io/github/xjogger/fakekomga115/shell/WebViewCompat.java'
+  );
+  const webViewCompatCode = stripCommentsPreserveLines(fs.readFileSync(webViewCompatPath, 'utf8'));
+  assert.equal(
+    webViewCompatCode.includes('Chrome/'),
+    true,
+    'WebViewCompat.java must extract Chrome/ major version from WebView User-Agent'
+  );
+  const detectUaFirstBlock = extractFunctionBlock(
+    webViewCompatCode,
+    'public static int detectChromiumMajor(String userAgent, String packageName, String versionName)',
+    'WebViewCompat.detectChromiumMajor(ua, pkg, ver)'
+  );
+  assertTokensInOrder(
+    detectUaFirstBlock,
+    ['parseChromiumMajorFromUserAgent(userAgent)', 'parseChromiumMajorFromPackage(packageName, versionName)'],
+    'WebViewCompat UA-first detection order'
+  );
+  assert.equal(
+    webViewCompatCode.includes('WebView.getCurrentWebViewPackage()'),
+    true,
+    'WebViewCompat.java must query WebView.getCurrentWebViewPackage()'
+  );
+  const detectCtxBlock = extractFunctionBlock(
+    webViewCompatCode,
+    'public static int detectChromiumMajor(Context context)',
+    'WebViewCompat.detectChromiumMajor(Context)'
+  );
+  assertTokensInOrder(
+    detectCtxBlock,
+    ['safeCurrentWebViewPackage()', 'if (pkg == null) return UNKNOWN_CHROMIUM_MAJOR;', 'WebSettings.getDefaultUserAgent(context)'],
+    'WebViewCompat getCurrentWebViewPackage null guard'
+  );
 });

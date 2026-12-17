@@ -223,7 +223,7 @@ public final class ReaderService extends Service {
                     File dir = new File(getCacheDir(), UpdateInstaller.UPDATES_DIR_NAME);
                     File targetHint = UpdateInstaller.expectedCachedApkFile(dir, targetVersion, targetAssetName);
                     // Only clean stale unrelated APKs older than 6h so Go downloadVerifiedUpdate can reuse
-                    // already-verified same-name APKs via SHA-256 and never delete in-flight external installs.
+                    // already-verified same-name APKs via SHA-256 and never delete in-flight external installs. INVARIANT(§6.8)
                     UpdateInstaller.cleanupStaleApks(
                             ReaderService.this, targetHint, UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS);
                     final long[] lastEmit = {0L};

@@ -21,6 +21,7 @@ import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
  *
  * Stage order strictly matches `color_lut_core.cpp` and `WebGLFilterRenderer.ts`:
  *   `Level -> HSV -> ColorSelect(curve / 100.0) -> Monochrome(BT.709) -> ColorTone -> Grayscale -> Invert`
+ * INVARIANT(§6.10)
  */
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal object MangaAgslColorEffect {

@@ -34,7 +34,7 @@
 
   // Handle one-click Key pairing page (/bgm/userscript/pair#server=...&key=...)
   // Key is transferred strictly via URL #fragment (never sent to server/proxy logs)
-  // and immediately persisted to Tampermonkey GM_setValue storage, then wiped from URL history.
+  // and immediately persisted to Tampermonkey GM_setValue storage, then wiped from URL history. INVARIANT(§6.1)
   if (location.pathname === '/bgm/userscript/pair') {
     document.documentElement.dataset.mangaalphaUserscriptVersion = '2.7.2';
     const rawHash = (location.hash || '').replace(/^#/, '');

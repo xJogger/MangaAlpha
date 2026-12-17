@@ -181,7 +181,7 @@ public final class UpdateInstaller {
     /**
      * Returns true only when the user has explicitly set a third-party app as system default for APK
      * viewing OR at least one known dedicated/Shizuku installer is installed. Generic file managers
-     * (e.g. MT Manager, ZArchiver) do NOT bypass unknown-sources permission precheck unless set as default.
+     * (e.g. MT Manager, ZArchiver) do NOT bypass unknown-sources permission precheck unless set as default. INVARIANT(§6.8)
      */
     public static boolean shouldSkipUnknownSourcesPrecheck(Context context) {
         if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;

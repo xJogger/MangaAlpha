@@ -819,7 +819,7 @@ internal object BubbleGeometry {
             return Rect(0, 0, 0, 0)
         }
         // Mirror Web `computeModelValidPageBounds` 1:1: `floor(v + 0.5)` half-up rounding,
-        // `[0, size]` clamping, and a minimum 1px valid span whenever page and canvas overlap.
+        // `[0, size]` clamping, and a minimum 1px valid span whenever page and canvas overlap. INVARIANT(§6.11)
         var validX0 = floor(((pageLeft - leftD) / rwD) * canvasW.toDouble() + 0.5)
             .toInt()
             .coerceIn(0, canvasW)

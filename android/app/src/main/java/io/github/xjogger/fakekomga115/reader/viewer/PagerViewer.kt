@@ -771,7 +771,7 @@ internal class PagerViewer(
     /**
      * Pure spatial cache key for `TiledPage` base bitmaps.
      * Deliberately excludes all color-stage parameters so color tweaks never re-run
-     * spatial anti-moire resampling.
+     * spatial anti-moire resampling. INVARIANT(§6.10)
      */
     internal data class SpatialBaseRequest(
         val width: Int,
@@ -891,7 +891,7 @@ internal class PagerViewer(
                 spec.dualPageRotateToFitInvert -> 270
                 else -> 90
             }
-            // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask.
+            // The tile task handles OOM itself, but decoder initialization in SSIV can escape AsyncTask. INVARIANT(§6.10)
             image.setExecutor { task ->
                 tileExecutor.execute {
                     try {

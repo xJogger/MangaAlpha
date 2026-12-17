@@ -669,7 +669,7 @@ class KomgaBridgeImpl {
                     return uid;
                 })
                 .catch(() => {
-                    // Do NOT fall back to 'admin' on transient lookup failure; allow retry.
+                    // Do NOT fall back to 'admin' on transient lookup failure; allow retry. INVARIANT(§6.3)
                     this.userContextPromise = null;
                     return '';
                 });
@@ -697,7 +697,7 @@ class KomgaBridgeImpl {
                 window.location.reload();
             }
         } catch {
-            // Session expired or transient network error; do not flush stale progress
+            // Session expired or transient network error; do not flush stale progress. INVARIANT(§6.3)
         }
     }
 
@@ -916,7 +916,7 @@ class KomgaBridgeImpl {
             }
         } else {
             // A fresh navigation without a referrer (for example a URL pasted into the
-            // address bar) must never inherit the previous tab's stale origin.
+            // address bar) must never inherit the previous tab's stale origin. INVARIANT(§6.3, §6.6)
             try {
                 sessionStorage.removeItem(READER_ENTRY_ORIGIN_KEY);
             } catch {
@@ -1055,7 +1055,7 @@ class KomgaBridgeImpl {
     public writeReaderReturnHint(fallbackSeriesId?: string, syncPending = false): void {
         if (!this.currentUserId || this.identityMismatch) return;
         if (this.incognito) {
-            // Incognito readers must not leak the book, series or page into session storage.
+            // Incognito readers must not leak the book, series or page into session storage. INVARIANT(§6.3)
             try {
                 sessionStorage.removeItem(WEB_READER_RETURN_KEY);
             } catch {
@@ -1194,7 +1194,7 @@ class KomgaBridgeImpl {
         if (!pending) return;
         const pathname = window.location?.pathname || '';
         // The traversal only consumed in-document #hash entries and never left the
-        // reader. Drop the pending state and replace straight to the shelf instead.
+        // reader. Drop the pending state and replace straight to the shelf instead. INVARIANT(§6.6)
         if (pathname !== '/reader' && !pathname.startsWith('/reader/')) return;
         if (pending.timer) clearTimeout(pending.timer);
         this.pendingExit = null;
@@ -1793,7 +1793,7 @@ class KomgaBridgeImpl {
         user: Promise<string>,
     ): Promise<void> {
         // Defer non-first-paint neighbor lookups until /pages settles so opening a
-        // volume never contends with the page index or initial image on HTTP/1.1.
+        // volume never contends with the page index or initial image on HTTP/1.1. INVARIANT(§6.3)
         await pages.catch(() => undefined);
         if (this.identityMismatch || this.bundles.get(seededBundle.mangaId) !== seededBundle) {
             return;

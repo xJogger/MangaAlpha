@@ -165,6 +165,7 @@ export const MANGA_FILTER_LIMITS = {
  * Hard pixel budgets for every baked page, including the color-only path used
  * when anti-moire is disabled. A 1200x60000 strip must never allocate a
  * 1200x60000 RGBA buffer even if no resampling pass runs.
+ * INVARIANT(§6.7)
  */
 export const MAX_TARGET_DIMENSION = 8192;
 export const MAX_TARGET_PIXELS = 32_000_000;
@@ -720,6 +721,7 @@ function basicValue(entry: unknown): number {
 /**
  * Stable cache-key fragment. `rgba` is deliberately excluded because it is a
  * DOM overlay, not part of the baked pixels. Disabled stages never contribute.
+ * INVARIANT(§6.7)
  */
 export function getMangaFilterSignature(customFilter: ReaderMangaFilter | ReaderCustomFilterLike): string {
     const holder = asRecord(customFilter);

@@ -30,7 +30,7 @@ internal enum class DownsampleFilter(val label: String, val nativeCode: Int) {
 }
 
 internal object PageResampler {
-    // Leave room for two concurrent decodes, rotation, SSIV tiles and the display bitmap.
+    // Leave room for two concurrent decodes, rotation, SSIV tiles and the display bitmap. INVARIANT(§6.10)
     const val MAX_SOURCE_PIXELS = 6L * 1024 * 1024
     private const val MAX_TARGET_PIXELS = 4L * 1024 * 1024
     const val MAX_TARGET_PIXELS_MODERN = 6_000_000L

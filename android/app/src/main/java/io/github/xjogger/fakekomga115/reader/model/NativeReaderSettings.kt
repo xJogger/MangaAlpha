@@ -88,7 +88,7 @@ internal data class ReaderConfigSnapshot(
     val useWebReader: Boolean = false,
 )
 
-/** Keep writes serialized across reader windows. */
+/** Keep writes serialized across reader windows. INVARIANT(§6.5) */
 internal object ReaderWrites {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val progress = Mutex()

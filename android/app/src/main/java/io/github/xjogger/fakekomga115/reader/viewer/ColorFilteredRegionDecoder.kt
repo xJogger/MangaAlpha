@@ -43,6 +43,8 @@ internal class ColorFilteredRegionDecoder(
     override fun recycle() = delegate.recycle()
 
     companion object {
+        // Reflects 5 private SSIV fields (decoder/decoderLock/tileMap/Tile.bitmap/Tile.loading);
+        // tightly coupled to proguard-rules.pro `-keep class com.davemorrissey.labs.subscaleview.** { *; }`. INVARIANT(§6.10)
         private val decoderField: Field? by lazy {
             runCatching {
                 SubsamplingScaleImageView::class.java.getDeclaredField("decoder").apply {
@@ -135,7 +137,7 @@ internal class ColorFilteredRegionDecoder(
         /**
          * Recycles cached non-loading tiles in [view]'s `tileMap` and resets `tileMap = null`
          * so the next `onDraw` re-initializes tiles through the installed [ColorFilteredRegionDecoder]
-         * while preserving current zoom scale and pan center.
+         * while preserving current zoom scale and pan center. INVARIANT(§6.10)
          */
         fun invalidateTiles(view: SubsamplingScaleImageView): Boolean {
             val mapField = tileMapField ?: return false

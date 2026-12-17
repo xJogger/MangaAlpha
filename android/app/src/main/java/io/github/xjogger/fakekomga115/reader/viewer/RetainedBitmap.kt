@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Bits 1..30 (step `+2`): count of active reader leases.
  *
  * [bitmap] is recycled exactly once when both `releasedByOwner == true` and all active
- * reader leases have been released. All reader accesses strictly happen-before [Bitmap.recycle].
+ * reader leases have been released. All reader accesses strictly happen-before [Bitmap.recycle]. INVARIANT(§6.11)
  */
 internal class RetainedBitmap internal constructor(
     private val bitmap: Bitmap,

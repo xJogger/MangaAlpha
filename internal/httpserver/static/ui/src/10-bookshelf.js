@@ -511,7 +511,7 @@
     // so variants like `Random` or `random,desc` also use `ORDER BY RANDOM()`.
     // Such sorts reshuffle on every request, so appending pages would silently
     // drop works that were never sampled while the footer still claimed
-    // "loaded everything". Random roaming stays on plain pagination.
+    // "loaded everything". Random roaming stays on plain pagination. (INVARIANT(§6.1))
     const isRandomSort = sort.trim().toLowerCase().includes('random');
     const infiniteEnabled = Boolean(displayPref('shelfInfiniteScroll'));
     const infinite = infiniteEnabled && !isRandomSort;
@@ -537,12 +537,12 @@
     if (!silent) {
       // Cards already in the DOM were rendered for one specific account. A sibling
       // tab can switch users, so reuse them only for that same user and fall back
-      // to the skeleton otherwise — never hand another account's titles over.
+      // to the skeleton otherwise — never hand another account's titles over. (INVARIANT(§6.1))
       const oldList = document.getElementById('library-cards');
       const staleList = document.getElementById('library-updating');
       const cardsOwner = oldList?.getAttribute('data-user-id') ?? staleList?.getAttribute('data-user-id') ?? null;
       // Fail closed on an empty userId: an old `data-user-id=""` grid is not a
-      // safe preview for any account.
+      // safe preview for any account. (INVARIANT(§6.1))
       const currentCards = Boolean(shelfUserId) && cardsOwner === shelfUserId
         ? (oldList?.innerHTML || staleList?.innerHTML || '')
         : '';
@@ -1130,7 +1130,7 @@
         const stopObserver = () => {
           if (!observer) return;
           // Only clear the shared reference if it is still ours: a delayed
-          // callback from an old route must not blank the new route's observer.
+          // callback from an old route must not blank the new route's observer. (INVARIANT(§6.2))
           if (state.shelfObserver === observer) state.shelfObserver = null;
           try { observer.disconnect(); } catch (_) {}
           observer = null;

@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
  * app version numbers (e.g. {@code 14.0.x}/{@code 15.0.x}) while shipping modern Chromium 99-114+
  * engines. Always extract {@code Chrome/<major>.} from the WebView User-Agent first, only falling
  * back to {@code versionName} for known stock Google/AOSP Chromium packages, and fail-open
- * ({@link #UNKNOWN_CHROMIUM_MAJOR}) when uncertain.
+ * ({@link #UNKNOWN_CHROMIUM_MAJOR}) when uncertain. INVARIANT(§6.1)
  */
 public final class WebViewCompat {
     public static final int UNKNOWN_CHROMIUM_MAJOR = -1;
@@ -105,7 +105,7 @@ public final class WebViewCompat {
 
     /**
      * Detects Chromium major version without creating a WebView instance. Never initializes the
-     * WebView provider when {@link WebView#getCurrentWebViewPackage()} returns {@code null}.
+     * WebView provider when {@link WebView#getCurrentWebViewPackage()} returns {@code null}. INVARIANT(§6.1)
      */
     public static int detectChromiumMajor(Context context) {
         PackageInfo pkg = safeCurrentWebViewPackage();

@@ -22,7 +22,7 @@ import kotlin.concurrent.write
  * [clearOrigin], or [clearAll].
  *
  * If [init] has not been called (e.g. pure JVM unit tests), the store degrades
- * gracefully to an in-memory map without throwing.
+ * gracefully to an in-memory map without throwing. INVARIANT(§6.12)
  */
 object PlatformCookieStore {
     private const val PREFS_NAME = "eink_cookie_store"

@@ -227,7 +227,7 @@
 
   // Tear down both the infinite-scroll observer and any in-flight shelf request.
   // Called on every route change so a stale page response can never render over
-  // the new view (and can never trigger a global 401 redirect after navigation).
+  // the new view (and can never trigger a global 401 redirect after navigation). (INVARIANT(§6.2))
   function teardownShelfObserver() {
     state.shelfResizeCleanup?.();
     state.shelfResizeCleanup = null;
@@ -926,7 +926,7 @@
     if (opts.signal) fetchOpts.signal = opts.signal;
     const resp = await fetch(url, fetchOpts);
     // A stale shelf request may abort while the response is already in flight;
-    // never let its body reach a route change or the caller's render path.
+    // never let its body reach a route change or the caller's render path. (INVARIANT(§6.2))
     throwIfAborted();
     if (resp.status === 409) {
       let errData = {};
@@ -1759,7 +1759,7 @@
       const raw = (sp.get(def.key) || '').trim();
       if (!raw) continue;
       // Own-property lookup only: values such as `constructor`/`toString` must
-      // render as the raw filter value, never as inherited function source.
+      // render as the raw filter value, never as inherited function source. (INVARIANT(§6.1))
       const text = def.values && Object.prototype.hasOwnProperty.call(def.values, raw)
         ? def.values[raw]
         : raw;

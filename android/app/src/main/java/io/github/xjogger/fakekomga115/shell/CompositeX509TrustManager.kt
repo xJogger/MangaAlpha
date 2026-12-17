@@ -35,7 +35,7 @@ import javax.net.ssl.X509TrustManager
  * 2. Bundled official Let's Encrypt ISRG Root X1 & X2 (trimming expired `DST Root CA X3`
  *    cross-signed tail certificates so Android 6.0 PKIX does not reject valid LE chains).
  * 3. Optional per-origin TOFU leaf SHA-256 pinning (ONLY when [allowTofu] is true;
- *    strictly disabled for [ServerHttp.publicHttpsClient]).
+ *    strictly disabled for [ServerHttp.publicHttpsClient]). INVARIANT(§6.12)
  */
 class CompositeX509TrustManager internal constructor(
     private val systemTrustManager: X509TrustManager,

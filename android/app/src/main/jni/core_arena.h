@@ -173,7 +173,7 @@ inline T clampVal(T v, T lo, T hi) noexcept {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// NaN-safe float clamp (returns lo if v is NaN).
+// NaN-safe float clamp (returns lo if v is NaN). INVARIANT(§6.9, §6.10)
 inline float clampF(float v, float lo, float hi) noexcept {
     if (!(v >= lo)) return lo;
     if (v > hi) return hi;

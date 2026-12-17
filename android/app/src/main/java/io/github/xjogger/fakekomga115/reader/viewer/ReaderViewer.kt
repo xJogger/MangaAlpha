@@ -70,7 +70,7 @@ internal data class ViewerStripTileSlice(
     val bitmapEffectiveTop: Float,
     val bitmapEffectiveBottom: Float,
     val retained: RetainedBitmap,
-    /** `true` when API 26-32 color LUT was already baked into this tile (must NOT feed uncolored guide/UNet). */
+    /** `true` when API 26-32 color LUT was already baked into this tile (must NOT feed uncolored guide/UNet). INVARIANT(§6.11) */
     val isColored: Boolean = false,
 )
 

@@ -383,9 +383,15 @@ class AndroidInvariantsGateTest {
         val predictBody = jniCode.substring(predictFnStart, cutoutFnStart)
         val sampleCancelGenIdx = predictBody.indexOf("expectedCancelGen = __atomic_load_n(&gMicroUNetCancelGen, __ATOMIC_ACQUIRE)")
         val firstMutexLockIdx = predictBody.indexOf("pthread_mutex_lock(&gMicroUNetMutex)")
+        val unlockIdx = predictBody.indexOf("locked.unlock()")
+        val lastUnlockIdx = predictBody.lastIndexOf("locked.unlock()")
         assertTrue(
             "predictBubbleMaskNative must sample expectedCancelGen with __ATOMIC_ACQUIRE strictly BEFORE acquiring gMicroUNetMutex (3A-P2-2)",
             sampleCancelGenIdx >= 0 && firstMutexLockIdx > sampleCancelGenIdx,
+        )
+        assertTrue(
+            "predictBubbleMaskNative must release AndroidBitmap_lockPixels via locked.unlock() strictly BEFORE acquiring gMicroUNetMutex (§6.11)",
+            unlockIdx >= 0 && firstMutexLockIdx > unlockIdx && firstMutexLockIdx > lastUnlockIdx,
         )
 
         // 5c. Track B3F-P2-2 / v4.4.3 / v4.5.0 JNI physical-page *Clipped API boundary gate
@@ -459,6 +465,36 @@ class AndroidInvariantsGateTest {
         assertTrue(
             "onPageChanged() must synchronously release JNI MicroUNet arena (3A-P2-3 / §6.11)",
             onPageChangedMatch!!.groupValues[1].contains("BubbleDetectorNative.releaseMicroUNetArena()"),
+        )
+        val tripBreakerBody = extractBalancedBlockAfter(coordCode, "fun tripCircuitBreaker(")
+        assertTrue(
+            "tripCircuitBreaker() must synchronously release JNI MicroUNet arena (§6.11)",
+            tripBreakerBody.contains("BubbleDetectorNative.releaseMicroUNetArena()"),
+        )
+
+        // 5d. ProGuard SSIV keep rule (ColorFilteredRegionDecoder 5-field reflection) & PagerViewer SSIV TilesInitTask OOM/LinkageError guard (§6.10).
+        val proguardFile = File(androidRoot, "app/proguard-rules.pro")
+        assertTrue("Missing proguard-rules.pro", proguardFile.isFile)
+        val proguardText = proguardFile.readText(Charsets.UTF_8)
+        assertTrue(
+            "proguard-rules.pro must retain -keep class com.davemorrissey.labs.subscaleview.** { *; } for ColorFilteredRegionDecoder reflection",
+            proguardText.contains("-keep class com.davemorrissey.labs.subscaleview.** { *; }"),
+        )
+
+        val pagerViewerFile = File(
+            androidRoot,
+            "app/src/main/java/io/github/xjogger/fakekomga115/reader/viewer/PagerViewer.kt",
+        )
+        assertTrue("Missing PagerViewer.kt", pagerViewerFile.isFile)
+        val pagerViewerCode = stripCLikeComments(pagerViewerFile.readText(Charsets.UTF_8))
+        val setExecutorBlock = extractBalancedBlockAfter(pagerViewerCode, ".setExecutor")
+        assertTrue(
+            "PagerViewer.kt .setExecutor must catch OutOfMemoryError to prevent SSIV TilesInitTask OOM crash (§6.10)",
+            setExecutorBlock.contains("OutOfMemoryError"),
+        )
+        assertTrue(
+            "PagerViewer.kt .setExecutor must catch LinkageError to prevent SSIV native decoder crash (§6.10)",
+            setExecutorBlock.contains("LinkageError"),
         )
 
         // 6. NaturalBubbleStickerOverlay dual-layer anti-halo gate: shadowBitmap Image MUST NOT attach agslImageModifier!
@@ -861,6 +897,26 @@ class AndroidInvariantsGateTest {
     private fun stripCLikeComments(src: String): String = src
         .replace(Regex("""/\*[\s\S]*?\*/"""), "")
         .replace(Regex("""//[^\n]*"""), "")
+
+    private fun extractBalancedBlockAfter(src: String, anchor: String): String {
+        val anchorIdx = src.indexOf(anchor)
+        assertTrue("Missing anchor '$anchor'", anchorIdx >= 0)
+        val openBrace = src.indexOf('{', anchorIdx + anchor.length)
+        assertTrue("Missing '{' after anchor '$anchor'", openBrace >= 0)
+        var depth = 0
+        for (i in openBrace until src.length) {
+            when (src[i]) {
+                '{' -> depth += 1
+                '}' -> {
+                    depth -= 1
+                    if (depth == 0) {
+                        return src.substring(openBrace, i + 1)
+                    }
+                }
+            }
+        }
+        error("Unbalanced braces after anchor '$anchor'")
+    }
 
     private fun locateAndroidDir(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

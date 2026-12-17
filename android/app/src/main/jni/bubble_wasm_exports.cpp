@@ -11,7 +11,7 @@
 //
 // Compiled via `scripts/build-bubble-wasm.sh` into `web/reader/public/models/bubble_core.wasm`.
 // NEVER listed in `android/app/src/main/jni/Android.mk` (keeps Android libmangaresample.so
-// strictly at its 6 explicit .cpp sources).
+// strictly at its 6 explicit .cpp sources). INVARIANT(§6.9, §6.10)
 
 #if defined(__clang__)
 #pragma clang fp contract(off)

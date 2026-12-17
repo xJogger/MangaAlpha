@@ -184,7 +184,7 @@ internal fun NaturalBubbleStickerOverlay(
 
                 // Layer 1 (Bottom): Independent pure-black contour drop-shadow (color mode ONLY).
                 // CRITICAL: NEVER attach `agslImageModifier` to `shadowBitmap` so AGSL invert shaders
-                // cannot turn the black shadow into a white halo!
+                // cannot turn the black shadow into a white halo! INVARIANT(§6.11)
                 if (shadowBitmap != null) {
                     val shadowImageBitmap = remember(shadowBitmap) { shadowBitmap.asImageBitmap() }
                     Image(

@@ -118,7 +118,7 @@ const unfilteredDecodeCache = new Map<string, UnfilteredDecodeEntry>();
 let bubbleMagnifierEnabledState = false;
 const bubbleEnabledListeners = new Set<(enabled: boolean) => void>();
 
-// Runtime session circuit breaker (trips on WASM load failure, OOM, or 2 consecutive sticker timeouts > 6000ms).
+// Runtime session circuit breaker (trips on WASM load failure, OOM, or 2 consecutive sticker timeouts > 6000ms). INVARIANT(§6.9)
 let sessionCircuitBroken = false;
 let sessionCircuitReason = '';
 let consecutiveStickerTimeouts = 0;
@@ -2378,6 +2378,7 @@ export function canAttemptSecondR6Hop(aspect: number): boolean {
  * the previous hop's clean single bubble) whenever effective mask area balloons past
  * `2.35x` (broken-outline bleed into adjacent bubble / gutter) or the tight box swallows
  * more than half a panel (`w > 0.62 * pageWidth && h > 0.42 * pageHeight`).
+ * INVARIANT(§6.9)
  */
 export function shouldAcceptR6ExpandedHop(
     prevEffArea: number | null,
