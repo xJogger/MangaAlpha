@@ -894,27 +894,343 @@ class AndroidInvariantsGateTest {
         return out
     }
 
-    private fun stripCLikeComments(src: String): String = src
-        .replace(Regex("""/\*[\s\S]*?\*/"""), "")
-        .replace(Regex("""//[^\n]*"""), "")
+    @Test
+    fun commentStripperAndBalancedBlockLexerHandlesStringsUrlsAndBraces() {
+        val sample = """
+            // top-level line comment with { unmatched brace
+            /* block comment
+               with } unmatched brace and "fake string */
+            fun tripCircuitBreaker(reason: String) {
+                val url = "https://example.com/path // not a comment { }"
+                val escaped = "quote \" // still string }"
+                val raw = ${"\"\"\""}https://raw.example.com // keep
+            /* also keep } */
+            ${"\"\"\""}
+                val ch = '}'
+                val interp = "prefix ${"$"}{fmt("https://a.b // }")} // tail"
+                // real trailing comment with }
+                if (reason.isNotEmpty()) {
+                    BubbleDetectorNative.releaseMicroUNetArena()
+                }
+            }
+            fun after() {}
+        """.trimIndent()
+
+        val stripped = stripCLikeComments(sample)
+        assertTrue("double-quoted URL with // must survive stripping", stripped.contains("https://example.com/path // not a comment { }"))
+        assertTrue("escaped quote string with // must survive stripping", stripped.contains("""quote \" // still string }"""))
+        assertTrue("triple-quoted raw string with // and /* */ must survive stripping", stripped.contains("https://raw.example.com // keep") && stripped.contains("/* also keep } */"))
+        assertTrue("char literal must survive stripping", stripped.contains("val ch = '}'"))
+        assertTrue("interpolated string with nested string URL must survive stripping", stripped.contains("https://a.b // }"))
+        assertFalse("real line comment must be stripped", stripped.contains("real trailing comment"))
+        assertFalse("real block comment must be stripped", stripped.contains("fake string"))
+
+        val extracted = extractBalancedBlockAfter(sample, "fun tripCircuitBreaker(")
+        assertTrue("extracted block must include releaseMicroUNetArena()", extracted.contains("BubbleDetectorNative.releaseMicroUNetArena()"))
+        assertTrue("extracted block must preserve URL string inside body", extracted.contains("https://example.com/path // not a comment { }"))
+        assertFalse("extracted block must stop before fun after()", extracted.contains("fun after()"))
+
+        val cppSample = """
+            const char* a = "https://example.com // keep";
+            const char* b = u8R"(// keep raw { })";
+            int n = 1'000; // strip me
+            void f() { const char* log = "{}"; return; }
+        """.trimIndent()
+        val cppStripped = stripCLikeComments(cppSample)
+        assertTrue("C++ raw string with // must survive stripping", cppStripped.contains("// keep raw { }"))
+        assertTrue("C++14 digit separator must not break comment stripping", cppStripped.contains("int n = 1'000;") && !cppStripped.contains("strip me"))
+        val cppBody = extractBalancedBlockAfter(cppSample, "void f()")
+        assertTrue("C++ balanced block must not close early on \"{}\" string literal", cppBody.contains("return;"))
+    }
+
+    private data class InterpFrame(val triple: Boolean, var braceDepth: Int)
+
+    private fun isHexDigit(c: Char): Boolean =
+        (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
+
+    private fun isIdentPart(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_' || c == '$'
+
+    private fun isCppDigitSeparator(src: String, quoteIdx: Int): Boolean {
+        if (quoteIdx <= 0 || quoteIdx + 1 >= src.length) return false
+        if (!isHexDigit(src[quoteIdx - 1]) || !isHexDigit(src[quoteIdx + 1])) return false
+        var j = quoteIdx - 1
+        while (j > 0 && (isIdentPart(src[j - 1]) || src[j - 1] == '\'')) {
+            j--
+        }
+        return src[j] in '0'..'9'
+    }
+
+    private fun tryConsumeCppRawString(src: String, start: Int, out: StringBuilder?): Int {
+        // Called when src[start] == 'R' && start + 1 < src.length && src[start + 1] == '"'.
+        val n = src.length
+        if (start > 0 && isIdentPart(src[start - 1])) {
+            val prefixOk = when {
+                start >= 2 && src[start - 2] == 'u' && src[start - 1] == '8' &&
+                    (start == 2 || !isIdentPart(src[start - 3])) -> true
+                (src[start - 1] == 'u' || src[start - 1] == 'U' || src[start - 1] == 'L') &&
+                    (start == 1 || !isIdentPart(src[start - 2])) -> true
+                else -> false
+            }
+            if (!prefixOk) return -1
+        }
+        var j = start + 2
+        val delimStart = j
+        while (j < n && src[j] != '(') {
+            val c = src[j]
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ')' || c == '\\' || j - delimStart > 16) {
+                return -1
+            }
+            j++
+        }
+        if (j >= n || src[j] != '(') return -1
+        val closing = ")" + src.substring(delimStart, j) + "\""
+        var k = j + 1
+        while (k < n) {
+            if (src.startsWith(closing, k)) {
+                val end = k + closing.length
+                out?.append(src, start, end)
+                return end
+            }
+            k++
+        }
+        out?.append(src, start, n)
+        return n
+    }
+
+    private fun scanStringBody(
+        src: String,
+        startIdx: Int,
+        triple: Boolean,
+        interpStack: ArrayDeque<InterpFrame>,
+        out: StringBuilder?,
+    ): Int {
+        val n = src.length
+        var i = startIdx
+        while (i < n) {
+            val ch = src[i]
+            if (!triple && ch == '\\') {
+                out?.append(ch)
+                i++
+                if (i < n) {
+                    out?.append(src[i])
+                    i++
+                }
+                continue
+            }
+            if (ch == '$' && i + 1 < n && src[i + 1] == '{') {
+                out?.append("\${")
+                i += 2
+                interpStack.addLast(InterpFrame(triple = triple, braceDepth = 1))
+                return i
+            }
+            if (triple) {
+                if (ch == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                    while (i + 3 < n && src[i + 3] == '"') {
+                        out?.append(src[i])
+                        i++
+                    }
+                    out?.append("\"\"\"")
+                    return i + 3
+                }
+                out?.append(ch)
+                i++
+            } else {
+                out?.append(ch)
+                i++
+                if (ch == '"' || ch == '\n') {
+                    return i
+                }
+            }
+        }
+        return i
+    }
+
+    private fun stripCLikeComments(src: String): String {
+        val n = src.length
+        val out = StringBuilder(n)
+        val interpStack = ArrayDeque<InterpFrame>()
+        var i = 0
+        while (i < n) {
+            val ch = src[i]
+            // Line comment // ... (preserve trailing newline)
+            if (ch == '/' && i + 1 < n && src[i + 1] == '/') {
+                i += 2
+                while (i < n && src[i] != '\n') {
+                    i++
+                }
+                continue
+            }
+            // Block comment /* ... */ (preserve embedded newlines)
+            if (ch == '/' && i + 1 < n && src[i + 1] == '*') {
+                i += 2
+                while (i < n) {
+                    if (src[i] == '*' && i + 1 < n && src[i + 1] == '/') {
+                        i += 2
+                        break
+                    }
+                    if (src[i] == '\n') {
+                        out.append('\n')
+                    }
+                    i++
+                }
+                continue
+            }
+            // C++ raw string R"delim(...)delim" (with optional u8/u/U/L prefix)
+            if (ch == 'R' && i + 1 < n && src[i + 1] == '"') {
+                val next = tryConsumeCppRawString(src, i, out)
+                if (next >= 0) {
+                    i = next
+                    continue
+                }
+            }
+            // Kotlin triple-quoted raw string """..."""
+            if (ch == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                out.append("\"\"\"")
+                i = scanStringBody(src, i + 3, triple = true, interpStack = interpStack, out = out)
+                continue
+            }
+            // Double-quoted string literal "..."
+            if (ch == '"') {
+                out.append('"')
+                i = scanStringBody(src, i + 1, triple = false, interpStack = interpStack, out = out)
+                continue
+            }
+            // Single-quoted char literal '...' (skipping C++14 digit separators such as 1'000)
+            if (ch == '\'') {
+                out.append('\'')
+                if (isCppDigitSeparator(src, i)) {
+                    i++
+                    continue
+                }
+                i++
+                while (i < n) {
+                    val c = src[i]
+                    out.append(c)
+                    i++
+                    if (c == '\\' && i < n) {
+                        out.append(src[i])
+                        i++
+                    } else if (c == '\'' || c == '\n') {
+                        break
+                    }
+                }
+                continue
+            }
+            // Kotlin string template interpolation braces ${ ... }
+            if (ch == '{' && interpStack.isNotEmpty()) {
+                interpStack.last().braceDepth += 1
+                out.append(ch)
+                i++
+                continue
+            }
+            if (ch == '}' && interpStack.isNotEmpty()) {
+                out.append(ch)
+                i++
+                val top = interpStack.last()
+                top.braceDepth -= 1
+                if (top.braceDepth == 0) {
+                    interpStack.removeLast()
+                    i = scanStringBody(src, i, triple = top.triple, interpStack = interpStack, out = out)
+                }
+                continue
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
+    }
 
     private fun extractBalancedBlockAfter(src: String, anchor: String): String {
         val anchorIdx = src.indexOf(anchor)
         assertTrue("Missing anchor '$anchor'", anchorIdx >= 0)
-        val openBrace = src.indexOf('{', anchorIdx + anchor.length)
-        assertTrue("Missing '{' after anchor '$anchor'", openBrace >= 0)
+        val n = src.length
+        val interpStack = ArrayDeque<InterpFrame>()
+        var openBrace = -1
         var depth = 0
-        for (i in openBrace until src.length) {
-            when (src[i]) {
-                '{' -> depth += 1
-                '}' -> {
-                    depth -= 1
-                    if (depth == 0) {
-                        return src.substring(openBrace, i + 1)
+        var i = anchorIdx + anchor.length
+        while (i < n) {
+            val ch = src[i]
+            if (ch == '/' && i + 1 < n && src[i + 1] == '/') {
+                i += 2
+                while (i < n && src[i] != '\n') i++
+                continue
+            }
+            if (ch == '/' && i + 1 < n && src[i + 1] == '*') {
+                i += 2
+                while (i < n) {
+                    if (src[i] == '*' && i + 1 < n && src[i + 1] == '/') {
+                        i += 2
+                        break
                     }
+                    i++
+                }
+                continue
+            }
+            if (ch == 'R' && i + 1 < n && src[i + 1] == '"') {
+                val next = tryConsumeCppRawString(src, i, null)
+                if (next >= 0) {
+                    i = next
+                    continue
                 }
             }
+            if (ch == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                i = scanStringBody(src, i + 3, triple = true, interpStack = interpStack, out = null)
+                continue
+            }
+            if (ch == '"') {
+                i = scanStringBody(src, i + 1, triple = false, interpStack = interpStack, out = null)
+                continue
+            }
+            if (ch == '\'') {
+                if (isCppDigitSeparator(src, i)) {
+                    i++
+                    continue
+                }
+                i++
+                while (i < n) {
+                    val c = src[i]
+                    i++
+                    if (c == '\\' && i < n) {
+                        i++
+                    } else if (c == '\'' || c == '\n') {
+                        break
+                    }
+                }
+                continue
+            }
+            if (ch == '{') {
+                if (interpStack.isNotEmpty()) {
+                    interpStack.last().braceDepth += 1
+                } else {
+                    if (openBrace < 0) openBrace = i
+                    depth += 1
+                }
+                i++
+                continue
+            }
+            if (ch == '}') {
+                i++
+                if (interpStack.isNotEmpty()) {
+                    val top = interpStack.last()
+                    top.braceDepth -= 1
+                    if (top.braceDepth == 0) {
+                        interpStack.removeLast()
+                        i = scanStringBody(src, i, triple = top.triple, interpStack = interpStack, out = null)
+                    }
+                    continue
+                }
+                if (openBrace >= 0) {
+                    depth -= 1
+                    if (depth == 0) {
+                        return src.substring(openBrace, i)
+                    }
+                }
+                continue
+            }
+            i++
         }
+        assertTrue("Missing '{' after anchor '$anchor'", openBrace >= 0)
         error("Unbalanced braces after anchor '$anchor'")
     }
 

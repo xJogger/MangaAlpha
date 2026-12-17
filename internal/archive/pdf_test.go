@@ -12,10 +12,13 @@ import (
 	"image/jpeg"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+	"weak"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
@@ -1089,9 +1092,9 @@ func (pdfDiagReaderAtCloser) Close() error { return nil }
 
 type trackingReturnedPDFReaderAt struct {
 	r                *bytes.Reader
-	returned         atomic.Bool
-	readsBefore      atomic.Int64
-	readsAfterReturn atomic.Int64
+	returned         *atomic.Bool
+	readsBefore      *atomic.Int64
+	readsAfterReturn *atomic.Int64
 }
 
 func (tr *trackingReturnedPDFReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -1101,6 +1104,38 @@ func (tr *trackingReturnedPDFReaderAt) ReadAt(p []byte, off int64) (int, error) 
 		tr.readsBefore.Add(1)
 	}
 	return tr.r.ReadAt(p, off)
+}
+
+//go:noinline
+func renderTrackedPDFOnce(
+	ctx context.Context,
+	renderer *pdfRenderer,
+	rawPDF []byte,
+	returned *atomic.Bool,
+	readsBefore *atomic.Int64,
+	readsAfterReturn *atomic.Int64,
+) ([]byte, weak.Pointer[trackingReturnedPDFReaderAt], <-chan struct{}, error) {
+	tr := &trackingReturnedPDFReaderAt{
+		r:                bytes.NewReader(rawPDF),
+		returned:         returned,
+		readsBefore:      readsBefore,
+		readsAfterReturn: readsAfterReturn,
+	}
+	collected := make(chan struct{})
+	runtime.AddCleanup(tr, func(ch chan struct{}) {
+		close(ch)
+	}, collected)
+	wp := weak.Make(tr)
+
+	reader := &pdfReader{
+		ctx:       ctx,
+		source:    tr,
+		size:      int64(len(rawPDF)),
+		remaining: pdfParseBudget,
+	}
+	imgBytes, err := renderer.render(reader, 1)
+	returned.Store(true)
+	return imgBytes, wp, collected, err
 }
 
 func TestPDFRenderReleasesRequestReaderAtBeforeReturn(t *testing.T) {
@@ -1117,24 +1152,24 @@ func TestPDFRenderReleasesRequestReaderAtBeforeReturn(t *testing.T) {
 	pdfTwo := buildPDF("0 0 1 rg 10 10 40 40 re f")
 
 	// Force a single pooled WASM worker so the follow-up render deterministically reuses the same worker instance.
+	// Keep renderer open across the GC reachability assertion so any leaked FileReaders reference fails the test.
 	renderer := newPDFRenderer()
 	renderer.workers = 1
 	defer renderer.close()
 
-	tr1 := &trackingReturnedPDFReaderAt{r: bytes.NewReader(pdfOne)}
-	reader1 := &pdfReader{
-		ctx:       t.Context(),
-		source:    tr1,
-		size:      int64(len(pdfOne)),
-		remaining: pdfParseBudget,
-	}
-	img1Bytes, err := renderer.render(reader1, 1)
+	var (
+		returned         atomic.Bool
+		readsBefore      atomic.Int64
+		readsAfterReturn atomic.Int64
+	)
+
+	img1Bytes, tr1Weak, tr1Collected, err := renderTrackedPDFOnce(
+		t.Context(), renderer, pdfOne, &returned, &readsBefore, &readsAfterReturn,
+	)
 	if err != nil {
 		t.Fatalf("first PDF render failed: %v", err)
 	}
-	tr1.returned.Store(true)
-
-	if tr1.readsBefore.Load() == 0 {
+	if readsBefore.Load() == 0 {
 		t.Fatal("expected PDFium to read bytes from first ReaderAt during render")
 	}
 	decoded1, err := jpeg.Decode(bytes.NewReader(img1Bytes))
@@ -1142,7 +1177,38 @@ func TestPDFRenderReleasesRequestReaderAtBeforeReturn(t *testing.T) {
 		t.Fatalf("first render did not return a valid JPEG: bounds=%v err=%v", decoded1, err)
 	}
 
-	// Render a second distinct PDF twice on the reused WASM worker and close the pool.
+	// While renderer is still open and before any subsequent render, tr1 must become unreachable
+	// and be reclaimed by GC (proving FPDF_CloseDocument released go-pdfium's FileReaders refs).
+	deadline := time.Now().Add(3 * time.Second)
+	weakCleared := false
+	cleanupDone := false
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		runtime.Gosched()
+		if !weakCleared && tr1Weak.Value() == nil {
+			weakCleared = true
+		}
+		if !cleanupDone {
+			select {
+			case <-tr1Collected:
+				cleanupDone = true
+			default:
+			}
+		}
+		if weakCleared && cleanupDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if renderer.pool == nil {
+		t.Fatal("expected PDFium renderer pool to remain open during GC release assertion")
+	}
+	if !weakCleared || !cleanupDone {
+		t.Fatalf("PDFium worker retained strong reference to request ReaderAt while renderer stayed open (weakCleared=%v, cleanupDone=%v)",
+			weakCleared, cleanupDone)
+	}
+
+	// Render a second distinct PDF twice on the still-open reused WASM worker.
 	for i := range 2 {
 		reader2 := &pdfReader{
 			ctx:       t.Context(),
@@ -1158,9 +1224,9 @@ func TestPDFRenderReleasesRequestReaderAtBeforeReturn(t *testing.T) {
 			t.Fatalf("follow-up render #%d invalid JPEG: %v", i+1, err)
 		}
 	}
-	renderer.close()
 
-	if after := tr1.readsAfterReturn.Load(); after != 0 {
+	if after := readsAfterReturn.Load(); after != 0 {
 		t.Fatalf("PDFium worker retained request ReaderAt after return: readsAfterReturn=%d, want 0", after)
 	}
+	runtime.KeepAlive(renderer)
 }

@@ -65,7 +65,7 @@
 ### 3.6 纯会话 Cookie 图片/封面私有缓存 `Vary` 严禁输出 `Authorization`（Chrome 160+ 兼容）
 - **契约红线**：Chromium 160+ 将 `Vary: Authorization` 视为强制联网重验证（忽略新鲜期强缓存并使 `only-if-cached` 报 `ERR_CACHE_MISS`）；`writeKomgaPageImage` 与 `writeKomgaCover` 必须统一调用 `writePrivateAuthVary`（`internal/httpserver/komga.go`），在 `principal.Method == "session"` 且请求未携带 `Authorization` 头时仅输出 `Vary: Cookie, X-Auth-Token, X-API-Key, X-FK115-User-Id`，携带 `Authorization` 或 Basic/API Key 鉴权时仍保留 `Authorization`。
 - **易踩坑与破坏面**：外部硬编码含 `Authorization` 的 `Vary` 头会使 Chrome 160+ 浏览器阅读器翻页与书架回看私有磁盘缓存全面失效，直接打爆 `progress.e2e.py` `paged_switch` 与 `series_detail.e2e.py`。
-- **守卫单测**：`TestPageImageCacheHeaders`（`internal/httpserver/low_bandwidth_test.go`）、`TestInvariantPrivateAuthVaryStaticGate`（`internal/httpserver/invariants_gate_test.go`）、`web/reader/progress.e2e.py`（`paged_switch`）、`web/reader/series_detail.e2e.py`。
+- **守卫单测**：`TestKomgaPageUserScopedCache`（`internal/httpserver/low_bandwidth_test.go`）、`TestInvariantPrivateAuthVaryStaticGate`（`internal/httpserver/invariants_gate_test.go`）、`web/reader/progress.e2e.py`（`paged_switch`）、`web/reader/series_detail.e2e.py`。
 
 ### 3.7 `POST /api/v1/books/{bookID}/read-progress/beacon?u=<uid>` 三重锁与跨设备防回滚对账契约
 - **契约红线**：

@@ -2067,3 +2067,177 @@ test('invariant: §6.1/§6.2/§6.3/§6.9/§6.12 userscript hash pairing, SPA api
     'WebViewCompat getCurrentWebViewPackage null guard'
   );
 });
+
+test('invariant: B-tree invariants ledger size, section density, bidirectional anti-orphan, heading discipline & AGENTS.md links (Go/Node dual gate)', () => {
+  const overviewPath = path.join(REPO_ROOT, 'docs/INVARIANTS.md');
+  const overviewBuf = fs.readFileSync(overviewPath);
+  assert.ok(
+    overviewBuf.length > 0 && overviewBuf.length <= 24000,
+    `docs/INVARIANTS.md size is ${overviewBuf.length} bytes, must be in (0, 24000]`
+  );
+  const overviewText = overviewBuf.toString('utf8').replace(/\r\n/g, '\n');
+
+  const shardsDir = path.join(REPO_ROOT, 'docs/invariants');
+  const shardNameRe = /^\d{2}[a-z]?-[a-z0-9-]+\.md$/;
+  const diskEntries = fs.readdirSync(shardsDir, { withFileTypes: true });
+  const gotShards = [];
+  const diskShardSet = new Set();
+  for (const entry of diskEntries) {
+    assert.equal(entry.isDirectory(), false, `docs/invariants must not contain subdirectory ${entry.name}`);
+    assert.equal(entry.name.endsWith('.md'), true, `docs/invariants must not contain non-.md file ${entry.name}`);
+    assert.match(
+      entry.name,
+      shardNameRe,
+      `docs/invariants/${entry.name} must match B-tree shard naming pattern ^\\d{2}[a-z]?-[a-z0-9-]+\\.md$`
+    );
+    gotShards.push(entry.name);
+    diskShardSet.add(entry.name);
+  }
+  gotShards.sort();
+  assert.ok(gotShards.length >= 7, `docs/invariants shard count = ${gotShards.length}, want >= 7`);
+
+  // Bidirectional anti-orphan check between docs/INVARIANTS.md and docs/invariants/*.md.
+  const linkRe = /invariants\/([A-Za-z0-9._-]+\.md)/g;
+  const linkedShardSet = new Set();
+  let linkMatch;
+  while ((linkMatch = linkRe.exec(overviewText)) !== null) {
+    const name = linkMatch[1];
+    linkedShardSet.add(name);
+    assert.equal(
+      diskShardSet.has(name),
+      true,
+      `docs/INVARIANTS.md links to missing shard invariants/${name}`
+    );
+  }
+  for (const name of gotShards) {
+    assert.equal(
+      linkedShardSet.has(name),
+      true,
+      `orphan shard docs/invariants/${name} is not linked from docs/INVARIANTS.md via invariants/${name}`
+    );
+  }
+
+  // Heading version/wave tag ban and strict ### X.Y section enforcement.
+  const sectionStartRe = /^###\s+(\d+\.\d+)\s+/;
+  const anyH3Re = /^###(?:\s|$)/;
+  const anyH2OrH3Re = /^###?\s+/;
+  const headingForbiddenRe = /\bv\d+\.(?:\d+|x)\b|\b(?:Rev\d*(?:-[A-Za-z0-9]+)+|Pro-[A-Za-z]+-\d+|Wave-[0-9A-Za-z-]+|WP\d+)\b/i;
+
+  overviewText.split('\n').forEach((line, idx) => {
+    assert.equal(
+      sectionStartRe.test(line),
+      false,
+      `docs/INVARIANTS.md:${idx + 1} must not embed numbered invariant section ${JSON.stringify(line)}`
+    );
+    if (anyH2OrH3Re.test(line)) {
+      const m = headingForbiddenRe.exec(line);
+      assert.equal(
+        m,
+        null,
+        `docs/INVARIANTS.md:${idx + 1} heading must not embed version/wave token ${m ? m[0] : ''}: ${line}`
+      );
+    }
+  });
+
+  const sectionOwner = new Map();
+  for (const name of gotShards) {
+    const buf = fs.readFileSync(path.join(shardsDir, name));
+    assert.ok(
+      buf.length > 0 && buf.length <= 40000,
+      `docs/invariants/${name} size is ${buf.length} bytes, must be in (0, 40000]`
+    );
+    const lines = buf.toString('utf8').replace(/\r\n/g, '\n').split('\n');
+    let firstSecIdx = -1;
+    lines.forEach((line, idx) => {
+      if (anyH2OrH3Re.test(line)) {
+        const m = headingForbiddenRe.exec(line);
+        assert.equal(
+          m,
+          null,
+          `docs/invariants/${name}:${idx + 1} heading must not embed version/wave token ${m ? m[0] : ''}: ${line}`
+        );
+      }
+      if (anyH3Re.test(line)) {
+        assert.equal(
+          sectionStartRe.test(line),
+          true,
+          `docs/invariants/${name}:${idx + 1} non-standard ### heading must match ^### \\d+\\.\\d+ : ${line}`
+        );
+        if (firstSecIdx < 0) firstSecIdx = idx;
+      }
+    });
+    assert.ok(firstSecIdx >= 0, `docs/invariants/${name} must define at least one ### X.Y section`);
+    const preambleBytes = Buffer.byteLength(lines.slice(0, firstSecIdx).join('\n') + '\n', 'utf8');
+    assert.ok(
+      preambleBytes <= 8500,
+      `docs/invariants/${name} preamble before first section is ${preambleBytes} bytes, limit is 8500`
+    );
+
+    for (let i = 0; i < lines.length; ) {
+      if (/^##\s+/.test(lines[i])) {
+        let j = i + 1;
+        while (j < lines.length && !anyH2OrH3Re.test(lines[j])) j += 1;
+        const h2Intro = lines.slice(i, j).join('\n') + (j < lines.length ? '\n' : '');
+        const h2Bytes = Buffer.byteLength(h2Intro, 'utf8');
+        assert.ok(
+          h2Bytes <= 8500,
+          `docs/invariants/${name} ## intro block at line ${i + 1} is ${h2Bytes} bytes, limit is 8500`
+        );
+        i = j;
+        continue;
+      }
+      const m = sectionStartRe.exec(lines[i]);
+      if (!m) {
+        i += 1;
+        continue;
+      }
+      const secID = m[1];
+      let j = i + 1;
+      while (j < lines.length && !anyH2OrH3Re.test(lines[j])) j += 1;
+      const secText = lines.slice(i, j).join('\n') + (j < lines.length ? '\n' : '');
+      const secBytes = Buffer.byteLength(secText, 'utf8');
+      assert.ok(
+        secBytes <= 8500,
+        `docs/invariants/${name} section ### ${secID} size is ${secBytes} bytes, limit is 8500`
+      );
+      assert.equal(
+        sectionOwner.has(secID),
+        false,
+        `duplicate invariant section ### ${secID} found in both ${sectionOwner.get(secID)} and ${name}`
+      );
+      sectionOwner.set(secID, name);
+      i = j;
+    }
+  }
+  assert.ok(sectionOwner.size >= 54, `expected >= 54 invariant sections across docs/invariants/*.md, got ${sectionOwner.size}`);
+
+  // Verify root AGENTS.md and all discovered subdirectory AGENTS.md shard links point to real shards on disk.
+  const shardBareNameRe = /\b(\d{2}[a-z]?-[a-z0-9-]+\.md)\b/g;
+  const skipWalkDirs = new Set(['.git', 'node_modules', 'build', 'vendor', 'reader_dist']);
+  const agentsFiles = [];
+  const walkAgents = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!skipWalkDirs.has(entry.name)) walkAgents(full);
+      } else if (entry.isFile() && entry.name === 'AGENTS.md') {
+        agentsFiles.push(path.relative(REPO_ROOT, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  walkAgents(REPO_ROOT);
+  assert.ok(agentsFiles.length >= 8, `expected at least 8 AGENTS.md files checked for shard links, got ${agentsFiles.length}`);
+  for (const rel of agentsFiles.sort()) {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
+    for (const re of [/invariants\/([A-Za-z0-9._-]+\.md)/g, shardBareNameRe]) {
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        assert.equal(
+          diskShardSet.has(m[1]),
+          true,
+          `${rel} references missing invariants shard ${m[1]}`
+        );
+      }
+    }
+  }
+});

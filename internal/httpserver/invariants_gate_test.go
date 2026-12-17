@@ -2136,6 +2136,9 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	}
 
 	// 4. Heading version / temporary wave-tag ban with positive & negative self-tests.
+	sectionStartRe := regexp.MustCompile(`^###\s+(\d+\.\d+)\s+`)
+	anyH3Re := regexp.MustCompile(`^###(?:\s|$)`)
+	anyH2OrH3Re := regexp.MustCompile(`^###?\s+`)
 	headingForbiddenRe := regexp.MustCompile(`(?i)\bv\d+\.(?:\d+|x)\b|\b(?:Rev\d*(?:-[A-Za-z0-9]+)+|Pro-[A-Za-z]+-\d+|Wave-[0-9A-Za-z-]+|WP\d+)\b`)
 	for _, shouldBlock := range []string{
 		"### 1.1 v4.x",
@@ -2164,19 +2167,21 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		}
 	}
 
-	// Also check overview headings for forbidden version/wave tags.
+	// Overview must not accumulate numbered ### X.Y invariant clauses or forbidden version/wave tags.
 	for idx, line := range strings.Split(overviewText, "\n") {
-		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+		if sectionStartRe.MatchString(line) {
+			t.Fatalf("docs/INVARIANTS.md:%d must not embed numbered invariant section %q; place clauses in docs/invariants/*.md", idx+1, line)
+		}
+		if anyH2OrH3Re.MatchString(line) {
 			if match := headingForbiddenRe.FindString(line); match != "" {
 				t.Fatalf("docs/INVARIANTS.md:%d heading must not embed version/wave token %q: %s", idx+1, match, line)
 			}
 		}
 	}
 
-	// 5. Per-shard size (<= 40,000 B), per-section density (<= 8,500 B), global section uniqueness,
-	//    and 54-section anti-deletion one-way ratchet.
-	sectionStartRe := regexp.MustCompile(`^###\s+(\d+\.\d+)\s+`)
-	sectionBoundaryRe := regexp.MustCompile(`^###?\s+`)
+	// 5. Per-shard size (<= 40,000 B), preamble & per-section density (<= 8,500 B),
+	//    strict ### X.Y heading syntax, global section uniqueness, and 54-section ratchet.
+	sectionBoundaryRe := anyH2OrH3Re
 	sectionOwner := make(map[string]string)
 	var shardSummary []string
 	maxSecID := ""
@@ -2195,14 +2200,45 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		shardSummary = append(shardSummary, fmt.Sprintf("%s=%dB", name, len(raw)))
 		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 		lines := strings.Split(text, "\n")
+		firstSecIdx := -1
 		for idx, line := range lines {
-			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+			if anyH2OrH3Re.MatchString(line) {
 				if match := headingForbiddenRe.FindString(line); match != "" {
 					t.Fatalf("docs/invariants/%s:%d heading must not embed version/wave token %q: %s", name, idx+1, match, line)
 				}
 			}
+			if anyH3Re.MatchString(line) {
+				if !sectionStartRe.MatchString(line) {
+					t.Fatalf("docs/invariants/%s:%d non-standard ### heading must match ^### \\d+\\.\\d+ : %s", name, idx+1, line)
+				}
+				if firstSecIdx < 0 {
+					firstSecIdx = idx
+				}
+			}
+		}
+		if firstSecIdx < 0 {
+			t.Fatalf("docs/invariants/%s must define at least one ### X.Y section", name)
+		}
+		preamble := strings.Join(lines[:firstSecIdx], "\n") + "\n"
+		if len(preamble) > 8_500 {
+			t.Fatalf("docs/invariants/%s preamble before first section is %d bytes, limit is 8500", name, len(preamble))
 		}
 		for i := 0; i < len(lines); {
+			if strings.HasPrefix(lines[i], "## ") || strings.HasPrefix(lines[i], "##\t") {
+				j := i + 1
+				for j < len(lines) && !sectionBoundaryRe.MatchString(lines[j]) {
+					j++
+				}
+				h2Intro := strings.Join(lines[i:j], "\n")
+				if j < len(lines) {
+					h2Intro += "\n"
+				}
+				if len(h2Intro) > 8_500 {
+					t.Fatalf("docs/invariants/%s ## intro block at line %d is %d bytes, limit is 8500", name, i+1, len(h2Intro))
+				}
+				i = j
+				continue
+			}
 			m := sectionStartRe.FindStringSubmatch(lines[i])
 			if m == nil {
 				i++
@@ -2250,7 +2286,8 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	t.Logf("docs/INVARIANTS.md=%dB; shards(%d): %s; total sections=%d; largest=§%s (%s, %dB)",
 		len(overviewRaw), len(gotShards), strings.Join(shardSummary, ", "), len(sectionOwner), maxSecID, maxSecShard, maxSecBytes)
 
-	// 6. Root AGENTS.md (<= 150 lines) and all 7 subdirectory AGENTS.md files (<= 55 lines).
+	// 6. Root AGENTS.md (<= 150 lines), all 7 subdirectory AGENTS.md files (<= 55 lines),
+	//    and zero broken invariants shard references across all AGENTS.md files.
 	countLines := func(rel string, maxLines int) {
 		t.Helper()
 		p := filepath.Join(repoRoot, filepath.FromSlash(rel))
@@ -2280,6 +2317,59 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	}
 	for _, rel := range subdirAgents {
 		countLines(rel, 55)
+	}
+
+	shardBareNameRe := regexp.MustCompile(`\b(\d{2}[a-z]?-[a-z0-9-]+\.md)\b`)
+	skipWalkDirs := map[string]bool{
+		".git":         true,
+		"node_modules": true,
+		"build":        true,
+		"vendor":       true,
+		"reader_dist":  true,
+	}
+	agentsFilesChecked := 0
+	if err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if skipWalkDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "AGENTS.md" {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		agentsFilesChecked++
+		for _, m := range linkRe.FindAllStringSubmatch(text, -1) {
+			shard := m[1]
+			if !diskShardSet[shard] {
+				t.Fatalf("%s links to missing shard invariants/%s (not found in docs/invariants/)", relSlash, shard)
+			}
+		}
+		for _, m := range shardBareNameRe.FindAllStringSubmatch(text, -1) {
+			shard := m[1]
+			if !diskShardSet[shard] {
+				t.Fatalf("%s references missing shard %s (not found in docs/invariants/)", relSlash, shard)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk AGENTS.md files: %v", err)
+	}
+	if agentsFilesChecked < len(subdirAgents)+1 {
+		t.Fatalf("expected at least %d AGENTS.md files checked for shard links, got %d", len(subdirAgents)+1, agentsFilesChecked)
 	}
 }
 
@@ -2654,10 +2744,33 @@ func TestInvariantPhase15CrossPackageGates(t *testing.T) {
 }
 
 type sourceCommentBlock struct {
-	startLine int
-	endLine   int
-	isLine    bool
-	text      string
+	startLine  int
+	endLine    int
+	isLine     bool
+	standalone bool
+	text       string
+}
+
+func isStandaloneCommentOffsetBytes(src []byte, offset int) bool {
+	for i := offset - 1; i >= 0 && src[i] != '\n'; i-- {
+		switch src[i] {
+		case ' ', '\t', '\r', '\f', '\v':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isStandaloneCommentOffsetString(src string, offset int) bool {
+	for i := offset - 1; i >= 0 && src[i] != '\n'; i-- {
+		switch src[i] {
+		case ' ', '\t', '\r', '\f', '\v':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func extractGoCommentBlocks(filename string, src []byte) []sourceCommentBlock {
@@ -2667,31 +2780,38 @@ func extractGoCommentBlocks(filename string, src []byte) []sourceCommentBlock {
 	s.Init(file, src, func(token.Position, string) {}, scanner.ScanComments)
 
 	var blocks []sourceCommentBlock
+	sawCodeSinceLastComment := false
 	for {
 		pos, tok, lit := s.Scan()
 		if tok == token.EOF {
 			break
 		}
 		if tok != token.COMMENT {
+			sawCodeSinceLastComment = true
 			continue
 		}
+		offset := file.Offset(pos)
+		curStandalone := isStandaloneCommentOffsetBytes(src, offset)
 		startLine := file.Line(pos)
 		endLine := startLine + strings.Count(lit, "\n")
 		isLine := strings.HasPrefix(lit, "//")
-		if isLine && len(blocks) > 0 {
+		if isLine && curStandalone && !sawCodeSinceLastComment && len(blocks) > 0 {
 			prev := &blocks[len(blocks)-1]
-			if prev.isLine && startLine <= prev.endLine+1 {
+			if prev.isLine && prev.standalone && startLine == prev.endLine+1 {
 				prev.text += "\n" + lit
 				prev.endLine = endLine
+				sawCodeSinceLastComment = false
 				continue
 			}
 		}
 		blocks = append(blocks, sourceCommentBlock{
-			startLine: startLine,
-			endLine:   endLine,
-			isLine:    isLine,
-			text:      lit,
+			startLine:  startLine,
+			endLine:    endLine,
+			isLine:     isLine,
+			standalone: curStandalone,
+			text:       lit,
 		})
+		sawCodeSinceLastComment = false
 	}
 	return blocks
 }
@@ -2731,12 +2851,23 @@ func isJSRegexPrefixKeyword(word string) bool {
 	return false
 }
 
-// extractCLikeCommentBlocks extracts real // and /*...*/ comments from JS/TS/TSX/Kotlin/Java/C++
+func isJSControlCondKeyword(word string) bool {
+	switch word {
+	case "if", "while", "for", "with":
+		return true
+	}
+	return false
+}
+
+// extractCLikeCommentBlocks extracts real // and /*...*/ comments from JS/TS/TSX/JSX/Kotlin/Java/C++
 // sources while strictly skipping string literals (including escaped quotes, JS/TS template
-// literals with nested ${...}, Kotlin raw """...""" and ${...}, Java text blocks, C++ raw R"(...)",
-// C++14 digit separators, and JS/TS regex literals). Adjacent // comments are merged into one block.
+// literals with nested ${...}, Kotlin raw """...""" and ${...}, Java text blocks, C++ raw R"(...)"
+// with u8/u/U/L encoding prefixes, C++14 digit separators, JSX closing/self-closing tags, and
+// JS/TS regex literals including after control-flow parens). Only consecutive standalone // lines
+// with no intervening code tokens are merged into one block.
 func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
-	isJS := ext == ".js" || ext == ".ts" || ext == ".tsx"
+	isJSX := ext == ".tsx" || ext == ".jsx"
+	isJS := ext == ".js" || ext == ".ts" || isJSX
 	isKT := ext == ".kt"
 	isJava := ext == ".java"
 	isCPP := ext == ".cpp" || ext == ".h"
@@ -2751,24 +2882,31 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 	line := 1
 	regexAllowed := true
 	prevWasDot := false
+	pendingControlParen := false
+	pendingForKeyword := false
+	sawCodeSinceLastComment := false
+	var parenStack []bool
 	var interpStack []interpFrame
 	var blocks []sourceCommentBlock
 
-	appendBlock := func(startLine, endLine int, isLine bool, raw string) {
-		if isLine && len(blocks) > 0 {
+	appendBlock := func(startLine, endLine int, isLine, standalone bool, raw string) {
+		if isLine && standalone && !sawCodeSinceLastComment && len(blocks) > 0 {
 			prev := &blocks[len(blocks)-1]
-			if prev.isLine && startLine <= prev.endLine+1 {
+			if prev.isLine && prev.standalone && startLine == prev.endLine+1 {
 				prev.text += "\n" + raw
 				prev.endLine = endLine
+				sawCodeSinceLastComment = false
 				return
 			}
 		}
 		blocks = append(blocks, sourceCommentBlock{
-			startLine: startLine,
-			endLine:   endLine,
-			isLine:    isLine,
-			text:      raw,
+			startLine:  startLine,
+			endLine:    endLine,
+			isLine:     isLine,
+			standalone: standalone,
+			text:       raw,
 		})
+		sawCodeSinceLastComment = false
 	}
 
 	skipEscaped := func() {
@@ -2805,6 +2943,8 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 				i++
 				regexAllowed = false
 				prevWasDot = false
+				pendingControlParen = false
+				pendingForKeyword = false
 				return
 			}
 			if ch == '$' && i+1 < n && src[i+1] == '{' {
@@ -2812,6 +2952,8 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 				interpStack = append(interpStack, interpFrame{kind: '`', braceDepth: 1})
 				regexAllowed = true
 				prevWasDot = false
+				pendingControlParen = false
+				pendingForKeyword = false
 				return
 			}
 			if ch == '\n' {
@@ -2960,6 +3102,8 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 				i = j
 				regexAllowed = false
 				prevWasDot = false
+				pendingControlParen = false
+				pendingForKeyword = false
 				return true
 			}
 			j++
@@ -2970,7 +3114,7 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 	for i < n {
 		ch := src[i]
 
-		// Whitespace
+		// Whitespace (does not alter control-paren or comment-merging state)
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\f' || ch == '\v' {
 			i++
 			continue
@@ -2985,12 +3129,13 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 		if ch == '/' && i+1 < n && src[i+1] == '/' {
 			start := i
 			startLine := line
+			standalone := isStandaloneCommentOffsetString(src, start)
 			i += 2
 			for i < n && src[i] != '\n' {
 				i++
 			}
 			raw := strings.TrimSuffix(src[start:i], "\r")
-			appendBlock(startLine, startLine, true, raw)
+			appendBlock(startLine, startLine, true, standalone, raw)
 			continue
 		}
 
@@ -2998,6 +3143,7 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 		if ch == '/' && i+1 < n && src[i+1] == '*' {
 			start := i
 			startLine := line
+			standalone := isStandaloneCommentOffsetString(src, start)
 			i += 2
 			for i < n {
 				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
@@ -3009,12 +3155,37 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 				}
 				i++
 			}
-			appendBlock(startLine, line, false, src[start:i])
+			appendBlock(startLine, line, false, standalone, src[start:i])
+			continue
+		}
+
+		// JSX closing tag `</Tag>` or fragment `</>` (short-circuit before `<` / JS regex)
+		if isJSX && ch == '<' && i+1 < n && src[i+1] == '/' && i+2 < n && (isASCIIIdentStart(src[i+2]) || src[i+2] == '>') {
+			sawCodeSinceLastComment = true
+			i += 2
+			regexAllowed = false
+			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
+			continue
+		}
+
+		// JSX self-closing tag end `/>` (short-circuit before JS regex)
+		if isJSX && ch == '/' && i+1 < n && src[i+1] == '>' {
+			sawCodeSinceLastComment = true
+			i += 2
+			regexAllowed = false
+			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 			continue
 		}
 
 		// JS/TS regex literal
 		if isJS && ch == '/' && regexAllowed {
+			sawCodeSinceLastComment = true
+			pendingControlParen = false
+			pendingForKeyword = false
 			if tryScanJSRegex() {
 				continue
 			}
@@ -3024,15 +3195,11 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 			continue
 		}
 
-		// C++ raw string R"delim(...)delim"
-		if isCPP && ch == 'R' && i+1 < n && src[i+1] == '"' {
-			if tryScanCPPRawString() {
-				continue
-			}
-		}
-
 		// Kotlin / Java triple-quoted strings """..."""
 		if (isKT || isJava) && ch == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+			sawCodeSinceLastComment = true
+			pendingControlParen = false
+			pendingForKeyword = false
 			i += 3
 			if isKT {
 				scanKotlinStringBody(true)
@@ -3057,6 +3224,9 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 
 		// Double-quoted strings
 		if ch == '"' {
+			sawCodeSinceLastComment = true
+			pendingControlParen = false
+			pendingForKeyword = false
 			i++
 			if isKT {
 				scanKotlinStringBody(false)
@@ -3070,6 +3240,9 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 
 		// Single-quoted strings / char literals (skipping C++14 digit separators like 1'000)
 		if ch == '\'' {
+			sawCodeSinceLastComment = true
+			pendingControlParen = false
+			pendingForKeyword = false
 			if isCPP && isCPPDigitSeparator(src, i) {
 				i++
 				continue
@@ -3083,6 +3256,9 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 
 		// JS/TS template literal or Kotlin backtick-escaped identifier
 		if ch == '`' {
+			sawCodeSinceLastComment = true
+			pendingControlParen = false
+			pendingForKeyword = false
 			i++
 			if isJS {
 				scanJSTemplateBody()
@@ -3099,15 +3275,19 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 
 		// Interpolation brace tracking for JS/TS ${...} and Kotlin ${...}
 		if ch == '{' {
+			sawCodeSinceLastComment = true
 			if len(interpStack) > 0 {
 				interpStack[len(interpStack)-1].braceDepth++
 			}
 			i++
 			regexAllowed = true
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 			continue
 		}
 		if ch == '}' {
+			sawCodeSinceLastComment = true
 			i++
 			if len(interpStack) > 0 {
 				top := &interpStack[len(interpStack)-1]
@@ -3128,21 +3308,48 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 			}
 			regexAllowed = true
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 			continue
 		}
 
-		// Identifiers / keywords (for JS/TS regex vs division context)
+		// Identifiers / keywords (C++ raw strings with optional u8/u/U/L prefix; JS/TS regex vs division context)
 		if isASCIIIdentStart(ch) {
+			sawCodeSinceLastComment = true
 			start := i
 			i++
 			for i < n && isASCIIIdentPart(src[i]) {
 				i++
 			}
 			word := src[start:i]
-			if !prevWasDot && isJSRegexPrefixKeyword(word) {
-				regexAllowed = true
-			} else {
+			if isCPP && i < n && src[i] == '"' && (word == "R" || word == "u8R" || word == "uR" || word == "UR" || word == "LR") {
+				saved := i
+				i = saved - 1
+				if tryScanCPPRawString() {
+					regexAllowed = false
+					prevWasDot = false
+					pendingControlParen = false
+					pendingForKeyword = false
+					continue
+				}
+				i = saved
+			}
+			if !prevWasDot && isJSControlCondKeyword(word) {
+				pendingControlParen = true
+				pendingForKeyword = word == "for"
 				regexAllowed = false
+			} else if !prevWasDot && pendingForKeyword && word == "await" {
+				pendingControlParen = true
+				pendingForKeyword = false
+				regexAllowed = false
+			} else {
+				pendingControlParen = false
+				pendingForKeyword = false
+				if !prevWasDot && isJSRegexPrefixKeyword(word) {
+					regexAllowed = true
+				} else {
+					regexAllowed = false
+				}
 			}
 			prevWasDot = false
 			continue
@@ -3150,34 +3357,66 @@ func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
 
 		// Numeric literals
 		if ch >= '0' && ch <= '9' {
+			sawCodeSinceLastComment = true
 			i++
 			for i < n && (isASCIIIdentPart(src[i]) || (isCPP && src[i] == '\'')) {
 				i++
 			}
 			regexAllowed = false
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 			continue
 		}
 
 		// Operators & punctuation for JS/TS regex heuristic
+		sawCodeSinceLastComment = true
 		if (ch == '+' && i+1 < n && src[i+1] == '+') || (ch == '-' && i+1 < n && src[i+1] == '-') {
 			i += 2
 			regexAllowed = false
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 			continue
 		}
 		switch ch {
-		case ')', ']':
+		case '(':
+			if isJS {
+				parenStack = append(parenStack, pendingControlParen)
+			}
+			regexAllowed = true
+			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
+		case ')':
+			if isJS && len(parenStack) > 0 {
+				regexAllowed = parenStack[len(parenStack)-1]
+				parenStack = parenStack[:len(parenStack)-1]
+			} else {
+				regexAllowed = false
+			}
+			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
+		case ']':
 			regexAllowed = false
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 		case '.':
 			regexAllowed = false
 			prevWasDot = true
-		case '(', '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '/', '%', '<', '>':
+			pendingControlParen = false
+			pendingForKeyword = false
+		case '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '/', '%', '<', '>':
 			regexAllowed = true
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 		default:
 			prevWasDot = false
+			pendingControlParen = false
+			pendingForKeyword = false
 		}
 		i++
 	}
@@ -3337,11 +3576,12 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 
 	// 2. Built-in in-memory positive & negative self-tests for both Go and C-like lexers.
 	selfTestCases := []struct {
-		name         string
-		relPath      string
-		src          string
-		wantAnchored int
-		wantErr      bool
+		name          string
+		relPath       string
+		src           string
+		wantAnchored  int
+		wantErr       bool
+		wantErrSubstr string
 	}{
 		{
 			name:         "go unanchored high-risk comment blocked",
@@ -3356,6 +3596,30 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			src:          "package p\n// Table foo has no index on bar_id\n// INVARIANT(§2.8)\nfunc f() {}\n",
 			wantAnchored: 1,
 			wantErr:      false,
+		},
+		{
+			name:          "go trailing anchor does not exempt next line trailing high-risk comment",
+			relPath:       "virtual/sample.go",
+			src:           "package p\ntype S struct {\n\tFieldA int // safe INVARIANT(§2.6)\n\tFieldB int // Table bar has no index\n}\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.go:4",
+		},
+		{
+			name:          "go standalone anchor does not exempt next line trailing high-risk comment",
+			relPath:       "virtual/sample.go",
+			src:           "package p\n// INVARIANT(§2.1)\nfunc f() { foo() } // Table bar has no index\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.go:3",
+		},
+		{
+			name:          "go trailing anchor does not exempt next line standalone high-risk comment",
+			relPath:       "virtual/sample.go",
+			src:           "package p\nfunc f() { foo() } // INVARIANT(§2.1)\n// Table bar has no index\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.go:3",
 		},
 		{
 			name:         "go bad anchor syntax missing section sign blocked",
@@ -3400,6 +3664,30 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			wantErr:      false,
 		},
 		{
+			name:          "ts trailing anchor does not exempt next line trailing high-risk comment",
+			relPath:       "virtual/sample.ts",
+			src:           "const fieldA = 1; // safe INVARIANT(§2.6)\nconst fieldB = 2; // Table bar has no index\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.ts:2",
+		},
+		{
+			name:          "ts standalone anchor does not exempt next line trailing high-risk comment",
+			relPath:       "virtual/sample.ts",
+			src:           "// INVARIANT(§2.1)\nfoo(); // Table bar has no index\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.ts:2",
+		},
+		{
+			name:          "ts trailing anchor does not exempt next line standalone high-risk comment",
+			relPath:       "virtual/sample.ts",
+			src:           "foo(); // INVARIANT(§2.1)\n// Table bar has no index\n",
+			wantAnchored:  1,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.ts:2",
+		},
+		{
 			name:         "ts bad anchor syntax missing section sign blocked",
 			relPath:      "virtual/sample.ts",
 			src:          "/* INVARIANT(2.8) */\nexport const x = 1;\n",
@@ -3419,6 +3707,46 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			src:          "const a = \"https://example.com // has no index\";\nconst b = `https://example.com // strict lock order`;\nconst c = `nested ${foo(`inner // has no index`)} // strict lock order`;\nconst re = /https?:\\/\\/has no index/i;\n",
 			wantAnchored: 0,
 			wantErr:      false,
+		},
+		{
+			name:          "tsx self-closing tag trailing high-risk comment blocked",
+			relPath:       "virtual/sample.tsx",
+			src:           "export const C = () => <Comp prop={x} /> // Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.tsx:1",
+		},
+		{
+			name:          "tsx closing tag before template literal does not swallow following high-risk comment",
+			relPath:       "virtual/sample.tsx",
+			src:           "export const C = () => <div><span>a</span> <a href={`/b/${id}`}>c</a></div>;\n// Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.tsx:2",
+		},
+		{
+			name:          "tsx fragment closing tag does not swallow following high-risk comment",
+			relPath:       "virtual/sample.tsx",
+			src:           "export const C = () => <><span>a</span></> // Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.tsx:1",
+		},
+		{
+			name:          "ts control-flow if paren followed by regex with backtick does not swallow following comment",
+			relPath:       "virtual/sample.ts",
+			src:           "if (cond) /`/.test(s);\n// Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.ts:2",
+		},
+		{
+			name:          "js control-flow while paren with nested parens followed by regex with backtick",
+			relPath:       "virtual/sample.js",
+			src:           "while ((a + b) / 2 > 0) /`/.test(s);\n// Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.js:2",
 		},
 		{
 			name:         "kotlin unanchored high-risk comment blocked",
@@ -3442,11 +3770,19 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			wantErr:      true,
 		},
 		{
-			name:         "cpp raw strings and digit separators never misparsed",
+			name:         "cpp raw strings with encoding prefixes and digit separators never misparsed",
 			relPath:      "virtual/sample.cpp",
-			src:          "const char* a = \"https://example.com // has no index\";\nconst char* b = R\"(https://example.com // strict lock order)\";\nint n = 1'000;\n",
+			src:          "const char* a = \"https://example.com // has no index\";\nconst char* b = R\"(https://example.com // strict lock order)\";\nconst char* c = u8R\"(// Table foo has no index)\";\nconst char16_t* d = uR\"delim(// Table foo has no index)delim\";\nconst char32_t* e = UR\"(// strict lock order)\";\nconst wchar_t* f = LR\"(// has no index)\";\nint n = 1'000;\n",
 			wantAnchored: 0,
 			wantErr:      false,
+		},
+		{
+			name:          "cpp u8R raw string followed by real high-risk comment still blocked",
+			relPath:       "virtual/sample.cpp",
+			src:           "const char* s = u8R\"(// Table foo has no index)\";\n// Table foo has no index\n",
+			wantAnchored:  0,
+			wantErr:       true,
+			wantErrSubstr: "virtual/sample.cpp:2",
 		},
 	}
 	for _, tc := range selfTestCases {
@@ -3456,6 +3792,18 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 		}
 		if !tc.wantErr && len(gotErrs) > 0 {
 			t.Fatalf("self-test %q: unexpected errors: %v", tc.name, gotErrs)
+		}
+		if tc.wantErrSubstr != "" {
+			matched := false
+			for _, msg := range gotErrs {
+				if strings.Contains(msg, tc.wantErrSubstr) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("self-test %q: expected error containing %q, got %v", tc.name, tc.wantErrSubstr, gotErrs)
+			}
 		}
 		if gotAnchored != tc.wantAnchored {
 			t.Fatalf("self-test %q: anchored=%d, want %d (errs=%v)", tc.name, gotAnchored, tc.wantAnchored, gotErrs)
