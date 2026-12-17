@@ -5,9 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,4 +427,129 @@ func TestArchiveCompanionFTSWeakSplitAliasGuard(t *testing.T) {
 	if outWithAuth.Decision != MatchDecisionMatched || outWithAuth.Metadata.SubjectID != 9201 {
 		t.Fatalf("weak split alias WITH matching author should match 9201, got %+v", outWithAuth)
 	}
+}
+
+func TestBuildFTSCompanionSyncConcurrentReadersAndHandleSwap(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("mounted_fts_concurrent_readers_no_race_and_old_handle_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		zipPath := filepath.Join(dir, "bgm.zip")
+		writeFTSFixtureZip(t, zipPath, 0)
+
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		if err := idx.ImportFromZipFileWithDigest(ctx, zipPath, "bgm.zip", "2026-01-01T00:00:00Z", "sha256:syncfts1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := idx.WaitFTSReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !idx.FTSReady() {
+			t.Fatal("expected initial companion FTS ready")
+		}
+
+		var (
+			stopReaders atomic.Bool
+			wg          sync.WaitGroup
+			errCh       = make(chan error, 16)
+		)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stopReaders.Load() {
+					if hits, err := idx.SearchDetailed(ctx, ParseSeriesName("乱马1/2"), false, 5); err != nil {
+						errCh <- err
+						return
+					} else if len(hits) == 0 {
+						errCh <- errors.New("concurrent SearchDetailed(乱马1/2) returned 0 hits")
+						return
+					}
+					if _, err := idx.SearchDetailed(ctx, ParseSeriesName("异界大冒险记"), false, 5); err != nil {
+						errCh <- err
+						return
+					}
+					if _, err := idx.SearchDetailed(ctx, ParseSeriesName("[铃木花子] 银河游记"), false, 5); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}()
+		}
+
+		for iter := 0; iter < 3; iter++ {
+			idx.mu.RLock()
+			prevFTS := idx.ftsDB
+			idx.mu.RUnlock()
+			if prevFTS == nil {
+				t.Fatalf("iteration %d: expected mounted ftsDB before BuildFTSCompanionSync", iter)
+			}
+			if err := idx.BuildFTSCompanionSync(ctx); err != nil {
+				t.Fatalf("iteration %d: BuildFTSCompanionSync failed: %v", iter, err)
+			}
+			if !idx.FTSReady() {
+				t.Fatalf("iteration %d: expected FTSReady() == true after BuildFTSCompanionSync", iter)
+			}
+			idx.mu.RLock()
+			nextFTS := idx.ftsDB
+			idx.mu.RUnlock()
+			if nextFTS == nil || nextFTS == prevFTS {
+				t.Fatalf("iteration %d: expected fresh ftsDB handle after swap (prev=%p next=%p)", iter, prevFTS, nextFTS)
+			}
+			if pingErr := prevFTS.PingContext(ctx); pingErr == nil {
+				t.Fatalf("iteration %d: previous ftsDB handle was not closed after BuildFTSCompanionSync", iter)
+			}
+		}
+
+		stopReaders.Store(true)
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			if e != nil {
+				t.Fatalf("concurrent SearchDetailed error during BuildFTSCompanionSync: %v", e)
+			}
+		}
+
+		// Verify all companion FTS tiers remain fully operational after swap.
+		gluedHits, err := idx.SearchDetailed(ctx, ParseSeriesName("七笑拳"), false, 5)
+		if err != nil || len(gluedHits) == 0 || gluedHits[0].Candidate.ID != 1001 || gluedHits[0].RecallTier != RecallTierExact {
+			t.Fatalf("post-sync Tier 2A glued alias failed: hits=%+v err=%v", gluedHits, err)
+		}
+		ftsHits, err := idx.SearchDetailed(ctx, ParseSeriesName("异界大冒险记"), false, 5)
+		if err != nil || len(ftsHits) == 0 || ftsHits[0].Candidate.ID != 1002 || ftsHits[0].RecallTier != RecallTierFTS {
+			t.Fatalf("post-sync Tier 2C FTS failed: hits=%+v err=%v", ftsHits, err)
+		}
+		authHits, err := idx.SearchDetailed(ctx, ParseSeriesName("[完全不同的译名][铃木花子]"), false, 5)
+		if err != nil || len(authHits) == 0 || authHits[0].Candidate.ID != 1003 || authHits[0].RecallTier != RecallTierAuthor {
+			t.Fatalf("post-sync Tier 2D author failed: hits=%+v err=%v", authHits, err)
+		}
+	})
+
+	t.Run("waits_for_v5_async_upgrade_before_sync_rebuild", func(t *testing.T) {
+		dir := t.TempDir()
+		seedV5ArchiveWithRelationsFixture(t, filepath.Join(dir, "bangumi-archive.db"), 80)
+
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		if err := idx.BuildFTSCompanionSync(ctx); err != nil {
+			t.Fatalf("BuildFTSCompanionSync during v5 async upgrade: %v", err)
+		}
+		if !idx.FTSReady() {
+			t.Fatal("expected FTSReady() == true after BuildFTSCompanionSync")
+		}
+		idx.mu.RLock()
+		sig := idx.ftsSig
+		idx.mu.RUnlock()
+		if !strings.Contains(sig, "|t6|") {
+			t.Fatalf("companion FTS signature = %q, want substring |t6|", sig)
+		}
+	})
 }

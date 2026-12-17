@@ -187,6 +187,7 @@ type ArchiveIndex struct {
 	mu                       sync.RWMutex
 	ftsReadMu                sync.RWMutex // guards in-flight db/ftsDB reads against premature Close() during hot-swap/upgrade/close (ALWAYS outer to mu)
 	db                       *sql.DB
+	archiveEpoch             uint64 // incremented only on new archive import or Close(); preserved across local upgrade remounts
 	ftsDB                    *sql.DB
 	ftsSig                   string
 	ftsBuildGen              uint64
@@ -291,6 +292,7 @@ func (a *ArchiveIndex) clientAndProxy() (*http.Client, string) {
 func (a *ArchiveIndex) Close() error {
 	a.mu.Lock()
 	a.closed = true
+	a.archiveEpoch++
 	a.ftsBuildGen++
 	cancelUpdate := a.cancel
 	cancelUpgrade := a.upgradeCancel
@@ -1306,6 +1308,7 @@ PRAGMA journal_mode = DELETE;
 		_ = os.Remove(ftsStagingPath)
 		return errors.New("Bangumi archive index is closed")
 	}
+	a.archiveEpoch++
 	oldDB := a.db
 	a.db = nil
 	a.primaryTitleOwners = nil
@@ -2823,24 +2826,45 @@ func (a *ArchiveIndex) loadSubjectsBatchForSync(ctx context.Context, expectedDum
 	a.ftsReadMu.RLock()
 	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
-	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
+	db, hasTotalEpisodes, closed := a.db, a.hasTotalEpisodesCol, a.closed
 	curSig := seriesBackfillSignature(a.status)
 	a.mu.RUnlock()
-	if db == nil || (expectedDumpSig != "" && curSig != expectedDumpSig) {
+	if closed || db == nil || (expectedDumpSig != "" && curSig != expectedDumpSig) {
 		return nil, errors.New("Bangumi archive changed during offline metadata sync")
 	}
 	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
 	return loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, ids, primaryOwners)
 }
 
-func (a *ArchiveIndex) loadBookRelationsBatchForDB(ctx context.Context, expectedDB *sql.DB, parents []int64, automatic bool) (map[int64]SeriesBookRelations, error) {
+func (a *ArchiveIndex) matchesTankobonSyncLocked(expectedEpoch uint64, expectedSig string) bool {
+	if a.closed || a.db == nil || a.archiveEpoch != expectedEpoch {
+		return false
+	}
+	if expectedSig != "" && tankobonBackfillSignature(a.status) != expectedSig {
+		return false
+	}
+	return true
+}
+
+func (a *ArchiveIndex) matchesTankobonSync(expectedEpoch uint64, expectedSig string) bool {
+	if a == nil {
+		return false
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.matchesTankobonSyncLocked(expectedEpoch, expectedSig)
+}
+
+func (a *ArchiveIndex) loadBookRelationsBatchForSync(ctx context.Context, expectedEpoch uint64, expectedSig string, parents []int64, automatic bool) (map[int64]SeriesBookRelations, error) {
 	if a == nil || len(parents) == 0 {
 		return nil, nil
 	}
 	a.ftsReadMu.RLock()
 	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
-	if a.db == nil || a.db != expectedDB {
+	if !a.matchesTankobonSyncLocked(expectedEpoch, expectedSig) {
 		a.mu.RUnlock()
 		return nil, errors.New("Bangumi archive changed during tankobon backfill")
 	}
@@ -2849,14 +2873,14 @@ func (a *ArchiveIndex) loadBookRelationsBatchForDB(ctx context.Context, expected
 	return loadArchiveBookRelations(ctx, db, hasISBN, parents, automatic)
 }
 
-func (a *ArchiveIndex) loadBookSubjectsBatchForDB(ctx context.Context, expectedDB *sql.DB, ids []int64) (map[int64]TankobonSubject, error) {
+func (a *ArchiveIndex) loadBookSubjectsBatchForSync(ctx context.Context, expectedEpoch uint64, expectedSig string, ids []int64) (map[int64]TankobonSubject, error) {
 	if a == nil || len(ids) == 0 {
 		return nil, nil
 	}
 	a.ftsReadMu.RLock()
 	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
-	if a.db == nil || a.db != expectedDB {
+	if !a.matchesTankobonSyncLocked(expectedEpoch, expectedSig) {
 		a.mu.RUnlock()
 		return nil, errors.New("Bangumi archive changed during tankobon backfill")
 	}

@@ -2085,7 +2085,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	}
 
 	// 2. docs/invariants/ must contain the exact 7 shard cards, each <= 42,000 bytes,
-	//    and zero version strings (\bv\d+\.\d+(?:\.\d+)?\b) in ## / ### headings.
+	//    and zero version strings ((?i)\bv\d+\.(?:\d+|x)\b) in ## / ### headings.
 	wantShards := []string{
 		"01-shelf-http-and-auth.md",
 		"02-sqlite-tx-and-multi-db-schemas.md",
@@ -2117,7 +2117,17 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		}
 	}
 
-	headingVersionRe := regexp.MustCompile(`\bv\d+\.\d+(?:\.\d+)?\b`)
+	headingVersionRe := regexp.MustCompile(`(?i)\bv\d+\.(?:\d+|x)\b`)
+	for _, shouldBlock := range []string{"### 1.1 v4.x", "### 1.1 V4.x", "## v4.5", "### 2.9 v4.5.2"} {
+		if !headingVersionRe.MatchString(shouldBlock) {
+			t.Fatalf("headingVersionRe must block versioned heading %q", shouldBlock)
+		}
+	}
+	for _, shouldAllow := range []string{"### 5.10 ScrapeEngine v2", "### 5.14 gallery_v1", "### 3.7 /api/v1/books"} {
+		if headingVersionRe.MatchString(shouldAllow) {
+			t.Fatalf("headingVersionRe unexpectedly matched valid heading %q", shouldAllow)
+		}
+	}
 	for _, name := range wantShards {
 		p := filepath.Join(shardsDir, name)
 		raw, err := os.ReadFile(p)
@@ -2162,5 +2172,196 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		if lines > 55 {
 			t.Fatalf("%s has %d lines, limit is 55", rel, lines)
 		}
+	}
+}
+
+func TestInvariantsBangumiAndMultiDBLedgerGate(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	readRel := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+
+	// 1. §2.8 five-database ledger shard must preserve heading and key anchors.
+	shard02 := readRel("docs/invariants/02-sqlite-tx-and-multi-db-schemas.md")
+	for _, needle := range []string{
+		"### 2.8",
+		"idx_zip_indexes_summary",
+		"idx_bgm_subject_relations_rel",
+		"preloadChildTankobonIDs",
+		"_repair_ids",
+		"unloadSource",
+	} {
+		if !strings.Contains(shard02, needle) {
+			t.Fatalf("docs/invariants/02-sqlite-tx-and-multi-db-schemas.md missing §2.8 anchor %q", needle)
+		}
+	}
+
+	// 2. §5.16 Bangumi async upgrade / lock-order shard must preserve heading and key anchors.
+	shard05 := readRel("docs/invariants/05-scrape-cjk-extmeta-and-netguard.md")
+	for _, needle := range []string{
+		"### 5.16",
+		"mountAndScheduleUpgradeIfNeeded",
+		"WaitForBackgroundTasks",
+		"preloadChildTankobonIDs",
+		"ftsReadMu",
+	} {
+		if !strings.Contains(shard05, needle) {
+			t.Fatalf("docs/invariants/05-scrape-cjk-extmeta-and-netguard.md missing §5.16 anchor %q", needle)
+		}
+	}
+
+	// 3. §5.16 NewArchiveIndex and openExistingIfPresent must mount read-only via
+	//    mountAndScheduleUpgradeIfNeeded and NEVER call synchronous upgrade helpers.
+	fset := token.NewFileSet()
+	archiveIndexPath := filepath.Join(repoRoot, "internal", "bangumi", "archive_index.go")
+	archiveIndexAST, err := parser.ParseFile(fset, archiveIndexPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", archiveIndexPath, err)
+	}
+	forbiddenStartupCalls := map[string]bool{
+		"upgradeExistingIndexIfNeeded":  true,
+		"executeLocalUpgradeTwoPhase":   true,
+		"runLocalArchiveUpgradeWrite":   true,
+		"upgradeArchiveTerms":           true,
+		"upgradeArchiveRelationsSchema": true,
+	}
+	checkStartupFn := func(fnName string, wantRecv bool) {
+		t.Helper()
+		var target *ast.FuncDecl
+		for _, decl := range archiveIndexAST.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name == nil || fn.Name.Name != fnName || fn.Body == nil {
+				continue
+			}
+			if (fn.Recv != nil) == wantRecv {
+				target = fn
+				break
+			}
+		}
+		if target == nil {
+			t.Fatalf("internal/bangumi/archive_index.go: %s not found", fnName)
+		}
+		calledMount := false
+		ast.Inspect(target.Body, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				if node.Sel.Name == "mountAndScheduleUpgradeIfNeeded" {
+					calledMount = true
+				}
+				if forbiddenStartupCalls[node.Sel.Name] {
+					t.Fatalf("internal/bangumi/archive_index.go: %s must not synchronously call %s (§5.16)", fnName, node.Sel.Name)
+				}
+			case *ast.Ident:
+				if forbiddenStartupCalls[node.Name] {
+					t.Fatalf("internal/bangumi/archive_index.go: %s must not synchronously reference %s (§5.16)", fnName, node.Name)
+				}
+			}
+			return true
+		})
+		if !calledMount {
+			t.Fatalf("internal/bangumi/archive_index.go: %s must call mountAndScheduleUpgradeIfNeeded (§5.16)", fnName)
+		}
+	}
+	checkStartupFn("NewArchiveIndex", false)
+	checkStartupFn("openExistingIfPresent", true)
+
+	// 4. §2.8 / §5.16 Walk all production Go files in internal/bangumi/ (excluding *_test.go):
+	//    - forbid correlated EXISTS(...) subqueries referencing bgm_subject_relations / related_subject_id
+	//    - forbid looping single-row DELETE FROM bgm_terms WHERE subject_id = ?
+	//    - verify preloadChildTankobonIDs, idx_bgm_subject_relations_rel, _repair_ids, and ftsReadMu remain intact.
+	bangumiDir := filepath.Join(repoRoot, "internal", "bangumi")
+	entries, err := os.ReadDir(bangumiDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", bangumiDir, err)
+	}
+	existsSubqueryRe := regexp.MustCompile(`(?i)\bexists\s*\(`)
+	singleRowBgmTermsDelRe := regexp.MustCompile(`(?i)delete\s+from\s+bgm_terms\s+where\s+subject_id\s*=`)
+
+	var (
+		prodFiles        int
+		foundPreloadDecl bool
+		preloadCalls     int
+		foundRevIdx      bool
+		foundRepairIDs   bool
+		foundFTSReadMu   bool
+	)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		prodFiles++
+		filePath := filepath.Join(bangumiDir, entry.Name())
+		fileAST, err := parser.ParseFile(fset, filePath, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filePath, err)
+		}
+		ast.Inspect(fileAST, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.FuncDecl:
+				if node.Name != nil && node.Name.Name == "preloadChildTankobonIDs" {
+					foundPreloadDecl = true
+				}
+			case *ast.CallExpr:
+				if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "preloadChildTankobonIDs" {
+					preloadCalls++
+				}
+			case *ast.Ident:
+				if node.Name == "ftsReadMu" {
+					foundFTSReadMu = true
+				}
+			case *ast.BasicLit:
+				if node.Kind != token.STRING {
+					return true
+				}
+				val, err := strconv.Unquote(node.Value)
+				if err != nil {
+					return true
+				}
+				lower := strings.ToLower(val)
+				if existsSubqueryRe.MatchString(val) &&
+					(strings.Contains(lower, "bgm_subject_relations") || strings.Contains(lower, "related_subject_id")) {
+					pos := fset.Position(node.Pos())
+					t.Fatalf("internal/bangumi/%s:%d must not use correlated EXISTS subquery on bgm_subject_relations/related_subject_id (§2.8/§5.16)",
+						entry.Name(), pos.Line)
+				}
+				if singleRowBgmTermsDelRe.MatchString(val) {
+					pos := fset.Position(node.Pos())
+					t.Fatalf("internal/bangumi/%s:%d must not delete bgm_terms with single-row subject_id equality (use _repair_ids temp table, §2.8)",
+						entry.Name(), pos.Line)
+				}
+				if strings.Contains(lower, "idx_bgm_subject_relations_rel") {
+					foundRevIdx = true
+				}
+				if strings.Contains(lower, "_repair_ids") {
+					foundRepairIDs = true
+				}
+			}
+			return true
+		})
+	}
+	if prodFiles == 0 {
+		t.Fatal("expected production Go files in internal/bangumi/")
+	}
+	if !foundPreloadDecl || preloadCalls < 2 {
+		t.Fatalf("internal/bangumi/ must declare preloadChildTankobonIDs (%v) and invoke it across archive & FTS paths (calls=%d, want >=2)",
+			foundPreloadDecl, preloadCalls)
+	}
+	if !foundRevIdx {
+		t.Fatal("internal/bangumi/ must retain idx_bgm_subject_relations_rel reverse index (§2.8/§5.16)")
+	}
+	if !foundRepairIDs {
+		t.Fatal("internal/bangumi/ must retain _repair_ids single-pass bgm_terms cleanup (§2.8)")
+	}
+	if !foundFTSReadMu {
+		t.Fatal("internal/bangumi/ must retain ftsReadMu read/write fence (§5.16)")
 	}
 }

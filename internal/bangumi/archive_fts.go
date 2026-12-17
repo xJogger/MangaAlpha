@@ -127,34 +127,121 @@ func (a *ArchiveIndex) BuildFTSCompanionSync(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
-	a.mu.RLock()
-	ready := a.status.Ready
-	sig := archiveFTSSignature(a.status)
-	digest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
-	srcPath := a.dbPath
-	ftsPath := a.ftsPath
-	a.mu.RUnlock()
-	if !ready || srcPath == "" || ftsPath == "" {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := buildFTSCompanionFile(ctx, srcPath, ftsPath, sig, digest); err != nil {
+	// Preserve global lock order (WaitGroup.Wait() -> ftsReadMu -> mu):
+	// wait for any active background local upgrade/FTS build to finish first so
+	// we build against the latest upgraded archive without file races.
+	if err := a.WaitForBackgroundTasks(ctx); err != nil {
+		return err
+	}
+	a.cancelAndWaitLocalUpgrade()
+
+	var (
+		gen         uint64
+		sig         string
+		digest      string
+		srcPath     string
+		ftsPath     string
+		buildCtx    context.Context
+		buildCancel context.CancelFunc
+		doneCh      chan struct{}
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil
+		}
+		prevCancel := a.ftsCancel
+		a.ftsCancel = nil
+		a.ftsBuildGen++
+		gen = a.ftsBuildGen
+		a.mu.Unlock()
+
+		if prevCancel != nil {
+			prevCancel()
+		}
+		a.ftsWg.Wait()
+
+		a.ftsReadMu.Lock()
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			a.ftsReadMu.Unlock()
+			return nil
+		}
+		if a.ftsBuildGen != gen || a.ftsCancel != nil {
+			a.mu.Unlock()
+			a.ftsReadMu.Unlock()
+			continue
+		}
+		if !a.status.Ready || a.dbPath == "" || a.ftsPath == "" {
+			a.mu.Unlock()
+			a.ftsReadMu.Unlock()
+			return nil
+		}
+		oldFTS := a.ftsDB
+		a.ftsDB = nil
+		a.ftsSig = ""
+		sig = archiveFTSSignature(a.status)
+		digest = strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+		srcPath = a.dbPath
+		ftsPath = a.ftsPath
+		buildCtx, buildCancel = context.WithCancel(ctx)
+		a.ftsCancel = buildCancel
+		doneCh = make(chan struct{})
+		a.ftsDoneCh = doneCh
+		a.ftsWg.Add(1)
+		a.mu.Unlock()
+		a.ftsReadMu.Unlock()
+
+		// All in-flight readers have drained and a.ftsDB is nil, so closing oldFTS
+		// releases all open handles on ftsPath before os.Rename (Windows-safe).
+		if oldFTS != nil {
+			_ = oldFTS.Close()
+		}
+		break
+	}
+
+	defer func() {
+		a.mu.Lock()
+		if a.ftsBuildGen == gen {
+			a.ftsCancel = nil
+		}
+		a.mu.Unlock()
+		buildCancel()
+		a.ftsWg.Done()
+		close(doneCh)
+	}()
+
+	if err := buildFTSCompanionFile(buildCtx, srcPath, ftsPath, sig, digest); err != nil {
 		return err
 	}
 	db, ok := tryOpenCompanionFTS(ftsPath, sig)
 	if !ok {
 		return fmt.Errorf("reopen built companion FTS index %s", ftsPath)
 	}
+	a.ftsReadMu.Lock()
 	a.mu.Lock()
-	if a.closed || archiveFTSSignature(a.status) != sig {
+	if a.closed || a.ftsBuildGen != gen || archiveFTSSignature(a.status) != sig {
 		a.mu.Unlock()
+		a.ftsReadMu.Unlock()
 		_ = db.Close()
 		return nil
 	}
-	old := a.ftsDB
+	prev := a.ftsDB
 	a.ftsDB = db
 	a.ftsSig = sig
 	a.mu.Unlock()
-	a.closeDetachedFTS(old)
+	a.ftsReadMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
 	return nil
 }
 
@@ -187,8 +274,22 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 		return
 	}
 
-	// Companion DB is missing or stale: immediately detach stale DB and schedule
-	// a single low-priority background build without blocking cold startup!
+	// Companion DB is missing or stale: cancel and drain any prior FTS build
+	// (with no locks held), immediately detach stale DB, and schedule a single
+	// low-priority background build without blocking cold startup!
+	a.mu.Lock()
+	if a.closed || archiveFTSSignature(a.status) != sig {
+		a.mu.Unlock()
+		return
+	}
+	prevCancel := a.ftsCancel
+	a.ftsCancel = nil
+	a.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+		a.ftsWg.Wait()
+	}
+
 	a.mu.Lock()
 	if a.closed || archiveFTSSignature(a.status) != sig {
 		a.mu.Unlock()
@@ -197,10 +298,6 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 	oldFTS := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
-	if a.ftsCancel != nil {
-		a.ftsCancel()
-		a.ftsCancel = nil
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.ftsCancel = cancel
 	a.ftsBuildGen++
@@ -213,9 +310,16 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 	a.closeDetachedFTS(oldFTS)
 
 	go func() {
-		defer close(doneCh)
-		defer a.ftsWg.Done()
-		defer cancel()
+		defer func() {
+			a.mu.Lock()
+			if a.ftsBuildGen == gen {
+				a.ftsCancel = nil
+			}
+			a.mu.Unlock()
+			cancel()
+			a.ftsWg.Done()
+			close(doneCh)
+		}()
 
 		started := time.Now()
 		err := buildFTSCompanionFile(ctx, srcPath, ftsPath, sig, dumpDigest)

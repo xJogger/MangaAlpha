@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -694,4 +696,193 @@ INSERT INTO bgm_subject_relations VALUES
 	if sig, _ := store.GetSetting(ctx, settingArchiveSyncedBooksDump); sig != archiveDumpSignature(status)+"|algo:v5" {
 		t.Fatalf("expected v5 signature, got %q", sig)
 	}
+}
+
+func TestTankobonBackfillSurvivesAsyncLocalUpgradeSwapAndDetectsRealImport(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("concurrent_v5_async_upgrade_no_skip_and_no_false_change_error", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 250)
+
+		store, err := database.Open(filepath.Join(dir, "main.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		execTankobonFixture(t, store, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('default','Catalog','root',1,'','');`)
+		const seriesCount = tankobonSeriesBatchSize + 5
+		for i := range seriesCount {
+			sid := fmt.Sprintf("v5-series-%03d", i)
+			b1 := fmt.Sprintf("v5-book-%03d-1", i)
+			b2 := fmt.Sprintf("v5-book-%03d-2", i)
+			execTankobonFixture(t, store, `
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES (?,'default',?,'青空物语','青空物语',2,'','','')`, sid, sid)
+			execTankobonFixture(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,match_origin,updated_at) VALUES (?,1001,'auto','')`, sid)
+			execTankobonFixture(t, store, `
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+ (?,?,'default',?,?,'青空物语 (1).cbz',100,'',1,'','',''),
+ (?,?,'default',?,?,'青空物语 (2).cbz',100,'',2,'','','')`,
+				b1, sid, b1, sid,
+				b2, sid, b2, sid)
+		}
+
+		// Opening the v5 archive immediately starts the background two-phase local upgrade.
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		svc := &Service{store: store, archive: idx}
+		n, err := svc.syncOfflineTankobonBooks(ctx, false)
+		if err != nil {
+			t.Fatalf("syncOfflineTankobonBooks during v5 async upgrade failed: %v", err)
+		}
+		if n != seriesCount*2 {
+			t.Fatalf("syncOfflineTankobonBooks updated %d books, want %d", n, seriesCount*2)
+		}
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelWait()
+		if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+			t.Fatalf("WaitForBackgroundTasks: %v", err)
+		}
+
+		wantSig := tankobonBackfillSignature(idx.Status())
+		if gotSig, err := store.GetSetting(ctx, settingArchiveSyncedBooksDump); err != nil || gotSig != wantSig {
+			t.Fatalf("setting %s = %q (err=%v), want %q", settingArchiveSyncedBooksDump, gotSig, err, wantSig)
+		}
+		bm, ok, err := store.BookMetadataByID(ctx, "v5-book-000-1")
+		if err != nil || !ok || bm.BgmSubjectID != 1011 {
+			t.Fatalf("v5-book-000-1 metadata = %+v (ok=%v err=%v), want bgm_subject_id=1011", bm, ok, err)
+		}
+	})
+
+	t.Run("upgrading_swap_entry_waits_for_remount_and_real_import_aborts_stale_epoch", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 10)
+
+		store, err := database.Open(filepath.Join(dir, "main.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		execTankobonFixture(t, store, `
+INSERT INTO libraries(id,name,root_cid,enabled,created_at,updated_at) VALUES ('default','Catalog','root',1,'','');
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES ('s1','default','s1','青空物语','青空物语',1,'','','');
+INSERT INTO series_metadata(series_id,bgm_subject_id,match_origin,updated_at) VALUES ('s1',1001,'auto','');
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id)
+VALUES ('b1','s1','default','b1','s1','青空物语 (1).cbz',100,'',1,'','','');`)
+
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		waitCtx, cancelWait := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelWait()
+		if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+			t.Fatalf("WaitForBackgroundTasks: %v", err)
+		}
+
+		svc := &Service{store: store, archive: idx}
+
+		// Hold ftsReadMu.Lock() with db == nil && upgradingSwap == true to simulate
+		// the exact Phase 2 swap window while syncOfflineTankobonBooks enters.
+		idx.ftsReadMu.Lock()
+		idx.mu.Lock()
+		origDB := idx.db
+		origEpoch := idx.archiveEpoch
+		origSig := tankobonBackfillSignature(idx.status)
+		idx.db = nil
+		idx.upgradingSwap = true
+		idx.mu.Unlock()
+
+		var (
+			syncCount int
+			syncErr   error
+			wg        sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			syncCount, syncErr = svc.syncOfflineTankobonBooks(ctx, false)
+		}()
+
+		// Give syncOfflineTankobonBooks time to reach ftsReadMu.RLock(), then remount
+		// a brand-new *sql.DB handle for the same archive (keeping archiveEpoch intact).
+		time.Sleep(30 * time.Millisecond)
+		reopenedDB, meta, caps, count, tankobons, _, ok := openArchiveReadOnlySnapshot(idx.dbPath, nil)
+		if !ok {
+			idx.ftsReadMu.Unlock()
+			t.Fatal("openArchiveReadOnlySnapshot failed")
+		}
+		idx.mu.Lock()
+		idx.db = reopenedDB
+		idx.upgradingSwap = false
+		idx.applyArchiveSnapshotLocked(meta, caps, count, tankobons)
+		idx.mu.Unlock()
+		idx.ftsReadMu.Unlock()
+		_ = origDB.Close()
+
+		wg.Wait()
+		if syncErr != nil {
+			t.Fatalf("syncOfflineTankobonBooks across Phase 2 remount failed: %v", syncErr)
+		}
+		if syncCount != 1 {
+			t.Fatalf("syncOfflineTankobonBooks skipped during upgradingSwap: got n=%d, want 1", syncCount)
+		}
+		bm, exists, err := store.BookMetadataByID(ctx, "b1")
+		if err != nil || !exists || bm.BgmSubjectID != 1011 {
+			t.Fatalf("b1 metadata = %+v (exists=%v err=%v), want bgm_subject_id=1011", bm, exists, err)
+		}
+
+		// Even though idx.db is now a brand-new *sql.DB pointer, same archiveEpoch + sig must still pass.
+		if idx.db == origDB {
+			t.Fatal("expected remounted *sql.DB pointer to differ from origDB")
+		}
+		if _, err := idx.loadBookRelationsBatchForSync(ctx, origEpoch, origSig, []int64{1001}, true); err != nil {
+			t.Fatalf("loadBookRelationsBatchForSync after same-archive remount: %v", err)
+		}
+		if _, err := idx.loadBookSubjectsBatchForSync(ctx, origEpoch, origSig, []int64{1011}); err != nil {
+			t.Fatalf("loadBookSubjectsBatchForSync after same-archive remount: %v", err)
+		}
+		if err := svc.withArchiveTx(ctx, origEpoch, origSig, func(*sql.Tx) error { return nil }); err != nil {
+			t.Fatalf("withArchiveTx after same-archive remount: %v", err)
+		}
+
+		// Now perform a real ImportFromZipFileWithDigest swap -> archiveEpoch MUST increment
+		// and all stale-epoch sync helpers MUST reject with "Bangumi archive changed during tankobon backfill".
+		newZip := filepath.Join(dir, "new-dump.zip")
+		writeSyntheticBangumiZip(t, newZip)
+		if err := idx.ImportFromZipFileWithDigest(ctx, newZip, "new-dump.zip", "2026-06-01T00:00:00Z", "sha256:"+strings.Repeat("b", 64)); err != nil {
+			t.Fatalf("ImportFromZipFileWithDigest: %v", err)
+		}
+
+		idx.mu.RLock()
+		newEpoch := idx.archiveEpoch
+		idx.mu.RUnlock()
+		if newEpoch != origEpoch+1 {
+			t.Fatalf("archiveEpoch after real import = %d, want %d", newEpoch, origEpoch+1)
+		}
+
+		const wantErrSubstr = "Bangumi archive changed during tankobon backfill"
+		if _, err := idx.loadBookRelationsBatchForSync(ctx, origEpoch, origSig, []int64{1001}, true); err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+			t.Fatalf("loadBookRelationsBatchForSync after real import err = %v, want %q", err, wantErrSubstr)
+		}
+		if _, err := idx.loadBookSubjectsBatchForSync(ctx, origEpoch, origSig, []int64{1011}); err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+			t.Fatalf("loadBookSubjectsBatchForSync after real import err = %v, want %q", err, wantErrSubstr)
+		}
+		if err := svc.withArchiveTx(ctx, origEpoch, origSig, func(*sql.Tx) error { return nil }); err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+			t.Fatalf("withArchiveTx after real import err = %v, want %q", err, wantErrSubstr)
+		}
+	})
 }

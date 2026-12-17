@@ -381,10 +381,20 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		return 0, err
 	}
 	a := s.archive
+	if a == nil {
+		return 0, nil
+	}
+	// Acquire ftsReadMu.RLock() -> mu.RLock() (strict global lock order) so an
+	// in-flight Phase 2 local-upgrade remount completes before we snapshot
+	// readiness, status, and archiveEpoch rather than seeing db == nil.
+	a.ftsReadMu.RLock()
 	a.mu.RLock()
-	db, status := a.db, a.status
+	hasDB := !a.closed && a.db != nil
+	status := a.status
+	epoch := a.archiveEpoch
 	a.mu.RUnlock()
-	if db == nil || !status.Ready || status.NeedsTankobonReimport {
+	a.ftsReadMu.RUnlock()
+	if !hasDB || !status.Ready || status.NeedsTankobonReimport {
 		return 0, nil
 	}
 	signature := tankobonBackfillSignature(status)
@@ -434,11 +444,11 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		if len(targets) == 0 {
 			continue
 		}
-		items, err := a.loadBookRelationsBatchForDB(ctx, db, parents, true)
+		items, err := a.loadBookRelationsBatchForSync(ctx, epoch, signature, parents, true)
 		if err != nil {
 			return updatedBooks, err
 		}
-		n, matched, err := s.applyTankobonBookBatch(ctx, db, targets, items, completed)
+		n, matched, err := s.applyTankobonBookBatch(ctx, epoch, signature, targets, items, completed)
 		if errors.Is(err, database.ErrMetadataChanged) && planRetries < 3 {
 			// A metadata-source sync can change a chain's version just after
 			// the archive import queued us. Retry this batch with a fresh plan.
@@ -464,7 +474,7 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		return updatedBooks, err
 	}
 	if !completed {
-		if err := s.markTankobonBackfillComplete(ctx, db, signature); err != nil {
+		if err := s.markTankobonBackfillComplete(ctx, epoch, signature); err != nil {
 			return updatedBooks, err
 		}
 	}
@@ -479,8 +489,8 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 	return updatedBooks, nil
 }
 
-func (s *Service) markTankobonBackfillComplete(ctx context.Context, archiveDB *sql.DB, signature string) error {
-	return s.withArchiveTx(ctx, archiveDB, func(tx *sql.Tx) error {
+func (s *Service) markTankobonBackfillComplete(ctx context.Context, expectedEpoch uint64, signature string) error {
+	return s.withArchiveTx(ctx, expectedEpoch, signature, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
@@ -489,7 +499,7 @@ WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature,
 	})
 }
 
-func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
+func (s *Service) applyTankobonBookBatch(ctx context.Context, expectedEpoch uint64, expectedSig string, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		books, err := loadTankobonBookBatch(ctx, s.store.DB(), targets)
 		if err != nil {
@@ -503,7 +513,7 @@ func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB,
 				seen[id] = true
 			}
 		}
-		fixedSubjects, err := s.archive.loadBookSubjectsBatchForDB(ctx, archiveDB, ids)
+		fixedSubjects, err := s.archive.loadBookSubjectsBatchForSync(ctx, expectedEpoch, expectedSig, ids)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -511,7 +521,7 @@ func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB,
 		if err != nil || len(updates) == 0 {
 			return 0, matched, err
 		}
-		err = s.commitTankobonBookBatch(ctx, archiveDB, targets, books, updates, clearCompletion)
+		err = s.commitTankobonBookBatch(ctx, expectedEpoch, expectedSig, targets, books, updates, clearCompletion)
 		if err == nil {
 			return len(updates), matched, nil
 		}
@@ -522,9 +532,9 @@ func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB,
 	return 0, 0, database.ErrMetadataChanged
 }
 
-func (s *Service) commitTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, before []tankobonBookRow, updates []tankobonBookUpdate, clearCompletion bool) error {
+func (s *Service) commitTankobonBookBatch(ctx context.Context, expectedEpoch uint64, expectedSig string, targets map[string]tankobonSeriesRow, before []tankobonBookRow, updates []tankobonBookUpdate, clearCompletion bool) error {
 	var searchDirty bool
-	err := s.withArchiveTx(ctx, archiveDB, func(tx *sql.Tx) error {
+	err := s.withArchiveTx(ctx, expectedEpoch, expectedSig, func(tx *sql.Tx) error {
 		// Revalidate all inputs that can change the match or its allowed fields
 		// after the outside-transaction read, including concurrent manual edits.
 		current, err := loadTankobonBookBatch(ctx, tx, targets)
@@ -558,10 +568,8 @@ func (s *Service) commitTankobonBookBatch(ctx context.Context, archiveDB *sql.DB
 	return err
 }
 
-func (s *Service) withArchiveTx(ctx context.Context, archiveDB *sql.DB, fn func(*sql.Tx) error) error {
-	s.archive.mu.RLock()
-	defer s.archive.mu.RUnlock()
-	if s.archive.db != archiveDB {
+func (s *Service) withArchiveTx(ctx context.Context, expectedEpoch uint64, expectedSig string, fn func(*sql.Tx) error) error {
+	if !s.archive.matchesTankobonSync(expectedEpoch, expectedSig) {
 		return errors.New("Bangumi archive changed during tankobon backfill")
 	}
 	return s.store.WithTx(ctx, fn)
