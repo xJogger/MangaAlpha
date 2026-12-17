@@ -15,8 +15,8 @@ android {
     ndkVersion '28.2.13676358'
     defaultConfig {
         targetSdk 35
-        versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "4050199").toInteger())
-        versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "4.5.1")
+        versionCode((System.getenv("MANGAALPHA_VERSION_CODE") ?: "4050299").toInteger())
+        versionName(System.getenv("MANGAALPHA_VERSION_NAME") ?: "4.5.2")
     }
     flavorDimensions = ["edition"]
     productFlavors {
