@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/testsqlplan"
 	"modernc.org/libc"
 	sqlite "modernc.org/sqlite/lib"
 )
@@ -59,7 +60,23 @@ type perfPlanConn struct {
 	beginTx driver.ConnBeginTx
 }
 
+func recordPerfPlanStatement(ctx context.Context, query string, args []driver.NamedValue) {
+	statements, ok := ctx.Value(perfPlanContextKey{}).(*[]perfPlanStatement)
+	if !ok || !testsqlplan.ShouldExplainSQL(query) {
+		return
+	}
+	values := make([]any, len(args))
+	for i, arg := range args {
+		values[i] = arg.Value
+		if arg.Name != "" {
+			values[i] = sql.Named(arg.Name, arg.Value)
+		}
+	}
+	*statements = append(*statements, perfPlanStatement{query, values, perfPlanSource()})
+}
+
 func (c perfPlanConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	recordPerfPlanStatement(ctx, query, args)
 	return c.exec.ExecContext(ctx, query, args)
 }
 
@@ -68,17 +85,61 @@ func (c perfPlanConn) BeginTx(ctx context.Context, opts driver.TxOptions) (drive
 }
 
 func (c perfPlanConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if statements, ok := ctx.Value(perfPlanContextKey{}).(*[]perfPlanStatement); ok {
-		values := make([]any, len(args))
-		for i, arg := range args {
-			values[i] = arg.Value
-			if arg.Name != "" {
-				values[i] = sql.Named(arg.Name, arg.Value)
-			}
-		}
-		*statements = append(*statements, perfPlanStatement{query, values, perfPlanSource()})
-	}
+	recordPerfPlanStatement(ctx, query, args)
 	return c.query.QueryContext(ctx, query, args)
+}
+
+func (c perfPlanConn) Prepare(query string) (driver.Stmt, error) {
+	st, err := c.Conn.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	return perfPlanStmt{Stmt: st, query: query}, nil
+}
+
+func (c perfPlanConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	var (
+		st  driver.Stmt
+		err error
+	)
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		st, err = pc.PrepareContext(ctx, query)
+	} else {
+		st, err = c.Conn.Prepare(query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return perfPlanStmt{Stmt: st, query: query}, nil
+}
+
+type perfPlanStmt struct {
+	driver.Stmt
+	query string
+}
+
+func (s perfPlanStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	recordPerfPlanStatement(ctx, s.query, args)
+	if sq, ok := s.Stmt.(driver.StmtQueryContext); ok {
+		return sq.QueryContext(ctx, args)
+	}
+	vals := make([]driver.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	return s.Stmt.Query(vals)
+}
+
+func (s perfPlanStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	recordPerfPlanStatement(ctx, s.query, args)
+	if se, ok := s.Stmt.(driver.StmtExecContext); ok {
+		return se.ExecContext(ctx, args)
+	}
+	vals := make([]driver.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	return s.Stmt.Exec(vals)
 }
 
 func perfPlanSource() string {
@@ -922,7 +983,7 @@ func perfExplain(t *testing.T, store *Store, ctx context.Context, name string, c
 		if strings.Contains(sqlText, "_page AS MATERIALIZED") {
 			seriesPageStatements++
 		}
-		plan := explainR1A(t, store, stmt.sql, stmt.args...)
+		plan, planRows := explainRowsR1A(t, store, stmt.sql, stmt.args...)
 		for i, check := range checks {
 			if !strings.Contains(sqlText, check.sqlPart) {
 				continue
@@ -935,6 +996,9 @@ func perfExplain(t *testing.T, store *Store, ctx context.Context, name string, c
 			}
 		}
 		perfCheckPlanShape(t, name, stmt, sqlText, plan)
+		for _, v := range testsqlplan.Analyze(stmt.sql, planRows, mainDBPlanGateConfig()) {
+			t.Errorf("%s testsqlplan violation: %s", stmt.line, v.String())
+		}
 	}
 	for i, check := range checks {
 		if seen[i] == 0 {
@@ -1717,5 +1781,199 @@ func TestPerfBooksPageMultiSortNarrowCTEPlanAndOrder(t *testing.T) {
 				t.Fatalf("BooksPage(%s) scanned zip_indexes table:\n%s", tc.name, plan)
 			}
 		})
+	}
+}
+
+func mainDBPlanGateConfig() testsqlplan.Config {
+	return testsqlplan.Config{
+		LargeTables: []string{
+			"series",
+			"books",
+			"series_metadata",
+			"book_metadata",
+			"zip_indexes",
+			"book_read_progress",
+			"book_page_progress",
+			"book_read_progress_tombstones",
+			"book_download_stats",
+			"series_thumbnails",
+			"series_tags",
+			"series_book_tags",
+			"series_genres",
+			"series_authors",
+			"union_series_sources",
+			"union_book_sources",
+			"search_fts_dirty",
+		},
+		FTSTables: []string{
+			"series_search_fts",
+			"books_search_fts",
+		},
+	}
+}
+
+func explainRowsR1A(t *testing.T, store *Store, query string, args ...any) (string, []testsqlplan.PlanRow) {
+	t.Helper()
+	rows, err := store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %v\nSQL: %s", err, query)
+	}
+	defer rows.Close()
+	var (
+		lines    []string
+		planRows []testsqlplan.PlanRow
+	)
+	for rows.Next() {
+		var r testsqlplan.PlanRow
+		if err := rows.Scan(&r.ID, &r.Parent, &r.NotUsed, &r.Detail); err != nil {
+			t.Fatalf("scan EXPLAIN QUERY PLAN: %v", err)
+		}
+		lines = append(lines, r.Detail)
+		planRows = append(planRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate EXPLAIN QUERY PLAN: %v", err)
+	}
+	return strings.Join(lines, "\n"), planRows
+}
+
+func TestMigrationAndSearchFTSUpgradeQueryPlans(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	store := openR1AStore(t)
+	store.ftsStopCancel()
+	store.ftsWG.Wait()
+
+	// Seed a realistic catalog with series, books, metadata, taxonomies, and
+	// Unicode repair edge cases (Kangxi radical, halfwidth katakana, NFD kana)
+	// strictly WITHOUT running ANALYZE (zero sqlite_stat1).
+	for _, lib := range []string{"lib-a", "lib-b"} {
+		r1aLibrary(t, store, lib, true)
+	}
+	for i := 1; i <= 24; i++ {
+		lib := "lib-a"
+		if i%4 == 0 {
+			lib = "lib-b"
+		}
+		sid := fmt.Sprintf("fts-series-%03d", i)
+		name := fmt.Sprintf("星海物语 %03d", i)
+		switch i {
+		case 1:
+			name = "⼀番星物语" // Kangxi radical U+2F00
+		case 2:
+			name = "ｱｵｿﾞﾗ学園" // halfwidth katakana
+		case 3:
+			name = "ホ\u3099シノカ\u3099クエン" // NFD voiced kana
+		}
+		insertCatalogSeries(t, store, lib, sid, name, make([]catalogBookTime, 3))
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, publisher, alternate_titles_json, tags_json, genres_json, updated_at)
+VALUES(?, ?, '角川', '[{"label":"别名","title":"星际旅记"}]', '["科幻","冒险"]', '["奇幻"]', '2026-01-01T00:00:00Z')
+ON CONFLICT(series_id) DO UPDATE SET title=excluded.title, publisher=excluded.publisher`,
+			sid, name)
+		r1aExec(t, store, `INSERT OR IGNORE INTO series_tags(series_id, tag) VALUES(?, '科幻'), (?, '冒险')`, sid, sid)
+		r1aExec(t, store, `INSERT OR IGNORE INTO series_genres(series_id, genre) VALUES(?, '奇幻')`, sid)
+		r1aExec(t, store, `INSERT OR IGNORE INTO series_authors(series_id, name, role) VALUES(?, '白羽千秋', 'writer')`, sid)
+		r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, summary, tags_json, authors_json)
+SELECT id, name || ' 特装版', '合成卷目简介', '["单行本"]', '[{"name":"白羽千秋","role":"writer"}]'
+FROM books WHERE series_id=?`, sid)
+	}
+	requireNoPlannerStats(t, store)
+
+	// Roll back FTS version markers in settings to "v3" so both full rebuild paths execute.
+	if err := store.SetSetting(ctx, searchFTSSeriesVersionKey, "v3"); err != nil {
+		t.Fatalf("set search_fts_series_version=v3: %v", err)
+	}
+	if err := store.SetSetting(ctx, searchFTSBooksVersionKey, "v3"); err != nil {
+		t.Fatalf("set search_fts_books_version=v3: %v", err)
+	}
+
+	// Instrument store.db via testsqlplan.WrapConnector (covers QueryContext, ExecContext,
+	// and PrepareContext -> StmtQueryContext / StmtExecContext).
+	tracker := testsqlplan.NewTracker(mainDBPlanGateConfig())
+	original := store.db
+	dsn := SQLiteFileURI(store.Path(), "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)")
+	traced := sql.OpenDB(testsqlplan.WrapConnector(original.Driver(), dsn, tracker))
+	traced.SetMaxOpenConns(4)
+	traced.SetMaxIdleConns(2)
+	t.Cleanup(func() {
+		store.db = original
+		_ = traced.Close()
+		tracker.Close()
+	})
+	store.db = traced
+
+	// 1. Trace rebuildSeriesFTS ("v3" -> currentSearchFTSVersion).
+	if err := store.rebuildSeriesFTS(ctx); err != nil {
+		t.Fatalf("rebuildSeriesFTS: %v", err)
+	}
+	store.ftsSeriesReady.Store(true)
+	gotSeriesVer, err := store.GetSetting(ctx, searchFTSSeriesVersionKey)
+	if err != nil || gotSeriesVer != currentSearchFTSVersion {
+		t.Fatalf("search_fts_series_version = %q (err=%v), want %q", gotSeriesVer, err, currentSearchFTSVersion)
+	}
+
+	// 2. Trace rebuildBooksFTS ("v3" -> currentSearchFTSVersion).
+	if err := store.rebuildBooksFTS(ctx); err != nil {
+		t.Fatalf("rebuildBooksFTS: %v", err)
+	}
+	store.ftsBooksReady.Store(true)
+	gotBooksVer, err := store.GetSetting(ctx, searchFTSBooksVersionKey)
+	if err != nil || gotBooksVer != currentSearchFTSVersion {
+		t.Fatalf("search_fts_books_version = %q (err=%v), want %q", gotBooksVer, err, currentSearchFTSVersion)
+	}
+
+	// 3. Generate dirty updates and deletions via triggers on the untraced fixture handle,
+	//    then trace syncDirtySearchFTSKind for both "s" (series) and "b" (books) including
+	//    prepared DELETE FROM *_search_fts / search_fts_dirty statements.
+	if _, err := original.ExecContext(ctx, `UPDATE series SET name = '一番星物语 修订版' WHERE id = 'fts-series-001'`); err != nil {
+		t.Fatalf("update series to dirty FTS: %v", err)
+	}
+	if _, err := original.ExecContext(ctx, `DELETE FROM series WHERE id = 'fts-series-024'`); err != nil {
+		t.Fatalf("delete series to dirty FTS: %v", err)
+	}
+	if _, err := original.ExecContext(ctx, `UPDATE books SET name = 'Vol 01 修订版.cbz' WHERE id = 'fts-series-002-book-a'`); err != nil {
+		t.Fatalf("update book to dirty FTS: %v", err)
+	}
+	if _, err := original.ExecContext(ctx, `DELETE FROM books WHERE id = 'fts-series-023-book-c'`); err != nil {
+		t.Fatalf("delete book to dirty FTS: %v", err)
+	}
+
+	ns, err := store.syncDirtySearchFTSKind(ctx, "s", searchFTSSeriesBatchSize)
+	if err != nil || ns == 0 {
+		t.Fatalf("syncDirtySearchFTSKind(s) = (%d, %v), want > 0", ns, err)
+	}
+	nb, err := store.syncDirtySearchFTSKind(ctx, "b", searchFTSBooksBatchSize)
+	if err != nil || nb == 0 {
+		t.Fatalf("syncDirtySearchFTSKind(b) = (%d, %v), want > 0", nb, err)
+	}
+
+	// 4. Verify upgraded FTS5 search hits canonicalized titles with clean query plans.
+	scopeCtx := WithUserScope(ctx, UserScope{UserID: "reader", AllLibraries: true, AllowNSFW: true, ShowNSFW: true})
+	foundSeries, totalSeries, err := store.SeriesPage(scopeCtx, SeriesQuery{Search: "一番星物语", Size: 10})
+	if err != nil || totalSeries == 0 || len(foundSeries) == 0 {
+		t.Fatalf("SeriesPage FTS after v3->v4 upgrade = (%d/%d, %v), want >= 1", len(foundSeries), totalSeries, err)
+	}
+	foundBooks, totalBooks, err := store.BooksPage(scopeCtx, BookQuery{Search: "修订版", Size: 10})
+	if err != nil || totalBooks == 0 || len(foundBooks) == 0 {
+		t.Fatalf("BooksPage FTS after v3->v4 upgrade = (%d/%d, %v), want >= 1", len(foundBooks), totalBooks, err)
+	}
+
+	tracker.AssertNoViolations(t)
+
+	opCounts := make(map[string]int)
+	for _, rec := range tracker.Records() {
+		opCounts[rec.Op]++
+	}
+	captured := tracker.Count()
+	t.Logf("main DB FTS v3->%s upgrade + dirty sync captured %d explainable SQL statements (ops=%v), violations=0",
+		currentSearchFTSVersion, captured, opCounts)
+	if captured == 0 {
+		t.Fatal("expected > 0 captured SQL statements during FTS upgrade and dirty sync")
+	}
+	if opCounts["QueryContext"] == 0 || opCounts["ExecContext"] == 0 || opCounts["StmtExecContext"] == 0 {
+		t.Fatalf("expected QueryContext, ExecContext, and StmtExecContext to all be captured, got ops=%v", opCounts)
 	}
 }

@@ -1,0 +1,609 @@
+package testsqlplan
+
+import (
+	"database/sql"
+	"database/sql/driver"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func seedMinimalBangumiFixture(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := t.Context()
+	// Intentionally NO reverse index on bgm_subject_relations.related_subject_id
+	// and NO ANALYZE (zero sqlite_stat1 rows).
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE bgm_subjects (
+  id INTEGER PRIMARY KEY,
+  is_series INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE bgm_subject_relations (
+  subject_id INTEGER NOT NULL,
+  relation_type INTEGER NOT NULL,
+  related_subject_id INTEGER NOT NULL,
+  PRIMARY KEY (subject_id, relation_type, related_subject_id)
+);
+CREATE TABLE bgm_terms (
+  term_key TEXT NOT NULL,
+  subject_id INTEGER NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (term_key, subject_id)
+);
+CREATE INDEX idx_bgm_terms_key ON bgm_terms(term_key);
+INSERT INTO bgm_subjects(id, is_series, name) VALUES (1, 1, 'Parent Series'), (2, 0, 'Vol 1');
+INSERT INTO bgm_subject_relations(subject_id, relation_type, related_subject_id) VALUES (1, 1003, 2);
+INSERT INTO bgm_terms(term_key, subject_id, is_primary) VALUES ('parentseries', 1, 1), ('vol1', 2, 1);
+`); err != nil {
+		t.Fatalf("seed minimal fixture: %v", err)
+	}
+	// Verify sqlite_stat1 does not exist (no ANALYZE).
+	var statCnt int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'`).Scan(&statCnt); err != nil || statCnt != 0 {
+		t.Fatalf("expected zero sqlite_stat1 tables, got %d (err=%v)", statCnt, err)
+	}
+}
+
+func TestAnalyzerR1CorrelatedExistsNegativeAndPositive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := Config{
+		LargeTables: []string{"bgm_subjects", "bgm_subject_relations", "bgm_terms"},
+	}
+
+	t.Run("negative_v452_correlated_exists_caught_under_50ms", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		started := time.Now()
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id
+FROM bgm_subjects s
+WHERE EXISTS (
+  SELECT 1 FROM bgm_subject_relations r
+  WHERE r.related_subject_id = s.id
+)`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		_ = rows.Close()
+		elapsed := time.Since(started)
+		t.Logf("negative R1 correlated EXISTS elapsed=%s captured=%d ids=%v", elapsed, tr.Count(), ids)
+
+		if elapsed >= 50*time.Millisecond {
+			t.Fatalf("negative R1 check took %s, want < 50ms", elapsed)
+		}
+		if tr.Count() != 1 {
+			t.Fatalf("captured = %d, want 1", tr.Count())
+		}
+		violations := tr.Violations()
+		if len(violations) == 0 {
+			t.Fatalf("expected R1 violation on correlated EXISTS without reverse index, got 0; plan:\n%s", tr.Records()[0].PlanTree)
+		}
+		foundR1 := false
+		for _, v := range violations {
+			t.Logf("caught violation: %s", v.String())
+			if v.Rule == "R1" && v.Table == "bgm_subject_relations" {
+				foundR1 = true
+			}
+		}
+		if !foundR1 {
+			t.Fatalf("expected R1 violation on bgm_subject_relations, got: %+v", violations)
+		}
+	})
+
+	t.Run("negative_v452_four_col_covering_index_full_scan_correlated_exists", func(t *testing.T) {
+		// Mirror the production 4-column bgm_subject_relations schema (with sort_order)
+		// where SQLite chooses SCAN r USING COVERING INDEX sqlite_autoindex_bgm_subject_relations_1
+		// (still an O(N*M) full index scan inside CORRELATED SCALAR SUBQUERY).
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		if _, err := db.ExecContext(ctx, `
+CREATE TABLE bgm_subjects (id INTEGER PRIMARY KEY, is_series INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE bgm_subject_relations (
+  subject_id INTEGER NOT NULL,
+  relation_type INTEGER NOT NULL,
+  related_subject_id INTEGER NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subject_id, relation_type, related_subject_id)
+);
+INSERT INTO bgm_subjects VALUES (1, 1), (2, 0);
+INSERT INTO bgm_subject_relations VALUES (1, 1003, 2, 1);`); err != nil {
+			t.Fatal(err)
+		}
+		tr.Reset()
+
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id
+FROM bgm_subjects s
+WHERE EXISTS (
+  SELECT 1 FROM bgm_subject_relations r
+  WHERE r.relation_type = 1003 AND r.related_subject_id = s.id
+)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		violations := tr.Violations()
+		foundR1 := false
+		for _, v := range violations {
+			if v.Rule == "R1" && v.Table == "bgm_subject_relations" {
+				foundR1 = true
+			}
+		}
+		if !foundR1 {
+			t.Fatalf("expected R1 violation on 4-col covering-index correlated full SCAN, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
+		}
+	})
+
+	t.Run("negative_correlated_list_subquery", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id
+FROM bgm_subjects s
+WHERE s.id IN (
+  SELECT r.related_subject_id FROM bgm_subject_relations r
+  WHERE r.subject_id <> s.id AND r.related_subject_id = s.id
+)`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		violations := tr.Violations()
+		foundR1 := false
+		for _, v := range violations {
+			if v.Rule == "R1" && v.Table == "bgm_subject_relations" {
+				foundR1 = true
+			}
+		}
+		if !foundR1 {
+			t.Fatalf("expected R1 violation on correlated IN subquery, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
+		}
+	})
+
+	t.Run("positive_preload_linear_join_and_post_index_correlated", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// Linear O(R) preload join (no reverse index needed): join #1 is r, join #2 is PK seek on p.
+		rows, err := db.QueryContext(ctx, `
+SELECT r.related_subject_id
+FROM bgm_subject_relations r
+JOIN bgm_subjects p ON p.id = r.subject_id
+WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
+		if err != nil {
+			t.Fatalf("preload join failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+		tr.AssertNoViolations(t)
+
+		// Adding reverse covering index makes even correlated lookup indexed (zero bare SCAN).
+		if _, err := db.ExecContext(ctx, `
+CREATE INDEX idx_bgm_subject_relations_rel
+  ON bgm_subject_relations(relation_type, related_subject_id, subject_id)`); err != nil {
+			t.Fatal(err)
+		}
+		rows2, err := db.QueryContext(ctx, `
+SELECT s.id
+FROM bgm_subjects s
+WHERE EXISTS (
+  SELECT 1 FROM bgm_subject_relations r
+  WHERE r.relation_type = 1003 AND r.related_subject_id = s.id
+)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows2.Next() {
+		}
+		_ = rows2.Close()
+		tr.AssertNoViolations(t)
+		if tr.Count() != 2 {
+			t.Fatalf("captured = %d, want 2", tr.Count())
+		}
+	})
+}
+
+func TestAnalyzerR2InnerJoinLoopScanNegativeAndPositive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := Config{
+		LargeTables: []string{"bgm_subjects", "bgm_subject_relations", "bgm_terms"},
+	}
+
+	t.Run("negative_cross_join_unindexed_inner_loop", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// CROSS JOIN fixes outer=s and inner=r; non-equality range prevents automatic index.
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id, r.related_subject_id
+FROM bgm_subjects s
+CROSS JOIN bgm_subject_relations r ON r.related_subject_id >= s.id`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		violations := tr.Violations()
+		foundR2 := false
+		for _, v := range violations {
+			t.Logf("caught R2 violation: %s", v.String())
+			if v.Rule == "R2" && v.Table == "bgm_subject_relations" {
+				foundR2 = true
+			}
+		}
+		if !foundR2 {
+			t.Fatalf("expected R2 violation on inner join bare SCAN, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
+		}
+	})
+
+	t.Run("positive_materialized_cte_alias_no_false_positive", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// CTE _page aliased as r does NOT collide with bgm_subject_relations alias r inside CTE.
+		rows, err := db.QueryContext(ctx, `
+WITH _total AS (SELECT count(*) AS total FROM bgm_subjects),
+_page AS MATERIALIZED (
+  SELECT r.subject_id AS id FROM bgm_subject_relations r WHERE r.subject_id = 1
+)
+SELECT _total.total, s.name
+FROM _total
+LEFT JOIN _page r ON 1=1
+JOIN bgm_subjects s ON s.id = r.id`)
+		if err != nil {
+			t.Fatalf("CTE query failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+		tr.AssertNoViolations(t)
+		if tr.Count() != 1 {
+			t.Fatalf("captured = %d, want 1", tr.Count())
+		}
+	})
+}
+
+func TestAnalyzerR3FilteredWriteScanNegativeAllowlistAndPositive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("negative_exec_and_prepared_stmt_and_legacy_driver", func(t *testing.T) {
+		cfg := Config{
+			LargeTables: []string{"bgm_subjects", "bgm_terms"},
+		}
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// 1. ExecContext DELETE with WHERE on unindexed bgm_terms.subject_id -> R3.
+		if _, err := db.ExecContext(ctx, `DELETE FROM bgm_terms WHERE subject_id = ?`, 2); err != nil {
+			t.Fatal(err)
+		}
+		// 2. PrepareContext + StmtExecContext UPDATE with WHERE on unindexed bgm_subjects.name -> R3.
+		stmt, err := db.PrepareContext(ctx, `UPDATE bgm_subjects SET is_series = ? WHERE name = ?`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stmt.ExecContext(ctx, 1, "Vol 1"); err != nil {
+			t.Fatal(err)
+		}
+		_ = stmt.Close()
+
+		// 3. PrepareContext + StmtQueryContext (correlated EXISTS -> R1)
+		qStmt, err := db.PrepareContext(ctx, `
+SELECT s.id FROM bgm_subjects s
+WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qRows, err := qStmt.QueryContext(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for qRows.Next() {
+		}
+		_ = qRows.Close()
+		_ = qStmt.Close()
+
+		// 4. Direct driver legacy Prepare + Stmt.Exec & Stmt.Query -> R3 & R1.
+		conn, err := WrapConnector(nil, ":memory:", tr).Connect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.(driver.ExecerContext).ExecContext(ctx,
+			`CREATE TABLE bgm_subjects(id INTEGER PRIMARY KEY);
+			 CREATE TABLE bgm_terms(term_key TEXT, subject_id INTEGER, PRIMARY KEY(term_key, subject_id));
+			 INSERT INTO bgm_subjects VALUES(1);`, nil); err != nil {
+			t.Fatal(err)
+		}
+		legacyStmt, err := conn.Prepare(`DELETE FROM bgm_terms WHERE subject_id = ?`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacyStmt.Exec([]driver.Value{int64(99)}); err != nil {
+			t.Fatal(err)
+		}
+		_ = legacyStmt.Close()
+
+		legacyQStmt, err := conn.Prepare(`SELECT s.id FROM bgm_subjects s WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lRows, err := legacyQStmt.Query(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = lRows.Close()
+		_ = legacyQStmt.Close()
+
+		violations := tr.Violations()
+		var gotOps []string
+		for _, rec := range tr.Records() {
+			gotOps = append(gotOps, rec.Op)
+		}
+		t.Logf("captured ops=%v violations=%d", gotOps, len(violations))
+		if len(violations) < 5 {
+			t.Fatalf("expected >= 5 violations across ExecContext/StmtExecContext/StmtQueryContext/StmtExec/StmtQuery, got %d: %+v", len(violations), violations)
+		}
+		r1Count, r3Count := 0, 0
+		for _, v := range violations {
+			switch v.Rule {
+			case "R1":
+				r1Count++
+			case "R3":
+				r3Count++
+			default:
+				t.Errorf("unexpected violation rule: %s", v.String())
+			}
+		}
+		if r1Count != 2 || r3Count != 3 {
+			t.Fatalf("expected 2 R1 and 3 R3 violations, got R1=%d R3=%d", r1Count, r3Count)
+		}
+	})
+
+	t.Run("positive_allowlist_and_indexed_writes_and_unfiltered_delete", func(t *testing.T) {
+		cfg := Config{
+			LargeTables: []string{"bgm_subjects", "bgm_terms"},
+			AllowFullScanPredicates: []AllowFullScanPredicate{
+				{
+					Table:       "bgm_terms",
+					SQLContains: "subject_id IN (SELECT id FROM _repair_ids)",
+					Reason:      "single-pass temp-table batch repair delete",
+				},
+			},
+		}
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// Indexed DELETE (by term_key PK/index) -> allowed.
+		if _, err := db.ExecContext(ctx, `DELETE FROM bgm_terms WHERE term_key = ?`, "vol1"); err != nil {
+			t.Fatal(err)
+		}
+		// Indexed UPDATE (by id INTEGER PRIMARY KEY) -> allowed.
+		if _, err := db.ExecContext(ctx, `UPDATE bgm_subjects SET name = ? WHERE id = ?`, "Updated", 2); err != nil {
+			t.Fatal(err)
+		}
+		// Explicitly allowlisted single-pass temp-table DELETE -> allowed.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE _repair_ids(id INTEGER PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO _repair_ids(id) VALUES(1)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM bgm_terms WHERE subject_id IN (SELECT id FROM _repair_ids)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		// Unfiltered DELETE without WHERE (also in a multi-statement batch) -> allowed.
+		if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_bgm_terms_key; DELETE FROM bgm_terms;`); err != nil {
+			t.Fatal(err)
+		}
+
+		tr.AssertNoViolations(t)
+		if tr.Count() != 4 {
+			t.Fatalf("captured = %d, want 4 (indexed DELETE, indexed UPDATE, allowlisted batch DELETE, unfiltered DELETE)", tr.Count())
+		}
+	})
+}
+
+func TestAnalyzerFTS5UnindexedScanNegativeAndPositive(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := Config{
+		LargeTables: []string{"ext_entries"},
+		FTSTables:   []string{"ext_fts"},
+	}
+	db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE ext_entries (entry_id TEXT PRIMARY KEY, raw_title TEXT NOT NULL);
+CREATE VIRTUAL TABLE ext_fts USING fts5(entry_id UNINDEXED, text, tokenize='unicode61');
+INSERT INTO ext_entries(entry_id, raw_title) VALUES ('100', 'Starlight Journey');
+INSERT INTO ext_fts(rowid, entry_id, text) VALUES (1, '100', 'starlight journey');
+`); err != nil {
+		t.Fatal(err)
+	}
+	tr.Reset()
+
+	// Positive queries: MATCH, rowid point lookup, rowid range, unfiltered MIN/MAX(rowid).
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT entry_id FROM ext_fts WHERE ext_fts MATCH ?`, []any{`"starlight"`}},
+		{`SELECT entry_id FROM ext_fts WHERE rowid = ?`, []any{1}},
+		{`SELECT rowid, entry_id FROM ext_fts WHERE rowid >= ? AND rowid <= ? ORDER BY rowid ASC LIMIT 1`, []any{1, 10}},
+		{`SELECT COALESCE(MIN(rowid), 0), COALESCE(MAX(rowid), 0) FROM ext_fts`, nil},
+	} {
+		rows, err := db.QueryContext(ctx, tc.sql, tc.args...)
+		if err != nil {
+			t.Fatalf("positive query %q: %v", tc.sql, err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+	}
+	tr.AssertNoViolations(t)
+	if tr.Count() != 4 {
+		t.Fatalf("positive FTS captured = %d, want 4", tr.Count())
+	}
+
+	// Negative query: filtering on UNINDEXED column entry_id triggers VIRTUAL TABLE INDEX 0: full scan.
+	tr.Reset()
+	rows, err := db.QueryContext(ctx, `SELECT text FROM ext_fts WHERE entry_id = ?`, "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	_ = rows.Close()
+	violations := tr.Violations()
+	if len(violations) == 0 || violations[0].Rule != "FTS_UNINDEXED" {
+		t.Fatalf("expected FTS_UNINDEXED violation for ext_fts.entry_id = ?, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
+	}
+	t.Logf("caught FTS_UNINDEXED violation: %s", violations[0].String())
+}
+
+func TestGlobalDriverSessionAndConcurrentRaceSafety(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "concurrent.db")
+
+	tr := NewSession(t, Config{
+		LargeTables: []string{"items"},
+		DSNContains: dir,
+	})
+
+	db, err := sql.Open(Register(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Skipped statements: PRAGMA, CREATE, plain INSERT ... VALUES.
+	if _, err := db.ExecContext(ctx, `
+PRAGMA journal_mode = WAL;
+CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+INSERT INTO items(id, name) VALUES (1, 'a'), (2, 'b');
+`); err != nil {
+		t.Fatal(err)
+	}
+	if tr.Count() != 0 {
+		t.Fatalf("expected 0 captured statements for DDL/PRAGMA/INSERT-VALUES, got %d", tr.Count())
+	}
+
+	// Concurrent queries and prepared statements under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				var name string
+				if err := db.QueryRowContext(ctx, `SELECT name FROM items WHERE id = ?`, (id%2)+1).Scan(&name); err != nil {
+					t.Errorf("concurrent query: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	tr.AssertNoViolations(t)
+	if tr.Count() != 80 {
+		t.Fatalf("captured = %d, want 80", tr.Count())
+	}
+}
+
+func TestShouldExplainSQLAndSplitSQLStatements(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"SELECT 1", true},
+		{"  -- leading comment\n  /* block */ SELECT * FROM t", true},
+		{"WITH c AS (SELECT 1) SELECT * FROM c", true},
+		{"UPDATE t SET a=1 WHERE id=1", true},
+		{"DELETE FROM t WHERE id=1", true},
+		{"INSERT INTO t(a) SELECT a FROM s", true},
+		{"REPLACE INTO t(a) SELECT a FROM s", true},
+		{"INSERT INTO t(a) VALUES (1)", false},
+		{"INSERT OR REPLACE INTO t(a) VALUES ('SELECT inside string')", false},
+		{"PRAGMA table_info(t)", false},
+		{"BEGIN IMMEDIATE", false},
+		{"COMMIT", false},
+		{"ROLLBACK", false},
+		{"SAVEPOINT sp1", false},
+		{"RELEASE sp1", false},
+		{"CREATE TABLE t(id INT)", false},
+		{"DROP TABLE IF EXISTS t", false},
+		{"ALTER TABLE t ADD COLUMN c TEXT", false},
+		{"ANALYZE", false},
+		{"VACUUM", false},
+		{"ATTACH DATABASE ':memory:' AS m", false},
+		{"DETACH DATABASE m", false},
+		{"EXPLAIN QUERY PLAN SELECT 1", false},
+	} {
+		if got := ShouldExplainSQL(tc.sql); got != tc.want {
+			t.Errorf("ShouldExplainSQL(%q) = %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+
+	stmts := SplitSQLStatements(`
+-- comment with ; semicolon
+CREATE TABLE t(id INT, label TEXT DEFAULT 'a;b');
+CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.id); END;
+DELETE FROM t;
+`)
+	if len(stmts) != 3 {
+		t.Fatalf("SplitSQLStatements returned %d statements, want 3: %#v", len(stmts), stmts)
+	}
+	if !strings.HasPrefix(stmts[2], "DELETE FROM t") {
+		t.Fatalf("3rd split statement = %q, want DELETE FROM t", stmts[2])
+	}
+}

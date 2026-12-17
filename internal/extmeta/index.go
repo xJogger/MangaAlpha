@@ -110,7 +110,7 @@ func BuildSidecarIndex(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
-	sideDB, err := sql.Open("sqlite", database.SQLiteFileURI(stagingPath, ""))
+	sideDB, err := openExtmetaSQLite(database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return fmt.Errorf("create sidecar sqlite: %w", err)
 	}

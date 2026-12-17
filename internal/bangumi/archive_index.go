@@ -50,11 +50,38 @@ const (
 var (
 	allowLoopbackForTest atomic.Bool
 
+	archiveSQLiteDriverMu   sync.RWMutex
+	archiveSQLiteDriverName = "sqlite"
+
 	maxArchiveDownloadBytes    int64 = 2 << 30
 	maxArchiveZipEntryBytes    int64 = 4 << 30
 	maxArchiveZipLineBytes           = 32 << 20
 	archiveDownloadIdleTimeout       = netguard.DefaultDownloadIdleTimeout
 )
+
+func openArchiveSQLite(dsn string) (*sql.DB, error) {
+	archiveSQLiteDriverMu.RLock()
+	driverName := archiveSQLiteDriverName
+	archiveSQLiteDriverMu.RUnlock()
+	return sql.Open(driverName, dsn)
+}
+
+// SetTestSQLiteDriver overrides the SQLite driver name used by bangumi archive
+// connections (production default is "sqlite") and returns a restore callback.
+func SetTestSQLiteDriver(name string) func() {
+	if strings.TrimSpace(name) == "" {
+		name = "sqlite"
+	}
+	archiveSQLiteDriverMu.Lock()
+	prev := archiveSQLiteDriverName
+	archiveSQLiteDriverName = name
+	archiveSQLiteDriverMu.Unlock()
+	return func() {
+		archiveSQLiteDriverMu.Lock()
+		archiveSQLiteDriverName = prev
+		archiveSQLiteDriverMu.Unlock()
+	}
+}
 
 func validateArchiveURL(raw string) error {
 	if allowLoopbackForTest.Load() {
@@ -1007,7 +1034,7 @@ func (a *ArchiveIndex) ImportFromZipFileWithDigest(
 	_ = os.Remove(stagingPath)
 	defer os.Remove(stagingPath)
 
-	buildDB, err := sql.Open("sqlite", database.SQLiteFileURI(stagingPath, ""))
+	buildDB, err := openArchiveSQLite(database.SQLiteFileURI(stagingPath, ""))
 	if err != nil {
 		return err
 	}
@@ -1824,7 +1851,7 @@ func openArchiveReadOnlySnapshot(dbPath string, logger *slog.Logger) (
 	backfill map[string]int64,
 	ok bool,
 ) {
-	opened, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "mode=ro&_pragma=query_only(1)"))
+	opened, err := openArchiveSQLite(database.SQLiteFileURI(dbPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		if logger != nil {
 			logger.Warn("open Bangumi archive index", "error", err)
@@ -2007,7 +2034,7 @@ func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
 		if ctx.Err() != nil {
 			return "", "", false
 		}
-		roDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
+		roDB, err := openArchiveSQLite(database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
 		if err != nil {
 			if a.logger != nil {
 				a.logger.Warn("open readonly Bangumi archive for phase-1 upgrade precompute", "error", err)
@@ -2123,7 +2150,7 @@ func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
 	hasPrecomputed bool,
 	backfill map[string]int64,
 ) {
-	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
+	rwDB, err := openArchiveSQLite(database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		if a.logger != nil {
 			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)

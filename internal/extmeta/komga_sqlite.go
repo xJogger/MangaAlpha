@@ -173,7 +173,7 @@ func openReadOnlySQLiteWithMode(path string, immutable bool) (*sql.DB, error) {
 		query += "&readonly_shm=1"
 	}
 	query += "&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", database.SQLiteFileURI(abs, query))
+	db, err := openExtmetaSQLite(database.SQLiteFileURI(abs, query))
 	if err != nil {
 		return nil, err
 	}

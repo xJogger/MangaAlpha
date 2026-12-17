@@ -288,7 +288,7 @@ LIMIT ?`, lastGID, galleryPatchScanBatch)
 
 func patchGallerySidecarFile(ctx context.Context, indexPath string, expectedCount int64, dirty []dirtyGalleryEntry) (int, error) {
 	if len(dirty) == 0 {
-		rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(indexPath, "mode=rw&_pragma=busy_timeout(10000)&_pragma=journal_mode(DELETE)"))
+		rwDB, err := openExtmetaSQLite(database.SQLiteFileURI(indexPath, "mode=rw&_pragma=busy_timeout(10000)&_pragma=journal_mode(DELETE)"))
 		if err != nil {
 			return 0, fmt.Errorf("open sidecar rw for version update: %w", err)
 		}
@@ -307,7 +307,7 @@ func patchGallerySidecarFile(ctx context.Context, indexPath string, expectedCoun
 		return 0, nil
 	}
 
-	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(indexPath, "_txlock=immediate&_pragma=busy_timeout(10000)"))
+	rwDB, err := openExtmetaSQLite(database.SQLiteFileURI(indexPath, "_txlock=immediate&_pragma=busy_timeout(10000)"))
 	if err != nil {
 		return 0, fmt.Errorf("open sidecar rw: %w", err)
 	}

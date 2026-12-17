@@ -80,7 +80,7 @@ func tryOpenCompanionFTS(ftsPath, expectedSig string) (*sql.DB, bool) {
 	if _, err := os.Stat(ftsPath); err != nil {
 		return nil, false
 	}
-	db, err := sql.Open("sqlite", database.SQLiteFileURI(ftsPath, "mode=ro&_pragma=query_only(1)"))
+	db, err := openArchiveSQLite(database.SQLiteFileURI(ftsPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		return nil, false
 	}
@@ -353,7 +353,7 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 // BuildFTSCompanionStandalone builds a companion FTS DB at dstFTSPath by reading
 // srcArchivePath strictly read-only (useful for dry-run tooling targeting /tmp).
 func BuildFTSCompanionStandalone(ctx context.Context, srcArchivePath, dstFTSPath string) error {
-	srcDB, err := sql.Open("sqlite", database.SQLiteFileURI(srcArchivePath, "mode=ro&_pragma=query_only(1)"))
+	srcDB, err := openArchiveSQLite(database.SQLiteFileURI(srcArchivePath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		return err
 	}
@@ -384,7 +384,7 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	srcDB, err := sql.Open("sqlite", database.SQLiteFileURI(srcDBPath, "mode=ro&_pragma=query_only(1)"))
+	srcDB, err := openArchiveSQLite(database.SQLiteFileURI(srcDBPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
 		return fmt.Errorf("open readonly bangumi archive: %w", err)
 	}
@@ -410,7 +410,7 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 		}
 	}()
 
-	buildDB, err := sql.Open("sqlite", database.SQLiteFileURI(tmpPath, ""))
+	buildDB, err := openArchiveSQLite(database.SQLiteFileURI(tmpPath, ""))
 	if err != nil {
 		return fmt.Errorf("create companion fts tmp db: %w", err)
 	}

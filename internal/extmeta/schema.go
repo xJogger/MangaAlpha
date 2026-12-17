@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	_ "modernc.org/sqlite"
@@ -117,6 +118,35 @@ type Entry struct {
 	gallery          bool
 }
 
+var (
+	extmetaSQLiteDriverMu   sync.RWMutex
+	extmetaSQLiteDriverName = "sqlite"
+)
+
+func openExtmetaSQLite(dsn string) (*sql.DB, error) {
+	extmetaSQLiteDriverMu.RLock()
+	driverName := extmetaSQLiteDriverName
+	extmetaSQLiteDriverMu.RUnlock()
+	return sql.Open(driverName, dsn)
+}
+
+// SetTestSQLiteDriver overrides the SQLite driver name used by extmeta SQLite
+// connections (production default is "sqlite") and returns a restore callback.
+func SetTestSQLiteDriver(name string) func() {
+	if strings.TrimSpace(name) == "" {
+		name = "sqlite"
+	}
+	extmetaSQLiteDriverMu.Lock()
+	prev := extmetaSQLiteDriverName
+	extmetaSQLiteDriverName = name
+	extmetaSQLiteDriverMu.Unlock()
+	return func() {
+		extmetaSQLiteDriverMu.Lock()
+		extmetaSQLiteDriverName = prev
+		extmetaSQLiteDriverMu.Unlock()
+	}
+}
+
 func openReadOnlySQLite(path string) (*sql.DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("sqlite path must not be empty")
@@ -125,7 +155,7 @@ func openReadOnlySQLite(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", database.SQLiteFileURI(abs, "mode=ro&immutable=1&_pragma=query_only(1)"))
+	db, err := openExtmetaSQLite(database.SQLiteFileURI(abs, "mode=ro&immutable=1&_pragma=query_only(1)"))
 	if err != nil {
 		return nil, err
 	}
