@@ -772,6 +772,7 @@ internal fun EinkShelfGridScreen(
     onBackSubPage: () -> Unit,
     onOpenSettings: () -> Unit,
     onSelectTab: (EinkMainTab) -> Unit,
+    availableUpdateVersion: String? = null,
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
     measureKey: Any = route,
@@ -853,7 +854,7 @@ internal fun EinkShelfGridScreen(
                         filled = activeSearch.isNotBlank(),
                     )
                     EinkMonoButton(
-                        label = "设置",
+                        label = if (!availableUpdateVersion.isNullOrBlank()) "设置·新" else "设置",
                         onClick = onOpenSettings,
                     )
                 }

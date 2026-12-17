@@ -83,6 +83,7 @@ import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -143,6 +144,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var showSearchDialog by mutableStateOf(false)
     private var showJumpDialog by mutableStateOf(false)
     private var showLibraryPicker by mutableStateOf(false)
+    private var availableUpdateVersion by mutableStateOf<String?>(null)
     private var epubDialogBook by mutableStateOf<EinkBookItem?>(null)
     private var epubDialogState by mutableStateOf<EinkEpubDialogState>(EinkEpubDialogState.Idle)
     private var pendingDownloadedEpub: EinkDownloadedEpub? = null
@@ -200,6 +202,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
         val savedUrl = bootstrapPrefs.remoteUrl()
         shelfPrefs = EinkShelfPrefs.load(this, savedUrl)
+        availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -259,6 +262,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
             awaitingReaderResult = false
             replayPendingProgressAsync()
             loadCurrentRoute(silent = true)
+        }
+        refreshAutoUpdateCheck()
+    }
+
+    private fun refreshAutoUpdateCheck() {
+        // 24h non-metered silent check; indicator sits in existing Settings button so grid height never shifts. INVARIANT(§6.12)
+        availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
+        AutoUpdateChecker.maybeCheckInBackground(this) { release ->
+            if (!isFinishing && !isDestroyed && release != null && !release.version.isNullOrBlank()) {
+                availableUpdateVersion = release.version
+            }
         }
     }
 
@@ -482,6 +496,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 onBackSubPage = { popRouteOrHome() },
                                 onOpenSettings = { pushRoute(EinkRoute.Settings) },
                                 onSelectTab = { tab -> selectMainTab(tab) },
+                                availableUpdateVersion = availableUpdateVersion,
                                 coversReleased = coversReleasedForBackground,
                                 coverSessionEpoch = coverSessionEpoch,
                                 measureKey = activeMeasureKey,
@@ -1060,6 +1075,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         } else {
             listOf(newRouteEntry(EinkRoute.Home()))
         }
+        availableUpdateVersion = AutoUpdateChecker.getCachedAvailableVersion(this)
         noteNavigationForAutoRefresh()
         triggerLoadOrDeferForCurrentEntry()
     }
