@@ -376,6 +376,109 @@ def audit_sqlite_invariants(db_path: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# canaryprep binary resolution & multi-DB upgrade verification
+# ---------------------------------------------------------------------------
+
+
+def resolve_canaryprep_bin(explicit_bin: Path | None, perfseed_bin: Path) -> tuple[Path, Path | None]:
+    """Locate an existing canaryprep binary or compile ./cmd/canaryprep into a temp dir.
+
+    Returns `(binary_path, temp_dir_to_cleanup_or_None)`.
+    """
+    if explicit_bin is not None:
+        resolved = explicit_bin.resolve()
+        if not resolved.is_file():
+            raise RuntimeError(f"--canaryprep-bin not found: {resolved}")
+        return resolved, None
+
+    exe_name = "canaryprep.exe" if os.name == "nt" else "canaryprep"
+    sibling = perfseed_bin.resolve().parent / exe_name
+    if sibling.is_file():
+        return sibling, None
+
+    env_bin = os.environ.get("CANARYPREP_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).resolve()
+        if candidate.is_file():
+            return candidate, None
+
+    go_bin = shutil.which("go")
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    if go_bin is None or not (repo_root / "cmd" / "canaryprep").is_dir():
+        raise RuntimeError(
+            "canaryprep binary not found (pass --canaryprep-bin or ensure `go` is installed in repo checkout)"
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ma-canaryprep-bin-"))
+    target_bin = tmp_dir / exe_name
+    build_env = os.environ.copy()
+    build_env["CGO_ENABLED"] = "0"
+    res = subprocess.run(
+        [go_bin, "build", "-o", str(target_bin), "./cmd/canaryprep"],
+        cwd=str(repo_root),
+        env=build_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise RuntimeError(f"failed to build cmd/canaryprep ({res.returncode}): {res.stderr[-1000:]}")
+    return target_bin, tmp_dir
+
+
+def run_canaryprep_verify(
+    canaryprep_bin: Path,
+    data_dir: Path,
+    *,
+    expect_upgraded: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    cmd = [str(canaryprep_bin), "verify", "--data-dir", str(data_dir)]
+    if expect_upgraded:
+        cmd.append("--expect-upgraded")
+    res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=clean_process_env(),
+    )
+    payload: dict[str, Any]
+    try:
+        payload = json.loads(res.stdout) if res.stdout.strip() else {}
+    except json.JSONDecodeError:
+        payload = {
+            "passed": False,
+            "failures": [f"invalid_canaryprep_json:rc={res.returncode}:{(res.stderr or res.stdout)[-400:]}"],
+        }
+    if not isinstance(payload, dict):
+        payload = {"passed": False, "failures": [f"unexpected_canaryprep_output:rc={res.returncode}"]}
+    payload.setdefault("exitCode", res.returncode)
+    return res.returncode, payload
+
+
+def wait_for_canaryprep_upgrades(
+    canaryprep_bin: Path,
+    data_dir: Path,
+    *,
+    timeout: float = 180.0,
+    poll_interval: float = 0.5,
+) -> tuple[bool, float, dict[str, Any]]:
+    """Poll read-only `canaryprep verify --expect-upgraded` until background upgrades converge."""
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    last_payload: dict[str, Any] = {}
+    while True:
+        rc, payload = run_canaryprep_verify(canaryprep_bin, data_dir, expect_upgraded=True)
+        last_payload = payload
+        if rc == 0 and payload.get("passed") is True:
+            return True, round((time.perf_counter() - t0) * 1000.0, 2), payload
+        if time.monotonic() >= deadline:
+            return False, round((time.perf_counter() - t0) * 1000.0, 2), last_payload
+        time.sleep(poll_interval)
+
+
+# ---------------------------------------------------------------------------
 # dm-delay slow-HDD block device manager with guaranteed cleanup
 # ---------------------------------------------------------------------------
 
@@ -1234,6 +1337,9 @@ def run_chaos_sigkill_phase(
     slots: dict[str, Any],
     archives_dir: Path,
     storm_seconds: int,
+    canaryprep_bin: Path | None = None,
+    wait_for_upgrades: bool = False,
+    upgrade_wait_timeout: float = 180.0,
 ) -> dict[str, Any]:
     stop_storm = threading.Event()
     storm_counts = {"progressWrites": 0, "ingestNotifies": 0, "pageReads": 0}
@@ -1343,9 +1449,17 @@ def run_chaos_sigkill_phase(
 
     # Restart server to trigger SQLite WAL recovery + external_ingest_logs convergence.
     restart_ms = server.start(timeout=120.0)
-    # Give async startup recovery & background queues a brief settle window, then cleanly SIGTERM
-    # so async cache/download queues flush cleanly to disk before read-only audit.
+    # Give async startup recovery & background queues a brief settle window; when legacy
+    # aux DB upgrades are enabled, also wait until all background upgrades converge
+    # before sending SIGTERM so SIGKILL mid-upgrade cleanly recovers to target versions.
     time.sleep(0.5)
+    upgrade_converge_ms = 0.0
+    if wait_for_upgrades and canaryprep_bin is not None:
+        _, upgrade_converge_ms, _ = wait_for_canaryprep_upgrades(
+            canaryprep_bin,
+            server.data_dir,
+            timeout=upgrade_wait_timeout,
+        )
     server.stop_graceful(timeout=30.0)
 
     return {
@@ -1354,6 +1468,7 @@ def run_chaos_sigkill_phase(
         "sigkillPid": killed_pid,
         "sigkillAt": round(kill_ts, 3),
         "restartReadinessMs": round(restart_ms, 2),
+        "upgradeConvergeMs": upgrade_converge_ms,
     }
 
 
@@ -1402,7 +1517,23 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"(total rows: `{report['audit']['totalIngestLogs']}`)",
         f"- **shelf_revision.bulk_mode**: `{report['audit'].get('shelfRevisionBulkMode')}`",
         f"- **series.books_count drift rows**: `{report['audit'].get('seriesBooksCountDrift', 0)}`",
+        f"- **Initial Boot Readiness**: `{report.get('bootReadinessMs')} ms` "
+        f"(limit `{report.get('bootReadinessLimitMs', 5000.0)} ms`)",
     ]
+    canary_verify = report.get("canaryVerify")
+    if isinstance(canary_verify, dict):
+        lines += [
+            "",
+            "## Multi-DB Upgrade & quick_check Verification (`canaryprep verify`)",
+            "",
+            f"- **Status**: `{'PASS' if canary_verify.get('passed') else 'FAIL'}`",
+            f"- **Main DB FTS Versions**: series=`{canary_verify.get('mainFtsSeriesVersion')}`, "
+            f"books=`{canary_verify.get('mainFtsBooksVersion')}`",
+            f"- **Bangumi Archive**: terms=`{canary_verify.get('bangumiTermsVersion')}`, "
+            f"reverseIndex=`{canary_verify.get('bangumiRelReverseIndexPresent')}`, "
+            f"companionFTS=`{canary_verify.get('bangumiFtsVersion')}`",
+            f"- **Extmeta Sidecars**: `{canary_verify.get('sidecars')}`",
+        ]
     if report["failures"]:
         lines += ["", "## Failures", ""]
         for fail in report["failures"]:
@@ -1414,8 +1545,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mangaalpha-bin", type=Path, required=True, help="Path to mangaalpha server binary")
     parser.add_argument("--perfseed-bin", type=Path, required=True, help="Path to perfseed binary")
+    parser.add_argument(
+        "--canaryprep-bin",
+        type=Path,
+        default=None,
+        help="Optional path to canaryprep binary (auto-built from cmd/canaryprep when omitted)",
+    )
     parser.add_argument("--scale", choices=("smoke", "medium", "c1"), default="c1")
     parser.add_argument("--seed", type=int, default=20261203)
+    legacy_group = parser.add_mutually_exclusive_group()
+    legacy_group.add_argument(
+        "--with-legacy-aux-dbs",
+        dest="with_legacy_aux_dbs",
+        action="store_true",
+        default=True,
+        help="Pass --with-legacy-aux-dbs to perfseed and verify async multi-DB upgrades (default)",
+    )
+    legacy_group.add_argument(
+        "--no-legacy-aux-dbs",
+        dest="with_legacy_aux_dbs",
+        action="store_false",
+        help="Disable legacy aux DB seeding and upgrade assertions",
+    )
     parser.add_argument("--soak-seconds", type=int, default=300)
     parser.add_argument("--chaos-storm-seconds", type=int, default=5)
     parser.add_argument("--threads", type=int, default=2)
@@ -1433,6 +1584,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--image-size-gb", type=int, default=30)
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--boot-readiness-limit-ms", type=float, default=5000.0)
+    parser.add_argument("--upgrade-wait-timeout", type=float, default=180.0)
     parser.add_argument("--admin-p95-limit-ms", type=float, default=2000.0)
     parser.add_argument("--rss-growth-limit-ratio", type=float, default=3.0)
     return parser.parse_args(argv)
@@ -1442,23 +1595,24 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
 
-    with managed_workspace(
-        use_dm_delay=args.use_dm_delay,
-        work_dir=args.work_dir,
-        image_size_gb=args.image_size_gb,
-        read_delay_ms=args.dm_read_delay_ms,
-        write_delay_ms=args.dm_write_delay_ms,
-        require_dm_delay=args.require_dm_delay,
-    ) as (workspace, disk_info):
-        fixture_dir = workspace / "fixture"
-        archives_dir = fixture_dir / "archives"
-        server_log = workspace / "mangaalpha.log"
+    canaryprep_bin, canaryprep_tmp_dir = resolve_canaryprep_bin(args.canaryprep_bin, args.perfseed_bin)
+    try:
+        with managed_workspace(
+            use_dm_delay=args.use_dm_delay,
+            work_dir=args.work_dir,
+            image_size_gb=args.image_size_gb,
+            read_delay_ms=args.dm_read_delay_ms,
+            write_delay_ms=args.dm_write_delay_ms,
+            require_dm_delay=args.require_dm_delay,
+        ) as (workspace, disk_info):
+            fixture_dir = workspace / "fixture"
+            archives_dir = fixture_dir / "archives"
+            server_log = workspace / "mangaalpha.log"
 
-        with mock_webdav_server(archives_dir) as dav:
-            # 1. Generate synthetic fixture via perfseed.
-            t_seed = time.perf_counter()
-            seed_res = subprocess.run(
-                [
+            with mock_webdav_server(archives_dir) as dav:
+                # 1. Generate synthetic fixture via perfseed (with legacy aux DBs by default).
+                t_seed = time.perf_counter()
+                seed_cmd = [
                     str(args.perfseed_bin.resolve()),
                     "--scale",
                     args.scale,
@@ -1468,91 +1622,119 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                     str(fixture_dir),
                     "--webdav-url",
                     dav.url,
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=clean_process_env(),
-            )
-            if seed_res.returncode != 0:
-                raise RuntimeError(f"perfseed failed ({seed_res.returncode}): {seed_res.stderr[-1000:]}")
-            seed_ms = round((time.perf_counter() - t_seed) * 1000.0, 2)
-
-            manifest = json.loads((fixture_dir / "slots.json").read_text(encoding="utf-8"))
-            slots = manifest["slots"]
-            admin_creds = manifest["credentials"]["admin"]
-            data_dir = fixture_dir / "data"
-
-            # 2. Launch mangaalpha server.
-            server = ServerHandle(args.mangaalpha_bin, data_dir, server_log)
-            try:
-                boot_ms = round(server.start(timeout=180.0), 2)
-                client = ApiClient.login(server.origin, admin_creds["username"], admin_creds["password"])
-
-                # 3. Read-only browse zero-unpack gate.
-                browse_gate = verify_readonly_browse_zero_unpack(client, dav, slots)
-                if not browse_gate["passed"]:
-                    failures.append("readonly_browse_zero_unpack_failed")
-
-                # 4. Phase A: Mixed-workload soak.
-                soak_report = run_soak_phase(
-                    server=server,
-                    client_template=client,
-                    dav=dav,
-                    slots=slots,
-                    archives_dir=archives_dir,
-                    soak_seconds=args.soak_seconds,
-                    threads=args.threads,
+                ]
+                if args.with_legacy_aux_dbs:
+                    seed_cmd.append("--with-legacy-aux-dbs")
+                seed_res = subprocess.run(
+                    seed_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=clean_process_env(),
                 )
-                if soak_report["metrics"]["totalUnexpected5xx"] > 0:
-                    failures.append(f"soak_http_5xx:{soak_report['metrics']['totalUnexpected5xx']}")
-                if soak_report["webdavStats"]["fullGetViolations"] > 0:
-                    failures.append(f"webdav_full_get_violations:{soak_report['webdavStats']['fullGetViolations']}")
-                for admin_bucket in ("admin_status", "admin_cache"):
-                    b = soak_report["metrics"]["buckets"].get(admin_bucket)
-                    if b and b["p95Ms"] > args.admin_p95_limit_ms:
-                        failures.append(f"{admin_bucket}_p95_exceeded:{b['p95Ms']}>{args.admin_p95_limit_ms}")
-                if (
-                    len(soak_report["procSamples"]) >= 3
-                    and soak_report["rssGrowthRatio"] > args.rss_growth_limit_ratio
-                ):
-                    failures.append(
-                        f"rss_growth_exceeded:{soak_report['rssGrowthRatio']}>{args.rss_growth_limit_ratio}"
+                if seed_res.returncode != 0:
+                    raise RuntimeError(f"perfseed failed ({seed_res.returncode}): {seed_res.stderr[-1000:]}")
+                seed_ms = round((time.perf_counter() - t_seed) * 1000.0, 2)
+
+                manifest = json.loads((fixture_dir / "slots.json").read_text(encoding="utf-8"))
+                slots = manifest["slots"]
+                admin_creds = manifest["credentials"]["admin"]
+                data_dir = fixture_dir / "data"
+
+                # 2. Launch mangaalpha server and enforce hard /health <= 5.0s readiness gate.
+                server = ServerHandle(args.mangaalpha_bin, data_dir, server_log)
+                try:
+                    boot_timeout = max(30.0, (args.boot_readiness_limit_ms / 1000.0) * 6.0)
+                    boot_ms = round(server.start(timeout=boot_timeout), 2)
+                    if boot_ms > args.boot_readiness_limit_ms:
+                        failures.append(
+                            f"boot_readiness_exceeded:{boot_ms}>{args.boot_readiness_limit_ms}"
+                        )
+                    client = ApiClient.login(server.origin, admin_creds["username"], admin_creds["password"])
+
+                    # 3. Read-only browse zero-unpack gate.
+                    browse_gate = verify_readonly_browse_zero_unpack(client, dav, slots)
+                    if not browse_gate["passed"]:
+                        failures.append("readonly_browse_zero_unpack_failed")
+
+                    # 4. Phase A: Mixed-workload soak.
+                    soak_report = run_soak_phase(
+                        server=server,
+                        client_template=client,
+                        dav=dav,
+                        slots=slots,
+                        archives_dir=archives_dir,
+                        soak_seconds=args.soak_seconds,
+                        threads=args.threads,
                     )
+                    if soak_report["metrics"]["totalUnexpected5xx"] > 0:
+                        failures.append(f"soak_http_5xx:{soak_report['metrics']['totalUnexpected5xx']}")
+                    if soak_report["webdavStats"]["fullGetViolations"] > 0:
+                        failures.append(f"webdav_full_get_violations:{soak_report['webdavStats']['fullGetViolations']}")
+                    for admin_bucket in ("admin_status", "admin_cache"):
+                        b = soak_report["metrics"]["buckets"].get(admin_bucket)
+                        if b and b["p95Ms"] > args.admin_p95_limit_ms:
+                            failures.append(f"{admin_bucket}_p95_exceeded:{b['p95Ms']}>{args.admin_p95_limit_ms}")
+                    if (
+                        len(soak_report["procSamples"]) >= 3
+                        and soak_report["rssGrowthRatio"] > args.rss_growth_limit_ratio
+                    ):
+                        failures.append(
+                            f"rss_growth_exceeded:{soak_report['rssGrowthRatio']}>{args.rss_growth_limit_ratio}"
+                        )
 
-                # 5. Phase B: Write storm + SIGKILL + restart + graceful stop.
-                chaos_report = run_chaos_sigkill_phase(
-                    server=server,
-                    client_template=client,
-                    slots=slots,
-                    archives_dir=archives_dir,
-                    storm_seconds=args.chaos_storm_seconds,
+                    # 5. Phase B: Write storm + SIGKILL + restart + upgrade convergence + graceful stop.
+                    chaos_report = run_chaos_sigkill_phase(
+                        server=server,
+                        client_template=client,
+                        slots=slots,
+                        archives_dir=archives_dir,
+                        storm_seconds=args.chaos_storm_seconds,
+                        canaryprep_bin=canaryprep_bin,
+                        wait_for_upgrades=args.with_legacy_aux_dbs,
+                        upgrade_wait_timeout=args.upgrade_wait_timeout,
+                    )
+                finally:
+                    server.stop_graceful(timeout=20.0)
+
+                # 6. Read-only SQLite crash-recovery & zero-drift rollup audit.
+                audit_report = audit_sqlite_invariants(data_dir / DATABASE_NAME)
+                if not audit_report["passed"]:
+                    failures.extend(audit_report["failures"])
+
+                # 7. Multi-DB quick_check & upgraded-version verification via canaryprep verify.
+                canary_rc, canary_verify = run_canaryprep_verify(
+                    canaryprep_bin,
+                    data_dir,
+                    expect_upgraded=args.with_legacy_aux_dbs,
                 )
-            finally:
-                server.stop_graceful(timeout=20.0)
+                if canary_rc != 0 or not canary_verify.get("passed"):
+                    detail = canary_verify.get("failures") or [f"exit_code_{canary_rc}"]
+                    failures.append(f"canaryprep_verify_failed:{detail}")
 
-            # 6. Read-only SQLite crash-recovery & zero-drift rollup audit.
-            audit_report = audit_sqlite_invariants(data_dir / DATABASE_NAME)
-            if not audit_report["passed"]:
-                failures.extend(audit_report["failures"])
-
-            # Check server log for Go panics.
-            log_text = server_log.read_text(encoding="utf-8", errors="replace") if server_log.is_file() else ""
-            panic_detected = ("panic:" in log_text) or ("fatal error:" in log_text)
-            if panic_detected:
-                failures.append("server_panic_detected_in_log")
+                # Check server log for Go panics.
+                log_text = server_log.read_text(encoding="utf-8", errors="replace") if server_log.is_file() else ""
+                panic_detected = ("panic:" in log_text) or ("fatal error:" in log_text)
+                if panic_detected:
+                    failures.append("server_panic_detected_in_log")
+    finally:
+        if canaryprep_tmp_dir is not None and canaryprep_tmp_dir.exists():
+            shutil.rmtree(canaryprep_tmp_dir, ignore_errors=True)
 
     report = {
         "passed": len(failures) == 0,
         "scale": args.scale,
         "seed": args.seed,
+        "withLegacyAuxDbs": args.with_legacy_aux_dbs,
         "seedDurationMs": seed_ms,
         "bootReadinessMs": boot_ms,
+        "bootReadinessLimitMs": args.boot_readiness_limit_ms,
         "disk": disk_info,
         "browseZeroUnpack": browse_gate,
         "soak": soak_report,
         "chaos": chaos_report,
         "audit": audit_report,
+        "canaryVerify": canary_verify,
         "panicDetected": panic_detected,
         "failures": failures,
     }
