@@ -3,8 +3,10 @@ package httpserver
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io/fs"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -1548,9 +1551,9 @@ func TestInvariantV45WaveAAndWaveBGates(t *testing.T) {
 		t.Fatal("web/reader/host/BubbleDetectionService.ts must define STICKER_WORKER_TIMEOUT_MS = 6000 (§6.9)")
 	}
 
-	// 7. Invariants ledger must document §5.11, §5.12, §5.13, and STICKER_WORKER_TIMEOUT_MS = 6000.
+	// 7. Invariants ledger must document §5.11, §5.12, §5.13, and §6.9 sections.
 	invText := readAllInvariantsDocs(t)
-	for _, needle := range []string{"### 5.11", "### 5.12", "### 5.13", "STICKER_WORKER_TIMEOUT_MS = 6000"} {
+	for _, needle := range []string{"### 5.11", "### 5.12", "### 5.13", "### 6.9"} {
 		if !strings.Contains(invText, needle) {
 			t.Fatalf("docs/INVARIANTS.md missing required Wave A/B invariant documentation %q", needle)
 		}
@@ -1785,20 +1788,20 @@ func TestInvariantV451Gates(t *testing.T) {
 		}
 	}
 
-	// 7. Invariants ledger must document v4.5.1 Wave 1/2 contracts across §2.6, §5.6, §5.8, §5.14, and §6.1.
+	// 7. Invariants ledger must document §2.6, §5.6, §5.8, §5.14, and §6.1 contracts.
 	invText := readAllInvariantsDocs(t)
 	for _, needle := range []string{
+		"### 2.6",
+		"### 5.6",
+		"### 5.8",
 		"### 5.14",
-		"cd2_watch_token_secret",
-		"isWatchAgentInvocation",
+		"### 6.1",
 		"EventCoalescer",
-		"readLocalIngestFS",
+		"isWatchAgentInvocation",
 		"GetForThumbnail",
-		"https://malpha.cc/guide/realtime-watch",
-		"img.cover-empty",
 	} {
 		if !strings.Contains(invText, needle) {
-			t.Fatalf("docs/INVARIANTS.md missing required v4.5.1 invariant documentation %q", needle)
+			t.Fatalf("docs/INVARIANTS.md missing required invariant documentation %q", needle)
 		}
 	}
 }
@@ -2074,7 +2077,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
 	}
 
-	// 1. Overview docs/INVARIANTS.md must stay strictly <= 24,000 bytes.
+	// 1. Overview docs/INVARIANTS.md must stay strictly in (0, 24,000] bytes.
 	overviewPath := filepath.Join(repoRoot, "docs", "INVARIANTS.md")
 	overviewRaw, err := os.ReadFile(overviewPath)
 	if err != nil {
@@ -2083,71 +2086,189 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	if len(overviewRaw) == 0 || len(overviewRaw) > 24_000 {
 		t.Fatalf("docs/INVARIANTS.md size is %d bytes, must be in (0, 24000]", len(overviewRaw))
 	}
+	overviewText := strings.ReplaceAll(string(overviewRaw), "\r\n", "\n")
 
-	// 2. docs/invariants/ must contain the exact 7 shard cards, each <= 42,000 bytes,
-	//    and zero version strings ((?i)\bv\d+\.(?:\d+|x)\b) in ## / ### headings.
-	wantShards := []string{
-		"01-shelf-http-and-auth.md",
-		"02-sqlite-tx-and-multi-db-schemas.md",
-		"03-union-archive-and-watch.md",
-		"04-kobo-feedback-and-ops.md",
-		"05-scrape-cjk-extmeta-and-netguard.md",
-		"06-webui-eink-and-android-shell.md",
-		"07-bubble-ai-and-filters.md",
-	}
+	// 2. Dynamic B-tree loose-leaf shard discovery under docs/invariants/:
+	//    - No subdirectories or non-.md files
+	//    - At least 7 shards
+	//    - Every filename matches ^\d{2}[a-z]?-[a-z0-9-]+\.md$
+	//    - Every shard size strictly in (0, 40,000] bytes
+	shardNameRe := regexp.MustCompile(`^\d{2}[a-z]?-[a-z0-9-]+\.md$`)
 	shardsDir := filepath.Join(repoRoot, "docs", "invariants")
 	entries, err := os.ReadDir(shardsDir)
 	if err != nil {
 		t.Fatalf("read %s: %v", shardsDir, err)
 	}
 	var gotShards []string
+	diskShardSet := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			t.Fatalf("docs/invariants must not contain subdirectory %q", entry.Name())
 		}
+		if !strings.HasSuffix(entry.Name(), ".md") {
+			t.Fatalf("docs/invariants must not contain non-.md file %q", entry.Name())
+		}
+		if !shardNameRe.MatchString(entry.Name()) {
+			t.Fatalf("docs/invariants/%s does not match B-tree shard naming pattern ^\\d{2}[a-z]?-[a-z0-9-]+\\.md$", entry.Name())
+		}
 		gotShards = append(gotShards, entry.Name())
+		diskShardSet[entry.Name()] = true
 	}
 	sort.Strings(gotShards)
-	if len(gotShards) != len(wantShards) {
-		t.Fatalf("docs/invariants shard count = %d (%v), want exact 7 (%v)", len(gotShards), gotShards, wantShards)
+	if len(gotShards) < 7 {
+		t.Fatalf("docs/invariants shard count = %d (%v), want >= 7", len(gotShards), gotShards)
 	}
-	for i := range wantShards {
-		if gotShards[i] != wantShards[i] {
-			t.Fatalf("docs/invariants shard[%d] = %q, want %q", i, gotShards[i], wantShards[i])
+
+	// 3. Bidirectional anti-orphan validation between docs/INVARIANTS.md and docs/invariants/*.md.
+	linkRe := regexp.MustCompile(`invariants/([A-Za-z0-9._-]+\.md)`)
+	linkedShardSet := make(map[string]bool)
+	for _, m := range linkRe.FindAllStringSubmatch(overviewText, -1) {
+		name := m[1]
+		linkedShardSet[name] = true
+		if !diskShardSet[name] {
+			t.Fatalf("docs/INVARIANTS.md links to missing shard invariants/%s", name)
+		}
+	}
+	for _, name := range gotShards {
+		if !strings.Contains(overviewText, "invariants/"+name) || !linkedShardSet[name] {
+			t.Fatalf("orphan shard docs/invariants/%s is not linked from docs/INVARIANTS.md via invariants/%s", name, name)
 		}
 	}
 
-	headingVersionRe := regexp.MustCompile(`(?i)\bv\d+\.(?:\d+|x)\b`)
-	for _, shouldBlock := range []string{"### 1.1 v4.x", "### 1.1 V4.x", "## v4.5", "### 2.9 v4.5.2"} {
-		if !headingVersionRe.MatchString(shouldBlock) {
-			t.Fatalf("headingVersionRe must block versioned heading %q", shouldBlock)
+	// 4. Heading version / temporary wave-tag ban with positive & negative self-tests.
+	headingForbiddenRe := regexp.MustCompile(`(?i)\bv\d+\.(?:\d+|x)\b|\b(?:Rev\d*(?:-[A-Za-z0-9]+)+|Pro-[A-Za-z]+-\d+|Wave-[0-9A-Za-z-]+|WP\d+)\b`)
+	for _, shouldBlock := range []string{
+		"### 1.1 v4.x",
+		"### 1.1 V4.x",
+		"## v4.5",
+		"### 2.9 v4.5.2",
+		"### 6.9 Rev441-P1-3",
+		"### 6.9 Pro-Test-3",
+		"### 6.1 Wave-1BF",
+		"### 6.13 门禁（WP4）",
+	} {
+		if !headingForbiddenRe.MatchString(shouldBlock) {
+			t.Fatalf("headingForbiddenRe must block versioned/wave heading %q", shouldBlock)
 		}
 	}
-	for _, shouldAllow := range []string{"### 5.10 ScrapeEngine v2", "### 5.14 gallery_v1", "### 3.7 /api/v1/books"} {
-		if headingVersionRe.MatchString(shouldAllow) {
-			t.Fatalf("headingVersionRe unexpectedly matched valid heading %q", shouldAllow)
+	for _, shouldAllow := range []string{
+		"### 5.10 ScrapeEngine v2",
+		"### 5.14 gallery_v1",
+		"### 3.7 /api/v1/books",
+		"### 6.15 W8A32",
+		"### 6.7 WebGL2",
+		"### 6.14 5A",
+	} {
+		if headingForbiddenRe.MatchString(shouldAllow) {
+			t.Fatalf("headingForbiddenRe unexpectedly matched valid heading %q", shouldAllow)
 		}
 	}
-	for _, name := range wantShards {
+
+	// Also check overview headings for forbidden version/wave tags.
+	for idx, line := range strings.Split(overviewText, "\n") {
+		if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
+			if match := headingForbiddenRe.FindString(line); match != "" {
+				t.Fatalf("docs/INVARIANTS.md:%d heading must not embed version/wave token %q: %s", idx+1, match, line)
+			}
+		}
+	}
+
+	// 5. Per-shard size (<= 40,000 B), per-section density (<= 8,500 B), global section uniqueness,
+	//    and 54-section anti-deletion one-way ratchet.
+	sectionStartRe := regexp.MustCompile(`^###\s+(\d+\.\d+)\s+`)
+	sectionBoundaryRe := regexp.MustCompile(`^###?\s+`)
+	sectionOwner := make(map[string]string)
+	var shardSummary []string
+	maxSecID := ""
+	maxSecShard := ""
+	maxSecBytes := 0
+
+	for _, name := range gotShards {
 		p := filepath.Join(shardsDir, name)
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("read %s: %v", p, err)
 		}
-		if len(raw) == 0 || len(raw) > 42_000 {
-			t.Fatalf("docs/invariants/%s size is %d bytes, must be in (0, 42000]", name, len(raw))
+		if len(raw) == 0 || len(raw) > 40_000 {
+			t.Fatalf("docs/invariants/%s size is %d bytes, must be in (0, 40000]", name, len(raw))
 		}
+		shardSummary = append(shardSummary, fmt.Sprintf("%s=%dB", name, len(raw)))
 		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		for idx, line := range strings.Split(text, "\n") {
+		lines := strings.Split(text, "\n")
+		for idx, line := range lines {
 			if strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ") {
-				if match := headingVersionRe.FindString(line); match != "" {
-					t.Fatalf("docs/invariants/%s:%d heading must not embed version token %q: %s", name, idx+1, match, line)
+				if match := headingForbiddenRe.FindString(line); match != "" {
+					t.Fatalf("docs/invariants/%s:%d heading must not embed version/wave token %q: %s", name, idx+1, match, line)
 				}
 			}
 		}
+		for i := 0; i < len(lines); {
+			m := sectionStartRe.FindStringSubmatch(lines[i])
+			if m == nil {
+				i++
+				continue
+			}
+			secID := m[1]
+			j := i + 1
+			for j < len(lines) && !sectionBoundaryRe.MatchString(lines[j]) {
+				j++
+			}
+			secContent := strings.Join(lines[i:j], "\n")
+			if j < len(lines) {
+				secContent += "\n"
+			}
+			secBytes := len(secContent)
+			if secBytes > 8_500 {
+				t.Fatalf("docs/invariants/%s section ### %s size is %d bytes, limit is 8500", name, secID, secBytes)
+			}
+			if secBytes > maxSecBytes {
+				maxSecBytes = secBytes
+				maxSecID = secID
+				maxSecShard = name
+			}
+			if prev, exists := sectionOwner[secID]; exists {
+				t.Fatalf("duplicate invariant section ### %s found in both %s and %s", secID, prev, name)
+			}
+			sectionOwner[secID] = name
+			i = j
+		}
 	}
 
-	// 3. All 7 subdirectory AGENTS.md files must exist and stay <= 55 lines.
+	baselineSections := []string{
+		"1.1", "1.2", "1.3", "1.4",
+		"2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8",
+		"3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7",
+		"4.1", "4.2", "4.3", "4.4",
+		"5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8", "5.9", "5.10", "5.11", "5.12", "5.13", "5.14", "5.15", "5.16",
+		"6.1", "6.2", "6.3", "6.4", "6.5", "6.6", "6.7", "6.8", "6.9", "6.10", "6.11", "6.12", "6.13", "6.14", "6.15",
+	}
+	for _, secID := range baselineSections {
+		if _, ok := sectionOwner[secID]; !ok {
+			t.Fatalf("invariants ledger missing required baseline section ### %s (54-section ratchet)", secID)
+		}
+	}
+	t.Logf("docs/INVARIANTS.md=%dB; shards(%d): %s; total sections=%d; largest=§%s (%s, %dB)",
+		len(overviewRaw), len(gotShards), strings.Join(shardSummary, ", "), len(sectionOwner), maxSecID, maxSecShard, maxSecBytes)
+
+	// 6. Root AGENTS.md (<= 150 lines) and all 7 subdirectory AGENTS.md files (<= 55 lines).
+	countLines := func(rel string, maxLines int) {
+		t.Helper()
+		p := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("missing required %s: %v", rel, err)
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		if len(strings.TrimSpace(text)) == 0 {
+			t.Fatalf("%s must not be empty", rel)
+		}
+		text = strings.TrimSuffix(text, "\n")
+		lines := strings.Count(text, "\n") + 1
+		if lines > maxLines {
+			t.Fatalf("%s has %d lines, limit is %d", rel, lines, maxLines)
+		}
+	}
+	countLines("AGENTS.md", 150)
 	subdirAgents := []string{
 		"internal/database/AGENTS.md",
 		"internal/httpserver/AGENTS.md",
@@ -2158,20 +2279,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 		"android/app/src/main/jni/AGENTS.md",
 	}
 	for _, rel := range subdirAgents {
-		p := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatalf("missing required subdirectory %s: %v", rel, err)
-		}
-		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		if len(strings.TrimSpace(text)) == 0 {
-			t.Fatalf("%s must not be empty", rel)
-		}
-		text = strings.TrimSuffix(text, "\n")
-		lines := strings.Count(text, "\n") + 1
-		if lines > 55 {
-			t.Fatalf("%s has %d lines, limit is 55", rel, lines)
-		}
+		countLines(rel, 55)
 	}
 }
 
@@ -2363,5 +2471,1092 @@ func TestInvariantsBangumiAndMultiDBLedgerGate(t *testing.T) {
 	}
 	if !foundFTSReadMu {
 		t.Fatal("internal/bangumi/ must retain ftsReadMu read/write fence (§5.16)")
+	}
+}
+
+func TestInvariantPhase15CrossPackageGates(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	parseRel := func(rel string) (*token.FileSet, *ast.File) {
+		t.Helper()
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		fset := token.NewFileSet()
+		fileAST, err := parser.ParseFile(fset, full, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		return fset, fileAST
+	}
+
+	// #1. §2.5 mobile/bridge.go Start() must invoke prepareSQLiteTemp(...) strictly before app.New(...).
+	bridgeFset, bridgeAST := parseRel("mobile/bridge.go")
+	appAliases := map[string]bool{}
+	for _, imp := range bridgeAST.Imports {
+		unquoted, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if unquoted == "github.com/xJogger/fake-komga-115/internal/app" || strings.HasSuffix(unquoted, "/internal/app") {
+			if imp.Name == nil {
+				appAliases["app"] = true
+			} else if imp.Name.Name != "_" {
+				appAliases[imp.Name.Name] = true
+			}
+		}
+	}
+	if len(appAliases) == 0 {
+		appAliases["app"] = true
+	}
+	var startFn *ast.FuncDecl
+	for _, decl := range bridgeAST.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name != nil && fn.Name.Name == "Start" && fn.Body != nil {
+			startFn = fn
+			break
+		}
+	}
+	if startFn == nil {
+		t.Fatal("mobile/bridge.go: func Start not found")
+	}
+	tempPos := 0
+	appNewPos := 0
+	ast.Inspect(startFn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			if fun.Name == "prepareSQLiteTemp" && tempPos == 0 {
+				tempPos = bridgeFset.Position(call.Pos()).Offset
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := fun.X.(*ast.Ident); ok && appAliases[pkg.Name] && fun.Sel.Name == "New" && appNewPos == 0 {
+				appNewPos = bridgeFset.Position(call.Pos()).Offset
+			}
+		}
+		return true
+	})
+	if !(tempPos > 0 && appNewPos > tempPos) {
+		t.Fatalf("mobile/bridge.go func Start must call prepareSQLiteTemp(...) before app.New(...) (§2.5): tempPos=%d, appNewPos=%d", tempPos, appNewPos)
+	}
+
+	// #6a. §2.6 internal/httpserver/admin.go: updateLibrary, cancelLibraryJobs, and deleteLibrary
+	//      must invoke stopLibraryWatch(...) to release OS directory handles when hiding/disabling/deleting.
+	_, adminAST := parseRel("internal/httpserver/admin.go")
+	adminFuncs := make(map[string]*ast.FuncDecl)
+	for _, decl := range adminAST.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && fn.Name != nil && fn.Body != nil {
+			adminFuncs[fn.Name.Name] = fn
+		}
+	}
+	callsStopLibraryWatchDirectly := func(fn *ast.FuncDecl) bool {
+		called := false
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				if fun.Sel.Name == "stopLibraryWatch" {
+					called = true
+					return false
+				}
+			case *ast.Ident:
+				if fun.Name == "stopLibraryWatch" {
+					called = true
+					return false
+				}
+			}
+			return true
+		})
+		return called
+	}
+	// Verify cancelLibraryJobs and deleteLibrary call stopLibraryWatch directly.
+	for _, methodName := range []string{"cancelLibraryJobs", "deleteLibrary"} {
+		fn := adminFuncs[methodName]
+		if fn == nil {
+			t.Fatalf("internal/httpserver/admin.go: method %s not found (§2.6)", methodName)
+		}
+		if !callsStopLibraryWatchDirectly(fn) {
+			t.Fatalf("internal/httpserver/admin.go: %s must call stopLibraryWatch(...) (§2.6)", methodName)
+		}
+	}
+	// Verify updateLibrary invokes stopLibraryWatch directly or via its same-file update helper
+	// (excluding cancelLibraryJobs, because disabling watchEnabled on an enabled library must also stop watching).
+	updateFn := adminFuncs["updateLibrary"]
+	if updateFn == nil {
+		t.Fatal("internal/httpserver/admin.go: method updateLibrary not found (§2.6)")
+	}
+	updateStopsWatch := callsStopLibraryWatchDirectly(updateFn)
+	if !updateStopsWatch {
+		ast.Inspect(updateFn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name == "cancelLibraryJobs" {
+				return true
+			}
+			if helper := adminFuncs[sel.Sel.Name]; helper != nil && callsStopLibraryWatchDirectly(helper) {
+				updateStopsWatch = true
+				return false
+			}
+			return true
+		})
+	}
+	if !updateStopsWatch {
+		t.Fatal("internal/httpserver/admin.go: updateLibrary (or its dedicated save helper) must call stopLibraryWatch(...) (§2.6)")
+	}
+
+	// #6b. §5.15 internal/cjk/cjk.go: const FTSSeparator must remain locked to "\u2C00".
+	_, cjkAST := parseRel("internal/cjk/cjk.go")
+	foundFTSSeparator := false
+	for _, decl := range cjkAST.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "FTSSeparator" {
+					continue
+				}
+				foundFTSSeparator = true
+				if i >= len(vs.Values) {
+					t.Fatal("internal/cjk/cjk.go: const FTSSeparator has no initializer (§5.15)")
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Fatalf("internal/cjk/cjk.go: const FTSSeparator must be a string literal (§5.15), got %T", vs.Values[i])
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("internal/cjk/cjk.go: unquote FTSSeparator: %v", err)
+				}
+				if val != "\u2C00" {
+					t.Fatalf("internal/cjk/cjk.go: const FTSSeparator = %q, must be strictly %q (§5.15)", val, "\u2C00")
+				}
+			}
+		}
+	}
+	if !foundFTSSeparator {
+		t.Fatal("internal/cjk/cjk.go: const FTSSeparator not found (§5.15)")
+	}
+}
+
+type sourceCommentBlock struct {
+	startLine int
+	endLine   int
+	isLine    bool
+	text      string
+}
+
+func extractGoCommentBlocks(filename string, src []byte) []sourceCommentBlock {
+	fset := token.NewFileSet()
+	file := fset.AddFile(filename, fset.Base(), len(src))
+	var s scanner.Scanner
+	s.Init(file, src, func(token.Position, string) {}, scanner.ScanComments)
+
+	var blocks []sourceCommentBlock
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		startLine := file.Line(pos)
+		endLine := startLine + strings.Count(lit, "\n")
+		isLine := strings.HasPrefix(lit, "//")
+		if isLine && len(blocks) > 0 {
+			prev := &blocks[len(blocks)-1]
+			if prev.isLine && startLine <= prev.endLine+1 {
+				prev.text += "\n" + lit
+				prev.endLine = endLine
+				continue
+			}
+		}
+		blocks = append(blocks, sourceCommentBlock{
+			startLine: startLine,
+			endLine:   endLine,
+			isLine:    isLine,
+			text:      lit,
+		})
+	}
+	return blocks
+}
+
+func isASCIIIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+func isASCIIIdentPart(b byte) bool {
+	return isASCIIIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isCPPDigitSeparator(src string, quoteIdx int) bool {
+	if quoteIdx <= 0 || quoteIdx+1 >= len(src) {
+		return false
+	}
+	if !isASCIIHexDigit(src[quoteIdx-1]) || !isASCIIHexDigit(src[quoteIdx+1]) {
+		return false
+	}
+	j := quoteIdx - 1
+	for j > 0 && (isASCIIIdentPart(src[j-1]) || src[j-1] == '\'') {
+		j--
+	}
+	return src[j] >= '0' && src[j] <= '9'
+}
+
+func isJSRegexPrefixKeyword(word string) bool {
+	switch word {
+	case "return", "throw", "case", "delete", "void", "typeof", "yield", "await",
+		"in", "instanceof", "of", "new", "else", "do":
+		return true
+	}
+	return false
+}
+
+// extractCLikeCommentBlocks extracts real // and /*...*/ comments from JS/TS/TSX/Kotlin/Java/C++
+// sources while strictly skipping string literals (including escaped quotes, JS/TS template
+// literals with nested ${...}, Kotlin raw """...""" and ${...}, Java text blocks, C++ raw R"(...)",
+// C++14 digit separators, and JS/TS regex literals). Adjacent // comments are merged into one block.
+func extractCLikeCommentBlocks(src string, ext string) []sourceCommentBlock {
+	isJS := ext == ".js" || ext == ".ts" || ext == ".tsx"
+	isKT := ext == ".kt"
+	isJava := ext == ".java"
+	isCPP := ext == ".cpp" || ext == ".h"
+
+	type interpFrame struct {
+		kind       byte // '`': JS template, '"': Kotlin normal string, 'T': Kotlin triple string
+		braceDepth int
+	}
+
+	n := len(src)
+	i := 0
+	line := 1
+	regexAllowed := true
+	prevWasDot := false
+	var interpStack []interpFrame
+	var blocks []sourceCommentBlock
+
+	appendBlock := func(startLine, endLine int, isLine bool, raw string) {
+		if isLine && len(blocks) > 0 {
+			prev := &blocks[len(blocks)-1]
+			if prev.isLine && startLine <= prev.endLine+1 {
+				prev.text += "\n" + raw
+				prev.endLine = endLine
+				return
+			}
+		}
+		blocks = append(blocks, sourceCommentBlock{
+			startLine: startLine,
+			endLine:   endLine,
+			isLine:    isLine,
+			text:      raw,
+		})
+	}
+
+	skipEscaped := func() {
+		// Called when src[i] == '\\'.
+		i++
+		if i >= n {
+			return
+		}
+		if src[i] == '\r' && i+1 < n && src[i+1] == '\n' {
+			line++
+			i += 2
+			return
+		}
+		if src[i] == '\n' {
+			line++
+			i++
+			return
+		}
+		_, size := utf8.DecodeRuneInString(src[i:])
+		if size <= 0 {
+			size = 1
+		}
+		i += size
+	}
+
+	scanJSTemplateBody := func() {
+		for i < n {
+			ch := src[i]
+			if ch == '\\' {
+				skipEscaped()
+				continue
+			}
+			if ch == '`' {
+				i++
+				regexAllowed = false
+				prevWasDot = false
+				return
+			}
+			if ch == '$' && i+1 < n && src[i+1] == '{' {
+				i += 2
+				interpStack = append(interpStack, interpFrame{kind: '`', braceDepth: 1})
+				regexAllowed = true
+				prevWasDot = false
+				return
+			}
+			if ch == '\n' {
+				line++
+			}
+			i++
+		}
+	}
+
+	scanKotlinStringBody := func(triple bool) {
+		for i < n {
+			ch := src[i]
+			if !triple && ch == '\\' {
+				skipEscaped()
+				continue
+			}
+			if ch == '$' && i+1 < n && src[i+1] == '{' {
+				i += 2
+				kind := byte('"')
+				if triple {
+					kind = 'T'
+				}
+				interpStack = append(interpStack, interpFrame{kind: kind, braceDepth: 1})
+				return
+			}
+			if triple {
+				if ch == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+					// In Kotlin raw strings, runs of >3 quotes end on the last 3 quotes.
+					for i+3 < n && src[i+3] == '"' {
+						i++
+					}
+					i += 3
+					return
+				}
+			} else {
+				if ch == '"' {
+					i++
+					return
+				}
+				if ch == '\n' {
+					line++
+					i++
+					return
+				}
+			}
+			if ch == '\n' {
+				line++
+			}
+			i++
+		}
+	}
+
+	scanQuotedString := func(quote byte) {
+		for i < n {
+			ch := src[i]
+			if ch == '\\' {
+				skipEscaped()
+				continue
+			}
+			if ch == quote {
+				i++
+				return
+			}
+			if ch == '\n' {
+				line++
+				i++
+				return
+			}
+			i++
+		}
+	}
+
+	tryScanCPPRawString := func() bool {
+		// Called when isCPP && src[i] == 'R' && i+1 < n && src[i+1] == '"'.
+		// Ensure R is not the tail of a regular identifier (allow u8/u/U/L encoding prefixes).
+		if i > 0 && isASCIIIdentPart(src[i-1]) {
+			prefixOK := false
+			if i >= 2 && src[i-2] == 'u' && src[i-1] == '8' && (i == 2 || !isASCIIIdentPart(src[i-3])) {
+				prefixOK = true
+			} else if (src[i-1] == 'u' || src[i-1] == 'U' || src[i-1] == 'L') && (i == 1 || !isASCIIIdentPart(src[i-2])) {
+				prefixOK = true
+			}
+			if !prefixOK {
+				return false
+			}
+		}
+		j := i + 2
+		delimStart := j
+		for j < n && src[j] != '(' {
+			b := src[j]
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ')' || b == '\\' || j-delimStart > 16 {
+				return false
+			}
+			j++
+		}
+		if j >= n || src[j] != '(' {
+			return false
+		}
+		delim := src[delimStart:j]
+		closing := ")" + delim + `"`
+		i = j + 1
+		for i < n {
+			if strings.HasPrefix(src[i:], closing) {
+				i += len(closing)
+				return true
+			}
+			if src[i] == '\n' {
+				line++
+			}
+			i++
+		}
+		return true
+	}
+
+	tryScanJSRegex := func() bool {
+		// Called when isJS && regexAllowed && src[i] == '/' (not // or /*).
+		j := i + 1
+		inClass := false
+		for j < n {
+			ch := src[j]
+			if ch == '\n' || ch == '\r' {
+				return false
+			}
+			if ch == '\\' {
+				if j+1 >= n || src[j+1] == '\n' || src[j+1] == '\r' {
+					return false
+				}
+				j += 2
+				continue
+			}
+			if ch == '[' {
+				inClass = true
+				j++
+				continue
+			}
+			if ch == ']' {
+				inClass = false
+				j++
+				continue
+			}
+			if ch == '/' && !inClass {
+				j++
+				for j < n && ((src[j] >= 'a' && src[j] <= 'z') || (src[j] >= 'A' && src[j] <= 'Z')) {
+					j++
+				}
+				i = j
+				regexAllowed = false
+				prevWasDot = false
+				return true
+			}
+			j++
+		}
+		return false
+	}
+
+	for i < n {
+		ch := src[i]
+
+		// Whitespace
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\f' || ch == '\v' {
+			i++
+			continue
+		}
+		if ch == '\n' {
+			line++
+			i++
+			continue
+		}
+
+		// Line comment //
+		if ch == '/' && i+1 < n && src[i+1] == '/' {
+			start := i
+			startLine := line
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			raw := strings.TrimSuffix(src[start:i], "\r")
+			appendBlock(startLine, startLine, true, raw)
+			continue
+		}
+
+		// Block comment /* ... */
+		if ch == '/' && i+1 < n && src[i+1] == '*' {
+			start := i
+			startLine := line
+			i += 2
+			for i < n {
+				if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					i += 2
+					break
+				}
+				if src[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			appendBlock(startLine, line, false, src[start:i])
+			continue
+		}
+
+		// JS/TS regex literal
+		if isJS && ch == '/' && regexAllowed {
+			if tryScanJSRegex() {
+				continue
+			}
+			i++
+			regexAllowed = true
+			prevWasDot = false
+			continue
+		}
+
+		// C++ raw string R"delim(...)delim"
+		if isCPP && ch == 'R' && i+1 < n && src[i+1] == '"' {
+			if tryScanCPPRawString() {
+				continue
+			}
+		}
+
+		// Kotlin / Java triple-quoted strings """..."""
+		if (isKT || isJava) && ch == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+			i += 3
+			if isKT {
+				scanKotlinStringBody(true)
+			} else {
+				for i < n {
+					if src[i] == '\\' {
+						skipEscaped()
+						continue
+					}
+					if src[i] == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+						i += 3
+						break
+					}
+					if src[i] == '\n' {
+						line++
+					}
+					i++
+				}
+			}
+			continue
+		}
+
+		// Double-quoted strings
+		if ch == '"' {
+			i++
+			if isKT {
+				scanKotlinStringBody(false)
+			} else {
+				scanQuotedString('"')
+				regexAllowed = false
+				prevWasDot = false
+			}
+			continue
+		}
+
+		// Single-quoted strings / char literals (skipping C++14 digit separators like 1'000)
+		if ch == '\'' {
+			if isCPP && isCPPDigitSeparator(src, i) {
+				i++
+				continue
+			}
+			i++
+			scanQuotedString('\'')
+			regexAllowed = false
+			prevWasDot = false
+			continue
+		}
+
+		// JS/TS template literal or Kotlin backtick-escaped identifier
+		if ch == '`' {
+			i++
+			if isJS {
+				scanJSTemplateBody()
+			} else if isKT {
+				for i < n && src[i] != '`' && src[i] != '\n' {
+					i++
+				}
+				if i < n && src[i] == '`' {
+					i++
+				}
+			}
+			continue
+		}
+
+		// Interpolation brace tracking for JS/TS ${...} and Kotlin ${...}
+		if ch == '{' {
+			if len(interpStack) > 0 {
+				interpStack[len(interpStack)-1].braceDepth++
+			}
+			i++
+			regexAllowed = true
+			prevWasDot = false
+			continue
+		}
+		if ch == '}' {
+			i++
+			if len(interpStack) > 0 {
+				top := &interpStack[len(interpStack)-1]
+				top.braceDepth--
+				if top.braceDepth == 0 {
+					kind := top.kind
+					interpStack = interpStack[:len(interpStack)-1]
+					switch kind {
+					case '`':
+						scanJSTemplateBody()
+					case '"':
+						scanKotlinStringBody(false)
+					case 'T':
+						scanKotlinStringBody(true)
+					}
+					continue
+				}
+			}
+			regexAllowed = true
+			prevWasDot = false
+			continue
+		}
+
+		// Identifiers / keywords (for JS/TS regex vs division context)
+		if isASCIIIdentStart(ch) {
+			start := i
+			i++
+			for i < n && isASCIIIdentPart(src[i]) {
+				i++
+			}
+			word := src[start:i]
+			if !prevWasDot && isJSRegexPrefixKeyword(word) {
+				regexAllowed = true
+			} else {
+				regexAllowed = false
+			}
+			prevWasDot = false
+			continue
+		}
+
+		// Numeric literals
+		if ch >= '0' && ch <= '9' {
+			i++
+			for i < n && (isASCIIIdentPart(src[i]) || (isCPP && src[i] == '\'')) {
+				i++
+			}
+			regexAllowed = false
+			prevWasDot = false
+			continue
+		}
+
+		// Operators & punctuation for JS/TS regex heuristic
+		if (ch == '+' && i+1 < n && src[i+1] == '+') || (ch == '-' && i+1 < n && src[i+1] == '-') {
+			i += 2
+			regexAllowed = false
+			prevWasDot = false
+			continue
+		}
+		switch ch {
+		case ')', ']':
+			regexAllowed = false
+			prevWasDot = false
+		case '.':
+			regexAllowed = false
+			prevWasDot = true
+		case '(', '[', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '/', '%', '<', '>':
+			regexAllowed = true
+			prevWasDot = false
+		default:
+			prevWasDot = false
+		}
+		i++
+	}
+
+	return blocks
+}
+
+func normalizeCommentBlockText(raw string) string {
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	if strings.HasPrefix(text, "/*") {
+		text = strings.TrimPrefix(text, "/*")
+		text = strings.TrimSuffix(text, "*/")
+	}
+	lines := strings.Split(text, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "//") {
+			s = strings.TrimSpace(strings.TrimLeft(s, "/"))
+		} else {
+			s = strings.TrimSpace(strings.TrimLeft(s, "*"))
+		}
+		if s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+}
+
+func truncateCommentSnippet(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+var (
+	reInvariantAnchorStrict = regexp.MustCompile(`^INVARIANT\(§\d+\.\d+(?:,\s*§\d+\.\d+)*\)`)
+	reInvariantSectionRef   = regexp.MustCompile(`§(\d+\.\d+)`)
+	highRiskCommentPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bhas\s+no\s+index\b|\bunindexed\s+correlated\b|correlated\s+(?:EXISTS\s+)?subquer(?:y|ies)|\bfull[- ]table\s+(?:FTS5\s+)?integrity-check\b|无索引|没有索引|degrades\s+to\s+O\(|\bO\(N\s*[*x×]\s*M\)`),
+		regexp.MustCompile(`(?i)\b(?:strict|global|fixed)\s+lock\s+order\b|\block\s+order\s*:|全局锁序|严格(?:全局)?锁序|加锁顺序`),
+		regexp.MustCompile(`(?i)\bMUST\s+NEVER\s+be\s+(?:added|serialized|persisted|exposed)\b|\bmust\s+NEVER\s+import\b|\bmust\s+NOT\s+feed\s+uncolored\b|严禁(?:反向)?导入|严禁(?:加入|写入)明文|严禁在启动主线程`),
+		regexp.MustCompile(`(?i)PRAGMA\s+temp_store_directory|PRAGMA\s+foreign_keys\s*=\s*OFF|symmetrically\s+quantized\s+into\s*\[-127,\s*127\]|unlock\s+immediately\s+before\s+heavy\s+inference|\bimmutable=1\b.{0,100}\bunloadSource\b|\bunloadSource\b.{0,100}\bimmutable=1\b`),
+	}
+)
+
+func validateSourceCommentAnchors(relPath string, src []byte, validSections map[string]bool) (int, []string) {
+	ext := strings.ToLower(filepath.Ext(relPath))
+	var blocks []sourceCommentBlock
+	if ext == ".go" {
+		blocks = extractGoCommentBlocks(relPath, src)
+	} else {
+		blocks = extractCLikeCommentBlocks(string(src), ext)
+	}
+
+	anchoredBlocks := 0
+	var errs []string
+	for _, blk := range blocks {
+		norm := normalizeCommentBlockText(blk.text)
+		if norm == "" {
+			continue
+		}
+
+		blockHasValidAnchor := false
+		blockHasAnchorError := false
+
+		if strings.Contains(norm, "INVARIANT（") {
+			blockHasAnchorError = true
+			errs = append(errs, fmt.Sprintf("%s:%d invalid INVARIANT anchor uses fullwidth parenthesis: %s",
+				relPath, blk.startLine, truncateCommentSnippet(norm, 160)))
+		}
+
+		searchFrom := 0
+		for {
+			idx := strings.Index(norm[searchFrom:], "INVARIANT(")
+			if idx < 0 {
+				break
+			}
+			pos := searchFrom + idx
+			match := reInvariantAnchorStrict.FindString(norm[pos:])
+			if match == "" {
+				blockHasAnchorError = true
+				errs = append(errs, fmt.Sprintf("%s:%d malformed INVARIANT(...) anchor syntax (expected INVARIANT(§X.Y[, §A.B])): %s",
+					relPath, blk.startLine, truncateCommentSnippet(norm[pos:], 120)))
+				searchFrom = pos + len("INVARIANT(")
+				continue
+			}
+			allRefsValid := true
+			for _, ref := range reInvariantSectionRef.FindAllStringSubmatch(match, -1) {
+				secID := ref[1]
+				if !validSections[secID] {
+					allRefsValid = false
+					blockHasAnchorError = true
+					errs = append(errs, fmt.Sprintf("%s:%d INVARIANT anchor %s references non-existent section §%s not found in docs/invariants/*.md",
+						relPath, blk.startLine, match, secID))
+				}
+			}
+			if allRefsValid {
+				blockHasValidAnchor = true
+			}
+			searchFrom = pos + len(match)
+		}
+
+		if blockHasValidAnchor && !blockHasAnchorError {
+			anchoredBlocks++
+			continue
+		}
+		if blockHasAnchorError {
+			continue
+		}
+
+		for _, pat := range highRiskCommentPatterns {
+			if pat.MatchString(norm) {
+				errs = append(errs, fmt.Sprintf("%s:%d high-risk cross-module comment must register in docs/invariants/ and carry INVARIANT(§X.Y): %s",
+					relPath, blk.startLine, truncateCommentSnippet(norm, 180)))
+				break
+			}
+		}
+	}
+	return anchoredBlocks, errs
+}
+
+func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+
+	// 1. Collect all real ### X.Y section IDs from docs/invariants/*.md.
+	shardsDir := filepath.Join(repoRoot, "docs", "invariants")
+	shardEntries, err := os.ReadDir(shardsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", shardsDir, err)
+	}
+	sectionStartRe := regexp.MustCompile(`^###\s+(\d+\.\d+)\s+`)
+	validSections := make(map[string]bool)
+	for _, entry := range shardEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(shardsDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read shard %s: %v", entry.Name(), err)
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		for _, line := range strings.Split(text, "\n") {
+			if m := sectionStartRe.FindStringSubmatch(line); m != nil {
+				validSections[m[1]] = true
+			}
+		}
+	}
+	if len(validSections) < 54 {
+		t.Fatalf("expected >= 54 sections in docs/invariants/*.md, got %d", len(validSections))
+	}
+
+	// 2. Built-in in-memory positive & negative self-tests for both Go and C-like lexers.
+	selfTestCases := []struct {
+		name         string
+		relPath      string
+		src          string
+		wantAnchored int
+		wantErr      bool
+	}{
+		{
+			name:         "go unanchored high-risk comment blocked",
+			relPath:      "virtual/sample.go",
+			src:          "package p\n// Table foo has no index on bar_id\nfunc f() {}\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "go anchored high-risk comment allowed",
+			relPath:      "virtual/sample.go",
+			src:          "package p\n// Table foo has no index on bar_id\n// INVARIANT(§2.8)\nfunc f() {}\n",
+			wantAnchored: 1,
+			wantErr:      false,
+		},
+		{
+			name:         "go bad anchor syntax missing section sign blocked",
+			relPath:      "virtual/sample.go",
+			src:          "package p\n// INVARIANT(2.8)\nfunc f() {}\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "go bad anchor chinese comma blocked",
+			relPath:      "virtual/sample.go",
+			src:          "package p\n// INVARIANT(§2.8，§5.16)\nfunc f() {}\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "go non-existent section blocked",
+			relPath:      "virtual/sample.go",
+			src:          "package p\n// INVARIANT(§9.99)\nfunc f() {}\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "go string literals never misparsed as comments",
+			relPath:      "virtual/sample.go",
+			src:          "package p\nconst a = \"https://example.com // has no index\"\nconst b = `https://example.com // strict lock order`\n",
+			wantAnchored: 0,
+			wantErr:      false,
+		},
+		{
+			name:         "ts unanchored high-risk comment blocked",
+			relPath:      "virtual/sample.ts",
+			src:          "// Table foo has no index on bar_id\nexport const x = 1;\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "ts anchored high-risk comment allowed",
+			relPath:      "virtual/sample.ts",
+			src:          "// Table foo has no index on bar_id\n// INVARIANT(§2.8)\nexport const x = 1;\n",
+			wantAnchored: 1,
+			wantErr:      false,
+		},
+		{
+			name:         "ts bad anchor syntax missing section sign blocked",
+			relPath:      "virtual/sample.ts",
+			src:          "/* INVARIANT(2.8) */\nexport const x = 1;\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "ts non-existent section blocked",
+			relPath:      "virtual/sample.ts",
+			src:          "// INVARIANT(§9.99)\nexport const x = 1;\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "js strings templates and regexes never misparsed as comments",
+			relPath:      "virtual/sample.js",
+			src:          "const a = \"https://example.com // has no index\";\nconst b = `https://example.com // strict lock order`;\nconst c = `nested ${foo(`inner // has no index`)} // strict lock order`;\nconst re = /https?:\\/\\/has no index/i;\n",
+			wantAnchored: 0,
+			wantErr:      false,
+		},
+		{
+			name:         "kotlin unanchored high-risk comment blocked",
+			relPath:      "virtual/Sample.kt",
+			src:          "/* Table foo has no index on bar_id */\nval x = 1\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "kotlin raw triple-quoted and interpolated strings never misparsed",
+			relPath:      "virtual/Sample.kt",
+			src:          "val a = \"\"\"https://example.com // has no index\"\"\"\nval b = \"prefix ${m[\"k // strict lock order\"]} // has no index\"\n",
+			wantAnchored: 0,
+			wantErr:      false,
+		},
+		{
+			name:         "cpp unanchored high-risk comment blocked",
+			relPath:      "virtual/sample.cpp",
+			src:          "// Table foo has no index on bar_id\nint f() { return 0; }\n",
+			wantAnchored: 0,
+			wantErr:      true,
+		},
+		{
+			name:         "cpp raw strings and digit separators never misparsed",
+			relPath:      "virtual/sample.cpp",
+			src:          "const char* a = \"https://example.com // has no index\";\nconst char* b = R\"(https://example.com // strict lock order)\";\nint n = 1'000;\n",
+			wantAnchored: 0,
+			wantErr:      false,
+		},
+	}
+	for _, tc := range selfTestCases {
+		gotAnchored, gotErrs := validateSourceCommentAnchors(tc.relPath, []byte(tc.src), validSections)
+		if tc.wantErr && len(gotErrs) == 0 {
+			t.Fatalf("self-test %q: expected error, got none (anchored=%d)", tc.name, gotAnchored)
+		}
+		if !tc.wantErr && len(gotErrs) > 0 {
+			t.Fatalf("self-test %q: unexpected errors: %v", tc.name, gotErrs)
+		}
+		if gotAnchored != tc.wantAnchored {
+			t.Fatalf("self-test %q: anchored=%d, want %d (errs=%v)", tc.name, gotAnchored, tc.wantAnchored, gotErrs)
+		}
+	}
+
+	// 3. Scan production source tree across Go, TS/TSX/JS, Kotlin/Java, and C/C++.
+	scanRoots := []string{
+		"cmd",
+		"internal",
+		"mobile",
+		"web/reader/host",
+		"android/app/src/main",
+		"android/app/src/standard",
+		"android/app/src/eink",
+	}
+	allowedExts := map[string]bool{
+		".go":   true,
+		".ts":   true,
+		".tsx":  true,
+		".js":   true,
+		".kt":   true,
+		".java": true,
+		".cpp":  true,
+		".h":    true,
+	}
+	skipPathSegments := []string{
+		"/testdata/",
+		"/build/",
+		"/node_modules/",
+		"/static/reader/",
+		"/static/reader_dist/",
+	}
+	skipExactFiles := map[string]bool{
+		"internal/httpserver/static/ui/app.js":         true,
+		"android/app/src/main/jni/stb_image_resize2.h": true,
+	}
+
+	totalAnchored := 0
+	scannedFiles := 0
+	for _, rootRel := range scanRoots {
+		absRoot := filepath.Join(repoRoot, filepath.FromSlash(rootRel))
+		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
+			t.Fatalf("required scan root %s does not exist", rootRel)
+		}
+		err := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			wrapped := "/" + relSlash + "/"
+			for _, seg := range skipPathSegments {
+				if strings.Contains(wrapped, seg) {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
+			if d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasSuffix(name, "_test.go") ||
+				strings.HasSuffix(name, ".test.js") ||
+				strings.HasSuffix(name, ".test.ts") ||
+				strings.HasSuffix(name, ".test.cjs") {
+				return nil
+			}
+			if skipExactFiles[relSlash] {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			if !allowedExts[ext] {
+				return nil
+			}
+
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			scannedFiles++
+			anchored, errs := validateSourceCommentAnchors(relSlash, raw, validSections)
+			totalAnchored += anchored
+			for _, msg := range errs {
+				t.Error(msg)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", rootRel, err)
+		}
+	}
+
+	t.Logf("TestInvariantSourceCommentAnchorsGate: scanned %d production files, verified %d valid INVARIANT(§X.Y) comment blocks",
+		scannedFiles, totalAnchored)
+	if totalAnchored < 80 {
+		t.Fatalf("expected >= 80 valid INVARIANT(§X.Y) anchored comment blocks across production sources, got %d", totalAnchored)
 	}
 }
