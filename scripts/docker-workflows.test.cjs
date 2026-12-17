@@ -572,10 +572,15 @@ test('Dockerfile, README.md, and docs/RELEASING.md preserve runtime compatibilit
   assert.match(readerBuildStage, /bash scripts\/build-bubble-wasm\.sh[\s\S]*bash scripts\/build-reader\.sh/);
   assert.equal(/\bclang\b|\blld\b/.test(runtimeStage), false, 'runtime alpine stage must not install clang/lld');
 
+  const buildinfo = readRepoFile('internal/buildinfo/buildinfo.go');
+  const versionMatch = buildinfo.match(/var\s+Version\s*=\s*"(v\d+\.\d+\.\d+)"/);
+  assert.ok(versionMatch, 'internal/buildinfo/buildinfo.go must declare semver Version');
+  const escapedVersion = versionMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
   const readme = readRepoFile('README.md');
   assert.match(readme, /--name mangaalpha/);
   assert.match(readme, /-v mangaalpha-data:\/data/);
-  assert.match(readme, /xjogger\/mangaalpha:v4\.5\.2/);
+  assert.match(readme, new RegExp(`xjogger\\/mangaalpha:${escapedVersion}`));
   assert.match(readme, /v3\.8\.0/);
   assert.match(readme, /blacktal\/fake-komga-115/);
 
