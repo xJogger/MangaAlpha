@@ -3,6 +3,7 @@ package io.github.xjogger.fakekomga115
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +55,7 @@ import io.github.xjogger.fakekomga115.eink.EinkMonoButton
 import io.github.xjogger.fakekomga115.eink.EinkMonoTheme
 import io.github.xjogger.fakekomga115.eink.EinkReadListItem
 import io.github.xjogger.fakekomga115.eink.EinkRoute
+import io.github.xjogger.fakekomga115.eink.EinkRouteEntry
 import io.github.xjogger.fakekomga115.eink.EinkSeriesDetailScreen
 import io.github.xjogger.fakekomga115.eink.EinkSeriesItem
 import io.github.xjogger.fakekomga115.eink.EinkSeriesSort
@@ -102,7 +105,13 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var currentApi: EinkBookshelfApi? = null
     private var shelfPrefs by mutableStateOf(EinkShelfPrefs())
     private var stage by mutableStateOf<EinkAppStage>(EinkAppStage.Checking())
-    private var routeStack by mutableStateOf<List<EinkRoute>>(listOf(EinkRoute.Home()))
+    private var nextRouteEntryId: Long = 1L
+    private var layoutEpoch by mutableIntStateOf(0)
+    private var routeEntries by mutableStateOf<List<EinkRouteEntry>>(
+        listOf(EinkRouteEntry(id = nextRouteEntryId++, route = EinkRoute.Home(), pageSize = 0, layoutEpoch = 0)),
+    )
+    private var pendingMeasureLoadEntryId: Long = 0L
+    private var lastConfigSignature: LayoutConfigSignature? = null
     private var coverVersion by mutableStateOf("1")
     private var coversReleasedForBackground by mutableStateOf(false)
     private var coverSessionEpoch by mutableIntStateOf(0)
@@ -115,7 +124,6 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     private var libraries by mutableStateOf<List<EinkLibrary>>(emptyList())
     private var librariesLoaded by mutableStateOf(false)
-    private var measuredPageSize by mutableIntStateOf(0)
     private var pageLoading by mutableStateOf(false)
     private var pageError by mutableStateOf<String?>(null)
     private var totalElements by mutableLongStateOf(0L)
@@ -188,6 +196,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         bootstrapPrefs = AppBootstrapPrefs(this)
         deviceId = bootstrapPrefs.deviceId()
         coverLoader = EinkCoverLoader(this, deviceId = deviceId)
+        lastConfigSignature = LayoutConfigSignature.from(resources.configuration)
 
         val savedUrl = bootstrapPrefs.remoteUrl()
         shelfPrefs = EinkShelfPrefs.load(this, savedUrl)
@@ -220,6 +229,18 @@ class EinkBookshelfActivity : AppCompatActivity() {
             } else {
                 connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
             }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val nextSig = LayoutConfigSignature.from(newConfig)
+        val prevSig = lastConfigSignature
+        lastConfigSignature = nextSig
+        if (prevSig != null && prevSig != nextSig) {
+            // Only real screen geometry/orientation/density changes invalidate cached page sizes
+            // across stack layers; pure route push/pop never bumps layoutEpoch. INVARIANT(§6.12)
+            layoutEpoch++
         }
     }
 
@@ -339,124 +360,133 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     stage = EinkAppStage.ServerSetup()
                     return
                 }
-                val route = currentRoute()
-                when (route) {
-                    EinkRoute.Settings -> {
-                        EinkSettingsScreen(
-                            originUrl = origin.url,
-                            username = shelfPrefs.pinnedUsername,
-                            prefs = shelfPrefs,
-                            onPrefsChange = { updated -> handlePrefsChange(updated) },
-                            onBack = { popRouteOrHome() },
-                            onSwitchServer = { handleSwitchServer() },
-                            onLogout = { handleLogout() },
-                            onTriggerFullRefresh = { triggerFullRefresh() },
-                            onClearCoverCache = { handleClearCoverCache() },
-                        )
-                    }
-                    is EinkRoute.SeriesDetail -> {
-                        EinkSeriesDetailScreen(
-                            seriesId = route.seriesId,
-                            origin = origin,
-                            coverLoader = coverLoader,
-                            userId = shelfPrefs.pinnedUserId,
-                            coverVersion = coverVersion,
-                            prefs = shelfPrefs,
-                            series = detailSeries,
-                            versionsResponse = detailVersions,
-                            books = detailBooks,
-                            currentPage = route.page,
-                            totalElements = totalElements,
-                            totalPages = totalPages,
-                            loading = pageLoading,
-                            errorMessage = pageError,
-                            showJumpDialog = showJumpDialog,
-                            onPageSizeMeasured = { size -> handlePageSizeMeasured(size) },
-                            onBack = { popRouteOrHome() },
-                            onSelectVersion = { targetSeriesId -> switchSeriesVersion(targetSeriesId) },
-                            onOpenBook = { sId, bId, page ->
-                                val opened = launchComicReader(origin, sId, bId, page)
-                                if (opened && sId != route.seriesId) {
-                                    detailLoadedSeriesId = ""
-                                    detailSeries = null
-                                    detailBooks = emptyList()
-                                    val updated = routeStack.toMutableList()
-                                    if (updated.isNotEmpty()) {
-                                        updated[updated.lastIndex] = EinkRoute.SeriesDetail(seriesId = sId, page = 0)
-                                        routeStack = updated
+                val activeEntry = currentRouteEntry()
+                val entryId = activeEntry.id
+                val route = activeEntry.route
+                val activeMeasureKey = entryId to layoutEpoch
+                key(entryId) {
+                    when (route) {
+                        EinkRoute.Settings -> {
+                            EinkSettingsScreen(
+                                originUrl = origin.url,
+                                username = shelfPrefs.pinnedUsername,
+                                prefs = shelfPrefs,
+                                onPrefsChange = { updated -> handlePrefsChange(updated) },
+                                onBack = { popRouteOrHome() },
+                                onSwitchServer = { handleSwitchServer() },
+                                onLogout = { handleLogout() },
+                                onTriggerFullRefresh = { triggerFullRefresh() },
+                                onClearCoverCache = { handleClearCoverCache() },
+                            )
+                        }
+                        is EinkRoute.SeriesDetail -> {
+                            EinkSeriesDetailScreen(
+                                seriesId = route.seriesId,
+                                origin = origin,
+                                coverLoader = coverLoader,
+                                userId = shelfPrefs.pinnedUserId,
+                                coverVersion = coverVersion,
+                                prefs = shelfPrefs,
+                                series = detailSeries,
+                                versionsResponse = detailVersions,
+                                books = detailBooks,
+                                currentPage = route.page,
+                                totalElements = totalElements,
+                                totalPages = totalPages,
+                                loading = pageLoading,
+                                errorMessage = pageError,
+                                showJumpDialog = showJumpDialog,
+                                onPageSizeMeasured = { size -> handlePageSizeMeasured(entryId, size) },
+                                onBack = { popRouteOrHome() },
+                                onSelectVersion = { targetSeriesId -> switchSeriesVersion(targetSeriesId) },
+                                onOpenBook = { sId, bId, page ->
+                                    val opened = launchComicReader(origin, sId, bId, page)
+                                    if (opened && sId != route.seriesId) {
+                                        detailLoadedSeriesId = ""
+                                        detailSeries = null
+                                        detailBooks = emptyList()
+                                        val updated = routeEntries.toMutableList()
+                                        if (updated.isNotEmpty() && updated.last().id == entryId) {
+                                            updated[updated.lastIndex] = updated.last().copy(
+                                                route = EinkRoute.SeriesDetail(seriesId = sId, page = 0),
+                                            )
+                                            routeEntries = updated
+                                        }
                                     }
-                                }
-                            },
-                            onOpenEpub = { book -> openEpubDialog(book) },
-                            onPreviousPage = { turnToPreviousPage() },
-                            onNextPage = { turnToNextPage() },
-                            onOpenJumpDialog = { showJumpDialog = true },
-                            onDismissJumpDialog = { showJumpDialog = false },
-                            onJumpPage = { target -> jumpToPage(target) },
-                            onRetry = { loadCurrentRoute(silent = false) },
-                            coversReleased = coversReleasedForBackground,
-                            coverSessionEpoch = coverSessionEpoch,
-                        )
-                    }
-                    else -> {
-                        EinkShelfGridScreen(
-                            route = route,
-                            origin = origin,
-                            coverLoader = coverLoader,
-                            userId = shelfPrefs.pinnedUserId,
-                            coverVersion = coverVersion,
-                            prefs = shelfPrefs,
-                            libraries = libraries,
-                            headerTitle = shelfHeaderTitle,
-                            tiles = buildShelfTiles(route, origin),
-                            totalElements = totalElements,
-                            totalPages = totalPages,
-                            loading = pageLoading,
-                            errorMessage = pageError,
-                            showSearchDialog = showSearchDialog,
-                            showJumpDialog = showJumpDialog,
-                            showLibraryPicker = showLibraryPicker,
-                            onPageSizeMeasured = { size -> handlePageSizeMeasured(size) },
-                            onSelectHomeView = { view ->
-                                replaceTopRoute(EinkRoute.Home(view = view, search = (route as? EinkRoute.Home)?.search.orEmpty(), page = 0))
-                            },
-                            onSelectLibrary = { libId ->
-                                if (route is EinkRoute.Libraries) {
-                                    replaceTopRoute(route.copy(libraryId = libId, page = 0))
-                                }
-                            },
-                            onSelectSort = { sort ->
-                                if (route is EinkRoute.Libraries) {
-                                    replaceTopRoute(route.copy(sort = sort, page = 0))
-                                }
-                            },
-                            onToggleMerge = { enabled ->
-                                val updated = shelfPrefs.copy(mergeBangumi = enabled)
-                                handlePrefsChange(updated)
-                                if (route is EinkRoute.Libraries) {
-                                    replaceTopRoute(route.copy(mergeBangumi = enabled, page = 0))
-                                }
-                            },
-                            onOpenSearchDialog = { showSearchDialog = true },
-                            onDismissSearchDialog = { showSearchDialog = false },
-                            onApplySearch = { query ->
-                                showSearchDialog = false
-                                applySearchToCurrentRoute(query)
-                            },
-                            onOpenJumpDialog = { showJumpDialog = true },
-                            onDismissJumpDialog = { showJumpDialog = false },
-                            onJumpPage = { target -> jumpToPage(target) },
-                            onOpenLibraryPicker = { showLibraryPicker = true },
-                            onDismissLibraryPicker = { showLibraryPicker = false },
-                            onPreviousPage = { turnToPreviousPage() },
-                            onNextPage = { turnToNextPage() },
-                            onRetry = { loadCurrentRoute(silent = false) },
-                            onBackSubPage = { popRouteOrHome() },
-                            onOpenSettings = { pushRoute(EinkRoute.Settings) },
-                            onSelectTab = { tab -> selectMainTab(tab) },
-                            coversReleased = coversReleasedForBackground,
-                            coverSessionEpoch = coverSessionEpoch,
-                        )
+                                },
+                                onOpenEpub = { book -> openEpubDialog(book) },
+                                onPreviousPage = { turnToPreviousPage() },
+                                onNextPage = { turnToNextPage() },
+                                onOpenJumpDialog = { showJumpDialog = true },
+                                onDismissJumpDialog = { showJumpDialog = false },
+                                onJumpPage = { target -> jumpToPage(target) },
+                                onRetry = { loadCurrentRoute(silent = false) },
+                                coversReleased = coversReleasedForBackground,
+                                coverSessionEpoch = coverSessionEpoch,
+                                measureKey = activeMeasureKey,
+                            )
+                        }
+                        else -> {
+                            EinkShelfGridScreen(
+                                route = route,
+                                origin = origin,
+                                coverLoader = coverLoader,
+                                userId = shelfPrefs.pinnedUserId,
+                                coverVersion = coverVersion,
+                                prefs = shelfPrefs,
+                                libraries = libraries,
+                                headerTitle = shelfHeaderTitle,
+                                tiles = buildShelfTiles(route, origin),
+                                totalElements = totalElements,
+                                totalPages = totalPages,
+                                loading = pageLoading,
+                                errorMessage = pageError,
+                                showSearchDialog = showSearchDialog,
+                                showJumpDialog = showJumpDialog,
+                                showLibraryPicker = showLibraryPicker,
+                                onPageSizeMeasured = { size -> handlePageSizeMeasured(entryId, size) },
+                                onSelectHomeView = { view ->
+                                    replaceTopRoute(EinkRoute.Home(view = view, search = (route as? EinkRoute.Home)?.search.orEmpty(), page = 0))
+                                },
+                                onSelectLibrary = { libId ->
+                                    if (route is EinkRoute.Libraries) {
+                                        replaceTopRoute(route.copy(libraryId = libId, page = 0))
+                                    }
+                                },
+                                onSelectSort = { sort ->
+                                    if (route is EinkRoute.Libraries) {
+                                        replaceTopRoute(route.copy(sort = sort, page = 0))
+                                    }
+                                },
+                                onToggleMerge = { enabled ->
+                                    val updated = shelfPrefs.copy(mergeBangumi = enabled)
+                                    handlePrefsChange(updated)
+                                    if (route is EinkRoute.Libraries) {
+                                        replaceTopRoute(route.copy(mergeBangumi = enabled, page = 0))
+                                    }
+                                },
+                                onOpenSearchDialog = { showSearchDialog = true },
+                                onDismissSearchDialog = { showSearchDialog = false },
+                                onApplySearch = { query ->
+                                    showSearchDialog = false
+                                    applySearchToCurrentRoute(query)
+                                },
+                                onOpenJumpDialog = { showJumpDialog = true },
+                                onDismissJumpDialog = { showJumpDialog = false },
+                                onJumpPage = { target -> jumpToPage(target) },
+                                onOpenLibraryPicker = { showLibraryPicker = true },
+                                onDismissLibraryPicker = { showLibraryPicker = false },
+                                onPreviousPage = { turnToPreviousPage() },
+                                onNextPage = { turnToNextPage() },
+                                onRetry = { loadCurrentRoute(silent = false) },
+                                onBackSubPage = { popRouteOrHome() },
+                                onOpenSettings = { pushRoute(EinkRoute.Settings) },
+                                onSelectTab = { tab -> selectMainTab(tab) },
+                                coversReleased = coversReleasedForBackground,
+                                coverSessionEpoch = coverSessionEpoch,
+                                measureKey = activeMeasureKey,
+                            )
+                        }
                     }
                 }
             }
@@ -520,7 +550,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             return true
         }
         if (stage == EinkAppStage.Shelf) {
-            if (routeStack.size > 1) {
+            if (routeEntries.size > 1) {
                 popRouteOrHome()
                 return true
             }
@@ -541,7 +571,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
         return false
     }
 
-    private fun currentRoute(): EinkRoute = routeStack.lastOrNull() ?: EinkRoute.Home()
+    private fun newRouteEntry(route: EinkRoute): EinkRouteEntry = EinkRouteEntry(
+        id = nextRouteEntryId++,
+        route = route,
+        pageSize = 0,
+        layoutEpoch = layoutEpoch,
+    )
+
+    private fun currentRouteEntry(): EinkRouteEntry =
+        routeEntries.lastOrNull() ?: EinkRouteEntry(id = 0L, route = EinkRoute.Home(), pageSize = 0, layoutEpoch = layoutEpoch)
+
+    private fun currentRoute(): EinkRoute = currentRouteEntry().route
 
     private fun ensureApi(origin: ServerOrigin): EinkBookshelfApi {
         val existing = currentApi
@@ -605,7 +645,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     showJumpDialog = false
                     showLibraryPicker = false
                     clearLoadedDataInMemory()
-                    routeStack = listOf(EinkRoute.Home())
+                    routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+                    pendingMeasureLoadEntryId = 0L
                     coverLoader.evictMemoryForReader()
                     lastAuthenticatedUserId = ""
                 }
@@ -637,15 +678,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     }
                     if (!originChanged && previousUserId.isNotBlank() && previousUserId != status.userId) {
                         clearLoadedDataInMemory()
-                        routeStack = listOf(EinkRoute.Home())
+                        routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+                        pendingMeasureLoadEntryId = 0L
                         coverLoader.evictMemoryForReader()
                     }
                     authBusy = false
                     stage = EinkAppStage.Shelf
                     replayPendingProgressAsync()
-                    if (measuredPageSize > 0) {
-                        loadCurrentRoute(silent = false)
-                    }
+                    triggerLoadOrDeferForCurrentEntry()
                 } else {
                     if (originChanged) {
                         shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
@@ -703,15 +743,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 }
                 if (previousUserId.isNotBlank() && previousUserId != result.userId) {
                     clearLoadedDataInMemory()
-                    routeStack = listOf(EinkRoute.Home())
+                    routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+                    pendingMeasureLoadEntryId = 0L
                     coverLoader.evictMemoryForReader()
                 }
                 authBusy = false
                 stage = EinkAppStage.Shelf
                 replayPendingProgressAsync()
-                if (measuredPageSize > 0) {
-                    loadCurrentRoute(silent = false)
-                }
+                triggerLoadOrDeferForCurrentEntry()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (tofu: TofuCertificateUntrustedException) {
@@ -762,7 +801,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
             epubJob?.cancel()
             clearLoadedDataInMemory()
             coverLoader.evictMemoryForReader()
-            routeStack = listOf(EinkRoute.Home())
+            routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+            pendingMeasureLoadEntryId = 0L
             authError = null
             stage = EinkAppStage.Login(originUrl = origin.url)
         }
@@ -796,7 +836,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
             epubJob?.cancel()
             clearLoadedDataInMemory()
             coverLoader.evictMemoryForReader()
-            routeStack = listOf(EinkRoute.Home())
+            routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+            pendingMeasureLoadEntryId = 0L
             authError = null
             stage = EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
         }
@@ -859,13 +900,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
         showJumpDialog = false
         showLibraryPicker = false
         pageLoading = false
+        pendingMeasureLoadEntryId = 0L
         authError = null
         if (shelfPrefs.pinnedUserId.isNotBlank()) {
             lastAuthenticatedUserId = shelfPrefs.pinnedUserId
         }
         EinkShelfPrefs.clearPinnedIdentity(this, origin.url)
         shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
-        // Preserve offline progress queue and routeStack so re-login restores exact route!
+        // Preserve offline progress queue and routeEntries so re-login restores exact route!
         stage = EinkAppStage.Login(
             originUrl = origin.url,
             reason = "登录会话已失效，请重新登录（重新登录后自动恢复原页面）",
@@ -879,7 +921,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl()
         EinkShelfPrefs.save(this, shelfPrefs, originUrl)
         if (prevDensity != shelfPrefs.gridDensity || prevScale != shelfPrefs.textScale) {
-            // Layout re-measure will trigger onPageSizeMeasured automatically if size changed.
+            // Only real gridDensity/textScale or screen-config changes increment layoutEpoch;
+            // pure route push/pop never invalidates lower stack layers. INVARIANT(§6.12)
+            layoutEpoch++
         }
     }
 
@@ -892,22 +936,66 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
     }
 
-    private fun handlePageSizeMeasured(newSize: Int) {
-        if (newSize <= 0) return
-        val oldSize = measuredPageSize
-        if (oldSize == newSize) return
-        measuredPageSize = newSize
-        if (oldSize > 0) {
-            val route = currentRoute()
-            val adjustedPage = (route.currentPage() * oldSize) / newSize
-            if (adjustedPage != route.currentPage()) {
-                val updated = routeStack.toMutableList()
-                updated[updated.lastIndex] = route.withPage(adjustedPage)
-                routeStack = updated
-            }
+    private fun handlePageSizeMeasured(entryId: Long, newSize: Int) {
+        if (newSize <= 0 || stage != EinkAppStage.Shelf) return
+        val top = routeEntries.lastOrNull() ?: return
+        // Bind measurement callbacks strictly to the owning stack entry ID so a departing route's
+        // recomposition frame can never pollute or rescale the active stack top. INVARIANT(§6.12)
+        if (top.id != entryId || top.route == EinkRoute.Settings) return
+
+        val oldSize = top.pageSize
+        val epochStale = top.layoutEpoch != layoutEpoch
+        val waitingForLoad = pendingMeasureLoadEntryId == top.id
+        if (oldSize == newSize && !epochStale && !waitingForLoad) return
+
+        val nextRoute = if (oldSize > 0 && oldSize != newSize) {
+            val adjustedPage = ((top.route.currentPage().toLong() * oldSize.toLong()) / newSize.toLong())
+                .toInt()
+                .coerceAtLeast(0)
+            top.route.withPage(adjustedPage)
+        } else {
+            top.route
         }
-        if (stage == EinkAppStage.Shelf && currentRoute() != EinkRoute.Settings) {
+        val updated = routeEntries.toMutableList()
+        updated[updated.lastIndex] = top.copy(
+            route = nextRoute,
+            pageSize = newSize,
+            layoutEpoch = layoutEpoch,
+        )
+        routeEntries = updated
+        if (waitingForLoad) {
+            pendingMeasureLoadEntryId = 0L
+        }
+
+        val shouldLoad = oldSize == 0 || oldSize != newSize || waitingForLoad
+        if (shouldLoad) {
             loadCurrentRoute(silent = false)
+        }
+    }
+
+    private fun triggerLoadOrDeferForCurrentEntry() {
+        val top = currentRouteEntry()
+        if (top.route == EinkRoute.Settings) {
+            loadJob?.cancel()
+            pendingMeasureLoadEntryId = 0L
+            pageLoading = false
+            pageError = null
+            return
+        }
+        if (stage != EinkAppStage.Shelf) {
+            return
+        }
+        if (top.pageSize > 0 && top.layoutEpoch == layoutEpoch) {
+            pendingMeasureLoadEntryId = 0L
+            loadCurrentRoute(silent = false)
+        } else {
+            // Never reuse another route layer's measured pageSize on push/reset or after a
+            // layoutEpoch change; cancel in-flight work and wait for this layer's own measure.
+            // INVARIANT(§6.12)
+            loadJob?.cancel()
+            pendingMeasureLoadEntryId = top.id
+            pageLoading = true
+            pageError = null
         }
     }
 
@@ -928,53 +1016,52 @@ class EinkBookshelfActivity : AppCompatActivity() {
         showSearchDialog = false
         showJumpDialog = false
         showLibraryPicker = false
-        routeStack = listOf(route)
+        routeEntries = listOf(newRouteEntry(route))
         noteNavigationForAutoRefresh()
-        if (measuredPageSize > 0 && route != EinkRoute.Settings) {
-            loadCurrentRoute(silent = false)
-        }
+        triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun pushRoute(route: EinkRoute) {
         showSearchDialog = false
         showJumpDialog = false
         showLibraryPicker = false
-        routeStack = routeStack + route
+        routeEntries = routeEntries + newRouteEntry(route)
         noteNavigationForAutoRefresh()
-        if (route == EinkRoute.Settings) {
-            loadJob?.cancel()
-            pageLoading = false
-        } else if (measuredPageSize > 0) {
-            loadCurrentRoute(silent = false)
-        }
+        triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun replaceTopRoute(route: EinkRoute) {
         showSearchDialog = false
         showJumpDialog = false
         showLibraryPicker = false
-        val updated = routeStack.toMutableList()
-        if (updated.isEmpty()) updated.add(route) else updated[updated.lastIndex] = route
-        routeStack = updated
-        noteNavigationForAutoRefresh()
-        if (measuredPageSize > 0 && route != EinkRoute.Settings) {
-            loadCurrentRoute(silent = false)
+        val updated = routeEntries.toMutableList()
+        if (updated.isEmpty()) {
+            updated.add(newRouteEntry(route))
+        } else {
+            val currentTop = updated.last()
+            val sameKind = currentTop.route::class == route::class
+            updated[updated.lastIndex] = if (sameKind) {
+                currentTop.copy(route = route)
+            } else {
+                newRouteEntry(route)
+            }
         }
+        routeEntries = updated
+        noteNavigationForAutoRefresh()
+        triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun popRouteOrHome() {
         showSearchDialog = false
         showJumpDialog = false
         showLibraryPicker = false
-        if (routeStack.size > 1) {
-            routeStack = routeStack.dropLast(1)
+        routeEntries = if (routeEntries.size > 1) {
+            routeEntries.dropLast(1)
         } else {
-            routeStack = listOf(EinkRoute.Home())
+            listOf(newRouteEntry(EinkRoute.Home()))
         }
         noteNavigationForAutoRefresh()
-        if (measuredPageSize > 0 && currentRoute() != EinkRoute.Settings) {
-            loadCurrentRoute(silent = false)
-        }
+        triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun switchSeriesVersion(targetSeriesId: String) {
@@ -1057,9 +1144,27 @@ class EinkBookshelfActivity : AppCompatActivity() {
         if (stage != EinkAppStage.Shelf) return
         val origin = currentOrigin ?: return
         val api = ensureApi(origin)
-        val route = currentRoute()
+        val entry = currentRouteEntry()
+        val route = entry.route
         if (route == EinkRoute.Settings) return
-        val pageSize = measuredPageSize.coerceAtLeast(2)
+
+        // Defer network loads until the active route layer has measured its own pageSize for the
+        // current layoutEpoch; never fall back to another layer's size or a synthetic constant.
+        // INVARIANT(§6.12)
+        if (entry.pageSize <= 0 || entry.layoutEpoch != layoutEpoch) {
+            loadJob?.cancel()
+            pendingMeasureLoadEntryId = entry.id
+            if (!silent) {
+                pageLoading = true
+                pageError = null
+            }
+            return
+        }
+
+        val requestEntryId = entry.id
+        val pageSize = entry.pageSize
+        val requestEpoch = entry.layoutEpoch
+        pendingMeasureLoadEntryId = 0L
 
         loadJob?.cancel()
         if (!silent) {
@@ -1068,13 +1173,24 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
 
         loadJob = lifecycleScope.launch {
+            fun isRequestStillActive(): Boolean {
+                if (stage != EinkAppStage.Shelf) return false
+                val top = routeEntries.lastOrNull() ?: return false
+                return top.id == requestEntryId &&
+                    top.route == route &&
+                    top.pageSize == pageSize &&
+                    top.layoutEpoch == requestEpoch &&
+                    layoutEpoch == requestEpoch
+            }
+
             try {
                 when (route) {
                     is EinkRoute.Home -> {
                         shelfHeaderTitle = "首页"
                         if (route.view == EinkHomeView.RECENT) {
                             val page = api.recentSeries(route.page, pageSize, route.search)
-                            if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                            if (!isRequestStillActive()) return@launch
+                            if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                             seriesPageItems = page.content
                             bookPageItems = emptyList()
                             collectionPageItems = emptyList()
@@ -1083,7 +1199,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             totalPages = page.effectiveTotalPages
                         } else {
                             val page = api.continueReadingBooks(route.page, pageSize, route.search)
-                            if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                            if (!isRequestStillActive()) return@launch
+                            if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                             bookPageItems = page.content
                             seriesPageItems = emptyList()
                             collectionPageItems = emptyList()
@@ -1094,7 +1211,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     }
                     is EinkRoute.Libraries -> {
                         if (!librariesLoaded) {
-                            libraries = api.libraries()
+                            val fetchedLibraries = api.libraries()
+                            if (!isRequestStillActive()) return@launch
+                            libraries = fetchedLibraries
                             librariesLoaded = true
                         }
                         val selectedLib = libraries.firstOrNull { it.id == route.libraryId }
@@ -1107,7 +1226,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             mergeBangumi = route.mergeBangumi,
                             search = route.search,
                         )
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (!isRequestStillActive()) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         seriesPageItems = page.content
                         bookPageItems = emptyList()
                         collectionPageItems = emptyList()
@@ -1118,7 +1238,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     is EinkRoute.Collections -> {
                         shelfHeaderTitle = "收藏夹"
                         val page = api.collections(route.page, pageSize, route.search)
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (!isRequestStillActive()) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         collectionPageItems = page.content
                         seriesPageItems = emptyList()
                         bookPageItems = emptyList()
@@ -1138,10 +1259,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         }
                         val infoErr = infoResult?.exceptionOrNull()
                         if (infoErr is EinkUnauthorizedException) throw infoErr
+                        if (!isRequestStillActive()) return@launch
                         val info = infoResult?.getOrNull()
                         shelfHeaderTitle = info?.name?.ifBlank { route.collectionName }
                             ?: route.collectionName.ifBlank { "收藏夹" }
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         seriesPageItems = page.content
                         bookPageItems = emptyList()
                         collectionPageItems = emptyList()
@@ -1152,7 +1274,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     is EinkRoute.ReadLists -> {
                         shelfHeaderTitle = "阅读列表"
                         val page = api.readLists(route.page, pageSize, route.search)
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (!isRequestStillActive()) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         readListPageItems = page.content
                         seriesPageItems = emptyList()
                         bookPageItems = emptyList()
@@ -1172,10 +1295,11 @@ class EinkBookshelfActivity : AppCompatActivity() {
                         }
                         val infoErr = infoResult?.exceptionOrNull()
                         if (infoErr is EinkUnauthorizedException) throw infoErr
+                        if (!isRequestStillActive()) return@launch
                         val info = infoResult?.getOrNull()
                         shelfHeaderTitle = info?.name?.ifBlank { route.readListName }
                             ?: route.readListName.ifBlank { "阅读列表" }
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         bookPageItems = page.content
                         seriesPageItems = emptyList()
                         collectionPageItems = emptyList()
@@ -1186,7 +1310,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     is EinkRoute.History -> {
                         shelfHeaderTitle = "历史"
                         val page = api.historyBooks(route.page, pageSize, route.search)
-                        if (clampOutOfRangePageIfNeeded(route, page.effectiveTotalPages)) return@launch
+                        if (!isRequestStillActive()) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, page.effectiveTotalPages)) return@launch
                         bookPageItems = page.content
                         seriesPageItems = emptyList()
                         collectionPageItems = emptyList()
@@ -1210,33 +1335,41 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             val fetchedBooks = api.seriesBooks(route.seriesId, route.page, pageSize)
                             Triple(fetchedBooks, seriesDeferred?.await(), versionsDeferred?.await())
                         }
+                        val seriesErr = seriesResult?.exceptionOrNull()
+                        if (seriesErr is EinkUnauthorizedException) throw seriesErr
+                        val versionsErr = versionsResult?.exceptionOrNull()
+                        if (versionsErr is EinkUnauthorizedException) throw versionsErr
+                        if (!isRequestStillActive()) return@launch
                         if (seriesResult != null) {
                             detailSeries = seriesResult.getOrThrow()
                             detailLoadedSeriesId = route.seriesId
                         }
                         if (versionsResult != null) {
-                            val versionsErr = versionsResult.exceptionOrNull()
-                            if (versionsErr is EinkUnauthorizedException) throw versionsErr
                             detailVersions = versionsResult.getOrNull()
                         }
-                        if (clampOutOfRangePageIfNeeded(route, booksPage.effectiveTotalPages)) return@launch
+                        if (clampOutOfRangePageIfNeeded(requestEntryId, route, pageSize, requestEpoch, booksPage.effectiveTotalPages)) return@launch
                         detailBooks = booksPage.content
                         totalElements = booksPage.totalElements
                         totalPages = booksPage.effectiveTotalPages
                     }
                     EinkRoute.Settings -> Unit
                 }
+                if (!isRequestStillActive()) return@launch
                 pageError = null
                 pageLoading = false
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: EinkUnauthorizedException) {
-                handleUnauthorized()
+                if (currentOrigin?.url == origin.url && stage == EinkAppStage.Shelf) {
+                    handleUnauthorized()
+                }
             } catch (tofu: TofuCertificateUntrustedException) {
+                if (!isRequestStillActive()) return@launch
                 pageLoading = false
                 pendingTofuError = tofu
                 lastTofuRetryAction = { loadCurrentRoute(silent = false) }
             } catch (error: Throwable) {
+                if (!isRequestStillActive()) return@launch
                 pageLoading = false
                 if (!silent) {
                     pageError = error.message?.takeIf { it.isNotBlank() } ?: "加载失败，请重试"
@@ -1245,12 +1378,24 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
     }
 
-    private fun clampOutOfRangePageIfNeeded(route: EinkRoute, effectiveTotalPages: Int): Boolean {
+    private fun clampOutOfRangePageIfNeeded(
+        entryId: Long,
+        route: EinkRoute,
+        pageSize: Int,
+        requestEpoch: Int,
+        effectiveTotalPages: Int,
+    ): Boolean {
+        // Verify the stack top still matches the exact route entry, pageSize, and layoutEpoch
+        // before clamping so a slow response can never truncate another layer's page. INVARIANT(§6.12)
+        val top = routeEntries.lastOrNull() ?: return true
+        if (top.id != entryId || top.route != route || top.pageSize != pageSize || top.layoutEpoch != requestEpoch || layoutEpoch != requestEpoch) {
+            return true
+        }
         val lastValid = (effectiveTotalPages - 1).coerceAtLeast(0)
         if (route.currentPage() > lastValid) {
-            val updated = routeStack.toMutableList()
-            updated[updated.lastIndex] = route.withPage(lastValid)
-            routeStack = updated
+            val updated = routeEntries.toMutableList()
+            updated[updated.lastIndex] = top.copy(route = route.withPage(lastValid))
+            routeEntries = updated
             loadCurrentRoute(silent = false)
             return true
         }
@@ -1512,6 +1657,26 @@ class EinkBookshelfActivity : AppCompatActivity() {
         throw ce
     } catch (error: Throwable) {
         Result.failure(error)
+    }
+
+    private data class LayoutConfigSignature(
+        val orientation: Int,
+        val screenWidthDp: Int,
+        val screenHeightDp: Int,
+        val smallestScreenWidthDp: Int,
+        val densityDpi: Int,
+        val screenLayoutSize: Int,
+    ) {
+        companion object {
+            fun from(config: Configuration): LayoutConfigSignature = LayoutConfigSignature(
+                orientation = config.orientation,
+                screenWidthDp = config.screenWidthDp,
+                screenHeightDp = config.screenHeightDp,
+                smallestScreenWidthDp = config.smallestScreenWidthDp,
+                densityDpi = config.densityDpi,
+                screenLayoutSize = config.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK,
+            )
+        }
     }
 
     companion object {

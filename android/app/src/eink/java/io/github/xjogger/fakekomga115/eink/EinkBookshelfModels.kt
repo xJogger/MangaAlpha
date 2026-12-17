@@ -102,6 +102,18 @@ internal sealed interface EinkRoute {
     data object Settings : EinkRoute
 }
 
+/**
+ * Per-stack-layer pagination context so routes with different layout heights (such as a shelf
+ * grid with filter/nav bars vs. a series detail view without them) keep isolated page sizes and
+ * layout epochs instead of overwriting each other on push/pop. INVARIANT(§6.12)
+ */
+internal data class EinkRouteEntry(
+    val id: Long,
+    val route: EinkRoute,
+    val pageSize: Int = 0,
+    val layoutEpoch: Int = 0,
+)
+
 internal fun EinkRoute.mainTab(): EinkMainTab? = when (this) {
     is EinkRoute.Home -> EinkMainTab.HOME
     is EinkRoute.Libraries -> EinkMainTab.LIBRARIES

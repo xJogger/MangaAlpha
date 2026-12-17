@@ -167,6 +167,7 @@ internal fun EinkSeriesDetailScreen(
     onRetry: () -> Unit,
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
+    measureKey: Any = seriesId,
 ) {
     var showVersionDialog by remember { mutableStateOf(false) }
     val versions = versionsResponse?.versions.orEmpty()
@@ -327,7 +328,17 @@ internal fun EinkSeriesDetailScreen(
                 )
             }
 
-            LaunchedEffect(layout.pageSize, constraints.maxWidth, constraints.maxHeight) {
+            // Key on measureKey (route entry ID + layoutEpoch) and display prefs so every newly
+            // mounted or epoch-invalidated detail layer reports its own measured pageSize without
+            // crosstalk from any departing shelf route. INVARIANT(§6.12)
+            LaunchedEffect(
+                measureKey,
+                prefs.gridDensity,
+                prefs.textScale,
+                layout.pageSize,
+                constraints.maxWidth,
+                constraints.maxHeight,
+            ) {
                 if (constraints.maxWidth > 0 && constraints.maxHeight > 0) {
                     onPageSizeMeasured(layout.pageSize)
                 }

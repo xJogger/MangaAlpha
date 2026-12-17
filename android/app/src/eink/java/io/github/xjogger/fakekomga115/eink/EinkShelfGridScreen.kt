@@ -774,6 +774,7 @@ internal fun EinkShelfGridScreen(
     onSelectTab: (EinkMainTab) -> Unit,
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
+    measureKey: Any = route,
 ) {
     val activeTab = route.mainTab() ?: EinkMainTab.HOME
     val activeSearch = when (route) {
@@ -966,7 +967,18 @@ internal fun EinkShelfGridScreen(
                 )
             }
 
-            LaunchedEffect(layout.pageSize, constraints.maxWidth, constraints.maxHeight) {
+            // Key on measureKey (route entry ID + layoutEpoch) and display prefs so every newly
+            // mounted or epoch-invalidated shelf layer reports its own measured pageSize even when
+            // container bounds match the previous layer, keeping the callback bound to that entry.
+            // INVARIANT(§6.12)
+            LaunchedEffect(
+                measureKey,
+                prefs.gridDensity,
+                prefs.textScale,
+                layout.pageSize,
+                constraints.maxWidth,
+                constraints.maxHeight,
+            ) {
                 if (constraints.maxWidth > 0 && constraints.maxHeight > 0) {
                     onPageSizeMeasured(layout.pageSize)
                 }
