@@ -158,6 +158,13 @@ if [[ -n "${APK_SINGLE}" && "${#SLOTS[@]}" -gt 1 ]]; then
   exit 2
 fi
 
+# INVARIANT(§6.13): sample HEAD before any slot runs to prevent TOCTOU commit drift.
+START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+if [[ "${RECORD_RECEIPT}" -eq 1 && ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "[ERROR] Refusing --record-receipt for android_kvm_smoke: unable to resolve git HEAD commit SHA." >&2
+  exit 1
+fi
+
 if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
   if ! wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_status}" ]]; then
     echo "[ERROR] Refusing --record-receipt for android_kvm_smoke: git working tree is dirty or contains untracked files." >&2
@@ -279,6 +286,7 @@ for slot in "${SLOTS[@]}"; do
 
   slot_out="${OUT_DIR}/${api_tag}-${flavor}"
   mkdir -p "${slot_out}"
+  rm -f "${slot_out}/smoke-summary.json"
 
   smoke_cmd=(
     bash "${REPO_ROOT}/scripts/verify-android-emu-smoke.sh"
@@ -311,9 +319,89 @@ for slot in "${SLOTS[@]}"; do
   set -e
   dur=$(( $(date +%s) - t0 ))
 
+  # INVARIANT(§6.13): verify smoke-summary.json exists with exact integer device.sdkInt == api_level and matching flavor.
+  slot_metrics_json=""
   if [[ "${slot_rc}" -eq 0 ]]; then
-    echo "=== [android_kvm_smoke] PASS  slot=${slot} (${dur}s) ==="
-    slot_passed="true"
+    verify_rc=0
+    slot_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
+      "${slot_out}/smoke-summary.json" "${api_level}" "${flavor}" "${dur}" "${slot_rc}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+summary_path = Path(sys.argv[1])
+expected_api = int(sys.argv[2])
+expected_flavor = sys.argv[3]
+dur = int(sys.argv[4])
+rc = int(sys.argv[5])
+
+if not summary_path.is_file():
+    print(f"[ERROR] Missing smoke-summary.json for slot api{expected_api}:{expected_flavor} at {summary_path}", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"[ERROR] Unreadable smoke-summary.json for slot api{expected_api}:{expected_flavor}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+if not isinstance(data, dict):
+    print(f"[ERROR] smoke-summary.json root must be a JSON object ({summary_path})", file=sys.stderr)
+    raise SystemExit(1)
+
+dev = data.get("device")
+if not isinstance(dev, dict):
+    print(f"[ERROR] smoke-summary.json missing 'device' object ({summary_path})", file=sys.stderr)
+    raise SystemExit(1)
+
+sdk_int = dev.get("sdkInt")
+if not (isinstance(sdk_int, int) and not isinstance(sdk_int, bool)) or sdk_int != expected_api:
+    print(
+        f"[ERROR] Android KVM device.sdkInt mismatch for slot api{expected_api}:{expected_flavor}: "
+        f"expected exact int {expected_api}, got {sdk_int!r}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+actual_flavor = data.get("flavor")
+if actual_flavor != expected_flavor:
+    print(
+        f"[ERROR] Android KVM flavor mismatch for slot api{expected_api}:{expected_flavor}: "
+        f"expected {expected_flavor!r}, got {actual_flavor!r}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+smoke_status = data.get("status")
+if smoke_status != "passed":
+    print(
+        f"[ERROR] Android KVM smoke-summary.json status is {smoke_status!r} (expected 'passed')",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+out = {
+    "api_level": expected_api,
+    "flavor": actual_flavor,
+    "sdk_int": sdk_int,
+    "smoke_status": smoke_status,
+    "duration_seconds": dur,
+    "exit_code": rc,
+}
+if data.get("coldStartTotalTimeMs") is not None:
+    out["cold_start_ms"] = data["coldStartTotalTimeMs"]
+print(json.dumps(out, sort_keys=True))
+PY
+)" || verify_rc=$?
+
+    if [[ "${verify_rc}" -eq 0 && -n "${slot_metrics_json}" ]]; then
+      echo "=== [android_kvm_smoke] PASS  slot=${slot} (${dur}s) ==="
+      slot_passed="true"
+    else
+      echo "=== [android_kvm_smoke] FAIL  slot=${slot} (smoke-summary.json verification failed, ${dur}s) ===" >&2
+      slot_passed="false"
+      OVERALL_RC=1
+    fi
   else
     echo "=== [android_kvm_smoke] FAIL  slot=${slot} (rc=${slot_rc}, ${dur}s) ===" >&2
     slot_passed="false"
@@ -321,6 +409,11 @@ for slot in "${SLOTS[@]}"; do
   fi
 
   if [[ "${NO_RECEIPT}" -eq 0 ]]; then
+    if [[ "${slot_passed}" != "true" ]]; then
+      echo "[ERROR] Refusing to attest android_kvm_smoke slot ${slot}: slot verification failed." >&2
+      continue
+    fi
+
     wt_clean=0
     if wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" && [[ -z "${wt_status}" ]]; then
       wt_clean=1
@@ -330,45 +423,17 @@ for slot in "${SLOTS[@]}"; do
       echo "[ERROR] Refusing to attest android_kvm_smoke slot ${slot}: working tree is dirty." >&2
       OVERALL_RC=1
     elif [[ "${wt_clean}" -eq 1 ]]; then
-      slot_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
-        "${slot_out}/smoke-summary.json" "${api_level}" "${flavor}" "${dur}" "${slot_rc}" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-summary_path = Path(sys.argv[1])
-api_level = int(sys.argv[2])
-flavor = sys.argv[3]
-dur = int(sys.argv[4])
-rc = int(sys.argv[5])
-
-out = {
-    "api_level": api_level,
-    "flavor": flavor,
-    "duration_seconds": dur,
-    "exit_code": rc,
-}
-if summary_path.is_file():
-    try:
-        data = json.loads(summary_path.read_text(encoding="utf-8"))
-        dev = data.get("device") or {}
-        if isinstance(dev.get("sdkInt"), int):
-            out["sdk_int"] = dev["sdkInt"]
-        if data.get("coldStartTotalTimeMs") is not None:
-            out["cold_start_ms"] = data["coldStartTotalTimeMs"]
-        if data.get("status"):
-            out["smoke_status"] = str(data["status"])
-    except Exception:
-        pass
-print(json.dumps(out, sort_keys=True))
-PY
-)"
+      END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+      if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+        echo "[ERROR] Refusing to attest android_kvm_smoke slot ${slot}: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
+        exit 1
+      fi
       attest_args=(
         merge-android-slot
         --repo "${REPO_ROOT}"
         --slot "${slot}"
         --passed "${slot_passed}"
-        --commit HEAD
+        --commit "${START_HEAD_SHA}"
         --runner "scripts/verify-android-kvm-matrix.sh"
         --evidence "scripts/verify-android-kvm-matrix.sh (slot=${slot}, rc=${slot_rc}, ${dur}s)"
         --slot-metrics-json "${slot_metrics_json}"

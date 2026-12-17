@@ -79,6 +79,8 @@ def _mock_github_runs_json(commit_sha: str) -> str:
                 {
                     "id": 1001,
                     "name": "CI",
+                    "path": ".github/workflows/test.yml",
+                    "head_branch": "main",
                     "head_sha": commit_sha,
                     "status": "completed",
                     "conclusion": "success",
@@ -88,6 +90,8 @@ def _mock_github_runs_json(commit_sha: str) -> str:
                 {
                     "id": 1002,
                     "name": "Extended Verification",
+                    "path": ".github/workflows/extended-verify.yml",
+                    "head_branch": "main",
                     "head_sha": commit_sha,
                     "status": "completed",
                     "conclusion": "success",
@@ -1252,8 +1256,10 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
             self.assertTrue(ok)
 
-            # android_kvm_smoke slot accumulation + anti-tamper on merge
-            rpath, p1 = gate_attestation.merge_android_kvm_slot(repo, "api23:eink", passed=True, commit=sha, receipts_dir=receipts)
+            # android_kvm_smoke slot accumulation + anti-tamper on merge + sdk_int/flavor enforcement
+            rpath, p1 = gate_attestation.merge_android_kvm_slot(
+                repo, "api23:eink", passed=True, slot_metrics={"sdk_int": 23, "flavor": "eink"}, commit=sha, receipts_dir=receipts
+            )
             self.assertEqual(p1["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
             ok, _, _, failed, _, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
             self.assertFalse(ok)
@@ -1263,20 +1269,94 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             raw = json.loads(rpath.read_text(encoding="utf-8"))
             raw["gates"]["android_kvm_smoke"]["metrics"]["slots"] = ["api23:eink", "api34:standard"]
             rpath.write_text(json.dumps(raw), encoding="utf-8")
-            _, p2 = gate_attestation.merge_android_kvm_slot(repo, "api34:eink", passed=True, commit=sha, receipts_dir=receipts)
+            _, p2 = gate_attestation.merge_android_kvm_slot(
+                repo, "api34:eink", passed=True, slot_metrics={"sdk_int": 34, "flavor": "eink"}, commit=sha, receipts_dir=receipts
+            )
             self.assertEqual(p2["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
             self.assertEqual(p2["gates"]["android_kvm_smoke"]["metrics"]["slots"], ["api34:eink"])
 
-            # Complete all 3 slots legitimately -> PASS
-            gate_attestation.merge_android_kvm_slot(repo, "api23:eink", passed=True, commit=sha, receipts_dir=receipts)
-            _, p3 = gate_attestation.merge_android_kvm_slot(repo, "api34:standard", passed=True, commit=sha, receipts_dir=receipts)
+            # Negative: spoof sdk_int=34 for api23:eink -> verify_receipts MUST reject!
+            gate_attestation.merge_android_kvm_slot(
+                repo, "api23:eink", passed=True, slot_metrics={"sdk_int": 34, "flavor": "eink"}, commit=sha, receipts_dir=receipts
+            )
+            gate_attestation.merge_android_kvm_slot(
+                repo, "api34:standard", passed=True, slot_metrics={"sdk_int": 34, "flavor": "standard"}, commit=sha, receipts_dir=receipts
+            )
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+            self.assertFalse(ok, "spoofed sdk_int=34 on api23:eink must be rejected by verify_receipts")
+            self.assertEqual(failed, ["android_kvm_smoke"])
+            self.assertIn("sdk_int", reasons["android_kvm_smoke"])
+
+            # Negative: wrong flavor, missing slot_details, bool/string sdk_int -> verify_receipts MUST reject!
+            for bad_android_m, expect_substr in (
+                (
+                    {
+                        "slots": ["api23:eink", "api34:eink", "api34:standard"],
+                        "slot_details": {
+                            "api23:eink": {"passed": True, "flavor": "standard", "sdk_int": 23},
+                            "api34:eink": {"passed": True, "flavor": "eink", "sdk_int": 34},
+                            "api34:standard": {"passed": True, "flavor": "standard", "sdk_int": 34},
+                        },
+                    },
+                    "flavor",
+                ),
+                (
+                    {
+                        "slots": ["api23:eink", "api34:eink", "api34:standard"],
+                        "slot_details": {
+                            "api23:eink": {"passed": True, "flavor": "eink", "sdk_int": "23"},
+                            "api34:eink": {"passed": True, "flavor": "eink", "sdk_int": 34},
+                            "api34:standard": {"passed": True, "flavor": "standard", "sdk_int": 34},
+                        },
+                    },
+                    "sdk_int",
+                ),
+                (
+                    {
+                        "slots": ["api23:eink", "api34:eink", "api34:standard"],
+                        "slot_details": {
+                            "api23:eink": {"passed": True, "flavor": "eink", "sdk_int": 23},
+                            "api34:eink": {"passed": True, "flavor": "eink", "sdk_int": 34},
+                        },
+                    },
+                    "api34:standard",
+                ),
+                (
+                    {
+                        "slots": ["api23:eink", "api34:eink", "api34:standard"],
+                        "slot_details": {
+                            "api23:eink": {"passed": False, "flavor": "eink", "sdk_int": 23},
+                            "api34:eink": {"passed": True, "flavor": "eink", "sdk_int": 34},
+                            "api34:standard": {"passed": True, "flavor": "standard", "sdk_int": 34},
+                        },
+                    },
+                    "passed=true",
+                ),
+            ):
+                gate_attestation.record_attested_receipt(
+                    repo, "android_kvm_smoke", "PASS", bad_android_m, commit=sha, receipts_dir=receipts
+                )
+                ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+                self.assertFalse(ok, f"expected android_kvm_smoke reject for {bad_android_m}")
+                self.assertIn(expect_substr, reasons["android_kvm_smoke"])
+
+            # Complete all 3 slots legitimately with real sdk_int & flavor -> PASS
+            gate_attestation.merge_android_kvm_slot(
+                repo, "api34:eink", passed=True, slot_metrics={"sdk_int": 34, "flavor": "eink"}, commit=sha, receipts_dir=receipts
+            )
+            gate_attestation.merge_android_kvm_slot(
+                repo, "api23:eink", passed=True, slot_metrics={"sdk_int": 23, "flavor": "eink"}, commit=sha, receipts_dir=receipts
+            )
+            _, p3 = gate_attestation.merge_android_kvm_slot(
+                repo, "api34:standard", passed=True, slot_metrics={"sdk_int": 34, "flavor": "standard"}, commit=sha, receipts_dir=receipts
+            )
             self.assertEqual(p3["gates"]["android_kvm_smoke"]["status"], "PASS")
             self.assertEqual(
                 p3["gates"]["android_kvm_smoke"]["metrics"]["slots"],
                 ["api23:eink", "api34:eink", "api34:standard"],
             )
-            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
-            self.assertTrue(ok)
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+            self.assertTrue(ok, reasons)
 
     def test_gcp_arm64_heavy_skipped_stages_blast_radius_and_minor_tag_forbids_all_skips(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-gcp-") as td:
@@ -1335,6 +1415,8 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 ("internal/bangumi/archive_index.go", ["soak"], "soak"),
                 ("go.mod", ["go-fuzz"], "go-fuzz"),
                 ("Dockerfile", ["docker"], "docker"),
+                ("docker-compose.yml", ["docker"], "docker"),
+                ("docker-compose.prod.yml", ["docker"], "docker"),
                 ("docker/entrypoint.sh", ["docker"], "docker"),
                 ("cmd/server/main.go", ["docker"], "docker"),
             ]
@@ -1346,6 +1428,28 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 )
                 self.assertFalse(ok, f"expected conflict for {rel} with skipped={skipped}")
                 self.assertIn(expect_token, reasons["gcp_arm64_heavy"])
+
+            # 2b. Skipping all 5 stages is ALWAYS rejected even on docs-only patch release!
+            c_all_skip = commit_rel("docs/ALL_SKIP.md")
+            for full_skip in (
+                ["go-fuzz", "cpp-fuzz", "soak", "docker", "apk"],
+                ["fuzz", "soak", "docker", "apk"],
+            ):
+                attest_heavy(c_all_skip, full_skip)
+                ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                    receipts, c_all_skip, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/ALL_SKIP.md"], tag="v4.5.3"
+                )
+                self.assertFalse(ok, f"expected all-5-stages skip reject for {full_skip}")
+                self.assertEqual(failed, ["gcp_arm64_heavy"])
+                self.assertIn("all 5", reasons["gcp_arm64_heavy"])
+
+            # 2c. Nested non-root docker-compose.yml does NOT trigger root-anchored ./docker-compose*.yml conflict
+            c_nested_dc = commit_rel("docs/examples/docker-compose.yml")
+            attest_heavy(c_nested_dc, ["docker", "apk", "cpp-fuzz", "go-fuzz"])
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
+                receipts, c_nested_dc, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/examples/docker-compose.yml"], tag="v4.5.3"
+            )
+            self.assertTrue(ok, f"unexpected rejection for nested example compose: {reasons}")
 
             # 3. Allowed skips on patch tag: internal/bangumi change may skip apk/cpp-fuzz/docker when go-fuzz+soak ran
             c_bgm = commit_rel("internal/bangumi/parser.go")
@@ -1417,6 +1521,54 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             res_ok = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
+    def test_local_signing_rejects_non_head_commit_while_remote_tree_oid_allows_it(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-nonhead-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            sha1 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            tree1 = _run(["git", "rev-parse", f"{sha1}^{{tree}}"], cwd=repo).stdout.strip()
+
+            (repo / "next.txt").write_text("advance head\n", encoding="utf-8")
+            _run(["git", "add", "next.txt"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: second commit"], cwd=repo)
+            sha2 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertNotEqual(sha1, sha2)
+
+            # Local signing against older non-HEAD commit MUST be refused even on a clean worktree!
+            with self.assertRaises(gate_attestation.AttestationError) as ctx_rec:
+                gate_attestation.record_attested_receipt(
+                    repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha1, receipts_dir=receipts
+                )
+            self.assertIn("non-HEAD", str(ctx_rec.exception))
+            self.assertFalse((receipts / f"{sha1}.json").exists())
+
+            with self.assertRaises(gate_attestation.AttestationError) as ctx_slot:
+                gate_attestation.merge_android_kvm_slot(
+                    repo,
+                    "api23:eink",
+                    passed=True,
+                    slot_metrics={"sdk_int": 23, "flavor": "eink"},
+                    commit=sha1,
+                    receipts_dir=receipts,
+                )
+            self.assertIn("non-HEAD", str(ctx_slot.exception))
+            self.assertFalse((receipts / f"{sha1}.json").exists())
+
+            # Remote attestation for sha1 succeeds when remote_tree_oid matches sha1^{tree}
+            gate_attestation.record_attested_receipt(
+                repo,
+                "fast_ci",
+                "PASS",
+                _valid_fast_ci_metrics(),
+                commit=sha1,
+                receipts_dir=receipts,
+                remote_tree_oid=tree1,
+                remote_dirty_worktree=False,
+            )
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha1, ["fast_ci"], repo=repo)
+            self.assertTrue(ok, reasons)
+
 
 class AuthoritativeRunnersE2ETests(unittest.TestCase):
     def test_verify_fast_ci_runner_clean_dirty_and_docs_drift(self) -> None:
@@ -1485,6 +1637,80 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             r_dirty_ok = _run(["bash", "scripts/verify-fast-ci.sh", "--no-receipt"], cwd=repo, env=env, check=False)
             self.assertEqual(r_dirty_ok.returncode, 0, r_dirty_ok.stdout + r_dirty_ok.stderr)
 
+    def test_verify_fast_ci_runner_does_not_swallow_ui_bundle_failure_when_eink_js_is_valid(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-fastci-fail-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            denylist = root / "empty-denylist.txt"
+            denylist.write_text("# empty\n", encoding="utf-8")
+
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            (repo / "internal" / "httpserver" / "static" / "eink").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "verify-fast-ci.sh", repo / "scripts" / "verify-fast-ci.sh")
+            shutil.copy2(PRIVACY_SCANNER, repo / "scripts" / "privacy-history-scan.py")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
+            os.chmod(repo / "scripts" / "verify-fast-ci.sh", 0o755)
+
+            # ui-bundle.cjs fails (exit 1) while eink.js is syntactically valid (node --check exits 0)
+            (repo / "scripts" / "ui-bundle.cjs").write_text("console.error('bundle drift'); process.exit(1);\n", encoding="utf-8")
+            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("var einkOk = 1;\n", encoding="utf-8")
+            (repo / "scripts" / "sample.test.cjs").write_text(
+                "const test = require('node:test'); test('ok', () => {});\n", encoding="utf-8"
+            )
+            (repo / "scripts" / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "go.mod").write_text("module example.com/fastcifail\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: ui-bundle fail fixture"], cwd=repo)
+            sha1 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+                "MA_DOCS_REPO": str(root / "absent-docs-repo"),
+            })
+
+            r_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            self.assertNotEqual(r_fail.returncode, 0, "verify-fast-ci.sh must fail when ui-bundle.cjs exits 1 even if eink.js is valid")
+            self.assertFalse((receipts / f"{sha1}.json").exists(), "must never attest fast_ci receipt on ui-bundle failure")
+
+            # Conversely, ui-bundle.cjs exits 0 while eink.js has a syntax error -> must fail and write no receipt
+            (repo / "scripts" / "ui-bundle.cjs").write_text("process.exit(0);\n", encoding="utf-8")
+            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("function broken( {\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: broken eink.js fixture"], cwd=repo)
+            sha2 = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            r_eink_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            self.assertNotEqual(r_eink_fail.returncode, 0, "verify-fast-ci.sh must fail on eink.js syntax error")
+            self.assertFalse((receipts / f"{sha2}.json").exists(), "must never attest fast_ci receipt on eink.js syntax error")
+
+            # Mid-run HEAD drift (TOCTOU): test advances HEAD cleanly mid-run -> runner must reject attestation!
+            (repo / "internal" / "httpserver" / "static" / "eink" / "eink.js").write_text("var einkOk = 2;\n", encoding="utf-8")
+            (repo / "scripts" / "test_sample.py").write_text(
+                "import subprocess, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_drift(self):\n"
+                "        subprocess.run(['git', 'commit', '--allow-empty', '-q', '-m', 'mid-run drift'], check=True)\n",
+                encoding="utf-8",
+            )
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: head drift fixture"], cwd=repo)
+            sha_before = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            r_drift = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            sha_after = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertNotEqual(sha_before, sha_after)
+            self.assertNotEqual(r_drift.returncode, 0, "verify-fast-ci.sh must reject mid-run HEAD drift")
+            self.assertIn("drifted", r_drift.stderr)
+            self.assertFalse((receipts / f"{sha_before}.json").exists())
+            self.assertFalse((receipts / f"{sha_after}.json").exists())
+
     def test_verify_web_e2e_dual_runner_runs_12_of_12_and_attests(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-runner-webe2e-") as td:
             root = Path(td)
@@ -1542,16 +1768,25 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
             os.chmod(repo / "scripts" / "verify-android-kvm-matrix.sh", 0o755)
 
-            # Stub smoke runner inside temp repo
+            # Stub smoke runner inside temp repo: writes real sdkInt (from wrapper FAKE_EMU_API) and flavor
             (repo / "scripts" / "verify-android-emu-smoke.sh").write_text(
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
                 "out=''\n"
+                "flavor=''\n"
                 "while [[ $# -gt 0 ]]; do\n"
-                "  case \"$1\" in --out-dir) out=\"$2\"; shift 2 ;; *) shift ;; esac\n"
+                "  case \"$1\" in\n"
+                "    --out-dir) out=\"$2\"; shift 2 ;;\n"
+                "    --flavor) flavor=\"$2\"; shift 2 ;;\n"
+                "    *) shift ;;\n"
+                "  esac\n"
                 "done\n"
                 "mkdir -p \"$out\"\n"
-                "printf '{\"status\":\"passed\",\"device\":{\"sdkInt\":34}}\\n' > \"$out/smoke-summary.json\"\n",
+                "sdk=\"${FAKE_EMU_SDK_OVERRIDE:-${FAKE_EMU_API:-34}}\"\n"
+                "rep_flavor=\"${FAKE_EMU_FLAVOR_OVERRIDE:-${flavor}}\"\n"
+                "if [[ \"${FAKE_EMU_SKIP_SUMMARY:-0}\" != \"1\" ]]; then\n"
+                "  printf '{\"status\":\"passed\",\"flavor\":\"%s\",\"device\":{\"sdkInt\":%s}}\\n' \"$rep_flavor\" \"$sdk\" > \"$out/smoke-summary.json\"\n"
+                "fi\n",
                 encoding="utf-8",
             )
             os.chmod(repo / "scripts" / "verify-android-emu-smoke.sh", 0o755)
@@ -1574,6 +1809,7 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
                 "  esac\n"
                 "done\n"
                 f"echo \"api=$api\" >> {str(wrapper_log)!r}\n"
+                "export FAKE_EMU_API=\"$api\"\n"
                 "exec \"$@\"\n",
                 encoding="utf-8",
             )
@@ -1592,7 +1828,63 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
                 "ANDROID_EMU_WRAPPER": str(wrapper),
             })
 
-            # Single slot -> PARTIAL
+            # Negative: spoofing sdkInt=34 when running api23:eink MUST be blocked by runner without attesting!
+            r_spoof_sdk = _run(
+                [
+                    "bash", "scripts/verify-android-kvm-matrix.sh",
+                    "--slot", "api23:eink",
+                    "--apk-dir", str(apk_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(root / "out-spoof-sdk"),
+                    "--record-receipt",
+                ],
+                cwd=repo,
+                env=dict(env, FAKE_EMU_SDK_OVERRIDE="34"),
+                check=False,
+            )
+            self.assertNotEqual(r_spoof_sdk.returncode, 0, "runner must reject sdkInt=34 masquerading as api23:eink")
+            self.assertIn("sdkInt mismatch", r_spoof_sdk.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists(), "runner must refuse to attest receipt on sdkInt mismatch")
+
+            # Negative: mismatched flavor or missing smoke-summary.json MUST also be blocked without attesting!
+            r_spoof_flavor = _run(
+                [
+                    "bash", "scripts/verify-android-kvm-matrix.sh",
+                    "--slot", "api23:eink",
+                    "--apk-dir", str(apk_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(root / "out-spoof-flavor"),
+                    "--record-receipt",
+                ],
+                cwd=repo,
+                env=dict(env, FAKE_EMU_FLAVOR_OVERRIDE="standard"),
+                check=False,
+            )
+            self.assertNotEqual(r_spoof_flavor.returncode, 0, "runner must reject wrong flavor in smoke-summary.json")
+            self.assertIn("flavor mismatch", r_spoof_flavor.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists())
+
+            r_missing_summary = _run(
+                [
+                    "bash", "scripts/verify-android-kvm-matrix.sh",
+                    "--slot", "api23:eink",
+                    "--apk-dir", str(apk_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(root / "out-missing-summary"),
+                    "--record-receipt",
+                ],
+                cwd=repo,
+                env=dict(env, FAKE_EMU_SKIP_SUMMARY="1"),
+                check=False,
+            )
+            self.assertNotEqual(r_missing_summary.returncode, 0, "runner must reject missing smoke-summary.json")
+            self.assertIn("Missing smoke-summary.json", r_missing_summary.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists())
+
+            # Clear wrapper log before legitimate positive run assertions
+            wrapper_log.write_text("", encoding="utf-8")
+
+            # Single slot -> PARTIAL (with real sdk_int=23)
             r1 = _run(
                 [
                     "bash", "scripts/verify-android-kvm-matrix.sh",
@@ -1610,6 +1902,8 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             rec1 = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
             self.assertEqual(rec1["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
             self.assertEqual(rec1["gates"]["android_kvm_smoke"]["metrics"]["slots"], ["api23:eink"])
+            self.assertEqual(rec1["gates"]["android_kvm_smoke"]["metrics"]["slot_details"]["api23:eink"]["sdk_int"], 23)
+            self.assertEqual(rec1["gates"]["android_kvm_smoke"]["metrics"]["slot_details"]["api23:eink"]["flavor"], "eink")
 
             # All slots -> PASS
             r_all = _run(

@@ -81,8 +81,19 @@ else
   full_suite=0
 fi
 
+# INVARIANT(§6.13): sample HEAD before tests start to prevent TOCTOU commit drift.
+START_HEAD_SHA=""
+if command -v git >/dev/null 2>&1; then
+  START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+fi
+
 if [[ "${RECORD_RECEIPT}" -eq 1 && "${full_suite}" -ne 1 ]]; then
   echo "[ERROR] Refusing to record go_race receipt: --record-receipt / MA_RECORD_GATE_RECEIPT=1 requires a full-suite run (no package filter arguments)." >&2
+  exit 1
+fi
+
+if [[ "${RECORD_RECEIPT}" -eq 1 && ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "[ERROR] Refusing to record go_race receipt: unable to resolve git HEAD commit SHA." >&2
   exit 1
 fi
 
@@ -160,8 +171,8 @@ if [[ ${#failed_pkgs[@]} -gt 0 ]]; then
 fi
 
 if [[ "${full_suite}" -eq 1 && -f "${REPO_ROOT}/scripts/lib/gate_attestation.py" ]] && command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
-  head_sha="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
-  if [[ -n "${head_sha}" ]]; then
+  END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ -n "${START_HEAD_SHA}" || -n "${END_HEAD_SHA}" || "${RECORD_RECEIPT}" -eq 1 ]]; then
     wt_clean=0
     if git_status_out="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" && [[ -z "${git_status_out}" ]]; then
       wt_clean=1
@@ -170,8 +181,12 @@ if [[ "${full_suite}" -eq 1 && -f "${REPO_ROOT}/scripts/lib/gate_attestation.py"
     if [[ "${NO_RECEIPT}" -eq 1 ]]; then
       echo "[INFO] --no-receipt / MA_RECORD_GATE_RECEIPT=0; skipped recording go_race receipt."
     elif [[ "${RECORD_RECEIPT}" -eq 1 || "${wt_clean}" -eq 1 ]]; then
+      if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+        echo "[ERROR] Refusing to record go_race receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
+        exit 1
+      fi
       if [[ "${RECORD_RECEIPT}" -eq 1 && "${wt_clean}" -ne 1 ]]; then
-        echo "[ERROR] Refusing to record go_race receipt for HEAD (${head_sha}): working tree is dirty or contains untracked files. Commit or clean all changes first." >&2
+        echo "[ERROR] Refusing to record go_race receipt for HEAD (${START_HEAD_SHA}): working tree is dirty or contains untracked files. Commit or clean all changes first." >&2
         exit 1
       fi
       perfbench_bool="false"
@@ -196,7 +211,7 @@ PY
         --repo "${REPO_ROOT}"
         --gate go_race
         --status PASS
-        --commit "${head_sha}"
+        --commit "${START_HEAD_SHA}"
         --runner "scripts/go-test-race.sh"
         --evidence "scripts/go-test-race.sh (${passed} passed, 0 failed, ${total_elapsed}s)"
         --metrics-json "${metrics_json}"

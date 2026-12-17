@@ -193,8 +193,14 @@ if [[ "${NO_RATCHET}" -eq 0 ]]; then
   fi
 fi
 
+# INVARIANT(§6.13): sample HEAD before real-bubble stages start to prevent TOCTOU commit drift.
+START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
 validate_record_receipt_preconditions() {
   local -a errs=()
+  if [[ ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+    errs+=("unable to resolve git HEAD commit SHA")
+  fi
   if [[ "${BROWSER}" != "both" ]]; then
     errs+=("--browser must be 'both' (got '${BROWSER}')")
   fi
@@ -486,10 +492,14 @@ find "${OUT_DIR}" -maxdepth 2 -type f \( -name 'contact_sheet_part*.png' -o -nam
 echo "==========================================================="
 
 if [[ "${OVERALL_RC}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_attestation.py" ]]; then
-  FULL_COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
-  if [[ -n "${FULL_COMMIT_SHA}" ]]; then
+  END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ -n "${START_HEAD_SHA}" || -n "${END_HEAD_SHA}" || "${RECORD_RECEIPT}" -eq 1 ]]; then
     if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
       validate_record_receipt_preconditions
+      if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+        echo "[ERROR] Refusing to attest real_bubble_5a receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
+        exit 1
+      fi
       rb_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ROOT}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" python3 - \
         "${OUT_DIR}" "${FINAL_VERDICT}" "${RATCHET_ACTIVE}" "${WITH_ANDROID}" "${BROWSERS[@]}" <<'PY'
 import json
@@ -540,7 +550,7 @@ PY
         --repo "${REPO_ROOT}"
         --gate real_bubble_5a
         --status PASS
-        --commit "${FULL_COMMIT_SHA}"
+        --commit "${START_HEAD_SHA}"
         --runner "scripts/verify-real-bubble-suite.sh"
         --evidence "verify-real-bubble-suite.sh (${FINAL_VERDICT}, browser=${BROWSER}, with_android=${WITH_ANDROID})"
         --metrics-json "${rb_metrics_json}"

@@ -1875,9 +1875,33 @@ test('invariant: WP3 cross-line regex discipline detector catches all wildcards,
 test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-tolerance ratchet contracts and docs alignment', () => {
   const invariantsDoc = readInvariantsLedger();
   const sec613 = extractMarkdownSection(invariantsDoc, '6.13');
-  assert.match(sec613, /pre-push/);
-  assert.match(sec613, /core\.quotePath=false/);
-  assert.match(sec613, /--untracked-files=normal/);
+  for (const required613Token of [
+    'pre-push',
+    'core.quotePath=false',
+    '--untracked-files=normal',
+    'Schema v2',
+    'HMAC-SHA256',
+    '.attest.key',
+    'tree_oid',
+    '--record-receipt',
+    'skipped_stages',
+    'vX.Y.0',
+    'sdk_int',
+    'LOCK 2.1',
+    'LOCK 2.2',
+    'LOCK 2.3',
+    'LOCK 2.4',
+    '--draft',
+    ':latest',
+    'START_HEAD_SHA',
+    'scripts/test_pre_push_layer2.py',
+    'scripts/docker-workflows.test.cjs',
+  ]) {
+    assert.ok(
+      sec613.includes(required613Token),
+      `docs/invariants/04-kobo-feedback-and-ops.md §6.13 must document ${required613Token}`
+    );
+  }
 
   const sec614 = extractMarkdownSection(invariantsDoc, '6.14');
   assert.match(sec614, /known_limitations\.json/);
@@ -1891,6 +1915,28 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
   const gatesPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/compute-required-gates.py'), 'utf8');
   assert.match(gatesPy, /python3 scripts\/privacy-history-scan\.py --working-tree/);
   assert.match(gatesPy, /"--no-renames",\s*"-z",\s*"--name-only"/);
+  assert.equal(
+    /add_argument\(\s*["']--record-receipt["']/.test(gatesPy),
+    false,
+    'compute-required-gates.py must NOT reintroduce --record-receipt CLI backdoor'
+  );
+
+  const attestPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/lib/gate_attestation.py'), 'utf8');
+  for (const token of [
+    'SCHEMA_VERSION = 2',
+    'ATTEST_KEY_FILENAME = ".attest.key"',
+    'ANDROID_KVM_SLOT_EXPECTATIONS',
+    '"./docker-compose*.yml"',
+    'GCP_HEAVY_ALL_STAGES',
+    'commit_sha != head_sha',
+    'def compute_gate_hmac(',
+    'def validate_gate_metrics(',
+  ]) {
+    assert.ok(
+      attestPy.includes(token),
+      `scripts/lib/gate_attestation.py must enforce ${token}`
+    );
+  }
 
   const privacyPy = fs.readFileSync(path.join(REPO_ROOT, 'scripts/privacy-history-scan.py'), 'utf8');
   assert.match(privacyPy, /"-c",\s*"core\.quotePath=false"/);
@@ -1903,6 +1949,35 @@ test('invariant: §6.13/§6.14 WP4 dual-layer pre-push/receipts & WP5 5A zero-to
 
   const prePush = fs.readFileSync(path.join(REPO_ROOT, 'scripts/git-hooks/pre-push'), 'utf8');
   assert.match(prePush, /" "\.join\(sys\.argv\[1\]\.split\(\)\)/);
+  for (const lockToken of [
+    'LOCK 2.1',
+    'LOCK 2.2',
+    'LOCK 2.3',
+    'LOCK 2.4',
+    'per_page=100',
+    'head_branch") == "main"',
+  ]) {
+    assert.ok(prePush.includes(lockToken), `scripts/git-hooks/pre-push must enforce ${lockToken}`);
+  }
+  assert.equal(
+    prePush.includes('main_runs if main_runs else matched'),
+    false,
+    'scripts/git-hooks/pre-push Lock 2.4 must never fall back to non-main branch runs'
+  );
+
+  for (const runnerRel of [
+    'scripts/verify-fast-ci.sh',
+    'scripts/go-test-race.sh',
+    'scripts/verify-web-e2e-dual.sh',
+    'scripts/verify-android-kvm-matrix.sh',
+    'scripts/heavy-verify/run-all.sh',
+    'scripts/verify-real-bubble-suite.sh',
+  ]) {
+    const runnerSrc = fs.readFileSync(path.join(REPO_ROOT, runnerRel), 'utf8');
+    assert.ok(runnerSrc.includes('START_HEAD_SHA='), `${runnerRel} must capture START_HEAD_SHA before execution`);
+    assert.ok(runnerSrc.includes('END_HEAD_SHA='), `${runnerRel} must verify END_HEAD_SHA before attesting`);
+    assert.ok(runnerSrc.includes('--commit "${START_HEAD_SHA}"'), `${runnerRel} must pass --commit "\${START_HEAD_SHA}" explicitly`);
+  }
 
   const goRaceSh = fs.readFileSync(path.join(REPO_ROOT, 'scripts/go-test-race.sh'), 'utf8');
   assert.match(goRaceSh, /status --porcelain --untracked-files=normal/);

@@ -412,16 +412,20 @@ test('GitHub Release and Docker workflows enforce CI pre-check, draft release, e
   assert.match(releaseYml, /^\s+actions:\s*read\b/m);
   assert.match(releaseYml, /-\s*name:\s*Verify commit passed CI/);
   assert.ok(
-    releaseYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=50'),
-    'release.yml must query GitHub Actions runs API for exact GITHUB_SHA'
+    releaseYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=100'),
+    'release.yml must query GitHub Actions runs API for exact GITHUB_SHA with per_page=100'
   );
   assert.ok(
     releaseYml.includes('.github/workflows/test.yml'),
     'release.yml CI pre-check must verify .github/workflows/test.yml'
   );
   assert.ok(
-    releaseYml.includes('.status == "completed"') && releaseYml.includes('.conclusion == "success"'),
-    'release.yml CI pre-check must require completed + success'
+    releaseYml.includes('.head_branch == "main"') &&
+      releaseYml.includes('(length > 0) and all(') &&
+      releaseYml.includes('.status == "completed"') &&
+      releaseYml.includes('.conclusion == "success"') &&
+      releaseYml.includes('.run_attempt == 1'),
+    'release.yml CI pre-check must require non-empty main-branch runs and all completed + success + run_attempt == 1'
   );
   const releaseVerifyIdx = releaseYml.indexOf('Verify commit passed CI');
   const releaseBuildReaderIdx = releaseYml.indexOf('bash scripts/build-reader.sh');
@@ -438,16 +442,20 @@ test('GitHub Release and Docker workflows enforce CI pre-check, draft release, e
   // docker.yml: CI pre-check before build, exact version tags only (no {{major}}.{{minor}}), single build
   assert.match(dockerYml, /-\s*name:\s*Verify commit passed CI/);
   assert.ok(
-    dockerYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=50'),
-    'docker.yml must query GitHub Actions runs API for exact GITHUB_SHA'
+    dockerYml.includes('/actions/runs?head_sha=${GITHUB_SHA}&per_page=100'),
+    'docker.yml must query GitHub Actions runs API for exact GITHUB_SHA with per_page=100'
   );
   assert.ok(
     dockerYml.includes('.github/workflows/test.yml'),
     'docker.yml CI pre-check must verify .github/workflows/test.yml'
   );
   assert.ok(
-    dockerYml.includes('.status == "completed"') && dockerYml.includes('.conclusion == "success"'),
-    'docker.yml CI pre-check must require completed + success'
+    dockerYml.includes('.head_branch == "main"') &&
+      dockerYml.includes('(length > 0) and all(') &&
+      dockerYml.includes('.status == "completed"') &&
+      dockerYml.includes('.conclusion == "success"') &&
+      dockerYml.includes('.run_attempt == 1'),
+    'docker.yml CI pre-check must require non-empty main-branch runs and all completed + success + run_attempt == 1'
   );
   const dockerVerifyIdx = dockerYml.indexOf('Verify commit passed CI');
   const dockerBuildIdx = dockerYml.indexOf('docker/build-push-action@');

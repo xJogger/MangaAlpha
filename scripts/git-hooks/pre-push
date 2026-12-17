@@ -131,7 +131,7 @@ verify_cloud_workflows_attempt1() {
     fi
     local gh_repo="${MA_PREPUSH_GH_REPO:-xJogger/MangaAlpha}"
     local gh_err_file="${TMP_DIR}/gh-err-${sha}.log"
-    if ! gh api "repos/${gh_repo}/actions/runs?head_sha=${sha}&per_page=50" </dev/null > "${runs_json_file}" 2>"${gh_err_file}"; then
+    if ! gh api "repos/${gh_repo}/actions/runs?head_sha=${sha}&per_page=100" </dev/null > "${runs_json_file}" 2>"${gh_err_file}"; then
       {
         echo "========================================================================"
         echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.4] Failed to query GitHub Actions runs via gh api!"
@@ -177,13 +177,9 @@ required_workflows = (
     ("Extended Verification", ".github/workflows/extended-verify.yml"),
 )
 
+# INVARIANT(§6.13): Lock 2.4 requires non-empty main-branch runs and ALL main runs completed+success on Attempt-1.
 def is_attempt_one(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val == 1
-
-def attempt_gt_one(val: object) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val > 1
-
-bad_conclusions = {"failure", "timed_out", "action_required", "startup_failure", "stale"}
 
 failures: list[str] = []
 for wf_name, wf_path in required_workflows:
@@ -197,46 +193,46 @@ for wf_name, wf_path in required_workflows:
         if run.get("path") == wf_path or run.get("name") == wf_name:
             matched.append(run)
 
-    if not matched:
-        failures.append(f"{wf_name} ({wf_path}): missing workflow run for commit {target_sha[:12]}")
-        continue
-
     main_runs = [r for r in matched if r.get("head_branch") == "main"]
-    candidates = main_runs if main_runs else matched
+    if not main_runs:
+        if matched:
+            branches = ", ".join(sorted({repr(r.get("head_branch")) for r in matched}))
+            failures.append(
+                f"{wf_name} ({wf_path}): missing main-branch workflow run for commit {target_sha[:12]} "
+                f"(non-main branches do not qualify: {branches})"
+            )
+        else:
+            failures.append(
+                f"{wf_name} ({wf_path}): missing main-branch workflow run for commit {target_sha[:12]}"
+            )
+        continue
 
-    retried = [r for r in candidates if attempt_gt_one(r.get("run_attempt"))]
-    if retried:
-        attempts = ", ".join(str(r.get("run_attempt")) for r in retried)
+    non_completed = [r for r in main_runs if r.get("status") != "completed"]
+    if non_completed:
+        statuses = ", ".join(repr(r.get("status")) for r in non_completed)
         failures.append(
-            f"{wf_name} ({wf_path}): run_attempt={attempts} (> 1); "
-            "Attempt-1 clean pass is required (re-runs/retries do not qualify)"
+            f"{wf_name} ({wf_path}): incomplete main run(s) on commit {target_sha[:12]} "
+            f"(status={statuses}; all main runs must be completed)"
         )
         continue
 
-    failed_runs = [
-        r for r in candidates
-        if r.get("status") == "completed" and str(r.get("conclusion") or "").lower() in bad_conclusions
-    ]
-    if failed_runs:
-        conclusions = ", ".join(str(r.get("conclusion")) for r in failed_runs)
+    non_success = [r for r in main_runs if r.get("conclusion") != "success"]
+    if non_success:
+        conclusions = ", ".join(repr(r.get("conclusion")) for r in non_success)
         failures.append(
-            f"{wf_name} ({wf_path}): failed run on commit {target_sha[:12]} (conclusion={conclusions})"
+            f"{wf_name} ({wf_path}): non-success main run(s) on commit {target_sha[:12]} "
+            f"(conclusion={conclusions}; failure/timed_out/cancelled/skipped/neutral/action_required/startup_failure/stale are blocked)"
         )
         continue
 
-    passing_attempt1 = [
-        r for r in candidates
-        if r.get("status") == "completed"
-        and r.get("conclusion") == "success"
-        and is_attempt_one(r.get("run_attempt"))
-    ]
-    if not passing_attempt1:
-        details = "; ".join(
-            f"branch={r.get('head_branch')!r} status={r.get('status')!r} "
-            f"conclusion={r.get('conclusion')!r} attempt={r.get('run_attempt')!r}"
-            for r in candidates[:5]
+    non_attempt1 = [r for r in main_runs if not is_attempt_one(r.get("run_attempt"))]
+    if non_attempt1:
+        attempts = ", ".join(repr(r.get("run_attempt")) for r in non_attempt1)
+        failures.append(
+            f"{wf_name} ({wf_path}): run_attempt={attempts} (!= 1); "
+            "Attempt-1 clean pass is required on all main runs (re-runs/retries do not qualify)"
         )
-        failures.append(f"{wf_name} ({wf_path}): not completed+success on Attempt-1 ({details})")
+        continue
 
 if failures:
     print("========================================================================", file=sys.stderr)
@@ -246,7 +242,7 @@ if failures:
     for msg in failures:
         print(f"  - {msg}", file=sys.stderr)
     print("  Policy     : Lock 2.4 is NON-WAIVABLE. Both 'CI' and 'Extended Verification'", file=sys.stderr)
-    print("               must be completed + success with run_attempt == 1 on this exact commit.", file=sys.stderr)
+    print("               must have all 'main' runs completed + success with run_attempt == 1 on this exact commit.", file=sys.stderr)
     print("========================================================================", file=sys.stderr)
     sys.exit(1)
 PY

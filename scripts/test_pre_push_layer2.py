@@ -332,6 +332,97 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
                         ],
                     ),
                 ),
+                (
+                    "feature_branch_only_pass_rejected",
+                    _passing_runs_payload(
+                        head_sha,
+                        ci_overrides={"head_branch": "feat/x"},
+                        ext_overrides={"head_branch": "feat/x"},
+                    ),
+                ),
+                (
+                    "ci_feature_branch_only_rejected",
+                    _passing_runs_payload(
+                        head_sha,
+                        ci_overrides={"head_branch": "feat/x"},
+                    ),
+                ),
+                (
+                    "main_success_plus_in_progress",
+                    _passing_runs_payload(
+                        head_sha,
+                        extra_runs=[
+                            {
+                                "id": 1004,
+                                "name": "CI",
+                                "path": ".github/workflows/test.yml",
+                                "head_branch": "main",
+                                "head_sha": head_sha,
+                                "event": "push",
+                                "status": "in_progress",
+                                "conclusion": None,
+                                "run_attempt": 1,
+                            }
+                        ],
+                    ),
+                ),
+                (
+                    "main_success_plus_queued",
+                    _passing_runs_payload(
+                        head_sha,
+                        extra_runs=[
+                            {
+                                "id": 1005,
+                                "name": "Extended Verification",
+                                "path": ".github/workflows/extended-verify.yml",
+                                "head_branch": "main",
+                                "head_sha": head_sha,
+                                "event": "push",
+                                "status": "queued",
+                                "conclusion": None,
+                                "run_attempt": 1,
+                            }
+                        ],
+                    ),
+                ),
+                (
+                    "main_success_plus_cancelled",
+                    _passing_runs_payload(
+                        head_sha,
+                        extra_runs=[
+                            {
+                                "id": 1006,
+                                "name": "Extended Verification",
+                                "path": ".github/workflows/extended-verify.yml",
+                                "head_branch": "main",
+                                "head_sha": head_sha,
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "cancelled",
+                                "run_attempt": 1,
+                            }
+                        ],
+                    ),
+                ),
+                (
+                    "main_success_plus_skipped",
+                    _passing_runs_payload(
+                        head_sha,
+                        extra_runs=[
+                            {
+                                "id": 1007,
+                                "name": "CI",
+                                "path": ".github/workflows/test.yml",
+                                "head_branch": "main",
+                                "head_sha": head_sha,
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "skipped",
+                                "run_attempt": 1,
+                            }
+                        ],
+                    ),
+                ),
             ]
 
             for label, payload in cases:

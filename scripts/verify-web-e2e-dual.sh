@@ -156,7 +156,14 @@ is_full_dual_browsers() {
   [[ "${sorted}" == "chromium,webkit" && "${#BROWSERS[@]}" -eq 2 ]]
 }
 
+# INVARIANT(§6.13): sample HEAD before E2E suites start to prevent TOCTOU commit drift.
+START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
 if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+  if [[ ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "[ERROR] Refusing --record-receipt for web_e2e_dual: unable to resolve git HEAD commit SHA." >&2
+    exit 1
+  fi
   if ! is_full_dual_browsers; then
     echo "[ERROR] Refusing --record-receipt for web_e2e_dual: browsers must be exactly chromium,webkit (got '${BROWSERS_CSV}')" >&2
     exit 1
@@ -257,6 +264,11 @@ if is_full_dual_browsers && [[ "${suites_passed}" -eq 12 && "${suites_failed}" -
   fi
 
   if [[ "${wt_clean}" -eq 1 ]]; then
+    END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+    if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+      echo "[ERROR] Refusing to attest web_e2e_dual receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
+      exit 1
+    fi
     metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - "${suites_passed}" "${suites_failed}" "${total_elapsed}" "${SUITE_BASENAMES[@]}" <<'PY'
 import json
 import sys
@@ -275,7 +287,7 @@ PY
       --repo "${REPO_ROOT}"
       --gate web_e2e_dual
       --status PASS
-      --commit HEAD
+      --commit "${START_HEAD_SHA}"
       --runner "scripts/verify-web-e2e-dual.sh"
       --evidence "scripts/verify-web-e2e-dual.sh (chromium+webkit, ${suites_passed}/12 passed, 0 failed, ${total_elapsed}s)"
       --metrics-json "${metrics_json}"

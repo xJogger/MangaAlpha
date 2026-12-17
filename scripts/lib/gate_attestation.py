@@ -56,6 +56,20 @@ REQUIRED_ANDROID_KVM_SLOTS: tuple[str, ...] = (
     "api34:standard",
 )
 
+ANDROID_KVM_SLOT_EXPECTATIONS: dict[str, tuple[int, str]] = {
+    "api23:eink": (23, "eink"),
+    "api34:eink": (34, "eink"),
+    "api34:standard": (34, "standard"),
+}
+
+GCP_HEAVY_ALL_STAGES: frozenset[str] = frozenset({
+    "go-fuzz",
+    "cpp-fuzz",
+    "soak",
+    "docker",
+    "apk",
+})
+
 FAST_CI_REQUIRED_RC_KEYS: tuple[str, ...] = (
     "privacy_rc",
     "ui_bundle_rc",
@@ -134,8 +148,8 @@ GCP_HEAVY_FORBIDDEN_SKIP_RULES: tuple[tuple[tuple[str, ...], tuple[re.Pattern[st
     ),
     (
         ("docker",),
-        tuple(compile_glob(p) for p in ("Dockerfile*", "docker/**", "cmd/server/**")),
-        "Dockerfile*, docker/**, or cmd/server/**",
+        tuple(compile_glob(p) for p in ("Dockerfile*", "./docker-compose*.yml", "docker/**", "cmd/server/**")),
+        "Dockerfile*, ./docker-compose*.yml, docker/**, or cmd/server/**",
     ),
 )
 
@@ -376,6 +390,13 @@ def _validate_recording_context(
                 f"Remote tree_oid mismatch for {commit_sha}: local={local_tree_oid} != remote={r_tree}"
             )
     else:
+        # INVARIANT(§6.13): local signing must bind strictly to current HEAD to prevent signing stale commits with a clean worktree.
+        head_sha = resolve_full_commit_sha(repo, "HEAD", require_in_repo=True)
+        if commit_sha != head_sha:
+            raise AttestationError(
+                f"Refusing local attestation for non-HEAD commit {commit_sha} (current HEAD is {head_sha}); "
+                "checkout the target commit locally or pass remote_tree_oid for remote attestation"
+            )
         if not is_worktree_clean(repo):
             raise AttestationError(
                 f"Refusing to record attested receipt for {commit_sha}: "
@@ -748,12 +769,28 @@ def validate_gate_metrics(
             missing_slots = sorted(set(REQUIRED_ANDROID_KVM_SLOTS) - set(slots))
             if missing_slots:
                 errors.append(f"missing required Android KVM slots: {', '.join(missing_slots)}")
+        # INVARIANT(§6.13): require all 3 slots in slot_details with passed=True, matching flavor, and exact int sdk_int.
         slot_details = metrics.get("slot_details")
-        if isinstance(slot_details, dict):
+        if not isinstance(slot_details, dict):
+            errors.append(f"slot_details must be a JSON object containing all 3 slots (got {slot_details!r})")
+        else:
             for req_slot in REQUIRED_ANDROID_KVM_SLOTS:
+                expected_api, expected_flavor = ANDROID_KVM_SLOT_EXPECTATIONS[req_slot]
                 info = slot_details.get(req_slot)
-                if isinstance(info, dict) and info.get("passed") is False:
-                    errors.append(f"slot {req_slot} recorded passed=false")
+                if not isinstance(info, dict):
+                    errors.append(f"slot_details missing required slot {req_slot}")
+                    continue
+                if info.get("passed") is not True:
+                    errors.append(f"slot {req_slot} must record passed=true (got {info.get('passed')!r})")
+                if info.get("flavor") != expected_flavor:
+                    errors.append(
+                        f"slot {req_slot} flavor mismatch: expected {expected_flavor!r}, got {info.get('flavor')!r}"
+                    )
+                sdk_int = info.get("sdk_int")
+                if not _is_exact_int(sdk_int) or sdk_int != expected_api:
+                    errors.append(
+                        f"slot {req_slot} sdk_int mismatch: expected exact int {expected_api}, got {sdk_int!r}"
+                    )
 
     elif gate_id == "gcp_arm64_heavy":
         rc = metrics.get("remote_exit_code")
@@ -769,6 +806,11 @@ def validate_gate_metrics(
         if skip_err is not None or skipped_set is None:
             errors.append(skip_err or "invalid skipped_stages")
         else:
+            if GCP_HEAVY_ALL_STAGES.issubset(skipped_set):
+                errors.append(
+                    "skipped_stages cannot skip all 5 heavy-verify stages "
+                    f"({', '.join(sorted(GCP_HEAVY_ALL_STAGES))})"
+                )
             tag_clean = (tag or "").strip()
             if tag_clean and RE_RELEASE_MINOR_TAG.match(tag_clean):
                 if skipped_set:

@@ -117,7 +117,17 @@ if [[ "${ONLY_CPP_FUZZ}" -eq 1 && ( "${SAW_SKIP_FUZZ}" -eq 1 || "${SAW_SKIP_CPP_
   exit 2
 fi
 
+# INVARIANT(§6.13): sample HEAD before heavy stages start to prevent TOCTOU commit drift.
+START_HEAD_SHA=""
+if command -v git >/dev/null 2>&1; then
+  START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+fi
+
 if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+  if [[ ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "[ERROR] Refusing --record-receipt for cpp_fuzz_60s: unable to resolve git HEAD commit SHA." >&2
+    exit 1
+  fi
   if [[ "${SKIP_CPP_FUZZ}" -eq 0 && "${FUZZ_SECONDS}" -lt 60 ]]; then
     echo "[ERROR] Refusing --record-receipt for cpp_fuzz_60s: --fuzz-seconds must be >= 60 (got ${FUZZ_SECONDS})" >&2
     exit 1
@@ -567,6 +577,11 @@ if [[ "${SKIP_FUZZ}" -eq 0 && "${SKIP_CPP_FUZZ}" -eq 0 && "${CPP_FUZZ_TARGETS_PA
     exit 1
   fi
   if [[ "${RECORD_RECEIPT}" -eq 1 || ( "${wt_clean}" -eq 1 && "${FUZZ_SECONDS}" -ge 60 ) ]]; then
+    END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+    if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+      echo "[ERROR] Refusing to attest cpp_fuzz_60s receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
+      exit 1
+    fi
     cpp_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
       "${CPP_FUZZ_TARGETS_PASSED}" "${FUZZ_SECONDS}" "${CPP_FUZZ_CRASHES}" ${CPP_FUZZ_TARGET_NAMES[@]+"${CPP_FUZZ_TARGET_NAMES[@]}"} <<'PY'
 import json
@@ -585,7 +600,7 @@ PY
       --repo "${REPO_ROOT}"
       --gate cpp_fuzz_60s
       --status PASS
-      --commit HEAD
+      --commit "${START_HEAD_SHA}"
       --runner "scripts/heavy-verify/run-all.sh"
       --evidence "scripts/heavy-verify/run-all.sh (${CPP_FUZZ_TARGETS_PASSED} C++17 libFuzzer targets, ${FUZZ_SECONDS}s each, ${CPP_FUZZ_CRASHES} crashes)"
       --metrics-json "${cpp_metrics_json}"

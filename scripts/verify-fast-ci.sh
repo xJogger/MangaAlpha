@@ -70,6 +70,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# INVARIANT(§6.13): sample HEAD before any check starts to prevent TOCTOU commit drift.
+START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+if [[ "${NO_RECEIPT}" -eq 0 && ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "[ERROR] Refusing to run fast_ci with receipt attestation: unable to resolve git HEAD commit SHA." >&2
+  exit 1
+fi
+
 total_start="$(date +%s)"
 
 echo "=== [fast_ci 1/7] Working-tree privacy & secret scan ==="
@@ -112,14 +119,13 @@ if [[ "${privacy_rc}" -ne 0 || "${privacy_violations}" -ne 0 ]]; then
 fi
 echo "[PASS] privacy-history-scan.py --working-tree (0 violations)"
 
+# INVARIANT(§6.13): chain multi-statement subshells with explicit `&&` because `|| rc=$?` suppresses `set -e`.
 echo "=== [fast_ci 2/7] UI bundle & e-ink syntax check ==="
 ui_bundle_rc=0
 (
-  cd "${REPO_ROOT}"
-  node scripts/ui-bundle.cjs --check
-  if [[ -f "internal/httpserver/static/eink/eink.js" ]]; then
-    node --check internal/httpserver/static/eink/eink.js
-  fi
+  cd "${REPO_ROOT}" \
+    && node scripts/ui-bundle.cjs --check \
+    && { [[ ! -f "internal/httpserver/static/eink/eink.js" ]] || node --check internal/httpserver/static/eink/eink.js; }
 ) || ui_bundle_rc=$?
 if [[ "${ui_bundle_rc}" -ne 0 ]]; then
   echo "[FAIL] UI bundle / syntax check failed (rc=${ui_bundle_rc})" >&2
@@ -130,13 +136,11 @@ echo "[PASS] UI bundle & syntax check"
 echo "=== [fast_ci 3/7] Node test suites (scripts/*.test.cjs) ==="
 node_tests_rc=0
 (
-  cd "${REPO_ROOT}"
-  shopt -s nullglob
-  cjs_tests=(scripts/*.test.cjs)
-  shopt -u nullglob
-  if [[ ${#cjs_tests[@]} -gt 0 ]]; then
-    node --experimental-strip-types --test "${cjs_tests[@]}"
-  fi
+  cd "${REPO_ROOT}" \
+    && shopt -s nullglob \
+    && cjs_tests=(scripts/*.test.cjs) \
+    && shopt -u nullglob \
+    && { [[ ${#cjs_tests[@]} -eq 0 ]] || node --experimental-strip-types --test "${cjs_tests[@]}"; }
 ) || node_tests_rc=$?
 if [[ "${node_tests_rc}" -ne 0 ]]; then
   echo "[FAIL] Node test suites failed (rc=${node_tests_rc})" >&2
@@ -147,10 +151,10 @@ echo "[PASS] Node test suites"
 echo "=== [fast_ci 4/7] Python unit tests (scripts/test_*.py) ==="
 py_tests_rc=0
 (
-  cd "${REPO_ROOT}"
-  PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH="${REPO_ROOT}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" \
-    python3 -m unittest discover -s scripts -p 'test_*.py'
+  cd "${REPO_ROOT}" \
+    && PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH="${REPO_ROOT}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+      python3 -m unittest discover -s scripts -p 'test_*.py'
 ) || py_tests_rc=$?
 if [[ "${py_tests_rc}" -ne 0 ]]; then
   echo "[FAIL] Python unit tests failed (rc=${py_tests_rc})" >&2
@@ -161,8 +165,8 @@ echo "[PASS] Python unit tests"
 echo "=== [fast_ci 5/7] go vet ./... ==="
 go_vet_rc=0
 (
-  cd "${REPO_ROOT}"
-  go vet ./...
+  cd "${REPO_ROOT}" \
+    && go vet ./...
 ) || go_vet_rc=$?
 if [[ "${go_vet_rc}" -ne 0 ]]; then
   echo "[FAIL] go vet ./... failed (rc=${go_vet_rc})" >&2
@@ -173,8 +177,8 @@ echo "[PASS] go vet ./..."
 echo "=== [fast_ci 6/7] GOOS=windows GOARCH=amd64 go vet ./... ==="
 go_vet_windows_rc=0
 (
-  cd "${REPO_ROOT}"
-  GOOS=windows GOARCH=amd64 go vet ./...
+  cd "${REPO_ROOT}" \
+    && GOOS=windows GOARCH=amd64 go vet ./...
 ) || go_vet_windows_rc=$?
 if [[ "${go_vet_windows_rc}" -ne 0 ]]; then
   echo "[FAIL] GOOS=windows GOARCH=amd64 go vet ./... failed (rc=${go_vet_windows_rc})" >&2
@@ -189,8 +193,11 @@ docs_drift_rc=0
 if [[ -f "${DOCS_REPO}/tools/docs-capture/check_drift.py" ]]; then
   docs_drift_checked=true
   echo "Detected sibling docs drift checker: ${DOCS_REPO}/tools/docs-capture/check_drift.py"
-  PYTHONDONTWRITEBYTECODE=1 python3 "${DOCS_REPO}/tools/docs-capture/check_drift.py" \
-    --source-repo "${REPO_ROOT}" || docs_drift_rc=$?
+  (
+    cd "${REPO_ROOT}" \
+      && PYTHONDONTWRITEBYTECODE=1 python3 "${DOCS_REPO}/tools/docs-capture/check_drift.py" \
+        --source-repo "${REPO_ROOT}"
+  ) || docs_drift_rc=$?
   if [[ "${docs_drift_rc}" -ne 0 ]]; then
     echo "[FAIL] Docs drift check failed (rc=${docs_drift_rc})" >&2
     exit "${docs_drift_rc}"
@@ -212,6 +219,12 @@ wt_status=""
 if ! wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_status}" ]]; then
   echo "[ERROR] Refusing to attest fast_ci receipt: git working tree is dirty or contains untracked files." >&2
   echo "        Commit/clean all changes, or pass --no-receipt for local dirty-worktree dev runs." >&2
+  exit 1
+fi
+
+END_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+if [[ -z "${START_HEAD_SHA}" || "${END_HEAD_SHA}" != "${START_HEAD_SHA}" ]]; then
+  echo "[ERROR] Refusing to attest fast_ci receipt: git HEAD drifted during run (start=${START_HEAD_SHA:-<unknown>}, end=${END_HEAD_SHA:-<unknown>})." >&2
   exit 1
 fi
 
@@ -242,7 +255,7 @@ attest_args=(
   --repo "${REPO_ROOT}"
   --gate fast_ci
   --status PASS
-  --commit HEAD
+  --commit "${START_HEAD_SHA}"
   --runner "scripts/verify-fast-ci.sh"
   --evidence "scripts/verify-fast-ci.sh (0 privacy violations, docs_drift_checked=${docs_drift_checked}, ${total_elapsed}s)"
   --metrics-json "${metrics_json}"
