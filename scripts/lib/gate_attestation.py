@@ -846,12 +846,18 @@ def validate_gate_metrics(
         lhm = metrics.get("live_health_ms")
         if not _is_finite_number(lhm) or not (0 < lhm <= 3000):
             errors.append(f"live_health_ms must satisfy 0 < ms <= 3000 (got {lhm!r})")
-        smm = metrics.get("sandbox_migration_ms")
-        if not _is_finite_number(smm) or not (0 < smm <= 45000):
-            errors.append(f"sandbox_migration_ms must satisfy 0 < ms <= 45000 (got {smm!r})")
+        scmm = metrics.get("sandbox_core_migration_ms")
+        if not _is_finite_number(scmm) or not (0 < scmm <= 20000):
+            errors.append(f"sandbox_core_migration_ms must satisfy 0 < ms <= 20000 (got {scmm!r})")
+        sffm = metrics.get("sandbox_full_fts_ms")
+        if not _is_finite_number(sffm) or not (0 < sffm <= 180000):
+            errors.append(f"sandbox_full_fts_ms must satisfy 0 < ms <= 180000 (got {sffm!r})")
         ec = metrics.get("error_count")
         if not _is_exact_int(ec) or ec != 0:
             errors.append(f"error_count must be 0 (got {ec!r})")
+        bc = metrics.get("sqlite_busy_count")
+        if not _is_exact_int(bc) or bc != 0:
+            errors.append(f"sqlite_busy_count must be 0 (got {bc!r})")
 
     else:
         errors.append(f"unknown gate_id: {gate_id!r}")

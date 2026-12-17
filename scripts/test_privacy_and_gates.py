@@ -64,8 +64,10 @@ def _valid_canary_metrics(**overrides: object) -> dict[str, object]:
         "live_25600_passed": True,
         "sandbox_health_ms": 240,
         "live_health_ms": 190,
-        "sandbox_migration_ms": 4200,
+        "sandbox_core_migration_ms": 4200,
+        "sandbox_full_fts_ms": 111340,
         "error_count": 0,
+        "sqlite_busy_count": 0,
     }
     m.update(overrides)
     return m
@@ -1495,9 +1497,12 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 {"sandbox_health_ms": 3001},
                 {"live_health_ms": -1},
                 {"live_health_ms": 3001},
-                {"sandbox_migration_ms": 0},
-                {"sandbox_migration_ms": 45001},
+                {"sandbox_core_migration_ms": 0},
+                {"sandbox_core_migration_ms": 20001},
+                {"sandbox_full_fts_ms": 0},
+                {"sandbox_full_fts_ms": 180001},
                 {"error_count": 1},
+                {"sqlite_busy_count": 1},
             ):
                 gate_attestation.record_attested_receipt(
                     repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(**bad_override),
@@ -1515,8 +1520,18 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
 
             # Valid canary thresholds -> PASS!
             gate_attestation.record_attested_receipt(
-                repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(sandbox_health_ms=3000, live_health_ms=3000, sandbox_migration_ms=45000),
-                commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
+                repo,
+                "local_real_upgrade_canary",
+                "PASS",
+                _valid_canary_metrics(
+                    sandbox_health_ms=3000,
+                    live_health_ms=3000,
+                    sandbox_core_migration_ms=20000,
+                    sandbox_full_fts_ms=180000,
+                ),
+                commit=sha,
+                runner="verify-local-upgrade-canary",
+                receipts_dir=receipts,
             )
             res_ok = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
