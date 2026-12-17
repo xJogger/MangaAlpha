@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,15 +34,21 @@ const (
 	synthSourceID      = "canary_synth_gallery"
 	synthSourceName    = "Canary Synthetic Gallery"
 
-	targetTermsSchemaVersion = "6"
-	legacyTermsSchemaVersion = "5"
-	targetFTSSchemaVersion   = "4"
-	legacyFTSSchemaVersion   = "3"
-	targetCJKIndexVersion    = "2"
-	legacyCJKIndexVersion    = "1"
-	targetMainFTSVersion     = "v4"
-	legacyMainFTSVersion     = "v3"
-	bangumiRelReverseIndex   = "idx_bgm_subject_relations_rel"
+	targetTermsSchemaVersion     = "6"
+	legacyTermsSchemaVersion     = "5"
+	targetImportFormatVersionInt = 6
+	targetFTSSchemaVersion       = "4"
+	legacyFTSSchemaVersion       = "3"
+	targetCJKIndexVersion        = "2"
+	legacyCJKIndexVersion        = "1"
+	targetMainFTSVersion         = "v4"
+	legacyMainFTSVersion         = "v3"
+	bangumiRelReverseIndex       = "idx_bgm_subject_relations_rel"
+	// Strictly exceeds extmeta surgicalPatchThreshold() = 100_000 so default
+	// sandboxes exercise in-place surgical patching instead of full rebuild.
+	defaultSynthExtmetaRows = 100001
+	// Must match internal/bangumi/service.go settingArchiveLegacyUpgradeAttempt.
+	settingArchiveLegacyUpgradeAttempt = "bangumi_archive_auto_upgrade_attempted_v6"
 
 	// Valid Argon2id placeholder hash (matches internal/database/auth.go dummyArgonHash).
 	placeholderAdminHash = "$argon2id$v=19$m=32768,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -172,6 +179,7 @@ type verifyReport struct {
 	BangumiRelRevIndex  bool                  `json:"bangumiRelReverseIndexPresent"`
 	BangumiFTSDB        dbCheckResult         `json:"bangumiFtsDb"`
 	BangumiFTSVersion   string                `json:"bangumiFtsVersion,omitempty"`
+	BangumiFTSSourceSig string                `json:"bangumiFtsSourceSig,omitempty"`
 	Sidecars            []sidecarVerifyResult `json:"sidecars"`
 	Failures            []string              `json:"failures"`
 	DurationMs          int64                 `json:"durationMs"`
@@ -219,7 +227,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  canaryprep prepare --src-data-dir <dir> --dst-data-dir <sandbox_dir> [--synth-extmeta-rows 100000]")
+	fmt.Fprintf(w, "  canaryprep prepare --src-data-dir <dir> --dst-data-dir <sandbox_dir> [--synth-extmeta-rows %d]\n", defaultSynthExtmetaRows)
 	fmt.Fprintln(w, "  canaryprep verify  --data-dir <sandbox_dir> [--expect-upgraded]")
 	fmt.Fprintln(w, "  canaryprep backup  --src-db <db_path> --dst-db <backup_path>")
 }
@@ -232,7 +240,7 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	var synthRows int
 	fs.StringVar(&srcDir, "src-data-dir", "", "source data directory (opened strictly read-only)")
 	fs.StringVar(&dstDir, "dst-data-dir", "", "destination sandbox data directory")
-	fs.IntVar(&synthRows, "synth-extmeta-rows", 100000, "synthetic gallery_v1 row count when no eligible local extmeta sidecar exists")
+	fs.IntVar(&synthRows, "synth-extmeta-rows", defaultSynthExtmetaRows, "synthetic gallery_v1 row count when no eligible local extmeta sidecar exists")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -250,6 +258,15 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return fmt.Errorf("resolve --src-data-dir: %w", err)
 	}
+	// Canonicalize dst via its deepest existing ancestor BEFORE os.MkdirAll so
+	// invalid/nested paths touch 0 bytes in --src-data-dir (bidirectional guard).
+	dstPreResolved, err := resolvePathAllowMissing(dstDir)
+	if err != nil {
+		return fmt.Errorf("resolve --dst-data-dir: %w", err)
+	}
+	if dstPreResolved == srcResolved || isWithinDir(srcResolved, dstPreResolved) || isWithinDir(dstPreResolved, srcResolved) {
+		return errors.New("--dst-data-dir must be distinct from, outside, and not an ancestor of --src-data-dir")
+	}
 	dstAbs, err := filepath.Abs(dstDir)
 	if err != nil {
 		return fmt.Errorf("resolve --dst-data-dir: %w", err)
@@ -261,8 +278,8 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return fmt.Errorf("canonicalize --dst-data-dir: %w", err)
 	}
-	if dstResolved == srcResolved || isWithinDir(srcResolved, dstResolved) {
-		return errors.New("--dst-data-dir must be distinct from and outside --src-data-dir")
+	if dstResolved == srcResolved || isWithinDir(srcResolved, dstResolved) || isWithinDir(dstResolved, srcResolved) {
+		return errors.New("--dst-data-dir must be distinct from, outside, and not an ancestor of --src-data-dir")
 	}
 
 	srcMain := filepath.Join(srcResolved, mainDBFilename)
@@ -290,6 +307,7 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 
 	// Clone optional Bangumi archive and companion FTS databases read-only via VACUUM INTO.
+	var legacyBgmUpgradeSig string
 	srcBgm := filepath.Join(srcResolved, bangumiDirName, bangumiDBFilename)
 	if info, err := statRegularFile(srcBgm); err == nil {
 		dstBgm := filepath.Join(dstResolved, bangumiDirName, bangumiDBFilename)
@@ -306,6 +324,11 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if err := rollbackBangumiArchive(ctx, dstBgm); err != nil {
 			return fmt.Errorf("rollback bangumi archive: %w", err)
 		}
+		sig, sigErr := inspectBangumiLegacyUpgradeSignature(ctx, dstBgm)
+		if sigErr != nil {
+			return fmt.Errorf("inspect bangumi legacy format signature: %w", sigErr)
+		}
+		legacyBgmUpgradeSig = sig
 		report.Rollbacks.BangumiTermsVersion = legacyTermsSchemaVersion
 		report.Rollbacks.BangumiRelIdxDropped = true
 	}
@@ -332,7 +355,7 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	// Sanitize sandbox main database, clone or synthesize extmeta sidecars,
 	// dial back main FTS versions, and mint a one-time admin API key.
 	rawAPIKey, adminUserID, sanitized, extInfos, synthUsed, cjkRollbacks, err := sanitizeAndPrepareSandboxMain(
-		ctx, srcResolved, dstResolved, dstMain, synthRows,
+		ctx, srcResolved, dstResolved, dstMain, synthRows, legacyBgmUpgradeSig,
 	)
 	if err != nil {
 		return err
@@ -493,6 +516,7 @@ ORDER BY id ASC`)
 	// 2. Bangumi offline archive check.
 	bgmPath := filepath.Join(dirResolved, bangumiDirName, bangumiDBFilename)
 	report.BangumiArchiveDB = dbCheckResult{Path: bgmPath}
+	bgmHasSubjects := false
 	if _, err := statRegularFile(bgmPath); err != nil {
 		if expectUpgraded {
 			report.Failures = append(report.Failures, fmt.Sprintf("bangumi_archive_missing:%s", bgmPath))
@@ -518,6 +542,12 @@ ORDER BY id ASC`)
 			).Scan(&idxCount); qErr == nil && idxCount > 0 {
 				report.BangumiRelRevIndex = true
 			}
+			if hasSubj, _ := tableExists(ctx, bgmDB, "bgm_subjects"); hasSubj {
+				var exists int
+				if sErr := bgmDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bgm_subjects)`).Scan(&exists); sErr == nil && exists > 0 {
+					bgmHasSubjects = true
+				}
+			}
 			if expectUpgraded {
 				if report.BangumiTermsVersion != targetTermsSchemaVersion {
 					report.Failures = append(report.Failures,
@@ -530,10 +560,14 @@ ORDER BY id ASC`)
 		}
 	}
 
-	// 3. Bangumi companion FTS database check (verified when present).
+	// 3. Bangumi companion FTS database check.
 	ftsPath := filepath.Join(dirResolved, bangumiDirName, bangumiFTSFilename)
 	report.BangumiFTSDB = dbCheckResult{Path: ftsPath}
-	if _, err := statRegularFile(ftsPath); err == nil {
+	if _, err := statRegularFile(ftsPath); err != nil {
+		if expectUpgraded && report.BangumiArchiveDB.Present && bgmHasSubjects {
+			report.Failures = append(report.Failures, fmt.Sprintf("bangumi_fts_missing:%s", ftsPath))
+		}
+	} else {
 		report.BangumiFTSDB.Present = true
 		ftsDB, err := openReadOnlySQLite(ftsPath)
 		if err != nil {
@@ -546,9 +580,17 @@ ORDER BY id ASC`)
 				report.Failures = append(report.Failures, fmt.Sprintf("bangumi_fts_quick_check_failed:%v:%v", qc, qcErr))
 			}
 			report.BangumiFTSVersion, _ = queryKV(ctx, ftsDB, "fts_meta", "key", "value", "fts_schema_version")
-			if expectUpgraded && report.BangumiFTSVersion != targetFTSSchemaVersion {
-				report.Failures = append(report.Failures,
-					fmt.Sprintf("bangumi_fts_schema_version_mismatch:got=%q,want=%q", report.BangumiFTSVersion, targetFTSSchemaVersion))
+			report.BangumiFTSSourceSig, _ = queryKV(ctx, ftsDB, "fts_meta", "key", "value", "source_sig")
+			if expectUpgraded {
+				if report.BangumiFTSVersion != targetFTSSchemaVersion {
+					report.Failures = append(report.Failures,
+						fmt.Sprintf("bangumi_fts_schema_version_mismatch:got=%q,want=%q", report.BangumiFTSVersion, targetFTSSchemaVersion))
+				}
+				wantSigToken := "|t" + targetTermsSchemaVersion + "|"
+				if !strings.Contains(report.BangumiFTSSourceSig, wantSigToken) {
+					report.Failures = append(report.Failures,
+						fmt.Sprintf("bangumi_fts_source_sig_mismatch:got=%q,want_contains=%q", report.BangumiFTSSourceSig, wantSigToken))
+				}
 			}
 		}
 	}
@@ -594,18 +636,22 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return fmt.Errorf("source database %s: %w", srcAbs, err)
 	}
 
-	dstAbs, err := filepath.Abs(dstDB)
+	dstResolved, err := resolvePathAllowMissing(dstDB)
 	if err != nil {
 		return fmt.Errorf("resolve --dst-db: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o700); err != nil {
+	if isForbiddenBackupTarget(srcAbs, dstResolved) {
+		return fmt.Errorf("--dst-db must not overwrite --src-db or its SQLite WAL/SHM/journal sidecar (%s)", dstResolved)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstResolved), 0o700); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
+	dstAbs := dstResolved
 	if dstParentEval, evalErr := filepath.EvalSymlinks(filepath.Dir(dstAbs)); evalErr == nil {
 		dstAbs = filepath.Join(dstParentEval, filepath.Base(dstAbs))
 	}
-	if dstAbs == srcAbs {
-		return errors.New("--dst-db must be different from --src-db")
+	if isForbiddenBackupTarget(srcAbs, dstAbs) {
+		return fmt.Errorf("--dst-db must not overwrite --src-db or its SQLite WAL/SHM/journal sidecar (%s)", dstAbs)
 	}
 
 	suffix, err := randomHex(8)
@@ -652,7 +698,7 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 // vacuumIntoReadOnly opens srcPath strictly read-only (zero writes / zero locks on
 // source) and snapshots it into dstPath via SQLite VACUUM INTO. Because persistent
 // MangaAlpha schemas never reference runtime Go SQLite functions, VACUUM INTO works
-// cleanly across main, Bangumi, and extmeta databases. INVARIANT(§2.8)
+// cleanly across main, Bangumi, and extmeta databases. INVARIANT(§2.8, §2.9)
 func vacuumIntoReadOnly(ctx context.Context, srcPath, dstPath string) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 		return 0, err
@@ -724,6 +770,7 @@ func sanitizeAndPrepareSandboxMain(
 	ctx context.Context,
 	srcDataDir, dstDataDir, dstMainDB string,
 	synthRows int,
+	legacyBgmUpgradeSig string,
 ) (
 	rawAPIKey string,
 	adminUserID string,
@@ -917,6 +964,41 @@ func sanitizeAndPrepareSandboxMain(
 		sanitizedTables = append(sanitizedTables, "downurl_cache")
 	}
 
+	if ok, _ := tableExists(ctx, tx, "archive_password_bindings"); ok {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_password_bindings`); err != nil {
+			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize archive_password_bindings: %w", err)
+		}
+		sanitizedTables = append(sanitizedTables, "archive_password_bindings")
+	}
+
+	if ok, _ := tableExists(ctx, tx, "archive_passwords"); ok {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM archive_passwords`); err != nil {
+			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize archive_passwords: %w", err)
+		}
+		sanitizedTables = append(sanitizedTables, "archive_passwords")
+	}
+
+	if ok, _ := tableExists(ctx, tx, "kobo_device_entitlements"); ok {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_device_entitlements`); err != nil {
+			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_device_entitlements: %w", err)
+		}
+		sanitizedTables = append(sanitizedTables, "kobo_device_entitlements")
+	}
+
+	if ok, _ := tableExists(ctx, tx, "kobo_device_dismissed_items"); ok {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_device_dismissed_items`); err != nil {
+			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_device_dismissed_items: %w", err)
+		}
+		sanitizedTables = append(sanitizedTables, "kobo_device_dismissed_items")
+	}
+
+	if ok, _ := tableExists(ctx, tx, "kobo_devices"); ok {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM kobo_devices`); err != nil {
+			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize kobo_devices: %w", err)
+		}
+		sanitizedTables = append(sanitizedTables, "kobo_devices")
+	}
+
 	if ok, _ := tableExists(ctx, tx, "metadata_repos"); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE metadata_repos SET enabled = 0`); err != nil {
 			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize metadata_repos: %w", err)
@@ -934,7 +1016,7 @@ func sanitizeAndPrepareSandboxMain(
 	}
 
 	if ok, _ := tableExists(ctx, tx, "settings"); ok {
-		if err := sanitizeSettingsTx(ctx, tx, now); err != nil {
+		if err := sanitizeSettingsTx(ctx, tx, now, legacyBgmUpgradeSig); err != nil {
 			return "", "", nil, nil, false, 0, fmt.Errorf("sanitize settings: %w", err)
 		}
 		sanitizedTables = append(sanitizedTables, "settings")
@@ -991,8 +1073,11 @@ WHERE id = ?`,
 	return rawAPIKey, adminUserID, sanitizedTables, extInfos, synthUsed, cjkRollbacks, nil
 }
 
-func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now string) error {
+func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSig string) error {
 	keysToDelete := []string{
+		"listen_port",
+		"kobo_base_url",
+		"kobo_compat_host",
 		"update_check_cache_json",
 		"update_dismissed_version",
 		"bangumi_archive_schedule_json",
@@ -1032,11 +1117,18 @@ func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now string) error {
 		return err
 	}
 
-	// Disable automatic update checks explicitly (missing key defaults to true in internal/updater).
+	// Disable automatic update checks & Kobo preconversion explicitly, and dial back
+	// main FTS versions so startup exercises background upgrade convergence.
 	upserts := [][2]string{
 		{"update_check_enabled", "false"},
+		{"kobo_auto_preconvert_enabled", "false"},
 		{"search_fts_series_version", legacyMainFTSVersion},
 		{"search_fts_books_version", legacyMainFTSVersion},
+	}
+	if legacyBgmUpgradeSig != "" {
+		// Pre-record the exact signature checked by bangumi.Service.StartLegacyArchiveAutoUpgrade
+		// so a legacy import_format_version (< 6) sandbox never fires an online dump download.
+		upserts = append(upserts, [2]string{settingArchiveLegacyUpgradeAttempt, legacyBgmUpgradeSig})
 	}
 	for _, kv := range upserts {
 		if _, err := tx.ExecContext(ctx, `
@@ -1057,44 +1149,64 @@ func ensureAdminAndMintAPIKeyTx(ctx context.Context, tx *sql.Tx, now string) (st
 	if err != nil {
 		return "", "", err
 	}
+	hasAuthAdmin, err := tableExists(ctx, tx, "auth_admin")
+	if err != nil {
+		return "", "", err
+	}
+
 	if hasUsers {
-		var existingID string
+		// Always satisfy database.Store.HasAdmin() (users id='admin' AND role='admin')
+		// with enabled=1 so sandbox admin API keys never receive 401 SETUP_REQUIRED even
+		// on unclaimed databases or databases that only have non-primary admin rows.
+		var primaryRole string
+		var primaryEnabled int
 		err := tx.QueryRowContext(ctx, `
-SELECT id FROM users
-WHERE role = 'admin' AND enabled = 1
-ORDER BY (id = ?) DESC, created_at ASC
-LIMIT 1`, database.PrimaryAdminUserID).Scan(&existingID)
-		if err == nil && strings.TrimSpace(existingID) != "" {
-			adminID = existingID
-		} else if errors.Is(err, sql.ErrNoRows) {
-			// Check if primary admin row exists disabled and re-enable it, otherwise create it.
-			var primaryExists int
-			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ?`, database.PrimaryAdminUserID).Scan(&primaryExists)
-			if primaryExists > 0 {
-				if _, uErr := tx.ExecContext(ctx, `
-UPDATE users SET role = 'admin', enabled = 1, all_libraries = 1, updated_at = ?
-WHERE id = ?`, now, database.PrimaryAdminUserID); uErr != nil {
-					return "", "", uErr
+SELECT role, enabled FROM users WHERE id = ?`, database.PrimaryAdminUserID).Scan(&primaryRole, &primaryEnabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			username := "canaryadmin"
+			var nameTaken int
+			if qErr := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE lower(username) = lower(?)`, username,
+			).Scan(&nameTaken); qErr == nil && nameTaken > 0 {
+				suffix, rErr := randomHex(4)
+				if rErr != nil {
+					return "", "", rErr
 				}
-			} else {
-				if _, iErr := tx.ExecContext(ctx, `
-INSERT INTO users(id, username, password_hash, role, enabled, all_libraries, allow_nsfw, show_nsfw, created_at, updated_at)
-VALUES(?, 'canaryadmin', ?, 'admin', 1, 1, 1, 0, ?, ?)`,
-					database.PrimaryAdminUserID, placeholderAdminHash, now, now,
-				); iErr != nil {
-					return "", "", iErr
-				}
+				username = "canaryadmin_" + suffix
 			}
-			if hasAuthAdmin, _ := tableExists(ctx, tx, "auth_admin"); hasAuthAdmin {
+			if _, iErr := tx.ExecContext(ctx, `
+INSERT INTO users(id, username, password_hash, role, enabled, all_libraries, allow_nsfw, show_nsfw, created_at, updated_at)
+VALUES(?, ?, ?, 'admin', 1, 1, 1, 0, ?, ?)`,
+				database.PrimaryAdminUserID, username, placeholderAdminHash, now, now,
+			); iErr != nil {
+				return "", "", iErr
+			}
+			if hasAuthAdmin {
 				if _, aErr := tx.ExecContext(ctx, `
 INSERT INTO auth_admin(id, username, password_hash, created_at, updated_at)
-VALUES(1, 'canaryadmin', ?, ?, ?)
-ON CONFLICT(id) DO NOTHING`, placeholderAdminHash, now, now); aErr != nil {
+VALUES(1, ?, ?, ?, ?)
+ON CONFLICT(id) DO NOTHING`, username, placeholderAdminHash, now, now); aErr != nil {
 					return "", "", aErr
 				}
 			}
 		} else if err != nil {
 			return "", "", err
+		} else if primaryRole != "admin" || primaryEnabled != 1 {
+			if _, uErr := tx.ExecContext(ctx, `
+UPDATE users SET role = 'admin', enabled = 1, all_libraries = 1, updated_at = ?
+WHERE id = ?`, now, database.PrimaryAdminUserID); uErr != nil {
+				return "", "", uErr
+			}
+		}
+		adminID = database.PrimaryAdminUserID
+	} else if hasAuthAdmin {
+		// Legacy pre-v3.0 database without users table: ensure auth_admin(id=1) exists
+		// so multi-user migration creates primary admin and Store.HasAdmin() returns true.
+		if _, aErr := tx.ExecContext(ctx, `
+INSERT INTO auth_admin(id, username, password_hash, created_at, updated_at)
+VALUES(1, 'canaryadmin', ?, ?, ?)
+ON CONFLICT(id) DO NOTHING`, placeholderAdminHash, now, now); aErr != nil {
+			return "", "", aErr
 		}
 	}
 
@@ -1255,7 +1367,7 @@ ORDER BY id ASC`)
 
 // rollbackBangumiArchive dials terms_schema_version back to "5" and drops the reverse
 // relation index so startup must exercise preloadChildTankobonIDs and recreate
-// idx_bgm_subject_relations_rel without correlated subqueries. INVARIANT(§2.8)
+// idx_bgm_subject_relations_rel without correlated subqueries. INVARIANT(§2.8, §2.9)
 func rollbackBangumiArchive(ctx context.Context, bgmPath string) error {
 	db, err := openReadWriteSQLite(bgmPath)
 	if err != nil {
@@ -1310,7 +1422,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, legacyFTSSchemaVersion);
 }
 
 // rollbackSidecarCJKVersion sets ext_meta.cjk_index_version back to "1" and leaves
-// the sidecar in DELETE journal mode so runtime immutable=1 mounts stay valid. INVARIANT(§2.8)
+// the sidecar in DELETE journal mode so runtime immutable=1 mounts stay valid. INVARIANT(§2.8, §2.9)
 func rollbackSidecarCJKVersion(ctx context.Context, sidecarPath string) error {
 	db, err := openReadWriteSQLite(sidecarPath)
 	if err != nil {
@@ -1339,7 +1451,7 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, legacyCJKIndexVersion); 
 // generateSynthGalleryV1AndLegacySidecar builds a SchemaGalleryV1 upstream database
 // and matching cjk_index_version='1' sidecar in single high-throughput transactions,
 // preserving monotonic ext_entries.rowid / ext_fts.rowid order and DELETE journal
-// mode for runtime immutable=1 mounts. INVARIANT(§2.8)
+// mode for runtime immutable=1 mounts. INVARIANT(§2.8, §2.9)
 func generateSynthGalleryV1AndLegacySidecar(
 	ctx context.Context,
 	upstreamPath, sidecarPath string,
@@ -1722,6 +1834,95 @@ func isValidSourceID(id string) bool {
 		return false
 	}
 	return validSourceIDRe.MatchString(id)
+}
+
+// inspectBangumiLegacyUpgradeSignature computes the exact signature that
+// internal/bangumi.ArchiveIndex.NeedsLegacyFormatUpgrade() produces when a
+// bangumi-archive.db has import_format_version < 6, or "" if not legacy/empty.
+func inspectBangumiLegacyUpgradeSignature(ctx context.Context, bgmPath string) (string, error) {
+	db, err := openReadOnlySQLite(bgmPath)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+
+	meta := make(map[string]string)
+	if hasMeta, _ := tableExists(ctx, db, "meta"); hasMeta {
+		rows, err := db.QueryContext(ctx, `SELECT key, value FROM meta`)
+		if err != nil {
+			return "", err
+		}
+		for rows.Next() {
+			var k, v string
+			if rows.Scan(&k, &v) == nil {
+				meta[k] = v
+			}
+		}
+		_ = rows.Close()
+	}
+
+	actualFormat, _ := strconv.Atoi(strings.TrimSpace(meta["import_format_version"]))
+	if actualFormat >= targetImportFormatVersionInt {
+		return "", nil
+	}
+
+	var subjectCount int64
+	if parsed, err := strconv.ParseInt(meta["subject_count"], 10, 64); err == nil && parsed >= 0 {
+		subjectCount = parsed
+	} else if hasSubjects, _ := tableExists(ctx, db, "bgm_subjects"); hasSubjects {
+		_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bgm_subjects`).Scan(&subjectCount)
+	}
+	if subjectCount <= 0 {
+		return "", nil
+	}
+
+	dumpName := meta["dump_name"]
+	dumpCreatedAt := meta["dump_created_at"]
+	dumpDigest := meta["dump_digest"]
+	if dumpName != "" || dumpCreatedAt != "" || dumpDigest != "" {
+		return dumpName + "|" + dumpCreatedAt + "|" + dumpDigest, nil
+	}
+	return "legacy:" + strconv.FormatInt(subjectCount, 10), nil
+}
+
+// resolvePathAllowMissing converts p to a clean absolute path and canonicalizes
+// symlinks via its deepest existing ancestor without creating any directories.
+func resolvePathAllowMissing(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	var suffix []string
+	cur := abs
+	for {
+		resolved, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			out := resolved
+			for i := len(suffix) - 1; i >= 0; i-- {
+				out = filepath.Join(out, suffix[i])
+			}
+			return filepath.Clean(out), nil
+		}
+		if !errors.Is(evalErr, os.ErrNotExist) {
+			return "", evalErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isForbiddenBackupTarget(srcAbs, dstAbs string) bool {
+	for _, forbidden := range []string{srcAbs, srcAbs + "-wal", srcAbs + "-shm", srcAbs + "-journal"} {
+		if dstAbs == forbidden {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveExistingDir(p string) (string, error) {

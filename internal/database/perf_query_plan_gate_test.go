@@ -1977,3 +1977,155 @@ FROM books WHERE series_id=?`, sid)
 		t.Fatalf("expected QueryContext, ExecContext, and StmtExecContext to all be captured, got ops=%v", opCounts)
 	}
 }
+
+func TestMigrationApplyMigrationsQueryPlans(t *testing.T) {
+	restoreDriver := SetTestSQLiteDriver(testsqlplan.Register())
+	t.Cleanup(restoreDriver)
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy-apply-migrations.db")
+
+	// Seed a non-empty legacy main database strictly WITHOUT sqlite_stat1 and
+	// WITHOUT migration-done markers so applyMigrations runs all historical
+	// backfill/rollup/trigger/index upgrade branches via openDatabaseSQLite.
+	seedDB, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "mode=rwc"))
+	if err != nil {
+		t.Fatalf("open legacy seed DB: %v", err)
+	}
+	legacySchema := strings.Replace(schema, "reading_direction TEXT NOT NULL DEFAULT '',", "reading_direction TEXT NOT NULL DEFAULT 'LEFT_TO_RIGHT',", 1)
+	legacySchema = strings.Replace(legacySchema, "  reading_direction_inferred INTEGER NOT NULL DEFAULT 0,\n", "", 1)
+	legacySchema = strings.Replace(legacySchema, "  number_sort_override REAL,\n", "", 1)
+	legacySchema = strings.Replace(legacySchema, "  effective_number_sort REAL GENERATED ALWAYS AS (COALESCE(number_sort_override, number_sort)) VIRTUAL,\n", "", 1)
+	if _, err := seedDB.ExecContext(ctx, legacySchema); err != nil {
+		_ = seedDB.Close()
+		t.Fatalf("apply legacy schema: %v", err)
+	}
+	if _, err := seedDB.ExecContext(ctx, bookMetadataSchema); err != nil {
+		_ = seedDB.Close()
+		t.Fatalf("apply legacy book_metadata schema: %v", err)
+	}
+	if _, err := seedDB.ExecContext(ctx, `
+INSERT INTO libraries(id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at)
+VALUES ('lib-main', 'Main Shelf', 'local', 'local:lib-main', '/tmp/legacy-main', 1, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20)
+INSERT INTO series(id, library_id, cid, name, relative_path, created_at, updated_at, seen_scan_id)
+SELECT printf('leg-ser-%02d', i), 'lib-main', printf('cid-%02d', i), printf('Legacy Work %02d', i),
+       printf('leg-ser-%02d', i), '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z', 'scan-0'
+FROM n;
+WITH RECURSIVE v(k) AS (VALUES(1) UNION ALL SELECT k+1 FROM v WHERE k<4)
+INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, number_sort, created_at, updated_at, seen_scan_id)
+SELECT s.id || '-b' || v.k, s.id, s.library_id, s.id || '/' || v.k, s.cid,
+       printf('Vol %02d.cbz', v.k), 4096, '', v.k, '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z', 'scan-0'
+FROM series s CROSS JOIN v;
+INSERT INTO series_metadata(series_id, bgm_subject_id, scrape_confidence, reading_direction, title, tags_json, genres_json, alternate_titles_json, updated_at)
+SELECT id, 1000 + rowid, CASE WHEN rowid % 2 = 0 THEN 1.0 ELSE 0.85 END,
+       'LEFT_TO_RIGHT', name, '["日漫"]', '["奇幻"]', '[{"label":"原名","title":"テスト"}]', '2025-01-02T00:00:00Z'
+FROM series;
+INSERT INTO book_metadata(book_id, bgm_subject_id, title, number, number_sort, tags_json, authors_json, updated_at)
+SELECT id, 2000 + rowid, 'Legacy Book Title', CAST(number_sort AS TEXT), number_sort, '["voltag"]', '[{"name":"Author","role":"writer"}]', '2025-01-02T00:00:00Z'
+FROM books;
+INSERT INTO zip_indexes(book_id, version, page_count, index_json, created_at, updated_at)
+SELECT id, 'v1', 12, '[]', '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'
+FROM books WHERE number_sort = 1;
+INSERT INTO series_thumbnails(series_id, source_book_id, source_version, path, media_type, width, height, size, created_at, updated_at)
+SELECT series_id, id, 'v1', 'thumb.jpg', 'image/jpeg', 120, 180, 2048, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z'
+FROM books WHERE number_sort = 1;
+INSERT INTO book_download_stats(book_id, series_id, bytes, duration_ns, samples, updated_at)
+SELECT id, series_id, 4096, 1000, 1, '2025-01-02T00:00:00Z'
+FROM books WHERE number_sort = 1;
+INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, updated_at)
+SELECT 'admin', id, series_id, 1, 12, '2025-01-02T00:00:00Z'
+FROM books WHERE number_sort = 1;
+INSERT INTO cache_entries(cache_key, cache_type, path, size, last_access_at, created_at)
+VALUES ('k-legacy', 'page', 'legacy.webp', 1024, '2025-01-02T00:00:00Z', '2025-01-02T00:00:00Z');
+`); err != nil {
+		_ = seedDB.Close()
+		t.Fatalf("seed legacy main DB rows: %v", err)
+	}
+	var statCnt int
+	if err := seedDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE name='sqlite_stat1'`).Scan(&statCnt); err != nil || statCnt != 0 {
+		_ = seedDB.Close()
+		t.Fatalf("expected zero sqlite_stat1 before migration, got %d (err=%v)", statCnt, err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close legacy seed DB: %v", err)
+	}
+
+	cfg := mainDBPlanGateConfig()
+	cfg.DSNContains = dir
+	// Strictly scoped R3 allowlist for the two verified one-time O(N) linear-pass
+	// historical upgrade UPDATEs inside applyMigrations (never exempts R1/R2):
+	//  1. ensureMetadataUnionSchema: single linear pass over book_metadata driving
+	//     indexed PK lookups on books(id) when adding books.number_sort_override.
+	//  2. migrateReadingDirectionDefaults: single linear pass over series_metadata
+	//     under bulk_mode=1, guarded once by settings['migration_v362_reading_direction_default_done'].
+	cfg.AllowFullScanPredicates = []testsqlplan.AllowFullScanPredicate{
+		{
+			Table:       "book_metadata",
+			SQLContains: "UPDATE books SET number_sort_override=bm.number_sort FROM book_metadata bm WHERE books.id=bm.book_id",
+			Reason:      "one-time column-add backfill: linear scan of book_metadata with PK seek into books",
+		},
+		{
+			Table:       "series_metadata",
+			SQLContains: "UPDATE series_metadata SET reading_direction='',reading_direction_inferred=0 WHERE reading_direction='LEFT_TO_RIGHT' AND reading_direction_lock=0",
+			Reason:      "one-time settings-guarded linear reset of legacy LEFT_TO_RIGHT default under bulk_mode=1",
+		},
+	}
+	tr := testsqlplan.NewSession(t, cfg)
+
+	store, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(legacy DB) failed: %v", err)
+	}
+
+	tr.AssertNoViolations(t)
+
+	captured := tr.Count()
+	t.Logf("applyMigrations on non-empty legacy DB captured %d explainable SQL statements, violations=0", captured)
+	if captured == 0 {
+		_ = store.Close()
+		t.Fatal("expected > 0 captured SQL statements during applyMigrations")
+	}
+
+	// Verify historical migrations actually mutated the non-empty legacy fixture.
+	var booksCount int
+	var numOverride float64
+	var rd string
+	var rollupInit int
+	if err := store.DB().QueryRowContext(ctx, `SELECT books_count FROM series WHERE id = 'leg-ser-01'`).Scan(&booksCount); err != nil || booksCount != 4 {
+		_ = store.Close()
+		t.Fatalf("migrated series.books_count = %d (err=%v), want 4", booksCount, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT number_sort_override FROM books WHERE id = 'leg-ser-01-b1'`).Scan(&numOverride); err != nil || numOverride != 1 {
+		_ = store.Close()
+		t.Fatalf("migrated books.number_sort_override = %v (err=%v), want 1", numOverride, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT reading_direction FROM series_metadata WHERE series_id = 'leg-ser-01'`).Scan(&rd); err != nil || rd != "RIGHT_TO_LEFT" {
+		_ = store.Close()
+		t.Fatalf("migrated series_metadata.reading_direction = %q (err=%v), want RIGHT_TO_LEFT", rd, err)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT initialized FROM global_stats_rollup WHERE id = 1`).Scan(&rollupInit); err != nil || rollupInit != 1 {
+		_ = store.Close()
+		t.Fatalf("migrated global_stats_rollup.initialized = %d (err=%v), want 1", rollupInit, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+	tr.Close()
+
+	// Steady-state reopen must pass with ZERO R3 allowlist exemptions.
+	strictCfg := mainDBPlanGateConfig()
+	strictCfg.DSNContains = dir
+	strictTr := testsqlplan.NewSession(t, strictCfg)
+	reopened, err := OpenWithOptions(dbPath, OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatalf("reopen migrated DB failed: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	strictTr.AssertNoViolations(t)
+	if strictTr.Count() == 0 {
+		t.Fatal("expected > 0 captured SQL statements on steady-state reopen")
+	}
+	t.Logf("steady-state reopen captured %d explainable SQL statements with 0 allowlist exemptions, violations=0", strictTr.Count())
+}

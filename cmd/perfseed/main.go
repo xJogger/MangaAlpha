@@ -32,6 +32,9 @@ const (
 	legacyCJKIndexVersion    = "1"
 	legacyMainFTSVersion     = "v3"
 	legacyFixtureStamp       = "2025-01-01T00:00:00Z"
+	// Strictly exceeds extmeta surgicalPatchThreshold() = 100_000 so default
+	// legacy fixtures exercise in-place surgical patching rather than full rebuild.
+	defaultLegacyExtmetaRows = 100001
 )
 
 type legacyAuxOptions struct {
@@ -117,7 +120,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&legacyOpts.Enabled, "with-legacy-aux-dbs", false, "generate legacy v5 Bangumi archive (without reverse relation index), v1 gallery_v1 sidecar, and v3 main FTS versions")
 	flags.IntVar(&legacyOpts.BgmSubjects, "legacy-bgm-subjects", 50000, "Bangumi subject count when --with-legacy-aux-dbs is set")
 	flags.IntVar(&legacyOpts.BgmRelations, "legacy-bgm-relations", 50000, "Bangumi relation count when --with-legacy-aux-dbs is set")
-	flags.IntVar(&legacyOpts.ExtmetaRows, "legacy-extmeta-rows", 100000, "gallery_v1 sidecar row count when --with-legacy-aux-dbs is set")
+	flags.IntVar(&legacyOpts.ExtmetaRows, "legacy-extmeta-rows", defaultLegacyExtmetaRows, "gallery_v1 sidecar row count when --with-legacy-aux-dbs is set")
 	flags.BoolVar(&runHTTP, "run-http-bench", false, "measure the fixture in both SQLite planner states")
 	flags.IntVar(&rounds, "http-rounds", 5, "HTTP measurement rounds per cache and planner state")
 	flags.StringVar(&outJSON, "out-json", "", "JSON report path (default out-dir/http-bench.json, or - for stdout)")
@@ -223,7 +226,7 @@ func seedLegacyAuxDBs(ctx context.Context, dataDir string, seed int64, opts lega
 
 // buildLegacyBangumiArchive generates a synthetic v5 bangumi-archive.db without
 // idx_bgm_subject_relations_rel so startup must exercise preloadChildTankobonIDs
-// and async two-phase upgrade without blocking the main thread. INVARIANT(§2.8)
+// and async two-phase upgrade without blocking the main thread. INVARIANT(§2.8, §2.9)
 func buildLegacyBangumiArchive(ctx context.Context, bgmPath string, subjects, relations int, seed int64) (int, error) {
 	if err := os.MkdirAll(filepath.Dir(bgmPath), 0o700); err != nil {
 		return 0, err
@@ -414,7 +417,7 @@ INSERT INTO meta(key, value) VALUES
 
 // buildLegacyGalleryV1AndSidecar generates a SchemaGalleryV1 upstream database
 // and matching cjk_index_version='1' sidecar in DELETE journal mode so runtime
-// immutable=1 mounts and v1 -> v2 background upgrades work seamlessly. INVARIANT(§2.8)
+// immutable=1 mounts and v1 -> v2 background upgrades work seamlessly. INVARIANT(§2.8, §2.9)
 func buildLegacyGalleryV1AndSidecar(ctx context.Context, upstreamPath, sidecarPath string, rowCount int) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(upstreamPath), 0o700); err != nil {
 		return 0, err

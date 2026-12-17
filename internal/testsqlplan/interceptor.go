@@ -532,7 +532,8 @@ func (c *planConn) ExecContext(ctx context.Context, query string, args []driver.
 		if len(toks) == 0 {
 			continue
 		}
-		if toks[0].upper == "CREATE" || toks[0].upper == "ALTER" {
+		switch toks[0].upper {
+		case "CREATE", "ALTER", "DROP", "ATTACH":
 			seenDDL = true
 			continue
 		}

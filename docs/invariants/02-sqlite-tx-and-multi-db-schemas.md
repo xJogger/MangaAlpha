@@ -65,10 +65,10 @@
 
 ### 2.9 三大 SQLite 引擎查询计划门禁与存量升级启动非阻塞硬预算
 
-- **三引擎驱动级无统计信息查询计划拦截**：主库（`internal/database`）、Bangumi 离线档案库与伴生 FTS（`internal/bangumi`）以及外部元数据 Sidecar（`internal/extmeta`）的全部日常查询与历史 `upgrade*` / `patch*` / `rebuild*` 迁移 SQL（含包内部自调 `sql.Open`、后台异步升级连接、`.staging` 构建连接及 `PrepareContext` 预编译语句），必须在无 `sqlite_stat1` 统计信息的前提下通过共享驱动拦截器 `internal/testsqlplan` 的 `EXPLAIN QUERY PLAN` 校验：
-  - **规则 R1**：严禁在 `CORRELATED SCALAR SUBQUERY` / `CORRELATED LIST SUBQUERY` 内对大表产生无索引裸 `SCAN`；
-  - **规则 R2**：严禁在多表连接的内层被驱动表（第 2+ 表）对大表产生无索引裸 `SCAN`；
-  - **规则 R3**：严禁带 `WHERE` 的条件 `UPDATE` / `DELETE` 对大表产生未白名单登记的无索引裸 `SCAN`；
-  - **FTS 契约**：严禁对 FTS5 `UNINDEXED` 列执行等值过滤扫描。
+- **三引擎驱动级无统计信息查询计划拦截**：主库（`internal/database`）、Bangumi 离线档案库与伴生 FTS（`internal/bangumi`）以及外部元数据 Sidecar（`internal/extmeta`）的全部日常查询与历史 `applyMigrations` / `upgrade*` / `patch*` / `rebuild*` 迁移 SQL（含包内部自调 `openDatabaseSQLite`/`openArchiveSQLite`/`openExtmetaSQLite`、后台异步升级连接、`.staging` 构建连接及 `PrepareContext` 预编译语句），必须在无 `sqlite_stat1` 统计信息的前提下通过共享驱动拦截器 `internal/testsqlplan` 的 `EXPLAIN QUERY PLAN` 校验（规则 R1/R2/R3 同时拦截大表无索引裸 `SCAN` 与 SQLite 运行期临时建树全表扫 `SEARCH ... USING AUTOMATIC [PARTIAL ]COVERING INDEX`）：
+  - **规则 R1**：严禁在 `CORRELATED SCALAR SUBQUERY` / `CORRELATED LIST SUBQUERY` 内对大表产生无索引裸 `SCAN` 或 `USING AUTOMATIC [PARTIAL ]COVERING INDEX`；
+  - **规则 R2**：严禁在多表连接的内层被驱动表（第 2+ 表）对大表产生无索引裸 `SCAN` 或 `USING AUTOMATIC [PARTIAL ]COVERING INDEX`；
+  - **规则 R3**：严禁带 `WHERE` 的条件 `UPDATE` / `DELETE` 对大表产生未白名单登记的无索引裸 `SCAN` 或 `USING AUTOMATIC [PARTIAL ]COVERING INDEX`；
+  - **FTS 契约**：严禁在全语句任意位置（含顶层、CTE 及嵌套子查询 `WHERE`）对 FTS5 `UNINDEXED` 列执行等值过滤扫描。
 - **存量老库升级启动非阻塞硬预算**：`4+ GiB` 真实存量老库跨版本升级启动至 `/health == 200 OK` 硬上限 `<= 3.0s`（沙盒后台三库迁移收敛上限 `<= 45.0s` 且日志 `0 ERROR / 0 SQLITE_BUSY`）；附属库大表迁移与索引重建一律在 HTTP 端口就绪后于后台协程异步执行并支持 `Close()` 立即取消排空，禁止在启动主线程同步执行大规模数据回填或建索引。
-- **守卫单测**：`TestAnalyzerR1CorrelatedExistsNegativeAndPositive`（`internal/testsqlplan/analyzer_test.go`）、`TestPerfQueryPlans` 与 `TestMigrationAndSearchFTSUpgradeQueryPlans`（`internal/database/perf_query_plan_gate_test.go`）、`internal/bangumi/query_plan_gate_test.go`、`internal/extmeta/query_plan_gate_test.go`、`cmd/canaryprep/main_test.go`。
+- **守卫单测**：`TestAnalyzerR1CorrelatedExistsNegativeAndPositive`、`TestAnalyzerR2InnerJoinLoopScanNegativeAndPositive`、`TestAnalyzerFTS5UnindexedScanNegativeAndPositive`（`internal/testsqlplan/analyzer_test.go`）、`TestPerfQueryPlans`、`TestMigrationAndSearchFTSUpgradeQueryPlans` 与 `TestMigrationApplyMigrationsQueryPlans`（`internal/database/perf_query_plan_gate_test.go`）、`internal/bangumi/query_plan_gate_test.go`、`internal/extmeta/query_plan_gate_test.go`、`cmd/canaryprep/main_test.go`。

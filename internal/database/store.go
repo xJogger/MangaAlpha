@@ -60,6 +60,35 @@ const (
 	migrationSQLiteCacheSizeKB = -65536
 )
 
+var (
+	databaseSQLiteDriverMu   sync.RWMutex
+	databaseSQLiteDriverName = "sqlite"
+)
+
+func openDatabaseSQLite(dsn string) (*sql.DB, error) {
+	databaseSQLiteDriverMu.RLock()
+	driverName := databaseSQLiteDriverName
+	databaseSQLiteDriverMu.RUnlock()
+	return sql.Open(driverName, dsn)
+}
+
+// SetTestSQLiteDriver overrides the SQLite driver name used by database.Open
+// connections (production default is "sqlite") and returns a restore callback.
+func SetTestSQLiteDriver(name string) func() {
+	if strings.TrimSpace(name) == "" {
+		name = "sqlite"
+	}
+	databaseSQLiteDriverMu.Lock()
+	prev := databaseSQLiteDriverName
+	databaseSQLiteDriverName = name
+	databaseSQLiteDriverMu.Unlock()
+	return func() {
+		databaseSQLiteDriverMu.Lock()
+		databaseSQLiteDriverName = prev
+		databaseSQLiteDriverMu.Unlock()
+	}
+}
+
 // OpenOptions configures optional startup logging and background worker staggering.
 type OpenOptions struct {
 	Logger        *slog.Logger
@@ -89,7 +118,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		logger.Info("database stage start", "stage", "open_sqlite")
 	}
 	stageStart := time.Now()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openDatabaseSQLite(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +221,7 @@ func restoreMigrationCacheSize(db *sql.DB, dsn string) (*sql.DB, error) {
 	}
 	if !restored {
 		_ = db.Close()
-		reopened, err := sql.Open("sqlite", dsn)
+		reopened, err := openDatabaseSQLite(dsn)
 		if err != nil {
 			return nil, fmt.Errorf("reopen sqlite after cache_size restore failure: %w", err)
 		}

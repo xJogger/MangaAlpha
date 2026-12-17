@@ -1453,9 +1453,10 @@ def run_chaos_sigkill_phase(
     # aux DB upgrades are enabled, also wait until all background upgrades converge
     # before sending SIGTERM so SIGKILL mid-upgrade cleanly recovers to target versions.
     time.sleep(0.5)
+    upgrade_converged = True
     upgrade_converge_ms = 0.0
     if wait_for_upgrades and canaryprep_bin is not None:
-        _, upgrade_converge_ms, _ = wait_for_canaryprep_upgrades(
+        upgrade_converged, upgrade_converge_ms, _ = wait_for_canaryprep_upgrades(
             canaryprep_bin,
             server.data_dir,
             timeout=upgrade_wait_timeout,
@@ -1468,6 +1469,7 @@ def run_chaos_sigkill_phase(
         "sigkillPid": killed_pid,
         "sigkillAt": round(kill_ts, 3),
         "restartReadinessMs": round(restart_ms, 2),
+        "upgradeConverged": upgrade_converged,
         "upgradeConvergeMs": upgrade_converge_ms,
     }
 
@@ -1531,7 +1533,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"books=`{canary_verify.get('mainFtsBooksVersion')}`",
             f"- **Bangumi Archive**: terms=`{canary_verify.get('bangumiTermsVersion')}`, "
             f"reverseIndex=`{canary_verify.get('bangumiRelReverseIndexPresent')}`, "
-            f"companionFTS=`{canary_verify.get('bangumiFtsVersion')}`",
+            f"companionFTS=`{canary_verify.get('bangumiFtsVersion')}`, "
+            f"companionFTSSig=`{canary_verify.get('bangumiFtsSourceSig')}`",
             f"- **Extmeta Sidecars**: `{canary_verify.get('sidecars')}`",
         ]
     if report["failures"]:

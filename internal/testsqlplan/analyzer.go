@@ -25,7 +25,7 @@ type PlanNode struct {
 
 // AllowFullScanPredicate explicitly documents and permits a single-pass batch
 // UPDATE/DELETE full scan under Rule R3 (never exempts R1 or R2).
-// INVARIANT(§2.8)
+// INVARIANT(§2.8, §2.9)
 type AllowFullScanPredicate struct {
 	Table       string
 	SQLContains string
@@ -39,11 +39,11 @@ type Config struct {
 	LargeTables []string
 	// FTSTables optionally lists FTS5 virtual tables whose UNINDEXED columns must
 	// never be scanned via empty VIRTUAL TABLE INDEX constraints under WHERE/JOIN.
-	// INVARIANT(§2.8)
+	// INVARIANT(§2.8, §2.9)
 	FTSTables []string
 	// AllowFullScanPredicates permits explicitly vetted single-pass batch UPDATE/DELETE
 	// scans under R3 (e.g., temporary-table batch deletes on tables without a secondary index).
-	// INVARIANT(§2.8)
+	// INVARIANT(§2.8, §2.9)
 	AllowFullScanPredicates []AllowFullScanPredicate
 	// DSNContains restricts a registered global session to connections whose DSN
 	// contains this substring (normalized with forward slashes). Empty matches all DSNs.
@@ -143,8 +143,9 @@ func FormatPlanTree(roots []*PlanNode) string {
 
 // Analyze inspects an EXPLAIN QUERY PLAN tree against the three structural rules
 // (R1 correlated subquery scan, R2 inner join-loop bare scan, R3 filtered UPDATE/DELETE
-// bare scan) plus optional FTS5 UNINDEXED virtual-table scan detection.
-// These rules work strictly without sqlite_stat1 statistics. INVARIANT(§2.8)
+// bare scan, including SQLite transient USING AUTOMATIC index full table scans) plus
+// optional FTS5 UNINDEXED virtual-table scan detection.
+// These rules work strictly without sqlite_stat1 statistics. INVARIANT(§2.8, §2.9)
 func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 	if len(rows) == 0 || (len(cfg.LargeTables) == 0 && len(cfg.FTSTables) == 0) {
 		return nil
@@ -165,6 +166,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 	roots := ParsePlanTree(rows)
 	planTree := FormatPlanTree(roots)
 	info := inspectSQLStructure(query)
+	materializedCTEs := collectMaterializedCTEs(roots, info.cteNames)
 
 	var violations []RuleViolation
 	seen := make(map[string]struct{})
@@ -186,7 +188,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 	}
 
 	resolveLargeTable := func(scan scanInfo, scope string) (string, bool) {
-		for _, cand := range info.resolveCandidates(scan.table, scan.alias, scope) {
+		for _, cand := range info.resolveCandidates(scan.table, scan.alias, scope, materializedCTEs) {
 			if _, ok := largeSet[cand]; ok {
 				return cand, true
 			}
@@ -198,7 +200,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 		if len(ftsSet) == 0 {
 			return "", false
 		}
-		for _, cand := range info.resolveCandidates(scan.table, scan.alias, scope) {
+		for _, cand := range info.resolveCandidates(scan.table, scan.alias, scope, materializedCTEs) {
 			if _, ok := ftsSet[cand]; ok {
 				return cand, true
 			}
@@ -226,6 +228,13 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 		return false
 	}
 
+	scanAction := func(scan scanInfo) string {
+		if scan.automaticIndex {
+			return "builds transient USING AUTOMATIC index (full table scan)"
+		}
+		return "performs bare unindexed SCAN"
+	}
+
 	checkChildren := func(children []*PlanNode, inCorrelated bool, scope string) {
 		// Track direct-child join loop order: only SCAN (non-constant, non-subquery)
 		// and SEARCH siblings participate in the nested-loop join sequence.
@@ -240,7 +249,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 							tbl,
 							scan.displayAlias(),
 							child.Detail,
-							fmt.Sprintf("inner join loop #%d performs bare unindexed SCAN on large table %q", joinIdx+1, tbl),
+							fmt.Sprintf("inner join loop #%d %s on large table %q", joinIdx+1, scanAction(scan), tbl),
 						)
 					}
 				}
@@ -254,7 +263,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 							tbl,
 							scan.displayAlias(),
 							child.Detail,
-							fmt.Sprintf("correlated subquery performs bare unindexed SCAN on large table %q", tbl),
+							fmt.Sprintf("correlated subquery %s on large table %q", scanAction(scan), tbl),
 						)
 					}
 				}
@@ -265,14 +274,14 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 							tbl,
 							scan.displayAlias(),
 							child.Detail,
-							fmt.Sprintf("filtered %s performs bare unindexed SCAN on large table %q", info.verb, tbl),
+							fmt.Sprintf("filtered %s %s on large table %q", info.verb, scanAction(scan), tbl),
 						)
 					}
 				}
 			}
 			if isScan && scan.emptyVirtualTableIndex {
 				if tbl, ok := resolveFTSTable(scan, scope); ok {
-					if info.hasWhere || inCorrelated || joinIdx > 1 {
+					if info.hasAnyWhere || inCorrelated || joinIdx > 1 {
 						addViolation(
 							"FTS_UNINDEXED",
 							tbl,
@@ -293,7 +302,9 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 			nextCorr := inCorrelated || isCorrelatedSubqueryDetail(child.Detail)
 			nextScope := scope
 			if cteName, ok := extractMaterializedCTEName(child.Detail); ok {
-				nextScope = cteName
+				if _, isCTE := info.cteNames[cteName]; isCTE {
+					nextScope = cteName
+				}
 			}
 			if len(child.Children) > 0 {
 				walk(child.Children, nextCorr, nextScope)
@@ -303,6 +314,28 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 
 	walk(roots, false, "")
 	return violations
+}
+
+func collectMaterializedCTEs(roots []*PlanNode, cteNames map[string]struct{}) map[string]struct{} {
+	if len(roots) == 0 || len(cteNames) == 0 {
+		return nil
+	}
+	mat := make(map[string]struct{})
+	var walk func(nodes []*PlanNode)
+	walk = func(nodes []*PlanNode) {
+		for _, n := range nodes {
+			if cteName, ok := extractMaterializedCTEName(n.Detail); ok {
+				if _, isCTE := cteNames[cteName]; isCTE {
+					mat[cteName] = struct{}{}
+				}
+			}
+			if len(n.Children) > 0 {
+				walk(n.Children)
+			}
+		}
+	}
+	walk(roots)
+	return mat
 }
 
 func isCorrelatedSubqueryDetail(detail string) bool {
@@ -330,6 +363,7 @@ type scanInfo struct {
 	table                  string
 	alias                  string
 	bareUnindexed          bool
+	automaticIndex         bool
 	emptyVirtualTableIndex bool
 }
 
@@ -347,6 +381,32 @@ func parsePlanStep(detail string) (scanInfo, bool, bool) {
 	up := strings.ToUpper(trimmed)
 
 	if strings.HasPrefix(up, "SEARCH ") {
+		// SQLite emits "SEARCH ... USING AUTOMATIC [PARTIAL ]COVERING INDEX" when no
+		// persistent index covers the join/filter key, forcing a full-table scan at
+		// runtime to construct a transient B-tree. Treat it identically to bare SCAN
+		// so R1/R2/R3 catch unindexed large-table joins and subqueries. INVARIANT(§2.8, §2.9)
+		if strings.Contains(up, " USING AUTOMATIC ") {
+			rest := strings.TrimSpace(trimmed[len("SEARCH "):])
+			upRest := strings.ToUpper(rest)
+			if strings.HasPrefix(upRest, "CONSTANT ROW") ||
+				strings.HasPrefix(upRest, "SUBQUERY ") ||
+				strings.Contains(upRest, " CONSTANT ROW") {
+				return scanInfo{}, false, true
+			}
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				return scanInfo{}, false, true
+			}
+			info := scanInfo{
+				table:          strings.ToLower(unquoteIdent(fields[0])),
+				bareUnindexed:  true,
+				automaticIndex: true,
+			}
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "AS") {
+				info.alias = strings.ToLower(unquoteIdent(fields[2]))
+			}
+			return info, true, true
+		}
 		return scanInfo{}, false, true
 	}
 	if !strings.HasPrefix(up, "SCAN ") {
@@ -393,7 +453,7 @@ func parsePlanStep(detail string) (scanInfo, bool, bool) {
 	// For regular B-tree tables, SQLite emits SEARCH for any indexed seek and SCAN
 	// for a full table scan or full index scan (even USING COVERING INDEX visits all
 	// rows when no seek key is present, degrading to O(N*M) inside correlated
-	// subqueries or inner join loops). INVARIANT(§2.8)
+	// subqueries or inner join loops). INVARIANT(§2.8, §2.9)
 	info.bareUnindexed = true
 	return info, true, true
 }
@@ -442,7 +502,9 @@ func SplitSQLStatements(query string) []string {
 	inBracket := false
 	inLineComment := false
 	inBlockComment := false
+	sawTrigger := false
 	beginDepth := 0
+	caseDepth := 0
 
 	var wordBuf strings.Builder
 	flushWord := func() {
@@ -452,13 +514,23 @@ func SplitSQLStatements(query string) []string {
 		w := strings.ToUpper(wordBuf.String())
 		wordBuf.Reset()
 		switch w {
+		case "TRIGGER":
+			if beginDepth == 0 {
+				sawTrigger = true
+			}
 		case "BEGIN":
 			// Only track BEGIN ... END inside CREATE TRIGGER (avoid counting plain BEGIN TRANSACTION).
-			if strings.Contains(strings.ToUpper(query[start:]), "TRIGGER") {
+			if sawTrigger {
 				beginDepth++
 			}
-		case "END":
+		case "CASE":
 			if beginDepth > 0 {
+				caseDepth++
+			}
+		case "END":
+			if caseDepth > 0 {
+				caseDepth--
+			} else if beginDepth > 0 {
 				beginDepth--
 			}
 		}
@@ -556,6 +628,8 @@ func SplitSQLStatements(query string) []string {
 				out = append(out, stmt)
 			}
 			start = i + 1
+			sawTrigger = false
+			caseDepth = 0
 		}
 	}
 	if stmt := strings.TrimSpace(query[start:]); stmt != "" {
@@ -735,7 +809,9 @@ func hasSelectClause(tokens []sqlToken) bool {
 type sqlStructureInfo struct {
 	verb         string
 	hasWhere     bool
+	hasAnyWhere  bool
 	cteNames     map[string]struct{}
+	cteOrder     []string
 	cteAliases   map[string]map[string][]string // cteName -> alias -> []tableName
 	outerAliases map[string][]string            // alias -> []tableName (outside CTE definitions)
 	allAliases   map[string][]string            // alias -> []tableName (anywhere in query)
@@ -745,7 +821,7 @@ func (s *sqlStructureInfo) isFilteredWrite() bool {
 	return (s.verb == "UPDATE" || s.verb == "DELETE") && s.hasWhere
 }
 
-func (s *sqlStructureInfo) resolveCandidates(planTable, planAlias, scope string) []string {
+func (s *sqlStructureInfo) resolveCandidates(planTable, planAlias, scope string, materializedCTEs map[string]struct{}) []string {
 	var out []string
 	appendUniq := func(v string) {
 		v = strings.ToLower(strings.TrimSpace(v))
@@ -766,35 +842,65 @@ func (s *sqlStructureInfo) resolveCandidates(planTable, planAlias, scope string)
 	if key == "" {
 		return nil
 	}
-	// Try active CTE scope first when inside MATERIALIZE / CO-ROUTINE <cte>.
+	// Inside a MATERIALIZE / CO-ROUTINE <cte> scope, search that CTE and any
+	// non-materialized (inlined) CTEs transitively referenced from it, keeping
+	// unrelated materialized CTEs isolated.
 	if scope != "" {
-		if scopeMap, ok := s.cteAliases[scope]; ok {
-			if targets := scopeMap[key]; len(targets) > 0 {
-				for _, t := range targets {
-					appendUniq(t)
-				}
-				return out
-			}
-		}
-	}
-	// Outside a CTE, prefer outer-query alias bindings so a materialized CTE
-	// aliased as `p` (e.g., `FROM _page p`) is not confused with a table aliased
-	// as `p` inside an unrelated CTE body.
-	if scope == "" {
-		if targets := s.outerAliases[key]; len(targets) > 0 {
-			for _, t := range targets {
+		visited := map[string]struct{}{scope: {}}
+		queue := []string{scope}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			scopeMap := s.cteAliases[cur]
+			for _, t := range scopeMap[key] {
 				appendUniq(t)
 			}
+			for _, targets := range scopeMap {
+				for _, target := range targets {
+					if _, isCTE := s.cteNames[target]; !isCTE {
+						continue
+					}
+					if _, isMat := materializedCTEs[target]; isMat {
+						continue
+					}
+					if _, seen := visited[target]; seen {
+						continue
+					}
+					visited[target] = struct{}{}
+					queue = append(queue, target)
+				}
+			}
+		}
+		if len(out) > 0 {
 			return out
 		}
+		if _, isCTE := s.cteNames[key]; !isCTE {
+			appendUniq(key)
+		}
+		return out
 	}
-	// Fall back to any alias binding seen anywhere in the query.
-	if targets := s.allAliases[key]; len(targets) > 0 {
-		for _, t := range targets {
-			appendUniq(t)
+
+	// Outside materialized CTE scopes (scope == ""), combine outer-query alias
+	// bindings with aliases from non-materialized (inlined/flattened) CTEs so an
+	// outer small-table alias cannot shadow a large table inside an inlined CTE,
+	// while materialized CTEs (MATERIALIZE / CO-ROUTINE) remain strictly isolated.
+	for _, t := range s.outerAliases[key] {
+		appendUniq(t)
+	}
+	for _, cteName := range s.cteOrder {
+		if _, isMat := materializedCTEs[cteName]; isMat {
+			continue
+		}
+		if bodyMap, ok := s.cteAliases[cteName]; ok {
+			for _, t := range bodyMap[key] {
+				appendUniq(t)
+			}
 		}
 	}
-	// Also include the literal token itself if it is not a CTE name.
+	if len(out) > 0 {
+		return out
+	}
+	// Include the literal token itself if it is not a CTE name.
 	if _, isCTE := s.cteNames[key]; !isCTE {
 		appendUniq(key)
 	}
@@ -812,6 +918,12 @@ func inspectSQLStructure(query string) *sqlStructureInfo {
 	if len(tokens) == 0 {
 		return info
 	}
+	for _, t := range tokens {
+		if t.kind == tokWord && t.upper == "WHERE" {
+			info.hasAnyWhere = true
+			break
+		}
+	}
 
 	mainStart := 0
 	if tokens[0].upper == "WITH" {
@@ -824,6 +936,9 @@ func inspectSQLStructure(query string) *sqlStructureInfo {
 				break
 			}
 			cteName := tokens[i].lower
+			if _, exists := info.cteNames[cteName]; !exists {
+				info.cteOrder = append(info.cteOrder, cteName)
+			}
 			info.cteNames[cteName] = struct{}{}
 			i++
 			// Optional column list: cte(col1, col2)

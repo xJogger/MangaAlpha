@@ -295,6 +295,91 @@ JOIN bgm_subjects s ON s.id = r.id`)
 			t.Fatalf("captured = %d, want 1", tr.Count())
 		}
 	})
+
+	t.Run("negative_left_join_automatic_covering_index_caught_by_r2", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		tr.Reset()
+
+		// LEFT JOIN fixes outer=s and inner=r on unindexed related_subject_id, causing
+		// SQLite to emit SEARCH r USING AUTOMATIC COVERING INDEX (full-table temp B-tree).
+		rows, err := db.QueryContext(ctx, `
+SELECT s.id, r.related_subject_id
+FROM bgm_subjects s
+LEFT JOIN bgm_subject_relations r ON r.related_subject_id = s.id`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		if tr.Count() != 1 {
+			t.Fatalf("captured = %d, want 1", tr.Count())
+		}
+		plan := tr.Records()[0].PlanTree
+		if !strings.Contains(strings.ToUpper(plan), "USING AUTOMATIC") {
+			t.Fatalf("expected SQLite plan to contain USING AUTOMATIC, got:\n%s", plan)
+		}
+		violations := tr.Violations()
+		foundR2 := false
+		for _, v := range violations {
+			t.Logf("caught R2 automatic index violation: %s", v.String())
+			if v.Rule == "R2" && v.Table == "bgm_subject_relations" {
+				foundR2 = true
+			}
+		}
+		if !foundR2 {
+			t.Fatalf("expected R2 violation on bgm_subject_relations for USING AUTOMATIC COVERING INDEX, got %+v (plan:\n%s)", violations, plan)
+		}
+	})
+
+	t.Run("negative_inlined_cte_not_shadowed_by_outer_small_table_alias", func(t *testing.T) {
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		if _, err := db.ExecContext(ctx, `
+CREATE TABLE small_items (id INTEGER PRIMARY KEY);
+INSERT INTO small_items(id) VALUES (1), (2);`); err != nil {
+			t.Fatal(err)
+		}
+		tr.Reset()
+
+		// Outer small_items uses alias "r", and the non-materialized (inlined) CTE
+		// also aliases large table bgm_subject_relations as "r". The outer alias must
+		// NOT shadow the inlined CTE's large table binding.
+		rows, err := db.QueryContext(ctx, `
+WITH rel_view AS (
+  SELECT r.related_subject_id FROM bgm_subject_relations r
+)
+SELECT r.id, rel_view.related_subject_id
+FROM small_items r
+LEFT JOIN rel_view ON rel_view.related_subject_id = r.id`)
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+
+		plan := tr.Records()[0].PlanTree
+		if strings.Contains(strings.ToUpper(plan), "MATERIALIZE REL_VIEW") ||
+			strings.Contains(strings.ToUpper(plan), "CO-ROUTINE REL_VIEW") {
+			t.Fatalf("expected rel_view to be inlined (not materialized), got plan:\n%s", plan)
+		}
+		violations := tr.Violations()
+		foundR2 := false
+		for _, v := range violations {
+			t.Logf("caught inlined CTE R2 violation: %s", v.String())
+			if v.Rule == "R2" && v.Table == "bgm_subject_relations" {
+				foundR2 = true
+			}
+		}
+		if !foundR2 {
+			t.Fatalf("expected R2 violation on bgm_subject_relations inside inlined CTE, got %+v (plan:\n%s)", violations, plan)
+		}
+	})
 }
 
 func TestAnalyzerR3FilteredWriteScanNegativeAllowlistAndPositive(t *testing.T) {
@@ -448,6 +533,52 @@ WHERE EXISTS (SELECT 1 FROM bgm_terms t WHERE t.subject_id = s.id)`)
 			t.Fatalf("captured = %d, want 4 (indexed DELETE, indexed UPDATE, allowlisted batch DELETE, unfiltered DELETE)", tr.Count())
 		}
 	})
+
+	t.Run("negative_multistatement_drop_index_then_filtered_delete_caught_by_r3", func(t *testing.T) {
+		cfg := Config{
+			LargeTables: []string{"bgm_terms"},
+		}
+		db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+		db.SetMaxOpenConns(1)
+		seedMinimalBangumiFixture(t, db)
+		if _, err := db.ExecContext(ctx, `CREATE INDEX idx_tmp_bgm_terms_sub ON bgm_terms(subject_id)`); err != nil {
+			t.Fatal(err)
+		}
+		tr.Reset()
+
+		// Multi-statement ExecContext drops the index BEFORE running filtered DELETE.
+		// Because DROP sets seenDDL=true, the DELETE is explained post-DROP and caught by R3.
+		if _, err := db.ExecContext(ctx, `
+DROP INDEX idx_tmp_bgm_terms_sub;
+DELETE FROM bgm_terms WHERE subject_id = 2;`); err != nil {
+			t.Fatalf("multi-statement DROP+DELETE failed: %v", err)
+		}
+
+		violations := tr.Violations()
+		foundR3 := false
+		for _, v := range violations {
+			t.Logf("caught post-DROP R3 violation: %s", v.String())
+			if v.Rule == "R3" && v.Table == "bgm_terms" {
+				foundR3 = true
+			}
+		}
+		if !foundR3 {
+			t.Fatalf("expected R3 violation after DROP INDEX in multi-statement batch, got %+v (records=%+v)", violations, tr.Records())
+		}
+
+		// Multi-statement ATTACH + SELECT should explain cleanly after ATTACH without ExplainErr.
+		tr.Reset()
+		if _, err := db.ExecContext(ctx, `
+ATTACH DATABASE ':memory:' AS extra_aux;
+CREATE TABLE extra_aux.aux_items(id INTEGER PRIMARY KEY);
+SELECT id FROM extra_aux.aux_items WHERE id = 1;`); err != nil {
+			t.Fatalf("multi-statement ATTACH+SELECT failed: %v", err)
+		}
+		tr.AssertNoViolations(t)
+		if tr.Count() != 1 {
+			t.Fatalf("captured after ATTACH = %d, want 1", tr.Count())
+		}
+	})
 }
 
 func TestAnalyzerFTS5UnindexedScanNegativeAndPositive(t *testing.T) {
@@ -506,6 +637,43 @@ INSERT INTO ext_fts(rowid, entry_id, text) VALUES (1, '100', 'starlight journey'
 		t.Fatalf("expected FTS_UNINDEXED violation for ext_fts.entry_id = ?, got %+v (plan:\n%s)", violations, tr.Records()[0].PlanTree)
 	}
 	t.Logf("caught FTS_UNINDEXED violation: %s", violations[0].String())
+
+	// Negative nested queries: WHERE inside a CTE or depth>0 subquery must also trigger FTS_UNINDEXED.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "cte_where_unindexed",
+			sql:  `WITH hit AS (SELECT text FROM ext_fts WHERE entry_id = ?) SELECT text FROM hit`,
+		},
+		{
+			name: "subquery_where_unindexed",
+			sql:  `SELECT text FROM (SELECT text FROM ext_fts WHERE entry_id = ?)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr.Reset()
+			r, err := db.QueryContext(ctx, tc.sql, "100")
+			if err != nil {
+				t.Fatalf("%s query failed: %v", tc.name, err)
+			}
+			for r.Next() {
+			}
+			_ = r.Close()
+			vs := tr.Violations()
+			found := false
+			for _, v := range vs {
+				t.Logf("[%s] caught violation: %s", tc.name, v.String())
+				if v.Rule == "FTS_UNINDEXED" && v.Table == "ext_fts" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("[%s] expected FTS_UNINDEXED violation on ext_fts, got %+v (plan:\n%s)", tc.name, vs, tr.Records()[0].PlanTree)
+			}
+		})
+	}
 }
 
 func TestGlobalDriverSessionAndConcurrentRaceSafety(t *testing.T) {
@@ -597,7 +765,10 @@ func TestShouldExplainSQLAndSplitSQLStatements(t *testing.T) {
 	stmts := SplitSQLStatements(`
 -- comment with ; semicolon
 CREATE TABLE t(id INT, label TEXT DEFAULT 'a;b');
-CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.id); END;
+CREATE TRIGGER trg AFTER INSERT ON t BEGIN
+  INSERT INTO log SELECT CASE WHEN NEW.id > 0 THEN NEW.id ELSE 0 END;
+  DELETE FROM log WHERE id = OLD.id;
+END;
 DELETE FROM t;
 `)
 	if len(stmts) != 3 {

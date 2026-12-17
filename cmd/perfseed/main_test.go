@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,8 +170,11 @@ FROM metadata_sources WHERE id = ?`, legacyExtmetaSourceID).Scan(&enabled, &read
 				return false
 			}
 			defer fDB.Close()
-			var fVer string
+			var fVer, fSig string
 			if fDB.QueryRow(`SELECT value FROM fts_meta WHERE key = 'fts_schema_version'`).Scan(&fVer) != nil || fVer != "4" {
+				return false
+			}
+			if fDB.QueryRow(`SELECT value FROM fts_meta WHERE key = 'source_sig'`).Scan(&fSig) != nil || !strings.Contains(fSig, "|t6|") {
 				return false
 			}
 
@@ -207,6 +211,9 @@ FROM metadata_sources WHERE id = ?`, legacyExtmetaSourceID).Scan(&enabled, &read
 }
 
 func TestPerfseedLegacyFlagValidation(t *testing.T) {
+	if defaultLegacyExtmetaRows != 100001 {
+		t.Fatalf("defaultLegacyExtmetaRows = %d, want 100001 (> 100000 surgical patch threshold)", defaultLegacyExtmetaRows)
+	}
 	ctx := t.Context()
 	outDir := filepath.Join(t.TempDir(), "bad")
 	for _, args := range [][]string{

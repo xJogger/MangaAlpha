@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/app"
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 )
@@ -101,7 +102,21 @@ func seedRealisticSourceDataDir(t *testing.T, srcDir string) (oldSessionToken st
 		 VALUES('k1', 'pc1', 'ua1', 'https://dl.example.test/file', 'ua', '2099-01-01T00:00:00Z', '` + now + `')`,
 		`INSERT INTO metadata_repos(id, name, url, enabled, created_at, updated_at)
 		 VALUES('repo-1', 'Community', 'https://repo.example.test/index.json', 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO archive_passwords(id, password, created_at, updated_at)
+		 VALUES('pw-1', 'super-secret-archive-pw', '` + now + `', '` + now + `')`,
+		`INSERT INTO archive_password_bindings(book_id, password_id, series_id, library_id, parent_cid, created_at, updated_at)
+		 VALUES('book-1', 'pw-1', 'ser-1', 'lib-1', 'cid-1', '` + now + `', '` + now + `')`,
+		`INSERT INTO kobo_devices(id, user_id, name, token_hash, token_preview, created_at, updated_at)
+		 VALUES('kobo-1', 'admin', 'My Kobo', 'tok-hash-1', 'tok...', 1700000000, 1700000000)`,
+		`INSERT INTO kobo_device_entitlements(device_id, item_type, item_id, revision, is_removed, updated_at)
+		 VALUES('kobo-1', 'comic', 'book-1', 'rev1', 0, 1700000000)`,
+		`INSERT INTO kobo_device_dismissed_items(device_id, item_type, item_id, dismissed_at)
+		 VALUES('kobo-1', 'comic', 'book-1', 1700000000)`,
 		`INSERT INTO settings(key, value, updated_at) VALUES
+		 ('listen_port', '8099', '` + now + `'),
+		 ('kobo_base_url', 'https://kobo.example.test', '` + now + `'),
+		 ('kobo_compat_host', 'https://compat.example.test', '` + now + `'),
+		 ('kobo_auto_preconvert_enabled', 'true', '` + now + `'),
 		 ('update_check_enabled', 'true', '` + now + `'),
 		 ('bangumi_archive_schedule_json', '{"enabled":true,"frequency":"weekly"}', '` + now + `'),
 		 ('bangumi_proxy_url', 'http://127.0.0.1:7890', '` + now + `'),
@@ -312,6 +327,25 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	assertCountZero("provider_accounts")
 	assertCountZero("auth_sessions")
 	assertCountZero("downurl_cache")
+	assertCountZero("archive_passwords")
+	assertCountZero("archive_password_bindings")
+	assertCountZero("kobo_devices")
+	assertCountZero("kobo_device_entitlements")
+	assertCountZero("kobo_device_dismissed_items")
+
+	// Foreign key check must remain completely clean after deleting sanitized tables.
+	fkRows, err := checkDB.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fkViolations := 0
+	for fkRows.Next() {
+		fkViolations++
+	}
+	_ = fkRows.Close()
+	if fkViolations != 0 {
+		t.Fatalf("expected 0 foreign_key_check violations after sanitization, got %d", fkViolations)
+	}
 
 	var davURL, davUser, davPass string
 	if err := checkDB.QueryRow(`SELECT base_url, username, password FROM webdav_accounts WHERE id = 'dav-1'`).Scan(&davURL, &davUser, &davPass); err != nil {
@@ -344,7 +378,15 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if updCheck != "false" {
 		t.Fatalf("update_check_enabled = %q, want false", updCheck)
 	}
-	for _, deletedKey := range []string{"bangumi_archive_schedule_json", "bangumi_proxy_url", "cd2_watch_config", "cd2_watch_token_secret", "feedback_code_secret"} {
+	koboAutoPreconv, _ := queryKV(ctx, checkDB, "settings", "key", "value", "kobo_auto_preconvert_enabled")
+	if koboAutoPreconv != "false" {
+		t.Fatalf("kobo_auto_preconvert_enabled = %q, want false", koboAutoPreconv)
+	}
+	for _, deletedKey := range []string{
+		"listen_port", "kobo_base_url", "kobo_compat_host",
+		"bangumi_archive_schedule_json", "bangumi_proxy_url",
+		"cd2_watch_config", "cd2_watch_token_secret", "feedback_code_secret",
+	} {
 		v, _ := queryKV(ctx, checkDB, "settings", "key", "value", deletedKey)
 		if v != "" {
 			t.Fatalf("expected setting %s deleted, got %q", deletedKey, v)
@@ -522,6 +564,7 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		!afterRep.BangumiRelRevIndex ||
 		!afterRep.BangumiFTSDB.Present ||
 		afterRep.BangumiFTSVersion != "4" ||
+		!strings.Contains(afterRep.BangumiFTSSourceSig, "|t6|") ||
 		len(afterRep.Sidecars) != 1 ||
 		afterRep.Sidecars[0].CJKIndexVersion != "2" {
 		t.Fatalf("unexpected post-upgrade verify report: %+v", afterRep)
@@ -857,23 +900,449 @@ INSERT INTO items(id, val) VALUES (1, 'alpha'), (2, 'beta');
 		t.Fatalf("backup missing committed WAL rows: count=%d err=%v", cnt, err)
 	}
 
-	// Safety guard: backup refuses src == dst.
-	out.Reset()
-	errBuf.Reset()
-	if err := run(ctx, []string{"backup", "--src-db", srcDBPath, "--dst-db", srcDBPath}, &out, &errBuf); err == nil {
-		t.Fatal("expected backup with src == dst to fail")
+	// Safety guard: backup refuses src, src-wal, src-shm, and src-journal.
+	for _, badBackupDst := range []string{
+		srcDBPath,
+		srcDBPath + "-wal",
+		srcDBPath + "-shm",
+		srcDBPath + "-journal",
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if err := run(ctx, []string{"backup", "--src-db", srcDBPath, "--dst-db", badBackupDst}, &out, &errBuf); err == nil {
+			t.Fatalf("expected backup with forbidden dst %s to fail", badBackupDst)
+		}
 	}
 
-	// Safety guard: prepare refuses dst == src or dst inside src.
-	srcDir := filepath.Join(root, "src")
+	// Safety guard: prepare refuses dst == src, dst inside src (WITHOUT creating dirs!),
+	// dst as parent/ancestor of src, and symlinked dst pointing into src.
+	srcDir := filepath.Join(root, "parent", "src")
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, badDst := range []string{srcDir, filepath.Join(srcDir, "nested")} {
+	nestedDst := filepath.Join(srcDir, "nested", "deep")
+	parentDst := filepath.Join(root, "parent")
+	badDsts := []string{srcDir, nestedDst, parentDst, root}
+	if runtime.GOOS != "windows" {
+		linkToSrc := filepath.Join(root, "link-to-src")
+		if err := os.Symlink(srcDir, linkToSrc); err == nil {
+			badDsts = append(badDsts, linkToSrc, filepath.Join(linkToSrc, "via-link"))
+		}
+	}
+	for _, badDst := range badDsts {
 		out.Reset()
 		errBuf.Reset()
 		if err := run(ctx, []string{"prepare", "--src-data-dir", srcDir, "--dst-data-dir", badDst}, &out, &errBuf); err == nil {
 			t.Fatalf("expected prepare with bad dst %s to fail", badDst)
 		}
 	}
+	// Verify zero-pollution guarantee: nested directories inside srcDir were NEVER created.
+	for _, polluted := range []string{
+		filepath.Join(srcDir, "nested"),
+		filepath.Join(srcDir, "via-link"),
+	} {
+		if _, err := os.Stat(polluted); !os.IsNotExist(err) {
+			t.Fatalf("rejected prepare polluted source directory by creating %s (stat err=%v)", polluted, err)
+		}
+	}
+}
+
+func TestCanaryPrepVerifyRejectsMissingOrStaleBangumiFTS(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "sandbox")
+	bgmDir := filepath.Join(dataDir, bangumiDirName)
+	extDir := filepath.Join(dataDir, extmetaDirName)
+	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a fully upgraded main DB + v2 sidecar + v6 Bangumi archive.
+	store, err := database.OpenWithOptions(filepath.Join(dataDir, mainDBFilename), database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO settings(key, value, updated_at) VALUES
+  ('search_fts_series_version', 'v4', ?),
+  ('search_fts_books_version', 'v4', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	upPath := filepath.Join(extDir, "synth", "upstream.sqlite")
+	scPath := filepath.Join(extDir, synthSourceID+".index.db")
+	upSize, err := generateSynthGalleryV1AndLegacySidecar(ctx, upPath, scPath, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scRW, err := openReadWriteSQLite(scPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scRW.ExecContext(ctx, `UPDATE ext_meta SET value = '2' WHERE key = 'cjk_index_version'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = scRW.Close()
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertSynthMetadataSourceTx(ctx, tx, synthSourceID, synthSourceName, upPath, scPath, 10, upSize, now); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	seedUpgradedBangumiDB(t, filepath.Join(bgmDir, bangumiDBFilename))
+
+	// Case 1: bangumi-archive.fts.db is missing while bgm_subjects is non-empty -> MUST FAIL.
+	var out, errBuf bytes.Buffer
+	err = run(ctx, []string{"verify", "--data-dir", dataDir, "--expect-upgraded"}, &out, &errBuf)
+	if err == nil {
+		t.Fatalf("expected verify --expect-upgraded to FAIL when bangumi-archive.fts.db is missing, stdout=%s", out.String())
+	}
+	var rep1 verifyReport
+	if decErr := json.Unmarshal(out.Bytes(), &rep1); decErr != nil {
+		t.Fatalf("decode verify JSON: %v", decErr)
+	}
+	foundMissing := false
+	for _, f := range rep1.Failures {
+		if strings.HasPrefix(f, "bangumi_fts_missing:") {
+			foundMissing = true
+		}
+	}
+	if !foundMissing {
+		t.Fatalf("expected bangumi_fts_missing failure, got %+v", rep1.Failures)
+	}
+
+	// Case 2: bangumi-archive.fts.db exists with fts_schema_version='4' but stale source_sig '|t5|' -> MUST FAIL.
+	ftsPath := filepath.Join(bgmDir, bangumiFTSFilename)
+	ftsDB, err := sql.Open("sqlite", database.SQLiteFileURI(ftsPath, "mode=rwc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ftsDB.ExecContext(ctx, `
+CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO fts_meta(key, value) VALUES
+  ('fts_schema_version', '4'),
+  ('source_sig', 'test-v6|2025-01-01T00:00:00Z|3|t5|d12345678');`); err != nil {
+		_ = ftsDB.Close()
+		t.Fatal(err)
+	}
+	_ = ftsDB.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	err = run(ctx, []string{"verify", "--data-dir", dataDir, "--expect-upgraded"}, &out, &errBuf)
+	if err == nil {
+		t.Fatalf("expected verify --expect-upgraded to FAIL on stale |t5| source_sig, stdout=%s", out.String())
+	}
+	var rep2 verifyReport
+	if decErr := json.Unmarshal(out.Bytes(), &rep2); decErr != nil {
+		t.Fatalf("decode verify JSON: %v", decErr)
+	}
+	foundSigMismatch := false
+	for _, f := range rep2.Failures {
+		if strings.HasPrefix(f, "bangumi_fts_source_sig_mismatch:") {
+			foundSigMismatch = true
+		}
+	}
+	if !foundSigMismatch {
+		t.Fatalf("expected bangumi_fts_source_sig_mismatch failure, got %+v", rep2.Failures)
+	}
+
+	// Case 3: update source_sig to '|t6|' -> verify --expect-upgraded MUST PASS.
+	ftsRW, err := openReadWriteSQLite(ftsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ftsRW.ExecContext(ctx, `UPDATE fts_meta SET value = 'test-v6|2025-01-01T00:00:00Z|3|t6|d12345678' WHERE key = 'source_sig'`); err != nil {
+		_ = ftsRW.Close()
+		t.Fatal(err)
+	}
+	_ = ftsRW.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if err := run(ctx, []string{"verify", "--data-dir", dataDir, "--expect-upgraded"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected verify --expect-upgraded to PASS with |t6| source_sig: %v\nstdout=%s", err, out.String())
+	}
+}
+
+func TestCanaryPrepLegacyBangumiAutoUpgradeSuppressedAndDefaultSynthRows(t *testing.T) {
+	if defaultSynthExtmetaRows != 100001 {
+		t.Fatalf("defaultSynthExtmetaRows = %d, want 100001 (> 100000 surgical patch threshold)", defaultSynthExtmetaRows)
+	}
+	var usage bytes.Buffer
+	printUsage(&usage)
+	if !strings.Contains(usage.String(), "--synth-extmeta-rows 100001") {
+		t.Fatalf("usage missing --synth-extmeta-rows 100001:\n%s", usage.String())
+	}
+
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name     string
+		dumpName string
+		created  string
+		digest   string
+		wantSig  string
+	}{
+		{
+			name:     "with_dump_metadata",
+			dumpName: "legacy-v5-dump",
+			created:  "2024-06-01T00:00:00Z",
+			digest:   "sha256:abcdef",
+			wantSig:  "legacy-v5-dump|2024-06-01T00:00:00Z|sha256:abcdef",
+		},
+		{
+			name:     "empty_dump_metadata_fallback",
+			dumpName: "",
+			created:  "",
+			digest:   "",
+			wantSig:  "legacy:3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			srcDir := filepath.Join(root, "src")
+			dstDir := filepath.Join(root, "dst")
+			if err := os.MkdirAll(filepath.Join(srcDir, bangumiDirName), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := database.OpenWithOptions(filepath.Join(srcDir, mainDBFilename), database.OpenOptions{FTSStartDelay: time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			bgmPath := filepath.Join(srcDir, bangumiDirName, bangumiDBFilename)
+			seedUpgradedBangumiDB(t, bgmPath)
+			bgmRW, err := openReadWriteSQLite(bgmPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, kv := range [][2]string{
+				{"import_format_version", "5"},
+				{"dump_name", tc.dumpName},
+				{"dump_created_at", tc.created},
+				{"dump_digest", tc.digest},
+			} {
+				if _, err := bgmRW.ExecContext(ctx, `
+INSERT INTO meta(key, value) VALUES(?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, kv[0], kv[1]); err != nil {
+					_ = bgmRW.Close()
+					t.Fatal(err)
+				}
+			}
+			_ = bgmRW.Close()
+
+			var out, errBuf bytes.Buffer
+			if err := run(ctx, []string{
+				"prepare",
+				"--src-data-dir", srcDir,
+				"--dst-data-dir", dstDir,
+				"--synth-extmeta-rows", "10",
+			}, &out, &errBuf); err != nil {
+				t.Fatalf("prepare failed: %v\nstderr=%s", err, errBuf.String())
+			}
+
+			// Verify pre-written setting matches BOTH our expectation AND real bangumi.ArchiveIndex.NeedsLegacyFormatUpgrade().
+			dstMainDB, err := openReadOnlySQLite(filepath.Join(dstDir, mainDBFilename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotSetting, err := queryKV(ctx, dstMainDB, "settings", "key", "value", settingArchiveLegacyUpgradeAttempt)
+			_ = dstMainDB.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotSetting != tc.wantSig {
+				t.Fatalf("settings[%s] = %q, want %q", settingArchiveLegacyUpgradeAttempt, gotSetting, tc.wantSig)
+			}
+
+			idx, err := bangumi.NewArchiveIndex(filepath.Join(dstDir, bangumiDirName), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			needed, actualSig := idx.NeedsLegacyFormatUpgrade()
+			_ = idx.Close()
+			if !needed || actualSig != gotSetting {
+				t.Fatalf("bangumi.ArchiveIndex.NeedsLegacyFormatUpgrade() = (%v, %q), want (true, %q)", needed, actualSig, gotSetting)
+			}
+		})
+	}
+}
+
+func TestCanaryPrepHasAdminFallbackForNonPrimaryAndPreV30DBs(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("users_table_with_only_non_primary_admin", func(t *testing.T) {
+		root := t.TempDir()
+		srcDir := filepath.Join(root, "src")
+		dstDir := filepath.Join(root, "dst")
+		if err := os.MkdirAll(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := database.OpenWithOptions(filepath.Join(srcDir, mainDBFilename), database.OpenOptions{FTSStartDelay: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		// Insert only a non-primary admin row (no users.id='admin', no auth_admin.id=1).
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO users(id, username, password_hash, role, enabled, all_libraries, allow_nsfw, show_nsfw, created_at, updated_at)
+VALUES('secondary-admin', 'canaryadmin', ?, 'admin', 1, 1, 1, 0, ?, ?)`,
+			placeholderAdminHash, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if has, err := store.HasAdmin(ctx); err != nil || has {
+			t.Fatalf("precondition: expected HasAdmin() == false, got (%v, %v)", has, err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		if err := run(ctx, []string{
+			"prepare", "--src-data-dir", srcDir, "--dst-data-dir", dstDir, "--synth-extmeta-rows", "10",
+		}, &out, &errBuf); err != nil {
+			t.Fatalf("prepare failed: %v\nstderr=%s", err, errBuf.String())
+		}
+		var rep prepareReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		keyBytes, err := os.ReadFile(rep.APIKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Boot real app and verify HasAdmin()==true and HTTP /admin/api/status returns 200 (not 401 SETUP_REQUIRED).
+		a, err := app.New(ctx, app.Options{
+			Host:    "127.0.0.1",
+			Port:    0,
+			DataDir: dstDir,
+			Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			StartupStagger: &app.StartupStagger{
+				WarmShelfDelay:          time.Hour,
+				FTSStartDelay:           time.Hour,
+				GalleryMaintenanceDelay: time.Hour,
+				BangumiAutoUpgradeDelay: time.Hour,
+			},
+		})
+		if err != nil {
+			t.Fatalf("app.New: %v", err)
+		}
+		errCh, err := a.Start()
+		if err != nil {
+			_ = a.Close()
+			t.Fatalf("app.Start: %v", err)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+a.ListenAddr()+"/admin/api/status", nil)
+		req.Header.Set("X-API-Key", string(keyBytes))
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			_ = a.Close()
+			t.Fatalf("GET /admin/api/status: %v", err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = a.Shutdown(shutCtx)
+		cancel()
+		_ = a.Close()
+		<-errCh
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /admin/api/status = %d, want 200 (body=%s)", res.StatusCode, string(body))
+		}
+	})
+
+	t.Run("legacy_pre_v30_db_without_users_table", func(t *testing.T) {
+		root := t.TempDir()
+		srcDir := filepath.Join(root, "src")
+		dstDir := filepath.Join(root, "dst")
+		if err := os.MkdirAll(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a minimal pre-v3.0 main DB with empty auth_admin and legacy auth_api_keys (no users table).
+		srcMain := filepath.Join(srcDir, mainDBFilename)
+		rawDB, err := sql.Open("sqlite", database.SQLiteFileURI(srcMain, "mode=rwc"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE auth_admin (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  username TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE auth_api_keys (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT
+);`); err != nil {
+			_ = rawDB.Close()
+			t.Fatal(err)
+		}
+		_ = rawDB.Close()
+
+		var out, errBuf bytes.Buffer
+		if err := run(ctx, []string{
+			"prepare", "--src-data-dir", srcDir, "--dst-data-dir", dstDir, "--synth-extmeta-rows", "10",
+		}, &out, &errBuf); err != nil {
+			t.Fatalf("prepare on pre-v3.0 DB failed: %v\nstderr=%s", err, errBuf.String())
+		}
+		var rep prepareReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		keyBytes, err := os.ReadFile(rep.APIKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify auth_admin(id=1) was seeded before full migration runs.
+		chkDB, err := openReadOnlySQLite(filepath.Join(dstDir, mainDBFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var authAdminCnt int
+		if err := chkDB.QueryRow(`SELECT COUNT(*) FROM auth_admin WHERE id = 1`).Scan(&authAdminCnt); err != nil || authAdminCnt != 1 {
+			_ = chkDB.Close()
+			t.Fatalf("auth_admin(id=1) count = %d (err=%v), want 1", authAdminCnt, err)
+		}
+		_ = chkDB.Close()
+
+		// Open with database.OpenWithOptions (runs ensureMultiUserMigration) and verify HasAdmin() == true + ValidateAPIKey passes.
+		migrated, err := database.OpenWithOptions(filepath.Join(dstDir, mainDBFilename), database.OpenOptions{FTSStartDelay: time.Hour})
+		if err != nil {
+			t.Fatalf("database.OpenWithOptions on prepared pre-v3.0 DB: %v", err)
+		}
+		defer migrated.Close()
+		hasAdmin, err := migrated.HasAdmin(ctx)
+		if err != nil || !hasAdmin {
+			t.Fatalf("HasAdmin() after pre-v3.0 prepare+migrate = (%v, %v), want (true, nil)", hasAdmin, err)
+		}
+		rec, ok, err := migrated.ValidateAPIKey(ctx, string(keyBytes))
+		if err != nil || !ok || rec.UserID != database.PrimaryAdminUserID {
+			t.Fatalf("ValidateAPIKey on pre-v3.0 prepared DB = (%+v, %v, %v), want valid admin key", rec, ok, err)
+		}
+	})
 }
