@@ -149,6 +149,11 @@ func foldMatchString(input string) string {
 			}
 			continue
 		}
+		if last == '\u3046' && (r == '\u3099' || r == '\u309B') {
+			// う/ゔ/ぅ followed by dakuten folds back to う (ゔ -> う), preventing
+			// a folding cycle when trailing dakuten survives kanaFold.
+			continue
+		}
 		if folded, handled := kanaFold(r); handled {
 			if folded == 0 {
 				continue
@@ -199,6 +204,25 @@ func NormalizeMatchKey(input string) string {
 //
 // The folding is idempotent: SearchKey(SearchKey(x)) == SearchKey(x).
 func SearchKey(input string) string {
+	res := searchKeyPass(input)
+	for i := 0; i < 4; i++ {
+		if passesCanonicalFastPath(res) {
+			break
+		}
+		canon := CanonicalizeUnicode(res)
+		if canon == res {
+			break
+		}
+		next := searchKeyPass(canon)
+		if next == res {
+			break
+		}
+		res = next
+	}
+	return res
+}
+
+func searchKeyPass(input string) string {
 	folded := foldMatchString(strings.TrimSpace(input))
 	if folded == "" {
 		return ""
@@ -223,7 +247,7 @@ func SearchKey(input string) string {
 		}
 		b.WriteRune(r)
 	}
-	return CanonicalizeUnicode(strings.TrimSpace(b.String()))
+	return strings.TrimSpace(b.String())
 }
 
 func isCJKScript(r rune) bool {
