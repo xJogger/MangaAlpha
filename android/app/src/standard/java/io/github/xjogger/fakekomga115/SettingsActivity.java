@@ -38,6 +38,7 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 import io.github.xjogger.fakekomga115.shell.StandardDiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
 import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
@@ -965,6 +966,7 @@ public final class SettingsActivity extends Activity {
         refreshWebReaderCompatHint();
         refreshEinkProbeUi();
         if (isLocal()) connectLocal();
+        else if (!updateBusy && remoteRelease == null) applyCachedRemoteUpdateIfAvailable();
         if (preferenceSession != null && !preferenceSession.current()) refreshReaderPreference(true);
         if (pendingInstallApk != null) {
             if (!pendingSystemSessionOnly) {
@@ -1005,6 +1007,35 @@ public final class SettingsActivity extends Activity {
         updateProgressText.setVisibility(View.GONE);
         String current = GitHubApkUpdater.currentVersion(this);
         updateStatusView.setText("当前版本：" + (current.isEmpty() ? "未知" : current));
+        if (!isLocal()) {
+            applyCachedRemoteUpdateIfAvailable();
+        }
+    }
+
+    private void applyCachedRemoteUpdateIfAvailable() {
+        if (isLocal() || updateBusy) return;
+        GitHubApkUpdater.Release cached = AutoUpdateChecker.getCachedAvailableRelease(this, true);
+        if (cached == null) return;
+        applyRemoteRelease(cached, GitHubApkUpdater.currentVersion(this));
+    }
+
+    private void applyRemoteRelease(GitHubApkUpdater.Release release, String installed) {
+        remoteRelease = release;
+        updateHasNew = GitHubApkUpdater.newer(release.version, installed);
+        updateLatestVersion = release.version;
+        boolean installable = updateHasNew && release.apk != null && release.checksums != null;
+        String detail = updateHasNew ? "发现新版本 " + release.version : "最新版本 " + release.version;
+        if (updateHasNew && !installable) detail += "（缺少 ARM64 APK 或校验文件）";
+        else if (installable && release.apkSize > 0) detail += " · " + formatMiB(release.apkSize);
+        updateStatusView.setText("当前版本：" + (installed.isEmpty() ? "未知" : installed) + "\n" + detail);
+        if (updateHasNew && !release.notes.isEmpty()) {
+            updateNotesView.setText(release.notes.substring(0, Math.min(600, release.notes.length())));
+            updateNotesView.setVisibility(View.VISIBLE);
+        } else {
+            updateNotesView.setVisibility(View.GONE);
+        }
+        installUpdateBtn.setText("下载并安装 " + release.version);
+        installUpdateBtn.setVisibility(installable ? View.VISIBLE : View.GONE);
     }
 
     private void checkGitHub() {
@@ -1015,27 +1046,17 @@ public final class SettingsActivity extends Activity {
         updateNotesView.setVisibility(View.GONE);
         String installed = GitHubApkUpdater.currentVersion(this);
         updateStatusView.setText("正在检查 GitHub 最新版本…");
+        final Context appCtx = getApplicationContext();
         updateExecutor.execute(() -> {
             try {
-                GitHubApkUpdater.Release release = GitHubApkUpdater.latest();
+                GitHubApkUpdater.Release release = GitHubApkUpdater.latest(
+                        GitHubApkUpdater.defaultAssetName(), installed);
+                AutoUpdateChecker.recordManualCheckResult(appCtx, release);
                 runOnUiThread(() -> {
                     if (!updateIsCurrent(sequence)) return;
                     updateBusy = false;
                     checkUpdateBtn.setEnabled(true);
-                    remoteRelease = release;
-                    updateHasNew = GitHubApkUpdater.newer(release.version, installed);
-                    updateLatestVersion = release.version;
-                    boolean installable = updateHasNew && release.apk != null && release.checksums != null;
-                    String detail = updateHasNew ? "发现新版本 " + release.version : "最新版本 " + release.version;
-                    if (updateHasNew && !installable) detail += "（缺少 ARM64 APK 或校验文件）";
-                    else if (installable && release.apkSize > 0) detail += " · " + formatMiB(release.apkSize);
-                    updateStatusView.setText("当前版本：" + installed + "\n" + detail);
-                    if (updateHasNew && !release.notes.isEmpty()) {
-                        updateNotesView.setText(release.notes.substring(0, Math.min(600, release.notes.length())));
-                        updateNotesView.setVisibility(View.VISIBLE);
-                    }
-                    installUpdateBtn.setText("下载并安装 " + release.version);
-                    installUpdateBtn.setVisibility(installable ? View.VISIBLE : View.GONE);
+                    applyRemoteRelease(release, installed);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {

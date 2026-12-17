@@ -32,8 +32,10 @@ import javax.net.ssl.X509TrustManager
  *
  * Verification chain:
  * 1. System default CA store.
- * 2. Bundled official Let's Encrypt ISRG Root X1 & X2 (trimming expired `DST Root CA X3`
- *    cross-signed tail certificates so Android 6.0 PKIX does not reject valid LE chains).
+ * 2. Bundled official root CAs: Let's Encrypt ISRG Root X1 & X2 (trimming expired
+ *    `DST Root CA X3` cross-signed tail certificates so Android 6.0 PKIX does not reject
+ *    valid LE chains) and Google Trust Services GTS Root R1 & R4 (so Android 6/7 clients
+ *    survive Cloudflare Pages CA issuer rotations between Let's Encrypt and GTS).
  * 3. Optional per-origin TOFU leaf SHA-256 pinning (ONLY when [allowTofu] is true;
  *    strictly disabled for [ServerHttp.publicHttpsClient]). INVARIANT(§6.12)
  */
@@ -92,17 +94,17 @@ class CompositeX509TrustManager internal constructor(
             e
         }
 
-        // 2. Bundled ISRG Root X1 / X2 (with expired DST Root CA X3 cross-sign tail trimmed)
-        val isrg = isrgTrustManager
-        if (isrg != null) {
+        // 2. Bundled official root CAs (ISRG Root X1/X2 + GTS Root R1/R4; trims expired DST Root CA X3 tail)
+        val bundled = isrgTrustManager
+        if (bundled != null) {
             val trimmed = trimDstCrossSignedTail(chain)
-            val isrgOk = try {
-                isrg.checkServerTrusted(trimmed, authType)
+            val bundledOk = try {
+                bundled.checkServerTrusted(trimmed, authType)
                 true
             } catch (_: CertificateException) {
                 if (trimmed !== chain) {
                     try {
-                        isrg.checkServerTrusted(chain, authType)
+                        bundled.checkServerTrusted(chain, authType)
                         true
                     } catch (_: CertificateException) {
                         false
@@ -111,7 +113,7 @@ class CompositeX509TrustManager internal constructor(
                     false
                 }
             }
-            if (isrgOk) {
+            if (bundledOk) {
                 return trimmed.toList()
             }
         }
@@ -155,7 +157,15 @@ class CompositeX509TrustManager internal constructor(
     }
 
     companion object {
-        private val ISRG_RESOURCE_NAMES = listOf("isrg_root_x1.pem", "isrg_root_x2.pem")
+        // INVARIANT(§6.12)
+        // Bundled official roots cover Let's Encrypt (ISRG X1/X2) and Google Trust Services (GTS R1/R4)
+        // for Android 6/7 TLS anti-rotation without relaxing publicHttpsClient allowTofu=false.
+        private val BUNDLED_ROOT_RESOURCE_NAMES = listOf(
+            "isrg_root_x1.pem",
+            "isrg_root_x2.pem",
+            "gts_root_r1.pem",
+            "gts_root_r4.pem",
+        )
         private val ACTIVE_TLS_ORIGIN = ThreadLocal<String?>()
 
         private val defaultHostnameVerifier: HostnameVerifier by lazy {
@@ -166,7 +176,7 @@ class CompositeX509TrustManager internal constructor(
         fun create(allowTofu: Boolean): CompositeX509TrustManager =
             CompositeX509TrustManager(
                 systemTrustManager = loadSystemTrustManager(),
-                isrgTrustManager = loadBundledIsrgTrustManager(),
+                isrgTrustManager = loadBundledRootTrustManager(),
                 allowTofu = allowTofu,
             )
 
@@ -189,10 +199,10 @@ class CompositeX509TrustManager internal constructor(
             return builder
         }
 
-        internal fun loadBundledIsrgCertificates(): List<X509Certificate> {
+        internal fun loadBundledRootCertificates(): List<X509Certificate> {
             val cf = CertificateFactory.getInstance("X.509")
-            val certs = ArrayList<X509Certificate>(2)
-            for (name in ISRG_RESOURCE_NAMES) {
+            val certs = ArrayList<X509Certificate>(BUNDLED_ROOT_RESOURCE_NAMES.size)
+            for (name in BUNDLED_ROOT_RESOURCE_NAMES) {
                 val stream = ServerHttp::class.java.getResourceAsStream(name)
                     ?: throw IllegalStateException("Missing bundled CA resource: $name")
                 stream.use { input ->
@@ -205,14 +215,20 @@ class CompositeX509TrustManager internal constructor(
             return certs
         }
 
-        internal fun loadBundledIsrgTrustManager(): X509TrustManager {
-            val certs = loadBundledIsrgCertificates()
+        internal fun loadBundledRootTrustManager(): X509TrustManager {
+            val certs = loadBundledRootCertificates()
             val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
             certs.forEachIndexed { idx, cert ->
-                keyStore.setCertificateEntry("isrg_root_$idx", cert)
+                keyStore.setCertificateEntry("bundled_root_$idx", cert)
             }
             return trustManagerFromKeyStore(keyStore)
         }
+
+        internal fun loadBundledIsrgCertificates(): List<X509Certificate> =
+            loadBundledRootCertificates()
+
+        internal fun loadBundledIsrgTrustManager(): X509TrustManager =
+            loadBundledRootTrustManager()
 
         internal fun loadSystemTrustManager(): X509TrustManager = trustManagerFromKeyStore(null)
 

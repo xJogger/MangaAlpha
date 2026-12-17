@@ -61,6 +61,7 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
 import org.json.JSONArray;
@@ -90,6 +91,8 @@ public final class MainActivity extends Activity {
     private TextView status;
     private FrameLayout frame;
     private LinearLayout viewerPane;
+    private LinearLayout updateBanner;
+    private String pendingUpdateBannerVersion;
     private ReaderService.LocalBinder service;
     private boolean bound;
     private ServerOrigin origin;
@@ -247,6 +250,11 @@ public final class MainActivity extends Activity {
         }
         refreshReaderPreference();
         replayPendingProgress(null);
+        if (mode == AppBootstrapPrefs.Mode.REMOTE) {
+            refreshAutoUpdateCheck();
+        } else {
+            clearUpdateBanner();
+        }
     }
 
     private boolean isLocal() {
@@ -275,6 +283,7 @@ public final class MainActivity extends Activity {
         einkMode = nextEink;
         configuredRemote = remote;
         retryUrl = null;
+        clearUpdateBanner();
         destroyWeb();
         ServerOrigin nextOrigin = null;
         if (mode == AppBootstrapPrefs.Mode.REMOTE) {
@@ -296,6 +305,8 @@ public final class MainActivity extends Activity {
                 showStatus("正在连接远端服务器…", false);
                 try {
                     openWeb(ServerOrigin.parse(remote), null);
+                    String cachedVersion = AutoUpdateChecker.getCachedAvailableVersion(this);
+                    if (cachedVersion != null) showUpdateBanner(cachedVersion);
                 } catch (IllegalArgumentException ignored) {
                     showStatus("服务器地址无效，请在手机端设置中修改。", false);
                 }
@@ -363,6 +374,7 @@ public final class MainActivity extends Activity {
         } else {
             show(statusPane);
         }
+        hideUpdateBannerView();
     }
 
     private void showWebViewUnavailable(ServerOrigin target) {
@@ -802,6 +814,7 @@ public final class MainActivity extends Activity {
                 syntaxErrorOverlayDismissed = false;
                 mainFramePageFinished = false;
                 mainFrameUrl = url;
+                syncUpdateBannerAttachment();
             }
 
             @Override public void doUpdateVisitedHistory(WebView current, String url, boolean isReload) {
@@ -823,6 +836,7 @@ public final class MainActivity extends Activity {
                 if (ReaderLaunchInterceptor.available() && !isWebReaderPage(url)) {
                     refreshReaderPreference();
                 }
+                syncUpdateBannerAttachment();
             }
 
             @Override public void onPageCommitVisible(WebView current, String url) {
@@ -831,6 +845,7 @@ public final class MainActivity extends Activity {
                 if (!uiScriptSyntaxError || syntaxErrorOverlayDismissed || legacyWebViewBypassed) {
                     frame.removeView(statusPane);
                 }
+                syncUpdateBannerAttachment();
             }
 
             @Override public void onPageFinished(WebView current, String url) {
@@ -841,6 +856,7 @@ public final class MainActivity extends Activity {
                     } else if (!einkMode && !isWebReaderPage(url) && !isEinkPage(url)) {
                         showLegacyWebViewGuidance(target, guard, local, detectedChromiumMajor, true);
                     }
+                    syncUpdateBannerAttachment();
                     showPickedFolder();
                     syncSystemBarsFromPage(current, url);
                     if (isAuthPage(url)) {
@@ -1323,6 +1339,139 @@ public final class MainActivity extends Activity {
     private void show(View content) {
         frame.removeAllViews();
         frame.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        syncUpdateBannerAttachment();
+    }
+
+    private void refreshAutoUpdateCheck() {
+        if (isLocal() || mode != AppBootstrapPrefs.Mode.REMOTE) {
+            clearUpdateBanner();
+            return;
+        }
+        String cachedVersion = AutoUpdateChecker.getCachedAvailableVersion(this);
+        if (cachedVersion != null) {
+            showUpdateBanner(cachedVersion);
+        } else {
+            clearUpdateBanner();
+        }
+        AutoUpdateChecker.maybeCheckInBackground(this, release -> {
+            if (isFinishing() || isDestroyed() || isLocal() || mode != AppBootstrapPrefs.Mode.REMOTE) return;
+            if (release != null && release.version != null && !release.version.isEmpty()) {
+                showUpdateBanner(release.version);
+            }
+        });
+    }
+
+    private void showUpdateBanner(String version) {
+        if (version == null || version.trim().isEmpty() || isLocal() || mode != AppBootstrapPrefs.Mode.REMOTE) {
+            clearUpdateBanner();
+            return;
+        }
+        String cleanVersion = version.trim();
+        if (cleanVersion.equals(pendingUpdateBannerVersion) && updateBanner != null) {
+            syncUpdateBannerAttachment();
+            return;
+        }
+        pendingUpdateBannerVersion = cleanVersion;
+        hideUpdateBannerView();
+        boolean mono = einkMode;
+        boolean dark = !mono && isSystemNightMode();
+        int bgColor = mono ? Color.WHITE : (dark ? 0xFF232938 : 0xFFFFFFFF);
+        int borderColor = mono ? Color.BLACK : (dark ? 0xFF3A445C : 0xFFD0D7E2);
+        int textColor = mono ? Color.BLACK : (dark ? 0xFFEEF1F7 : 0xFF141923);
+        int accentColor = mono ? Color.BLACK : (dark ? 0xFF7CB4FF : 0xFF1B5FCC);
+        int mutedColor = mono ? Color.BLACK : (dark ? 0xFF9AA4B8 : 0xFF4E5A6E);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setFocusable(false);
+        bar.setFocusableInTouchMode(false);
+        bar.setPadding(dp(12), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(mono ? 0f : dp(12));
+        bg.setStroke(Math.max(1, dp(mono ? 2 : 1)), borderColor);
+        bar.setBackground(bg);
+
+        TextView label = new TextView(this);
+        label.setText("发现新版本 " + cleanVersion);
+        label.setTextSize(13.5f);
+        label.setTypeface(null, Typeface.BOLD);
+        label.setTextColor(textColor);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        label.setFocusable(false);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        labelLp.rightMargin = dp(8);
+        bar.addView(label, labelLp);
+
+        TextView updateBtn = makeBannerAction("去更新", accentColor, true, this::openSettings);
+        bar.addView(updateBtn);
+
+        TextView dismissBtn = makeBannerAction("忽略", mutedColor, false, () -> {
+            AutoUpdateChecker.dismissVersion(this, cleanVersion);
+            clearUpdateBanner();
+        });
+        bar.addView(dismissBtn);
+
+        updateBanner = bar;
+        syncUpdateBannerAttachment();
+    }
+
+    private TextView makeBannerAction(String label, int color, boolean bold, Runnable action) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextSize(13f);
+        if (bold) btn.setTypeface(null, Typeface.BOLD);
+        btn.setTextColor(color);
+        btn.setFocusable(false);
+        btn.setFocusableInTouchMode(false);
+        btn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        btn.setOnClickListener(v -> action.run());
+        return btn;
+    }
+
+    private void syncUpdateBannerAttachment() {
+        if (frame == null) return;
+        boolean shouldShow = updateBanner != null
+                && pendingUpdateBannerVersion != null
+                && mode == AppBootstrapPrefs.Mode.REMOTE
+                && viewerPane != null
+                && viewerPane.getParent() == frame
+                && statusPane.getParent() != frame
+                && !isWebReaderPage(mainFrameUrl);
+        if (!shouldShow) {
+            hideUpdateBannerView();
+            return;
+        }
+        if (updateBanner.getParent() != frame) {
+            if (updateBanner.getParent() instanceof android.view.ViewGroup parent) {
+                parent.removeView(updateBanner);
+            }
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM);
+            int margin = dp(12);
+            lp.leftMargin = margin;
+            lp.rightMargin = margin;
+            lp.bottomMargin = margin;
+            frame.addView(updateBanner, lp);
+        }
+        updateBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void hideUpdateBannerView() {
+        if (updateBanner != null && updateBanner.getParent() instanceof android.view.ViewGroup parent) {
+            parent.removeView(updateBanner);
+        }
+    }
+
+    private void clearUpdateBanner() {
+        pendingUpdateBannerVersion = null;
+        hideUpdateBannerView();
+        updateBanner = null;
     }
 
     private boolean inside(Uri uri) {
@@ -1397,6 +1546,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        clearUpdateBanner();
         unregisterNetworkRecoveryCallback();
         bootstrap.unlisten(bootstrapListener);
         preferencesIO.shutdownNow();

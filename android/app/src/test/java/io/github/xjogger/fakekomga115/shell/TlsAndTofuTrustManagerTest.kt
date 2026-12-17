@@ -48,13 +48,45 @@ class TlsAndTofuTrustManagerTest {
     }
 
     @Test
-    fun loadsBundledIsrgRootX1AndX2WithoutContext() {
-        val certs = CompositeX509TrustManager.loadBundledIsrgCertificates()
-        assertEquals(2, certs.size)
+    fun loadsBundledIsrgAndGtsRootCertificatesWithoutContext() {
+        val certs = CompositeX509TrustManager.loadBundledRootCertificates()
+        assertEquals(4, certs.size)
         val subjects = certs.map { it.subjectX500Principal.name }
         assertTrue(subjects.any { it.contains("ISRG Root X1") })
         assertTrue(subjects.any { it.contains("ISRG Root X2") })
+        assertTrue(subjects.any { it.contains("GTS Root R1") })
+        assertTrue(subjects.any { it.contains("GTS Root R4") })
+
+        val bundledTm = CompositeX509TrustManager.loadBundledRootTrustManager()
+        assertNotNull(bundledTm)
+        val acceptedSubjects = bundledTm.acceptedIssuers.map { it.subjectX500Principal.name }
+        assertTrue(acceptedSubjects.any { it.contains("ISRG Root X1") })
+        assertTrue(acceptedSubjects.any { it.contains("ISRG Root X2") })
+        assertTrue(acceptedSubjects.any { it.contains("GTS Root R1") })
+        assertTrue(acceptedSubjects.any { it.contains("GTS Root R4") })
+        assertEquals(certs.size, CompositeX509TrustManager.loadBundledIsrgCertificates().size)
         assertNotNull(CompositeX509TrustManager.loadBundledIsrgTrustManager())
+    }
+
+    @Test
+    fun publicHttpsTrustManagerBundlesOfficialRootsAndStrictlyDisablesTofu() {
+        val publicTm = CompositeX509TrustManager.create(allowTofu = false)
+        val acceptedSubjects = publicTm.acceptedIssuers.map { it.subjectX500Principal.name }
+        assertTrue(acceptedSubjects.any { it.contains("ISRG Root X1") })
+        assertTrue(acceptedSubjects.any { it.contains("ISRG Root X2") })
+        assertTrue(acceptedSubjects.any { it.contains("GTS Root R1") })
+        assertTrue(acceptedSubjects.any { it.contains("GTS Root R4") })
+
+        val selfSigned = fakeCert("CN=malpha.cc", "CN=malpha.cc", byteArrayOf(0x21, 0x22, 0x23, 0x24))
+        val originUrl = "https://malpha.cc"
+        TofuCertStore.pin(originUrl, TofuCertStore.sha256Hex(selfSigned))
+        CompositeX509TrustManager.setActiveTlsOriginForTest(originUrl)
+
+        val err = runCatching {
+            publicTm.checkServerTrusted(arrayOf(selfSigned), "RSA", "malpha.cc")
+        }.exceptionOrNull()
+        assertNotNull("publicHttpsClient trust manager MUST reject self-signed cert even when pinned in TOFU", err)
+        assertNull(TofuCertificateUntrustedException.findInCauseChain(err))
     }
 
     @Test

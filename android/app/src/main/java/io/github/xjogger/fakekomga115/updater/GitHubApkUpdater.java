@@ -2,11 +2,13 @@ package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
+import android.os.Build;
 
 import io.github.xjogger.fakekomga115.BuildConfig;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -30,15 +32,30 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 public final class GitHubApkUpdater {
-    private static final String LATEST = "https://api.github.com/repos/xJogger/MangaAlpha/releases/latest";
+    static final String DEFAULT_MIRROR_LATEST_URL = "https://malpha.cc/releases/latest.json";
+    static final String DEFAULT_GITHUB_API_LATEST_URL = "https://api.github.com/repos/xJogger/MangaAlpha/releases/latest";
+    static final String DEFAULT_GITHUB_API_TAG_BASE_URL = "https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/";
+    static final String DEFAULT_GITHUB_WEB_LATEST_URL = "https://github.com/xJogger/MangaAlpha/releases/latest";
+    static final String RELEASE_DOWNLOAD_BASE_URL = "https://github.com/xJogger/MangaAlpha/releases/download/";
+    static final String FALLBACK_NOTES_NOTICE = "已通过官方版本通道发现新版本，完整更新日志请前往 GitHub Release 查看。";
+
     private static final String RELEASE_PATH = "/xJogger/MangaAlpha/releases/download/";
+    private static final String RELEASE_TAG_PATH_PREFIX = "/xjogger/mangaalpha/releases/tag/";
     private static final String APK = BuildConfig.UPDATER_APK_ASSET;
     private static final String SUMS = "SHA256SUMS";
+    private static final int MAX_MIRROR_JSON_BYTES = 64 * 1024;
+    private static final int MAX_GITHUB_API_JSON_BYTES = 2 * 1024 * 1024;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
     private static final Pattern VERSION = Pattern.compile("(?i)v?(\\d+)\\.(\\d+)\\.(\\d+)(-[a-z\\d.-]+)?(?:\\+[a-z\\d.-]+)?");
+    private static final Pattern OFFICIAL_TAG = Pattern.compile("(?i)^v?(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)$");
 
     private static volatile OkHttpClient downloadClient;
     private static volatile OkHttpClient testClient;
+    private static volatile String testMirrorLatestUrl;
+    private static volatile String testGitHubApiLatestUrl;
+    private static volatile String testGitHubApiTagBaseUrl;
+    private static volatile String testGitHubWebLatestUrl;
+    private static volatile boolean allowLoopbackDiscoveryForTest;
 
     public interface Progress { void update(long downloaded, long total); }
 
@@ -60,12 +77,72 @@ public final class GitHubApkUpdater {
 
     private GitHubApkUpdater() {}
 
-    static String defaultAssetName() {
+    public static String defaultAssetName() {
         return APK;
     }
 
     static void setHttpClientForTest(OkHttpClient client) {
         testClient = client;
+    }
+
+    static void setMirrorLatestUrlForTest(String url) {
+        testMirrorLatestUrl = url;
+    }
+
+    static void setGitHubApiLatestUrlForTest(String url) {
+        testGitHubApiLatestUrl = url;
+    }
+
+    static void setGitHubApiTagBaseUrlForTest(String url) {
+        testGitHubApiTagBaseUrl = url;
+    }
+
+    static void setGitHubWebLatestUrlForTest(String url) {
+        testGitHubWebLatestUrl = url;
+    }
+
+    static void setAllowLoopbackDiscoveryForTest(boolean allow) {
+        allowLoopbackDiscoveryForTest = allow;
+    }
+
+    static void resetTestHooks() {
+        testClient = null;
+        testMirrorLatestUrl = null;
+        testGitHubApiLatestUrl = null;
+        testGitHubApiTagBaseUrl = null;
+        testGitHubWebLatestUrl = null;
+        allowLoopbackDiscoveryForTest = false;
+    }
+
+    /**
+     * Zero-privacy User-Agent carrying only app version, build flavor, and Android API level.
+     * Never includes device ID, hardware model, manufacturer, or serial number. INVARIANT(§6.12)
+     */
+    static String userAgent(String installedVersion) {
+        String ver = sanitizeUaToken(installedVersion);
+        if (ver.isEmpty()) ver = sanitizeUaToken(BuildConfig.VERSION_NAME);
+        if (ver.isEmpty()) ver = "0.0.0";
+        if ((ver.startsWith("v") || ver.startsWith("V")) && ver.length() > 1 && Character.isDigit(ver.charAt(1))) {
+            ver = ver.substring(1);
+        }
+        String flavor = sanitizeUaToken(BuildConfig.FLAVOR);
+        if (flavor.isEmpty()) flavor = BuildConfig.IS_EINK_EDITION ? "eink" : "standard";
+        return "MangaAlpha-Android/" + ver + " (" + flavor + "; API " + Build.VERSION.SDK_INT + ")";
+    }
+
+    private static String sanitizeUaToken(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(trimmed.length());
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == '+' || c == '-') {
+                out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     private static OkHttpClient httpClient() {
@@ -87,6 +164,7 @@ public final class GitHubApkUpdater {
     }
 
     public static String currentVersion(Context context) {
+        if (context == null) return "";
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
             return info.versionName == null ? "" : info.versionName.trim();
@@ -96,43 +174,281 @@ public final class GitHubApkUpdater {
     }
 
     public static Release latest() throws Exception {
-        return latest(APK);
+        return latest(APK, "");
     }
 
     static Release latest(String assetName) throws Exception {
+        return latest(assetName, "");
+    }
+
+    /**
+     * Three-tier release discovery (4A strategy):
+     * - Tier 1: official read-only mirror https://malpha.cc/releases/latest.json
+     *   (0 GitHub requests when already up to date; when newer or installedVersion is empty,
+     *   enriches via GitHub /releases/tags/{tag} and falls back to github.com download URLs).
+     * - Tier 2: GitHub API /repos/xJogger/MangaAlpha/releases/latest.
+     * - Tier 3: GitHub web 302 redirect /xJogger/MangaAlpha/releases/latest.
+     * APK & SHA256SUMS downloads remain strictly locked to github.com hosts. INVARIANT(§6.12)
+     */
+    public static Release latest(String assetName, String installedVersion) throws Exception {
+        String targetAsset = (assetName == null || assetName.trim().isEmpty()) ? APK : assetName.trim();
+        String normalizedInstalled = installedVersion == null ? "" : installedVersion.trim();
+        String ua = userAgent(normalizedInstalled);
+        Exception lastFailure = null;
+
+        // Tier 1: malpha.cc read-only latest.json
+        try {
+            String tag = fetchTagFromMirror(ua);
+            if (!normalizedInstalled.isEmpty() && !newer(tag, normalizedInstalled)) {
+                return new Release(tag, "", 0L, null, null);
+            }
+            try {
+                return fetchReleaseFromGitHubApi(githubApiTagUri(tag), targetAsset, ua, tag);
+            } catch (Exception ignored) {
+                return fallbackReleaseForTag(tag, targetAsset);
+            }
+        } catch (Exception e) {
+            lastFailure = e;
+        }
+
+        // Tier 2: GitHub API /releases/latest
+        try {
+            return fetchReleaseFromGitHubApi(githubApiLatestUri(), targetAsset, ua, null);
+        } catch (Exception e) {
+            lastFailure = e;
+        }
+
+        // Tier 3: GitHub web 302 redirect /releases/latest -> /releases/tag/{tag}
+        try {
+            String tag = fetchTagFromGitHubWebRedirect(ua);
+            if (!normalizedInstalled.isEmpty() && !newer(tag, normalizedInstalled)) {
+                return new Release(tag, "", 0L, null, null);
+            }
+            return fallbackReleaseForTag(tag, targetAsset);
+        } catch (Exception e) {
+            lastFailure = e;
+        }
+
+        if (lastFailure instanceof IOException) throw lastFailure;
+        throw new IOException("无法获取最新版本信息", lastFailure);
+    }
+
+    static boolean isOfficialReleaseTag(String tag) {
+        if (tag == null) return false;
+        String trimmed = tag.trim();
+        return !trimmed.isEmpty() && OFFICIAL_TAG.matcher(trimmed).matches();
+    }
+
+    static Release releaseForTag(String tag, String notes, long apkSize, String assetName) throws IOException {
+        if (!isOfficialReleaseTag(tag)) {
+            throw new IOException("版本号无效");
+        }
+        String cleanTag = tag.trim();
+        String targetAsset = (assetName == null || assetName.trim().isEmpty()) ? APK : assetName.trim();
+        // INVARIANT(§6.12)
+        // APK and SHA256SUMS URLs are strictly pinned to github.com via releaseAsset();
+        // malpha.cc is strictly read-only version discovery and must NEVER host APK or checksums.
+        URI apk = releaseAsset(RELEASE_DOWNLOAD_BASE_URL + cleanTag + "/" + targetAsset, cleanTag, targetAsset);
+        URI checksums = releaseAsset(RELEASE_DOWNLOAD_BASE_URL + cleanTag + "/" + SUMS, cleanTag, SUMS);
+        return new Release(cleanTag, notes == null ? "" : notes, Math.max(0L, apkSize), apk, checksums);
+    }
+
+    private static Release fallbackReleaseForTag(String tag, String assetName) throws IOException {
+        return releaseForTag(tag, FALLBACK_NOTES_NOTICE, 0L, assetName);
+    }
+
+    private static URI mirrorLatestUri() throws IOException {
+        String raw = testMirrorLatestUrl;
+        String target = (raw == null || raw.trim().isEmpty()) ? DEFAULT_MIRROR_LATEST_URL : raw.trim();
+        URI uri = parseUri(target, "官方版本通道地址无效");
+        if (!isAllowedMirrorUri(uri)) {
+            throw new IOException("官方版本通道地址无效");
+        }
+        return uri;
+    }
+
+    private static URI githubApiLatestUri() throws IOException {
+        String raw = testGitHubApiLatestUrl;
+        String target = (raw == null || raw.trim().isEmpty()) ? DEFAULT_GITHUB_API_LATEST_URL : raw.trim();
+        URI uri = parseUri(target, "GitHub API 地址无效");
+        if (!isAllowedGitHubApiUri(uri)) {
+            throw new IOException("GitHub API 地址无效");
+        }
+        return uri;
+    }
+
+    private static URI githubApiTagUri(String tag) throws IOException {
+        if (!isOfficialReleaseTag(tag)) throw new IOException("版本号无效");
+        String raw = testGitHubApiTagBaseUrl;
+        String base = (raw == null || raw.trim().isEmpty()) ? DEFAULT_GITHUB_API_TAG_BASE_URL : raw.trim();
+        if (!base.endsWith("/")) base = base + "/";
+        URI uri = parseUri(base + tag.trim(), "GitHub Tag API 地址无效");
+        if (!isAllowedGitHubApiUri(uri)) {
+            throw new IOException("GitHub Tag API 地址无效");
+        }
+        return uri;
+    }
+
+    private static URI githubWebLatestUri() throws IOException {
+        String raw = testGitHubWebLatestUrl;
+        String target = (raw == null || raw.trim().isEmpty()) ? DEFAULT_GITHUB_WEB_LATEST_URL : raw.trim();
+        URI uri = parseUri(target, "GitHub 发布页地址无效");
+        if (!isAllowedGitHubWebUri(uri)) {
+            throw new IOException("GitHub 发布页地址无效");
+        }
+        return uri;
+    }
+
+    private static URI parseUri(String raw, String message) throws IOException {
+        try {
+            return URI.create(raw);
+        } catch (IllegalArgumentException e) {
+            throw new IOException(message, e);
+        }
+    }
+
+    private static String fetchTagFromMirror(String ua) throws IOException {
+        URI current = mirrorLatestUri();
+        for (int hop = 0; hop <= 3; hop++) {
+            if (!isAllowedMirrorUri(current)) {
+                throw new IOException("官方版本通道重定向无效");
+            }
+            Request req = baseRequest(current, ua)
+                    .header("Accept", "application/json")
+                    .build();
+            try (Response response = httpClient().newCall(req).execute()) {
+                int status = response.code();
+                if (status == HttpURLConnection.HTTP_OK) {
+                    ResponseBody body = response.body();
+                    if (body == null) throw new IOException("官方版本通道响应为空");
+                    String raw = ServerHttp.readText(body.byteStream(), MAX_MIRROR_JSON_BYTES);
+                    JSONObject obj = new JSONObject(raw);
+                    String tag = obj.isNull("tagName") ? "" : obj.optString("tagName", "").trim();
+                    if (tag.isEmpty() && !obj.isNull("tag_name")) {
+                        tag = obj.optString("tag_name", "").trim();
+                    }
+                    if (!isOfficialReleaseTag(tag)) {
+                        throw new IOException("官方版本通道返回的版本号无效");
+                    }
+                    return tag;
+                }
+                String location = response.header("Location");
+                if (status >= 300 && status < 400 && location != null && !location.trim().isEmpty()) {
+                    current = current.resolve(location.trim());
+                    continue;
+                }
+                throw new IOException("官方版本通道 HTTP " + status);
+            } catch (JSONException e) {
+                throw new IOException("官方版本通道响应格式无效", e);
+            }
+        }
+        throw new IOException("官方版本通道重定向过多");
+    }
+
+    private static Release fetchReleaseFromGitHubApi(URI endpoint, String assetName, String ua, String expectedTag) throws IOException {
+        if (!isAllowedGitHubApiUri(endpoint)) {
+            throw new IOException("GitHub API 地址无效");
+        }
         JSONObject info;
-        Request req = baseRequest(URI.create(LATEST))
+        Request req = baseRequest(endpoint, ua)
                 .header("Accept", "application/vnd.github+json")
                 .build();
         try (Response response = httpClient().newCall(req).execute()) {
             requireSuccess(response);
             ResponseBody body = response.body();
             if (body == null) throw new IOException("GitHub 响应为空");
-            info = new JSONObject(ServerHttp.readText(body.byteStream(), 2 * 1024 * 1024));
+            info = new JSONObject(ServerHttp.readText(body.byteStream(), MAX_GITHUB_API_JSON_BYTES));
+        } catch (JSONException e) {
+            throw new IOException("GitHub 响应格式无效", e);
         }
-        String tag = info.getString("tag_name");
-        if (!VERSION.matcher(tag).matches()) throw new IOException("GitHub 返回的版本号无效");
+        if (info.optBoolean("draft", false) || info.optBoolean("prerelease", false)) {
+            throw new IOException("GitHub 返回了非正式版本");
+        }
+        String tag = info.optString("tag_name", "").trim();
+        if (!isOfficialReleaseTag(tag)) {
+            throw new IOException("GitHub 返回的版本号无效");
+        }
+        if (expectedTag != null && !expectedTag.isEmpty() && !expectedTag.equals(tag)) {
+            throw new IOException("GitHub 返回的版本号不匹配");
+        }
         URI apk = null;
         URI checksums = null;
         long apkSize = 0;
-        JSONArray assets = info.getJSONArray("assets");
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject asset = assets.getJSONObject(i);
-            String name = asset.getString("name");
-            if (assetName.equals(name)) {
-                apk = releaseAsset(asset.getString("browser_download_url"), tag, assetName);
-                apkSize = asset.optLong("size");
-            } else if (SUMS.equals(name)) {
-                checksums = releaseAsset(asset.getString("browser_download_url"), tag, SUMS);
+        JSONArray assets = info.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject asset = assets.optJSONObject(i);
+                if (asset == null) continue;
+                String name = asset.optString("name", "");
+                String downloadUrl = asset.optString("browser_download_url", "");
+                if (assetName.equals(name)) {
+                    apk = releaseAsset(downloadUrl, tag, assetName);
+                    apkSize = Math.max(0L, asset.optLong("size", 0L));
+                } else if (SUMS.equals(name)) {
+                    checksums = releaseAsset(downloadUrl, tag, SUMS);
+                }
             }
         }
         String notes = info.isNull("body") ? "" : info.optString("body", "").trim();
         return new Release(tag, notes, apkSize, apk, checksums);
     }
 
+    private static String fetchTagFromGitHubWebRedirect(String ua) throws IOException {
+        URI current = githubWebLatestUri();
+        for (int hop = 0; hop <= 5; hop++) {
+            if (!isAllowedGitHubWebUri(current)) {
+                throw new IOException("GitHub 发布页重定向无效");
+            }
+            Request req = baseRequest(current, ua)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .build();
+            try (Response response = httpClient().newCall(req).execute()) {
+                int status = response.code();
+                if (status >= 300 && status < 400) {
+                    String location = response.header("Location");
+                    if (location == null || location.trim().isEmpty()) {
+                        throw new IOException("GitHub 发布页缺少重定向地址");
+                    }
+                    URI next = current.resolve(location.trim());
+                    if (!isAllowedGitHubWebUri(next)) {
+                        throw new IOException("GitHub 发布页重定向无效");
+                    }
+                    String tag = extractReleaseTagFromPath(next.getPath());
+                    if (tag != null) {
+                        if (!isOfficialReleaseTag(tag)) {
+                            throw new IOException("GitHub 发布页返回的版本号无效");
+                        }
+                        return tag;
+                    }
+                    current = next;
+                    continue;
+                }
+                if (status == HttpURLConnection.HTTP_OK) {
+                    String tag = extractReleaseTagFromPath(current.getPath());
+                    if (tag != null && isOfficialReleaseTag(tag)) {
+                        return tag;
+                    }
+                    throw new IOException("GitHub 发布页未解析到有效版本");
+                }
+                throw new IOException("GitHub HTTP " + status);
+            }
+        }
+        throw new IOException("GitHub 发布页重定向过多");
+    }
+
+    private static String extractReleaseTagFromPath(String path) {
+        if (path == null) return null;
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith(RELEASE_TAG_PATH_PREFIX)) return null;
+        String tag = path.substring(RELEASE_TAG_PATH_PREFIX.length()).trim();
+        if (tag.isEmpty() || tag.indexOf('/') >= 0) return null;
+        return tag;
+    }
+
     public static boolean newer(String latest, String installed) {
-        Matcher incoming = VERSION.matcher(latest);
-        Matcher current = VERSION.matcher(installed);
+        if (latest == null || installed == null) return false;
+        Matcher incoming = VERSION.matcher(latest.trim());
+        Matcher current = VERSION.matcher(installed.trim());
         if (!incoming.matches() || !current.matches()) return false;
         for (int i = 1; i <= 3; i++) {
             int comparison = new java.math.BigInteger(incoming.group(i)).compareTo(new java.math.BigInteger(current.group(i)));
@@ -146,11 +462,18 @@ public final class GitHubApkUpdater {
     }
 
     static File download(Context context, Release release, Progress progress, String assetName) throws Exception {
-        if (release.apk == null || release.checksums == null) {
+        if (release == null || release.apk == null || release.checksums == null) {
             throw new IOException("版本缺少安装包（" + assetName + "）或 SHA256SUMS");
         }
+        // INVARIANT(§6.12)
+        // Re-validate APK and SHA256SUMS URIs right before download so malpha.cc or any non-GitHub
+        // host can NEVER serve APK binaries or checksums even via externally constructed Releases.
+        URI verifiedChecksums = releaseAsset(release.checksums.toString(), release.version, SUMS);
+        URI verifiedApk = releaseAsset(release.apk.toString(), release.version, assetName);
+        String ua = userAgent(currentVersion(context));
+
         String sums;
-        try (Response checksumResponse = assetRequest(release.checksums)) {
+        try (Response checksumResponse = assetRequest(verifiedChecksums, ua)) {
             ResponseBody sumsBody = checksumResponse.body();
             if (sumsBody == null) throw new IOException("SHA256SUMS 响应为空");
             sums = ServerHttp.readText(sumsBody.byteStream(), 1024 * 1024);
@@ -174,7 +497,7 @@ public final class GitHubApkUpdater {
         boolean moved = false;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (Response response = assetRequest(release.apk)) {
+            try (Response response = assetRequest(verifiedApk, ua)) {
                 ResponseBody body = response.body();
                 if (body == null) throw new IOException("安装包响应为空");
                 long total = body.contentLength();
@@ -257,26 +580,37 @@ public final class GitHubApkUpdater {
         return expected;
     }
 
-    private static URI releaseAsset(String address, String tag, String name) throws IOException {
-        URI uri = URI.create(address);
+    static URI releaseAsset(String address, String tag, String name) throws IOException {
+        if (address == null || tag == null || name == null || !isOfficialReleaseTag(tag)
+                || name.isEmpty() || name.indexOf('/') >= 0 || name.contains("..")) {
+            throw new IOException("GitHub 资源地址无效");
+        }
+        URI uri = parseUri(address, "GitHub 资源地址无效");
+        // INVARIANT(§6.12)
+        // Strictly lock APK and SHA256SUMS entry URLs to official https://github.com release path;
+        // malpha.cc is strictly forbidden from hosting downloadable binaries or checksums.
         if (!trustedHttps(uri) || !"github.com".equalsIgnoreCase(uri.getHost())
+                || uri.getRawQuery() != null || uri.getRawFragment() != null
                 || !(RELEASE_PATH + tag + "/" + name).equals(uri.getPath())) {
             throw new IOException("GitHub 资源地址无效");
         }
         return uri;
     }
 
-    private static Response assetRequest(URI first) throws IOException {
+    private static Response assetRequest(URI first, String ua) throws IOException {
         URI current = first;
         for (int hop = 0; hop <= 5; hop++) {
             String host = current.getHost();
+            // INVARIANT(§6.12)
+            // Every redirect hop for APK and SHA256SUMS downloads must stay on official GitHub hosts;
+            // malpha.cc or third-party hosts are unconditionally rejected.
             if (!trustedHttps(current) || (!"github.com".equalsIgnoreCase(host)
                     && !"release-assets.githubusercontent.com".equalsIgnoreCase(host)
                     && !"objects.githubusercontent.com".equalsIgnoreCase(host)
                     && !"github-releases.githubusercontent.com".equalsIgnoreCase(host))) {
                 throw new IOException("GitHub 下载重定向无效");
             }
-            Response response = httpClient().newCall(baseRequest(current).build()).execute();
+            Response response = httpClient().newCall(baseRequest(current, ua).build()).execute();
             boolean keep = false;
             try {
                 int status = response.code();
@@ -296,16 +630,41 @@ public final class GitHubApkUpdater {
         throw new IOException("GitHub 下载重定向过多");
     }
 
+    private static boolean isAllowedMirrorUri(URI uri) {
+        if (uri == null || uri.getHost() == null || uri.getRawUserInfo() != null) return false;
+        if (allowLoopbackDiscoveryForTest && isLoopbackHttp(uri)) return true;
+        return trustedHttps(uri) && "malpha.cc".equalsIgnoreCase(uri.getHost());
+    }
+
+    private static boolean isAllowedGitHubApiUri(URI uri) {
+        if (uri == null || uri.getHost() == null || uri.getRawUserInfo() != null) return false;
+        if (allowLoopbackDiscoveryForTest && isLoopbackHttp(uri)) return true;
+        return trustedHttps(uri) && "api.github.com".equalsIgnoreCase(uri.getHost());
+    }
+
+    private static boolean isAllowedGitHubWebUri(URI uri) {
+        if (uri == null || uri.getHost() == null || uri.getRawUserInfo() != null) return false;
+        if (allowLoopbackDiscoveryForTest && isLoopbackHttp(uri)) return true;
+        return trustedHttps(uri) && "github.com".equalsIgnoreCase(uri.getHost());
+    }
+
+    private static boolean isLoopbackHttp(URI uri) {
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
+    }
+
     private static boolean trustedHttps(URI uri) {
         return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
                 && uri.getRawUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443);
     }
 
-    private static Request.Builder baseRequest(URI uri) {
+    private static Request.Builder baseRequest(URI uri, String ua) {
         return new Request.Builder()
                 .url(uri.toString())
                 .cacheControl(CacheControl.FORCE_NETWORK)
-                .header("User-Agent", "MangaAlpha-Android");
+                .header("User-Agent", ua);
     }
 
     private static void requireSuccess(Response response) throws IOException {

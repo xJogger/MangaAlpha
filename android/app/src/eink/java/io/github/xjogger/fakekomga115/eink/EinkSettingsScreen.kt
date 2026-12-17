@@ -45,6 +45,7 @@ import io.github.xjogger.fakekomga115.shell.EinkDeviceProbe
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker
 import io.github.xjogger.fakekomga115.updater.GitHubApkUpdater
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller
 import kotlinx.coroutines.Dispatchers
@@ -126,11 +127,24 @@ internal fun EinkSettingsScreen(
     val installedVersion = remember(appContext) {
         GitHubApkUpdater.currentVersion(appContext).ifBlank { BuildConfig.VERSION_NAME }
     }
+    val cachedRelease = remember(appContext, installedVersion) {
+        AutoUpdateChecker.getCachedAvailableRelease(appContext, true)
+    }
     var updateBusy by remember { mutableStateOf(false) }
-    var updateRelease by remember { mutableStateOf<GitHubApkUpdater.Release?>(null) }
-    var updateHasNew by remember { mutableStateOf(false) }
-    var updateStatusText by remember(installedVersion) {
-        mutableStateOf("当前版本：v${installedVersion.removePrefix("v")}（${BuildConfig.UPDATER_APK_ASSET}）")
+    var updateRelease by remember { mutableStateOf<GitHubApkUpdater.Release?>(cachedRelease) }
+    var updateHasNew by remember { mutableStateOf(cachedRelease != null) }
+    var updateStatusText by remember(installedVersion, cachedRelease) {
+        val initialText = if (cachedRelease != null) {
+            val sizePart = if (cachedRelease.apkSize > 0L) {
+                " · ${formatByteSize(cachedRelease.apkSize)}"
+            } else {
+                ""
+            }
+            "当前版本：v${installedVersion.removePrefix("v")}\n发现新版本 ${cachedRelease.version}$sizePart（自动校验 SHA256SUMS）"
+        } else {
+            "当前版本：v${installedVersion.removePrefix("v")}（${BuildConfig.UPDATER_APK_ASSET}）"
+        }
+        mutableStateOf(initialText)
     }
     var updateProgressText by remember { mutableStateOf("") }
     var showNotesDialog by remember { mutableStateOf(false) }
@@ -731,7 +745,14 @@ internal fun EinkSettingsScreen(
                                 updateStatusText = "正在从 GitHub 检查 ${BuildConfig.UPDATER_APK_ASSET} 最新版本…"
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
-                                        runCatching { GitHubApkUpdater.latest() }
+                                        runCatching {
+                                            val latest = GitHubApkUpdater.latest(
+                                                GitHubApkUpdater.defaultAssetName(),
+                                                installedVersion,
+                                            )
+                                            AutoUpdateChecker.recordManualCheckResult(appContext, latest)
+                                            latest
+                                        }
                                     }
                                     updateBusy = false
                                     result.onSuccess { latest ->
