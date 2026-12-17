@@ -541,7 +541,16 @@ def unload_while_patch_in_flight(fixture):
                 held.pop().continue_()
             except PlaywrightError:
                 pass
-            page.goto(fixture.entry("Direct", book))
+            page.unroute(f"**{path}")
+            # Firefox occasionally raises NS_ERROR_UNEXPECTED if goto() races with
+            # unwinding an aborted route from the previous document; retry once cleanly.
+            try:
+                page.goto(fixture.entry("Direct", book))
+            except PlaywrightError as exc:
+                if "NS_ERROR_UNEXPECTED" not in str(exc):
+                    raise
+                page.wait_for_timeout(100)
+                page.goto(fixture.entry("Direct", book))
             expect_page(page, 4)
             fixture.assert_saved(book, 4)
             rows = fixture.progress_rows(book)

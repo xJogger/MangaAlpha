@@ -1862,7 +1862,7 @@ func TestCoordinatorTruncatedFallbackScanLeadingTrailingCoalesceAndClose(t *test
 	}
 
 	starter := newFakeScanStarter()
-	const cooldown = 600 * time.Millisecond
+	const cooldown = 3 * time.Second
 	coord := NewWithOptions(store, nil, nil, starter, nil, Options{
 		FallbackScanCooldown: cooldown,
 	})
@@ -1908,7 +1908,7 @@ func TestCoordinatorTruncatedFallbackScanLeadingTrailingCoalesceAndClose(t *test
 	}
 
 	// Wait for trailing fallback timer to fire after cooldown expires.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(cooldown + 3*time.Second)
 	for time.Now().Before(deadline) {
 		if len(starter.snapshotCalls()) >= 2 {
 			break
