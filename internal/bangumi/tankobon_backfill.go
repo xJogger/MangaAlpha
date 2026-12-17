@@ -382,7 +382,7 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 	}
 	a := s.archive
 	a.mu.RLock()
-	db, status, hasISBN := a.db, a.status, a.hasISBNCol
+	db, status := a.db, a.status
 	a.mu.RUnlock()
 	if db == nil || !status.Ready || status.NeedsTankobonReimport {
 		return 0, nil
@@ -434,11 +434,11 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 		if len(targets) == 0 {
 			continue
 		}
-		items, err := loadArchiveBookRelations(ctx, db, hasISBN, parents, true)
+		items, err := a.loadBookRelationsBatchForDB(ctx, db, parents, true)
 		if err != nil {
 			return updatedBooks, err
 		}
-		n, matched, err := s.applyTankobonBookBatch(ctx, db, hasISBN, targets, items, completed)
+		n, matched, err := s.applyTankobonBookBatch(ctx, db, targets, items, completed)
 		if errors.Is(err, database.ErrMetadataChanged) && planRetries < 3 {
 			// A metadata-source sync can change a chain's version just after
 			// the archive import queued us. Retry this batch with a fresh plan.
@@ -489,7 +489,7 @@ WHERE settings.value<>excluded.value`, settingArchiveSyncedBooksDump, signature,
 	})
 }
 
-func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, hasISBN bool, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
+func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB, targets map[string]tankobonSeriesRow, items map[int64]SeriesBookRelations, clearCompletion bool) (int, int, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		books, err := loadTankobonBookBatch(ctx, s.store.DB(), targets)
 		if err != nil {
@@ -503,7 +503,7 @@ func (s *Service) applyTankobonBookBatch(ctx context.Context, archiveDB *sql.DB,
 				seen[id] = true
 			}
 		}
-		fixedSubjects, err := loadArchiveBookSubjects(ctx, archiveDB, hasISBN, ids)
+		fixedSubjects, err := s.archive.loadBookSubjectsBatchForDB(ctx, archiveDB, ids)
 		if err != nil {
 			return 0, 0, err
 		}

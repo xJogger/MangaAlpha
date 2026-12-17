@@ -71,10 +71,10 @@ type storedSeriesMetaRow struct {
 func (s *Service) syncOfflineMetadata(ctx context.Context, force bool) (int, error) {
 	a := s.archive
 	a.mu.RLock()
-	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
+	hasDB := a.db != nil || a.upgradingSwap
 	status := a.status
 	a.mu.RUnlock()
-	if db == nil || !status.Ready {
+	if !hasDB || !status.Ready {
 		return 0, nil
 	}
 
@@ -181,14 +181,13 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 		return 0, err
 	}
 
-	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
 	updatedSeries := 0
 	for start := 0; start < len(subjectIDs); start += 250 {
 		if err := ctx.Err(); err != nil {
 			return updatedSeries, err
 		}
 		chunk := subjectIDs[start:min(start+250, len(subjectIDs))]
-		subjects, err := loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, chunk, primaryOwners)
+		subjects, err := a.loadSubjectsBatchForSync(ctx, dumpSig, chunk)
 		if err != nil {
 			return updatedSeries, err
 		}

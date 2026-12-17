@@ -115,24 +115,10 @@ func (a *ArchiveIndex) FTSReady() bool {
 	return a.ftsDB != nil
 }
 
-// WaitFTSReady waits until any active background companion FTS build completes
-// (or ctx is canceled). Returns nil immediately if no build is running.
+// WaitFTSReady waits until any active background local upgrade and companion FTS
+// build complete (or ctx is canceled). Returns nil immediately if no build is running.
 func (a *ArchiveIndex) WaitFTSReady(ctx context.Context) error {
-	if a == nil {
-		return nil
-	}
-	a.mu.RLock()
-	doneCh := a.ftsDoneCh
-	a.mu.RUnlock()
-	if doneCh == nil {
-		return nil
-	}
-	select {
-	case <-doneCh:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return a.WaitForBackgroundTasks(ctx)
 }
 
 // BuildFTSCompanionSync synchronously builds and mounts the companion FTS DB
@@ -227,8 +213,8 @@ func (a *ArchiveIndex) syncCompanionFTSAsync(sig, dumpDigest string) {
 	a.closeDetachedFTS(oldFTS)
 
 	go func() {
-		defer a.ftsWg.Done()
 		defer close(doneCh)
+		defer a.ftsWg.Done()
 		defer cancel()
 
 		started := time.Now()
@@ -301,31 +287,11 @@ func buildFTSCompanionFile(ctx context.Context, srcDBPath, dstFTSPath, sourceSig
 	defer srcDB.Close()
 	srcDB.SetMaxOpenConns(1)
 
-	// Preload child tankobon subject IDs in a single O(R) linear scan instead of a
-	// correlated EXISTS subquery (bgm_subject_relations has no index on related_subject_id,
-	// so a correlated EXISTS degrades to O(N*R) = 100B+ comparisons on the 384MB archive!).
-	childTankobons := make(map[int64]struct{})
-	var relExists int
-	if srcDB.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists) == nil && relExists == 1 {
-		rRows, rErr := srcDB.QueryContext(ctx, `
-SELECT r.related_subject_id
-FROM bgm_subject_relations r
-JOIN bgm_subjects p ON p.id = r.subject_id
-WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
-		if rErr != nil {
-			return fmt.Errorf("preload child tankobons for companion fts: %w", rErr)
-		}
-		for rRows.Next() {
-			var cid int64
-			if rRows.Scan(&cid) == nil && cid > 0 {
-				childTankobons[cid] = struct{}{}
-			}
-		}
-		rScanErr := rRows.Err()
-		_ = rRows.Close()
-		if rScanErr != nil {
-			return rScanErr
-		}
+	// Preload child tankobon subject IDs in a single O(R) linear scan via shared helper
+	// instead of a correlated EXISTS subquery.
+	childTankobons, _, err := preloadChildTankobonIDs(ctx, srcDB)
+	if err != nil {
+		return fmt.Errorf("preload child tankobons for companion fts: %w", err)
 	}
 	const chunkQuery = `SELECT id, coalesce(is_series, 0), name, name_cn, coalesce(publisher, ''), authors_json, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
 
@@ -1208,6 +1174,8 @@ func (a *ArchiveIndex) CountLinkedTankobonsBatch(ctx context.Context, subjectIDs
 	if a == nil || len(subjectIDs) == 0 {
 		return out, nil
 	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
 	db := a.db
 	hasRel := a.hasRelationsTable

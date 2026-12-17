@@ -225,14 +225,23 @@ func loadArchiveBookSubjects(ctx context.Context, db *sql.DB, hasISBN bool, ids 
 }
 
 func (a *ArchiveIndex) bookRelations(ctx context.Context, id int64, automatic bool) (SeriesBookRelations, bool, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.db == nil || !a.hasRelationsTable {
+	if a == nil {
 		return SeriesBookRelations{}, false, nil
 	}
-	items, err := loadArchiveBookRelations(ctx, a.db, a.hasISBNCol, []int64{id}, automatic)
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	db := a.db
+	hasRel := a.hasRelationsTable
+	hasISBN := a.hasISBNCol
+	needsReimport := a.status.NeedsTankobonReimport
+	a.mu.RUnlock()
+	if db == nil || !hasRel {
+		return SeriesBookRelations{}, false, nil
+	}
+	items, err := loadArchiveBookRelations(ctx, db, hasISBN, []int64{id}, automatic)
 	relations := items[id]
-	return relations, relations.Parent.SubjectID > 0 && !a.status.NeedsTankobonReimport, err
+	return relations, relations.Parent.SubjectID > 0 && !needsReimport, err
 }
 
 func (s *Service) OfflineBookRelations(ctx context.Context, id int64) (SeriesBookRelations, error) {
@@ -241,10 +250,17 @@ func (s *Service) OfflineBookRelations(ctx context.Context, id int64) (SeriesBoo
 }
 
 func (a *ArchiveIndex) bookSubject(ctx context.Context, id int64) (TankobonSubject, error) {
+	if a == nil {
+		return TankobonSubject{}, sql.ErrNoRows
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.db != nil {
-		rows, err := loadArchiveBookSubjects(ctx, a.db, a.hasISBNCol, []int64{id})
+	db := a.db
+	hasISBN := a.hasISBNCol
+	a.mu.RUnlock()
+	if db != nil {
+		rows, err := loadArchiveBookSubjects(ctx, db, hasISBN, []int64{id})
 		if err != nil {
 			return TankobonSubject{}, err
 		}
@@ -416,12 +432,19 @@ func (s *Service) liveBookRelations(ctx context.Context, parentID int64, local S
 }
 
 func (a *ArchiveIndex) bookSubjects(ctx context.Context, ids []int64) (map[int64]TankobonSubject, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.db == nil {
+	if a == nil {
 		return nil, nil
 	}
-	return loadArchiveBookSubjects(ctx, a.db, a.hasISBNCol, ids)
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	db := a.db
+	hasISBN := a.hasISBNCol
+	a.mu.RUnlock()
+	if db == nil {
+		return nil, nil
+	}
+	return loadArchiveBookSubjects(ctx, db, hasISBN, ids)
 }
 
 func enrichLiveRelation(item, offline TankobonSubject) TankobonSubject {

@@ -74,6 +74,11 @@ func TestArchiveIndexSQLiteSpecialPath(t *testing.T) {
 	if err != nil || !found || subject.Name != "SLAM DUNK" {
 		t.Fatalf("subject = %+v, found = %v, err = %v", subject, found, err)
 	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	if err := reopened.WaitForBackgroundTasks(waitCtx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks: %v", err)
+	}
 	var schemaVersion string
 	err = reopened.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='terms_schema_version'").Scan(&schemaVersion)
 	if err != nil || schemaVersion != currentTermsSchemaVersion {
@@ -132,6 +137,9 @@ DELETE FROM meta WHERE key='subject_count';
 UPDATE meta SET value='-1' WHERE key='tankobon_relation_count';`)
 	legacy := open()
 	check(legacy, 5, 1)
+	if err := legacy.WaitForBackgroundTasks(ctx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks(legacy): %v", err)
+	}
 	metadata(legacy, archiveSubjectCountKey, 5)
 	metadata(legacy, archiveTankobonCountKey, 1)
 	if err := legacy.Close(); err != nil {
@@ -155,6 +163,10 @@ WHEN NEW.key IN ('subject_count','tankobon_relation_count')
 BEGIN SELECT RAISE(ABORT, 'fixture prevents count backfill'); END;`)
 	fallback := open()
 	check(fallback, 5, 1)
+	if err := fallback.WaitForBackgroundTasks(ctx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks(fallback): %v", err)
+	}
+	check(fallback, 5, 1)
 	if err := fallback.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +175,10 @@ BEGIN SELECT RAISE(ABORT, 'fixture prevents count backfill'); END;`)
 DROP TRIGGER fixture_readonly_counts;
 DROP TABLE bgm_subject_relations;`)
 	upgraded := open()
+	check(upgraded, 5, 0)
+	if err := upgraded.WaitForBackgroundTasks(ctx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks(upgraded): %v", err)
+	}
 	check(upgraded, 5, 0)
 	metadata(upgraded, archiveSubjectCountKey, 5)
 	metadata(upgraded, archiveTankobonCountKey, 0)
@@ -666,6 +682,16 @@ INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES
 	}
 	defer idx.Close()
 
+	if !idx.Ready() {
+		t.Fatal("expected archive index immediately ready while v5->v6 upgrade runs asynchronously")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+		t.Fatalf("WaitForBackgroundTasks: %v", err)
+	}
+
 	// 1. Verify schema bumped to "6".
 	var ver string
 	if err := idx.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&ver); err != nil || ver != "6" {
@@ -709,15 +735,543 @@ INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES
 	}
 
 	// 5. Companion FTS builds with |t6| signature.
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := idx.WaitFTSReady(waitCtx); err != nil {
-		t.Fatalf("WaitFTSReady: %v", err)
-	}
 	idx.mu.RLock()
 	ftsSig := idx.ftsSig
 	idx.mu.RUnlock()
 	if !strings.Contains(ftsSig, "|t6|") {
 		t.Fatalf("companion FTS signature = %q, want substring |t6|", ftsSig)
 	}
+}
+
+func seedV5ArchiveWithRelationsFixture(t *testing.T, dbPath string, extraPairs int) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	totalSubjects := 6 + extraPairs*2
+	totalTankobons := 2 + extraPairs
+	_, err = db.ExecContext(ctx, `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key,value) VALUES
+  ('terms_schema_version','5'),
+  ('import_format_version','6'),
+  ('dump_name','v5-async-fixture.zip'),
+  ('dump_digest','sha256:2222222222222222222222222222222222222222222222222222222222222222'),
+  ('imported_at','2026-01-01T00:00:00Z'),
+  ('subject_count',?),
+  ('tankobon_relation_count',?);
+CREATE TABLE bgm_subjects (
+  id INTEGER PRIMARY KEY, platform INTEGER NOT NULL, is_series INTEGER NOT NULL,
+  is_nsfw INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, name_cn TEXT NOT NULL,
+  summary TEXT NOT NULL, publisher TEXT NOT NULL, status TEXT NOT NULL,
+  release_date TEXT NOT NULL, total_volumes INTEGER, total_episodes INTEGER,
+  score REAL, rank INTEGER NOT NULL, genres_json TEXT NOT NULL, tags_json TEXT NOT NULL,
+  authors_json TEXT NOT NULL, aliases_json TEXT NOT NULL, isbn TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE bgm_terms (
+  term_key TEXT NOT NULL, subject_id INTEGER NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (term_key, subject_id)
+);
+CREATE INDEX idx_bgm_terms_key ON bgm_terms(term_key);
+CREATE TABLE bgm_subject_relations (
+  subject_id INTEGER NOT NULL, relation_type INTEGER NOT NULL,
+  related_subject_id INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (subject_id, relation_type, related_subject_id)
+);
+CREATE INDEX idx_bgm_subject_relations_src
+  ON bgm_subject_relations(subject_id, relation_type, sort_order);
+`, totalSubjects, totalTankobons)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	insSubj, err := tx.PrepareContext(ctx, `
+INSERT INTO bgm_subjects(id,platform,is_series,is_nsfw,name,name_cn,summary,publisher,status,release_date,rank,genres_json,tags_json,authors_json,aliases_json,isbn)
+VALUES(?,1001,?,0,?,?,?,?, 'ONGOING','2024-01-01',0,'[]','[]','[]',?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insSubj.Close()
+
+	baseRows := []struct {
+		id       int64
+		isSeries int
+		name     string
+		nameCN   string
+		summary  string
+		aliases  string
+		isbn     string
+	}{
+		{1001, 1, "青空物语", "青空物语", "干净系列简介", "[]", ""},
+		{1002, 1, "ホ\u3099シノカ\u3099クエン", "星野学园", "NFD浊点系列简介", "[]", ""},
+		{1003, 1, "ｱｵｿﾞﾗ学園", "苍穹学园", "半角片假名系列简介", "[]", ""},
+		{1004, 1, "星辰物语", "星辰物语", "康熙部首别名系列简介", `[{"label":"别名","title":"⼀番星物语"}]`, ""},
+		// Child tankobons of 1001; 1011 deliberately includes NFD characters to prove
+		// child tankobons are NEVER indexed into bgm_terms during v5->v6 upgrade!
+		{1011, 0, "ホ\u3099シノ単行本1", "青空物语 (1)", "第一卷简介", "[]", "978-4-00-001011-1"},
+		{1012, 0, "青空物语 (2)", "青空物语 (2)", "第二卷简介", "[]", "978-4-00-001012-8"},
+	}
+	for _, r := range baseRows {
+		if _, err := insSubj.ExecContext(ctx, r.id, r.isSeries, r.name, r.nameCN, r.summary, "测试出版社", r.aliases, r.isbn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO bgm_subject_relations(subject_id,relation_type,related_subject_id,sort_order) VALUES
+  (1001, 1003, 1011, 1),
+  (1001, 1003, 1012, 2);
+INSERT INTO bgm_terms(term_key,subject_id,is_primary) VALUES
+  ('青空物语', 1001, 1),
+  ('__v5_clean_sentinel__', 1001, 0),
+  ('stale_nfd_key', 1002, 1),
+  ('stale_hw_key', 1003, 1),
+  ('stale_kangxi_key', 1004, 0);`); err != nil {
+		t.Fatal(err)
+	}
+
+	insTerm, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO bgm_terms(term_key,subject_id,is_primary) VALUES(?,?,1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insTerm.Close()
+	insRel, err := tx.PrepareContext(ctx, `INSERT INTO bgm_subject_relations(subject_id,relation_type,related_subject_id,sort_order) VALUES(?,1003,?,1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insRel.Close()
+
+	for i := 0; i < extraPairs; i++ {
+		sid := int64(20000 + i*2)
+		cid := sid + 1
+		sName := "合成系列" + string(rune('A'+(i%26))) + "_" + strings.Repeat("甲", 1) + "_" + time.Unix(int64(i), 0).UTC().Format("150405")
+		if _, err := insSubj.ExecContext(ctx, sid, 1, sName, sName, "简介", "出版社", "[]", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := insSubj.ExecContext(ctx, cid, 0, sName+" (1)", sName+" (1)", "卷简介", "出版社", "[]", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := insTerm.ExecContext(ctx, NormalizeMatchKey(sName), sid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := insRel.ExecContext(ctx, sid, cid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewArchiveIndexStartupNonBlockingAndAsyncUpgrade(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("v5_async_upgrade_concurrent_reads_and_integrity", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 200)
+
+		start := time.Now()
+		idx, err := NewArchiveIndex(dir, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("NewArchiveIndex: %v", err)
+		}
+		defer idx.Close()
+
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("NewArchiveIndex blocked startup for %v (want < 100ms)", elapsed)
+		}
+		if st := idx.Status(); !st.Ready || !idx.Ready() {
+			t.Fatalf("expected index immediately ready on startup: status=%+v ready=%v", st, idx.Ready())
+		}
+
+		// Hammer all read methods concurrently under -race while Phase 1 scan,
+		// Phase 2 exclusive hot-swap, and companion FTS build run in the background.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 40; i++ {
+					if !idx.Ready() {
+						errCh <- errors.New("idx.Ready() flickered to false during async upgrade")
+						return
+					}
+					if hits, err := idx.Search(ctx, ParseSeriesName("青空物语"), false, 5); err != nil || len(hits) == 0 || hits[0].ID != 1001 {
+						errCh <- errors.New("concurrent Search(青空物语) failed during async upgrade")
+						return
+					}
+					if cand, ok, err := idx.SubjectByID(ctx, 1001); err != nil || !ok || cand.Name != "青空物语" {
+						errCh <- errors.New("concurrent SubjectByID(1001) failed during async upgrade")
+						return
+					}
+					if sum, ok, err := idx.SummaryByID(ctx, 1001); err != nil || !ok || sum != "干净系列简介" {
+						errCh <- errors.New("concurrent SummaryByID(1001) failed during async upgrade")
+						return
+					}
+					if vols, ok, err := idx.Tankobons(ctx, 1001); err != nil || !ok || len(vols) != 2 {
+						errCh <- errors.New("concurrent Tankobons(1001) failed during async upgrade")
+						return
+					}
+					if cnts, err := idx.CountLinkedTankobonsBatch(ctx, []int64{1001}); err != nil || cnts[1001] != 2 {
+						errCh <- errors.New("concurrent CountLinkedTankobonsBatch(1001) failed during async upgrade")
+						return
+					}
+					if rels, ok, err := idx.bookRelations(ctx, 1001, true); err != nil || !ok || len(rels.Tankobons) != 2 {
+						errCh <- errors.New("concurrent bookRelations(1001) failed during async upgrade")
+						return
+					}
+					_ = idx.Status()
+				}
+			}()
+		}
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelWait()
+		if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+			t.Fatalf("WaitForBackgroundTasks: %v", err)
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatalf("concurrent read failure during async upgrade: %v", e)
+		}
+
+		// Verify post-upgrade schema version, reverse covering index, incremental sentinel,
+		// repaired Unicode search, child tankobon exclusion, and PRAGMA quick_check.
+		roDB, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "mode=ro&_pragma=query_only(1)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer roDB.Close()
+
+		var ver string
+		if err := roDB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&ver); err != nil || ver != "6" {
+			t.Fatalf("terms_schema_version = %q err=%v, want 6", ver, err)
+		}
+		var revIdxCount int
+		if err := roDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_bgm_subject_relations_rel'`).Scan(&revIdxCount); err != nil || revIdxCount != 1 {
+			t.Fatalf("idx_bgm_subject_relations_rel count = %d err=%v, want 1", revIdxCount, err)
+		}
+		var sentinelCount int
+		if err := roDB.QueryRowContext(ctx, `SELECT count(*) FROM bgm_terms WHERE subject_id=1001 AND term_key='__v5_clean_sentinel__'`).Scan(&sentinelCount); err != nil || sentinelCount != 1 {
+			t.Fatalf("clean sentinel count = %d err=%v, want 1", sentinelCount, err)
+		}
+		for _, childID := range []int64{1011, 1012} {
+			var childTerms int
+			if err := roDB.QueryRowContext(ctx, `SELECT count(*) FROM bgm_terms WHERE subject_id=?`, childID).Scan(&childTerms); err != nil || childTerms != 0 {
+				t.Fatalf("child tankobon %d leaked into bgm_terms: count=%d err=%v", childID, childTerms, err)
+			}
+		}
+		var quickCheck string
+		if err := roDB.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&quickCheck); err != nil || quickCheck != "ok" {
+			t.Fatalf("PRAGMA quick_check = %q err=%v, want ok", quickCheck, err)
+		}
+
+		// Search repaired NFD / halfwidth / Kangxi subjects via public Search API.
+		for _, want := range []struct {
+			query string
+			id    int64
+		}{
+			{"ボシノガクエン", 1002},
+			{"アオゾラ学園", 1003},
+			{"一番星物语", 1004},
+		} {
+			hits, err := idx.Search(ctx, ParseSeriesName(want.query), false, 5)
+			if err != nil || len(hits) == 0 || hits[0].ID != want.id {
+				t.Fatalf("Search(%q) = %+v err=%v, want top ID %d", want.query, hits, err, want.id)
+			}
+		}
+
+		if !idx.FTSReady() {
+			t.Fatal("expected companion FTS ready after WaitForBackgroundTasks")
+		}
+	})
+
+	t.Run("v6_missing_reverse_index_async_backfill", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 10)
+		editLocalArchive(t, dir, `UPDATE meta SET value='6' WHERE key='terms_schema_version'`)
+
+		start := time.Now()
+		idx, err := NewArchiveIndex(dir, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("NewArchiveIndex blocked for %v", elapsed)
+		}
+		if !idx.Ready() {
+			t.Fatal("expected index ready immediately")
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+			t.Fatalf("WaitForBackgroundTasks: %v", err)
+		}
+		var revIdxCount int
+		if err := idx.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_bgm_subject_relations_rel'`).Scan(&revIdxCount); err != nil || revIdxCount != 1 {
+			t.Fatalf("v6 reverse index backfill failed: count=%d err=%v", revIdxCount, err)
+		}
+	})
+
+	t.Run("readonly_file_graceful_degradation", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 10)
+		if err := os.Chmod(dbPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+		start := time.Now()
+		idx, err := NewArchiveIndex(dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("NewArchiveIndex on readonly db: %v", err)
+		}
+		defer idx.Close()
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("NewArchiveIndex on readonly db took %v", elapsed)
+		}
+		if !idx.Ready() || !idx.Status().Ready {
+			t.Fatalf("expected readonly archive ready immediately: ready=%v status=%+v", idx.Ready(), idx.Status())
+		}
+
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := idx.WaitForBackgroundTasks(waitCtx); err != nil {
+			t.Fatalf("WaitForBackgroundTasks on readonly db: %v", err)
+		}
+
+		// After failed write degradation, a.db MUST be remounted and fully queryable!
+		if !idx.Ready() {
+			t.Fatal("readonly archive lost Ready() after failed background upgrade")
+		}
+		if hits, err := idx.Search(ctx, ParseSeriesName("青空物语"), false, 5); err != nil || len(hits) == 0 || hits[0].ID != 1001 {
+			t.Fatalf("readonly Search(青空物语) = %+v err=%v", hits, err)
+		}
+		if cand, ok, err := idx.SubjectByID(ctx, 1001); err != nil || !ok || cand.Name != "青空物语" {
+			t.Fatalf("readonly SubjectByID(1001) = %+v ok=%v err=%v", cand, ok, err)
+		}
+		if sum, ok, err := idx.SummaryByID(ctx, 1001); err != nil || !ok || sum != "干净系列简介" {
+			t.Fatalf("readonly SummaryByID(1001) = %q ok=%v err=%v", sum, ok, err)
+		}
+		if vols, ok, err := idx.Tankobons(ctx, 1001); err != nil || !ok || len(vols) != 2 {
+			t.Fatalf("readonly Tankobons(1001) = %+v ok=%v err=%v", vols, ok, err)
+		}
+	})
+
+	t.Run("explain_query_plan_zero_correlated_and_index_hits", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 50)
+
+		explain := func(t *testing.T, db *sql.DB, label, query string, args ...any) string {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN [%s]: %v", label, err)
+			}
+			defer rows.Close()
+			var lines []string
+			for rows.Next() {
+				var id, parent, notUsed int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+					t.Fatal(err)
+				}
+				lines = append(lines, detail)
+			}
+			plan := strings.Join(lines, " | ")
+			if strings.Contains(strings.ToUpper(plan), "CORRELATED") {
+				t.Fatalf("[%s] query plan contains CORRELATED subquery: %s", label, plan)
+			}
+			return plan
+		}
+
+		const preloadSQL = `
+SELECT r.related_subject_id
+FROM bgm_subject_relations r
+JOIN bgm_subjects p ON p.id = r.subject_id
+WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`
+
+		// 1. Before reverse covering index exists (v5 DB during Phase 1): zero CORRELATED!
+		db, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		beforePlan := explain(t, db, "preloadChildTankobonIDs_pre_index", preloadSQL)
+		t.Logf("EXPLAIN preloadChildTankobonIDs (pre-index): %s", beforePlan)
+
+		// 2. Create reverse covering index and verify covering index hit + zero CORRELATED.
+		if _, err := db.ExecContext(ctx, createRelReverseIndexSQL); err != nil {
+			t.Fatal(err)
+		}
+		afterPlan := explain(t, db, "preloadChildTankobonIDs_post_index", preloadSQL)
+		t.Logf("EXPLAIN preloadChildTankobonIDs (post-index): %s", afterPlan)
+		if !strings.Contains(afterPlan, "idx_bgm_subject_relations_rel") {
+			t.Fatalf("preloadChildTankobonIDs post-index plan did not hit idx_bgm_subject_relations_rel: %s", afterPlan)
+		}
+
+		// 3. Scan subjects query & incremental _repair_ids delete query.
+		scanPlan := explain(t, db, "scanTermSources", `SELECT id, coalesce(is_series, 0), name, name_cn, aliases_json FROM bgm_subjects`)
+		t.Logf("EXPLAIN scanTermSources: %s", scanPlan)
+
+		if _, err := db.ExecContext(ctx, `CREATE TEMP TABLE _repair_ids(id INTEGER PRIMARY KEY); INSERT INTO _repair_ids(id) VALUES(1002);`); err != nil {
+			t.Fatal(err)
+		}
+		delPlan := explain(t, db, "incremental_delete_repair_ids", `DELETE FROM bgm_terms WHERE subject_id IN (SELECT id FROM _repair_ids)`)
+		t.Logf("EXPLAIN incremental_delete_repair_ids: %s", delPlan)
+
+		// 4. Sibling relation & terms queries.
+		relFwdPlan := explain(t, db, "loadArchiveRelatedRows", `
+SELECT r.subject_id, r.relation_type, s.id, coalesce(s.name,''), coalesce(s.name_cn,''),
+ coalesce(s.release_date,''), coalesce(s.summary,''), coalesce(s.isbn,''),
+ r.sort_order, coalesce(s.is_nsfw,0), coalesce(s.is_series,0)
+FROM bgm_subject_relations r JOIN bgm_subjects s ON s.id=r.related_subject_id
+WHERE r.subject_id IN (?) AND r.relation_type IN (?)
+ORDER BY r.subject_id,r.sort_order,r.related_subject_id,r.relation_type`, 1001, 1003)
+		t.Logf("EXPLAIN loadArchiveRelatedRows: %s", relFwdPlan)
+		if !strings.Contains(relFwdPlan, "SEARCH r USING") {
+			t.Fatalf("loadArchiveRelatedRows did not use index search on r: %s", relFwdPlan)
+		}
+
+		cntTankPlan := explain(t, db, "CountLinkedTankobonsBatch", `
+SELECT r.subject_id, coalesce(c.name,''), coalesce(c.name_cn,'')
+FROM bgm_subject_relations r
+JOIN bgm_subjects c ON c.id = r.related_subject_id
+WHERE r.relation_type = ? AND r.subject_id IN (?)`, 1003, 1001)
+		t.Logf("EXPLAIN CountLinkedTankobonsBatch: %s", cntTankPlan)
+		if !strings.Contains(cntTankPlan, "SEARCH r USING") {
+			t.Fatalf("CountLinkedTankobonsBatch did not use index search on r: %s", cntTankPlan)
+		}
+
+		termsExactPlan := explain(t, db, "bgm_terms_exact", `SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key IN (?) LIMIT 120`, "青空物语")
+		t.Logf("EXPLAIN bgm_terms_exact: %s", termsExactPlan)
+		if !strings.Contains(termsExactPlan, "SEARCH bgm_terms USING") {
+			t.Fatalf("bgm_terms exact lookup missed index: %s", termsExactPlan)
+		}
+
+		termsPrefixPlan := explain(t, db, "bgm_terms_prefix", `SELECT DISTINCT subject_id FROM bgm_terms WHERE term_key>=? AND term_key<? LIMIT 60`, "青空", "青空\uffff")
+		t.Logf("EXPLAIN bgm_terms_prefix: %s", termsPrefixPlan)
+		if !strings.Contains(termsPrefixPlan, "SEARCH bgm_terms USING") {
+			t.Fatalf("bgm_terms prefix lookup missed index: %s", termsPrefixPlan)
+		}
+
+		// 5. Companion FTS bgm_extra_terms & bgm_author_works query plans.
+		ftsPath := filepath.Join(dir, ftsCompanionFilename)
+		if err := BuildFTSCompanionStandalone(ctx, dbPath, ftsPath); err != nil {
+			t.Fatalf("BuildFTSCompanionStandalone: %v", err)
+		}
+		ftsDB, err := sql.Open("sqlite", database.SQLiteFileURI(ftsPath, "mode=ro&_pragma=query_only(1)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ftsDB.Close()
+
+		extraExactPlan := explain(t, ftsDB, "bgm_extra_terms_exact", `SELECT subject_id, MIN(is_weak) FROM bgm_extra_terms WHERE term_key IN (?) GROUP BY subject_id LIMIT 80`, "青空物语")
+		t.Logf("EXPLAIN bgm_extra_terms_exact: %s", extraExactPlan)
+		if !strings.Contains(extraExactPlan, "SEARCH bgm_extra_terms USING") {
+			t.Fatalf("bgm_extra_terms exact lookup missed index: %s", extraExactPlan)
+		}
+
+		extraPrefixPlan := explain(t, ftsDB, "bgm_extra_terms_prefix", `SELECT DISTINCT subject_id FROM bgm_extra_terms WHERE term_key>=? AND term_key<? LIMIT 40`, "青空", "青空\uffff")
+		t.Logf("EXPLAIN bgm_extra_terms_prefix: %s", extraPrefixPlan)
+		if !strings.Contains(extraPrefixPlan, "SEARCH bgm_extra_terms USING") {
+			t.Fatalf("bgm_extra_terms prefix lookup missed index: %s", extraPrefixPlan)
+		}
+
+		authorPlan := explain(t, ftsDB, "bgm_author_works_exact", `SELECT DISTINCT subject_id FROM bgm_author_works WHERE author_key IN (?) LIMIT ?`, "作者甲", 120)
+		t.Logf("EXPLAIN bgm_author_works_exact: %s", authorPlan)
+		if !strings.Contains(authorPlan, "SEARCH bgm_author_works USING") {
+			t.Fatalf("bgm_author_works lookup missed index: %s", authorPlan)
+		}
+	})
+
+	t.Run("close_and_online_update_cancel_async_upgrade_no_deadlock", func(t *testing.T) {
+		// 1. Immediate Close() during active async upgrade must never deadlock or race.
+		for i := 0; i < 5; i++ {
+			dir := t.TempDir()
+			seedV5ArchiveWithRelationsFixture(t, filepath.Join(dir, "bangumi-archive.db"), 100)
+			idx, err := NewArchiveIndex(dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- idx.Close()
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Close iteration %d: %v", i, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Close iteration %d deadlocked waiting for async upgrade", i)
+			}
+		}
+
+		// 2. runOnlineUpdate started immediately on a v5 archive must cancel/drain local
+		// upgrade without deadlocking and cleanly swap in the new archive.
+		dir := t.TempDir()
+		seedV5ArchiveWithRelationsFixture(t, filepath.Join(dir, "bangumi-archive.db"), 100)
+		dumpPath := filepath.Join(dir, "fresh.zip")
+		writeSyntheticBangumiZip(t, dumpPath)
+		dumpBytes, err := os.ReadFile(dumpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(dumpBytes)
+		validDigest := "sha256:" + hex.EncodeToString(sum[:])
+
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		mockClient := &http.Client{Transport: matchingTransport(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			if strings.HasSuffix(r.URL.Path, "latest.json") {
+				_ = json.NewEncoder(w).Encode(latestDumpMeta{
+					Name:               "fresh-v6.zip",
+					BrowserDownloadURL: "https://archive.example.test/fresh-v6.zip",
+					CreatedAt:          "2026-06-01T00:00:00Z",
+					Digest:             validDigest,
+					Size:               int64(len(dumpBytes)),
+				})
+				return w.Result(), nil
+			}
+			_, _ = w.Write(dumpBytes)
+			return w.Result(), nil
+		})}
+
+		updCtx, _, err := idx.beginOnlineUpdate(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := idx.runOnlineUpdate(updCtx, true, "https://archive.example.test/latest.json", mockClient); err != nil {
+			t.Fatalf("runOnlineUpdate during v5 async upgrade: %v", err)
+		}
+		if st := idx.Status(); !st.Ready || st.DumpName != "fresh-v6.zip" {
+			t.Fatalf("post-update status = %+v, want ready fresh-v6.zip", st)
+		}
+	})
 }

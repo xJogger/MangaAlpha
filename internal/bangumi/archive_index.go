@@ -185,7 +185,7 @@ type ArchiveIndex struct {
 	proxyRaw   string
 
 	mu                       sync.RWMutex
-	ftsReadMu                sync.RWMutex // guards in-flight companion ftsDB reads against premature Close() during hot-swap/close
+	ftsReadMu                sync.RWMutex // guards in-flight db/ftsDB reads against premature Close() during hot-swap/upgrade/close (ALWAYS outer to mu)
 	db                       *sql.DB
 	ftsDB                    *sql.DB
 	ftsSig                   string
@@ -193,6 +193,10 @@ type ArchiveIndex struct {
 	ftsCancel                context.CancelFunc
 	ftsDoneCh                chan struct{}
 	ftsWg                    sync.WaitGroup
+	upgradeCancel            context.CancelFunc
+	upgradeDoneCh            chan struct{}
+	upgradeWg                sync.WaitGroup
+	upgradingSwap            bool
 	updateWg                 sync.WaitGroup
 	closed                   bool
 	hasRelationsTable        bool
@@ -224,7 +228,7 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 		logger:     logger,
 	}
 	cleanupStaleFTSTempFiles(dir)
-	idx.openExistingIfPresent()
+	idx.mountAndScheduleUpgradeIfNeeded()
 	return idx, nil
 }
 
@@ -288,18 +292,28 @@ func (a *ArchiveIndex) Close() error {
 	a.mu.Lock()
 	a.closed = true
 	a.ftsBuildGen++
-	if a.cancel != nil {
-		a.cancel()
-	}
-	if a.ftsCancel != nil {
-		a.ftsCancel()
-		a.ftsCancel = nil
-	}
+	cancelUpdate := a.cancel
+	cancelUpgrade := a.upgradeCancel
+	a.upgradeCancel = nil
+	cancelFTS := a.ftsCancel
+	a.ftsCancel = nil
 	a.mu.Unlock()
 
+	if cancelUpdate != nil {
+		cancelUpdate()
+	}
+	if cancelUpgrade != nil {
+		cancelUpgrade()
+	}
+	if cancelFTS != nil {
+		cancelFTS()
+	}
+
+	a.upgradeWg.Wait()
 	a.updateWg.Wait()
 	a.ftsWg.Wait()
 
+	a.ftsReadMu.Lock()
 	a.mu.Lock()
 	db := a.db
 	a.db = nil
@@ -309,6 +323,7 @@ func (a *ArchiveIndex) Close() error {
 	a.ftsDB = nil
 	a.ftsSig = ""
 	a.mu.Unlock()
+	a.ftsReadMu.Unlock()
 
 	a.clientMu.RLock()
 	client := a.httpClient
@@ -316,11 +331,63 @@ func (a *ArchiveIndex) Close() error {
 	if client != nil {
 		client.CloseIdleConnections()
 	}
-	a.closeDetachedFTS(ftsDB)
+	if ftsDB != nil {
+		_ = ftsDB.Close()
+	}
 	if db != nil {
 		return db.Close()
 	}
 	return nil
+}
+
+// WaitForBackgroundTasks waits until any active background local schema upgrade
+// and companion FTS build have completed (or ctx is canceled). Returns nil
+// immediately when no background tasks are active.
+func (a *ArchiveIndex) WaitForBackgroundTasks(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	for {
+		a.mu.RLock()
+		upCh := a.upgradeDoneCh
+		ftsCh := a.ftsDoneCh
+		a.mu.RUnlock()
+
+		if upCh != nil {
+			select {
+			case <-upCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if ftsCh != nil {
+			select {
+			case <-ftsCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		// Re-check in case a completed local upgrade scheduled a companion FTS build.
+		a.mu.RLock()
+		nextUp := a.upgradeDoneCh
+		nextFTS := a.ftsDoneCh
+		a.mu.RUnlock()
+		if nextUp == upCh && nextFTS == ftsCh {
+			return nil
+		}
+	}
+}
+
+func (a *ArchiveIndex) cancelAndWaitLocalUpgrade() {
+	a.mu.Lock()
+	cancel := a.upgradeCancel
+	a.upgradeCancel = nil
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.upgradeWg.Wait()
 }
 
 func (a *ArchiveIndex) Status() ArchiveStatus {
@@ -346,7 +413,7 @@ func (a *ArchiveIndex) NeedsLegacyFormatUpgrade() (bool, string) {
 func (a *ArchiveIndex) Ready() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.status.Ready && a.db != nil
+	return a.status.Ready && !a.closed && (a.db != nil || a.upgradingSwap)
 }
 
 func (a *ArchiveIndex) StartOnlineUpdate() (ArchiveStatus, error) {
@@ -407,6 +474,10 @@ type latestDumpMeta struct {
 
 func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL string, override *http.Client) (finishErr error) {
 	defer a.updateWg.Done()
+	// Cancel and drain any background local schema upgrade before touching
+	// metadata or archive files (called with no locks held to preserve lock order).
+	a.cancelAndWaitLocalUpgrade()
+
 	client, proxyRaw := a.clientAndProxy()
 	if override != nil {
 		client = override
@@ -1175,6 +1246,7 @@ ON CONFLICT(subject_id,relation_type,related_subject_id) DO UPDATE SET sort_orde
 	if _, err := buildDB.ExecContext(ctx, `
 CREATE INDEX idx_bgm_terms_key ON bgm_terms(term_key);
 CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_src ON bgm_subject_relations(subject_id, relation_type, sort_order);
+CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_rel ON bgm_subject_relations(relation_type, related_subject_id, subject_id);
 PRAGMA journal_mode = DELETE;
 `); err != nil {
 		return err
@@ -1208,6 +1280,8 @@ PRAGMA journal_mode = DELETE;
 		return err
 	}
 
+	a.cancelAndWaitLocalUpgrade()
+
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -1219,37 +1293,51 @@ PRAGMA journal_mode = DELETE;
 		a.ftsCancel()
 		a.ftsCancel = nil
 	}
+	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	// Acquire ftsReadMu.Lock() -> mu.Lock() (strict global lock order) to drain
+	// all in-flight db/ftsDB readers and close old handles before os.Rename.
+	a.ftsReadMu.Lock()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		a.ftsReadMu.Unlock()
+		_ = os.Remove(ftsStagingPath)
+		return errors.New("Bangumi archive index is closed")
+	}
 	oldDB := a.db
 	a.db = nil
 	a.primaryTitleOwners = nil
 	a.primaryTitleOwnersLoaded = false
-	a.mu.Unlock()
-	a.ftsWg.Wait()
-
-	a.mu.Lock()
 	oldFTS := a.ftsDB
 	a.ftsDB = nil
 	a.ftsSig = ""
 	a.mu.Unlock()
-	a.closeDetachedFTS(oldFTS)
+	if oldFTS != nil {
+		_ = oldFTS.Close()
+	}
 	if oldDB != nil {
 		_ = oldDB.Close()
 	}
 
-	if err := os.Rename(stagingPath, a.dbPath); err != nil {
-		_ = os.Remove(ftsStagingPath)
-		a.openExistingIfPresent()
-		return err
-	}
-	if ftsBuilt {
+	renameErr := os.Rename(stagingPath, a.dbPath)
+	if renameErr == nil && ftsBuilt {
 		if err := os.Rename(ftsStagingPath, a.ftsPath); err != nil {
 			_ = os.Remove(ftsStagingPath)
 			if a.logger != nil {
 				a.logger.Warn("rename staging Bangumi companion FTS index failed", "error", err)
 			}
 		}
+	} else if renameErr != nil {
+		_ = os.Remove(ftsStagingPath)
 	}
-	a.openExistingIfPresent()
+	a.ftsReadMu.Unlock()
+
+	a.mountAndScheduleUpgradeIfNeeded()
+	if renameErr != nil {
+		return renameErr
+	}
 	if a.onImport != nil {
 		a.onImport()
 	}
@@ -1323,6 +1411,154 @@ func insertSubjectTerms(
 	return nil
 }
 
+type sqlQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+const createRelReverseIndexSQL = `CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_rel
+  ON bgm_subject_relations(relation_type, related_subject_id, subject_id)`
+
+type archiveCapabilities struct {
+	hasNSFWCol          bool
+	hasISBNCol          bool
+	hasRelTable         bool
+	hasRelRevIdx        bool
+	hasTotalEpisodesCol bool
+}
+
+type archiveTermSource struct {
+	id          int64
+	name        string
+	nameCN      string
+	aliasesJSON string
+}
+
+// preloadChildTankobonIDs loads all child tankobon subject IDs (relation_type=1003
+// whose parent subject has is_series=1) in a single O(R) linear pass without any
+// correlated EXISTS subquery.
+func preloadChildTankobonIDs(ctx context.Context, q sqlQueryer) (map[int64]struct{}, bool, error) {
+	var relExists int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if relExists != 1 {
+		return nil, false, nil
+	}
+	rows, err := q.QueryContext(ctx, `
+SELECT r.related_subject_id
+FROM bgm_subject_relations r
+JOIN bgm_subjects p ON p.id = r.subject_id
+WHERE r.relation_type = 1003 AND coalesce(p.is_series, 0) = 1`)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.Close()
+
+	childTankobons := make(map[int64]struct{})
+	rowCount := 0
+	for rows.Next() {
+		rowCount++
+		if rowCount%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, true, err
+			}
+		}
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			return nil, true, err
+		}
+		if cid > 0 {
+			childTankobons[cid] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true, err
+	}
+	return childTankobons, true, nil
+}
+
+func subjectNeedsUnicodeRepair(name, nameCN, aliasesJSON string) bool {
+	if cjk.NeedsUnicodeRepair(name) ||
+		cjk.NeedsUnicodeRepair(nameCN) ||
+		cjk.NeedsUnicodeRepair(aliasesJSON) {
+		return true
+	}
+	if strings.Contains(aliasesJSON, `\u`) {
+		var aliases []database.AlternateTitle
+		if json.Unmarshal([]byte(aliasesJSON), &aliases) == nil {
+			for _, alt := range aliases {
+				if cjk.NeedsUnicodeRepair(alt.Title) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// scanTermSources scans non-child-tankobon subjects using the shared O(R)
+// preloadChildTankobonIDs helper and in-memory filtering (zero correlated subqueries).
+func scanTermSources(ctx context.Context, q sqlQueryer, dirtyOnly bool) ([]archiveTermSource, bool, error) {
+	childTankobons, hasRel, err := preloadChildTankobonIDs(ctx, q)
+	if err != nil {
+		return nil, false, err
+	}
+	query := `SELECT id, 0, name, name_cn, aliases_json FROM bgm_subjects`
+	if hasRel {
+		query = `SELECT id, coalesce(is_series, 0), name, name_cn, aliases_json FROM bgm_subjects`
+	}
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return nil, hasRel, err
+	}
+	defer rows.Close()
+
+	var out []archiveTermSource
+	rowCount := 0
+	for rows.Next() {
+		rowCount++
+		if rowCount%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, hasRel, err
+			}
+		}
+		var (
+			item     archiveTermSource
+			isSeries int
+		)
+		if err := rows.Scan(&item.id, &isSeries, &item.name, &item.nameCN, &item.aliasesJSON); err != nil {
+			return nil, hasRel, err
+		}
+		if isSeries == 0 {
+			if _, isChild := childTankobons[item.id]; isChild {
+				continue
+			}
+		}
+		if dirtyOnly && !subjectNeedsUnicodeRepair(item.name, item.nameCN, item.aliasesJSON) {
+			continue
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, hasRel, err
+	}
+	return out, hasRel, nil
+}
+
+func archiveNeedsLocalUpgrade(schemaVer string, caps archiveCapabilities, backfill map[string]int64) bool {
+	return schemaVer != currentTermsSchemaVersion ||
+		!caps.hasNSFWCol ||
+		!caps.hasISBNCol ||
+		!caps.hasRelTable ||
+		(caps.hasRelTable && !caps.hasRelRevIdx) ||
+		len(backfill) > 0
+}
+
 func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	a.mu.RLock()
 	if a.closed {
@@ -1333,79 +1569,27 @@ func (a *ArchiveIndex) upgradeExistingIndexIfNeeded() {
 	if _, err := os.Stat(a.dbPath); err != nil {
 		return
 	}
-	checkDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
-	if err != nil {
+	a.cancelAndWaitLocalUpgrade()
+
+	checkDB, meta, caps, _, _, backfill, ok := openArchiveReadOnlySnapshot(a.dbPath, a.logger)
+	if !ok {
 		return
 	}
-	var schemaVer string
-	_ = checkDB.QueryRow(`SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&schemaVer)
-	hasNSFWCol, hasISBNCol, hasRelTable, _ := inspectArchiveCapabilities(checkDB)
-	checkDB.Close()
+	_ = checkDB.Close()
 
-	if schemaVer == currentTermsSchemaVersion && hasNSFWCol && hasISBNCol && hasRelTable {
+	schemaVer := meta["terms_schema_version"]
+	if !archiveNeedsLocalUpgrade(schemaVer, caps, backfill) {
 		return
 	}
-
-	// Drain any active background companion FTS builder before opening a read-write
-	// connection to bangumi-archive.db so in-place schema upgrades never hit SQLITE_BUSY.
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return
-	}
-	a.ftsBuildGen++
-	if a.ftsCancel != nil {
-		a.ftsCancel()
-		a.ftsCancel = nil
-	}
-	a.mu.Unlock()
-	a.ftsWg.Wait()
-
-	a.mu.Lock()
-	oldFTS := a.ftsDB
-	a.ftsDB = nil
-	a.ftsSig = ""
-	a.mu.Unlock()
-	a.closeDetachedFTS(oldFTS)
-
-	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
-	if err != nil {
-		if a.logger != nil {
-			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)
-		}
-		return
-	}
-	defer rwDB.Close()
-
-	if !hasISBNCol || !hasRelTable {
-		if uErr := upgradeArchiveRelationsSchema(context.Background(), rwDB, !hasISBNCol, !hasRelTable); uErr != nil {
-			if a.logger != nil {
-				a.logger.Warn("upgrade Bangumi archive relations schema", "error", uErr)
-			}
-			return
-		}
-	}
-
-	if !hasNSFWCol || schemaVer != currentTermsSchemaVersion {
-		count, err := upgradeArchiveTerms(context.Background(), rwDB, !hasNSFWCol, schemaVer != currentTermsSchemaVersion, schemaVer)
-		if err == nil {
-			a.mu.Lock()
-			a.primaryTitleOwners = nil
-			a.primaryTitleOwnersLoaded = false
-			a.mu.Unlock()
-		}
-		if a.logger != nil {
-			if err != nil {
-				a.logger.Warn("upgrade Bangumi offline index terms", "error", err)
-			} else {
-				a.logger.Info("Bangumi offline index terms upgraded locally", "subjects", count, "schema", currentTermsSchemaVersion)
-			}
-		}
+	sig, dumpDigest, isReady := a.executeLocalUpgradeTwoPhase(context.Background(), schemaVer, caps, backfill)
+	if isReady {
+		a.syncCompanionFTSAsync(sig, dumpDigest)
 	}
 }
 
-func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable, hasTotalEpisodesCol bool) {
-	if cRows, err := db.Query(`PRAGMA table_info(bgm_subjects)`); err == nil {
+func inspectArchiveCapabilities(db sqlQueryer) archiveCapabilities {
+	var caps archiveCapabilities
+	if cRows, err := db.QueryContext(context.Background(), `PRAGMA table_info(bgm_subjects)`); err == nil {
 		for cRows.Next() {
 			var cid, notNull, pk int
 			var cName, cType string
@@ -1413,21 +1597,33 @@ func inspectArchiveCapabilities(db *sql.DB) (hasNSFWCol, hasISBNCol, hasRelTable
 			if cRows.Scan(&cid, &cName, &cType, &notNull, &dflt, &pk) == nil {
 				switch strings.ToLower(strings.TrimSpace(cName)) {
 				case "is_nsfw":
-					hasNSFWCol = true
+					caps.hasNSFWCol = true
 				case "isbn":
-					hasISBNCol = true
+					caps.hasISBNCol = true
 				case "total_episodes":
-					hasTotalEpisodesCol = true
+					caps.hasTotalEpisodesCol = true
 				}
 			}
 		}
-		cRows.Close()
+		_ = cRows.Close()
 	}
-	var relExists int
-	if err := db.QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists); err == nil && relExists == 1 {
-		hasRelTable = true
+	if sRows, err := db.QueryContext(context.Background(), `
+SELECT type, name FROM sqlite_master
+WHERE (type='table' AND name='bgm_subject_relations')
+   OR (type='index' AND name='idx_bgm_subject_relations_rel')`); err == nil {
+		for sRows.Next() {
+			var objType, objName string
+			if sRows.Scan(&objType, &objName) == nil {
+				if objType == "table" && objName == "bgm_subject_relations" {
+					caps.hasRelTable = true
+				} else if objType == "index" && objName == "idx_bgm_subject_relations_rel" {
+					caps.hasRelRevIdx = true
+				}
+			}
+		}
+		_ = sRows.Close()
 	}
-	return hasNSFWCol, hasISBNCol, hasRelTable, hasTotalEpisodesCol
+	return caps
 }
 
 func upgradeArchiveRelationsSchema(ctx context.Context, db *sql.DB, addISBN, addRelTable bool) error {
@@ -1436,6 +1632,13 @@ func upgradeArchiveRelationsSchema(ctx context.Context, db *sql.DB, addISBN, add
 		return err
 	}
 	defer tx.Rollback()
+	if err := upgradeArchiveRelationsSchemaTx(ctx, tx, addISBN, addRelTable); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upgradeArchiveRelationsSchemaTx(ctx context.Context, tx *sql.Tx, addISBN, addRelTable bool) error {
 	if addISBN {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE bgm_subjects ADD COLUMN isbn TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
@@ -1451,7 +1654,8 @@ CREATE TABLE IF NOT EXISTS bgm_subject_relations (
   PRIMARY KEY (subject_id, relation_type, related_subject_id)
 );
 CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_src
-  ON bgm_subject_relations(subject_id, relation_type, sort_order);`); err != nil {
+  ON bgm_subject_relations(subject_id, relation_type, sort_order);
+`+createRelReverseIndexSQL+`;`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -1461,7 +1665,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, archiveTankobonCountKey, r
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func upgradeArchiveTerms(ctx context.Context, db *sql.DB, addNSFW, rebuild bool, prevSchemaVer string) (int, error) {
@@ -1470,70 +1674,47 @@ func upgradeArchiveTerms(ctx context.Context, db *sql.DB, addNSFW, rebuild bool,
 		return 0, err
 	}
 	defer tx.Rollback()
+	count, err := upgradeArchiveTermsTx(ctx, tx, addNSFW, rebuild, prevSchemaVer, nil, false)
+	if err != nil {
+		return 0, err
+	}
+	return count, tx.Commit()
+}
+
+func upgradeArchiveTermsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	addNSFW, rebuild bool,
+	prevSchemaVer string,
+	precomputedDirty []archiveTermSource,
+	hasPrecomputed bool,
+) (int, error) {
 	if addNSFW {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE bgm_subjects ADD COLUMN is_nsfw INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return 0, err
 		}
 	}
 	if !rebuild {
-		return 0, tx.Commit()
-	}
-	type termSource struct {
-		id                        int64
-		name, nameCN, aliasesJSON string
-	}
-	termQuery := `SELECT id,name,name_cn,aliases_json FROM bgm_subjects`
-	var relExists int
-	if tx.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type='table' AND name='bgm_subject_relations'`).Scan(&relExists) == nil && relExists == 1 {
-		termQuery = `
-SELECT id,name,name_cn,aliases_json FROM bgm_subjects s
-WHERE NOT (
-  coalesce(s.is_series, 0) = 0 AND EXISTS (
-    SELECT 1 FROM bgm_subject_relations r
-    JOIN bgm_subjects p ON p.id = r.subject_id
-    WHERE r.relation_type = 1003 AND r.related_subject_id = s.id AND coalesce(p.is_series, 0) = 1
-  )
-)`
+		return 0, nil
 	}
 
-	// Incremental v5 -> v6 Unicode repair path: scan non-child-tankobon subjects,
-	// filter only rows needing Unicode canonicalization, delete their old terms in a
+	// Incremental v5 -> v6 Unicode repair path: reuse Phase 1 precomputed dirty rows
+	// (or scan via shared O(R) preloadChildTankobonIDs), delete their old terms in a
 	// single pass via a temporary ID table, and re-insert only those affected rows.
 	if prevSchemaVer == "5" && !addNSFW {
-		rows, err := tx.QueryContext(ctx, termQuery)
-		if err != nil {
-			return 0, err
-		}
-		var dirty []termSource
-		for rows.Next() {
-			var item termSource
-			if err := rows.Scan(&item.id, &item.name, &item.nameCN, &item.aliasesJSON); err != nil {
-				rows.Close()
+		var (
+			dirty  []archiveTermSource
+			hasRel bool
+			err    error
+		)
+		if hasPrecomputed {
+			dirty = precomputedDirty
+			hasRel = true
+		} else {
+			dirty, hasRel, err = scanTermSources(ctx, tx, true)
+			if err != nil {
 				return 0, err
 			}
-			needsRepair := cjk.NeedsUnicodeRepair(item.name) ||
-				cjk.NeedsUnicodeRepair(item.nameCN) ||
-				cjk.NeedsUnicodeRepair(item.aliasesJSON)
-			if !needsRepair && strings.Contains(item.aliasesJSON, `\u`) {
-				var aliases []database.AlternateTitle
-				if json.Unmarshal([]byte(item.aliasesJSON), &aliases) == nil {
-					for _, alt := range aliases {
-						if cjk.NeedsUnicodeRepair(alt.Title) {
-							needsRepair = true
-							break
-						}
-					}
-				}
-			}
-			if needsRepair {
-				dirty = append(dirty, item)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return 0, err
-		}
-		if err := rows.Close(); err != nil {
-			return 0, err
 		}
 		if len(dirty) > 0 {
 			if _, err := tx.ExecContext(ctx, `CREATE TEMP TABLE _repair_ids(id INTEGER PRIMARY KEY)`); err != nil {
@@ -1545,7 +1726,7 @@ WHERE NOT (
 			}
 			for _, src := range dirty {
 				if _, err := insID.ExecContext(ctx, src.id); err != nil {
-					insID.Close()
+					_ = insID.Close()
 					return 0, err
 				}
 			}
@@ -1564,11 +1745,11 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 			for _, src := range dirty {
 				var aliases []database.AlternateTitle
 				if err := json.Unmarshal([]byte(src.aliasesJSON), &aliases); err != nil {
-					stmt.Close()
+					_ = stmt.Close()
 					return 0, fmt.Errorf("decode aliases for subject %d: %w", src.id, err)
 				}
 				if err := insertSubjectTerms(ctx, stmt, src.id, src.nameCN, src.name, aliases); err != nil {
-					stmt.Close()
+					_ = stmt.Close()
 					return 0, err
 				}
 			}
@@ -1579,31 +1760,21 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 				return 0, err
 			}
 		}
+		if hasRel {
+			if _, err := tx.ExecContext(ctx, createRelReverseIndexSQL); err != nil {
+				return 0, err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO meta(key,value) VALUES('terms_schema_version',?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, currentTermsSchemaVersion); err != nil {
 			return 0, err
 		}
-		return len(dirty), tx.Commit()
+		return len(dirty), nil
 	}
 
-	rows, err := tx.QueryContext(ctx, termQuery)
+	sources, hasRel, err := scanTermSources(ctx, tx, false)
 	if err != nil {
-		return 0, err
-	}
-	var sources []termSource
-	for rows.Next() {
-		var item termSource
-		if err := rows.Scan(&item.id, &item.name, &item.nameCN, &item.aliasesJSON); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		sources = append(sources, item)
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if err := rows.Close(); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS idx_bgm_terms_key; DELETE FROM bgm_terms;`); err != nil {
@@ -1628,44 +1799,41 @@ ON CONFLICT(term_key,subject_id) DO UPDATE SET is_primary=MAX(bgm_terms.is_prima
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_bgm_terms_key ON bgm_terms(term_key)`); err != nil {
 		return 0, err
 	}
+	if hasRel {
+		if _, err := tx.ExecContext(ctx, createRelReverseIndexSQL); err != nil {
+			return 0, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO meta(key,value) VALUES('terms_schema_version',?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value`, currentTermsSchemaVersion); err != nil {
 		return 0, err
 	}
-	return len(sources), tx.Commit()
+	return len(sources), nil
 }
 
-func (a *ArchiveIndex) openExistingIfPresent() {
-	a.mu.RLock()
-	if a.closed {
-		a.mu.RUnlock()
-		return
-	}
-	a.mu.RUnlock()
-	if _, err := os.Stat(a.dbPath); err != nil {
-		return
-	}
-	a.upgradeExistingIndexIfNeeded()
-	a.mu.RLock()
-	if a.closed {
-		a.mu.RUnlock()
-		return
-	}
-	a.mu.RUnlock()
-	db, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
+func openArchiveReadOnlySnapshot(dbPath string, logger *slog.Logger) (
+	db *sql.DB,
+	meta map[string]string,
+	caps archiveCapabilities,
+	count int64,
+	tankobons int64,
+	backfill map[string]int64,
+	ok bool,
+) {
+	opened, err := sql.Open("sqlite", database.SQLiteFileURI(dbPath, "mode=ro&_pragma=query_only(1)"))
 	if err != nil {
-		if a.logger != nil {
-			a.logger.Warn("open Bangumi archive index", "error", err)
+		if logger != nil {
+			logger.Warn("open Bangumi archive index", "error", err)
 		}
-		return
+		return nil, nil, archiveCapabilities{}, 0, 0, nil, false
 	}
-	db.SetMaxOpenConns(4)
-	meta := map[string]string{}
-	rows, err := db.Query(`SELECT key,value FROM meta`)
+	opened.SetMaxOpenConns(4)
+	meta = map[string]string{}
+	rows, err := opened.Query(`SELECT key,value FROM meta`)
 	if err != nil {
-		db.Close()
-		return
+		_ = opened.Close()
+		return nil, nil, archiveCapabilities{}, 0, 0, nil, false
 	}
 	for rows.Next() {
 		var k, v string
@@ -1673,45 +1841,35 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 			meta[k] = v
 		}
 	}
-	rows.Close()
-	_, hasISBNCol, hasRelTable, hasTotalEpisodesCol := inspectArchiveCapabilities(db)
-	backfill := make(map[string]int64)
+	_ = rows.Close()
+
+	caps = inspectArchiveCapabilities(opened)
+	backfill = make(map[string]int64)
 	readCount := func(key, query string, args ...any) int64 {
-		if count, err := strconv.ParseInt(meta[key], 10, 64); err == nil && count >= 0 {
-			return count
+		if c, err := strconv.ParseInt(meta[key], 10, 64); err == nil && c >= 0 {
+			return c
 		}
-		var count int64
-		if err := db.QueryRow(query, args...).Scan(&count); err == nil {
-			backfill[key] = count
+		var c int64
+		if err := opened.QueryRow(query, args...).Scan(&c); err == nil {
+			backfill[key] = c
 		}
-		return count
+		return c
 	}
-	count := readCount(archiveSubjectCountKey, `SELECT count(*) FROM bgm_subjects`)
-	var tankobons int64
-	if hasRelTable {
+	count = readCount(archiveSubjectCountKey, `SELECT count(*) FROM bgm_subjects`)
+	if caps.hasRelTable {
 		tankobons = readCount(archiveTankobonCountKey,
 			`SELECT count(*) FROM bgm_subject_relations WHERE relation_type=?`, relationTypeTankobon)
 	}
-	if len(backfill) > 0 {
-		a.backfillArchiveCounts(backfill)
-	}
+	return opened, meta, caps, count, tankobons, backfill, true
+}
 
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		_ = db.Close()
-		return
-	}
-	if a.db != nil {
-		_ = a.db.Close()
-	}
-	a.db = db
+func (a *ArchiveIndex) applyArchiveSnapshotLocked(meta map[string]string, caps archiveCapabilities, count, tankobons int64) {
 	a.primaryTitleOwners = nil
 	a.primaryTitleOwnersLoaded = false
-	a.hasRelationsTable = hasRelTable
+	a.hasRelationsTable = caps.hasRelTable
 	a.importFormatVersion = meta["import_format_version"]
-	a.hasISBNCol = hasISBNCol
-	a.hasTotalEpisodesCol = hasTotalEpisodesCol
+	a.hasISBNCol = caps.hasISBNCol
+	a.hasTotalEpisodesCol = caps.hasTotalEpisodesCol
 	a.status.Ready = count > 0
 	a.status.TankobonRelationCount = int(tankobons)
 	a.status.NeedsTankobonReimport = a.status.Ready && legacyArchiveFormat(a.importFormatVersion)
@@ -1723,36 +1881,333 @@ func (a *ArchiveIndex) openExistingIfPresent() {
 	if !a.status.Updating {
 		a.status.Phase = "idle"
 	}
-	sig := archiveFTSSignature(a.status)
-	dumpDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
-	isReady := a.status.Ready
-	a.mu.Unlock()
+}
 
+func (a *ArchiveIndex) openExistingIfPresent() {
+	a.mountAndScheduleUpgradeIfNeeded()
+}
+
+// mountAndScheduleUpgradeIfNeeded mounts an existing bangumi-archive.db strictly
+// read-only (<5ms, zero write transactions, zero full-table scans on cached counts)
+// and defers any required schema/terms/index upgrade to a two-phase background worker.
+func (a *ArchiveIndex) mountAndScheduleUpgradeIfNeeded() {
+	a.mu.RLock()
+	if a.closed {
+		a.mu.RUnlock()
+		return
+	}
+	a.mu.RUnlock()
+	if _, err := os.Stat(a.dbPath); err != nil {
+		return
+	}
+
+	a.cancelAndWaitLocalUpgrade()
+
+	db, meta, caps, count, tankobons, backfill, ok := openArchiveReadOnlySnapshot(a.dbPath, a.logger)
+	if !ok {
+		return
+	}
+
+	schemaVer := meta["terms_schema_version"]
+	needsUpgrade := archiveNeedsLocalUpgrade(schemaVer, caps, backfill)
+
+	var (
+		sig           string
+		dumpDigest    string
+		isReady       bool
+		startUpgrade  bool
+		upgradeCtx    context.Context
+		upgradeCancel context.CancelFunc
+		upgradeDoneCh chan struct{}
+	)
+
+	a.ftsReadMu.Lock()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		a.ftsReadMu.Unlock()
+		_ = db.Close()
+		return
+	}
+	oldDB := a.db
+	a.db = db
+	a.applyArchiveSnapshotLocked(meta, caps, count, tankobons)
+	sig = archiveFTSSignature(a.status)
+	dumpDigest = strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+	isReady = a.status.Ready
+	if needsUpgrade && !a.status.Updating {
+		upgradeCtx, upgradeCancel = context.WithCancel(context.Background())
+		a.upgradeCancel = upgradeCancel
+		upgradeDoneCh = make(chan struct{})
+		a.upgradeDoneCh = upgradeDoneCh
+		a.upgradeWg.Add(1)
+		startUpgrade = true
+	}
+	a.mu.Unlock()
+	if oldDB != nil {
+		_ = oldDB.Close()
+	}
+	a.ftsReadMu.Unlock()
+
+	if startUpgrade {
+		go a.runBackgroundLocalUpgrade(upgradeCtx, upgradeCancel, upgradeDoneCh, schemaVer, caps, backfill)
+		return
+	}
 	if isReady {
 		a.syncCompanionFTSAsync(sig, dumpDigest)
 	}
 }
 
-// Old archives also remain usable on read-only storage.
-func (a *ArchiveIndex) backfillArchiveCounts(counts map[string]int64) {
-	db, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=rw"))
-	if err != nil {
+func (a *ArchiveIndex) runBackgroundLocalUpgrade(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	doneCh chan struct{},
+	initialSchemaVer string,
+	initialCaps archiveCapabilities,
+	initialBackfill map[string]int64,
+) {
+	defer close(doneCh)
+	defer a.upgradeWg.Done()
+	defer cancel()
+
+	sig, dumpDigest, isReady := a.executeLocalUpgradeTwoPhase(ctx, initialSchemaVer, initialCaps, initialBackfill)
+	if ctx.Err() != nil {
 		return
 	}
-	defer db.Close()
-	tx, err := db.Begin()
+	if isReady {
+		a.syncCompanionFTSAsync(sig, dumpDigest)
+	}
+}
+
+func (a *ArchiveIndex) executeLocalUpgradeTwoPhase(
+	ctx context.Context,
+	initialSchemaVer string,
+	initialCaps archiveCapabilities,
+	initialBackfill map[string]int64,
+) (sig string, dumpDigest string, isReady bool) {
+	currentStatus := func() (string, string, bool) {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		if a.closed {
+			return "", "", false
+		}
+		return archiveFTSSignature(a.status), strings.ToLower(strings.TrimSpace(a.status.DumpDigest)), a.status.Ready
+	}
+
+	// Phase 1: Non-blocking read-only precomputation for incremental v5 -> v6 upgrade.
+	// a.db stays mounted and serves concurrent queries throughout Phase 1.
+	var (
+		precomputedDirty []archiveTermSource
+		hasPrecomputed   bool
+	)
+	if initialSchemaVer == "5" && initialCaps.hasNSFWCol && initialCaps.hasISBNCol && initialCaps.hasRelTable {
+		if ctx.Err() != nil {
+			return "", "", false
+		}
+		roDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "mode=ro&_pragma=query_only(1)"))
+		if err != nil {
+			if a.logger != nil {
+				a.logger.Warn("open readonly Bangumi archive for phase-1 upgrade precompute", "error", err)
+			}
+			return currentStatus()
+		}
+		roDB.SetMaxOpenConns(1)
+		dirty, _, scanErr := scanTermSources(ctx, roDB, true)
+		_ = roDB.Close()
+		if scanErr != nil {
+			if ctx.Err() != nil {
+				return "", "", false
+			}
+			if a.logger != nil {
+				a.logger.Warn("phase-1 Bangumi archive unicode scan failed", "error", scanErr)
+			}
+			return currentStatus()
+		}
+		precomputedDirty = dirty
+		hasPrecomputed = true
+	}
+
+	if ctx.Err() != nil {
+		return "", "", false
+	}
+
+	// Phase 2: Stop any in-flight companion FTS build (no locks held during ftsWg.Wait).
+	a.mu.Lock()
+	if a.closed || ctx.Err() != nil || a.status.Updating {
+		a.mu.Unlock()
+		return "", "", false
+	}
+	a.ftsBuildGen++
+	if a.ftsCancel != nil {
+		a.ftsCancel()
+		a.ftsCancel = nil
+	}
+	a.mu.Unlock()
+	a.ftsWg.Wait()
+
+	// Acquire ftsReadMu.Lock() -> mu.Lock() (strict global lock order).
+	// Drain all in-flight db/ftsDB readers and hold ftsReadMu.Lock() across close,
+	// short write tx, and read-only remount so concurrent readers never observe db == nil.
+	a.ftsReadMu.Lock()
+	defer a.ftsReadMu.Unlock()
+
+	a.mu.Lock()
+	if a.closed || ctx.Err() != nil || a.status.Updating {
+		a.mu.Unlock()
+		return "", "", false
+	}
+	oldDB := a.db
+	oldFTS := a.ftsDB
+	a.db = nil
+	a.ftsDB = nil
+	a.ftsSig = ""
+	a.primaryTitleOwners = nil
+	a.primaryTitleOwnersLoaded = false
+	a.upgradingSwap = true
+	a.mu.Unlock()
+
+	if oldFTS != nil {
+		_ = oldFTS.Close()
+	}
+	if oldDB != nil {
+		_ = oldDB.Close()
+	}
+
+	// Guarantee read-only remount on every exit path (success, read-only FS failure,
+	// or cancellation by runOnlineUpdate), unless the index has been closed.
+	defer func() {
+		a.mu.Lock()
+		closed := a.closed
+		if closed {
+			a.upgradingSwap = false
+		}
+		a.mu.Unlock()
+		if closed {
+			sig, dumpDigest, isReady = "", "", false
+			return
+		}
+		reopenedDB, meta, caps, count, tankobons, _, ok := openArchiveReadOnlySnapshot(a.dbPath, a.logger)
+		a.mu.Lock()
+		a.upgradingSwap = false
+		if a.closed {
+			a.mu.Unlock()
+			if reopenedDB != nil {
+				_ = reopenedDB.Close()
+			}
+			sig, dumpDigest, isReady = "", "", false
+			return
+		}
+		if ok {
+			a.db = reopenedDB
+			a.applyArchiveSnapshotLocked(meta, caps, count, tankobons)
+			sig = archiveFTSSignature(a.status)
+			dumpDigest = strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+			isReady = a.status.Ready
+		}
+		a.mu.Unlock()
+	}()
+
+	if ctx.Err() != nil {
+		return "", "", false
+	}
+	a.runLocalArchiveUpgradeWrite(ctx, precomputedDirty, hasPrecomputed, initialBackfill)
+	return "", "", false
+}
+
+func (a *ArchiveIndex) runLocalArchiveUpgradeWrite(
+	ctx context.Context,
+	precomputedDirty []archiveTermSource,
+	hasPrecomputed bool,
+	backfill map[string]int64,
+) {
+	rwDB, err := sql.Open("sqlite", database.SQLiteFileURI(a.dbPath, "_pragma=busy_timeout(5000)"))
 	if err != nil {
+		if a.logger != nil {
+			a.logger.Warn("open Bangumi archive index for local upgrade", "error", err)
+		}
+		return
+	}
+	rwDB.SetMaxOpenConns(1)
+	defer rwDB.Close()
+
+	var schemaVer string
+	_ = rwDB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='terms_schema_version'`).Scan(&schemaVer)
+	caps := inspectArchiveCapabilities(rwDB)
+
+	needRelSchema := !caps.hasISBNCol || !caps.hasRelTable
+	needTerms := !caps.hasNSFWCol || schemaVer != currentTermsSchemaVersion
+	needRevIdx := (caps.hasRelTable || needRelSchema) && !caps.hasRelRevIdx
+	needBackfill := len(backfill) > 0
+	if !needRelSchema && !needTerms && !needRevIdx && !needBackfill {
+		return
+	}
+
+	tx, err := rwDB.BeginTx(ctx, nil)
+	if err != nil {
+		if ctx.Err() == nil && a.logger != nil {
+			a.logger.Warn("begin Bangumi archive local upgrade transaction", "error", err)
+		}
 		return
 	}
 	defer tx.Rollback()
-	for key, value := range counts {
-		if _, err := tx.Exec(`
-INSERT INTO meta(key,value) VALUES(?,?)
-ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, strconv.FormatInt(value, 10)); err != nil {
+
+	if needRelSchema {
+		if err := upgradeArchiveRelationsSchemaTx(ctx, tx, !caps.hasISBNCol, !caps.hasRelTable); err != nil {
+			if ctx.Err() == nil && a.logger != nil {
+				a.logger.Warn("upgrade Bangumi archive relations schema", "error", err)
+			}
 			return
 		}
 	}
-	_ = tx.Commit()
+
+	var upgradedCount int
+	if needTerms {
+		usePrecomputed := hasPrecomputed && schemaVer == "5" && caps.hasNSFWCol && caps.hasISBNCol && caps.hasRelTable
+		upgradedCount, err = upgradeArchiveTermsTx(ctx, tx, !caps.hasNSFWCol, schemaVer != currentTermsSchemaVersion, schemaVer, precomputedDirty, usePrecomputed)
+		if err != nil {
+			if ctx.Err() == nil && a.logger != nil {
+				a.logger.Warn("upgrade Bangumi offline index terms", "error", err)
+			}
+			return
+		}
+	}
+
+	if needRevIdx {
+		if _, err := tx.ExecContext(ctx, createRelReverseIndexSQL); err != nil {
+			if ctx.Err() == nil && a.logger != nil {
+				a.logger.Warn("create Bangumi archive reverse relations index", "error", err)
+			}
+			return
+		}
+	}
+
+	if needBackfill {
+		for key, value := range backfill {
+			if key == archiveTankobonCountKey && !caps.hasRelTable && needRelSchema {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO meta(key,value) VALUES(?,?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, strconv.FormatInt(value, 10)); err != nil {
+				if ctx.Err() == nil && a.logger != nil {
+					a.logger.Warn("backfill Bangumi archive count metadata", "error", err)
+				}
+				return
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		if ctx.Err() == nil && a.logger != nil {
+			a.logger.Warn("commit Bangumi offline index local upgrade", "error", err)
+		}
+		return
+	}
+	if a.logger != nil && (needRelSchema || needTerms || needRevIdx) {
+		a.logger.Info("Bangumi offline index upgraded locally",
+			"subjects", upgradedCount, "schema", currentTermsSchemaVersion,
+			"rel_schema", needRelSchema, "terms", needTerms, "rev_idx", needRevIdx)
+	}
 }
 
 func (a *ArchiveIndex) Search(
@@ -2279,15 +2734,21 @@ SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id IN
 }
 
 func (a *ArchiveIndex) SubjectByID(ctx context.Context, subjectID int64) (SubjectCandidate, bool, error) {
+	if a == nil {
+		return SubjectCandidate{}, false, nil
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
 	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
 	a.mu.RUnlock()
 	if db == nil {
 		return SubjectCandidate{}, false, nil
 	}
+	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
 	row := db.QueryRowContext(ctx, `
 SELECT `+archiveSubjectColumns(hasTotalEpisodes)+` FROM bgm_subjects WHERE id=?`, subjectID)
-	cand, err := scanSubjectCandidateRowWithOwners(row, a.getPrimaryTitleOwners(ctx, db))
+	cand, err := scanSubjectCandidateRowWithOwners(row, primaryOwners)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubjectCandidate{}, false, nil
 	}
@@ -2303,6 +2764,8 @@ func (a *ArchiveIndex) SummaryByID(ctx context.Context, subjectID int64) (string
 	if a == nil || subjectID <= 0 {
 		return "", false, nil
 	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
 	db := a.db
 	a.mu.RUnlock()
@@ -2330,6 +2793,8 @@ func (a *ArchiveIndex) Tankobons(ctx context.Context, parentSubjectID int64) ([]
 	if a == nil || parentSubjectID <= 0 {
 		return nil, false, nil
 	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
 	a.mu.RLock()
 	db := a.db
 	hasRel := a.hasRelationsTable
@@ -2349,6 +2814,55 @@ func (a *ArchiveIndex) Tankobons(ctx context.Context, parentSubjectID int64) ([]
 	}
 	out := items[parentSubjectID]
 	return out, len(out) > 0, nil
+}
+
+func (a *ArchiveIndex) loadSubjectsBatchForSync(ctx context.Context, expectedDumpSig string, ids []int64) (map[int64]SubjectCandidate, error) {
+	if a == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	db, hasTotalEpisodes := a.db, a.hasTotalEpisodesCol
+	curSig := seriesBackfillSignature(a.status)
+	a.mu.RUnlock()
+	if db == nil || (expectedDumpSig != "" && curSig != expectedDumpSig) {
+		return nil, errors.New("Bangumi archive changed during offline metadata sync")
+	}
+	primaryOwners := a.getPrimaryTitleOwners(ctx, db)
+	return loadArchiveSubjectsBatch(ctx, db, hasTotalEpisodes, ids, primaryOwners)
+}
+
+func (a *ArchiveIndex) loadBookRelationsBatchForDB(ctx context.Context, expectedDB *sql.DB, parents []int64, automatic bool) (map[int64]SeriesBookRelations, error) {
+	if a == nil || len(parents) == 0 {
+		return nil, nil
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	if a.db == nil || a.db != expectedDB {
+		a.mu.RUnlock()
+		return nil, errors.New("Bangumi archive changed during tankobon backfill")
+	}
+	db, hasISBN := a.db, a.hasISBNCol
+	a.mu.RUnlock()
+	return loadArchiveBookRelations(ctx, db, hasISBN, parents, automatic)
+}
+
+func (a *ArchiveIndex) loadBookSubjectsBatchForDB(ctx context.Context, expectedDB *sql.DB, ids []int64) (map[int64]TankobonSubject, error) {
+	if a == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	a.ftsReadMu.RLock()
+	defer a.ftsReadMu.RUnlock()
+	a.mu.RLock()
+	if a.db == nil || a.db != expectedDB {
+		a.mu.RUnlock()
+		return nil, errors.New("Bangumi archive changed during tankobon backfill")
+	}
+	db, hasISBN := a.db, a.hasISBNCol
+	a.mu.RUnlock()
+	return loadArchiveBookSubjects(ctx, db, hasISBN, ids)
 }
 
 func loadArchiveTankobonsBatch(ctx context.Context, db *sql.DB, hasISBN bool, parents []int64) (map[int64][]TankobonSubject, error) {
