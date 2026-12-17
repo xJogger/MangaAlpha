@@ -14,6 +14,8 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -290,6 +292,160 @@ public class GitHubApkUpdaterTest {
         assertEquals("v4.7.5", release.version);
         assertEquals("https://malpha.cc/releases/custom-latest.json", urls.get(0));
         assertEquals("https://api.github.com/repos/xJogger/MangaAlpha/releases/latest", urls.get(1));
+    }
+
+    @Test
+    public void shouldDegradeTagApiErrorClassifiesTransientVsAuthoritativeAndInterrupts() {
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(403, "GitHub HTTP 403")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(429, "GitHub HTTP 429")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(500, "GitHub HTTP 500")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(502, "GitHub HTTP 502")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(503, "GitHub HTTP 503")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new SocketTimeoutException("read timed out")));
+        assertTrue(GitHubApkUpdater.shouldDegradeTagApiError(new IOException("connection reset")));
+
+        assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(null));
+        assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(new InterruptedIOException("canceled")));
+        assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.HttpStatusException(404, "GitHub HTTP 404")));
+        assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.AuthoritativeReleaseRejectionException("draft")));
+        assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(new GitHubApkUpdater.UntrustedUpdateUrlException("untrusted")));
+
+        Thread.currentThread().interrupt();
+        try {
+            assertFalse(GitHubApkUpdater.shouldDegradeTagApiError(new IOException("any io")));
+        } finally {
+            Thread.interrupted(); // clear interrupt flag
+        }
+    }
+
+    @Test
+    public void tier1TagApiAuthoritativeRejectionsFallBackToTier2WithoutSynthesizingLinks() throws Exception {
+        String asset = GitHubApkUpdater.defaultAssetName();
+        String[][] cases = new String[][]{
+                {"http_404", "404", "{\"message\":\"Not Found\"}"},
+                {"draft", "200", "{\"tag_name\":\"v4.7.0\",\"draft\":true,\"prerelease\":false,\"assets\":[]}"},
+                {"prerelease", "200", "{\"tag_name\":\"v4.7.0\",\"draft\":false,\"prerelease\":true,\"assets\":[]}"},
+                {"tag_mismatch", "200", "{\"tag_name\":\"v4.6.9\",\"draft\":false,\"prerelease\":false,\"assets\":[]}"},
+        };
+
+        for (String[] tc : cases) {
+            final int status = Integer.parseInt(tc[1]);
+            final String body = tc[2];
+            List<String> urls = new ArrayList<>();
+            GitHubApkUpdater.setHttpClientForTest(mockClient(request -> {
+                String url = request.url().toString();
+                urls.add(url);
+                if ("https://malpha.cc/releases/latest.json".equals(url)) {
+                    return response(request, 200, JSON_MEDIA, "{\"tagName\":\"v4.7.0\"}");
+                }
+                if ("https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/v4.7.0".equals(url)) {
+                    return response(request, status, JSON_MEDIA, body);
+                }
+                if ("https://api.github.com/repos/xJogger/MangaAlpha/releases/latest".equals(url)) {
+                    return response(request, 200, JSON_MEDIA, githubReleaseJson("v4.6.8", "Tier 2 stable", asset, 7777L));
+                }
+                return response(request, 500, TEXT_MEDIA, "unexpected");
+            }));
+
+            GitHubApkUpdater.Release release = GitHubApkUpdater.latest(asset, "4.6.0");
+            assertEquals(tc[0] + " must fall back to Tier 2 release", "v4.6.8", release.version);
+            assertEquals("Tier 2 stable", release.notes);
+            assertEquals(7777L, release.apkSize);
+            assertEquals(3, urls.size());
+            assertEquals("https://malpha.cc/releases/latest.json", urls.get(0));
+            assertEquals("https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/v4.7.0", urls.get(1));
+            assertEquals("https://api.github.com/repos/xJogger/MangaAlpha/releases/latest", urls.get(2));
+        }
+    }
+
+    @Test
+    public void tier1TagApiUntrustedAssetHostFailsClosedImmediatelyWithoutFallback() {
+        String asset = GitHubApkUpdater.defaultAssetName();
+        List<String> urls = new ArrayList<>();
+        GitHubApkUpdater.setHttpClientForTest(mockClient(request -> {
+            String url = request.url().toString();
+            urls.add(url);
+            if ("https://malpha.cc/releases/latest.json".equals(url)) {
+                return response(request, 200, JSON_MEDIA, "{\"tagName\":\"v4.7.0\"}");
+            }
+            if ("https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/v4.7.0".equals(url)) {
+                String evilJson = "{"
+                        + "\"tag_name\":\"v4.7.0\",\"draft\":false,\"prerelease\":false,"
+                        + "\"assets\":[{"
+                        + "\"name\":\"" + asset + "\",\"size\":1024,"
+                        + "\"browser_download_url\":\"https://malpha.cc/xJogger/MangaAlpha/releases/download/v4.7.0/" + asset + "\""
+                        + "}]}";
+                return response(request, 200, JSON_MEDIA, evilJson);
+            }
+            fail("Must fail closed without calling Tier 2/3 on untrusted asset host: " + url);
+            return response(request, 500, TEXT_MEDIA, "unexpected");
+        }));
+
+        try {
+            GitHubApkUpdater.latest(asset, "4.6.0");
+            fail("Expected fail-closed IOException for non-GitHub asset URL");
+        } catch (Exception expected) {
+            assertTrue(expected instanceof GitHubApkUpdater.UntrustedUpdateUrlException);
+        }
+        assertEquals(2, urls.size());
+    }
+
+    @Test
+    public void tier1TagApiInterruptedThrowsImmediatelyWhileSocketTimeoutDegrades() throws Exception {
+        String asset = GitHubApkUpdater.defaultAssetName();
+
+        // 1. InterruptedIOException (non-timeout) must NOT be swallowed or fall back to Tier 2/3.
+        List<String> interruptedUrls = new ArrayList<>();
+        GitHubApkUpdater.setHttpClientForTest(mockClient(request -> {
+            String url = request.url().toString();
+            interruptedUrls.add(url);
+            if ("https://malpha.cc/releases/latest.json".equals(url)) {
+                return response(request, 200, JSON_MEDIA, "{\"tagName\":\"v4.7.0\"}");
+            }
+            throw new InterruptedIOException("call canceled");
+        }));
+        try {
+            GitHubApkUpdater.latest(asset, "4.6.0");
+            fail("Expected InterruptedIOException to propagate immediately");
+        } catch (InterruptedIOException expected) {
+            assertTrue(expected.getMessage().contains("canceled"));
+        }
+        assertEquals(2, interruptedUrls.size());
+
+        // 2. SocketTimeoutException is a network timeout (NOT an interrupt) and must degrade cleanly.
+        List<String> timeoutUrls = new ArrayList<>();
+        GitHubApkUpdater.setHttpClientForTest(mockClient(request -> {
+            String url = request.url().toString();
+            timeoutUrls.add(url);
+            if ("https://malpha.cc/releases/latest.json".equals(url)) {
+                return response(request, 200, JSON_MEDIA, "{\"tagName\":\"v4.7.0\"}");
+            }
+            throw new SocketTimeoutException("read timed out");
+        }));
+        GitHubApkUpdater.Release degraded = GitHubApkUpdater.latest(asset, "4.6.0");
+        assertEquals("v4.7.0", degraded.version);
+        assertEquals(GitHubApkUpdater.FALLBACK_NOTES_NOTICE, degraded.notes);
+        assertNotNull(degraded.apk);
+        assertNotNull(degraded.checksums);
+        assertEquals(2, timeoutUrls.size());
+    }
+
+    @Test
+    public void userAgentTruncatesLongVersionAndDiscoveryClientUses12SecondReadTimeout() {
+        StringBuilder longVer = new StringBuilder("4.6.0-");
+        for (int i = 0; i < 100; i++) {
+            longVer.append('a');
+        }
+        String ua = GitHubApkUpdater.userAgent(longVer.toString());
+        assertTrue(ua.startsWith("MangaAlpha-Android/"));
+        int slashIdx = ua.indexOf('/');
+        int spaceIdx = ua.indexOf(' ', slashIdx);
+        String verPart = ua.substring(slashIdx + 1, spaceIdx);
+        assertEquals(64, verPart.length());
+
+        GitHubApkUpdater.setHttpClientForTest(null);
+        assertEquals(12_000, GitHubApkUpdater.discoveryHttpClient().readTimeoutMillis());
+        assertEquals(60_000, GitHubApkUpdater.httpClient().readTimeoutMillis());
     }
 
     private interface MockHandler {

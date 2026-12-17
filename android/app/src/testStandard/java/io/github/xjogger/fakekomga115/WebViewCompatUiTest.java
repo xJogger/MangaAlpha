@@ -16,6 +16,7 @@ import android.widget.TextView;
 
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
 
 import org.junit.After;
 import org.junit.Before;
@@ -51,6 +52,8 @@ public class WebViewCompatUiTest {
 
     @Before
     public void setUp() {
+        AutoUpdateChecker.resetForTest(RuntimeEnvironment.getApplication());
+        AutoUpdateChecker.setConnectedOverrideForTest(false);
         WebViewCompat.resetCacheForTesting();
         ShadowConfigurableWebView.resetConfig();
         ShadowConfigurableWebSettings.defaultUserAgent = "";
@@ -60,6 +63,7 @@ public class WebViewCompatUiTest {
 
     @After
     public void tearDown() {
+        AutoUpdateChecker.resetForTest(RuntimeEnvironment.getApplication());
         WebViewCompat.resetCacheForTesting();
         ShadowConfigurableWebView.resetConfig();
         ShadowConfigurableWebSettings.defaultUserAgent = "";

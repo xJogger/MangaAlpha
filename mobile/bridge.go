@@ -224,7 +224,7 @@ func (i *Instance) CheckUpdateJSON(force bool) (string, error) {
 	if srv == nil || srv.Updater() == nil {
 		return "", errors.New("embedded server is not running")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	var st any
 	if force {

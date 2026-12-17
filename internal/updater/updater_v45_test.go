@@ -238,7 +238,7 @@ func TestCheckNowThreeTierFallbackAPITimeout5xxAndMirrorJSON(t *testing.T) {
 		}
 	})
 
-	t.Run("mirror_404_and_html_body_fall_back_to_tier2_github_api", func(t *testing.T) {
+	t.Run("mirror_404_empty_tag_and_html_body_fall_back_to_tier2_github_api", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			status int
@@ -246,6 +246,8 @@ func TestCheckNowThreeTierFallbackAPITimeout5xxAndMirrorJSON(t *testing.T) {
 		}{
 			{"mirror_404", http.StatusNotFound, "not found"},
 			{"mirror_html_challenge", http.StatusOK, "<!doctype html><html><body>challenge</body></html>"},
+			{"mirror_empty_json_object", http.StatusOK, `{}`},
+			{"mirror_blank_tag_name", http.StatusOK, `{"tagName":"   "}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var mirrorHits, apiHits atomic.Int32
@@ -569,22 +571,11 @@ func TestCheckNowTier1MirrorNewVersion4AGitHubTagAPIAndDegradation(t *testing.T)
 		})
 	}
 
-	t.Run("tag_api_rejects_draft_prerelease_untrusted_assets_and_handles_tag_mismatch", func(t *testing.T) {
-		rejectCases := []struct {
+	t.Run("tag_api_authoritative_rejections_fallback_to_tier2_and_untrusted_assets_fail_closed", func(t *testing.T) {
+		untrustedCases := []struct {
 			name    string
 			payload map[string]any
-			wantErr error
 		}{
-			{
-				name:    "draft_rejected",
-				payload: map[string]any{"tag_name": targetTag, "draft": true},
-				wantErr: errInvalidReleaseTag,
-			},
-			{
-				name:    "prerelease_rejected",
-				payload: map[string]any{"tag_name": targetTag, "prerelease": true},
-				wantErr: errInvalidReleaseTag,
-			},
 			{
 				name: "untrusted_asset_host_malpha_rejected",
 				payload: map[string]any{
@@ -594,7 +585,6 @@ func TestCheckNowTier1MirrorNewVersion4AGitHubTagAPIAndDegradation(t *testing.T)
 						{"name": "SHA256SUMS", "browser_download_url": "https://github.com/xJogger/MangaAlpha/releases/download/" + targetTag + "/SHA256SUMS", "size": 64},
 					},
 				},
-				wantErr: errUntrustedUpdateURL,
 			},
 			{
 				name: "untrusted_checksums_host_malpha_rejected",
@@ -605,19 +595,21 @@ func TestCheckNowTier1MirrorNewVersion4AGitHubTagAPIAndDegradation(t *testing.T)
 						{"name": "SHA256SUMS", "browser_download_url": "https://malpha.cc/releases/download/" + targetTag + "/SHA256SUMS", "size": 64},
 					},
 				},
-				wantErr: errUntrustedUpdateURL,
 			},
 		}
 
-		for _, tc := range rejectCases {
+		for _, tc := range untrustedCases {
 			t.Run(tc.name, func(t *testing.T) {
-				var sumHits atomic.Int32
+				var latestHits, sumHits atomic.Int32
 				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/mirror/latest.json":
 						_ = json.NewEncoder(w).Encode(map[string]any{"tagName": targetTag})
 					case "/repos/xJogger/MangaAlpha/releases/tags/" + targetTag:
 						_ = json.NewEncoder(w).Encode(tc.payload)
+					case "/repos/xJogger/MangaAlpha/releases/latest":
+						latestHits.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v4.5.9"})
 					case "/dl/" + targetTag + "/SHA256SUMS":
 						sumHits.Add(1)
 						fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
@@ -638,50 +630,103 @@ func TestCheckNowTier1MirrorNewVersion4AGitHubTagAPIAndDegradation(t *testing.T)
 				svc.allowLoopbackTest = true
 
 				st, err := svc.CheckNow(ctx)
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("%s err = %v, want %v", tc.name, err, tc.wantErr)
+				if !errors.Is(err, errUntrustedUpdateURL) {
+					t.Fatalf("%s err = %v, want errUntrustedUpdateURL", tc.name, err)
 				}
-				if st.LatestVersion != "" || st.AssetURL != "" || sumHits.Load() != 0 {
-					t.Fatalf("%s must fail closed without caching or degrading: st=%+v sumHits=%d", tc.name, st, sumHits.Load())
+				if st.LatestVersion != "" || st.AssetURL != "" || latestHits.Load() != 0 || sumHits.Load() != 0 {
+					t.Fatalf("%s must fail closed without Tier 2 fallback or SHA256SUMS: st=%+v latestHits=%d sumHits=%d",
+						tc.name, st, latestHits.Load(), sumHits.Load())
 				}
 			})
 		}
 
-		t.Run("tag_name_mismatch_degrades_to_github_checksums_for_discovered_tag", func(t *testing.T) {
-			var sumHits atomic.Int32
-			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/mirror/latest.json":
-					_ = json.NewEncoder(w).Encode(map[string]any{"tagName": targetTag})
-				case "/repos/xJogger/MangaAlpha/releases/tags/" + targetTag:
-					_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v4.5.9"})
-				case "/dl/" + targetTag + "/SHA256SUMS":
-					sumHits.Add(1)
-					fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
-				default:
-					http.NotFound(w, r)
+		const fallbackStableTag = "v4.5.8"
+		fallbackAssetName := expectedAssetFilename(fallbackStableTag, "linux", "amd64")
+		fallbackCases := []struct {
+			name    string
+			status  int
+			payload map[string]any
+		}{
+			{
+				name:    "authoritative_404_falls_back_to_tier2_latest",
+				status:  http.StatusNotFound,
+				payload: map[string]any{"message": "Not Found"},
+			},
+			{
+				name:    "draft_falls_back_to_tier2_latest",
+				status:  http.StatusOK,
+				payload: map[string]any{"tag_name": targetTag, "draft": true},
+			},
+			{
+				name:    "prerelease_falls_back_to_tier2_latest",
+				status:  http.StatusOK,
+				payload: map[string]any{"tag_name": targetTag, "prerelease": true},
+			},
+			{
+				name:    "tag_name_mismatch_falls_back_to_tier2_latest",
+				status:  http.StatusOK,
+				payload: map[string]any{"tag_name": "v4.5.9"},
+			},
+		}
+
+		for _, tc := range fallbackCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var tagHits, latestHits, sumHits atomic.Int32
+				var serverURL string
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/mirror/latest.json":
+						_ = json.NewEncoder(w).Encode(map[string]any{"tagName": targetTag})
+					case "/repos/xJogger/MangaAlpha/releases/tags/" + targetTag:
+						tagHits.Add(1)
+						w.WriteHeader(tc.status)
+						_ = json.NewEncoder(w).Encode(tc.payload)
+					case "/repos/xJogger/MangaAlpha/releases/latest":
+						latestHits.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"tag_name":     fallbackStableTag,
+							"html_url":     "https://github.com/xJogger/MangaAlpha/releases/tag/" + fallbackStableTag,
+							"body":         "Real latest release from Tier 2",
+							"published_at": "2026-12-17T00:00:00Z",
+							"assets": []map[string]any{
+								{"name": fallbackAssetName, "browser_download_url": serverURL + "/dl/" + fallbackStableTag + "/" + fallbackAssetName, "size": 1024},
+								{"name": "SHA256SUMS", "browser_download_url": serverURL + "/dl/" + fallbackStableTag + "/SHA256SUMS", "size": 64},
+							},
+						})
+					case "/dl/" + targetTag + "/SHA256SUMS":
+						sumHits.Add(1)
+						w.WriteHeader(http.StatusServiceUnavailable)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer ts.Close()
+				serverURL = ts.URL
+
+				svc := NewService(nil, nil)
+				defer svc.Close()
+				svc.SetCurrentVersion("v4.5.2")
+				svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+				svc.releaseDownloadBaseURL = ts.URL + "/dl"
+				svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+				svc.goos = "linux"
+				svc.goarch = "amd64"
+				svc.allowLoopbackTest = true
+
+				st, err := svc.CheckNow(ctx)
+				if err != nil {
+					t.Fatalf("%s CheckNow failed: %v", tc.name, err)
 				}
-			}))
-			defer ts.Close()
-
-			svc := NewService(nil, nil)
-			defer svc.Close()
-			svc.SetCurrentVersion("v4.5.2")
-			svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
-			svc.releaseDownloadBaseURL = ts.URL + "/dl"
-			svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
-			svc.goos = "linux"
-			svc.goarch = "amd64"
-			svc.allowLoopbackTest = true
-
-			st, err := svc.CheckNow(ctx)
-			if err != nil {
-				t.Fatalf("CheckNow tag mismatch degradation failed: %v", err)
-			}
-			if sumHits.Load() != 1 || st.LatestVersion != targetTag || st.ReleaseNotes != mirrorReleaseNotesNotice {
-				t.Fatalf("unexpected tag mismatch degradation result: sumHits=%d st=%+v", sumHits.Load(), st)
-			}
-		})
+				if sumHits.Load() != 0 || tagHits.Load() != 1 || latestHits.Load() != 1 {
+					t.Fatalf("%s expected tagHits=1 latestHits=1 sumHits=0, got tag=%d latest=%d sum=%d",
+						tc.name, tagHits.Load(), latestHits.Load(), sumHits.Load())
+				}
+				if !st.HasUpdate || st.LatestVersion != fallbackStableTag || st.ChecksumsUnavailable ||
+					st.ReleaseNotes != "Real latest release from Tier 2" {
+					t.Fatalf("%s unexpected Tier 2 fallback status: %+v", tc.name, st)
+				}
+			})
+		}
 	})
 }
 
@@ -961,5 +1006,353 @@ func TestAutoCheckExponentialBackoffAndManualBypass(t *testing.T) {
 	svc.mu.RUnlock()
 	if failsAfterOK != 0 {
 		t.Fatalf("expected autoCheckFailures reset to 0 after success, got %d", failsAfterOK)
+	}
+}
+
+func TestTimeoutBudgetPartialDiscoveryAndIndependentSaveCached(t *testing.T) {
+	if mirrorProbeTimeout != 5*time.Second {
+		t.Fatalf("mirrorProbeTimeout = %v, want 5s so serial probe chain stays well below 45s", mirrorProbeTimeout)
+	}
+	serialMax := mirrorProbeTimeout + apiProbeTimeout + webRedirectProbeTimeout + checksumsProbeTimeout
+	if serialMax >= 45*time.Second {
+		t.Fatalf("worst-case serial probes (%v) must stay below 45s top-level timeout", serialMax)
+	}
+
+	t.Run("parent_deadline_exceeded_preserves_checksums_unavailable_and_persists_to_sqlite", func(t *testing.T) {
+		store, err := database.Open(filepath.Join(t.TempDir(), "deadline-partial.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/mirror/latest.json":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tagName":     "v4.6.0",
+					"publishedAt": "2026-12-18T00:00:00Z",
+				})
+			case "/repos/xJogger/MangaAlpha/releases/tags/v4.6.0":
+				w.WriteHeader(http.StatusTooManyRequests)
+			case "/dl/v4.6.0/SHA256SUMS":
+				select {
+				case <-time.After(800 * time.Millisecond):
+					w.WriteHeader(http.StatusOK)
+				case <-r.Context().Done():
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		svc := NewService(store, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.5.2")
+		svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+		svc.releaseDownloadBaseURL = ts.URL + "/dl"
+		svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+		svc.goos = "linux"
+		svc.goarch = "amd64"
+		svc.allowLoopbackTest = true
+
+		// Parent ctx expires while SHA256SUMS hangs (DeadlineExceeded, NOT Canceled).
+		shortCtx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+		defer cancel()
+
+		st, err := svc.CheckNow(shortCtx)
+		if err != nil {
+			t.Fatalf("expected DeadlineExceeded on SHA256SUMS to preserve partial discovery, got err=%v", err)
+		}
+		if !st.HasUpdate || st.LatestVersion != "v4.6.0" || !st.ChecksumsUnavailable {
+			t.Fatalf("expected HasUpdate=true LatestVersion=v4.6.0 ChecksumsUnavailable=true, got %+v", st)
+		}
+
+		// Verify saveCached used independent 2s DB timeout and actually wrote SQLite despite expired shortCtx!
+		raw, dbErr := store.GetSetting(context.Background(), SettingUpdateCacheJSON)
+		if dbErr != nil || !strings.Contains(raw, `"latestVersion":"v4.6.0"`) || !strings.Contains(raw, `"checksumsUnavailable":true`) {
+			t.Fatalf("expected partial discovery persisted to SQLite despite expired caller ctx, got raw=%q err=%v", raw, dbErr)
+		}
+	})
+
+	t.Run("explicit_context_cancel_does_not_persist_partial_discovery", func(t *testing.T) {
+		store, err := database.Open(filepath.Join(t.TempDir(), "cancel-partial.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		sumStarted := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/mirror/latest.json":
+				_ = json.NewEncoder(w).Encode(map[string]any{"tagName": "v4.6.0"})
+			case "/repos/xJogger/MangaAlpha/releases/tags/v4.6.0":
+				w.WriteHeader(http.StatusTooManyRequests)
+			case "/dl/v4.6.0/SHA256SUMS":
+				close(sumStarted)
+				<-r.Context().Done()
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+
+		svc := NewService(store, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("v4.5.2")
+		svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+		svc.releaseDownloadBaseURL = ts.URL + "/dl"
+		svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+		svc.allowLoopbackTest = true
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-sumStarted
+			cancel()
+		}()
+
+		st, err := svc.CheckNow(cancelCtx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if st.LatestVersion != "" || st.HasUpdate {
+			t.Fatalf("expected no cached partial discovery on explicit cancel, got %+v", st)
+		}
+	})
+}
+
+func TestPointerOnlyCacheRollbackAndDevVersionHydration(t *testing.T) {
+	ctx := context.Background()
+	const targetTag = "v4.6.0"
+	assetName := expectedAssetFilename(targetTag, "linux", "amd64")
+
+	t.Run("dev_version_bypasses_pointer_short_circuit_and_hydrates_assets", func(t *testing.T) {
+		var mirrorHits, tagHits atomic.Int32
+		var serverURL string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/mirror/latest.json":
+				mirrorHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{"tagName": targetTag})
+			case "/repos/xJogger/MangaAlpha/releases/tags/" + targetTag:
+				tagHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": targetTag,
+					"body":     "Hydrated dev notes",
+					"assets": []map[string]any{
+						{"name": assetName, "browser_download_url": serverURL + "/dl/" + targetTag + "/" + assetName, "size": 4096},
+						{"name": "SHA256SUMS", "browser_download_url": serverURL + "/dl/" + targetTag + "/SHA256SUMS", "size": 64},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		serverURL = ts.URL
+
+		svc := NewService(nil, nil)
+		defer svc.Close()
+		svc.SetCurrentVersion("dev")
+		svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+		svc.releaseDownloadBaseURL = ts.URL + "/dl"
+		svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+		svc.goos = "linux"
+		svc.goarch = "amd64"
+		svc.allowLoopbackTest = true
+
+		st, err := svc.CheckNow(ctx)
+		if err != nil {
+			t.Fatalf("CheckNow for dev failed: %v", err)
+		}
+		if mirrorHits.Load() != 1 || tagHits.Load() != 1 {
+			t.Fatalf("dev version must hydrate via tag API instead of pointer short-circuit; mirror=%d tag=%d",
+				mirrorHits.Load(), tagHits.Load())
+		}
+		if st.AssetName != assetName || st.AssetURL == "" || st.ChecksumsURL == "" || st.ReleaseNotes != "Hydrated dev notes" {
+			t.Fatalf("expected hydrated assets for dev version, got %+v", st)
+		}
+	})
+
+	t.Run("rollback_to_older_binary_clears_pointer_only_cache_and_rehydrates", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "rollback-pointer.db")
+		store, err := database.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		installDir := t.TempDir()
+		bin := filepath.Join(installDir, "mangaalpha")
+		if err := os.WriteFile(bin, []byte("v4.5.2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var mirrorHits, tagHits atomic.Int32
+		var serverURL string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/mirror/latest.json":
+				mirrorHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tagName":     targetTag,
+					"publishedAt": "2026-12-18T00:00:00Z",
+				})
+			case "/repos/xJogger/MangaAlpha/releases/tags/" + targetTag:
+				tagHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": targetTag,
+					"body":     "Full release notes",
+					"assets": []map[string]any{
+						{"name": assetName, "browser_download_url": serverURL + "/dl/" + targetTag + "/" + assetName, "size": 2048},
+						{"name": "SHA256SUMS", "browser_download_url": serverURL + "/dl/" + targetTag + "/SHA256SUMS", "size": 64},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		serverURL = ts.URL
+
+		now := time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)
+		// Step 1: Running v4.6.0 persists PointerOnly=true cache with zero GitHub requests.
+		svcNew := NewService(store, nil)
+		svcNew.SetCurrentVersion(targetTag)
+		svcNew.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+		svcNew.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+		svcNew.goos = "linux"
+		svcNew.goarch = "amd64"
+		svcNew.inDocker = false
+		svcNew.allowLoopbackTest = true
+		svcNew.nowFunc = func() time.Time { return now }
+
+		if _, err := svcNew.CheckNow(ctx); err != nil {
+			t.Fatalf("v4.6.0 CheckNow failed: %v", err)
+		}
+		if mirrorHits.Load() != 1 || tagHits.Load() != 0 {
+			t.Fatalf("v4.6.0 up-to-date expected mirror=1 tag=0, got mirror=%d tag=%d", mirrorHits.Load(), tagHits.Load())
+		}
+		rawSaved, err := store.GetSetting(ctx, SettingUpdateCacheJSON)
+		if err != nil || !strings.Contains(rawSaved, `"pointerOnly":true`) {
+			t.Fatalf("expected persisted pointerOnly:true cache, got %q err=%v", rawSaved, err)
+		}
+
+		// Step 2: Downgrading via SetCurrentVersion("v4.5.2") clears PointerOnly cache and never falsely reports missing package.
+		svcNew.SetEnvProbe(&EnvProbe{
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v4.5.2",
+			ExecutablePath: bin, Args0: bin, TempDir: "/nonexistent-tmp",
+		})
+		svcNew.SetCurrentVersion("v4.5.2")
+		stAfterRollback := svcNew.Status(ctx)
+		if stAfterRollback.HasUpdate || stAfterRollback.LatestVersion != "" || !stAfterRollback.SelfUpdateSupported ||
+			strings.Contains(stAfterRollback.SelfUpdateReason, "缺少") {
+			t.Fatalf("SetCurrentVersion rollback must clear unhydrated PointerOnly cache without false missing-asset error: %+v", stAfterRollback)
+		}
+		if _, applyErr := svcNew.StartSelfUpdate(ctx, ApplyRequest{Version: targetTag}); !errors.Is(applyErr, ErrNoUpdateAvailable) {
+			t.Fatalf("expected ErrNoUpdateAvailable before hydration, got %v", applyErr)
+		}
+		svcNew.Close()
+
+		// Step 3: Fresh restart on rolled-back binary v4.5.2 with PointerOnly cache in SQLite -> loadCached clears it.
+		if err := store.SetSetting(ctx, SettingUpdateCacheJSON, rawSaved); err != nil {
+			t.Fatal(err)
+		}
+		svcOld := NewService(store, nil)
+		defer svcOld.Close()
+		svcOld.currentVersion = "v4.5.2"
+		svcOld.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+		svcOld.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+		svcOld.goos = "linux"
+		svcOld.goarch = "amd64"
+		svcOld.inDocker = false
+		svcOld.allowLoopbackTest = true
+		svcOld.nowFunc = func() time.Time { return now.Add(5 * time.Minute) }
+		svcOld.SetEnvProbe(&EnvProbe{
+			GOOS: "linux", GOARCH: "amd64", CurrentVersion: "v4.5.2",
+			ExecutablePath: bin, Args0: bin, TempDir: "/nonexistent-tmp",
+		})
+		svcOld.loadCached(ctx)
+
+		stLoaded := svcOld.Status(ctx)
+		if stLoaded.HasUpdate || stLoaded.LatestVersion != "" || !stLoaded.SelfUpdateSupported {
+			t.Fatalf("loadCached on rollback must clear PointerOnly cache cleanly, got %+v", stLoaded)
+		}
+		rawCleared, _ := store.GetSetting(ctx, SettingUpdateCacheJSON)
+		if strings.TrimSpace(rawCleared) != "" {
+			t.Fatalf("expected DB cache cleared after rollback loadCached, got %q", rawCleared)
+		}
+
+		// Step 4: Even if an unhydrated PointerOnly entry is somehow in memory, Status masks it AND maybeAutoCheck immediately re-checks!
+		svcOld.mu.Lock()
+		svcOld.cached = cachedRelease{
+			LatestVersion: targetTag,
+			PointerOnly:   true,
+			CheckedAt:     now.Format(time.RFC3339),
+		}
+		svcOld.mu.Unlock()
+		stMasked := svcOld.Status(ctx)
+		if stMasked.HasUpdate || stMasked.LatestVersion != "" || !stMasked.SelfUpdateSupported {
+			t.Fatalf("Status must mask in-memory unhydrated PointerOnly cache, got %+v", stMasked)
+		}
+		svcOld.maybeAutoCheck()
+		if tagHits.Load() != 1 {
+			t.Fatalf("maybeAutoCheck must immediately re-check unhydrated PointerOnly cache without 24h throttle; tagHits=%d", tagHits.Load())
+		}
+		stHydrated := svcOld.Status(ctx)
+		if !stHydrated.HasUpdate || !stHydrated.SelfUpdateSupported || stHydrated.AssetName != assetName || stHydrated.AssetURL == "" {
+			t.Fatalf("expected fully hydrated release after maybeAutoCheck, got %+v", stHydrated)
+		}
+	})
+}
+
+func TestAutoCheckAheadLocalVersionRetains24hThrottle(t *testing.T) {
+	var mirrorHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mirror/latest.json" {
+			mirrorHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tagName":     "v4.6.0",
+				"publishedAt": "2026-12-18T00:00:00Z",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	svc := NewService(nil, nil)
+	defer svc.Close()
+	svc.SetCurrentVersion("v4.6.1") // Ahead of mirror v4.6.0 right after release
+	svc.releaseAPIURL = ts.URL + "/repos/xJogger/MangaAlpha/releases/latest"
+	svc.SetMirrorLatestURL(ts.URL + "/mirror/latest.json")
+	svc.allowLoopbackTest = true
+	svc.nowFunc = func() time.Time { return now }
+
+	// First tick hits mirror once and stores stale display-masked cache with CheckedAt.
+	svc.maybeAutoCheck()
+	if got := mirrorHits.Load(); got != 1 {
+		t.Fatalf("initial maybeAutoCheck mirrorHits = %d, want 1", got)
+	}
+	if st := svc.Status(context.Background()); st.HasUpdate || st.LatestVersion != "" {
+		t.Fatalf("expected display fields hidden for stale mirror tag, got %+v", st)
+	}
+
+	// Hourly ticks across the next 23 hours MUST stay throttled (zero extra mirror requests).
+	for h := 1; h < 24; h++ {
+		now = time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC).Add(time.Duration(h) * time.Hour)
+		svc.maybeAutoCheck()
+		if got := mirrorHits.Load(); got != 1 {
+			t.Fatalf("ahead local version must keep 24h throttle at +%dh, got mirrorHits=%d", h, got)
+		}
+	}
+
+	// At +24h, throttle expires and mirror is queried again.
+	now = time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC).Add(DefaultCheckInterval)
+	svc.maybeAutoCheck()
+	if got := mirrorHits.Load(); got != 2 {
+		t.Fatalf("expected mirror check after 24h interval, got mirrorHits=%d", got)
 	}
 }

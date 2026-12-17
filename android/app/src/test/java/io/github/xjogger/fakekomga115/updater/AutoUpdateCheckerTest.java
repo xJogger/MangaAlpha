@@ -2,6 +2,9 @@ package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Looper;
 
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
@@ -13,6 +16,8 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowConnectivityManager;
+import org.robolectric.shadows.ShadowNetworkCapabilities;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -52,6 +57,7 @@ public class AutoUpdateCheckerTest {
         GitHubApkUpdater.resetTestHooks();
         AutoUpdateChecker.resetForTest(app);
         AutoUpdateChecker.setClockForTest(nowMs::get);
+        AutoUpdateChecker.setConnectedOverrideForTest(true);
         AutoUpdateChecker.setMeteredOverrideForTest(false);
         AutoUpdateChecker.setInstalledVersionOverrideForTest("4.5.2");
         AutoUpdateChecker.setExecutorForTest(Runnable::run);
@@ -252,6 +258,120 @@ public class AutoUpdateCheckerTest {
         AutoUpdateChecker.setInstalledVersionOverrideForTest("4.7.0");
         assertNull(AutoUpdateChecker.getCachedAvailableVersion(app));
         assertNull(AutoUpdateChecker.getCachedAvailableRelease(app, true));
+    }
+
+    @Test
+    public void offlineOrNoInternetSkipsCheckWithoutRecording6hFailureLockout() {
+        AtomicInteger networkHits = new AtomicInteger();
+        GitHubApkUpdater.setHttpClientForTest(new OkHttpClient.Builder()
+                .addInterceptor(chain -> {
+                    networkHits.incrementAndGet();
+                    throw new IOException("must not be called while offline");
+                })
+                .build());
+
+        // 1. Test hook override: offline -> shouldAutoCheck=false, zero requests, zero KEY_LAST_FAIL_AT_MS.
+        AutoUpdateChecker.setConnectedOverrideForTest(false);
+        assertFalse(AutoUpdateChecker.shouldAutoCheck(app, BASE_TIME_MS));
+        AutoUpdateChecker.maybeCheckInBackground(app, r -> { throw new AssertionError("must not notify offline"); });
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(0, networkHits.get());
+        SharedPreferences prefs = app.getSharedPreferences(AutoUpdateChecker.PREFS_NAME, Context.MODE_PRIVATE);
+        assertEquals(0L, prefs.getLong(AutoUpdateChecker.KEY_LAST_FAIL_AT_MS, 0L));
+
+        // 2. Real ConnectivityManager path (override cleared): activeNetwork == null -> offline skip.
+        AutoUpdateChecker.setConnectedOverrideForTest(null);
+        ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+        ShadowConnectivityManager shadowCm = shadowOf(cm);
+        shadowCm.setDefaultNetworkActive(false);
+        Network active = cm.getActiveNetwork();
+        if (active != null) {
+            NetworkCapabilities noInternet = ShadowNetworkCapabilities.newInstance();
+            shadowCm.setNetworkCapabilities(active, noInternet);
+        }
+        assertFalse(AutoUpdateChecker.shouldAutoCheck(app, BASE_TIME_MS));
+        AutoUpdateChecker.maybeCheckInBackground(app, null);
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(0, networkHits.get());
+        assertEquals(0L, prefs.getLong(AutoUpdateChecker.KEY_LAST_FAIL_AT_MS, 0L));
+
+        // 3. Restoring Wi-Fi with NET_CAPABILITY_INTERNET immediately allows check (no 6h lockout!).
+        if (active != null) {
+            NetworkCapabilities wifiInternet = ShadowNetworkCapabilities.newInstance();
+            shadowOf(wifiInternet).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            shadowOf(wifiInternet).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+            shadowOf(wifiInternet).addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+            shadowCm.setNetworkCapabilities(active, wifiInternet);
+            assertTrue(AutoUpdateChecker.shouldAutoCheck(app, BASE_TIME_MS));
+        }
+    }
+
+    @Test
+    public void nonInstallableNewerReleaseMissingApkOrChecksumsNeverNotifiesOrCachesOrLocks24h() {
+        AtomicInteger requests = new AtomicInteger();
+        AtomicBoolean publishAssets = new AtomicBoolean(false);
+        String asset = GitHubApkUpdater.defaultAssetName();
+        GitHubApkUpdater.setHttpClientForTest(new OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor(chain -> {
+                    requests.incrementAndGet();
+                    Request req = chain.request();
+                    String url = req.url().toString();
+                    if ("https://malpha.cc/releases/latest.json".equals(url)) {
+                        return okJson(req, "{\"tagName\":\"v4.7.0\"}");
+                    }
+                    if ("https://api.github.com/repos/xJogger/MangaAlpha/releases/tags/v4.7.0".equals(url)) {
+                        if (!publishAssets.get()) {
+                            // Server-only release or CI still building APK -> assets list lacks APK & SHA256SUMS.
+                            return okJson(req, "{\"tag_name\":\"v4.7.0\",\"body\":\"Server only\",\"assets\":[]}");
+                        }
+                        return okJson(req, "{"
+                                + "\"tag_name\":\"v4.7.0\",\"body\":\"APK ready\",\"assets\":["
+                                + "{\"name\":\"" + asset + "\",\"size\":4096,"
+                                + "\"browser_download_url\":\"https://github.com/xJogger/MangaAlpha/releases/download/v4.7.0/" + asset + "\"},"
+                                + "{\"name\":\"SHA256SUMS\",\"size\":64,"
+                                + "\"browser_download_url\":\"https://github.com/xJogger/MangaAlpha/releases/download/v4.7.0/SHA256SUMS\"}"
+                                + "]}");
+                    }
+                    return errorResponse(req, 404);
+                })
+                .build());
+
+        AtomicReference<GitHubApkUpdater.Release> notified = new AtomicReference<>();
+        AutoUpdateChecker.maybeCheckInBackground(app, notified::set);
+        shadowOf(Looper.getMainLooper()).idle();
+
+        assertNull("Non-installable release must not trigger home reminder", notified.get());
+        assertNull("Non-installable release must not expose cached version", AutoUpdateChecker.getCachedAvailableVersion(app));
+        assertNull("Settings must not synthesize 404 download URLs for non-installable release",
+                AutoUpdateChecker.getCachedAvailableRelease(app, true));
+        SharedPreferences prefs = app.getSharedPreferences(AutoUpdateChecker.PREFS_NAME, Context.MODE_PRIVATE);
+        assertEquals("Non-installable release must not lock 24h KEY_LAST_CHECK_AT_MS",
+                0L, prefs.getLong(AutoUpdateChecker.KEY_LAST_CHECK_AT_MS, 0L));
+        assertEquals("Non-installable release records 6h backoff instead of 24h lock",
+                BASE_TIME_MS, prefs.getLong(AutoUpdateChecker.KEY_LAST_FAIL_AT_MS, 0L));
+        assertEquals("", prefs.getString(AutoUpdateChecker.KEY_LATEST_VERSION, ""));
+
+        // Manual check result with missing APK/checksums also refuses to cache or lock 24h.
+        GitHubApkUpdater.Release incompleteManual = new GitHubApkUpdater.Release("v4.7.0", "Notes", 0L, null, null);
+        AutoUpdateChecker.recordManualCheckResult(app, incompleteManual);
+        assertNull(AutoUpdateChecker.getCachedAvailableVersion(app));
+        assertNull(AutoUpdateChecker.getCachedAvailableRelease(app, true));
+        assertEquals(0L, prefs.getLong(AutoUpdateChecker.KEY_LAST_CHECK_AT_MS, 0L));
+
+        // After 6h backoff (well before 24h), once CI finishes uploading APK + SHA256SUMS, retry succeeds and notifies!
+        publishAssets.set(true);
+        nowMs.addAndGet(AutoUpdateChecker.FAIL_BACKOFF_MS);
+        assertTrue(AutoUpdateChecker.shouldAutoCheck(app, nowMs.get()));
+        AutoUpdateChecker.maybeCheckInBackground(app, notified::set);
+        shadowOf(Looper.getMainLooper()).idle();
+
+        assertNotNull("Installable release after retry must notify listener", notified.get());
+        assertEquals("v4.7.0", notified.get().version);
+        assertEquals("v4.7.0", AutoUpdateChecker.getCachedAvailableVersion(app));
+        assertNotNull(AutoUpdateChecker.getCachedAvailableRelease(app, true));
+        assertEquals(nowMs.get(), prefs.getLong(AutoUpdateChecker.KEY_LAST_CHECK_AT_MS, 0L));
     }
 
     private static Response okJson(Request request, String body) {

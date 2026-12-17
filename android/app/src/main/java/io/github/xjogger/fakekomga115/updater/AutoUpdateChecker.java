@@ -2,6 +2,11 @@ package io.github.xjogger.fakekomga115.updater;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -50,6 +55,7 @@ public final class AutoUpdateChecker {
     private static volatile Clock testClock;
     private static volatile Executor testExecutor;
     private static volatile Boolean testMeteredOverride;
+    private static volatile Boolean testConnectedOverride;
     private static volatile String testInstalledVersionOverride;
 
     private AutoUpdateChecker() {}
@@ -66,14 +72,19 @@ public final class AutoUpdateChecker {
         testMeteredOverride = metered;
     }
 
+    public static void setConnectedOverrideForTest(Boolean connected) {
+        testConnectedOverride = connected;
+    }
+
     static void setInstalledVersionOverrideForTest(String version) {
         testInstalledVersionOverride = version;
     }
 
-    static void resetForTest(Context context) {
+    public static void resetForTest(Context context) {
         testClock = null;
         testExecutor = null;
         testMeteredOverride = null;
+        testConnectedOverride = null;
         testInstalledVersionOverride = null;
         IN_FLIGHT.set(false);
         if (context != null) {
@@ -86,11 +97,14 @@ public final class AutoUpdateChecker {
     }
 
     /**
-     * Returns true only when unmetered and past the 24h success interval and 6h failure backoff.
+     * Returns true only when an active internet-capable unmetered network is present and past
+     * the 24h success interval and 6h failure backoff. Offline/waking devices skip silently
+     * without recording a 6h failure lockout. INVARIANT(§6.12)
      */
     public static boolean shouldAutoCheck(Context ctx, long nowMs) {
         if (ctx == null) return false;
         Context appCtx = appContext(ctx);
+        if (!hasActiveInternetConnection(appCtx)) return false;
         if (isMeteredNetwork(appCtx)) return false;
         SharedPreferences sp = prefs(appCtx);
         long lastCheck = sp.getLong(KEY_LAST_CHECK_AT_MS, 0L);
@@ -106,8 +120,9 @@ public final class AutoUpdateChecker {
 
     /**
      * Singleflight silent background check on an IO thread. Invokes [listener] on the main thread
-     * only when an un-dismissed newer official release is discovered. Failures are silently logged
-     * via sanitized [DiagnosticsLog] without dialogs or toasts. INVARIANT(§6.12)
+     * only when an un-dismissed newer official installable release (both APK and SHA256SUMS) is
+     * discovered. Offline states skip without recording failure backoff; failures are silently
+     * logged via sanitized [DiagnosticsLog] without dialogs or toasts. INVARIANT(§6.12)
      */
     public static void maybeCheckInBackground(Context ctx, Listener listener) {
         if (ctx == null) return;
@@ -117,15 +132,27 @@ public final class AutoUpdateChecker {
         try {
             backgroundExecutor().execute(() -> {
                 try {
-                    if (isMeteredNetwork(appCtx)) return;
+                    if (!hasActiveInternetConnection(appCtx) || isMeteredNetwork(appCtx)) return;
                     String installed = effectiveInstalledVersion(appCtx);
                     GitHubApkUpdater.Release release = GitHubApkUpdater.latest(
                             GitHubApkUpdater.defaultAssetName(), installed);
+                    if (release == null || !GitHubApkUpdater.isOfficialReleaseTag(release.version)) {
+                        prefs(appCtx).edit().putLong(KEY_LAST_FAIL_AT_MS, currentTimeMillis()).apply();
+                        return;
+                    }
+                    boolean isNewer = GitHubApkUpdater.newer(release.version, installed);
+                    if (isNewer && !isInstallableRelease(release)) {
+                        // Server-only release or CI still uploading APK/SHA256SUMS: never show home
+                        // banner, never cache an uninstallable version (prevents 404 install button),
+                        // and do not lock the 24h KEY_LAST_CHECK_AT_MS window. INVARIANT(§6.12)
+                        clearCachedIfMatchingVersion(appCtx, release.version);
+                        prefs(appCtx).edit().putLong(KEY_LAST_FAIL_AT_MS, currentTimeMillis()).apply();
+                        DiagnosticsLog.append(appCtx, "info", "android_update", "auto_check_asset_pending",
+                                "ASSET_PENDING", "Release missing APK or SHA256SUMS");
+                        return;
+                    }
                     saveCheckSuccess(appCtx, release, currentTimeMillis());
-                    if (release != null
-                            && GitHubApkUpdater.isOfficialReleaseTag(release.version)
-                            && GitHubApkUpdater.newer(release.version, installed)
-                            && !isVersionDismissed(prefs(appCtx), release.version)) {
+                    if (isNewer && !isVersionDismissed(prefs(appCtx), release.version)) {
                         if (listener != null) {
                             MAIN_HANDLER.post(() -> listener.onUpdateAvailable(release));
                         }
@@ -145,11 +172,18 @@ public final class AutoUpdateChecker {
 
     /**
      * Records a successful manual update check result so automatic checks respect the 24h window
-     * and settings/home views share the latest cached version metadata.
+     * and settings/home views share the latest cached version metadata. Newer releases missing APK
+     * or SHA256SUMS are never cached as installable or allowed to lock the 24h check window.
      */
     public static void recordManualCheckResult(Context ctx, GitHubApkUpdater.Release release) {
         if (ctx == null || release == null || !GitHubApkUpdater.isOfficialReleaseTag(release.version)) return;
-        saveCheckSuccess(appContext(ctx), release, currentTimeMillis());
+        Context appCtx = appContext(ctx);
+        String installed = effectiveInstalledVersion(appCtx);
+        if (GitHubApkUpdater.newer(release.version, installed) && !isInstallableRelease(release)) {
+            clearCachedIfMatchingVersion(appCtx, release.version);
+            return;
+        }
+        saveCheckSuccess(appCtx, release, currentTimeMillis());
     }
 
     /**
@@ -235,10 +269,52 @@ public final class AutoUpdateChecker {
         return BuildConfig.VERSION_NAME == null ? "" : BuildConfig.VERSION_NAME.trim();
     }
 
+    private static boolean isInstallableRelease(GitHubApkUpdater.Release release) {
+        return release != null && release.apk != null && release.checksums != null;
+    }
+
+    private static void clearCachedIfMatchingVersion(Context appCtx, String version) {
+        if (version == null) return;
+        String clean = version.trim();
+        SharedPreferences sp = prefs(appCtx);
+        String cached = trimOrEmpty(sp.getString(KEY_LATEST_VERSION, ""));
+        if (!cached.isEmpty() && cached.equalsIgnoreCase(clean)) {
+            sp.edit()
+                    .remove(KEY_LATEST_VERSION)
+                    .remove(KEY_LATEST_NOTES)
+                    .remove(KEY_LATEST_APK_SIZE)
+                    .apply();
+        }
+    }
+
     private static boolean isMeteredNetwork(Context appCtx) {
         Boolean override = testMeteredOverride;
         if (override != null) return override;
         return CellularNetworkGuard.isMetered(appCtx);
+    }
+
+    private static boolean hasActiveInternetConnection(Context appCtx) {
+        Boolean override = testConnectedOverride;
+        if (override != null) return override;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            }
+            return isLegacyNetworkConnected(cm);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isLegacyNetworkConnected(ConnectivityManager cm) {
+        NetworkInfo info = cm.getActiveNetworkInfo();
+        return info != null && info.isConnected();
     }
 
     private static long currentTimeMillis() {

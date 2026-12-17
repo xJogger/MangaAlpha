@@ -16,6 +16,8 @@ import android.widget.TextView;
 
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -47,9 +49,15 @@ public class MainActivityEinkTest {
     private static final String SERVER = "https://manga.example.com";
 
     @Before public void resetProvider() {
+        AutoUpdateChecker.resetForTest(RuntimeEnvironment.getApplication());
+        AutoUpdateChecker.setConnectedOverrideForTest(false);
         ShadowWebViewProvider.installed = true;
         ShadowServiceWorkerController.attempts = 0;
         ShadowServiceWorkerController.broken = false;
+    }
+
+    @After public void cleanAutoUpdate() {
+        AutoUpdateChecker.resetForTest(RuntimeEnvironment.getApplication());
     }
 
     @Test public void missingWebViewShowsNativeFallbackWithoutInitializingTheProvider() {

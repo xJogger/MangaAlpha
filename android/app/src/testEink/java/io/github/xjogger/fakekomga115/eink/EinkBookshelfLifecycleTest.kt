@@ -6,6 +6,7 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -37,6 +38,8 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker
+import kotlinx.coroutines.Job
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -111,6 +114,8 @@ class EinkBookshelfLifecycleTest {
         TofuCertStore.resetMemoryForTest()
         TofuCertStore.init(app)
         TofuCertStore.clearAll()
+        AutoUpdateChecker.resetForTest(app)
+        AutoUpdateChecker.setConnectedOverrideForTest(false)
         app.getSharedPreferences("bootstrap", Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences(EinkShelfPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("reader_progress_queue", Context.MODE_PRIVATE).edit().clear().commit()
@@ -391,6 +396,7 @@ class EinkBookshelfLifecycleTest {
         server.close()
         PlatformCookieStore.clearAll()
         TofuCertStore.clearAll()
+        AutoUpdateChecker.resetForTest(app)
         for (f in cleanupFiles) {
             f.deleteRecursively()
         }
@@ -2038,6 +2044,100 @@ class EinkBookshelfLifecycleTest {
             } finally {
                 gate.countDown()
                 seriesListGate.set(null)
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [23, 34], qualifiers = "zh-rCN-w600dp-h1020dp-notnight-mdpi")
+    fun inFlightLoadWithConfigurationChangedAndSamePageSizeNeverDeadlocksPageLoading() {
+        shelfTotalElements.set(90)
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            waitUntil {
+                stageOf(activity) == EinkAppStage.Shelf &&
+                    !pageLoadingOf(activity) &&
+                    seriesItemsOf(activity).isNotEmpty()
+            }
+
+            // Land on Libraries(page=4) with measured pageSize=9
+            invokePrivate(activity, "resetToRoute", arrayOf(EinkRoute::class.java), EinkRoute.Libraries(page = 4))
+            waitUntil {
+                !pageLoadingOf(activity) &&
+                    routeStackOf(activity).lastOrNull() is EinkRoute.Libraries &&
+                    routeEntriesOf(activity).last().pageSize == 9 &&
+                    seriesItemsOf(activity).isNotEmpty()
+            }
+            val initialEntryId = routeEntriesOf(activity).last().id
+            assertEquals(0, layoutEpochOf(activity))
+
+            // Part A: Idle state + configuration change that yields the same pageSize=9 triggers zero redundant requests.
+            val reqBeforeIdleConfig = recordedRequests.size
+            val idleConfig = Configuration(activity.resources.configuration).apply {
+                screenWidthDp += 1
+            }
+            activity.onConfigurationChanged(idleConfig)
+            drainComposeAndMainLooper()
+            assertEquals("Idle config change must bump layoutEpoch", 1, layoutEpochOf(activity))
+            assertEquals("Idle config change with same pageSize must update entry layoutEpoch", 1, routeEntriesOf(activity).last().layoutEpoch)
+            assertEquals(9, routeEntriesOf(activity).last().pageSize)
+            assertFalse("Idle state must remain not loading", pageLoadingOf(activity))
+            assertEquals(
+                "Idle config change with identical pageSize must issue zero redundant requests",
+                0,
+                recordedRequests.toList().drop(reqBeforeIdleConfig).count { it.startsWith("GET /admin/api/bookshelf/series") },
+            )
+
+            // Part B: In-flight load + configuration change yielding the SAME pageSize=9 must cancel stale job,
+            // re-trigger load after re-measure, recover pageLoading=false, and render cleanly without deadlocking!
+            val firstReqGate = CountDownLatch(1)
+            seriesListGate.set(firstReqGate)
+            val reqBeforeInFlight = recordedRequests.size
+            try {
+                invokePrivate(activity, "loadCurrentRoute", arrayOf(Boolean::class.javaPrimitiveType!!), false)
+                waitUntil {
+                    pageLoadingOf(activity) &&
+                        fieldOf<Job?>(activity, "loadJob")?.isActive == true
+                }
+
+                val inFlightConfig = Configuration(activity.resources.configuration).apply {
+                    screenWidthDp += 2
+                }
+                activity.onConfigurationChanged(inFlightConfig)
+                assertEquals("In-flight config change must bump layoutEpoch", 2, layoutEpochOf(activity))
+                assertTrue("Old in-flight loadJob must be cancelled on config change", fieldOf<Job?>(activity, "loadJob")?.isActive != true)
+                assertEquals(
+                    "pendingMeasureLoadEntryId must be armed for active route entry",
+                    initialEntryId,
+                    fieldOf<Long>(activity, "pendingMeasureLoadEntryId"),
+                )
+
+                // Release gate so the replacement request after re-measure completes cleanly.
+                seriesListGate.set(null)
+                firstReqGate.countDown()
+
+                waitUntil {
+                    !pageLoadingOf(activity) &&
+                        routeEntriesOf(activity).last().layoutEpoch == 2 &&
+                        routeEntriesOf(activity).last().pageSize == 9 &&
+                        seriesItemsOf(activity).isNotEmpty()
+                }
+                drainComposeAndMainLooper()
+
+                assertFalse("pageLoading must recover to false (never deadlock)", pageLoadingOf(activity))
+                assertEquals(4, routeStackOf(activity).last().currentPage())
+                assertEquals(9, routeEntriesOf(activity).last().pageSize)
+                assertEquals(0L, fieldOf<Long>(activity, "pendingMeasureLoadEntryId"))
+                val postConfigReqs = recordedRequests.toList()
+                    .drop(reqBeforeInFlight)
+                    .filter { it.startsWith("GET /admin/api/bookshelf/series") }
+                assertTrue(
+                    "Expected replacement /admin/api/bookshelf/series request at page=4&size=9; reqs=$postConfigReqs",
+                    postConfigReqs.any { extractQueryInt(it, "page", -1) == 4 && extractQueryInt(it, "size", -1) == 9 },
+                )
+            } finally {
+                seriesListGate.set(null)
+                firstReqGate.countDown()
             }
         }
     }

@@ -1341,6 +1341,25 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
   assert.equal(updaterCode.includes('"mangaalpha-arm64.apk"'), false);
   assert.match(updaterCode, /\bBuildConfig\.UPDATER_APK_ASSET\b/);
   assert.match(updaterCode, /\bServerHttp\.publicHttpsClient\s*\(\s*\)/);
+  assert.match(updaterCode, /\bshouldDegradeTagApiError\s*\(/);
+  assert.match(updaterCode, /\bdiscoveryHttpClient\s*\(\s*\)/);
+  assert.match(updaterCode, /\.readTimeout\s*\(\s*12\s*,\s*TimeUnit\.SECONDS\s*\)/);
+
+  // Download host whitelists (releaseAsset & assetRequest) must strictly exclude malpha.cc (§6.12).
+  for (const fnSig of [
+    /static\s+URI\s+releaseAsset\s*\([^)]*\)[^{]*\{/,
+    /private\s+static\s+Response\s+assetRequest\s*\([^)]*\)[^{]*\{/,
+  ]) {
+    const m = fnSig.exec(updaterCode);
+    assert.ok(m, `GitHubApkUpdater.java missing download host whitelist method matching ${fnSig}`);
+    const body = extractBalancedBlockFrom(updaterCode, m.index + m[0].length - 1);
+    assert.ok(body && body.length > 0, `failed to extract balanced body for ${fnSig}`);
+    assert.equal(
+      body.toLowerCase().includes('malpha.cc'),
+      false,
+      `GitHubApkUpdater download host whitelist (${fnSig}) must NEVER contain malpha.cc (§6.12)`
+    );
+  }
 
   const appMk = fs
     .readFileSync(path.join(REPO_ROOT, 'android/app/src/main/jni/Application.mk'), 'utf8')
@@ -1373,7 +1392,7 @@ test('invariant: §6.12 Android dual-flavor physical isolation, minSdk 23 TLS/ND
     assert.equal(buf.readUInt32BE(20), size);
   }
 
-  for (const pemName of ['isrg_root_x1.pem', 'isrg_root_x2.pem']) {
+  for (const pemName of ['isrg_root_x1.pem', 'isrg_root_x2.pem', 'gts_root_r1.pem', 'gts_root_r4.pem']) {
     const pemPath = path.join(
       REPO_ROOT,
       'android/app/src/main/resources/io/github/xjogger/fakekomga115/shell',

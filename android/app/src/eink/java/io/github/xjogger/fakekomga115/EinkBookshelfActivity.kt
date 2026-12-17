@@ -242,8 +242,17 @@ class EinkBookshelfActivity : AppCompatActivity() {
         lastConfigSignature = nextSig
         if (prevSig != null && prevSig != nextSig) {
             // Only real screen geometry/orientation/density changes invalidate cached page sizes
-            // across stack layers; pure route push/pop never bumps layoutEpoch. INVARIANT(§6.12)
+            // across stack layers; pure route push/pop never bumps layoutEpoch. Cancel any in-flight
+            // load and arm pendingMeasureLoadEntryId so same-pageSize re-measure never deadlocks
+            // pageLoading=true. INVARIANT(§6.12)
             layoutEpoch++
+            if (loadJob?.isActive == true) {
+                loadJob?.cancel()
+                val top = currentRouteEntry()
+                if (stage == EinkAppStage.Shelf && top.route != EinkRoute.Settings) {
+                    pendingMeasureLoadEntryId = top.id
+                }
+            }
         }
     }
 
@@ -939,6 +948,13 @@ class EinkBookshelfActivity : AppCompatActivity() {
             // Only real gridDensity/textScale or screen-config changes increment layoutEpoch;
             // pure route push/pop never invalidates lower stack layers. INVARIANT(§6.12)
             layoutEpoch++
+            if (loadJob?.isActive == true) {
+                loadJob?.cancel()
+                val top = currentRouteEntry()
+                if (stage == EinkAppStage.Shelf && top.route != EinkRoute.Settings) {
+                    pendingMeasureLoadEntryId = top.id
+                }
+            }
         }
     }
 
@@ -982,7 +998,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             pendingMeasureLoadEntryId = 0L
         }
 
-        val shouldLoad = oldSize == 0 || oldSize != newSize || waitingForLoad
+        val shouldLoad = oldSize == 0 || oldSize != newSize || waitingForLoad || (epochStale && pageLoading)
         if (shouldLoad) {
             loadCurrentRoute(silent = false)
         }

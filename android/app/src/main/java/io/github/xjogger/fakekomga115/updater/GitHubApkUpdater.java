@@ -16,7 +16,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -45,17 +47,48 @@ public final class GitHubApkUpdater {
     private static final String SUMS = "SHA256SUMS";
     private static final int MAX_MIRROR_JSON_BYTES = 64 * 1024;
     private static final int MAX_GITHUB_API_JSON_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_UA_VERSION_LEN = 64;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
     private static final Pattern VERSION = Pattern.compile("(?i)v?(\\d+)\\.(\\d+)\\.(\\d+)(-[a-z\\d.-]+)?(?:\\+[a-z\\d.-]+)?");
     private static final Pattern OFFICIAL_TAG = Pattern.compile("(?i)^v?(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)$");
 
     private static volatile OkHttpClient downloadClient;
+    private static volatile OkHttpClient discoveryClient;
     private static volatile OkHttpClient testClient;
     private static volatile String testMirrorLatestUrl;
     private static volatile String testGitHubApiLatestUrl;
     private static volatile String testGitHubApiTagBaseUrl;
     private static volatile String testGitHubWebLatestUrl;
     private static volatile boolean allowLoopbackDiscoveryForTest;
+
+    static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+    }
+
+    static final class UntrustedUpdateUrlException extends IOException {
+        UntrustedUpdateUrlException(String message) {
+            super(message);
+        }
+
+        UntrustedUpdateUrlException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    static final class AuthoritativeReleaseRejectionException extends IOException {
+        AuthoritativeReleaseRejectionException(String message) {
+            super(message);
+        }
+
+        AuthoritativeReleaseRejectionException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
 
     public interface Progress { void update(long downloaded, long total); }
 
@@ -125,6 +158,9 @@ public final class GitHubApkUpdater {
         if ((ver.startsWith("v") || ver.startsWith("V")) && ver.length() > 1 && Character.isDigit(ver.charAt(1))) {
             ver = ver.substring(1);
         }
+        if (ver.length() > MAX_UA_VERSION_LEN) {
+            ver = ver.substring(0, MAX_UA_VERSION_LEN);
+        }
         String flavor = sanitizeUaToken(BuildConfig.FLAVOR);
         if (flavor.isEmpty()) flavor = BuildConfig.IS_EINK_EDITION ? "eink" : "standard";
         return "MangaAlpha-Android/" + ver + " (" + flavor + "; API " + Build.VERSION.SDK_INT + ")";
@@ -145,7 +181,7 @@ public final class GitHubApkUpdater {
         return out.toString();
     }
 
-    private static OkHttpClient httpClient() {
+    static OkHttpClient httpClient() {
         OkHttpClient override = testClient;
         if (override != null) return override;
         OkHttpClient existing = downloadClient;
@@ -160,6 +196,21 @@ public final class GitHubApkUpdater {
                         .build();
             }
             return downloadClient;
+        }
+    }
+
+    static OkHttpClient discoveryHttpClient() {
+        OkHttpClient override = testClient;
+        if (override != null) return override;
+        OkHttpClient existing = discoveryClient;
+        if (existing != null) return existing;
+        synchronized (GitHubApkUpdater.class) {
+            if (discoveryClient == null) {
+                discoveryClient = httpClient().newBuilder()
+                        .readTimeout(12, TimeUnit.SECONDS)
+                        .build();
+            }
+            return discoveryClient;
         }
     }
 
@@ -204,17 +255,31 @@ public final class GitHubApkUpdater {
             }
             try {
                 return fetchReleaseFromGitHubApi(githubApiTagUri(tag), targetAsset, ua, tag);
-            } catch (Exception ignored) {
-                return fallbackReleaseForTag(tag, targetAsset);
+            } catch (Exception tagErr) {
+                if (isInterruptedError(tagErr) || tagErr instanceof UntrustedUpdateUrlException) {
+                    throw tagErr;
+                }
+                if (shouldDegradeTagApiError(tagErr)) {
+                    return fallbackReleaseForTag(tag, targetAsset);
+                }
+                // Authoritative tag API rejection (HTTP 404 / draft / prerelease / tag mismatch / bad JSON):
+                // never synthesize direct github.com links for an unverified tag; fall back to Tier 2. INVARIANT(§6.12)
+                throw tagErr;
             }
+        } catch (UntrustedUpdateUrlException e) {
+            throw e;
         } catch (Exception e) {
+            if (isInterruptedError(e)) throw e;
             lastFailure = e;
         }
 
         // Tier 2: GitHub API /releases/latest
         try {
             return fetchReleaseFromGitHubApi(githubApiLatestUri(), targetAsset, ua, null);
+        } catch (UntrustedUpdateUrlException e) {
+            throw e;
         } catch (Exception e) {
+            if (isInterruptedError(e)) throw e;
             lastFailure = e;
         }
 
@@ -226,11 +291,40 @@ public final class GitHubApkUpdater {
             }
             return fallbackReleaseForTag(tag, targetAsset);
         } catch (Exception e) {
+            if (isInterruptedError(e)) throw e;
             lastFailure = e;
         }
 
         if (lastFailure instanceof IOException) throw lastFailure;
         throw new IOException("无法获取最新版本信息", lastFailure);
+    }
+
+    static boolean shouldDegradeTagApiError(Exception e) {
+        if (e == null || isInterruptedError(e)) {
+            return false;
+        }
+        if (e instanceof UntrustedUpdateUrlException || e instanceof AuthoritativeReleaseRejectionException) {
+            return false;
+        }
+        if (e instanceof HttpStatusException) {
+            int code = ((HttpStatusException) e).statusCode;
+            return code == HttpURLConnection.HTTP_FORBIDDEN
+                    || code == 429
+                    || (code >= 500 && code <= 599);
+        }
+        if (e instanceof SocketTimeoutException) {
+            return true;
+        }
+        return e instanceof IOException;
+    }
+
+    private static boolean isInterruptedError(Throwable e) {
+        if (Thread.currentThread().isInterrupted()) {
+            return true;
+        }
+        // Note: SocketTimeoutException extends InterruptedIOException in Java; timeouts are
+        // recoverable network errors, not thread/call interrupts.
+        return e instanceof InterruptedIOException && !(e instanceof SocketTimeoutException);
     }
 
     static boolean isOfficialReleaseTag(String tag) {
@@ -316,7 +410,7 @@ public final class GitHubApkUpdater {
             Request req = baseRequest(current, ua)
                     .header("Accept", "application/json")
                     .build();
-            try (Response response = httpClient().newCall(req).execute()) {
+            try (Response response = discoveryHttpClient().newCall(req).execute()) {
                 int status = response.code();
                 if (status == HttpURLConnection.HTTP_OK) {
                     ResponseBody body = response.body();
@@ -347,29 +441,29 @@ public final class GitHubApkUpdater {
 
     private static Release fetchReleaseFromGitHubApi(URI endpoint, String assetName, String ua, String expectedTag) throws IOException {
         if (!isAllowedGitHubApiUri(endpoint)) {
-            throw new IOException("GitHub API 地址无效");
+            throw new UntrustedUpdateUrlException("GitHub API 地址无效");
         }
         JSONObject info;
         Request req = baseRequest(endpoint, ua)
                 .header("Accept", "application/vnd.github+json")
                 .build();
-        try (Response response = httpClient().newCall(req).execute()) {
+        try (Response response = discoveryHttpClient().newCall(req).execute()) {
             requireSuccess(response);
             ResponseBody body = response.body();
-            if (body == null) throw new IOException("GitHub 响应为空");
+            if (body == null) throw new AuthoritativeReleaseRejectionException("GitHub 响应为空");
             info = new JSONObject(ServerHttp.readText(body.byteStream(), MAX_GITHUB_API_JSON_BYTES));
         } catch (JSONException e) {
-            throw new IOException("GitHub 响应格式无效", e);
+            throw new AuthoritativeReleaseRejectionException("GitHub 响应格式无效", e);
         }
         if (info.optBoolean("draft", false) || info.optBoolean("prerelease", false)) {
-            throw new IOException("GitHub 返回了非正式版本");
+            throw new AuthoritativeReleaseRejectionException("GitHub 返回了非正式版本");
         }
         String tag = info.optString("tag_name", "").trim();
         if (!isOfficialReleaseTag(tag)) {
-            throw new IOException("GitHub 返回的版本号无效");
+            throw new AuthoritativeReleaseRejectionException("GitHub 返回的版本号无效");
         }
         if (expectedTag != null && !expectedTag.isEmpty() && !expectedTag.equals(tag)) {
-            throw new IOException("GitHub 返回的版本号不匹配");
+            throw new AuthoritativeReleaseRejectionException("GitHub 返回的版本号不匹配");
         }
         URI apk = null;
         URI checksums = null;
@@ -402,7 +496,7 @@ public final class GitHubApkUpdater {
             Request req = baseRequest(current, ua)
                     .header("Accept", "text/html,application/xhtml+xml")
                     .build();
-            try (Response response = httpClient().newCall(req).execute()) {
+            try (Response response = discoveryHttpClient().newCall(req).execute()) {
                 int status = response.code();
                 if (status >= 300 && status < 400) {
                     String location = response.header("Location");
@@ -583,16 +677,21 @@ public final class GitHubApkUpdater {
     static URI releaseAsset(String address, String tag, String name) throws IOException {
         if (address == null || tag == null || name == null || !isOfficialReleaseTag(tag)
                 || name.isEmpty() || name.indexOf('/') >= 0 || name.contains("..")) {
-            throw new IOException("GitHub 资源地址无效");
+            throw new UntrustedUpdateUrlException("GitHub 资源地址无效");
         }
-        URI uri = parseUri(address, "GitHub 资源地址无效");
+        URI uri;
+        try {
+            uri = URI.create(address);
+        } catch (IllegalArgumentException e) {
+            throw new UntrustedUpdateUrlException("GitHub 资源地址无效", e);
+        }
         // INVARIANT(§6.12)
         // Strictly lock APK and SHA256SUMS entry URLs to official https://github.com release path;
         // malpha.cc is strictly forbidden from hosting downloadable binaries or checksums.
         if (!trustedHttps(uri) || !"github.com".equalsIgnoreCase(uri.getHost())
                 || uri.getRawQuery() != null || uri.getRawFragment() != null
                 || !(RELEASE_PATH + tag + "/" + name).equals(uri.getPath())) {
-            throw new IOException("GitHub 资源地址无效");
+            throw new UntrustedUpdateUrlException("GitHub 资源地址无效");
         }
         return uri;
     }
@@ -669,6 +768,6 @@ public final class GitHubApkUpdater {
 
     private static void requireSuccess(Response response) throws IOException {
         int status = response.code();
-        if (status != HttpURLConnection.HTTP_OK) throw new IOException("GitHub HTTP " + status);
+        if (status != HttpURLConnection.HTTP_OK) throw new HttpStatusException(status, "GitHub HTTP " + status);
     }
 }

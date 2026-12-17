@@ -61,7 +61,7 @@ const (
 var (
 	apiProbeTimeout         = 10 * time.Second
 	webRedirectProbeTimeout = 10 * time.Second
-	mirrorProbeTimeout      = 10 * time.Second
+	mirrorProbeTimeout      = 5 * time.Second
 	checksumsProbeTimeout   = 10 * time.Second
 )
 
@@ -171,6 +171,7 @@ type cachedRelease struct {
 	AssetSize            int64  `json:"assetSize"`
 	ChecksumsURL         string `json:"checksumsUrl"`
 	ChecksumsUnavailable bool   `json:"checksumsUnavailable,omitempty"`
+	PointerOnly          bool   `json:"pointerOnly,omitempty"`
 	CheckedAt            string `json:"checkedAt"`
 }
 
@@ -345,7 +346,12 @@ func (s *Service) SetCurrentVersion(v string) {
 		s.evictedCached = s.cached
 		s.cached = cachedRelease{}
 		clearPersisted = true
-	} else if s.cached.LatestVersion == "" && s.evictedCached.LatestVersion != "" && !isStaleCachedRelease(s.evictedCached, v) {
+	} else if s.cached.LatestVersion != "" && isUnhydratedPointerCache(s.cached, v) {
+		s.cached = cachedRelease{}
+		s.evictedCached = cachedRelease{}
+		clearPersisted = true
+	} else if s.cached.LatestVersion == "" && s.evictedCached.LatestVersion != "" &&
+		!isStaleCachedRelease(s.evictedCached, v) && !isUnhydratedPointerCache(s.evictedCached, v) {
 		s.cached = s.evictedCached
 		s.evictedCached = cachedRelease{}
 	}
@@ -385,6 +391,13 @@ func isStaleCachedRelease(c cachedRelease, currentVersion string) bool {
 	return c.LatestVersion != "" && CompareVersions(c.LatestVersion, currentVersion) < 0
 }
 
+// isUnhydratedPointerCache detects a Tier 1 up-to-date pointer-only cache that became newer
+// than currentVersion (e.g. after rolling back to an older binary sharing the same dataDir).
+// Such entries lack platform assets/checksums and must be ignored/cleared so a full check runs. INVARIANT(§5.12)
+func isUnhydratedPointerCache(c cachedRelease, currentVersion string) bool {
+	return c.PointerOnly && c.LatestVersion != "" && CompareVersions(c.LatestVersion, currentVersion) > 0
+}
+
 func (s *Service) clearCachedSetting(ctx context.Context) {
 	if s.store == nil {
 		return
@@ -420,17 +433,39 @@ func (s *Service) loadCached(ctx context.Context) {
 		s.clearCachedSetting(ctx)
 		return
 	}
+	if isUnhydratedPointerCache(c, cur) {
+		s.cached = cachedRelease{}
+		s.evictedCached = cachedRelease{}
+		s.mu.Unlock()
+		s.clearCachedSetting(ctx)
+		return
+	}
 	s.cached = c
 	s.evictedCached = cachedRelease{}
 	s.mu.Unlock()
 }
 
-func (s *Service) saveCached(ctx context.Context, c cachedRelease) {
+func (s *Service) saveCached(_ context.Context, c cachedRelease) {
 	if s.store == nil {
 		return
 	}
-	if raw, err := json.Marshal(c); err == nil {
-		_ = s.store.SetSetting(ctx, SettingUpdateCacheJSON, string(raw))
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return
+	}
+	// Derive an independent bounded SQLite write timeout from service lifetime s.ctx (not caller
+	// probe ctx) so partial discoveries persist cleanly even if the probe deadline just elapsed. INVARIANT(§5.12)
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
+	saveCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+	defer cancel()
+	if err := s.store.SetSetting(saveCtx, SettingUpdateCacheJSON, string(raw)); err != nil && s.logger != nil {
+		s.logger.Debug("updater failed to save cache setting", "error", err)
 	}
 }
 
@@ -482,10 +517,17 @@ func (s *Service) maybeAutoCheck() {
 			return
 		}
 	}
-	if isStaleCachedRelease(c, cur) {
+	checkedAt := ""
+	if isUnhydratedPointerCache(c, cur) {
 		c = cachedRelease{}
+	} else {
+		// Retain CheckedAt for 24h throttling even when local version is ahead of the mirror
+		// (isStaleCachedRelease hides display fields without causing hourly mirror re-polling).
+		checkedAt = c.CheckedAt
+		if isStaleCachedRelease(c, cur) {
+			c = cachedRelease{}
+		}
 	}
-	checkedAt := c.CheckedAt
 	if checkedAt != "" {
 		if t, err := time.Parse(time.RFC3339, checkedAt); err == nil {
 			if s.nowFunc().Sub(t) < DefaultCheckInterval {
@@ -493,7 +535,9 @@ func (s *Service) maybeAutoCheck() {
 			}
 		}
 	}
-	checkCtx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
+	// Top-level budget (45s) exceeds worst-case serial probe chain:
+	// Tier 1 (5s) + Tier 2 (10s) + Tier 3 (10s) + SHA256SUMS (10s) = 35s. INVARIANT(§5.12)
+	checkCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
 	defer cancel()
 	_, err := s.CheckNow(checkCtx)
 	if err != nil && !errors.Is(err, context.Canceled) {
@@ -565,7 +609,7 @@ func (s *Service) Status(ctx context.Context) Status {
 	suBackup := s.selfUpdateBackup
 	s.mu.RUnlock()
 
-	if isStaleCachedRelease(c, cur) {
+	if isStaleCachedRelease(c, cur) || isUnhydratedPointerCache(c, cur) {
 		c = cachedRelease{}
 	}
 
@@ -1057,6 +1101,9 @@ func (s *Service) resolveTagViaMirrorJSON(
 		return "", "", "", fmt.Errorf("%w: decode mirror latest JSON: %v", errMirrorResponseInvalid, err)
 	}
 	tag = strings.TrimSpace(dto.TagName)
+	if tag == "" {
+		return "", "", "", fmt.Errorf("%w: mirror latest JSON missing tagName", errMirrorResponseInvalid)
+	}
 	if !buildinfo.IsOfficialReleaseVersion(tag) {
 		return "", "", "", fmt.Errorf("%w: %s", errInvalidReleaseTag, tag)
 	}
@@ -1246,10 +1293,13 @@ func shouldDegradeTagAPIError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, errInvalidReleaseTag) || errors.Is(err, errUntrustedUpdateURL) {
+	if errors.Is(err, errInvalidReleaseTag) || errors.Is(err, errReleaseTagMismatch) || errors.Is(err, errUntrustedUpdateURL) {
 		return false
 	}
-	return true
+	if httpStatusFromErr(err) == http.StatusNotFound {
+		return false
+	}
+	return shouldFallbackCheckError(err)
 }
 
 func (s *Service) commitCachedRelease(ctx context.Context, c cachedRelease, lastErr string) {
@@ -1366,13 +1416,15 @@ func (s *Service) runCheckNow(
 	if hasMirror {
 		mTag, mReleaseURL, mPublishedAt, mErr := s.resolveTagViaMirrorJSON(ctx, client, mirrorURL, allowLoopback)
 		if mErr == nil {
-			if CompareVersions(mTag, cur) <= 0 {
-				// Already up-to-date: persist cache with zero GitHub requests.
+			if parseSemver(cur).valid && CompareVersions(mTag, cur) <= 0 {
+				// Already up-to-date: persist pointer-only cache with zero GitHub requests.
+				// Non-SemVer/dev versions skip this short-circuit so assets can still hydrate. INVARIANT(§5.12)
 				s.commitCachedRelease(ctx, cachedRelease{
 					LatestVersion:        mTag,
 					ReleaseURL:           mReleaseURL,
 					PublishedAt:          mPublishedAt,
 					ChecksumsUnavailable: false,
+					PointerOnly:          true,
 					CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
 				}, "")
 				return nil
@@ -1386,22 +1438,27 @@ func (s *Service) runCheckNow(
 				s.commitCachedRelease(ctx, c, "")
 				return nil
 			}
-			if ctx.Err() != nil || !shouldDegradeTagAPIError(tagAPIErr) {
+			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(tagAPIErr, context.Canceled) || errors.Is(tagAPIErr, errUntrustedUpdateURL) {
 				s.recordCheckError("api", tagAPIErr, proxied)
 				return tagAPIErr
 			}
-
-			// 4A-b) GitHub tag API rate-limited/unavailable: degrade to GitHub SHA256SUMS verification.
-			return s.finishDiscoveredTagViaChecksums(
-				ctx, client, cur, goos, goarch,
-				mTag, mReleaseURL, mPublishedAt, mirrorReleaseNotesNotice,
-				"mirror_json", fallbackDLBase, allowLoopback, proxied, tagAPIErr,
-			)
-		}
-		mirrorErr = mErr
-		if ctx.Err() != nil || !shouldFallbackMirrorError(mErr) {
-			s.recordCheckError("mirror_json", mErr, proxied)
-			return mErr
+			if shouldDegradeTagAPIError(tagAPIErr) {
+				// 4A-b) GitHub tag API rate-limited/5xx/transiently unavailable: degrade to GitHub SHA256SUMS verification.
+				return s.finishDiscoveredTagViaChecksums(
+					ctx, client, cur, goos, goarch,
+					mTag, mReleaseURL, mPublishedAt, mirrorReleaseNotesNotice,
+					"mirror_json", fallbackDLBase, allowLoopback, proxied, tagAPIErr,
+				)
+			}
+			// Authoritative tag API rejection (HTTP 404 / draft / prerelease / tag_name mismatch / invalid payload):
+			// never synthesize HasUpdate=true via SHA256SUMS; safely fall back to Tier 2 GET /releases/latest. INVARIANT(§5.12)
+			mirrorErr = tagAPIErr
+		} else {
+			mirrorErr = mErr
+			if ctx.Err() != nil || !shouldFallbackMirrorError(mErr) {
+				s.recordCheckError("mirror_json", mErr, proxied)
+				return mErr
+			}
 		}
 	}
 
@@ -1482,7 +1539,8 @@ func (s *Service) finishDiscoveredTagViaChecksums(
 		return nil
 	}
 
-	if ctx.Err() != nil || errors.Is(sumErr, errReleaseAssetPending) || errors.Is(sumErr, errUntrustedUpdateURL) {
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(sumErr, context.Canceled) ||
+		errors.Is(sumErr, errReleaseAssetPending) || errors.Is(sumErr, errUntrustedUpdateURL) {
 		s.recordCheckError("checksums", sumErr, proxied)
 		return sumErr
 	}
@@ -1538,13 +1596,14 @@ func (s *Service) finishDiscoveredTagViaChecksums(
 		return nil
 	}
 
-	if cmp == 0 {
+	if parseSemver(cur).valid && cmp == 0 {
 		same := cachedRelease{
 			LatestVersion:        tag,
 			ReleaseURL:           releaseURL,
 			ReleaseNotes:         notes,
 			PublishedAt:          publishedAt,
 			ChecksumsUnavailable: false,
+			PointerOnly:          true,
 			CheckedAt:            s.nowFunc().UTC().Format(time.RFC3339),
 		}
 		s.commitCachedRelease(ctx, same, "")
@@ -1641,6 +1700,9 @@ func (s *Service) StartSelfUpdate(ctx context.Context, req ApplyRequest) (Status
 
 	cur := s.currentVersion
 	c := s.cached
+	if isStaleCachedRelease(c, cur) || isUnhydratedPointerCache(c, cur) {
+		c = cachedRelease{}
+	}
 	goos, goarch, inDocker := s.goos, s.goarch, s.inDocker
 	allowLoopback := s.allowLoopbackTest
 	capRes := s.detectCapabilityLocked(goos, goarch, cur, inDocker)
