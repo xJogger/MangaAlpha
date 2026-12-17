@@ -18,9 +18,85 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
+LIB_DIR = SCRIPTS_DIR / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import gate_attestation  # noqa: E402
+
 PRIVACY_SCANNER = SCRIPTS_DIR / "privacy-history-scan.py"
 GATES_TOOL = SCRIPTS_DIR / "compute-required-gates.py"
+ATTEST_TOOL = LIB_DIR / "gate_attestation.py"
 PRE_PUSH_HOOK = SCRIPTS_DIR / "git-hooks" / "pre-push"
+
+
+def _valid_fast_ci_metrics(**overrides: object) -> dict[str, object]:
+    m: dict[str, object] = {
+        "privacy_rc": 0,
+        "privacy_violations": 0,
+        "ui_bundle_rc": 0,
+        "node_tests_rc": 0,
+        "py_tests_rc": 0,
+        "go_vet_rc": 0,
+        "go_vet_windows_rc": 0,
+        "docs_drift_checked": False,
+        "docs_drift_rc": 0,
+    }
+    m.update(overrides)
+    return m
+
+
+def _valid_go_race_metrics(packages_passed: int = 1, **overrides: object) -> dict[str, object]:
+    m: dict[str, object] = {
+        "full_suite": True,
+        "packages_passed": packages_passed,
+        "packages_failed": 0,
+        "perfbench_included": False,
+        "duration_seconds": 3,
+    }
+    m.update(overrides)
+    return m
+
+
+def _valid_canary_metrics(**overrides: object) -> dict[str, object]:
+    m: dict[str, object] = {
+        "sandbox_passed": True,
+        "live_25600_passed": True,
+        "sandbox_health_ms": 240,
+        "live_health_ms": 190,
+        "sandbox_migration_ms": 4200,
+        "error_count": 0,
+    }
+    m.update(overrides)
+    return m
+
+
+def _mock_github_runs_json(commit_sha: str) -> str:
+    return json.dumps(
+        {
+            "total_count": 2,
+            "workflow_runs": [
+                {
+                    "id": 1001,
+                    "name": "CI",
+                    "head_sha": commit_sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                    "event": "push",
+                },
+                {
+                    "id": 1002,
+                    "name": "Extended Verification",
+                    "head_sha": commit_sha,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                    "event": "push",
+                },
+            ],
+        }
+    )
 
 
 def _git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -488,7 +564,15 @@ class PrivacyHistoryScannerTests(unittest.TestCase):
 
 
 class ComputeRequiredGatesTests(unittest.TestCase):
-    def _run_gates(self, repo: Path, receipts_dir: Path, extra_args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    def _run_gates(
+        self,
+        repo: Path,
+        receipts_dir: Path,
+        extra_args: list[str],
+        *,
+        check: bool = True,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return _run(
             [
                 sys.executable,
@@ -500,8 +584,32 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 *extra_args,
             ],
             cwd=repo,
+            env=_git_env(env_extra),
             check=check,
         )
+
+    def test_record_receipt_cli_backdoor_is_removed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-nobackdoor-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            head = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            for forbidden_args in (
+                ["--record-receipt", "fast_ci", "--commit", head, "--status", "PASS", "--evidence", "ok"],
+                ["--record-receipt", "fast_ci"],
+                ["--status", "PASS"],
+                ["--evidence", "fake"],
+                ["--host", "fakehost"],
+            ):
+                res = self._run_gates(repo, receipts, forbidden_args, check=False)
+                self.assertNotEqual(res.returncode, 0, f"removed CLI flag {forbidden_args} must fail!")
+                self.assertIn("unrecognized arguments", res.stderr)
+
+            # Text verify failure output must NOT advertise manual `--record-receipt` hints
+            fail_txt = self._run_gates(repo, receipts, ["--head", head, "--verify-receipts"], check=False)
+            self.assertEqual(fail_txt.returncode, 1)
+            self.assertNotIn("compute-required-gates.py --record-receipt", fail_txt.stdout + fail_txt.stderr)
 
     def test_blast_radius_matrix_across_domains_and_tags(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-matrix-") as td:
@@ -519,34 +627,60 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 _run(["git", "commit", "-q", "-m", msg], cwd=repo)
                 return _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
-            # 1. Docs-only change
+            # 1. Docs-only change without tag -> only fast_ci (no local_real_upgrade_canary)
             c_docs = commit_files(["docs/GUIDE.md"], "docs: update guide")
+            r_docs_notag = json.loads(
+                self._run_gates(repo, receipts, ["--base", base, "--head", c_docs, "--json"]).stdout
+            )
+            self.assertEqual(r_docs_notag["required_gates"], ["fast_ci"])
+
+            # Docs-only change with patch tag v4.5.2 -> requires local_real_upgrade_canary with --tag
             r_docs_patch = json.loads(
                 self._run_gates(repo, receipts, ["--base", base, "--head", c_docs, "--tag", "v4.5.2", "--json"]).stdout
             )
-            self.assertEqual(r_docs_patch["required_gates"], ["fast_ci"])
+            self.assertEqual(r_docs_patch["required_gates"], ["fast_ci", "local_real_upgrade_canary"])
+            self.assertEqual(
+                r_docs_patch["gate_commands"]["local_real_upgrade_canary"],
+                "verify-local-upgrade-canary --with-live-25600 --tag v4.5.2",
+            )
 
-            # Same docs-only change on v4.6.0 MUST require gcp_arm64_heavy!
+            # Same docs-only change on v4.6.0 MUST require gcp_arm64_heavy + local_real_upgrade_canary!
             r_docs_minor = json.loads(
                 self._run_gates(repo, receipts, ["--base", base, "--head", c_docs, "--tag", "v4.6.0", "--json"]).stdout
             )
-            self.assertEqual(r_docs_minor["required_gates"], ["fast_ci", "gcp_arm64_heavy"])
+            self.assertEqual(
+                r_docs_minor["required_gates"],
+                ["fast_ci", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
 
             # 2. Pure Go non-high-risk package (internal/natsort)
             c_go = commit_files(["internal/natsort/sort.go"], "fix: natsort")
             r_go = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_docs, "--head", c_go, "--tag", "v4.5.2", "--json"]).stdout
             )
-            self.assertEqual(r_go["required_gates"], ["fast_ci", "go_race"])
+            self.assertEqual(r_go["required_gates"], ["fast_ci", "go_race", "local_real_upgrade_canary"])
 
             # 3. High-risk patch directory (internal/database) -> triggers gcp_arm64_heavy on v4.5.2!
             c_db = commit_files(["internal/database/store.go"], "fix: db tx")
             r_db = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_go, "--head", c_db, "--tag", "v4.5.2", "--json"]).stdout
             )
-            self.assertEqual(r_db["required_gates"], ["fast_ci", "go_race", "gcp_arm64_heavy"])
+            self.assertEqual(
+                r_db["required_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
 
-            # 4. Bubble JNI + WASM + host changes -> cpp_fuzz_60s, web_e2e_dual, real_bubble_5a, android_kvm_smoke, gcp_arm64_heavy
+            # 3b. internal/bangumi/** MUST also trigger gcp_arm64_heavy on patch release tags!
+            c_bgm = commit_files(["internal/bangumi/archive_index.go"], "fix: bangumi archive index")
+            r_bgm = json.loads(
+                self._run_gates(repo, receipts, ["--base", c_db, "--head", c_bgm, "--tag", "v4.5.2", "--json"]).stdout
+            )
+            self.assertEqual(
+                r_bgm["required_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
+
+            # 4. Bubble JNI + WASM + host changes -> cpp_fuzz_60s, web_e2e_dual, real_bubble_5a, android_kvm_smoke, gcp_arm64_heavy, local_real_upgrade_canary
             c_bubble = commit_files(
                 [
                     "android/app/src/main/jni/bubble_detector_core.cpp",
@@ -556,11 +690,19 @@ class ComputeRequiredGatesTests(unittest.TestCase):
                 "feat: bubble core tweak",
             )
             r_bubble = json.loads(
-                self._run_gates(repo, receipts, ["--base", c_db, "--head", c_bubble, "--tag", "v4.5.2", "--json"]).stdout
+                self._run_gates(repo, receipts, ["--base", c_bgm, "--head", c_bubble, "--tag", "v4.5.2", "--json"]).stdout
             )
             self.assertEqual(
                 r_bubble["required_gates"],
-                ["fast_ci", "cpp_fuzz_60s", "web_e2e_dual", "real_bubble_5a", "android_kvm_smoke", "gcp_arm64_heavy"],
+                [
+                    "fast_ci",
+                    "cpp_fuzz_60s",
+                    "web_e2e_dual",
+                    "real_bubble_5a",
+                    "android_kvm_smoke",
+                    "gcp_arm64_heavy",
+                    "local_real_upgrade_canary",
+                ],
             )
 
             # 5. Android reader overlay / NativeReaderActivity touches real_bubble_5a + android_kvm_smoke
@@ -571,9 +713,12 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             r_overlay = json.loads(
                 self._run_gates(repo, receipts, ["--base", c_bubble, "--head", c_android_overlay, "--tag", "v4.5.2", "--json"]).stdout
             )
-            self.assertEqual(r_overlay["required_gates"], ["fast_ci", "real_bubble_5a", "android_kvm_smoke"])
+            self.assertEqual(
+                r_overlay["required_gates"],
+                ["fast_ci", "real_bubble_5a", "android_kvm_smoke", "local_real_upgrade_canary"],
+            )
 
-            # 6. R2-P1-5: Rename/move controlled file OUT of bubble directory -> MUST still trigger real_bubble_5a!
+            # 6. Rename/move controlled file OUT of bubble directory -> MUST still trigger real_bubble_5a!
             _run(["git", "mv", "web/reader/host/NaturalBubbleStickerEngine.ts", "docs/archived_engine.md"], cwd=repo)
             _run(["git", "commit", "-q", "-m", "refactor: move engine out"], cwd=repo)
             c_mv = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
@@ -582,7 +727,7 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             )
             self.assertIn("real_bubble_5a", r_mv["required_gates"], f"rename out of controlled dir missed gate: {r_mv}")
 
-            # 7. R2-P1-5: New path rules (apply-host.py, build-bubble-wasm.sh, PagerViewer/WebtoonViewer/PageActions, case-insensitive *bubble*, root docker-compose*.yml)
+            # 7. Path rules (apply-host.py, build-bubble-wasm.sh, PagerViewer/WebtoonViewer/PageActions, case-insensitive *bubble*, root docker-compose*.yml)
             prev = c_mv
             for rel_path, expected_gate in (
                 ("web/reader/apply-host.py", "real_bubble_5a"),
@@ -612,23 +757,30 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             root = Path(td)
             repo = _init_temp_repo(root)
             receipts = root / "receipts"
-            (repo / "scripts").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
             shutil.copy2(SCRIPTS_DIR / "go-test-race.sh", repo / "scripts" / "go-test-race.sh")
             shutil.copy2(SCRIPTS_DIR / "verify-real-bubble-suite.sh", repo / "scripts" / "verify-real-bubble-suite.sh")
             shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
             os.chmod(repo / "scripts" / "go-test-race.sh", 0o755)
             os.chmod(repo / "scripts" / "verify-real-bubble-suite.sh", 0o755)
+
             (repo / "go.mod").write_text("module example.com/forgeguard\n\ngo 1.22\n", encoding="utf-8")
             (repo / "pkg_test.go").write_text(
                 'package forgeguard\nimport "testing"\nfunc TestOk(t *testing.T) {}\n',
                 encoding="utf-8",
             )
+            (repo / "subpkg").mkdir()
+            (repo / "subpkg" / "sub_test.go").write_text(
+                'package subpkg\nimport "testing"\nfunc TestSub(t *testing.T) {}\n',
+                encoding="utf-8",
+            )
             _run(["git", "add", "."], cwd=repo)
-            _run(["git", "commit", "-q", "-m", "chore: minimal go repo"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: minimal 2-pkg go repo"], cwd=repo)
             head_sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
             env = _git_env({"MA_GATE_RECEIPTS_DIR": str(receipts)})
 
-            # 1. go-test-race.sh on dirty worktree (untracked .go file) MUST refuse MA_RECORD_GATE_RECEIPT=1
+            # 1a. go-test-race.sh on dirty worktree (untracked .go file) MUST refuse MA_RECORD_GATE_RECEIPT=1 & --record-receipt
             (repo / "untracked_stub.go").write_text("package forgeguard\n", encoding="utf-8")
             forced_dirty = _run(
                 ["bash", "scripts/go-test-race.sh"],
@@ -639,16 +791,52 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertNotEqual(forced_dirty.returncode, 0, "MA_RECORD_GATE_RECEIPT=1 must reject dirty/untracked worktree")
             self.assertFalse((receipts / f"{head_sha}.json").exists())
 
+            forced_flag_dirty = _run(
+                ["bash", "scripts/go-test-race.sh", "--record-receipt"],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(forced_flag_dirty.returncode, 0, "--record-receipt must reject dirty/untracked worktree")
+            self.assertFalse((receipts / f"{head_sha}.json").exists())
+
             # Default dev run on dirty worktree passes tests cleanly without writing a forged receipt
             dev_dirty = _run(["bash", "scripts/go-test-race.sh"], cwd=repo, env=env, check=False)
             self.assertEqual(dev_dirty.returncode, 0, dev_dirty.stderr)
             self.assertFalse((receipts / f"{head_sha}.json").exists())
 
-            # Clean worktree auto-records go_race=PASS for exact HEAD SHA
+            # 1b. Clean worktree partial package run MUST NOT record receipt, and --record-receipt MUST fail!
             (repo / "untracked_stub.go").unlink()
-            clean_run = _run(["bash", "scripts/go-test-race.sh"], cwd=repo, env=env, check=False)
+            partial_forced = _run(
+                ["bash", "scripts/go-test-race.sh", "--record-receipt", "./subpkg"],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(partial_forced.returncode, 0, "partial package filter must refuse --record-receipt")
+            self.assertFalse((receipts / f"{head_sha}.json").exists())
+
+            partial_plain = _run(["bash", "scripts/go-test-race.sh", "./subpkg"], cwd=repo, env=env, check=False)
+            self.assertEqual(partial_plain.returncode, 0, partial_plain.stderr)
+            self.assertFalse((receipts / f"{head_sha}.json").exists(), "partial package run must never write go_race receipt")
+
+            # 1c. Clean worktree full run with --record-receipt writes valid Schema v2 HMAC go_race receipt
+            clean_run = _run(["bash", "scripts/go-test-race.sh", "--record-receipt"], cwd=repo, env=env, check=False)
             self.assertEqual(clean_run.returncode, 0, clean_run.stderr)
-            self.assertTrue((receipts / f"{head_sha}.json").is_file())
+            rfile = receipts / f"{head_sha}.json"
+            self.assertTrue(rfile.is_file())
+            data = json.loads(rfile.read_text(encoding="utf-8"))
+            self.assertEqual(data["schema_version"], 2)
+            self.assertTrue(data["gates"]["go_race"]["metrics"]["full_suite"])
+            self.assertEqual(data["gates"]["go_race"]["metrics"]["packages_passed"], 2)
+            self.assertEqual(data["gates"]["go_race"]["dirty_worktree"], False)
+            self.assertEqual(len(data["gates"]["go_race"]["hmac_sha256"]), 64)
+
+            ok, passed, missing, failed, reasons, _ = gate_attestation.verify_receipts(
+                receipts, head_sha, ["go_race"], repo=repo
+            )
+            self.assertTrue(ok, f"expected valid go_race receipt, got failed={failed} reasons={reasons}")
+            self.assertEqual(passed, ["go_race"])
 
             # 2. verify-real-bubble-suite.sh --record-receipt rejects partial flags and dirty worktree upfront
             for bad_args in (
@@ -695,24 +883,56 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertEqual(fail_miss.returncode, 1)
             self.assertEqual(json.loads(fail_miss.stdout)["missing_gates"], ["fast_ci", "go_race"])
 
-            # Record fast_ci=PASS, go_race=FAIL -> still fails
-            self._run_gates(repo, receipts, ["--record-receipt", "fast_ci", "--commit", sha1[:10], "--status", "PASS", "--evidence", "ok"])
-            self._run_gates(repo, receipts, ["--record-receipt", "go_race", "--commit", "HEAD", "--status", "FAIL", "--evidence", "race"])
+            # Record fast_ci=PASS, go_race=FAIL via gate_attestation -> still fails
+            gate_attestation.record_attested_receipt(
+                repo,
+                "fast_ci",
+                "PASS",
+                _valid_fast_ci_metrics(),
+                commit=sha1[:10],
+                runner="scripts/verify-fast-ci.sh",
+                evidence="ok",
+                receipts_dir=receipts,
+            )
+            gate_attestation.record_attested_receipt(
+                repo,
+                "go_race",
+                "FAIL",
+                _valid_go_race_metrics(packages_passed=1, packages_failed=1),
+                commit="HEAD",
+                runner="scripts/go-test-race.sh",
+                evidence="race",
+                receipts_dir=receipts,
+            )
             fail_bad = self._run_gates(
                 repo, receipts, ["--base", base, "--head", sha1, "--verify-receipts", "--json"], check=False
             )
             self.assertEqual(fail_bad.returncode, 1)
             self.assertEqual(json.loads(fail_bad.stdout)["failed_gates"], ["go_race"])
 
-            # Update go_race=PASS -> verifies cleanly & file mode is 0600
-            self._run_gates(repo, receipts, ["--record-receipt", "go_race", "--commit", sha1, "--status", "PASS", "--evidence", "all green"])
+            # Update go_race=PASS -> verifies cleanly & key/receipt file modes are 0600 (dir 0700)
+            gate_attestation.record_attested_receipt(
+                repo,
+                "go_race",
+                "PASS",
+                _valid_go_race_metrics(packages_passed=1),
+                commit=sha1,
+                runner="scripts/go-test-race.sh",
+                evidence="all green",
+                receipts_dir=receipts,
+            )
             ok_res = self._run_gates(
                 repo, receipts, ["--base", base, "--head", sha1, "--verify-receipts", "--json"], check=False
             )
-            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr + ok_res.stdout)
             rfile = receipts / f"{sha1}.json"
+            kfile = receipts / ".attest.key"
             self.assertTrue(rfile.is_file())
+            self.assertTrue(kfile.is_file())
+            self.assertEqual(stat.S_IMODE(receipts.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(rfile.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(kfile.stat().st_mode), 0o600)
+            self.assertEqual(len(kfile.read_text(encoding="utf-8").strip()), 64)
 
             # Edit 1 line -> new commit SHA -> previous SHA receipt MUST immediately be invalid!
             (repo / "internal" / "natsort" / "a.go").write_text("package natsort // 1 line edit\n", encoding="utf-8")
@@ -727,41 +947,720 @@ class ComputeRequiredGatesTests(unittest.TestCase):
             self.assertEqual(invalidated.returncode, 1)
             self.assertEqual(json.loads(invalidated.stdout)["missing_gates"], ["fast_ci", "go_race"])
 
-    def test_gate_commands_cover_full_web_e2e_and_android_smoke_flags(self) -> None:
+    def test_gate_commands_point_to_authoritative_runners(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-cmds-") as td:
             root = Path(td)
             repo = _init_temp_repo(root)
             receipts = root / "receipts"
             base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
-            # Touch both web/reader and android/ so both web_e2e_dual and android_kvm_smoke appear in commands JSON.
-            for rel in ("web/reader/host/sample.ts", "android/app/src/main/Sample.kt"):
+            for rel in (
+                "internal/bangumi/archive_index.go",
+                "android/app/src/main/jni/bubble_detector_core.cpp",
+                "web/reader/host/sample.ts",
+                "android/app/src/main/Sample.kt",
+            ):
                 target = repo / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("// test\n", encoding="utf-8")
             _run(["git", "add", "."], cwd=repo)
-            _run(["git", "commit", "-q", "-m", "chore: touch reader and android"], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: touch all domains"], cwd=repo)
             head = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
             out = json.loads(
-                self._run_gates(repo, receipts, ["--base", base, "--head", head, "--json"]).stdout
+                self._run_gates(repo, receipts, ["--base", base, "--head", head, "--tag", "v4.5.3", "--json"]).stdout
             )
+            self.assertEqual(len(out["required_gates"]), 8)
             cmds = out["gate_commands"]
-            web_cmd = cmds["web_e2e_dual"]
-            for suite in (
-                "progress.e2e.py",
-                "series_detail.e2e.py",
-                "eink.e2e.py",
-                "swipe.e2e.py",
-                "kobo.e2e.py",
-                "bubble.e2e.py",
-            ):
-                self.assertIn(suite, web_cmd, f"web_e2e_dual hint missing {suite}: {web_cmd}")
-            self.assertIn("<server_bin>", web_cmd, f"web_e2e_dual hint missing <server_bin>: {web_cmd}")
+            self.assertIn("scripts/verify-fast-ci.sh", cmds["fast_ci"])
+            self.assertIn("scripts/go-test-race.sh --record-receipt", cmds["go_race"])
+            self.assertIn("scripts/heavy-verify/run-all.sh", cmds["cpp_fuzz_60s"])
+            self.assertIn("scripts/verify-web-e2e-dual.sh --record-receipt", cmds["web_e2e_dual"])
+            self.assertIn(
+                "scripts/verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt",
+                cmds["real_bubble_5a"],
+            )
+            self.assertIn("scripts/verify-android-kvm-matrix.sh --slot all --record-receipt", cmds["android_kvm_smoke"])
+            self.assertIn("run-release-heavy-verify.sh", cmds["gcp_arm64_heavy"])
+            self.assertEqual(
+                cmds["local_real_upgrade_canary"],
+                "verify-local-upgrade-canary --with-live-25600 --tag v4.5.3",
+            )
 
-            android_cmd = cmds["android_kvm_smoke"]
-            for token in ("--apk", "--out-dir", "standard", "eink"):
-                self.assertIn(token, android_cmd, f"android_kvm_smoke hint missing {token}: {android_cmd}")
+            # Authoritative runner scripts exist and are executable
+            for runner_name in (
+                "verify-fast-ci.sh",
+                "verify-web-e2e-dual.sh",
+                "verify-android-kvm-matrix.sh",
+                "go-test-race.sh",
+                "verify-real-bubble-suite.sh",
+            ):
+                p = SCRIPTS_DIR / runner_name
+                self.assertTrue(p.is_file(), f"missing runner script {p}")
+                self.assertNotEqual(p.stat().st_mode & 0o111, 0, f"{p} must be executable")
+
+
+class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
+    def _run_gates(
+        self,
+        repo: Path,
+        receipts_dir: Path,
+        extra_args: list[str],
+        *,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return _run(
+            [
+                sys.executable,
+                str(GATES_TOOL),
+                "--repo",
+                str(repo),
+                "--receipts-dir",
+                str(receipts_dir),
+                *extra_args,
+            ],
+            cwd=repo,
+            env=_git_env(env_extra),
+            check=False,
+        )
+
+    def test_negative_hmac_tamper_metric_tamper_tree_mismatch_and_legacy_v1_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-tamper-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            rfile, _ = gate_attestation.record_attested_receipt(
+                repo,
+                "fast_ci",
+                "PASS",
+                _valid_fast_ci_metrics(),
+                commit=sha,
+                runner="scripts/verify-fast-ci.sh",
+                receipts_dir=receipts,
+            )
+            orig_data = json.loads(rfile.read_text(encoding="utf-8"))
+
+            # Baseline valid
+            res_ok = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # 1. Flip 1 hex char of hmac_sha256 -> REJECTED
+            bad_hmac = json.loads(json.dumps(orig_data))
+            sig = bad_hmac["gates"]["fast_ci"]["hmac_sha256"]
+            bad_hmac["gates"]["fast_ci"]["hmac_sha256"] = ("0" if sig[0] != "0" else "1") + sig[1:]
+            rfile.write_text(json.dumps(bad_hmac), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["failed_gates"], ["fast_ci"])
+            self.assertIn("hmac_sha256", payload["invalid_reasons"]["fast_ci"])
+
+            # 2. Missing hmac_sha256 -> REJECTED
+            no_hmac = json.loads(json.dumps(orig_data))
+            del no_hmac["gates"]["fast_ci"]["hmac_sha256"]
+            rfile.write_text(json.dumps(no_hmac), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("missing hmac_sha256", json.loads(res.stdout)["invalid_reasons"]["fast_ci"])
+
+            # 3. Mutate JSON metric without re-signing -> REJECTED by HMAC
+            bad_metric = json.loads(json.dumps(orig_data))
+            bad_metric["gates"]["fast_ci"]["metrics"]["docs_drift_checked"] = True
+            rfile.write_text(json.dumps(bad_metric), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("hmac_sha256", json.loads(res.stdout)["invalid_reasons"]["fast_ci"])
+
+            # 4. Mutate tree_oid -> REJECTED
+            bad_tree = json.loads(json.dumps(orig_data))
+            bad_tree["tree_oid"] = "a" * 40
+            rfile.write_text(json.dumps(bad_tree), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("tree_oid", json.loads(res.stdout)["invalid_reasons"]["fast_ci"])
+
+            # 5. Legacy schema_version: 1 receipt -> REJECTED
+            legacy_v1 = {
+                "schema_version": 1,
+                "commit_sha": sha,
+                "gates": {
+                    "fast_ci": {
+                        "status": "PASS",
+                        "recorded_at": "2026-12-17T00:00:00Z",
+                        "evidence": "legacy",
+                        "host": "old",
+                    }
+                },
+            }
+            rfile.write_text(json.dumps(legacy_v1), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["failed_gates"], ["fast_ci"])
+            self.assertIn("schema_version", payload["invalid_reasons"]["fast_ci"])
+
+            # 6. dirty_worktree=True -> REJECTED
+            dirty_entry = json.loads(json.dumps(orig_data))
+            dirty_entry["gates"]["fast_ci"]["dirty_worktree"] = True
+            rfile.write_text(json.dumps(dirty_entry), encoding="utf-8")
+            res = self._run_gates(repo, receipts, ["--head", sha, "--verify-receipts", "--json"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("dirty_worktree", json.loads(res.stdout)["invalid_reasons"]["fast_ci"])
+
+    def test_negative_partial_11_package_go_race_and_remote_attestation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-gorace-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            (repo / "internal" / "natsort").mkdir(parents=True)
+            (repo / "internal" / "natsort" / "cmp.go").write_text("package natsort\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "feat: natsort"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            tree_oid = _run(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=repo).stdout.strip()
+
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+
+            # Valid HMAC but partial 11 packages when repo has 33 packages -> REJECTED!
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=11), commit=sha, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            res_11 = self._run_gates(
+                repo,
+                receipts,
+                ["--base", base, "--head", sha, "--verify-receipts", "--json"],
+                env_extra={"MA_GATE_GO_PACKAGE_COUNT": "33"},
+            )
+            self.assertEqual(res_11.returncode, 1)
+            p11 = json.loads(res_11.stdout)
+            self.assertEqual(p11["failed_gates"], ["go_race"])
+            self.assertIn("33", p11["invalid_reasons"]["go_race"])
+
+            # full_suite=False even with 33 packages -> REJECTED!
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=33, full_suite=False), commit=sha, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            res_nofull = self._run_gates(
+                repo,
+                receipts,
+                ["--base", base, "--head", sha, "--verify-receipts", "--json"],
+                env_extra={"MA_GATE_GO_PACKAGE_COUNT": "33"},
+            )
+            self.assertEqual(res_nofull.returncode, 1)
+            self.assertIn("full_suite", json.loads(res_nofull.stdout)["invalid_reasons"]["go_race"])
+
+            # Full 33 packages -> PASS!
+            gate_attestation.record_attested_receipt(
+                repo, "go_race", "PASS", _valid_go_race_metrics(packages_passed=33), commit=sha, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            res_ok = self._run_gates(
+                repo,
+                receipts,
+                ["--base", base, "--head", sha, "--verify-receipts", "--json"],
+                env_extra={"MA_GATE_GO_PACKAGE_COUNT": "33"},
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # Remote attestation check: dirty local repo still refuses local signing,
+            # accepts remote signing ONLY when remote_tree_oid matches local commit^{tree} & remote_dirty=False.
+            (repo / "local_untracked.txt").write_text("dirty\n", encoding="utf-8")
+            with self.assertRaises(gate_attestation.AttestationError):
+                gate_attestation.record_attested_receipt(
+                    repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts
+                )
+            with self.assertRaises(gate_attestation.AttestationError):
+                gate_attestation.record_attested_receipt(
+                    repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts,
+                    remote_tree_oid="f" * 40,
+                )
+            with self.assertRaises(gate_attestation.AttestationError):
+                gate_attestation.record_attested_receipt(
+                    repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts,
+                    remote_tree_oid=tree_oid, remote_dirty_worktree=True,
+                )
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts,
+                remote_tree_oid=tree_oid, remote_dirty_worktree=False,
+            )
+
+    def test_negative_metrics_for_fast_ci_cpp_fuzz_web_e2e_real_bubble_and_android_slots(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-metrics-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # fast_ci negative
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(privacy_violations=1), commit=sha, receipts_dir=receipts
+            )
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["fast_ci"], repo=repo)
+            self.assertFalse(ok)
+            self.assertEqual(failed, ["fast_ci"])
+            self.assertIn("privacy_violations", reasons["fast_ci"])
+
+            # cpp_fuzz_60s negative & positive
+            for bad_m in (
+                {"fuzz_targets_passed": 1, "min_fuzz_seconds": 60, "crashes": 0},
+                {"fuzz_targets_passed": 2, "min_fuzz_seconds": 59, "crashes": 0},
+                {"fuzz_targets_passed": 2, "min_fuzz_seconds": 60, "crashes": 1},
+            ):
+                gate_attestation.record_attested_receipt(repo, "cpp_fuzz_60s", "PASS", bad_m, commit=sha, receipts_dir=receipts)
+                ok, _, _, failed, _, _ = gate_attestation.verify_receipts(receipts, sha, ["cpp_fuzz_60s"], repo=repo)
+                self.assertFalse(ok, f"expected cpp_fuzz_60s reject for {bad_m}")
+            gate_attestation.record_attested_receipt(
+                repo, "cpp_fuzz_60s", "PASS", {"fuzz_targets_passed": 2, "min_fuzz_seconds": 60, "crashes": 0},
+                commit=sha, receipts_dir=receipts,
+            )
+            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["cpp_fuzz_60s"], repo=repo)
+            self.assertTrue(ok)
+
+            # web_e2e_dual negative & positive
+            for bad_m in (
+                {"browsers": ["chromium"], "suites_passed": 12, "suites_failed": 0},
+                {"browsers": ["chromium", "webkit"], "suites_passed": 10, "suites_failed": 0},
+                {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 1},
+            ):
+                gate_attestation.record_attested_receipt(repo, "web_e2e_dual", "PASS", bad_m, commit=sha, receipts_dir=receipts)
+                ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
+                self.assertFalse(ok, f"expected web_e2e_dual reject for {bad_m}")
+            gate_attestation.record_attested_receipt(
+                repo, "web_e2e_dual", "PASS", {"browsers": ["webkit", "chromium"], "suites_passed": 12, "suites_failed": 0},
+                commit=sha, receipts_dir=receipts,
+            )
+            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
+            self.assertTrue(ok)
+
+            # real_bubble_5a negative & positive
+            for bad_m in (
+                {"browsers": ["chromium"], "with_android": True, "zero_tolerance_violations": 0},
+                {"browsers": ["chromium", "webkit"], "with_android": False, "zero_tolerance_violations": 0},
+                {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 1},
+            ):
+                gate_attestation.record_attested_receipt(repo, "real_bubble_5a", "PASS", bad_m, commit=sha, receipts_dir=receipts)
+                ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
+                self.assertFalse(ok, f"expected real_bubble_5a reject for {bad_m}")
+            gate_attestation.record_attested_receipt(
+                repo, "real_bubble_5a", "PASS", {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 0},
+                commit=sha, receipts_dir=receipts,
+            )
+            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
+            self.assertTrue(ok)
+
+            # android_kvm_smoke slot accumulation + anti-tamper on merge
+            rpath, p1 = gate_attestation.merge_android_kvm_slot(repo, "api23:eink", passed=True, commit=sha, receipts_dir=receipts)
+            self.assertEqual(p1["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
+            ok, _, _, failed, _, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+            self.assertFalse(ok)
+            self.assertEqual(failed, ["android_kvm_smoke"])
+
+            # Tamper JSON to sneak in api34:standard before next merge -> must be ignored!
+            raw = json.loads(rpath.read_text(encoding="utf-8"))
+            raw["gates"]["android_kvm_smoke"]["metrics"]["slots"] = ["api23:eink", "api34:standard"]
+            rpath.write_text(json.dumps(raw), encoding="utf-8")
+            _, p2 = gate_attestation.merge_android_kvm_slot(repo, "api34:eink", passed=True, commit=sha, receipts_dir=receipts)
+            self.assertEqual(p2["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
+            self.assertEqual(p2["gates"]["android_kvm_smoke"]["metrics"]["slots"], ["api34:eink"])
+
+            # Complete all 3 slots legitimately -> PASS
+            gate_attestation.merge_android_kvm_slot(repo, "api23:eink", passed=True, commit=sha, receipts_dir=receipts)
+            _, p3 = gate_attestation.merge_android_kvm_slot(repo, "api34:standard", passed=True, commit=sha, receipts_dir=receipts)
+            self.assertEqual(p3["gates"]["android_kvm_smoke"]["status"], "PASS")
+            self.assertEqual(
+                p3["gates"]["android_kvm_smoke"]["metrics"]["slots"],
+                ["api23:eink", "api34:eink", "api34:standard"],
+            )
+            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+            self.assertTrue(ok)
+
+    def test_gcp_arm64_heavy_skipped_stages_blast_radius_and_minor_tag_forbids_all_skips(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-gcp-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            base = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            seq = [0]
+
+            def commit_rel(rel: str) -> str:
+                seq[0] += 1
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"// change {seq[0]}\n", encoding="utf-8")
+                _run(["git", "add", rel], cwd=repo)
+                _run(["git", "commit", "-q", "-m", f"chore: {rel} #{seq[0]}"], cwd=repo)
+                return _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            def attest_heavy(sha: str, skipped: list[str], **extra: object) -> None:
+                m: dict[str, object] = {
+                    "remote_exit_code": 0,
+                    "cleanup_verified": True,
+                    "summary_sha256": "a" * 64,
+                    "skipped_stages": skipped,
+                }
+                m.update(extra)
+                gate_attestation.record_attested_receipt(
+                    repo, "gcp_arm64_heavy", "PASS", m, commit=sha, runner="run-release-heavy-verify.sh", receipts_dir=receipts
+                )
+
+            # 1. v4.6.0 (minor tag) forbids ANY skipped_stages even on docs-only diff!
+            c_docs = commit_rel("docs/NOTES.md")
+            attest_heavy(c_docs, ["apk"])
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                receipts, c_docs, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/NOTES.md"], tag="v4.6.0"
+            )
+            self.assertFalse(ok)
+            self.assertEqual(failed, ["gcp_arm64_heavy"])
+            self.assertIn("v4.6.0", reasons["gcp_arm64_heavy"])
+
+            attest_heavy(c_docs, [])
+            ok, _, _, _, _, _ = gate_attestation.verify_receipts(
+                receipts, c_docs, ["gcp_arm64_heavy"], repo=repo, changed_files=["docs/NOTES.md"], tag="v4.6.0"
+            )
+            self.assertTrue(ok)
+
+            # 2. Patch tag v4.5.3 conflict checks across all 4 blast-radius domains:
+            conflict_cases = [
+                ("android/app/src/main/App.kt", ["apk"], "apk"),
+                ("mobile/bridge.go", ["apk"], "apk"),
+                ("android/app/src/standard/assets/model.mabm", ["apk"], "apk"),
+                ("android/app/src/main/jni/bubble_detector_core.cpp", ["cpp-fuzz"], "cpp-fuzz"),
+                ("android/app/src/main/jni/bubble_detector_core.cpp", ["apk"], "apk"),
+                ("internal/database/store.go", ["go-fuzz"], "go-fuzz"),
+                ("internal/bangumi/archive_index.go", ["soak"], "soak"),
+                ("go.mod", ["go-fuzz"], "go-fuzz"),
+                ("Dockerfile", ["docker"], "docker"),
+                ("docker/entrypoint.sh", ["docker"], "docker"),
+                ("cmd/server/main.go", ["docker"], "docker"),
+            ]
+            for rel, skipped, expect_token in conflict_cases:
+                sha = commit_rel(rel)
+                attest_heavy(sha, skipped)
+                ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                    receipts, sha, ["gcp_arm64_heavy"], repo=repo, changed_files=[rel], tag="v4.5.3"
+                )
+                self.assertFalse(ok, f"expected conflict for {rel} with skipped={skipped}")
+                self.assertIn(expect_token, reasons["gcp_arm64_heavy"])
+
+            # 3. Allowed skips on patch tag: internal/bangumi change may skip apk/cpp-fuzz/docker when go-fuzz+soak ran
+            c_bgm = commit_rel("internal/bangumi/parser.go")
+            attest_heavy(c_bgm, ["apk", "cpp-fuzz", "docker"])
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(
+                receipts, c_bgm, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/bangumi/parser.go"], tag="v4.5.3"
+            )
+            self.assertTrue(ok, f"unexpected rejection: {reasons}")
+
+            # 4. Bad remote_exit_code / cleanup_verified / summary_sha256 -> REJECTED
+            for bad_extra in (
+                {"remote_exit_code": 1},
+                {"cleanup_verified": False},
+                {"summary_sha256": ""},
+            ):
+                attest_heavy(c_bgm, [], **bad_extra)
+                ok, _, _, _, _, _ = gate_attestation.verify_receipts(
+                    receipts, c_bgm, ["gcp_arm64_heavy"], repo=repo, changed_files=["internal/bangumi/parser.go"], tag="v4.5.3"
+                )
+                self.assertFalse(ok, f"expected reject for {bad_extra}")
+
+    def test_local_real_upgrade_canary_mandatory_on_tag_and_threshold_checks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-canary-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts
+            )
+
+            # Without canary receipt on --tag v4.5.3 -> fails with missing local_real_upgrade_canary
+            res_miss = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+            self.assertEqual(res_miss.returncode, 1)
+            self.assertEqual(json.loads(res_miss.stdout)["missing_gates"], ["local_real_upgrade_canary"])
+
+            # Invalid thresholds -> REJECTED
+            for bad_override in (
+                {"sandbox_passed": False},
+                {"live_25600_passed": False},
+                {"sandbox_health_ms": 0},
+                {"sandbox_health_ms": 3001},
+                {"live_health_ms": -1},
+                {"live_health_ms": 3001},
+                {"sandbox_migration_ms": 0},
+                {"sandbox_migration_ms": 45001},
+                {"error_count": 1},
+            ):
+                gate_attestation.record_attested_receipt(
+                    repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(**bad_override),
+                    commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
+                )
+                res_bad = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+                self.assertEqual(res_bad.returncode, 1, f"expected threshold reject for {bad_override}")
+                self.assertEqual(json.loads(res_bad.stdout)["failed_gates"], ["local_real_upgrade_canary"])
+
+            # NaN must also be rejected directly by metric validator
+            errs_nan = gate_attestation.validate_gate_metrics(
+                "local_real_upgrade_canary", _valid_canary_metrics(sandbox_health_ms=float("nan"))
+            )
+            self.assertTrue(errs_nan)
+
+            # Valid canary thresholds -> PASS!
+            gate_attestation.record_attested_receipt(
+                repo, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(sandbox_health_ms=3000, live_health_ms=3000, sandbox_migration_ms=45000),
+                commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
+            )
+            res_ok = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+
+class AuthoritativeRunnersE2ETests(unittest.TestCase):
+    def test_verify_fast_ci_runner_clean_dirty_and_docs_drift(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-fastci-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            denylist = root / "empty-denylist.txt"
+            denylist.write_text("# empty\n", encoding="utf-8")
+
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "verify-fast-ci.sh", repo / "scripts" / "verify-fast-ci.sh")
+            shutil.copy2(PRIVACY_SCANNER, repo / "scripts" / "privacy-history-scan.py")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            shutil.copy2(GATES_TOOL, repo / "scripts" / "compute-required-gates.py")
+            os.chmod(repo / "scripts" / "verify-fast-ci.sh", 0o755)
+
+            (repo / "scripts" / "ui-bundle.cjs").write_text("process.exit(0);\n", encoding="utf-8")
+            (repo / "scripts" / "sample.test.cjs").write_text(
+                "const test = require('node:test'); test('ok', () => {});\n", encoding="utf-8"
+            )
+            (repo / "scripts" / "test_sample.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (repo / "go.mod").write_text("module example.com/fastci\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: bootstrap fast_ci fixture"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+                "MA_DOCS_REPO": str(root / "absent-docs-repo"),
+            })
+
+            # 1. Clean run attests fast_ci=PASS with docs_drift_checked=False
+            r1 = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            rec = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["gates"]["fast_ci"]["status"], "PASS")
+            self.assertFalse(rec["gates"]["fast_ci"]["metrics"]["docs_drift_checked"])
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["fast_ci"], repo=repo)
+            self.assertTrue(ok, reasons)
+
+            # 2. Sibling docs repo with check_drift.py -> docs_drift_checked=True
+            docs_repo = root / "MangaAlpha-docs"
+            drift_py = docs_repo / "tools" / "docs-capture" / "check_drift.py"
+            drift_py.parent.mkdir(parents=True, exist_ok=True)
+            drift_py.write_text(
+                "import sys\nassert '--source-repo' in sys.argv\nprint('drift ok')\n",
+                encoding="utf-8",
+            )
+            env_docs = dict(env, MA_DOCS_REPO=str(docs_repo))
+            r2 = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env_docs, check=False)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            rec2 = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["docs_drift_checked"])
+            self.assertEqual(rec2["gates"]["fast_ci"]["metrics"]["docs_drift_rc"], 0)
+
+            # 3. Dirty worktree -> default refuses receipt; --no-receipt passes cleanly
+            (repo / "dirty.txt").write_text("wip\n", encoding="utf-8")
+            r_dirty_fail = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env, check=False)
+            self.assertNotEqual(r_dirty_fail.returncode, 0)
+            r_dirty_ok = _run(["bash", "scripts/verify-fast-ci.sh", "--no-receipt"], cwd=repo, env=env, check=False)
+            self.assertEqual(r_dirty_ok.returncode, 0, r_dirty_ok.stdout + r_dirty_ok.stderr)
+
+    def test_verify_web_e2e_dual_runner_runs_12_of_12_and_attests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-webe2e-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            (repo / "web" / "reader").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "verify-web-e2e-dual.sh", repo / "scripts" / "verify-web-e2e-dual.sh")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            os.chmod(repo / "scripts" / "verify-web-e2e-dual.sh", 0o755)
+
+            log_file = root / "runs.log"
+            for name in ("bubble", "eink", "kobo", "progress", "series_detail", "swipe"):
+                (repo / "web" / "reader" / f"{name}.e2e.py").write_text(
+                    "import os, sys\n"
+                    f"open({str(log_file)!r}, 'a').write(os.environ['FK115_E2E_BROWSER'] + ':{name}\\n')\n",
+                    encoding="utf-8",
+                )
+            # real_bubble_visual.e2e.py MUST be excluded!
+            (repo / "web" / "reader" / "real_bubble_visual.e2e.py").write_text(
+                "raise SystemExit('real_bubble_visual must not be invoked by web_e2e_dual')\n",
+                encoding="utf-8",
+            )
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: stub 6 e2e suites"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            fake_server = root / "fake-server"
+            fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_server, 0o755)
+
+            env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "PLAYWRIGHT_PYTHON": sys.executable,
+            })
+            res = _run(
+                ["bash", "scripts/verify-web-e2e-dual.sh", "--server-bin", str(fake_server), "--record-receipt"],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 12)
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
+            self.assertTrue(ok, reasons)
+
+    def test_verify_android_kvm_matrix_runner_accumulates_three_slots_with_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-kvm-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "verify-android-kvm-matrix.sh", repo / "scripts" / "verify-android-kvm-matrix.sh")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            os.chmod(repo / "scripts" / "verify-android-kvm-matrix.sh", 0o755)
+
+            # Stub smoke runner inside temp repo
+            (repo / "scripts" / "verify-android-emu-smoke.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "out=''\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  case \"$1\" in --out-dir) out=\"$2\"; shift 2 ;; *) shift ;; esac\n"
+                "done\n"
+                "mkdir -p \"$out\"\n"
+                "printf '{\"status\":\"passed\",\"device\":{\"sdkInt\":34}}\\n' > \"$out/smoke-summary.json\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "verify-android-emu-smoke.sh", 0o755)
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: stub android kvm matrix"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Stub ANDROID_EMU_WRAPPER outside repo
+            wrapper_log = root / "wrapper.log"
+            wrapper = root / "fake-emu-wrapper.sh"
+            wrapper.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "api=''\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  case \"$1\" in\n"
+                "    --api) api=\"$2\"; shift 2 ;;\n"
+                "    --) shift; break ;;\n"
+                "    *) shift ;;\n"
+                "  esac\n"
+                "done\n"
+                f"echo \"api=$api\" >> {str(wrapper_log)!r}\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(wrapper, 0o755)
+
+            apk_dir = root / "apks"
+            apk_dir.mkdir()
+            (apk_dir / "mangaalpha-arm64.apk").write_bytes(b"PK\x03\x04")
+            (apk_dir / "mangaalpha-eink.apk").write_bytes(b"PK\x03\x04")
+            fake_server = root / "fake-server"
+            fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_server, 0o755)
+
+            env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "ANDROID_EMU_WRAPPER": str(wrapper),
+            })
+
+            # Single slot -> PARTIAL
+            r1 = _run(
+                [
+                    "bash", "scripts/verify-android-kvm-matrix.sh",
+                    "--slot", "api23:eink",
+                    "--apk-dir", str(apk_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(root / "out1"),
+                    "--record-receipt",
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            rec1 = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec1["gates"]["android_kvm_smoke"]["status"], "PARTIAL")
+            self.assertEqual(rec1["gates"]["android_kvm_smoke"]["metrics"]["slots"], ["api23:eink"])
+
+            # All slots -> PASS
+            r_all = _run(
+                [
+                    "bash", "scripts/verify-android-kvm-matrix.sh",
+                    "--slot", "all",
+                    "--apk-dir", str(apk_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(root / "out-all"),
+                    "--record-receipt",
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["android_kvm_smoke"], repo=repo)
+            self.assertTrue(ok, reasons)
+            w_lines = wrapper_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(w_lines, ["api=23", "api=23", "api=34", "api=34"])
+
+    def test_heavy_verify_run_all_rejects_short_fuzz_or_dirty_worktree_on_record_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-heavy-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            (repo / "scripts" / "heavy-verify").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "heavy-verify" / "run-all.sh", repo / "scripts" / "heavy-verify" / "run-all.sh")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            os.chmod(repo / "scripts" / "heavy-verify" / "run-all.sh", 0o755)
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: heavy verify script"], cwd=repo)
+
+            # --fuzz-seconds 30 with --record-receipt MUST fail upfront
+            r_short = _run(
+                ["bash", "scripts/heavy-verify/run-all.sh", "--only-cpp-fuzz", "--fuzz-seconds", "30", "--record-receipt"],
+                cwd=repo,
+                check=False,
+            )
+            self.assertNotEqual(r_short.returncode, 0)
+            self.assertIn("--fuzz-seconds must be >= 60", r_short.stderr)
+
+            # Dirty worktree with --fuzz-seconds 60 --record-receipt MUST fail upfront
+            (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+            r_dirty = _run(
+                ["bash", "scripts/heavy-verify/run-all.sh", "--only-cpp-fuzz", "--fuzz-seconds", "60", "--record-receipt"],
+                cwd=repo,
+                check=False,
+            )
+            self.assertNotEqual(r_dirty.returncode, 0)
+            self.assertIn("working tree is dirty", r_dirty.stderr)
 
 
 class PrePushHookE2ETests(unittest.TestCase):
@@ -775,8 +1674,10 @@ class PrePushHookE2ETests(unittest.TestCase):
 
         # Copy the real scripts into the temporary repo so pre-push resolves them cleanly via REPO_ROOT.
         (clone / "scripts" / "git-hooks").mkdir(parents=True)
+        (clone / "scripts" / "lib").mkdir(parents=True)
         shutil.copy2(PRIVACY_SCANNER, clone / "scripts" / "privacy-history-scan.py")
         shutil.copy2(GATES_TOOL, clone / "scripts" / "compute-required-gates.py")
+        shutil.copy2(ATTEST_TOOL, clone / "scripts" / "lib" / "gate_attestation.py")
         shutil.copy2(PRE_PUSH_HOOK, clone / "scripts" / "git-hooks" / "pre-push")
         os.chmod(clone / "scripts" / "git-hooks" / "pre-push", 0o755)
         _run(["git", "config", "core.hooksPath", "scripts/git-hooks"], cwd=clone)
@@ -790,33 +1691,23 @@ class PrePushHookE2ETests(unittest.TestCase):
         denylist = root / "empty-denylist.txt"
         denylist.write_text("# test empty denylist\n", encoding="utf-8")
 
+        init_sha = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
         env = _git_env({
             "MA_GATE_RECEIPTS_DIR": str(receipts),
             "MA_PRIVACY_DENYLIST_FILE": str(denylist),
         })
-        # Push initial clean main + baseline tag v9.9.8 (record fast_ci first for v9.9.8)
-        init_sha = _run(["git", "rev-parse", "HEAD"], cwd=clone).stdout.strip()
-        _run(
-            [
-                sys.executable,
-                str(clone / "scripts" / "compute-required-gates.py"),
-                "--repo",
-                str(clone),
-                "--receipts-dir",
-                str(receipts),
-                "--record-receipt",
-                "fast_ci",
-                "--commit",
-                init_sha,
-                "--status",
-                "PASS",
-                "--evidence",
-                "bootstrap",
-            ],
-            cwd=clone,
-            env=env,
+        tag_env = dict(env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(init_sha))
+
+        # Attest required Schema v2 receipts (fast_ci + local_real_upgrade_canary) for baseline tag v9.9.8
+        gate_attestation.record_attested_receipt(
+            clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=init_sha, runner="scripts/verify-fast-ci.sh", evidence="bootstrap", receipts_dir=receipts
         )
-        _run(["git", "push", "-q", "-u", "origin", "main", "v9.9.8"], cwd=clone, env=env)
+        gate_attestation.record_attested_receipt(
+            clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=init_sha, runner="verify-local-upgrade-canary", evidence="bootstrap", receipts_dir=receipts
+        )
+        # Push main FIRST, then push tag v9.9.8 separately (compatible with W1-D pre-push Layer 2)
+        _run(["git", "push", "-q", "-u", "origin", "main"], cwd=clone, env=env)
+        _run(["git", "push", "-q", "origin", "v9.9.8"], cwd=clone, env=tag_env)
         return bare, clone, receipts, denylist
 
     def test_pre_push_layer1_hard_blocks_secrets_even_with_waiver_and_layer2_enforces_tags(self) -> None:
@@ -848,7 +1739,7 @@ class PrePushHookE2ETests(unittest.TestCase):
             self.assertIn("LAYER 1", leak_push.stderr)
             self.assertFalse((receipts / "waiver-audit.jsonl").exists())
 
-            # 2. Clean dev branch touching Go + bubble code pushes cleanly without Layer 2 receipts
+            # 2. Clean dev branch touching Go code pushes cleanly without Layer 2 receipts
             _run(["git", "checkout", "-q", "main"], cwd=clone)
             _run(["git", "checkout", "-q", "-b", "feat/clean-work"], cwd=clone)
             (clone / "internal" / "natsort").mkdir(parents=True, exist_ok=True)
@@ -859,10 +1750,16 @@ class PrePushHookE2ETests(unittest.TestCase):
             branch_push = _run(["git", "push", "origin", "feat/clean-work"], cwd=clone, env=base_env, check=False)
             self.assertEqual(branch_push.returncode, 0, branch_push.stderr)
 
+            # Fast-forward main and push main FIRST before tagging v9.9.9
+            _run(["git", "checkout", "-q", "main"], cwd=clone)
+            _run(["git", "merge", "-q", "--ff-only", "feat/clean-work"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+
             # 3. Formal release tag v9.9.9 without receipts -> HARD BLOCKED by Layer 2
             _run(["git", "tag", "v9.9.9"], cwd=clone)
             tag_sha = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
-            blocked_tag = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=base_env, check=False)
+            tag9_env = dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(tag_sha))
+            blocked_tag = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=tag9_env, check=False)
             self.assertNotEqual(blocked_tag.returncode, 0, "Missing receipts MUST block formal v9.9.9 tag push!")
             self.assertIn("LAYER 2", blocked_tag.stderr)
             self.assertIn("go_race", blocked_tag.stderr)
@@ -870,49 +1767,39 @@ class PrePushHookE2ETests(unittest.TestCase):
             # 3b. Too-short waiver reason (< 8 chars) & multi-line newline padding bypass MUST STILL BE BLOCKED!
             for bad_reason in ("   too   ", "\n\n\n\n\n\n\n\nx", " \t\n  ok  \n\t "):
                 short_waiver_env = dict(
-                    base_env,
+                    tag9_env,
                     MA_GATE_WAIVER_APPROVED_BY_USER="1",
                     MA_GATE_WAIVER_REASON=bad_reason,
                 )
                 blocked_short = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=short_waiver_env, check=False)
                 self.assertNotEqual(blocked_short.returncode, 0, f"waiver reason {bad_reason!r} must be blocked")
 
-            # 4. Record required receipts (fast_ci + go_race) for exact SHA -> v9.9.9 push PASSES!
-            for gate in ("fast_ci", "go_race"):
-                _run(
-                    [
-                        sys.executable,
-                        str(clone / "scripts" / "compute-required-gates.py"),
-                        "--repo",
-                        str(clone),
-                        "--receipts-dir",
-                        str(receipts),
-                        "--record-receipt",
-                        gate,
-                        "--commit",
-                        tag_sha,
-                        "--status",
-                        "PASS",
-                        "--evidence",
-                        f"verified {gate}",
-                    ],
-                    cwd=clone,
-                    env=base_env,
-                )
-            ok_tag = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=base_env, check=False)
+            # 4. Attest required Schema v2 receipts (fast_ci + go_race + local_real_upgrade_canary) -> v9.9.9 PASSES!
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=tag_sha, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", _valid_go_race_metrics(packages_passed=1), commit=tag_sha, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=tag_sha, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            ok_tag = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=tag9_env, check=False)
             self.assertEqual(ok_tag.returncode, 0, ok_tag.stderr)
             self.assertIn("LAYER 2", ok_tag.stderr)
 
-            # 5. New commit + formal tag v9.9.10 without receipts + valid 2A human waiver -> ALLOWED + audit logged!
+            # 5. New commit on main -> push main FIRST, then formal tag v9.9.10 with valid 2A human waiver -> ALLOWED + audit logged!
             (clone / "internal" / "database").mkdir(parents=True, exist_ok=True)
             (clone / "internal" / "database" / "patch.go").write_text("package database\n", encoding="utf-8")
             _run(["git", "add", "internal/database/patch.go"], cwd=clone)
             _run(["git", "commit", "-q", "-m", "fix: hotfix db"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
             _run(["git", "tag", "v9.9.10"], cwd=clone)
             tag10_sha = _run(["git", "rev-parse", "v9.9.10^{commit}"], cwd=clone).stdout.strip()
 
             approved_env = dict(
                 base_env,
+                MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(tag10_sha),
                 MA_GATE_WAIVER_APPROVED_BY_USER="1",
                 MA_GATE_WAIVER_REASON="Emergency\n  hotfix\texplicitly approved by maintainer",
             )
@@ -929,7 +1816,10 @@ class PrePushHookE2ETests(unittest.TestCase):
             self.assertTrue(entry["timestamp_cst"].endswith("+08:00"), entry["timestamp_cst"])
             self.assertEqual(entry["tag"], "v9.9.10")
             self.assertEqual(entry["commit_sha"], tag10_sha)
-            self.assertEqual(entry["skipped_gates"], ["fast_ci", "go_race", "gcp_arm64_heavy"])
+            self.assertEqual(
+                entry["skipped_gates"],
+                ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
+            )
             self.assertEqual(entry["reason"], "Emergency hotfix explicitly approved by maintainer")
 
 

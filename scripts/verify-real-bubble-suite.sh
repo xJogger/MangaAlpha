@@ -24,6 +24,7 @@ NO_RATCHET=0
 TIGHTEN_RATCHET=0
 INIT_RATCHET_BASELINE=0
 RECORD_RECEIPT=0
+RECEIPTS_DIR_ARG=""
 if [[ -z "${PYTHON_BIN:-}" ]]; then
   if command -v playwright-python >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v playwright-python)"
@@ -52,7 +53,8 @@ Options:
   --no-ratchet                  Disable ratchet baseline evaluation even if known_limitations.json exists
   --tighten-ratchet             One-way delete newly-PASS entries from known_limitations.json
   --init-ratchet-baseline       Initialize known_limitations.json from current run (refuses if any zero-tolerance violation exists)
-  --record-receipt              Record real_bubble_5a PASS receipt via scripts/compute-required-gates.py when verdict passes
+  --record-receipt              Attest Schema v2 real_bubble_5a PASS receipt via scripts/lib/gate_attestation.py when verdict passes
+  --receipts-dir DIR            Override gate receipts directory (default: $MA_GATE_RECEIPTS_DIR)
   -h, --help                    Show this help message
 EOF
 }
@@ -142,6 +144,11 @@ while [[ $# -gt 0 ]]; do
     --record-receipt)
       RECORD_RECEIPT=1
       shift
+      ;;
+    --receipts-dir)
+      need_arg "$@"
+      RECEIPTS_DIR_ARG="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -478,20 +485,73 @@ echo "Generated artifacts:"
 find "${OUT_DIR}" -maxdepth 2 -type f \( -name 'contact_sheet_part*.png' -o -name 'android_emu_sheet.png' -o -name 'results.json' -o -name 'REAL_BUBBLE_SUMMARY.md' -o -name '*.json' -o -name '*.md' \) | sort | sed 's/^/  /' || true
 echo "==========================================================="
 
-if [[ "${OVERALL_RC}" -eq 0 && -f "${REPO_ROOT}/scripts/compute-required-gates.py" ]]; then
+if [[ "${OVERALL_RC}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_attestation.py" ]]; then
   FULL_COMMIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "${FULL_COMMIT_SHA}" ]]; then
     if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
       validate_record_receipt_preconditions
-      python3 "${REPO_ROOT}/scripts/compute-required-gates.py" \
-        --repo "${REPO_ROOT}" \
-        --record-receipt real_bubble_5a \
-        --commit "${FULL_COMMIT_SHA}" \
-        --status PASS \
+      rb_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ROOT}/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}" python3 - \
+        "${OUT_DIR}" "${FINAL_VERDICT}" "${RATCHET_ACTIVE}" "${WITH_ANDROID}" "${BROWSERS[@]}" <<'PY'
+import json
+from pathlib import Path
+import sys
+import real_bubble_ratchet as rbr
+
+out_dir = Path(sys.argv[1])
+verdict = sys.argv[2]
+ratchet_active = int(sys.argv[3]) == 1
+with_android = int(sys.argv[4]) == 1
+browsers = sorted(sys.argv[5:])
+
+ratchet_summary_path = out_dir / "ratchet_summary.json"
+if ratchet_summary_path.is_file():
+    rs = json.loads(ratchet_summary_path.read_text(encoding="utf-8"))
+    if rs.get("passed") is not True:
+        raise SystemExit("Refusing attestation: ratchet_summary.json passed != true")
+    zt_count = len(rs.get("zeroToleranceViolations") or [])
+else:
+    # Verify all required stage JSONs exist and carry 0 zero-tolerance violations.
+    zt_obs = []
+    for br in browsers:
+        web_json = out_dir / f"web-{br}" / "results.json"
+        if not web_json.is_file():
+            raise SystemExit(f"Refusing attestation: missing Web report {web_json}")
+        obs, _ = rbr.extract_web_observations(json.loads(web_json.read_text(encoding="utf-8")))
+        zt_obs.extend(o for o in obs if o.zero_tolerance or rbr.is_zero_tolerance_entry(o.category, mode=o.mode, case_id=o.case_id))
+    if with_android:
+        and_json = out_dir / "android" / "android_real_bubble_summary.json"
+        if not and_json.is_file():
+            raise SystemExit(f"Refusing attestation: missing Android report {and_json}")
+        obs, _ = rbr.extract_android_observations(json.loads(and_json.read_text(encoding="utf-8")))
+        zt_obs.extend(o for o in obs if o.zero_tolerance or rbr.is_zero_tolerance_entry(o.category, mode=o.mode, case_id=o.case_id))
+    zt_count = len(zt_obs)
+
+print(json.dumps({
+    "browsers": browsers,
+    "with_android": with_android,
+    "zero_tolerance_violations": zt_count,
+    "verdict": verdict,
+    "ratchet_active": ratchet_active,
+}, sort_keys=True))
+PY
+)"
+      attest_args=(
+        record
+        --repo "${REPO_ROOT}"
+        --gate real_bubble_5a
+        --status PASS
+        --commit "${FULL_COMMIT_SHA}"
+        --runner "scripts/verify-real-bubble-suite.sh"
         --evidence "verify-real-bubble-suite.sh (${FINAL_VERDICT}, browser=${BROWSER}, with_android=${WITH_ANDROID})"
+        --metrics-json "${rb_metrics_json}"
+      )
+      if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then
+        attest_args+=(--receipts-dir "${RECEIPTS_DIR_ARG}")
+      fi
+      PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}"
     else
-      echo "Record 5A gate receipt:"
-      echo "  python3 scripts/compute-required-gates.py --record-receipt real_bubble_5a --commit ${FULL_COMMIT_SHA} --status PASS --evidence \"verify-real-bubble-suite.sh (${FINAL_VERDICT})\""
+      echo "To attest a Schema v2 real_bubble_5a gate receipt (clean worktree required):"
+      echo "  bash scripts/verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt"
     fi
   fi
 fi

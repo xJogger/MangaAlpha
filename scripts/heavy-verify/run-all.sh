@@ -29,6 +29,15 @@ SAW_SKIP_CPP_FUZZ=0
 SKIP_SOAK=0
 SKIP_DOCKER=0
 SKIP_APK=0
+RECORD_RECEIPT=0
+NO_RECEIPT=0
+RECEIPTS_DIR_ARG=""
+
+if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" ]]; then
+  RECORD_RECEIPT=1
+elif [[ "${MA_RECORD_GATE_RECEIPT:-}" == "0" ]]; then
+  NO_RECEIPT=1
+fi
 
 usage() {
   cat <<'EOF'
@@ -53,6 +62,9 @@ Options:
   --skip-soak                  Skip Stage 2 (dm-delay soak + SIGKILL chaos audit)
   --skip-docker                Skip Stage 3 Part 1 (Docker production image E2E)
   --skip-apk                   Skip Stage 3 Part 2 (Redroid ARM64 Release APK smoke)
+  --record-receipt             Require clean worktree and attest Schema v2 cpp_fuzz_60s receipt when C++ fuzz passes
+  --no-receipt                 Skip recording gate receipt
+  --receipts-dir <dir>         Override gate receipts directory (default: $MA_GATE_RECEIPTS_DIR)
   -h, --help                   Show this help
 EOF
 }
@@ -86,6 +98,14 @@ while [[ $# -gt 0 ]]; do
     --skip-soak) SKIP_SOAK=1; shift ;;
     --skip-docker) SKIP_DOCKER=1; shift ;;
     --skip-apk) SKIP_APK=1; shift ;;
+    --record-receipt) RECORD_RECEIPT=1; NO_RECEIPT=0; shift ;;
+    --no-receipt) NO_RECEIPT=1; RECORD_RECEIPT=0; shift ;;
+    --receipts-dir)
+      if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "ERROR: --receipts-dir requires a value" >&2
+        exit 2
+      fi
+      RECEIPTS_DIR_ARG="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -95,6 +115,19 @@ if [[ "${ONLY_CPP_FUZZ}" -eq 1 && ( "${SAW_SKIP_FUZZ}" -eq 1 || "${SAW_SKIP_CPP_
   echo "ERROR: --only-cpp-fuzz cannot be combined with --skip-fuzz or --skip-cpp-fuzz" >&2
   usage >&2
   exit 2
+fi
+
+if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+  if [[ "${SKIP_CPP_FUZZ}" -eq 0 && "${FUZZ_SECONDS}" -lt 60 ]]; then
+    echo "[ERROR] Refusing --record-receipt for cpp_fuzz_60s: --fuzz-seconds must be >= 60 (got ${FUZZ_SECONDS})" >&2
+    exit 1
+  fi
+  if command -v git >/dev/null 2>&1; then
+    if ! wt_pre="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_pre}" ]]; then
+      echo "[ERROR] Refusing --record-receipt: git working tree is dirty or contains untracked files." >&2
+      exit 1
+    fi
+  fi
 fi
 
 if [[ -z "${OUT_DIR}" ]]; then
@@ -120,6 +153,9 @@ trap 'exit 143' TERM
 RESULTS_TSV="${TMP_ROOT}/stage-results.tsv"
 : > "${RESULTS_TSV}"
 OVERALL_FAILED=0
+CPP_FUZZ_TARGETS_PASSED=0
+CPP_FUZZ_CRASHES=0
+CPP_FUZZ_TARGET_NAMES=()
 
 record_stage() {
   local name="$1"
@@ -215,6 +251,7 @@ run_cpp_fuzz() {
     local corpus="${TMP_FUZZ}/corpus-${name}"
     local crash_dir="${TMP_FUZZ}/crash-${name}"
     mkdir -p "${corpus}" "${crash_dir}"
+    local target_failed=0
     echo "=== [4A C++17 libFuzzer] Building ${name} ===" | tee -a "${log_file}"
     if ! clang++ -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined \
       -I"${jni_dir}" "$@" -o "${bin}" -lm >> "${log_file}" 2>&1; then
@@ -227,11 +264,18 @@ run_cpp_fuzz() {
       -max_total_time="${FUZZ_SECONDS}" \
       -artifact_prefix="${crash_dir}/" >> "${log_file}" 2>&1; then
       fail_count=$((fail_count + 1))
+      target_failed=1
     fi
     if [[ -n "$(ls -A "${crash_dir}" 2>/dev/null || true)" ]]; then
       mkdir -p "${OUT_DIR}/crashes/cpp/${name}"
       cp -a "${crash_dir}/." "${OUT_DIR}/crashes/cpp/${name}/" || true
       fail_count=$((fail_count + 1))
+      target_failed=1
+      CPP_FUZZ_CRASHES=$((CPP_FUZZ_CRASHES + $(find "${crash_dir}" -maxdepth 1 -type f | wc -l)))
+    fi
+    if [[ "${target_failed}" -eq 0 ]]; then
+      CPP_FUZZ_TARGETS_PASSED=$((CPP_FUZZ_TARGETS_PASSED + 1))
+      CPP_FUZZ_TARGET_NAMES+=("${name}")
     fi
   }
 
@@ -368,13 +412,31 @@ else
   fi
 fi
 
+SKIPPED_STAGES=()
+if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_GO_FUZZ}" -eq 1 ]]; then
+  SKIPPED_STAGES+=("go-fuzz")
+fi
+if [[ "${SKIP_FUZZ}" -eq 1 || "${SKIP_CPP_FUZZ}" -eq 1 ]]; then
+  SKIPPED_STAGES+=("cpp-fuzz")
+fi
+if [[ "${SKIP_SOAK}" -eq 1 ]]; then
+  SKIPPED_STAGES+=("soak")
+fi
+if [[ "${SKIP_DOCKER}" -eq 1 ]]; then
+  SKIPPED_STAGES+=("docker")
+fi
+if [[ "${SKIP_APK}" -eq 1 ]]; then
+  SKIPPED_STAGES+=("apk")
+fi
+
 # ---------------------------------------------------------------------------
 # Aggregate Reports: heavy-verify.json & HEAVY_VERIFY_REPORT.md
 # ---------------------------------------------------------------------------
-PYTHONDONTWRITEBYTECODE=1 python3 - "${RESULTS_TSV}" "${OUT_DIR}" "${OVERALL_FAILED}" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 python3 - "${RESULTS_TSV}" "${OUT_DIR}" "${OVERALL_FAILED}" "${REPO_ROOT}" "${FUZZ_SECONDS}" "${CPP_FUZZ_TARGETS_PASSED}" "${CPP_FUZZ_CRASHES}" ${SKIPPED_STAGES[@]+"${SKIPPED_STAGES[@]}"} <<'PY'
 import json
 import os
 import platform
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -382,6 +444,27 @@ from pathlib import Path
 tsv_path = Path(sys.argv[1])
 out_dir = Path(sys.argv[2])
 overall_failed = int(sys.argv[3]) != 0
+repo_root = Path(sys.argv[4])
+fuzz_seconds = int(sys.argv[5])
+cpp_fuzz_targets_passed = int(sys.argv[6])
+cpp_fuzz_crashes = int(sys.argv[7])
+skipped_stages = sorted({s for s in sys.argv[8:] if s})
+
+commit_sha = ""
+tree_oid = ""
+dirty_worktree = None
+try:
+    p_sha = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p_sha.returncode == 0:
+        commit_sha = p_sha.stdout.strip().lower()
+    p_tree = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{tree}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p_tree.returncode == 0:
+        tree_oid = p_tree.stdout.strip().lower()
+    p_st = subprocess.run(["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=normal"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p_st.returncode == 0:
+        dirty_worktree = bool(p_st.stdout.strip())
+except Exception:
+    pass
 
 stages = []
 for line in tsv_path.read_text(encoding="utf-8").splitlines():
@@ -413,7 +496,14 @@ if arm64_json.is_file():
 summary = {
     "generatedAt": datetime.now(timezone.utc).isoformat(),
     "arch": platform.machine(),
+    "commitSha": commit_sha,
+    "treeOid": tree_oid,
+    "dirtyWorktree": dirty_worktree,
     "passed": (not overall_failed) and len(crash_files) == 0,
+    "fuzzSeconds": fuzz_seconds,
+    "cppFuzzTargetsPassed": cpp_fuzz_targets_passed,
+    "cppFuzzCrashes": cpp_fuzz_crashes,
+    "skippedStages": skipped_stages,
     "stages": stages,
     "crashArtifacts": crash_files,
     "subReports": sub_reports,
@@ -464,4 +554,50 @@ cat "${OUT_DIR}/HEAVY_VERIFY_REPORT.md"
 
 if [[ "${OVERALL_FAILED}" -ne 0 ]]; then
   exit 1
+fi
+
+if [[ "${SKIP_FUZZ}" -eq 0 && "${SKIP_CPP_FUZZ}" -eq 0 && "${CPP_FUZZ_TARGETS_PASSED}" -ge 2 && "${CPP_FUZZ_CRASHES}" -eq 0 && "${NO_RECEIPT}" -eq 0 ]] \
+  && [[ -f "${REPO_ROOT}/scripts/lib/gate_attestation.py" ]] && command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+  wt_clean=0
+  if wt_status="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" && [[ -z "${wt_status}" ]]; then
+    wt_clean=1
+  fi
+  if [[ "${RECORD_RECEIPT}" -eq 1 && "${wt_clean}" -ne 1 ]]; then
+    echo "[ERROR] Refusing to attest cpp_fuzz_60s receipt: working tree is dirty or contains untracked files." >&2
+    exit 1
+  fi
+  if [[ "${RECORD_RECEIPT}" -eq 1 || ( "${wt_clean}" -eq 1 && "${FUZZ_SECONDS}" -ge 60 ) ]]; then
+    cpp_metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - \
+      "${CPP_FUZZ_TARGETS_PASSED}" "${FUZZ_SECONDS}" "${CPP_FUZZ_CRASHES}" ${CPP_FUZZ_TARGET_NAMES[@]+"${CPP_FUZZ_TARGET_NAMES[@]}"} <<'PY'
+import json
+import sys
+
+print(json.dumps({
+    "fuzz_targets_passed": int(sys.argv[1]),
+    "min_fuzz_seconds": int(sys.argv[2]),
+    "crashes": int(sys.argv[3]),
+    "targets": sorted(sys.argv[4:]),
+}, sort_keys=True))
+PY
+)"
+    attest_args=(
+      record
+      --repo "${REPO_ROOT}"
+      --gate cpp_fuzz_60s
+      --status PASS
+      --commit HEAD
+      --runner "scripts/heavy-verify/run-all.sh"
+      --evidence "scripts/heavy-verify/run-all.sh (${CPP_FUZZ_TARGETS_PASSED} C++17 libFuzzer targets, ${FUZZ_SECONDS}s each, ${CPP_FUZZ_CRASHES} crashes)"
+      --metrics-json "${cpp_metrics_json}"
+    )
+    if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then
+      attest_args+=(--receipts-dir "${RECEIPTS_DIR_ARG}")
+    fi
+    if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+      PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}"
+    else
+      PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}" \
+        || echo "[WARN] Failed to auto-attest cpp_fuzz_60s receipt (non-fatal)." >&2
+    fi
+  fi
 fi

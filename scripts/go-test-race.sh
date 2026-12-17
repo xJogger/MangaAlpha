@@ -3,8 +3,9 @@
 # per-package durations to eliminate silent-timeout false positives.
 #
 # Usage:
-#   scripts/go-test-race.sh                         # all packages (internal/perfbench runs non-race)
-#   scripts/go-test-race.sh ./internal/archive ...  # explicit package list
+#   scripts/go-test-race.sh                           # all packages (internal/perfbench runs non-race)
+#   scripts/go-test-race.sh --record-receipt          # all packages + attest Schema v2 go_race receipt
+#   scripts/go-test-race.sh ./internal/archive ...    # explicit package list (never attests go_race receipt)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,14 +13,90 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TIMEOUT="${GO_TEST_RACE_TIMEOUT:-15m}"
 PERFBENCH_PKG="github.com/xJogger/fake-komga-115/internal/perfbench"
 
+RECORD_RECEIPT=0
+NO_RECEIPT=0
+RECEIPTS_DIR_ARG=""
+
+if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" ]]; then
+  RECORD_RECEIPT=1
+elif [[ "${MA_RECORD_GATE_RECEIPT:-}" == "0" ]]; then
+  NO_RECEIPT=1
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: go-test-race.sh [options] [pkg ...]
+
+Options:
+  --record-receipt        Require full suite + clean worktree and attest Schema v2 go_race PASS receipt
+  --no-receipt            Skip auto-recording go_race receipt
+  --receipts-dir <dir>    Override gate receipts directory (default: $MA_GATE_RECEIPTS_DIR)
+  -h, --help              Show this help message
+EOF
+}
+
+pkg_args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --record-receipt)
+      RECORD_RECEIPT=1
+      NO_RECEIPT=0
+      shift
+      ;;
+    --no-receipt)
+      NO_RECEIPT=1
+      RECORD_RECEIPT=0
+      shift
+      ;;
+    --receipts-dir)
+      if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "[ERROR] --receipts-dir requires a value" >&2
+        exit 2
+      fi
+      RECEIPTS_DIR_ARG="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      pkg_args+=("$@")
+      break
+      ;;
+    *)
+      pkg_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
 full_suite=0
 run_perfbench=0
 pkgs=()
-if [[ $# -eq 0 ]]; then
+if [[ ${#pkg_args[@]} -eq 0 ]]; then
   full_suite=1
-  raw_pkgs="$(go list ./...)"
 else
-  raw_pkgs="$(go list "$@")"
+  full_suite=0
+fi
+
+if [[ "${RECORD_RECEIPT}" -eq 1 && "${full_suite}" -ne 1 ]]; then
+  echo "[ERROR] Refusing to record go_race receipt: --record-receipt / MA_RECORD_GATE_RECEIPT=1 requires a full-suite run (no package filter arguments)." >&2
+  exit 1
+fi
+
+if [[ "${RECORD_RECEIPT}" -eq 1 ]] && command -v git >/dev/null 2>&1; then
+  if ! wt_pre="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" || [[ -n "${wt_pre}" ]]; then
+    echo "[ERROR] Refusing to record go_race receipt: working tree is dirty or contains untracked files. Commit or clean all changes first." >&2
+    exit 1
+  fi
+fi
+
+if [[ "${full_suite}" -eq 1 ]]; then
+  raw_pkgs="$(cd "${REPO_ROOT}" && go list ./...)"
+else
+  raw_pkgs="$(cd "${REPO_ROOT}" && go list "${pkg_args[@]}")"
 fi
 
 while IFS= read -r pkg; do
@@ -49,9 +126,9 @@ run_one() {
   echo "[${start_ts}] START (${mode}) ${pkg}"
   rc=0
   if [[ "${mode}" == "race" ]]; then
-    go test -count=1 -race -timeout "${TIMEOUT}" "${pkg}" || rc=$?
+    (cd "${REPO_ROOT}" && go test -count=1 -race -timeout "${TIMEOUT}" "${pkg}") || rc=$?
   else
-    go test -count=1 -timeout "${TIMEOUT}" "${pkg}" || rc=$?
+    (cd "${REPO_ROOT}" && go test -count=1 -timeout "${TIMEOUT}" "${pkg}") || rc=$?
   fi
   end_ts="$(date -u '+%H:%M:%SZ')"
   end_epoch="$(date +%s)"
@@ -82,39 +159,57 @@ if [[ ${#failed_pkgs[@]} -gt 0 ]]; then
   exit 1
 fi
 
-if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" && "${full_suite}" -ne 1 ]]; then
-  echo "[ERROR] Refusing to record go_race receipt: MA_RECORD_GATE_RECEIPT=1 requires a full-suite run (no package arguments)." >&2
-  exit 1
-fi
-
-if [[ "${full_suite}" -eq 1 && -f "${REPO_ROOT}/scripts/compute-required-gates.py" ]] && command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+if [[ "${full_suite}" -eq 1 && -f "${REPO_ROOT}/scripts/lib/gate_attestation.py" ]] && command -v python3 >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   head_sha="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null || true)"
   if [[ -n "${head_sha}" ]]; then
     wt_clean=0
     if git_status_out="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal 2>/dev/null)" && [[ -z "${git_status_out}" ]]; then
       wt_clean=1
     fi
-    if [[ "${MA_RECORD_GATE_RECEIPT:-}" == "0" ]]; then
-      echo "[INFO] MA_RECORD_GATE_RECEIPT=0; skipped recording go_race receipt."
-    elif [[ "${MA_RECORD_GATE_RECEIPT:-}" == "1" ]]; then
-      if [[ "${wt_clean}" -ne 1 ]]; then
+
+    if [[ "${NO_RECEIPT}" -eq 1 ]]; then
+      echo "[INFO] --no-receipt / MA_RECORD_GATE_RECEIPT=0; skipped recording go_race receipt."
+    elif [[ "${RECORD_RECEIPT}" -eq 1 || "${wt_clean}" -eq 1 ]]; then
+      if [[ "${RECORD_RECEIPT}" -eq 1 && "${wt_clean}" -ne 1 ]]; then
         echo "[ERROR] Refusing to record go_race receipt for HEAD (${head_sha}): working tree is dirty or contains untracked files. Commit or clean all changes first." >&2
         exit 1
       fi
-      python3 "${REPO_ROOT}/scripts/compute-required-gates.py" \
-        --repo "${REPO_ROOT}" \
-        --record-receipt go_race \
-        --commit "${head_sha}" \
-        --status PASS \
+      perfbench_bool="false"
+      if [[ "${run_perfbench}" -eq 1 ]]; then
+        perfbench_bool="true"
+      fi
+      metrics_json="$(PYTHONDONTWRITEBYTECODE=1 python3 - "${passed}" "${total_elapsed}" "${perfbench_bool}" <<'PY'
+import json
+import sys
+
+print(json.dumps({
+    "full_suite": True,
+    "packages_passed": int(sys.argv[1]),
+    "packages_failed": 0,
+    "perfbench_included": sys.argv[3] == "true",
+    "duration_seconds": int(sys.argv[2]),
+}, sort_keys=True))
+PY
+)"
+      attest_args=(
+        record
+        --repo "${REPO_ROOT}"
+        --gate go_race
+        --status PASS
+        --commit "${head_sha}"
+        --runner "scripts/go-test-race.sh"
         --evidence "scripts/go-test-race.sh (${passed} passed, 0 failed, ${total_elapsed}s)"
-    elif [[ "${wt_clean}" -eq 1 ]]; then
-      python3 "${REPO_ROOT}/scripts/compute-required-gates.py" \
-        --repo "${REPO_ROOT}" \
-        --record-receipt go_race \
-        --commit "${head_sha}" \
-        --status PASS \
-        --evidence "scripts/go-test-race.sh (${passed} passed, 0 failed, ${total_elapsed}s)" \
-        || echo "[WARN] Failed to record go_race gate receipt (non-fatal)." >&2
+        --metrics-json "${metrics_json}"
+      )
+      if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then
+        attest_args+=(--receipts-dir "${RECEIPTS_DIR_ARG}")
+      fi
+      if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+        PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}"
+      else
+        PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}" \
+          || echo "[WARN] Failed to record go_race gate receipt (non-fatal)." >&2
+      fi
     else
       echo "[INFO] Working tree has uncommitted or untracked changes; skipped auto-recording go_race receipt (clean/commit changes first)."
     fi

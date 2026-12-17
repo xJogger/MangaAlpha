@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 PRIVACY_SCANNER = SCRIPTS_DIR / "privacy-history-scan.py"
 GATES_TOOL = SCRIPTS_DIR / "compute-required-gates.py"
+GATE_ATTESTATION_LIB = SCRIPTS_DIR / "lib" / "gate_attestation.py"
 PRE_PUSH_HOOK = SCRIPTS_DIR / "git-hooks" / "pre-push"
 
 
@@ -134,8 +135,10 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
         _run(["git", "checkout", "-q", "-b", "main"], cwd=clone)
 
         (clone / "scripts" / "git-hooks").mkdir(parents=True)
+        (clone / "scripts" / "lib").mkdir(parents=True)
         shutil.copy2(PRIVACY_SCANNER, clone / "scripts" / "privacy-history-scan.py")
         shutil.copy2(GATES_TOOL, clone / "scripts" / "compute-required-gates.py")
+        shutil.copy2(GATE_ATTESTATION_LIB, clone / "scripts" / "lib" / "gate_attestation.py")
         shutil.copy2(PRE_PUSH_HOOK, clone / "scripts" / "git-hooks" / "pre-push")
         os.chmod(clone / "scripts" / "git-hooks" / "pre-push", 0o755)
         _run(["git", "config", "core.hooksPath", "scripts/git-hooks"], cwd=clone)
