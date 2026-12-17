@@ -2,6 +2,7 @@ package cjk
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -196,7 +197,12 @@ func passesCanonicalFastPath(s string) bool {
 	if pureASCII {
 		return true
 	}
-	for _, r := range s {
+	for i, r := range s {
+		if r == utf8.RuneError {
+			if i+3 > len(s) || s[i] != 0xEF || s[i+1] != 0xBF || s[i+2] != 0xBD {
+				return false
+			}
+		}
 		if (r >= 0x2E80 && r <= 0x2FD5) ||
 			(r >= 0x3099 && r <= 0x309C) ||
 			(r >= 0xFF61 && r <= 0xFF9F) {
@@ -219,6 +225,9 @@ func passesCanonicalFastPath(s string) bool {
 func CanonicalizeUnicode(input string) string {
 	if passesCanonicalFastPath(input) {
 		return input
+	}
+	if !utf8.ValidString(input) {
+		input = strings.ToValidUTF8(input, "\uFFFD")
 	}
 	// Step A: Halfwidth katakana/punctuation -> fullwidth and safe dakuten/handakuten upgrade.
 	stepA := canonicalizeHalfwidthAndKanaMarks(input)

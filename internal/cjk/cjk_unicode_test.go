@@ -293,6 +293,10 @@ func FuzzCanonicalizeUnicodeIdempotent(f *testing.F) {
 		"\xffｶﾞ",
 		"\xff\u309B",
 		"\xff\u2F00",
+		"⿒\xf1;",
+		"\xf1;",
+		"\xf0\x9f;",
+		"\xe2\x80;",
 	}
 	for _, s := range seeds {
 		f.Add(s)
