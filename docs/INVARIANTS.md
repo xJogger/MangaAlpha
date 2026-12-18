@@ -2,7 +2,7 @@
 
 本文档是 MangaAlpha 跨层架构不变量与隐藏假设的总纲导航。为保证任意 AI 助手与开发者都能在单次文件读取窗口内完整掌握目标故障域契约，全量台账采用 **「B 树活页分册（五道防线 2.1）」** 体系，并受 Go / Node 自动化门禁严格限制体积、节号密度、注册一致性与标题规范：
 - **体积与单节密度硬上限**：本总纲硬上限 **`<= 24,000 B`**（目标 `<= 15,000 B`）；`docs/invariants/` 下各活页分册文件名严格匹配 `^\d{2}[a-z]?-[a-z0-9-]+\.md$`，单册硬上限 **`<= 40,000 B`**（触达阈值自动裂变为 `05a`/`05b` 形态，远低于单次 `read_file` 46,080 B 上限）；任意单个 `### X.Y` 小节硬上限 **`<= 8,500 B`**；
-- **双向防孤儿注册与单向卡齿**：本总纲路由表相对链接、`docs/invariants/*.md` 磁盘文件与 `worker_dispatch` 路由表三方严格双向一致（禁止无链接孤儿分册或悬空断链）；全量 **`54+` 节 `### X.Y`** 实行全局唯一、只增不偷删单向卡齿；
+- **双向防孤儿注册与双向精确卡齿**：本总纲路由表相对链接、`docs/invariants/*.md` 磁盘文件与 `worker_dispatch` 路由表三方严格双向一致（禁止无链接孤儿分册或悬空断链）；全量 **`55` 节 `### X.Y`** 在 Go/Node 双端门禁实行全局唯一、双向精确相等卡齿（缺失老节或漏登记新节均立即阻断）；
 - **子目录指南上限**：全部 7 份子目录 `AGENTS.md` 每份严格 **`<= 55` 行**；
 - **零版本号与零临时波次标题**：严禁在任意分册的 `##` / `###` 标题中写入发行版本号（如 `v4.x` / `v4.5.2`）或临时波次/评审代号（如 `Rev*`、`Pro-*`、`Wave-*`、`WP*`），所有条目按稳定故障域与 `### X.Y` 节号长期原地演进。
 
@@ -66,10 +66,10 @@
 ## 变更登记、`// INVARIANT(§X.Y)` 双向挂牌与自动化门禁
 
 ### 高危注释双向挂牌铁律（`// INVARIANT(§X.Y)`）
-凡在生产源码中写下涉及跨文件协议、无索引禁查列、全局锁序、结构体字段禁令或跨层生命周期的高危避坑注释，**必须**在同一提交同步登记至对应 `docs/invariants/*.md` 分册，并在该注释块显式挂载 `INVARIANT(§X.Y)` 锚点（多节以逗号分隔，如 `// INVARIANT(§2.8, §5.16)`）。全仓受 `TestInvariantSourceCommentAnchorsGate` 双向强校验：源码内每个 `INVARIANT(§X.Y)` 必须指向台账中真实存在的唯一节号，杜绝悬空注释或台账与源码脱钩。
+凡在生产源码中写下涉及跨文件协议、无索引禁查列、全局锁序、结构体字段禁令或跨层生命周期的高危避坑注释，**必须**在同一提交同步登记至对应 `docs/invariants/*.md` 分册，并在该注释块显式挂载 `INVARIANT(§X.Y)` 锚点（多节以逗号分隔，如 `// INVARIANT(§2.8, §5.16)`）。全仓受 `TestInvariantSourceCommentAnchorsGate` 与 `TestInvariantDiffNewAnchorsSyncManualGate` 双重强校验：源码内每个 `INVARIANT(§X.Y)` 必须指向台账中真实存在的唯一节号，且任意分支相对主干净新增挂牌时对应 `docs/invariants/*.md` 小节正文必须同步更新，杜绝悬空注释或台账滞后脱钩。
 
 ### 四步登记与门禁闭环
 1. 将条目原地演进到对应 `docs/invariants/*.md` 活页分册（严禁堆积回本总纲；保持单册 `<= 40,000 B`、单节 `<= 8,500 B`，超限裂变为 `XXa`/`XXb` 并同步更新本总纲与 `worker_dispatch` 路由表；标题严禁版本号与临时波次/评审代号）；
 2. 生产源码高危避坑注释同步挂载 `// INVARIANT(§X.Y)` 锚点；
 3. 在 Go 门禁 [internal/httpserver/invariants_gate_test.go](../internal/httpserver/invariants_gate_test.go) 或前端门禁 [scripts/invariants-gate.test.cjs](../scripts/invariants-gate.test.cjs) 补齐可执行守卫单测；
-4. 运行 `go test -race -count=1 ./internal/httpserver -run 'TestInvariant|TestInvariantsShards'` 与 `node --experimental-strip-types --test scripts/invariants-gate.test.cjs` 验证体积、单节上限、双向防孤儿注册、54+ 节卡齿、`// INVARIANT(§X.Y)` 锚点与跨层契约全绿。
+4. 运行 `go test -race -count=1 ./internal/httpserver -run 'TestInvariant|TestInvariants'` 与 `node --test scripts/invariants-gate.test.cjs` 验证体积、单节上限、双向防孤儿注册、55 节双向精确登记、`// INVARIANT(§X.Y)` 锚点与 diff 防滞后同步及跨层契约全绿。

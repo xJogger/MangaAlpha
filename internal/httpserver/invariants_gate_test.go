@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -2203,7 +2204,7 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 	}
 
 	// 5. Per-shard size (<= 40,000 B), preamble & per-section density (<= 8,500 B),
-	//    strict ### X.Y heading syntax, global section uniqueness, and 54-section ratchet.
+	//    strict ### X.Y heading syntax, global section uniqueness, and 55-section bidirectional exact gate.
 	sectionBoundaryRe := anyH2OrH3Re
 	sectionOwner := make(map[string]string)
 	var shardSummary []string
@@ -2295,16 +2296,38 @@ func TestInvariantsShardsSizeAndNoVersionChangelogGate(t *testing.T) {
 
 	baselineSections := []string{
 		"1.1", "1.2", "1.3", "1.4",
-		"2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8",
+		"2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8", "2.9",
 		"3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7",
 		"4.1", "4.2", "4.3", "4.4",
 		"5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8", "5.9", "5.10", "5.11", "5.12", "5.13", "5.14", "5.15", "5.16",
 		"6.1", "6.2", "6.3", "6.4", "6.5", "6.6", "6.7", "6.8", "6.9", "6.10", "6.11", "6.12", "6.13", "6.14", "6.15",
 	}
+	baselineSet := make(map[string]bool, len(baselineSections))
+	for _, secID := range baselineSections {
+		if baselineSet[secID] {
+			t.Fatalf("duplicate entry %q in baselineSections", secID)
+		}
+		baselineSet[secID] = true
+	}
+	var missingBaseline []string
 	for _, secID := range baselineSections {
 		if _, ok := sectionOwner[secID]; !ok {
-			t.Fatalf("invariants ledger missing required baseline section ### %s (54-section ratchet)", secID)
+			missingBaseline = append(missingBaseline, "§"+secID)
 		}
+	}
+	if len(missingBaseline) > 0 {
+		t.Fatalf("invariants ledger missing required baseline section(s) %v (55-section bidirectional exact gate)", missingBaseline)
+	}
+	var unregisteredSections []string
+	for secID, owner := range sectionOwner {
+		if !baselineSet[secID] {
+			unregisteredSections = append(unregisteredSections, fmt.Sprintf("§%s (%s)", secID, owner))
+		}
+	}
+	sort.Strings(unregisteredSections)
+	if len(unregisteredSections) > 0 {
+		t.Fatalf("invariants ledger defines unregistered section(s) %v; register new ### X.Y section(s) in baselineSections in both internal/httpserver/invariants_gate_test.go and scripts/invariants-gate.test.cjs",
+			unregisteredSections)
 	}
 	t.Logf("docs/INVARIANTS.md=%dB; shards(%d): %s; total sections=%d; largest=§%s (%s, %dB)",
 		len(overviewRaw), len(gotShards), strings.Join(shardSummary, ", "), len(sectionOwner), maxSecID, maxSecShard, maxSecBytes)
@@ -3488,14 +3511,112 @@ var (
 	}
 )
 
-func validateSourceCommentAnchors(relPath string, src []byte, validSections map[string]bool) (int, []string) {
-	ext := strings.ToLower(filepath.Ext(relPath))
-	var blocks []sourceCommentBlock
-	if ext == ".go" {
-		blocks = extractGoCommentBlocks(relPath, src)
-	} else {
-		blocks = extractCLikeCommentBlocks(string(src), ext)
+var (
+	invariantAnchorScanRoots = []string{
+		"cmd",
+		"internal",
+		"mobile",
+		"web/reader/host",
+		"android/app/src/main",
+		"android/app/src/standard",
+		"android/app/src/eink",
 	}
+	invariantAnchorAllowedExts = map[string]bool{
+		".go":   true,
+		".ts":   true,
+		".tsx":  true,
+		".js":   true,
+		".kt":   true,
+		".java": true,
+		".cpp":  true,
+		".h":    true,
+	}
+	invariantAnchorSkipPathSegments = []string{
+		"/testdata/",
+		"/build/",
+		"/node_modules/",
+		"/static/reader/",
+		"/static/reader_dist/",
+	}
+	invariantAnchorSkipExactFiles = map[string]bool{
+		"internal/httpserver/static/ui/app.js":         true,
+		"android/app/src/main/jni/stb_image_resize2.h": true,
+	}
+)
+
+func isInvariantAnchorProductionFile(relSlash string) bool {
+	relSlash = strings.TrimPrefix(filepath.ToSlash(relSlash), "./")
+	inRoot := false
+	for _, root := range invariantAnchorScanRoots {
+		if strings.HasPrefix(relSlash, root+"/") {
+			inRoot = true
+			break
+		}
+	}
+	if !inRoot {
+		return false
+	}
+	wrapped := "/" + relSlash + "/"
+	for _, seg := range invariantAnchorSkipPathSegments {
+		if strings.Contains(wrapped, seg) {
+			return false
+		}
+	}
+	name := filepath.Base(filepath.FromSlash(relSlash))
+	if strings.HasSuffix(name, "_test.go") ||
+		strings.HasSuffix(name, ".test.js") ||
+		strings.HasSuffix(name, ".test.ts") ||
+		strings.HasSuffix(name, ".test.cjs") {
+		return false
+	}
+	if invariantAnchorSkipExactFiles[relSlash] {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	return invariantAnchorAllowedExts[ext]
+}
+
+func extractSourceCommentBlocks(relPath string, src []byte) []sourceCommentBlock {
+	if len(src) == 0 {
+		return nil
+	}
+	ext := strings.ToLower(filepath.Ext(relPath))
+	if ext == ".go" {
+		return extractGoCommentBlocks(relPath, src)
+	}
+	return extractCLikeCommentBlocks(string(src), ext)
+}
+
+func countSourceInvariantAnchors(relPath string, src []byte) map[string]int {
+	counts := make(map[string]int)
+	for _, blk := range extractSourceCommentBlocks(relPath, src) {
+		norm := normalizeCommentBlockText(blk.text)
+		if norm == "" {
+			continue
+		}
+		searchFrom := 0
+		for {
+			idx := strings.Index(norm[searchFrom:], "INVARIANT(")
+			if idx < 0 {
+				break
+			}
+			pos := searchFrom + idx
+			match := reInvariantAnchorStrict.FindString(norm[pos:])
+			if match == "" {
+				searchFrom = pos + len("INVARIANT(")
+				continue
+			}
+			for _, ref := range reInvariantSectionRef.FindAllStringSubmatch(match, -1) {
+				counts[ref[1]]++
+			}
+			searchFrom = pos + len(match)
+		}
+	}
+	return counts
+}
+
+func validateSourceCommentAnchors(relPath string, src []byte, validSections map[string]bool) (int, []string) {
+	blocks := extractSourceCommentBlocks(relPath, src)
 
 	anchoredBlocks := 0
 	var errs []string
@@ -3593,8 +3714,8 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			}
 		}
 	}
-	if len(validSections) < 54 {
-		t.Fatalf("expected >= 54 sections in docs/invariants/*.md, got %d", len(validSections))
+	if len(validSections) < 55 {
+		t.Fatalf("expected >= 55 sections in docs/invariants/*.md, got %d", len(validSections))
 	}
 
 	// 2. Built-in in-memory positive & negative self-tests for both Go and C-like lexers.
@@ -3834,40 +3955,9 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 	}
 
 	// 3. Scan production source tree across Go, TS/TSX/JS, Kotlin/Java, and C/C++.
-	scanRoots := []string{
-		"cmd",
-		"internal",
-		"mobile",
-		"web/reader/host",
-		"android/app/src/main",
-		"android/app/src/standard",
-		"android/app/src/eink",
-	}
-	allowedExts := map[string]bool{
-		".go":   true,
-		".ts":   true,
-		".tsx":  true,
-		".js":   true,
-		".kt":   true,
-		".java": true,
-		".cpp":  true,
-		".h":    true,
-	}
-	skipPathSegments := []string{
-		"/testdata/",
-		"/build/",
-		"/node_modules/",
-		"/static/reader/",
-		"/static/reader_dist/",
-	}
-	skipExactFiles := map[string]bool{
-		"internal/httpserver/static/ui/app.js":         true,
-		"android/app/src/main/jni/stb_image_resize2.h": true,
-	}
-
 	totalAnchored := 0
 	scannedFiles := 0
-	for _, rootRel := range scanRoots {
+	for _, rootRel := range invariantAnchorScanRoots {
 		absRoot := filepath.Join(repoRoot, filepath.FromSlash(rootRel))
 		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
 			t.Fatalf("required scan root %s does not exist", rootRel)
@@ -3882,7 +3972,7 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			}
 			relSlash := filepath.ToSlash(rel)
 			wrapped := "/" + relSlash + "/"
-			for _, seg := range skipPathSegments {
+			for _, seg := range invariantAnchorSkipPathSegments {
 				if strings.Contains(wrapped, seg) {
 					if d.IsDir() {
 						return filepath.SkipDir
@@ -3893,18 +3983,7 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 			if d.IsDir() {
 				return nil
 			}
-			name := d.Name()
-			if strings.HasSuffix(name, "_test.go") ||
-				strings.HasSuffix(name, ".test.js") ||
-				strings.HasSuffix(name, ".test.ts") ||
-				strings.HasSuffix(name, ".test.cjs") {
-				return nil
-			}
-			if skipExactFiles[relSlash] {
-				return nil
-			}
-			ext := strings.ToLower(filepath.Ext(name))
-			if !allowedExts[ext] {
+			if !isInvariantAnchorProductionFile(relSlash) {
 				return nil
 			}
 
@@ -3930,4 +4009,509 @@ func TestInvariantSourceCommentAnchorsGate(t *testing.T) {
 	if totalAnchored < 80 {
 		t.Fatalf("expected >= 80 valid INVARIANT(§X.Y) anchored comment blocks across production sources, got %d", totalAnchored)
 	}
+}
+
+type invariantSectionRecord struct {
+	Shard    string
+	NormBody string
+}
+
+var (
+	reManualSectionStart = regexp.MustCompile(`^###\s+(\d+\.\d+)\s+`)
+	reManualAnyH2OrH3    = regexp.MustCompile(`^###?\s+`)
+)
+
+func normalizeInvariantSectionBody(raw string) string {
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func parseInvariantManualSections(shardFiles map[string]string) map[string]invariantSectionRecord {
+	shards := make([]string, 0, len(shardFiles))
+	for name := range shardFiles {
+		shards = append(shards, name)
+	}
+	sort.Strings(shards)
+
+	sections := make(map[string]invariantSectionRecord)
+	for _, name := range shards {
+		text := strings.ReplaceAll(shardFiles[name], "\r\n", "\n")
+		lines := strings.Split(text, "\n")
+		for i := 0; i < len(lines); {
+			m := reManualSectionStart.FindStringSubmatch(lines[i])
+			if m == nil {
+				i++
+				continue
+			}
+			secID := m[1]
+			j := i + 1
+			for j < len(lines) && !reManualAnyH2OrH3.MatchString(lines[j]) {
+				j++
+			}
+			sections[secID] = invariantSectionRecord{
+				Shard:    name,
+				NormBody: normalizeInvariantSectionBody(strings.Join(lines[i:j], "\n")),
+			}
+			i = j
+		}
+	}
+	return sections
+}
+
+type diffAnchorSourceChange struct {
+	OldPath    string
+	Path       string
+	OldContent []byte
+	NewContent []byte
+}
+
+type diffAnchorSyncViolation struct {
+	SectionID   string
+	Shard       string
+	TotalDelta  int
+	TriggerInfo []string
+}
+
+func evaluateDiffNewAnchorsSyncManual(
+	changes []diffAnchorSourceChange,
+	baseManualShards map[string]string,
+	currManualShards map[string]string,
+) ([]string, []diffAnchorSyncViolation) {
+	type fileDelta struct {
+		path  string
+		delta int
+	}
+	addedBySection := make(map[string][]fileDelta)
+
+	for _, ch := range changes {
+		currPath := strings.TrimPrefix(filepath.ToSlash(ch.Path), "./")
+		if !isInvariantAnchorProductionFile(currPath) {
+			continue
+		}
+		oldPath := currPath
+		if ch.OldPath != "" {
+			oldPath = strings.TrimPrefix(filepath.ToSlash(ch.OldPath), "./")
+		}
+		oldCounts := countSourceInvariantAnchors(oldPath, ch.OldContent)
+		newCounts := countSourceInvariantAnchors(currPath, ch.NewContent)
+		for secID, newN := range newCounts {
+			if delta := newN - oldCounts[secID]; delta > 0 {
+				addedBySection[secID] = append(addedBySection[secID], fileDelta{
+					path:  currPath,
+					delta: delta,
+				})
+			}
+		}
+	}
+
+	if len(addedBySection) == 0 {
+		return nil, nil
+	}
+
+	baseSections := parseInvariantManualSections(baseManualShards)
+	currSections := parseInvariantManualSections(currManualShards)
+
+	secIDs := make([]string, 0, len(addedBySection))
+	for secID := range addedBySection {
+		secIDs = append(secIDs, secID)
+	}
+	sort.Strings(secIDs)
+
+	var violations []diffAnchorSyncViolation
+	for _, secID := range secIDs {
+		currRec, okCurr := currSections[secID]
+		baseRec, okBase := baseSections[secID]
+		if okCurr && (!okBase || currRec.NormBody != baseRec.NormBody) {
+			continue
+		}
+		deltas := addedBySection[secID]
+		sort.Slice(deltas, func(i, j int) bool {
+			return deltas[i].path < deltas[j].path
+		})
+		totalDelta := 0
+		triggers := make([]string, 0, len(deltas))
+		for _, fd := range deltas {
+			totalDelta += fd.delta
+			triggers = append(triggers, fmt.Sprintf("%s (+%d)", fd.path, fd.delta))
+		}
+		violations = append(violations, diffAnchorSyncViolation{
+			SectionID:   secID,
+			Shard:       currRec.Shard,
+			TotalDelta:  totalDelta,
+			TriggerInfo: triggers,
+		})
+	}
+	return secIDs, violations
+}
+
+type gitDiffNameStatusEntry struct {
+	Status  string
+	OldPath string
+	NewPath string
+}
+
+func parseGitDiffNameStatusZ(raw []byte) ([]gitDiffNameStatusEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	raw = bytes.TrimSuffix(raw, []byte{0})
+	parts := bytes.Split(raw, []byte{0})
+	var out []gitDiffNameStatusEntry
+	for i := 0; i < len(parts); {
+		status := string(parts[i])
+		if status == "" {
+			i++
+			continue
+		}
+		code := status[0]
+		if code == 'R' || code == 'C' {
+			if i+2 >= len(parts) {
+				return nil, fmt.Errorf("malformed git diff -z rename/copy entry for status %q", status)
+			}
+			out = append(out, gitDiffNameStatusEntry{
+				Status:  status,
+				OldPath: string(parts[i+1]),
+				NewPath: string(parts[i+2]),
+			})
+			i += 3
+			continue
+		}
+		if i+1 >= len(parts) {
+			return nil, fmt.Errorf("malformed git diff -z entry for status %q", status)
+		}
+		p := string(parts[i+1])
+		oldPath := p
+		if code == 'A' {
+			oldPath = ""
+		}
+		out = append(out, gitDiffNameStatusEntry{
+			Status:  status,
+			OldPath: oldPath,
+			NewPath: p,
+		})
+		i += 2
+	}
+	return out, nil
+}
+
+func runGitBytes(repoRoot string, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-C", repoRoot, "-c", "core.quotePath=false"}, args...)
+	cmd := exec.Command("git", fullArgs...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func TestInvariantDiffNewAnchorsSyncManualGateSelfTest(t *testing.T) {
+	baseShards := map[string]string{
+		"01-shelf-http-and-auth.md":            "# Shard 01\n\n### 3.4 Outbound transport\n- **Contract**: pool transport.\n",
+		"02-sqlite-tx-and-multi-db-schemas.md": "# Shard 02\n\n### 2.2 Optional cache writes\n- **Contract**: wrap hot paths.\n\n### 2.6 Scoped refresh\n- **Contract**: lock order.\n\n### 2.8 Multi-DB schemas\n- **Contract**: no unindexed subqueries.\n",
+		"03-union-archive-and-watch.md":        "# Shard 03\n\n### 5.1 Zero unpack\n- **Contract**: never unpack on scan.\n",
+	}
+
+	// Case 1: Net-new §2.8 (and multi-section §2.2) anchor with manual unchanged (even with CRLF/trailing spaces) -> MUST fail.
+	t.Run("case1_net_new_anchor_without_manual_update_blocked", func(t *testing.T) {
+		currShards := map[string]string{
+			"02-sqlite-tx-and-multi-db-schemas.md": strings.ReplaceAll(baseShards["02-sqlite-tx-and-multi-db-schemas.md"], "\n", "  \r\n") + "\r\n",
+		}
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath:    "internal/database/query.go",
+				Path:       "internal/database/query.go",
+				OldContent: []byte("package database\nfunc f() {}\n"),
+				NewContent: []byte("package database\n// Avoid unindexed scan. INVARIANT(§2.2, §2.8)\nfunc f() {}\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, currShards)
+		if len(netAdded) != 2 || netAdded[0] != "2.2" || netAdded[1] != "2.8" {
+			t.Fatalf("netAdded=%v, want [2.2 2.8]", netAdded)
+		}
+		if len(violations) != 2 {
+			t.Fatalf("violations=%+v, want 2 violations for §2.2 and §2.8", violations)
+		}
+		v := violations[1]
+		if v.SectionID != "2.8" || v.Shard != "02-sqlite-tx-and-multi-db-schemas.md" || v.TotalDelta != 1 {
+			t.Fatalf("unexpected violation: %+v", v)
+		}
+		if len(v.TriggerInfo) != 1 || v.TriggerInfo[0] != "internal/database/query.go (+1)" {
+			t.Fatalf("unexpected trigger info: %+v", v.TriggerInfo)
+		}
+	})
+
+	// Case 2: Net-new §2.8 anchor with manual §2.8 substantively updated -> MUST pass.
+	t.Run("case2_net_new_anchor_with_manual_update_allowed", func(t *testing.T) {
+		currShards := map[string]string{
+			"02-sqlite-tx-and-multi-db-schemas.md": strings.Replace(
+				baseShards["02-sqlite-tx-and-multi-db-schemas.md"],
+				"no unindexed subqueries.",
+				"no unindexed subqueries; query.go enforces index coverage.",
+				1,
+			),
+		}
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath:    "internal/database/query.go",
+				Path:       "internal/database/query.go",
+				OldContent: []byte("package database\nfunc f() {}\n"),
+				NewContent: []byte("package database\n// Avoid unindexed scan. INVARIANT(§2.8)\nfunc f() {}\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, currShards)
+		if len(netAdded) != 1 || netAdded[0] != "2.8" {
+			t.Fatalf("netAdded=%v, want [2.8]", netAdded)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("expected 0 violations when §2.8 manual body updated, got %+v", violations)
+		}
+	})
+
+	// Case 3: Same-file relocation of existing anchor (count unchanged) or net decrease -> zero false positives.
+	t.Run("case3_moved_or_removed_anchor_zero_false_positives", func(t *testing.T) {
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath: "internal/ingest/coordinator.go",
+				Path:    "internal/ingest/coordinator.go",
+				OldContent: []byte(
+					"package ingest\n// Keep lock order. INVARIANT(§2.6)\nfunc a() {}\n" +
+						"// Cache hot path 1. INVARIANT(§2.2)\n// Cache hot path 2. INVARIANT(§2.2)\nfunc b() {}\n",
+				),
+				NewContent: []byte(
+					"package ingest\nfunc a() {}\n\n\t// Moved and indented. INVARIANT(§2.6)\n" +
+						"// Cache hot path 1. INVARIANT(§2.2)\nfunc b() {}\n",
+				),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, baseShards)
+		if len(netAdded) != 0 || len(violations) != 0 {
+			t.Fatalf("expected netAdded=[] and 0 violations for moved/removed anchors, got netAdded=%v violations=%+v",
+				netAdded, violations)
+		}
+	})
+
+	// Case 4: Added production file adds §3.4 while only unrelated §2.6 is edited -> MUST catch §3.4;
+	//         meanwhile string literals containing INVARIANT(§5.1) and *_test.go files -> zero false positives.
+	t.Run("case4_unrelated_section_update_and_string_literal_isolation", func(t *testing.T) {
+		currShards := map[string]string{
+			"01-shelf-http-and-auth.md": baseShards["01-shelf-http-and-auth.md"],
+			"02-sqlite-tx-and-multi-db-schemas.md": strings.Replace(
+				baseShards["02-sqlite-tx-and-multi-db-schemas.md"],
+				"lock order.",
+				"lock order updated for unrelated reason.",
+				1,
+			),
+			"03-union-archive-and-watch.md": baseShards["03-union-archive-and-watch.md"],
+		}
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath:    "",
+				Path:       "internal/oneonefive/retry.go",
+				OldContent: nil,
+				NewContent: []byte("package oneonefive\n// Budget guard. INVARIANT(§3.4)\nfunc retry() {}\n"),
+			},
+			{
+				OldPath:    "internal/scanner/manager.go",
+				Path:       "internal/scanner/manager.go",
+				OldContent: []byte("package scanner\nfunc s() {}\n"),
+				NewContent: []byte("package scanner\nconst msg = \"// INVARIANT(§5.1)\"\nconst raw = `INVARIANT(§5.1)`\nfunc s() {}\n"),
+			},
+			{
+				OldPath:    "web/reader/host/KomgaHostBridge.ts",
+				Path:       "web/reader/host/KomgaHostBridge.ts",
+				OldContent: []byte("export const x = 1;\n"),
+				NewContent: []byte("export const a = '// INVARIANT(§5.1)';\nexport const b = `INVARIANT(§5.1)`;\n"),
+			},
+			{
+				OldPath:    "",
+				Path:       "internal/scanner/manager_test.go",
+				OldContent: nil,
+				NewContent: []byte("package scanner\n// Real comment in test file INVARIANT(§5.1)\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, currShards)
+		if len(netAdded) != 1 || netAdded[0] != "3.4" {
+			t.Fatalf("netAdded=%v, want [3.4] (only §3.4; string literals and *_test.go must be ignored)", netAdded)
+		}
+		if len(violations) != 1 {
+			t.Fatalf("violations=%+v, want exactly 1 violation for §3.4", violations)
+		}
+		v := violations[0]
+		if v.SectionID != "3.4" || v.Shard != "01-shelf-http-and-auth.md" || v.TotalDelta != 1 {
+			t.Fatalf("unexpected violation: %+v", v)
+		}
+		if len(v.TriggerInfo) != 1 || v.TriggerInfo[0] != "internal/oneonefive/retry.go (+1)" {
+			t.Fatalf("unexpected trigger info: %+v", v.TriggerInfo)
+		}
+	})
+
+	// Bonus sanity check on NUL-delimited git diff parser for M/A/R/C entries.
+	t.Run("parse_git_diff_name_status_z", func(t *testing.T) {
+		raw := []byte("M\x00internal/a.go\x00A\x00internal/b.go\x00R100\x00internal/old.go\x00internal/new.go\x00C095\x00internal/src.go\x00internal/dst.go\x00")
+		got, err := parseGitDiffNameStatusZ(raw)
+		if err != nil {
+			t.Fatalf("parseGitDiffNameStatusZ: %v", err)
+		}
+		if len(got) != 4 {
+			t.Fatalf("len=%d, want 4: %+v", len(got), got)
+		}
+		if got[0].OldPath != "internal/a.go" || got[0].NewPath != "internal/a.go" ||
+			got[1].OldPath != "" || got[1].NewPath != "internal/b.go" ||
+			got[2].OldPath != "internal/old.go" || got[2].NewPath != "internal/new.go" ||
+			got[3].OldPath != "internal/src.go" || got[3].NewPath != "internal/dst.go" {
+			t.Fatalf("unexpected parsed diff entries: %+v", got)
+		}
+	})
+}
+
+func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repository root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("unable to locate repository root from %s: %v", repoRoot, err)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, ".git")); err != nil {
+		t.Skip("no .git directory")
+	}
+
+	// 1. Resolve <base> via git merge-base HEAD origin/main (falling back to main).
+	var baseSHA string
+	var lastErr error
+	for _, ref := range []string{"origin/main", "main"} {
+		out, err := runGitBytes(repoRoot, "merge-base", "HEAD", ref)
+		if err == nil {
+			baseSHA = strings.TrimSpace(string(out))
+			if baseSHA != "" {
+				break
+			}
+		} else {
+			lastErr = err
+		}
+	}
+	if baseSHA == "" {
+		t.Skipf("cannot resolve git merge-base against origin/main or main (shallow clone or detached history): %v", lastErr)
+	}
+
+	// 2. Collect all changed production source files from <base> to current working tree
+	//    (committed + staged + unstaged + untracked).
+	diffOut, err := runGitBytes(repoRoot, "diff", "-z", "--name-status", "-M", "-C", "--diff-filter=ACMRT", baseSHA)
+	if err != nil {
+		t.Fatalf("collect git diff against %s: %v", baseSHA, err)
+	}
+	diffEntries, err := parseGitDiffNameStatusZ(diffOut)
+	if err != nil {
+		t.Fatalf("parse git diff output: %v", err)
+	}
+
+	untrackedOut, err := runGitBytes(repoRoot, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		t.Fatalf("collect untracked files: %v", err)
+	}
+
+	seenNewPaths := make(map[string]bool, len(diffEntries))
+	var changes []diffAnchorSourceChange
+	addChange := func(oldPath, newPath string) {
+		newSlash := strings.TrimPrefix(filepath.ToSlash(newPath), "./")
+		if seenNewPaths[newSlash] || !isInvariantAnchorProductionFile(newSlash) {
+			return
+		}
+		seenNewPaths[newSlash] = true
+
+		absNew := filepath.Join(repoRoot, filepath.FromSlash(newSlash))
+		fi, err := os.Stat(absNew)
+		if err != nil || fi.IsDir() {
+			return
+		}
+		newBytes, err := os.ReadFile(absNew)
+		if err != nil {
+			t.Fatalf("read changed production file %s: %v", newSlash, err)
+		}
+
+		var oldBytes []byte
+		oldSlash := strings.TrimPrefix(filepath.ToSlash(oldPath), "./")
+		if oldSlash != "" && isInvariantAnchorProductionFile(oldSlash) {
+			oldBytes, err = runGitBytes(repoRoot, "show", baseSHA+":"+oldSlash)
+			if err != nil {
+				t.Fatalf("git show %s:%s: %v", baseSHA, oldSlash, err)
+			}
+		} else {
+			oldSlash = ""
+		}
+
+		changes = append(changes, diffAnchorSourceChange{
+			OldPath:    oldSlash,
+			Path:       newSlash,
+			OldContent: oldBytes,
+			NewContent: newBytes,
+		})
+	}
+
+	for _, entry := range diffEntries {
+		addChange(entry.OldPath, entry.NewPath)
+	}
+	if len(untrackedOut) > 0 {
+		for _, rawPath := range bytes.Split(bytes.TrimSuffix(untrackedOut, []byte{0}), []byte{0}) {
+			if len(rawPath) == 0 {
+				continue
+			}
+			addChange("", string(rawPath))
+		}
+	}
+
+	// 3. Load docs/invariants/*.md at <base> and in current working tree.
+	baseManualShards := make(map[string]string)
+	baseTreeOut, err := runGitBytes(repoRoot, "ls-tree", "-z", "--name-only", baseSHA, "--", "docs/invariants/")
+	if err != nil {
+		t.Fatalf("list docs/invariants at %s: %v", baseSHA, err)
+	}
+	if len(baseTreeOut) > 0 {
+		for _, rawRel := range bytes.Split(bytes.TrimSuffix(baseTreeOut, []byte{0}), []byte{0}) {
+			rel := string(rawRel)
+			if rel == "" || !strings.HasSuffix(rel, ".md") {
+				continue
+			}
+			content, err := runGitBytes(repoRoot, "show", baseSHA+":"+rel)
+			if err != nil {
+				t.Fatalf("git show %s:%s: %v", baseSHA, rel, err)
+			}
+			baseManualShards[filepath.Base(filepath.FromSlash(rel))] = string(content)
+		}
+	}
+
+	currManualShards := make(map[string]string)
+	shardsDir := filepath.Join(repoRoot, "docs", "invariants")
+	shardEntries, err := os.ReadDir(shardsDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", shardsDir, err)
+	}
+	for _, entry := range shardEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(shardsDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read docs/invariants/%s: %v", entry.Name(), err)
+		}
+		currManualShards[entry.Name()] = string(raw)
+	}
+
+	netAddedIDs, violations := evaluateDiffNewAnchorsSyncManual(changes, baseManualShards, currManualShards)
+	for _, v := range violations {
+		manualTarget := "docs/invariants/" + v.Shard + "#§" + v.SectionID
+		if v.Shard == "" {
+			manualTarget = "docs/invariants/*.md (missing section §" + v.SectionID + ")"
+		}
+		t.Errorf("net-new INVARIANT(§%s) anchor(s) (+%d) in [%s] require synchronizing %s against merge-base %s",
+			v.SectionID, v.TotalDelta, strings.Join(v.TriggerInfo, ", "), manualTarget, baseSHA[:min(12, len(baseSHA))])
+	}
+	t.Logf("TestInvariantDiffNewAnchorsSyncManualGate: base=%s changed_prod_files=%d net_added_anchor_sections=%d (%v) violations=%d",
+		baseSHA[:min(12, len(baseSHA))], len(changes), len(netAddedIDs), netAddedIDs, len(violations))
 }

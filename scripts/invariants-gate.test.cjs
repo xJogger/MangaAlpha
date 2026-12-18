@@ -2303,7 +2303,38 @@ test('invariant: B-tree invariants ledger size, section density, bidirectional a
       i = j;
     }
   }
-  assert.ok(sectionOwner.size >= 54, `expected >= 54 invariant sections across docs/invariants/*.md, got ${sectionOwner.size}`);
+  const baselineSections = [
+    '1.1', '1.2', '1.3', '1.4',
+    '2.1', '2.2', '2.3', '2.4', '2.5', '2.6', '2.7', '2.8', '2.9',
+    '3.1', '3.2', '3.3', '3.4', '3.5', '3.6', '3.7',
+    '4.1', '4.2', '4.3', '4.4',
+    '5.1', '5.2', '5.3', '5.4', '5.5', '5.6', '5.7', '5.8', '5.9', '5.10', '5.11', '5.12', '5.13', '5.14', '5.15', '5.16',
+    '6.1', '6.2', '6.3', '6.4', '6.5', '6.6', '6.7', '6.8', '6.9', '6.10', '6.11', '6.12', '6.13', '6.14', '6.15',
+  ];
+  const baselineSet = new Set(baselineSections);
+  assert.equal(baselineSet.size, baselineSections.length, 'baselineSections must not contain duplicate section IDs');
+  const missingBaseline = baselineSections
+    .filter((secID) => !sectionOwner.has(secID))
+    .map((secID) => `§${secID}`);
+  assert.deepEqual(
+    missingBaseline,
+    [],
+    `invariants ledger missing required baseline section(s) (55-section bidirectional exact gate): ${missingBaseline.join(', ')}`
+  );
+  const unregisteredSections = [...sectionOwner.entries()]
+    .filter(([secID]) => !baselineSet.has(secID))
+    .map(([secID, owner]) => `§${secID} (${owner})`)
+    .sort();
+  assert.deepEqual(
+    unregisteredSections,
+    [],
+    `invariants ledger defines unregistered section(s); register new ### X.Y section(s) in baselineSections in both scripts/invariants-gate.test.cjs and internal/httpserver/invariants_gate_test.go: ${unregisteredSections.join(', ')}`
+  );
+  assert.equal(
+    sectionOwner.size,
+    baselineSections.length,
+    `expected exactly ${baselineSections.length} invariant sections across docs/invariants/*.md, got ${sectionOwner.size}`
+  );
 
   // Verify root AGENTS.md and all discovered subdirectory AGENTS.md shard links point to real shards on disk.
   const shardBareNameRe = /\b(\d{2}[a-z]?-[a-z0-9-]+\.md)\b/g;
@@ -2334,4 +2365,386 @@ test('invariant: B-tree invariants ledger size, section density, bidirectional a
       }
     }
   }
+});
+
+function stripJSCommentsPreserveLines(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  let regexAllowed = true;
+  let prevWasDot = false;
+  let pendingControlParen = false;
+  let pendingForKeyword = false;
+  const parenStack = [];
+  const templateStack = [];
+
+  const regexPrefixKeywords = new Set([
+    'return', 'throw', 'case', 'delete', 'void', 'typeof', 'yield', 'await',
+    'in', 'instanceof', 'of', 'new', 'else', 'do',
+  ]);
+  const controlCondKeywords = new Set(['if', 'while', 'for', 'with']);
+  const isIdentStart = (ch) => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$';
+  const isIdentPart = (ch) => isIdentStart(ch) || (ch >= '0' && ch <= '9');
+
+  const scanTemplateBody = () => {
+    while (i < n) {
+      const ch = source[i];
+      if (ch === '\\') {
+        const end = (i + 2 < n && source[i + 1] === '\r' && source[i + 2] === '\n')
+          ? i + 3
+          : Math.min(n, i + 2);
+        out += source.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (ch === '`') {
+        out += '`';
+        i += 1;
+        regexAllowed = false;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        return;
+      }
+      if (ch === '$' && i + 1 < n && source[i + 1] === '{') {
+        out += '${';
+        i += 2;
+        templateStack.push({ braceDepth: 1 });
+        regexAllowed = true;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        return;
+      }
+      out += ch;
+      i += 1;
+    }
+  };
+
+  const scanQuotedString = (quote) => {
+    out += quote;
+    i += 1;
+    while (i < n) {
+      const ch = source[i];
+      if (ch === '\\') {
+        const end = (i + 2 < n && source[i + 1] === '\r' && source[i + 2] === '\n')
+          ? i + 3
+          : Math.min(n, i + 2);
+        out += source.slice(i, end);
+        i = end;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      if (ch === quote || ch === '\n') {
+        return;
+      }
+    }
+  };
+
+  const tryScanRegex = () => {
+    let j = i + 1;
+    let inClass = false;
+    while (j < n) {
+      const ch = source[j];
+      if (ch === '\n' || ch === '\r') return false;
+      if (ch === '\\') {
+        if (j + 1 >= n || source[j + 1] === '\n' || source[j + 1] === '\r') return false;
+        j += 2;
+        continue;
+      }
+      if (ch === '[') {
+        inClass = true;
+        j += 1;
+        continue;
+      }
+      if (ch === ']') {
+        inClass = false;
+        j += 1;
+        continue;
+      }
+      if (ch === '/' && !inClass) {
+        j += 1;
+        while (j < n && ((source[j] >= 'a' && source[j] <= 'z') || (source[j] >= 'A' && source[j] <= 'Z'))) {
+          j += 1;
+        }
+        out += source.slice(i, j);
+        i = j;
+        regexAllowed = false;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        return true;
+      }
+      j += 1;
+    }
+    return false;
+  };
+
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : '';
+
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Line comment // ...
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // Block comment /* ... */ (preserve line count; emit single space if single-line to avoid token pasting)
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      const stop = end >= 0 ? end + 2 : n;
+      let sawNewline = false;
+      for (let k = i; k < stop; k += 1) {
+        if (source[k] === '\n') {
+          out += '\n';
+          sawNewline = true;
+        }
+      }
+      if (!sawNewline) out += ' ';
+      i = stop;
+      continue;
+    }
+
+    // Regex literal /.../flags
+    if (ch === '/' && regexAllowed) {
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      if (tryScanRegex()) continue;
+      out += '/';
+      i += 1;
+      regexAllowed = true;
+      prevWasDot = false;
+      continue;
+    }
+
+    // Single- or double-quoted string literal (preserved verbatim so embedded // never strips code)
+    if (ch === '\'' || ch === '"') {
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      scanQuotedString(ch);
+      regexAllowed = false;
+      prevWasDot = false;
+      continue;
+    }
+
+    // Template literal `...` with nested ${...} interpolation support
+    if (ch === '`') {
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      out += '`';
+      i += 1;
+      scanTemplateBody();
+      continue;
+    }
+
+    if (ch === '{') {
+      if (templateStack.length > 0) {
+        templateStack[templateStack.length - 1].braceDepth += 1;
+      }
+      out += ch;
+      i += 1;
+      regexAllowed = true;
+      prevWasDot = false;
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      continue;
+    }
+
+    if (ch === '}') {
+      out += ch;
+      i += 1;
+      if (templateStack.length > 0) {
+        const top = templateStack[templateStack.length - 1];
+        top.braceDepth -= 1;
+        if (top.braceDepth === 0) {
+          templateStack.pop();
+          scanTemplateBody();
+          continue;
+        }
+      }
+      regexAllowed = true;
+      prevWasDot = false;
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < n && isIdentPart(source[i])) i += 1;
+      const word = source.slice(start, i);
+      out += word;
+      if (!prevWasDot && controlCondKeywords.has(word)) {
+        pendingControlParen = true;
+        pendingForKeyword = word === 'for';
+        regexAllowed = false;
+      } else if (!prevWasDot && pendingForKeyword && word === 'await') {
+        pendingControlParen = true;
+        pendingForKeyword = false;
+        regexAllowed = false;
+      } else {
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        regexAllowed = !prevWasDot && regexPrefixKeywords.has(word);
+      }
+      prevWasDot = false;
+      continue;
+    }
+
+    if (ch >= '0' && ch <= '9') {
+      const start = i;
+      i += 1;
+      while (i < n && isIdentPart(source[i])) i += 1;
+      out += source.slice(start, i);
+      regexAllowed = false;
+      prevWasDot = false;
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      continue;
+    }
+
+    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+      out += source.slice(i, i + 2);
+      i += 2;
+      regexAllowed = false;
+      prevWasDot = false;
+      pendingControlParen = false;
+      pendingForKeyword = false;
+      continue;
+    }
+
+    out += ch;
+    switch (ch) {
+      case '(':
+        parenStack.push(pendingControlParen);
+        regexAllowed = true;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+      case ')':
+        regexAllowed = parenStack.length > 0 ? parenStack.pop() : false;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+      case ']':
+        regexAllowed = false;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+      case '.':
+        regexAllowed = false;
+        prevWasDot = true;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+      case '[':
+      case ',':
+      case ';':
+      case ':':
+      case '?':
+      case '=':
+      case '!':
+      case '&':
+      case '|':
+      case '^':
+      case '~':
+      case '+':
+      case '-':
+      case '*':
+      case '/':
+      case '%':
+      case '<':
+      case '>':
+        regexAllowed = true;
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+      default:
+        prevWasDot = false;
+        pendingControlParen = false;
+        pendingForKeyword = false;
+        break;
+    }
+    i += 1;
+  }
+
+  return out;
+}
+
+function findHardcodedVersionLiterals(source, version) {
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![0-9A-Za-z_])${escaped}(?![0-9])`, 'g');
+  const stripped = stripJSCommentsPreserveLines(source);
+  const lines = stripped.split(/\r?\n/);
+  const hits = [];
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(lines[idx])) !== null) {
+      hits.push({ line: idx + 1, match: m[0], text: lines[idx].trim() });
+    }
+  }
+  return hits;
+}
+
+test('invariant: scripts/*.test.cjs forbids hardcoding current internal/buildinfo.Version literal', () => {
+  const buildinfoPath = path.join(REPO_ROOT, 'internal/buildinfo/buildinfo.go');
+  const buildinfoSrc = fs.readFileSync(buildinfoPath, 'utf8');
+  const versionMatch = buildinfoSrc.match(/var\s+Version\s*=\s*"(v\d+\.\d+\.\d+)"/);
+  assert.ok(versionMatch, 'internal/buildinfo/buildinfo.go must define var Version = "vX.Y.Z"');
+  const currentVersion = versionMatch[1];
+
+  // Built-in lexer & detector self-tests using synthetic version so the gate never embeds currentVersion.
+  const synthVer = 'v99.88.77';
+  const selfSample = [
+    `// comment mentioning ${synthVer} must be ignored`,
+    `/* block comment\n * mentioning ${synthVer}\n */`,
+    `const s1 = '${synthVer}';`,
+    `const s2 = "https://example.com//${synthVer}";`,
+    `const s3 = \`outer \${fn(\`inner // ${synthVer}\`) /* comment ${synthVer} */} // ${synthVer}\`;`,
+    `if (ok) /https?:\\/\\/example\\.com/i.test(u); const s4 = /*${synthVer}*/'${synthVer}';`,
+    `const ok1 = 'v1.0.0'; const ok2 = '${synthVer}0'; const ok3 = 'my${synthVer}';`,
+  ].join('\n');
+  const selfHits = findHardcodedVersionLiterals(selfSample, synthVer);
+  assert.deepEqual(
+    selfHits.map((h) => h.line),
+    [5, 6, 7, 7, 8],
+    `expected exact hardcoded version hits across strings/templates/regex-adjacent lines, got ${JSON.stringify(selfHits)}`
+  );
+
+  const scriptsDir = path.join(REPO_ROOT, 'scripts');
+  const testFiles = fs
+    .readdirSync(scriptsDir)
+    .filter((name) => name.endsWith('.test.cjs'))
+    .sort();
+  assert.ok(testFiles.length > 0, 'scripts/ must contain .test.cjs files');
+
+  const violations = [];
+  for (const name of testFiles) {
+    const abs = path.join(scriptsDir, name);
+    const src = fs.readFileSync(abs, 'utf8');
+    const hits = findHardcodedVersionLiterals(src, currentVersion);
+    for (const hit of hits) {
+      violations.push(`scripts/${name}:${hit.line}: ${hit.text}`);
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `scripts/*.test.cjs must not hardcode current buildinfo.Version (${currentVersion}); read internal/buildinfo/buildinfo.go dynamically or use an obvious historical fixture (e.g. v1.0.0):\n${violations.join('\n')}`
+  );
 });
