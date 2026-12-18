@@ -195,7 +195,8 @@ func (f *fakeWebDAVClient) ListDirectory(_ context.Context, _ database.WebDAVAcc
 
 func waitIngestTerminal(t *testing.T, coord *Coordinator, ingestID string) database.ExternalIngestLog {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Under -race, pure-Go SQLite checkptr slows 50-dir scoped commit + synchronous FTS5 drain by ~30-50x.
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := coord.GetStatus(t.Context(), ingestID)
 		if err != nil {
