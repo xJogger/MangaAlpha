@@ -242,6 +242,23 @@ run_cpp_fuzz() {
   local log_file="${OUT_DIR}/logs/cpp-fuzz.log"
   : > "${log_file}"
 
+  # Auto-mount optional local LLVM/libtinfo.so.5 compat libraries (idempotent prepend; silent no-op if absent).
+  if [[ -n "${HOME:-}" ]]; then
+    local compat_dir
+    for compat_dir in \
+      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/usr/lib/x86_64-linux-gnu" \
+      "${HOME}/.local/opt/llvm-18.1.8/compat-libs/lib/x86_64-linux-gnu"; do
+      if [[ -d "${compat_dir}" ]]; then
+        case ":${LD_LIBRARY_PATH:-}:" in
+          *":${compat_dir}:"*) ;;
+          *)
+            export LD_LIBRARY_PATH="${compat_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+            ;;
+        esac
+      fi
+    done
+  fi
+
   if ! command -v clang++ >/dev/null 2>&1; then
     t1="$(date +%s)"
     dur=$((t1 - t0))

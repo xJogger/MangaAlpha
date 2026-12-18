@@ -65,6 +65,8 @@ func (m *Manager) Enqueue(ctx context.Context, operation, targetType, targetID s
 	return m.StartJob(ctx, operation, targetType, targetID, options)
 }
 
+// batchLibrary rejects disabled libraries and physical union member libraries
+// (UnionParentID != "") so batch jobs never expose or mutate hidden union sources directly. INVARIANT(§4.1)
 func (m *Manager) batchLibrary(ctx context.Context, id string) (database.Library, error) {
 	library, err := m.store.LibraryBasic(ctx, id)
 	if err == nil && (!library.Enabled || library.UnionParentID != "") {

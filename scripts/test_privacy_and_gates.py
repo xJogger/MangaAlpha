@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -54,6 +55,54 @@ def _valid_go_race_metrics(packages_passed: int = 1, **overrides: object) -> dic
         "perfbench_included": False,
         "duration_seconds": 3,
     }
+    m.update(overrides)
+    return m
+
+
+def _valid_real_bubble_partial_metrics(
+    contact_sheets: list[str] | None = None,
+    **overrides: object,
+) -> dict[str, object]:
+    sheets = (
+        list(contact_sheets)
+        if contact_sheets is not None
+        else [
+            "android/android_emu_sheet.png",
+            "web-chromium/contact_sheet_part1.png",
+            "web-webkit/contact_sheet_part1.png",
+        ]
+    )
+    m: dict[str, object] = {
+        "browsers": ["chromium", "webkit"],
+        "with_android": True,
+        "zero_tolerance_violations": 0,
+        "verdict": "VERDICT: PASS",
+        "ratchet_active": True,
+        "contact_sheets": sheets,
+        "contact_sheets_total": len(sheets),
+        "visual_audit_signed": False,
+        "visual_audit_stage": "awaiting_visual_audit",
+    }
+    m.update(overrides)
+    return m
+
+
+def _valid_real_bubble_pass_metrics(
+    contact_sheets: list[str] | None = None,
+    **overrides: object,
+) -> dict[str, object]:
+    m = _valid_real_bubble_partial_metrics(contact_sheets=contact_sheets)
+    sheets = m["contact_sheets"]
+    assert isinstance(sheets, list)
+    m.update(
+        {
+            "visual_audit_signed": True,
+            "visual_audit_stage": "signed",
+            "visual_audit_sheets_verified": len(sheets),
+            "visual_audit_report_sha256": "a" * 64,
+            "visual_audit_report_name": "visual-audit.md",
+        }
+    )
     m.update(overrides)
     return m
 
@@ -1242,21 +1291,47 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["web_e2e_dual"], repo=repo)
             self.assertTrue(ok)
 
-            # real_bubble_5a negative & positive
+            # real_bubble_5a negative & positive (including PARTIAL vs PASS dual-stage visual audit requirements)
+            base_rb_pass = _valid_real_bubble_pass_metrics()
             for bad_m in (
-                {"browsers": ["chromium"], "with_android": True, "zero_tolerance_violations": 0},
-                {"browsers": ["chromium", "webkit"], "with_android": False, "zero_tolerance_violations": 0},
-                {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 1},
+                _valid_real_bubble_pass_metrics(browsers=["chromium"]),
+                _valid_real_bubble_pass_metrics(with_android=False),
+                _valid_real_bubble_pass_metrics(zero_tolerance_violations=1),
+                {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 0},
+                _valid_real_bubble_partial_metrics(),
+                _valid_real_bubble_pass_metrics(contact_sheets=[], contact_sheets_total=0),
+                _valid_real_bubble_pass_metrics(contact_sheets_total=2),
+                _valid_real_bubble_pass_metrics(visual_audit_signed=False),
+                _valid_real_bubble_pass_metrics(visual_audit_sheets_verified=2),
+                _valid_real_bubble_pass_metrics(visual_audit_report_sha256="A" * 64),
+                _valid_real_bubble_pass_metrics(visual_audit_report_sha256="deadbeef"),
+                _valid_real_bubble_pass_metrics(visual_audit_stage="awaiting_visual_audit"),
             ):
                 gate_attestation.record_attested_receipt(repo, "real_bubble_5a", "PASS", bad_m, commit=sha, receipts_dir=receipts)
                 ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
                 self.assertFalse(ok, f"expected real_bubble_5a reject for {bad_m}")
-            gate_attestation.record_attested_receipt(
-                repo, "real_bubble_5a", "PASS", {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 0},
-                commit=sha, receipts_dir=receipts,
+
+            # PARTIAL status passes machine-only metric validation, yet verify_receipts MUST block PARTIAL!
+            partial_m = _valid_real_bubble_partial_metrics()
+            self.assertEqual(gate_attestation.validate_gate_metrics("real_bubble_5a", partial_m, status="PARTIAL"), [])
+            self.assertTrue(
+                gate_attestation.validate_gate_metrics(
+                    "real_bubble_5a",
+                    _valid_real_bubble_partial_metrics(contact_sheets=[], contact_sheets_total=0),
+                    status="PARTIAL",
+                )
             )
-            ok, _, _, _, _, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
-            self.assertTrue(ok)
+            gate_attestation.record_attested_receipt(repo, "real_bubble_5a", "PARTIAL", partial_m, commit=sha, receipts_dir=receipts)
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
+            self.assertFalse(ok, "PARTIAL real_bubble_5a must never pass verify_receipts")
+            self.assertEqual(failed, ["real_bubble_5a"])
+            self.assertIn("--sign-visual-audit", reasons["real_bubble_5a"])
+
+            gate_attestation.record_attested_receipt(
+                repo, "real_bubble_5a", "PASS", base_rb_pass, commit=sha, receipts_dir=receipts,
+            )
+            ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
+            self.assertTrue(ok, reasons)
 
             # android_kvm_smoke slot accumulation + anti-tamper on merge + sdk_int/flavor enforcement
             rpath, p1 = gate_attestation.merge_android_kvm_slot(
@@ -1971,6 +2046,435 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             self.assertNotEqual(r_dirty.returncode, 0)
             self.assertIn("working tree is dirty", r_dirty.stderr)
 
+    def test_heavy_verify_run_all_auto_mounts_optional_llvm_compat_libs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-compat-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            (repo / "scripts" / "heavy-verify").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            (repo / "android" / "app" / "src" / "main" / "jni" / "tests").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SCRIPTS_DIR / "heavy-verify" / "run-all.sh", repo / "scripts" / "heavy-verify" / "run-all.sh")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            os.chmod(repo / "scripts" / "heavy-verify" / "run-all.sh", 0o755)
+
+            # Fake clang++ that records LD_LIBRARY_PATH and emits a tiny succeeding stub fuzzer binary
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            ld_log = root / "ld_path.log"
+            fake_clang = fake_bin / "clang++"
+            fake_clang.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"printf '%s\\n' \"${{LD_LIBRARY_PATH:-}}\" >> {str(ld_log)!r}\n"
+                "out=''\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == '-o' ]]; then out=\"$2\"; shift 2; else shift; fi\n"
+                "done\n"
+                "printf '#!/usr/bin/env bash\\nexit 0\\n' > \"$out\"\n"
+                "chmod +x \"$out\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_clang, 0o755)
+
+            # 1. Compat dirs absent under fake HOME -> runs cleanly with zero error, no phantom paths injected
+            fake_home_absent = root / "home-absent"
+            fake_home_absent.mkdir()
+            env_absent = _git_env({
+                "HOME": str(fake_home_absent),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "LD_LIBRARY_PATH": "/existing/lib",
+            })
+            r_abs = _run(
+                [
+                    "bash", "scripts/heavy-verify/run-all.sh",
+                    "--only-cpp-fuzz", "--fuzz-seconds", "1", "--no-receipt",
+                    "--out-dir", str(root / "out-absent"),
+                ],
+                cwd=repo,
+                env=env_absent,
+                check=False,
+            )
+            self.assertEqual(r_abs.returncode, 0, r_abs.stdout + r_abs.stderr)
+            self.assertEqual(ld_log.read_text(encoding="utf-8").splitlines()[0], "/existing/lib")
+
+            # 2. Compat dirs present under fake HOME -> prepended once (deduplicated) ahead of existing LD_LIBRARY_PATH
+            ld_log.write_text("", encoding="utf-8")
+            fake_home_present = root / "home-present"
+            compat_lib = fake_home_present / ".local" / "opt" / "llvm-18.1.8" / "compat-libs" / "lib" / "x86_64-linux-gnu"
+            compat_usr = fake_home_present / ".local" / "opt" / "llvm-18.1.8" / "compat-libs" / "usr" / "lib" / "x86_64-linux-gnu"
+            compat_lib.mkdir(parents=True)
+            compat_usr.mkdir(parents=True)
+            env_present = _git_env({
+                "HOME": str(fake_home_present),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "LD_LIBRARY_PATH": f"{compat_usr}:/existing/lib",
+            })
+            r_pres = _run(
+                [
+                    "bash", "scripts/heavy-verify/run-all.sh",
+                    "--only-cpp-fuzz", "--fuzz-seconds", "1", "--no-receipt",
+                    "--out-dir", str(root / "out-present"),
+                ],
+                cwd=repo,
+                env=env_present,
+                check=False,
+            )
+            self.assertEqual(r_pres.returncode, 0, r_pres.stdout + r_pres.stderr)
+            recorded_ld = ld_log.read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(recorded_ld, f"{compat_lib}:{compat_usr}:/existing/lib")
+
+    def test_real_bubble_5a_runner_partial_receipt_and_dual_visual_audit_signoff_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-runner-rb5a-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            (repo / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+            (repo / "web" / "reader").mkdir(parents=True, exist_ok=True)
+            (repo / "internal" / "httpserver" / "static" / "reader_dist" / "models").mkdir(parents=True, exist_ok=True)
+
+            shutil.copy2(SCRIPTS_DIR / "verify-real-bubble-suite.sh", repo / "scripts" / "verify-real-bubble-suite.sh")
+            shutil.copy2(ATTEST_TOOL, repo / "scripts" / "lib" / "gate_attestation.py")
+            shutil.copy2(LIB_DIR / "real_bubble_ratchet.py", repo / "scripts" / "lib" / "real_bubble_ratchet.py")
+            os.chmod(repo / "scripts" / "verify-real-bubble-suite.sh", 0o755)
+            (repo / "internal" / "httpserver" / "static" / "reader_dist" / "models" / "bubble_core.wasm").write_bytes(
+                b"\x00asm\x01\x00\x00\x00"
+            )
+
+            # Stub Web real_bubble_visual.e2e.py: emits 2 sheets for chromium, 1 sheet for webkit + clean results.json
+            (repo / "web" / "reader" / "real_bubble_visual.e2e.py").write_text(
+                "import argparse, json\n"
+                "from pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--server-bin')\n"
+                "p.add_argument('--corpus-dir')\n"
+                "p.add_argument('--out-dir', required=True)\n"
+                "p.add_argument('--browser', required=True)\n"
+                "p.add_argument('--commit-sha')\n"
+                "p.add_argument('--require-corpus', action='store_true')\n"
+                "p.add_argument('--no-ratchet', action='store_true')\n"
+                "p.add_argument('--ratchet-baseline', default='')\n"
+                "a, _ = p.parse_known_args()\n"
+                "out = Path(a.out_dir)\n"
+                "out.mkdir(parents=True, exist_ok=True)\n"
+                "parts = 2 if a.browser == 'chromium' else 1\n"
+                "sheets = []\n"
+                "for idx in range(1, parts + 1):\n"
+                "    fn = f'contact_sheet_part{idx}.png'\n"
+                "    (out / fn).write_bytes(b'\\x89PNG\\r\\n\\x1a\\nstub')\n"
+                "    sheets.append({'file': fn})\n"
+                "(out / 'results.json').write_text(json.dumps({\n"
+                "    'browser': a.browser,\n"
+                "    'passed': True,\n"
+                "    'pageErrors': [],\n"
+                "    'pageCrashes': 0,\n"
+                "    'workerErrors': [],\n"
+                "    'circuitBreakerTripped': False,\n"
+                "    'samePageRefetches': 0,\n"
+                "    'wasmFetches': 1,\n"
+                "    'modelFetches': 1,\n"
+                "    'conflicts': {\n"
+                "        'skipped': False,\n"
+                "        'passed': True,\n"
+                "        'checks': {\n"
+                "            'C1': {'passed': True},\n"
+                "            'C2': {'passed': True},\n"
+                "            'C3': {'passed': True},\n"
+                "            'C5': {'passed': True},\n"
+                "        },\n"
+                "    },\n"
+                "    'results': [],\n"
+                "    'contactSheets': sheets,\n"
+                "}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            # Stub Android verify-android-real-bubble.sh: emits android_emu_sheet.png + clean summary JSON
+            (repo / "scripts" / "verify-android-real-bubble.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "out=''\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == '--out-dir' ]]; then out=\"$2\"; shift 2; else shift; fi\n"
+                "done\n"
+                "mkdir -p \"$out\"\n"
+                "printf '\\x89PNG\\r\\n\\x1a\\nstub' > \"$out/android_emu_sheet.png\"\n"
+                "cat > \"$out/android_real_bubble_summary.json\" <<'JSON'\n"
+                "{\"passed\":true,\"crashes\":0,\"fatalErrors\":0,\"anrs\":0,\"ooms\":0,\"circuitBreakerTripped\":false,\"modeA\":{\"passed\":true},\"modeB\":{\"passed\":true},\"cases\":[]}\n"
+                "JSON\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "verify-android-real-bubble.sh", 0o755)
+            _run(["git", "add", "."], cwd=repo)
+            _run(["git", "commit", "-q", "-m", "chore: stub real bubble suite"], cwd=repo)
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            corpus_dir = root / "corpus"
+            corpus_dir.mkdir()
+            (corpus_dir / "manifest.json").write_text('{"cases": []}\n', encoding="utf-8")
+            fake_server = root / "fake-server"
+            fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_server, 0o755)
+            out_dir = root / "rb-out"
+            env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "PYTHON_BIN": sys.executable,
+            })
+
+            expected_sheets = [
+                "android/android_emu_sheet.png",
+                "web-chromium/contact_sheet_part1.png",
+                "web-chromium/contact_sheet_part2.png",
+                "web-webkit/contact_sheet_part1.png",
+            ]
+
+            def write_audit(name: str, body: str) -> Path:
+                p = root / name
+                p.write_text(body, encoding="utf-8")
+                return p
+
+            valid_audit_body = "\n".join([
+                "# 5A Real-Manga Bubble Visual Audit Report",
+                "",
+                "## Contact Sheets Inspected (100%)",
+                "- `android/android_emu_sheet.png`: clean edges, zero clip, PASS",
+                "- `web-chromium/contact_sheet_part1.png`: clean cutout, PASS",
+                "- `web-chromium/contact_sheet_part2.png`: clean cutout, PASS",
+                "- `web-webkit/contact_sheet_part1.png`: clean cutout, PASS",
+                "",
+                "## Dual-Stage AI Sign-Off",
+                "- 一级视觉审查（Neon / Verify）：全部 4 张拼图逐张审阅通过，已签字 PASS",
+                "- 二级独立复核（主控 / Coordinator）：独立复核 Neon 全部拼图无异常，复核通过 APPROVED",
+                "",
+            ])
+            valid_audit = write_audit("valid-audit.md", valid_audit_body)
+
+            # 1a. Empty signing BEFORE any receipt / attestation key exists MUST be refused!
+            r_empty = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(r_empty.returncode, 0, "sign-visual-audit without prior PARTIAL receipt must fail")
+            self.assertIn("--record-receipt first", r_empty.stderr)
+
+            # 1b. Existing receipt containing only fast_ci (key exists, real_bubble_5a missing) MUST also be refused!
+            gate_attestation.record_attested_receipt(
+                repo, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha, receipts_dir=receipts
+            )
+            r_no_rb = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(r_no_rb.returncode, 0, "sign-visual-audit without real_bubble_5a entry must fail")
+            self.assertIn("No existing real_bubble_5a PARTIAL receipt", r_no_rb.stderr)
+
+            # 2. Run verify-real-bubble-suite.sh --record-receipt -> emits PARTIAL receipt with all 4 contact sheets!
+            r_run = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--browser", "both",
+                    "--with-android",
+                    "--require-corpus",
+                    "--corpus-dir", str(corpus_dir),
+                    "--server-bin", str(fake_server),
+                    "--out-dir", str(out_dir),
+                    "--record-receipt",
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
+            rfile = receipts / f"{sha}.json"
+            self.assertTrue(rfile.is_file())
+            rec_partial = json.loads(rfile.read_text(encoding="utf-8"))
+            rb_entry = rec_partial["gates"]["real_bubble_5a"]
+            self.assertEqual(rb_entry["status"], "PARTIAL")
+            self.assertEqual(rb_entry["metrics"]["contact_sheets"], expected_sheets)
+            self.assertEqual(rb_entry["metrics"]["contact_sheets_total"], 4)
+            self.assertIs(rb_entry["metrics"]["visual_audit_signed"], False)
+            self.assertEqual(rb_entry["metrics"]["visual_audit_stage"], "awaiting_visual_audit")
+
+            # verify_receipts MUST reject PARTIAL and instruct --sign-visual-audit
+            ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
+            self.assertFalse(ok)
+            self.assertEqual(failed, ["real_bubble_5a"])
+            self.assertIn("--sign-visual-audit", reasons["real_bubble_5a"])
+
+            # 3. Negative sign-visual-audit checks: missing sheet, substring trick, missing stage 1/2, combined line, forbidden FAIL/pending
+            neg_reports: list[tuple[str, str, str]] = [
+                (
+                    "missing_one_sheet",
+                    valid_audit_body.replace("- `web-webkit/contact_sheet_part1.png`: clean cutout, PASS\n", ""),
+                    "web-webkit/contact_sheet_part1.png",
+                ),
+                (
+                    "substring_sheet_trick",
+                    valid_audit_body.replace("web-webkit/contact_sheet_part1.png", "web-webkit/contact_sheet_part10.png"),
+                    "web-webkit/contact_sheet_part1.png",
+                ),
+                (
+                    "missing_stage2",
+                    "\n".join(ln for ln in valid_audit_body.splitlines() if "Coordinator" not in ln),
+                    "Stage 2",
+                ),
+                (
+                    "missing_stage1_even_when_stage2_mentions_neon",
+                    "\n".join(ln for ln in valid_audit_body.splitlines() if "一级视觉审查" not in ln),
+                    "Stage 1",
+                ),
+                (
+                    "combined_single_line_signoff",
+                    "\n".join([
+                        "- `android/android_emu_sheet.png`",
+                        "- `web-chromium/contact_sheet_part1.png`",
+                        "- `web-chromium/contact_sheet_part2.png`",
+                        "- `web-webkit/contact_sheet_part1.png`",
+                        "- 一级 Neon 与 二级 Coordinator 联合签字 PASS",
+                    ]),
+                    "distinct lines",
+                ),
+                (
+                    "contains_fail_word",
+                    valid_audit_body + "\n- Extra note: minor FAIL observed\n",
+                    "FAIL",
+                ),
+                (
+                    "contains_zh_pending",
+                    valid_audit_body + "\n- 备注：待审\n",
+                    "待审",
+                ),
+                (
+                    "contains_unchecked_box",
+                    valid_audit_body + "\n- [ ] remaining manual check\n",
+                    "unchecked",
+                ),
+            ]
+            for label, body, expect_err in neg_reports:
+                with self.subTest(case=label):
+                    bad_rep = write_audit(f"bad-{label}.md", body)
+                    res_bad = _run(
+                        [
+                            "bash", "scripts/verify-real-bubble-suite.sh",
+                            "--sign-visual-audit", str(bad_rep),
+                            "--out-dir", str(out_dir),
+                            "--receipts-dir", str(receipts),
+                        ],
+                        cwd=repo,
+                        env=env,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_bad.returncode, 0, f"expected reject for {label}")
+                    self.assertIn(expect_err, res_bad.stderr, f"unexpected stderr for {label}: {res_bad.stderr}")
+                    still = json.loads(rfile.read_text(encoding="utf-8"))
+                    self.assertEqual(still["gates"]["real_bubble_5a"]["status"], "PARTIAL")
+
+            # Missing physical sheet in --out-dir must also reject!
+            empty_out = root / "empty-out"
+            empty_out.mkdir()
+            r_bad_dir = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--out-dir", str(empty_out),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(r_bad_dir.returncode, 0)
+            self.assertIn("missing or empty", r_bad_dir.stderr)
+
+            # Dirty worktree must reject sign-visual-audit!
+            (repo / "dirty_untracked.txt").write_text("wip\n", encoding="utf-8")
+            r_dirty = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(r_dirty.returncode, 0)
+            self.assertIn("dirty", r_dirty.stderr)
+            (repo / "dirty_untracked.txt").unlink()
+
+            # Tampered PARTIAL receipt HMAC MUST refuse sign-visual-audit!
+            orig_partial_text = rfile.read_text(encoding="utf-8")
+            tampered_partial = json.loads(orig_partial_text)
+            orig_sig = tampered_partial["gates"]["real_bubble_5a"]["hmac_sha256"]
+            tampered_partial["gates"]["real_bubble_5a"]["hmac_sha256"] = ("0" if orig_sig[0] != "0" else "1") + orig_sig[1:]
+            rfile.write_text(json.dumps(tampered_partial), encoding="utf-8")
+            r_bad_sig = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(r_bad_sig.returncode, 0, "tampered PARTIAL receipt must refuse sign-visual-audit")
+            self.assertIn("HMAC-SHA256", r_bad_sig.stderr)
+            rfile.write_text(orig_partial_text, encoding="utf-8")
+
+            # 4. Valid 100%-coverage dual-signed audit promotes PARTIAL -> PASS and passes verify_receipts!
+            r_pass = _run(
+                [
+                    "bash", "scripts/verify-real-bubble-suite.sh",
+                    "--sign-visual-audit", str(valid_audit),
+                    "--out-dir", str(out_dir),
+                    "--receipts-dir", str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_pass.returncode, 0, r_pass.stdout + r_pass.stderr)
+            rec_pass = json.loads(rfile.read_text(encoding="utf-8"))
+            promoted = rec_pass["gates"]["real_bubble_5a"]
+            self.assertEqual(promoted["status"], "PASS")
+            self.assertIs(promoted["metrics"]["visual_audit_signed"], True)
+            self.assertEqual(promoted["metrics"]["visual_audit_stage"], "signed")
+            self.assertEqual(promoted["metrics"]["visual_audit_sheets_verified"], 4)
+            self.assertEqual(
+                promoted["metrics"]["visual_audit_report_sha256"],
+                hashlib.sha256(valid_audit.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(promoted["metrics"]["visual_audit_report_name"], "valid-audit.md")
+
+            ok, passed, _, failed, reasons, _ = gate_attestation.verify_receipts(
+                receipts, sha, ["real_bubble_5a"], repo=repo
+            )
+            self.assertTrue(ok, f"expected promoted PASS receipt to verify, got failed={failed} reasons={reasons}")
+            self.assertEqual(passed, ["real_bubble_5a"])
+
+            # 5. Tampering ANY promoted field breaks HMAC verification!
+            tampered = json.loads(rfile.read_text(encoding="utf-8"))
+            tampered["gates"]["real_bubble_5a"]["metrics"]["visual_audit_report_name"] = "forged.md"
+            rfile.write_text(json.dumps(tampered), encoding="utf-8")
+            ok_tamper, _, _, failed_t, reasons_t, _ = gate_attestation.verify_receipts(
+                receipts, sha, ["real_bubble_5a"], repo=repo
+            )
+            self.assertFalse(ok_tamper)
+            self.assertEqual(failed_t, ["real_bubble_5a"])
+            self.assertIn("hmac_sha256", reasons_t["real_bubble_5a"])
+
 
 class PrePushHookE2ETests(unittest.TestCase):
     def _setup_clone_with_hook(self, root: Path) -> tuple[Path, Path, Path, Path]:
@@ -2130,6 +2634,121 @@ class PrePushHookE2ETests(unittest.TestCase):
                 ["fast_ci", "go_race", "gcp_arm64_heavy", "local_real_upgrade_canary"],
             )
             self.assertEqual(entry["reason"], "Emergency hotfix explicitly approved by maintainer")
+
+    def test_pre_push_lock_2_3_enforces_changelog_draft_and_blocks_real_bubble_partial_until_signed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-o2c-o4-") as td:
+            root = Path(td)
+            _, clone, receipts, denylist = self._setup_clone_with_hook(root)
+            base_env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+            })
+
+            # Create a sibling MangaAlpha-docs repo with a passing check_drift.py
+            docs_repo = root / "MangaAlpha-docs"
+            drift_py = docs_repo / "tools" / "docs-capture" / "check_drift.py"
+            drift_py.parent.mkdir(parents=True, exist_ok=True)
+            drift_py.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+            # Commit a bubble host file so real_bubble_5a (+ web_e2e_dual, android_kvm_smoke) is required!
+            (clone / "web" / "reader" / "host").mkdir(parents=True, exist_ok=True)
+            (clone / "web" / "reader" / "host" / "BubbleGuardDemo.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+            _run(["git", "add", "."], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "feat: touch bubble host"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+
+            _run(["git", "tag", "v9.9.9"], cwd=clone)
+            _run(["git", "tag", "v9.9.9-rc.1"], cwd=clone)
+            tag_sha = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+
+            # Attest all required gates EXCEPT promote real_bubble_5a (leave it PARTIAL first)
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=tag_sha, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "web_e2e_dual",
+                "PASS",
+                {"browsers": ["chromium", "webkit"], "suites_passed": 12, "suites_failed": 0},
+                commit=tag_sha,
+                runner="scripts/verify-web-e2e-dual.sh",
+                receipts_dir=receipts,
+            )
+            for slot, api, flav in (("api23:eink", 23, "eink"), ("api34:eink", 34, "eink"), ("api34:standard", 34, "standard")):
+                gate_attestation.merge_android_kvm_slot(
+                    clone, slot, passed=True, slot_metrics={"sdk_int": api, "flavor": flav}, commit=tag_sha, receipts_dir=receipts
+                )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=tag_sha, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone,
+                "real_bubble_5a",
+                "PARTIAL",
+                _valid_real_bubble_partial_metrics(),
+                commit=tag_sha,
+                runner="scripts/verify-real-bubble-suite.sh",
+                receipts_dir=receipts,
+            )
+
+            tag_env = dict(
+                base_env,
+                MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(tag_sha),
+                DOCS_REPO_DIR=str(docs_repo),
+            )
+            waiver_env = dict(
+                tag_env,
+                MA_GATE_WAIVER_APPROVED_BY_USER="1",
+                MA_GATE_WAIVER_REASON="Lock 2.3 must remain strictly non-waivable",
+            )
+
+            # O2c-1: Missing docs/changelog/v9.9.9.md -> BLOCKED by Lock 2.3 even with waiver!
+            r_miss_cl = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=waiver_env, check=False)
+            self.assertNotEqual(r_miss_cl.returncode, 0, "Lock 2.3 must block missing changelog/vX.Y.Z.md")
+            self.assertIn("LOCK 2.3", r_miss_cl.stderr)
+            self.assertIn("docs/changelog/v9.9.9.md", r_miss_cl.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # O2c-2: Blank / whitespace-only docs/changelog/v9.9.9.md -> BLOCKED by Lock 2.3 even with waiver!
+            cl_file = docs_repo / "docs" / "changelog" / "v9.9.9.md"
+            cl_file.parent.mkdir(parents=True, exist_ok=True)
+            cl_file.write_text("   \n\t\n", encoding="utf-8")
+            r_blank_cl = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=waiver_env, check=False)
+            self.assertNotEqual(r_blank_cl.returncode, 0, "Lock 2.3 must block blank changelog/vX.Y.Z.md")
+            self.assertIn("LOCK 2.3", r_blank_cl.stderr)
+            self.assertFalse((receipts / "waiver-audit.jsonl").exists())
+
+            # O2c-3: Prerelease tag v9.9.9-rc.1 is NOT blocked for missing formal changelog/v9.9.9-rc.1.md
+            r_rc = _run(["git", "push", "origin", "v9.9.9-rc.1"], cwd=clone, env=tag_env, check=False)
+            self.assertEqual(r_rc.returncode, 0, r_rc.stderr)
+
+            # O2c-4: Populate non-empty changelog/v9.9.9.md -> passes Lock 2.3, then O4 blocks PARTIAL real_bubble_5a!
+            cl_file.write_text("# v9.9.9\n\n- Ready draft.\n", encoding="utf-8")
+            r_partial_block = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=tag_env, check=False)
+            self.assertNotEqual(r_partial_block.returncode, 0, "PARTIAL real_bubble_5a receipt must block tag push")
+            self.assertNotIn("LOCK 2.3", r_partial_block.stderr)
+            self.assertIn("real_bubble_5a", r_partial_block.stderr)
+            self.assertIn("--sign-visual-audit", r_partial_block.stderr)
+
+            # O4: Sign visual audit report -> promotes real_bubble_5a to PASS -> tag push succeeds!
+            audit_md = root / "visual-audit-v999.md"
+            audit_md.write_text(
+                "\n".join([
+                    "# Real-Bubble Visual Audit",
+                    "- `android/android_emu_sheet.png`: PASS",
+                    "- `web-chromium/contact_sheet_part1.png`: PASS",
+                    "- `web-webkit/contact_sheet_part1.png`: PASS",
+                    "- Stage 1 (Neon/Verify): SIGNED PASS",
+                    "- Stage 2 (Coordinator): APPROVED PASS",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            gate_attestation.sign_real_bubble_visual_audit(
+                clone, audit_md, commit=tag_sha, receipts_dir=receipts
+            )
+            r_ok = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=tag_env, check=False)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_ok.stderr)
 
 
 if __name__ == "__main__":

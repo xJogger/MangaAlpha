@@ -81,9 +81,36 @@ FAST_CI_REQUIRED_RC_KEYS: tuple[str, ...] = (
 
 RE_FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 RE_HEX_64 = re.compile(r"^[0-9a-fA-F]{64}$")
+RE_LOWER_HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 RE_RELEASE_MINOR_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.0$")
 RE_RELEASE_PATCH_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[1-9][0-9]*$")
 RE_RELEASE_ANY_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+
+# Visual audit report validation patterns for real_bubble_5a PARTIAL -> PASS promotion.
+_VISUAL_AUDIT_FORBIDDEN_WORD_RE = re.compile(
+    r"\b(?:FAIL|FAILED|REJECTED|BLOCKED|TBD|TODO|FIXME|PENDING|AWAITING_VISUAL_AUDIT)\b",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_FORBIDDEN_ZH_RE = re.compile(
+    r"未通过|不通过|待审|待复核|待签字|待确认|未审核|未复核|占位符"
+)
+_VISUAL_AUDIT_UNCHECKED_BOX_RE = re.compile(r"^\s*[-*+]\s*\[\s\]")
+_VISUAL_AUDIT_APPROVAL_RE = re.compile(
+    r"(?:\b(?:PASS|PASSED|APPROVED|SIGNED|OK|VERIFIED)\b|已签字|签字通过|审查通过|复核通过|同意放行|通过)",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_S1_EXPLICIT_RE = re.compile(
+    r"(?:一级\s*(?:(?:视觉)?(?:审查|强审|验收|签字)|Neon\b|Verify\b)|Level\s*1\b|Stage\s*1\b|Primary\s+Visual\s+Audit)",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_S1_ROLE_RE = re.compile(
+    r"(?:一级\s*(?:(?:视觉)?(?:审查|强审|验收|签字)|Neon\b|Verify\b)|Level\s*1\b|Stage\s*1\b|Primary\s+Visual\s+Audit|\bNeon\b|\bVerify\b)",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_S2_ROLE_RE = re.compile(
+    r"(?:二级(?:独立)?(?:复核|审查|强审|签字)|Level\s*2\b|Stage\s*2\b|Independent\s+Review|主控|\bCoordinator\b)",
+    re.IGNORECASE,
+)
 
 
 class AttestationError(ValueError):
@@ -677,10 +704,300 @@ def _normalize_skipped_stages(raw_skipped: Any) -> tuple[set[str] | None, str | 
     return out, None
 
 
+def _validate_real_bubble_contact_sheets(
+    metrics: dict[str, Any],
+) -> tuple[list[str] | None, int | None, list[str]]:
+    errors: list[str] = []
+    sheets = metrics.get("contact_sheets")
+    valid_sheets: list[str] | None = None
+    if not isinstance(sheets, list) or len(sheets) < 1:
+        errors.append(f"contact_sheets must be a non-empty list of strings (got {sheets!r})")
+    else:
+        seen: set[str] = set()
+        bad_item = False
+        cleaned: list[str] = []
+        for item in sheets:
+            if not isinstance(item, str) or not item.strip() or item != item.strip():
+                errors.append(f"contact_sheets contains invalid entry: {item!r}")
+                bad_item = True
+                break
+            norm = item.replace("\\", "/")
+            if norm.startswith("/") or ".." in norm.split("/"):
+                errors.append(f"contact_sheets contains unsafe path entry: {item!r}")
+                bad_item = True
+                break
+            if norm in seen:
+                errors.append(f"contact_sheets contains duplicate entry: {item!r}")
+                bad_item = True
+                break
+            seen.add(norm)
+            cleaned.append(norm)
+        if not bad_item:
+            valid_sheets = cleaned
+
+    total = metrics.get("contact_sheets_total")
+    valid_total: int | None = None
+    if not _is_exact_int(total) or total < 1:
+        errors.append(f"contact_sheets_total must be an exact int >= 1 (got {total!r})")
+    else:
+        valid_total = total
+        if valid_sheets is not None and total != len(valid_sheets):
+            errors.append(
+                f"contact_sheets_total ({total}) must equal len(contact_sheets) ({len(valid_sheets)})"
+            )
+
+    return valid_sheets, valid_total, errors
+
+
+def _validate_visual_audit_report(report_text: str, contact_sheets: list[str]) -> list[str]:
+    """Validate 100% contact sheet coverage, dual-stage AI sign-off, and zero FAIL/placeholder markers."""
+    errors: list[str] = []
+    if not report_text or not report_text.strip():
+        return ["visual audit report is empty"]
+
+    lines = report_text.splitlines()
+    forbidden_hits: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        m_word = _VISUAL_AUDIT_FORBIDDEN_WORD_RE.search(line)
+        if m_word:
+            forbidden_hits.append(f"line {idx}: {m_word.group(0)!r}")
+        m_zh = _VISUAL_AUDIT_FORBIDDEN_ZH_RE.search(line)
+        if m_zh:
+            forbidden_hits.append(f"line {idx}: {m_zh.group(0)!r}")
+        if _VISUAL_AUDIT_UNCHECKED_BOX_RE.search(line):
+            forbidden_hits.append(f"line {idx}: unchecked '[ ]' item")
+        if len(forbidden_hits) >= 5:
+            break
+    if forbidden_hits:
+        errors.append(
+            "visual audit report contains forbidden FAIL/pending/placeholder marker(s): "
+            + ", ".join(forbidden_hits)
+        )
+
+    missing_sheets: list[str] = []
+    for sheet in contact_sheets:
+        pat = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(sheet) + r"(?![A-Za-z0-9_.-])")
+        if not pat.search(report_text):
+            missing_sheets.append(sheet)
+    if missing_sheets:
+        errors.append(
+            f"visual audit report missing {len(missing_sheets)}/{len(contact_sheets)} contact sheet(s): "
+            + ", ".join(missing_sheets)
+        )
+
+    s1_lines: list[int] = []
+    s2_lines: list[int] = []
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _VISUAL_AUDIT_APPROVAL_RE.search(stripped):
+            continue
+        is_s2 = bool(_VISUAL_AUDIT_S2_ROLE_RE.search(stripped))
+        is_s1_explicit = bool(_VISUAL_AUDIT_S1_EXPLICIT_RE.search(stripped))
+        is_s1_role = bool(_VISUAL_AUDIT_S1_ROLE_RE.search(stripped))
+        is_s1 = is_s1_explicit or (is_s1_role and not is_s2)
+        if is_s1:
+            s1_lines.append(idx)
+        if is_s2:
+            s2_lines.append(idx)
+
+    if not s1_lines:
+        errors.append(
+            "visual audit report missing Stage 1 (Neon/Verify / 一级视觉审查) approval sign-off"
+        )
+    if not s2_lines:
+        errors.append(
+            "visual audit report missing Stage 2 (Coordinator / 二级主控独立复核) approval sign-off"
+        )
+    if s1_lines and s2_lines and not any(i != j for i in s1_lines for j in s2_lines):
+        errors.append(
+            "Stage 1 (Neon/Verify) and Stage 2 (Coordinator) visual audit sign-offs must be on distinct lines"
+        )
+
+    return errors
+
+
+def sign_real_bubble_visual_audit(
+    repo: Path,
+    report_path: Path,
+    *,
+    commit: str = "HEAD",
+    out_dir: Path | None = None,
+    receipts_dir: Path | None = None,
+    host: str | None = None,
+    remote_tree_oid: str | None = None,
+    remote_dirty_worktree: bool = False,
+) -> tuple[Path, dict[str, Any]]:
+    """Promote an existing HMAC-valid real_bubble_5a PARTIAL/PASS receipt to PASS after dual-stage visual audit.
+
+    INVARIANT(§6.13, §6.14): Refuses empty signing without a valid prior HMAC receipt for current clean HEAD,
+    requires 100% contact sheet filename coverage in the audit report, dual-stage AI sign-off markers, and zero
+    FAIL/pending placeholders before atomically re-signing status='PASS'.
+    """
+    rdir = receipts_dir if receipts_dir is not None else default_receipts_dir()
+    commit_sha, tree_oid = _validate_recording_context(
+        repo,
+        commit,
+        remote_tree_oid=remote_tree_oid,
+        remote_dirty_worktree=remote_dirty_worktree,
+    )
+
+    report_file = Path(report_path).expanduser().resolve()
+    if not report_file.is_file():
+        raise AttestationError(f"Visual audit report not found: {report_file}")
+    report_bytes = report_file.read_bytes()
+    if not report_bytes:
+        raise AttestationError(f"Visual audit report is empty: {report_file}")
+    try:
+        report_text = report_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AttestationError(f"Visual audit report is not valid UTF-8 ({report_file}): {exc}") from exc
+    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+
+    with _receipt_lock(rdir, commit_sha):
+        key = load_attest_key(rdir)
+        if key is None:
+            raise AttestationError(
+                f"Missing local attestation key ({attest_key_path(rdir)}); "
+                "run verify-real-bubble-suite.sh --record-receipt first"
+            )
+
+        existing, read_err = read_raw_receipt(rdir, commit_sha)
+        if read_err is not None or existing is None:
+            raise AttestationError(
+                f"No existing Schema v{SCHEMA_VERSION} receipt for {commit_sha} ({read_err or 'file missing'}); "
+                "run verify-real-bubble-suite.sh --record-receipt first"
+            )
+        if existing.get("schema_version") != SCHEMA_VERSION:
+            raise AttestationError(
+                f"Existing receipt has unsupported schema_version={existing.get('schema_version')!r}; "
+                "refusing visual audit sign-off"
+            )
+        if str(existing.get("tree_oid") or "").strip().lower() != tree_oid:
+            raise AttestationError(
+                f"Existing receipt tree_oid mismatch for {commit_sha}: "
+                f"receipt={existing.get('tree_oid')!r} != commit^{{tree}}={tree_oid!r}"
+            )
+
+        gates = dict(existing.get("gates") or {})
+        prior = gates.get("real_bubble_5a")
+        if not isinstance(prior, dict) or not isinstance(prior.get("metrics"), dict):
+            raise AttestationError(
+                f"No existing real_bubble_5a PARTIAL receipt for {commit_sha}; "
+                "run verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt first"
+            )
+        if prior.get("dirty_worktree") is not False:
+            raise AttestationError("Existing real_bubble_5a receipt has dirty_worktree != false; refusing sign-off")
+
+        prior_status = str(prior.get("status") or "").strip().upper()
+        if prior_status not in ("PARTIAL", "PASS"):
+            raise AttestationError(
+                f"Existing real_bubble_5a receipt has status={prior_status!r} (expected 'PARTIAL' or 'PASS'); "
+                "cannot promote failed run"
+            )
+
+        prior_sig = str(prior.get("hmac_sha256") or "").strip().lower()
+        prior_metrics = dict(prior["metrics"])
+        expected_prior_sig = compute_gate_hmac(
+            key,
+            schema_version=SCHEMA_VERSION,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            gate_id="real_bubble_5a",
+            status=prior_status,
+            metrics=prior_metrics,
+        )
+        if not RE_HEX_64.match(prior_sig) or not hmac.compare_digest(expected_prior_sig, prior_sig):
+            raise AttestationError(
+                "Existing real_bubble_5a receipt failed HMAC-SHA256 verification (tampered or wrong key); "
+                "refusing visual audit sign-off"
+            )
+
+        machine_errs = validate_gate_metrics("real_bubble_5a", prior_metrics, status="PARTIAL")
+        if machine_errs:
+            raise AttestationError(
+                "Existing real_bubble_5a PARTIAL receipt failed machine-metric validation: "
+                + "; ".join(machine_errs)
+            )
+
+        contact_sheets = [s.replace("\\", "/") for s in prior_metrics["contact_sheets"]]
+
+        if out_dir is not None:
+            out_root = Path(out_dir).expanduser().resolve()
+            if not out_root.is_dir():
+                raise AttestationError(f"Report output directory does not exist: {out_root}")
+            missing_files: list[str] = []
+            for sheet in contact_sheets:
+                cand = (out_root / sheet).resolve()
+                try:
+                    cand.relative_to(out_root)
+                except ValueError:
+                    missing_files.append(sheet)
+                    continue
+                if not cand.is_file() or cand.stat().st_size <= 0:
+                    missing_files.append(sheet)
+            if missing_files:
+                raise AttestationError(
+                    f"Contact sheet file(s) missing or empty under {out_root}: {', '.join(missing_files)}"
+                )
+
+        report_errs = _validate_visual_audit_report(report_text, contact_sheets)
+        if report_errs:
+            raise AttestationError("; ".join(report_errs))
+
+        promoted_metrics = dict(prior_metrics)
+        promoted_metrics["contact_sheets"] = contact_sheets
+        promoted_metrics["contact_sheets_total"] = len(contact_sheets)
+        promoted_metrics["visual_audit_signed"] = True
+        promoted_metrics["visual_audit_stage"] = "signed"
+        promoted_metrics["visual_audit_sheets_verified"] = len(contact_sheets)
+        promoted_metrics["visual_audit_report_sha256"] = report_sha256
+        promoted_metrics["visual_audit_report_name"] = report_file.name
+
+        pass_errs = validate_gate_metrics("real_bubble_5a", promoted_metrics, status="PASS")
+        if pass_errs:
+            raise AttestationError("Promoted real_bubble_5a metrics failed validation: " + "; ".join(pass_errs))
+
+        new_sig = compute_gate_hmac(
+            key,
+            schema_version=SCHEMA_VERSION,
+            commit_sha=commit_sha,
+            tree_oid=tree_oid,
+            gate_id="real_bubble_5a",
+            status="PASS",
+            metrics=promoted_metrics,
+        )
+        prior_evidence = str(prior.get("evidence") or "").strip()
+        audit_note = f"visual_audit={report_file.name} (sha256={report_sha256[:12]}, sheets={len(contact_sheets)})"
+        combined_evidence = f"{prior_evidence}; {audit_note}" if prior_evidence else audit_note
+
+        gates["real_bubble_5a"] = {
+            "status": "PASS",
+            "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "runner": str(prior.get("runner") or "scripts/verify-real-bubble-suite.sh").strip(),
+            "dirty_worktree": False,
+            "evidence": combined_evidence,
+            "host": (host if host is not None else socket.gethostname()).strip() or "unknown",
+            "metrics": promoted_metrics,
+            "hmac_sha256": new_sig,
+        }
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "commit_sha": commit_sha,
+            "tree_oid": tree_oid,
+            "gates": gates,
+        }
+        target = receipt_path_for_commit(rdir, commit_sha)
+        _atomic_write_json(target, payload, commit_sha)
+        return target, payload
+
+
 def validate_gate_metrics(
     gate_id: str,
     metrics: dict[str, Any],
     *,
+    status: str = "PASS",
     changed_files: list[str] | None = None,
     tag: str = "",
     repo: Path | None = None,
@@ -750,6 +1067,7 @@ def validate_gate_metrics(
             errors.append(f"suites_failed must be 0 (got {sf!r})")
 
     elif gate_id == "real_bubble_5a":
+        status_norm = (status or "PASS").strip().upper()
         browsers = metrics.get("browsers")
         if not isinstance(browsers, list) or not all(isinstance(b, str) for b in browsers):
             errors.append(f"browsers must be a list of strings (got {browsers!r})")
@@ -760,6 +1078,34 @@ def validate_gate_metrics(
         zt = metrics.get("zero_tolerance_violations")
         if not _is_exact_int(zt) or zt != 0:
             errors.append(f"zero_tolerance_violations must be 0 (got {zt!r})")
+        _, sheets_total, sheet_errs = _validate_real_bubble_contact_sheets(metrics)
+        errors.extend(sheet_errs)
+        # INVARIANT(§6.13, §6.14): real_bubble_5a PASS requires completed dual-stage visual audit sign-off.
+        if status_norm == "PASS":
+            if metrics.get("visual_audit_signed") is not True:
+                errors.append(
+                    f"visual_audit_signed must be true for PASS (got {metrics.get('visual_audit_signed')!r})"
+                )
+            verified_cnt = metrics.get("visual_audit_sheets_verified")
+            if not _is_exact_int(verified_cnt) or verified_cnt < 1:
+                errors.append(
+                    f"visual_audit_sheets_verified must be an exact int >= 1 (got {verified_cnt!r})"
+                )
+            elif sheets_total is not None and verified_cnt < sheets_total:
+                errors.append(
+                    f"visual_audit_sheets_verified ({verified_cnt}) must be >= contact_sheets_total ({sheets_total})"
+                )
+            report_sha = metrics.get("visual_audit_report_sha256")
+            if not isinstance(report_sha, str) or not RE_LOWER_HEX_64.match(report_sha):
+                errors.append(
+                    "visual_audit_report_sha256 must be a 64-char lowercase hex SHA-256 "
+                    f"(got {report_sha!r})"
+                )
+            stage_val = metrics.get("visual_audit_stage")
+            if stage_val is not None and stage_val != "signed":
+                errors.append(
+                    f"visual_audit_stage must be 'signed' for PASS when present (got {stage_val!r})"
+                )
 
     elif gate_id == "android_kvm_smoke":
         slots = metrics.get("slots")
@@ -992,12 +1338,26 @@ def verify_receipts(
 
         if status != "PASS":
             failed.append(gate)
-            invalid_reasons[gate] = f"recorded status is {status!r} (expected 'PASS')"
+            if gate == "real_bubble_5a" and status == "PARTIAL":
+                total_sheets = metrics.get("contact_sheets_total")
+                sheet_hint = (
+                    f" ({total_sheets} contact sheet(s))"
+                    if _is_exact_int(total_sheets) and total_sheets > 0
+                    else ""
+                )
+                invalid_reasons[gate] = (
+                    f"real_bubble_5a is PARTIAL (awaiting dual-stage AI visual audit sign-off{sheet_hint}); "
+                    "complete 100% contact-sheet visual audit and run: "
+                    "bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md>"
+                )
+            else:
+                invalid_reasons[gate] = f"recorded status is {status!r} (expected 'PASS')"
             continue
 
         metric_errors = validate_gate_metrics(
             gate,
             metrics,
+            status=status,
             changed_files=changed_files,
             tag=tag,
             repo=repo,
@@ -1042,6 +1402,19 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     slot.add_argument("--slot-metrics-json", default="{}", help="Optional per-slot JSON metrics")
     slot.add_argument("--host", default=None, help="Optional host label")
     slot.add_argument("--remote-tree-oid", default=None, help="Remote tree OID")
+
+    sva = sub.add_parser(
+        "sign-visual-audit",
+        help="Promote an HMAC-valid real_bubble_5a PARTIAL receipt to PASS after dual-stage AI visual audit",
+    )
+    sva.add_argument("--repo", default=".", help="Path to Git repository")
+    sva.add_argument("--receipts-dir", default="", help="Optional receipts directory override")
+    sva.add_argument("--commit", default="HEAD", help="Commit SHA or git ref (default: HEAD)")
+    sva.add_argument("--report", required=True, help="Path to dual-stage visual audit Markdown report")
+    sva.add_argument("--out-dir", default="", help="Optional report directory to verify contact sheet files exist")
+    sva.add_argument("--host", default=None, help="Optional host label")
+    sva.add_argument("--remote-tree-oid", default=None, help="Remote clean worktree tree OID")
+    sva.add_argument("--remote-dirty-worktree", action="store_true", help="Flag remote worktree dirty")
     return p
 
 
@@ -1092,6 +1465,27 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[GATE-ATTEST] Merged android_kvm_smoke slot={args.slot} passed={passed_bool} -> "
                 f"status={gate_entry['status']} slots=[{slots_str}] for {payload['commit_sha']} -> {rpath}"
+            )
+            return 0
+        if args.cmd == "sign-visual-audit":
+            out_dir_arg = Path(os.path.expanduser(args.out_dir)).resolve() if args.out_dir.strip() else None
+            rpath, payload = sign_real_bubble_visual_audit(
+                repo,
+                Path(args.report),
+                commit=args.commit,
+                out_dir=out_dir_arg,
+                receipts_dir=rdir,
+                host=args.host,
+                remote_tree_oid=args.remote_tree_oid,
+                remote_dirty_worktree=args.remote_dirty_worktree,
+            )
+            gate_entry = payload["gates"]["real_bubble_5a"]
+            verified_sheets = gate_entry["metrics"]["visual_audit_sheets_verified"]
+            report_sha = gate_entry["metrics"]["visual_audit_report_sha256"]
+            print(
+                f"[GATE-ATTEST] Promoted real_bubble_5a PARTIAL -> PASS "
+                f"(sheets={verified_sheets}, report_sha256={report_sha[:12]}) "
+                f"for {payload['commit_sha']} (tree={payload['tree_oid'][:12]}) -> {rpath}"
             )
             return 0
     except (AttestationError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:

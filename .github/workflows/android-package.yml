@@ -64,16 +64,49 @@ jobs:
           corepack enable
           bash scripts/build-reader.sh
       - name: Bind Go runtime
+        shell: bash
         env:
           MANGAALPHA_VERSION_NAME: ${{ inputs.version-name }}
         run: |
+          set -euo pipefail
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
-          go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
+          go_retry() {
+            local attempt=1
+            local max_attempts=3
+            local backoff=5
+            local rc=0
+            while true; do
+              if [[ "${attempt}" -ge 2 ]]; then
+                echo "Retry ${attempt}/${max_attempts} with GODEBUG=http2client=0: $*" >&2
+                if GODEBUG="http2client=0${GODEBUG:+,${GODEBUG}}" "$@"; then
+                  return 0
+                else
+                  rc=$?
+                fi
+              else
+                if "$@"; then
+                  return 0
+                else
+                  rc=$?
+                fi
+              fi
+              if [[ "${attempt}" -ge "${max_attempts}" ]]; then
+                return "${rc}"
+              fi
+              echo "Command failed (attempt ${attempt}/${max_attempts}, exit ${rc}); sleeping ${backoff}s before retry..." >&2
+              sleep "${backoff}"
+              backoff=$((backoff * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          go_retry go mod download
+          go_retry go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go_retry go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
           export PATH="$(go env GOPATH)/bin:$PATH"
           # The binding imports x/mobile/bind. Keep this dependency in the CI
           # checkout only: server builds do not need gomobile or its module.
-          go get "golang.org/x/mobile/bind@${GOMOBILE_VERSION}"
+          go_retry go get "golang.org/x/mobile/bind@${GOMOBILE_VERSION}"
+          go_retry go mod download
           mkdir -p android/app/libs
           ver_tag="v${MANGAALPHA_VERSION_NAME#v}"
           gomobile bind -target=android/arm64 -androidapi 26 \

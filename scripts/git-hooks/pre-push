@@ -3,8 +3,8 @@
 #   Layer 1 (ALL branches & tags, ZERO waiver): full-history privacy/secret scan.
 #   Layer 2 (v* tags):
 #     - 4 NON-WAIVABLE pre-locks (2.1 no branch+v* mixed push, 2.2 tag SHA == remote main HEAD,
-#       2.3 local docs drift check if present, 2.4 cloud GitHub Actions Attempt-1 green for CI
-#       and Extended Verification).
+#       2.3 local docs drift + formal vX.Y.Z changelog draft check if sibling docs repo is present,
+#       2.4 cloud GitHub Actions Attempt-1 green for CI and Extended Verification).
 #     - Formal vX.Y.Z tags: blast-radius required gate receipts check with audited 2A
 #       human-approved break-glass waiver (for local receipts only; never waives Layer 1 or Locks 2.1-2.4).
 set -euo pipefail
@@ -382,9 +382,10 @@ for entry in "${PUSH_LINES[@]}"; do
     exit 1
   fi
 
-  # Lock 2.3 (NON-WAIVABLE): local docs drift guard when check_drift.py is present.
+  # Lock 2.3 (NON-WAIVABLE): local docs drift guard + formal vX.Y.Z changelog draft check.
+  RESOLVED_DOCS_REPO_DIR="${DOCS_REPO_DIR:-${MA_DOCS_REPO:-${REPO_ROOT}/../MangaAlpha-docs}}"
   if [[ "${DOCS_DRIFT_CHECKED}" -eq 0 ]]; then
-    DOCS_DRIFT_SCRIPT="${MA_PREPUSH_DOCS_DRIFT_SCRIPT:-${REPO_ROOT}/../MangaAlpha-docs/tools/docs-capture/check_drift.py}"
+    DOCS_DRIFT_SCRIPT="${MA_PREPUSH_DOCS_DRIFT_SCRIPT:-${RESOLVED_DOCS_REPO_DIR}/tools/docs-capture/check_drift.py}"
     if [[ -f "${DOCS_DRIFT_SCRIPT}" ]]; then
       if ! python3 "${DOCS_DRIFT_SCRIPT}" --source-repo "${REPO_ROOT}" </dev/null; then
         {
@@ -399,6 +400,38 @@ for entry in "${PUSH_LINES[@]}"; do
       fi
     fi
     DOCS_DRIFT_CHECKED=1
+  fi
+
+  # INVARIANT(§6.13): Lock 2.3 requires a non-empty changelog/vX.Y.Z.md draft when sibling docs repo exists.
+  if [[ "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -d "${RESOLVED_DOCS_REPO_DIR}" ]]; then
+    changelog_draft="${RESOLVED_DOCS_REPO_DIR}/docs/changelog/${vtag_name}.md"
+    changelog_ready=0
+    if [[ -f "${changelog_draft}" ]]; then
+      if python3 - "${changelog_draft}" <<'PY'
+from pathlib import Path
+import sys
+try:
+    text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError:
+    sys.exit(1)
+sys.exit(0 if text.strip() else 1)
+PY
+      then
+        changelog_ready=1
+      fi
+    fi
+    if [[ "${changelog_ready}" -ne 1 ]]; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] 缺少或空白的版本更新日志草稿!"
+        echo "  Tag    : ${vtag_name} (${tagged_sha:0:12})"
+        echo "  Draft  : ${changelog_draft}"
+        echo "  Action : 请先在本地备妥 MangaAlpha-docs/docs/changelog/${vtag_name}.md 对应版本文档并通过漂移检查（Step ⑤ 再推送）。"
+        echo "  Policy : Lock 2.3 is NON-WAIVABLE."
+        echo "========================================================================"
+      } >&2
+      exit 1
+    fi
   fi
 
   # Lock 2.4 (NON-WAIVABLE): verify cloud GitHub Actions dual workflows passed on Attempt 1.
@@ -511,6 +544,7 @@ gate_json_path, tag_name, prev_tag, commit_sha = sys.argv[1:5]
 data = json.loads(Path(gate_json_path).read_text(encoding="utf-8"))
 missing = list(data.get("missing_gates") or [])
 failed = list(data.get("failed_gates") or [])
+invalid_reasons = data.get("invalid_reasons") or {}
 commands = data.get("gate_commands") or {}
 receipt_file = data.get("receipt_file") or ""
 
@@ -527,7 +561,8 @@ if missing:
 if failed:
     print("  Failed Gates:", file=sys.stderr)
     for g in failed:
-        print(f"    - {g} (recorded status != PASS)", file=sys.stderr)
+        reason = invalid_reasons.get(g) or "recorded status != PASS"
+        print(f"    - {g} ({reason})", file=sys.stderr)
         print(f"        run : {commands.get(g, '')}", file=sys.stderr)
 print("  Break-Glass (explicit human approval ONLY; local receipts only):", file=sys.stderr)
 print("    MA_GATE_WAIVER_APPROVED_BY_USER=1 MA_GATE_WAIVER_REASON=\"<>=8 chars reason>\" git push ...", file=sys.stderr)

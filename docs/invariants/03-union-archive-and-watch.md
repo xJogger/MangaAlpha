@@ -8,13 +8,13 @@
 - **契约红线**：
   - 物理源的 `series_metadata_bindings`、`series_cover_candidates` 与 `book_cover_candidates` 按优先级同步至联合系列/单册；封面读取回退成员源候选时同样校验 `UserScope` 与 NSFW 规则。
   - 联合库 NSFW 保守传播（`internal/database/union.go`、`union_scoped.go` 中解锁 `series_metadata` `UPDATE is_nsfw=1` 与缺失行 `INSERT OR IGNORE` stub）写表前必须先 `SELECT EXISTS(...)` 探测并按需 `enableBulk()` 启用 `bulk_mode`，保证单次刷新对 `shelf_revision.catalog` 至多递增 `+1`（无变化 `+0`）。
-  - 成员物理库局部增量入库后经 `RefreshUnionSeriesKeys` 按主键/选择性索引执行 `O(log N)` 增量物化（超阈值才平滑回退全量刷新），严禁局部传播热路径退回全表扫描。
+  - 成员物理库局部增量入库后经 `RefreshUnionSeriesKeys` 按主键/选择性索引执行 `O(log N)` 增量物化（超阈值才平滑回退全量刷新），严禁局部传播热路径退回全表扫描；批量维护任务入口 `internal/maintenance/book_batch.go`（`batchLibrary`）必须拒绝已停用库与 `UnionParentID != ""` 的物理成员库。
 - **易踩坑与破坏面**：漏同步稀疏绑定/候选或封面回退跳 NSFW 过滤会丢失多源数据或越权泄密；NSFW 传播漏开 `bulk_mode` 会逐行触发 `shelf_revision` 雪崩；局部变更无条件全量 `RefreshUnionLibrary` 会拖垮 50 万卷大库写锁。
 - **守卫单测**：`TestUnionInheritsBindingsCoversZipVersionProgressTombstonesAndVolumeNSFW`（`internal/database/union_test.go`）、`TestRefreshUnionSeriesKeysMatchesFullRefreshSnapshot`、`TestRefreshUnionSeriesKeysQueryPlanGates`、`TestRefreshUnionSeriesKeysThresholdsFallbackAndNoop`、`TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump`（`internal/database/union_scoped_test.go`）、`TestCoordinatorUnionSubLibraryRefreshesUnionAndScrapesParent`（`internal/ingest/coordinator_test.go`）、`TestUnionSeriesCoverCandidateFallbackRespectsScopeAndNSFW`（`internal/thumbnail/pillar1_test.go`）、`TestInvariantsFeedbackAndIngestGates`（`internal/httpserver/invariants_gate_test.go`）。
 
 ### 4.2 `syncUnionZipIndexesTx` 生成联合书 `BookVersion` 且严禁跨副本拷贝 EPUB 索引
 - **契约红线**：
-  - 归档索引按 `BookVersion(book)`（基于目标书 `Size`/`ModifiedAt`/`RemoteID` 等字段）校验；`syncUnionZipIndexesTx` 继承物理源索引时必须用**联合书自身字段**计算目标 `version`，并在获胜物理源切换时失效旧联合索引。
+  - 归档索引按 `BookVersion(book)`（基于目标书 `Size`/`ModifiedAt`/`RemoteID` 等字段）校验；`syncUnionZipIndexesTx` 继承物理源索引时必须用**联合书自身字段**计算目标 `version`，并在获胜物理源切换时失效旧联合索引；`internal/maintenance/manager.go` 强制重建归档索引时必须联动清理 `UnionBookSourceIDs` 以防重新继承陈旧物理源索引。
   - **EPUB 索引物理绑定红线**：全量与局部联合刷新（`queryUnionZipIndexesToSync` / `union_scoped.go`）**仅限非 EPUB** 按同 `source_size` 继承 `zip_indexes`；EPUB 索引与版式探测严格绑定各自物理副本，严禁跨副本拷贝。
 - **易踩坑与破坏面**：原样拷贝物理书 `version` 或切源未清旧索引会导致每次开书缓存击穿或展示下层旧页表；跨副本拷贝 EPUB 索引会导致版式/章节偏移错乱。
 - **守卫单测**：`TestUnionInheritsBindingsCoversZipVersionProgressTombstonesAndVolumeNSFW`、`TestUnionRefreshDiffZeroMutationAndWinningSourceZipInvalidation`、`TestUnionZipIndexInheritSameSizeOnly`（`internal/database/union_test.go`）、`TestUnionRefreshSkipsEPUBZipIndexCopy`（`internal/database/epub_test.go`）。
@@ -38,6 +38,7 @@
 
 ### 5.1 扫库、刮削、浏览、Kobo `library/sync`、`HEAD /download`、冷 EPUB 预取与 OPDS 零隐式拆包
 - **契约红线**：
+  - **扫库空挂载点保护与零隐式拆包**：`internal/scanner/manager.go` 对已有书籍的 115、本地/SMB 与 WebDAV 书库根目录返回 `0` 项时一律拒绝提交扫描防断连清空历史，本地目录读经 `readLocalScanFS` 有界并发槽隔离阻塞且零持锁，并经 `internal/localfs/localfs.go`（`IsIgnoredSystemName`）过滤 OS/NAS 系统垃圾目录；`internal/maintenance/manager.go` 显式索引/封面维护统一透传 `WithoutComicInfoCaching` 严禁顺带隐式改写元数据。
   - **Kobo 只读零拆包/转码**：`kobo_sync.go` 与 `HEAD /kobo/{token}/v1/books/{id}/download` 仅读已缓存元数据或通过 `os.Stat` 取已落盘 KePub 大小，严禁引用 `EnqueueComics`、`EnqueueSyncedBooks`、`EnqueueSyncedWindow`、`TriggerSyncedWindow`、`triggerKoboAutoPreconvert` 等任意转码入口（自动预转码仅限显式写接口与标已读，详见 04 §5.4）。
   - **EPUB 零拆包与元数据边界**：后台下一卷预取遇未索引冷 EPUB **必须跳过严禁拆包**；`epub.readMetadata` 仅读取 `container.xml`/`encryption.xml`/OPF 元数据，严禁扫描 spine 内容页。
   - **OPDS 双入口与无状态安全契约**：标准/KOReader OPDS 冷书详情严禁同步阻塞拆包，未索引书仅给 subsection 链接；按需索引 `listPagesDetached` 必须走有界并发槽 `opdsIndexSem`；章节摘要**严禁输出 `"Progress: N of M"`**（防 `opdsforcomic` 已读章误跳末页）；预取或重读前面页不得降级既有已完成态。
@@ -66,6 +67,6 @@
 - **契约红线**：
   - **偏好与定时任务解耦**：手动扫库偏好独立落盘于 `library_sweep_prefs`（`Store.WithTx` + `ON CONFLICT(library_id) DO UPDATE`，禁 `REPLACE INTO`，零 `shelf_revision.catalog` 递增），与 `library_schedules` 互不覆盖；首次未保存偏好的联合库仅前端展示借用定时任务子库（为空则默认仅勾本地/SMB 子库）。
   - **混合联合库首卷物理源过滤与 `WithLocalReplicaOnly`**：`thumbnail.BatchManager.StartMissingUnboundFiltered` 按系列首卷（`idx_books_series_eff_number`）所属最高优先级启用物理库 `provider_type`（区分无启用源 `NULL -> 'none'` 跳过不扣 `RemoteLimit` 与旧空串 `'' -> '115'`）区分本地/网络系列；仅本地入选系列在运行时强制携带 `archive.WithLocalReplicaOnly(ctx)`（`resolveCandidates` 与 `openBookReaderAtWithSize` 双守卫，无本地副本返 `ErrLocalReplicaUnavailable` 静默跳过），即使本地副本损坏/缺失/并发切源也**绝不回退拆包远端 115/WebDAV 归档**；网络补封面默认限 `5` 部（`1..10000` 或 `-1`）。
-  - **纯离线扫库不阻断补封面与弹窗顺延链排序**：`pipeline.Manager.StartSweep` 恒走 `allowOnline = false` 且不读写 `library_schedules`；无就绪离线索引时 Stage 3 跳过但**严禁提前 `return` 跳过已勾选的 Stage 4 补封面**。`openBangumiMatchModal`（`25-detail-modals-book.js`）按当前库 `libraryChains[libraryId]` 置顶默认选中首个就绪源；存在 `3B` `savedAmbiguousCandidates` 时同步渲染并保持 `'bangumi'`，`#bgm-auto-btn` 立即置 `userTriggeredSearch = true` 防异步覆盖；「单独操作 ▾」经 `renderActionMenu`/`positionActionMenu` 挂 `document.body` 实现 `360px` 视口夹紧。
+  - **纯离线扫库不阻断补封面与弹窗顺延链排序**：`pipeline.Manager.StartSweep`（`internal/pipeline/manager.go`、`SweepOptions`）恒走 `allowOnline = false` 且不读写 `library_schedules`；无就绪离线索引时 Stage 3 跳过但**严禁提前 `return` 跳过已勾选的 Stage 4 补封面**。`openBangumiMatchModal`（`25-detail-modals-book.js`）按当前库 `libraryChains[libraryId]` 置顶默认选中首个就绪源；存在 `3B` `savedAmbiguousCandidates` 时同步渲染并保持 `'bangumi'`，`#bgm-auto-btn` 立即置 `userTriggeredSearch = true` 防异步覆盖；「单独操作 ▾」经 `renderActionMenu`/`positionActionMenu` 挂 `document.body` 实现 `360px` 视口夹紧。
 - **易踩坑与破坏面**：偏好混写 `library_schedules` 会篡改凌晨定时任务；按 `series.library_id` 判定或漏传 `WithLocalReplicaOnly` 会令混合联合库本地补封面静默拆包网盘触发风控；无离线索引提前 `return` 会使本地扫库 0 封面；弹窗硬编码默认 `'bangumi'` 或漏 `userTriggeredSearch` 守卫会选错源或覆写待确认同名候选。
 - **守卫单测**：`TestLibrarySweepPrefsMigrationCRUDValidationAndScheduleIsolation`（`internal/database/sweep_prefs_test.go`）、`TestUnionWithLocalReplicaOnlyBlocksRemoteFallback`（`internal/archive/union_failover_test.go`）、`TestMissingUnboundFilteredMixedUnionLocalVsRemoteIsolation`、`TestMissingUnboundFilteredMixedUnionZeroRemoteFallbackAndDisabledSources`（`internal/thumbnail/batch_test.go`）、`TestPipelineStartSweepIndependentOfScheduleMixedCoverAndNoOfflineSource`（`internal/pipeline/manager_test.go`）、`TestAdminSweepPrefsAndLibrariesSweepHTTP`（`internal/httpserver/admin_sweep_test.go`）、`TestInvariantV45WaveAAndWaveBGates`（`internal/httpserver/invariants_gate_test.go`）、`scripts/ui-libraries-sweep-and-watch.test.cjs`、`scripts/ui-scrape-modals.test.cjs`。

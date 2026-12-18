@@ -100,6 +100,8 @@ func New(
 	manager := newManager(
 		store,
 		func(ctx context.Context, book database.Book, force bool) (bool, error) {
+			// Force rebuild must also purge UnionBookSourceIDs so stale source indexes are not
+			// re-inherited, and must pass WithoutComicInfoCaching to avoid implicit metadata writes. INVARIANT(§4.2, §5.1)
 			version := archive.BookVersion(book)
 			if !force {
 				valid, err := store.HasArchiveIndexVersion(ctx, book.ID, version)

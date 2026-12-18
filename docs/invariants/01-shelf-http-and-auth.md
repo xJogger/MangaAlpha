@@ -47,11 +47,12 @@
 - **易踩坑与破坏面**：`defer=1` 改为长阻塞或前端无界 `new Image()` 会占满 HTTP/1.1 同源 6 连接引发全局队头阻塞；反过来对非 `defer=1` 第三方客户端套用 60ms 快退会导致 Mihon/OPDS 书架大面积裂图。
 - **守卫单测**：`TestBgmSlotPoolFastWarmingLIFOAndCancelQueued`、`TestNonDeferBudgetAndLocalDiskWarming`（`internal/thumbnail/pillar1_test.go`）、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`。
 
-### 3.4 出站高频 Transport 复用、Happy Eyeballs、单飞冷却与 Bangumi 追番锁外验权/单向晋升
+### 3.4 出站高频 Transport 复用、Happy Eyeballs、父子超时预算防倒挂、单飞冷却与 Bangumi 追番锁外验权/单向晋升
 - **契约红线**：
-  - 115、WebDAV、Bangumi、外部封面与 `extmeta` 高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞，每组拨号严格单次送出结果并由排空逻辑关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 均走 `singleflight` 并配失败冷却期。
+  - 115（`internal/oneonefive/client.go` 独立池化 `Transport`、`burst=1` `rate.Limiter` 防风控，且 `SaveAndTest` 临时客户端验通前严禁污染在线 `c.sdk`）、WebDAV、Bangumi、外部封面与 `extmeta` 高频出站 `http.Transport` 按配置池化复用且 `MaxIdleConnsPerHost >= 16`；直连拨号（`internal/extmeta/ssrf.go`）启用 Happy Eyeballs 应对 IPv6 黑洞，每组拨号严格单次送出结果并由排空逻辑关闭落败连接；Bangumi OAuth 刷新与 115 `downurl` 均走 `singleflight` 并配失败冷却期。
+  - **父子超时预算防倒挂**：凡多级串行回退、探测或远程重试链路，各级子阶段超时总和必须严格 `<` 外层父 `Context` 总预算（为末级兜底预留充足余量），严禁前序阶段（首跳探测、代理/直连回退或主源拉取）耗尽父 `ctx` 预算而饿死末级兜底分支。
   - Bangumi 追番 `UpdateConfig` 的外部 Token 网络验权**必须在全局互斥锁外执行**，并经每用户 `userRefreshLock` 串行化以防 `refresh_token` 双花且不阻塞其他用户；收藏状态同步仅允许单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**。
-- **易踩坑与破坏面**：临时新建 `http.Client`、取消排空或单飞冷却会引发握手风暴、双栈卡死 20s、连接/协程泄漏或触发上游风控；持全局锁做网络验权会拖死多用户追番并发，反向降级收藏会覆盖用户在 Bangumi 站内维护的终态标记。
+- **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 `burst=1` 或验通前改写 `c.sdk`、取消排空或单飞冷却会引发握手风暴、双栈卡死 20s、连接/协程泄漏或触发上游风控；子阶段超时之和 `>=` 父 `ctx` 预算会导致前序超时直接取消父 `ctx` 使末级兜底根本无法执行；持全局锁做网络验权会拖死多用户追番并发，反向降级收藏会覆盖用户在 Bangumi 站内维护的终态标记。
 - **守卫单测**：`TestSafeHTTPClientTransportPoolDefaults`、`TestSafeDialHappyEyeballsBlackholeIPv6FallsBackToIPv4`、`TestDialHappyEyeballsNoGoroutineOrConnLeakOnRaceAndCancel`（`internal/extmeta/pillar2_test.go`）、`TestShared115RangeTransportPoolDefaults`、`TestRemoteReader115DownURLSingleflightReuseNegCacheAndDrain`（`internal/archive/pillar3_test.go`）、`TestBangumiOAuthRefreshFailureCooldownAndPerUserIsolation`、`TestBangumiTrackerUpdateConfigNetworkVerificationDoesNotBlockOtherUsers`（`internal/bangumi/tracker_oauth_test.go`）、`TestBangumiTrackerOneWaySyncRules`（`internal/bangumi/tracker_test.go`）、`TestManagerEphemeralTestConnectionDoesNotLeakClientsAndUsesExpandedPool`（`internal/webdav/client_test.go`）、`TestPublicBangumiCoverFetcherSharesLiveClientTransportPool`（`internal/app/public_cover_test.go`）。
 
 ### 3.5 端口热切换、三步停机序、`sseHub` 锁外鉴权与独立停机超时预算

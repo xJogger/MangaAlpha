@@ -25,7 +25,7 @@
 5. **主库 SQLite 事务锁与物理页布局**：写事务统一走 `WithTx`/`beginTx` 保证失败同连接 `ROLLBACK`；Android 打开任意库前固定 `PRAGMA temp_store_directory`，重建父表迁移在事务外独立连接关外键；读页热路径包裹 `WithOptionalCacheWrites`；`zip_indexes` 不读 `index_json` 必显式 `INDEXED BY idx_zip_indexes_summary`；宽表排序走 `WITH _page AS MATERIALIZED` 窄 `rowid` 分页；统计走 `O(1)` 预聚合触发器与级联失效。（详见 `02`）
 6. **五大 SQLite 库无索引禁查列与句柄生命周期**：持久化触发器/索引/视图严禁引用运行期自定义 Go SQLite 函数；严禁对未建索引的 `bgm_subject_relations.related_subject_id` 写关联 `EXISTS/IN`、对 `bgm_terms.subject_id` 循环单条 `DELETE`、对 FTS5 `UNINDEXED` 列过滤或生产跑全表 FTS5 `integrity-check`；`immutable=1` 侧车原位写前必先 `m.unloadSource(id)`，Bangumi 伴生库必守 `ftsReadMu` + `updateWg`/`ftsWg` 闭环。（详见 `02`、`05`）
 7. **联合库（OverlayFS）状态一致性**：成员物理库对前台隐藏；配置大改须短事务提交后再 `tx == nil` 分块增量刷新；同步稀疏绑定、封面候选、匹配联合书字段且跳过 EPUB 的 `BookVersion` 与受 `book_read_progress_tombstones` 约束的进度合并，解绑/停用按契约写回物理源。（详见 `03`）
-8. **离线刮削单向依赖、Unicode 规范化与 SSRF 底座**：`internal/bangumi` 严禁反向导入 `internal/extmeta`；保护 `manual`/`agent` 与 `*Lock` 字段锁；`cjk.FTSSeparator` 四包三库共享禁擅改；公网/扩展源下载统一走 `netguard.NewSafeDownloadClient` + `NewIdleTimeoutReader`；Unicode 规范化统一走 `internal/cjk`（禁全局 `NFKC`、禁改动 `NormalizeUnionSeriesPath`）。（详见 `05`）
+8. **离线刮削单向依赖、Unicode 规范化、SSRF 底座与父子超时预算防倒挂**：`internal/bangumi` 严禁反向导入 `internal/extmeta`；保护 `manual`/`agent` 与 `*Lock` 字段锁；`cjk.FTSSeparator` 四包三库共享禁擅改；公网/扩展源下载统一走 `netguard.NewSafeDownloadClient` + `NewIdleTimeoutReader`；多级串行回退/探测子超时总和必须严格 `<` 外层父 `Context` 总预算，严禁前序耗尽父 `ctx` 饿死末级兜底；Unicode 规范化统一走 `internal/cjk`（禁全局 `NFKC`、禁改动 `NormalizeUnionSeriesPath`）。（详见 `01`、`05`）
 9. **纯 Go（`CGO_ENABLED=0`）与三端/双风味确定性边界**：Web 与 Android 气泡/滤镜共享单一零 STL C++17 真相源（`-ffp-contract=off`、`qNaN` 透传、0 LSB 确定性）；Android `standard`/`eink` 双风味物理隔离且锁定 `minSdk 23`；`WebResourceResponse` 禁传 `3xx`；`reader-return.js` 保持纯 ES5。（详见 `06`、`07`）
 10. **零隐私泄露与双层门禁棘轮**：严禁私人路径、内网 IP、真实 Token 或实漫标题落盘/入日志；双层 Git `pre-push` 全历史零豁免扫描 + 40 位 SHA 干净工作区回执；5A 真实漫画气泡零容忍红线与 `known_limitations.json` 单向收缩棘轮。（详见 `04`、`07`）
 
@@ -37,7 +37,7 @@
 
 | 活页分册 | 覆盖节号 | 核心故障域与契约范围 |
 | :--- | :--- | :--- |
-| [01-shelf-http-and-auth.md](invariants/01-shelf-http-and-auth.md) | `§1.1 ~ §1.4`、`§3.1 ~ §3.7` | `shelf_revision` 触发器与 `VisibilityCacheKey`、封面/`Set-Cookie`/`showNSFW`/省流缓存键、冷封面 `503` 与非 `defer` 预算、出站 Transport 与 Bangumi 追番单向同步/锁外验权、端口热切与停机三步序/`CloseSSE`、Chrome 160 `Vary`、`read-progress/beacon` 三重锁 |
+| [01-shelf-http-and-auth.md](invariants/01-shelf-http-and-auth.md) | `§1.1 ~ §1.4`、`§3.1 ~ §3.7` | `shelf_revision` 触发器与 `VisibilityCacheKey`、封面/`Set-Cookie`/`showNSFW`/省流缓存键、冷封面 `503` 与非 `defer` 预算、出站 Transport / 父子超时预算防倒挂与 Bangumi 追番单向同步/锁外验权、端口热切与停机三步序/`CloseSSE`、Chrome 160 `Vary`、`read-progress/beacon` 三重锁 |
 | [02-sqlite-tx-and-multi-db-schemas.md](invariants/02-sqlite-tx-and-multi-db-schemas.md) | `§2.1 ~ §2.9` | `WithTx` 回滚、`WithOptionalCacheWrites`、`idx_zip_indexes_summary` 覆盖索引、Android `temp_store_directory` 与事务外关外键迁移、实时监听三套全局锁序/句柄释放/跨源匹配、`O(1)` 统计触发器/级联失效/预览隔离、**五大 SQLite 表结构与无索引禁查列/三引擎 `EXPLAIN QUERY PLAN` 门禁与存量升级启动硬预算** |
 | [03-union-archive-and-watch.md](invariants/03-union-archive-and-watch.md) | `§4.1 ~ §4.4`、`§5.1 ~ §5.3`、`§5.8`、`§5.13` | 联合库稀疏绑定/NSFW/索引版本（跳过 EPUB）/进度墓碑/解绑写回、零隐式拆包与冷 EPUB 预取跳过/OPDS 契约、40M 像素守卫、归档错误分类、PDFium WASM 编译缓存与句柄归还释放、`watch-agent` 早分流、手动扫库偏好与混合联合库补封面隔离 |
 | [04-kobo-feedback-and-ops.md](invariants/04-kobo-feedback-and-ops.md) | `§5.4`、`§5.6`、`§5.11`、`§6.13` | Kobo FAT32 短 ID / 旧长 ID 迁移 / `koboNativeResources` 完整键集 / 离线兼容与 OIDC / `EPUB3FL` / 滑窗预转码 / 设备端移除表、官方反馈中心隐私与 `MAFB` 脱敏、油猴脚本零密钥渲染与配对、双层 Git `pre-push` 防泄漏与 40 位 SHA 门禁回执 |

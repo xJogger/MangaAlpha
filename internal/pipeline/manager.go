@@ -28,7 +28,7 @@ var (
 )
 
 // SweepOptions explicitly configures a manual one-click sweep pipeline run,
-// completely decoupled from library_schedules.
+// completely decoupled from library_schedules. INVARIANT(§5.13)
 type SweepOptions struct {
 	Trigger              string
 	ScanMemberLibraryIDs []string
@@ -500,7 +500,7 @@ func (m *Manager) execute(item pipelineJob) {
 		return
 	}
 
-	// Stage 3: Offline incremental scrape (never blocks Stage 4 cover extraction when offline index is absent).
+	// Stage 3: Offline incremental scrape (never early-returns or blocks Stage 4 cover extraction when offline index is absent). INVARIANT(§5.13)
 	if autoScrape {
 		metadata := m.metadata.Load()
 		skipMessage := "未就绪 Bangumi 离线库，已跳过增量刮削"

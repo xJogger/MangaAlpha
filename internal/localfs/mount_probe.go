@@ -54,8 +54,8 @@ type MountProbeResult struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-// ProbeMount inspects rootPath using zero-CGO OS primitives and determines whether
-// real-time local filesystem watching can reliably observe changes under it.
+// ProbeMount inspects rootPath using zero-CGO OS primitives to reject SMB/NFS/cloud-FUSE
+// pseudo-local mounts from unreliable real-time local filesystem watching. INVARIANT(§2.6)
 func ProbeMount(rootPath string) MountProbeResult {
 	raw := strings.TrimSpace(rootPath)
 	if raw == "" {

@@ -24,6 +24,7 @@ NO_RATCHET=0
 TIGHTEN_RATCHET=0
 INIT_RATCHET_BASELINE=0
 RECORD_RECEIPT=0
+SIGN_VISUAL_AUDIT_REPORT=""
 RECEIPTS_DIR_ARG=""
 if [[ -z "${PYTHON_BIN:-}" ]]; then
   if command -v playwright-python >/dev/null 2>&1; then
@@ -53,7 +54,8 @@ Options:
   --no-ratchet                  Disable ratchet baseline evaluation even if known_limitations.json exists
   --tighten-ratchet             One-way delete newly-PASS entries from known_limitations.json
   --init-ratchet-baseline       Initialize known_limitations.json from current run (refuses if any zero-tolerance violation exists)
-  --record-receipt              Attest Schema v2 real_bubble_5a PASS receipt via scripts/lib/gate_attestation.py when verdict passes
+  --record-receipt              Attest Schema v2 real_bubble_5a PARTIAL receipt (awaiting dual-stage visual audit sign-off) when verdict passes
+  --sign-visual-audit PATH      Verify dual-stage AI visual audit report (100% sheet coverage) and promote existing PARTIAL receipt to PASS
   --receipts-dir DIR            Override gate receipts directory (default: $MA_GATE_RECEIPTS_DIR)
   -h, --help                    Show this help message
 EOF
@@ -145,6 +147,11 @@ while [[ $# -gt 0 ]]; do
       RECORD_RECEIPT=1
       shift
       ;;
+    --sign-visual-audit)
+      need_arg "$@"
+      SIGN_VISUAL_AUDIT_REPORT="$2"
+      shift 2
+      ;;
     --receipts-dir)
       need_arg "$@"
       RECEIPTS_DIR_ARG="$2"
@@ -195,6 +202,30 @@ fi
 
 # INVARIANT(§6.13): sample HEAD before real-bubble stages start to prevent TOCTOU commit drift.
 START_HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD^{commit} 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
+if [[ -n "${SIGN_VISUAL_AUDIT_REPORT}" ]]; then
+  if [[ "${RECORD_RECEIPT}" -eq 1 ]]; then
+    echo "ERROR: --sign-visual-audit cannot be combined with --record-receipt" >&2
+    exit 2
+  fi
+  if [[ ! "${START_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "[ERROR] Refusing --sign-visual-audit: unable to resolve git HEAD commit SHA." >&2
+    exit 1
+  fi
+  sign_args=(
+    sign-visual-audit
+    --repo "${REPO_ROOT}"
+    --commit "${START_HEAD_SHA}"
+    --report "${SIGN_VISUAL_AUDIT_REPORT}"
+  )
+  if [[ -n "${OUT_DIR}" ]]; then
+    sign_args+=(--out-dir "${OUT_DIR}")
+  fi
+  if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then
+    sign_args+=(--receipts-dir "${RECEIPTS_DIR_ARG}")
+  fi
+  exec env PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${sign_args[@]}"
+fi
 
 validate_record_receipt_preconditions() {
   local -a errs=()
@@ -536,12 +567,51 @@ else:
         zt_obs.extend(o for o in obs if o.zero_tolerance or rbr.is_zero_tolerance_entry(o.category, mode=o.mode, case_id=o.case_id))
     zt_count = len(zt_obs)
 
+if zt_count != 0:
+    raise SystemExit(f"Refusing attestation: {zt_count} zero-tolerance violation(s) detected")
+
+sheet_paths: list[str] = []
+for br in browsers:
+    br_dir = out_dir / f"web-{br}"
+    br_sheets = sorted(
+        p.relative_to(out_dir).as_posix()
+        for p in br_dir.glob("contact_sheet_part*.png")
+        if p.is_file() and p.stat().st_size > 0
+    ) if br_dir.is_dir() else []
+    if not br_sheets:
+        raise SystemExit(f"Refusing attestation: no contact_sheet_part*.png found under {br_dir}")
+    sheet_paths.extend(br_sheets)
+
+if with_android:
+    and_dir = out_dir / "android"
+    and_sheets = sorted(
+        p.relative_to(out_dir).as_posix()
+        for p in and_dir.glob("android_emu_sheet*.png")
+        if p.is_file() and p.stat().st_size > 0
+    ) if and_dir.is_dir() else []
+    if not and_sheets:
+        raise SystemExit(f"Refusing attestation: no android_emu_sheet*.png found under {and_dir}")
+    sheet_paths.extend(and_sheets)
+
+for pat in ("contact_sheet_part*.png", "android_emu_sheet*.png"):
+    for p in out_dir.glob(pat):
+        if p.is_file() and p.stat().st_size > 0:
+            sheet_paths.append(p.relative_to(out_dir).as_posix())
+
+contact_sheets = sorted(dict.fromkeys(sheet_paths))
+if not contact_sheets:
+    raise SystemExit(f"Refusing attestation: 0 generated contact sheets found under {out_dir}")
+
 print(json.dumps({
     "browsers": browsers,
     "with_android": with_android,
     "zero_tolerance_violations": zt_count,
     "verdict": verdict,
     "ratchet_active": ratchet_active,
+    "contact_sheets": contact_sheets,
+    "contact_sheets_total": len(contact_sheets),
+    "visual_audit_signed": False,
+    "visual_audit_stage": "awaiting_visual_audit",
 }, sort_keys=True))
 PY
 )"
@@ -549,18 +619,22 @@ PY
         record
         --repo "${REPO_ROOT}"
         --gate real_bubble_5a
-        --status PASS
+        --status PARTIAL
         --commit "${START_HEAD_SHA}"
         --runner "scripts/verify-real-bubble-suite.sh"
-        --evidence "verify-real-bubble-suite.sh (${FINAL_VERDICT}, browser=${BROWSER}, with_android=${WITH_ANDROID})"
+        --evidence "verify-real-bubble-suite.sh (${FINAL_VERDICT}, browser=${BROWSER}, with_android=${WITH_ANDROID}, awaiting_visual_audit)"
         --metrics-json "${rb_metrics_json}"
       )
       if [[ -n "${RECEIPTS_DIR_ARG}" ]]; then
         attest_args+=(--receipts-dir "${RECEIPTS_DIR_ARG}")
       fi
       PYTHONDONTWRITEBYTECODE=1 python3 "${REPO_ROOT}/scripts/lib/gate_attestation.py" "${attest_args[@]}"
+      echo ""
+      echo "[REAL-BUBBLE 5A] Recorded PARTIAL receipt (blocks pre-push until dual-stage AI visual audit sign-off)."
+      echo "  Next step after 100% contact-sheet visual audit & dual sign-off:"
+      echo "    bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md> --out-dir \"${OUT_DIR}\""
     else
-      echo "To attest a Schema v2 real_bubble_5a gate receipt (clean worktree required):"
+      echo "To attest a Schema v2 real_bubble_5a PARTIAL receipt (clean worktree required; then run --sign-visual-audit):"
       echo "  bash scripts/verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt"
     fi
   fi

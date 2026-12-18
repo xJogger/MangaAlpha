@@ -41,6 +41,61 @@ from e2e_harness import (
 )
 
 
+_TRANSIENT_RELOAD_ERROR_TOKENS = (
+    "execution context was destroyed",
+    "frame was detached",
+    "navigation interrupted",
+    "interrupted by another navigation",
+    "ns_error_unexpected",
+    "load failed",
+    "cancelled",
+    "canceled",
+)
+
+
+def reload_settled(
+    page,
+    *,
+    wait_until="domcontentloaded",
+    settle_timeout_ms=500,
+    settle_pause_ms=80,
+    retries=2,
+):
+    """Settle in-flight requests/microtasks before reloading to avoid WebKitGTK unload races."""
+    if settle_timeout_ms > 0:
+        try:
+            page.wait_for_load_state("networkidle", timeout=settle_timeout_ms)
+        except PlaywrightError:
+            pass
+    try:
+        page.evaluate(
+            "() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))"
+        )
+    except PlaywrightError:
+        pass
+    if settle_pause_ms > 0:
+        page.wait_for_timeout(settle_pause_ms)
+
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            response = page.reload(wait_until=wait_until)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except PlaywrightError:
+                pass
+            return response
+        except PlaywrightError as exc:
+            msg = str(exc).lower()
+            is_transient = any(token in msg for token in _TRANSIENT_RELOAD_ERROR_TOKENS)
+            if not is_transient or attempt >= retries:
+                raise
+            last_exc = exc
+            page.wait_for_timeout(150)
+    if last_exc is not None:
+        raise last_exc
+
+
 def parallel_startup(fixture):
     _, book, third, _ = fixture.books("Startup")
     series = f"/api/v1/series/{book['seriesId']}"
@@ -516,7 +571,7 @@ def unload_while_patch_in_flight(fixture):
             turn_to(page, 2, 4)
 
             if drop_keepalive:
-                page.reload()
+                reload_settled(page, settle_timeout_ms=150)
                 expect_page(page, 4)
             else:
                 page.evaluate("() => window.location.assign('/health')")
@@ -606,7 +661,7 @@ def unload_and_incognito(fixture):
         expect_page(page, 1)
         turn_to(page, 1, 3)
         assert_incognito_progress()
-        page.reload()
+        reload_settled(page)
         expect_page(page, 12)
         turn_to(page, 12, PAGE_COUNT)
         visibility(page, True)
@@ -700,7 +755,7 @@ def automatic_reading_direction(fixture):
             page.keyboard.press("t")  # Toggle reading direction using the reader's default shortcut.
             expect_direction_page(page, 3, False)
         assert saved.value.ok
-        page.reload()
+        reload_settled(page)
         expect_direction_page(page, 3, False)
         page.keyboard.press("ArrowRight")
         expect_direction_page(page, 4, False)
