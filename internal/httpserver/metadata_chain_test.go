@@ -340,7 +340,16 @@ func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
 		return body.ExtMeta.LibrariesNeedingRematch
 	}
 
-	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || st["lib-hid"].NeedsRematch {
+	visPub, err := store.PublicLibraryID(ctx, "lib-vis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidPub, err := store.PublicLibraryID(ctx, "lib-hid")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st := getOverviewStates(); st[visPub].NeedsRematch || st[hidPub].NeedsRematch {
 		t.Fatalf("routine weekly sync triggered reminder: %+v", st)
 	}
 	if n := getAgentOverviewNeeding(); n != 0 {
@@ -351,7 +360,7 @@ func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
 	request(adminKey, http.MethodPut, "/admin/api/metadata/sources/"+src.ID, `{"importCovers":true}`, http.StatusOK)
 
 	states := getOverviewStates()
-	if !states["lib-vis"].NeedsRematch || states["lib-hid"].NeedsRematch {
+	if !states[visPub].NeedsRematch || states[hidPub].NeedsRematch {
 		t.Fatalf("expected only visible library dirty while hidden is masked: %+v", states)
 	}
 	if n := getAgentOverviewNeeding(); n != 1 {
@@ -366,7 +375,7 @@ func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
 
 	// Unhiding lib-hid restores its structural reminder.
 	request(adminKey, http.MethodPatch, "/api/agent/v1/libraries/lib-hid", `{"enabled":true}`, http.StatusOK)
-	if st := getOverviewStates(); !st["lib-hid"].NeedsRematch {
+	if st := getOverviewStates(); !st[hidPub].NeedsRematch {
 		t.Fatalf("unhiding library did not restore reminder: %+v", st)
 	}
 	if n := getAgentOverviewNeeding(); n != 2 {
@@ -379,12 +388,12 @@ func TestV42MetadataChainRoutineSyncHiddenMaskingAndDismissHTTP(t *testing.T) {
 	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", `{"libraryId":"unknown-lib"}`, http.StatusNotFound)
 	// Dismiss single library.
 	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", `{"libraryId":"lib-vis"}`, http.StatusOK)
-	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || !st["lib-hid"].NeedsRematch {
+	if st := getOverviewStates(); st[visPub].NeedsRematch || !st[hidPub].NeedsRematch {
 		t.Fatalf("single library dismiss failed: %+v", st)
 	}
 	// Dismiss all libraries (empty body).
 	request(adminKey, http.MethodPost, "/admin/api/metadata/chain-reminder/dismiss", "", http.StatusOK)
-	if st := getOverviewStates(); st["lib-vis"].NeedsRematch || st["lib-hid"].NeedsRematch {
+	if st := getOverviewStates(); st[visPub].NeedsRematch || st[hidPub].NeedsRematch {
 		t.Fatalf("dismiss all failed: %+v", st)
 	}
 	if n := getAgentOverviewNeeding(); n != 0 {

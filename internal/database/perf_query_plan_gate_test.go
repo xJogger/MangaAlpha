@@ -199,13 +199,15 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 SELECT s.id||'-'||n,s.id,s.library_id,s.id||'/'||n,s.cid,printf('Vol %02d.cbz',n),4096,'',n,'2000','2000','scan'
 FROM series s CROSS JOIN volumes WHERE s.library_id IN ('left','right')`)
 	r1aExec(t, store, `
-INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,tags_json,genres_json,updated_at)
+INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,publisher,tags_json,genres_json,updated_at)
 SELECT id,CASE WHEN id IN ('series-001','series-012',?) THEN 41 ELSE rowid+100 END,
- id LIKE '%7', CASE WHEN id='series-001' THEN '["common","rare"]' ELSE '["common"]' END,
- CASE WHEN id LIKE '%2' THEN '["adventure"]' ELSE '[]' END,'2000'
+ id LIKE 'series-%7', CASE WHEN library_id='right' THEN 'RightPub' WHEN library_id='left' THEN 'LeftPub' ELSE '' END,
+ CASE WHEN id='series-001' THEN '["common","rare"]' ELSE '["common"]' END,
+ CASE WHEN id LIKE 'series-%2' THEN '["adventure"]' ELSE '[]' END,'2000'
 FROM series`, unionSeries)
 	r1aExec(t, store, `INSERT INTO series_tags SELECT series_id,value FROM series_metadata,json_each(tags_json)`)
 	r1aExec(t, store, `INSERT INTO series_genres SELECT series_id,value FROM series_metadata,json_each(genres_json)`)
+	r1aExec(t, store, `INSERT INTO series_authors(series_id,name,role) SELECT id,CASE WHEN library_id='right' THEN 'Right Author' ELSE 'Left Author' END,'writer' FROM series WHERE library_id IN ('left','right')`)
 	r1aExec(t, store, `
 INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at)
 SELECT CASE WHEN number_sort=2 AND series_id IN ('series-001','series-012','series-013')
@@ -213,9 +215,9 @@ SELECT CASE WHEN number_sort=2 AND series_id IN ('series-001','series-012','seri
 FROM books`)
 	r1aExec(t, store, `INSERT INTO book_page_progress(user_id,book_id,series_id,last_loaded_page,max_loaded_page,page_count,updated_at)
 VALUES('reader','series-001-2','series-001',2,2,8,'2000')`)
-	r1aExec(t, store, `INSERT INTO book_metadata(book_id,title) SELECT id,'Synthetic volume' FROM books`)
-	if !store.ensureSearchFTSFresh(t.Context(), "s") {
-		t.Fatal("series FTS fixture is not ready")
+	r1aExec(t, store, `INSERT INTO book_metadata(book_id,title,tags_json) SELECT id,'Synthetic volume',CASE WHEN id='series-001-1' THEN '["rl-tag-a","rl-tag-b","book-left"]' WHEN library_id='right' AND number_sort=1 THEN '["book-right"]' WHEN library_id='left' AND number_sort=1 THEN '["book-left"]' ELSE '[]' END FROM books`)
+	if err := store.DrainSearchFTSDirty(t.Context()); err != nil {
+		t.Fatalf("drain fixture FTS: %v", err)
 	}
 	requireNoPlannerStats(t, store)
 	r1aExec(t, store, `
@@ -328,12 +330,17 @@ func TestPerfQueryPlans(t *testing.T) {
 				{"grouped-all", SeriesQuery{GroupBangumi: true, Size: 20}, 215},
 				{"grouped-filtered", SeriesQuery{GroupBangumi: true, Tags: []string{"common"}, Size: 20}, 215},
 				{"grouped-rare", SeriesQuery{GroupBangumi: true, Tags: []string{"rare"}, Size: 20}, 1},
+				{"exclude-tags-genres", SeriesQuery{ExcludeTags: []string{"rare", "book-right"}, ExcludeGenres: []string{"adventure"}, Size: 20}, 176},
+				{"exclude-tags-genres-cjk", SeriesQuery{ExcludeTags: []string{"稀有"}, ExcludeGenres: []string{"冒險"}, Size: 20}, 217},
+				{"include-all-and-exclude", SeriesQuery{IncludeAllTags: []string{"common", "book-left"}, ExcludeTags: []string{"rare"}, ExcludeGenres: []string{"adventure"}, NSFWMode: "exclude", Size: 20}, 175},
+				{"exclude-nsfw-tag", SeriesQuery{ExcludeTags: []string{"NSFW"}, Size: 20}, 217},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ctx := ctx
 					if tc.name == "all-updated" || tc.name == "all-added" ||
-						tc.name == "all-updated-nsfw-only" || tc.name == "all-added-nsfw-only" {
-						ctx = WithUserScope(ctx, UserScope{UserID: "reader", AllLibraries: true, AllowNSFW: true, ShowNSFW: tc.name == "all-updated-nsfw-only" || tc.name == "all-added-nsfw-only"})
+						tc.name == "all-updated-nsfw-only" || tc.name == "all-added-nsfw-only" ||
+						tc.name == "include-all-and-exclude" || tc.name == "exclude-nsfw-tag" {
+						ctx = WithUserScope(ctx, UserScope{UserID: "reader", AllLibraries: true, AllowNSFW: true, ShowNSFW: tc.name == "all-updated-nsfw-only" || tc.name == "all-added-nsfw-only" || tc.name == "include-all-and-exclude" || tc.name == "exclude-nsfw-tag"})
 					}
 					perfExplain(t, store, ctx, tc.name, func(ctx context.Context) error {
 						items, total, err := store.SeriesPage(ctx, tc.query)
@@ -501,6 +508,109 @@ WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`)
 				if !strings.Contains(plan, "idx_books_epub_state_nonempty") {
 					t.Fatalf("ClearArchiveIndexes EPUB update did not hit idx_books_epub_state_nonempty:\n%s", plan)
 				}
+			})
+			t.Run("taxonomy-global", func(t *testing.T) {
+				store.shelf.clear()
+				perfExplain(t, store, ctx, "taxonomy-global", func(ctx context.Context) error {
+					tags, err := store.Tags(ctx, nil)
+					if err != nil || !slices.Contains(tags, "common") || !slices.Contains(tags, "book-left") {
+						return fmt.Errorf("Tags(global) = %v, %v", tags, err)
+					}
+					bookTags, err := store.BookTags(ctx, nil, "", "")
+					if err != nil || !slices.Contains(bookTags, "book-left") || !slices.Contains(bookTags, "book-right") {
+						return fmt.Errorf("BookTags(global) = %v, %v", bookTags, err)
+					}
+					genres, err := store.Genres(ctx, nil)
+					if err != nil || !slices.Contains(genres, "adventure") {
+						return fmt.Errorf("Genres(global) = %v, %v", genres, err)
+					}
+					pubs, err := store.Publishers(ctx, nil)
+					if err != nil || !slices.Contains(pubs, "LeftPub") || !slices.Contains(pubs, "RightPub") {
+						return fmt.Errorf("Publishers(global) = %v, %v", pubs, err)
+					}
+					authors, err := store.Authors(ctx, nil, "", "")
+					if err != nil || len(authors) < 2 {
+						return fmt.Errorf("Authors(global) = %v, %v", authors, err)
+					}
+					v2Authors, total, err := store.AuthorsPage(ctx, AuthorQuery{Unpaged: true})
+					if err != nil || total < 2 || len(v2Authors) < 2 {
+						return fmt.Errorf("AuthorsPage(global unpaged) = %v/%d, %v", v2Authors, total, err)
+					}
+					return nil
+				})
+			})
+			t.Run("taxonomy-narrow-library", func(t *testing.T) {
+				right := []string{"right"}
+				store.shelf.clear()
+				perfExplain(t, store, ctx, "taxonomy-narrow-library", func(ctx context.Context) error {
+					tags, err := store.Tags(ctx, right)
+					if err != nil || !slices.Contains(tags, "common") || !slices.Contains(tags, "book-right") || slices.Contains(tags, "book-left") {
+						return fmt.Errorf("Tags(right) = %v, %v", tags, err)
+					}
+					bookTags, err := store.BookTags(ctx, right, "", "")
+					if err != nil || !slices.Contains(bookTags, "book-right") || slices.Contains(bookTags, "book-left") {
+						return fmt.Errorf("BookTags(right) = %v, %v", bookTags, err)
+					}
+					genres, err := store.Genres(ctx, right)
+					if err != nil || !slices.Contains(genres, "adventure") {
+						return fmt.Errorf("Genres(right) = %v, %v", genres, err)
+					}
+					pubs, err := store.Publishers(ctx, right)
+					if err != nil || !slices.Contains(pubs, "RightPub") || slices.Contains(pubs, "LeftPub") {
+						return fmt.Errorf("Publishers(right) = %v, %v", pubs, err)
+					}
+					authors, err := store.Authors(ctx, right, "", "")
+					if err != nil || len(authors) != 1 || authors[0].Name != "Right Author" {
+						return fmt.Errorf("Authors(right) = %v, %v", authors, err)
+					}
+					v2Authors, total, err := store.AuthorsPage(ctx, AuthorQuery{LibraryIDs: right, Unpaged: true})
+					if err != nil || total != 1 || len(v2Authors) != 1 || v2Authors[0].Name != "Right Author" {
+						return fmt.Errorf("AuthorsPage(right unpaged) = %v/%d, %v", v2Authors, total, err)
+					}
+					return nil
+				})
+			})
+			t.Run("taxonomy-book-tags-scoped", func(t *testing.T) {
+				perfExplain(t, store, ctx, "taxonomy-book-tags-scoped", func(ctx context.Context) error {
+					seriesBookTags, err := store.BookTags(ctx, nil, "series-001", "")
+					if err != nil || !slices.Contains(seriesBookTags, "book-left") {
+						return fmt.Errorf("BookTags(series-001) = %v, %v", seriesBookTags, err)
+					}
+					rlBookTags, err := store.BookTags(ctx, nil, "", "rl-reader")
+					if err != nil || !slices.Contains(rlBookTags, "rl-tag-a") || !slices.Contains(rlBookTags, "rl-tag-b") {
+						return fmt.Errorf("BookTags(rl-reader) = %v, %v", rlBookTags, err)
+					}
+					return nil
+				})
+			})
+			t.Run("bookshelf-tags-top20-global", func(t *testing.T) {
+				store.shelf.clear()
+				perfExplain(t, store, ctx, "bookshelf-tags-top20-global", func(ctx context.Context) error {
+					tagsRes, err := store.BookshelfTagStats(ctx, BookshelfTaxonomyQuery{})
+					if err != nil || len(tagsRes.Items) == 0 || tagsRes.Items[0].Name != "common" || tagsRes.Items[0].Count != 217 {
+						return fmt.Errorf("BookshelfTagStats(global) = %+v, %v", tagsRes, err)
+					}
+					genresRes, err := store.BookshelfGenreStats(ctx, BookshelfTaxonomyQuery{})
+					if err != nil || len(genresRes.Items) != 1 || genresRes.Items[0].Name != "adventure" || genresRes.Items[0].Count != 24 {
+						return fmt.Errorf("BookshelfGenreStats(global) = %+v, %v", genresRes, err)
+					}
+					return nil
+				})
+			})
+			t.Run("bookshelf-tags-top20-single-lib", func(t *testing.T) {
+				right := []string{"right"}
+				store.shelf.clear()
+				perfExplain(t, store, ctx, "bookshelf-tags-top20-single-lib", func(ctx context.Context) error {
+					tagsRes, err := store.BookshelfTagStats(ctx, BookshelfTaxonomyQuery{LibraryIDs: right})
+					if err != nil || tagsRes.TotalUnique != 2 || len(tagsRes.Items) != 2 || tagsRes.Items[0].Count != 20 || tagsRes.Items[1].Count != 20 {
+						return fmt.Errorf("BookshelfTagStats(right) = %+v, %v", tagsRes, err)
+					}
+					genresRes, err := store.BookshelfGenreStats(ctx, BookshelfTaxonomyQuery{LibraryIDs: right})
+					if err != nil || len(genresRes.Items) != 1 || genresRes.Items[0].Name != "adventure" || genresRes.Items[0].Count != 4 {
+						return fmt.Errorf("BookshelfGenreStats(right) = %+v, %v", genresRes, err)
+					}
+					return nil
+				})
 			})
 		})
 	}
@@ -960,6 +1070,79 @@ func perfPlanChecks(name string) []perfPlanCheck {
 			{"SELECT (SELECT count(*) FROM series", []string{"SEARCH series USING COVERING INDEX", "(library_id=?)", "(is_nsfw=?)"}},
 			{" LIMIT ? OFFSET ?", []string{"SEARCH s USING COVERING INDEX", "(library_id=?)", "(is_nsfw=?)"}},
 		}
+	case "taxonomy-global":
+		return []perfPlanCheck{
+			{"FROM series_tags t INDEXED BY idx_series_tags_tag", []string{"USING COVERING INDEX idx_series_tags_tag (tag>?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}},
+			{"FROM series_book_tags t INDEXED BY idx_series_book_tags_nocase", []string{"USING COVERING INDEX idx_series_book_tags_nocase (tag>?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}},
+			{"FROM series_genres t INDEXED BY idx_series_genres_genre", []string{"USING COVERING INDEX idx_series_genres_genre (genre>?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}},
+			{"FROM series_metadata sm INDEXED BY idx_series_metadata_pub_nsfw_series", []string{"USING COVERING INDEX idx_series_metadata_pub_nsfw_series (publisher>?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}},
+			{"FROM series_authors sa INDEXED BY idx_series_authors_name", []string{"USING COVERING INDEX idx_series_authors_name (name>?)", "SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)"}},
+		}
+	case "taxonomy-narrow-library":
+		return []perfPlanCheck{
+			{"FROM series s CROSS JOIN series_tags t", []string{"(library_id=?)", "SEARCH t USING COVERING INDEX sqlite_autoindex_series_tags_1 (series_id=?)|SEARCH t USING INDEX sqlite_autoindex_series_tags_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_book_tags t", []string{"(library_id=?)", "SEARCH t USING PRIMARY KEY (series_id=?)|SEARCH t USING COVERING INDEX sqlite_autoindex_series_book_tags_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_genres t", []string{"(library_id=?)", "SEARCH t USING COVERING INDEX sqlite_autoindex_series_genres_1 (series_id=?)|SEARCH t USING INDEX sqlite_autoindex_series_genres_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_metadata sm", []string{"(library_id=?)", "SEARCH sm USING INDEX idx_series_metadata_fast (series_id=? AND is_nsfw=?)|SEARCH sm USING INDEX sqlite_autoindex_series_metadata_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_authors sa", []string{"(library_id=?)", "SEARCH sa USING COVERING INDEX sqlite_autoindex_series_authors_1 (series_id=?)|SEARCH sa USING INDEX sqlite_autoindex_series_authors_1 (series_id=?)"}},
+		}
+	case "taxonomy-book-tags-scoped":
+		return []perfPlanCheck{
+			{"FROM series_book_tags WHERE series_id=?", []string{"(series_id=?)"}},
+			{"FROM readlist_books rb JOIN books b ON b.id=rb.book_id JOIN book_metadata bm", []string{"SEARCH b USING INDEX sqlite_autoindex_books_1 (id=?)", "SEARCH bm USING INDEX sqlite_autoindex_book_metadata_1 (book_id=?)"}},
+		}
+	case "exclude-tags-genres":
+		return []perfPlanCheck{
+			{"WITH _cand(series_id)", []string{
+				"MATERIALIZE _cand",
+				"SEARCH sg USING COVERING INDEX sqlite_autoindex_series_genres_1 (series_id=?)|SEARCH sg USING COVERING INDEX idx_series_genres_genre (genre=? AND series_id=?)",
+				"SEARCH st USING COVERING INDEX sqlite_autoindex_series_tags_1 (series_id=?)|SEARCH st USING COVERING INDEX idx_series_tags_tag (tag=? AND series_id=?)",
+				"SEARCH sbt USING PRIMARY KEY (series_id=?)|SEARCH sbt USING COVERING INDEX idx_series_book_tags_nocase (tag=? AND series_id=?)",
+			}},
+		}
+	case "exclude-tags-genres-cjk":
+		return []perfPlanCheck{
+			{"WITH _cand(series_id)", []string{
+				"MATERIALIZE _cand",
+				"SEARCH sg USING COVERING INDEX sqlite_autoindex_series_genres_1 (series_id=?)",
+				"SEARCH st USING COVERING INDEX sqlite_autoindex_series_tags_1 (series_id=?)",
+				"SEARCH sbt USING PRIMARY KEY (series_id=?)",
+			}},
+		}
+	case "include-all-and-exclude":
+		return []perfPlanCheck{
+			{"WITH _cand(series_id)", []string{
+				"MATERIALIZE _cand",
+				"SCAN f VIRTUAL TABLE INDEX",
+				"SEARCH s USING INDEX sqlite_autoindex_series_1 (id=?)",
+				"SEARCH sg USING COVERING INDEX sqlite_autoindex_series_genres_1 (series_id=?)|SEARCH sg USING COVERING INDEX idx_series_genres_genre (genre=? AND series_id=?)",
+				"SEARCH st USING COVERING INDEX sqlite_autoindex_series_tags_1 (series_id=?)|SEARCH st USING COVERING INDEX idx_series_tags_tag (tag=? AND series_id=?)",
+				"SEARCH sbt USING PRIMARY KEY (series_id=?)|SEARCH sbt USING COVERING INDEX idx_series_book_tags_nocase (tag=? AND series_id=?)",
+			}},
+		}
+	case "exclude-nsfw-tag":
+		return []perfPlanCheck{
+			{"WITH _cand(series_id)", []string{
+				"MATERIALIZE _cand",
+				"SEARCH sm_age USING INDEX sqlite_autoindex_series_metadata_1 (series_id=?)",
+				"SCAN bm_nsfw USING COVERING INDEX idx_book_metadata_nsfw",
+				"SEARCH b_nsfw USING INDEX sqlite_autoindex_books_1 (id=?)",
+			}},
+		}
+	case "bookshelf-tags-top20-global":
+		return []perfPlanCheck{
+			{"SELECT s.id FROM series s WHERE s.library_id IN", []string{"SEARCH s USING COVERING INDEX"}},
+			{"FROM series_metadata sm INDEXED BY idx_series_metadata_nsfw_series", []string{"SEARCH sm USING COVERING INDEX idx_series_metadata_nsfw_series (is_nsfw=?)"}},
+			{"FROM series_book_tags t INDEXED BY idx_series_book_tags_nocase", []string{"SEARCH t USING COVERING INDEX idx_series_book_tags_nocase (tag>?)"}},
+			{"FROM series_tags t INDEXED BY idx_series_tags_tag", []string{"SEARCH t USING COVERING INDEX idx_series_tags_tag (tag>?)"}},
+			{"FROM series_genres t INDEXED BY idx_series_genres_genre", []string{"SEARCH t USING COVERING INDEX idx_series_genres_genre (genre>?)"}},
+		}
+	case "bookshelf-tags-top20-single-lib":
+		return []perfPlanCheck{
+			{"FROM series s CROSS JOIN series_tags t", []string{"SEARCH s USING COVERING INDEX", "(library_id=?)", "SEARCH t USING COVERING INDEX sqlite_autoindex_series_tags_1 (series_id=?)|SEARCH t USING INDEX sqlite_autoindex_series_tags_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_book_tags t", []string{"SEARCH s USING COVERING INDEX", "(library_id=?)", "SEARCH t USING PRIMARY KEY (series_id=?)|SEARCH t USING COVERING INDEX sqlite_autoindex_series_book_tags_1 (series_id=?)"}},
+			{"FROM series s CROSS JOIN series_genres t", []string{"SEARCH s USING COVERING INDEX", "(library_id=?)", "SEARCH t USING COVERING INDEX sqlite_autoindex_series_genres_1 (series_id=?)|SEARCH t USING INDEX sqlite_autoindex_series_genres_1 (series_id=?)"}},
+		}
 	default:
 		return []perfPlanCheck{{" LIMIT ? OFFSET ?", []string{"(library_id=?)"}}}
 	}
@@ -1067,6 +1250,17 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 		strings.Contains(query, "LIMIT ? OFFSET ?") && strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") {
 		fail("book date-index pagination must avoid TEMP B-TREE FOR ORDER BY")
 	}
+	if name == "taxonomy-global" && strings.Contains(query, "GROUP BY") && strings.Contains(plan, "TEMP B-TREE") {
+		fail("global taxonomy early-stop query must avoid TEMP B-TREE")
+	}
+	if (name == "bookshelf-tags-top20-global" || name == "bookshelf-tags-top20-single-lib") &&
+		!strings.Contains(query, "FROM libraries l") && strings.Contains(plan, "TEMP B-TREE") {
+		fail("bookshelf taxonomy aggregation must avoid TEMP B-TREE")
+	}
+	if (name == "exclude-tags-genres" || name == "exclude-tags-genres-cjk") &&
+		(strings.Contains(plan, "TEMP B-TREE FOR DISTINCT") || strings.Contains(plan, "TEMP B-TREE FOR GROUP BY") || strings.Contains(plan, "COMPOUND SUBQUERIES")) {
+		fail("exclude tags/genres must use correlated NOT EXISTS covering index probes without TEMP B-TREE materialization")
+	}
 
 	if strings.Contains(query, "CROSS JOIN zip_indexes z") {
 		remaining := plan
@@ -1117,8 +1311,8 @@ func perfCheckPlanShape(t *testing.T, name string, stmt perfPlanStatement, query
 		}
 		if strings.Contains(query, "series_search_fts MATCH") {
 			ftsTerms := 1
-			if name == "fts" || name == "fts-offset" {
-				ftsTerms = 2 // One seek per term of "Silver Meridian".
+			if name == "fts" || name == "fts-offset" || name == "include-all-and-exclude" {
+				ftsTerms = 2 // One seek per term of "Silver Meridian" or per IncludeAllTags item.
 			}
 			if strings.Count(plan, "SCAN f VIRTUAL TABLE INDEX") != ftsTerms ||
 				!strings.Contains(query, "_total LEFT JOIN _page p") ||

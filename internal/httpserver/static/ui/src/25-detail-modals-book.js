@@ -45,19 +45,21 @@
     const extDefaultHint = '支持输入作品关键词、外部条目 ID 或规范链接（将查询本地离线索引并自动应用关联标签词典）。';
     openModal({
       title: `元数据匹配 / 绑定 · ${detail.originalName}`,
+      anchored: true,
+      stable: true,
       subheadHTML: `
-        <div id="bgm-source-switcher-wrap" class="extmeta-source-switcher" style="display:none">
-          <label for="bgm-source-select" style="font-size:12.5px;font-weight:600;color:var(--text-secondary);flex-shrink:0">数据源：</label>
-          <select id="bgm-source-select">
-            <option value="bangumi" selected>Bangumi（内置在线 + 离线索引）</option>
-          </select>
-        </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
           <input type="text" id="bgm-search-q" value="${esc(initialSearchQuery)}" placeholder="输入漫画标题关键词、Bangumi 条目 ID 或 bgm.tv 链接" style="flex:1 1 200px;min-width:0;height:36px;padding:0 11px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
           <button type="button" class="btn btn-primary" id="bgm-search-btn">搜索候选</button>
           <button type="button" class="btn" id="bgm-auto-btn">自动清洗匹配</button>
           ${rawMeta.bgmSubjectId ? `<button type="button" class="btn" id="bgm-clear-btn">解除绑定 (#${rawMeta.bgmSubjectId})</button>` : ''}
           ${hasExtBind ? `<button type="button" class="btn" id="extmeta-clear-btn">解除扩展源绑定</button>` : ''}
+        </div>
+        <div id="bgm-source-switcher-wrap" class="extmeta-source-switcher" style="display:none">
+          <label for="bgm-source-select" style="font-size:12.5px;font-weight:600;color:var(--text-secondary);flex-shrink:0">数据源：</label>
+          <select id="bgm-source-select">
+            <option value="bangumi" selected>Bangumi（内置在线 + 离线索引）</option>
+          </select>
         </div>
         <div id="bgm-parsed-hint" class="bgm-parsed-hint">${defaultHint}</div>
       `,
@@ -77,6 +79,7 @@
         let activeSource = 'bangumi';
         let userPickedSource = false;
         let userTriggeredSearch = false;
+        let userEditedSearch = false;
         const autoBtn = document.getElementById('bgm-auto-btn');
         const clearBtn = document.getElementById('bgm-clear-btn');
         const clearExtBtn = document.getElementById('extmeta-clear-btn');
@@ -399,12 +402,17 @@
             return doSearch(searchInput.value.trim());
           };
         }
-        searchInput.addEventListener('keydown', (e) => {
-          if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
-          e.preventDefault();
-          userTriggeredSearch = true;
-          doSearch(searchInput.value.trim());
-        });
+        if (searchInput && typeof searchInput.addEventListener === 'function') {
+          searchInput.addEventListener('input', () => {
+            userEditedSearch = true;
+          });
+          searchInput.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            userTriggeredSearch = true;
+            doSearch(searchInput.value.trim());
+          });
+        }
         if (autoBtn) {
           autoBtn.onclick = async () => {
             if (mutating || activeSource !== 'bangumi') return;
@@ -512,8 +520,14 @@
             .catch(() => ({}))
             .then((ov) => {
               if (!box.isConnected || openRouteSeq !== routeSeq) return;
-              populateExternalSources(ov, !userPickedSource && !userTriggeredSearch && !hasSavedAmbiguous);
-              if (!hasSavedAmbiguous && !userTriggeredSearch && !mutating) runInitialSearch();
+              // Preserve in-progress search box edits when async overview metadata resolves. INVARIANT(§6.1)
+              populateExternalSources(ov, !userPickedSource && !userTriggeredSearch && !userEditedSearch && !hasSavedAmbiguous);
+              if (!hasSavedAmbiguous && !userTriggeredSearch && !userEditedSearch && !mutating) {
+                runInitialSearch();
+              } else if (userEditedSearch && !hasSavedAmbiguous && !userTriggeredSearch && !mutating && searchID === 0) {
+                syncSourceUI();
+                box.innerHTML = '<div class="empty-box">已修改关键词，请按回车或点击「搜索候选」开始检索。</div>';
+              }
             });
         }
       },
@@ -1361,6 +1375,8 @@
     openModal({
       title: '选择 Bangumi 单卷',
       maxWidth: '620px',
+      anchored: true,
+      stable: true,
       bodyHTML: `
         <div class="field" id="bkb-filter-field">
           <label for="bkb-filter">筛选关联书籍</label>

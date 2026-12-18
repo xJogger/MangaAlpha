@@ -10,14 +10,16 @@
 - **守卫单测**：`TestInvariantReadOnlyEndpointsNeverBumpShelfCatalog`（`internal/httpserver/invariants_gate_test.go`）、`TestPublicBangumiCoverSkipsDBWriteSharesFlightAndUsesPublicFetcher`（`internal/thumbnail/pillar1_test.go`）。
 
 ### 1.2 元数据触发器列白名单严禁混入内部缓存路径或纯详情字段
-- **契约红线**：`shelfSeriesMetadataColumns` 与 `shelfBookMetadataColumns`（`internal/database/shelf_cache.go`）仅包含直接影响书架卡片排序、筛选、分组或 NSFW 可见性的列，严禁将 `bgm_cover_path`、`ext_cover_path`、纯详情简介或整行无条件触发混入白名单。
-- **易踩坑与破坏面**：后台封面下载或详情补齐持续撞击 `shelf_revision.catalog`，使书架缓存命中率归零。
-- **守卫单测**：`TestShelfRevisionNarrowedTriggers`（`internal/database/shelf_cache_test.go`）。
+- **契约红线**：`shelfSeriesMetadataColumns` 与 `shelfBookMetadataColumns`（`internal/database/shelf_cache.go`）仅包含直接影响书架卡片排序、筛选、分组或 NSFW 可见性的列，严禁将 `bgm_cover_path`、`ext_cover_path`、纯详情简介或整行无条件触发混入白名单；`fk115_shelf_series_update` 与 `fk115_shelf_books_update` 必须显式指定 `AFTER UPDATE OF ...` 列清单（`books` 追踪 `content_updated_at`/`sort_created_at`/`sort_modified_at` 与 `number_sort`/`number_sort_override`，排除 `short_id`、`seen_scan_id`、`size`、`updated_at` 及 `epub_*`；`series` 排除 `short_id` 与 `seen_scan_id`），确保回填 `short_id` 产生 `+0` `shelf_revision.catalog` 与 `+0` `search_fts_dirty`。
+- **易踩坑与破坏面**：后台封面下载、详情补齐或短 ID 回填持续撞击 `shelf_revision.catalog`，使书架缓存命中率归零或误触发 FTS 脏队；在 `AFTER UPDATE OF` 中直接写虚拟生成列 `effective_number_sort` 会令 SQLite 建触发器失败。
+- **守卫单测**：`TestShelfRevisionNarrowedTriggers`（`internal/database/shelf_cache_test.go`）、`TestShortIDBackfillZeroCatalogAndFTSDirtyDelta`（`internal/database/startup_upgrade_test.go`）。
 
 ### 1.3 单用户可见性与隐藏库隔离必须走 `VisibilityCacheKey`
-- **契约红线**：单用户切换 `show_nsfw`、书库白名单或管理员隐藏书库后，缓存分区由 `Store.VisibilityCacheKey(ctx)` 隔离；严禁通过更新 `users.show_nsfw` 触发全局 `shelf_revision` 递增或在缓存键中省略 `VisibilityCacheKey`。
-- **易踩坑与破坏面**：单用户切换 NSFW 视图会震荡全服热缓存；省略 `VisibilityCacheKey` 会导致跨账号 NSFW 或未授权书库内容串读。
-- **守卫单测**：`TestUserShowNSFWShelfRevisionMigration`、`TestGroupedShelfVisibilityAndSingleLibraryCounts`（`internal/database/shelf_cache_test.go`）。
+- **契约红线**：
+  - 单用户切换 `show_nsfw`、书库白名单或管理员隐藏书库后，缓存分区由 `Store.VisibilityCacheKey(ctx)` 隔离；严禁通过更新 `users.show_nsfw` 触发全局 `shelf_revision` 递增或在缓存键中省略 `VisibilityCacheKey`。钉住的分类筛选项缓存键（`taxonomy:tag`、`taxonomy:book_tag`、`taxonomy:genre`、`taxonomy:publisher`、`taxonomy:authors` 及全库默认热门聚合键 `taxonomy:bookshelf_tags|`、`taxonomy:bookshelf_genres|`）免受普通翻页淘汰，但同样严格按 `VisibilityCacheKey`（及显式库/NSFW 模式）分区隔离，且全局聚合必须复用 `enabledLibraryIDs` 自动剔除联合库物理成员以防双倍计数。
+  - **视图级 `?nsfw=` 双层 Fail-Closed 与 `exclude_tag=nsfw` 强语义**：HTTP 层（`parseBookshelfNSFWQuery`）与数据库层（`resolveSeriesNSFWPolicy`，覆盖 `SeriesPage`、`CollectionSeriesPage`、`BookshelfTagStats`、`BookshelfGenreStats`）双重校验 `ShowNSFW(ctx)`，无权或 `show_nsfw=false` 时 `?nsfw=only|true` 零 SQL 返空、`?nsfw=all` 强制钳制排除 NSFW，且绝不改写 `users.show_nsfw`；只要 `ExcludeTags`/`ExcludeGenres` 含忽略大小写的 `"nsfw"`，强制一并隐藏 `sm.is_nsfw=1`、`sm.age_rating>=18` 与单册 `bm.bgm_is_nsfw=1`（与 `nsfw=only` 互斥返空）。
+- **易踩坑与破坏面**：单用户切换 NSFW 视图会震荡全服热缓存；省略 `VisibilityCacheKey`、漏检 DB 层 fail-closed 或全局标签聚合混入联合库物理源，会导致跨账号 NSFW/未授权书库串读或联合库标签双倍计数。
+- **守卫单测**：`TestUserShowNSFWShelfRevisionMigration`、`TestGroupedShelfVisibilityAndSingleLibraryCounts`（`internal/database/shelf_cache_test.go`）、`TestSeriesQueryIncludeAllExcludeAndNSFWBoundaries`、`TestBookshelfTaxonomyStatsUnionDedupCasingAndPinnedCache`（`internal/database/bookshelf_filter_test.go`）、`TestBookshelfFiltersExcludeNSFWAndTop20TagsEndpoints`（`internal/httpserver/bookshelf_filter_test.go`）、`TestThirdPartyClientTaxonomyAndBookTagsContracts`（`internal/httpserver/third_party_client_contract_test.go`）。
 
 ### 1.4 触发器演进须全句比对 `sqlite_master` 自动修复
 - **契约红线**：`createShelfRevisions` 必须比对 `sqlite_master.sql` 完整 SQL 文本判定触发器漂移并自动 `DROP + CREATE`（禁仅用 `CREATE TRIGGER IF NOT EXISTS`），同时 `loadShelfCached` 须防范空洞取消引发的丢弃雪崩。
@@ -31,7 +33,7 @@
 ### 3.1 封面 URL 唯一入口、禁止 `_r=` 污染与 `Set-Cookie` / `showNSFW` 缓存收紧
 - **契约红线**：
   - 网页 SPA 所有封面统一经 `coverThumbURL(type, id, ver)` 生成 `?u=<uid>&v=<ver>&defer=1&placeholder=1`（覆盖 `series|books|collections|readlists`），电纸书壳经 `coverFrame` 生成 `?defer=1&placeholder=0&u=...&v=...`；严禁模板手拼裸 `/api/v1/.../thumbnail` 或在重试时追加 `_r=` 随机数污染缓存键。
-  - 服务端合规真实封面默认返回 `24h` 私有强缓存 + `ETag`（无封面占位图保持 `private, no-store`，详见 05 §5.14）；**响应若携带 `Set-Cookie`（如滑动续期）必须强制降级为 `Cache-Control: private, no-store`**（严禁与 `max-age` 并存）；**`showNSFW == true` 视图下的封面严禁下发 24h `max-age`**，必须维持 `private, no-cache` + `ETag` 每次重验证。
+  - 服务端合规真实封面默认返回 `24h` 私有强缓存 + `ETag`（无封面占位图保持 `private, no-store`，详见 05 §5.14）；**响应若携带 `Set-Cookie`（如滑动续期）必须强制降级为 `Cache-Control: private, no-store`**（严禁与 `max-age` 并存），因此 `authMiddleware` 在 Basic 鉴权成功后的自动会话复用严格校验 `!isKomgaMediaPath(p)`，绝不对封面/页图/流下载路径下发 `Set-Cookie`；**`showNSFW == true` 视图下的封面严禁下发 24h `max-age`**，必须维持 `private, no-cache` + `ETag` 每次重验证。
 - **易踩坑与破坏面**：绕过 `coverThumbURL`、`handleCoverEvent` 漏 `collections|readlists` 或加 `_r=` 会导致 `503` 不重试裂图与缓存永久击穿；带 `Set-Cookie` 配 `max-age` 或对 NSFW 封面给 24h 强缓存会在撤权/关闭 NSFW 后残留受限敏感封面缓存。
 - **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`scripts/eink-ui.test.cjs`、`TestW2ACoverCache24HAndUnifiedWriteKomgaCover`（`internal/httpserver/v40_w2a_test.go`）、`TestV452Wave1BHardeningContracts`（`internal/httpserver/third_party_client_contract_test.go`）。
 

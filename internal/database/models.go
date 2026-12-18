@@ -153,34 +153,42 @@ type WebDAVAccountSecret struct {
 }
 
 type UnionLayer struct {
-	UnionLibraryID    string `json:"unionLibraryId"`
-	MemberLibraryID   string `json:"memberLibraryId"`
-	MemberLibraryName string `json:"memberLibraryName"`
-	ProviderType      string `json:"providerType"`
-	WebDAVAccountName string `json:"webdavAccountName,omitempty"`
-	Priority          int    `json:"priority"`
+	UnionLibraryID       string `json:"unionLibraryId"`
+	UnionLibraryShortID  string `json:"-"`
+	MemberLibraryID      string `json:"memberLibraryId"`
+	MemberLibraryShortID string `json:"-"`
+	MemberLibraryName    string `json:"memberLibraryName"`
+	ProviderType         string `json:"providerType"`
+	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
+	Priority             int    `json:"priority"`
 }
 
 type UnionSeriesSource struct {
-	UnionSeriesID     string `json:"unionSeriesId"`
-	Priority          int    `json:"priority"`
-	SourceSeriesID    string `json:"sourceSeriesId"`
-	SourceLibraryID   string `json:"sourceLibraryId"`
-	SourceLibraryName string `json:"sourceLibraryName"`
-	ProviderType      string `json:"providerType"`
-	WebDAVAccountName string `json:"webdavAccountName,omitempty"`
+	UnionSeriesID        string `json:"unionSeriesId"`
+	UnionSeriesShortID   string `json:"-"`
+	Priority             int    `json:"priority"`
+	SourceSeriesID       string `json:"sourceSeriesId"`
+	SourceSeriesShortID  string `json:"-"`
+	SourceLibraryID      string `json:"sourceLibraryId"`
+	SourceLibraryShortID string `json:"-"`
+	SourceLibraryName    string `json:"sourceLibraryName"`
+	ProviderType         string `json:"providerType"`
+	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
 }
 
 type UnionBookSource struct {
-	UnionBookID       string `json:"unionBookId"`
-	Priority          int    `json:"priority"`
-	SourceBookID      string `json:"sourceBookId"`
-	SourceLibraryID   string `json:"sourceLibraryId"`
-	SourceLibraryName string `json:"sourceLibraryName"`
-	ProviderType      string `json:"providerType"`
-	WebDAVAccountName string `json:"webdavAccountName,omitempty"`
-	SourceSize        int64  `json:"sourceSize"`
-	Active            bool   `json:"active"`
+	UnionBookID          string `json:"unionBookId"`
+	UnionBookShortID     string `json:"-"`
+	Priority             int    `json:"priority"`
+	SourceBookID         string `json:"sourceBookId"`
+	SourceBookShortID    string `json:"-"`
+	SourceLibraryID      string `json:"sourceLibraryId"`
+	SourceLibraryShortID string `json:"-"`
+	SourceLibraryName    string `json:"sourceLibraryName"`
+	ProviderType         string `json:"providerType"`
+	WebDAVAccountName    string `json:"webdavAccountName,omitempty"`
+	SourceSize           int64  `json:"sourceSize"`
+	Active               bool   `json:"active"`
 }
 
 type UnionRefreshStats struct {
@@ -201,6 +209,7 @@ type LibrarySummary = Library
 
 type Library struct {
 	ID                        string       `json:"id"`
+	ShortID                   string       `json:"-"`
 	Name                      string       `json:"name"`
 	ProviderType              string       `json:"providerType"`
 	RootCID                   string       `json:"rootCid"`
@@ -227,6 +236,13 @@ type Library struct {
 	MetadataChainNeedsRematch bool         `json:"metadataChainNeedsRematch"`
 }
 
+func (l Library) PublicID() string {
+	if l.ShortID != "" {
+		return l.ShortID
+	}
+	return l.ID
+}
+
 func (l Library) EffectiveProvider() string {
 	switch l.ProviderType {
 	case ProviderLocal, ProviderWebDAV, ProviderUnion:
@@ -238,6 +254,7 @@ func (l Library) EffectiveProvider() string {
 
 type Series struct {
 	ID              string
+	ShortID         string
 	LibraryID       string
 	CID             string
 	Name            string
@@ -248,6 +265,13 @@ type Series struct {
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	BooksCount      int
+}
+
+func (s Series) PublicID() string {
+	if s.ShortID != "" {
+		return s.ShortID
+	}
+	return s.ID
 }
 
 func (s Series) EffectiveOneShot() bool {
@@ -369,6 +393,7 @@ type BangumiScrapeRun struct {
 
 type Book struct {
 	ID                string
+	ShortID           string
 	SeriesID          string
 	LibraryID         string
 	FileID            string
@@ -387,6 +412,13 @@ type Book struct {
 	EPUBLayout        string
 	EPUBLayoutVersion string
 	ReadingDirHint    string
+}
+
+func (b Book) PublicID() string {
+	if b.ShortID != "" {
+		return b.ShortID
+	}
+	return b.ID
 }
 
 type SeriesReadProgress struct {
@@ -411,6 +443,7 @@ type BookReadProgress struct {
 type Collection struct {
 	KoboSync  bool      `json:"koboSync"`
 	ID        string    `json:"id"`
+	ShortID   string    `json:"-"`
 	Name      string    `json:"name"`
 	Ordered   bool      `json:"ordered"`
 	SeriesIDs []string  `json:"seriesIds"`
@@ -419,9 +452,17 @@ type Collection struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+func (c Collection) PublicID() string {
+	if c.ShortID != "" {
+		return c.ShortID
+	}
+	return c.ID
+}
+
 type ReadList struct {
 	KoboSync  bool      `json:"koboSync"`
 	ID        string    `json:"id"`
+	ShortID   string    `json:"-"`
 	Name      string    `json:"name"`
 	Summary   string    `json:"summary"`
 	Ordered   bool      `json:"ordered"`
@@ -429,6 +470,13 @@ type ReadList struct {
 	Filtered  bool      `json:"filtered"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func (r ReadList) PublicID() string {
+	if r.ShortID != "" {
+		return r.ShortID
+	}
+	return r.ID
 }
 
 type BookPageProgress struct {

@@ -167,12 +167,13 @@ func TestSeriesBooksMetadataRegroupAndScanDeletion(t *testing.T) {
 	if _, _, err := store.UpdatePhysicalLibrary(ctx, "lib", nil, nil, &oneShot, nil); err != nil {
 		t.Fatal(err)
 	}
-	requireSeriesBooksMetadata(t, store, original, SeriesBooksMetadata{Summary: "One", SummaryNumber: "1", Tags: []string{"One", "Two"}})
+	recreatedSeriesID := mustSeriesIDByCID(t, store, "lib", "parent")
+	requireSeriesBooksMetadata(t, store, recreatedSeriesID, SeriesBooksMetadata{Summary: "One", SummaryNumber: "1", Tags: []string{"One", "Two"}})
 
 	r1aExec(t, store, "INSERT INTO scan_runs(id,library_id,trigger_type,status,created_at) VALUES('next','lib','manual','running','time')")
 	r1aExec(t, store, `
 INSERT INTO scan_series_staging(run_id,id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at)
-SELECT 'next',id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at FROM series WHERE id=?`, original)
+SELECT 'next',id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at FROM series WHERE id=?`, recreatedSeriesID)
 	r1aExec(t, store, `
 INSERT INTO scan_books_staging(run_id,id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
  file_created_at,file_modified_at,number_sort,created_at,updated_at)
@@ -181,9 +182,9 @@ SELECT 'next',id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha
 	if err := store.CommitLibraryScan(ctx, "lib", "next"); err != nil {
 		t.Fatal(err)
 	}
-	requireSeriesBooksMetadata(t, store, original, SeriesBooksMetadata{Summary: "Two", SummaryNumber: "1", Tags: []string{"Two"}})
+	requireSeriesBooksMetadata(t, store, recreatedSeriesID, SeriesBooksMetadata{Summary: "Two", SummaryNumber: "1", Tags: []string{"Two"}})
 	r1aExec(t, store, "DELETE FROM books WHERE id=?", books[1])
-	requireSeriesBooksMetadata(t, store, original, SeriesBooksMetadata{})
+	requireSeriesBooksMetadata(t, store, recreatedSeriesID, SeriesBooksMetadata{})
 }
 
 // dropSeriesBooksMetadataFixture restores the catalog shape before v3.6.
@@ -450,6 +451,8 @@ func TestSeriesBooksMetadataUnionRegroupUpdatesAggregates(t *testing.T) {
 	for _, sid := range splitSeriesIDs {
 		requireSeriesBooksMetadata(t, store, sid, SeriesBooksMetadata{})
 	}
+	workSeriesID = mustSeriesIDByCID(t, store, union.ID, "Work")
+	shortSeriesID = mustSeriesIDByCID(t, store, union.ID, "Short")
 	requireSeriesBooksMetadata(t, store, workSeriesID, SeriesBooksMetadata{
 		Summary: "One", SummaryNumber: "1", Tags: []string{"TagOne", "TagTwo"},
 	})

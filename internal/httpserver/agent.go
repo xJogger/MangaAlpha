@@ -216,7 +216,7 @@ func (s *Server) agentListLibraries(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(items))
 	for _, lib := range items {
 		out = append(out, map[string]any{
-			"id":                  lib.ID,
+			"id":                  lib.PublicID(),
 			"name":                lib.Name,
 			"providerType":        lib.EffectiveProvider(),
 			"rootCid":             lib.RootCID,
@@ -266,7 +266,16 @@ func (s *Server) agentPatchLibrary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) agentScanLibrary(w http.ResponseWriter, r *http.Request) {
 	libraryID := strings.TrimSpace(chi.URLParam(r, "libraryID"))
-	run, err := s.scanner.StartLibrary(r.Context(), libraryID, "agent")
+	resolved, err := s.store.ResolveLibraryID(r.Context(), libraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	run, err := s.scanner.StartLibrary(r.Context(), resolved, "agent")
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
@@ -275,7 +284,7 @@ func (s *Server) agentScanLibrary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "SCAN_START_FAILED", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, run)
+	writeJSON(w, http.StatusAccepted, s.publicScanRun(r.Context(), run))
 }
 
 func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
@@ -304,8 +313,21 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 	if searchTerm == "" {
 		searchTerm = strings.TrimSpace(q.Get("q"))
 	}
-	items, total, err := s.store.SeriesPage(adminCatalogContext(r.Context()), database.SeriesQuery{
-		LibraryIDs:    listQuery(r, "library_id"),
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	queryCtx := adminCatalogContext(r.Context())
+	if sc, ok := database.UserScopeFromContext(queryCtx); ok && sc.IsAdmin {
+		// Agent endpoints are strictly admin-only (requireAdmin) and intentionally allow
+		// inspecting/curating NSFW items via explicit ?nsfw=all|only even when UI show_nsfw=false.
+		sc.AllowNSFW = true
+		sc.ShowNSFW = true
+		queryCtx = database.WithUserScope(queryCtx, sc)
+	}
+	items, total, err := s.store.SeriesPage(queryCtx, database.SeriesQuery{
+		LibraryIDs:    libIDs,
 		Search:        searchTerm,
 		Publishers:    listQuery(r, "publisher"),
 		Genres:        listQuery(r, "genre"),
@@ -328,6 +350,7 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	compact := make([]map[string]any, 0, len(items))
 	for _, item := range items {
 		meta := metaMap[item.ID]
@@ -340,8 +363,8 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 			scrapeSt = database.ScrapeStatusNone
 		}
 		compact = append(compact, map[string]any{
-			"id":               item.ID,
-			"libraryId":        item.LibraryID,
+			"id":               item.PublicID(),
+			"libraryId":        publicIDOr(libMap, item.LibraryID),
 			"folderName":       item.Name,
 			"relativePath":     item.RelativePath,
 			"title":            title,
@@ -395,23 +418,28 @@ func (s *Server) agentGetSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta = sanitizeAgentSeriesMetadata(meta)
+	meta.SeriesID = series.PublicID()
 	progress, _ := s.store.SeriesReadProgress(ctx, series.ID)
 	var books []map[string]any
 	bRows, qErr := s.store.DB().QueryContext(ctx, `
-SELECT b.id,b.name,b.size,b.number_sort,coalesce(z.page_count,0)
+SELECT b.id,b.short_id,b.name,b.size,b.number_sort,coalesce(z.page_count,0)
 FROM books b
 LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id
 WHERE b.series_id=?
 ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 	if qErr == nil {
 		for bRows.Next() {
-			var id, name string
+			var id, shortID, name string
 			var sz int64
 			var num float64
 			var pages int
-			if bRows.Scan(&id, &name, &sz, &num, &pages) == nil {
+			if bRows.Scan(&id, &shortID, &name, &sz, &num, &pages) == nil {
+				pubBookID := shortID
+				if pubBookID == "" {
+					pubBookID = id
+				}
 				books = append(books, map[string]any{
-					"id": id, "name": name, "size": sz, "numberSort": num, "pageCount": pages,
+					"id": pubBookID, "name": name, "size": sz, "numberSort": num, "pageCount": pages,
 				})
 			}
 		}
@@ -421,9 +449,13 @@ ORDER BY b.number_sort ASC,b.name COLLATE NOCASE ASC,b.id ASC`, series.ID)
 		books = []map[string]any{}
 	}
 	bindings := s.agentSeriesSourceBindings(ctx, series.ID)
+	pubLibID := lib.PublicID()
+	if pubLibID == "" {
+		pubLibID = s.publicLibraryID(ctx, series.LibraryID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id":               series.ID,
-		"libraryId":        series.LibraryID,
+		"id":               series.PublicID(),
+		"libraryId":        pubLibID,
 		"libraryName":      lib.Name,
 		"libraryHidden":    !lib.Enabled,
 		"folderName":       series.Name,
@@ -521,12 +553,13 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		pubSID := series.PublicID()
 		switch action {
 		case "bind_bangumi":
 			if s.bangumi == nil || op.SubjectID <= 0 {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "positive subjectId is required",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "positive subjectId is required",
 				})
 				continue
 			}
@@ -534,20 +567,20 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if bErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": bErr.Error(),
+					"seriesId": pubSID, "action": action, "ok": false, "error": bErr.Error(),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true,
+				"seriesId": pubSID, "action": action, "ok": true,
 				"title": meta.Title, "bgmSubjectId": meta.BgmSubjectID, "isNsfw": meta.IsNSFW,
 			})
 		case "auto_scrape":
 			if s.bangumi == nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "bangumi service unavailable",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "bangumi service unavailable",
 				})
 				continue
 			}
@@ -555,13 +588,13 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if aErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": aErr.Error(),
+					"seriesId": pubSID, "action": action, "ok": false, "error": aErr.Error(),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true, "matched": matched,
+				"seriesId": pubSID, "action": action, "ok": true, "matched": matched,
 				"title": meta.Title, "bgmSubjectId": meta.BgmSubjectID, "isNsfw": meta.IsNSFW,
 			})
 		case "clear_bangumi":
@@ -569,13 +602,13 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if cErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": cErr.Error(),
+					"seriesId": pubSID, "action": action, "ok": false, "error": cErr.Error(),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true, "title": meta.Title,
+				"seriesId": pubSID, "action": action, "ok": true, "title": meta.Title,
 			})
 		case "bind_extmeta":
 			sourceID := strings.TrimSpace(op.SourceID)
@@ -583,14 +616,14 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if s.metadata == nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "metadata service unavailable",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "metadata service unavailable",
 				})
 				continue
 			}
 			if sourceID == "" || entryID == "" {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "sourceId and entryId are required",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "sourceId and entryId are required",
 				})
 				continue
 			}
@@ -598,13 +631,13 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if bErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(bErr),
+					"seriesId": pubSID, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(bErr),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true,
+				"seriesId": pubSID, "action": action, "ok": true,
 				"title": meta.Title, "extSourceId": meta.ExtSourceID, "extEntryId": meta.ExtEntryID,
 				"bgmSubjectId": meta.BgmSubjectID, "matchOrigin": meta.MatchOrigin, "isNsfw": meta.IsNSFW,
 			})
@@ -612,7 +645,7 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if s.metadata == nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "metadata service unavailable",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "metadata service unavailable",
 				})
 				continue
 			}
@@ -620,13 +653,13 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if cErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(cErr),
+					"seriesId": pubSID, "action": action, "ok": false, "error": sanitizeAgentMetadataBatchError(cErr),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true,
+				"seriesId": pubSID, "action": action, "ok": true,
 				"title": meta.Title, "extSourceId": meta.ExtSourceID, "extEntryId": meta.ExtEntryID,
 				"matchOrigin": meta.MatchOrigin,
 			})
@@ -634,7 +667,7 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if op.Patch == nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": "patch object is required",
+					"seriesId": pubSID, "action": action, "ok": false, "error": "patch object is required",
 				})
 				continue
 			}
@@ -642,19 +675,19 @@ func (s *Server) agentBatchSeries(w http.ResponseWriter, r *http.Request) {
 			if pErr != nil {
 				failed++
 				results = append(results, map[string]any{
-					"seriesId": sid, "action": action, "ok": false, "error": pErr.Error(),
+					"seriesId": pubSID, "action": action, "ok": false, "error": pErr.Error(),
 				})
 				continue
 			}
 			succeeded++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": true,
+				"seriesId": pubSID, "action": action, "ok": true,
 				"title": meta.Title, "isNsfw": meta.IsNSFW, "nsfwLock": meta.NSFWLock,
 			})
 		default:
 			failed++
 			results = append(results, map[string]any{
-				"seriesId": sid, "action": action, "ok": false,
+				"seriesId": pubSID, "action": action, "ok": false,
 				"error": "unsupported action (expected bind_bangumi, bind_extmeta, auto_scrape, clear_bangumi, clear_extmeta, or patch_metadata)",
 			})
 		}
@@ -691,12 +724,12 @@ func (s *Server) agentListJobs(w http.ResponseWriter, r *http.Request) {
 	coverRuns, _ := s.covers.Runs(ctx, limit)
 	maintRuns, _ := s.tasks.Runs(ctx, maintenance.ListFilter{Limit: limit})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"scans":           scans,
-		"bangumiRuns":     bgmRuns,
+		"scans":           s.publicScanRuns(ctx, scans),
+		"bangumiRuns":     s.publicBangumiRuns(ctx, bgmRuns),
 		"bangumiArchive":  arch,
-		"metadataRuns":    metadataRuns,
-		"coverRuns":       coverRuns,
-		"maintenanceRuns": maintRuns,
+		"metadataRuns":    s.publicExtMetaScrapeRuns(ctx, metadataRuns),
+		"coverRuns":       s.publicCoverRuns(ctx, coverRuns),
+		"maintenanceRuns": s.publicMaintenanceRuns(ctx, maintRuns),
 	})
 }
 

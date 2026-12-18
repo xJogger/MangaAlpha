@@ -160,8 +160,12 @@ func TestAgentIngestNotifyAutoMatchAndAdminLogs(t *testing.T) {
 	if receipt.IngestID == "" {
 		t.Fatalf("expected non-empty ingestId: %+v", receipt)
 	}
-	if receipt.LibraryID != "lib-nested" {
-		t.Fatalf("expected longest-prefix match lib-nested, got %q", receipt.LibraryID)
+	nestedPub, err := store.PublicLibraryID(ctx, "lib-nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.LibraryID != nestedPub {
+		t.Fatalf("expected longest-prefix match lib-nested (%q), got %q", nestedPub, receipt.LibraryID)
 	}
 
 	var status database.ExternalIngestLog

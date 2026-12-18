@@ -467,16 +467,24 @@ func TestAdminWatchListLibrariesIncludesWatchStatus(t *testing.T) {
 		byID[r.ID] = r
 	}
 
-	if st := byID["lib-w-active"].WatchStatus; st == nil || !st.Active || st.Degraded || st.Initializing || st.WatchCount != 42 || st.WatchLimit != 524288 {
+	pubOf := func(internalID string) string {
+		t.Helper()
+		pub, err := store.PublicLibraryID(ctx, internalID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pub
+	}
+	if st := byID[pubOf("lib-w-active")].WatchStatus; st == nil || !st.Active || st.Degraded || st.Initializing || st.WatchCount != 42 || st.WatchLimit != 524288 {
 		t.Fatalf("unexpected lib-w-active watchStatus: %+v", st)
 	}
-	if st := byID["lib-w-init"].WatchStatus; st == nil || !st.Initializing || st.Degraded || st.WatchCount != 7 {
+	if st := byID[pubOf("lib-w-init")].WatchStatus; st == nil || !st.Initializing || st.Degraded || st.WatchCount != 7 {
 		t.Fatalf("unexpected lib-w-init watchStatus: %+v", st)
 	}
-	if st := byID["lib-w-degraded"].WatchStatus; st == nil || !st.Degraded || !strings.Contains(st.LastError, "INOTIFY_ENOSPC") {
+	if st := byID[pubOf("lib-w-degraded")].WatchStatus; st == nil || !st.Degraded || !strings.Contains(st.LastError, "INOTIFY_ENOSPC") {
 		t.Fatalf("unexpected lib-w-degraded watchStatus: %+v", st)
 	}
-	if st := byID["lib-w-off"].WatchStatus; st != nil {
+	if st := byID[pubOf("lib-w-off")].WatchStatus; st != nil {
 		t.Fatalf("expected watchStatus omitted for unwatched library, got %+v", st)
 	}
 }

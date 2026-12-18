@@ -71,7 +71,219 @@ def seed(context, origin, root):
     return sid, volume_82["id"]
 
 
-def verify(context, origin, sid, bid, browser_name="chromium"):
+def verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid):
+    headers = {"Origin": origin, "X-FK115-UI": "1"}
+
+    def call(method, path, data=None):
+        result = context.request.fetch(path, method=method, headers=headers, data=data)
+        assert result.ok, f"{method} {path}: HTTP {result.status} {result.text()}"
+        return result.json() if result.status != 204 else None
+
+    # 1. Modal drag-select anti-dismiss, anchored top layout, and source switcher placement
+    page.goto(f"/series/{sid}")
+    expect(page.locator("#series-actions")).to_be_visible()
+    page.locator('#series-actions button.action-menu-trigger').click()
+    page.locator("#btn-open-bgm").click()
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+    assert page.locator("#modal-backdrop.modal-backdrop-anchored").count() == 1
+    assert page.locator(".modal-dialog.modal-dialog-stable").count() == 1
+    switcher_below_search = page.evaluate("""() => {
+        const q = document.getElementById('bgm-search-q');
+        const sw = document.getElementById('bgm-source-switcher-wrap');
+        return Boolean(q && sw && (q.compareDocumentPosition(sw) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }""")
+    assert switcher_below_search, "#bgm-source-switcher-wrap must appear after #bgm-search-q"
+
+    search_input = page.locator("#bgm-search-q")
+    search_input.fill("拖选测试词")
+    box = search_input.bounding_box()
+    assert box is not None
+    # Drag from inside input out onto the backdrop corner and release -> modal must stay open
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(8, 8, steps=6)
+    page.mouse.up()
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+    expect(search_input).to_have_value("拖选测试词")
+
+    # Clean click directly on blank backdrop closes modal
+    page.mouse.click(8, 8)
+    expect(page.locator("#modal-backdrop")).to_have_count(0)
+    print("PASS Modal drag-select anti-dismiss, anchored layout, and clean backdrop click verified")
+
+    # 2. Seed physical library + union library with 22+ tags (including rare Traditional tag & NSFW series)
+    call("PUT", "/admin/api/me/preferences", {"showNsfw": True})
+    union_phys_dir = root / "union_phys_comics"
+    for name in ("Series Alpha", "Series Beta", "Series RareTrad", "Series Mature"):
+        sdir = union_phys_dir / name
+        sdir.mkdir(parents=True)
+        (sdir / "Vol 01.cbz").write_bytes(b"directory-only fixture")
+
+    phys_lib = call("POST", "/api/agent/v1/libraries", {
+        "name": "Union Member Phys", "providerType": "local", "rootPath": str(union_phys_dir),
+    })
+    call("POST", f"/api/agent/v1/libraries/{phys_lib['id']}/scan")
+    deadline = time.monotonic() + 15
+    by_name = {}
+    while True:
+        res = call("GET", f"/api/v1/series?library_id={phys_lib['id']}&unpaged=true")
+        by_name = {item["name"]: item["id"] for item in res.get("content", [])}
+        if len(by_name) == 4:
+            break
+        assert time.monotonic() < deadline, f"physical library scan did not index 4 series: {by_name}"
+        time.sleep(0.05)
+
+    hot_tags = [f"热门{i:02d}" for i in range(1, 21)]
+    call("PATCH", f"/api/v1/series/{by_name['Series Alpha']}/metadata", {
+        "tags": hot_tags + ["通用标签"], "genres": ["科幻"], "isNsfw": False,
+    })
+    call("PATCH", f"/api/v1/series/{by_name['Series Beta']}/metadata", {
+        "tags": hot_tags + ["通用标签"], "genres": ["科幻"], "isNsfw": False,
+    })
+    call("PATCH", f"/api/v1/series/{by_name['Series RareTrad']}/metadata", {
+        "tags": ["冷門繁體標籤"], "genres": ["奇幻"], "isNsfw": False,
+    })
+    call("PATCH", f"/api/v1/series/{by_name['Series Mature']}/metadata", {
+        "tags": ["通用标签"], "genres": ["成人向"], "isNsfw": True,
+    })
+
+    union_lib = call("POST", "/admin/api/libraries", {
+        "name": "联合验收主库",
+        "providerType": "union",
+        "enabled": True,
+        "memberLibraryIds": [phys_lib["id"]],
+    })
+    union_id = (union_lib.get("library") or union_lib)["id"]
+    assert re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{13}", union_id), f"expected 13-char TSID, got {union_id}"
+
+    # 3. Verify Top 20 hot tags (zero 2x union double-count), rare Traditional search + exclude, reload persistence & #f-nsfw
+    page.goto("/libraries")
+    expect(page.locator("#library-cards")).to_contain_text("Series RareTrad")
+    expect(page.locator("#library-cards")).to_contain_text("Series Mature")
+    if page.locator("#filter-advanced-panel").is_hidden():
+        page.locator("#f-adv-toggle").click()
+    with page.expect_response(lambda res: urlsplit(res.url).path == "/admin/api/bookshelf/tags" and "q=" not in res.url) as top_tags_resp:
+        page.locator("#f-tag").click()
+    top_tags_payload = top_tags_resp.value.json()
+    assert len(top_tags_payload["items"]) == 20, top_tags_payload
+    assert top_tags_payload["truncated"] is True, top_tags_payload
+    assert top_tags_payload["totalUnique"] >= 22, top_tags_payload
+    common_item = next((it for it in top_tags_payload["items"] if it["name"] == "通用标签"), None)
+    assert common_item is not None and common_item["count"] == 3, (
+        f"union member library must not double-count tags (want 3, got {common_item})"
+    )
+    assert all(it["name"] != "冷門繁體標籤" for it in top_tags_payload["items"])
+
+    popover = page.locator('.tax-picker-popover[data-tax-picker="tags"]')
+    expect(popover).to_be_visible()
+    with page.expect_response(lambda res: urlsplit(res.url).path == "/admin/api/bookshelf/tags" and "q=" in res.url) as rare_resp:
+        popover.locator(".tax-picker-search").fill("冷门繁体")
+    rare_items = rare_resp.value.json()["items"]
+    assert any(it["name"] == "冷門繁體標籤" for it in rare_items), rare_items
+    rare_row = popover.locator('.tax-picker-item[data-tax-name="冷門繁體標籤"]')
+    expect(rare_row).to_be_visible()
+    rare_row.locator('button[data-tax-act="exclude"]').click()
+
+    expect(page.locator("#f-active .filter-chip-exclude")).to_contain_text("冷門繁體標籤")
+    expect(page.locator("#library-cards")).not_to_contain_text("Series RareTrad")
+    expect(page.locator("#library-cards")).to_contain_text("Series Alpha")
+    expect(page.locator("#library-cards")).to_contain_text("Series Mature")
+
+    page.reload()
+    expect(page.locator("#f-active .filter-chip-exclude")).to_contain_text("冷門繁體標籤")
+    expect(page.locator("#library-cards")).not_to_contain_text("Series RareTrad")
+    assert "exclude_tag=" in page.url
+
+    if page.locator("#filter-advanced-panel").is_hidden():
+        page.locator("#f-adv-toggle").click()
+    expect(page.locator("#f-nsfw")).to_be_visible()
+    page.locator("#f-nsfw").select_option("exclude")
+    expect(page.locator("#library-cards")).not_to_contain_text("Series Mature")
+    expect(page.locator("#library-cards")).to_contain_text("Series Alpha")
+    expect(page.locator('#f-active .filter-chip-exclude[data-filter-clear="nsfw"]')).to_contain_text("排除 NSFW")
+
+    auth_after = call("GET", "/admin/api/auth/status")
+    assert auth_after["showNsfw"] is True, "view-level #f-nsfw must never mutate user showNsfw preference"
+    print("PASS Union Top-20 tag dedup, Simplified->Traditional rare tag exclude, reload persistence, and view-level #f-nsfw verified")
+
+    # 4. Desktop right-click context menu on library pills (TSID sweep 200 OK, Escape stack, All-Libraries & no-delete)
+    page.goto("/libraries")
+    all_pill = page.locator(".lib-strip a.lib-pill").first
+    all_pill.click(button="right")
+    page.wait_for_timeout(120)
+    assert page.locator("#shelf-lib-context-menu").count() == 0, "All Libraries pill must not open context menu"
+
+    union_pill = page.locator(f'.lib-strip a.lib-pill[data-shelf-lib-id="{union_id}"]')
+    expect(union_pill).to_be_visible()
+    union_pill.click(button="right")
+    ctx_menu = page.locator("#shelf-lib-context-menu")
+    expect(ctx_menu).to_be_visible()
+    expect(ctx_menu).to_contain_text("一键全流程")
+    expect(ctx_menu).to_contain_text("重建联合书库")
+    assert "删除" not in ctx_menu.inner_text(), "1A forbids Delete in shelf context menu"
+
+    # Trigger Sweep from shelf context menu -> stays on /libraries and sends 13-char TSID with 2xx OK
+    ctx_menu.locator('button[data-shelf-ctx-act="sweep"]').click()
+    expect(page.locator("#sweep-start-btn")).to_be_visible()
+    with page.expect_response(lambda res: urlsplit(res.url).path == "/admin/api/libraries/sweep" and res.request.method == "POST") as sweep_resp:
+        page.locator("#sweep-start-btn").click()
+    assert sweep_resp.value.status in (200, 202), sweep_resp.value.status
+    sweep_req_body = sweep_resp.value.request.post_data_json
+    assert sweep_req_body["libraryIds"] == [union_id], sweep_req_body
+    sweep_res_body = sweep_resp.value.json()
+    assert sweep_res_body.get("started", 0) >= 1 or sweep_res_body.get("alreadyQueued", 0) >= 1, sweep_res_body
+    expect(page.locator("#modal-backdrop")).to_have_count(0)
+    assert urlsplit(page.url).path.startswith("/libraries"), f"sweep from shelf must remain on /libraries, got {page.url}"
+
+    # Verify Escape stack: confirmModal -> openModal (2 Escapes unwind strictly one layer at a time)
+    union_pill.click(button="right")
+    expect(page.locator("#shelf-lib-context-menu")).to_be_visible()
+    page.locator('#shelf-lib-context-menu button[data-shelf-ctx-act="cover"]').click()
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+    cover_all = page.locator("#cover-all")
+    if not cover_all.is_checked():
+        cover_all.check()
+    page.locator("#cover-start").click()
+    expect(page.locator("#confirm-backdrop")).to_be_visible()
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+
+    page.keyboard.press("Escape")
+    expect(page.locator("#confirm-backdrop")).to_have_count(0)
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal-backdrop")).to_have_count(0)
+    print("PASS Shelf pill right-click TSID sweep (200 OK), no-delete/All-Libraries guards, and confirm->modal Escape stack verified")
+
+    # 5. Non-admin account with access to libraries must NOT get management context menu on right-click
+    reader_creds = {
+        "username": "reader-ctx-fixture",
+        "password": secrets.token_urlsafe(24),
+        "allLibraries": True,
+    }
+    created_reader = context.request.post("/admin/api/users", headers=headers, data=reader_creds)
+    assert created_reader.ok, created_reader.status
+    reader_ctx = context.browser.new_context(base_url=origin)
+    try:
+        login_res = reader_ctx.request.post(
+            "/admin/api/auth/login",
+            headers=headers,
+            data={"username": reader_creds["username"], "password": reader_creds["password"]},
+        )
+        assert login_res.ok, login_res.status
+        reader_page = reader_ctx.new_page()
+        reader_page.goto("/libraries")
+        reader_pill = reader_page.locator(f'.lib-strip a.lib-pill[data-shelf-lib-id="{union_id}"]')
+        expect(reader_pill).to_be_visible()
+        reader_pill.click(button="right")
+        reader_page.wait_for_timeout(120)
+        assert reader_page.locator("#shelf-lib-context-menu").count() == 0, "non-admin must never see shelf context menu"
+    finally:
+        reader_ctx.close()
+    print("PASS Non-admin right-click on library pill does not open management context menu")
+
+
+def verify(context, origin, root, sid, bid, browser_name="chromium"):
     page = context.new_page()
     requests, errors = [], []
     page.on("request", lambda request: requests.append(request.url))
@@ -174,7 +386,13 @@ def verify(context, origin, sid, bid, browser_name="chromium"):
     assert not errors, errors
     print("PASS Verified hashed immutable shelf assets, zero repeat-navigation transfers, persisted cover URL, and reader HTML HTTP 304")
 
-    taxonomies = {"/api/v1/genres", "/api/v1/tags", "/api/v1/publishers"}
+    deferred_taxonomies = {
+        "/api/v1/genres",
+        "/api/v1/tags",
+        "/api/v1/publishers",
+        "/admin/api/bookshelf/genres",
+        "/admin/api/bookshelf/tags",
+    }
     held = []
     series_route = re.compile(r"/api/v1/series\?")
     page.route(series_route, lambda route: held.append(route))
@@ -184,18 +402,31 @@ def verify(context, origin, sid, bid, browser_name="chromium"):
     while not held:
         assert time.monotonic() < deadline, "series list request did not start"
         page.wait_for_timeout(20)
-    assert taxonomies.isdisjoint(urlsplit(url).path for url in requests)
+    assert deferred_taxonomies.isdisjoint(urlsplit(url).path for url in requests)
     held.pop().continue_()
     expect(page.locator(f'#library-cards a[href="/series/{sid}"]')).to_be_visible()
     page.wait_for_timeout(150)
-    assert taxonomies.isdisjoint(urlsplit(url).path for url in requests), (
+    assert deferred_taxonomies.isdisjoint(urlsplit(url).path for url in requests), (
         f"taxonomies must stay deferred while advanced filter panel is collapsed: {requests}"
     )
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/v1/publishers"):
         page.locator("#f-adv-toggle").click()
-    assert taxonomies <= {urlsplit(url).path for url in requests}
+    assert "/api/v1/publishers" in {urlsplit(url).path for url in requests}
+    with page.expect_response(lambda response: urlsplit(response.url).path == "/admin/api/bookshelf/tags"):
+        page.locator("#f-tag").click()
+    expect(page.locator('.tax-picker-popover[data-tax-picker="tags"]')).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator('.tax-picker-popover[data-tax-picker="tags"]')).to_have_count(0)
+    with page.expect_response(lambda response: urlsplit(response.url).path == "/admin/api/bookshelf/genres"):
+        page.locator("#f-genre").click()
+    expect(page.locator('.tax-picker-popover[data-tax-picker="genres"]')).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator('.tax-picker-popover[data-tax-picker="genres"]')).to_have_count(0)
     page.unroute(series_route)
-    print("PASS Library taxonomy queries stay deferred until advanced filter panel expands")
+    print("PASS Library taxonomy queries stay deferred until advanced filter panel/pickers expand")
+
+    verify_bookshelf_filters_context_menu_and_modals(context, origin, root, page, sid)
+    assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}
     credentials = {"username": "unassigned-fixture", "password": secrets.token_urlsafe(24)}
@@ -245,7 +476,7 @@ def main():
             browser_name, browser = launch_e2e_browser(playwright)
             context = browser.new_context(base_url=origin)
             sid, bid = seed(context, origin, root)
-            verify(context, origin, sid, bid, browser_name=browser_name)
+            verify(context, origin, root, sid, bid, browser_name=browser_name)
             context.close()
             browser.close()
 

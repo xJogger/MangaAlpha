@@ -486,7 +486,7 @@
     const currentCardSize = typeof getCardSize === 'function' ? getCardSize() : 'standard';
     const prevSelectSnapshots = silent ? new Map() : null;
     if (silent) {
-      ['f-genre', 'f-tag', 'f-pub'].forEach((id) => {
+      ['f-pub', 'f-nsfw'].forEach((id) => {
         const el = document.getElementById(id);
         if (el && !el.disabled && el.innerHTML) {
           prevSelectSnapshots.set(id, { html: el.innerHTML, value: el.value });
@@ -496,14 +496,36 @@
     } else {
       teardownShelfObserver();
     }
+    const readMultiParam = (params, primaryKey, legacyKey = '') => {
+      const read = (k) => {
+        if (!k || !params) return [];
+        const arr = typeof params.getAll === 'function' ? params.getAll(k) : [params.get(k)];
+        return arr.map((v) => String(v || '').trim()).filter(Boolean);
+      };
+      const seen = new Set();
+      const out = [];
+      for (const v of read(primaryKey).concat(legacyKey ? read(legacyKey) : [])) {
+        if (seen.has(v)) continue;
+        seen.add(v);
+        out.push(v);
+      }
+      return out;
+    };
     const sp = new URLSearchParams(location.search);
     const q = sp.get('q') || '';
     const readStatus = sp.get('read_status') || '';
     const scrapeStatus = sp.get('scrape_status') || '';
     const oneshot = sp.get('oneshot') || '';
     const seriesStatus = sp.get('status') || '';
-    const genre = sp.get('genre') || '';
-    const tag = sp.get('tag') || '';
+    const canViewNSFW = Boolean(state.auth && state.auth.allowNsfw && state.auth.showNsfw);
+    const rawNsfw = (sp.get('nsfw') || '').trim().toLowerCase();
+    const nsfw = (rawNsfw === 'exclude' || rawNsfw === 'false')
+      ? 'exclude'
+      : ((rawNsfw === 'only' || rawNsfw === 'true') ? 'only' : '');
+    const includeGenres = readMultiParam(sp, 'genre_all', 'genre');
+    const excludeGenres = readMultiParam(sp, 'exclude_genre');
+    const includeTags = readMultiParam(sp, 'tag_all', 'tag');
+    const excludeTags = readMultiParam(sp, 'exclude_tag');
     const publisher = sp.get('publisher') || '';
     const author = sp.get('author') || '';
     const sort = sp.get('sort') || 'lastModifiedDate,desc';
@@ -525,6 +547,17 @@
       const nextSp = new URLSearchParams(location.search);
       Object.entries(overrides).forEach(([k, v]) => {
         if (k === 'libraryID') return;
+        if (Array.isArray(v)) {
+          nextSp.delete(k);
+          const seen = new Set();
+          v.forEach((item) => {
+            const trimmed = String(item == null ? '' : item).trim();
+            if (!trimmed || seen.has(trimmed)) return;
+            seen.add(trimmed);
+            nextSp.append(k, trimmed);
+          });
+          return;
+        }
         if (v === '' || v === null || v === undefined) nextSp.delete(k);
         else nextSp.set(k, String(v));
       });
@@ -591,8 +624,11 @@
       if (scrapeStatus) apiParams.set('scrape_status', scrapeStatus);
       if (oneshot !== '') apiParams.set('oneshot', oneshot);
       if (seriesStatus) apiParams.set('status', seriesStatus);
-      if (genre) apiParams.set('genre', genre);
-      if (tag) apiParams.set('tag', tag);
+      if (nsfw) apiParams.set('nsfw', nsfw);
+      includeGenres.forEach((v) => apiParams.append('genre_all', v));
+      excludeGenres.forEach((v) => apiParams.append('exclude_genre', v));
+      includeTags.forEach((v) => apiParams.append('tag_all', v));
+      excludeTags.forEach((v) => apiParams.append('exclude_tag', v));
       if (publisher) apiParams.set('publisher', publisher);
       if (author) apiParams.set('author', author);
 
@@ -621,11 +657,6 @@
         Boolean(state.auth && state.auth.hasHiddenLibraries) ? '1' : '0',
         String(state.coverVer || 0),
       ].join('|');
-      const filterSpecs = [
-        ['f-genre', '/api/v1/genres', 'genres', genre],
-        ['f-tag', '/api/v1/tags', 'tags', tag],
-        ['f-pub', '/api/v1/publishers', 'publishers', publisher],
-      ];
       const canReuseLibs = Array.isArray(state.libraries) && state.libraries.length > 0 &&
         (silent || state.librariesScopeKey === scopeKey);
       const libsPromise = canReuseLibs
@@ -715,11 +746,14 @@
         scrapeStatus,
         oneshot,
         seriesStatus,
-        genre,
-        tag,
+        canViewNSFW ? nsfw : '',
         publisher,
         author,
-      ].filter((v) => String(v || '').trim() !== '').length;
+      ].filter((v) => String(v || '').trim() !== '').length
+        + includeGenres.length + excludeGenres.length
+        + includeTags.length + excludeTags.length;
+      const genreSummary = taxonomyTriggerSummary(includeGenres, excludeGenres);
+      const tagSummary = taxonomyTriggerSummary(includeTags, excludeTags);
       const outOfRangePage = !infinite && items.length === 0 && totalElements > 0 && page > 0;
       const showPager = !infinite && items.length > 0 && totalPages > 1;
       const libraryTitle = activeLib ? activeLib.name : '浏览书库';
@@ -769,6 +803,8 @@
         if (subEl) subEl.textContent = browseSubText;
         existingResultsRegion.innerHTML = resultsHTML;
       } else {
+        closeActiveShelfPopover(false);
+        if (typeof closeActionMenu === 'function') closeActionMenu(false);
         content.innerHTML = `
           <div class="browse-head">
             <div class="browse-heading">
@@ -780,7 +816,7 @@
             <div class="lib-strip" role="navigation" aria-label="书库切换">
               <a href="${esc(buildURL({ libraryID: '' }))}" data-nav class="lib-pill ${!libraryID ? 'active' : ''}">全部书库</a>
               ${state.libraries.map((l) => `
-                <a href="${esc(buildURL({ libraryID: l.id }))}" data-nav class="lib-pill ${libraryID === l.id ? 'active' : ''}">
+                <a href="${esc(buildURL({ libraryID: l.id }))}" data-nav class="lib-pill ${libraryID === l.id ? 'active' : ''}" data-shelf-lib-id="${esc(l.id)}">
                   <span>${esc(l.name)}</span>
                   <span class="badge">${esc(providerLabel(l.providerType, l.webdavAccountName))}</span>
                 </a>
@@ -872,20 +908,28 @@
                     <option value="ABANDONED" ${seriesStatus === 'ABANDONED' ? 'selected' : ''}>中止</option>
                   </select>
                 </label>
-                <label class="filter-field">
-                  <span class="filter-label">类型</span>
-                  <select id="f-genre" disabled>
-                    <option value="">全部</option>
-                    ${genre ? `<option value="${esc(genre)}" selected>${esc(genre)}</option>` : ''}
+                ${canViewNSFW ? `<label class="filter-field">
+                  <span class="filter-label">分级</span>
+                  <select id="f-nsfw" aria-label="分级筛选">
+                    <option value="" ${!nsfw ? 'selected' : ''}>全部</option>
+                    <option value="exclude" ${nsfw === 'exclude' ? 'selected' : ''}>排除 NSFW</option>
+                    <option value="only" ${nsfw === 'only' ? 'selected' : ''}>仅看 NSFW</option>
                   </select>
-                </label>
-                <label class="filter-field">
-                  <span class="filter-label">标签</span>
-                  <select id="f-tag" disabled>
-                    <option value="">全部</option>
-                    ${tag ? `<option value="${esc(tag)}" selected>${esc(tag)}</option>` : ''}
-                  </select>
-                </label>
+                </label>` : ''}
+                <div class="filter-field">
+                  <span class="filter-label" id="f-genre-label">类型</span>
+                  <button type="button" id="f-genre" class="tax-picker-trigger${genreSummary.hasSelection ? ' tax-picker-trigger-active' : ''}${genreSummary.hasExclude ? ' tax-picker-trigger-has-exclude' : ''}" aria-labelledby="f-genre-label f-genre" aria-haspopup="dialog" aria-expanded="false" title="${esc(genreSummary.title)}">
+                    <span class="tax-picker-trigger-text">${esc(genreSummary.text)}</span>
+                    <span class="tax-picker-caret" aria-hidden="true">▾</span>
+                  </button>
+                </div>
+                <div class="filter-field">
+                  <span class="filter-label" id="f-tag-label">标签</span>
+                  <button type="button" id="f-tag" class="tax-picker-trigger${tagSummary.hasSelection ? ' tax-picker-trigger-active' : ''}${tagSummary.hasExclude ? ' tax-picker-trigger-has-exclude' : ''}" aria-labelledby="f-tag-label f-tag" aria-haspopup="dialog" aria-expanded="false" title="${esc(tagSummary.title)}">
+                    <span class="tax-picker-trigger-text">${esc(tagSummary.text)}</span>
+                    <span class="tax-picker-caret" aria-hidden="true">▾</span>
+                  </button>
+                </div>
                 <label class="filter-field">
                   <span class="filter-label">出版社</span>
                   <select id="f-pub" disabled>
@@ -905,84 +949,131 @@
           <div id="shelf-results-region">${resultsHTML}</div>
         `;
 
-        const applyFilters = () => {
-          navigate(buildURL({
+        const filterForm = document.getElementById('filter-form');
+        const readToolbarUserId = () => (typeof currentUserId === 'function'
+          ? currentUserId()
+          : ((state.auth && state.auth.userId) || ''));
+        // Filter toolbar (#f-genre/#f-tag/#f-pub) and library pill context menu survive
+        // partialResizeUpdate (card size change / viewport resize), so their liveness check
+        // must stay route-scoped rather than pinning a single renderedView instance. INVARIANT(§6.1)
+        const isToolbarCurrent = () => {
+          if (seq !== routeSeq || readToolbarUserId() !== shelfUserId) return false;
+          if ((location.pathname || '') !== startPathname) return false;
+          const expectedSearch = (state.shelfView && state.shelfView.pathname === startPathname && state.shelfView.key === queryKey)
+            ? (state.shelfView.search || '')
+            : startSearch;
+          if ((location.search || '') !== expectedSearch) return false;
+          if (filterForm && document.getElementById('filter-form') !== filterForm) return false;
+          return true;
+        };
+        const buildToolbarApiOpts = () => {
+          const opts = {};
+          const activeSignal = state.shelfAbort ? state.shelfAbort.signal : signal;
+          if (activeSignal) opts.signal = activeSignal;
+          if (shelfUserId) opts.headers = { 'X-FK115-User-Id': shelfUserId };
+          return opts;
+        };
+
+        const applyFilters = (extraOverrides = {}) => {
+          const nsfwEl = document.getElementById('f-nsfw');
+          const nextOverrides = {
             q: document.getElementById('f-q').value.trim(),
             sort: document.getElementById('f-sort').value,
             read_status: document.getElementById('f-read').value,
             scrape_status: document.getElementById('f-scrape').value,
             oneshot: document.getElementById('f-oneshot').value,
             status: document.getElementById('f-status').value,
-            genre: document.getElementById('f-genre').value,
-            tag: document.getElementById('f-tag').value,
             publisher: document.getElementById('f-pub').value,
             author: document.getElementById('f-author').value.trim(),
-          }));
+            ...(canViewNSFW && nsfwEl ? { nsfw: nsfwEl.value } : {}),
+            ...extraOverrides,
+          };
+          navigate(buildURL(nextOverrides));
         };
         const taxCache = (state.taxonomies && typeof state.taxonomies === 'object')
           ? state.taxonomies
-          : (state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] });
-        const hasCachedTaxonomies = () => Boolean(
+          : (state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [], bookshelfTags: {}, bookshelfGenres: {} });
+        if (taxCache.key !== scopeKey) {
+          taxCache.loaded = false;
+          taxCache.publishers = [];
+          taxCache.bookshelfTags = {};
+          taxCache.bookshelfGenres = {};
+        }
+        if (!taxCache.bookshelfTags || typeof taxCache.bookshelfTags !== 'object') taxCache.bookshelfTags = {};
+        if (!taxCache.bookshelfGenres || typeof taxCache.bookshelfGenres !== 'object') taxCache.bookshelfGenres = {};
+        const hasCachedPublishers = () => Boolean(
           taxCache.loaded &&
           taxCache.key === scopeKey &&
-          Array.isArray(taxCache.genres) &&
-          Array.isArray(taxCache.tags) &&
           Array.isArray(taxCache.publishers)
         );
         const populateTaxonomySelect = (id, values, selected, failed = false) => {
           const select = document.getElementById(id);
           if (!select) return;
-          const choices = (Array.isArray(values) ? values : []).slice(0, id === 'f-genre' ? undefined : 150);
+          const choices = (Array.isArray(values) ? values : []).slice(0, 150);
           if (selected && !choices.includes(selected)) choices.unshift(selected);
           select.innerHTML = `<option value="">${failed ? '加载失败' : '全部'}</option>` +
             choices.map((v) => `<option value="${esc(v)}" ${v === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
           select.disabled = Boolean(failed && !selected);
         };
-        let taxonomiesLoadedInView = false;
-        let taxonomiesFetchInFlight = false;
-        const loadTaxonomies = async () => {
-          if (taxonomiesLoadedInView || taxonomiesFetchInFlight) return;
-          if (hasCachedTaxonomies()) {
-            taxonomiesLoadedInView = true;
-            for (const [id, , field, selected] of filterSpecs) {
-              if (prevSelectSnapshots?.has(id)) continue;
-              populateTaxonomySelect(id, taxCache[field], selected, false);
-            }
+        let publishersLoadedInView = false;
+        let publishersFetchInFlight = false;
+        const loadPublishers = async () => {
+          if (publishersLoadedInView || publishersFetchInFlight) return;
+          if (prevSelectSnapshots?.has('f-pub')) {
+            publishersLoadedInView = true;
             return;
           }
-          taxonomiesFetchInFlight = true;
-          let allOk = true;
-          const fetched = {};
-          await Promise.all(filterSpecs.map(async ([id, path, field, selected]) => {
-            if (prevSelectSnapshots?.has(id)) {
-              allOk = false;
-              return;
-            }
-            let values;
-            let failed = false;
-            try {
-              values = await api(path, apiOpts);
-            } catch (_) {
-              failed = true;
-              allOk = false;
-            }
-            if (!isStillCurrent()) return;
-            const list = Array.isArray(values) ? values : [];
-            fetched[field] = list;
-            populateTaxonomySelect(id, list, selected, failed);
-          }));
-          taxonomiesFetchInFlight = false;
-          if (allOk && isStillCurrent()) {
+          if (hasCachedPublishers()) {
+            publishersLoadedInView = true;
+            populateTaxonomySelect('f-pub', taxCache.publishers, publisher, false);
+            return;
+          }
+          publishersFetchInFlight = true;
+          let values;
+          let failed = false;
+          try {
+            values = await api('/api/v1/publishers', buildToolbarApiOpts());
+          } catch (_) {
+            failed = true;
+          }
+          publishersFetchInFlight = false;
+          if (!isToolbarCurrent()) return;
+          const list = Array.isArray(values) ? values : [];
+          populateTaxonomySelect('f-pub', list, publisher, failed);
+          if (!failed) {
             taxCache.loaded = true;
             taxCache.key = scopeKey;
-            taxCache.genres = fetched.genres || [];
-            taxCache.tags = fetched.tags || [];
-            taxCache.publishers = fetched.publishers || [];
-            taxonomiesLoadedInView = true;
+            taxCache.publishers = list;
+            publishersLoadedInView = true;
           }
         };
+        const fetchBookshelfTaxonomy = async (kind, searchTerm = '') => {
+          const isTags = kind === 'tags';
+          const bucket = isTags ? taxCache.bookshelfTags : taxCache.bookshelfGenres;
+          const subKey = `${libraryID || ''}|${canViewNSFW ? nsfw : ''}`;
+          const trimmed = String(searchTerm || '').trim();
+          if (!trimmed && taxCache.key === scopeKey && bucket[subKey]) {
+            return bucket[subKey];
+          }
+          const params = new URLSearchParams();
+          if (libraryID) params.set('library_id', libraryID);
+          if (canViewNSFW && (nsfw === 'exclude' || nsfw === 'only')) params.set('nsfw', nsfw);
+          if (trimmed) params.set('q', trimmed);
+          const qs = params.toString();
+          const url = `/admin/api/bookshelf/${isTags ? 'tags' : 'genres'}${qs ? `?${qs}` : ''}`;
+          const data = await api(url, buildToolbarApiOpts());
+          const normalized = {
+            items: Array.isArray(data && data.items) ? data.items : [],
+            totalUnique: Number((data && data.totalUnique) || 0),
+            truncated: Boolean(data && data.truncated),
+          };
+          if (!trimmed && isToolbarCurrent()) {
+            taxCache.key = scopeKey;
+            bucket[subKey] = normalized;
+          }
+          return normalized;
+        };
 
-        const filterForm = document.getElementById('filter-form');
         if (filterForm) filterForm.onsubmit = (e) => { e.preventDefault(); applyFilters(); };
         const advToggle = document.getElementById('f-adv-toggle');
         const advPanel = document.getElementById('filter-advanced-panel');
@@ -999,7 +1090,7 @@
             advToggle.textContent = advActiveCount > 0
               ? `高级筛选 (${advActiveCount}) ${nextOpen ? '▴' : '▾'}`
               : `高级筛选 ${nextOpen ? '▴' : '▾'}`;
-            if (nextOpen) void loadTaxonomies();
+            if (nextOpen) void loadPublishers();
           };
         }
         if (prevSelectSnapshots) {
@@ -1011,10 +1102,60 @@
             select.disabled = false;
           });
         }
-        ['f-sort', 'f-read', 'f-scrape', 'f-oneshot', 'f-status', 'f-genre', 'f-tag', 'f-pub'].forEach((id) => {
+        ['f-sort', 'f-read', 'f-scrape', 'f-oneshot', 'f-status', 'f-nsfw', 'f-pub'].forEach((id) => {
           const select = document.getElementById(id);
-          if (select) select.onchange = applyFilters;
+          if (select) select.onchange = () => applyFilters();
         });
+        const genreTrigger = document.getElementById('f-genre');
+        if (genreTrigger) {
+          createTaxonomyFilterPicker({
+            kind: 'genres',
+            label: '类型',
+            trigger: genreTrigger,
+            include: includeGenres,
+            exclude: excludeGenres,
+            fetchStats: (term) => fetchBookshelfTaxonomy('genres', term),
+            isStillCurrent: isToolbarCurrent,
+            onChange: ({ include, exclude }) => {
+              applyFilters({ genre_all: include, exclude_genre: exclude, genre: '' });
+            },
+          });
+        }
+        const tagTrigger = document.getElementById('f-tag');
+        if (tagTrigger) {
+          createTaxonomyFilterPicker({
+            kind: 'tags',
+            label: '标签',
+            trigger: tagTrigger,
+            include: includeTags,
+            exclude: excludeTags,
+            fetchStats: (term) => fetchBookshelfTaxonomy('tags', term),
+            isStillCurrent: isToolbarCurrent,
+            onChange: ({ include, exclude }) => {
+              applyFilters({ tag_all: include, exclude_tag: exclude, tag: '' });
+            },
+          });
+        }
+        const libStripEl = content.querySelector ? content.querySelector('.lib-strip') : null;
+        if (libStripEl && typeof isAdminUser === 'function' && isAdminUser()) {
+          bindShelfLibraryContextMenu({
+            stripEl: libStripEl,
+            activeLibraryID: libraryID,
+            libraries: state.libraries,
+            isStillCurrent: isToolbarCurrent,
+            onMutated: (info) => {
+              state.libraries = [];
+              if (state.taxonomies) state.taxonomies.loaded = false;
+              if (info && info.hiddenLibraryId && info.hiddenLibraryId === libraryID) {
+                navigate('/libraries');
+                return;
+              }
+              if (isToolbarCurrent()) {
+                void renderLibraries(libraryID, { silent: true });
+              }
+            },
+          });
+        }
         const cardSizeSelect = document.getElementById('f-card-size');
         if (cardSizeSelect) {
           cardSizeSelect.onchange = (e) => {
@@ -1044,11 +1185,35 @@
             navigate(buildURL({}), true);
           };
         }
-        if (hasCachedTaxonomies() || shouldOpenAdv || Boolean(genre || tag || publisher)) {
-          void loadTaxonomies();
+        if (hasCachedPublishers() || shouldOpenAdv || Boolean(publisher)) {
+          void loadPublishers();
         }
         content.querySelectorAll('[data-filter-clear]').forEach((button) => {
-          button.onclick = () => navigate(buildURL({ [button.getAttribute('data-filter-clear')]: '' }));
+          button.onclick = () => {
+            const key = button.getAttribute('data-filter-clear');
+            const val = button.getAttribute('data-filter-value');
+            if (key === 'genre_all' || key === 'genre') {
+              const next = val !== null ? includeGenres.filter((x) => x !== val) : [];
+              navigate(buildURL({ genre_all: next, genre: '' }));
+              return;
+            }
+            if (key === 'exclude_genre') {
+              const next = val !== null ? excludeGenres.filter((x) => x !== val) : [];
+              navigate(buildURL({ exclude_genre: next }));
+              return;
+            }
+            if (key === 'tag_all' || key === 'tag') {
+              const next = val !== null ? includeTags.filter((x) => x !== val) : [];
+              navigate(buildURL({ tag_all: next, tag: '' }));
+              return;
+            }
+            if (key === 'exclude_tag') {
+              const next = val !== null ? excludeTags.filter((x) => x !== val) : [];
+              navigate(buildURL({ exclude_tag: next }));
+              return;
+            }
+            navigate(buildURL({ [key]: '' }));
+          };
         });
         const clearAll = document.getElementById('f-clear-all');
         if (clearAll) {
@@ -1361,4 +1526,569 @@
       || cards[Math.min(anchor.index, cards.length - 1)];
     const top = selected ? window.scrollY + selected.getBoundingClientRect().top - anchor.offset : anchor.scrollY;
     window.scrollTo({ top: Math.max(0, top || 0), behavior: 'auto' });
+  }
+
+  let activeShelfPopoverCleanup = null;
+
+  function closeActiveShelfPopover(restoreFocus = false) {
+    if (typeof activeShelfPopoverCleanup === 'function') {
+      const fn = activeShelfPopoverCleanup;
+      activeShelfPopoverCleanup = null;
+      fn(restoreFocus);
+    }
+  }
+
+  function taxonomyTriggerSummary(includeList, excludeList) {
+    const inc = Array.isArray(includeList) ? includeList : [];
+    const exc = Array.isArray(excludeList) ? excludeList : [];
+    if (inc.length === 0 && exc.length === 0) {
+      return { text: '全部', title: '全部', hasSelection: false, hasExclude: false };
+    }
+    const parts = [];
+    if (inc.length === 1) parts.push(`含 ${inc[0]}`);
+    else if (inc.length > 1) parts.push(`含 ${inc.length} 项`);
+    if (exc.length === 1) parts.push(`排 ${exc[0]}`);
+    else if (exc.length > 1) parts.push(`排 ${exc.length} 项`);
+    const titleParts = [];
+    if (inc.length) titleParts.push(`包含：${inc.join('、')}`);
+    if (exc.length) titleParts.push(`排除：${exc.join('、')}`);
+    return {
+      text: parts.join(' · '),
+      title: titleParts.join('；'),
+      hasSelection: true,
+      hasExclude: exc.length > 0,
+    };
+  }
+
+  function toggleTaxonomySelection(includeList, excludeList, value, mode) {
+    const inc = Array.isArray(includeList) ? includeList.slice() : [];
+    const exc = Array.isArray(excludeList) ? excludeList.slice() : [];
+    const incIdx = inc.indexOf(value);
+    const excIdx = exc.indexOf(value);
+    if (mode === 'include') {
+      if (incIdx >= 0) {
+        inc.splice(incIdx, 1);
+      } else {
+        inc.push(value);
+        if (excIdx >= 0) exc.splice(excIdx, 1);
+      }
+    } else if (excIdx >= 0) {
+      exc.splice(excIdx, 1);
+    } else {
+      exc.push(value);
+      if (incIdx >= 0) inc.splice(incIdx, 1);
+    }
+    return { include: inc, exclude: exc };
+  }
+
+  // Dual-state (include / exclude) taxonomy popover with Top-20 hot items, 180ms
+  // debounced full-library search, IME composition guard, and mid-tier Escape capture
+  // (yields to confirmModal and stops propagation before openModal). INVARIANT(§6.1)
+  function createTaxonomyFilterPicker({ kind, label, trigger, include = [], exclude = [], fetchStats, isStillCurrent, onChange }) {
+    if (!trigger) return null;
+    let isOpen = false;
+    let panel = null;
+    let searchTimer = null;
+    let fetchSeq = 0;
+    let isComposing = false;
+    let activeIndex = -1;
+    let renderedItems = [];
+
+    const close = (restoreFocus = false) => {
+      if (!isOpen) return;
+      isOpen = false;
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      fetchSeq += 1;
+      if (typeof trigger.setAttribute === 'function') trigger.setAttribute('aria-expanded', 'false');
+      if (panel && panel._cleanupListeners) panel._cleanupListeners();
+      if (panel && typeof panel.remove === 'function') panel.remove();
+      panel = null;
+      if (restoreFocus && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+        try { trigger.focus({ preventScroll: true }); } catch (_) { trigger.focus(); }
+      }
+    };
+
+    const positionPanel = () => {
+      if (!panel || !isOpen) return;
+      if (trigger.isConnected === false) {
+        closeActiveShelfPopover(false);
+        return;
+      }
+      if (typeof trigger.getBoundingClientRect !== 'function') return;
+      const rect = trigger.getBoundingClientRect();
+      const vw = (document.documentElement && document.documentElement.clientWidth) || (typeof window !== 'undefined' && window.innerWidth) || 1024;
+      const vh = (document.documentElement && document.documentElement.clientHeight) || (typeof window !== 'undefined' && window.innerHeight) || 768;
+      const margin = 8;
+      const gap = 6;
+      const panelW = Math.min(340, Math.max(240, vw - margin * 2));
+      const left = Math.max(margin, Math.min(rect.left, vw - panelW - margin));
+      panel.style.width = `${panelW}px`;
+      panel.style.left = `${left}px`;
+      const below = vh - rect.bottom - gap - margin;
+      const above = rect.top - gap - margin;
+      const openAbove = below < 220 && above > below;
+      const maxH = Math.max(180, Math.min(400, openAbove ? above : below));
+      panel.style.maxHeight = `${maxH}px`;
+      if (openAbove) {
+        panel.style.top = '';
+        panel.style.bottom = `${vh - rect.top + gap}px`;
+      } else {
+        panel.style.bottom = '';
+        panel.style.top = `${Math.max(margin, rect.bottom + gap)}px`;
+      }
+    };
+
+    const open = () => {
+      if (isOpen) {
+        closeActiveShelfPopover(false);
+        return;
+      }
+      closeActiveShelfPopover(false);
+      if (typeof closeActionMenu === 'function') closeActionMenu(false);
+      if (typeof document.createElement !== 'function') return;
+      isOpen = true;
+      isComposing = false;
+      activeIndex = -1;
+      renderedItems = [];
+      if (typeof trigger.setAttribute === 'function') trigger.setAttribute('aria-expanded', 'true');
+
+      panel = document.createElement('div');
+      panel.className = 'tax-picker-popover';
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-label', `${label}筛选（支持包含与排除）`);
+      panel.setAttribute('data-tax-picker', kind);
+      panel.innerHTML = `
+        <div class="tax-picker-search-wrap">
+          <input type="search" class="tax-picker-search" placeholder="搜索${esc(label)}（支持繁简/全库检索）…" aria-label="搜索${esc(label)}" autocomplete="off">
+        </div>
+        <div class="tax-picker-list" role="listbox" aria-label="${esc(label)}列表">
+          <div class="tax-picker-empty">正在加载热门${esc(label)}…</div>
+        </div>
+        <div class="tax-picker-foot">
+          <span class="tax-picker-meta">正在统计…</span>
+          ${include.length + exclude.length > 0 ? '<button type="button" class="btn btn-sm tax-picker-clear-btn">清空</button>' : ''}
+        </div>`;
+
+      const host = (document.body && typeof document.body.appendChild === 'function') ? document.body : null;
+      if (host) host.appendChild(panel);
+      positionPanel();
+
+      const searchInput = panel.querySelector('.tax-picker-search');
+      const listEl = panel.querySelector('.tax-picker-list');
+      const metaEl = panel.querySelector('.tax-picker-meta');
+      const clearBtn = panel.querySelector('.tax-picker-clear-btn');
+
+      const applyToggle = (value, mode) => {
+        const next = toggleTaxonomySelection(include, exclude, value, mode);
+        closeActiveShelfPopover(false);
+        if (typeof onChange === 'function') onChange(next);
+      };
+
+      const syncHighlight = () => {
+        if (!listEl || typeof listEl.querySelectorAll !== 'function') return;
+        const rows = Array.from(listEl.querySelectorAll('.tax-picker-item'));
+        rows.forEach((row, idx) => {
+          if (row.classList && typeof row.classList.toggle === 'function') {
+            row.classList.toggle('tax-picker-item-active', idx === activeIndex);
+          }
+        });
+        if (activeIndex >= 0 && rows[activeIndex] && typeof rows[activeIndex].scrollIntoView === 'function') {
+          try { rows[activeIndex].scrollIntoView({ block: 'nearest' }); } catch (_) {}
+        }
+      };
+
+      const renderList = (stats, term) => {
+        if (!panel || !isOpen) return;
+        const apiItems = Array.isArray(stats && stats.items) ? stats.items : [];
+        const totalUnique = Number((stats && stats.totalUnique) || 0);
+        const truncated = Boolean(stats && stats.truncated);
+        const rows = [];
+        const seen = new Set();
+        if (!term) {
+          include.concat(exclude).forEach((val) => {
+            if (seen.has(val)) return;
+            const found = apiItems.find((it) => it && it.name === val);
+            if (!found) {
+              seen.add(val);
+              rows.push({ name: val, count: null, pinned: true });
+            }
+          });
+        }
+        apiItems.forEach((it) => {
+          if (!it || !it.name || seen.has(it.name)) return;
+          seen.add(it.name);
+          rows.push({ name: it.name, count: Number(it.count || 0), pinned: false });
+        });
+        renderedItems = rows;
+        activeIndex = rows.length > 0 ? 0 : -1;
+
+        if (rows.length === 0) {
+          listEl.innerHTML = `<div class="tax-picker-empty">${term ? `未找到匹配「${esc(term)}」的${esc(label)}` : `暂无可用${esc(label)}`}</div>`;
+        } else {
+          listEl.innerHTML = rows.map((item, idx) => {
+            const isInc = include.includes(item.name);
+            const isExc = exclude.includes(item.name);
+            const stateCls = isInc ? ' is-included' : (isExc ? ' is-excluded' : '');
+            const activeCls = idx === activeIndex ? ' tax-picker-item-active' : '';
+            const countBadge = item.count !== null
+              ? `<span class="tax-picker-count">${item.count.toLocaleString()}</span>`
+              : '<span class="tax-picker-count">已选</span>';
+            return `<div class="tax-picker-item${stateCls}${activeCls}" role="option" data-tax-idx="${idx}" data-tax-name="${esc(item.name)}">
+              <button type="button" class="tax-picker-name-btn" data-tax-act="include" data-tax-val="${esc(item.name)}" title="${esc(item.name)}">
+                <span class="tax-picker-name">${esc(item.name)}</span>
+                ${countBadge}
+              </button>
+              <div class="tax-picker-btns">
+                <button type="button" class="tax-picker-act tax-picker-inc${isInc ? ' active' : ''}" data-tax-act="include" data-tax-val="${esc(item.name)}" aria-pressed="${isInc ? 'true' : 'false'}" title="包含「${esc(item.name)}」">+ 含</button>
+                <button type="button" class="tax-picker-act tax-picker-exc${isExc ? ' active' : ''}" data-tax-act="exclude" data-tax-val="${esc(item.name)}" aria-pressed="${isExc ? 'true' : 'false'}" title="排除「${esc(item.name)}」">− 排</button>
+              </div>
+            </div>`;
+          }).join('');
+          listEl.querySelectorAll('button[data-tax-act]').forEach((btn) => {
+            btn.onclick = (ev) => {
+              if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+              const mode = ev && ev.shiftKey && btn.classList && btn.classList.contains('tax-picker-name-btn')
+                ? 'exclude'
+                : btn.getAttribute('data-tax-act');
+              applyToggle(btn.getAttribute('data-tax-val'), mode === 'exclude' ? 'exclude' : 'include');
+            };
+          });
+        }
+        if (metaEl) {
+          if (term) {
+            metaEl.textContent = `匹配 ${apiItems.length} 项${truncated ? '（前 ' + apiItems.length + ' 项）' : ''} · 全库共 ${totalUnique.toLocaleString()} 个${label}`;
+          } else if (truncated) {
+            metaEl.textContent = `热门前 ${apiItems.length} · 共 ${totalUnique.toLocaleString()} 个${label}，可搜索全库`;
+          } else {
+            metaEl.textContent = `共 ${totalUnique.toLocaleString()} 个${label}`;
+          }
+        }
+        positionPanel();
+      };
+
+      const runFetch = async (term) => {
+        const mySeq = ++fetchSeq;
+        if (listEl && term) {
+          listEl.innerHTML = `<div class="tax-picker-empty">正在搜索「${esc(term)}」…</div>`;
+        }
+        try {
+          const stats = await fetchStats(term);
+          if (!isOpen || mySeq !== fetchSeq || (typeof isStillCurrent === 'function' && !isStillCurrent())) return;
+          renderList(stats, term);
+        } catch (err) {
+          if (!isOpen || mySeq !== fetchSeq) return;
+          if (typeof isAbortError === 'function' && isAbortError(err)) return;
+          if (listEl) listEl.innerHTML = `<div class="tax-picker-empty tax-picker-error">加载失败：${esc((err && err.message) || '请重试')}</div>`;
+          if (metaEl) metaEl.textContent = '加载失败';
+        }
+      };
+
+      const scheduleSearch = () => {
+        fetchSeq += 1;
+        if (searchTimer) clearTimeout(searchTimer);
+        const term = searchInput ? searchInput.value.trim() : '';
+        searchTimer = setTimeout(() => {
+          searchTimer = null;
+          void runFetch(term);
+        }, 180);
+      };
+
+      if (clearBtn) {
+        clearBtn.onclick = () => {
+          closeActiveShelfPopover(false);
+          if (typeof onChange === 'function') onChange({ include: [], exclude: [] });
+        };
+      }
+      if (searchInput && typeof searchInput.addEventListener === 'function') {
+        searchInput.addEventListener('compositionstart', () => {
+          isComposing = true;
+          fetchSeq += 1;
+          if (searchTimer) {
+            clearTimeout(searchTimer);
+            searchTimer = null;
+          }
+        });
+        searchInput.addEventListener('compositionend', () => {
+          isComposing = false;
+          scheduleSearch();
+        });
+        searchInput.addEventListener('input', (ev) => {
+          if (isComposing || (ev && ev.isComposing)) return;
+          scheduleSearch();
+        });
+        searchInput.addEventListener('keydown', (ev) => {
+          if (isComposing || ev.isComposing || ev.keyCode === 229) return;
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            if (renderedItems.length > 0) {
+              activeIndex = (activeIndex + 1) % renderedItems.length;
+              syncHighlight();
+            }
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            if (renderedItems.length > 0) {
+              activeIndex = activeIndex <= 0 ? renderedItems.length - 1 : activeIndex - 1;
+              syncHighlight();
+            }
+          } else if (ev.key === 'Enter') {
+            ev.preventDefault();
+            const targetItem = renderedItems[activeIndex >= 0 ? activeIndex : 0];
+            if (targetItem) applyToggle(targetItem.name, ev.shiftKey ? 'exclude' : 'include');
+          }
+        });
+      }
+
+      const onOutsideDown = (ev) => {
+        if (!panel) return;
+        const target = ev && ev.target;
+        if (target && (panel.contains(target) || target === trigger || (typeof trigger.contains === 'function' && trigger.contains(target)))) return;
+        closeActiveShelfPopover(false);
+      };
+      const onKeyDown = (ev) => {
+        if (ev.key !== 'Escape') return;
+        if (isComposing || ev.isComposing || ev.keyCode === 229) return;
+        if (typeof document.getElementById === 'function' && document.getElementById('confirm-backdrop')) return;
+        ev.preventDefault();
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        closeActiveShelfPopover(true);
+      };
+      const onScrollOrResize = (ev) => {
+        if (ev && ev.type === 'scroll' && panel && ev.target && panel.contains && panel.contains(ev.target)) return;
+        positionPanel();
+      };
+
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('pointerdown', onOutsideDown, true);
+        document.addEventListener('mousedown', onOutsideDown, true);
+        document.addEventListener('keydown', onKeyDown, true);
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', onScrollOrResize);
+        window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
+      }
+      panel._cleanupListeners = () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('pointerdown', onOutsideDown, true);
+          document.removeEventListener('mousedown', onOutsideDown, true);
+          document.removeEventListener('keydown', onKeyDown, true);
+        }
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('resize', onScrollOrResize);
+          window.removeEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
+        }
+      };
+
+      activeShelfPopoverCleanup = close;
+      state.shelfOverlayCleanup = () => closeActiveShelfPopover(false);
+      if (searchInput && typeof focusIfDesktop === 'function') focusIfDesktop(searchInput);
+      void runFetch('');
+    };
+
+    trigger.onclick = (ev) => {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      open();
+    };
+    return { open, close };
+  }
+
+  // Desktop-only right-click / Shift+F10 management menu for individual bookshelf
+  // library pills (excludes "全部书库", excludes destructive Delete per 1A, ignores
+  // touch long-press, and reuses createLibraryActionController with navigateOnTaskStart:false).
+  // INVARIANT(§6.1)
+  function bindShelfLibraryContextMenu({ stripEl, activeLibraryID, libraries = [], isStillCurrent, onMutated }) {
+    if (!stripEl || typeof stripEl.addEventListener !== 'function') return;
+    const libMap = new Map((libraries || []).map((l) => [l.id, l]));
+    let lastPointerType = '';
+
+    const loadFullController = async (libID) => {
+      const [allLibs, schedRes, extOverview, sweepPrefRes] = await Promise.all([
+        api('/admin/api/libraries'),
+        api('/admin/api/schedules').catch(() => ({ timezone: '', schedules: {} })),
+        api('/admin/api/metadata/overview').catch(() => ({})),
+        api('/admin/api/sweep-prefs').catch(() => ({ prefs: {} })),
+      ]);
+      const list = Array.isArray(allLibs) ? allLibs : [];
+      const ctl = createLibraryActionController({
+        allLibs: list,
+        schedulesMap: (schedRes && schedRes.schedules) || {},
+        sweepPrefsMap: Object.assign({}, (sweepPrefRes && sweepPrefRes.prefs) || {}),
+        serverTZ: (schedRes && schedRes.timezone) || '',
+        extOverview: extOverview || {},
+        navigateOnTaskStart: false,
+        isActive: isStillCurrent,
+        onMutated,
+      });
+      return { ctl, adminLib: ctl.libByID.get(libID) || null };
+    };
+
+    const runAction = async (lib, act) => {
+      if (!lib || typeof createLibraryActionController !== 'function') return;
+      try {
+        if (act === 'sweep' || act === 'edit') {
+          const { ctl, adminLib } = await loadFullController(lib.id);
+          if (typeof isStillCurrent === 'function' && !isStillCurrent()) return;
+          if (!adminLib) {
+            if (typeof toast === 'function') toast('未找到该书库或书库已被删除', 'error');
+            return;
+          }
+          if (act === 'sweep') {
+            await ctl.triggerSweepForLibraries([adminLib]);
+          } else if (adminLib.providerType === 'union') {
+            ctl.openEditUnionModal(adminLib);
+          } else {
+            ctl.openEditLibraryModal(adminLib);
+          }
+          return;
+        }
+        const quickLib = Object.assign({ enabled: true }, lib);
+        const ctl = createLibraryActionController({
+          allLibs: [quickLib],
+          navigateOnTaskStart: false,
+          isActive: isStillCurrent,
+          onMutated,
+        });
+        if (act === 'scan') {
+          if (quickLib.providerType === 'union') await ctl.refreshUnionLibrary(quickLib);
+          else await ctl.scanLibrary(quickLib);
+        } else if (act === 'scrape') {
+          await ctl.triggerLibScrape(null, [quickLib.id], 'incremental', false, quickLib.id);
+        } else if (act === 'cover') {
+          ctl.openCoverModal(quickLib);
+        } else if (act === 'hide') {
+          await ctl.toggleHideLibrary(quickLib, false);
+        }
+      } catch (err) {
+        if (typeof toast === 'function') toast((err && err.message) || '书库操作失败', 'error');
+      }
+    };
+
+    const openMenu = (pill, anchorX, anchorY) => {
+      const libID = pill && typeof pill.getAttribute === 'function' ? pill.getAttribute('data-shelf-lib-id') : '';
+      const lib = libID ? libMap.get(libID) : null;
+      if (!lib) return;
+      closeActiveShelfPopover(false);
+      if (typeof closeActionMenu === 'function') closeActionMenu(false);
+      if (typeof document.createElement !== 'function') return;
+
+      const isUnion = lib.providerType === 'union';
+      const menu = document.createElement('div');
+      menu.id = 'shelf-lib-context-menu';
+      menu.className = 'action-menu-panel shelf-lib-ctx-menu';
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('aria-label', `书库 ${lib.name} 快捷管理`);
+      menu.setAttribute('data-lib-id', lib.id);
+      menu.innerHTML = `
+        <div class="action-menu-group-label">${esc(lib.name)}</div>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="sweep">一键全流程</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scan">${isUnion ? '重建联合书库' : '扫描书库'}</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scrape">元数据刮削</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="cover">同步封面</button>
+        <div class="action-menu-divider"></div>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="edit">编辑配置</button>
+        <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="hide">隐藏此书库</button>`;
+
+      const host = (document.body && typeof document.body.appendChild === 'function') ? document.body : null;
+      if (host) host.appendChild(menu);
+
+      const vw = (document.documentElement && document.documentElement.clientWidth) || (typeof window !== 'undefined' && window.innerWidth) || 1024;
+      const vh = (document.documentElement && document.documentElement.clientHeight) || (typeof window !== 'undefined' && window.innerHeight) || 768;
+      const margin = 8;
+      const mw = menu.offsetWidth || 180;
+      const mh = menu.offsetHeight || 240;
+      const left = Math.max(margin, Math.min(Number(anchorX) || margin, vw - mw - margin));
+      const top = Math.max(margin, Math.min(Number(anchorY) || margin, vh - mh - margin));
+      menu.style.left = `${left}px`;
+      menu.style.top = `${top}px`;
+
+      const close = (restoreFocus = false) => {
+        if (menu._cleanupListeners) menu._cleanupListeners();
+        if (typeof menu.remove === 'function') menu.remove();
+        if (restoreFocus && pill && pill.isConnected !== false && typeof pill.focus === 'function') {
+          try { pill.focus({ preventScroll: true }); } catch (_) { pill.focus(); }
+        }
+      };
+
+      menu.querySelectorAll('button[data-shelf-ctx-act]').forEach((btn) => {
+        btn.onclick = () => {
+          const act = btn.getAttribute('data-shelf-ctx-act');
+          closeActiveShelfPopover(false);
+          void runAction(lib, act);
+        };
+      });
+
+      const onOutsideDown = (ev) => {
+        const target = ev && ev.target;
+        if (target && menu.contains && menu.contains(target)) return;
+        closeActiveShelfPopover(false);
+      };
+      const onKeyDown = (ev) => {
+        if (ev.key !== 'Escape') return;
+        if (typeof document.getElementById === 'function' && document.getElementById('confirm-backdrop')) return;
+        ev.preventDefault();
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        closeActiveShelfPopover(true);
+      };
+      const onDismissScroll = () => closeActiveShelfPopover(false);
+
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('pointerdown', onOutsideDown, true);
+        document.addEventListener('mousedown', onOutsideDown, true);
+        document.addEventListener('keydown', onKeyDown, true);
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', onDismissScroll);
+        window.addEventListener('scroll', onDismissScroll, { capture: true, passive: true });
+      }
+      menu._cleanupListeners = () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('pointerdown', onOutsideDown, true);
+          document.removeEventListener('mousedown', onOutsideDown, true);
+          document.removeEventListener('keydown', onKeyDown, true);
+        }
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('resize', onDismissScroll);
+          window.removeEventListener('scroll', onDismissScroll, { capture: true, passive: true });
+        }
+      };
+
+      activeShelfPopoverCleanup = close;
+      state.shelfOverlayCleanup = () => closeActiveShelfPopover(false);
+      const firstItem = menu.querySelector && menu.querySelector('.action-menu-item');
+      if (firstItem && typeof firstItem.focus === 'function') {
+        try { firstItem.focus({ preventScroll: true }); } catch (_) {}
+      }
+    };
+
+    stripEl.addEventListener('pointerdown', (ev) => {
+      lastPointerType = (ev && ev.pointerType) || '';
+    });
+    stripEl.addEventListener('keydown', (ev) => {
+      lastPointerType = '';
+      if (!ev || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      if (ev.key !== 'ContextMenu' && !(ev.key === 'F10' && ev.shiftKey)) return;
+      const target = ev.target;
+      const pill = target && typeof target.closest === 'function' ? target.closest('a.lib-pill[data-shelf-lib-id]') : null;
+      if (!pill) return;
+      ev.preventDefault();
+      const rect = typeof pill.getBoundingClientRect === 'function' ? pill.getBoundingClientRect() : { left: 16, bottom: 80 };
+      openMenu(pill, rect.left, rect.bottom + 6);
+    });
+    stripEl.addEventListener('contextmenu', (ev) => {
+      if (!ev) return;
+      if (ev.pointerType === 'touch' || lastPointerType === 'touch') return;
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        && window.matchMedia('(hover: none) and (pointer: coarse)').matches) {
+        return;
+      }
+      const target = ev.target;
+      const pill = target && typeof target.closest === 'function' ? target.closest('a.lib-pill[data-shelf-lib-id]') : null;
+      if (!pill) return;
+      ev.preventDefault();
+      openMenu(pill, ev.clientX, ev.clientY);
+    });
   }

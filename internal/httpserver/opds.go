@@ -448,7 +448,7 @@ func (s *Server) serveOPDSPageImage(w http.ResponseWriter, r *http.Request, book
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.ID, err)
+		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
 	}
 
@@ -514,7 +514,7 @@ func (s *Server) recordOPDSReadProgress(ctx context.Context, book database.Book,
 	}
 	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{
-		"bookId": book.ID,
+		"bookId": book.PublicID(),
 		"userId": userID,
 	})
 	if completed {
@@ -748,7 +748,7 @@ func (s *Server) renderSuwayomiSeriesFeed(
 		prevParams.Set("pageNumber", strconv.Itoa(pageNum-1))
 		links = append(links, opdsLink{Rel: opdsRelPrev, Type: opdsMIMELinkAcq, Href: opdsBuildURL(basePath, prevParams)})
 	}
-	if int64(pageNum*q.Size) < total {
+	if total > 0 && q.Size > 0 && int64(pageNum) <= (total-1)/int64(q.Size) {
 		nextParams := cloneURLValues(selfParams)
 		nextParams.Set("pageNumber", strconv.Itoa(pageNum+1))
 		links = append(links, opdsLink{Rel: opdsRelNext, Type: opdsMIMELinkAcq, Href: opdsBuildURL(basePath, nextParams)})
@@ -1395,7 +1395,7 @@ func (s *Server) opdsSuwayomiChapterMetadata(w http.ResponseWriter, r *http.Requ
 	// automatically re-indexes if the underlying archive file was replaced).
 	pages, lErr := s.listPagesDetached(r.Context(), book)
 	if lErr != nil {
-		s.archiveErrorForBook(w, book.ID, lErr)
+		s.archiveErrorForBook(w, book.PublicID(), lErr)
 		return
 	}
 	pageCount := len(pages)
@@ -1575,7 +1575,7 @@ func opdsKomgaPageLinks(r *http.Request, basePath string, baseParams url.Values,
 		prevParams.Set("page", strconv.Itoa(page-1))
 		links = append(links, opdsLink{Rel: opdsRelPrev, Type: linkType, Href: opdsBuildURL(basePath, prevParams)})
 	}
-	if int64((page+1)*size) < total {
+	if total > 0 && size > 0 && int64(page) < (total-1)/int64(size) {
 		nextParams := cloneURLValues(params)
 		nextParams.Set("page", strconv.Itoa(page+1))
 		links = append(links, opdsLink{Rel: opdsRelNext, Type: linkType, Href: opdsBuildURL(basePath, nextParams)})
@@ -1694,15 +1694,16 @@ func (s *Server) renderKomgaSeriesFeed(
 	entries := make([]opdsEntry, 0, len(items))
 	for _, it := range items {
 		meta := metaMap[it.ID]
-		thumbHref := opdsKomgaBase + "/series/" + url.PathEscape(it.ID) + "/thumbnail"
+		pubID := it.PublicID()
+		thumbHref := opdsKomgaBase + "/series/" + url.PathEscape(pubID) + "/thumbnail"
 		entries = append(entries, opdsEntry{
-			ID:      it.ID,
+			ID:      pubID,
 			Title:   opdsSeriesDisplayTitle(it, meta),
 			Updated: opdsSeriesUpdatedAt(it),
 			Authors: opdsSeriesAuthors(meta),
 			Summary: strings.TrimSpace(meta.Summary),
 			Links: []opdsLink{
-				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/series/" + url.PathEscape(it.ID)},
+				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/series/" + url.PathEscape(pubID)},
 				{Rel: opdsRelImage, Type: "image/jpeg", Href: thumbHref},
 				{Rel: opdsRelThumbnail, Type: "image/jpeg", Href: thumbHref},
 			},
@@ -1759,12 +1760,13 @@ func (s *Server) opdsKomgaLibraries(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	entries := make([]opdsEntry, 0, len(libs))
 	for _, lib := range libs {
+		pubID := lib.PublicID()
 		entries = append(entries, opdsEntry{
-			ID:      lib.ID,
+			ID:      pubID,
 			Title:   lib.Name,
 			Updated: now,
 			Links: []opdsLink{
-				{Rel: opdsRelSubsection, Type: opdsMIMELinkNav, Href: opdsKomgaBase + "/libraries/" + url.PathEscape(lib.ID)},
+				{Rel: opdsRelSubsection, Type: opdsMIMELinkNav, Href: opdsKomgaBase + "/libraries/" + url.PathEscape(pubID)},
 			},
 		})
 	}
@@ -1778,7 +1780,15 @@ func (s *Server) opdsKomgaLibraries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) opdsKomgaLibrarySeries(w http.ResponseWriter, r *http.Request) {
-	libID := chi.URLParam(r, "libraryID")
+	libID, err := s.store.ResolveLibraryID(r.Context(), chi.URLParam(r, "libraryID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	if !s.store.IsLibraryVisible(r.Context(), libID) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return
@@ -1792,9 +1802,10 @@ func (s *Server) opdsKomgaLibrarySeries(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
+	pubID := lib.PublicID()
 	s.renderKomgaSeriesFeed(
 		w, r,
-		lib.ID, lib.Name, opdsKomgaBase+"/libraries/"+url.PathEscape(lib.ID), url.Values{},
+		pubID, lib.Name, opdsKomgaBase+"/libraries/"+url.PathEscape(pubID), url.Values{},
 		database.SeriesQuery{LibraryIDs: []string{lib.ID}, Sort: "metadata.titleSort,asc"},
 	)
 }
@@ -1808,12 +1819,13 @@ func (s *Server) opdsKomgaCollections(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]opdsEntry, 0, len(cols))
 	for _, c := range cols {
+		pubID := c.PublicID()
 		entries = append(entries, opdsEntry{
-			ID:      c.ID,
+			ID:      pubID,
 			Title:   c.Name,
 			Updated: c.UpdatedAt.UTC(),
 			Links: []opdsLink{
-				{Rel: opdsRelSubsection, Type: opdsMIMELinkNav, Href: opdsKomgaBase + "/collections/" + url.PathEscape(c.ID)},
+				{Rel: opdsRelSubsection, Type: opdsMIMELinkNav, Href: opdsKomgaBase + "/collections/" + url.PathEscape(pubID)},
 			},
 		})
 	}
@@ -1854,25 +1866,27 @@ func (s *Server) opdsKomgaCollectionSeries(w http.ResponseWriter, r *http.Reques
 	entries := make([]opdsEntry, 0, len(items))
 	for _, it := range items {
 		meta := metaMap[it.ID]
-		thumbHref := opdsKomgaBase + "/series/" + url.PathEscape(it.ID) + "/thumbnail"
+		serPubID := it.PublicID()
+		thumbHref := opdsKomgaBase + "/series/" + url.PathEscape(serPubID) + "/thumbnail"
 		entries = append(entries, opdsEntry{
-			ID:      it.ID,
+			ID:      serPubID,
 			Title:   opdsSeriesDisplayTitle(it, meta),
 			Updated: opdsSeriesUpdatedAt(it),
 			Authors: opdsSeriesAuthors(meta),
 			Summary: strings.TrimSpace(meta.Summary),
 			Links: []opdsLink{
-				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/series/" + url.PathEscape(it.ID)},
+				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/series/" + url.PathEscape(serPubID)},
 				{Rel: opdsRelImage, Type: "image/jpeg", Href: thumbHref},
 				{Rel: opdsRelThumbnail, Type: "image/jpeg", Href: thumbHref},
 			},
 		})
 	}
+	colPubID := col.PublicID()
 	writeOPDSFeed(w, opdsFeed{
-		ID:      col.ID,
+		ID:      colPubID,
 		Title:   col.Name,
 		Updated: col.UpdatedAt.UTC(),
-		Links:   opdsKomgaPageLinks(r, opdsKomgaBase+"/collections/"+url.PathEscape(col.ID), url.Values{}, page, size, total, false),
+		Links:   opdsKomgaPageLinks(r, opdsKomgaBase+"/collections/"+url.PathEscape(colPubID), url.Values{}, page, size, total, false),
 		Entries: entries,
 	})
 }
@@ -1886,13 +1900,14 @@ func (s *Server) opdsKomgaReadLists(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]opdsEntry, 0, len(rls))
 	for _, rl := range rls {
+		pubID := rl.PublicID()
 		entries = append(entries, opdsEntry{
-			ID:      rl.ID,
+			ID:      pubID,
 			Title:   rl.Name,
 			Updated: rl.UpdatedAt.UTC(),
 			Summary: rl.Summary,
 			Links: []opdsLink{
-				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/readlists/" + url.PathEscape(rl.ID)},
+				{Rel: opdsRelSubsection, Type: opdsMIMELinkAcq, Href: opdsKomgaBase + "/readlists/" + url.PathEscape(pubID)},
 			},
 		})
 	}
@@ -1949,8 +1964,9 @@ func buildKomgaOPDSBookEntry(
 	if includeSeriesTitle && seriesTitle != "" {
 		title = seriesTitle + " - " + book.Name
 	}
-	thumbHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/thumbnail"
-	smallThumbHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/thumbnail/small"
+	pubID := book.PublicID()
+	thumbHref := opdsKomgaBase + "/books/" + url.PathEscape(pubID) + "/thumbnail"
+	smallThumbHref := opdsKomgaBase + "/books/" + url.PathEscape(pubID) + "/thumbnail/small"
 
 	var links []opdsLink
 	isEPUB := archive.IsEPUB(book.Name)
@@ -1963,7 +1979,7 @@ func buildKomgaOPDSBookEntry(
 			if hasProg && !prog.Completed && prog.Page != nil && *prog.Page > 0 {
 				lastRead = min(book.PageCount, *prog.Page)
 			}
-			href := opdsKomgaBase + "/books/" + url.PathEscape(book.ID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true"
+			href := opdsKomgaBase + "/books/" + url.PathEscape(pubID) + "/pages/{pageNumber}?zero_based=true&updateProgress=true"
 			if archive.IsPDF(book.Name) {
 				href += "&convert=jpeg"
 			}
@@ -1981,7 +1997,7 @@ func buildKomgaOPDSBookEntry(
 			links = append(links, opdsLink{
 				Rel:  opdsRelSubsection,
 				Type: opdsMIMELinkAcq,
-				Href: opdsKomgaBase + "/books/" + url.PathEscape(book.ID),
+				Href: opdsKomgaBase + "/books/" + url.PathEscape(pubID),
 			})
 		}
 	}
@@ -1989,7 +2005,7 @@ func buildKomgaOPDSBookEntry(
 		links = append(links, opdsLink{
 			Rel:   opdsRelAcquisition,
 			Type:  "application/epub+zip",
-			Href:  bookFileDownloadURL(book.ID),
+			Href:  bookFileDownloadURL(pubID),
 			Title: "下载 EPUB 原文件",
 		})
 	}
@@ -1999,7 +2015,7 @@ func buildKomgaOPDSBookEntry(
 	)
 
 	return opdsEntry{
-		ID:      book.ID,
+		ID:      pubID,
 		Title:   title,
 		Updated: opdsBookUpdatedAt(book),
 		Authors: opdsSeriesAuthors(meta),
@@ -2155,7 +2171,8 @@ func (s *Server) opdsKomgaReadListBooks(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
-	s.renderKomgaBookEntries(w, r, rl.ID, rl.Name, opdsKomgaBase+"/readlists/"+url.PathEscape(rl.ID), books, total, page, size, true)
+	rlPubID := rl.PublicID()
+	s.renderKomgaBookEntries(w, r, rlPubID, rl.Name, opdsKomgaBase+"/readlists/"+url.PathEscape(rlPubID), books, total, page, size, true)
 }
 
 func (s *Server) opdsKomgaSeriesBooks(w http.ResponseWriter, r *http.Request) {
@@ -2184,9 +2201,10 @@ func (s *Server) opdsKomgaSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	serPubID := series.PublicID()
 	s.renderKomgaBookEntries(
 		w, r,
-		series.ID, opdsSeriesDisplayTitle(series, meta), opdsKomgaBase+"/series/"+url.PathEscape(series.ID),
+		serPubID, opdsSeriesDisplayTitle(series, meta), opdsKomgaBase+"/series/"+url.PathEscape(serPubID),
 		books, total, page, size, false,
 	)
 }
@@ -2240,7 +2258,8 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 		s.writeDBError(w, r, err)
 		return
 	}
-	detailHref := opdsKomgaBase + "/books/" + url.PathEscape(book.ID)
+	bookPubID := book.PublicID()
+	detailHref := opdsKomgaBase + "/books/" + url.PathEscape(bookPubID)
 	selfHref := detailHref
 	isPDF := archive.IsPDF(book.Name)
 	isEPUB := archive.IsEPUB(book.Name)
@@ -2263,7 +2282,7 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	if read || !isColdProtected {
 		pages, err := s.listPagesDetached(r.Context(), book)
 		if err != nil {
-			s.archiveErrorForBook(w, book.ID, err)
+			s.archiveErrorForBook(w, book.PublicID(), err)
 			return
 		}
 		book.PageCount = len(pages)
@@ -2299,7 +2318,7 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	}
 
 	writeOPDSFeed(w, opdsFeed{
-		ID:          "book:" + book.ID,
+		ID:          "book:" + bookPubID,
 		Title:       book.Name,
 		Updated:     opdsBookUpdatedAt(book),
 		Acquisition: true,

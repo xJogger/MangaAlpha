@@ -229,6 +229,8 @@
   // Called on every route change so a stale page response can never render over
   // the new view (and can never trigger a global 401 redirect after navigation). (INVARIANT(§6.2))
   function teardownShelfObserver() {
+    state.shelfOverlayCleanup?.();
+    state.shelfOverlayCleanup = null;
     state.shelfResizeCleanup?.();
     state.shelfResizeCleanup = null;
     if (state.shelfObserver) {
@@ -1048,6 +1050,45 @@
 
   let modalScroll = null;
   let activeConfirmCleanup = null;
+  let activeModalKeyDown = null;
+
+  // Guard modal/confirm backdrops against accidental dismiss when the user drags
+  // text selection from inside the dialog and releases outside onto the backdrop.
+  // Requires primary-button press on backdropEl, release on backdropEl (if fired),
+  // and final click target === backdropEl. INVARIANT(§6.1)
+  function bindBackdropDismiss(backdropEl, onDismiss) {
+    if (!backdropEl || typeof backdropEl.addEventListener !== 'function' || backdropEl.__backdropDismissBound) return;
+    backdropEl.__backdropDismissBound = true;
+    let downOnBackdrop = false;
+    let upSeen = false;
+    let upOnBackdrop = false;
+    const reset = () => {
+      downOnBackdrop = false;
+      upSeen = false;
+      upOnBackdrop = false;
+    };
+    const onDown = (e) => {
+      const isPrimary = typeof e.button !== 'number' || e.button === 0;
+      downOnBackdrop = Boolean(isPrimary && e.target === backdropEl);
+      upSeen = false;
+      upOnBackdrop = false;
+    };
+    const onUp = (e) => {
+      if (!downOnBackdrop) return;
+      upSeen = true;
+      upOnBackdrop = Boolean(e.target === backdropEl);
+    };
+    backdropEl.addEventListener('pointerdown', onDown);
+    backdropEl.addEventListener('mousedown', onDown);
+    backdropEl.addEventListener('pointerup', onUp);
+    backdropEl.addEventListener('mouseup', onUp);
+    backdropEl.addEventListener('pointercancel', reset);
+    backdropEl.addEventListener('click', (e) => {
+      const shouldDismiss = Boolean(downOnBackdrop && (!upSeen || upOnBackdrop) && e.target === backdropEl);
+      reset();
+      if (shouldDismiss && typeof onDismiss === 'function') onDismiss();
+    });
+  }
 
   function hasAnyOverlayOpen() {
     const mr = document.getElementById('modal-root');
@@ -1070,6 +1111,10 @@
   }
 
   function closeModal() {
+    if (activeModalKeyDown && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', activeModalKeyDown, false);
+      activeModalKeyDown = null;
+    }
     const root = document.getElementById('modal-root');
     if (root) {
       if (root.contains(document.activeElement)) document.activeElement.blur();
@@ -1078,13 +1123,15 @@
     syncModalBodyLock();
   }
 
-  function openModal({ title, subheadHTML = '', bodyHTML, footHTML = '', maxWidth = '760px', onMount }) {
+  function openModal({ title, subheadHTML = '', bodyHTML, footHTML = '', maxWidth = '760px', anchored = false, stable = false, onMount }) {
     const root = document.getElementById('modal-root');
     if (!modalScroll) modalScroll = { x: window.scrollX, y: window.scrollY };
     document.body.classList.add('modal-open');
+    const backdropCls = anchored ? 'modal-backdrop modal-backdrop-anchored' : 'modal-backdrop';
+    const dialogCls = stable ? 'modal-dialog modal-dialog-stable' : 'modal-dialog';
     root.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal-dialog" style="max-width:${esc(maxWidth)}">
+      <div class="${backdropCls}" id="modal-backdrop">
+        <div class="${dialogCls}" style="max-width:${esc(maxWidth)}">
           <div class="modal-head">
             <h3>${esc(title)}</h3>
             <button type="button" class="btn btn-sm" style="flex-shrink:0" id="modal-close-btn">关闭</button>
@@ -1095,9 +1142,22 @@
         </div>
       </div>`;
     document.getElementById('modal-close-btn').onclick = closeModal;
-    document.getElementById('modal-backdrop').addEventListener('click', (e) => {
-      if (e.target.id === 'modal-backdrop') closeModal();
-    });
+    bindBackdropDismiss(document.getElementById('modal-backdrop'), closeModal);
+    if (activeModalKeyDown && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', activeModalKeyDown, false);
+      activeModalKeyDown = null;
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      activeModalKeyDown = (e) => {
+        if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+        if (activeConfirmCleanup || activeActionMenu) return;
+        if (typeof document.getElementById === 'function' && document.getElementById('confirm-backdrop')) return;
+        if (!document.getElementById('modal-backdrop')) return;
+        e.preventDefault();
+        closeModal();
+      };
+      document.addEventListener('keydown', activeModalKeyDown, false);
+    }
     if (onMount) onMount(document.getElementById('modal-body'));
   }
 
@@ -1145,9 +1205,12 @@
         const currentUserId = (state.auth && state.auth.userId) || '';
         resolve(Boolean(accepted) && routeSeq === openedRouteSeq && currentUserId === openedUserId);
       };
+      // Highest-priority Escape tier: stopImmediatePropagation prevents falling through
+      // to lower popovers or underlying openModal on the same document node. INVARIANT(§6.1)
       const onKeyDown = (e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
+          if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
           e.stopPropagation();
           finish(false);
           return;
@@ -1193,9 +1256,7 @@
       document.getElementById('confirm-close-btn').onclick = () => finish(false);
       document.getElementById('confirm-cancel-btn').onclick = () => finish(false);
       document.getElementById('confirm-ok-btn').onclick = () => finish(true);
-      document.getElementById('confirm-backdrop').addEventListener('click', (e) => {
-        if (e.target.id === 'confirm-backdrop') finish(false);
-      });
+      bindBackdropDismiss(document.getElementById('confirm-backdrop'), () => finish(false));
       focusIfDesktop(document.getElementById('confirm-cancel-btn'));
     });
   }
@@ -1549,14 +1610,17 @@
 
   function handleActionMenuKeydown(event) {
     if (event.key !== 'Escape' || !activeActionMenu) return;
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.getElementById('confirm-backdrop')) return;
     event.preventDefault();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    if (typeof event.stopPropagation === 'function') event.stopPropagation();
     closeActionMenu(true);
   }
 
   // --- Navigation ---
 
   document.addEventListener('click', handleActionMenuClick);
-  document.addEventListener('keydown', handleActionMenuKeydown);
+  document.addEventListener('keydown', handleActionMenuKeydown, true);
   document.addEventListener('focusin', ({ target }) => {
     if (activeActionMenu && target !== activeActionMenu.trigger && !activeActionMenu.panel.contains(target)) closeActionMenu();
   });
@@ -1747,23 +1811,45 @@
     { key: 'scrape_status', label: '匹配', values: { matched: '已匹配', manual: '手动指定', ambiguous: '同名待确认', unmatched: '未匹配', none: '尚未刮削', pending: '尚未刮削' } },
     { key: 'oneshot', label: '形态', values: { true: '单本 One-Shot', false: '多卷系列' } },
     { key: 'status', label: '连载', values: { ONGOING: '连载中', ENDED: '已完结', HIATUS: '休刊', ABANDONED: '中止' } },
-    { key: 'genre', label: '类型' },
-    { key: 'tag', label: '标签' },
+    { key: 'nsfw', label: '分级', values: { exclude: '排除 NSFW', false: '排除 NSFW', only: '仅看 NSFW', true: '仅看 NSFW' }, ignoreValues: { all: true }, excludeValues: { exclude: true, false: true } },
+    { key: 'genre_all', legacyKey: 'genre', label: '类型', multi: true },
+    { key: 'exclude_genre', label: '排除类型', multi: true, exclude: true },
+    { key: 'tag_all', legacyKey: 'tag', label: '标签', multi: true },
+    { key: 'exclude_tag', label: '排除标签', multi: true, exclude: true },
     { key: 'publisher', label: '出版社' },
     { key: 'author', label: '作者' },
   ];
 
   function filterChipsHTML(sp) {
     const chips = [];
+    const readMulti = (key) => {
+      if (!sp) return [];
+      const list = typeof sp.getAll === 'function' ? sp.getAll(key) : [sp.get(key)];
+      return list.map((v) => String(v || '').trim()).filter(Boolean);
+    };
     for (const def of FILTER_CHIP_DEFS) {
+      if (def.multi) {
+        const seen = new Set();
+        const combined = readMulti(def.key).concat(def.legacyKey ? readMulti(def.legacyKey) : []);
+        for (const val of combined) {
+          if (seen.has(val)) continue;
+          seen.add(val);
+          const extraCls = def.exclude ? ' filter-chip-exclude' : '';
+          chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" data-filter-value="${esc(val)}" title="移除该筛选条件">${esc(def.label)}<strong>${esc(val)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
+        }
+        continue;
+      }
       const raw = (sp.get(def.key) || '').trim();
       if (!raw) continue;
+      if (def.ignoreValues && Object.prototype.hasOwnProperty.call(def.ignoreValues, raw.toLowerCase())) continue;
       // Own-property lookup only: values such as `constructor`/`toString` must
       // render as the raw filter value, never as inherited function source. (INVARIANT(§6.1))
       const text = def.values && Object.prototype.hasOwnProperty.call(def.values, raw)
         ? def.values[raw]
         : raw;
-      chips.push(`<button type="button" class="chip chip-removable" data-filter-clear="${esc(def.key)}" title="移除该筛选条件">${esc(def.label)}<strong>${esc(text)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
+      const isExclude = Boolean(def.exclude || (def.excludeValues && Object.prototype.hasOwnProperty.call(def.excludeValues, raw.toLowerCase())));
+      const extraCls = isExclude ? ' filter-chip-exclude' : '';
+      chips.push(`<button type="button" class="chip chip-removable${extraCls}" data-filter-clear="${esc(def.key)}" title="移除该筛选条件">${esc(def.label)}<strong>${esc(text)}</strong><span class="chip-x" aria-hidden="true">×</span></button>`);
     }
     if (chips.length > 1) chips.push('<button type="button" class="chip chip-clear" id="f-clear-all">清除全部</button>');
     return chips.join('');

@@ -343,6 +343,18 @@ func (m *Manager) executeScrape(ctx context.Context, run ScrapeRun, flush <-chan
 	}
 	stopFlush()
 	<-flushed
+	// Drain search_fts_dirty strictly after <-flushed and BEFORE m.mu.Lock() so
+	// lock order (ftsMu -> beginTx) never nests under extmeta.Manager.mu. INVARIANT(§2.8, §2.9)
+	if ctx.Err() == nil {
+		if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+			if m.logger != nil {
+				m.logger.Warn("drain search FTS after metadata scrape failed", "runId", run.ID, "error", drainErr)
+			}
+			m.store.NotifyBookSearchDirty()
+		}
+	} else {
+		m.store.NotifyBookSearchDirty()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {

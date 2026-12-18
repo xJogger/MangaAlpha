@@ -37,6 +37,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/updater"
+	"github.com/xJogger/fake-komga-115/internal/upgrade"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 	"golang.org/x/time/rate"
 )
@@ -76,36 +77,43 @@ type Options struct {
 }
 
 type App struct {
-	server     *http.Server
-	httpSrv    *httpserver.Server
-	rawHandler http.Handler
-	routes     http.Handler
-	store      *database.Store
-	scanner    *scanner.Manager
-	ingest     *ingest.Coordinator
-	fsWatch    *fswatch.Manager
-	cd2Watch   *cd2watch.Subscriber
-	pipelines  *pipeline.Manager
-	thumbs     *thumbnail.Service
-	covers     *thumbnail.BatchManager
-	tasks      *maintenance.Manager
-	cache      *cache.Manager
-	archive    *archive.Service
-	webdavMgr  *webdav.Manager
-	Kobo       *kobo.Service
-	bangumi    *bangumi.Service
-	metadata   *extmeta.Manager
-	updater    *updater.Service
-	feedback   *feedback.Service
-	diag       *diagnostics.Recorder
-	logger     *slog.Logger
-	listenAddr atomic.Value
-	warmCancel context.CancelFunc
-	warmDone   chan struct{}
-	publicCov  *publicBangumiCoverFetcher
-	closeOnce  sync.Once
-	closeDone  chan struct{}
-	closeErr   error
+	server        *http.Server
+	httpSrv       *httpserver.Server
+	rawHandler    http.Handler
+	routes        http.Handler
+	store         *database.Store
+	scanner       *scanner.Manager
+	ingest        *ingest.Coordinator
+	fsWatch       *fswatch.Manager
+	cd2Watch      *cd2watch.Subscriber
+	pipelines     *pipeline.Manager
+	thumbs        *thumbnail.Service
+	covers        *thumbnail.BatchManager
+	tasks         *maintenance.Manager
+	cache         *cache.Manager
+	archive       *archive.Service
+	webdavMgr     *webdav.Manager
+	Kobo          *kobo.Service
+	bangumi       *bangumi.Service
+	metadata      *extmeta.Manager
+	updater       *updater.Service
+	feedback      *feedback.Service
+	diag          *diagnostics.Recorder
+	logger        *slog.Logger
+	upgradeGate   *upgrade.Gate
+	listenAddr    atomic.Value
+	warmCancel    context.CancelFunc
+	warmDone      chan struct{}
+	upgradeCtx    context.Context
+	upgradeCancel context.CancelFunc
+	upgradeWG     sync.WaitGroup
+	bgGateCtx     context.Context
+	bgGateCancel  context.CancelFunc
+	bgGateWG      sync.WaitGroup
+	publicCov     *publicBangumiCoverFetcher
+	closeOnce     sync.Once
+	closeDone     chan struct{}
+	closeErr      error
 
 	host           string
 	port           int
@@ -158,9 +166,13 @@ func New(ctx context.Context, options Options) (*App, error) {
 
 	stageStart := time.Now()
 	options.Logger.Info("startup stage start", "stage", "database")
+	upgradeGate := upgrade.NewGate(options.Logger)
 	store, err := database.OpenWithOptions(filepath.Join(dataDir, "fake-komga-115.db"), database.OpenOptions{
-		Logger:        options.Logger,
-		FTSStartDelay: stagger.FTSStartDelay,
+		Logger:             options.Logger,
+		FTSStartDelay:      stagger.FTSStartDelay,
+		DeferUpgradeToGate: true,
+		DeferFTSStart:      true,
+		UpgradeGate:        upgradeGate,
 	})
 	if err != nil {
 		diagRecorder.Record(diagnostics.Event{
@@ -207,7 +219,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 
 	stageStart = time.Now()
 	options.Logger.Info("startup stage start", "stage", "bangumi")
-	bangumiService, err := bangumi.NewService(store, filepath.Join(dataDir, "bangumi"), options.Logger)
+	bangumiService, err := bangumi.NewServiceDeferred(store, filepath.Join(dataDir, "bangumi"), options.Logger)
 	if err != nil {
 		archiveService.Close()
 		_ = cacheManager.Close()
@@ -327,7 +339,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return metadataManager.FetchBookCover(ctx, sourceID, entryID, parentEntryID, coverURL)
 	})
 	thumbnailService.SetNSFWFallbackCoverFetcher(metadataManager.FetchFallbackNSFWCover, metadataManager.InvalidateFallbackCoverCache)
-	metadataManager.StartScheduler()
 
 	coverManager := thumbnail.NewBatchManager(
 		store, archiveService, thumbnailService, options.Logger,
@@ -335,7 +346,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	maintenanceManager := maintenance.New(
 		store, archiveService, thumbnailService, options.Logger,
 	)
-	pipelineManager := pipeline.New(
+	pipelineManager := pipeline.NewDeferred(
 		store, scanManager, bangumiService, coverManager, options.Logger,
 	)
 	pipelineManager.SetMetadataManager(metadataManager)
@@ -371,7 +382,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService)
+	).WithServices(webdavManager, bangumiService).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
 	if err := handler.CleanupMetadataUploads(); err != nil {
 		options.Logger.Warn("clean up stale metadata uploads", "code", diagnostics.ClassifyError(err))
 	}
@@ -388,11 +399,30 @@ func New(ctx context.Context, options Options) (*App, error) {
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
+	needMainUpgrade, err := store.NeedsStartupUpgrade(context.Background())
+	if err != nil {
+		pipelineManager.Close()
+		koboService.Close()
+		metadataManager.Close()
+		thumbnailService.Close()
+		_ = bangumiService.Close()
+		archiveService.Close()
+		_ = cacheManager.Close()
+		scanManager.Close()
+		store.Close()
+		return nil, fmt.Errorf("check main startup upgrade: %w", err)
+	}
+	needBangumiUpgrade := bangumiService != nil && bangumiService.HasPendingStartupUpgrade()
+	needExtmetaUpgrade := metadataManager != nil && metadataManager.HasPendingStartupUpgrade()
+
+	upgradeCtx, upgradeCancel := context.WithCancel(context.Background())
+	bgGateCtx, bgGateCancel := context.WithCancel(context.Background())
 	a := &App{
 		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, fsWatch: fsWatchManager, cd2Watch: cd2WatchSubscriber, pipelines: pipelineManager,
 		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, bangumi: bangumiService,
 		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
+		upgradeGate: upgradeGate, upgradeCtx: upgradeCtx, upgradeCancel: upgradeCancel,
+		bgGateCtx: bgGateCtx, bgGateCancel: bgGateCancel,
 		publicCov: publicCoverFetcher, Kobo: koboService,
 		host: options.Host, port: effectivePort, portManagedBy: portManagedBy, onPortChanged: options.OnPortChanged,
 		stagger: stagger, initStartedAt: initStart,
@@ -400,9 +430,89 @@ func New(ctx context.Context, options Options) (*App, error) {
 		drainDelay:   defaultOldPortDrainWait,
 		shutdownCh:   make(chan struct{}),
 	}
+	if needMainUpgrade || needBangumiUpgrade || needExtmetaUpgrade {
+		upgradeGate.BeginUpgrade()
+		if needMainUpgrade {
+			upgradeGate.RegisterTask("main_db_upgrade", "升级主数据库索引与短 ID")
+		}
+		if needBangumiUpgrade {
+			upgradeGate.RegisterTask("bangumi_db_upgrade", "升级 Bangumi 离线数据库索引")
+		}
+		if needExtmetaUpgrade {
+			upgradeGate.RegisterTask("extmeta_db_upgrade", "升级外部元数据侧车索引")
+		}
+		// Coordinate one-time startup migrations off the main startup thread while binding
+		// lifecycle strictly to App.Shutdown/App.Close before store.Close(). INVARIANT(§2.9)
+		a.upgradeWG.Add(1)
+		go func() {
+			defer a.upgradeWG.Done()
+			var mainErr error
+			if needMainUpgrade {
+				mainErr = store.RunStartupUpgrade(upgradeCtx, upgradeGate)
+				if upgradeCtx.Err() != nil {
+					return
+				}
+			}
+			if needBangumiUpgrade {
+				upgradeGate.UpdateProgress("bangumi_db_upgrade", 0, 1, "upgrading local Bangumi offline archive")
+				bErr := bangumiService.WaitStartupUpgrade(upgradeCtx)
+				upgradeGate.FinishTask("bangumi_db_upgrade", bErr)
+				if upgradeCtx.Err() != nil {
+					return
+				}
+			}
+			if needExtmetaUpgrade {
+				upgradeGate.UpdateProgress("extmeta_db_upgrade", 0, 1, "upgrading local external metadata sidecars")
+				eErr := metadataManager.WaitStartupUpgrade(upgradeCtx)
+				upgradeGate.FinishTask("extmeta_db_upgrade", eErr)
+				if upgradeCtx.Err() != nil {
+					return
+				}
+			}
+			if mainErr != nil {
+				return
+			}
+			upgradeGate.MarkReady()
+		}()
+	}
+
+	// Gate routine background tasks behind UpgradeMaintenanceGate without blocking startup. INVARIANT(§2.9)
+	store.StartSearchFTSWorker(stagger.FTSStartDelay)
+	a.runAfterUpgrade(metadataManager.StartScheduler)
+	a.runAfterUpgrade(bangumiService.StartBackgroundLoops)
+	a.runAfterUpgrade(pipelineManager.StartScheduler)
+	a.runAfterUpgrade(func() {
+		bangumiService.StartLegacyArchiveAutoUpgrade(stagger.BangumiAutoUpgradeDelay)
+	})
 	handler.WithPortSwitcher(a.SwitchPort)
 	options.Logger.Info("application initialized", "port", effectivePort, "port_managed_by", portManagedBy, "duration_ms", time.Since(initStart).Milliseconds())
 	return a, nil
+}
+
+// UpgradeGate returns the startup UpgradeMaintenanceGate coordinating one-time major migrations.
+func (a *App) UpgradeGate() *upgrade.Gate {
+	if a == nil {
+		return nil
+	}
+	return a.upgradeGate
+}
+
+func (a *App) runAfterUpgrade(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a.upgradeGate == nil || a.upgradeGate.Ready() {
+		fn()
+		return
+	}
+	a.bgGateWG.Add(1)
+	go func() {
+		defer a.bgGateWG.Done()
+		if err := a.upgradeGate.WaitReady(a.bgGateCtx); err != nil {
+			return
+		}
+		fn()
+	}()
 }
 
 func (a *App) Diagnostics() *diagnostics.Recorder { return a.diag }
@@ -669,6 +779,11 @@ func (a *App) Start() (<-chan error, error) {
 	stagger := a.stagger
 	go func() {
 		defer close(a.warmDone)
+		if a.upgradeGate != nil {
+			if err := a.upgradeGate.WaitReady(ctx); err != nil {
+				return
+			}
+		}
 		var bgWG sync.WaitGroup
 		bgWG.Add(1)
 		go func() {
@@ -688,14 +803,18 @@ func (a *App) Start() (<-chan error, error) {
 				a.metadata.StartGalleryMaintenance()
 			}()
 		}
+		if a.fsWatch != nil {
+			a.fsWatch.Start(ctx)
+		}
+		if a.cd2Watch != nil {
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				a.cd2Watch.Start()
+			}()
+		}
 		bgWG.Wait()
 	}()
-	if a.fsWatch != nil {
-		a.fsWatch.Start(ctx)
-	}
-	if a.cd2Watch != nil {
-		a.cd2Watch.Start()
-	}
 	go a.serveHTTP(inst, listener)
 	return errCh, nil
 }
@@ -764,10 +883,27 @@ func (a *App) Shutdown(ctx context.Context) error {
 			errs = append(errs, koboErr)
 		}
 	}
+	upgradeDone := make(chan struct{})
+	go func() {
+		defer close(upgradeDone)
+		a.upgradeWG.Wait()
+		a.bgGateWG.Wait()
+	}()
+	select {
+	case <-upgradeDone:
+	case <-ctx.Done():
+		errs = append(errs, ctx.Err())
+	}
 	return errors.Join(errs...)
 }
 
 func (a *App) cancelWork() {
+	if a.upgradeCancel != nil {
+		a.upgradeCancel()
+	}
+	if a.bgGateCancel != nil {
+		a.bgGateCancel()
+	}
 	if a.Kobo != nil {
 		a.Kobo.Stop()
 	}
@@ -835,6 +971,8 @@ func (a *App) closeResources() error {
 	if a.warmDone != nil {
 		<-a.warmDone
 	}
+	a.upgradeWG.Wait()
+	a.bgGateWG.Wait()
 	if a.fsWatch != nil {
 		a.fsWatch.Close()
 	}

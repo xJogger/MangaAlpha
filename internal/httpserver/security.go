@@ -3,6 +3,7 @@ package httpserver
 import (
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -522,20 +523,71 @@ func isUnsafeHTTPMethod(method string) bool {
 	}
 }
 
+func isReadOnlyKomgaSearchPath(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	return r.URL.Path == "/api/v1/series/list" || r.URL.Path == "/api/v1/books/list"
+}
+
+func isAllowedReadOnlySearchContentType(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(mediaType), "application/json")
+}
+
 // checkSameOriginCSRF blocks cross-origin browser state-changing requests while remaining
 // 100% compatible with plain LAN HTTP (where browsers omit Sec-Fetch-Site) and native
-// Komga clients (Mihon/Koharia/curl) that do not send browser Origin/Referer headers. INVARIANT(§5.14)
-func checkSameOriginCSRF(r *http.Request) bool {
+// Komga clients (Mihon/Koharia/curl) that do not send browser Origin/Referer headers.
+// Only strictly read-only Komga search endpoints (POST /api/v1/series/list and /books/list)
+// tolerate a Referer-only host/port mismatch from non-browser JSON clients while still
+// rejecting cross-site Sec-Fetch-Site, non-same-origin/null Origin, and simple form Content-Types.
+// INVARIANT(§5.14)
+func (s *Server) checkSameOriginCSRF(r *http.Request) bool {
 	if r == nil || !isUnsafeHTTPMethod(r.Method) {
 		return true
 	}
-	return checkSameOriginBrowserRequest(r)
+	if isReadOnlyKomgaSearchPath(r) {
+		return s.checkReadOnlyKomgaSearchCSRF(r)
+	}
+	return s.checkSameOriginBrowserRequest(r)
+}
+
+func (s *Server) checkReadOnlyKomgaSearchCSRF(r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+			return false
+		}
+	}
+	if !isAllowedReadOnlySearchContentType(r) {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return s.matchesRequestOriginHost(r, u.Scheme, u.Host)
+	}
+	return true
 }
 
 // checkSameOriginBrowserRequest validates browser same-origin headers (Sec-Fetch-Site,
 // Origin, Referer) without exempting GET, while allowing plain LAN HTTP and native
 // clients (such as KMReader/Mihon/curl) that do not send browser fetch metadata. INVARIANT(§5.14)
-func checkSameOriginBrowserRequest(r *http.Request) bool {
+func (s *Server) checkSameOriginBrowserRequest(r *http.Request) bool {
 	if r == nil {
 		return true
 	}
@@ -552,32 +604,68 @@ func checkSameOriginBrowserRequest(r *http.Request) bool {
 		if err != nil || u.Host == "" {
 			return false
 		}
-		return sameHostPort(u.Scheme, u.Host, r.Host)
+		return s.matchesRequestOriginHost(r, u.Scheme, u.Host)
 	}
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
 		u, err := url.Parse(referer)
 		if err != nil || u.Host == "" {
 			return false
 		}
-		return sameHostPort(u.Scheme, u.Host, r.Host)
+		return s.matchesRequestOriginHost(r, u.Scheme, u.Host)
 	}
 	return true
 }
 
-func sameHostPort(originScheme, originHost, reqHost string) bool {
-	return normalizeHostPort(originScheme, originHost) == normalizeHostPort(originScheme, reqHost)
+func (s *Server) requestScheme(r *http.Request) string {
+	if s.isHTTPSRequest(r) {
+		return "https"
+	}
+	return "http"
+}
+
+func (s *Server) matchesRequestOriginHost(r *http.Request, originScheme, originHost string) bool {
+	if r == nil {
+		return false
+	}
+	reqScheme := s.requestScheme(r)
+	if sameHostPort(originScheme, originHost, reqScheme, r.Host) {
+		return true
+	}
+	if s != nil && s.trustedProxies != nil && s.trustedProxies.isTrustedRequest(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			firstHop, _, _ := strings.Cut(xfh, ",")
+			if sameHostPort(originScheme, originHost, reqScheme, firstHop) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sameHostPort(originScheme, originHost, reqScheme, reqHost string) bool {
+	normOrigin := normalizeHostPort(originScheme, originHost)
+	normReq := normalizeHostPort(reqScheme, reqHost)
+	return normOrigin != "" && normOrigin == normReq
 }
 
 func normalizeHostPort(scheme, hostPort string) string {
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
 	hostPort = strings.ToLower(strings.TrimSpace(hostPort))
 	if hostPort == "" {
 		return ""
 	}
 	host, port, err := net.SplitHostPort(hostPort)
 	if err != nil {
-		// No explicit port
+		// No explicit port (or bare IPv6 literal).
 		host = strings.Trim(hostPort, "[]")
 		port = ""
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return ""
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		host = addr.String()
 	}
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
@@ -599,5 +687,7 @@ func sameSchemeAndHost(rawA, rawB string) bool {
 	if sA != sB {
 		return false
 	}
-	return normalizeHostPort(sA, uA.Host) == normalizeHostPort(sB, uB.Host)
+	normA := normalizeHostPort(sA, uA.Host)
+	normB := normalizeHostPort(sB, uB.Host)
+	return normA != "" && normA == normB
 }

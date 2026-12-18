@@ -20,6 +20,10 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
+	for i := range users {
+		users[i] = publicUserWithMap(users[i], libMap)
+	}
 	writeJSON(w, http.StatusOK, users)
 }
 
@@ -34,6 +38,11 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	allowedIDs, err := s.resolveOptionalLibraryIDs(r.Context(), req.AllowedLibraryIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	allLibs := false
 	if req.AllLibraries != nil {
 		allLibs = *req.AllLibraries
@@ -42,7 +51,7 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		Username:          req.Username,
 		Password:          req.Password,
 		AllLibraries:      allLibs,
-		AllowedLibraryIDs: req.AllowedLibraryIDs,
+		AllowedLibraryIDs: allowedIDs,
 		AllowNSFW:         req.AllowNSFW,
 	})
 	if err != nil {
@@ -56,7 +65,7 @@ func (s *Server) adminCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, created)
+	writeJSON(w, http.StatusCreated, publicUserWithMap(created, s.libraryPublicIDMap(r.Context())))
 }
 
 func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -71,11 +80,20 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	var allowedIDs *[]string
+	if req.AllowedLibraryIDs != nil {
+		resolved, err := s.resolveOptionalLibraryIDs(r.Context(), *req.AllowedLibraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		allowedIDs = &resolved
+	}
 	updated, err := s.store.UpdateUser(r.Context(), userID, database.UpdateUserInput{
 		Username:          req.Username,
 		Enabled:           req.Enabled,
 		AllLibraries:      req.AllLibraries,
-		AllowedLibraryIDs: req.AllowedLibraryIDs,
+		AllowedLibraryIDs: allowedIDs,
 		AllowNSFW:         req.AllowNSFW,
 	})
 	if err != nil {
@@ -96,7 +114,7 @@ func (s *Server) adminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if !updated.Enabled {
 		s.sse.DisconnectUser(updated.ID)
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, publicUserWithMap(updated, s.libraryPublicIDMap(r.Context())))
 }
 
 func (s *Server) adminResetUserPassword(w http.ResponseWriter, r *http.Request) {
@@ -183,19 +201,21 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	authorizedLibs := make([]map[string]any, 0, len(libs))
 	visibleLibs := make([]map[string]any, 0, len(libs))
 	hiddenLibIDs := make([]string, 0)
 	for _, lib := range libs {
+		pubID := lib.PublicID()
 		info := map[string]any{
-			"id":                lib.ID,
+			"id":                pubID,
 			"name":              lib.Name,
 			"providerType":      lib.ProviderType,
 			"webdavAccountName": lib.WebDAVAccountName,
 		}
 		_, hidden := scope.HiddenLibraries[lib.ID]
 		if hidden {
-			hiddenLibIDs = append(hiddenLibIDs, lib.ID)
+			hiddenLibIDs = append(hiddenLibIDs, pubID)
 		} else {
 			visibleLibs = append(visibleLibs, info)
 		}
@@ -217,7 +237,7 @@ func (s *Server) getMyAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := map[string]any{
-		"user": user,
+		"user": publicUserWithMap(user, libMap),
 		"preferences": accountPreferences(database.UserPreferences{
 			AllowNSFW: user.AllowNSFW, ShowNSFW: user.ShowNSFW,
 			HiddenLibraryIDs: hiddenLibIDs, LowBandwidthMode: mode,
@@ -253,7 +273,16 @@ func (s *Server) putMyPreferences(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	prefs, err := s.store.UpdateUserPreferences(r.Context(), principal.UserID, req.ShowNSFW, req.HiddenLibraryIDs, req.LowBandwidthMode, req.ClearLowBandwidthMode != nil && *req.ClearLowBandwidthMode)
+	var hiddenIDs *[]string
+	if req.HiddenLibraryIDs != nil {
+		resolved, err := s.resolveOptionalLibraryIDs(r.Context(), *req.HiddenLibraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		hiddenIDs = &resolved
+	}
+	prefs, err := s.store.UpdateUserPreferences(r.Context(), principal.UserID, req.ShowNSFW, hiddenIDs, req.LowBandwidthMode, req.ClearLowBandwidthMode != nil && *req.ClearLowBandwidthMode)
 	if err != nil {
 		if errors.Is(err, database.ErrNSFWNotAllowed) {
 			writeError(w, http.StatusForbidden, "NSFW_NOT_ALLOWED", "管理员未向当前账号授予 NSFW 访问权限")
@@ -261,6 +290,9 @@ func (s *Server) putMyPreferences(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeDBError(w, r, err)
 		return
+	}
+	if prefs.HiddenLibraryIDs != nil {
+		prefs.HiddenLibraryIDs = publicIDSlice(s.libraryPublicIDMap(r.Context()), prefs.HiddenLibraryIDs)
 	}
 	policy, err := s.store.LowBandwidthPolicy(r.Context())
 	if err != nil {

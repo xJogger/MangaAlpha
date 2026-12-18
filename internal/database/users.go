@@ -2,15 +2,15 @@ package database
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 const (
@@ -186,11 +186,7 @@ func normalizeUserID(id string) string {
 }
 
 func newUserID() (string, error) {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return "usr_" + hex.EncodeToString(raw[:]), nil
+	return "u_" + id.NewTSID(), nil
 }
 
 // VisibilityCacheKey returns a cache-key fragment representing the effective library + NSFW

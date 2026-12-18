@@ -8,37 +8,35 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 func dumpUnionSnapshotTables(t *testing.T, store *Store, unionID string) map[string][]string {
 	t.Helper()
 	ctx := t.Context()
 	queries := map[string]string{
-		"series": `SELECT id||'|'||cid||'|'||name||'|'||relative_path||'|'||one_shot||'|'||one_shot_override||'|'||coalesce(file_modified_at,'')||'|'||books_count||'|'||coalesce(latest_book_modified_at,'')||'|'||coalesce(latest_book_created_at,'') FROM series WHERE library_id=? ORDER BY id`,
-		"books":  `SELECT id||'|'||series_id||'|'||file_id||'|'||parent_cid||'|'||name||'|'||size||'|'||pick_code||'|'||sha1||'|'||coalesce(file_created_at,'')||'|'||coalesce(file_modified_at,'')||'|'||number_sort||'|'||epub_mode_override FROM books WHERE library_id=? ORDER BY id`,
-		"union_series_sources": `SELECT uss.union_series_id||'|'||uss.priority||'|'||uss.source_series_id||'|'||uss.source_library_id
-FROM union_series_sources uss JOIN series s ON s.id=uss.union_series_id WHERE s.library_id=? ORDER BY uss.union_series_id, uss.priority`,
-		"union_book_sources": `SELECT ubs.union_book_id||'|'||ubs.priority||'|'||ubs.source_book_id||'|'||ubs.source_library_id||'|'||ubs.source_size
-FROM union_book_sources ubs JOIN books b ON b.id=ubs.union_book_id WHERE b.library_id=? ORDER BY ubs.union_book_id, ubs.priority`,
-		"series_metadata": `SELECT sm.series_id||'|'||coalesce(sm.bgm_subject_id,0)||'|'||sm.ext_source_id||'|'||sm.ext_entry_id||'|'||sm.title||'|'||sm.summary||'|'||sm.is_nsfw||'|'||sm.nsfw_lock||'|'||sm.scrape_status
-FROM series_metadata sm JOIN series s ON s.id=sm.series_id WHERE s.library_id=? ORDER BY sm.series_id`,
-		"series_genres":           `SELECT g.series_id||'|'||g.genre FROM series_genres g JOIN series s ON s.id=g.series_id WHERE s.library_id=? ORDER BY g.series_id, g.genre`,
-		"series_tags":             `SELECT t.series_id||'|'||t.tag FROM series_tags t JOIN series s ON s.id=t.series_id WHERE s.library_id=? ORDER BY t.series_id, t.tag`,
-		"series_authors":          `SELECT a.series_id||'|'||a.name||'|'||a.role FROM series_authors a JOIN series s ON s.id=a.series_id WHERE s.library_id=? ORDER BY a.series_id, a.name, a.role`,
-		"series_source_bindings":  `SELECT b.series_id||'|'||b.source_id||'|'||b.entry_id||'|'||b.match_origin FROM series_source_bindings b JOIN series s ON s.id=b.series_id WHERE s.library_id=? ORDER BY b.series_id, b.source_id`,
-		"series_cover_candidates": `SELECT c.series_id||'|'||c.source_id||'|'||c.cover_kind||'|'||c.cover_ref||'|'||c.is_nsfw FROM series_cover_candidates c JOIN series s ON s.id=c.series_id WHERE s.library_id=? ORDER BY c.series_id, c.source_id`,
-		"book_metadata": `SELECT bm.book_id||'|'||bm.title||'|'||bm.summary||'|'||bm.isbn||'|'||bm.bgm_subject_id||'|'||bm.bgm_is_nsfw||'|'||bm.ext_source_id||'|'||bm.ext_entry_id||'|'||bm.comicinfo_version||'|'||bm.comicinfo_status
-FROM book_metadata bm JOIN books b ON b.id=bm.book_id WHERE b.library_id=? ORDER BY bm.book_id`,
-		"book_source_bindings":          `SELECT b.book_id||'|'||b.source_id||'|'||b.entry_id||'|'||b.match_origin FROM book_source_bindings b JOIN books bk ON bk.id=b.book_id WHERE bk.library_id=? ORDER BY b.book_id, b.source_id`,
-		"book_cover_candidates":         `SELECT c.book_id||'|'||c.source_id||'|'||c.cover_kind||'|'||c.cover_ref||'|'||c.is_nsfw FROM book_cover_candidates c JOIN books bk ON bk.id=c.book_id WHERE bk.library_id=? ORDER BY c.book_id, c.source_id`,
-		"book_read_progress":            `SELECT p.user_id||'|'||p.book_id||'|'||p.series_id||'|'||p.completed||'|'||coalesce(p.page,-1)||'|'||p.updated_at FROM book_read_progress p JOIN books b ON b.id=p.book_id WHERE b.library_id=? ORDER BY p.user_id, p.book_id`,
-		"book_page_progress":            `SELECT p.user_id||'|'||p.book_id||'|'||p.series_id||'|'||p.last_loaded_page||'|'||p.max_loaded_page||'|'||p.page_count||'|'||p.updated_at FROM book_page_progress p JOIN books b ON b.id=p.book_id WHERE b.library_id=? ORDER BY p.user_id, p.book_id`,
-		"book_read_progress_tombstones": `SELECT t.user_id||'|'||t.book_id||'|'||t.series_id||'|'||t.deleted_at FROM book_read_progress_tombstones t JOIN series s ON s.id=t.series_id WHERE s.library_id=? ORDER BY t.user_id, t.book_id`,
-		"zip_indexes":                   `SELECT z.book_id||'|'||z.version||'|'||z.page_count||'|'||z.index_json FROM zip_indexes z JOIN books b ON b.id=z.book_id WHERE b.library_id=? ORDER BY z.book_id`,
-		"collection_series":             `SELECT cs.collection_id||'|'||cs.series_id||'|'||cs.position FROM collection_series cs ORDER BY cs.collection_id, cs.series_id`,
-		"readlist_books":                `SELECT rb.readlist_id||'|'||rb.book_id||'|'||rb.position FROM readlist_books rb ORDER BY rb.readlist_id, rb.book_id`,
+		"series": `SELECT cid||'|'||name||'|'||relative_path||'|'||one_shot||'|'||one_shot_override||'|'||coalesce(file_modified_at,'')||'|'||books_count||'|'||coalesce(latest_book_modified_at,'')||'|'||coalesce(latest_book_created_at,'') FROM series WHERE library_id=? ORDER BY cid`,
+		"books":  `SELECT s.cid||'|'||b.file_id||'|'||b.parent_cid||'|'||b.name||'|'||b.size||'|'||b.pick_code||'|'||b.sha1||'|'||coalesce(b.file_created_at,'')||'|'||coalesce(b.file_modified_at,'')||'|'||b.number_sort||'|'||b.epub_mode_override FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=? ORDER BY b.file_id`,
+		"union_series_sources": `SELECT s.cid||'|'||uss.priority||'|'||src.library_id||':'||src.cid||'|'||uss.source_library_id
+FROM union_series_sources uss JOIN series s ON s.id=uss.union_series_id JOIN series src ON src.id=uss.source_series_id WHERE s.library_id=? ORDER BY s.cid, uss.priority`,
+		"union_book_sources": `SELECT b.file_id||'|'||ubs.priority||'|'||src.library_id||':'||src.file_id||'|'||ubs.source_library_id||'|'||ubs.source_size
+FROM union_book_sources ubs JOIN books b ON b.id=ubs.union_book_id JOIN books src ON src.id=ubs.source_book_id WHERE b.library_id=? ORDER BY b.file_id, ubs.priority`,
+		"series_metadata": `SELECT s.cid||'|'||coalesce(sm.bgm_subject_id,0)||'|'||sm.ext_source_id||'|'||sm.ext_entry_id||'|'||sm.title||'|'||sm.summary||'|'||sm.is_nsfw||'|'||sm.nsfw_lock||'|'||sm.scrape_status
+FROM series_metadata sm JOIN series s ON s.id=sm.series_id WHERE s.library_id=? ORDER BY s.cid`,
+		"series_genres":           `SELECT s.cid||'|'||g.genre FROM series_genres g JOIN series s ON s.id=g.series_id WHERE s.library_id=? ORDER BY s.cid, g.genre`,
+		"series_tags":             `SELECT s.cid||'|'||t.tag FROM series_tags t JOIN series s ON s.id=t.series_id WHERE s.library_id=? ORDER BY s.cid, t.tag`,
+		"series_authors":          `SELECT s.cid||'|'||a.name||'|'||a.role FROM series_authors a JOIN series s ON s.id=a.series_id WHERE s.library_id=? ORDER BY s.cid, a.name, a.role`,
+		"series_source_bindings":  `SELECT s.cid||'|'||b.source_id||'|'||b.entry_id||'|'||b.match_origin FROM series_source_bindings b JOIN series s ON s.id=b.series_id WHERE s.library_id=? ORDER BY s.cid, b.source_id`,
+		"series_cover_candidates": `SELECT s.cid||'|'||c.source_id||'|'||c.cover_kind||'|'||c.cover_ref||'|'||c.is_nsfw FROM series_cover_candidates c JOIN series s ON s.id=c.series_id WHERE s.library_id=? ORDER BY s.cid, c.source_id`,
+		"book_metadata": `SELECT b.file_id||'|'||bm.title||'|'||bm.summary||'|'||bm.isbn||'|'||bm.bgm_subject_id||'|'||bm.bgm_is_nsfw||'|'||bm.ext_source_id||'|'||bm.ext_entry_id||'|'||bm.comicinfo_version||'|'||bm.comicinfo_status
+FROM book_metadata bm JOIN books b ON b.id=bm.book_id WHERE b.library_id=? ORDER BY b.file_id`,
+		"book_source_bindings":          `SELECT bk.file_id||'|'||b.source_id||'|'||b.entry_id||'|'||b.match_origin FROM book_source_bindings b JOIN books bk ON bk.id=b.book_id WHERE bk.library_id=? ORDER BY bk.file_id, b.source_id`,
+		"book_cover_candidates":         `SELECT bk.file_id||'|'||c.source_id||'|'||c.cover_kind||'|'||c.cover_ref||'|'||c.is_nsfw FROM book_cover_candidates c JOIN books bk ON bk.id=c.book_id WHERE bk.library_id=? ORDER BY bk.file_id, c.source_id`,
+		"book_read_progress":            `SELECT p.user_id||'|'||b.file_id||'|'||s.cid||'|'||p.completed||'|'||coalesce(p.page,-1)||'|'||p.updated_at FROM book_read_progress p JOIN books b ON b.id=p.book_id JOIN series s ON s.id=p.series_id WHERE b.library_id=? ORDER BY p.user_id, b.file_id`,
+		"book_page_progress":            `SELECT p.user_id||'|'||b.file_id||'|'||s.cid||'|'||p.last_loaded_page||'|'||p.max_loaded_page||'|'||p.page_count||'|'||p.updated_at FROM book_page_progress p JOIN books b ON b.id=p.book_id JOIN series s ON s.id=p.series_id WHERE b.library_id=? ORDER BY p.user_id, b.file_id`,
+		"book_read_progress_tombstones": `SELECT t.user_id||'|'||b.file_id||'|'||s.cid||'|'||t.deleted_at FROM book_read_progress_tombstones t JOIN books b ON b.id=t.book_id JOIN series s ON s.id=t.series_id WHERE s.library_id=? ORDER BY t.user_id, b.file_id`,
+		"zip_indexes":                   `SELECT b.file_id||'|'||z.version||'|'||z.page_count||'|'||z.index_json FROM zip_indexes z JOIN books b ON b.id=z.book_id WHERE b.library_id=? ORDER BY b.file_id`,
+		"collection_series":             `SELECT cs.collection_id||'|'||s.library_id||':'||s.cid||'|'||cs.position FROM collection_series cs JOIN series s ON s.id=cs.series_id ORDER BY cs.collection_id, s.library_id, s.cid`,
+		"readlist_books":                `SELECT rb.readlist_id||'|'||b.library_id||':'||b.file_id||'|'||rb.position FROM readlist_books rb JOIN books b ON b.id=rb.book_id ORDER BY rb.readlist_id, b.library_id, b.file_id`,
 	}
 	out := make(map[string][]string, len(queries))
 	for name, q := range queries {
@@ -180,13 +178,11 @@ VALUES(?,'upper',0,?),(?,'lower',1,?)`,
 		}
 
 		// Attach metadata, NSFW, sparse bindings, cover candidates, progress, tombstones, zip_index, collection, readlist!
-		uWorkB := id.Series("upper", "u-new")
-		lWorkB := id.Series("lower", "l-new")
-		uBookB1 := id.Book("upper", "ub1")
-		uBookB2 := id.Book("upper", "ub2")
-		lBookB1 := id.Book("lower", "lb1")
-		uUnionBookB2 := id.Book(fixedUnionID, "WorkB\x0002.cbz")
-		uUnionSeriesB := id.Series(fixedUnionID, "WorkB")
+		uWorkB := mustSeriesIDByCID(t, store, "upper", "u-new")
+		lWorkB := mustSeriesIDByCID(t, store, "lower", "l-new")
+		uBookB1 := mustBookIDByFileID(t, store, "upper", "ub1")
+		uBookB2 := mustBookIDByFileID(t, store, "upper", "ub2")
+		lBookB1 := mustBookIDByFileID(t, store, "lower", "lb1")
 
 		r1aExec(t, store, `INSERT INTO series_metadata(series_id,title,summary,scrape_status,is_nsfw,updated_at)
 VALUES(?,'Work B Title','Work B Summary','matched',0,'2026-02-01T00:00:00Z'),
@@ -220,7 +216,6 @@ VALUES('admin',?,?,12,20,24,'2026-02-05T00:00:00Z')`, uBookB1, uWorkB)
 		r1aExec(t, store, `
 INSERT INTO book_read_progress_tombstones(user_id,book_id,series_id,deleted_at)
 VALUES('admin',?,?,'2026-02-10T00:00:00Z')`, uBookB2, uWorkB)
-		_, _ = uUnionBookB2, uUnionSeriesB
 
 		// Notice we pass ONLY "Oneshots/Clash.cbz" (NOT "file:Oneshots/Clash.cbz") to verify automatic collision pair expansion!
 		return []string{"WorkA", "ToDelete", "WorkB", "Oneshots/Clash.cbz"}
@@ -407,13 +402,13 @@ func TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump(t *testing.T) {
 	const count = 5
 	var seedDirs []ScopedRefreshDir
 	keys := make([]string, 0, count)
-	physSeriesIDs := make([]string, 0, count)
+	physSeriesCIDs := make([]string, 0, count)
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("Work%02d", i)
 		cid := fmt.Sprintf("cid-%02d", i)
 		fid := fmt.Sprintf("fid-%02d", i)
 		keys = append(keys, name)
-		physSeriesIDs = append(physSeriesIDs, id.Series("m-nsfw", cid))
+		physSeriesCIDs = append(physSeriesCIDs, cid)
 		seedDirs = append(seedDirs, ScopedRefreshDir{
 			ParentCID: cid, DirName: name, RelativePath: "Root/" + name, ModifiedAt: t0,
 			Files: []ScopedRefreshFile{{FileID: fid, Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
@@ -421,13 +416,13 @@ func TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump(t *testing.T) {
 	}
 	// Also seed 5 series without series_metadata to verify Step 3 (volume bgm_is_nsfw stub insert) bulk_mode.
 	stubKeys := make([]string, 0, count)
-	physStubBookIDs := make([]string, 0, count)
+	physStubFileIDs := make([]string, 0, count)
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("StubWork%02d", i)
 		cid := fmt.Sprintf("scid-%02d", i)
 		fid := fmt.Sprintf("sfid-%02d", i)
 		stubKeys = append(stubKeys, name)
-		physStubBookIDs = append(physStubBookIDs, id.Book("m-nsfw", fid))
+		physStubFileIDs = append(physStubFileIDs, fid)
 		seedDirs = append(seedDirs, ScopedRefreshDir{
 			ParentCID: cid, DirName: name, RelativePath: "Root/" + name, ModifiedAt: t0,
 			Files: []ScopedRefreshFile{{FileID: fid, Name: "01.cbz", Size: 100, FileCreatedAt: t0, FileModifiedAt: t0}},
@@ -437,6 +432,14 @@ func TestUnionNSFWPropagationEnablesBulkModeSingleCatalogBump(t *testing.T) {
 		LibraryID: "m-nsfw", Dirs: seedDirs,
 	}); err != nil {
 		t.Fatal(err)
+	}
+	physSeriesIDs := make([]string, 0, count)
+	for _, cid := range physSeriesCIDs {
+		physSeriesIDs = append(physSeriesIDs, mustSeriesIDByCID(t, store, "m-nsfw", cid))
+	}
+	physStubBookIDs := make([]string, 0, count)
+	for _, fid := range physStubFileIDs {
+		physStubBookIDs = append(physStubBookIDs, mustBookIDByFileID(t, store, "m-nsfw", fid))
 	}
 
 	// Seed non-NSFW series_metadata on the first 5 physical series before creating the union library.
@@ -480,7 +483,7 @@ VALUES(?,?,0,0,?)`, sid, fmt.Sprintf("Title %d", i+1), now)
 	}
 	for _, k := range keys {
 		var isNSFW int
-		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, id.Series(union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, mustSeriesIDByCID(t, store, union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
 			t.Fatalf("union series %s is_nsfw=%d err=%v, want 1", k, isNSFW, err)
 		}
 	}
@@ -517,7 +520,7 @@ VALUES(?,?,0,0,?)`, sid, fmt.Sprintf("Title %d", i+1), now)
 	}
 	for _, k := range stubKeys {
 		var isNSFW int
-		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, id.Series(union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
+		if err := store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, mustSeriesIDByCID(t, store, union.ID, k)).Scan(&isNSFW); err != nil || isNSFW != 1 {
 			t.Fatalf("union stub series %s is_nsfw=%d err=%v, want 1", k, isNSFW, err)
 		}
 	}
@@ -534,7 +537,7 @@ VALUES(?,?,0,0,?)`, sid, fmt.Sprintf("Title %d", i+1), now)
 
 	// 3. Full RefreshUnionLibrary (union.go) also enables bulk_mode for 5-series NSFW propagation -> delta == 1, no-op == 0.
 	for _, k := range keys {
-		r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=0, updated_at=? WHERE series_id=?`, now, id.Series(union.ID, k))
+		r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=0, updated_at=? WHERE series_id=?`, now, mustSeriesIDByCID(t, store, union.ID, k))
 	}
 	revBeforeFull, err := store.shelfRevision(ctx, true)
 	if err != nil {
@@ -585,8 +588,8 @@ func TestUnionScopedMigrationCollectionAndReadListMinPositionCompaction(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	uSeries := id.Series(union.ID, "Shared")
-	uBook := id.Book(union.ID, "Shared\x00Vol 01.cbz")
+	uSeries := mustSeriesIDByCID(t, store, union.ID, "Shared")
+	uBook := mustBookIDByFileID(t, store, union.ID, "Shared\x00Vol 01.cbz")
 
 	r1aExec(t, store, `INSERT INTO collections(id,user_id,name,ordered,created_at,updated_at) VALUES('sc_col','admin','ScopedCol',1,?,?)`, now, now)
 	r1aExec(t, store, `INSERT INTO collection_series(collection_id,series_id,position) VALUES

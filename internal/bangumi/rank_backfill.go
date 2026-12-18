@@ -204,6 +204,15 @@ WHERE sm.bgm_subject_id > 0 AND l.enabled=1
 	if err := ctx.Err(); err != nil {
 		return updatedSeries, err
 	}
+	if updatedSeries > 0 {
+		// Drain search_fts_dirty synchronously with zero locks held before marking offline Bangumi sync complete. INVARIANT(§2.8, §2.9)
+		if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+			if s.logger != nil {
+				s.logger.Warn("drain search FTS after offline Bangumi metadata sync failed", "error", drainErr)
+			}
+			s.store.NotifyBookSearchDirty()
+		}
+	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if dumpSig != "" && prev != dumpSig {
 		if err := s.store.SetSetting(ctx, settingArchiveSyncedDump, dumpSig); err != nil {

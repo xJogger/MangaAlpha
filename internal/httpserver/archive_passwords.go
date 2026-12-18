@@ -33,7 +33,7 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 	}
 	pageCount, err := s.archive.VerifyAndBindBookPassword(r.Context(), book, req.Password)
 	if err != nil {
-		s.archiveErrorForBook(w, book.ID, err)
+		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
 	}
 	if s.kobo != nil {
@@ -41,7 +41,7 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"bookId":    book.ID,
+		"bookId":    book.PublicID(),
 		"pageCount": pageCount,
 	})
 }
@@ -58,7 +58,7 @@ func (s *Server) listArchivePasswordsHandler(w http.ResponseWriter, r *http.Requ
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"groups":         groups,
+		"groups":         s.publicArchivePasswordGroups(r.Context(), groups),
 		"totalPasswords": len(groups),
 		"totalBindings":  totalBindings,
 	})
@@ -86,6 +86,12 @@ func (s *Server) deleteArchivePasswordHandler(w http.ResponseWriter, r *http.Req
 
 func (s *Server) deleteArchivePasswordBindingHandler(w http.ResponseWriter, r *http.Request) {
 	bookID := chi.URLParam(r, "bookID")
+	if resolved, err := s.store.ResolveBookID(r.Context(), bookID); err == nil {
+		bookID = resolved
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		s.writeDBError(w, r, err)
+		return
+	}
 	affected, err := s.store.DeleteArchivePasswordBinding(r.Context(), bookID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

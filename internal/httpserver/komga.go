@@ -107,7 +107,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/genres", s.komgaGenres)
 	r.Get("/tags", s.komgaTags)
 	r.Get("/tags/series", s.komgaTags)
-	r.Get("/tags/book", s.emptyList)
+	r.Get("/tags/book", s.komgaBookTags)
 	r.Get("/publishers", s.komgaPublishers)
 	r.Get("/authors", s.komgaAuthors)
 	r.Get("/authors/names", s.komgaAuthorNames)
@@ -161,7 +161,7 @@ func (s *Server) komgaLibraries(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(libraries))
 	for _, library := range libraries {
-		out = append(out, komgaLibraryDTO(library))
+		out = append(out, komgaLibraryDTO(library, nil))
 	}
 	writeJSON(w, 200, out)
 }
@@ -174,32 +174,58 @@ func (s *Server) bookshelfSeries(w http.ResponseWriter, r *http.Request) {
 	s.serveSeriesList(w, r, bookshelfMergeBangumi(r))
 }
 
+func isUnpagedQuery(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+}
+
 func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group bool) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	nsfwMode, emptyNSFW, err := parseBookshelfNSFWQuery(r.URL.Query().Get("nsfw"), s.store.ShowNSFW(r.Context()))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NSFW_FILTER", err.Error())
+		return
+	}
+	if emptyNSFW {
+		writeJSON(w, http.StatusOK, makePage([]any{}, page, size, 0, unpaged))
+		return
+	}
 	filters := legacyKomgaFilters(r, "series")
+	if err := s.resolveKomgaSearchFilters(r.Context(), &filters); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
-		Search:        filters.Search,
-		LibraryIDs:    filters.LibraryIDs,
-		CollectionIDs: filters.CollectionIDs,
-		ReadStatus:    filters.ReadStatuses,
-		Statuses:      filters.Statuses,
-		Genres:        filters.Genres,
-		Tags:          filters.Tags,
-		Publishers:    filters.Publishers,
-		Authors:       filters.Authors,
-		Languages:     filters.Languages,
-		ScrapeStatus:  strings.TrimSpace(r.URL.Query().Get("scrape_status")),
-		GroupBangumi:  group,
-		OneShot:       filters.OneShot,
-		Filter:        filters.Filter,
-		Empty:         filters.Empty,
-		Page:          page,
-		Size:          size,
-		Unpaged:       unpaged,
-		Sort:          firstSort,
-		Sorts:         sorts,
+		Search:           filters.Search,
+		LibraryIDs:       filters.LibraryIDs,
+		CollectionIDs:    filters.CollectionIDs,
+		ReadStatus:       filters.ReadStatuses,
+		Statuses:         filters.Statuses,
+		Genres:           filters.Genres,
+		Tags:             filters.Tags,
+		IncludeAllGenres: exactListQuery(r, "genre_all"),
+		IncludeAllTags:   exactListQuery(r, "tag_all"),
+		ExcludeGenres:    exactListQuery(r, "exclude_genre"),
+		ExcludeTags:      exactListQuery(r, "exclude_tag"),
+		Publishers:       filters.Publishers,
+		Authors:          filters.Authors,
+		Languages:        filters.Languages,
+		ScrapeStatus:     strings.TrimSpace(r.URL.Query().Get("scrape_status")),
+		GroupBangumi:     group,
+		NSFWMode:         nsfwMode,
+		OneShot:          filters.OneShot,
+		Filter:           filters.Filter,
+		Empty:            filters.Empty,
+		Page:             page,
+		Size:             size,
+		Unpaged:          unpaged,
+		Sort:             firstSort,
+		Sorts:            sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -222,11 +248,17 @@ func (s *Server) komgaSeriesUpdated(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveKomgaSeriesDashboard(w http.ResponseWriter, r *http.Request, defaultSort string) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	empty := queryBoolIsTrueOrInvalid(r, "deleted")
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
-		LibraryIDs: listQuery(r, "library_id"),
+		LibraryIDs: libIDs,
 		OneShot:    boolQuery(r, "oneshot"),
 		Empty:      empty,
 		Page:       page,
@@ -247,14 +279,20 @@ func (s *Server) serveKomgaSeriesDashboard(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) komgaBooksOnDeck(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	if queryBoolIsTrueOrInvalid(r, "deleted") {
 		writeJSON(w, http.StatusOK, makePage([]any{}, page, size, 0, unpaged))
 		return
 	}
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, total, err := s.store.OnDeckBooks(r.Context(), database.OnDeckQuery{
-		LibraryIDs: listQuery(r, "library_id"),
+		LibraryIDs: libIDs,
 		Page:       page,
 		Size:       size,
 		Unpaged:    unpaged,
@@ -297,7 +335,7 @@ func (s *Server) komgaSeriesByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-FK115-Reading-Direction-Explicit", "1")
-	writeJSON(w, 200, seriesDTOFull(item, progress, meta, booksMeta))
+	writeJSON(w, 200, seriesDTOFull(item, progress, meta, booksMeta, s.publicLibraryID(r.Context(), item.LibraryID)))
 }
 
 func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request) {
@@ -347,7 +385,7 @@ func (s *Server) markKomgaSeriesRead(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := database.UserIDFromContext(r.Context())
 	s.sse.PublishForUser(userID, "ReadProgressSeriesChanged", map[string]any{
-		"seriesId": series.ID,
+		"seriesId": series.PublicID(),
 		"userId":   userID,
 	})
 	if s.bangumi != nil {
@@ -372,14 +410,19 @@ func (s *Server) deleteKomgaSeriesReadProgress(w http.ResponseWriter, r *http.Re
 		s.bangumi.ClearSeriesMarkedCompletedForUser(userID, series.ID)
 	}
 	s.sse.PublishForUser(userID, "ReadProgressSeriesDeleted", map[string]any{
-		"seriesId": series.ID,
+		"seriesId": series.PublicID(),
 		"userId":   userID,
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) komgaGenres(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.Genres(r.Context(), listQuery(r, "library_id"))
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, err := s.store.Genres(r.Context(), libIDs)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -388,7 +431,51 @@ func (s *Server) komgaGenres(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaTags(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.Tags(r.Context(), listQuery(r, "library_id"))
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, err := s.store.Tags(r.Context(), libIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) komgaBookTags(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	ctx := r.Context()
+	libIDs, err := s.resolveOptionalLibraryIDs(ctx, listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	seriesID := strings.TrimSpace(q.Get("series_id"))
+	if seriesID != "" {
+		if resolved, rErr := s.store.ResolveSeriesID(ctx, seriesID); rErr == nil {
+			seriesID = resolved
+		} else if !errors.Is(rErr, sql.ErrNoRows) {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+	}
+	readListID := strings.TrimSpace(q.Get("readlist_id"))
+	if readListID != "" {
+		if resolved, rErr := s.store.ResolveReadListID(ctx, readListID); rErr == nil {
+			readListID = resolved
+		} else if !errors.Is(rErr, sql.ErrNoRows) {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+	}
+	items, err := s.store.BookTags(
+		ctx,
+		libIDs,
+		seriesID,
+		readListID,
+	)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -397,7 +484,12 @@ func (s *Server) komgaTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaPublishers(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.Publishers(r.Context(), listQuery(r, "library_id"))
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, err := s.store.Publishers(r.Context(), libIDs)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -406,9 +498,14 @@ func (s *Server) komgaPublishers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaAuthors(w http.ResponseWriter, r *http.Request) {
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, err := s.store.Authors(
 		r.Context(),
-		listQuery(r, "library_id"),
+		libIDs,
 		r.URL.Query().Get("search"),
 		r.URL.Query().Get("role"),
 	)
@@ -416,12 +513,15 @@ func (s *Server) komgaAuthors(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	if r.URL.Query().Get("unpaged") == "false" || r.URL.Query().Get("page") != "" {
-		page, size := intQuery(r, "page", 0), intQuery(r, "size", 50)
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "false") || r.URL.Query().Get("page") != "" {
+		page := max(0, intQuery(r, "page", 0))
+		size := intQuery(r, "size", 50)
 		if size <= 0 {
 			size = 50
+		} else if size > 500 {
+			size = 500
 		}
-		start := min(page*size, len(items))
+		start := min(min(page, math.MaxInt/size)*size, len(items))
 		end := min(start+size, len(items))
 		writeJSON(w, http.StatusOK, makePage(items[start:end], page, size, int64(len(items)), false))
 		return
@@ -430,7 +530,12 @@ func (s *Server) komgaAuthors(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaAuthorNames(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.Authors(r.Context(), listQuery(r, "library_id"), r.URL.Query().Get("search"), "")
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, err := s.store.Authors(r.Context(), libIDs, r.URL.Query().Get("search"), "")
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -464,9 +569,14 @@ func (s *Server) komgaBooks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID string) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampBookPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	filters := legacyKomgaFilters(r, "books")
+	if err := s.resolveKomgaSearchFilters(r.Context(), &filters); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:             filters.Search,
@@ -524,7 +634,7 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	dto := bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, ok, bookMeta)
+	dto := bookDTOWithLibraryPublicID(book, series, s.publicLibraryID(r.Context(), book.LibraryID), seriesMeta, progress, ok, bookMeta)
 	if dir := bookReadingDirectionHint(book); dir != "" {
 		w.Header().Set("X-FK115-Reading-Direction", dir)
 	}
@@ -568,10 +678,11 @@ func (s *Server) seriesDTOs(r *http.Request, items []database.Series) ([]any, er
 	if err != nil {
 		return nil, err
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	for _, item := range items {
 		progress := progressMap[item.ID]
 		meta := metaMap[item.ID]
-		out = append(out, seriesDTOFull(item, progress, meta, booksMeta[item.ID]))
+		out = append(out, seriesDTOFull(item, progress, meta, booksMeta[item.ID], publicIDOr(libMap, item.LibraryID)))
 	}
 	return out, nil
 }
@@ -618,11 +729,12 @@ func (s *Server) bookDTOs(r *http.Request, items []database.Book) ([]any, error)
 	if err != nil {
 		return nil, err
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	for _, item := range items {
 		series := seriesMap[item.SeriesID]
 		meta := metaMap[series.ID]
 		progress, hasProg := progresses[item.ID]
-		out = append(out, bookDTOWithProgressAndMeta(item, series, meta, progress, hasProg, bookMetas[item.ID]))
+		out = append(out, bookDTOWithLibraryPublicID(item, series, publicIDOr(libMap, item.LibraryID), meta, progress, hasProg, bookMetas[item.ID]))
 	}
 	return out, nil
 }
@@ -671,7 +783,7 @@ func (s *Server) komgaBookSibling(w http.ResponseWriter, r *http.Request, next b
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, bookDTOWithProgressAndMeta(sibling, series, seriesMeta, progress, ok, bookMeta))
+	writeJSON(w, http.StatusOK, bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(r.Context(), sibling.LibraryID), seriesMeta, progress, ok, bookMeta))
 }
 
 func (s *Server) komgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
@@ -712,7 +824,7 @@ func (s *Server) deleteKomgaBookReadProgress(w http.ResponseWriter, r *http.Requ
 	}
 	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressDeleted", map[string]any{
-		"bookId": book.ID,
+		"bookId": book.PublicID(),
 		"userId": userID,
 	})
 	w.WriteHeader(http.StatusNoContent)
@@ -740,7 +852,7 @@ const maxBeaconProgressBodyBytes = 16 << 10
 
 func (s *Server) postKomgaBookReadProgressBeacon(w http.ResponseWriter, r *http.Request) {
 	// Lock 1: Same-origin CSRF check (blocks cross-site form/sendBeacon forgery).
-	if !checkSameOriginCSRF(r) {
+	if !s.checkSameOriginCSRF(r) {
 		writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 		return
 	}
@@ -819,7 +931,7 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	}
 	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{
-		"bookId": book.ID,
+		"bookId": book.PublicID(),
 		"userId": userID,
 	})
 	if s.bangumi != nil && res.Completed {
@@ -911,7 +1023,7 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book file not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.ID, err)
+		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
 	}
 	defer closer.Close()
@@ -927,10 +1039,16 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
 		return
 	}
+	wasCold := book.PageCount == 0
 	pages, err := s.archive.ListPages(database.WithOptionalCacheWrites(r.Context(), s.logger), book)
 	if err != nil {
-		s.archiveErrorForBook(w, book.ID, err)
+		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
+	}
+	if wasCold && len(pages) > 0 {
+		// Emit lightweight BookChanged SSE only after explicit /pages lazy indexing succeeds
+		// (never on browse/list/HEAD paths, preserving zero-implicit-unpack). INVARIANT(§5.1,§5.14)
+		s.publishBookChangedForBook(r.Context(), book)
 	}
 	if archive.IsEPUB(book.Name) {
 		dir := bookReadingDirectionHint(book)
@@ -966,10 +1084,12 @@ func (s *Server) komgaBookLoadStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if s.archive == nil {
-		writeJSON(w, http.StatusOK, archive.LoadProgress{BookID: book.ID, Stage: "idle"})
+		writeJSON(w, http.StatusOK, archive.LoadProgress{BookID: book.PublicID(), Stage: "idle"})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.archive.LoadStatus(book.ID, pageNum))
+	prog := s.archive.LoadStatus(book.ID, pageNum)
+	prog.BookID = book.PublicID()
+	writeJSON(w, http.StatusOK, prog)
 }
 
 func (s *Server) komgaPageImage(w http.ResponseWriter, r *http.Request) {
@@ -997,7 +1117,7 @@ func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw
 			writeError(w, 404, "NOT_FOUND", "Page not found.")
 			return
 		}
-		s.archiveErrorForBook(w, book.ID, err)
+		s.archiveErrorForBook(w, book.PublicID(), err)
 		return
 	}
 	data, mimeType, lowBandwidth := page.Data, page.Entry.MimeType, false
@@ -1203,7 +1323,7 @@ func (s *Server) putSeriesProgress(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := database.UserIDFromContext(r.Context())
 	s.sse.PublishForUser(userID, "ReadProgressSeriesChanged", map[string]any{
-		"seriesId": series.ID,
+		"seriesId": series.PublicID(),
 		"userId":   userID,
 	})
 	if request.LastBookNumberSortRead > 0 {
@@ -1211,6 +1331,56 @@ func (s *Server) putSeriesProgress(w http.ResponseWriter, r *http.Request) {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) publishBookChangedForBook(ctx context.Context, book database.Book) {
+	if s == nil || s.sse == nil || book.ID == "" {
+		return
+	}
+	callerUID := database.UserIDFromContext(ctx)
+	var (
+		nsfwChecked bool
+		seriesNSFW  bool
+	)
+	checkSeriesNSFW := func() bool {
+		if nsfwChecked {
+			return seriesNSFW
+		}
+		nsfwChecked = true
+		if s.store == nil || book.SeriesID == "" {
+			return false
+		}
+		var flag int
+		if err := s.store.DB().QueryRowContext(ctx, `SELECT is_nsfw FROM series_metadata WHERE series_id=?`, book.SeriesID).Scan(&flag); err == nil {
+			seriesNSFW = flag != 0
+		}
+		return seriesNSFW
+	}
+	payload := map[string]any{
+		"bookId":    book.PublicID(),
+		"seriesId":  s.publicSeriesID(ctx, book.SeriesID),
+		"libraryId": s.publicLibraryID(ctx, book.LibraryID),
+	}
+	s.sse.PublishMatching("BookChanged", payload, func(uid string) bool {
+		if uid == callerUID {
+			return true
+		}
+		if s.store == nil {
+			return false
+		}
+		u, err := s.store.UserByID(ctx, uid)
+		if err != nil || !u.Enabled {
+			return false
+		}
+		scope := u.Scope()
+		if !scope.AllowsLibrary(book.LibraryID) {
+			return false
+		}
+		if !scope.EffectiveShowNSFW() && checkSeriesNSFW() {
+			return false
+		}
+		return true
+	})
 }
 
 func (s *Server) notifyBangumiTracker(ctx context.Context, seriesID string) {
@@ -1252,6 +1422,7 @@ func seriesDTOFull(
 	progress database.SeriesReadProgress,
 	meta database.SeriesMetadata,
 	booksMeta database.SeriesBooksMetadata,
+	libraryPublicID ...string,
 ) map[string]any {
 	created, updated := item.CreatedAt.UTC().Format(time.RFC3339), item.UpdatedAt.UTC().Format(time.RFC3339)
 	fileModified := updated
@@ -1316,8 +1487,13 @@ func seriesDTOFull(
 		scrapeCandidates = []database.ScrapeCandidateSummary{}
 	}
 
+	pubLibID := item.LibraryID
+	if len(libraryPublicID) > 0 && libraryPublicID[0] != "" {
+		pubLibID = libraryPublicID[0]
+	}
+
 	return map[string]any{
-		"id": item.ID, "libraryId": item.LibraryID, "name": item.Name, "url": "",
+		"id": item.PublicID(), "libraryId": pubLibID, "name": item.Name, "url": "",
 		"created": created, "lastModified": updated, "fileLastModified": fileModified,
 		"booksCount":           item.BooksCount,
 		"booksReadCount":       progress.BooksReadCount,
@@ -1373,6 +1549,18 @@ func bookDTOWithProgress(
 func bookDTOWithProgressAndMeta(
 	item database.Book,
 	series database.Series,
+	seriesMeta database.SeriesMetadata,
+	progress database.BookReadProgress,
+	hasProgress bool,
+	bookMetas ...database.BookMetadata,
+) map[string]any {
+	return bookDTOWithLibraryPublicID(item, series, "", seriesMeta, progress, hasProgress, bookMetas...)
+}
+
+func bookDTOWithLibraryPublicID(
+	item database.Book,
+	series database.Series,
+	libraryPublicID string,
 	seriesMeta database.SeriesMetadata,
 	progress database.BookReadProgress,
 	hasProgress bool,
@@ -1453,9 +1641,18 @@ func bookDTOWithProgressAndMeta(
 		mediaProfile = "PDF"
 	}
 
+	seriesPubID := series.PublicID()
+	if seriesPubID == "" {
+		seriesPubID = item.SeriesID
+	}
+	libPubID := libraryPublicID
+	if libPubID == "" {
+		libPubID = item.LibraryID
+	}
+
 	dto := map[string]any{
-		"id": item.ID, "seriesId": item.SeriesID, "seriesTitle": seriesTitle,
-		"libraryId": item.LibraryID, "name": item.Name, "url": "", "number": int(item.NumberSort),
+		"id": item.PublicID(), "seriesId": seriesPubID, "seriesTitle": seriesTitle,
+		"libraryId": libPubID, "name": item.Name, "url": "", "number": int(item.NumberSort),
 		"created": created, "lastModified": updated, "fileLastModified": fileModified,
 		"sizeBytes": item.Size, "size": formatBytes(item.Size), "fileHash": item.SHA1,
 		"media": map[string]any{

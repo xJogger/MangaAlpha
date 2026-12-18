@@ -35,7 +35,6 @@ import { OffsetComponentWithContainer } from '@/base/components/OffsetComponent.
 import { ReactRouter } from '@/lib/react-router/ReactRouter.ts';
 import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { useNavBarContext } from '@/features/navigation-bar/NavbarContext.tsx';
-import { ReaderResumeMode } from '@/features/reader/Reader.types.ts';
 import { KomgaHostBridge, type ArchivePasswordPromptRequest } from '@/host/KomgaHostBridge.ts';
 
 const blackLoadingFallback = {
@@ -51,6 +50,24 @@ const { Reader } = loadable(loadReader, blackLoadingFallback);
 
 let readerEntry: { key: string; ready: ReturnType<typeof KomgaHostBridge.prepareEntry> } | undefined;
 
+function safeDecodeRouteSegment(segment: string): string {
+    try {
+        return decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
+}
+
+function buildCleanReaderSearch(params: URLSearchParams): string {
+    const next = new URLSearchParams(params);
+    next.delete('page');
+    if (next.has('incognito')) {
+        next.set('incognito', '1');
+    }
+    const qs = next.toString();
+    return qs ? `?${qs}` : '';
+}
+
 function prepareReaderEntry(seriesId: string, bookId: string, params: URLSearchParams) {
     const page = params.get('page');
     const parsedPage = page && /^\d+$/.test(page) ? Number(page) : undefined;
@@ -61,7 +78,11 @@ function prepareReaderEntry(seriesId: string, bookId: string, params: URLSearchP
     if (readerEntry?.key !== key) {
         void loadReader().catch(() => {});
         const ready = KomgaHostBridge.prepareEntry(seriesId, bookId, pageNumber, incognito);
-        void ready.catch(() => {});
+        void ready.catch(() => {
+            if (readerEntry?.key === key) {
+                readerEntry = undefined;
+            }
+        });
         readerEntry = { key, ready };
     }
     return readerEntry.ready;
@@ -70,7 +91,11 @@ function prepareReaderEntry(seriesId: string, bookId: string, params: URLSearchP
 export function preloadReaderEntry() {
     const match = window.location.pathname.match(/^\/reader\/series\/([^/]+)\/book\/([^/]+)(?:\/|$)/);
     if (match) {
-        prepareReaderEntry(decodeURIComponent(match[1]), decodeURIComponent(match[2]), new URLSearchParams(window.location.search));
+        prepareReaderEntry(
+            safeDecodeRouteSegment(match[1]),
+            safeDecodeRouteSegment(match[2]),
+            new URLSearchParams(window.location.search),
+        );
     }
 }
 const { GlobalReaderSettings } = loadable(
@@ -160,27 +185,66 @@ const GlobalReaderSettingsPage = () => {
     );
 };
 
-const KomgaEntryRedirect: React.FC = () => {
+// Primary W1 reader route gate: mounts <Reader /> directly under /series/:seriesId/book/:bookId
+// without redirecting through transient numeric /manga/:id/chapter/:order paths. INVARIANT(§6.6)
+const KomgaSeriesBookReader: React.FC = () => {
     const { seriesId = '', bookId = '' } = useParams<{ seriesId: string; bookId: string }>();
     const [searchParams] = useSearchParams();
+    const location = useLocation();
     const navigate = useNavigate();
     const [errText, setErrText] = useState<string | null>(null);
+    const [, setReadyRevision] = useState(0);
+
+    const hasPageParam = searchParams.has('page');
+    const cleanSearch = buildCleanReaderSearch(searchParams);
+    // Validate canonical identity strictly by seriesId/bookId aliases so a chapterSourceOrder
+    // update can never redirect one valid bookId onto another book. INVARIANT(§6.6)
+    const canonicalRoute = seriesId && bookId ? KomgaHostBridge.resolveCanonicalRoute(seriesId, bookId) : null;
+    const canonicalSeriesId = canonicalRoute?.seriesId ?? '';
+    const canonicalBookId = canonicalRoute?.bookId ?? '';
+    const isCanonicalReady = Boolean(
+        canonicalSeriesId &&
+        canonicalBookId &&
+        canonicalSeriesId === seriesId &&
+        canonicalBookId === bookId &&
+        !hasPageParam &&
+        location.search === cleanSearch,
+    );
 
     useEffect(() => {
+        if (isCanonicalReady) {
+            setErrText(null);
+            return undefined;
+        }
+        if (canonicalSeriesId && canonicalBookId && !hasPageParam) {
+            setErrText(null);
+            navigate(
+                {
+                    pathname: `/series/${encodeURIComponent(canonicalSeriesId)}/book/${encodeURIComponent(canonicalBookId)}`,
+                    search: cleanSearch,
+                    hash: location.hash,
+                },
+                { replace: true, state: location.state },
+            );
+            return undefined;
+        }
         let cancelled = false;
+        setErrText(null);
         prepareReaderEntry(seriesId, bookId, searchParams)
-            .then(({ mangaId, sourceOrder }) => {
+            .then(({ canonicalSeriesId: nextSeriesId, canonicalBookId: nextBookId }) => {
                 if (cancelled) return;
-                navigate({
-                    pathname: `/manga/${mangaId}/chapter/${sourceOrder}`,
-                    search: searchParams.has('incognito') ? '?incognito=1' : '',
-                }, {
-                    replace: true,
-                    state: {
-                        resumeMode: ReaderResumeMode.LAST_READ,
-                        updateInitialChapter: true,
-                    },
-                });
+                if (nextSeriesId !== seriesId || nextBookId !== bookId || location.search !== cleanSearch) {
+                    navigate(
+                        {
+                            pathname: `/series/${encodeURIComponent(nextSeriesId)}/book/${encodeURIComponent(nextBookId)}`,
+                            search: cleanSearch,
+                            hash: location.hash,
+                        },
+                        { replace: true, state: location.state },
+                    );
+                    return;
+                }
+                setReadyRevision((n) => n + 1);
             })
             .catch((e) => {
                 if (!cancelled) {
@@ -190,7 +254,7 @@ const KomgaEntryRedirect: React.FC = () => {
         return () => {
             cancelled = true;
         };
-    }, [seriesId, bookId, searchParams, navigate]);
+    }, [isCanonicalReady, canonicalSeriesId, canonicalBookId, hasPageParam, seriesId, bookId, searchParams, cleanSearch, location.search, location.hash, location.state, navigate]);
 
     if (errText) {
         return (
@@ -217,10 +281,75 @@ const KomgaEntryRedirect: React.FC = () => {
         );
     }
 
+    if (!isCanonicalReady) {
+        return (
+            <Box sx={{ height: '100vh', width: '100vw', display: 'grid', placeItems: 'center', bgcolor: '#000' }}>
+                <LoadingPlaceholder />
+            </Box>
+        );
+    }
+
+    return <Reader />;
+};
+
+// Degraded fallback for legacy /manga/:mangaId/chapter/:chapterSourceOrder bookmarks:
+// transparently replace to canonical /series/.../book/... when present in current tab memory,
+// otherwise show a clear Chinese prompt instead of blanking or opening the wrong manga. INVARIANT(§6.6)
+const LegacyMangaChapterRedirect: React.FC = () => {
+    const { mangaId = '', chapterSourceOrder = '' } = useParams<{ mangaId: string; chapterSourceOrder: string }>();
+    const location = useLocation();
+    const navigate = useNavigate();
+
+    const parsedMangaId = /^\d+$/.test(mangaId) ? Number(mangaId) : Number.NaN;
+    const parsedOrder = /^\d+$/.test(chapterSourceOrder) ? Number(chapterSourceOrder) : Number.NaN;
+    const resolved =
+        Number.isSafeInteger(parsedMangaId) && Number.isSafeInteger(parsedOrder)
+            ? KomgaHostBridge.resolveBookRoute(parsedMangaId, parsedOrder)
+            : null;
+
+    useEffect(() => {
+        if (!resolved) return;
+        navigate(
+            {
+                pathname: `/series/${encodeURIComponent(resolved.seriesId)}/book/${encodeURIComponent(resolved.bookId)}`,
+                search: location.search,
+                hash: location.hash,
+            },
+            { replace: true, state: location.state },
+        );
+    }, [resolved, location.search, location.hash, location.state, navigate]);
+
+    if (resolved) {
+        return (
+            <Box sx={{ height: '100vh', width: '100vw', display: 'grid', placeItems: 'center', bgcolor: '#000' }}>
+                <LoadingPlaceholder />
+            </Box>
+        );
+    }
+
     return (
-        <Box sx={{ height: '100vh', width: '100vw', display: 'grid', placeItems: 'center', bgcolor: '#000' }}>
-            <LoadingPlaceholder />
-        </Box>
+        <Stack
+            data-legacy-reader-route-card="true"
+            spacing={2}
+            sx={{
+                height: '100vh',
+                width: '100vw',
+                alignItems: 'center',
+                justifyContent: 'center',
+                bgcolor: '#0b0d12',
+                color: '#fff',
+                p: 3,
+                textAlign: 'center',
+            }}
+        >
+            <Typography variant="h6">旧版阅读链接已失效</Typography>
+            <Typography variant="body2" sx={{ color: 'rgba(255,255,255,0.72)', maxWidth: 420, lineHeight: 1.6 }}>
+                该地址使用旧版临时编号，刷新或在新标签页中直接打开无法定位对应漫画卷。请返回书架重新进入。
+            </Typography>
+            <Button variant="contained" onClick={() => void KomgaHostBridge.exitToPrevious()}>
+                返回书架
+            </Button>
+        </Stack>
     );
 };
 
@@ -384,8 +513,8 @@ export const App: React.FC = () => (
                 <ErrorBoundary>
                     <Routes>
                         <Route path={AppRoutes.settings.children.reader.path} element={<GlobalReaderSettingsPage />} />
-                        <Route path="/series/:seriesId/book/:bookId/*" element={<KomgaEntryRedirect />} />
-                        <Route path="/manga/:mangaId/chapter/:chapterSourceOrder/*" element={<Reader />} />
+                        <Route path="/series/:seriesId/book/:bookId/*" element={<KomgaSeriesBookReader />} />
+                        <Route path="/manga/:mangaId/chapter/:chapterSourceOrder/*" element={<LegacyMangaChapterRedirect />} />
                         <Route path="/manga/:id/*" element={<ExitToSeriesPage />} />
                         <Route path="*" element={<ExitToHome />} />
                     </Routes>

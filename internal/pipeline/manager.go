@@ -62,6 +62,8 @@ type Manager struct {
 	stop   sync.Once
 
 	mu                sync.Mutex
+	closed            bool
+	schedulerStarted  bool
 	queued            map[string]string
 	activeRunID       string
 	activeStop        context.CancelFunc
@@ -74,6 +76,30 @@ func New(
 	bgmSvc *bangumi.Service,
 	coverMgr *thumbnail.BatchManager,
 	logger *slog.Logger,
+) *Manager {
+	return newManager(store, scanMgr, bgmSvc, coverMgr, logger, true)
+}
+
+// NewDeferred constructs a pipeline Manager without starting its periodic
+// scheduler loop until StartScheduler is called, allowing callers to gate
+// scheduled library runs behind UpgradeMaintenanceGate. INVARIANT(§2.9)
+func NewDeferred(
+	store *database.Store,
+	scanMgr *scanner.Manager,
+	bgmSvc *bangumi.Service,
+	coverMgr *thumbnail.BatchManager,
+	logger *slog.Logger,
+) *Manager {
+	return newManager(store, scanMgr, bgmSvc, coverMgr, logger, false)
+}
+
+func newManager(
+	store *database.Store,
+	scanMgr *scanner.Manager,
+	bgmSvc *bangumi.Service,
+	coverMgr *thumbnail.BatchManager,
+	logger *slog.Logger,
+	startScheduler bool,
 ) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -95,10 +121,40 @@ WHERE status IN ('queued','running')`, now)
 		jobs:         make(chan pipelineJob, 64),
 		queued:       make(map[string]string),
 	}
-	m.wg.Add(2)
+	m.wg.Add(1)
 	go m.worker()
-	go m.scheduler()
+	if startScheduler {
+		m.StartScheduler()
+	}
 	return m
+}
+
+// StartScheduler launches the periodic library schedule loop at most once.
+// Safe to call concurrently with Close; returns without starting if closed. INVARIANT(§2.9)
+func (m *Manager) StartScheduler() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed || m.schedulerStarted || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	m.schedulerStarted = true
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go m.scheduler()
+}
+
+// SchedulerStarted reports whether StartScheduler has launched the periodic
+// library schedule loop.
+func (m *Manager) SchedulerStarted() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.schedulerStarted
 }
 
 func (m *Manager) SetMetadataManager(meta *extmeta.Manager) {
@@ -114,6 +170,7 @@ func (m *Manager) Close() {
 	m.stop.Do(func() {
 		m.cancel()
 		m.mu.Lock()
+		m.closed = true
 		stop := m.activeStop
 		childCancel := m.activeChildCancel
 		m.mu.Unlock()

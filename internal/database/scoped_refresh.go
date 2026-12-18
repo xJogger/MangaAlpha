@@ -61,6 +61,7 @@ type ScopedRefreshResult struct {
 
 type scopedDesiredSeries struct {
 	ID             string
+	ShortID        string
 	CID            string
 	Name           string
 	RelativePath   string
@@ -69,40 +70,56 @@ type scopedDesiredSeries struct {
 }
 
 type scopedDesiredBook struct {
-	ID             string
-	SeriesID       string
-	FileID         string
-	ParentCID      string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  string
-	FileModifiedAt string
-	NumberSort     float64
+	ID               string
+	ShortID          string
+	SeriesCID        string
+	SeriesID         string
+	FileID           string
+	ParentCID        string
+	Name             string
+	Size             int64
+	PickCode         string
+	SHA1             string
+	FileCreatedAt    string
+	FileModifiedAt   string
+	NumberSort       float64
+	ContentUpdatedAt string
+	SortCreatedAt    string
+	SortModifiedAt   string
 }
 
 type scopedExistingSeries struct {
-	ID             string
-	CID            string
-	Name           string
-	RelativePath   string
-	OneShot        bool
-	FileModifiedAt sql.NullString
+	ID                         string
+	ShortID                    string
+	CID                        string
+	Name                       string
+	RelativePath               string
+	OneShot                    bool
+	FileModifiedAt             sql.NullString
+	IngestBatchAt              string
+	LatestBookContentUpdatedAt string
+	SortCreatedAt              string
+	SortModifiedAt             string
+	CreatedAt                  string
 }
 
 type scopedExistingBook struct {
-	ID             string
-	SeriesID       string
-	FileID         string
-	ParentCID      string
-	Name           string
-	Size           int64
-	PickCode       string
-	SHA1           string
-	FileCreatedAt  sql.NullString
-	FileModifiedAt sql.NullString
-	NumberSort     float64
+	ID               string
+	ShortID          string
+	SeriesID         string
+	FileID           string
+	ParentCID        string
+	Name             string
+	Size             int64
+	PickCode         string
+	SHA1             string
+	FileCreatedAt    sql.NullString
+	FileModifiedAt   sql.NullString
+	NumberSort       float64
+	CreatedAt        string
+	ContentUpdatedAt string
+	SortCreatedAt    string
+	SortModifiedAt   string
 }
 
 type scopedReassignedBook struct {
@@ -112,11 +129,11 @@ type scopedReassignedBook struct {
 	NewParentCID string
 }
 
-func formatScopedTime(t time.Time, fallback string) string {
-	if t.IsZero() {
-		return fallback
+func nullStrVal(ns sql.NullString) string {
+	if !ns.Valid {
+		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return ns.String
 }
 
 // CommitScopedRefresh atomically diffs and commits one or more target directories
@@ -197,9 +214,10 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 				return ErrScopedRefreshScanActive
 			}
 
-			now := nowText()
-			desiredSeries := make(map[string]scopedDesiredSeries)
-			desiredBooksByFile := make(map[string]scopedDesiredBook)
+			batchTime := time.Now().UTC()
+			now := FormatBatchMillis(batchTime)
+			desiredSeriesByCID := make(map[string]*scopedDesiredSeries)
+			desiredBooksByFile := make(map[string]*scopedDesiredBook)
 			targetParentCIDs := make([]string, 0, len(dirs))
 			unionKeysSet := make(map[string]struct{})
 
@@ -241,22 +259,20 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 				isOneShot := libOneShot || matchesOneshotsDirectory(relativeDir, libOneshots)
 				if isOneShot {
 					for _, f := range files {
-						sID := id.OneShotSeries(libraryID, f.FileID)
+						sCID := id.OneShotCID(f.FileID)
 						relPath := path.Join(dir.RelativePath, f.Name)
-						fMod := formatScopedTime(f.FileModifiedAt, now)
-						fCre := formatScopedTime(f.FileCreatedAt, fMod)
-						desiredSeries[sID] = scopedDesiredSeries{
-							ID:             sID,
-							CID:            id.OneShotCID(f.FileID),
+						fMod := SanitizeFileTime(f.FileModifiedAt, batchTime)
+						fCre := SanitizeFileTime(f.FileCreatedAt, batchTime)
+						desiredSeriesByCID[sCID] = &scopedDesiredSeries{
+							CID:            sCID,
 							Name:           StripArchiveExt(f.Name),
 							RelativePath:   relPath,
 							OneShot:        true,
 							FileModifiedAt: fMod,
 						}
 						unionKeysSet[NormalizeUnionSeriesPath(relPath)] = struct{}{}
-						desiredBooksByFile[f.FileID] = scopedDesiredBook{
-							ID:             id.Book(libraryID, f.FileID),
-							SeriesID:       sID,
+						desiredBooksByFile[f.FileID] = &scopedDesiredBook{
+							SeriesCID:      sCID,
 							FileID:         f.FileID,
 							ParentCID:      dir.ParentCID,
 							Name:           f.Name,
@@ -269,11 +285,10 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 						}
 					}
 				} else {
-					sID := id.Series(libraryID, dir.ParentCID)
-					sMod := formatScopedTime(dir.ModifiedAt, now)
-					desiredSeries[sID] = scopedDesiredSeries{
-						ID:             sID,
-						CID:            dir.ParentCID,
+					sCID := dir.ParentCID
+					sMod := SanitizeFileTime(dir.ModifiedAt, batchTime)
+					desiredSeriesByCID[sCID] = &scopedDesiredSeries{
+						CID:            sCID,
 						Name:           dir.DirName,
 						RelativePath:   dir.RelativePath,
 						OneShot:        false,
@@ -281,11 +296,10 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 					}
 					unionKeysSet[NormalizeUnionSeriesPath(dir.RelativePath)] = struct{}{}
 					for idx, f := range files {
-						fMod := formatScopedTime(f.FileModifiedAt, now)
-						fCre := formatScopedTime(f.FileCreatedAt, fMod)
-						desiredBooksByFile[f.FileID] = scopedDesiredBook{
-							ID:             id.Book(libraryID, f.FileID),
-							SeriesID:       sID,
+						fMod := SanitizeFileTime(f.FileModifiedAt, batchTime)
+						fCre := SanitizeFileTime(f.FileCreatedAt, batchTime)
+						desiredBooksByFile[f.FileID] = &scopedDesiredBook{
+							SeriesCID:      sCID,
 							FileID:         f.FileID,
 							ParentCID:      dir.ParentCID,
 							Name:           f.Name,
@@ -309,7 +323,8 @@ SELECT EXISTS(SELECT 1 FROM scan_runs WHERE library_id=? AND status IN ('queued'
 					args = append(args, pcid)
 				}
 				rows, err := tx.QueryContext(ctx, `
-SELECT id,series_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort
+SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
 WHERE library_id=? AND parent_cid IN `+Placeholders(len(chunk)), args...)
 				if err != nil {
@@ -317,8 +332,9 @@ WHERE library_id=? AND parent_cid IN `+Placeholders(len(chunk)), args...)
 				}
 				for rows.Next() {
 					var b scopedExistingBook
-					if err := rows.Scan(&b.ID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
-						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort); err != nil {
+					if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
+						&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
 						rows.Close()
 						return err
 					}
@@ -349,7 +365,8 @@ WHERE library_id=? AND parent_cid IN `+Placeholders(len(chunk)), args...)
 					args = append(args, fid)
 				}
 				rows, err := tx.QueryContext(ctx, `
-SELECT id,series_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort
+SELECT id,short_id,series_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books
 WHERE library_id=? AND file_id IN `+Placeholders(len(chunk)), args...)
 				if err != nil {
@@ -357,8 +374,9 @@ WHERE library_id=? AND file_id IN `+Placeholders(len(chunk)), args...)
 				}
 				for rows.Next() {
 					var b scopedExistingBook
-					if err := rows.Scan(&b.ID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
-						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort); err != nil {
+					if err := rows.Scan(&b.ID, &b.ShortID, &b.SeriesID, &b.FileID, &b.ParentCID, &b.Name, &b.Size,
+						&b.PickCode, &b.SHA1, &b.FileCreatedAt, &b.FileModifiedAt, &b.NumberSort,
+						&b.CreatedAt, &b.ContentUpdatedAt, &b.SortCreatedAt, &b.SortModifiedAt); err != nil {
 						rows.Close()
 						return err
 					}
@@ -371,37 +389,40 @@ WHERE library_id=? AND file_id IN `+Placeholders(len(chunk)), args...)
 				rows.Close()
 			}
 
-			// 3. Load existing series in scope by ID and by (library_id, cid).
-			seriesIDSet := make(map[string]struct{}, len(desiredSeries)+len(existingByFile))
-			for sid := range desiredSeries {
-				seriesIDSet[sid] = struct{}{}
+			// 3. Load existing series in scope strictly by natural key (library_id, cid) and by existing book series_ids.
+			lookupCIDSet := make(map[string]struct{}, len(desiredSeriesByCID)+len(targetParentCIDs))
+			for cid := range desiredSeriesByCID {
+				lookupCIDSet[cid] = struct{}{}
 			}
-			for _, b := range existingByFile {
-				seriesIDSet[b.SeriesID] = struct{}{}
+			for _, pcid := range targetParentCIDs {
+				lookupCIDSet[pcid] = struct{}{}
 			}
-			lookupSeriesIDs := make([]string, 0, len(seriesIDSet))
-			for sid := range seriesIDSet {
-				lookupSeriesIDs = append(lookupSeriesIDs, sid)
-			}
-			existingSeries := make(map[string]scopedExistingSeries, len(lookupSeriesIDs))
-			for _, chunk := range chunkStrings(lookupSeriesIDs, sqlInChunkSize) {
-				args := make([]any, len(chunk))
-				for i, sid := range chunk {
-					args[i] = sid
+			lookupCIDs := mapKeysSorted(lookupCIDSet)
+
+			existingSeries := make(map[string]scopedExistingSeries, len(lookupCIDs)+len(existingByFile))
+			existingSeriesByCID := make(map[string]scopedExistingSeries, len(lookupCIDs))
+			for _, chunk := range chunkStrings(lookupCIDs, sqlInChunkSize) {
+				args := make([]any, 0, 1+len(chunk))
+				args = append(args, libraryID)
+				for _, cid := range chunk {
+					args = append(args, cid)
 				}
 				rows, err := tx.QueryContext(ctx, `
-SELECT id,cid,name,relative_path,one_shot,file_modified_at
-FROM series WHERE id IN `+Placeholders(len(chunk)), args...)
+SELECT id,short_id,cid,name,relative_path,one_shot,file_modified_at,
+ ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at
+FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 				if err != nil {
 					return err
 				}
 				for rows.Next() {
 					var es scopedExistingSeries
-					if err := rows.Scan(&es.ID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt); err != nil {
+					if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
+						&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
 						rows.Close()
 						return err
 					}
 					existingSeries[es.ID] = es
+					existingSeriesByCID[es.CID] = es
 				}
 				if err := rows.Err(); err != nil {
 					rows.Close()
@@ -409,25 +430,35 @@ FROM series WHERE id IN `+Placeholders(len(chunk)), args...)
 				}
 				rows.Close()
 			}
-			for _, chunk := range chunkStrings(targetParentCIDs, sqlInChunkSize) {
-				args := make([]any, 0, 1+len(chunk))
-				args = append(args, libraryID)
-				for _, cid := range chunk {
-					args = append(args, cid)
+
+			seriesIDSet := make(map[string]struct{}, len(existingByFile))
+			for _, b := range existingByFile {
+				if _, already := existingSeries[b.SeriesID]; !already {
+					seriesIDSet[b.SeriesID] = struct{}{}
+				}
+			}
+			lookupSeriesIDs := mapKeysSorted(seriesIDSet)
+			for _, chunk := range chunkStrings(lookupSeriesIDs, sqlInChunkSize) {
+				args := make([]any, len(chunk))
+				for i, sid := range chunk {
+					args[i] = sid
 				}
 				rows, err := tx.QueryContext(ctx, `
-SELECT id,cid,name,relative_path,one_shot,file_modified_at
-FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
+SELECT id,short_id,cid,name,relative_path,one_shot,file_modified_at,
+ ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at
+FROM series WHERE id IN `+Placeholders(len(chunk)), args...)
 				if err != nil {
 					return err
 				}
 				for rows.Next() {
 					var es scopedExistingSeries
-					if err := rows.Scan(&es.ID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt); err != nil {
+					if err := rows.Scan(&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.FileModifiedAt,
+						&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortCreatedAt, &es.SortModifiedAt, &es.CreatedAt); err != nil {
 						rows.Close()
 						return err
 					}
 					existingSeries[es.ID] = es
+					existingSeriesByCID[es.CID] = es
 				}
 				if err := rows.Err(); err != nil {
 					rows.Close()
@@ -438,6 +469,44 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 			for _, es := range existingSeries {
 				if strings.TrimSpace(es.RelativePath) != "" {
 					unionKeysSet[NormalizeUnionSeriesPath(es.RelativePath)] = struct{}{}
+				}
+			}
+
+			// Anchor desired series & books to existing (ID, ShortID) by natural key (cid / file_id),
+			// minting fresh 13-char TSIDs only for genuinely new entities.
+			desiredSeries := make(map[string]scopedDesiredSeries, len(desiredSeriesByCID))
+			desiredCIDKeys := make([]string, 0, len(desiredSeriesByCID))
+			for cid := range desiredSeriesByCID {
+				desiredCIDKeys = append(desiredCIDKeys, cid)
+			}
+			slices.Sort(desiredCIDKeys)
+			for _, cid := range desiredCIDKeys {
+				ds := desiredSeriesByCID[cid]
+				if es, ok := existingSeriesByCID[cid]; ok {
+					ds.ID = es.ID
+					ds.ShortID = es.ShortID
+				} else {
+					tsid := id.NewTSID()
+					ds.ID = tsid
+					ds.ShortID = tsid
+				}
+				desiredSeries[ds.ID] = *ds
+			}
+			desiredFileKeys := make([]string, 0, len(desiredBooksByFile))
+			for fid := range desiredBooksByFile {
+				desiredFileKeys = append(desiredFileKeys, fid)
+			}
+			slices.Sort(desiredFileKeys)
+			for _, fid := range desiredFileKeys {
+				db := desiredBooksByFile[fid]
+				db.SeriesID = desiredSeriesByCID[db.SeriesCID].ID
+				if eb, ok := existingByFile[fid]; ok {
+					db.ID = eb.ID
+					db.ShortID = eb.ShortID
+				} else {
+					tsid := id.NewTSID()
+					db.ID = tsid
+					db.ShortID = tsid
 				}
 			}
 
@@ -462,16 +531,20 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 					continue
 				}
 				if es.Name != ds.Name || es.RelativePath != ds.RelativePath || es.OneShot != ds.OneShot ||
-					!es.FileModifiedAt.Valid || es.FileModifiedAt.String != ds.FileModifiedAt {
+					nullStrVal(es.FileModifiedAt) != ds.FileModifiedAt {
 					seriesToUpdate = append(seriesToUpdate, ds)
 					affectedSeriesSet[sid] = struct{}{}
 				}
 			}
 
-			for fid, db := range desiredBooksByFile {
+			for _, fid := range desiredFileKeys {
+				db := desiredBooksByFile[fid]
 				eb, ok := existingByFile[fid]
 				if !ok {
-					booksToInsert = append(booksToInsert, db)
+					db.ContentUpdatedAt = now
+					db.SortCreatedAt = BuildBookSortCreatedAt(now, db.FileCreatedAt, db.FileModifiedAt, batchTime)
+					db.SortModifiedAt = BuildBookSortModifiedAt(now, db.FileModifiedAt, batchTime)
+					booksToInsert = append(booksToInsert, *db)
 					affectedSeriesSet[db.SeriesID] = struct{}{}
 					continue
 				}
@@ -486,12 +559,27 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 					candidateEmptySeries[eb.SeriesID] = struct{}{}
 					affectedSeriesSet[db.SeriesID] = struct{}{}
 				}
+				sizeChanged := db.Size != eb.Size && !(db.Size == 0 && eb.Size > 0)
+				sha1Changed := db.SHA1 != eb.SHA1 && !(eb.SHA1 == "" && db.SHA1 != "")
+				modChanged := db.FileModifiedAt != SanitizeFileTimeString(nullStrVal(eb.FileModifiedAt), batchTime)
+				existingCreated := NormalizeStoredBatchMillis(eb.CreatedAt, batchTime)
+				existingContent := NormalizeStoredBatchMillis(firstNonEmpty(eb.ContentUpdatedAt, eb.CreatedAt), batchTime)
+				if sizeChanged || sha1Changed || modChanged {
+					db.ContentUpdatedAt = now
+				} else {
+					db.ContentUpdatedAt = existingContent
+				}
+				db.SortCreatedAt = BuildBookSortCreatedAt(existingCreated, db.FileCreatedAt, db.FileModifiedAt, batchTime)
+				db.SortModifiedAt = BuildBookSortModifiedAt(db.ContentUpdatedAt, db.FileModifiedAt, batchTime)
 				if eb.SeriesID != db.SeriesID || eb.ParentCID != db.ParentCID || eb.Name != db.Name ||
 					eb.Size != db.Size || eb.PickCode != db.PickCode || eb.SHA1 != db.SHA1 ||
-					!eb.FileCreatedAt.Valid || eb.FileCreatedAt.String != db.FileCreatedAt ||
-					!eb.FileModifiedAt.Valid || eb.FileModifiedAt.String != db.FileModifiedAt ||
-					eb.NumberSort != db.NumberSort {
-					booksToUpdate = append(booksToUpdate, db)
+					nullStrVal(eb.FileCreatedAt) != db.FileCreatedAt ||
+					nullStrVal(eb.FileModifiedAt) != db.FileModifiedAt ||
+					eb.NumberSort != db.NumberSort ||
+					eb.ContentUpdatedAt != db.ContentUpdatedAt ||
+					eb.SortCreatedAt != db.SortCreatedAt ||
+					eb.SortModifiedAt != db.SortModifiedAt {
+					booksToUpdate = append(booksToUpdate, *db)
 					affectedSeriesSet[db.SeriesID] = struct{}{}
 				}
 			}
@@ -551,9 +639,12 @@ SELECT EXISTS(
 			slices.SortFunc(seriesToUpdate, func(a, b scopedDesiredSeries) int { return strings.Compare(a.ID, b.ID) })
 			for _, ds := range seriesToInsert {
 				if _, err := tx.ExecContext(ctx, `
-INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,?,?,?)`,
-					ds.ID, libraryID, ds.CID, ds.Name, ds.RelativePath, ds.OneShot, ds.FileModifiedAt, now, now, seenScanID); err != nil {
+INSERT INTO series(
+ id,short_id,library_id,cid,name,relative_path,one_shot,file_modified_at,
+ ingest_batch_at,latest_book_content_updated_at,created_at,updated_at,seen_scan_id
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					ds.ID, ds.ShortID, libraryID, ds.CID, ds.Name, ds.RelativePath, ds.OneShot, nullableString(ds.FileModifiedAt),
+					now, now, now, now, seenScanID); err != nil {
 					return err
 				}
 			}
@@ -561,7 +652,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`,
 				if _, err := tx.ExecContext(ctx, `
 UPDATE series SET name=?,relative_path=?,one_shot=?,file_modified_at=?,updated_at=?,seen_scan_id=?
 WHERE id=?`,
-					ds.Name, ds.RelativePath, ds.OneShot, ds.FileModifiedAt, now, seenScanID, ds.ID); err != nil {
+					ds.Name, ds.RelativePath, ds.OneShot, nullableString(ds.FileModifiedAt), now, seenScanID, ds.ID); err != nil {
 					return err
 				}
 			}
@@ -577,11 +668,16 @@ WHERE id=?`,
 			slices.SortFunc(booksToUpdate, func(a, b scopedDesiredBook) int { return strings.Compare(a.ID, b.ID) })
 			for _, db := range booksToInsert {
 				if _, err := tx.ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-					db.ID, db.SeriesID, libraryID, db.FileID, db.ParentCID, db.Name, db.Size, db.PickCode, db.SHA1,
-					db.FileCreatedAt, db.FileModifiedAt, db.NumberSort, now, now, seenScanID); err != nil {
+INSERT INTO books(
+ id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,
+ content_updated_at,sort_created_at,sort_modified_at,
+ created_at,updated_at,seen_scan_id
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					db.ID, db.ShortID, db.SeriesID, libraryID, db.FileID, db.ParentCID, db.Name, db.Size, db.PickCode, db.SHA1,
+					nullableString(db.FileCreatedAt), nullableString(db.FileModifiedAt), db.NumberSort,
+					db.ContentUpdatedAt, db.SortCreatedAt, db.SortModifiedAt,
+					now, now, seenScanID); err != nil {
 					return err
 				}
 			}
@@ -589,10 +685,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				if _, err := tx.ExecContext(ctx, `
 UPDATE books SET
  series_id=?,parent_cid=?,name=?,size=?,pick_code=?,sha1=?,
- file_created_at=?,file_modified_at=?,number_sort=?,updated_at=?,seen_scan_id=?
+ file_created_at=?,file_modified_at=?,number_sort=?,
+ content_updated_at=?,sort_created_at=?,sort_modified_at=?,
+ updated_at=?,seen_scan_id=?
 WHERE library_id=? AND file_id=?`,
 					db.SeriesID, db.ParentCID, db.Name, db.Size, db.PickCode, db.SHA1,
-					db.FileCreatedAt, db.FileModifiedAt, db.NumberSort, now, seenScanID,
+					nullableString(db.FileCreatedAt), nullableString(db.FileModifiedAt), db.NumberSort,
+					db.ContentUpdatedAt, db.SortCreatedAt, db.SortModifiedAt,
+					now, seenScanID,
 					libraryID, db.FileID); err != nil {
 					return err
 				}
@@ -700,26 +800,38 @@ WHERE cover_kind='imported_file' AND series_id IN `+Placeholders(len(chunk)), ar
 			}
 			rollupUpdated := false
 			rollupIDs := mapKeysSorted(rollupSeriesSet)
+			effIngest := `CASE WHEN s.ingest_batch_at<>'' THEN s.ingest_batch_at WHEN s.created_at<>'' THEN ` + sqlNormTS("s.created_at") + ` ELSE :batch END`
+			effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
+			nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`
+			nextSortCre := `(` + effIngest + `) || '|' || COALESCE(r.created, r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effIngest + `)`
 			for _, chunk := range chunkStrings(rollupIDs, sqlInChunkSize) {
-				args := make([]any, len(chunk))
-				for i, sid := range chunk {
-					args[i] = sid
+				args := make([]any, 0, len(chunk)+1)
+				for _, sid := range chunk {
+					args = append(args, sid)
 				}
+				args = append(args, sql.Named("batch", now))
 				res, err := tx.ExecContext(ctx, `
 WITH rollups AS (
-  SELECT series_id,count(*) AS n,MAX(NULLIF(file_modified_at,'')) AS modified,MAX(NULLIF(file_created_at,'')) AS created
+  SELECT series_id,
+         count(*) AS n,
+         MAX(`+sqlCleanFileTS("file_modified_at")+`) AS modified,
+         MAX(`+sqlCleanFileTS("file_created_at")+`) AS created,
+         MAX(`+sqlNormTS("COALESCE(NULLIF(content_updated_at,''), created_at)")+`) AS latest_content
   FROM books WHERE series_id IN `+Placeholders(len(chunk))+` GROUP BY series_id
 )
 UPDATE series AS s
 SET books_count=r.n,
     latest_book_modified_at=r.modified,
     latest_book_created_at=r.created,
-    sort_modified_at=COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),
-    sort_created_at=COALESCE(r.created,s.created_at)
+    ingest_batch_at=`+effIngest+`,
+    latest_book_content_updated_at=`+effLatestContent+`,
+    sort_modified_at=`+nextSortMod+`,
+    sort_created_at=`+nextSortCre+`
 FROM rollups r
 WHERE s.id=r.series_id AND (
-  (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,s.sort_modified_at,s.sort_created_at)
-  IS NOT (r.n,r.modified,r.created,COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),COALESCE(r.created,s.created_at))
+  (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,
+   s.ingest_batch_at,s.latest_book_content_updated_at,s.sort_modified_at,s.sort_created_at)
+  IS NOT (r.n,r.modified,r.created,`+effIngest+`,`+effLatestContent+`,`+nextSortMod+`,`+nextSortCre+`)
 )`, args...)
 				if err != nil {
 					return err

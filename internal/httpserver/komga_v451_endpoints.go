@@ -37,17 +37,39 @@ func querySorts(r *http.Request) (string, []string) {
 	return out[0], out
 }
 
-func komgaLibraryDTO(library database.Library) map[string]any {
+func komgaLibraryDTO(library database.Library, libMaps ...map[string]string) map[string]any {
 	entry := map[string]any{
-		"id": library.ID, "name": library.Name, "root": "",
-		"providerType":              library.ProviderType,
-		"webdavAccountName":         library.WebDAVAccountName,
-		"importComicInfoBook":       false,
-		"importComicInfoSeries":     false,
-		"importComicInfoCollection": false,
-		"importComicInfoReadList":   false,
-		"importEpubBook":            false,
-		"importEpubSeries":          false,
+		"id":                                library.PublicID(),
+		"name":                              library.Name,
+		"root":                              "",
+		"unavailable":                       false,
+		"providerType":                      library.ProviderType,
+		"webdavAccountName":                 library.WebDAVAccountName,
+		"importComicInfoBook":               false,
+		"importComicInfoSeries":             false,
+		"importComicInfoSeriesAppendVolume": false,
+		"importComicInfoCollection":         false,
+		"importComicInfoReadList":           false,
+		"importEpubBook":                    false,
+		"importEpubSeries":                  false,
+		"importMylarSeries":                 false,
+		"importLocalArtwork":                false,
+		"importBarcodeIsbn":                 false,
+		"scanForceModifiedTime":             false,
+		"scanOnStartup":                     false,
+		"scanInterval":                      "DISABLED",
+		"scanCbx":                           true,
+		"scanPdf":                           true,
+		"scanEpub":                          true,
+		"scanDirectoryExclusions":           []string{},
+		"repairExtensions":                  false,
+		"convertToCbz":                      false,
+		"emptyTrashAfterScan":               false,
+		"seriesCover":                       "FIRST",
+		"hashFiles":                         false,
+		"hashPages":                         false,
+		"hashKoreader":                      false,
+		"analyzeDimensions":                 false,
 		"oneshotsDirectory": func() any {
 			if library.OneShot {
 				return "."
@@ -59,22 +81,36 @@ func komgaLibraryDTO(library database.Library) map[string]any {
 		}(),
 	}
 	if len(library.UnionLayers) > 0 {
-		entry["unionLayers"] = library.UnionLayers
+		var libMap map[string]string
+		if len(libMaps) > 0 {
+			libMap = libMaps[0]
+		}
+		entry["unionLayers"] = publicUnionLayers(library.UnionLayers, libMap)
 	}
 	return entry
 }
 
 func (s *Server) komgaLibraryByID(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(chi.URLParam(r, "libraryId"))
-	if id == "" {
+	rawID := strings.TrimSpace(chi.URLParam(r, "libraryId"))
+	if rawID == "" {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return
 	}
-	if scope, ok := database.UserScopeFromContext(r.Context()); ok && !scope.AllowsLibrary(id) {
+	// Resolve external 13-char TSID to internal libraries.id before UserScope checks. INVARIANT(§2.8)
+	internalID, err := s.store.ResolveLibraryID(r.Context(), rawID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	if scope, ok := database.UserScopeFromContext(r.Context()); ok && !scope.AllowsLibrary(internalID) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return
 	}
-	library, err := s.store.LibraryBasic(r.Context(), id)
+	library, err := s.store.LibraryBasic(r.Context(), internalID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
@@ -87,20 +123,30 @@ func (s *Server) komgaLibraryByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 		return
 	}
-	writeJSON(w, http.StatusOK, komgaLibraryDTO(library))
+	var libMap map[string]string
+	if len(library.UnionLayers) > 0 {
+		libMap = s.libraryPublicIDMap(r.Context())
+	}
+	writeJSON(w, http.StatusOK, komgaLibraryDTO(library, libMap))
 }
 
 func (s *Server) komgaBooksLatest(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampBookPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	empty := queryBoolIsTrueOrInvalid(r, "deleted")
 	firstSort, sorts := querySorts(r)
 	if len(sorts) == 0 {
 		firstSort = "createdDate,desc"
 		sorts = []string{firstSort}
 	}
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
-		LibraryIDs: listQuery(r, "library_id"),
+		LibraryIDs: libIDs,
 		Empty:      empty,
 		Page:       page,
 		Size:       size,
@@ -145,7 +191,12 @@ func (s *Server) komgaBookThumbnails(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaAgeRatings(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.AgeRatings(r.Context(), listQuery(r, "library_id"))
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, err := s.store.AgeRatings(r.Context(), libIDs)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -168,7 +219,12 @@ func (s *Server) deleteKomgaClientSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	if err := s.store.DeleteClientSettings(r.Context(), keys); err != nil {
+	expandedKeys, err := s.expandManagedClientSettingDeleteKeys(r.Context(), keys)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	if err := s.store.DeleteClientSettings(r.Context(), expandedKeys); err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}

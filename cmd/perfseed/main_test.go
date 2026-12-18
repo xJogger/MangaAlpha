@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/app"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 func openRO(t *testing.T, path string) *sql.DB {
@@ -56,6 +59,21 @@ func TestPerfseedWithLegacyAuxDBsAndLiveServerUpgrade(t *testing.T) {
 	}
 	if err := mainDB.QueryRow(`SELECT value FROM settings WHERE key = 'search_fts_books_version'`).Scan(&bv); err != nil || bv != "v3" {
 		t.Fatalf("search_fts_books_version = %q err=%v, want v3", bv, err)
+	}
+	for _, resetKey := range []string{shortIDReadySettingKey, seriesSortKeysV2SettingKey} {
+		var tmp string
+		if err := mainDB.QueryRow(`SELECT value FROM settings WHERE key = ?`, resetKey).Scan(&tmp); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("setting %s = %q err=%v, want sql.ErrNoRows before upgrade", resetKey, tmp, err)
+		}
+	}
+	for _, tbl := range []string{"libraries", "series", "books", "collections", "readlists"} {
+		var total, emptyCnt int
+		if err := mainDB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN short_id = '' THEN 1 ELSE 0 END), 0) FROM `+tbl).Scan(&total, &emptyCnt); err != nil {
+			t.Fatalf("query pre-upgrade short_id on %s: %v", tbl, err)
+		}
+		if total == 0 || emptyCnt != total {
+			t.Fatalf("pre-upgrade %s short_id: total=%d empty=%d, want non-zero rows all empty", tbl, total, emptyCnt)
+		}
 	}
 	var enabled, ready, onlineEnabled int
 	var autoUp, schemaType string
@@ -136,20 +154,46 @@ FROM metadata_sources WHERE id = ?`, legacyExtmetaSourceID).Scan(&enabled, &read
 		t.Fatalf("boot took %v (> 5s)", elapsed)
 	}
 
-	// Wait until all 3 databases reach their target upgraded versions.
+	// Wait until /health upgrading flips false AND all 3 databases reach their target upgraded versions.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		allReady := func() bool {
+			hResp, hErr := http.Get("http://" + a.ListenAddr() + "/health")
+			if hErr != nil {
+				return false
+			}
+			var health struct {
+				Status    string `json:"status"`
+				Upgrading bool   `json:"upgrading"`
+			}
+			decErr := json.NewDecoder(hResp.Body).Decode(&health)
+			_ = hResp.Body.Close()
+			if hResp.StatusCode != http.StatusOK || decErr != nil || health.Status != "ok" || health.Upgrading {
+				return false
+			}
+
 			mDB, e1 := sql.Open("sqlite", database.SQLiteFileURI(mainPath, "mode=ro&_pragma=busy_timeout(2000)"))
 			if e1 != nil {
 				return false
 			}
 			defer mDB.Close()
-			var sVer, bVer string
+			var sVer, bVer, shortReady, sortV2 string
 			_ = mDB.QueryRow(`SELECT value FROM settings WHERE key = 'search_fts_series_version'`).Scan(&sVer)
 			_ = mDB.QueryRow(`SELECT value FROM settings WHERE key = 'search_fts_books_version'`).Scan(&bVer)
-			if sVer != "v4" || bVer != "v4" {
+			_ = mDB.QueryRow(`SELECT value FROM settings WHERE key = ?`, shortIDReadySettingKey).Scan(&shortReady)
+			_ = mDB.QueryRow(`SELECT value FROM settings WHERE key = ?`, seriesSortKeysV2SettingKey).Scan(&sortV2)
+			if sVer != "v4" || bVer != "v4" || shortReady != "1" || sortV2 != "1" {
 				return false
+			}
+			for _, tbl := range []string{"libraries", "series", "books", "collections", "readlists"} {
+				var emptyCnt int
+				if mDB.QueryRow(`SELECT COUNT(*) FROM `+tbl+` WHERE short_id = ''`).Scan(&emptyCnt) != nil || emptyCnt != 0 {
+					return false
+				}
+				var sampleShortID string
+				if mDB.QueryRow(`SELECT short_id FROM `+tbl+` LIMIT 1`).Scan(&sampleShortID) != nil || !id.IsCanonicalTSID(sampleShortID) {
+					return false
+				}
 			}
 
 			bDB, e2 := sql.Open("sqlite", database.SQLiteFileURI(bgmPath, "mode=ro&_pragma=busy_timeout(2000)"))

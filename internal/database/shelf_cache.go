@@ -31,11 +31,31 @@ const (
 	groupedShelfMaxItems = 32
 )
 
+func hasPinnedTaxonomyPrefix(key, base string) bool {
+	if !strings.HasPrefix(key, base) {
+		return false
+	}
+	if len(key) == len(base) {
+		return true
+	}
+	next := key[len(base)]
+	return next == '|' || next == ':'
+}
+
+// Pin catalog summary and taxonomy dropdown keys (both global and normalized library subsets,
+// still partitioned by VisibilityCacheKey) so ordinary shelf page churn cannot evict them. INVARIANT(§1.3)
 func isPinnedShelfCacheKey(key string) bool {
 	return key == "library-counts" ||
 		strings.HasPrefix(key, "counts|") ||
 		strings.HasPrefix(key, "scrape-summary|") ||
-		strings.HasPrefix(key, "nsfw-series-count|")
+		strings.HasPrefix(key, "nsfw-series-count|") ||
+		hasPinnedTaxonomyPrefix(key, "taxonomy:tag") ||
+		hasPinnedTaxonomyPrefix(key, "taxonomy:book_tag") ||
+		hasPinnedTaxonomyPrefix(key, "taxonomy:genre") ||
+		hasPinnedTaxonomyPrefix(key, "taxonomy:publisher") ||
+		hasPinnedTaxonomyPrefix(key, "taxonomy:authors") ||
+		strings.HasPrefix(key, "taxonomy:bookshelf_tags|") ||
+		strings.HasPrefix(key, "taxonomy:bookshelf_genres|")
 }
 
 type groupedShelfEntry struct {
@@ -172,13 +192,15 @@ func createShelfRevisions(db *sql.DB) error {
 		}
 	}
 
+	// Narrowed UPDATE column whitelists exclude short_id and seen_scan_id (and internal
+	// book layout/size/updated_at columns) so backfills never bump catalog revision. INVARIANT(§1.2)
 	targets := []struct {
 		table, revision, update, condition string
 	}{
 		{"libraries", "catalog", " OF enabled,name,provider_type,one_shot", ""},
 		{"union_layers", "catalog", "", ""},
-		{"series", "catalog", "", ""},
-		{"books", "catalog", "", ""},
+		{"series", "catalog", " OF " + shelfSeriesColumns, ""},
+		{"books", "catalog", " OF " + shelfBookUpdateTriggerColumns, ""},
 		{"book_metadata", "catalog", "", ""},
 		{"series_metadata", "catalog", "", ""},
 		{"series_tags", "catalog", "", ""},
@@ -228,6 +250,17 @@ func createShelfRevisions(db *sql.DB) error {
 	return mtx.Commit()
 }
 
+const shelfSeriesColumns = "library_id,cid,name,relative_path,one_shot,one_shot_override," +
+	"file_modified_at,books_count,latest_book_modified_at,latest_book_created_at," +
+	"ingest_batch_at,latest_book_content_updated_at,sort_modified_at,sort_created_at,created_at,updated_at"
+
+// SQLite forbids virtual generated columns (effective_number_sort) in AFTER UPDATE OF lists,
+// so track its inputs (number_sort, number_sort_override) in OF while comparing effective_number_sort in WHEN.
+const shelfBookUpdateTriggerColumns = "series_id,library_id,file_id,parent_cid,name,pick_code,sha1," +
+	"file_created_at,file_modified_at,number_sort,number_sort_override,content_updated_at,sort_created_at,sort_modified_at,created_at"
+const shelfBookProjectionColumns = "series_id,library_id,file_id,parent_cid,name,pick_code,sha1," +
+	"file_created_at,file_modified_at,effective_number_sort,content_updated_at,sort_created_at,sort_modified_at,created_at"
+
 const shelfSeriesMetadataColumns = "bgm_subject_id,ext_source_id,ext_entry_id,ext_cover_url," +
 	"scrape_status,scrape_confidence,cover_source,bgm_cover_url,bgm_score,bgm_rank,status,status_lock," +
 	"title,title_lock,title_sort,title_sort_lock,summary,summary_lock,reading_direction,reading_direction_lock," +
@@ -239,10 +272,13 @@ const shelfBookMetadataDefaults = "('','','[]','[]',0,0)"
 
 func shelfProjectionCondition(table, op string) string {
 	switch table {
+	case "series":
+		if op == "UPDATE" {
+			return " AND " + metadataTupleDiff("OLD", "NEW", shelfSeriesColumns)
+		}
 	case "books":
 		if op == "UPDATE" {
-			return " AND " + metadataTupleDiff("OLD", "NEW", "series_id,library_id,file_id,parent_cid,name,pick_code,sha1,"+
-				"file_created_at,file_modified_at,effective_number_sort,created_at")
+			return " AND " + metadataTupleDiff("OLD", "NEW", shelfBookProjectionColumns)
 		}
 	case "series_metadata":
 		if op == "UPDATE" {
@@ -601,7 +637,7 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 		q.Sort = ""
 	}
 	q.Sorts = nil
-	common := !q.IncludeHidden && q.NSFWMode == "" && !q.Empty && !q.Unpaged && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
+	common := !q.IncludeHidden && strings.TrimSpace(q.NSFWMode) == "" && !q.Empty && !q.Unpaged && !q.hasSeriesFilters() && len(q.LibraryIDs) <= 1
 	library := ""
 	if common && len(q.LibraryIDs) == 1 {
 		library = q.LibraryIDs[0]
@@ -803,6 +839,7 @@ func (s *Store) warmShelfQueries(ctx context.Context, catalog bool) {
 	for _, fn := range []func(){
 		func() { _, _ = s.Genres(ctx, nil) },
 		func() { _, _ = s.Tags(ctx, nil) },
+		func() { _, _ = s.BookTags(ctx, nil, "", "") },
 		func() { _, _ = s.Publishers(ctx, nil) },
 		func() { _, _ = s.Authors(ctx, nil, "", "") },
 	} {

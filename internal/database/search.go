@@ -289,26 +289,233 @@ func extractPrimarySearchPhrase(raw string) string {
 	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
-// buildSeriesSearchSQL builds a parameterized SQL condition for series table alias "s".
-func buildSeriesSearchSQL(raw string, useFTS bool) (string, []any) {
+// searchExprNeedsFTS reports whether executing raw search query will consult
+// series_search_fts and/or books_search_fts. Pure-symbol terms (no FTS tokens)
+// and metadata-only fields (language/status) require neither FTS index.
+func searchExprNeedsFTS(raw string) (needSeries, needBooks bool) {
+	expr := parseSearchQuery(raw)
+	if expr == nil {
+		return false, false
+	}
+	var walk func(searchExpr)
+	walk = func(e searchExpr) {
+		switch node := e.(type) {
+		case searchOr:
+			for _, item := range node.items {
+				walk(item)
+			}
+		case searchAnd:
+			for _, item := range node.items {
+				walk(item)
+			}
+		case searchNot:
+			walk(node.inner)
+		case searchTerm:
+			val := strings.TrimSpace(node.value)
+			if val == "" || node.field == "language" || node.field == "status" {
+				return
+			}
+			if cjk.SearchKey(val) == "" || cjk.FTSQueryPhrase(val) == "" {
+				return
+			}
+			needSeries = true
+			switch node.field {
+			case "tag", "series_tag", "book_tag", "genre", "publisher",
+				"author", "writer", "penciller", "inker", "colorist", "letterer", "cover",
+				"editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
+			default:
+				needBooks = true
+			}
+		}
+	}
+	walk(expr)
+	return needSeries, needBooks
+}
+
+func taxonomyValuesNeedSeriesFTS(rawValues []string) bool {
+	cleaned := cleanStringSlice(rawValues)
+	if len(cleaned) == 0 {
+		return false
+	}
+	return len(splitTaxonomyValues(cleaned).ftsPhrases) > 0
+}
+
+// anyTaxonomyValueNeedsSeriesFTS reports whether per-item AND taxonomy filters
+// (IncludeAllGenres / IncludeAllTags) will invoke series_search_fts for at least one element.
+func anyTaxonomyValueNeedsSeriesFTS(rawValues []string) bool {
+	for _, v := range cleanStringSlice(rawValues) {
+		if cjk.SearchKey(v) != "" && cjk.FTSQueryPhrase(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanFoldedDistinctValues(rawValues []string) []string {
+	cleaned := cleanStringSlice(rawValues)
+	if len(cleaned) <= 1 {
+		return cleaned
+	}
+	out := make([]string, 0, len(cleaned))
+	seenFolded := make(map[string]struct{}, len(cleaned))
+	seenRaw := make(map[string]struct{}, len(cleaned))
+	for _, v := range cleaned {
+		if key := cjk.SearchKey(v); key != "" {
+			if _, dup := seenFolded[key]; dup {
+				continue
+			}
+			seenFolded[key] = struct{}{}
+			out = append(out, v)
+			continue
+		}
+		lower := asciiLower(v)
+		if _, dup := seenRaw[lower]; dup {
+			continue
+		}
+		seenRaw[lower] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func isPureASCIIValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 || s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func buildChunkedNocaseInPredicate(colExpr string, values []string) (string, []any) {
+	if len(values) == 0 {
+		return "", nil
+	}
+	chunks := chunkStrings(values, sqlInChunkSize)
+	parts := make([]string, 0, len(chunks))
+	args := make([]any, 0, len(values))
+	for _, ch := range chunks {
+		parts = append(parts, colExpr+" COLLATE NOCASE IN "+Placeholders(len(ch)))
+		for _, v := range ch {
+			args = append(args, v)
+		}
+	}
+	if len(parts) == 1 {
+		return parts[0], args
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+func buildExcludeTaxonomyPredicate(colExpr string, rawValues []string) (string, []any) {
+	cleaned := cleanStringSlice(rawValues)
+	if len(cleaned) == 0 {
+		return "", nil
+	}
+	allASCII := true
+	for _, v := range cleaned {
+		if !isPureASCIIValue(v) {
+			allASCII = false
+			break
+		}
+	}
+	if allASCII {
+		return buildChunkedNocaseInPredicate(colExpr, cleaned)
+	}
+	folded := make([]string, 0, len(cleaned))
+	seenFolded := make(map[string]struct{}, len(cleaned))
+	var exactOnly []string
+	for _, v := range cleaned {
+		key := cjk.SearchKey(v)
+		if key == "" || strings.ContainsRune(key, '\x1f') {
+			exactOnly = append(exactOnly, v)
+			continue
+		}
+		if _, dup := seenFolded[key]; dup {
+			continue
+		}
+		seenFolded[key] = struct{}{}
+		folded = append(folded, key)
+	}
+	var parts []string
+	var args []any
+	if len(folded) > 0 {
+		parts = append(parts, "cjk_equals_any("+colExpr+", ?)")
+		args = append(args, strings.Join(folded, "\x1f"))
+	}
+	if len(exactOnly) > 0 {
+		p, pArgs := buildChunkedNocaseInPredicate(colExpr, exactOnly)
+		parts = append(parts, p)
+		args = append(args, pArgs...)
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	if len(parts) == 1 {
+		return parts[0], args
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+// buildSeriesExcludeGenresClause compiles genre exclusions into a correlated NOT EXISTS
+// probe over series_genres covering indexes instead of a high-cardinality NOT IN temp B-tree. INVARIANT(§2.8, §2.9)
+func buildSeriesExcludeGenresClause(seriesIDCol string, rawValues []string) (string, []any) {
+	pred, args := buildExcludeTaxonomyPredicate("sg.genre", rawValues)
+	if pred == "" {
+		return "", nil
+	}
+	return "NOT EXISTS (SELECT 1 FROM series_genres sg WHERE sg.series_id=" + seriesIDCol + " AND " + pred + ")", args
+}
+
+// buildSeriesExcludeTagsClause compiles tag exclusions into correlated NOT EXISTS probes
+// over both series_tags and series_book_tags covering indexes without temp B-trees. INVARIANT(§2.8, §2.9)
+func buildSeriesExcludeTagsClause(seriesIDCol string, rawValues []string) (string, []any) {
+	stPred, stArgs := buildExcludeTaxonomyPredicate("st.tag", rawValues)
+	if stPred == "" {
+		return "", nil
+	}
+	sbtPred, sbtArgs := buildExcludeTaxonomyPredicate("sbt.tag", rawValues)
+	args := make([]any, 0, len(stArgs)+len(sbtArgs))
+	args = append(args, stArgs...)
+	args = append(args, sbtArgs...)
+	clause := "(NOT EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=" + seriesIDCol + " AND " + stPred + ")" +
+		" AND NOT EXISTS (SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=" + seriesIDCol + " AND " + sbtPred + "))"
+	return clause, args
+}
+
+func hasExcludeNSFWToken(values []string) bool {
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.EqualFold(trimmed, "nsfw") || cjk.SearchKey(trimmed) == "nsfw" {
+			return true
+		}
+	}
+	return false
+}
+
+// buildSeriesSearchSQL builds an FTS5-backed parameterized SQL condition for series table alias "s".
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains scans. INVARIANT(§2.8)
+func buildSeriesSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
 		return "", nil
 	}
 	var args []any
-	sql := renderSeriesSearchExpr(expr, useFTS, &args)
+	sql := renderSeriesSearchExpr(expr, &args)
 	if sql == "" {
 		return "", nil
 	}
 	return "(" + sql + ")", args
 }
 
-func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
+func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 	switch node := expr.(type) {
 	case searchOr:
 		parts := make([]string, 0, len(node.items))
 		for _, item := range node.items {
-			if sub := renderSeriesSearchExpr(item, useFTS, args); sub != "" {
+			if sub := renderSeriesSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
 		}
@@ -319,7 +526,7 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 	case searchAnd:
 		parts := make([]string, 0, len(node.items))
 		for _, item := range node.items {
-			if sub := renderSeriesSearchExpr(item, useFTS, args); sub != "" {
+			if sub := renderSeriesSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
 		}
@@ -328,7 +535,7 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 		}
 		return "(" + strings.Join(parts, " AND ") + ")"
 	case searchNot:
-		sub := renderSeriesSearchExpr(node.inner, useFTS, args)
+		sub := renderSeriesSearchExpr(node.inner, args)
 		if sub == "" {
 			return ""
 		}
@@ -351,88 +558,57 @@ func renderSeriesSearchExpr(expr searchExpr, useFTS bool, args *[]any) string {
 			return `EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.status=?)`
 		}
 		folded := cjk.SearchKey(val)
-		if folded == "" {
-			// Stripped punctuation/quotes/ー must never fail open. INVARIANT(§2.8)
+		phrase := cjk.FTSQueryPhrase(val)
+		if folded == "" || phrase == "" {
+			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
+			// rather than expanding into unindexed full-table LIKE scans. INVARIANT(§2.8)
 			return "0"
 		}
-		phrase := cjk.FTSQueryPhrase(val)
-		if useFTS && phrase != "" {
-			switch node.field {
-			case "tag", "series_tag", "book_tag":
-				*args = append(*args, "tags_fts : "+phrase)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "genre":
-				*args = append(*args, "genres_fts : "+phrase)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "publisher":
-				*args = append(*args, "publisher_fts : "+phrase)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "author":
-				*args = append(*args, "authors_fts : "+phrase)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-				*args = append(*args, "authors_fts : "+phrase, node.field, folded)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=s.id AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?))`
-			default:
-				*args = append(*args, "{name_fts title_fts alt_fts} : "+phrase)
-				return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			}
-		}
-		// Fallback when FTS5 is warming up or the query is pure symbol (e.g. "☆").
-		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like, like)
-			return `(EXISTS (SELECT 1 FROM series_tags st WHERE st.series_id=s.id AND st.tag LIKE ? ESCAPE '\' COLLATE NOCASE) OR EXISTS (SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=s.id AND sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE))`
+			*args = append(*args, "tags_fts : "+phrase)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "genre":
-			*args = append(*args, like)
-			return `EXISTS (SELECT 1 FROM series_genres sg WHERE sg.series_id=s.id AND sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "genres_fts : "+phrase)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "publisher":
-			*args = append(*args, like)
-			return `EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.publisher LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "publisher_fts : "+phrase)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "author":
-			*args = append(*args, like)
-			return `EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=s.id AND sa.name LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "authors_fts : "+phrase)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-			*args = append(*args, like, node.field)
-			return `EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=s.id AND sa.name LIKE ? ESCAPE '\' COLLATE NOCASE AND sa.role=? COLLATE NOCASE)`
+			*args = append(*args, "authors_fts : "+phrase, node.field, folded)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND EXISTS (SELECT 1 FROM series_authors sa WHERE sa.series_id=s.id AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?))`
 		default:
-			*args = append(*args, like, like, like)
-			return `(s.name LIKE ? ESCAPE '\' COLLATE NOCASE OR EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND (sm.title LIKE ? ESCAPE '\' COLLATE NOCASE OR sm.alternate_titles_json LIKE ? ESCAPE '\' COLLATE NOCASE)))`
+			*args = append(*args, "{name_fts title_fts alt_fts} : "+phrase)
+			return `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		}
 	}
 	return ""
 }
 
-// buildBookSearchSQL builds a parameterized SQL condition for books table alias "b".
-func buildBookSearchSQL(raw string, useSeriesFTS, useBooksFTS bool) (string, []any) {
+// buildBookSearchSQL builds an FTS5-backed parameterized SQL condition for books table alias "b".
+// Free-text terms must never fall back to unindexed full-table LIKE/cjk_contains/json_each scans. INVARIANT(§2.8)
+func buildBookSearchSQL(raw string) (string, []any) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
 		return "", nil
 	}
 	var args []any
-	sql := renderBookSearchExpr(expr, useSeriesFTS, useBooksFTS, &args)
+	sql := renderBookSearchExpr(expr, &args)
 	if sql == "" {
 		return "", nil
 	}
 	return "(" + sql + ")", args
 }
 
-// Keep sparse metadata searchable while FTS is rebuilding or catching up.
-func bookMetadataSearchSQL(bookAlias string) string {
-	return `EXISTS (SELECT 1 FROM book_metadata _bm WHERE _bm.book_id=` + bookAlias + `.id AND (
- cjk_contains(_bm.title, ?) OR cjk_contains(_bm.summary, ?)
- OR EXISTS (SELECT 1 FROM json_each(_bm.tags_json) t WHERE cjk_contains(t.value, ?))
- OR EXISTS (SELECT 1 FROM json_each(_bm.authors_json) a WHERE cjk_contains(a.value ->> 'name', ?))
-))`
-}
-
-func renderBookSearchExpr(expr searchExpr, useSeriesFTS, useBooksFTS bool, args *[]any) string {
+func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 	switch node := expr.(type) {
 	case searchOr:
 		parts := make([]string, 0, len(node.items))
 		for _, item := range node.items {
-			if sub := renderBookSearchExpr(item, useSeriesFTS, useBooksFTS, args); sub != "" {
+			if sub := renderBookSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
 		}
@@ -443,7 +619,7 @@ func renderBookSearchExpr(expr searchExpr, useSeriesFTS, useBooksFTS bool, args 
 	case searchAnd:
 		parts := make([]string, 0, len(node.items))
 		for _, item := range node.items {
-			if sub := renderBookSearchExpr(item, useSeriesFTS, useBooksFTS, args); sub != "" {
+			if sub := renderBookSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
 		}
@@ -452,11 +628,12 @@ func renderBookSearchExpr(expr searchExpr, useSeriesFTS, useBooksFTS bool, args 
 		}
 		return "(" + strings.Join(parts, " AND ") + ")"
 	case searchNot:
-		sub := renderBookSearchExpr(node.inner, useSeriesFTS, useBooksFTS, args)
+		sub := renderBookSearchExpr(node.inner, args)
 		if sub == "" {
 			return ""
 		}
 		if sub == "0" {
+			// Negating an empty/stripped operand must never expand to TRUE. INVARIANT(§2.8)
 			return "0"
 		}
 		return "(NOT " + sub + ")"
@@ -465,72 +642,55 @@ func renderBookSearchExpr(expr searchExpr, useSeriesFTS, useBooksFTS bool, args 
 		if val == "" {
 			return ""
 		}
+		switch node.field {
+		case "language":
+			*args = append(*args, val)
+			return `b.series_id IN (SELECT sm.series_id FROM series_metadata sm WHERE sm.language=? COLLATE NOCASE)`
+		case "status":
+			*args = append(*args, strings.ToUpper(val))
+			return `b.series_id IN (SELECT sm.series_id FROM series_metadata sm WHERE sm.status=?)`
+		}
 		folded := cjk.SearchKey(val)
-		if folded == "" {
+		phrase := cjk.FTSQueryPhrase(val)
+		if folded == "" || phrase == "" {
+			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
+			// rather than expanding into unindexed full-table scans. INVARIANT(§2.8)
 			return "0"
 		}
-		phrase := cjk.FTSQueryPhrase(val)
-		if useSeriesFTS && phrase != "" {
-			switch node.field {
-			case "tag", "series_tag", "book_tag":
-				*args = append(*args, "tags_fts : "+phrase)
-				return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "genre":
-				*args = append(*args, "genres_fts : "+phrase)
-				return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "publisher":
-				*args = append(*args, "publisher_fts : "+phrase)
-				return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "author":
-				*args = append(*args, "authors_fts : "+phrase)
-				return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
-			case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-				*args = append(*args, "authors_fts : "+phrase, node.field, folded)
-				return `b.series_id IN (SELECT DISTINCT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid JOIN series_authors sa ON sa.series_id=sf.id WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?))`
-			default:
-				if useBooksFTS {
-					*args = append(*args, "name_fts : "+phrase, "{name_fts title_fts alt_fts} : "+phrase)
-					return `(b.rowid IN (SELECT bf.rowid FROM books_search_fts bf WHERE bf.books_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='b' AND _sd.row_id=bf.rowid)) OR b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)))`
-				}
-				*args = append(*args, folded, folded, folded, folded, folded, "{name_fts title_fts alt_fts} : "+phrase)
-				return `(cjk_contains(b.name, ?) OR ` + bookMetadataSearchSQL("b") + ` OR b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)))`
-			}
-		}
-		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like, like)
-			return `b.series_id IN (SELECT st.series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE UNION SELECT sbt.series_id FROM series_book_tags sbt WHERE sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "tags_fts : "+phrase)
+			return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "genre":
-			*args = append(*args, like)
-			return `b.series_id IN (SELECT sg.series_id FROM series_genres sg WHERE sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "genres_fts : "+phrase)
+			return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "publisher":
-			*args = append(*args, like)
-			return `b.series_id IN (SELECT sm.series_id FROM series_metadata sm WHERE sm.publisher LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "publisher_fts : "+phrase)
+			return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "author":
-			*args = append(*args, like)
-			return `b.series_id IN (SELECT sa.series_id FROM series_authors sa WHERE sa.name LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			*args = append(*args, "authors_fts : "+phrase)
+			return `b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid))`
 		case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-			*args = append(*args, like, node.field)
-			return `b.series_id IN (SELECT sa.series_id FROM series_authors sa WHERE sa.name LIKE ? ESCAPE '\' COLLATE NOCASE AND sa.role=? COLLATE NOCASE)`
+			*args = append(*args, "authors_fts : "+phrase, node.field, folded)
+			return `b.series_id IN (SELECT DISTINCT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid JOIN series_authors sa ON sa.series_id=sf.id WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?))`
 		default:
-			*args = append(*args, like, folded, folded, folded, folded, like, like, like)
-			return `(b.name LIKE ? ESCAPE '\' COLLATE NOCASE OR ` + bookMetadataSearchSQL("b") + ` OR b.series_id IN (SELECT s2.id FROM series s2 WHERE s2.name LIKE ? ESCAPE '\' COLLATE NOCASE) OR b.series_id IN (SELECT sm.series_id FROM series_metadata sm WHERE sm.title LIKE ? ESCAPE '\' COLLATE NOCASE OR sm.alternate_titles_json LIKE ? ESCAPE '\' COLLATE NOCASE))`
+			*args = append(*args, "name_fts : "+phrase, "{name_fts title_fts alt_fts} : "+phrase)
+			return `(b.rowid IN (SELECT bf.rowid FROM books_search_fts bf WHERE bf.books_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='b' AND _sd.row_id=bf.rowid)) OR b.series_id IN (SELECT sf.id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)))`
 		}
 	}
 	return ""
 }
 
-// buildSeriesSearchCandidateSQL builds an FTS5-backed (or covering-index fallback)
-// set query returning matching `series_id` values so SeriesPage drives from the
-// matched candidate set in a single pass.
-func buildSeriesSearchCandidateSQL(raw string, libs []string, useFTS bool) (string, []any, bool) {
+// buildSeriesSearchCandidateSQL builds an FTS5-backed set query returning
+// matching `series_id` values so SeriesPage drives from the matched candidate
+// set in a single pass. INVARIANT(§2.8)
+func buildSeriesSearchCandidateSQL(raw string, libs []string) (string, []any, bool) {
 	expr := parseSearchQuery(raw)
 	if expr == nil {
 		return "", nil, false
 	}
 	var args []any
-	sqlText, ok := renderSeriesCandidateSet(expr, libs, useFTS, &args)
+	sqlText, ok := renderSeriesCandidateSet(expr, &args)
 	if !ok || sqlText == "" {
 		return "", nil, false
 	}
@@ -548,12 +708,12 @@ func wrapSeriesCandidateLibs(sqlText string, libs []string, args *[]any) string 
 	return `SELECT _sr.series_id AS series_id FROM (` + sqlText + `) _sr CROSS JOIN series _slib ON _slib.id=_sr.series_id WHERE _slib.library_id IN ` + Placeholders(len(libs))
 }
 
-func renderSeriesCandidateSet(expr searchExpr, libs []string, useFTS bool, args *[]any) (string, bool) {
+func renderSeriesCandidateSet(expr searchExpr, args *[]any) (string, bool) {
 	switch node := expr.(type) {
 	case searchOr:
 		parts := make([]string, 0, len(node.items))
 		for _, item := range node.items {
-			sub, ok := renderSeriesCandidateSet(item, libs, useFTS, args)
+			sub, ok := renderSeriesCandidateSet(item, args)
 			if !ok {
 				return "", false
 			}
@@ -573,7 +733,7 @@ func renderSeriesCandidateSet(expr searchExpr, libs []string, useFTS bool, args 
 		var pos, neg []string
 		for _, item := range node.items {
 			if notNode, isNot := item.(searchNot); isNot {
-				sub, ok := renderSeriesCandidateSet(notNode.inner, libs, useFTS, args)
+				sub, ok := renderSeriesCandidateSet(notNode.inner, args)
 				if !ok {
 					return "", false
 				}
@@ -582,7 +742,7 @@ func renderSeriesCandidateSet(expr searchExpr, libs []string, useFTS bool, args 
 				}
 				continue
 			}
-			sub, ok := renderSeriesCandidateSet(item, libs, useFTS, args)
+			sub, ok := renderSeriesCandidateSet(item, args)
 			if !ok {
 				return "", false
 			}
@@ -616,71 +776,37 @@ func renderSeriesCandidateSet(expr searchExpr, libs []string, useFTS bool, args 
 			return `SELECT sm.series_id AS series_id FROM series_metadata sm WHERE sm.status=?`, true
 		}
 		folded := cjk.SearchKey(val)
-		if folded == "" {
-			return `SELECT id AS series_id FROM series WHERE 0`, true
-		}
 		phrase := cjk.FTSQueryPhrase(val)
-		if useFTS && phrase != "" {
-			switch node.field {
-			case "tag", "series_tag", "book_tag":
-				*args = append(*args, "tags_fts : "+phrase)
-				return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
-			case "genre":
-				*args = append(*args, "genres_fts : "+phrase)
-				return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
-			case "publisher":
-				*args = append(*args, "publisher_fts : "+phrase)
-				return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
-			case "author":
-				*args = append(*args, "authors_fts : "+phrase)
-				return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
-			case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-				*args = append(*args, "authors_fts : "+phrase, node.field, folded)
-				return `SELECT DISTINCT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid JOIN series_authors sa ON sa.series_id=sf.id WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?)`, true
-			default:
-				*args = append(*args, "{name_fts title_fts alt_fts} : "+phrase)
-				return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
-			}
+		if folded == "" || phrase == "" {
+			return `SELECT NULL AS series_id WHERE 0`, true
 		}
-
-		like := "%" + escapeLike(val) + "%"
 		switch node.field {
 		case "tag", "series_tag", "book_tag":
-			*args = append(*args, like, like)
-			return `SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag LIKE ? ESCAPE '\' COLLATE NOCASE UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag LIKE ? ESCAPE '\' COLLATE NOCASE`, true
+			*args = append(*args, "tags_fts : "+phrase)
+			return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
 		case "genre":
-			*args = append(*args, like)
-			return `SELECT DISTINCT sg.series_id AS series_id FROM series_genres sg WHERE sg.genre LIKE ? ESCAPE '\' COLLATE NOCASE`, true
+			*args = append(*args, "genres_fts : "+phrase)
+			return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
 		case "publisher":
-			*args = append(*args, like)
-			return `SELECT sm.series_id AS series_id FROM series_metadata sm WHERE sm.publisher LIKE ? ESCAPE '\' COLLATE NOCASE`, true
+			*args = append(*args, "publisher_fts : "+phrase)
+			return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
 		case "author":
-			*args = append(*args, like)
-			return `SELECT DISTINCT sa.series_id AS series_id FROM series_authors sa WHERE sa.name LIKE ? ESCAPE '\' COLLATE NOCASE`, true
+			*args = append(*args, "authors_fts : "+phrase)
+			return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
 		case "writer", "penciller", "inker", "colorist", "letterer", "cover", "editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
-			*args = append(*args, like, node.field)
-			return `SELECT DISTINCT sa.series_id AS series_id FROM series_authors sa WHERE sa.name LIKE ? ESCAPE '\' COLLATE NOCASE AND sa.role=? COLLATE NOCASE`, true
+			*args = append(*args, "authors_fts : "+phrase, node.field, folded)
+			return `SELECT DISTINCT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid JOIN series_authors sa ON sa.series_id=sf.id WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid) AND sa.role=? COLLATE NOCASE AND cjk_contains(sa.name, ?)`, true
 		default:
-			libWhereS := ""
-			if len(libs) > 0 {
-				for _, id := range libs {
-					*args = append(*args, id)
-				}
-				libWhereS = "s2.library_id IN " + Placeholders(len(libs)) + " AND "
-			}
-			*args = append(*args, like)
-			b1 := `SELECT s2.id AS series_id FROM series s2 WHERE ` + libWhereS + `s2.name LIKE ? ESCAPE '\' COLLATE NOCASE`
-			*args = append(*args, like, like)
-			b2 := `SELECT sm.series_id AS series_id FROM series_metadata sm WHERE sm.title LIKE ? ESCAPE '\' COLLATE NOCASE OR sm.alternate_titles_json LIKE ? ESCAPE '\' COLLATE NOCASE`
-			return b1 + " UNION " + b2, true
+			*args = append(*args, "{name_fts title_fts alt_fts} : "+phrase)
+			return `SELECT sf.id AS series_id FROM series_search_fts f CROSS JOIN series sf ON sf.rowid=f.rowid WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)`, true
 		}
 	}
 	return "", false
 }
 
-// buildBookSearchCandidateSQL builds an FTS5-backed (or covering-index fallback)
-// set query returning matching `book_rowid` values.
-func buildBookSearchCandidateSQL(raw string, libs []string, useSeriesFTS, useBooksFTS bool) (string, []any, bool) {
+// buildBookSearchCandidateSQL builds an FTS5-backed set query returning
+// matching `book_rowid` values. INVARIANT(§2.8)
+func buildBookSearchCandidateSQL(raw string, libs []string) (string, []any, bool) {
 	if len(libs) == 0 {
 		return "", nil, false
 	}
@@ -689,7 +815,7 @@ func buildBookSearchCandidateSQL(raw string, libs []string, useSeriesFTS, useBoo
 		return "", nil, false
 	}
 	var args []any
-	sqlText, ok := renderBookCandidateSet(expr, libs, useSeriesFTS, useBooksFTS, &args)
+	sqlText, ok := renderBookCandidateSet(expr, libs, &args)
 	if !ok || sqlText == "" {
 		return "", nil, false
 	}
@@ -701,12 +827,12 @@ type sqlFragment struct {
 	args []any
 }
 
-func collectBookOrParts(expr searchExpr, libs []string, useSeriesFTS, useBooksFTS bool) ([]sqlFragment, []sqlFragment, bool) {
+func collectBookOrParts(expr searchExpr, libs []string) ([]sqlFragment, []sqlFragment, bool) {
 	switch node := expr.(type) {
 	case searchOr:
 		var bookParts, seriesParts []sqlFragment
 		for _, item := range node.items {
-			bp, sp, ok := collectBookOrParts(item, libs, useSeriesFTS, useBooksFTS)
+			bp, sp, ok := collectBookOrParts(item, libs)
 			if !ok {
 				return nil, nil, false
 			}
@@ -725,35 +851,25 @@ func collectBookOrParts(expr searchExpr, libs []string, useSeriesFTS, useBooksFT
 			"author", "writer", "penciller", "inker", "colorist", "letterer", "cover",
 			"editor", "translator", "artist", "illustrator", "conceptor", "narrator", "contributor":
 			var sArgs []any
-			seriesSQL, ok := renderSeriesCandidateSet(node, libs, useSeriesFTS, &sArgs)
+			seriesSQL, ok := renderSeriesCandidateSet(node, &sArgs)
 			if !ok || seriesSQL == "" {
 				return nil, nil, false
 			}
 			return nil, []sqlFragment{{sql: "SELECT series_id FROM (" + seriesSQL + ")", args: sArgs}}, true
 		default:
 			folded := cjk.SearchKey(val)
-			if folded == "" {
-				return []sqlFragment{{sql: `SELECT rowid AS book_rowid FROM books WHERE 0`}}, nil, true
-			}
 			phrase := cjk.FTSQueryPhrase(val)
-			var bArgs []any
-			var bookSQL string
-			if useBooksFTS && phrase != "" {
-				bArgs = append(bArgs, "name_fts : "+phrase)
-				for _, id := range libs {
-					bArgs = append(bArgs, id)
-				}
-				bookSQL = `SELECT b2.rowid AS book_rowid FROM books_search_fts bf CROSS JOIN books b2 ON b2.rowid=bf.rowid WHERE bf.books_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='b' AND _sd.row_id=bf.rowid) AND b2.library_id IN ` + Placeholders(len(libs))
-			} else {
-				like := "%" + escapeLike(val) + "%"
-				for _, id := range libs {
-					bArgs = append(bArgs, id)
-				}
-				bArgs = append(bArgs, like, folded, folded, folded, folded)
-				bookSQL = `SELECT b2.rowid AS book_rowid FROM books b2 WHERE b2.library_id IN ` + Placeholders(len(libs)) + ` AND (b2.name LIKE ? ESCAPE '\' COLLATE NOCASE OR ` + bookMetadataSearchSQL("b2") + `)`
+			if folded == "" || phrase == "" {
+				return []sqlFragment{{sql: `SELECT NULL AS book_rowid WHERE 0`}}, nil, true
 			}
+			bArgs := make([]any, 0, 1+len(libs))
+			bArgs = append(bArgs, "name_fts : "+phrase)
+			for _, id := range libs {
+				bArgs = append(bArgs, id)
+			}
+			bookSQL := `SELECT b2.rowid AS book_rowid FROM books_search_fts bf CROSS JOIN books b2 ON b2.rowid=bf.rowid WHERE bf.books_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='b' AND _sd.row_id=bf.rowid) AND b2.library_id IN ` + Placeholders(len(libs))
 			var sArgs []any
-			seriesSQL, ok := renderSeriesCandidateSet(node, libs, useSeriesFTS, &sArgs)
+			seriesSQL, ok := renderSeriesCandidateSet(node, &sArgs)
 			if !ok || seriesSQL == "" {
 				return []sqlFragment{{sql: bookSQL, args: bArgs}}, nil, true
 			}
@@ -763,7 +879,7 @@ func collectBookOrParts(expr searchExpr, libs []string, useSeriesFTS, useBooksFT
 
 	default:
 		var subArgs []any
-		sub, ok := renderBookCandidateSet(expr, libs, useSeriesFTS, useBooksFTS, &subArgs)
+		sub, ok := renderBookCandidateSet(expr, libs, &subArgs)
 		if !ok || sub == "" {
 			return nil, nil, false
 		}
@@ -771,10 +887,10 @@ func collectBookOrParts(expr searchExpr, libs []string, useSeriesFTS, useBooksFT
 	}
 }
 
-func renderBookCandidateSet(expr searchExpr, libs []string, useSeriesFTS, useBooksFTS bool, args *[]any) (string, bool) {
+func renderBookCandidateSet(expr searchExpr, libs []string, args *[]any) (string, bool) {
 	switch node := expr.(type) {
 	case searchOr, searchTerm:
-		bookFrags, seriesFrags, ok := collectBookOrParts(expr, libs, useSeriesFTS, useBooksFTS)
+		bookFrags, seriesFrags, ok := collectBookOrParts(expr, libs)
 		if !ok {
 			return "", false
 		}
@@ -806,7 +922,7 @@ func renderBookCandidateSet(expr searchExpr, libs []string, useSeriesFTS, useBoo
 		var pos, neg []string
 		for _, item := range node.items {
 			if notNode, isNot := item.(searchNot); isNot {
-				sub, ok := renderBookCandidateSet(notNode.inner, libs, useSeriesFTS, useBooksFTS, args)
+				sub, ok := renderBookCandidateSet(notNode.inner, libs, args)
 				if !ok {
 					return "", false
 				}
@@ -815,7 +931,7 @@ func renderBookCandidateSet(expr searchExpr, libs []string, useSeriesFTS, useBoo
 				}
 				continue
 			}
-			sub, ok := renderBookCandidateSet(item, libs, useSeriesFTS, useBooksFTS, args)
+			sub, ok := renderBookCandidateSet(item, libs, args)
 			if !ok {
 				return "", false
 			}
@@ -840,35 +956,49 @@ func renderBookCandidateSet(expr searchExpr, libs []string, useSeriesFTS, useBoo
 
 // buildFoldedTaxonomySeriesSubquery returns a SQL subquery yielding matching
 // `series_id` values for exact CJK-folded taxonomy filters (tags, genres,
-// publishers, authors). When series FTS5 is ready, it narrows via the inverted
-// index first and verifies exact folded equality with cjk_key().
+// publishers, authors). Values with indexable FTS tokens narrow via
+// series_search_fts and verify exact folded equality with cjk_key();
+// pure-symbol values use the COLLATE NOCASE covering B-Tree index; mixed
+// multi-value filters UNION both sets so CJK folding is preserved alongside
+// pure-symbol matches.
 func buildFoldedTaxonomySeriesSubquery(
 	tableAlias, tableName, colName, ftsCol string,
 	rawValues []string,
-	useFTS bool,
 ) (string, []any) {
 	cleaned := cleanStringSlice(rawValues)
 	if len(cleaned) == 0 {
 		return "", nil
 	}
-	folded, phrases := foldedTaxonomyValues(cleaned)
-	if len(folded) == 0 {
-		return `SELECT id AS series_id FROM series WHERE 0`, nil
+	buckets := splitTaxonomyValues(cleaned)
+	if len(buckets.ftsRaw) == 0 && len(buckets.symbolRaw) == 0 {
+		return `SELECT NULL AS series_id WHERE 0`, nil
 	}
 	column := tableAlias + "." + colName
-	if useFTS && len(phrases) > 0 {
-		match, args := exactFoldedTaxonomyMatch(cleaned, folded,
+	var (
+		parts []string
+		args  []any
+	)
+	if len(buckets.ftsPhrases) > 0 {
+		match, ftsArgs := exactFoldedTaxonomyMatch(buckets.ftsRaw, buckets.ftsFolded,
 			"SELECT 1 FROM "+tableName+" "+tableAlias+" WHERE "+tableAlias+".series_id=sf.id AND "+column)
-		return seriesTaxonomyFTSSQL + match, append([]any{ftsCol + " : (" + strings.Join(phrases, " OR ") + ")"}, args...)
+		parts = append(parts, seriesTaxonomyFTSSQL+match)
+		args = append(args, ftsCol+" : ("+strings.Join(buckets.ftsPhrases, " OR ")+")")
+		args = append(args, ftsArgs...)
 	}
-	// Fallback when FTS5 is warming up or a filter value is pure symbols.
-	args := make([]any, len(cleaned))
-	for i, v := range cleaned {
-		args[i] = v
+	if len(buckets.symbolRaw) > 0 {
+		// Pure-symbol taxonomy values (e.g. "★", "!!") have no FTS5 tokens;
+		// use the COLLATE NOCASE covering B-Tree index exact IN point lookup.
+		selectPrefix := `SELECT DISTINCT `
+		if len(parts) > 0 {
+			selectPrefix = `SELECT `
+		}
+		parts = append(parts, selectPrefix+tableAlias+`.series_id AS series_id FROM `+
+			tableName+` `+tableAlias+` WHERE `+column+` COLLATE NOCASE IN `+Placeholders(len(buckets.symbolRaw)))
+		for _, v := range buckets.symbolRaw {
+			args = append(args, v)
+		}
 	}
-	sql := `SELECT DISTINCT ` + tableAlias + `.series_id AS series_id FROM ` +
-		tableName + ` ` + tableAlias + ` WHERE ` + column + ` COLLATE NOCASE IN ` + Placeholders(len(cleaned))
-	return sql, args
+	return strings.Join(parts, " UNION "), args
 }
 
 const seriesTaxonomyFTSSQL = `SELECT sf.id AS series_id FROM series_search_fts f
@@ -877,28 +1007,33 @@ WHERE f.series_search_fts MATCH ?
  AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)
  AND `
 
-func foldedTaxonomyValues(cleaned []string) (folded, phrases []string) {
-	seen := make(map[string]bool, len(cleaned))
-	allHavePhrase := true
+type taxonomyValueBuckets struct {
+	ftsRaw     []string
+	ftsFolded  []string
+	ftsPhrases []string
+	symbolRaw  []string
+}
+
+func splitTaxonomyValues(cleaned []string) taxonomyValueBuckets {
+	var b taxonomyValueBuckets
+	seenFolded := make(map[string]bool, len(cleaned))
 	for _, v := range cleaned {
 		key := cjk.SearchKey(v)
 		if key == "" {
 			continue
 		}
-		if !seen[key] {
-			seen[key] = true
-			folded = append(folded, key)
-		}
 		if phrase := cjk.FTSQueryPhrase(v); phrase != "" {
-			phrases = append(phrases, phrase)
+			b.ftsRaw = append(b.ftsRaw, v)
+			if !seenFolded[key] {
+				seenFolded[key] = true
+				b.ftsFolded = append(b.ftsFolded, key)
+			}
+			b.ftsPhrases = append(b.ftsPhrases, phrase)
 		} else {
-			allHavePhrase = false
+			b.symbolRaw = append(b.symbolRaw, v)
 		}
 	}
-	if !allHavePhrase {
-		phrases = nil
-	}
-	return folded, phrases
+	return b
 }
 
 // Each lookup ends in its taxonomy column. SQLite can seek on the native

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -199,15 +200,19 @@ func applyMigrations(db *sql.DB) error {
 		column     string
 		definition string
 	}{
+		{"libraries", "short_id", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "one_shot", "INTEGER NOT NULL DEFAULT 0"},
 		{"libraries", "watch_enabled", "INTEGER NOT NULL DEFAULT 0"},
 		{"libraries", "provider_type", "TEXT NOT NULL DEFAULT '115'"},
 		{"libraries", "webdav_account_id", "TEXT NOT NULL DEFAULT ''"},
 		{"libraries", "root_path", "TEXT NOT NULL DEFAULT ''"},
+		{"series", "short_id", "TEXT NOT NULL DEFAULT ''"},
 		{"series", "one_shot", "INTEGER NOT NULL DEFAULT 0"},
 		{"series", "books_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"series", "latest_book_modified_at", "TEXT"},
 		{"series", "latest_book_created_at", "TEXT"},
+		{"series", "ingest_batch_at", "TEXT NOT NULL DEFAULT ''"},
+		{"series", "latest_book_content_updated_at", "TEXT NOT NULL DEFAULT ''"},
 		{"series", "sort_modified_at", "TEXT NOT NULL DEFAULT ''"},
 		{"series", "sort_created_at", "TEXT NOT NULL DEFAULT ''"},
 		{"series_metadata", "is_nsfw", "INTEGER NOT NULL DEFAULT 0"},
@@ -218,10 +223,16 @@ func applyMigrations(db *sql.DB) error {
 		{"series_metadata", "scrape_candidates_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"bangumi_tracker_records", "remote_ep_status", "INTEGER NOT NULL DEFAULT 0"},
 		{"bangumi_tracker_records", "last_local_ep", "INTEGER NOT NULL DEFAULT 0"},
+		{"books", "short_id", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "content_updated_at", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "sort_created_at", "TEXT NOT NULL DEFAULT ''"},
+		{"books", "sort_modified_at", "TEXT NOT NULL DEFAULT ''"},
 		{"books", "epub_mode_override", "TEXT NOT NULL DEFAULT ''"},
 		{"books", "epub_layout", "TEXT NOT NULL DEFAULT ''"},
 		{"books", "epub_layout_version", "TEXT NOT NULL DEFAULT ''"},
 		{"books", "reading_dir_hint", "TEXT NOT NULL DEFAULT ''"},
+		{"collections", "short_id", "TEXT NOT NULL DEFAULT ''"},
+		{"readlists", "short_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, migration := range migrations {
 		if err := addColumnIfMissing(db, migration.table, migration.column, migration.definition); err != nil {
@@ -489,7 +500,7 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 	if exists, err := tableExists(db, "books"); err != nil {
 		return err
 	} else if exists {
-		if _, err := db.Exec(booksPerformanceIndexes); err != nil {
+		if _, err := db.Exec(booksSizeIndexes); err != nil {
 			return err
 		}
 		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_books_library_parent_cid ON books(library_id, parent_cid)`); err != nil {
@@ -498,6 +509,11 @@ func ensurePerformanceIndexes(db *sql.DB) error {
 		if _, err := db.Exec(booksEPUBStateNonEmptyIndex); err != nil {
 			return err
 		}
+	}
+	// Split empty/already-migrated DBs from non-empty legacy DBs so the main startup thread
+	// stays <50ms and never runs heavy index rebuilds before UpgradeMaintenanceGate. INVARIANT(§2.9)
+	if err := ensureShortIDAndBookSortIndexes(db); err != nil {
+		return err
 	}
 	if exists, err := tableExists(db, "zip_indexes"); err != nil {
 		return err
@@ -978,110 +994,194 @@ func triggerHasBulkGuard(db *sql.DB, name string) bool {
 	return strings.Contains(def, "bulk_mode")
 }
 
-func ensureSeriesRollups(db *sql.DB) error {
-	if !triggerHasBulkGuard(db, "fk115_books_rollup_upd") {
-		for _, name := range []string{
-			"fk115_series_rollup_ins",
-			"fk115_series_rollup_upd",
-			"fk115_books_rollup_ins",
-			"fk115_books_rollup_del",
-			"fk115_books_rollup_upd",
-		} {
-			if _, err := db.Exec("DROP TRIGGER IF EXISTS " + name); err != nil {
-				return err
-			}
+func sqlNormTS(expr string) string {
+	return fmt.Sprintf("COALESCE(strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', %[1]s), %[1]s)", expr)
+}
+
+func sqlCleanFileTS(expr string) string {
+	return fmt.Sprintf(
+		"CASE WHEN %[1]s IS NOT NULL AND %[1]s<>'' AND (strftime('%%Y', %[1]s) IS NULL OR CAST(strftime('%%Y', %[1]s) AS INTEGER)>=1971) THEN COALESCE(strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', %[1]s), %[1]s) END",
+		expr,
+	)
+}
+
+func syncTriggerDef(db *sql.DB, name, createSQL string) error {
+	var existing string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?`, name).Scan(&existing)
+	if err == nil {
+		if normalizeTriggerSQL(existing) == normalizeTriggerSQL(createSQL) {
+			return nil
 		}
+		if _, err := db.Exec(`DROP TRIGGER IF EXISTS ` + name); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
-	triggers := []string{
-		`CREATE TRIGGER IF NOT EXISTS fk115_series_rollup_ins
+	_, err = db.Exec(createSQL)
+	return err
+}
+
+func ensureSeriesRollups(db *sql.DB) error {
+	// Every strftime() inside persistent triggers is wrapped with COALESCE(strftime(...), raw)
+	// so synthetic non-ISO test fixtures (e.g. '2000') never produce NULL into NOT NULL columns. INVARIANT(§2.8)
+	bookNewContent := `COALESCE(NULLIF(NEW.content_updated_at,''), NEW.created_at)`
+	bookNewContentNorm := sqlNormTS(bookNewContent)
+	bookNewCreatedNorm := sqlNormTS(`NEW.created_at`)
+	bookNewFileCreClean := sqlCleanFileTS(`NEW.file_created_at`)
+	bookNewFileModClean := sqlCleanFileTS(`NEW.file_modified_at`)
+
+	seriesNewIngest := `COALESCE(NULLIF(NEW.ingest_batch_at,''), NEW.created_at)`
+	seriesNewIngestNorm := sqlNormTS(seriesNewIngest)
+	seriesNewContent := `COALESCE(NULLIF(NEW.latest_book_content_updated_at,''), NULLIF(NEW.ingest_batch_at,''), NEW.created_at)`
+	seriesNewContentNorm := sqlNormTS(seriesNewContent)
+	seriesNewLatestModClean := sqlCleanFileTS(`NEW.latest_book_modified_at`)
+	seriesNewLatestCreClean := sqlCleanFileTS(`NEW.latest_book_created_at`)
+	seriesNewFileModClean := sqlCleanFileTS(`NEW.file_modified_at`)
+
+	seriesCurLatestModClean := sqlCleanFileTS(`latest_book_modified_at`)
+	seriesCurLatestCreClean := sqlCleanFileTS(`latest_book_created_at`)
+	seriesCurFileModClean := sqlCleanFileTS(`file_modified_at`)
+	seriesCurIngestNorm := sqlNormTS(`COALESCE(NULLIF(ingest_batch_at,''), created_at)`)
+
+	nextModExpr := fmt.Sprintf(
+		`CASE WHEN %[1]s IS NULL THEN %[2]s WHEN %[2]s IS NULL OR %[1]s>%[2]s THEN %[1]s ELSE %[2]s END`,
+		bookNewFileModClean, seriesCurLatestModClean,
+	)
+	nextCreExpr := fmt.Sprintf(
+		`CASE WHEN %[1]s IS NULL THEN %[2]s WHEN %[2]s IS NULL OR %[1]s>%[2]s THEN %[1]s ELSE %[2]s END`,
+		bookNewFileCreClean, seriesCurLatestCreClean,
+	)
+	nextContentExpr := fmt.Sprintf(
+		`CASE WHEN latest_book_content_updated_at='' OR %[1]s>%[2]s THEN %[1]s ELSE %[2]s END`,
+		bookNewContentNorm, sqlNormTS(`latest_book_content_updated_at`),
+	)
+
+	bookAggUpdate := func(seriesExpr string) string {
+		maxMod := fmt.Sprintf(`(SELECT MAX(%s) FROM books b WHERE b.series_id=%s)`, sqlCleanFileTS(`b.file_modified_at`), seriesExpr)
+		maxCre := fmt.Sprintf(`(SELECT MAX(%s) FROM books b WHERE b.series_id=%s)`, sqlCleanFileTS(`b.file_created_at`), seriesExpr)
+		maxContent := fmt.Sprintf(`COALESCE((SELECT MAX(%s) FROM books b WHERE b.series_id=%s), %s)`,
+			sqlNormTS(`COALESCE(NULLIF(b.content_updated_at,''), b.created_at)`), seriesExpr, seriesCurIngestNorm)
+		return fmt.Sprintf(`books_count=(SELECT count(*) FROM books b WHERE b.series_id=%[1]s),
+      latest_book_modified_at=%[2]s,
+      latest_book_created_at=%[3]s,
+      latest_book_content_updated_at=%[4]s,
+      sort_modified_at=%[4]s || '|' || COALESCE(%[2]s, %[5]s, %[4]s),
+      sort_created_at=%[6]s || '|' || COALESCE(%[3]s, %[2]s, %[5]s, %[6]s)`,
+			seriesExpr, maxMod, maxCre, maxContent, seriesCurFileModClean, seriesCurIngestNorm)
+	}
+
+	triggers := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "fk115_books_sort_keys_ins",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_books_sort_keys_ins
+AFTER INSERT ON books
+WHEN (NEW.content_updated_at='' OR NEW.sort_created_at='' OR NEW.sort_modified_at='')
+ AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
+BEGIN
+  UPDATE books
+  SET content_updated_at=CASE WHEN NEW.content_updated_at<>'' THEN NEW.content_updated_at ELSE %[1]s END,
+      sort_created_at=CASE WHEN NEW.sort_created_at<>'' THEN NEW.sort_created_at ELSE %[1]s || '|' || COALESCE(%[2]s, %[3]s, %[1]s) END,
+      sort_modified_at=CASE WHEN NEW.sort_modified_at<>'' THEN NEW.sort_modified_at ELSE %[4]s || '|' || COALESCE(%[3]s, %[4]s) END
+  WHERE id=NEW.id;
+END`, bookNewCreatedNorm, bookNewFileCreClean, bookNewFileModClean, bookNewContentNorm),
+		},
+		{
+			name: "fk115_books_sort_keys_upd",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_books_sort_keys_upd
+AFTER UPDATE OF created_at, content_updated_at, file_created_at, file_modified_at ON books
+WHEN (OLD.created_at IS NOT NEW.created_at OR OLD.content_updated_at IS NOT NEW.content_updated_at OR OLD.file_created_at IS NOT NEW.file_created_at OR OLD.file_modified_at IS NOT NEW.file_modified_at)
+ AND OLD.sort_created_at IS NEW.sort_created_at AND OLD.sort_modified_at IS NEW.sort_modified_at
+ AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
+BEGIN
+  UPDATE books
+  SET sort_created_at=%[1]s || '|' || COALESCE(%[2]s, %[3]s, %[1]s),
+      sort_modified_at=%[4]s || '|' || COALESCE(%[3]s, %[4]s)
+  WHERE id=NEW.id;
+END`, bookNewCreatedNorm, bookNewFileCreClean, bookNewFileModClean, bookNewContentNorm),
+		},
+		{
+			name: "fk115_series_rollup_ins",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_series_rollup_ins
 AFTER INSERT ON series
 WHEN (NEW.sort_modified_at='' OR NEW.sort_created_at='') AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
 BEGIN
   UPDATE series
-  SET sort_modified_at=COALESCE(NULLIF(latest_book_modified_at,''), NULLIF(file_modified_at,''), updated_at),
-      sort_created_at=COALESCE(NULLIF(latest_book_created_at,''), created_at)
+  SET ingest_batch_at=CASE WHEN NEW.ingest_batch_at<>'' THEN NEW.ingest_batch_at ELSE %[1]s END,
+      latest_book_content_updated_at=CASE WHEN NEW.latest_book_content_updated_at<>'' THEN NEW.latest_book_content_updated_at ELSE %[2]s END,
+      sort_modified_at=CASE WHEN NEW.sort_modified_at<>'' THEN NEW.sort_modified_at ELSE %[2]s || '|' || COALESCE(%[3]s, %[4]s, %[2]s) END,
+      sort_created_at=CASE WHEN NEW.sort_created_at<>'' THEN NEW.sort_created_at ELSE %[1]s || '|' || COALESCE(%[5]s, %[3]s, %[4]s, %[1]s) END
   WHERE id=NEW.id;
-END`,
-		`CREATE TRIGGER IF NOT EXISTS fk115_series_rollup_upd
-AFTER UPDATE OF file_modified_at, updated_at, created_at ON series
-WHEN (OLD.file_modified_at IS NOT NEW.file_modified_at OR OLD.updated_at IS NOT NEW.updated_at OR OLD.created_at IS NOT NEW.created_at)
+END`, seriesNewIngestNorm, seriesNewContentNorm, seriesNewLatestModClean, seriesNewFileModClean, seriesNewLatestCreClean),
+		},
+		{
+			name: "fk115_series_rollup_upd",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_series_rollup_upd
+AFTER UPDATE OF file_modified_at, ingest_batch_at, latest_book_content_updated_at, created_at ON series
+WHEN (OLD.file_modified_at IS NOT NEW.file_modified_at OR OLD.ingest_batch_at IS NOT NEW.ingest_batch_at OR OLD.latest_book_content_updated_at IS NOT NEW.latest_book_content_updated_at OR OLD.created_at IS NOT NEW.created_at)
+ AND OLD.sort_modified_at IS NEW.sort_modified_at AND OLD.sort_created_at IS NEW.sort_created_at
  AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
 BEGIN
   UPDATE series
-  SET sort_modified_at=COALESCE(NULLIF(latest_book_modified_at,''), NULLIF(NEW.file_modified_at,''), NEW.updated_at),
-      sort_created_at=COALESCE(NULLIF(latest_book_created_at,''), NEW.created_at)
+  SET sort_modified_at=%[2]s || '|' || COALESCE(%[3]s, %[4]s, %[2]s),
+      sort_created_at=%[1]s || '|' || COALESCE(%[5]s, %[3]s, %[4]s, %[1]s)
   WHERE id=NEW.id;
-END`,
-		`CREATE TRIGGER IF NOT EXISTS fk115_books_rollup_ins
+END`, seriesNewIngestNorm, seriesNewContentNorm, seriesNewLatestModClean, seriesNewFileModClean, seriesNewLatestCreClean),
+		},
+		{
+			name: "fk115_books_rollup_ins",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_books_rollup_ins
 AFTER INSERT ON books
 WHEN (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
 BEGIN
   UPDATE series
   SET books_count=books_count+1,
-      latest_book_modified_at=CASE
-        WHEN NEW.file_modified_at IS NULL OR NEW.file_modified_at='' THEN latest_book_modified_at
-        WHEN latest_book_modified_at IS NULL OR latest_book_modified_at='' OR NEW.file_modified_at>latest_book_modified_at THEN NEW.file_modified_at
-        ELSE latest_book_modified_at
-      END,
-      latest_book_created_at=CASE
-        WHEN NEW.file_created_at IS NULL OR NEW.file_created_at='' THEN latest_book_created_at
-        WHEN latest_book_created_at IS NULL OR latest_book_created_at='' OR NEW.file_created_at>latest_book_created_at THEN NEW.file_created_at
-        ELSE latest_book_created_at
-      END,
-      sort_modified_at=COALESCE(
-        NULLIF(CASE
-          WHEN NEW.file_modified_at IS NULL OR NEW.file_modified_at='' THEN latest_book_modified_at
-          WHEN latest_book_modified_at IS NULL OR latest_book_modified_at='' OR NEW.file_modified_at>latest_book_modified_at THEN NEW.file_modified_at
-          ELSE latest_book_modified_at
-        END,''),
-        NULLIF(file_modified_at,''),
-        updated_at
-      ),
-      sort_created_at=COALESCE(
-        NULLIF(CASE
-          WHEN NEW.file_created_at IS NULL OR NEW.file_created_at='' THEN latest_book_created_at
-          WHEN latest_book_created_at IS NULL OR latest_book_created_at='' OR NEW.file_created_at>latest_book_created_at THEN NEW.file_created_at
-          ELSE latest_book_created_at
-        END,''),
-        created_at
-      )
+      latest_book_modified_at=%[1]s,
+      latest_book_created_at=%[2]s,
+      ingest_batch_at=CASE WHEN ingest_batch_at<>'' THEN ingest_batch_at ELSE %[3]s END,
+      latest_book_content_updated_at=%[4]s,
+      sort_modified_at=%[4]s || '|' || COALESCE(%[1]s, %[5]s, %[4]s),
+      sort_created_at=%[6]s || '|' || COALESCE(%[2]s, %[1]s, %[5]s, %[6]s)
   WHERE id=NEW.series_id;
-END`,
-		`CREATE TRIGGER IF NOT EXISTS fk115_books_rollup_del
+END`, nextModExpr, nextCreExpr, seriesCurIngestNorm, nextContentExpr, seriesCurFileModClean, seriesCurIngestNorm),
+		},
+		{
+			name: "fk115_books_rollup_del",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_books_rollup_del
 AFTER DELETE ON books
 WHEN (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0 AND EXISTS(SELECT 1 FROM series WHERE id=OLD.series_id)
 BEGIN
   UPDATE series
-  SET books_count=(SELECT count(*) FROM books b WHERE b.series_id=OLD.series_id),
-      latest_book_modified_at=(SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=OLD.series_id),
-      latest_book_created_at=(SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=OLD.series_id),
-      sort_modified_at=COALESCE((SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=OLD.series_id), NULLIF(file_modified_at,''), updated_at),
-      sort_created_at=COALESCE((SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=OLD.series_id), created_at)
+  SET %s
   WHERE id=OLD.series_id;
-END`,
-		`CREATE TRIGGER IF NOT EXISTS fk115_books_rollup_upd
-AFTER UPDATE OF series_id, file_modified_at, file_created_at ON books
-WHEN (OLD.series_id IS NOT NEW.series_id OR OLD.file_modified_at IS NOT NEW.file_modified_at OR OLD.file_created_at IS NOT NEW.file_created_at)
+END`, bookAggUpdate(`OLD.series_id`)),
+		},
+		{
+			name: "fk115_books_rollup_upd",
+			sql: fmt.Sprintf(`CREATE TRIGGER fk115_books_rollup_upd
+AFTER UPDATE OF series_id, content_updated_at, file_modified_at, file_created_at ON books
+WHEN (OLD.series_id IS NOT NEW.series_id OR %[1]s IS NOT %[2]s OR OLD.file_modified_at IS NOT NEW.file_modified_at OR OLD.file_created_at IS NOT NEW.file_created_at)
  AND (SELECT bulk_mode FROM shelf_revision WHERE id=1)=0
 BEGIN
   UPDATE series
-  SET books_count=(SELECT count(*) FROM books b WHERE b.series_id=NEW.series_id),
-      latest_book_modified_at=(SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=NEW.series_id),
-      latest_book_created_at=(SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=NEW.series_id),
-      sort_modified_at=COALESCE((SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=NEW.series_id), NULLIF(file_modified_at,''), updated_at),
-      sort_created_at=COALESCE((SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=NEW.series_id), created_at)
+  SET %[3]s
   WHERE id=NEW.series_id;
   UPDATE series
-  SET books_count=(SELECT count(*) FROM books b WHERE b.series_id=OLD.series_id),
-      latest_book_modified_at=(SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=OLD.series_id),
-      latest_book_created_at=(SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=OLD.series_id),
-      sort_modified_at=COALESCE((SELECT MAX(NULLIF(b.file_modified_at,'')) FROM books b WHERE b.series_id=OLD.series_id), NULLIF(file_modified_at,''), updated_at),
-      sort_created_at=COALESCE((SELECT MAX(NULLIF(b.file_created_at,'')) FROM books b WHERE b.series_id=OLD.series_id), created_at)
+  SET %[4]s
   WHERE OLD.series_id<>NEW.series_id AND id=OLD.series_id;
 END`,
+				sqlNormTS(`COALESCE(NULLIF(OLD.content_updated_at,''), OLD.created_at)`),
+				bookNewContentNorm,
+				bookAggUpdate(`NEW.series_id`),
+				bookAggUpdate(`OLD.series_id`),
+			),
+		},
 	}
-	for _, stmt := range triggers {
-		if _, err := db.Exec(stmt); err != nil {
+	for _, trg := range triggers {
+		if err := syncTriggerDef(db, trg.name, trg.sql); err != nil {
 			return err
 		}
 	}
@@ -1089,6 +1189,12 @@ END`,
 	var done string
 	err := db.QueryRow(`SELECT value FROM settings WHERE key='series_rollups_v1'`).Scan(&done)
 	if err == nil && done == "1" {
+		return nil
+	}
+	// If the fused startup upgrade is still pending for this non-empty legacy DB,
+	// defer series rollups to RunStartupUpgrade (single fused pass) so the main
+	// startup thread performs zero full-table scans. INVARIANT(§2.9)
+	if ready, rErr := isStartupUpgradeReadyDB(db); rErr == nil && !ready {
 		return nil
 	}
 	mtx, err := beginDBTx(context.Background(), db)

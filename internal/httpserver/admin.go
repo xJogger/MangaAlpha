@@ -67,6 +67,8 @@ func (s *Server) adminRoutes(r chi.Router) {
 
 	// Built-in bookshelf & reader endpoints available to any authorized user (library & NSFW visibility enforced per user)
 	r.Get("/bookshelf/series", s.bookshelfSeries)
+	r.Get("/bookshelf/tags", s.bookshelfTags)
+	r.Get("/bookshelf/genres", s.bookshelfGenres)
 	r.Get("/bookshelf/versions/{seriesID}", s.bookshelfVersions)
 	r.Get("/bookshelf/series/{seriesID}/versions", s.bookshelfVersions)
 	r.Get("/bookshelf/continue-reading", s.bookshelfContinueReading)
@@ -641,12 +643,14 @@ func (s *Server) listLibraries(w http.ResponseWriter, r *http.Request) {
 	if s.fsWatch != nil {
 		statuses = s.fsWatch.Statuses()
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	resp := make([]adminLibraryResponse, len(items))
 	for i, item := range items {
-		row := adminLibraryResponse{Library: item}
+		row := adminLibraryResponse{Library: publicLibraryWithMap(item, libMap)}
 		if statuses != nil {
 			if st, ok := statuses[item.ID]; ok {
 				stCopy := st
+				stCopy.LibraryID = item.PublicID()
 				if stCopy.LastError != "" {
 					stCopy.LastError = diagnostics.SanitizeText(stCopy.LastError)
 				}
@@ -689,13 +693,20 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if provider == database.ProviderUnion {
-		lib, stats, err := s.store.CreateUnionLibrary(r.Context(), request.Name, enabled, request.MemberLibraryIDs)
+		memberIDs, err := s.store.ResolveLibraryIDs(r.Context(), request.MemberLibraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		lib, stats, err := s.store.CreateUnionLibrary(r.Context(), request.Name, enabled, memberIDs)
 		if err != nil {
 			writeError(w, 400, "INVALID_UNION_LIBRARY", err.Error())
 			return
 		}
+		pubLib := s.publicLibrary(r.Context(), lib)
+		stats.UnionLibraryID = pubLib.ID
 		if s.sse != nil {
-			s.sse.PublishMatching("LibraryAdded", map[string]any{"libraryId": lib.ID}, func(uid string) bool {
+			s.sse.PublishMatching("LibraryAdded", map[string]any{"libraryId": pubLib.ID}, func(uid string) bool {
 				u, uErr := s.store.UserByID(r.Context(), uid)
 				if uErr != nil || !u.Enabled {
 					return false
@@ -704,13 +715,16 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		writeJSON(w, 201, map[string]any{
-			"library": lib,
+			"library": pubLib,
 			"stats":   stats,
 		})
 		return
 	}
 
 	var item database.Library
+	var dupQuery string
+	var dupArgs []any
+	newLibID := id.NewTSID()
 	switch provider {
 	case database.Provider115:
 		rootCID := strings.TrimSpace(request.RootCID)
@@ -719,13 +733,16 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		item = database.Library{
-			ID:           id.Library(rootCID),
+			ID:           newLibID,
+			ShortID:      newLibID,
 			Name:         request.Name,
 			ProviderType: database.Provider115,
 			RootCID:      rootCID,
 			Enabled:      enabled,
 			OneShot:      request.OneShot,
 		}
+		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='115' AND root_cid=?`
+		dupArgs = []any{rootCID}
 	case database.ProviderLocal:
 		cleanRoot, err := localfs.CleanRoot(request.RootPath)
 		if err != nil {
@@ -738,7 +755,8 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		locator := "local:" + cleanRoot
 		item = database.Library{
-			ID:           id.Library(locator),
+			ID:           newLibID,
+			ShortID:      newLibID,
 			Name:         request.Name,
 			ProviderType: database.ProviderLocal,
 			RootCID:      locator,
@@ -747,6 +765,8 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			WatchEnabled: request.WatchEnabled,
 			OneShot:      request.OneShot,
 		}
+		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='local' AND (root_cid=? OR root_path=?)`
+		dupArgs = []any{locator, cleanRoot}
 	case database.ProviderWebDAV:
 		accountID := strings.TrimSpace(request.WebDAVAccountID)
 		if accountID == "" {
@@ -760,7 +780,8 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		cleanRemote := webdav.CleanRemotePath(request.RootPath)
 		locator := "webdav:" + accountID + ":" + cleanRemote
 		item = database.Library{
-			ID:              id.Library(locator),
+			ID:              newLibID,
+			ShortID:         newLibID,
 			Name:            request.Name,
 			ProviderType:    database.ProviderWebDAV,
 			RootCID:         locator,
@@ -769,6 +790,8 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			Enabled:         enabled,
 			OneShot:         request.OneShot,
 		}
+		dupQuery = `SELECT count(*) FROM libraries WHERE provider_type='webdav' AND (root_cid=? OR (webdav_account_id=? AND root_path=?))`
+		dupArgs = []any{locator, accountID, cleanRemote}
 	default:
 		writeError(w, 400, "INVALID_PROVIDER", "Unsupported providerType: "+provider)
 		return
@@ -782,7 +805,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	item.OneshotsDirectory = strings.TrimSpace(request.OneshotsDirectory)
 
 	var existing int
-	_ = s.store.DB().QueryRowContext(r.Context(), `SELECT count(*) FROM libraries WHERE id=?`, item.ID).Scan(&existing)
+	_ = s.store.DB().QueryRowContext(r.Context(), dupQuery, dupArgs...).Scan(&existing)
 	if existing > 0 {
 		writeError(w, 409, "LIBRARY_EXISTS", "This library root is already configured.")
 		return
@@ -802,7 +825,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 	if item.WatchEnabled && item.Enabled {
 		s.syncFSWatchAsync()
 	}
-	writeJSON(w, 201, item)
+	writeJSON(w, 201, s.publicLibrary(r.Context(), item))
 }
 
 type libraryUpdateResponse struct {
@@ -836,7 +859,12 @@ func (s *Server) updateLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	var memberIDs []string
 	if request.MemberLibraryIDs != nil {
-		memberIDs = *request.MemberLibraryIDs
+		resolved, rErr := s.store.ResolveLibraryIDs(ctx, *request.MemberLibraryIDs)
+		if rErr != nil {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		memberIDs = resolved
 	}
 	s.saveLibraryUpdateWithWatch(w, r, item, request.Name, request.Enabled, request.WatchEnabled, request.OneShot, request.OneshotsDirectory, memberIDs)
 }
@@ -915,7 +943,7 @@ func (s *Server) saveLibraryUpdateWithWatch(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		writeJSON(w, 200, libraryUpdateResponse{
-			Library: updated, Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
+			Library: s.publicLibrary(ctx, updated), Regrouped: regroup.Regrouped, RegroupMovedBooks: regroup.MovedBooks, RegroupNeedsRescan: regroup.NeedsRescan,
 		})
 	}
 }
@@ -965,9 +993,19 @@ func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
 }
 
 func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
-	libraryID := chi.URLParam(r, "libraryID")
+	ctx := r.Context()
+	rawLibraryID := chi.URLParam(r, "libraryID")
+	libraryID, err := s.store.ResolveLibraryID(ctx, rawLibraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			libraryID = rawLibraryID
+		} else {
+			s.writeDBError(w, r, err)
+			return
+		}
+	}
 	var active int
-	if err := s.store.DB().QueryRowContext(r.Context(), `
+	if err := s.store.DB().QueryRowContext(ctx, `
 SELECT count(*) FROM scan_runs WHERE library_id=? AND status IN ('queued','running')`,
 		libraryID).Scan(&active); err != nil {
 		s.writeDBError(w, r, err)
@@ -978,7 +1016,7 @@ SELECT count(*) FROM scan_runs WHERE library_id=? AND status IN ('queued','runni
 		return
 	}
 	var inUnion int
-	if err := s.store.DB().QueryRowContext(r.Context(), `
+	if err := s.store.DB().QueryRowContext(ctx, `
 SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		libraryID).Scan(&inUnion); err != nil {
 		s.writeDBError(w, r, err)
@@ -989,14 +1027,14 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 		return
 	}
 	var unionLayers []database.UnionLayer
-	if lib, err := s.store.LibraryBasic(r.Context(), libraryID); err == nil && lib.EffectiveProvider() == database.ProviderUnion {
+	if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil && lib.EffectiveProvider() == database.ProviderUnion {
 		unionLayers = lib.UnionLayers
 	}
-	s.cancelLibraryJobs(r.Context(), libraryID)
+	s.cancelLibraryJobs(ctx, libraryID)
 	if len(unionLayers) > 0 {
-		s.cancelUnionMemberPipelines(r.Context(), unionLayers)
+		s.cancelUnionMemberPipelines(ctx, unionLayers)
 	}
-	if err := s.store.DeleteLibrary(r.Context(), libraryID); err != nil {
+	if err := s.store.DeleteLibrary(ctx, libraryID); err != nil {
 		if errors.Is(err, database.ErrLibraryInUnion) {
 			writeError(w, 409, "LIBRARY_IN_UNION", err.Error())
 			return
@@ -1009,8 +1047,9 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 }
 
 func (s *Server) refreshUnionLibrary(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	libraryID := chi.URLParam(r, "libraryID")
-	lib, err := s.store.LibraryBasic(r.Context(), libraryID)
+	lib, err := s.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, 404, "NOT_FOUND", "Library not found.")
@@ -1023,14 +1062,16 @@ func (s *Server) refreshUnionLibrary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "NOT_UNION_LIBRARY", "Target library is not a union library.")
 		return
 	}
-	stats, err := s.store.RefreshUnionLibrary(r.Context(), libraryID)
+	stats, err := s.store.RefreshUnionLibrary(ctx, lib.ID)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	updated, _ := s.store.Library(r.Context(), libraryID)
+	updated, _ := s.store.Library(ctx, lib.ID)
+	pubUpdated := s.publicLibrary(ctx, updated)
+	stats.UnionLibraryID = pubUpdated.ID
 	writeJSON(w, 200, map[string]any{
-		"library": updated,
+		"library": pubUpdated,
 		"stats":   stats,
 	})
 }
@@ -1043,18 +1084,35 @@ func (s *Server) listLibrarySchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"timezone":  time.Now().Location().String(),
-		"schedules": schedules,
+		"schedules": s.publicLibrarySchedules(r.Context(), schedules),
 	})
 }
 
 func (s *Server) putLibrarySchedule(w http.ResponseWriter, r *http.Request) {
-	libraryID := chi.URLParam(r, "libraryID")
+	ctx := r.Context()
+	libraryID, err := s.store.ResolveLibraryID(ctx, chi.URLParam(r, "libraryID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	var req database.LibrarySchedule
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if len(req.ScanMemberLibraryIDs) > 0 {
+		resolved, rErr := s.store.ResolveLibraryIDs(ctx, req.ScanMemberLibraryIDs)
+		if rErr != nil {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		req.ScanMemberLibraryIDs = resolved
+	}
 	req.LibraryID = libraryID
-	saved, err := s.store.UpsertLibrarySchedule(r.Context(), req)
+	saved, err := s.store.UpsertLibrarySchedule(ctx, req)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, 404, "NOT_FOUND", "Library not found.")
@@ -1063,7 +1121,7 @@ func (s *Server) putLibrarySchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_SCHEDULE", err.Error())
 		return
 	}
-	writeJSON(w, 200, saved)
+	writeJSON(w, 200, s.publicLibrarySchedule(ctx, saved))
 }
 
 func (s *Server) listPipelineRuns(w http.ResponseWriter, r *http.Request) {
@@ -1073,7 +1131,7 @@ func (s *Server) listPipelineRuns(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 			return
 		}
-		writeJSON(w, 200, runs)
+		writeJSON(w, 200, s.publicPipelineRuns(r.Context(), runs))
 		return
 	}
 	runs, err := s.pipelines.Runs(r.Context(), intQuery(r, "limit", 30))
@@ -1081,7 +1139,7 @@ func (s *Server) listPipelineRuns(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, runs)
+	writeJSON(w, 200, s.publicPipelineRuns(r.Context(), runs))
 }
 
 func (s *Server) startPipelineRun(w http.ResponseWriter, r *http.Request) {
@@ -1099,7 +1157,17 @@ func (s *Server) startPipelineRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_REQUEST", "libraryId is required")
 		return
 	}
-	run, err := s.pipelines.Start(r.Context(), req.LibraryID, "manual")
+	ctx := r.Context()
+	internalLibID, err := s.store.ResolveLibraryID(ctx, req.LibraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	run, err := s.pipelines.Start(ctx, internalLibID, "manual")
 	if err != nil {
 		status, code := 409, "PIPELINE_START_FAILED"
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1110,7 +1178,7 @@ func (s *Server) startPipelineRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, 202, run)
+	writeJSON(w, 202, s.publicPipelineRun(ctx, run))
 }
 
 func (s *Server) cancelPipelineRun(w http.ResponseWriter, r *http.Request) {
@@ -1369,7 +1437,7 @@ func (s *Server) listScans(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, runs)
+	writeJSON(w, 200, s.publicScanRuns(r.Context(), runs))
 }
 
 func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
@@ -1380,27 +1448,34 @@ func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &request) {
 		return
 	}
+	ctx := r.Context()
 	if request.LibraryIDs != nil {
 		if request.LibraryID != "" {
 			writeError(w, 400, "INVALID_SCAN_SELECTION", "Provide either libraryId or libraryIds.")
 			return
 		}
-		runs, alreadyQueued, failed := s.scanner.StartLibraries(r.Context(), request.LibraryIDs, "manual")
+		resolvedIDs, err := s.store.ResolveLibraryIDs(ctx, request.LibraryIDs)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		runs, alreadyQueued, failed := s.scanner.StartLibraries(ctx, resolvedIDs, "manual")
 		writeJSON(w, 202, map[string]any{
 			"started": len(runs), "alreadyQueued": alreadyQueued, "failed": failed,
 		})
 		return
 	}
 	if request.LibraryID == "" {
-		runs, err := s.scanner.StartAll(r.Context(), "manual")
+		runs, err := s.scanner.StartAll(ctx, "manual")
 		if err != nil {
 			writeError(w, 409, "SCAN_START_FAILED", err.Error())
 			return
 		}
-		writeJSON(w, 202, runs)
+		writeJSON(w, 202, s.publicScanRuns(ctx, runs))
 		return
 	}
-	run, err := s.scanner.StartLibrary(r.Context(), request.LibraryID, "manual")
+	internalLibID := s.resolveLibraryIDOrRaw(ctx, request.LibraryID)
+	run, err := s.scanner.StartLibrary(ctx, internalLibID, "manual")
 	if err != nil {
 		if errors.Is(err, scanner.ErrUnionLibraryNotScannable) {
 			writeError(w, 400, "UNION_NOT_SCANNABLE", err.Error())
@@ -1409,7 +1484,7 @@ func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "SCAN_START_FAILED", err.Error())
 		return
 	}
-	writeJSON(w, 202, run)
+	writeJSON(w, 202, s.publicScanRun(ctx, run))
 }
 
 func (s *Server) cancelScan(w http.ResponseWriter, r *http.Request) {
@@ -1426,7 +1501,7 @@ func (s *Server) listCoverJobs(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, runs)
+	writeJSON(w, 200, s.publicCoverRuns(r.Context(), runs))
 }
 
 func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
@@ -1444,11 +1519,21 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_LIBRARY", "libraryId is required")
 		return
 	}
+	ctx := r.Context()
+	internalLibID, err := s.store.ResolveLibraryID(ctx, request.LibraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	start := s.covers.Start
 	if request.MissingUnbound {
 		start = s.covers.StartMissingUnbound
 	}
-	run, err := start(r.Context(), request.LibraryID, request.All, request.Limit)
+	run, err := start(ctx, internalLibID, request.All, request.Limit)
 	if err != nil {
 		status := http.StatusConflict
 		code := "COVER_JOB_START_FAILED"
@@ -1461,7 +1546,7 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, run)
+	writeJSON(w, http.StatusAccepted, s.publicCoverRun(ctx, run))
 }
 
 func (s *Server) cancelCoverJob(w http.ResponseWriter, r *http.Request) {
@@ -1473,16 +1558,34 @@ func (s *Server) cancelCoverJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listMaintenanceJobs(w http.ResponseWriter, r *http.Request) {
-	runs, err := s.tasks.Runs(r.Context(), maintenance.ListFilter{
-		TargetType: strings.TrimSpace(r.URL.Query().Get("targetType")),
-		TargetID:   strings.TrimSpace(r.URL.Query().Get("targetId")),
+	ctx := r.Context()
+	targetType := strings.TrimSpace(r.URL.Query().Get("targetType"))
+	targetID := strings.TrimSpace(r.URL.Query().Get("targetId"))
+	if targetID != "" {
+		var resolved string
+		var rErr error
+		switch targetType {
+		case maintenance.TargetBook:
+			resolved, rErr = s.store.ResolveBookID(ctx, targetID)
+		case maintenance.TargetSeries:
+			resolved, rErr = s.store.ResolveSeriesID(ctx, targetID)
+		case maintenance.TargetLibrary:
+			resolved, rErr = s.store.ResolveLibraryID(ctx, targetID)
+		}
+		if rErr == nil && resolved != "" {
+			targetID = resolved
+		}
+	}
+	runs, err := s.tasks.Runs(ctx, maintenance.ListFilter{
+		TargetType: targetType,
+		TargetID:   targetID,
 		Limit:      intQuery(r, "limit", 20),
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, runs)
+	writeJSON(w, 200, s.publicMaintenanceRuns(ctx, runs))
 }
 
 func (s *Server) startMaintenanceJob(w http.ResponseWriter, r *http.Request) {
@@ -1533,7 +1636,29 @@ func (s *Server) startMaintenanceJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_TARGET", "A maintenance target ID is required.")
 		return
 	}
-	run, err := s.tasks.StartJob(r.Context(), operation, targetType, targetID, request.JobOptions)
+	ctx := r.Context()
+	var resolvedTargetID string
+	var rErr error
+	switch targetType {
+	case maintenance.TargetBook:
+		resolvedTargetID, rErr = s.store.ResolveBookID(ctx, targetID)
+	case maintenance.TargetSeries:
+		resolvedTargetID, rErr = s.store.ResolveSeriesID(ctx, targetID)
+	case maintenance.TargetLibrary:
+		resolvedTargetID, rErr = s.store.ResolveLibraryID(ctx, targetID)
+	}
+	if rErr != nil {
+		if errors.Is(rErr, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Maintenance target not found.")
+			return
+		}
+		s.writeDBError(w, r, rErr)
+		return
+	}
+	if resolvedTargetID != "" {
+		targetID = resolvedTargetID
+	}
+	run, err := s.tasks.StartJob(ctx, operation, targetType, targetID, request.JobOptions)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -1547,7 +1672,7 @@ func (s *Server) startMaintenanceJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusAccepted, run)
+	writeJSON(w, http.StatusAccepted, s.publicMaintenanceRun(ctx, run))
 }
 
 func (s *Server) cancelMaintenanceJob(w http.ResponseWriter, r *http.Request) {
@@ -1783,6 +1908,9 @@ func (s *Server) patchOneShotSeriesMetadata(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "bookPatch.bookId is required.")
 		return
 	}
+	if resolvedBookID, rErr := s.store.ResolveBookID(r.Context(), patch.BookPatch.BookID); rErr == nil && resolvedBookID != "" {
+		patch.BookPatch.BookID = resolvedBookID
+	}
 	_, err = s.store.PatchOneShotMetadata(r.Context(), series, patch.SeriesMetadataPatch, *patch.BookPatch)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -1867,14 +1995,37 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 	var unionBookSources map[string][]database.UnionBookSource
 	if library.EffectiveProvider() == database.ProviderUnion {
 		unionSeriesSources, unionBookSources, _ = s.store.UnionSeriesSourceDetails(ctx, series.ID, bookIDs, !booksOnly)
+		if series.ShortID != "" {
+			for i := range unionSeriesSources {
+				if unionSeriesSources[i].UnionSeriesShortID == "" {
+					unionSeriesSources[i].UnionSeriesShortID = series.ShortID
+				}
+			}
+		}
+		for _, b := range books {
+			if b.ShortID == "" {
+				continue
+			}
+			if srcs := unionBookSources[b.ID]; len(srcs) > 0 {
+				for i := range srcs {
+					if srcs[i].UnionBookShortID == "" {
+						srcs[i].UnionBookShortID = b.ShortID
+					}
+				}
+				unionBookSources[b.ID] = srcs
+			}
+		}
+		unionSeriesSources = s.publicUnionSeriesSources(ctx, unionSeriesSources, nil)
+		unionBookSources = s.publicUnionBookSourcesMap(ctx, unionBookSources, nil)
 	}
 
 	bookDTOList := make([]any, 0, len(books))
 	bookExtras := make(map[string]any, len(books))
+	libPubID := library.PublicID()
 	for _, b := range books {
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
-		dto := bookDTOWithProgressAndMeta(b, series, meta, bookProgress, hasProgress, bm)
+		dto := bookDTOWithLibraryPublicID(b, series, libPubID, meta, bookProgress, hasProgress, bm)
 		if hasProgress {
 			progressDTO := dto["readProgress"].(map[string]any)
 			// Match julianday's millisecond rounding, which caps the fraction at .999.
@@ -1888,8 +2039,9 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		}
 		bookDTOList = append(bookDTOList, dto)
 		extra := bookMetadataSummary(bm, coverCandidates[b.ID], showNSFW)
+		bookPubID := b.PublicID()
 		if includeMaint {
-			stats := bookMaint[b.ID]
+			stats := bookMaint[bookPubID]
 			extra["inferredProgress"] = stats.InferredProgress
 			extra["indexStatus"] = stats.IndexStatus
 			extra["downloadStat"] = stats.DownloadStat
@@ -1901,7 +2053,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 				extra["unionSources"] = srcs
 			}
 		}
-		bookExtras[b.ID] = extra
+		bookExtras[bookPubID] = extra
 	}
 	payload := map[string]any{
 		"books": bookDTOList, "bookExtras": bookExtras,
@@ -1948,17 +2100,17 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		dto := bookDTOWithProgressAndMeta(target, series, meta, database.BookReadProgress{}, false, bm)
+		dto := bookDTOWithLibraryPublicID(target, series, libPubID, meta, database.BookReadProgress{}, false, bm)
 		targetMeta := dto["metadata"].(map[string]any)
 		startTarget = map[string]any{
-			"bookId": targetID, "bookName": target.Name, "bookTitle": targetMeta["title"],
+			"bookId": target.PublicID(), "bookName": target.Name, "bookTitle": targetMeta["title"],
 			"number": targetMeta["number"], "page": summary.Page, "pagesCount": target.PageCount,
 			"inProgress": summary.InProgress, "completed": summary.Completed,
 			"allRead": progress.BooksReadCount == progress.BooksCount,
 		}
 	}
 	libPayload := map[string]any{
-		"id":                library.ID,
+		"id":                libPubID,
 		"name":              library.Name,
 		"providerType":      library.ProviderType,
 		"webdavAccountName": library.WebDAVAccountName,
@@ -1966,15 +2118,17 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		"oneshotsDirectory": library.OneshotsDirectory,
 	}
 	if len(library.UnionLayers) > 0 {
-		libPayload["unionLayers"] = library.UnionLayers
+		libPayload["unionLayers"] = publicUnionLayers(library.UnionLayers, nil)
 	}
 	var trackerSummary *bangumi.SeriesTrackerSummary
 	if s.bangumi != nil && meta.BgmSubjectID != nil && *meta.BgmSubjectID > 0 {
 		trackerSummary = s.bangumi.SeriesTrackerSummary(r.Context(), *meta.BgmSubjectID)
 	}
+	rawMeta := meta
+	rawMeta.SeriesID = series.PublicID()
 	for key, value := range map[string]any{
-		"series":             seriesDTOFull(series, progress, meta, booksMeta),
-		"rawMeta":            meta,
+		"series":             seriesDTOFull(series, progress, meta, booksMeta, libPubID),
+		"rawMeta":            rawMeta,
 		"oneShotOverride":    series.OneShotOverride,
 		"fileBackedOneShot":  series.OneShot,
 		"effectiveOneShot":   series.EffectiveOneShot(),
@@ -2056,7 +2210,7 @@ func (s *Server) seriesBookMaintenanceStats(ctx context.Context, seriesID string
 	downloadStats, _ := s.store.BookDownloadStatsBySeries(ctx, seriesID)
 	result := make(map[string]seriesBookMaintenance, len(books))
 	for _, book := range books {
-		result[book.ID] = seriesBookMaintenance{
+		result[book.PublicID()] = seriesBookMaintenance{
 			IndexStatus:      indexStatusInlineForBook(book, indexStats[book.ID], archive.BookVersion(book)),
 			DownloadStat:     downloadStatInline(downloadStats[book.ID]),
 			InferredProgress: pageProgressInline(pageProgresses[book.ID]),
@@ -2067,8 +2221,10 @@ func (s *Server) seriesBookMaintenanceStats(ctx context.Context, seriesID string
 
 func (s *Server) seriesMaintenanceStats(ctx context.Context, seriesID string, books []database.Book) map[string]any {
 	currentVersions := make(map[string]string, len(books))
+	bookPubByID := make(map[string]string, len(books))
 	for _, book := range books {
 		currentVersions[book.ID] = archive.BookVersion(book)
+		bookPubByID[book.ID] = book.PublicID()
 	}
 	perf, _ := s.store.SeriesPerformance(ctx, seriesID, currentVersions)
 	if s.thumbs != nil {
@@ -2080,8 +2236,12 @@ func (s *Server) seriesMaintenanceStats(ctx context.Context, seriesID string, bo
 	}
 	var inferred map[string]any
 	if latest, hasLatest, _ := s.store.LatestBookPageProgressInSeries(ctx, seriesID); hasLatest {
+		latestBookPubID := bookPubByID[latest.BookID]
+		if latestBookPubID == "" {
+			latestBookPubID = s.publicBookID(ctx, latest.BookID)
+		}
 		inferred = map[string]any{
-			"bookId":   latest.BookID,
+			"bookId":   latestBookPubID,
 			"bookName": latest.BookName,
 			"last":     inferredProgressText(latest.BookName, latest.LastLoadedPage, latest.PageCount),
 			"max":      inferredProgressText(latest.BookName, latest.MaxLoadedPage, latest.PageCount),
@@ -2141,10 +2301,10 @@ func (s *Server) buildBookRichDetail(
 
 	var prevBookID, nextBookID string
 	if prev, err := s.store.PreviousBookInSeries(r.Context(), book); err == nil {
-		prevBookID = prev.ID
+		prevBookID = prev.PublicID()
 	}
 	if next, err := s.store.NextBookInSeries(r.Context(), book); err == nil {
-		nextBookID = next.ID
+		nextBookID = next.PublicID()
 	}
 
 	currentVer := archive.BookVersion(book)
@@ -2213,7 +2373,11 @@ func (s *Server) buildBookRichDetail(
 			if scoped && !scope.AllowsLibrary(src.SourceLibraryID) {
 				continue
 			}
+			src.UnionBookShortID = book.ShortID
 			unionSources = append(unionSources, src)
+		}
+		if len(unionSources) > 0 {
+			unionSources = s.publicUnionBookSourcesSlice(ctx, unionSources, nil)
 		}
 	}
 	encrypted, unlocked, err := s.cachedBookEncryption(ctx, indexBook, indexMeta)
@@ -2268,6 +2432,7 @@ func (s *Server) buildBookRichDetail(
 				return nil, err
 			}
 			for _, binding := range bindings {
+				binding.BookID = book.PublicID()
 				if bgmVolume != nil && binding.EntryID == strconv.FormatInt(bookMeta.BgmSubjectID, 10) &&
 					seriesMeta.BgmSubjectID != nil && binding.SeriesEntryID == strconv.FormatInt(*seriesMeta.BgmSubjectID, 10) {
 					if binding.SourceID == "bangumi" {
@@ -2297,14 +2462,15 @@ func (s *Server) buildBookRichDetail(
 	rawBookMeta["updatedAt"] = webTime(bookMeta.UpdatedAt)
 	s.addEffectiveBookCover(r, book.ID, rawBookMeta)
 
+	libPubID := library.PublicID()
 	return map[string]any{
-		"book":                 bookDTOWithProgressAndMeta(book, series, seriesMeta, progress, hasProgress, bookMeta),
+		"book":                 bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta),
 		"rawBookMeta":          rawBookMeta,
-		"seriesId":             series.ID,
+		"seriesId":             series.PublicID(),
 		"seriesTitle":          seriesMeta.Title,
 		"seriesBangumiBound":   seriesMeta.BgmSubjectID != nil && *seriesMeta.BgmSubjectID > 0,
 		"originalSeries":       series.Name,
-		"libraryId":            library.ID,
+		"libraryId":            libPubID,
 		"libraryName":          library.Name,
 		"providerType":         library.ProviderType,
 		"webdavAccountName":    library.WebDAVAccountName,
@@ -2407,7 +2573,7 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 	}
 	pages, listErr := s.archive.ListPages(ctx, book)
 	if listErr != nil && !errors.Is(listErr, archive.ErrEPUBReflowUnsupported) && !errors.Is(listErr, archive.ErrEPUBDRMUnsupported) {
-		s.archiveErrorForBook(w, book.ID, listErr)
+		s.archiveErrorForBook(w, book.PublicID(), listErr)
 		return
 	}
 	book, err = s.store.BookByID(ctx, book.ID)
@@ -2417,7 +2583,7 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
-		"bookId":               book.ID,
+		"bookId":               book.PublicID(),
 		"epubModeOverride":     bookEPUBModeOverride(book),
 		"epubLayout":           bookEPUBLayout(book),
 		"pageCount":            len(pages),
@@ -2676,7 +2842,7 @@ func (s *Server) listBangumiRuns(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, runs)
+	writeJSON(w, http.StatusOK, s.publicBangumiRuns(r.Context(), runs))
 }
 
 func (s *Server) startBangumiRun(w http.ResponseWriter, r *http.Request) {
@@ -2692,7 +2858,21 @@ func (s *Server) startBangumiRun(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	run, err := s.bangumi.StartBatchWithMode(r.Context(), req.LibraryID, bangumi.NormalizeScrapeMode(req.Mode, req.Force))
+	ctx := r.Context()
+	libID := strings.TrimSpace(req.LibraryID)
+	if libID != "" {
+		resolved, err := s.store.ResolveLibraryID(ctx, libID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+				return
+			}
+			s.writeDBError(w, r, err)
+			return
+		}
+		libID = resolved
+	}
+	run, err := s.bangumi.StartBatchWithMode(ctx, libID, bangumi.NormalizeScrapeMode(req.Mode, req.Force))
 	if err != nil {
 		status := http.StatusConflict
 		code := "BANGUMI_SCRAPE_CONFLICT"
@@ -2702,7 +2882,7 @@ func (s *Server) startBangumiRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, run)
+	writeJSON(w, http.StatusAccepted, s.publicBangumiRun(ctx, run))
 }
 
 func (s *Server) cancelBangumiRun(w http.ResponseWriter, r *http.Request) {
@@ -2771,6 +2951,7 @@ func (s *Server) bindSeriesBangumi(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "BANGUMI_BIND_FAILED", err.Error())
 		return
 	}
+	meta.SeriesID = series.PublicID()
 	writeJSON(w, http.StatusOK, meta)
 }
 
@@ -2789,6 +2970,7 @@ func (s *Server) autoMatchSeriesBangumi(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadGateway, "BANGUMI_SCRAPE_FAILED", err.Error())
 		return
 	}
+	meta.SeriesID = series.PublicID()
 	payload := map[string]any{
 		"matched":  matched,
 		"metadata": meta,
@@ -2811,6 +2993,7 @@ func (s *Server) clearSeriesBangumi(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	meta.SeriesID = series.PublicID()
 	writeJSON(w, http.StatusOK, meta)
 }
 
@@ -2830,6 +3013,7 @@ func (s *Server) getBangumiTracker(w http.ResponseWriter, r *http.Request) {
 		st.CustomOAuthClientID = ""
 		st.HasCustomOAuthSecret = false
 	}
+	st.Records = s.publicBangumiTrackerRecords(r.Context(), st.Records)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -2864,6 +3048,7 @@ func (s *Server) putBangumiTrackerConfig(w http.ResponseWriter, r *http.Request)
 		st.CustomOAuthClientID = ""
 		st.HasCustomOAuthSecret = false
 	}
+	st.Records = s.publicBangumiTrackerRecords(r.Context(), st.Records)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -2905,5 +3090,6 @@ func (s *Server) retrySeriesBangumiTracker(w http.ResponseWriter, r *http.Reques
 		writeError(w, status, code, err.Error())
 		return
 	}
+	rec.SeriesID = series.PublicID()
 	writeJSON(w, http.StatusOK, rec)
 }

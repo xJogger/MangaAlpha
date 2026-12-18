@@ -623,10 +623,7 @@ func (m *BatchManager) selectSeries(
 	query := `
 SELECT s.id,s.name FROM series s
 WHERE s.library_id=? AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
-ORDER BY COALESCE(
- (SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id=s.id),
- s.file_modified_at,s.updated_at
-) DESC,s.name COLLATE NOCASE ASC,s.id ASC`
+ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	args := []any{libraryID}
 	if !all {
 		query += ` LIMIT ?`
@@ -681,8 +678,7 @@ FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
 AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
-ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id=s.id),
- s.file_modified_at,s.updated_at) DESC,s.name COLLATE NOCASE ASC,s.id ASC`
+ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	rows, err := m.store.DB().QueryContext(ctx, query, libraryID)
 	if err != nil {
 		return nil, err
@@ -764,8 +760,7 @@ FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
 AND EXISTS (SELECT 1 FROM books existing_book WHERE existing_book.series_id=s.id)
-ORDER BY COALESCE((SELECT MAX(b.file_modified_at) FROM books b WHERE b.series_id=s.id),
- s.file_modified_at,s.updated_at) DESC,s.name COLLATE NOCASE ASC,s.id ASC`
+ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	rows, err := m.store.DB().QueryContext(ctx, query, libraryID)
 	if err != nil {
 		return nil, err

@@ -1350,10 +1350,12 @@ func TestKoboShortAliasIDsAndLegacyV1ToV2Migration(t *testing.T) {
 	comicAlias := database.KoboAliasID("comic", book.ID)
 	uploadAlias := database.KoboAliasID("upload", uploadID)
 	hex32 := regexp.MustCompile(`^[0-9a-f]{32}$`)
-	for _, alias := range []string{comicAlias, uploadAlias} {
-		if !hex32.MatchString(alias) || len(alias) > 36 || strings.Contains(alias, ":") {
-			t.Fatalf("invalid alias ID %q", alias)
-		}
+	tsid13 := regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{13}$`)
+	if !hex32.MatchString(comicAlias) || len(comicAlias) > 36 || strings.Contains(comicAlias, ":") {
+		t.Fatalf("invalid legacy comic alias ID %q", comicAlias)
+	}
+	if !tsid13.MatchString(uploadAlias) || uploadAlias != uploadID || len(uploadAlias) > 36 || strings.Contains(uploadAlias, ":") {
+		t.Fatalf("invalid new TSID upload alias ID %q (uploadID=%q)", uploadAlias, uploadID)
 	}
 
 	// 1. Legacy v1 device with EMPTY entitlements upgrades directly to v2 and emits only aliasIDs.

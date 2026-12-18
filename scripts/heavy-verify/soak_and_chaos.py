@@ -461,7 +461,7 @@ def wait_for_canaryprep_upgrades(
     canaryprep_bin: Path,
     data_dir: Path,
     *,
-    timeout: float = 180.0,
+    timeout: float = 300.0,
     poll_interval: float = 0.5,
 ) -> tuple[bool, float, dict[str, Any]]:
     """Poll read-only `canaryprep verify --expect-upgraded` until background upgrades converge."""
@@ -893,6 +893,55 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def wait_for_health_upgrade_complete(
+    origin: str,
+    *,
+    timeout: float = 300.0,
+    poll_interval: float = 0.25,
+    check_alive: Any = None,
+) -> tuple[float, dict[str, Any]]:
+    """Poll GET /health JSON until `upgrading` is False (or omitted).
+
+    Returns `(elapsed_ms, last_payload)` once UpgradeMaintenanceGate is open.
+    Raises RuntimeError on premature process exit or timeout.
+    """
+    # INVARIANT(§2.9): /health returns 200 immediately while UpgradeMaintenanceGate runs;
+    # callers must wait for `upgrading == false` (up to 300s) before hitting business APIs.
+    t0 = time.perf_counter()
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    health_url = origin.rstrip("/") + "/health"
+    last_payload: dict[str, Any] = {}
+    last_err = ""
+    while True:
+        if check_alive is not None:
+            check_alive()
+        try:
+            with opener.open(health_url, timeout=5) as resp:
+                raw = resp.read()
+                if resp.status == 200:
+                    payload = json.loads(raw.decode("utf-8"))
+                    if isinstance(payload, dict):
+                        last_payload = payload
+                        upgrading = payload.get("upgrading")
+                        if "upgrading" not in payload or upgrading is False or upgrading is None:
+                            return round((time.perf_counter() - t0) * 1000.0, 2), payload
+                    else:
+                        last_err = f"unexpected /health JSON type: {type(payload).__name__}"
+                else:
+                    last_err = f"HTTP {resp.status}"
+        except (URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            last_err = str(exc)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"mangaalpha upgrade maintenance gate did not finish within {timeout}s "
+                f"(last_payload={last_payload!r}, last_err={last_err!r})"
+            )
+        time.sleep(min(max(0.01, float(poll_interval)), remaining))
+
+
 class ServerHandle:
     def __init__(self, binary: Path, data_dir: Path, log_path: Path):
         self.binary = binary.resolve()
@@ -955,6 +1004,27 @@ class ServerHandle:
             raise RuntimeError(f"mangaalpha readiness timeout after {timeout}s")
         finally:
             reader.close()
+
+    def wait_for_upgrade_ready(
+        self,
+        *,
+        timeout: float = 300.0,
+        poll_interval: float = 0.25,
+    ) -> tuple[float, dict[str, Any]]:
+        if not self.origin:
+            raise RuntimeError("wait_for_upgrade_ready called before server.start()")
+
+        def _check_alive() -> None:
+            if self.proc is not None and self.proc.poll() is not None:
+                tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                raise RuntimeError(f"mangaalpha exited during upgrade gate ({self.proc.returncode}): {tail}")
+
+        return wait_for_health_upgrade_complete(
+            self.origin,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            check_alive=_check_alive,
+        )
 
     def kill_sigkill(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -1339,7 +1409,7 @@ def run_chaos_sigkill_phase(
     storm_seconds: int,
     canaryprep_bin: Path | None = None,
     wait_for_upgrades: bool = False,
-    upgrade_wait_timeout: float = 180.0,
+    upgrade_wait_timeout: float = 300.0,
 ) -> dict[str, Any]:
     stop_storm = threading.Event()
     storm_counts = {"progressWrites": 0, "ingestNotifies": 0, "pageReads": 0}
@@ -1449,6 +1519,7 @@ def run_chaos_sigkill_phase(
 
     # Restart server to trigger SQLite WAL recovery + external_ingest_logs convergence.
     restart_ms = server.start(timeout=120.0)
+    restart_upgrade_wait_ms, _ = server.wait_for_upgrade_ready(timeout=upgrade_wait_timeout)
     # Give async startup recovery & background queues a brief settle window; when legacy
     # aux DB upgrades are enabled, also wait until all background upgrades converge
     # before sending SIGTERM so SIGKILL mid-upgrade cleanly recovers to target versions.
@@ -1469,6 +1540,7 @@ def run_chaos_sigkill_phase(
         "sigkillPid": killed_pid,
         "sigkillAt": round(kill_ts, 3),
         "restartReadinessMs": round(restart_ms, 2),
+        "restartUpgradeWaitMs": restart_upgrade_wait_ms,
         "upgradeConverged": upgrade_converged,
         "upgradeConvergeMs": upgrade_converge_ms,
     }
@@ -1510,7 +1582,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "## Phase B: SIGKILL Crash Recovery & SQLite Rollup Zero-Drift Audit",
         "",
         f"- **Write Storm Completed Before SIGKILL**: `{report['chaos']['stormCounts']}`",
-        f"- **Post-SIGKILL Restart Readiness**: `{report['chaos']['restartReadinessMs']} ms`",
+        f"- **Post-SIGKILL Restart Readiness**: `{report['chaos']['restartReadinessMs']} ms` "
+        f"(upgrade gate wait: `{report['chaos'].get('restartUpgradeWaitMs', 0.0)} ms`)",
         f"- **PRAGMA integrity_check**: `{report['audit']['integrityCheck']}`",
         f"- **PRAGMA foreign_key_check violations**: `{report['audit']['foreignKeyViolations']}`",
         f"- **global_stats_rollup drift**: `{report['audit']['globalRollupDiff'] or 'ZERO DRIFT'}`",
@@ -1520,7 +1593,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **shelf_revision.bulk_mode**: `{report['audit'].get('shelfRevisionBulkMode')}`",
         f"- **series.books_count drift rows**: `{report['audit'].get('seriesBooksCountDrift', 0)}`",
         f"- **Initial Boot Readiness**: `{report.get('bootReadinessMs')} ms` "
-        f"(limit `{report.get('bootReadinessLimitMs', 5000.0)} ms`)",
+        f"(limit `{report.get('bootReadinessLimitMs', 5000.0)} ms`, "
+        f"upgrade gate wait: `{report.get('bootUpgradeWaitMs', 0.0)} ms`)",
     ]
     canary_verify = report.get("canaryVerify")
     if isinstance(canary_verify, dict):
@@ -1529,6 +1603,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "## Multi-DB Upgrade & quick_check Verification (`canaryprep verify`)",
             "",
             f"- **Status**: `{'PASS' if canary_verify.get('passed') else 'FAIL'}`",
+            f"- **Main DB Upgrade Flags**: shortIdV1Ready=`{canary_verify.get('shortIdV1Ready')}`, "
+            f"seriesSortKeysV2=`{canary_verify.get('seriesSortKeysV2')}`, "
+            f"emptyShortIdCounts=`{canary_verify.get('emptyShortIdCounts')}`",
             f"- **Main DB FTS Versions**: series=`{canary_verify.get('mainFtsSeriesVersion')}`, "
             f"books=`{canary_verify.get('mainFtsBooksVersion')}`",
             f"- **Bangumi Archive**: terms=`{canary_verify.get('bangumiTermsVersion')}`, "
@@ -1588,7 +1665,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--boot-readiness-limit-ms", type=float, default=5000.0)
-    parser.add_argument("--upgrade-wait-timeout", type=float, default=180.0)
+    parser.add_argument("--upgrade-wait-timeout", type=float, default=300.0)
     parser.add_argument("--admin-p95-limit-ms", type=float, default=2000.0)
     parser.add_argument("--rss-growth-limit-ratio", type=float, default=3.0)
     return parser.parse_args(argv)
@@ -1653,6 +1730,9 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                         failures.append(
                             f"boot_readiness_exceeded:{boot_ms}>{args.boot_readiness_limit_ms}"
                         )
+                    boot_upgrade_wait_ms, _ = server.wait_for_upgrade_ready(
+                        timeout=args.upgrade_wait_timeout,
+                    )
                     client = ApiClient.login(server.origin, admin_creds["username"], admin_creds["password"])
 
                     # 3. Read-only browse zero-unpack gate.
@@ -1732,6 +1812,7 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         "seedDurationMs": seed_ms,
         "bootReadinessMs": boot_ms,
         "bootReadinessLimitMs": args.boot_readiness_limit_ms,
+        "bootUpgradeWaitMs": boot_upgrade_wait_ms,
         "disk": disk_info,
         "browseZeroUnpack": browse_gate,
         "soak": soak_report,

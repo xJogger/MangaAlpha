@@ -636,7 +636,7 @@ INSERT INTO books(
 	// Admin library list still retains hidden library (sorted to bottom) with intact counts
 	var adminLibs []database.Library
 	getJSONWithClient(t, sessionClient, server.URL+"/admin/api/libraries", &adminLibs)
-	if len(adminLibs) < 2 || adminLibs[len(adminLibs)-1].ID != libraryID || adminLibs[len(adminLibs)-1].Enabled {
+	if len(adminLibs) < 2 || adminLibs[len(adminLibs)-1].ID != hiddenLibDTO.ID || adminLibs[len(adminLibs)-1].Enabled {
 		t.Fatalf("expected hidden library sorted last in admin list, got %+v", adminLibs)
 	}
 

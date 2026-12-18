@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/upgrade"
 	"golang.org/x/sync/singleflight"
 	_ "modernc.org/sqlite"
 )
@@ -39,13 +41,21 @@ type Store struct {
 	basicIssuedSessions map[string]basicIssuedSessionEntry
 	basicIssuedFlight   singleflight.Group
 
-	ftsMu          sync.Mutex
-	ftsSeriesReady atomic.Bool
-	ftsBooksReady  atomic.Bool
-	ftsStopCtx     context.Context
-	ftsStopCancel  context.CancelFunc
-	ftsWake        chan struct{}
-	ftsWG          sync.WaitGroup
+	ftsMu             sync.Mutex
+	ftsStarted        atomic.Bool
+	ftsSeriesReady    atomic.Bool
+	ftsBooksReady     atomic.Bool
+	ftsNeedHealSeries atomic.Bool
+	ftsNeedHealBooks  atomic.Bool
+	ftsStopCtx        context.Context
+	ftsStopCancel     context.CancelFunc
+	ftsWake           chan struct{}
+	ftsWG             sync.WaitGroup
+
+	upgradeMu             sync.Mutex
+	upgradeWG             sync.WaitGroup
+	upgradeGate           *upgrade.Gate
+	startupUpgradePending atomic.Bool
 
 	downloadMu            sync.Mutex
 	downloadPending       map[string]pendingDownloadStat
@@ -89,10 +99,14 @@ func SetTestSQLiteDriver(name string) func() {
 	}
 }
 
-// OpenOptions configures optional startup logging and background worker staggering.
+// OpenOptions configures optional startup logging, background worker staggering,
+// and deferred one-time major upgrade execution via UpgradeMaintenanceGate.
 type OpenOptions struct {
-	Logger        *slog.Logger
-	FTSStartDelay time.Duration
+	Logger             *slog.Logger
+	FTSStartDelay      time.Duration
+	DeferUpgradeToGate bool
+	DeferFTSStart      bool
+	UpgradeGate        *upgrade.Gate
 }
 
 func Open(path string) (*Store, error) {
@@ -173,35 +187,89 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		ftsStopCtx:     ftsCtx,
 		ftsStopCancel:  ftsCancel,
 		ftsWake:        make(chan struct{}, 1),
+		upgradeGate:    opts.UpgradeGate,
 	}
 	if err := s.ensureDefaults(context.Background()); err != nil {
 		ftsCancel()
 		db.Close()
 		return nil, err
 	}
-	if opts.FTSStartDelay > 0 {
-		s.ftsWG.Add(1)
-		go func() {
-			defer s.ftsWG.Done()
-			timer := time.NewTimer(opts.FTSStartDelay)
+	if err := s.markEmptySearchFTSVersionsReady(context.Background()); err != nil {
+		ftsCancel()
+		db.Close()
+		return nil, fmt.Errorf("init empty FTS versions: %w", err)
+	}
+	needsFused, needSeriesFTS, needBooksFTS, err := s.startupUpgradeNeeds(context.Background())
+	if err != nil {
+		ftsCancel()
+		db.Close()
+		return nil, fmt.Errorf("check startup upgrade: %w", err)
+	}
+	if !needSeriesFTS {
+		s.ftsSeriesReady.Store(true)
+	}
+	if !needBooksFTS {
+		s.ftsBooksReady.Store(true)
+	}
+	if needsFused || needSeriesFTS || needBooksFTS {
+		s.startupUpgradePending.Store(true)
+		if !opts.DeferUpgradeToGate {
+			if err := s.RunStartupUpgrade(context.Background(), opts.UpgradeGate); err != nil {
+				ftsCancel()
+				db.Close()
+				return nil, fmt.Errorf("run startup upgrade: %w", err)
+			}
+		} else if opts.UpgradeGate != nil {
+			opts.UpgradeGate.RegisterTask(startupUpgradeTaskName, startupUpgradeTaskLabel)
+		}
+	} else {
+		if err := s.SeedTSIDFloor(context.Background()); err != nil {
+			ftsCancel()
+			db.Close()
+			return nil, fmt.Errorf("seed TSID floor: %w", err)
+		}
+	}
+	if !opts.DeferFTSStart {
+		s.StartSearchFTSWorker(opts.FTSStartDelay)
+	}
+	if logger != nil {
+		logger.Info("database ready", "duration_ms", time.Since(openStart).Milliseconds(), "fts_delay_ms", opts.FTSStartDelay.Milliseconds())
+	}
+	return s, nil
+}
+
+// StartSearchFTSWorker launches the background FTS5 backfill/sync worker once,
+// gating startup behind UpgradeMaintenanceGate (when configured) and delay.
+func (s *Store) StartSearchFTSWorker(delay time.Duration) {
+	if s == nil || !s.ftsStarted.CompareAndSwap(false, true) {
+		return
+	}
+	if delay <= 0 && (s.upgradeGate == nil || s.upgradeGate.Ready()) {
+		s.startSearchFTSWorker()
+		return
+	}
+	s.ftsWG.Add(1)
+	go func() {
+		defer s.ftsWG.Done()
+		if s.upgradeGate != nil {
+			if err := s.upgradeGate.WaitReady(s.ftsStopCtx); err != nil {
+				return
+			}
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			select {
 			case <-s.ftsStopCtx.Done():
 				return
 			case <-timer.C:
 			}
-			if s.ftsStopCtx.Err() != nil {
-				return
-			}
-			s.startSearchFTSWorker()
-		}()
-	} else {
+		}
+		if s.ftsStopCtx.Err() != nil {
+			return
+		}
 		s.startSearchFTSWorker()
-	}
-	if logger != nil {
-		logger.Info("database ready", "duration_ms", time.Since(openStart).Milliseconds(), "fts_delay_ms", opts.FTSStartDelay.Milliseconds())
-	}
-	return s, nil
+	}()
 }
 
 func restoreMigrationCacheSize(db *sql.DB, dsn string) (*sql.DB, error) {
@@ -235,6 +303,7 @@ func (s *Store) Close() error {
 	if s.ftsStopCancel != nil {
 		s.ftsStopCancel()
 	}
+	s.upgradeWG.Wait()
 	s.ftsWG.Wait()
 	return s.db.Close()
 }
@@ -479,7 +548,7 @@ func (s *Store) AuthorizedVisibleLibrariesBasic(ctx context.Context) ([]Library,
 
 func (s *Store) librariesBasic(ctx context.Context, enabledOnly, applyPersonalHidden bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
@@ -507,7 +576,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 	for rows.Next() {
 		var item Library
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.ProviderType, &item.RootCID,
+			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
@@ -532,7 +601,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 
 func (s *Store) Libraries(ctx context.Context, enabledOnly bool) ([]Library, error) {
 	query := `
-SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
@@ -556,7 +625,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 	for rows.Next() {
 		var item Library
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.ProviderType, &item.RootCID,
+			&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 			&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
 			&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 			&item.CreatedAt, &item.UpdatedAt,
@@ -645,7 +714,7 @@ func populateUnionLayers(ctx context.Context, q catalogQuerier, libs []Library) 
 		args[i] = id
 	}
 	rows, err := q.QueryContext(ctx, `
-SELECT ul.union_library_id,ul.member_library_id,ml.name,ml.provider_type,coalesce(w.name,''),ul.priority
+SELECT ul.union_library_id,ul.member_library_id,ml.short_id,ml.name,ml.provider_type,coalesce(w.name,''),ul.priority
 FROM union_layers ul
 JOIN libraries ml ON ml.id=ul.member_library_id
 LEFT JOIN webdav_accounts w ON w.id=ml.webdav_account_id
@@ -659,7 +728,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 	for rows.Next() {
 		var layer UnionLayer
 		if err := rows.Scan(
-			&layer.UnionLibraryID, &layer.MemberLibraryID, &layer.MemberLibraryName,
+			&layer.UnionLibraryID, &layer.MemberLibraryID, &layer.MemberLibraryShortID, &layer.MemberLibraryName,
 			&layer.ProviderType, &layer.WebDAVAccountName, &layer.Priority,
 		); err != nil {
 			return err
@@ -668,6 +737,7 @@ ORDER BY ul.union_library_id,ul.priority ASC,ul.member_library_id ASC`, args...)
 			continue
 		}
 		if idx, ok := unionIdx[layer.UnionLibraryID]; ok {
+			layer.UnionLibraryShortID = libs[idx].ShortID
 			libs[idx].UnionLayers = append(libs[idx].UnionLayers, layer)
 		}
 	}
@@ -712,9 +782,19 @@ ORDER BY l.id`)
 }
 
 func (s *Store) Library(ctx context.Context, id string) (Library, error) {
+	item, err := s.libraryDirect(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "libraries", "idx_libraries_short_id", id); rErr == nil && resolved != id {
+			return s.libraryDirect(ctx, resolved)
+		}
+	}
+	return item, err
+}
+
+func (s *Store) libraryDirect(ctx context.Context, id string) (Library, error) {
 	var item Library
 	err := s.db.QueryRowContext(ctx, `
-SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
@@ -728,7 +808,7 @@ LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
-		&item.ID, &item.Name, &item.ProviderType, &item.RootCID,
+		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
@@ -755,9 +835,19 @@ func (s *Store) LibraryBasic(ctx context.Context, id string) (Library, error) {
 }
 
 func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (Library, error) {
+	item, err := s.libraryBasicDirect(ctx, q, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if resolved, rErr := s.resolveShortIDOnly(ctx, q, "libraries", "idx_libraries_short_id", id); rErr == nil && resolved != id {
+			return s.libraryBasicDirect(ctx, q, resolved)
+		}
+	}
+	return item, err
+}
+
+func (s *Store) libraryBasicDirect(ctx context.Context, q catalogQuerier, id string) (Library, error) {
 	var item Library
 	err := q.QueryRowContext(ctx, `
-SELECT l.id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
+SELECT l.id,l.short_id,l.name,l.provider_type,l.root_cid,l.webdav_account_id,coalesce(w.name,''),l.root_path,
  l.enabled,l.watch_enabled,l.one_shot,l.oneshots_directory,coalesce(ul.union_library_id,''),coalesce(up.name,''),coalesce(ul.priority,0),
  l.created_at,l.updated_at,
  l.last_scan_started_at,l.last_scan_completed_at,l.last_scan_status,l.last_scan_error,
@@ -768,7 +858,7 @@ LEFT JOIN union_layers ul ON ul.member_library_id=l.id
 LEFT JOIN libraries up ON up.id=ul.union_library_id
 LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id
 WHERE l.id=?`, id).Scan(
-		&item.ID, &item.Name, &item.ProviderType, &item.RootCID,
+		&item.ID, &item.ShortID, &item.Name, &item.ProviderType, &item.RootCID,
 		&item.WebDAVAccountID, &item.WebDAVAccountName, &item.RootPath,
 		&item.Enabled, &item.WatchEnabled, &item.OneShot, &item.OneshotsDirectory, &item.UnionParentID, &item.UnionParentName, &item.UnionPriority,
 		&item.CreatedAt, &item.UpdatedAt,
@@ -790,14 +880,28 @@ WHERE l.id=?`, id).Scan(
 
 func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
 	now := nowText()
+	item.ID = strings.TrimSpace(item.ID)
+	item.ShortID = strings.TrimSpace(item.ShortID)
+	if item.ID == "" {
+		tsid := id.NewTSID()
+		item.ID = tsid
+		item.ShortID = tsid
+	} else if item.ShortID == "" {
+		if id.IsCanonicalTSID(item.ID) {
+			item.ShortID = item.ID
+		} else {
+			item.ShortID = id.NewTSID()
+		}
+	}
 	provider := item.EffectiveProvider()
 	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
 	watchEnabled := item.WatchEnabled && provider == ProviderLocal
 	const upsertSQL = `
 INSERT INTO libraries(
- id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+ id,short_id,name,provider_type,root_cid,webdav_account_id,root_path,enabled,watch_enabled,one_shot,oneshots_directory,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
+ short_id=CASE WHEN libraries.short_id<>'' THEN libraries.short_id ELSE excluded.short_id END,
  name=excluded.name,
  provider_type=excluded.provider_type,
  root_cid=excluded.root_cid,
@@ -818,14 +922,14 @@ ON CONFLICT(id) DO UPDATE SET
 				return err
 			}
 			_, err := tx.ExecContext(ctx, upsertSQL,
-				item.ID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 				webdavAccountID, strings.TrimSpace(item.RootPath),
 				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now)
 			return err
 		})
 	}
 	_, err := s.db.ExecContext(ctx, upsertSQL,
-		item.ID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
 		webdavAccountID, strings.TrimSpace(item.RootPath),
 		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), now, now)
 	return err
@@ -845,102 +949,104 @@ func (s *Store) DeleteLibrary(ctx context.Context, id string) error {
 	var bookCount int64
 	_ = s.db.QueryRowContext(ctx, `SELECT count(*) FROM books WHERE library_id=?`, id).Scan(&bookCount)
 
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+	var coverRefs []string
+	cleanup := s.importedCoverCleanup()
+	if err := func() error {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
 
-	if bookCount > 5000 {
-		_, _ = conn.ExecContext(ctx, `PRAGMA cache_size = -131072`)
-		defer conn.ExecContext(context.Background(), `PRAGMA cache_size = -16384`)
-	}
+		if bookCount > 5000 {
+			_, _ = conn.ExecContext(ctx, `PRAGMA cache_size = -131072`)
+			defer conn.ExecContext(context.Background(), `PRAGMA cache_size = -16384`)
+		}
 
-	mtx, err := beginConnTx(ctx, conn)
-	if err != nil {
-		return err
-	}
-	defer mtx.Rollback()
-	tx := mtx.tx
+		mtx, err := beginConnTx(ctx, conn)
+		if err != nil {
+			return err
+		}
+		defer mtx.Rollback()
+		tx := mtx.tx
 
-	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
-		return err
-	}
-	var providerType string
-	_ = tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, id).Scan(&providerType)
-	isUnionWriteback := providerType == ProviderUnion
-	if !isUnionWriteback {
-		var hasUnionSources int
-		if err := tx.QueryRowContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
+			return err
+		}
+		var providerType string
+		_ = tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, id).Scan(&providerType)
+		isUnionWriteback := providerType == ProviderUnion
+		if !isUnionWriteback {
+			var hasUnionSources int
+			if err := tx.QueryRowContext(ctx, `
 SELECT EXISTS(
   SELECT 1 FROM union_series_sources uss JOIN series s ON s.id=uss.union_series_id WHERE s.library_id=?
 ) OR EXISTS(
   SELECT 1 FROM union_book_sources ubs JOIN books b ON b.id=ubs.union_book_id WHERE b.library_id=?
 )`, id, id).Scan(&hasUnionSources); err != nil {
-			return err
+				return err
+			}
+			isUnionWriteback = hasUnionSources != 0
 		}
-		isUnionWriteback = hasUnionSources != 0
-	}
-	if isUnionWriteback {
-		seriesIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM series WHERE library_id=?`, id)
-		if err != nil {
-			return err
+		if isUnionWriteback {
+			seriesIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM series WHERE library_id=?`, id)
+			if err != nil {
+				return err
+			}
+			bookIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM books WHERE library_id=?`, id)
+			if err != nil {
+				return err
+			}
+			if err := writebackUnionCatalogStateTx(ctx, tx, bookIDs, seriesIDs); err != nil {
+				return err
+			}
 		}
-		bookIDs, err := queryStringColumnTx(ctx, tx, `SELECT id FROM books WHERE library_id=?`, id)
-		if err != nil {
-			return err
-		}
-		if err := writebackUnionCatalogStateTx(ctx, tx, bookIDs, seriesIDs); err != nil {
-			return err
-		}
-	}
-	cleanup := s.importedCoverCleanup()
-	var coverRefs []string
-	if cleanup != nil {
-		coverRefs, err = queryImportedCoverRefs(ctx, tx, `
+		if cleanup != nil {
+			coverRefs, err = queryImportedCoverRefs(ctx, tx, `
 SELECT c.cover_ref FROM series s JOIN series_cover_candidates c ON c.series_id=s.id
 WHERE s.library_id=? AND c.cover_kind='imported_file'
 UNION
 SELECT c.cover_ref FROM books b JOIN book_cover_candidates c ON c.book_id=b.id
 WHERE b.library_id=? AND c.cover_kind='imported_file'`, id, id)
-		if err != nil {
-			return err
+			if err != nil {
+				return err
+			}
 		}
-	}
-	// Delete bottom-up so large libraries bypass per-row rollup/shelf trigger storms.
-	if _, err := tx.ExecContext(ctx, `
+		// Delete bottom-up so large libraries bypass per-row rollup/shelf trigger storms.
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM union_book_sources
 WHERE union_book_id IN (SELECT id FROM books WHERE library_id=?)`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
 DELETE FROM union_series_sources
 WHERE union_series_id IN (SELECT id FROM series WHERE library_id=?)`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM books WHERE library_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM series WHERE library_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM library_metadata_sources WHERE library_id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id=?`, id); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1, progress=progress+1 WHERE id=1`); err != nil {
-		return err
-	}
-	if err := mtx.Commit(); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM books WHERE library_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM series WHERE library_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM library_metadata_sources WHERE library_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=0, catalog=catalog+1, progress=progress+1 WHERE id=1`); err != nil {
+			return err
+		}
+		return mtx.Commit()
+	}(); err != nil {
 		return err
 	}
 	s.invalidateArchiveIndexStats()
-	if isUnionWriteback {
-		s.NotifyBookSearchDirty()
+	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+		s.wakeSearchFTSWorker()
 	}
-	if len(coverRefs) > 0 {
+	if len(coverRefs) > 0 && cleanup != nil {
 		cleanup(ctx, coverRefs)
 	}
 	return nil

@@ -308,8 +308,16 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 		strings.NewReader(`{"hiddenLibraryIds":["hidden","denied","hidden","missing"]}`))
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: rawSession})
 	req.Header.Set("X-FK115-User-Id", reader.ID)
+	hiddenPub, err := f.store.PublicLibraryID(ctx, "hidden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	visiblePub, err := f.store.PublicLibraryID(ctx, "visible")
+	if err != nil {
+		t.Fatal(err)
+	}
 	prefs := decodeV33[database.UserPreferences](t, f.serve(t, req, 200))
-	if !prefs.AllowNSFW || prefs.ShowNSFW || !slices.Equal(prefs.HiddenLibraryIDs, []string{"hidden"}) {
+	if !prefs.AllowNSFW || prefs.ShowNSFW || !slices.Equal(prefs.HiddenLibraryIDs, []string{hiddenPub}) {
 		t.Fatalf("hidden preference: %+v", prefs)
 	}
 
@@ -321,10 +329,10 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 		} `json:"authorizedLibraries"`
 		Visible []struct{ ID string } `json:"visibleLibraries"`
 	}](t, get("/admin/api/me"))
-	if !slices.Equal(account.HiddenLibraryIDs, []string{"hidden"}) || len(account.Authorized) != 2 ||
-		account.Authorized[0].ID != "hidden" || account.Authorized[0].Name != "Catalog hidden" ||
+	if !slices.Equal(account.HiddenLibraryIDs, []string{hiddenPub}) || len(account.Authorized) != 2 ||
+		account.Authorized[0].ID != hiddenPub || account.Authorized[0].Name != "Catalog hidden" ||
 		account.Authorized[0].ProviderType != "local" || !account.Authorized[0].Hidden ||
-		account.Authorized[1].Hidden || len(account.Visible) != 1 || account.Visible[0].ID != "visible" {
+		account.Authorized[1].Hidden || len(account.Visible) != 1 || account.Visible[0].ID != visiblePub {
 		t.Fatalf("account catalog projection: %+v", account)
 	}
 
@@ -361,14 +369,12 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 	for _, path := range []string{"/api/v1/collections/" + collection.ID, "/api/v1/readlists/" + list.ID} {
 		assertBody(path, `"filtered":true`, "hidden")
 	}
-	if id, err := f.store.CollectionFirstVisibleSeriesID(database.WithUserScope(ctx, database.User{
-		ID: reader.ID, AllowedLibraryIDs: reader.AllowedLibraryIDs, HiddenLibraryIDs: prefs.HiddenLibraryIDs,
-	}.Scope()), collection.ID); err != nil || id != "series-visible" {
-		t.Fatalf("collection first visible series: %q, %v", id, err)
-	}
 	currentReader, err := f.store.UserByID(ctx, reader.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if id, err := f.store.CollectionFirstVisibleSeriesID(database.WithUserScope(ctx, currentReader.Scope()), collection.ID); err != nil || id != "series-visible" {
+		t.Fatalf("collection first visible series: %q, %v", id, err)
 	}
 	if id, err := f.store.ReadListFirstVisibleSeriesID(database.WithUserScope(ctx, currentReader.Scope()), list.ID); err != nil || id != "series-visible" {
 		t.Fatalf("read list first visible series: %q, %v", id, err)
@@ -388,8 +394,11 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 	}
 	suwayomiSeries := "/api/opds/v1.2/series/" + strconv.FormatInt(seriesRow["series-hidden"], 10)
 	suwayomiBook := suwayomiSeries + "/chapter/" + strconv.FormatInt(bookRow["read-hidden"], 10)
+	if redir := f.request(t, "reader", "GET", "/libraries/hidden", "", 307); redir.Header().Get("Location") != "/libraries/"+hiddenPub {
+		t.Fatalf("legacy /libraries/hidden redirect = %q, want /libraries/%s", redir.Header().Get("Location"), hiddenPub)
+	}
 	for _, path := range []string{
-		"/libraries/hidden", "/series/series-hidden", "/book/read-hidden", "/books/read-hidden",
+		"/libraries/" + hiddenPub, "/series/series-hidden", "/book/read-hidden", "/books/read-hidden",
 		"/api/v1/series/series-hidden", "/api/v1/books/read-hidden", "/api/v1/books/read-hidden/pages",
 		"/opds/v1.2/books/read-hidden", suwayomiBook + "/metadata",
 	} {
@@ -436,7 +445,7 @@ func TestV33PersonalHiddenLibrariesAcrossClients(t *testing.T) {
 
 	prefs = decodeV33[database.UserPreferences](t, f.request(t, "reader", "PUT", "/admin/api/me/preferences",
 		`{"showNsfw":true,"hiddenLibraryIds":["visible","hidden"]}`, 200))
-	if !prefs.ShowNSFW || !slices.Equal(prefs.HiddenLibraryIDs, []string{"hidden", "visible"}) {
+	if !prefs.ShowNSFW || !slices.Equal(prefs.HiddenLibraryIDs, []string{hiddenPub, visiblePub}) {
 		t.Fatalf("combined preferences: %+v", prefs)
 	}
 	f.request(t, "reader", "GET", "/api/v1/books/adult-hidden", "", 200)

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	internalid "github.com/xJogger/fake-komga-115/internal/id"
 )
 
 const (
@@ -586,11 +588,7 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 			}
 		}
 		if id == "" {
-			gen, gErr := randomHexID(12)
-			if gErr != nil {
-				return MetadataSource{}, gErr
-			}
-			id = "msrc_" + gen
+			id = "msrc_" + internalid.NewTSID()
 		}
 	}
 

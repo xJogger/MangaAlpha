@@ -262,8 +262,12 @@ VALUES('b-rem','s-rem','lib-u-remote','/remote/RemoteUnionSeries/01.cbz','s-rem'
 	if sweepResp1.Started != 1 || sweepResp1.Failed != 0 || len(sweepResp1.RunIDs) != 1 {
 		t.Fatalf("unexpected sweepResp1: %+v", sweepResp1)
 	}
-	if uPref := sweepResp1.Prefs[unionLib.ID]; !uPref.Remembered || !uPref.ExtractLocalCover || uPref.ExtractRemoteCover ||
-		len(uPref.ScanMemberLibraryIDs) != 1 || uPref.ScanMemberLibraryIDs[0] != "lib-u-local" {
+	localUnionPubID, err := store.PublicLibraryID(ctx, "lib-u-local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uPref := sweepResp1.Prefs[unionLib.PublicID()]; !uPref.Remembered || !uPref.ExtractLocalCover || uPref.ExtractRemoteCover ||
+		len(uPref.ScanMemberLibraryIDs) != 1 || uPref.ScanMemberLibraryIDs[0] != localUnionPubID {
 		t.Fatalf("expected remembered union sweep pref in response, got %+v", uPref)
 	}
 	done1 := waitRuns(sweepResp1.RunIDs)

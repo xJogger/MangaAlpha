@@ -380,6 +380,12 @@ func (m *Manager) runIngestScrapeBatch(ctx context.Context, seriesIDs []string) 
 			}
 		}
 	}
+	// Drain search_fts_dirty outside m.mu before releasing the ingest batch slot. INVARIANT(§2.8, §2.9)
+	if ctx.Err() == nil {
+		if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+			m.store.NotifyBookSearchDirty()
+		}
+	}
 	return nil
 }
 

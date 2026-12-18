@@ -101,18 +101,48 @@ func (s *Server) einkRoutes(r chi.Router) {
 
 func (s *Server) serveEink(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	var err error
+	var (
+		err           error
+		redirectRoute string
+	)
 	switch {
 	case chi.URLParam(r, "libraryID") != "":
-		if !s.store.IsLibraryAccessible(ctx, chi.URLParam(r, "libraryID")) {
+		rawID := chi.URLParam(r, "libraryID")
+		lib, lErr := s.store.LibraryBasic(ctx, rawID)
+		if lErr != nil {
+			err = lErr
+		} else if !s.store.IsLibraryAccessible(ctx, lib.ID) {
 			err = sql.ErrNoRows
+		} else if pub := lib.PublicID(); pub != "" && pub != rawID {
+			redirectRoute = "/eink/libraries/" + pub
 		}
 	case chi.URLParam(r, "collectionID") != "":
-		_, err = s.store.CollectionByID(ctx, chi.URLParam(r, "collectionID"))
+		rawID := chi.URLParam(r, "collectionID")
+		col, cErr := s.store.CollectionByID(ctx, rawID)
+		err = cErr
+		if err == nil {
+			if pub := col.PublicID(); pub != "" && pub != rawID {
+				redirectRoute = "/eink/collections/" + pub
+			}
+		}
 	case chi.URLParam(r, "readListID") != "":
-		_, err = s.store.ReadListByID(ctx, chi.URLParam(r, "readListID"))
+		rawID := chi.URLParam(r, "readListID")
+		rl, rErr := s.store.ReadListByID(ctx, rawID)
+		err = rErr
+		if err == nil {
+			if pub := rl.PublicID(); pub != "" && pub != rawID {
+				redirectRoute = "/eink/readlists/" + pub
+			}
+		}
 	case chi.URLParam(r, "seriesID") != "":
-		_, err = s.store.SeriesByID(ctx, chi.URLParam(r, "seriesID"))
+		rawID := chi.URLParam(r, "seriesID")
+		series, sErr := s.store.SeriesByID(ctx, rawID)
+		err = sErr
+		if err == nil {
+			if pub := series.PublicID(); pub != "" && pub != rawID {
+				redirectRoute = "/eink/series/" + pub
+			}
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		s.renderNotFound(w)
@@ -120,6 +150,13 @@ func (s *Server) serveEink(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.renderWebError(w, err)
+		return
+	}
+	if redirectRoute != "" {
+		if r.URL.RawQuery != "" {
+			redirectRoute += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, redirectRoute, http.StatusTemporaryRedirect)
 		return
 	}
 	principal, _ := s.currentPrincipal(r)

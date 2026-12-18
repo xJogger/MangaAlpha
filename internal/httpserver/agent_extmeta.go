@@ -356,8 +356,9 @@ func (s *Server) agentGetLibraryMetadataSources(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	chainState.LibraryID = lib.PublicID()
 	resp := map[string]any{
-		"libraryId":      lib.ID,
+		"libraryId":      lib.PublicID(),
 		"libraryName":    lib.Name,
 		"enabled":        lib.Enabled,
 		"hidden":         !lib.Enabled,
@@ -367,20 +368,24 @@ func (s *Server) agentGetLibraryMetadataSources(w http.ResponseWriter, r *http.R
 		"sources":        chain,
 	}
 	if lib.UnionParentID != "" {
-		resp["unionParentId"] = lib.UnionParentID
+		resp["unionParentId"] = s.publicLibraryID(ctx, lib.UnionParentID)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) agentSearchSeriesMetadataCandidates(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
+	internalSeriesID, err := s.store.ResolveSeriesID(ctx, strings.TrimSpace(chi.URLParam(r, "seriesID")))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
 	query := r.URL.Query()
 	sourceID := strings.TrimSpace(query.Get("sourceId"))
 	if sourceID == "" {
 		sourceID = extmeta.TargetSourceBangumi
 	}
-	res, err := s.metadata.SearchCandidates(ctx, seriesID, sourceID, query.Get("q"))
+	res, err := s.metadata.SearchCandidates(ctx, internalSeriesID, sourceID, query.Get("q"))
 	if err != nil {
 		s.metadataError(w, err)
 		return
@@ -409,7 +414,7 @@ func (s *Server) agentSearchSeriesMetadataCandidates(w http.ResponseWriter, r *h
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"seriesId":   seriesID,
+		"seriesId":   s.publicSeriesID(ctx, internalSeriesID),
 		"sourceId":   res.SourceID,
 		"parsed":     res.Parsed,
 		"candidates": sanitized,
@@ -606,9 +611,13 @@ func (s *Server) agentGetSeriesMetadataBindings(w http.ResponseWriter, r *http.R
 	}
 	meta = sanitizeAgentSeriesMetadata(meta)
 	bindings := s.agentSeriesSourceBindings(ctx, series.ID)
+	pubLibID := lib.PublicID()
+	if pubLibID == "" {
+		pubLibID = s.publicLibraryID(ctx, series.LibraryID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"seriesId":         series.ID,
-		"libraryId":        series.LibraryID,
+		"seriesId":         series.PublicID(),
+		"libraryId":        pubLibID,
 		"libraryHidden":    !lib.Enabled,
 		"bgmSubjectId":     meta.BgmSubjectID,
 		"extSourceId":      meta.ExtSourceID,
@@ -635,19 +644,31 @@ func (s *Server) agentBindSeriesMetadata(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "INVALID_METADATA_BINDING", "sourceId and entryId are required.")
 		return
 	}
-	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
-	meta, err := s.metadata.BindSeriesExternal(r.Context(), seriesID, sourceID, entryID, "agent")
+	ctx := r.Context()
+	internalSeriesID, err := s.store.ResolveSeriesID(ctx, strings.TrimSpace(chi.URLParam(r, "seriesID")))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	meta, err := s.metadata.BindSeriesExternal(ctx, internalSeriesID, sourceID, entryID, "agent")
 	if err == nil {
 		meta = sanitizeAgentSeriesMetadata(meta)
+		meta.SeriesID = s.publicSeriesID(ctx, internalSeriesID)
 	}
 	s.metadataResult(w, http.StatusOK, meta, err)
 }
 
 func (s *Server) agentClearSeriesMetadata(w http.ResponseWriter, r *http.Request) {
-	seriesID := strings.TrimSpace(chi.URLParam(r, "seriesID"))
-	meta, err := s.metadata.ClearSeriesExternal(r.Context(), seriesID)
+	ctx := r.Context()
+	internalSeriesID, err := s.store.ResolveSeriesID(ctx, strings.TrimSpace(chi.URLParam(r, "seriesID")))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	meta, err := s.metadata.ClearSeriesExternal(ctx, internalSeriesID)
 	if err == nil {
 		meta = sanitizeAgentSeriesMetadata(meta)
+		meta.SeriesID = s.publicSeriesID(ctx, internalSeriesID)
 	}
 	s.metadataResult(w, http.StatusOK, meta, err)
 }
@@ -662,7 +683,26 @@ func (s *Server) agentStartMetadataScrape(w http.ResponseWriter, r *http.Request
 	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
 		return
 	}
-	run, err := s.metadata.StartMultiScrape(r.Context(), req.LibraryID, req.Mode, req.AllowOnline, req.LibraryIDs)
+	ctx := r.Context()
+	if len(req.LibraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		req.LibraryIDs = resolved
+	} else if trimmed := strings.TrimSpace(req.LibraryID); trimmed != "" {
+		if resolved, err := s.store.ResolveLibraryID(ctx, trimmed); err == nil {
+			req.LibraryID = resolved
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			s.metadataError(w, err)
+			return
+		}
+	}
+	run, err := s.metadata.StartMultiScrape(ctx, req.LibraryID, req.Mode, req.AllowOnline, req.LibraryIDs)
+	if err == nil {
+		run = s.publicExtMetaScrapeRun(ctx, run)
+	}
 	s.metadataResult(w, http.StatusAccepted, run, err)
 }
 
@@ -678,7 +718,7 @@ func (s *Server) agentListMetadataScrapeRuns(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"runs":         runs,
+		"runs":         s.publicExtMetaScrapeRuns(r.Context(), runs),
 		"onlineEnrich": s.metadata.OnlineEnrichStatus(),
 	})
 }
@@ -691,7 +731,7 @@ func (s *Server) agentGetMetadataScrapeRun(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, agentMetadataScrapeRunDetailDTO{
-		ScrapeRun:    run,
+		ScrapeRun:    s.publicExtMetaScrapeRun(r.Context(), run),
 		OnlineEnrich: s.metadata.OnlineEnrichStatus(),
 	})
 }

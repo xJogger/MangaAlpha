@@ -20,7 +20,7 @@ func collectionDTO(c database.Collection) map[string]any {
 		seriesIDs = []string{}
 	}
 	return map[string]any{
-		"id":               c.ID,
+		"id":               c.PublicID(),
 		"name":             c.Name,
 		"ordered":          c.Ordered,
 		"seriesIds":        seriesIDs,
@@ -37,7 +37,7 @@ func readListDTO(rl database.ReadList) map[string]any {
 		bookIDs = []string{}
 	}
 	return map[string]any{
-		"id":               rl.ID,
+		"id":               rl.PublicID(),
 		"name":             rl.Name,
 		"summary":          rl.Summary,
 		"ordered":          rl.Ordered,
@@ -52,12 +52,18 @@ func readListDTO(rl database.ReadList) map[string]any {
 // --- Collections ---
 
 func (s *Server) komgaCollections(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampCollectionPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, total, err := s.store.ListCollections(
 		r.Context(),
 		r.URL.Query().Get("search"),
-		listQuery(r, "library_id"),
+		libIDs,
 		page, size, unpaged,
 		r.URL.Query().Get("sort"),
 	)
@@ -65,11 +71,7 @@ func (s *Server) komgaCollections(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	out := make([]any, 0, len(items))
-	for _, item := range items {
-		out = append(out, collectionDTO(item))
-	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+	writeJSON(w, http.StatusOK, makePage(s.publicCollectionsDTO(r.Context(), items), page, size, total, unpaged))
 }
 
 func (s *Server) komgaCollectionByID(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +84,7 @@ func (s *Server) komgaCollectionByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, collectionDTO(item))
+	writeJSON(w, http.StatusOK, s.publicCollectionDTO(r.Context(), item))
 }
 
 func (s *Server) komgaCreateCollection(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +97,13 @@ func (s *Server) komgaCreateCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	item, err := s.store.CreateCollection(r.Context(), req.Name, req.Ordered, req.SeriesIDs)
+	ctx := r.Context()
+	resolvedSeriesIDs, err := s.store.ResolveSeriesIDs(ctx, req.SeriesIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	item, err := s.store.CreateCollection(ctx, req.Name, req.Ordered, resolvedSeriesIDs)
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrEmptyName):
@@ -107,19 +115,29 @@ func (s *Server) komgaCreateCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	dto := s.publicCollectionDTO(ctx, item)
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "CollectionAdded", map[string]any{
-		"collectionId": item.ID,
-		"seriesIds":    item.SeriesIDs,
+		"collectionId": dto["id"],
+		"seriesIds":    dto["seriesIds"],
 	})
 	if item.KoboSync {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
-	writeJSON(w, http.StatusOK, collectionDTO(item))
+	writeJSON(w, http.StatusOK, dto)
 }
 
 func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	ctx := r.Context()
+	internalID, err := s.store.ResolveCollectionID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	var req struct {
 		KoboSync  *bool     `json:"koboSync"`
 		Name      *string   `json:"name"`
@@ -130,7 +148,16 @@ func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	item, err := s.store.UpdateCollection(r.Context(), id, req.Name, req.Ordered, req.SeriesIDs, req.KoboSync)
+	var resolvedSeriesIDs *[]string
+	if req.SeriesIDs != nil {
+		resolved, rErr := s.store.ResolveSeriesIDs(ctx, *req.SeriesIDs)
+		if rErr != nil {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		resolvedSeriesIDs = &resolved
+	}
+	item, err := s.store.UpdateCollection(ctx, internalID, req.Name, req.Ordered, resolvedSeriesIDs, req.KoboSync)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -144,10 +171,11 @@ func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	dto := s.publicCollectionDTO(ctx, item)
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "CollectionChanged", map[string]any{
-		"collectionId": item.ID,
-		"seriesIds":    item.SeriesIDs,
+		"collectionId": dto["id"],
+		"seriesIds":    dto["seriesIds"],
 	})
 	if item.KoboSync && (req.KoboSync != nil || req.SeriesIDs != nil) {
 		s.triggerKoboAutoPreconvertForUser(userID)
@@ -156,8 +184,9 @@ func (s *Server) komgaUpdateCollection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaDeleteCollection(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if err := s.store.DeleteCollection(r.Context(), id); err != nil {
+	ctx := r.Context()
+	col, err := s.store.CollectionByID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
 			return
@@ -165,21 +194,43 @@ func (s *Server) komgaDeleteCollection(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	if err := s.store.DeleteCollection(ctx, col.ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "CollectionDeleted", map[string]any{
-		"collectionId": id,
+		"collectionId": col.PublicID(),
 		"seriesIds":    []string{},
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) komgaCollectionSeries(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
+	ctx := r.Context()
+	internalID, err := s.store.ResolveCollectionID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	filters := legacyKomgaFilters(r, "series")
+	if err := s.resolveKomgaSearchFilters(ctx, &filters); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	firstSort, sorts := querySorts(r)
-	items, total, err := s.store.CollectionSeriesPage(r.Context(), id, database.SeriesQuery{
+	items, total, err := s.store.CollectionSeriesPage(ctx, internalID, database.SeriesQuery{
 		Search:     filters.Search,
 		LibraryIDs: filters.LibraryIDs,
 		ReadStatus: filters.ReadStatuses,
@@ -214,8 +265,8 @@ func (s *Server) komgaCollectionSeries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if _, err := s.store.CollectionByID(r.Context(), id); err != nil {
+	col, err := s.store.CollectionByID(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Collection not found.")
 			return
@@ -223,7 +274,7 @@ func (s *Server) komgaCollectionThumbnail(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
-	seriesID, err := s.store.CollectionFirstVisibleSeriesID(r.Context(), id)
+	seriesID, err := s.store.CollectionFirstVisibleSeriesID(r.Context(), col.ID)
 	if writeThumbnailCanceled(w, r, err) {
 		return
 	}
@@ -249,22 +300,24 @@ func (s *Server) komgaSeriesCollections(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
-	out := make([]any, 0, len(items))
-	for _, item := range items {
-		out = append(out, collectionDTO(item))
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, s.publicCollectionsDTO(r.Context(), items))
 }
 
 // --- ReadLists ---
 
 func (s *Server) komgaReadLists(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampCollectionPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	libIDs, err := s.resolveOptionalLibraryIDs(r.Context(), listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	items, total, err := s.store.ListReadLists(
 		r.Context(),
 		r.URL.Query().Get("search"),
-		listQuery(r, "library_id"),
+		libIDs,
 		page, size, unpaged,
 		r.URL.Query().Get("sort"),
 	)
@@ -272,11 +325,7 @@ func (s *Server) komgaReadLists(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	out := make([]any, 0, len(items))
-	for _, item := range items {
-		out = append(out, readListDTO(item))
-	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+	writeJSON(w, http.StatusOK, makePage(s.publicReadListsDTO(r.Context(), items), page, size, total, unpaged))
 }
 
 func (s *Server) komgaReadListByID(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +338,7 @@ func (s *Server) komgaReadListByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, readListDTO(item))
+	writeJSON(w, http.StatusOK, s.publicReadListDTO(r.Context(), item))
 }
 
 func (s *Server) komgaCreateReadList(w http.ResponseWriter, r *http.Request) {
@@ -307,7 +356,13 @@ func (s *Server) komgaCreateReadList(w http.ResponseWriter, r *http.Request) {
 	if req.Ordered != nil {
 		ordered = *req.Ordered
 	}
-	item, err := s.store.CreateReadList(r.Context(), req.Name, req.Summary, ordered, req.BookIDs)
+	ctx := r.Context()
+	resolvedBookIDs, err := s.store.ResolveBookIDs(ctx, req.BookIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	item, err := s.store.CreateReadList(ctx, req.Name, req.Summary, ordered, resolvedBookIDs)
 	if err != nil {
 		switch {
 		case errors.Is(err, database.ErrEmptyName):
@@ -319,15 +374,16 @@ func (s *Server) komgaCreateReadList(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	dto := s.publicReadListDTO(ctx, item)
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadListAdded", map[string]any{
-		"readListId": item.ID,
-		"bookIds":    item.BookIDs,
+		"readListId": dto["id"],
+		"bookIds":    dto["bookIds"],
 	})
 	if item.KoboSync {
 		s.triggerKoboAutoPreconvertForUser(userID)
 	}
-	writeJSON(w, http.StatusOK, readListDTO(item))
+	writeJSON(w, http.StatusOK, dto)
 }
 
 func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
@@ -339,7 +395,17 @@ func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	updated, err := s.store.AppendBooksToReadLists(ctx, req.ReadListIDs, req.BookIDs)
+	resolvedRLIDs, err := s.store.ResolveReadListIDs(ctx, req.ReadListIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	resolvedBookIDs, err := s.store.ResolveBookIDs(ctx, req.BookIDs)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	updated, err := s.store.AppendBooksToReadLists(ctx, resolvedRLIDs, resolvedBookIDs)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
@@ -348,13 +414,19 @@ func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.writeDBError(w, r, err)
 	default:
+		rlIDs := make([]string, len(updated))
+		for i, item := range updated {
+			rlIDs[i] = item.ID
+		}
+		rlPubMap, _ := s.store.ReadListPublicIDMap(ctx, rlIDs)
 		userID := database.UserIDFromContext(ctx)
 		addedAny := false
-		for _, item := range updated {
-			if item.AddedCount > 0 {
+		for i := range updated {
+			updated[i].ID = publicIDOr(rlPubMap, updated[i].ID)
+			if updated[i].AddedCount > 0 {
 				addedAny = true
 				if s.sse != nil {
-					s.sse.PublishForUser(userID, "ReadListChanged", map[string]any{"readListId": item.ID})
+					s.sse.PublishForUser(userID, "ReadListChanged", map[string]any{"readListId": updated[i].ID})
 				}
 			}
 		}
@@ -366,7 +438,16 @@ func (s *Server) komgaAppendReadLists(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	ctx := r.Context()
+	internalID, err := s.store.ResolveReadListID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	var req struct {
 		KoboSync *bool     `json:"koboSync"`
 		Name     *string   `json:"name"`
@@ -378,7 +459,16 @@ func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
-	item, err := s.store.UpdateReadList(r.Context(), id, req.Name, req.Summary, req.Ordered, req.BookIDs, req.KoboSync)
+	var resolvedBookIDs *[]string
+	if req.BookIDs != nil {
+		resolved, rErr := s.store.ResolveBookIDs(ctx, *req.BookIDs)
+		if rErr != nil {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		resolvedBookIDs = &resolved
+	}
+	item, err := s.store.UpdateReadList(ctx, internalID, req.Name, req.Summary, req.Ordered, resolvedBookIDs, req.KoboSync)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -392,10 +482,11 @@ func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	dto := s.publicReadListDTO(ctx, item)
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadListChanged", map[string]any{
-		"readListId": item.ID,
-		"bookIds":    item.BookIDs,
+		"readListId": dto["id"],
+		"bookIds":    dto["bookIds"],
 	})
 	if item.KoboSync && (req.KoboSync != nil || req.BookIDs != nil) {
 		s.triggerKoboAutoPreconvertForUser(userID)
@@ -404,8 +495,9 @@ func (s *Server) komgaUpdateReadList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaDeleteReadList(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if err := s.store.DeleteReadList(r.Context(), id); err != nil {
+	ctx := r.Context()
+	rl, err := s.store.ReadListByID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
 			return
@@ -413,21 +505,43 @@ func (s *Server) komgaDeleteReadList(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	userID := database.UserIDFromContext(r.Context())
+	if err := s.store.DeleteReadList(ctx, rl.ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	userID := database.UserIDFromContext(ctx)
 	s.sse.PublishForUser(userID, "ReadListDeleted", map[string]any{
-		"readListId": id,
+		"readListId": rl.PublicID(),
 		"bookIds":    []string{},
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) komgaReadListBooks(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
+	ctx := r.Context()
+	internalID, err := s.store.ResolveReadListID(ctx, chi.URLParam(r, "id"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampBookPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
 	filters := legacyKomgaFilters(r, "books")
+	if err := s.resolveKomgaSearchFilters(ctx, &filters); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	firstSort, sorts := querySorts(r)
-	items, total, err := s.store.ReadListBooksPage(r.Context(), id, database.BookQuery{
+	items, total, err := s.store.ReadListBooksPage(ctx, internalID, database.BookQuery{
 		Search:     filters.Search,
 		LibraryIDs: filters.LibraryIDs,
 		ReadStatus: filters.ReadStatuses,
@@ -466,9 +580,8 @@ func (s *Server) komgaReadListBookPrevious(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) komgaReadListBookSibling(w http.ResponseWriter, r *http.Request, next bool) {
-	readListID := chi.URLParam(r, "id")
-	bookID := chi.URLParam(r, "bookID")
-	sibling, err := s.store.ReadListSiblingBook(r.Context(), readListID, bookID, next)
+	ctx := r.Context()
+	readListID, err := s.store.ResolveReadListID(ctx, chi.URLParam(r, "id"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Sibling book not found.")
@@ -477,28 +590,46 @@ func (s *Server) komgaReadListBookSibling(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
-	series, err := s.store.SeriesByID(r.Context(), sibling.SeriesID)
+	bookID, err := s.store.ResolveBookID(ctx, chi.URLParam(r, "bookID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Sibling book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	sibling, err := s.store.ReadListSiblingBook(ctx, readListID, bookID, next)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Sibling book not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
+	series, err := s.store.SeriesByID(ctx, sibling.SeriesID)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	seriesMeta, _ := s.store.SeriesMetadataByID(r.Context(), series)
-	progress, ok, err := s.store.BookReadProgress(r.Context(), sibling.ID)
+	seriesMeta, _ := s.store.SeriesMetadataByID(ctx, series)
+	progress, ok, err := s.store.BookReadProgress(ctx, sibling.ID)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	bookMeta, _, err := s.store.BookMetadataByID(r.Context(), sibling.ID)
+	bookMeta, _, err := s.store.BookMetadataByID(ctx, sibling.ID)
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, bookDTOWithProgressAndMeta(sibling, series, seriesMeta, progress, ok, bookMeta))
+	writeJSON(w, http.StatusOK, bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(ctx, sibling.LibraryID), seriesMeta, progress, ok, bookMeta))
 }
 
 func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if _, err := s.store.ReadListByID(r.Context(), id); err != nil {
+	rl, err := s.store.ReadListByID(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "ReadList not found.")
 			return
@@ -506,7 +637,7 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 		s.writeDBError(w, r, err)
 		return
 	}
-	seriesID, err := s.store.ReadListFirstVisibleSeriesID(r.Context(), id)
+	seriesID, err := s.store.ReadListFirstVisibleSeriesID(r.Context(), rl.ID)
 	if writeThumbnailCanceled(w, r, err) {
 		return
 	}
@@ -532,11 +663,7 @@ func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	out := make([]any, 0, len(items))
-	for _, item := range items {
-		out = append(out, readListDTO(item))
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, s.publicReadListsDTO(r.Context(), items))
 }
 
 func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Request, seriesID string) {
@@ -560,12 +687,29 @@ func (s *Server) serveSeriesThumbOrPlaceholder(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) komgaAuthorsV2(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := r.URL.Query().Get("unpaged") == "true"
-	items, total, err := s.store.AuthorsPage(r.Context(), database.AuthorQuery{
-		LibraryIDs:    listQuery(r, "library_id"),
-		CollectionIDs: listQuery(r, "collection_id"),
-		ReadListIDs:   listQuery(r, "readlist_id"),
+	ctx := r.Context()
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	libIDs, err := s.resolveOptionalLibraryIDs(ctx, listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	colIDs, err := s.store.ResolveCollectionIDs(ctx, listQuery(r, "collection_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	rlIDs, err := s.store.ResolveReadListIDs(ctx, listQuery(r, "readlist_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	items, total, err := s.store.AuthorsPage(ctx, database.AuthorQuery{
+		LibraryIDs:    libIDs,
+		CollectionIDs: colIDs,
+		ReadListIDs:   rlIDs,
 		Search:        strings.TrimSpace(r.URL.Query().Get("search")),
 		Role:          strings.TrimSpace(r.URL.Query().Get("role")),
 		Page:          page,

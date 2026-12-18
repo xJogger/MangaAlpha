@@ -58,18 +58,21 @@ FROM extended`},
 	{"enter bulk mode", `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`},
 	{"series", `INSERT INTO series
 (id,library_id,cid,name,relative_path,one_shot,file_modified_at,
- books_count,latest_book_modified_at,latest_book_created_at,sort_modified_at,sort_created_at,created_at,updated_at,seen_scan_id)
-SELECT sid,lib,series_key,title,rel,volumes=1,modified,n,modified,created,modified,created,created,modified,'perfseed'
+ books_count,latest_book_modified_at,latest_book_created_at,
+ ingest_batch_at,latest_book_content_updated_at,sort_modified_at,sort_created_at,created_at,updated_at,seen_scan_id)
+SELECT sid,lib,series_key,title,rel,volumes=1,modified,n,modified,created,
+ created,modified,modified||'|'||modified,created||'|'||created,created,modified,'perfseed'
 FROM perf_series ORDER BY ordinal,lib`},
 	{"books", `WITH RECURSIVE numbers(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM numbers WHERE v<1000)
 INSERT INTO books
 (id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_created_at,file_modified_at,
- number_sort,created_at,updated_at,seen_scan_id)
+ number_sort,content_updated_at,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
 SELECT printf('%s-` + perfBookIDPad + `-%04d',s.sid,v),s.sid,s.lib,
  CASE WHEN volumes=1 THEN rel ELSE rel||printf('/Volume %04d.cbz',v) END,
  CASE WHEN volumes=1 THEN '_oneshots' ELSE series_key END,
  CASE WHEN volumes=1 THEN printf('Work %05d.cbz',ordinal) ELSE printf('Volume %04d.cbz',v) END,
- 1048576+(ordinal*8797+v*104729)%84000000,'',s.created,s.modified,v,s.created,s.modified,'perfseed'
+ 1048576+(ordinal*8797+v*104729)%84000000,'',s.created,s.modified,v,
+ s.modified,s.created||'|'||s.created,s.modified||'|'||s.modified,s.created,s.modified,'perfseed'
 FROM perf_series s CROSS JOIN numbers WHERE v<=s.n`},
 	{"series metadata", `INSERT INTO series_metadata
 (series_id,bgm_subject_id,scrape_status,scrape_confidence,scrape_synced_at,cover_source,bgm_score,
@@ -137,7 +140,7 @@ func seedPerformanceRows(ctx context.Context, tx *sql.Tx, spec scaleSpec) error 
 	}{
 		{"physical archive indexes", `INSERT INTO zip_indexes
 (book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
-SELECT id,printf('%s:zip:%d:%s:%s',file_id,size,sha1,file_modified_at),?,?,1500000+rowid%9000000,created_at,updated_at
+SELECT id,printf('%s:zip:%d:%s:%s',file_id,size,sha1,replace(file_modified_at,'.000Z','Z')),?,?,1500000+rowid%9000000,created_at,updated_at
 FROM books WHERE library_id IN (?,?,?) ORDER BY rowid LIMIT ?`,
 			[]any{pageCount, string(indexJSON), mainLibrary, secondLibrary, vaultLibrary, spec.zipIndexes}},
 		{"union archive indexes", `INSERT INTO zip_indexes

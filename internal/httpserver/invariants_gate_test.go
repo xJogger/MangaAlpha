@@ -174,6 +174,8 @@ VALUES('s-phys',100001,'https://lain.bgm.tv/pic/cover/l/00/10/100001.jpg','',0,?
 		{"physical book cold candidate thumbnail", http.MethodGet, "/api/v1/books/b-phys/thumbnail" + scopedQuery, owner},
 		{"union book cold candidate thumbnail", http.MethodGet, "/api/v1/books/" + unionBookID + "/thumbnail" + scopedQuery, owner},
 		{"bookshelf series list", http.MethodGet, "/admin/api/bookshelf/series", owner},
+		{"bookshelf tags top20", http.MethodGet, "/admin/api/bookshelf/tags", owner},
+		{"bookshelf genres", http.MethodGet, "/admin/api/bookshelf/genres", owner},
 		{"physical series detail", http.MethodGet, "/admin/api/series/s-phys/detail", owner},
 		{"union series detail", http.MethodGet, "/admin/api/series/" + unionSeriesID + "/detail", owner},
 		{"kobo library sync", http.MethodGet, devicePath + "/v1/library/sync", ""},

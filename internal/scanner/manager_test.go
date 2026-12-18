@@ -44,6 +44,32 @@ func TestIsComicArchive(t *testing.T) {
 	}
 }
 
+func mustSeriesByCID(t *testing.T, store *database.Store, libraryID, cid string) database.Series {
+	t.Helper()
+	var sid string
+	if err := store.DB().QueryRowContext(context.Background(), `SELECT id FROM series WHERE library_id=? AND cid=?`, libraryID, cid).Scan(&sid); err != nil {
+		t.Fatalf("lookup series (%s, %s): %v", libraryID, cid, err)
+	}
+	s, err := store.SeriesByIDAny(context.Background(), sid, true)
+	if err != nil {
+		t.Fatalf("SeriesByIDAny(%s): %v", sid, err)
+	}
+	return s
+}
+
+func mustBookByFileID(t *testing.T, store *database.Store, libraryID, fileID string) database.Book {
+	t.Helper()
+	var bid string
+	if err := store.DB().QueryRowContext(context.Background(), `SELECT id FROM books WHERE library_id=? AND file_id=?`, libraryID, fileID).Scan(&bid); err != nil {
+		t.Fatalf("lookup book (%s, %s): %v", libraryID, fileID, err)
+	}
+	b, err := store.BookByID(context.Background(), bid)
+	if err != nil {
+		t.Fatalf("BookByID(%s): %v", bid, err)
+	}
+	return b
+}
+
 func TestSaveOneShotStripsKEPUBDoubleExtension(t *testing.T) {
 	store, library, item := scannerTestStore(t, true)
 	manager := &Manager{store: store}
@@ -66,17 +92,14 @@ func TestSaveOneShotStripsKEPUBDoubleExtension(t *testing.T) {
 	if err := store.CommitLibraryScan(context.Background(), library.ID, item.runID); err != nil {
 		t.Fatal(err)
 	}
-	s1, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, "file-kepub"))
-	if err != nil {
-		t.Fatal(err)
+	s1 := mustSeriesByCID(t, store, library.ID, id.OneShotCID("file-kepub"))
+	if !id.IsCanonicalTSID(s1.ID) || s1.ShortID != s1.ID {
+		t.Fatalf("expected new series to receive canonical TSID, got id=%q short_id=%q", s1.ID, s1.ShortID)
 	}
 	if s1.Name != "Light Novel Vol.1" {
 		t.Fatalf("kepub series name=%q want %q", s1.Name, "Light Novel Vol.1")
 	}
-	s2, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, "file-epub"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	s2 := mustSeriesByCID(t, store, library.ID, id.OneShotCID("file-epub"))
 	if s2.Name != "Manga Vol.2" {
 		t.Fatalf("epub series name=%q want %q", s2.Name, "Manga Vol.2")
 	}
@@ -103,24 +126,21 @@ func TestSaveOneShotCreatesOneSeriesPerFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	series, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, file.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
+	series := mustSeriesByCID(t, store, library.ID, id.OneShotCID(file.ID))
 	if !series.OneShot || series.Name != "My Comic" ||
 		series.RelativePath != "Root/Folder/My Comic.cbz" || series.BooksCount != 1 {
 		t.Fatalf("unexpected series: %+v", series)
 	}
-	book, err := store.BookByID(context.Background(), id.Book(library.ID, file.ID))
-	if err != nil {
-		t.Fatal(err)
+	book := mustBookByFileID(t, store, library.ID, file.ID)
+	if !id.IsCanonicalTSID(book.ID) || book.ShortID != book.ID {
+		t.Fatalf("expected new book to receive canonical TSID, got id=%q short_id=%q", book.ID, book.ShortID)
 	}
 	if book.Name != file.Name || book.ParentCID != "parent" || book.SeriesID != series.ID {
 		t.Fatalf("unexpected book: %+v", book)
 	}
-	secondSeries, err := store.SeriesByID(context.Background(), id.OneShotSeries(library.ID, second.ID))
-	if err != nil || secondSeries.Name != series.Name || secondSeries.ID == series.ID {
-		t.Fatalf("same-name file was not kept as a distinct series: %+v, %v", secondSeries, err)
+	secondSeries := mustSeriesByCID(t, store, library.ID, id.OneShotCID(second.ID))
+	if secondSeries.Name != series.Name || secondSeries.ID == series.ID {
+		t.Fatalf("same-name file was not kept as a distinct series: %+v", secondSeries)
 	}
 }
 
@@ -205,9 +225,9 @@ INSERT INTO books(
 	if _, err := store.SeriesByID(ctx, oldSeriesID); err != sql.ErrNoRows {
 		t.Fatalf("old series remains after conversion: %v", err)
 	}
-	newSeries, err := store.SeriesByID(ctx, id.OneShotSeries(library.ID, file.ID))
-	if err != nil || !newSeries.OneShot {
-		t.Fatalf("new one-shot series: %+v, %v", newSeries, err)
+	newSeries := mustSeriesByCID(t, store, library.ID, id.OneShotCID(file.ID))
+	if !newSeries.OneShot {
+		t.Fatalf("new one-shot series: %+v", newSeries)
 	}
 	book, err := store.BookByID(ctx, oldBookID)
 	if err != nil || book.SeriesID != newSeries.ID || !book.CreatedAt.Equal(now) || book.PageCount != 12 {
@@ -305,22 +325,23 @@ func TestMatchesOneshotsDirectoryAndStagesMixedCatalog(t *testing.T) {
 		}
 	}
 	scan()
+	mixedSeries := mustSeriesByCID(t, store, lib.ID, mixed.CID)
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO series_metadata(series_id,title,is_nsfw,updated_at)
-VALUES(?,'Old series title',1,?)`, id.Series(lib.ID, mixed.CID), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+VALUES(?,'Old series title',1,?)`, mixedSeries.ID, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	item.library.OneshotsDirectory = "_oneshots"
 	scan()
-	want := map[string]int{
-		id.Series(lib.ID, regular.CID):           2,
-		id.OneShotSeries(lib.ID, mixed.CID+"-1"): 1,
-		id.OneShotSeries(lib.ID, mixed.CID+"-2"): 1,
+	wantByCID := map[string]int{
+		regular.CID:                     2,
+		id.OneShotCID(mixed.CID + "-1"): 1,
+		id.OneShotCID(mixed.CID + "-2"): 1,
 	}
-	for seriesID, volumes := range want {
-		series, err := store.SeriesByIDAny(ctx, seriesID, true)
-		if err != nil || series.BooksCount != volumes || series.EffectiveOneShot() != (volumes == 1) {
-			t.Fatalf("mixed series = %+v, %v", series, err)
+	for cidVal, volumes := range wantByCID {
+		series := mustSeriesByCID(t, store, lib.ID, cidVal)
+		if series.BooksCount != volumes || series.EffectiveOneShot() != (volumes == 1) {
+			t.Fatalf("mixed series (%s) = %+v", cidVal, series)
 		}
 		meta, err := store.SeriesMetadataByID(ctx, series)
 		if err != nil || meta.IsNSFW != (volumes == 1) || meta.Title != series.Name {
@@ -623,5 +644,74 @@ BEGIN SELECT RAISE(ABORT,'fixture progress write failed'); END`); err != nil {
 	}
 	if stagedSeries != 0 || stagedBooks != 0 {
 		t.Fatalf("failed scan left %d staged series and %d staged books", stagedSeries, stagedBooks)
+	}
+}
+
+func TestScannerSaveScannedSeriesTxDuplicateCIDReusesStagedID(t *testing.T) {
+	ctx := t.Context()
+	store, _, _ := scannerTestStore(t, false)
+	library := scannerLocalLibrary(t, store, "dup-cid-lib", true)
+	manager := New(store, nil, nil)
+	defer manager.Close()
+
+	runID := "scan_dup_cid_test"
+	batchTime := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	now := database.FormatBatchMillis(batchTime)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at,started_at)
+VALUES(?,?,'running','manual',?,?)`, runID, library.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	item := job{runID: runID, library: library, batchTime: batchTime}
+	firstID := id.NewTSID()
+	secondID := id.NewTSID()
+	if firstID == secondID {
+		t.Fatalf("expected distinct freshly minted TSIDs, got %q", firstID)
+	}
+
+	// Stage the same (run_id, library_id, cid) twice with different freshly minted TSIDs.
+	if err := manager.saveScannedSeries(ctx, item, scannedSeries{
+		ID:           firstID,
+		CID:          "cid-dup",
+		Name:         "DupSeries",
+		RelativePath: "DupSeries",
+		ModifiedAt:   batchTime,
+		ParentCID:    "cid-dup",
+		Files: []oneonefive.File{
+			{ID: "f-dup-1", Name: "01.cbz", Size: 100, ModifiedAt: batchTime},
+		},
+	}); err != nil {
+		t.Fatalf("first saveScannedSeries: %v", err)
+	}
+	if err := manager.saveScannedSeries(ctx, item, scannedSeries{
+		ID:           secondID,
+		CID:          "cid-dup",
+		Name:         "DupSeries Updated",
+		RelativePath: "DupSeries",
+		ModifiedAt:   batchTime,
+		ParentCID:    "cid-dup",
+		Files: []oneonefive.File{
+			{ID: "f-dup-1", Name: "01.cbz", Size: 100, ModifiedAt: batchTime},
+			{ID: "f-dup-2", Name: "02.cbz", Size: 200, ModifiedAt: batchTime},
+		},
+	}); err != nil {
+		t.Fatalf("second saveScannedSeries: %v", err)
+	}
+
+	// CommitLibraryScan must succeed with zero FOREIGN KEY errors and attach both books to the surviving series.
+	if err := store.CommitLibraryScan(ctx, library.ID, runID); err != nil {
+		t.Fatalf("CommitLibraryScan after duplicate CID staging failed: %v", err)
+	}
+	seriesList, total, err := store.SeriesPage(ctx, database.SeriesQuery{LibraryIDs: []string{library.ID}, Size: 20})
+	if err != nil || total != 1 || len(seriesList) != 1 {
+		t.Fatalf("SeriesPage = total=%d len=%d err=%v, want 1", total, len(seriesList), err)
+	}
+	if seriesList[0].ID != firstID || seriesList[0].Name != "DupSeries Updated" {
+		t.Fatalf("committed series = %+v, want ID=%q Name=%q", seriesList[0], firstID, "DupSeries Updated")
+	}
+	books, bTotal, err := store.BooksPage(ctx, database.BookQuery{SeriesID: seriesList[0].ID, Size: 20})
+	if err != nil || bTotal != 2 || len(books) != 2 {
+		t.Fatalf("BooksPage = total=%d len=%d err=%v, want 2 books on surviving series", bTotal, len(books), err)
 	}
 }

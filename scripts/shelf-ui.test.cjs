@@ -2994,3 +2994,916 @@ test('infinite shelf backfills and appends contiguous pages after a change in co
   assert.deepEqual(pages.slice(-4), [[0, 35], [1, 35], [2, 35], [3, 35]]);
   assert.deepEqual(gridCards().map((card) => card.getAttribute('data-series-id')), Array.from({ length: 140 }, (_, i) => `s${i}`));
 });
+
+test('bookshelf #f-nsfw permission gating, comma-safe multi-value URL serialization, and exclude filter chips', async () => {
+  // 1. Unauthorized or showNsfw=false account must NOT render #f-nsfw
+  for (const auth of [
+    { authenticated: true, userId: 'u-no-perm', allowNsfw: false, showNsfw: false },
+    { authenticated: true, userId: 'u-hidden', allowNsfw: true, showNsfw: false },
+  ]) {
+    const h = createShelfHarness({
+      infinite: false,
+      userId: auth.userId,
+      apiHandler: async (url) => (url.startsWith('/api/v1/series?')
+        ? { content: [], totalElements: 0, totalPages: 0 }
+        : [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }]),
+    });
+    h.ctx.state.auth = auth;
+    await h.ctx.renderLibraries('');
+    assert.equal(h.doc.getElementById('f-nsfw'), null, `must hide #f-nsfw for ${auth.userId}`);
+  }
+
+  // 2. Authorized account with allowNsfw && showNsfw renders #f-nsfw, changes URL only without mutating state.auth.showNsfw
+  const seriesRequests = [];
+  const h = createShelfHarness({
+    infinite: false,
+    search: '?tag_all=Sci-Fi%2C%20Action&exclude_tag=%E6%81%8B%E7%88%B1&exclude_genre=%E6%81%90%E6%80%96&nsfw=exclude',
+    apiHandler: async (url) => {
+      if (url.startsWith('/api/v1/series?')) {
+        seriesRequests.push(url);
+        return { content: [{ id: 'SER0000000001', name: '作品 1' }], totalElements: 1, totalPages: 1 };
+      }
+      return [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }];
+    },
+  });
+  h.ctx.state.auth = { authenticated: true, userId: 'u-nsfw', allowNsfw: true, showNsfw: true };
+  await h.ctx.renderLibraries('');
+
+  const nsfwEl = h.doc.getElementById('f-nsfw');
+  assert.ok(nsfwEl, '#f-nsfw must render when allowNsfw && showNsfw');
+  const lastQuery = new URLSearchParams(seriesRequests.at(-1).split('?')[1]);
+  assert.deepEqual(lastQuery.getAll('tag_all'), ['Sci-Fi, Action'], 'comma inside tag must remain intact');
+  assert.deepEqual(lastQuery.getAll('exclude_tag'), ['恋爱']);
+  assert.deepEqual(lastQuery.getAll('exclude_genre'), ['恐怖']);
+  assert.equal(lastQuery.get('nsfw'), 'exclude');
+
+  const chipsHtml = h.doc.getElementById('f-active').innerHTML;
+  assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="nsfw"[^>]*>分级<strong>排除 NSFW<\/strong>/);
+  assert.match(chipsHtml, /data-filter-clear="tag_all" data-filter-value="Sci-Fi, Action"/);
+  assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="exclude_tag" data-filter-value="恋爱"/);
+  assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="exclude_genre" data-filter-value="恐怖"/);
+
+  nsfwEl.value = 'only';
+  nsfwEl.onchange();
+  assert.equal(h.ctx.state.auth.showNsfw, true, '#f-nsfw change must never mutate account showNsfw preference');
+  assert.match(h.navigated.at(-1), /[?&]nsfw=only\b/);
+  assert.match(h.navigated.at(-1), /tag_all=Sci-Fi%2C\+Action/);
+});
+
+test('createTaxonomyFilterPicker supports Top 20, 180ms debounced search, IME composition guard, and include/exclude mutual exclusion', async () => {
+  const modalAndShelfSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
+
+  function makeMiniNode(tagName = 'DIV') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classSet = new Set();
+    const children = [];
+    const node = {
+      tagName: tagName.toUpperCase(),
+      id: '',
+      value: '',
+      textContent: '',
+      isConnected: true,
+      style: {},
+      children,
+      _html: '',
+      classList: {
+        add(c) { classSet.add(c); },
+        remove(c) { classSet.delete(c); },
+        contains(c) { return classSet.has(c); },
+        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
+      },
+      get className() { return Array.from(classSet).join(' '); },
+      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!listeners.has(ev)) return;
+        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
+      },
+      appendChild(child) {
+        children.push(child);
+        return child;
+      },
+      remove() { this.isConnected = false; },
+      contains(target) { return target === this || children.includes(target); },
+      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
+      focus() {},
+      querySelector(sel) {
+        if (sel === '.tax-picker-search') return this._search || null;
+        if (sel === '.tax-picker-list') return this._list || null;
+        if (sel === '.tax-picker-meta') return this._meta || null;
+        if (sel === '.tax-picker-clear-btn') return this._clear || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button[data-tax-act]') return this._actButtons || [];
+        if (sel === '.tax-picker-item') return this._items || [];
+        return [];
+      },
+    };
+    Object.defineProperty(node, 'innerHTML', {
+      get() { return this._html; },
+      set(val) {
+        this._html = String(val || '');
+        if (this._html.includes('tax-picker-search')) {
+          this._search = makeMiniNode('INPUT');
+          this._list = makeMiniNode('DIV');
+          this._meta = makeMiniNode('SPAN');
+          this._clear = this._html.includes('tax-picker-clear-btn') ? makeMiniNode('BUTTON') : null;
+        }
+        this._actButtons = [];
+        for (const m of this._html.matchAll(/<button[^>]*class="([^"]*)"[^>]*data-tax-act="(include|exclude)"[^>]*data-tax-val="([^"]*)"/g)) {
+          const btn = makeMiniNode('BUTTON');
+          btn.className = m[1];
+          btn.setAttribute('data-tax-act', m[2]);
+          btn.setAttribute('data-tax-val', m[3]);
+          this._actButtons.push(btn);
+        }
+      },
+    });
+    return node;
+  }
+
+  const body = makeMiniNode('BODY');
+  const docListeners = new Map();
+  const doc = {
+    body,
+    documentElement: { clientWidth: 1280, clientHeight: 800 },
+    createElement: (tag) => makeMiniNode(tag),
+    getElementById: () => null,
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+    removeEventListener(ev, fn) {
+      if (!docListeners.has(ev)) return;
+      docListeners.set(ev, docListeners.get(ev).filter((f) => f !== fn));
+    },
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    Set, Map, Array, Number, String, Boolean, Math, setTimeout, clearTimeout,
+    state: {},
+    esc: (v) => String(v == null ? '' : v),
+  });
+  vm.runInContext(modalAndShelfSlice, ctx);
+
+  // 1. Pure mutual-exclusion toggle helper
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  let sel = ctx.toggleTaxonomySelection([], [], '科幻, 机甲', 'include');
+  assert.deepEqual(plain(sel), { include: ['科幻, 机甲'], exclude: [] });
+  sel = ctx.toggleTaxonomySelection(sel.include, sel.exclude, '科幻, 机甲', 'exclude');
+  assert.deepEqual(plain(sel), { include: [], exclude: ['科幻, 机甲'] }, 'switching to exclude must remove from include');
+  sel = ctx.toggleTaxonomySelection(sel.include, sel.exclude, '科幻, 机甲', 'exclude');
+  assert.deepEqual(plain(sel), { include: [], exclude: [] }, 'clicking active exclude toggles it back off');
+
+  // 2. Live picker with Top 20, IME composition guard, 180ms debounce, and exclude click
+  const fetchLog = [];
+  const changes = [];
+  const trigger = makeMiniNode('BUTTON');
+  ctx.createTaxonomyFilterPicker({
+    kind: 'tags',
+    label: '标签',
+    trigger,
+    include: ['热门'],
+    exclude: [],
+    isStillCurrent: () => true,
+    fetchStats: async (q) => {
+      fetchLog.push(q);
+      if (!q) {
+        return {
+          items: [{ name: '热门', count: 42 }, { name: '恋爱', count: 18 }],
+          totalUnique: 65,
+          truncated: true,
+        };
+      }
+      return {
+        items: [{ name: '冷門繁體', count: 2 }],
+        totalUnique: 65,
+        truncated: false,
+      };
+    },
+    onChange: (next) => changes.push(next),
+  });
+
+  trigger.onclick({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(fetchLog, ['']);
+  const panel = body.children[0];
+  assert.ok(panel);
+  assert.match(panel._meta.textContent, /热门前 2.*共 65 个标签/);
+
+  // IME composing input MUST NOT trigger debounced fetch
+  panel._search.value = 'lengmen';
+  panel._search.dispatch('compositionstart');
+  panel._search.dispatch('input', { isComposing: true });
+  await new Promise((r) => setTimeout(r, 220));
+  assert.deepEqual(fetchLog, [''], 'input during IME composition must not fire search');
+
+  // compositionend triggers 180ms debounced search
+  panel._search.value = '冷门繁体';
+  panel._search.dispatch('compositionend');
+  await new Promise((r) => setTimeout(r, 220));
+  assert.deepEqual(fetchLog, ['', '冷门繁体']);
+
+  // Click exclude button on the searched rare tag
+  const excBtn = panel._list._actButtons.find((b) => b.getAttribute('data-tax-act') === 'exclude' && b.getAttribute('data-tax-val') === '冷門繁體');
+  assert.ok(excBtn, 'rare tag row must render exclude button');
+  excBtn.onclick({ stopPropagation() {} });
+  assert.deepEqual(plain(changes.at(-1)), { include: ['热门'], exclude: ['冷門繁體'] });
+  assert.equal(panel.isConnected, false, 'selecting tag closes popover cleanly');
+});
+
+test('bindShelfLibraryContextMenu enforces admin-only desktop right-click/Shift+F10, 1A no-delete, touch ignore, and hide redirect', async () => {
+  const ctxSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
+  const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
+
+  function makeNode(tagName = 'DIV') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const node = {
+      tagName,
+      id: '',
+      style: {},
+      offsetWidth: 180,
+      offsetHeight: 220,
+      isConnected: true,
+      children,
+      _html: '',
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!listeners.has(ev)) return;
+        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
+      },
+      appendChild(c) { children.push(c); return c; },
+      remove() {
+        this.isConnected = false;
+        const idx = body.children.indexOf(this);
+        if (idx >= 0) body.children.splice(idx, 1);
+      },
+      contains(t) { return t === this; },
+      getBoundingClientRect() { return { left: 40, bottom: 90 }; },
+      focus() {},
+      closest(sel) {
+        if (sel === 'a.lib-pill[data-shelf-lib-id]' && this.getAttribute('data-shelf-lib-id')) return this;
+        return null;
+      },
+      querySelector(sel) {
+        if (sel === '.action-menu-item') return (this._menuBtns || [])[0] || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button[data-shelf-ctx-act]') return this._menuBtns || [];
+        return [];
+      },
+    };
+    Object.defineProperty(node, 'innerHTML', {
+      get() { return this._html; },
+      set(val) {
+        this._html = String(val || '');
+        this._menuBtns = [];
+        for (const m of this._html.matchAll(/<button[^>]*data-shelf-ctx-act="([^"]+)"[^>]*>([^<]*)<\/button>/g)) {
+          const btn = makeNode('BUTTON');
+          btn.setAttribute('data-shelf-ctx-act', m[1]);
+          btn.textContent = m[2];
+          this._menuBtns.push(btn);
+        }
+      },
+    });
+    return node;
+  }
+
+  const body = makeNode('BODY');
+  const doc = {
+    body,
+    documentElement: { clientWidth: 1280, clientHeight: 800 },
+    createElement: (tag) => makeNode(tag),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const apiCalls = [];
+  const navigated = [];
+  const mutated = [];
+  const toasts = [];
+  const ctx = vm.createContext({
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+    Set, Map, Array, Number, String, Boolean, Math, Object, JSON, Promise, encodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'admin-1', isAdmin: true }, libraries: [], taxonomies: { loaded: true } },
+    esc: (v) => String(v == null ? '' : v),
+    providerLabel: (p) => p,
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    navigate: (url) => navigated.push(url),
+    closeModal: () => {},
+    openModal: () => {},
+    confirmModal: async () => true,
+    api: async (url, opts = {}) => {
+      apiCalls.push({ url, method: opts.method || 'GET', body: opts.body });
+      return { ok: true };
+    },
+  });
+  vm.runInContext(ctxSlice + '\n' + controllerSlice, ctx);
+
+  const strip = makeNode('DIV');
+  const allPill = makeNode('A'); // no data-shelf-lib-id
+  const unionPill = makeNode('A');
+  unionPill.setAttribute('data-shelf-lib-id', 'LIB000000000U');
+  const localPill = makeNode('A');
+  localPill.setAttribute('data-shelf-lib-id', 'LIB000000000L');
+
+  ctx.bindShelfLibraryContextMenu({
+    stripEl: strip,
+    activeLibraryID: 'LIB000000000L',
+    libraries: [
+      { id: 'LIB000000000U', name: '联合主库', providerType: 'union', enabled: true },
+      { id: 'LIB000000000L', name: '本地书库', providerType: 'local', enabled: true },
+    ],
+    isStillCurrent: () => true,
+    onMutated: (info) => {
+      mutated.push(info);
+      if (info && info.hiddenLibraryId === 'LIB000000000L') navigated.push('/libraries');
+    },
+  });
+
+  // 1. Right-click on "全部书库" pill MUST NOT open menu
+  strip.dispatch('contextmenu', { target: allPill, clientX: 50, clientY: 50, preventDefault() {} });
+  assert.equal(body.children.length, 0, 'All Libraries pill must not open context menu');
+
+  // 2. Touch long-press MUST NOT open menu
+  strip.dispatch('pointerdown', { pointerType: 'touch' });
+  strip.dispatch('contextmenu', { target: localPill, pointerType: 'touch', clientX: 50, clientY: 50, preventDefault() {} });
+  assert.equal(body.children.length, 0, 'touch long-press must be ignored');
+
+  // 3. Desktop right-click on union pill opens menu with 6 items, union rebuild label, and ZERO delete item (1A)
+  strip.dispatch('pointerdown', { pointerType: 'mouse' });
+  strip.dispatch('contextmenu', { target: unionPill, pointerType: 'mouse', clientX: 120, clientY: 120, preventDefault() {} });
+  assert.equal(body.children.length, 1);
+  const unionMenu = body.children[0];
+  assert.deepEqual(
+    unionMenu._menuBtns.map((b) => b.getAttribute('data-shelf-ctx-act')),
+    ['sweep', 'scan', 'scrape', 'cover', 'edit', 'hide'],
+  );
+  assert.equal(unionMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').textContent, '重建联合书库');
+  assert.equal(/删除/.test(unionMenu.innerHTML), false, '1A forbids destructive Delete option in shelf context menu');
+
+  // Click scan on union pill -> POST union-refresh, stays on shelf (no /admin redirect!)
+  unionMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.at(-1).url, '/admin/api/libraries/LIB000000000U/union-refresh');
+  assert.equal(navigated.length, 0, 'must stay on bookshelf without navigating to /admin');
+
+  // 4. Shift+F10 on active local pill opens menu, hiding active library redirects to /libraries
+  strip.dispatch('keydown', { key: 'F10', shiftKey: true, target: localPill, preventDefault() {} });
+  assert.equal(body.children.length, 1);
+  const localMenu = body.children[0];
+  assert.equal(localMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').textContent, '扫描书库');
+  localMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'hide').onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.at(-1).url, '/admin/api/libraries/LIB000000000L');
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls.at(-1).body)), { enabled: false });
+  assert.deepEqual(navigated, ['/libraries'], 'hiding active library must navigate back to All Libraries');
+});
+
+test('bindBackdropDismiss prevents drag-out accidental close and Escape stack unwinds confirmModal -> popover -> openModal', async () => {
+  const modalSlice = extractSlice('  let modalScroll = null;', '  function confirmModal(');
+  const confirmSlice = extractSlice('  function confirmModal(', '  function xhrUploadFormData(');
+
+  function makeBackdropEl(id) {
+    const listeners = new Map();
+    return {
+      id,
+      innerHTML: '',
+      firstElementChild: null,
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch(ev, payload) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
+      },
+      contains() { return false; },
+    };
+  }
+
+  const docCapture = [];
+  const docBubble = [];
+  const elements = new Map();
+  const bodyClasses = new Set();
+  const makeRoot = (id) => {
+    const el = makeBackdropEl(id);
+    Object.defineProperty(el, 'innerHTML', {
+      get() { return this._html || ''; },
+      set(val) {
+        this._html = String(val || '');
+        this.firstElementChild = this._html ? { id: id === 'modal-root' ? 'modal-backdrop' : 'confirm-backdrop' } : null;
+        if (this._html) {
+          if (id === 'modal-root') {
+            elements.set('modal-backdrop', makeBackdropEl('modal-backdrop'));
+            elements.set('modal-close-btn', makeBackdropEl('modal-close-btn'));
+            elements.set('modal-body', makeBackdropEl('modal-body'));
+          } else {
+            elements.set('confirm-backdrop', makeBackdropEl('confirm-backdrop'));
+            elements.set('confirm-close-btn', makeBackdropEl('confirm-close-btn'));
+            elements.set('confirm-cancel-btn', makeBackdropEl('confirm-cancel-btn'));
+            elements.set('confirm-ok-btn', makeBackdropEl('confirm-ok-btn'));
+          }
+        } else if (id === 'modal-root') {
+          elements.delete('modal-backdrop');
+        } else {
+          elements.delete('confirm-backdrop');
+        }
+      },
+    });
+    elements.set(id, el);
+    return el;
+  };
+  makeRoot('modal-root');
+  makeRoot('confirm-root');
+
+  const doc = {
+    activeElement: null,
+    body: {
+      classList: { add: (c) => bodyClasses.add(c), remove: (c) => bodyClasses.delete(c) },
+      appendChild() {},
+    },
+    getElementById: (id) => elements.get(id) || null,
+    addEventListener(ev, fn, capture) {
+      if (ev !== 'keydown') return;
+      (capture ? docCapture : docBubble).push(fn);
+    },
+    removeEventListener(ev, fn, capture) {
+      if (ev !== 'keydown') return;
+      const arr = capture ? docCapture : docBubble;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+    dispatchEscape() {
+      let immediateStopped = false;
+      let stopped = false;
+      const ev = {
+        key: 'Escape',
+        preventDefault() {},
+        stopImmediatePropagation() { immediateStopped = true; stopped = true; },
+        stopPropagation() { stopped = true; },
+      };
+      for (const fn of docCapture.slice()) {
+        if (immediateStopped) break;
+        fn(ev);
+      }
+      if (!stopped) {
+        for (const fn of docBubble.slice()) {
+          if (immediateStopped) break;
+          fn(ev);
+        }
+      }
+    },
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { scrollX: 0, scrollY: 0, scrollTo() {} },
+    Promise, Boolean, String,
+    routeSeq: 1,
+    activeActionMenu: null,
+    state: { auth: { userId: 'u1' } },
+    esc: (v) => String(v == null ? '' : v),
+    focusIfDesktop: () => {},
+  });
+  vm.runInContext(modalSlice + '\n' + confirmSlice, ctx);
+
+  // 1. bindBackdropDismiss unit behavior
+  const bd = makeBackdropEl('test-backdrop');
+  const innerInput = { id: 'inner-input' };
+  let dismissCount = 0;
+  ctx.bindBackdropDismiss(bd, () => { dismissCount += 1; });
+
+  // Drag from inside input onto backdrop -> MUST NOT dismiss
+  bd.dispatch('pointerdown', { button: 0, target: innerInput });
+  bd.dispatch('mousedown', { button: 0, target: innerInput });
+  bd.dispatch('pointerup', { target: bd });
+  bd.dispatch('mouseup', { target: bd });
+  bd.dispatch('click', { target: bd });
+  assert.equal(dismissCount, 0, 'drag-select from inside dialog releasing on backdrop must NOT close');
+
+  // Press on backdrop, release inside dialog -> MUST NOT dismiss
+  bd.dispatch('pointerdown', { button: 0, target: bd });
+  bd.dispatch('pointerup', { target: innerInput });
+  bd.dispatch('click', { target: bd });
+  assert.equal(dismissCount, 0, 'press backdrop + release inside dialog must NOT close');
+
+  // Right-click on backdrop -> MUST NOT dismiss
+  bd.dispatch('pointerdown', { button: 2, target: bd });
+  bd.dispatch('pointerup', { target: bd });
+  bd.dispatch('click', { target: bd });
+  assert.equal(dismissCount, 0, 'right-click on backdrop must NOT close');
+
+  // Clean primary click on backdrop -> DOES dismiss
+  bd.dispatch('pointerdown', { button: 0, target: bd });
+  bd.dispatch('mousedown', { button: 0, target: bd });
+  bd.dispatch('pointerup', { target: bd });
+  bd.dispatch('mouseup', { target: bd });
+  bd.dispatch('click', { target: bd });
+  assert.equal(dismissCount, 1, 'clean primary click on backdrop must dismiss');
+
+  // 2. Escape stack: openModal + simulated mid-tier popover + confirmModal -> 3 Escapes unwind strictly top-down
+  ctx.openModal({ title: '底层弹窗', bodyHTML: '<input id="x">', anchored: true, stable: true });
+  assert.ok(elements.get('modal-backdrop'));
+
+  let popoverOpen = true;
+  const popoverKey = (ev) => {
+    if (ev.key !== 'Escape' || !popoverOpen) return;
+    if (doc.getElementById('confirm-backdrop')) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    popoverOpen = false;
+  };
+  doc.addEventListener('keydown', popoverKey, true);
+
+  const confirmPromise = ctx.confirmModal('确认操作？');
+  assert.ok(elements.get('confirm-backdrop'));
+
+  // 1st Escape closes ONLY confirmModal
+  doc.dispatchEscape();
+  assert.equal(await confirmPromise, false);
+  assert.equal(elements.get('confirm-backdrop'), undefined, '1st Escape closes confirmModal');
+  assert.equal(popoverOpen, true, '1st Escape must NOT close mid-tier popover');
+  assert.ok(elements.get('modal-backdrop'), '1st Escape must NOT close underlying openModal');
+
+  // 2nd Escape closes ONLY mid-tier popover
+  doc.dispatchEscape();
+  assert.equal(popoverOpen, false, '2nd Escape closes mid-tier popover');
+  assert.ok(elements.get('modal-backdrop'), '2nd Escape must NOT close underlying openModal');
+
+  // 3rd Escape closes underlying openModal
+  doc.dispatchEscape();
+  assert.equal(elements.get('modal-backdrop'), undefined, '3rd Escape closes underlying openModal');
+});
+
+test('partialResizeUpdate keeps #f-tag picker, publishers, and library pill context menu alive with fresh AbortSignal, while non-resize silent refresh closes open popovers', async () => {
+  const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
+  const apiLog = [];
+  let closeActionMenuCalls = 0;
+  let editModalOpened = 0;
+  const h = createShelfHarness({
+    search: '?page=3',
+    pageSize: 36,
+    infinite: false,
+    apiHandler: async (url, opts = {}) => {
+      apiLog.push({ url, aborted: Boolean(opts.signal && opts.signal.aborted), signal: opts.signal || null });
+      if (opts.signal && opts.signal.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (url === '/api/v1/libraries' || url === '/admin/api/libraries') {
+        return [{ id: 'lib1', name: '本地书库', providerType: 'local', enabled: true }];
+      }
+      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (url === '/admin/api/metadata/overview') return {};
+      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (url === '/api/v1/publishers') return ['讲谈社'];
+      if (url.startsWith('/admin/api/bookshelf/tags')) {
+        return { items: [{ name: '科幻', count: 12 }], totalUnique: 1, truncated: false };
+      }
+      if (url.startsWith('/api/v1/series?')) {
+        const params = new URLSearchParams(url.split('?')[1]);
+        const size = Number(params.get('size')) || 36;
+        const page = Number(params.get('page')) || 0;
+        const content = Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' }));
+        return { content, totalElements: 260, totalPages: Math.ceil(260 / size) };
+      }
+      return { ok: true };
+    },
+  });
+
+  function makeMiniNode(tagName = 'DIV') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classSet = new Set();
+    const children = [];
+    const node = {
+      tagName: tagName.toUpperCase(),
+      id: '',
+      value: '',
+      textContent: '',
+      isConnected: true,
+      style: {},
+      offsetWidth: 180,
+      offsetHeight: 220,
+      children,
+      _html: '',
+      classList: {
+        add(c) { classSet.add(c); },
+        remove(c) { classSet.delete(c); },
+        contains(c) { return classSet.has(c); },
+        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
+      },
+      get className() { return Array.from(classSet).join(' '); },
+      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!listeners.has(ev)) return;
+        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
+      },
+      appendChild(child) { children.push(child); return child; },
+      remove() {
+        this.isConnected = false;
+        const idx = body.children.indexOf(this);
+        if (idx >= 0) body.children.splice(idx, 1);
+      },
+      contains(target) { return target === this || children.includes(target); },
+      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
+      focus() {},
+      closest(sel) {
+        if (sel === 'a.lib-pill[data-shelf-lib-id]' && this.getAttribute('data-shelf-lib-id')) return this;
+        return null;
+      },
+      querySelector(sel) {
+        if (sel === '.tax-picker-search') return this._search || null;
+        if (sel === '.tax-picker-list') return this._list || null;
+        if (sel === '.tax-picker-meta') return this._meta || null;
+        if (sel === '.tax-picker-clear-btn') return this._clear || null;
+        if (sel === '.action-menu-item') return (this._menuBtns || [])[0] || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'button[data-tax-act]') return this._actButtons || [];
+        if (sel === '.tax-picker-item') return this._items || [];
+        if (sel === 'button[data-shelf-ctx-act]') return this._menuBtns || [];
+        return [];
+      },
+    };
+    Object.defineProperty(node, 'innerHTML', {
+      get() { return this._html; },
+      set(val) {
+        this._html = String(val || '');
+        if (this._html.includes('tax-picker-search')) {
+          this._search = makeMiniNode('INPUT');
+          this._list = makeMiniNode('DIV');
+          this._meta = makeMiniNode('SPAN');
+          this._clear = this._html.includes('tax-picker-clear-btn') ? makeMiniNode('BUTTON') : null;
+        }
+        this._actButtons = [];
+        for (const m of this._html.matchAll(/<button[^>]*class="([^"]*)"[^>]*data-tax-act="(include|exclude)"[^>]*data-tax-val="([^"]*)"/g)) {
+          const btn = makeMiniNode('BUTTON');
+          btn.className = m[1];
+          btn.setAttribute('data-tax-act', m[2]);
+          btn.setAttribute('data-tax-val', m[3]);
+          this._actButtons.push(btn);
+        }
+        this._menuBtns = [];
+        for (const m of this._html.matchAll(/<button[^>]*data-shelf-ctx-act="([^"]+)"[^>]*>([^<]*)<\/button>/g)) {
+          const btn = makeMiniNode('BUTTON');
+          btn.setAttribute('data-shelf-ctx-act', m[1]);
+          btn.textContent = m[2];
+          this._menuBtns.push(btn);
+        }
+      },
+    });
+    return node;
+  }
+
+  const body = makeMiniNode('BODY');
+  const libStrip = makeMiniNode('DIV');
+  const libPill = makeMiniNode('A');
+  libPill.setAttribute('data-shelf-lib-id', 'lib1');
+  h.doc.body = body;
+  h.doc.createElement = (tag) => makeMiniNode(tag);
+  h.doc.addEventListener = () => {};
+  h.doc.removeEventListener = () => {};
+  h.ctx.closeActionMenu = () => { closeActionMenuCalls += 1; };
+  h.ctx.toast = () => {};
+  h.ctx.openModal = () => { editModalOpened += 1; };
+  h.ctx.closeModal = () => {};
+  h.ctx.confirmModal = async () => true;
+  vm.runInContext(controllerSlice, h.ctx);
+
+  // Patch page-content.querySelector to return our libStrip on full shelf render.
+  const origRenderShell = h.ctx.renderShell;
+  h.ctx.renderShell = (...args) => {
+    origRenderShell(...args);
+    const pc = h.doc.getElementById('page-content');
+    const origQS = pc.querySelector.bind(pc);
+    pc.querySelector = (sel) => (sel === '.lib-strip' ? libStrip : origQS(sel));
+  };
+
+  h.doc.getElementById('page-content').clientWidth = 1286;
+  h.win.innerWidth = 1350;
+  await h.ctx.renderLibraries('lib1');
+  const firstAbort = h.ctx.state.shelfAbort;
+  const firstView = h.ctx.state.shelfView;
+  assert.ok(firstAbort && !firstAbort.signal.aborted);
+
+  // Trigger partialResizeUpdate (changes column count -> page=3 replaced to page=2, replaces shelfAbort & shelfView)
+  h.doc.getElementById('page-content').clientWidth = 1140;
+  await h.ctx.renderLibraries('lib1', { silent: true, resize: true });
+  assert.equal(firstAbort.signal.aborted, true, 'resize refresh must abort previous shelfAbort');
+  assert.notEqual(h.ctx.state.shelfView, firstView, 'resize refresh must create new shelfView');
+  assert.equal(h.ctx.state.shelfAbort.signal.aborted, false, 'current shelfAbort must stay live');
+
+  // 1. #f-tag picker still works after partialResizeUpdate + ?page replaceState, using fresh non-aborted AbortSignal
+  const tagTrigger = h.doc.getElementById('f-tag');
+  tagTrigger.onclick({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  const tagFetch = apiLog.filter((entry) => entry.url.startsWith('/admin/api/bookshelf/tags')).at(-1);
+  assert.ok(tagFetch, '#f-tag must fetch taxonomy stats after partialResizeUpdate');
+  assert.equal(tagFetch.aborted, false, '#f-tag must use live state.shelfAbort.signal rather than aborted first-render signal');
+  assert.equal(tagFetch.signal, h.ctx.state.shelfAbort.signal);
+  assert.equal(body.children.length, 1, 'tag popover must mount on document.body');
+  assert.match(body.children[0]._list.innerHTML, /data-tax-name="科幻"/, 'tag popover must render items instead of stalling on stale renderedView');
+
+  // 2. Expanding advanced filters after partialResizeUpdate loads publishers with live signal
+  const advPanel = h.doc.getElementById('filter-advanced-panel');
+  advPanel.hidden = true;
+  h.doc.getElementById('f-adv-toggle').onclick();
+  await new Promise((r) => setImmediate(r));
+  const pubFetch = apiLog.filter((entry) => entry.url === '/api/v1/publishers').at(-1);
+  assert.ok(pubFetch && pubFetch.aborted === false, 'loadPublishers must use fresh AbortSignal after partialResizeUpdate');
+  assert.match(h.doc.getElementById('f-pub').innerHTML, /讲谈社/, '#f-pub must populate after partialResizeUpdate');
+
+  // 3. Admin right-click context menu on library pill still executes async edit flow after partialResizeUpdate
+  libStrip.dispatch('contextmenu', { target: libPill, pointerType: 'mouse', clientX: 80, clientY: 90, preventDefault() {} });
+  const ctxMenu = body.children.find((el) => el.id === 'shelf-lib-context-menu');
+  assert.ok(ctxMenu, 'right-click on library pill must open context menu after partialResizeUpdate');
+  ctxMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'edit').onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(editModalOpened, 1, 'async edit action must pass isToolbarCurrent and open edit modal after partialResizeUpdate');
+
+  // 4. Non-resize silent:true full refresh automatically closes any open shelf popover & action menu before replacing content.innerHTML
+  tagTrigger.onclick({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  const openPopover = body.children.find((el) => el.getAttribute('data-tax-picker') === 'tags');
+  assert.ok(openPopover && openPopover.isConnected, 'popover must be open before silent full refresh');
+  const prevCloseActionMenuCalls = closeActionMenuCalls;
+  await h.ctx.renderLibraries('lib1', { silent: true });
+  assert.equal(openPopover.isConnected, false, 'non-resize silent refresh must close and remove open popover');
+  assert.equal(body.children.length, 0, 'no orphan popover may remain on document.body after silent full refresh');
+  assert.ok(closeActionMenuCalls > prevCloseActionMenuCalls, 'non-resize silent refresh must also call closeActionMenu(false)');
+});
+
+test('createTaxonomyFilterPicker increments fetchSeq during 180ms debounce and compositionstart to drop late stale responses', async () => {
+  const modalAndShelfSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
+
+  function makeMiniNode(tagName = 'DIV') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classSet = new Set();
+    const children = [];
+    const node = {
+      tagName: tagName.toUpperCase(),
+      id: '',
+      value: '',
+      textContent: '',
+      isConnected: true,
+      style: {},
+      children,
+      _html: '',
+      classList: {
+        add(c) { classSet.add(c); },
+        remove(c) { classSet.delete(c); },
+        contains(c) { return classSet.has(c); },
+        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
+      },
+      get className() { return Array.from(classSet).join(' '); },
+      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        if (!listeners.has(ev)) return;
+        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
+      },
+      dispatch(ev, payload = {}) {
+        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
+      },
+      appendChild(child) { children.push(child); return child; },
+      remove() { this.isConnected = false; },
+      contains(target) { return target === this || children.includes(target); },
+      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
+      focus() {},
+      querySelector(sel) {
+        if (sel === '.tax-picker-search') return this._search || null;
+        if (sel === '.tax-picker-list') return this._list || null;
+        if (sel === '.tax-picker-meta') return this._meta || null;
+        if (sel === '.tax-picker-clear-btn') return this._clear || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    Object.defineProperty(node, 'innerHTML', {
+      get() { return this._html; },
+      set(val) {
+        this._html = String(val || '');
+        if (this._html.includes('tax-picker-search')) {
+          this._search = makeMiniNode('INPUT');
+          this._list = makeMiniNode('DIV');
+          this._meta = makeMiniNode('SPAN');
+          this._clear = null;
+        }
+      },
+    });
+    return node;
+  }
+
+  const body = makeMiniNode('BODY');
+  const doc = {
+    body,
+    documentElement: { clientWidth: 1280, clientHeight: 800 },
+    createElement: (tag) => makeMiniNode(tag),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    Set, Map, Array, Number, String, Boolean, Math, setTimeout, clearTimeout,
+    state: {},
+    esc: (v) => String(v == null ? '' : v),
+  });
+  vm.runInContext(modalAndShelfSlice, ctx);
+
+  const pendingFetches = [];
+  const trigger = makeMiniNode('BUTTON');
+  ctx.createTaxonomyFilterPicker({
+    kind: 'tags',
+    label: '标签',
+    trigger,
+    include: [],
+    exclude: [],
+    isStillCurrent: () => true,
+    fetchStats: (q) => new Promise((resolve) => {
+      pendingFetches.push({ q, resolve });
+    }),
+    onChange: () => {},
+  });
+
+  // 1. Open starts initial Top-20 fetch (seq=1), still in flight
+  trigger.onclick({ preventDefault() {} });
+  assert.equal(pendingFetches.length, 1);
+  assert.equal(pendingFetches[0].q, '');
+  const panel = body.children[0];
+
+  // 2. User starts typing 'abc' -> scheduleSearch increments fetchSeq immediately (seq=2) during 180ms debounce window
+  panel._search.value = 'abc';
+  panel._search.dispatch('input', { isComposing: false });
+
+  // Stale initial Top-20 response lands inside the 180ms debounce window -> MUST be dropped
+  pendingFetches[0].resolve({ items: [{ name: '旧热门标签', count: 99 }], totalUnique: 99, truncated: true });
+  await new Promise((r) => setImmediate(r));
+  assert.doesNotMatch(panel._list.innerHTML, /旧热门标签/, 'stale response arriving inside 180ms debounce window must be dropped');
+
+  // 3. Let 180ms debounce fire fetch for 'abc' (seq=3), then start IME composition -> fetchSeq increments (seq=4)
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(pendingFetches.length, 2);
+  assert.equal(pendingFetches[1].q, 'abc');
+  panel._search.dispatch('compositionstart');
+
+  // Stale 'abc' response arrives during IME composition -> MUST be dropped
+  pendingFetches[1].resolve({ items: [{ name: '中间态标签', count: 10 }], totalUnique: 99, truncated: false });
+  await new Promise((r) => setImmediate(r));
+  assert.doesNotMatch(panel._list.innerHTML, /中间态标签/, 'in-flight response arriving after compositionstart must be dropped');
+
+  // 4. IME composition finishes with '最终标签' -> renders cleanly
+  panel._search.value = '最终标签';
+  panel._search.dispatch('compositionend');
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(pendingFetches.length, 3);
+  assert.equal(pendingFetches[2].q, '最终标签');
+  pendingFetches[2].resolve({ items: [{ name: '最终标签', count: 5 }], totalUnique: 99, truncated: false });
+  await new Promise((r) => setImmediate(r));
+  assert.match(panel._list.innerHTML, /data-tax-name="最终标签"/);
+});

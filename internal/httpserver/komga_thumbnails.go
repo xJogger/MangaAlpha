@@ -130,18 +130,32 @@ func (s *Server) serveKomgaSeriesThumb(w http.ResponseWriter, r *http.Request, s
 
 func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	id := chi.URLParam(r, "seriesID")
+	rawID := chi.URLParam(r, "seriesID")
+	// Resolve external 13-char TSID to internal series.id before hitting on-disk
+	// thumbnail caches so legacy libraries keep 100% cache compatibility. INVARIANT(§2.8)
+	internalID, rErr := s.store.ResolveSeriesID(r.Context(), rawID)
+	if writeThumbnailCanceled(w, r, rErr) {
+		return
+	}
+	if errors.Is(rErr, sql.ErrNoRows) {
+		writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Series not found.")
+		return
+	}
+	if rErr != nil {
+		s.writeDBError(w, r, rErr)
+		return
+	}
 	var data thumbnail.Data
 	var ok bool
 	var err error
 	if s.thumbs == nil {
-		_, err = s.store.SeriesByID(r.Context(), id)
+		_, err = s.store.SeriesByID(r.Context(), internalID)
 	} else {
 		thumbCtx := thumbnail.WithThumbnailBudgetStart(
 			thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1"),
 			time.Now(),
 		)
-		data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, id)
+		data, ok, err = s.thumbs.GetForThumbnail(thumbCtx, internalID)
 	}
 	if writeThumbnailCanceled(w, r, err) {
 		return
@@ -162,9 +176,23 @@ func (s *Server) komgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	id := chi.URLParam(r, "bookID")
+	rawID := chi.URLParam(r, "bookID")
+	// Resolve external 13-char TSID to internal book.id before hitting on-disk
+	// thumbnail caches so legacy libraries keep 100% cache compatibility. INVARIANT(§2.8)
+	internalID, rErr := s.store.ResolveBookID(r.Context(), rawID)
+	if writeThumbnailCanceled(w, r, rErr) {
+		return
+	}
+	if errors.Is(rErr, sql.ErrNoRows) {
+		writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
+		return
+	}
+	if rErr != nil {
+		s.writeDBError(w, r, rErr)
+		return
+	}
 	if s.thumbs == nil {
-		if _, err := s.store.BookByID(r.Context(), id); err != nil {
+		if _, err := s.store.BookByID(r.Context(), internalID); err != nil {
 			if writeThumbnailCanceled(w, r, err) {
 				return
 			}
@@ -182,7 +210,7 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		thumbnail.WithThumbnailDefer(r.Context(), r.URL.Query().Get("defer") == "1"),
 		time.Now(),
 	)
-	data, ok, err := s.thumbs.GetBookCoverForThumbnail(thumbCtx, id)
+	data, ok, err := s.thumbs.GetBookCoverForThumbnail(thumbCtx, internalID)
 	if writeThumbnailCanceled(w, r, err) {
 		return
 	}
@@ -192,7 +220,7 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	// Zero-unpack fallback to the owning series' cached/metadata cover sharing the same thumbCtx budget.
 	if !ok && err == nil {
-		book, bErr := s.store.BookByID(r.Context(), id)
+		book, bErr := s.store.BookByID(r.Context(), internalID)
 		if writeThumbnailCanceled(w, r, bErr) {
 			return
 		}

@@ -470,6 +470,12 @@ class KomgaBridgeImpl {
 
     private bookKeyToChapterId = new Map<string, number>();
 
+    private chaptersByMangaOrder = new Map<number, Map<number, ChapterRecord>>();
+
+    private seriesIdAliases = new Map<string, string>();
+
+    private bookIdAliases = new Map<string, string>();
+
     private progressWrites = new Map<string, ProgressWrite>();
 
     private progressWriter = '';
@@ -531,8 +537,6 @@ class KomgaBridgeImpl {
 
     private userContextPromise: Promise<string> | null = null;
 
-    private seriesMapLoadedForUser: string | null = null;
-
     private passwordPromptHandler: ArchivePasswordPromptHandler | null = null;
 
     private inFlightBookPrompts = new Map<string, Promise<boolean>>();
@@ -582,10 +586,6 @@ class KomgaBridgeImpl {
         );
     }
 
-    private seriesMapKey(): string {
-        return this.currentUserId ? `${LEGACY_SERIES_MAP_KEY}:u:${this.currentUserId}` : '';
-    }
-
     private globalMetaKey(): string {
         return this.currentUserId ? `${LEGACY_GLOBAL_META_KEY}:u:${this.currentUserId}` : '';
     }
@@ -623,33 +623,28 @@ class KomgaBridgeImpl {
 
     private hashDepth = 0;
 
-    private loadSeriesMapForCurrentUser(): void {
-        const uid = this.currentUserId;
-        if (!uid) return;
-        if (this.seriesMapLoadedForUser === uid) return;
-        this.seriesMapLoadedForUser = uid;
-        this.seriesToMangaId.clear();
-        this.mangaIdToSeries.clear();
-        this.nextMangaId = 1;
-        const saved = readJSONStorageWithLegacy<Record<string, number>>(
-            this.seriesMapKey(),
-            this.isPrimaryAdmin() ? LEGACY_SERIES_MAP_KEY : null,
-            {},
-        );
-        Object.entries(saved).forEach(([sid, mid]) => {
-            if (typeof mid === 'number' && mid > 0) {
-                this.seriesToMangaId.set(sid, mid);
-                this.mangaIdToSeries.set(mid, sid);
-                if (mid >= this.nextMangaId) {
-                    this.nextMangaId = mid + 1;
+    private cleanupLegacySeriesMapStorage(): void {
+        try {
+            if (typeof localStorage === 'undefined' || typeof localStorage.removeItem !== 'function') return;
+            localStorage.removeItem(LEGACY_SERIES_MAP_KEY);
+            if (typeof localStorage.key === 'function' && typeof localStorage.length === 'number') {
+                const prefix = `${LEGACY_SERIES_MAP_KEY}:`;
+                const staleKeys: string[] = [];
+                for (let i = 0; i < localStorage.length; i += 1) {
+                    const key = localStorage.key(i);
+                    if (key && key.startsWith(prefix)) staleKeys.push(key);
+                }
+                for (const key of staleKeys) {
+                    localStorage.removeItem(key);
                 }
             }
-        });
+        } catch {
+            // Storage may be unavailable in restricted contexts.
+        }
     }
 
     private async ensureUserContext(): Promise<string> {
         if (this.currentUserId) {
-            this.loadSeriesMapForCurrentUser();
             return this.currentUserId;
         }
         if (!this.userContextPromise) {
@@ -661,7 +656,6 @@ class KomgaBridgeImpl {
                         return '';
                     }
                     this.currentUserId = uid;
-                    this.loadSeriesMapForCurrentUser();
                     if (!this.incognito) {
                         this.loadProgressWriter();
                         this.progressReplay = this.replayStoredProgress();
@@ -1252,6 +1246,7 @@ class KomgaBridgeImpl {
     }
 
     constructor() {
+        this.cleanupLegacySeriesMapStorage();
         this.captureEntryOrigin();
         try {
             const depth = window.history?.state?.__fk115HashDepth;
@@ -1306,22 +1301,62 @@ class KomgaBridgeImpl {
         });
     }
 
+    // Transient in-memory seriesId <-> mangaId map only; never persist fk115_reader_series_map_v2 to localStorage. INVARIANT(§6.6)
     private getOrCreateMangaId(seriesId: string): number {
-        this.loadSeriesMapForCurrentUser();
         const existing = this.seriesToMangaId.get(seriesId);
         if (existing !== undefined) return existing;
         const assigned = this.nextMangaId++;
         this.seriesToMangaId.set(seriesId, assigned);
         this.mangaIdToSeries.set(assigned, seriesId);
-        const mapKey = this.seriesMapKey();
-        if (mapKey) {
-            const obj: Record<string, number> = {};
-            this.seriesToMangaId.forEach((v, k) => {
-                obj[k] = v;
-            });
-            writeJSONStorage(mapKey, obj);
-        }
         return assigned;
+    }
+
+    private canonicalizeSeriesId(seriesId: string): string {
+        return this.seriesIdAliases.get(seriesId) ?? seriesId;
+    }
+
+    private canonicalizeBookId(bookId: string): string {
+        return this.bookIdAliases.get(bookId) ?? bookId;
+    }
+
+    public resolveMemoryIds(seriesId: string, bookId: string): { mangaId: number; chapterSourceOrder: number } | null {
+        if (!seriesId || !bookId) return null;
+        const canonicalSeriesId = this.canonicalizeSeriesId(seriesId);
+        const canonicalBookId = this.canonicalizeBookId(bookId);
+        const chapterId = this.bookKeyToChapterId.get(`${canonicalSeriesId}::${canonicalBookId}`);
+        if (chapterId === undefined) return null;
+        const chapter = this.chaptersById.get(chapterId);
+        if (!chapter) return null;
+        return {
+            mangaId: chapter.mangaId,
+            chapterSourceOrder: chapter.sourceOrder,
+        };
+    }
+
+    public resolveCanonicalRoute(seriesId: string, bookId: string): { seriesId: string; bookId: string } | null {
+        if (!seriesId || !bookId) return null;
+        const canonicalSeriesId = this.canonicalizeSeriesId(seriesId);
+        const canonicalBookId = this.canonicalizeBookId(bookId);
+        const chapterId = this.bookKeyToChapterId.get(`${canonicalSeriesId}::${canonicalBookId}`);
+        if (chapterId === undefined) return null;
+        const chapter = this.chaptersById.get(chapterId);
+        if (!chapter) return null;
+        const bundle = this.bundles.get(chapter.mangaId);
+        if (!bundle || !bundle.chaptersDesc.some((c) => c.bookId === chapter.bookId)) return null;
+        return {
+            seriesId: chapter.seriesId,
+            bookId: chapter.bookId,
+        };
+    }
+
+    public resolveBookRoute(mangaId: number, chapterSourceOrder: number): { seriesId: string; bookId: string } | null {
+        if (!Number.isSafeInteger(mangaId) || !Number.isSafeInteger(chapterSourceOrder)) return null;
+        const chapter = this.chaptersByMangaOrder.get(mangaId)?.get(chapterSourceOrder);
+        if (!chapter) return null;
+        return {
+            seriesId: chapter.seriesId,
+            bookId: chapter.bookId,
+        };
     }
 
     public getSeriesIdForManga(mangaId: number): string | undefined {
@@ -1494,6 +1529,11 @@ class KomgaBridgeImpl {
             const mergedDesc = [...synthesized.chaptersDesc, ...bundle.chaptersDesc]
                 .sort((a, b) => b.sourceOrder - a.sourceOrder);
             const merged: SeriesBundle = { ...bundle, chaptersDesc: mergedDesc };
+            const orderMap = new Map<number, ChapterRecord>();
+            for (const rec of mergedDesc) {
+                orderMap.set(rec.sourceOrder, rec);
+            }
+            this.chaptersByMangaOrder.set(bundle.mangaId, orderMap);
             this.bundles.set(bundle.mangaId, merged);
             this.onChapterListRefreshed?.(merged.mangaId, this.buildChaptersGql(merged));
             const added = merged.chaptersDesc.find((c) => c.bookId === nextBook!.id);
@@ -1724,7 +1764,7 @@ class KomgaBridgeImpl {
         bookId: string,
         pageOneBased?: number,
         incognito = false,
-    ): Promise<{ mangaId: number; sourceOrder: number }> {
+    ): Promise<{ mangaId: number; sourceOrder: number; canonicalSeriesId: string; canonicalBookId: string }> {
         if (incognito && !this.incognito) {
             this.flushAllProgress();
             this.incognito = true;
@@ -1738,6 +1778,12 @@ class KomgaBridgeImpl {
             this.observeResponseClock(resp);
             const headerDir = normalizeReadingDirectionHint(resp.headers.get('X-FK115-Reading-Direction'));
             const dto = await resp.json() as KomgaBookDTO;
+            if (dto.id && dto.id !== bookId) {
+                this.bookIdAliases.set(bookId, dto.id);
+            }
+            if (dto.seriesId && dto.seriesId !== seriesId) {
+                this.seriesIdAliases.set(seriesId, dto.seriesId);
+            }
             this.recordBookReadingDirectionHint(dto.id || bookId, dto.readingDirectionHint || headerDir);
             this.recordBookServerBaseline(dto, resp);
             this.reconcileLocalPendingProgressWithBook(dto, resp);
@@ -1756,20 +1802,51 @@ class KomgaBridgeImpl {
         const [series, initialBook] = await Promise.all([
             seriesRequest, bookRequest, settings, this.lowBandwidthInitPromise,
         ]);
-        if (this.identityMismatch || initialBook.seriesId !== seriesId) {
+        const canonicalSeriesId = series?.id || seriesId;
+        const initialCanonicalBookId = initialBook?.id || bookId;
+        // Validate against canonical response IDs so legacy/lowercase entry URLs resolve seamlessly. INVARIANT(§6.6)
+        if (this.identityMismatch || !canonicalSeriesId || !initialCanonicalBookId || initialBook.seriesId !== canonicalSeriesId) {
             throw new Error('未找到该系列下的漫画卷');
         }
         await this.progressReplay;
-        const resolvedBook = this.replayedBooks.has(initialBook.id)
-            ? await komgaFetch<KomgaBookDTO>(bookPath, { headers: this.userBoundHeaders() }, undefined, (resp) => this.observeResponseClock(resp))
+        const canonicalBookPath = `/api/v1/books/${encodeURIComponent(initialCanonicalBookId)}`;
+        const resolvedBook = (this.replayedBooks.has(initialCanonicalBookId) || this.replayedBooks.has(bookId))
+            ? await komgaFetch<KomgaBookDTO>(
+                canonicalBookPath,
+                { headers: { ...this.userBoundHeaders(), 'X-FK115-Reader-Boot': '1' } },
+                undefined,
+                (resp) => this.observeResponseClock(resp),
+            )
             : initialBook;
-        const mangaId = this.getOrCreateMangaId(seriesId);
-        const order = Math.max(1, resolvedBook.readerSourceOrder ?? 1);
+        const canonicalBookId = resolvedBook?.id || initialCanonicalBookId;
+        if (canonicalSeriesId !== seriesId) {
+            this.seriesIdAliases.set(seriesId, canonicalSeriesId);
+        }
+        if (canonicalBookId !== bookId) {
+            this.bookIdAliases.set(bookId, canonicalBookId);
+            if (this.entryPages.get(bookId) === pages) {
+                this.entryPages.delete(bookId);
+            }
+            this.entryPages.set(canonicalBookId, pages);
+            if (this.warmPage && this.warmPage.bookId === bookId) {
+                this.warmPage.bookId = canonicalBookId;
+                this.warmPage.pathname = `/api/v1/books/${encodeURIComponent(canonicalBookId)}/pages/${this.warmPage.page}`;
+            }
+            const legacyHint = this.bookReadingDirectionHints.get(bookId);
+            if (legacyHint) {
+                this.recordBookReadingDirectionHint(canonicalBookId, legacyHint);
+            }
+        }
+        const mangaId = this.getOrCreateMangaId(canonicalSeriesId);
+        const resolvedOrder = typeof resolvedBook.readerSourceOrder === 'number' && resolvedBook.readerSourceOrder >= 1
+            ? resolvedBook.readerSourceOrder
+            : initialBook.readerSourceOrder;
+        const order = Math.max(1, resolvedOrder ?? 1);
         const bundle = this.buildSeriesBundle(series, [resolvedBook], order);
-        const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === bookId)!;
-        const bookChanged = this.activeBookId !== bookId;
-        this.activeSeriesId = seriesId;
-        this.activeBookId = bookId;
+        const found = bundle.chaptersDesc.find((chapter) => chapter.bookId === canonicalBookId)!;
+        const bookChanged = this.activeBookId !== canonicalBookId;
+        this.activeSeriesId = canonicalSeriesId;
+        this.activeBookId = canonicalBookId;
         this.activeChapterId = found.chapterId;
         if (bookChanged && this.lowBandwidthSession.size > 0) {
             this.lowBandwidthListeners.forEach((listener) => listener());
@@ -1782,7 +1859,12 @@ class KomgaBridgeImpl {
         if ((series.booksCount ?? 2) > 1) {
             void this.prefetchAdjacentAndChapters(bundle, resolvedBook, order, pages, user);
         }
-        return { mangaId, sourceOrder: found.sourceOrder };
+        return {
+            mangaId,
+            sourceOrder: found.sourceOrder,
+            canonicalSeriesId,
+            canonicalBookId,
+        };
     }
 
     private async prefetchAdjacentAndChapters(
@@ -1993,7 +2075,9 @@ class KomgaBridgeImpl {
             const resolvedDownloadUrl = typeof b.fileDownloadUrl === 'string' ? b.fileDownloadUrl.trim() : '';
             const pendingLocal = this.reconcileLocalPendingProgressWithBook(b);
             if (existing) {
-                existing.chapterNumber = firstOrder + idx;
+                const nextOrder = firstOrder + idx;
+                existing.sourceOrder = nextOrder;
+                existing.chapterNumber = nextOrder;
                 if (resolvedLayout && (existing.epubLayout === '' || existing.epubLayout === 'unknown')) {
                     existing.epubLayout = resolvedLayout;
                 }
@@ -2056,6 +2140,16 @@ class KomgaBridgeImpl {
             series,
             chaptersDesc,
         };
+        let orderMap = this.chaptersByMangaOrder.get(mangaId);
+        if (!orderMap) {
+            orderMap = new Map<number, ChapterRecord>();
+            this.chaptersByMangaOrder.set(mangaId, orderMap);
+        } else {
+            orderMap.clear();
+        }
+        for (const rec of chaptersAsc) {
+            orderMap.set(rec.sourceOrder, rec);
+        }
         this.bundles.set(mangaId, bundle);
         return bundle;
     }
@@ -2335,19 +2429,24 @@ class KomgaBridgeImpl {
         if (this.incognito || this.identityMismatch || !this.currentUserId) return;
         const writerId = (entry.writerId || this.getProgressWriterId()).toLowerCase();
         if (!/^[a-f0-9]{32}$/.test(writerId)) return;
-        const chapter = this.findChapterByBookId(bookId);
+        const canonicalBookId = this.canonicalizeBookId(bookId);
+        const chapter = this.findChapterByBookId(canonicalBookId);
         const map = this.readLocalPendingProgressMap(this.currentUserId);
-        const existing = map[bookId];
+        const existing = map[canonicalBookId] ?? (canonicalBookId !== bookId ? map[bookId] : undefined);
         if (existing && existing.writerId === writerId && existing.sequence > entry.sequence) {
             return;
         }
-        const seriesId = chapter?.seriesId || (bookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
+        const rawSeriesId = chapter?.seriesId || (canonicalBookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
+        const canonicalSeriesId = this.canonicalizeSeriesId(rawSeriesId);
         const totalPages = chapter?.pageCount || existing?.totalPages || 0;
         const updatedAt = entry.isReplay && Number(entry.updatedAt) > 0 ? Number(entry.updatedAt) : Date.now();
-        const serverMeta = this.resolvePendingServerMetadata(bookId, entry, existing);
-        map[bookId] = {
-            bookId,
-            seriesId,
+        const serverMeta = this.resolvePendingServerMetadata(canonicalBookId, entry, existing);
+        if (canonicalBookId !== bookId && map[bookId]) {
+            delete map[bookId];
+        }
+        map[canonicalBookId] = {
+            bookId: canonicalBookId,
+            seriesId: canonicalSeriesId,
             page: entry.payload ? entry.payload.page : 0,
             totalPages,
             completed: entry.payload ? Boolean(entry.payload.completed) : false,
@@ -2364,16 +2463,25 @@ class KomgaBridgeImpl {
         if (this.incognito || this.identityMismatch || !this.currentUserId) return;
         const normalizedWriter = writerId.toLowerCase();
         if (!/^[a-f0-9]{32}$/.test(normalizedWriter)) return;
+        const canonicalBookId = this.canonicalizeBookId(bookId);
         const map = this.readLocalPendingProgressMap(this.currentUserId);
-        const existing = map[bookId];
+        const existing = map[canonicalBookId] ?? (canonicalBookId !== bookId ? map[bookId] : undefined);
         if (existing && existing.writerId.toLowerCase() === normalizedWriter && existing.sequence > entry.sequence) {
             return;
         }
         const now = Date.now();
-        const serverMeta = this.resolvePendingServerMetadata(bookId, entry, existing);
+        const serverMeta = this.resolvePendingServerMetadata(canonicalBookId, entry, existing);
+        const chapter = this.findChapterByBookId(canonicalBookId);
+        const rawSeriesId = chapter?.seriesId || (canonicalBookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
+        const canonicalSeriesId = this.canonicalizeSeriesId(rawSeriesId);
+        if (canonicalBookId !== bookId && map[bookId]) {
+            delete map[bookId];
+        }
         if (existing && existing.writerId.toLowerCase() === normalizedWriter) {
-            map[bookId] = {
+            map[canonicalBookId] = {
                 ...existing,
+                bookId: canonicalBookId,
+                seriesId: canonicalSeriesId,
                 ...serverMeta,
                 updatedAt: Number(existing.updatedAt) > 0 ? existing.updatedAt : now,
                 beaconQueuedAt: now,
@@ -2381,12 +2489,10 @@ class KomgaBridgeImpl {
             this.writeLocalPendingProgressMap(map, this.currentUserId);
             return;
         }
-        const chapter = this.findChapterByBookId(bookId);
-        const seriesId = chapter?.seriesId || (bookId === this.activeBookId ? this.activeSeriesId || '' : '') || existing?.seriesId || '';
         const totalPages = chapter?.pageCount || existing?.totalPages || 0;
-        map[bookId] = {
-            bookId,
-            seriesId,
+        map[canonicalBookId] = {
+            bookId: canonicalBookId,
+            seriesId: canonicalSeriesId,
             page: entry.payload ? entry.payload.page : 0,
             totalPages,
             completed: entry.payload ? Boolean(entry.payload.completed) : false,
@@ -2402,17 +2508,29 @@ class KomgaBridgeImpl {
 
     private reconcileLocalPendingProgressWithBook(book: KomgaBookDTO, resp?: Response): LocalPendingProgressRecord | null {
         if (!book?.id) return null;
+        const canonicalBookId = book.id;
+        const canonicalSeriesId = book.seriesId || '';
         this.recordBookServerBaseline(book, resp);
         if (this.incognito || !this.currentUserId) return null;
         const map = this.readLocalPendingProgressMap(this.currentUserId);
-        const pending = map[book.id];
+        let pendingKey = canonicalBookId;
+        let pending = map[canonicalBookId];
+        if (!pending) {
+            for (const [alias, target] of this.bookIdAliases.entries()) {
+                if (target === canonicalBookId && map[alias]) {
+                    pendingKey = alias;
+                    pending = map[alias];
+                    break;
+                }
+            }
+        }
         if (!pending) return null;
         if (
             serverProgressMatchesLocalPending(book.readProgress, pending) ||
             isServerProgressNewerThanLocalPending(book.readProgress, pending)
         ) {
-            this.removeLocalPendingProgress(book.id, pending.writerId, pending.sequence);
-            const write = this.progressWrites.get(book.id);
+            this.removeLocalPendingProgress(pendingKey, pending.writerId, pending.sequence);
+            const write = this.progressWrites.get(canonicalBookId) ?? this.progressWrites.get(pendingKey);
             if (
                 write &&
                 !write.inFlight &&
@@ -2423,10 +2541,22 @@ class KomgaBridgeImpl {
                 clearTimeout(write.timer);
                 write.pending = undefined;
                 write.ready = false;
-                this.progressWrites.delete(book.id);
+                this.progressWrites.delete(canonicalBookId);
+                if (pendingKey !== canonicalBookId) this.progressWrites.delete(pendingKey);
                 this.notifyProgressDrained(write);
             }
             return null;
+        }
+        if (pendingKey !== canonicalBookId || (canonicalSeriesId && pending.seriesId !== canonicalSeriesId)) {
+            const migrated: LocalPendingProgressRecord = {
+                ...pending,
+                bookId: canonicalBookId,
+                seriesId: canonicalSeriesId || this.canonicalizeSeriesId(pending.seriesId),
+            };
+            delete map[pendingKey];
+            map[canonicalBookId] = migrated;
+            this.writeLocalPendingProgressMap(map, this.currentUserId);
+            return migrated;
         }
         return pending;
     }
@@ -2434,14 +2564,25 @@ class KomgaBridgeImpl {
     private removeLocalPendingProgress(bookId: string, writerId: string, sequence: number): void {
         if (this.incognito || !this.currentUserId) return;
         const normalizedWriter = writerId.toLowerCase();
+        const canonicalBookId = this.canonicalizeBookId(bookId);
         const map = this.readLocalPendingProgressMap(this.currentUserId);
-        const existing = map[bookId];
-        if (!existing) return;
-        if (existing.writerId.toLowerCase() !== normalizedWriter || existing.sequence > sequence) {
-            return;
+        const keysToCheck = new Set<string>([bookId, canonicalBookId]);
+        for (const [alias, target] of this.bookIdAliases.entries()) {
+            if (target === canonicalBookId) keysToCheck.add(alias);
         }
-        delete map[bookId];
-        this.writeLocalPendingProgressMap(map, this.currentUserId);
+        let changed = false;
+        for (const key of keysToCheck) {
+            const existing = map[key];
+            if (!existing) continue;
+            if (existing.writerId.toLowerCase() !== normalizedWriter || existing.sequence > sequence) {
+                continue;
+            }
+            delete map[key];
+            changed = true;
+        }
+        if (changed) {
+            this.writeLocalPendingProgressMap(map, this.currentUserId);
+        }
     }
 
     private clearLegacySessionPendingProgress(bookId?: string): void {
@@ -2523,9 +2664,10 @@ class KomgaBridgeImpl {
             return;
         }
 
+        const canonicalBookId = this.canonicalizeBookId(bookId);
         const writerId = this.getProgressWriterId();
-        const write = this.progressWrites.get(bookId) ?? { ready: false };
-        this.progressWrites.set(bookId, write);
+        const write = this.progressWrites.get(canonicalBookId) ?? { ready: false };
+        this.progressWrites.set(canonicalBookId, write);
         this.progressSequence = Math.max(Date.now(), this.progressSequence + 1);
         try {
             sessionStorage.setItem(this.progressWriterKey(), JSON.stringify({
@@ -2535,7 +2677,7 @@ class KomgaBridgeImpl {
         } catch {
             // Keep ordering writes within the current document.
         }
-        const baseline = this.bookServerBaselines.get(bookId);
+        const baseline = this.bookServerBaselines.get(canonicalBookId);
         write.pending = {
             sequence: this.progressSequence,
             writerId,
@@ -2551,11 +2693,11 @@ class KomgaBridgeImpl {
         if (flush || write.ready || document.hidden) {
             // A flush stays ready while an older request is in flight.
             write.ready = true;
-            void this.sendProgressWrite(bookId);
+            void this.sendProgressWrite(canonicalBookId);
         } else {
             write.timer = setTimeout(() => {
                 write.ready = true;
-                void this.sendProgressWrite(bookId);
+                void this.sendProgressWrite(canonicalBookId);
             }, 350);
         }
     }

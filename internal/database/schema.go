@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS webdav_accounts (
 
 CREATE TABLE IF NOT EXISTS libraries (
   id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL,
   provider_type TEXT NOT NULL DEFAULT '115',
   root_cid TEXT NOT NULL UNIQUE,
@@ -168,6 +169,7 @@ CREATE INDEX IF NOT EXISTS idx_scan_runs_created ON scan_runs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS series (
   id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
   library_id TEXT NOT NULL,
   cid TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -178,6 +180,8 @@ CREATE TABLE IF NOT EXISTS series (
   books_count INTEGER NOT NULL DEFAULT 0,
   latest_book_modified_at TEXT,
   latest_book_created_at TEXT,
+  ingest_batch_at TEXT NOT NULL DEFAULT '',
+  latest_book_content_updated_at TEXT NOT NULL DEFAULT '',
   sort_modified_at TEXT NOT NULL DEFAULT '',
   sort_created_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -192,6 +196,7 @@ CREATE INDEX IF NOT EXISTS idx_series_seen_scan ON series(library_id, seen_scan_
 
 CREATE TABLE IF NOT EXISTS books (
   id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
   series_id TEXT NOT NULL,
   library_id TEXT NOT NULL,
   file_id TEXT NOT NULL,
@@ -205,6 +210,9 @@ CREATE TABLE IF NOT EXISTS books (
   number_sort REAL NOT NULL,
   number_sort_override REAL,
   effective_number_sort REAL GENERATED ALWAYS AS (COALESCE(number_sort_override, number_sort)) VIRTUAL,
+  content_updated_at TEXT NOT NULL DEFAULT '',
+  sort_created_at TEXT NOT NULL DEFAULT '',
+  sort_modified_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   seen_scan_id TEXT NOT NULL,
@@ -519,6 +527,7 @@ CREATE INDEX IF NOT EXISTS idx_progress_tombstones_deleted ON book_read_progress
 
 CREATE TABLE IF NOT EXISTS collections (
   id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
   user_id TEXT NOT NULL DEFAULT 'admin',
   name TEXT NOT NULL COLLATE NOCASE,
   ordered INTEGER NOT NULL DEFAULT 0,
@@ -540,6 +549,7 @@ CREATE INDEX IF NOT EXISTS idx_collection_series_series ON collection_series(ser
 
 CREATE TABLE IF NOT EXISTS readlists (
   id TEXT PRIMARY KEY,
+  short_id TEXT NOT NULL DEFAULT '',
   user_id TEXT NOT NULL DEFAULT 'admin',
   name TEXT NOT NULL COLLATE NOCASE,
   summary TEXT NOT NULL DEFAULT '',
@@ -756,13 +766,28 @@ WHERE one_shot = 1 OR (one_shot_override = 1 AND books_count = 1);
 
 const zipIndexesSummaryIndex = `CREATE INDEX IF NOT EXISTS idx_zip_indexes_summary ON zip_indexes(book_id, version, page_count, index_duration_ns, created_at, updated_at)`
 
-const booksPerformanceIndexes = `
+const booksSizeIndexes = `
 CREATE INDEX IF NOT EXISTS idx_books_library_size ON books(library_id, size);
 CREATE INDEX IF NOT EXISTS idx_books_series_size ON books(series_id, size);
-CREATE INDEX IF NOT EXISTS idx_books_sort_mod ON books(COALESCE(file_modified_at, updated_at) DESC, name COLLATE NOCASE ASC, id ASC, library_id);
-CREATE INDEX IF NOT EXISTS idx_books_sort_cre ON books(COALESCE(file_created_at, created_at) DESC, name COLLATE NOCASE ASC, id ASC, library_id);
-CREATE INDEX IF NOT EXISTS idx_books_lib_sort_mod ON books(library_id, COALESCE(file_modified_at, updated_at) DESC, name COLLATE NOCASE ASC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_books_lib_sort_cre ON books(library_id, COALESCE(file_created_at, created_at) DESC, name COLLATE NOCASE ASC, id ASC);
+`
+
+const booksSortKeyIndexes = `
+CREATE INDEX IF NOT EXISTS idx_books_sort_mod ON books(sort_modified_at DESC, name COLLATE NOCASE ASC, id ASC, library_id);
+CREATE INDEX IF NOT EXISTS idx_books_sort_cre ON books(sort_created_at DESC, name COLLATE NOCASE ASC, id ASC, library_id);
+CREATE INDEX IF NOT EXISTS idx_books_lib_sort_mod ON books(library_id, sort_modified_at DESC, name COLLATE NOCASE ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_books_lib_sort_cre ON books(library_id, sort_created_at DESC, name COLLATE NOCASE ASC, id ASC);
+`
+
+const booksPerformanceIndexes = booksSizeIndexes + booksSortKeyIndexes
+
+// Partial unique short_id indexes keep legacy test fixtures inserting empty short_id safe
+// while guaranteeing O(log N) TSID lookups when queries include `short_id <> ”`. INVARIANT(§2.8)
+const shortIDPartialIndexes = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_short_id ON libraries(short_id) WHERE short_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_series_short_id ON series(short_id) WHERE short_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_books_short_id ON books(short_id) WHERE short_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_short_id ON collections(short_id) WHERE short_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_readlists_short_id ON readlists(short_id) WHERE short_id <> '';
 `
 
 const booksEPUBStateNonEmptyIndex = `CREATE INDEX IF NOT EXISTS idx_books_epub_state_nonempty ON books(id) WHERE epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>''`

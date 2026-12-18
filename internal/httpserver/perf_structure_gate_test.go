@@ -426,8 +426,8 @@ func TestPerfHTTPStructure(t *testing.T) {
 			// Cold shelf keys are exercised once per independent fixture. The
 			// item counts grow in continue reading and detail while SQL stays fixed.
 			cases := []budget{
-				// The first Basic Auth request records the client, including BEGIN, pruning, and COMMIT.
-				{"libraries", "/api/v1/libraries", "", 3, 4 << 10, 9},
+				// The first Basic Auth request records the client and auto-issues a reusable remember=0 session, including BEGIN, pruning, and COMMIT.
+				{"libraries", "/api/v1/libraries", "", 3, 4 << 10, 14},
 				{"libraries-repeat", "/api/v1/libraries", "", 3, 4 << 10, 6},
 				{"recent", series + "size=12&sort=lastModifiedDate,desc", "content", 12, 32 << 10, 20},
 				{"added", series + "size=12&sort=createdDate,desc", "content", 12, 32 << 10, 14},

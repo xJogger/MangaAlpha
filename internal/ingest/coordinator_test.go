@@ -21,6 +21,32 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
+func seriesByCID(ctx context.Context, store *database.Store, libraryID, cid string) (database.Series, error) {
+	var sid string
+	if err := store.DB().QueryRowContext(ctx, `SELECT id FROM series WHERE library_id=? AND cid=?`, libraryID, cid).Scan(&sid); err != nil {
+		return database.Series{}, err
+	}
+	return store.SeriesByID(ctx, sid)
+}
+
+func mustSeriesIDByCID(t *testing.T, store *database.Store, libraryID, cid string) string {
+	t.Helper()
+	var sid string
+	if err := store.DB().QueryRowContext(t.Context(), `SELECT id FROM series WHERE library_id=? AND cid=?`, libraryID, cid).Scan(&sid); err != nil {
+		t.Fatalf("lookup series (%s, %s): %v", libraryID, cid, err)
+	}
+	return sid
+}
+
+func mustBookIDByFileID(t *testing.T, store *database.Store, libraryID, fileID string) string {
+	t.Helper()
+	var bid string
+	if err := store.DB().QueryRowContext(t.Context(), `SELECT id FROM books WHERE library_id=? AND file_id=?`, libraryID, fileID).Scan(&bid); err != nil {
+		t.Fatalf("lookup book (%s, %s): %v", libraryID, fileID, err)
+	}
+	return bid
+}
+
 func openIngestTestStore(t *testing.T) *database.Store {
 	t.Helper()
 	store, err := database.Open(filepath.Join(t.TempDir(), "ingest.db"))
@@ -250,7 +276,7 @@ func TestCoordinatorLocalLongestPrefixAutoMatchDebounceAndScraper(t *testing.T) 
 		t.Fatalf("unexpected statuses: st1=%+v st2=%+v", st1, st2)
 	}
 
-	wantSeriesID := id.Series("lib-sub", "SeriesA")
+	wantSeriesID := mustSeriesIDByCID(t, store, "lib-sub", "SeriesA")
 	series, err := store.SeriesByID(ctx, wantSeriesID)
 	if err != nil || series.BooksCount != 1 {
 		t.Fatalf("expected SeriesA in lib-sub with 1 book: %+v err=%v", series, err)
@@ -325,7 +351,7 @@ func TestCoordinatorLocalEmptyMountpointProtection(t *testing.T) {
 		t.Fatalf("expected empty mountpoint rejection, got %+v", stMount)
 	}
 	// SeriesB MUST still exist in DB!
-	if sB, err := store.SeriesByID(ctx, id.Series("lib-local", "SeriesB")); err != nil || sB.BooksCount != 1 {
+	if sB, err := seriesByCID(ctx, store, "lib-local", "SeriesB"); err != nil || sB.BooksCount != 1 {
 		t.Fatalf("empty mountpoint wiped SeriesB: %+v err=%v", sB, err)
 	}
 }
@@ -381,7 +407,7 @@ func TestCoordinatorWebDAVRefreshAndEmptyRootProtection(t *testing.T) {
 	if st := waitIngestTerminal(t, coord, r2.IngestID); st.Status != StatusFailed {
 		t.Fatalf("expected WebDAV empty root failure, got %+v", st)
 	}
-	if s, err := store.SeriesByID(ctx, id.Series("lib-dav", "Work1")); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-dav", "Work1"); err != nil || s.BooksCount != 1 {
 		t.Fatalf("WebDAV empty root wiped Work1: %+v err=%v", s, err)
 	}
 }
@@ -471,7 +497,7 @@ func TestCoordinator115CD2RetryIncompleteSkipAndDirectRootRefresh(t *testing.T) 
 	if st.Status != StatusSuccess {
 		t.Fatalf("CD2 retry did not succeed: %+v", st)
 	}
-	s, err := store.SeriesByID(ctx, id.Series("lib-115", "200"))
+	s, err := seriesByCID(ctx, store, "lib-115", "200")
 	if err != nil || s.BooksCount != 3 || s.RelativePath != "MangaRoot/Series115" {
 		t.Fatalf("unexpected 115 series after CD2 retries: %+v err=%v", s, err)
 	}
@@ -524,7 +550,7 @@ func TestCoordinatorUnionSubLibraryRefreshesUnionAndScrapesParent(t *testing.T) 
 	if st.Status != StatusSuccess || !st.ScrapeTriggered {
 		t.Fatalf("member ingest status = %+v", st)
 	}
-	wantUnionSeriesID := id.Series(unionLib.ID, "NewManga")
+	wantUnionSeriesID := mustSeriesIDByCID(t, store, unionLib.ID, "NewManga")
 	us, err := store.SeriesByID(ctx, wantUnionSeriesID)
 	if err != nil || us.BooksCount != 1 {
 		t.Fatalf("parent union series not materialized: %+v err=%v", us, err)
@@ -890,8 +916,8 @@ func TestCoordinator115ZeroByteFilePreservesBookAndProgress(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	seriesID := id.Series("lib-115-zero", "200")
-	zeroBookID := id.Book("lib-115-zero", "f-zero")
+	seriesID := mustSeriesIDByCID(t, store, "lib-115-zero", "200")
+	zeroBookID := mustBookIDByFileID(t, store, "lib-115-zero", "f-zero")
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at)
 VALUES('admin',?,?,0,12,'2026-02-02T00:00:00Z')`, zeroBookID, seriesID); err != nil {
@@ -1005,8 +1031,9 @@ func TestCoordinatorWebDAVRefreshIdempotentNoShelfRevisionBump(t *testing.T) {
 		t.Fatalf("first WebDAV ingest = %+v", st1)
 	}
 	revAfterFirst := readCatalogRev()
+	work1ID := mustSeriesIDByCID(t, store, "lib-dav-idem", "Work1")
 	var modAfterFirst string
-	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, id.Series("lib-dav-idem", "Work1")).Scan(&modAfterFirst); err != nil {
+	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, work1ID).Scan(&modAfterFirst); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1029,7 +1056,7 @@ func TestCoordinatorWebDAVRefreshIdempotentNoShelfRevisionBump(t *testing.T) {
 		t.Fatalf("unchanged WebDAV repeat bumped shelf_revision.catalog: %d -> %d", revAfterFirst, revAfterSecond)
 	}
 	var modAfterSecond string
-	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, id.Series("lib-dav-idem", "Work1")).Scan(&modAfterSecond); err != nil {
+	if err := store.DB().QueryRowContext(ctx, `SELECT file_modified_at FROM series WHERE id=?`, work1ID).Scan(&modAfterSecond); err != nil {
 		t.Fatal(err)
 	}
 	if modAfterSecond != modAfterFirst {
@@ -1128,7 +1155,7 @@ func TestCoordinatorRecursiveTruncationDisablesDisappearanceDeletion(t *testing.
 		t.Fatalf("expected truncation detail in local ingest log error, got %q", stLocal.Error)
 	}
 	lastName := fmt.Sprintf("Dir%03d", totalDirs)
-	if s, err := store.SeriesByID(ctx, id.Series("lib-local-trunc", lastName)); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-local-trunc", lastName); err != nil || s.BooksCount != 1 {
 		t.Fatalf("truncated local recursive refresh deleted live subdir %s: %+v err=%v", lastName, s, err)
 	}
 
@@ -1143,7 +1170,7 @@ func TestCoordinatorRecursiveTruncationDisablesDisappearanceDeletion(t *testing.
 	if stDav.Status != StatusPartial || stDav.BooksRemoved != 0 {
 		t.Fatalf("truncated WebDAV recursive refresh = %+v, want partial with 0 removed books", stDav)
 	}
-	if s, err := store.SeriesByID(ctx, id.Series("lib-dav-trunc", lastName)); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-dav-trunc", lastName); err != nil || s.BooksCount != 1 {
 		t.Fatalf("truncated WebDAV recursive refresh deleted live subdir %s: %+v err=%v", lastName, s, err)
 	}
 }
@@ -1400,24 +1427,24 @@ func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
 	}
 
 	// Deleted series (regular, depth-1 oneshot, depth-3 oneshot, and mid-BFS NotFound child) MUST be gone.
-	for _, goneID := range []string{
-		id.Series("lib-115-diff", "202"),
-		id.OneShotSeries("lib-115-diff", "f-del-os1"),
-		id.OneShotSeries("lib-115-diff", "f-del-os3"),
-		id.Series("lib-115-diff", "205"),
+	for _, goneCID := range []string{
+		"202",
+		id.OneShotCID("f-del-os1"),
+		id.OneShotCID("f-del-os3"),
+		"205",
 	} {
-		if _, err := store.SeriesByID(ctx, goneID); err == nil {
-			t.Fatalf("expected deleted 115 series %s to be removed", goneID)
+		if _, err := seriesByCID(ctx, store, "lib-115-diff", goneCID); err == nil {
+			t.Fatalf("expected deleted 115 series cid=%s to be removed", goneCID)
 		}
 	}
 	// Alive series + depth-4 regular & depth-4 one_shot series MUST survive!
-	for _, keepID := range []string{
-		id.Series("lib-115-diff", "201"),
-		id.Series("lib-115-diff", "206"),
-		id.OneShotSeries("lib-115-diff", "f-deep4-os"),
+	for _, keepCID := range []string{
+		"201",
+		"206",
+		id.OneShotCID("f-deep4-os"),
 	} {
-		if s, err := store.SeriesByID(ctx, keepID); err != nil || s.BooksCount != 1 {
-			t.Fatalf("expected live/deep 115 series %s to survive: %+v err=%v", keepID, s, err)
+		if s, err := seriesByCID(ctx, store, "lib-115-diff", keepCID); err != nil || s.BooksCount != 1 {
+			t.Fatalf("expected live/deep 115 series cid=%s to survive: %+v err=%v", keepCID, s, err)
 		}
 	}
 
@@ -1469,7 +1496,7 @@ func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
 		t.Fatalf("truncated 115 recursive refresh = %+v, want partial with 0 removed books", stCap)
 	}
 	lastSubCID := fmt.Sprintf("3%03d", MaxRecursiveDirs)
-	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cap", lastSubCID)); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-115-cap", lastSubCID); err != nil || s.BooksCount != 1 {
 		t.Fatalf("truncated 115 refresh deleted 51st dir (%s): %+v err=%v", lastSubCID, s, err)
 	}
 
@@ -1490,13 +1517,13 @@ func TestCollect115DirsRecursiveDiffOffByOneAndOneShotDepth(t *testing.T) {
 	if stDelTree.Status != StatusSuccess || stDelTree.BooksRemoved != 3 {
 		t.Fatalf("115 deleted parent subtree status = %+v, want success with 3 removed books", stDelTree)
 	}
-	for _, goneID := range []string{
-		id.Series("lib-115-diff", "201"),
-		id.Series("lib-115-diff", "206"),
-		id.OneShotSeries("lib-115-diff", "f-deep4-os"),
+	for _, goneCID := range []string{
+		"201",
+		"206",
+		id.OneShotCID("f-deep4-os"),
 	} {
-		if _, err := store.SeriesByID(ctx, goneID); err == nil {
-			t.Fatalf("expected 115 deleted parent to clear deep orphan %s", goneID)
+		if _, err := seriesByCID(ctx, store, "lib-115-diff", goneCID); err == nil {
+			t.Fatalf("expected 115 deleted parent to clear deep orphan cid=%s", goneCID)
 		}
 	}
 }
@@ -1614,11 +1641,11 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 	if st := waitIngestTerminal(t, coord, rLocalAlive.IngestID); st.Status != StatusPartial || st.BooksRemoved != 1 {
 		t.Fatalf("local alive parent BFS diff = %+v, want partial (depth-4 truncated) with 1 removed", st)
 	}
-	if _, err := store.SeriesByID(ctx, id.Series("lib-local-deep", "Parent/L1/DeletedChild")); err == nil {
+	if _, err := seriesByCID(ctx, store, "lib-local-deep", "Parent/L1/DeletedChild"); err == nil {
 		t.Fatal("local deleted depth-2 child should have been removed")
 	}
 	for _, keepRel := range []string{"Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
-		if s, err := store.SeriesByID(ctx, id.Series("lib-local-deep", keepRel)); err != nil || s.BooksCount != 1 {
+		if s, err := seriesByCID(ctx, store, "lib-local-deep", keepRel); err != nil || s.BooksCount != 1 {
 			t.Fatalf("local alive BFS diff deleted deep subdir %s: %+v err=%v", keepRel, s, err)
 		}
 	}
@@ -1637,11 +1664,11 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 		t.Fatalf("local deleted parent subtree = %+v, want 4 removed (including depth 4 & 5)", st)
 	}
 	for _, goneRel := range []string{"Parent/L1", "Parent/L1/L2/L3", "Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
-		if _, err := store.SeriesByID(ctx, id.Series("lib-local-deep", goneRel)); err == nil {
+		if _, err := seriesByCID(ctx, store, "lib-local-deep", goneRel); err == nil {
 			t.Fatalf("local deleted parent left orphan %s", goneRel)
 		}
 	}
-	if s, err := store.SeriesByID(ctx, id.Series("lib-local-deep", "Sibling")); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-local-deep", "Sibling"); err != nil || s.BooksCount != 1 {
 		t.Fatalf("local unrelated Sibling affected: %+v err=%v", s, err)
 	}
 
@@ -1655,11 +1682,11 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 	if st := waitIngestTerminal(t, coord, rDavAlive.IngestID); st.Status != StatusPartial || st.BooksRemoved != 1 {
 		t.Fatalf("WebDAV alive parent BFS diff = %+v, want partial (depth-4 truncated) with 1 removed", st)
 	}
-	if _, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", "Parent/L1/DeletedChild")); err == nil {
+	if _, err := seriesByCID(ctx, store, "lib-dav-deep", "Parent/L1/DeletedChild"); err == nil {
 		t.Fatal("WebDAV deleted depth-2 child should have been removed")
 	}
 	for _, keepRel := range []string{"Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
-		if s, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", keepRel)); err != nil || s.BooksCount != 1 {
+		if s, err := seriesByCID(ctx, store, "lib-dav-deep", keepRel); err != nil || s.BooksCount != 1 {
 			t.Fatalf("WebDAV alive BFS diff deleted deep subdir %s: %+v err=%v", keepRel, s, err)
 		}
 	}
@@ -1684,11 +1711,11 @@ func TestCollectLocalAndWebDAVDeletedParentClearsDeepOrphans(t *testing.T) {
 		t.Fatalf("WebDAV deleted parent subtree = %+v, want 4 removed (including depth 4 & 5)", st)
 	}
 	for _, goneRel := range []string{"Parent/L1", "Parent/L1/L2/L3", "Parent/L1/L2/L3/L4", "Parent/L1/L2/L3/L4/L5"} {
-		if _, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", goneRel)); err == nil {
+		if _, err := seriesByCID(ctx, store, "lib-dav-deep", goneRel); err == nil {
 			t.Fatalf("WebDAV deleted parent left orphan %s", goneRel)
 		}
 	}
-	if s, err := store.SeriesByID(ctx, id.Series("lib-dav-deep", "Sibling")); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-dav-deep", "Sibling"); err != nil || s.BooksCount != 1 {
 		t.Fatalf("WebDAV unrelated Sibling affected: %+v err=%v", s, err)
 	}
 }
@@ -1766,16 +1793,16 @@ func TestCollect115DeleteByCIDOneShotOnlyDirClearsSubtree(t *testing.T) {
 		t.Fatalf("115 delete by CID on one-shot-only dir = %+v, want success with 3 removed books", st)
 	}
 
-	for _, goneID := range []string{
-		id.OneShotSeries("lib-115-cid-os", "f-os-root"),
-		id.OneShotSeries("lib-115-cid-os", "f-os-sub"),
-		id.OneShotSeries("lib-115-cid-os", "f-os-deep"),
+	for _, goneCID := range []string{
+		id.OneShotCID("f-os-root"),
+		id.OneShotCID("f-os-sub"),
+		id.OneShotCID("f-os-deep"),
 	} {
-		if _, err := store.SeriesByID(ctx, goneID); err == nil {
-			t.Fatalf("expected one-shot subtree series %s to be removed", goneID)
+		if _, err := seriesByCID(ctx, store, "lib-115-cid-os", goneCID); err == nil {
+			t.Fatalf("expected one-shot subtree series cid=%s to be removed", goneCID)
 		}
 	}
-	if s, err := store.SeriesByID(ctx, id.Series("lib-115-cid-os", "206")); err != nil || s.BooksCount != 1 {
+	if s, err := seriesByCID(ctx, store, "lib-115-cid-os", "206"); err != nil || s.BooksCount != 1 {
 		t.Fatalf("unrelated sibling OneshotsExtra was affected: %+v err=%v", s, err)
 	}
 }

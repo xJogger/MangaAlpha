@@ -740,3 +740,36 @@ VALUES(?,?,'u-remote',?,?,'','01.cbz',?,1,?,?,?,?, 'scan')`,
 		t.Fatalf("library_schedules unexpectedly altered by StartSweep: %+v, err=%v", schedAfter, err)
 	}
 }
+
+func TestPipelineManagerDeferredSchedulerGateAndClose(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "pipe-deferred.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Close without ever starting scheduler exits cleanly and late StartScheduler is a no-op.
+	m1 := NewDeferred(store, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if m1.SchedulerStarted() {
+		t.Fatal("NewDeferred must not start scheduler before StartScheduler")
+	}
+	m1.Close()
+	m1.StartScheduler()
+	if m1.SchedulerStarted() {
+		t.Fatal("StartScheduler after Close must be a no-op")
+	}
+
+	// 2. StartScheduler launches once (idempotent) and Close drains cleanly.
+	m2 := NewDeferred(store, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if m2.SchedulerStarted() {
+		t.Fatal("expected SchedulerStarted() == false initially")
+	}
+	m2.StartScheduler()
+	m2.StartScheduler()
+	if !m2.SchedulerStarted() {
+		t.Fatal("expected SchedulerStarted() == true after StartScheduler")
+	}
+	m2.Close()
+}

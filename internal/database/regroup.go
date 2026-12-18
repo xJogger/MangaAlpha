@@ -7,6 +7,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
@@ -41,65 +42,82 @@ func matchesOneshotsDirectory(relDir, configuredDir string) bool {
 // UpdatePhysicalLibrary saves the administrator's edits in a short transaction and
 // refreshes any owning union library outside the config write lock when needed.
 func (s *Store) UpdatePhysicalLibrary(ctx context.Context, libraryID string, name *string, enabled, oneShot *bool, oneshotsDirectory *string) (Library, RegroupResult, error) {
-	s.unionMu.Lock()
-	defer s.unionMu.Unlock()
-	mtx, err := s.beginTx(ctx)
-	if err != nil {
-		return Library{}, RegroupResult{}, err
-	}
-	defer mtx.Rollback()
-	tx := mtx.tx
-	lib, err := s.libraryBasic(ctx, tx, libraryID)
-	if err != nil {
-		return Library{}, RegroupResult{}, err
-	}
-	if lib.EffectiveProvider() == ProviderUnion {
-		return Library{}, RegroupResult{}, ErrInvalidUnionMembers
-	}
-	if name != nil {
-		lib.Name = strings.TrimSpace(*name)
-		if lib.Name == "" {
-			return Library{}, RegroupResult{}, ErrEmptyName
-		}
-	}
-	visibilityChanged := enabled != nil && lib.Enabled != *enabled
-	if enabled != nil {
-		lib.Enabled = *enabled
-	}
-	changed := updateOneShotRule(&lib, oneShot, oneshotsDirectory)
-	if changed {
-		if lib.UnionParentID != "" {
-			return Library{}, RegroupResult{}, ErrUnionMemberOneShot
-		}
-		if err := checkRegroupScans(ctx, tx, []string{lib.ID}); err != nil {
-			return Library{}, RegroupResult{}, err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `
-UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
-		lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, nowText(), lib.ID); err != nil {
-		return Library{}, RegroupResult{}, err
-	}
-	var result RegroupResult
-	if changed {
-		result, err = regroupLibraryOneShotTx(ctx, tx, lib)
+	var (
+		libID     string
+		result    RegroupResult
+		needDrain bool
+	)
+	if err := func() error {
+		s.unionMu.Lock()
+		defer s.unionMu.Unlock()
+		mtx, err := s.beginTx(ctx)
 		if err != nil {
-			return Library{}, RegroupResult{}, err
+			return err
 		}
-	}
-	if err := mtx.Commit(); err != nil {
+		defer mtx.Rollback()
+		tx := mtx.tx
+		lib, err := s.libraryBasic(ctx, tx, libraryID)
+		if err != nil {
+			return err
+		}
+		if lib.EffectiveProvider() == ProviderUnion {
+			return ErrInvalidUnionMembers
+		}
+		if name != nil {
+			lib.Name = strings.TrimSpace(*name)
+			if lib.Name == "" {
+				return ErrEmptyName
+			}
+		}
+		visibilityChanged := enabled != nil && lib.Enabled != *enabled
+		if enabled != nil {
+			lib.Enabled = *enabled
+		}
+		changed := updateOneShotRule(&lib, oneShot, oneshotsDirectory)
+		if changed {
+			if lib.UnionParentID != "" {
+				return ErrUnionMemberOneShot
+			}
+			if err := checkRegroupScans(ctx, tx, []string{lib.ID}); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE libraries SET name=?,enabled=?,one_shot=?,oneshots_directory=?,updated_at=? WHERE id=?`,
+			lib.Name, lib.Enabled, lib.OneShot, lib.OneshotsDirectory, nowText(), lib.ID); err != nil {
+			return err
+		}
+		if changed {
+			result, err = regroupLibraryOneShotTx(ctx, tx, lib)
+			if err != nil {
+				return err
+			}
+		}
+		if err := mtx.Commit(); err != nil {
+			return err
+		}
+		if visibilityChanged && lib.UnionParentID != "" {
+			if _, err := s.refreshUnionLibrary(ctx, lib.UnionParentID, nil); err != nil {
+				return err
+			}
+			needDrain = true
+		}
+		if result.Regrouped {
+			s.invalidateArchiveIndexStats()
+			needDrain = true
+		}
+		libID = lib.ID
+		return nil
+	}(); err != nil {
 		return Library{}, RegroupResult{}, err
 	}
-	if visibilityChanged && lib.UnionParentID != "" {
-		if _, err := s.refreshUnionLibrary(ctx, lib.UnionParentID, nil); err != nil {
-			return Library{}, RegroupResult{}, err
+	if needDrain {
+		// Release s.unionMu strictly before DrainSearchFTSDirty (lock order: ftsMu -> beginTx). INVARIANT(§2.8, §2.9)
+		if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+			s.wakeSearchFTSWorker()
 		}
 	}
-	if result.Regrouped {
-		s.invalidateArchiveIndexStats()
-		s.wakeSearchFTSWorker()
-	}
-	lib, err = s.Library(ctx, lib.ID)
+	lib, err := s.Library(ctx, libID)
 	return lib, result, err
 }
 
@@ -151,34 +169,45 @@ SELECT EXISTS(SELECT 1 FROM books WHERE parent_cid='' AND library_id IN `+
 
 // RegroupLibraryOneShot recomputes series membership from the stored physical catalog.
 func (s *Store) RegroupLibraryOneShot(ctx context.Context, libraryID string) (RegroupResult, error) {
-	s.unionMu.Lock()
-	defer s.unionMu.Unlock()
-	mtx, err := s.beginTx(ctx)
+	result, err := func() (RegroupResult, error) {
+		s.unionMu.Lock()
+		defer s.unionMu.Unlock()
+		mtx, err := s.beginTx(ctx)
+		if err != nil {
+			return RegroupResult{}, err
+		}
+		defer mtx.Rollback()
+		tx := mtx.tx
+		lib, err := s.libraryBasic(ctx, tx, libraryID)
+		if err != nil {
+			return RegroupResult{}, err
+		}
+		if lib.EffectiveProvider() == ProviderUnion {
+			return RegroupResult{}, ErrInvalidUnionMembers
+		}
+		if err := checkRegroupScans(ctx, tx, []string{lib.ID}); err != nil {
+			return RegroupResult{}, err
+		}
+		result, err := regroupLibraryOneShotTx(ctx, tx, lib)
+		if err != nil {
+			return RegroupResult{}, err
+		}
+		if err := mtx.Commit(); err != nil {
+			return RegroupResult{}, err
+		}
+		if result.Regrouped {
+			s.invalidateArchiveIndexStats()
+		}
+		return result, nil
+	}()
 	if err != nil {
-		return RegroupResult{}, err
-	}
-	defer mtx.Rollback()
-	tx := mtx.tx
-	lib, err := s.libraryBasic(ctx, tx, libraryID)
-	if err != nil {
-		return RegroupResult{}, err
-	}
-	if lib.EffectiveProvider() == ProviderUnion {
-		return RegroupResult{}, ErrInvalidUnionMembers
-	}
-	if err := checkRegroupScans(ctx, tx, []string{lib.ID}); err != nil {
-		return RegroupResult{}, err
-	}
-	result, err := regroupLibraryOneShotTx(ctx, tx, lib)
-	if err != nil {
-		return RegroupResult{}, err
-	}
-	if err := mtx.Commit(); err != nil {
 		return RegroupResult{}, err
 	}
 	if result.Regrouped {
-		s.invalidateArchiveIndexStats()
-		s.wakeSearchFTSWorker()
+		// Release s.unionMu strictly before DrainSearchFTSDirty (lock order: ftsMu -> beginTx). INVARIANT(§2.8, §2.9)
+		if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+			s.wakeSearchFTSWorker()
+		}
 	}
 	return result, nil
 }
@@ -187,16 +216,49 @@ type regroupBook struct {
 	id, fileID, name string
 }
 
+type existingRegroupSeries struct {
+	id            string
+	shortID       string
+	ingestBatchAt string
+}
+
 type regroupSeries struct {
-	id, cid, name, relativePath string
-	oneShot                     bool
-	modified                    sql.NullString
-	books                       []regroupBook
+	id, shortID, cid, name, relativePath string
+	oneShot                              bool
+	modified                             sql.NullString
+	existingIngest                       string
+	minBookBatch                         string
+	books                                []regroupBook
 }
 
 func regroupLibraryOneShotTx(ctx context.Context, tx *sql.Tx, lib Library) (RegroupResult, error) {
+	batchTime := time.Now().UTC()
+	batchStr := FormatBatchMillis(batchTime)
+
+	// Load existing series keyed by natural key (library_id, cid) so surviving/re-created
+	// groups reuse their existing (ID, ShortID) instead of re-deriving legacy hash IDs.
+	existingByCID := make(map[string]existingRegroupSeries)
+	sRows, err := tx.QueryContext(ctx, `SELECT id,short_id,cid,ingest_batch_at FROM series WHERE library_id=?`, lib.ID)
+	if err != nil {
+		return RegroupResult{}, err
+	}
+	for sRows.Next() {
+		var es existingRegroupSeries
+		var cid string
+		if err := sRows.Scan(&es.id, &es.shortID, &cid, &es.ingestBatchAt); err != nil {
+			sRows.Close()
+			return RegroupResult{}, err
+		}
+		existingByCID[cid] = es
+	}
+	if err := sRows.Err(); err != nil {
+		sRows.Close()
+		return RegroupResult{}, err
+	}
+	sRows.Close()
+
 	rows, err := tx.QueryContext(ctx, `
-SELECT b.id,b.file_id,b.parent_cid,b.name,b.file_modified_at,s.relative_path,s.one_shot
+SELECT b.id,b.file_id,b.parent_cid,b.name,b.file_modified_at,b.content_updated_at,b.created_at,s.relative_path,s.one_shot
 FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, lib.ID)
 	if err != nil {
 		return RegroupResult{}, err
@@ -206,10 +268,10 @@ FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, lib.ID)
 	groups := make(map[string]*regroupSeries)
 	for rows.Next() {
 		var book regroupBook
-		var parentCID, dirPath string
+		var parentCID, dirPath, bookContentUpd, bookCreatedAt string
 		var wasOneShot bool
 		var modified sql.NullString
-		if err := rows.Scan(&book.id, &book.fileID, &parentCID, &book.name, &modified, &dirPath, &wasOneShot); err != nil {
+		if err := rows.Scan(&book.id, &book.fileID, &parentCID, &book.name, &modified, &bookContentUpd, &bookCreatedAt, &dirPath, &wasOneShot); err != nil {
 			return RegroupResult{}, err
 		}
 		if parentCID == "" {
@@ -229,25 +291,35 @@ FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, lib.ID)
 		}
 		_, relDir, _ := strings.Cut(dirPath, "/")
 		oneShot := lib.OneShot || matchesOneshotsDirectory(relDir, lib.OneshotsDirectory)
-		groupID := id.Series(lib.ID, parentCID)
+		groupCID := parentCID
 		if oneShot {
-			groupID = id.OneShotSeries(lib.ID, book.fileID)
+			groupCID = id.OneShotCID(book.fileID)
 		}
-		group := groups[groupID]
+		cleanMod := nullableString(SanitizeFileTimeString(nullStrVal(modified), batchTime))
+		group := groups[groupCID]
 		if group == nil {
-			group = &regroupSeries{groupID, parentCID, path.Base(dirPath), dirPath, oneShot, modified, nil}
+			group = &regroupSeries{
+				cid:          groupCID,
+				name:         path.Base(dirPath),
+				relativePath: dirPath,
+				oneShot:      oneShot,
+				modified:     cleanMod,
+			}
 			if oneShot {
-				group.cid = id.OneShotCID(book.fileID)
 				group.name = StripArchiveExt(book.name)
 				group.relativePath = path.Join(dirPath, book.name)
 			}
-			groups[groupID] = group
+			groups[groupCID] = group
 		}
 		if !oneShot && dirPath < group.relativePath {
 			group.relativePath, group.name = dirPath, path.Base(dirPath)
 		}
-		if modified.Valid && (!group.modified.Valid || modified.String > group.modified.String) {
-			group.modified = modified
+		if cleanMod.Valid && (!group.modified.Valid || cleanMod.String > group.modified.String) {
+			group.modified = cleanMod
+		}
+		bookBatch := NormalizeStoredBatchMillis(firstNonEmpty(bookContentUpd, bookCreatedAt), batchTime)
+		if bookBatch != "" && (group.minBookBatch == "" || bookBatch < group.minBookBatch) {
+			group.minBookBatch = bookBatch
 		}
 		group.books = append(group.books, book)
 	}
@@ -258,6 +330,31 @@ FROM books b JOIN series s ON s.id=b.series_id WHERE b.library_id=?`, lib.ID)
 		return RegroupResult{}, nil
 	}
 
+	groupCIDs := make([]string, 0, len(groups))
+	for cid := range groups {
+		groupCIDs = append(groupCIDs, cid)
+	}
+	slices.Sort(groupCIDs)
+	for _, cid := range groupCIDs {
+		group := groups[cid]
+		if existing, ok := existingByCID[cid]; ok {
+			group.id = existing.id
+			group.shortID = existing.shortID
+			if group.shortID == "" {
+				if id.IsCanonicalTSID(group.id) {
+					group.shortID = group.id
+				} else {
+					group.shortID = id.NewTSID()
+				}
+			}
+			group.existingIngest = existing.ingestBatchAt
+		} else {
+			tsid := id.NewTSID()
+			group.id = tsid
+			group.shortID = tsid
+		}
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 UPDATE shelf_revision SET bulk_mode=1 WHERE id=1;
 CREATE TEMP TABLE regroup_books(book_id TEXT PRIMARY KEY, series_id TEXT NOT NULL, number_sort REAL NOT NULL) WITHOUT ROWID;
@@ -265,7 +362,7 @@ CREATE INDEX temp.regroup_books_series_idx ON regroup_books(series_id);
 CREATE TEMP TABLE scan_series_successors(old_id TEXT PRIMARY KEY,new_id TEXT NOT NULL) WITHOUT ROWID;`); err != nil {
 		return RegroupResult{}, err
 	}
-	if err := stageRegroupTx(ctx, tx, lib.ID, groups); err != nil {
+	if err := stageRegroupTx(ctx, tx, lib.ID, batchStr, groupCIDs, groups); err != nil {
 		return RegroupResult{}, err
 	}
 	if err := createReassignedBooksTable(ctx, tx); err != nil {
@@ -308,7 +405,7 @@ DELETE FROM scan_series_successors WHERE new_id IN (SELECT series_id FROM ambigu
 	if _, err := tx.ExecContext(ctx, `
 UPDATE books AS b SET series_id=t.series_id,number_sort=t.number_sort,updated_at=?
 FROM regroup_books t WHERE b.id=t.book_id
-  AND (b.series_id,b.number_sort) IS NOT (t.series_id,t.number_sort)`, nowText()); err != nil {
+  AND (b.series_id,b.number_sort) IS NOT (t.series_id,t.number_sort)`, batchStr); err != nil {
 		return RegroupResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -317,19 +414,34 @@ DELETE FROM series WHERE library_id=?
   AND NOT EXISTS (SELECT 1 FROM books b WHERE b.series_id=series.id)`, lib.ID); err != nil {
 		return RegroupResult{}, err
 	}
+	effIngest := `CASE WHEN s.ingest_batch_at<>'' THEN s.ingest_batch_at ELSE COALESCE(NULLIF(r.min_batch,''), CASE WHEN s.created_at<>'' THEN ` + sqlNormTS("s.created_at") + ` ELSE :batch END) END`
+	effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
+	nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`
+	nextSortCre := `(` + effIngest + `) || '|' || COALESCE(r.created, r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effIngest + `)`
 	if _, err := tx.ExecContext(ctx, `
 WITH rollups AS (
- SELECT t.series_id,count(*) AS n,MAX(NULLIF(b.file_modified_at,'')) AS modified,MAX(NULLIF(b.file_created_at,'')) AS created
+ SELECT t.series_id,
+        count(*) AS n,
+        MAX(`+sqlCleanFileTS("b.file_modified_at")+`) AS modified,
+        MAX(`+sqlCleanFileTS("b.file_created_at")+`) AS created,
+        MIN(`+sqlNormTS("COALESCE(NULLIF(b.content_updated_at,''), b.created_at)")+`) AS min_batch,
+        MAX(`+sqlNormTS("COALESCE(NULLIF(b.content_updated_at,''), b.created_at)")+`) AS latest_content
  FROM regroup_books t JOIN books b ON b.id=t.book_id GROUP BY t.series_id
 )
 UPDATE series AS s
-SET books_count=r.n,latest_book_modified_at=r.modified,latest_book_created_at=r.created,
-    sort_modified_at=COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),
-    sort_created_at=COALESCE(r.created,s.created_at)
+SET books_count=r.n,
+    latest_book_modified_at=r.modified,
+    latest_book_created_at=r.created,
+    ingest_batch_at=`+effIngest+`,
+    latest_book_content_updated_at=`+effLatestContent+`,
+    sort_modified_at=`+nextSortMod+`,
+    sort_created_at=`+nextSortCre+`
 FROM rollups r WHERE s.id=r.series_id AND (
- (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,s.sort_modified_at,s.sort_created_at)
- IS NOT (r.n,r.modified,r.created,COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),COALESCE(r.created,s.created_at))
-)`); err != nil {
+ (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,
+  s.ingest_batch_at,s.latest_book_content_updated_at,s.sort_modified_at,s.sort_created_at)
+ IS NOT (r.n,r.modified,r.created,`+effIngest+`,`+effLatestContent+`,`+nextSortMod+`,`+nextSortCre+`)
+)`,
+		sql.Named("batch", batchStr)); err != nil {
 		return RegroupResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -345,17 +457,21 @@ UPDATE shelf_revision SET bulk_mode=0,catalog=catalog+1,progress=progress+? WHER
 	return RegroupResult{Regrouped: true, MovedBooks: int(moved)}, nil
 }
 
-func stageRegroupTx(ctx context.Context, tx *sql.Tx, libraryID string, groups map[string]*regroupSeries) error {
-	now := nowText()
+func stageRegroupTx(ctx context.Context, tx *sql.Tx, libraryID, now string, groupCIDs []string, groups map[string]*regroupSeries) error {
 	seriesStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,?,?,'regroup')
+INSERT INTO series(
+ id,short_id,library_id,cid,name,relative_path,one_shot,file_modified_at,
+ ingest_batch_at,latest_book_content_updated_at,created_at,updated_at,seen_scan_id
+)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'regroup')
 ON CONFLICT(id) DO UPDATE SET
+ short_id=CASE WHEN series.short_id<>'' THEN series.short_id ELSE excluded.short_id END,
  name=excluded.name,relative_path=excluded.relative_path,one_shot=excluded.one_shot,
  file_modified_at=CASE WHEN excluded.one_shot THEN excluded.file_modified_at ELSE series.file_modified_at END,
  updated_at=excluded.updated_at
 WHERE (series.name,series.relative_path,series.one_shot) IS NOT (excluded.name,excluded.relative_path,excluded.one_shot)
- OR (excluded.one_shot AND series.file_modified_at IS NOT excluded.file_modified_at)`)
+ OR (excluded.one_shot AND series.file_modified_at IS NOT excluded.file_modified_at)
+ OR series.short_id=''`)
 	if err != nil {
 		return err
 	}
@@ -365,9 +481,12 @@ WHERE (series.name,series.relative_path,series.one_shot) IS NOT (excluded.name,e
 		return err
 	}
 	defer bookStmt.Close()
-	for _, group := range groups {
-		if _, err := seriesStmt.ExecContext(ctx, group.id, libraryID, group.cid, group.name, group.relativePath,
-			group.oneShot, group.modified, now, now); err != nil {
+	for _, cid := range groupCIDs {
+		group := groups[cid]
+		ingestBatch := firstNonEmpty(group.existingIngest, group.minBookBatch, now)
+		if _, err := seriesStmt.ExecContext(ctx,
+			group.id, group.shortID, libraryID, group.cid, group.name, group.relativePath,
+			group.oneShot, group.modified, ingestBatch, ingestBatch, now, now); err != nil {
 			return err
 		}
 		slices.SortFunc(group.books, func(a, b regroupBook) int {

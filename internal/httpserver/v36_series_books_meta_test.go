@@ -279,10 +279,14 @@ func TestV36OneShotUnionLayersPreserveActiveFlagAndScope(t *testing.T) {
 		sources[1].SourceBookID != "fallback-volume" || sources[1].Active {
 		t.Fatalf("unexpected active source: %+v", sources)
 	}
+	fallbackPub, err := f.store.PublicLibraryID(ctx, "fallback")
+	if err != nil {
+		t.Fatal(err)
+	}
 	reader := decodeV33[v36OneShotDetail](t, f.request(t, "reader", http.MethodGet, path, "", http.StatusOK))
 	sources = decodeV36BookDetail(t, reader.OneShotBookDetail).UnionSources
 	if len(sources) != 1 || sources[0].SourceBookID != "fallback-volume" || sources[0].Active ||
-		len(reader.UnionSeriesSources) != 1 || reader.UnionSeriesSources[0].SourceLibraryID != "fallback" {
+		len(reader.UnionSeriesSources) != 1 || reader.UnionSeriesSources[0].SourceLibraryID != fallbackPub {
 		t.Fatalf("unexpected scoped layers: %+v, %+v", sources, reader.UnionSeriesSources)
 	}
 }

@@ -141,12 +141,13 @@ func insertBatchSeries(
 	modified string,
 ) {
 	t.Helper()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// Share a fixed batch timestamp across fixture rows so same-batch ordering resolves by file_modified_at.
+	const batchNow = "2025-05-01T00:00:00.000Z"
 	if _, err := store.DB().Exec(`
 INSERT INTO series(
  id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id
 ) VALUES(?,?,?,?,?,?,?,'scan')`,
-		seriesID, libraryID, "cid-"+seriesID, name, name, now, now); err != nil {
+		seriesID, libraryID, "cid-"+seriesID, name, name, batchNow, batchNow); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.DB().Exec(`
@@ -155,7 +156,7 @@ INSERT INTO books(
  file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
 		"book-"+seriesID, seriesID, libraryID, "file-"+seriesID, "cid-"+seriesID,
-		"001.cbz", 100, "pick-"+seriesID, "", modified, modified, 1, now, now); err != nil {
+		"001.cbz", 100, "pick-"+seriesID, "", modified, modified, 1, batchNow, batchNow); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -311,19 +312,19 @@ func TestMissingUnboundFilteredMixedUnionLocalVsRemoteIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const batchNow = "2026-05-01T00:00:00.000Z"
 	insertSeriesWithBook := func(libID, seriesID, name, bookID, bookName string, num float64, mod string) {
 		t.Helper()
-		now := time.Now().UTC().Format(time.RFC3339Nano)
 		if _, err := store.DB().ExecContext(ctx, `
 INSERT OR IGNORE INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
 VALUES(?,?,?,?,?,1,?,?,'scan')`,
-			seriesID, libID, "cid-"+seriesID, name, libID+"/"+name, now, now); err != nil {
+			seriesID, libID, "cid-"+seriesID, name, libID+"/"+name, batchNow, batchNow); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'scan')`,
-			bookID, seriesID, libID, "file-"+bookID, "cid-"+seriesID, bookName, 128, "pick-"+bookID, "", mod, mod, num, now, now); err != nil {
+			bookID, seriesID, libID, "file-"+bookID, "cid-"+seriesID, bookName, 128, "pick-"+bookID, "", mod, mod, num, batchNow, batchNow); err != nil {
 			t.Fatal(err)
 		}
 	}

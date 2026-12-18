@@ -346,8 +346,9 @@ VALUES('bb2','sb','lib_b','f2','900','02.cbz',3000,'pk2',?,?,2,?,?,'s2')`, t2, t
 	if err := store.DB().QueryRowContext(ctx, `SELECT books_count, sort_modified_at FROM series WHERE id=?`, uSeriesID).Scan(&booksCnt, &sortMod); err != nil {
 		t.Fatal(err)
 	}
-	if booksCnt != 2 || sortMod != t2 {
-		t.Fatalf("expected rollup books_count=2 sort_modified_at=%s, got count=%d sort_modified_at=%s", t2, booksCnt, sortMod)
+	wantSortMod := "2026-01-02T00:00:00.000Z|2026-01-02T00:00:00.000Z"
+	if booksCnt != 2 || sortMod != wantSortMod {
+		t.Fatalf("expected rollup books_count=2 sort_modified_at=%s, got count=%d sort_modified_at=%s", wantSortMod, booksCnt, sortMod)
 	}
 
 	// DeleteLibrary must reset bulk_mode=0 and bump shelf_revision.
@@ -605,11 +606,11 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 	if err != nil || lib.OneShot || stats.SeriesCount != 4 || stats.BooksCount != 5 {
 		t.Fatalf("mixed union = %+v, %+v, %v", lib, stats, err)
 	}
-	shared, err := store.SeriesByID(ctx, id.Series(lib.ID, "Shared"))
+	shared, err := store.SeriesByID(ctx, mustSeriesIDByCID(t, store, lib.ID, "Shared"))
 	if err != nil || shared.EffectiveOneShot() || shared.BooksCount != 2 {
 		t.Fatalf("shared ordinary directory = %+v, %v", shared, err)
 	}
-	single, err := store.SeriesByID(ctx, id.Series(lib.ID, "Single"))
+	single, err := store.SeriesByID(ctx, mustSeriesIDByCID(t, store, lib.ID, "Single"))
 	if err != nil || single.OneShot || !single.EffectiveOneShot() {
 		t.Fatalf("single-volume directory override = %+v, %v", single, err)
 	}
@@ -624,7 +625,7 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 			t.Fatalf("collision winner volume = %+v, %v", book, err)
 		}
 	}
-	check(id.OneShotSeries(lib.ID, "Collision.cbz"), "Collision.cbz", true)
+	check(mustSeriesIDByCID(t, store, lib.ID, id.OneShotCID("Collision.cbz")), "Collision.cbz", true)
 	if _, _, err := store.UpdateUnionLibrary(ctx, lib.ID, nil, nil, []string{"lower", "upper"}); !errors.Is(err, ErrUnionOneShotMismatch) {
 		t.Fatalf("editing a mixed union returned %v", err)
 	}
@@ -632,7 +633,7 @@ func TestUnionMaterializesMixedOneShotShapesByPriority(t *testing.T) {
 	if _, err := store.RefreshUnionLibrary(ctx, lib.ID); err != nil {
 		t.Fatal(err)
 	}
-	check(id.Series(lib.ID, "Collision.cbz"), "Different.cbz", false)
+	check(mustSeriesIDByCID(t, store, lib.ID, "Collision.cbz"), "Different.cbz", false)
 }
 
 func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
@@ -651,7 +652,8 @@ func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedRegroupState(t, store, upper[1], sid, "index")
-	shared, exclusive := id.Book(lib.ID, "Work\x00Shared.cbz"), id.Book(lib.ID, "Work\x00Exclusive.cbz")
+	shared := mustBookIDByFileID(t, store, lib.ID, "Work\x00Shared.cbz")
+	exclusive := mustBookIDByFileID(t, store, lib.ID, "Work\x00Exclusive.cbz")
 	disabled := false
 	if _, _, err := store.UpdatePhysicalLibrary(ctx, "Upper", nil, &disabled, nil, nil); err != nil {
 		t.Fatal(err)
@@ -672,7 +674,8 @@ func TestHiddenUnionLayerIsExcludedAndCanBeRestored(t *testing.T) {
 	if err != nil || len(sources) != 2 || sources[0].ID != upper[0] {
 		t.Fatalf("source books after enabling upper = %+v, %v", sources, err)
 	}
-	if book, err := store.BookByID(ctx, exclusive); err != nil || book.PageCount != 9 {
+	exclusiveRestored := mustBookIDByFileID(t, store, lib.ID, "Work\x00Exclusive.cbz")
+	if book, err := store.BookByID(ctx, exclusiveRestored); err != nil || book.PageCount != 9 {
 		t.Fatalf("restored exclusive volume = %+v, %v", book, err)
 	}
 }
@@ -1165,13 +1168,13 @@ VALUES('b_top_a1','phys-top-a1:zip:100:sha-a1:2026-01-02T03:04:05Z',1,?,4200,?,?
 	if err != nil {
 		t.Fatal(err)
 	}
-	uSeriesA := id.Series(union.ID, "WorkA")
-	uSeriesB := id.Series(union.ID, "WorkB")
-	uSeriesC := id.Series(union.ID, "WorkC")
-	uBookA1 := id.Book(union.ID, "WorkA\x0001.cbz")
-	uBookA2 := id.Book(union.ID, "WorkA\x0002.cbz")
-	uBookA3 := id.Book(union.ID, "WorkA\x0003.cbz")
-	uBookA4 := id.Book(union.ID, "WorkA\x0004.cbz")
+	uSeriesA := mustSeriesIDByCID(t, store, union.ID, "WorkA")
+	uSeriesB := mustSeriesIDByCID(t, store, union.ID, "WorkB")
+	uSeriesC := mustSeriesIDByCID(t, store, union.ID, "WorkC")
+	uBookA1 := mustBookIDByFileID(t, store, union.ID, "WorkA\x0001.cbz")
+	uBookA2 := mustBookIDByFileID(t, store, union.ID, "WorkA\x0002.cbz")
+	uBookA3 := mustBookIDByFileID(t, store, union.ID, "WorkA\x0003.cbz")
+	uBookA4 := mustBookIDByFileID(t, store, union.ID, "WorkA\x0004.cbz")
 
 	// Verify sparse bindings & cover candidates inherited by priority without losing lower-layer distinct sources.
 	var sTopRef, sBotRef, bTopRef, bBotRef string
@@ -1316,10 +1319,10 @@ VALUES('s_phys','phys','s_phys','GuardWork','phys/GuardWork',3,'2026-01-01T00:00
 	if err != nil {
 		t.Fatal(err)
 	}
-	uSeries := id.Series(union.ID, "GuardWork")
-	uBookOld := id.Book(union.ID, "GuardWork\x0001.cbz")
-	uBookEq := id.Book(union.ID, "GuardWork\x0002.cbz")
-	uBookNew := id.Book(union.ID, "GuardWork\x0003.cbz")
+	uSeries := mustSeriesIDByCID(t, store, union.ID, "GuardWork")
+	uBookOld := mustBookIDByFileID(t, store, union.ID, "GuardWork\x0001.cbz")
+	uBookEq := mustBookIDByFileID(t, store, union.ID, "GuardWork\x0002.cbz")
+	uBookNew := mustBookIDByFileID(t, store, union.ID, "GuardWork\x0003.cbz")
 
 	// Physical source has read + page progress for all 3 books.
 	r1aExec(t, store, `INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES
@@ -1434,8 +1437,8 @@ func TestUnionFullMigrationCollectionAndReadListMinPositionCompaction(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	uSeries := id.Series(union.ID, "Shared")
-	uBook := id.Book(union.ID, "Shared\x00Vol 01.cbz")
+	uSeries := mustSeriesIDByCID(t, store, union.ID, "Shared")
+	uBook := mustBookIDByFileID(t, store, union.ID, "Shared\x00Vol 01.cbz")
 
 	readCol := func(colID string) ([]string, []int) {
 		t.Helper()

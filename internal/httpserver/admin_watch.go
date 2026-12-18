@@ -124,7 +124,7 @@ func (s *Server) getCD2Watch(w http.ResponseWriter, r *http.Request) {
 		Enabled:     cfg.Enabled,
 		BaseURL:     cfg.BaseURL,
 		InsecureTLS: cfg.InsecureTLS,
-		Mappings:    cfg.Mappings,
+		Mappings:    s.publicCD2Mappings(r.Context(), cfg.Mappings),
 		HasToken:    hasToken,
 		Status:      s.cd2WatchStatusSnapshot(),
 	})
@@ -154,7 +154,7 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 		cleanURL = validated
 	}
 
-	for _, m := range req.Mappings {
+	for i, m := range req.Mappings {
 		prefix := strings.TrimSpace(m.CD2Prefix)
 		libID := strings.TrimSpace(m.LibraryID)
 		if prefix == "" && libID == "" {
@@ -181,6 +181,7 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_CD2_MAPPING", "CD2 映射目标必须是物理书库，不能直接指向联合库。")
 			return
 		}
+		req.Mappings[i].LibraryID = lib.ID
 	}
 
 	existingCfg, err := s.store.GetCD2WatchConfig(r.Context())
@@ -225,7 +226,7 @@ func (s *Server) putCD2Watch(w http.ResponseWriter, r *http.Request) {
 		Enabled:     saved.Enabled,
 		BaseURL:     saved.BaseURL,
 		InsecureTLS: saved.InsecureTLS,
-		Mappings:    saved.Mappings,
+		Mappings:    s.publicCD2Mappings(r.Context(), saved.Mappings),
 		HasToken:    hasToken,
 		Status:      s.cd2WatchStatusSnapshot(),
 	})

@@ -723,3 +723,31 @@ test('e-ink labels reflow and DRM EPUBs for direct download while keeping comic 
   assert.equal(coldCard.href, '/reader/book/b-cold?page=1');
   assert.equal(typeof coldCard.onclick, 'function');
 });
+
+test('e-ink emits direct /reader/series/:sid/book/:bid links when seriesId is present and falls back to /reader/book/:bid when absent', () => {
+  const view = shell('/eink/series/0TSIDSERIES01');
+  view.settleHeaders();
+  view.list.respond({
+    totalElements: 2,
+    content: [
+      {
+        id: '0TSIDBOOK0001',
+        seriesId: '0TSIDSERIES01',
+        name: 'Vol 01',
+        media: { pagesCount: 20 },
+        readProgress: { page: 5, completed: false },
+      },
+      {
+        id: 'legacy-book-only',
+        name: 'Legacy Vol',
+        media: { pagesCount: 10 },
+        readProgress: { page: 3, completed: false },
+      },
+    ],
+  });
+  const [directCard, fallbackCard] = view.elements.grid.childNodes;
+  assert.equal(directCard.href, '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0001?page=5');
+  assert.equal(typeof directCard.onclick, 'function');
+  assert.equal(fallbackCard.href, '/reader/book/legacy-book-only?page=3');
+  assert.equal(typeof fallbackCard.onclick, 'function');
+});

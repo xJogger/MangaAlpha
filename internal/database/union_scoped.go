@@ -8,6 +8,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/natsort"
@@ -156,6 +157,22 @@ func (s *Store) RefreshUnionSeriesKeys(
 		}, nil
 	}
 
+	res, err := s.refreshUnionSeriesKeysLocked(ctx, unionLibraryID, cleanedKeys)
+	if err != nil {
+		return UnionScopedRefreshResult{}, err
+	}
+	// Release s.unionMu strictly before DrainSearchFTSDirty (lock order: ftsMu -> beginTx). INVARIANT(§2.8, §2.9)
+	if drainErr := s.DrainSearchFTSDirty(ctx); drainErr != nil {
+		s.wakeSearchFTSWorker()
+	}
+	return res, nil
+}
+
+func (s *Store) refreshUnionSeriesKeysLocked(
+	ctx context.Context,
+	unionLibraryID string,
+	cleanedKeys []string,
+) (UnionScopedRefreshResult, error) {
 	s.unionMu.Lock()
 	defer s.unionMu.Unlock()
 
@@ -240,6 +257,8 @@ ORDER BY ul.priority ASC, ul.member_library_id ASC`, unionLibraryID)
 		layers[i].prefixes = prefixes
 	}
 
+	batchTime := time.Now().UTC()
+
 	// 1. Load matching physical series strictly via idx_series_library_relpath(library_id, relative_path).
 	expandedKeySet := make(map[string]struct{}, len(expandedKeys))
 	for _, k := range expandedKeys {
@@ -272,7 +291,8 @@ ORDER BY ul.priority ASC, ul.member_library_id ASC`, unionLibraryID)
 				args = append(args, rp)
 			}
 			sRows, err := s.db.QueryContext(ctx, `
-SELECT s.id,s.library_id,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,s.file_modified_at
+SELECT s.id,s.library_id,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.books_count,
+ s.file_modified_at,s.ingest_batch_at,s.latest_book_content_updated_at,s.created_at
 FROM series s INDEXED BY idx_series_library_relpath
 WHERE s.library_id=? AND s.relative_path IN `+Placeholders(len(chunk)), args...)
 			if err != nil {
@@ -283,7 +303,8 @@ WHERE s.library_id=? AND s.relative_path IN `+Placeholders(len(chunk)), args...)
 				ps.Priority = layer.priority
 				if err := sRows.Scan(
 					&ps.ID, &ps.LibraryID, &ps.Name, &ps.RelativePath,
-					&ps.Shape.OneShot, &ps.Shape.OneShotOverride, &ps.Shape.BooksCount, &ps.FileModifiedAt,
+					&ps.Shape.OneShot, &ps.Shape.OneShotOverride, &ps.Shape.BooksCount,
+					&ps.FileModifiedAt, &ps.IngestBatchAt, &ps.LatestBookContentUpdatedAt, &ps.CreatedAt,
 				); err != nil {
 					sRows.Close()
 					return UnionScopedRefreshResult{}, err
@@ -303,34 +324,34 @@ WHERE s.library_id=? AND s.relative_path IN `+Placeholders(len(chunk)), args...)
 			if _, wanted := expandedKeySet[sKey]; !wanted {
 				continue
 			}
+			psIngest := NormalizeStoredBatchMillis(firstNonEmpty(ps.IngestBatchAt, ps.CreatedAt), batchTime)
 			ms, exists := seriesMap[sKey]
 			if !exists {
-				var unionSeriesID, unionCID string
+				unionCID := sKey
 				if ps.Shape.OneShot {
-					unionSeriesID = id.OneShotSeries(unionLibraryID, sKey)
 					unionCID = id.OneShotCID(sKey)
-				} else {
-					unionSeriesID = id.Series(unionLibraryID, sKey)
-					unionCID = sKey
 				}
 				displayPath := unionLib.Name
 				if sKey != "." {
 					displayPath = path.Join(unionLib.Name, sKey)
 				}
 				ms = &unionMergedSeries{
-					ID:              unionSeriesID,
 					CID:             unionCID,
 					Name:            ps.Name,
 					RelativePath:    displayPath,
 					OneShot:         ps.Shape.OneShot,
 					OneShotOverride: !ps.Shape.OneShot && ps.Shape.EffectiveOneShot(),
 					FileModifiedAt:  ps.FileModifiedAt,
+					IngestBatchAt:   psIngest,
 					BooksByKey:      make(map[string]*unionMergedBook),
 				}
 				seriesMap[sKey] = ms
 			}
 			if ms.OneShot != ps.Shape.OneShot {
 				continue
+			}
+			if psIngest != "" && (ms.IngestBatchAt == "" || psIngest < ms.IngestBatchAt) {
+				ms.IngestBatchAt = psIngest
 			}
 			physSeriesKey[ps.ID] = sKey
 			physSeriesIDs = append(physSeriesIDs, ps.ID)
@@ -354,6 +375,7 @@ WHERE s.library_id=? AND s.relative_path IN `+Placeholders(len(chunk)), args...)
 	// 2. Load existing union series for candidate CIDs via UNIQUE(library_id, cid).
 	candidateCIDs := candidateUnionCIDsForKeys(expandedKeys)
 	existingSeries := make(map[string]existingUnionSeries)
+	existingSeriesByCID := make(map[string]existingUnionSeries)
 	var existingSeriesIDs []string
 	for _, chunk := range chunkStrings(candidateCIDs, sqlInChunkSize) {
 		args := make([]any, 0, 1+len(chunk))
@@ -362,8 +384,9 @@ WHERE s.library_id=? AND s.relative_path IN `+Placeholders(len(chunk)), args...)
 			args = append(args, cid)
 		}
 		esRows, err := s.db.QueryContext(ctx, `
-SELECT id,cid,name,relative_path,one_shot,one_shot_override,file_modified_at,
- books_count,latest_book_modified_at,latest_book_created_at,sort_modified_at,sort_created_at,
+SELECT id,short_id,cid,name,relative_path,one_shot,one_shot_override,file_modified_at,
+ books_count,latest_book_modified_at,latest_book_created_at,
+ ingest_batch_at,latest_book_content_updated_at,sort_modified_at,sort_created_at,
  created_at,updated_at
 FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 		if err != nil {
@@ -372,8 +395,9 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 		for esRows.Next() {
 			var es existingUnionSeries
 			if err := esRows.Scan(
-				&es.ID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.OneShotOverride, &es.FileModifiedAt,
-				&es.BooksCount, &es.LatestBookModifiedAt, &es.LatestBookCreatedAt, &es.SortModifiedAt, &es.SortCreatedAt,
+				&es.ID, &es.ShortID, &es.CID, &es.Name, &es.RelativePath, &es.OneShot, &es.OneShotOverride, &es.FileModifiedAt,
+				&es.BooksCount, &es.LatestBookModifiedAt, &es.LatestBookCreatedAt,
+				&es.IngestBatchAt, &es.LatestBookContentUpdatedAt, &es.SortModifiedAt, &es.SortCreatedAt,
 				&es.CreatedAt, &es.UpdatedAt,
 			); err != nil {
 				esRows.Close()
@@ -381,6 +405,7 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 			}
 			if _, dup := existingSeries[es.ID]; !dup {
 				existingSeries[es.ID] = es
+				existingSeriesByCID[es.CID] = es
 				existingSeriesIDs = append(existingSeriesIDs, es.ID)
 			}
 		}
@@ -391,10 +416,11 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 		esRows.Close()
 	}
 
-	disambiguateUnionSeriesIDs(unionLibraryID, seriesMap, existingSeries)
+	disambiguateUnionSeriesIDs(seriesMap, existingSeriesByCID)
 
 	// 3. Load physical member books (by series_id IN) and existing union books (by series_id IN).
 	existingBooks := make(map[string]existingUnionBook)
+	existingBooksByFileID := make(map[string]existingUnionBook)
 	var existingBookIDs []string
 	physForceImages := make(map[string]struct{})
 
@@ -405,20 +431,26 @@ FROM series WHERE library_id=? AND cid IN `+Placeholders(len(chunk)), args...)
 				args[i] = sid
 			}
 			bRows, err := s.db.QueryContext(ctx, `
-SELECT id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,epub_mode_override
+SELECT id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,epub_mode_override,
+ created_at,content_updated_at,sort_created_at,sort_modified_at
 FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 			if err != nil {
 				return err
 			}
 			for bRows.Next() {
 				var (
-					bid, sid, lid, fid, pcid, name, pick, sha1, epubMode string
-					size                                                 int64
-					fcre, fmod                                           sql.NullString
-					numSort                                              float64
+					bid, bShortID, sid, lid, fid, pcid, name, pick, sha1, epubMode string
+					bCreatedAt, bContentUpd, bSortCre, bSortMod                    string
+					size                                                           int64
+					fcre, fmod                                                     sql.NullString
+					numSort                                                        float64
 				)
-				if err := bRows.Scan(&bid, &sid, &lid, &fid, &pcid, &name, &size, &pick, &sha1, &fcre, &fmod, &numSort, &epubMode); err != nil {
+				if err := bRows.Scan(
+					&bid, &bShortID, &sid, &lid, &fid, &pcid, &name, &size, &pick, &sha1,
+					&fcre, &fmod, &numSort, &epubMode,
+					&bCreatedAt, &bContentUpd, &bSortCre, &bSortMod,
+				); err != nil {
 					bRows.Close()
 					return err
 				}
@@ -426,11 +458,14 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 					epubMode = ""
 				}
 				if isUnion {
-					existingBooks[bid] = existingUnionBook{
-						ID: bid, SeriesID: sid, FileID: fid, ParentCID: pcid, Name: name,
+					eb := existingUnionBook{
+						ID: bid, ShortID: bShortID, SeriesID: sid, FileID: fid, ParentCID: pcid, Name: name,
 						Size: size, PickCode: pick, SHA1: sha1, FileCreatedAt: fcre, FileModifiedAt: fmod,
 						NumberSort: numSort, EPUBModeOverride: epubMode,
+						CreatedAt: bCreatedAt, ContentUpdatedAt: bContentUpd, SortCreatedAt: bSortCre, SortModifiedAt: bSortMod,
 					}
+					existingBooks[bid] = eb
+					existingBooksByFileID[fid] = eb
 					existingBookIDs = append(existingBookIDs, bid)
 					continue
 				}
@@ -447,10 +482,19 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 				if ms.OneShot {
 					bKey = sKey
 				}
+				srcCreated := NormalizeStoredBatchMillis(bCreatedAt, batchTime)
+				srcContentUpd := NormalizeStoredBatchMillis(firstNonEmpty(bContentUpd, bCreatedAt), batchTime)
+				srcSortCre := bSortCre
+				if srcSortCre == "" {
+					srcSortCre = BuildBookSortCreatedAt(srcCreated, nullStrVal(fcre), nullStrVal(fmod), batchTime)
+				}
+				srcSortMod := bSortMod
+				if srcSortMod == "" {
+					srcSortMod = BuildBookSortModifiedAt(srcContentUpd, nullStrVal(fmod), batchTime)
+				}
 				mb, exists := ms.BooksByKey[bKey]
 				if !exists {
 					mb = &unionMergedBook{
-						ID:               id.Book(unionLibraryID, bKey),
 						FileID:           bKey,
 						Name:             name,
 						Size:             size,
@@ -459,6 +503,10 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 						FileCreatedAt:    fcre,
 						FileModifiedAt:   fmod,
 						EPUBModeOverride: epubMode,
+						CreatedAt:        srcCreated,
+						ContentUpdatedAt: srcContentUpd,
+						SortCreatedAt:    srcSortCre,
+						SortModifiedAt:   srcSortMod,
 						WinPriority:      prio,
 					}
 					ms.BooksByKey[bKey] = mb
@@ -473,6 +521,10 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 						mb.SHA1 = sha1
 						mb.FileCreatedAt = fcre
 						mb.FileModifiedAt = fmod
+						mb.CreatedAt = srcCreated
+						mb.ContentUpdatedAt = srcContentUpd
+						mb.SortCreatedAt = srcSortCre
+						mb.SortModifiedAt = srcSortMod
 						mb.WinPriority = prio
 					}
 				}
@@ -508,7 +560,7 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 		return UnionScopedRefreshResult{}, err
 	}
 
-	// Sort books naturally per series and sources by priority; drop empty series.
+	// Anchor union books by natural key FileID, sort naturally per series, and drop empty series.
 	mergedList := make([]*unionMergedSeries, 0, len(seriesMap))
 	totalMergedBooks := 0
 	for _, ms := range seriesMap {
@@ -529,9 +581,17 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 			if natsort.Less(b.Name, a.Name) {
 				return 1
 			}
-			return strings.Compare(a.ID, b.ID)
+			return strings.Compare(a.FileID, b.FileID)
 		})
 		for idx, mb := range books {
+			if oldB, ok := existingBooksByFileID[mb.FileID]; ok {
+				mb.ID = oldB.ID
+				mb.ShortID = oldB.ShortID
+			} else {
+				tsid := id.NewTSID()
+				mb.ID = tsid
+				mb.ShortID = tsid
+			}
 			mb.NumberSort = float64(idx + 1)
 		}
 		ms.Books = books
@@ -539,6 +599,8 @@ FROM books WHERE series_id IN `+Placeholders(len(chunk)), args...)
 		totalMergedBooks += len(books)
 		mergedList = append(mergedList, ms)
 	}
+	existingBooksByFileID = nil
+	existingSeriesByCID = nil
 	slices.SortFunc(mergedList, func(a, b *unionMergedSeries) int { return strings.Compare(a.ID, b.ID) })
 	stats.SeriesCount = len(mergedList)
 	stats.BooksCount = totalMergedBooks
@@ -604,7 +666,7 @@ FROM union_book_sources WHERE union_book_id IN `+Placeholders(len(chunk)), args.
 	}
 
 	// 5. Diff desired vs existing in memory (identical to union.go).
-	now := nowText()
+	now := FormatBatchMillis(batchTime)
 	desiredSeriesIDs := make(map[string]struct{}, len(mergedList))
 	desiredBookIDs := make(map[string]struct{}, totalMergedBooks)
 	affectedSeriesIDs := make([]string, 0, len(mergedList))
@@ -679,6 +741,8 @@ FROM union_book_sources WHERE union_book_id IN `+Placeholders(len(chunk)), args.
 					oldB.Name != mb.Name || oldB.Size != mb.Size || oldB.PickCode != mb.PickCode ||
 					oldB.SHA1 != mb.SHA1 || !nullStrEqual(oldB.FileCreatedAt, mb.FileCreatedAt) ||
 					!nullStrEqual(oldB.FileModifiedAt, mb.FileModifiedAt) || oldB.NumberSort != mb.NumberSort ||
+					oldB.CreatedAt != mb.CreatedAt || oldB.ContentUpdatedAt != mb.ContentUpdatedAt ||
+					oldB.SortCreatedAt != mb.SortCreatedAt || oldB.SortModifiedAt != mb.SortModifiedAt ||
 					epubModeChanged
 			}
 			oldBSrc := existingBookSrc[mb.ID]
@@ -707,18 +771,19 @@ FROM union_book_sources WHERE union_book_id IN `+Placeholders(len(chunk)), args.
 		oldS, sExists := existingSeries[ms.ID]
 		change := unionSeriesChange{series: ms, insert: !sExists}
 		if !sExists {
-			computeUnionSeriesRollup(ms, now, now)
+			computeUnionSeriesRollup(ms, batchTime, now, now)
 		} else {
 			ms.OneShotOverride = ms.OneShotOverride || oldS.OneShotOverride
-			computeUnionSeriesRollup(ms, oldS.CreatedAt, oldS.UpdatedAt)
+			computeUnionSeriesRollup(ms, batchTime, oldS.CreatedAt, oldS.UpdatedAt)
 			change.update = oldS.CID != ms.CID || oldS.Name != ms.Name || oldS.RelativePath != ms.RelativePath ||
 				oldS.OneShot != ms.OneShot || oldS.OneShotOverride != ms.OneShotOverride || !nullStrEqual(oldS.FileModifiedAt, ms.FileModifiedAt) ||
 				oldS.BooksCount != ms.BooksCount || !nullStrEqual(oldS.LatestBookModifiedAt, ms.LatestBookModifiedAt) ||
 				!nullStrEqual(oldS.LatestBookCreatedAt, ms.LatestBookCreatedAt) ||
+				oldS.IngestBatchAt != ms.IngestBatchAt || oldS.LatestBookContentUpdatedAt != ms.LatestBookContentUpdatedAt ||
 				oldS.SortModifiedAt != ms.SortModifiedAt || oldS.SortCreatedAt != ms.SortCreatedAt ||
 				seriesWithBookChange[ms.ID]
 			if change.update {
-				computeUnionSeriesRollup(ms, oldS.CreatedAt, now)
+				computeUnionSeriesRollup(ms, batchTime, oldS.CreatedAt, now)
 			}
 		}
 		oldSSrc := existingSeriesSrc[ms.ID]

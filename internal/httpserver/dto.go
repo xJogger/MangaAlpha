@@ -1,5 +1,7 @@
 package httpserver
 
+import "math"
+
 type pageResponse[T any] struct {
 	Content          []T        `json:"content"`
 	Pageable         pageable   `json:"pageable"`
@@ -30,13 +32,18 @@ type sortObject struct {
 }
 
 func makePage[T any](content []T, page, size int, total int64, unpaged bool) pageResponse[T] {
+	if page < 0 {
+		page = 0
+	}
 	if size <= 0 {
 		size = 20
 	}
 	totalPages := int((total + int64(size) - 1) / int64(size))
+	offset := min(page, math.MaxInt/size) * size
 	if unpaged {
 		page = 0
 		size = len(content)
+		offset = 0
 		totalPages = 1
 		if total == 0 {
 			totalPages = 0
@@ -46,11 +53,11 @@ func makePage[T any](content []T, page, size int, total int64, unpaged bool) pag
 	return pageResponse[T]{
 		Content: content,
 		Pageable: pageable{
-			Sort: sortInfo, Offset: page * size, PageNumber: page, PageSize: size,
+			Sort: sortInfo, Offset: offset, PageNumber: page, PageSize: size,
 			Paged: !unpaged, Unpaged: unpaged,
 		},
 		TotalElements: total, TotalPages: totalPages,
-		Last: page+1 >= totalPages, Size: size, Number: page, Sort: sortInfo,
+		Last: totalPages == 0 || page >= totalPages-1, Size: size, Number: page, Sort: sortInfo,
 		NumberOfElements: len(content), First: page == 0, Empty: len(content) == 0,
 	}
 }

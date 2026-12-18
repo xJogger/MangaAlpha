@@ -536,37 +536,23 @@
     const serverTZ = (schedRes && schedRes.timezone) || '';
     const hiddenLibCount = allLibs.filter((l) => !l.enabled && !l.unionParentId).length;
     const subLibCount = allLibs.filter((l) => Boolean(l.unionParentId)).length;
-    const enabledLibs = allLibs.filter((l) => l.enabled);
-    const eligibleForNewUnion = allLibs.filter((l) => l.providerType !== 'union' && !l.unionParentId);
-
-    const libByID = new Map(allLibs.map((l) => [l.id, l]));
-    const unionIDs = new Set(allLibs.filter((l) => l.providerType === 'union').map((l) => l.id));
-    const subsByUnion = new Map();
-    allLibs.forEach((l) => {
-      if (!l.unionParentId || !unionIDs.has(l.unionParentId)) return;
-      if (!subsByUnion.has(l.unionParentId)) subsByUnion.set(l.unionParentId, []);
-      subsByUnion.get(l.unionParentId).push(l);
+    const ctl = createLibraryActionController({
+      allLibs,
+      schedulesMap,
+      sweepPrefsMap,
+      serverTZ,
+      extOverview,
+      navigateOnTaskStart: true,
+      isActive: () => body.isConnected !== false && (state.auth?.userId || '') === uid,
+      onMutated: () => { void refreshLibraries(); },
+      onBusyChange: () => { body.syncLibraryBatch?.(); },
     });
-    subsByUnion.forEach((list, parentID) => {
-      const parent = libByID.get(parentID);
-      const orderMap = new Map((parent && parent.unionLayers || []).map((ly, idx) => [ly.memberLibraryId, idx]));
-      list.sort((a, b) => {
-        const pa = orderMap.has(a.id) ? orderMap.get(a.id) : Number(a.unionPriority || 0);
-        const pb = orderMap.has(b.id) ? orderMap.get(b.id) : Number(b.unionPriority || 0);
-        return pa - pb || a.name.localeCompare(b.name);
-      });
-    });
-    const topLibs = allLibs.filter((l) => !l.unionParentId || !unionIDs.has(l.unionParentId));
-
-    const extSources = Array.isArray(extOverview?.sources) ? extOverview.sources : [];
-    const libraryChains = extOverview?.libraryChains || {};
-    const chainCandidates = extOverview?.chainCandidates || [
-      { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: Boolean(extOverview?.archive?.ready), enabled: true },
-      ...extSources.filter((source) => source.kind === 'offline_sqlite'),
-    ];
-    const hasOnlineCapable = extOverview?.hasOnlineCapable
-      ?? extSources.some((source) => source.enabled && source.onlineEnabled);
-    const sourcesByID = new Map([...extSources, ...chainCandidates].map((source) => [source.id, source]));
+    const {
+      libByID, subsByUnion, topLibs, enabledLibs, eligibleForNewUnion,
+      libraryChains, chainCandidates, hasOnlineCapable, sourcesByID,
+      oneshotRule, sameOneshotRule, oneshotBadges, renderUnionPicker,
+      scannable, refreshUnion,
+    } = ctl;
     const chainNeedsRematchForLib = (lib) => Boolean(lib && lib.enabled !== false && lib.metadataChainNeedsRematch);
     const rematchLibsCount = topLibs.filter((lib) => !lib.unionParentId && lib.enabled !== false && chainNeedsRematchForLib(lib)).length;
     const scrapeModes = [
@@ -574,90 +560,6 @@
       ['retry_unmatched', '重试未命中', ''],
       ['force', '全量重匹配', '顺延链变更时使用，大库耗时较长'],
     ];
-    const libLayerList = (lib, memberIDsOverride = null) => {
-      if (!lib || lib.providerType !== 'union') return [];
-      if (Array.isArray(memberIDsOverride)) {
-        return memberIDsOverride.map((mid) => {
-          const existing = (lib.unionLayers || []).find((ly) => ly.memberLibraryId === mid);
-          if (existing) return existing;
-          const m = libByID.get(mid);
-          return m ? { memberLibraryId: m.id, memberLibraryName: m.name, providerType: m.providerType, webdavAccountName: m.webdavAccountName } : null;
-        }).filter(Boolean);
-      }
-      return Array.isArray(lib.unionLayers) ? lib.unionLayers : [];
-    };
-    const libHasLocal = (lib, memberIDsOverride = null) => {
-      if (!lib) return false;
-      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType === 'local');
-      return lib.providerType === 'local';
-    };
-    const libHasRemote = (lib, memberIDsOverride = null) => {
-      if (!lib) return false;
-      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local');
-      return lib.providerType !== 'local';
-    };
-    const defaultSweepMembers = (lib, memberIDsOverride = null) => {
-      const layers = libLayerList(lib, memberIDsOverride);
-      if (!layers.length) return [];
-      const valid = new Set(layers.map((ly) => ly.memberLibraryId));
-      const saved = sweepPrefsMap[lib.id];
-      if (saved && saved.remembered) {
-        return (Array.isArray(saved.scanMemberLibraryIds) ? saved.scanMemberLibraryIds : []).filter((id) => valid.has(id));
-      }
-      const sched = schedulesMap[lib.id];
-      if (sched && Array.isArray(sched.scanMemberLibraryIds) && sched.scanMemberLibraryIds.length > 0) {
-        return sched.scanMemberLibraryIds.filter((id) => valid.has(id));
-      }
-      return layers.filter((ly) => ly.providerType === 'local').map((ly) => ly.memberLibraryId);
-    };
-    const buildSweepCoverFieldsHTML = (prefix, { hasLocal, hasRemote, extractLocal = false, extractRemote = false, remoteLimit = 5 }) => {
-      const isUnlim = Number(remoteLimit) === -1;
-      const numLimit = Number(remoteLimit) > 0 ? Number(remoteLimit) : 5;
-      return `
-        ${hasLocal ? `<div class="field"><label class="check-row"><input type="checkbox" id="${prefix}-local" ${extractLocal ? 'checked' : ''}><span>本地库未匹配提取封面（全量处理，零网盘风控）</span></label></div>` : ''}
-        ${hasRemote ? `<div class="field">
-          <label class="check-row"><input type="checkbox" id="${prefix}-remote" ${extractRemote ? 'checked' : ''}><span>网络库未匹配提取封面</span></label>
-          <div id="${prefix}-remote-limit-wrap" style="margin:6px 0 0 24px;display:${extractRemote ? 'flex' : 'none'};align-items:center;gap:10px;flex-wrap:wrap">
-            <label for="${prefix}-remote-limit" style="font-size:12.5px;color:var(--text-secondary);margin:0">单次上限</label>
-            <input type="number" id="${prefix}-remote-limit" min="1" max="10000" value="${numLimit}" style="max-width:120px" ${isUnlim ? 'disabled' : ''}>
-            <label class="check-row" style="margin:0"><input type="checkbox" id="${prefix}-remote-unlimited" ${isUnlim ? 'checked' : ''}><span>不限数量（大库远程拆包可能触发网盘风控）</span></label>
-          </div>
-        </div>` : ''}`;
-    };
-    const bindSweepCoverFields = (prefix) => {
-      const localCb = document.getElementById(`${prefix}-local`);
-      const remoteCb = document.getElementById(`${prefix}-remote`);
-      const limitWrap = document.getElementById(`${prefix}-remote-limit-wrap`);
-      const limitInput = document.getElementById(`${prefix}-remote-limit`);
-      const unlimCb = document.getElementById(`${prefix}-remote-unlimited`);
-      const sync = () => {
-        if (limitWrap && remoteCb) limitWrap.style.display = remoteCb.checked ? 'flex' : 'none';
-        if (limitInput && unlimCb) limitInput.disabled = unlimCb.checked;
-      };
-      if (remoteCb) remoteCb.onchange = sync;
-      if (unlimCb) unlimCb.onchange = sync;
-      sync();
-      return {
-        validate: () => {
-          if (!remoteCb || !remoteCb.checked || (unlimCb && unlimCb.checked)) return true;
-          const n = Number(limitInput && limitInput.value);
-          if (!Number.isInteger(n) || n < 1 || n > 10000) {
-            if (limitInput && typeof limitInput.reportValidity === 'function') limitInput.reportValidity();
-            toast('网络库提取封面上限需为 1 ~ 10000 的整数', 'error');
-            return false;
-          }
-          return true;
-        },
-        read: () => {
-          const extractLocalCover = Boolean(localCb && localCb.checked);
-          const extractRemoteCover = Boolean(remoteCb && remoteCb.checked);
-          const unlim = Boolean(unlimCb && unlimCb.checked);
-          const rawNum = Number(limitInput && limitInput.value);
-          const remoteCoverLimit = unlim ? -1 : (Number.isInteger(rawNum) && rawNum >= 1 && rawNum <= 10000 ? rawNum : 5);
-          return { extractLocalCover, extractRemoteCover, remoteCoverLimit };
-        },
-      };
-    };
     const onlineScrapeHTML = (attrs) => hasOnlineCapable
       ? `<div class="action-menu-divider"></div><label class="action-menu-check check-row"><input type="checkbox" ${attrs}><span>允许低速在线补全</span></label>` : '';
     const renderScrapeMenuItems = (attrFn, disabledAttr) => scrapeModes.map(([mode, label, hint]) => (
@@ -681,73 +583,6 @@
     const prevLibOnlineChecked = new Set(Array.from(body.querySelectorAll('input[data-lib-scrape-online]'))
       .filter((box) => box.checked)
       .map((box) => box.getAttribute('data-lib-scrape-online')));
-    const oneshotRule = (lib) => ({
-      oneShot: Boolean(lib.oneShot),
-      oneshotsDirectory: (lib.oneshotsDirectory || '').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''),
-    });
-    const sameOneshotRule = (a, b) => {
-      if (a.oneShot !== b.oneShot) return false;
-      if (a.oneShot) return true;
-      const literal = b.oneshotsDirectory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      return new RegExp(`^${literal}$`, 'iu').test(a.oneshotsDirectory);
-    };
-    const sameOneshotFields = (a, b) => a.oneShot === b.oneShot && a.oneshotsDirectory === b.oneshotsDirectory;
-    const oneshotBadges = (lib, showStandard = false) => {
-      const { oneShot, oneshotsDirectory } = oneshotRule(lib);
-      return `${oneShot ? '<span class="badge badge-accent">全库单篇</span>' : ''}
-        ${oneshotsDirectory ? `<span class="badge badge-accent">单篇目录：${esc(oneshotsDirectory)}</span>` : ''}
-        ${showStandard && !oneShot && !oneshotsDirectory ? '<span class="badge">标准连载</span>' : ''}`;
-    };
-    const oneshotFields = (prefix, lib) => {
-      const disabled = lib.unionParentId ? 'disabled' : '';
-      return `
-        <div class="field"><label class="check-row">
-          <input type="checkbox" id="${prefix}-oneshot" ${lib.oneShot ? 'checked' : ''} ${disabled}>
-          <span>One-Shots 单本漫画库模式</span>
-        </label></div>
-        <div class="field">
-          <div class="field-label-row">
-            <label for="${prefix}-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
-            <button type="button" class="btn btn-sm" id="${prefix}-oneshots-fill" ${disabled}>填入 _oneshots</button>
-          </div>
-          <input type="text" id="${prefix}-oneshots-dir" value="${esc(lib.oneshotsDirectory || '')}" placeholder="留空表示不启用；例如：_oneshots" ${disabled}>
-          <div class="field-hint" id="${prefix}-oneshots-dir-hint"></div>
-        </div>`;
-    };
-    const bindOneshotFields = (prefix, lib, save, defaultLabel) => {
-      const checkbox = document.getElementById(`${prefix}-oneshot`);
-      const directory = document.getElementById(`${prefix}-oneshots-dir`);
-      const hint = document.getElementById(`${prefix}-oneshots-dir-hint`);
-      const original = oneshotRule(lib);
-      const getRule = () => oneshotRule({ oneShot: checkbox.checked, oneshotsDirectory: directory.value });
-      const sync = () => {
-        if (!save.disabled) save.textContent = sameOneshotFields(original, getRule()) ? defaultLabel : '保存并重新分组…';
-        const ruleHint = checkbox.checked
-          ? '全库所有压缩包已作为单篇处理，单篇目录名可留空。'
-          : '该子目录下的漫画文件将独立识别为单篇。';
-        hint.textContent = lib.unionParentId
-          ? '由所属联合库统一管理，请在联合库编辑中修改'
-          : `${ruleHint}修改后将自动在本地重新分组（无需重扫存储源）。`;
-      };
-      document.getElementById(`${prefix}-oneshots-fill`).onclick = () => {
-        if (directory.disabled) return;
-        directory.value = '_oneshots';
-        sync();
-      };
-      checkbox.onchange = directory.oninput = sync;
-      sync();
-      return getRule;
-    };
-    const reportLibraryUpdate = (res, label, defaultMessage) => {
-      if (res?.regroupNeedsRescan) {
-        toast(`${label}已更新，历史数据需要手动扫描一次以完成重新分组`);
-      } else if (res?.regrouped) {
-        const moved = Number(res.regroupMovedBooks || 0);
-        toast(`${label}已更新并在本地完成重新分组${moved > 0 ? `（移动 ${moved} 册）` : ''}，无需重扫存储源`);
-      } else {
-        toast(defaultMessage);
-      }
-    };
 
     const renderWatchBadgeHTML = (lib) => {
       if (!lib || lib.providerType !== 'local' || !lib.watchEnabled) return '';
@@ -931,58 +766,6 @@
             </div>`}
       </div>
     `;
-
-    // Interactive union layer picker (shared by create modal & edit union modal)
-    const renderUnionPicker = (containerEl, candidates, selectedIDs, onChange) => {
-      if (!containerEl) return;
-      const byID = new Map(candidates.map((c) => [c.id, c]));
-      const ordered = [
-        ...selectedIDs.filter((id) => byID.has(id)).map((id) => ({ lib: byID.get(id), checked: true })),
-        ...candidates.filter((c) => !selectedIDs.includes(c.id)).map((c) => ({ lib: c, checked: false })),
-      ];
-      const activeIdx = (id) => selectedIDs.indexOf(id);
-      containerEl.innerHTML = ordered.map(({ lib, checked }) => {
-        const idx = activeIdx(lib.id);
-        return `
-          <div class="union-layer-item">
-            <label class="check-row" style="margin:0;flex:1;min-width:0">
-              <input type="checkbox" data-upick-id="${esc(lib.id)}" ${checked ? 'checked' : ''}>
-              <span>${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(lib.name)}</span>
-              <span class="badge">${esc(providerLabel(lib.providerType, lib.webdavAccountName))}</span>
-              ${oneshotBadges(lib, true)}
-            </label>
-            ${checked ? `
-              <div style="display:flex;gap:4px">
-                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
-                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="1" ${idx === selectedIDs.length - 1 ? 'disabled' : ''}>↓</button>
-              </div>` : ''}
-          </div>`;
-      }).join('');
-      containerEl.querySelectorAll('input[data-upick-id]').forEach((cb) => {
-        cb.onchange = () => {
-          const id = cb.getAttribute('data-upick-id');
-          let next = selectedIDs.slice();
-          if (cb.checked) {
-            if (!next.includes(id)) next.push(id);
-          } else {
-            next = next.filter((x) => x !== id);
-          }
-          onChange(next);
-        };
-      });
-      containerEl.querySelectorAll('button[data-upick-move]').forEach((btn) => {
-        btn.onclick = () => {
-          const id = btn.getAttribute('data-upick-move');
-          const dir = Number(btn.getAttribute('data-dir'));
-          const idx = selectedIDs.indexOf(id);
-          const swap = idx + dir;
-          if (idx < 0 || swap < 0 || swap >= selectedIDs.length) return;
-          const next = selectedIDs.slice();
-          [next[idx], next[swap]] = [next[swap], next[idx]];
-          onChange(next);
-        };
-      });
-    };
 
     const openCreateLibraryModal = () => {
       let newUnionSelected = [];
@@ -1243,344 +1026,25 @@
     });
 
     body.querySelectorAll('button[data-lib-schedule]').forEach((btn) => {
-      btn.onclick = () => {
-        const libID = btn.getAttribute('data-lib-schedule');
-        const lib = allLibs.find((x) => x.id === libID);
-        if (!lib) return;
-        const existing = schedulesMap[libID] || {
-          libraryId: libID,
-          enabled: false,
-          frequency: 'daily',
-          weekday: 0,
-          timeOfDay: '03:00',
-          scanMemberLibraryIds: [],
-          autoBangumi: true,
-          autoCoverLimit: 0,
-        };
-        const isUnion = lib.providerType === 'union';
-        const isSub = Boolean(lib.unionParentId);
-        const allowUnlimitedCover = lib.providerType === 'local' || isUnion;
-        openModal({
-          title: `定时任务 · ${lib.name}`,
-          maxWidth: '520px',
-          bodyHTML: `
-            <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted)">
-              按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。'}
-            </p>
-            <div class="field">
-              <label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时任务</span></label>
-            </div>
-            <div class="grid-2">
-              <div class="field">
-                <label>执行频率</label>
-                <select id="sch-freq">
-                  <option value="daily" ${existing.frequency !== 'weekly' ? 'selected' : ''}>每日固定时间</option>
-                  <option value="weekly" ${existing.frequency === 'weekly' ? 'selected' : ''}>每周固定时间</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>触发时间（24 小时制）</label>
-                <input type="time" id="sch-time" value="${esc(existing.timeOfDay || '03:00')}" required>
-              </div>
-            </div>
-            <div class="field" id="sch-weekday-wrap" style="${existing.frequency === 'weekly' ? '' : 'display:none'}">
-              <label>每周触发星期</label>
-              <select id="sch-weekday">
-                ${WEEKDAY_NAMES.map((name, idx) => `<option value="${idx}" ${Number(existing.weekday) === idx ? 'selected' : ''}>${name}</option>`).join('')}
-              </select>
-            </div>
-            ${isUnion ? `
-              <div class="field">
-                <label>定时触发前需要扫描的子库（可只勾选最上层本地/SMB 库）</label>
-                <div class="union-layer-list">
-                  ${(lib.unionLayers || []).map((ly, idx) => `
-                    <label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
-                      <input type="checkbox" class="sch-member-cb" value="${esc(ly.memberLibraryId)}" ${(existing.scanMemberLibraryIds || []).includes(ly.memberLibraryId) ? 'checked' : ''}>
-                      <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
-                      <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
-                    </label>`).join('')}
-                </div>
-              </div>` : ''}
-            ${!isSub ? `
-              <div class="field">
-                <label class="check-row"><input type="checkbox" id="sch-bgm" ${existing.autoBangumi !== false ? 'checked' : ''}><span>扫库成功后自动执行元数据刮削（增量匹配新作品）</span></label>
-              </div>
-              <div class="field">
-                <label>未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）</label>
-                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                  <input type="number" id="sch-cover-limit" min="0" max="10000" value="${existing.autoCoverLimit < 0 ? 0 : Number(existing.autoCoverLimit || 0)}" style="max-width:140px" ${existing.autoCoverLimit === -1 ? 'disabled' : ''}>
-                  ${allowUnlimitedCover ? `<label class="check-row" style="margin:0"><input type="checkbox" id="sch-cover-unlimited" ${existing.autoCoverLimit === -1 ? 'checked' : ''}><span>不限数量</span></label>` : ''}
-                </div>
-              </div>` : ''}
-          `,
-          footHTML: `
-            ${!isSub ? '<button type="button" class="btn" id="sch-run">手动运行</button>' : ''}
-            <button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
-          onMount: (modalBody) => {
-            const freqSel = document.getElementById('sch-freq');
-            const wdWrap = document.getElementById('sch-weekday-wrap');
-            const enabled = document.getElementById('sch-enabled');
-            const weekday = document.getElementById('sch-weekday');
-            const time = document.getElementById('sch-time');
-            freqSel.onchange = () => { wdWrap.style.display = freqSel.value === 'weekly' ? '' : 'none'; };
-            const unlim = document.getElementById('sch-cover-unlimited');
-            const limInput = document.getElementById('sch-cover-limit');
-            const autoBangumi = document.getElementById('sch-bgm');
-            const members = Array.from(modalBody.querySelectorAll('.sch-member-cb'));
-            const saveBtn = document.getElementById('sch-save');
-            const runBtn = document.getElementById('sch-run');
-            const uid = state.auth?.userId;
-            const isCurrent = () => saveBtn.isConnected && state.auth?.userId === uid;
-            const headers = uid ? { 'X-FK115-User-Id': uid } : undefined;
-            if (unlim) unlim.onchange = () => { limInput.disabled = unlim.checked; };
-            const readSchedule = () => ({
-              enabled: enabled.checked,
-              frequency: freqSel.value,
-              weekday: Number(weekday.value || 0),
-              timeOfDay: time.value,
-              scanMemberLibraryIds: members.filter((el) => el.checked).map((el) => el.value),
-              autoBangumi: Boolean(autoBangumi?.checked),
-              autoCoverLimit: unlim?.checked ? -1 : Number(limInput?.value || 0),
-            });
-            let savedSchedule = JSON.stringify(readSchedule());
-            const submitSchedule = async (run) => {
-              if (saveBtn.disabled || !isCurrent()) return;
-              if (!time.reportValidity() || (limInput && !limInput.reportValidity())) return;
-              const schedule = readSchedule();
-              const snapshot = JSON.stringify(schedule);
-              saveBtn.disabled = true;
-              if (runBtn) runBtn.disabled = true;
-              try {
-                if (!run || snapshot !== savedSchedule) {
-                  const saved = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/schedule`, {
-                    method: 'PUT', body: schedule, headers,
-                  });
-                  if (!isCurrent()) return;
-                  schedulesMap[libID] = saved;
-                  savedSchedule = snapshot;
-                  toast('定时任务配置已保存');
-                }
-                if (run) {
-                  await api('/admin/api/pipelines', { method: 'POST', body: { libraryId: libID }, headers });
-                  if (!isCurrent()) return;
-                  toast('任务已启动');
-                  closeModal();
-                  navigate('/admin?tab=jobs&section=pipelines');
-                } else {
-                  closeModal();
-                  void refreshLibraries();
-                }
-              } catch (err) {
-                if (isCurrent()) toast(err.message, 'error');
-              } finally {
-                saveBtn.disabled = false;
-                if (runBtn) runBtn.disabled = false;
-              }
-            };
-            saveBtn.onclick = () => submitSchedule(false);
-            if (runBtn) runBtn.onclick = () => submitSchedule(true);
-          },
-        });
-      };
+      btn.onclick = () => ctl.openScheduleModal(btn.getAttribute('data-lib-schedule'));
     });
 
     body.querySelectorAll('button[data-lib-edit-union]').forEach((btn) => {
-      btn.onclick = () => {
-        const libID = btn.getAttribute('data-lib-edit-union');
-        const lib = allLibs.find((x) => x.id === libID);
-        if (!lib) return;
-        const candidates = allLibs.filter((x) => x.providerType !== 'union' && (!x.unionParentId || x.unionParentId === libID));
-        let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
-        const originalRule = oneshotRule(lib);
-        const rules = selected.map((id) => oneshotRule(libByID.get(id)));
-        const mixedRules = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
-        const savedPref = sweepPrefsMap[libID] || {};
-        let sweepDraft = {
-          remembered: Boolean(savedPref.remembered),
-          extractLocalCover: Boolean(savedPref.extractLocalCover),
-          extractRemoteCover: Boolean(savedPref.extractRemoteCover),
-          remoteCoverLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
-          scanMemberLibraryIds: defaultSweepMembers(lib, selected),
-        };
-        openModal({
-          title: `编辑联合库 · ${lib.name}`,
-          maxWidth: '540px',
-          bodyHTML: `
-            <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
-            <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
-            ${oneshotFields('eu', lib)}
-            ${mixedRules ? '<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">将以上 One-shot 规则应用到全部成员</label></div>' : ''}
-            <div class="field">
-              <label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label>
-              <div id="eu-picker" class="union-layer-list"></div>
-            </div>
-            <section class="modal-form-section" id="eu-sweep-pref-section">
-              <h4>手动扫库默认选项</h4>
-              <div class="field"><label class="check-row"><input type="checkbox" id="eu-sweep-remember" ${sweepDraft.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
-              <div id="eu-sweep-dynamic-wrap"></div>
-            </section>
-          `,
-          footHTML: `<button type="button" class="btn btn-primary" id="eu-save">保存并重新合并</button>`,
-          onMount: () => {
-            let sweepCoverCtl = null;
-            const syncDraftFromDOM = () => {
-              const remEl = document.getElementById('eu-sweep-remember');
-              if (remEl) sweepDraft.remembered = Boolean(remEl.checked);
-              if (sweepCoverCtl) {
-                const cov = sweepCoverCtl.read();
-                if (document.getElementById('eu-sweep-local')) sweepDraft.extractLocalCover = cov.extractLocalCover;
-                if (document.getElementById('eu-sweep-remote')) {
-                  sweepDraft.extractRemoteCover = cov.extractRemoteCover;
-                  sweepDraft.remoteCoverLimit = cov.remoteCoverLimit;
-                }
-              }
-              const dyn = document.getElementById('eu-sweep-dynamic-wrap');
-              if (dyn) {
-                const cbs = Array.from(dyn.querySelectorAll('.eu-sweep-member-cb'));
-                if (cbs.length > 0) {
-                  sweepDraft.scanMemberLibraryIds = cbs.filter((cb) => cb.checked).map((cb) => cb.value);
-                }
-              }
-            };
-            const paintSweepDynamic = () => {
-              const dyn = document.getElementById('eu-sweep-dynamic-wrap');
-              if (!dyn) return;
-              const layers = libLayerList(lib, selected);
-              const validSet = new Set(layers.map((ly) => ly.memberLibraryId));
-              sweepDraft.scanMemberLibraryIds = sweepDraft.scanMemberLibraryIds.filter((id) => validSet.has(id));
-              dyn.innerHTML = `
-                ${layers.length > 0 ? `<div class="field">
-                  <label>手动扫库默认扫描的物理子库</label>
-                  <div class="union-layer-list">
-                    ${layers.map((ly, idx) => `
-                      <label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
-                        <input type="checkbox" class="eu-sweep-member-cb" value="${esc(ly.memberLibraryId)}" ${sweepDraft.scanMemberLibraryIds.includes(ly.memberLibraryId) ? 'checked' : ''}>
-                        <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
-                        <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
-                      </label>`).join('')}
-                  </div>
-                </div>` : ''}
-                ${buildSweepCoverFieldsHTML('eu-sweep', {
-                  hasLocal: libHasLocal(lib, selected),
-                  hasRemote: libHasRemote(lib, selected),
-                  extractLocal: sweepDraft.extractLocalCover,
-                  extractRemote: sweepDraft.extractRemoteCover,
-                  remoteLimit: sweepDraft.remoteCoverLimit,
-                })}`;
-              sweepCoverCtl = bindSweepCoverFields('eu-sweep');
-            };
-            const readUnionSweepPref = () => {
-              syncDraftFromDOM();
-              const hasL = libHasLocal(lib, selected);
-              const hasR = libHasRemote(lib, selected);
-              return {
-                remembered: Boolean(sweepDraft.remembered),
-                extractLocalCover: hasL && Boolean(sweepDraft.extractLocalCover),
-                extractRemoteCover: hasR && Boolean(sweepDraft.extractRemoteCover),
-                remoteCoverLimit: sweepDraft.remoteCoverLimit,
-                scanMemberLibraryIds: sweepDraft.scanMemberLibraryIds.slice(),
-              };
-            };
-            const paint = () => {
-              renderUnionPicker(document.getElementById('eu-picker'), candidates, selected, (next) => {
-                syncDraftFromDOM();
-                selected = next;
-                paint();
-              });
-              paintSweepDynamic();
-            };
-            paint();
-            const initialSweepSnap = JSON.stringify(readUnionSweepPref());
-            const saveBtn = document.getElementById('eu-save');
-            const defaultLabel = '保存并重新合并';
-            const getRule = bindOneshotFields('eu', lib, saveBtn, defaultLabel);
-            saveBtn.onclick = async () => {
-              if (saveBtn.disabled) return;
-              if (selected.length === 0) { toast('联合库至少需要保留一个物理子库', 'error'); return; }
-              const nextSweep = readUnionSweepPref();
-              const sweepChanged = JSON.stringify(nextSweep) !== initialSweepSnap;
-              if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
-              const origText = saveBtn.textContent;
-              saveBtn.disabled = true;
-              saveBtn.textContent = origText === defaultLabel ? '保存并合并中…' : '正在重新分组…';
-              try {
-                const rule = getRule();
-                const applyRule = !sameOneshotFields(originalRule, rule) || document.getElementById('eu-unify-rule')?.checked;
-                const res = await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
-                  method: 'PUT',
-                  body: {
-                    name: document.getElementById('eu-name').value.trim(),
-                    enabled: !document.getElementById('eu-hidden').checked,
-                    memberLibraryIds: selected,
-                    ...(applyRule ? rule : {}),
-                  },
-                });
-                state.libraries = [];
-                if (sweepChanged) {
-                  sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, {
-                    method: 'PUT',
-                    body: nextSweep,
-                  });
-                }
-                reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
-                closeModal();
-                void refreshLibraries();
-              } catch (err) {
-                saveBtn.disabled = false;
-                saveBtn.textContent = origText;
-                toast(err.message, 'error');
-              }
-            };
-          },
-        });
-      };
+      btn.onclick = () => ctl.openEditUnionModal(btn.getAttribute('data-lib-edit-union'));
     });
 
     body.querySelectorAll('button[data-lib-toggle-hide]').forEach((btn) => {
-      btn.onclick = async () => {
-        const libID = btn.getAttribute('data-lib-toggle-hide');
-        const libName = btn.getAttribute('data-lib-name') || '';
-        const nextEnabled = btn.getAttribute('data-lib-next-enabled') === 'true';
-        btn.disabled = true;
-        try {
-          await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
-            method: 'PUT',
-            body: { enabled: nextEnabled },
-          });
-          state.libraries = [];
-          toast(nextEnabled
-            ? `已恢复显示书库「${libName}」`
-            : `已隐藏书库「${libName}」（数据完整保留，相关运行中任务已自动中止）`);
-          void refreshLibraries();
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message, 'error');
-        }
-      };
+      btn.onclick = () => ctl.toggleHideLibrary(
+        btn.getAttribute('data-lib-toggle-hide'),
+        btn.getAttribute('data-lib-next-enabled') === 'true',
+        btn,
+        btn.getAttribute('data-lib-name') || '',
+      );
     });
 
-    const scannable = (lib) => lib.providerType !== 'union';
     body.querySelectorAll('button[data-lib-scan]').forEach((btn) => {
-      btn.onclick = async () => {
-        const lib = libByID.get(btn.getAttribute('data-lib-scan'));
-        const userId = state.auth?.userId;
-        if (!lib?.enabled || !scannable(lib) || btn.disabled || !userId) return;
-        const headers = { 'X-FK115-User-Id': userId };
-        const active = () => btn.isConnected && state.auth?.userId === userId;
-        btn.disabled = true;
-        try {
-          await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
-          if (!active()) return;
-          toast('扫描任务已启动');
-          navigate('/admin?tab=jobs&section=scans');
-        } catch (err) {
-          if (active()) toast(err.message, 'error');
-        } finally {
-          btn.disabled = false;
-        }
-      };
+      btn.onclick = () => ctl.scanLibrary(btn.getAttribute('data-lib-scan'), btn);
     });
-    const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
     const batchSweep = document.getElementById('lib-batch-sweep');
     const batchStandaloneBtn = document.getElementById('lib-batch-standalone-btn');
     const batchScan = document.getElementById('lib-batch-scan');
@@ -1597,7 +1061,6 @@
     const libraryBoxes = Array.from(body.querySelectorAll('input[data-lib-select]'));
     const memberBadges = Array.from(body.querySelectorAll('[data-union-selected]'));
     let scanning = false;
-    let sweeping = false;
     const selectedLibraries = () => Array.from(selectedLibIds, (id) => libByID.get(id)).filter((lib) => lib.enabled);
     const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
     const syncLibBatch = () => {
@@ -1607,7 +1070,7 @@
       batchCount.textContent = `已选 ${selected.length} 个`;
       batchScan.textContent = `批量扫描 (${selected.length})`;
       if (batchSweep) batchSweep.textContent = `扫库 (${selected.length})`;
-      const busy = scanning || sweeping || Boolean(state.extMetaBatchSubmitting);
+      const busy = scanning || ctl.isSweeping() || Boolean(state.extMetaBatchSubmitting);
       const standaloneDisabled = busy || selected.length === 0;
       if (batchSweep) batchSweep.disabled = standaloneDisabled;
       if (batchStandaloneBtn) {
@@ -1639,13 +1102,424 @@
         badge.textContent = count ? `已选 ${count} 个子库` : '';
       });
     };
+    librarySweepButtons.forEach((btn) => {
+      btn.onclick = () => {
+        const lib = libByID.get(btn.getAttribute('data-lib-sweep'));
+        if (!lib || !lib.enabled || lib.unionParentId) return;
+        return ctl.triggerSweepForLibraries([lib]);
+      };
+    });
+    if (batchSweep) {
+      batchSweep.onclick = () => {
+        if (batchSweep.disabled) return;
+        return ctl.triggerSweepForLibraries(selectedLibraries());
+      };
+    }
+    libraryBoxes.forEach((box) => {
+      box.onchange = () => {
+        if (box.disabled) return;
+        const id = box.getAttribute('data-lib-select');
+        if (box.checked) selectedLibIds.add(id);
+        else selectedLibIds.delete(id);
+        syncLibBatch();
+      };
+    });
+    if (batchSelectAll) batchSelectAll.onclick = () => {
+      if (batchSelectAll.disabled) return;
+      enabledLibs.forEach((lib) => selectedLibIds.add(lib.id));
+      syncLibBatch();
+    };
+    if (batchClear) batchClear.onclick = () => {
+      if (batchClear.disabled) return;
+      selectedLibIds.clear();
+      syncLibBatch();
+    };
+    if (batchScan) batchScan.onclick = async () => {
+      const userId = state.auth?.userId;
+      if (batchScan.disabled || !userId) return;
+      const libraries = selectedLibraries();
+      const headers = { 'X-FK115-User-Id': userId };
+      const active = () => batchScan.isConnected && state.auth?.userId === userId;
+      scanning = true;
+      syncLibBatch();
+      try {
+        const physicalIDs = libraries.filter(scannable).map((lib) => lib.id);
+        const batch = physicalIDs.length
+          ? await api('/admin/api/scans', { method: 'POST', headers, body: { libraryIds: physicalIDs } })
+          : {};
+        const { started = 0, alreadyQueued = 0 } = batch;
+        let failed = batch.failed ?? 0;
+        let refreshed = 0;
+        for (const lib of libraries.filter((item) => !scannable(item))) {
+          if (!active()) return;
+          try {
+            await refreshUnion(lib.id, headers);
+            refreshed += 1;
+          } catch (_) {
+            failed += 1;
+          }
+        }
+        if (!active()) return;
+        if (started || alreadyQueued) {
+          const unions = refreshed ? `，已刷新 ${refreshed} 个联合库合并视图` : '';
+          toast(`已提交 ${started} 个书库扫描，已在队列或运行 ${alreadyQueued} 个${unions}，失败 ${failed} 个`, failed ? 'error' : 'ok');
+          navigate('/admin?tab=jobs&section=scans');
+        } else if (refreshed) {
+          toast(`已刷新 ${refreshed} 个联合库合并视图${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'error' : 'ok');
+          await refreshLibraries();
+        } else {
+          toast(`批量扫描失败 ${failed} 个`, 'error');
+        }
+      } catch (err) {
+        if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
+      } finally {
+        scanning = false;
+        syncLibBatch();
+      }
+    };
+
+    batchScrapeButtons.forEach((btn) => {
+      btn.onclick = () => ctl.triggerLibScrape(btn, selectedTopLevelIDs(), btn.getAttribute('data-lib-batch-scrape'), Boolean(batchOnline?.checked));
+    });
+    libraryScrapeButtons.forEach((btn) => {
+      const id = btn.getAttribute('data-lib-scrape');
+      btn.onclick = () => {
+        const onlineBox = libOnlineByID.get(id) || (typeof btn.closest === 'function' ? btn.closest('.action-menu-panel')?.querySelector('[data-lib-scrape-online]') : null);
+        return ctl.triggerLibScrape(btn, [id], btn.getAttribute('data-scrape-mode'), Boolean(hasOnlineCapable && onlineBox?.checked), id);
+      };
+    });
+    body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
+      const id = btn.getAttribute('data-lib-chain-edit');
+      btn.onclick = () => ctl.openChainModal(id);
+    });
+    const dismissChainReminder = async (btn, libraryId, okMsg) => {
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const payload = libraryId ? { libraryId } : {};
+        await api('/admin/api/metadata/chain-reminder/dismiss', { method: 'POST', body: payload });
+        toast(okMsg);
+        void refreshLibraries();
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message || '忽略顺延链提醒失败', 'error');
+      }
+    };
+    const dismissAllBtn = body.querySelector('#lib-chain-dismiss-all') || document.getElementById('lib-chain-dismiss-all');
+    if (dismissAllBtn) {
+      dismissAllBtn.onclick = () => dismissChainReminder(dismissAllBtn, '', '已忽略全部顺延链变更提醒');
+    }
+    body.querySelectorAll('button[data-lib-chain-dismiss]').forEach((btn) => {
+      const id = btn.getAttribute('data-lib-chain-dismiss');
+      btn.onclick = () => dismissChainReminder(btn, id, '已忽略该书库的顺延链变更提醒');
+    });
+    body.syncLibraryBatch = syncLibBatch;
+    syncLibBatch();
+    body.querySelectorAll('button[data-lib-cover]').forEach((btn) => {
+      btn.onclick = () => ctl.openCoverModal(btn.dataset.libCover, btn.dataset.provider);
+    });
+    body.querySelectorAll('button[data-lib-batch-covers]').forEach((btn) => {
+      btn.onclick = () => openBatchMaintModal({
+        operation: 'batch_book_covers',
+        targetType: 'library',
+        targetId: btn.getAttribute('data-lib-batch-covers'),
+        targetName: btn.getAttribute('data-lib-name') || '书库',
+        onStarted: () => navigate('/admin?tab=jobs&section=covers'),
+      });
+    });
+    body.querySelectorAll('button[data-lib-batch-comicinfo]').forEach((btn) => {
+      btn.onclick = () => openBatchMaintModal({
+        operation: 'batch_comicinfo',
+        targetType: 'library',
+        targetId: btn.getAttribute('data-lib-batch-comicinfo'),
+        targetName: btn.getAttribute('data-lib-name') || '书库',
+        onStarted: () => navigate('/admin?tab=jobs&section=maint'),
+      });
+    });
+    body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
+      btn.onclick = () => ctl.openEditLibraryModal(JSON.parse(btn.getAttribute('data-lib-edit')));
+    });
+    body.querySelectorAll('button[data-lib-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled) return;
+        const confirmed = await confirmModal('确认删除该书库及其索引记录？（不会删除网盘或磁盘上的原始文件；若删除联合库，其物理子库会自动恢复独立显示）', {
+          title: '删除书库',
+          confirmText: '确认删除',
+        });
+        if (!confirmed || !btn.isConnected || btn.disabled) return;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '删除中…';
+        try {
+          await api(`/admin/api/libraries/${encodeURIComponent(btn.getAttribute('data-lib-del'))}`, { method: 'DELETE' });
+          state.libraries = [];
+          toast('书库已删除');
+          void refreshLibraries();
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = origText;
+          toast(err.message, 'error');
+        }
+      };
+    });
+  }
+
+  // Shared library action controller kept as a sibling of renderAdminLibraries before
+  // browse115Drawer so VM slice tests stay intact and bookshelf context menu reuses it
+  // with navigateOnTaskStart: false. INVARIANT(§6.1)
+  function createLibraryActionController({
+    allLibs = [],
+    schedulesMap = {},
+    sweepPrefsMap = {},
+    serverTZ = '',
+    extOverview = {},
+    navigateOnTaskStart = true,
+    isActive = () => true,
+    onMutated = () => {},
+    onBusyChange = () => {},
+  } = {}) {
+    const enabledLibs = allLibs.filter((l) => l.enabled);
+    const eligibleForNewUnion = allLibs.filter((l) => l.providerType !== 'union' && !l.unionParentId);
+    const libByID = new Map(allLibs.map((l) => [l.id, l]));
+    const unionIDs = new Set(allLibs.filter((l) => l.providerType === 'union').map((l) => l.id));
+    const subsByUnion = new Map();
+    allLibs.forEach((l) => {
+      if (!l.unionParentId || !unionIDs.has(l.unionParentId)) return;
+      if (!subsByUnion.has(l.unionParentId)) subsByUnion.set(l.unionParentId, []);
+      subsByUnion.get(l.unionParentId).push(l);
+    });
+    subsByUnion.forEach((list, parentID) => {
+      const parent = libByID.get(parentID);
+      const orderMap = new Map((parent && parent.unionLayers || []).map((ly, idx) => [ly.memberLibraryId, idx]));
+      list.sort((a, b) => {
+        const pa = orderMap.has(a.id) ? orderMap.get(a.id) : Number(a.unionPriority || 0);
+        const pb = orderMap.has(b.id) ? orderMap.get(b.id) : Number(b.unionPriority || 0);
+        return pa - pb || a.name.localeCompare(b.name);
+      });
+    });
+    const topLibs = allLibs.filter((l) => !l.unionParentId || !unionIDs.has(l.unionParentId));
+    const extSources = Array.isArray(extOverview?.sources) ? extOverview.sources : [];
+    const libraryChains = extOverview?.libraryChains || {};
+    const chainCandidates = extOverview?.chainCandidates || [
+      { id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: Boolean(extOverview?.archive?.ready), enabled: true },
+      ...extSources.filter((source) => source.kind === 'offline_sqlite'),
+    ];
+    const hasOnlineCapable = extOverview?.hasOnlineCapable
+      ?? extSources.some((source) => source.enabled && source.onlineEnabled);
+    const sourcesByID = new Map([...extSources, ...chainCandidates].map((source) => [source.id, source]));
+    const resolveLib = (libOrID) => (typeof libOrID === 'string' ? libByID.get(libOrID) : (libOrID && libByID.get(libOrID.id)) || libOrID);
+    const scannable = (lib) => Boolean(lib && lib.providerType !== 'union');
+    const refreshUnion = (id, headers) => api(`/admin/api/libraries/${encodeURIComponent(id)}/union-refresh`, { method: 'POST', headers });
+    const libLayerList = (lib, memberIDsOverride = null) => {
+      if (!lib || lib.providerType !== 'union') return [];
+      if (Array.isArray(memberIDsOverride)) {
+        return memberIDsOverride.map((mid) => {
+          const existing = (lib.unionLayers || []).find((ly) => ly.memberLibraryId === mid);
+          if (existing) return existing;
+          const m = libByID.get(mid);
+          return m ? { memberLibraryId: m.id, memberLibraryName: m.name, providerType: m.providerType, webdavAccountName: m.webdavAccountName } : null;
+        }).filter(Boolean);
+      }
+      return Array.isArray(lib.unionLayers) ? lib.unionLayers : [];
+    };
+    const libHasLocal = (lib, memberIDsOverride = null) => {
+      if (!lib) return false;
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType === 'local');
+      return lib.providerType === 'local';
+    };
+    const libHasRemote = (lib, memberIDsOverride = null) => {
+      if (!lib) return false;
+      if (lib.providerType === 'union') return libLayerList(lib, memberIDsOverride).some((ly) => ly.providerType !== 'local');
+      return lib.providerType !== 'local';
+    };
+    const defaultSweepMembers = (lib, memberIDsOverride = null) => {
+      const layers = libLayerList(lib, memberIDsOverride);
+      if (!layers.length) return [];
+      const valid = new Set(layers.map((ly) => ly.memberLibraryId));
+      const saved = sweepPrefsMap[lib.id];
+      if (saved && saved.remembered) {
+        return (Array.isArray(saved.scanMemberLibraryIds) ? saved.scanMemberLibraryIds : []).filter((id) => valid.has(id));
+      }
+      const sched = schedulesMap[lib.id];
+      if (sched && Array.isArray(sched.scanMemberLibraryIds) && sched.scanMemberLibraryIds.length > 0) {
+        return sched.scanMemberLibraryIds.filter((id) => valid.has(id));
+      }
+      return layers.filter((ly) => ly.providerType === 'local').map((ly) => ly.memberLibraryId);
+    };
+    const buildSweepCoverFieldsHTML = (prefix, { hasLocal, hasRemote, extractLocal = false, extractRemote = false, remoteLimit = 5 }) => {
+      const isUnlim = Number(remoteLimit) === -1;
+      const numLimit = Number(remoteLimit) > 0 ? Number(remoteLimit) : 5;
+      return `
+        ${hasLocal ? `<div class="field"><label class="check-row"><input type="checkbox" id="${prefix}-local" ${extractLocal ? 'checked' : ''}><span>本地库未匹配提取封面（全量处理，零网盘风控）</span></label></div>` : ''}
+        ${hasRemote ? `<div class="field">
+          <label class="check-row"><input type="checkbox" id="${prefix}-remote" ${extractRemote ? 'checked' : ''}><span>网络库未匹配提取封面</span></label>
+          <div id="${prefix}-remote-limit-wrap" style="margin:6px 0 0 24px;display:${extractRemote ? 'flex' : 'none'};align-items:center;gap:10px;flex-wrap:wrap">
+            <label for="${prefix}-remote-limit" style="font-size:12.5px;color:var(--text-secondary);margin:0">单次上限</label>
+            <input type="number" id="${prefix}-remote-limit" min="1" max="10000" value="${numLimit}" style="max-width:120px" ${isUnlim ? 'disabled' : ''}>
+            <label class="check-row" style="margin:0"><input type="checkbox" id="${prefix}-remote-unlimited" ${isUnlim ? 'checked' : ''}><span>不限数量（大库远程拆包可能触发网盘风控）</span></label>
+          </div>
+        </div>` : ''}`;
+    };
+    const bindSweepCoverFields = (prefix) => {
+      const localCb = document.getElementById(`${prefix}-local`);
+      const remoteCb = document.getElementById(`${prefix}-remote`);
+      const limitWrap = document.getElementById(`${prefix}-remote-limit-wrap`);
+      const limitInput = document.getElementById(`${prefix}-remote-limit`);
+      const unlimCb = document.getElementById(`${prefix}-remote-unlimited`);
+      const sync = () => {
+        if (limitWrap && remoteCb) limitWrap.style.display = remoteCb.checked ? 'flex' : 'none';
+        if (limitInput && unlimCb) limitInput.disabled = unlimCb.checked;
+      };
+      if (remoteCb) remoteCb.onchange = sync;
+      if (unlimCb) unlimCb.onchange = sync;
+      sync();
+      return {
+        validate: () => {
+          if (!remoteCb || !remoteCb.checked || (unlimCb && unlimCb.checked)) return true;
+          const n = Number(limitInput && limitInput.value);
+          if (!Number.isInteger(n) || n < 1 || n > 10000) {
+            if (limitInput && typeof limitInput.reportValidity === 'function') limitInput.reportValidity();
+            toast('网络库提取封面上限需为 1 ~ 10000 的整数', 'error');
+            return false;
+          }
+          return true;
+        },
+        read: () => {
+          const extractLocalCover = Boolean(localCb && localCb.checked);
+          const extractRemoteCover = Boolean(remoteCb && remoteCb.checked);
+          const unlim = Boolean(unlimCb && unlimCb.checked);
+          const rawNum = Number(limitInput && limitInput.value);
+          const remoteCoverLimit = unlim ? -1 : (Number.isInteger(rawNum) && rawNum >= 1 && rawNum <= 10000 ? rawNum : 5);
+          return { extractLocalCover, extractRemoteCover, remoteCoverLimit };
+        },
+      };
+    };
+    const oneshotRule = (lib) => ({
+      oneShot: Boolean(lib.oneShot),
+      oneshotsDirectory: (lib.oneshotsDirectory || '').replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''),
+    });
+    const sameOneshotRule = (a, b) => {
+      if (a.oneShot !== b.oneShot) return false;
+      if (a.oneShot) return true;
+      const literal = b.oneshotsDirectory.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^${literal}$`, 'iu').test(a.oneshotsDirectory);
+    };
+    const sameOneshotFields = (a, b) => a.oneShot === b.oneShot && a.oneshotsDirectory === b.oneshotsDirectory;
+    const oneshotBadges = (lib, showStandard = false) => {
+      const { oneShot, oneshotsDirectory } = oneshotRule(lib);
+      return `${oneShot ? '<span class="badge badge-accent">全库单篇</span>' : ''}
+        ${oneshotsDirectory ? `<span class="badge badge-accent">单篇目录：${esc(oneshotsDirectory)}</span>` : ''}
+        ${showStandard && !oneShot && !oneshotsDirectory ? '<span class="badge">标准连载</span>' : ''}`;
+    };
+    const oneshotFields = (prefix, lib) => {
+      const disabled = lib.unionParentId ? 'disabled' : '';
+      return `
+        <div class="field"><label class="check-row">
+          <input type="checkbox" id="${prefix}-oneshot" ${lib.oneShot ? 'checked' : ''} ${disabled}>
+          <span>One-Shots 单本漫画库模式</span>
+        </label></div>
+        <div class="field">
+          <div class="field-label-row">
+            <label for="${prefix}-oneshots-dir">单篇目录名 (oneshotsDirectory，可选)</label>
+            <button type="button" class="btn btn-sm" id="${prefix}-oneshots-fill" ${disabled}>填入 _oneshots</button>
+          </div>
+          <input type="text" id="${prefix}-oneshots-dir" value="${esc(lib.oneshotsDirectory || '')}" placeholder="留空表示不启用；例如：_oneshots" ${disabled}>
+          <div class="field-hint" id="${prefix}-oneshots-dir-hint"></div>
+        </div>`;
+    };
+    const bindOneshotFields = (prefix, lib, save, defaultLabel) => {
+      const checkbox = document.getElementById(`${prefix}-oneshot`);
+      const directory = document.getElementById(`${prefix}-oneshots-dir`);
+      const hint = document.getElementById(`${prefix}-oneshots-dir-hint`);
+      const original = oneshotRule(lib);
+      const getRule = () => oneshotRule({ oneShot: checkbox.checked, oneshotsDirectory: directory.value });
+      const sync = () => {
+        if (!save.disabled) save.textContent = sameOneshotFields(original, getRule()) ? defaultLabel : '保存并重新分组…';
+        const ruleHint = checkbox.checked
+          ? '全库所有压缩包已作为单篇处理，单篇目录名可留空。'
+          : '该子目录下的漫画文件将独立识别为单篇。';
+        hint.textContent = lib.unionParentId
+          ? '由所属联合库统一管理，请在联合库编辑中修改'
+          : `${ruleHint}修改后将自动在本地重新分组（无需重扫存储源）。`;
+      };
+      document.getElementById(`${prefix}-oneshots-fill`).onclick = () => {
+        if (directory.disabled) return;
+        directory.value = '_oneshots';
+        sync();
+      };
+      checkbox.onchange = directory.oninput = sync;
+      sync();
+      return getRule;
+    };
+    const reportLibraryUpdate = (res, label, defaultMessage) => {
+      if (res?.regroupNeedsRescan) {
+        toast(`${label}已更新，历史数据需要手动扫描一次以完成重新分组`);
+      } else if (res?.regrouped) {
+        const moved = Number(res.regroupMovedBooks || 0);
+        toast(`${label}已更新并在本地完成重新分组${moved > 0 ? `（移动 ${moved} 册）` : ''}，无需重扫存储源`);
+      } else {
+        toast(defaultMessage);
+      }
+    };
+    const renderUnionPicker = (containerEl, candidates, selectedIDs, onChange) => {
+      if (!containerEl) return;
+      const byID = new Map(candidates.map((c) => [c.id, c]));
+      const ordered = [
+        ...selectedIDs.filter((id) => byID.has(id)).map((id) => ({ lib: byID.get(id), checked: true })),
+        ...candidates.filter((c) => !selectedIDs.includes(c.id)).map((c) => ({ lib: c, checked: false })),
+      ];
+      const activeIdx = (id) => selectedIDs.indexOf(id);
+      containerEl.innerHTML = ordered.map(({ lib, checked }) => {
+        const idx = activeIdx(lib.id);
+        return `
+          <div class="union-layer-item">
+            <label class="check-row" style="margin:0;flex:1;min-width:0">
+              <input type="checkbox" data-upick-id="${esc(lib.id)}" ${checked ? 'checked' : ''}>
+              <span>${checked ? `<strong>#${idx + 1}</strong> ` : ''}${esc(lib.name)}</span>
+              <span class="badge">${esc(providerLabel(lib.providerType, lib.webdavAccountName))}</span>
+              ${oneshotBadges(lib, true)}
+            </label>
+            ${checked ? `
+              <div style="display:flex;gap:4px">
+                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                <button type="button" class="btn btn-sm" data-upick-move="${esc(lib.id)}" data-dir="1" ${idx === selectedIDs.length - 1 ? 'disabled' : ''}>↓</button>
+              </div>` : ''}
+          </div>`;
+      }).join('');
+      containerEl.querySelectorAll('input[data-upick-id]').forEach((cb) => {
+        cb.onchange = () => {
+          const id = cb.getAttribute('data-upick-id');
+          let next = selectedIDs.slice();
+          if (cb.checked) {
+            if (!next.includes(id)) next.push(id);
+          } else {
+            next = next.filter((x) => x !== id);
+          }
+          onChange(next);
+        };
+      });
+      containerEl.querySelectorAll('button[data-upick-move]').forEach((btn) => {
+        btn.onclick = () => {
+          const id = btn.getAttribute('data-upick-move');
+          const dir = Number(btn.getAttribute('data-dir'));
+          const idx = selectedIDs.indexOf(id);
+          const swap = idx + dir;
+          if (idx < 0 || swap < 0 || swap >= selectedIDs.length) return;
+          const next = selectedIDs.slice();
+          [next[idx], next[swap]] = [next[swap], next[idx]];
+          onChange(next);
+        };
+      });
+    };
+
+    let sweeping = false;
     const submitSweep = async (payload, okPrefix) => {
       const userId = state.auth?.userId;
       if (!userId || sweeping) return false;
       const headers = { 'X-FK115-User-Id': userId };
-      const active = () => body.isConnected && state.auth?.userId === userId;
+      const active = () => isActive() && state.auth?.userId === userId;
       sweeping = true;
-      syncLibBatch();
+      onBusyChange();
       try {
         const res = await api('/admin/api/libraries/sweep', { method: 'POST', headers, body: payload });
         if (res && res.prefs && typeof res.prefs === 'object') {
@@ -1661,7 +1535,8 @@
           if (queued > 0) parts.push(`${queued} 个已在队列或运行中`);
           if (failed > 0) parts.push(`失败 ${failed} 个`);
           toast(parts.join('，'), failed > 0 ? 'error' : 'ok');
-          navigate('/admin?tab=jobs&section=pipelines');
+          if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=pipelines');
+          else onMutated({ kind: 'sweep', res });
           return true;
         }
         toast(`扫库启动失败${failed > 0 ? `（${failed} 个）` : ''}`, 'error');
@@ -1671,7 +1546,7 @@
         return false;
       } finally {
         sweeping = false;
-        body.syncLibraryBatch?.();
+        onBusyChange();
       }
     };
     const openSweepModal = (targetLibs) => {
@@ -1757,7 +1632,7 @@
                 watchUpdatedCount = Number((watchRes && watchRes.updatedCount) || 0);
               } catch (err) {
                 const partialUpdated = Number((err && err.updatedCount) || 0);
-                if (partialUpdated > 0) void refreshLibraries();
+                if (partialUpdated > 0) onMutated({ kind: 'watch-partial' });
                 toast((err && err.message) || '保存文件实时监控设置失败', 'error');
                 if (startBtn.isConnected) startBtn.disabled = false;
                 return;
@@ -1777,7 +1652,7 @@
             if (ok) {
               closeModal();
             } else {
-              if (watchUpdatedCount > 0) void refreshLibraries();
+              if (watchUpdatedCount > 0) onMutated({ kind: 'watch-updated' });
               if (startBtn.isConnected) startBtn.disabled = false;
             }
           };
@@ -1796,94 +1671,403 @@
       }
       openSweepModal(enabledTargets);
     };
-    librarySweepButtons.forEach((btn) => {
-      btn.onclick = () => {
-        const lib = libByID.get(btn.getAttribute('data-lib-sweep'));
-        if (!lib || !lib.enabled || lib.unionParentId) return;
-        return triggerSweepForLibraries([lib]);
+    const openScheduleModal = (libOrID) => {
+      const lib = resolveLib(libOrID);
+      if (!lib) return;
+      const libID = lib.id;
+      const existing = schedulesMap[libID] || {
+        libraryId: libID, enabled: false, frequency: 'daily', weekday: 0, timeOfDay: '03:00',
+        scanMemberLibraryIds: [], autoBangumi: true, autoCoverLimit: 0,
       };
-    });
-    if (batchSweep) {
-      batchSweep.onclick = () => {
-        if (batchSweep.disabled) return;
-        return triggerSweepForLibraries(selectedLibraries());
-      };
-    }
-    libraryBoxes.forEach((box) => {
-      box.onchange = () => {
-        if (box.disabled) return;
-        const id = box.getAttribute('data-lib-select');
-        if (box.checked) selectedLibIds.add(id);
-        else selectedLibIds.delete(id);
-        syncLibBatch();
-      };
-    });
-    if (batchSelectAll) batchSelectAll.onclick = () => {
-      if (batchSelectAll.disabled) return;
-      enabledLibs.forEach((lib) => selectedLibIds.add(lib.id));
-      syncLibBatch();
+      const isUnion = lib.providerType === 'union';
+      const isSub = Boolean(lib.unionParentId);
+      const allowUnlimitedCover = lib.providerType === 'local' || isUnion;
+      openModal({
+        title: `定时任务 · ${lib.name}`,
+        maxWidth: '520px',
+        bodyHTML: `
+          <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted)">
+            按服务器本机时区（${esc(serverTZ || 'Local')}）触发。${isSub ? '该库为联合库子库：定时扫库成功后自动刷新所属联合库。' : '若未准备可用的离线元数据索引库，将自动跳过元数据刮削；任一扫库失败则中止后续步骤。'}
+          </p>
+          <div class="field"><label class="check-row"><input type="checkbox" id="sch-enabled" ${existing.enabled ? 'checked' : ''}><span>启用定时任务</span></label></div>
+          <div class="grid-2">
+            <div class="field"><label>执行频率</label><select id="sch-freq">
+              <option value="daily" ${existing.frequency !== 'weekly' ? 'selected' : ''}>每日固定时间</option>
+              <option value="weekly" ${existing.frequency === 'weekly' ? 'selected' : ''}>每周固定时间</option>
+            </select></div>
+            <div class="field"><label>触发时间（24 小时制）</label><input type="time" id="sch-time" value="${esc(existing.timeOfDay || '03:00')}" required></div>
+          </div>
+          <div class="field" id="sch-weekday-wrap" style="${existing.frequency === 'weekly' ? '' : 'display:none'}">
+            <label>每周触发星期</label><select id="sch-weekday">
+              ${WEEKDAY_NAMES.map((name, idx) => `<option value="${idx}" ${Number(existing.weekday) === idx ? 'selected' : ''}>${name}</option>`).join('')}
+            </select>
+          </div>
+          ${isUnion ? `<div class="field"><label>定时触发前需要扫描的子库（可只勾选最上层本地/SMB 库）</label><div class="union-layer-list">
+            ${(lib.unionLayers || []).map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
+              <input type="checkbox" class="sch-member-cb" value="${esc(ly.memberLibraryId)}" ${(existing.scanMemberLibraryIds || []).includes(ly.memberLibraryId) ? 'checked' : ''}>
+              <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
+              <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+            </label>`).join('')}
+          </div></div>` : ''}
+          ${!isSub ? `<div class="field"><label class="check-row"><input type="checkbox" id="sch-bgm" ${existing.autoBangumi !== false ? 'checked' : ''}><span>扫库成功后自动执行元数据刮削（增量匹配新作品）</span></label></div>
+            <div class="field"><label>未匹配元数据且缺封面作品的自动补封面上限（默认 0 = 不自动补封面）</label>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <input type="number" id="sch-cover-limit" min="0" max="10000" value="${existing.autoCoverLimit < 0 ? 0 : Number(existing.autoCoverLimit || 0)}" style="max-width:140px" ${existing.autoCoverLimit === -1 ? 'disabled' : ''}>
+                ${allowUnlimitedCover ? `<label class="check-row" style="margin:0"><input type="checkbox" id="sch-cover-unlimited" ${existing.autoCoverLimit === -1 ? 'checked' : ''}><span>不限数量</span></label>` : ''}
+              </div>
+            </div>` : ''}
+        `,
+        footHTML: `${!isSub ? '<button type="button" class="btn" id="sch-run">手动运行</button>' : ''}<button type="button" class="btn btn-primary" id="sch-save">保存定时配置</button>`,
+        onMount: (modalBody) => {
+          const freqSel = document.getElementById('sch-freq');
+          const wdWrap = document.getElementById('sch-weekday-wrap');
+          const enabled = document.getElementById('sch-enabled');
+          const weekday = document.getElementById('sch-weekday');
+          const time = document.getElementById('sch-time');
+          freqSel.onchange = () => { wdWrap.style.display = freqSel.value === 'weekly' ? '' : 'none'; };
+          const unlim = document.getElementById('sch-cover-unlimited');
+          const limInput = document.getElementById('sch-cover-limit');
+          const autoBangumi = document.getElementById('sch-bgm');
+          const members = Array.from(modalBody.querySelectorAll('.sch-member-cb'));
+          const saveBtn = document.getElementById('sch-save');
+          const runBtn = document.getElementById('sch-run');
+          const uid = state.auth?.userId;
+          const isCurrent = () => saveBtn.isConnected && state.auth?.userId === uid;
+          const headers = uid ? { 'X-FK115-User-Id': uid } : undefined;
+          if (unlim) unlim.onchange = () => { limInput.disabled = unlim.checked; };
+          const readSchedule = () => ({
+            enabled: enabled.checked, frequency: freqSel.value, weekday: Number(weekday.value || 0), timeOfDay: time.value,
+            scanMemberLibraryIds: members.filter((el) => el.checked).map((el) => el.value),
+            autoBangumi: Boolean(autoBangumi?.checked),
+            autoCoverLimit: unlim?.checked ? -1 : Number(limInput?.value || 0),
+          });
+          let savedSchedule = JSON.stringify(readSchedule());
+          const submitSchedule = async (run) => {
+            if (saveBtn.disabled || !isCurrent()) return;
+            if (!time.reportValidity() || (limInput && !limInput.reportValidity())) return;
+            const schedule = readSchedule();
+            const snapshot = JSON.stringify(schedule);
+            saveBtn.disabled = true;
+            if (runBtn) runBtn.disabled = true;
+            try {
+              if (!run || snapshot !== savedSchedule) {
+                const saved = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/schedule`, { method: 'PUT', body: schedule, headers });
+                if (!isCurrent()) return;
+                schedulesMap[libID] = saved;
+                savedSchedule = snapshot;
+                toast('定时任务配置已保存');
+              }
+              if (run) {
+                await api('/admin/api/pipelines', { method: 'POST', body: { libraryId: libID }, headers });
+                if (!isCurrent()) return;
+                toast('任务已启动');
+                closeModal();
+                if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=pipelines');
+                else onMutated({ kind: 'schedule-run', libraryId: libID });
+              } else {
+                closeModal();
+                onMutated({ kind: 'schedule', libraryId: libID });
+              }
+            } catch (err) {
+              if (isCurrent()) toast(err.message, 'error');
+            } finally {
+              saveBtn.disabled = false;
+              if (runBtn) runBtn.disabled = false;
+            }
+          };
+          saveBtn.onclick = () => submitSchedule(false);
+          if (runBtn) runBtn.onclick = () => submitSchedule(true);
+        },
+      });
     };
-    if (batchClear) batchClear.onclick = () => {
-      if (batchClear.disabled) return;
-      selectedLibIds.clear();
-      syncLibBatch();
+    const openEditUnionModal = (libOrID) => {
+      const lib = resolveLib(libOrID);
+      if (!lib) return;
+      const libID = lib.id;
+      const candidates = allLibs.filter((x) => x.providerType !== 'union' && (!x.unionParentId || x.unionParentId === libID));
+      let selected = (lib.unionLayers || []).map((ly) => ly.memberLibraryId);
+      const originalRule = oneshotRule(lib);
+      const rules = selected.map((id) => oneshotRule(libByID.get(id)));
+      const mixedRules = rules.some((rule) => !sameOneshotRule(rule, rules[0]));
+      const savedPref = sweepPrefsMap[libID] || {};
+      const sweepDraft = {
+        remembered: Boolean(savedPref.remembered),
+        extractLocalCover: Boolean(savedPref.extractLocalCover),
+        extractRemoteCover: Boolean(savedPref.extractRemoteCover),
+        remoteCoverLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
+        scanMemberLibraryIds: defaultSweepMembers(lib, selected),
+      };
+      openModal({
+        title: `编辑联合库 · ${lib.name}`,
+        maxWidth: '540px',
+        bodyHTML: `
+          <div class="field"><label>联合库名称</label><input type="text" id="eu-name" value="${esc(lib.name)}"></div>
+          <div class="field"><label class="check-row"><input type="checkbox" id="eu-hidden" ${!lib.enabled ? 'checked' : ''}><span>隐藏此联合库</span></label></div>
+          ${oneshotFields('eu', lib)}
+          ${mixedRules ? '<div class="field"><label class="check-row"><input type="checkbox" id="eu-unify-rule">将以上 One-shot 规则应用到全部成员</label></div>' : ''}
+          <div class="field"><label>成员物理库与层优先级（#1 最高；移出后原物理库自动恢复独立显示）</label><div id="eu-picker" class="union-layer-list"></div></div>
+          <section class="modal-form-section" id="eu-sweep-pref-section">
+            <h4>手动扫库默认选项</h4>
+            <div class="field"><label class="check-row"><input type="checkbox" id="eu-sweep-remember" ${sweepDraft.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+            <div id="eu-sweep-dynamic-wrap"></div>
+          </section>
+        `,
+        footHTML: `<button type="button" class="btn btn-primary" id="eu-save">保存并重新合并</button>`,
+        onMount: () => {
+          let sweepCoverCtl = null;
+          const syncDraftFromDOM = () => {
+            const remEl = document.getElementById('eu-sweep-remember');
+            if (remEl) sweepDraft.remembered = Boolean(remEl.checked);
+            if (sweepCoverCtl) {
+              const cov = sweepCoverCtl.read();
+              if (document.getElementById('eu-sweep-local')) sweepDraft.extractLocalCover = cov.extractLocalCover;
+              if (document.getElementById('eu-sweep-remote')) {
+                sweepDraft.extractRemoteCover = cov.extractRemoteCover;
+                sweepDraft.remoteCoverLimit = cov.remoteCoverLimit;
+              }
+            }
+            const dyn = document.getElementById('eu-sweep-dynamic-wrap');
+            if (dyn) {
+              const cbs = Array.from(dyn.querySelectorAll('.eu-sweep-member-cb'));
+              if (cbs.length > 0) sweepDraft.scanMemberLibraryIds = cbs.filter((cb) => cb.checked).map((cb) => cb.value);
+            }
+          };
+          const paintSweepDynamic = () => {
+            const dyn = document.getElementById('eu-sweep-dynamic-wrap');
+            if (!dyn) return;
+            const layers = libLayerList(lib, selected);
+            const validSet = new Set(layers.map((ly) => ly.memberLibraryId));
+            sweepDraft.scanMemberLibraryIds = sweepDraft.scanMemberLibraryIds.filter((id) => validSet.has(id));
+            dyn.innerHTML = `${layers.length > 0 ? `<div class="field"><label>手动扫库默认扫描的物理子库</label><div class="union-layer-list">
+              ${layers.map((ly, idx) => `<label class="union-layer-item" style="cursor:pointer;justify-content:flex-start">
+                <input type="checkbox" class="eu-sweep-member-cb" value="${esc(ly.memberLibraryId)}" ${sweepDraft.scanMemberLibraryIds.includes(ly.memberLibraryId) ? 'checked' : ''}>
+                <span><strong>#${idx + 1}</strong> ${esc(ly.memberLibraryName)}</span>
+                <span class="badge">${esc(providerLabel(ly.providerType, ly.webdavAccountName))}</span>
+              </label>`).join('')}</div></div>` : ''}
+              ${buildSweepCoverFieldsHTML('eu-sweep', {
+                hasLocal: libHasLocal(lib, selected), hasRemote: libHasRemote(lib, selected),
+                extractLocal: sweepDraft.extractLocalCover, extractRemote: sweepDraft.extractRemoteCover, remoteLimit: sweepDraft.remoteCoverLimit,
+              })}`;
+            sweepCoverCtl = bindSweepCoverFields('eu-sweep');
+          };
+          const readUnionSweepPref = () => {
+            syncDraftFromDOM();
+            return {
+              remembered: Boolean(sweepDraft.remembered),
+              extractLocalCover: libHasLocal(lib, selected) && Boolean(sweepDraft.extractLocalCover),
+              extractRemoteCover: libHasRemote(lib, selected) && Boolean(sweepDraft.extractRemoteCover),
+              remoteCoverLimit: sweepDraft.remoteCoverLimit,
+              scanMemberLibraryIds: sweepDraft.scanMemberLibraryIds.slice(),
+            };
+          };
+          const paint = () => {
+            renderUnionPicker(document.getElementById('eu-picker'), candidates, selected, (next) => {
+              syncDraftFromDOM();
+              selected = next;
+              paint();
+            });
+            paintSweepDynamic();
+          };
+          paint();
+          const initialSweepSnap = JSON.stringify(readUnionSweepPref());
+          const saveBtn = document.getElementById('eu-save');
+          const defaultLabel = '保存并重新合并';
+          const getRule = bindOneshotFields('eu', lib, saveBtn, defaultLabel);
+          saveBtn.onclick = async () => {
+            if (saveBtn.disabled) return;
+            if (selected.length === 0) { toast('联合库至少需要保留一个物理子库', 'error'); return; }
+            const nextSweep = readUnionSweepPref();
+            const sweepChanged = JSON.stringify(nextSweep) !== initialSweepSnap;
+            if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
+            const origText = saveBtn.textContent;
+            saveBtn.disabled = true;
+            saveBtn.textContent = origText === defaultLabel ? '保存并合并中…' : '正在重新分组…';
+            try {
+              const rule = getRule();
+              const applyRule = !sameOneshotFields(originalRule, rule) || document.getElementById('eu-unify-rule')?.checked;
+              const nextEnabled = !document.getElementById('eu-hidden').checked;
+              const res = await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, {
+                method: 'PUT',
+                body: { name: document.getElementById('eu-name').value.trim(), enabled: nextEnabled, memberLibraryIds: selected, ...(applyRule ? rule : {}) },
+              });
+              state.libraries = [];
+              if (state.taxonomies) state.taxonomies.loaded = false;
+              if (sweepChanged) {
+                sweepPrefsMap[libID] = await api(`/admin/api/libraries/${encodeURIComponent(libID)}/sweep-pref`, { method: 'PUT', body: nextSweep });
+              }
+              reportLibraryUpdate(res, '联合库', '联合库已更新并完成重新合并');
+              closeModal();
+              onMutated({ kind: 'edit', libraryId: libID, hiddenLibraryId: nextEnabled ? '' : libID, enabled: nextEnabled });
+            } catch (err) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = origText;
+              toast(err.message, 'error');
+            }
+          };
+        },
+      });
     };
-    if (batchScan) batchScan.onclick = async () => {
-      const userId = state.auth?.userId;
-      if (batchScan.disabled || !userId) return;
-      const libraries = selectedLibraries();
-      const headers = { 'X-FK115-User-Id': userId };
-      const active = () => batchScan.isConnected && state.auth?.userId === userId;
-      scanning = true;
-      syncLibBatch();
+    const openEditLibraryModal = (libOrObj) => {
+      const l = resolveLib(libOrObj);
+      if (!l) return;
+      const isTopStandalone = !l.unionParentId;
+      const savedPref = sweepPrefsMap[l.id] || {};
+      openModal({
+        title: `编辑书库 · ${l.name}`,
+        maxWidth: '500px',
+        bodyHTML: `
+          <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
+          <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
+          ${oneshotFields('el', l)}
+          ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
+          ${isTopStandalone ? `<section class="modal-form-section" id="el-sweep-pref-section">
+            <h4>手动扫库默认选项</h4>
+            <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
+            ${buildSweepCoverFieldsHTML('el-sweep', {
+              hasLocal: libHasLocal(l), hasRemote: libHasRemote(l),
+              extractLocal: Boolean(savedPref.extractLocalCover), extractRemote: Boolean(savedPref.extractRemoteCover),
+              remoteLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
+            })}
+          </section>` : ''}
+        `,
+        footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
+        onMount: () => {
+          const save = document.getElementById('el-save');
+          const getRule = bindOneshotFields('el', l, save, '保存');
+          const elWatchCtl = l.providerType === 'local' && typeof bindLocalWatchField === 'function'
+            ? bindLocalWatchField({ prefix: 'el', getPath: () => l.rootPath || '', initialChecked: Boolean(l.watchEnabled), immediate: true })
+            : null;
+          const sweepCoverCtl = isTopStandalone ? bindSweepCoverFields('el-sweep') : null;
+          const readEditSweep = () => {
+            const cov = sweepCoverCtl ? sweepCoverCtl.read() : { extractLocalCover: false, extractRemoteCover: false, remoteCoverLimit: 5 };
+            return {
+              remembered: Boolean(document.getElementById('el-sweep-remember')?.checked),
+              extractLocalCover: libHasLocal(l) && cov.extractLocalCover,
+              extractRemoteCover: libHasRemote(l) && cov.extractRemoteCover,
+              remoteCoverLimit: cov.remoteCoverLimit,
+              scanMemberLibraryIds: [],
+            };
+          };
+          const initialSweepSnap = isTopStandalone ? JSON.stringify(readEditSweep()) : '';
+          save.onclick = async () => {
+            if (save.disabled) return;
+            const nextSweep = isTopStandalone ? readEditSweep() : null;
+            const sweepChanged = isTopStandalone && JSON.stringify(nextSweep) !== initialSweepSnap;
+            if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
+            const origText = save.textContent;
+            save.disabled = true;
+            save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
+            let closed = false;
+            try {
+              if (elWatchCtl && typeof elWatchCtl.flush === 'function') {
+                await elWatchCtl.flush();
+                if (save.isConnected === false) return;
+              }
+              const watchPatch = elWatchCtl && typeof elWatchCtl.readPatch === 'function'
+                ? elWatchCtl.readPatch()
+                : (elWatchCtl ? elWatchCtl.read() : undefined);
+              const nextEnabled = !document.getElementById('el-hidden').checked;
+              const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
+                method: 'PUT',
+                body: {
+                  name: document.getElementById('el-name').value.trim(),
+                  enabled: nextEnabled,
+                  ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
+                  ...(!l.unionParentId ? getRule() : {}),
+                },
+              });
+              state.libraries = [];
+              if (state.taxonomies) state.taxonomies.loaded = false;
+              if (sweepChanged) {
+                sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, { method: 'PUT', body: nextSweep });
+              }
+              reportLibraryUpdate(res, '书库', '书库配置已更新');
+              closed = true;
+              closeModal();
+              onMutated({ kind: 'edit', libraryId: l.id, hiddenLibraryId: nextEnabled ? '' : l.id, enabled: nextEnabled });
+            } catch (err) {
+              toast((err && err.message) || '保存书库配置失败', 'error');
+            } finally {
+              if (!closed && save.isConnected !== false) {
+                save.disabled = false;
+                save.textContent = origText;
+              }
+            }
+          };
+        },
+      });
+    };
+    const toggleHideLibrary = async (libOrID, nextEnabled, triggerBtn = null, fallbackName = '') => {
+      const lib = resolveLib(libOrID);
+      const libID = typeof libOrID === 'string' ? libOrID : (lib && lib.id);
+      if (!libID) return false;
+      const libName = (lib && lib.name) || fallbackName || '';
+      if (triggerBtn) triggerBtn.disabled = true;
       try {
-        const physicalIDs = libraries.filter(scannable).map((lib) => lib.id);
-        const batch = physicalIDs.length
-          ? await api('/admin/api/scans', { method: 'POST', headers, body: { libraryIds: physicalIDs } })
-          : {};
-        const { started = 0, alreadyQueued = 0 } = batch;
-        let failed = batch.failed ?? 0;
-        let refreshed = 0;
-        for (const lib of libraries.filter((item) => !scannable(item))) {
-          if (!active()) return;
-          try {
-            await refreshUnion(lib.id, headers);
-            refreshed += 1;
-          } catch (_) {
-            failed += 1;
-          }
-        }
-        if (!active()) return;
-        if (started || alreadyQueued) {
-          const unions = refreshed ? `，已刷新 ${refreshed} 个联合库合并视图` : '';
-          toast(`已提交 ${started} 个书库扫描，已在队列或运行 ${alreadyQueued} 个${unions}，失败 ${failed} 个`, failed ? 'error' : 'ok');
-          navigate('/admin?tab=jobs&section=scans');
-        } else if (refreshed) {
-          toast(`已刷新 ${refreshed} 个联合库合并视图${failed ? `，失败 ${failed} 个` : ''}`, failed ? 'error' : 'ok');
-          await refreshLibraries();
-        } else {
-          toast(`批量扫描失败 ${failed} 个`, 'error');
-        }
+        await api(`/admin/api/libraries/${encodeURIComponent(libID)}`, { method: 'PUT', body: { enabled: nextEnabled } });
+        state.libraries = [];
+        if (state.taxonomies) state.taxonomies.loaded = false;
+        toast(nextEnabled
+          ? `已恢复显示书库「${libName}」`
+          : `已隐藏书库「${libName}」（数据完整保留，相关运行中任务已自动中止）`);
+        onMutated({ kind: 'hide', libraryId: libID, hiddenLibraryId: nextEnabled ? '' : libID, enabled: nextEnabled });
+        return true;
       } catch (err) {
-        if (active() && err.code !== 'USER_CONTEXT_MISMATCH') toast(err.message, 'error');
-      } finally {
-        scanning = false;
-        syncLibBatch();
+        if (triggerBtn) triggerBtn.disabled = false;
+        toast(err.message, 'error');
+        return false;
       }
     };
-
+    const scanLibrary = async (libOrID, triggerBtn = null) => {
+      const lib = resolveLib(libOrID);
+      const userId = state.auth?.userId;
+      if (!lib || lib.enabled === false || !scannable(lib) || (triggerBtn && triggerBtn.disabled) || !userId) return false;
+      const headers = { 'X-FK115-User-Id': userId };
+      const active = () => (triggerBtn ? triggerBtn.isConnected !== false : isActive()) && state.auth?.userId === userId;
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        await api('/admin/api/scans', { method: 'POST', headers, body: { libraryId: lib.id } });
+        if (!active()) return false;
+        toast('扫描任务已启动');
+        if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=scans');
+        else onMutated({ kind: 'scan', libraryId: lib.id });
+        return true;
+      } catch (err) {
+        if (active()) toast(err.message, 'error');
+        return false;
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    };
+    const refreshUnionLibrary = async (libOrID) => {
+      const lib = resolveLib(libOrID);
+      const userId = state.auth?.userId;
+      if (!lib || lib.providerType !== 'union' || !userId) return false;
+      const headers = { 'X-FK115-User-Id': userId };
+      const active = () => isActive() && state.auth?.userId === userId;
+      try {
+        await refreshUnion(lib.id, headers);
+        if (!active()) return false;
+        toast(`已重建联合书库「${lib.name}」合并视图`);
+        onMutated({ kind: 'union-refresh', libraryId: lib.id });
+        return true;
+      } catch (err) {
+        if (active()) toast(err.message, 'error');
+        return false;
+      }
+    };
     const triggerLibScrape = async (btn, libraryIds, mode, allowOnline, libraryId) => {
       const userId = state.auth?.userId;
-      if (!userId || !libraryIds.length || btn.disabled || state.extMetaBatchSubmitting) return;
-      const active = () => body.isConnected && state.auth?.userId === userId;
+      if (!userId || !libraryIds.length || (btn && btn.disabled) || state.extMetaBatchSubmitting) return false;
+      const active = () => isActive() && state.auth?.userId === userId;
       state.extMetaBatchSubmitting = true;
-      syncLibBatch();
+      onBusyChange();
       try {
         if (mode === 'force' && !(await confirmModal(
           `按当前顺延链重新匹配所选 ${libraryIds.length} 个书库的全部作品？大库全量重匹配耗时较长，日常新增请直接点「扫库」或「增量匹配」；手动绑定与锁定字段将保留。`,
           { title: '全量重匹配', confirmText: '开始全量重匹配' },
-        ))) return;
-        if (!active()) return;
+        ))) return false;
+        if (!active()) return false;
         await api('/admin/api/metadata/scrape', {
           method: 'POST',
           headers: { 'X-FK115-User-Id': userId },
@@ -1891,236 +2075,86 @@
         });
         if (active()) {
           toast(`已启动 ${libraryIds.length} 个书库的元数据刮削`);
-          navigate('/admin?tab=jobs&section=scrapes');
+          if (navigateOnTaskStart) navigate('/admin?tab=jobs&section=scrapes');
+          else onMutated({ kind: 'scrape', libraryIds });
         }
+        return true;
       } catch (err) {
         if (active()) toast(err.message, 'error');
+        return false;
       } finally {
         state.extMetaBatchSubmitting = false;
-        body.syncLibraryBatch?.();
+        onBusyChange();
       }
     };
-    batchScrapeButtons.forEach((btn) => {
-      btn.onclick = () => triggerLibScrape(btn, selectedTopLevelIDs(), btn.getAttribute('data-lib-batch-scrape'), Boolean(batchOnline?.checked));
-    });
-    libraryScrapeButtons.forEach((btn) => {
-      const id = btn.getAttribute('data-lib-scrape');
-      btn.onclick = () => {
-        const onlineBox = libOnlineByID.get(id) || (typeof btn.closest === 'function' ? btn.closest('.action-menu-panel')?.querySelector('[data-lib-scrape-online]') : null);
-        return triggerLibScrape(btn, [id], btn.getAttribute('data-scrape-mode'), Boolean(hasOnlineCapable && onlineBox?.checked), id);
-      };
-    });
-    body.querySelectorAll('button[data-lib-chain-edit]').forEach((btn) => {
-      const id = btn.getAttribute('data-lib-chain-edit');
-      btn.onclick = () => openLibraryChainModal(libByID.get(id), chainCandidates, libraryChains[id], () => refreshLibraries());
-    });
-    const dismissChainReminder = async (btn, libraryId, okMsg) => {
-      if (!btn || btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const payload = libraryId ? { libraryId } : {};
-        await api('/admin/api/metadata/chain-reminder/dismiss', { method: 'POST', body: payload });
-        toast(okMsg);
-        void refreshLibraries();
-      } catch (err) {
-        btn.disabled = false;
-        toast(err.message || '忽略顺延链提醒失败', 'error');
-      }
-    };
-    const dismissAllBtn = body.querySelector('#lib-chain-dismiss-all') || document.getElementById('lib-chain-dismiss-all');
-    if (dismissAllBtn) {
-      dismissAllBtn.onclick = () => dismissChainReminder(dismissAllBtn, '', '已忽略全部顺延链变更提醒');
-    }
-    body.querySelectorAll('button[data-lib-chain-dismiss]').forEach((btn) => {
-      const id = btn.getAttribute('data-lib-chain-dismiss');
-      btn.onclick = () => dismissChainReminder(btn, id, '已忽略该书库的顺延链变更提醒');
-    });
-    body.syncLibraryBatch = syncLibBatch;
-    syncLibBatch();
-    body.querySelectorAll('button[data-lib-cover]').forEach((btn) => {
-      btn.onclick = () => {
-        const local = btn.dataset.provider === 'local';
-        openModal({
-          title: '提取首卷作为系列封面',
-          maxWidth: '520px',
-          bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列；不改变元数据绑定或封面显示偏好。</p>
-            <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）</span></label>
-            <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>全库处理</span></label>
-            <div class="field"><label for="cover-limit">最多处理最近更新的系列数</label>
-              <input id="cover-limit" type="number" min="1" max="10000" value="${local ? 50 : 5}" ${local ? 'disabled' : ''}></div>`,
-          footHTML: '<button type="button" class="btn btn-primary" id="cover-start">开始提取</button>',
-          onMount: () => {
-            const all = document.getElementById('cover-all');
-            const limit = document.getElementById('cover-limit');
-            const start = document.getElementById('cover-start');
-            all.onchange = () => { limit.disabled = all.checked; };
-            all.onchange();
-            start.onclick = async () => {
-              if (start.disabled) return;
-              if (!all.checked && (!limit.value || !limit.checkValidity())) {
-                limit.reportValidity();
-                return;
-              }
-              if (all.checked) {
-                const confirmed = await confirmModal('确认处理全库？远程库可能产生网络流量，任务可在后台取消。', {
-                  title: '确认全库提取首卷封面',
-                  confirmText: '开始全库提取',
-                });
-                if (!confirmed || !start.isConnected || start.disabled) return;
-              }
-              start.disabled = true;
-              try {
-                await api('/admin/api/cover-jobs', { method: 'POST', body: {
-                  libraryId: btn.dataset.libCover,
-                  missingUnbound: document.getElementById('cover-unbound').checked,
-                  all: all.checked,
-                  limit: all.checked ? 0 : Number(limit.value),
-                } });
-                toast('首卷封面提取任务已启动');
+    const openCoverModal = (libOrID, providerOverride = '') => {
+      const lib = resolveLib(libOrID);
+      const libID = typeof libOrID === 'string' ? libOrID : (lib && lib.id);
+      if (!libID) return;
+      const local = (providerOverride || (lib && lib.providerType) || '') === 'local';
+      openModal({
+        title: '提取首卷作为系列封面',
+        maxWidth: '520px',
+        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列；不改变元数据绑定或封面显示偏好。</p>
+          <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）</span></label>
+          <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>全库处理</span></label>
+          <div class="field"><label for="cover-limit">最多处理最近更新的系列数</label>
+            <input id="cover-limit" type="number" min="1" max="10000" value="${local ? 50 : 5}" ${local ? 'disabled' : ''}></div>`,
+        footHTML: '<button type="button" class="btn btn-primary" id="cover-start">开始提取</button>',
+        onMount: () => {
+          const all = document.getElementById('cover-all');
+          const limit = document.getElementById('cover-limit');
+          const start = document.getElementById('cover-start');
+          all.onchange = () => { limit.disabled = all.checked; };
+          all.onchange();
+          start.onclick = async () => {
+            if (start.disabled) return;
+            if (!all.checked && (!limit.value || !limit.checkValidity())) {
+              limit.reportValidity();
+              return;
+            }
+            if (all.checked) {
+              const confirmed = await confirmModal('确认处理全库？远程库可能产生网络流量，任务可在后台取消。', {
+                title: '确认全库提取首卷封面',
+                confirmText: '开始全库提取',
+              });
+              if (!confirmed || !start.isConnected || start.disabled) return;
+            }
+            start.disabled = true;
+            try {
+              await api('/admin/api/cover-jobs', { method: 'POST', body: {
+                libraryId: libID,
+                missingUnbound: document.getElementById('cover-unbound').checked,
+                all: all.checked,
+                limit: all.checked ? 0 : Number(limit.value),
+              } });
+              toast('首卷封面提取任务已启动');
+              if (navigateOnTaskStart) {
                 navigate('/admin?tab=jobs&section=covers');
-              } catch (err) { start.disabled = false; toast(err.message, 'error'); }
-            };
-          },
-        });
-      };
-    });
-    body.querySelectorAll('button[data-lib-batch-covers]').forEach((btn) => {
-      btn.onclick = () => openBatchMaintModal({
-        operation: 'batch_book_covers',
-        targetType: 'library',
-        targetId: btn.getAttribute('data-lib-batch-covers'),
-        targetName: btn.getAttribute('data-lib-name') || '书库',
-        onStarted: () => navigate('/admin?tab=jobs&section=covers'),
-      });
-    });
-    body.querySelectorAll('button[data-lib-batch-comicinfo]').forEach((btn) => {
-      btn.onclick = () => openBatchMaintModal({
-        operation: 'batch_comicinfo',
-        targetType: 'library',
-        targetId: btn.getAttribute('data-lib-batch-comicinfo'),
-        targetName: btn.getAttribute('data-lib-name') || '书库',
-        onStarted: () => navigate('/admin?tab=jobs&section=maint'),
-      });
-    });
-    body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
-      btn.onclick = () => {
-        const parsed = JSON.parse(btn.getAttribute('data-lib-edit'));
-        const l = libByID.get(parsed.id) || parsed;
-        const isTopStandalone = !l.unionParentId;
-        const savedPref = sweepPrefsMap[l.id] || {};
-        openModal({
-          title: `编辑书库 · ${l.name}`,
-          maxWidth: '500px',
-          bodyHTML: `
-            <div class="field"><label>书库名称</label><input type="text" id="el-name" value="${esc(l.name)}"></div>
-            <div class="field"><label class="check-row"><input type="checkbox" id="el-hidden" ${!l.enabled ? 'checked' : ''}><span>隐藏此书库（保留全部数据，不参与展示、客户端、扫描与刮削等其余操作）</span></label></div>
-            ${oneshotFields('el', l)}
-            ${l.providerType === 'local' && typeof renderLocalWatchFieldHTML === 'function' ? renderLocalWatchFieldHTML('el', Boolean(l.watchEnabled)) : ''}
-            ${isTopStandalone ? `
-              <section class="modal-form-section" id="el-sweep-pref-section">
-                <h4>手动扫库默认选项</h4>
-                <div class="field"><label class="check-row"><input type="checkbox" id="el-sweep-remember" ${savedPref.remembered ? 'checked' : ''}><span>记住扫库选择（点击「扫库」直接运行，不再弹窗）</span></label></div>
-                ${buildSweepCoverFieldsHTML('el-sweep', {
-                  hasLocal: libHasLocal(l),
-                  hasRemote: libHasRemote(l),
-                  extractLocal: Boolean(savedPref.extractLocalCover),
-                  extractRemote: Boolean(savedPref.extractRemoteCover),
-                  remoteLimit: Number(savedPref.remoteCoverLimit) === -1 ? -1 : (Number(savedPref.remoteCoverLimit) > 0 ? Number(savedPref.remoteCoverLimit) : 5),
-                })}
-              </section>` : ''}
-          `,
-          footHTML: `<button type="button" class="btn btn-primary" id="el-save">保存</button>`,
-          onMount: () => {
-            const save = document.getElementById('el-save');
-            const getRule = bindOneshotFields('el', l, save, '保存');
-            const elWatchCtl = l.providerType === 'local' && typeof bindLocalWatchField === 'function'
-              ? bindLocalWatchField({ prefix: 'el', getPath: () => l.rootPath || '', initialChecked: Boolean(l.watchEnabled), immediate: true })
-              : null;
-            const sweepCoverCtl = isTopStandalone ? bindSweepCoverFields('el-sweep') : null;
-            const readEditSweep = () => {
-              const cov = sweepCoverCtl ? sweepCoverCtl.read() : { extractLocalCover: false, extractRemoteCover: false, remoteCoverLimit: 5 };
-              return {
-                remembered: Boolean(document.getElementById('el-sweep-remember')?.checked),
-                extractLocalCover: libHasLocal(l) && cov.extractLocalCover,
-                extractRemoteCover: libHasRemote(l) && cov.extractRemoteCover,
-                remoteCoverLimit: cov.remoteCoverLimit,
-                scanMemberLibraryIds: [],
-              };
-            };
-            const initialSweepSnap = isTopStandalone ? JSON.stringify(readEditSweep()) : '';
-            save.onclick = async () => {
-              if (save.disabled) return;
-              const nextSweep = isTopStandalone ? readEditSweep() : null;
-              const sweepChanged = isTopStandalone && JSON.stringify(nextSweep) !== initialSweepSnap;
-              if (sweepChanged && sweepCoverCtl && !sweepCoverCtl.validate()) return;
-              const origText = save.textContent;
-              save.disabled = true;
-              save.textContent = origText === '保存' ? '保存中…' : '正在重新分组…';
-              let closed = false;
-              try {
-                if (elWatchCtl && typeof elWatchCtl.flush === 'function') {
-                  await elWatchCtl.flush();
-                  if (save.isConnected === false) return;
-                }
-                const watchPatch = elWatchCtl && typeof elWatchCtl.readPatch === 'function'
-                  ? elWatchCtl.readPatch()
-                  : (elWatchCtl ? elWatchCtl.read() : undefined);
-                const res = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}`, {
-                  method: 'PUT',
-                  body: {
-                    name: document.getElementById('el-name').value.trim(),
-                    enabled: !document.getElementById('el-hidden').checked,
-                    ...(watchPatch !== undefined ? { watchEnabled: watchPatch } : {}),
-                    ...(!l.unionParentId ? getRule() : {}),
-                  },
-                });
-                state.libraries = [];
-                if (sweepChanged) {
-                  sweepPrefsMap[l.id] = await api(`/admin/api/libraries/${encodeURIComponent(l.id)}/sweep-pref`, {
-                    method: 'PUT',
-                    body: nextSweep,
-                  });
-                }
-                reportLibraryUpdate(res, '书库', '书库配置已更新');
-                closed = true;
+              } else {
                 closeModal();
-                void refreshLibraries();
-              } catch (err) {
-                toast((err && err.message) || '保存书库配置失败', 'error');
-              } finally {
-                if (!closed && save.isConnected !== false) {
-                  save.disabled = false;
-                  save.textContent = origText;
-                }
+                onMutated({ kind: 'cover', libraryId: libID });
               }
-            };
-          },
-        });
-      };
-    });
-    body.querySelectorAll('button[data-lib-del]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (btn.disabled) return;
-        const confirmed = await confirmModal('确认删除该书库及其索引记录？（不会删除网盘或磁盘上的原始文件；若删除联合库，其物理子库会自动恢复独立显示）', {
-          title: '删除书库',
-          confirmText: '确认删除',
-        });
-        if (!confirmed || !btn.isConnected || btn.disabled) return;
-        const origText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '删除中…';
-        try {
-          await api(`/admin/api/libraries/${encodeURIComponent(btn.getAttribute('data-lib-del'))}`, { method: 'DELETE' });
-          state.libraries = [];
-          toast('书库已删除');
-          void refreshLibraries();
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = origText;
-          toast(err.message, 'error');
-        }
-      };
-    });
+            } catch (err) { start.disabled = false; toast(err.message, 'error'); }
+          };
+        },
+      });
+    };
+    const openChainModal = (libOrID) => {
+      const lib = resolveLib(libOrID);
+      if (!lib || typeof openLibraryChainModal !== 'function') return;
+      openLibraryChainModal(lib, chainCandidates, libraryChains[lib.id], () => onMutated({ kind: 'chain', libraryId: lib.id }));
+    };
+    return {
+      libByID, subsByUnion, topLibs, enabledLibs, eligibleForNewUnion,
+      libraryChains, chainCandidates, hasOnlineCapable, sourcesByID,
+      oneshotRule, sameOneshotRule, oneshotBadges, renderUnionPicker,
+      scannable, refreshUnion, isSweeping: () => sweeping,
+      submitSweep, openSweepModal, triggerSweepForLibraries,
+      openScheduleModal, openEditUnionModal, openEditLibraryModal,
+      toggleHideLibrary, scanLibrary, refreshUnionLibrary,
+      triggerLibScrape, openCoverModal, openChainModal,
+    };
   }
 
   async function browse115Drawer(cid, stack) {

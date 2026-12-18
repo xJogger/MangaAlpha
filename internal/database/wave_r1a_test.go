@@ -183,7 +183,7 @@ ELSE 'aardvark.cbz' END WHERE series_id='work'`)
 		t.Fatal(err)
 	}
 	for _, q := range []BookQuery{{SeriesID: "work"}, {}} {
-		where, args, empty := buildBookFilters(q, []string{"visible", "second-visible"}, true, "admin", false, false)
+		where, args, empty := buildBookFilters(q, []string{"visible", "second-visible"}, true, "admin")
 		if empty {
 			t.Fatal("book filters were empty")
 		}
@@ -220,10 +220,10 @@ ELSE 'aardvark.cbz' END WHERE series_id='work'`)
 		t.Fatalf("one-shot neighbor: %v", err)
 	}
 	oneShot := true
-	where, args, _ := buildBookFilters(BookQuery{OneShot: &oneShot}, []string{"visible"}, false, "admin", false, false)
+	where, args, _ := buildBookFilters(BookQuery{OneShot: &oneShot}, []string{"visible"}, false, "admin")
 	requireR1APlan(t, explainR1A(t, store, bookPageSelect(bookPageSource(""), where, bookNumberOrder)+" LIMIT 20", args...),
 		"idx_series_effective_oneshot", "library_id=?")
-	where, args, _ = buildSeriesFilters(SeriesQuery{OneShot: &oneShot, NSFWMode: "all"}, []string{"visible"}, "admin", false)
+	where, args, _ = buildSeriesFilters(SeriesQuery{OneShot: &oneShot, NSFWMode: "all"}, []string{"visible"}, "admin")
 	requireR1APlan(t, explainR1A(t, store, "SELECT s.id FROM series s"+where, args...), "idx_series_effective_oneshot")
 	books, total, err := store.BooksPage(ctx, BookQuery{OneShot: &oneShot, Size: 20})
 	if err != nil || total != 1 || len(books) != 1 || books[0].SeriesID != "single" {

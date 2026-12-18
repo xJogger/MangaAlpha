@@ -193,7 +193,7 @@ func (s *Server) setBookBangumiBinding(w http.ResponseWriter, r *http.Request, b
 		origin = database.BookMatchManualUnmatched
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"bookId": book.ID, "subjectId": meta.BgmSubjectID, "matchOrigin": origin, "isNsfw": meta.BgmIsNSFW})
+	writeJSON(w, http.StatusOK, map[string]any{"bookId": book.PublicID(), "subjectId": meta.BgmSubjectID, "matchOrigin": origin, "isNsfw": meta.BgmIsNSFW})
 }
 
 func (s *Server) writeBookBangumiError(w http.ResponseWriter, r *http.Request, err error) {

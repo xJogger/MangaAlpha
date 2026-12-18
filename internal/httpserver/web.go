@@ -278,7 +278,7 @@ func bookEPUBFileDownloadURL(book database.Book) string {
 	if !archive.IsEPUB(book.Name) || book.ID == "" {
 		return ""
 	}
-	return bookFileDownloadURL(book.ID)
+	return bookFileDownloadURL(book.PublicID())
 }
 
 func formatAttachmentDisposition(filename string) string {

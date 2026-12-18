@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
@@ -1418,31 +1419,312 @@ func equivalentMetadataJSON[T comparable](raw string, values []T, clean func([]T
 	return json.Unmarshal([]byte(raw), &before) == nil && metadataSetsEqual(clean(before), values)
 }
 
-func (s *Store) Genres(ctx context.Context, libraryIDs []string) ([]string, error) {
-	if len(libraryIDs) == 0 {
-		return shelfCached(ctx, s, "taxonomy:genre", false, func(ctx context.Context) ([]string, error) {
-			return s.distinctSeriesValues(ctx, "series_genres", "genre", nil)
-		})
+const (
+	taxonomyGenreLimit            = 500
+	taxonomyTagLimit              = 1000
+	taxonomyPublisherLimit        = 1000
+	taxonomyAuthorsTopLimit       = 500
+	taxonomyAuthorsUnpagedLimit   = 2000
+	narrowTaxonomySeriesThreshold = 5000
+)
+
+// asciiLower folds only ASCII A-Z to a-z so Go-side taxonomy merging and deduplication
+// matches SQLite COLLATE NOCASE exactly (unlike strings.EqualFold / Unicode case folding).
+func asciiLower(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
 	}
-	return s.distinctSeriesValues(ctx, "series_genres", "genre", libraryIDs)
+	if !hasUpper {
+		return s
+	}
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+func compareASCIINocase(a, b string) int {
+	la, lb := asciiLower(a), asciiLower(b)
+	if la != lb {
+		return strings.Compare(la, lb)
+	}
+	return strings.Compare(a, b)
+}
+
+func mergeASCIINocaseTags(a, b []string, limit int) []string {
+	if limit <= 0 {
+		return []string{}
+	}
+	out := make([]string, 0, min(len(a)+len(b), limit))
+	lastFold := ""
+	appendUniqueTag := func(val string) {
+		val = strings.TrimSpace(val)
+		if val == "" || len(out) >= limit {
+			return
+		}
+		fold := asciiLower(val)
+		if len(out) > 0 && fold == lastFold {
+			return
+		}
+		out = append(out, val)
+		lastFold = fold
+	}
+	i, j := 0, 0
+	for i < len(a) && j < len(b) && len(out) < limit {
+		la, lb := asciiLower(a[i]), asciiLower(b[j])
+		switch {
+		case la < lb:
+			appendUniqueTag(a[i])
+			i++
+		case lb < la:
+			appendUniqueTag(b[j])
+			j++
+		default:
+			if a[i] <= b[j] {
+				appendUniqueTag(a[i])
+			} else {
+				appendUniqueTag(b[j])
+			}
+			i++
+			j++
+		}
+	}
+	for ; i < len(a) && len(out) < limit; i++ {
+		appendUniqueTag(a[i])
+	}
+	for ; j < len(b) && len(out) < limit; j++ {
+		appendUniqueTag(b[j])
+	}
+	return out
+}
+
+func taxonomyCacheKey(prefix string, requestedLibs, resolvedLibs []string) string {
+	if len(requestedLibs) == 0 {
+		return prefix
+	}
+	sorted := slices.Clone(resolvedLibs)
+	slices.Sort(sorted)
+	encoded, _ := json.Marshal(sorted)
+	return prefix + ":" + string(encoded)
+}
+
+func (s *Store) resolveTaxonomyLibraries(ctx context.Context, libraryIDs []string) ([]string, bool, error) {
+	enabledLibs, err := s.enabledLibraryIDs(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	libs, empty := intersectLibraryIDs(libraryIDs, enabledLibs)
+	return libs, empty, nil
+}
+
+func (s *Store) isNarrowLibrarySubset(ctx context.Context, requestedLibs, resolvedLibs []string) (bool, error) {
+	if len(requestedLibs) == 0 || len(resolvedLibs) == 0 {
+		return false, nil
+	}
+	args := make([]any, 0, len(resolvedLibs)+1)
+	for _, id := range resolvedLibs {
+		args = append(args, id)
+	}
+	args = append(args, narrowTaxonomySeriesThreshold+1)
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM (SELECT 1 FROM series WHERE library_id IN `+Placeholders(len(resolvedLibs))+` LIMIT ?)`,
+		args...,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count <= narrowTaxonomySeriesThreshold, nil
+}
+
+func (s *Store) Genres(ctx context.Context, libraryIDs []string) ([]string, error) {
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []string{}, err
+	}
+	key := taxonomyCacheKey("taxonomy:genre", libraryIDs, libs)
+	return shelfCached(ctx, s, key, false, func(ctx context.Context) ([]string, error) {
+		return s.queryDistinctTaxonomyColumn(ctx, "series_genres", "genre", "idx_series_genres_genre", libraryIDs, libs, taxonomyGenreLimit)
+	})
 }
 
 func (s *Store) Tags(ctx context.Context, libraryIDs []string) ([]string, error) {
-	if len(libraryIDs) == 0 {
-		return shelfCached(ctx, s, "taxonomy:tag", false, func(ctx context.Context) ([]string, error) {
-			return s.distinctSeriesValues(ctx, "series_tags", "tag", nil, "series_book_tags")
-		})
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []string{}, err
 	}
-	return s.distinctSeriesValues(ctx, "series_tags", "tag", libraryIDs, "series_book_tags")
+	key := taxonomyCacheKey("taxonomy:tag", libraryIDs, libs)
+	return shelfCached(ctx, s, key, false, func(ctx context.Context) ([]string, error) {
+		// Split series_tags and series_book_tags into two bounded, index-ordered early-stop queries
+		// and merge in Go using pure ASCII case-folding (matching SQLite COLLATE NOCASE) instead of
+		// an unbounded UNION ALL DISTINCT materialization that times out on 100k+ series catalogs. INVARIANT(§5.14)
+		narrow, err := s.isNarrowLibrarySubset(ctx, libraryIDs, libs)
+		if err != nil {
+			return nil, err
+		}
+		seriesTags, err := s.queryDistinctTaxonomyColumnWithMode(ctx, "series_tags", "tag", "idx_series_tags_tag", libs, narrow, taxonomyTagLimit)
+		if err != nil {
+			return nil, err
+		}
+		bookTags, err := s.queryDistinctTaxonomyColumnWithMode(ctx, "series_book_tags", "tag", "idx_series_book_tags_nocase", libs, narrow, taxonomyTagLimit)
+		if err != nil {
+			return nil, err
+		}
+		return mergeASCIINocaseTags(seriesTags, bookTags, taxonomyTagLimit), nil
+	})
+}
+
+// BookTags returns sorted, ASCII-case-deduplicated book-level tags visible to the caller.
+// Supports global / library_id (backed by materialized series_book_tags + pinned shelf cache),
+// series_id (primary-key point lookup with SeriesByID authorization + NSFW isolation),
+// and readlist_id (visible member books' book_metadata.tags_json).
+func (s *Store) BookTags(ctx context.Context, libraryIDs []string, seriesID, readListID string) ([]string, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	readListID = strings.TrimSpace(readListID)
+	if readListID != "" {
+		return s.queryReadListBookTags(ctx, readListID, libraryIDs, seriesID)
+	}
+	if seriesID != "" {
+		return s.querySeriesBookTags(ctx, seriesID, libraryIDs)
+	}
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []string{}, err
+	}
+	key := taxonomyCacheKey("taxonomy:book_tag", libraryIDs, libs)
+	return shelfCached(ctx, s, key, false, func(ctx context.Context) ([]string, error) {
+		return s.queryDistinctTaxonomyColumn(ctx, "series_book_tags", "tag", "idx_series_book_tags_nocase", libraryIDs, libs, taxonomyTagLimit)
+	})
+}
+
+func (s *Store) querySeriesBookTags(ctx context.Context, seriesID string, libraryIDs []string) ([]string, error) {
+	series, err := s.SeriesByID(ctx, seriesID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(libraryIDs) > 0 {
+		reqLibs := cleanStringSliceCaseSensitive(libraryIDs)
+		if !slices.Contains(reqLibs, series.LibraryID) {
+			return []string{}, nil
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT tag
+FROM series_book_tags
+WHERE series_id=? AND tag<>''
+ORDER BY tag COLLATE NOCASE ASC
+LIMIT ?`, series.ID, taxonomyTagLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	raw := make([]string, 0)
+	for rows.Next() {
+		var tag string
+		if err := rows.Scan(&tag); err != nil {
+			return nil, err
+		}
+		raw = append(raw, tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mergeASCIINocaseTags(raw, nil, taxonomyTagLimit), nil
+}
+
+func (s *Store) queryReadListBookTags(ctx context.Context, readListID string, libraryIDs []string, seriesID string) ([]string, error) {
+	rl, err := s.ReadListByID(ctx, readListID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []string{}, err
+	}
+	resolvedSeriesID := ""
+	if seriesID != "" {
+		series, err := s.SeriesByID(ctx, seriesID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return []string{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		resolvedSeriesID = series.ID
+	}
+	args := make([]any, 0, len(libs)+2)
+	args = append(args, rl.ID)
+	for _, id := range libs {
+		args = append(args, id)
+	}
+	query := `
+SELECT bm.tags_json
+FROM readlist_books rb
+JOIN books b ON b.id=rb.book_id
+JOIN book_metadata bm ON bm.book_id=b.id
+WHERE rb.readlist_id=? AND b.library_id IN ` + Placeholders(len(libs)) + ` AND bm.tags_json<>'' AND bm.tags_json<>'[]'`
+	if resolvedSeriesID != "" {
+		query += ` AND b.series_id=?`
+		args = append(args, resolvedSeriesID)
+	}
+	if !s.ShowNSFW(ctx) {
+		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	all := make([]string, 0)
+	for rows.Next() {
+		var rawJSON string
+		if err := rows.Scan(&rawJSON); err != nil {
+			return nil, err
+		}
+		var tags []string
+		if err := json.Unmarshal([]byte(rawJSON), &tags); err != nil {
+			continue
+		}
+		for _, tag := range tags {
+			if trimmed := strings.TrimSpace(tag); trimmed != "" {
+				all = append(all, trimmed)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return []string{}, nil
+	}
+	slices.SortFunc(all, compareASCIINocase)
+	return mergeASCIINocaseTags(all, nil, taxonomyTagLimit), nil
 }
 
 func (s *Store) Publishers(ctx context.Context, libraryIDs []string) ([]string, error) {
-	if len(libraryIDs) == 0 {
-		return shelfCached(ctx, s, "taxonomy:publisher", false, func(ctx context.Context) ([]string, error) {
-			return s.queryPublishers(ctx, nil)
-		})
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []string{}, err
 	}
-	return s.queryPublishers(ctx, libraryIDs)
+	key := taxonomyCacheKey("taxonomy:publisher", libraryIDs, libs)
+	return shelfCached(ctx, s, key, false, func(ctx context.Context) ([]string, error) {
+		return s.queryPublishers(ctx, libraryIDs, libs)
+	})
 }
 
 type AuthorQuery struct {
@@ -1460,28 +1742,43 @@ type scrapeSummaryResult struct {
 	matched, unmatched, ambiguous, total int64
 }
 
-func (s *Store) queryPublishers(ctx context.Context, libraryIDs []string) ([]string, error) {
-	enabledLibs, err := s.enabledLibraryIDs(ctx)
+func (s *Store) queryPublishers(ctx context.Context, requestedLibs, libs []string) ([]string, error) {
+	if len(libs) == 0 {
+		return []string{}, nil
+	}
+	narrow, err := s.isNarrowLibrarySubset(ctx, requestedLibs, libs)
 	if err != nil {
 		return nil, err
 	}
-	libs, empty := intersectLibraryIDs(libraryIDs, enabledLibs)
-	if empty {
-		return []string{}, nil
-	}
-	query := `
-SELECT DISTINCT sm.publisher
-FROM series_metadata sm
-JOIN series s ON s.id=sm.series_id
-WHERE sm.publisher<>'' AND s.library_id IN ` + Placeholders(len(libs))
-	if !s.ShowNSFW(ctx) {
-		query += ` AND sm.is_nsfw=0`
-	}
-	args := make([]any, 0, len(libs))
+	var query string
+	args := make([]any, 0, len(libs)+1)
 	for _, id := range libs {
 		args = append(args, id)
 	}
-	query += ` ORDER BY sm.publisher COLLATE NOCASE ASC`
+	args = append(args, taxonomyPublisherLimit)
+	nsfwClause := ""
+	if !s.ShowNSFW(ctx) {
+		nsfwClause = ` AND sm.is_nsfw=0`
+	}
+	if narrow {
+		query = `
+SELECT sm.publisher
+FROM series s
+CROSS JOIN series_metadata sm ON sm.series_id=s.id
+WHERE s.library_id IN ` + Placeholders(len(libs)) + ` AND sm.publisher<>''` + nsfwClause + `
+GROUP BY sm.publisher COLLATE NOCASE
+ORDER BY sm.publisher COLLATE NOCASE ASC
+LIMIT ?`
+	} else {
+		query = `
+SELECT sm.publisher
+FROM series_metadata sm INDEXED BY idx_series_metadata_pub_nsfw_series
+CROSS JOIN series s ON s.id=sm.series_id
+WHERE sm.publisher COLLATE NOCASE > ''` + nsfwClause + ` AND s.library_id IN ` + Placeholders(len(libs)) + `
+GROUP BY sm.publisher COLLATE NOCASE
+ORDER BY sm.publisher COLLATE NOCASE ASC
+LIMIT ?`
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1505,28 +1802,85 @@ func (s *Store) Authors(
 ) ([]Author, error) {
 	search = strings.TrimSpace(search)
 	role = strings.TrimSpace(role)
-	if len(libraryIDs) == 0 && search == "" && role == "" {
-		return shelfCached(ctx, s, "taxonomy:authors", false, func(ctx context.Context) ([]Author, error) {
-			return s.queryAuthorsTop(ctx, nil, "", "", 500)
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, libraryIDs)
+	if err != nil || empty {
+		return []Author{}, err
+	}
+	if search == "" && role == "" {
+		key := taxonomyCacheKey("taxonomy:authors", libraryIDs, libs)
+		return shelfCached(ctx, s, key, false, func(ctx context.Context) ([]Author, error) {
+			return s.queryAuthorsTop(ctx, libraryIDs, libs, "", "", taxonomyAuthorsTopLimit)
 		})
 	}
-	return s.queryAuthorsTop(ctx, libraryIDs, search, role, 500)
+	return s.queryAuthorsTop(ctx, libraryIDs, libs, search, role, taxonomyAuthorsTopLimit)
 }
 
 func (s *Store) queryAuthorsTop(
 	ctx context.Context,
-	libraryIDs []string,
+	requestedLibs, libs []string,
 	search, role string,
 	limit int,
 ) ([]Author, error) {
-	enabledLibs, err := s.enabledLibraryIDs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	libs, empty := intersectLibraryIDs(libraryIDs, enabledLibs)
-	if empty {
+	if len(libs) == 0 {
 		return []Author{}, nil
 	}
+	showNSFW := s.ShowNSFW(ctx)
+	if search == "" {
+		narrow, err := s.isNarrowLibrarySubset(ctx, requestedLibs, libs)
+		if err != nil {
+			return nil, err
+		}
+		clauses := make([]string, 0, 4)
+		args := make([]any, 0, len(libs)+2)
+		if narrow {
+			clauses = append(clauses, `s.library_id IN `+Placeholders(len(libs)))
+			for _, id := range libs {
+				args = append(args, id)
+			}
+			if !showNSFW {
+				clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`)
+			}
+			clauses = append(clauses, `sa.name<>''`)
+			if role != "" {
+				clauses = append(clauses, `sa.role=? COLLATE NOCASE`)
+				args = append(args, strings.ToLower(role))
+			}
+			args = append(args, limit)
+			query := `
+SELECT sa.name, sa.role
+FROM series s
+CROSS JOIN series_authors sa ON sa.series_id=s.id
+WHERE ` + strings.Join(clauses, " AND ") + `
+GROUP BY sa.name COLLATE NOCASE, sa.role
+ORDER BY sa.name COLLATE NOCASE ASC, sa.role ASC
+LIMIT ?`
+			return s.scanAuthorsQuery(ctx, query, args...)
+		}
+		clauses = append(clauses, `sa.name COLLATE NOCASE > ''`)
+		clauses = append(clauses, `s.library_id IN `+Placeholders(len(libs)))
+		for _, id := range libs {
+			args = append(args, id)
+		}
+		if !showNSFW {
+			clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`)
+		}
+		if role != "" {
+			clauses = append(clauses, `sa.role=? COLLATE NOCASE`)
+			args = append(args, strings.ToLower(role))
+		}
+		args = append(args, limit)
+		// Drive from series_authors in idx_series_authors_name order so LIMIT stops early.
+		query := `
+SELECT sa.name, sa.role
+FROM series_authors sa INDEXED BY idx_series_authors_name
+CROSS JOIN series s ON s.id=sa.series_id
+WHERE ` + strings.Join(clauses, " AND ") + `
+GROUP BY sa.name COLLATE NOCASE, sa.role
+ORDER BY sa.name COLLATE NOCASE ASC, sa.role ASC
+LIMIT ?`
+		return s.scanAuthorsQuery(ctx, query, args...)
+	}
+
 	clauses := []string{
 		`sa.name<>''`,
 		`s.library_id IN ` + Placeholders(len(libs)),
@@ -1535,40 +1889,39 @@ func (s *Store) queryAuthorsTop(
 	for _, id := range libs {
 		args = append(args, id)
 	}
-	if !s.ShowNSFW(ctx) {
-		clauses = append(clauses, `s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`)
+	if !showNSFW {
+		clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`)
 	}
-	if search != "" {
-		folded := cjk.SearchKey(search)
-		if folded == "" {
-			return []Author{}, nil
-		}
-		if phrase := cjk.FTSQueryPhrase(search); phrase != "" {
-			if s.ensureSearchFTSFresh(ctx, "s") {
-				clauses = append(clauses, `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND cjk_contains(sa.name, ?)`)
-				args = append(args, "authors_fts : "+phrase, folded)
-			} else {
-				clauses = append(clauses, `cjk_contains(sa.name, ?)`)
-				args = append(args, folded)
-			}
-		} else {
-			clauses = append(clauses, `sa.name LIKE ? ESCAPE '\' COLLATE NOCASE`)
-			args = append(args, "%"+escapeLike(search)+"%")
-		}
+	folded := cjk.SearchKey(search)
+	phrase := cjk.FTSQueryPhrase(search)
+	if folded == "" || phrase == "" {
+		return []Author{}, nil
 	}
+	if err := s.requireSearchFTSFresh(ctx, "s"); err != nil {
+		return nil, err
+	}
+	fromClause := `FROM series s JOIN series_authors sa ON sa.series_id=s.id`
+	clauses = append(clauses, `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND cjk_contains(sa.name, ?)`)
+	args = append(args, "authors_fts : "+phrase, folded)
 	if role != "" {
 		clauses = append(clauses, `sa.role=? COLLATE NOCASE`)
 		args = append(args, strings.ToLower(role))
 	}
-	// Drive from series_authors in idx_series_authors_name order so LIMIT 500 stops early!
 	query := `
 SELECT DISTINCT sa.name, sa.role
-FROM series_authors sa
-CROSS JOIN series s ON s.id=sa.series_id
+` + fromClause + `
 WHERE ` + strings.Join(clauses, " AND ") + `
 ORDER BY sa.name COLLATE NOCASE ASC, sa.role ASC
 LIMIT ?`
 	args = append(args, limit)
+	out, err := s.scanAuthorsQuery(ctx, query, args...)
+	if err != nil {
+		return nil, s.handleSearchFTSQueryError(true, false, err)
+	}
+	return out, nil
+}
+
+func (s *Store) scanAuthorsQuery(ctx context.Context, query string, args ...any) ([]Author, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1589,16 +1942,25 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if !q.Unpaged && (q.Size <= 0 || q.Size > 500) {
-		q.Size = 20
+	if !q.Unpaged {
+		q.Size = ClampSeriesPageSize(q.Size)
 	}
-	enabledLibs, err := s.enabledLibraryIDs(ctx)
-	if err != nil {
-		return nil, 0, err
+	libs, empty, err := s.resolveTaxonomyLibraries(ctx, q.LibraryIDs)
+	if err != nil || empty {
+		return []Author{}, 0, err
 	}
-	libs, empty := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
-	if empty {
-		return []Author{}, 0, nil
+	search := strings.TrimSpace(q.Search)
+	role := strings.TrimSpace(q.Role)
+	if q.Unpaged && search == "" && len(q.CollectionIDs) == 0 && len(q.ReadListIDs) == 0 {
+		if role == "" {
+			key := taxonomyCacheKey("taxonomy:authors:v2", q.LibraryIDs, libs)
+			items, err := shelfCached(ctx, s, key, false, func(ctx context.Context) ([]Author, error) {
+				return s.queryAuthorsTop(ctx, q.LibraryIDs, libs, "", "", taxonomyAuthorsUnpagedLimit)
+			})
+			return items, int64(len(items)), err
+		}
+		items, err := s.queryAuthorsTop(ctx, q.LibraryIDs, libs, "", role, taxonomyAuthorsUnpagedLimit)
+		return items, int64(len(items)), err
 	}
 
 	clauses := []string{
@@ -1610,7 +1972,7 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 		args = append(args, id)
 	}
 	if !s.ShowNSFW(ctx) {
-		clauses = append(clauses, `s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`)
+		clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`)
 	}
 	userID := UserIDFromContext(ctx)
 	if len(q.CollectionIDs) > 0 {
@@ -1629,25 +1991,21 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 			args = append(args, id)
 		}
 	}
-	if search := strings.TrimSpace(q.Search); search != "" {
+	usedFTS := false
+	if search != "" {
 		folded := cjk.SearchKey(search)
-		if folded == "" {
+		phrase := cjk.FTSQueryPhrase(search)
+		if folded == "" || phrase == "" {
 			return []Author{}, 0, nil
 		}
-		if phrase := cjk.FTSQueryPhrase(search); phrase != "" {
-			if s.ensureSearchFTSFresh(ctx, "s") {
-				clauses = append(clauses, `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND cjk_contains(sa.name, ?)`)
-				args = append(args, "authors_fts : "+phrase, folded)
-			} else {
-				clauses = append(clauses, `cjk_contains(sa.name, ?)`)
-				args = append(args, folded)
-			}
-		} else {
-			clauses = append(clauses, `sa.name LIKE ? ESCAPE '\' COLLATE NOCASE`)
-			args = append(args, "%"+escapeLike(search)+"%")
+		if err := s.requireSearchFTSFresh(ctx, "s"); err != nil {
+			return nil, 0, err
 		}
+		usedFTS = true
+		clauses = append(clauses, `s.rowid IN (SELECT f.rowid FROM series_search_fts f WHERE f.series_search_fts MATCH ? AND NOT EXISTS (SELECT 1 FROM search_fts_dirty _sd WHERE _sd.kind='s' AND _sd.row_id=f.rowid)) AND cjk_contains(sa.name, ?)`)
+		args = append(args, "authors_fts : "+phrase, folded)
 	}
-	if role := strings.TrimSpace(q.Role); role != "" {
+	if role != "" {
 		clauses = append(clauses, `sa.role=? COLLATE NOCASE`)
 		args = append(args, strings.ToLower(role))
 	}
@@ -1657,6 +2015,9 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 	if !q.Unpaged {
 		if err := s.db.QueryRowContext(ctx,
 			`SELECT count(*) FROM (SELECT DISTINCT sa.name, sa.role`+base+`)`, args...).Scan(&total); err != nil {
+			if usedFTS {
+				return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+			}
 			return nil, 0, err
 		}
 		if total == 0 {
@@ -1668,22 +2029,16 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 	queryArgs := append([]any(nil), args...)
 	if !q.Unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		queryArgs = append(queryArgs, q.Size, q.Page*q.Size)
+		queryArgs = append(queryArgs, q.Size, clampedPageOffset(q.Page, q.Size))
+	} else {
+		query += ` LIMIT ?`
+		queryArgs = append(queryArgs, taxonomyAuthorsUnpagedLimit)
 	}
-	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+	out, err := s.scanAuthorsQuery(ctx, query, queryArgs...)
 	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	out := make([]Author, 0)
-	for rows.Next() {
-		var item Author
-		if err := rows.Scan(&item.Name, &item.Role); err != nil {
-			return nil, 0, err
+		if usedFTS {
+			return nil, 0, s.handleSearchFTSQueryError(true, false, err)
 		}
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
 	if q.Unpaged {
@@ -1775,35 +2130,60 @@ WHERE sm.is_nsfw=1 AND s.library_id IN `+Placeholders(len(args)), args...).Scan(
 	return count, err
 }
 
-func (s *Store) distinctSeriesValues(
+func (s *Store) queryDistinctTaxonomyColumn(
 	ctx context.Context,
-	table, column string,
-	libraryIDs []string,
-	additionalTables ...string,
+	table, column, indexName string,
+	requestedLibs, libs []string,
+	limit int,
 ) ([]string, error) {
-	enabledLibs, err := s.enabledLibraryIDs(ctx)
+	if len(libs) == 0 {
+		return []string{}, nil
+	}
+	narrow, err := s.isNarrowLibrarySubset(ctx, requestedLibs, libs)
 	if err != nil {
 		return nil, err
 	}
-	libs, empty := intersectLibraryIDs(libraryIDs, enabledLibs)
-	if empty {
+	return s.queryDistinctTaxonomyColumnWithMode(ctx, table, column, indexName, libs, narrow, limit)
+}
+
+func (s *Store) queryDistinctTaxonomyColumnWithMode(
+	ctx context.Context,
+	table, column, indexName string,
+	libs []string,
+	narrow bool,
+	limit int,
+) ([]string, error) {
+	if len(libs) == 0 || limit <= 0 {
 		return []string{}, nil
 	}
-	predicate := "s.library_id IN " + Placeholders(len(libs))
-	if !s.ShowNSFW(ctx) {
-		predicate += " AND s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)"
-	}
-	var branches []string
-	for _, source := range append([]string{table}, additionalTables...) {
-		branches = append(branches, "SELECT t."+column+" FROM visible_series s JOIN "+source+
-			" t ON t.series_id=s.id WHERE t."+column+"<>''")
-	}
-	query := "WITH visible_series AS (SELECT s.id FROM series s WHERE " + predicate + ") " +
-		"SELECT DISTINCT " + column + " FROM (" + strings.Join(branches, " UNION ALL ") + ")" +
-		" ORDER BY " + column + " COLLATE NOCASE, " + column
-	args := make([]any, 0, len(libs))
+	args := make([]any, 0, len(libs)+1)
 	for _, id := range libs {
 		args = append(args, id)
+	}
+	args = append(args, limit)
+	nsfwClause := ""
+	if !s.ShowNSFW(ctx) {
+		nsfwClause = ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`
+	}
+	var query string
+	if narrow {
+		query = `
+SELECT t.` + column + `
+FROM series s
+CROSS JOIN ` + table + ` t ON t.series_id=s.id
+WHERE s.library_id IN ` + Placeholders(len(libs)) + nsfwClause + ` AND t.` + column + `<>''
+GROUP BY t.` + column + ` COLLATE NOCASE
+ORDER BY t.` + column + ` COLLATE NOCASE ASC
+LIMIT ?`
+	} else {
+		query = `
+SELECT t.` + column + `
+FROM ` + table + ` t INDEXED BY ` + indexName + `
+CROSS JOIN series s ON s.id=t.series_id
+WHERE t.` + column + ` COLLATE NOCASE > '' AND s.library_id IN ` + Placeholders(len(libs)) + nsfwClause + `
+GROUP BY t.` + column + ` COLLATE NOCASE
+ORDER BY t.` + column + ` COLLATE NOCASE ASC
+LIMIT ?`
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -1291,12 +1291,21 @@ def validate_gate_metrics(
         lhm = metrics.get("live_health_ms")
         if not _is_finite_number(lhm) or not (0 < lhm <= 3000):
             errors.append(f"live_health_ms must satisfy 0 < ms <= 3000 (got {lhm!r})")
+        # INVARIANT(§2.9, §6.13): UpgradeMaintenanceGate convergence budget is 5 min (300000 ms),
+        # while initial /health, live /health, and second warm restart must stay <= 3000 ms.
         scmm = metrics.get("sandbox_core_migration_ms")
-        if not _is_finite_number(scmm) or not (0 < scmm <= 20000):
-            errors.append(f"sandbox_core_migration_ms must satisfy 0 < ms <= 20000 (got {scmm!r})")
+        if not _is_finite_number(scmm) or not (0 < scmm <= 300000):
+            errors.append(f"sandbox_core_migration_ms must satisfy 0 < ms <= 300000 (got {scmm!r})")
+        if "sandbox_upgrade_gate_ms" in metrics:
+            sugm = metrics.get("sandbox_upgrade_gate_ms")
+            if not _is_finite_number(sugm) or not (0 < sugm <= 300000):
+                errors.append(f"sandbox_upgrade_gate_ms must satisfy 0 < ms <= 300000 (got {sugm!r})")
         sffm = metrics.get("sandbox_full_fts_ms")
-        if not _is_finite_number(sffm) or not (0 < sffm <= 180000):
-            errors.append(f"sandbox_full_fts_ms must satisfy 0 < ms <= 180000 (got {sffm!r})")
+        if not _is_finite_number(sffm) or not (0 < sffm <= 300000):
+            errors.append(f"sandbox_full_fts_ms must satisfy 0 < ms <= 300000 (got {sffm!r})")
+        swrm = metrics.get("sandbox_warm_restart_ms")
+        if not _is_finite_number(swrm) or not (0 < swrm <= 3000):
+            errors.append(f"sandbox_warm_restart_ms must satisfy 0 < ms <= 3000 (got {swrm!r})")
         ec = metrics.get("error_count")
         if not _is_exact_int(ec) or ec != 0:
             errors.append(f"error_count must be 0 (got {ec!r})")

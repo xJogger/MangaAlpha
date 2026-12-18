@@ -66,19 +66,36 @@ func (s *Server) listLibrarySweepPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"prefs": prefs,
+		"prefs": s.publicLibrarySweepPrefs(r.Context(), prefs),
 	})
 }
 
 func (s *Server) putLibrarySweepPref(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	libraryID := chi.URLParam(r, "libraryID")
+	ctx := r.Context()
+	libraryID, err := s.store.ResolveLibraryID(ctx, chi.URLParam(r, "libraryID"))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+			return
+		}
+		s.writeDBError(w, r, err)
+		return
+	}
 	var req database.LibrarySweepPref
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if len(req.ScanMemberLibraryIDs) > 0 {
+		resolved, rErr := s.store.ResolveLibraryIDs(ctx, req.ScanMemberLibraryIDs)
+		if rErr != nil {
+			s.writeDBError(w, r, rErr)
+			return
+		}
+		req.ScanMemberLibraryIDs = resolved
+	}
 	req.LibraryID = libraryID
-	saved, err := s.store.UpsertLibrarySweepPref(r.Context(), req)
+	saved, err := s.store.UpsertLibrarySweepPref(ctx, req)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
@@ -87,7 +104,7 @@ func (s *Server) putLibrarySweepPref(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_SWEEP_PREF", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, saved)
+	writeJSON(w, http.StatusOK, s.publicLibrarySweepPref(ctx, saved))
 }
 
 func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
@@ -107,10 +124,11 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx := r.Context()
 	seen := make(map[string]bool)
 	targetIDs := make([]string, 0, len(req.LibraryIDs)+1)
 	appendID := func(raw string) {
-		id := strings.TrimSpace(raw)
+		id := s.resolveLibraryIDOrRaw(ctx, raw)
 		if id != "" && !seen[id] {
 			seen[id] = true
 			targetIDs = append(targetIDs, id)
@@ -129,15 +147,32 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_SWEEP_PREF", err.Error())
 			return
 		}
+		if len(req.DefaultOptions.ScanMemberLibraryIDs) > 0 {
+			resolved, rErr := s.store.ResolveLibraryIDs(ctx, req.DefaultOptions.ScanMemberLibraryIDs)
+			if rErr != nil {
+				s.writeDBError(w, r, rErr)
+				return
+			}
+			req.DefaultOptions.ScanMemberLibraryIDs = resolved
+		}
 	}
-	for _, ov := range req.Overrides {
+	resolvedOverrides := make(map[string]sweepOptionRequest, len(req.Overrides))
+	for rawKey, ov := range req.Overrides {
 		if _, err := database.ValidateSweepRemoteCoverLimit(ov.ExtractRemoteCover, ov.RemoteCoverLimit); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_SWEEP_PREF", err.Error())
 			return
 		}
+		if len(ov.ScanMemberLibraryIDs) > 0 {
+			resolved, rErr := s.store.ResolveLibraryIDs(ctx, ov.ScanMemberLibraryIDs)
+			if rErr != nil {
+				s.writeDBError(w, r, rErr)
+				return
+			}
+			ov.ScanMemberLibraryIDs = resolved
+		}
+		resolvedOverrides[s.resolveLibraryIDOrRaw(ctx, rawKey)] = ov
 	}
 
-	ctx := r.Context()
 	savedPrefs, err := s.store.LibrarySweepPrefs(ctx)
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -174,9 +209,9 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		savedPref, hasSaved := savedPrefs[libID]
+		savedPref, hasSaved := savedPrefs[lib.ID]
 		var chosen sweepOptionRequest
-		if ov, ok := req.Overrides[libID]; ok {
+		if ov, ok := resolvedOverrides[lib.ID]; ok {
 			chosen = ov
 		} else if req.UseSaved && hasSaved && savedPref.Remembered {
 			chosen = sweepOptionRequest{
@@ -198,7 +233,7 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 				RemoteCoverLimit:     savedPref.RemoteCoverLimit,
 			}
 		} else {
-			def := database.DefaultLibrarySweepPref(libID)
+			def := database.DefaultLibrarySweepPref(lib.ID)
 			chosen = sweepOptionRequest{
 				ScanMemberLibraryIDs: def.ScanMemberLibraryIDs,
 				ExtractLocalCover:    def.ExtractLocalCover,
@@ -258,6 +293,6 @@ func (s *Server) startLibrariesSweep(w http.ResponseWriter, r *http.Request) {
 		"alreadyQueued": alreadyQueued,
 		"failed":        failed,
 		"runIds":        runIDs,
-		"prefs":         savedPrefs,
+		"prefs":         s.publicLibrarySweepPrefs(ctx, savedPrefs),
 	})
 }

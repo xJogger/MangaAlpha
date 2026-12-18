@@ -39,11 +39,11 @@ func (s *Server) serveBangumiJump(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(matches) == 1 {
-		http.Redirect(w, r, "/series/"+url.PathEscape(matches[0].SeriesID), http.StatusFound)
+		http.Redirect(w, r, "/series/"+url.PathEscape(s.publicSeriesID(r.Context(), matches[0].SeriesID)), http.StatusFound)
 		return
 	}
 	if len(matches) > 1 {
-		http.Redirect(w, r, "/series/"+url.PathEscape(matches[0].SeriesID)+"?versions=1", http.StatusFound)
+		http.Redirect(w, r, "/series/"+url.PathEscape(s.publicSeriesID(r.Context(), matches[0].SeriesID))+"?versions=1", http.StatusFound)
 		return
 	}
 
@@ -104,6 +104,7 @@ func (s *Server) komgaBangumiLookup(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	matches = s.publicBangumiMatches(r.Context(), matches)
 	jumpURL := fmt.Sprintf("/bgm/%d", subjectID)
 	if len(matches) == 1 {
 		jumpURL = matches[0].URL

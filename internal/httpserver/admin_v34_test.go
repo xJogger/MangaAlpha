@@ -587,11 +587,18 @@ func TestAdminV34BatchMaintenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			wantTargetID := targetID
+			if tc.target == maintenance.TargetLibrary {
+				wantTargetID, err = f.store.PublicLibraryID(t.Context(), targetID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			f.jsonRequest(t, library, http.MethodPost, adminV34MaintenancePath, string(body), http.StatusForbidden)
 			rec := f.jsonRequest(t, "owner", http.MethodPost, adminV34MaintenancePath, string(body), http.StatusAccepted)
 			queued := decodeV33[maintenance.Run](t, rec)
 			if queued.Status != "queued" || queued.Operation != tc.operation || queued.TargetType != tc.target ||
-				queued.TargetID != targetID || queued.TotalItems != tc.count || queued.Force != force {
+				queued.TargetID != wantTargetID || queued.TotalItems != tc.count || queued.Force != force {
 				t.Fatalf("unexpected queued job: %+v", queued)
 			}
 			run := f.waitMaintenance(t, queued.ID)

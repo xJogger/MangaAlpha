@@ -138,14 +138,15 @@ func TestRegroupLibraryOneShotRoundTrip(t *testing.T) {
 	if err != nil || result != (RegroupResult{Regrouped: true, MovedBooks: 3}) {
 		t.Fatalf("regroup = %+v, %v", result, err)
 	}
-	oneShotID := id.OneShotSeries(lib.ID, "single/Story.cbz")
+	oneShotID := mustSeriesIDByCID(t, store, lib.ID, id.OneShotCID("single/Story.cbz"))
 	assertRegroupState(t, store, books[0], oneShotID, "single", "fixture-version")
 	var title, relative, lastModified string
 	var oneShot bool
 	var count int
+	wantSortMod := "2026-01-03T00:00:00.000Z|2026-01-03T00:00:00.000Z"
 	if err := store.DB().QueryRow(`SELECT name,relative_path,one_shot,books_count,sort_modified_at FROM series WHERE id=?`,
 		oneShotID).Scan(&title, &relative, &oneShot, &count, &lastModified); err != nil || title != "Story" ||
-		relative != "Root/Special/Short/Story.cbz" || !oneShot || count != 1 || lastModified != regroupTestTime {
+		relative != "Root/Special/Short/Story.cbz" || !oneShot || count != 1 || lastModified != wantSortMod {
 		t.Fatalf("single series = %q %q %t %d %q, %v", title, relative, oneShot, count, lastModified, err)
 	}
 	if err := store.DB().QueryRow(`SELECT count(*) FROM series s JOIN series_metadata sm ON sm.series_id=s.id
@@ -162,8 +163,10 @@ WHERE s.library_id=? AND s.one_shot=1 AND sm.is_nsfw=1`, lib.ID).Scan(&count); e
 	if err != nil || result.MovedBooks != 3 {
 		t.Fatalf("regroup back = %+v, %v", result, err)
 	}
-	assertRegroupState(t, store, books[0], single, "single", "fixture-version")
-	rows, err := store.DB().Query(`SELECT id FROM books WHERE series_id=? ORDER BY number_sort`, multiple)
+	singleAfter := mustSeriesIDByCID(t, store, lib.ID, "single")
+	multipleAfter := mustSeriesIDByCID(t, store, lib.ID, "multiple")
+	assertRegroupState(t, store, books[0], singleAfter, "single", "fixture-version")
+	rows, err := store.DB().Query(`SELECT id FROM books WHERE series_id=? ORDER BY number_sort`, multipleAfter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,12 +249,10 @@ func TestUnionRegroupMovesCatalogStateByStablePhysicalBook(t *testing.T) {
 	if err != nil || lib.OneShot || lib.OneshotsDirectory != "Short" {
 		t.Fatalf("create union = %+v, %v", lib, err)
 	}
-	dirSeries := id.Series(lib.ID, "Dir")
+	dirSeries := mustSeriesIDByCID(t, store, lib.ID, "Dir")
 	dirFile := "Dir\x00Single.cbz"
 	oneShotFile := "Dir/Single.cbz"
-	dirBook := id.Book(lib.ID, dirFile)
-	singleSeries := id.OneShotSeries(lib.ID, oneShotFile)
-	singleBook := id.Book(lib.ID, oneShotFile)
+	dirBook := mustBookIDByFileID(t, store, lib.ID, dirFile)
 	const versionTail = ":zip:100:sha:" + regroupTestTime
 	seedRegroupState(t, store, dirBook, dirSeries, dirFile+versionTail)
 	var collected []string
@@ -270,6 +271,8 @@ func TestUnionRegroupMovesCatalogStateByStablePhysicalBook(t *testing.T) {
 		result != (RegroupResult{Regrouped: true, MovedBooks: 2}) {
 		t.Fatalf("union regroup = %+v, %+v, %v", updated, result, err)
 	}
+	singleSeries := mustSeriesIDByCID(t, store, lib.ID, id.OneShotCID(oneShotFile))
+	singleBook := mustBookIDByFileID(t, store, lib.ID, oneShotFile)
 	assertRegroupState(t, store, singleBook, singleSeries, id.OneShotCID(oneShotFile), oneShotFile+versionTail)
 	if _, err := store.BookByIDAny(ctx, dirBook); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("old book remains: %v", err)
@@ -283,7 +286,9 @@ func TestUnionRegroupMovesCatalogStateByStablePhysicalBook(t *testing.T) {
 	if err != nil || updated.OneShot || result.MovedBooks != 2 {
 		t.Fatalf("reverse union regroup = %+v, %+v, %v", updated, result, err)
 	}
-	assertRegroupState(t, store, dirBook, dirSeries, "Dir", dirFile+versionTail)
+	dirSeriesAfter := mustSeriesIDByCID(t, store, lib.ID, "Dir")
+	dirBookAfter := mustBookIDByFileID(t, store, lib.ID, dirFile)
+	assertRegroupState(t, store, dirBookAfter, dirSeriesAfter, "Dir", dirFile+versionTail)
 	if len(collected) != 0 {
 		t.Fatalf("cover cleanup received migrated references %v", collected)
 	}
@@ -323,8 +328,8 @@ func TestUnionRegroupMatchesSharedReplicaAfterWinnerChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldSeries := id.Series(union.ID, "Work")
-	oldBook := id.Book(union.ID, "Work\x00Chapter.cbz")
+	oldSeries := mustSeriesIDByCID(t, store, union.ID, "Work")
+	oldBook := mustBookIDByFileID(t, store, union.ID, "Work\x00Chapter.cbz")
 	oldVersion := "Work\x00Chapter.cbz:zip:100:sha:" + regroupTestTime
 	seedRegroupState(t, store, oldBook, oldSeries, oldVersion)
 	r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=1 WHERE series_id=?`, oldSeries)
@@ -337,7 +342,8 @@ VALUES(?,'backup-index',23,'[]','time','time')`, id.Book("Backup", "dir/Chapter.
 		t.Fatalf("regroup and change overlay preference = %+v, %v", result, err)
 	}
 	newKey := "Work/Chapter.cbz"
-	newBook, newSeries := id.Book(union.ID, newKey), id.OneShotSeries(union.ID, newKey)
+	newBook := mustBookIDByFileID(t, store, union.ID, newKey)
+	newSeries := mustSeriesIDByCID(t, store, union.ID, id.OneShotCID(newKey))
 	newVersion := newKey + ":zip:100:sha:" + regroupTestTime
 	assertRegroupRecord(t, store, `SELECT 1 FROM zip_indexes WHERE book_id=? AND version=? AND page_count=23`, newBook, newVersion)
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND title='Series' AND title_lock AND is_nsfw`, newSeries)
@@ -363,7 +369,7 @@ func TestRegroupLiteralBackslashInFilename(t *testing.T) {
 	if err := store.UpsertLibrary(ctx, lib); err != nil {
 		t.Fatal(err)
 	}
-	normalSeries, normal := seedRegroupSeries(t, store, lib.ID, "root", "Root", `Shorts\Story.cbz`)
+	_, normal := seedRegroupSeries(t, store, lib.ID, "root", "Root", `Shorts\Story.cbz`)
 	_, special := seedRegroupSeries(t, store, lib.ID, "shorts", "Root/Shorts", "Actual.cbz")
 	yes, no, dir := true, false, "Shorts"
 	if _, _, err := store.UpdatePhysicalLibrary(ctx, lib.ID, nil, nil, &yes, nil); err != nil {
@@ -372,7 +378,8 @@ func TestRegroupLiteralBackslashInFilename(t *testing.T) {
 	if _, result, err := store.UpdatePhysicalLibrary(ctx, lib.ID, nil, nil, &no, &dir); err != nil || result.MovedBooks != 1 {
 		t.Fatalf("regroup = %+v, %v", result, err)
 	}
-	assertRegroupRecord(t, store, `SELECT 1 FROM books WHERE id=? AND series_id=?`, normal[0], normalSeries)
+	normalSeriesAfter := mustSeriesIDByCID(t, store, lib.ID, "root")
+	assertRegroupRecord(t, store, `SELECT 1 FROM books WHERE id=? AND series_id=?`, normal[0], normalSeriesAfter)
 	assertRegroupRecord(t, store, `SELECT 1 FROM books b JOIN series s ON s.id=b.series_id WHERE b.id=? AND s.one_shot`, special[0])
 }
 
@@ -427,11 +434,10 @@ func TestUnionRegroupMixedRuleAndExistingBookState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldSeries := id.Series(lib.ID, "Work")
-	oldBook := id.Book(lib.ID, "Work\x00A.cbz")
-	targetSeries := id.OneShotSeries(lib.ID, "Work/A.cbz")
-	targetBook := id.Book(lib.ID, "Work/A.cbz")
-	otherSeries := id.OneShotSeries(lib.ID, "Work/B.cbz")
+	oldSeries := mustSeriesIDByCID(t, store, lib.ID, "Work")
+	oldBook := mustBookIDByFileID(t, store, lib.ID, "Work\x00A.cbz")
+	targetSeries := mustSeriesIDByCID(t, store, lib.ID, id.OneShotCID("Work/A.cbz"))
+	targetBook := mustBookIDByFileID(t, store, lib.ID, "Work/A.cbz")
 	seedRegroupState(t, store, oldBook, oldSeries, "old-index")
 	r1aExec(t, store, `UPDATE series_metadata SET is_nsfw=1 WHERE series_id=?`, oldSeries)
 	r1aExec(t, store, `INSERT INTO series_metadata(series_id,title,updated_at) VALUES(?,'Existing','time')`, targetSeries)
@@ -447,6 +453,7 @@ VALUES('admin',?,?,0,1,'2026-01-04T00:00:00Z'),('reader',?,?,0,2,'2026-01-04T00:
 	if _, err := store.RefreshUnionLibrary(ctx, lib.ID); err != nil {
 		t.Fatal(err)
 	}
+	otherSeries := mustSeriesIDByCID(t, store, lib.ID, id.OneShotCID("Work/B.cbz"))
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND is_nsfw=1 AND title='Existing'`, targetSeries)
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND is_nsfw=1`, otherSeries)
 	assertRegroupRecord(t, store, `SELECT 1 FROM book_metadata WHERE book_id=? AND title='Existing volume' AND custom_cover_path='fixture.jpg'`, targetBook)
@@ -460,7 +467,8 @@ VALUES('admin',?,?,0,1,'2026-01-04T00:00:00Z'),('reader',?,?,0,2,'2026-01-04T00:
 	if _, _, _, err := store.UpdateUnionLibraryWithOneShot(ctx, lib.ID, nil, nil, nil, &no, nil); err != nil {
 		t.Fatal(err)
 	}
-	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND is_nsfw=1`, oldSeries)
+	restoredWorkSeries := mustSeriesIDByCID(t, store, lib.ID, "Work")
+	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND is_nsfw=1`, restoredWorkSeries)
 }
 
 func TestUnionRegroupKeepsDistinctFileAndDirectorySeriesIDs(t *testing.T) {
@@ -477,14 +485,17 @@ func TestUnionRegroupKeepsDistinctFileAndDirectorySeriesIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := id.Series(union.ID, "file:A.cbz")
+	legacy := mustSeriesIDByCID(t, store, union.ID, "file:A.cbz")
 	r1aExec(t, store, `INSERT INTO series_metadata(series_id,title,title_lock,updated_at) VALUES(?,'Directory',1,'time')`, legacy)
 	yes := true
 	if _, _, _, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, nil, &yes, nil); err != nil {
 		t.Fatal(err)
 	}
-	file := id.Series(union.ID, "\x00file\x00A.cbz")
-	inside := id.OneShotSeries(union.ID, "file:A.cbz/Inside.cbz")
+	file := mustSeriesIDByCID(t, store, union.ID, "\x00file\x00A.cbz")
+	inside := mustSeriesIDByCID(t, store, union.ID, id.OneShotCID("file:A.cbz/Inside.cbz"))
+	if file == legacy || inside == legacy || file == inside {
+		t.Fatalf("expected distinct series IDs, got legacy=%s file=%s inside=%s", legacy, file, inside)
+	}
 	assertRegroupRecord(t, store, `SELECT 1 FROM series_metadata WHERE series_id=? AND title='Directory'`, inside)
 	assertRegroupRecord(t, store, `SELECT 1 FROM series WHERE id=? AND one_shot=1`, file)
 	assertRegroupRecord(t, store, `SELECT count(*)=0 FROM series WHERE id=?`, legacy)
@@ -492,7 +503,7 @@ func TestUnionRegroupKeepsDistinctFileAndDirectorySeriesIDs(t *testing.T) {
 	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
 		t.Fatal(err)
 	}
-	assertRegroupRecord(t, store, `SELECT 1 FROM series WHERE id=? AND one_shot=1`, file)
+	assertRegroupRecord(t, store, `SELECT 1 FROM series WHERE id=? AND cid=? AND one_shot=1`, file, "\x00file\x00A.cbz")
 }
 
 func TestUnionRegroupMigratesKoboDeviceDismissedItems(t *testing.T) {
@@ -525,10 +536,21 @@ func TestUnionRegroupMigratesKoboDeviceDismissedItems(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dirBook := id.Book(union.ID, "Dir\x00Single.cbz")
-	oneShotBook := id.Book(union.ID, "Dir/Single.cbz")
+	// Put replica in one_shot mode first so both the directory book and the one-shot target book
+	// exist simultaneously in the union, allowing us to seed conflicting dismissed rows and verify
+	// MAX(existing, excluded) merge during moveUnionRegroupState.
+	r1aExec(t, store, `UPDATE libraries SET one_shot=1 WHERE id='replica'`)
+	if _, err := store.RegroupLibraryOneShot(ctx, "replica"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RefreshUnionLibrary(ctx, union.ID); err != nil {
+		t.Fatal(err)
+	}
 
-	// Seed dismissed rows on old union book ID; also pre-seed a conflicting row on new ID
+	dirBook := mustBookIDByFileID(t, store, union.ID, "Dir\x00Single.cbz")
+	oneShotBook := mustBookIDByFileID(t, store, union.ID, "Dir/Single.cbz")
+
+	// Seed dismissed rows on old union book ID; also pre-seed a conflicting row on target ID
 	// for dev2 with a higher timestamp (and lower for dev1) to verify MAX(existing, excluded).
 	r1aExec(t, store, `INSERT INTO kobo_device_dismissed_items(device_id,item_type,item_id,dismissed_at) VALUES
 (?, 'comic', ?, 2000),
@@ -541,7 +563,7 @@ func TestUnionRegroupMigratesKoboDeviceDismissedItems(t *testing.T) {
 		dev2.ID, oneShotBook,
 	)
 
-	// Toggle one_shot false -> true (invokes moveUnionRegroupState).
+	// Toggle one_shot -> true across the union (invokes moveUnionRegroupState).
 	enabled := true
 	if _, _, result, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, nil, &enabled, nil); err != nil || !result.Regrouped {
 		t.Fatalf("union regroup to one_shot = %+v, %v", result, err)
@@ -550,12 +572,13 @@ func TestUnionRegroupMigratesKoboDeviceDismissedItems(t *testing.T) {
 	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=3000`, dev2.ID, oneShotBook)
 	assertRegroupRecord(t, store, `SELECT count(*)=0 FROM kobo_device_dismissed_items WHERE item_type='comic' AND item_id=?`, dirBook)
 
-	// Toggle one_shot true -> false: must immediately migrate dismissed rows back to dirBook.
+	// Toggle one_shot true -> false: must immediately migrate dismissed rows back to recreated dirBook.
 	enabled = false
 	if _, _, result, err := store.UpdateUnionLibraryWithOneShot(ctx, union.ID, nil, nil, nil, &enabled, nil); err != nil || !result.Regrouped {
 		t.Fatalf("reverse union regroup = %+v, %v", result, err)
 	}
-	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=2000`, dev1.ID, dirBook)
-	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=3000`, dev2.ID, dirBook)
+	dirBookAfter := mustBookIDByFileID(t, store, union.ID, "Dir\x00Single.cbz")
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=2000`, dev1.ID, dirBookAfter)
+	assertRegroupRecord(t, store, `SELECT 1 FROM kobo_device_dismissed_items WHERE device_id=? AND item_type='comic' AND item_id=? AND dismissed_at=3000`, dev2.ID, dirBookAfter)
 	assertRegroupRecord(t, store, `SELECT count(*)=0 FROM kobo_device_dismissed_items WHERE item_type='comic' AND item_id=?`, oneShotBook)
 }

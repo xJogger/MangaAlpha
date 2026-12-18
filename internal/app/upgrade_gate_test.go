@@ -1,0 +1,552 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/bangumi"
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/pipeline"
+	"github.com/xJogger/fake-komga-115/internal/upgrade"
+)
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func seedPendingLegacyMainDB(t *testing.T, dataDir string, bookCount int) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(dataDir, "fake-komga-115.db")
+	store, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("seed open db: %v", err)
+	}
+	if _, err := store.ClaimAdmin(ctx, "gateadmin", "GatePassword123!"); err != nil {
+		_ = store.Close()
+		t.Fatalf("seed claim admin: %v", err)
+	}
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "l_gate_legacy", Name: "GateLegacy", ProviderType: database.ProviderLocal,
+		RootCID: "local:gate", RootPath: "/gate", Enabled: true,
+	}); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	const oldTS = "2025-05-01T10:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id, short_id, library_id, cid, name, relative_path, created_at, updated_at, seen_scan_id)
+VALUES('s_gate_1', '', 'l_gate_legacy', 'cid-1', 'GateWork', 'Root/GateWork', ?, ?, 'scan-1')`, oldTS, oldTS); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO books(id, short_id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, file_created_at, file_modified_at, number_sort, created_at, updated_at, seen_scan_id)
+VALUES(?, '', 's_gate_1', 'l_gate_legacy', ?, 'cid-1', ?, 1024, '', 'sha', ?, ?, ?, ?, ?, 'scan-1')`)
+	if err != nil {
+		_ = tx.Rollback()
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	for i := 1; i <= bookCount; i++ {
+		if _, err := stmt.ExecContext(ctx,
+			fmt.Sprintf("b_gate_%05d", i),
+			fmt.Sprintf("f_gate_%05d", i),
+			fmt.Sprintf("Vol %05d.cbz", i),
+			oldTS, oldTS, float64(i), oldTS, oldTS,
+		); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			_ = store.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	// Reset upgrade ready markers to simulate a pre-v4.7 non-empty database awaiting fused startup upgrade.
+	if _, err := store.DB().ExecContext(ctx, `
+DELETE FROM settings WHERE key IN ('short_id_v1_ready', 'series_sort_keys_v2');
+UPDATE libraries SET short_id='';
+UPDATE series SET short_id='', ingest_batch_at='', latest_book_content_updated_at='';
+UPDATE books SET short_id='', content_updated_at='', sort_created_at='', sort_modified_at='';
+`); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("seed close db: %v", err)
+	}
+}
+
+// TestAppStartupUpgradeGateLifecycleAndSIGTERMShutdown covers CP-1 Regression C (App lifecycle):
+//  1. Fresh empty DB has 0ms fast-path (UpgradeGate().Ready() == true immediately).
+//  2. Legacy non-empty DB launches background upgrade after HTTP port binds, finishes cleanly
+//     with /health flipping to upgrading:false, and subsequent restart hits 0ms fast-path.
+//  3. Simulated SIGTERM (App.Shutdown + App.Close) while an upgrade is active finishes within <= 5s
+//     with zero "database is closed" errors and bulk_mode cleanly restored to 0.
+func TestAppStartupUpgradeGateLifecycleAndSIGTERMShutdown(t *testing.T) {
+	// Part 1: Fresh empty DB fast-path.
+	t.Run("fresh-fast-path", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		a, err := New(context.Background(), Options{
+			Host:                 "127.0.0.1",
+			Port:                 0,
+			DataDir:              t.TempDir(),
+			Logger:               logger,
+			InitialAdminUsername: "freshadmin",
+			InitialAdminPassword: "FreshPassword123!",
+		})
+		if err != nil {
+			t.Fatalf("app.New fresh: %v", err)
+		}
+		defer a.Close()
+		if !a.UpgradeGate().Ready() {
+			t.Fatal("fresh empty DB must immediately report UpgradeGate().Ready() == true")
+		}
+	})
+
+	// Part 2: Legacy DB runs background upgrade -> ready -> routine restart fast-path.
+	t.Run("legacy-upgrade-and-restart", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedPendingLegacyMainDB(t, dataDir, 250)
+
+		var logBuf lockedBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		a, err := New(context.Background(), Options{
+			Host:    "127.0.0.1",
+			Port:    0,
+			DataDir: dataDir,
+			Logger:  logger,
+		})
+		if err != nil {
+			t.Fatalf("app.New legacy: %v", err)
+		}
+		if _, err := a.Start(); err != nil {
+			_ = a.Close()
+			t.Fatalf("app.Start: %v", err)
+		}
+		addr := a.ListenAddr()
+
+		// /health must respond 200 OK immediately even if upgrade is still running.
+		resp, err := http.Get("http://" + addr + "/health")
+		if err != nil {
+			_ = a.Close()
+			t.Fatalf("GET /health: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_ = a.Close()
+			t.Fatalf("GET /health status=%d body=%s", resp.StatusCode, string(body))
+		}
+
+		// Wait for background upgrade to complete.
+		waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := a.UpgradeGate().WaitReady(waitCtx); err != nil {
+			_ = a.Close()
+			t.Fatalf("WaitReady: %v", err)
+		}
+
+		resp, err = http.Get("http://" + addr + "/health")
+		if err != nil {
+			_ = a.Close()
+			t.Fatalf("post-upgrade GET /health: %v", err)
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			resp.Body.Close()
+			_ = a.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if payload["status"] != "ok" || payload["upgrading"] != false {
+			_ = a.Close()
+			t.Fatalf("post-upgrade /health = %+v", payload)
+		}
+
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := a.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if strings.Contains(logBuf.String(), "database is closed") {
+			t.Fatalf("unexpected 'database is closed' error in logs:\n%s", logBuf.String())
+		}
+
+		// Routine restart on the now-upgraded DB must hit 0ms Ready() == true fast-path!
+		a2, err := New(context.Background(), Options{
+			Host:    "127.0.0.1",
+			Port:    0,
+			DataDir: dataDir,
+			Logger:  logger,
+		})
+		if err != nil {
+			t.Fatalf("app.New restart: %v", err)
+		}
+		defer a2.Close()
+		if !a2.UpgradeGate().Ready() {
+			t.Fatal("routine restart after completed upgrade must immediately be Ready()")
+		}
+	})
+
+	// Part 3: Simulated SIGTERM mid-upgrade exits <= 5s with zero "database is closed" errors and bulk_mode=0.
+	t.Run("sigterm-mid-upgrade", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedPendingLegacyMainDB(t, dataDir, 600)
+
+		var logBuf lockedBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		a, err := New(context.Background(), Options{
+			Host:    "127.0.0.1",
+			Port:    0,
+			DataDir: dataDir,
+			Logger:  logger,
+		})
+		if err != nil {
+			t.Fatalf("app.New mid-upgrade: %v", err)
+		}
+		if _, err := a.Start(); err != nil {
+			_ = a.Close()
+			t.Fatalf("app.Start: %v", err)
+		}
+
+		// Immediately trigger graceful SIGTERM shutdown while background upgrade is in flight.
+		start := time.Now()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := a.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown mid-upgrade: %v", err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close mid-upgrade: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("SIGTERM shutdown took %v, exceeded 5s budget", elapsed)
+		}
+		if strings.Contains(logBuf.String(), "database is closed") {
+			t.Fatalf("SIGTERM mid-upgrade logged 'database is closed':\n%s", logBuf.String())
+		}
+
+		// Verify bulk_mode was cleanly restored to 0 on disk.
+		checkStore, err := database.OpenWithOptions(filepath.Join(dataDir, "fake-komga-115.db"), database.OpenOptions{
+			DeferUpgradeToGate: true,
+		})
+		if err != nil {
+			t.Fatalf("reopen after SIGTERM: %v", err)
+		}
+		defer checkStore.Close()
+		var bulkMode int
+		if err := checkStore.DB().QueryRow(`SELECT bulk_mode FROM shelf_revision WHERE id=1`).Scan(&bulkMode); err != nil || bulkMode != 0 {
+			t.Fatalf("bulk_mode after SIGTERM = %d err=%v, want 0", bulkMode, err)
+		}
+	})
+}
+
+// TestAppCP3UpgradeGateFTSLaggingReadyOnGateOpen verifies CP-3 #3 end-to-end:
+// when a database has up-to-date short_ids and sort keys but lagging FTS5
+// version markers (v3), app.New activates UpgradeMaintenanceGate, rebuilds
+// main-DB FTS5 before gate.MarkReady(), guarantees SearchIndexReady() == (true, true)
+// the exact moment WaitReady returns, and serves immediate FTS search HTTP 200.
+func TestAppCP3UpgradeGateFTSLaggingReadyOnGateOpen(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "fake-komga-115.db")
+
+	seed, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("seed open db: %v", err)
+	}
+	if _, err := seed.ClaimAdmin(ctx, "ftsadmin", "FtsAdminPass123!"); err != nil {
+		_ = seed.Close()
+		t.Fatalf("ClaimAdmin: %v", err)
+	}
+	if err := seed.UpsertLibrary(ctx, database.Library{
+		ID: "l_fts_gate", Name: "FTSGateLib", ProviderType: database.ProviderLocal,
+		RootCID: "local:ftsgate", RootPath: "/ftsgate", Enabled: true,
+	}); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	const ts = "2026-05-01T10:00:00.000Z"
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO series(id, short_id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id)
+VALUES('s_fts_gate', '0000000000001', 'l_fts_gate', 'cid-fts', '蒼穹戰記 測試篇', 'Root/蒼穹戰記 測試篇', 1, ?, ?, 'scan-1')`,
+		ts, ts); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if _, err := seed.DB().ExecContext(ctx, `
+INSERT INTO books(id, short_id, series_id, library_id, file_id, parent_cid, name, size, pick_code, sha1, number_sort, created_at, updated_at, seen_scan_id)
+VALUES('b_fts_gate', '0000000000002', 's_fts_gate', 'l_fts_gate', 'fid-fts', 'cid-fts', 'Vol 01.cbz', 1024, '', 'sha', 1, ?, ?, 'scan-1')`,
+		ts, ts); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.DrainSearchFTSDirty(ctx); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	// Downgrade ONLY FTS version markers to v3 and clear FTS virtual tables.
+	if _, err := seed.DB().ExecContext(ctx, `
+UPDATE settings SET value='v3' WHERE key IN ('search_fts_series_version', 'search_fts_books_version');
+INSERT INTO series_search_fts(series_search_fts) VALUES('delete-all');
+INSERT INTO books_search_fts(books_search_fts) VALUES('delete-all');`); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("seed close: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Use a huge FTSStartDelay so ONLY UpgradeMaintenanceGate -> RunStartupUpgrade
+	// can make FTS ready before the gate opens.
+	a, err := New(ctx, Options{
+		Host:    "127.0.0.1",
+		Port:    0,
+		DataDir: dataDir,
+		Logger:  logger,
+		StartupStagger: &StartupStagger{
+			WarmShelfDelay:          time.Hour,
+			FTSStartDelay:           time.Hour,
+			GalleryMaintenanceDelay: time.Hour,
+			BangumiAutoUpgradeDelay: time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = a.Shutdown(shutCtx)
+		_ = a.Close()
+	}()
+	if _, err := a.Start(); err != nil {
+		t.Fatalf("app.Start: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := a.UpgradeGate().WaitReady(waitCtx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// Immediately upon gate opening, both FTS indexes MUST be ready and dirty queue == 0.
+	sr, br := a.store.SearchIndexReady()
+	if !sr || !br {
+		t.Fatalf("SearchIndexReady when UpgradeMaintenanceGate opened = (%v, %v), want (true, true)", sr, br)
+	}
+	var dirty int
+	if err := a.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM search_fts_dirty`).Scan(&dirty); err != nil || dirty != 0 {
+		t.Fatalf("search_fts_dirty when gate opened = %d (err=%v), want 0", dirty, err)
+	}
+
+	// Immediate HTTP search must succeed with 200 OK and match Simplified -> Traditional.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+a.ListenAddr()+"/api/v1/series?search=%E8%8B%8D%E7%A9%B9%E6%88%98%E8%AE%B0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("ftsadmin", "FtsAdminPass123!")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/series?search=...: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /api/v1/series status=%d body=%s, want 200", resp.StatusCode, string(body))
+	}
+	var page struct {
+		TotalElements int64 `json:"totalElements"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	if page.TotalElements != 1 {
+		t.Fatalf("HTTP FTS search totalElements = %d, want 1", page.TotalElements)
+	}
+}
+
+// TestAppUpgradeGateDefersBangumiAndPipelineSchedulers verifies that while
+// UpgradeMaintenanceGate is closed, neither bangumi.Service background loops
+// (rankWorker/archiveScheduleLoop) nor pipeline.Manager's scheduler start;
+// once MarkReady opens the gate both start cleanly, and canceling mid-upgrade
+// shuts down cleanly without starting either loop.
+func TestAppUpgradeGateDefersBangumiAndPipelineSchedulers(t *testing.T) {
+	t.Run("gate_holds_and_releases_schedulers", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := database.Open(filepath.Join(dir, "gate-sched.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		bgmSvc, err := bangumi.NewServiceDeferred(store, filepath.Join(dir, "bangumi"), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bgmSvc.Close()
+		pipeMgr := pipeline.NewDeferred(store, nil, bgmSvc, nil, logger)
+		defer pipeMgr.Close()
+
+		gate := upgrade.NewGate(logger)
+		gate.BeginUpgrade()
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		a := &App{
+			upgradeGate:  gate,
+			bgGateCtx:    bgCtx,
+			bgGateCancel: bgCancel,
+			bangumi:      bgmSvc,
+			pipelines:    pipeMgr,
+		}
+		a.runAfterUpgrade(bgmSvc.StartBackgroundLoops)
+		a.runAfterUpgrade(pipeMgr.StartScheduler)
+
+		// While gate is closed, neither background loop nor scheduler may start.
+		time.Sleep(60 * time.Millisecond)
+		if bgmSvc.BackgroundLoopsStarted() {
+			t.Fatal("bangumi background loops started while UpgradeMaintenanceGate was still closed")
+		}
+		if pipeMgr.SchedulerStarted() {
+			t.Fatal("pipeline scheduler started while UpgradeMaintenanceGate was still closed")
+		}
+
+		// Open gate -> both must start promptly.
+		gate.MarkReady()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if bgmSvc.BackgroundLoopsStarted() && pipeMgr.SchedulerStarted() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !bgmSvc.BackgroundLoopsStarted() || !pipeMgr.SchedulerStarted() {
+			t.Fatalf("after gate.MarkReady: bangumi=%v pipeline=%v, want both true",
+				bgmSvc.BackgroundLoopsStarted(), pipeMgr.SchedulerStarted())
+		}
+		bgCancel()
+		a.bgGateWG.Wait()
+	})
+
+	t.Run("cancel_mid_gate_never_starts_and_exits_cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := database.Open(filepath.Join(dir, "gate-cancel.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		bgmSvc, err := bangumi.NewServiceDeferred(store, filepath.Join(dir, "bangumi"), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipeMgr := pipeline.NewDeferred(store, nil, bgmSvc, nil, logger)
+
+		gate := upgrade.NewGate(logger)
+		gate.BeginUpgrade()
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		a := &App{
+			upgradeGate:  gate,
+			bgGateCtx:    bgCtx,
+			bgGateCancel: bgCancel,
+			bangumi:      bgmSvc,
+			pipelines:    pipeMgr,
+		}
+		a.runAfterUpgrade(bgmSvc.StartBackgroundLoops)
+		a.runAfterUpgrade(pipeMgr.StartScheduler)
+
+		bgCancel()
+		a.bgGateWG.Wait()
+		pipeMgr.Close()
+		if err := bgmSvc.Close(); err != nil {
+			t.Fatalf("bgmSvc.Close: %v", err)
+		}
+		if bgmSvc.BackgroundLoopsStarted() || pipeMgr.SchedulerStarted() {
+			t.Fatalf("canceled mid-upgrade must not start schedulers: bangumi=%v pipeline=%v",
+				bgmSvc.BackgroundLoopsStarted(), pipeMgr.SchedulerStarted())
+		}
+	})
+
+	t.Run("end_to_end_app_starts_schedulers_after_upgrade_and_shuts_down", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedPendingLegacyMainDB(t, dataDir, 50)
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		a, err := New(context.Background(), Options{
+			Host:    "127.0.0.1",
+			Port:    0,
+			DataDir: dataDir,
+			Logger:  logger,
+		})
+		if err != nil {
+			t.Fatalf("app.New: %v", err)
+		}
+		if _, err := a.Start(); err != nil {
+			_ = a.Close()
+			t.Fatalf("app.Start: %v", err)
+		}
+		waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := a.UpgradeGate().WaitReady(waitCtx); err != nil {
+			_ = a.Close()
+			t.Fatalf("WaitReady: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if a.bangumi.BackgroundLoopsStarted() && a.pipelines.SchedulerStarted() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !a.bangumi.BackgroundLoopsStarted() || !a.pipelines.SchedulerStarted() {
+			_ = a.Close()
+			t.Fatalf("after app upgrade ready: bangumi=%v pipeline=%v, want both true",
+				a.bangumi.BackgroundLoopsStarted(), a.pipelines.SchedulerStarted())
+		}
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := a.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}

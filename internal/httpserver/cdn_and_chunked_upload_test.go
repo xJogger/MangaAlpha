@@ -909,8 +909,8 @@ func TestCDNCacheControlIsolationAndStaticETag(t *testing.T) {
 		}
 	}
 	healthRec := req(http.MethodGet, "/health", false, nil)
-	if healthRec.Code != http.StatusOK || healthRec.Header().Get("Cache-Control") != "" {
-		t.Fatalf("/health code=%d Cache-Control=%q, want empty", healthRec.Code, healthRec.Header().Get("Cache-Control"))
+	if healthRec.Code != http.StatusOK || healthRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("/health code=%d Cache-Control=%q, want no-store", healthRec.Code, healthRec.Header().Get("Cache-Control"))
 	}
 
 	// 3. OPDS XML feeds return Cache-Control: private, no-store.

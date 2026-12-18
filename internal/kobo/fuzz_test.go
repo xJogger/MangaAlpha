@@ -20,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	internalid "github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
@@ -184,13 +185,19 @@ func FuzzKoboShortAliasAndDeviceProfile(f *testing.F) {
 			return
 		}
 		alias := database.KoboAliasID(itemType, itemID)
-		if len(alias) != 32 {
-			t.Fatalf("KoboAliasID length = %d, want 32 (got %q)", len(alias), alias)
-		}
-		for i := 0; i < len(alias); i++ {
-			c := alias[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-				t.Fatalf("KoboAliasID produced non-lowercase-hex char %q in %q", c, alias)
+		if internalid.IsCanonicalTSID(itemID) {
+			if alias != itemID {
+				t.Fatalf("KoboAliasID(%q, %q) = %q, want verbatim canonical TSID", itemType, itemID, alias)
+			}
+		} else {
+			if len(alias) != 32 {
+				t.Fatalf("KoboAliasID length = %d, want 32 (got %q)", len(alias), alias)
+			}
+			for i := 0; i < len(alias); i++ {
+				c := alias[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					t.Fatalf("KoboAliasID produced non-lowercase-hex char %q in %q", c, alias)
+				}
 			}
 		}
 		if alias2 := database.KoboAliasID(itemType, itemID); alias2 != alias {

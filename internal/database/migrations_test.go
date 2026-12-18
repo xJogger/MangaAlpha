@@ -633,6 +633,7 @@ func TestOpenMigratesSparseBookMetadataAndOneShots(t *testing.T) {
 	dropSeriesBooksMetadataFixture(t, old)
 	if _, err := old.DB().ExecContext(ctx, `
 DROP INDEX idx_series_effective_oneshot;
+DROP TRIGGER IF EXISTS fk115_shelf_series_update;
 DROP TRIGGER trg_union_book_metadata_mapping_insert;
 DROP TABLE book_metadata;
 DROP TABLE book_thumbnails;

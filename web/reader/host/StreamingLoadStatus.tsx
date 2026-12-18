@@ -16,6 +16,7 @@ import Typography from '@mui/material/Typography';
 import { useTheme } from '@mui/material/styles';
 import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { KomgaHostBridge, type ChapterEPUBError, type NextReadableChapterTarget } from '@/host/KomgaHostBridge.ts';
+import { ReactRouter } from '@/lib/react-router/ReactRouter.ts';
 import { ReaderBackgroundColor, ReaderResumeMode } from '@/features/reader/Reader.types.ts';
 import { ReaderService } from '@/features/reader/services/ReaderService.ts';
 import {
@@ -705,6 +706,23 @@ export const EPUBUnsupportedCard: React.FC<{ chapterId: number; error: ChapterEP
     const handleSkipNext = () => {
         if (!nextChapter || skipping) return;
         setSkipping(true);
+        const route = KomgaHostBridge.resolveBookRoute(nextChapter.mangaId, nextChapter.sourceOrder);
+        if (route) {
+            const nextSearchParams = new URLSearchParams(window.location.search);
+            nextSearchParams.delete('page');
+            const nextSearch = nextSearchParams.toString();
+            ReactRouter.navigate(
+                {
+                    pathname: `/series/${encodeURIComponent(route.seriesId)}/book/${encodeURIComponent(route.bookId)}`,
+                    search: nextSearch ? `?${nextSearch}` : '',
+                },
+                {
+                    replace: true,
+                    state: { resumeMode: ReaderResumeMode.START, updateInitialChapter: true },
+                },
+            );
+            return;
+        }
         ReaderService.navigateToChapter(
             { mangaId: nextChapter.mangaId, sourceOrder: nextChapter.sourceOrder },
             { resumeMode: ReaderResumeMode.START, updateInitialChapter: true },

@@ -359,7 +359,9 @@ def run_mobile_tests(browser, origin, storage_state, call, series, books, browse
         dispatch_swipe(page, cdp, 80, 422, 200, 422)
         expect(page.get_by_text("Volume 02.cbz").first).to_be_visible()
         dispatch_swipe(page, cdp, 80, 422, 200, 422)
-        expect(page).to_have_url(re.compile(r"/chapter/2$"))
+        expect(page).to_have_url(
+            re.compile(rf"/reader/series/{re.escape(series['SwipeVolumes'])}/book/{re.escape(vol2['id'])}$")
+        )
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         expect_indicator(page, 1, rtl=True)
 

@@ -50,9 +50,17 @@ type Manager struct {
 }
 
 type job struct {
-	runID   string
-	library database.Library
-	trigger string
+	runID     string
+	library   database.Library
+	trigger   string
+	batchTime time.Time
+}
+
+func (j job) effectiveBatchTime() time.Time {
+	if !j.batchTime.IsZero() {
+		return j.batchTime.UTC()
+	}
+	return time.Now().UTC()
 }
 
 type queueDir struct {
@@ -552,7 +560,9 @@ func (m *Manager) scheduleParentRefresh(item job, status string) {
 }
 
 func (m *Manager) runJob(ctx context.Context, item job) (string, counters, string) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	batchTime := time.Now().UTC()
+	item.batchTime = batchTime
+	now := batchTime.Format(time.RFC3339Nano)
 	err := m.writeTx(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `
 UPDATE scan_runs SET status='running',started_at=?
@@ -598,6 +608,14 @@ UPDATE libraries SET last_scan_status='running',last_scan_started_at=?,last_scan
 				return m.store.CommitLibraryScan(ctx, item.library.ID, item.runID)
 			})
 		}
+		if err == nil {
+			stage = "fts_drain"
+			// Drain search_fts_dirty synchronously with zero locks held before marking the scan completed or emitting SSE. INVARIANT(§2.8, §2.9)
+			if drainErr := m.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+				m.logger.Warn("drain search FTS after library scan failed", "run", item.runID, "library", item.library.ID, "error", drainErr)
+				m.store.NotifyBookSearchDirty()
+			}
+		}
 	}
 
 	event := diagnostics.Event{
@@ -641,11 +659,12 @@ func (m *Manager) scan115(ctx context.Context, item job) (counters, error) {
 	visitedCID := map[string]bool{
 		item.library.RootCID: true,
 	}
+	batchTime := item.effectiveBatchTime()
 	queue := []queueDir{{
 		CID:          item.library.RootCID,
 		Name:         rootName,
 		RelativePath: rootName,
-		ModifiedAt:   time.Now().UTC(),
+		ModifiedAt:   batchTime,
 	}}
 	var counts counters
 	for len(queue) > 0 {
@@ -761,11 +780,12 @@ func (m *Manager) scanLocal(ctx context.Context, item job) (counters, error) {
 		rootClean:    true,
 		rootResolved: true,
 	}
+	batchTime := item.effectiveBatchTime()
 	queue := []queueDir{{
 		CID:          ".",
 		Name:         rootName,
 		RelativePath: rootName,
-		ModifiedAt:   time.Now().UTC(),
+		ModifiedAt:   batchTime,
 		RealKey:      rootResolved,
 	}}
 	var counts counters
@@ -846,11 +866,12 @@ func (m *Manager) scanWebDAV(ctx context.Context, item job) (counters, error) {
 	if rootName == "" || rootName == "/" || rootName == "." {
 		rootName = item.library.Name
 	}
+	batchTime := item.effectiveBatchTime()
 	queue := []queueDir{{
 		CID:          ".",
 		Name:         rootName,
 		RelativePath: rootName,
-		ModifiedAt:   time.Now().UTC(),
+		ModifiedAt:   batchTime,
 	}}
 	var counts counters
 	for len(queue) > 0 {
@@ -948,7 +969,7 @@ func (m *Manager) saveSeries(
 	files []oneonefive.File,
 ) error {
 	return m.saveScannedSeries(ctx, item, scannedSeries{
-		ID:           id.Series(item.library.ID, dir.CID),
+		ID:           id.NewTSID(),
 		CID:          dir.CID,
 		Name:         dir.Name,
 		RelativePath: dir.RelativePath,
@@ -991,7 +1012,7 @@ func (m *Manager) saveOneShots(
 
 func oneShotSeries(item job, dir queueDir, file oneonefive.File) scannedSeries {
 	return scannedSeries{
-		ID:           id.OneShotSeries(item.library.ID, file.ID),
+		ID:           id.NewTSID(),
 		CID:          id.OneShotCID(file.ID),
 		Name:         database.StripArchiveExt(file.Name),
 		RelativePath: path.Join(dir.RelativePath, file.Name),
@@ -1023,28 +1044,41 @@ func (m *Manager) saveScannedSeries(
 	})
 }
 
+func nullableTimestampString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
 func (m *Manager) saveScannedSeriesTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	item job,
 	series scannedSeries,
 ) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	modified := series.ModifiedAt.UTC().Format(time.RFC3339Nano)
-	_, err := tx.ExecContext(ctx, `
+	batchTime := item.effectiveBatchTime()
+	now := database.FormatBatchMillis(batchTime)
+	modified := nullableTimestampString(database.SanitizeFileTime(series.ModifiedAt, batchTime))
+	var stagedSeriesID string
+	err := tx.QueryRowContext(ctx, `
 INSERT INTO scan_series_staging(
  run_id,id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at
 ) VALUES(?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(run_id,id) DO UPDATE SET
+ON CONFLICT(run_id,library_id,cid) DO UPDATE SET
  name=excluded.name,relative_path=excluded.relative_path,one_shot=excluded.one_shot,
- file_modified_at=excluded.file_modified_at,updated_at=excluded.updated_at`,
+ file_modified_at=excluded.file_modified_at,updated_at=excluded.updated_at
+RETURNING id`,
 		item.runID, series.ID, item.library.ID, series.CID, series.Name, series.RelativePath,
-		series.OneShot, modified, now, now)
+		series.OneShot, modified, now, now).Scan(&stagedSeriesID)
 	if err != nil {
 		return err
 	}
+	series.ID = stagedSeriesID
 	for index, file := range series.Files {
-		bookID := id.Book(item.library.ID, file.ID)
+		bookID := id.NewTSID()
+		fileCreated := nullableTimestampString(database.SanitizeFileTime(file.CreatedAt, batchTime))
+		fileModified := nullableTimestampString(database.SanitizeFileTime(file.ModifiedAt, batchTime))
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO scan_books_staging(
  run_id,id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
@@ -1057,7 +1091,7 @@ ON CONFLICT(run_id,library_id,file_id) DO UPDATE SET
  number_sort=excluded.number_sort,updated_at=excluded.updated_at`,
 			item.runID, bookID, series.ID, item.library.ID, file.ID, series.ParentCID,
 			file.Name, file.Size, file.PickCode, file.SHA1,
-			file.CreatedAt.UTC().Format(time.RFC3339Nano), file.ModifiedAt.UTC().Format(time.RFC3339Nano),
+			fileCreated, fileModified,
 			float64(index+1), now, now)
 		if err != nil {
 			return err

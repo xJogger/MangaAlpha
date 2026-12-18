@@ -44,7 +44,6 @@ type authPrincipal struct {
 	APIKeyID          string
 	Refreshed         bool
 	BasicPasswordHash string
-	StaleAuthToken    bool
 }
 
 func principalFromUser(u database.User, method, rawSession string, refreshed bool) authPrincipal {
@@ -120,8 +119,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 
-		// 1. Always public health check, static UI/reader bundles, ticket/state-authenticated callbacks, read-only Agent discovery guide, and Komga global client settings.
-		if p == "/health" || p == "/favicon.ico" ||
+		// 1. Always public health check, maintenance status, static UI/reader bundles, ticket/state-authenticated callbacks, read-only Agent discovery guide, and Komga global client settings.
+		if p == "/health" || p == "/api/maintenance/status" || p == "/favicon.ico" ||
 			strings.HasPrefix(p, "/ui/") ||
 			strings.HasPrefix(p, "/assets/") ||
 			isStaticReaderAssetPath(p) ||
@@ -147,7 +146,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				p == "/api/v1/claim" && (r.Method == http.MethodGet || r.Method == http.MethodPost),
 				p == "/admin/api/auth/status" && r.Method == http.MethodGet,
 				p == "/admin/api/auth/setup" && r.Method == http.MethodPost:
-				if isUnsafeHTTPMethod(r.Method) && !checkSameOriginCSRF(r) {
+				if isUnsafeHTTPMethod(r.Method) && !s.checkSameOriginCSRF(r) {
 					writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 					return
 				}
@@ -196,7 +195,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if (p == "/admin/api/auth/login" || p == "/admin/api/auth/logout") && r.Method == http.MethodPost {
-			if !checkSameOriginCSRF(r) {
+			if !s.checkSameOriginCSRF(r) {
 				writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 				return
 			}
@@ -207,7 +206,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if p == "/api/logout" && (r.Method == http.MethodPost || r.Method == http.MethodGet) {
-			if !hasNonCookieAuthHeader(r) && !checkSameOriginBrowserRequest(r) {
+			if !hasNonCookieAuthHeader(r) && !s.checkSameOriginBrowserRequest(r) {
 				writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 				return
 			}
@@ -254,7 +253,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if (principal.Method == "session" || principal.Method == "basic") && isUnsafeHTTPMethod(r.Method) && !checkSameOriginCSRF(r) {
+		if (principal.Method == "session" || principal.Method == "basic") && isUnsafeHTTPMethod(r.Method) && !s.checkSameOriginCSRF(r) {
 			writeError(w, http.StatusForbidden, "CSRF_REJECTED", "Cross-origin request rejected.")
 			return
 		}
@@ -283,10 +282,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if principal.Method == "session" && principal.Refreshed && principal.RawSession != "" {
 			s.setSessionCookies(w, r, principal.RawSession, true)
 		}
-		// Self-heal expired X-Auth-Token when HTTP Basic fallback succeeded on non-media Komga API paths.
-		if principal.Method == "basic" && principal.StaleAuthToken &&
+		// Auto-issue/reuse a per-device sliding session (remember=0 pool) on non-media Komga API paths
+		// after HTTP Basic succeeds, so CookieJar/X-Auth-Token clients switch to the O(1) session fast path
+		// and overwrite stale cross-account cookies without downgrading media 24h caching. INVARIANT(§3.1,§5.14,§5.15)
+		if principal.Method == "basic" &&
 			(strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(p, "/api/v2/")) &&
-			p != "/api/v2/users/me" && p != "/api/v1/users/me" &&
+			p != "/api/v2/users/me" && p != "/api/v1/users/me" && p != "/api/v1/login/set-cookie" &&
 			!isKomgaMediaPath(p) {
 			if _, err := s.issueBasicSessionToken(w, r, principal, false); err != nil {
 				if errors.Is(err, database.ErrInvalidCredentials) {
@@ -301,43 +302,56 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (authPrincipal, bool, bool, time.Duration) {
-	hasIncomingAuthToken := strings.TrimSpace(r.Header.Get("X-Auth-Token")) != ""
-	// 1. Session Cookie (fk115_session or KOMGA-SESSION) or X-Auth-Token header
+	// Stage 1: Explicit X-API-Key / Authorization: Bearer takes highest priority and fails closed
+	// (never falls back to a stale session cookie and never mints session cookies). INVARIANT(§5.14)
+	if hasExplicitAPIKeyAuth(r) {
+		for _, rawKey := range candidateAPIKeys(r) {
+			if keyRec, ok, err := s.store.ValidateAPIKey(r.Context(), rawKey); err == nil && ok {
+				if user, uErr := s.store.UserByID(r.Context(), keyRec.UserID); uErr == nil && user.Enabled {
+					principal := principalFromUser(user, "apikey", "", false)
+					principal.APIKeyID = keyRec.ID
+					return principal, true, false, 0
+				}
+			}
+		}
+		return authPrincipal{}, false, false, 0
+	}
+
+	basicUser, basicPass, hasBasic := r.BasicAuth()
+
+	// Stage 2: Same-account Session fast path (fk115_session / KOMGA-SESSION / X-Auth-Token).
+	// When no Basic header is present or Basic's username matches the active session user,
+	// return immediately in O(1) with zero password hashing, zero authLimiter lock contention,
+	// no remember=1 downgrade, and no Set-Cookie rewrite. Cross-account Basic skips stale cookies.
+	// INVARIANT(§5.14)
 	for _, token := range candidateSessionTokens(r) {
 		if sess, ok, err := s.store.ValidateSession(r.Context(), token); err == nil && ok {
 			if user, uErr := s.store.UserByID(r.Context(), sess.UserID); uErr == nil && user.Enabled {
+				if hasBasic && !strings.EqualFold(user.Username, basicUser) {
+					continue
+				}
 				principal := principalFromUser(user, "session", token, sess.Refreshed)
 				principal.SessionDeviceID = sess.DeviceID
 				return principal, true, false, 0
 			}
 		}
 	}
-	// 2. X-API-Key header or Authorization: Bearer <api-key>
-	for _, rawKey := range candidateAPIKeys(r) {
-		if keyRec, ok, err := s.store.ValidateAPIKey(r.Context(), rawKey); err == nil && ok {
-			if user, uErr := s.store.UserByID(r.Context(), keyRec.UserID); uErr == nil && user.Enabled {
-				principal := principalFromUser(user, "apikey", "", false)
-				principal.APIKeyID = keyRec.ID
-				return principal, true, false, 0
-			}
-		}
-	}
-	// 3. HTTP Basic Auth (protected by per-(IP, account) + per-IP backstop brute-force limiter)
-	if username, password, ok := r.BasicAuth(); ok {
+
+	// Stage 3: Explicit HTTP Basic Auth (fail-closed; protected by brute-force limiter).
+	if hasBasic {
 		clientIP := s.trustedProxies.clientIP(r)
-		if allowed, retryAfter := s.authLimiter.AllowAccount(clientIP, username); !allowed {
+		if allowed, retryAfter := s.authLimiter.AllowAccount(clientIP, basicUser); !allowed {
 			return authPrincipal{}, false, true, retryAfter
 		}
-		user, verifiedHash, valid, err := s.store.VerifyUserPasswordWithHash(r.Context(), username, password)
+		user, verifiedHash, valid, err := s.store.VerifyUserPasswordWithHash(r.Context(), basicUser, basicPass)
 		if err == nil && valid && user.Enabled {
-			s.authLimiter.RecordAccountSuccess(clientIP, username)
+			s.authLimiter.RecordAccountSuccess(clientIP, basicUser)
 			principal := principalFromUser(user, "basic", "", false)
 			principal.BasicPasswordHash = verifiedHash
-			principal.StaleAuthToken = hasIncomingAuthToken
 			return principal, true, false, 0
 		}
 		if err == nil {
-			s.authLimiter.RecordAccountFailure(clientIP, username)
+			s.authLimiter.RecordAccountFailure(clientIP, basicUser)
 		}
 	}
 	return authPrincipal{}, false, false, 0
@@ -467,6 +481,17 @@ func candidateSessionTokens(r *http.Request) []string {
 		tokens = append(tokens, hdr)
 	}
 	return tokens
+}
+
+func hasExplicitAPIKeyAuth(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-API-Key")) != "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	return strings.EqualFold(auth, "bearer") || (len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer "))
 }
 
 func candidateAPIKeys(r *http.Request) []string {
@@ -933,9 +958,25 @@ func (s *Server) komgaSetCookie(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
 		return
 	}
-	remember := r.URL.Query().Get("remember-me") == "true"
+	if principal.Method == "apikey" {
+		writeError(w, http.StatusForbidden, "FORBIDDEN", "API keys cannot be used to issue session cookies.")
+		return
+	}
+	remember := explicitKomgaRememberMe(r)
 	if principal.Method == "session" && principal.RawSession != "" {
 		s.setSessionCookies(w, r, principal.RawSession, remember)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if principal.Method == "basic" {
+		if _, err := s.issueBasicSessionToken(w, r, principal, remember); err != nil {
+			if errors.Is(err, database.ErrInvalidCredentials) {
+				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication is no longer valid.")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "SESSION_ERROR", err.Error())
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

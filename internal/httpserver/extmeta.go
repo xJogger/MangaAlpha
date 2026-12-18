@@ -202,6 +202,23 @@ func (s *Server) metadataOverview(w http.ResponseWriter, r *http.Request) {
 		s.metadataError(w, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(ctx)
+	publicChains := make(map[string][]database.LibraryMetadataSource, len(chains))
+	for internalLibID, items := range chains {
+		pubLibID := publicIDOr(libMap, internalLibID)
+		mapped := make([]database.LibraryMetadataSource, len(items))
+		for i, item := range items {
+			item.LibraryID = publicIDOr(libMap, item.LibraryID)
+			mapped[i] = item
+		}
+		publicChains[pubLibID] = mapped
+	}
+	publicStates := make(map[string]database.LibraryMetadataChainState, len(states))
+	for internalLibID, st := range states {
+		pubLibID := publicIDOr(libMap, internalLibID)
+		st.LibraryID = publicIDOr(libMap, st.LibraryID)
+		publicStates[pubLibID] = st
+	}
 	var archive bangumi.ArchiveStatus
 	if s.bangumi != nil {
 		archive = s.bangumi.ArchiveStatus()
@@ -209,9 +226,9 @@ func (s *Server) metadataOverview(w http.ResponseWriter, r *http.Request) {
 	syncs, online := s.metadata.Syncs(), s.metadata.OnlineEnrichStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"recommendedRepoUrl": extmeta.RecommendedRepoURL,
-		"libraryChainStates": states, "archive": archive,
-		"repos": repos, "sources": s.metadata.SourceViews(ctx, sources), "libraryChains": chains,
-		"syncs": syncs, "activeSyncs": syncs, "scrapeRuns": s.metadata.ScrapeRuns(),
+		"libraryChainStates": publicStates, "archive": archive,
+		"repos": repos, "sources": s.metadata.SourceViews(ctx, sources), "libraryChains": publicChains,
+		"syncs": syncs, "activeSyncs": syncs, "scrapeRuns": s.publicExtMetaScrapeRuns(ctx, s.metadata.ScrapeRuns()),
 		"onlineEnrich": online, "onlineEnrichStatus": online,
 	})
 }
@@ -720,17 +737,30 @@ func (s *Server) setLibraryMetadataSources(w http.ResponseWriter, r *http.Reques
 		SourceIDs []string `json:"sourceIds"`
 	}
 	if decodeJSON(w, r, &req) {
-		id := chi.URLParam(r, "libraryID")
-		chain, err := s.metadata.SetLibrarySources(r.Context(), id, req.SourceIDs)
+		ctx := r.Context()
+		internalID, err := s.store.ResolveLibraryID(ctx, chi.URLParam(r, "libraryID"))
 		if err != nil {
 			s.metadataError(w, err)
 			return
 		}
-		state, err := s.store.GetLibraryMetadataChainState(r.Context(), id)
+		chain, err := s.metadata.SetLibrarySources(ctx, internalID, req.SourceIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		state, err := s.store.GetLibraryMetadataChainState(ctx, internalID)
+		pubLibID := s.publicLibraryID(ctx, internalID)
 		if err == nil {
-			if lib, lErr := s.store.LibraryBasic(r.Context(), id); lErr == nil && !lib.Enabled {
-				state.NeedsRematch = false
+			if lib, lErr := s.store.LibraryBasic(ctx, internalID); lErr == nil {
+				if !lib.Enabled {
+					state.NeedsRematch = false
+				}
+				pubLibID = lib.PublicID()
 			}
+			state.LibraryID = pubLibID
+		}
+		for i := range chain {
+			chain[i].LibraryID = pubLibID
 		}
 		s.metadataResult(w, http.StatusOK, map[string]any{"sources": chain, "chainState": state}, err)
 	}
@@ -745,8 +775,21 @@ func (s *Server) dismissMetadataChainReminder(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
+	ctx := r.Context()
 	libID := strings.TrimSpace(req.LibraryID)
-	if err := s.store.DismissMetadataChainReminder(r.Context(), libID); err != nil {
+	if libID != "" {
+		resolved, err := s.store.ResolveLibraryID(ctx, libID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
+				return
+			}
+			s.writeDBError(w, r, err)
+			return
+		}
+		libID = resolved
+	}
+	if err := s.store.DismissMetadataChainReminder(ctx, libID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Library not found.")
 			return
@@ -756,7 +799,7 @@ func (s *Server) dismissMetadataChainReminder(w http.ResponseWriter, r *http.Req
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"dismissed": true,
-		"libraryId": libID,
+		"libraryId": s.publicLibraryID(ctx, libID),
 	})
 }
 
@@ -768,13 +811,35 @@ func (s *Server) startMetadataScrape(w http.ResponseWriter, r *http.Request) {
 		AllowOnline bool     `json:"allowOnline"`
 	}
 	if decodeJSON(w, r, &req) {
-		run, err := s.metadata.StartMultiScrape(r.Context(), req.LibraryID, req.Mode, req.AllowOnline, req.LibraryIDs)
+		ctx := r.Context()
+		if len(req.LibraryIDs) > 0 {
+			resolved, err := s.store.ResolveLibraryIDs(ctx, req.LibraryIDs)
+			if err != nil {
+				s.metadataError(w, err)
+				return
+			}
+			req.LibraryIDs = resolved
+		} else if trimmed := strings.TrimSpace(req.LibraryID); trimmed != "" {
+			if resolved, err := s.store.ResolveLibraryID(ctx, trimmed); err == nil {
+				req.LibraryID = resolved
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				s.metadataError(w, err)
+				return
+			}
+		}
+		run, err := s.metadata.StartMultiScrape(ctx, req.LibraryID, req.Mode, req.AllowOnline, req.LibraryIDs)
+		if err == nil {
+			run = s.publicExtMetaScrapeRun(ctx, run)
+		}
 		s.metadataResult(w, http.StatusAccepted, run, err)
 	}
 }
 
-func (s *Server) listMetadataScrapes(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"runs": s.metadata.ScrapeRuns(), "onlineEnrich": s.metadata.OnlineEnrichStatus()})
+func (s *Server) listMetadataScrapes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"runs":         s.publicExtMetaScrapeRuns(r.Context(), s.metadata.ScrapeRuns()),
+		"onlineEnrich": s.metadata.OnlineEnrichStatus(),
+	})
 }
 
 func (s *Server) cancelMetadataScrape(w http.ResponseWriter, r *http.Request) {
@@ -782,12 +847,18 @@ func (s *Server) cancelMetadataScrape(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) metadataCandidates(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	seriesID, err := s.store.ResolveSeriesID(ctx, chi.URLParam(r, "seriesID"))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
 	query := r.URL.Query()
 	sourceID := query.Get("sourceId")
 	if sourceID == "" {
 		sourceID = "bangumi"
 	}
-	hits, err := s.metadata.SearchCandidates(r.Context(), chi.URLParam(r, "seriesID"), sourceID, query.Get("q"))
+	hits, err := s.metadata.SearchCandidates(ctx, seriesID, sourceID, query.Get("q"))
 	s.metadataResult(w, http.StatusOK, hits, err)
 }
 
@@ -797,13 +868,31 @@ func (s *Server) bindMetadata(w http.ResponseWriter, r *http.Request) {
 		EntryID  string `json:"entryId"`
 	}
 	if decodeJSON(w, r, &req) {
-		meta, err := s.metadata.BindSeriesExternal(r.Context(), chi.URLParam(r, "seriesID"), req.SourceID, req.EntryID, "manual")
+		ctx := r.Context()
+		seriesID, err := s.store.ResolveSeriesID(ctx, chi.URLParam(r, "seriesID"))
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		meta, err := s.metadata.BindSeriesExternal(ctx, seriesID, req.SourceID, req.EntryID, "manual")
+		if err == nil {
+			meta.SeriesID = s.publicSeriesID(ctx, seriesID)
+		}
 		s.metadataResult(w, http.StatusOK, meta, err)
 	}
 }
 
 func (s *Server) clearMetadataBinding(w http.ResponseWriter, r *http.Request) {
-	meta, err := s.metadata.ClearSeriesExternal(r.Context(), chi.URLParam(r, "seriesID"))
+	ctx := r.Context()
+	seriesID, err := s.store.ResolveSeriesID(ctx, chi.URLParam(r, "seriesID"))
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	meta, err := s.metadata.ClearSeriesExternal(ctx, seriesID)
+	if err == nil {
+		meta.SeriesID = s.publicSeriesID(ctx, seriesID)
+	}
 	s.metadataResult(w, http.StatusOK, meta, err)
 }
 
@@ -829,6 +918,14 @@ func (s *Server) exportCommunityMappings(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Filter != nil {
 		req.MappingExportFilter = *req.Filter
+	}
+	if len(req.MappingExportFilter.LibraryIDs) > 0 {
+		resolved, err := s.store.ResolveLibraryIDs(r.Context(), req.MappingExportFilter.LibraryIDs)
+		if err != nil {
+			s.metadataError(w, err)
+			return
+		}
+		req.MappingExportFilter.LibraryIDs = resolved
 	}
 	req.Preview = req.Preview || strings.EqualFold(r.URL.Query().Get("preview"), "true")
 	export, err := s.metadata.ExportCommunityMappings(r.Context(), req.MappingExportFilter, req.Preview)

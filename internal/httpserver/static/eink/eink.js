@@ -609,7 +609,10 @@
         note = epubBadge;
         fullNote = epubBadge + ' · 下载 EPUB';
       } else {
-        link.href = '/reader/book/' + itemID + '?page=' + resume;
+        var seriesID = item && item.seriesId ? encodeURIComponent(item.seriesId) : '';
+        link.href = seriesID
+          ? '/reader/series/' + seriesID + '/book/' + itemID + '?page=' + resume
+          : '/reader/book/' + itemID + '?page=' + resume;
         link.onclick = openBook;
         completed = !!(progress && progress.completed);
         note = completed ? '已读' : (progress ? resume + (pages ? '/' + pages : '页') : '未读');

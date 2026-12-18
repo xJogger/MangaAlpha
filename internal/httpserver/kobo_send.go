@@ -2,7 +2,6 @@ package httpserver
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"io"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	internalid "github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
@@ -201,7 +201,7 @@ func (s *Server) koboSendUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := database.UserIDFromContext(ctx)
-	u := database.KoboUpload{ID: "upload_" + rand.Text(), ConvertToKepub: true}
+	u := database.KoboUpload{ID: internalid.NewTSID(), ConvertToKepub: true}
 	dir, err := s.kobo.CreateUploadDir(userID, u.ID)
 	if err != nil {
 		writeError(w, 500, "KOBO_UPLOAD_STORAGE", "Cannot prepare Kobo upload storage.")
@@ -538,7 +538,7 @@ func (s *Server) koboSendUploadComplete(w http.ResponseWriter, r *http.Request) 
 
 	userID := database.UserIDFromContext(ctx)
 	u := database.KoboUpload{
-		ID:             "upload_" + rand.Text(),
+		ID:             internalid.NewTSID(),
 		Filename:       sess.filename,
 		TargetDeviceID: targetDeviceID,
 		ConvertToKepub: convertToKepub,

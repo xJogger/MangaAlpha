@@ -3,7 +3,6 @@ package extmeta
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,6 +20,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
@@ -159,7 +159,7 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 	filename = strings.TrimSpace(filename)
 	create := sourceID == ""
 	if create {
-		sourceID = "msrc_" + strings.ToLower(rand.Text())
+		sourceID = "msrc_" + id.NewTSID()
 	}
 	if !isValidSourceID(sourceID) || filename == "" || reader == nil {
 		return database.MetadataSource{}, ErrInvalidConfig

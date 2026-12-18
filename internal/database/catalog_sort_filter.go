@@ -221,8 +221,10 @@ func buildSeriesMultiOrderSpec(sorts []string, search, userID string) seriesMult
 		case "metadata.titlesort", "titlesort", "title", "name":
 			needSM = true
 			addCol(titleOrder, dir, false)
-		case "lastmodifieddate", "filelastmodified":
+		case "lastmodifieddate":
 			addCol("s.sort_modified_at", dir, false)
+		case "filelastmodified":
+			addCol("COALESCE(NULLIF(s.latest_book_modified_at,''), NULLIF(s.file_modified_at,''), NULLIF(s.latest_book_content_updated_at,''), s.updated_at)", dir, false)
 		case "createddate":
 			addCol("s.sort_created_at", dir, false)
 		case "booksmetadata.releasedate", "metadata.releasedate", "releasedate":
@@ -325,9 +327,11 @@ func buildBookMultiOrderSpec(sorts []string, search, userID, progMode string) bo
 		case "filesize", "size", "sizebytes":
 			orderParts = append(orderParts, "b.size "+dir)
 		case "createddate":
-			orderParts = append(orderParts, "COALESCE(b.file_created_at,b.created_at) "+dir)
-		case "lastmodifieddate", "filelastmodified":
-			orderParts = append(orderParts, "COALESCE(b.file_modified_at,b.updated_at) "+dir)
+			orderParts = append(orderParts, "b.sort_created_at "+dir)
+		case "lastmodifieddate":
+			orderParts = append(orderParts, "b.sort_modified_at "+dir)
+		case "filelastmodified":
+			orderParts = append(orderParts, "COALESCE(NULLIF(b.file_modified_at,''), NULLIF(b.content_updated_at,''), b.updated_at) "+dir)
 		case "readprogress.readdate", "readdate":
 			if progMode != "" {
 				orderParts = append(orderParts, `strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(NULLIF(p.read_date,''), p.updated_at)) `+dir)
@@ -432,9 +436,150 @@ func compileExtendedFilterLeaf(node *FilterNode, target, userID string) (string,
 	case "readdate":
 		return compileReadDateFilterLeaf(target, op, val, userID)
 
+	case "sharinglabel":
+		if target != "series" {
+			if op == "isnot" || op == "isnull" {
+				return "1", nil, true
+			}
+			return "0", nil, true
+		}
+		switch op {
+		case "isnull":
+			return `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id = s.id AND sm.sharing_labels_json <> '' AND sm.sharing_labels_json <> '[]')`, nil, true
+		case "isnotnull":
+			return `EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id = s.id AND sm.sharing_labels_json <> '' AND sm.sharing_labels_json <> '[]')`, nil, true
+		case "is", "":
+			if val == "" {
+				return "1", nil, true
+			}
+			return `EXISTS (SELECT 1 FROM series_metadata sm, json_each(CASE WHEN json_valid(sm.sharing_labels_json) THEN sm.sharing_labels_json ELSE '[]' END) j WHERE sm.series_id = s.id AND sm.sharing_labels_json <> '' AND sm.sharing_labels_json <> '[]' AND j.value = ? COLLATE NOCASE)`, []any{val}, true
+		case "isnot":
+			if val == "" {
+				return "1", nil, true
+			}
+			return `NOT EXISTS (SELECT 1 FROM series_metadata sm, json_each(CASE WHEN json_valid(sm.sharing_labels_json) THEN sm.sharing_labels_json ELSE '[]' END) j WHERE sm.series_id = s.id AND sm.sharing_labels_json <> '' AND sm.sharing_labels_json <> '[]' AND j.value = ? COLLATE NOCASE)`, []any{val}, true
+		default:
+			return "1", nil, true
+		}
+
+	case "mediaprofile":
+		if target != "book" {
+			return "1", nil, true
+		}
+		var expr string
+		switch strings.ToUpper(val) {
+		case "PDF":
+			expr = `(lower(b.name) LIKE '%.pdf')`
+		case "EPUB":
+			expr = `((lower(b.name) LIKE '%.epub' OR lower(b.name) LIKE '%.kepub') AND b.epub_layout IN ('reflow','drm'))`
+		case "DIVINA":
+			expr = `(lower(b.name) NOT LIKE '%.pdf' AND NOT ((lower(b.name) LIKE '%.epub' OR lower(b.name) LIKE '%.kepub') AND b.epub_layout IN ('reflow','drm')))`
+		case "":
+			return "1", nil, true
+		default:
+			if op == "isnot" {
+				return "1", nil, true
+			}
+			return "0", nil, true
+		}
+		if op == "isnot" {
+			return "(NOT " + expr + ")", nil, true
+		}
+		return expr, nil, true
+
+	case "isbn":
+		if target != "book" {
+			return "1", nil, true
+		}
+		switch op {
+		case "isnull":
+			return `NOT EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id = b.id AND bm.isbn <> '')`, nil, true
+		case "isnotnull":
+			return `EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id = b.id AND bm.isbn <> '')`, nil, true
+		case "is", "":
+			if val == "" {
+				return "1", nil, true
+			}
+			return `EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id = b.id AND bm.isbn = ? COLLATE NOCASE)`, []any{val}, true
+		case "isnot":
+			if val == "" {
+				return "1", nil, true
+			}
+			return `NOT EXISTS (SELECT 1 FROM book_metadata bm WHERE bm.book_id = b.id AND bm.isbn = ? COLLATE NOCASE)`, []any{val}, true
+		default:
+			return "1", nil, true
+		}
+
+	case "titlesort":
+		if target != "series" {
+			return "1", nil, true
+		}
+		sqlExpr, args := compileTitleSortFilterLeaf(op, val)
+		return sqlExpr, args, true
+
 	default:
 		return "", nil, false
 	}
+}
+
+func compileTitleSortFilterLeaf(op, val string) (string, []any) {
+	if op == "" {
+		op = "is"
+	}
+	negate := false
+	baseOp := op
+	switch op {
+	case "isnot":
+		negate, baseOp = true, "is"
+	case "doesnotcontain":
+		negate, baseOp = true, "contains"
+	case "doesnotbeginwith":
+		negate, baseOp = true, "beginswith"
+	case "doesnotendwith":
+		negate, baseOp = true, "endswith"
+	}
+	const titleSortExpr = `COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name)`
+	var expr string
+	var args []any
+	switch baseOp {
+	case "is":
+		expr = `(` + titleSortExpr + `=? COLLATE NOCASE)`
+		args = []any{val}
+	case "contains":
+		if val == "" {
+			if negate {
+				return "0", nil
+			}
+			return "1", nil
+		}
+		like := "%" + escapeLike(val) + "%"
+		if folded := cjk.SearchKey(val); folded != "" {
+			expr = `(` + titleSortExpr + ` LIKE ? ESCAPE '\' COLLATE NOCASE OR cjk_contains(` + titleSortExpr + `, ?))`
+			args = []any{like, folded}
+		} else {
+			expr = `(` + titleSortExpr + ` LIKE ? ESCAPE '\' COLLATE NOCASE)`
+			args = []any{like}
+		}
+	case "beginswith", "endswith":
+		if val == "" {
+			if negate {
+				return "0", nil
+			}
+			return "1", nil
+		}
+		like := escapeLike(val) + "%"
+		if baseOp == "endswith" {
+			like = "%" + escapeLike(val)
+		}
+		expr = `(` + titleSortExpr + ` LIKE ? ESCAPE '\' COLLATE NOCASE)`
+		args = []any{like}
+	default:
+		return "0", nil
+	}
+	if negate {
+		return "(NOT " + expr + ")", args
+	}
+	return expr, args
 }
 
 func compileReadDateFilterLeaf(target, op, val, userID string) (string, []any, bool) {

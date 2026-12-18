@@ -435,7 +435,11 @@ func TestV36AgentExtMetaSourcesChainAndCandidateSanitization(t *testing.T) {
 	if err := json.Unmarshal(visChainRec.Body.Bytes(), &visChain); err != nil {
 		t.Fatal(err)
 	}
-	if visChain.LibraryID != "lib_visible" || !visChain.Enabled || visChain.Hidden || visChain.IsDefault || !visChain.HasReadySource {
+	visLibPub, err := env.store.PublicLibraryID(t.Context(), "lib_visible")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visChain.LibraryID != visLibPub || !visChain.Enabled || visChain.Hidden || visChain.IsDefault || !visChain.HasReadySource {
 		t.Fatalf("unexpected visible library chain: %+v", visChain)
 	}
 	if len(visChain.Sources) != 3 ||

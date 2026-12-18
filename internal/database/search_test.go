@@ -666,7 +666,7 @@ func TestPersistentSchemaContainsZeroRuntimeCustomSQLiteFunctions(t *testing.T) 
 	}
 	defer rows.Close()
 
-	forbidden := []string{"cjk_key(", "cjk_contains(", "norm_release_date("}
+	forbidden := []string{"cjk_key(", "cjk_contains(", "cjk_equals_any(", "norm_release_date("}
 	checked := 0
 	for rows.Next() {
 		var objType, name, sqlText string

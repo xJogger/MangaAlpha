@@ -1134,8 +1134,8 @@ test('P1-C4: libraries browse lazily loads & caches state.taxonomies/state.libra
     api: async (url) => {
       apiCalls.push(url);
       if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
-      if (url === '/api/v1/genres') return ['科幻', '冒险'];
-      if (url === '/api/v1/tags') return ['经典'];
+      if (url.startsWith('/admin/api/bookshelf/genres')) return { items: [{ name: '科幻', count: 12 }, { name: '冒险', count: 5 }], totalUnique: 2, truncated: false };
+      if (url.startsWith('/admin/api/bookshelf/tags')) return { items: [{ name: '经典', count: 9 }], totalUnique: 1, truncated: false };
       if (url === '/api/v1/publishers') return ['讲谈社'];
       if (url.startsWith('/api/v1/series?')) {
         return { content: [{ id: 's1', name: '作品 1' }], totalElements: 50, totalPages: 2 };
@@ -1148,21 +1148,21 @@ test('P1-C4: libraries browse lazily loads & caches state.taxonomies/state.libra
   // 1. First render with collapsed advanced panel & no URL taxonomy params -> ZERO taxonomy fetches!
   await ctx.renderLibraries('');
   assert.equal(apiCalls.filter((u) => u === '/api/v1/libraries').length, 1);
-  assert.equal(apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length, 0, 'taxonomies must be deferred while advanced panel is collapsed');
+  assert.equal(apiCalls.filter((u) => u === '/api/v1/publishers' || u.startsWith('/admin/api/bookshelf/genres') || u.startsWith('/admin/api/bookshelf/tags')).length, 0, 'taxonomies must be deferred while advanced panel is collapsed');
 
-  // 2. Expanding #f-adv-toggle fetches taxonomies ONCE and stores in state.taxonomies
+  // 2. Expanding #f-adv-toggle fetches /api/v1/publishers ONCE and stores in state.taxonomies (genres/tags stay lazy until picker click)
   elements.get('f-adv-toggle').onclick();
   await new Promise((r) => setImmediate(r));
-  assert.equal(apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length, 3);
+  assert.equal(apiCalls.filter((u) => u === '/api/v1/publishers').length, 1);
   assert.equal(ctx.state.taxonomies.loaded, true);
-  assert.deepEqual(ctx.state.taxonomies.genres, ['科幻', '冒险']);
+  assert.deepEqual(ctx.state.taxonomies.publishers, ['讲谈社']);
 
   // 3. Turning to page 1 reuses BOTH state.libraries AND state.taxonomies (0 redundant requests!)
   ctx.location.search = '?page=1';
   await ctx.renderLibraries('');
   assert.equal(apiCalls.filter((u) => u === '/api/v1/libraries').length, 1, 'libraries must be reused from cache');
-  assert.equal(apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length, 3, 'taxonomies must be reused from state.taxonomies');
-  assert.match(elements.get('f-genre').innerHTML, /科幻/);
+  assert.equal(apiCalls.filter((u) => u === '/api/v1/publishers').length, 1, 'publishers must be reused from state.taxonomies');
+  assert.match(elements.get('f-pub').innerHTML, /讲谈社/);
 
   // 4. Resize silent refresh updates #shelf-results-region WITHOUT recreating #filter-form or clearing #f-q draft text
   const formBeforeResize = elements.get('filter-form');
@@ -1176,12 +1176,12 @@ test('P1-C4: libraries browse lazily loads & caches state.taxonomies/state.libra
   assert.equal(elements.get('filter-form'), formBeforeResize);
   assert.equal(elements.get('f-q').value, '正在输入的关键词', 'unsaved search input must survive resize');
 
-  // 5. Bumping coverVer invalidates cache on next navigation + expand
+  // 5. Bumping coverVer invalidates cache on next navigation + publisher filter
   ctx.state.coverVer = 101;
-  ctx.location.search = '?genre=%E7%A7%91%E5%B9%BB';
+  ctx.location.search = '?publisher=%E8%AE%B2%E8%B0%88%E7%A4%BE';
   await ctx.renderLibraries('');
   assert.equal(apiCalls.filter((u) => u === '/api/v1/libraries').length, 2, 'coverVer change invalidates libraries cache');
-  assert.equal(apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length, 6, 'coverVer change invalidates taxonomies cache');
+  assert.equal(apiCalls.filter((u) => u === '/api/v1/publishers').length, 2, 'coverVer change invalidates taxonomies cache');
 });
 
 
@@ -1492,8 +1492,8 @@ test('W2B #20: shelfExpandAdvanced uses per-pref toast and expands only on wide 
       api: async (url) => {
         apiCalls.push(url);
         if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
-        if (url === '/api/v1/genres') return ['科幻'];
-        if (url === '/api/v1/tags') return ['经典'];
+        if (url.startsWith('/admin/api/bookshelf/genres')) return { items: [{ name: '科幻', count: 1 }], totalUnique: 1, truncated: false };
+        if (url.startsWith('/admin/api/bookshelf/tags')) return { items: [{ name: '经典', count: 1 }], totalUnique: 1, truncated: false };
         if (url === '/api/v1/publishers') return ['讲谈社'];
         if (url.startsWith('/api/v1/series?')) return { content: [{ id: 's1', name: '作品1' }], totalElements: 1, totalPages: 1 };
         return [];
@@ -1505,7 +1505,7 @@ test('W2B #20: shelfExpandAdvanced uses per-pref toast and expands only on wide 
     return {
       panelHidden: elements.get('filter-advanced-panel').hidden,
       ariaExpanded: elements.get('f-adv-toggle').getAttribute('aria-expanded'),
-      taxCalls: apiCalls.filter((u) => /^\/api\/v1\/(genres|tags|publishers)$/.test(u)).length,
+      taxCalls: apiCalls.filter((u) => u === '/api/v1/publishers' || u.startsWith('/admin/api/bookshelf/')).length,
     };
   }
 
@@ -1515,11 +1515,11 @@ test('W2B #20: shelfExpandAdvanced uses per-pref toast and expands only on wide 
   assert.equal(defDesktop.ariaExpanded, 'false');
   assert.equal(defDesktop.taxCalls, 0);
 
-  // Enabled true on wide screen (>780px) -> auto-expanded & 3 taxonomy calls
+  // Enabled true on wide screen (>780px) -> auto-expanded & publisher call (genres/tags remain lazy on picker open)
   const onDesktop = await runShelfCase({ prefVal: true, innerWidth: 1280 });
   assert.equal(onDesktop.panelHidden, false);
   assert.equal(onDesktop.ariaExpanded, 'true');
-  assert.equal(onDesktop.taxCalls, 3);
+  assert.equal(onDesktop.taxCalls, 1);
 
   // Enabled true on narrow screen (<=780px) -> collapsed & 0 taxonomy calls
   for (const narrowWidth of [780, 390]) {

@@ -9,13 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
-const timeLayout = time.RFC3339Nano
+const timeLayout = "2006-01-02T15:04:05.000Z"
 
 type plannedSeries struct {
 	owner, title, modified, created string
@@ -231,15 +230,16 @@ func insertArchiveBook(ctx context.Context, tx *sql.Tx, dir, library, key, title
 		return "", "", err
 	}
 	stamp := fixtureTime.Format(timeLayout)
+	sortKey := stamp + "|" + stamp
 	sid, bid := "perf-s-"+key, "perf-b-"+key
 	if _, err := tx.ExecContext(ctx, `INSERT INTO series
-(id,library_id,cid,name,relative_path,file_modified_at,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,?,'perfseed')`, sid, library, key, title, "", stamp, stamp, stamp); err != nil {
+(id,library_id,cid,name,relative_path,file_modified_at,ingest_batch_at,latest_book_content_updated_at,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'perfseed')`, sid, library, key, title, "", stamp, stamp, stamp, sortKey, sortKey, stamp, stamp); err != nil {
 		return "", "", err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO books
-(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
-VALUES(?,?,?,?,?,?,?,'',?,?,1,?,?,'perfseed')`, bid, sid, library, filename, key, filename, info.Size(), stamp, stamp, stamp, stamp)
+(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,file_created_at,file_modified_at,number_sort,content_updated_at,sort_created_at,sort_modified_at,created_at,updated_at,seen_scan_id)
+VALUES(?,?,?,?,?,?,?,'',?,?,1,?,?,?,?,?,'perfseed')`, bid, sid, library, filename, key, filename, info.Size(), stamp, stamp, stamp, sortKey, sortKey, stamp, stamp)
 	return sid, bid, err
 }
 

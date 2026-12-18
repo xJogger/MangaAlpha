@@ -1775,3 +1775,103 @@ test('book details let admins clear a residual Bangumi binding after the series 
   assert.equal(byID('page-content').querySelector('.badge-bgm'), null);
 });
 
+test('openBangumiMatchModal anchors top, places source switcher below search input, and guards userEditedSearch against async overview', async () => {
+  const modalSlice = extractSlice('  function openBangumiMatchModal(seriesID, detail) {', '  // --- Metadata Edit Modal ---');
+  const stripSlice = extractSlice('  function stripArchiveExt(raw) {', '  function openBangumiMatchModal(seriesID, detail) {');
+
+  const elements = new Map();
+  const makeEl = (id, tag = 'DIV') => {
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName: tag,
+      value: '',
+      placeholder: '',
+      textContent: '',
+      title: '',
+      disabled: false,
+      isConnected: true,
+      style: {},
+      innerHTML: '',
+      querySelectorAll() { return []; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      trigger(ev, payload = {}) {
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      },
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  let resolveOverview = null;
+  let capturedModalCfg = null;
+  const candidateCalls = [];
+  const ctx = {
+    routeSeq: 1,
+    state: { taxonomies: { loaded: true }, extSourceNames: {} },
+    esc: (v) => String(v == null ? '' : v),
+    bgmScoreBreakdownHTML: () => '',
+    bumpCoverVersion: () => {},
+    toast: () => {},
+    closeModal: () => {},
+    renderSeriesDetail: () => {},
+    confirmModal: async () => true,
+    document: { getElementById: (id) => elements.get(id) || null },
+    api: async (url) => {
+      if (url === '/admin/api/metadata/overview') {
+        return new Promise((resolve) => { resolveOverview = resolve; });
+      }
+      candidateCalls.push(url);
+      return { candidates: [] };
+    },
+    openModal: (cfg) => {
+      capturedModalCfg = cfg;
+      makeEl('bgm-search-q', 'INPUT').value = '原始标题';
+      makeEl('bgm-candidates-box', 'DIV').innerHTML = cfg.bodyHTML;
+      makeEl('bgm-parsed-hint', 'DIV');
+      makeEl('bgm-source-switcher-wrap', 'DIV');
+      makeEl('bgm-source-select', 'SELECT').value = 'bangumi';
+      makeEl('bgm-auto-btn', 'BUTTON');
+      makeEl('bgm-search-btn', 'BUTTON');
+      cfg.onMount();
+    },
+  };
+
+  vm.runInNewContext(`${stripSlice}\n${modalSlice}\nthis.openBangumiMatchModal = openBangumiMatchModal;`, ctx);
+  ctx.openBangumiMatchModal('SER1234567890', {
+    originalName: '原始标题',
+    libraryId: 'LIB1234567890',
+    rawMeta: {},
+  });
+
+  assert.equal(capturedModalCfg.anchored, true, 'openBangumiMatchModal must use anchored top layout');
+  assert.equal(capturedModalCfg.stable, true, 'openBangumiMatchModal must use stable dialog height');
+  const searchPos = capturedModalCfg.subheadHTML.indexOf('id="bgm-search-q"');
+  const switcherPos = capturedModalCfg.subheadHTML.indexOf('id="bgm-source-switcher-wrap"');
+  assert.ok(searchPos >= 0 && switcherPos > searchPos, '#bgm-source-switcher-wrap must render below #bgm-search-q');
+  assert.match(elements.get('bgm-candidates-box').innerHTML, /class="spinner"/, 'initial body renders loading spinner before overview resolves');
+
+  // User starts typing before async /admin/api/metadata/overview returns
+  const searchInput = elements.get('bgm-search-q');
+  searchInput.value = '用户正在输入的词';
+  searchInput.trigger('input');
+
+  // Async overview resolves preferring an external source first in the library chain
+  resolveOverview({
+    sources: [{ id: 'ext-1', name: '离线扩展源', kind: 'offline_sqlite', ready: true, enabled: true }],
+    libraryChains: { LIB1234567890: ['ext-1', 'bangumi'] },
+  });
+  await new Promise((r) => setImmediate(r));
+
+  // Must populate source dropdown options WITHOUT clobbering searchInput.value or auto-running search,
+  // and MUST replace the permanent loading spinner with an idle prompt to submit the edited query.
+  assert.equal(searchInput.value, '用户正在输入的词');
+  assert.equal(elements.get('bgm-source-select').value, 'bangumi', 'must keep active source while user is editing');
+  assert.equal(candidateCalls.length, 0, 'must not auto-trigger search while user is editing');
+  assert.doesNotMatch(elements.get('bgm-candidates-box').innerHTML, /class="spinner"/, 'must clear permanent loading spinner when user edited query without submitting');
+  assert.match(elements.get('bgm-candidates-box').innerHTML, /已修改关键词，请按回车或点击「搜索候选」开始检索。/);
+});
+

@@ -115,6 +115,7 @@ def _valid_canary_metrics(**overrides: object) -> dict[str, object]:
         "live_health_ms": 190,
         "sandbox_core_migration_ms": 4200,
         "sandbox_full_fts_ms": 111340,
+        "sandbox_warm_restart_ms": 210,
         "error_count": 0,
         "sqlite_busy_count": 0,
     }
@@ -1604,9 +1605,17 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 {"live_health_ms": -1},
                 {"live_health_ms": 3001},
                 {"sandbox_core_migration_ms": 0},
-                {"sandbox_core_migration_ms": 20001},
+                {"sandbox_core_migration_ms": 300001},
+                {"sandbox_upgrade_gate_ms": 0},
+                {"sandbox_upgrade_gate_ms": -1},
+                {"sandbox_upgrade_gate_ms": 300001},
+                {"sandbox_upgrade_gate_ms": None},
                 {"sandbox_full_fts_ms": 0},
-                {"sandbox_full_fts_ms": 180001},
+                {"sandbox_full_fts_ms": 300001},
+                {"sandbox_warm_restart_ms": 0},
+                {"sandbox_warm_restart_ms": -1},
+                {"sandbox_warm_restart_ms": 3001},
+                {"sandbox_warm_restart_ms": None},
                 {"error_count": 1},
                 {"sqlite_busy_count": 1},
             ):
@@ -1618,13 +1627,25 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 self.assertEqual(res_bad.returncode, 1, f"expected threshold reject for {bad_override}")
                 self.assertEqual(json.loads(res_bad.stdout)["failed_gates"], ["local_real_upgrade_canary"])
 
-            # NaN must also be rejected directly by metric validator
-            errs_nan = gate_attestation.validate_gate_metrics(
-                "local_real_upgrade_canary", _valid_canary_metrics(sandbox_health_ms=float("nan"))
+            # Omitting mandatory sandbox_warm_restart_ms MUST also be rejected
+            missing_warm = _valid_canary_metrics()
+            del missing_warm["sandbox_warm_restart_ms"]
+            gate_attestation.record_attested_receipt(
+                repo, "local_real_upgrade_canary", "PASS", missing_warm,
+                commit=sha, runner="verify-local-upgrade-canary", receipts_dir=receipts,
             )
-            self.assertTrue(errs_nan)
+            res_no_warm = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+            self.assertEqual(res_no_warm.returncode, 1, "missing sandbox_warm_restart_ms must be rejected")
+            self.assertEqual(json.loads(res_no_warm.stdout)["failed_gates"], ["local_real_upgrade_canary"])
 
-            # Valid canary thresholds -> PASS!
+            # NaN must also be rejected directly by metric validator
+            for nan_field in ("sandbox_health_ms", "sandbox_warm_restart_ms", "sandbox_upgrade_gate_ms"):
+                errs_nan = gate_attestation.validate_gate_metrics(
+                    "local_real_upgrade_canary", _valid_canary_metrics(**{nan_field: float("nan")})
+                )
+                self.assertTrue(errs_nan, f"expected NaN rejection for {nan_field}")
+
+            # Valid canary thresholds at exact upper bounds (without optional sandbox_upgrade_gate_ms) -> PASS!
             gate_attestation.record_attested_receipt(
                 repo,
                 "local_real_upgrade_canary",
@@ -1632,8 +1653,9 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 _valid_canary_metrics(
                     sandbox_health_ms=3000,
                     live_health_ms=3000,
-                    sandbox_core_migration_ms=20000,
-                    sandbox_full_fts_ms=180000,
+                    sandbox_core_migration_ms=300000,
+                    sandbox_full_fts_ms=300000,
+                    sandbox_warm_restart_ms=3000,
                 ),
                 commit=sha,
                 runner="verify-local-upgrade-canary",
@@ -1641,6 +1663,26 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             )
             res_ok = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+            # Valid canary thresholds with optional sandbox_upgrade_gate_ms=300000 -> PASS!
+            gate_attestation.record_attested_receipt(
+                repo,
+                "local_real_upgrade_canary",
+                "PASS",
+                _valid_canary_metrics(
+                    sandbox_health_ms=3000,
+                    live_health_ms=3000,
+                    sandbox_core_migration_ms=300000,
+                    sandbox_upgrade_gate_ms=300000,
+                    sandbox_full_fts_ms=300000,
+                    sandbox_warm_restart_ms=3000,
+                ),
+                commit=sha,
+                runner="verify-local-upgrade-canary",
+                receipts_dir=receipts,
+            )
+            res_ok_gate = self._run_gates(repo, receipts, ["--head", sha, "--tag", "v4.5.3", "--verify-receipts", "--json"])
+            self.assertEqual(res_ok_gate.returncode, 0, res_ok_gate.stdout + res_ok_gate.stderr)
 
     def test_local_signing_rejects_non_head_commit_while_remote_tree_oid_allows_it(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-gates-nonhead-") as td:

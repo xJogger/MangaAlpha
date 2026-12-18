@@ -12,7 +12,7 @@
 
 1. **「唤醒即新写」**：任何改动一旦递增 Schema、索引、词典或迁移版本号（如 `terms_schema_version`、`sidecarCJKIndexVersion`、`search_fts_*_version`）或激活既有旧迁移分支，等同于新写整条路径——**必须通读整段迁移/升级函数，按百万级数据量逐条核算 SQL 执行计划与索引覆盖**，严禁“只改版本号、默认旧分支安全”。
 2. **「排雷连坐横扫」**：每修复一类结构性故障（慢 SQL / 无索引扫描、长持锁 / 死锁、整数或浮点溢出、SSRF / 3xx 凭据泄漏、句柄悬挂或缓存串读），**必须全仓 `git grep` 横扫全部姊妹文件与同构路径**，并在交付结论中显式出具 `[Sibling Sweep]` 清单，严禁只修单点留同病。
-3. **「启动主线程 `< 50ms` 零重活」**：HTTP 监听就绪前的进程启动主线程必须保持 `< 50ms` 轻量化，**严禁在启动主线程同步执行涉及 `> 10,000` 行扫描、全表/索引重建、FTS 构筑或大库迁移的重活**；存量升级统一拆分为「只读快挂载（`< 5ms`）+ 后台两阶段异步迁移/原子切换」，同时全仓禁止重型 `func init()`。
+3. **「启动主线程 `< 50ms` 零重活」**：HTTP 监听就绪前的进程启动主线程必须保持 `< 50ms` 轻量化，**严禁在启动主线程同步执行涉及 `> 10,000` 行扫描、全表/索引重建、FTS 构筑或大库迁移的重活**；存量升级统一拆分为「只读快挂载（`< 5ms`）+ 后台两阶段异步迁移/原子切换」（跨大版本一次性重迁移经 `UpgradeMaintenanceGate` 融合单遍完成，日常上游数据更新严禁弹维护页），同时全仓禁止重型 `func init()`。
 
 ---
 
@@ -38,7 +38,7 @@
 | 活页分册 | 覆盖节号 | 核心故障域与契约范围 |
 | :--- | :--- | :--- |
 | [01-shelf-http-and-auth.md](invariants/01-shelf-http-and-auth.md) | `§1.1 ~ §1.4`、`§3.1 ~ §3.7` | `shelf_revision` 触发器与 `VisibilityCacheKey`、封面/`Set-Cookie`/`showNSFW`/省流缓存键、冷封面 `503` 与非 `defer` 预算、出站 Transport / 父子超时预算防倒挂与 Bangumi 追番单向同步/锁外验权、端口热切与停机三步序/`CloseSSE`、Chrome 160 `Vary`、`read-progress/beacon` 三重锁 |
-| [02-sqlite-tx-and-multi-db-schemas.md](invariants/02-sqlite-tx-and-multi-db-schemas.md) | `§2.1 ~ §2.9` | `WithTx` 回滚、`WithOptionalCacheWrites`、`idx_zip_indexes_summary` 覆盖索引、Android `temp_store_directory` 与事务外关外键迁移、实时监听三套全局锁序/句柄释放/跨源匹配、`O(1)` 统计触发器/级联失效/预览隔离、**五大 SQLite 表结构与无索引禁查列/三引擎 `EXPLAIN QUERY PLAN` 门禁与存量升级启动硬预算** |
+| [02-sqlite-tx-and-multi-db-schemas.md](invariants/02-sqlite-tx-and-multi-db-schemas.md) | `§2.1 ~ §2.9` | `WithTx` 回滚、`WithOptionalCacheWrites`、`idx_zip_indexes_summary` 覆盖索引、Android `temp_store_directory` 与事务外关外键迁移、实时监听三套全局锁序/句柄释放/跨源匹配、`O(1)` 统计触发器/级联失效/预览隔离、**五大 SQLite 表结构与无索引禁查列/TSID 部分索引与融合迁移/`UpgradeMaintenanceGate` 与三引擎 `EXPLAIN QUERY PLAN` 门禁** |
 | [03-union-archive-and-watch.md](invariants/03-union-archive-and-watch.md) | `§4.1 ~ §4.4`、`§5.1 ~ §5.3`、`§5.8`、`§5.13` | 联合库稀疏绑定/NSFW/索引版本（跳过 EPUB）/进度墓碑/解绑写回、零隐式拆包与冷 EPUB 预取跳过/OPDS 契约、40M 像素守卫、归档错误分类、PDFium WASM 编译缓存与句柄归还释放、`watch-agent` 早分流、手动扫库偏好与混合联合库补封面隔离 |
 | [04-kobo-feedback-and-ops.md](invariants/04-kobo-feedback-and-ops.md) | `§5.4`、`§5.6`、`§5.11`、`§6.13` | Kobo FAT32 短 ID / 旧长 ID 迁移 / `koboNativeResources` 完整键集 / 离线兼容与 OIDC / `EPUB3FL` / 滑窗预转码 / 设备端移除表、官方反馈中心隐私与 `MAFB` 脱敏、油猴脚本零密钥渲染与配对、双层 Git `pre-push` 防泄漏与 40 位 SHA 门禁回执 |
 | [05-scrape-cjk-extmeta-and-netguard.md](invariants/05-scrape-cjk-extmeta-and-netguard.md) | `§5.5`、`§5.7`、`§5.9 ~ §5.10`、`§5.12`、`§5.14 ~ §5.16` | 顺延链、微刮削与 `1010` 隔离、`ScrapeEngine v2`/`MASM v2`（对称 INT8 禁 `-128`、音素禁 `'q'`、装饰版式分离与召回阈值）、Windows 托盘/自更新安全交换与脱敏报错、`1A` 封面/`2A` 会话/`argonSem`/`authRateLimiter`/KMReader `null` 过滤、`netguard` SSRF、`cjk.FTSSeparator` 与 Unicode/Sidecar 外科修补、Bangumi `< 5ms` 启动与 `ftsReadMu` 闭环 |

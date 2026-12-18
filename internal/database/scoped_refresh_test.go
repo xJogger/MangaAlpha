@@ -12,6 +12,24 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
+func mustSeriesIDByCID(t *testing.T, store *Store, libraryID, cid string) string {
+	t.Helper()
+	var sid string
+	if err := store.DB().QueryRowContext(t.Context(), `SELECT id FROM series WHERE library_id=? AND cid=?`, libraryID, cid).Scan(&sid); err != nil {
+		t.Fatalf("lookup series (%s, %s): %v", libraryID, cid, err)
+	}
+	return sid
+}
+
+func mustBookIDByFileID(t *testing.T, store *Store, libraryID, fileID string) string {
+	t.Helper()
+	var bid string
+	if err := store.DB().QueryRowContext(t.Context(), `SELECT id FROM books WHERE library_id=? AND file_id=?`, libraryID, fileID).Scan(&bid); err != nil {
+		t.Fatalf("lookup book (%s, %s): %v", libraryID, fileID, err)
+	}
+	return bid
+}
+
 func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -54,8 +72,8 @@ func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
 	}
 
 	// Verify natsort order: Vol1 -> 1, Vol10 -> 2.
-	seriesAID := id.Series("lib", "dir-a")
-	otherSeriesID := id.Series("lib", "dir-other")
+	seriesAID := mustSeriesIDByCID(t, store, "lib", "dir-a")
+	otherSeriesID := mustSeriesIDByCID(t, store, "lib", "dir-other")
 	books, _, err := store.BooksPage(ctx, BookQuery{SeriesID: seriesAID, Size: 20})
 	if err != nil || len(books) != 2 || books[0].Name != "Vol1.cbz" || books[0].NumberSort != 1 || books[1].Name != "Vol10.cbz" || books[1].NumberSort != 2 {
 		t.Fatalf("initial books = %+v err=%v", books, err)
@@ -118,7 +136,7 @@ func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT books_count, coalesce(latest_book_modified_at,''), sort_modified_at FROM series WHERE id=?`, seriesAID).Scan(&booksCount, &latestMod, &sortMod); err != nil {
 		t.Fatal(err)
 	}
-	if booksCount != 3 || latestMod != t2.Format(time.RFC3339Nano) || sortMod != t2.Format(time.RFC3339Nano) {
+	if booksCount != 3 || latestMod != FormatBatchMillis(t2) || !strings.HasSuffix(sortMod, "|"+FormatBatchMillis(t2)) || len(sortMod) != 49 {
 		t.Fatalf("rollups mismatch: count=%d latestMod=%q sortMod=%q", booksCount, latestMod, sortMod)
 	}
 
@@ -131,7 +149,7 @@ func TestCommitScopedRefreshAddUpdateRemoveNatsortAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.UpsertBookCoverCandidates(ctx, []BookCoverCandidate{{
-		BookID: id.Book("lib", "fa-1"), SourceID: "ext", CoverKind: CoverKindImportedFile, CoverRef: bookRef,
+		BookID: mustBookIDByFileID(t, store, "lib", "fa-1"), SourceID: "ext", CoverKind: CoverKindImportedFile, CoverRef: bookRef,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -194,15 +212,15 @@ func TestCommitScopedRefreshOneShotAndOneshotsDirectory(t *testing.T) {
 	if res.SeriesAdded != 3 || res.BooksAdded != 3 {
 		t.Fatalf("expected 3 series (2 oneshots + 1 normal), got %+v", res)
 	}
-	s1, err := store.SeriesByID(ctx, id.OneShotSeries("lib-os", "f1"))
+	s1, err := store.SeriesByID(ctx, mustSeriesIDByCID(t, store, "lib-os", id.OneShotCID("f1")))
 	if err != nil || !s1.OneShot || s1.CID != "file:f1" || s1.Name != "Short Alpha" || s1.RelativePath != "Mixed/Oneshots/Short Alpha.cbz" {
 		t.Fatalf("unexpected oneshot s1: %+v err=%v", s1, err)
 	}
-	s2, err := store.SeriesByID(ctx, id.OneShotSeries("lib-os", "f2"))
+	s2, err := store.SeriesByID(ctx, mustSeriesIDByCID(t, store, "lib-os", id.OneShotCID("f2")))
 	if err != nil || !s2.OneShot || s2.CID != "file:f2" || s2.Name != "Short Beta" {
 		t.Fatalf("unexpected oneshot s2: %+v err=%v", s2, err)
 	}
-	s3, err := store.SeriesByID(ctx, id.Series("lib-os", "cid-normal"))
+	s3, err := store.SeriesByID(ctx, mustSeriesIDByCID(t, store, "lib-os", "cid-normal"))
 	if err != nil || s3.OneShot || s3.CID != "cid-normal" {
 		t.Fatalf("unexpected normal series s3: %+v err=%v", s3, err)
 	}
@@ -237,10 +255,10 @@ func TestCommitScopedRefreshCrossDirectoryMovePreservesStateAndRollups(t *testin
 		t.Fatal(err)
 	}
 
-	partialSeriesID := id.Series("lib", "dir-partial")
-	wholeOldSeriesID := id.Series("lib", "dir-whole")
-	movedBook1 := id.Book("lib", "fid-move-1")
-	movedBookAll := id.Book("lib", "fid-move-all")
+	partialSeriesID := mustSeriesIDByCID(t, store, "lib", "dir-partial")
+	wholeOldSeriesID := mustSeriesIDByCID(t, store, "lib", "dir-whole")
+	movedBook1 := mustBookIDByFileID(t, store, "lib", "fid-move-1")
+	movedBookAll := mustBookIDByFileID(t, store, "lib", "fid-move-all")
 
 	// Seed reading progress, NSFW metadata, password binding, and series metadata.
 	r1aExec(t, store, `INSERT INTO book_read_progress(user_id,book_id,series_id,completed,page,updated_at) VALUES('admin',?,?,1,15,'2026-03-01T00:00:00Z')`, movedBook1, partialSeriesID)
@@ -288,8 +306,8 @@ func TestCommitScopedRefreshCrossDirectoryMovePreservesStateAndRollups(t *testin
 		t.Fatalf("expected both catalog and progress revisions bumped: %+v -> %+v", revBefore, revAfter)
 	}
 
-	dest1SeriesID := id.Series("lib", "dir-dest-1")
-	dest2SeriesID := id.Series("lib", "dir-dest-2")
+	dest1SeriesID := mustSeriesIDByCID(t, store, "lib", "dir-dest-1")
+	dest2SeriesID := mustSeriesIDByCID(t, store, "lib", "dir-dest-2")
 
 	// Check moved book progress & password binding updated to dest1SeriesID / dir-dest-1.
 	var progSeries, pwSeries, pwParent string
@@ -310,7 +328,7 @@ func TestCommitScopedRefreshCrossDirectoryMovePreservesStateAndRollups(t *testin
 	if err := store.DB().QueryRowContext(ctx, `SELECT books_count, coalesce(latest_book_modified_at,'') FROM series WHERE id=?`, partialSeriesID).Scan(&oldCount, &oldLatestMod); err != nil {
 		t.Fatal(err)
 	}
-	if oldCount != 1 || oldLatestMod != t1.Format(time.RFC3339Nano) {
+	if oldCount != 1 || oldLatestMod != FormatBatchMillis(t1) {
 		t.Fatalf("old partial series rollup not recomputed: count=%d latestMod=%q", oldCount, oldLatestMod)
 	}
 	// Check unambiguous full move carried series_metadata + genres onto dest2SeriesID and deleted wholeOldSeriesID.

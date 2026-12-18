@@ -32,9 +32,13 @@ func TestAdminLibraryRegroupAndUnionLayerValidation(t *testing.T) {
 		t.Fatalf("unexpected error %s", rec.Body)
 	}
 	f.exec(t, `UPDATE scan_runs SET status='canceled' WHERE id='queued'`)
+	primaryPub, err := f.store.PublicLibraryID(t.Context(), "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
 	rec = f.request(t, "owner", http.MethodPut, primary, toggle, http.StatusOK)
 	resp := decodeV33[libraryUpdateResponse](t, rec)
-	if resp.ID != "primary" || !resp.OneShot || !resp.Regrouped || resp.RegroupMovedBooks != 1 || resp.RegroupNeedsRescan {
+	if resp.ID != primaryPub || !resp.OneShot || !resp.Regrouped || resp.RegroupMovedBooks != 1 || resp.RegroupNeedsRescan {
 		t.Fatalf("independent library = %+v", resp)
 	}
 	rec = f.request(t, "owner", http.MethodPut, legacy, toggle, http.StatusOK)

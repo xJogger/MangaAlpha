@@ -36,7 +36,7 @@ ASSETS = {
     "webdav": ("webdav", 50, ".cbz", ("syntheticWebdavCbzBookId", "webdavCbzBookId", "webdavReaderBookId", "webdavBookId")),
 }
 DATABASE = "fake-komga-115.db"
-FIXTURE_VERSION = 2
+FIXTURE_VERSION = 3
 API = ("/api/", "/admin/api/")
 SHELF = ("/api/v1/series", "/admin/api/bookshelf/series")
 CARDS = '#library-cards a[href^="/series/"]'
@@ -468,6 +468,7 @@ def run_server(binary, data, timeout):
         )
         try:
             port = None
+            health_ready = False
             pending = b""
             while elapsed(start) < timeout * 1000:
                 if process.poll() is not None:
@@ -483,13 +484,28 @@ def run_server(binary, data, timeout):
                             break
                 if port:
                     origin = f"http://127.0.0.1:{port}"
-                    try:
-                        with readiness.open(origin + "/admin/api/auth/status", timeout=2) as response:
-                            if response.status == 200 and "claimed" in json.load(response):
-                                break
-                    except URLError as error:
-                        if getattr(error, "code", 0) >= 500:
-                            raise BenchError("http_5xx") from None
+                    if not health_ready:
+                        try:
+                            with readiness.open(origin + "/health", timeout=2) as response:
+                                if response.status == 200:
+                                    payload = json.load(response)
+                                    if isinstance(payload, dict) and not payload.get("upgrading"):
+                                        health_ready = True
+                        except URLError as error:
+                            if getattr(error, "code", 0) >= 500:
+                                raise BenchError("http_5xx") from None
+                        except TimeoutError:
+                            pass
+                    if health_ready:
+                        try:
+                            with readiness.open(origin + "/admin/api/auth/status", timeout=2) as response:
+                                if response.status == 200 and "claimed" in json.load(response):
+                                    break
+                        except URLError as error:
+                            if getattr(error, "code", 0) >= 500:
+                                raise BenchError("http_5xx") from None
+                        except TimeoutError:
+                            pass
                 time.sleep(0.05)
             else:
                 raise BenchError("server_readiness_timeout")
@@ -537,7 +553,10 @@ class Network:
         self.entries.append(record)
         # Chromium can omit loadingFinished for keepalive progress writes
         # after the source document is gone. They still count as requests.
-        background = (url.path.endswith("/read-progress") and event["request"]["method"] != "GET")
+        background = (
+            (url.path.endswith("/read-progress") or url.path.endswith("/read-progress/beacon"))
+            and event["request"]["method"] != "GET"
+        )
         if not background and event.get("type") not in ("EventSource", "WebSocket") and not url.path.endswith("/sse"):
             self.active.add(request_id)
 
@@ -701,6 +720,16 @@ def encoded(value):
     return quote(value, safe="")
 
 
+def css_attr_value(value):
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\a ")
+        .replace("\r", "\\d ")
+    )
+
+
 def query(path, **params):
     return path + "?" + urlencode(params)
 
@@ -730,6 +759,11 @@ def warm_catalog(session, search):
     start = time.perf_counter()
     for path in ("/api/v1/libraries", "/api/v1/tags", "/api/v1/genres", "/api/v1/publishers"):
         session.call(path)
+    for opt_path in ("/admin/api/bookshelf/tags", "/admin/api/bookshelf/genres"):
+        try:
+            session.call(opt_path)
+        except Exception:
+            pass
     shelf = None
     for path in SHELF:
         for sort, size in (("lastModifiedDate,desc", 36), ("lastModifiedDate,desc", 18),
@@ -850,24 +884,56 @@ def browse_suite(session, dav, results, profile, version, number, slots, tags, s
     with stage("libraries.open") as phase:
         shelf_scene(session, phase)
     for label, tag in zip(("common_tag", "rare_tag"), tags):
-        # Use the normal route when a rare tag is outside the UI's option cap.
-        if not page.locator("#f-tag").count():
+        # Reset to an unfiltered /libraries view before each tag benchmark so
+        # multi-select tag_all filters never stack across rounds.
+        current_params = parse_qs(urlsplit(page.url).query)
+        if not page.locator("#f-tag").count() or "tag_all" in current_params or "tag" in current_params:
             session.goto("/libraries")
             page.locator(CARDS).first.wait_for()
         if page.locator("#filter-advanced-panel").is_hidden():
             page.locator("#f-adv-toggle").click()
-        page.wait_for_function("document.getElementById('f-tag')?.disabled === false")
-        options = page.locator("#f-tag").evaluate("el => Array.from(el.options, option => option.value)")
+        tag_el = page.locator("#f-tag")
+        tag_name = tag_el.evaluate("el => el.tagName")
+        if tag_name == "SELECT":
+            page.wait_for_function("document.getElementById('f-tag')?.disabled === false")
+            options = tag_el.evaluate("el => Array.from(el.options, option => option.value)")
 
-        def select_tag():
-            # Both versions apply select changes without a separate submit.
-            page.locator("#f-tag").select_option(tag)
+            def select_tag():
+                # Both versions apply select changes without a separate submit.
+                page.locator("#f-tag").select_option(tag)
 
-        with stage(f"libraries.{label}") as phase:
-            if tag in options and page.locator("#f-tag").input_value() != tag:
-                shelf_scene(session, phase, action=select_tag, tag=tag)
-            else:
-                shelf_scene(session, phase, query("/libraries", tag=tag), tag=tag)
+            with stage(f"libraries.{label}") as phase:
+                if tag in options and tag_el.input_value() != tag:
+                    shelf_scene(session, phase, action=select_tag, tag=tag)
+                else:
+                    shelf_scene(session, phase, query("/libraries", tag=tag), tag=tag)
+        else:
+            tag_el.click()
+            popover = page.locator('.tax-picker-popover[data-tax-picker="tags"]')
+            popover.wait_for()
+            popover.locator(".tax-picker-item, .tax-picker-error").first.wait_for()
+            exact_selector = f'.tax-picker-item[data-tax-name="{css_attr_value(tag)}"]'
+            row = popover.locator(exact_selector)
+            if not row.count():
+                search_input = popover.locator(".tax-picker-search")
+                with page.expect_response(
+                    lambda res: urlsplit(res.url).path == "/admin/api/bookshelf/tags" and "q=" in res.url
+                ) as captured:
+                    search_input.fill(tag)
+                search_payload = captured.value.json() if captured.value.ok else None
+                if not captured.value.ok or (isinstance(search_payload, dict) and search_payload.get("items")):
+                    popover.locator(".tax-picker-item, .tax-picker-error").first.wait_for()
+                row = popover.locator(exact_selector)
+            with stage(f"libraries.{label}") as phase:
+                if row.count():
+                    shelf_scene(
+                        session,
+                        phase,
+                        action=lambda: row.first.locator('button.tax-picker-inc[data-tax-act="include"]').click(),
+                        tag_all=tag,
+                    )
+                else:
+                    shelf_scene(session, phase, query("/libraries", tag_all=tag), tag_all=tag)
     with stage("libraries.before_fts"):
         session.goto("/libraries")
         page.locator(CARDS).first.wait_for()

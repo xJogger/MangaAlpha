@@ -1203,6 +1203,7 @@
 
   const PENDING_PROGRESS_PREFIX = 'fk115_reader_pending_progress_v1:';
   const PENDING_WRITER_PREFIX = 'fk115_reader_progress_writer_v1:';
+  const CANONICAL_TSID_RE = /^[0-9A-HJKMNP-TV-Z]{13}$/;
   const PENDING_MAX = 50;
   const PENDING_GRACE_MS = 500;
   const PENDING_BEACON_BADGE_GRACE_MS = 1500;
@@ -1496,7 +1497,25 @@
     return true;
   }
 
-  async function replayPendingProgressQueue({ immediate = false } = {}) {
+  function isCanonicalTSID(id) {
+    return typeof id === 'string' && CANONICAL_TSID_RE.test(id);
+  }
+
+  function hasLegacyPendingProgressKeys(uid = currentUserId()) {
+    if (!uid) return false;
+    const map = readPendingProgressMap(uid);
+    const keys = Object.keys(map);
+    for (let i = 0; i < keys.length; i += 1) {
+      const bid = keys[i];
+      const rec = map[bid];
+      if (!isCanonicalTSID(bid) || (rec && rec.seriesId && !isCanonicalTSID(rec.seriesId))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function replayPendingProgressQueue({ immediate = false, skipReturnRefresh = false } = {}) {
     const uid = currentUserId();
     if (!uid || !state?.auth?.authenticated) return 0;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return 0;
@@ -1571,11 +1590,15 @@
         break;
       }
     }
-    if (synced > 0 && currentUserId() === uid && typeof handleReaderReturn === 'function') {
+    if (synced > 0 && !skipReturnRefresh && currentUserId() === uid && typeof handleReaderReturn === 'function') {
       syncPendingProgressBadgesInDom(uid);
       if (lastRec) void handleReaderReturn({ userId: uid, seriesId: lastRec.seriesId || '', bookId: lastRec.bookId || '' }, { skipReplay: true });
     }
     return synced;
+  }
+
+  function flushPendingProgress(opts = {}) {
+    return replayPendingProgressQueue({ immediate: true, ...(opts || {}) });
   }
 
   function patchSeriesCardProgress(cardEl, seriesObj) {
@@ -2388,7 +2411,11 @@
         if (event && event.persisted) {
           void handleBfcacheReturn();
         } else if (typeof replayPendingProgressQueue === 'function') {
-          void replayPendingProgressQueue();
+          if (typeof hasLegacyPendingProgressKeys === 'function' && hasLegacyPendingProgressKeys()) {
+            void flushPendingProgress();
+          } else {
+            void replayPendingProgressQueue();
+          }
         }
       });
     }
@@ -2598,7 +2625,14 @@
       }
     }
     if (state.auth && state.auth.authenticated && nextUserId && typeof replayPendingProgressQueue === 'function') {
-      void replayPendingProgressQueue();
+      // Flush legacy non-TSID pending progress keys immediately before first shelf render
+      // so upgraded 13-char TSID DTOs observe server progress and drop old keys. INVARIANT(§6.6)
+      if (typeof hasLegacyPendingProgressKeys === 'function' && hasLegacyPendingProgressKeys(nextUserId)) {
+        await flushPendingProgress({ skipReturnRefresh: true });
+        if (seq !== routeSeq || currentUserId() !== nextUserId) return;
+      } else {
+        void replayPendingProgressQueue();
+      }
     }
     if (state.seriesBooks && !isSeriesPath(state.seriesBooks.seriesId)) state.seriesBooks = null;
     if (!state.auth.claimed) {

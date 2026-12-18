@@ -408,6 +408,41 @@ func (a *ArchiveIndex) WaitForBackgroundTasks(ctx context.Context) error {
 	}
 }
 
+// HasPendingStartupUpgrade reports whether a local archive schema/terms/index
+// upgrade or companion FTS build scheduled by mountAndScheduleUpgradeIfNeeded
+// is still running. Routine warm restarts mount an up-to-date companion FTS DB
+// synchronously without creating ftsDoneCh; routine online archive updates
+// (CheckAndUpdate / ImportArchiveZip) never trigger this during startup.
+func (a *ArchiveIndex) HasPendingStartupUpgrade() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.upgradeDoneCh != nil {
+		select {
+		case <-a.upgradeDoneCh:
+		default:
+			return true
+		}
+	}
+	if a.ftsDoneCh != nil {
+		select {
+		case <-a.ftsDoneCh:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// WaitStartupUpgrade waits until any startup-mounted local archive upgrade
+// and companion FTS build complete (or ctx is canceled). Returns nil
+// immediately if none is pending.
+func (a *ArchiveIndex) WaitStartupUpgrade(ctx context.Context) error {
+	return a.WaitForBackgroundTasks(ctx)
+}
+
 func (a *ArchiveIndex) cancelAndWaitLocalUpgrade() {
 	a.mu.Lock()
 	cancel := a.upgradeCancel

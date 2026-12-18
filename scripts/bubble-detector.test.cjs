@@ -1606,7 +1606,7 @@ test('BubbleModelAssetLoader loads static ./models/bubble_micro_unet_v2.mabm & b
     resetBubbleModelAssetLoaderForTests();
     let unsupportedFetches = 0;
     globalThis.window = {
-      location: { origin: 'https://reader.example', pathname: '/reader/manga/1/chapter/2' },
+      location: { origin: 'https://reader.example', pathname: '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0002' },
     };
     globalThis.fetch = async () => {
       unsupportedFetches += 1;
@@ -6834,7 +6834,7 @@ test('v4.5.0 Wave v4-2BF P0: BubbleDetectionService samples 384x384 ROI (589,824
     },
   };
   globalThis.window = {
-    location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/manga/1/chapter/1' },
+    location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0001' },
     innerWidth: 1200,
     innerHeight: 800,
   };
@@ -7892,7 +7892,7 @@ test('Gate-BrokenBubbleNoPanelSwallow: WASM cavHint corridor breaker + bounded h
     const origWin = globalThis.window;
     const restoreHw = installMockHardwareGlobals();
     const workerMsgs = [];
-    globalThis.window = { location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/manga/1/chapter/1' }, innerWidth: 1000, innerHeight: 1400 };
+    globalThis.window = { location: { origin: 'http://127.0.0.1:8080', pathname: '/reader/series/0TSIDSERIES01/book/0TSIDBOOK0001' }, innerWidth: 1000, innerHeight: 1400 };
     globalThis.document = {
       createElement() {
         let cw = 0;

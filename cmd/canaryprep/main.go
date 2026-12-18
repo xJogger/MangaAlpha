@@ -43,6 +43,8 @@ const (
 	legacyCJKIndexVersion        = "1"
 	targetMainFTSVersion         = "v4"
 	legacyMainFTSVersion         = "v3"
+	shortIDReadySettingKey       = "short_id_v1_ready"
+	seriesSortKeysV2SettingKey   = "series_sort_keys_v2"
 	bangumiRelReverseIndex       = "idx_bgm_subject_relations_rel"
 	// Strictly exceeds extmeta surgicalPatchThreshold() = 100_000 so default
 	// sandboxes exercise in-place surgical patching instead of full rebuild.
@@ -130,6 +132,8 @@ type extmetaPrepInfo struct {
 type rollbackSummary struct {
 	MainFTSSeriesVersion  string `json:"mainFtsSeriesVersion"`
 	MainFTSBooksVersion   string `json:"mainFtsBooksVersion"`
+	ShortIDReadyReset     bool   `json:"shortIdV1ReadyReset"`
+	SeriesSortKeysV2Reset bool   `json:"seriesSortKeysV2Reset"`
 	BangumiTermsVersion   string `json:"bangumiTermsVersion,omitempty"`
 	BangumiRelIdxDropped  bool   `json:"bangumiRelIdxDropped"`
 	BangumiFTSVersion     string `json:"bangumiFtsVersion,omitempty"`
@@ -174,6 +178,9 @@ type verifyReport struct {
 	MainDB              dbCheckResult         `json:"mainDb"`
 	MainFTSSeriesVer    string                `json:"mainFtsSeriesVersion,omitempty"`
 	MainFTSBooksVer     string                `json:"mainFtsBooksVersion,omitempty"`
+	ShortIDReady        string                `json:"shortIdV1Ready,omitempty"`
+	SeriesSortKeysV2    string                `json:"seriesSortKeysV2,omitempty"`
+	EmptyShortIDCounts  map[string]int64      `json:"emptyShortIdCounts,omitempty"`
 	BangumiArchiveDB    dbCheckResult         `json:"bangumiArchiveDb"`
 	BangumiTermsVersion string                `json:"bangumiTermsVersion,omitempty"`
 	BangumiRelRevIndex  bool                  `json:"bangumiRelReverseIndexPresent"`
@@ -379,6 +386,8 @@ func runPrepare(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	report.Rollbacks.MainFTSSeriesVersion = legacyMainFTSVersion
 	report.Rollbacks.MainFTSBooksVersion = legacyMainFTSVersion
+	report.Rollbacks.ShortIDReadyReset = true
+	report.Rollbacks.SeriesSortKeysV2Reset = true
 	report.Rollbacks.ExtmetaCJKVersionsSet = cjkRollbacks
 	report.DurationMs = time.Since(started).Milliseconds()
 
@@ -436,6 +445,46 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			if ok, _ := tableExists(ctx, mainDB, "settings"); ok {
 				report.MainFTSSeriesVer, _ = queryKV(ctx, mainDB, "settings", "key", "value", "search_fts_series_version")
 				report.MainFTSBooksVer, _ = queryKV(ctx, mainDB, "settings", "key", "value", "search_fts_books_version")
+				report.ShortIDReady, _ = queryKV(ctx, mainDB, "settings", "key", "value", shortIDReadySettingKey)
+				report.SeriesSortKeysV2, _ = queryKV(ctx, mainDB, "settings", "key", "value", seriesSortKeysV2SettingKey)
+			}
+			shortIDTables := []string{"libraries", "series", "books", "collections", "readlists"}
+			emptyShortIDCounts := make(map[string]int64, len(shortIDTables))
+			for _, tbl := range shortIDTables {
+				tblOK, tErr := tableExists(ctx, mainDB, tbl)
+				if tErr != nil {
+					report.Failures = append(report.Failures, fmt.Sprintf("main_table_check_failed:%s:%v", tbl, tErr))
+					continue
+				}
+				if !tblOK {
+					if expectUpgraded {
+						report.Failures = append(report.Failures, fmt.Sprintf("main_table_missing:%s", tbl))
+					}
+					continue
+				}
+				colOK, cErr := columnExists(ctx, mainDB, tbl, "short_id")
+				if cErr != nil {
+					report.Failures = append(report.Failures, fmt.Sprintf("main_short_id_column_check_failed:%s:%v", tbl, cErr))
+					continue
+				}
+				if !colOK {
+					if expectUpgraded {
+						report.Failures = append(report.Failures, fmt.Sprintf("main_short_id_column_missing:%s", tbl))
+					}
+					continue
+				}
+				var emptyCount int64
+				if qErr := mainDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl+` WHERE short_id = ''`).Scan(&emptyCount); qErr != nil {
+					report.Failures = append(report.Failures, fmt.Sprintf("main_empty_short_id_query_failed:%s:%v", tbl, qErr))
+					continue
+				}
+				emptyShortIDCounts[tbl] = emptyCount
+				if expectUpgraded && emptyCount != 0 {
+					report.Failures = append(report.Failures, fmt.Sprintf("main_empty_short_id:%s:count=%d", tbl, emptyCount))
+				}
+			}
+			if len(emptyShortIDCounts) > 0 {
+				report.EmptyShortIDCounts = emptyShortIDCounts
 			}
 			if expectUpgraded {
 				if report.MainFTSSeriesVer != targetMainFTSVersion {
@@ -445,6 +494,14 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 				if report.MainFTSBooksVer != targetMainFTSVersion {
 					report.Failures = append(report.Failures,
 						fmt.Sprintf("main_fts_books_version_mismatch:got=%q,want=%q", report.MainFTSBooksVer, targetMainFTSVersion))
+				}
+				if report.ShortIDReady != "1" {
+					report.Failures = append(report.Failures,
+						fmt.Sprintf("main_short_id_v1_ready_mismatch:got=%q,want=%q", report.ShortIDReady, "1"))
+				}
+				if report.SeriesSortKeysV2 != "1" {
+					report.Failures = append(report.Failures,
+						fmt.Sprintf("main_series_sort_keys_v2_mismatch:got=%q,want=%q", report.SeriesSortKeysV2, "1"))
 				}
 			}
 
@@ -1103,6 +1160,8 @@ func sanitizeSettingsTx(ctx context.Context, tx *sql.Tx, now, legacyBgmUpgradeSi
 		"cd2_watch_config",
 		"cd2_watch_token_secret",
 		"feedback_code_secret",
+		shortIDReadySettingKey,
+		seriesSortKeysV2SettingKey,
 	}
 	placeholders := make([]string, len(keysToDelete))
 	args := make([]any, len(keysToDelete))

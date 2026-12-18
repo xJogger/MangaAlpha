@@ -19,13 +19,30 @@ import (
 )
 
 const (
-	maxClientSettingKeyLength   = 256
-	maxClientSettingValueLength = 8192
-	androidReaderGlobalKey      = "android.reader.global"
-	androidReaderEinkGlobalKey  = "android.reader.eink.global"
+	maxClientSettingKeyLength         = 256
+	maxIncomingManagedSeriesKeyLength = 4096
+	maxClientSettingValueLength       = 8192
+	androidReaderGlobalKey            = "android.reader.global"
+	androidReaderEinkGlobalKey        = "android.reader.eink.global"
 )
 
-var androidReaderSeriesKey = regexp.MustCompile(`^android\.reader\.(?:eink\.)?series\.[a-zA-Z0-9_-]+$`)
+var (
+	androidReaderSeriesKey             = regexp.MustCompile(`^android\.reader\.(?:eink\.)?series\.[a-zA-Z0-9_-]+$`)
+	managedSeriesClientSettingPrefixes = []string{
+		"android.reader.eink.series.",
+		"android.reader.series.",
+		"webui.reader.series.",
+	}
+)
+
+func splitManagedSeriesClientSettingKey(key string) (prefix, seriesID string, ok bool) {
+	for _, p := range managedSeriesClientSettingPrefixes {
+		if strings.HasPrefix(key, p) {
+			return p, strings.TrimPrefix(key, p), true
+		}
+	}
+	return "", "", false
+}
 
 func isAndroidReaderSetting(key string) bool {
 	return key == androidReaderGlobalKey || key == androidReaderEinkGlobalKey || androidReaderSeriesKey.MatchString(key)
@@ -102,7 +119,11 @@ func (s *Server) komgaMe(w http.ResponseWriter, r *http.Request) {
 		}
 		sharedAll = principal.AllLibraries
 		if !sharedAll && len(principal.AllowedLibraryIDs) > 0 {
-			sharedLibs = append([]string(nil), principal.AllowedLibraryIDs...)
+			if pubs, err := s.store.PublicLibraryIDs(r.Context(), principal.AllowedLibraryIDs); err == nil && pubs != nil {
+				sharedLibs = pubs
+			} else {
+				sharedLibs = append([]string(nil), principal.AllowedLibraryIDs...)
+			}
 		}
 		switch {
 		case principal.Method == "basic":
@@ -161,6 +182,78 @@ type clientSettingPatch struct {
 	Changes              map[string]json.RawMessage `json:"changes"`
 }
 
+// resolveManagedClientSettingKey canonicalizes the 3 managed per-series
+// client_settings prefixes to `<prefix><13-char TSID>` (length <= 51) and
+// returns any distinct legacy key variants to merge/clean atomically. INVARIANT(§2.8)
+func (s *Server) resolveManagedClientSettingKey(ctx context.Context, rawKey string) (canonKey string, legacyKeys []string, err error) {
+	canonKey = rawKey
+	if rawKey != strings.TrimSpace(rawKey) || len(rawKey) > maxIncomingManagedSeriesKeyLength {
+		return rawKey, nil, nil
+	}
+	prefix, rawSID, ok := splitManagedSeriesClientSettingKey(rawKey)
+	if !ok || rawSID == "" || s == nil || s.store == nil {
+		return rawKey, nil, nil
+	}
+	if strings.HasPrefix(prefix, "android.") && !isAndroidReaderSetting(rawKey) {
+		return rawKey, nil, nil
+	}
+	pubSID, err := s.store.CanonicalPublicSeriesID(ctx, rawSID)
+	if err != nil {
+		return "", nil, err
+	}
+	if pubSID != "" {
+		canonKey = prefix + pubSID
+	}
+	addLegacy := func(candidate string) {
+		if candidate == "" || candidate == canonKey {
+			return
+		}
+		for _, existing := range legacyKeys {
+			if existing == candidate {
+				return
+			}
+		}
+		legacyKeys = append(legacyKeys, candidate)
+	}
+	addLegacy(rawKey)
+	if internalID, rErr := s.store.ResolveSeriesID(ctx, rawSID); rErr == nil && internalID != "" {
+		addLegacy(prefix + internalID)
+	} else if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
+		return "", nil, rErr
+	}
+	return canonKey, legacyKeys, nil
+}
+
+func (s *Server) expandManagedClientSettingDeleteKeys(ctx context.Context, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return keys, nil
+	}
+	out := make([]string, 0, len(keys)*2)
+	seen := make(map[string]struct{}, len(keys)*2)
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	for _, rawKey := range keys {
+		add(rawKey)
+		canonKey, legacyKeys, err := s.resolveManagedClientSettingKey(ctx, rawKey)
+		if err != nil {
+			return nil, err
+		}
+		add(canonKey)
+		for _, lk := range legacyKeys {
+			add(lk)
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request) {
 	var request map[string]clientSettingPatch
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -169,14 +262,36 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
+	ctx := r.Context()
+	rawKeys := make([]string, 0, len(request))
+	for key := range request {
+		rawKeys = append(rawKeys, key)
+	}
+	sort.Strings(rawKeys)
+
 	type validatedPatch struct {
+		canonKey   string
+		legacyKeys []string
+		update     clientSettingPatch
+		android    bool
 		value      *string
 		webChanges map[string]*string
 	}
-	patches := make(map[string]validatedPatch, len(request))
-	for key, update := range request {
-		android := isAndroidReaderSetting(key)
-		var patch validatedPatch
+	patches := make([]validatedPatch, 0, len(rawKeys))
+	for _, rawKey := range rawKeys {
+		update := request[rawKey]
+		canonKey, legacyKeys, err := s.resolveManagedClientSettingKey(ctx, rawKey)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		android := isAndroidReaderSetting(canonKey)
+		patch := validatedPatch{
+			canonKey:   canonKey,
+			legacyKeys: legacyKeys,
+			update:     update,
+			android:    android,
+		}
 		if len(update.Value) != 0 && string(update.Value) != "null" {
 			var value string
 			err := json.Unmarshal(update.Value, &value)
@@ -188,7 +303,7 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			}
 			patch.value = &value
 		}
-		if err := validateClientSetting(key, patch.value); err != nil {
+		if err := validateClientSetting(canonKey, patch.value); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", err.Error())
 			return
 		}
@@ -200,7 +315,7 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if update.Changes != nil {
-			webReader := key == "webui.reader.globalMeta" || strings.HasPrefix(key, "webui.reader.series.")
+			webReader := canonKey == "webui.reader.globalMeta" || strings.HasPrefix(canonKey, "webui.reader.series.")
 			if patch.value != nil || (!android && (!webReader || update.AllowUnauthenticated)) {
 				writeError(w, http.StatusBadRequest, "INVALID_CLIENT_SETTING", "Field changes are only supported for private reader metadata.")
 				return
@@ -217,19 +332,27 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 				}
 			}
 		}
-		patches[key] = patch
+		patches = append(patches, patch)
 	}
-	for key, patch := range patches {
-		update := request[key]
-		android := isAndroidReaderSetting(key)
+	for _, patch := range patches {
+		key := patch.canonKey
+		update := patch.update
+		android := patch.android
 		var err error
 		switch {
 		case android && update.Changes != nil:
-			err = s.mergeAndroidReaderSetting(r.Context(), key, update.Changes)
+			err = s.mergeAndroidReaderSetting(ctx, key, patch.legacyKeys, update.Changes)
 		case patch.webChanges != nil:
-			err = s.store.MergeReaderClientSetting(r.Context(), key, patch.webChanges, maxClientSettingValueLength)
+			err = s.store.MergeReaderClientSettingWithLegacyKeys(ctx, key, patch.legacyKeys, patch.webChanges, maxClientSettingValueLength)
 		case patch.value == nil:
-			err = s.store.DeleteClientSetting(r.Context(), key)
+			if len(patch.legacyKeys) > 0 {
+				delKeys := make([]string, 0, 1+len(patch.legacyKeys))
+				delKeys = append(delKeys, key)
+				delKeys = append(delKeys, patch.legacyKeys...)
+				err = s.store.DeleteClientSettings(ctx, delKeys)
+			} else {
+				err = s.store.DeleteClientSetting(ctx, key)
+			}
 		default:
 			value := *patch.value
 			if _, enum := webUIClientSettingEnums[key]; enum {
@@ -237,7 +360,7 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 			} else if _, ranged := webUIClientSettingRanges[key]; ranged {
 				value = strings.TrimSpace(value)
 			}
-			err = s.store.UpsertClientSetting(r.Context(), key, value, update.AllowUnauthenticated && !android)
+			err = s.store.UpsertClientSettingWithLegacyKeys(ctx, key, patch.legacyKeys, value, update.AllowUnauthenticated && !android, maxClientSettingValueLength)
 		}
 		if err != nil {
 			if errors.Is(err, database.ErrClientSettingTooLarge) {
@@ -253,12 +376,25 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 
 // Android reader preferences preserve JSON field types. The legacy WebUI merge
 // uses string fields. Read and write the Android value in the same SQLite transaction.
-func (s *Server) mergeAndroidReaderSetting(ctx context.Context, key string, changes map[string]json.RawMessage) error {
+func (s *Server) mergeAndroidReaderSetting(ctx context.Context, key string, legacyKeys []string, changes map[string]json.RawMessage) error {
 	return s.store.WithTx(ctx, func(tx *sql.Tx) error {
 		userID := database.UserIDFromContext(ctx)
 		var current string
 		err := tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, key).Scan(&current)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) {
+			for _, legacyKey := range legacyKeys {
+				if legacyKey == "" || legacyKey == key {
+					continue
+				}
+				lErr := tx.QueryRowContext(ctx, "SELECT value FROM client_settings WHERE user_id=? AND key=?", userID, legacyKey).Scan(&current)
+				if lErr == nil {
+					break
+				}
+				if !errors.Is(lErr, sql.ErrNoRows) {
+					return lErr
+				}
+			}
+		} else if err != nil {
 			return err
 		}
 		var fields map[string]json.RawMessage
@@ -279,11 +415,21 @@ func (s *Server) mergeAndroidReaderSetting(ctx context.Context, key string, chan
 		if len(value) > maxClientSettingValueLength {
 			return database.ErrClientSettingTooLarge
 		}
-		_, err = tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO client_settings(user_id,key,value,allow_unauthenticated,updated_at) VALUES(?,?,?,0,?)
 ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value,allow_unauthenticated=0,updated_at=excluded.updated_at`,
-			userID, key, string(value), time.Now().UTC().Format(time.RFC3339Nano))
-		return err
+			userID, key, string(value), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		for _, legacyKey := range legacyKeys {
+			if legacyKey == "" || legacyKey == key {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM client_settings WHERE user_id=? AND key=?`, userID, legacyKey); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -303,7 +449,13 @@ func validateClientSetting(key string, value *string) error {
 	case !strings.HasPrefix(key, "koharia.") && !strings.HasPrefix(key, "webui.") && !strings.HasPrefix(key, "kmreader.") && !isAndroidReaderSetting(key):
 		return errors.New("client setting key must start with koharia., webui., kmreader. or android.reader.")
 	}
-	lowerKey := strings.ToLower(key)
+	sensitiveTarget := key
+	if prefix, _, ok := splitManagedSeriesClientSettingKey(key); ok {
+		// Only inspect the fixed prefix segment for managed per-series keys so
+		// arbitrary valid series IDs never trigger false-positive sensitive blocks.
+		sensitiveTarget = prefix
+	}
+	lowerKey := strings.ToLower(sensitiveTarget)
 	for _, marker := range []string{"token", "authorization", "cookie", "password"} {
 		if strings.Contains(lowerKey, marker) {
 			return errors.New("client setting key looks sensitive")
@@ -357,9 +509,10 @@ func formatAllowedSettingValues(allowed map[string]struct{}) string {
 }
 
 func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
-	filters, ok := readKomgaSearchRequest(w, r, "series")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampSeriesPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	filters, ok := s.readKomgaSearchRequest(w, r, "series")
 	if !ok {
 		return
 	}
@@ -397,29 +550,31 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
-	page, size := intQuery(r, "page", 0), intQuery(r, "size", 20)
-	unpaged := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("unpaged")), "true")
-	filters, ok := readKomgaSearchRequest(w, r, "books")
+	page := max(0, intQuery(r, "page", 0))
+	size := database.ClampBookPageSize(intQuery(r, "size", 20))
+	unpaged := isUnpagedQuery(r)
+	filters, ok := s.readKomgaSearchRequest(w, r, "books")
 	if !ok {
 		return
 	}
 	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
-		Search:      filters.Search,
-		LibraryIDs:  filters.LibraryIDs,
-		ReadListIDs: filters.ReadListIDs,
-		SeriesID:    filters.SeriesID,
-		ReadStatus:  filters.ReadStatuses,
-		Tags:        filters.Tags,
-		Authors:     filters.Authors,
-		OneShot:     filters.OneShot,
-		Filter:      filters.Filter,
-		Empty:       filters.Empty,
-		Page:        page,
-		Size:        size,
-		Unpaged:     unpaged,
-		Sort:        firstSort,
-		Sorts:       sorts,
+		Search:             filters.Search,
+		LibraryIDs:         filters.LibraryIDs,
+		ReadListIDs:        filters.ReadListIDs,
+		SeriesID:           filters.SeriesID,
+		DirectSeriesAccess: filters.SeriesID != "",
+		ReadStatus:         filters.ReadStatuses,
+		Tags:               filters.Tags,
+		Authors:            filters.Authors,
+		OneShot:            filters.OneShot,
+		Filter:             filters.Filter,
+		Empty:              filters.Empty,
+		Page:               page,
+		Size:               size,
+		Unpaged:            unpaged,
+		Sort:               firstSort,
+		Sorts:              sorts,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -433,7 +588,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
 }
 
-func readKomgaSearchRequest(
+func (s *Server) readKomgaSearchRequest(
 	w http.ResponseWriter,
 	r *http.Request,
 	target string,
@@ -449,10 +604,18 @@ func readKomgaSearchRequest(
 		filters.Search = strings.TrimSpace(*request.FullTextSearch)
 	}
 	if len(request.Condition) != 0 && string(bytes.TrimSpace(request.Condition)) != "null" {
-		if err := applyKomgaCondition(request.Condition, target, &filters); err != nil {
+		budget := maxKomgaConditionNodes
+		node, err := parseKomgaConditionNode(request.Condition, target, 0, &budget)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_SEARCH_CONDITION", err.Error())
 			return komgaSearchFilters{}, false
 		}
+		if err := s.resolveFilterNodeIDs(r.Context(), &node); err != nil {
+			s.writeDBError(w, r, err)
+			return komgaSearchFilters{}, false
+		}
+		simplified := simplifyFilterNode(node)
+		applySimplifiedFilterNode(simplified, target, &filters)
 	}
 	return filters, true
 }
@@ -728,12 +891,42 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		return strconv.Itoa(n), nil
 	}
 
+	unmarshalBool := func(raw json.RawMessage) (bool, bool) {
+		var b bool
+		if err := json.Unmarshal(raw, &b); err == nil {
+			return b, true
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			if parsed, pErr := parseBoolStrict(s); pErr == nil {
+				return parsed, true
+			}
+		}
+		return false, false
+	}
+
 	switch lowerField {
 	case "deleted":
 		switch op {
 		case "isfalse":
 			return database.FilterNode{ConstTrue: true}, nil
 		case "istrue":
+			return database.FilterNode{ConstFalse: true}, nil
+		case "is":
+			if b, ok := unmarshalBool(valueRaw); ok {
+				if !b {
+					return database.FilterNode{ConstTrue: true}, nil
+				}
+				return database.FilterNode{ConstFalse: true}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
+		case "isnot":
+			if b, ok := unmarshalBool(valueRaw); ok {
+				if b {
+					return database.FilterNode{ConstTrue: true}, nil
+				}
+				return database.FilterNode{ConstFalse: true}, nil
+			}
 			return database.FilterNode{ConstFalse: true}, nil
 		default:
 			return database.FilterNode{ConstFalse: true}, nil
@@ -744,6 +937,22 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			return database.FilterNode{Field: "oneshot", Op: "isfalse", BoolValue: boolPtr(false)}, nil
 		case "istrue":
 			return database.FilterNode{Field: "oneshot", Op: "istrue", BoolValue: boolPtr(true)}, nil
+		case "is":
+			if b, ok := unmarshalBool(valueRaw); ok {
+				if b {
+					return database.FilterNode{Field: "oneshot", Op: "istrue", BoolValue: boolPtr(true)}, nil
+				}
+				return database.FilterNode{Field: "oneshot", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
+		case "isnot":
+			if b, ok := unmarshalBool(valueRaw); ok {
+				if !b {
+					return database.FilterNode{Field: "oneshot", Op: "istrue", BoolValue: boolPtr(true)}, nil
+				}
+				return database.FilterNode{Field: "oneshot", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
 		default:
 			return database.FilterNode{ConstFalse: true}, nil
 		}
@@ -757,9 +966,16 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		case "isfalse":
 			return database.FilterNode{Field: "complete", Op: "isfalse", BoolValue: boolPtr(false)}, nil
 		case "is":
-			var b bool
-			if err := json.Unmarshal(valueRaw, &b); err == nil {
+			if b, ok := unmarshalBool(valueRaw); ok {
 				if b {
+					return database.FilterNode{Field: "complete", Op: "istrue", BoolValue: boolPtr(true)}, nil
+				}
+				return database.FilterNode{Field: "complete", Op: "isfalse", BoolValue: boolPtr(false)}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
+		case "isnot":
+			if b, ok := unmarshalBool(valueRaw); ok {
+				if !b {
 					return database.FilterNode{Field: "complete", Op: "istrue", BoolValue: boolPtr(true)}, nil
 				}
 				return database.FilterNode{Field: "complete", Op: "isfalse", BoolValue: boolPtr(false)}, nil
@@ -797,7 +1013,19 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			return database.FilterNode{ConstTrue: true}, nil
 		}
 		return database.FilterNode{ConstFalse: true}, nil
-	case "libraryid", "tag":
+	case "libraryid":
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+		val, err := unmarshalString(valueRaw)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		if op == "isnot" && val == "" {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		return database.FilterNode{Field: "libraryid", Op: op, Value: val}, nil
+	case "tag":
 		if op != "is" && op != "isnot" {
 			return database.FilterNode{ConstFalse: true}, nil
 		}
@@ -873,7 +1101,7 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			return database.FilterNode{Field: "author", Op: op, Value: name}, nil
 		}
 		return database.FilterNode{ConstFalse: true}, nil
-	case "title":
+	case "title", "titlesort":
 		switch op {
 		case "is", "isnot", "contains", "doesnotcontain", "beginswith", "doesnotbeginwith", "endswith", "doesnotendwith":
 		default:
@@ -883,7 +1111,83 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 		if err != nil {
 			return database.FilterNode{}, err
 		}
-		return database.FilterNode{Field: "title", Op: op, Value: val}, nil
+		fieldKey := "title"
+		if lowerField == "titlesort" && target == "series" {
+			fieldKey = "titlesort"
+		}
+		return database.FilterNode{Field: fieldKey, Op: op, Value: val}, nil
+	case "sharinglabel":
+		switch op {
+		case "isnull", "isnotnull":
+			if target != "series" {
+				if op == "isnull" {
+					return database.FilterNode{ConstTrue: true}, nil
+				}
+				return database.FilterNode{ConstFalse: true}, nil
+			}
+			return database.FilterNode{Field: "sharinglabel", Op: op}, nil
+		case "is", "isnot":
+			val, err := unmarshalString(valueRaw)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			if val == "" {
+				return database.FilterNode{ConstTrue: true}, nil
+			}
+			if target != "series" {
+				if op == "isnot" {
+					return database.FilterNode{ConstTrue: true}, nil
+				}
+				return database.FilterNode{ConstFalse: true}, nil
+			}
+			return database.FilterNode{Field: "sharinglabel", Op: op, Value: val}, nil
+		default:
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+	case "mediaprofile":
+		if op != "is" && op != "isnot" {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		val, err := unmarshalString(valueRaw)
+		if err != nil {
+			return database.FilterNode{}, err
+		}
+		if val == "" || target != "books" {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		upper := strings.ToUpper(val)
+		switch upper {
+		case "DIVINA", "PDF", "EPUB":
+			return database.FilterNode{Field: "mediaprofile", Op: op, Value: upper}, nil
+		default:
+			if op == "isnot" {
+				return database.FilterNode{ConstTrue: true}, nil
+			}
+			return database.FilterNode{ConstFalse: true}, nil
+		}
+	case "isbn":
+		if target != "books" {
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+		switch op {
+		case "isnull", "isnotnull":
+			return database.FilterNode{Field: "isbn", Op: op}, nil
+		case "is", "isnot":
+			val, err := unmarshalString(valueRaw)
+			if err != nil {
+				return database.FilterNode{}, err
+			}
+			if val == "" {
+				return database.FilterNode{ConstTrue: true}, nil
+			}
+			return database.FilterNode{Field: "isbn", Op: op, Value: val}, nil
+		default:
+			return database.FilterNode{ConstTrue: true}, nil
+		}
+	case "poster", "filehash", "url":
+		// Unstored Komga extension fields degrade neutrally so default client clauses in allOf
+		// do not collapse the entire search query to ConstFalse. INVARIANT(§5.14)
+		return database.FilterNode{ConstTrue: true}, nil
 	case "releasedate":
 		switch op {
 		case "isnull", "isnotnull":
@@ -927,6 +1231,14 @@ func parseKomgaSimpleCondition(field string, rawCondition json.RawMessage, targe
 			return database.FilterNode{ConstFalse: true}, nil
 		}
 	default:
+		switch op {
+		case "isnot", "isnull", "doesnotcontain", "doesnotbeginwith", "doesnotendwith":
+			return database.FilterNode{ConstTrue: true}, nil
+		case "is":
+			if val, err := unmarshalString(valueRaw); err == nil && val == "" {
+				return database.FilterNode{ConstTrue: true}, nil
+			}
+		}
 		return database.FilterNode{ConstFalse: true}, nil
 	}
 }
@@ -962,6 +1274,12 @@ func normalizeReleaseDateFilterValue(raw string) (string, error) {
 	return "", fmt.Errorf("invalid releaseDate %q", raw)
 }
 
+func isEmptyPositiveLibraryFilter(node database.FilterNode) bool {
+	return len(node.AllOf) == 0 && len(node.AnyOf) == 0 &&
+		!node.ConstTrue && !node.ConstFalse &&
+		node.Field == "libraryid" && node.Op == "is" && node.Value == ""
+}
+
 func simplifyFilterNode(node database.FilterNode) database.FilterNode {
 	if node.ConstTrue || node.ConstFalse {
 		return node
@@ -973,7 +1291,7 @@ func simplifyFilterNode(node database.FilterNode) database.FilterNode {
 			if c.ConstFalse {
 				return database.FilterNode{ConstFalse: true}
 			}
-			if c.ConstTrue {
+			if c.ConstTrue || isEmptyPositiveLibraryFilter(c) {
 				continue
 			}
 			if len(c.AllOf) > 0 {
@@ -993,10 +1311,15 @@ func simplifyFilterNode(node database.FilterNode) database.FilterNode {
 	}
 	if len(node.AnyOf) > 0 {
 		out := make([]database.FilterNode, 0, len(node.AnyOf))
+		sawEmptyLib := false
 		for _, child := range node.AnyOf {
 			c := simplifyFilterNode(child)
 			if c.ConstTrue {
 				return database.FilterNode{ConstTrue: true}
+			}
+			if isEmptyPositiveLibraryFilter(c) {
+				sawEmptyLib = true
+				continue
 			}
 			if c.ConstFalse {
 				continue
@@ -1009,6 +1332,9 @@ func simplifyFilterNode(node database.FilterNode) database.FilterNode {
 		}
 		switch len(out) {
 		case 0:
+			if sawEmptyLib {
+				return database.FilterNode{ConstTrue: true}
+			}
 			return database.FilterNode{ConstFalse: true}
 		case 1:
 			return out[0]
@@ -1080,8 +1406,31 @@ func extractSimplePositiveTerm(term database.FilterNode, target string) simpleFi
 	return simpleFilterExtraction{}
 }
 
+func intersectStringSlices(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(b))
+	for _, v := range b {
+		allowed[v] = struct{}{}
+	}
+	out := make([]string, 0, min(len(a), len(b)))
+	seen := make(map[string]struct{}, len(a))
+	for _, v := range a {
+		if _, ok := allowed[v]; !ok {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
 func applySimplifiedFilterNode(root database.FilterNode, target string, filters *komgaSearchFilters) {
-	if root.ConstTrue {
+	if root.ConstTrue || isEmptyPositiveLibraryFilter(root) {
 		return
 	}
 	if root.ConstFalse {
@@ -1102,17 +1451,36 @@ func applySimplifiedFilterNode(root database.FilterNode, target string, filters 
 		}
 	}
 
-	var remaining []database.FilterNode
+	var (
+		hasLibFilter bool
+		mergedLibs   []string
+		remaining    []database.FilterNode
+	)
 	for i, term := range terms {
 		ext := extractions[i]
+		// Intersect multiple positive libraryId constraints across top-level allOf
+		// (each child anyOf already provides the union of its non-empty libraryIds).
+		if ext.ok && ext.field == "libraryid" {
+			if !hasLibFilter {
+				hasLibFilter = true
+				mergedLibs = appendUnique(nil, ext.values...)
+			} else {
+				mergedLibs = intersectStringSlices(mergedLibs, ext.values)
+				if len(mergedLibs) == 0 {
+					filters.LibraryIDs = nil
+					filters.Filter = nil
+					filters.Empty = true
+					return
+				}
+			}
+			continue
+		}
 		// Only flatten into fast-path slices when a field appears at most once in the
 		// top-level AND conjunction (so `tag=A AND tag=B` stays an intersection, not OR).
 		if ext.ok && fieldCounts[ext.field] == 1 {
 			switch ext.field {
 			case "oneshot":
 				filters.OneShot = ext.boolVal
-			case "libraryid":
-				filters.LibraryIDs = appendUnique(filters.LibraryIDs, ext.values...)
 			case "collectionid":
 				filters.CollectionIDs = appendUnique(filters.CollectionIDs, ext.values...)
 			case "readlistid":
@@ -1137,6 +1505,9 @@ func applySimplifiedFilterNode(root database.FilterNode, target string, filters 
 			continue
 		}
 		remaining = append(remaining, term)
+	}
+	if hasLibFilter {
+		filters.LibraryIDs = appendUnique(filters.LibraryIDs, mergedLibs...)
 	}
 	switch len(remaining) {
 	case 0:

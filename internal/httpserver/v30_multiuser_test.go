@@ -318,7 +318,11 @@ func TestV30MultiUserRBACIsolationAndCodename(t *testing.T) {
 	var libsList []map[string]any
 	_ = json.NewDecoder(libsResp.Body).Decode(&libsList)
 	libsResp.Body.Close()
-	if len(libsList) != 1 || libsList[0]["id"] != "lib1" {
+	lib1Pub, err := store.PublicLibraryID(ctx, "lib1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(libsList) != 1 || libsList[0]["id"] != lib1Pub {
 		t.Fatalf("alice /api/v1/libraries mismatch: %+v", libsList)
 	}
 	for _, hiddenPath := range []string{

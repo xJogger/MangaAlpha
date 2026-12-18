@@ -92,7 +92,7 @@ test('reader theme follows the bookshelf preference and responds to system and s
 test('global reader settings use themed surfaces and return to the originating page', () => {
   const page = readerApp.slice(
     readerApp.indexOf('const GlobalReaderSettingsPage'),
-    readerApp.indexOf('const KomgaEntryRedirect'),
+    readerApp.indexOf('const KomgaSeriesBookReader'),
   );
   assert.match(readerApp, /path=\{AppRoutes\.settings\.children\.reader\.path\} element=\{<GlobalReaderSettingsPage \/>\}/);
   assert.match(readerApp, /bgcolor: isSettingsPage \? 'background\.default' : '#000'/);
@@ -404,7 +404,7 @@ function readerNavHarness(options = {}) {
   const replaced = [];
   const location = {
     origin: 'https://alpha.test',
-    pathname: options.pathname || '/reader/manga/1/chapter/1',
+    pathname: options.pathname || '/reader/series/S1/book/B1',
     search: options.search || '',
     hash: options.hash || '',
     assign: (url) => assigned.push(url),
@@ -444,7 +444,7 @@ function readerNavHarness(options = {}) {
     fetchRequests.push({ url, init });
     return options.fetch ? options.fetch(url, init) : new Response(null, { status: 503 });
   };
-  const localStorageStore = new Map();
+  const localStorageStore = new Map(options.localStorageEntries || []);
   const localStorage = {
     getItem: (key) => (localStorageStore.has(key) ? localStorageStore.get(key) : null),
     setItem: (key, value) => localStorageStore.set(key, String(value)),
@@ -765,7 +765,7 @@ test('Pro-Test-3: pagehide prefers navigator.sendBeacon to /read-progress/beacon
   let fetchCalls = 0;
   let acceptBeacon = true;
   const harness = readerWithActiveBook({
-    pathname: '/subpath/reader/manga/1/chapter/1',
+    pathname: '/subpath/reader/series/S1/book/B1',
     navigator: {
       sendBeacon: (url, blob) => {
         beacons.push({ url, blob });
@@ -959,11 +959,11 @@ test('Pro-Test-3 superseded inFlight: pagehide beacon clears & aborts older inFl
 
 test('reader exit skips #hash reader entries through the Navigation API', async () => {
   const navigation = {
-    currentEntry: { index: 2, url: 'https://alpha.test/reader/manga/1/chapter/1#page-3' },
+    currentEntry: { index: 2, url: 'https://alpha.test/reader/series/S1/book/B1#page-3' },
     entries: () => ([
       { url: 'https://alpha.test/series/S1' },
-      { url: 'https://alpha.test/reader/manga/1/chapter/1#page-2' },
-      { url: 'https://alpha.test/reader/manga/1/chapter/1#page-3' },
+      { url: 'https://alpha.test/reader/series/S1/book/B1#page-2' },
+      { url: 'https://alpha.test/reader/series/S1/book/B1#page-3' },
     ]),
   };
   const harness = readerNavHarness({
@@ -985,11 +985,11 @@ test('reader exit replaces when the Navigation API target is cross-origin, login
     'https://alpha.test/setup',
   ]) {
     const navigation = {
-      currentEntry: { index: 2, url: 'https://alpha.test/reader/manga/1/chapter/1' },
+      currentEntry: { index: 2, url: 'https://alpha.test/reader/series/S1/book/B1' },
       entries: () => ([
         { url: blocked },
-        { url: 'https://alpha.test/reader/manga/1/chapter/1' },
-        { url: 'https://alpha.test/reader/manga/1/chapter/1' },
+        { url: 'https://alpha.test/reader/series/S1/book/B1' },
+        { url: 'https://alpha.test/reader/series/S1/book/B1' },
       ]),
     };
     const harness = readerNavHarness({
@@ -1854,4 +1854,309 @@ test('Wave-1BF Nit-2: out-of-range calibratedMs (> 8.64e15 or <= 0) skips Client
   const beaconBody = JSON.parse(await beacons[0].blob.text());
   assert.equal(beaconBody.page, 7);
   assert.equal('clientUpdatedAt' in beaconBody, false);
+});
+
+test('reader bridge keeps series map strictly in memory, cleans legacy localStorage keys, and canonicalizes legacy long IDs', async () => {
+  const hHeaders = { 'X-FK115-User-Id': 'reader' };
+  const canonicalSid = '0TSIDSERIES01';
+  const canonicalBid = '0TSIDBOOK0001';
+  const legacySid = 'legacy_series_long_id';
+  const legacyBid = 'legacy_book_long_id';
+  const h = readerNavHarness({
+    pathname: `/reader/series/${legacySid}/book/${legacyBid}`,
+    localStorageEntries: [
+      ['fk115_reader_series_map_v2', JSON.stringify({ legacy: 99 })],
+      ['fk115_reader_series_map_v2:u:reader', JSON.stringify({ legacy: 42 })],
+    ],
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === `/api/v1/series/${legacySid}`) {
+        return Response.json({ id: canonicalSid, name: 'Canonical Series', booksCount: 1, metadata: { title: 'Canonical Series' } }, { headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${legacyBid}`) {
+        return Response.json({
+          id: canonicalBid,
+          seriesId: canonicalSid,
+          name: 'Vol 01',
+          readerSourceOrder: 2,
+          media: { pagesCount: 10 },
+          metadata: { title: 'Vol 01' },
+        }, { headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${legacyBid}/pages`) {
+        return Response.json([{ number: 1 }, { number: 2 }, { number: 3 }], { headers: hHeaders });
+      }
+      if (url.startsWith(`/api/v1/books/${legacyBid}/pages/3`)) {
+        return new Response(new Blob(['img']), { status: 200, headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${canonicalBid}/read-progress` && init?.method === 'PATCH') {
+        return new Response(null, { status: 503, headers: hHeaders });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  // Constructor immediately cleans up legacy persisted series map keys.
+  assert.equal(h.localStorageStore.has('fk115_reader_series_map_v2'), false);
+  assert.equal(h.localStorageStore.has('fk115_reader_series_map_v2:u:reader'), false);
+
+  const entry = await h.bridge.prepareEntry(legacySid, legacyBid, 3, false);
+  assert.equal(entry.canonicalSeriesId, canonicalSid);
+  assert.equal(entry.canonicalBookId, canonicalBid);
+  assert.equal(entry.sourceOrder, 2);
+  assert.ok(entry.mangaId > 0);
+
+  // Zero fk115_reader_series_map_v2 persistence after prepareEntry.
+  for (const key of h.localStorageStore.keys()) {
+    assert.equal(key.startsWith('fk115_reader_series_map_v2'), false, `unexpected persisted series map key: ${key}`);
+  }
+
+  // O(1) bidirectional memory route helpers resolve both canonical and legacy aliases.
+  assert.deepEqual({ ...h.bridge.resolveMemoryIds(canonicalSid, canonicalBid) }, {
+    mangaId: entry.mangaId,
+    chapterSourceOrder: 2,
+  });
+  assert.deepEqual({ ...h.bridge.resolveMemoryIds(legacySid, legacyBid) }, {
+    mangaId: entry.mangaId,
+    chapterSourceOrder: 2,
+  });
+  assert.deepEqual({ ...h.bridge.resolveBookRoute(entry.mangaId, 2) }, {
+    seriesId: canonicalSid,
+    bookId: canonicalBid,
+  });
+  assert.equal(h.bridge.resolveBookRoute(9999, 1), null);
+  assert.equal(h.bridge.resolveMemoryIds('missing', 'missing'), null);
+
+  // entryPages and warmPage are aligned to canonicalBookId.
+  const warmed = h.bridge.getWarmedPage(`/api/v1/books/${canonicalBid}/pages/3`);
+  assert.ok(warmed, 'warmPage pathname must align to canonicalBookId');
+  const pagesPayload = await h.bridge.executeOperation('GET_CHAPTER_PAGES_FETCH', {
+    input: { chapterId: h.bridge.activeChapterId },
+  });
+  assert.equal(pagesPayload.fetchChapterPages.pages.length, 3);
+  assert.equal(
+    h.fetchUrls.filter((u) => u.endsWith('/pages')).length,
+    1,
+    'entryPages re-keying must prevent duplicate /pages fetch on legacy entry ID',
+  );
+
+  // Pending progress in localStorage is keyed strictly by canonicalBookId with canonicalSeriesId.
+  h.bridge.recordViewportPage(h.bridge.activeChapterId, 1, false);
+  h.bridge.flushAllProgress(false);
+  await new Promise((r) => setTimeout(r, 20));
+  const pendingMap = JSON.parse(h.localStorageStore.get('fk115_reader_pending_progress_v1:reader') || '{}');
+  assert.equal(Object.keys(pendingMap).includes(legacyBid), false);
+  assert.equal(pendingMap[canonicalBid]?.bookId, canonicalBid);
+  assert.equal(pendingMap[canonicalBid]?.seriesId, canonicalSid);
+  assert.equal(pendingMap[canonicalBid]?.page, 2);
+});
+
+test('reader bridge preserves readerSourceOrder across replayedBooks refetch, rebuilds sourceOrder/orderMap without collision, and canonical route never jumps B1 back to B2', async () => {
+  const hHeaders = { 'X-FK115-User-Id': 'reader' };
+  const sid = '0TSIDSERIES99';
+  const b1 = '0TSIDBOOK0001';
+  const b2 = '0TSIDBOOK0002';
+  const b3 = '0TSIDBOOK0003';
+  const bookFetches = [];
+  const makeBook = (id, title, extra = {}) => ({
+    id,
+    seriesId: sid,
+    name: title,
+    media: { pagesCount: 12 },
+    metadata: { title },
+    ...extra,
+  });
+
+  // Case 1: Enter B2 with pending offline progress; replay triggers second GET /api/v1/books/B2.
+  // Even if the second response omits readerSourceOrder, boot header is forwarded and initialBook.readerSourceOrder is preserved.
+  const h1 = readerNavHarness({
+    pathname: `/reader/series/${sid}/book/${b2}`,
+    localStorageEntries: [
+      ['fk115_reader_pending_progress_v1:reader', JSON.stringify({
+        [b2]: {
+          bookId: b2,
+          seriesId: sid,
+          page: 4,
+          totalPages: 12,
+          completed: false,
+          writerId: 'a'.repeat(32),
+          sequence: 1,
+          updatedAt: Date.now() - 5000,
+        },
+      })],
+    ],
+    fetch: async (url, init) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === `/api/v1/series/${sid}`) {
+        return Response.json({ id: sid, name: 'Multi Vol', booksCount: 3, metadata: { title: 'Multi Vol' } }, { headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${b2}`) {
+        const bootHeader = init?.headers instanceof Headers
+          ? init.headers.get('X-FK115-Reader-Boot')
+          : init?.headers?.['X-FK115-Reader-Boot'];
+        bookFetches.push({ call: bookFetches.length + 1, bootHeader });
+        if (bookFetches.length === 1) {
+          return Response.json(makeBook(b2, 'Vol 02', { readerSourceOrder: 2 }), { headers: hHeaders });
+        }
+        // Deliberately omit readerSourceOrder on the replayed refetch to prove fallback to initialBook.readerSourceOrder.
+        return Response.json(makeBook(b2, 'Vol 02', { readProgress: { page: 4, completed: false } }), { headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${b2}/read-progress` && init?.method === 'PATCH') {
+        return new Response(null, { status: 204, headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${b2}/pages`) return Response.json([{ number: 1 }, { number: 2 }], { headers: hHeaders });
+      if (url === `/api/v1/books/${b2}/previous`) return Response.json(makeBook(b1, 'Vol 01'), { headers: hHeaders });
+      if (url === `/api/v1/books/${b2}/next`) return Response.json(makeBook(b3, 'Vol 03'), { headers: hHeaders });
+      if (url.startsWith(`/api/v1/series/${sid}/books?`)) {
+        return Response.json({
+          content: [makeBook(b1, 'Vol 01'), makeBook(b2, 'Vol 02'), makeBook(b3, 'Vol 03')],
+        }, { headers: hHeaders });
+      }
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  const entry1 = await h1.bridge.prepareEntry(sid, b2, undefined, false);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bookFetches.length, 2, 'replayed book must trigger second GET');
+  assert.equal(bookFetches[1].bootHeader, '1', 'replayed refetch must forward X-FK115-Reader-Boot: 1');
+  assert.equal(entry1.sourceOrder, 2, 'entry order must stay 2 even if replayed refetch omits readerSourceOrder');
+  assert.deepEqual({ ...h1.bridge.resolveMemoryIds(sid, b1) }, { mangaId: entry1.mangaId, chapterSourceOrder: 1 });
+  assert.deepEqual({ ...h1.bridge.resolveMemoryIds(sid, b2) }, { mangaId: entry1.mangaId, chapterSourceOrder: 2 });
+  assert.deepEqual({ ...h1.bridge.resolveMemoryIds(sid, b3) }, { mangaId: entry1.mangaId, chapterSourceOrder: 3 });
+  assert.deepEqual({ ...h1.bridge.resolveBookRoute(entry1.mangaId, 1) }, { seriesId: sid, bookId: b1 });
+  assert.deepEqual({ ...h1.bridge.resolveBookRoute(entry1.mangaId, 2) }, { seriesId: sid, bookId: b2 });
+  assert.deepEqual({ ...h1.bridge.resolveBookRoute(entry1.mangaId, 3) }, { seriesId: sid, bookId: b3 });
+  assert.deepEqual({ ...h1.bridge.resolveCanonicalRoute(sid, b1) }, { seriesId: sid, bookId: b1 });
+  assert.deepEqual({ ...h1.bridge.resolveCanonicalRoute(sid, b2) }, { seriesId: sid, bookId: b2 });
+
+  // Case 2: Even if initialBook completely lacked readerSourceOrder (seeding B2 at sourceOrder=1),
+  // merging [B1, B2, B3] updates existing.sourceOrder to 2 and clears stale orderMap entries.
+  const h2 = readerNavHarness({
+    pathname: `/reader/series/${sid}/book/${b2}`,
+    fetch: async (url) => {
+      if (url === '/api/v2/users/me') return Response.json({ id: 'reader' }, { headers: hHeaders });
+      if (url === '/api/v1/client-settings/user/list') return Response.json({}, { headers: hHeaders });
+      if (url === `/api/v1/series/${sid}`) {
+        return Response.json({ id: sid, name: 'Multi Vol', booksCount: 2, metadata: { title: 'Multi Vol' } }, { headers: hHeaders });
+      }
+      if (url === `/api/v1/books/${b2}`) return Response.json(makeBook(b2, 'Vol 02'), { headers: hHeaders });
+      if (url === `/api/v1/books/${b2}/pages`) return Response.json([{ number: 1 }], { headers: hHeaders });
+      if (url === `/api/v1/books/${b2}/previous`) return Response.json(makeBook(b1, 'Vol 01'), { headers: hHeaders });
+      if (url === `/api/v1/books/${b2}/next`) return new Response(null, { status: 404, headers: hHeaders });
+      return new Response(null, { status: 404, headers: hHeaders });
+    },
+  });
+
+  const entry2 = await h2.bridge.prepareEntry(sid, b2, undefined, false);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual({ ...h2.bridge.resolveMemoryIds(sid, b1) }, { mangaId: entry2.mangaId, chapterSourceOrder: 1 });
+  assert.deepEqual({ ...h2.bridge.resolveMemoryIds(sid, b2) }, { mangaId: entry2.mangaId, chapterSourceOrder: 2 });
+  assert.deepEqual({ ...h2.bridge.resolveBookRoute(entry2.mangaId, 1) }, { seriesId: sid, bookId: b1 });
+  assert.deepEqual({ ...h2.bridge.resolveBookRoute(entry2.mangaId, 2) }, { seriesId: sid, bookId: b2 });
+  assert.deepEqual({ ...h2.bridge.resolveCanonicalRoute(sid, b1) }, { seriesId: sid, bookId: b1 });
+
+  // Verify KomgaSeriesBookReader validates canonical route by seriesId/bookId aliases, never via resolveBookRoute(order).
+  const gateStart = readerApp.indexOf('const KomgaSeriesBookReader');
+  const gateEnd = readerApp.indexOf('const LegacyMangaChapterRedirect');
+  assert.ok(gateStart >= 0 && gateEnd > gateStart);
+  const gateBody = readerApp.slice(gateStart, gateEnd);
+  assert.equal(gateBody.includes('KomgaHostBridge.resolveCanonicalRoute('), true);
+  assert.equal(gateBody.includes('KomgaHostBridge.resolveBookRoute('), false);
+});
+
+test('built reader mounts canonical /series/:seriesId/book/:bookId routes without Number(id) NaN parsing', { skip: builtReaderOnly }, () => {
+  assert.equal(readerApp.includes('KomgaEntryRedirect'), false);
+  assert.match(readerApp, /path="\/series\/:seriesId\/book\/:bookId\/\*" element=\{<KomgaSeriesBookReader \/>\}/);
+  assert.match(readerApp, /path="\/manga\/:mangaId\/chapter\/:chapterSourceOrder\/\*" element=\{<LegacyMangaChapterRedirect \/>\}/);
+  assert.match(readerApp, /data-legacy-reader-route-card="true"/);
+
+  const appRoutes = fs.readFileSync(path.join(readerBuild, 'src/base/AppRoute.constants.ts'), 'utf8');
+  assert.match(appRoutes, /match:\s*'\/series\/:seriesId\/book\/:bookId\/\*'/);
+  assert.match(appRoutes, /KomgaHostBridge\.resolveBookRoute\(/);
+
+  const backHook = fs.readFileSync(path.join(readerBuild, 'src/base/hooks/useBackButton.ts'), 'utf8');
+  assert.match(backHook, /series\\\/\[\^\/\]\+\\\/book\\\/\[\^\/\]\+/);
+
+  const readerScreen = fs.readFileSync(path.join(readerBuild, 'src/features/reader/screens/Reader.tsx'), 'utf8');
+  assert.match(readerScreen, /KomgaHostBridge\.resolveMemoryIds\(/);
+
+  const readerViewer = fs.readFileSync(path.join(readerBuild, 'src/features/reader/viewer/ReaderViewer.tsx'), 'utf8');
+  assert.match(readerViewer, /KomgaHostBridge\.resolveMemoryIds\(/);
+});
+
+test('shelf init detects non-TSID legacy pending progress keys and flushes immediately via flushPendingProgress', async () => {
+  const initSrc = fs.readFileSync(
+    path.join(repo, 'internal/httpserver/static/ui/src/90-cover-loader-and-init.js'),
+    'utf8',
+  );
+  const startIdx = initSrc.indexOf('  const PENDING_PROGRESS_PREFIX =');
+  const endIdx = initSrc.indexOf('  function patchSeriesCardProgress(');
+  assert.ok(startIdx >= 0 && endIdx > startIdx);
+  const slice = initSrc.slice(startIdx, endIdx);
+
+  const localMap = new Map();
+  const apiCalls = [];
+  const storageKey = 'fk115_reader_pending_progress_v1:u1';
+  const writerId = 'b'.repeat(32);
+  const now = Date.now();
+  const ctx = vm.createContext({
+    Date, Number, String, Boolean, Array, Object, Map, Set, JSON, Math,
+    encodeURIComponent, decodeURIComponent,
+    state: { auth: { authenticated: true, userId: 'u1' } },
+    currentUserId: () => 'u1',
+    navigator: { onLine: true },
+    document: { querySelectorAll: () => [] },
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => { localMap.set(k, String(v)); },
+      removeItem: (k) => { localMap.delete(k); },
+    },
+    api: async (url, opts) => {
+      apiCalls.push({ url, opts });
+      return {};
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  vm.runInContext(slice, ctx);
+
+  // 13-char canonical Crockford Base32 TSID -> NOT flagged as legacy.
+  localMap.set(storageKey, JSON.stringify({
+    '0ABC123DEF456': {
+      bookId: '0ABC123DEF456',
+      seriesId: '0XYZ789HJKMNP',
+      page: 5,
+      totalPages: 20,
+      completed: false,
+      writerId,
+      sequence: 1,
+      updatedAt: now,
+    },
+  }));
+  assert.equal(ctx.hasLegacyPendingProgressKeys('u1'), false);
+
+  // Legacy long ID -> flagged and immediately flushed ignoring the 500ms grace period.
+  localMap.set(storageKey, JSON.stringify({
+    b_legacy_long_id: {
+      bookId: 'b_legacy_long_id',
+      seriesId: 's_legacy_long_id',
+      page: 9,
+      totalPages: 20,
+      completed: false,
+      writerId,
+      sequence: 2,
+      updatedAt: now,
+    },
+  }));
+  assert.equal(ctx.hasLegacyPendingProgressKeys('u1'), true);
+  const synced = await ctx.flushPendingProgress({ skipReturnRefresh: true });
+  assert.equal(synced, 1);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/v1/books/b_legacy_long_id/read-progress');
+  assert.equal(apiCalls[0].opts.method, 'PATCH');
+  assert.equal(localMap.has(storageKey), false);
+  assert.equal(ctx.hasLegacyPendingProgressKeys('u1'), false);
 });

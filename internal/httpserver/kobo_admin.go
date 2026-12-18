@@ -2,6 +2,7 @@ package httpserver
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	internalid "github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
@@ -160,7 +162,7 @@ func (s *Server) koboCreateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	device := database.KoboDevice{
-		ID: "kobo_" + rand.Text(), ReadingDirection: "RTL", SpreadMode: "split",
+		ID: "kobo_" + internalid.NewTSID(), ReadingDirection: "RTL", SpreadMode: "split",
 		CropMargins: true, Gamma: 1, IDFormatVersion: database.KoboDeviceFormatVersionV2,
 	}
 	if err := patch.apply(&device); err != nil {
@@ -253,11 +255,22 @@ func (s *Server) koboDeviceDismissedList(w http.ResponseWriter, r *http.Request)
 		s.writeKoboItemError(w, r, err)
 		return
 	}
+	var comicIDs []string
+	for _, item := range items {
+		if item.ItemType == "comic" && item.ItemID != "" {
+			comicIDs = append(comicIDs, item.ItemID)
+		}
+	}
+	bookMap, _ := s.store.BookPublicIDMap(ctx, comicIDs)
 	out := make([]map[string]any, 0, len(items))
 	for _, item := range items {
+		itemID := item.ItemID
+		if item.ItemType == "comic" {
+			itemID = publicIDOr(bookMap, item.ItemID)
+		}
 		out = append(out, map[string]any{
 			"itemType":    item.ItemType,
-			"itemId":      item.ItemID,
+			"itemId":      itemID,
 			"title":       item.Title,
 			"seriesTitle": item.SeriesTitle,
 			"dismissedAt": item.DismissedAt,
@@ -275,20 +288,29 @@ func (s *Server) koboDeviceDismissedRestore(w http.ResponseWriter, r *http.Reque
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	ctx := r.Context()
 	if !req.All {
 		if len(req.Items) == 0 || len(req.Items) > 500 {
 			writeError(w, http.StatusBadRequest, "INVALID_KOBO_RESTORE", "Specify all=true or 1–500 valid dismissed items.")
 			return
 		}
-		for _, item := range req.Items {
-			itemType := strings.TrimSpace(item.ItemType)
-			if (itemType != "comic" && itemType != "upload") || strings.TrimSpace(item.ItemID) == "" {
+		for i := range req.Items {
+			itemType := strings.TrimSpace(req.Items[i].ItemType)
+			itemID := strings.TrimSpace(req.Items[i].ItemID)
+			if (itemType != "comic" && itemType != "upload") || itemID == "" {
 				writeError(w, http.StatusBadRequest, "INVALID_KOBO_RESTORE", "Each dismissed item requires itemType ('comic' or 'upload') and itemId.")
 				return
 			}
+			if itemType == "comic" {
+				if resolved, err := s.store.ResolveBookID(ctx, itemID); err == nil {
+					req.Items[i].ItemID = resolved
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					s.writeDBError(w, r, err)
+					return
+				}
+			}
 		}
 	}
-	ctx := r.Context()
 	deviceID := chi.URLParam(r, "id")
 	userID := database.UserIDFromContext(ctx)
 	restoredCount, err := s.store.RestoreKoboDeviceDismissedItems(ctx, deviceID, req.All, req.Items)
@@ -320,10 +342,20 @@ func (s *Server) koboPreconvert(w http.ResponseWriter, r *http.Request) {
 	var books []database.Book
 	var err error
 	if req.ReadListID != "" {
-		books, _, err = s.store.ReadListBooksPage(ctx, req.ReadListID, database.BookQuery{Unpaged: true})
+		readListID, rErr := s.store.ResolveReadListID(ctx, req.ReadListID)
+		if rErr != nil {
+			s.writeKoboItemError(w, r, rErr)
+			return
+		}
+		books, _, err = s.store.ReadListBooksPage(ctx, readListID, database.BookQuery{Unpaged: true})
 	} else {
+		collectionID, cErr := s.store.ResolveCollectionID(ctx, req.CollectionID)
+		if cErr != nil {
+			s.writeKoboItemError(w, r, cErr)
+			return
+		}
 		var series []database.Series
-		series, _, err = s.store.CollectionSeriesPage(ctx, req.CollectionID, database.SeriesQuery{}, true)
+		series, _, err = s.store.CollectionSeriesPage(ctx, collectionID, database.SeriesQuery{}, true)
 		for _, item := range series {
 			var batch []database.Book
 			batch, _, err = s.store.BooksPage(ctx, database.BookQuery{SeriesID: item.ID, Unpaged: true})
@@ -442,7 +474,7 @@ func (s *Server) koboQueueStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.kobo.Queue.Status()
 	var active any
 	if status.ActiveJob != nil {
-		activeMap := map[string]string{"bookId": status.ActiveJob.BookID}
+		activeMap := map[string]string{"bookId": s.publicBookID(r.Context(), status.ActiveJob.BookID)}
 		if status.ActiveJob.BookID != "" && s.store != nil {
 			if titles, err := s.store.KoboBookDisplayTitleByID(r.Context(), status.ActiveJob.BookID); err == nil {
 				activeMap["bookTitle"] = titles.BookTitle

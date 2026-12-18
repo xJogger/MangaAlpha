@@ -78,12 +78,20 @@ func (s *Server) agentIngestNotify(w http.ResponseWriter, r *http.Request) {
 	if !decodeIngestJSON(w, r, &req) {
 		return
 	}
+	if trimmed := strings.TrimSpace(req.LibraryID); trimmed != "" {
+		if resolved, err := s.store.ResolveLibraryID(r.Context(), trimmed); err == nil {
+			req.LibraryID = resolved
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			s.writeDBError(w, r, err)
+			return
+		}
+	}
 	receipt, err := s.ingest.Notify(r.Context(), req)
 	if err != nil {
 		s.writeIngestError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, receipt)
+	writeJSON(w, http.StatusAccepted, s.publicIngestReceipt(r.Context(), receipt))
 }
 
 func (s *Server) agentIngestLibrary(w http.ResponseWriter, r *http.Request) {
@@ -96,18 +104,37 @@ func (s *Server) agentIngestLibrary(w http.ResponseWriter, r *http.Request) {
 	if !decodeIngestJSON(w, r, &req) {
 		return
 	}
+	ctx := r.Context()
 	pathLibID := strings.TrimSpace(chi.URLParam(r, "libraryID"))
-	if req.LibraryID != "" && strings.TrimSpace(req.LibraryID) != pathLibID {
-		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "body libraryId does not match path libraryID")
-		return
+	resolvedPathLibID := pathLibID
+	if pathLibID != "" {
+		if resolved, err := s.store.ResolveLibraryID(ctx, pathLibID); err == nil {
+			resolvedPathLibID = resolved
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			s.writeDBError(w, r, err)
+			return
+		}
 	}
-	req.LibraryID = pathLibID
-	receipt, err := s.ingest.Notify(r.Context(), req)
+	if bodyLibID := strings.TrimSpace(req.LibraryID); bodyLibID != "" {
+		resolvedBodyLibID := bodyLibID
+		if resolved, err := s.store.ResolveLibraryID(ctx, bodyLibID); err == nil {
+			resolvedBodyLibID = resolved
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if resolvedBodyLibID != resolvedPathLibID {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "body libraryId does not match path libraryID")
+			return
+		}
+	}
+	req.LibraryID = resolvedPathLibID
+	receipt, err := s.ingest.Notify(ctx, req)
 	if err != nil {
 		s.writeIngestError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, receipt)
+	writeJSON(w, http.StatusAccepted, s.publicIngestReceipt(ctx, receipt))
 }
 
 func (s *Server) agentGetIngestStatus(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +150,7 @@ func (s *Server) agentGetIngestStatus(w http.ResponseWriter, r *http.Request) {
 			s.writeIngestError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, entry)
+		writeJSON(w, http.StatusOK, s.publicExternalIngestLog(r.Context(), entry))
 		return
 	}
 	entry, err := s.store.GetExternalIngestLog(r.Context(), ingestID)
@@ -135,7 +162,7 @@ func (s *Server) agentGetIngestStatus(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, entry)
+	writeJSON(w, http.StatusOK, s.publicExternalIngestLog(r.Context(), entry))
 }
 
 func (s *Server) listIngestLogs(w http.ResponseWriter, r *http.Request) {
@@ -146,5 +173,5 @@ func (s *Server) listIngestLogs(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, logs)
+	writeJSON(w, http.StatusOK, s.publicExternalIngestLogs(r.Context(), logs))
 }

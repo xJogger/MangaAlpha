@@ -473,6 +473,15 @@ func (s *Service) syncOfflineTankobonBooks(ctx context.Context, force bool) (int
 	if err := ctx.Err(); err != nil {
 		return updatedBooks, err
 	}
+	if updatedBooks > 0 {
+		// Drain search_fts_dirty synchronously with zero locks held before marking tankobon backfill complete. INVARIANT(§2.8, §2.9)
+		if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+			if s.logger != nil {
+				s.logger.Warn("drain search FTS after tankobon backfill failed", "error", drainErr)
+			}
+			s.store.NotifyBookSearchDirty()
+		}
+	}
 	if !completed {
 		if err := s.markTankobonBackfillComplete(ctx, epoch, signature); err != nil {
 			return updatedBooks, err

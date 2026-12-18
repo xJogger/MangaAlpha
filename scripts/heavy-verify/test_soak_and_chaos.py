@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing, redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -298,6 +300,64 @@ class SoakAndChaosUnitTests(unittest.TestCase):
                     self.assertIn("dm_delay", disk_info["fallbackReason"])
             self.assertIn("[WARN]", err_buf2.getvalue())
 
+    def test_wait_for_health_upgrade_complete_polling_omitted_timeout_and_exit(self) -> None:
+        responses: list[dict[str, object]] = [
+            {"service": "mangaalpha", "status": "ok", "upgrading": True, "upgradePercent": 20},
+            {"service": "mangaalpha", "status": "ok", "upgrading": True, "upgradePercent": 80},
+            {"service": "mangaalpha", "status": "ok", "upgrading": False, "upgradePercent": 100},
+        ]
+        call_idx = [0]
+
+        class _HealthHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                idx = min(call_idx[0], len(responses) - 1)
+                call_idx[0] += 1
+                body = json.dumps(responses[idx]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler) as srv:
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            th.start()
+            origin = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                # 1. Polls through upgrading=True until upgrading=False.
+                ms, payload = sc.wait_for_health_upgrade_complete(origin, timeout=5.0, poll_interval=0.01)
+                self.assertGreaterEqual(ms, 0.0)
+                self.assertIs(payload.get("upgrading"), False)
+                self.assertEqual(call_idx[0], 3)
+
+                # 2. Omitted "upgrading" field is treated as ready (legacy server compatibility).
+                responses[:] = [{"service": "mangaalpha", "status": "ok"}]
+                call_idx[0] = 0
+                _, payload2 = sc.wait_for_health_upgrade_complete(origin, timeout=2.0, poll_interval=0.01)
+                self.assertEqual(payload2, {"service": "mangaalpha", "status": "ok"})
+                self.assertEqual(call_idx[0], 1)
+
+                # 3. Stuck upgrading=True raises RuntimeError after timeout.
+                responses[:] = [{"service": "mangaalpha", "status": "ok", "upgrading": True}]
+                call_idx[0] = 0
+                with self.assertRaises(RuntimeError) as ctx_to:
+                    sc.wait_for_health_upgrade_complete(origin, timeout=0.12, poll_interval=0.02)
+                self.assertIn("upgrade maintenance gate did not finish", str(ctx_to.exception))
+
+                # 4. Premature process exit via check_alive aborts immediately without waiting timeout.
+                def _dead():
+                    raise RuntimeError("server crashed during upgrade")
+
+                with self.assertRaises(RuntimeError) as ctx_dead:
+                    sc.wait_for_health_upgrade_complete(origin, timeout=10.0, poll_interval=0.02, check_alive=_dead)
+                self.assertIn("server crashed during upgrade", str(ctx_dead.exception))
+            finally:
+                srv.shutdown()
+                th.join(timeout=5)
+
 
 class SoakAndChaosSmokeE2ETest(unittest.TestCase):
     def test_smoke_e2e_soak_and_sigkill_zero_drift(self) -> None:
@@ -377,7 +437,73 @@ class SoakAndChaosSmokeE2ETest(unittest.TestCase):
             self.assertGreater(report["audit"]["totalIngestLogs"], 0)
             self.assertEqual(report["audit"]["shelfRevisionBulkMode"], 0)
             self.assertEqual(report["audit"]["seriesBooksCountDrift"], 0)
+            self.assertGreaterEqual(report["bootUpgradeWaitMs"], 0.0)
+            self.assertGreaterEqual(report["chaos"]["restartUpgradeWaitMs"], 0.0)
+            self.assertTrue(report["canaryVerify"]["passed"], report["canaryVerify"])
+            self.assertEqual(report["canaryVerify"]["shortIdV1Ready"], "1")
+            self.assertEqual(report["canaryVerify"]["seriesSortKeysV2"], "1")
+            self.assertEqual(
+                report["canaryVerify"]["emptyShortIdCounts"],
+                {"libraries": 0, "series": 0, "books": 0, "collections": 0, "readlists": 0},
+            )
             self.assertFalse(report["panicDetected"])
+
+            # Verify real SIGKILL mid-UpgradeMaintenanceGate recovery: start on a fresh
+            # legacy fixture, SIGKILL immediately after /health==200, restart, wait for
+            # upgrading==false, and assert zero-drift audit + canaryprep verify PASS.
+            mid_dir = work_tmp / "mid-upgrade-crash"
+            subprocess.run(
+                [
+                    str(perfseed_bin),
+                    "--scale",
+                    "smoke",
+                    "--out-dir",
+                    str(mid_dir),
+                    "--with-legacy-aux-dbs",
+                    "--legacy-bgm-subjects",
+                    "200",
+                    "--legacy-bgm-relations",
+                    "200",
+                    "--legacy-extmeta-rows",
+                    "200",
+                ],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=sc.clean_process_env(),
+            )
+            mid_data = mid_dir / "data"
+
+            canaryprep_bin, canaryprep_tmp = sc.resolve_canaryprep_bin(None, perfseed_bin)
+            srv = sc.ServerHandle(mangaalpha_bin, mid_data, work_tmp / "mid-crash-server.log")
+            try:
+                srv.start(timeout=60.0)
+                srv.kill_sigkill()
+                srv.start(timeout=60.0)
+                _, health_after = srv.wait_for_upgrade_ready(timeout=120.0)
+                self.assertIs(health_after.get("upgrading"), False)
+                converged, _, verify_live = sc.wait_for_canaryprep_upgrades(canaryprep_bin, mid_data, timeout=120.0)
+                self.assertTrue(converged, verify_live)
+                srv.stop_graceful(timeout=30.0)
+                mid_verify_rc, mid_verify = sc.run_canaryprep_verify(canaryprep_bin, mid_data, expect_upgraded=True)
+                self.assertEqual(mid_verify_rc, 0, mid_verify)
+                self.assertTrue(mid_verify.get("passed"), mid_verify)
+                self.assertEqual(mid_verify.get("shortIdV1Ready"), "1")
+                self.assertEqual(mid_verify.get("seriesSortKeysV2"), "1")
+                self.assertEqual(
+                    mid_verify.get("emptyShortIdCounts"),
+                    {"libraries": 0, "series": 0, "books": 0, "collections": 0, "readlists": 0},
+                )
+            finally:
+                srv.stop_graceful(timeout=15.0)
+                if canaryprep_tmp is not None:
+                    shutil.rmtree(canaryprep_tmp, ignore_errors=True)
+
+            mid_audit = sc.audit_sqlite_invariants(mid_data / sc.DATABASE_NAME)
+            self.assertTrue(mid_audit["passed"], mid_audit)
+            self.assertEqual(mid_audit["shelfRevisionBulkMode"], 0)
+            self.assertEqual(mid_audit["seriesBooksCountDrift"], 0)
         finally:
             shutil.rmtree(work_tmp, ignore_errors=True)
             shutil.rmtree(out_tmp, ignore_errors=True)

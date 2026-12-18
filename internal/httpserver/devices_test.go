@@ -157,7 +157,15 @@ func TestEinkRoutesAndAccess(t *testing.T) {
 	f.request(t, "empty", "GET", "/eink/libraries/visible", "", 404)
 	f.request(t, "owner", "GET", "/eink/series/hidden-series", "", 404)
 	f.request(t, "reader", "GET", "/eink/series/visible-series", "", 200)
-	for _, target := range []string{"/eink", "/eink/", path, "/eink/libraries", "/eink/collections", "/eink/readlists", "/eink/history"} {
+	visiblePubID, err := f.store.PublicLibraryID(t.Context(), "visible")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonPath := "/eink/libraries/" + visiblePubID + "?search=title"
+	if redir := f.request(t, "reader", "GET", path, "", 307); redir.Header().Get("Location") != canonPath {
+		t.Fatalf("legacy eink library redirect = %q, want %q", redir.Header().Get("Location"), canonPath)
+	}
+	for _, target := range []string{"/eink", "/eink/", canonPath, "/eink/libraries", "/eink/collections", "/eink/readlists", "/eink/history"} {
 		result := f.request(t, "reader", "GET", target, "", 200)
 		if !strings.Contains(result.Body.String(), `id="grid"`) {
 			t.Fatalf("missing e-ink shell at %s", target)

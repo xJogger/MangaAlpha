@@ -457,11 +457,11 @@ def book_launch(page, series, book):
     modal = page.get_by_role("dialog")
     expect(modal).to_contain_text("网页阅读器未做电纸书适配，推荐安装官方 Android 客户端")
     open_reader = modal.get_by_role("link", name="继续打开网页阅读器")
-    expect(open_reader).to_have_attribute("href", f"/reader/book/{book}?page=2")
+    expect(open_reader).to_have_attribute("href", f"/reader/series/{series}/book/{book}?page=2")
     modal.get_by_role("button", name="取消").click()
     expect(modal).to_be_hidden()
     page.evaluate("window.MangaAlphaAndroid = {}")
-    reader_url = re.compile(rf"/reader/book/{re.escape(book)}\?page=2$")
+    reader_url = re.compile(rf"/reader/series/{re.escape(series)}/book/{re.escape(book)}\?page=2$")
     page.route(reader_url, lambda route: route.fulfill(body="Reader launch intercepted"))
     with page.expect_request(reader_url):
         link.click()

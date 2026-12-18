@@ -108,9 +108,12 @@ func TestHealthServiceMarker(t *testing.T) {
 	handler := New(nil, nil, nil, nil, nil, nil, nil, nil, RuntimeInfo{}, nil).Handler()
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/health", nil))
-	var health map[string]string
+	var health map[string]any
 	err := json.Unmarshal(resp.Body.Bytes(), &health)
-	if resp.Code != http.StatusOK || err != nil || len(health) != 2 || health["status"] != "ok" || health["service"] != "mangaalpha" {
+	if resp.Code != http.StatusOK || err != nil || health["status"] != "ok" || health["service"] != "mangaalpha" || health["upgrading"] != false {
 		t.Fatalf("health status = %d, body = %q, JSON error = %v", resp.Code, resp.Body.String(), err)
+	}
+	if _, hasVer := health["version"]; hasVer {
+		t.Fatalf("health leaked version field: %q", resp.Body.String())
 	}
 }

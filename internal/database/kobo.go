@@ -10,6 +10,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 const (
@@ -65,7 +67,7 @@ func (s *Store) CreateKoboDevice(ctx context.Context, name, tokenHash, tokenPrev
 	now := time.Now().Unix()
 	return scanKoboDevice(s.db.QueryRowContext(ctx, `INSERT INTO kobo_devices
 (id,user_id,name,token_hash,token_preview,id_format_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)
-RETURNING `+koboDeviceColumns, newOrganizationID("kobo_"), UserIDFromContext(ctx), name, tokenHash, tokenPreview, KoboDeviceFormatVersionV2, now, now))
+RETURNING `+koboDeviceColumns, "kobo_"+id.NewTSID(), UserIDFromContext(ctx), name, tokenHash, tokenPreview, KoboDeviceFormatVersionV2, now, now))
 }
 
 func (s *Store) ListKoboDevices(ctx context.Context) ([]KoboDevice, error) {
@@ -177,7 +179,7 @@ func scanKoboUpload(row koboScanner) (u KoboUpload, err error) {
 
 func (s *Store) CreateKoboUpload(ctx context.Context, u KoboUpload) (KoboUpload, error) {
 	if u.ID == "" {
-		u.ID = newOrganizationID("upload_")
+		u.ID = id.NewTSID()
 	}
 	userID := UserIDFromContext(ctx)
 	now := time.Now().Unix()
@@ -273,16 +275,22 @@ type KoboItemAlias struct {
 	ItemID   string
 }
 
-// KoboAliasID returns a deterministic, FAT32-safe 32-character lowercase hex ID
-// with no colons so Kobo devices can store `.kobo/kepub/<aliasID>` safely.
+// KoboAliasID returns a deterministic, FAT32-safe ID with no colons so Kobo
+// devices can store `.kobo/kepub/<aliasID>` safely. Canonical 13-character
+// uppercase TSIDs are returned verbatim (0 rows in kobo_item_aliases); legacy
+// IDs continue using their deterministic 32-character lowercase hex hash. INVARIANT(§5.4)
 func KoboAliasID(itemType, itemID string) string {
+	if id.IsCanonicalTSID(itemID) {
+		return itemID
+	}
 	sum := sha256.Sum256([]byte("kobo-v2:" + itemType + ":" + itemID))
 	return hex.EncodeToString(sum[:16])
 }
 
 // EnsureKoboItemAliases lazily registers deterministic short alias IDs for the
-// given items without scanning the catalog upfront. Existing aliases are kept
-// intact and never cleared on device sync point resets. INVARIANT(§5.4)
+// given legacy items without scanning the catalog upfront. Canonical 13-char
+// TSIDs are skipped (0 rows written). Existing aliases are kept intact and
+// never cleared on device sync point resets. INVARIANT(§5.4)
 func (s *Store) EnsureKoboItemAliases(ctx context.Context, items []KoboItemAlias) error {
 	if len(items) == 0 {
 		return nil
@@ -291,6 +299,9 @@ func (s *Store) EnsureKoboItemAliases(ctx context.Context, items []KoboItemAlias
 	normalized := make([]KoboItemAlias, 0, len(items))
 	for _, item := range items {
 		if (item.ItemType != "comic" && item.ItemType != "upload") || item.ItemID == "" {
+			continue
+		}
+		if id.IsCanonicalTSID(item.ItemID) {
 			continue
 		}
 		alias := item.AliasID
@@ -620,7 +631,7 @@ WHERE r.user_id=? AND r.kobo_sync=1`
 )`
 	}
 	query += `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
 b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,COALESCE(z.page_count,0),
 b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM opted_books o JOIN books b ON b.id=o.id
@@ -920,6 +931,17 @@ SELECT b.id, b.library_id,
        EXISTS(SELECT 1 FROM union_layers ul WHERE ul.member_library_id=b.library_id)
 FROM books b
 WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
+	if errors.Is(err, sql.ErrNoRows) {
+		if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "books", "idx_books_short_id", rawBookID); rErr == nil && resolved != rawBookID {
+			rawBookID = resolved
+			err = s.db.QueryRowContext(ctx, `
+SELECT b.id, b.library_id,
+       COALESCE((SELECT sm.is_nsfw FROM series_metadata sm WHERE sm.series_id=b.series_id), 0),
+       EXISTS(SELECT 1 FROM union_layers ul WHERE ul.member_library_id=b.library_id)
+FROM books b
+WHERE b.id=?`, rawBookID).Scan(&targetBookID, &targetLibID, &isNSFW, &isMember)
+		}
+	}
 	if err != nil {
 		return "", err
 	}

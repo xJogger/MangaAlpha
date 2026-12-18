@@ -32,6 +32,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
+	internalid "github.com/xJogger/fake-komga-115/internal/id"
 	"github.com/xJogger/fake-komga-115/internal/kobo"
 )
 
@@ -681,6 +682,23 @@ func (s *Server) koboLookupToken(ctx context.Context, deviceID, id string) (kobo
 	if id == "" {
 		return koboItem{}, sql.ErrNoRows
 	}
+	// Canonical 13-char TSID comics and uploads skip kobo_item_aliases; probe
+	// comic primary key first, then upload primary key. INVARIANT(§5.4)
+	if norm, ok := internalid.NormalizeIncomingTSID(id); ok {
+		if item, err := s.lookupKoboComicItem(ctx, norm); err == nil {
+			return item, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return koboItem{}, err
+		}
+		if item, err := s.lookupKoboUploadItem(ctx, deviceID, norm); err == nil {
+			return item, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return koboItem{}, err
+		}
+		if norm == id {
+			return koboItem{}, sql.ErrNoRows
+		}
+	}
 	if itemType, itemID, found, err := s.store.LookupKoboItemAlias(ctx, id); err != nil {
 		return koboItem{}, err
 	} else if found {
@@ -739,6 +757,23 @@ func (s *Server) koboResolveDeletableToken(ctx context.Context, deviceID, id str
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return database.KoboDismissedItemRef{}, sql.ErrNoRows
+	}
+	// Canonical 13-char TSID comics and uploads skip kobo_item_aliases; resolve
+	// comic (preserving §5.11 hidden/NSFW/union protections) then upload. INVARIANT(§5.4)
+	if norm, ok := internalid.NormalizeIncomingTSID(id); ok {
+		if targetBookID, err := s.store.ResolveKoboDeletableComic(ctx, deviceID, norm); err == nil {
+			return database.KoboDismissedItemRef{ItemType: "comic", ItemID: targetBookID}, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return database.KoboDismissedItemRef{}, err
+		}
+		if item, err := s.lookupKoboUploadItem(ctx, deviceID, norm); err == nil {
+			return database.KoboDismissedItemRef{ItemType: "upload", ItemID: item.rawID()}, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return database.KoboDismissedItemRef{}, err
+		}
+		if norm == id {
+			return database.KoboDismissedItemRef{}, sql.ErrNoRows
+		}
 	}
 	if itemType, itemID, found, err := s.store.LookupKoboItemAlias(ctx, id); err != nil {
 		return database.KoboDismissedItemRef{}, err

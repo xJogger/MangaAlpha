@@ -46,6 +46,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/scanner"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 	"github.com/xJogger/fake-komga-115/internal/updater"
+	"github.com/xJogger/fake-komga-115/internal/upgrade"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
 
@@ -97,6 +98,7 @@ type Server struct {
 	clientConnNewWindows map[string]clientConnWindow
 	fsWatch              *fswatch.Manager
 	cd2Watch             *cd2watch.Subscriber
+	upgradeGate          *upgrade.Gate
 }
 
 var (
@@ -214,6 +216,11 @@ func (s *Server) WithKobo(service *kobo.Service) *Server {
 	return s
 }
 
+func (s *Server) WithUpgradeGate(gate *upgrade.Gate) *Server {
+	s.upgradeGate = gate
+	return s
+}
+
 func (s *Server) WithPortSwitcher(fn func(ctx context.Context, newPort int) error) *Server {
 	s.runtimeMu.Lock()
 	s.onPortChange = fn
@@ -327,11 +334,13 @@ func (s *Server) routes() chi.Router {
 	r.Use(defaultAPICacheControlMiddleware)
 	r.Use(staleServiceWorkerMiddleware)
 	r.Use(gzipMiddleware)
+	r.Use(s.upgradeMaintenanceMiddleware)
 	r.Use(s.authMiddleware)
 
-	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "mangaalpha"})
-	})
+	r.Get("/health", s.serveHealth)
+	r.Head("/health", s.serveHealth)
+	r.Get("/api/maintenance/status", s.serveHealth)
+	r.Head("/api/maintenance/status", s.serveHealth)
 	r.Get("/favicon.ico", s.serveFavicon)
 	r.Head("/favicon.ico", s.serveFavicon)
 
@@ -424,9 +433,26 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveLibraryPageOrSPA(w http.ResponseWriter, r *http.Request) {
-	libraryID := chi.URLParam(r, "libraryID")
-	if !s.store.IsLibraryAccessible(r.Context(), libraryID) {
+	rawID := chi.URLParam(r, "libraryID")
+	lib, err := s.store.LibraryBasic(r.Context(), rawID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s.renderNotFound(w)
+			return
+		}
+		s.renderWebError(w, err)
+		return
+	}
+	if !s.store.IsLibraryAccessible(r.Context(), lib.ID) {
 		s.renderNotFound(w)
+		return
+	}
+	if pub := lib.PublicID(); pub != "" && pub != rawID {
+		target := "/libraries/" + pub
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 		return
 	}
 	s.serveSPA(w, r)
@@ -452,8 +478,9 @@ func AppIconPNG() []byte {
 }
 
 func (s *Server) serveCollectionPageOrSPA(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "collectionID")
-	if _, err := s.store.CollectionByID(r.Context(), id); err != nil {
+	rawID := chi.URLParam(r, "collectionID")
+	col, err := s.store.CollectionByID(r.Context(), rawID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.renderNotFound(w)
 			return
@@ -461,17 +488,34 @@ func (s *Server) serveCollectionPageOrSPA(w http.ResponseWriter, r *http.Request
 		s.renderWebError(w, err)
 		return
 	}
+	if pub := col.PublicID(); pub != "" && pub != rawID {
+		target := "/collections/" + pub
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+		return
+	}
 	s.serveSPA(w, r)
 }
 
 func (s *Server) serveReadListPageOrSPA(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "readListID")
-	if _, err := s.store.ReadListByID(r.Context(), id); err != nil {
+	rawID := chi.URLParam(r, "readListID")
+	rl, err := s.store.ReadListByID(r.Context(), rawID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			s.renderNotFound(w)
 			return
 		}
 		s.renderWebError(w, err)
+		return
+	}
+	if pub := rl.PublicID(); pub != "" && pub != rawID {
+		target := "/readlists/" + pub
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 		return
 	}
 	s.serveSPA(w, r)
@@ -488,8 +532,8 @@ func (s *Server) serveSeriesPageOrSPA(w http.ResponseWriter, r *http.Request) {
 		s.renderWebError(w, err)
 		return
 	}
-	if series.ID != seriesID {
-		target := "/series/" + series.ID
+	if pub := series.PublicID(); pub != "" && pub != seriesID {
+		target := "/series/" + pub
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}
@@ -510,8 +554,8 @@ func (s *Server) serveBookPageOrSPA(w http.ResponseWriter, r *http.Request) {
 		s.renderWebError(w, err)
 		return
 	}
-	if book.ID != bookID {
-		target := "/books/" + book.ID
+	if pub := book.PublicID(); pub != "" && pub != bookID {
+		target := "/books/" + pub
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}
@@ -816,7 +860,8 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 			s.renderWebError(w, err)
 			return
 		}
-		target := "/reader/series/" + book.SeriesID + "/book/" + book.ID
+		seriesPub := s.publicSeriesID(r.Context(), book.SeriesID)
+		target := "/reader/series/" + seriesPub + "/book/" + book.PublicID()
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}
@@ -841,6 +886,7 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 			s.renderWebError(w, err)
 			return
 		}
+		seriesPub := series.PublicID()
 		if len(parts) >= 3 && parts[1] == "book" && parts[2] != "" {
 			book, err := s.store.BookByID(r.Context(), parts[2])
 			if err != nil {
@@ -855,16 +901,17 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 				s.renderNotFound(w)
 				return
 			}
-			if series.ID != seriesID || book.ID != parts[2] {
-				target := "/reader/series/" + series.ID + "/book/" + book.ID
+			bookPub := book.PublicID()
+			if seriesPub != seriesID || bookPub != parts[2] {
+				target := "/reader/series/" + seriesPub + "/book/" + bookPub
 				if r.URL.RawQuery != "" {
 					target += "?" + r.URL.RawQuery
 				}
 				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 				return
 			}
-		} else if series.ID != seriesID {
-			target := "/reader/series/" + series.ID
+		} else if seriesPub != seriesID {
+			target := "/reader/series/" + seriesPub
 			if r.URL.RawQuery != "" {
 				target += "?" + r.URL.RawQuery
 			}
@@ -1345,6 +1392,14 @@ func (s *Server) writeDBErrorMessage(w http.ResponseWriter, r *http.Request, err
 		writeError(w, http.StatusGatewayTimeout, "REQUEST_TIMEOUT", "request timed out")
 		return
 	}
+	if errors.Is(err, database.ErrSearchIndexUnavailable) {
+		if s.logger != nil {
+			s.logger.Warn("search index temporarily unavailable", "method", method, "path", urlPath, "error", err)
+		}
+		w.Header().Set("Retry-After", "2")
+		writeError(w, http.StatusServiceUnavailable, "SEARCH_INDEX_UNAVAILABLE", "Search index is rebuilding; please retry shortly.")
+		return
+	}
 	sqliteCode := database.SQLiteErrorCode(err)
 	if s.logger != nil {
 		s.logger.Error("database error", "method", method, "path", urlPath, "error", err, "sqlite_code", sqliteCode)
@@ -1408,15 +1463,18 @@ func (s *Server) archiveError(w http.ResponseWriter, err error) {
 	s.archiveErrorForBook(w, "", err)
 }
 
-func (s *Server) archiveErrorForBook(w http.ResponseWriter, bookID string, err error) {
+// archiveErrorForBook writes an archive-reading error response. Callers must
+// pass book.PublicID() (never the legacy internal primary key) so EPUB error
+// fileDownloadUrl payloads never leak legacy internal book IDs. INVARIANT(§2.8)
+func (s *Server) archiveErrorForBook(w http.ResponseWriter, publicBookID string, err error) {
 	writeEPUBError := func(code, message string) {
 		payload := map[string]string{
 			"error":   code,
 			"code":    code,
 			"message": message,
 		}
-		if bookID != "" {
-			payload["fileDownloadUrl"] = bookFileDownloadURL(bookID)
+		if publicBookID != "" {
+			payload["fileDownloadUrl"] = bookFileDownloadURL(publicBookID)
 		}
 		writeJSON(w, http.StatusUnprocessableEntity, payload)
 	}

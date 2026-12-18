@@ -32,7 +32,7 @@ VALUES ('reader','work-book-b','work',0,3,'2026-06-11T00:00:00Z'),
 			ctx := WithUserScope(t.Context(), scope)
 			q := BookQuery{SeriesID: "work", LibraryIDs: []string{"visible"}, Size: 1}
 			source := bookPageSource(q.SeriesID)
-			where, args, empty := buildBookFilters(q, []string{"visible"}, !showNSFW, scope.UserID, false, false)
+			where, args, empty := buildBookFilters(q, []string{"visible"}, !showNSFW, scope.UserID)
 			if empty {
 				t.Fatal("book filters are empty")
 			}

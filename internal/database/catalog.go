@@ -80,11 +80,47 @@ func (n *FilterNode) needsSeriesFTS() bool {
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(n.Field)) {
-	case "publisher", "author", "tag", "genre":
-		return true
+	case "publisher":
+		val := strings.TrimSpace(n.Value)
+		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
+	case "tag", "genre":
+		if strings.EqualFold(strings.TrimSpace(n.Op), "isnot") {
+			return false
+		}
+		val := strings.TrimSpace(n.Value)
+		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
+	case "author":
+		if strings.TrimSpace(n.Role) != "" {
+			return false
+		}
+		val := strings.TrimSpace(n.Value)
+		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
 	default:
 		return false
 	}
+}
+
+func seriesQueryNeedsFTS(q SeriesQuery) bool {
+	if sNeed, _ := searchExprNeedsFTS(q.Search); sNeed {
+		return true
+	}
+	return taxonomyValuesNeedSeriesFTS(q.Publishers) ||
+		taxonomyValuesNeedSeriesFTS(q.Authors) ||
+		taxonomyValuesNeedSeriesFTS(q.Tags) ||
+		taxonomyValuesNeedSeriesFTS(q.Genres) ||
+		anyTaxonomyValueNeedsSeriesFTS(q.IncludeAllTags) ||
+		anyTaxonomyValueNeedsSeriesFTS(q.IncludeAllGenres) ||
+		q.Filter.needsSeriesFTS()
+}
+
+func bookQueryNeedsFTS(q BookQuery) (needSeries, needBooks bool) {
+	needSeries, needBooks = searchExprNeedsFTS(q.Search)
+	if !needSeries {
+		needSeries = taxonomyValuesNeedSeriesFTS(q.Tags) ||
+			taxonomyValuesNeedSeriesFTS(q.Authors) ||
+			q.Filter.needsSeriesFTS()
+	}
+	return needSeries, needBooks
 }
 
 func normalizeCatalogSort(sortValue string) string {
@@ -111,28 +147,32 @@ func normalizeCatalogSort(sortValue string) string {
 }
 
 type SeriesQuery struct {
-	Search        string
-	LibraryIDs    []string
-	CollectionIDs []string
-	ReadStatus    []string
-	Statuses      []string
-	Genres        []string
-	Tags          []string
-	Publishers    []string
-	Authors       []string
-	Languages     []string
-	ScrapeStatus  string
-	IncludeHidden bool
-	GroupBangumi  bool
-	NSFWMode      string // "" = follow ShowNSFW(ctx), "all" = both, "only" = nsfw only, "exclude" = non-nsfw only
-	OneShot       *bool
-	Filter        *FilterNode
-	Empty         bool
-	Page          int
-	Size          int
-	Unpaged       bool
-	Sort          string
-	Sorts         []string
+	Search           string
+	LibraryIDs       []string
+	CollectionIDs    []string
+	ReadStatus       []string
+	Statuses         []string
+	Genres           []string
+	Tags             []string
+	IncludeAllGenres []string // multi-select genre AND intersection
+	IncludeAllTags   []string // multi-select tag AND intersection (series_tags + series_book_tags)
+	ExcludeGenres    []string // multi-select genre AND NOT exclusion
+	ExcludeTags      []string // multi-select tag AND NOT exclusion (series_tags + series_book_tags)
+	Publishers       []string
+	Authors          []string
+	Languages        []string
+	ScrapeStatus     string
+	IncludeHidden    bool
+	GroupBangumi     bool
+	NSFWMode         string // "" = follow ShowNSFW(ctx), "all" = both, "only" = nsfw only, "exclude" = non-nsfw only
+	OneShot          *bool
+	Filter           *FilterNode
+	Empty            bool
+	Page             int
+	Size             int
+	Unpaged          bool
+	Sort             string
+	Sorts            []string
 }
 
 type BookQuery struct {
@@ -162,24 +202,116 @@ func (s *Store) largeUnpagedThreshold() int64 {
 	return defaultLargeUnpagedBooksThreshold
 }
 
+// ClampSeriesPageSize normalizes series, author, and on-deck page sizes:
+// non-positive values default to 20; values above 500 clamp to 500 so HTTP
+// makePage and SQLite LIMIT share the exact same effective page size.
+func ClampSeriesPageSize(size int) int {
+	if size <= 0 {
+		return 20
+	}
+	if size > 500 {
+		return 500
+	}
+	return size
+}
+
+// ClampBookPageSize normalizes book page sizes:
+// non-positive values default to 20; values above 1000 clamp to 1000.
+func ClampBookPageSize(size int) int {
+	if size <= 0 {
+		return 20
+	}
+	if size > 1000 {
+		return 1000
+	}
+	return size
+}
+
+// ClampCollectionPageSize normalizes collection and readlist page sizes:
+// non-positive values default to 20; values above 500 clamp to 500.
+func ClampCollectionPageSize(size int) int {
+	if size <= 0 {
+		return 20
+	}
+	if size > 500 {
+		return 500
+	}
+	return size
+}
+
 func (q SeriesQuery) normalizedPage() SeriesQuery {
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if q.Size <= 0 || q.Size > 500 {
-		q.Size = 20
-	}
+	q.Size = ClampSeriesPageSize(q.Size)
 	return q
 }
 
+func clampedPageOffset(page, size int) int {
+	if page <= 0 || size <= 0 {
+		return 0
+	}
+	if page > math.MaxInt/size {
+		return math.MaxInt
+	}
+	return page * size
+}
+
 func (q SeriesQuery) offset() int {
-	return min(q.Page, math.MaxInt/q.Size) * q.Size
+	return clampedPageOffset(q.Page, q.Size)
 }
 
 func (q SeriesQuery) hasSeriesFilters() bool {
 	return strings.TrimSpace(q.Search) != "" || strings.TrimSpace(q.ScrapeStatus) != "" ||
-		q.OneShot != nil || q.Filter != nil || len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+
-		len(q.Statuses)+len(q.Publishers)+len(q.Authors)+len(q.Languages) != 0
+		strings.TrimSpace(q.NSFWMode) != "" ||
+		q.OneShot != nil || q.Filter != nil ||
+		len(q.CollectionIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Genres)+
+			len(q.IncludeAllTags)+len(q.IncludeAllGenres)+len(q.ExcludeTags)+len(q.ExcludeGenres)+
+			len(q.Statuses)+len(q.Publishers)+len(q.Authors)+len(q.Languages) != 0
+}
+
+type resolvedNSFWPolicy struct {
+	mode        string // "all", "only", or "exclude"
+	emptyResult bool   // fail-closed or logically contradictory -> return empty immediately
+}
+
+func (s *Store) resolveSeriesNSFWPolicy(ctx context.Context, rawMode string, includeHidden bool, excludeTags, excludeGenres []string) resolvedNSFWPolicy {
+	showNSFW := s.ShowNSFW(ctx)
+	_, scoped := UserScopeFromContext(ctx)
+
+	var mode string
+	switch strings.ToLower(strings.TrimSpace(rawMode)) {
+	case "":
+		if showNSFW {
+			mode = "all"
+		} else {
+			mode = "exclude"
+		}
+	case "only", "true":
+		mode = "only"
+	case "all":
+		mode = "all"
+	default:
+		mode = "exclude"
+	}
+
+	// Database-layer defense-in-depth fail-closed NSFW boundary for scoped user queries. INVARIANT(§1.3)
+	if scoped && !includeHidden && !showNSFW {
+		if mode == "only" {
+			return resolvedNSFWPolicy{mode: "exclude", emptyResult: true}
+		}
+		mode = "exclude"
+	}
+
+	// Excluding tag/genre "nsfw" forces full NSFW exclusion and contradicts nsfw=only. INVARIANT(§1.3)
+	if hasExcludeNSFWToken(excludeTags) || hasExcludeNSFWToken(excludeGenres) {
+		if mode == "only" {
+			return resolvedNSFWPolicy{mode: "exclude", emptyResult: true}
+		}
+		mode = "exclude"
+	}
+
+	return resolvedNSFWPolicy{mode: mode}
 }
 
 func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
@@ -194,20 +326,13 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 	if q.Empty {
 		return nil, 0, nil
 	}
+	hasFilters := q.hasSeriesFilters()
 	showNSFW := s.ShowNSFW(ctx)
-	switch strings.ToLower(strings.TrimSpace(q.NSFWMode)) {
-	case "":
-		q.NSFWMode = "exclude"
-		if showNSFW {
-			q.NSFWMode = "all"
-		}
-	case "only", "true":
-		q.NSFWMode = "only"
-	case "all":
-		q.NSFWMode = "all"
-	default:
-		q.NSFWMode = "exclude"
+	nsfwPolicy := s.resolveSeriesNSFWPolicy(ctx, q.NSFWMode, q.IncludeHidden, q.ExcludeTags, q.ExcludeGenres)
+	if nsfwPolicy.emptyResult {
+		return []Series{}, 0, nil
 	}
+	q.NSFWMode = nsfwPolicy.mode
 	var enabledLibs []string
 	if !q.IncludeHidden {
 		var err error
@@ -219,10 +344,12 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 			return []Series{}, 0, nil
 		}
 	}
-	needSeriesFTS := strings.TrimSpace(q.Search) != "" ||
-		len(q.Publishers)+len(q.Authors)+len(q.Tags)+len(q.Genres) > 0 ||
-		q.Filter.needsSeriesFTS()
-	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
+	needSeriesFTS := seriesQueryNeedsFTS(q)
+	if needSeriesFTS {
+		if err := s.requireSearchFTSFresh(ctx, "s"); err != nil {
+			return nil, 0, err
+		}
+	}
 
 	userID := UserIDFromContext(ctx)
 	filterQ := q
@@ -233,14 +360,14 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 		if !q.IncludeHidden {
 			searchLibs, _ = intersectLibraryIDs(q.LibraryIDs, enabledLibs)
 		}
-		if candSQL, candArgs, ok := buildSeriesSearchCandidateSQL(q.Search, searchLibs, seriesFTSReady); ok {
+		if candSQL, candArgs, ok := buildSeriesSearchCandidateSQL(q.Search, searchLibs); ok {
 			source = " FROM (" + candSQL + ") _drv CROSS JOIN series s ON s.id=_drv.series_id"
 			sourceArgs = candArgs
 			filterQ.Search = ""
 		}
 	}
 	if source == " FROM series s" {
-		if drvSQL, drvArgs, drvKind := selectiveSeriesDriver(q, userID, seriesFTSReady); drvSQL != "" {
+		if drvSQL, drvArgs, drvKind := selectiveSeriesDriver(q, userID); drvSQL != "" {
 			source = " FROM (" + drvSQL + ") _drv CROSS JOIN series s ON s.id=_drv.series_id"
 			sourceArgs = drvArgs
 			// Avoid testing driver membership again inside WHERE.
@@ -255,10 +382,22 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 				filterQ.Tags = nil
 			case "genre":
 				filterQ.Genres = nil
+			case "tag_all":
+				if cleaned := cleanFoldedDistinctValues(filterQ.IncludeAllTags); len(cleaned) > 1 {
+					filterQ.IncludeAllTags = cleaned[1:]
+				} else {
+					filterQ.IncludeAllTags = nil
+				}
+			case "genre_all":
+				if cleaned := cleanFoldedDistinctValues(filterQ.IncludeAllGenres); len(cleaned) > 1 {
+					filterQ.IncludeAllGenres = cleaned[1:]
+				} else {
+					filterQ.IncludeAllGenres = nil
+				}
 			}
 		}
 	}
-	where, args, empty := buildSeriesFilters(filterQ, enabledLibs, userID, seriesFTSReady)
+	where, args, empty := buildSeriesFilters(filterQ, enabledLibs, userID)
 	if empty {
 		return []Series{}, 0, nil
 	}
@@ -336,7 +475,7 @@ func (s *Store) querySeriesPage(ctx context.Context, q SeriesQuery) ([]Series, i
 		counted = "grouped"
 		pageFrom, pageWhere = groupedSeriesFrom, ""
 		queryArgs = filterArgs
-	case q.hasSeriesFilters():
+	case hasFilters:
 		// All drivers yield ID sets, and the join to series is one-to-one.
 		prefix = "WITH _cand(series_id) AS MATERIALIZED (SELECT s.id" + source + where + ")"
 		counted = "_cand"
@@ -408,13 +547,23 @@ SELECT 1 FROM libraries l WHERE l.id=? AND l.enabled=1
 	}
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
+		if needSeriesFTS {
+			return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+		}
 		return nil, 0, err
 	}
 	defer rows.Close()
 	if counted != "" {
-		return scanSeriesRowsWithTotal(rows)
+		items, cnt, err := scanSeriesRowsWithTotal(rows)
+		if err != nil && needSeriesFTS {
+			return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+		}
+		return items, cnt, err
 	}
 	items, err := scanSeriesRows(rows)
+	if err != nil && needSeriesFTS {
+		return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+	}
 	return items, total, err
 }
 
@@ -424,7 +573,7 @@ func (s *Store) seriesCountQuery(ctx context.Context, query string, args []any) 
 	return count, err
 }
 
-const seriesRowColumns = "s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count"
+const seriesRowColumns = "s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count"
 const groupedSeriesFrom = " FROM grouped CROSS JOIN series s ON s.id=grouped.id"
 
 func groupedSeriesSQL(source, where, sortValue, primary string) (string, string) {
@@ -465,7 +614,7 @@ func (s *Store) queryGroupedShelfIDs(ctx context.Context, q SeriesQuery) ([]stri
 	if err != nil || len(libraries) == 0 {
 		return nil, err
 	}
-	where, args, empty := buildSeriesFilters(q, libraries, UserIDFromContext(ctx), false)
+	where, args, empty := buildSeriesFilters(q, libraries, UserIDFromContext(ctx))
 	if empty {
 		return nil, nil
 	}
@@ -494,7 +643,7 @@ func (s *Store) queryGroupedShelfIDs(ctx context.Context, q SeriesQuery) ([]stri
 	return slices.Clip(ids), rows.Err()
 }
 
-func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, []any, string) {
+func selectiveSeriesDriver(q SeriesQuery, userID string) (string, []any, string) {
 	if len(q.CollectionIDs) > 0 {
 		ids := cleanStringSliceCaseSensitive(q.CollectionIDs)
 		args := make([]any, 0, 1+len(ids))
@@ -505,51 +654,69 @@ func selectiveSeriesDriver(q SeriesQuery, userID string, useFTS bool) (string, [
 		return `SELECT DISTINCT cs.series_id FROM collection_series cs JOIN collections c ON c.id=cs.collection_id WHERE c.user_id=? AND cs.collection_id IN ` + Placeholders(len(ids)), args, "collection"
 	}
 	if len(q.Publishers) > 0 {
-		sql, args := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", q.Publishers, useFTS)
+		sql, args := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", q.Publishers)
 		return sql, args, "publisher"
 	}
 	if len(q.Authors) > 0 {
-		sql, args := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors, useFTS)
+		sql, args := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors)
 		return sql, args, "author"
 	}
 	if len(q.Tags) > 0 {
-		sql, args := buildSeriesTagFilter(q.Tags, useFTS)
+		sql, args := buildSeriesTagFilter(q.Tags)
 		return sql, args, "tag"
 	}
 	if len(q.Genres) > 0 {
-		sql, args := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", q.Genres, useFTS)
+		sql, args := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", q.Genres)
 		return sql, args, "genre"
+	}
+	if includeTags := cleanFoldedDistinctValues(q.IncludeAllTags); len(includeTags) > 0 {
+		sql, args := buildSeriesTagFilter([]string{includeTags[0]})
+		return sql, args, "tag_all"
+	}
+	if includeGenres := cleanFoldedDistinctValues(q.IncludeAllGenres); len(includeGenres) > 0 {
+		sql, args := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", []string{includeGenres[0]})
+		return sql, args, "genre_all"
 	}
 	return "", nil, ""
 }
 
-func buildSeriesTagFilter(tags []string, useFTS bool) (string, []any) {
+func buildSeriesTagFilter(tags []string) (string, []any) {
 	cleaned := cleanStringSlice(tags)
 	if len(cleaned) == 0 {
 		return "", nil
 	}
-	folded, phrases := foldedTaxonomyValues(cleaned)
-	if len(folded) == 0 {
-		return `SELECT id AS series_id FROM series WHERE 0`, nil
+	buckets := splitTaxonomyValues(cleaned)
+	if len(buckets.ftsRaw) == 0 && len(buckets.symbolRaw) == 0 {
+		return `SELECT NULL AS series_id WHERE 0`, nil
 	}
-	if useFTS && len(phrases) > 0 {
+	var (
+		parts []string
+		args  []any
+	)
+	if len(buckets.ftsPhrases) > 0 {
 		// Probe both exact indexes before folding any stored tags. This also
 		// skips folding when the exact match is in the aggregated book tags.
-		match, args := exactFoldedTaxonomyMatch(cleaned, folded,
+		match, ftsArgs := exactFoldedTaxonomyMatch(buckets.ftsRaw, buckets.ftsFolded,
 			"SELECT 1 FROM series_tags st WHERE st.series_id=sf.id AND st.tag",
 			"SELECT 1 FROM series_book_tags sbt WHERE sbt.series_id=sf.id AND sbt.tag")
-		return seriesTaxonomyFTSSQL + match, append([]any{"tags_fts : (" + strings.Join(phrases, " OR ") + ")"}, args...)
+		parts = append(parts, seriesTaxonomyFTSSQL+match)
+		args = append(args, "tags_fts : ("+strings.Join(buckets.ftsPhrases, " OR ")+")")
+		args = append(args, ftsArgs...)
 	}
-	ph := Placeholders(len(cleaned))
-	args := make([]any, 0, 2*len(cleaned))
-	for range 2 {
-		for _, v := range cleaned {
-			args = append(args, v)
+	if len(buckets.symbolRaw) > 0 {
+		// Pure-symbol tags (e.g. "★", "!!") have no FTS5 tokens;
+		// use the COLLATE NOCASE covering B-Tree index exact IN point lookup.
+		ph := Placeholders(len(buckets.symbolRaw))
+		parts = append(parts,
+			`SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag COLLATE NOCASE IN `+ph+
+				` UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag COLLATE NOCASE IN `+ph)
+		for range 2 {
+			for _, v := range buckets.symbolRaw {
+				args = append(args, v)
+			}
 		}
 	}
-	sql := `SELECT st.series_id AS series_id FROM series_tags st WHERE st.tag COLLATE NOCASE IN ` + ph +
-		` UNION SELECT sbt.series_id AS series_id FROM series_book_tags sbt WHERE sbt.tag COLLATE NOCASE IN ` + ph
-	return sql, args
+	return strings.Join(parts, " UNION "), args
 }
 
 func (s *Store) querySeriesBgmRankAscFast(
@@ -574,7 +741,7 @@ func (s *Store) querySeriesBgmRankAscFast(
 	}
 	args = append(args, q.Size+1, offset)
 	query := `
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
+SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
 FROM series_metadata sm
 CROSS JOIN series s ON s.id=sm.series_id
 WHERE sm.bgm_rank>0` + nsfwClause + ` AND s.library_id IN ` + Placeholders(len(libs)) + `
@@ -649,12 +816,23 @@ LIMIT 1`, sourceBookID).Scan(&unionBookID)
 
 func (s *Store) seriesByID(ctx context.Context, id string, includeHidden, excludeNSFW bool) (Series, error) {
 	item, err := s.seriesByIDDirect(ctx, id, includeHidden, excludeNSFW)
-	if err == nil || includeHidden || !errors.Is(err, sql.ErrNoRows) {
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
 		return item, err
+	}
+	lookupID := id
+	if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "series", "idx_series_short_id", id); rErr == nil && resolved != id {
+		lookupID = resolved
+		item, err = s.seriesByIDDirect(ctx, lookupID, includeHidden, excludeNSFW)
+		if err == nil || !errors.Is(err, sql.ErrNoRows) {
+			return item, err
+		}
+	}
+	if includeHidden {
+		return Series{}, err
 	}
 	// Transparent compatibility alias for clients (e.g. Mihon saved manga / bookmarks)
 	// requesting an old physical sub-library series ID after enrollment into an enabled union library.
-	if unionID, ok := s.resolveUnionSeriesID(ctx, id); ok && unionID != id {
+	if unionID, ok := s.resolveUnionSeriesID(ctx, lookupID); ok && unionID != lookupID {
 		return s.seriesByIDDirect(ctx, unionID, false, excludeNSFW)
 	}
 	return Series{}, err
@@ -665,7 +843,7 @@ func (s *Store) seriesByIDDirect(ctx context.Context, id string, includeHidden, 
 	var modified sql.NullString
 	var created, updated string
 	query := `
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
+SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
 FROM series s`
 	if !includeHidden {
 		query += ` JOIN libraries l ON l.id=s.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)`
@@ -675,7 +853,7 @@ FROM series s`
 		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=s.id AND sm_nsfw.is_nsfw=1)`
 	}
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
-		&item.ID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
+		&item.ID, &item.ShortID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
 		&modified, &created, &updated, &item.BooksCount,
 	)
 	if err != nil {
@@ -745,9 +923,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if q.Size <= 0 || q.Size > 1000 {
-		q.Size = 20
-	}
+	q.Size = ClampBookPageSize(q.Size)
 	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
 	legacySort := isLegacySingleBookSort(sorts)
 	if len(sorts) > 0 {
@@ -793,10 +969,10 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		}
 	}
 
-	needSeriesFTS := strings.TrimSpace(q.Search) != "" || len(q.Tags) > 0 || len(q.Authors) > 0 || q.Filter.needsSeriesFTS()
-	needBooksFTS := strings.TrimSpace(q.Search) != ""
-	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
-	booksFTSReady := needBooksFTS && s.ensureSearchFTSFresh(ctx, "b")
+	needSeriesFTS, needBooksFTS := bookQueryNeedsFTS(q)
+	if err := s.requireSearchFTSFreshPair(ctx, needSeriesFTS, needBooksFTS); err != nil {
+		return nil, 0, err
+	}
 
 	cacheCount := q.SeriesID == "" && q.Search == "" && q.Filter == nil &&
 		len(q.ReadListIDs)+len(q.ReadStatus)+len(q.Tags)+len(q.Authors) == 0
@@ -814,7 +990,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 		if libEmpty {
 			return []Book{}, 0, nil
 		}
-		if candSQL, candArgs, ok := buildBookSearchCandidateSQL(q.Search, searchLibs, seriesFTSReady, booksFTSReady); ok {
+		if candSQL, candArgs, ok := buildBookSearchCandidateSQL(q.Search, searchLibs); ok {
 			bookCandSQL = candSQL
 			bookCandArgs = candArgs
 			source = " FROM (" + candSQL + ") _bdrv CROSS JOIN books b ON b.rowid=_bdrv.book_rowid"
@@ -828,7 +1004,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 	}
 	userID := UserIDFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
-	where, args, empty := buildBookFilters(filterQ, enabledLibs, excludeNSFW, userID, seriesFTSReady, booksFTSReady)
+	where, args, empty := buildBookFilters(filterQ, enabledLibs, excludeNSFW, userID)
 	if empty {
 		return []Book{}, 0, nil
 	}
@@ -883,7 +1059,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 			}
 		case strings.HasPrefix(sortValue, "lastmodifieddate"):
 			dir := sortDirection(sortValue)
-			order = "COALESCE(b.file_modified_at,b.updated_at) " +
+			order = "b.sort_modified_at " +
 				dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
 			if dir == "DESC" {
 				bookDateGlobalIndex = "idx_books_sort_mod"
@@ -891,7 +1067,7 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 			}
 		case strings.HasPrefix(sortValue, "createddate"):
 			dir := sortDirection(sortValue)
-			order = "COALESCE(b.file_created_at,b.created_at) " +
+			order = "b.sort_created_at " +
 				dir + ",b.name COLLATE NOCASE ASC,b.id ASC"
 			if dir == "DESC" {
 				bookDateGlobalIndex = "idx_books_sort_cre"
@@ -929,14 +1105,14 @@ func (s *Store) queryBooksPage(ctx context.Context, q BookQuery) ([]Book, int64,
 			candQueryArgs = append(append([]any(nil), sourceArgs...), args...)
 		}
 		query := candCTE + `, _tot AS (SELECT COUNT(*) AS n FROM _cand), _page AS (
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort AS number_sort,b.created_at,b.updated_at,
  b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM _cand _c
 CROSS JOIN books b ON b.rowid=_c.book_rowid` + extraBookJoins + `
 ORDER BY ` + order + ` LIMIT ? OFFSET ?
 )
-SELECT p.id,p.series_id,p.library_id,p.file_id,p.parent_cid,p.name,p.size,p.pick_code,p.sha1,
+SELECT p.id,p.short_id,p.series_id,p.library_id,p.file_id,p.parent_cid,p.name,p.size,p.pick_code,p.sha1,
  p.file_created_at,p.file_modified_at,p.number_sort,p.created_at,p.updated_at,
  coalesce(z.page_count,0),p.epub_mode_override,p.epub_layout,p.epub_layout_version,p.reading_dir_hint,(SELECT n FROM _tot) AS _total
 FROM _page p
@@ -944,14 +1120,20 @@ LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=p.id`
 		queryArgs := make([]any, 0, len(candQueryArgs)+len(orderArgs)+2)
 		queryArgs = append(queryArgs, candQueryArgs...)
 		queryArgs = append(queryArgs, orderArgs...)
-		queryArgs = append(queryArgs, q.Size, q.Page*q.Size)
+		queryArgs = append(queryArgs, q.Size, clampedPageOffset(q.Page, q.Size))
 		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 		if err != nil {
+			if needSeriesFTS || needBooksFTS {
+				return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+			}
 			return nil, 0, err
 		}
 		defer rows.Close()
 		items, winTotal, err := scanBookRowsWithTotal(rows)
 		if err != nil {
+			if needSeriesFTS || needBooksFTS {
+				return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+			}
 			return nil, 0, err
 		}
 		if len(items) > 0 || q.Page == 0 {
@@ -959,6 +1141,9 @@ LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=p.id`
 		}
 		var total int64
 		if err := s.db.QueryRowContext(ctx, candCTE+` SELECT COUNT(*) FROM _cand`, candQueryArgs...).Scan(&total); err != nil {
+			if needSeriesFTS || needBooksFTS {
+				return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+			}
 			return nil, 0, err
 		}
 		return []Book{}, total, nil
@@ -1001,13 +1186,16 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 		total, err = count(ctx)
 	}
 	if err != nil {
+		if needSeriesFTS || needBooksFTS {
+			return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+		}
 		return nil, 0, err
 	}
 	if total == 0 {
 		return []Book{}, 0, nil
 	}
 	pageSource := source
-	if pageSource == " FROM books b" && cacheCount && q.OneShot == nil && !q.Unpaged && bookDateGlobalIndex != "" {
+	if pageSource == " FROM books b" && cacheCount && q.OneShot == nil && !q.Unpaged && bookDateGlobalIndex != "" && !s.startupUpgradePending.Load() {
 		libs, _ := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
 		scope, scoped := UserScopeFromContext(ctx)
 		switch {
@@ -1031,7 +1219,7 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 		} else {
 			offset := q.Offset
 			if offset <= 0 {
-				offset = q.Page * q.Size
+				offset = clampedPageOffset(q.Page, q.Size)
 			}
 			queryArgs = append(queryArgs, q.Size, offset)
 		}
@@ -1045,17 +1233,23 @@ WHERE sm.is_nsfw=1 AND s.library_id IN ` + ph + `))`
 			query += ` LIMIT ? OFFSET ?`
 			offset := q.Offset
 			if offset <= 0 {
-				offset = q.Page * q.Size
+				offset = clampedPageOffset(q.Page, q.Size)
 			}
 			queryArgs = append(queryArgs, q.Size, offset)
 		}
 	}
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
+		if needSeriesFTS || needBooksFTS {
+			return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+		}
 		return nil, 0, err
 	}
 	defer rows.Close()
 	items, err := scanBookRows(rows)
+	if err != nil && (needSeriesFTS || needBooksFTS) {
+		return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+	}
 	return items, total, err
 }
 
@@ -1077,7 +1271,7 @@ func bookPageSelectWithJoins(source, extraJoins, where, order string) string {
 		source += " INDEXED BY idx_books_eff_number"
 	}
 	return `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + source + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + extraJoins + where + ` ORDER BY ` + order
 }
@@ -1091,7 +1285,7 @@ WITH _page AS MATERIALIZED (
   ORDER BY ` + order + limitClause + `
  )
 )
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM _page _pg
@@ -1158,7 +1352,7 @@ WHERE s.library_id IN ` + Placeholders(len(enabledLibs))
 			args[i] = id
 		}
 		query := `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
@@ -1193,10 +1387,21 @@ func (s *Store) BookByIDAny(ctx context.Context, id string) (Book, error) {
 
 func (s *Store) bookByID(ctx context.Context, id string, includeHidden, excludeNSFW bool) (Book, error) {
 	item, err := s.bookByIDDirect(ctx, id, includeHidden, excludeNSFW)
-	if err == nil || includeHidden || !errors.Is(err, sql.ErrNoRows) {
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
 		return item, err
 	}
-	if unionID, ok := s.resolveUnionBookID(ctx, id); ok && unionID != id {
+	lookupID := id
+	if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "books", "idx_books_short_id", id); rErr == nil && resolved != id {
+		lookupID = resolved
+		item, err = s.bookByIDDirect(ctx, lookupID, includeHidden, excludeNSFW)
+		if err == nil || !errors.Is(err, sql.ErrNoRows) {
+			return item, err
+		}
+	}
+	if includeHidden {
+		return Book{}, err
+	}
+	if unionID, ok := s.resolveUnionBookID(ctx, lookupID); ok && unionID != lookupID {
 		return s.bookByIDDirect(ctx, unionID, false, excludeNSFW)
 	}
 	return Book{}, err
@@ -1207,7 +1412,7 @@ func (s *Store) bookByIDDirect(ctx context.Context, id string, includeHidden, ex
 	var fileCreated, fileModified sql.NullString
 	var created, updated string
 	query := `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b`
@@ -1221,7 +1426,7 @@ WHERE b.id=?`
 		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm_nsfw WHERE sm_nsfw.series_id=b.series_id AND sm_nsfw.is_nsfw=1)`
 	}
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
-		&item.ID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
+		&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 		&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 		&item.NumberSort, &created, &updated, &item.PageCount,
 		&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
@@ -1255,7 +1460,7 @@ func (s *Store) BooksByIDs(ctx context.Context, ids []string) (map[string]Book, 
 			args = append(args, id)
 		}
 		query := `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint
 FROM books b
@@ -1298,7 +1503,7 @@ func (s *Store) SeriesByIDs(ctx context.Context, ids []string) (map[string]Serie
 			args = append(args, id)
 		}
 		query := `
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
+SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count
 FROM series s
 JOIN libraries l ON l.id=s.library_id AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers ul WHERE ul.member_library_id=l.id)
 WHERE s.id IN ` + Placeholders(len(args))
@@ -1526,7 +1731,7 @@ func intersectLibraryIDs(requested, enabled []string) ([]string, bool) {
 	return out, len(out) == 0
 }
 
-func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useFTS bool) (string, []any, bool) {
+func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string) (string, []any, bool) {
 	var clauses []string
 	var args []any
 	if !q.IncludeHidden {
@@ -1546,7 +1751,15 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 		}
 	}
 
-	switch strings.ToLower(strings.TrimSpace(q.NSFWMode)) {
+	strictExcludeNSFW := hasExcludeNSFWToken(q.ExcludeTags) || hasExcludeNSFWToken(q.ExcludeGenres)
+	effectiveNSFW := strings.ToLower(strings.TrimSpace(q.NSFWMode))
+	if strictExcludeNSFW {
+		if effectiveNSFW == "only" || effectiveNSFW == "true" {
+			return "", nil, true
+		}
+		effectiveNSFW = "exclude"
+	}
+	switch effectiveNSFW {
 	case "only", "true":
 		clauses = append(clauses,
 			"s.id IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)")
@@ -1554,6 +1767,14 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 	default:
 		clauses = append(clauses,
 			"s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)")
+	}
+	if strictExcludeNSFW {
+		// Excluding tag/genre "nsfw" hides sm.is_nsfw=1, sm.age_rating>=18, and single-book
+		// bm.bgm_is_nsfw=1 via indexed lookups (partial index idx_book_metadata_nsfw). INVARIANT(§1.3, §2.8)
+		clauses = append(clauses,
+			"NOT EXISTS (SELECT 1 FROM series_metadata sm_age WHERE sm_age.series_id=s.id AND sm_age.age_rating>=18)",
+			"s.id NOT IN (SELECT b_nsfw.series_id FROM book_metadata bm_nsfw CROSS JOIN books b_nsfw ON b_nsfw.id=bm_nsfw.book_id WHERE bm_nsfw.bgm_is_nsfw=1)",
+		)
 	}
 
 	if len(q.CollectionIDs) > 0 {
@@ -1565,7 +1786,7 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 			args = append(args, id)
 		}
 	}
-	if searchSQL, searchArgs := buildSeriesSearchSQL(q.Search, useFTS); searchSQL != "" {
+	if searchSQL, searchArgs := buildSeriesSearchSQL(q.Search); searchSQL != "" {
 		clauses = append(clauses, searchSQL)
 		args = append(args, searchArgs...)
 	}
@@ -1590,25 +1811,45 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 		}
 	}
 	if len(q.Genres) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", q.Genres, useFTS); sub != "" {
+		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", q.Genres); sub != "" {
 			clauses = append(clauses, `s.id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
 	}
 	if len(q.Tags) > 0 {
-		if sub, subArgs := buildSeriesTagFilter(q.Tags, useFTS); sub != "" {
+		if sub, subArgs := buildSeriesTagFilter(q.Tags); sub != "" {
 			clauses = append(clauses, `s.id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
 	}
+	for _, g := range cleanFoldedDistinctValues(q.IncludeAllGenres) {
+		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", []string{g}); sub != "" {
+			clauses = append(clauses, `s.id IN (`+sub+`)`)
+			args = append(args, subArgs...)
+		}
+	}
+	for _, t := range cleanFoldedDistinctValues(q.IncludeAllTags) {
+		if sub, subArgs := buildSeriesTagFilter([]string{t}); sub != "" {
+			clauses = append(clauses, `s.id IN (`+sub+`)`)
+			args = append(args, subArgs...)
+		}
+	}
+	if exclSQL, exclArgs := buildSeriesExcludeGenresClause("s.id", q.ExcludeGenres); exclSQL != "" {
+		clauses = append(clauses, exclSQL)
+		args = append(args, exclArgs...)
+	}
+	if exclSQL, exclArgs := buildSeriesExcludeTagsClause("s.id", q.ExcludeTags); exclSQL != "" {
+		clauses = append(clauses, exclSQL)
+		args = append(args, exclArgs...)
+	}
 	if len(q.Publishers) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", q.Publishers, useFTS); sub != "" {
+		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", q.Publishers); sub != "" {
 			clauses = append(clauses, `s.id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
 	}
 	if len(q.Authors) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors, useFTS); sub != "" {
+		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors); sub != "" {
 			clauses = append(clauses, `s.id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
@@ -1636,7 +1877,7 @@ func buildSeriesFilters(q SeriesQuery, enabledLibs []string, userID string, useF
 		args = append(args, condArgs...)
 	}
 	if q.Filter != nil {
-		filterSQL, filterArgs := compileFilterNode(q.Filter, "series", userID, useFTS)
+		filterSQL, filterArgs := compileFilterNode(q.Filter, "series", userID)
 		if filterSQL == "0" {
 			return "", nil, true
 		}
@@ -1728,7 +1969,7 @@ func seriesUnreadCondition() string {
 )`
 }
 
-func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userID string, useSeriesFTS, useBooksFTS bool) (string, []any, bool) {
+func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userID string) (string, []any, bool) {
 	libs, empty := intersectLibraryIDs(q.LibraryIDs, enabledLibs)
 	if empty {
 		return "", nil, true
@@ -1763,7 +2004,7 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 			args = append(args, id)
 		}
 	}
-	if searchSQL, searchArgs := buildBookSearchSQL(q.Search, useSeriesFTS, useBooksFTS); searchSQL != "" {
+	if searchSQL, searchArgs := buildBookSearchSQL(q.Search); searchSQL != "" {
 		clauses = append(clauses, searchSQL)
 		args = append(args, searchArgs...)
 	}
@@ -1780,13 +2021,13 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 		}
 	}
 	if len(q.Tags) > 0 {
-		if sub, subArgs := buildSeriesTagFilter(q.Tags, useSeriesFTS); sub != "" {
+		if sub, subArgs := buildSeriesTagFilter(q.Tags); sub != "" {
 			clauses = append(clauses, `b.series_id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
 	}
 	if len(q.Authors) > 0 {
-		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors, useSeriesFTS); sub != "" {
+		if sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", q.Authors); sub != "" {
 			clauses = append(clauses, `b.series_id IN (`+sub+`)`)
 			args = append(args, subArgs...)
 		}
@@ -1796,7 +2037,7 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 		args = append(args, condArgs...)
 	}
 	if q.Filter != nil {
-		filterSQL, filterArgs := compileFilterNode(q.Filter, "book", userID, useSeriesFTS)
+		filterSQL, filterArgs := compileFilterNode(q.Filter, "book", userID)
 		if filterSQL == "0" {
 			return "", nil, true
 		}
@@ -1811,7 +2052,7 @@ func buildBookFilters(q BookQuery, enabledLibs []string, excludeNSFW bool, userI
 	return " WHERE " + strings.Join(clauses, " AND "), args, false
 }
 
-func compileFilterNode(node *FilterNode, target, userID string, useSeriesFTS bool) (string, []any) {
+func compileFilterNode(node *FilterNode, target, userID string) (string, []any) {
 	if node == nil || node.ConstTrue {
 		return "1", nil
 	}
@@ -1822,7 +2063,7 @@ func compileFilterNode(node *FilterNode, target, userID string, useSeriesFTS boo
 		parts := make([]string, 0, len(node.AllOf))
 		var args []any
 		for i := range node.AllOf {
-			sub, subArgs := compileFilterNode(&node.AllOf[i], target, userID, useSeriesFTS)
+			sub, subArgs := compileFilterNode(&node.AllOf[i], target, userID)
 			if sub == "0" {
 				return "0", nil
 			}
@@ -1844,7 +2085,7 @@ func compileFilterNode(node *FilterNode, target, userID string, useSeriesFTS boo
 		parts := make([]string, 0, len(node.AnyOf))
 		var args []any
 		for i := range node.AnyOf {
-			sub, subArgs := compileFilterNode(&node.AnyOf[i], target, userID, useSeriesFTS)
+			sub, subArgs := compileFilterNode(&node.AnyOf[i], target, userID)
 			if sub == "1" {
 				return "1", nil
 			}
@@ -1862,10 +2103,10 @@ func compileFilterNode(node *FilterNode, target, userID string, useSeriesFTS boo
 		}
 		return "(" + strings.Join(parts, " OR ") + ")", args
 	}
-	return compileFilterLeaf(node, target, userID, useSeriesFTS)
+	return compileFilterLeaf(node, target, userID)
 }
 
-func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS bool) (string, []any) {
+func compileFilterLeaf(node *FilterNode, target, userID string) (string, []any) {
 	field := strings.ToLower(strings.TrimSpace(node.Field))
 	op := strings.ToLower(strings.TrimSpace(node.Op))
 	val := strings.TrimSpace(node.Value)
@@ -2044,18 +2285,19 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 			}
 			return "0", nil
 		}
-		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", []string{val}, useSeriesFTS)
-		if sub == "" {
-			if op == "isnot" {
-				return "1", nil
-			}
-			return "0", nil
-		}
 		switch op {
 		case "is", "":
+			sub, subArgs := buildFoldedTaxonomySeriesSubquery("sg", "series_genres", "genre", "genres_fts", []string{val})
+			if sub == "" {
+				return "0", nil
+			}
 			return "s.id IN (" + sub + ")", subArgs
 		case "isnot":
-			return "s.id NOT IN (" + sub + ")", subArgs
+			excl, exclArgs := buildSeriesExcludeGenresClause("s.id", []string{val})
+			if excl == "" {
+				return "1", nil
+			}
+			return excl, exclArgs
 		default:
 			return "0", nil
 		}
@@ -2066,18 +2308,19 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 			}
 			return "0", nil
 		}
-		sub, subArgs := buildSeriesTagFilter([]string{val}, useSeriesFTS)
-		if sub == "" {
-			if op == "isnot" {
-				return "1", nil
-			}
-			return "0", nil
-		}
 		switch op {
 		case "is", "":
+			sub, subArgs := buildSeriesTagFilter([]string{val})
+			if sub == "" {
+				return "0", nil
+			}
 			return seriesIDCol + " IN (" + sub + ")", subArgs
 		case "isnot":
-			return seriesIDCol + " NOT IN (" + sub + ")", subArgs
+			excl, exclArgs := buildSeriesExcludeTagsClause(seriesIDCol, []string{val})
+			if excl == "" {
+				return "1", nil
+			}
+			return excl, exclArgs
 		default:
 			return "0", nil
 		}
@@ -2091,7 +2334,7 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 			}
 			return "0", nil
 		}
-		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", []string{val}, useSeriesFTS)
+		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sm", "series_metadata", "publisher", "publisher_fts", []string{val})
 		if sub == "" {
 			if op == "isnot" {
 				return "1", nil
@@ -2135,7 +2378,7 @@ func compileFilterLeaf(node *FilterNode, target, userID string, useSeriesFTS boo
 				return "0", nil
 			}
 		}
-		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", []string{val}, useSeriesFTS)
+		sub, subArgs := buildFoldedTaxonomySeriesSubquery("sa", "series_authors", "name", "authors_fts", []string{val})
 		if sub == "" {
 			if op == "isnot" {
 				return "1", nil
@@ -2301,7 +2544,7 @@ func scanSeriesRows(rows *sql.Rows) ([]Series, error) {
 		var modified sql.NullString
 		var created, updated string
 		if err := rows.Scan(
-			&item.ID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
+			&item.ID, &item.ShortID, &item.LibraryID, &item.CID, &item.Name, &item.RelativePath, &item.OneShot, &item.OneShotOverride,
 			&modified, &created, &updated, &item.BooksCount,
 		); err != nil {
 			return nil, err
@@ -2319,17 +2562,17 @@ func scanSeriesRowsWithTotal(rows *sql.Rows) ([]Series, int64, error) {
 	var total int64
 	for rows.Next() {
 		var item Series
-		var id, library, cid, name, path, modified, created, updated sql.NullString
+		var id, shortID, library, cid, name, path, modified, created, updated sql.NullString
 		var oneShot, override sql.NullBool
 		var booksCount sql.NullInt64
-		if err := rows.Scan(&id, &library, &cid, &name, &path, &oneShot, &override,
+		if err := rows.Scan(&id, &shortID, &library, &cid, &name, &path, &oneShot, &override,
 			&modified, &created, &updated, &booksCount, &total); err != nil {
 			return nil, 0, err
 		}
 		if !id.Valid {
 			continue // The count row when the query has no page results.
 		}
-		item.ID, item.LibraryID, item.CID, item.Name, item.RelativePath = id.String, library.String, cid.String, name.String, path.String
+		item.ID, item.ShortID, item.LibraryID, item.CID, item.Name, item.RelativePath = id.String, shortID.String, library.String, cid.String, name.String, path.String
 		item.OneShot, item.OneShotOverride = oneShot.Bool, override.Bool
 		item.BooksCount = int(booksCount.Int64)
 		item.FileModifiedAt = parseNullableTime(modified)
@@ -2347,7 +2590,7 @@ func scanBookRows(rows *sql.Rows) ([]Book, error) {
 		var fileCreated, fileModified sql.NullString
 		var created, updated string
 		if err := rows.Scan(
-			&item.ID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
+			&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 			&item.NumberSort, &created, &updated, &item.PageCount,
 			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,
@@ -2371,7 +2614,7 @@ func scanBookRowsWithTotal(rows *sql.Rows) ([]Book, int64, error) {
 		var fileCreated, fileModified sql.NullString
 		var created, updated string
 		if err := rows.Scan(
-			&item.ID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
+			&item.ID, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 			&item.NumberSort, &created, &updated, &item.PageCount,
 			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,

@@ -999,6 +999,11 @@ func (c *Coordinator) executeEntry(entry *pendingEntry) {
 		outcome.booksRemoved = commitRes.BooksRemoved
 
 		if commitRes.Changed {
+			// Drain search_fts_dirty synchronously with zero locks held after CommitScopedRefresh before completing ingest. INVARIANT(§2.8, §2.9)
+			if drainErr := c.store.DrainSearchFTSDirty(execCtx); drainErr != nil && execCtx.Err() == nil {
+				c.logger.Warn("drain search FTS after scoped refresh failed", "library", lib.ID, "error", diagnostics.SanitizeText(drainErr.Error()))
+				c.store.NotifyBookSearchDirty()
+			}
 			scrapeIDs := commitRes.AffectedSeriesIDs
 			parentUnionID, isSub, uLookupErr := c.store.UnionParentLibraryID(execCtx, lib.ID)
 			if uLookupErr != nil {

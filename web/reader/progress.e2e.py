@@ -69,7 +69,7 @@ def reload_settled(
             pass
     try:
         page.evaluate(
-            "() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)))"
+            "() => { delete document.hidden; delete document.visibilityState; return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))); }"
         )
     except PlaywrightError:
         pass
@@ -156,7 +156,11 @@ def parallel_startup(fixture):
         assert len(first_page_requests) == 1, first_page_requests
         assert sum(url.path == base + "/pages" for url in requests) == 1, "eager page list was fetched twice"
 
-        press_chapter_hotkey(page, ".", re.compile(r"/chapter/3$"))
+        press_chapter_hotkey(
+            page,
+            ".",
+            re.compile(rf"/reader/series/{re.escape(book['seriesId'])}/book/{re.escape(third['id'])}$"),
+        )
         expect_page(page, 1)
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         with page.expect_response(lambda response: urlsplit(response.url).path == series + "/books"):
@@ -404,7 +408,8 @@ def next_volume(fixture):
     with reader_page(fixture) as page:
         page.goto(fixture.entry("Volumes", first))
         expect_page(page, 1)
-        press_chapter_hotkey(page, ".", re.compile(r"/chapter/2$"))
+        second_url = re.compile(rf"/reader/series/{re.escape(second['seriesId'])}/book/{re.escape(second['id'])}$")
+        press_chapter_hotkey(page, ".", second_url)
         expect_page(page, 1)
         # ReaderResumeMode.LAST_READ is 2 in the pinned upstream.
         page.wait_for_function("history.state?.usr?.resumeMode === 2")
@@ -415,21 +420,42 @@ def next_volume(fixture):
         expect_page(page, 12)
         watch.assert_stable()
         fixture.assert_saved(second, 12)
-    print("PASS next volume (START consumed, page 12, zero index overlays or page-list reloads)")
+        # F5 reload on switched chapter stays on canonical /reader/series/.../book/... and retains page 12.
+        reload_settled(page)
+        expect(page).to_have_url(second_url)
+        expect_page(page, 12)
+        leaked_map_keys = page.evaluate(
+            "() => Object.keys(localStorage).filter((k) => k.startsWith('fk115_reader_series_map_v2'))"
+        )
+        assert leaked_map_keys == [], leaked_map_keys
+    print("PASS next volume (START consumed, page 12, F5 reload preserved, zero index overlays or series map keys)")
 
 
 def direct_url(fixture):
     book, = fixture.books("Direct")
     fixture.call("PATCH", fixture.progress(book), {"page": 4, "completed": False})
+    canonical_re = re.compile(rf"/reader/series/{re.escape(book['seriesId'])}/book/{re.escape(book['id'])}$")
     with reader_page(fixture) as entry:
         entry.goto(fixture.entry("Direct", book))
         expect_page(entry, 4)
+        expect(entry).to_have_url(canonical_re)
         direct = entry.url
     with reader_page(fixture) as page:
+        # Clear localStorage and plant a stale legacy series map key before cold-opening direct URL.
+        page.goto("/")
+        page.evaluate("""() => {
+            localStorage.clear();
+            localStorage.setItem('fk115_reader_series_map_v2', JSON.stringify({ stale: 1 }));
+        }""")
         page.add_init_script("window.initialReaderState = history.state?.usr ?? null")
         page.goto(direct)
         expect_page(page, 4)
+        expect(page).to_have_url(canonical_re)
         assert page.evaluate("window.initialReaderState === null")
+        leaked_map_keys = page.evaluate(
+            "() => Object.keys(localStorage).filter((k) => k.startsWith('fk115_reader_series_map_v2'))"
+        )
+        assert leaked_map_keys == [], leaked_map_keys
         wait_saved(page, fixture, book, 4, 11)
         watch = ViewerWatch(page)
         visibility(page, True)
@@ -437,7 +463,18 @@ def direct_url(fixture):
         expect_page(page, 11)
         watch.assert_stable()
         fixture.assert_saved(book, 11)
-    print("PASS direct chapter URL (resumed page 4, retained page 11, zero index overlays or page-list reloads)")
+        # F5 reload after clearing localStorage still opens the exact book & page.
+        page.evaluate("() => localStorage.clear()")
+        reload_settled(page)
+        expect(page).to_have_url(canonical_re)
+        expect_page(page, 11)
+    # Cold-opening a legacy numeric /reader/manga/.../chapter/... bookmark shows the Chinese guidance card.
+    with reader_page(fixture) as legacy_page:
+        legacy_page.goto("/reader/manga/999/chapter/1")
+        legacy_card = legacy_page.locator('[data-legacy-reader-route-card="true"]')
+        expect(legacy_card).to_be_visible(timeout=10000)
+        expect(legacy_card.get_by_role("button", name="返回书架")).to_be_visible()
+    print("PASS direct canonical URL (clean localStorage boot, F5 reload, zero series map, legacy route card)")
 
 
 def rapid_webtoon_scroll(fixture):
@@ -657,7 +694,11 @@ def unload_and_incognito(fixture):
         expect_page(page, 3)
         turn_to(page, 3, 5)
         assert_incognito_progress()
-        press_chapter_hotkey(page, ".", re.compile(r"/chapter/2\?incognito=1$"))
+        press_chapter_hotkey(
+            page,
+            ".",
+            re.compile(rf"/reader/series/{re.escape(second['seriesId'])}/book/{re.escape(second['id'])}\?incognito=1$"),
+        )
         expect_page(page, 1)
         turn_to(page, 1, 3)
         assert_incognito_progress()
@@ -900,7 +941,11 @@ def epub_rtl_comic_direction(fixture):
         expect(page.get_by_role("img", name="Page #2", exact=True)).to_be_visible()
 
         # In RTL mode, ',' advances to the next chapter; Vol 2 (LTR EPUB) flips back to LTR (1/5).
-        press_chapter_hotkey(page, ",", re.compile(r"/chapter/2$"))
+        press_chapter_hotkey(
+            page,
+            ",",
+            re.compile(rf"/reader/series/{re.escape(vol2['seriesId'])}/book/{re.escape(vol2['id'])}$"),
+        )
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         expect(page.get_by_text("1/5", exact=True).last).to_be_visible()
         page.keyboard.press("ArrowRight")
@@ -926,7 +971,11 @@ def epub_reflow_card_and_skip_next(fixture):
         # 1. Start on comic Vol 1, advance into interleaved reflow light novel Vol 2, then skip to Vol 3.
         page.goto(fixture.entry("EpubMixed", vol1))
         expect(page.get_by_text("1/4", exact=True).last).to_be_visible()
-        press_chapter_hotkey(page, ".", re.compile(r"/chapter/2$"))
+        press_chapter_hotkey(
+            page,
+            ".",
+            re.compile(rf"/reader/series/{re.escape(vol2['seriesId'])}/book/{re.escape(vol2['id'])}$"),
+        )
 
         card = page.locator('[data-epub-error-card="EPUB_REFLOW_UNSUPPORTED"]')
         expect(card).to_be_visible(timeout=10000)
@@ -940,7 +989,9 @@ def epub_reflow_card_and_skip_next(fixture):
         expect(card.get_by_role("button", name="返回详情页")).to_be_visible()
 
         skip_btn.click()
-        expect(page).to_have_url(re.compile(r"/chapter/3$"))
+        expect(page).to_have_url(
+            re.compile(rf"/reader/series/{re.escape(vol3['seriesId'])}/book/{re.escape(vol3['id'])}$")
+        )
         expect(page.get_by_role("img", name="Page #1", exact=True)).to_be_visible()
         expect(page.get_by_text("1/4", exact=True).last).to_be_visible()
 

@@ -2,14 +2,13 @@ package database
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
 
 var (
@@ -18,12 +17,6 @@ var (
 	ErrInvalidReadListAppend   = errors.New("provide 1–100 readlist IDs and 1–500 book IDs")
 	ErrReadListBookUnavailable = errors.New("a requested book is missing or unavailable")
 )
-
-func newOrganizationID(prefix string) string {
-	var raw [12]byte
-	_, _ = rand.Read(raw[:])
-	return prefix + hex.EncodeToString(raw[:])
-}
 
 func (s *Store) ListCollections(
 	ctx context.Context,
@@ -36,9 +29,7 @@ func (s *Store) ListCollections(
 	if page < 0 {
 		page = 0
 	}
-	if size <= 0 || size > 500 {
-		size = 20
-	}
+	size = ClampCollectionPageSize(size)
 	userID := UserIDFromContext(ctx)
 	clauses := []string{`c.user_id=?`}
 	args := []any{userID}
@@ -84,11 +75,11 @@ func (s *Store) ListCollections(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "c.name COLLATE NOCASE " + sortDirection(sortVal) + ", c.id ASC"
 	}
-	query := `SELECT c.id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at FROM collections c` + where + ` ORDER BY ` + order
+	query := `SELECT c.id,c.short_id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at FROM collections c` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		qArgs = append(qArgs, size, page*size)
+		qArgs = append(qArgs, size, clampedPageOffset(page, size))
 	}
 	rows, err := s.db.QueryContext(ctx, query, qArgs...)
 	if err != nil {
@@ -100,7 +91,7 @@ func (s *Store) ListCollections(
 		var c Collection
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
+		if err := rows.Scan(&c.ID, &c.ShortID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
 			return nil, 0, err
 		}
 		c.Ordered = ordered != 0
@@ -119,13 +110,23 @@ func (s *Store) ListCollections(
 }
 
 func (s *Store) CollectionByID(ctx context.Context, id string) (Collection, error) {
+	item, err := s.collectionByIDDirect(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "collections", "idx_collections_short_id", id); rErr == nil && resolved != id {
+			return s.collectionByIDDirect(ctx, resolved)
+		}
+	}
+	return item, err
+}
+
+func (s *Store) collectionByIDDirect(ctx context.Context, id string) (Collection, error) {
 	userID := UserIDFromContext(ctx)
 	var c Collection
 	var ordered int
 	var created, updated string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,ordered,kobo_sync,created_at,updated_at FROM collections WHERE user_id=? AND id=?`, userID, id,
-	).Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated)
+		`SELECT id,short_id,name,ordered,kobo_sync,created_at,updated_at FROM collections WHERE user_id=? AND id=?`, userID, id,
+	).Scan(&c.ID, &c.ShortID, &c.Name, &ordered, &c.KoboSync, &created, &updated)
 	if err != nil {
 		return Collection{}, err
 	}
@@ -143,7 +144,7 @@ func (s *Store) CollectionByID(ctx context.Context, id string) (Collection, erro
 func (s *Store) CollectionsForSeries(ctx context.Context, seriesID string) ([]Collection, error) {
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT c.id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at
+SELECT c.id,c.short_id,c.name,c.ordered,c.kobo_sync,c.created_at,c.updated_at
 FROM collections c
 JOIN collection_series cs ON cs.collection_id=c.id
 WHERE c.user_id=? AND cs.series_id=?
@@ -157,7 +158,7 @@ ORDER BY c.name COLLATE NOCASE ASC, c.id ASC`, userID, seriesID)
 		var c Collection
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&c.ID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
+		if err := rows.Scan(&c.ID, &c.ShortID, &c.Name, &ordered, &c.KoboSync, &created, &updated); err != nil {
 			return nil, err
 		}
 		c.Ordered = ordered != 0
@@ -244,7 +245,7 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	if opt := koboSyncOption(koboSync); opt != nil {
 		syncEnabled = *opt
 	}
-	id := newOrganizationID("c_")
+	tsid := id.NewTSID()
 	now := nowText()
 	mtx, err := s.beginTx(ctx)
 	if err != nil {
@@ -253,11 +254,11 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	defer mtx.Rollback()
 	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO collections(id,user_id,name,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
-		id, userID, name, boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
+		`INSERT INTO collections(id,short_id,user_id,name,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		tsid, tsid, userID, name, boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
 		return Collection{}, err
 	}
-	addedSeriesIDs, err := s.replaceCollectionSeriesTx(ctx, tx, id, seriesIDs)
+	addedSeriesIDs, err := s.replaceCollectionSeriesTx(ctx, tx, tsid, seriesIDs)
 	if err != nil {
 		return Collection{}, err
 	}
@@ -269,7 +270,7 @@ func (s *Store) CreateCollection(ctx context.Context, name string, ordered bool,
 	if err := mtx.Commit(); err != nil {
 		return Collection{}, err
 	}
-	return s.CollectionByID(ctx, id)
+	return s.CollectionByID(ctx, tsid)
 }
 
 func (s *Store) UpdateCollection(
@@ -284,6 +285,7 @@ func (s *Store) UpdateCollection(
 	if err != nil {
 		return Collection{}, err
 	}
+	id = current.ID
 	userID := UserIDFromContext(ctx)
 	nextName := current.Name
 	if name != nil {
@@ -494,33 +496,32 @@ func (s *Store) CollectionSeriesPage(
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if q.Size <= 0 || q.Size > 500 {
-		q.Size = 20
-	}
+	q.Size = ClampSeriesPageSize(q.Size)
 	if q.Empty {
 		return nil, 0, nil
 	}
-	if q.NSFWMode == "" {
-		if s.ShowNSFW(ctx) {
-			q.NSFWMode = "all"
-		} else {
-			q.NSFWMode = "exclude"
-		}
+	nsfwPolicy := s.resolveSeriesNSFWPolicy(ctx, q.NSFWMode, q.IncludeHidden, q.ExcludeTags, q.ExcludeGenres)
+	if nsfwPolicy.emptyResult {
+		return []Series{}, 0, nil
 	}
+	q.NSFWMode = nsfwPolicy.mode
 	enabledLibs, err := s.enabledLibraryIDs(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
-	needSeriesFTS := strings.TrimSpace(q.Search) != "" ||
-		len(q.Publishers) > 0 || len(q.Authors) > 0 || len(q.Tags) > 0 || len(q.Genres) > 0
-	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
-	where, args, empty := buildSeriesFilters(q, enabledLibs, UserIDFromContext(ctx), seriesFTSReady)
+	needSeriesFTS := seriesQueryNeedsFTS(q)
+	if needSeriesFTS {
+		if err := s.requireSearchFTSFresh(ctx, "s"); err != nil {
+			return nil, 0, err
+		}
+	}
+	where, args, empty := buildSeriesFilters(q, enabledLibs, UserIDFromContext(ctx))
 	if empty {
 		return []Series{}, 0, nil
 	}
 	from := ` FROM collection_series cs JOIN series s ON s.id=cs.series_id`
 	colFilter := `cs.collection_id=?`
-	colArgs := append([]any{collectionID}, args...)
+	colArgs := append([]any{c.ID}, args...)
 	if where == "" {
 		where = " WHERE " + colFilter
 	} else {
@@ -528,6 +529,9 @@ func (s *Store) CollectionSeriesPage(
 	}
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*)`+from+where, colArgs...).Scan(&total); err != nil {
+		if needSeriesFTS {
+			return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+		}
 		return nil, 0, err
 	}
 	order := `COALESCE(NULLIF((SELECT sm.title_sort FROM series_metadata sm WHERE sm.series_id=s.id),''), s.name) COLLATE NOCASE ASC, s.id ASC`
@@ -539,6 +543,8 @@ func (s *Store) CollectionSeriesPage(
 		switch {
 		case strings.HasPrefix(sortVal, "lastmodifieddate"):
 			order = `s.sort_modified_at ` + dir + `, s.name COLLATE NOCASE ASC, s.id ASC`
+		case strings.HasPrefix(sortVal, "filelastmodified"):
+			order = `COALESCE(NULLIF(s.latest_book_modified_at,''), NULLIF(s.file_modified_at,''), NULLIF(s.latest_book_content_updated_at,''), s.updated_at) ` + dir + `, s.name COLLATE NOCASE ASC, s.id ASC`
 		case strings.HasPrefix(sortVal, "createddate"):
 			order = `s.sort_created_at ` + dir + `, s.name COLLATE NOCASE ASC, s.id ASC`
 		case strings.HasPrefix(sortVal, "bgmrank"):
@@ -550,19 +556,25 @@ func (s *Store) CollectionSeriesPage(
 		}
 	}
 	query := `
-SELECT s.id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count` +
+SELECT s.id,s.short_id,s.library_id,s.cid,s.name,s.relative_path,s.one_shot,s.one_shot_override,s.file_modified_at,s.created_at,s.updated_at,s.books_count` +
 		from + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), colArgs...)
 	if !unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		qArgs = append(qArgs, q.Size, q.Page*q.Size)
+		qArgs = append(qArgs, q.Size, clampedPageOffset(q.Page, q.Size))
 	}
 	rows, err := s.db.QueryContext(ctx, query, qArgs...)
 	if err != nil {
+		if needSeriesFTS {
+			return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+		}
 		return nil, 0, err
 	}
 	defer rows.Close()
 	items, err := scanSeriesRows(rows)
+	if err != nil && needSeriesFTS {
+		return nil, 0, s.handleSearchFTSQueryError(true, false, err)
+	}
 	return items, total, err
 }
 
@@ -587,7 +599,7 @@ JOIN collections c ON c.id=cs.collection_id AND c.user_id=?
 JOIN series s ON s.id=cs.series_id
 WHERE cs.collection_id=? AND s.library_id IN ` + Placeholders(len(enabledLibs))
 	if !s.ShowNSFW(ctx) {
-		query += ` AND s.id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`
+		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`
 	}
 	query += ` ORDER BY cs.position ASC, cs.series_id ASC LIMIT 1`
 	var sid string
@@ -608,9 +620,7 @@ func (s *Store) ListReadLists(
 	if page < 0 {
 		page = 0
 	}
-	if size <= 0 || size > 500 {
-		size = 20
-	}
+	size = ClampCollectionPageSize(size)
 	userID := UserIDFromContext(ctx)
 	clauses := []string{`r.user_id=?`}
 	args := []any{userID}
@@ -656,11 +666,11 @@ func (s *Store) ListReadLists(
 	case strings.HasPrefix(sortVal, "name"):
 		order = "r.name COLLATE NOCASE " + sortDirection(sortVal) + ", r.id ASC"
 	}
-	query := `SELECT r.id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at FROM readlists r` + where + ` ORDER BY ` + order
+	query := `SELECT r.id,r.short_id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at FROM readlists r` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), args...)
 	if !unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		qArgs = append(qArgs, size, page*size)
+		qArgs = append(qArgs, size, clampedPageOffset(page, size))
 	}
 	rows, err := s.db.QueryContext(ctx, query, qArgs...)
 	if err != nil {
@@ -672,7 +682,7 @@ func (s *Store) ListReadLists(
 		var rl ReadList
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
+		if err := rows.Scan(&rl.ID, &rl.ShortID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
 			return nil, 0, err
 		}
 		rl.Ordered = ordered != 0
@@ -691,13 +701,23 @@ func (s *Store) ListReadLists(
 }
 
 func (s *Store) ReadListByID(ctx context.Context, id string) (ReadList, error) {
+	item, err := s.readListByIDDirect(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "readlists", "idx_readlists_short_id", id); rErr == nil && resolved != id {
+			return s.readListByIDDirect(ctx, resolved)
+		}
+	}
+	return item, err
+}
+
+func (s *Store) readListByIDDirect(ctx context.Context, id string) (ReadList, error) {
 	userID := UserIDFromContext(ctx)
 	var rl ReadList
 	var ordered int
 	var created, updated string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id,name,summary,ordered,kobo_sync,created_at,updated_at FROM readlists WHERE user_id=? AND id=?`, userID, id,
-	).Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated)
+		`SELECT id,short_id,name,summary,ordered,kobo_sync,created_at,updated_at FROM readlists WHERE user_id=? AND id=?`, userID, id,
+	).Scan(&rl.ID, &rl.ShortID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated)
 	if err != nil {
 		return ReadList{}, err
 	}
@@ -715,7 +735,7 @@ func (s *Store) ReadListByID(ctx context.Context, id string) (ReadList, error) {
 func (s *Store) ReadListsForBook(ctx context.Context, bookID string) ([]ReadList, error) {
 	userID := UserIDFromContext(ctx)
 	rows, err := s.db.QueryContext(ctx, `
-SELECT r.id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at
+SELECT r.id,r.short_id,r.name,r.summary,r.ordered,r.kobo_sync,r.created_at,r.updated_at
 FROM readlists r
 JOIN readlist_books rb ON rb.readlist_id=r.id
 WHERE r.user_id=? AND rb.book_id=?
@@ -729,7 +749,7 @@ ORDER BY r.name COLLATE NOCASE ASC, r.id ASC`, userID, bookID)
 		var rl ReadList
 		var ordered int
 		var created, updated string
-		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
+		if err := rows.Scan(&rl.ID, &rl.ShortID, &rl.Name, &rl.Summary, &ordered, &rl.KoboSync, &created, &updated); err != nil {
 			return nil, err
 		}
 		rl.Ordered = ordered != 0
@@ -816,7 +836,7 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	if opt := koboSyncOption(koboSync); opt != nil {
 		syncEnabled = *opt
 	}
-	id := newOrganizationID("r_")
+	tsid := id.NewTSID()
 	now := nowText()
 	mtx, err := s.beginTx(ctx)
 	if err != nil {
@@ -825,11 +845,11 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	defer mtx.Rollback()
 	tx := mtx.tx
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO readlists(id,user_id,name,summary,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		id, userID, name, strings.TrimSpace(summary), boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
+		`INSERT INTO readlists(id,short_id,user_id,name,summary,ordered,kobo_sync,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		tsid, tsid, userID, name, strings.TrimSpace(summary), boolInt(ordered), boolInt(syncEnabled), now, now); err != nil {
 		return ReadList{}, err
 	}
-	addedBookIDs, err := s.replaceReadListBooksTx(ctx, tx, id, bookIDs)
+	addedBookIDs, err := s.replaceReadListBooksTx(ctx, tx, tsid, bookIDs)
 	if err != nil {
 		return ReadList{}, err
 	}
@@ -841,7 +861,7 @@ func (s *Store) CreateReadList(ctx context.Context, name, summary string, ordere
 	if err := mtx.Commit(); err != nil {
 		return ReadList{}, err
 	}
-	return s.ReadListByID(ctx, id)
+	return s.ReadListByID(ctx, tsid)
 }
 
 func (s *Store) UpdateReadList(
@@ -857,6 +877,7 @@ func (s *Store) UpdateReadList(
 	if err != nil {
 		return ReadList{}, err
 	}
+	id = current.ID
 	userID := UserIDFromContext(ctx)
 	nextName := current.Name
 	if name != nil {
@@ -1231,9 +1252,7 @@ func (s *Store) ReadListBooksPage(
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if q.Size <= 0 || q.Size > 1000 {
-		q.Size = 20
-	}
+	q.Size = ClampBookPageSize(q.Size)
 	if q.Empty {
 		return nil, 0, nil
 	}
@@ -1241,16 +1260,16 @@ func (s *Store) ReadListBooksPage(
 	if err != nil {
 		return nil, 0, err
 	}
-	needSeriesFTS := strings.TrimSpace(q.Search) != "" || len(q.Tags) > 0 || len(q.Authors) > 0
-	needBooksFTS := strings.TrimSpace(q.Search) != ""
-	seriesFTSReady := needSeriesFTS && s.ensureSearchFTSFresh(ctx, "s")
-	booksFTSReady := needBooksFTS && s.ensureSearchFTSFresh(ctx, "b")
-	where, args, empty := buildBookFilters(q, enabledLibs, !s.ShowNSFW(ctx), UserIDFromContext(ctx), seriesFTSReady, booksFTSReady)
+	needSeriesFTS, needBooksFTS := bookQueryNeedsFTS(q)
+	if err := s.requireSearchFTSFreshPair(ctx, needSeriesFTS, needBooksFTS); err != nil {
+		return nil, 0, err
+	}
+	where, args, empty := buildBookFilters(q, enabledLibs, !s.ShowNSFW(ctx), UserIDFromContext(ctx))
 	if empty {
 		return []Book{}, 0, nil
 	}
 	from := ` FROM readlist_books rb JOIN books b ON b.id=rb.book_id`
-	rlArgs := append([]any{readListID}, args...)
+	rlArgs := append([]any{rl.ID}, args...)
 	if where == "" {
 		where = ` WHERE rb.readlist_id=?`
 	} else {
@@ -1258,37 +1277,52 @@ func (s *Store) ReadListBooksPage(
 	}
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*)`+from+where, rlArgs...).Scan(&total); err != nil {
+		if needSeriesFTS || needBooksFTS {
+			return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+		}
 		return nil, 0, err
 	}
 	order := `rb.position ASC, b.id ASC`
-	if !rl.Ordered && strings.TrimSpace(q.Sort) == "" {
+	sortRaw := strings.TrimSpace(q.Sort)
+	if sortRaw == "" && len(q.Sorts) > 0 {
+		sortRaw = strings.TrimSpace(q.Sorts[0])
+	}
+	if !rl.Ordered && sortRaw == "" {
 		order = `b.name COLLATE NOCASE ASC, b.id ASC`
-	} else if strings.TrimSpace(q.Sort) != "" {
-		sortVal := strings.ToLower(strings.TrimSpace(q.Sort))
+	} else if sortRaw != "" {
+		sortVal := strings.ToLower(sortRaw)
 		switch {
 		case strings.HasPrefix(sortVal, "lastmodifieddate"):
-			order = `COALESCE(b.file_modified_at,b.updated_at) ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
+			order = `b.sort_modified_at ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
+		case strings.HasPrefix(sortVal, "filelastmodified"):
+			order = `COALESCE(NULLIF(b.file_modified_at,''), NULLIF(b.content_updated_at,''), b.updated_at) ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
 		case strings.HasPrefix(sortVal, "createddate"):
-			order = `COALESCE(b.file_created_at,b.created_at) ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
+			order = `b.sort_created_at ` + sortDirection(sortVal) + `, rb.position ASC, rb.book_id ASC`
 		case strings.HasPrefix(sortVal, "metadata.title"):
 			order = `b.name COLLATE NOCASE ` + sortDirection(sortVal) + `, b.id ASC`
 		}
 	}
 	query := `
-SELECT b.id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
+SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,
  coalesce(z.page_count,0),b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint` + from + ` LEFT JOIN zip_indexes z INDEXED BY idx_zip_indexes_summary ON z.book_id=b.id` + where + ` ORDER BY ` + order
 	qArgs := append([]any(nil), rlArgs...)
 	if !q.Unpaged {
 		query += ` LIMIT ? OFFSET ?`
-		qArgs = append(qArgs, q.Size, q.Page*q.Size)
+		qArgs = append(qArgs, q.Size, clampedPageOffset(q.Page, q.Size))
 	}
 	rows, err := s.db.QueryContext(ctx, query, qArgs...)
 	if err != nil {
+		if needSeriesFTS || needBooksFTS {
+			return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+		}
 		return nil, 0, err
 	}
 	defer rows.Close()
 	items, err := scanBookRows(rows)
+	if err != nil && (needSeriesFTS || needBooksFTS) {
+		return nil, 0, s.handleSearchFTSQueryError(needSeriesFTS, needBooksFTS, err)
+	}
 	return items, total, err
 }
 
@@ -1297,9 +1331,13 @@ func (s *Store) ReadListSiblingBook(ctx context.Context, readListID, bookID stri
 	if err != nil {
 		return Book{}, err
 	}
+	resolvedBookID, err := s.ResolveBookID(ctx, bookID)
+	if err != nil {
+		return Book{}, err
+	}
 	idx := -1
 	for i, bid := range rl.BookIDs {
-		if bid == bookID {
+		if bid == resolvedBookID {
 			idx = i
 			break
 		}
@@ -1338,7 +1376,7 @@ JOIN readlists r ON r.id=rb.readlist_id AND r.user_id=?
 JOIN books b ON b.id=rb.book_id
 WHERE rb.readlist_id=? AND b.library_id IN ` + Placeholders(len(enabledLibs))
 	if !s.ShowNSFW(ctx) {
-		query += ` AND b.series_id NOT IN (SELECT series_id FROM series_metadata WHERE is_nsfw=1)`
+		query += ` AND NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=b.series_id AND sm.is_nsfw=1)`
 	}
 	query += ` ORDER BY rb.position ASC, rb.book_id ASC LIMIT 1`
 	var sid string

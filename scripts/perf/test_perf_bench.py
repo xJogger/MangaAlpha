@@ -11,13 +11,17 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+import io
 import xml.etree.ElementTree as ET
 
 from mock_webdav import DAV, STAT_KEYS, serve_in_thread
-from perf_bench import (DATABASE, Results, admin_suite, arguments, classify, cold_copy,
+from perf_bench import (BenchError, DATABASE, FIXTURE_VERSION, Results, admin_suite,
+                        arguments, browse_suite, classify, cold_copy, css_attr_value,
                         exit_code_for_report, json_report, main as perf_main,
-                        markdown_report, percentile, run_order, run_version, structural_gate)
+                        markdown_report, percentile, run_order, run_server, run_version,
+                        structural_gate)
 
 
 class MockWebDAVTest(unittest.TestCase):
@@ -181,7 +185,7 @@ class AdminBenchmarkTest(unittest.TestCase):
             binary = Path(directory) / "fixture-server"
             binary.touch()
             args = SimpleNamespace(candidate_binary=binary, startup_timeout=1, timeout=1)
-            fixtures = (Path(directory), {"schemaVersion": 2}, {}, [], "search")
+            fixtures = (Path(directory), {"schemaVersion": FIXTURE_VERSION}, {}, [], "search")
             with patch.multiple(
                 "perf_bench",
                 cold_copy=Mock(return_value=binary.parent),
@@ -393,6 +397,288 @@ class ResultTest(unittest.TestCase):
                 md_text = out_md.read_text(encoding="utf-8")
                 self.assertEqual(md_text.startswith("> [!WARNING]\n"), want_warn, label)
                 self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["status"], report["status"])
+
+
+class ReadinessAndTagBenchmarkTest(unittest.TestCase):
+    def test_fixture_version_and_css_attr_escaping(self):
+        self.assertEqual(FIXTURE_VERSION, 3)
+        self.assertEqual(css_attr_value('Tag"1\\a'), 'Tag\\"1\\\\a')
+        self.assertEqual(css_attr_value("line1\nline2\r"), "line1\\a line2\\d ")
+
+    def test_run_server_polls_health_until_upgrading_clears_before_auth_status(self):
+        def make_resp(payload, status=200):
+            raw = io.BytesIO(json.dumps(payload).encode("utf-8"))
+            raw.status = status
+            return raw
+
+        for label, health_responses in (
+            ("upgrading_then_done", [
+                {"service": "mangaalpha", "status": "ok", "upgrading": True},
+                {"service": "mangaalpha", "status": "ok", "upgrading": True},
+                {"service": "mangaalpha", "status": "ok", "upgrading": False},
+            ]),
+            ("legacy_health_without_upgrading_key", [
+                {"status": "ok"},
+            ]),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                data = root / "data"
+                data.mkdir()
+                binary = root / "server"
+                binary.touch()
+                requested = []
+                health_iter = iter(health_responses)
+                upgrading_state = {"done": False}
+
+                class FakeOpener:
+                    def open(self, url, timeout=2):
+                        path = urlsplit(url).path
+                        requested.append(path)
+                        if path == "/health":
+                            payload = next(health_iter)
+                            if not payload.get("upgrading"):
+                                upgrading_state["done"] = True
+                            return make_resp(payload)
+                        if path == "/admin/api/auth/status":
+                            if not upgrading_state["done"]:
+                                raise HTTPError(url, 503, "maintenance", hdrs=None, fp=None)
+                            return make_resp({"claimed": True})
+                        raise AssertionError(f"unexpected URL {url}")
+
+                class FakeProcess:
+                    def __init__(self, stdout):
+                        stdout.write(b'level=INFO msg="server listening" address=127.0.0.1:43210\n')
+                        stdout.flush()
+                        self._code = None
+
+                    def poll(self):
+                        return self._code
+
+                    def terminate(self):
+                        self._code = 0
+
+                    def wait(self, timeout=None):
+                        self._code = 0
+                        return 0
+
+                with patch("perf_bench.build_opener", return_value=FakeOpener()), \
+                     patch("perf_bench.subprocess.Popen", side_effect=lambda *a, **kw: FakeProcess(kw["stdout"])), \
+                     patch("perf_bench.time.sleep", return_value=None):
+                    with run_server(binary, data, timeout=5) as (origin, startup_ms):
+                        self.assertEqual(origin, "http://127.0.0.1:43210")
+                        self.assertGreaterEqual(startup_ms, 0)
+
+                self.assertEqual(requested[-1], "/admin/api/auth/status")
+                self.assertEqual(requested.count("/admin/api/auth/status"), 1)
+                self.assertEqual(requested.count("/health"), len(health_responses))
+
+    def test_run_server_still_raises_http_5xx_after_health_ready(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            data = root / "data"
+            data.mkdir()
+            binary = root / "server"
+            binary.touch()
+
+            class FakeOpener:
+                def open(self, url, timeout=2):
+                    path = urlsplit(url).path
+                    if path == "/health":
+                        raw = io.BytesIO(json.dumps({"status": "ok", "upgrading": False}).encode("utf-8"))
+                        raw.status = 200
+                        return raw
+                    raise HTTPError(url, 500, "internal error", hdrs=None, fp=None)
+
+            class FakeProcess:
+                def __init__(self, stdout):
+                    stdout.write(b'level=INFO msg="server listening" address=127.0.0.1:43211\n')
+                    stdout.flush()
+                    self._code = None
+
+                def poll(self):
+                    return self._code
+
+                def terminate(self):
+                    self._code = 0
+
+                def wait(self, timeout=None):
+                    self._code = 0
+                    return 0
+
+            with patch("perf_bench.build_opener", return_value=FakeOpener()), \
+                 patch("perf_bench.subprocess.Popen", side_effect=lambda *a, **kw: FakeProcess(kw["stdout"])), \
+                 patch("perf_bench.time.sleep", return_value=None):
+                with self.assertRaises(BenchError) as ctx:
+                    with run_server(binary, data, timeout=5):
+                        pass
+            self.assertEqual(str(ctx.exception), "http_5xx")
+
+    def test_browse_suite_tag_picker_resets_round2_handles_cache_and_matches_exact_tag_name(self):
+        events = []
+        queried_selectors = []
+        clicked_buttons = []
+        state = {
+            "url": "http://127.0.0.1:8080/libraries",
+            "top_items": ["Tag10", "CommonTag"],
+            "visible_items": [],
+            "tag_search_queries": [],
+        }
+
+        class FakeLocator:
+            def __init__(self, selector, parent=None):
+                self.selector = selector
+                self.parent = parent
+
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                events.append(("wait_for", self.selector))
+
+            def count(self):
+                if self.selector == "#f-tag":
+                    return 1
+                if self.selector.startswith('.tax-picker-item[data-tax-name="'):
+                    queried_selectors.append(self.selector)
+                    name = self.selector[len('.tax-picker-item[data-tax-name="'):-2]
+                    return 1 if name in state["visible_items"] else 0
+                return 0
+
+            def is_hidden(self):
+                return False
+
+            def evaluate(self, expr):
+                if self.selector == "#f-tag":
+                    return "BUTTON"
+                return True
+
+            def click(self):
+                events.append(("click", self.selector))
+                if self.selector == "#f-tag":
+                    # Simulate frontend memory cache: populates popover items WITHOUT issuing HTTP request
+                    state["visible_items"] = list(state["top_items"])
+                elif self.selector == 'button.tax-picker-inc[data-tax-act="include"]':
+                    clicked_buttons.append((self.parent.selector, self.selector))
+                    name = self.parent.selector[len('.tax-picker-item[data-tax-name="'):-2]
+                    state["url"] = f"http://127.0.0.1:8080/libraries?tag_all={name}"
+                    state["last_response_url"] = f"http://127.0.0.1:8080/api/v1/series?tag_all={name}"
+
+            def fill(self, value):
+                events.append(("fill", self.selector, value))
+                if self.selector == ".tax-picker-search":
+                    state["tag_search_queries"].append(value)
+                    state["visible_items"] = [value]
+                    state["last_tag_search_url"] = f"http://127.0.0.1:8080/admin/api/bookshelf/tags?q={value}"
+
+            def locator(self, child_selector):
+                return FakeLocator(child_selector, parent=self)
+
+        class FakePage:
+            @property
+            def url(self):
+                return state["url"]
+
+            def is_closed(self):
+                return False
+
+            def locator(self, selector):
+                return FakeLocator(selector)
+
+            def add_init_script(self, _):
+                pass
+
+            def wait_for_function(self, _):
+                pass
+
+            def evaluate(self, _):
+                return {"fcp": 10, "card": 20, "ready": 30}
+
+            @contextmanager
+            def expect_response(self, predicate):
+                box = SimpleNamespace()
+                yield box
+                if state.get("last_tag_search_url"):
+                    url = state.pop("last_tag_search_url")
+                    resp = SimpleNamespace(url=url, ok=True, json=lambda: {"items": [{"name": "Tag1", "count": 1}]})
+                    if not predicate(resp):
+                        raise AssertionError(f"predicate rejected {url}")
+                    box.value = resp
+                    return
+                if state.get("last_response_url"):
+                    url = state.pop("last_response_url")
+                    resp = SimpleNamespace(url=url, ok=True, json=lambda: {})
+                    if not predicate(resp):
+                        raise AssertionError(f"predicate rejected {url}")
+                    box.value = resp
+                    return
+                resp = SimpleNamespace(
+                    url="http://127.0.0.1:8080/api/v1/series?page=0",
+                    ok=True,
+                    json=lambda: {"previousBookId": "b0", "nextBookId": "b2"},
+                )
+                box.value = resp
+
+        gotos = []
+        session = SimpleNamespace(
+            page=FakePage(),
+            timeout=5,
+            network=SimpleNamespace(
+                clear=lambda: None,
+                idle=lambda _p, _t: True,
+                counters=lambda: {"requestCount": 1, "responseBytes": 100, "apiRequestCount": 1, "apiResponseBytes": 50, "http5xxCount": 0},
+                for_path=lambda *paths: [{"ms": 12, "status": 200}],
+            ),
+            goto=lambda path: (
+                gotos.append(path),
+                state.__setitem__("url", f"http://127.0.0.1:8080{path}"),
+                state.__setitem__("last_response_url", "http://127.0.0.1:8080/api/v1/series" if path == "/libraries" else None),
+            ),
+            settings=lambda _: None,
+            call=lambda path, *a, **kw: {"totalPages": 10} if "/series" in path else {},
+        )
+        dav = SimpleNamespace(reset=lambda: None, snapshot=lambda: dict.fromkeys(STAT_KEYS, 0))
+        slots = {
+            "bigSeriesId": "s-big", "medianSeriesId": "s-med", "oneshotSeriesId": "s-one", "unionSeriesId": "s-uni",
+            "firstBookId": "b-1", "midBookId": "b-2", "lastBookId": "b-3", "unionBookId": "b-u",
+        }
+        results = Results()
+
+        tag_scenes = []
+        from perf_bench import shelf_scene as real_shelf_scene
+
+        def tracked_shelf_scene(sess, phase, path="/libraries", action=None, **expected):
+            if "tag_all" in expected or "tag" in expected:
+                tag_scenes.append((expected, state["url"]))
+                return real_shelf_scene(sess, phase, path=path, action=action, **expected)
+            phase.api_paths = ("/api/v1/series",)
+            if action is None:
+                sess.goto(path)
+
+        with patch("perf_bench.shelf_scene", side_effect=tracked_shelf_scene), \
+             patch("perf_bench.wait_cover", return_value=None), \
+             patch("perf_bench.book_ready", return_value=None), \
+             patch("perf_bench.SERIES", {}), \
+             patch("perf_bench.BOOKS", {}):
+            browse_suite(session, dav, results, "lan", "candidate", 1, slots, ["CommonTag", "Tag1"], "query", TimeoutError)
+
+        # Round 1 picked CommonTag from cache without expect_response on #f-tag click;
+        # Round 2 saw tag_all in URL, reset to /libraries, refused to false-match Tag10 for Tag1, and searched Tag1.
+        self.assertEqual(tag_scenes, [
+            ({"tag_all": "CommonTag"}, "http://127.0.0.1:8080/libraries"),
+            ({"tag_all": "Tag1"}, "http://127.0.0.1:8080/libraries"),
+        ])
+        self.assertIn('.tax-picker-item[data-tax-name="CommonTag"]', queried_selectors)
+        self.assertIn('.tax-picker-item[data-tax-name="Tag1"]', queried_selectors)
+        self.assertIn(("wait_for", ".tax-picker-item, .tax-picker-error"), events)
+        self.assertEqual(clicked_buttons, [
+            ('.tax-picker-item[data-tax-name="CommonTag"]', 'button.tax-picker-inc[data-tax-act="include"]'),
+            ('.tax-picker-item[data-tax-name="Tag1"]', 'button.tax-picker-inc[data-tax-act="include"]'),
+        ])
+        self.assertEqual(state["tag_search_queries"], ["Tag1"])
+        report = results.report("smoke", 1, False)
+        self.assertEqual(report["status"], "OK", report)
 
 
 if __name__ == "__main__":

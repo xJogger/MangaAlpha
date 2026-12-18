@@ -95,6 +95,12 @@ func seedRealisticSourceDataDir(t *testing.T, srcDir string) (oldSessionToken st
 		 VALUES('ser-1', 'lib-1', 'cid-1', '青空星図', '青空星図', 1, '` + now + `', '` + now + `', 'scan-1')`,
 		`INSERT INTO books(id, series_id, library_id, file_id, parent_cid, name, size, pick_code, number_sort, created_at, updated_at, seen_scan_id)
 		 VALUES('book-1', 'ser-1', 'lib-1', 'file-1', 'cid-1', 'vol01.cbz', 1024, 'pc1', 1, '` + now + `', '` + now + `', 'scan-1')`,
+		`INSERT INTO collections(id, user_id, name, ordered, created_at, updated_at)
+		 VALUES('col-1', 'admin', 'Canary Shelf Collection', 0, '` + now + `', '` + now + `')`,
+		`INSERT INTO collection_series(collection_id, series_id, position) VALUES('col-1', 'ser-1', 0)`,
+		`INSERT INTO readlists(id, user_id, name, summary, ordered, created_at, updated_at)
+		 VALUES('rl-1', 'admin', 'Canary ReadList', 'summary', 1, '` + now + `', '` + now + `')`,
+		`INSERT INTO readlist_books(readlist_id, book_id, position) VALUES('rl-1', 'book-1', 0)`,
 		`INSERT INTO library_schedules(library_id, enabled, updated_at) VALUES('lib-1', 1, '` + now + `')`,
 		`INSERT INTO library_sweep_prefs(library_id, remembered, extract_local_cover, extract_remote_cover, updated_at)
 		 VALUES('lib-1', 1, 1, 1, '` + now + `')`,
@@ -280,7 +286,8 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if !prepRep.SynthExtmeta || prepRep.SynthExtmetaRows != 200 {
 		t.Fatalf("expected synthetic extmeta with 200 rows, got %+v", prepRep)
 	}
-	if !prepRep.Rollbacks.BangumiRelIdxDropped || prepRep.Rollbacks.BangumiTermsVersion != "5" {
+	if !prepRep.Rollbacks.BangumiRelIdxDropped || prepRep.Rollbacks.BangumiTermsVersion != "5" ||
+		!prepRep.Rollbacks.ShortIDReadyReset || !prepRep.Rollbacks.SeriesSortKeysV2Reset {
 		t.Fatalf("unexpected rollback summary: %+v", prepRep.Rollbacks)
 	}
 
@@ -386,6 +393,7 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		"listen_port", "kobo_base_url", "kobo_compat_host",
 		"bangumi_archive_schedule_json", "bangumi_proxy_url",
 		"cd2_watch_config", "cd2_watch_token_secret", "feedback_code_secret",
+		shortIDReadySettingKey, seriesSortKeysV2SettingKey,
 	} {
 		v, _ := queryKV(ctx, checkDB, "settings", "key", "value", deletedKey)
 		if v != "" {
@@ -425,8 +433,13 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if err := json.Unmarshal(verifyBeforeOut.Bytes(), &beforeRep); err != nil {
 		t.Fatalf("decode pre-upgrade verify JSON: %v\nraw=%s", err, verifyBeforeOut.String())
 	}
-	if beforeRep.Passed || len(beforeRep.Failures) < 5 {
-		t.Fatalf("expected multiple version/index failures before upgrade, got %+v", beforeRep)
+	if beforeRep.Passed || len(beforeRep.Failures) < 7 {
+		t.Fatalf("expected multiple version/index/short_id failures before upgrade, got %+v", beforeRep)
+	}
+	for _, wantTable := range []string{"libraries", "series", "books", "collections", "readlists"} {
+		if beforeRep.EmptyShortIDCounts[wantTable] != 1 {
+			t.Fatalf("pre-upgrade emptyShortIdCounts[%s] = %d, want 1 (report=%+v)", wantTable, beforeRep.EmptyShortIDCounts[wantTable], beforeRep)
+		}
 	}
 
 	// 6. Boot real MangaAlpha app against sandbox, verify `.canary_api_key` authenticates
@@ -461,14 +474,44 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		_ = a.Close()
 		t.Fatalf("GET /health failed: %v", err)
 	}
+	healthBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = a.Close()
-		t.Fatalf("GET /health status = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET /health status = %d, want 200 (body=%s)", resp.StatusCode, string(healthBody))
+	}
+	var initialHealth struct {
+		Status    string `json:"status"`
+		Upgrading bool   `json:"upgrading"`
+	}
+	if err := json.Unmarshal(healthBody, &initialHealth); err != nil || initialHealth.Status != "ok" {
+		_ = a.Close()
+		t.Fatalf("GET /health unexpected payload: err=%v body=%s", err, string(healthBody))
 	}
 	if bootElapsed := time.Since(bootStart); bootElapsed > 5*time.Second {
 		_ = a.Close()
 		t.Fatalf("sandbox boot took %v (> 5s)", bootElapsed)
+	}
+
+	// Wait for UpgradeMaintenanceGate to finish (/health JSON upgrading == false)
+	// before exercising authenticated admin APIs.
+	if err := waitForHealthNotUpgrading(ctx, httpClient, origin, 30*time.Second); err != nil {
+		_ = a.Close()
+		t.Fatal(err)
+	}
+
+	// Wait for all multi-DB background upgrades (including Bangumi companion FTS) to converge.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var pollOut, pollErr bytes.Buffer
+		if run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded"}, &pollOut, &pollErr) == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = a.Close()
+			t.Fatalf("timed out waiting for sandbox background upgrades to converge; last verify output:\n%s", pollOut.String())
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	// Verify `.canary_api_key` works via BOTH X-API-Key and Authorization: Bearer on admin API.
@@ -515,20 +558,6 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		}
 	}
 
-	// Wait for background upgrades to converge (polling read-only verify).
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		var pollOut, pollErr bytes.Buffer
-		if run(ctx, []string{"verify", "--data-dir", dstDir, "--expect-upgraded"}, &pollOut, &pollErr) == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = a.Close()
-			t.Fatalf("timed out waiting for sandbox background upgrades to converge; last verify output:\n%s", pollOut.String())
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
 	// Graceful shutdown.
 	shutCtx, cancelShut := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelShut()
@@ -560,6 +589,8 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 	if !afterRep.Passed ||
 		afterRep.MainFTSSeriesVer != "v4" ||
 		afterRep.MainFTSBooksVer != "v4" ||
+		afterRep.ShortIDReady != "1" ||
+		afterRep.SeriesSortKeysV2 != "1" ||
 		afterRep.BangumiTermsVersion != "6" ||
 		!afterRep.BangumiRelRevIndex ||
 		!afterRep.BangumiFTSDB.Present ||
@@ -568,6 +599,12 @@ func TestCanaryPrepEndToEndPrepareAuthUpgradeVerifyAndBackup(t *testing.T) {
 		len(afterRep.Sidecars) != 1 ||
 		afterRep.Sidecars[0].CJKIndexVersion != "2" {
 		t.Fatalf("unexpected post-upgrade verify report: %+v", afterRep)
+	}
+	for _, tbl := range []string{"libraries", "series", "books", "collections", "readlists"} {
+		cnt, ok := afterRep.EmptyShortIDCounts[tbl]
+		if !ok || cnt != 0 {
+			t.Fatalf("post-upgrade emptyShortIdCounts[%s] = (%d, present=%v), want (0, true)", tbl, cnt, ok)
+		}
 	}
 
 	// Verify dirty Unicode entry inside synthetic sidecar was truly repaired (Kangxi ⿁/⿓ -> 鬼/龙).
@@ -1248,9 +1285,14 @@ VALUES('secondary-admin', 'canaryadmin', ?, 'admin', 1, 1, 1, 0, ?, ?)`,
 			_ = a.Close()
 			t.Fatalf("app.Start: %v", err)
 		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		if err := waitForHealthNotUpgrading(ctx, client, "http://"+a.ListenAddr(), 15*time.Second); err != nil {
+			_ = a.Close()
+			t.Fatal(err)
+		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+a.ListenAddr()+"/admin/api/status", nil)
 		req.Header.Set("X-API-Key", string(keyBytes))
-		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		res, err := client.Do(req)
 		if err != nil {
 			_ = a.Close()
 			t.Fatalf("GET /admin/api/status: %v", err)
@@ -1345,4 +1387,193 @@ CREATE TABLE auth_api_keys (
 			t.Fatalf("ValidateAPIKey on pre-v3.0 prepared DB = (%+v, %v, %v), want valid admin key", rec, ok, err)
 		}
 	})
+}
+
+func waitForHealthNotUpgrading(ctx context.Context, client *http.Client, origin string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastBody string
+	var lastErr error
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/health", nil)
+		if err != nil {
+			return err
+		}
+		res, err := client.Do(req)
+		if err == nil {
+			body, _ := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			lastBody = string(body)
+			if res.StatusCode == http.StatusOK {
+				var payload struct {
+					Status    string `json:"status"`
+					Upgrading bool   `json:"upgrading"`
+				}
+				if json.Unmarshal(body, &payload) == nil && payload.Status == "ok" && !payload.Upgrading {
+					return nil
+				}
+			}
+			lastErr = fmt.Errorf("status=%d body=%s", res.StatusCode, lastBody)
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for /health upgrading=false: %v", lastErr)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestCanaryPrepVerifyRejectsMissingUpgradeFlagsAndEmptyShortIDs(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "sandbox")
+	bgmDir := filepath.Join(dataDir, bangumiDirName)
+	extDir := filepath.Join(dataDir, extmetaDirName)
+	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mainPath := filepath.Join(dataDir, mainDBFilename)
+	store, err := database.OpenWithOptions(mainPath, database.OpenOptions{FTSStartDelay: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO settings(key, value, updated_at) VALUES
+  ('search_fts_series_version', 'v4', ?),
+  ('search_fts_books_version', 'v4', ?),
+  ('short_id_v1_ready', '1', ?),
+  ('series_sort_keys_v2', '1', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	upPath := filepath.Join(extDir, "synth", "upstream.sqlite")
+	scPath := filepath.Join(extDir, synthSourceID+".index.db")
+	upSize, err := generateSynthGalleryV1AndLegacySidecar(ctx, upPath, scPath, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scRW, err := openReadWriteSQLite(scPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scRW.ExecContext(ctx, `UPDATE ext_meta SET value = '2' WHERE key = 'cjk_index_version'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = scRW.Close()
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertSynthMetadataSourceTx(ctx, tx, synthSourceID, synthSourceName, upPath, scPath, 10, upSize, now); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	seedUpgradedBangumiDB(t, filepath.Join(bgmDir, bangumiDBFilename))
+	ftsDB, err := sql.Open("sqlite", database.SQLiteFileURI(filepath.Join(bgmDir, bangumiFTSFilename), "mode=rwc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ftsDB.ExecContext(ctx, `
+CREATE TABLE fts_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO fts_meta(key, value) VALUES
+  ('fts_schema_version', '4'),
+  ('source_sig', 'test-v6|2025-01-01T00:00:00Z|3|t6|d12345678');`); err != nil {
+		_ = ftsDB.Close()
+		t.Fatal(err)
+	}
+	_ = ftsDB.Close()
+
+	runVerifyJSON := func(t *testing.T) (verifyReport, error) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		vErr := run(ctx, []string{"verify", "--data-dir", dataDir, "--expect-upgraded"}, &out, &errBuf)
+		var rep verifyReport
+		if decErr := json.Unmarshal(out.Bytes(), &rep); decErr != nil {
+			t.Fatalf("decode verify JSON: %v\nraw=%s", decErr, out.String())
+		}
+		return rep, vErr
+	}
+	execMain := func(t *testing.T, stmt string, args ...any) {
+		t.Helper()
+		db, err := openReadWriteSQLite(mainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, stmt, args...); err != nil {
+			t.Fatalf("exec %s: %v", stmt, err)
+		}
+	}
+	hasFailurePrefix := func(failures []string, prefix string) bool {
+		for _, f := range failures {
+			if strings.HasPrefix(f, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Baseline: passes when flags == '1' and 5 tables have 0 empty short_ids.
+	if rep, err := runVerifyJSON(t); err != nil || !rep.Passed {
+		t.Fatalf("expected baseline verify to pass, err=%v rep=%+v", err, rep)
+	}
+
+	// Missing upgrade settings flags must fail.
+	execMain(t, `DELETE FROM settings WHERE key IN ('short_id_v1_ready', 'series_sort_keys_v2')`)
+	rep, err := runVerifyJSON(t)
+	if err == nil || rep.Passed ||
+		!hasFailurePrefix(rep.Failures, "main_short_id_v1_ready_mismatch:") ||
+		!hasFailurePrefix(rep.Failures, "main_series_sort_keys_v2_mismatch:") {
+		t.Fatalf("expected missing upgrade flags to fail verify, err=%v rep=%+v", err, rep)
+	}
+	execMain(t, `INSERT INTO settings(key, value, updated_at) VALUES ('short_id_v1_ready', '1', ?), ('series_sort_keys_v2', '1', ?)`, now, now)
+
+	// Empty short_id in any of the 5 tables must fail.
+	execMain(t, `INSERT INTO libraries(id, short_id, name, provider_type, root_cid, root_path, enabled, created_at, updated_at)
+VALUES('l1', '', 'L1', 'local', 'local:l1', '/tmp/l1', 1, ?, ?)`, now, now)
+	execMain(t, `INSERT INTO series(id, short_id, library_id, cid, name, relative_path, books_count, created_at, updated_at, seen_scan_id)
+VALUES('s1', '', 'l1', 'c1', 'S1', 'S1', 1, ?, ?, 'scan')`, now, now)
+	execMain(t, `INSERT INTO books(id, short_id, series_id, library_id, file_id, parent_cid, name, size, pick_code, number_sort, created_at, updated_at, seen_scan_id)
+VALUES('b1', '', 's1', 'l1', 'f1', 'c1', '01.cbz', 100, '', 1, ?, ?, 'scan')`, now, now)
+	execMain(t, `INSERT INTO collections(id, short_id, user_id, name, ordered, created_at, updated_at)
+VALUES('col1', '', 'admin', 'Col1', 0, ?, ?)`, now, now)
+	execMain(t, `INSERT INTO readlists(id, short_id, user_id, name, summary, ordered, created_at, updated_at)
+VALUES('rl1', '', 'admin', 'RL1', '', 1, ?, ?)`, now, now)
+
+	rep, err = runVerifyJSON(t)
+	if err == nil || rep.Passed {
+		t.Fatalf("expected empty short_id rows to fail verify, err=%v rep=%+v", err, rep)
+	}
+	for _, tbl := range []string{"libraries", "series", "books", "collections", "readlists"} {
+		if !hasFailurePrefix(rep.Failures, "main_empty_short_id:"+tbl+":count=1") {
+			t.Fatalf("missing expected failure for %s empty short_id: %+v", tbl, rep.Failures)
+		}
+	}
+
+	// Populate all 5 short_ids -> verify MUST PASS.
+	for _, stmt := range []string{
+		`UPDATE libraries SET short_id = '0123456789ABC' WHERE id = 'l1'`,
+		`UPDATE series SET short_id = '0123456789ABD' WHERE id = 's1'`,
+		`UPDATE books SET short_id = '0123456789ABE' WHERE id = 'b1'`,
+		`UPDATE collections SET short_id = '0123456789ABF' WHERE id = 'col1'`,
+		`UPDATE readlists SET short_id = '0123456789ABG' WHERE id = 'rl1'`,
+	} {
+		execMain(t, stmt)
+	}
+	if rep, err := runVerifyJSON(t); err != nil || !rep.Passed {
+		t.Fatalf("expected verify to pass after populating all 5 short_ids, err=%v rep=%+v", err, rep)
+	}
 }

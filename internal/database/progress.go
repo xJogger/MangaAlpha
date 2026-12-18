@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -1036,11 +1035,11 @@ selected AS (
  SELECT day_key,group_key,latest FROM groups
  ORDER BY day_key DESC,latest DESC,group_key LIMIT ? OFFSET ?
 )
-SELECT totals.group_count,totals.book_count,g.day_key,g.group_key,b.id,
+SELECT totals.group_count,totals.book_count,g.day_key,g.group_key,b.id,coalesce(b.short_id,''),
  coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.file_id,''),coalesce(b.name,''),coalesce(b.size,0),coalesce(b.sha1,''),
  b.file_created_at,b.file_modified_at,coalesce(b.effective_number_sort,0),coalesce(b.created_at,''),coalesce(b.updated_at,''),
  coalesce(z.page_count,0),coalesce(b.epub_mode_override,''),coalesce(b.epub_layout,''),coalesce(b.epub_layout_version,''),coalesce(b.reading_dir_hint,''),
- coalesce(s.name,''),coalesce(s.one_shot,0),coalesce(s.one_shot_override,0),coalesce(s.books_count,0),coalesce(sm.title,''),sm.authors_json,sm.bgm_subject_id,
+ coalesce(s.short_id,''),coalesce(s.name,''),coalesce(s.one_shot,0),coalesce(s.one_shot_override,0),coalesce(s.books_count,0),coalesce(sm.title,''),sm.authors_json,sm.bgm_subject_id,
  coalesce(bm.title,''),coalesce(bm.title_lock,0),coalesce(bm.explicit_empty,0),
  coalesce(p.completed,0),p.page,p.read_date,p.completed_at,coalesce(p.updated_at,'')
 FROM (SELECT count(*) AS group_count,coalesce(sum(book_count),0) AS book_count FROM groups) totals
@@ -1066,11 +1065,11 @@ ORDER BY g.day_key DESC,g.latest DESC,g.group_key,a.sort_at DESC,a.book_id ASC`
 		var subject, page sql.NullInt64
 		var created, updated, progressUpdated string
 		var bookOverrides int
-		if err := rows.Scan(&out.TotalElements, &out.TotalBooks, &day, &key, &id,
+		if err := rows.Scan(&out.TotalElements, &out.TotalBooks, &day, &key, &id, &b.ShortID,
 			&b.SeriesID, &b.LibraryID, &b.FileID, &b.Name, &b.Size, &b.SHA1,
 			&fileCreated, &fileModified, &b.NumberSort, &created, &updated,
 			&b.PageCount, &b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint,
-			&sr.Name, &sr.OneShot, &sr.OneShotOverride, &sr.BooksCount, &meta.Title, &authors, &subject,
+			&sr.ShortID, &sr.Name, &sr.OneShot, &sr.OneShotOverride, &sr.BooksCount, &meta.Title, &authors, &subject,
 			&item.BookMetadata.Title, &item.BookMetadata.TitleLock, &bookOverrides,
 			&progress.Completed, &page, &readDate, &completedAt, &progressUpdated); err != nil {
 			return out, err
@@ -1125,9 +1124,7 @@ func (s *Store) OnDeckBooks(ctx context.Context, q OnDeckQuery) ([]Book, int64, 
 	if q.Page < 0 {
 		q.Page = 0
 	}
-	if q.Size <= 0 || q.Size > 500 {
-		q.Size = 20
-	}
+	q.Size = ClampSeriesPageSize(q.Size)
 	enabledLibs, err := s.catalogLibraryIDs(ctx, q.LibraryIDs)
 	if err != nil {
 		return nil, 0, err
@@ -1139,7 +1136,7 @@ func (s *Store) OnDeckBooks(ctx context.Context, q OnDeckQuery) ([]Book, int64, 
 	userID := UserIDFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
 	limit := q.Size
-	offset := min(q.Page, math.MaxInt/q.Size) * q.Size
+	offset := clampedPageOffset(q.Page, q.Size)
 	if q.Unpaged {
 		limit = unpagedBooksLimit()
 		offset = 0
@@ -1192,7 +1189,7 @@ _page AS (
   LIMIT ? OFFSET ?
 )
 SELECT
-  b.id,coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.file_id,''),coalesce(b.parent_cid,''),
+  b.id,coalesce(b.short_id,''),coalesce(b.series_id,''),coalesce(b.library_id,''),coalesce(b.file_id,''),coalesce(b.parent_cid,''),
   coalesce(b.name,''),coalesce(b.size,0),coalesce(b.pick_code,''),coalesce(b.sha1,''),
   b.file_created_at,b.file_modified_at,coalesce(b.effective_number_sort,0),coalesce(b.created_at,''),coalesce(b.updated_at,''),
   coalesce(z.page_count,0),coalesce(b.epub_mode_override,''),coalesce(b.epub_layout,''),
@@ -1214,7 +1211,7 @@ ORDER BY _page.last_read_at DESC, _page.series_id ASC`
 		var id, fileCreated, fileModified sql.NullString
 		var created, updated string
 		if err := rows.Scan(
-			&id, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
+			&id, &item.ShortID, &item.SeriesID, &item.LibraryID, &item.FileID, &item.ParentCID,
 			&item.Name, &item.Size, &item.PickCode, &item.SHA1, &fileCreated, &fileModified,
 			&item.NumberSort, &created, &updated, &item.PageCount,
 			&item.EPUBModeOverride, &item.EPUBLayout, &item.EPUBLayoutVersion, &item.ReadingDirHint,

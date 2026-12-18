@@ -395,6 +395,59 @@ export class SubpathUtil {
         encoding="utf-8",
     )
 
+    # 5b. Route single-source throat (W1): resolve canonical /series/:seriesId/book/:bookId paths via KomgaHostBridge
+    app_routes_ts = root / "src" / "base" / "AppRoute.constants.ts"
+    replace_exact(
+        app_routes_ts,
+        "import { UrlUtil } from '@/lib/UrlUtil.ts';",
+        "import { UrlUtil } from '@/lib/UrlUtil.ts';\nimport { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';",
+    )
+    replace_exact(
+        app_routes_ts,
+        """            reader: {
+                match: 'chapter/:chapterNum',
+                path: (mangaId: MangaIdInfo['id'], chapterNum: ChapterSourceOrderInfo['sourceOrder']) =>
+                    `/manga/${mangaId}/chapter/${chapterNum}`,
+            },""",
+        """            reader: {
+                match: 'chapter/:chapterNum',
+                path: (mangaId: MangaIdInfo['id'], chapterNum: ChapterSourceOrderInfo['sourceOrder']) => {
+                    const route = KomgaHostBridge.resolveBookRoute(mangaId, chapterNum);
+                    if (route) {
+                        return `/series/${encodeURIComponent(route.seriesId)}/book/${encodeURIComponent(route.bookId)}`;
+                    }
+                    return `/manga/${mangaId}/chapter/${chapterNum}`;
+                },
+            },""",
+    )
+    replace_exact(
+        app_routes_ts,
+        """    reader: {
+        match: '/manga/:mangaId/chapter/:chapterSourceOrder/*',
+        path: (mangaId: MangaIdInfo['id'], chapterSourceOrder: ChapterSourceOrderInfo['sourceOrder']) =>
+            `/manga/${mangaId}/chapter/${chapterSourceOrder}`,
+        state: (state: RouteStateReader) => ({ ...state }),
+    },""",
+        """    reader: {
+        match: '/series/:seriesId/book/:bookId/*',
+        path: (mangaId: MangaIdInfo['id'], chapterSourceOrder: ChapterSourceOrderInfo['sourceOrder']) => {
+            const route = KomgaHostBridge.resolveBookRoute(mangaId, chapterSourceOrder);
+            if (route) {
+                return `/series/${encodeURIComponent(route.seriesId)}/book/${encodeURIComponent(route.bookId)}`;
+            }
+            return `/manga/${mangaId}/chapter/${chapterSourceOrder}`;
+        },
+        state: (state: RouteStateReader) => ({ ...state }),
+    },""",
+    )
+
+    use_back_button_ts = root / "src" / "base" / "hooks" / "useBackButton.ts"
+    replace_exact(
+        use_back_button_ts,
+        "export const READER_REGEX = /\\/manga\\/[0-9]+\\/chapter\\/[0-9]+/g;",
+        "export const READER_REGEX = /\\/(?:series\\/[^/]+\\/book\\/[^/]+|manga\\/[0-9]+\\/chapter\\/[0-9]+)/g;",
+    )
+
     # 6. AuthManager: session cookie auth is handled by fake-komga-115 HTTP middleware
     auth_ts = root / "src" / "features" / "authentication" / "AuthManager.ts"
     replace_exact(
@@ -1188,7 +1241,33 @@ export const ReaderGeneralSettings = (""",
     replace_exact(
         reader_screen,
         "import { useReaderResetStates }",
-        "import { ReaderService } from '@/features/reader/services/ReaderService.ts';\nimport { useReaderResetStates }",
+        "import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';\nimport { ReaderService } from '@/features/reader/services/ReaderService.ts';\nimport { useReaderResetStates }",
+    )
+    replace_exact(
+        reader_screen,
+        """    const { chapterSourceOrder: paramChapterSourceOrder, mangaId: paramMangaId } = useParams<{
+        chapterSourceOrder: string;
+        mangaId: string;
+    }>();
+    const chapterSourceOrder = Number(paramChapterSourceOrder);
+    const mangaId = Number(paramMangaId);""",
+        """    const {
+        seriesId: paramSeriesId,
+        bookId: paramBookId,
+        chapterSourceOrder: paramChapterSourceOrder,
+        mangaId: paramMangaId,
+    } = useParams<{
+        seriesId?: string;
+        bookId?: string;
+        chapterSourceOrder?: string;
+        mangaId?: string;
+    }>();
+    const resolvedMemoryIds =
+        paramSeriesId && paramBookId ? KomgaHostBridge.resolveMemoryIds(paramSeriesId, paramBookId) : null;
+    const chapterSourceOrder = resolvedMemoryIds
+        ? resolvedMemoryIds.chapterSourceOrder
+        : Number(paramChapterSourceOrder);
+    const mangaId = resolvedMemoryIds ? resolvedMemoryIds.mangaId : Number(paramMangaId);""",
     )
     replace_exact(
         reader_screen,
@@ -1315,7 +1394,12 @@ import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSw
         reader_viewer,
         "    const { resumeMode = ReaderResumeMode.START } = useLocation<RouteStateReader>().state ?? STABLE_EMPTY_OBJECT;",
         """    const { pathname, search, hash, state } = useLocation<RouteStateReader>();
-    const { chapterSourceOrder, mangaId } = useParams();
+    const { seriesId, bookId, chapterSourceOrder, mangaId } = useParams<{
+        seriesId?: string;
+        bookId?: string;
+        chapterSourceOrder?: string;
+        mangaId?: string;
+    }>();
     const navigate = useNavigate();
     const { resumeMode = ReaderResumeMode.LAST_READ } = state ?? STABLE_EMPTY_OBJECT;
     const [settingsReturnPage] = useState(() => {
@@ -1324,11 +1408,14 @@ import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSw
     });
 
     useEffect(() => {
+        const resolvedIds = seriesId && bookId ? KomgaHostBridge.resolveMemoryIds(seriesId, bookId) : null;
+        const routeMangaId = resolvedIds ? resolvedIds.mangaId : Number(mangaId);
+        const routeChapterOrder = resolvedIds ? resolvedIds.chapterSourceOrder : Number(chapterSourceOrder);
         if (
             isCurrentChapterReady &&
             currentChapter &&
-            currentChapter.mangaId === Number(mangaId) &&
-            currentChapter.sourceOrder === Number(chapterSourceOrder) &&
+            currentChapter.mangaId === routeMangaId &&
+            currentChapter.sourceOrder === routeChapterOrder &&
             resumeMode === ReaderResumeMode.START
         ) {
             navigate({ pathname, search, hash }, {
@@ -1336,7 +1423,7 @@ import { attachReaderTouchSwipe, isSwipePagedReadingMode } from '@/host/ReaderSw
                 state: { ...state, resumeMode: ReaderResumeMode.LAST_READ },
             });
         }
-    }, [isCurrentChapterReady, currentChapter, chapterSourceOrder, mangaId, resumeMode, navigate, pathname, search, hash, state]);
+    }, [isCurrentChapterReady, currentChapter, seriesId, bookId, chapterSourceOrder, mangaId, resumeMode, navigate, pathname, search, hash, state]);
 
     useEffect(() => {
         if (settingsReturnPage && settingsReturnPage === KomgaHostBridge.settingsReturnPage) {
@@ -1486,9 +1573,12 @@ import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';""",
     replace_exact(
         reader_service,
         "        ReactRouter.navigate(AppRoutes.reader.path(chapter.mangaId, chapter.sourceOrder), {\n            replace: true,",
-        """        ReactRouter.navigate({
+        """        const nextSearchParams = new URLSearchParams(window.location.search);
+        nextSearchParams.delete('page');
+        const nextSearch = nextSearchParams.toString();
+        ReactRouter.navigate({
             pathname: AppRoutes.reader.path(chapter.mangaId, chapter.sourceOrder),
-            search: window.location.search,
+            search: nextSearch ? `?${nextSearch}` : '',
         }, {
             replace: true,""",
     )

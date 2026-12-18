@@ -288,7 +288,20 @@ func relDirDepth(relDir string) int {
 	return strings.Count(relDir, "/") + 1
 }
 
+func sanitizeIngestTime(t, batchNow time.Time) time.Time {
+	s := database.SanitizeFileTime(t, batchNow)
+	if s == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed.UTC()
+}
+
 func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry) ([]database.ScopedRefreshDir, bool, bool, bool, string, error) {
+	batchNow := c.nowFn().UTC()
 	lib := entry.library
 	rootClean, err := c.callLocalCleanRoot(ctx, lib.RootPath)
 	if err != nil {
@@ -399,7 +412,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		rootResolved: true,
 	}
 	startReal := rootResolved
-	startMod := c.nowFn()
+	startMod := batchNow
 	if !localfs.IsDocumentRoot(rootClean) && relDir != "." {
 		if fullPath, pErr := localfs.ResolveSafePath(rootClean, relDir); pErr == nil {
 			if info, sErr := c.callLocalStat(ctx, fullPath); sErr == nil {
@@ -494,8 +507,8 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 					FileID:         e.RelPath,
 					Name:           e.Name,
 					Size:           e.Size,
-					FileCreatedAt:  e.ModifiedAt,
-					FileModifiedAt: e.ModifiedAt,
+					FileCreatedAt:  sanitizeIngestTime(e.ModifiedAt, batchNow),
+					FileModifiedAt: sanitizeIngestTime(e.ModifiedAt, batchNow),
 				})
 			}
 		}
@@ -510,7 +523,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 			ParentCID:    cur.relDir,
 			DirName:      dirName,
 			RelativePath: fullRel,
-			ModifiedAt:   cur.modTime,
+			ModifiedAt:   sanitizeIngestTime(cur.modTime, batchNow),
 			Files:        comics,
 		})
 	}
@@ -578,6 +591,7 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 	if c.webdav == nil {
 		return nil, false, errors.New("WebDAV manager is not configured")
 	}
+	batchNow := c.nowFn().UTC()
 	lib := entry.library
 	account, err := c.store.WebDAVAccountSecret(ctx, lib.WebDAVAccountID)
 	if err != nil {
@@ -708,8 +722,8 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 					Name:           e.Name,
 					Size:           e.Size,
 					SHA1:           e.ETag,
-					FileCreatedAt:  e.ModifiedAt,
-					FileModifiedAt: e.ModifiedAt,
+					FileCreatedAt:  sanitizeIngestTime(e.ModifiedAt, batchNow),
+					FileModifiedAt: sanitizeIngestTime(e.ModifiedAt, batchNow),
 				})
 			}
 		}
@@ -725,14 +739,14 @@ func (c *Coordinator) collectWebDAVDirs(ctx context.Context, entry *pendingEntry
 			if existingMod, ok := c.existingSeriesModifiedAt(ctx, lib.ID, cur.relDir); ok {
 				dirMod = existingMod
 			} else {
-				dirMod = c.nowFn()
+				dirMod = batchNow
 			}
 		}
 		out = append(out, database.ScopedRefreshDir{
 			ParentCID:    cur.relDir,
 			DirName:      dirName,
 			RelativePath: fullRel,
-			ModifiedAt:   dirMod,
+			ModifiedAt:   sanitizeIngestTime(dirMod, batchNow),
 			Files:        comics,
 		})
 	}
@@ -761,6 +775,7 @@ func (c *Coordinator) collect115Dirs(
 	if c.one115 == nil {
 		return nil, false, false, "", errors.New("115 client is not configured")
 	}
+	batchNow := c.nowFn().UTC()
 	lib := entry.library
 
 	probe115RootNonEmpty := func() error {
@@ -995,8 +1010,8 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 				Size:           f.Size,
 				PickCode:       f.PickCode,
 				SHA1:           f.SHA1,
-				FileCreatedAt:  f.CreatedAt,
-				FileModifiedAt: f.ModifiedAt,
+				FileCreatedAt:  sanitizeIngestTime(f.CreatedAt, batchNow),
+				FileModifiedAt: sanitizeIngestTime(f.ModifiedAt, batchNow),
 			})
 		}
 
@@ -1004,7 +1019,7 @@ LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
 			ParentCID:    cur.cid,
 			DirName:      cur.name,
 			RelativePath: cur.relPath,
-			ModifiedAt:   cur.modTime,
+			ModifiedAt:   sanitizeIngestTime(cur.modTime, batchNow),
 			Files:        comics,
 		})
 		listedCID[cur.cid] = true

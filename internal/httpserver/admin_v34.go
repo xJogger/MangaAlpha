@@ -49,7 +49,7 @@ func (s *Server) patchSeriesOneShot(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"seriesId":         series.ID,
+			"seriesId":         series.PublicID(),
 			"oneShot":          series.OneShot,
 			"oneShotOverride":  series.OneShotOverride,
 			"effectiveOneShot": series.EffectiveOneShot(),
@@ -124,7 +124,7 @@ func (s *Server) putBookCustomCover(w http.ResponseWriter, r *http.Request) {
 		bm.CoverSource = "custom"
 	}
 	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
-		"bookId":         book.ID,
+		"bookId":         book.PublicID(),
 		"coverSource":    bookCoverSource(bm),
 		"hasCustomCover": bm.CustomCoverPath != "" || bm.CustomCoverURL != "",
 		"customCoverUrl": bm.CustomCoverURL,
@@ -199,7 +199,7 @@ func (s *Server) deleteBookCustomCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
-		"bookId": book.ID, "hasCustomCover": false, "customCoverUrl": "", "coverSource": bookCoverSource(meta),
+		"bookId": book.PublicID(), "hasCustomCover": false, "customCoverUrl": "", "coverSource": bookCoverSource(meta),
 	})
 }
 
@@ -225,7 +225,7 @@ func (s *Server) patchBookCoverSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeBookCoverUpdate(w, r, book.ID, map[string]any{
-		"bookId": book.ID, "coverSource": bookCoverSource(database.BookMetadata{CoverSource: req.CoverSource}),
+		"bookId": book.PublicID(), "coverSource": bookCoverSource(database.BookMetadata{CoverSource: req.CoverSource}),
 	})
 }
 
@@ -325,7 +325,7 @@ func (s *Server) refreshBookComicInfo(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusBadGateway, "COMICINFO_REFRESH_FAILED", "Failed to read ComicInfo from the comic archive.")
 	default:
-		writeJSON(w, http.StatusOK, map[string]string{"bookId": book.ID, "status": status})
+		writeJSON(w, http.StatusOK, map[string]string{"bookId": book.PublicID(), "status": status})
 	}
 }
 

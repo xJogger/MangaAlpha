@@ -1275,3 +1275,159 @@ WHERE r.relation_type = ? AND r.subject_id IN (?)`, 1003, 1001)
 		}
 	})
 }
+
+func TestArchiveIndexHasPendingStartupUpgradeTracksCompanionFTS(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("v6_missing_companion_fts_and_warm_restart", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "bangumi-archive.db")
+		seedV5ArchiveWithRelationsFixture(t, dbPath, 15)
+		// Upgrade schema & reverse index ahead of time, leaving ONLY companion FTS missing.
+		editLocalArchive(t, dir, `
+UPDATE meta SET value='6' WHERE key='terms_schema_version';
+CREATE INDEX IF NOT EXISTS idx_bgm_subject_relations_rel
+ ON bgm_subject_relations(relation_type, related_subject_id, subject_id);`)
+
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := idx.WaitStartupUpgrade(waitCtx); err != nil {
+			_ = idx.Close()
+			t.Fatalf("WaitStartupUpgrade: %v", err)
+		}
+		if !idx.FTSReady() {
+			_ = idx.Close()
+			t.Fatal("expected companion FTS ready after WaitStartupUpgrade")
+		}
+		if idx.HasPendingStartupUpgrade() {
+			_ = idx.Close()
+			t.Fatal("expected HasPendingStartupUpgrade() == false after WaitStartupUpgrade")
+		}
+		if err := idx.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Routine warm restart: companion FTS mounts synchronously with no ftsDoneCh -> HasPendingStartupUpgrade() == false.
+		reopened, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		if reopened.HasPendingStartupUpgrade() {
+			t.Fatal("routine warm restart with up-to-date companion FTS must report HasPendingStartupUpgrade() == false")
+		}
+		if !reopened.FTSReady() {
+			t.Fatal("routine warm restart must mount companion FTS synchronously")
+		}
+	})
+
+	t.Run("open_fts_channel_keeps_pending_and_blocks_wait", func(t *testing.T) {
+		dir := t.TempDir()
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		// Simulate completed/nil upgradeDoneCh with an active companion FTS build channel.
+		closedUp := make(chan struct{})
+		close(closedUp)
+		openFTS := make(chan struct{})
+		idx.mu.Lock()
+		idx.upgradeDoneCh = closedUp
+		idx.ftsDoneCh = openFTS
+		idx.mu.Unlock()
+
+		if !idx.HasPendingStartupUpgrade() {
+			t.Fatal("expected HasPendingStartupUpgrade() == true while ftsDoneCh is open")
+		}
+		shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer shortCancel()
+		if err := idx.WaitStartupUpgrade(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("WaitStartupUpgrade with open ftsDoneCh = %v, want context.DeadlineExceeded", err)
+		}
+
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			close(openFTS)
+		}()
+		waitCtx, waitCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer waitCancel()
+		if err := idx.WaitStartupUpgrade(waitCtx); err != nil {
+			t.Fatalf("WaitStartupUpgrade after closing ftsDoneCh: %v", err)
+		}
+		if idx.HasPendingStartupUpgrade() {
+			t.Fatal("expected HasPendingStartupUpgrade() == false once ftsDoneCh closes")
+		}
+	})
+
+	t.Run("v5_upgrade_chain_waits_for_companion_fts", func(t *testing.T) {
+		dir := t.TempDir()
+		seedV5ArchiveWithRelationsFixture(t, filepath.Join(dir, "bangumi-archive.db"), 20)
+		idx, err := NewArchiveIndex(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idx.Close()
+
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := idx.WaitStartupUpgrade(waitCtx); err != nil {
+			t.Fatalf("WaitStartupUpgrade(v5): %v", err)
+		}
+		if !idx.FTSReady() {
+			t.Fatal("expected companion FTS ready when WaitStartupUpgrade returns after v5 upgrade")
+		}
+		if idx.HasPendingStartupUpgrade() {
+			t.Fatal("expected HasPendingStartupUpgrade() == false after WaitStartupUpgrade returns")
+		}
+	})
+}
+
+func TestServiceDeferredBackgroundLoopsGateAndClose(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "bgm-deferred.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Close without ever starting background loops must return cleanly and ignore late StartBackgroundLoops.
+	svc1, err := NewServiceDeferred(store, filepath.Join(dir, "bgm1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc1.BackgroundLoopsStarted() {
+		t.Fatal("NewServiceDeferred must not start background loops before StartBackgroundLoops")
+	}
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("Close before StartBackgroundLoops: %v", err)
+	}
+	svc1.StartBackgroundLoops()
+	if svc1.BackgroundLoopsStarted() {
+		t.Fatal("StartBackgroundLoops after Close must be a no-op")
+	}
+
+	// 2. StartBackgroundLoops launches loops once (idempotent) and Close drains them cleanly.
+	svc2, err := NewServiceDeferred(store, filepath.Join(dir, "bgm2"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc2.BackgroundLoopsStarted() {
+		t.Fatal("expected BackgroundLoopsStarted() == false initially")
+	}
+	svc2.StartBackgroundLoops()
+	svc2.StartBackgroundLoops()
+	if !svc2.BackgroundLoopsStarted() {
+		t.Fatal("expected BackgroundLoopsStarted() == true after StartBackgroundLoops")
+	}
+	if err := svc2.Close(); err != nil {
+		t.Fatalf("Close after StartBackgroundLoops: %v", err)
+	}
+}

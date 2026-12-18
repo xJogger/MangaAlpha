@@ -21,17 +21,19 @@ import (
 )
 
 const (
-	legacyMainDBName         = "fake-komga-115.db"
-	legacyBangumiDirName     = "bangumi"
-	legacyBangumiDBName      = "bangumi-archive.db"
-	legacyBangumiFTSName     = "bangumi-archive.fts.db"
-	legacyExtmetaDirName     = "extmeta"
-	legacyExtmetaSourceID    = "perf_legacy_gallery"
-	legacyExtmetaSourceName  = "Perf Legacy Gallery"
-	legacyTermsSchemaVersion = "5"
-	legacyCJKIndexVersion    = "1"
-	legacyMainFTSVersion     = "v3"
-	legacyFixtureStamp       = "2025-01-01T00:00:00Z"
+	legacyMainDBName           = "fake-komga-115.db"
+	legacyBangumiDirName       = "bangumi"
+	legacyBangumiDBName        = "bangumi-archive.db"
+	legacyBangumiFTSName       = "bangumi-archive.fts.db"
+	legacyExtmetaDirName       = "extmeta"
+	legacyExtmetaSourceID      = "perf_legacy_gallery"
+	legacyExtmetaSourceName    = "Perf Legacy Gallery"
+	legacyTermsSchemaVersion   = "5"
+	legacyCJKIndexVersion      = "1"
+	legacyMainFTSVersion       = "v3"
+	shortIDReadySettingKey     = "short_id_v1_ready"
+	seriesSortKeysV2SettingKey = "series_sort_keys_v2"
+	legacyFixtureStamp         = "2025-01-01T00:00:00Z"
 	// Strictly exceeds extmeta surgicalPatchThreshold() = 100_000 so default
 	// legacy fixtures exercise in-place surgical patching rather than full rebuild.
 	defaultLegacyExtmetaRows = 100001
@@ -117,7 +119,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&options.WebDAVURL, "webdav-url", "", "optional loopback mock WebDAV base URL")
 	flags.StringVar(&options.WebDAVUser, "webdav-user", "perfdav", "mock WebDAV username")
 	flags.StringVar(&options.WebDAVPass, "webdav-pass", "perfdavpass", "mock WebDAV password")
-	flags.BoolVar(&legacyOpts.Enabled, "with-legacy-aux-dbs", false, "generate legacy v5 Bangumi archive (without reverse relation index), v1 gallery_v1 sidecar, and v3 main FTS versions")
+	flags.BoolVar(&legacyOpts.Enabled, "with-legacy-aux-dbs", false, "generate legacy v5 Bangumi archive (without reverse relation index), v1 gallery_v1 sidecar, v3 main FTS versions, and pre-TSID upgrade gate state")
 	flags.IntVar(&legacyOpts.BgmSubjects, "legacy-bgm-subjects", 50000, "Bangumi subject count when --with-legacy-aux-dbs is set")
 	flags.IntVar(&legacyOpts.BgmRelations, "legacy-bgm-relations", 50000, "Bangumi relation count when --with-legacy-aux-dbs is set")
 	flags.IntVar(&legacyOpts.ExtmetaRows, "legacy-extmeta-rows", defaultLegacyExtmetaRows, "gallery_v1 sidecar row count when --with-legacy-aux-dbs is set")
@@ -807,6 +809,36 @@ ON CONFLICT(id) DO UPDATE SET
 		); err != nil {
 			return err
 		}
+	}
+
+	// Seed 1 synthetic legacy collection & readlist with empty short_id so
+	// UpgradeMaintenanceGate backfills all 5 short_id tables (libraries, series,
+	// books, collections, readlists) and canaryprep verify --expect-upgraded
+	// exercises the full 5-table contract. INVARIANT(§2.9)
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO collections(id, short_id, user_id, name, ordered, created_at, updated_at)
+VALUES('perf-legacy-collection', '', ?, 'Perf Legacy Collection', 0, ?, ?)
+ON CONFLICT(id) DO UPDATE SET short_id = '', updated_at = excluded.updated_at`,
+		database.PrimaryAdminUserID, now, now,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO readlists(id, short_id, user_id, name, summary, ordered, created_at, updated_at)
+VALUES('perf-legacy-readlist', '', ?, 'Perf Legacy ReadList', 'Synthetic legacy readlist for upgrade verification', 1, ?, ?)
+ON CONFLICT(id) DO UPDATE SET short_id = '', updated_at = excluded.updated_at`,
+		database.PrimaryAdminUserID, now, now,
+	); err != nil {
+		return err
+	}
+
+	// Reset UpgradeMaintenanceGate completion markers so startup runs the full
+	// fused 5-table TSID + two-tier sort-key + FTS v4 upgrade (matching canaryprep prepare).
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM settings WHERE key IN (?, ?)`,
+		shortIDReadySettingKey, seriesSortKeysV2SettingKey,
+	); err != nil {
+		return err
 	}
 
 	for _, kv := range [][2]string{

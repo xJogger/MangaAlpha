@@ -55,15 +55,19 @@ type Service struct {
 	tracker *trackerManager
 	logger  *slog.Logger
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	jobs       chan scrapeJob
-	scrapeDone chan struct{}
-	rankDone   chan struct{}
-	schedDone  chan struct{}
-	nowFunc    func() time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
+	jobs        chan scrapeJob
+	scrapeDone  chan struct{}
+	rankDone    chan struct{}
+	schedDone   chan struct{}
+	syncPending chan syncRequest
+	enqueueSync func(bool)
+	nowFunc     func() time.Time
 
 	mu                    sync.Mutex
+	closed                bool
+	bgLoopsStarted        bool
 	archiveWorkers        sync.WaitGroup
 	queued                map[string]string
 	activeRunID           string
@@ -80,6 +84,17 @@ type scrapeJob struct {
 }
 
 func NewService(store *database.Store, dataDir string, logger *slog.Logger) (*Service, error) {
+	return newService(store, dataDir, logger, true)
+}
+
+// NewServiceDeferred constructs a Bangumi Service without starting proactive
+// background loops (rankWorker and archiveScheduleLoop) until StartBackgroundLoops
+// is called, allowing callers to gate them behind UpgradeMaintenanceGate. INVARIANT(§2.9)
+func NewServiceDeferred(store *database.Store, dataDir string, logger *slog.Logger) (*Service, error) {
+	return newService(store, dataDir, logger, false)
+}
+
+func newService(store *database.Store, dataDir string, logger *slog.Logger, startBackground bool) (*Service, error) {
 	archiveIdx, err := NewArchiveIndex(dataDir, logger)
 	if err != nil {
 		return nil, err
@@ -104,20 +119,6 @@ WHERE status IN ('queued','running')`, now)
 		archiveIdx.SetMetaURL(srcCfg.MetaURL)
 	}
 
-	svc := &Service{
-		store:      store,
-		archive:    archiveIdx,
-		live:       liveClient,
-		logger:     logger,
-		ctx:        ctx,
-		cancel:     cancel,
-		jobs:       make(chan scrapeJob, 32),
-		scrapeDone: make(chan struct{}),
-		queued:     make(map[string]string),
-		rankDone:   make(chan struct{}),
-		schedDone:  make(chan struct{}),
-		nowFunc:    time.Now,
-	}
 	syncPending := make(chan syncRequest, 1)
 	enqueueSync := func(force bool) {
 		select {
@@ -135,20 +136,70 @@ WHERE status IN ('queued','running')`, now)
 			}
 		}
 	}
+	svc := &Service{
+		store:       store,
+		archive:     archiveIdx,
+		live:        liveClient,
+		logger:      logger,
+		ctx:         ctx,
+		cancel:      cancel,
+		jobs:        make(chan scrapeJob, 32),
+		scrapeDone:  make(chan struct{}),
+		syncPending: syncPending,
+		enqueueSync: enqueueSync,
+		queued:      make(map[string]string),
+		nowFunc:     time.Now,
+	}
 	archiveIdx.onImport = func() {
 		enqueueSync(true)
 	}
 	archiveIdx.onUpdateDone = func(result, dumpName, errMsg string) {
 		svc.recordArchiveUpdateOutcome(result, dumpName, errMsg)
 	}
-	go svc.rankWorker(syncPending)
-	// Startup check: only runs full-field sync if a newly present archive has not been synced yet.
-	enqueueSync(false)
-	go svc.archiveScheduleLoop()
+	if startBackground {
+		svc.StartBackgroundLoops()
+	}
 	go svc.worker()
 	svc.tracker = newTrackerManager(svc)
 	svc.live.readToken = svc.tracker.catalogToken
 	return svc, nil
+}
+
+// StartBackgroundLoops starts rankWorker and archiveScheduleLoop at most once.
+// Safe to call concurrently with Close; returns without starting if closed. INVARIANT(§2.9)
+func (s *Service) StartBackgroundLoops() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.bgLoopsStarted || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.bgLoopsStarted = true
+	s.rankDone = make(chan struct{})
+	s.schedDone = make(chan struct{})
+	pending := s.syncPending
+	enqueue := s.enqueueSync
+	s.mu.Unlock()
+
+	go s.rankWorker(pending)
+	// Startup check: only runs full-field sync if a newly present archive has not been synced yet.
+	if enqueue != nil {
+		enqueue(false)
+	}
+	go s.archiveScheduleLoop()
+}
+
+// BackgroundLoopsStarted reports whether StartBackgroundLoops has launched the
+// proactive rankWorker and archiveScheduleLoop goroutines.
+func (s *Service) BackgroundLoopsStarted() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bgLoopsStarted
 }
 
 func (s *Service) now() time.Time {
@@ -177,19 +228,23 @@ func (s *Service) Stop() {
 func (s *Service) Close() error {
 	s.Stop()
 	s.mu.Lock()
-	if s.activeStop != nil {
-		s.activeStop()
-	}
+	s.closed = true
+	activeStop := s.activeStop
+	schedDone := s.schedDone
+	rankDone := s.rankDone
 	s.mu.Unlock()
+	if activeStop != nil {
+		activeStop()
+	}
 	s.archiveWorkers.Wait()
 	if s.scrapeDone != nil {
 		<-s.scrapeDone
 	}
-	if s.schedDone != nil {
-		<-s.schedDone
+	if schedDone != nil {
+		<-schedDone
 	}
-	if s.rankDone != nil {
-		<-s.rankDone
+	if rankDone != nil {
+		<-rankDone
 	}
 	if s.tracker != nil {
 		s.tracker.Close()
@@ -468,6 +523,25 @@ func (s *Service) UpdateArchiveFromSource(ctx context.Context, source, customURL
 
 func (s *Service) CancelArchiveUpdate() bool {
 	return s.archive.CancelUpdate()
+}
+
+// HasPendingStartupUpgrade reports whether the locally mounted Bangumi archive
+// is running a one-time startup schema/terms upgrade. Routine online updates
+// never report true here.
+func (s *Service) HasPendingStartupUpgrade() bool {
+	if s == nil || s.archive == nil {
+		return false
+	}
+	return s.archive.HasPendingStartupUpgrade()
+}
+
+// WaitStartupUpgrade waits until any startup-mounted local Bangumi archive
+// upgrade completes (or ctx is canceled).
+func (s *Service) WaitStartupUpgrade(ctx context.Context) error {
+	if s == nil || s.archive == nil {
+		return nil
+	}
+	return s.archive.WaitStartupUpgrade(ctx)
 }
 
 func (s *Service) ImportArchiveZip(ctx context.Context, zipPath, dumpName, createdAt string) error {
@@ -1306,6 +1380,14 @@ func (s *Service) executeBatch(item scrapeJob) {
 				return
 			}
 		}
+	}
+
+	// Drain search_fts_dirty synchronously with zero locks held before marking the Bangumi scrape run finished. INVARIANT(§2.8, §2.9)
+	if drainErr := s.store.DrainSearchFTSDirty(ctx); drainErr != nil && ctx.Err() == nil {
+		if s.logger != nil {
+			s.logger.Warn("drain search FTS after Bangumi scrape failed", "run", item.runID, "error", drainErr)
+		}
+		s.store.NotifyBookSearchDirty()
 	}
 
 	status := "success"

@@ -77,6 +77,7 @@ type Manager struct {
 	nextOnline              time.Time
 	sidecars                map[string]*SidecarStore
 	patching                map[string]chan struct{}
+	startupRebuildDone      chan struct{}
 	patchPhase2HookForTest  func(context.Context, string)
 	dictionaries            map[string]*TagDictionary
 	mappings                map[string][]MappingRecord
@@ -136,9 +137,43 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 		bgm.SetMetadataArchiveClient(func(ctx context.Context) *http.Client { return m.client(ctx, 3*time.Hour) })
 	}
 	if len(indexesToRebuild) > 0 {
-		m.wg.Go(func() { m.rebuildSourceIndexes(indexesToRebuild) })
+		done := make(chan struct{})
+		m.startupRebuildDone = done
+		m.wg.Go(func() {
+			defer close(done)
+			m.rebuildSourceIndexes(indexesToRebuild)
+		})
 	}
 	return m, nil
+}
+
+// HasPendingStartupUpgrade reports whether local sidecar index rebuilds or
+// surgical CJK/Komga upgrades scheduled during NewManager are still in progress.
+// Routine online metadata source syncs never trigger this.
+func (m *Manager) HasPendingStartupUpgrade() bool {
+	if m == nil || m.startupRebuildDone == nil {
+		return false
+	}
+	select {
+	case <-m.startupRebuildDone:
+		return false
+	default:
+		return true
+	}
+}
+
+// WaitStartupUpgrade waits until startup local sidecar upgrades complete
+// (or ctx is canceled). Returns nil immediately if none were scheduled.
+func (m *Manager) WaitStartupUpgrade(ctx context.Context) error {
+	if m == nil || m.startupRebuildDone == nil {
+		return nil
+	}
+	select {
+	case <-m.startupRebuildDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) client(ctx context.Context, timeout time.Duration) *http.Client {

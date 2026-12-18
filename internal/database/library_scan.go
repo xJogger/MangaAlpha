@@ -4,9 +4,143 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
+	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/id"
 )
+
+func sqlTruncateOrNormTS(col string) string {
+	return fmt.Sprintf(
+		"CASE WHEN length(%[1]s)>24 AND substr(%[1]s,5,1)='-' AND substr(%[1]s,8,1)='-' AND substr(%[1]s,11,1)='T' AND substr(%[1]s,20,1)='.' AND substr(%[1]s,length(%[1]s),1)='Z' THEN substr(%[1]s,1,23)||'Z' ELSE strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', %[1]s) END",
+		col,
+	)
+}
+
+func sqlSanitizeStagedTSExpr(col, capExpr string) string {
+	norm := sqlTruncateOrNormTS(col)
+	return fmt.Sprintf(
+		"CASE WHEN %[1]s IS NULL OR %[1]s='' THEN NULL WHEN (%[2]s) BETWEEN '1971-01-01T00:00:00.000Z' AND %[3]s THEN (%[2]s) ELSE NULL END",
+		col, norm, capExpr,
+	)
+}
+
+func normalizeScanStagingTimestampsTx(ctx context.Context, tx *sql.Tx, runID string, batchTime time.Time) error {
+	maxFuture := FormatBatchMillis(batchTime.Add(maxFutureFileSkew))
+	needsSanitize := func(col string) string {
+		return fmt.Sprintf(
+			"(%[1]s IS NOT NULL AND (%[1]s='' OR length(%[1]s)<>24 OR substr(%[1]s,11,1)<>'T' OR substr(%[1]s,20,1)<>'.' OR substr(%[1]s,24,1)<>'Z' OR %[1]s<'1971-01-01T00:00:00.000Z' OR %[1]s>?))",
+			col,
+		)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE scan_series_staging SET file_modified_at=`+sqlSanitizeStagedTSExpr("file_modified_at", "?")+
+			` WHERE run_id=? AND `+needsSanitize("file_modified_at"),
+		maxFuture, runID, maxFuture,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE scan_books_staging SET file_created_at=`+sqlSanitizeStagedTSExpr("file_created_at", "?")+
+			`, file_modified_at=`+sqlSanitizeStagedTSExpr("file_modified_at", "?")+
+			` WHERE run_id=? AND (`+needsSanitize("file_created_at")+` OR `+needsSanitize("file_modified_at")+`)`,
+		maxFuture, maxFuture, runID, maxFuture, maxFuture,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+// remapStagedSeriesIDsTx replaces freshly minted candidate TSIDs in scan_series_staging
+// with existing series.id values whenever (library_id, cid) already exists in series,
+// cascading the resolved ID into scan_books_staging.series_id before inserting into series.
+// Cross-CID moves/conversions are handled downstream by carrySeriesScanState. INVARIANT(§2.9)
+func remapStagedSeriesIDsTx(ctx context.Context, tx *sql.Tx, runID string) error {
+	if _, err := tx.ExecContext(ctx, `
+CREATE TEMP TABLE scan_series_id_map(
+  staged_id TEXT PRIMARY KEY,
+  existing_id TEXT NOT NULL UNIQUE
+) WITHOUT ROWID`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = tx.ExecContext(ctx, `DROP TABLE IF EXISTS temp.scan_series_id_map`)
+	}()
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO scan_series_id_map(staged_id, existing_id)
+SELECT t.id, s.id
+FROM scan_series_staging t
+JOIN series s ON s.library_id=t.library_id AND s.cid=t.cid
+WHERE t.run_id=? AND t.id<>s.id`, runID); err != nil {
+		return err
+	}
+
+	var mappedCount int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM scan_series_id_map`).Scan(&mappedCount); err != nil {
+		return err
+	}
+	if mappedCount == 0 {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE scan_series_staging AS t
+SET id=m.existing_id
+FROM scan_series_id_map m
+WHERE t.run_id=? AND t.id=m.staged_id`, runID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE scan_books_staging AS b
+SET series_id=m.existing_id
+FROM scan_series_id_map m
+WHERE b.run_id=? AND b.series_id=m.staged_id`, runID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func backfillMissingScanShortIDsTx(ctx context.Context, tx *sql.Tx, table, libraryID, runID string) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM `+table+` WHERE library_id=? AND seen_scan_id=? AND short_id=''`,
+		libraryID, runID,
+	)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for rows.Next() {
+		var rowID string
+		if err := rows.Scan(&rowID); err != nil {
+			rows.Close()
+			return err
+		}
+		missing = append(missing, rowID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(missing) == 0 {
+		return nil
+	}
+	minted := id.MintTSIDBatch(len(missing))
+	stmt, err := tx.PrepareContext(ctx, `UPDATE `+table+` SET short_id=? WHERE id=? AND short_id=''`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for i, rowID := range missing {
+		if _, err := stmt.ExecContext(ctx, minted[i], rowID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // CommitLibraryScan publishes a complete staged directory listing atomically.
 func (s *Store) CommitLibraryScan(ctx context.Context, libraryID, runID string) error {
@@ -18,16 +152,22 @@ func (s *Store) CommitLibraryScan(ctx context.Context, libraryID, runID string) 
 	tx := mtx.tx
 
 	var launched, oneShot bool
-	var oneshotsDirectory string
+	var startedAtRaw, oneshotsDirectory string
 	if err := tx.QueryRowContext(ctx, `
-SELECT r.started_at IS NOT NULL,l.one_shot,l.oneshots_directory FROM scan_runs r JOIN libraries l ON l.id=r.library_id
+SELECT r.started_at IS NOT NULL,COALESCE(r.started_at,''),l.one_shot,l.oneshots_directory FROM scan_runs r JOIN libraries l ON l.id=r.library_id
 WHERE r.id=? AND l.id=? AND r.status='running' AND r.cancel_requested=0 AND l.enabled=1`,
-		runID, libraryID).Scan(&launched, &oneShot, &oneshotsDirectory); err != nil {
+		runID, libraryID).Scan(&launched, &startedAtRaw, &oneShot, &oneshotsDirectory); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return context.Canceled
 		}
 		return err
 	}
+
+	batchTime := time.Now().UTC()
+	if ts, ok := parseFlexibleTimestamp(startedAtRaw); ok && !ts.IsZero() {
+		batchTime = ts.UTC()
+	}
+	batchStr := FormatBatchMillis(batchTime)
 
 	// The scanner may snapshot its settings immediately before its queued
 	// row gets inserted. Verify the shape of runs launched by the scanner.
@@ -40,15 +180,38 @@ WHERE r.id=? AND l.id=? AND r.status='running' AND r.cancel_requested=0 AND l.en
 	if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET bulk_mode=1 WHERE id=1`); err != nil {
 		return err
 	}
+
+	if err := normalizeScanStagingTimestampsTx(ctx, tx, runID, batchTime); err != nil {
+		return err
+	}
+	if err := remapStagedSeriesIDsTx(ctx, tx, runID); err != nil {
+		return err
+	}
+
+	seriesNewBatch := `CASE WHEN created_at<>'' THEN ` + sqlNormTS("created_at") + ` ELSE ? END`
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO series(id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at,seen_scan_id)
-SELECT id,library_id,cid,name,relative_path,one_shot,file_modified_at,created_at,updated_at,run_id
+INSERT INTO series(
+ id,short_id,library_id,cid,name,relative_path,one_shot,file_modified_at,
+ ingest_batch_at,latest_book_content_updated_at,created_at,updated_at,seen_scan_id
+)
+SELECT
+ id,
+ CASE WHEN length(id)=13 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' THEN id ELSE '' END,
+ library_id,cid,name,relative_path,one_shot,NULLIF(file_modified_at,''),
+ `+seriesNewBatch+`,`+seriesNewBatch+`,
+ CASE WHEN created_at<>'' THEN created_at ELSE ? END,
+ CASE WHEN updated_at<>'' THEN updated_at ELSE ? END,
+ run_id
 FROM scan_series_staging WHERE run_id=?
 ON CONFLICT(id) DO UPDATE SET
- name=excluded.name,relative_path=excluded.relative_path,one_shot=excluded.one_shot,
+ cid=excluded.cid,name=excluded.name,relative_path=excluded.relative_path,one_shot=excluded.one_shot,
  file_modified_at=excluded.file_modified_at,updated_at=excluded.updated_at,seen_scan_id=excluded.seen_scan_id
-WHERE (series.name,series.relative_path,series.one_shot,series.file_modified_at)
-   IS NOT (excluded.name,excluded.relative_path,excluded.one_shot,excluded.file_modified_at)`, runID); err != nil {
+WHERE (series.cid,series.name,series.relative_path,series.one_shot,series.file_modified_at)
+   IS NOT (excluded.cid,excluded.name,excluded.relative_path,excluded.one_shot,excluded.file_modified_at)`,
+		batchStr, batchStr, batchStr, batchStr, runID); err != nil {
+		return err
+	}
+	if err := backfillMissingScanShortIDsTx(ctx, tx, "series", libraryID, runID); err != nil {
 		return err
 	}
 
@@ -57,21 +220,51 @@ WHERE (series.name,series.relative_path,series.one_shot,series.file_modified_at)
 		return err
 	}
 	// Scan order supplies the base value. Metadata writes own number_sort_override.
+	// content_updated_at only advances when (size, sha1, sanitized file_modified_at) genuinely change,
+	// skipping WebDAV calibrated size=0 false diffs and empty-to-populated sha1 backfills. INVARIANT(§2.9)
+	bookNewBatch := `CASE WHEN created_at<>'' THEN ` + sqlNormTS("created_at") + ` ELSE ? END`
+	bookExistingCreated := sqlNormTS("books.created_at")
+	bookExistingContent := sqlNormTS("COALESCE(NULLIF(books.content_updated_at,''), books.created_at)")
+	contentChangedPred := `((excluded.size<>books.size AND NOT (excluded.size=0 AND books.size>0)) OR (excluded.sha1<>books.sha1 AND NOT (books.sha1='' AND excluded.sha1<>'')) OR (COALESCE(excluded.file_modified_at,'')<>COALESCE(` + sqlCleanFileTS("books.file_modified_at") + `,'')))`
+	nextBookContent := `CASE WHEN ` + contentChangedPred + ` THEN ? ELSE ` + bookExistingContent + ` END`
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
-SELECT id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
- file_created_at,file_modified_at,number_sort,created_at,updated_at,run_id
+INSERT INTO books(
+ id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ file_created_at,file_modified_at,number_sort,
+ content_updated_at,sort_created_at,sort_modified_at,
+ created_at,updated_at,seen_scan_id
+)
+SELECT
+ id,
+ CASE WHEN length(id)=13 AND id NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' THEN id ELSE '' END,
+ series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,
+ NULLIF(file_created_at,''),NULLIF(file_modified_at,''),number_sort,
+ `+bookNewBatch+`,
+ (`+bookNewBatch+`) || '|' || COALESCE(NULLIF(file_created_at,''), NULLIF(file_modified_at,''), `+bookNewBatch+`),
+ (`+bookNewBatch+`) || '|' || COALESCE(NULLIF(file_modified_at,''), `+bookNewBatch+`),
+ CASE WHEN created_at<>'' THEN created_at ELSE ? END,
+ CASE WHEN updated_at<>'' THEN updated_at ELSE ? END,
+ run_id
 FROM scan_books_staging WHERE run_id=?
 ON CONFLICT(library_id,file_id) DO UPDATE SET
  series_id=excluded.series_id,parent_cid=excluded.parent_cid,name=excluded.name,size=excluded.size,
  pick_code=excluded.pick_code,sha1=excluded.sha1,file_created_at=excluded.file_created_at,
- file_modified_at=excluded.file_modified_at,number_sort=excluded.number_sort,updated_at=excluded.updated_at,
+ file_modified_at=excluded.file_modified_at,number_sort=excluded.number_sort,
+ content_updated_at=`+nextBookContent+`,
+ sort_created_at=(`+bookExistingCreated+`) || '|' || COALESCE(NULLIF(excluded.file_created_at,''), NULLIF(excluded.file_modified_at,''), `+bookExistingCreated+`),
+ sort_modified_at=(`+nextBookContent+`) || '|' || COALESCE(NULLIF(excluded.file_modified_at,''), `+nextBookContent+`),
+ updated_at=excluded.updated_at,
  seen_scan_id=excluded.seen_scan_id
 WHERE (books.series_id,books.parent_cid,books.name,books.size,books.pick_code,books.sha1,
        books.file_created_at,books.file_modified_at,books.number_sort)
    IS NOT (excluded.series_id,excluded.parent_cid,excluded.name,excluded.size,excluded.pick_code,excluded.sha1,
-           excluded.file_created_at,excluded.file_modified_at,excluded.number_sort)`, runID); err != nil {
+           excluded.file_created_at,excluded.file_modified_at,excluded.number_sort)
+   OR books.content_updated_at='' OR books.sort_created_at='' OR books.sort_modified_at=''`,
+		batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, batchStr, runID,
+		batchStr, batchStr, batchStr); err != nil {
+		return err
+	}
+	if err := backfillMissingScanShortIDsTx(ctx, tx, "books", libraryID, runID); err != nil {
 		return err
 	}
 	cleanup := s.importedCoverCleanup()
@@ -104,19 +297,39 @@ DELETE FROM series WHERE library_id=?
 		libraryID, runID); err != nil {
 		return err
 	}
+	// Rollups MUST aggregate from the live upserted books table (never scan_books_staging)
+	// so preserved content_updated_at and sanitized file timestamps drive two-tier sort keys
+	// without overwriting existing series.ingest_batch_at. INVARIANT(§2.9)
+	effIngest := `CASE WHEN s.ingest_batch_at<>'' THEN s.ingest_batch_at WHEN s.created_at<>'' THEN ` + sqlNormTS("s.created_at") + ` ELSE :batch END`
+	effLatestContent := `COALESCE(NULLIF(r.latest_content,''), ` + effIngest + `)`
+	nextSortMod := `(` + effLatestContent + `) || '|' || COALESCE(r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effLatestContent + `)`
+	nextSortCre := `(` + effIngest + `) || '|' || COALESCE(r.created, r.modified, ` + sqlCleanFileTS("s.file_modified_at") + `, ` + effIngest + `)`
 	if _, err := tx.ExecContext(ctx, `
 WITH rollups AS (
- SELECT series_id,count(*) AS n,MAX(NULLIF(file_modified_at,'')) AS modified,MAX(NULLIF(file_created_at,'')) AS created
- FROM scan_books_staging WHERE run_id=? GROUP BY series_id
+ SELECT b.series_id,
+        count(*) AS n,
+        MAX(`+sqlCleanFileTS("b.file_modified_at")+`) AS modified,
+        MAX(`+sqlCleanFileTS("b.file_created_at")+`) AS created,
+        MAX(`+sqlNormTS("COALESCE(NULLIF(b.content_updated_at,''), b.created_at)")+`) AS latest_content
+ FROM scan_series_staging st
+ JOIN books b ON b.series_id=st.id
+ WHERE st.run_id=:run_id
+ GROUP BY b.series_id
 )
 UPDATE series AS s
-SET books_count=r.n,latest_book_modified_at=r.modified,latest_book_created_at=r.created,
-    sort_modified_at=COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),
-    sort_created_at=COALESCE(r.created,s.created_at)
+SET books_count=r.n,
+    latest_book_modified_at=r.modified,
+    latest_book_created_at=r.created,
+    ingest_batch_at=`+effIngest+`,
+    latest_book_content_updated_at=`+effLatestContent+`,
+    sort_modified_at=`+nextSortMod+`,
+    sort_created_at=`+nextSortCre+`
 FROM rollups r WHERE s.id=r.series_id AND (
- (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,s.sort_modified_at,s.sort_created_at)
- IS NOT (r.n,r.modified,r.created,COALESCE(r.modified,NULLIF(s.file_modified_at,''),s.updated_at),COALESCE(r.created,s.created_at))
-)`, runID); err != nil {
+ (s.books_count,s.latest_book_modified_at,s.latest_book_created_at,
+  s.ingest_batch_at,s.latest_book_content_updated_at,s.sort_modified_at,s.sort_created_at)
+ IS NOT (r.n,r.modified,r.created,`+effIngest+`,`+effLatestContent+`,`+nextSortMod+`,`+nextSortCre+`)
+)`,
+		sql.Named("run_id", runID), sql.Named("batch", batchStr)); err != nil {
 		return err
 	}
 	for _, table := range []string{"scan_books_staging", "scan_series_staging"} {
@@ -289,6 +502,10 @@ func copySeriesState(ctx context.Context, tx *sql.Tx) error {
 UPDATE series AS target SET one_shot_override=1
 FROM scan_series_successors m JOIN series old ON old.id=m.old_id
 WHERE target.id=m.new_id AND old.one_shot_override=1 AND target.one_shot_override=0;
+
+UPDATE series AS target SET ingest_batch_at=old.ingest_batch_at
+FROM scan_series_successors m JOIN series old ON old.id=m.old_id
+WHERE target.id=m.new_id AND old.ingest_batch_at<>'' AND target.ingest_batch_at<>old.ingest_batch_at;
 
 UPDATE bangumi_tracker_records AS tracker SET series_id=m.new_id
 FROM scan_series_successors m WHERE tracker.series_id=m.old_id;

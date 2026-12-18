@@ -23,7 +23,7 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	scope := strings.TrimSpace(r.URL.Query().Get("library_id"))
+	scope := s.resolveLibraryIDOrRaw(ctx, r.URL.Query().Get("library_id"))
 	meta, err := s.store.SeriesMetadataByID(ctx, current)
 	if err != nil {
 		s.writeDBErrorMessage(w, r, err, "Could not load series metadata.")
@@ -65,12 +65,21 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		BooksCount int    `json:"booksCount"`
 	}
 	versions := make([]version, 0)
+	internalSeriesIDs := make([]string, 0)
+	seriesPubByID := make(map[string]string)
 	for rows.Next() {
 		var v version
-		if err := rows.Scan(&v.ID, &v.Name, &v.Library, &v.Provider, &v.BooksCount); err != nil {
+		var internalID, shortID string
+		if err := rows.Scan(&internalID, &v.Name, &v.Library, &v.Provider, &v.BooksCount, &shortID); err != nil {
 			s.writeDBErrorMessage(w, r, err, "Could not read versions.")
 			return
 		}
+		v.ID = internalID
+		if shortID != "" {
+			v.ID = shortID
+		}
+		seriesPubByID[internalID] = v.ID
+		internalSeriesIDs = append(internalSeriesIDs, internalID)
 		versions = append(versions, v)
 	}
 	if err := rows.Err(); err != nil {
@@ -80,11 +89,7 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 	rows.Close()
 	result := map[string]any{"versions": versions}
 	if len(versions) > 1 {
-		seriesIDs := make([]string, 0, len(versions))
-		for _, version := range versions {
-			seriesIDs = append(seriesIDs, version.ID)
-		}
-		ids, _ := json.Marshal(seriesIDs)
+		ids, _ := json.Marshal(internalSeriesIDs)
 		var seriesID, bookID string
 		var page int
 		var done bool
@@ -93,7 +98,9 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 		err := s.store.DB().QueryRowContext(ctx, query, args...).
 			Scan(&seriesID, &bookID, &page, &done)
 		if err == nil {
-			result["lastRead"] = map[string]any{"seriesId": seriesID, "bookId": bookID, "page": page, "completed": done}
+			pubSeriesID := publicIDOr(seriesPubByID, seriesID)
+			pubBookID := s.publicBookID(ctx, bookID)
+			result["lastRead"] = map[string]any{"seriesId": pubSeriesID, "bookId": pubBookID, "page": page, "completed": done}
 		}
 	}
 	writeJSON(w, 200, result)
@@ -101,7 +108,7 @@ func (s *Server) bookshelfVersions(w http.ResponseWriter, r *http.Request) {
 
 func bookshelfVersionsQuery(libraryCount int, showNSFW, scoped bool) string {
 	return `
-SELECT s.id,s.name,l.name,l.provider_type,s.books_count
+SELECT s.id,s.name,l.name,l.provider_type,s.books_count,s.short_id
 FROM series_metadata gm
 CROSS JOIN series s ON s.id=gm.series_id
 JOIN libraries l ON l.id=s.library_id
@@ -157,13 +164,14 @@ func (s *Server) bookshelfContinueReading(w http.ResponseWriter, r *http.Request
 		s.writeDBError(w, r, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	type entry struct {
 		bookshelfActivityGroup
 		OtherInProgressCount int `json:"otherInProgressCount"`
 	}
 	content := make([]entry, 0, len(result.Groups))
 	for _, group := range result.Groups {
-		content = append(content, entry{bookshelfActivityGroupDTO(group), len(group.Books) - 1})
+		content = append(content, entry{bookshelfActivityGroupDTO(group, libMap), len(group.Books) - 1})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"content": content, "totalElements": result.TotalElements,
@@ -184,6 +192,7 @@ func (s *Server) bookshelfHistory(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	libMap := s.libraryPublicIDMap(r.Context())
 	type entry struct {
 		bookshelfActivityGroup
 		DayKey      string `json:"dayKey"`
@@ -191,7 +200,7 @@ func (s *Server) bookshelfHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	content := make([]entry, 0, len(result.Groups))
 	for _, group := range result.Groups {
-		dto := bookshelfActivityGroupDTO(group)
+		dto := bookshelfActivityGroupDTO(group, libMap)
 		content = append(content, entry{dto, group.DayKey, dto.Primary["seriesTitle"]})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -206,6 +215,95 @@ func bookshelfMergeBangumi(r *http.Request) bool {
 	return value == "1" || strings.EqualFold(value, "true")
 }
 
+// exactListQuery reads repeated query parameters verbatim without comma splitting
+// so tags/genres containing commas (e.g. "Sci-Fi, Action") stay intact.
+func exactListQuery(r *http.Request, key string) []string {
+	rawValues := r.URL.Query()[key]
+	if len(rawValues) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rawValues))
+	seen := make(map[string]struct{}, len(rawValues))
+	for _, raw := range rawValues {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+// parseBookshelfNSFWQuery enforces HTTP-layer fail-closed view-level ?nsfw= filtering
+// without mutating users.show_nsfw (the database layer enforces an identical second boundary). INVARIANT(§1.3)
+func parseBookshelfNSFWQuery(raw string, canViewNSFW bool) (nsfwMode string, shortCircuitEmpty bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", false, nil
+	case "all":
+		return "", false, nil
+	case "exclude", "false":
+		if !canViewNSFW {
+			return "", false, nil
+		}
+		return "exclude", false, nil
+	case "only", "true":
+		if !canViewNSFW {
+			return "", true, nil
+		}
+		return "only", false, nil
+	default:
+		return "", false, errors.New("nsfw must be all, exclude, false, only, or true")
+	}
+}
+
+func (s *Server) bookshelfTags(w http.ResponseWriter, r *http.Request) {
+	s.serveBookshelfTaxonomy(w, r, true)
+}
+
+func (s *Server) bookshelfGenres(w http.ResponseWriter, r *http.Request) {
+	s.serveBookshelfTaxonomy(w, r, false)
+}
+
+func (s *Server) serveBookshelfTaxonomy(w http.ResponseWriter, r *http.Request, isTags bool) {
+	ctx := r.Context()
+	nsfwMode, emptyNSFW, err := parseBookshelfNSFWQuery(r.URL.Query().Get("nsfw"), s.store.ShowNSFW(ctx))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NSFW_FILTER", err.Error())
+		return
+	}
+	if emptyNSFW {
+		writeJSON(w, http.StatusOK, database.TaxonomyStatsResult{Items: []database.TaxonomyStat{}})
+		return
+	}
+	libIDs, err := s.resolveOptionalLibraryIDs(ctx, listQuery(r, "library_id"))
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	query := database.BookshelfTaxonomyQuery{
+		LibraryIDs: libIDs,
+		Query:      strings.TrimSpace(r.URL.Query().Get("q")),
+		NSFWMode:   nsfwMode,
+		Limit:      intQuery(r, "limit", 0),
+	}
+	var res database.TaxonomyStatsResult
+	if isTags {
+		res, err = s.store.BookshelfTagStats(ctx, query)
+	} else {
+		res, err = s.store.BookshelfGenreStats(ctx, query)
+	}
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 type bookshelfActivityGroup struct {
 	GroupKey        string           `json:"groupKey"`
 	MergedByBangumi bool             `json:"mergedByBangumi"`
@@ -214,9 +312,9 @@ type bookshelfActivityGroup struct {
 	Others          []map[string]any `json:"others"`
 }
 
-func bookshelfActivityGroupDTO(group database.ReadingActivityGroup) bookshelfActivityGroup {
+func bookshelfActivityGroupDTO(group database.ReadingActivityGroup, libMap map[string]string) bookshelfActivityGroup {
 	bookDTO := func(item database.ReadingActivityBook) map[string]any {
-		dto := bookDTOWithProgressAndMeta(item.Book, item.Series, item.Metadata, item.Progress, true, item.BookMetadata)
+		dto := bookDTOWithLibraryPublicID(item.Book, item.Series, publicIDOr(libMap, item.Book.LibraryID), item.Metadata, item.Progress, true, item.BookMetadata)
 		if item.Metadata.BgmSubjectID != nil {
 			dto["bgmSubjectId"] = *item.Metadata.BgmSubjectID
 		}
@@ -226,8 +324,12 @@ func bookshelfActivityGroupDTO(group database.ReadingActivityGroup) bookshelfAct
 	for _, book := range group.Books[1:] {
 		others = append(others, bookDTO(book))
 	}
+	groupKey := group.GroupKey
+	if strings.HasPrefix(groupKey, "series:") && len(group.Books) > 0 {
+		groupKey = "series:" + group.Books[0].Series.PublicID()
+	}
 	return bookshelfActivityGroup{
-		GroupKey: group.GroupKey, MergedByBangumi: group.MergedByBangumi,
+		GroupKey: groupKey, MergedByBangumi: group.MergedByBangumi,
 		BgmSubjectID: group.Books[0].Metadata.BgmSubjectID,
 		Primary:      bookDTO(group.Books[0]), Others: others,
 	}

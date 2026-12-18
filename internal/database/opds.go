@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 )
 
 func (s *Store) SeriesRowIDs(ctx context.Context, ids []string) (map[string]int64, error) {
@@ -157,9 +156,7 @@ func (s *Store) OnDeckBooksPage(ctx context.Context, page, size int) ([]Book, in
 	if page < 0 {
 		page = 0
 	}
-	if size <= 0 || size > 500 {
-		size = 20
-	}
+	size = ClampSeriesPageSize(size)
 	enabledLibs, err := s.enabledLibraryIDs(ctx)
 	if err != nil {
 		return nil, 0, err
@@ -169,7 +166,7 @@ func (s *Store) OnDeckBooksPage(ctx context.Context, page, size int) ([]Book, in
 	}
 	userID := UserIDFromContext(ctx)
 	excludeNSFW := !s.ShowNSFW(ctx)
-	offset := min(page, math.MaxInt/size) * size
+	offset := clampedPageOffset(page, size)
 	args := make([]any, 0, len(enabledLibs)+4)
 	args = append(args, userID)
 	for _, id := range enabledLibs {
