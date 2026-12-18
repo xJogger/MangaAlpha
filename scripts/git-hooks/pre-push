@@ -402,7 +402,30 @@ for entry in "${PUSH_LINES[@]}"; do
     DOCS_DRIFT_CHECKED=1
   fi
 
-  # INVARIANT(§6.13): Lock 2.3 requires a non-empty changelog/vX.Y.Z.md draft when sibling docs repo exists.
+  # INVARIANT(§6.13): Lock 2.3 requires a non-empty docs/release-notes/vX.Y.Z.md in the tagged commit
+  # (when docs/release-notes exists in the repo) AND a non-empty changelog/vX.Y.Z.md draft when sibling docs repo exists.
+  if [[ "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "${REPO_ROOT}" ls-tree -d --name-only "${tagged_sha}" -- docs/release-notes 2>/dev/null | grep -qx "docs/release-notes"; then
+    relnotes_rel="docs/release-notes/${vtag_name}.md"
+    relnotes_ready=0
+    if git -C "${REPO_ROOT}" cat-file -e "${tagged_sha}:${relnotes_rel}" 2>/dev/null; then
+      if git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:${relnotes_rel}" 2>/dev/null | python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() else 1)'; then
+        relnotes_ready=1
+      fi
+    fi
+    if [[ "${relnotes_ready}" -ne 1 ]]; then
+      {
+        echo "========================================================================"
+        echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] 缺少或空白的主仓 GitHub Release 说明文件!"
+        echo "  Tag   : ${vtag_name} (${tagged_sha:0:12})"
+        echo "  File  : ${relnotes_rel} (in commit ${tagged_sha:0:12})"
+        echo "  Action: 请先在主仓提交非空的 ${relnotes_rel} 并通过云端 CI 后再打标推送。"
+        echo "  Policy: Lock 2.3 is NON-WAIVABLE."
+        echo "========================================================================"
+      } >&2
+      exit 1
+    fi
+  fi
+
   if [[ "${vtag_name}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -d "${RESOLVED_DOCS_REPO_DIR}" ]]; then
     changelog_draft="${RESOLVED_DOCS_REPO_DIR}/docs/changelog/${vtag_name}.md"
     changelog_ready=0

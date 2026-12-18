@@ -3069,6 +3069,81 @@ class PrePushHookE2ETests(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_ok.stderr)
 
+    def test_pre_push_lock23_requires_repo_release_notes_when_dir_present(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-relnotes-") as td:
+            root = Path(td)
+            _, clone, receipts, denylist = self._setup_clone_with_hook(root)
+            base_env = os.environ.copy()
+            base_env.update({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+                "DOCS_REPO_DIR": str(root / "no-docs-repo"),
+            })
+
+            # Create docs/release-notes/ with only an older release note, missing v9.9.9.md
+            rn_dir = clone / "docs" / "release-notes"
+            rn_dir.mkdir(parents=True, exist_ok=True)
+            (rn_dir / "v9.9.8.md").write_text("# v9.9.8\n", encoding="utf-8")
+            _run(["git", "add", "docs/release-notes/v9.9.8.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: add older release notes"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "v9.9.9"], cwd=clone)
+            sha1 = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha1, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha1, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            waiver_env = dict(
+                base_env,
+                MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha1),
+                MA_GATE_WAIVER_APPROVED_BY_USER="1",
+                MA_GATE_WAIVER_REASON="Lock 2.3 release-notes check must remain non-waivable",
+            )
+            r_missing = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=waiver_env, check=False)
+            self.assertNotEqual(r_missing.returncode, 0, "Lock 2.3 must block missing docs/release-notes/v9.9.9.md")
+            self.assertIn("LOCK 2.3", r_missing.stderr)
+            self.assertIn("docs/release-notes/v9.9.9.md", r_missing.stderr)
+
+            # Whitespace-only docs/release-notes/v9.9.9.md -> STILL BLOCKED
+            (rn_dir / "v9.9.9.md").write_text("  \n\t\n", encoding="utf-8")
+            _run(["git", "add", "docs/release-notes/v9.9.9.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: blank release notes"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "-f", "v9.9.9"], cwd=clone)
+            sha2 = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+            r_blank = _run(
+                ["git", "push", "origin", "v9.9.9"],
+                cwd=clone,
+                env=dict(waiver_env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha2)),
+                check=False,
+            )
+            self.assertNotEqual(r_blank.returncode, 0, "Lock 2.3 must block blank docs/release-notes/v9.9.9.md")
+            self.assertIn("LOCK 2.3", r_blank.stderr)
+
+            # Non-empty docs/release-notes/v9.9.9.md -> PASSES Lock 2.3 & pushes cleanly
+            (rn_dir / "v9.9.9.md").write_text("# MangaAlpha v9.9.9\n\n- Ready.\n", encoding="utf-8")
+            _run(["git", "add", "docs/release-notes/v9.9.9.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: add v9.9.9 release notes"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "-f", "v9.9.9"], cwd=clone)
+            sha3 = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha3, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha3, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            r_ok = _run(
+                ["git", "push", "origin", "v9.9.9"],
+                cwd=clone,
+                env=dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha3)),
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
