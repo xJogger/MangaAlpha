@@ -86,13 +86,30 @@ RE_RELEASE_MINOR_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.0$")
 RE_RELEASE_PATCH_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[1-9][0-9]*$")
 RE_RELEASE_ANY_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 
+REQUIRED_REAL_BUBBLE_SHEET_PREFIXES: tuple[str, ...] = (
+    "web-chromium/",
+    "web-webkit/",
+    "android/",
+)
+
 # Visual audit report validation patterns for real_bubble_5a PARTIAL -> PASS promotion.
 _VISUAL_AUDIT_FORBIDDEN_WORD_RE = re.compile(
     r"\b(?:FAIL|FAILED|REJECTED|BLOCKED|TBD|TODO|FIXME|PENDING|AWAITING_VISUAL_AUDIT)\b",
     re.IGNORECASE,
 )
+_VISUAL_AUDIT_FORBIDDEN_EN_NEG_RE = re.compile(
+    r"\b(?:NOT(?:[\s_-]+YET)?|NEVER|CANNOT|NO[\s_-]+LONGER)[\s_-]+"
+    r"(?:PASS(?:ED)?|APPROVED?|SIGNED(?:[\s_-]+OFF)?|OK|VERIF(?:Y|IED))\b"
+    r"|\b(?:DISAPPROVED|UNAPPROVED|UNVERIFIED)\b",
+    re.IGNORECASE,
+)
 _VISUAL_AUDIT_FORBIDDEN_ZH_RE = re.compile(
-    r"未通过|不通过|待审|待复核|待签字|待确认|未审核|未复核|占位符"
+    r"尚未(?:通过|签字|审核|复核|批准|放行)"
+    r"|暂未(?:通过|签字|审核|复核|批准|放行)"
+    r"|未(?:能通过|获通过|通过|签字|审核|复核|批准|放行)"
+    r"|不(?:可通过|予通过|通过|予放行|批准|同意放行|予签字)"
+    r"|无法通过|拒绝通过|拒绝放行|拒绝签字|驳回|打回"
+    r"|待审|待复核|待签字|待确认|待定|占位符"
 )
 _VISUAL_AUDIT_UNCHECKED_BOX_RE = re.compile(r"^\s*[-*+]\s*\[\s\]")
 _VISUAL_AUDIT_APPROVAL_RE = re.compile(
@@ -110,6 +127,45 @@ _VISUAL_AUDIT_S1_ROLE_RE = re.compile(
 _VISUAL_AUDIT_S2_ROLE_RE = re.compile(
     r"(?:二级(?:独立)?(?:复核|审查|强审|签字)|Level\s*2\b|Stage\s*2\b|Independent\s+Review|主控|\bCoordinator\b)",
     re.IGNORECASE,
+)
+_ZERO_COUNT_GUARD_PREFIX_RE = re.compile(
+    r"(?:(?:\b(?:case|page|sheet|part|stage|step|hop|item|id|row|col|idx|index|test|bubble|panel|not|no\.?))\s+$"
+    r"|(?:第|非|不[为是]?)\s*$)",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_BENIGN_EN_PREFIX_ZERO_RE = re.compile(
+    r"(?<![0-9A-Za-z_.#-])"
+    r"[*`]{0,2}(?P<zero>0(?![0-9.])|(?:zero|no)\b|零|无(?:任何)?)[*`]{0,2}"
+    r"\s*(?:[项处个条张例起件]\s*)?"
+    r"[*`]{0,2}(?<![A-Za-z0-9_])FAIL(?:ED|S|URE|URES)?(?![A-Za-z0-9_])[*`]{0,2}"
+    r"(?:\s*[项处个条张例起件])?",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_BENIGN_EN_SUFFIX_ZERO_RE = re.compile(
+    r"(?<![A-Za-z0-9_])FAIL(?:ED|S|URE|URES)?(?![A-Za-z0-9_])"
+    r"(?:\s+count)?"
+    r"(?:"
+    r"\s*[:=：]\s*[*`]{0,2}0(?![0-9.])[*`]{0,2}(?:\s*[项处个条张例起件])?(?=$|\s*(?:$|[,;|)\]）)。，；、/]))"
+    r"|\s*\(\s*0(?![0-9.])\s*\)"
+    r"|\s+0(?![0-9.])\s*[项处个条张例起件]"
+    r")",
+    re.IGNORECASE,
+)
+_VISUAL_AUDIT_BENIGN_ZH_PREFIX_ZERO_RE = re.compile(
+    r"(?<![0-9A-Za-z_.#-])"
+    r"[*`]{0,2}(?P<zero>0(?![0-9.])|零|无(?:任何)?)[*`]{0,2}"
+    r"\s*(?:[项处个条张例起件]\s*)?"
+    r"[*`]{0,2}(?:未通过|不通过|待审|待复核|待签字|待确认|未审核|未复核|占位符)[*`]{0,2}"
+    r"(?:\s*[项处个条张例起件])?"
+)
+_VISUAL_AUDIT_BENIGN_ZH_SUFFIX_ZERO_RE = re.compile(
+    r"(?:未通过|不通过|待审|待复核|待签字|待确认|未审核|未复核|占位符)"
+    r"(?:[项处个条张例起件]?(?:数|数量)?)?"
+    r"(?:"
+    r"\s*[:=：]\s*[*`]{0,2}0(?![0-9.])[*`]{0,2}(?:\s*[项处个条张例起件])?(?=$|\s*(?:$|[,;|)\]）)。，；、/]))"
+    r"|\s*\(\s*0(?![0-9.])\s*\)"
+    r"|\s+0(?![0-9.])\s*[项处个条张例起件]"
+    r")"
 )
 
 
@@ -722,7 +778,8 @@ def _validate_real_bubble_contact_sheets(
                 bad_item = True
                 break
             norm = item.replace("\\", "/")
-            if norm.startswith("/") or ".." in norm.split("/"):
+            segs = norm.split("/")
+            if norm.startswith("/") or norm.endswith("/") or ".." in segs or "." in segs or "" in segs:
                 errors.append(f"contact_sheets contains unsafe path entry: {item!r}")
                 bad_item = True
                 break
@@ -734,6 +791,17 @@ def _validate_real_bubble_contact_sheets(
             cleaned.append(norm)
         if not bad_item:
             valid_sheets = cleaned
+            missing_prefixes = [
+                prefix
+                for prefix in REQUIRED_REAL_BUBBLE_SHEET_PREFIXES
+                if not any(s.startswith(prefix) and len(s) > len(prefix) for s in valid_sheets)
+            ]
+            if missing_prefixes:
+                errors.append(
+                    "contact_sheets must cover all 3 platform prefixes "
+                    f"({', '.join(REQUIRED_REAL_BUBBLE_SHEET_PREFIXES)}); "
+                    f"missing: {', '.join(missing_prefixes)}"
+                )
 
     total = metrics.get("contact_sheets_total")
     valid_total: int | None = None
@@ -749,28 +817,59 @@ def _validate_real_bubble_contact_sheets(
     return valid_sheets, valid_total, errors
 
 
+def _strip_benign_zero_violation_phrases(line: str) -> str:
+    """Strip tightly-bounded positive zero-violation summary phrases (e.g. '0 FAIL', '零 FAIL', '无未通过项')."""
+    def _prefix_repl(match: re.Match[str]) -> str:
+        zero_tok = (match.group("zero") or "").strip().lower()
+        if zero_tok in ("0", "zero", "零") and _ZERO_COUNT_GUARD_PREFIX_RE.search(match.string[: match.start()]):
+            return match.group(0)
+        return " "
+
+    cleaned = _VISUAL_AUDIT_BENIGN_EN_PREFIX_ZERO_RE.sub(_prefix_repl, line)
+    cleaned = _VISUAL_AUDIT_BENIGN_EN_SUFFIX_ZERO_RE.sub(" ", cleaned)
+    cleaned = _VISUAL_AUDIT_BENIGN_ZH_PREFIX_ZERO_RE.sub(_prefix_repl, cleaned)
+    cleaned = _VISUAL_AUDIT_BENIGN_ZH_SUFFIX_ZERO_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _find_visual_audit_forbidden_markers(clean_line: str, raw_line: str) -> list[str]:
+    hits: list[str] = []
+    m_en_neg = _VISUAL_AUDIT_FORBIDDEN_EN_NEG_RE.search(clean_line)
+    if m_en_neg:
+        hits.append(repr(m_en_neg.group(0)))
+    m_word = _VISUAL_AUDIT_FORBIDDEN_WORD_RE.search(clean_line)
+    if m_word:
+        hits.append(repr(m_word.group(0)))
+    m_zh = _VISUAL_AUDIT_FORBIDDEN_ZH_RE.search(clean_line)
+    if m_zh:
+        hits.append(repr(m_zh.group(0)))
+    if _VISUAL_AUDIT_UNCHECKED_BOX_RE.search(raw_line):
+        hits.append("unchecked '[ ]' item")
+    return hits
+
+
 def _validate_visual_audit_report(report_text: str, contact_sheets: list[str]) -> list[str]:
-    """Validate 100% contact sheet coverage, dual-stage AI sign-off, and zero FAIL/placeholder markers."""
+    """Validate 100% contact sheet coverage, dual-stage AI sign-off, and zero FAIL/placeholder/negation markers."""
     errors: list[str] = []
     if not report_text or not report_text.strip():
         return ["visual audit report is empty"]
 
     lines = report_text.splitlines()
+    clean_lines = [_strip_benign_zero_violation_phrases(line) for line in lines]
+
     forbidden_hits: list[str] = []
-    for idx, line in enumerate(lines, start=1):
-        m_word = _VISUAL_AUDIT_FORBIDDEN_WORD_RE.search(line)
-        if m_word:
-            forbidden_hits.append(f"line {idx}: {m_word.group(0)!r}")
-        m_zh = _VISUAL_AUDIT_FORBIDDEN_ZH_RE.search(line)
-        if m_zh:
-            forbidden_hits.append(f"line {idx}: {m_zh.group(0)!r}")
-        if _VISUAL_AUDIT_UNCHECKED_BOX_RE.search(line):
-            forbidden_hits.append(f"line {idx}: unchecked '[ ]' item")
-        if len(forbidden_hits) >= 5:
-            break
+    line_has_forbidden: list[bool] = []
+    for idx, (raw_line, clean_line) in enumerate(zip(lines, clean_lines), start=1):
+        markers = _find_visual_audit_forbidden_markers(clean_line, raw_line)
+        line_has_forbidden.append(bool(markers))
+        if len(forbidden_hits) < 5:
+            for marker in markers:
+                forbidden_hits.append(f"line {idx}: {marker}")
+                if len(forbidden_hits) >= 5:
+                    break
     if forbidden_hits:
         errors.append(
-            "visual audit report contains forbidden FAIL/pending/placeholder marker(s): "
+            "visual audit report contains forbidden FAIL/negation/pending/placeholder marker(s): "
             + ", ".join(forbidden_hits)
         )
 
@@ -787,9 +886,9 @@ def _validate_visual_audit_report(report_text: str, contact_sheets: list[str]) -
 
     s1_lines: list[int] = []
     s2_lines: list[int] = []
-    for idx, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for idx, (clean_line, has_forbidden) in enumerate(zip(clean_lines, line_has_forbidden), start=1):
+        stripped = clean_line.strip()
+        if not stripped or stripped.startswith("#") or has_forbidden:
             continue
         if not _VISUAL_AUDIT_APPROVAL_RE.search(stripped):
             continue
@@ -1348,7 +1447,7 @@ def verify_receipts(
                 invalid_reasons[gate] = (
                     f"real_bubble_5a is PARTIAL (awaiting dual-stage AI visual audit sign-off{sheet_hint}); "
                     "complete 100% contact-sheet visual audit and run: "
-                    "bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md>"
+                    "bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md> --out-dir <report_dir>"
                 )
             else:
                 invalid_reasons[gate] = f"recorded status is {status!r} (expected 'PASS')"
@@ -1426,6 +1525,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "record":
+            status_upper = str(args.status).strip().upper()
+            if args.gate == "real_bubble_5a" and status_upper == "PASS":
+                raise AttestationError(
+                    "Refusing CLI `record --gate real_bubble_5a --status PASS`: "
+                    "real_bubble_5a must first be recorded as PARTIAL via "
+                    "`bash scripts/verify-real-bubble-suite.sh --browser both --with-android --require-corpus --record-receipt` "
+                    "and promoted to PASS via `sign-visual-audit` "
+                    "(`bash scripts/verify-real-bubble-suite.sh --sign-visual-audit <audit_report.md> --out-dir <report_dir>`)"
+                )
+            if args.gate == "android_kvm_smoke":
+                raise AttestationError(
+                    "Refusing CLI `record --gate android_kvm_smoke`: "
+                    "android_kvm_smoke must accumulate all 3 required slots via `merge-android-slot` "
+                    "(`bash scripts/verify-android-kvm-matrix.sh --slot all --record-receipt`)"
+                )
             metrics = json.loads(args.metrics_json)
             rpath, payload = record_attested_receipt(
                 repo,

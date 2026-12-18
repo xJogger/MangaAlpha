@@ -1300,6 +1300,22 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                 {"browsers": ["chromium", "webkit"], "with_android": True, "zero_tolerance_violations": 0},
                 _valid_real_bubble_partial_metrics(),
                 _valid_real_bubble_pass_metrics(contact_sheets=[], contact_sheets_total=0),
+                _valid_real_bubble_pass_metrics(
+                    contact_sheets=["web-chromium/contact_sheet_part1.png", "web-webkit/contact_sheet_part1.png"]
+                ),
+                _valid_real_bubble_pass_metrics(
+                    contact_sheets=["android/android_emu_sheet.png", "web-webkit/contact_sheet_part1.png"]
+                ),
+                _valid_real_bubble_pass_metrics(
+                    contact_sheets=["android/android_emu_sheet.png", "web-chromium/contact_sheet_part1.png"]
+                ),
+                _valid_real_bubble_pass_metrics(
+                    contact_sheets=[
+                        "android/",
+                        "web-chromium/contact_sheet_part1.png",
+                        "web-webkit/contact_sheet_part1.png",
+                    ]
+                ),
                 _valid_real_bubble_pass_metrics(contact_sheets_total=2),
                 _valid_real_bubble_pass_metrics(visual_audit_signed=False),
                 _valid_real_bubble_pass_metrics(visual_audit_sheets_verified=2),
@@ -1321,11 +1337,26 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
                     status="PARTIAL",
                 )
             )
+            for missing_prefix, incomplete_sheets in (
+                ("android/", ["web-chromium/contact_sheet_part1.png", "web-webkit/contact_sheet_part1.png"]),
+                ("web-chromium/", ["android/android_emu_sheet.png", "web-webkit/contact_sheet_part1.png"]),
+                ("web-webkit/", ["android/android_emu_sheet.png", "web-chromium/contact_sheet_part1.png"]),
+            ):
+                prefix_errs = gate_attestation.validate_gate_metrics(
+                    "real_bubble_5a",
+                    _valid_real_bubble_partial_metrics(contact_sheets=incomplete_sheets),
+                    status="PARTIAL",
+                )
+                self.assertTrue(
+                    any(missing_prefix in e for e in prefix_errs),
+                    f"expected missing prefix {missing_prefix!r} error, got {prefix_errs}",
+                )
             gate_attestation.record_attested_receipt(repo, "real_bubble_5a", "PARTIAL", partial_m, commit=sha, receipts_dir=receipts)
             ok, _, _, failed, reasons, _ = gate_attestation.verify_receipts(receipts, sha, ["real_bubble_5a"], repo=repo)
             self.assertFalse(ok, "PARTIAL real_bubble_5a must never pass verify_receipts")
             self.assertEqual(failed, ["real_bubble_5a"])
             self.assertIn("--sign-visual-audit", reasons["real_bubble_5a"])
+            self.assertIn("--out-dir <report_dir>", reasons["real_bubble_5a"])
 
             gate_attestation.record_attested_receipt(
                 repo, "real_bubble_5a", "PASS", base_rb_pass, commit=sha, receipts_dir=receipts,
@@ -1659,6 +1690,204 @@ class SchemaV2AttestationAndNegativeGatesTests(unittest.TestCase):
             ok, _, _, _, reasons, _ = gate_attestation.verify_receipts(receipts, sha1, ["fast_ci"], repo=repo)
             self.assertTrue(ok, reasons)
 
+    def test_cli_record_blocks_real_bubble_pass_and_android_kvm_bypass(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-gates-cliblock-") as td:
+            root = Path(td)
+            repo = _init_temp_repo(root)
+            receipts = root / "receipts"
+            sha = _run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # 1. CLI `record --gate real_bubble_5a --status PASS` MUST be hard-blocked!
+            r_rb_pass = _run(
+                [
+                    sys.executable,
+                    str(ATTEST_TOOL),
+                    "record",
+                    "--repo",
+                    str(repo),
+                    "--receipts-dir",
+                    str(receipts),
+                    "--gate",
+                    "real_bubble_5a",
+                    "--status",
+                    "PASS",
+                    "--commit",
+                    sha,
+                    "--runner",
+                    "manual-bypass",
+                    "--metrics-json",
+                    json.dumps(_valid_real_bubble_pass_metrics()),
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertNotEqual(r_rb_pass.returncode, 0, "CLI record must block real_bubble_5a PASS bypass")
+            self.assertIn("sign-visual-audit", r_rb_pass.stderr)
+            self.assertFalse((receipts / f"{sha}.json").exists())
+
+            # 2. CLI `record --gate android_kvm_smoke` (any status) MUST be hard-blocked!
+            for st in ("PASS", "PARTIAL", "FAIL"):
+                r_and = _run(
+                    [
+                        sys.executable,
+                        str(ATTEST_TOOL),
+                        "record",
+                        "--repo",
+                        str(repo),
+                        "--receipts-dir",
+                        str(receipts),
+                        "--gate",
+                        "android_kvm_smoke",
+                        "--status",
+                        st,
+                        "--commit",
+                        sha,
+                        "--runner",
+                        "manual-bypass",
+                        "--metrics-json",
+                        json.dumps({"slots": ["api23:eink", "api34:eink", "api34:standard"]}),
+                    ],
+                    cwd=repo,
+                    check=False,
+                )
+                self.assertNotEqual(r_and.returncode, 0, f"CLI record must block android_kvm_smoke ({st}) bypass")
+                self.assertIn("merge-android-slot", r_and.stderr)
+                self.assertFalse((receipts / f"{sha}.json").exists())
+
+            # 3. CLI `record --gate real_bubble_5a --status PARTIAL` remains allowed for verify-real-bubble-suite.sh!
+            r_rb_partial = _run(
+                [
+                    sys.executable,
+                    str(ATTEST_TOOL),
+                    "record",
+                    "--repo",
+                    str(repo),
+                    "--receipts-dir",
+                    str(receipts),
+                    "--gate",
+                    "real_bubble_5a",
+                    "--status",
+                    "PARTIAL",
+                    "--commit",
+                    sha,
+                    "--runner",
+                    "scripts/verify-real-bubble-suite.sh",
+                    "--metrics-json",
+                    json.dumps(_valid_real_bubble_partial_metrics()),
+                ],
+                cwd=repo,
+                check=False,
+            )
+            self.assertEqual(r_rb_partial.returncode, 0, r_rb_partial.stderr)
+            rec = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["gates"]["real_bubble_5a"]["status"], "PARTIAL")
+
+    def test_visual_audit_report_rejects_negations_and_allows_benign_zero_summaries(self) -> None:
+        sheets = [
+            "android/android_emu_sheet.png",
+            "web-chromium/contact_sheet_part1.png",
+            "web-webkit/contact_sheet_part1.png",
+        ]
+        sheet_block = "\n".join(f"- `{s}`: clean" for s in sheets)
+
+        # 1. Negation sign-offs MUST be rejected BOTH as forbidden markers AND missing Stage 1 / Stage 2 approvals!
+        neg_dual = "\n".join([
+            "# Audit",
+            sheet_block,
+            "- Stage 1 (Neon): NOT APPROVED",
+            "- Stage 2 (Coordinator): 尚未通过",
+        ])
+        errs_dual = gate_attestation._validate_visual_audit_report(neg_dual, sheets)
+        self.assertTrue(any("NOT APPROVED" in e for e in errs_dual), errs_dual)
+        self.assertTrue(any("尚未通过" in e for e in errs_dual), errs_dual)
+        self.assertTrue(any("Stage 1" in e for e in errs_dual), errs_dual)
+        self.assertTrue(any("Stage 2" in e for e in errs_dual), errs_dual)
+
+        neg_phrases = [
+            "NOT APPROVED",
+            "NOT PASSED",
+            "NOT SIGNED",
+            "NOT OK",
+            "NOT VERIFIED",
+            "DISAPPROVED",
+            "REJECTED",
+            "UNAPPROVED",
+            "尚未通过",
+            "未能通过",
+            "未获通过",
+            "不可通过",
+            "不予通过",
+            "未签字",
+            "拒绝通过",
+            "驳回",
+            "待定",
+        ]
+        for phrase in neg_phrases:
+            with self.subTest(neg_phrase=phrase):
+                rep = "\n".join([
+                    "# Audit",
+                    sheet_block,
+                    f"- Stage 1 (Neon): {phrase}",
+                    "- Stage 2 (Coordinator): APPROVED",
+                ])
+                errs = gate_attestation._validate_visual_audit_report(rep, sheets)
+                self.assertTrue(errs, f"expected rejection for negation phrase {phrase!r}")
+                self.assertTrue(any("Stage 1" in e for e in errs), f"negated Stage 1 must not approve ({phrase!r}): {errs}")
+
+        # 2. Positive zero-violation summaries MUST pass cleanly!
+        benign_summary_report = "\n".join([
+            "# 5A Visual Audit",
+            "- Summary: 0 FAIL, 0 failed, `0` FAIL, **0 FAIL**, FAIL: 0, Failed: 0, FAIL (0)",
+            "- 汇总：零 FAIL，0 项未通过，无未通过项，0 处待审，未通过：0，待审：0",
+            sheet_block,
+            "- Stage 1 (Neon): 0 FAIL，无未通过项，已签字 PASS",
+            "- Stage 2 (Coordinator): 零 FAIL，复核通过 APPROVED",
+        ])
+        self.assertEqual(
+            gate_attestation._validate_visual_audit_report(benign_summary_report, sheets),
+            [],
+        )
+
+        # 3. Non-zero failures, index-0 failures, prose after FAIL: 0, and TBD/TODO/REJECTED remain HARD BLOCKED!
+        for bad_line in (
+            "Summary: 1 FAIL",
+            "Summary: 10 FAIL",
+            "Summary: 0.5 FAIL",
+            "case 0 FAIL",
+            "#0 FAIL",
+            "case_3: FAIL: 0 bubbles detected",
+            "0 FAIL, 1 failed",
+            "第 0 项未通过",
+            "非零 FAIL",
+            "not 0 FAIL",
+            "1 项未通过",
+            "10 项未通过",
+            "2 处待审",
+            "0 TBD",
+            "0 TODO",
+            "0 REJECTED",
+        ):
+            with self.subTest(bad_line=bad_line):
+                rep = "\n".join([
+                    "# Audit",
+                    sheet_block,
+                    f"- {bad_line}",
+                    "- Stage 1 (Neon): PASS",
+                    "- Stage 2 (Coordinator): APPROVED",
+                ])
+                errs = gate_attestation._validate_visual_audit_report(rep, sheets)
+                self.assertTrue(errs, f"expected hard block for {bad_line!r}")
+
+        # 4. '无未通过项' alone without an actual approval word must NOT satisfy Stage 1 sign-off!
+        no_verb_rep = "\n".join([
+            "# Audit",
+            sheet_block,
+            "- Stage 1 (Neon): 无未通过项",
+            "- Stage 2 (Coordinator): APPROVED",
+        ])
+        no_verb_errs = gate_attestation._validate_visual_audit_report(no_verb_rep, sheets)
+        self.assertTrue(any("Stage 1" in e for e in no_verb_errs), no_verb_errs)
+
 
 class AuthoritativeRunnersE2ETests(unittest.TestCase):
     def test_verify_fast_ci_runner_clean_dirty_and_docs_drift(self) -> None:
@@ -1719,6 +1948,14 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             rec2 = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
             self.assertTrue(rec2["gates"]["fast_ci"]["metrics"]["docs_drift_checked"])
             self.assertEqual(rec2["gates"]["fast_ci"]["metrics"]["docs_drift_rc"], 0)
+
+            # 2b. DOCS_REPO_DIR takes precedence over absent MA_DOCS_REPO (aligned with pre-push)
+            env_docs_dir = dict(env, DOCS_REPO_DIR=str(docs_repo))
+            r2b = _run(["bash", "scripts/verify-fast-ci.sh"], cwd=repo, env=env_docs_dir, check=False)
+            self.assertEqual(r2b.returncode, 0, r2b.stdout + r2b.stderr)
+            rec2b = json.loads((receipts / f"{sha}.json").read_text(encoding="utf-8"))
+            self.assertTrue(rec2b["gates"]["fast_ci"]["metrics"]["docs_drift_checked"])
+            self.assertEqual(rec2b["gates"]["fast_ci"]["metrics"]["docs_drift_rc"], 0)
 
             # 3. Dirty worktree -> default refuses receipt; --no-receipt passes cleanly
             (repo / "dirty.txt").write_text("wip\n", encoding="utf-8")
@@ -2123,6 +2360,32 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             recorded_ld = ld_log.read_text(encoding="utf-8").splitlines()[0]
             self.assertEqual(recorded_ld, f"{compat_lib}:{compat_usr}:/existing/lib")
 
+            # 3. aarch64-linux-gnu compat dirs present under fake HOME -> auto-mounted cleanly
+            ld_log.write_text("", encoding="utf-8")
+            fake_home_arm64 = root / "home-arm64"
+            arm_lib = fake_home_arm64 / ".local" / "opt" / "llvm-18.1.8" / "compat-libs" / "lib" / "aarch64-linux-gnu"
+            arm_usr = fake_home_arm64 / ".local" / "opt" / "llvm-18.1.8" / "compat-libs" / "usr" / "lib" / "aarch64-linux-gnu"
+            arm_lib.mkdir(parents=True)
+            arm_usr.mkdir(parents=True)
+            env_arm64 = _git_env({
+                "HOME": str(fake_home_arm64),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "LD_LIBRARY_PATH": "/existing/lib",
+            })
+            r_arm64 = _run(
+                [
+                    "bash", "scripts/heavy-verify/run-all.sh",
+                    "--only-cpp-fuzz", "--fuzz-seconds", "1", "--no-receipt",
+                    "--out-dir", str(root / "out-arm64"),
+                ],
+                cwd=repo,
+                env=env_arm64,
+                check=False,
+            )
+            self.assertEqual(r_arm64.returncode, 0, r_arm64.stdout + r_arm64.stderr)
+            recorded_arm_ld = ld_log.read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(recorded_arm_ld, f"{arm_lib}:{arm_usr}:/existing/lib")
+
     def test_real_bubble_5a_runner_partial_receipt_and_dual_visual_audit_signoff_e2e(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-runner-rb5a-") as td:
             root = Path(td)
@@ -2234,6 +2497,8 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
             valid_audit_body = "\n".join([
                 "# 5A Real-Manga Bubble Visual Audit Report",
                 "",
+                "- Summary: 0 FAIL, 0 failed, 零 FAIL, 0 项未通过, 无未通过项, 0 处待审",
+                "",
                 "## Contact Sheets Inspected (100%)",
                 "- `android/android_emu_sheet.png`: clean edges, zero clip, PASS",
                 "- `web-chromium/contact_sheet_part1.png`: clean cutout, PASS",
@@ -2241,8 +2506,8 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
                 "- `web-webkit/contact_sheet_part1.png`: clean cutout, PASS",
                 "",
                 "## Dual-Stage AI Sign-Off",
-                "- 一级视觉审查（Neon / Verify）：全部 4 张拼图逐张审阅通过，已签字 PASS",
-                "- 二级独立复核（主控 / Coordinator）：独立复核 Neon 全部拼图无异常，复核通过 APPROVED",
+                "- 一级视觉审查（Neon / Verify）：全部 4 张拼图逐张审阅通过，0 FAIL，已签字 PASS",
+                "- 二级独立复核（主控 / Coordinator）：独立复核 Neon 全部拼图无异常，无未通过项，复核通过 APPROVED",
                 "",
             ])
             valid_audit = write_audit("valid-audit.md", valid_audit_body)
@@ -2359,6 +2624,18 @@ class AuthoritativeRunnersE2ETests(unittest.TestCase):
                     "contains_unchecked_box",
                     valid_audit_body + "\n- [ ] remaining manual check\n",
                     "unchecked",
+                ),
+                (
+                    "negated_dual_signoff",
+                    "\n".join([
+                        "- `android/android_emu_sheet.png`",
+                        "- `web-chromium/contact_sheet_part1.png`",
+                        "- `web-chromium/contact_sheet_part2.png`",
+                        "- `web-webkit/contact_sheet_part1.png`",
+                        "- Stage 1 (Neon): NOT APPROVED",
+                        "- Stage 2 (Coordinator): 尚未通过",
+                    ]),
+                    "NOT APPROVED",
                 ),
             ]
             for label, body, expect_err in neg_reports:

@@ -2686,8 +2686,14 @@ function stripJSCommentsPreserveLines(source) {
 }
 
 function findHardcodedVersionLiterals(source, version) {
-  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?<![0-9A-Za-z_])${escaped}(?![0-9])`, 'g');
+  const bare = version.replace(/^v/i, '');
+  const parts = bare.split('.').map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const dotSep = '\\\\{0,2}\\.';
+  const joined = parts.join(dotSep);
+  const re = new RegExp(
+    `(?:(?<![0-9A-Za-z_.])|(?<=\\\\[bBsnrtfv]))(?:[vV])?${joined}(?![0-9]|\\\\{0,2}\\.[0-9])`,
+    'g'
+  );
   const stripped = stripJSCommentsPreserveLines(source);
   const lines = stripped.split(/\r?\n/);
   const hits = [];
@@ -2708,22 +2714,46 @@ test('invariant: scripts/*.test.cjs forbids hardcoding current internal/buildinf
   assert.ok(versionMatch, 'internal/buildinfo/buildinfo.go must define var Version = "vX.Y.Z"');
   const currentVersion = versionMatch[1];
 
-  // Built-in lexer & detector self-tests using synthetic version so the gate never embeds currentVersion.
+  // Built-in lexer & detector self-tests using synthetic versions so the gate never embeds currentVersion.
   const synthVer = 'v99.88.77';
+  const synthBare = '99.88.77';
+  const synthEsc = '99\\.88\\.77';
   const selfSample = [
-    `// comment mentioning ${synthVer} must be ignored`,
-    `/* block comment\n * mentioning ${synthVer}\n */`,
+    `// comment mentioning ${synthVer} and ${synthBare} must be ignored`,
+    `/* block comment\n * mentioning ${synthVer} and /${synthEsc}/\n */`,
     `const s1 = '${synthVer}';`,
     `const s2 = "https://example.com//${synthVer}";`,
     `const s3 = \`outer \${fn(\`inner // ${synthVer}\`) /* comment ${synthVer} */} // ${synthVer}\`;`,
     `if (ok) /https?:\\/\\/example\\.com/i.test(u); const s4 = /*${synthVer}*/'${synthVer}';`,
+    `const r1 = /v${synthEsc}/; const r2 = /\\bv${synthEsc}\\b/;`,
+    `const b1 = '${synthBare}'; const r3 = /${synthEsc}/; const r4 = new RegExp('${synthBare.replace(/\./g, '\\\\.')}');`,
     `const ok1 = 'v1.0.0'; const ok2 = '${synthVer}0'; const ok3 = 'my${synthVer}';`,
+    `const ok4 = '1${synthBare}'; const ok5 = '${synthBare}1'; const ok6 = '1.${synthBare}'; const ok7 = '${synthBare}.1'; const ok8 = /${synthEsc}\\.1/;`,
   ].join('\n');
   const selfHits = findHardcodedVersionLiterals(selfSample, synthVer);
   assert.deepEqual(
     selfHits.map((h) => h.line),
-    [5, 6, 7, 7, 8],
-    `expected exact hardcoded version hits across strings/templates/regex-adjacent lines, got ${JSON.stringify(selfHits)}`
+    [5, 6, 7, 7, 8, 9, 9, 10, 10, 10],
+    `expected exact hardcoded version hits across strings/templates/regex-escaped/bare forms, got ${JSON.stringify(selfHits)}`
+  );
+
+  // Explicit single-digit major synthetic boundary check (e.g. 18.7.6 / 8.7.61 must not false-positive for v8.7.6).
+  const singleSample = [
+    "const hit1 = /v8\\.7\\.6/;",
+    "const hit2 = '8.7.6';",
+    "const hit3 = /8\\.7\\.6/;",
+    "const hit4 = /\\b8\\.7\\.6\\b/;",
+    "const safe1 = '18.7.6';",
+    "const safe2 = '8.7.61';",
+    "const safe3 = '1.8.7.6';",
+    "const safe4 = '8.7.6.1';",
+    "const safe5 = /18\\.7\\.6/;",
+  ].join('\n');
+  const singleHits = findHardcodedVersionLiterals(singleSample, 'v8.7.6');
+  assert.deepEqual(
+    singleHits.map((h) => h.line),
+    [1, 2, 3, 4],
+    `expected exact hits on lines 1..4 without boundary false positives, got ${JSON.stringify(singleHits)}`
   );
 
   const scriptsDir = path.join(REPO_ROOT, 'scripts');

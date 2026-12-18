@@ -591,7 +591,9 @@ test('test.yml defines concurrency, fast-gates (with C++17 ASan/UBSan + perfbenc
     assert.ok(fastGates.includes(required), `fast-gates must include "${required}"`);
   }
 
-  // go-race 4 shards must partition (go list ./... \ {internal/perfbench}) completely with zero overlap
+  // go-race 4 shards must partition (go list ./... \ {internal/perfbench}) completely with zero overlap,
+  // and checkout full git history (fetch-depth: 0) so diff-based invariant gates resolve merge-base in CI.
+  assert.match(goRace, /fetch-depth:\s*0/);
   const shards = ['database', 'httpserver', 'archive-extmeta', 'core-rest'];
   for (const shard of shards) {
     assert.match(goRace, new RegExp(`^\\s+- ${shard}$`, 'm'), `go-race matrix must include shard "${shard}"`);
@@ -751,57 +753,82 @@ test('release.yml, docker.yml, and test.yml remain completely decoupled from per
   }
 });
 
-test('android-package.yml locks GOMOBILE_VERSION and wraps go install/get/mod download in 3-attempt exponential-backoff retry with GODEBUG=http2client=0', () => {
-  const pkgYml = readRepoFile('.github/workflows/android-package.yml');
+test('android-package.yml and extended-verify.yml lock GOMOBILE_VERSION and wrap go install/get/mod download in 3-attempt exponential-backoff retry with GODEBUG=http2client=0', () => {
   const goMod = readRepoFile('go.mod');
-
-  // 1. GOMOBILE_VERSION must be pinned to an immutable version (no floating @latest/@main).
-  const gomobileMatch = pkgYml.match(/^\s+GOMOBILE_VERSION:\s*(\S+)$/m);
-  assert.ok(gomobileMatch, 'android-package.yml must pin GOMOBILE_VERSION');
-  const gomobileVersion = gomobileMatch[1];
-  assert.match(
-    gomobileVersion,
-    /^v0\.0\.0-\d{14}-[0-9a-f]{12}$|^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/,
-    `GOMOBILE_VERSION must be pinned to a concrete version, got ${gomobileVersion}`
-  );
   assert.equal(
     /golang\.org\/x\/mobile\b/.test(goMod),
     false,
     'main go.mod must not require golang.org/x/mobile directly'
   );
 
-  // 2. Bind Go runtime step must define go_retry with 3 attempts, exponential backoff,
-  //    GODEBUG=http2client=0 on retries, and wrap go install / go get / go mod download.
-  const bindScript = extractStepRunBlock(pkgYml, 'Bind Go runtime');
-  assert.match(bindScript, /go_retry\(\)\s*\{/);
-  assert.match(bindScript, /max_attempts=3/);
-  assert.match(bindScript, /backoff=\$\(\(backoff \* 2\)\)/);
-  assert.match(bindScript, /GODEBUG="http2client=0\$\{GODEBUG:\+,\$\{GODEBUG\}\}"/);
-  assert.match(bindScript, /go_retry go mod download/);
-  assert.match(bindScript, /go_retry go install "golang\.org\/x\/mobile\/cmd\/gomobile@\$\{GOMOBILE_VERSION\}"/);
-  assert.match(bindScript, /go_retry go install "golang\.org\/x\/mobile\/cmd\/gobind@\$\{GOMOBILE_VERSION\}"/);
-  assert.match(bindScript, /go_retry go get "golang\.org\/x\/mobile\/bind@\$\{GOMOBILE_VERSION\}"/);
+  const workflowPaths = [
+    '.github/workflows/android-package.yml',
+    '.github/workflows/extended-verify.yml',
+  ];
+  const pinnedVersions = new Set();
 
-  // 3. Execute extracted go_retry function with mocked sleep and command to verify
-  //    attempt 1 has no http2client=0, attempts 2-3 set GODEBUG=http2client=0, and backoff doubles.
-  const fnMatch = bindScript.match(/go_retry\(\) \{[\s\S]*?\n\}/);
-  assert.ok(fnMatch, 'go_retry helper definition must be extractable from Bind Go runtime');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-go-retry-test-'));
-  try {
-    const fakeBin = path.join(tmpDir, 'bin');
-    fs.mkdirSync(fakeBin, { recursive: true });
-    const sleepLog = path.join(tmpDir, 'sleep.log');
-    const attemptLog = path.join(tmpDir, 'attempts.log');
-    const countFile = path.join(tmpDir, 'count.txt');
+  for (const wfPath of workflowPaths) {
+    const wfYml = readRepoFile(wfPath);
 
-    fs.writeFileSync(
-      path.join(fakeBin, 'sleep'),
-      `#!/usr/bin/env bash\nprintf '%s\\n' "$1" >> "${sleepLog}"\n`,
-      { mode: 0o755 }
+    // 1. GOMOBILE_VERSION must be pinned to an immutable version (no floating @latest/@main).
+    const gomobileMatch = wfYml.match(/^\s+GOMOBILE_VERSION:\s*(\S+)$/m);
+    assert.ok(gomobileMatch, `${wfPath} must pin GOMOBILE_VERSION`);
+    const gomobileVersion = gomobileMatch[1];
+    assert.match(
+      gomobileVersion,
+      /^v0\.0\.0-\d{14}-[0-9a-f]{12}$|^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/,
+      `${wfPath} GOMOBILE_VERSION must be pinned to a concrete version, got ${gomobileVersion}`
     );
-    fs.writeFileSync(
-      path.join(fakeBin, 'flaky'),
-      `#!/usr/bin/env bash
+    pinnedVersions.add(gomobileVersion);
+
+    // 2. Bind Go runtime step must define go_retry with 3 attempts, exponential backoff,
+    //    GODEBUG=http2client=0 on retries, and wrap go install / go get / go mod download.
+    const bindScript = extractStepRunBlock(wfYml, 'Bind Go runtime');
+    assert.match(bindScript, /go_retry\(\)\s*\{/, `${wfPath} Bind Go runtime must define go_retry()`);
+    assert.match(bindScript, /max_attempts=3/, `${wfPath} go_retry must use max_attempts=3`);
+    assert.match(bindScript, /backoff=\$\(\(backoff \* 2\)\)/, `${wfPath} go_retry must double backoff`);
+    assert.match(
+      bindScript,
+      /GODEBUG="http2client=0\$\{GODEBUG:\+,\$\{GODEBUG\}\}"/,
+      `${wfPath} go_retry must enable GODEBUG=http2client=0 on retries`
+    );
+    assert.match(bindScript, /go_retry go mod download/, `${wfPath} must wrap go mod download in go_retry`);
+    assert.match(
+      bindScript,
+      /go_retry go install "golang\.org\/x\/mobile\/cmd\/gomobile@\$\{GOMOBILE_VERSION\}"/,
+      `${wfPath} must wrap gomobile install in go_retry`
+    );
+    assert.match(
+      bindScript,
+      /go_retry go install "golang\.org\/x\/mobile\/cmd\/gobind@\$\{GOMOBILE_VERSION\}"/,
+      `${wfPath} must wrap gobind install in go_retry`
+    );
+    assert.match(
+      bindScript,
+      /go_retry go get "golang\.org\/x\/mobile\/bind@\$\{GOMOBILE_VERSION\}"/,
+      `${wfPath} must wrap x/mobile/bind go get in go_retry`
+    );
+
+    // 3. Execute extracted go_retry function with mocked sleep and command to verify
+    //    attempt 1 has no http2client=0, attempts 2-3 set GODEBUG=http2client=0, and backoff doubles.
+    const fnMatch = bindScript.match(/go_retry\(\) \{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, `${wfPath} go_retry helper definition must be extractable from Bind Go runtime`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-go-retry-test-'));
+    try {
+      const fakeBin = path.join(tmpDir, 'bin');
+      fs.mkdirSync(fakeBin, { recursive: true });
+      const sleepLog = path.join(tmpDir, 'sleep.log');
+      const attemptLog = path.join(tmpDir, 'attempts.log');
+      const countFile = path.join(tmpDir, 'count.txt');
+
+      fs.writeFileSync(
+        path.join(fakeBin, 'sleep'),
+        `#!/usr/bin/env bash\nprintf '%s\\n' "$1" >> "${sleepLog}"\n`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        path.join(fakeBin, 'flaky'),
+        `#!/usr/bin/env bash
 n=0
 if [[ -f "${countFile}" ]]; then n=$(cat "${countFile}"); fi
 n=$((n + 1))
@@ -812,45 +839,47 @@ if [[ "$n" -lt "\${PASS_ON:-99}" ]]; then
 fi
 exit 0
 `,
-      { mode: 0o755 }
-    );
+        { mode: 0o755 }
+      );
 
-    const runRetry = passOn => {
-      for (const f of [sleepLog, attemptLog, countFile]) {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      }
-      const res = spawnSync('bash', ['-euo', 'pipefail', '-c', `${fnMatch[0]}\ngo_retry flaky`], {
-        env: {
-          PATH: `${fakeBin}:${process.env.PATH}`,
-          PASS_ON: String(passOn),
-        },
-        encoding: 'utf8',
-      });
-      const sleeps = fs.existsSync(sleepLog)
-        ? fs.readFileSync(sleepLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
-        : [];
-      const attempts = fs.existsSync(attemptLog)
-        ? fs.readFileSync(attemptLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
-        : [];
-      return { status: res.status, stderr: res.stderr, sleeps, attempts };
-    };
+      const runRetry = passOn => {
+        for (const f of [sleepLog, attemptLog, countFile]) {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        }
+        const res = spawnSync('bash', ['-euo', 'pipefail', '-c', `${fnMatch[0]}\ngo_retry flaky`], {
+          env: {
+            PATH: `${fakeBin}:${process.env.PATH}`,
+            PASS_ON: String(passOn),
+          },
+          encoding: 'utf8',
+        });
+        const sleeps = fs.existsSync(sleepLog)
+          ? fs.readFileSync(sleepLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+          : [];
+        const attempts = fs.existsSync(attemptLog)
+          ? fs.readFileSync(attemptLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+          : [];
+        return { status: res.status, stderr: res.stderr, sleeps, attempts };
+      };
 
-    // Pass on attempt 3 -> sleeps [5, 10], attempt 1 without http2client=0, attempts 2 & 3 with http2client=0.
-    const okOnThird = runRetry(3);
-    assert.equal(okOnThird.status, 0, okOnThird.stderr);
-    assert.deepEqual(okOnThird.sleeps, ['5', '10']);
-    assert.deepEqual(okOnThird.attempts, [
-      '1:',
-      '2:http2client=0',
-      '3:http2client=0',
-    ]);
+      // Pass on attempt 3 -> sleeps [5, 10], attempt 1 without http2client=0, attempts 2 & 3 with http2client=0.
+      const okOnThird = runRetry(3);
+      assert.equal(okOnThird.status, 0, `${wfPath}: ${okOnThird.stderr}`);
+      assert.deepEqual(okOnThird.sleeps, ['5', '10']);
+      assert.deepEqual(okOnThird.attempts, [
+        '1:',
+        '2:http2client=0',
+        '3:http2client=0',
+      ]);
 
-    // Exhaust all 3 attempts -> returns original exit code 42 after 2 sleeps.
-    const exhausted = runRetry(99);
-    assert.equal(exhausted.status, 42, exhausted.stderr);
-    assert.deepEqual(exhausted.sleeps, ['5', '10']);
-    assert.equal(exhausted.attempts.length, 3);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+      // Exhaust all 3 attempts -> returns original exit code 42 after 2 sleeps.
+      const exhausted = runRetry(99);
+      assert.equal(exhausted.status, 42, `${wfPath}: ${exhausted.stderr}`);
+      assert.deepEqual(exhausted.sleeps, ['5', '10']);
+      assert.equal(exhausted.attempts.length, 3);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
+  assert.equal(pinnedVersions.size, 1, 'android-package.yml and extended-verify.yml must pin identical GOMOBILE_VERSION');
 });

@@ -8,7 +8,7 @@ import (
 
 // Library/Series/Book IDs use case-sensitive base64.RawURLEncoding and can exceed FAT32
 // filename limits. Never expose raw s_/b_ IDs directly to case-insensitive Kobo FAT32 devices;
-// always route through kobo_item_aliases 13-char lowercase short aliases. INVARIANT(§5.4)
+// always route through kobo_item_aliases 32-char lowercase hex aliases. INVARIANT(§5.4)
 func Library(rootCID string) string       { return encode("l_", rootCID) }
 func Series(libraryID, cid string) string { return encode("s_", libraryID+"\x00"+cid) }
 func OneShotSeries(libraryID, fileID string) string {

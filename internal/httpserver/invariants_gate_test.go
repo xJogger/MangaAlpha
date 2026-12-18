@@ -4172,9 +4172,13 @@ func parseGitDiffNameStatusZ(raw []byte) ([]gitDiffNameStatusEntry, error) {
 			if i+2 >= len(parts) {
 				return nil, fmt.Errorf("malformed git diff -z rename/copy entry for status %q", status)
 			}
+			oldPath := string(parts[i+1])
+			if code == 'C' {
+				oldPath = ""
+			}
 			out = append(out, gitDiffNameStatusEntry{
 				Status:  status,
-				OldPath: string(parts[i+1]),
+				OldPath: oldPath,
 				NewPath: string(parts[i+2]),
 			})
 			i += 3
@@ -4196,6 +4200,30 @@ func parseGitDiffNameStatusZ(raw []byte) ([]gitDiffNameStatusEntry, error) {
 		i += 2
 	}
 	return out, nil
+}
+
+func candidateDiffBaseRefs(githubBaseRef string) []string {
+	seen := make(map[string]bool, 4)
+	refs := make([]string, 0, 4)
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+	}
+	if baseRef := strings.TrimSpace(githubBaseRef); baseRef != "" {
+		if strings.HasPrefix(baseRef, "origin/") || strings.HasPrefix(baseRef, "refs/") {
+			add(baseRef)
+		} else {
+			add("origin/" + baseRef)
+			add(baseRef)
+		}
+	}
+	add("origin/main")
+	add("main")
+	return refs
 }
 
 func runGitBytes(repoRoot string, args ...string) ([]byte, error) {
@@ -4351,6 +4379,36 @@ func TestInvariantDiffNewAnchorsSyncManualGateSelfTest(t *testing.T) {
 		}
 	})
 
+	// Case 5: Copied production file (Cxxx) keeps original file intact, so anchors in the new copy count as net-new (+delta).
+	t.Run("case5_copied_file_with_existing_anchor_counted_as_net_new", func(t *testing.T) {
+		raw := []byte("C095\x00internal/database/query.go\x00internal/database/query_copy.go\x00")
+		entries, err := parseGitDiffNameStatusZ(raw)
+		if err != nil {
+			t.Fatalf("parseGitDiffNameStatusZ: %v", err)
+		}
+		if len(entries) != 1 || entries[0].OldPath != "" || entries[0].NewPath != "internal/database/query_copy.go" {
+			t.Fatalf("expected C095 copy to clear OldPath, got %+v", entries)
+		}
+		changes := []diffAnchorSourceChange{
+			{
+				OldPath:    entries[0].OldPath,
+				Path:       entries[0].NewPath,
+				OldContent: nil,
+				NewContent: []byte("package database\n// Copied unindexed guard. INVARIANT(§2.8)\nfunc copyFn() {}\n"),
+			},
+		}
+		netAdded, violations := evaluateDiffNewAnchorsSyncManual(changes, baseShards, baseShards)
+		if len(netAdded) != 1 || netAdded[0] != "2.8" {
+			t.Fatalf("netAdded=%v, want [2.8]", netAdded)
+		}
+		if len(violations) != 1 || violations[0].SectionID != "2.8" || violations[0].TotalDelta != 1 {
+			t.Fatalf("expected 1 violation for copied §2.8 anchor, got %+v", violations)
+		}
+		if len(violations[0].TriggerInfo) != 1 || violations[0].TriggerInfo[0] != "internal/database/query_copy.go (+1)" {
+			t.Fatalf("unexpected trigger info: %+v", violations[0].TriggerInfo)
+		}
+	})
+
 	// Bonus sanity check on NUL-delimited git diff parser for M/A/R/C entries.
 	t.Run("parse_git_diff_name_status_z", func(t *testing.T) {
 		raw := []byte("M\x00internal/a.go\x00A\x00internal/b.go\x00R100\x00internal/old.go\x00internal/new.go\x00C095\x00internal/src.go\x00internal/dst.go\x00")
@@ -4364,8 +4422,23 @@ func TestInvariantDiffNewAnchorsSyncManualGateSelfTest(t *testing.T) {
 		if got[0].OldPath != "internal/a.go" || got[0].NewPath != "internal/a.go" ||
 			got[1].OldPath != "" || got[1].NewPath != "internal/b.go" ||
 			got[2].OldPath != "internal/old.go" || got[2].NewPath != "internal/new.go" ||
-			got[3].OldPath != "internal/src.go" || got[3].NewPath != "internal/dst.go" {
+			got[3].OldPath != "" || got[3].NewPath != "internal/dst.go" {
 			t.Fatalf("unexpected parsed diff entries: %+v", got)
+		}
+	})
+
+	t.Run("candidate_diff_base_refs", func(t *testing.T) {
+		if got := strings.Join(candidateDiffBaseRefs(""), ","); got != "origin/main,main" {
+			t.Fatalf("empty GITHUB_BASE_REF -> %q, want origin/main,main", got)
+		}
+		if got := strings.Join(candidateDiffBaseRefs("main"), ","); got != "origin/main,main" {
+			t.Fatalf("main GITHUB_BASE_REF -> %q, want origin/main,main", got)
+		}
+		if got := strings.Join(candidateDiffBaseRefs("release/v4.6"), ","); got != "origin/release/v4.6,release/v4.6,origin/main,main" {
+			t.Fatalf("release branch GITHUB_BASE_REF -> %q", got)
+		}
+		if got := strings.Join(candidateDiffBaseRefs("origin/release/v4.6"), ","); got != "origin/release/v4.6,origin/main,main" {
+			t.Fatalf("origin-prefixed GITHUB_BASE_REF -> %q", got)
 		}
 	})
 }
@@ -4382,10 +4455,11 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 		t.Skip("no .git directory")
 	}
 
-	// 1. Resolve <base> via git merge-base HEAD origin/main (falling back to main).
+	// 1. Resolve <base> via git merge-base HEAD <ref> (preferring GITHUB_BASE_REF, then origin/main, then main).
+	baseRefs := candidateDiffBaseRefs(os.Getenv("GITHUB_BASE_REF"))
 	var baseSHA string
 	var lastErr error
-	for _, ref := range []string{"origin/main", "main"} {
+	for _, ref := range baseRefs {
 		out, err := runGitBytes(repoRoot, "merge-base", "HEAD", ref)
 		if err == nil {
 			baseSHA = strings.TrimSpace(string(out))
@@ -4397,12 +4471,13 @@ func TestInvariantDiffNewAnchorsSyncManualGate(t *testing.T) {
 		}
 	}
 	if baseSHA == "" {
-		t.Skipf("cannot resolve git merge-base against origin/main or main (shallow clone or detached history): %v", lastErr)
+		t.Skipf("cannot resolve git merge-base against %v (shallow clone or detached history): %v", baseRefs, lastErr)
 	}
 
 	// 2. Collect all changed production source files from <base> to current working tree
-	//    (committed + staged + unstaged + untracked).
-	diffOut, err := runGitBytes(repoRoot, "diff", "-z", "--name-status", "-M", "-C", "--diff-filter=ACMRT", baseSHA)
+	//    (committed + staged + unstaged + untracked). Use -M (renames) without -C (copies)
+	//    so copied files with existing anchors are counted as net-new additions.
+	diffOut, err := runGitBytes(repoRoot, "diff", "-z", "--name-status", "-M", "--diff-filter=ACMRT", baseSHA)
 	if err != nil {
 		t.Fatalf("collect git diff against %s: %v", baseSHA, err)
 	}

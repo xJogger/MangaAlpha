@@ -187,7 +187,7 @@ fi
 echo "[PASS] GOOS=windows GOARCH=amd64 go vet ./..."
 
 echo "=== [fast_ci 7/7] Optional sibling docs drift check ==="
-DOCS_REPO="${MA_DOCS_REPO:-$(cd "${REPO_ROOT}/.." && pwd)/MangaAlpha-docs}"
+DOCS_REPO="${DOCS_REPO_DIR:-${MA_DOCS_REPO:-$(cd "${REPO_ROOT}/.." && pwd)/MangaAlpha-docs}}"
 docs_drift_checked=false
 docs_drift_rc=0
 if [[ -f "${DOCS_REPO}/tools/docs-capture/check_drift.py" ]]; then
